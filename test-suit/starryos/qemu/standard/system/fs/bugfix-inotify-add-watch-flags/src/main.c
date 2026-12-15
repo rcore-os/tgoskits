@@ -9,6 +9,7 @@
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* Older libc headers may omit the names even when the kernel supports them. */
@@ -41,6 +42,10 @@ static char excl_sub2_path[256];
 static char excl_sub3_path[256];
 static char excl_hl1_path[256];
 static char excl_hl2_path[256];
+static char perm_readable_path[256];
+static char perm_secret_path[256];
+static char perm_locked_dir_path[256];
+static char perm_locked_file_path[256];
 static int monitor_fd = -1;
 static int ordinary_fd = -1;
 static int excl_plain_fd = -1;
@@ -89,7 +94,8 @@ static void cleanup(void)
     const char *paths[] = {
         link_path,        file_path,       hardlink_a_path, hardlink_b_path,
         unlinked_path,    excl_sub_path,   excl_sub2_path,  excl_sub3_path,
-        excl_hl1_path,    excl_hl2_path,
+        excl_hl1_path,    excl_hl2_path,   perm_readable_path,
+        perm_secret_path, perm_locked_file_path,
     };
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
         if (paths[i][0] && unlink(paths[i]) < 0 && errno != ENOENT) {
@@ -103,6 +109,10 @@ static void cleanup(void)
     }
     if (excl_dir_path[0] && rmdir(excl_dir_path) < 0 && errno != ENOENT) {
         perror("cleanup exclusive directory");
+        failed = 1;
+    }
+    if (perm_locked_dir_path[0] && rmdir(perm_locked_dir_path) < 0 && errno != ENOENT) {
+        perror("cleanup permission directory");
         failed = 1;
     }
     if (temporary_created && rmdir(temporary) < 0) {
@@ -702,6 +712,115 @@ static void test_excl_unlink(void)
                         "direct watch receives surviving hard link events");
 }
 
+static void permission_child_checks(void)
+{
+    if (setuid(1000) < 0) {
+        perror("permission child setuid");
+        _exit(EXIT_FAILURE);
+    }
+
+    int fd = (int)syscall(SYS_inotify_init1, IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) {
+        perror("permission child inotify_init1");
+        _exit(EXIT_FAILURE);
+    }
+
+    int wd = (int)syscall(SYS_inotify_add_watch, fd, perm_readable_path,
+                          IN_MODIFY);
+    if (wd < 0) {
+        fprintf(stderr,
+                "FAIL: readable target must be watchable: errno=%d (%s)\n",
+                errno, strerror(errno));
+        _exit(EXIT_FAILURE);
+    }
+
+    errno = 0;
+    long result =
+        syscall(SYS_inotify_add_watch, fd, perm_secret_path, IN_MODIFY);
+    int error = errno;
+    if (result != -1 || error != EACCES) {
+        fprintf(stderr,
+                "FAIL: unreadable target must fail with EACCES: result=%ld "
+                "errno=%d\n",
+                result, error);
+        _exit(EXIT_FAILURE);
+    }
+
+    errno = 0;
+    result = syscall(SYS_inotify_add_watch, fd, perm_locked_file_path,
+                     IN_MODIFY);
+    error = errno;
+    if (result != -1 || error != EACCES) {
+        fprintf(stderr,
+                "FAIL: unsearchable parent must fail with EACCES: result=%ld "
+                "errno=%d\n",
+                result, error);
+        _exit(EXIT_FAILURE);
+    }
+
+    if (close(fd) < 0) {
+        perror("permission child close inotify");
+        _exit(EXIT_FAILURE);
+    }
+    _exit(EXIT_SUCCESS);
+}
+
+static void test_permission_checks(void)
+{
+    /* Only root can drop to an unprivileged uid for the check. */
+    if (geteuid() != 0) {
+        return;
+    }
+
+    int fd = open(perm_readable_path,
+                  O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+    if (fd < 0 || close(fd) < 0) {
+        fail("create readable permission fixture");
+    }
+    fd = open(perm_secret_path,
+              O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0000);
+    if (fd < 0 || close(fd) < 0) {
+        fail("create unreadable permission fixture");
+    }
+    if (mkdir(perm_locked_dir_path, 0700) < 0) {
+        fail("create unsearchable permission directory");
+    }
+    fd = open(perm_locked_file_path,
+              O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+    if (fd < 0 || close(fd) < 0) {
+        fail("create locked permission fixture");
+    }
+    if (chmod(temporary, 0755) < 0) {
+        fail("make temporary directory searchable");
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        fail("fork permission child");
+    }
+    if (pid == 0) {
+        permission_child_checks();
+    }
+
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    int wait_error = errno;
+    if (chmod(temporary, 0700) < 0) {
+        fail("restore temporary directory mode");
+    }
+    if (waited < 0) {
+        errno = wait_error;
+        fail("wait for permission child");
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL: permission child status=%d\n", status);
+        exit(EXIT_FAILURE);
+    }
+}
+
 int main(void)
 {
     if (atexit(cleanup) != 0) {
@@ -723,6 +842,11 @@ int main(void)
     make_path(excl_sub3_path, sizeof(excl_sub3_path), "excl_dir/sub3");
     make_path(excl_hl1_path, sizeof(excl_hl1_path), "excl_dir/hl1");
     make_path(excl_hl2_path, sizeof(excl_hl2_path), "excl_dir/hl2");
+    make_path(perm_readable_path, sizeof(perm_readable_path), "perm_readable");
+    make_path(perm_secret_path, sizeof(perm_secret_path), "perm_secret");
+    make_path(perm_locked_dir_path, sizeof(perm_locked_dir_path), "perm_locked");
+    make_path(perm_locked_file_path, sizeof(perm_locked_file_path),
+              "perm_locked/file");
     ordinary_fd = open(file_path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
     if (ordinary_fd < 0) {
         fail("create regular file");
@@ -739,6 +863,7 @@ int main(void)
     test_memfd_no_panic();
     test_unlinked_open_file_write();
     test_excl_unlink();
+    test_permission_checks();
     puts("PASS: inotify_add_watch flags, error ordering and event semantics");
     return EXIT_SUCCESS;
 }

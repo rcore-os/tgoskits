@@ -1,15 +1,19 @@
 use alloc::string::ToString;
 use core::ffi::{c_char, c_int};
 
+use axfs_ng_vfs::{AccessPolicy, NodePermission};
 use linux_raw_sys::general::{
     AT_FDCWD, AT_SYMLINK_NOFOLLOW, IN_ALL_EVENTS, IN_CLOEXEC, IN_DONT_FOLLOW, IN_EXCL_UNLINK,
     IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_NONBLOCK, IN_ONESHOT, IN_ONLYDIR,
     IN_Q_OVERFLOW, IN_UNMOUNT,
 };
 
+use super::PosixCredPolicy;
 use crate::{
     StarryError, StarryResult,
-    file::{FileLike, InodeKey, add_file_like, get_file_like, inotify::Inotify, resolve_at},
+    file::{
+        FileLike, InodeKey, add_file_like, get_file_like, inotify::Inotify, resolve_at_checked,
+    },
     mm::vm_load_path_string,
 };
 
@@ -64,12 +68,18 @@ pub fn sys_inotify_add_watch(
     } else {
         0
     };
-    let loc = resolve_at(AT_FDCWD, Some(&path), resolve_flags)?
+    let cred = current.as_thread().cred();
+    let access_policy = PosixCredPolicy(&cred);
+    let loc = resolve_at_checked(AT_FDCWD, Some(&path), resolve_flags, |directory| {
+        access_policy.check_access(directory, NodePermission::OTHER_EXEC)
+    })?
         .into_file()
         .ok_or(StarryError::InvalidInput)?;
     if mask & IN_ONLYDIR != 0 {
         loc.check_is_dir()?;
     }
+    // Linux inotify_find_inode() additionally requires MAY_READ on the target.
+    access_policy.check_access(&loc, NodePermission::OTHER_READ)?;
     let inode = InodeKey::for_location(&loc);
     let resolved_path = loc
         .absolute_path()

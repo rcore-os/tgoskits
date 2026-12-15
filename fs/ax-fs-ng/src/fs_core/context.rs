@@ -881,6 +881,19 @@ impl FsContext {
 
     /// Removes a file from the filesystem.
     pub fn remove_file(&self, path: impl AsRef<Path>, policy: &dyn AccessPolicy) -> VfsResult<()> {
+        self.remove_file_with_location(path, policy).map(|_| ())
+    }
+
+    /// Removes a file and returns the location of the entry that was unlinked.
+    ///
+    /// Callers that report the removal (for example inotify) must use the
+    /// returned location instead of re-resolving the path: another task may
+    /// have replaced the path between resolution and notification.
+    pub fn remove_file_with_location(
+        &self,
+        path: impl AsRef<Path>,
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<Location> {
         let (entry, searched) = self
             .resolve_no_follow_with_search_checked(path.as_ref(), |directory| {
                 self.check_search_path(directory, self.permission_root.as_deref(), policy)
@@ -897,11 +910,22 @@ impl FsContext {
         let directory = entry.parent().ok_or(VfsError::IsADirectory)?;
         self.check_mutation_parent_with_search(&directory, &searched, policy)?;
         policy.check_sticky_delete(&directory, &entry)?;
-        directory.unlink(&entry.name(), false)
+        directory.unlink(&entry.name(), false)?;
+        Ok(entry)
     }
 
     /// Removes a directory from the filesystem.
     pub fn remove_dir(&self, path: impl AsRef<Path>, policy: &dyn AccessPolicy) -> VfsResult<()> {
+        self.remove_dir_with_location(path, policy).map(|_| ())
+    }
+
+    /// Removes a directory and returns the location of the entry that was
+    /// unlinked, for callers that notify watchers of the removal.
+    pub fn remove_dir_with_location(
+        &self,
+        path: impl AsRef<Path>,
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<Location> {
         let path = path.as_ref();
         // Path components normalize away trailing dots. Linux classifies the
         // final component before normalization, after resolving its parent.
@@ -943,7 +967,8 @@ impl FsContext {
         if dir.has_children()? {
             return Err(VfsError::DirectoryNotEmpty);
         }
-        directory.unlink(&entry.name(), true)
+        directory.unlink(&entry.name(), true)?;
+        Ok(entry)
     }
 
     /// Renames a file or directory to a new name, replacing the original file

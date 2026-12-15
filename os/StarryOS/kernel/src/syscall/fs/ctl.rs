@@ -653,49 +653,35 @@ pub fn sys_unlinkat(
     } else {
         dirfd
     };
-    let target_loc = with_fs(resolve_dirfd, |fs| Ok(fs.resolve_no_follow(&path)?)).ok();
-    let target_info = target_loc.as_ref().map(|loc| {
-        let (inode, parent_inode, name, abs_path) = crate::file::inotify::location_info(loc);
-        let is_dir = loc
-            .metadata()
-            .map(|metadata| metadata.node_type == NodeType::Directory)
-            .unwrap_or(false);
-        (inode, parent_inode, name, abs_path, is_dir)
-    });
+    let is_dir = flags & AT_REMOVEDIR as i32 != 0;
     let result = with_fs(resolve_dirfd, |fs| {
-        if flags & AT_REMOVEDIR as i32 != 0 {
-            fs.remove_dir(&path, &mutation_cred)?;
+        let removed = if is_dir {
+            fs.remove_dir_with_location(&path, &mutation_cred)?
         } else {
-            fs.remove_file(&path, &mutation_cred)?;
-        }
-        Ok(0)
+            fs.remove_file_with_location(&path, &mutation_cred)?
+        };
+        // Build the notification from the entry the VFS actually unlinked.
+        let (inode, parent_inode, name, abs_path) =
+            crate::file::inotify::location_info(&removed);
+        let target_destroyed = is_dir
+            || removed
+                .metadata()
+                .map(|metadata| metadata.nlink == 0)
+                .unwrap_or(true);
+        Ok((inode, parent_inode, name, abs_path, target_destroyed))
     });
-    let delete_notification = match (result.is_ok(), target_loc, target_info) {
-        (true, Some(loc), Some((inode, parent_inode, name, abs_path, is_dir))) => {
-            let target_destroyed = is_dir
-                || loc
-                    .metadata()
-                    .map(|metadata| metadata.nlink == 0)
-                    .unwrap_or(true);
-            drop(loc);
-            Some((inode, parent_inode, name, abs_path, is_dir, target_destroyed))
-        }
-        _ => None,
-    };
-    if let Some((inode, parent_inode, name, abs_path, is_dir, target_destroyed)) =
-        delete_notification
-    {
+    if let Ok((inode, parent_inode, name, abs_path, target_destroyed)) = &result {
         // Notify watchers only after the filesystem deletion has succeeded.
         crate::file::inotify::notify_delete_location(
-            inode,
-            parent_inode,
+            *inode,
+            *parent_inode,
             name.as_deref(),
-            &abs_path,
+            abs_path,
             is_dir,
-            target_destroyed,
+            *target_destroyed,
         );
     }
-    result
+    result.map(|_| 0)
 }
 
 #[cfg(target_arch = "x86_64")]
