@@ -84,6 +84,12 @@ yarn --cwd docs test:browser
 
 入口检查两个路由产物一致，运行仅监听 loopback 的生产预览，用固定历史数据验证真实图例交互、比较结果和下载的 CSV 字节，不读取线上历史，也不修改构建目录。端口冲突时设置 `BENCHMARK_PORT`，预览另一个已构建目录时设置 `BENCHMARK_BUILD_DIR`（例如先运行 `yarn --cwd docs build --out-dir /path/to/build`）。
 
+### PR 自动验证
+
+在 PR 的检查列表打开 **Docs PR / Verify Docs and benchmark dashboard**，确认 Job Summary 中的 `Tested PR head` 与 PR 最终 head SHA 一致，再核对 Docs 单测、Python 发布逻辑测试、生产构建和 Chrome 回归均已通过。旧 SHA 的 Actions 结果或本地测试不代表最终 head 已通过。此工作流不发布 Pages，也不运行 benchmark 配方。
+
+路径过滤按整个 PR 相对合并基点的累计差异判断，不只看最后一次提交。站点、测试及其直接输入变更才应触发；仅修改本目录的 README、未纳入站点的 `docs/design/` 或普通应用、配方源码不会触发。新增或迁移站点输入时，更新 `.github/workflows/docs-pr.yml` 的路径；增删或移动目录可见的应用或登记的配方时，同步更新相关 Docs 与元数据，确保同一个 PR 还增删或修改一项会命中的应用根元数据或精确存在性标记。标记本身的修改也会触发；路径过滤无法从普通源码的增删推断目录是否存在。
+
 ## 目录结构
 
 常用目录和文件如下：
