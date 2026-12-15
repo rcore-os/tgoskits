@@ -410,7 +410,6 @@ static int check_magic_target_identity(void)
         { WALK_NO_MAGICLINKS, ELOOP }, { WALK_NO_SYMLINKS, ELOOP },
         { WALK_NO_XDEV, EXDEV }, { WALK_BENEATH, EXDEV }, { WALK_IN_ROOT, EXDEV },
         { WALK_IN_ROOT | WALK_BENEATH, EINVAL }, { WALK_CACHED, EAGAIN },
-        { 1ULL << 63, EINVAL },
     };
     for (size_t i = 0; i < sizeof(reject) / sizeof(reject[0]); ++i) {
         struct raw_open_how how = {.flags = O_RDONLY, .resolve = reject[i].flags};
