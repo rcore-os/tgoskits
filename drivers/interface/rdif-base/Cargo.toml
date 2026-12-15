@@ -13,7 +13,7 @@ version = "0.9.1"
 
 [dependencies]
 async-trait = "0.1"
-rdif-def.workspace = true
+rdif-def = { workspace = true}
 thiserror.workspace = true
 paste.workspace = true
 

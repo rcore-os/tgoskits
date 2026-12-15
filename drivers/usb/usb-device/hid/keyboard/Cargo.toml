@@ -8,10 +8,10 @@ repository.workspace = true
 version = "0.1.1"
 
 [dependencies]
-crab-usb.workspace = true
+crab-usb = {workspace = true}
 keyboard-types = { version = "0.8.3", default-features = false }
 log.workspace = true
-usb-if.workspace = true
+usb-if = {workspace = true}
 anyhow = { workspace = true }
 
 [dev-dependencies]

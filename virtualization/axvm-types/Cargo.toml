@@ -12,5 +12,5 @@ description = "Shared base types for AxVM virtualization components"
 [dependencies]
 ax-cpumask = { workspace = true }
 ax-memory-addr = { workspace = true }
-bitflags.workspace = true
+bitflags = { workspace = true }
 thiserror = { workspace = true }

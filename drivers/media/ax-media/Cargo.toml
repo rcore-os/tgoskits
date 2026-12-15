@@ -9,6 +9,6 @@ repository.workspace = true
 ax-sync = { workspace = true, features = ["sleep"] }
 axpoll = { workspace = true }
 axpoll-set = { workspace = true }
-bitflags.workspace = true
+bitflags = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }

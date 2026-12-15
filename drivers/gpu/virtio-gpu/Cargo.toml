@@ -10,13 +10,13 @@ keywords = ["virtio", "gpu", "virgl", "no-std"]
 categories = ["hardware-support", "no-std"]
 
 [dependencies]
+bitflags.workspace = true
 rdif-display = { workspace = true, optional = true }
 rdif-gpu = { workspace = true, optional = true }
 log.workspace = true
 thiserror.workspace = true
 virtio-drivers = { workspace = true, features = ["alloc"] }
 zerocopy = { workspace = true, features = ["derive"] }
-bitflags.workspace = true
 
 [features]
 default = []

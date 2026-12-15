@@ -8,10 +8,10 @@ repository.workspace = true
 version = "0.1.1"
 
 [dependencies]
-crab-usb.workspace = true
+crab-usb = {workspace = true}
 log.workspace = true
-usb-if.workspace = true
-uvc-if.workspace = true
+usb-if = {workspace = true}
+uvc-if = {workspace = true}
 anyhow = { workspace = true }
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]

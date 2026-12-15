@@ -10,8 +10,8 @@ repository.workspace = true
 version = "0.13.2"
 
 [dependencies]
-dma-api.workspace = true
-rdif-base.workspace = true
+dma-api = {workspace = true}
+rdif-base = {workspace = true}
 thiserror.workspace = true
 
 [features]

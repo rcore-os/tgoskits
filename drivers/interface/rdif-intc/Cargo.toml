@@ -12,6 +12,6 @@ version = "0.16.1"
 [dependencies]
 cfg-if.workspace = true
 irq-framework = { workspace = true }
-rdif-base.workspace = true
+rdif-base = {workspace = true}
 
 [features]

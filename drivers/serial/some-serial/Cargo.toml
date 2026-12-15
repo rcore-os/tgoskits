@@ -11,10 +11,10 @@ repository.workspace = true
 version = "0.7.8"
 
 [dependencies]
+bitflags.workspace = true
 heapless.workspace = true
 rdif-serial.workspace = true
 thiserror.workspace = true
-bitflags.workspace = true
 tock-registers.workspace = true
 
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]

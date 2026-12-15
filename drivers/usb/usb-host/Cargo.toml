@@ -22,7 +22,7 @@ crossbeam = {version = "0.8", features = ["alloc"], default-features = false}
 crossbeam-skiplist = {version = "0.1", features = [
   "alloc",
 ], default-features = false}
-dma-api.workspace = true
+dma-api = {workspace = true}
 
 anyhow = { workspace = true }
 enum_dispatch.workspace = true
@@ -31,9 +31,9 @@ log.workspace = true
 mbarrier = "0.1"
 nb.workspace = true
 num_enum = {version = "0.7", default-features = false}
-thiserror.workspace = true
+thiserror = {workspace = true}
 trait-ffi.workspace = true
-usb-if.workspace = true
+usb-if = {workspace = true}
 xhci = "0.9"
 libusb1-sys = {version = "0.7", optional = true}
 tock-registers.workspace = true
