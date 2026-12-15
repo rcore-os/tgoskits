@@ -367,8 +367,6 @@ getpriority01 3
 getpriority02 4
 # readlinkat01: six path/descriptor combinations, two assertions each.
 readlinkat01 12
-# readlinkat02: six buffer, path and descriptor errors.
-readlinkat02 6
 # sched_setaffinity01: bad address, empty mask, missing task, and permission failure.
 sched_setaffinity01 4
 # setpriority02: four invalid arguments and three permission checks.

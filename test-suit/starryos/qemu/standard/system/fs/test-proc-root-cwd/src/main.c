@@ -455,6 +455,8 @@ static int check_magic_target_identity(void)
     int restricted_link = syscall(SYS_openat2, procfd, strrchr(fdlink, '/') + 1, &how, sizeof(how));
     MAGIC_CHECK(restricted_link >= 0 && fstat(restricted_link, &st) == 0 && S_ISLNK(st.st_mode));
     close(restricted_link);
+    /* musl substitutes a one-byte buffer for zero-length readlinkat. */
+    MAGIC_CHECK(syscall(SYS_readlinkat, linkfd, "", text, 0) == -1 && errno == EINVAL);
     ssize_t linklen = syscall(SYS_readlinkat, linkfd, "", text, sizeof(text) - 1);
     MAGIC_CHECK(linklen > 0);
     text[linklen] = '\0';

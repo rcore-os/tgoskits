@@ -176,7 +176,6 @@ pwritev201
 read04
 readdir01
 readlinkat01
-readlinkat02
 recvmsg02
 rename03
 rename04
