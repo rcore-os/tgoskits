@@ -121,6 +121,8 @@ impl NamespaceOutcome<InstallEffect> {
 pub enum RemoveEffect {
     Unchanged,
     Removed,
+    /// The removed binding exposed a distinct, proven object at the same slot.
+    Revealed(DirEntry),
     Indeterminate,
 }
 
@@ -492,16 +494,23 @@ impl DirNode {
             let _admission = authorize(entry)?;
             let _change = entry.begin_name_change()?;
             let mut outcome = self.ops.namespace_mut_ops()?.unlink_in(txn, &slot);
-            match outcome.effect {
+            match &outcome.effect {
                 RemoveEffect::Removed => {
                     entry.disconnect();
                     slot.publish(txn, None, false);
                     retire_directory(txn, entry);
                 }
-                RemoveEffect::Indeterminate => {
+                RemoveEffect::Revealed(next) if slot.is_fresh_binding(next) => {
+                    entry.disconnect();
+                    slot.publish(txn, Some(next.clone()), false);
+                    retire_directory(txn, entry);
+                }
+                RemoveEffect::Indeterminate | RemoveEffect::Revealed(_) => {
                     entry.end_binding(true);
                     slot.publish(txn, None, true);
                     retire_directory(txn, entry);
+                    let retired = mem::replace(&mut outcome.effect, RemoveEffect::Indeterminate);
+                    txn.access().defer_drop(retired);
                     outcome.status = Err(VfsError::Io);
                 }
                 RemoveEffect::Unchanged if outcome.status.is_ok() => {
@@ -579,7 +588,7 @@ impl DirNode {
             match (from.is_dir(), to.is_dir()) {
                 (true, false) => return Err(VfsError::NotADirectory),
                 (false, true) => return Err(VfsError::IsADirectory),
-                (true, true) if to.as_dir()?.has_children()? => {
+                (true, true) if to.as_dir()?.has_children_in(txn.access())? => {
                     return Err(VfsError::DirectoryNotEmpty);
                 }
                 _ => {}

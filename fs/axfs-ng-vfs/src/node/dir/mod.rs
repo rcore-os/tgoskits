@@ -408,6 +408,12 @@ pub trait DirNodeOps: NodeOps {
         Ok(has_children)
     }
 
+    /// Checks whether this held directory has children under the caller's
+    /// namespace guard. Layered implementations must propagate `access`.
+    fn has_children_in(&self, _access: crate::NamespaceAccess<'_>) -> VfsResult<bool> {
+        self.has_children()
+    }
+
     /// Returns the directory's mutation operations or the reason it cannot be changed.
     fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
         Err(VfsError::OperationNotPermitted)
@@ -988,6 +994,11 @@ impl DirNode {
     /// Returns whether the directory contains children.
     pub fn has_children(&self) -> VfsResult<bool> {
         self.ops.has_children()
+    }
+
+    /// Checks emptiness without reacquiring the namespace gate.
+    pub fn has_children_in(&self, access: crate::NamespaceAccess<'_>) -> VfsResult<bool> {
+        self.ops.has_children_in(access)
     }
 
     /// Creates a directory entry with all of its inode-specific information.
