@@ -59,13 +59,12 @@ pub(crate) fn assigned_scmi_smc(host: &Fdt, devices: &[HostDeviceAssignment]) ->
         }
         let function = node.get_property("arm,smc-id")?.get_u32()?;
         let mut channels = node.get_property("shmem")?.get_u32_iter();
-        let mailbox = host.get_by_phandle(channels.next()?.into())?;
-        let path = mailbox.path();
-        let mailbox_id = host.get_by_path_id(&path)?;
+        let mailbox_id = host.get_by_phandle_id(channels.next()?.into())?;
+        let path = host.path_of(mailbox_id);
         if channels.next().is_some()
             || !super::device::node_enabled(host, mailbox_id)
-            || !mailbox
-                .as_node()
+            || !host
+                .node(mailbox_id)?
                 .compatibles()
                 .any(|name| name == "arm,scmi-shmem")
         {
@@ -859,6 +858,8 @@ mod tests {
         node.set_property(prop_u32("arm,smc-id", 0x8200_0042));
         node.set_property(prop_u32("shmem", 3));
 
+        // Parse the published tree so phandles use the same index as boot.
+        let fdt = Fdt::from_bytes(fdt.encode().as_ref()).unwrap();
         let mut assignments = [HostDeviceAssignment {
             name: "/mailbox@4000".into(),
             base_gpa: 0x4000,
