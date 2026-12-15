@@ -184,7 +184,7 @@ impl DmaBufFile {
     }
 
     /// Physical base address.
-    #[cfg(any(feature = "jpeg", feature = "rknpu", feature = "rga"))]
+    #[cfg(any(feature = "rknpu", feature = "rga"))]
     pub fn phys_base(&self) -> usize {
         self.alloc.segment.physical_start.as_usize()
     }
