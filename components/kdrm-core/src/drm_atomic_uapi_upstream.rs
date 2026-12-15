@@ -2040,3 +2040,26 @@ pub unsafe extern "C" fn drm_mode_atomic_ioctl(
 
     ret
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{drm_mode_object_upstream::DRIVER_MODESET, test_support::TestDrm};
+
+    #[test]
+    fn atomic_ioctl_checks_device_support_before_client_capability() {
+        let mut device = TestDrm::new(DRIVER_MODESET | DRIVER_ATOMIC);
+        let dev = device.ptr();
+        let mut file = DrmFile::default();
+        // SAFETY: The device and file are private to this test. The empty
+        // integer record has no nested arrays. Neither invocation can begin
+        // a commit because the file has not enabled the atomic client cap.
+        unsafe {
+            let mut request: DrmModeAtomic = core::mem::zeroed();
+            let data = (&raw mut request).cast();
+            assert_eq!(drm_mode_atomic_ioctl(dev, data, &mut file), -EINVAL);
+            (*dev).driver_features &= !DRIVER_ATOMIC;
+            assert_eq!(drm_mode_atomic_ioctl(dev, data, &mut file), -EOPNOTSUPP);
+        }
+    }
+}
