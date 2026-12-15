@@ -344,7 +344,7 @@ fn preflight_direct_map_run(
     segment: PageSegment,
     size: usize,
     expected_flags: MappingFlags,
-) -> MmResult {
+) -> MmResult<usize> {
     // Only the root hardware actually loads can be revalidated; a switch through
     // any other table would leave the live translation with the old attributes.
     if aspace.page_table_root() != ax_hal::KernelMmu::read_kernel_page_table() {
@@ -446,12 +446,12 @@ fn transition_direct_map(
                         Err(MmError::BadState("kernel translation root changed"))
                     }
                 }
-                _ => preflight_direct_map_run(&aspace, segment, size, expected_flags),
+                _ => preflight_direct_map_run(&aspace, segment, size, expected_flags).map(|_| ()),
             };
             let index = match (claimed, preflight) {
                 (Some(index), Err(error)) => {
                     // The restore cannot even start, yet its leaves are still
-                    // non-cacheable, so the same disposition table quarantines it.
+                    // unavailable for write-back access, so the same disposition table quarantines it.
                     apply_record_disposition(
                         &mut aspace,
                         index,

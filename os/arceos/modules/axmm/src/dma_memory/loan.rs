@@ -7,8 +7,9 @@ use ax_hal::paging::{ArchPagingMeta, LeafReplacementScratch, RevokedLeafExtent};
 
 use super::{
     DIRECT_MAP_WRITE_BACK_FLAGS, DirectMapState, MmError, MmResult, MovableScratch,
-    SwitchDirection, SwitchOutcome, platform_ready, publish_write_back_contents_for_device,
-    run_size, transition_direct_map, verify_free_ram_run,
+    SwitchDirection, SwitchOutcome, kernel_aspace, kernel_aspace_initialized, platform_ready,
+    preflight_direct_map_run, publish_write_back_contents_for_device, run_size,
+    transition_direct_map, verify_free_ram_run,
 };
 
 enum Access {
@@ -62,10 +63,22 @@ impl LoanablePages {
         let segment = self.segment;
         let size = run_size(segment)?;
         verify_free_ram_run(segment.physical_start, size)?;
+        if !kernel_aspace_initialized() {
+            return Err(MmError::BadState("kernel address space is not initialized"));
+        }
+        // A guest can span gigabytes of large leaves. Size the reservation
+        // from the actual walk, then revalidate under the transaction lock.
+        // A concurrent change requiring more slots fails before the break.
+        let leaves = preflight_direct_map_run(
+            &kernel_aspace().lock_irqsave(),
+            segment,
+            size,
+            DIRECT_MAP_WRITE_BACK_FLAGS,
+        )?;
         let mut scratch = MovableScratch(LeafReplacementScratch::new());
         scratch
             .0
-            .try_reserve(segment.page_count.get())
+            .try_reserve(leaves)
             .map_err(|_| MmError::NoMemory)?;
         let mut withdrawn = None;
         // A failed or interrupted break must never release the backing.
@@ -99,6 +112,7 @@ impl LoanablePages {
         match outcome {
             SwitchOutcome::Applied => {
                 let extent = withdrawn.ok_or(MmError::BadState("missing direct-map withdrawal"))?;
+                log::info!("withdrew host WB mapping: {extent:?}");
                 self.access = Access::Withdrawn { extent, scratch };
                 Ok(())
             }
@@ -115,8 +129,9 @@ impl LoanablePages {
     /// # Safety
     ///
     /// The external owner must have stopped every CPU and DMA access, retired
-    /// its translations on all CPUs, and completed any required cache cleaning
-    /// and invalidation. These conditions must hold through the entire call.
+    /// its translations on all CPUs, and completed any non-coherent ownership
+    /// transfers. Remaining dirty lines must be normal write-back data in the
+    /// host coherency domain. These conditions must hold through the call.
     pub unsafe fn restore(&mut self) -> MmResult {
         let size = run_size(self.segment)?;
         let (extent, mut scratch) = match core::mem::replace(&mut self.access, Access::Quarantined)
@@ -134,8 +149,8 @@ impl LoanablePages {
             DirectMapState::Withdrawn,
             |table| {
                 // SAFETY: the range record has protected the same root and
-                // directories since withdrawal. The caller has retired external
-                // mappings and cache state. No host access is published yet.
+                // directories since withdrawal. No external mappings remain
+                // and no host access is published yet.
                 Some(unsafe {
                     table.restore_whole_leaves(extent, DIRECT_MAP_WRITE_BACK_FLAGS, &mut scratch.0)
                 })
@@ -143,6 +158,10 @@ impl LoanablePages {
         );
         match outcome {
             SwitchOutcome::Applied => {
+                // The restored VA is private to this owner until this call
+                // returns. Drain the coherent guest lines through it before
+                // the host can read the bytes or return them to the allocator.
+                publish_write_back_contents_for_device(self.segment.virtual_start.as_usize(), size);
                 self.access = Access::Host;
                 Ok(())
             }

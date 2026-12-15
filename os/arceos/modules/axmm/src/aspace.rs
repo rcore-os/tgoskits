@@ -393,7 +393,7 @@ impl AddrSpace {
         start_paddr: PhysAddr,
         size: usize,
         expected_flags: MappingFlags,
-    ) -> MmResult {
+    ) -> MmResult<usize> {
         if size == 0
             || !start_vaddr.is_aligned_4k()
             || !start_paddr.is_aligned_4k()
@@ -442,6 +442,7 @@ impl AddrSpace {
             ));
         }
 
+        let mut count = 0;
         let mut cursor = start_vaddr.as_usize();
         while cursor < end {
             let vaddr = VirtAddr::from_usize(cursor);
@@ -469,6 +470,7 @@ impl AddrSpace {
                     "direct-map leaf attributes are not the expected ones",
                 ));
             }
+            count += 1;
             cursor = leaf_end;
         }
 
@@ -490,7 +492,7 @@ impl AddrSpace {
                 ));
             }
         }
-        Ok(())
+        Ok(count)
     }
 
     /// Creates a new empty address space.
