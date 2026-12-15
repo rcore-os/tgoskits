@@ -588,8 +588,9 @@ unsafe fn prepare_objects(
     if count != 0 {
         let mut ids = Vec::<u32>::new();
         ids.try_reserve_exact(count).map_err(|_| -ENOMEM)?;
-        // SAFETY: The destination has capacity for all IDs. Publish the
-        // initialized length only after the entire user copy succeeds.
+        ids.resize(count, 0);
+        // SAFETY: The copy provider borrows initialized bytes. Resolve
+        // objects only after the entire input has been copied.
         unsafe {
             if copy_from_user(
                 ids.as_mut_ptr().cast(),
@@ -599,7 +600,6 @@ unsafe fn prepare_objects(
             {
                 return Err(-EFAULT);
             }
-            ids.set_len(count);
             let error = populate_lease_set(dev, file, &mut leases, &ids);
             if error != 0 {
                 return Err(error);
