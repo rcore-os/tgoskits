@@ -407,7 +407,7 @@ fn enrich_guest_config(
         return Ok(());
     };
 
-    parse_reserved_memory_regions(vm_create_config, dtb)?;
+    validate_reserved_memory(dtb)?;
     // Interrupt discovery needs the original FDT selectors. Address resolution
     // replaces them with MMIO mappings whose names need not be node paths.
     parse_vm_interrupt(vm_config, vm_create_config, dtb)?;

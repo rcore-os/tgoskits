@@ -425,9 +425,9 @@ fn should_skip_passthrough_node(
         })
 }
 
-pub fn parse_reserved_memory_regions(crate_cfg: &GuestConfig, dtb: &[u8]) -> AxVmResult {
+pub(super) fn validate_reserved_memory(dtb: &[u8]) -> AxVmResult {
     let tree = super::tree::FdtTree::from_bytes(dtb)?;
-    super::reserved::validate_configured(tree.inner(), crate_cfg)
+    super::reserved::validate(tree.inner())
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -823,7 +823,7 @@ mod tests {
     use crate::config::{AxVMConfig, AxVMConfigParams, PhysCpuList};
 
     #[test]
-    fn reserved_memory_outside_guest_ram_keeps_firmware_without_adding_mappings() {
+    fn unbacked_reservations_are_removed_without_adding_mappings() {
         let mut fdt = Fdt::new();
         let root = fdt.root_id();
         let reserved = fdt.add_node(root, Node::new("reserved-memory"));
@@ -837,14 +837,50 @@ mod tests {
         fdt.view_typed_mut(region)
             .unwrap()
             .set_regs(&[RegInfo::new(0x4000, Some(0x1000))]);
+        let dynamic = fdt.add_node(reserved, Node::new("dynamic"));
+        fdt.node_mut(dynamic)
+            .unwrap()
+            .set_property(prop_u32_list("size", &[0, 0x1000]));
+        let shared = fdt.add_node(reserved, Node::new("pool@2000"));
+        fdt.view_typed_mut(shared)
+            .unwrap()
+            .set_regs(&[RegInfo::new(0x2000, Some(0x2000))]);
         let cfg = GuestConfig::default();
         let bytes = super::update_provided_fdt(fdt.encode().as_ref(), None, &cfg).unwrap();
-        super::parse_reserved_memory_regions(&cfg, &bytes).unwrap();
-        let guest = Fdt::from_bytes(&bytes).unwrap();
-        super::super::reserved::validate_allocated(&guest, &[]).unwrap();
-        let retained = guest.get_by_path("/reserved-memory/buffer@4000").unwrap();
-        assert_eq!(retained.regs()[0].address, 0x4000);
-        assert_eq!(retained.regs()[0].size, Some(0x1000));
+        super::validate_reserved_memory(&bytes).unwrap();
+        let mut guest = super::super::tree::FdtTree::from_bytes(&bytes).unwrap();
+        assert!(
+            guest
+                .inner()
+                .get_by_path("/reserved-memory/buffer@4000")
+                .is_some()
+        );
+        let memory = [0x2000usize, 0x3000].map(|base| crate::VMMemoryRegion {
+            access: crate::GuestRamAccess::HostShared,
+            gpa: base.into(),
+            hpa: (base + 0x10000).into(),
+            hva: (base + 0x20000).into(),
+            size: 0x1000,
+        });
+        super::super::reserved::retain_backed(&mut guest, &memory).unwrap();
+        assert!(
+            guest
+                .inner()
+                .get_by_path("/reserved-memory/pool@2000")
+                .is_some()
+        );
+        assert!(
+            guest
+                .inner()
+                .get_by_path("/reserved-memory/dynamic")
+                .is_some()
+        );
+        assert!(
+            guest
+                .inner()
+                .get_by_path("/reserved-memory/buffer@4000")
+                .is_none()
+        );
 
         let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
             pass_through_devices: vec![HostDeviceAssignment {
@@ -857,8 +893,18 @@ mod tests {
         assert!(vm_cfg.pass_through_devices().is_empty());
         fdt.node_mut(region)
             .unwrap()
+            .set_property(prop_u32("phandle", 7));
+        let device = fdt.add_node(root, Node::new("consumer"));
+        fdt.node_mut(device)
+            .unwrap()
+            .set_property(prop_u32("memory-region", 7));
+        let mut referenced =
+            super::super::tree::FdtTree::from_bytes(fdt.encode().as_ref()).unwrap();
+        assert!(super::super::reserved::retain_backed(&mut referenced, &memory).is_err());
+        fdt.node_mut(region)
+            .unwrap()
             .set_property(prop_u32_list("reg", &[u32::MAX, u32::MAX, 0, 1]));
-        assert!(super::parse_reserved_memory_regions(&cfg, fdt.encode().as_ref()).is_err());
+        assert!(super::validate_reserved_memory(fdt.encode().as_ref()).is_err());
     }
 
     #[test]

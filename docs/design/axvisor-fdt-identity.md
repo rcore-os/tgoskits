@@ -48,7 +48,7 @@ ITS 允许多实例。`its::install_registers()` 先按 profile 路径绑定；�
 
 `/reserved-memory` 是 Guest 布局描述，不自动授权任何宿主物理区间。根据最终 RAM lease 校验固定/identity GPA 覆盖；动态 `size` 由客户机在其 RAM 内分配，不新增宿主映射。配置如需真实保留 RAM，必须引用由平台签发的 `AssignedRamLease`；见 [Stage-2 资源授权](axvisor-stage2-ownership.md)。
 
-保留区不等于物理授权，依据 [reserved-memory binding](https://raw.githubusercontent.com/devicetree-org/dt-schema/main/dtschema/schemas/reserved-memory/reserved-memory.yaml)。覆盖检查只诊断 Guest 布局，不提供映射证明。两种 profile 都由空 Stage-2 开始，确需访问额外区段时必须由实际资源 owner 授权。地址溢出、错误 `reg` 布局和不支持的地址转换继续报错。
+保留区不等于物理授权，依据 [reserved-memory binding](https://raw.githubusercontent.com/devicetree-org/dt-schema/main/dtschema/schemas/reserved-memory/reserved-memory.yaml)。输出设备树前，逐段检查静态节点的 `reg` 是否完全落在已授权的客户机 RAM 并集内。任意一段越界就移除整个节点，避免客户机驱动访问未映射的固件地址。若启用的设备仍引用该节点，则拒绝启动。两种 profile 都由空 Stage-2 开始，确需访问额外区段时必须由实际资源 owner 授权。地址溢出、错误 `reg` 布局和不支持的地址转换继续报错。
 
 ### 3.2 依赖与禁用
 

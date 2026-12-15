@@ -395,7 +395,7 @@ pub(crate) fn patch_guest_fdt_for_runtime(patch: GuestFdtRuntimePatch<'_>) -> Ax
     #[cfg(any(target_arch = "aarch64", test))]
     super::pci::install_pci_host(&mut tree, pci_host)?;
     super::disabled::validate_runtime(tree.inner(), crate_config)?;
-    super::reserved::validate_allocated(tree.inner(), memory_regions)?;
+    super::reserved::retain_backed(&mut tree, memory_regions)?;
     tree.validate_phandles()?;
     let bytes = tree.finish();
     Fdt::from_bytes(&bytes).map_err(|error| {
