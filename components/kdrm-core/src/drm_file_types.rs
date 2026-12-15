@@ -103,6 +103,7 @@ impl ClientName {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> [u8; Self::CAPACITY] {
         *self.0.lock()
     }
