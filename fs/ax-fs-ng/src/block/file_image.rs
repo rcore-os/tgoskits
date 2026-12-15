@@ -97,7 +97,6 @@ impl FsBlockDevice for FileImageDevice {
 
 #[cfg(all(test, feature = "native-resident", not(target_os = "none")))]
 mod tests {
-    use ax_runtime as _;
     use axfs_ng_vfs::{CreateAttr, CreateSpec, Mountpoint, NodePermission};
     use axfs_ramfs::{MemoryFs, MemoryKind};
 
