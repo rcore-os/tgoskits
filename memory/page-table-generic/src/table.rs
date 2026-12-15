@@ -2597,12 +2597,12 @@ fn validate_leaf_limit<T: TableMeta>(max_leaf_size: usize) -> PagingResult {
     Ok(())
 }
 
-/// What a whole-leaf transaction does with one captured leaf.
-enum LeafDecision<C> {
-    /// Install a leaf with this configuration once the old leaf is cleared.
-    Replace(C),
-    /// Leave the descriptor cleared after the break.
+/// Descriptor state accepted by one whole-leaf walk.
+enum LeafEdit<'a, C> {
+    Replace(&'a mut dyn FnMut(C) -> PagingResult<C>),
     Revoke,
+    /// Reuse vacant slots in the hierarchy retained by a completed withdrawal.
+    Restore(C),
 }
 
 /// A validated half-open request for a whole-leaf descriptor transaction.
@@ -2684,7 +2684,7 @@ fn collect_whole_leaves<T: TableMeta, A: FrameAllocator>(
     limit: VirtAddr,
     cursor: &mut VirtAddr,
     scratch: &mut LeafReplacementScratch<T>,
-    capture: &mut impl FnMut(PteConfigOf<T>) -> PagingResult<LeafDecision<PteConfigOf<T>>>,
+    edit: &mut LeafEdit<'_, PteConfigOf<T>>,
 ) -> PagingResult {
     let level_size = Frame::<T, A>::level_size(level);
     let is_dir = level > 1;
@@ -2702,13 +2702,18 @@ fn collect_whole_leaves<T: TableMeta, A: FrameAllocator>(
 
         // SAFETY: `virt_to_index` returns an index inside this frame.
         let entry = unsafe { entries.add(index).read() };
-        if entry.unused() || !entry.present() {
+        let vacant = entry.unused();
+        let restoring = matches!(edit, LeafEdit::Restore(_));
+        if vacant && !restoring || !vacant && !entry.present() {
             return Err(PagingError::not_mapped());
         }
-
-        let is_huge = entry.huge(is_dir);
         let entry_end = entry_base.checked_add(level_size);
-        if level == 1 || is_huge {
+        if vacant || level == 1 || entry.huge(is_dir) {
+            if restoring && (!vacant || level > T::MAX_BLOCK_LEVEL.max(1)) {
+                return Err(PagingError::hierarchy_error(
+                    "Withdrawn leaf slot is occupied or its directory is missing",
+                ));
+            }
             let leaf_end = entry_end
                 .ok_or_else(|| PagingError::address_overflow("Leaf replacement leaf end"))?;
             if entry_base < range.start_vaddr.as_usize() || leaf_end > range.end_vaddr.as_usize() {
@@ -2721,37 +2726,27 @@ fn collect_whole_leaves<T: TableMeta, A: FrameAllocator>(
                     "Leaf replacement range is not covered by consecutive live leaves",
                 ));
             }
-            let paddr = entry.paddr(is_dir);
-            let expected_paddr = range
-                .start_paddr
-                .as_usize()
-                .checked_add(entry_base - range.start_vaddr.as_usize())
-                .map(PhysAddr::from_usize)
-                .ok_or_else(|| {
-                    PagingError::address_overflow("Leaf replacement leaf physical address")
-                })?;
-            if paddr != expected_paddr {
+            let paddr = range.start_paddr + (entry_base - range.start_vaddr.as_usize());
+            if !vacant && entry.paddr(is_dir) != paddr {
                 return Err(PagingError::invalid_range(
                     "Leaf replacement leaf physical address does not match the request",
                 ));
             }
-            // The closure supplies the configuration only: the frame and the leaf
-            // level are re-supplied here and the result is checked, so a
-            // replacement cannot redirect the mapping or change the leaf form.
-            let next = match capture(entry.config(is_dir))? {
-                LeafDecision::Replace(config) => {
-                    let next = T::P::new_page(paddr, config, is_huge);
-                    if !next.present()
-                        || next.huge(is_dir) != is_huge
-                        || next.paddr(is_dir) != paddr
-                    {
-                        return Err(PagingError::hierarchy_error(
-                            "Replacement descriptor does not describe the requested leaf",
-                        ));
-                    }
-                    Some(next)
+            let config = match edit {
+                LeafEdit::Replace(replace) => Some(replace(entry.config(is_dir))?),
+                LeafEdit::Revoke => None,
+                LeafEdit::Restore(config) => Some(*config),
+            };
+            let next = if let Some(config) = config {
+                let next = T::P::new_page(paddr, config, is_dir);
+                if !next.present() || next.huge(is_dir) != is_dir || next.paddr(is_dir) != paddr {
+                    return Err(PagingError::hierarchy_error(
+                        "Replacement descriptor does not describe the requested leaf",
+                    ));
                 }
-                LeafDecision::Revoke => None,
+                Some(next)
+            } else {
+                None
             };
             // SAFETY: `index` is inside this frame, so the address is non-null.
             let leaf = unsafe { core::ptr::NonNull::new_unchecked(entries.add(index)) };
@@ -2773,7 +2768,7 @@ fn collect_whole_leaves<T: TableMeta, A: FrameAllocator>(
             VirtAddr::from_usize(child_limit),
             cursor,
             scratch,
-            capture,
+            edit,
         )?;
     }
     Ok(())
@@ -2808,7 +2803,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         &mut self,
         range: &WholeLeafRange,
         scratch: &mut LeafScratchGuard<'_, T>,
-        mut capture: impl FnMut(PteConfigOf<T>) -> PagingResult<LeafDecision<PteConfigOf<T>>>,
+        mut edit: LeafEdit<'_, PteConfigOf<T>>,
         before_break: impl FnOnce(),
         operation: &'static str,
     ) -> Result<(), LeafReplacementError> {
@@ -2825,7 +2820,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
             range.end_vaddr,
             &mut cursor,
             &mut **scratch,
-            &mut capture,
+            &mut edit,
         ) {
             return Err(LeafReplacementError::NotStarted(error));
         }
@@ -2989,30 +2984,76 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         self.begin_whole_leaf_break(
             &range,
             &mut scratch,
-            |config| replacement(config).map(LeafDecision::Replace),
+            LeafEdit::Replace(&mut replacement),
             before_break,
             "replace_whole_leaf_attributes",
         )?;
 
-        // Make: the pre-make invalidation is complete, so the new descriptors
-        // may become visible.
+        Self::publish_whole_leaves(&range, &scratch)
+    }
+
+    fn publish_whole_leaves(
+        range: &WholeLeafRange,
+        scratch: &LeafReplacementScratch<T>,
+    ) -> Result<(), LeafReplacementError> {
         for (leaf, replacement) in scratch.slots() {
-            // Only a revocation captures a leaf without a replacement, and a
-            // revocation never reaches this phase, so the `None` arm documents
-            // the invariant instead of describing a reachable state.
             if let Some(replacement) = replacement {
-                // SAFETY: same live descriptor, cleared and invalidated above.
+                // SAFETY: the exclusive walk retained each slot once. It is
+                // still vacant and the break invalidation has completed.
                 unsafe { leaf.as_ptr().write(replacement) };
             }
         }
+        T::flush_after_make(range.start_vaddr, range.size)
+            .map_err(LeafReplacementError::Unconfirmed)
+    }
 
-        if let Err(error) = T::flush_after_make(start_vaddr, size) {
-            // The new leaves are installed and the pre-make invalidation
-            // completed, but the publication could not be confirmed.
-            return Err(LeafReplacementError::Unconfirmed(error));
+    /// Reinstalls a withdrawn linear extent with a caller-approved configuration.
+    ///
+    /// Rewalks the retained directories without allocating or splitting leaves.
+    /// No descriptor is written until the entire extent is vacant and fits the
+    /// scratch space. A failed publication must quarantine the backing.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have kept this exact root and its covered hierarchy alive
+    /// with the same directories since withdrawal, exclusive writer access and no other
+    /// aliases. It must own the frames, have stopped all users (including DMA),
+    /// completed cache maintenance and invalidations in every other translation
+    /// domain, and verified that `config` is valid for the full extent. No agent
+    /// may access the range until publication is confirmed. A failed publication
+    /// forbids reuse of the extent, including through the new mapping.
+    pub unsafe fn restore_whole_leaves(
+        &mut self,
+        revoked: RevokedLeafExtent<T>,
+        config: PteConfigOf<T>,
+        scratch: &mut LeafReplacementScratch<T>,
+    ) -> Result<(), LeafReplacementError> {
+        let mut scratch = LeafScratchGuard::new(scratch);
+        if self.root_paddr() != revoked.root_paddr {
+            return Err(LeafReplacementError::NotStarted(
+                PagingError::hierarchy_error("Withdrawal belongs to a different root"),
+            ));
         }
-
-        Ok(())
+        let range = whole_leaf_range::<T>(revoked.vaddr, revoked.paddr, revoked.size)
+            .map_err(LeafReplacementError::NotStarted)?;
+        let mut cursor = revoked.vaddr;
+        collect_whole_leaves(
+            &mut self.root,
+            Frame::<T, A>::PT_LEVEL,
+            &range,
+            range.end_vaddr,
+            &mut cursor,
+            &mut scratch,
+            &mut LeafEdit::Restore(config),
+        )
+        .map_err(LeafReplacementError::NotStarted)?;
+        if cursor != range.end_vaddr || scratch.len() != revoked.leaves {
+            return Err(LeafReplacementError::NotStarted(
+                PagingError::hierarchy_error("Withdrawn leaf layout changed"),
+            ));
+        }
+        T::prepare_break_before_make().map_err(LeafReplacementError::NotStarted)?;
+        Self::publish_whole_leaves(&range, &scratch)
     }
 
     /// Withdraws every live leaf covering `start_vaddr..start_vaddr + size` as
@@ -3046,8 +3087,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     /// describing the original mapping. A failed break flush returns
     /// [`LeafReplacementError::Unconfirmed`] with every captured leaf already
     /// cleared and left cleared: the extent must be retired permanently and must
-    /// not be returned to an allocator. This API offers no retry and no restore
-    /// entry point, and an `Unconfirmed` call yields no [`RevokedLeafExtent`] that
+    /// not be returned to an allocator. An `Unconfirmed` call yields no [`RevokedLeafExtent`] that
     /// could be used to put the extent back. Only the caller's own stop/reset of
     /// every user followed by a fresh mapping decision that re-proves exclusivity
     /// can establish a new mapping.
@@ -3066,10 +3106,8 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     ///   any other page table, or of device DMA that reached the same physical
     ///   memory through another root; retiring those is a separate owner decision
     ///   made above this layer;
-    /// - anything can be put back: no preimage is retained and there is no
-    ///   restore entry point. Reinstalling a mapping is a new mapping decision
-    ///   that must revalidate the hierarchy and provide the same
-    ///   break-before-make ordering;
+    /// - the caller may restore the mapping: [`Self::restore_whole_leaves`]
+    ///   requires a fresh quiescence and cache handoff proof;
     /// - the withdrawal still holds later: the value observes one call. It
     ///   describes the table only while the same owner keeps this root identity,
     ///   keeps the hierarchy exclusive and does not remap the range through this
@@ -3127,9 +3165,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         self.begin_whole_leaf_break(
             &range,
             &mut scratch,
-            |_: PteConfigOf<T>| -> PagingResult<LeafDecision<PteConfigOf<T>>> {
-                Ok(LeafDecision::Revoke)
-            },
+            LeafEdit::Revoke,
             before_break,
             "revoke_whole_leaves",
         )?;
@@ -3158,8 +3194,8 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
 /// The value owns no memory and hands out no descriptor handle: the mapped data
 /// frames, every page-table frame and every byte of the hierarchy remain with
 /// their owners. Reusing or freeing the named extent therefore still requires
-/// the caller's own quiescence and shootdown proof, and there is no restore
-/// path: see [`PageTableRef::revoke_whole_leaves`].
+/// the caller's own quiescence and shootdown proof, including when using
+/// [`PageTableRef::restore_whole_leaves`].
 ///
 /// It describes the page table only while the same owner keeps this root
 /// identity, keeps the hierarchy exclusive and does not remap the extent through

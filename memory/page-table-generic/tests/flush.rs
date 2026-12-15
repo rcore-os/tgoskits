@@ -870,8 +870,23 @@ fn whole_leaf_revocation_withdraws_the_whole_extent() {
     // The transaction released and allocated no page-table frame.
     assert_eq!(allocator.allocated_count(), frames_before);
 
-    // The retained directories make the same path reusable at no cost.
-    map_two_pages(&mut page_table, first, physical);
+    // SAFETY: this test owns the entire idle hierarchy and the simulated
+    // frames have no users outside this table.
+    unsafe {
+        page_table.restore_whole_leaves(
+            revoked,
+            (MappingFlags::READ | MappingFlags::WRITE).into(),
+            &mut scratch,
+        )
+    }
+    .unwrap();
+    assert_eq!(REPLACE_PUBLICATIONS.load(Ordering::Relaxed), 1);
+    assert_eq!(REPLACE_BREAKS.load(Ordering::Relaxed), 1);
+    assert!(scratch.is_empty());
+    assert_eq!(
+        page_table.query(first + REPLACE_PAGE).unwrap().0,
+        physical + REPLACE_PAGE
+    );
     assert_eq!(allocator.allocated_count(), frames_before);
     assert_eq!(page_table.query(first).unwrap().0, physical);
 
@@ -896,6 +911,15 @@ fn whole_leaf_revocation_withdraws_the_whole_extent() {
     assert!(!page_table.is_mapped(block_vaddr));
     assert!(page_table.is_mapped(first));
     assert_eq!(allocator.allocated_count(), frames_before);
+
+    // SAFETY: the block remains withdrawn under the same exclusive test root.
+    unsafe {
+        page_table.restore_whole_leaves(block, MappingFlags::READ.into(), &mut block_scratch)
+    }
+    .unwrap();
+    assert_eq!(page_table.query(block_vaddr).unwrap().0, block_paddr);
+    assert_eq!(allocator.allocated_count(), frames_before);
+    assert_eq!(REPLACE_PUBLICATIONS.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -1054,6 +1078,38 @@ fn whole_leaf_revocation_rejects_incomplete_requests_before_any_change() {
     assert_eq!(REPLACE_HOOKS.load(Ordering::Relaxed), 0);
     assert_eq!(REPLACE_PREPARES.load(Ordering::Relaxed), 0);
     assert_eq!(REPLACE_BREAKS.load(Ordering::Relaxed), 0);
+    assert_eq!(REPLACE_PUBLICATIONS.load(Ordering::Relaxed), 0);
+    assert!(scratch.is_empty());
+}
+
+#[test]
+fn restoring_a_withdrawn_range_checks_the_last_slot_before_publishing() {
+    let _lock = FLUSH_TEST_LOCK.lock().unwrap();
+    reset_replace_state();
+    let mut table = PageTable::<ReplaceMeta, Fram4k>::new(Fram4k).unwrap();
+    let first = VirtAddr::from_usize(REPLACE_KERNEL_VA);
+    let physical = PhysAddr::from_usize(0x40_0000);
+    map_two_pages(&mut table, first, physical);
+    let mut scratch = LeafReplacementScratch::new();
+    scratch.try_reserve(2).unwrap();
+    // SAFETY: the synthetic hierarchy is exclusive, with no translation users.
+    let extent = unsafe {
+        table.revoke_whole_leaves(first, physical, 2 * REPLACE_PAGE, &mut scratch, || {})
+    }
+    .unwrap();
+    let second = first + REPLACE_PAGE;
+    let other = physical + 3 * REPLACE_PAGE;
+    table
+        .map_page(second, other, REPLACE_PAGE, MappingFlags::READ.into())
+        .unwrap();
+    reset_replace_state();
+    // SAFETY: the same directories remain exclusive. The second leaf is
+    // occupied, but no page is active and the withdrawn frames have no aliases.
+    let result =
+        unsafe { table.restore_whole_leaves(extent, MappingFlags::READ.into(), &mut scratch) };
+    assert!(matches!(result, Err(LeafReplacementError::NotStarted(_))));
+    assert!(!table.is_mapped(first));
+    assert_eq!(table.query(second).unwrap().0, other);
     assert_eq!(REPLACE_PUBLICATIONS.load(Ordering::Relaxed), 0);
     assert!(scratch.is_empty());
 }

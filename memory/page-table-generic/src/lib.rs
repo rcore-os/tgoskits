@@ -24,8 +24,8 @@ pub type PteConfigOf<T> = <<T as TableMeta>::P as PageTableEntry>::PteConfig;
 
 /// Failure of a whole-leaf descriptor transaction.
 ///
-/// Both [`PageTableRef::replace_whole_leaf_attributes`] and
-/// [`PageTableRef::revoke_whole_leaves`] report through this type. The variants
+/// [`PageTableRef::replace_whole_leaf_attributes`], [`PageTableRef::revoke_whole_leaves`]
+/// and [`PageTableRef::restore_whole_leaves`] report through this type. The variants
 /// differ in whether the page table still describes the original mapping, so a
 /// caller must never treat them interchangeably.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
