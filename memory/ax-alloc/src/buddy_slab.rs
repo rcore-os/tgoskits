@@ -221,7 +221,7 @@ impl GlobalAllocator {
     /// allocated region.
     pub fn alloc(&self, layout: Layout) -> AllocResult<NonNull<u8>> {
         let result =
-            crate::retry_after_registered_reclaim(crate::layout_reclaim_pages(layout), || {
+            crate::ReclaimPolicy::OnFailure.run(crate::layout_reclaim_pages(layout), || {
                 let _heap = self.heap_gate.lock_irqsave();
                 self.inner.alloc(layout).map_err(AllocError::from)
             });
@@ -257,9 +257,9 @@ impl GlobalAllocator {
         let requested_pages = request.count.get();
         // Each attempt hands back the blocks it already took, without holding
         // the backend lock, before the reclaim callback runs.
-        let storage = crate::retry_after_registered_reclaim(requested_pages, || {
-            self.attempt_pages(&request)
-        })?;
+        let storage = request
+            .reclaim
+            .run(requested_pages, || self.attempt_pages(&request))?;
         Ok(OwnedPages::new(
             self,
             request.usage,

@@ -529,6 +529,7 @@ fn whole_request(request: &PageRequest, count: NonZeroUsize, alignment: usize) -
         physical_boundary: None,
         layout: PageLayout::Contiguous,
         usage: request.usage,
+        reclaim: request.reclaim,
     }
 }
 
@@ -896,6 +897,7 @@ mod tests {
             physical_boundary: None,
             layout: PageLayout::Contiguous,
             usage: UsageKind::Dma,
+            reclaim: ax_alloc::ReclaimPolicy::OnFailure,
         }
     }
 

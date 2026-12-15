@@ -27,6 +27,7 @@ fn request() -> PageRequest {
         physical_boundary: None,
         layout: PageLayout::Contiguous,
         usage: UsageKind::Dma,
+        reclaim: ax_alloc::ReclaimPolicy::OnFailure,
     }
 }
 

@@ -35,6 +35,15 @@ pub enum PageLayout {
     Scatter,
 }
 
+/// Whether a failed placement may initiate global page reclaim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReclaimPolicy {
+    /// Retry a complete allocation after bounded reclaim.
+    OnFailure,
+    /// Probe one candidate without evicting unrelated cached pages.
+    Never,
+}
+
 /// One page allocation request.
 ///
 /// Both alignments are byte alignments and must be powers of two of at least
@@ -73,6 +82,8 @@ pub struct PageRequest {
     pub layout: PageLayout,
     /// Usage the allocation is accounted against.
     pub usage: UsageKind,
+    /// Reclaim belongs to the entire search when a request has alternatives.
+    pub reclaim: ReclaimPolicy,
 }
 
 impl PageRequest {
@@ -87,6 +98,7 @@ impl PageRequest {
             physical_boundary: None,
             layout: PageLayout::Contiguous,
             usage,
+            reclaim: ReclaimPolicy::OnFailure,
         }
     }
 

@@ -20,9 +20,7 @@ use core::{
 use strum::{IntoStaticStr, VariantArray};
 
 const PAGE_SIZE: usize = 0x1000;
-#[cfg(any(buddy_slab, test))]
 const MIN_RECLAIM_PAGES: usize = 16;
-#[cfg(any(buddy_slab, test))]
 const MAX_RECLAIM_ATTEMPTS: usize = 4;
 
 /// A function that tries to reclaim physical pages (e.g. by evicting
@@ -74,7 +72,6 @@ pub fn try_page_reclaim(num_pages: usize) -> usize {
     reclaim_fn.map_or(0, |f| f(num_pages))
 }
 
-#[cfg(any(buddy_slab, test))]
 pub(crate) fn retry_after_page_reclaim<T>(
     target_pages: usize,
     mut attempt: impl FnMut() -> AllocResult<T>,
@@ -101,12 +98,13 @@ pub(crate) fn retry_after_page_reclaim<T>(
     Err(AllocError::NoMemory)
 }
 
-#[cfg(buddy_slab)]
-pub(crate) fn retry_after_registered_reclaim<T>(
-    target_pages: usize,
-    attempt: impl FnMut() -> AllocResult<T>,
-) -> AllocResult<T> {
-    retry_after_page_reclaim(target_pages, attempt, try_page_reclaim)
+impl ReclaimPolicy {
+    fn run<T>(self, pages: usize, mut attempt: impl FnMut() -> AllocResult<T>) -> AllocResult<T> {
+        match self {
+            Self::OnFailure => retry_after_page_reclaim(pages, attempt, try_page_reclaim),
+            Self::Never => attempt(),
+        }
+    }
 }
 
 #[cfg(buddy_slab)]
@@ -122,7 +120,38 @@ mod page;
 /// itself. The type is independent of the page backend, so the request field
 /// exists in every build.
 pub use ax_memory_addr::PhysicalBoundary;
-pub use page::{OwnedPages, PageLayout, PageRequest, PageSegment, Placement};
+pub use page::{OwnedPages, PageLayout, PageRequest, PageSegment, Placement, ReclaimPolicy};
+
+/// Search alternative placements for a single allocation before reclaiming.
+///
+/// `candidates` must reproduce the placements in the same order, each for
+/// the same transfer. Return `None` from `attempt` only for a placement miss.
+/// A terminal error can be returned as `Some(Err(error))`. The first request
+/// supplies the reclaim policy and target. An empty search never runs reclaim.
+pub fn allocate_from_candidates<I, T>(
+    candidates: impl Fn() -> I,
+    mut attempt: impl FnMut(PageRequest) -> Option<T>,
+) -> Option<T>
+where
+    I: IntoIterator<Item = PageRequest>,
+{
+    let mut initial = candidates().into_iter().peekable();
+    let request = *initial.peek()?;
+    let mut first = Some(initial);
+    request
+        .reclaim
+        .run(request.count.get(), || {
+            first
+                .take()
+                .unwrap_or_else(|| candidates().into_iter().peekable())
+                .find_map(|mut candidate| {
+                    candidate.reclaim = ReclaimPolicy::Never;
+                    attempt(candidate)
+                })
+                .ok_or(AllocError::NoMemory)
+        })
+        .ok()
+}
 
 /// Test-only counting wrapper around the selected backend allocator.
 ///

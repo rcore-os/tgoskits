@@ -219,9 +219,11 @@ impl DirectDma {
         layout: Layout,
     ) -> Result<DmaAllocHandle, DmaError> {
         let plan = DirectPagePlan::new(&self.windows, constraints, layout)?;
-        allocate_nc(layout, plan.page_requests(), |segment| {
-            plan.map_segment(segment)
-        })
+        allocate_nc(
+            layout,
+            || plan.page_requests(),
+            |segment| plan.map_segment(segment),
+        )
     }
 
     /// Allocates the independent bounce pages of one streaming mapping.
@@ -573,9 +575,9 @@ fn narrower<T: Ord>(bounds: Option<T>, requested: Option<T>) -> Option<T> {
 
 /// Acquire one canonical NC run, then validate its device-specific translation
 /// before publishing either address.
-pub(super) fn allocate_nc(
+pub(super) fn allocate_nc<I: IntoIterator<Item = ax_alloc::PageRequest>>(
     layout: Layout,
-    requests: impl IntoIterator<Item = ax_alloc::PageRequest>,
+    requests: impl Fn() -> I,
     map: impl FnOnce(ax_alloc::PageSegment) -> Result<dma_api::DmaAddr, DmaError>,
 ) -> Result<DmaAllocHandle, DmaError> {
     // The record is reserved before the platform installs the mapping: no
@@ -583,16 +585,14 @@ pub(super) fn allocate_nc(
     // an extent that no release path can find.
     let mut record: Box<MaybeUninit<CoherentMapping>> =
         Box::try_new_uninit().map_err(|_| DmaError::NoMemory)?;
-    let owner = requests
-        .into_iter()
-        .find_map(
-            |request| match crate::klib::dma_alloc_non_cacheable(request) {
-                Err(KlibError::NoMemory) => None,
-                result => Some(result),
-            },
-        )
-        .ok_or(DmaError::NoMemory)?
-        .map_err(non_cacheable_error)?;
+    let owner = ax_alloc::allocate_from_candidates(requests, |request| {
+        match crate::klib::dma_alloc_non_cacheable(request) {
+            Err(KlibError::NoMemory) => None,
+            result => Some(result),
+        }
+    })
+    .ok_or(DmaError::NoMemory)?
+    .map_err(non_cacheable_error)?;
     let segment = owner.segment();
     // The extent comes from the platform, so its shape is revalidated instead of
     // trusted: a shorter, discontiguous or unaligned run cannot carry this

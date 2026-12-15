@@ -194,59 +194,35 @@ impl<'a> DirectPagePlan<'a> {
     /// Allocates the planned pages and returns their owner with the device
     /// address of the first transferred byte.
     ///
-    /// Every window that can serve the transfer is tried once, in candidate
-    /// order. A contiguous request is served by one block, and an attempt only
-    /// counts when that block is a real contiguous segment and the window set
-    /// accepts its device address; otherwise the owner of that attempt is
-    /// dropped, which returns its pages to the allocator, before the next window
-    /// is tried. There is no unbounded retry, the owner is never turned into bare
-    /// addresses, and a rejection found while translating a block is kept as the
-    /// result.
-    ///
-    /// When no window yields a legal request at all, the result is
-    /// [`DmaError::NoMemory`]: an empty candidate list is not diagnosed further,
-    /// so "no window could carry the transfer" and "the pages are exhausted"
-    /// both end there.
-    ///
-    /// The returned pages are uninitialized: this planner allocates and
-    /// translates, but the device ownership and the initialization belong to the
-    /// caller, which must initialize the pages before publishing them.
+    /// Each pass visits all eligible windows before reclaim. Only a block
+    /// whose device translation succeeds is returned. An unsuccessful owner
+    /// drops before the next candidate is tried.
     pub fn allocate(&self) -> Result<(OwnedPages, DmaAddr), DmaError> {
-        let allocator = global_allocator();
         let mut rejected = None;
-        for request in self.page_requests() {
-            match allocator.allocate_pages(request) {
-                Ok(pages) => {
-                    // A contiguous request is served by one block, and only a
-                    // contiguous segment describes the planned transfer.
-                    let Some(segment) = pages.contiguous_segment() else {
-                        continue;
-                    };
-                    match self.map_segment(segment) {
-                        // The owner is handed over untouched, so the caller keeps
-                        // the release duty that `Drop` implements.
-                        Ok(dma_addr) => return Ok((pages, dma_addr)),
-                        Err(error) => rejected = Some(error),
+        ax_alloc::allocate_from_candidates(
+            || self.page_requests(),
+            |request| {
+                let pages = match global_allocator().allocate_pages(request) {
+                    Ok(pages) => pages,
+                    Err(AllocError::NoMemory) => return None,
+                    Err(AllocError::NotInitialized) => return Some(Err(DmaError::NoMemory)),
+                    Err(_) => {
+                        return Some(Err(DmaError::DirectLengthTooLarge {
+                            len: self.transfer.get(),
+                        }));
+                    }
+                };
+                let segment = pages.contiguous_segment()?;
+                match self.map_segment(segment) {
+                    Ok(address) => Some(Ok((pages, address))),
+                    Err(error) => {
+                        rejected = Some(error);
+                        None
                     }
                 }
-                // Out of pages, or no page backend at all: another window may
-                // still have memory for this transfer.
-                Err(AllocError::NoMemory | AllocError::NotInitialized) => {}
-                Err(_) => {
-                    // Every request this planner builds satisfies the checks in
-                    // `new` and in the page request itself, but the page backend
-                    // also refuses a block order above its own maximum. That is a
-                    // length limit rather than a shortage, so it is not reported
-                    // as out-of-memory.
-                    return Err(DmaError::DirectLengthTooLarge {
-                        len: self.transfer.get(),
-                    });
-                }
-            }
-        }
-        // A rejection found while translating a block is the useful diagnostic.
-        // Without one the planner only knows that it obtained no DMA memory.
-        Err(rejected.unwrap_or(DmaError::NoMemory))
+            },
+        )
+        .unwrap_or_else(|| Err(rejected.unwrap_or(DmaError::NoMemory)))
     }
 
     /// Builds the request for one window candidate, or `None` when the candidate
@@ -304,6 +280,7 @@ impl<'a> DirectPagePlan<'a> {
             physical_boundary: boundary,
             layout: PageLayout::Contiguous,
             usage: UsageKind::Dma,
+            reclaim: ax_alloc::ReclaimPolicy::OnFailure,
         })
     }
 }
@@ -402,6 +379,17 @@ mod tests {
             2,
             "a window whose residue is not a whole page cannot serve a page block"
         );
+
+        // A placement miss in the first window must not evict clean pages
+        // while the second window can still satisfy this transfer.
+        let selected = ax_alloc::allocate_from_candidates(
+            || plan.page_requests(),
+            |candidate| {
+                assert_eq!(candidate.reclaim, ax_alloc::ReclaimPolicy::Never);
+                (candidate.placement == requests[1].placement).then_some(candidate.placement)
+            },
+        );
+        assert_eq!(selected, Some(requests[1].placement));
 
         let first = requests[0];
         assert_eq!(first.count, nz(1));

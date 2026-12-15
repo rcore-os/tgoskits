@@ -72,6 +72,7 @@ fn page_request(constraints: DmaConstraints, layout: Layout) -> Result<PageReque
         physical_boundary: None,
         layout: PageLayout::Contiguous,
         usage: UsageKind::Dma,
+        reclaim: ax_alloc::ReclaimPolicy::OnFailure,
     })
 }
 
@@ -267,13 +268,17 @@ impl DmaOp for KlibDma {
         let request = page_request(constraints, layout)?;
         let count = request.count;
         let align = request.physical_alignment;
-        let handle = direct::allocate_nc(layout, [request], |segment| {
-            if segment.page_count != count {
-                return Err(DmaError::MappingFailed);
-            }
-            validate_allocated_segment(segment, constraints, align)?;
-            Ok(segment_dma_addr(segment))
-        })?;
+        let handle = direct::allocate_nc(
+            layout,
+            || [request],
+            |segment| {
+                if segment.page_count != count {
+                    return Err(DmaError::MappingFailed);
+                }
+                validate_allocated_segment(segment, constraints, align)?;
+                Ok(segment_dma_addr(segment))
+            },
+        )?;
         // SAFETY: the validated run is exclusive and has not been published.
         unsafe { handle.as_ptr().write_bytes(0, layout.size()) };
         Ok(handle)
