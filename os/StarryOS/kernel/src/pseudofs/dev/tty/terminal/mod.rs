@@ -15,7 +15,7 @@ pub mod ldisc;
 pub mod termios;
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone, AnyBitPattern, bytemuck::NoUninit)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, AnyBitPattern, bytemuck::NoUninit)]
 pub struct WindowSize {
     pub ws_row: u16,
     pub ws_col: u16,

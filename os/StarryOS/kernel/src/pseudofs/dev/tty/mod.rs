@@ -37,10 +37,7 @@ use crate::{
     device::DeviceDriver,
     mm::{VmMutPtr, VmPtr},
     sync::{Mutex, RawSpinLock},
-    task::{
-        PgidNumber, PidView, Process, current_user_task, send_signal_to_process_group,
-        send_signal_to_process_group_ref,
-    },
+    task::{PgidNumber, PidView, Process, current_user_task, send_signal_to_process_group_ref},
 };
 
 const TCIFLUSH: usize = 0;
@@ -343,14 +340,12 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                         *guard = window_size;
                         old
                     };
-                    // Match Linux tty_do_resize(): notify the foreground process
-                    // group via SIGWINCH so TUI applications (e.g. ratatui) can
-                    // re-layout when the user resizes the host terminal.
-                    let changed =
-                        old.ws_row != window_size.ws_row || old.ws_col != window_size.ws_col;
-                    if changed && let Some(pg) = self.terminal.job_control.foreground() {
-                        let _ = send_signal_to_process_group(
-                            pg.pgid_number(),
+                    // Linux compares the full winsize, including pixel dimensions.
+                    if old != window_size
+                        && let Some(pg) = self.terminal.job_control.foreground()
+                    {
+                        let _ = send_signal_to_process_group_ref(
+                            &pg,
                             Some(SignalInfo::new_kernel(Signo::SIGWINCH)),
                         );
                     }
