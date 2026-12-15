@@ -154,7 +154,6 @@ pub(crate) unsafe fn put_user<T: Copy>(dst: *mut T, value: T) -> i32 {
 }
 
 // upstream: drm_mode_object.c __drm_mode_object_add()
-
 /// # Safety
 ///
 /// - `dev` must point to an active, valid `DrmDevice` with initialized `mode_config.objects`.
@@ -195,7 +194,6 @@ pub unsafe extern "C" fn __drm_mode_object_add(
 }
 
 // upstream: drm_mode_object.c drm_mode_object_add()
-
 /// # Safety
 ///
 /// `dev` must point to an active `DrmDevice`, and `obj` must point to a valid `DrmModeObject`.
@@ -209,7 +207,6 @@ pub unsafe extern "C" fn drm_mode_object_add(
 }
 
 // upstream: drm_mode_object.c drm_mode_object_register()
-
 /// # Safety
 ///
 /// `dev` must point to an active `DrmDevice`, and `obj` must point to a previously allocated `DrmModeObject`.
@@ -224,7 +221,6 @@ pub unsafe extern "C" fn drm_mode_object_register(dev: *mut DrmDevice, obj: *mut
 }
 
 // upstream: drm_mode_object.c drm_mode_object_unregister()
-
 /// # Safety
 ///
 /// `dev` must point to an active `DrmDevice`, and `object` must point to a valid registered `DrmModeObject`.
@@ -249,7 +245,6 @@ pub unsafe extern "C" fn drm_mode_object_unregister(
 }
 
 // upstream: drm_mode_object.c drm_mode_object_lease_required()
-
 pub extern "C" fn drm_mode_object_lease_required(r#type: u32) -> bool {
     matches!(
         r#type,
@@ -258,7 +253,6 @@ pub extern "C" fn drm_mode_object_lease_required(r#type: u32) -> bool {
 }
 
 // upstream: drm_mode_object.c __drm_mode_object_find()
-
 /// # Safety
 ///
 /// `dev` must point to an active `DrmDevice`, and `file_priv` (if non-null) must point to a valid `DrmFile`.
@@ -296,7 +290,6 @@ pub unsafe extern "C" fn __drm_mode_object_find(
 }
 
 // upstream: drm_mode_object.c drm_mode_object_find()
-
 /// # Safety
 ///
 /// `dev` must point to an active `DrmDevice`, and `file_priv` (if non-null) must point to a valid `DrmFile`.
@@ -311,7 +304,6 @@ pub unsafe extern "C" fn drm_mode_object_find(
 }
 
 // upstream: drm_mode_object.c drm_mode_object_put()
-
 /// # Safety
 ///
 /// `obj` must point to an active `DrmModeObject` with a non-zero reference count.
@@ -326,7 +318,6 @@ pub unsafe extern "C" fn drm_mode_object_put(obj: *mut DrmModeObject) {
 }
 
 // upstream: drm_mode_object.c drm_mode_object_get()
-
 /// # Safety
 ///
 /// `obj` must point to an active `DrmModeObject`.
@@ -341,7 +332,6 @@ pub unsafe extern "C" fn drm_mode_object_get(obj: *mut DrmModeObject) {
 }
 
 // upstream: drm_mode_object.c drm_object_attach_property()
-
 /// # Safety
 ///
 /// - `obj` must point to an initialized `DrmModeObject` whose `properties` field points to a valid, mutable `DrmObjectProperties`.
@@ -381,7 +371,6 @@ pub unsafe extern "C" fn drm_object_attach_property(
 }
 
 // upstream: drm_mode_object.c drm_object_property_set_value()
-
 /// # Safety
 ///
 /// - `obj` must point to a valid `DrmModeObject` whose `properties` points to a valid `DrmObjectProperties`.
@@ -461,7 +450,6 @@ unsafe fn __drm_object_property_get_value(
 }
 
 // upstream: drm_mode_object.c drm_object_property_get_value()
-
 /// # Safety
 ///
 /// - `obj` must point to a valid `DrmModeObject`.
@@ -480,7 +468,6 @@ pub unsafe extern "C" fn drm_object_property_get_value(
 }
 
 // upstream: drm_mode_object.c drm_object_property_get_default_value()
-
 /// # Safety
 ///
 /// - `obj` must point to a valid `DrmModeObject`.
@@ -499,7 +486,6 @@ pub unsafe extern "C" fn drm_object_property_get_default_value(
 }
 
 // upstream: drm_mode_object.c drm_object_immutable_property_get_value()
-
 /// # Safety
 ///
 /// - `obj` must point to a valid `DrmModeObject`.
@@ -520,7 +506,6 @@ pub unsafe extern "C" fn drm_object_immutable_property_get_value(
 }
 
 // upstream: drm_mode_object.c drm_mode_object_get_properties()
-
 /// # Safety
 ///
 /// - `obj` must point to a valid `DrmModeObject` with initialized `properties`.
@@ -637,7 +622,6 @@ pub(crate) unsafe fn modeset_lock_all_scope(
 }
 
 // upstream: drm_mode_object.c drm_mode_obj_get_properties_ioctl()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid `DrmDevice`.
@@ -682,7 +666,6 @@ pub unsafe extern "C" fn drm_mode_obj_get_properties_ioctl(
 }
 
 // upstream: drm_mode_object.c drm_mode_obj_find_prop_id()
-
 /// # Safety
 ///
 /// - `obj` must point to a valid `DrmModeObject` with initialized `properties`.
@@ -806,7 +789,6 @@ unsafe fn set_property_atomic(
 }
 
 // upstream: drm_mode_object.c drm_mode_obj_set_property_ioctl()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid `DrmDevice`.

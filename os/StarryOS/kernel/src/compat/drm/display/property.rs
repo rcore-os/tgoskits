@@ -189,7 +189,6 @@ fn drm_property_flags_valid(flags: u32) -> bool {
 }
 
 // upstream: drm_property.c drm_property_create()
-
 /// # Safety
 ///
 /// - `dev` must be non-null and point to a live, initialized `DrmDevice`.
@@ -238,7 +237,6 @@ pub unsafe extern "C" fn drm_property_create(
 }
 
 // upstream: drm_property.c drm_property_create_enum()
-
 /// # Safety
 ///
 /// - `dev` must be non-null and point to an initialized, live `DrmDevice`.
@@ -279,7 +277,6 @@ pub unsafe extern "C" fn drm_property_create_enum(
 }
 
 // upstream: drm_property.c drm_property_create_bitmask()
-
 /// # Safety
 ///
 /// - `dev` must be non-null and point to an initialized, live `DrmDevice`.
@@ -353,7 +350,6 @@ unsafe fn property_create_range(
 }
 
 // upstream: drm_property.c drm_property_create_range()
-
 /// # Safety
 ///
 /// - `dev` must point to an initialized, live `DrmDevice`.
@@ -371,7 +367,6 @@ pub unsafe extern "C" fn drm_property_create_range(
 }
 
 // upstream: drm_property.c drm_property_create_signed_range()
-
 /// # Safety
 ///
 /// - `dev` must point to an initialized, live `DrmDevice`.
@@ -397,7 +392,6 @@ pub unsafe extern "C" fn drm_property_create_signed_range(
 }
 
 // upstream: drm_property.c drm_property_create_object()
-
 /// # Safety
 ///
 /// - `dev` must point to an initialized, live `DrmDevice`.
@@ -429,7 +423,6 @@ pub unsafe extern "C" fn drm_property_create_object(
 }
 
 // upstream: drm_property.c drm_property_create_bool()
-
 /// # Safety
 ///
 /// - `dev` must point to an initialized, live `DrmDevice`.
@@ -445,7 +438,6 @@ pub unsafe extern "C" fn drm_property_create_bool(
 }
 
 // upstream: drm_property.c drm_property_add_enum()
-
 /// # Safety
 ///
 /// - `property` must be non-null and point to an initialized, live `DrmProperty` of type ENUM or BITMASK.
@@ -543,7 +535,6 @@ unsafe extern "C" fn drm_property_free_blob(kref: *mut Kref) {
 }
 
 // upstream: drm_property.c drm_property_create_blob()
-
 /// # Safety
 ///
 /// - `dev` must be non-null and point to an initialized, live `DrmDevice`.
@@ -626,7 +617,6 @@ pub(crate) unsafe fn build_blob(
 }
 
 // upstream: drm_property.c drm_property_blob_put()
-
 /// # Safety
 ///
 /// - `blob` may be null (no-op).
@@ -643,7 +633,6 @@ pub unsafe extern "C" fn drm_property_blob_put(blob: *mut DrmPropertyBlob) {
 }
 
 // upstream: drm_property.c drm_property_blob_get()
-
 /// # Safety
 ///
 /// - `blob` must be non-null, properly aligned, and point to a live `DrmPropertyBlob` with a non-zero reference count.
@@ -657,7 +646,6 @@ pub unsafe extern "C" fn drm_property_blob_get(blob: *mut DrmPropertyBlob) -> *m
 }
 
 // upstream: drm_property.c drm_property_lookup_blob()
-
 /// # Safety
 ///
 /// - `dev` must be non-null and point to an initialized, live `DrmDevice`.
@@ -678,7 +666,6 @@ pub unsafe extern "C" fn drm_property_lookup_blob(
 }
 
 // upstream: drm_property.c drm_property_replace_blob()
-
 /// # Safety
 ///
 /// - `blob` must be non-null, properly aligned, and point to a pointer slot holding either null or a live `DrmPropertyBlob` reference. Caller must ensure exclusive access to `*blob`.
@@ -707,7 +694,6 @@ pub unsafe extern "C" fn drm_property_replace_blob(
 }
 
 // upstream: drm_property.c drm_property_replace_blob_from_id()
-
 /// # Safety
 ///
 /// - `dev` must be non-null and point to an initialized, live `DrmDevice`.
@@ -856,7 +842,6 @@ impl OpenFile {
 }
 
 // upstream: drm_property.c drm_property_change_valid_get()
-
 /// # Safety
 ///
 /// - `property` must be non-null and point to an initialized, live `DrmProperty`.
@@ -917,7 +902,6 @@ pub unsafe extern "C" fn drm_property_change_valid_get(
 }
 
 // upstream: drm_property.c drm_property_change_valid_put()
-
 /// # Safety
 ///
 /// - `property` must be non-null and point to an initialized, live `DrmProperty`.

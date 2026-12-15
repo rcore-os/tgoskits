@@ -152,7 +152,6 @@ unsafe fn obj_to_fb(obj: *mut DrmModeObject) -> *mut DrmFramebuffer {
 }
 
 // upstream: drm_framebuffer.c drm_framebuffer_check_src_coords()
-
 /// # Safety
 ///
 /// `fb` must point to a valid, initialized `DrmFramebuffer` whose `width` and
@@ -194,7 +193,6 @@ pub unsafe extern "C" fn drm_framebuffer_check_src_coords(
 }
 
 // upstream: drm_framebuffer.c drm_mode_addfb()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid, live `DrmDevice`.
@@ -248,7 +246,6 @@ pub unsafe extern "C" fn drm_mode_addfb(
 }
 
 // upstream: drm_framebuffer.c drm_mode_addfb_ioctl()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid, live `DrmDevice`.
@@ -357,7 +354,6 @@ fn framebuffer_check(info: &DrmFormatInfo, r: &DrmModeFbCmd2) -> i32 {
 }
 
 // upstream: drm_framebuffer.c drm_internal_framebuffer_create()
-
 /// # Safety
 ///
 /// - `dev` must point to an initialized `DrmDevice` with valid `mode_config.funcs->fb_create`.
@@ -431,7 +427,6 @@ pub unsafe extern "C" fn drm_internal_framebuffer_create(
 }
 
 // upstream: drm_framebuffer.c drm_mode_addfb2()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid, live `DrmDevice`.
@@ -478,7 +473,6 @@ pub unsafe extern "C" fn drm_mode_addfb2(
 }
 
 // upstream: drm_framebuffer.c drm_mode_addfb2_ioctl()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid, live `DrmDevice` supporting KMS mode config.
@@ -573,7 +567,6 @@ unsafe fn drm_mode_closefb(fb: *mut DrmFramebuffer, file_priv: *mut DrmFile) -> 
 }
 
 // upstream: drm_framebuffer.c drm_mode_rmfb()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid, live `DrmDevice`.
@@ -632,7 +625,6 @@ pub unsafe extern "C" fn drm_mode_rmfb(
 }
 
 // upstream: drm_framebuffer.c drm_mode_rmfb_ioctl()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid, live `DrmDevice`.
@@ -650,7 +642,6 @@ pub unsafe extern "C" fn drm_mode_rmfb_ioctl(
 }
 
 // upstream: drm_framebuffer.c drm_mode_closefb_ioctl()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid, live `DrmDevice`.
@@ -687,7 +678,6 @@ pub unsafe extern "C" fn drm_mode_closefb_ioctl(
 }
 
 // upstream: drm_framebuffer.c drm_mode_getfb()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid, live `DrmDevice`.
@@ -759,7 +749,6 @@ pub unsafe extern "C" fn drm_mode_getfb(
 }
 
 // upstream: drm_framebuffer.c drm_mode_getfb2_ioctl()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid, live `DrmDevice`.
@@ -898,7 +887,6 @@ pub unsafe extern "C" fn drm_mode_getfb2_ioctl(
 }
 
 // upstream: drm_framebuffer.c drm_mode_dirtyfb_ioctl()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid, live `DrmDevice`.
@@ -996,7 +984,6 @@ pub unsafe extern "C" fn drm_mode_dirtyfb_ioctl(
 }
 
 // upstream: drm_framebuffer.c drm_fb_release()
-
 /// # Safety
 ///
 /// `priv_` must point to a valid, live `DrmFile` being closed and released. Caller must ensure
@@ -1058,7 +1045,6 @@ unsafe fn list_move_tail_raw(entry: *mut ListHead, head: *mut ListHead) {
 }
 
 // upstream: drm_framebuffer.c drm_framebuffer_free()
-
 /// # Safety
 ///
 /// `kref` must point to the `base.refcount` member embedded inside an allocated `DrmFramebuffer`.
@@ -1083,7 +1069,6 @@ pub unsafe extern "C" fn drm_framebuffer_free(kref: *mut Kref) {
 }
 
 // upstream: drm_framebuffer.c drm_framebuffer_init()
-
 /// # Safety
 ///
 /// - `dev` must point to an initialized `DrmDevice` with initialized `mode_config`.
@@ -1208,7 +1193,6 @@ unsafe fn copy_comm(fb: *mut DrmFramebuffer) {
 }
 
 // upstream: drm_framebuffer.c drm_framebuffer_lookup()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid, live `DrmDevice`.
@@ -1231,7 +1215,6 @@ pub unsafe extern "C" fn drm_framebuffer_lookup(
 }
 
 // upstream: drm_framebuffer.c drm_framebuffer_unregister_private()
-
 /// # Safety
 ///
 /// `fb` must point to a valid, live `DrmFramebuffer` being unregistered. Caller must ensure
@@ -1247,7 +1230,6 @@ pub unsafe extern "C" fn drm_framebuffer_unregister_private(fb: *mut DrmFramebuf
 }
 
 // upstream: drm_framebuffer.c drm_framebuffer_cleanup()
-
 /// # Safety
 ///
 /// `fb` must point to a valid, initialized `DrmFramebuffer` whose `dev` pointer is live.
@@ -1528,7 +1510,6 @@ unsafe fn legacy_remove_locked(dev: *mut DrmDevice, fb: *mut DrmFramebuffer) {
 }
 
 // upstream: drm_framebuffer.c drm_framebuffer_remove()
-
 /// # Safety
 ///
 /// `fb` must be null or point to a valid, initialized `DrmFramebuffer`. If non-null, caller must

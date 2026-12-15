@@ -57,7 +57,6 @@ pub fn drm_rect_init(r: &mut DrmRect, x: i32, y: i32, width: i32, height: i32) {
 }
 
 // upstream: drm_rect.c drm_rect_intersect()
-
 /// # Safety
 ///
 /// - `r1` must be non-null, properly aligned, and point to an initialized `DrmRect` valid for reads and writes.
@@ -90,7 +89,6 @@ fn clip_scaled(src: i32, dst: i32, clip: &mut i32) -> u32 {
 }
 
 // upstream: drm_rect.c drm_rect_clip_scaled()
-
 /// # Safety
 ///
 /// - `src` and `dst` must each be non-null, properly aligned, and point to an initialized `DrmRect` valid for reads and writes.
@@ -154,7 +152,6 @@ fn drm_calc_scale(src: i32, dst: i32) -> i32 {
 }
 
 // upstream: drm_rect.c drm_rect_calc_hscale()
-
 /// # Safety
 ///
 /// - `src` and `dst` must each be non-null, properly aligned, and point to an initialized `DrmRect` valid for reads.
@@ -181,7 +178,6 @@ pub unsafe extern "C" fn drm_rect_calc_hscale(
 }
 
 // upstream: drm_rect.c drm_rect_calc_vscale()
-
 /// # Safety
 ///
 /// - `src` and `dst` must each be non-null, properly aligned, and point to an initialized `DrmRect` valid for reads.
@@ -208,7 +204,6 @@ pub unsafe extern "C" fn drm_rect_calc_vscale(
 }
 
 // upstream: drm_rect.c drm_rect_rotate()
-
 /// # Safety
 ///
 /// - `r` must be non-null, properly aligned, and point to an initialized `DrmRect` valid for reads and writes.
@@ -258,7 +253,6 @@ pub unsafe extern "C" fn drm_rect_rotate(r: *mut DrmRect, width: i32, height: i3
 }
 
 // upstream: drm_rect.c drm_rect_rotate_inv()
-
 /// # Safety
 ///
 /// - `r` must be non-null, properly aligned, and point to an initialized `DrmRect` valid for reads and writes.

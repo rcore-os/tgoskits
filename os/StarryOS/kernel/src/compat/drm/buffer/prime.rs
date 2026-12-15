@@ -102,7 +102,6 @@ pub static DRM_GEM_PRIME_DMABUF_OPS: DmaBufOps = DmaBufOps {
 };
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_dmabuf_export()
-
 /// # Safety
 /// `dev` must point to a live `DrmDevice`. `exp_info` must be non-null and point to an initialized
 /// `DmaBufExportInfo` whose `r#priv` field points to a live `DrmGemObject` associated with `dev`.
@@ -135,7 +134,6 @@ pub unsafe extern "C" fn drm_gem_dmabuf_export(
 }
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_dmabuf_release()
-
 /// # Safety
 /// If `dma_buf` is non-null, it must be a `DmaBuf` created by `drm_gem_dmabuf_export` undergoing its
 /// final release. Calling this consumes the device and GEM object references taken at export time.
@@ -323,7 +321,6 @@ unsafe fn drm_gem_map_dma_buf(
 pub fn unmap_direct(_attach: *mut DmaBufAttachment, _segments: MappedSegments, _direction: c_int) {}
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_prime_export()
-
 /// # Safety
 /// `obj` must be a live referenced GEM object with an initialized reservation and device. The
 /// caller must serialize export metadata through the device object-name mutex.
@@ -354,7 +351,6 @@ pub unsafe extern "C" fn drm_gem_prime_export(obj: *mut DrmGemObject, flags: c_i
 }
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_is_prime_exported_dma_buf()
-
 /// # Safety
 /// If `dev` or `dma_buf` is null, returns false. Otherwise both must be live objects.
 /// If `dma_buf` was exported by this module, its `r#priv` must point to an initialized `DrmGemObject`.
@@ -381,7 +377,6 @@ pub unsafe extern "C" fn drm_gem_is_prime_exported_dma_buf(
 }
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_prime_import_dev()
-
 /// # Safety
 /// `dev` and `dma_buf` must be live referenced objects. `attach_dev` must identify a valid
 /// DMA device accepted by the exporter. Call from blockable task context; the returned GEM
@@ -436,7 +431,6 @@ pub unsafe extern "C" fn drm_gem_prime_import_dev(
 }
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_prime_import()
-
 /// # Safety
 /// `dev` and `dma_buf` must be live referenced objects. The device DMA owner must remain
 /// available during import; the returned GEM owns a successful attachment.

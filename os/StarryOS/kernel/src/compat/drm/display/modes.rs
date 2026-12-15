@@ -55,7 +55,6 @@ fn name_str(name: &[c_char; 32]) -> &str {
 }
 
 // upstream: drm_modes.c drm_mode_create()
-
 /// # Safety
 ///
 /// `_dev` may be null or point to a valid [`DrmDevice`]. If allocation succeeds, the returned
@@ -70,7 +69,6 @@ pub unsafe extern "C" fn drm_mode_create(_dev: *mut DrmDevice) -> *mut DrmDispla
 }
 
 // upstream: drm_modes.c drm_mode_destroy()
-
 /// # Safety
 ///
 /// `mode` may be null, or must point to a valid [`DrmDisplayMode`] previously allocated via
@@ -85,7 +83,6 @@ pub unsafe extern "C" fn drm_mode_destroy(_dev: *mut DrmDevice, mode: *mut DrmDi
 }
 
 // upstream: drm_modes.c drm_mode_probed_add()
-
 /// # Safety
 ///
 /// - `connector` must point to a valid, initialized [`DrmConnector`] with a valid `dev` pointer
@@ -132,7 +129,6 @@ const CVT_RB_H_BLANK: i32 = 160;
 const CVT_RB_VFPORCH: i32 = 3;
 
 // upstream: drm_modes.c drm_cvt_mode()
-
 /// # Safety
 ///
 /// `dev` may be null or point to a valid [`DrmDevice`]. If allocation succeeds, returns a newly
@@ -310,7 +306,6 @@ fn khz2picos(a: i32) -> u32 {
 }
 
 // upstream: drm_modes.c drm_mode_set_name()
-
 /// # Safety
 ///
 /// `mode` must point to a valid, properly aligned, and writable [`DrmDisplayMode`].
@@ -333,7 +328,6 @@ pub unsafe extern "C" fn drm_mode_set_name(mode: *mut DrmDisplayMode) {
 }
 
 // upstream: drm_modes.c drm_mode_vrefresh()
-
 /// # Safety
 ///
 /// `mode` must point to a valid, properly aligned, and initialized [`DrmDisplayMode`] that remains
@@ -377,7 +371,6 @@ pub unsafe extern "C" fn drm_mode_vrefresh(mode: *const DrmDisplayMode) -> i32 {
 }
 
 // upstream: drm_modes.c drm_mode_get_hv_timing()
-
 /// # Safety
 ///
 /// - `mode` must point to a valid, initialized [`DrmDisplayMode`] readable for the duration of the call.
@@ -400,7 +393,6 @@ pub unsafe extern "C" fn drm_mode_get_hv_timing(
 }
 
 // upstream: drm_modes.c drm_mode_set_crtcinfo()
-
 /// # Safety
 ///
 /// `p` may be null or must point to a valid, properly aligned, and writable [`DrmDisplayMode`].
@@ -468,7 +460,6 @@ pub unsafe extern "C" fn drm_mode_set_crtcinfo(p: *mut DrmDisplayMode, adjust_fl
 }
 
 // upstream: drm_modes.c drm_mode_copy()
-
 /// # Safety
 ///
 /// - `dst` must point to a valid, properly aligned, writable [`DrmDisplayMode`].
@@ -492,7 +483,6 @@ pub unsafe extern "C" fn drm_mode_copy(dst: *mut DrmDisplayMode, src: *const Drm
 }
 
 // upstream: drm_modes.c drm_mode_init()
-
 /// # Safety
 ///
 /// - `dst` must point to a properly aligned, writable memory location of at least `size_of::<DrmDisplayMode>()`.
@@ -508,7 +498,6 @@ pub unsafe extern "C" fn drm_mode_init(dst: *mut DrmDisplayMode, src: *const Drm
 }
 
 // upstream: drm_modes.c drm_mode_duplicate()
-
 /// # Safety
 ///
 /// - `dev` may be null or point to a valid [`DrmDevice`].
@@ -568,7 +557,6 @@ fn drm_mode_match_aspect_ratio(m1: &DrmDisplayMode, m2: &DrmDisplayMode) -> bool
 }
 
 // upstream: drm_modes.c drm_mode_match()
-
 /// # Safety
 ///
 /// If non-null, `mode1` and `mode2` must point to valid, properly aligned, and readable [`DrmDisplayMode`] objects.
@@ -605,7 +593,6 @@ pub unsafe extern "C" fn drm_mode_match(
 }
 
 // upstream: drm_modes.c drm_mode_equal()
-
 /// # Safety
 ///
 /// If non-null, `mode1` and `mode2` must point to valid, properly aligned, and readable [`DrmDisplayMode`] objects.
@@ -628,7 +615,6 @@ pub unsafe extern "C" fn drm_mode_equal(
 }
 
 // upstream: drm_modes.c drm_mode_equal_no_clocks()
-
 /// # Safety
 ///
 /// If non-null, `mode1` and `mode2` must point to valid, properly aligned, and readable [`DrmDisplayMode`] objects.
@@ -647,7 +633,6 @@ pub unsafe extern "C" fn drm_mode_equal_no_clocks(
 }
 
 // upstream: drm_modes.c drm_mode_equal_no_clocks_no_stereo()
-
 /// # Safety
 ///
 /// If non-null, `mode1` and `mode2` must point to valid, properly aligned, and readable [`DrmDisplayMode`] objects.
@@ -691,7 +676,6 @@ fn drm_mode_validate_basic(mode: &DrmDisplayMode) -> DrmModeStatus {
 }
 
 // upstream: drm_modes.c drm_mode_validate_driver()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid, initialized [`DrmDevice`] whose `mode_config.funcs` table is valid and live.
@@ -716,7 +700,6 @@ pub unsafe extern "C" fn drm_mode_validate_driver(
 }
 
 // upstream: drm_modes.c drm_mode_validate_size()
-
 /// # Safety
 ///
 /// `mode` must point to a valid, properly aligned, and readable [`DrmDisplayMode`].
@@ -784,7 +767,6 @@ fn drm_mode_status_name(status: DrmModeStatus) -> Option<&'static core::ffi::CSt
 }
 
 // upstream: drm_modes.c drm_get_mode_status_name()
-
 /// # Safety
 ///
 /// This function is safe to call with any [`DrmModeStatus`] value. It returns a pointer to a
@@ -802,7 +784,6 @@ pub unsafe extern "C" fn drm_get_mode_status_name(status: DrmModeStatus) -> *con
 }
 
 // upstream: drm_modes.c drm_mode_prune_invalid()
-
 /// # Safety
 ///
 /// - `dev` may be null or point to the valid [`DrmDevice`] owning the modes in `mode_list`.
@@ -872,7 +853,6 @@ fn drm_mode_compare(a: &DrmDisplayMode, b: &DrmDisplayMode) -> i64 {
 }
 
 // upstream: drm_modes.c drm_mode_sort() (list_sort is a stable merge sort)
-
 /// # Safety
 ///
 /// `mode_list` must point to a valid, circular doubly-linked [`ListHead`] containing [`DrmDisplayMode`]
@@ -913,7 +893,6 @@ unsafe fn list_move_tail_raw(entry: *mut ListHead, head: *mut ListHead) {
 }
 
 // upstream: drm_modes.c drm_connector_list_update()
-
 /// # Safety
 ///
 /// - `connector` must point to a valid, initialized [`DrmConnector`] with a valid `dev` pointer
@@ -983,7 +962,6 @@ pub unsafe extern "C" fn drm_connector_list_update(connector: *mut DrmConnector)
 }
 
 // upstream: drm_modes.c drm_mode_convert_to_umode()
-
 /// # Safety
 ///
 /// - `out` must point to a valid, properly aligned, writable [`DrmModeModeinfo`].
@@ -1041,7 +1019,6 @@ fn strscpy_pad(dst: &mut [c_char; 32], src: &[c_char; 32]) {
 }
 
 // upstream: drm_modes.c drm_mode_convert_umode()
-
 /// # Safety
 ///
 /// - `dev` must point to a valid, initialized [`DrmDevice`].
@@ -1098,7 +1075,6 @@ pub unsafe extern "C" fn drm_mode_convert_umode(
 }
 
 // upstream: drm_modes.c drm_set_preferred_mode()
-
 /// # Safety
 ///
 /// `connector` must point to a valid, initialized [`DrmConnector`] whose `probed_modes` list is valid

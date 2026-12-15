@@ -136,7 +136,6 @@ pub(crate) fn drm_minor_acquire(id: u32) -> Option<core::ptr::NonNull<DrmMinor>>
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_minor_release()
-
 /// # Safety
 ///
 /// `minor` must be null or point to a valid `DrmMinor` acquired via `drm_minor_acquire`.
@@ -153,7 +152,6 @@ pub unsafe extern "C" fn drm_minor_release(minor: *mut DrmMinor) {
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_enter()
-
 /// # Safety
 ///
 /// - `dev` must be null or point to an active `DrmDevice`.
@@ -172,14 +170,12 @@ pub unsafe extern "C" fn drm_dev_enter(dev: *mut DrmDevice, idx: *mut c_int) -> 
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_exit()
-
 /// # Safety
 ///
 /// Caller should pass the cookie `_idx` returned by matching `drm_dev_enter`.
 pub unsafe extern "C" fn drm_dev_exit(_idx: c_int) {}
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_unplug()
-
 /// # Safety
 ///
 /// `dev` must be null or point to an active, initialized `DrmDevice`.
@@ -206,7 +202,6 @@ pub unsafe extern "C" fn drm_dev_unplug(dev: *mut DrmDevice) {
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_set_dma_dev()
-
 /// # Safety
 ///
 /// `dev` must be null or point to an active `DrmDevice`.
@@ -221,7 +216,6 @@ pub unsafe extern "C" fn drm_dev_set_dma_dev(dev: *mut DrmDevice, dma_dev: *mut 
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_wedged_event()
-
 /// # Safety
 ///
 /// If `_dev` is non-null, it must point to an active `DrmDevice`.
@@ -276,7 +270,6 @@ unsafe fn drm_dev_init(dev: *mut DrmDevice, driver: *const DrmDriver, parent: *m
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c __devm_drm_dev_alloc()
-
 /// # Safety
 ///
 /// - `driver` must point to a valid `DrmDriver` that outlives the returned device container.
@@ -311,7 +304,6 @@ pub unsafe extern "C" fn __devm_drm_dev_alloc(
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c __drm_dev_alloc()
-
 /// # Safety
 ///
 /// - `driver` must point to a valid `DrmDriver` that outlives the returned device container.
@@ -346,7 +338,6 @@ pub unsafe extern "C" fn __drm_dev_alloc(
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_alloc()
-
 /// # Safety
 ///
 /// `driver` must point to a valid `DrmDriver` that outlives the allocated `DrmDevice`.
@@ -396,7 +387,6 @@ unsafe extern "C" fn drm_dev_release(refcount: *mut Kref) {
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_get()
-
 /// # Safety
 ///
 /// If `dev` is non-null, it must point to an active `DrmDevice` with a positive reference count.
@@ -411,7 +401,6 @@ pub unsafe extern "C" fn drm_dev_get(dev: *mut DrmDevice) -> *mut DrmDevice {
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_put()
-
 /// # Safety
 ///
 /// If `dev` is non-null, it must point to an active `DrmDevice` with a positive reference count.
@@ -425,7 +414,6 @@ pub unsafe extern "C" fn drm_dev_put(dev: *mut DrmDevice) {
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_put_dev()
-
 /// # Safety
 ///
 /// If `dev` is non-null, it must point to an active `DrmDevice` with a positive reference count.
@@ -437,7 +425,6 @@ pub unsafe extern "C" fn drm_put_dev(dev: *mut DrmDevice) {
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drmm_cgroup_register_region()
-
 /// # Safety
 ///
 /// If `_dev` is non-null, it must point to an active `DrmDevice`.
@@ -450,7 +437,6 @@ pub unsafe extern "C" fn drmm_cgroup_register_region(
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_register()
-
 /// # Safety
 ///
 /// `dev` must point to an initialized `DrmDevice` with a non-null `driver`.
@@ -471,7 +457,7 @@ pub unsafe extern "C" fn drm_dev_register(dev: *mut DrmDevice, flags: c_ulong) -
         let need_global = crate::compat::drm::session::file::drm_dev_needs_global_mutex(dev);
         if need_global {
             mutex_lock(core::ptr::addr_of_mut!(
-                crate::compat::drm::session::file::drm_global_mutex
+                crate::compat::drm::session::file::DRM_GLOBAL_MUTEX
             ));
         }
 
@@ -499,7 +485,7 @@ pub unsafe extern "C" fn drm_dev_register(dev: *mut DrmDevice, flags: c_ulong) -
         };
         if need_global {
             mutex_unlock(core::ptr::addr_of_mut!(
-                crate::compat::drm::session::file::drm_global_mutex
+                crate::compat::drm::session::file::DRM_GLOBAL_MUTEX
             ));
         }
         result
@@ -507,7 +493,6 @@ pub unsafe extern "C" fn drm_dev_register(dev: *mut DrmDevice, flags: c_ulong) -
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_dev_unregister()
-
 /// # Safety
 ///
 /// If `dev` is non-null, it must point to an initialized `DrmDevice`.

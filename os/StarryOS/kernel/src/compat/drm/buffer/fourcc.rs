@@ -241,7 +241,6 @@ pub fn drm_format_info(format: u32) -> Option<&'static DrmFormatInfo> {
 }
 
 // upstream: drm_fourcc.c drm_mode_legacy_fb_format()
-
 pub extern "C" fn drm_mode_legacy_fb_format(bpp: u32, depth: u32) -> u32 {
     let mut fmt = DRM_FORMAT_INVALID;
     match bpp {
@@ -287,7 +286,6 @@ pub extern "C" fn drm_mode_legacy_fb_format(bpp: u32, depth: u32) -> u32 {
 }
 
 // upstream: drm_fourcc.c drm_driver_legacy_fb_format()
-
 /// Returns the legacy framebuffer format for a given bpp and depth, taking driver quirks into account.
 ///
 /// # Safety
@@ -328,7 +326,6 @@ pub unsafe extern "C" fn drm_driver_legacy_fb_format(
 }
 
 // upstream: drm_fourcc.c drm_driver_color_mode_format()
-
 /// Converts a legacy color depth mode into a standard DRM fourcc format.
 ///
 /// # Safety

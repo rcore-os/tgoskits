@@ -165,7 +165,6 @@ unsafe fn put_user<T: Copy>(dst: *mut T, value: T) -> i32 {
 }
 
 // upstream: drm_mode_config.c drm_modeset_register_all()
-
 /// # Safety
 ///
 /// `dev` must point to an active, valid `DrmDevice` whose KMS plane, CRTC, encoder,
@@ -205,7 +204,6 @@ pub unsafe extern "C" fn drm_modeset_register_all(dev: *mut DrmDevice) -> i32 {
 }
 
 // upstream: drm_mode_config.c drm_modeset_unregister_all()
-
 /// # Safety
 ///
 /// `dev` must point to an active `DrmDevice` whose KMS components were registered.
@@ -221,7 +219,6 @@ pub unsafe extern "C" fn drm_modeset_unregister_all(dev: *mut DrmDevice) {
 }
 
 // upstream: drm_mode_config.c drm_mode_getresources()
-
 /// # Safety
 ///
 /// - `dev` must point to an active `DrmDevice` with modesetting enabled.
@@ -351,7 +348,6 @@ unsafe fn filp_head_to_fb(link: *mut ListHead) -> *mut DrmFramebuffer {
 }
 
 // upstream: drm_mode_config.c drm_mode_config_reset()
-
 /// # Safety
 ///
 /// `dev` must point to an active, valid `DrmDevice` whose `mode_config` planes, CRTCs,
@@ -641,7 +637,6 @@ unsafe extern "C" fn drm_mode_config_init_release(dev: *mut DrmDevice, _ptr: *mu
 }
 
 // upstream: drm_mode_config.c drmm_mode_config_init()
-
 /// # Safety
 ///
 /// `dev` must point to an active, valid `DrmDevice` whose `mode_config` is uninitialized.
@@ -690,7 +685,6 @@ pub unsafe extern "C" fn drmm_mode_config_init(dev: *mut DrmDevice) -> i32 {
 }
 
 // upstream: drm_mode_config.c drm_mode_config_cleanup()
-
 /// # Safety
 ///
 /// `dev` must point to an active `DrmDevice` whose `mode_config` was initialized with `drmm_mode_config_init`.
@@ -939,7 +933,6 @@ unsafe fn validate_encoder_possible_crtcs(encoder: *mut DrmEncoder) {
 }
 
 // upstream: drm_mode_config.c drm_mode_config_validate()
-
 /// # Safety
 ///
 /// `dev` must point to an active, valid `DrmDevice` with initialized `mode_config` lists.

@@ -155,7 +155,6 @@ unsafe fn forget_magic(file: *mut DrmFile) {
 }
 
 // upstream: drivers/gpu/drm/drm_auth.c drm_master_create()
-
 /// # Safety
 /// `dev` must point to a live `DrmDevice` that remains valid throughout the lifetime of the created master.
 pub unsafe extern "C" fn drm_master_create(dev: *mut DrmDevice) -> *mut DrmMaster {
@@ -332,7 +331,6 @@ pub(crate) unsafe fn drm_master_release(file_priv: *mut DrmFile) {
 }
 
 // upstream: drivers/gpu/drm/drm_auth.c drm_master_get()
-
 /// # Safety
 /// If `master` is non-null, it must point to a live `DrmMaster` with an initialized `refcount`.
 pub unsafe extern "C" fn drm_master_get(master: *mut DrmMaster) -> *mut DrmMaster {
@@ -348,7 +346,6 @@ pub unsafe extern "C" fn drm_master_get(master: *mut DrmMaster) -> *mut DrmMaste
 }
 
 // upstream: drivers/gpu/drm/drm_auth.c drm_file_get_master()
-
 /// # Safety
 /// If `file_priv` is non-null, it must point to a live `DrmFile`.
 pub unsafe extern "C" fn drm_file_get_master(file_priv: *mut DrmFile) -> *mut DrmMaster {
@@ -388,7 +385,6 @@ unsafe extern "C" fn drm_master_destroy(kref: *mut Kref) {
 }
 
 // upstream: drivers/gpu/drm/drm_auth.c drm_master_put()
-
 /// # Safety
 /// If `master` and `*master` are non-null, `*master` must point to a live `DrmMaster`
 /// with initialized `refcount`.

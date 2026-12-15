@@ -27,7 +27,7 @@ use crate::compat::drm::{
         dma_fence_array::dma_fence_array_create_owned,
         dma_fence_chain::{
             dma_fence_chain_alloc, dma_fence_chain_find_seqno, dma_fence_chain_init,
-            dma_fence_chain_ops, dma_fence_chain_walk,
+            DMA_FENCE_CHAIN_OPS, dma_fence_chain_walk,
         },
         sync_file::{sync_file_create, sync_file_get_fence},
     },
@@ -468,7 +468,7 @@ fn unwrap_merge_fence(fence: *mut DmaFence) -> Result<FenceRef, i32> {
         return Err(-EINVAL);
     }
     // SAFETY: `fence` is confirmed non-null; inspecting ops to check if it is a chain node.
-    if unsafe { (*fence).ops != ptr::addr_of!(dma_fence_chain_ops).cast() } {
+    if unsafe { (*fence).ops != ptr::addr_of!(DMA_FENCE_CHAIN_OPS).cast() } {
         return FenceRef::get(fence).ok_or(-EINVAL);
     }
 
@@ -477,7 +477,7 @@ fn unwrap_merge_fence(fence: *mut DmaFence) -> Result<FenceRef, i32> {
     let mut current = unsafe { dma_fence_get(fence) };
     while !current.is_null() {
         // SAFETY: `current` is non-null; inspecting ops.
-        let chain = unsafe { (*current).ops == ptr::addr_of!(dma_fence_chain_ops).cast() };
+        let chain = unsafe { (*current).ops == ptr::addr_of!(DMA_FENCE_CHAIN_OPS).cast() };
         if chain {
             // SAFETY: `current` is verified as a DmaFenceChain node; accessing its child fence pointer.
             let child = unsafe { (*current.cast::<DmaFenceChain>()).fence };
@@ -545,7 +545,7 @@ pub fn chain_query_point(fence: Option<FenceRef>, last_submitted: bool) -> u64 {
         return 0;
     };
     // SAFETY: `head.0` is a valid DmaFence from FenceRef; inspecting ops to check if it is a chain node.
-    if unsafe { (*head.0).ops != ptr::addr_of!(dma_fence_chain_ops).cast() } {
+    if unsafe { (*head.0).ops != ptr::addr_of!(DMA_FENCE_CHAIN_OPS).cast() } {
         return 0;
     }
     if last_submitted {
@@ -575,7 +575,7 @@ pub fn chain_query_point(fence: Option<FenceRef>, last_submitted: bool) -> u64 {
         // SAFETY: `last.0` is valid; reading seqno.
         unsafe { (*last.0).seqno }
     // SAFETY: `last.0` is valid; checking ops.
-    } else if unsafe { (*last.0).ops == ptr::addr_of!(dma_fence_chain_ops).cast() } {
+    } else if unsafe { (*last.0).ops == ptr::addr_of!(DMA_FENCE_CHAIN_OPS).cast() } {
         // SAFETY: `last.0` is a valid DmaFenceChain node; reading prev_seqno.
         unsafe { (*last.0.cast::<DmaFenceChain>()).prev_seqno }
     } else {

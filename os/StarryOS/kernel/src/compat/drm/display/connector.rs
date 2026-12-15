@@ -366,7 +366,6 @@ unsafe fn drm_connector_remove(connector: *mut DrmConnector) {
 }
 
 // upstream: drm_connector.c drm_connector_attach_edid_property()
-
 /// # Safety
 /// `connector` must be a live connector whose `dev` back-pointer is set. The EDID property
 /// is read from `dev.mode_config` and attached to `connector.base`; the caller holds
@@ -384,7 +383,6 @@ pub unsafe extern "C" fn drm_connector_attach_edid_property(connector: *mut DrmC
 }
 
 // upstream: drm_connector.c drm_connector_attach_encoder()
-
 /// # Safety
 /// `connector` must be live and must not already have an encoder set; if it does, the
 /// function warns and returns -EINVAL without changing state. `encoder` must be a live
@@ -406,7 +404,6 @@ pub unsafe extern "C" fn drm_connector_attach_encoder(
 }
 
 // upstream: drm_connector.c drm_connector_has_possible_encoder()
-
 /// # Safety
 /// `connector` must be live and `encoder` must be a live `DrmEncoder`. Neither pointer is
 /// stored; the function only reads the connector's possible-encoder mask and the encoder's
@@ -436,7 +433,6 @@ unsafe fn drm_mode_remove(connector: *mut DrmConnector, mode: *mut DrmDisplayMod
 }
 
 // upstream: drm_connector.c drm_connector_cleanup()
-
 /// # Safety
 /// `connector` must be a live connector previously set up by one of the init functions,
 /// with no outstanding references. If it is still registered, it is unregistered first.
@@ -508,7 +504,6 @@ pub unsafe extern "C" fn drm_connector_cleanup(connector: *mut DrmConnector) {
 }
 
 // upstream: drm_connector.c drm_connector_register()
-
 /// # Safety
 /// `connector` must be live and initialised. The function takes `connector.mutex` and
 /// then `list_lock`, and returns early with 0 if the device is not yet registered. The
@@ -546,7 +541,6 @@ pub unsafe extern "C" fn drm_connector_register(connector: *mut DrmConnector) ->
 }
 
 // upstream: drm_connector.c drm_connector_unregister()
-
 /// # Safety
 /// `connector` must be live. If it is not in the registered state the call is a no-op
 /// after taking `connector.mutex`. Otherwise it removes the connector from the global
@@ -570,7 +564,6 @@ pub unsafe extern "C" fn drm_connector_unregister(connector: *mut DrmConnector) 
 }
 
 // upstream: drm_connector.c drm_connector_unregister_all()
-
 /// # Safety
 /// `dev` must be a live device. Each connector returned by the list iterator is a live
 /// member of `dev`'s connector list, and is unregistered while the iterator is active.
@@ -593,7 +586,6 @@ pub unsafe extern "C" fn drm_connector_unregister_all(dev: *mut DrmDevice) {
 }
 
 // upstream: drm_connector.c drm_connector_register_all()
-
 /// # Safety
 /// `dev` must be a live device. The function iterates its connector list and registers
 /// each connector; on the first error the already-registered ones are unregistered again,
@@ -639,7 +631,6 @@ fn to_prop_enum_list<const N: usize>(table: &[EnumEntry; N]) -> [DrmPropEnumList
 }
 
 // upstream: drm_connector.c drm_connector_list_iter_begin()
-
 /// # Safety
 /// `iter` must be writable storage owned by the caller and `dev` must be a live device
 /// that outlives the iteration. Only `iter.dev` and `iter.conn` are written; `dev` is not
@@ -678,7 +669,6 @@ unsafe fn __drm_connector_put_safe(conn: *mut DrmConnector) {
 }
 
 // upstream: drm_connector.c drm_connector_list_iter_next()
-
 /// # Safety
 /// `iter` must be a valid iterator set up by `drm_connector_list_iter_begin` and not yet
 /// ended. `iter.conn` is the previous connector, if any, and holds a reference that is
@@ -724,7 +714,6 @@ pub unsafe extern "C" fn drm_connector_list_iter_next(
 }
 
 // upstream: drm_connector.c drm_connector_list_iter_end()
-
 /// # Safety
 /// `iter` must be a valid iterator from `drm_connector_list_iter_begin`. If it still holds
 /// a connector reference it is released under `connector_list_lock`. After the call `iter`
@@ -777,7 +766,6 @@ macro_rules! store_prop_or_enomem {
 }
 
 // upstream: drm_connector.c drm_connector_create_standard_properties()
-
 /// # Safety
 /// `dev` must be a live `DrmDevice` with its `mode_config` initialised. The created
 /// properties are stored in `dev.mode_config`, so the caller must serialise this call
@@ -863,7 +851,6 @@ pub unsafe extern "C" fn drm_connector_create_standard_properties(dev: *mut DrmD
 }
 
 // upstream: drm_connector.c drm_connector_set_obj_prop()
-
 /// # Safety
 /// `obj` must be a live connector mode object (it is converted with `obj_to_connector`),
 /// and `property` must be a live property on the device. The DPMS property is routed to
@@ -899,7 +886,6 @@ pub unsafe extern "C" fn drm_connector_set_obj_prop(
 }
 
 // upstream: drm_connector.c drm_connector_property_set_ioctl()
-
 /// # Safety
 /// `dev` must be a live `DrmDevice`. `data` must point to a readable and writable
 /// `DrmModeConnectorSetProperty` copied in from userspace by the ioctl layer, and
@@ -962,7 +948,6 @@ unsafe fn drm_mode_is_stereo(mode: *const DrmDisplayMode) -> bool {
 
 /// `drm_connector_lookup()` (include/drm/drm_connector.h).
 // upstream: include/drm/drm_connector.h drm_connector_lookup()
-
 /// # Safety
 /// `dev` must be live and `file_priv` must be the calling client's `DrmFile`. `id` is the
 /// mode object ID to find; NULL is returned if no connector with that ID is visible to
@@ -1027,7 +1012,6 @@ unsafe fn drm_mode_expose_to_userspace(
 }
 
 // upstream: drm_connector.c drm_mode_getconnector()
-
 /// # Safety
 /// `dev` must be a live `DrmDevice` and `file_priv` the calling client's `DrmFile`. `data`
 /// must point to a `DrmModeGetConnector` from the ioctl layer, readable and writable; its

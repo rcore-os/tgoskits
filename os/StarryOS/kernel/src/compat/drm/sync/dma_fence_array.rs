@@ -48,7 +48,7 @@ pub struct DmaFenceArray {
     callbacks: [MaybeUninit<DmaFenceArrayCallback>; 0],
 }
 
-pub static dma_fence_array_ops: DmaFenceOps = DmaFenceOps {
+pub static DMA_FENCE_ARRAY_OPS: DmaFenceOps = DmaFenceOps {
     get_driver_name: Some(array_driver_name),
     get_timeline_name: Some(array_timeline_name),
     enable_signaling: Some(array_enable_signaling),
@@ -81,7 +81,7 @@ pub unsafe fn dma_fence_array_first(head: *mut DmaFence) -> *mut DmaFence {
     }
     // SAFETY: `head` is non-null and live per the contract, so its ops pointer
     // can be inspected.
-    if unsafe { (*head).ops } != ptr::addr_of!(dma_fence_array_ops).cast() {
+    if unsafe { (*head).ops } != ptr::addr_of!(DMA_FENCE_ARRAY_OPS).cast() {
         return head;
     }
     // SAFETY: the ops table identifies `head` as a fence array.
@@ -95,7 +95,7 @@ pub unsafe fn dma_fence_array_first(head: *mut DmaFence) -> *mut DmaFence {
 /// `head` must be null or a live fence.
 pub unsafe fn dma_fence_array_next(head: *mut DmaFence, index: u32) -> *mut DmaFence {
     // SAFETY: `head` is checked for null before its ops pointer is read.
-    if head.is_null() || unsafe { (*head).ops } != ptr::addr_of!(dma_fence_array_ops).cast() {
+    if head.is_null() || unsafe { (*head).ops } != ptr::addr_of!(DMA_FENCE_ARRAY_OPS).cast() {
         return ptr::null_mut();
     }
     // SAFETY: the ops table identifies `head` as a fence array.
@@ -164,7 +164,7 @@ pub unsafe extern "C" fn dma_fence_array_create(
         ptr::addr_of_mut!((*array).work).write(WorkItem::new(array_deferred_work));
         dma_fence_init(
             ptr::addr_of_mut!((*array).base),
-            ptr::addr_of!(dma_fence_array_ops),
+            ptr::addr_of!(DMA_FENCE_ARRAY_OPS),
             ptr::null_mut(),
             context,
             u64::from(seqno),

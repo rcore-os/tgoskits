@@ -279,7 +279,7 @@ mod tests {
             assert!(!singleton.is_null());
             assert_eq!(
                 (*singleton).ops,
-                core::ptr::addr_of!(crate::compat::drm::sync::dma_fence_array::dma_fence_array_ops)
+                core::ptr::addr_of!(crate::compat::drm::sync::dma_fence_array::DMA_FENCE_ARRAY_OPS)
                     .cast()
             );
 

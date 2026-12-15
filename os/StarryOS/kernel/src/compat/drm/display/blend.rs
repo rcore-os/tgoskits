@@ -71,7 +71,6 @@ fn crtc_state_zpos_changed_set(s: *mut DrmCrtcState, v: bool) {
 }
 
 // upstream: drm_blend.c drm_plane_create_alpha_property()
-
 /// # Safety
 /// `plane` must point to an initialized `DrmPlane` with a valid, live `dev` pointer.
 /// Caller must ensure exclusive access to `plane` during setup (e.g. before device registration
@@ -105,7 +104,6 @@ pub unsafe extern "C" fn drm_plane_create_alpha_property(plane: *mut DrmPlane) -
 }
 
 // upstream: drm_blend.c drm_plane_create_rotation_property()
-
 /// # Safety
 /// `plane` must point to an initialized `DrmPlane` with a valid, live `dev` pointer.
 /// Caller must ensure exclusive access to `plane` during setup (e.g. before device registration).
@@ -175,7 +173,6 @@ pub unsafe extern "C" fn drm_plane_create_rotation_property(
 }
 
 // upstream: drm_blend.c drm_rotation_simplify()
-
 pub extern "C" fn drm_rotation_simplify(mut rotation: u32, supported_rotations: u32) -> u32 {
     if rotation & !supported_rotations != 0 {
         rotation ^= DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y;
@@ -186,7 +183,6 @@ pub extern "C" fn drm_rotation_simplify(mut rotation: u32, supported_rotations: 
 }
 
 // upstream: drm_blend.c drm_plane_create_zpos_property()
-
 /// # Safety
 /// - `plane` must point to an initialized `DrmPlane` with a valid, live `dev` pointer.
 /// - `min <= zpos && zpos <= max` must hold for the default and range boundaries.
@@ -222,7 +218,6 @@ pub unsafe extern "C" fn drm_plane_create_zpos_property(
 }
 
 // upstream: drm_blend.c drm_plane_create_zpos_immutable_property()
-
 /// # Safety
 /// - `plane` must point to an initialized `DrmPlane` with a valid, live `dev` pointer.
 /// - `zpos` specifies the fixed, immutable zpos value.
@@ -378,7 +373,6 @@ unsafe fn drm_atomic_helper_crtc_normalize_zpos(
 }
 
 // upstream: drm_blend.c drm_atomic_normalize_zpos()
-
 /// # Safety
 /// `state` must point to an initialized `DrmAtomicCommit` with valid `dev`.
 /// `state->planes` must have at least `dev->mode_config.num_total_plane` entries, and
@@ -447,7 +441,6 @@ unsafe fn drm_atomic_get_new_crtc_state_inline(
 }
 
 // upstream: drm_blend.c drm_plane_create_blend_mode_property()
-
 /// # Safety
 /// `plane` must point to an initialized `DrmPlane` with a valid, live `dev` pointer.
 /// Caller must ensure exclusive access or synchronization under modeset configuration locks.
@@ -516,7 +509,6 @@ pub unsafe extern "C" fn drm_plane_create_blend_mode_property(
 }
 
 // upstream: drm_blend.c drm_crtc_attach_background_color_property()
-
 /// # Safety
 /// `crtc` must point to an initialized `DrmCrtc` with a valid, live `dev` pointer.
 /// `crtc->dev->mode_config.background_color_property` must have been created.

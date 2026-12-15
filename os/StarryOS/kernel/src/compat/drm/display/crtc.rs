@@ -228,7 +228,6 @@ pub unsafe fn drm_crtc_from_index(dev: *mut DrmDevice, idx: i32) -> *mut DrmCrtc
 
 /// Disables the CRTC through the legacy set-config path.
 // upstream: drm_crtc.c drm_crtc_force_disable()
-
 /// # Safety
 /// `crtc` must point to an initialized, live `DrmCrtc` associated with an initialized non-atomic `DrmDevice`.
 /// Callers must hold modeset locks.
@@ -245,7 +244,6 @@ pub unsafe extern "C" fn drm_crtc_force_disable(crtc: *mut DrmCrtc) -> i32 {
 
 /// Registers the CRTCs' debugfs and late-register hooks.
 // upstream: drm_crtc.c drm_crtc_register_all()
-
 /// # Safety
 /// `dev` must point to an initialized `DrmDevice`.
 pub unsafe extern "C" fn drm_crtc_register_all(dev: *mut DrmDevice) -> i32 {
@@ -270,7 +268,6 @@ pub unsafe extern "C" fn drm_crtc_register_all(dev: *mut DrmDevice) -> i32 {
 
 /// Runs the early-unregister hooks and removes the CRTCs' debugfs entries.
 // upstream: drm_crtc.c drm_crtc_unregister_all()
-
 /// # Safety
 /// `dev` must point to an initialized `DrmDevice`.
 pub unsafe extern "C" fn drm_crtc_unregister_all(dev: *mut DrmDevice) {
@@ -598,7 +595,6 @@ unsafe fn __drm_crtc_init_with_planes(
 /// Initializes a CRTC with explicit primary and cursor planes.
 /// `name` is the already formatted CRTC name (NULL selects "crtc-%d").
 // upstream: drm_crtc.c drm_crtc_init_with_planes()
-
 /// # Safety
 /// Preconditions match `__drm_crtc_init_with_planes`. In addition, `(*funcs).destroy` must be provided.
 pub unsafe extern "C" fn drm_crtc_init_with_planes(
@@ -660,7 +656,6 @@ unsafe fn __drmm_crtc_init_with_planes(
 
 /// Managed variant of [`drm_crtc_init_with_planes`]: cleanup runs with the device.
 // upstream: drm_crtc.c drmm_crtc_init_with_planes()
-
 /// # Safety
 /// Preconditions match `__drmm_crtc_init_with_planes`.
 pub unsafe extern "C" fn drmm_crtc_init_with_planes(
@@ -684,7 +679,6 @@ pub unsafe extern "C" fn drmm_crtc_init_with_planes(
 /// Allocates a managed container of `size` bytes with the CRTC at `offset`.
 /// Returns an error pointer on failure.
 // upstream: drm_crtc.c __drmm_crtc_alloc_with_planes()
-
 /// # Safety
 /// `dev` must point to an initialized `DrmDevice`.
 /// `size` must be at least `offset + size_of::<DrmCrtc>()`.
@@ -721,7 +715,6 @@ pub unsafe extern "C" fn __drmm_crtc_alloc_with_planes(
 
 /// Tears down a CRTC initialized by one of the init functions above.
 // upstream: drm_crtc.c drm_crtc_cleanup()
-
 /// # Safety
 /// `crtc` must point to an initialized `DrmCrtc` currently registered with its `DrmDevice`.
 pub unsafe extern "C" fn drm_crtc_cleanup(crtc: *mut DrmCrtc) {
@@ -765,7 +758,6 @@ pub unsafe extern "C" fn drm_crtc_cleanup(crtc: *mut DrmCrtc) {
 /// Legacy GETCRTC ioctl: reports the CRTC's framebuffer, origin, gamma size
 /// and mode.
 // upstream: drm_crtc.c drm_mode_getcrtc()
-
 /// # Safety
 /// `dev` must point to an initialized `DrmDevice`.
 /// `data` must point to a readable and writable `DrmModeCrtc` ioctl buffer.
@@ -910,7 +902,6 @@ unsafe fn __drm_mode_set_config_internal(
 
 /// Sets a CRTC configuration on a non-atomic driver through the legacy path.
 // upstream: drm_crtc.c drm_mode_set_config_internal()
-
 /// # Safety
 /// `set` must point to an initialized `DrmModeSet` on a non-atomic driver with modeset locks held.
 pub unsafe extern "C" fn drm_mode_set_config_internal(set: *mut DrmModeSet) -> i32 {
@@ -923,7 +914,6 @@ pub unsafe extern "C" fn drm_mode_set_config_internal(set: *mut DrmModeSet) -> i
 
 /// Checks that the viewport origin fits the framebuffer for the given mode.
 // upstream: drm_crtc.c drm_crtc_check_viewport()
-
 /// # Safety
 /// `crtc`, `mode`, and `fb` must point to valid, initialized DRM structures.
 pub unsafe extern "C" fn drm_crtc_check_viewport(
@@ -980,7 +970,6 @@ unsafe fn get_user_u32(ptr: *const u32) -> Result<u32, i32> {
 /// Legacy SETCRTC ioctl: binds a framebuffer, mode and connector set to the
 /// CRTC, or disables it when `mode_valid` is zero.
 // upstream: drm_crtc.c drm_mode_setcrtc()
-
 /// # Safety
 /// `dev` must point to an initialized `DrmDevice`.
 /// `data` must point to a readable `DrmModeCrtc` ioctl buffer.
@@ -1190,7 +1179,6 @@ pub unsafe extern "C" fn drm_mode_setcrtc(
 /// Sets a CRTC object property: the CRTC's `set_property` hook first, then
 /// the stored value.
 // upstream: drm_crtc.c drm_mode_crtc_set_obj_prop()
-
 /// # Safety
 /// `obj` must point to a `DrmModeObject` embedded in an initialized `DrmCrtc`.
 /// `property` must point to a valid `DrmProperty`.
@@ -1217,7 +1205,6 @@ pub unsafe extern "C" fn drm_mode_crtc_set_obj_prop(
 
 /// Creates and attaches the CRTC scaling-filter enum property.
 // upstream: drm_crtc.c drm_crtc_create_scaling_filter_property()
-
 /// # Safety
 /// `crtc` must point to an initialized `DrmCrtc` associated with an initialized `DrmDevice`.
 pub unsafe extern "C" fn drm_crtc_create_scaling_filter_property(
@@ -1247,7 +1234,6 @@ pub unsafe extern "C" fn drm_crtc_create_scaling_filter_property(
 
 /// Creates and attaches the SHARPNESS_STRENGTH range property (0..=255).
 // upstream: drm_crtc.c drm_crtc_create_sharpness_strength_property()
-
 /// # Safety
 /// `crtc` must point to an initialized `DrmCrtc` associated with an initialized `DrmDevice`.
 pub unsafe extern "C" fn drm_crtc_create_sharpness_strength_property(crtc: *mut DrmCrtc) -> i32 {
@@ -1268,7 +1254,6 @@ pub unsafe extern "C" fn drm_crtc_create_sharpness_strength_property(crtc: *mut 
 
 /// True when more than one encoder feeds the CRTC (clone mode).
 // upstream: drm_crtc.c drm_crtc_in_clone_mode()
-
 /// # Safety
 /// If non-null, `crtc_state` must point to a valid, readable `DrmCrtcState`.
 pub unsafe extern "C" fn drm_crtc_in_clone_mode(crtc_state: *const DrmCrtcState) -> bool {

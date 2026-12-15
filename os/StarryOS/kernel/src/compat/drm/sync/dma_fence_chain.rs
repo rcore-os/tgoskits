@@ -32,7 +32,7 @@ unsafe fn is_chain(fence: *const DmaFence) -> bool {
     // SAFETY: a non-null pointer is checked for its ops table; the caller
     // guarantees a null or readable fence header.
     unsafe {
-        !fence.is_null() && (*fence).ops == ptr::addr_of!(dma_fence_chain_ops).cast::<c_void>()
+        !fence.is_null() && (*fence).ops == ptr::addr_of!(DMA_FENCE_CHAIN_OPS).cast::<c_void>()
     }
 }
 
@@ -96,7 +96,7 @@ pub unsafe extern "C" fn dma_fence_chain_init(
 
         dma_fence_init(
             &raw mut (*chain).base,
-            &dma_fence_chain_ops,
+            &DMA_FENCE_CHAIN_OPS,
             ptr::null_mut(),
             context,
             seqno,
@@ -121,7 +121,7 @@ pub unsafe fn dma_fence_chain_contained(fence: *mut DmaFence) -> *mut DmaFence {
     }
 }
 
-pub static dma_fence_chain_ops: DmaFenceOps = DmaFenceOps {
+pub static DMA_FENCE_CHAIN_OPS: DmaFenceOps = DmaFenceOps {
     get_driver_name: Some(chain_driver_name),
     get_timeline_name: Some(chain_timeline_name),
     enable_signaling: Some(chain_enable_signaling),

@@ -91,7 +91,6 @@ pub fn drm_color_ctm_s31_32_to_qm_n(user_input: u64, m: u32, n: u32) -> u64 {
 
 /// Attaches the color-management properties a CRTC supports.
 // upstream: drm_color_mgmt.c drm_crtc_enable_color_mgmt()
-
 /// # Safety
 /// `crtc` must be non-null and point to an initialized, live `DrmCrtc` associated with an initialized `DrmDevice`.
 /// Callers must hold the appropriate modeset configuration locks.
@@ -135,7 +134,6 @@ pub unsafe extern "C" fn drm_crtc_enable_color_mgmt(
 
 /// Allocates the legacy gamma store for a CRTC and fills it with a linear ramp.
 // upstream: drm_color_mgmt.c drm_mode_crtc_set_gamma_size()
-
 /// # Safety
 /// `crtc` must be non-null, properly aligned, and point to an initialized `DrmCrtc`.
 /// `gamma_size` must be non-negative.
@@ -423,7 +421,6 @@ pub fn drm_get_color_range_name(range: DrmColorRange) -> *const c_char {
 
 /// Creates the COLOR_ENCODING and COLOR_RANGE enum properties for a plane.
 // upstream: drm_color_mgmt.c drm_plane_create_color_properties()
-
 /// # Safety
 /// `plane` must point to an initialized `DrmPlane` associated with an initialized `DrmDevice`.
 pub unsafe extern "C" fn drm_plane_create_color_properties(
@@ -551,7 +548,6 @@ pub unsafe extern "C" fn drm_plane_create_color_properties(
 
 /// Validates a 16-bit LUT blob against the `DRM_COLOR_LUT_*` test mask.
 // upstream: drm_color_mgmt.c drm_color_lut_check()
-
 /// # Safety
 /// If non-null, `lut` must point to an initialized `DrmPropertyBlob` whose `data` field points
 /// to readable memory of at least `lut.length` bytes.
@@ -820,7 +816,6 @@ pub unsafe fn drm_crtc_fill_palette_8(crtc: *mut DrmCrtc, set_palette: DrmCrtcSe
 
 /// Validates a 32-bit LUT blob against the `DRM_COLOR_LUT_*` test mask.
 // upstream: drm_color_mgmt.c drm_color_lut32_check()
-
 /// # Safety
 /// If non-null, `lut` must point to an initialized `DrmPropertyBlob` whose `data` field points
 /// to readable memory of at least `lut.length` bytes.

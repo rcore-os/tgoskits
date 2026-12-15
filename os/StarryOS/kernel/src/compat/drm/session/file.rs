@@ -37,10 +37,9 @@ const DRIVER_LEGACY: u32 = 1 << 26;
 
 static CLIENT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-// upstream: drivers/gpu/drm/drm_file.c drm_global_mutex
-
+// upstream: drivers/gpu/drm/drm_file.c DRM_GLOBAL_MUTEX
 // SAFETY: Zeroed memory represents a valid, unlocked Mutex state.
-pub static mut drm_global_mutex: Mutex = unsafe { core::mem::zeroed() };
+pub static mut DRM_GLOBAL_MUTEX: Mutex = unsafe { core::mem::zeroed() };
 
 // upstream: drivers/gpu/drm/drm_file.c drm_dev_needs_global_mutex()
 /// # Safety
@@ -59,7 +58,6 @@ pub unsafe extern "C" fn drm_dev_needs_global_mutex(dev: *mut DrmDevice) -> bool
 }
 
 // upstream: drivers/gpu/drm/drm_file.c drm_file_alloc()
-
 /// # Safety
 ///
 /// `minor` must point to an initialized, live `DrmMinor` with a valid, non-null `dev` pointer.
@@ -144,7 +142,6 @@ unsafe fn drm_events_release(file_priv: *mut DrmFile) {
 }
 
 // upstream: drivers/gpu/drm/drm_file.c drm_file_free()
-
 /// # Safety
 ///
 /// If non-null, `file_priv` must point to an allocated `DrmFile` whose file descriptor is closed.
@@ -195,11 +192,11 @@ impl OpenFile {
             let dev = (*minor).dev;
             let global = drm_dev_needs_global_mutex(dev);
             if global {
-                mutex_lock(&raw mut drm_global_mutex);
+                mutex_lock(&raw mut DRM_GLOBAL_MUTEX);
             }
             let result = Self::register(minor);
             if global {
-                mutex_unlock(&raw mut drm_global_mutex);
+                mutex_unlock(&raw mut DRM_GLOBAL_MUTEX);
             }
             if result.is_err() {
                 drm_minor_release(minor);
@@ -260,14 +257,14 @@ impl Drop for OpenFile {
             let dev = (*minor).dev;
             let global = drm_dev_needs_global_mutex(dev);
             if global {
-                mutex_lock(&raw mut drm_global_mutex);
+                mutex_lock(&raw mut DRM_GLOBAL_MUTEX);
             }
             mutex_lock(&raw mut (*dev).filelist_mutex);
             list_del(&raw mut (*file).lhead);
             mutex_unlock(&raw mut (*dev).filelist_mutex);
             drm_file_free(file);
             if global {
-                mutex_unlock(&raw mut drm_global_mutex);
+                mutex_unlock(&raw mut DRM_GLOBAL_MUTEX);
             }
             drm_minor_release(minor);
         }
@@ -399,7 +396,6 @@ pub unsafe fn drm_poll(file_priv: *mut DrmFile) -> u32 {
 }
 
 // upstream: drivers/gpu/drm/drm_file.c drm_event_reserve_init_locked()
-
 /// # Safety
 ///
 /// Caller must hold `dev->event_lock`.
@@ -431,7 +427,6 @@ pub unsafe extern "C" fn drm_event_reserve_init_locked(
 }
 
 // upstream: drivers/gpu/drm/drm_file.c drm_event_reserve_init()
-
 /// # Safety
 ///
 /// `dev`, `file_priv`, `p`, and `e` must be valid, live, non-null pointers.
@@ -453,7 +448,6 @@ pub unsafe extern "C" fn drm_event_reserve_init(
 }
 
 // upstream: drivers/gpu/drm/drm_file.c drm_event_cancel_free()
-
 /// # Safety
 ///
 /// If non-null, `dev` and `p` must point to a live `DrmDevice` and a previously reserved `DrmPendingEvent`.
@@ -529,7 +523,6 @@ unsafe fn drm_send_event_helper(_dev: *mut DrmDevice, e: *mut DrmPendingEvent, t
 }
 
 // upstream: drivers/gpu/drm/drm_file.c drm_send_event_timestamp_locked()
-
 /// # Safety
 ///
 /// Caller must hold `dev->event_lock`.
@@ -548,7 +541,6 @@ pub unsafe extern "C" fn drm_send_event_timestamp_locked(
 }
 
 // upstream: drivers/gpu/drm/drm_file.c drm_send_event_locked()
-
 /// # Safety
 ///
 /// Caller must hold `dev->event_lock`.
@@ -559,7 +551,6 @@ pub unsafe extern "C" fn drm_send_event_locked(dev: *mut DrmDevice, e: *mut DrmP
 }
 
 // upstream: drivers/gpu/drm/drm_file.c drm_send_event()
-
 /// # Safety
 ///
 /// `dev` and `e` must point to live, valid objects; `dev->event_lock` is acquired internally.

@@ -134,7 +134,6 @@ unsafe fn drm_vblank_crtc(dev: *mut DrmDevice, pipe: u32) -> *mut DrmVblankCrtc 
 
 /// `drm_crtc_vblank_crtc()` (exported).
 // upstream: drm_vblank.c drm_crtc_vblank_crtc()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc`. `(*crtc).dev` must point
@@ -470,7 +469,6 @@ unsafe fn drm_update_vblank_count(dev: *mut DrmDevice, pipe: u32, in_vblank_irq:
 
 /// Current software vblank count of a pipe.
 // upstream: drm_vblank.c drm_vblank_count()
-
 /// # Safety
 ///
 /// `dev` must be a valid, non-null pointer to a live `DrmDevice`. If `pipe >= (*dev).num_crtcs`
@@ -495,7 +493,6 @@ pub unsafe extern "C" fn drm_vblank_count(dev: *mut DrmDevice, pipe: u32) -> u64
 
 /// Vblank count after bringing the software counter up to date.
 // upstream: drm_vblank.c drm_crtc_accurate_vblank_count()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc` whose `dev` field points
@@ -676,7 +673,6 @@ unsafe fn vblank_from_timer(t: *mut Timer) -> *mut DrmVblankCrtc {
 /// Disables the vblank interrupt and saves the count, keeping the counter
 /// ticking as if it had never stopped. Called with `dev->vbl_lock` held.
 // upstream: drm_vblank.c drm_vblank_disable_and_save()
-
 /// # Safety
 ///
 /// `dev` must be a valid, non-null pointer to a live `DrmDevice`, and `pipe` must be `< (*dev).num_crtcs`.
@@ -763,7 +759,6 @@ unsafe extern "C" fn drm_vblank_init_release(dev: *mut DrmDevice, ptr: *mut c_vo
 
 /// Allocates the per-CRTC vblank state.
 // upstream: drm_vblank.c drm_vblank_init()
-
 /// # Safety
 ///
 /// `dev` must be a valid, non-null pointer to an initialized `DrmDevice` undergoing driver setup.
@@ -821,7 +816,6 @@ unsafe fn spin_lock_init_ptr(lock: *mut crate::compat::drm::runtime::types::Spin
 
 /// True when the device has vblank-capable CRTCs.
 // upstream: drm_vblank.c drm_dev_has_vblank()
-
 /// # Safety
 ///
 /// If non-null, `dev` must be an aligned, readable pointer to an initialized `DrmDevice`.
@@ -865,7 +859,6 @@ pub(crate) unsafe fn wait_for_next_vblank(crtc: *mut DrmCrtc, last: u64) -> bool
 /// Recomputes line and frame durations from a mode's timings and copies the
 /// mode to `hwmode`.
 // upstream: drm_vblank.c drm_calc_timestamping_constants()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc` with vblank initialized.
@@ -972,7 +965,6 @@ unsafe fn drm_get_last_vbltimestamp(
 
 /// Current vblank count of a CRTC.
 // upstream: drm_vblank.c drm_crtc_vblank_count()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc` whose `dev` points to a live `DrmDevice`.
@@ -1011,7 +1003,6 @@ unsafe fn drm_vblank_count_and_time(dev: *mut DrmDevice, pipe: u32, vblanktime: 
 
 /// Count and timestamp of a CRTC read consistently.
 // upstream: drm_vblank.c drm_crtc_vblank_count_and_time()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc` whose `dev` points to a live `DrmDevice`.
@@ -1026,7 +1017,6 @@ pub unsafe extern "C" fn drm_crtc_vblank_count_and_time(
 
 /// Start time of the next vblank interval (the vblank start line).
 // upstream: drm_vblank.c drm_crtc_next_vblank_start()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc`.
@@ -1117,7 +1107,6 @@ unsafe fn drm_vblank_enable(dev: *mut DrmDevice, pipe: u32) -> i32 {
 
 /// Takes a vblank reference, enabling the interrupt on the 0 -> 1 transition.
 // upstream: drm_vblank.c drm_vblank_get()
-
 /// # Safety
 ///
 /// `dev` must be a valid, non-null pointer to a live `DrmDevice`, and `pipe` must be `< (*dev).num_crtcs`.
@@ -1152,7 +1141,6 @@ pub unsafe extern "C" fn drm_vblank_get(dev: *mut DrmDevice, pipe: u32) -> i32 {
 
 /// `drm_crtc_vblank_get()`: vblank reference for a CRTC.
 // upstream: drm_vblank.c drm_crtc_vblank_get()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc` with an associated `DrmDevice`.
@@ -1163,7 +1151,6 @@ pub unsafe extern "C" fn drm_crtc_vblank_get(crtc: *mut DrmCrtc) -> i32 {
 
 /// Drops a vblank reference; the last one schedules the delayed disable.
 // upstream: drm_vblank.c drm_vblank_put()
-
 /// # Safety
 ///
 /// `dev` must be a valid, non-null pointer to a live `DrmDevice`, and `pipe` must be `< (*dev).num_crtcs`.
@@ -1201,7 +1188,6 @@ pub unsafe extern "C" fn drm_vblank_put(dev: *mut DrmDevice, pipe: u32) {
 
 /// `drm_crtc_vblank_put()`: drops a CRTC's vblank reference.
 // upstream: drm_vblank.c drm_crtc_vblank_put()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc`.
@@ -1213,7 +1199,6 @@ pub unsafe extern "C" fn drm_crtc_vblank_put(crtc: *mut DrmCrtc) {
 
 /// Waits up to one second for the next vblank.
 // upstream: drm_vblank.c drm_crtc_wait_one_vblank()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized, active `DrmCrtc`.
@@ -1262,7 +1247,6 @@ unsafe fn for_each_crtc(dev: *mut DrmDevice, mut f: impl FnMut(*mut DrmCrtc) -> 
 
 /// Turns vblank processing off for a CRTC, sending any queued events first.
 // upstream: drm_vblank.c drm_crtc_vblank_off()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc`.
@@ -1344,7 +1328,6 @@ unsafe fn event_from_link(link: *mut ListHead) -> *mut DrmPendingVblankEvent {
 
 /// Clears the "vblank in modeset" state and drops its reference.
 // upstream: drm_vblank.c drm_crtc_vblank_reset()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc`.
@@ -1375,7 +1358,6 @@ pub unsafe extern "C" fn drm_crtc_vblank_reset(crtc: *mut DrmCrtc) {
 
 /// Sets the hardware counter's maximum for a CRTC (once per device).
 // upstream: drm_vblank.c drm_crtc_set_max_vblank_count()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc` with initialized vblank support.
@@ -1395,7 +1377,6 @@ pub unsafe extern "C" fn drm_crtc_set_max_vblank_count(crtc: *mut DrmCrtc, max_v
 
 /// Enables vblank processing with an explicit configuration.
 // upstream: drm_vblank.c drm_crtc_vblank_on_config()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc`.
@@ -1445,7 +1426,6 @@ pub unsafe extern "C" fn drm_crtc_vblank_on_config(
 
 /// Enables vblank processing with the module-default off-delay.
 // upstream: drm_vblank.c drm_crtc_vblank_on()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc`.
@@ -1495,7 +1475,6 @@ unsafe fn drm_vblank_restore(dev: *mut DrmDevice, pipe: u32) {
 
 /// Restores the software vblank state after a hardware-only power cycle.
 // upstream: drm_vblank.c drm_crtc_vblank_restore()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc`.
@@ -1680,7 +1659,6 @@ unsafe fn vblank_wait_ready(vblank: *mut DrmVblankCrtc, target: u64) -> bool {
 
 /// Legacy WAIT_VBLANK ioctl: blocks until a sequence, or queues an event.
 // upstream: drm_vblank.c drm_wait_vblank_ioctl()
-
 /// # Safety
 ///
 /// `dev` must point to a live, registered `DrmDevice`.
@@ -1864,7 +1842,6 @@ unsafe fn drm_handle_vblank_events(dev: *mut DrmDevice, pipe: u32) {
 /// Handles one vblank interrupt for `pipe`: updates the count and timestamp,
 /// wakes waiters, and delivers pending events.
 // upstream: drm_vblank.c drm_handle_vblank()
-
 /// # Safety
 ///
 /// `dev` must point to a live `DrmDevice`, and `pipe` must be `< (*dev).num_crtcs`.
@@ -1921,7 +1898,6 @@ pub unsafe extern "C" fn drm_handle_vblank(dev: *mut DrmDevice, pipe: u32) -> bo
 
 /// CRTC form of [`drm_handle_vblank`]; called from the driver's vblank IRQ.
 // upstream: drm_vblank.c drm_crtc_handle_vblank()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc`.
@@ -1973,7 +1949,6 @@ unsafe fn send_vblank_event(
 
 /// Arms a vblank event for the CRTC's next vblank (`sequence` = current + 1).
 // upstream: drm_vblank.c drm_crtc_arm_vblank_event()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc`.
@@ -2000,7 +1975,6 @@ pub unsafe extern "C" fn drm_crtc_arm_vblank_event(
 
 /// Sends a vblank event immediately with the current count and timestamp.
 // upstream: drm_vblank.c drm_crtc_send_vblank_event()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc`.
@@ -2030,7 +2004,6 @@ pub unsafe extern "C" fn drm_crtc_send_vblank_event(
 
 /// CRTC_GET_SEQUENCE ioctl: current count, timestamp and active state.
 // upstream: drm_vblank.c drm_crtc_get_sequence_ioctl()
-
 /// # Safety
 ///
 /// `dev` must point to a live, registered `DrmDevice`.
@@ -2096,7 +2069,6 @@ pub unsafe extern "C" fn drm_crtc_get_sequence_ioctl(
 
 /// CRTC_QUEUE_SEQUENCE ioctl: queues a CRTC sequence event for a future count.
 // upstream: drm_vblank.c drm_crtc_queue_sequence_ioctl()
-
 /// # Safety
 ///
 /// `dev` must point to a live, registered `DrmDevice`.
@@ -2239,7 +2211,6 @@ unsafe fn frame_tick(timer: *mut Timer) -> bool {
 }
 
 // upstream: drivers/gpu/drm/drm_vblank_helper.c drm_crtc_vblank_atomic_flush()
-
 /// # Safety
 ///
 /// - `crtc` must be non-null, properly aligned, and point to an initialized `DrmCrtc` whose `dev`
@@ -2277,7 +2248,6 @@ pub unsafe extern "C" fn drm_crtc_vblank_atomic_flush(
 
 /// Starts the emulated vblank timer for a CRTC at its frame duration.
 // upstream: drm_vblank.c drm_crtc_vblank_start_timer()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc` with calculated frame duration
@@ -2304,7 +2274,6 @@ pub unsafe extern "C" fn drm_crtc_vblank_start_timer(crtc: *mut DrmCrtc) -> i32 
 
 /// Stops the emulated vblank timer without waiting for a running callback.
 // upstream: drm_vblank.c drm_crtc_vblank_cancel_timer()
-
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc` with an emulated vblank timer.

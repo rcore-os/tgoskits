@@ -199,7 +199,6 @@ unsafe fn drm_plane_helper_check_update(
 /// Legacy primary-plane update: programs the CRTC through `set_config` with
 /// the connectors currently attached to it.
 // upstream: drm_plane_helper.c drm_plane_helper_update_primary()
-
 /// # Safety
 /// - `plane` must be non-null, properly aligned, and point to an initialized `DrmPlane` whose `dev` and `funcs`
 ///   fields are valid. If the plane is determined to be invisible, `(*(*plane).funcs).disable_plane` must be `Some`.
@@ -313,7 +312,6 @@ pub unsafe extern "C" fn drm_plane_helper_update_primary(
 
 /// Primary planes cannot be disabled through the legacy helper.
 // upstream: drm_plane_helper.c drm_plane_helper_disable_primary()
-
 /// # Safety
 /// - `plane` must be non-null, properly aligned, and point to an initialized `DrmPlane` whose `dev` field
 ///   points to a valid `DrmDevice`.
@@ -333,7 +331,6 @@ pub unsafe extern "C" fn drm_plane_helper_disable_primary(
 
 /// Destroys a plane allocated by the legacy helpers.
 // upstream: drm_plane_helper.c drm_plane_helper_destroy()
-
 /// # Safety
 /// - `plane` must be non-null, properly aligned, and point to a heap-allocated `DrmPlane` previously initialized
 ///   by legacy helpers.

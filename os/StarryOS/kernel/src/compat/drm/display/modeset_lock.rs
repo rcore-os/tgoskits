@@ -279,7 +279,6 @@ unsafe fn entry_of<T>(link: *mut ListHead, offset: usize) -> *mut T {
 }
 
 // upstream: drm_modeset_lock.c drm_modeset_lock_all_ctx()
-
 /// # Safety
 /// `dev` must be a valid, properly aligned, live pointer to an initialized `DrmDevice`.
 /// `ctx` must be a valid, properly aligned, live pointer to an initialized `DrmModesetAcquireCtx`.

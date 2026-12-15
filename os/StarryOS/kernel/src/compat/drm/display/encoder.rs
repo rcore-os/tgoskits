@@ -190,7 +190,6 @@ pub(crate) unsafe fn kasprintf_name_id(prefix: &[u8], id: u32) -> *mut c_char {
 }
 
 // upstream: drm_encoder.c drm_encoder_register_all()
-
 /// # Safety
 ///
 /// - `dev` must point to an initialized, live `DrmDevice`.
@@ -222,7 +221,6 @@ pub unsafe extern "C" fn drm_encoder_register_all(dev: *mut DrmDevice) -> i32 {
 }
 
 // upstream: drm_encoder.c drm_encoder_unregister_all()
-
 /// # Safety
 ///
 /// - `dev` must point to an initialized, live `DrmDevice`.
@@ -343,7 +341,6 @@ pub unsafe extern "C" fn drm_encoder_init(
 }
 
 // upstream: drm_encoder.c drm_encoder_cleanup()
-
 /// # Safety
 ///
 /// - `encoder` must point to an initialized, live `DrmEncoder` previously registered with `drm_encoder_init`.
@@ -538,7 +535,6 @@ unsafe fn drm_encoder_get_crtc(encoder: *mut DrmEncoder) -> *mut DrmCrtc {
 }
 
 // upstream: drm_encoder.c drm_mode_getencoder()
-
 /// # Safety
 ///
 /// - `dev` must point to an initialized, live `DrmDevice`.

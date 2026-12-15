@@ -165,7 +165,6 @@ unsafe fn release_handle(id: u32, object: NonNull<DrmGemObject>, file_priv: *mut
 }
 
 // upstream: drivers/gpu/drm/drm_gem.c drm_gem_handle_delete()
-
 /// # Safety
 ///
 /// `filp` must point to an open, live `DrmFile` owning the handle table.
@@ -239,7 +238,6 @@ pub(crate) unsafe fn create_handle_locked(
 }
 
 // upstream: drivers/gpu/drm/drm_gem.c drm_gem_handle_create()
-
 /// # Safety
 ///
 /// - `file_priv` must point to an open `DrmFile`.
@@ -287,7 +285,6 @@ fn lookup(slots: &[Option<GemHandle>], handle: u32) -> Option<NonNull<DrmGemObje
 }
 
 // upstream: drivers/gpu/drm/drm_gem.c drm_gem_object_lookup()
-
 /// # Safety
 ///
 /// `filp` must point to an open `DrmFile`.
@@ -414,7 +411,6 @@ pub(crate) unsafe fn release_handles(file: *mut DrmFile) {
 }
 
 // upstream: drivers/gpu/drm/drm_gem.c drm_gem_object_release()
-
 /// # Safety
 ///
 /// `obj` must point to a valid `DrmGemObject` being torn down whose reference count is zero.
@@ -431,7 +427,6 @@ pub unsafe extern "C" fn drm_gem_object_release(obj: *mut DrmGemObject) {
 }
 
 // upstream: drivers/gpu/drm/drm_gem.c drm_gem_object_free()
-
 /// # Safety
 ///
 /// `kref` must point to the embedded `refcount` member of a `DrmGemObject` whose reference count reached zero.

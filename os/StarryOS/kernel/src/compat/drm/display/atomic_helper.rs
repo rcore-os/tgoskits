@@ -763,7 +763,6 @@ unsafe fn drm_atomic_check_valid_clones(state: *mut DrmAtomicCommit, crtc: *mut 
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_check_modeset()
-
 /// # Safety
 /// - `state` must point to an initialized, live `DrmAtomicCommit` containing valid CRTC and connector state arrays.
 /// - If `dev` is non-null, it must point to the `DrmDevice` associated with `state` (otherwise `state.dev` is used).
@@ -948,7 +947,6 @@ pub unsafe extern "C" fn drm_atomic_helper_check_modeset(
 // =========================================================================
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_check_wb_connector_state()
-
 /// # Safety
 /// - `connector` must point to a live `DrmConnector` with `DRM_MODE_CONNECTOR_WRITEBACK` type and valid `writeback` helper private pointer.
 /// - `state` must point to a live `DrmAtomicCommit` tracking `connector` and its target CRTC.
@@ -986,7 +984,6 @@ pub unsafe extern "C" fn drm_atomic_helper_check_wb_connector_state(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_check_plane_state()
-
 /// # Safety
 /// - `plane_state` must point to a live, mutable `DrmPlaneState` with valid `plane` and optional `fb` pointers.
 /// - If `crtc_state` is non-null, it must point to an initialized `DrmCrtcState` for the CRTC assigned to the plane.
@@ -1092,7 +1089,6 @@ pub unsafe extern "C" fn drm_atomic_helper_check_plane_state(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_check_crtc_primary_plane()
-
 /// # Safety
 /// - `crtc_state` must point to a live, mutable `DrmCrtcState` with an initialized `state` (`DrmAtomicCommit`) pointer.
 /// - If `crtc_state.enable` is false or the CRTC has no primary plane, returns 0 without modification.
@@ -1124,7 +1120,6 @@ pub unsafe extern "C" fn drm_atomic_helper_check_crtc_primary_plane(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_check_planes()
-
 /// # Safety
 /// - `state` must point to a live, initialized `DrmAtomicCommit` with valid plane state entries.
 /// - If `dev` is non-null, it must match the `DrmDevice` owning the plane objects in `state`.
@@ -1192,7 +1187,6 @@ pub unsafe extern "C" fn drm_atomic_helper_check_planes(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_check()
-
 /// # Safety
 /// - `dev` must point to an active `DrmDevice` instance.
 /// - `state` must point to a live `DrmAtomicCommit` describing the complete proposed atomic update.
@@ -1258,7 +1252,6 @@ unsafe fn crtc_needs_disable(old_state: *mut DrmCrtcState, new_state: *mut DrmCr
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_commit_encoder_disable()
-
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit` with valid connector arrays and routing tables.
 /// - Caller must be in the modeset disable phase of commit tail, holding modeset locks for all affected encoders.
@@ -1325,7 +1318,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_encoder_disable(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_commit_crtc_disable()
-
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit` containing old and new CRTC states.
 /// - `dev` if non-null must point to the parent `DrmDevice` of `state`.
@@ -1395,7 +1387,6 @@ unsafe fn disable_outputs(dev: *mut DrmDevice, state: *mut DrmAtomicCommit) {
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_update_legacy_modeset_state()
-
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit` whose new state has already been swapped into hardware/driver records.
 /// - Caller must hold legacy DRM modeset locks (`dev.mode_config.mutex`).
@@ -1474,7 +1465,6 @@ pub unsafe extern "C" fn drm_atomic_helper_update_legacy_modeset_state(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_calc_timestamping_constants()
-
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit` with valid CRTC state entries.
 /// - For each CRTC in `state` whose mode changed or became active, `new_crtc_state.mode` must contain valid display timing parameters.
@@ -1503,7 +1493,6 @@ pub unsafe extern "C" fn drm_atomic_helper_calc_timestamping_constants(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_commit_crtc_set_mode()
-
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit` with valid CRTC states.
 /// - For each CRTC requiring a mode change (`mode_changed` is true), `crtc.helper_private` must point to valid `DrmCrtcHelperFuncs`.
@@ -1559,7 +1548,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_crtc_set_mode(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_commit_modeset_disables()
-
 /// # Safety
 /// - `dev` and `state` must point to valid, live `DrmDevice` and `DrmAtomicCommit` instances.
 /// - Caller must hold modeset locks for all objects undergoing a modeset disable transition.
@@ -1580,7 +1568,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_modeset_disables(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_commit_writebacks()
-
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit` containing connector state arrays.
 /// - For writeback connectors with active writeback framebuffers, `connector.helper_private` must contain valid `atomic_commit` callbacks.
@@ -1610,7 +1597,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_writebacks(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_commit_crtc_enable()
-
 /// # Safety
 /// - `dev` and `state` must point to live `DrmDevice` and `DrmAtomicCommit` instances.
 /// - Caller must hold modeset locks for CRTCs transitioning to active.
@@ -1650,7 +1636,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_crtc_enable(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_commit_encoder_enable()
-
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit` with valid connector and encoder routing.
 /// - Caller must hold modeset locks covering the active output pipelines.
@@ -1693,7 +1678,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_encoder_enable(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_commit_modeset_enables()
-
 /// # Safety
 /// - `dev` and `state` must point to live `DrmDevice` and `DrmAtomicCommit` structures.
 /// - Caller must hold modeset locks for all pipelines being enabled.
@@ -1766,7 +1750,6 @@ unsafe fn set_fence_deadline(_dev: *mut DrmDevice, state: *mut DrmAtomicCommit) 
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_wait_for_fences()
-
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit` containing valid plane states.
 /// - `dev` if non-null must point to the parent `DrmDevice`.
@@ -1804,7 +1787,6 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_fences(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_wait_for_vblanks()
-
 /// # Safety
 /// - `dev` and `state` must point to live `DrmDevice` and `DrmAtomicCommit` instances.
 /// - Must be called from sleepable task context after `drm_atomic_helper_commit_tail` has submitted hardware state.
@@ -1860,7 +1842,6 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_vblanks(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_wait_for_flip_done()
-
 /// # Safety
 /// - `dev` and `state` must point to live `DrmDevice` and `DrmAtomicCommit` instances.
 /// - Must be called from sleepable task context without holding locks required by vblank interrupt handlers.
@@ -1889,7 +1870,6 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_flip_done(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_commit_tail()
-
 /// # Safety
 /// - `state` must point to a valid, committed `DrmAtomicCommit` whose fences have already completed.
 /// - The caller retains the commit throughout hardware completion.
@@ -1912,7 +1892,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_tail(state: *mut DrmAtomicComm
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_commit_tail_rpm()
-
 /// # Safety
 /// - `state` must point to a valid, committed `DrmAtomicCommit` for a runtime-PM-capable driver.
 /// - Powers on the device hardware via runtime PM before executing planes commit and modeset enables.
@@ -1961,7 +1940,6 @@ pub(crate) unsafe fn commit_tail(state: *mut DrmAtomicCommit) {
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_async_check()
-
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit`.
 /// - Caller must hold modeset locks for objects referenced in `state`.
@@ -2031,7 +2009,6 @@ pub unsafe extern "C" fn drm_atomic_helper_async_check(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_async_commit()
-
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit` that passed `drm_atomic_helper_async_check`.
 /// - The plane's `helper_private` must provide a valid `atomic_async_update` callback.
@@ -2229,7 +2206,6 @@ unsafe fn crtc_or_fake_commit(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_setup_commit()
-
 /// # Safety
 /// - `state` must point to an initialized `DrmAtomicCommit` in the prepare phase.
 /// - Caller must hold modeset locks for all CRTCs and connectors modified in `state`.
@@ -2355,7 +2331,6 @@ pub unsafe extern "C" fn drm_atomic_helper_setup_commit(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_wait_for_dependencies()
-
 /// # Safety
 /// - `state` must point to a committed `DrmAtomicCommit` with initialized `crtcs` and `connectors` state arrays.
 /// - Must be called from sleepable task context without holding locks required by preceding commit completion paths.
@@ -2395,7 +2370,6 @@ pub unsafe extern "C" fn drm_atomic_helper_wait_for_dependencies(state: *mut Drm
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_fake_vblank()
-
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit` with valid CRTC states.
 /// - Delivers pending vblank events for drivers lacking hardware vblank interrupts.
@@ -2429,7 +2403,6 @@ pub unsafe extern "C" fn drm_atomic_helper_fake_vblank(state: *mut DrmAtomicComm
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_commit_hw_done()
-
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit` with initialized per-CRTC commit tokens.
 /// - Signals the `hw_done` completion event on each CRTC commit, releasing subsequent commits waiting for hardware registers.
@@ -2558,7 +2531,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_error(state: *mut DrmAtomicCom
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_commit_cleanup_done()
-
 /// # Safety
 /// - `state` must point to a live `DrmAtomicCommit` in the post-commit cleanup phase.
 /// - Must be called after plane framebuffers have been cleaned up via `drm_atomic_helper_cleanup_planes`.
@@ -2597,7 +2569,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_cleanup_done(state: *mut DrmAt
 // =========================================================================
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_prepare_planes()
-
 /// # Safety
 /// - `dev` and `state` must point to live `DrmDevice` and `DrmAtomicCommit` instances.
 /// - For all planes modified in `state`, `new_plane_state.fb` must point to valid framebuffers.
@@ -2833,7 +2804,6 @@ pub unsafe extern "C" fn drm_atomic_helper_prepare_planes(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_unprepare_planes()
-
 /// # Safety
 /// - `dev` and `state` must point to live `DrmDevice` and `DrmAtomicCommit` instances.
 /// - Planes modified in `state` must have previously been prepared via `drm_atomic_helper_prepare_planes`.
@@ -2889,7 +2859,6 @@ unsafe fn plane_crtc_active(state: *const DrmPlaneState) -> bool {
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_commit_planes()
-
 /// # Safety
 /// - `dev` and `state` must point to live `DrmDevice` and `DrmAtomicCommit` instances.
 /// - Caller must hold modeset locks covering the affected planes and CRTCs.
@@ -3004,7 +2973,6 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_planes(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_cleanup_planes()
-
 /// # Safety
 /// - `dev` and `state` must point to live `DrmDevice` and `DrmAtomicCommit` instances.
 /// - Planes modified in `state` must have previously been prepared and had hardware access initiated.
@@ -3146,7 +3114,6 @@ unsafe fn swap_state(state: *mut DrmAtomicCommit) {
 // =========================================================================
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_update_plane()
-
 /// # Safety
 /// - `plane`, `crtc`, and `fb` must point to live, initialized DRM objects belonging to the same device.
 /// - `ctx` must point to an initialized `DrmModesetAcquireCtx` with modeset locks held.
@@ -3211,7 +3178,6 @@ pub unsafe extern "C" fn drm_atomic_helper_update_plane(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_disable_plane()
-
 /// # Safety
 /// - `plane` must point to a live `DrmPlane`.
 /// - `ctx` must point to an initialized `DrmModesetAcquireCtx` holding locks for `plane` and its current CRTC.
@@ -3255,7 +3221,6 @@ pub unsafe extern "C" fn drm_atomic_helper_disable_plane(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_set_config()
-
 /// # Safety
 /// - `set` must point to a valid `DrmModeSet` with an initialized `crtc` pointer.
 /// - If `set.mode` or `set.fb` is non-null, they must point to valid mode and framebuffer structures.
@@ -3342,7 +3307,6 @@ unsafe fn page_flip_common(
 }
 
 // upstream: drm_atomic_helper.c drm_atomic_helper_page_flip()
-
 /// # Safety
 /// - `crtc` must point to a live `DrmCrtc` with an active primary plane.
 /// - `fb` must point to a valid, live `DrmFramebuffer` compatible with the primary plane.
@@ -3835,7 +3799,7 @@ mod pre_swap_tests {
                     |_| unreachable!(),
                 )
             },
-            -(crate::compat::drm::session::drv::ENODEV as isize)
+            -(crate::compat::drm::runtime::config::ENODEV as isize)
         );
 
         // SAFETY: Releasing test DMA fence and unlinking mock file from device filelist.

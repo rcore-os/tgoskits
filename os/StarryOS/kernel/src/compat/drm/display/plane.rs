@@ -542,7 +542,6 @@ unsafe fn __drm_universal_plane_init(
 /// Initializes a plane of the given type on `dev`.
 /// `name` is the already formatted plane name (NULL selects "plane-%d").
 // upstream: drm_plane.c drm_universal_plane_init()
-
 /// # Safety
 /// - `dev` must point to a live `DrmDevice`.
 /// - `plane` must point to allocated, writable storage for a `DrmPlane`.
@@ -600,7 +599,6 @@ unsafe extern "C" fn drmm_universal_plane_alloc_release(_dev: *mut DrmDevice, pt
 
 /// Allocates a managed container with the plane at `offset` and initializes it.
 // upstream: drm_plane.c __drmm_universal_plane_alloc()
-
 /// # Safety
 /// - `dev` must point to a live `DrmDevice` that manages drmm resources.
 /// - `size` must be at least `offset + size_of::<DrmPlane>()`.
@@ -666,7 +664,6 @@ pub unsafe extern "C" fn __drmm_universal_plane_alloc(
 /// Allocates a plain (unmanaged) container with the plane at `offset`.
 /// Returns an error pointer on failure.
 // upstream: drm_plane.c __drm_universal_plane_alloc()
-
 /// # Safety
 /// - `dev` must point to a live `DrmDevice`.
 /// - `size` must be at least `offset + size_of::<DrmPlane>()`.
@@ -722,7 +719,6 @@ pub unsafe extern "C" fn __drm_universal_plane_alloc(
 
 /// Runs every plane's late_register hook and checks zpos consistency.
 // upstream: drm_plane.c drm_plane_register_all()
-
 /// # Safety
 /// `dev` must point to a live `DrmDevice` whose `mode_config.plane_list` is initialized
 /// and synchronized under modeset locks.
@@ -762,7 +758,6 @@ pub unsafe extern "C" fn drm_plane_register_all(dev: *mut DrmDevice) -> i32 {
 
 /// Runs every plane's early_unregister hook.
 // upstream: drm_plane.c drm_plane_unregister_all()
-
 /// # Safety
 /// `dev` must point to a live `DrmDevice` whose `mode_config.plane_list` is initialized.
 pub unsafe extern "C" fn drm_plane_unregister_all(dev: *mut DrmDevice) {
@@ -780,7 +775,6 @@ pub unsafe extern "C" fn drm_plane_unregister_all(dev: *mut DrmDevice) {
 /// `drm_plane_index()` (include/drm/drm_plane.h, inline): the plane's
 /// position in the device's plane list.
 // upstream: include/drm/drm_plane.h drm_plane_index()
-
 /// # Safety
 /// `plane` must point to an initialized `DrmPlane`.
 pub unsafe extern "C" fn drm_plane_index(plane: *const DrmPlane) -> u32 {
@@ -790,7 +784,6 @@ pub unsafe extern "C" fn drm_plane_index(plane: *const DrmPlane) -> u32 {
 
 /// Tears down a plane initialized by one of the init functions above.
 // upstream: drm_plane.c drm_plane_cleanup()
-
 /// # Safety
 /// - `plane` must point to a valid, initialized `DrmPlane`.
 /// - The plane must not be actively referenced by any active CRTC, modeset operation, or scanout.
@@ -835,7 +828,6 @@ pub unsafe extern "C" fn drm_plane_cleanup(plane: *mut DrmPlane) {
 
 /// Returns the plane with the given index, or null.
 // upstream: drm_plane.c drm_plane_from_index()
-
 /// # Safety
 /// `dev` must point to a live `DrmDevice` whose `mode_config.plane_list` is valid.
 pub unsafe extern "C" fn drm_plane_from_index(dev: *mut DrmDevice, idx: i32) -> *mut DrmPlane {
@@ -855,7 +847,6 @@ pub unsafe extern "C" fn drm_plane_from_index(dev: *mut DrmDevice, idx: i32) -> 
 
 /// Disables a plane whose framebuffer must be released (used on teardown).
 // upstream: drm_plane.c drm_plane_force_disable()
-
 /// # Safety
 /// - `plane` must point to a live legacy (non-atomic) `DrmPlane`.
 /// - Modeset locks for `plane` must be held by the caller.
@@ -889,7 +880,6 @@ pub unsafe extern "C" fn drm_plane_force_disable(plane: *mut DrmPlane) {
 /// Sets a plane object property: the plane's `set_property` hook first, then
 /// the stored value.
 // upstream: drm_plane.c drm_mode_plane_set_obj_prop()
-
 /// # Safety
 /// - `plane` must point to a live `DrmPlane`.
 /// - `property` must point to a valid `DrmProperty` attached to `plane`.
@@ -936,7 +926,6 @@ pub(crate) unsafe fn drm_plane_find(
 
 /// Legacy GETPLANERESOURCES ioctl: lists the plane IDs visible to the file.
 // upstream: drm_plane.c drm_mode_getplane_res()
-
 /// # Safety
 /// - `dev` must point to a live `DrmDevice`.
 /// - `data` must point to a valid, writable `DrmModeGetPlaneRes` ioctl struct.
@@ -1012,7 +1001,6 @@ pub unsafe extern "C" fn drm_mode_getplane_res(
 /// Legacy GETPLANE ioctl: reports a plane's CRTC, framebuffer, possible CRTCs
 /// and supported formats.
 // upstream: drm_plane.c drm_mode_getplane()
-
 /// # Safety
 /// - `dev` must point to a live `DrmDevice`.
 /// - `data` must point to a valid, writable `DrmModeGetPlane` ioctl struct with valid `plane_id`.
@@ -1088,7 +1076,6 @@ pub unsafe extern "C" fn drm_mode_getplane(
 
 /// True when `format` (and `modifier`) is supported by the plane.
 // upstream: drm_plane.c drm_plane_has_format()
-
 /// # Safety
 /// `plane` must point to an initialized `DrmPlane` where `(*plane).format_types` has at least
 /// `format_count` elements and `(*plane).modifiers` has at least `modifier_count` elements.
@@ -1202,7 +1189,6 @@ unsafe fn __setplane_check(
 
 /// True when any plane on `dev` supports the format and modifier.
 // upstream: drm_plane.c drm_any_plane_has_format()
-
 /// # Safety
 /// `dev` must point to a live `DrmDevice` whose `mode_config.plane_list` is initialized.
 pub unsafe extern "C" fn drm_any_plane_has_format(
@@ -1440,7 +1426,6 @@ unsafe fn setplane_internal(
 
 /// Legacy SETPLANE ioctl: binds (or disables, with fb_id 0) a plane.
 // upstream: drm_plane.c drm_mode_setplane()
-
 /// # Safety
 /// - `dev` must point to a live `DrmDevice`.
 /// - `data` must point to a valid `DrmModeSetPlane` ioctl request struct.
@@ -1753,7 +1738,6 @@ unsafe fn drm_mode_cursor_common(
 
 /// Legacy CURSOR ioctl (no hotspot).
 // upstream: drm_plane.c drm_mode_cursor_ioctl()
-
 /// # Safety
 /// - `dev` must point to a live `DrmDevice`.
 /// - `data` must point to a readable `DrmModeCursor` ioctl request struct.
@@ -1782,7 +1766,6 @@ pub unsafe extern "C" fn drm_mode_cursor_ioctl(
 
 /// CURSOR2 ioctl (with hotspot).
 // upstream: drm_plane.c drm_mode_cursor2_ioctl()
-
 /// # Safety
 /// - `dev` must point to a live `DrmDevice`.
 /// - `data` must point to a valid `DrmModeCursor2` ioctl request struct.
@@ -1798,7 +1781,6 @@ pub unsafe extern "C" fn drm_mode_cursor2_ioctl(
 
 /// Legacy PAGE_FLIP ioctl, including the target-vblank variants.
 // upstream: drm_plane.c drm_mode_page_flip_ioctl()
-
 /// # Safety
 /// - `dev` must point to a live `DrmDevice`.
 /// - `data` must point to a valid `DrmModeCrtcPageFlipTarget` ioctl request struct.
@@ -2041,7 +2023,6 @@ pub unsafe extern "C" fn drm_mode_page_flip_ioctl(
 
 /// Marks the plane as accepting FB_DAMAGE_CLIPS.
 // upstream: drm_plane.c drm_plane_enable_fb_damage_clips()
-
 /// # Safety
 /// `plane` must point to a live `DrmPlane` whose `dev` points to an initialized `DrmDevice`
 /// with initialized `mode_config.prop_fb_damage_clips`.
@@ -2060,7 +2041,6 @@ pub unsafe extern "C" fn drm_plane_enable_fb_damage_clips(plane: *mut DrmPlane) 
 
 /// Number of damage clips set by userspace on the plane state.
 // upstream: drm_plane.c drm_plane_get_damage_clips_count()
-
 /// # Safety
 /// `state` must be null or point to a readable, properly aligned `DrmPlaneState`.
 pub unsafe extern "C" fn drm_plane_get_damage_clips_count(state: *const DrmPlaneState) -> u32 {
@@ -2092,7 +2072,6 @@ pub unsafe fn __drm_plane_get_damage_clips(state: *const DrmPlaneState) -> *mut 
 
 /// Damage clip array, warning when FB_DAMAGE_CLIPS was not enabled.
 // upstream: drm_plane.c drm_plane_get_damage_clips()
-
 /// # Safety
 /// `state` must point to a live `DrmPlaneState` whose `plane` field points to a live `DrmPlane`.
 pub unsafe extern "C" fn drm_plane_get_damage_clips(
@@ -2120,7 +2099,6 @@ pub unsafe extern "C" fn drm_plane_get_damage_clips(
 
 /// Builds the SCALING_FILTER enum property for the supported filters.
 // upstream: drm_plane.c drm_create_scaling_filter_prop()
-
 /// # Safety
 /// `dev` must point to a live `DrmDevice`.
 pub unsafe extern "C" fn drm_create_scaling_filter_prop(
@@ -2172,7 +2150,6 @@ pub unsafe extern "C" fn drm_create_scaling_filter_prop(
 
 /// Creates and attaches the plane SCALING_FILTER property.
 // upstream: drm_plane.c drm_plane_create_scaling_filter_property()
-
 /// # Safety
 /// `plane` must point to a live `DrmPlane` with an initialized `dev` field.
 pub unsafe extern "C" fn drm_plane_create_scaling_filter_property(
@@ -2198,7 +2175,6 @@ pub unsafe extern "C" fn drm_plane_create_scaling_filter_property(
 
 /// Attaches the SIZE_HINTS blob (cursor planes only).
 // upstream: drm_plane.c drm_plane_add_size_hints_property()
-
 /// # Safety
 /// - `plane` must point to a live `DrmPlane` of type `DRM_PLANE_TYPE_CURSOR`.
 /// - `hints` must point to an array of at least `num_hints` initialized `DrmPlaneSizeHint` entries.
@@ -2237,7 +2213,6 @@ pub unsafe extern "C" fn drm_plane_add_size_hints_property(
 /// Creates the COLOR_PIPELINE enum property: a default Bypass entry followed
 /// by the driver's pipelines.
 // upstream: drm_plane.c drm_plane_create_color_pipeline_property()
-
 /// # Safety
 /// - `plane` must point to a live `DrmPlane` with an initialized `dev` field.
 /// - `pipelines` must point to an array of at least `num_pipelines` initialized `DrmPropEnumList` entries.

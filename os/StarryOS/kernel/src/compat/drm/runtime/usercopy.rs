@@ -31,13 +31,13 @@ pub unsafe fn copy_from_user(to: *mut c_void, from: *const c_void, size: usize) 
     {
         // SAFETY: Only the kernel destination becomes a slice.
         let dst = unsafe { core::slice::from_raw_parts_mut(to.cast::<u8>(), size) };
-        return if current_mm()
+        if current_mm()
             .is_some_and(|mm| crate::compat::drm::user_memory::read(&mm, from.addr(), dst))
         {
             0
         } else {
             size
-        };
+        }
     }
     // SAFETY: Host callers supply non-overlapping buffers.
     #[cfg(all(test, not(axtest)))]
@@ -63,13 +63,13 @@ pub unsafe fn copy_to_user(to: *mut c_void, from: *const c_void, size: usize) ->
     {
         // SAFETY: Only the kernel source becomes a slice.
         let src = unsafe { core::slice::from_raw_parts(from.cast::<u8>(), size) };
-        return if current_mm()
+        if current_mm()
             .is_some_and(|mm| crate::compat::drm::user_memory::write(&mm, to.addr(), src))
         {
             0
         } else {
             size
-        };
+        }
     }
     // SAFETY: Host callers supply non-overlapping buffers.
     #[cfg(all(test, not(axtest)))]
