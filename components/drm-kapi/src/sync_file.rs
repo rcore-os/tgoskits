@@ -28,7 +28,7 @@ use crate::{
     dma_fence_unwrap::{
         DmaFenceUnwrap, dma_fence_unwrap_first, dma_fence_unwrap_merge, dma_fence_unwrap_next,
     },
-    kernel_services::{anon_inode_getfile, fd_install, fget, get_unused_fd_flags, put_unused_fd},
+    kernel_services::{anon_inode_getfile, fget, reserve_fd},
     list::init_list_head,
     memory::{kfree, kzalloc_obj},
     types::{DmaFence, DmaFenceCb, WaitQueueHead},
@@ -443,11 +443,10 @@ unsafe fn sync_file_poll(file: *mut File) -> c_uint {
 /// # Safety
 /// `sync_file` must be live; `arg` is a userspace address.
 unsafe fn ioctl_merge(sync_file: *mut SyncFile, arg: usize) -> c_long {
-    // SAFETY: descriptor reservation has no memory preconditions.
-    let fd = unsafe { get_unused_fd_flags(O_CLOEXEC) };
-    if fd < 0 {
-        return fd as c_long;
-    }
+    let slot = match reserve_fd(O_CLOEXEC) {
+        Ok(slot) => slot,
+        Err(error) => return error.into(),
+    };
     let mut request = SyncMergeData::default();
     // SAFETY: `request` is a local of the right size; `arg` is the user pointer.
     if unsafe {
@@ -458,20 +457,14 @@ unsafe fn ioctl_merge(sync_file: *mut SyncFile, arg: usize) -> c_long {
         )
     } != 0
     {
-        // SAFETY: `fd` was reserved above and is not installed yet.
-        unsafe { put_unused_fd(fd) };
         return -(EFAULT as c_long);
     }
     if request.flags != 0 || request.pad != 0 {
-        // SAFETY: as above.
-        unsafe { put_unused_fd(fd) };
         return -(EINVAL as c_long);
     }
     // SAFETY: resolves a user descriptor to an owned sync_file reference.
     let other = unsafe { sync_file_fdget(request.fd2) };
     if other.is_null() {
-        // SAFETY: as above.
-        unsafe { put_unused_fd(fd) };
         return -(ENOENT as c_long);
     }
     // SAFETY: `sync_file` and the other file's SyncFile are live.
@@ -480,11 +473,10 @@ unsafe fn ioctl_merge(sync_file: *mut SyncFile, arg: usize) -> c_long {
         // SAFETY: release the reference and descriptor taken above.
         unsafe {
             fput_file(other);
-            put_unused_fd(fd);
         }
         return -(ENOMEM as c_long);
     }
-    request.fence = fd;
+    request.fence = slot.fd();
     // SAFETY: `request` is a local of the right size; `arg` is the user pointer.
     if unsafe {
         copy_to_user(
@@ -498,14 +490,13 @@ unsafe fn ioctl_merge(sync_file: *mut SyncFile, arg: usize) -> c_long {
         unsafe {
             fput_file((*merged).file);
             fput_file(other);
-            put_unused_fd(fd);
         }
         return -(EFAULT as c_long);
     }
     // SAFETY: installs the merged file under the reserved descriptor, which
     // takes over the reference; the other file's reference is then dropped.
     unsafe {
-        fd_install(fd, (*merged).file.cast());
+        slot.install((*merged).file);
         fput_file(other);
     }
     0
@@ -754,20 +745,16 @@ mod tests {
         unsafe { new_file(name, fops, private_data, flags) }
     }
 
-    /// # Safety
-    /// Test-only shim with no pointer arguments.
-    unsafe extern "C" fn test_get_unused_fd_flags(_flags: c_int) -> c_int {
-        FD_BASE + NEXT_FD.fetch_add(1, Ordering::Relaxed) as c_int
-    }
+    struct TestFd(c_int);
 
-    /// # Safety
-    /// Test-only shim with no pointer arguments.
-    unsafe extern "C" fn test_put_unused_fd(_fd: c_int) {}
+    impl crate::kernel_services::ReservedFd for TestFd {
+        fn fd(&self) -> c_int {
+            self.0
+        }
 
-    /// # Safety
-    /// `file` must be a live file; the table takes the reference.
-    unsafe extern "C" fn test_fd_install(fd: c_int, file: *mut File) {
-        FD_TABLE.lock().push((fd, file as usize));
+        unsafe fn install(self: alloc::boxed::Box<Self>, file: *mut File) {
+            FD_TABLE.lock().push((self.0, file as usize));
+        }
     }
 
     /// # Safety
@@ -783,9 +770,11 @@ mod tests {
 
     static TEST_FILE_OPS: FileOps = FileOps {
         anon_inode_getfile: test_anon_inode_getfile,
-        get_unused_fd_flags: test_get_unused_fd_flags,
-        put_unused_fd: test_put_unused_fd,
-        fd_install: test_fd_install,
+        reserve: |_| {
+            Ok(alloc::boxed::Box::new(TestFd(
+                FD_BASE + NEXT_FD.fetch_add(1, Ordering::Relaxed) as c_int,
+            )))
+        },
         fget: test_fget,
     };
 
@@ -853,8 +842,9 @@ mod tests {
             let fence = signaled_fence(7);
             let sync_file = sync_file_create(fence);
             assert!(!sync_file.is_null());
-            let fd = get_unused_fd_flags(O_CLOEXEC);
-            fd_install(fd, (*sync_file).file.cast());
+            let slot = reserve_fd(O_CLOEXEC).unwrap();
+            let fd = slot.fd();
+            slot.install((*sync_file).file);
             assert!(is_sync_file_file((*sync_file).file));
             // The fence the caller gets back is the one the sync_file holds.
             let got = sync_file_get_fence(fd);

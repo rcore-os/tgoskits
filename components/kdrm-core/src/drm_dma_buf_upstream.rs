@@ -644,11 +644,10 @@ mod tests {
         // SAFETY: `file` is valid AnonFile for `dmabuf`.
         assert_eq!(unsafe { drm_dma_buf_from_file(file) }, Some(dmabuf));
 
-        // SAFETY: obtaining unused file descriptor in test harness.
-        let fd = unsafe { drm_kapi::kernel_services::get_unused_fd_flags(0) };
-        assert!(fd >= 0);
-        // SAFETY: installing the DMA-BUF file into the test fd table.
-        unsafe { drm_kapi::kernel_services::fd_install(fd, (*dmabuf).file.cast()) };
+        let slot = drm_kapi::kernel_services::reserve_fd(0).unwrap();
+        let fd = slot.fd();
+        // SAFETY: The exported DMA-BUF transfers its file reference.
+        unsafe { slot.install(file) };
 
         // SAFETY: retrieving DMA-BUF from installed fd.
         let got = unsafe { dma_buf_get(fd) };

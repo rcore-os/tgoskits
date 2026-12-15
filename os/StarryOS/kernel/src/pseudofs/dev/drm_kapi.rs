@@ -1,13 +1,13 @@
 //! StarryOS providers for the shared LinuxKPI DRM core.
 //!
 //! LinuxKPI files use the Starry descriptor table as their only fd namespace.
-//! The wrapper owns exactly the anon_file::File reference transferred by fd_install;
+//! The wrapper owns exactly the anon_file::File reference transferred by the reservation;
 //! fget returns a separate LinuxKPI reference.
 
 #[cfg(all(test, axtest))]
 mod tests;
 
-use alloc::{borrow::Cow, collections::BTreeMap, sync::Arc};
+use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 use core::{
     ffi::{c_char, c_int, c_long, c_void},
     ptr,
@@ -18,9 +18,10 @@ use axfs_ng_vfs::DeviceId;
 use axpoll::{IoEvents, Pollable};
 use drm_kapi::{
     anon_file::{self, File as LinuxKpiFile},
-    config::{EINVAL, EIO, ENOMEM, err_ptr, is_err},
+    config::{EINVAL, EIO, ENOMEM, err_ptr},
     kernel_services::{
-        EventfdOps, FileOps, TaskOps, install_eventfd_ops, install_file_ops, install_task_ops,
+        EventfdOps, FileOps, ReservedFd, TaskOps, install_eventfd_ops, install_file_ops,
+        install_task_ops,
     },
     usercopy::{self, UserCopy},
 };
@@ -34,10 +35,9 @@ use crate::{
     compat::drm::user_memory,
     file::{
         FileDescriptor, FileDescriptorReservation, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity,
-        current_fd_table, dma_buf_seek, get_file_like,
+        dma_buf_seek, get_file_like,
     },
     mm::SharedMapping,
-    sync::Mutex,
     task::{UserTaskRef, try_current_user_task},
 };
 
@@ -49,9 +49,7 @@ static TASK_OPS: TaskOps = TaskOps {
 
 static FILE_OPS: FileOps = FileOps {
     anon_inode_getfile,
-    get_unused_fd_flags,
-    put_unused_fd,
-    fd_install,
+    reserve: reserve_fd,
     fget,
 };
 
@@ -67,7 +65,6 @@ struct PendingFd {
     cloexec: bool,
 }
 
-static FD_RESERVATIONS: Mutex<BTreeMap<(usize, c_int), PendingFd>> = Mutex::new(BTreeMap::new());
 /// Install the common kernel services before any DRM node is published.
 pub(crate) fn init() {
     install_task_ops(&TASK_OPS).expect("DRM task provider already belongs to another kernel");
@@ -78,10 +75,6 @@ pub(crate) fn init() {
     drm_kapi::signal::install_signal_pending_state(starry_signal_pending_state)
         .expect("DRM signal provider already belongs to another kernel");
     super::card0::init();
-}
-
-fn active_table_key() -> usize {
-    Arc::as_ptr(&current_fd_table()) as usize
 }
 
 /// # Safety
@@ -174,36 +167,40 @@ unsafe extern "C" fn perfmon_capable() -> bool {
     })
 }
 
-/// # Safety
-/// `flags` must contain valid open/file-descriptor flags.
-unsafe extern "C" fn get_unused_fd_flags(flags: c_int) -> c_int {
-    let reservation = match FileDescriptorReservation::new() {
-        Ok(reservation) => reservation,
-        Err(error) => return -error.linux_errno().into_raw(),
-    };
-    let fd = reservation.fd();
-    let key = (active_table_key(), fd);
-    let file = match Arc::try_new(KapiFile::pending(flags as u32)) {
-        Ok(file) => file,
-        Err(_) => return -ENOMEM,
-    };
+fn reserve_fd(flags: c_int) -> Result<Box<dyn ReservedFd>, c_int> {
+    let reservation = FileDescriptorReservation::new().map_err(|e| -e.linux_errno().into_raw())?;
+    let file = Arc::try_new(KapiFile::pending()).map_err(|_| -ENOMEM)?;
     let pending = PendingFd {
         reservation,
         file,
         cloexec: flags as u32 & O_CLOEXEC != 0,
     };
-    if FD_RESERVATIONS.lock().insert(key, pending).is_some() {
-        panic!("DRM fd number was reserved twice in one Starry file table");
-    }
-    fd
+    Ok(Box::try_new(pending).map_err(|_| -ENOMEM)?)
 }
 
-/// # Safety
-/// `fd` must be an allocated unused file descriptor not yet installed or released.
-unsafe extern "C" fn put_unused_fd(fd: c_int) {
-    let pending = FD_RESERVATIONS.lock().remove(&(active_table_key(), fd));
-    // Drop outside the map lock to release the private Starry fd reservation.
-    drop(pending);
+impl ReservedFd for PendingFd {
+    fn fd(&self) -> c_int {
+        self.reservation.fd()
+    }
+
+    unsafe fn install(self: Box<Self>, raw: *mut LinuxKpiFile) {
+        let Self {
+            reservation,
+            mut file,
+            cloexec,
+        } = *self;
+        // SAFETY: The reservation exclusively owns the pinned wrapper.
+        // The transferred file reference retains its wait queue.
+        unsafe {
+            Arc::get_mut(&mut file)
+                .expect("unpublished DRM file")
+                .install(raw)
+        };
+        reservation.install(FileDescriptor {
+            inner: file,
+            cloexec,
+        });
+    }
 }
 
 /// # Safety
@@ -217,31 +214,6 @@ unsafe extern "C" fn anon_inode_getfile(
 ) -> *mut LinuxKpiFile {
     // SAFETY: The caller retains the operations and payload through final release.
     unsafe { anon_file::new_file(name, fops, private_data, flags) }
-}
-
-/// # Safety
-/// `fd` must be a valid reserved descriptor from `get_unused_fd_flags`.
-/// `raw` must be a live, referenced `LinuxKpiFile`.
-unsafe extern "C" fn fd_install(fd: c_int, raw: *mut LinuxKpiFile) {
-    if raw.is_null() || is_err(raw) {
-        panic!("DRM fd_install received a non-file pointer");
-    }
-    let mut pending = FD_RESERVATIONS
-        .lock()
-        .remove(&(active_table_key(), fd))
-        .unwrap_or_else(|| panic!("DRM fd_install without a Starry fd reservation"));
-    // SAFETY: The reservation exclusively owns this pinned wrapper until
-    // publication. The transferred file reference retains its wait queue.
-    unsafe {
-        Arc::get_mut(&mut pending.file)
-            .expect("unpublished DRM file")
-            .install(raw)
-    };
-    let inner: Arc<dyn FileLike> = pending.file;
-    pending.reservation.install(FileDescriptor {
-        inner,
-        cloexec: pending.cloexec,
-    });
 }
 
 /// # Safety
@@ -313,10 +285,10 @@ unsafe impl Send for KapiFile {}
 unsafe impl Sync for KapiFile {}
 
 impl KapiFile {
-    fn pending(flags: u32) -> Self {
+    fn pending() -> Self {
         Self {
             raw: ptr::null_mut(),
-            flags: AtomicU32::new(flags),
+            flags: AtomicU32::new(0),
             wait: DrmWait::new(),
         }
     }

@@ -1,6 +1,5 @@
 //! Shared DRM waits exercised with real Starry threads, signals and epoll.
 
-use alloc::boxed::Box;
 use core::{mem, sync::atomic::AtomicUsize, task::Poll};
 
 use ax_std::os::arceos::task::thread::ThreadState;
@@ -146,9 +145,9 @@ fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
                 assert_eq!(drm_open_minor_index((*(*dev).primary).index as u32, core), 0);
                 let raw = drm_kapi::kernel_services::anon_inode_getfile(c"drm-test".as_ptr(), (&fops as *const FileOperations).cast(), core.cast(), 0);
                 assert!(!raw.is_null() && !drm_kapi::config::is_err(raw));
-                let fd = drm_kapi::kernel_services::get_unused_fd_flags(0);
-                assert!(fd >= 0);
-                drm_kapi::kernel_services::fd_install(fd, raw);
+                let slot = reserve_fd(0).unwrap();
+                let fd = slot.fd();
+                slot.install(raw);
                 let epoll = Epoll::new();
                 epoll.add(fd, EpollEvent { events: IoEvents::empty(), user_data: 7 }, EpollFlags::empty()).unwrap();
                 published.store(dev as usize, Ordering::Release);

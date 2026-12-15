@@ -18,7 +18,7 @@ use ax_graphics::render::{
 use drm_kapi::{
     config::{EBUSY, EFAULT, EINVAL, EIO, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE},
     dma_fence::dma_fence_put,
-    kernel_services::{fd_install, get_unused_fd_flags, put_unused_fd},
+    kernel_services::reserve_fd,
     types::DmaFence,
     usercopy::{copy_from_user, copy_to_user},
 };
@@ -1586,29 +1586,24 @@ fn release_objects(objects: Vec<*mut DrmGemObject>) {
 }
 
 fn export_fence_fd(fence: *mut DmaFence, output: &mut i32) -> i32 {
-    // SAFETY: Allocates an unused file descriptor with O_CLOEXEC flags.
-    let fd = unsafe { get_unused_fd_flags(0x80000) };
-    if fd < 0 {
-        return fd;
-    }
+    let slot = match reserve_fd(linux_raw_sys::general::O_CLOEXEC as i32) {
+        Ok(slot) => slot,
+        Err(error) => return error,
+    };
     // SAFETY: `fence` is a valid fence pointer; `drm_syncobj_sync_file_create`
     // creates a sync_file holding a reference to `fence`.
     let sync_file = unsafe { drm_syncobj_sync_file_create(fence) };
     if sync_file.is_null() {
-        // SAFETY: `fd` is a valid unused fd allocated above; releasing it on error.
-        unsafe { put_unused_fd(fd) };
         return NEG_ENOMEM;
     }
     // SAFETY: `sync_file` was returned non-null and points to a valid sync file.
     let file = unsafe { drm_syncobj_sync_file_file(sync_file) };
     if file.is_null() {
-        // SAFETY: `fd` is a valid unused fd allocated above; releasing it on error.
-        unsafe { put_unused_fd(fd) };
         return NEG_EIO;
     }
     // SAFETY: Installs `file` into the file descriptor table at `fd`.
-    unsafe { fd_install(fd, file.cast()) };
-    *output = fd;
+    *output = slot.fd();
+    unsafe { slot.install(file.cast()) };
     0
 }
 

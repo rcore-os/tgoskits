@@ -12,7 +12,7 @@ use core::{
 
 use drm_kapi::{
     config::{EINVAL, ENOMEM, err_ptr, is_err},
-    kernel_services::{fd_install, get_unused_fd_flags, put_unused_fd},
+    kernel_services::reserve_fd,
     mutex::{mutex_lock, mutex_unlock},
     types::{File, ListHead, Spinlock},
 };
@@ -419,35 +419,20 @@ pub unsafe extern "C" fn drm_gem_prime_handle_to_fd(
     flags: u32,
     prime_fd: *mut i32,
 ) -> i32 {
-    let fd = unsafe {
-        // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-        get_unused_fd_flags(flags as i32)
+    let slot = match reserve_fd(flags as i32) {
+        Ok(slot) => slot,
+        Err(error) => return error,
     };
-    if fd < 0 {
-        return fd;
-    }
     let dmabuf = unsafe {
         // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
         drm_gem_prime_handle_to_dmabuf(dev, file_priv, handle, flags)
     };
-    if (dmabuf as isize) < 0 && (dmabuf as isize) > -4096 {
-        unsafe {
-            // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-            put_unused_fd(fd)
-        };
+    if is_err(dmabuf) {
         return dmabuf as isize as i32;
     }
-    if !unsafe {
-        // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-        (*dmabuf).file
-    }
-    .is_null()
-    {
-        unsafe {
-            // SAFETY: The file handle lookup holds the GEM object reference across export; the returned DMA-BUF owns the matching exported references.
-            fd_install(fd, (*dmabuf).file.cast())
-        };
-    }
+    let fd = slot.fd();
+    // SAFETY: A successful export transfers one live DMA-BUF file reference.
+    unsafe { slot.install((*dmabuf).file.cast()) };
     if !prime_fd.is_null() {
         // SAFETY: `prime_fd` is non-null and caller guarantees writable `i32`; writing `fd`.
         unsafe {

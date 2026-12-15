@@ -2,18 +2,16 @@
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //! Port of Linux `drivers/gpu/drm/drm_atomic_uapi.c`.
 
-use core::{
-    ffi::{c_int, c_void},
-    mem::size_of,
-};
+use alloc::{boxed::Box, vec::Vec};
+use core::{ffi::c_void, mem::size_of};
 
 use drm_kapi::{
-    anon_file::fput,
+    anon_file::{File, fput_file},
     config::{EDEADLK, EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, GFP_KERNEL, is_err, ptr_err},
     dma_fence::dma_fence_put,
-    kernel_services::{fd_install, get_unused_fd_flags, put_unused_fd},
-    memory::{kfree, krealloc, kzalloc},
-    sync_file::{SyncFile, sync_file_create, sync_file_get_fence},
+    kernel_services::{ReservedFd, reserve_fd},
+    memory::{kfree, kzalloc},
+    sync_file::{sync_file_create, sync_file_get_fence},
     types::DmaFence,
 };
 
@@ -1614,41 +1612,35 @@ pub unsafe extern "C" fn drm_atomic_set_property(
     ret
 }
 
-#[repr(C)]
-struct DrmOutFenceState {
-    out_fence_ptr: *mut i32,
-    sync_file: *mut SyncFile,
-    fd: i32,
+/// The file and its unpublished descriptor stay together until the commit
+/// succeeds. On failure, restore the user's sentinel and release both.
+struct OutFence {
+    output: *mut i32,
+    slot: Box<dyn ReservedFd>,
+    file: *mut File,
 }
 
-// upstream: drivers/gpu/drm/drm_atomic_uapi.c setup_out_fence()
-/// # Safety
-///
-/// `fence_state` must point to an initialized, mutable `DrmOutFenceState` with a valid user-space `out_fence_ptr`.
-/// `fence` must point to a live, initialized `DmaFence`.
-unsafe fn setup_out_fence(fence_state: *mut DrmOutFenceState, fence: *mut DmaFence) -> i32 {
-    // SAFETY: requests an unused file descriptor with `O_CLOEXEC` flags from kernel fd table.
-    let fd = unsafe { get_unused_fd_flags(O_CLOEXEC as c_int) };
-    // SAFETY: `fence_state` is the caller's counted, zero-initialized slot.
-    // Record the result even on failure so cleanup sees a negative fd rather
-    // than the zeroed placeholder.
-    unsafe { (*fence_state).fd = fd };
-    if fd < 0 {
-        return fd;
-    }
-    // SAFETY: `fence_state` points to caller-allocated `DrmOutFenceState`; `out_fence_ptr` is validated by `put_user`; `sync_file_create` wraps valid fence.
-    unsafe {
-        if !put_user(fd, (*fence_state).out_fence_ptr) {
-            return -EFAULT;
+impl OutFence {
+    /// # Safety
+    /// The current task owns the output address and holds a live fence.
+    unsafe fn prepare(output: *mut i32, fence: *mut DmaFence) -> Result<Self, i32> {
+        let slot = reserve_fd(O_CLOEXEC as i32)?;
+        // SAFETY: put_user checks the user address in the invoking task.
+        if !unsafe { put_user(slot.fd(), output) } {
+            return Err(-EFAULT);
         }
-
-        let sync_file = sync_file_create(fence);
-        if sync_file.is_null() {
-            return -ENOMEM;
+        // SAFETY: A successful creation takes its own fence reference.
+        let sync = unsafe { sync_file_create(fence) };
+        if sync.is_null() {
+            return Err(-ENOMEM);
         }
-        (*fence_state).sync_file = sync_file;
+        // SAFETY: The new sync file owns one transferable file reference.
+        Ok(Self {
+            output,
+            slot,
+            file: unsafe { (*sync).file },
+        })
     }
-    0
 }
 
 // upstream: drivers/gpu/drm/drm_atomic_uapi.c prepare_signaling()
@@ -1656,14 +1648,12 @@ unsafe fn setup_out_fence(fence_state: *mut DrmOutFenceState, fence: *mut DmaFen
 ///
 /// `dev` must point to a live `DrmDevice`. `state` must point to an initialized `DrmAtomicCommit`.
 /// `arg` must point to an initialized, readable `DrmModeAtomic`. `file_priv` can be null or a valid `DrmFile`.
-/// `fence_state` and `num_fences` must be valid, non-null pointers to caller-managed out-variables.
 unsafe fn prepare_signaling(
     dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
     arg: *mut DrmModeAtomic,
     file_priv: *mut DrmFile,
-    fence_state: *mut *mut DrmOutFenceState,
-    num_fences: *mut u32,
+    fences: &mut Vec<OutFence>,
 ) -> i32 {
     // SAFETY: `arg` is non-null and points to caller-supplied `DrmModeAtomic` struct.
     if (unsafe { (*arg).flags } & DRM_MODE_ATOMIC_TEST_ONLY) != 0 {
@@ -1674,7 +1664,7 @@ unsafe fn prepare_signaling(
     // SAFETY: `dev` points to an initialized `DrmDevice` containing embedded `mode_config`.
     let config = unsafe { core::ptr::addr_of_mut!((*dev).mode_config) };
 
-    // SAFETY: `state.crtcs` array has entries up to `num_crtc`; vblank event is created via `kzalloc`; `krealloc` resizes `fence_state` with `GFP_KERNEL`.
+    // SAFETY: `state.crtcs` array has entries up to `num_crtc`; vblank event is created via `kzalloc`.
     unsafe {
         let num_crtcs = (*config).num_crtc as usize;
         for i in 0..num_crtcs {
@@ -1715,34 +1705,22 @@ unsafe fn prepare_signaling(
             }
 
             if !fence_ptr.is_null() {
-                let cur_count = *num_fences as usize;
-                let new_count = cur_count + 1;
-                let f = krealloc(
-                    *fence_state as *mut c_void,
-                    size_of::<DrmOutFenceState>() * new_count,
-                    GFP_KERNEL,
-                ) as *mut DrmOutFenceState;
-                if f.is_null() {
+                if fences.try_reserve(1).is_err() {
                     return -ENOMEM;
                 }
-                *fence_state = f;
-                core::ptr::write_bytes(f.add(cur_count), 0, 1);
-                (*f.add(cur_count)).out_fence_ptr = fence_ptr;
-
                 let fence = crate::drm_crtc_upstream::drm_crtc_create_fence(crtc);
                 if fence.is_null() {
                     return -ENOMEM;
                 }
 
-                // Count the slot before filling it so that `complete_signaling`
-                // releases a reserved fd or sync file if setup fails halfway.
-                *num_fences = new_count as u32;
-                let ret = setup_out_fence(f.add(cur_count), fence);
-                if ret != 0 {
-                    dma_fence_put(fence);
-                    return ret;
+                match OutFence::prepare(fence_ptr, fence) {
+                    Ok(pending) => fences.push(pending),
+                    Err(error) => {
+                        dma_fence_put(fence);
+                        let _ = put_user(-1i32, fence_ptr);
+                        return error;
+                    }
                 }
-
                 (*(*crtc_state).event).base.fence = fence;
             }
 
@@ -1761,32 +1739,23 @@ unsafe fn prepare_signaling(
 /// # Safety
 ///
 /// `dev` must point to a live `DrmDevice`. `state` must point to an initialized `DrmAtomicCommit`.
-/// `fence_state` must be either null or point to a valid array of `num_fences` entries allocated by `prepare_signaling`,
-/// which will be freed by this function.
+/// The invoking task must still own the output addresses in `fences`.
 unsafe fn complete_signaling(
     dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
-    fence_state: *mut DrmOutFenceState,
-    num_fences: u32,
+    fences: Vec<OutFence>,
     install_fds: bool,
 ) {
     if install_fds {
-        for i in 0..(num_fences as usize) {
-            // SAFETY: `fence_state` contains `num_fences` initialized entries; `fd` and `sync_file.file` are valid for `fd_install`.
-            unsafe {
-                let entry = fence_state.add(i);
-                fd_install((*entry).fd, (*(*entry).sync_file).file.cast());
-            }
-        }
-        // SAFETY: `fence_state` was allocated via `krealloc` and is freed with `kfree` after installing fds.
-        unsafe {
-            kfree(fence_state);
+        for fence in fences {
+            // SAFETY: Each prepared slot owns a distinct file reference.
+            unsafe { fence.slot.install(fence.file) };
         }
         return;
     }
 
-    let dev_ptr = dev;
-    // SAFETY: cancels pending vblank events on error; releases sync files via `fput`, frees fds via `put_unused_fd`, writes -1 to user pointers, and frees `fence_state`.
+    // SAFETY: The uncommitted state owns its pending events. Each file is
+    // released once and the originating task still owns the output slots.
     unsafe {
         let num_crtcs = (*(*state).dev).mode_config.num_crtc as usize;
         for i in 0..num_crtcs {
@@ -1802,29 +1771,15 @@ unsafe fn complete_signaling(
             if !event.is_null()
                 && (!(*event).base.fence.is_null() || !(*event).base.file_priv.is_null())
             {
-                drm_event_cancel_free(dev_ptr, core::ptr::addr_of_mut!((*event).base));
+                drm_event_cancel_free(dev, core::ptr::addr_of_mut!((*event).base));
                 (*crtc_state).event = core::ptr::null_mut();
             }
         }
 
-        if fence_state.is_null() {
-            return;
+        for fence in fences {
+            fput_file(fence.file);
+            let _ = put_user(-1i32, fence.output);
         }
-
-        for i in 0..(num_fences as usize) {
-            let entry = fence_state.add(i);
-            if !(*entry).sync_file.is_null() {
-                fput((*(*entry).sync_file).file.cast());
-            }
-            if (*entry).fd >= 0 {
-                put_unused_fd((*entry).fd);
-            }
-            if !(*entry).out_fence_ptr.is_null() {
-                let _ = put_user(-1i32, (*entry).out_fence_ptr);
-            }
-        }
-
-        kfree(fence_state);
     }
 }
 
@@ -1944,8 +1899,7 @@ pub unsafe extern "C" fn drm_mode_atomic_ioctl(
 
     'retry: loop {
         let mut copied_props: usize = 0;
-        let mut fence_state: *mut DrmOutFenceState = core::ptr::null_mut();
-        let mut num_fences: u32 = 0;
+        let mut fences = Vec::new();
 
         ret = 0;
         // SAFETY: `arg` points to caller-supplied `DrmModeAtomic`.
@@ -2039,16 +1993,7 @@ pub unsafe extern "C" fn drm_mode_atomic_ioctl(
 
         if ret == 0 {
             // SAFETY: `dev`, `state`, `arg`, and `file_priv` are valid; initializes event and fence signaling structures.
-            ret = unsafe {
-                prepare_signaling(
-                    dev,
-                    state,
-                    arg,
-                    file_priv,
-                    &mut fence_state,
-                    &mut num_fences,
-                )
-            };
+            ret = unsafe { prepare_signaling(dev, state, arg, file_priv, &mut fences) };
         }
 
         if ret == 0 {
@@ -2076,7 +2021,7 @@ pub unsafe extern "C" fn drm_mode_atomic_ioctl(
 
         // SAFETY: `dev` and `state` are valid; fence structures from `prepare_signaling` are completed or cleaned up.
         unsafe {
-            complete_signaling(dev, state, fence_state, num_fences, ret == 0);
+            complete_signaling(dev, state, fences, ret == 0);
         }
 
         if ret == -EDEADLK {

@@ -26,8 +26,7 @@ use drm_kapi::{
     dma_fence_array::dma_fence_array_create_owned,
     dma_fence_chain::{dma_fence_chain_find_seqno, dma_fence_chain_ops, dma_fence_chain_walk},
     kernel_services::{
-        anon_inode_getfile, eventfd_ctx_fdget, eventfd_ctx_put, eventfd_signal, fd_install, fget,
-        get_unused_fd_flags, put_unused_fd,
+        anon_inode_getfile, eventfd_ctx_fdget, eventfd_ctx_put, eventfd_signal, fget, reserve_fd,
     },
     memory::{kfree, kmalloc},
     sync_file::{sync_file_create, sync_file_get_fence},
@@ -109,27 +108,25 @@ pub(crate) mod test_file_ops {
         unsafe { new_file(name, fops, private_data, flags) }
     }
 
-    /// # Safety
-    /// Callable via C ABI function pointer from test file-ops provider. `_flags` is passed by value.
-    unsafe extern "C" fn get_unused_fd_flags(_flags: c_int) -> c_int {
-        let error = NEXT_FD_ERROR.swap(0, Ordering::SeqCst);
-        if error != 0 {
-            error
-        } else {
-            NEXT_FD.fetch_add(1, Ordering::SeqCst)
+    struct TestFd(c_int);
+
+    impl Drop for TestFd {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                PUT_UNUSED_COUNT.fetch_add(1, Ordering::SeqCst);
+            }
         }
     }
 
-    /// # Safety
-    /// Callable via C ABI function pointer from test file-ops provider. `_fd` is passed by value.
-    unsafe extern "C" fn put_unused_fd(_fd: c_int) {
-        PUT_UNUSED_COUNT.fetch_add(1, Ordering::SeqCst);
-    }
+    impl drm_kapi::kernel_services::ReservedFd for TestFd {
+        fn fd(&self) -> c_int {
+            self.0
+        }
 
-    /// # Safety
-    /// `file` must be null or point to a valid `File` structure returned by the anonymous file provider.
-    unsafe extern "C" fn fd_install(fd: c_int, file: *mut File) {
-        FD_TABLE.lock().push((fd, file as usize));
+        unsafe fn install(mut self: alloc::boxed::Box<Self>, file: *mut File) {
+            FD_TABLE.lock().push((self.0, file as usize));
+            self.0 = -1;
+        }
     }
 
     /// # Safety
@@ -145,9 +142,15 @@ pub(crate) mod test_file_ops {
 
     static TEST_FILE_OPS: FileOps = FileOps {
         anon_inode_getfile,
-        get_unused_fd_flags,
-        put_unused_fd,
-        fd_install,
+        reserve: |_| {
+            let error = NEXT_FD_ERROR.swap(0, Ordering::SeqCst);
+            if error != 0 {
+                return Err(error);
+            }
+            Ok(alloc::boxed::Box::new(TestFd(
+                NEXT_FD.fetch_add(1, Ordering::SeqCst),
+            )))
+        },
         fget,
     };
 
@@ -173,9 +176,8 @@ pub(crate) mod test_file_ops {
     }
 
     pub(crate) fn install_plain_file() -> c_int {
-        // SAFETY: get_unused_fd_flags takes an integer flag by value and allocates a test descriptor.
-        let fd = unsafe { get_unused_fd_flags(0) };
-        assert!(fd >= 0);
+        let slot = drm_kapi::kernel_services::reserve_fd(0).unwrap();
+        let fd = slot.fd();
         // SAFETY: The operations table is static and needs no payload.
         let file = unsafe {
             new_file(
@@ -187,7 +189,7 @@ pub(crate) mod test_file_ops {
         };
         assert!(!file.is_null() && !is_err(file));
         // SAFETY: Transfer the newly allocated file into the reserved slot.
-        unsafe { fd_install(fd, file.cast()) };
+        unsafe { slot.install(file) };
         fd
     }
 
@@ -1056,11 +1058,8 @@ unsafe extern "C" fn drm_syncobj_file_release(file: *mut File) -> c_int {
 /// Linux `drm_syncobj_get_fd()`: a new descriptor that holds its own reference
 /// to `syncobj`. Returns the descriptor or a negative errno.
 fn drm_syncobj_get_fd(syncobj: *mut DrmSyncobj) -> Result<c_int, c_int> {
-    // SAFETY: `get_unused_fd_flags` takes integer flags and reserves an unused file descriptor.
-    let fd = unsafe { get_unused_fd_flags(O_CLOEXEC) };
-    if fd < 0 {
-        return Err(fd);
-    }
+    let slot = reserve_fd(O_CLOEXEC)?;
+    let fd = slot.fd();
     // SAFETY: `anon_inode_getfile` creates an anonymous file with `DRM_SYNCOBJ_FILE_FOPS` and `syncobj` private data.
     let file = unsafe {
         anon_inode_getfile(
@@ -1072,14 +1071,12 @@ fn drm_syncobj_get_fd(syncobj: *mut DrmSyncobj) -> Result<c_int, c_int> {
     };
     if drm_kapi::config::is_err(file) {
         let error = drm_kapi::config::ptr_err(file);
-        // SAFETY: `fd` was reserved above and must be returned to the allocator on error.
-        unsafe { put_unused_fd(fd) };
         return Err(error);
     }
     // SAFETY: `syncobj` is valid; increment reference count to be owned by the new file descriptor.
     unsafe { drm_syncobj_get(syncobj) };
     // SAFETY: `fd` and `file` are valid uninstalled descriptor and file pointers.
-    unsafe { fd_install(fd, file) };
+    unsafe { slot.install(file) };
     Ok(fd)
 }
 
@@ -1823,17 +1820,14 @@ pub unsafe extern "C" fn drm_syncobj_handle_to_fd_ioctl(
     }
 
     // Linux drm_syncobj_export_sync_file(): reserve the descriptor first.
-    // SAFETY: reserving an unused descriptor with O_CLOEXEC.
-    let fd = unsafe { get_unused_fd_flags(O_CLOEXEC) };
-    if fd < 0 {
-        return fd;
-    }
+    let slot = match reserve_fd(O_CLOEXEC) {
+        Ok(slot) => slot,
+        Err(error) => return error,
+    };
     let mut fence = ptr::null_mut();
     // SAFETY: `file` is valid; `fence` is a local pointer.
     let ret = unsafe { drm_syncobj_find_fence(file, args.handle, point, 0, &mut fence) };
     if ret != 0 {
-        // SAFETY: releasing unused descriptor on fence lookup failure.
-        unsafe { put_unused_fd(fd) };
         return ret;
     }
     // SAFETY: `fence` is a valid DmaFence reference returned by find_fence.
@@ -1841,13 +1835,11 @@ pub unsafe extern "C" fn drm_syncobj_handle_to_fd_ioctl(
     // SAFETY: `fence` reference is now owned by `sync_file`; release our local reference.
     unsafe { dma_fence_put(fence) };
     if sync_file.is_null() {
-        // SAFETY: sync_file creation failed; release the reserved descriptor.
-        unsafe { put_unused_fd(fd) };
         return -EINVAL;
     }
     // SAFETY: `sync_file` is the live sync_file `sync_file_create` returned.
-    unsafe { fd_install(fd, (*sync_file).file.cast()) };
-    args.fd = fd;
+    args.fd = slot.fd();
+    unsafe { slot.install((*sync_file).file) };
     0
 }
 

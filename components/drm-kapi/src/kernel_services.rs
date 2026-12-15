@@ -7,6 +7,7 @@
 //! `task_runtime`; hardware, memory mapping, and other kernel policy stay
 //! outside this component.
 
+use alloc::boxed::Box;
 use core::{
     ffi::{c_char, c_int, c_void},
     ptr,
@@ -84,12 +85,23 @@ pub struct TaskOps {
     pub perfmon_capable: unsafe extern "C" fn() -> bool,
 }
 
-/// Linux file-descriptor operations needed by DRM and LinuxKPI.
-#[repr(C)]
+/// A slot in the originating file table. Dropping it cancels publication.
+pub trait ReservedFd {
+    /// Number visible to user space after installation.
+    fn fd(&self) -> c_int;
+
+    /// Consume the slot and publish the file without further allocation.
+    ///
+    /// # Safety
+    /// Transfer exactly one live anonymous file reference to this slot.
+    unsafe fn install(self: Box<Self>, file: *mut File);
+}
+
+/// File operations provided by the host descriptor table.
 pub struct FileOps {
     /// Linux `anon_inode_getfile()`: a new anonymous file, or an
     /// `err_ptr` on failure. Ownership of the returned file belongs to the
-    /// caller until it is transferred to `fd_install` or released with
+    /// caller until it is transferred to `ReservedFd::install` or released with
     /// `anon_file::fput_file`.
     pub anon_inode_getfile: unsafe extern "C" fn(
         name: *const c_char,
@@ -97,11 +109,7 @@ pub struct FileOps {
         private_data: *mut c_void,
         flags: c_int,
     ) -> *mut File,
-    /// Linux `get_unused_fd_flags()`: a descriptor, or a negative errno.
-    pub get_unused_fd_flags: unsafe extern "C" fn(flags: c_int) -> c_int,
-    pub put_unused_fd: unsafe extern "C" fn(fd: c_int),
-    /// Transfer the caller's owned anonymous file reference into `fd`.
-    pub fd_install: unsafe extern "C" fn(fd: c_int, file: *mut File),
+    pub reserve: fn(c_int) -> Result<Box<dyn ReservedFd>, c_int>,
     /// Linux `fget()`: a new reference to the anonymous file behind `fd`,
     /// or null when `fd` is not open or is not backed by such a file. The
     /// caller must release the returned reference with `anon_file::fput_file`.
@@ -199,32 +207,9 @@ pub unsafe extern "C" fn anon_inode_getfile(
     }
 }
 
-/// Linux `get_unused_fd_flags(flags)`. Without a file table: `-ENODEV`.
-///
-/// # Safety
-/// `flags` must contain only file-descriptor allocation flags supported by
-/// the installed provider.
-#[unsafe(export_name = "get_unused_fd_flags")]
-pub unsafe extern "C" fn get_unused_fd_flags(flags: c_int) -> c_int {
-    match FILES.get() {
-        Some(ops) => {
-            // SAFETY: Caller guarantees `flags` contains valid descriptor flags; `ops` is a valid static table.
-            unsafe { (ops.get_unused_fd_flags)(flags) }
-        }
-        None => -ENODEV,
-    }
-}
-
-/// Linux `put_unused_fd(fd)`.
-///
-/// # Safety
-/// `fd` must be a live unused descriptor previously allocated from the file
-/// table and not yet installed or released.
-#[unsafe(export_name = "put_unused_fd")]
-pub unsafe extern "C" fn put_unused_fd(fd: c_int) {
-    // SAFETY: Caller guarantees `fd` is a live unused descriptor previously allocated and not yet released.
-    // `ops` is a valid static file table.
-    unsafe { (FILES.require("file table").put_unused_fd)(fd) };
+/// Reserve a descriptor and its host wrapper before any visible changes.
+pub fn reserve_fd(flags: c_int) -> Result<Box<dyn ReservedFd>, c_int> {
+    (FILES.get().ok_or(-ENODEV)?.reserve)(flags)
 }
 
 /// Linux `fget(fd)`. Without a file table no descriptor resolves: null.
@@ -240,18 +225,6 @@ pub unsafe extern "C" fn fget(fd: c_int) -> *mut File {
         }
         None => ptr::null_mut(),
     }
-}
-
-/// Linux `fd_install(fd, file)`.
-///
-/// # Safety
-/// `fd` must be an allocated unused descriptor and `file` a live referenced
-/// file whose ownership is transferred into that descriptor.
-#[unsafe(export_name = "fd_install")]
-pub unsafe extern "C" fn fd_install(fd: c_int, file: *mut File) {
-    // SAFETY: Caller guarantees `fd` is an allocated unused descriptor and `file` is a live referenced
-    // file whose ownership is transferred. `ops` is a valid static table.
-    unsafe { (FILES.require("file table").fd_install)(fd, file) };
 }
 
 // ---------------------------------------------------------------------------
