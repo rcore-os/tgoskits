@@ -1250,12 +1250,20 @@ impl<T: Transport> VirtIoGpu<T> {
         if !self.has_resource_blob || self.hostmem.is_none() {
             return Err(Error::Unsupported);
         }
-        let resp: RespMapInfo = self.request(CmdResourceMapBlob {
-            header: CtrlHeader::with_type(Command::RESOURCE_MAP_BLOB),
-            resource_id,
-            _padding: 0,
-            offset,
-        })?;
+        let resp: RespMapInfo = self
+            .request(CmdResourceMapBlob {
+                header: CtrlHeader::with_type(Command::RESOURCE_MAP_BLOB),
+                resource_id,
+                _padding: 0,
+                offset,
+            })
+            .inspect_err(|error| {
+                // Unlike queries, MAP can expose a caller-owned BAR slot. Do
+                // not return it after an ambiguous response until DMA stops.
+                if matches!(error, Error::DeviceLost) {
+                    self.reset();
+                }
+            })?;
         resp.header
             .check_type(Command::OK_MAP_INFO)
             .map_err(|_| Error::InvalidResponse)?;
@@ -1492,9 +1500,9 @@ impl<T: Transport> VirtIoGpu<T> {
         let used_len = match self.ctrl.request_sync(&mut self.transport, req_len) {
             Ok(len) => len as usize,
             Err(_) => {
-                // Submission may have reached the device. Stop DMA before
-                // callers can drop backing after this ambiguous completion.
-                self.reset();
+                // A query borrows only the queue buffers. Block reuse now,
+                // and let the owner retain them until reset is confirmed.
+                let _ = self.try_stop();
                 return Err(Error::DeviceLost);
             }
         };
@@ -1515,7 +1523,7 @@ impl<T: Transport> VirtIoGpu<T> {
             Err(_) => {
                 // A used descriptor alone does not prove that a control
                 // command has stopped accessing its backing.
-                self.reset();
+                let _ = self.try_stop();
                 return Err(Error::DeviceLost);
             }
         };
@@ -1587,7 +1595,7 @@ impl<T: Transport> VirtIoGpu<T> {
     }
 
     /// `GET_DISPLAY_INFO`, validated.
-    fn display_info(&mut self) -> Result<RespDisplayInfo, Error> {
+    pub(crate) fn display_info(&mut self) -> Result<RespDisplayInfo, Error> {
         let info: RespDisplayInfo =
             self.request(CtrlHeader::with_type(Command::GET_DISPLAY_INFO))?;
         info.header.check_type(Command::OK_DISPLAY_INFO)?;

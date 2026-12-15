@@ -52,14 +52,28 @@ struct OutputSnapshot {
     size: Option<(u32, u32)>,
 }
 
-fn read_output<T: Transport>(raw: &mut VirtIoGpu<T>, index: u32) -> Result<OutputSnapshot, Error> {
-    let current = raw.output_info(index)?;
-    let width = current.rect.width;
-    let height = current.rect.height;
-    Ok(OutputSnapshot {
-        connected: current.enabled,
-        size: (current.enabled && width > 0 && height > 0).then_some((width, height)),
-    })
+// GET_DISPLAY_INFO returns every scanout in one response. Do not combine
+// snapshots from different host configurations during a resize.
+fn read_outputs<T: Transport>(raw: &mut VirtIoGpu<T>) -> Result<Vec<OutputSnapshot>, Error> {
+    let count = raw.output_count() as usize;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let info = raw.display_info()?;
+    Ok(info.pmodes[..count]
+        .iter()
+        .map(|mode| {
+            let connected = mode.enabled != 0;
+            let (width, height) = (mode.rect.width, mode.rect.height);
+            OutputSnapshot {
+                connected,
+                size: (connected
+                    && (1..=0xffff).contains(&width)
+                    && (1..=0xffff).contains(&height))
+                .then_some((width, height)),
+            }
+        })
+        .collect())
 }
 
 fn scanout_format(format: PixelFormat) -> Option<Resource2dFormat> {
@@ -123,10 +137,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
     ) -> Result<Self, Error> {
         let display_dma = DmaAccessPool::new(raw.dma().clone(), transaction::DISPLAY_LEASE_LIMIT)
             .map_err(|_| Error::DmaError)?;
-        let mut outputs = Vec::new();
-        for index in 0..raw.output_count() {
-            outputs.push(read_output(&mut raw, index)?);
-        }
+        let outputs = read_outputs(&mut raw)?;
         identity.driver_name = "virtio_gpu".to_string();
         if identity.device_name.is_empty() {
             identity.device_name = "virtio-gpu0".to_string();

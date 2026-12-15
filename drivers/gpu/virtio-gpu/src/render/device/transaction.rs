@@ -165,6 +165,31 @@ pub(super) struct Engine {
     unconfirmed_stop: Option<ResetUnconfirmed>,
 }
 
+impl OutputSnapshot {
+    fn update(&self, topology: &mut DisplayTopology, index: usize) {
+        let output = &mut topology.outputs[index];
+        output.connection = if self.connected {
+            ConnectionState::Connected
+        } else {
+            ConnectionState::Disconnected
+        };
+        let pipeline = &mut topology.pipelines[index];
+        output.modes.clear();
+        pipeline.modes.clear();
+        if let Some((width, height)) = self.size {
+            let mode = Mode::Virtual(VirtualMode {
+                size: Size { width, height },
+                refresh_millihertz: None,
+            });
+            output.modes.push(ModeInfo {
+                mode,
+                preferred: true,
+            });
+            pipeline.modes.push(mode);
+        }
+    }
+}
+
 impl Engine {
     fn new(device: NonZeroU64, outputs: &[OutputSnapshot], has_cursor: bool) -> Self {
         let mut topology = DisplayTopology::default();
@@ -173,42 +198,20 @@ impl Engine {
             let id = index as u64;
             let pipeline = PipelineId::new(id);
             let primary = LayerId::new(id * 2);
-            let modes: Vec<_> = output
-                .size
-                .filter(|(width, height)| {
-                    (1..=0xffff).contains(width) && (1..=0xffff).contains(height)
-                })
-                .into_iter()
-                .map(|(width, height)| {
-                    Mode::Virtual(VirtualMode {
-                        size: Size { width, height },
-                        refresh_millihertz: None,
-                    })
-                })
-                .collect();
             let output_id = OutputId::new(index as u32);
             topology.outputs.push(OutputInfo {
                 id: output_id,
-                connection: if output.connected {
-                    ConnectionState::Connected
-                } else {
-                    ConnectionState::Disconnected
-                },
+                connection: ConnectionState::Unknown,
                 kind: OutputKind::Virtual,
-                modes: modes
-                    .iter()
-                    .map(|&mode| ModeInfo {
-                        mode,
-                        preferred: true,
-                    })
-                    .collect(),
+                modes: Vec::new(),
                 possible_pipelines: vec![pipeline],
             });
             topology.pipelines.push(PipelineInfo {
                 id: pipeline,
-                modes,
+                modes: Vec::new(),
                 presentation: PresentationCapability::None,
             });
+            output.update(&mut topology, index);
             topology.layers.push(LayerInfo {
                 id: primary,
                 possible_pipelines: vec![pipeline],
@@ -566,17 +569,23 @@ impl<T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<T> {
             self.lost = self.raw.is_reset() || self.raw.pump_completions().is_err();
             super::teardown::advance(&mut self.teardowns, &mut self.raw, &mut self.lost);
             if !self.lost && self.raw.ack_interrupt().display_changed {
-                // A routing change invalidates checked plans; this generation
-                // cannot keep programming the old routes.
-                for output in &mut engine.topology.outputs {
-                    output.connection = ConnectionState::Unknown;
-                    output.modes.clear();
+                // A preferred mode change does not detach the current
+                // scanout. Keep accepted work and its leases until the host
+                // confirms an explicit replacement or disable.
+                match super::read_outputs(&mut self.raw) {
+                    Ok(outputs) if outputs != self.outputs => {
+                        for (index, output) in outputs.iter().enumerate() {
+                            output.update(&mut engine.topology, index);
+                        }
+                        self.outputs = outputs;
+                        sink.publish(DisplayEvent::TopologyChanged);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        log::warn!("virtio-gpu: reading changed scanouts: {error}");
+                        self.lost = true;
+                    }
                 }
-                for pipeline in &mut engine.topology.pipelines {
-                    pipeline.modes.clear();
-                }
-                sink.publish(DisplayEvent::TopologyChanged);
-                self.lost = true;
             }
             if !self.lost && engine.topology.layers.len() > engine.topology.outputs.len() {
                 self.lost = drain_cursor(&mut engine.pending, &mut self.raw).is_err();
