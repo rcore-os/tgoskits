@@ -13,7 +13,7 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_encoder_types::DrmEncoder,
     drm_mode_object_types::{DrmModeObject, DrmObjectProperties},
-    drm_modes_types::{DrmDisplayMode, DrmModeStatus, HdmiPictureAspect},
+    drm_modes_types::HdmiPictureAspect,
     drm_modeset_helper_vtables_types::DrmConnectorHelperFuncs,
     drm_print_types::DrmPrinter,
     drm_property_types::{DrmProperty, DrmPropertyBlob},

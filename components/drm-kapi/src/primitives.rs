@@ -5,7 +5,7 @@
 //! emulate device or GEM operations.
 
 use core::{
-    ffi::{c_char, c_int, c_long, c_ulong, c_void},
+    ffi::{c_char, c_long, c_ulong, c_void},
     sync::atomic::{AtomicI32, AtomicU64, Ordering, fence},
 };
 
