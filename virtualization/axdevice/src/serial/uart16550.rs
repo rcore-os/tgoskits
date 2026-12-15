@@ -7,7 +7,7 @@ use axdevice_base::{AccessWidth, DeviceError, DeviceResult, IrqLine};
 
 use super::{
     SerialBackend, SerialEndpoint,
-    endpoint::RX_POLL_BUFFER_SIZE,
+    endpoint::{IrqUpdate, RX_POLL_BUFFER_SIZE},
     fifo::{ByteFifo, RxFifo},
 };
 
@@ -57,6 +57,7 @@ struct Uart16550State {
     overrun: bool,
     tx_interrupt_pending: bool,
     tx_fifo: ByteFifo<TX_FIFO_CAPACITY>,
+    irq_lowered: bool,
     tx_drain_active: bool,
     loopback_tx_pending: bool,
     tx_reset_during_drain: bool,
@@ -76,6 +77,7 @@ impl Uart16550State {
             overrun: false,
             tx_interrupt_pending: true,
             tx_fifo: ByteFifo::new(),
+            irq_lowered: false,
             tx_drain_active: false,
             loopback_tx_pending: false,
             tx_reset_during_drain: false,
@@ -131,6 +133,10 @@ impl Uart16550State {
 
     const fn irq_asserted(&self) -> bool {
         self.pending_interrupt() != IIR_NO_INTERRUPT
+    }
+
+    fn sample_irq(&mut self) -> IrqUpdate {
+        IrqUpdate::sample(self.irq_asserted(), &mut self.irq_lowered)
     }
 }
 
@@ -221,12 +227,12 @@ impl Uart16550 {
         self.endpoint.poll_rx(
             capacity,
             |bytes| self.state().rx_fifo.finish_read(bytes),
-            || self.state().irq_asserted(),
+            || self.state().sample_irq(),
         )
     }
 
     fn refresh_irq(&self) -> DeviceResult {
-        self.endpoint.refresh_irq(|| self.state().irq_asserted())
+        self.endpoint.refresh_irq(|| self.state().sample_irq())
     }
 
     /// Reads one UART register.
@@ -240,6 +246,7 @@ impl Uart16550 {
 
         let (value, refill) = {
             let mut state = self.state();
+            let was_asserted = state.irq_asserted();
             let receive = register == REG_RBR_THR_DLL && !state.dlab();
             let value = match register {
                 REG_RBR_THR_DLL if state.dlab() => state.dll,
@@ -260,6 +267,7 @@ impl Uart16550 {
                 REG_SCR => state.scr,
                 _ => 0,
             };
+            state.irq_lowered |= was_asserted && !state.irq_asserted();
             (value, receive && state.rx_fifo.is_empty())
         };
         if refill || register == REG_IIR_FCR {
@@ -280,6 +288,7 @@ impl Uart16550 {
         let byte = value as u8;
         {
             let mut state = self.state();
+            let was_asserted = state.irq_asserted();
             match register {
                 REG_RBR_THR_DLL if state.dlab() => state.dll = byte,
                 REG_RBR_THR_DLL => {
@@ -325,6 +334,7 @@ impl Uart16550 {
                 REG_SCR => state.scr = byte,
                 _ => {}
             }
+            state.irq_lowered |= was_asserted && !state.irq_asserted();
         }
         if matches!(register, REG_RBR_THR_DLL | REG_IER_DLM | REG_IIR_FCR) {
             self.endpoint.notify()?;

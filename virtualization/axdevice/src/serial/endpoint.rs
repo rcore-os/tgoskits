@@ -16,6 +16,25 @@ enum PollState {
     Stopped,
 }
 
+/// The worker may coalesce register writes, but must preserve a low level
+/// between two assertions. Otherwise a controller that already latched the
+/// first assertion cannot observe the next one.
+pub(super) enum IrqUpdate {
+    Low,
+    High,
+    Reassert,
+}
+
+impl IrqUpdate {
+    pub(super) fn sample(asserted: bool, lowered: &mut bool) -> Self {
+        match (asserted, core::mem::take(lowered)) {
+            (false, _) => Self::Low,
+            (true, false) => Self::High,
+            (true, true) => Self::Reassert,
+        }
+    }
+}
+
 pub(super) struct SerialEndpoint {
     backend: Arc<dyn SerialBackend>,
     irq: IrqLine,
@@ -51,7 +70,7 @@ impl SerialEndpoint {
     pub(super) fn reset(&self, reset: impl FnOnce()) -> DeviceResult {
         let _control = self.poll_state.lock();
         reset();
-        self.refresh_irq(|| false)
+        self.refresh_irq(|| IrqUpdate::Low)
     }
 
     pub(super) fn suspend(&self, stopping: bool) {
@@ -92,7 +111,7 @@ impl SerialEndpoint {
         &self,
         capacity: usize,
         receive: impl FnOnce(&[u8]),
-        irq_level: impl FnOnce() -> bool,
+        irq_level: impl FnOnce() -> IrqUpdate,
     ) -> DeviceResult {
         let mut completion = RxCompletion(Some(receive));
         let mut bytes = [0; RX_POLL_BUFFER_SIZE];
@@ -106,13 +125,13 @@ impl SerialEndpoint {
         self.backend.try_write(bytes).min(bytes.len())
     }
 
-    pub(super) fn refresh_irq(&self, irq_level: impl FnOnce() -> bool) -> DeviceResult {
+    pub(super) fn refresh_irq(&self, irq_level: impl FnOnce() -> IrqUpdate) -> DeviceResult {
         // The task-side poll gate serializes controller publication. MMIO
         // never enters this gate or reaches a controller sink.
-        let result = if irq_level() {
-            self.irq.assert()
-        } else {
-            self.irq.deassert()
+        let result = match irq_level() {
+            IrqUpdate::Low => self.irq.deassert(),
+            IrqUpdate::High => self.irq.assert(),
+            IrqUpdate::Reassert => self.irq.deassert().and_then(|()| self.irq.assert()),
         };
         result.map_err(|error| DeviceError::Backend {
             operation: self.irq_operation,

@@ -7,7 +7,7 @@ use axdevice_base::{AccessWidth, DeviceError, DeviceResult, IrqLine};
 
 use super::{
     SerialBackend, SerialEndpoint,
-    endpoint::RX_POLL_BUFFER_SIZE,
+    endpoint::{IrqUpdate, RX_POLL_BUFFER_SIZE},
     fifo::{ByteFifo, RxFifo},
 };
 
@@ -47,6 +47,7 @@ const TX_FIFO_CAPACITY: usize = 16;
 struct Pl011State {
     rx_fifo: RxFifo<RX_FIFO_CAPACITY>,
     tx_fifo: ByteFifo<TX_FIFO_CAPACITY>,
+    irq_lowered: bool,
     tx_drain_active: bool,
     integer_baud_rate: u32,
     fractional_baud_rate: u32,
@@ -64,6 +65,7 @@ impl Pl011State {
         Self {
             rx_fifo: RxFifo::new(),
             tx_fifo: ByteFifo::new(),
+            irq_lowered: false,
             tx_drain_active: false,
             integer_baud_rate: 1,
             fractional_baud_rate: 0,
@@ -116,6 +118,10 @@ impl Pl011State {
 
     fn irq_asserted(&self) -> bool {
         self.raw_interrupts() & self.interrupt_mask != 0
+    }
+
+    fn sample_irq(&mut self) -> IrqUpdate {
+        IrqUpdate::sample(self.irq_asserted(), &mut self.irq_lowered)
     }
 }
 
@@ -213,12 +219,12 @@ impl Pl011 {
         self.endpoint.poll_rx(
             capacity,
             |bytes| self.state().rx_fifo.finish_read(bytes),
-            || self.state().irq_asserted(),
+            || self.state().sample_irq(),
         )
     }
 
     fn refresh_irq(&self) -> DeviceResult {
-        self.endpoint.refresh_irq(|| self.state().irq_asserted())
+        self.endpoint.refresh_irq(|| self.state().sample_irq())
     }
 
     /// Reads one PL011 register.
@@ -226,6 +232,7 @@ impl Pl011 {
         validate_width(width)?;
         let (value, refill) = {
             let mut state = self.state();
+            let was_asserted = state.irq_asserted();
             let value = match offset {
                 REG_DR => state.rx_fifo.pop().unwrap_or(0) as u32 | state.receive_error,
                 REG_RSR_ECR => state.receive_error,
@@ -247,6 +254,7 @@ impl Pl011 {
                     });
                 }
             };
+            state.irq_lowered |= was_asserted && !state.irq_asserted();
             (value, offset == REG_DR && state.rx_fifo.is_empty())
         };
         if refill {
@@ -261,6 +269,7 @@ impl Pl011 {
         let value = value as u32;
         let (drain_tx, tx_reenable) = {
             let mut state = self.state();
+            let was_asserted = state.irq_asserted();
             let mut drain_tx = false;
             let mut tx_reenable = false;
             match offset {
@@ -303,6 +312,7 @@ impl Pl011 {
                     });
                 }
             }
+            state.irq_lowered |= was_asserted && !state.irq_asserted();
             (drain_tx, tx_reenable)
         };
 
