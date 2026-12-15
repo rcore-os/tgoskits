@@ -228,7 +228,7 @@ static void check_serial_writes_with_waiting_updates(int fd,
     close(ready[0]);
 }
 
-static void check_tcsetsf_clears_input_after_update(void)
+static void check_tcsetsf_clears_stale_input(void)
 {
     struct pty_pair pty = {.master = -1, .slave = -1};
     struct kernel_termios2 raw;
@@ -245,7 +245,7 @@ static void check_tcsetsf_clears_input_after_update(void)
         goto out;
     }
     if (ioctl(pty.slave, STARRY_TCSETSF2, &raw) != 0) {
-        fail("TCSETSF2 updates termios before flushing input");
+        fail("TCSETSF2 completed");
         goto out;
     }
 
@@ -277,7 +277,7 @@ int main(void)
     }
     if (serial >= 0)
         close(serial);
-    check_tcsetsf_clears_input_after_update();
+    check_tcsetsf_clears_stale_input();
 
     if (failures != 0) {
         fprintf(stderr, "test-tty-termios-transaction: %d failure(s)\n",

@@ -311,10 +311,13 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     let _update = self.terminal.termios_update.lock();
                     let termios = Arc::new(self.terminal.load_termios().with_legacy(legacy));
                     // The TX drain already happened outside the guards above.
-                    apply_termios_update(&self.writer, &self.terminal, termios, false)?;
+                    // Linux's set_termios discards unread input (TCSAFLUSH)
+                    // before publishing the new termios, so a reader woken by
+                    // the update never observes input the call discarded.
                     if cmd == TCSETSF {
                         ldisc.drain_input()?;
                     }
+                    apply_termios_update(&self.writer, &self.terminal, termios, false)?;
                     ldisc.on_termios_updated();
                 }
                 TCSETS2 | TCSETSF2 | TCSETSW2 => {
@@ -328,10 +331,11 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     let mut ldisc = self.ldisc.lock();
                     let _update = self.terminal.termios_update.lock();
                     // The TX drain already happened outside the guards above.
-                    apply_termios_update(&self.writer, &self.terminal, termios, false)?;
+                    // Same flush-before-publish ordering as the legacy arm.
                     if cmd == TCSETSF2 {
                         ldisc.drain_input()?;
                     }
+                    apply_termios_update(&self.writer, &self.terminal, termios, false)?;
                     ldisc.on_termios_updated();
                 }
                 TIOCGPGRP => {
