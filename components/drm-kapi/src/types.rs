@@ -243,9 +243,6 @@ pub struct WaitQueueHead {
     pub head: ListHead,
 }
 
-pub use crate::xarray::XArray;
-const _: [(); 16] = [(); core::mem::size_of::<XArray>()];
-
 #[repr(C, align(8))]
 pub struct IrqWork {
     pub node: IrqWorkNode,

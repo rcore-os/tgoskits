@@ -54,4 +54,3 @@ pub mod vm;
 pub mod wait;
 pub mod workqueue;
 pub mod ww_mutex;
-pub mod xarray;

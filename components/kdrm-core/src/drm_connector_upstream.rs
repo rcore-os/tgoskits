@@ -17,17 +17,15 @@
 //! - `i2c_adapter` arguments are passed as opaque `*mut c_void`.
 
 use core::{
-    cell::UnsafeCell,
     ffi::{c_char, c_void},
-    mem::{MaybeUninit, offset_of, size_of},
-    sync::atomic::{AtomicBool, Ordering},
+    mem::{offset_of, size_of},
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use drm_kapi::{
     assert::warn_on,
     config::{EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, GFP_KERNEL},
     drm_err,
-    idr::{Ida, ida_alloc_range, ida_destroy, ida_free, ida_init},
     list::{init_list_head, list_add_tail, list_del, list_del_init, list_empty},
     locks::{spin_lock_irq, spin_lock_irqsave, spin_unlock_irq, spin_unlock_irqrestore},
     memory::{kfree, kzalloc},
@@ -61,6 +59,7 @@ use crate::{
         drm_property_create_enum, drm_property_create_range, drm_property_destroy,
         drm_property_replace_global_blob,
     },
+    handles::Handles,
     uapi_drm_consts::*,
     uapi_drm_mode_types::*,
 };
@@ -126,107 +125,23 @@ fn connector_type_name(i: usize) -> &'static [u8] {
     &name[..name.len() - 1]
 }
 
-/// Per-connector-type IDA table (`drm_conn_prop_enum_list.ida`) and the
-/// global connector list used by the fwnode lookup, both guarded by the
-/// init flag below (Linux initialises them at module load).
-struct ConnectorGlobals {
-    ida: UnsafeCell<MaybeUninit<[Ida; 21]>>,
-    list: UnsafeCell<MaybeUninit<ListHead>>,
-    list_lock: UnsafeCell<MaybeUninit<Mutex>>,
-    ready: AtomicBool,
+// Connector names are numbered globally per type, starting at one.
+static TYPE_IDS: [Handles<()>; DRM_CONNECTOR_ENUM_NAMES.len()] =
+    [const { Handles::new() }; DRM_CONNECTOR_ENUM_NAMES.len()];
+
+// A connector index is a bit position in a device-local 32-bit mask.
+// The bit only reserves a number. The device list lock publishes the object.
+fn reserve_index(indices: &AtomicU32) -> Result<u32, i32> {
+    let previous = indices
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            (used != u32::MAX).then(|| used | (used + 1))
+        })
+        .map_err(|_| -drm_kapi::config::ENOSPC)?;
+    Ok(previous.trailing_ones())
 }
 
-// SAFETY: every access is serialised by the kernel-style locks stored in the
-// same structure, mirroring the static C objects they replace.
-unsafe impl Sync for ConnectorGlobals {}
-
-static CONNECTOR_GLOBALS: ConnectorGlobals = ConnectorGlobals {
-    ida: UnsafeCell::new(MaybeUninit::zeroed()),
-    list: UnsafeCell::new(MaybeUninit::zeroed()),
-    list_lock: UnsafeCell::new(MaybeUninit::zeroed()),
-    ready: AtomicBool::new(false),
-};
-
-/// Initialises the global IDA table, list and lock on first use.
-/// # Safety
-///
-/// Global initialization function; accesses global IDA instances under atomic one-time execution.
-unsafe fn connector_globals_ensure() {
-    if CONNECTOR_GLOBALS.ready.load(Ordering::Acquire) {
-        return;
-    }
-    let ida = CONNECTOR_GLOBALS.ida.get().cast::<Ida>();
-    for i in 0..21 {
-        // SAFETY: `ida` points to the `[Ida; 21]` table in CONNECTOR_GLOBALS and `i < 21`, so `ida.add(i)` is in bounds, per the function's one-time initialisation contract.
-        ida_init(unsafe { &mut *ida.add(i) });
-    }
-    // SAFETY: `CONNECTOR_GLOBALS.list` is static storage for a `ListHead` that is initialised in place here, before the ready flag is set, per the function's one-time initialisation contract.
-    unsafe { init_list_head(CONNECTOR_GLOBALS.list.get().cast()) };
-    // SAFETY: `CONNECTOR_GLOBALS.list_lock` is static storage for a `Mutex` that is initialised in place here, before any use, per the function's one-time initialisation contract.
-    unsafe { mutex_init(CONNECTOR_GLOBALS.list_lock.get().cast::<Mutex>()) };
-    CONNECTOR_GLOBALS.ready.store(true, Ordering::Release);
-}
-
-// upstream: drm_connector.c drm_connector_ida_init()
-#[unsafe(no_mangle)]
-/// # Safety
-/// No pointer parameters. Must run before any connector IDA allocation; the static
-/// `CONNECTOR_GLOBALS` table is initialised on first use, so repeat calls are harmless.
-pub unsafe extern "C" fn drm_connector_ida_init() {
-    // SAFETY: connector_globals_ensure() only initialises the static CONNECTOR_GLOBALS table; no caller pointer is dereferenced.
-    unsafe {
-        connector_globals_ensure();
-    }
-}
-
-// upstream: drm_connector.c drm_connector_ida_destroy()
-#[unsafe(no_mangle)]
-/// # Safety
-/// No pointer parameters. Must be called only after all connectors have been released,
-/// since it destroys the 21 per-type IDAs in `CONNECTOR_GLOBALS` and any live ID would be lost.
-pub unsafe extern "C" fn drm_connector_ida_destroy() {
-    // SAFETY: The loop bound 21 matches the 21 `Ida` slots of the static `ida` array, so `ida.add(i)` stays in bounds.
-    unsafe {
-        connector_globals_ensure();
-        let ida = CONNECTOR_GLOBALS.ida.get().cast::<Ida>();
-        for i in 0..21 {
-            ida_destroy(&mut *ida.add(i));
-        }
-    }
-}
-
-/// `drm_connector_enum_list[type].ida`.
-/// # Safety
-///
-/// `connector_type` must be a valid DRM connector type value.
-unsafe fn connector_type_ida(connector_type: i32) -> *mut Ida {
-    // SAFETY: Ensure connector global IDA allocators are initialized before table lookup.
-    unsafe {
-        connector_globals_ensure();
-        CONNECTOR_GLOBALS
-            .ida
-            .get()
-            .cast::<Ida>()
-            .add(connector_type as usize)
-    }
-}
-
-/// `ida_alloc_max()` (include/linux/idr.h): `[0, max]`.
-/// # Safety
-///
-/// `ida` must point to an initialized, valid `Ida` allocator.
-unsafe fn ida_alloc_max(ida: *mut Ida, max: u32, gfp: u32) -> i32 {
-    // SAFETY: `ida` is a valid pointer to an initialized `Ida` allocator.
-    unsafe { ida_alloc_range(&mut *ida, 0, max, gfp) }
-}
-
-/// `ida_alloc_min()` (include/linux/idr.h): `[min, INT_MAX]`.
-/// # Safety
-///
-/// `ida` must point to an initialized, valid `Ida` allocator.
-unsafe fn ida_alloc_min(ida: *mut Ida, min: u32, gfp: u32) -> i32 {
-    // SAFETY: `ida` is a valid pointer to an initialized `Ida` allocator.
-    unsafe { ida_alloc_range(&mut *ida, min, i32::MAX as u32, gfp) }
+fn release_index(indices: &AtomicU32, index: u32) {
+    indices.fetch_and(!(1 << index), Ordering::Relaxed);
 }
 
 // upstream: drm_connector.c drm_get_connector_type_name()
@@ -360,8 +275,9 @@ unsafe fn drm_connector_init_only(
             return -drm_kapi::config::EOPNOTSUPP;
         }
         let config = core::ptr::addr_of_mut!((*dev).mode_config);
-        let mut ret: i32;
-        let connector_ida = connector_type_ida(connector_type);
+        let Some(ids) = TYPE_IDS.get(connector_type as usize) else {
+            return -EINVAL;
+        };
 
         warn_on(
             drm_drv_uses_atomic_modeset(dev)
@@ -369,7 +285,7 @@ unsafe fn drm_connector_init_only(
                     || (*funcs).atomic_duplicate_state.is_none()),
         );
 
-        ret = __drm_mode_object_add(
+        let ret = __drm_mode_object_add(
             dev,
             core::ptr::addr_of_mut!((*connector).base),
             DRM_MODE_OBJECT_CONNECTOR,
@@ -384,52 +300,39 @@ unsafe fn drm_connector_init_only(
         (*connector).dev = dev;
         (*connector).funcs = funcs.cast_mut();
 
-        ret = ida_alloc_max(
-            core::ptr::addr_of_mut!((*config).connector_ida),
-            31,
-            GFP_KERNEL,
-        );
-        if ret < 0 {
-            drm_dbg_kms!(
-                dev,
-                "Failed to allocate %s connector index: %d\n",
-                connector_type_name_c(connector_type as usize),
-                ret
-            );
-            // out_put:
-            drm_mode_object_unregister(dev, core::ptr::addr_of_mut!((*connector).base));
-            return ret;
-        }
-        (*connector).index = ret as u32;
-
+        let indices = &(*config).connector_indices;
+        let index = match reserve_index(indices) {
+            Ok(index) => index,
+            Err(error) => {
+                drm_mode_object_unregister(dev, core::ptr::addr_of_mut!((*connector).base));
+                return error;
+            }
+        };
+        let type_id = match ids.insert(()) {
+            Ok(id) => id,
+            Err(error) => {
+                release_index(indices, index);
+                drm_mode_object_unregister(dev, core::ptr::addr_of_mut!((*connector).base));
+                return error;
+            }
+        };
+        (*connector).index = index;
         (*connector).connector_type = connector_type;
-        (*connector).connector_type_id = ida_alloc_min(connector_ida, 1, GFP_KERNEL);
-        if (*connector).connector_type_id < 0 {
-            ret = (*connector).connector_type_id;
-            // out_put_id:
-            ida_free(&mut (*config).connector_ida, (*connector).index);
-            drm_mode_object_unregister(dev, core::ptr::addr_of_mut!((*connector).base));
-            return ret;
-        }
+        (*connector).connector_type_id = type_id as i32;
 
         (*connector).name = kasprintf_name_id(
             connector_type_name(connector_type as usize),
             (*connector).connector_type_id as u32,
         );
         if (*connector).name.is_null() {
-            ret = -ENOMEM;
-            // out_put_type_id:
-            ida_free(&mut *connector_ida, (*connector).connector_type_id as u32);
-            ida_free(&mut (*config).connector_ida, (*connector).index);
+            ids.remove(type_id);
+            release_index(indices, index);
             drm_mode_object_unregister(dev, core::ptr::addr_of_mut!((*connector).base));
-            return ret;
+            return -ENOMEM;
         }
 
         (*connector).ddc = ddc;
         init_list_head(core::ptr::addr_of_mut!((*connector).head));
-        init_list_head(core::ptr::addr_of_mut!(
-            (*connector).global_connector_list_entry
-        ));
         init_list_head(core::ptr::addr_of_mut!((*connector).probed_modes));
         init_list_head(core::ptr::addr_of_mut!((*connector).modes));
         mutex_init(core::ptr::addr_of_mut!((*connector).mutex));
@@ -954,11 +857,9 @@ pub unsafe extern "C" fn drm_connector_cleanup(connector: *mut DrmConnector) {
             cur = next;
         }
 
-        ida_free(
-            &mut *connector_type_ida((*connector).connector_type),
-            (*connector).connector_type_id as u32,
-        );
-        ida_free(&mut (*dev).mode_config.connector_ida, (*connector).index);
+        TYPE_IDS[(*connector).connector_type as usize]
+            .remove((*connector).connector_type_id as u32);
+        release_index(&(*dev).mode_config.connector_indices, (*connector).index);
 
         kfree((*connector).display_info.bus_formats);
         kfree((*connector).display_info.vics);
@@ -1032,16 +933,6 @@ pub unsafe extern "C" fn drm_connector_register(connector: *mut DrmConnector) ->
 
             drm_mode_object_register((*connector).dev, core::ptr::addr_of_mut!((*connector).base));
             (*connector).registration_state = DRM_CONNECTOR_REGISTERED;
-
-            // privacy-screen notifier registration: no privacy screen on this target.
-
-            connector_globals_ensure();
-            mutex_lock(CONNECTOR_GLOBALS.list_lock.get().cast::<Mutex>());
-            list_add_tail(
-                core::ptr::addr_of_mut!((*connector).global_connector_list_entry),
-                CONNECTOR_GLOBALS.list.get().cast::<ListHead>(),
-            );
-            mutex_unlock(CONNECTOR_GLOBALS.list_lock.get().cast::<Mutex>());
         }
         mutex_unlock(core::ptr::addr_of_mut!((*connector).mutex));
         ret
@@ -1080,15 +971,6 @@ pub unsafe extern "C" fn drm_connector_unregister(connector: *mut DrmConnector) 
             mutex_unlock(core::ptr::addr_of_mut!((*connector).mutex));
             return;
         }
-
-        connector_globals_ensure();
-        mutex_lock(CONNECTOR_GLOBALS.list_lock.get().cast::<Mutex>());
-        list_del_init(core::ptr::addr_of_mut!(
-            (*connector).global_connector_list_entry
-        ));
-        mutex_unlock(CONNECTOR_GLOBALS.list_lock.get().cast::<Mutex>());
-
-        // privacy-screen notifier removal and sysfs/debugfs teardown: not built.
 
         if let Some(early_unregister) = (*(*connector).funcs).early_unregister {
             early_unregister(connector);
@@ -3062,84 +2944,6 @@ pub(crate) unsafe extern "C" fn drm_connector_put(connector: *mut DrmConnector) 
     unsafe { drm_mode_object_put(core::ptr::addr_of_mut!((*connector).base)) }
 }
 
-/// `drm_connector_find_by_fwnode()`.
-///
-/// Deviation: fwnode handles are not ported (`fwnode` is always NULL on this
-/// target), so only the `connector->fwnode == fwnode` identity match is kept
-/// and the `->secondary` fallback is omitted.
-// upstream: drm_connector.c drm_connector_find_by_fwnode()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `fwnode` is used only as an identity key and is never dereferenced; NULL is rejected
-/// with an error pointer. The matching connector is returned with a reference taken, which
-/// the caller releases with `drm_connector_put`.
-pub unsafe extern "C" fn drm_connector_find_by_fwnode(fwnode: *mut c_void) -> *mut DrmConnector {
-    // SAFETY: `fwnode` is compared only as an identity key and never dereferenced; the global list is walked under `list_lock`, which is held until the walk ends.
-    unsafe {
-        if fwnode.is_null() {
-            return err_ptr_c(-ENODEV);
-        }
-
-        let mut found: *mut DrmConnector = err_ptr_c(-ENODEV);
-        connector_globals_ensure();
-        mutex_lock(CONNECTOR_GLOBALS.list_lock.get().cast::<Mutex>());
-        let head = CONNECTOR_GLOBALS.list.get().cast::<ListHead>();
-        let mut cur = (*head).next;
-        while cur != head {
-            let connector = cur
-                .cast::<u8>()
-                .sub(offset_of!(DrmConnector, global_connector_list_entry))
-                .cast::<DrmConnector>();
-            if (*connector).fwnode == fwnode {
-                drm_connector_get(connector);
-                found = connector;
-                break;
-            }
-            cur = (*cur).next;
-        }
-        mutex_unlock(CONNECTOR_GLOBALS.list_lock.get().cast::<Mutex>());
-        found
-    }
-}
-
-/// `ENODEV` error pointer helper for the connector lookup.
-const ENODEV: i32 = 19;
-
-// upstream: drm_connector.c drm_connector_oob_hotplug_event()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `connector_fwnode` is passed to `drm_connector_find_by_fwnode` and is not dereferenced
-/// here. A connector found by that lookup is referenced for the call, its driver callback
-/// is invoked with `status`, and the reference is dropped before return.
-pub unsafe extern "C" fn drm_connector_oob_hotplug_event(
-    connector_fwnode: *mut c_void,
-    status: DrmConnectorStatus,
-) {
-    // SAFETY: `connector_fwnode` is used only as a lookup key; the result of `drm_connector_find_by_fwnode` is checked with `is_err_c` before its `funcs` table is read.
-    unsafe {
-        let connector = drm_connector_find_by_fwnode(connector_fwnode);
-        if is_err_c(connector) {
-            return;
-        }
-
-        if let Some(oob_hotplug_event) = (*(*connector).funcs).oob_hotplug_event {
-            oob_hotplug_event(connector, status);
-        }
-
-        drm_connector_put(connector);
-    }
-}
-
-/// `is_err()` in pointer form.
-fn is_err_c<T>(ptr: *mut T) -> bool {
-    drm_kapi::config::is_err(ptr)
-}
-
-/// `err_ptr()` in pointer form.
-fn err_ptr_c<T>(error: i32) -> *mut T {
-    drm_kapi::config::err_ptr::<T>(error)
-}
-
 // upstream: drm_connector.c drm_tile_group_free()
 /// # Safety
 ///
@@ -3323,7 +3127,6 @@ mod tests {
             atomic_set_property: None,
             atomic_get_property: None,
             atomic_print_state: None,
-            oob_hotplug_event: None,
             debugfs_init: None,
         }
     }

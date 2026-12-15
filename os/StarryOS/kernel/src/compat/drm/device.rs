@@ -230,7 +230,6 @@ static CONNECTOR_FUNCS: DrmConnectorFuncs = DrmConnectorFuncs {
     atomic_set_property: None,
     atomic_get_property: None,
     atomic_print_state: None,
-    oob_hotplug_event: None,
     debugfs_init: None,
 };
 

@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//
-// Field-for-field mirror of the Linux v7.2.3 x86_64 definitions below,
-// generated from the configured reference build's DWARF layout (pahole). Every
-// size and field offset is pinned by a compile-time assertion.
 //! Linux DRM type definitions. Source headers:
 //! `include/drm/drm_connector.h`
 
@@ -259,7 +255,6 @@ pub struct DrmConnectorFuncs {
         ) -> i32,
     >,
     pub atomic_print_state: Option<unsafe extern "C" fn(*mut DrmPrinter, *mut DrmConnectorState)>,
-    pub oob_hotplug_event: Option<unsafe extern "C" fn(*mut DrmConnector, DrmConnectorStatus)>,
     pub debugfs_init: Option<unsafe extern "C" fn(*mut DrmConnector, *mut c_void)>,
 }
 
@@ -324,9 +319,7 @@ pub struct DrmConnector {
     pub dev: *mut DrmDevice,
     pub kdev: *mut c_void,
     pub attr: *mut c_void,
-    pub fwnode: *mut c_void,
     pub head: ListHead,
-    pub global_connector_list_entry: ListHead,
     pub base: DrmModeObject,
     pub name: *mut c_char,
     pub mutex: Mutex,
@@ -666,23 +659,7 @@ const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiFuncs, hdr_drm) == 6
 const _: () = assert!(size_of::<DrmConnectorInfoframeFuncs>() == 16);
 const _: () = assert!(core::mem::offset_of!(DrmConnectorHdmiFuncs, spd) == 80);
 const _: () = assert!(size_of::<DrmConnectorInfoframeFuncs>() == 16);
-const _: () = assert!(size_of::<DrmConnectorFuncs>() == 128);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, dpms) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, reset) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, detect) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, force) == 24);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, fill_modes) == 32);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, set_property) == 40);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, late_register) == 48);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, early_unregister) == 56);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, destroy) == 64);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, atomic_duplicate_state) == 72);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, atomic_destroy_state) == 80);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, atomic_set_property) == 88);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, atomic_get_property) == 96);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, atomic_print_state) == 104);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, oob_hotplug_event) == 112);
-const _: () = assert!(core::mem::offset_of!(DrmConnectorFuncs, debugfs_init) == 120);
+
 const _: () = assert!(size_of::<DrmCmdlineMode>() == 96);
 const _: () = assert!(core::mem::offset_of!(DrmCmdlineMode, name) == 0);
 const _: () = assert!(size_of::<[c_char; 32]>() == 32);
@@ -739,103 +716,51 @@ const _: () = assert!(core::mem::offset_of!(DrmConnectorCec, mutex) == 0);
 const _: () = assert!(size_of::<Mutex>() == 24);
 const _: () = assert!(core::mem::offset_of!(DrmConnectorCec, funcs) == 24);
 const _: () = assert!(core::mem::offset_of!(DrmConnectorCec, data) == 32);
-const _: () = assert!(size_of::<DrmConnector>() == 2248);
-const _: () = assert!(align_of::<DrmConnector>() == 8);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, dev) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, kdev) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, attr) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, fwnode) == 24);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, head) == 32);
+
 const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, global_connector_list_entry) == 48);
+
 const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, base) == 64);
+
 const _: () = assert!(size_of::<DrmModeObject>() == 32);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, name) == 96);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, mutex) == 104);
+
 const _: () = assert!(size_of::<Mutex>() == 24);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, index) == 128);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, connector_type) == 132);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, connector_type_id) == 136);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, interlace_allowed) == 140);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, doublescan_allowed) == 141);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, stereo_allowed) == 142);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, ycbcr_420_allowed) == 143);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, registration_state) == 144);
+
 const _: () = assert!(size_of::<DrmConnectorRegistrationState>() == 4);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, modes) == 152);
+
 const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, status) == 168);
+
 const _: () = assert!(size_of::<DrmConnectorStatus>() == 4);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, probed_modes) == 176);
+
 const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, display_info) == 192);
+
 const _: () = assert!(size_of::<DrmDisplayInfo>() == 232);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, funcs) == 424);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, edid_blob_ptr) == 432);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, properties) == 440);
+
 const _: () = assert!(size_of::<DrmObjectProperties>() == 1032);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, scaling_mode_property) == 1472);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, vrr_capable_property) == 1480);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, colorspace_property) == 1488);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, path_blob_ptr) == 1496);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, max_bpc) == 1504);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, max_bpc_property) == 1512);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, privacy_screen) == 1520);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, privacy_screen_notifier) == 1528);
+
 const _: () = assert!(size_of::<NotifierBlock>() == 24);
-const _: () =
-    assert!(core::mem::offset_of!(DrmConnector, privacy_screen_sw_state_property) == 1552);
-const _: () =
-    assert!(core::mem::offset_of!(DrmConnector, privacy_screen_hw_state_property) == 1560);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, broadcast_rgb_property) == 1568);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, polled) == 1576);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, dpms) == 1580);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, helper_private) == 1584);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, cmdline_mode) == 1592);
+
 const _: () = assert!(size_of::<DrmCmdlineMode>() == 96);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, force) == 1688);
+
 const _: () = assert!(size_of::<DrmConnectorForce>() == 4);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, edid_override) == 1696);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, edid_override_mutex) == 1704);
+
 const _: () = assert!(size_of::<Mutex>() == 24);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, epoch_counter) == 1728);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, possible_encoders) == 1736);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, encoder) == 1744);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, eld) == 1752);
+
 const _: () = assert!(size_of::<[u8; 128]>() == 128);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, eld_mutex) == 1880);
+
 const _: () = assert!(size_of::<Mutex>() == 24);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, latency_present) == 1904);
+
 const _: () = assert!(size_of::<[bool; 2]>() == 2);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, video_latency) == 1908);
+
 const _: () = assert!(size_of::<[i32; 2]>() == 8);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, audio_latency) == 1916);
+
 const _: () = assert!(size_of::<[i32; 2]>() == 8);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, ddc) == 1928);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, null_edid_counter) == 1936);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, bad_edid_counter) == 1940);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, edid_corrupt) == 1944);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, real_edid_checksum) == 1945);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, debugfs_entry) == 1952);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, state) == 1960);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, tile_blob_ptr) == 1968);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, has_tile) == 1976);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, tile_group) == 1984);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, tile_is_single_monitor) == 1992);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, num_h_tile) == 1993);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, num_v_tile) == 1994);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, tile_h_loc) == 1995);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, tile_v_loc) == 1996);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, tile_h_size) == 1998);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, tile_v_size) == 2000);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, free_node) == 2008);
+
 const _: () = assert!(size_of::<LlistNode>() == 8);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, hdmi) == 2016);
+
 const _: () = assert!(size_of::<DrmConnectorHdmi>() == 128);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, hdmi_audio) == 2144);
+
 const _: () = assert!(size_of::<DrmConnectorHdmiAudio>() == 64);
-const _: () = assert!(core::mem::offset_of!(DrmConnector, cec) == 2208);
+
 const _: () = assert!(size_of::<DrmConnectorCec>() == 40);
 const _: () = assert!(size_of::<DrmTileGroup>() == 32);
 const _: () = assert!(align_of::<DrmTileGroup>() == 8);

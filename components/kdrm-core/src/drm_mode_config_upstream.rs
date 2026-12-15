@@ -681,7 +681,7 @@ pub unsafe extern "C" fn drmm_mode_config_init(dev: *mut DrmDevice) -> i32 {
 
         idr_init_base(core::ptr::addr_of_mut!((*mc).object_idr), 1);
         idr_init_base(core::ptr::addr_of_mut!((*mc).tile_idr), 1);
-        drm_kapi::idr::ida_init(&mut (*mc).connector_ida);
+        (*mc).connector_indices = core::sync::atomic::AtomicU32::new(0);
 
         drm_kapi::locks::spin_lock_init(&mut (*mc).connector_list_lock);
         drm_kapi::list::init_llist_head(core::ptr::addr_of_mut!((*mc).connector_free_list));
@@ -841,7 +841,6 @@ pub unsafe extern "C" fn drm_mode_config_cleanup(dev: *mut DrmDevice) {
             cur = next;
         }
 
-        drm_kapi::idr::ida_destroy(&mut (*mc).connector_ida);
         idr_destroy(core::ptr::addr_of_mut!((*mc).tile_idr));
         idr_destroy(core::ptr::addr_of_mut!((*mc).object_idr));
 

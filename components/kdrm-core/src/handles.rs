@@ -15,14 +15,18 @@ struct Slots<T> {
 
 impl<T> Default for Handles<T> {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Handles<T> {
+    pub(crate) const fn new() -> Self {
         Self(spin::Mutex::new(Slots {
             entries: Vec::new(),
             first_free: 0,
         }))
     }
-}
 
-impl<T> Handles<T> {
     pub(crate) fn insert(&self, value: T) -> Result<u32, i32> {
         // Allocate outside the lock. Another opener may have filled the table
         // or freed a slot while we were allocating, so recheck on each pass.
