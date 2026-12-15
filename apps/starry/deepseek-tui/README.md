@@ -4,7 +4,7 @@
 
 ## 前置依赖
 
-- **Docker**：用于在 Alpine 容器中编译 musl 动态链接的 deepseek 二进制。没有 Docker 时脚本会尝试本地构建，但可能因 dbus 交叉编译问题失败。
+- **构建环境**：脚本优先通过 Docker 在 Alpine 中构建。无 Docker 时，在宿主机的 `PATH` 中配置 `x86_64-linux-musl-gcc` 和 `pkg-config`，并安装 `curl`、`tar`、`sha256sum`、`flock` 和 `strip`。脚本使用与 Docker 构建相同的 `nightly-2026-04-27`、`x86_64-unknown-linux-musl` target 及 Alpine 3.23 D-Bus 包。预构建容器需预装该工具链和 target。D-Bus 运行库随应用注入 rootfs。
 - **Rust 工具链**：用于编译 StarryOS 内核和 xtask。
 - **e2fsprogs**：提供 `debugfs`，`cargo xtask starry app qemu` 注入 overlay 时会使用。
 
