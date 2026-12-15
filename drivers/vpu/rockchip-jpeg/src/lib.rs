@@ -301,6 +301,11 @@ impl RockchipJpeg {
         }
     }
 
+    /// DMA capability for attachments submitted to this decoder.
+    pub fn dma(&self) -> &DeviceDma {
+        &self.dma
+    }
+
     /// Access the underlying hardware engine.
     pub fn core(&mut self) -> &mut JpuCore<RawMmio> {
         &mut self.core
@@ -555,7 +560,7 @@ mod tests {
 
     #[test]
     fn run_raw_reports_hw_error_via_status() {
-        let fake = FakeMmio::new(std::vec![INT_ERROR_STA]);
+        let fake = FakeMmio::new(std::vec![INT_ERROR_STA, INT_ERROR_STA, INT_SOFTRESET_RDY]);
         let mut core = JpuCore::new(fake);
         let mut clock = ticking_clock();
         let mut readback = [0u32; REG_COUNT];
@@ -567,8 +572,8 @@ mod tests {
     }
 
     #[test]
-    fn run_raw_times_out() {
-        let fake = FakeMmio::new(std::vec![0]);
+    fn run_raw_reports_decode_timeout_after_confirmed_reset() {
+        let fake = FakeMmio::new(std::vec![0, 0, 0, 0, 0, 0, INT_SOFTRESET_RDY]);
         let mut core = JpuCore::new(fake);
         let mut clock = ticking_clock();
         let mut readback = [0u32; REG_COUNT];
@@ -579,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn run_raw_soft_resets_engine_after_timeout() {
+    fn run_raw_distinguishes_unconfirmed_reset_after_timeout() {
         // After a timeout the recovery path pulses a soft-reset, so the final
         // SWREG1 write is the soft-reset bit.
         let fake = FakeMmio::new(std::vec![0]);
@@ -588,7 +593,7 @@ mod tests {
         let mut readback = [0u32; REG_COUNT];
         assert_eq!(
             core.run_raw(&[0u32; REG_COUNT], &mut readback, &mut clock, 5),
-            Err(JpuError::DecodeTimeout)
+            Err(JpuError::ResetTimeout)
         );
         assert_eq!(core.mmio.reg(REG_INT), INT_SOFTRESET);
     }
