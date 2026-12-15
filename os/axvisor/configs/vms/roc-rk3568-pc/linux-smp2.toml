@@ -42,4 +42,6 @@ memory_regions = [
 # Physical-device selection. Virtual platform devices are machine-owned.
 [devices]
 passthrough = []
-disabled = []
+# The firmware splash and color LUT belong to the host boot display.
+# This serial guest has no grant for either reserved-memory region.
+disabled = [{ path = "/display-subsystem" }]
