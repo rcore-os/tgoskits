@@ -482,6 +482,18 @@ pub trait PciFunction: Device {
         false
     }
 
+    /// Prepares direct mappings while the VM owner holds the paused route.
+    /// No endpoint or configuration state may change before publication.
+    fn prepare_direct_change(
+        self: Arc<Self>,
+        _change: crate::PciConfigWriteChange,
+    ) -> DeviceResult<crate::PciDirectChange> {
+        Err(DeviceError::Unsupported {
+            operation: "prepare direct PCI mapping",
+            detail: "endpoint has no direct mapping provider".into(),
+        })
+    }
+
     /// Returns whether endpoint-owned interrupt state is pending.
     fn intx_pending(&self) -> bool {
         false

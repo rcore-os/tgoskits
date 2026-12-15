@@ -956,6 +956,51 @@ impl Device for IvshmemPciFunction {
 }
 
 impl PciFunction for IvshmemPciFunction {
+    fn prepare_direct_change(
+        self: Arc<Self>,
+        change: PciConfigWriteChange,
+    ) -> DeviceResult<PciDirectChange> {
+        self.ensure_online("prepare shared BAR change")?;
+        let manager = &self.direct_plans;
+        let (mut plan, mut enabled) = {
+            let state = manager.state.lock_irqsave();
+            (state.plan.clone(), state.memory_space_enabled)
+        };
+        match change {
+            PciConfigWriteChange::Command { candidate, .. } => {
+                enabled = candidate.memory_space_enable()
+            }
+            PciConfigWriteChange::Bar { bar, candidate, .. }
+                if bar.value() == SHARED_MEMORY_BAR_INDEX =>
+            {
+                plan = Some(Arc::new(self.derive_plan(candidate)?));
+            }
+            PciConfigWriteChange::Bar { .. } => {}
+        }
+        let installed = enabled && plan.is_some();
+        Ok(PciDirectChange {
+            owner: manager.owner.clone(),
+            plan: plan.clone().filter(|_| enabled),
+            publish: Box::new(move || {
+                let mut state = self.direct_plans.state.lock_irqsave();
+                state.plan = plan;
+                state.installed = installed;
+                state.memory_space_enabled = enabled;
+                match change {
+                    PciConfigWriteChange::Command { candidate, .. } => {
+                        state.latest_command_revision = Some(candidate.revision())
+                    }
+                    PciConfigWriteChange::Bar { revision, bar, .. }
+                        if bar.value() == SHARED_MEMORY_BAR_INDEX =>
+                    {
+                        state.latest_revision = Some(revision)
+                    }
+                    PciConfigWriteChange::Bar { .. } => {}
+                }
+            }),
+        })
+    }
+
     fn defers_config_commit_to_control(&self) -> bool {
         true
     }
@@ -2086,6 +2131,7 @@ mod tests {
         }
     }
 
+    const TEST_ECAM: u64 = 0x1000_0000_0000;
     struct HostModel {
         root: Arc<Mutex<Option<Arc<PciRootState>>>>,
         aperture_size: u64,
@@ -2119,7 +2165,14 @@ mod tests {
             let root = Arc::new(PciRootState::new(topology));
             *self.root.lock().unwrap() = Some(root.clone());
             let binding = Arc::new(PciRootBinding::new(id("pci-host"), root));
-            DeviceBundle::new().with_service::<PciRootBindingKey>(binding)
+            let mut bundle = DeviceBundle::new();
+            bundle.add_pci_ecam_config(Arc::new(PciEcamConfigFrontend::try_new(
+                TEST_ECAM,
+                0x10_0000,
+                binding.clone(),
+            )?))?;
+            bundle.add_lifecycle(Arc::new(PciRootLifecycle::new(binding.clone())));
+            bundle.with_service::<PciRootBindingKey>(binding)
         }
     }
 
@@ -2128,7 +2181,7 @@ mod tests {
         // reservations inside the endpoint models) for its whole lifetime;
         // holding the graph here mirrors that ownership.
         _graph: ResolvedDeviceGraph,
-        _runtime: DeviceRuntime,
+        runtime: DeviceRuntime,
         stage2: Arc<TestStage2Remap>,
         msi_sink: Arc<TestMessageSink>,
         binding: Arc<PciRootBinding>,
@@ -2149,14 +2202,26 @@ mod tests {
         }
 
         fn set_memory_space(&self, enabled: bool) {
-            self.binding
-                .write_config(
-                    self.bdf,
-                    ConfigOffset::new(4).unwrap(),
-                    AccessWidth::Word,
-                    u64::from(enabled) << 1,
-                )
-                .unwrap();
+            self.write_controlled(4, AccessWidth::Word, u64::from(enabled) << 1);
+        }
+
+        fn write_controlled(&self, offset: u64, width: AccessWidth, value: u64) {
+            use axdevice_base::{BusKind, DeviceVcpuId};
+            let address = TEST_ECAM
+                + (u64::from(self.bdf.device()) << 15)
+                + (u64::from(self.bdf.function()) << 12)
+                + offset;
+            let access = DeviceAccess::new(DeviceVcpuId::new(0), BusKind::Mmio, address, width);
+            let outcome = self.runtime.try_write(&access, value, None).unwrap();
+            let DeviceWriteOutcome::OwnedConfig(write) = outcome else {
+                panic!("expected a pending BAR or command transition");
+            };
+            self.runtime.suspend_lifecycle_devices().unwrap();
+            let pending = self.runtime.prepare_pci_write(write).unwrap();
+            let (owner, plan) = pending.mapping();
+            self.stage2.replace_ivshmem(owner, plan.cloned()).unwrap();
+            pending.commit().unwrap();
+            self.runtime.resume_lifecycle_devices().unwrap();
         }
 
         fn read_register(&self, offset: u64, width: AccessWidth) -> DeviceResult<u64> {
@@ -2315,7 +2380,7 @@ mod tests {
         );
         TestEndpoint {
             _graph: graph,
-            _runtime: runtime,
+            runtime,
             binding,
             root,
             bdf,
@@ -2436,15 +2501,7 @@ mod tests {
         // route, while the peer keeps its own route to the same bytes.
         const RELOCATED_BAR2: u64 = 0x0ffe_0000;
         const PREFETCHABLE_BAR_FLAG: u64 = 1 << 3;
-        peer0
-            .binding
-            .write_config(
-                peer0.bdf,
-                ConfigOffset::new(0x18).unwrap(),
-                AccessWidth::Dword,
-                RELOCATED_BAR2,
-            )
-            .unwrap();
+        peer0.write_controlled(0x18, AccessWidth::Dword, RELOCATED_BAR2);
         assert_eq!(
             peer0
                 .root

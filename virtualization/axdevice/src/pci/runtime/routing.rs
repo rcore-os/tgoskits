@@ -255,6 +255,11 @@ pub struct EndpointRouteToken {
 }
 
 impl EndpointRouteToken {
+    pub(crate) fn is_drained(&self) -> bool {
+        let state = self.admission.state.lock();
+        !state.open && state.leases == 0 && state.permits == 0
+    }
+
     /// Returns the final device selected by this route.
     pub const fn device_id(&self) -> DeviceId {
         self.device

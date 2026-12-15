@@ -1451,6 +1451,14 @@ impl DeviceRuntime {
         Ok(())
     }
 
+    /// Resolve the pending write against this VM's suspended endpoint routes.
+    pub fn prepare_pci_write(
+        &self,
+        write: PciOwnedConfigWrite,
+    ) -> DeviceResult<crate::PausedPciWrite> {
+        write.prepare(&self.pci_roots)
+    }
+
     /// Suspends lifecycle-capable devices in reverse registration order.
     ///
     /// Devices are suspended from the leaf-most contribution backwards so a

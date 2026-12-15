@@ -34,7 +34,7 @@ pub(super) struct PreparedMemoryUpdate {
 impl Owner {
     fn prepare_memory_update(
         &self,
-        update: &MemoryUpdate,
+        update: Option<&MemoryUpdate>,
         expected: MemoryRevision,
         bars: &FrozenBars,
     ) -> AxVmResult<PreparedMemoryUpdate> {
@@ -74,7 +74,10 @@ impl Owner {
                 current: run.revision,
             });
         }
-        let owner = committed.commit(update, revision)?;
+        let owner = match update {
+            Some(update) => committed.commit(update, revision)?,
+            None => CommittedRam::from_leases(revision, &committed.leases())?,
+        };
         let resources = &self.vm.resources;
         let mut devices = Vec::new();
         if let Some(layout) = &resources.address_layout {
@@ -85,12 +88,15 @@ impl Owner {
                 flags: mapping.flags,
             }));
         }
-        for plan in &bars.plans {
-            devices.extend(plan.mappings().iter().map(AxStage2Remap::translation));
-        }
         // The live table is evidence only. Build both the expected and the
         // replacement views exclusively from retained owners.
         let mut expected = devices.clone();
+        for plan in bars.plans.values() {
+            expected.extend(plan.mappings().iter().map(AxStage2Remap::translation));
+        }
+        for plan in bars.candidate.values() {
+            devices.extend(plan.mappings().iter().map(AxStage2Remap::translation));
+        }
         expected.extend(committed.grants().iter().map(ram_translation));
         expected.sort_unstable_by_key(|entry| entry.guest);
         let live = resources
@@ -130,7 +136,7 @@ impl Owner {
             revision,
             root,
             owner,
-            _bars: bars.plans.clone(),
+            _bars: bars.candidate.values().cloned().collect(),
         })
     }
 
@@ -175,6 +181,42 @@ impl Owner {
         Ok(())
     }
 
+    /// The issuing vCPU is waiting for a reply but still processes park and
+    /// root commands. No device lock crosses a control-owner rendezvous.
+    pub(super) fn publish_pci_write(
+        &mut self,
+        operation: OperationId,
+        write: axdevice::PciOwnedConfigWrite,
+    ) -> AxVmResult {
+        let running = self.state == VmStatus::Running;
+        if running {
+            self.pause(operation)?;
+        } else if self.state != VmStatus::Paused {
+            return Err(self.transition_error(VmStatus::Paused, "publish PCI configuration"));
+        }
+        let result = (|| {
+            let run = self.run.as_ref().expect("paused PCI owner");
+            let pending = run
+                .services
+                .devices()
+                .prepare_pci_write(write)
+                .map_err(|error| AxVmError::device("prepare PCI configuration", error))?;
+            let mut bars = self.vm.resources.stage2_remap.freeze()?;
+            bars.stage(pending)?;
+            let prepared = self.prepare_memory_update(None, run.revision, &bars)?;
+            self.install_memory_update(operation, prepared, bars)?;
+            Ok(())
+        })();
+        if running
+            && self.state == VmStatus::Paused
+            && self.run.as_ref().is_some_and(|run| run.failure.is_none())
+        {
+            self.resume(operation)?;
+        }
+        self.publish();
+        result
+    }
+
     fn apply_memory_update(
         &mut self,
         operation: OperationId,
@@ -194,7 +236,7 @@ impl Owner {
             ));
         }
         let bars = self.vm.resources.stage2_remap.freeze()?;
-        let prepared = self.prepare_memory_update(&update, expected, &bars)?;
+        let prepared = self.prepare_memory_update(Some(&update), expected, &bars)?;
         self.run
             .as_mut()
             .expect("prepared memory transaction")
@@ -213,7 +255,7 @@ impl Owner {
         &mut self,
         operation: OperationId,
         prepared: PreparedMemoryUpdate,
-        bars: FrozenBars,
+        mut bars: FrozenBars,
     ) -> AxVmResult<MemoryRevision> {
         let was_ready = self.state == VmStatus::Ready;
         let was_running = self.state == VmStatus::Running;
@@ -288,6 +330,7 @@ impl Owner {
             }
             self.wait_confirm(operation, &instances, Confirmation::RootInstalled)?;
             self.invalidate_root(self.vm.resources.nested_paging)?;
+            bars.publish()?;
             let run = self.run.as_mut().expect("publishing memory");
             let prepared = run
                 .pending_memory

@@ -155,7 +155,7 @@ struct Owner {
     current_operation: Option<OperationId>,
     last_failure: Option<AxVmError>,
     last_stop_reason: Option<crate::StopReason>,
-    deferred: VecDeque<Command>,
+    deferred: VecDeque<ControlMessage>,
     guest_stop: Option<RunId>,
     preparing_ports: Option<Arc<DevicePorts>>,
     cpu_freq_backend: Option<Arc<dyn crate::GuestCpuFreqBackend>>,
@@ -252,11 +252,7 @@ pub(crate) fn run(
                 }
             }
         }
-        let message = owner
-            .deferred
-            .pop_front()
-            .map(ControlMessage::Command)
-            .or_else(|| shared.next_message());
+        let message = owner.deferred.pop_front().or_else(|| shared.next_message());
         match message {
             Some(ControlMessage::Command(command)) => {
                 if owner.command(command, &exit) {
@@ -366,12 +362,21 @@ impl Owner {
                         self.current_operation = None;
                         self.publish();
                         exit.handoff(completion);
-                        for command in self.deferred.drain(..) {
-                            match command {
-                                Command::Destroy(completion) => exit.handoff(completion),
-                                command => command.reject(AxVmError::EntryClosed {
-                                    vm: self.shared.key(),
-                                }),
+                        for message in self.deferred.drain(..) {
+                            let closed = AxVmError::EntryClosed {
+                                vm: self.shared.key(),
+                            };
+                            match message {
+                                ControlMessage::Command(Command::Destroy(completion)) => {
+                                    exit.handoff(completion)
+                                }
+                                ControlMessage::Command(command) => command.reject(closed),
+                                ControlMessage::Guest { completion, .. } => {
+                                    completion.reject(closed)
+                                }
+                                _ => unreachable!(
+                                    "only commands and configuration writes are deferred"
+                                ),
                             }
                         }
                         self.shared.close_for_destroy(exit);

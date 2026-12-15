@@ -82,7 +82,7 @@ pub(crate) enum PciConfigWriteOutcome {
 /// publishing still runs through the owning intent, which re-validates its
 /// reservation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PciConfigWriteChange {
+pub enum PciConfigWriteChange {
     /// A Command-register write that changes decode or bus-master state.
     Command {
         /// Command snapshot the root currently publishes.
@@ -244,28 +244,24 @@ impl PciConfigWriteTransaction {
         }
     }
 
-    /// Publishes this transition through the synchronous consumer.
-    ///
-    /// This is the only root-owned publication entry, and it refuses a
-    /// transition whose route hands delayed config commits to the VM control
-    /// owner. Publishing that transition requires the control plane's scoped
-    /// endpoint lease, its access and DMA drain, and its proof of joint
-    /// publication; a synchronous consumer presents none of them, and a
-    /// separate proof-carrying entry does not exist yet. The refusal happens
-    /// before any root state changes, so the dropped token cancels its
-    /// reservation exactly like an abandoned one.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PciError::ConfigTransitionInProgress`] for a control-owned
-    /// route and [`PciError::ConfigTransitionExpired`] once a reset, unbind, or
-    /// later transition invalidated this reservation.
-    pub(crate) fn commit(mut self) -> PciResult {
+    /// Synchronous callers cannot publish a control-owned reservation.
+    pub(crate) fn commit(self) -> PciResult {
         if self.route.defers_commit_to_control() {
             return Err(PciError::ConfigTransitionInProgress {
                 function: self.bdf.to_string(),
             });
         }
+        self.publish()
+    }
+
+    pub(super) fn commit_paused(self) -> PciResult {
+        if !self.route.defers_commit_to_control() || !self.route.is_drained() {
+            return Err(self.expired());
+        }
+        self.publish()
+    }
+
+    fn publish(mut self) -> PciResult {
         let commit = self.commit.take().ok_or_else(|| self.expired())?;
         let result = commit_config_transition(&self, commit);
         self.resolved = result.is_ok();

@@ -789,7 +789,7 @@ impl PciRootBinding {
                 }
                 self.authenticate_owned_config_route(&intent, context)?;
                 drop(config_write.take());
-                Ok(Some(PciOwnedConfigWrite::new(intent)))
+                Ok(Some(PciOwnedConfigWrite::new(self.host.clone(), intent)))
             }
         }
     }
@@ -986,23 +986,69 @@ impl PciRootBinding {
 /// decode route and every stage-2 effect still describe the previous state, and
 /// the endpoint has not been notified.
 ///
-/// Dropping the value cancels the reservation and leaves the committed state
-/// untouched. Publication belongs to the VM control owner and needs the
-/// controller identity, the endpoint quiescence proof and the joint root
-/// rotation only that owner can establish, so this type exposes no publication
-/// entry of its own.
+/// Dropping an unpublished value cancels its reservation.
 pub struct PciOwnedConfigWrite {
-    /// Boxed because the transition owns a root reservation, a route token and
-    /// the committed and candidate description: a value that travels through a
-    /// guest exit must not widen every request or outcome that carries it.
+    host: DeviceNodeId,
     transaction: Box<PciConfigWriteTransaction>,
 }
 
+/// A direct BAR candidate and the infallible endpoint publication step.
+pub struct PciDirectChange {
+    /// Device that owns this mapping.
+    pub owner: DeviceNodeId,
+    /// Complete mapping after the transition, absent when decoding is off.
+    pub plan: Option<Arc<crate::IvshmemDirectPlan>>,
+    /// Updates the endpoint after the previous translations are retired.
+    pub publish: Box<dyn FnOnce() + Send>,
+}
+
+/// A reserved PCI change authenticated against a suspended endpoint.
+pub struct PausedPciWrite {
+    transaction: Box<PciConfigWriteTransaction>,
+    change: PciDirectChange,
+}
+
+impl PausedPciWrite {
+    /// Mapping to include in the candidate translation root.
+    pub fn mapping(&self) -> (&DeviceNodeId, Option<&Arc<crate::IvshmemDirectPlan>>) {
+        (&self.change.owner, self.change.plan.as_ref())
+    }
+
+    /// Publishes the root and endpoint state while the VM remains suspended.
+    pub fn commit(self) -> DeviceResult {
+        self.transaction.commit_paused().map_err(pci_config_error)?;
+        (self.change.publish)();
+        Ok(())
+    }
+}
+
 impl PciOwnedConfigWrite {
-    fn new(transaction: PciConfigWriteTransaction) -> Self {
+    fn new(host: DeviceNodeId, transaction: PciConfigWriteTransaction) -> Self {
         Self {
+            host,
             transaction: Box::new(transaction),
         }
+    }
+
+    pub(crate) fn prepare(
+        self,
+        roots: &alloc::collections::BTreeMap<DeviceNodeId, Arc<PciRootBinding>>,
+    ) -> DeviceResult<PausedPciWrite> {
+        let binding = roots.get(&self.host).ok_or(DeviceError::NotFound)?;
+        let route = self.transaction.route();
+        if !route.is_drained() || !binding.is_running() {
+            return Err(DeviceError::InvalidState {
+                operation: "prepare PCI transition",
+                detail: "endpoint must be suspended and drained".into(),
+            });
+        }
+        self.transaction.recheck().map_err(pci_config_error)?;
+        let endpoint = binding.router.endpoint(route)?;
+        let change = endpoint.prepare_direct_change(self.transaction.change())?;
+        Ok(PausedPciWrite {
+            transaction: self.transaction,
+            change,
+        })
     }
 
     /// Returns the function whose config transition is still unpublished.

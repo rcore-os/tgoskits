@@ -39,7 +39,53 @@ struct Registry {
 /// installed. No spin lock is held while waiting for vCPU acknowledgements.
 pub(crate) struct FrozenBars {
     service: Arc<AxStage2Remap>,
-    pub(crate) plans: Vec<Arc<IvshmemDirectPlan>>,
+    pub(crate) plans: BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>>,
+    pub(crate) candidate: BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>>,
+    pending: Option<axdevice::PausedPciWrite>,
+}
+
+impl FrozenBars {
+    /// Stage an endpoint change without touching the live table or route.
+    pub(crate) fn stage(&mut self, pending: axdevice::PausedPciWrite) -> AxVmResult {
+        let (owner, plan) = pending.mapping();
+        if let Some(plan) = plan {
+            let registry = self.service.committed.lock_irqsave();
+            if registry
+                .pins
+                .get(owner)
+                .is_some_and(|pin| !pin.shares_storage(plan))
+            {
+                return Err(AxVmError::invalid_state(
+                    "stage shared BAR",
+                    "backing changed during this run",
+                ));
+            }
+            drop(registry);
+            self.candidate.insert(owner.clone(), plan.clone());
+        } else {
+            self.candidate.remove(owner);
+        }
+        self.pending = Some(pending);
+        Ok(())
+    }
+
+    /// Called after every vCPU accepted the root and old translations retired.
+    pub(crate) fn publish(&mut self) -> AxVmResult {
+        if let Some(write) = self.pending.take() {
+            write
+                .commit()
+                .map_err(|error| AxVmError::device("publish shared BAR", error))?;
+            let mut registry = self.service.committed.lock_irqsave();
+            for (id, plan) in &self.candidate {
+                registry
+                    .pins
+                    .entry(id.clone())
+                    .or_insert_with(|| ManuallyDrop::new(plan.clone()));
+            }
+            core::mem::swap(&mut registry.plans, &mut self.candidate);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for FrozenBars {
@@ -71,10 +117,12 @@ impl AxStage2Remap {
                 "BAR registry unavailable",
             ));
         }
-        let plans = registry.plans.values().cloned().collect();
+        let plans = registry.plans.clone();
         registry.frozen = true;
         Ok(FrozenBars {
             service: self.clone(),
+            candidate: plans.clone(),
+            pending: None,
             plans,
         })
     }
