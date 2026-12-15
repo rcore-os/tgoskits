@@ -17,7 +17,7 @@ use core::{
 
 use drm_kapi::{
     anon_file::{File, FileOperations, fput, fput_file},
-    config::{EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ERESTARTSYS, ETIME, GFP_KERNEL},
+    config::{EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ERESTARTSYS, ETIME, GFP_KERNEL},
     dma_fence::{
         dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait, dma_fence_free,
         dma_fence_get, dma_fence_init, dma_fence_is_signaled, dma_fence_put,
@@ -29,7 +29,6 @@ use drm_kapi::{
     memory::{kfree, kmalloc},
     sync_file::{sync_file_create, sync_file_get_fence},
     types::{DmaFence, DmaFenceCb, DmaFenceChain, ListHead, WaitQueueEntry, WaitQueueHead},
-    usercopy::{copy_from_user, copy_to_user},
     wait::{add_wait_queue, init_waitqueue_head, remove_wait_queue, wake_up_all},
 };
 
@@ -37,20 +36,15 @@ use crate::{
     drm_crtc_upstream::DmaFenceOps,
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
-    drm_ioctl_upstream::{DRIVER_SYNCOBJ, DRIVER_SYNCOBJ_TIMELINE},
+    drm_ioctl_upstream::DRIVER_SYNCOBJ,
     uapi_drm_consts::{
         DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE,
         DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE,
-        DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
-        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE,
-        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
     },
-    uapi_drm_types::{
-        DrmSyncobjArray, DrmSyncobjHandle, DrmSyncobjTimelineArray, DrmSyncobjTimelineWait,
-        DrmSyncobjTransfer, DrmSyncobjWait,
-    },
+    uapi_drm_types::DrmSyncobjHandle,
 };
-const MAX_SYNCOBJ_COUNT: usize = 1 << 16;
 const WAIT_FOR_SUBMIT_TIMEOUT_JIFFIES: u64 = 5000;
 const O_CLOEXEC: c_int = 0x80000;
 
@@ -856,7 +850,7 @@ unsafe fn init_chain(
 }
 
 /// Allocate a timeline node on behalf of driver submit paths.
-pub fn drm_syncobj_chain_alloc() -> *mut DmaFenceChain {
+fn drm_syncobj_chain_alloc() -> *mut DmaFenceChain {
     kmalloc(size_of::<DmaFenceChain>(), GFP_KERNEL).cast()
 }
 
@@ -864,7 +858,7 @@ pub fn drm_syncobj_chain_alloc() -> *mut DmaFenceChain {
 ///
 /// # Safety
 /// `chain` must be null or point to an uninitialized/unlinked `DmaFenceChain` previously allocated via `drm_syncobj_chain_alloc()`.
-pub unsafe fn drm_syncobj_chain_free(chain: *mut DmaFenceChain) {
+unsafe fn drm_syncobj_chain_free(chain: *mut DmaFenceChain) {
     if !chain.is_null() {
         // SAFETY: `chain` is confirmed non-null and was allocated via kmalloc in drm_syncobj_chain_alloc.
         unsafe { kfree(chain.cast::<c_void>()) };
@@ -1200,64 +1194,6 @@ fn create_syncobj(signaled: bool) -> Result<Arc<DrmSyncobj>, i32> {
     Ok(object)
 }
 
-fn copy_handles(address: u64, count: u32) -> Result<Vec<u32>, i32> {
-    let count = count as usize;
-    if count > MAX_SYNCOBJ_COUNT || (count != 0 && address == 0) {
-        return Err(-EINVAL);
-    }
-    let mut handles = Vec::new();
-    handles.try_reserve_exact(count).map_err(|_| -ENOMEM)?;
-    handles.resize(count, 0);
-    if count != 0
-        // SAFETY: `handles` has reserved capacity and length `count`; copy_from_user checks user bounds and copies `count * 4` bytes.
-        && unsafe {
-            copy_from_user(
-                handles.as_mut_ptr().cast(),
-                address as usize as *const c_void,
-                count * size_of::<u32>(),
-            )
-        } != 0
-    {
-        return Err(-EFAULT);
-    }
-    Ok(handles)
-}
-
-fn find_syncobjs(file: *mut DrmFile, handles: &[u32]) -> Result<Vec<Arc<DrmSyncobj>>, i32> {
-    let mut objects = Vec::new();
-    objects
-        .try_reserve_exact(handles.len())
-        .map_err(|_| -ENOMEM)?;
-    for handle in handles {
-        // SAFETY: `file` is a valid DrmFile pointer.
-        objects.push(unsafe { lookup_syncobj(file, *handle)? });
-    }
-    Ok(objects)
-}
-
-fn read_points(address: u64, count: usize) -> Result<Vec<u64>, i32> {
-    if count > MAX_SYNCOBJ_COUNT {
-        return Err(-EINVAL);
-    }
-    let mut points = Vec::new();
-    points.try_reserve_exact(count).map_err(|_| -ENOMEM)?;
-    points.resize(count, 0);
-    if address != 0
-        && count != 0
-        // SAFETY: `points` has reserved capacity and length `count`; copy_from_user checks user bounds and copies `count * 8` bytes.
-        && unsafe {
-            copy_from_user(
-                points.as_mut_ptr().cast(),
-                address as usize as *const c_void,
-                count * size_of::<u64>(),
-            )
-        } != 0
-    {
-        return Err(-EFAULT);
-    }
-    Ok(points)
-}
-
 fn wait_timeout_jiffies(timeout_nsec: i64) -> u64 {
     let now = drm_kapi::primitives::ktime_get().max(0) as u64;
     if timeout_nsec <= 0 || timeout_nsec as u64 <= now {
@@ -1310,7 +1246,9 @@ fn chain_query_point(fence: Option<FenceRef>, last_submitted: bool) -> u64 {
     }
 }
 
-fn wait_syncobjs(
+/// Wait for a snapshot of already resolved objects without borrowing the
+/// handle table or the calling process address space across a sleep.
+pub fn wait_syncobjs(
     objects: &[Arc<DrmSyncobj>],
     points: &[u64],
     flags: u32,
@@ -1644,376 +1582,87 @@ pub unsafe extern "C" fn drm_syncobj_fd_to_handle_ioctl(
     unsafe { syncobj.submit_point(fence.0, point) }
 }
 
-/// Linux `drm_syncobj_transfer_ioctl()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `dev` must be null or point to a live `DrmDevice`.
-/// - `data` must point to a valid, aligned `DrmSyncobjTransfer` structure.
-/// - `file` must point to a live `DrmFile`.
-pub unsafe extern "C" fn drm_syncobj_transfer_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `dev` is null or points to a live DrmDevice.
-    if !unsafe { feature(dev, DRIVER_SYNCOBJ_TIMELINE) } {
-        return -EOPNOTSUPP;
+impl DrmSyncobj {
+    /// Return the latest submitted or completed timeline point.
+    pub fn query_point(&self, last_submitted: bool) -> u64 {
+        chain_query_point(self.fence(), last_submitted)
     }
-    if data.is_null() || file.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `data` is confirmed non-null and caller guarantees it points to a valid, aligned DrmSyncobjTransfer buffer.
-    let args = unsafe { &*data.cast::<DrmSyncobjTransfer>() };
-    if args.pad != 0 || args.flags & !(DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT) != 0 {
-        return -EINVAL;
-    }
-    // SAFETY: `file` is a valid DrmFile pointer.
-    let destination = match unsafe { lookup_syncobj(file, args.dst_handle) } {
-        Ok(object) => object,
-        Err(error) => return error,
-    };
-    let wait = args.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT != 0;
-    // SAFETY: The ioctl retains the source session throughout lookup.
-    let mut fence = match unsafe { lookup_syncobj(file, args.src_handle) }
-        .and_then(|source| source.submitted_fence(args.src_point, wait))
-    {
-        Ok(fence) => fence,
-        Err(error) => return error,
-    };
-    if args.dst_point != 0 {
-        fence = match unwrap_merge_fence(fence.0) {
-            Ok(merged) => merged,
-            Err(error) => return error,
-        };
-    }
-    // SAFETY: The local reference keeps the selected fence live.
-    unsafe { destination.submit_point(fence.0, args.dst_point) }
-}
 
-/// Linux `drm_syncobj_wait_ioctl()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `dev` must be null or point to a live `DrmDevice`.
-/// - `data` must point to a valid, aligned, readable and writable `DrmSyncobjWait` structure.
-/// - `file` must point to a live `DrmFile`.
-pub unsafe extern "C" fn drm_syncobj_wait_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `dev` is null or points to a live DrmDevice.
-    if !unsafe { feature(dev, DRIVER_SYNCOBJ) } {
-        return -EOPNOTSUPP;
-    }
-    if data.is_null() || file.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `data` is confirmed non-null and caller guarantees it points to a valid, aligned DrmSyncobjWait buffer.
-    let args = unsafe { &mut *data.cast::<DrmSyncobjWait>() };
-    let allowed = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL
-        | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT
-        | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE;
-    if args.flags & !allowed != 0 || args.pad != 0 {
-        return -EINVAL;
-    }
-    if args.count_handles == 0 {
-        return 0;
-    }
-    let handles = match copy_handles(args.handles, args.count_handles) {
-        Ok(handles) => handles,
-        Err(error) => return error,
-    };
-    let objects = match find_syncobjs(file, &handles) {
-        Ok(objects) => objects,
-        Err(error) => return error,
-    };
-    let points = alloc::vec![0u64; objects.len()];
-    match wait_syncobjs(
-        &objects,
-        &points,
-        args.flags,
-        args.timeout_nsec,
-        args.deadline_nsec,
-    ) {
-        Ok(first) => {
-            args.first_signaled = first;
-            0
+    /// Copy a submitted fence, flattening chains before appending to a timeline.
+    pub fn transfer_from(
+        &self,
+        source: &Self,
+        source_point: u64,
+        destination_point: u64,
+        wait_for_submit: bool,
+    ) -> Result<(), i32> {
+        let mut fence = source.submitted_fence(source_point, wait_for_submit)?;
+        if destination_point != 0 {
+            fence = unwrap_merge_fence(fence.0)?;
         }
-        Err(error) => error,
+        // SAFETY: the owned fence stays live until the destination takes a reference.
+        let status = unsafe { self.submit_point(fence.0, destination_point) };
+        if status == 0 { Ok(()) } else { Err(status) }
     }
 }
 
-/// Linux `drm_syncobj_timeline_wait_ioctl()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `dev` must be null or point to a live `DrmDevice`.
-/// - `data` must point to a valid, aligned, readable and writable `DrmSyncobjTimelineWait` structure.
-/// - `file` must point to a live `DrmFile`.
-pub unsafe extern "C" fn drm_syncobj_timeline_wait_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `dev` is null or points to a live DrmDevice.
-    if !unsafe { feature(dev, DRIVER_SYNCOBJ_TIMELINE) } {
-        return -EOPNOTSUPP;
-    }
-    if data.is_null() || file.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `data` is confirmed non-null and caller guarantees it points to a valid, aligned DrmSyncobjTimelineWait buffer.
-    let args = unsafe { &mut *data.cast::<DrmSyncobjTimelineWait>() };
-    let allowed = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL
-        | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT
-        | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE
-        | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE;
-    if args.flags & !allowed != 0 || args.pad != 0 {
-        return -EINVAL;
-    }
-    if args.count_handles == 0 {
-        return 0;
-    }
-    let handles = match copy_handles(args.handles, args.count_handles) {
-        Ok(handles) => handles,
-        Err(error) => return error,
-    };
-    let objects = match find_syncobjs(file, &handles) {
-        Ok(objects) => objects,
-        Err(error) => return error,
-    };
-    let points = match read_points(args.points, objects.len()) {
-        Ok(points) => points,
-        Err(error) => return error,
-    };
-    match wait_syncobjs(
-        &objects,
-        &points,
-        args.flags,
-        args.timeout_nsec,
-        args.deadline_nsec,
-    ) {
-        Ok(first) => {
-            args.first_signaled = first;
-            0
-        }
-        Err(error) => error,
-    }
-}
-
-/// Linux `drm_syncobj_reset_ioctl()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `dev` must be null or point to a live `DrmDevice`.
-/// - `data` must point to a valid, aligned `DrmSyncobjArray` structure.
-/// - `file` must point to a live `DrmFile`.
-pub unsafe extern "C" fn drm_syncobj_reset_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `dev` is null or points to a live DrmDevice.
-    if !unsafe { feature(dev, DRIVER_SYNCOBJ) } {
-        return -EOPNOTSUPP;
-    }
-    if data.is_null() || file.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `data` is confirmed non-null and caller guarantees it points to a valid, aligned DrmSyncobjArray buffer.
-    let args = unsafe { &*data.cast::<DrmSyncobjArray>() };
-    if args.pad != 0 || args.count_handles == 0 {
-        return -EINVAL;
-    }
-    let handles = match copy_handles(args.handles, args.count_handles) {
-        Ok(handles) => handles,
-        Err(error) => return error,
-    };
-    let objects = match find_syncobjs(file, &handles) {
-        Ok(objects) => objects,
-        Err(error) => return error,
-    };
+/// Replace all binary payloads only after allocating the shared signaled fence.
+pub fn set_binary_state(objects: &[Arc<DrmSyncobj>], signaled: bool) -> Result<(), i32> {
+    let fence = signaled.then(signaled_stub).transpose()?;
     for object in objects {
-        object.replace_fence(None);
+        object.replace_fence(fence.clone());
     }
-    0
+    Ok(())
 }
 
-/// Linux `drm_syncobj_signal_ioctl()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `dev` must be null or point to a live `DrmDevice`.
-/// - `data` must point to a valid, aligned `DrmSyncobjArray` structure.
-/// - `file` must point to a live `DrmFile`.
-pub unsafe extern "C" fn drm_syncobj_signal_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `dev` is null or points to a live DrmDevice.
-    if !unsafe { feature(dev, DRIVER_SYNCOBJ) } {
-        return -EOPNOTSUPP;
-    }
-    if data.is_null() || file.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `data` is confirmed non-null and caller guarantees it points to a valid, aligned DrmSyncobjArray buffer.
-    let args = unsafe { &*data.cast::<DrmSyncobjArray>() };
-    if args.pad != 0 || args.count_handles == 0 {
-        return -EINVAL;
-    }
-    let handles = match copy_handles(args.handles, args.count_handles) {
-        Ok(handles) => handles,
-        Err(error) => return error,
-    };
-    let objects = match find_syncobjs(file, &handles) {
-        Ok(objects) => objects,
-        Err(error) => return error,
-    };
-    let fence = match signaled_stub() {
-        Ok(fence) => fence,
-        Err(error) => return error,
-    };
-    for object in objects {
-        object.replace_fence(Some(fence.clone()));
-    }
-    0
-}
+/// Owns an unpublished chain allocation until the timeline takes it.
+struct PendingChain(*mut DmaFenceChain);
 
-/// Linux `drm_syncobj_timeline_signal_ioctl()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `dev` must be null or point to a live `DrmDevice`.
-/// - `data` must point to a valid, aligned `DrmSyncobjTimelineArray` structure.
-/// - `file` must point to a live `DrmFile`.
-pub unsafe extern "C" fn drm_syncobj_timeline_signal_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `dev` is null or points to a live DrmDevice.
-    if !unsafe { feature(dev, DRIVER_SYNCOBJ_TIMELINE) } {
-        return -EOPNOTSUPP;
-    }
-    if data.is_null() || file.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `data` is confirmed non-null and caller guarantees it points to a valid, aligned DrmSyncobjTimelineArray buffer.
-    let args = unsafe { &*data.cast::<DrmSyncobjTimelineArray>() };
-    if args.flags != 0 || args.count_handles == 0 {
-        return -EINVAL;
-    }
-    let handles = match copy_handles(args.handles, args.count_handles) {
-        Ok(handles) => handles,
-        Err(error) => return error,
-    };
-    let points = match read_points(args.points, handles.len()) {
-        Ok(points) => points,
-        Err(error) => return error,
-    };
-    let objects = match find_syncobjs(file, &handles) {
-        Ok(objects) => objects,
-        Err(error) => return error,
-    };
-    // Allocate every fence and chain node before publishing any point. A
-    // later allocation failure must not leave a prefix of the requested
-    // timelines signaled.
-    let mut fences = Vec::new();
-    let mut chains = Vec::new();
-    if fences.try_reserve_exact(objects.len()).is_err()
-        || chains.try_reserve_exact(objects.len()).is_err()
-    {
-        return -ENOMEM;
-    }
-    for _ in 0..objects.len() {
-        let fence = match signaled_stub() {
-            Ok(fence) => fence,
-            Err(error) => {
-                for chain in chains.drain(..) {
-                    // SAFETY: `chain` was allocated via drm_syncobj_chain_alloc and not yet linked; freeing on stub allocation error.
-                    unsafe { drm_syncobj_chain_free(chain) };
-                }
-                return error;
-            }
-        };
+impl PendingChain {
+    fn new() -> Result<Self, i32> {
         let chain = drm_syncobj_chain_alloc();
         if chain.is_null() {
-            for chain in chains.drain(..) {
-                // SAFETY: `chain` was allocated via drm_syncobj_chain_alloc and not yet linked; freeing on chain allocation error.
-                unsafe { drm_syncobj_chain_free(chain) };
-            }
-            return -ENOMEM;
-        }
-        fences.push(fence);
-        chains.push(chain);
-    }
-    for (index, (object, point)) in objects.iter().zip(points).enumerate() {
-        let chain = core::mem::take(&mut chains[index]);
-        let ret = object.add_point(chain, fences[index].0, point);
-        if ret != 0 {
-            // SAFETY: `add_point` failed so `chain` was not linked and must be freed.
-            unsafe { drm_syncobj_chain_free(chain) };
-            for chain in chains.drain(..).filter(|chain| !chain.is_null()) {
-                // SAFETY: freeing remaining unpublished chain nodes after failure.
-                unsafe { drm_syncobj_chain_free(chain) };
-            }
-            return ret;
+            Err(-ENOMEM)
+        } else {
+            Ok(Self(chain))
         }
     }
-    0
+
+    fn publish(self, object: &DrmSyncobj, fence: &FenceRef, point: u64) -> Result<(), i32> {
+        let status = object.add_point(self.0, fence.0, point);
+        if status != 0 {
+            return Err(status);
+        }
+        // The timeline now owns the initialized chain, including its base fence.
+        core::mem::forget(self);
+        Ok(())
+    }
 }
 
-/// Linux `drm_syncobj_query_ioctl()`.
-#[unsafe(no_mangle)]
-/// # Safety
-/// - `dev` must be null or point to a live `DrmDevice`.
-/// - `data` must point to a valid, aligned `DrmSyncobjTimelineArray` structure.
-/// - `file` must point to a live `DrmFile`.
-pub unsafe extern "C" fn drm_syncobj_query_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `dev` is null or points to a live DrmDevice.
-    if !unsafe { feature(dev, DRIVER_SYNCOBJ_TIMELINE) } {
-        return -EOPNOTSUPP;
+impl Drop for PendingChain {
+    fn drop(&mut self) {
+        // SAFETY: successful publication consumes this owner without running Drop.
+        unsafe { drm_syncobj_chain_free(self.0) };
     }
-    if data.is_null() || file.is_null() {
-        return -EINVAL;
+}
+
+/// Prepare every node before publishing the first point, so an allocation
+/// failure cannot leave only a prefix of the timelines signaled.
+pub fn signal_points(objects: &[Arc<DrmSyncobj>], points: &[u64]) -> Result<(), i32> {
+    if points.len() != objects.len() {
+        return Err(-EINVAL);
     }
-    // SAFETY: `data` is confirmed non-null and caller guarantees it points to a valid, aligned DrmSyncobjTimelineArray buffer.
-    let args = unsafe { &*data.cast::<DrmSyncobjTimelineArray>() };
-    if args.flags & !DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED != 0 || args.count_handles == 0 {
-        return -EINVAL;
+    let mut pending = Vec::new();
+    pending
+        .try_reserve_exact(objects.len())
+        .map_err(|_| -ENOMEM)?;
+    for _ in objects {
+        pending.push((signaled_stub()?, PendingChain::new()?));
     }
-    let handles = match copy_handles(args.handles, args.count_handles) {
-        Ok(handles) => handles,
-        Err(error) => return error,
-    };
-    let objects = match find_syncobjs(file, &handles) {
-        Ok(objects) => objects,
-        Err(error) => return error,
-    };
-    if args.points == 0 {
-        return -EFAULT;
+    for ((object, &point), (fence, chain)) in objects.iter().zip(points).zip(pending) {
+        chain.publish(object, &fence, point)?;
     }
-    for (index, object) in objects.iter().enumerate() {
-        let point = chain_query_point(
-            object.fence(),
-            args.flags & DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED != 0,
-        );
-        let destination = (args.points as usize as *mut u64).wrapping_add(index);
-        // SAFETY: `destination` points into user buffer `args.points` at `index`; copy_to_user validates user address and writes 8 bytes.
-        if unsafe {
-            copy_to_user(
-                destination.cast(),
-                (&point as *const u64).cast(),
-                size_of::<u64>(),
-            )
-        } != 0
-        {
-            return -EFAULT;
-        }
-    }
-    0
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2133,90 +1782,13 @@ mod tests {
 
     #[test]
     fn timeline_signaled_point_is_waitable_and_query_returns_its_point() {
-        let (dev, mut driver) = test_device();
-        driver.driver_features |= DRIVER_SYNCOBJ_TIMELINE;
-        // SAFETY: `dev` was allocated by test_device(); `file` is allocated via drm_file_alloc;
-        // all ioctl arguments point to valid, aligned stack records.
-        unsafe {
-            // `drm_dev_alloc` snapshots the driver feature mask.
-            (*dev).driver_features |= DRIVER_SYNCOBJ_TIMELINE;
-            let file = drm_file_alloc((*dev).primary);
-            assert!(!file.is_null());
-
-            let handle = create_syncobj_handle(file, false).unwrap();
-
-            let point = 17u64;
-            let mut wait = DrmSyncobjTimelineWait {
-                handles: (&handle as *const u32) as u64,
-                points: (&point as *const u64) as u64,
-                timeout_nsec: 0,
-                count_handles: 1,
-                flags: 0,
-                first_signaled: 0,
-                pad: 0,
-                deadline_nsec: 0,
-            };
-            assert_eq!(
-                drm_syncobj_timeline_wait_ioctl(
-                    dev,
-                    (&mut wait as *mut DrmSyncobjTimelineWait).cast(),
-                    file,
-                ),
-                -EINVAL,
-                "an unsubmitted timeline point is not yet waitable"
-            );
-
-            let signal = DrmSyncobjTimelineArray {
-                handles: (&handle as *const u32) as u64,
-                points: (&point as *const u64) as u64,
-                count_handles: 1,
-                flags: 0,
-            };
-            assert_eq!(
-                drm_syncobj_timeline_signal_ioctl(
-                    dev,
-                    (&signal as *const DrmSyncobjTimelineArray as *mut DrmSyncobjTimelineArray)
-                        .cast(),
-                    file,
-                ),
-                0
-            );
-
-            // Keep the ioctl's zero deadline: the signaled timeline chain
-            // must be recognized as ready without sleeping.
-            wait.flags = 0;
-            assert_eq!(
-                drm_syncobj_timeline_wait_ioctl(
-                    dev,
-                    (&mut wait as *mut DrmSyncobjTimelineWait).cast(),
-                    file,
-                ),
-                0,
-                "the signaled contained fence makes its timeline point ready"
-            );
-
-            let mut queried_point = 0u64;
-            let query = DrmSyncobjTimelineArray {
-                handles: (&handle as *const u32) as u64,
-                points: (&mut queried_point as *mut u64) as u64,
-                count_handles: 1,
-                flags: 0,
-            };
-            assert_eq!(
-                drm_syncobj_query_ioctl(
-                    dev,
-                    (&query as *const DrmSyncobjTimelineArray as *mut DrmSyncobjTimelineArray)
-                        .cast(),
-                    file,
-                ),
-                0
-            );
-            assert_eq!(queried_point, point);
-
-            destroy_syncobj_handle(file, handle).unwrap();
-            drm_file_free(file);
-            drm_dev_put(dev);
-        }
+        crate::test_support::init_runtime();
+        let objects = [create_syncobj(false).unwrap()];
+        let points = [17];
+        assert_eq!(wait_syncobjs(&objects, &points, 0, 0, 0), Err(-EINVAL));
+        signal_points(&objects, &points).unwrap();
+        assert_eq!(wait_syncobjs(&objects, &points, 0, 0, 0), Ok(0));
+        assert_eq!(objects[0].query_point(false), points[0]);
     }
 
     #[test]

@@ -39,11 +39,7 @@ use kdrm_core::{
         drm_mode_createblob_ioctl, drm_mode_destroyblob_ioctl, drm_mode_getblob_ioctl,
         drm_mode_getproperty_ioctl,
     },
-    drm_syncobj_upstream::{
-        drm_syncobj_fd_to_handle_ioctl, drm_syncobj_handle_to_fd_ioctl, drm_syncobj_query_ioctl,
-        drm_syncobj_reset_ioctl, drm_syncobj_signal_ioctl, drm_syncobj_timeline_signal_ioctl,
-        drm_syncobj_timeline_wait_ioctl, drm_syncobj_transfer_ioctl, drm_syncobj_wait_ioctl,
-    },
+    drm_syncobj_upstream::{drm_syncobj_fd_to_handle_ioctl, drm_syncobj_handle_to_fd_ioctl},
     drm_vblank_upstream::{
         drm_crtc_get_sequence_ioctl, drm_crtc_queue_sequence_ioctl, drm_wait_vblank_ioctl,
     },
@@ -247,42 +243,14 @@ const REQUESTS: &[Request] = &[
         drm_syncobj_fd_to_handle_ioctl,
         DRM_RENDER_ALLOW,
     ),
-    registered(
-        DRM_IOCTL_SYNCOBJ_TRANSFER,
-        drm_syncobj_transfer_ioctl,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_SYNCOBJ_WAIT,
-        drm_syncobj_wait_ioctl,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT,
-        drm_syncobj_timeline_wait_ioctl,
-        DRM_RENDER_ALLOW,
-    ),
+    syncobj(DRM_IOCTL_SYNCOBJ_TRANSFER),
+    syncobj(DRM_IOCTL_SYNCOBJ_WAIT),
+    syncobj(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT),
     syncobj(DRM_IOCTL_SYNCOBJ_EVENTFD),
-    registered(
-        DRM_IOCTL_SYNCOBJ_RESET,
-        drm_syncobj_reset_ioctl,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_SYNCOBJ_SIGNAL,
-        drm_syncobj_signal_ioctl,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL,
-        drm_syncobj_timeline_signal_ioctl,
-        DRM_RENDER_ALLOW,
-    ),
-    registered(
-        DRM_IOCTL_SYNCOBJ_QUERY,
-        drm_syncobj_query_ioctl,
-        DRM_RENDER_ALLOW,
-    ),
+    syncobj(DRM_IOCTL_SYNCOBJ_RESET),
+    syncobj(DRM_IOCTL_SYNCOBJ_SIGNAL),
+    syncobj(DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL),
+    syncobj(DRM_IOCTL_SYNCOBJ_QUERY),
     registered(DRM_IOCTL_CRTC_GET_SEQUENCE, drm_crtc_get_sequence_ioctl, 0),
     registered(
         DRM_IOCTL_CRTC_QUEUE_SEQUENCE,

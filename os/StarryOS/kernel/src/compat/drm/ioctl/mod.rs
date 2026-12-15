@@ -163,7 +163,8 @@ unsafe fn dispatch(
             Handler::Noop => 0,
             Handler::Invalid => -EINVAL,
             // SAFETY: The checked session stays live through the operation.
-            Handler::Syncobj => unsafe { syncobj::handle(session, request.cmd, payload) },
+            Handler::Syncobj => unsafe { syncobj::handle(current, session, request.cmd, payload) }
+                .map_or_else(|error| error, |()| 0),
             // SAFETY: The descriptor supplies the canonical size and callback.
             // The envelope provides aligned, initialized bytes for that size.
             Handler::Registered(func) => unsafe { func(dev, payload.as_mut_ptr().cast(), session) },
