@@ -17,7 +17,6 @@ use ax_graphics::{
 use ax_lazyinit::LazyInit;
 use drm_kapi::dma::{DMA_BIDIRECTIONAL, DMA_FROM_DEVICE, DMA_TO_DEVICE, DmaOps, install_dma_ops};
 use kdrm_core::{
-    drm_atomic_helper_upstream::drm_atomic_helper_commit,
     drm_atomic_state_helper_upstream::{
         drm_atomic_helper_connector_destroy_state, drm_atomic_helper_connector_duplicate_state,
         drm_atomic_helper_connector_reset,
@@ -162,7 +161,6 @@ pub(crate) struct DriverPrivate {
     pub(crate) session: DisplaySession,
     pub(crate) cursor: Option<kms::CursorPlane>,
     pub(crate) scanout: spin::Mutex<[kms::Binding; 2]>,
-    pub(crate) precommitted: spin::Mutex<Option<kms::PrecommittedDisplay>>,
     pub(crate) pipe: UnsafeCell<DrmSimpleDisplayPipe>,
     pub(crate) crtc_helper: UnsafeCell<DrmCrtcHelperFuncs>,
     pub(crate) connector: UnsafeCell<DrmConnector>,
@@ -219,7 +217,7 @@ static MODE_FUNCS: DrmModeConfigFuncs = DrmModeConfigFuncs {
     get_format_info: None,
     mode_valid: Some(kms::mode_valid),
     atomic_check: Some(kms::atomic_check),
-    atomic_commit: Some(drm_atomic_helper_commit),
+    atomic_commit: Some(kms::atomic_commit),
     atomic_state_alloc: Some(crate::compat::drm::backend::atomic::allocate),
     atomic_state_clear: Some(crate::compat::drm::backend::atomic::clear),
     atomic_state_free: Some(crate::compat::drm::backend::atomic::free),
@@ -227,7 +225,6 @@ static MODE_FUNCS: DrmModeConfigFuncs = DrmModeConfigFuncs {
 
 static MODE_HELPER_FUNCS: DrmModeConfigHelperFuncs = DrmModeConfigHelperFuncs {
     atomic_commit_tail: Some(kms::atomic_commit_tail),
-    atomic_commit_pre_swap: Some(kms::atomic_commit_pre_swap),
 };
 
 static CONNECTOR_FUNCS: DrmConnectorFuncs = DrmConnectorFuncs {
@@ -383,7 +380,6 @@ pub(crate) fn init() -> Result<(), i32> {
         cursor: kms::CursorPlane::discover(&session, output),
         session,
         scanout: spin::Mutex::new([kms::Binding::default(); 2]),
-        precommitted: spin::Mutex::new(None),
         // SAFETY: The simple-KMS C records are initialized to zero before
         // their individual DRM constructors fill every field they expose. All-zeroes is a valid bit pattern for this uninit buffer.
         pipe: UnsafeCell::new(unsafe { core::mem::zeroed() }),

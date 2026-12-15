@@ -82,20 +82,6 @@ const CHECK_IMAGE: tx::DisplayImageId = tx::DisplayImageId::new(0);
 /// still in flight is explicitly *not accepted* and may be retried.
 const ADMISSION_BUSY_RETRIES: usize = 50;
 
-pub(crate) struct PrecommittedDisplay {
-    atomic: *mut DrmAtomicCommit,
-    accepted: Option<AcceptedDisplay>,
-}
-
-impl PrecommittedDisplay {
-    fn reserved(atomic: *mut DrmAtomicCommit) -> Self {
-        Self {
-            atomic,
-            accepted: None,
-        }
-    }
-}
-
 /// Open the boot display owner this KMS device describes. The runtime selected
 /// the display generation at registration; this never switches it.
 pub(crate) fn open_session() -> Option<DisplaySession> {
@@ -930,43 +916,22 @@ pub(crate) unsafe extern "C" fn crtc_atomic_check(
     unsafe { drm_atomic_add_affected_planes(state, crtc) }
 }
 
-/// Stage the fallible native display operation. Blocking commits call this from
-/// the pre-swap hook so a rejection leaves the old atomic state published; the
-/// NONBLOCK worker calls the same operation after publication and reports a
-/// rejection through kdrm-core's asynchronous commit-error helper. Only the
-/// atomic tail consumes a stage after submission succeeds.
-///
 /// # Safety
-///
-/// `atomic` may be null (returns `-EINVAL`). If non-null, it must point to an initialized
-/// `DrmAtomicCommit` prior to state swap.
-pub(crate) unsafe extern "C" fn atomic_commit_pre_swap(atomic: *mut DrmAtomicCommit) -> i32 {
-    // The synchronous path calls this before publishing state, preserving
-    // Linux's failure-before-swap behavior. NONBLOCK calls the same operation
-    // from `atomic_commit_tail` after its worker has waited input fences; that
-    // path reports rejections through the core's asynchronous commit-error
-    // helper, while a terminal failure after acceptance travels through the
-    // display fence.
-    // SAFETY: `atomic` is a live commit state passed to this pre-swap callback.
-    match unsafe { stage_display_commit(atomic) } {
-        Ok(()) => 0,
-        Err(errno) => errno,
-    }
-}
-
-fn reserve_stage(private: &DriverPrivate, atomic: *mut DrmAtomicCommit) -> bool {
-    let mut staged = private.precommitted.lock();
-    if staged.is_some() {
-        return false;
-    }
-    *staged = Some(PrecommittedDisplay::reserved(atomic));
-    true
-}
-
-fn clear_stage(private: &DriverPrivate, atomic: *mut DrmAtomicCommit) {
-    let mut staged = private.precommitted.lock();
-    if staged.as_ref().is_some_and(|entry| entry.atomic == atomic) {
-        *staged = None;
+/// Core retains the checked state and device under modeset serialization.
+pub(crate) unsafe extern "C" fn atomic_commit(
+    dev: *mut DrmDevice,
+    atomic: *mut DrmAtomicCommit,
+    nonblock: bool,
+) -> i32 {
+    // SAFETY: Admission and completion both operate on this checked state.
+    unsafe {
+        kdrm_core::drm_atomic_helper_upstream::drm_atomic_helper_commit(
+            dev,
+            atomic,
+            nonblock,
+            stage_display_commit,
+            finish_commit,
+        )
     }
 }
 
@@ -980,22 +945,6 @@ struct AcceptedDisplay {
     planes: [Option<PlaneCommit>; 2],
     crtc: *mut DrmCrtc,
     event: *mut DrmPendingVblankEvent,
-}
-
-fn complete_stage(private: &DriverPrivate, atomic: *mut DrmAtomicCommit, fill: AcceptedDisplay) {
-    let mut staged = private.precommitted.lock();
-    // This slot was reserved before submission, and kdrm-core serializes
-    // pre-swap callbacks on this device. Once the device accepts the request
-    // there must be no recoverable error path that leaves hardware changed but
-    // aborts the software swap.
-    let staged = staged
-        .as_mut()
-        .expect("pre-swap completion slot remains reserved");
-    assert_eq!(
-        staged.atomic, atomic,
-        "pre-swap completion identity changed"
-    );
-    staged.accepted = Some(fill);
 }
 
 /// Detach the flip event this transaction owns, if it committed to one.
@@ -1026,7 +975,9 @@ unsafe fn take_event(
 ///
 /// `atomic` may be null (returns `Err(-EINVAL)`). If non-null, it must point to an active
 /// `DrmAtomicCommit` whose new CRTC and plane states are staged for display.
-unsafe fn stage_display_commit(atomic: *mut DrmAtomicCommit) -> Result<(), i32> {
+unsafe fn stage_display_commit(
+    atomic: *mut DrmAtomicCommit,
+) -> Result<Option<AcceptedDisplay>, i32> {
     if atomic.is_null() {
         return Err(NEG_EINVAL);
     }
@@ -1043,21 +994,17 @@ unsafe fn stage_display_commit(atomic: *mut DrmAtomicCommit) -> Result<(), i32> 
     }
     let pipe = private.pipe.get();
     if !atomic_affects_pipe(atomic, private) {
-        return Ok(());
+        return Ok(None);
     }
     // SAFETY: `pipe` and `atomic` are live structures for the duration of this commit.
     let resolved = unsafe { resolve(private, pipe, atomic)? };
     if !resolved.primary_update && resolved.cursor.is_none() {
-        return Ok(());
-    }
-    if !reserve_stage(private, atomic) {
-        return Err(NEG_EBUSY);
+        return Ok(None);
     }
     let mut planes = [None, None];
     let operation = match prepare_planes(private, &resolved, &mut planes) {
         Ok(operation) => operation,
         Err(errno) => {
-            clear_stage(private, atomic);
             for plane in planes.into_iter().flatten() {
                 plane.reservation.reject(
                     &private.session,
@@ -1069,17 +1016,12 @@ unsafe fn stage_display_commit(atomic: *mut DrmAtomicCommit) -> Result<(), i32> 
     };
     // SAFETY: the accepted commit owns the event of this state.
     let (crtc, event) = unsafe { take_event(pipe, atomic) };
-    complete_stage(
-        private,
-        atomic,
-        AcceptedDisplay {
-            operation,
-            planes,
-            crtc,
-            event,
-        },
-    );
-    Ok(())
+    Ok(Some(AcceptedDisplay {
+        operation,
+        planes,
+        crtc,
+        event,
+    }))
 }
 
 /// Reserve rollback storage before creating each view. A move has no
@@ -1155,74 +1097,33 @@ fn submit_display(
     }
 }
 
-/// The generic atomic worker waits fences before entering this callback. A
-/// blocking commit already reserved and filled its stage before state swap;
-/// NONBLOCK reaches here with no stage, so it performs the fallible native
-/// operation only after userspace has returned and input fences have signaled.
-///
 /// # Safety
-///
-/// `atomic` may be null (in which case this function does nothing). If non-null,
-/// it must point to an active `DrmAtomicCommit` undergoing commit tail processing
-/// after fences have signaled.
+/// The nonblocking worker retains the swapped state and has waited for
+/// input fences and previous commit dependencies.
 pub(crate) unsafe extern "C" fn atomic_commit_tail(atomic: *mut DrmAtomicCommit) {
-    if atomic.is_null() {
-        return;
-    }
-    // SAFETY: The core commit worker retains the live state and DRM device for
-    // this callback's entire duration.
-    let dev = unsafe { (*atomic).dev };
-    // SAFETY: the device private structure remains pinned for the duration of this commit worker.
-    let Some(private) = (unsafe { private_from_device(dev) }) else {
-        // SAFETY: This is an already-published async commit; the core helper
-        // cancels events, reports the error, completes dependencies and
-        // unplugs the live device without claiming successful presentation.
-        unsafe { drm_atomic_helper_commit_error(atomic, NEG_ENODEV) };
-        return;
-    };
-
-    // SAFETY: The live worker retains the swapped commit and has waited its
-    // input fences and previous commit dependencies.
-    match unsafe { display_stage_for_tail(atomic, private) } {
-        // SAFETY: The stage belongs to this live, already swapped commit.
-        Ok(Some(staged)) => unsafe { finish_display_tail(atomic, private, staged) },
-        // SAFETY: No display command was needed; run the standard core tail.
-        Ok(None) => unsafe { drm_atomic_helper_commit_tail(atomic) },
-        Err(errno) => fail_async_commit(atomic, errno),
+    // SAFETY: The worker exclusively owns submission for this checked state.
+    unsafe {
+        match stage_display_commit(atomic) {
+            Ok(accepted) => finish_commit(atomic, accepted),
+            Err(errno) => drm_atomic_helper_commit_error(atomic, errno),
+        }
     }
 }
 
 /// # Safety
-/// `atomic` must be the live, swapped commit for `private` with input fences
-/// and previous commit dependencies already processed by the core worker.
-unsafe fn display_stage_for_tail(
-    atomic: *mut DrmAtomicCommit,
-    private: &DriverPrivate,
-) -> Result<Option<AcceptedDisplay>, i32> {
-    // A blocking commit already owns an accepted operation, even if the
-    // device was subsequently unplugged. Never submit it again.
-    if let Some(staged) = take_precommitted(private, atomic) {
-        return Ok(Some(staged));
+/// The same live commit owns both the swapped state and its admission result.
+unsafe fn finish_commit(atomic: *mut DrmAtomicCommit, accepted: Option<AcceptedDisplay>) {
+    // SAFETY: Admission checked the private data before accepting work.
+    // The commit reference pins the device until the tail returns.
+    unsafe {
+        if let Some(staged) = accepted {
+            let private =
+                private_from_device((*atomic).dev).expect("accepted device remains pinned");
+            finish_display_tail(atomic, private, staged);
+        } else {
+            drm_atomic_helper_commit_tail(atomic);
+        }
     }
-
-    // A previous asynchronous commit may have unplugged the device while this
-    // commit was queued. Do not issue further display commands in that state.
-    // SAFETY: The active worker retains the commit and its DRM device.
-    if unsafe {
-        (*(*atomic).dev)
-            .unplugged
-            .load(core::sync::atomic::Ordering::Acquire)
-    } {
-        return Err(NEG_ENODEV);
-    }
-    if !atomic_affects_pipe(atomic, private) {
-        return Ok(None);
-    }
-
-    // SAFETY: The core worker retains the live, checked commit state. The
-    // staging hook owns the bounded backpressure retry for unaccepted requests.
-    unsafe { stage_display_commit(atomic) }?;
-    Ok(take_precommitted(private, atomic))
 }
 
 /// # Safety
@@ -1246,7 +1147,7 @@ unsafe fn finish_display_tail(
     // vblank. Transfer the event and old scanout owners before hw_done admits
     // the next commit, including mode-only commits that don't have a pipe
     // callback.
-    apply_precommitted(private, staged);
+    publish_planes(private, staged);
 
     // SAFETY: The live state and helper tables remain pinned. The detached
     // scanout event now belongs to the existing completion/presentation path.
@@ -1277,31 +1178,7 @@ fn atomic_affects_pipe(atomic: *mut DrmAtomicCommit, private: &DriverPrivate) ->
     unsafe { primary_requested(atomic, private.pipe.get()) || atomic::cursor_requested(atomic) }
 }
 
-fn fail_async_commit(atomic: *mut DrmAtomicCommit, errno: i32) {
-    // SAFETY: The core worker owns `atomic`; this helper transfers the
-    // asynchronous error to events/out-fences, cleans old planes, completes
-    // dependencies, and prevents subsequent userspace commits.
-    unsafe { drm_atomic_helper_commit_error(atomic, errno) };
-}
-
-fn take_precommitted(
-    private: &DriverPrivate,
-    atomic: *mut DrmAtomicCommit,
-) -> Option<AcceptedDisplay> {
-    take_ready_precommitted(&mut private.precommitted.lock(), atomic)
-}
-
-fn take_ready_precommitted(
-    staged: &mut Option<PrecommittedDisplay>,
-    atomic: *mut DrmAtomicCommit,
-) -> Option<AcceptedDisplay> {
-    let ready = staged
-        .as_ref()
-        .is_some_and(|entry| entry.accepted.is_some() && entry.atomic == atomic);
-    if ready { staged.take()?.accepted } else { None }
-}
-
-fn apply_precommitted(private: &DriverPrivate, staged: AcceptedDisplay) {
+fn publish_planes(private: &DriverPrivate, staged: AcceptedDisplay) {
     let mut event = staged.event;
     for (index, plane) in staged.planes.into_iter().enumerate() {
         let Some(plane) = plane else { continue };
@@ -1401,16 +1278,5 @@ mod tests {
         // A different object, or turning the scanout off, ends the old read.
         assert!(requires_read_fence(first, second));
         assert!(requires_read_fence(first, ptr::null_mut()));
-    }
-
-    #[test]
-    fn reserved_stage_is_not_consumed_before_acceptance() {
-        let atomic = ptr::dangling_mut::<DrmAtomicCommit>();
-        let mut slot = Some(PrecommittedDisplay::reserved(atomic));
-        assert!(take_ready_precommitted(&mut slot, atomic).is_none());
-        assert!(
-            slot.is_some(),
-            "a reserved slot stays owned by the staging hook"
-        );
     }
 }

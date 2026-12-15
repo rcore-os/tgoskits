@@ -90,7 +90,20 @@ unsafe extern "C" fn check(dev: *mut DrmDevice, state: *mut DrmAtomicCommit) -> 
     }
 }
 
-unsafe extern "C" fn pre_swap(state: *mut DrmAtomicCommit) -> i32 {
+unsafe extern "C" fn commit(
+    dev: *mut DrmDevice,
+    state: *mut DrmAtomicCommit,
+    nonblock: bool,
+) -> i32 {
+    // SAFETY: The fixture owns the checked state and retains all registered objects.
+    unsafe {
+        drm_atomic_helper_commit(dev, state, nonblock, pre_swap, |state, ()| {
+            drm_atomic_helper_commit_tail(state)
+        })
+    }
+}
+
+unsafe fn pre_swap(state: *mut DrmAtomicCommit) -> Result<(), i32> {
     // SAFETY: Core calls under commit serialization while Scene remains live.
     let scene = unsafe { &*((*(*state).dev).dev_private.cast::<Scene>()) };
     // Record the actual production decision at the core/adapter boundary.
@@ -104,7 +117,7 @@ unsafe extern "C" fn pre_swap(state: *mut DrmAtomicCommit) -> i32 {
             ptr::addr_of_mut!((*pipe).plane),
         ));
     }
-    0
+    Ok(())
 }
 
 unsafe extern "C" fn best_encoder(connector: *mut DrmConnector) -> *mut DrmEncoder {
@@ -168,9 +181,8 @@ impl Scene {
             scene._funcs.atomic_state_clear = Some(atomic::clear);
             scene._funcs.atomic_state_free = Some(atomic::free);
             scene._funcs.atomic_check = Some(check);
-            scene._funcs.atomic_commit = Some(drm_atomic_helper_commit);
+            scene._funcs.atomic_commit = Some(commit);
             (*dev).mode_config.funcs = &mut *scene._funcs;
-            scene._helpers.atomic_commit_pre_swap = Some(pre_swap);
             scene._helpers.atomic_commit_tail = Some(drm_atomic_helper_commit_tail);
             (*dev).mode_config.helper_private = &mut *scene._helpers;
             scene._connector_funcs.reset = Some(drm_atomic_helper_connector_reset);

@@ -2228,18 +2228,21 @@ pub unsafe extern "C" fn drm_atomic_helper_async_commit(
     }
 }
 
-// upstream: drm_atomic_helper.c drm_atomic_helper_commit()
-#[unsafe(no_mangle)]
+/// Submit a checked commit. For blocking updates, admission returns an owned
+/// value that goes directly to the synchronous tail across the infallible
+/// state swap. Nonblocking updates instead run the device tail on the worker.
+///
 /// # Safety
-/// - `dev` and `state` must point to live, initialized `DrmDevice` and `DrmAtomicCommit` instances.
-/// - `state` must have passed atomic validation (`drm_atomic_helper_check`).
-/// - If `nonblock` is true, queues the commit to the driver workqueue and transfers `state` ownership to the worker; returns 0 on successful enqueue.
-/// - If `nonblock` is false, blocks the current task until commit execution completes.
-/// - Returns 0 on success, or a negative errno on setup/allocation failure.
-pub unsafe extern "C" fn drm_atomic_helper_commit(
+/// The caller retains the validated state and device under modeset locks.
+/// Both callbacks must operate on that state. Admission must leave hardware
+/// unchanged on error. The tail must complete the accepted work and signal
+/// hardware completion before returning.
+pub unsafe fn drm_atomic_helper_commit<T>(
     dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
     nonblock: bool,
+    admit: unsafe fn(*mut DrmAtomicCommit) -> Result<T, i32>,
+    finish: unsafe fn(*mut DrmAtomicCommit, T),
 ) -> i32 {
     // SAFETY: In `drm_atomic_helper_commit`, `state` is a validated atomic commit.
     // For nonblocking commits, queuing `commit_work` transfers state ownership to the worker thread.
@@ -2285,33 +2288,30 @@ pub unsafe extern "C" fn drm_atomic_helper_commit(
             return ret;
         }
 
-        if !nonblock {
-            let helper_funcs = (*dev).mode_config.helper_private as *const DrmModeConfigHelperFuncs;
-            if !helper_funcs.is_null()
-                && let Some(pre_swap) = (*helper_funcs).atomic_commit_pre_swap
-            {
-                ret = pre_swap(state);
-                if ret != 0 {
+        let accepted = if nonblock {
+            None
+        } else {
+            match admit(state) {
+                Ok(accepted) => Some(accepted),
+                Err(errno) => {
                     drm_atomic_helper_unprepare_planes(dev, state);
-                    return ret;
+                    return errno;
                 }
             }
-        }
+        };
 
-        ret = drm_atomic_helper_swap_state(state, false);
-        if ret != 0 {
-            drm_atomic_helper_unprepare_planes(dev, state);
-            return ret;
-        }
-
+        swap_state(state);
         drm_atomic_commit_get(state);
-        if nonblock {
+        if let Some(accepted) = accepted {
+            drm_atomic_helper_wait_for_dependencies(state);
+            finish(state, accepted);
+            drm_atomic_helper_commit_cleanup_done(state);
+            drm_atomic_commit_put(state);
+        } else {
             drm_kapi::workqueue::queue_work(
                 drm_kapi::workqueue::SYSTEM_DFL_WQ,
                 core::ptr::addr_of_mut!((*state).commit_work),
             );
-        } else {
-            commit_tail(state);
         }
 
         0
@@ -3388,17 +3388,10 @@ unsafe fn wait_for_hw_done(state: *mut DrmAtomicCommit) -> i32 {
     }
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
-/// - `state` must point to a validated `DrmAtomicCommit` with initialized `planes`, `crtcs`, and `connectors` arrays.
-/// - Caller must hold all modeset locks (via `DrmModesetAcquireCtx`) covering objects in `state`.
-/// - If `stall` is true, blocks the caller until preceding commits on the affected CRTCs have completed.
-/// - Swaps `new_state` into the live `obj.state` pointer of each object and records `old_state` in `state`.
-/// - Returns 0 on success, or a negative errno if stall checks fail.
-pub unsafe extern "C" fn drm_atomic_helper_swap_state(
-    state: *mut DrmAtomicCommit,
-    stall: bool,
-) -> i32 {
+/// The caller holds the modeset locks for the validated objects and
+/// has already waited for the previous hardware update to finish.
+unsafe fn swap_state(state: *mut DrmAtomicCommit) {
     // SAFETY: Caller holds modeset locks covering all objects in `state`. Swapping `new_state`
     // into `obj.state` pointers and recording `old_state` in `state` transfers active ownership.
     unsafe {
@@ -3406,13 +3399,6 @@ pub unsafe extern "C" fn drm_atomic_helper_swap_state(
         let num_crtcs = (*dev).mode_config.num_crtc as usize;
         let num_connectors = (*state).num_connector as usize;
         let num_planes = (*dev).mode_config.num_total_plane as usize;
-
-        if stall {
-            let ret = wait_for_hw_done(state);
-            if ret != 0 {
-                return ret;
-            }
-        }
 
         for i in 0..num_connectors {
             let conn_entry = (*state).connectors.add(i);
@@ -3511,8 +3497,6 @@ pub unsafe extern "C" fn drm_atomic_helper_swap_state(
             (*entry).state_to_destroy = old_obj_state;
             (*obj).state = new_obj_state;
         }
-
-        0
     }
 }
 
@@ -4269,11 +4253,11 @@ mod pre_swap_tests {
 
     /// # Safety
     /// `state` must point to a valid `DrmAtomicCommit` whose `dev` points to a `DrmDevice` configured with `CommitCounters`.
-    unsafe extern "C" fn fail_pre_swap(state: *mut DrmAtomicCommit) -> i32 {
+    unsafe fn fail_pre_swap(state: *mut DrmAtomicCommit) -> Result<(), i32> {
         // SAFETY: `state.dev` is an active `DrmDevice` configured with `CommitCounters` in `dev_private`.
         let counters = unsafe { &*counters_from_dev((*state).dev) };
         counters.pre_swap.fetch_add(1, Ordering::SeqCst);
-        -drm_kapi::config::EIO
+        Err(-drm_kapi::config::EIO)
     }
 
     /// # Safety
@@ -4324,7 +4308,6 @@ mod pre_swap_tests {
 
     static MODE_CONFIG_HELPERS: DrmModeConfigHelperFuncs = DrmModeConfigHelperFuncs {
         atomic_commit_tail: Some(commit_tail),
-        atomic_commit_pre_swap: Some(fail_pre_swap),
     };
 
     static PLANE_HELPERS: DrmPlaneHelperFuncs = DrmPlaneHelperFuncs {
@@ -4389,7 +4372,15 @@ mod pre_swap_tests {
         state.planes = &mut plane_entry;
 
         // SAFETY: `dev` and `state` are initialized mock structures wired up for synchronous commit failure testing.
-        let result = unsafe { drm_atomic_helper_commit(dev, &mut state, false) };
+        let result = unsafe {
+            drm_atomic_helper_commit(
+                dev,
+                &mut state,
+                false,
+                fail_pre_swap,
+                |_, ()| unreachable!(),
+            )
+        };
 
         assert_eq!(result, -drm_kapi::config::EIO);
         assert_eq!(counters.pre_swap.load(Ordering::SeqCst), 1);
@@ -4494,7 +4485,9 @@ mod pre_swap_tests {
         }
 
         // SAFETY: `dev` and `state` are valid initialized DRM objects submitted for nonblocking commit.
-        let result = unsafe { drm_atomic_helper_commit(dev, state, true) };
+        let result = unsafe {
+            drm_atomic_helper_commit(dev, state, true, fail_pre_swap, |_, ()| unreachable!())
+        };
         assert_eq!(result, 0);
         assert!(core::ptr::eq(plane.state, &mut *new_state));
         assert_eq!(counters.pre_swap.load(Ordering::SeqCst), 0);

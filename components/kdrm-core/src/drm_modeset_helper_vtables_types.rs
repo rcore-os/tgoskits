@@ -134,12 +134,6 @@ pub struct DrmPlaneHelperFuncs {
 #[repr(C)]
 pub struct DrmModeConfigHelperFuncs {
     pub atomic_commit_tail: Option<unsafe extern "C" fn(*mut DrmAtomicCommit)>,
-    /// TGOS deviation from Linux's `atomic_commit_setup` callback: this slot is
-    /// run after plane preparation and input-fence completion, immediately
-    /// before state swap for blocking commits. NONBLOCK commits skip this
-    /// fallible hook and publish software state before the worker waits for
-    /// input fences. Returning nonzero aborts without changing current state.
-    pub atomic_commit_pre_swap: Option<unsafe extern "C" fn(*mut DrmAtomicCommit) -> i32>,
 }
 
 const _: () = assert!(size_of::<DrmCrtcHelperFuncs>() == 128);
@@ -199,6 +193,5 @@ const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, atomic_async_ch
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, atomic_async_update) == 72);
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, get_scanout_buffer) == 80);
 const _: () = assert!(core::mem::offset_of!(DrmPlaneHelperFuncs, panic_flush) == 88);
-const _: () = assert!(size_of::<DrmModeConfigHelperFuncs>() == 16);
+const _: () = assert!(size_of::<DrmModeConfigHelperFuncs>() == 8);
 const _: () = assert!(core::mem::offset_of!(DrmModeConfigHelperFuncs, atomic_commit_tail) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmModeConfigHelperFuncs, atomic_commit_pre_swap) == 8);
