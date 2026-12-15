@@ -1,15 +1,34 @@
-use std::{cell::Cell, hint::spin_loop, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
-use ax_std::os::arceos::{api::time::ax_monotonic_time, modules::ax_hal::percpu::this_cpu_id,task::{
-sched::{CpuId,CpuSet,SchedulePolicy,cpu_topology_len},
-sync::{WaitQueue,WaitQueueRegistration,WaitQueueWakeOutcome,wait_until_registered},
-thread::{ThreadState,WakeResult,current::{CurrentParkDisposition,CurrentParkStart,begin_current_park,current_thread_handle}},
-time::MonotonicDeadline}};
+use std::{
+    cell::Cell,
+    hint::spin_loop,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use ax_std::os::arceos::{
+    api::time::ax_monotonic_time,
+    modules::ax_hal::percpu::this_cpu_id,
+    task::{
+        sched::{CpuId, CpuSet, SchedulePolicy, cpu_topology_len},
+        sync::{WaitQueue, WaitQueueRegistration, WaitQueueWakeOutcome, wait_until_registered},
+        thread::{
+            ThreadState, WakeResult,
+            current::{
+                CurrentParkDisposition, CurrentParkStart, begin_current_park, current_thread_handle,
+            },
+        },
+        time::MonotonicDeadline,
+    },
+};
 use ax_task::diagnostics::ParkWakeGate;
-const TEST_LIMIT:Duration=Duration::from_secs(2);
-pub(super) fn run(){
-cancelled_park_does_not_pass_on_its_notification();
-old_wake_does_not_notify_next_park();
-soft_timeout_does_not_wake_next_park();
+const TEST_LIMIT: Duration = Duration::from_secs(2);
+pub(super) fn run() {
+    cancelled_park_does_not_pass_on_its_notification();
+    old_wake_does_not_notify_next_park();
+    soft_timeout_does_not_wake_next_park();
 }
 fn old_wake_does_not_notify_next_park() {
     let receiver = current_thread_handle().unwrap();
@@ -67,7 +86,6 @@ fn old_wake_does_not_notify_next_park() {
         "the old wake notified G+1 before it could block"
     );
     assert_eq!(producer.join(), Ok(0));
-
 }
 
 fn cancelled_park_does_not_pass_on_its_notification() {

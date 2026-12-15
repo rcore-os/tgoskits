@@ -310,6 +310,14 @@ impl SchedulePolicy {
         }
     }
 
+    /// Only absolute server deadlines are meaningful across different tasks.
+    pub(crate) fn wait_urgency(self, absolute: Option<u64>) -> Option<SchedulingUrgency> {
+        match self {
+            Self::Deadline(_) => absolute.map(|end| SchedulingUrgency::new(self.class_rank(), end)),
+            _ => Some(self.scheduling_urgency().for_wait()),
+        }
+    }
+
     /// Returns the fixed real-time priority for FIFO/RR policies.
     pub(crate) const fn rt_priority(self) -> Option<RtPriority> {
         match self {
@@ -367,6 +375,15 @@ pub(crate) struct SchedulingUrgency {
 }
 
 impl SchedulingUrgency {
+    /// Fair weight affects run queue service, never handoff or donation.
+    pub(crate) const fn for_wait(self) -> Self {
+        if self.class_rank == SchedulePolicy::fair(Nice::ZERO, FairMode::Normal).class_rank() {
+            Self::new(self.class_rank, 0)
+        } else {
+            self
+        }
+    }
+
     /// Creates class-local urgency; lower values are more urgent.
     pub const fn new(class_rank: u8, primary: u64) -> Self {
         Self {

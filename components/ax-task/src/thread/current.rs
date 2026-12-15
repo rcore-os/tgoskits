@@ -8,7 +8,6 @@ pub use crate::{
         ExitPermit, commit_current_exit, exit_current_thread, prepare_current_exit,
         yield_current_cpu,
     },
-    sync::wait_queue::{sleep, sleep_until},
     thread::{
         current::park::{
             CurrentParkDisposition, CurrentParkPublication, CurrentParkResume, CurrentParkStart,
@@ -137,7 +136,11 @@ pub(crate) struct BlockingPermit {
 pub(crate) fn acquire_blocking_permit() -> Result<BlockingPermit, TaskError> {
     validate_schedule_context(RuntimeScheduleOrigin::Block)?;
     let current = current_thread_core_arc()?;
-    if current.holds_rt_lock() && !current.in_rt_lock_wait() {
+    if matches!(
+        current.base_policy_snapshot(),
+        crate::sched::SchedulePolicy::KernelStop
+    ) || (current.holds_rt_lock() && !current.in_rt_lock_wait())
+    {
         return Err(TaskError::UnsafeContext);
     }
     Ok(BlockingPermit {
@@ -194,3 +197,5 @@ pub fn set_current_thread_affinity(affinity: CpuSet) -> Result<(), TaskError> {
     Ok(())
 }
 pub(crate) mod park;
+mod sleep;
+pub use sleep::{sleep, sleep_until, try_sleep_until};

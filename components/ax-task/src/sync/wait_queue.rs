@@ -1,51 +1,34 @@
 //! Task-context wait queues built on the generation-checked park handshake.
 
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::sync::Arc;
 use core::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence},
     time::Duration,
 };
 
+use super::{RawSpinLock, WaitOrder, wait::WaitSet};
 use crate::{
-    runtime::{
-        lock::{PreemptScope, PreemptTicketLock},
-        task_runtime,
-    },
+    runtime::task_runtime,
     thread::{
         TaskError, ThreadId, ThreadWakeHandle, WaitWakeClaim, WaitWakeClaimState, WaitWakeDelivery,
         WakeIntent,
         current::{
-            CurrentParkStart, acquire_blocking_permit, park::begin_current_park_with_permit,
+            CurrentParkStart, acquire_blocking_permit, current_thread_handle,
+            park::begin_current_park_with_permit,
         },
     },
     time::MonotonicDeadline,
 };
 
-/// Sleeps the calling scheduler thread for at least `duration`.
-#[track_caller]
-pub fn sleep(duration: Duration) {
-    sleep_until(task_runtime::monotonic_now().deadline_after(duration));
-}
-
-/// Sleeps until an absolute deadline measured against the monotonic clock.
-#[track_caller]
-pub fn sleep_until(deadline: MonotonicDeadline) {
-    let queue = WaitQueue::new();
-    while !task_runtime::monotonic_now().reached(deadline) {
-        queue
-            .wait_once(Some(deadline))
-            .expect("timed sleep must satisfy scheduler invariants");
-    }
-}
-
-/// A FIFO of scheduler threads that may sleep in ordinary task context.
+/// An ordered queue of scheduler threads that may sleep in ordinary task context.
 ///
 /// This object intentionally has no hard-IRQ notification API. IRQ producers
 /// should wake one fixed service thread through [`crate::sync::irq::IrqWaitCell`], then let
 /// that thread fan out notifications here.
 #[derive(Debug)]
 pub struct WaitQueue {
-    waiters: PreemptTicketLock<VecDeque<Waiter>>,
+    waiters: WaitSet,
+    publication: RawSpinLock<()>,
     notification_generation: AtomicU64,
     active_wait_attempts: AtomicUsize,
 }
@@ -132,8 +115,14 @@ impl WaitQueueWakeToken {
 impl WaitQueue {
     /// Creates an empty wait queue suitable for static initialization.
     pub const fn new() -> Self {
+        Self::with_order(WaitOrder::Fifo)
+    }
+
+    /// Creates a condition queue with the specified selection order.
+    pub const fn with_order(order: WaitOrder) -> Self {
         Self {
-            waiters: PreemptTicketLock::new(VecDeque::new()),
+            waiters: WaitSet::new(order),
+            publication: RawSpinLock::new(()),
             notification_generation: AtomicU64::new(0),
             active_wait_attempts: AtomicUsize::new(0),
         }
@@ -245,7 +234,7 @@ impl WaitQueue {
         }
     }
 
-    /// Selects and wakes the oldest waiter from ordinary task context.
+    /// Selects and wakes the next eligible waiter from ordinary task context.
     ///
     /// # Panics
     ///
@@ -269,80 +258,46 @@ impl WaitQueue {
         if !self.may_have_active_wait_attempts() {
             return false;
         }
-        let _preempt = PreemptScope::enter();
-        self.notify_one_preempt_disabled(intent)
+        self.notify(intent, false)
     }
 
-    fn notify_one_preempt_disabled(&self, intent: WakeIntent) -> bool {
-        let (notification_generation, mut selected) = {
-            let mut waiters = self.waiters.lock();
-            let previous_generation = self
-                .notification_generation
-                .try_update(Ordering::Release, Ordering::Relaxed, |generation| {
-                    generation.checked_add(1)
-                })
-                .unwrap_or_else(|_| panic!("wait-queue notification generation exhausted"));
-            let notification_generation = previous_generation + 1;
-            let selected = select_waiter(&mut waiters, notification_generation);
-            (notification_generation, selected)
-        };
-        loop {
-            let Some(claim_owner) = selected else {
-                return false;
-            };
-
-            let delivery = claim_owner
-                .wake
-                .deliver_wait_claim_from_task(&claim_owner.claim, intent);
-            let mut waiters = self.waiters.lock();
-            let index = waiters
-                .iter()
-                .position(|waiter| waiter.owns_claim(&claim_owner));
-            match delivery {
-                WaitWakeDelivery::Delivered => {
-                    assert_eq!(
-                        claim_owner.claim.state(),
-                        WaitWakeClaimState::Delivered,
-                        "scheduler delivery must publish the claim before returning"
-                    );
-                    if let Some(index) = index {
-                        let waiter = waiters
-                            .remove(index)
-                            .expect("located delivered waiter must remain present");
-                        assert_eq!(waiter.wake.deactivate(), WaiterRemoval::Delivered);
-                    }
-                    return true;
-                }
-                WaitWakeDelivery::Cancelled | WaitWakeDelivery::Exited => {
-                    if let Some(index) = index {
-                        let waiter = waiters
-                            .remove(index)
-                            .expect("located stale waiter must remain present");
-                        let _ = waiter.wake.deactivate();
-                    }
-                }
-                WaitWakeDelivery::Unavailable => {
-                    if let Some(index) = index {
-                        waiters[index].requeue_after_unavailable();
-                    }
-                }
-            }
-            selected = select_waiter(&mut waiters, notification_generation);
-        }
-    }
-
-    /// Wakes every waiter.
-    ///
-    /// Each direct scheduler wake runs outside the queue's preemption-disabling
-    /// publication lock. A generation-bearing selection token serializes wake
-    /// completion against timeout cleanup.
+    /// Notifies the registrations present at the start of this broadcast.
+    /// Re-entering a wait creates a later sequence and cannot prolong it.
     pub fn notify_all(&self) {
         assert_task_context_notification();
-        if !self.may_have_active_wait_attempts() {
-            return;
+        if self.may_have_active_wait_attempts() {
+            self.notify(WakeIntent::Normal, true);
         }
-        let _preempt = PreemptScope::enter();
-        while self.notify_one_preempt_disabled(WakeIntent::Normal) {}
+    }
+
+    fn notify(&self, intent: WakeIntent, broadcast: bool) -> bool {
+        let (boundary, mut selected) = {
+            let _guard = self.publication.lock_irqsave();
+            self.notification_generation.fetch_add(1, Ordering::Release);
+            let boundary = broadcast.then(|| self.waiters.frontier());
+            (boundary, self.waiters.pop(boundary))
+        };
+        while let Some(node) = selected {
+            if node.claim.select() {
+                match node.wake.deliver_wait_claim_from_task(&node.claim, intent) {
+                    WaitWakeDelivery::Delivered if !broadcast => return true,
+                    WaitWakeDelivery::Unavailable => {
+                        // Re-registration is serialized against task cleanup.
+                        // A new arrival sequence excludes this attempt from
+                        // the current broadcast.
+                        node.publish(&self.publication, |_| node.claim.requeue_cancelled());
+                        if !broadcast {
+                            return false;
+                        }
+                    }
+                    WaitWakeDelivery::Delivered
+                    | WaitWakeDelivery::Cancelled
+                    | WaitWakeDelivery::Exited => {}
+                }
+            }
+            selected = self.waiters.pop(boundary);
+        }
+        false
     }
 
     fn wait_once(&self, deadline: Option<MonotonicDeadline>) -> Result<WaitOutcome, TaskError> {
@@ -369,48 +324,43 @@ impl WaitQueue {
         // publication lock. This permit cannot escape the park attempt.
         let permit = acquire_blocking_permit()?;
         let _active_attempt = ActiveWaitAttempt::begin(&self.active_wait_attempts);
-        let observed_generation = if let Some(condition) = condition {
-            let generation = self.notification_generation.load(Ordering::Acquire);
-            if condition() {
-                return Ok(WaitOutcome::Condition);
-            }
-            Some(generation)
-        } else {
-            None
-        };
-        let park = {
-            let mut waiters = self.waiters.lock();
-            if observed_generation.is_some_and(|generation| {
-                self.notification_generation.load(Ordering::Acquire) != generation
-            }) {
-                return Ok(WaitOutcome::OtherWake);
-            }
-            let mut park = match begin_current_park_with_permit(&permit)? {
-                CurrentParkStart::Notified => return Ok(WaitOutcome::OtherWake),
-                CurrentParkStart::Prepared(park) => park,
-            };
-            let thread = park.thread_id();
-            waiters.push_back(Waiter::new(thread, park.generation(), park.wake_handle()));
-            if let Some(deadline) = deadline
-                && let Err(error) = park.arm_deadline(deadline)
-            {
-                remove_waiter(&mut waiters, thread);
-                park.cancel()?;
-                return Err(error);
-            }
-            park
-        };
-        let thread = park.thread_id();
-        #[cfg(feature = "fault-injection")]
-        crate::diagnostics::park_wake_race::receiver_registered(thread);
-
-        if let Err(error) = park.commit() {
-            remove_waiter(&mut self.waiters.lock(), thread);
-            return Err(error);
+        let observed = self.notification_generation.load(Ordering::Acquire);
+        if condition.is_some_and(|ready| ready()) {
+            return Ok(WaitOutcome::Condition);
         }
-        Ok(match remove_waiter(&mut self.waiters.lock(), thread) {
-            WaiterRemoval::OtherWake => WaitOutcome::OtherWake,
-            WaiterRemoval::Missing | WaiterRemoval::Delivered => WaitOutcome::Notified,
+        let mut node = self
+            .waiters
+            .prepare(current_thread_handle()?.into_wake_handle());
+        let CurrentParkStart::Prepared(mut park) = begin_current_park_with_permit(&permit)? else {
+            return Ok(WaitOutcome::OtherWake);
+        };
+        node.start(&park);
+        if !node.publish(&self.publication, |_| {
+            self.notification_generation.load(Ordering::Acquire) == observed
+        }) {
+            park.cancel()?;
+            return Ok(WaitOutcome::OtherWake);
+        }
+        #[cfg(feature = "fault-injection")]
+        crate::diagnostics::park_wake_race::receiver_registered(park.thread_id());
+        let result = if let Some(end) = deadline
+            && let Err(error) = park.arm_deadline(end)
+        {
+            park.cancel().and(Err(error))
+        } else {
+            park.commit().map(|_| ())
+        };
+        let delivered = {
+            let _guard = self.publication.lock_irqsave();
+            node.unlink();
+            node.claim.deactivate()
+        };
+        node.unbind();
+        result?;
+        Ok(if delivered {
+            WaitOutcome::Notified
+        } else {
+            WaitOutcome::OtherWake
         })
     }
 
@@ -501,8 +451,9 @@ where
 
     if retry {
         let removal = token.waiter.deactivate();
+        let cancelled = park.cancel();
         drop(registration);
-        park.cancel()?;
+        cancelled?;
         return Ok(if removal == WaiterRemoval::Delivered {
             WaitOutcome::Notified
         } else {
@@ -519,7 +470,7 @@ where
     drop(registration);
     Ok(match removal {
         WaiterRemoval::Delivered => WaitOutcome::Notified,
-        WaiterRemoval::Missing | WaiterRemoval::OtherWake => WaitOutcome::OtherWake,
+        WaiterRemoval::OtherWake => WaitOutcome::OtherWake,
     })
 }
 
@@ -560,40 +511,6 @@ fn assert_task_context_notification() {
 impl Default for WaitQueue {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[derive(Debug)]
-struct Waiter {
-    wake: Arc<WaiterWake>,
-    last_attempted_by: u64,
-}
-
-impl Waiter {
-    fn new(thread: ThreadId, park_generation: u64, wake: ThreadWakeHandle) -> Self {
-        Self {
-            wake: Arc::new(WaiterWake::new(thread, park_generation, wake)),
-            last_attempted_by: 0,
-        }
-    }
-
-    fn select(&mut self, notification_generation: u64) -> Option<Arc<WaiterWake>> {
-        if self.last_attempted_by == notification_generation {
-            return None;
-        }
-        self.last_attempted_by = notification_generation;
-        let WaiterSelection::Selected(selected_waiter) = self.wake.try_select() else {
-            return None;
-        };
-        Some(selected_waiter)
-    }
-
-    fn owns_claim(&self, claim_owner: &Arc<WaiterWake>) -> bool {
-        Arc::ptr_eq(&self.wake, claim_owner)
-    }
-
-    fn requeue_after_unavailable(&self) {
-        assert!(self.wake.requeue_after_unavailable());
     }
 }
 
@@ -646,15 +563,6 @@ enum WaiterSelection {
     Stale,
 }
 
-fn select_waiter(
-    waiters: &mut VecDeque<Waiter>,
-    notification_generation: u64,
-) -> Option<Arc<WaiterWake>> {
-    waiters
-        .iter_mut()
-        .find_map(|waiter| waiter.select(notification_generation))
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WaitOutcome {
     Condition,
@@ -664,22 +572,8 @@ enum WaitOutcome {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WaiterRemoval {
-    Missing,
     OtherWake,
     Delivered,
-}
-
-fn remove_waiter(waiters: &mut VecDeque<Waiter>, thread: ThreadId) -> WaiterRemoval {
-    let Some(index) = waiters
-        .iter()
-        .position(|waiter| waiter.wake.claim.thread() == thread)
-    else {
-        return WaiterRemoval::Missing;
-    };
-    let waiter = waiters
-        .remove(index)
-        .expect("located wait-queue entry must remain present under its lock");
-    waiter.wake.deactivate()
 }
 
 #[cfg(all(test, not(miri)))]

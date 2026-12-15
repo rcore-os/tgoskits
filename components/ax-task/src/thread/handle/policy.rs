@@ -25,6 +25,16 @@ impl ThreadCore {
             return;
         }
 
+        // Serialize initial registration and rekey before making the sequence
+        // odd. Selection is linearized by the index lock, never by a seqlock
+        // read in the notifier. CBS inactivity retains the last absolute key.
+        let binding = self
+            .wait_binding
+            .lock(crate::runtime::IrqGuardSource::ExplicitScope);
+        if let Some(urgency) = policy.wait_urgency(absolute_deadline_ns) {
+            binding.rekey(urgency);
+        }
+
         // Task/rq ownership serializes writers, including rq-only schedule-out.
         // The sequence publishes a coherent snapshot to lock-free readers;
         // it does not serialize competing writers.
@@ -115,11 +125,7 @@ impl ThreadCore {
     /// lock handoff order or PI donation.
     pub(crate) fn effective_pi_wait_urgency(&self) -> SchedulingUrgency {
         let urgency = self.effective_scheduling_urgency();
-        if urgency.class_rank() >= 3 {
-            SchedulingUrgency::new(3, 0)
-        } else {
-            urgency
-        }
+        urgency.for_wait()
     }
 
     pub(crate) fn set_wake_cpu_hint(&self, cpu: CpuId) {
