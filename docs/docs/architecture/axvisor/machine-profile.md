@@ -143,7 +143,7 @@ machine replacement snapshot 进入 config 前必须形成能实现的客户机�
 
 `GuestLayoutPlanner` 用所有目标 CPU 能力的交集检查 GPA 宽度。`GuestProfile` 决定发现与配置基线，不提供任何映射权限：两种 profile 都从空布局开始。RAM、真实 MMIO 和共享 BAR 由其 owner 签发 grant；启动描述、GPA 保留及模拟设备 trap 只声明规划约束。固定资源冲突时 prepare 失败，只有声明为 `Auto` 的 slot 可以改从池中选择位置。
 
-`disabled` 从候选中排除资源，`HostReplacement` 保留所需固件身份但使用模拟实现；局部 mediation 只从已授权的资源切分，不授予相邻页。PCI bridge 的默认排除与显式申请规则不变，选中 endpoint 不授予其他 endpoint。Stage-2 与 DTB、ACPI、PCI 资源视图消费同一份最终 graph 和布局。见 [Stage-2 资源授权与退休](../../../design/axvisor-stage2-ownership.md)。
+`disabled` 从候选中排除资源，`HostReplacement` 保留所需固件身份但使用模拟实现；局部 mediation 只从已授权的资源切分，不授予相邻页。PCI bridge 的默认排除与显式申请规则不变，选中 endpoint 不授予其他 endpoint。Stage-2 与 DTB、ACPI、PCI 资源视图消费同一份最终 graph 和布局。见 [Stage-2 资源授权与退休](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/axvisor-stage2-ownership.md)。
 
 ## 5. 平台固件
 
