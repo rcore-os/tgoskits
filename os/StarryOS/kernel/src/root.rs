@@ -36,6 +36,8 @@ mod device;
 mod ebpf;
 mod error;
 mod file;
+#[cfg(all(test, not(axtest)))]
+mod host_alloc;
 mod ipc;
 mod kmod;
 pub mod kprobe;

@@ -10,13 +10,14 @@ pub(crate) mod user_memory;
 mod version;
 
 pub(crate) use device::{DeviceOwner, device, init_device, prime_dma_segments};
-use drm_kapi::config::ERESTARTSYS;
 pub(crate) use ioctl::ioctl;
-use kdrm_core::drm_file_upstream::OpenFile;
 pub(crate) use mapping::{mmap, mmap_gem_object};
 pub(crate) use version::DriverVersion;
 
-use crate::{Errno, StarryError};
+use crate::{
+    Errno, StarryError,
+    compat::drm::{runtime::config::ERESTARTSYS, session::file::OpenFile},
+};
 
 const DRIVER_SYNCOBJ: u32 = 1 << 5;
 const DRIVER_SYNCOBJ_TIMELINE: u32 = 1 << 6;
@@ -47,3 +48,11 @@ pub(crate) fn errno_from_linux(result: i32) -> StarryError {
         StarryError::from(Errno::new(errno))
     }
 }
+pub(crate) mod buffer;
+pub(crate) mod display;
+pub(crate) mod session;
+pub(crate) mod sync;
+#[cfg(all(test, not(axtest)))]
+mod test_file_ops;
+#[cfg(all(test, not(axtest)))]
+mod test_support;

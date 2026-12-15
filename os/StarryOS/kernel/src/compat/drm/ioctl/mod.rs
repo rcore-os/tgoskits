@@ -10,13 +10,18 @@ mod table;
 
 use core::sync::atomic::Ordering;
 
-use drm_kapi::config::{EACCES, EFAULT, EINVAL, ENODEV, ENOTTY};
-use kdrm_core::{drm_file_types::ClientName, drm_lease_upstream::PendingLease};
 use linux_drm_uapi::uapi_drm_types::{DrmClient, DrmSetClientName, DrmUnique};
 
 use self::table::Handler;
 use super::{Client, errno_from_linux, user_memory};
-use crate::{StarryResult, task::UserTaskRef};
+use crate::{
+    StarryResult,
+    compat::drm::{
+        runtime::config::{EACCES, EFAULT, EINVAL, ENODEV, ENOTTY},
+        session::{file_types::ClientName, lease::PendingLease},
+    },
+    task::UserTaskRef,
+};
 
 /// Run an ioctl using the calling thread's actual process address space.
 ///

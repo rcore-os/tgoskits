@@ -13,16 +13,18 @@ use core::{
 use ax_fs_ng::vfs::{OpenOptions, OpenResult};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
-use drm_kapi::config::EFAULT;
-use kdrm_core::{
-    drm_file_upstream::{drm_poll, drm_read_kernel_to},
-    drm_lease_upstream::PendingLease,
-};
 use linux_raw_sys::general::{O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_WRONLY};
 
 use crate::{
     StarryError, StarryResult,
-    compat::drm::{self, errno_from_linux},
+    compat::drm::{
+        self, errno_from_linux,
+        runtime::config::EFAULT,
+        session::{
+            file::{drm_poll, drm_read_kernel_to},
+            lease::PendingLease,
+        },
+    },
     device::DeviceDriver,
     file::{
         File as KernelFile, FileDescriptor, FileDescriptorReservation, FileLike, IoDst, IoSrc,
@@ -342,7 +344,7 @@ mod tests {
 
     #[test]
     fn restart_sys_is_deferred_to_signal_return_policy() {
-        let error = errno_from_linux(-drm_kapi::config::ERESTARTSYS);
+        let error = errno_from_linux(-crate::compat::drm::runtime::config::ERESTARTSYS);
         assert!(matches!(error, StarryError::Interrupted));
         assert_eq!(error.linux_errno(), crate::Errno::EINTR);
     }

@@ -3,8 +3,6 @@
 mod file;
 use alloc::{sync::Arc, vec::Vec};
 
-use drm_kapi::config::{EFAULT, EINVAL, ENOMEM, EOPNOTSUPP};
-use kdrm_core::fence::EventSignal;
 use linux_drm_uapi::{
     uapi_drm_consts::{
         DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD,
@@ -29,6 +27,10 @@ use super::{
     record, user_memory,
 };
 use crate::{
+    compat::drm::{
+        runtime::config::{EFAULT, EINVAL, ENOMEM, EOPNOTSUPP},
+        sync::fence::EventSignal,
+    },
     file::{event::EventFd, get_file_like},
     task::UserTaskRef,
 };

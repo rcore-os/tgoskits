@@ -17,30 +17,33 @@ use ax_graphics::{
     render::{Completion, CompletionStatus, GpuError},
 };
 use ax_lazyinit::LazyInit;
-use drm_kapi::{
-    config::GFP_KERNEL,
-    dma_fence::{
-        dma_fence_context_alloc, dma_fence_get, dma_fence_init, dma_fence_put, dma_fence_set_error,
-        dma_fence_signal,
-    },
-    memory::{kfree, kmalloc},
-    task_runtime,
-    types::{DmaFence, DmaFenceOps, Spinlock},
-    workqueue::{WorkItem, queue_work},
-};
-use kdrm_core::{
-    drm_crtc_types::DrmCrtc,
-    drm_framebuffer_types::DrmFramebuffer,
-    drm_framebuffer_upstream::{drm_framebuffer_get, drm_framebuffer_put},
-    drm_gem_types::DrmGemObject,
-    drm_gem_upstream::{drm_gem_object_get, drm_gem_object_put},
-    drm_vblank_types::DrmPendingVblankEvent,
-    fence::FenceRef,
-};
 
 use super::presentation::send_event;
+use crate::compat::drm::{
+    buffer::{
+        framebuffer::{drm_framebuffer_get, drm_framebuffer_put},
+        framebuffer_types::DrmFramebuffer,
+        gem::{drm_gem_object_get, drm_gem_object_put},
+        gem_types::DrmGemObject,
+    },
+    display::{crtc_types::DrmCrtc, vblank_types::DrmPendingVblankEvent},
+    runtime::{
+        config::GFP_KERNEL,
+        memory::{kfree, kmalloc},
+        types::{DmaFence, DmaFenceOps, Spinlock},
+        worker,
+        workqueue::{WorkItem, queue_work},
+    },
+    sync::{
+        dma_fence::{
+            dma_fence_context_alloc, dma_fence_get, dma_fence_init, dma_fence_put,
+            dma_fence_set_error, dma_fence_signal,
+        },
+        fence::FenceRef,
+    },
+};
 
-const NEG_EIO: i32 = -drm_kapi::config::EIO;
+const NEG_EIO: i32 = -crate::compat::drm::runtime::config::EIO;
 
 #[repr(C)]
 struct RdifFence {
@@ -194,7 +197,10 @@ static FENCE_OPS: DmaFenceOps = DmaFenceOps {
 const PUMP_THREAD_NAME: &str = "gpu-completion-pump";
 
 pub(crate) fn init() -> Result<(), i32> {
-    init_with(Box::new(completion_pump), completion_worker)
+    init_with(
+        || worker::spawn(String::from(PUMP_THREAD_NAME), Box::new(completion_pump)),
+        completion_worker,
+    )
 }
 
 /// Bring up the completion infrastructure in the order the fence contract
@@ -211,7 +217,10 @@ pub(crate) fn init() -> Result<(), i32> {
 /// The entry and worker are parameters so the host test can drive this
 /// sequence with no-op bodies instead of linking the pump's device call
 /// graph into the test binary.
-fn init_with(entry: task_runtime::TaskEntry, worker: unsafe fn(*mut WorkItem)) -> Result<(), i32> {
+fn init_with(
+    start: impl FnOnce() -> Result<(), i32>,
+    worker: unsafe fn(*mut WorkItem),
+) -> Result<(), i32> {
     if COMPLETIONS.is_inited() {
         return Ok(());
     }
@@ -224,7 +233,7 @@ fn init_with(entry: task_runtime::TaskEntry, worker: unsafe fn(*mut WorkItem)) -
     // out-syncobj fences never signal and the waiter sleeps forever. A
     // dedicated pump keeps re-polling while fences are pending — the same
     // shape the previous StarryOS card0 backend used for its retire pump.
-    task_runtime::spawn(String::from(PUMP_THREAD_NAME), entry)?;
+    start()?;
     COMPLETIONS.init_once(CompletionQueue::new(worker));
     Ok(())
 }
@@ -488,7 +497,7 @@ pub(crate) fn reserve_native_completion(
     fence_required: bool,
 ) -> Result<NativeReservation, i32> {
     if COMPLETIONS.get().is_none() {
-        return Err(-drm_kapi::config::ENODEV);
+        return Err(-crate::compat::drm::runtime::config::ENODEV);
     }
     reserve_owners(object, framebuffer, fence_required)
 }
@@ -503,14 +512,14 @@ fn reserve_owners(
 ) -> Result<NativeReservation, i32> {
     let node = kmalloc(size_of::<PendingNative>(), GFP_KERNEL).cast::<PendingNative>();
     if node.is_null() {
-        return Err(-drm_kapi::config::ENOMEM);
+        return Err(-crate::compat::drm::runtime::config::ENOMEM);
     }
     let fence = if fence_required {
         let fence = allocate_fence(Completion::Complete);
         if fence.is_null() {
             // SAFETY: the node was allocated above and never published.
             unsafe { kfree(node.cast::<c_void>()) };
-            return Err(-drm_kapi::config::ENOMEM);
+            return Err(-crate::compat::drm::runtime::config::ENOMEM);
         }
         fence
     } else {
@@ -579,12 +588,12 @@ pub(crate) unsafe fn add_to_object_resv(
     usage: u32,
 ) -> i32 {
     if obj.is_null() || fence.is_null() {
-        return -drm_kapi::config::EINVAL;
+        return -crate::compat::drm::runtime::config::EINVAL;
     }
     // SAFETY: 'obj' is non-null, properly aligned, and points to an initialized DrmGemObject.
     let resv = unsafe { (*obj).resv };
     if resv.is_null() {
-        return -drm_kapi::config::EINVAL;
+        return -crate::compat::drm::runtime::config::EINVAL;
     }
     // SAFETY: The GEM object and the input fence remain live throughout publication.
     unsafe { (*resv).add(fence, usage) }.err().unwrap_or(0)
@@ -882,8 +891,8 @@ fn wait_for_completion(completion: Completion) -> Result<(), GpuError> {
                     log::debug!("retrying RDIF completion wait after {error}");
                     last_retry_error = Some(error);
                 }
-                if drm_kapi::task_runtime::sleep_ns(1_000_000).is_err() {
-                    drm_kapi::task_runtime::yield_now();
+                if crate::compat::drm::runtime::worker::sleep_ns(1_000_000).is_err() {
+                    crate::compat::drm::runtime::worker::yield_now();
                 }
             }
         }
@@ -932,13 +941,11 @@ unsafe extern "C" fn release_fence(fence: *mut DmaFence) {
 mod tests {
     use core::num::NonZeroU64;
 
-    use drm_kapi::dma_fence::dma_fence_is_signaled;
-
     use super::*;
+    use crate::compat::drm::sync::dma_fence::dma_fence_is_signaled;
 
     #[test]
     fn independent_completions_do_not_block_or_release_unconfirmed_owners() {
-        crate::compat::drm::backend::presentation::tests::init_host_services();
         let mut pending = PendingList::default();
         // SAFETY: Stack GEM shells retain their original references throughout
         // the test; the production queue takes and releases only extra pins.
@@ -946,7 +953,7 @@ mod tests {
             let mut objects: [DrmGemObject; 3] = core::array::from_fn(|_| DrmGemObject::default());
             let mut fences = [ptr::null_mut(); 3];
             for (index, object) in objects.iter_mut().enumerate() {
-                drm_kapi::memory::kref_init(ptr::addr_of_mut!(object.refcount));
+                crate::compat::drm::runtime::memory::kref_init(ptr::addr_of_mut!(object.refcount));
                 drm_gem_object_get(object);
                 let fence = allocate_fence(Completion::Pending(
                     NonZeroU64::new(index as u64 + 1).unwrap(),
@@ -979,7 +986,10 @@ mod tests {
             assert!(dma_fence_is_signaled(fences[1]));
             assert!(!dma_fence_is_signaled(fences[2]));
             for (object, expected) in objects.iter().zip([2, 1, 2]) {
-                assert_eq!(drm_kapi::memory::kref_read(&object.refcount), expected);
+                assert_eq!(
+                    crate::compat::drm::runtime::memory::kref_read(&object.refcount),
+                    expected
+                );
             }
             // A transient query failure did not authorize freeing backing.
             // DeviceLost is the RDIF guarantee that all DMA has stopped.
@@ -988,7 +998,10 @@ mod tests {
             for (index, fence) in fences.into_iter().enumerate() {
                 assert!(dma_fence_is_signaled(fence));
                 assert_eq!((*fence).error, if index == 1 { 0 } else { NEG_EIO });
-                assert_eq!(drm_kapi::memory::kref_read(&objects[index].refcount), 1);
+                assert_eq!(
+                    crate::compat::drm::runtime::memory::kref_read(&objects[index].refcount),
+                    1
+                );
                 dma_fence_put(fence);
             }
         }
@@ -1000,19 +1013,19 @@ mod tests {
         // record is only used for its reference count.
         unsafe {
             let mut object = DrmGemObject::default();
-            drm_kapi::memory::kref_init(ptr::addr_of_mut!(object.refcount));
-            let held = drm_kapi::memory::kref_read(&object.refcount);
+            crate::compat::drm::runtime::memory::kref_init(ptr::addr_of_mut!(object.refcount));
+            let held = crate::compat::drm::runtime::memory::kref_read(&object.refcount);
             let reservation = reserve_owners(ptr::addr_of_mut!(object), ptr::null_mut(), false)
                 .expect("reservation allocates");
             assert_eq!(
-                drm_kapi::memory::kref_read(&object.refcount),
+                crate::compat::drm::runtime::memory::kref_read(&object.refcount),
                 held + 1,
                 "the reservation pins the replaced object"
             );
             assert!(reservation.replaces(ptr::addr_of_mut!(object), ptr::null_mut()));
             reservation.cancel();
             assert_eq!(
-                drm_kapi::memory::kref_read(&object.refcount),
+                crate::compat::drm::runtime::memory::kref_read(&object.refcount),
                 held,
                 "cancelling an unaccepted request releases only its own pin"
             );
@@ -1021,7 +1034,6 @@ mod tests {
 
     #[test]
     fn missing_reservation_slot_is_rejected_before_admission() {
-        crate::compat::drm::backend::presentation::tests::init_host_services();
         // The read fence is reserved and attached under one lock before
         // admission. Without a reservation slot this must fail here, instead of
         // relying on a spare slot that another ring could consume and then
@@ -1030,13 +1042,13 @@ mod tests {
         // this test exercises; no fence is attached.
         unsafe {
             let mut object = DrmGemObject::default();
-            drm_kapi::memory::kref_init(ptr::addr_of_mut!(object.refcount));
+            crate::compat::drm::runtime::memory::kref_init(ptr::addr_of_mut!(object.refcount));
             let errno = reserve_owners(ptr::addr_of_mut!(object), ptr::null_mut(), true)
                 .err()
                 .expect("a fence without a reservation slot must be rejected");
-            assert_eq!(errno, -drm_kapi::config::EINVAL);
+            assert_eq!(errno, -crate::compat::drm::runtime::config::EINVAL);
             assert_eq!(
-                drm_kapi::memory::kref_read(&object.refcount),
+                crate::compat::drm::runtime::memory::kref_read(&object.refcount),
                 1,
                 "a rejected reservation leaves no reference behind"
             );
@@ -1049,30 +1061,16 @@ mod tests {
 
     #[test]
     fn fence_init_propagates_pump_spawn_failure_and_stays_retryable() {
-        crate::compat::drm::backend::presentation::tests::init_host_services();
-        // Without a task runtime provider the pump spawn fails, and the
-        // failure must propagate without publishing the completion queue:
-        // the spawn runs before the queue exists, so a retry after the host
-        // gains a provider still performs the full sequence.
-        assert!(init_with(Box::new(|| {}), noop_work).is_err());
+        assert_eq!(
+            init_with(
+                || Err(-crate::compat::drm::runtime::config::ENOMEM),
+                noop_work
+            ),
+            Err(-crate::compat::drm::runtime::config::ENOMEM)
+        );
         assert!(!COMPLETIONS.is_inited());
-
-        // A runtime stub that accepts the spawn without starting the thread:
-        // the retry succeeds, publishes the queue, and stays idempotent.
-        static SPAWN_ACCEPTING_RUNTIME: drm_kapi::task_runtime::TaskRuntimeOps =
-            drm_kapi::task_runtime::TaskRuntimeOps {
-                current_task_id: || None,
-                current_need_resched: || false,
-                can_block_current: || false,
-                yield_now: || {},
-                sleep_ns: |_| Ok(()),
-                spawn_with_policy: |_, _, _| Ok(()),
-                cpu_count: || 1,
-            };
-        drm_kapi::task_runtime::install_task_runtime_ops(&SPAWN_ACCEPTING_RUNTIME)
-            .expect("task runtime provider slot was still free");
-        assert!(init_with(Box::new(|| {}), noop_work).is_ok());
+        init_with(|| Ok(()), noop_work).unwrap();
         assert!(COMPLETIONS.is_inited());
-        assert!(init_with(Box::new(|| {}), noop_work).is_ok());
+        init_with(|| panic!("pump was started twice"), noop_work).unwrap();
     }
 }

@@ -1,21 +1,12 @@
-//! ArceOS implementations of the shared DRM kernel service boundaries.
-//!
-//! User memory, credentials and descriptors belong to the consuming process
-//! layer and are installed by Starry, not by device discovery. These providers
-//! only bind hardware-independent DRM mechanisms to the running task system.
-
-use drm_kapi::clock::{ClockOps, install_clock_ops};
-
-mod locks;
-mod task;
-pub(super) mod wait;
-
-static CLOCK_OPS: ClockOps = ClockOps {
-    now_ns: ax_hal::time::monotonic_time_nanos,
-    relax,
-};
-
-fn relax() {
+//! Workers and synchronization used by the display and render paths.
+#[cfg(any(not(test), axtest))]
+mod irq;
+#[cfg(any(not(test), axtest))]
+mod native_wait;
+#[cfg(any(not(test), axtest))]
+mod scheduler;
+#[cfg(any(not(test), axtest))]
+pub(crate) fn relax() {
     if ax_task::thread::current::validate_blocking_context().is_ok() {
         // Relaxation is advisory; a scheduler transition may make yielding
         // unavailable after the context check without invalidating the poll.
@@ -26,18 +17,27 @@ fn relax() {
     }
 }
 
-/// Bind the shared mechanisms before the first DRM device is registered.
-///
-/// Reinstalling these same static providers is harmless. A competing provider
-/// indicates an inconsistent runtime configuration and is rejected.
+/// Start the wake worker before any timer or fence can queue work.
 pub fn init() -> Result<(), i32> {
-    install_clock_ops(&CLOCK_OPS).map_err(|_| -drm_kapi::config::EINVAL)?;
-    drm_kapi::locks::install_lock_context_ops(&locks::OPS)
-        .map_err(|_| -drm_kapi::config::EINVAL)?;
-    drm_kapi::task_runtime::install_task_runtime_ops(&task::OPS)
-        .map_err(|_| -drm_kapi::config::EINVAL)?;
-    drm_kapi::wait::install_wait_ops(&wait::OPS).map_err(|_| -drm_kapi::config::EINVAL)?;
-    wait::init()?;
-    kdrm_core::vblank_timer::init()?;
-    drm_kapi::workqueue::init_workqueue_executor().map_err(|_| -drm_kapi::config::EAGAIN)
+    #[cfg(any(not(test), axtest))]
+    native_wait::init()?;
+    crate::compat::drm::display::vblank_timer::init()?;
+    crate::compat::drm::runtime::workqueue::init_workqueue_executor()
+        .map_err(|_| -crate::compat::drm::runtime::config::EAGAIN)
 }
+pub(crate) mod assert;
+pub(crate) mod clock;
+pub(crate) mod config;
+pub(crate) mod events;
+pub(crate) mod kernel_types;
+pub(crate) mod kmsg_dump_types;
+pub(crate) mod list;
+pub(crate) mod locks;
+pub(crate) mod memory;
+pub(crate) mod mutex;
+pub(crate) mod signal;
+pub(crate) mod types;
+pub(crate) mod usercopy;
+pub(crate) mod wait;
+pub(crate) mod worker;
+pub(crate) mod workqueue;

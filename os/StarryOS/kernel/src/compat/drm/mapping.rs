@@ -6,17 +6,19 @@ use alloc::sync::Arc;
 use core::ptr::NonNull;
 
 use ax_memory_addr::{MemoryAddr, PhysAddrRange};
-use drm_kapi::config::PAGE_SIZE;
-use kdrm_core::{
-    drm_file_types::DrmFile,
-    drm_gem_types::DrmGemObject,
-    gem_mapping::{self, GemPin},
-};
 
 use super::{backend::gem, device};
+use crate::compat::drm::{
+    buffer::{
+        gem_mapping::{self, GemPin},
+        gem_types::DrmGemObject,
+    },
+    runtime::config::PAGE_SIZE,
+    session::file_types::DrmFile,
+};
 
-const NEG_EINVAL: i32 = -drm_kapi::config::EINVAL;
-const NEG_ENODEV: i32 = -drm_kapi::config::ENODEV;
+const NEG_EINVAL: i32 = -crate::compat::drm::runtime::config::EINVAL;
+const NEG_ENODEV: i32 = -crate::compat::drm::runtime::config::ENODEV;
 
 /// A VMA pin for the exact GEM object and RDIF allocation backing a mapping.
 ///

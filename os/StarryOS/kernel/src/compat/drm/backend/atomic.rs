@@ -1,13 +1,13 @@
 //! Decide which scanout updates an already validated transaction requires.
 
-use kdrm_core::{
-    drm_atomic_types::DrmAtomicCommit,
-    drm_atomic_upstream::{
+use crate::compat::drm::display::{
+    atomic::{
         drm_atomic_crtc_needs_modeset, drm_atomic_get_new_crtc_state,
         drm_atomic_get_new_plane_state, drm_atomic_get_old_plane_state,
     },
-    drm_crtc_types::DrmCrtc,
-    drm_plane_types::DrmPlane,
+    atomic_types::DrmAtomicCommit,
+    crtc_types::DrmCrtc,
+    plane_types::DrmPlane,
 };
 
 /// # Safety

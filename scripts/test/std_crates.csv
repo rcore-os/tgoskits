@@ -70,8 +70,6 @@ x86-apic-driver
 ax-cpumask
 ax-posix-api
 ax-cgroup
-kdrm-core
-drm-kapi
 ax-timer-list
 arm_vgic
 axdevice_base

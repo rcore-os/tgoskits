@@ -1,11 +1,5 @@
 //! Device queries and per-open KMS negotiation.
 
-use drm_kapi::config::{EINVAL, EOPNOTSUPP};
-use kdrm_core::{
-    drm_crtc_upstream::supports_flip_target,
-    drm_file_types::ClientCapability,
-    drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_CURSOR_HOTSPOT, DRIVER_MODESET},
-};
 use linux_drm_uapi::{
     uapi_drm_consts::*,
     uapi_drm_types::{DrmGetCap, DrmSetClientCap},
@@ -14,6 +8,14 @@ use linux_drm_uapi::{
 use super::{
     super::{DRIVER_SYNCOBJ, DRIVER_SYNCOBJ_TIMELINE},
     Client, record,
+};
+use crate::compat::drm::{
+    display::{
+        crtc::supports_flip_target,
+        mode_object::{DRIVER_ATOMIC, DRIVER_CURSOR_HOTSPOT, DRIVER_MODESET},
+    },
+    runtime::config::{EINVAL, EOPNOTSUPP},
+    session::file_types::ClientCapability,
 };
 
 pub(super) fn handle(open: &Client, cmd: u32, payload: &mut [u8]) -> Result<(), i32> {

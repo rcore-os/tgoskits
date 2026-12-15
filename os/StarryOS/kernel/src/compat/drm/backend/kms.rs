@@ -23,32 +23,6 @@ use ax_graphics::{
     render::{BufferHandle, PixelFormat},
 };
 pub(crate) use cursor::CursorPlane;
-use drm_kapi::config::err_ptr;
-use kdrm_core::{
-    drm_atomic_helper_upstream::{
-        drm_atomic_helper_check, drm_atomic_helper_cleanup_planes, drm_atomic_helper_commit_error,
-        drm_atomic_helper_commit_hw_done, drm_atomic_helper_commit_modeset_disables,
-        drm_atomic_helper_commit_modeset_enables, drm_atomic_helper_commit_planes,
-        drm_atomic_helper_commit_tail, drm_atomic_helper_fake_vblank,
-        drm_atomic_helper_wait_for_flip_done,
-    },
-    drm_atomic_types::DrmAtomicCommit,
-    drm_atomic_upstream::{
-        drm_atomic_add_affected_planes, drm_atomic_get_new_crtc_state,
-        drm_atomic_get_new_plane_state,
-    },
-    drm_connector_types::{
-        CONNECTOR_STATUS_CONNECTED, CONNECTOR_STATUS_DISCONNECTED, DrmConnector,
-    },
-    drm_crtc_types::DrmCrtc,
-    drm_device_types::DrmDevice,
-    drm_framebuffer_types::DrmFramebuffer,
-    drm_gem_types::DrmGemObject,
-    drm_gem_upstream::{drm_gem_object_get, drm_gem_object_put},
-    drm_modes_types::{DrmDisplayMode, DrmModeStatus, MODE_OK, MODE_VIRTUAL_X, MODE_VIRTUAL_Y},
-    drm_modes_upstream::{drm_cvt_mode, drm_mode_probed_add},
-    drm_vblank_types::DrmPendingVblankEvent,
-};
 use linux_drm_uapi::uapi_drm_consts::*;
 
 use crate::compat::drm::{
@@ -58,15 +32,43 @@ use crate::compat::drm::{
         gem,
         output::OutputObjects,
     },
+    buffer::{
+        framebuffer_types::DrmFramebuffer,
+        gem::{drm_gem_object_get, drm_gem_object_put},
+        gem_types::DrmGemObject,
+    },
     device::{DriverPrivate, private_from_device},
+    display::{
+        atomic::{
+            drm_atomic_add_affected_planes, drm_atomic_get_new_crtc_state,
+            drm_atomic_get_new_plane_state,
+        },
+        atomic_helper::{
+            drm_atomic_helper_check, drm_atomic_helper_cleanup_planes,
+            drm_atomic_helper_commit_error, drm_atomic_helper_commit_hw_done,
+            drm_atomic_helper_commit_modeset_disables, drm_atomic_helper_commit_modeset_enables,
+            drm_atomic_helper_commit_planes, drm_atomic_helper_commit_tail,
+            drm_atomic_helper_fake_vblank, drm_atomic_helper_wait_for_flip_done,
+        },
+        atomic_types::DrmAtomicCommit,
+        connector_types::{
+            CONNECTOR_STATUS_CONNECTED, CONNECTOR_STATUS_DISCONNECTED, DrmConnector,
+        },
+        crtc_types::DrmCrtc,
+        modes::{drm_cvt_mode, drm_mode_probed_add},
+        modes_types::{DrmDisplayMode, DrmModeStatus, MODE_OK, MODE_VIRTUAL_X, MODE_VIRTUAL_Y},
+        vblank_types::DrmPendingVblankEvent,
+    },
+    runtime::config::err_ptr,
+    session::device_types::DrmDevice,
 };
 
-const NEG_EINVAL: i32 = -drm_kapi::config::EINVAL;
-const NEG_EBUSY: i32 = -drm_kapi::config::EBUSY;
-const NEG_ENODEV: i32 = -drm_kapi::config::ENODEV;
-const NEG_EIO: i32 = -drm_kapi::config::EIO;
-const NEG_ENOMEM: i32 = -drm_kapi::config::ENOMEM;
-const NEG_EOPNOTSUPP: i32 = -drm_kapi::config::EOPNOTSUPP;
+const NEG_EINVAL: i32 = -crate::compat::drm::runtime::config::EINVAL;
+const NEG_EBUSY: i32 = -crate::compat::drm::runtime::config::EBUSY;
+const NEG_ENODEV: i32 = -crate::compat::drm::runtime::config::ENODEV;
+const NEG_EIO: i32 = -crate::compat::drm::runtime::config::EIO;
+const NEG_ENOMEM: i32 = -crate::compat::drm::runtime::config::ENOMEM;
+const NEG_EOPNOTSUPP: i32 = -crate::compat::drm::runtime::config::EOPNOTSUPP;
 pub(crate) const MIN_MODE: u32 = 32;
 pub(crate) const MAX_MODE: u32 = 8192;
 /// Placeholder image identity used by the pure planner path; the driver
@@ -87,7 +89,7 @@ pub(crate) unsafe extern "C" fn connector_destroy(connector: *mut DrmConnector) 
         return;
     }
     // SAFETY: connector was checked non-null above; cleaning up connector resources via drm_connector_cleanup.
-    unsafe { kdrm_core::drm_connector_upstream::drm_connector_cleanup(connector) };
+    unsafe { crate::compat::drm::display::connector::drm_connector_cleanup(connector) };
 }
 
 /// Adapt kdrm-core's const framebuffer-create helper to the mutable callback
@@ -99,8 +101,8 @@ pub(crate) unsafe extern "C" fn connector_destroy(connector: *mut DrmConnector) 
 /// `format` may be null (returns `-EINVAL`). If non-null, it must point to an initialized `DrmFormatInfo`.
 pub(crate) unsafe extern "C" fn fb_create(
     dev: *mut DrmDevice,
-    file: *mut kdrm_core::drm_file_types::DrmFile,
-    format: *const kdrm_core::drm_fourcc_types::DrmFormatInfo,
+    file: *mut crate::compat::drm::session::file_types::DrmFile,
+    format: *const crate::compat::drm::buffer::fourcc_types::DrmFormatInfo,
     cmd: *mut linux_drm_uapi::uapi_drm_mode_types::DrmModeFbCmd2,
 ) -> *mut DrmFramebuffer {
     // SAFETY: The DRM core passes live pointers for the duration of the
@@ -323,7 +325,7 @@ pub(crate) unsafe extern "C" fn connector_get_modes(connector: *mut DrmConnector
 /// to the encoder embedded in the registered output.
 pub(crate) unsafe extern "C" fn best_encoder(
     connector: *mut DrmConnector,
-) -> *mut kdrm_core::drm_encoder_types::DrmEncoder {
+) -> *mut crate::compat::drm::display::encoder_types::DrmEncoder {
     if connector.is_null() {
         return ptr::null_mut();
     }
@@ -796,10 +798,13 @@ pub(crate) unsafe extern "C" fn crtc_atomic_check(
 
 /// # Safety
 /// Core retains the checked state and device under modeset serialization.
-pub(crate) unsafe fn atomic_commit(atomic: &kdrm_core::commit::Commit, nonblock: bool) -> i32 {
+pub(crate) unsafe fn atomic_commit(
+    atomic: &crate::compat::drm::display::commit::Commit,
+    nonblock: bool,
+) -> i32 {
     // SAFETY: Admission and completion both operate on this checked state.
     unsafe {
-        kdrm_core::drm_atomic_helper_upstream::drm_atomic_helper_commit(
+        crate::compat::drm::display::atomic_helper::drm_atomic_helper_commit(
             atomic,
             nonblock,
             stage_display_commit,
@@ -962,7 +967,7 @@ fn submit_display(
             Err(tx::SubmitError::Busy(back)) if retries > 0 => {
                 retries -= 1;
                 request = back;
-                drm_kapi::wait::msleep(1);
+                crate::compat::drm::runtime::wait::msleep(1);
             }
             Err(tx::SubmitError::Busy(_)) => return Err(NEG_EBUSY),
             Err(tx::SubmitError::Rejected { error, .. }) => return Err(session_errno(error)),
@@ -1070,7 +1075,7 @@ fn publish_planes(private: &DriverPrivate, staged: AcceptedDisplay) {
             // SAFETY: New plane state pins the incoming pair until cleanup.
             unsafe {
                 drm_gem_object_get(binding.object);
-                kdrm_core::drm_framebuffer_upstream::drm_framebuffer_get(binding.framebuffer);
+                crate::compat::drm::buffer::framebuffer::drm_framebuffer_get(binding.framebuffer);
             }
             let old = core::mem::replace(&mut private.scanout.lock()[index], binding);
             debug_assert!(plane.reservation.replaces(old.object, old.framebuffer));
@@ -1078,7 +1083,7 @@ fn publish_planes(private: &DriverPrivate, staged: AcceptedDisplay) {
             // the old view is retired. Release only our bookkeeping pair.
             unsafe {
                 drm_gem_object_put(old.object);
-                kdrm_core::drm_framebuffer_upstream::drm_framebuffer_put(old.framebuffer);
+                crate::compat::drm::buffer::framebuffer::drm_framebuffer_put(old.framebuffer);
             }
             old.image
         } else {

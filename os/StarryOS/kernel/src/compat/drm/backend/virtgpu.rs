@@ -14,21 +14,23 @@ use ax_graphics::render::{
     BlobDescriptor, BufferHandle, Completion, ContextHandle, GpuCapabilities, GpuError, Resource3d,
     Transfer3d, TransferBox, VirtGpuRender,
 };
-use drm_kapi::{
-    config::{EBUSY, EFAULT, EINVAL, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE},
-    kernel_services::reserve_fd,
-};
-use kdrm_core::{
-    drm_device_types::DrmDevice, drm_file_types::DrmFile, drm_gem_types::DrmGemObject,
-    fence::FenceRef, gem_mapping::GemPin,
-};
 use linux_drm_uapi::virtgpu::*;
 
 use super::{
     super::{Client, ioctl::record, syncobj::DrmSyncobj, user_memory},
     fence, gem,
 };
-use crate::task::UserTaskRef;
+use crate::{
+    compat::drm::{
+        buffer::{gem_mapping::GemPin, gem_types::DrmGemObject},
+        runtime::config::{
+            EBUSY, EFAULT, EINVAL, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE,
+        },
+        session::{descriptor::reserve_fd, device_types::DrmDevice, file_types::DrmFile},
+        sync::fence::FenceRef,
+    },
+    task::UserTaskRef,
+};
 
 const MAX_COMMAND: usize = 16 * 1024 * 1024;
 const MAX_HANDLES: usize = 4096;
@@ -352,7 +354,7 @@ fn create_context(
         let mut state = private.state.lock();
         if let Some(context) = state.context {
             return if explicit {
-                Err(-drm_kapi::config::EEXIST)
+                Err(-crate::compat::drm::runtime::config::EEXIST)
             } else {
                 Ok(context)
             };
@@ -443,8 +445,8 @@ fn destroy_context_before_drop(context: ContextHandle) {
         match result {
             Ok(Ok(())) => return,
             Ok(Err(GpuError::Busy)) => {
-                if drm_kapi::task_runtime::sleep_ns(1_000_000).is_err() {
-                    drm_kapi::task_runtime::yield_now();
+                if crate::compat::drm::runtime::worker::sleep_ns(1_000_000).is_err() {
+                    crate::compat::drm::runtime::worker::yield_now();
                 }
             }
             // RDIF guarantees DeviceLost means the device has stopped all DMA.
@@ -458,8 +460,8 @@ fn destroy_context_before_drop(context: ContextHandle) {
                     log::error!("VirtGPU context cleanup stalled: {error}");
                     logged = Some(error);
                 }
-                if drm_kapi::task_runtime::sleep_ns(1_000_000).is_err() {
-                    drm_kapi::task_runtime::yield_now();
+                if crate::compat::drm::runtime::worker::sleep_ns(1_000_000).is_err() {
+                    crate::compat::drm::runtime::worker::yield_now();
                 }
             }
             Err(error) => {
@@ -467,8 +469,8 @@ fn destroy_context_before_drop(context: ContextHandle) {
                     log::error!("VirtGPU context cleanup unavailable: errno {error}");
                     logged = Some(GpuError::NotAvailable);
                 }
-                if drm_kapi::task_runtime::sleep_ns(1_000_000).is_err() {
-                    drm_kapi::task_runtime::yield_now();
+                if crate::compat::drm::runtime::worker::sleep_ns(1_000_000).is_err() {
+                    crate::compat::drm::runtime::worker::yield_now();
                 }
             }
         }
@@ -771,7 +773,7 @@ fn transfer(open: &Client, request: &DrmVirtgpu3dTransferToHost, to_host: bool) 
     let usage = if to_host {
         DMA_RESV_USAGE_READ
     } else {
-        kdrm_core::drm_gem_atomic_helper_upstream::DMA_RESV_USAGE_WRITE as u32
+        crate::compat::drm::buffer::gem_atomic_helper::DMA_RESV_USAGE_WRITE as u32
     };
 
     if completion == Completion::Complete {
@@ -1020,7 +1022,7 @@ fn execbuffer(
             fence::add_to_object_resv(
                 object.as_ptr(),
                 fence.as_ptr(),
-                kdrm_core::drm_gem_atomic_helper_upstream::DMA_RESV_USAGE_WRITE as u32,
+                crate::compat::drm::buffer::gem_atomic_helper::DMA_RESV_USAGE_WRITE as u32,
             )
         };
         if status != 0 && reservation.is_ok() {
@@ -1124,7 +1126,7 @@ mod tests {
         // per-file private state is initialized before the hooks use it.
         unsafe {
             let mut object = DrmGemObject::default();
-            drm_kapi::memory::kref_init(ptr::addr_of_mut!(object.refcount));
+            crate::compat::drm::runtime::memory::kref_init(ptr::addr_of_mut!(object.refcount));
             let mut first = DrmFile::default();
             let mut second = DrmFile::default();
             assert_eq!(open(ptr::null_mut(), &mut first), 0);
@@ -1134,22 +1136,22 @@ mod tests {
                 assert_eq!(gem_open(&mut object, &mut first), 0);
                 assert_eq!(gem_open(&mut object, &mut second), 0);
                 assert_eq!(
-                    drm_kapi::memory::refcount_read(&object.refcount.refcount),
+                    crate::compat::drm::runtime::memory::refcount_read(&object.refcount.refcount),
                     3
                 );
                 assert!(!close_handle(file_private(&first).unwrap(), &mut object));
                 assert_eq!(
-                    drm_kapi::memory::refcount_read(&object.refcount.refcount),
+                    crate::compat::drm::runtime::memory::refcount_read(&object.refcount.refcount),
                     3
                 );
                 assert!(!close_handle(file_private(&second).unwrap(), &mut object));
                 assert_eq!(
-                    drm_kapi::memory::refcount_read(&object.refcount.refcount),
+                    crate::compat::drm::runtime::memory::refcount_read(&object.refcount.refcount),
                     2
                 );
                 assert!(!close_handle(file_private(&first).unwrap(), &mut object));
                 assert_eq!(
-                    drm_kapi::memory::refcount_read(&object.refcount.refcount),
+                    crate::compat::drm::runtime::memory::refcount_read(&object.refcount.refcount),
                     1
                 );
             }

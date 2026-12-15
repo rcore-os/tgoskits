@@ -35,9 +35,7 @@ members = [
     "components/axpoll-set",
     "components/axsched",
     "components/cpumask",
-    "components/kdrm-core",
     "components/linux-drm-uapi",
-    "components/drm-kapi",
     "components/efi-boot",
     "components/crate_interface",
     "components/trait-ffi/trait-ffi",
@@ -174,9 +172,7 @@ ax-ctor-bare = { version = "0.4", path = "components/ctor_bare/ctor_bare" }
 ax-ctor-bare-macros = { version = "0.4", path = "components/ctor_bare/ctor_bare_macros" }
 ax-display = { version = "0.7", path = "os/arceos/modules/axdisplay" }
 ax-graphics = { version = "0.1", path = "os/arceos/modules/axgraphics" }
-kdrm-core = { version = "0.1", path = "components/kdrm-core" }
 linux-drm-uapi = { version = "0.1", path = "components/linux-drm-uapi" }
-drm-kapi = { version = "0.1", path = "components/drm-kapi" }
 ax-driver = { version = "0.18", path = "drivers/ax-driver" }
 virtio-drivers = { version = "0.13.0", default-features = false }
 ax-virtio-queue = { version = "0.1", path = "drivers/virtio-queue" }

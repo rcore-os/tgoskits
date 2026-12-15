@@ -12,7 +12,7 @@ mod ivshmem_session;
 // The coherent dma-heap is shared by GPUs and other DMA devices.
 mod dmaheap;
 mod drm;
-mod drm_kapi;
+pub(crate) mod drm_file;
 mod drm_poll;
 pub mod event;
 mod fb;
@@ -174,8 +174,7 @@ fn registered_block_nodes() -> VfsResult<Vec<BlockNode>> {
     Ok(nodes)
 }
 
-pub(crate) fn init_drm_kapi() {
-    drm_kapi::init();
+pub(crate) fn init_drm() {
     if let Err(error) = crate::compat::drm::init_device() {
         warn!("failed to initialize RDIF DRM device: {error}");
     }

@@ -1,6 +1,4 @@
 //! GEM and PRIME requests operate on the calling file's handle table.
-use drm_kapi::config::EINVAL;
-use kdrm_core::drm_file_upstream::OpenFile;
 use linux_drm_uapi::{
     uapi_drm_consts::{
         DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_GEM_FLINK, DRM_IOCTL_GEM_OPEN, DRM_IOCTL_MODE_CREATE_DUMB,
@@ -12,6 +10,7 @@ use linux_drm_uapi::{
 };
 
 use super::{super::backend::gem, record};
+use crate::compat::drm::{runtime::config::EINVAL, session::file::OpenFile};
 
 pub(super) fn handle(open: &OpenFile, cmd: u32, payload: &mut [u8]) -> Result<(), i32> {
     match cmd {

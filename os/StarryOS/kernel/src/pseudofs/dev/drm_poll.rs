@@ -9,7 +9,8 @@ use core::{
 
 use axpoll::{IoEvents, PollSource};
 use axpoll_set::PollSet;
-use drm_kapi::{
+
+use crate::compat::drm::runtime::{
     events::{EventSink, EventSource, Notification},
     workqueue::{WorkItem, queue_work},
 };

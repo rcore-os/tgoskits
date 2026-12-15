@@ -12,33 +12,32 @@ use ax_graphics::{
         PixelFormat, Resource3d,
     },
 };
-use drm_kapi::config::{PAGE_SIZE, err_ptr};
-use kdrm_core::{
-    drm_device_types::DrmDevice,
-    drm_file_types::DrmFile,
-    drm_file_upstream::OpenFile,
-    drm_fourcc_types::DrmFormatInfo,
-    drm_framebuffer_types::{DrmFramebuffer, DrmFramebufferFuncs},
-    drm_framebuffer_upstream::{drm_framebuffer_init, drm_framebuffer_put},
-    drm_gem_framebuffer_helper_upstream::{
-        drm_gem_fb_create_handle, drm_helper_mode_fill_fb_struct,
-    },
-    drm_gem_types::{DrmGemObject, DrmGemObjectFuncs},
-    drm_gem_upstream::{drm_gem_object_init, drm_gem_object_lookup, drm_gem_object_release},
-    drm_plane_upstream::drm_any_plane_has_format,
-    drm_prime_upstream::{
-        DmaBuf, DmaBufAttachment, MappedSegments, drm_gem_prime_export, drm_prime_gem_destroy,
-    },
-    gem_mapping::GemPin,
-};
 use linux_drm_uapi::uapi_drm_mode_types::{DrmModeCreateDumb, DrmModeFbCmd2};
 
-const NEG_EINVAL: i32 = -drm_kapi::config::EINVAL;
-const NEG_ENOENT: i32 = -drm_kapi::config::ENOENT;
-const NEG_ENODEV: i32 = -drm_kapi::config::ENODEV;
-const NEG_ENOMEM: i32 = -drm_kapi::config::ENOMEM;
-const NEG_EIO: i32 = -drm_kapi::config::EIO;
-const NEG_EOPNOTSUPP: i32 = -drm_kapi::config::EOPNOTSUPP;
+use crate::compat::drm::{
+    buffer::{
+        fourcc_types::DrmFormatInfo,
+        framebuffer::{drm_framebuffer_init, drm_framebuffer_put},
+        framebuffer_types::{DrmFramebuffer, DrmFramebufferFuncs},
+        gem::{drm_gem_object_init, drm_gem_object_lookup, drm_gem_object_release},
+        gem_framebuffer_helper::{drm_gem_fb_create_handle, drm_helper_mode_fill_fb_struct},
+        gem_mapping::GemPin,
+        gem_types::{DrmGemObject, DrmGemObjectFuncs},
+        prime::{
+            DmaBuf, DmaBufAttachment, MappedSegments, drm_gem_prime_export, drm_prime_gem_destroy,
+        },
+    },
+    display::plane::drm_any_plane_has_format,
+    runtime::config::{PAGE_SIZE, err_ptr},
+    session::{device_types::DrmDevice, file::OpenFile, file_types::DrmFile},
+};
+
+const NEG_EINVAL: i32 = -crate::compat::drm::runtime::config::EINVAL;
+const NEG_ENOENT: i32 = -crate::compat::drm::runtime::config::ENOENT;
+const NEG_ENODEV: i32 = -crate::compat::drm::runtime::config::ENODEV;
+const NEG_ENOMEM: i32 = -crate::compat::drm::runtime::config::ENOMEM;
+const NEG_EIO: i32 = -crate::compat::drm::runtime::config::EIO;
+const NEG_EOPNOTSUPP: i32 = -crate::compat::drm::runtime::config::EOPNOTSUPP;
 const MAX_DIMENSION: u32 = 8192;
 const MAX_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
@@ -268,7 +267,7 @@ pub(in crate::compat::drm) fn map_offset(
         return Err(unmappable);
     }
     // SAFETY: The original lookup pin remains held through offset allocation.
-    unsafe { kdrm_core::gem_mapping::mmap_offset(obj) }
+    unsafe { crate::compat::drm::buffer::gem_mapping::mmap_offset(obj) }
 }
 
 /// Create a framebuffer whose allocation is embedded with its RDIF scanout
@@ -400,19 +399,19 @@ unsafe fn ax_gem_fb_init(
         let Some(object) =
             ptr::NonNull::new(unsafe { drm_gem_object_lookup(file, request.handles[plane]) })
         else {
-            return -drm_kapi::config::ENOENT;
+            return -crate::compat::drm::runtime::config::ENOENT;
         };
         // SAFETY: No other owner will release this lookup reference.
         let pin = unsafe { GemPin::from_owned(object) };
         let Ok(min_pitch) = usize::try_from(info.min_pitch(plane, width)) else {
-            return -drm_kapi::config::EOVERFLOW;
+            return -crate::compat::drm::runtime::config::EOVERFLOW;
         };
         let Some(required) = (height.saturating_sub(1) as usize)
             .checked_mul(request.pitches[plane] as usize)
             .and_then(|bytes| bytes.checked_add(min_pitch))
             .and_then(|bytes| bytes.checked_add(request.offsets[plane] as usize))
         else {
-            return -drm_kapi::config::EOVERFLOW;
+            return -crate::compat::drm::runtime::config::EOVERFLOW;
         };
         if !framebuffer_storage_valid(pin.as_ptr(), required, width, height) {
             return NEG_EINVAL;
@@ -487,7 +486,7 @@ unsafe extern "C" fn ax_framebuffer_destroy(framebuffer: *mut DrmFramebuffer) {
         release_resource(resource);
     }
     // SAFETY: Cleanup releases handle references before the box drops its plane pins.
-    unsafe { kdrm_core::drm_framebuffer_upstream::drm_framebuffer_cleanup(&mut owned.base) };
+    unsafe { crate::compat::drm::buffer::framebuffer::drm_framebuffer_cleanup(&mut owned.base) };
 }
 
 /// # Safety
@@ -504,7 +503,7 @@ unsafe extern "C" fn ax_framebuffer_dirtyfb(
     // SAFETY: DIRTYFB supplies a live framebuffer/file and copied clip array;
     // the shared atomic helper owns conversion and damage-state lifetime.
     unsafe {
-        kdrm_core::drm_damage_helper_upstream::drm_atomic_helper_dirtyfb(
+        crate::compat::drm::display::damage_helper::drm_atomic_helper_dirtyfb(
             framebuffer,
             file_priv,
             flags,
@@ -607,7 +606,7 @@ pub(crate) unsafe fn prime_import_segments(
         Err(error) => return err_ptr::<DrmGemObject>(error),
     };
     let Some(size) = backing.len().checked_add(PAGE_SIZE - 1) else {
-        return err_ptr(-drm_kapi::config::EOVERFLOW);
+        return err_ptr(-crate::compat::drm::runtime::config::EOVERFLOW);
     };
     let mut state = ObjectState::new(backing.len());
     state.backing = Some(backing);
@@ -633,7 +632,7 @@ fn imported_backing(
     // RDIF resources may outlive the GEM attachment, so keep the source
     // DMA-BUF allocation alive for as long as the immutable Direct backing.
     // SAFETY: `dmabuf` is non-null and valid; increments reference count.
-    unsafe { kdrm_core::drm_dma_buf_upstream::get_dma_buf(dmabuf) };
+    unsafe { crate::compat::drm::buffer::dma_buf::get_dma_buf(dmabuf) };
     Ok(ImportedBacking {
         size,
         segments,
@@ -650,7 +649,7 @@ struct ImportedBacking {
 impl Drop for ImportedBacking {
     fn drop(&mut self) {
         // SAFETY: `self.dmabuf` is a valid `DmaBuf` pointer whose reference was acquired via `get_dma_buf`.
-        unsafe { kdrm_core::drm_dma_buf_upstream::dma_buf_put(self.dmabuf) };
+        unsafe { crate::compat::drm::buffer::dma_buf::dma_buf_put(self.dmabuf) };
     }
 }
 
@@ -799,7 +798,7 @@ pub(crate) fn gpu_error_to_errno(error: GpuError) -> i32 {
         GpuError::NotAvailable | GpuError::DeviceLost => NEG_ENODEV,
         GpuError::InvalidArgument | GpuError::InvalidHandle => NEG_EINVAL,
         GpuError::OutOfMemory => NEG_ENOMEM,
-        GpuError::Busy | GpuError::NotReady => -drm_kapi::config::EBUSY,
+        GpuError::Busy | GpuError::NotReady => -crate::compat::drm::runtime::config::EBUSY,
         _ => NEG_EIO,
     }
 }

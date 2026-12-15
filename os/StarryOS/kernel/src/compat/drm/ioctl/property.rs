@@ -1,7 +1,5 @@
 //! Property metadata, blob records and user copies for the calling process.
 
-use drm_kapi::config::{EFAULT, EINVAL, EOPNOTSUPP};
-use kdrm_core::drm_mode_object_upstream::DRIVER_MODESET;
 use linux_drm_uapi::{
     uapi_drm_consts::{
         DRM_IOCTL_MODE_CREATEPROPBLOB, DRM_IOCTL_MODE_DESTROYPROPBLOB, DRM_IOCTL_MODE_GETGAMMA,
@@ -14,7 +12,13 @@ use linux_drm_uapi::{
 };
 
 use super::{Client, record, user_memory};
-use crate::task::UserTaskRef;
+use crate::{
+    compat::drm::{
+        display::mode_object::DRIVER_MODESET,
+        runtime::config::{EFAULT, EINVAL, EOPNOTSUPP},
+    },
+    task::UserTaskRef,
+};
 
 pub(super) fn handle(
     current: &UserTaskRef,

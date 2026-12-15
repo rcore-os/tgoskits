@@ -3,9 +3,9 @@
 
 use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr};
 use ax_runtime::hal::{paging::MappingFlags, trap::PageFaultFlags};
-use drm_kapi::config::EFAULT;
 
 use crate::{
+    compat::drm::runtime::config::EFAULT,
     mm::{MmPin, MmState},
     task::UserTaskRef,
 };

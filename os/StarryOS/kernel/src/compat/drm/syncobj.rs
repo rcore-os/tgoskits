@@ -4,23 +4,20 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::ffi::c_int;
 
-use drm_kapi::{
-    config::{EINVAL, ENOENT, ENOMEM, ERESTARTSYS, ETIME},
-    kernel_services::reserve_fd,
-};
-use kdrm_core::{
-    Handles,
-    fence::{
-        EventSignal, FenceCallbackRegistration, FenceEvent, FenceEvents, FenceRef, PendingChain,
-        SubmittedPoint, chain_query_point, resolve_point, signaled_stub,
-    },
-};
 use linux_drm_uapi::uapi_drm_consts::{
     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
 };
 
 use super::runtime::wait;
+use crate::compat::drm::{
+    runtime::config::{EINVAL, ENOENT, ENOMEM, ERESTARTSYS, ETIME},
+    session::{descriptor::reserve_fd, handles::Handles},
+    sync::fence::{
+        EventSignal, FenceCallbackRegistration, FenceEvent, FenceEvents, FenceRef, PendingChain,
+        SubmittedPoint, chain_query_point, resolve_point, signaled_stub,
+    },
+};
 const WAIT_FOR_SUBMIT_NS: u64 = 5_000_000_000;
 struct SyncobjState {
     fence: Option<FenceRef>,
@@ -218,13 +215,16 @@ impl DrmSyncobj {
         let entry = WaitPoint::new(self, point, wait_for_submit)?;
         if entry.get().is_none() {
             wait::wait_timeout_until(Some(WAIT_FOR_SUBMIT_NS), &|| {
-                entry.get().is_some() || drm_kapi::signal::signal_pending_current()
+                entry.get().is_some()
+                    || crate::compat::drm::runtime::signal::signal_pending_current()
             });
         }
         match entry.get() {
             Some(SubmittedPoint::Fence(fence)) => Ok(fence.clone()),
             Some(SubmittedPoint::AlreadySignaled) => signaled_stub(),
-            None if drm_kapi::signal::signal_pending_current() => Err(-ERESTARTSYS),
+            None if crate::compat::drm::runtime::signal::signal_pending_current() => {
+                Err(-ERESTARTSYS)
+            }
             None => Err(-ETIME),
         }
     }
@@ -304,13 +304,14 @@ pub(super) fn wait_syncobjs(
         if remaining <= 0 {
             return Err(-ETIME);
         }
-        if drm_kapi::signal::signal_pending_current() {
+        if crate::compat::drm::runtime::signal::signal_pending_current() {
             return Err(-ERESTARTSYS);
         }
         // The native wait queue checks the predicate again while preparing to
         // park. Both submission and completion publish before notifying it.
         wait::wait_timeout_until(Some(remaining as u64), &|| {
-            drm_kapi::signal::signal_pending_current() || entries.iter().any(WaitEntry::changed)
+            crate::compat::drm::runtime::signal::signal_pending_current()
+                || entries.iter().any(WaitEntry::changed)
         });
     }
 }

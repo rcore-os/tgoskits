@@ -6,7 +6,8 @@ use alloc::{boxed::Box, collections::BTreeMap};
 use ax_graphics::render::{BufferHandle, HostMemoryRegion};
 use ax_memory_addr::{PhysAddr, PhysAddrRange};
 use ax_task::sync::Mutex;
-use drm_kapi::config::{EINVAL, ENOSPC, EOPNOTSUPP, PAGE_SIZE};
+
+use crate::compat::drm::runtime::config::{EINVAL, ENOSPC, EOPNOTSUPP, PAGE_SIZE};
 
 // Preserve the existing Venus path's 16 KiB minimum: host memory listeners
 // can require host-page alignment larger than the guest's 4 KiB pages.

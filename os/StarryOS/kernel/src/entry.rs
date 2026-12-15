@@ -43,7 +43,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
 
     // DRM uses the same Starry task, fd, user-memory and eventfd services
     // regardless of which GPU backend owns the device.
-    crate::pseudofs::dev::init_drm_kapi();
+    crate::pseudofs::dev::init_drm();
 
     pseudofs::mount_all().expect("Failed to mount pseudofs");
     crate::file::epoll::start_epoll_notify_worker();

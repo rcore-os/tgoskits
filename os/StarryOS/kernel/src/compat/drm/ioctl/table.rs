@@ -4,33 +4,34 @@
 
 use core::ffi::c_void;
 
-use kdrm_core::{
-    drm_atomic_uapi_upstream::drm_mode_atomic_ioctl,
-    drm_connector_upstream::{drm_connector_property_set_ioctl, drm_mode_getconnector},
-    drm_crtc_upstream::{drm_mode_getcrtc, drm_mode_setcrtc},
-    drm_device_types::DrmDevice,
-    drm_encoder_upstream::drm_mode_getencoder,
-    drm_file_types::DrmFile,
-    drm_framebuffer_upstream::{
-        drm_mode_addfb_ioctl, drm_mode_addfb2_ioctl, drm_mode_closefb_ioctl,
-        drm_mode_dirtyfb_ioctl, drm_mode_getfb, drm_mode_getfb2_ioctl, drm_mode_rmfb_ioctl,
-    },
-    drm_mode_config_upstream::drm_mode_getresources,
-    drm_mode_object_upstream::{
-        drm_mode_obj_get_properties_ioctl, drm_mode_obj_set_property_ioctl,
-    },
-    drm_plane_upstream::{
-        drm_mode_cursor_ioctl, drm_mode_cursor2_ioctl, drm_mode_getplane, drm_mode_getplane_res,
-        drm_mode_page_flip_ioctl, drm_mode_setplane,
-    },
-    drm_vblank_upstream::{
-        drm_crtc_get_sequence_ioctl, drm_crtc_queue_sequence_ioctl, drm_wait_vblank_ioctl,
-    },
-};
 use linux_drm_uapi::{uapi_drm_consts::*, virtgpu::*};
 
 use super::Client;
-use crate::task::UserTaskRef;
+use crate::{
+    compat::drm::{
+        buffer::framebuffer::{
+            drm_mode_addfb_ioctl, drm_mode_addfb2_ioctl, drm_mode_closefb_ioctl,
+            drm_mode_dirtyfb_ioctl, drm_mode_getfb, drm_mode_getfb2_ioctl, drm_mode_rmfb_ioctl,
+        },
+        display::{
+            atomic_uapi::drm_mode_atomic_ioctl,
+            connector::{drm_connector_property_set_ioctl, drm_mode_getconnector},
+            crtc::{drm_mode_getcrtc, drm_mode_setcrtc},
+            encoder::drm_mode_getencoder,
+            mode_config::drm_mode_getresources,
+            mode_object::{drm_mode_obj_get_properties_ioctl, drm_mode_obj_set_property_ioctl},
+            plane::{
+                drm_mode_cursor_ioctl, drm_mode_cursor2_ioctl, drm_mode_getplane,
+                drm_mode_getplane_res, drm_mode_page_flip_ioctl, drm_mode_setplane,
+            },
+            vblank::{
+                drm_crtc_get_sequence_ioctl, drm_crtc_queue_sequence_ioctl, drm_wait_vblank_ioctl,
+            },
+        },
+        session::{device_types::DrmDevice, file_types::DrmFile},
+    },
+    task::UserTaskRef,
+};
 
 const DRM_AUTH: u32 = 1;
 const DRM_MASTER: u32 = 2;
@@ -93,7 +94,7 @@ impl Request {
                 return false;
             }
             self.flags & DRM_MASTER == 0
-                || kdrm_core::drm_auth_upstream::drm_is_current_master(file)
+                || crate::compat::drm::session::auth::drm_is_current_master(file)
         }
     }
 }

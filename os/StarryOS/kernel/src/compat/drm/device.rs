@@ -14,27 +14,31 @@ use ax_graphics::{
     rdif_display::{OutputId, transaction},
 };
 use ax_lazyinit::LazyInit;
-use kdrm_core::{
-    drm_atomic_state_helper_upstream::{
-        drm_atomic_helper_connector_destroy_state, drm_atomic_helper_connector_duplicate_state,
-        drm_atomic_helper_connector_reset,
-    },
-    drm_connector_types::{DrmConnector, DrmConnectorFuncs},
-    drm_connector_upstream::{drm_connector_cleanup, drm_connector_init},
-    drm_device_types::DrmDevice,
-    drm_drv_types::DrmDriver,
-    drm_drv_upstream::{drm_dev_alloc, drm_dev_put, drm_dev_register, drm_dev_unregister},
-    drm_mode_config_types::DrmModeConfigFuncs,
-    drm_mode_config_upstream::drmm_mode_config_init,
-    drm_mode_object_upstream::{
-        DRIVER_ATOMIC, DRIVER_CURSOR_HOTSPOT, DRIVER_GEM, DRIVER_MODESET, DRIVER_RENDER,
-    },
-    drm_modeset_helper_vtables_types::{DrmConnectorHelperFuncs, DrmModeConfigHelperFuncs},
-    drm_vblank_upstream::drm_vblank_init,
-};
 use linux_drm_uapi::uapi_drm_consts::DRM_MODE_CONNECTOR_VIRTUAL;
 
-use crate::compat::drm::backend::{fence, gem, kms, output::OutputObjects, virtgpu};
+use crate::compat::drm::{
+    backend::{fence, gem, kms, output::OutputObjects, virtgpu},
+    display::{
+        atomic_state_helper::{
+            drm_atomic_helper_connector_destroy_state, drm_atomic_helper_connector_duplicate_state,
+            drm_atomic_helper_connector_reset,
+        },
+        connector::{drm_connector_cleanup, drm_connector_init},
+        connector_types::{DrmConnector, DrmConnectorFuncs},
+        mode_config::drmm_mode_config_init,
+        mode_config_types::DrmModeConfigFuncs,
+        mode_object::{
+            DRIVER_ATOMIC, DRIVER_CURSOR_HOTSPOT, DRIVER_GEM, DRIVER_MODESET, DRIVER_RENDER,
+        },
+        modeset_helper_vtables_types::{DrmConnectorHelperFuncs, DrmModeConfigHelperFuncs},
+        vblank::drm_vblank_init,
+    },
+    session::{
+        device_types::DrmDevice,
+        drv::{drm_dev_alloc, drm_dev_put, drm_dev_register, drm_dev_unregister},
+        drv_types::DrmDriver,
+    },
+};
 
 pub(super) const VERSION: super::DriverVersion = super::DriverVersion {
     numbers: [0, 1, 0],
@@ -50,10 +54,12 @@ struct PrimeDevice {
 }
 
 fn prime_device(dev: *mut c_void) -> Result<&'static PrimeDevice, i32> {
-    let owner = DEVICE.get().ok_or(-drm_kapi::config::ENODEV)?;
+    let owner = DEVICE
+        .get()
+        .ok_or(-crate::compat::drm::runtime::config::ENODEV)?;
     let prime = &owner.private.prime;
     if !ptr::eq(dev.cast_const(), ptr::from_ref(prime).cast()) {
-        return Err(-drm_kapi::config::ENODEV);
+        return Err(-crate::compat::drm::runtime::config::ENODEV);
     }
     Ok(prime)
 }
@@ -63,14 +69,16 @@ pub(crate) fn prime_dma_segments(
     dev: *mut c_void,
     physical: u64,
     size: usize,
-) -> Result<kdrm_core::drm_prime_upstream::MappedSegments, i32> {
+) -> Result<crate::compat::drm::buffer::prime::MappedSegments, i32> {
     let prime = prime_device(dev)?;
-    let len = core::num::NonZeroUsize::new(size).ok_or(-drm_kapi::config::EINVAL)?;
-    let bytes = core::num::NonZeroU64::new(len.get() as u64).ok_or(-drm_kapi::config::EINVAL)?;
+    let len =
+        core::num::NonZeroUsize::new(size).ok_or(-crate::compat::drm::runtime::config::EINVAL)?;
+    let bytes = core::num::NonZeroU64::new(len.get() as u64)
+        .ok_or(-crate::compat::drm::runtime::config::EINVAL)?;
     let address = prime
         .dma
         .translate_direct_range(dma_api::DmaPhysAddr::new(physical), bytes)
-        .map_err(|_| -drm_kapi::config::EOPNOTSUPP)?;
+        .map_err(|_| -crate::compat::drm::runtime::config::EOPNOTSUPP)?;
     Ok(Arc::from([dma_api::DmaSegment::new(
         dma_api::DmaAddr::from(address.as_u64()),
         len,
@@ -144,7 +152,9 @@ static CONNECTOR_FUNCS: DrmConnectorFuncs = DrmConnectorFuncs {
     reset: Some(drm_atomic_helper_connector_reset),
     detect: Some(kms::connector_detect),
     force: None,
-    fill_modes: Some(kdrm_core::drm_probe_helper_upstream::drm_helper_probe_single_connector_modes),
+    fill_modes: Some(
+        crate::compat::drm::display::probe_helper::drm_helper_probe_single_connector_modes,
+    ),
     set_property: None,
     late_register: None,
     early_unregister: None,
@@ -180,7 +190,7 @@ impl DeviceRef {
         // SAFETY: The driver is static. The core retains the parent through
         // the private reference transferred below until its release callback.
         let drm = unsafe { drm_dev_alloc(&DRM_DRIVER.0, parent) };
-        let device = Self(NonNull::new(drm).ok_or(-drm_kapi::config::ENOMEM)?);
+        let device = Self(NonNull::new(drm).ok_or(-crate::compat::drm::runtime::config::ENOMEM)?);
         // SAFETY: Initialization is exclusive until the device is registered.
         unsafe {
             if private.cursor.is_none() {
@@ -278,7 +288,9 @@ pub(crate) fn init_device() -> Result<(), i32> {
     super::runtime::init()?;
     let private = Arc::new(DriverPrivate {
         prime: PrimeDevice {
-            dma: session.dma().map_err(|_| -drm_kapi::config::ENODEV)?,
+            dma: session
+                .dma()
+                .map_err(|_| -crate::compat::drm::runtime::config::ENODEV)?,
         },
         output,
         cursor: kms::CursorPlane::discover(&session, output),
@@ -334,9 +346,9 @@ unsafe fn probe_initial_modes(drm: *mut DrmDevice, connector: *mut DrmConnector)
         let Some(fill_modes) = (*(*connector).funcs).fill_modes else {
             return;
         };
-        drm_kapi::mutex::mutex_lock(ptr::addr_of_mut!((*config).mutex));
+        crate::compat::drm::runtime::mutex::mutex_lock(ptr::addr_of_mut!((*config).mutex));
         fill_modes(connector, (*config).max_width, (*config).max_height);
-        drm_kapi::mutex::mutex_unlock(ptr::addr_of_mut!((*config).mutex));
+        crate::compat::drm::runtime::mutex::mutex_unlock(ptr::addr_of_mut!((*config).mutex));
     }
 }
 
@@ -356,7 +368,7 @@ fn first_connected_output(session: &DisplaySession) -> Option<OutputId> {
 /// - `private` must have stable memory addresses for its embedded KMS objects.
 unsafe fn init_drm_device(drm: *mut DrmDevice, private: &DriverPrivate) -> i32 {
     if drm.is_null() {
-        return -drm_kapi::config::EINVAL;
+        return -crate::compat::drm::runtime::config::EINVAL;
     }
     let formats = match kms::scanout_formats(private) {
         Ok(formats) => formats,
@@ -406,7 +418,7 @@ unsafe fn init_drm_device(drm: *mut DrmDevice, private: &DriverPrivate) -> i32 {
                 return status;
             }
         }
-        kdrm_core::drm_mode_config_upstream::drm_mode_config_reset(drm);
+        crate::compat::drm::display::mode_config::drm_mode_config_reset(drm);
         0
     }
 }

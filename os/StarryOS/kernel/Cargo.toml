@@ -66,8 +66,6 @@ axtest = { workspace = true, optional = true }
 ax-alloc = { workspace = true }
 ax-display.workspace = true
 ax-graphics.workspace = true
-kdrm-core.workspace = true
-drm-kapi.workspace = true
 linux-drm-uapi.workspace = true
 axfs-backends = { workspace = true, features = ["overlay", "memory"] }
 ax-fs-ng = { workspace = true, features = ["vfs"] }

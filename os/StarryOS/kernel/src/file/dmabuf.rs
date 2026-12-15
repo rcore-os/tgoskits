@@ -10,17 +10,23 @@ use ax_memory_addr::PAGE_SIZE_4K;
 use ax_mm::{MmError, SharedBuffer};
 use axpoll::{IoEvents, Pollable};
 use dma_api::CpuMemoryType;
-use drm_kapi::anon_file::File as LinuxKpiFile;
-use kdrm_core::{
-    drm_dma_buf_upstream::BufferRef,
-    drm_prime_upstream::{
-        DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps, MappedSegments, unmap_direct,
-    },
-};
 use linux_raw_sys::general::DMA_BUF_MAGIC;
 
 use super::{FileLike, Kstat, StatfsIdentity, dma_buf_seek};
-use crate::{StarryError, StarryResult, mm::SharedMapping, sync::Mutex};
+use crate::{
+    StarryError, StarryResult,
+    compat::drm::{
+        buffer::{
+            dma_buf::BufferRef,
+            prime::{
+                DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps, MappedSegments, unmap_direct,
+            },
+        },
+        session::anon_file::File as LinuxKpiFile,
+    },
+    mm::SharedMapping,
+    sync::Mutex,
+};
 
 struct DmaBufAlloc {
     buffer: ManuallyDrop<Arc<SharedBuffer>>,
@@ -321,14 +327,14 @@ unsafe fn starry_dmabuf_map(
     _direction: i32,
 ) -> Result<MappedSegments, i32> {
     if attachment.is_null() {
-        return Err(-drm_kapi::config::EINVAL);
+        return Err(-crate::compat::drm::runtime::config::EINVAL);
     }
     // SAFETY: dma_buf_map_attachment invokes this callback with a live
     // DmaBufAttachment owned by the DMA-BUF core.
     let dma_buf = unsafe { (*attachment).dmabuf };
     // SAFETY: `dma_buf` is non-null and valid, accessing `r#priv` field.
     if dma_buf.is_null() || unsafe { (*dma_buf).r#priv.is_null() } {
-        return Err(-drm_kapi::config::EINVAL);
+        return Err(-crate::compat::drm::runtime::config::EINVAL);
     }
     // SAFETY: `r#priv` was verified non-null and points to the live `StarryDmaBufExport` installed during export.
     let owner = unsafe { &*(*dma_buf).r#priv.cast::<StarryDmaBufExport>() };
@@ -443,7 +449,9 @@ impl FileLike for DmaBufFile {
         // PRIME importers publish fences on this same reservation object.
         // No file or allocator lock is held across an interruptible wait.
         let owner = self.export_buffer()?;
-        use kdrm_core::drm_dma_buf_upstream::{dma_buf_begin_cpu_access, dma_buf_end_cpu_access};
+        use crate::compat::drm::buffer::dma_buf::{
+            dma_buf_begin_cpu_access, dma_buf_end_cpu_access,
+        };
         // SAFETY: This reference retains the same export used by PRIME
         // throughout the wait, with the cache mutex already released.
         let result = unsafe {
@@ -454,7 +462,7 @@ impl FileLike for DmaBufFile {
                 dma_buf_begin_cpu_access(owner.buffer().as_ptr(), direction)
             }
         };
-        if result == -drm_kapi::config::ERESTARTSYS {
+        if result == -crate::compat::drm::runtime::config::ERESTARTSYS {
             return Err(StarryError::Interrupted);
         }
         if result < 0 {

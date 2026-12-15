@@ -2,15 +2,14 @@
 
 use core::cell::UnsafeCell;
 
-use kdrm_core::{
-    drm_atomic_upstream::{drm_atomic_crtc_needs_modeset, drm_atomic_get_old_plane_state},
-    drm_crtc_types::DrmCrtcState,
-    drm_modeset_helper_vtables_types::DrmPlaneHelperFuncs,
-    drm_plane_types::{DRM_PLANE_TYPE_CURSOR, DrmPlane, DrmPlaneFuncs},
-    drm_plane_upstream::drm_universal_plane_init,
-};
-
 use super::*;
+use crate::compat::drm::display::{
+    atomic::{drm_atomic_crtc_needs_modeset, drm_atomic_get_old_plane_state},
+    crtc_types::DrmCrtcState,
+    modeset_helper_vtables_types::DrmPlaneHelperFuncs,
+    plane::drm_universal_plane_init,
+    plane_types::{DRM_PLANE_TYPE_CURSOR, DrmPlane, DrmPlaneFuncs},
+};
 
 static FUNCTIONS: DrmPlaneFuncs = DrmPlaneFuncs {
     format_mod_supported: None,

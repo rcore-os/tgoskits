@@ -4,8 +4,6 @@ use alloc::{borrow::Cow, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
-use drm_kapi::config::{EINVAL, ENOMEM};
-use kdrm_core::fence::FenceRef;
 use linux_drm_uapi::{
     uapi_drm_consts::{
         DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE,
@@ -18,6 +16,10 @@ use linux_raw_sys::general::{ANON_INODE_FS_MAGIC, O_NONBLOCK};
 use super::{DrmSyncobj, Session};
 use crate::{
     Errno, StarryError, StarryResult,
+    compat::drm::{
+        runtime::config::{EINVAL, ENOMEM},
+        sync::fence::FenceRef,
+    },
     file::{
         FileDescriptor, FileDescriptorReservation, FileLike, Kstat, StatfsIdentity, get_file_like,
     },

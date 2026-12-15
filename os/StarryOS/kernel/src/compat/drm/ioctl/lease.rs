@@ -2,11 +2,6 @@
 
 use alloc::vec::Vec;
 
-use drm_kapi::config::{EFAULT, EINVAL, ENOMEM, EOPNOTSUPP};
-use kdrm_core::{
-    drm_lease_upstream::{LeaseQuery, PendingLease},
-    drm_mode_object_upstream::DRIVER_MODESET,
-};
 use linux_drm_uapi::{
     uapi_drm_consts::{
         DRM_IOCTL_MODE_CREATE_LEASE, DRM_IOCTL_MODE_GET_LEASE, DRM_IOCTL_MODE_LIST_LESSEES,
@@ -19,7 +14,15 @@ use linux_drm_uapi::{
 use linux_raw_sys::general::{O_CLOEXEC, O_NONBLOCK};
 
 use super::{Client, record, user_memory};
-use crate::{StarryResult, task::UserTaskRef};
+use crate::{
+    StarryResult,
+    compat::drm::{
+        display::mode_object::DRIVER_MODESET,
+        runtime::config::{EFAULT, EINVAL, ENOMEM, EOPNOTSUPP},
+        session::lease::{LeaseQuery, PendingLease},
+    },
+    task::UserTaskRef,
+};
 
 pub(super) fn handle(
     current: &UserTaskRef,

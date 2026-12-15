@@ -4,53 +4,53 @@ use alloc::{boxed::Box, vec::Vec};
 use core::{cell::UnsafeCell, ptr};
 use std::{process::Command, string::String};
 
-use drm_kapi::{config::is_err, list::init_list_head, locks::spin_lock_init, memory::kref_init};
-use kdrm_core::{
-    commit::Commit,
-    drm_atomic_helper_upstream::{
-        drm_atomic_helper_check, drm_atomic_helper_commit, drm_atomic_helper_commit_tail,
-    },
-    drm_atomic_state_helper_upstream::{
-        drm_atomic_helper_connector_destroy_state, drm_atomic_helper_connector_duplicate_state,
-        drm_atomic_helper_connector_reset, drm_atomic_helper_plane_destroy_state,
-        drm_atomic_helper_plane_duplicate_state, drm_atomic_helper_plane_reset,
-    },
-    drm_atomic_uapi_upstream::{
-        drm_atomic_set_crtc_for_connector, drm_atomic_set_crtc_for_plane,
-        drm_atomic_set_fb_for_plane, drm_atomic_set_mode_for_crtc, drm_atomic_set_property,
-    },
-    drm_atomic_upstream::{
-        drm_atomic_check_only, drm_atomic_commit_clear, drm_atomic_get_connector_state,
-        drm_atomic_get_crtc_state, drm_atomic_get_plane_state,
-    },
-    drm_connector_types::{DrmConnector, DrmConnectorFuncs},
-    drm_connector_upstream::{drm_connector_cleanup, drm_connector_init},
-    drm_damage_helper_upstream::drm_atomic_helper_dirtyfb,
-    drm_device_types::DrmDevice,
-    drm_drv_types::DrmDriver,
-    drm_encoder_types::DrmEncoder,
-    drm_framebuffer_types::{DrmFramebuffer, DrmFramebufferFuncs},
-    drm_framebuffer_upstream::{
-        drm_framebuffer_cleanup, drm_framebuffer_init, drm_framebuffer_put,
-    },
-    drm_managed_upstream::drm_managed_release,
-    drm_mode_config_types::DrmModeConfigFuncs,
-    drm_mode_config_upstream::{drm_mode_config_reset, drmm_mode_config_init},
-    drm_mode_object_upstream::{DRIVER_ATOMIC, DRIVER_MODESET},
-    drm_modes_upstream::{drm_cvt_mode, drm_mode_destroy},
-    drm_modeset_helper_vtables_types::{DrmConnectorHelperFuncs, DrmModeConfigHelperFuncs},
-    drm_modeset_lock_types::DrmModesetAcquireCtx,
-    drm_modeset_lock_upstream::{
-        drm_modeset_acquire_fini, drm_modeset_acquire_init, drm_modeset_drop_locks,
-    },
-    drm_plane_types::{DRM_PLANE_TYPE_OVERLAY, DrmPlane, DrmPlaneFuncs},
-    drm_plane_upstream::{drm_plane_cleanup, drm_universal_plane_init},
-};
 use linux_drm_uapi::{uapi_drm_consts::*, uapi_drm_types::*};
 
 use super as atomic;
 use super::DrmAtomicCommit;
-use crate::compat::drm::backend::output::OutputObjects;
+use crate::compat::drm::{
+    backend::output::OutputObjects,
+    buffer::{
+        framebuffer::{drm_framebuffer_cleanup, drm_framebuffer_init, drm_framebuffer_put},
+        framebuffer_types::{DrmFramebuffer, DrmFramebufferFuncs},
+    },
+    display::{
+        atomic::{
+            drm_atomic_check_only, drm_atomic_commit_clear, drm_atomic_get_connector_state,
+            drm_atomic_get_crtc_state, drm_atomic_get_plane_state,
+        },
+        atomic_helper::{
+            drm_atomic_helper_check, drm_atomic_helper_commit, drm_atomic_helper_commit_tail,
+        },
+        atomic_state_helper::{
+            drm_atomic_helper_connector_destroy_state, drm_atomic_helper_connector_duplicate_state,
+            drm_atomic_helper_connector_reset, drm_atomic_helper_plane_destroy_state,
+            drm_atomic_helper_plane_duplicate_state, drm_atomic_helper_plane_reset,
+        },
+        atomic_uapi::{
+            drm_atomic_set_crtc_for_connector, drm_atomic_set_crtc_for_plane,
+            drm_atomic_set_fb_for_plane, drm_atomic_set_mode_for_crtc, drm_atomic_set_property,
+        },
+        commit::Commit,
+        connector::{drm_connector_cleanup, drm_connector_init},
+        connector_types::{DrmConnector, DrmConnectorFuncs},
+        damage_helper::drm_atomic_helper_dirtyfb,
+        encoder_types::DrmEncoder,
+        mode_config::{drm_mode_config_reset, drmm_mode_config_init},
+        mode_config_types::DrmModeConfigFuncs,
+        mode_object::{DRIVER_ATOMIC, DRIVER_MODESET},
+        modes::{drm_cvt_mode, drm_mode_destroy},
+        modeset_helper_vtables_types::{DrmConnectorHelperFuncs, DrmModeConfigHelperFuncs},
+        modeset_lock::{
+            drm_modeset_acquire_fini, drm_modeset_acquire_init, drm_modeset_drop_locks,
+        },
+        modeset_lock_types::DrmModesetAcquireCtx,
+        plane::{drm_plane_cleanup, drm_universal_plane_init},
+        plane_types::{DRM_PLANE_TYPE_OVERLAY, DrmPlane, DrmPlaneFuncs},
+    },
+    runtime::{config::is_err, list::init_list_head, locks::spin_lock_init, memory::kref_init},
+    session::{device_types::DrmDevice, drv_types::DrmDriver, managed::drm_managed_release},
+};
 
 struct Scene {
     pipe: UnsafeCell<OutputObjects>,
@@ -208,7 +208,7 @@ impl Scene {
             (*fb).height = 480;
             (*fb).pitches[0] = 640 * 4;
             (*fb).format =
-                kdrm_core::drm_fourcc_upstream::drm_format_info(DRM_FORMAT_XRGB8888).unwrap();
+                crate::compat::drm::buffer::fourcc::drm_format_info(DRM_FORMAT_XRGB8888).unwrap();
             scene._fb_funcs.destroy = Some(destroy_framebuffer);
             assert_eq!(drm_framebuffer_init(dev, fb, &*scene._fb_funcs), 0);
             scene.framebuffer = fb;
@@ -305,53 +305,6 @@ impl Drop for Scene {
     }
 }
 
-/// # Safety
-/// `buffer` must expose the 16 writable bytes required by TaskOps.
-unsafe extern "C" fn copy_comm(buffer: *mut core::ffi::c_char) {
-    // SAFETY: The caller supplies a complete TASK_COMM_LEN output buffer.
-    unsafe {
-        ptr::write_bytes(buffer, 0, 16);
-        ptr::copy_nonoverlapping(b"atomic-contract".as_ptr(), buffer.cast(), 15);
-    }
-}
-
-/// # Safety
-/// This callback does not dereference either argument.
-unsafe extern "C" fn no_pending_signal(_state: i32, _task: *mut core::ffi::c_void) -> bool {
-    false
-}
-/// # Safety
-/// No caller-side invariants are required.
-unsafe extern "C" fn no_capability(_capability: i32) -> bool {
-    false
-}
-/// # Safety
-/// No caller-side invariants are required.
-unsafe extern "C" fn no_perfmon() -> bool {
-    false
-}
-
-fn install_runtime() {
-    crate::compat::drm::backend::presentation::tests::init_host_services();
-    static TASKS: drm_kapi::task_runtime::TaskRuntimeOps = drm_kapi::task_runtime::TaskRuntimeOps {
-        current_task_id: || Some(1),
-        current_need_resched: || false,
-        can_block_current: || true,
-        yield_now: std::thread::yield_now,
-        sleep_ns: |_| panic!("blocking fixture must use ready completion predicates"),
-        spawn_with_policy: |_, _, _| Err(-drm_kapi::config::EOPNOTSUPP),
-        cpu_count: || 1,
-    };
-    drm_kapi::task_runtime::install_task_runtime_ops(&TASKS).unwrap();
-    static TASK_INFO: drm_kapi::kernel_services::TaskOps = drm_kapi::kernel_services::TaskOps {
-        copy_current_comm: copy_comm,
-        capable: no_capability,
-        perfmon_capable: no_perfmon,
-    };
-    drm_kapi::kernel_services::install_task_ops(&TASK_INFO).unwrap();
-    drm_kapi::signal::install_signal_pending_state(no_pending_signal).unwrap();
-}
-
 #[test]
 fn atomic_primary_intent_survives_helper_expansion_and_clear() {
     const CHILD: &str = "AX_DRM_TRANSACTION_TEST_CHILD";
@@ -374,7 +327,6 @@ fn atomic_primary_intent_survives_helper_expansion_and_clear() {
         );
         return;
     }
-    install_runtime();
     let scene = Scene::new();
     scene.initialize_scanout();
     assert_eq!(scene.count(), 1);
