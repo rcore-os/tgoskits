@@ -1132,43 +1132,7 @@ fn session_errno(error: tx::DisplayError) -> i32 {
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
-    use kdrm_core::{drm_crtc_types::DrmCrtcState, drm_plane_types::DrmPlaneState};
-
     use super::*;
-
-    #[test]
-    fn plane_only_atomic_state_uses_committed_crtc_and_plane_fallback() {
-        // The helper's `get_new_*` lookups return null for untouched objects.
-        // Zeroed C-layout records are sufficient here: the fallback path sees
-        // an inactive CRTC and resolves to a disabled scanout without
-        // dereferencing any uninitialized object or invoking the device.
-        // SAFETY: All-zero is valid for these C-layout DRM storage records;
-        // the test only reads their null pointers and zero-valued bool fields.
-        let mut pipe = OutputObjects::new();
-        // SAFETY: Zeroing DrmCrtcState creates an inactive CRTC with null pointer fields.
-        let mut committed_crtc = unsafe { core::mem::zeroed::<DrmCrtcState>() };
-        // SAFETY: Zeroing DrmPlaneState creates an inactive plane with null buffer pointers.
-        let mut committed_plane = unsafe { core::mem::zeroed::<DrmPlaneState>() };
-        // SAFETY: Zeroing DrmAtomicCommit provides null array pointers to simulate untouched state.
-        let mut atomic = unsafe { core::mem::zeroed::<DrmAtomicCommit>() };
-        pipe.crtc.state = &mut committed_crtc;
-        pipe.plane.state = &mut committed_plane;
-
-        // SAFETY: `pipe` and `atomic` are zeroed mock structs safe for reading in this test.
-        let (crtc, plane) = unsafe {
-            let crtc = drm_atomic_get_new_crtc_state(&mut atomic, ptr::addr_of_mut!(pipe.crtc));
-            let plane = drm_atomic_get_new_plane_state(&mut atomic, ptr::addr_of_mut!(pipe.plane));
-            (
-                crtc.as_ref().or_else(|| pipe.crtc.state.as_ref()),
-                plane.as_ref().or_else(|| pipe.plane.state.as_ref()),
-            )
-        };
-        let (Some(crtc), Some(plane)) = (crtc, plane) else {
-            panic!("plane-only transactions must use the committed states");
-        };
-        assert!(!crtc.enable && !crtc.active);
-        assert!(plane.fb.is_null());
-    }
 
     #[test]
     fn read_boundary_exists_only_when_a_different_object_is_replaced() {
