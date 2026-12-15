@@ -3,7 +3,7 @@
 //! GEM objects whose actual storage is owned by the registered RDIF GPU.
 
 use alloc::{boxed::Box, sync::Arc};
-use core::{ffi::c_void, mem::size_of, num::NonZeroUsize, ptr};
+use core::{ffi::c_void, num::NonZeroUsize, ptr};
 
 use ax_graphics::{
     MappableBacking,
@@ -12,10 +12,7 @@ use ax_graphics::{
         PixelFormat, Resource3d,
     },
 };
-use drm_kapi::{
-    config::{GFP_KERNEL, PAGE_SIZE, err_ptr},
-    memory::{kfree, kzalloc},
-};
+use drm_kapi::config::{PAGE_SIZE, err_ptr};
 use kdrm_core::{
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
@@ -24,12 +21,10 @@ use kdrm_core::{
     drm_framebuffer_types::{DrmFramebuffer, DrmFramebufferFuncs},
     drm_framebuffer_upstream::{drm_framebuffer_init, drm_framebuffer_put},
     drm_gem_framebuffer_helper_upstream::{
-        drm_gem_fb_create_handle, drm_gem_fb_destroy, drm_helper_mode_fill_fb_struct,
+        drm_gem_fb_create_handle, drm_helper_mode_fill_fb_struct,
     },
     drm_gem_types::{DrmGemObject, DrmGemObjectFuncs},
-    drm_gem_upstream::{
-        drm_gem_object_init, drm_gem_object_lookup, drm_gem_object_put, drm_gem_object_release,
-    },
+    drm_gem_upstream::{drm_gem_object_init, drm_gem_object_lookup, drm_gem_object_release},
     drm_plane_upstream::drm_any_plane_has_format,
     drm_prime_upstream::{
         DmaBuf, DmaBufAttachment, MappedSegments, drm_gem_prime_export, drm_prime_gem_destroy,
@@ -47,26 +42,13 @@ const NEG_EOPNOTSUPP: i32 = -drm_kapi::config::EOPNOTSUPP;
 const MAX_DIMENSION: u32 = 8192;
 const MAX_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
-struct SyncGemFuncs(DrmGemObjectFuncs);
-
-// SAFETY: The callback table and its function pointers are immutable static
-// data. DRM invokes callbacks according to each object's refcount/lifecycle.
-unsafe impl Sync for SyncGemFuncs {}
-
-static GEM_FUNCS: SyncGemFuncs = SyncGemFuncs(DrmGemObjectFuncs {
+static GEM_FUNCS: DrmGemObjectFuncs = DrmGemObjectFuncs {
     free: Some(gem_free),
     open: Some(crate::compat::drm::backend::virtgpu::gem_open),
     close: Some(crate::compat::drm::backend::virtgpu::gem_close),
     export: Some(gem_export),
     map_dma: Some(gem_map_dma),
-    vmap: None,
-    vunmap: None,
-    mmap: None,
-    evict: None,
-    status: None,
-    rss: None,
-    vm_ops: ptr::null_mut(),
-});
+};
 
 #[repr(C)]
 struct AxFramebuffer {
@@ -76,17 +58,11 @@ struct AxFramebuffer {
 
 const _: () = assert!(core::mem::offset_of!(AxFramebuffer, base) == 0);
 
-struct SyncFramebufferFuncs(DrmFramebufferFuncs);
-
-// SAFETY: The framebuffer callbacks and their function pointers are immutable
-// static data. DRM invokes them according to each framebuffer's refcount.
-unsafe impl Sync for SyncFramebufferFuncs {}
-
-static AX_FRAMEBUFFER_FUNCS: SyncFramebufferFuncs = SyncFramebufferFuncs(DrmFramebufferFuncs {
+static AX_FRAMEBUFFER_FUNCS: DrmFramebufferFuncs = DrmFramebufferFuncs {
     destroy: Some(ax_framebuffer_destroy),
     create_handle: Some(drm_gem_fb_create_handle),
     dirty: Some(ax_framebuffer_dirtyfb),
-});
+};
 
 /// The core owns the reference count. Only GEM_FUNCS objects have this layout.
 #[repr(C)]
@@ -159,7 +135,7 @@ unsafe fn private_from_object<'a>(obj: *mut DrmGemObject) -> Option<&'a ObjectPr
     // SAFETY: Only allocate_gem_object installs this table. The private
     // field is initialized before publication and lives until the last put.
     unsafe {
-        if obj.is_null() || !ptr::eq((*obj).funcs, ptr::addr_of!(GEM_FUNCS.0)) {
+        if obj.is_null() || !ptr::eq((*obj).funcs, ptr::addr_of!(GEM_FUNCS)) {
             return None;
         }
         Some(&(*obj.cast::<GemAllocation>()).private)
@@ -174,25 +150,18 @@ unsafe fn allocate_gem_object(
     size: usize,
     state: ObjectState,
 ) -> Result<*mut DrmGemObject, i32> {
-    let allocation = kzalloc(size_of::<GemAllocation>(), GFP_KERNEL).cast::<GemAllocation>();
-    if allocation.is_null() {
-        return Err(NEG_ENOMEM);
-    }
-    let obj = allocation.cast::<DrmGemObject>();
-    // SAFETY: The zeroed base is the first field. Initialize private Rust
-    // state in place only after the GEM initialization has succeeded.
-    unsafe {
-        let ret = drm_gem_object_init(dev, obj, size);
-        if ret != 0 {
-            kfree(allocation.cast::<c_void>());
-            return Err(ret);
-        }
-        ptr::addr_of_mut!((*allocation).private).write(ObjectPrivate {
+    let mut allocation = Box::try_new(GemAllocation {
+        base: DrmGemObject::default(),
+        private: ObjectPrivate {
             state: spin::Mutex::new(state),
-        });
-        (*obj).funcs = ptr::addr_of!(GEM_FUNCS.0).cast_mut();
-    }
-    Ok(obj)
+        },
+    })
+    .map_err(|_| NEG_ENOMEM)?;
+    // SAFETY: This allocation is exclusive and unpublished. The caller
+    // holds the device and the base stays in place through the final put.
+    unsafe { drm_gem_object_init(dev, &mut allocation.base, size) };
+    allocation.base.funcs = ptr::addr_of!(GEM_FUNCS).cast_mut();
+    Ok(Box::into_raw(allocation).cast())
 }
 
 fn allocate_for_file(open: &OpenFile, state: ObjectState) -> Result<GemPin, i32> {
@@ -319,20 +288,21 @@ pub(crate) unsafe fn create_framebuffer(
     if dev.is_null() || file.is_null() || format.is_null() || command.is_null() {
         return err_ptr::<DrmFramebuffer>(NEG_EINVAL);
     }
-    let framebuffer = kzalloc(size_of::<AxFramebuffer>(), GFP_KERNEL).cast::<AxFramebuffer>();
-    if framebuffer.is_null() {
-        return err_ptr::<DrmFramebuffer>(NEG_ENOMEM);
-    }
-    // SAFETY: `framebuffer` points to newly allocated zeroed memory of size `AxFramebuffer`.
-    unsafe { ptr::addr_of_mut!((*framebuffer).scanout_resource).write(None) };
-    // SAFETY: `framebuffer` is non-null and valid for writes.
-    let base = unsafe { ptr::addr_of_mut!((*framebuffer).base) };
-    // SAFETY: Initializes embedded DRM framebuffer struct with validated parameters.
+    let Ok(framebuffer) = Box::try_new(AxFramebuffer {
+        base: DrmFramebuffer::default(),
+        scanout_resource: None,
+    }) else {
+        return err_ptr(NEG_ENOMEM);
+    };
+    let framebuffer = Box::into_raw(framebuffer);
+    let base = framebuffer.cast::<DrmFramebuffer>();
+    // SAFETY: The box retains the embedded base at a stable address. A
+    // successful registration transfers it to the framebuffer's final put.
     let ret = unsafe { ax_gem_fb_init(dev, base, file, format, command) };
     if ret != 0 {
-        // SAFETY: Free the allocated AxFramebuffer on initialization failure.
-        unsafe { kfree(framebuffer.cast::<c_void>()) };
-        return err_ptr::<DrmFramebuffer>(ret);
+        // SAFETY: Failed registration did not publish a framebuffer.
+        unsafe { drop(Box::from_raw(framebuffer)) };
+        return err_ptr(ret);
     }
 
     // The GEM allocation and each framebuffer are separate views. A dumb
@@ -340,7 +310,7 @@ pub(crate) unsafe fn create_framebuffer(
     // original resource used by another live framebuffer. Foreign PRIME
     // imports also need a framebuffer-scoped 2D resource.
     // SAFETY: `base` is initialized and `obj[0]` holds the primary plane GEM object.
-    let obj = unsafe { (*base).obj[0] };
+    let obj = unsafe { (*base).object(0) };
     let needs_resource = if is_imported(obj) {
         true
     } else {
@@ -386,7 +356,7 @@ pub(crate) fn framebuffer_handle(framebuffer: *const DrmFramebuffer) -> Option<B
         return None;
     }
     // SAFETY: `framebuffer` is non-null and points to an `AxFramebuffer`.
-    let object = unsafe { (*framebuffer.cast::<AxFramebuffer>()).base.obj[0] };
+    let object = unsafe { (*framebuffer.cast::<AxFramebuffer>()).base.object(0) };
     // SAFETY: the framebuffer retains the GEM object through this lookup.
     let private = unsafe { private_from_object(object) }?;
     private.state.lock().resource
@@ -421,60 +391,38 @@ unsafe fn ax_gem_fb_init(
     if !unsafe { drm_any_plane_has_format(dev, request.pixel_format, request.modifier[0]) } {
         return NEG_EINVAL;
     }
-    let num_planes = info.plane_count();
-    let mut objects = [ptr::null_mut::<DrmGemObject>(); 4];
-    let mut acquired = 0usize;
-    let mut error = 0;
-    for (plane, object_slot) in objects.iter_mut().enumerate().take(num_planes) {
+    // SAFETY: The caller owns the unpublished framebuffer. Each slot keeps
+    // one pin, so failure at any plane drops precisely the acquired references.
+    let slots = unsafe { &mut (*framebuffer).planes };
+    for (plane, slot) in slots.iter_mut().enumerate().take(info.plane_count()) {
         let (width, height) = info.plane_size(request.width, request.height, plane);
-        // SAFETY: `file` is valid; looks up GEM object handle, returning a new reference if found.
-        let object = unsafe { drm_gem_object_lookup(file, request.handles[plane]) };
-        if object.is_null() {
-            error = -drm_kapi::config::ENOENT;
-            break;
-        }
-        *object_slot = object;
-        acquired += 1;
+        // SAFETY: A successful lookup transfers one reference from the live file.
+        let Some(object) =
+            ptr::NonNull::new(unsafe { drm_gem_object_lookup(file, request.handles[plane]) })
+        else {
+            return -drm_kapi::config::ENOENT;
+        };
+        // SAFETY: No other owner will release this lookup reference.
+        let pin = unsafe { GemPin::from_owned(object) };
         let Ok(min_pitch) = usize::try_from(info.min_pitch(plane, width)) else {
-            error = -drm_kapi::config::EOVERFLOW;
-            break;
+            return -drm_kapi::config::EOVERFLOW;
         };
         let Some(required) = (height.saturating_sub(1) as usize)
             .checked_mul(request.pitches[plane] as usize)
             .and_then(|bytes| bytes.checked_add(min_pitch))
             .and_then(|bytes| bytes.checked_add(request.offsets[plane] as usize))
         else {
-            error = -drm_kapi::config::EOVERFLOW;
-            break;
+            return -drm_kapi::config::EOVERFLOW;
         };
-        if !framebuffer_storage_valid(object, required, width, height) {
-            error = NEG_EINVAL;
-            break;
+        if !framebuffer_storage_valid(pin.as_ptr(), required, width, height) {
+            return NEG_EINVAL;
         }
-    }
-    if error != 0 {
-        for object in objects.into_iter().take(acquired) {
-            // SAFETY: Drops the GEM references acquired during the loop on error.
-            unsafe { drm_gem_object_put(object) };
-        }
-        return error;
+        *slot = Some(pin);
     }
     // SAFETY: Fills `framebuffer` struct from format and request parameters.
     unsafe { drm_helper_mode_fill_fb_struct(dev, framebuffer, format, command) };
-    for (plane, object) in objects.iter().enumerate().take(num_planes) {
-        // SAFETY: `framebuffer` is exclusively owned during initialization; assigns acquired GEM object pointers.
-        unsafe { (*framebuffer).obj[plane] = *object };
-    }
-    // SAFETY: Initializes `framebuffer` with the static vtable `AX_FRAMEBUFFER_FUNCS`.
-    let ret =
-        unsafe { drm_framebuffer_init(dev, framebuffer, ptr::addr_of!(AX_FRAMEBUFFER_FUNCS.0)) };
-    if ret != 0 {
-        for object in objects.into_iter().take(num_planes) {
-            // SAFETY: Drops the GEM references on init failure.
-            unsafe { drm_gem_object_put(object) };
-        }
-    }
-    ret
+    // SAFETY: All planes and immutable format metadata are ready for publication.
+    unsafe { drm_framebuffer_init(dev, framebuffer, ptr::addr_of!(AX_FRAMEBUFFER_FUNCS)) }
 }
 
 fn create_framebuffer_scanout_resource(
@@ -492,7 +440,7 @@ fn create_framebuffer_scanout_resource(
     if fb.offsets[0] != 0 {
         return Err(NEG_EOPNOTSUPP);
     }
-    let object = fb.obj[0];
+    let object = fb.object(0);
     // SAFETY: `object` is the GEM object of plane 0 held by the live framebuffer.
     let private = unsafe { private_from_object(object) }.ok_or(NEG_EINVAL)?;
     let backing = private.state.lock().backing.clone().ok_or(NEG_EOPNOTSUPP)?;
@@ -532,14 +480,14 @@ unsafe extern "C" fn ax_framebuffer_destroy(framebuffer: *mut DrmFramebuffer) {
     if framebuffer.is_null() {
         return;
     }
-    let extended = framebuffer.cast::<AxFramebuffer>();
-    // SAFETY: `extended` is verified non-null and uniquely owned during destruction.
-    let resource = unsafe { (*extended).scanout_resource.take() };
-    if let Some(resource) = resource {
+    // SAFETY: Only AxFramebuffer installs this callback. Its final reference
+    // owns the original box and all the plane references.
+    let mut owned = unsafe { Box::from_raw(framebuffer.cast::<AxFramebuffer>()) };
+    if let Some(resource) = owned.scanout_resource.take() {
         release_resource(resource);
     }
-    // SAFETY: Destroys the base GEM framebuffer via kdrm-core helper.
-    unsafe { drm_gem_fb_destroy(framebuffer) };
+    // SAFETY: Cleanup releases handle references before the box drops its plane pins.
+    unsafe { kdrm_core::drm_framebuffer_upstream::drm_framebuffer_cleanup(&mut owned.base) };
 }
 
 /// # Safety
@@ -772,16 +720,14 @@ unsafe extern "C" fn gem_free(obj: *mut DrmGemObject) {
     if obj.is_null() {
         return;
     }
-    let allocation = obj.cast::<GemAllocation>();
-    // SAFETY: Only GemAllocation installs this callback. The final put
-    // exclusively owns its private state. Retire the device resource before
-    // unmapping the imported attachment, then release the common GEM base.
+    // SAFETY: Only GemAllocation installs this callback. The final reference
+    // owns the original box. Drop its GPU resource before unmapping PRIME,
+    // keeping the self-referential reservation at its original address.
     unsafe {
-        let private = ptr::addr_of_mut!((*allocation).private);
-        ptr::drop_in_place(private);
-        drm_prime_gem_destroy(obj);
-        drm_gem_object_release(obj);
-        kfree(allocation.cast::<c_void>());
+        let mut allocation = Box::from_raw(obj.cast::<GemAllocation>());
+        drop(allocation.private);
+        drm_prime_gem_destroy(&mut allocation.base);
+        drm_gem_object_release(&mut allocation.base);
     }
 }
 

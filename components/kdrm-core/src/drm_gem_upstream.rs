@@ -1,88 +1,36 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//! Port of Linux `drivers/gpu/drm/drm_gem.c`.
-//!
-//! Graphics Execution Manager (GEM): object lifecycle (init/release/free),
-//! handles, names/flink, mmap offset allocation through `gem_mapping`,
-//! LRU management, and dma-resv locking helpers.
+//! GEM handles, global names and ownership of the backing allocation.
+//! Mapping permissions and offset allocation live in `gem_mapping`.
 
-use core::{
-    ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void},
-    ptr::NonNull,
-};
+use core::{ffi::c_void, ptr::NonNull};
 
 use drm_kapi::{
-    config::{EINVAL, ENOMEM, EOPNOTSUPP, GFP_KERNEL, PAGE_SIZE},
+    config::EINVAL,
     dma_resv::{dma_resv_fini, dma_resv_init},
-    list::{init_list_head, list_add_tail, list_del_init, list_empty},
-    memory::{kfree, kmalloc, kref_init, kref_put},
-    mutex::{mutex_init, mutex_lock, mutex_unlock},
-    types::{Kref, WwAcquireCtx},
-    ww_mutex::{ww_mutex_lock, ww_mutex_unlock},
+    memory::{kfree, kref_init, kref_put},
+    mutex::{mutex_lock, mutex_unlock},
+    types::Kref,
 };
 
 use crate::{
-    dma_resv_types::DmaResv,
     drm_device_types::DrmDevice,
     drm_dma_buf_upstream::dma_buf_put,
     drm_file_types::DrmFile,
     drm_file_upstream::OpenFile,
-    drm_gem_types::{DrmGemLru, DrmGemObject},
+    drm_gem_types::DrmGemObject,
     gem_mapping::{GemPin, drm_gem_free_mmap_offset},
 };
 
 const ENOENT: i32 = 2;
 
-/// # Safety
-///
-/// `resv` must point to a live, properly aligned `DmaResv` object.
-/// If `ctx` is non-null, it must point to an active `WwAcquireCtx`.
-unsafe fn dma_resv_lock(resv: *mut DmaResv, ctx: *mut WwAcquireCtx) -> i32 {
-    // SAFETY: `resv` is live per this function's `# Safety`, so `(*resv).lock` is an in-bounds field address for the WW mutex call.
-    unsafe { ww_mutex_lock(core::ptr::addr_of_mut!((*resv).lock), ctx) }
-}
-
-/// # Safety
-///
-/// `resv` must point to a live, properly aligned `DmaResv` whose embedded lock was acquired by caller.
-unsafe fn dma_resv_unlock(resv: *mut DmaResv) {
-    // SAFETY: `resv` is live per this function's `# Safety`; the caller acquired the embedded WW lock, so unlocking it pairs with that acquisition.
-    unsafe { ww_mutex_unlock(core::ptr::addr_of_mut!((*resv).lock)) };
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_huge_mnt_create()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `dev` must point to a valid, live `DrmDevice` undergoing early initialization.
-pub unsafe extern "C" fn drm_gem_huge_mnt_create(
-    _dev: *mut DrmDevice,
-    _value: *const c_char,
-) -> i32 {
-    0
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_init()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `_dev` must point to an allocated, live `DrmDevice` initializing its GEM subsystem.
-pub unsafe extern "C" fn drm_gem_init(_dev: *mut DrmDevice) -> i32 {
-    0
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_private_object_init()
-#[unsafe(no_mangle)]
+// upstream: drivers/gpu/drm/drm_gem.c drm_gem_object_init()
 /// # Safety
 ///
 /// - `dev` must point to a valid, live `DrmDevice`.
 /// - `obj` must point to allocated, writable memory for a `DrmGemObject`.
 /// - `size` must be page-aligned.
-pub unsafe extern "C" fn drm_gem_private_object_init(
-    dev: *mut DrmDevice,
-    obj: *mut DrmGemObject,
-    size: usize,
-) {
+pub unsafe fn drm_gem_object_init(dev: *mut DrmDevice, obj: *mut DrmGemObject, size: usize) {
     if obj.is_null() {
         return;
     }
@@ -93,45 +41,9 @@ pub unsafe extern "C" fn drm_gem_private_object_init(
         (*obj).handle_count = 0;
         (*obj).size = size;
         (*obj).mmap_page = core::sync::atomic::AtomicU64::new(0);
-        init_list_head(core::ptr::addr_of_mut!((*obj).gpuva.list));
-        mutex_init(core::ptr::addr_of_mut!((*obj).gpuva.lock));
-        init_list_head(core::ptr::addr_of_mut!((*obj).lru_node));
         (*obj).resv = core::ptr::addr_of_mut!((*obj)._resv);
         dma_resv_init((*obj).resv);
     }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_private_object_fini()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `obj` must point to a valid `DrmGemObject` previously initialized with `drm_gem_private_object_init`
-/// and no longer accessible to other threads.
-pub unsafe extern "C" fn drm_gem_private_object_fini(obj: *mut DrmGemObject) {
-    if obj.is_null() {
-        return;
-    }
-    // SAFETY: `obj` is checked non-null and points to a live `DrmGemObject` whose reservation lock is being destroyed.
-    unsafe {
-        dma_resv_fini(core::ptr::addr_of_mut!((*obj)._resv));
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_object_init()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `dev` must point to a valid, live `DrmDevice`.
-/// - `obj` must point to allocated, writable memory for a `DrmGemObject`.
-/// - `size` must be page-aligned.
-pub unsafe extern "C" fn drm_gem_object_init(
-    dev: *mut DrmDevice,
-    obj: *mut DrmGemObject,
-    size: usize,
-) -> i32 {
-    // SAFETY: `dev` and `obj` are forwarded unchanged to `drm_gem_private_object_init`, which carries the same pointer requirements as this entry point.
-    unsafe { drm_gem_private_object_init(dev, obj, size) };
-    0
 }
 
 // upstream: drivers/gpu/drm/drm_gem.c drm_gem_object_handle_get()
@@ -357,83 +269,6 @@ pub unsafe extern "C" fn drm_gem_handle_create(
     }
 }
 
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_get_pages()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `obj` must point to a valid `DrmGemObject` backed by shmem/page allocations.
-pub unsafe extern "C" fn drm_gem_get_pages(obj: *mut DrmGemObject) -> *mut *mut c_void {
-    if obj.is_null() {
-        return (-EINVAL as isize) as *mut *mut c_void;
-    }
-    // SAFETY: `obj` is non-null (checked above) and live per this function's `# Safety`; `size` is read to size the page array.
-    let npages = unsafe { (*obj).size } / PAGE_SIZE;
-    if npages == 0 {
-        return (-EINVAL as isize) as *mut *mut c_void;
-    }
-    let pages =
-        kmalloc(npages * core::mem::size_of::<*mut c_void>(), GFP_KERNEL).cast::<*mut c_void>();
-    if pages.is_null() {
-        return (-ENOMEM as isize) as *mut *mut c_void;
-    }
-    // SAFETY: `pages` is non-null (checked above) and was allocated for `npages` pointer slots, so zeroing `npages` entries stays in bounds.
-    unsafe { core::ptr::write_bytes(pages, 0, npages) };
-    pages
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_put_pages()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `obj` must point to a valid `DrmGemObject`.
-/// - `pages` must point to the page array previously returned by `drm_gem_get_pages` for this object.
-pub unsafe extern "C" fn drm_gem_put_pages(
-    _obj: *mut DrmGemObject,
-    pages: *mut *mut c_void,
-    _dirty: bool,
-    _accessed: bool,
-) {
-    if !pages.is_null() {
-        // SAFETY: `pages` is non-null (checked above) and is the array returned by `drm_gem_get_pages`, so freeing it releases that allocation.
-        unsafe { kfree(pages.cast::<c_void>()) };
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c objects_lookup()
-/// # Safety
-///
-/// `filp` must point to a live `DrmFile`, `handles` must point to `count` u32s,
-/// and `objs` must point to `count` writable `*mut DrmGemObject` slots.
-unsafe fn objects_lookup(
-    filp: *mut DrmFile,
-    handles: *const u32,
-    count: c_int,
-    objs: *mut *mut DrmGemObject,
-) -> i32 {
-    // SAFETY: Both arrays have count slots. Acquire all references under one
-    // table lock, then release any partial result outside that lock.
-    let found = unsafe {
-        (*filp).gem_handles.read(|slots| {
-            for i in 0..count as usize {
-                let Some(object) = lookup(slots, *handles.add(i)) else {
-                    return i;
-                };
-                drm_gem_object_get(object.as_ptr());
-                *objs.add(i) = object.as_ptr();
-            }
-            count as usize
-        })
-    };
-    if found != count as usize {
-        for i in 0..found {
-            // SAFETY: Only the initialized prefix owns references.
-            unsafe { drm_gem_object_put(*objs.add(i)) };
-        }
-        return -ENOENT;
-    }
-    0
-}
-
 /// A mapping may start only while this file owns a published handle.
 /// Reservations for driver open and close never grant access.
 ///
@@ -452,53 +287,6 @@ fn lookup(slots: &[Option<GemHandle>], handle: u32) -> Option<NonNull<DrmGemObje
         GemHandle::Live(object) => Some(*object),
         GemHandle::Reserved => None,
     }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_objects_lookup()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `filp` must point to an open `DrmFile`.
-/// - `bo_handles` must point to an array of `count` `u32` handle integers.
-/// - `objs` must point to an array of at least `count` `*mut DrmGemObject` pointers.
-///
-/// On success, caller owns a reference to each returned non-null GEM object.
-pub unsafe extern "C" fn drm_gem_objects_lookup(
-    filp: *mut DrmFile,
-    bo_handles: *const u32,
-    count: c_int,
-    objs_out: *mut *mut *mut DrmGemObject,
-) -> i32 {
-    if objs_out.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `objs_out` is non-null and writable; initialize output pointer to null.
-    unsafe {
-        *objs_out = core::ptr::null_mut();
-    }
-    if count <= 0 || filp.is_null() || bo_handles.is_null() {
-        return 0;
-    }
-    let objs = kmalloc(
-        count as usize * core::mem::size_of::<*mut DrmGemObject>(),
-        GFP_KERNEL,
-    )
-    .cast::<*mut DrmGemObject>();
-    if objs.is_null() {
-        return -ENOMEM;
-    }
-    // SAFETY: `objs` is the array of `count` slots allocated above and checked non-null; `filp` and `bo_handles` are the caller's pointers from this function's `# Safety`.
-    let ret = unsafe { objects_lookup(filp, bo_handles, count, objs) };
-    if ret != 0 {
-        // SAFETY: `objs` is non-null (checked above) and was allocated by this function; `objects_lookup` already released any references it took on failure.
-        unsafe { kfree(objs.cast::<c_void>()) };
-        return ret;
-    }
-    // SAFETY: `objs_out` is non-null and writable; store allocated object array.
-    unsafe {
-        *objs_out = objs;
-    }
-    0
 }
 
 // upstream: drivers/gpu/drm/drm_gem.c drm_gem_object_lookup()
@@ -525,28 +313,6 @@ pub unsafe extern "C" fn drm_gem_object_lookup(
             object.as_ptr()
         })
     }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_dma_resv_wait()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `file_priv` must point to an open `DrmFile`.
-/// - `dev` must point to a valid, live `DrmDevice`.
-pub unsafe extern "C" fn drm_gem_dma_resv_wait(
-    filep: *mut DrmFile,
-    handle: u32,
-    _wait_all: bool,
-    _timeout: c_ulong,
-) -> c_long {
-    // SAFETY: `filep` is the open `DrmFile` required by this function's `# Safety`; the returned object carries a reference that is dropped below.
-    let obj = unsafe { drm_gem_object_lookup(filep, handle) };
-    if obj.is_null() {
-        return -EINVAL as c_long;
-    }
-    // SAFETY: Drops the reference returned by the lookup above; `obj` is checked non-null and is not used afterwards.
-    unsafe { drm_gem_object_put(obj) };
-    0
 }
 
 impl OpenFile {
@@ -722,504 +488,17 @@ pub unsafe fn drm_gem_object_put(obj: *mut DrmGemObject) {
     }
 }
 
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_vm_open()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `vma` must point to a valid Linux `vm_area_struct` whose `vm_private_data` points to a live `DrmGemObject`.
-pub unsafe extern "C" fn drm_gem_vm_open(vma: *mut c_void) {
-    if !vma.is_null() {
-        // vma->vm_private_data is DrmGemObject
-        // SAFETY: `vma` is non-null (checked above), and its `vm_private_data` slot holds the object pointer set when the mapping was created.
-        let obj = unsafe { *(vma.cast::<*mut DrmGemObject>()) };
-        // SAFETY: The VMA is gaining a reference to `obj`, which `vm_open` takes for each mapping copy; `obj` is the pointer read above.
-        unsafe { drm_gem_object_get(obj) };
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_vm_close()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `vma` must point to a valid Linux `vm_area_struct` whose `vm_private_data` points to a live `DrmGemObject`.
-pub unsafe extern "C" fn drm_gem_vm_close(vma: *mut c_void) {
-    if !vma.is_null() {
-        // SAFETY: `vma` is non-null (checked above), and its `vm_private_data` slot holds the object pointer set when the mapping was created.
-        let obj = unsafe { *(vma.cast::<*mut DrmGemObject>()) };
-        // SAFETY: Drops the reference that `drm_gem_vm_open` took for this VMA, pairing with the reference taken there.
-        unsafe { drm_gem_object_put(obj) };
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_mmap_obj()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `obj` must point to a valid, live `DrmGemObject`.
-/// - `vma` must point to a valid Linux `vm_area_struct` representing the target user address mapping.
-pub unsafe extern "C" fn drm_gem_mmap_obj(
-    obj: *mut DrmGemObject,
-    obj_size: c_ulong,
-    vma: *mut c_void,
-) -> i32 {
-    if obj.is_null()
-        || vma.is_null()
-        || (obj_size as usize)
-            // SAFETY: Read `obj->size` to compare with requested mapping length.
-            < unsafe {
-                (*obj).size
-            }
-    {
-        return -EINVAL;
-    }
-    // SAFETY: `obj` is checked non-null above and stays live for the mapping per this function's `# Safety`; the reference is dropped again if the driver mmap fails.
-    unsafe { drm_gem_object_get(obj) };
-    // SAFETY: `obj` is live per this function's `# Safety`; a null `funcs` pointer is reported as `None` by `as_ref`, so no driver callback runs.
-    if let Some(funcs) = unsafe { (*obj).funcs.as_ref() }
-        && let Some(mmap) = funcs.mmap
-    {
-        // SAFETY: `mmap` was read from the object's function table, and `obj` and `vma` are the pair that callback expects per this function's `# Safety`.
-        let ret = unsafe { mmap(obj, vma) };
-        if ret != 0 {
-            // SAFETY: The driver's `mmap` failed, so the reference taken above for this mapping is released here.
-            unsafe { drm_gem_object_put(obj) };
-            return ret;
-        }
-    }
-    0
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_get_unmapped_area()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `filp` must point to an open Linux `struct file` whose `private_data` is a valid `DrmFile`.
-pub unsafe extern "C" fn drm_gem_get_unmapped_area(
-    _filp: *mut c_void,
-    _uaddr: c_ulong,
-    _len: c_ulong,
-    _pgoff: c_ulong,
-    _flags: c_ulong,
-) -> c_ulong {
-    0
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_mmap()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `filp` must point to an open Linux `struct file` whose `private_data` is a valid `DrmFile`.
-/// - `vma` must point to a valid Linux `vm_area_struct` requesting an mmap range.
-pub unsafe extern "C" fn drm_gem_mmap(filp: *mut c_void, vma: *mut c_void) -> i32 {
-    if filp.is_null() || vma.is_null() {
-        return -EINVAL;
-    }
-    0
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_vmap_locked()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `obj` must point to a valid `DrmGemObject`.
-/// - Caller must hold the reservation lock on `obj`.
-/// - `map` must point to a valid `struct iosys_map` to receive mapping information.
-pub unsafe extern "C" fn drm_gem_vmap_locked(obj: *mut DrmGemObject, map: *mut c_void) -> i32 {
-    if obj.is_null() || map.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `obj` is checked non-null above and live per this function's `# Safety`; its optional function table is read here.
-    if let Some(funcs) = unsafe { (*obj).funcs.as_ref() }
-        && let Some(vmap) = funcs.vmap
-    {
-        // SAFETY: `vmap` comes from the object's function table, and `map` was checked non-null above; the caller holds the reservation lock that `vmap` requires.
-        return unsafe { vmap(obj, map.cast()) };
-    }
-    -EOPNOTSUPP
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_vunmap_locked()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `obj` must point to a valid `DrmGemObject`.
-/// - Caller must hold the reservation lock on `obj`.
-/// - `map` must point to a valid `struct iosys_map` previously initialized by `drm_gem_vmap_locked`.
-pub unsafe extern "C" fn drm_gem_vunmap_locked(obj: *mut DrmGemObject, map: *mut c_void) {
-    if obj.is_null() || map.is_null() {
-        return;
-    }
-    let map = map.cast::<crate::iosys_map_types::IosysMap>();
-    // SAFETY: `map` is non-null (checked above) and points to the caller's `IosysMap` per this function's `# Safety`; `vaddr` tells whether a mapping exists.
-    if unsafe { (*map)._anon_0.vaddr.is_null() } {
-        return;
-    }
-    // SAFETY: `obj` is checked non-null above and live per this function's `# Safety`; its optional function table is read for the unmap callback.
-    if let Some(funcs) = unsafe { (*obj).funcs.as_ref() }
-        && let Some(vunmap) = funcs.vunmap
-    {
-        // SAFETY: `vunmap` comes from the object's function table, and `map` still holds the address that `vmap` recorded (checked non-null above).
-        unsafe { vunmap(obj, map.cast()) };
-    }
-    // Linux iosys_map_clear(): make repeated unmaps harmless and ensure a
-    // later map starts from a canonical empty state, even without a callback.
-    // SAFETY: `map` is non-null (checked above) and is the caller's `IosysMap`, so clearing one `IosysMap` in place stays in bounds.
-    unsafe { core::ptr::write_bytes(map, 0, 1) };
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_lock()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `obj` must point to a valid, live `DrmGemObject` whose reservation lock is initialized.
-pub unsafe extern "C" fn drm_gem_lock(obj: *mut DrmGemObject) {
-    if !obj.is_null() {
-        // SAFETY: `obj` is non-null (checked above) and live per this function's `# Safety`; `resv` is its embedded reservation object, locked without a WW context.
-        unsafe { dma_resv_lock((*obj).resv, core::ptr::null_mut()) };
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_unlock()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `obj` must point to a valid, live `DrmGemObject` whose reservation lock was locked by caller.
-pub unsafe extern "C" fn drm_gem_unlock(obj: *mut DrmGemObject) {
-    if !obj.is_null() {
-        // SAFETY: `obj` is non-null (checked above) and live; `resv` is the reservation lock that the caller took through `drm_gem_lock`.
-        unsafe { dma_resv_unlock((*obj).resv) };
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_vmap()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `obj` must point to a valid, live `DrmGemObject`.
-/// - `map` must point to a valid `struct iosys_map` to receive mapping information.
-pub unsafe extern "C" fn drm_gem_vmap(obj: *mut DrmGemObject, map: *mut c_void) -> i32 {
-    if obj.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `obj` was checked non-null above and is live per this function's `# Safety`; the reservation lock is held until `drm_gem_unlock` below.
-    unsafe { drm_gem_lock(obj) };
-    // SAFETY: The reservation lock taken above covers `obj` for this call, which `drm_gem_vmap_locked` requires; `map` is the caller's output per `# Safety`.
-    let ret = unsafe { drm_gem_vmap_locked(obj, map) };
-    // SAFETY: Releases the reservation lock taken by `drm_gem_lock` above on the same `obj`.
-    unsafe { drm_gem_unlock(obj) };
-    ret
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_vunmap()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `obj` must point to a valid, live `DrmGemObject`.
-/// - `map` must point to a valid `struct iosys_map` previously initialized by `drm_gem_vmap`.
-pub unsafe extern "C" fn drm_gem_vunmap(obj: *mut DrmGemObject, map: *mut c_void) {
-    if obj.is_null() {
-        return;
-    }
-    // SAFETY: `obj` is non-null (checked above) and live per this function's `# Safety`; the unmap runs under the reservation lock taken here.
-    unsafe { drm_gem_lock(obj) };
-    // SAFETY: The reservation lock taken above is the precondition of `drm_gem_vunmap_locked`; `map` was filled earlier by `drm_gem_vmap`.
-    unsafe { drm_gem_vunmap_locked(obj, map) };
-    // SAFETY: Releases the reservation lock taken above on the same `obj`.
-    unsafe { drm_gem_unlock(obj) };
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_lock_reservations()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `objs` must point to an array of `count` valid `DrmGemObject` pointers.
-/// - `acquire_ctx` must point to an initialized WW acquire context.
-pub unsafe extern "C" fn drm_gem_lock_reservations(
-    objs: *mut *mut DrmGemObject,
-    count: c_int,
-    acquire_ctx: *mut c_void,
-) -> i32 {
-    if objs.is_null() || count <= 0 {
-        return 0;
-    }
-    // SAFETY: `objs` points to `count` GEM object pointers; acquire reservation lock on each, unwinding on failure.
-    unsafe {
-        for i in 0..count {
-            let obj = *objs.offset(i as isize);
-            if !obj.is_null() {
-                let ret = dma_resv_lock((*obj).resv, acquire_ctx.cast());
-                if ret != 0 {
-                    for j in 0..i {
-                        let prev = *objs.offset(j as isize);
-                        if !prev.is_null() {
-                            dma_resv_unlock((*prev).resv);
-                        }
-                    }
-                    return ret;
-                }
-            }
-        }
-        0
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_unlock_reservations()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `objs` must point to an array of `count` valid `DrmGemObject` pointers locked with `acquire_ctx`.
-/// - `acquire_ctx` must point to the WW acquire context used to acquire them.
-pub unsafe extern "C" fn drm_gem_unlock_reservations(
-    objs: *mut *mut DrmGemObject,
-    count: c_int,
-    _acquire_ctx: *mut c_void,
-) {
-    if objs.is_null() || count <= 0 {
-        return;
-    }
-    // SAFETY: `objs` points to `count` GEM object pointers whose reservation locks are held; unlock each.
-    unsafe {
-        for i in 0..count {
-            let obj = *objs.offset(i as isize);
-            if !obj.is_null() {
-                dma_resv_unlock((*obj).resv);
-            }
-        }
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_lru_init()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `lru` must point to allocated, writable storage of a `DrmGemLru` structure.
-pub unsafe extern "C" fn drm_gem_lru_init(lru: *mut DrmGemLru) {
-    if !lru.is_null() {
-        // SAFETY: `lru` is checked non-null; initialize intrusive list head and zero count.
-        unsafe {
-            (*lru).count = 0;
-            init_list_head(core::ptr::addr_of_mut!((*lru).list));
-        }
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_lru_remove_locked()
-/// # Safety
-///
-/// `obj` must point to a live `DrmGemObject`, and caller must hold `dev->gem_lru_mutex`.
-unsafe fn drm_gem_lru_remove_locked(obj: *mut DrmGemObject) {
-    if !obj.is_null()
-        // SAFETY: `obj` is checked non-null; check if object is linked to an LRU list.
-        && !unsafe {
-            (*obj).lru.is_null()
-        }
-    {
-        // SAFETY: `obj` is non-null and linked (checked above); the caller holds `gem_lru_mutex` per this function's `# Safety`, so `lru` cannot change under us.
-        let lru = unsafe { (*obj).lru };
-        // SAFETY: `lru` came from a linked object and is non-null; subtracting the object's page count undoes the earlier add under the same mutex.
-        unsafe {
-            (*lru).count -= ((*obj).size / PAGE_SIZE) as i64;
-        }
-        // SAFETY: `lru_node` is linked on the list that `lru` points to, and the caller holds the LRU lock, so unlinking it here is valid.
-        unsafe { list_del_init(core::ptr::addr_of_mut!((*obj).lru_node)) };
-        // SAFETY: Clears the back-pointer after unlinking, so a later `drm_gem_lru_remove_locked` sees the object as no longer on any list.
-        unsafe {
-            (*obj).lru = core::ptr::null_mut();
-        }
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_lru_remove()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// `obj` must point to a valid, live `DrmGemObject` being removed from its LRU list.
-pub unsafe extern "C" fn drm_gem_lru_remove(obj: *mut DrmGemObject) {
-    if !obj.is_null()
-        // SAFETY: `obj` is checked non-null; check if object is linked to an LRU list.
-        && !unsafe {
-            (*obj).lru.is_null()
-        }
-    {
-        // SAFETY: `obj` is non-null and linked to an LRU (checked above), so its `dev` pointer is valid under this function's `# Safety`.
-        let dev = unsafe { (*obj).dev };
-        // SAFETY: `dev` owns this object and was read above; `gem_lru_mutex` serializes LRU list edits, so it is taken before the unlink.
-        unsafe { mutex_lock(core::ptr::addr_of_mut!((*dev).gem_lru_mutex)) };
-        // SAFETY: Called with `gem_lru_mutex` held by the lock above, which is the precondition of the locked helper.
-        unsafe { drm_gem_lru_remove_locked(obj) };
-        // SAFETY: Releases the `gem_lru_mutex` taken above on the same `dev`.
-        unsafe { mutex_unlock(core::ptr::addr_of_mut!((*dev).gem_lru_mutex)) };
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_lru_move_tail_locked()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `lru` must point to an initialized `DrmGemLru`.
-/// - `obj` must point to a valid, live `DrmGemObject`.
-/// - Caller must hold the LRU's spinlock/mutex protecting `lru->list`.
-pub unsafe extern "C" fn drm_gem_lru_move_tail_locked(lru: *mut DrmGemLru, obj: *mut DrmGemObject) {
-    if lru.is_null() || obj.is_null() {
-        return;
-    }
-    // SAFETY: `lru` and `obj` are checked non-null; link object intrusive node to tail of LRU under caller lock.
-    unsafe {
-        if !(*obj).lru.is_null() {
-            drm_gem_lru_remove_locked(obj);
-        }
-        (*lru).count += ((*obj).size / PAGE_SIZE) as i64;
-        list_add_tail(
-            core::ptr::addr_of_mut!((*obj).lru_node),
-            core::ptr::addr_of_mut!((*lru).list),
-        );
-        (*obj).lru = lru;
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_lru_move_tail()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `lru` must point to an initialized `DrmGemLru`.
-/// - `obj` must point to a valid, live `DrmGemObject`.
-pub unsafe extern "C" fn drm_gem_lru_move_tail(lru: *mut DrmGemLru, obj: *mut DrmGemObject) {
-    if lru.is_null() || obj.is_null() {
-        return;
-    }
-    // SAFETY: `obj` is checked non-null; acquire `gem_lru_mutex` around `drm_gem_lru_move_tail_locked`.
-    unsafe {
-        let dev = (*obj).dev;
-        mutex_lock(core::ptr::addr_of_mut!((*dev).gem_lru_mutex));
-        drm_gem_lru_move_tail_locked(lru, obj);
-        mutex_unlock(core::ptr::addr_of_mut!((*dev).gem_lru_mutex));
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_gem.c drm_gem_lru_scan()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `dev` must point to a valid, live `DrmDevice` whose `gem_lru_mutex` is initialized.
-/// - `lru` must point to an initialized `DrmGemLru` that belongs to `dev`.
-/// - `remaining` must be null or point to a writable `c_ulong` accumulator.
-/// - `shrink`, when set, must accept a live `DrmGemObject` and `ticket` as its arguments.
-pub unsafe extern "C" fn drm_gem_lru_scan(
-    dev: *mut DrmDevice,
-    lru: *mut DrmGemLru,
-    nr_to_scan: c_uint,
-    remaining: *mut c_ulong,
-    shrink: Option<unsafe extern "C" fn(*mut DrmGemObject, *mut c_void) -> bool>,
-    ticket: *mut c_void,
-) -> c_ulong {
-    if dev.is_null() || lru.is_null() {
-        return 0;
-    }
-    let mut freed: c_ulong = 0;
-    // SAFETY: `dev` is non-null (checked above); `gem_lru_mutex` is taken so the LRU list can be walked and unlinked without concurrent edits.
-    unsafe { mutex_lock(core::ptr::addr_of_mut!((*dev).gem_lru_mutex)) };
-    while (freed as c_uint) < nr_to_scan
-        // SAFETY: Check if LRU list is empty under `gem_lru_mutex`.
-        && !unsafe {
-            list_empty(&(*lru).list)
-        }
-    {
-        // SAFETY: `lru` is non-null (checked above) and initialized per this function's `# Safety`; the loop condition ensures the list is non-empty.
-        let cur = unsafe { (*lru).list.next };
-        let obj = cur
-            .cast::<u8>()
-            .wrapping_sub(core::mem::offset_of!(DrmGemObject, lru_node))
-            .cast::<DrmGemObject>();
-        // SAFETY: `obj` is the object embedding list node `cur`, recovered by `offset_of!`; the mutex is held, as the locked helper requires.
-        unsafe { drm_gem_lru_remove_locked(obj) };
-        if let Some(s) = shrink {
-            // SAFETY: `s` is the caller-supplied shrink callback named in this function's `# Safety`; it is called with `obj`, which is no longer on the LRU list.
-            if unsafe { s(obj, ticket) } {
-                // SAFETY: `obj` is the entry unlinked above and is still live, since the LRU lock is held and the shrink callback has not freed it.
-                freed += (unsafe { (*obj).size } / PAGE_SIZE) as c_ulong;
-            } else if !remaining.is_null() {
-                // SAFETY: `remaining` is non-null and writable; accumulate un-shrunk page count.
-                unsafe {
-                    *remaining += ((*obj).size / PAGE_SIZE) as c_ulong;
-                }
-            }
-        }
-    }
-    // SAFETY: Releases the `gem_lru_mutex` taken before the scan loop on the same `dev`.
-    unsafe { mutex_unlock(core::ptr::addr_of_mut!((*dev).gem_lru_mutex)) };
-    freed
-}
-
-// ustream: drivers/gpu/drm/drm_gem.c drm_gem_evict_locked()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `obj` must point to a valid, live `DrmGemObject`.
-/// - Caller must hold the reservation lock on `obj`.
-pub unsafe extern "C" fn drm_gem_evict_locked(obj: *mut DrmGemObject) -> i32 {
-    if obj.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: `obj` is non-null (checked above) and live per this function's `# Safety`; its optional function table is read for the evict callback.
-    if let Some(funcs) = unsafe { (*obj).funcs.as_ref() }
-        && let Some(evict) = funcs.evict
-    {
-        // SAFETY: `evict` comes from the object's function table; the caller holds the reservation lock on `obj` as this function's `# Safety` requires.
-        return unsafe { evict(obj) };
-    }
-    0
-}
-
 #[cfg(test)]
 mod tests {
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use drm_kapi::config::{ENOMEM, PAGE_SIZE};
 
     use super::*;
     use crate::{
         drm_drv_types::DrmDriver,
         drm_drv_upstream::{drm_dev_alloc, drm_dev_put},
         drm_file_upstream::{drm_file_alloc, drm_file_free},
-        drm_gem_types::DrmGemObjectFuncs,
         gem_mapping::mmap_offset,
-        iosys_map_types::{IosysMap, IosysMapAnon0},
     };
-
-    static TEST_VUNMAP_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-    /// # Safety
-    ///
-    /// Test callback; parameters are unused mock pointers.
-    unsafe extern "C" fn test_vunmap(_obj: *mut DrmGemObject, _map: *mut IosysMap) {
-        TEST_VUNMAP_CALLS.fetch_add(1, Ordering::SeqCst);
-    }
-
-    #[test]
-    fn gem_vunmap_clears_iosys_map_and_is_idempotent() {
-        // SAFETY: Stack-allocated mock `DrmGemObject` zero-initialized for test.
-        let mut object: DrmGemObject = unsafe { core::mem::zeroed() };
-        // SAFETY: Stack-allocated mock `DrmGemObjectFuncs` zero-initialized for test.
-        let mut funcs: DrmGemObjectFuncs = unsafe { core::mem::zeroed() };
-        funcs.vunmap = Some(test_vunmap);
-        object.funcs = &mut funcs;
-        let mut backing = 0u8;
-        let mut map = IosysMap {
-            _anon_0: IosysMapAnon0 {
-                vaddr: (&mut backing as *mut u8).cast(),
-            },
-            is_iomem: false,
-        };
-        TEST_VUNMAP_CALLS.store(0, Ordering::SeqCst);
-
-        // SAFETY: Test exercises `drm_gem_vunmap_locked` with valid stack mocks.
-        unsafe {
-            drm_gem_vunmap_locked(&mut object, (&mut map as *mut IosysMap).cast());
-            assert!(map._anon_0.vaddr.is_null());
-            assert!(!map.is_iomem);
-            drm_gem_vunmap_locked(&mut object, (&mut map as *mut IosysMap).cast());
-        }
-
-        assert_eq!(TEST_VUNMAP_CALLS.load(Ordering::SeqCst), 1);
-    }
 
     #[test]
     fn test_gem_handles_flink_and_mmap() {
@@ -1230,9 +509,9 @@ mod tests {
             let dev = drm_dev_alloc(&driver, core::ptr::null_mut());
             let file_priv = drm_file_alloc((*dev).primary);
 
-            let mut obj_raw: DrmGemObject = core::mem::zeroed();
+            let mut obj_raw = DrmGemObject::default();
             let obj = &mut obj_raw as *mut DrmGemObject;
-            drm_gem_private_object_init(dev, obj, 4096);
+            drm_gem_object_init(dev, obj, 4096);
 
             // A failed resource attachment must never expose the reserved
             // slot to lookups, and must return the handle group's reference.
@@ -1276,14 +555,6 @@ mod tests {
                 crate::gem_mapping::lookup(file, offset, 2 * page),
                 Err(err) if err == -EINVAL
             ));
-
-            // 4. LRU management
-            let mut lru: DrmGemLru = core::mem::zeroed();
-            drm_gem_lru_init(&mut lru);
-            drm_gem_lru_move_tail(&mut lru, obj);
-            assert_eq!(lru.count, 1); // 4096 >> 12 = 1
-            drm_gem_lru_remove(obj);
-            assert_eq!(lru.count, 0);
 
             // Closing one alias leaves the other handle's mapping permission intact.
             let mut alias = 0;

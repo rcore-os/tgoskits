@@ -312,9 +312,6 @@ static STARRY_DMABUF_OPS: DmaBufOps = DmaBufOps {
     release: Some(starry_dmabuf_release),
     begin_cpu_access: None,
     end_cpu_access: None,
-    mmap: None,
-    vmap: None,
-    vunmap: None,
 };
 
 /// # Safety

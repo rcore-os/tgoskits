@@ -792,7 +792,7 @@ pub unsafe extern "C" fn drm_mode_getfb2_ioctl(
 
     'out: {
         // SAFETY: Check if plane 0 has a backing GEM object or driver handle creator.
-        if unsafe { (*fb).obj[0] }.is_null() && (num_planes > 1 || !have_create_handle) {
+        if unsafe { (*fb).object(0) }.is_null() && (num_planes > 1 || !have_create_handle) {
             ret = -ENODEV;
             break 'out;
         }
@@ -842,7 +842,7 @@ pub unsafe extern "C" fn drm_mode_getfb2_ioctl(
         for i in 0..num_planes {
             for j in 0..i {
                 // SAFETY: Check if plane `i` shares backing object with plane `j`.
-                if unsafe { (*fb).obj[i] } == unsafe { (*fb).obj[j] } {
+                if unsafe { (*fb).object(i) } == unsafe { (*fb).object(j) } {
                     // SAFETY: Reuse already created handle for shared backing object.
                     unsafe { (*r).handles[i] = (*r).handles[j] };
                     break;
@@ -854,7 +854,7 @@ pub unsafe extern "C" fn drm_mode_getfb2_ioctl(
             }
 
             // SAFETY: `fb` is valid; read backing GEM object for plane `i`.
-            let obj = unsafe { (*fb).obj[i] };
+            let obj = unsafe { (*fb).object(i) };
             if !obj.is_null() {
                 // SAFETY: Create handle in `file_priv` for backing GEM object.
                 ret = unsafe { drm_gem_handle_create(file_priv, obj, &mut (*r).handles[i]) };
@@ -1108,7 +1108,7 @@ pub unsafe extern "C" fn drm_framebuffer_init(
             unsafe { (*fb).internal_flags &= !flag };
         }
         // SAFETY: `fb` is valid; read backing GEM object pointer.
-        let obj = unsafe { (*fb).obj[i as usize] };
+        let obj = unsafe { (*fb).object(i as usize) };
         if !obj.is_null() {
             let exists =
                 // SAFETY: Acquire reference on backing GEM object if it exists.
@@ -1171,7 +1171,7 @@ unsafe fn drm_framebuffer_init_err(fb: *mut DrmFramebuffer, num_planes: u32, ret
         if unsafe { (*fb).internal_flags } & flag != 0 {
             // SAFETY: Release acquired GEM object reference.
             unsafe {
-                drm_gem_object_handle_put_unlocked((*fb).obj[i as usize]);
+                drm_gem_object_handle_put_unlocked((*fb).object(i as usize));
                 (*fb).internal_flags &= !flag;
             }
         }
@@ -1258,7 +1258,7 @@ pub unsafe extern "C" fn drm_framebuffer_cleanup(fb: *mut DrmFramebuffer) {
         // SAFETY: Check if handle reference is held for plane `i`.
         if unsafe { (*fb).internal_flags } & drm_framebuffer_has_handle_ref(i) != 0 {
             // SAFETY: Release handle reference on backing GEM object.
-            unsafe { drm_gem_object_handle_put_unlocked((*fb).obj[i as usize]) };
+            unsafe { drm_gem_object_handle_put_unlocked((*fb).object(i as usize)) };
         }
     }
 

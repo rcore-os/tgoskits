@@ -14,6 +14,7 @@ use drm_kapi::types::Kref;
 use crate::drm_property_types::DrmProperty;
 
 #[repr(C, align(8))]
+#[derive(Default)]
 pub struct DrmModeObject {
     pub id: u32,
     pub r#type: u32,

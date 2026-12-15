@@ -25,6 +25,7 @@ use crate::{
 
 /// Mutual exclusion lock supporting wait/wound and wait/die acquisition protocols.
 #[repr(C)]
+#[derive(Default)]
 pub struct WwMutex {
     pub base: Mutex,
     pub ctx: *mut WwAcquireCtx,

@@ -6,7 +6,7 @@
 //! per-file identity, import and export.
 
 use core::{
-    ffi::{c_char, c_int, c_ulong, c_void},
+    ffi::{c_char, c_int, c_void},
     ptr::NonNull,
 };
 
@@ -29,7 +29,6 @@ use crate::{
     drm_file_upstream::OpenFile,
     drm_gem_types::DrmGemObject,
     gem_mapping::GemPin,
-    iosys_map_types::IosysMap,
 };
 
 const ENOENT: i32 = 2;
@@ -52,9 +51,6 @@ pub struct DmaBufOps {
     pub release: Option<unsafe extern "C" fn(*mut DmaBuf)>,
     pub begin_cpu_access: Option<unsafe extern "C" fn(*mut DmaBuf, c_int) -> c_int>,
     pub end_cpu_access: Option<unsafe extern "C" fn(*mut DmaBuf, c_int) -> c_int>,
-    pub mmap: Option<unsafe extern "C" fn(*mut DmaBuf, *mut c_void) -> c_int>,
-    pub vmap: Option<unsafe extern "C" fn(*mut DmaBuf, *mut c_void) -> c_int>,
-    pub vunmap: Option<unsafe extern "C" fn(*mut DmaBuf, *mut c_void)>,
 }
 
 #[repr(C)]
@@ -63,15 +59,10 @@ pub struct DmaBuf {
     pub file: *mut File,
     pub attachments: ListHead,
     pub ops: *const DmaBufOps,
-    pub vmapping_counter: u32,
-    pub _vmapping_pad: u32,
-    pub vmap_ptr: IosysMap,
     pub exp_name: *const c_char,
     pub name: *const c_char,
     pub name_lock: Spinlock,
-    pub _name_lock_pad: u32,
     pub owner: *mut c_void,
-    pub list_node: ListHead,
     pub r#priv: *mut c_void,
     pub resv: *mut DmaResv,
 }
@@ -97,17 +88,6 @@ pub struct DmaBufExportInfo {
 }
 
 // Linux v7.2.3 x86_64 `struct dma_buf` / `dma_buf_ops` / `dma_buf_export_info`.
-const _: () = {
-    assert!(core::mem::size_of::<DmaBufOps>() == 96);
-    assert!(core::mem::offset_of!(DmaBuf, ops) == 32);
-    assert!(core::mem::offset_of!(DmaBuf, vmap_ptr) == 48);
-    assert!(core::mem::offset_of!(DmaBuf, name_lock) == 80);
-    assert!(core::mem::offset_of!(DmaBuf, owner) == 88);
-    assert!(core::mem::offset_of!(DmaBuf, r#priv) == 112);
-    assert!(core::mem::offset_of!(DmaBuf, resv) == 120);
-    assert!(core::mem::size_of::<DmaBufExportInfo>() == 56);
-};
-
 pub static DRM_GEM_PRIME_DMABUF_OPS: DmaBufOps = DmaBufOps {
     attach: None,
     detach: None,
@@ -118,9 +98,6 @@ pub static DRM_GEM_PRIME_DMABUF_OPS: DmaBufOps = DmaBufOps {
     release: Some(drm_gem_dmabuf_release),
     begin_cpu_access: None,
     end_cpu_access: None,
-    mmap: Some(drm_gem_dmabuf_mmap),
-    vmap: Some(drm_gem_dmabuf_vmap),
-    vunmap: Some(drm_gem_dmabuf_vunmap),
 };
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_dmabuf_export()
@@ -341,80 +318,6 @@ unsafe fn drm_gem_map_dma_buf(
 /// this mapping's reference before the attachment releases the exporter.
 pub fn unmap_direct(_attach: *mut DmaBufAttachment, _segments: MappedSegments, _direction: c_int) {}
 
-// upstream: drivers/gpu/drm/drm_prime.c drm_gem_dmabuf_vmap()
-#[unsafe(no_mangle)]
-/// # Safety
-/// If `dma_buf` is non-null, it must be a referenced GEM export. `map` must point to writable
-/// `IosysMap` storage, with reservation serialization required by `drm_gem_vmap`.
-pub unsafe extern "C" fn drm_gem_dmabuf_vmap(dma_buf: *mut DmaBuf, map: *mut c_void) -> i32 {
-    if dma_buf.is_null() {
-        return -EINVAL;
-    }
-    let obj = unsafe {
-        // SAFETY: The caller retains the device/file/DMA-BUF reference required by this PRIME operation until all imports, exports, and transfers finish.
-        (*dma_buf).r#priv
-    }
-    .cast::<DrmGemObject>();
-    unsafe {
-        // SAFETY: The caller retains the device/file/DMA-BUF reference required by this PRIME operation until all imports, exports, and transfers finish.
-        crate::drm_gem_upstream::drm_gem_vmap(obj, map)
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_gem_dmabuf_vunmap()
-#[unsafe(no_mangle)]
-/// # Safety
-/// If `dma_buf` is non-null, it must be a referenced GEM export. `map` must hold a successful
-/// matching vmap; all users of that mapping must have stopped before this call.
-pub unsafe extern "C" fn drm_gem_dmabuf_vunmap(dma_buf: *mut DmaBuf, map: *mut c_void) {
-    if !dma_buf.is_null() {
-        let obj = unsafe {
-            // SAFETY: The caller retains the device/file/DMA-BUF reference required by this PRIME operation until all imports, exports, and transfers finish.
-            (*dma_buf).r#priv
-        }
-        .cast::<DrmGemObject>();
-        unsafe {
-            // SAFETY: The caller retains the device/file/DMA-BUF reference required by this PRIME operation until all imports, exports, and transfers finish.
-            crate::drm_gem_upstream::drm_gem_vunmap(obj, map)
-        };
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_gem_prime_mmap()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `obj` must be null or a live referenced GEM object. `vma` must satisfy the driver mmap
-/// callback contract and remain exclusively accessible during setup.
-pub unsafe extern "C" fn drm_gem_prime_mmap(obj: *mut DrmGemObject, vma: *mut c_void) -> i32 {
-    if obj.is_null() {
-        return -EINVAL;
-    }
-    unsafe {
-        // SAFETY: The caller retains the device/file/DMA-BUF reference required by this PRIME operation until all imports, exports, and transfers finish.
-        crate::drm_gem_upstream::drm_gem_mmap_obj(obj, (*obj).size as c_ulong, vma)
-    }
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_gem_dmabuf_mmap()
-#[unsafe(no_mangle)]
-/// # Safety
-/// If `dma_buf` is non-null, it must be a live GEM export. `vma` must satisfy the exported GEM driver
-/// mmap callback contract and remain valid throughout setup.
-pub unsafe extern "C" fn drm_gem_dmabuf_mmap(dma_buf: *mut DmaBuf, vma: *mut c_void) -> i32 {
-    if dma_buf.is_null() {
-        return -EINVAL;
-    }
-    let obj = unsafe {
-        // SAFETY: The caller retains the device/file/DMA-BUF reference required by this PRIME operation until all imports, exports, and transfers finish.
-        (*dma_buf).r#priv
-    }
-    .cast::<DrmGemObject>();
-    unsafe {
-        // SAFETY: The caller retains the device/file/DMA-BUF reference required by this PRIME operation until all imports, exports, and transfers finish.
-        drm_gem_prime_mmap(obj, vma)
-    }
-}
-
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_prime_export()
 #[unsafe(no_mangle)]
 /// # Safety
@@ -580,8 +483,8 @@ mod tests {
         drm_drv_upstream::{drm_dev_alloc, drm_dev_put},
         drm_file_upstream::{drm_file_alloc, drm_file_free},
         drm_gem_upstream::{
-            drm_gem_handle_create, drm_gem_handle_delete, drm_gem_object_lookup,
-            drm_gem_object_put, drm_gem_private_object_init,
+            drm_gem_handle_create, drm_gem_handle_delete, drm_gem_object_init,
+            drm_gem_object_lookup, drm_gem_object_put,
         },
         test_file_ops,
     };
@@ -604,7 +507,7 @@ mod tests {
             let obj = drm_kapi::memory::kzalloc(core::mem::size_of::<DrmGemObject>(), GFP_KERNEL)
                 .cast::<DrmGemObject>();
             assert!(!obj.is_null());
-            drm_gem_private_object_init(dev, obj, 4096);
+            drm_gem_object_init(dev, obj, 4096);
             let mut orig_handle: u32 = 0;
             assert_eq!(drm_gem_handle_create(file_priv, obj, &mut orig_handle), 0);
             assert_ne!(orig_handle, 0);

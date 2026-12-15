@@ -61,6 +61,7 @@ pub struct TimerList {
 }
 
 #[repr(C)]
+#[derive(Default)]
 pub struct AtomicT {
     pub counter: AtomicI32,
 }
@@ -119,11 +120,13 @@ impl Default for Spinlock {
 }
 
 #[repr(C)]
+#[derive(Default)]
 pub struct RefcountT {
     pub refs: AtomicT,
 }
 
 #[repr(C)]
+#[derive(Default)]
 pub struct Kref {
     pub refcount: RefcountT,
 }
@@ -201,6 +204,7 @@ pub struct DmaFenceOps {
 // Linux v7.2.3 include/linux/dma-resv.h `struct dma_resv`: the embedded WW mutex
 // and the native reservation-sidecar pointer.
 #[repr(C, align(8))]
+#[derive(Default)]
 pub struct DmaResv {
     pub lock: crate::ww_mutex::WwMutex,
     pub fences: *mut c_void,

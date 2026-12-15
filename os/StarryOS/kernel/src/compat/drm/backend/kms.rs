@@ -576,7 +576,7 @@ unsafe fn resolve(
     {
         return Err(NEG_EOPNOTSUPP);
     }
-    let object = fb.obj[0];
+    let object = fb.object(0);
     // The legacy scanout accepted only device resources owned by this driver.
     // Imported DMA-BUFs and backing-only dumb buffers stay rejected.
     let buffer = match gem::framebuffer_handle(fb) {

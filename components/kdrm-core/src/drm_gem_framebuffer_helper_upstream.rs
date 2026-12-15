@@ -4,34 +4,17 @@
 
 use core::ptr::null_mut;
 
-use drm_kapi::{assert::warn_on, memory::kfree};
+use drm_kapi::assert::warn_on;
 
 use crate::{
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
     drm_fourcc_types::DrmFormatInfo,
     drm_framebuffer_types::{DRM_FORMAT_MAX_PLANES, DrmFramebuffer},
-    drm_framebuffer_upstream::drm_framebuffer_cleanup,
     drm_gem_types::DrmGemObject,
-    drm_gem_upstream::{drm_gem_handle_create, drm_gem_object_put},
+    drm_gem_upstream::drm_gem_handle_create,
     uapi_drm_mode_types::DrmModeFbCmd2,
 };
-
-/// Number of planes in the framebuffer's format, capped at the framebuffer
-/// array size. Returns 0 when the format is not set.
-///
-/// # Safety
-/// `fb` must point at a valid framebuffer.
-unsafe fn fb_plane_count(fb: *const DrmFramebuffer) -> usize {
-    // SAFETY: `fb` is valid per the caller contract.
-    let format = unsafe { (*fb).format };
-    if format.is_null() {
-        return 0;
-    }
-    // SAFETY: a non-null format pointer refers to a live format description.
-    let planes = unsafe { (*format).plane_count() };
-    planes.min(DRM_FORMAT_MAX_PLANES)
-}
 
 /// Returns the GEM object backing `plane` of `fb`, or null (with a warning) if
 /// the plane index is out of range or no object is attached.
@@ -48,36 +31,14 @@ pub unsafe extern "C" fn drm_gem_fb_get_obj(
     }
     // SAFETY: `fb` is non-null and valid per the caller contract.
     let framebuffer = unsafe { &*fb };
-    if warn_on(framebuffer.dev.is_null() || plane as usize >= framebuffer.obj.len()) {
+    if warn_on(framebuffer.dev.is_null() || plane as usize >= DRM_FORMAT_MAX_PLANES) {
         return null_mut();
     }
-    let obj = framebuffer.obj[plane as usize];
+    let obj = framebuffer.object(plane as usize);
     if warn_on(obj.is_null()) {
         return null_mut();
     }
     obj
-}
-
-/// Destroys a GEM-backed framebuffer: drops the plane references, runs the core
-/// cleanup, and frees the framebuffer. Null is ignored.
-///
-/// # Safety
-/// `fb` must be a framebuffer created by this module that has no remaining
-/// users and is not freed elsewhere.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn drm_gem_fb_destroy(fb: *mut DrmFramebuffer) {
-    if fb.is_null() {
-        return;
-    }
-    // SAFETY: `fb` is valid and unused per the caller contract; each plane reference is dropped exactly once before the framebuffer is freed.
-    unsafe {
-        let planes = fb_plane_count(fb);
-        for &obj in (*fb).obj.iter().take(planes) {
-            drm_gem_object_put(obj);
-        }
-        drm_framebuffer_cleanup(fb);
-        kfree(fb);
-    }
 }
 
 /// Exposes the first plane's GEM object as a handle on `file`.
@@ -92,7 +53,7 @@ pub unsafe extern "C" fn drm_gem_fb_create_handle(
     handle: *mut u32,
 ) -> i32 {
     // SAFETY: the caller contract above covers `fb`, `file`, and `handle`.
-    unsafe { drm_gem_handle_create(file, (*fb).obj[0], handle) }
+    unsafe { drm_gem_handle_create(file, (*fb).object(0), handle) }
 }
 
 /// # Safety

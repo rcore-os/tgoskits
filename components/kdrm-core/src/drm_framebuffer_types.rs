@@ -1,16 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//
-// Field-for-field mirror of the Linux v7.2.3 x86_64 definitions below,
-// generated from the configured reference build's DWARF layout (pahole). Every
-// size and field offset is pinned by a compile-time assertion.
-//! Linux DRM type definitions. Source headers:
-//! `include/drm/drm_framebuffer.h`
+//! Registered DRM framebuffers and their per-plane GEM references.
 
-use core::{
-    ffi::c_char,
-    mem::{align_of, size_of},
-};
+use core::ffi::c_char;
 
 use drm_kapi::types::ListHead;
 
@@ -38,6 +30,7 @@ pub struct DrmFramebufferFuncs {
 }
 
 #[repr(C, align(8))]
+#[derive(Default)]
 pub struct DrmFramebuffer {
     pub dev: *mut DrmDevice,
     pub head: ListHead,
@@ -53,35 +46,15 @@ pub struct DrmFramebuffer {
     pub flags: i32,
     pub internal_flags: u32,
     pub filp_head: ListHead,
-    pub obj: [*mut DrmGemObject; 4],
+    pub planes: [Option<crate::gem_mapping::GemPin>; DRM_FORMAT_MAX_PLANES],
 }
 
-const _: () = assert!(size_of::<DrmFramebufferFuncs>() == 24);
-const _: () = assert!(core::mem::offset_of!(DrmFramebufferFuncs, destroy) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmFramebufferFuncs, create_handle) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmFramebufferFuncs, dirty) == 16);
-const _: () = assert!(size_of::<DrmFramebuffer>() == 192);
-const _: () = assert!(align_of::<DrmFramebuffer>() == 8);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, dev) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, head) == 8);
-const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, base) == 24);
-const _: () = assert!(size_of::<DrmModeObject>() == 32);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, comm) == 56);
-const _: () = assert!(size_of::<[c_char; 16]>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, format) == 72);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, funcs) == 80);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, pitches) == 88);
-const _: () = assert!(size_of::<[u32; 4]>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, offsets) == 104);
-const _: () = assert!(size_of::<[u32; 4]>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, modifier) == 120);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, width) == 128);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, height) == 132);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, flags) == 136);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, internal_flags) == 140);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, filp_head) == 144);
-const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmFramebuffer, obj) == 160);
-const _: () = assert!(size_of::<[*mut DrmGemObject; 4]>() == 32);
-const _: () = assert!(size_of::<DrmFramebuffer>() == 192);
+impl DrmFramebuffer {
+    /// Borrow a plane for as long as the caller retains this framebuffer.
+    pub fn object(&self, index: usize) -> *mut DrmGemObject {
+        self.planes
+            .get(index)
+            .and_then(Option::as_ref)
+            .map_or(core::ptr::null_mut(), crate::gem_mapping::GemPin::as_ptr)
+    }
+}

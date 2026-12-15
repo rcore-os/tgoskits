@@ -63,7 +63,6 @@ pub struct DrmDevice {
     pub vram_mm: *mut c_void,
     pub switch_power_state: SwitchPowerState,
     pub debugfs_root: *mut c_void,
-    pub gem_lru_mutex: Mutex,
 }
 
 pub type SwitchPowerState = u32;

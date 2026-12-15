@@ -25,7 +25,7 @@ use crate::{
     drm_device_types::DrmDevice,
     drm_drv_types::DrmDriver,
     drm_file_types::{DrmFile, DrmMinor},
-    drm_mode_object_upstream::{DRIVER_GEM, DRIVER_MODESET, drm_core_check_feature},
+    drm_mode_object_upstream::{DRIVER_MODESET, drm_core_check_feature},
 };
 
 pub const DRM_MINOR_PRIMARY: c_int = 0;
@@ -267,16 +267,10 @@ unsafe fn drm_dev_init(dev: *mut DrmDevice, driver: *const DrmDriver, parent: *m
 
         mutex_init(core::ptr::addr_of_mut!((*dev).object_name_lock));
 
-        mutex_init(core::ptr::addr_of_mut!((*dev).gem_lru_mutex));
-
         if let Err(error) = reserve_minors(dev) {
             return error;
         }
         (*dev).offsets = Some(alloc::boxed::Box::default());
-        if drm_core_check_feature(dev, DRIVER_GEM) {
-            crate::drm_gem_upstream::drm_gem_init(dev);
-        }
-
         0
     }
 }

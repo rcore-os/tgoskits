@@ -4,12 +4,7 @@ use alloc::{boxed::Box, vec::Vec};
 use core::{cell::UnsafeCell, ptr};
 use std::{process::Command, string::String};
 
-use drm_kapi::{
-    config::{GFP_KERNEL, is_err},
-    list::init_list_head,
-    locks::spin_lock_init,
-    memory::{kfree, kref_init, kzalloc},
-};
+use drm_kapi::{config::is_err, list::init_list_head, locks::spin_lock_init, memory::kref_init};
 use kdrm_core::{
     commit::Commit,
     drm_atomic_helper_upstream::{
@@ -117,7 +112,7 @@ unsafe extern "C" fn destroy_framebuffer(fb: *mut DrmFramebuffer) {
     // SAFETY: Core invokes at the last reference of this core-only fixture FB.
     unsafe {
         drm_framebuffer_cleanup(fb);
-        kfree(fb);
+        drop(Box::from_raw(fb));
     }
 }
 
@@ -207,9 +202,7 @@ impl Scene {
             drm_mode_config_reset(dev);
             // This core-only framebuffer has no DMA/GEM storage. Hardware
             // allocation, presentation and IRQ contracts belong to KVM tests.
-            let fb = kzalloc(core::mem::size_of::<DrmFramebuffer>(), GFP_KERNEL)
-                .cast::<DrmFramebuffer>();
-            assert!(!fb.is_null());
+            let fb = Box::into_raw(Box::new(DrmFramebuffer::default()));
             (*fb).dev = dev;
             (*fb).width = 640;
             (*fb).height = 480;

@@ -180,7 +180,7 @@ pub(super) unsafe fn resolve(
         return Ok(Some(Update::Move(position)));
     }
     let surface = Surface {
-        object: fb.obj[0],
+        object: fb.object(0),
         framebuffer: new.fb,
         buffer: gem::framebuffer_handle(fb).ok_or(NEG_EOPNOTSUPP)?,
         layout: tx::ImageLayout {

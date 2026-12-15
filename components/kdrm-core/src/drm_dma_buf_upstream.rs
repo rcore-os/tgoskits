@@ -266,7 +266,6 @@ pub unsafe extern "C" fn dma_buf_export(exp_info: *const DmaBufExportInfo) -> *m
             info.resv
         };
         init_list_head(ptr::addr_of_mut!((*dmabuf).attachments));
-        init_list_head(ptr::addr_of_mut!((*dmabuf).list_node));
         spin_lock_init(&mut (*dmabuf).name_lock);
     }
 
@@ -656,9 +655,6 @@ mod tests {
         release: Some(release),
         begin_cpu_access: Some(begin),
         end_cpu_access: Some(end),
-        mmap: None,
-        vmap: None,
-        vunmap: None,
     };
 
     #[test]
@@ -739,9 +735,6 @@ mod tests {
             release: Some(release),
             begin_cpu_access: Some(begin),
             end_cpu_access: Some(end),
-            mmap: None,
-            vmap: None,
-            vunmap: None,
         };
         let info = DmaBufExportInfo {
             exp_name: c"invalid".as_ptr(),
