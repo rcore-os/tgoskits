@@ -43,6 +43,7 @@ cqhci-host
 crab-usb
 cv181x-clock
 sdhci-host
+sg2002-tpu
 dwmmc-host
 intel-hda
 motorcomm-yt6801
