@@ -4904,6 +4904,7 @@ dependencies = [
 name = "kdrm-core"
 version = "0.1.0"
 dependencies = [
+ "dma-api",
  "drm-kapi",
  "linux-drm-uapi",
  "spin",

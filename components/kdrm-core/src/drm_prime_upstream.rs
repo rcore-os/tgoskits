@@ -6,7 +6,7 @@
 //! per-file identity, import and export.
 
 use core::{
-    ffi::{c_char, c_int, c_uint, c_ulong, c_void},
+    ffi::{c_char, c_int, c_ulong, c_void},
     ptr::NonNull,
 };
 
@@ -107,8 +107,8 @@ const _: () = {
 };
 
 pub static DRM_GEM_PRIME_DMABUF_OPS: DmaBufOps = DmaBufOps {
-    attach: Some(drm_gem_map_attach),
-    detach: Some(drm_gem_map_detach),
+    attach: None,
+    detach: None,
     pin: None,
     unpin: None,
     map_dma_buf: Some(drm_gem_map_dma_buf),
@@ -504,62 +504,6 @@ pub unsafe extern "C" fn drm_prime_handle_to_fd_ioctl(
     }
 }
 
-// upstream: drivers/gpu/drm/drm_prime.c drm_gem_map_attach()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dma_buf` must be null or a GEM-backed export retained by the DMA-BUF core. Its object and
-/// immutable callback table must remain live through the pin callback.
-pub unsafe extern "C" fn drm_gem_map_attach(
-    dma_buf: *mut DmaBuf,
-    _attach: *mut DmaBufAttachment,
-) -> i32 {
-    if dma_buf.is_null() {
-        return -EINVAL;
-    }
-    let obj = unsafe {
-        // SAFETY: The DMA-BUF attachment retains its exporter and SG-table lifetime; map/unmap and attach/detach are paired by the DMA-BUF core contract.
-        (*dma_buf).r#priv
-    }
-    .cast::<DrmGemObject>();
-    if let Some(funcs) = unsafe {
-        // SAFETY: The DMA-BUF attachment retains its exporter and SG-table lifetime; map/unmap and attach/detach are paired by the DMA-BUF core contract.
-        (*obj).funcs.as_ref()
-    } && let Some(pin) = funcs.pin
-    {
-        return unsafe {
-            // SAFETY: The DMA-BUF attachment retains its exporter and SG-table lifetime; map/unmap and attach/detach are paired by the DMA-BUF core contract.
-            pin(obj)
-        };
-    }
-    0
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_gem_map_detach()
-#[unsafe(no_mangle)]
-/// # Safety
-/// If `dma_buf` is non-null, it must be a live `DmaBuf` created by `drm_gem_dmabuf_export`.
-/// Calling this pairs with `drm_gem_map_attach` to release any pin held on the buffer.
-pub unsafe extern "C" fn drm_gem_map_detach(dma_buf: *mut DmaBuf, _attach: *mut DmaBufAttachment) {
-    if dma_buf.is_null() {
-        return;
-    }
-    let obj = unsafe {
-        // SAFETY: The DMA-BUF attachment retains its exporter and SG-table lifetime; map/unmap and attach/detach are paired by the DMA-BUF core contract.
-        (*dma_buf).r#priv
-    }
-    .cast::<DrmGemObject>();
-    if let Some(funcs) = unsafe {
-        // SAFETY: The DMA-BUF attachment retains its exporter and SG-table lifetime; map/unmap and attach/detach are paired by the DMA-BUF core contract.
-        (*obj).funcs.as_ref()
-    } && let Some(unpin) = funcs.unpin
-    {
-        unsafe {
-            // SAFETY: The DMA-BUF attachment retains its exporter and SG-table lifetime; map/unmap and attach/detach are paired by the DMA-BUF core contract.
-            unpin(obj)
-        };
-    }
-}
-
 /// # Safety
 /// The live attachment retains the GEM exporter and its backing.
 unsafe fn drm_gem_map_dma_buf(
@@ -729,20 +673,14 @@ pub unsafe extern "C" fn drm_gem_prime_import_dev(
     dma_buf: *mut DmaBuf,
     attach_dev: *mut c_void,
 ) -> *mut DrmGemObject {
-    if unsafe {
-        // SAFETY: The caller owns a live DMA-BUF reference for the import; its attachment and mapped SG table remain valid until unmap and detach complete.
-        drm_gem_is_prime_exported_dma_buf(dev, dma_buf)
-    } {
-        let obj = unsafe {
-            // SAFETY: The caller owns a live DMA-BUF reference for the import; its attachment and mapped SG table remain valid until unmap and detach complete.
-            (*dma_buf).r#priv
+    // SAFETY: The caller retains the buffer and device. A self-export owns
+    // the original GEM object, so acquire it directly without a new mapping.
+    unsafe {
+        if drm_gem_is_prime_exported_dma_buf(dev, dma_buf) {
+            let obj = (*dma_buf).r#priv.cast::<DrmGemObject>();
+            crate::drm_gem_upstream::drm_gem_object_get(obj);
+            return obj;
         }
-        .cast::<DrmGemObject>();
-        unsafe {
-            // SAFETY: The caller owns a live DMA-BUF reference for the import; its attachment and mapped SG table remain valid until unmap and detach complete.
-            crate::drm_gem_upstream::drm_gem_object_get(obj)
-        };
-        return obj;
     }
     // SAFETY: The device retains its immutable driver table.
     let Some(import) =

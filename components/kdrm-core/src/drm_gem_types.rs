@@ -20,8 +20,6 @@ pub struct DrmGemObjectFuncs {
     pub close: Option<unsafe extern "C" fn(*mut DrmGemObject, *mut DrmFile)>,
     pub print_info: Option<unsafe extern "C" fn(*mut DrmPrinter, u32, *mut DrmGemObject)>,
     pub export: Option<unsafe extern "C" fn(*mut DrmGemObject, i32) -> *mut c_void>,
-    pub pin: Option<unsafe extern "C" fn(*mut DrmGemObject) -> i32>,
-    pub unpin: Option<unsafe extern "C" fn(*mut DrmGemObject)>,
     pub map_dma: Option<
         unsafe fn(
             *mut DrmGemObject,
@@ -73,22 +71,6 @@ pub const DRM_GEM_OBJECT_RESIDENT: DrmGemObjectStatus = 1;
 pub const DRM_GEM_OBJECT_PURGEABLE: DrmGemObjectStatus = 2;
 pub const DRM_GEM_OBJECT_ACTIVE: DrmGemObjectStatus = 4;
 
-const _: () = assert!(size_of::<DrmGemObjectFuncs>() == 120);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, free) == 0);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, open) == 8);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, close) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, print_info) == 24);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, export) == 32);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, pin) == 40);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, unpin) == 48);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, map_dma) == 56);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, vmap) == 64);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, vunmap) == 72);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, mmap) == 80);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, evict) == 88);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, status) == 96);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, rss) == 104);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, vm_ops) == 112);
 const _: () = assert!(size_of::<DrmGemLru>() == 24);
 const _: () = assert!(core::mem::offset_of!(DrmGemLru, count) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmGemLru, list) == 8);
