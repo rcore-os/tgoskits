@@ -11,16 +11,10 @@ use core::{
 };
 
 use drm_kapi::{
-    config::{EINVAL, ENOMEM, EOVERFLOW, GFP_KERNEL, PAGE_SHIFT, PAGE_SIZE, is_err},
-    frame::{pfn_to_page, try_page_to_phys},
+    config::{EINVAL, ENOMEM, err_ptr, is_err},
     kernel_services::{fd_install, get_unused_fd_flags, put_unused_fd},
-    memory::{kfree, kmalloc},
     mutex::{mutex_lock, mutex_unlock},
-    scatterlist::{
-        sg_alloc_table_from_pages_segment, sg_dma_address, sg_dma_len, sg_free_table, sg_next,
-        sg_page,
-    },
-    types::{File, ListHead, Page, SgTable, Spinlock},
+    types::{File, ListHead, Spinlock},
 };
 
 use crate::{
@@ -40,8 +34,10 @@ use crate::{
 const ENOENT: i32 = 2;
 const DRM_CLOEXEC: u32 = 0x80000;
 const DRM_RDWR: u32 = 0x2;
-// Linux include/linux/dma-mapping.h: GEM exports require coherent backing.
-const DMA_ATTR_SKIP_CPU_SYNC: u64 = 1 << 5;
+
+/// Immutable bus addresses in the importing device's DMA domain. The exporter
+/// retains the backing while the attachment owns the mapping.
+pub type MappedSegments = alloc::sync::Arc<[dma_api::DmaSegment]>;
 
 #[repr(C)]
 pub struct DmaBufOps {
@@ -49,8 +45,8 @@ pub struct DmaBufOps {
     pub detach: Option<unsafe extern "C" fn(*mut DmaBuf, *mut DmaBufAttachment)>,
     pub pin: Option<unsafe extern "C" fn(*mut DmaBufAttachment) -> c_int>,
     pub unpin: Option<unsafe extern "C" fn(*mut DmaBufAttachment)>,
-    pub map_dma_buf: Option<unsafe extern "C" fn(*mut DmaBufAttachment, c_int) -> *mut SgTable>,
-    pub unmap_dma_buf: Option<unsafe extern "C" fn(*mut DmaBufAttachment, *mut SgTable, c_int)>,
+    pub map_dma_buf: Option<unsafe fn(*mut DmaBufAttachment, c_int) -> Result<MappedSegments, i32>>,
+    pub unmap_dma_buf: Option<unsafe fn(*mut DmaBufAttachment, MappedSegments, c_int)>,
     pub release: Option<unsafe extern "C" fn(*mut DmaBuf)>,
     pub begin_cpu_access: Option<unsafe extern "C" fn(*mut DmaBuf, c_int) -> c_int>,
     pub end_cpu_access: Option<unsafe extern "C" fn(*mut DmaBuf, c_int) -> c_int>,
@@ -83,7 +79,7 @@ pub struct DmaBufAttachment {
     pub dmabuf: *mut DmaBuf,
     pub dev: *mut c_void,
     pub node: ListHead,
-    pub sg_table: *mut SgTable,
+    pub(crate) mapping: Option<MappedSegments>,
     pub r#priv: *mut c_void,
 }
 
@@ -116,7 +112,7 @@ pub static DRM_GEM_PRIME_DMABUF_OPS: DmaBufOps = DmaBufOps {
     pin: None,
     unpin: None,
     map_dma_buf: Some(drm_gem_map_dma_buf),
-    unmap_dma_buf: Some(drm_gem_unmap_dma_buf),
+    unmap_dma_buf: Some(unmap_direct),
     release: Some(drm_gem_dmabuf_release),
     begin_cpu_access: None,
     end_cpu_access: None,
@@ -564,82 +560,31 @@ pub unsafe extern "C" fn drm_gem_map_detach(dma_buf: *mut DmaBuf, _attach: *mut 
     }
 }
 
-// upstream: drivers/gpu/drm/drm_prime.c drm_gem_map_dma_buf()
-#[unsafe(no_mangle)]
 /// # Safety
-/// `attach` must be null or a live attachment retaining a GEM-backed export. The caller must
-/// serialize mapping against detach and obey the exporter callback contract.
-pub unsafe extern "C" fn drm_gem_map_dma_buf(
+/// The live attachment retains the GEM exporter and its backing.
+unsafe fn drm_gem_map_dma_buf(
     attach: *mut DmaBufAttachment,
-    direction: c_int,
-) -> *mut SgTable {
-    if attach.is_null() || !(0..=2).contains(&direction) {
-        return drm_kapi::config::err_ptr(-EINVAL);
-    }
-    // SAFETY: The retained attachment owns its exporter throughout mapping.
-    let (dmabuf, device) = unsafe { ((*attach).dmabuf, (*attach).dev) };
-    if dmabuf.is_null() {
-        return drm_kapi::config::err_ptr(-EINVAL);
-    }
-    // SAFETY: This callback belongs to GEM exports; reading `r#priv` gives the retained GEM object.
-    let object = unsafe { (*dmabuf).r#priv.cast::<DrmGemObject>() };
-    // SAFETY: `object` is valid; reading `(*object).funcs` to inspect the driver SG table hook.
-    let callback = unsafe { (*object).funcs.as_ref() }.and_then(|ops| ops.get_sg_table);
-    let Some(get_sg) = callback else {
-        return drm_kapi::config::err_ptr(-38); // Linux ENOSYS
+    _direction: c_int,
+) -> Result<MappedSegments, i32> {
+    // SAFETY: Only the GEM exporter installs this callback. Its private
+    // pointer retains the original GEM object until the last buffer put.
+    let (object, device) = unsafe {
+        (
+            (*(*attach).dmabuf).r#priv.cast::<DrmGemObject>(),
+            (*attach).dev,
+        )
     };
-    // SAFETY: The object stays referenced; the callback transfers a fresh SG
-    // table with physical page identities, not pre-mapped bus addresses.
-    let table = unsafe { get_sg(object) };
-    if is_err(table) {
-        return table;
-    }
-    if table.is_null() {
-        return drm_kapi::config::err_ptr(-ENOMEM);
-    }
-    // SAFETY: The newly owned table remains live until unmap. The DMA provider
-    // validates the importer device and rolls back partial mapping failures.
-    let result =
-        unsafe { drm_kapi::dma::dma_map_sgtable(device, table, direction, DMA_ATTR_SKIP_CPU_SYNC) };
-    if result != 0 {
-        // SAFETY: Mapping failed and rolled back; only this caller owns table.
-        unsafe {
-            sg_free_table(table);
-            kfree(table);
-        }
-        return drm_kapi::config::err_ptr(result);
-    }
-    table
+    // SAFETY: The object's immutable driver table lives as long as the export.
+    let map = unsafe { (*object).funcs.as_ref() }
+        .and_then(|ops| ops.map_dma)
+        .ok_or(-drm_kapi::config::EOPNOTSUPP)?;
+    // SAFETY: The driver checks the importer key and translates the owned physical range.
+    unsafe { map(object, device) }
 }
 
-// upstream: drivers/gpu/drm/drm_prime.c drm_gem_unmap_dma_buf()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `sgt` must be null or the uniquely owned table returned by the matching GEM map callback.
-/// No device or CPU user may access it after unmap; call once per mapping.
-pub unsafe extern "C" fn drm_gem_unmap_dma_buf(
-    attach: *mut DmaBufAttachment,
-    sgt: *mut SgTable,
-    direction: c_int,
-) {
-    if sgt.is_null() {
-        return;
-    }
-    // SAFETY: The attachment and its SG table match the successful map call.
-    // Retire DMA access before freeing the table; provider failures fail-stop
-    // and retain storage rather than releasing an uncertain device mapping.
-    unsafe {
-        drm_kapi::dma::dma_unmap_sg_attrs(
-            (*attach).dev,
-            (*sgt).sgl,
-            (*sgt).orig_nents,
-            direction as u32,
-            DMA_ATTR_SKIP_CPU_SYNC,
-        );
-        sg_free_table(sgt);
-        kfree(sgt);
-    }
-}
+/// Direct DMA has no page tables to retire. Dropping the segments releases
+/// this mapping's reference before the attachment releases the exporter.
+pub fn unmap_direct(_attach: *mut DmaBufAttachment, _segments: MappedSegments, _direction: c_int) {}
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_dmabuf_vmap()
 #[unsafe(no_mangle)]
@@ -713,88 +658,6 @@ pub unsafe extern "C" fn drm_gem_dmabuf_mmap(dma_buf: *mut DmaBuf, vma: *mut c_v
         // SAFETY: The caller retains the device/file/DMA-BUF reference required by this PRIME operation until all imports, exports, and transfers finish.
         drm_gem_prime_mmap(obj, vma)
     }
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_prime_pages_to_sg()
-#[unsafe(no_mangle)]
-/// # Safety
-/// If `_pages` is non-null and `nr_pages > 0`, `_pages` must describe `nr_pages` valid page
-/// pointers. Those pages must remain valid and pinned for the lifetime of the returned `SgTable`.
-pub unsafe extern "C" fn drm_prime_pages_to_sg(
-    _dev: *mut DrmDevice,
-    _pages: *mut *mut c_void,
-    nr_pages: c_uint,
-) -> *mut SgTable {
-    if _pages.is_null() || nr_pages == 0 {
-        return (-EINVAL as isize) as *mut SgTable;
-    }
-    let Some(size) = (nr_pages as usize).checked_mul(PAGE_SIZE) else {
-        return (-EOVERFLOW as isize) as *mut SgTable;
-    };
-    let sgt = kmalloc(core::mem::size_of::<SgTable>(), GFP_KERNEL).cast::<SgTable>();
-    if sgt.is_null() {
-        return (-ENOMEM as isize) as *mut SgTable;
-    }
-    // SAFETY: kmalloc returned valid writable storage of size_of::<SgTable>(). Zeroing it is valid initialization.
-    unsafe { core::ptr::write_bytes(sgt, 0, 1) };
-    // SAFETY: `sgt` is newly allocated and zeroed; `_pages` points to `nr_pages` valid page pointers per caller preconditions.
-    let ret = unsafe {
-        sg_alloc_table_from_pages_segment(
-            sgt,
-            _pages.cast::<*mut Page>(),
-            nr_pages,
-            0,
-            size as c_ulong,
-            u32::MAX,
-            GFP_KERNEL,
-        )
-    };
-    if ret != 0 {
-        // SAFETY: `sgt` was allocated by kmalloc above and is exclusively owned.
-        unsafe { kfree(sgt) };
-        return (ret as isize) as *mut SgTable;
-    }
-    sgt
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_prime_get_contiguous_size()
-#[unsafe(no_mangle)]
-/// # Safety
-/// If `sgt` is non-null and not an error pointer, its `sgl` chain must remain valid and unaltered
-/// for traversal up to `nents` entries.
-pub unsafe extern "C" fn drm_prime_get_contiguous_size(sgt: *mut SgTable) -> c_ulong {
-    // SAFETY: `sgt` is checked non-null and not an error pointer; reading `(*sgt).sgl`.
-    if sgt.is_null() || is_err(sgt) || unsafe { (*sgt).sgl.is_null() } {
-        return 0;
-    }
-    // SAFETY: `sgt` is valid; reading `(*sgt).nents` total count of scatterlist segments.
-    let nents = unsafe { (*sgt).nents };
-    // SAFETY: `sgt` is valid; reading `(*sgt).sgl` head pointer.
-    let mut sg = unsafe { (*sgt).sgl };
-    let mut contiguous = 0u64;
-    let mut next_address = 0u64;
-    for index in 0..nents {
-        // SAFETY: Reading DMA bus address from valid scatterlist entry `sg`.
-        let address = unsafe { sg_dma_address(sg) };
-        // SAFETY: Reading mapped DMA length from valid scatterlist entry `sg`.
-        let length = unsafe { sg_dma_len(sg) } as u64;
-        if length == 0 || (index != 0 && address != next_address) {
-            break;
-        }
-        let Some(end) = address.checked_add(length) else {
-            break;
-        };
-        contiguous = contiguous.saturating_add(length);
-        next_address = end;
-        if index + 1 < nents {
-            // SAFETY: Stepping to next scatterlist entry in the chain via `sg_next`.
-            sg = unsafe { sg_next(sg) };
-            if sg.is_null() {
-                break;
-            }
-        }
-    }
-    contiguous as c_ulong
 }
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_prime_export()
@@ -881,70 +744,39 @@ pub unsafe extern "C" fn drm_gem_prime_import_dev(
         };
         return obj;
     }
-    if let Some(driver) = unsafe {
-        // SAFETY: The caller owns a live DMA-BUF reference for the import; its attachment and mapped SG table remain valid until unmap and detach complete.
-        (*dev).driver.as_ref()
-    } && let Some(import_sg) = driver.gem_prime_import_sg_table
-    {
-        let attach = unsafe {
-            // SAFETY: The caller owns a live DMA-BUF reference for the import; its attachment and mapped SG table remain valid until unmap and detach complete.
-            dma_buf_attach(dma_buf, attach_dev)
-        };
-        if (attach as isize) < 0 && (attach as isize) > -4096 {
-            return attach.cast();
-        }
-        // SAFETY: Taking an additional reference on `dma_buf` to keep buffer alive while attached.
-        unsafe {
-            // SAFETY: The caller owns a live DMA-BUF reference for the import; its attachment and mapped SG table remain valid until unmap and detach complete.
-            get_dma_buf(dma_buf)
-        };
-        let sgt = unsafe {
-            // SAFETY: The caller owns a live DMA-BUF reference for the import; its attachment and mapped SG table remain valid until unmap and detach complete.
-            dma_buf_map_attachment_unlocked(attach, 0)
-        };
-        if (sgt as isize) < 0 && (sgt as isize) > -4096 {
-            // SAFETY: Detaching attachment on mapping failure.
-            unsafe {
-                // SAFETY: The caller owns a live DMA-BUF reference for the import; its attachment and mapped SG table remain valid until unmap and detach complete.
-                dma_buf_detach(dma_buf, attach)
-            };
-            unsafe {
-                // SAFETY: The caller owns a live DMA-BUF reference for the import; its attachment and mapped SG table remain valid until unmap and detach complete.
-                dma_buf_put(dma_buf)
-            };
-            return sgt.cast();
-        }
-        let obj = unsafe {
-            // SAFETY: The caller owns a live DMA-BUF reference for the import; its attachment and mapped SG table remain valid until unmap and detach complete.
-            import_sg(dev, attach.cast(), sgt)
-        };
-        if (obj as isize) < 0 && (obj as isize) > -4096 {
-            // SAFETY: Unmapping attachment on driver import error.
-            unsafe {
-                // SAFETY: The caller owns a live DMA-BUF reference for the import; its attachment and mapped SG table remain valid until unmap and detach complete.
-                dma_buf_unmap_attachment_unlocked(attach, sgt, 0)
-            };
-            unsafe {
-                // SAFETY: The caller owns a live DMA-BUF reference for the import; its attachment and mapped SG table remain valid until unmap and detach complete.
-                dma_buf_detach(dma_buf, attach)
-            };
-            unsafe {
-                // SAFETY: The caller owns a live DMA-BUF reference for the import; its attachment and mapped SG table remain valid until unmap and detach complete.
-                dma_buf_put(dma_buf)
-            };
-            return obj;
-        }
-        // SAFETY: Storing `attach` into `obj.import_attach` so `drm_prime_gem_destroy` can unmap and detach on cleanup.
-        unsafe {
-            (*obj).import_attach = attach.cast();
-        }
-        // SAFETY: Sharing reservation object between `dma_buf` and imported `obj`.
-        unsafe {
-            (*obj).resv = (*dma_buf).resv;
-        }
-        return obj;
+    // SAFETY: The device retains its immutable driver table.
+    let Some(import) =
+        (unsafe { (*dev).driver.as_ref() }).and_then(|driver| driver.gem_prime_import_segments)
+    else {
+        return err_ptr(-EINVAL);
+    };
+    // SAFETY: The caller retains both devices and the buffer during import.
+    let attach = unsafe { dma_buf_attach(dma_buf, attach_dev) };
+    if is_err(attach) {
+        return attach.cast();
     }
-    (-EINVAL as isize) as *mut DrmGemObject
+    // SAFETY: The new attachment is exclusive until published below. The
+    // caller's DMA-BUF reference keeps the exporter alive during rollback.
+    unsafe {
+        let segments = match dma_buf_map_attachment_unlocked(attach, 0) {
+            Ok(segments) => segments,
+            Err(error) => {
+                dma_buf_detach(dma_buf, attach);
+                return err_ptr(error);
+            }
+        };
+        let obj = import(dev, attach, segments.clone());
+        if obj.is_null() || is_err(obj) {
+            dma_buf_unmap_attachment_unlocked(attach, segments, 0);
+            dma_buf_detach(dma_buf, attach);
+            return if obj.is_null() { err_ptr(-ENOMEM) } else { obj };
+        }
+        get_dma_buf(dma_buf);
+        (*attach).mapping = Some(segments);
+        (*obj).import_attach = attach.cast();
+        (*obj).resv = (*dma_buf).resv;
+        obj
+    }
 }
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_prime_import()
@@ -962,143 +794,10 @@ pub unsafe extern "C" fn drm_gem_prime_import(
     }
 }
 
-// upstream: drivers/gpu/drm/drm_prime.c drm_prime_sg_to_page_array()
-#[unsafe(no_mangle)]
 /// # Safety
-/// If `sgt` or `pages` is null, returns `-EINVAL`. Otherwise `sgt` must be a valid, live scatterlist
-/// table, and `pages` must be writable for `max_entries` pointers.
-pub unsafe extern "C" fn drm_prime_sg_to_page_array(
-    sgt: *mut SgTable,
-    pages: *mut *mut c_void,
-    max_entries: c_int,
-) -> c_int {
-    if sgt.is_null() || is_err(sgt) || pages.is_null() || max_entries < 0 {
-        return -EINVAL;
-    }
-    // SAFETY: `sgt` is non-null and not an error pointer; reading head of page-backed scatterlist chain.
-    let mut sg = unsafe { (*sgt).sgl };
-    if sg.is_null() {
-        // SAFETY: `sgt` is valid; reading `(*sgt).orig_nents`.
-        return if unsafe { (*sgt).orig_nents } == 0 {
-            0
-        } else {
-            -EINVAL
-        };
-    }
-    let mut written = 0usize;
-    // SAFETY: `sgt` is valid; reading `orig_nents` to bound iteration.
-    for _ in 0..unsafe { (*sgt).orig_nents } {
-        if sg.is_null() {
-            return -EINVAL;
-        }
-        // SAFETY: `sg` is checked non-null and points to a valid `Scatterlist` entry.
-        let page = unsafe { sg_page(sg) };
-        // SAFETY: `page` is a valid page pointer obtained from `sg`.
-        let Some(physical) = (unsafe { try_page_to_phys(page) }) else {
-            return -EINVAL;
-        };
-        // SAFETY: `sg` points to a valid `Scatterlist` entry; reading offset and length.
-        let offset = unsafe { (*sg).offset as usize };
-        // SAFETY: `sg` points to a valid `Scatterlist` entry; reading length.
-        let length = unsafe { (*sg).length as usize };
-        let Some(span) = offset.checked_add(length) else {
-            return -EINVAL;
-        };
-        let Some(rounded_span) = span.checked_add(PAGE_SIZE - 1) else {
-            return -EINVAL;
-        };
-        let page_count = rounded_span >> PAGE_SHIFT;
-        let Some(end) = written.checked_add(page_count) else {
-            return -EINVAL;
-        };
-        if end > max_entries as usize {
-            return -EINVAL;
-        }
-        let first_pfn = physical >> PAGE_SHIFT;
-        for page_index in 0..page_count {
-            let Some(pfn) = first_pfn.checked_add(page_index) else {
-                return -EINVAL;
-            };
-            let page = pfn_to_page(pfn as c_ulong);
-            if page.is_null() {
-                return -EINVAL;
-            }
-            // SAFETY: `pages` is writable for `max_entries`, and `written` is verified < max_entries.
-            unsafe { pages.add(written).write(page.cast()) };
-            written += 1;
-        }
-        // SAFETY: Advancing to next scatterlist segment in page-backed `sgt`.
-        sg = unsafe { sg_next(sg) };
-    }
-    written as c_int
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_prime_sg_to_dma_addr_array()
-#[unsafe(no_mangle)]
-/// # Safety
-/// If `sgt` or `addrs` is null, returns `-EINVAL`. Otherwise `sgt` must be a valid DMA-mapped
-/// scatterlist table, and `addrs` must be writable for `max_entries` `u64` addresses.
-pub unsafe extern "C" fn drm_prime_sg_to_dma_addr_array(
-    sgt: *mut SgTable,
-    addrs: *mut u64,
-    max_entries: c_int,
-) -> c_int {
-    if sgt.is_null() || is_err(sgt) || addrs.is_null() || max_entries < 0 {
-        return -EINVAL;
-    }
-    // SAFETY: `sgt` is non-null and not an error pointer; reading head of DMA-mapped scatterlist chain.
-    let mut sg = unsafe { (*sgt).sgl };
-    if sg.is_null() {
-        // SAFETY: `sgt` is valid; reading `(*sgt).nents`.
-        return if unsafe { (*sgt).nents } == 0 {
-            0
-        } else {
-            -EINVAL
-        };
-    }
-    let mut written = 0usize;
-    // SAFETY: `sgt` is valid; reading `nents` to bound iteration.
-    for _ in 0..unsafe { (*sgt).nents } {
-        if sg.is_null() {
-            return -EINVAL;
-        }
-        // SAFETY: `sg` is checked non-null and points to a valid mapped `Scatterlist` entry.
-        let address = unsafe { sg_dma_address(sg) };
-        // SAFETY: `sg` points to a valid mapped `Scatterlist` entry; reading mapped length.
-        let length = unsafe { sg_dma_len(sg) } as usize;
-        if length == 0 || (length & (PAGE_SIZE - 1)) != 0 {
-            return -EINVAL;
-        }
-        let page_count = length >> PAGE_SHIFT;
-        let Some(end) = written.checked_add(page_count) else {
-            return -EINVAL;
-        };
-        if end > max_entries as usize {
-            return -EINVAL;
-        }
-        for page_index in 0..page_count {
-            let Some(offset) = page_index.checked_mul(PAGE_SIZE) else {
-                return -EINVAL;
-            };
-            let Some(page_address) = address.checked_add(offset as u64) else {
-                return -EINVAL;
-            };
-            // SAFETY: `addrs` is writable for `max_entries`, and `written` is verified < max_entries.
-            unsafe { addrs.add(written).write(page_address) };
-            written += 1;
-        }
-        // SAFETY: Advancing to next scatterlist segment in DMA-mapped `sgt`.
-        sg = unsafe { sg_next(sg) };
-    }
-    written as c_int
-}
-
-// upstream: drivers/gpu/drm/drm_prime.c drm_prime_gem_destroy()
-#[unsafe(no_mangle)]
-/// # Safety
-/// If `obj` is non-null, it must be a `DrmGemObject` in its final-release path. Its import attachment
-/// must be valid, and `sg` must be null or the matching imported mapping.
-pub unsafe extern "C" fn drm_prime_gem_destroy(obj: *mut DrmGemObject, sg: *mut SgTable) {
+/// The object is exclusively owned by the final release path, with no
+/// remaining device access to its imported mapping.
+pub unsafe fn drm_prime_gem_destroy(obj: *mut DrmGemObject) {
     if obj.is_null() {
         return;
     }
@@ -1109,9 +808,10 @@ pub unsafe extern "C" fn drm_prime_gem_destroy(obj: *mut DrmGemObject, sg: *mut 
     }
     // SAFETY: `attach` is non-null; reading `(*attach).dmabuf` before detaching.
     let dmabuf = unsafe { (*attach).dmabuf };
-    if !sg.is_null() {
-        // SAFETY: `attach` and `sg` are valid imported mapping; unmapping DMA attachment.
-        unsafe { dma_buf_unmap_attachment_unlocked(attach, sg, 0) };
+    // SAFETY: The last reference owns the mapping installed at import.
+    if let Some(mapping) = unsafe { (*attach).mapping.take() } {
+        // SAFETY: The attachment and direction match the original map.
+        unsafe { dma_buf_unmap_attachment_unlocked(attach, mapping, 0) };
     }
     // SAFETY: Clearing `import_attach`, detaching attachment from DMA-BUF, and putting DMA-BUF reference.
     unsafe {
@@ -1123,7 +823,7 @@ pub unsafe extern "C" fn drm_prime_gem_destroy(obj: *mut DrmGemObject, sg: *mut 
 
 #[cfg(test)]
 mod tests {
-    use drm_kapi::{scatterlist::SG_END, types::Scatterlist};
+    use drm_kapi::config::GFP_KERNEL;
 
     use super::*;
     use crate::{
@@ -1136,53 +836,6 @@ mod tests {
         },
         drm_syncobj_upstream::test_file_ops,
     };
-
-    #[test]
-    fn prime_dma_helpers_walk_dma_mapped_sg_segments() {
-        let mut entries = [
-            Scatterlist {
-                page_link: 0,
-                offset: 0,
-                length: (2 * PAGE_SIZE) as u32,
-                dma_address: 0x1000,
-                dma_length: (2 * PAGE_SIZE) as u32,
-                _dma_flags_or_padding: 0,
-            },
-            Scatterlist {
-                page_link: SG_END,
-                offset: 0,
-                length: (2 * PAGE_SIZE) as u32,
-                dma_address: 0x8000,
-                dma_length: (2 * PAGE_SIZE) as u32,
-                _dma_flags_or_padding: 0,
-            },
-        ];
-        let mut table = SgTable {
-            sgl: entries.as_mut_ptr(),
-            nents: 2,
-            orig_nents: 2,
-        };
-        let mut addresses = [0u64; 4];
-
-        assert_eq!(
-            // SAFETY: `table` is initialized with valid `entries` of length 2; `addresses`
-            // is a valid 4-element array matching the total page count.
-            unsafe { drm_prime_sg_to_dma_addr_array(&mut table, addresses.as_mut_ptr(), 4) },
-            4
-        );
-        assert_eq!(addresses, [0x1000, 0x2000, 0x8000, 0x9000]);
-        assert_eq!(
-            // SAFETY: `table` is a valid scatterlist table terminating at SG_END.
-            unsafe { drm_prime_get_contiguous_size(&mut table) },
-            (2 * PAGE_SIZE) as c_ulong
-        );
-        assert_eq!(
-            // SAFETY: `table` is valid; capacity 3 is intentionally smaller than required
-            // to verify bounds checking returns -EINVAL.
-            unsafe { drm_prime_sg_to_dma_addr_array(&mut table, addresses.as_mut_ptr(), 3) },
-            -EINVAL
-        );
-    }
 
     #[test]
     fn test_prime_cache_and_roundtrip() {

@@ -2,7 +2,7 @@
 // Copyright 2026 The TGOSKits contributors.
 //! Registered DRM device and its lifetime-owned RDIF adapter state.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use core::{
     cell::UnsafeCell,
     ffi::c_void,
@@ -14,7 +14,6 @@ use ax_graphics::{
     rdif_display::{OutputId, transaction},
 };
 use ax_lazyinit::LazyInit;
-use drm_kapi::dma::{DMA_BIDIRECTIONAL, DMA_FROM_DEVICE, DMA_TO_DEVICE, DmaOps, install_dma_ops};
 use kdrm_core::{
     drm_atomic_state_helper_upstream::{
         drm_atomic_helper_connector_destroy_state, drm_atomic_helper_connector_duplicate_state,
@@ -44,26 +43,11 @@ pub(super) const VERSION: super::DriverVersion = super::DriverVersion {
     description: c"VirtIO GPU",
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct DirectMapping {
-    address: u64,
-    size: usize,
-    direction: u32,
-    attrs: u64,
-}
-
 // The core passes this registration's stable address back as an opaque
 // device key. Do not dereference a pointer provided by the importer.
 struct PrimeDevice {
     dma: dma_api::DeviceDma,
-    mappings: spin::Mutex<Vec<DirectMapping>>,
 }
-
-static DMA_OPS: DmaOps = DmaOps {
-    map: map_direct_dma,
-    unmap: unmap_direct_dma,
-    iommu_mapped: direct_dma_iommu_mapped,
-};
 
 fn prime_device(dev: *mut c_void) -> Result<&'static PrimeDevice, i32> {
     let owner = DEVICE.get().ok_or(-drm_kapi::config::ENODEV)?;
@@ -75,70 +59,22 @@ fn prime_device(dev: *mut c_void) -> Result<&'static PrimeDevice, i32> {
 }
 
 /// Translate an exporter-owned physical range through the importing GPU.
-pub(crate) fn prime_dma_address(dev: *mut c_void, physical: u64, size: usize) -> Result<u64, i32> {
-    let prime = prime_device(dev)?;
-    let size = core::num::NonZeroU64::new(size as u64).ok_or(-drm_kapi::config::EINVAL)?;
-    prime
-        .dma
-        .translate_direct_range(dma_api::DmaPhysAddr::new(physical), size)
-        .map(|address| address.as_u64())
-        .map_err(|_| -drm_kapi::config::EOPNOTSUPP)
-}
-
-fn map_direct_dma(
+pub(crate) fn prime_dma_segments(
     dev: *mut c_void,
     physical: u64,
     size: usize,
-    direction: u32,
-    attrs: u64,
-) -> Result<u64, i32> {
-    if size == 0
-        || size > u32::MAX as usize
-        || !matches!(
-            direction,
-            DMA_BIDIRECTIONAL | DMA_TO_DEVICE | DMA_FROM_DEVICE
-        )
-        || physical.checked_add(size as u64).is_none()
-    {
-        return Err(-drm_kapi::config::EINVAL);
-    }
-    let address = prime_dma_address(dev, physical, size)?;
-    let mut mappings = prime_device(dev)?.mappings.lock();
-    mappings
-        .try_reserve(1)
-        .map_err(|_| -drm_kapi::config::ENOMEM)?;
-    mappings.push(DirectMapping {
-        address,
-        size,
-        direction,
-        attrs,
-    });
-    Ok(address)
-}
-
-fn unmap_direct_dma(
-    dev: *mut c_void,
-    dma_address: u64,
-    size: usize,
-    direction: u32,
-    attrs: u64,
-) -> Result<(), i32> {
-    let mapping = DirectMapping {
-        address: dma_address,
-        size,
-        direction,
-        attrs,
-    };
-    let mut mappings = prime_device(dev)?.mappings.lock();
-    let Some(index) = mappings.iter().position(|candidate| *candidate == mapping) else {
-        return Err(-drm_kapi::config::EINVAL);
-    };
-    mappings.swap_remove(index);
-    Ok(())
-}
-
-fn direct_dma_iommu_mapped(dev: *mut c_void) -> bool {
-    prime_device(dev).is_ok_and(|device| device.dma.info().domain() != dma_api::DmaDomainId::Direct)
+) -> Result<kdrm_core::drm_prime_upstream::MappedSegments, i32> {
+    let prime = prime_device(dev)?;
+    let len = core::num::NonZeroUsize::new(size).ok_or(-drm_kapi::config::EINVAL)?;
+    let bytes = core::num::NonZeroU64::new(len.get() as u64).ok_or(-drm_kapi::config::EINVAL)?;
+    let address = prime
+        .dma
+        .translate_direct_range(dma_api::DmaPhysAddr::new(physical), bytes)
+        .map_err(|_| -drm_kapi::config::EOPNOTSUPP)?;
+    Ok(Arc::from([dma_api::DmaSegment::new(
+        dma_api::DmaAddr::from(address.as_u64()),
+        len,
+    )]))
 }
 
 /// The DRM-side KMS objects are initialized before registration and remain at
@@ -181,7 +117,7 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
     prime_handle_to_fd: None,
     prime_fd_to_handle: None,
     gem_prime_import: None,
-    gem_prime_import_sg_table: Some(gem::prime_import_sg_table),
+    gem_prime_import_segments: Some(gem::prime_import_segments),
     dumb_create: Some(gem::dumb_create),
     dumb_map_offset: Some(gem::dumb_map_offset),
     show_fdinfo: None,
@@ -352,13 +288,9 @@ pub(crate) fn init_device() -> Result<(), i32> {
         return Ok(());
     };
     super::runtime::init()?;
-    // The KAPI map/unmap provider is device-scoped by this opaque token; it
-    // never infers a DMA device from a null parent pointer.
-    install_dma_ops(&DMA_OPS).map_err(|_| -drm_kapi::config::EINVAL)?;
     let private = Arc::new(DriverPrivate {
         prime: PrimeDevice {
             dma: session.dma().map_err(|_| -drm_kapi::config::ENODEV)?,
-            mappings: spin::Mutex::new(Vec::new()),
         },
         output,
         cursor: kms::CursorPlane::discover(&session, output),

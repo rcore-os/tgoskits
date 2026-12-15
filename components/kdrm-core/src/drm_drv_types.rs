@@ -4,12 +4,11 @@
 
 use core::ffi::{c_char, c_void};
 
-use drm_kapi::types::SgTable;
-
 use crate::{
     drm_device_types::DrmDevice,
     drm_file_types::{DrmFile, DrmMinor},
     drm_gem_types::DrmGemObject,
+    drm_prime_upstream::{DmaBufAttachment, MappedSegments},
     drm_print_types::DrmPrinter,
     uapi_drm_mode_types::DrmModeCreateDumb,
 };
@@ -30,8 +29,8 @@ pub struct DrmDriver {
         Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmFile, i32, *mut u32) -> i32>,
     pub gem_prime_import:
         Option<unsafe extern "C" fn(*mut DrmDevice, *mut c_void) -> *mut DrmGemObject>,
-    pub gem_prime_import_sg_table: Option<
-        unsafe extern "C" fn(*mut DrmDevice, *mut c_void, *mut SgTable) -> *mut DrmGemObject,
+    pub gem_prime_import_segments: Option<
+        unsafe fn(*mut DrmDevice, *mut DmaBufAttachment, MappedSegments) -> *mut DrmGemObject,
     >,
     pub dumb_create:
         Option<unsafe extern "C" fn(*mut DrmFile, *mut DrmDevice, *mut DrmModeCreateDumb) -> i32>,

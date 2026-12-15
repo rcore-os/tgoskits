@@ -3,13 +3,7 @@
 use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 #[cfg(any(feature = "jpeg", feature = "rknpu", feature = "rga"))]
 use core::ffi::c_int;
-use core::{
-    borrow::Borrow,
-    ffi::c_void,
-    mem::{ManuallyDrop, size_of},
-    num::NonZeroUsize,
-    ptr,
-};
+use core::{borrow::Borrow, ffi::c_void, mem::ManuallyDrop, num::NonZeroUsize, ptr};
 
 use ax_alloc::{PageRequest, PageSegment, Placement, UsageKind};
 use ax_memory_addr::PAGE_SIZE_4K;
@@ -18,13 +12,13 @@ use axpoll::{IoEvents, Pollable};
 use dma_api::CpuMemoryType;
 use drm_kapi::{
     anon_file::{self, File as LinuxKpiFile},
-    config::{GFP_KERNEL, err_ptr, is_err},
-    memory::{kfree, kmalloc},
-    types::{Scatterlist, SgTable},
+    config::is_err,
 };
 use kdrm_core::{
     drm_dma_buf_upstream::dma_buf_export,
-    drm_prime_upstream::{DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps},
+    drm_prime_upstream::{
+        DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps, MappedSegments, unmap_direct,
+    },
 };
 use linux_raw_sys::general::DMA_BUF_MAGIC;
 
@@ -325,7 +319,7 @@ static STARRY_DMABUF_OPS: DmaBufOps = DmaBufOps {
     pin: None,
     unpin: None,
     map_dma_buf: Some(starry_dmabuf_map),
-    unmap_dma_buf: Some(starry_dmabuf_unmap),
+    unmap_dma_buf: Some(unmap_direct),
     release: Some(starry_dmabuf_release),
     begin_cpu_access: None,
     end_cpu_access: None,
@@ -336,81 +330,29 @@ static STARRY_DMABUF_OPS: DmaBufOps = DmaBufOps {
 
 /// # Safety
 /// If non-null, `attachment` must point to a live `DmaBufAttachment` initialized by the DMA-BUF subsystem.
-unsafe extern "C" fn starry_dmabuf_map(
+unsafe fn starry_dmabuf_map(
     attachment: *mut DmaBufAttachment,
     _direction: i32,
-) -> *mut SgTable {
+) -> Result<MappedSegments, i32> {
     if attachment.is_null() {
-        return err_ptr(-drm_kapi::config::EINVAL);
+        return Err(-drm_kapi::config::EINVAL);
     }
     // SAFETY: dma_buf_map_attachment invokes this callback with a live
     // DmaBufAttachment owned by the DMA-BUF core.
     let dma_buf = unsafe { (*attachment).dmabuf };
     // SAFETY: `dma_buf` is non-null and valid, accessing `r#priv` field.
     if dma_buf.is_null() || unsafe { (*dma_buf).r#priv.is_null() } {
-        return err_ptr(-drm_kapi::config::EINVAL);
+        return Err(-drm_kapi::config::EINVAL);
     }
     // SAFETY: `r#priv` was verified non-null and points to the live `StarryDmaBufExport` installed during export.
     let owner = unsafe { &*(*dma_buf).r#priv.cast::<StarryDmaBufExport>() };
-    let Ok(length) = u32::try_from(owner.alloc.buffer.mapped_len()) else {
-        return err_ptr(-drm_kapi::config::EOPNOTSUPP);
-    };
     // SAFETY: The attachment remains live throughout the map callback.
     let device = unsafe { (*attachment).dev };
-    let physical = owner.alloc.segment.physical_start.as_usize() as u64;
-    let dma_address = match crate::compat::drm::prime_dma_address(device, physical, length as usize)
-    {
-        Ok(address) => address,
-        Err(error) => return err_ptr(error),
-    };
-    let Some(total) = size_of::<SgTable>().checked_add(size_of::<Scatterlist>()) else {
-        return err_ptr(-drm_kapi::config::ENOMEM);
-    };
-    let allocation = kmalloc(total, GFP_KERNEL);
-    if allocation.is_null() {
-        return err_ptr(-drm_kapi::config::ENOMEM);
-    }
-    let table = allocation.cast::<SgTable>();
-    // SAFETY: `allocation` was checked non-null with size >= size_of::<SgTable>() + size_of::<Scatterlist>();
-    // pointer arithmetic stays strictly within the allocated bounds.
-    let scatterlist = unsafe {
-        allocation
-            .cast::<u8>()
-            .add(size_of::<SgTable>())
-            .cast::<Scatterlist>()
-    };
-    // SAFETY: `table` and `scatterlist` point to properly aligned, non-overlapping allocated memory within `allocation`.
-    unsafe {
-        table.write(SgTable {
-            sgl: scatterlist,
-            nents: 1,
-            orig_nents: 1,
-        });
-        scatterlist.write(Scatterlist {
-            // This exporter is one physically-contiguous DMA segment.
-            // Importers must consume DMA-address semantics, not page_link.
-            page_link: 0,
-            offset: 0,
-            length,
-            dma_address,
-            dma_length: length,
-            _dma_flags_or_padding: 0,
-        });
-    }
-    table
-}
-
-/// # Safety
-/// If non-null, `table` must point to an `SgTable` previously returned by `starry_dmabuf_map`.
-unsafe extern "C" fn starry_dmabuf_unmap(
-    _attachment: *mut kdrm_core::drm_prime_upstream::DmaBufAttachment,
-    table: *mut SgTable,
-    _direction: i32,
-) {
-    if !table.is_null() && !is_err(table) {
-        // SAFETY: `table` was allocated via `kmalloc` in `starry_dmabuf_map` and has not been freed.
-        unsafe { kfree(table.cast::<c_void>()) };
-    }
+    crate::compat::drm::prime_dma_segments(
+        device,
+        owner.alloc.segment.physical_start.as_usize() as u64,
+        owner.alloc.buffer.mapped_len(),
+    )
 }
 
 /// # Safety

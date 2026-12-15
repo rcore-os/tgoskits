@@ -19,6 +19,7 @@ targets = [
 ]
 
 [dependencies]
+dma-api.workspace = true
 drm-kapi.workspace = true
 linux-drm-uapi.workspace = true
 spin.workspace = true

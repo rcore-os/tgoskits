@@ -6,7 +6,7 @@ use core::{
     mem::{align_of, size_of},
 };
 
-use drm_kapi::types::{File, Kref, ListHead, Mutex, SgTable};
+use drm_kapi::types::{File, Kref, ListHead, Mutex};
 
 use crate::{
     dma_resv_types::DmaResv, drm_device_types::DrmDevice, drm_file_types::DrmFile,
@@ -22,7 +22,12 @@ pub struct DrmGemObjectFuncs {
     pub export: Option<unsafe extern "C" fn(*mut DrmGemObject, i32) -> *mut c_void>,
     pub pin: Option<unsafe extern "C" fn(*mut DrmGemObject) -> i32>,
     pub unpin: Option<unsafe extern "C" fn(*mut DrmGemObject)>,
-    pub get_sg_table: Option<unsafe extern "C" fn(*mut DrmGemObject) -> *mut SgTable>,
+    pub map_dma: Option<
+        unsafe fn(
+            *mut DrmGemObject,
+            *mut c_void,
+        ) -> Result<crate::drm_prime_upstream::MappedSegments, i32>,
+    >,
     pub vmap: Option<unsafe extern "C" fn(*mut DrmGemObject, *mut IosysMap) -> i32>,
     pub vunmap: Option<unsafe extern "C" fn(*mut DrmGemObject, *mut IosysMap)>,
     pub mmap: Option<unsafe extern "C" fn(*mut DrmGemObject, *mut c_void) -> i32>,
@@ -76,7 +81,7 @@ const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, print_info) == 24
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, export) == 32);
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, pin) == 40);
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, unpin) == 48);
-const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, get_sg_table) == 56);
+const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, map_dma) == 56);
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, vmap) == 64);
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, vunmap) == 72);
 const _: () = assert!(core::mem::offset_of!(DrmGemObjectFuncs, mmap) == 80);

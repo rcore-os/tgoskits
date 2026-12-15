@@ -8,7 +8,7 @@ pub(crate) mod runtime;
 pub(crate) mod user_memory;
 mod version;
 
-pub(crate) use device::{DeviceOwner, device, init_device, prime_dma_address};
+pub(crate) use device::{DeviceOwner, device, init_device, prime_dma_segments};
 use drm_kapi::config::ERESTARTSYS;
 pub(crate) use ioctl::ioctl;
 pub(crate) use mapping::{mmap, mmap_gem_object};

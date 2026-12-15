@@ -147,26 +147,6 @@ static HOST_CLOCK_OPS: drm_kapi::clock::ClockOps = drm_kapi::clock::ClockOps {
     relax: host_relax,
 };
 
-// A host-test token mapping for page-cache and allocation identity algorithms.
-// The returned addresses are not hardware PFNs and must never be used as
-// evidence for a device mapping or physical-address capability.
-fn host_virt_to_phys(address: *const u8) -> Option<u64> {
-    (!address.is_null()).then_some(address as usize as u64)
-}
-
-fn host_phys_to_virt(physical: u64) -> Option<*mut u8> {
-    usize::try_from(physical)
-        .ok()
-        .filter(|address| *address != 0)
-        .map(|address| address as *mut u8)
-}
-
-static HOST_MEMORY_ADDRESS_OPS: drm_kapi::frame::MemoryAddressOps =
-    drm_kapi::frame::MemoryAddressOps {
-        virt_to_phys: host_virt_to_phys,
-        phys_to_virt: host_phys_to_virt,
-    };
-
 fn host_current_task_id() -> Option<u64> {
     HOST_TASK_ID.with(|id| Some(*id))
 }
@@ -402,8 +382,6 @@ pub fn ensure_test_runtime_providers() {
 /// Install the real monotonic clock, task identity, scheduler and wait
 /// providers required by host DRM tests.
 pub fn init_runtime() {
-    drm_kapi::frame::install_memory_address_ops(&HOST_MEMORY_ADDRESS_OPS)
-        .expect("DRM host memory-address provider was already replaced");
     ensure_test_clock_provider();
     ensure_test_runtime_providers();
     ensure_test_signal_provider();

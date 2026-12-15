@@ -21,11 +21,11 @@ use drm_kapi::{
     list::{init_list_head, list_add_tail, list_del_init, list_empty},
     locks::{spin_lock_init, spin_lock_raw, spin_unlock_raw},
     memory::{kfree, kmalloc},
-    types::{DmaResv, SgTable},
+    types::DmaResv,
     ww_mutex::{ww_mutex_lock, ww_mutex_unlock},
 };
 
-use crate::drm_prime_upstream::{DmaBuf, DmaBufAttachment, DmaBufExportInfo};
+use crate::drm_prime_upstream::{DmaBuf, DmaBufAttachment, DmaBufExportInfo, MappedSegments};
 
 const EOVERFLOW: i32 = 75;
 const ETIME: i32 = 62;
@@ -299,6 +299,7 @@ pub unsafe extern "C" fn dma_buf_attach(
     // Initializing fields, calling exporter attach callback, and linking into `(*dmabuf).attachments`
     // under `(*dmabuf).name_lock`.
     unsafe {
+        ptr::addr_of_mut!((*attach).mapping).write(None);
         (*attach).dmabuf = dmabuf;
         (*attach).dev = dev;
         init_list_head(ptr::addr_of_mut!((*attach).node));
@@ -381,109 +382,65 @@ unsafe fn unlock_reservation(dmabuf: *mut DmaBuf) {
     unsafe { ww_mutex_unlock(ptr::addr_of_mut!((*(*dmabuf).resv).lock)) };
 }
 
-/// Linux `dma_buf_map_attachment_unlocked()`: hold the reservation while the
-/// exporter pins/maps and return its real scatterlist or an explicit error.
-#[unsafe(no_mangle)]
+/// Map exporter storage in the importing device's domain under the reservation lock.
+///
 /// # Safety
-/// - `attach` must be null/err_ptr or point to a live `DmaBufAttachment` whose `dmabuf` field
-///   points to a valid `DmaBuf`.
-/// - The backing buffer's `ops` must implement `map_dma_buf` and `unmap_dma_buf`.
-/// - `direction` must be a valid DMA data direction constant (`DMA_BIDIRECTIONAL`, `DMA_TO_DEVICE`, etc.).
-/// - The returned `SgTable` must be unmapped via [`dma_buf_unmap_attachment_unlocked`] using the
-///   same `attach` and `direction` before `attach` or `dmabuf` is released.
-pub unsafe extern "C" fn dma_buf_map_attachment_unlocked(
+/// The attachment and exporter must stay alive through the matching unmap.
+pub unsafe fn dma_buf_map_attachment_unlocked(
     attach: *mut DmaBufAttachment,
     direction: c_int,
-) -> *mut SgTable {
-    // SAFETY: `attach` is checked for null/err_ptr before reading its `dmabuf` field.
-    if attach.is_null()
-        || is_err(attach)
-        || unsafe { (*attach).dmabuf.is_null() || is_err((*attach).dmabuf) }
-    {
-        return err_ptr(-EINVAL);
+) -> Result<MappedSegments, i32> {
+    if attach.is_null() || is_err(attach) || !(0..=2).contains(&direction) {
+        return Err(-EINVAL);
     }
-    // SAFETY: `attach` is confirmed non-null/non-ERR and `(*attach).dmabuf` is verified non-null.
-    let dmabuf = unsafe { (*attach).dmabuf };
-    // SAFETY: `dmabuf` is a valid pointer whose ops table is guaranteed valid by the exporter.
-    let Some(ops) = (unsafe { (*dmabuf).ops.as_ref() }) else {
-        return err_ptr(-EINVAL);
-    };
-    let Some(map) = ops.map_dma_buf else {
-        return err_ptr(-EOPNOTSUPP);
-    };
+    // SAFETY: A live attachment retains an exporter with immutable operations.
+    let (dmabuf, ops) = unsafe { ((*attach).dmabuf, &*(*(*attach).dmabuf).ops) };
+    let map = ops.map_dma_buf.ok_or(-EOPNOTSUPP)?;
     if ops.unmap_dma_buf.is_none() {
-        return err_ptr(-EOPNOTSUPP);
+        return Err(-EOPNOTSUPP);
     }
-    // SAFETY: `dmabuf` is valid; locking its reservation object around pin/map calls.
-    if let Err(error) = unsafe { lock_reservation(dmabuf) } {
-        return err_ptr(error);
-    }
-
-    let mut pinned = false;
-    let mut result = 0;
-    if let Some(pin) = ops.pin {
-        // SAFETY: `attach` is valid and the buffer reservation lock is held as required by exporter pin.
-        result = unsafe { pin(attach) };
-        pinned = result == 0;
-    }
-    let sgt = if result == 0 {
-        // SAFETY: `attach` is valid and the buffer reservation lock is held as required by exporter map.
-        unsafe { map(attach, direction) }
-    } else {
-        err_ptr(result)
-    };
-    if is_err(sgt) || sgt.is_null() {
-        if pinned && let Some(unpin) = ops.unpin {
-            // SAFETY: `attach` is valid and the buffer reservation lock is held as required by exporter unpin.
-            unsafe { unpin(attach) };
+    // SAFETY: The caller retains the attachment. Serialize exporter callbacks,
+    // rolling back a successful pin exactly once if mapping fails.
+    unsafe {
+        lock_reservation(dmabuf)?;
+        if let Some(pin) = ops.pin {
+            let error = pin(attach);
+            if error != 0 {
+                unlock_reservation(dmabuf);
+                return Err(error);
+            }
         }
-        // SAFETY: unlocking reservation lock previously acquired via lock_reservation on error path.
-        unsafe { unlock_reservation(dmabuf) };
-        return if sgt.is_null() { err_ptr(-EINVAL) } else { sgt };
+        let result = map(attach, direction);
+        if result.is_err()
+            && ops.pin.is_some()
+            && let Some(unpin) = ops.unpin
+        {
+            unpin(attach);
+        }
+        unlock_reservation(dmabuf);
+        result
     }
-    // SAFETY: unlocking reservation lock previously acquired via lock_reservation on success path.
-    unsafe { unlock_reservation(dmabuf) };
-    sgt
 }
 
-/// Linux `dma_buf_unmap_attachment_unlocked()`: unmap and release any pin
-/// acquired by the matching static attachment map.
-#[unsafe(no_mangle)]
 /// # Safety
-/// - `attach` must be null/err_ptr or point to a live `DmaBufAttachment` previously mapped.
-/// - `sgt` must be null/err_ptr or point to the `SgTable` returned by a prior matching call to
-///   [`dma_buf_map_attachment_unlocked`].
-/// - `direction` must match the direction passed to [`dma_buf_map_attachment_unlocked`].
-/// - After this call, `sgt` is consumed/freed by the exporter and must not be dereferenced.
-pub unsafe extern "C" fn dma_buf_unmap_attachment_unlocked(
+/// Consume exactly one successful mapping with its original attachment and
+/// direction, after all device access to that mapping has stopped.
+pub unsafe fn dma_buf_unmap_attachment_unlocked(
     attach: *mut DmaBufAttachment,
-    sgt: *mut SgTable,
+    mapping: MappedSegments,
     direction: c_int,
 ) {
-    if attach.is_null() || is_err(attach) || sgt.is_null() || is_err(sgt) {
-        return;
-    }
-    // SAFETY: `attach` is verified non-null and not an error pointer; reading its `dmabuf` field.
-    let dmabuf = unsafe { (*attach).dmabuf };
-    if dmabuf.is_null() || is_err(dmabuf) {
-        return;
-    }
-    // SAFETY: `dmabuf` is verified non-null and not an error pointer; reading `(*dmabuf).ops`.
-    let Some(ops) = (unsafe { (*dmabuf).ops.as_ref() }) else {
-        return;
-    };
-    let Some(unmap) = ops.unmap_dma_buf else {
-        return;
-    };
-    // SAFETY: `dmabuf` is valid; acquiring reservation lock before exporter unmap/unpin.
-    if unsafe { lock_reservation(dmabuf) }.is_err() {
-        return;
-    }
-    // SAFETY: reservation lock was acquired above; invoking exporter unmap, optional unpin,
-    // and releasing the reservation lock.
+    // SAFETY: A successful map validated these operations. The exporter and
+    // reservation remain live until the caller detaches after this call.
     unsafe {
-        unmap(attach, sgt, direction);
-        if let Some(unpin) = ops.unpin {
+        let dmabuf = (*attach).dmabuf;
+        let ops = &*(*dmabuf).ops;
+        lock_reservation(dmabuf).expect("cannot retire DMA mapping without its reservation");
+        ops.unmap_dma_buf
+            .expect("mapped exporter has an unmap callback")(attach, mapping, direction);
+        if ops.pin.is_some()
+            && let Some(unpin) = ops.unpin
+        {
             unpin(attach);
         }
         unlock_reservation(dmabuf);
@@ -571,11 +528,8 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    use drm_kapi::{
-        config::{EINVAL, err_ptr, is_err},
-        memory::{kfree, kmalloc},
-        types::{Scatterlist, SgTable},
-    };
+    use dma_api::{DmaAddr, DmaSegment};
+    use drm_kapi::config::{EINVAL, is_err};
 
     use super::*;
     use crate::drm_prime_upstream::DmaBufOps;
@@ -605,52 +559,23 @@ mod tests {
     /// # Safety
     ///
     /// Mock test callback; `_attach` is passed by the test caller.
-    unsafe extern "C" fn map(_attach: *mut DmaBufAttachment, _direction: c_int) -> *mut SgTable {
-        let bytes = size_of::<SgTable>() + size_of::<Scatterlist>();
-        let sgt = kmalloc(bytes, GFP_KERNEL).cast::<SgTable>();
-        if sgt.is_null() {
-            return err_ptr(-ENOMEM);
-        }
-        // SAFETY: pointer arithmetic within the single allocated block for SgTable + Scatterlist.
-        let sgl = unsafe {
-            sgt.cast::<u8>()
-                .add(size_of::<SgTable>())
-                .cast::<Scatterlist>()
-        };
-        // SAFETY: `sgt` and `sgl` point to valid allocated storage.
-        unsafe {
-            sgt.write(SgTable {
-                sgl,
-                nents: 1,
-                orig_nents: 1,
-            });
-            sgl.write(Scatterlist {
-                page_link: 0,
-                offset: 0,
-                length: 4096,
-                dma_address: 0x1000,
-                dma_length: 4096,
-                _dma_flags_or_padding: 0,
-            });
-        }
-        sgt
+    unsafe fn map(
+        _attach: *mut DmaBufAttachment,
+        _direction: c_int,
+    ) -> Result<MappedSegments, i32> {
+        Ok(MappedSegments::from([DmaSegment::new(
+            DmaAddr::from(0x1000u64),
+            core::num::NonZeroUsize::new(4096).unwrap(),
+        )]))
     }
 
     /// # Safety
     ///
-    /// `sgt` must point to an `SgTable` previously allocated in `map`.
-    unsafe extern "C" fn unmap(
-        _attach: *mut DmaBufAttachment,
-        sgt: *mut SgTable,
-        _direction: c_int,
-    ) {
-        // SAFETY: `sgt` was initialized in `map` with 1 nent.
-        assert_eq!(unsafe { (*sgt).nents }, 1);
-        // SAFETY: `sgt.sgl` was initialized in `map`.
-        assert_eq!(unsafe { (*(*sgt).sgl).dma_address }, 0x1000);
+    /// The mapping belongs to this test exporter.
+    unsafe fn unmap(_attach: *mut DmaBufAttachment, mapping: MappedSegments, _direction: c_int) {
+        assert_eq!(mapping.len(), 1);
+        assert_eq!(mapping[0].addr.as_u64(), 0x1000);
         UNMAPS.fetch_add(1, Ordering::SeqCst);
-        // SAFETY: `sgt` was allocated with kmalloc in `map`.
-        unsafe { kfree(sgt) };
     }
 
     /// # Safety
@@ -743,8 +668,7 @@ mod tests {
         assert_eq!(BEGINS.load(Ordering::SeqCst), 1);
         assert_eq!(ENDS.load(Ordering::SeqCst), 1);
         // SAFETY: testing mapping attachment.
-        let sgt = unsafe { dma_buf_map_attachment_unlocked(attach, 0) };
-        assert!(!is_err(sgt));
+        let sgt = unsafe { dma_buf_map_attachment_unlocked(attach, 0) }.unwrap();
         // SAFETY: testing unmapping attachment.
         unsafe { dma_buf_unmap_attachment_unlocked(attach, sgt, 0) };
         assert_eq!(UNMAPS.load(Ordering::SeqCst), 1);

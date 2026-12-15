@@ -9,7 +9,6 @@ use core::time::Duration;
 use drm_kapi::clock::{ClockOps, install_clock_ops};
 
 mod locks;
-mod memory;
 mod task;
 mod wait;
 
@@ -46,8 +45,6 @@ fn relax() {
 pub fn init() -> Result<(), i32> {
     install_clock_ops(&CLOCK_OPS).map_err(|_| -drm_kapi::config::EINVAL)?;
     drm_kapi::locks::install_lock_context_ops(&locks::OPS)
-        .map_err(|_| -drm_kapi::config::EINVAL)?;
-    drm_kapi::frame::install_memory_address_ops(&memory::OPS)
         .map_err(|_| -drm_kapi::config::EINVAL)?;
     drm_kapi::task_runtime::install_task_runtime_ops(&task::OPS)
         .map_err(|_| -drm_kapi::config::EINVAL)?;

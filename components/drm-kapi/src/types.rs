@@ -276,29 +276,6 @@ pub struct WaitQueueEntry {
 pub struct PinCookie;
 
 #[repr(C)]
-pub struct SgTable {
-    pub sgl: *mut Scatterlist,
-    pub nents: u32,
-    pub orig_nents: u32,
-}
-const _: [(); 16] = [(); core::mem::size_of::<SgTable>()];
-const _: [(); 0] = [(); core::mem::offset_of!(SgTable, sgl)];
-const _: [(); 8] = [(); core::mem::offset_of!(SgTable, nents)];
-
-#[repr(C)]
-pub struct Scatterlist {
-    pub page_link: usize,
-    pub offset: u32,
-    pub length: u32,
-    pub dma_address: u64,
-    pub dma_length: u32,
-    pub _dma_flags_or_padding: u32,
-}
-const _: [(); 32] = [(); size_of::<Scatterlist>()];
-const _: [(); 16] = [(); core::mem::offset_of!(Scatterlist, dma_address)];
-const _: [(); 24] = [(); core::mem::offset_of!(Scatterlist, dma_length)];
-
-#[repr(C)]
 pub union TaskletCallbacks {
     pub func: Option<unsafe extern "C" fn(c_ulong)>,
     pub callback: Option<unsafe extern "C" fn(*mut TaskletStruct)>,
@@ -314,11 +291,6 @@ pub struct TaskletStruct {
     pub use_callback: bool,
     pub callbacks: TaskletCallbacks,
     pub data: c_ulong,
-}
-
-#[repr(C)]
-pub struct Page {
-    _opaque: [u8; 0],
 }
 
 // Linux forward declarations used only behind pointers in this header.

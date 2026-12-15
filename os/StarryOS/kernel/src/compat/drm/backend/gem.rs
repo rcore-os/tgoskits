@@ -2,21 +2,19 @@
 // Copyright 2026 The TGOSKits contributors.
 //! GEM objects whose actual storage is owned by the registered RDIF GPU.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc};
 use core::{ffi::c_void, mem::size_of, num::NonZeroUsize, ptr};
 
 use ax_graphics::{
     MappableBacking,
     render::{
-        Backing, BufferDescriptor, BufferHandle, Completion, DmaAddr, DmaDomainId, DmaSegment,
-        GpuError, PixelFormat, Resource3d,
+        Backing, BufferDescriptor, BufferHandle, Completion, DmaDomainId, DmaSegment, GpuError,
+        PixelFormat, Resource3d,
     },
 };
 use drm_kapi::{
-    config::{GFP_KERNEL, PAGE_SIZE, err_ptr, is_err},
+    config::{GFP_KERNEL, PAGE_SIZE, err_ptr},
     memory::{kfree, kzalloc},
-    scatterlist::{sg_dma_address, sg_dma_len, sg_next},
-    types::SgTable,
 };
 use kdrm_core::{
     drm_device_types::DrmDevice,
@@ -34,7 +32,9 @@ use kdrm_core::{
         drm_gem_object_put, drm_gem_object_release,
     },
     drm_plane_upstream::drm_any_plane_has_format,
-    drm_prime_upstream::{DmaBuf, DmaBufAttachment, drm_gem_prime_export, drm_prime_gem_destroy},
+    drm_prime_upstream::{
+        DmaBuf, DmaBufAttachment, MappedSegments, drm_gem_prime_export, drm_prime_gem_destroy,
+    },
 };
 use linux_drm_uapi::uapi_drm_mode_types::{DrmModeCreateDumb, DrmModeFbCmd2};
 
@@ -61,7 +61,7 @@ static GEM_FUNCS: SyncGemFuncs = SyncGemFuncs(DrmGemObjectFuncs {
     export: Some(gem_export),
     pin: None,
     unpin: None,
-    get_sg_table: Some(gem_get_sg_table),
+    map_dma: Some(gem_map_dma),
     vmap: None,
     vunmap: None,
     mmap: None,
@@ -99,14 +99,11 @@ struct GemAllocation {
 }
 
 struct ObjectPrivate {
-    // Imported mappings are released with their attachment on the last put.
-    imported_sg: Option<core::ptr::NonNull<SgTable>>,
     state: spin::Mutex<ObjectState>,
 }
 
 struct ObjectState {
     size: usize,
-    export_pages: Option<PinnedPages>,
     width: u32,
     height: u32,
     stride: u32,
@@ -128,7 +125,6 @@ impl ObjectState {
     fn new(size: usize) -> Self {
         Self {
             size,
-            export_pages: None,
             width: 0,
             height: 0,
             stride: 0,
@@ -160,27 +156,6 @@ impl Drop for ObjectState {
     }
 }
 
-/// LinuxKPI page identities retained while the exporter GEM object owns the
-/// corresponding DMA backing. SG tables can borrow these identities without
-/// manufacturing `struct page` values from DMA addresses.
-struct PinnedPages {
-    pages: Vec<*mut drm_kapi::types::Page>,
-}
-
-// SAFETY: Each pointer is an owned opaque Page-record reference. The vector is
-// stored behind ObjectState's mutex and only read immutably after installation.
-unsafe impl Send for PinnedPages {}
-
-impl Drop for PinnedPages {
-    fn drop(&mut self) {
-        for page in self.pages.drain(..) {
-            // SAFETY: `pin_physical_frame` returned one owned metadata ref for
-            // every entry and the backing GEM object is reaching final release.
-            unsafe { drm_kapi::frame::put_page(page) };
-        }
-    }
-}
-
 /// # Safety
 /// The caller pins the object throughout the borrow.
 unsafe fn private_from_object<'a>(obj: *mut DrmGemObject) -> Option<&'a ObjectPrivate> {
@@ -200,7 +175,6 @@ unsafe fn private_from_object<'a>(obj: *mut DrmGemObject) -> Option<&'a ObjectPr
 unsafe fn allocate_gem_object(
     dev: *mut DrmDevice,
     size: usize,
-    imported_sg: Option<core::ptr::NonNull<SgTable>>,
     state: ObjectState,
 ) -> Result<*mut DrmGemObject, i32> {
     let allocation = kzalloc(size_of::<GemAllocation>(), GFP_KERNEL).cast::<GemAllocation>();
@@ -217,7 +191,6 @@ unsafe fn allocate_gem_object(
             return Err(ret);
         }
         ptr::addr_of_mut!((*allocation).private).write(ObjectPrivate {
-            imported_sg,
             state: spin::Mutex::new(state),
         });
         (*obj).funcs = ptr::addr_of!(GEM_FUNCS.0).cast_mut();
@@ -305,7 +278,7 @@ pub(crate) unsafe extern "C" fn dumb_create(
     state.backing = Some(backing);
     state.resource = resource;
     // SAFETY: `dev` is a live `DrmDevice`; `state` contains initialized fields and Arc references.
-    let obj = match unsafe { allocate_gem_object(dev, size, None, state) } {
+    let obj = match unsafe { allocate_gem_object(dev, size, state) } {
         Ok(obj) => obj,
         Err(error) => return error,
     };
@@ -663,7 +636,7 @@ pub(crate) fn create_virgl_object(
         return Err(NEG_EINVAL);
     }
     // SAFETY: `dev` is a live `DrmDevice` pointer.
-    unsafe { allocate_gem_object(dev, info.size, None, state) }
+    unsafe { allocate_gem_object(dev, info.size, state) }
 }
 
 /// Metadata needed by the VirtGPU ioctl adapter while the caller owns a GEM
@@ -706,30 +679,14 @@ pub(crate) fn last_completion(obj: *mut DrmGemObject) -> Option<Completion> {
 
 /// # Safety
 ///
-/// `dev`, `attach`, and `sgt` must point to live, properly initialized DRM and scatterlist structures.
-pub(crate) unsafe extern "C" fn prime_import_sg_table(
+/// The core retains the attachment and its DMA-BUF through this callback.
+pub(crate) unsafe fn prime_import_segments(
     dev: *mut DrmDevice,
-    attach: *mut c_void,
-    sgt: *mut SgTable,
+    attach: *mut DmaBufAttachment,
+    segments: MappedSegments,
 ) -> *mut DrmGemObject {
-    if dev.is_null() || attach.is_null() || sgt.is_null() {
-        return err_ptr::<DrmGemObject>(NEG_EINVAL);
-    }
-    let attachment = attach.cast::<DmaBufAttachment>();
-    // SAFETY: The core passes a live DMA-BUF attachment to this callback; checks `dmabuf` pointer.
-    if unsafe { (*attachment).dmabuf.is_null() } {
-        return err_ptr::<DrmGemObject>(NEG_EINVAL);
-    }
-    // The kdrm-core PRIME self-export cache returns the original GEM object
-    // before invoking this callback. Foreign Direct-domain DMA-BUFs retain
-    // their SG backing here; the missing VirtGPU resource is created with the
-    // framebuffer geometry later in `create_framebuffer`.
-    // SAFETY: `attachment` is a valid `DmaBufAttachment` pointer.
-    let dmabuf = unsafe { (*attachment).dmabuf };
-    // SAFETY: Checks whether `dmabuf` is error pointer or `sgt->sgl` is null.
-    if dmabuf.is_null() || is_err(dmabuf) || unsafe { (*sgt).sgl.is_null() } {
-        return err_ptr::<DrmGemObject>(NEG_EINVAL);
-    }
+    // SAFETY: The caller retains the exporter throughout this import.
+    let dmabuf = unsafe { (*attach).dmabuf };
     let Some(capabilities) = ax_graphics::capabilities() else {
         return err_ptr::<DrmGemObject>(NEG_ENODEV);
     };
@@ -737,7 +694,7 @@ pub(crate) unsafe extern "C" fn prime_import_sg_table(
         return err_ptr::<DrmGemObject>(NEG_EOPNOTSUPP);
     }
     // SAFETY: `dmabuf` is verified non-null and not error; reads `size` field.
-    let backing = match imported_backing(sgt, unsafe { (*dmabuf).size }, dmabuf) {
+    let backing = match imported_backing(segments, unsafe { (*dmabuf).size }, dmabuf) {
         Ok(backing) => Arc::new(backing),
         Err(error) => return err_ptr::<DrmGemObject>(error),
     };
@@ -748,51 +705,20 @@ pub(crate) unsafe extern "C" fn prime_import_sg_table(
     state.backing = Some(backing);
     // SAFETY: PRIME retains the validated attachment and its mapping through
     // this callback and installs import_attach on the returned object.
-    unsafe {
-        allocate_gem_object(
-            dev,
-            size & !(PAGE_SIZE - 1),
-            core::ptr::NonNull::new(sgt),
-            state,
-        )
-        .unwrap_or_else(err_ptr)
-    }
+    unsafe { allocate_gem_object(dev, size & !(PAGE_SIZE - 1), state).unwrap_or_else(err_ptr) }
 }
 
 fn imported_backing(
-    sgt: *mut SgTable,
+    segments: MappedSegments,
     size: usize,
     dmabuf: *mut DmaBuf,
 ) -> Result<ImportedBacking, i32> {
-    if size == 0 || sgt.is_null() || dmabuf.is_null() || is_err(dmabuf) {
+    if size == 0 {
         return Err(NEG_EINVAL);
     }
-    // SAFETY: `sgt` is verified non-null and points to a valid `SgTable`.
-    let count = unsafe { (*sgt).nents };
-    if count == 0 {
-        return Err(NEG_EINVAL);
-    }
-    let mut segments = Vec::new();
-    segments
-        .try_reserve_exact(count as usize)
-        .map_err(|_| NEG_ENOMEM)?;
-    // SAFETY: `sgt` is non-null and valid.
-    let mut sg = unsafe { (*sgt).sgl };
-    let mut total_len = 0usize;
-    for _ in 0..count {
-        if sg.is_null() {
-            return Err(NEG_EINVAL);
-        }
-        // SAFETY: `sg` is checked non-null and points to a valid scatterlist entry.
-        let address = unsafe { sg_dma_address(sg) };
-        // SAFETY: `sg` is checked non-null and points to a valid scatterlist entry.
-        let len = unsafe { sg_dma_len(sg) } as usize;
-        let nonzero_len = NonZeroUsize::new(len).ok_or(NEG_EINVAL)?;
-        total_len = total_len.checked_add(len).ok_or(NEG_EINVAL)?;
-        segments.push(DmaSegment::new(DmaAddr::from(address), nonzero_len));
-        // SAFETY: `sg` is valid; advances to next scatterlist node.
-        sg = unsafe { sg_next(sg) };
-    }
+    let total_len = segments.iter().try_fold(0usize, |total, segment| {
+        total.checked_add(segment.len.get()).ok_or(NEG_EINVAL)
+    })?;
     if total_len < size {
         return Err(NEG_EINVAL);
     }
@@ -809,7 +735,7 @@ fn imported_backing(
 
 struct ImportedBacking {
     size: usize,
-    segments: Vec<DmaSegment>,
+    segments: MappedSegments,
     dmabuf: *mut DmaBuf,
 }
 
@@ -820,7 +746,7 @@ impl Drop for ImportedBacking {
     }
 }
 
-// SAFETY: `ImportedBacking` contains immutable DmaSegment vectors and an owned raw DmaBuf pointer.
+// SAFETY: `ImportedBacking` contains immutable DMA segments and an owned raw DmaBuf pointer.
 unsafe impl Send for ImportedBacking {}
 // SAFETY: Thread safety is guaranteed because the DMA segments and underlying buffer are read-only during usage.
 unsafe impl Sync for ImportedBacking {}
@@ -865,64 +791,18 @@ unsafe extern "C" fn gem_export(obj: *mut DrmGemObject, flags: i32) -> *mut c_vo
 /// # Safety
 ///
 /// `obj` must point to a live `DrmGemObject` with an active reference.
-unsafe extern "C" fn gem_get_sg_table(obj: *mut DrmGemObject) -> *mut SgTable {
-    // SAFETY: DRM holds the GEM reference throughout this callback.
-    let Some(private) = (unsafe { private_from_object(obj) }) else {
-        return err_ptr(NEG_EINVAL);
-    };
-    let Some(mapping) = private.state.lock().mapping.clone() else {
-        return err_ptr(NEG_EOPNOTSUPP);
-    };
-    // A direct bus window can have an offset. Only the CPU mapping names
-    // physical frames. Device segments are never page identities.
+unsafe fn gem_map_dma(obj: *mut DrmGemObject, device: *mut c_void) -> Result<MappedSegments, i32> {
+    // SAFETY: The attachment retains the exported object and its backing.
+    let private = unsafe { private_from_object(obj) }.ok_or(NEG_EINVAL)?;
+    let mapping = private.state.lock().mapping.clone().ok_or(NEG_EOPNOTSUPP)?;
+    // Use the CPU mapping's physical range. Bus addresses from the exporting
+    // device may include a different offset from the importing device.
     let physical = mapping.physical();
     let start = physical.start.as_usize();
-    let size = physical.size();
-    if size == 0 || !start.is_multiple_of(PAGE_SIZE) || !size.is_multiple_of(PAGE_SIZE) {
-        return err_ptr(NEG_EINVAL);
+    if !start.is_multiple_of(PAGE_SIZE) || !physical.size().is_multiple_of(PAGE_SIZE) {
+        return Err(NEG_EINVAL);
     }
-    let Ok(count) = u32::try_from(size / PAGE_SIZE) else {
-        return err_ptr(-drm_kapi::config::EOVERFLOW);
-    };
-    let cached = private
-        .state
-        .lock()
-        .export_pages
-        .as_ref()
-        .map(|pins| pins.pages.as_ptr());
-    let pages = if let Some(pages) = cached {
-        pages
-    } else {
-        let mut pins = PinnedPages { pages: Vec::new() };
-        if pins.pages.try_reserve_exact(count as usize).is_err() {
-            return err_ptr(NEG_ENOMEM);
-        }
-        for offset in (0..size).step_by(PAGE_SIZE) {
-            // SAFETY: The retained, page-aligned CPU mapping owns each
-            // complete frame in this physical range until GEM release.
-            let page = unsafe { drm_kapi::frame::pin_physical_frame(start + offset) };
-            if page.is_null() {
-                return err_ptr(NEG_EOPNOTSUPP);
-            }
-            pins.pages.push(page);
-        }
-        let mut state = private.state.lock();
-        if let Some(cached) = state.export_pages.as_ref() {
-            // The guard drops before the losing set of page references.
-            cached.pages.as_ptr()
-        } else {
-            state.export_pages.insert(pins).pages.as_ptr()
-        }
-    };
-    // SAFETY: The exporter retains the immutable page array and the GEM
-    // backing through the final attachment. The helper only reads the array.
-    unsafe {
-        kdrm_core::drm_prime_upstream::drm_prime_pages_to_sg(
-            (*obj).dev,
-            pages.cast_mut().cast(),
-            count,
-        )
-    }
+    crate::compat::drm::prime_dma_segments(device, start as u64, physical.size())
 }
 
 /// # Safety
@@ -938,11 +818,8 @@ unsafe extern "C" fn gem_free(obj: *mut DrmGemObject) {
     // unmapping the imported attachment, then release the common GEM base.
     unsafe {
         let private = ptr::addr_of_mut!((*allocation).private);
-        let imported_sg = (*private).imported_sg;
         ptr::drop_in_place(private);
-        if let Some(sg) = imported_sg {
-            drm_prime_gem_destroy(obj, sg.as_ptr());
-        }
+        drm_prime_gem_destroy(obj);
         drm_gem_object_release(obj);
         kfree(allocation.cast::<c_void>());
     }
