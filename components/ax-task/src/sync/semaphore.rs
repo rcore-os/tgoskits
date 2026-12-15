@@ -174,7 +174,14 @@ impl Semaphore {
             // the now-unnecessary park succeeds, just like a direct grant.
             permits.reserved += 1;
             false
-        })?;
+        });
+        let queued = match queued {
+            Ok(queued) => queued,
+            Err(error) => {
+                park.cancel()?;
+                return Err(error.into());
+            }
+        };
         let mut registration = Acquisition {
             semaphore: self,
             node,

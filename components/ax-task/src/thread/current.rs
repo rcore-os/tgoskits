@@ -134,30 +134,34 @@ pub(crate) struct BlockingPermit {
 }
 
 pub(crate) fn acquire_blocking_permit() -> Result<BlockingPermit, TaskError> {
-    let (permit, current) = acquire_worker_park_permit()?;
+    let current = validate_park_context()?;
     if matches!(
         current.base_policy_snapshot(),
         crate::sched::SchedulePolicy::KernelStop
     ) {
         return Err(TaskError::UnsafeContext);
     }
-    Ok(permit)
+    Ok(BlockingPermit {
+        _not_send: PhantomData,
+    })
 }
 
 /// A fixed worker may idle on its own event even under KernelStop. No
 /// resource, PI donation or shared wait queue is involved in this park.
-pub(crate) fn acquire_worker_park_permit() -> Result<(BlockingPermit, Arc<ThreadCore>), TaskError> {
+pub(crate) fn acquire_worker_park_permit() -> Result<BlockingPermit, TaskError> {
+    validate_park_context()?;
+    Ok(BlockingPermit {
+        _not_send: PhantomData,
+    })
+}
+
+fn validate_park_context() -> Result<Arc<ThreadCore>, TaskError> {
     validate_schedule_context(RuntimeScheduleOrigin::Block)?;
     let current = current_thread_core_arc()?;
     if current.holds_rt_lock() && !current.in_rt_lock_wait() {
         return Err(TaskError::UnsafeContext);
     }
-    Ok((
-        BlockingPermit {
-            _not_send: PhantomData,
-        },
-        current,
-    ))
+    Ok(current)
 }
 
 /// Returns the opaque extension of the calling scheduler thread.

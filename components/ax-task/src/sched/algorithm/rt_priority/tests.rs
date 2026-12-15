@@ -1,7 +1,4 @@
-#[path = "../src/sched/algorithm/rt_priority.rs"]
-mod rt_priority;
-
-use rt_priority::{
+use super::{
     RT_PRIORITY_LEVELS, bitmap_highest_rt_priority, rt_priority_from_index, rt_priority_index,
 };
 

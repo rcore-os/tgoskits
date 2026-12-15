@@ -344,11 +344,14 @@ impl WaitQueue {
             return Ok(WaitOutcome::OtherWake);
         };
         node.start(&park);
-        if !node.publish(&self.publication, |_| {
+        match node.publish(&self.publication, |_| {
             self.notification_generation.load(Ordering::Acquire) == observed
-        })? {
-            park.cancel()?;
-            return Ok(WaitOutcome::OtherWake);
+        }) {
+            Ok(true) => {}
+            rejected => {
+                park.cancel()?;
+                return rejected.map(|_| WaitOutcome::OtherWake);
+            }
         }
         #[cfg(feature = "fault-injection")]
         crate::diagnostics::park_wake_race::receiver_registered(park.thread_id());

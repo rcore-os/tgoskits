@@ -41,7 +41,7 @@ impl IrqWorkerWaiter {
     /// completion workers: the producer wakes the scheduler task directly and
     /// the scheduler remains the sole owner of its blocked/runnable state.
     pub fn wait(&self, event: &IrqWaitCell) -> Result<(), TaskError> {
-        let (permit, _current) = acquire_worker_park_permit()?;
+        let permit = acquire_worker_park_permit()?;
         match event.register(&self.registration) {
             IrqRegisterResult::Occupied => Err(TaskError::InvalidConfiguration),
             IrqRegisterResult::ConsumedPending => Ok(()),

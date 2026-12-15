@@ -1,7 +1,4 @@
-#[path = "../src/sched/algorithm/hrtick.rs"]
-mod hrtick;
-
-use hrtick::finish_hrtick_delta_ns;
+use super::finish_hrtick_delta_ns;
 
 #[test]
 fn saturated_irq_utilization_keeps_the_unscaled_deadline_like_linux() {
