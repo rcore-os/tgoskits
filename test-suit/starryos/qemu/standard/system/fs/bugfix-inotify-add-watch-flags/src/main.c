@@ -31,6 +31,7 @@ static char dir_path[256];
 static char link_path[256];
 static char hardlink_a_path[256];
 static char hardlink_b_path[256];
+static char unlinked_path[256];
 static int monitor_fd = -1;
 static int ordinary_fd = -1;
 static int temporary_created;
@@ -60,7 +61,8 @@ static void cleanup(void)
     if (ordinary_fd >= 0 && close(ordinary_fd) < 0) {
         failed = 1;
     }
-    const char *paths[] = {link_path, file_path, hardlink_a_path, hardlink_b_path};
+    const char *paths[] = {link_path, file_path, hardlink_a_path, hardlink_b_path,
+                           unlinked_path};
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
         if (paths[i][0] && unlink(paths[i]) < 0 && errno != ENOENT) {
             perror("cleanup unlink");
@@ -431,6 +433,81 @@ static void test_hardlink_lifecycle(void)
             "removed watch descriptor is unknown");
 }
 
+static void test_memfd_no_panic(void)
+{
+#ifdef SYS_memfd_create
+    new_monitor();
+    int wdir = add_watch(temporary, IN_MODIFY | IN_CLOSE_WRITE);
+    int fd = (int)syscall(SYS_memfd_create, "inotify_memfd", 0);
+    if (fd < 0) {
+        fail("memfd_create");
+    }
+    ssize_t count;
+    do {
+        count = write(fd, "x", 1);
+    } while (count < 0 && errno == EINTR);
+    int saved_errno = errno;
+    int result = close(fd);
+    if (count != 1) {
+        errno = count < 0 ? saved_errno : EIO;
+        fail("write memfd");
+    }
+    if (result < 0) {
+        fail("close memfd");
+    }
+    expect_events(wdir, 0, "memfd write produces no events");
+#else
+    (void)0;
+#endif
+}
+
+static void test_unlinked_open_file_write(void)
+{
+    int old_fd =
+        open(unlinked_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (old_fd < 0) {
+        fail("create unlinked test file");
+    }
+    if (unlink(unlinked_path) < 0) {
+        fail("unlink open test file");
+    }
+    int recreated_fd =
+        open(unlinked_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (recreated_fd < 0) {
+        fail("recreate unlinked test file");
+    }
+    if (close(recreated_fd) < 0) {
+        fail("close recreated test file");
+    }
+
+    new_monitor();
+    int wfile = add_watch(unlinked_path, IN_MODIFY | IN_CLOSE_WRITE);
+
+    ssize_t count;
+    do {
+        count = write(old_fd, "x", 1);
+    } while (count < 0 && errno == EINTR);
+    int saved_errno = errno;
+    int result = close(old_fd);
+    if (count != 1) {
+        errno = count < 0 ? saved_errno : EIO;
+        fail("write unlinked open file");
+    }
+    if (result < 0) {
+        fail("close unlinked open file");
+    }
+    expect_events(wfile, 0,
+                  "unlinked open file write does not notify recreated inode");
+
+    write_and_close_path(unlinked_path, O_WRONLY | O_CLOEXEC,
+                         "write recreated file");
+    expect_events(wfile, IN_MODIFY | IN_CLOSE_WRITE,
+                  "recreated file delivers modify and close-write");
+    if (unlink(unlinked_path) < 0) {
+        fail("unlink recreated file");
+    }
+}
+
 int main(void)
 {
     if (atexit(cleanup) != 0) {
@@ -445,6 +522,7 @@ int main(void)
     make_path(link_path, sizeof(link_path), "symlink");
     make_path(hardlink_a_path, sizeof(hardlink_a_path), "hardlink_a");
     make_path(hardlink_b_path, sizeof(hardlink_b_path), "hardlink_b");
+    make_path(unlinked_path, sizeof(unlinked_path), "unlinked");
     ordinary_fd = open(file_path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
     if (ordinary_fd < 0) {
         fail("create regular file");
@@ -458,6 +536,8 @@ int main(void)
     test_mask_updates();
     test_oneshot();
     test_hardlink_lifecycle();
+    test_memfd_no_panic();
+    test_unlinked_open_file_write();
     puts("PASS: inotify_add_watch flags, error ordering and event semantics");
     return EXIT_SUCCESS;
 }

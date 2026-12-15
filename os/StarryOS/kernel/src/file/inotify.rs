@@ -150,7 +150,10 @@ impl Inotify {
                 }
                 let event_name = match (parent_inode, name) {
                     (Some(pino), Some(n)) if !n.is_empty() => (watch.inode == pino).then_some(n),
-                    _ => parent.and_then(|(parent, n)| (watch.path == parent).then_some(n)),
+                    _ if target_inode.is_none() => {
+                        parent.and_then(|(parent, n)| (watch.path == parent).then_some(n))
+                    }
+                    _ => None,
                 }?;
                 Some((*wd, parent_mask, Some(String::from(event_name)), oneshot))
             })
@@ -217,7 +220,7 @@ impl Inotify {
             }
             let entry_name = match (parent_inode, name) {
                 (Some(pino), Some(n)) if !n.is_empty() => (watch.inode == pino).then_some(n),
-                _ if parent_inode.is_none() => {
+                _ if target_inode.is_none() => {
                     parent.and_then(|(parent, n)| (watch.path == parent).then_some(n))
                 }
                 _ => None,
@@ -428,12 +431,13 @@ pub(crate) fn location_info(
     (inode, parent_inode, name, path)
 }
 
+fn live_instances() -> Vec<Arc<Inotify>> {
+    let mut registry = INOTIFY_INSTANCES.lock();
+    snapshot_live_instances(&mut registry)
+}
+
 fn notify_instances(notify: impl Fn(&Inotify)) {
-    let instances = {
-        let mut registry = INOTIFY_INSTANCES.lock();
-        snapshot_live_instances(&mut registry)
-    };
-    for inotify in instances {
+    for inotify in live_instances() {
         notify(&inotify);
     }
 }
@@ -446,8 +450,12 @@ fn notify_path_instances(path: &str, notify: impl Fn(&Inotify, &str)) {
 }
 
 pub fn notify_modify_location(loc: &Location) {
+    let instances = live_instances();
+    if instances.is_empty() {
+        return;
+    }
     let (inode, parent_inode, name, path) = location_info(loc);
-    notify_instances(|inotify| {
+    for inotify in instances {
         inotify.notify_path(
             Some(inode),
             parent_inode,
@@ -456,12 +464,16 @@ pub fn notify_modify_location(loc: &Location) {
             IN_MODIFY,
             IN_MODIFY,
         );
-    });
+    }
 }
 
 pub fn notify_close_write_location(loc: &Location) {
+    let instances = live_instances();
+    if instances.is_empty() {
+        return;
+    }
     let (inode, parent_inode, name, path) = location_info(loc);
-    notify_instances(|inotify| {
+    for inotify in instances {
         inotify.notify_path(
             Some(inode),
             parent_inode,
@@ -470,13 +482,17 @@ pub fn notify_close_write_location(loc: &Location) {
             IN_CLOSE_WRITE,
             IN_CLOSE_WRITE,
         );
-    });
+    }
 }
 
 pub fn notify_create_location(loc: &Location, is_dir: bool) {
+    let instances = live_instances();
+    if instances.is_empty() {
+        return;
+    }
     let (inode, parent_inode, name, path) = location_info(loc);
     let parent_mask = IN_CREATE | if is_dir { IN_ISDIR } else { 0 };
-    notify_instances(|inotify| {
+    for inotify in instances {
         inotify.notify_path(
             Some(inode),
             parent_inode,
@@ -485,7 +501,7 @@ pub fn notify_create_location(loc: &Location, is_dir: bool) {
             0,
             parent_mask,
         );
-    });
+    }
 }
 
 pub fn notify_delete_location(
