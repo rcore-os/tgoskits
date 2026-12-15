@@ -518,8 +518,8 @@ impl NativeReservation {
                 dma_fence_put(self.fence);
                 self.fence = ptr::null_mut();
             }
-            drm_gem_object_put(core::mem::replace(&mut self.object, ptr::null_mut()));
-            drm_framebuffer_put(core::mem::replace(&mut self.framebuffer, ptr::null_mut()));
+            drm_gem_object_put(core::mem::take(&mut self.object));
+            drm_framebuffer_put(core::mem::take(&mut self.framebuffer));
         }
     }
 
