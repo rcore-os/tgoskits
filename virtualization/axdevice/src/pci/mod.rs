@@ -50,7 +50,7 @@ pub(crate) use runtime::PciBindingLease;
 pub use runtime::{
     BarAssignment, EndpointIrqTransitionPermit, EndpointRouteToken, PciBarAccess, PciBarRevision,
     PciCommandRevision, PciCommandState, PciConfigReadEffect, PciConfigWriteEffect,
-    PciEndpointContext, PciFunction, PciRootBinding, PciRootBindingKey,
+    PciEndpointContext, PciFunction, PciOwnedConfigWrite, PciRootBinding, PciRootBindingKey,
 };
 pub(crate) use topology::PciTopologyBuilder;
 pub use topology::{ResolvedPciBar, ResolvedPciFunction, ResolvedPciTopology};

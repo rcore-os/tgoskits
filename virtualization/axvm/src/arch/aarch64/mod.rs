@@ -401,18 +401,33 @@ impl ArchOps for Aarch64Arch {
                 }
             }
             Aarch64Exit::MmioWrite { access, step } => {
-                if !crate::architecture::exit::try_handle_mmio_write(services, vcpu_id, access)? {
-                    return Ok(VcpuAction::Control(GuestRequest::NestedFault {
-                        addr: access.addr,
-                        access_flags: MappingFlags::WRITE,
-                    }));
+                match crate::architecture::exit::try_handle_mmio_write(services, vcpu_id, access)? {
+                    axdevice::DeviceWriteOutcome::Unmapped => {
+                        Ok(VcpuAction::Control(GuestRequest::NestedFault {
+                            addr: access.addr,
+                            access_flags: MappingFlags::WRITE,
+                        }))
+                    }
+                    axdevice::DeviceWriteOutcome::Complete => Ok(VcpuAction::Reenter(
+                        Aarch64Completion::RegisterThenAdvance {
+                            register: RegisterCompletion::None,
+                            step,
+                        },
+                    )),
+                    // The endpoint handed this transition to the VM control
+                    // owner, so the store is not guest-visible yet. The PC step
+                    // stays with this vCPU task and is committed only by the
+                    // reply that confirms that exact transition was published.
+                    axdevice::DeviceWriteOutcome::OwnedConfig(pending) => {
+                        Ok(VcpuAction::ControlPending {
+                            request: GuestRequest::OwnedConfigWrite(pending),
+                            completion: Aarch64Completion::RegisterThenAdvance {
+                                register: RegisterCompletion::None,
+                                step,
+                            },
+                        })
+                    }
                 }
-                Ok(VcpuAction::Reenter(
-                    Aarch64Completion::RegisterThenAdvance {
-                        register: RegisterCompletion::None,
-                        step,
-                    },
-                ))
             }
             Aarch64Exit::SysRegRead(exit) => sysreg::handle_read::<Self>(services, vcpu_id, exit),
             Aarch64Exit::SysRegWrite(exit) => sysreg::handle_write::<Self>(services, vcpu_id, exit),

@@ -5,7 +5,7 @@ use axhvc::HyperCallCode;
 
 use super::{Owner, StartupReply};
 use crate::{
-    AxVmError, VmStatus, VmVcpuState,
+    AxVmError, AxVmResult, VmStatus, VmVcpuState,
     identity::VcpuInstance,
     operation::OperationCompletion,
     runtime::{
@@ -17,6 +17,25 @@ use crate::{
 pub(super) fn cpu_on_success(_abi: HyperCallAbi) -> GuestReply {
     GuestReply::RegisterReturn(0)
 }
+
+/// Publishes one owned PCI config transition for the VM control owner.
+///
+/// The owed effect is one transaction: take the scoped endpoint lease, drain
+/// access and DMA, invalidate the root route, publish the transition jointly
+/// with that proof, and only then retire. This slice has no entry that can
+/// establish that transaction, so it refuses with a typed error; the consumed
+/// value cancels its root reservation and the previous committed config, decode
+/// route and stage-2 effects stay in effect.
+fn publish_owned_config_write(pending: axdevice::PciOwnedConfigWrite) -> AxVmResult {
+    Err(AxVmError::unsupported(
+        "publish guest PCI config transition",
+        format_args!(
+            "function {} has no control-owned publication entry",
+            pending.bdf()
+        ),
+    ))
+}
+
 pub(super) fn cpu_on_failure(abi: HyperCallAbi) -> GuestReply {
     cpu_on_error(abi, VcpuOnError::StartFailed)
 }
@@ -149,6 +168,18 @@ impl Owner {
                     )),
                 };
                 completion.finish(reply);
+            }
+            GuestRequest::OwnedConfigWrite(pending) => {
+                // Publishing this transition is one transaction: take the
+                // scoped endpoint lease, drain access and DMA, invalidate the
+                // root route, publish the transition jointly with that proof,
+                // and only then retire. That entry does not exist yet, so the
+                // request is refused with a typed error instead of publishing
+                // state no layer proved. Consuming the value here cancels its
+                // reservation and leaves every committed image in effect.
+                completion.finish(
+                    publish_owned_config_write(pending).map(|()| GuestReply::ConfigWriteCommitted),
+                );
             }
             GuestRequest::Hypercall {
                 code: HyperCallCode::PSCIAffinityInfo | HyperCallCode::PSCIAffinityInfo64,

@@ -351,7 +351,8 @@ impl ArchOps for Riscv64Arch {
                     width: riscv_access_width_to_ax(width),
                     data,
                 };
-                if !try_handle_mmio_write(services, vcpu_id, access)? {
+                let written = try_handle_mmio_write(services, vcpu_id, access)?;
+                if matches!(written, axdevice::DeviceWriteOutcome::Unmapped) {
                     // No device accepted the decoded store; report the
                     // original nested page fault with the instruction pointer
                     // still parked on the store.
@@ -365,9 +366,25 @@ impl ArchOps for Riscv64Arch {
                 }
                 // Retire the completed store by stepping over it; it has no
                 // destination register.
-                Ok(VcpuAction::Reenter(
-                    RiscvCompletion::default().retire(advance),
-                ))
+                let completion = RiscvCompletion::default().retire(advance);
+                match written {
+                    axdevice::DeviceWriteOutcome::Complete => Ok(VcpuAction::Reenter(completion)),
+                    // The store is not guest-visible yet: the vCPU holds this
+                    // architecture's retirement until the control owner
+                    // confirms that exact transition was published.
+                    axdevice::DeviceWriteOutcome::OwnedConfig(pending) => {
+                        Ok(VcpuAction::ControlPending {
+                            request: GuestRequest::OwnedConfigWrite(pending),
+                            completion,
+                        })
+                    }
+                    axdevice::DeviceWriteOutcome::Unmapped => {
+                        Ok(VcpuAction::Control(GuestRequest::NestedFault {
+                            addr: riscv_guest_phys_addr_to_ax(addr),
+                            access_flags: MappingFlags::WRITE,
+                        }))
+                    }
+                }
             }
             RiscvExit::NestedPageFault { addr, access_flags } => {
                 Ok(VcpuAction::Control(GuestRequest::NestedFault {

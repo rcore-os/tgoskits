@@ -231,7 +231,13 @@ mod tests {
             runtime.try_read(&ecam_access).unwrap(),
             Some(PCIEXBAR_VALUE)
         );
-        assert!(runtime.try_write(&ecam_access, 0, None).unwrap());
+        assert!(
+            runtime
+                .try_write(&ecam_access, 0, None)
+                .unwrap()
+                .require_complete()
+                .unwrap()
+        );
         assert_eq!(
             runtime.try_read(&ecam_access).unwrap(),
             Some(PCIEXBAR_VALUE)

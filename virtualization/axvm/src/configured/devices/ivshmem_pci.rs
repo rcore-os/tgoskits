@@ -956,6 +956,10 @@ impl Device for IvshmemPciFunction {
 }
 
 impl PciFunction for IvshmemPciFunction {
+    fn defers_config_commit_to_control(&self) -> bool {
+        true
+    }
+
     fn requires_delayed_config_commit(&self) -> bool {
         true
     }

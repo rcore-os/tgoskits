@@ -22,7 +22,7 @@ impl HyperCallAbi {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum GuestRequest {
     CpuOn {
         target_vcpu_id: usize,
@@ -42,6 +42,46 @@ pub(crate) enum GuestRequest {
         addr: GuestPhysAddr,
         access_flags: MappingFlags,
     },
+    /// A guest write prepared a PCI config transition whose publication belongs
+    /// to the VM control owner.
+    ///
+    /// The value owns the prepared transition and nothing about it is
+    /// guest-visible yet. The control owner either publishes that exact
+    /// transition and confirms it, or refuses it; dropping it cancels the root
+    /// reservation and leaves the committed state in effect.
+    OwnedConfigWrite(axdevice::PciOwnedConfigWrite),
+}
+
+/// How the interrupted vCPU ends when one [`GuestRequest`] fails.
+///
+/// The interrupted vCPU cannot report every failure through one channel: an
+/// unrepaired nested fault has no guest-visible answer, a rejected reset ends
+/// the vCPU normally, and an owned transition has no committed effect to
+/// report, so none of those may be turned into an ABI return value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GuestRequestClass {
+    /// The stage-2 state the request needed was not established.
+    FatalFault,
+    /// The request was a stop transition the control owner rejected.
+    Stop,
+    /// The request carried an owned transition that was not published.
+    OwnedConfigWrite,
+    /// The failure is reported through the request's ABI return register.
+    AbiReturn,
+}
+
+impl GuestRequest {
+    /// Returns how a failure of this request must end the interrupted vCPU.
+    pub(crate) const fn class(&self) -> GuestRequestClass {
+        match self {
+            Self::NestedFault { .. } => GuestRequestClass::FatalFault,
+            Self::Reset => GuestRequestClass::Stop,
+            Self::OwnedConfigWrite(_) => GuestRequestClass::OwnedConfigWrite,
+            Self::CpuOn { .. } | Self::CpuOff { .. } | Self::Hypercall { .. } => {
+                GuestRequestClass::AbiReturn
+            }
+        }
+    }
 }
 
 /// Reply the lifecycle owner produces for exactly one [`GuestRequest`].
@@ -60,9 +100,15 @@ pub(crate) enum GuestReply {
     CpuOff,
     /// The guest accepted a reset; this vCPU stops before the run restarts.
     Stopped,
+    /// The control owner published the exact transition the request carried.
+    ///
+    /// This is the only reply that commits the completion the vCPU held while
+    /// the request was pending: the interrupted instruction's effect became
+    /// valid when the transition was published, never before.
+    ConfigWriteCommitted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum HyperCallOutcome {
     Return(usize),
     Deferred(GuestRequest),
@@ -350,6 +396,47 @@ mod tests {
     fn hvc_cpu_off_last_vcpu_denial_uses_psci_denied() {
         assert_eq!(super::psci_cpu_off_result(false), super::PSCI_RET_DENIED);
         assert_eq!(super::psci_cpu_off_result(true), super::PSCI_RET_SUCCESS);
+    }
+
+    /// A failed request must end the interrupted vCPU through the class its
+    /// request names: only the ABI-return class may write a guest register, so
+    /// an unrepaired fault or a rejected stop never becomes a PSCI value.
+    #[test]
+    fn guest_request_failure_classes_keep_their_channels() {
+        assert_eq!(
+            GuestRequest::NestedFault {
+                addr: GuestPhysAddr::from(0x1000usize),
+                access_flags: MappingFlags::WRITE,
+            }
+            .class(),
+            GuestRequestClass::FatalFault
+        );
+        assert_eq!(GuestRequest::Reset.class(), GuestRequestClass::Stop);
+        assert_eq!(
+            GuestRequest::CpuOff {
+                abi: HyperCallAbi::AArch64,
+            }
+            .class(),
+            GuestRequestClass::AbiReturn
+        );
+        assert_eq!(
+            GuestRequest::CpuOn {
+                target_vcpu_id: 1,
+                entry_point: GuestPhysAddr::from(0usize),
+                context_id: 0,
+                abi: HyperCallAbi::Generic,
+            }
+            .class(),
+            GuestRequestClass::AbiReturn
+        );
+        assert_eq!(
+            GuestRequest::Hypercall {
+                code: HyperCallCode::PSCIVersion,
+                args: [0; 6],
+            }
+            .class(),
+            GuestRequestClass::AbiReturn
+        );
     }
 
     #[test]

@@ -60,8 +60,8 @@ pub use axvm_types::GuestPhysAddr;
 pub use build_context::{DeviceBuildContext, MsiEndpointRange};
 pub use builder::DeviceRuntimeBuilder;
 pub use device::{
-    DeviceRuntime, GuestCpuFreqPort, RuntimeAccessPorts, StopAccessPort, TimerAccessPort,
-    WakeAccessPort, WorkAccessPort,
+    DeviceRuntime, DeviceWriteOutcome, GuestCpuFreqPort, RuntimeAccessPorts, StopAccessPort,
+    TimerAccessPort, WakeAccessPort, WorkAccessPort,
 };
 pub use error::{DeviceManagerError, DeviceManagerResult};
 pub use fw_cfg::{
@@ -109,9 +109,10 @@ pub use pci::{
     PciCommandState, PciConfigEffectId, PciConfigReadEffect, PciConfigWriteEffect,
     PciEcamConfigFrontend, PciEndpointContext, PciEndpointIdentity, PciError, PciFunction,
     PciFunctionRequirement, PciFunctionSpec, PciHostKey, PciHostProvider, PciIntxPin,
-    PciIntxRequirement, PciIntxRouter, PciMemoryApertureDevice, PciMemoryBar, PciResult,
-    PciRootBinding, PciRootBindingKey, PciRootLifecycle, PciRootState, PciSegment, ResolvedPciBar,
-    ResolvedPciFunction, ResolvedPciIntx, ResolvedPciTopology, msix_capability_spec,
+    PciIntxRequirement, PciIntxRouter, PciMemoryApertureDevice, PciMemoryBar, PciOwnedConfigWrite,
+    PciResult, PciRootBinding, PciRootBindingKey, PciRootLifecycle, PciRootState, PciSegment,
+    ResolvedPciBar, ResolvedPciFunction, ResolvedPciIntx, ResolvedPciTopology,
+    msix_capability_spec,
 };
 #[cfg(target_arch = "x86_64")]
 pub(crate) use pci::{all_ones, read_bytes};

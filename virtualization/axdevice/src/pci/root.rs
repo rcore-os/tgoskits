@@ -194,6 +194,11 @@ impl PciConfigWriteTransaction {
         &self.route
     }
 
+    /// Returns the function whose config transition is pending.
+    pub(crate) const fn bdf(&self) -> PciBdf {
+        self.bdf
+    }
+
     /// Returns the read-only committed and candidate description.
     pub(crate) const fn change(&self) -> PciConfigWriteChange {
         self.change
@@ -239,7 +244,28 @@ impl PciConfigWriteTransaction {
         }
     }
 
+    /// Publishes this transition through the synchronous consumer.
+    ///
+    /// This is the only root-owned publication entry, and it refuses a
+    /// transition whose route hands delayed config commits to the VM control
+    /// owner. Publishing that transition requires the control plane's scoped
+    /// endpoint lease, its access and DMA drain, and its proof of joint
+    /// publication; a synchronous consumer presents none of them, and a
+    /// separate proof-carrying entry does not exist yet. The refusal happens
+    /// before any root state changes, so the dropped token cancels its
+    /// reservation exactly like an abandoned one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PciError::ConfigTransitionInProgress`] for a control-owned
+    /// route and [`PciError::ConfigTransitionExpired`] once a reset, unbind, or
+    /// later transition invalidated this reservation.
     pub(crate) fn commit(mut self) -> PciResult {
+        if self.route.defers_commit_to_control() {
+            return Err(PciError::ConfigTransitionInProgress {
+                function: self.bdf.to_string(),
+            });
+        }
         let commit = self.commit.take().ok_or_else(|| self.expired())?;
         let result = commit_config_transition(&self, commit);
         self.resolved = result.is_ok();
@@ -414,7 +440,9 @@ impl PciRootState {
     /// Returns [`PciError::InvalidConfigAccess`] under the same conditions as
     /// [`PciRootState::read_config`]. Returns
     /// [`PciError::ConfigTransitionInProgress`] while a bound function's route
-    /// admission is closed or another configuration transition is pending.
+    /// admission is closed, another configuration transition is pending, or the
+    /// pending transition belongs to a route whose delayed commits the VM
+    /// control owner publishes.
     pub fn write_config(
         &self,
         bdf: PciBdf,
@@ -434,7 +462,10 @@ impl PciRootState {
             }
             // A delayed intent still owns the publication decision. Without a
             // router this API cannot notify the endpoint, so it only publishes
-            // the root-owned config and decode route.
+            // the root-owned config and decode route — and
+            // [`PciConfigWriteTransaction::commit`] refuses a transition whose
+            // route belongs to the VM control owner, because this direct API
+            // cannot present that handoff either.
             PciConfigWriteOutcome::Delayed(pending) => pending.commit(),
             PciConfigWriteOutcome::Effect { .. } => Err(PciError::ConfigEffectUnavailable {
                 detail: "an endpoint binding is required for this config write",

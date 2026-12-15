@@ -202,11 +202,15 @@ impl DeviceModel for Aarch64PciHostModel {
         let root = Arc::new(PciRootState::new(topology));
         let binding = Arc::new(PciRootBinding::new(self.host_id.clone(), root));
         let mut bundle = DeviceBundle::new();
-        bundle.add_device(Arc::new(PciEcamConfigFrontend::try_new(
+        // The AArch64 device-write exit can hold its own instruction retirement
+        // across a control wait, so this host registers its ECAM frontend as the
+        // runtime's owned config target: a write that prepared such a transition
+        // comes back from the selected device instead of being published here.
+        bundle.add_pci_ecam_config(Arc::new(PciEcamConfigFrontend::try_new(
             ecam.0,
             ecam.1,
             binding.clone(),
-        )?));
+        )?))?;
         bundle.add_device(Arc::new(PciMemoryApertureDevice::new(
             memory.0,
             memory.1,

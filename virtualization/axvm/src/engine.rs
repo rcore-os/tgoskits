@@ -249,6 +249,15 @@ pub(crate) enum VcpuAction<C, R> {
     Wait(WaitReason),
     /// Return a control-plane value to the task owner.
     Control(R),
+    /// Ask the task owner about `request` and keep `completion` pending.
+    ///
+    /// The completion is a guest-visible effect of the interrupted instruction
+    /// that has not happened yet: only the exact confirming reply commits it, so
+    /// the vCPU never resumes on an effect no other layer established. The
+    /// completion stays on this vCPU task; it never enters the request, so the
+    /// control protocol carries no architecture register and no instruction
+    /// step.
+    ControlPending { request: R, completion: C },
     /// The guest powered this vCPU off (PSCI CPU_OFF).
     CpuOff,
     /// The whole VM must stop.

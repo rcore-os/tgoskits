@@ -2164,3 +2164,477 @@ fn paused_root_keeps_a_prepared_intent_while_reset_and_rebind_expire_it() {
             .is_ok()
     );
 }
+
+/// An endpoint that delays its config commit and hands publication to the VM
+/// control owner, while keeping [`BarWatchFunction`]'s observation helpers.
+struct ControlOwnedBarWatch {
+    inner: Arc<BarWatchFunction>,
+    delays_commit: bool,
+    defers_to_control: bool,
+}
+
+impl ControlOwnedBarWatch {
+    fn new(inner: Arc<BarWatchFunction>, delays_commit: bool, defers_to_control: bool) -> Self {
+        Self {
+            inner,
+            delays_commit,
+            defers_to_control,
+        }
+    }
+}
+
+impl Device for ControlOwnedBarWatch {
+    fn name(&self) -> &str {
+        "control-owned-bar-watch"
+    }
+
+    fn resources(&self) -> &[Resource] {
+        &[]
+    }
+
+    fn read(&self, _access: &DeviceAccess, _context: &mut dyn DeviceContext) -> DeviceResult<u64> {
+        Err(DeviceError::NotFound)
+    }
+
+    fn write(
+        &self,
+        _access: &DeviceAccess,
+        _value: u64,
+        _context: &mut dyn DeviceContext,
+    ) -> DeviceResult {
+        Err(DeviceError::NotFound)
+    }
+}
+
+impl PciFunction for ControlOwnedBarWatch {
+    fn requires_delayed_config_commit(&self) -> bool {
+        self.delays_commit
+    }
+
+    fn defers_config_commit_to_control(&self) -> bool {
+        self.defers_to_control
+    }
+
+    fn read_bar(
+        &self,
+        access: PciBarAccess,
+        context: &mut dyn PciEndpointContext,
+    ) -> DeviceResult<u64> {
+        self.inner.read_bar(access, context)
+    }
+
+    fn write_bar(
+        &self,
+        access: PciBarAccess,
+        value: u64,
+        context: &mut dyn PciEndpointContext,
+    ) -> DeviceResult {
+        self.inner.write_bar(access, value, context)
+    }
+
+    fn command_changed(
+        &self,
+        command: PciCommandState,
+        context: &mut dyn PciEndpointContext,
+    ) -> DeviceResult {
+        self.inner.command_changed(command, context)
+    }
+
+    fn notify_bar_relocated(
+        &self,
+        bar: PciBarIndex,
+        new_gpa: u64,
+        revision: PciBarRevision,
+    ) -> DeviceResult {
+        self.inner.notify_bar_relocated(bar, new_gpa, revision)
+    }
+}
+
+/// Binds one endpoint and returns the observed function behind it.
+fn bind_control_owned_endpoint(
+    function_id: &DeviceNodeId,
+    binding: &Arc<PciRootBinding>,
+    device: DeviceId,
+    delays_commit: bool,
+    defers_to_control: bool,
+    grants: &mut Vec<axdevice_base::RoutedDeviceGrant>,
+) -> Result<(Arc<BarWatchFunction>, PciBindingLease), crate::DeviceManagerError> {
+    let watched = delayed_bar_watch_function();
+    let function = Arc::new(ControlOwnedBarWatch::new(
+        watched.clone(),
+        delays_commit,
+        defers_to_control,
+    ));
+    binding
+        .bind_registered(function_id, device, function, grants)
+        .map(|lease| (watched, lease))
+}
+
+#[test]
+fn a_control_publication_route_must_delay_its_config_commit() {
+    let function_id = DeviceNodeId::new("incoherent-control-endpoint").unwrap();
+    let (binding, _root, _bdf, _bar_gpa) = bar_watch_binding(&function_id);
+    let mut grants = Vec::new();
+    let refused = bind_control_owned_endpoint(
+        &function_id,
+        &binding,
+        DeviceId::new(73),
+        false,
+        true,
+        &mut grants,
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(crate::DeviceManagerError::InvalidConfig { .. })
+        ),
+        "a route that publishes immediately cannot hand transitions over"
+    );
+}
+
+/// Registers one ECAM frontend as the runtime's owned config target.
+fn register_ecam(runtime: &mut crate::DeviceRuntime, binding: &Arc<PciRootBinding>) {
+    let mut bundle = crate::DeviceBundle::new();
+    bundle
+        .add_pci_ecam_config(config_frontend(binding))
+        .expect("a bundle declares at most one ECAM target");
+    runtime
+        .register_bundle(bundle)
+        .expect("the ECAM frontend registers like any other device");
+}
+
+fn delayed_bar_access(bdf: PciBdf) -> DeviceAccess {
+    ecam_access(
+        bdf,
+        ConfigOffset::new(DELAYED_BAR_OFFSET).unwrap(),
+        AccessWidth::Dword,
+    )
+}
+
+#[test]
+fn the_runtime_returns_an_owned_transition_from_the_selected_ecam_device() {
+    let function_id = DeviceNodeId::new("runtime-owned-endpoint").unwrap();
+    let (binding, root, bdf, bar_gpa) = bar_watch_binding(&function_id);
+    let mut runtime = crate::DeviceRuntime::empty();
+    register_ecam(&mut runtime, &binding);
+    let (watched, _lease) = bind_control_owned_endpoint(
+        &function_id,
+        &binding,
+        DeviceId::new(81),
+        true,
+        true,
+        runtime.routed_grants_for_test(),
+    )
+    .unwrap();
+    let access = delayed_bar_access(bdf);
+    let bar_offset = ConfigOffset::new(DELAYED_BAR_OFFSET).unwrap();
+    let candidate = 0xc008_0000;
+
+    // The write returns the prepared transition directly from the device this
+    // access selected; nothing is published and the endpoint is not notified.
+    let owned = match runtime.try_write(&access, candidate, None).unwrap() {
+        crate::DeviceWriteOutcome::OwnedConfig(pending) => pending,
+        other => panic!("the selected ECAM device must return its transition: {other:?}"),
+    };
+    assert_eq!(owned.bdf(), bdf);
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        bar_gpa
+    );
+    assert!(watched.relocations.lock_irqsave().is_empty());
+
+    // The same address cannot prepare a second transition while the first is
+    // still owned by its caller.
+    assert!(matches!(
+        runtime.try_write(&access, candidate, None),
+        Err(crate::DeviceManagerError::Access {
+            source: DeviceError::ResourceBusy { .. },
+            ..
+        })
+    ));
+
+    // Dropping the owned value cancels the reservation and leaves the previous
+    // state in effect, so the same address accepts a fresh transition.
+    drop(owned);
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        bar_gpa
+    );
+    assert!(matches!(
+        runtime.try_write(&access, candidate, None),
+        Ok(crate::DeviceWriteOutcome::OwnedConfig(_))
+    ));
+}
+
+#[test]
+fn concurrent_writes_to_one_address_produce_exactly_one_owner() {
+    let function_id = DeviceNodeId::new("runtime-concurrent-endpoint").unwrap();
+    let (binding, root, bdf, bar_gpa) = bar_watch_binding(&function_id);
+    let mut runtime = crate::DeviceRuntime::empty();
+    register_ecam(&mut runtime, &binding);
+    let (_watched, _lease) = bind_control_owned_endpoint(
+        &function_id,
+        &binding,
+        DeviceId::new(82),
+        true,
+        true,
+        runtime.routed_grants_for_test(),
+    )
+    .unwrap();
+    let runtime = Arc::new(runtime);
+    let start = Arc::new(Barrier::new(2));
+    let (sender, receiver) = mpsc::channel();
+    let candidate = 0xc008_0000;
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let runtime = Arc::clone(&runtime);
+        let start = Arc::clone(&start);
+        let sender = sender.clone();
+        workers.push(thread::spawn(move || {
+            start.wait();
+            let outcome = runtime.try_write(&delayed_bar_access(bdf), candidate, None);
+            sender.send(outcome).expect("the collector stays alive");
+        }));
+    }
+    drop(sender);
+    let outcomes = receiver.iter().collect::<Vec<_>>();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+
+    // Whatever the interleaving, one write owns the transition and the other is
+    // refused against that live reservation.
+    let owned = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, Ok(crate::DeviceWriteOutcome::OwnedConfig(_))))
+        .count();
+    let refused = outcomes
+        .iter()
+        .filter(|outcome| {
+            matches!(
+                outcome,
+                Err(crate::DeviceManagerError::Access {
+                    source: DeviceError::ResourceBusy { .. },
+                    ..
+                })
+            )
+        })
+        .count();
+    assert_eq!((owned, refused), (1, 1));
+    assert_eq!(
+        root.read_config(
+            bdf,
+            ConfigOffset::new(DELAYED_BAR_OFFSET).unwrap(),
+            AccessWidth::Dword
+        )
+        .unwrap(),
+        bar_gpa
+    );
+
+    // The single owner is still held by the collector; dropping it releases the
+    // reservation.
+    drop(outcomes);
+    assert!(matches!(
+        runtime.try_write(&delayed_bar_access(bdf), candidate, None),
+        Ok(crate::DeviceWriteOutcome::OwnedConfig(_))
+    ));
+}
+
+#[test]
+fn a_route_without_control_publication_is_delivered_by_the_runtime_write() {
+    let function_id = DeviceNodeId::new("runtime-synchronous-endpoint").unwrap();
+    let (binding, root, bdf, bar_gpa) = bar_watch_binding(&function_id);
+    let mut runtime = crate::DeviceRuntime::empty();
+    register_ecam(&mut runtime, &binding);
+    let (watched, _lease) = bind_control_owned_endpoint(
+        &function_id,
+        &binding,
+        DeviceId::new(83),
+        true,
+        false,
+        runtime.routed_grants_for_test(),
+    )
+    .unwrap();
+    let access = delayed_bar_access(bdf);
+    let bar_offset = ConfigOffset::new(DELAYED_BAR_OFFSET).unwrap();
+    let candidate = 0xc008_0000;
+
+    // This route publishes through the synchronous consumer, so the runtime
+    // write completes it and returns no owned value.
+    assert!(matches!(
+        runtime.try_write(&access, candidate, None).unwrap(),
+        crate::DeviceWriteOutcome::Complete
+    ));
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        candidate
+    );
+    assert_eq!(watched.relocations.lock_irqsave().len(), 1);
+    assert_ne!(bar_gpa, candidate);
+}
+
+/// A caller whose context cannot enter a routed device context.
+///
+/// The [`DeviceContext`] default denies [`DeviceContext::with_routed_device`],
+/// which is the proof a config handoff requires and this caller lacks.
+struct UnroutedContext {
+    device: DeviceId,
+}
+
+impl DeviceContext for UnroutedContext {
+    fn device_id(&self) -> DeviceId {
+        self.device
+    }
+}
+
+#[test]
+fn synchronous_config_apis_never_publish_a_control_owned_transition() {
+    let function_id = DeviceNodeId::new("runtime-refused-endpoint").unwrap();
+    let (binding, root, bdf, bar_gpa) = bar_watch_binding(&function_id);
+    let mut runtime = crate::DeviceRuntime::empty();
+    register_ecam(&mut runtime, &binding);
+    let device = DeviceId::new(84);
+    let (watched, _lease) = bind_control_owned_endpoint(
+        &function_id,
+        &binding,
+        device,
+        true,
+        true,
+        runtime.routed_grants_for_test(),
+    )
+    .unwrap();
+    let bar_offset = ConfigOffset::new(DELAYED_BAR_OFFSET).unwrap();
+    let candidate = 0xc008_0000;
+
+    // A refusal must leave the committed config, the decode route, and the
+    // endpoint untouched, and must release the reservation it prepared: the real
+    // runtime dispatch still returns the transition from the same address.
+    let assert_refused_without_retaining = |runtime: &crate::DeviceRuntime| {
+        assert_eq!(
+            root.read_config(bdf, bar_offset, AccessWidth::Dword)
+                .unwrap(),
+            bar_gpa
+        );
+        assert!(watched.relocations.lock_irqsave().is_empty());
+        match runtime
+            .try_write(&delayed_bar_access(bdf), candidate, None)
+            .unwrap()
+        {
+            crate::DeviceWriteOutcome::OwnedConfig(pending) => assert_eq!(pending.bdf(), bdf),
+            other => panic!("the selected ECAM device must still return its transition: {other:?}"),
+        }
+    };
+
+    // The plain consumer refuses before the endpoint is notified.
+    assert!(matches!(
+        binding.write_config(bdf, bar_offset, AccessWidth::Dword, candidate),
+        Err(DeviceError::InvalidState { .. })
+    ));
+    assert_refused_without_retaining(&runtime);
+
+    // The authenticated consumer refuses before its route is entered, so no
+    // notification can run inside the caller's context either.
+    let mut context = RecordingRoutedContext::new(device);
+    assert!(matches!(
+        binding.write_config_with_context(
+            bdf,
+            bar_offset,
+            AccessWidth::Dword,
+            candidate,
+            &mut context
+        ),
+        Err(DeviceError::InvalidState { .. })
+    ));
+    assert_eq!(
+        context.routed_entries, 0,
+        "a refused handoff must not enter the caller's routed context"
+    );
+    assert_refused_without_retaining(&runtime);
+
+    // The direct root API cannot publish it either: the same commit boundary
+    // refuses, so no root config, route, or reservation is published.
+    assert!(matches!(
+        root.write_config(bdf, bar_offset, AccessWidth::Dword, candidate),
+        Err(PciError::ConfigTransitionInProgress { .. })
+    ));
+    assert_refused_without_retaining(&runtime);
+
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        bar_gpa
+    );
+    assert!(watched.relocations.lock_irqsave().is_empty());
+}
+
+#[test]
+fn a_handoff_requires_the_selected_route_to_enter_its_grant() {
+    let function_id = DeviceNodeId::new("handoff-authenticated-endpoint").unwrap();
+    let (binding, root, bdf, bar_gpa) = bar_watch_binding(&function_id);
+    let device = DeviceId::new(85);
+    let mut grants = Vec::new();
+    let (watched, _lease) =
+        bind_control_owned_endpoint(&function_id, &binding, device, true, true, &mut grants)
+            .unwrap();
+    let bar_offset = ConfigOffset::new(DELAYED_BAR_OFFSET).unwrap();
+    let candidate = 0xc008_0000;
+
+    // A caller that cannot enter the recorded route receives no owned
+    // transition, and the prepared reservation is cancelled.
+    let mut unrouted = UnroutedContext { device };
+    assert!(matches!(
+        binding.write_config_with_context_owned(
+            bdf,
+            bar_offset,
+            AccessWidth::Dword,
+            candidate,
+            &mut unrouted
+        ),
+        Err(DeviceError::Unsupported { .. })
+    ));
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        bar_gpa
+    );
+    assert!(watched.relocations.lock_irqsave().is_empty());
+
+    // The same handoff through a context that enters the recorded route returns
+    // the transition, still without notifying the endpoint.
+    let mut admitted = RecordingRoutedContext::new(device);
+    let owned = binding
+        .write_config_with_context_owned(
+            bdf,
+            bar_offset,
+            AccessWidth::Dword,
+            candidate,
+            &mut admitted,
+        )
+        .unwrap()
+        .expect("an opted-in route hands its transition to the caller");
+    assert_eq!(owned.bdf(), bdf);
+    assert_eq!(admitted.routed_entries, 1);
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        bar_gpa
+    );
+    assert!(watched.relocations.lock_irqsave().is_empty());
+
+    // Dropping the owned value cancelled the reservation, so the same address
+    // accepts a fresh transition.
+    drop(owned);
+    assert!(matches!(
+        binding.write_config_with_context_owned(
+            bdf,
+            bar_offset,
+            AccessWidth::Dword,
+            candidate,
+            &mut admitted
+        ),
+        Ok(Some(_))
+    ));
+}
