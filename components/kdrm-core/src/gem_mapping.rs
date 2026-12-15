@@ -29,9 +29,9 @@ struct Entry {
 pub(crate) struct Offsets(spin::Mutex<Vec<Entry>>);
 
 /// Prefer extending the last range. Once the tail fills, reuse interior gaps.
-fn vacant(entries: &[Entry], pages: u64, limit: u64) -> Result<(usize, u64), i32> {
+fn vacant(entries: &[Entry], pages: u64) -> Result<(usize, u64), i32> {
     let tail = entries.last().map_or(FIRST, |entry| entry.end);
-    if pages <= limit - tail {
+    if pages <= END - tail {
         return Ok((entries.len(), tail));
     }
     let mut start = FIRST;
@@ -47,11 +47,7 @@ fn vacant(entries: &[Entry], pages: u64, limit: u64) -> Result<(usize, u64), i32
 impl Offsets {
     /// # Safety
     /// The caller pins the object and removes its entry before freeing it.
-    pub(crate) unsafe fn insert(
-        &self,
-        object: NonNull<DrmGemObject>,
-        pages: u64,
-    ) -> Result<u64, i32> {
+    unsafe fn insert(&self, object: NonNull<DrmGemObject>, pages: u64) -> Result<u64, i32> {
         if pages == 0 {
             return Err(-EINVAL);
         }
@@ -64,7 +60,7 @@ impl Offsets {
             if current != 0 {
                 return Ok(current);
             }
-            let (index, start) = vacant(&entries, pages, END)?;
+            let (index, start) = vacant(&entries, pages)?;
             if entries.len() == entries.capacity() {
                 if spare.capacity() <= entries.len() {
                     let capacity = entries.len().saturating_mul(2).max(4);
@@ -90,7 +86,7 @@ impl Offsets {
 
     /// # Safety
     /// The object belongs to this device and its storage is still live.
-    pub(crate) unsafe fn remove(&self, object: NonNull<DrmGemObject>) {
+    unsafe fn remove(&self, object: NonNull<DrmGemObject>) {
         let mut entries = self.0.lock();
         // SAFETY: Removal precedes deallocation and is serialized with lookup.
         let start = unsafe { (*object.as_ptr()).mmap_page.swap(0, Ordering::AcqRel) };
@@ -105,7 +101,7 @@ impl Offsets {
 
     /// Pin before unlocking. A final put may already be waiting to remove
     /// the entry with a zero reference count. Never resurrect that object.
-    pub(crate) fn lookup(&self, page: u64, pages: u64) -> Option<(GemPin, u64)> {
+    fn lookup(&self, page: u64, pages: u64) -> Option<(GemPin, u64)> {
         let entries = self.0.lock();
         let index = entries
             .partition_point(|entry| entry.start <= page)

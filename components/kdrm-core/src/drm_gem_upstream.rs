@@ -12,7 +12,7 @@ use core::{
 };
 
 use drm_kapi::{
-    config::{EINVAL, ENOMEM, EOPNOTSUPP, GFP_KERNEL},
+    config::{EINVAL, ENOMEM, EOPNOTSUPP, GFP_KERNEL, PAGE_SIZE},
     dma_resv::{dma_resv_fini, dma_resv_init},
     list::{init_list_head, list_add_tail, list_del_init, list_empty},
     memory::{kfree, kmalloc, kref_init, kref_put},
@@ -34,7 +34,6 @@ use crate::{
 };
 
 const ENOENT: i32 = 2;
-const PAGE_SIZE: usize = 4096;
 
 /// # Safety
 ///
@@ -1364,15 +1363,12 @@ mod tests {
             let offset = mmap_offset(obj).unwrap();
             assert_ne!(offset, 0);
             assert_eq!(mmap_offset(obj), Ok(offset));
-            let pages = offset / PAGE_SIZE as u64;
-            let offsets = (*dev).offsets.as_ref().unwrap();
-            assert!(offsets.lookup(pages, 2).is_none());
-            let (pin, relative) = offsets.lookup(pages, 1).unwrap();
-            assert_eq!(pin.as_ptr(), obj);
-            assert_eq!(relative, 0);
-            drm_gem_free_mmap_offset(obj);
-            assert!(offsets.lookup(pages, 1).is_none());
-            drop(pin);
+            let file = NonNull::new(file_priv2).unwrap();
+            let page = PAGE_SIZE as u64;
+            assert!(matches!(
+                crate::gem_mapping::lookup(file, offset, 2 * page),
+                Err(err) if err == -EINVAL
+            ));
 
             // 4. LRU management
             let mut lru: DrmGemLru = core::mem::zeroed();
@@ -1387,15 +1383,26 @@ mod tests {
             assert_eq!(drm_gem_handle_create(file_priv2, obj, &mut alias), 0);
             assert_ne!(alias, open_args.handle);
             assert_eq!(drm_gem_handle_delete(file_priv2, alias), 0);
-            assert!(has_gem_handle(file_priv2, obj));
+            let (pin, relative) = crate::gem_mapping::lookup(file, offset, page).unwrap();
+            assert_eq!(relative, 0);
 
-            // 5. Cleanup
+            // Losing the last handle blocks new mappings but preserves old pins.
             assert_eq!(drm_gem_handle_delete(file_priv2, open_args.handle), 0);
-            assert!(!has_gem_handle(file_priv2, obj));
+            assert!(matches!(
+                crate::gem_mapping::lookup(file, offset, page),
+                Err(err) if err == -drm_kapi::config::EACCES
+            ));
             assert!(has_gem_handle(file_priv, obj));
+            drm_gem_free_mmap_offset(obj);
+            assert!(matches!(
+                crate::gem_mapping::lookup(file, offset, page),
+                Err(err) if err == -EINVAL
+            ));
             assert_eq!(drm_gem_handle_delete(file_priv, handle), 0);
-            assert!(!has_gem_handle(file_priv, obj));
             assert_eq!((*obj).handle_count, 0);
+            assert_eq!(pin.as_ptr(), obj);
+            assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 2);
+            drop(pin);
             // Both files closed their handles. Only the creator still owns the object.
             assert_eq!(drm_kapi::memory::kref_read(&(*obj).refcount), 1);
 
