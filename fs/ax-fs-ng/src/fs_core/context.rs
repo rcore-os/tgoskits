@@ -1177,6 +1177,45 @@ mod tests {
     use crate::test_memory;
 
     #[test]
+    fn a_concurrent_publication_does_not_turn_a_policy_error_into_a_retry() {
+        use core::cell::Cell;
+
+        struct BusyOnce(Cell<bool>);
+        impl AccessPolicy for BusyOnce {
+            fn check_access(&self, dir: &Location, _: NodePermission) -> VfsResult<()> {
+                if self.0.replace(true) {
+                    return Ok(());
+                }
+                // A coincident namespace change cannot authorize replaying this denial.
+                drop(dir.mountpoint().domain().write_namespace());
+                Err(VfsError::WouldBlock)
+            }
+
+            fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+                Ok(())
+            }
+
+            fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+                Ok(())
+            }
+        }
+
+        let root = test_memory::isolated_root();
+        let fs = FsContext::new(root.clone()).unwrap();
+        let mode = NodePermission::from_bits_truncate(0o755);
+        let original = fs
+            .create_dir("source", mode, 0, 0, &axfs_ng_vfs::AllowAllPolicy)
+            .unwrap();
+        let create = fs.create_dir("created", mode, 0, 0, &BusyOnce(Cell::new(false)));
+        let rename = fs.rename("source", "moved", &BusyOnce(Cell::new(false)));
+        assert_eq!(create.err(), Some(VfsError::WouldBlock));
+        assert_eq!(rename, Err(VfsError::WouldBlock));
+        assert!(fs.resolve("source").unwrap().ptr_eq(&original));
+        assert!(matches!(fs.resolve("created"), Err(VfsError::NotFound)));
+        assert!(matches!(fs.resolve("moved"), Err(VfsError::NotFound)));
+    }
+
+    #[test]
     fn stale_shared_context_snapshot_cannot_replace_current_paths() {
         let root = Mountpoint::new_root(&test_memory::tmpfs()).root_location();
         let mut context = FsContext::new(root.clone()).unwrap();
