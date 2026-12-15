@@ -465,45 +465,12 @@ cargo xtask axvisor test board \
 
 板卡用例将完整内容比较与计时分开。Zephyr 的暂存与回显也说明：协议允许直接访问共享页，并不等于整个应用往返过程不发生复制。
 
-## 7. 排查方法
 
-本章说明如何区分设备发现、BAR2 访问、会话建立和应用唤醒问题。排查按依赖顺序逐层进行；中断次数不能用来判断数据是否已发布或被消费。
-
-### 7.1 分层排查流程
-
-下图从设备枚举开始，按 BAR2 访问、会话状态和通知递进；应先处理最早出现的异常。各判断项将共享区进度与中断唤醒分开检查。
-
-```mermaid
-flowchart TD
-    A{"PCI 枚举成功且 AXIV 校验通过"} -->|"否"| X["检查 PCI 根桥、客户机资源、驱动识别及 revision 和 AXIV"]
-    A -->|"是"| B{"BAR2 有效区属性和权限正确"}
-    B -->|"否"| Y["检查 MemorySpace、缓存模式与访问区段"]
-    B -->|"是"| C{"双方已互认代际且游标有效"}
-    C -->|"否"| Z["检查同组配置、槽位和旧句柄"]
-    C -->|"是"| D{"共享区有进度但应用未唤醒"}
-    D -->|"是"| N["检查通知使能、掩码及 W1C 后的复查"]
-    D -->|"否"| E{"收发是否仍停滞"}
-    E -->|"是"| R["检查收发游标或载荷确认是否推进"]
-    E -->|"否"| OK["未发现收发停滞，结束排查"]
-```
-
-若能轮询到新帧而中断模式下应用未唤醒，应检查接收端事件和 MSI-X 门控；若帧尚未发布，应检查会话、环容量或发送额度（credit）。
-
-### 7.2 现象与检查项
-
-`AXIV` 能力匹配仅表示设备发现成功。下表按异常出现的阶段列出首要检查项，依次涉及实际映射、会话代际与通知门控。
-
-| 现象 | 首要检查项 |
-| --- | --- |
-| 未枚举到端点，或驱动拒绝绑定 | PCI 根桥是否就绪，revision 和 `AXIV` 能力是否匹配，Zephyr 的 PCI 资源是否覆盖实际分配的 BAR。 |
-| 已枚举，但 BAR2 不能按预期访问 | `Command.MemorySpace` 是否开启，是否写了状态表、对端 Output 或 Reserved 尾区，Linux WB 是否使用了配套模块。 |
-| BAR2 可访问，但握手或收发停滞 | 同组参数和槽位是否正确，代际变化后有无重开句柄；中断模式下检查 `INTERRUPT_CONTROL`、MSI-X 使能和掩码，以及 W1C 后是否复查游标与代际。 |
-
-## 8. 参考
+## 7. 参考
 
 本章汇总运行时 BAR0 寄存器、PCI 发现阶段公布的 AXIV 设备能力，以及半区控制头和 Message V1 帧头等共享内存格式。各层的版本号和特性位应按对应格式解释。
 
-### 8.1 BAR0 寄存器
+### 7.1 BAR0 寄存器
 
 BAR0 是 `0x1000` 字节的控制页，由 [`IvshmemRegisters`](https://github.com/rcore-os/tgoskits/blob/dev/virtualization/axdevice/src/ivshmem/registers.rs) 与 PCI 端点共同处理，只接受对齐的 32 位访问。未定义的对齐偏移读零、写忽略；`RW1C` 表示可读，写 1 清除对应位，写 0 不改变该位。
 
@@ -521,7 +488,7 @@ BAR0 是 `0x1000` 字节的控制页，由 [`IvshmemRegisters`](https://github.c
 
 BAR0 事件状态与 BAR1 的 MSI-X 待决位是不同层的状态。清除事件状态不会消费消息，也不会归还载荷额度。
 
-### 8.2 AXIV 能力
+### 7.2 AXIV 能力
 
 与控制寄存器不同，PCI vendor capability 描述冻结的布局和属性。下表偏移相对于该能力起点，多字节字段为小端，字段由 [`axvisor_transport_capability()`](https://github.com/rcore-os/tgoskits/blob/dev/virtualization/axvm/src/configured/devices/ivshmem_pci.rs#L73) 序列化。
 
@@ -535,7 +502,7 @@ BAR0 事件状态与 BAR1 的 MSI-X 待决位是不同层的状态。清除事�
 | `0x10` / `0x14` | 各 4 B | RO | `epoch_base_offset = 0x200`；`epoch_stride = 8`（字节）。 |
 | `0x18` / `0x1c` / `0x20` | 各 4 B | RO | `common_size`、`output_size`（字节）；`max_peers`（槽位数）。 |
 
-### 8.3 半区控制头
+### 7.3 半区控制头
 
 [`IvshmemMessageHeaderLayout`](https://github.com/rcore-os/tgoskits/blob/dev/virtualization/axivshmem/src/ivshmem/mod.rs#L56) 对控制头的位置做编译期断言。下表用半区相对偏移表示各字段的位置，每个字段占一个 32 位字；64 位 `local_epoch` 分成低、高两个字。
 
@@ -553,7 +520,7 @@ BAR0 事件状态与 BAR1 的 MSI-X 待决位是不同层的状态。清除事�
 | `0x40` / `0x44` / `0x48` / `0x4c` | `payload_offset` / `payload_len` / `payload_sequence` / `payload_ack_sequence` | 本端载荷描述符和序号，以及本端对入向载荷的确认。 |
 | `0x50` / `0x54` / `0x58` / `0x5c` | 保留字 | 不作协议字段使用。 |
 
-### 8.4 Message V1 帧头
+### 7.4 Message V1 帧头
 
 控制头用于整个半区，而 [`message/frame.rs`](https://github.com/rcore-os/tgoskits/blob/dev/virtualization/axivshmem/src/message/frame.rs) 为每个消息槽定义独立的 Message V1 帧头。下表改用槽内偏移，多字节量均为小端。
 
@@ -566,7 +533,7 @@ BAR0 事件状态与 BAR1 的 MSI-X 待决位是不同层的状态。清除事�
 | `0x08` | 8 B | `message_id`，标识分片所属消息。 |
 | `0x10` | 8 B | `message_len`，声明整条消息的字节数。 |
 
-### 8.5 配置键
+### 7.5 配置键
 
 [`VirtualDeviceRequest`](https://github.com/rcore-os/tgoskits/blob/dev/virtualization/axvmconfig/src/lib.rs#L622) 读取 `id`、`model`，其余字段由 [`IvshmemPciOptions`](https://github.com/rcore-os/tgoskits/blob/dev/virtualization/axvm/src/configured/devices/ivshmem_pci.rs#L124) 解释。类型列为实现中的类型；同组比较的是填入默认值以后得到的有效 profile。
 
@@ -582,7 +549,7 @@ BAR0 事件状态与 BAR1 的 MSI-X 待决位是不同层的状态。清除事�
 | `message_lanes` | 布尔 | `true` | `false` 选择 raw；lane 模式按每个远端留出一个半区。 |
 | `bar2_cache` | 字符串 | lane 为 `"write-back"`；raw 为 `"non-cacheable"` | 只接受这两个值；WB 还受宿主架构和部署条件限制。 |
 
-### 8.6 公共 C ABI 错误语义
+### 7.6 公共 C ABI 错误语义
 
 不同错误分别对应等待、修正参数或更换会话等处理方式，不应统一按超时重试。
 
@@ -599,7 +566,7 @@ BAR0 事件状态与 BAR1 的 MSI-X 待决位是不同层的状态。清除事�
 
 来自底层接口的零长度或超长记录与公共 ABI 不兼容。接收时后端可能返回 `-EMSGSIZE`，也可能关闭会话并返回 `-EPIPE`；这种记录不保证保留，不同于合法记录因接收缓冲区不足而返回 `-ENOSPC`。
 
-### 8.7 BAR2 布局与权限
+### 7.7 BAR2 布局与权限
 
 以各自的 BAR2 基址为零，记 `N = max_peers`、`C = common_size`、`S = output_size`，`p` 为槽位号。区间均为左闭右开。布局由 [`IvshmemMemoryLayout`](https://github.com/rcore-os/tgoskits/blob/dev/virtualization/axdevice/src/ivshmem/layout.rs) 计算，二阶段权限由 [`IvshmemDirectPlan`](https://github.com/rcore-os/tgoskits/blob/dev/virtualization/axdevice/src/ivshmem/plan.rs) 按访问者槽位生成。
 
@@ -619,7 +586,7 @@ BAR0 事件状态与 BAR1 的 MSI-X 待决位是不同层的状态。清除事�
 | State Table | 只读，观察宿主发布的槽位状态和代际。 | 同样只读，不随访问者槽位改变。 |
 | Common（非零时） | 可读写；不属于 A 独有的区域。 | 同样可读写；不能套用 Output 的单写规则。 |
 
-### 8.8 半区布局
+### 7.8 半区布局
 
 控制头与消息环相邻，合计 `0x2000` 字节；剩余空间可用作载荷窗口。
 
@@ -628,40 +595,3 @@ BAR0 事件状态与 BAR1 的 MSI-X 待决位是不同层的状态。清除事�
 | `0x0000` | `256 B` 控制头，`incarnation` 位于 `0x18`，`tx_tail` 和 `rx_head` 分别位于 `0x24` 和 `0x28`。 |
 | `0x0100` | `31` 个 `256 B` 消息槽，每槽包含 `24 B` 的 Message V1 帧头和最多 `232 B` 的分片数据。 |
 | `0x2000` | 有剩余空间时，作为可协商的共享载荷窗口。 |
-
-### 8.9 术语速查
-
-以下名称分别标识宿主的组与槽位、客户机的通道，以及传输时可用的额度。槽位已预约、设备已在线和应用已可收发是三个阶段。
-
-| 术语 | 含义 |
-| --- | --- |
-| 通信组 | `group_id` 标识的同宿主共享资源；组内各端采用相同的布局和缓存配置。 |
-| 槽位 | 组内由 `peer_id` 标识的位置；有配置不代表已经在线。 |
-| Output | 各槽位独占写权限的共享区；其他端点只读。 |
-| lane | 发往一个远端的单向半区；同一对端的两个方向分属两个 Output。 |
-| `peer_epoch` | 宿主发布的槽位代际，区分设备生命周期。 |
-| `incarnation` | 客户机在通道头发布的代际，区分通道重建。 |
-| credit | 共享载荷的发送额度；接收方确认后归还，与消息环空槽数无关。 |
-
-## 9. 适用范围与常见误解
-
-本章界定本文所述机制的适用范围，并澄清常见误解。通信仅限**同一 Axvisor 宿主上的同组客户机**；客户机操作系统适配与宿主 PCI、消息域资源应分别确认。
-
-### 9.1 设备与部署
-
-端点互通要求宿主提供设备和消息域，且客户机使用兼容的驱动识别并映射设备。
-
-- **轮询与消息域要求。** 轮询无需通过中断唤醒应用，但构建设备仍要求 PCI 根桥和消息域。
-- **PCI ID 与驱动兼容性。** `0x1af4:0x1110` 是兼容标识，设备必须由理解 `AXIV v2` 和本协议的适配层接入。
-- **客户机适配与宿主架构。** 四类客户机适配不代表存在四种宿主架构接线。当前接线要求第 2 章说明的 AArch64 与 VGICv3 ITS 资源。
-
-### 9.2 数据、通知与生命周期
-
-以下各项分别界定通知、访问权限、数据传输和对象生命周期的保证；一层的行为不构成对其他层的保证。
-
-- **通知与消息进度。** 通知可以合并，不能按通知数量推导消息数量。应以环游标、代际和载荷确认为共享区进度的依据。
-- **lane 与组内访问权限。** Stage-2 以输出区为粒度约束写入；同组端点可读取其他端点的整个输出区。lane 只用于布局划分，也不限制端点改写本端输出区。
-- **直映与数据复制。** 直映省去正常数据访问中的 Hypervisor 转发；应用或适配层仍可能在共享窗口与私有缓冲区之间复制数据。板卡用例中的 Zephyr 暂存与回显不属于全程零拷贝。
-- **代际的延续范围。** `peer_epoch` 只在仍存续的 `IvshmemLink` 对象内延续，不保证跨新链路对象或宿主重启延续。
-- **传输大小与额度。** 分片不改变传输边界；帧、短记录、载荷窗口和额度分别受各自约束。
-- **验证入口与性能结论。** 用例覆盖点说明检查范围，不构成运行结果或性能数据。
