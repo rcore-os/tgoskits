@@ -25,6 +25,9 @@ pub struct Semaphore {
 struct Permits {
     available: usize,
     reserved: usize,
+    // Updated under the object lock with every insertion, grant and unlink.
+    // An uncontended release never needs to lock the separate wait index.
+    queued: usize,
     maximum: usize,
 }
 impl Permits {
@@ -49,13 +52,19 @@ impl Permits {
     /// Transfers an existing permit. The caller has either checked capacity
     /// or just removed a reservation under this same object lock.
     fn assign(&mut self, waiters: &WaitSet) -> Option<Arc<WaitRegistration>> {
-        let selected = waiters.pop(None);
-        if selected.is_some() {
-            self.reserved += 1;
-        } else {
+        if self.queued == 0 {
             self.available += 1;
+            return None;
         }
-        selected
+        let selected = waiters.pop(None).expect("queued semaphore waiter");
+        self.queued -= 1;
+        self.reserved += 1;
+        Some(selected)
+    }
+
+    fn cancel(&mut self, node: &Arc<WaitRegistration>) {
+        node.unlink();
+        self.queued -= 1;
     }
 }
 
@@ -102,6 +111,7 @@ impl Semaphore {
             state: RawSpinLock::new(Permits {
                 available,
                 reserved: 0,
+                queued: 0,
                 maximum,
             }),
             waiters: WaitSet::new(order),
@@ -168,6 +178,7 @@ impl Semaphore {
         node.start(&park);
         let queued = node.publish(&self.state, |permits| {
             if !permits.take() {
+                permits.queued += 1;
                 return true;
             }
             // An up raced park preparation. Reserve until cancellation of
@@ -284,7 +295,7 @@ impl Acquisition<'_> {
         let mut state = self.semaphore.state.lock_irqsave();
         let result = if self.node.queued() {
             let error = failure?;
-            self.node.unlink();
+            state.cancel(&self.node);
             Err(error)
         } else {
             state.reserved -= 1;
@@ -300,7 +311,7 @@ impl Drop for Acquisition<'_> {
         if !self.finished {
             let mut state = self.semaphore.state.lock_irqsave();
             if self.node.queued() {
-                self.node.unlink();
+                state.cancel(&self.node);
             } else {
                 state.reserved -= 1;
                 transfer = state.assign(&self.semaphore.waiters);
