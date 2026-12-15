@@ -139,7 +139,6 @@ pub(crate) mod tests {
             file.event_space = 4096;
             drm_kapi::list::init_list_head(ptr::addr_of_mut!(file.pending_event_list));
             drm_kapi::list::init_list_head(ptr::addr_of_mut!(file.event_list));
-            drm_kapi::wait::init_waitqueue_head(&mut file.event_wait);
 
             for active in [true, false] {
                 vblank.enabled.store(active, Ordering::Release);

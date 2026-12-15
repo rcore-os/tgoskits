@@ -4517,7 +4517,6 @@ mod pre_swap_tests {
             drm_kapi::list::init_list_head(core::ptr::addr_of_mut!(file.lhead));
             drm_kapi::list::init_list_head(core::ptr::addr_of_mut!(file.pending_event_list));
             drm_kapi::list::init_list_head(core::ptr::addr_of_mut!(file.event_list));
-            drm_kapi::wait::init_waitqueue_head(&mut file.event_wait);
             drm_kapi::mutex::mutex_init(core::ptr::addr_of_mut!(file.event_read_lock));
             file.event_space = 4096;
             minor.dev = dev;

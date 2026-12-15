@@ -28,12 +28,12 @@ use crate::{
     dma_fence_unwrap::{
         DmaFenceUnwrap, dma_fence_unwrap_first, dma_fence_unwrap_merge, dma_fence_unwrap_next,
     },
+    events::{EventSource, Notification},
     kernel_services::{anon_inode_getfile, fget, reserve_fd},
     list::init_list_head,
     memory::{kfree, kzalloc_obj},
-    types::{DmaFence, DmaFenceCb, WaitQueueHead},
+    types::{DmaFence, DmaFenceCb},
     usercopy::{copy_from_user, copy_to_user},
-    wait::{init_waitqueue_head, wake_up_all},
 };
 
 const EFAULT: c_int = 14;
@@ -56,7 +56,7 @@ pub struct SyncFile {
     pub user_name: [c_char; 32],
     pub fence: *mut DmaFence,
     pub cb: DmaFenceCb,
-    pub wq: WaitQueueHead,
+    events: EventSource,
     pub flags: AtomicUsize,
 }
 
@@ -64,7 +64,7 @@ pub struct SyncFile {
 /// by this module; `release` runs when the last reference is dropped.
 pub static SYNC_FILE_FOPS: FileOperations = FileOperations {
     poll: Some(crate::anon_file::PollOps {
-        queue: sync_file_wait_queue,
+        events: sync_file_events,
         readiness: sync_file_poll,
     }),
     unlocked_ioctl: Some(sync_file_ioctl),
@@ -159,14 +159,11 @@ pub unsafe fn sync_file_of(file: *mut File) -> *mut SyncFile {
     unsafe { (*file)._private_data.cast() }
 }
 
-/// Wait queue woken by `sync_file_poll` and the fence callback. A poll
-/// provider adds its own entry here.
-///
 /// # Safety
-/// `file` must be a live sync_file file.
-pub unsafe fn sync_file_wait_queue(file: *mut File) -> *mut WaitQueueHead {
-    // SAFETY: `sync_file_of` returns the live SyncFile of this file.
-    unsafe { ptr::addr_of_mut!((*sync_file_of(file)).wq) }
+/// The operations table must belong to a live sync file.
+unsafe fn sync_file_events(file: &File) -> &EventSource {
+    // SAFETY: The file retains its payload until the final release.
+    unsafe { &(*file._private_data.cast::<SyncFile>()).events }
 }
 
 /// Allocate a zeroed SyncFile together with its anonymous file. Returns null
@@ -196,7 +193,7 @@ unsafe fn allocate_sync_file() -> *mut SyncFile {
     // SAFETY: `sync_file` is exclusively ours until it is returned.
     unsafe {
         (*sync_file).file = file.cast();
-        init_waitqueue_head(&mut (*sync_file).wq);
+        ptr::addr_of_mut!((*sync_file).events).write(EventSource::default());
         init_list_head(ptr::addr_of_mut!((*sync_file).cb.node));
     }
     sync_file
@@ -212,9 +209,8 @@ unsafe extern "C" fn wake_pollers_on_signal(_fence: *mut DmaFence, cb: *mut DmaF
     // SAFETY: `cb` points at the `cb` field of a live SyncFile, so stepping
     // back by the field offset yields the owning SyncFile.
     let sync_file = unsafe { cb.cast::<u8>().sub(offset_of!(SyncFile, cb)) }.cast::<SyncFile>();
-    // SAFETY: the SyncFile is live, and its wait queue is only touched here and
-    // in the poll path.
-    unsafe { wake_up_all(core::ptr::addr_of_mut!((*sync_file).wq)) };
+    // SAFETY: The registered callback retains access to the live payload.
+    unsafe { (*sync_file).events.notify(Notification::Signaled) };
 }
 
 /// Create a sync_file that holds a new reference to `fence`. Release it with
@@ -386,6 +382,7 @@ pub unsafe fn sync_file_release(file: *mut File) {
             dma_fence_remove_callback((*sync_file).fence, ptr::addr_of_mut!((*sync_file).cb));
         }
         dma_fence_put((*sync_file).fence);
+        ptr::drop_in_place(sync_file);
         kfree(sync_file);
     }
 }
@@ -425,8 +422,8 @@ unsafe fn sync_file_poll(file: *mut File) -> c_uint {
             };
             // A negative result means the fence already signaled, so wake now.
             if armed < 0 {
-                // SAFETY: the wait queue lives inside the live SyncFile.
-                unsafe { wake_up_all(core::ptr::addr_of_mut!((*sync_file).wq)) };
+                // SAFETY: The file reference retains the event source.
+                unsafe { (*sync_file).events.notify(Notification::Signaled) };
             }
         }
     }

@@ -13,7 +13,7 @@ use core::{
 
 use drm_kapi::{
     completion::Completion,
-    types::{DmaFence, ListHead, Mutex, Spinlock, WaitQueueHead},
+    types::{DmaFence, ListHead, Mutex, Spinlock},
 };
 
 use crate::{
@@ -116,7 +116,7 @@ pub struct DrmFile {
     pub fbs: ListHead,
     pub fbs_lock: Mutex,
     pub(crate) blobs: alloc::vec::Vec<crate::drm_property_upstream::BlobRef>,
-    pub event_wait: WaitQueueHead,
+    pub(crate) events: drm_kapi::events::EventSource,
     pub pending_event_list: ListHead,
     pub event_list: ListHead,
     pub event_space: i32,

@@ -22,6 +22,7 @@ pub mod dma_fence_array;
 pub mod dma_fence_chain;
 pub mod dma_fence_unwrap;
 pub mod dma_resv;
+pub mod events;
 pub mod iopoll;
 pub mod irq_work;
 pub mod kernel_core;

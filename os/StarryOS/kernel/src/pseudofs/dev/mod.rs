@@ -13,6 +13,7 @@ mod ivshmem_session;
 mod dmaheap;
 mod drm;
 mod drm_kapi;
+mod drm_poll;
 pub mod event;
 mod fb;
 #[cfg(feature = "sg2002")]

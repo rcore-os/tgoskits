@@ -19,10 +19,9 @@ pub struct File {
     refs: AtomicUsize,
 }
 
-/// A pollable payload owns one stable queue until its final release.
-/// The host attaches its waiter before publishing the descriptor.
+/// The payload owns the readiness source through the last file reference.
 pub struct PollOps {
-    pub queue: unsafe fn(*mut File) -> *mut crate::types::WaitQueueHead,
+    pub events: unsafe fn(&File) -> &crate::events::EventSource,
     pub readiness: unsafe fn(*mut File) -> u32,
 }
 

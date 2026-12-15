@@ -95,12 +95,9 @@ fn pending_input_fence_is_interrupted_by_a_real_starry_signal() {
     drop(reservation);
 }
 
-unsafe fn drm_queue(file: *mut LinuxKpiFile) -> *mut drm_kapi::types::WaitQueueHead {
+unsafe fn drm_events(file: &LinuxKpiFile) -> &drm_kapi::events::EventSource {
     // SAFETY: The test file owns the session until release_drm.
-    unsafe {
-        let client = (*(*file)._private_data.cast::<OpenFile>()).as_ptr();
-        &raw mut (*client).event_wait
-    }
+    unsafe { (*file._private_data.cast::<OpenFile>()).events() }
 }
 
 unsafe fn poll_drm(file: *mut LinuxKpiFile) -> u32 {
@@ -127,7 +124,7 @@ fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
             // scalar fields. It stays pinned until after device destruction.
             let mut driver = Box::new(unsafe { mem::zeroed::<DrmDriver>() });
             driver.name = c"drm-unplug-test".as_ptr().cast_mut().cast();
-            let fops = FileOperations { poll: Some(drm_kapi::anon_file::PollOps {queue: drm_queue, readiness: poll_drm}), release: Some(release_drm), ..FileOperations::empty() };
+            let fops = FileOperations { poll: Some(drm_kapi::anon_file::PollOps {events: drm_events, readiness: poll_drm}), release: Some(release_drm), ..FileOperations::empty() };
             // SAFETY: The driver and fops remain live through all fd owners.
             unsafe {
                 let dev = drm_dev_alloc(&*driver, ptr::null_mut());

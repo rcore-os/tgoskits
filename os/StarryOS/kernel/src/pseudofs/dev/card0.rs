@@ -6,22 +6,14 @@
 
 use alloc::{borrow::Cow, sync::Arc};
 use core::{
-    cell::UnsafeCell,
-    ffi::{c_int, c_void},
-    mem, ptr,
+    ffi::c_int,
     sync::atomic::{AtomicU32, Ordering},
 };
 
 use ax_fs_ng::vfs::{OpenOptions, OpenResult};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
-use axpoll_set::PollSet;
-use drm_kapi::{
-    config::EFAULT,
-    list::init_list_head,
-    types::{WaitQueueEntry, WaitQueueHead},
-    wait::{add_wait_queue, remove_wait_queue},
-};
+use drm_kapi::config::EFAULT;
 use kdrm_core::{
     drm_file_upstream::{drm_poll, drm_read_kernel_to},
     drm_lease_upstream::PendingLease,
@@ -123,16 +115,14 @@ struct Card0File {
     base: KernelFile,
     device: Arc<drm::DeviceOwner>,
     session: drm::Client,
-    wait: DrmWait,
     open_flags: AtomicU32,
     flags_lock: Mutex<()>,
 }
 
-// SAFETY: The pinned file owns one transferable DRM session. The event
-// waiter is detached before the session can be released.
+// SAFETY: The open description retains its client and device until final drop.
+// The DRM core serializes shared client state and flag updates use flags_lock.
 unsafe impl Send for Card0File {}
-// SAFETY: DRM serializes its client state. The VFS flag mirror is atomic,
-// and the intrusive wait entry is changed only at open and final drop.
+// SAFETY: All descriptor aliases use the same synchronized client and event source.
 unsafe impl Sync for Card0File {}
 
 impl Card0File {
@@ -143,23 +133,14 @@ impl Card0File {
         index: u32,
     ) -> StarryResult<Arc<Self>> {
         let session = drm::Client::open(index).map_err(errno_from_linux)?;
-        let mut opened = Arc::try_new(Self {
+        Arc::try_new(Self {
             base,
             device,
             session,
-            wait: DrmWait::new(),
             open_flags: AtomicU32::new(flags),
             flags_lock: Mutex::new(()),
         })
-        .map_err(|_| StarryError::NoMemory)?;
-        let owner = Arc::get_mut(&mut opened).expect("unpublished DRM file");
-        let client = owner.session.core.as_ptr();
-        // SAFETY: The Arc pins the waiter until detach, and the session
-        // retains the queue throughout the lifetime of the file.
-        unsafe {
-            owner.wait.attach(&raw mut (*client).event_wait);
-        }
-        Ok(opened)
+        .map_err(|_| StarryError::NoMemory)
     }
 
     /// Linux `file_clone_open()` for a lessee: a new open file description of
@@ -224,82 +205,6 @@ impl Card0File {
     }
 }
 
-/// One stable subscription per Starry file description, shared by all dup fds.
-pub(super) struct DrmWait {
-    pub(super) poll: PollSet,
-    entry: UnsafeCell<WaitQueueEntry>,
-    head: *mut WaitQueueHead,
-}
-
-impl DrmWait {
-    pub(super) fn new() -> Self {
-        Self {
-            poll: PollSet::new(),
-            // SAFETY: Zero represents an unlinked entry with no callback.
-            entry: UnsafeCell::new(unsafe { mem::zeroed() }),
-            head: ptr::null_mut(),
-        }
-    }
-
-    /// # Safety
-    /// Attach once before publication. Keep self pinned and the queue alive
-    /// until detach has synchronized with any in-progress wakeup.
-    pub(super) unsafe fn attach(&mut self, head: *mut WaitQueueHead) {
-        assert!(self.head.is_null() && !head.is_null());
-        self.head = head;
-        let entry = self.entry.get();
-        // SAFETY: The entry is exclusive until linked. The owning file
-        // retains both the poll set and the queue until detach.
-        unsafe {
-            (*entry).private = ptr::from_ref(&self.poll).cast_mut().cast();
-            (*entry).func = Some(wake_poll_waiters);
-            init_list_head(ptr::addr_of_mut!((*entry).entry));
-            add_wait_queue(head, entry);
-        }
-    }
-
-    pub(super) fn detach(&mut self) {
-        if !self.head.is_null() {
-            // SAFETY: The attach contract keeps the queue and entry live.
-            unsafe { remove_wait_queue(self.head, self.entry.get()) };
-            self.head = ptr::null_mut();
-        }
-    }
-}
-
-/// # Safety
-/// If non-null, `entry` must point to a valid, live `WaitQueueEntry` whose `private` field points to a live `PollSet`.
-unsafe extern "C" fn wake_poll_waiters(
-    entry: *mut WaitQueueEntry,
-    _mode: u32,
-    _sync: c_int,
-    key: *mut c_void,
-) -> c_int {
-    if entry.is_null() {
-        return 0;
-    }
-    // SAFETY: Each registered entry stores a live `PollSet` pointer in
-    // `private`; the entry is removed from DRM's queue before the PollSet drops.
-    let poll = unsafe { (*entry).private.cast::<PollSet>() };
-    if !poll.is_null() {
-        // the DRM compatibility layer sends RDIF completion and synthetic-vblank notifications
-        // from task/deferred context. A future hardware IRQ path must defer
-        // before entering the common DRM event-send path.
-        // Unkeyed queue notifications are read readiness; keyed wakes also
-        // carry terminal ERR/HUP when the shared device is unplugged.
-        // SAFETY: The embedded PollSet is pinned until this wait entry is
-        // removed, and the DRM compatibility layer invokes DRM event wakeups from task/deferred
-        // context.
-        let events = if key.is_null() {
-            IoEvents::IN | IoEvents::RDNORM
-        } else {
-            linux_poll_events(key as usize as u32)
-        };
-        unsafe { (&*poll).wake_all(events) };
-    }
-    1
-}
-
 pub(super) fn linux_poll_events(mask: u32) -> IoEvents {
     let mut events = IoEvents::empty();
     events.set(IoEvents::IN, mask & DRM_EPOLLIN != 0);
@@ -323,17 +228,9 @@ impl Pollable for Card0File {
         sink: &mut dyn axpoll::SharedRegistrationSink,
         events: IoEvents,
     ) {
-        if events.intersects(
-            IoEvents::IN
-                | IoEvents::RDNORM
-                | IoEvents::OUT
-                | IoEvents::WRNORM
-                | IoEvents::ERR
-                | IoEvents::HUP,
-        ) {
-            // SAFETY: The caller guarantees that 'sink' is valid for registration; '&self.wait.poll' lives as long as 'self'.
-            unsafe { sink.register_shared(&self.wait.poll, events) };
-        }
+        let source = self.session.core.events();
+        // SAFETY: Registration runs in task context and the file retains the source.
+        unsafe { sink.register_shared(super::drm_poll::subscribe(source), events) };
     }
 
     /// # Safety
@@ -343,17 +240,9 @@ impl Pollable for Card0File {
         sink: &mut dyn axpoll::ExclusiveRegistrationSink,
         events: IoEvents,
     ) {
-        if events.intersects(
-            IoEvents::IN
-                | IoEvents::RDNORM
-                | IoEvents::OUT
-                | IoEvents::WRNORM
-                | IoEvents::ERR
-                | IoEvents::HUP,
-        ) {
-            // SAFETY: The caller guarantees that 'sink' is valid for registration; '&self.wait.poll' lives as long as 'self'.
-            unsafe { sink.register_exclusive(&self.wait.poll, events) };
-        }
+        let source = self.session.core.events();
+        // SAFETY: Registration runs in task context and the file retains the source.
+        unsafe { sink.register_exclusive(super::drm_poll::subscribe(source), events) };
     }
 }
 
@@ -444,12 +333,6 @@ impl FileLike for Card0File {
         };
         self.open_flags.store(flags, Ordering::Release);
         Ok(())
-    }
-}
-
-impl Drop for Card0File {
-    fn drop(&mut self) {
-        self.wait.detach();
     }
 }
 

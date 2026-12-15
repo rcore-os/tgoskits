@@ -13,12 +13,12 @@ use core::{
 
 use drm_kapi::{
     config::{EAGAIN, EFAULT, EINVAL, ENODEV, ENOMEM},
+    events::{EventSource, Notification},
     list::{init_list_head, list_add, list_add_tail, list_del, list_del_init, list_empty},
     locks::{spin_lock_init, spin_lock_irqsave_raw, spin_unlock_irqrestore_raw},
     memory::kfree,
     mutex::{mutex_init, mutex_lock, mutex_lock_interruptible, mutex_unlock},
     types::Mutex,
-    wait::{init_waitqueue_head, wake_up, wake_up_interruptible_poll},
 };
 
 use crate::{
@@ -83,7 +83,6 @@ pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
 
         init_list_head(core::ptr::addr_of_mut!((*file_priv).fbs));
         mutex_init(core::ptr::addr_of_mut!((*file_priv).fbs_lock));
-        init_waitqueue_head(&mut (*file_priv).event_wait);
         init_list_head(core::ptr::addr_of_mut!((*file_priv).pending_event_list));
         init_list_head(core::ptr::addr_of_mut!((*file_priv).event_list));
         (*file_priv).event_space = 4096;
@@ -233,6 +232,12 @@ impl OpenFile {
         unsafe { crate::drm_mode_object_upstream::device_features((*(*self.as_ptr()).minor).dev) }
     }
 
+    /// Registration follows the lifetime of the open description, including dup.
+    pub fn events(&self) -> &EventSource {
+        // SAFETY: The client stays allocated and the source is never replaced.
+        unsafe { &(*self.as_ptr()).events }
+    }
+
     /// Borrow the client for a synchronous DRM operation.
     pub fn as_ptr(&self) -> *mut DrmFile {
         self.0.as_ptr()
@@ -289,9 +294,6 @@ pub unsafe fn drm_read_kernel_to(
     count: usize,
     mut writer: impl FnMut(&[u8]) -> isize,
 ) -> isize {
-    const EPOLLIN: u32 = 0x0001;
-    const EPOLLRDNORM: u32 = 0x0040;
-
     // SAFETY: The caller holds the file. event_read_lock serializes readers
     // and event_lock protects list membership and space accounting.
     unsafe {
@@ -351,10 +353,7 @@ pub unsafe fn drm_read_kernel_to(
                         core::ptr::addr_of_mut!((*file_priv).event_list),
                     );
                     spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), flags);
-                    wake_up_interruptible_poll(
-                        core::ptr::addr_of_mut!((*file_priv).event_wait),
-                        EPOLLIN | EPOLLRDNORM,
-                    );
+                    (*file_priv).events.notify(Notification::Readable);
                     break;
                 }
 
@@ -368,7 +367,7 @@ pub unsafe fn drm_read_kernel_to(
     }
 }
 
-/// Read current readiness. The host subscribes to event_wait at open.
+/// Read current readiness, including a terminal device transition.
 ///
 /// # Safety
 /// `file_priv` must be a live DRM file for the duration of this call.
@@ -482,7 +481,7 @@ unsafe fn drm_send_event_helper(_dev: *mut DrmDevice, e: *mut DrmPendingEvent, t
     if e.is_null() {
         return;
     }
-    // SAFETY: e is non-null and valid; signals fence/completion, moves e to event_list, and wakes event_wait.
+    // SAFETY: e is non-null and valid; signals fence/completion, moves e to event_list, and notifies readers.
     unsafe {
         if !(*e).completion.is_null() {
             if let Some(completion) = (*e).completion.as_ref() {
@@ -519,7 +518,7 @@ unsafe fn drm_send_event_helper(_dev: *mut DrmDevice, e: *mut DrmPendingEvent, t
             core::ptr::addr_of_mut!((*e).link),
             core::ptr::addr_of_mut!((*(*e).file_priv).event_list),
         );
-        wake_up(core::ptr::addr_of_mut!((*(*e).file_priv).event_wait));
+        (*(*e).file_priv).events.notify(Notification::Readable);
     }
 }
 

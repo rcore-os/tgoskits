@@ -13,12 +13,12 @@ use core::{
 pub use drm_kapi::config::ENODEV;
 use drm_kapi::{
     config::{EBUSY, EINVAL, ENOMEM, GFP_KERNEL},
+    events::Notification,
     list::init_list_head,
     locks::spin_lock_init,
     memory::{kfree, kmalloc, kref_init, kref_put},
     mutex::{mutex_init, mutex_lock, mutex_unlock},
     types::Kref,
-    wait::wake_up_interruptible_poll,
 };
 
 use crate::{
@@ -190,8 +190,6 @@ pub unsafe extern "C" fn drm_dev_unplug(dev: *mut DrmDevice) {
     // SAFETY: `dev` was checked non-null; `filelist_mutex` serializes filelist traversal and event wakeup.
     unsafe {
         (*dev).unplugged.store(true, Ordering::Release);
-        const EPOLLERR: u32 = 0x0008;
-        const EPOLLHUP: u32 = 0x0010;
         mutex_lock(core::ptr::addr_of_mut!((*dev).filelist_mutex));
         let head = core::ptr::addr_of_mut!((*dev).filelist);
         let mut cur = (*head).next;
@@ -200,10 +198,7 @@ pub unsafe extern "C" fn drm_dev_unplug(dev: *mut DrmDevice) {
                 .cast::<u8>()
                 .sub(core::mem::offset_of!(DrmFile, lhead))
                 .cast::<DrmFile>();
-            wake_up_interruptible_poll(
-                core::ptr::addr_of_mut!((*file).event_wait),
-                EPOLLERR | EPOLLHUP,
-            );
+            (*file).events.notify(Notification::Unplugged);
             cur = (*cur).next;
         }
         mutex_unlock(core::ptr::addr_of_mut!((*dev).filelist_mutex));

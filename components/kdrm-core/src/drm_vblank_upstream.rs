@@ -2930,7 +2930,6 @@ mod tests {
             file.event_space = 4096;
             init_list_head(core::ptr::addr_of_mut!(file.event_list));
             init_list_head(core::ptr::addr_of_mut!(file.pending_event_list));
-            drm_kapi::wait::init_waitqueue_head(&mut file.event_wait);
             let file_priv = &mut file as *mut DrmFile;
 
             let mk = |seq: u64| -> *mut DrmPendingVblankEvent {

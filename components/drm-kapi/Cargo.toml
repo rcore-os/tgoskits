@@ -18,5 +18,6 @@ targets = [
 default = []
 
 [dependencies]
+axpoll.workspace = true
 log.workspace = true
 spin.workspace = true

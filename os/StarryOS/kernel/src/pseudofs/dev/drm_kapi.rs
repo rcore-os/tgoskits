@@ -26,7 +26,7 @@ use linux_raw_sys::general::{
     ANON_INODE_FS_MAGIC, CAP_PERFMON, CAP_SYS_ADMIN, DMA_BUF_MAGIC, O_CLOEXEC, O_NONBLOCK,
 };
 
-use super::card0::{DrmWait, linux_poll_events};
+use super::card0::linux_poll_events;
 use crate::{
     StarryError, StarryResult,
     compat::drm::user_memory,
@@ -178,7 +178,7 @@ impl ReservedFd for PendingFd {
             cloexec,
         } = *self;
         // SAFETY: The reservation exclusively owns the pinned wrapper.
-        // The transferred file reference retains its wait queue.
+        // The transferred file reference retains the payload.
         unsafe {
             Arc::get_mut(&mut file)
                 .expect("unpublished DRM file")
@@ -227,14 +227,12 @@ unsafe extern "C" fn fget(fd: c_int) -> *mut LinuxKpiFile {
 struct KapiFile {
     raw: *mut LinuxKpiFile,
     flags: AtomicU32,
-    wait: DrmWait,
 }
 
 // SAFETY: The file reference is transferable and released exactly once.
-// Its wait entry is pinned in the Arc and detached before final release.
 unsafe impl Send for KapiFile {}
 // SAFETY: The pointer is immutable after publication. File callbacks and
-// the wait queue synchronize their state, and flags are atomic.
+// the payload synchronize their state, and flags are atomic.
 unsafe impl Sync for KapiFile {}
 
 impl KapiFile {
@@ -242,7 +240,6 @@ impl KapiFile {
         Self {
             raw: ptr::null_mut(),
             flags: AtomicU32::new(0),
-            wait: DrmWait::new(),
         }
     }
 
@@ -250,13 +247,16 @@ impl KapiFile {
     /// Transfer one live file reference into this unpublished, pinned wrapper.
     unsafe fn install(&mut self, raw: *mut LinuxKpiFile) {
         self.raw = raw;
-        // SAFETY: The file owns a stable operations table and any poll
-        // queue it exposes until fput_file, which runs after detach.
+        // SAFETY: The caller transferred one live reference.
+        *self.flags.get_mut() = unsafe { (*raw).f_flags };
+    }
+
+    fn events(&self) -> Option<&drm_kapi::events::EventSource> {
+        // SAFETY: The wrapper retains the file, its operations and its payload.
         unsafe {
-            *self.flags.get_mut() = (*raw).f_flags;
-            if let Some(ops) = (*raw).f_op.as_ref().and_then(|ops| ops.poll.as_ref()) {
-                self.wait.attach((ops.queue)(raw));
-            }
+            let file = self.raw.as_ref()?;
+            let poll = file.f_op.as_ref()?.poll.as_ref()?;
+            Some((poll.events)(file))
         }
     }
 }
@@ -264,7 +264,6 @@ impl KapiFile {
 impl Drop for KapiFile {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            self.wait.detach();
             // SAFETY: Only the final wrapper owner releases this reference.
             unsafe { anon_file::fput_file(self.raw) };
         }
@@ -462,7 +461,7 @@ impl Pollable for KapiFile {
         let Some(poll) = (unsafe { &(*fops).poll }) else {
             return IoEvents::IN | IoEvents::OUT;
         };
-        // SAFETY: The queue was attached before descriptor publication.
+        // SAFETY: The wrapper retains the payload until the final release.
         linux_poll_events(unsafe { (poll.readiness)(raw) })
     }
 
@@ -474,18 +473,9 @@ impl Pollable for KapiFile {
         sink: &mut dyn axpoll::SharedRegistrationSink,
         events: IoEvents,
     ) {
-        if events.intersects(
-            IoEvents::IN
-                | IoEvents::RDNORM
-                | IoEvents::OUT
-                | IoEvents::WRNORM
-                | IoEvents::ERR
-                | IoEvents::HUP,
-        ) {
-            // SAFETY: `&self.wait.poll` is pinned by `self` and implements `PollSource`. Registration
-            // is performed in task/deferred context as required by caller contract.
-            unsafe { sink.register_shared(&self.wait.poll, events) };
-        }
+        let Some(source) = self.events() else { return };
+        // SAFETY: Registration runs in task context and the file retains the source.
+        unsafe { sink.register_shared(super::drm_poll::subscribe(source), events) };
     }
 
     /// # Safety
@@ -496,18 +486,9 @@ impl Pollable for KapiFile {
         sink: &mut dyn axpoll::ExclusiveRegistrationSink,
         events: IoEvents,
     ) {
-        if events.intersects(
-            IoEvents::IN
-                | IoEvents::RDNORM
-                | IoEvents::OUT
-                | IoEvents::WRNORM
-                | IoEvents::ERR
-                | IoEvents::HUP,
-        ) {
-            // SAFETY: `&self.wait.poll` is pinned by `self` and implements `PollSource`. Registration
-            // is performed in task/deferred context as required by caller contract.
-            unsafe { sink.register_exclusive(&self.wait.poll, events) };
-        }
+        let Some(source) = self.events() else { return };
+        // SAFETY: Registration runs in task context and the file retains the source.
+        unsafe { sink.register_exclusive(super::drm_poll::subscribe(source), events) };
     }
 }
 
