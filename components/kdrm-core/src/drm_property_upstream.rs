@@ -23,8 +23,8 @@ use crate::{
     drm_mode_object_types::DrmModeObject,
     drm_mode_object_upstream::{
         __drm_mode_object_add, __drm_mode_object_find, drm_mode_object_add, drm_mode_object_find,
-        drm_mode_object_get, drm_mode_object_put, drm_mode_object_unregister,
-        drm_object_property_set_value, mutex_lock, mutex_unlock,
+        drm_mode_object_get, drm_mode_object_put, drm_mode_object_unregister, mutex_lock,
+        mutex_unlock,
     },
     drm_property_types::{DrmPropEnumList, DrmProperty, DrmPropertyBlob},
     uapi_drm_consts::{
@@ -570,7 +570,7 @@ pub unsafe extern "C" fn drm_property_create_blob(
             }
             Ok(())
         })
-        .unwrap_or_else(err_ptr_c)
+        .unwrap_or_else(drm_kapi::config::err_ptr)
     }
 }
 
@@ -632,20 +632,6 @@ pub(crate) unsafe fn build_blob(
     }
 }
 
-/// `err_ptr()` in pointer form, as used by the blob constructors.
-fn err_ptr_c<T>(error: i32) -> *mut T {
-    drm_kapi::config::err_ptr::<T>(error)
-}
-
-/// `ptr_err()`/`is_err()` in pointer form.
-fn is_err_c<T>(ptr: *mut T) -> bool {
-    drm_kapi::config::is_err(ptr)
-}
-
-fn ptr_err_c<T>(ptr: *mut T) -> i32 {
-    drm_kapi::config::ptr_err(ptr)
-}
-
 // upstream: drm_property.c drm_property_blob_put()
 #[unsafe(no_mangle)]
 /// # Safety
@@ -695,60 +681,6 @@ pub unsafe extern "C" fn drm_property_lookup_blob(
             blob = obj_to_blob(obj);
         }
         blob
-    }
-}
-
-// upstream: drm_property.c drm_property_replace_global_blob()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `dev` must point to an initialized, live `DrmDevice`.
-/// - `replace` must be non-null, properly aligned, and point to a pointer slot holding either null or a live `DrmPropertyBlob` reference. Caller must ensure exclusive access to `*replace`.
-/// - If `length != 0` and `data` is non-null, `data` must point to at least `length` readable bytes that remain valid and unmodified during the call.
-/// - If `obj_holds_id` is non-null, it must point to a live `DrmModeObject`, and `prop_holds_id` must point to a live `DrmProperty`.
-pub unsafe extern "C" fn drm_property_replace_global_blob(
-    dev: *mut DrmDevice,
-    replace: *mut *mut DrmPropertyBlob,
-    length: usize,
-    data: *const c_void,
-    obj_holds_id: *mut DrmModeObject,
-    prop_holds_id: *mut DrmProperty,
-) -> i32 {
-    // SAFETY: `replace` is verified non-null; `*replace` (old blob) is read under caller exclusivity; newly created blob (if requested) is registered and its ID stored via `drm_object_property_set_value`; on success `old_blob` reference is dropped and `*replace` updated to `new_blob`.
-    unsafe {
-        let mut new_blob: *mut DrmPropertyBlob = core::ptr::null_mut();
-
-        warn_on(replace.is_null());
-
-        let old_blob = *replace;
-
-        if length != 0 && !data.is_null() {
-            new_blob = drm_property_create_blob(dev, length, data);
-            if is_err_c(new_blob) {
-                return ptr_err_c(new_blob);
-            }
-        }
-
-        if !obj_holds_id.is_null() {
-            let ret = drm_object_property_set_value(
-                obj_holds_id,
-                prop_holds_id,
-                if new_blob.is_null() {
-                    0
-                } else {
-                    (*new_blob).base.id as u64
-                },
-            );
-            if ret != 0 {
-                drm_property_blob_put(new_blob);
-                return ret;
-            }
-        }
-
-        drm_property_blob_put(old_blob);
-        *replace = new_blob;
-
-        0
     }
 }
 
@@ -1162,8 +1094,8 @@ mod tests {
         // SAFETY: `t` provides a valid stack-allocated `TestDrm` fixture; tests rejection and error code on a 0-length payload with null data pointer.
         unsafe {
             let blob = drm_property_create_blob(dev, 0, core::ptr::null());
-            assert!(is_err_c(blob));
-            assert_eq!(ptr_err_c(blob), -EINVAL);
+            assert!(drm_kapi::config::is_err(blob));
+            assert_eq!(drm_kapi::config::ptr_err(blob), -EINVAL);
         }
     }
 }

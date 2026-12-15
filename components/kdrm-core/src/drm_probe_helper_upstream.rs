@@ -24,7 +24,7 @@ use crate::{
     uapi_drm_consts::{
         DRM_MODE_CONNECTOR_DISPLAYPORT, DRM_MODE_FLAG_3D_MASK, DRM_MODE_FLAG_DBLSCAN,
         DRM_MODE_FLAG_INTERLACE, DRM_MODE_FLAG_NHSYNC, DRM_MODE_FLAG_NVSYNC, DRM_MODE_FLAG_PHSYNC,
-        DRM_MODE_FLAG_PVSYNC, DRM_MODE_TYPE_DRIVER, DRM_MODE_TYPE_USERDEF,
+        DRM_MODE_FLAG_PVSYNC, DRM_MODE_TYPE_DRIVER,
     },
 };
 
@@ -384,48 +384,6 @@ pub unsafe extern "C" fn drm_helper_probe_detect(
 
 /// # Safety
 ///
-/// `connector` must point to a valid, live `DrmConnector` with initialized
-/// `cmdline_mode`, `probed_modes` list, and valid `dev` pointer.
-unsafe fn drm_helper_probe_add_cmdline_mode(connector: *mut DrmConnector) -> i32 {
-    // SAFETY: `connector` and `(*connector).dev` are valid per caller preconditions.
-    // `probed_modes` is an intrusive list of `DrmDisplayMode` nodes; `mode_at` safely recovers
-    // enclosing structs. `drm_mode_create_from_cmdline_mode` and `drm_mode_probed_add` operate
-    // on valid device, mode, and connector pointers.
-    unsafe {
-        let cmdline = core::ptr::addr_of_mut!((*connector).cmdline_mode);
-        if !(*cmdline).specified {
-            return 0;
-        }
-        let head = core::ptr::addr_of_mut!((*connector).probed_modes);
-        let mut node = (*head).next;
-        while !core::ptr::eq(node, head) {
-            let mode = mode_at(node);
-            node = (*node).next;
-            if (*mode).hdisplay as i32 != (*cmdline).xres
-                || (*mode).vdisplay as i32 != (*cmdline).yres
-            {
-                continue;
-            }
-            if (*cmdline).refresh_specified
-                && crate::drm_modes_upstream::drm_mode_vrefresh(mode) != (*cmdline).refresh
-            {
-                continue;
-            }
-            (*mode).r#type |= DRM_MODE_TYPE_USERDEF as u8;
-            return 0;
-        }
-        let mode =
-            crate::drm_modes_upstream::drm_mode_create_from_cmdline_mode((*connector).dev, cmdline);
-        if mode.is_null() {
-            return 0;
-        }
-        crate::drm_modes_upstream::drm_mode_probed_add(connector, mode);
-        1
-    }
-}
-
-/// # Safety
-///
 /// `connector` must be a valid, live pointer to `DrmConnector`.
 unsafe fn drm_helper_probe_get_modes(connector: *mut DrmConnector) -> i32 {
     // SAFETY: `connector` is valid per caller preconditions. If `helper_private` is non-null,
@@ -660,8 +618,6 @@ pub unsafe extern "C" fn drm_helper_probe_single_connector_modes(
                 unsafe { crate::drm_modes_upstream::drm_set_preferred_mode(connector, 640, 480) };
             }
         }
-        // SAFETY: `connector` is valid and live.
-        count += unsafe { drm_helper_probe_add_cmdline_mode(connector) };
         if count != 0 {
             // SAFETY: `connector` is valid and live; `ctx` is our active modeset acquire context.
             let ret =

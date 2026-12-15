@@ -5,7 +5,7 @@
 
 use core::ffi::{c_char, c_void};
 
-use drm_kapi::types::{Kref, ListHead, LlistNode, Mutex};
+use drm_kapi::types::{ListHead, LlistNode, Mutex};
 
 use crate::{
     drm_atomic_types::{DrmAtomicCommit, DrmCrtcCommit},
@@ -17,7 +17,6 @@ use crate::{
     drm_modeset_helper_vtables_types::DrmConnectorHelperFuncs,
     drm_print_types::DrmPrinter,
     drm_property_types::{DrmProperty, DrmPropertyBlob},
-    uapi_drm_mode_types::DrmModeSubconnector,
 };
 
 #[repr(C)]
@@ -30,29 +29,6 @@ pub struct DrmDisplayInfo {
 }
 
 #[repr(C)]
-pub struct DrmConnectorTvMargins {
-    pub bottom: u32,
-    pub left: u32,
-    pub right: u32,
-    pub top: u32,
-}
-
-#[repr(C)]
-pub struct DrmTvConnectorState {
-    pub select_subconnector: DrmModeSubconnector,
-    pub subconnector: DrmModeSubconnector,
-    pub margins: DrmConnectorTvMargins,
-    pub legacy_mode: u32,
-    pub mode: u32,
-    pub brightness: u32,
-    pub contrast: u32,
-    pub flicker_reduction: u32,
-    pub overscan: u32,
-    pub saturation: u32,
-    pub hue: u32,
-}
-
-#[repr(C)]
 pub struct DrmConnectorState {
     pub connector: *mut DrmConnector,
     pub crtc: *mut DrmCrtc,
@@ -60,7 +36,6 @@ pub struct DrmConnectorState {
     pub link_status: DrmLinkStatus,
     pub state: *mut DrmAtomicCommit,
     pub commit: *mut DrmCrtcCommit,
-    pub tv: DrmTvConnectorState,
     pub self_refresh_aware: bool,
     pub picture_aspect_ratio: HdmiPictureAspect,
     pub content_type: u32,
@@ -111,29 +86,6 @@ pub struct DrmConnectorFuncs {
     pub debugfs_init: Option<unsafe extern "C" fn(*mut DrmConnector, *mut c_void)>,
 }
 
-#[repr(C)]
-pub struct DrmCmdlineMode {
-    pub name: [c_char; 32],
-    pub specified: bool,
-    pub refresh_specified: bool,
-    pub bpp_specified: bool,
-    pub pixel_clock: u32,
-    pub xres: i32,
-    pub yres: i32,
-    pub bpp: i32,
-    pub refresh: i32,
-    pub rb: bool,
-    pub interlace: bool,
-    pub cvt: bool,
-    pub margins: bool,
-    pub force: DrmConnectorForce,
-    pub rotation_reflection: u32,
-    pub panel_orientation: DrmPanelOrientation,
-    pub tv_margins: DrmConnectorTvMargins,
-    pub tv_mode: DrmConnectorTvMode,
-    pub tv_mode_specified: bool,
-}
-
 #[repr(C, align(8))]
 pub struct DrmConnector {
     pub dev: *mut DrmDevice,
@@ -159,7 +111,6 @@ pub struct DrmConnector {
     pub scaling_mode_property: *mut DrmProperty,
     pub vrr_capable_property: *mut DrmProperty,
     pub colorspace_property: *mut DrmProperty,
-    pub path_blob_ptr: *mut DrmPropertyBlob,
     pub max_bpc_property: *mut DrmProperty,
     pub privacy_screen: *mut c_void,
     pub privacy_screen_sw_state_property: *mut DrmProperty,
@@ -168,31 +119,12 @@ pub struct DrmConnector {
     pub polled: u8,
     pub dpms: i32,
     pub helper_private: *mut DrmConnectorHelperFuncs,
-    pub cmdline_mode: DrmCmdlineMode,
     pub force: DrmConnectorForce,
     pub epoch_counter: u64,
     pub possible_encoders: u32,
     pub encoder: *mut DrmEncoder,
     pub state: *mut DrmConnectorState,
-    pub tile_blob_ptr: *mut DrmPropertyBlob,
-    pub has_tile: bool,
-    pub tile_group: *mut DrmTileGroup,
-    pub tile_is_single_monitor: bool,
-    pub num_h_tile: u8,
-    pub num_v_tile: u8,
-    pub tile_h_loc: u8,
-    pub tile_v_loc: u8,
-    pub tile_h_size: u16,
-    pub tile_v_size: u16,
     pub free_node: LlistNode,
-}
-
-#[repr(C, align(8))]
-pub struct DrmTileGroup {
-    pub refcount: Kref,
-    pub dev: *mut DrmDevice,
-    pub id: i32,
-    pub group_data: [u8; 9],
 }
 
 #[repr(C)]
@@ -267,17 +199,6 @@ pub const DRM_MODE_PANEL_ORIENTATION_NORMAL: DrmPanelOrientation = 0;
 pub const DRM_MODE_PANEL_ORIENTATION_BOTTOM_UP: DrmPanelOrientation = 1;
 pub const DRM_MODE_PANEL_ORIENTATION_LEFT_UP: DrmPanelOrientation = 2;
 pub const DRM_MODE_PANEL_ORIENTATION_RIGHT_UP: DrmPanelOrientation = 3;
-
-pub type DrmConnectorTvMode = u32;
-pub const DRM_MODE_TV_MODE_NTSC: DrmConnectorTvMode = 0;
-pub const DRM_MODE_TV_MODE_NTSC_443: DrmConnectorTvMode = 1;
-pub const DRM_MODE_TV_MODE_NTSC_J: DrmConnectorTvMode = 2;
-pub const DRM_MODE_TV_MODE_PAL: DrmConnectorTvMode = 3;
-pub const DRM_MODE_TV_MODE_PAL_M: DrmConnectorTvMode = 4;
-pub const DRM_MODE_TV_MODE_PAL_N: DrmConnectorTvMode = 5;
-pub const DRM_MODE_TV_MODE_SECAM: DrmConnectorTvMode = 6;
-pub const DRM_MODE_TV_MODE_MONOCHROME: DrmConnectorTvMode = 7;
-pub const DRM_MODE_TV_MODE_MAX: DrmConnectorTvMode = 8;
 
 pub type DrmConnectorRegistrationState = u32;
 pub const DRM_CONNECTOR_INITIALIZING: DrmConnectorRegistrationState = 0;

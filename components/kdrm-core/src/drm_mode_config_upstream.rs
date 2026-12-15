@@ -835,7 +835,6 @@ pub unsafe extern "C" fn drm_mode_config_cleanup(dev: *mut DrmDevice) {
             cur = next;
         }
 
-        (*mc).tile_groups.clear();
         (*mc).objects.clear();
 
         // drm_modeset_lock_fini(): WARN_ON(!list_empty(&lock->head)).
