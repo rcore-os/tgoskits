@@ -8,7 +8,10 @@ use crate::{
     },
     thread::{
         TaskError, ThreadWakeHandle,
-        current::park::{CurrentParkStart, begin_current_park},
+        current::{
+            acquire_worker_park_permit,
+            park::{CurrentParkStart, begin_current_park_with_permit},
+        },
     },
 };
 
@@ -38,6 +41,7 @@ impl IrqWorkerWaiter {
     /// completion workers: the producer wakes the scheduler task directly and
     /// the scheduler remains the sole owner of its blocked/runnable state.
     pub fn wait(&self, event: &IrqWaitCell) -> Result<(), TaskError> {
+        let (permit, _current) = acquire_worker_park_permit()?;
         match event.register(&self.registration) {
             IrqRegisterResult::Occupied => Err(TaskError::InvalidConfiguration),
             IrqRegisterResult::ConsumedPending => Ok(()),
@@ -46,7 +50,7 @@ impl IrqWorkerWaiter {
                 if !token.is_attached() {
                     return quiesce_irq_wait(token);
                 }
-                match begin_current_park()? {
+                match begin_current_park_with_permit(&permit)? {
                     CurrentParkStart::Notified => {}
                     CurrentParkStart::Prepared(park) => {
                         let _resume = park.commit()?;

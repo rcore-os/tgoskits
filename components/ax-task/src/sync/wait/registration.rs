@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::{
     fmt,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
@@ -21,9 +21,10 @@ use crate::{
 type Owner = Arc<RawTicketLock<Index>>;
 
 /// Only Priority registrations participate in scheduler publication. The
-/// task and this binding both own the node until task-side cleanup.
+/// task holds the strong reference through unbind. A scheduler back edge
+/// must not keep a wake capability (and its own ThreadCore) alive.
 #[derive(Default)]
-pub(crate) struct WaitBinding(Option<Arc<WaitRegistration>>);
+pub(crate) struct WaitBinding(Option<Weak<WaitRegistration>>);
 impl fmt::Debug for WaitBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WaitBinding")
@@ -32,12 +33,8 @@ impl fmt::Debug for WaitBinding {
     }
 }
 impl WaitBinding {
-    /// Keep selection excluded until the scheduler commits the even sequence.
-    pub(crate) fn rekey(&self, urgency: SchedulingUrgency) -> Option<impl Drop + '_> {
-        let node = self.0.as_ref()?;
-        let mut index = node.owner.lock();
-        index.rekey(node, urgency);
-        Some(index)
+    pub(crate) fn registration(&self) -> Option<Arc<WaitRegistration>> {
+        self.0.as_ref()?.upgrade()
     }
 }
 
@@ -97,7 +94,7 @@ impl WaitSet {
     }
 }
 
-pub(in crate::sync) struct WaitRegistration {
+pub(crate) struct WaitRegistration {
     owner: Owner,
     order: WaitOrder,
     pub(super) arrival: LinkedListAtomicLink,
@@ -110,6 +107,13 @@ pub(in crate::sync) struct WaitRegistration {
 }
 
 impl WaitRegistration {
+    /// Keep selection excluded until the scheduler commits the even sequence.
+    pub(crate) fn rekey(self: &Arc<Self>, urgency: SchedulingUrgency) -> impl Drop + '_ {
+        let mut index = self.owner.lock();
+        index.rekey(self, urgency);
+        index
+    }
+
     pub(in crate::sync) fn start(self: &mut Arc<Self>, park: &PreparedCurrentPark) {
         let node = Arc::get_mut(self).expect("unpublished wait registration");
         node.claim = WaitWakeClaim::new(park.thread_id(), park.generation());
@@ -142,8 +146,13 @@ impl WaitRegistration {
             return false;
         }
         if let Some(binding) = binding.as_mut() {
-            assert!(binding.0.as_ref().is_none_or(|n| Arc::ptr_eq(n, self)));
-            binding.0 = Some(self.clone());
+            assert!(
+                binding
+                    .0
+                    .as_ref()
+                    .is_none_or(|n| n.as_ptr() == Arc::as_ptr(self))
+            );
+            binding.0 = Some(Arc::downgrade(self));
         }
         self.owner.lock().insert(self, urgency);
         true
@@ -162,7 +171,7 @@ impl WaitRegistration {
             if binding
                 .0
                 .as_ref()
-                .is_some_and(|node| Arc::ptr_eq(node, self))
+                .is_some_and(|node| node.as_ptr() == Arc::as_ptr(self))
             {
                 binding.0 = None;
             }

@@ -31,9 +31,11 @@ impl ThreadCore {
         let binding = self
             .wait_binding
             .lock(crate::runtime::IrqGuardSource::ExplicitScope);
+        let registration = binding.registration();
         let _selection = policy
             .wait_urgency(absolute_deadline_ns)
-            .and_then(|key| binding.rekey(key));
+            .zip(registration.as_ref())
+            .map(|(key, node)| node.rekey(key));
 
         // Task/rq ownership serializes writers, including rq-only schedule-out.
         // The sequence publishes a coherent snapshot to lock-free readers;
