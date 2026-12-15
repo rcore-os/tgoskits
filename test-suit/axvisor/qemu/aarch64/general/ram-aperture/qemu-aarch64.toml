@@ -114,6 +114,11 @@ success_regex = ['(?m)^✓ VM\[7\] deleted completely\s*$']
 timeout = 120
 
 [[shell_check_steps]]
+# Deleting a VM does not remove its pool entry. Leave the shared boot
+# without either of this case's fixtures before the HTTP pool check.
+shell_cmd = "rm -f /pool/exclusive-guest.toml /pool/pool-guest.toml"
+
+[[shell_check_steps]]
 shell_cmd = "echo AXVISOR_RAM_APERTURE_PASSED"
 success_regex = ["(?m)^AXVISOR_RAM_APERTURE_PASSED\\s*$"]
 
