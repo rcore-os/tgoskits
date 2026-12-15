@@ -17,8 +17,9 @@ use drm_kapi::{
     locks::{spin_lock_irq, spin_lock_irqsave, spin_unlock_irq, spin_unlock_irqrestore},
     memory::kfree,
     mutex::mutex_init,
-    types::{ListHead, LlistNode, Mutex, WorkStruct},
+    types::{ListHead, LlistNode, Mutex},
     usercopy::copy_to_user,
+    workqueue::WorkItem,
 };
 
 use crate::{
@@ -174,7 +175,7 @@ unsafe extern "C" fn drm_connector_free(kref: *mut drm_kapi::types::Kref) {
 /// `work` must be the `connector_free_work` member of a live `DrmModeConfig` embedded in
 /// a `DrmDevice`, as queued by the connector free path. The caller hands ownership of that
 /// work item to this function; it takes `connector_list_lock` before draining the free list.
-pub unsafe extern "C" fn drm_connector_free_work_fn(work: *mut WorkStruct) {
+pub(crate) unsafe fn drm_connector_free_work_fn(work: *mut WorkItem) {
     // SAFETY: `work` is the `connector_free_work` field of a live DrmModeConfig inside the DrmDevice that scheduled it, so the offset_of subtraction stays inside that allocation.
     unsafe {
         // container_of(work, struct drm_device, mode_config.connector_free_work)
@@ -696,10 +697,7 @@ unsafe fn __drm_connector_put_safe(conn: *mut DrmConnector) {
             core::ptr::addr_of_mut!((*conn).free_node),
             core::ptr::addr_of_mut!((*config).connector_free_list),
         );
-        drm_kapi::workqueue::queue_work(
-            drm_kapi::workqueue::SYSTEM_DFL_WQ,
-            core::ptr::addr_of_mut!((*config).connector_free_work),
-        );
+        drm_kapi::workqueue::queue_work(core::ptr::addr_of_mut!((*config).connector_free_work));
     }
 }
 

@@ -9,7 +9,8 @@ use core::{
 
 use drm_kapi::{
     completion::Completion,
-    types::{Kref, ListHead, WorkStruct},
+    types::{Kref, ListHead},
+    workqueue::WorkItem,
 };
 
 use crate::{
@@ -117,7 +118,7 @@ pub struct DrmAtomicCommit {
     pub private_objs: *mut DrmPrivateObjsState,
     pub acquire_ctx: *mut DrmModesetAcquireCtx,
     pub fake_commit: *mut DrmCrtcCommit,
-    pub commit_work: WorkStruct,
+    pub commit_work: WorkItem,
 }
 
 impl DrmAtomicCommit {
@@ -276,7 +277,6 @@ const _: () = assert!(core::mem::offset_of!(DrmPrivateObjsState, ptr) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObjsState, state_to_destroy) == 8);
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObjsState, old_state) == 16);
 const _: () = assert!(core::mem::offset_of!(DrmPrivateObjsState, new_state) == 24);
-const _: () = assert!(size_of::<DrmAtomicCommit>() == 128);
 const _: () = assert!(align_of::<DrmAtomicCommit>() == 8);
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, r#ref) == 0);
 const _: () = assert!(size_of::<Kref>() == 4);
@@ -292,7 +292,6 @@ const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, private_objs) == 72
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, acquire_ctx) == 80);
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, fake_commit) == 88);
 const _: () = assert!(core::mem::offset_of!(DrmAtomicCommit, commit_work) == 96);
-const _: () = assert!(size_of::<WorkStruct>() == 32);
 const _: () = assert!(size_of::<DrmBusCfg>() == 8);
 const _: () = assert!(core::mem::offset_of!(DrmBusCfg, format) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmBusCfg, flags) == 4);

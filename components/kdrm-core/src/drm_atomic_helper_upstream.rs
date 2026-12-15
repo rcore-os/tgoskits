@@ -14,7 +14,8 @@ use drm_kapi::{
     dma_fence::{dma_fence_put, dma_fence_set_deadline, dma_fence_wait},
     locks::{spin_lock_irqsave_raw, spin_lock_raw, spin_unlock_irqrestore_raw, spin_unlock_raw},
     memory::{kref_get, kref_init, kref_put},
-    types::{ListHead, WorkStruct},
+    types::ListHead,
+    workqueue::WorkItem,
 };
 
 use crate::{
@@ -210,19 +211,6 @@ unsafe extern "C" fn release_crtc_commit(completion: *mut Completion) {
             .sub(offset_of!(DrmCrtcCommit, flip_done))
             .cast::<DrmCrtcCommit>();
         drm_crtc_commit_put(commit);
-    }
-}
-
-/// # Safety
-/// `work` must point to valid, properly aligned, mutable memory allocated for `WorkStruct`.
-unsafe fn init_work(work: *mut WorkStruct, func: unsafe extern "C" fn(*mut WorkStruct)) {
-    // SAFETY: `work` points to valid, aligned, mutable memory for `WorkStruct`. We initialize
-    // the atomic data field, self-link the list entry, and assign the callback function pointer.
-    unsafe {
-        (*work).data = 0;
-        (*work).entry.next = core::ptr::addr_of_mut!((*work).entry);
-        (*work).entry.prev = core::ptr::addr_of_mut!((*work).entry);
-        (*work).function = Some(func);
     }
 }
 
@@ -2083,7 +2071,7 @@ unsafe fn commit_tail(state: *mut DrmAtomicCommit) {
 // upstream: drm_atomic_helper.c commit_work()
 /// # Safety
 /// `work` must point to the `commit_work` field of a live `DrmAtomicCommit`.
-unsafe extern "C" fn commit_work(work: *mut WorkStruct) {
+unsafe fn commit_work(work: *mut WorkItem) {
     // SAFETY: `work` is the `commit_work` field of a live `DrmAtomicCommit` (function contract),
     // so stepping back by its offset recovers the state passed to `commit_tail`.
     unsafe {
@@ -2236,7 +2224,7 @@ pub unsafe fn drm_atomic_helper_commit<T>(
             return ret;
         }
 
-        init_work(core::ptr::addr_of_mut!((*state).commit_work), commit_work);
+        (*state).commit_work = WorkItem::new(commit_work);
 
         ret = drm_atomic_helper_prepare_planes(dev, state);
         if ret != 0 {
@@ -2281,10 +2269,7 @@ pub unsafe fn drm_atomic_helper_commit<T>(
             drm_atomic_helper_commit_cleanup_done(state);
             drm_atomic_commit_put(state);
         } else {
-            drm_kapi::workqueue::queue_work(
-                drm_kapi::workqueue::SYSTEM_DFL_WQ,
-                core::ptr::addr_of_mut!((*state).commit_work),
-            );
+            drm_kapi::workqueue::queue_work(core::ptr::addr_of_mut!((*state).commit_work));
         }
 
         0

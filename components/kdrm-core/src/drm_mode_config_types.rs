@@ -5,7 +5,10 @@
 
 use core::mem::size_of;
 
-use drm_kapi::types::{ListHead, LlistHead, Mutex, Spinlock, WorkStruct};
+use drm_kapi::{
+    types::{ListHead, LlistHead, Mutex, Spinlock},
+    workqueue::WorkItem,
+};
 
 use crate::{
     drm_atomic_types::DrmAtomicCommit,
@@ -55,7 +58,7 @@ pub struct DrmModeConfig {
     pub(crate) connector_indices: core::sync::atomic::AtomicU32,
     pub connector_list: ListHead,
     pub connector_free_list: LlistHead,
-    pub connector_free_work: WorkStruct,
+    pub connector_free_work: WorkItem,
     pub num_encoder: i32,
     pub encoder_list: ListHead,
     pub num_total_plane: i32,
@@ -149,8 +152,6 @@ const _: () = assert!(size_of::<Spinlock>() == 4);
 const _: () = assert!(size_of::<ListHead>() == 16);
 
 const _: () = assert!(size_of::<LlistHead>() == 8);
-
-const _: () = assert!(size_of::<WorkStruct>() == 32);
 
 const _: () = assert!(size_of::<ListHead>() == 16);
 

@@ -61,23 +61,6 @@ pub struct TimerList {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct WorkStruct {
-    pub data: c_ulong,
-    pub entry: ListHead,
-    pub function: Option<unsafe extern "C" fn(*mut WorkStruct)>,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct DelayedWork {
-    pub work: WorkStruct,
-    pub timer: TimerList,
-    pub workqueue: *mut c_void,
-    pub cpu: i32,
-}
-
-#[repr(C)]
 pub struct AtomicT {
     pub counter: AtomicI32,
 }

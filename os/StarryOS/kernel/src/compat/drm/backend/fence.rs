@@ -6,7 +6,7 @@ use alloc::{boxed::Box, string::String};
 use core::{
     cell::UnsafeCell,
     ffi::{c_char, c_void},
-    mem::{MaybeUninit, offset_of, size_of},
+    mem::{offset_of, size_of},
     ptr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
@@ -27,9 +27,9 @@ use drm_kapi::{
     dma_resv::{dma_resv_add_fence, dma_resv_reserve_fences},
     memory::{kfree, kmalloc},
     task_runtime,
-    types::{DmaFence, DmaFenceOps, ListHead, Spinlock, WaitQueueHead, WorkStruct},
+    types::{DmaFence, DmaFenceOps, ListHead, Spinlock, WaitQueueHead},
     wait::{init_waitqueue_head, wake_up},
-    workqueue::{SYSTEM_DFL_WQ, init_work_c, queue_work},
+    workqueue::{WorkItem, queue_work},
 };
 use kdrm_core::{
     drm_crtc_types::DrmCrtc,
@@ -143,7 +143,7 @@ impl PendingList {
 }
 
 struct CompletionQueue {
-    work: core::cell::UnsafeCell<WorkStruct>,
+    work: core::cell::UnsafeCell<WorkItem>,
     pending: spin::Mutex<PendingList>,
     native: spin::Mutex<NativeList>,
     requested: AtomicBool,
@@ -158,12 +158,9 @@ unsafe impl Sync for CompletionQueue {}
 unsafe impl Send for CompletionQueue {}
 
 impl CompletionQueue {
-    fn new() -> Self {
-        // SAFETY: WorkStruct is a C work-item record whose init_work_c
-        // initializer writes its data/list/callback fields before queueing.
-        let work = unsafe { MaybeUninit::<WorkStruct>::zeroed().assume_init() };
+    fn new(worker: unsafe fn(*mut WorkItem)) -> Self {
         Self {
-            work: core::cell::UnsafeCell::new(work),
+            work: core::cell::UnsafeCell::new(WorkItem::new(worker)),
             pending: spin::Mutex::new(PendingList::default()),
             native: spin::Mutex::new(NativeList::default()),
             requested: AtomicBool::new(false),
@@ -293,10 +290,7 @@ pub(crate) fn init() -> Result<(), i32> {
 /// The entry and worker are parameters so the host test can drive this
 /// sequence with no-op bodies instead of linking the pump's device call
 /// graph into the test binary.
-fn init_with(
-    entry: task_runtime::TaskEntry,
-    worker: unsafe extern "C" fn(*mut WorkStruct),
-) -> Result<(), i32> {
+fn init_with(entry: task_runtime::TaskEntry, worker: unsafe fn(*mut WorkItem)) -> Result<(), i32> {
     if COMPLETIONS.is_inited() {
         return Ok(());
     }
@@ -311,12 +305,7 @@ fn init_with(
     // dedicated pump keeps re-polling while fences are pending — the same
     // shape the previous StarryOS card0 backend used for its retire pump.
     task_runtime::spawn(String::from(PUMP_THREAD_NAME), entry)?;
-    COMPLETIONS.init_once(CompletionQueue::new());
-    let queue = COMPLETIONS.get().expect("completion queue was initialized");
-    // SAFETY: The LazyInit static gives the work record a stable address for
-    // the queue's entire lifetime. The runtime workqueue provider is installed
-    // before this function is called by DRM initialization.
-    unsafe { init_work_c(&mut *queue.work.get(), worker) };
+    COMPLETIONS.init_once(CompletionQueue::new(worker));
     Ok(())
 }
 
@@ -720,7 +709,7 @@ fn schedule_completion_worker() {
     queue.requested.store(true, Ordering::Release);
     // SAFETY: `work` is initialized by `init`, lives in a static LazyInit, and
     // queue_work is safe to call from the notifier's short callback context.
-    unsafe { queue_work(SYSTEM_DFL_WQ, queue.work.get()) };
+    unsafe { queue_work(queue.work.get()) };
     PUMP_WAKE.notify();
 }
 
@@ -925,8 +914,8 @@ fn completion_pump() {
 }
 
 /// # Safety
-/// Invoked by the workqueue runtime; `_work` must point to the initialized `WorkStruct` embedded in the static queue.
-unsafe extern "C" fn completion_worker(_work: *mut WorkStruct) {
+/// Invoked by the workqueue runtime; `_work` must point to the initialized `WorkItem` embedded in the static queue.
+unsafe fn completion_worker(_work: *mut WorkItem) {
     let Some(queue) = COMPLETIONS.get() else {
         return;
     };
@@ -1164,8 +1153,8 @@ mod tests {
     }
 
     /// Test-body replacement for `completion_worker`: never queued, only its
-    /// address is recorded by `init_work_c`.
-    unsafe extern "C" fn noop_work(_work: *mut WorkStruct) {}
+    /// address is stored in the work item.
+    unsafe fn noop_work(_work: *mut WorkItem) {}
 
     #[test]
     fn fence_init_propagates_pump_spawn_failure_and_stays_retryable() {

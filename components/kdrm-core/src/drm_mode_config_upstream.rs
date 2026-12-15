@@ -25,7 +25,7 @@ use drm_kapi::{
     list::{init_list_head, list_empty},
     mutex::mutex_init,
     types::ListHead,
-    workqueue::{c_flush_work, init_work_c},
+    workqueue::{WorkItem, flush_work},
 };
 
 use crate::{
@@ -666,18 +666,7 @@ pub unsafe extern "C" fn drmm_mode_config_init(dev: *mut DrmDevice) -> i32 {
 
         drm_kapi::locks::spin_lock_init(&mut (*mc).connector_list_lock);
         drm_kapi::list::init_llist_head(core::ptr::addr_of_mut!((*mc).connector_free_list));
-        // init_work(&connector_free_work, drm_connector_free_work_fn)
-        let work = core::ptr::addr_of_mut!((*mc).connector_free_work);
-        if drm_kapi::workqueue::init_workqueue_executor().is_ok() {
-            init_work_c(&mut *work, drm_connector_free_work_fn);
-        } else {
-            // init_work_c() also binds the workqueue executor, which needs a
-            // context that can block; host tests run where it cannot. Set the
-            // work fields only, and let the first queue bind the executor.
-            (*work).data = 0;
-            init_list_head(core::ptr::addr_of_mut!((*work).entry));
-            (*work).function = Some(drm_connector_free_work_fn);
-        }
+        (*mc).connector_free_work = WorkItem::new(drm_connector_free_work_fn);
 
         let ret = drm_mode_create_standard_properties(dev);
         if ret != 0 {
@@ -738,7 +727,7 @@ pub unsafe extern "C" fn drm_mode_config_cleanup(dev: *mut DrmDevice) {
         // flush_work(&connector_free_work): waiting needs a blocking context. When
         // the executor cannot be bound (host tests), no work was ever queued.
         if drm_kapi::workqueue::init_workqueue_executor().is_ok() {
-            c_flush_work(core::ptr::addr_of_mut!((*mc).connector_free_work));
+            flush_work(core::ptr::addr_of_mut!((*mc).connector_free_work));
         }
 
         if warn_on(!list_empty(&(*mc).connector_list)) {
