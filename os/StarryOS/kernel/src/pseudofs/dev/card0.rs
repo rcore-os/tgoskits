@@ -397,7 +397,7 @@ impl FileLike for Card0File {
         // SAFETY: The open file owns its DRM session until Drop, and the VFS
         // supplies the currently executing user task for this syscall.
         unsafe {
-            drm::ioctl(current, self.session.as_ptr(), cmd, arg, |flags, lease| {
+            drm::ioctl(current, &self.session, cmd, arg, |flags, lease| {
                 self.open_lessee(flags, lease)
             })
         }

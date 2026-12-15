@@ -69,7 +69,7 @@ pub struct DrmVirtgpuExecbufferSyncobj {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmVirtgpuExecbuffer {
     pub flags: u32,
     pub size: u32,

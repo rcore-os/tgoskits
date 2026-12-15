@@ -33,7 +33,6 @@ use drm_kapi::{
 
 use crate::{
     drm_crtc_upstream::DmaFenceOps,
-    drm_file_types::DrmFile,
     uapi_drm_consts::{
         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
@@ -626,8 +625,6 @@ unsafe extern "C" fn eventfd_fence_callback(_fence: *mut DmaFence, callback: *mu
     completion.target.signal();
 }
 
-pub(crate) type SyncobjHandles = crate::handles::Handles<Arc<DrmSyncobj>>;
-
 fn create_software_fence(signaled: bool) -> Option<*mut DmaFence> {
     let fence = kmalloc(size_of::<DmaFence>(), GFP_KERNEL).cast::<DmaFence>();
     if fence.is_null() {
@@ -795,49 +792,34 @@ pub unsafe fn drm_syncobj_fence_put(fence: *mut DmaFence) {
     unsafe { dma_fence_put(fence) };
 }
 
-/// Retain the object independently of subsequent handle removal.
-///
-/// # Safety
-/// The session must be null or remain live throughout lookup.
-pub unsafe fn lookup_syncobj(file: *mut DrmFile, handle: u32) -> Result<Arc<DrmSyncobj>, i32> {
-    if file.is_null() {
-        return Err(-ENOENT);
+/// Handle namespace of one DRM open description. Each lookup retains the object
+/// independently of subsequent handle removal or reuse.
+#[derive(Default)]
+pub struct SyncobjHandles(crate::handles::Handles<Arc<DrmSyncobj>>);
+
+impl SyncobjHandles {
+    pub fn lookup(&self, handle: u32) -> Result<Arc<DrmSyncobj>, i32> {
+        self.0.get(handle).ok_or(-ENOENT)
     }
-    // SAFETY: The caller holds the session while its handle table is borrowed.
-    unsafe { (*file).syncobj_handles.as_ref() }
-        .and_then(|table| table.get(handle))
-        .ok_or(-ENOENT)
-}
 
-/// # Safety
-/// `file` must be a live open session retained throughout the insertion.
-pub unsafe fn insert_syncobj(file: *mut DrmFile, object: Arc<DrmSyncobj>) -> Result<u32, i32> {
-    // SAFETY: The caller pins the session; the table retains the published object.
-    unsafe { (*file).syncobj_handles.as_ref() }
-        .ok_or(-EOPNOTSUPP)?
-        .insert(object)
-}
+    pub fn insert(&self, object: Arc<DrmSyncobj>) -> Result<u32, i32> {
+        self.0.insert(object)
+    }
 
-/// Allocate and publish a syncobj in the open session's handle table.
-///
-/// # Safety
-/// `file` must be a live open session retained throughout this operation.
-pub unsafe fn create_syncobj_handle(file: *mut DrmFile, signaled: bool) -> Result<u32, i32> {
-    let object = create_syncobj(signaled)?;
-    // SAFETY: The caller retains the live session through this operation.
-    unsafe { insert_syncobj(file, object) }
-}
+    pub fn create(&self, signaled: bool) -> Result<u32, i32> {
+        self.insert(create_syncobj(signaled)?)
+    }
 
-/// Remove a session's handle without invalidating references held by other users.
-///
-/// # Safety
-/// `file` must be a live open session retained throughout this operation.
-pub unsafe fn destroy_syncobj_handle(file: *mut DrmFile, handle: u32) -> Result<(), i32> {
-    // SAFETY: The caller retains the live session. Removal transfers the
-    // table's reference and releases the lock before the reference is dropped.
-    let object =
-        unsafe { (*file).syncobj_handles.as_ref() }.and_then(|handles| handles.remove(handle));
-    object.map(drop).ok_or(-EINVAL)
+    pub fn destroy(&self, handle: u32) -> Result<(), i32> {
+        self.0.remove(handle).map(drop).ok_or(-EINVAL)
+    }
+
+    /// Linux reserves the descriptor before validating the source handle.
+    pub fn export_sync_file(&self, handle: u32, point: u64) -> Result<c_int, i32> {
+        let slot = reserve_fd(O_CLOEXEC)?;
+        let fence = self.lookup(handle)?.submitted_fence(point, false)?;
+        fence.install(slot).ok_or(-EINVAL)
+    }
 }
 
 impl DrmSyncobj {
@@ -1199,17 +1181,6 @@ fn syncobj_wait_ready(
         return Err(-EINVAL);
     }
     Ok(false)
-}
-
-/// Export the submitted fence, reserving the fd before looking up the handle.
-///
-/// # Safety
-/// The caller retains the open DRM session throughout the lookup.
-pub unsafe fn export_sync_file(file: *mut DrmFile, handle: u32, point: u64) -> Result<c_int, i32> {
-    let slot = reserve_fd(O_CLOEXEC)?;
-    // SAFETY: The session remains live while acquiring an owned fence.
-    let fence = unsafe { lookup_syncobj(file, handle) }?.submitted_fence(point, false)?;
-    fence.install(slot).ok_or(-EINVAL)
 }
 
 impl DrmSyncobj {

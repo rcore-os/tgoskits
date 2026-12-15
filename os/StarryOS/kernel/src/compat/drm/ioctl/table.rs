@@ -59,6 +59,7 @@ pub(super) enum Handler {
     Noop,
     Invalid,
     Syncobj,
+    ExecBuffer,
     Registered(Callback),
 }
 
@@ -271,9 +272,9 @@ const REQUESTS: &[Request] = &[
     syncobj(DRM_IOCTL_SYNCOBJ_CREATE),
     syncobj(DRM_IOCTL_SYNCOBJ_DESTROY),
     registered(DRM_IOCTL_VIRTGPU_MAP, virtgpu::ioctl_map, DRM_RENDER_ALLOW),
-    registered(
+    request(
         DRM_IOCTL_VIRTGPU_EXECBUFFER,
-        virtgpu::ioctl_execbuffer,
+        Handler::ExecBuffer,
         DRM_RENDER_ALLOW,
     ),
     registered(

@@ -27,13 +27,14 @@ use crate::{
     drm_drv_upstream::{drm_minor_acquire, drm_minor_release},
     drm_file_types::{DrmFile, DrmMinor, DrmPendingEvent},
     drm_framebuffer_upstream::drm_fb_release,
+    drm_ioctl_upstream::DRIVER_SYNCOBJ,
     drm_mode_object_upstream::DRIVER_MODESET,
     drm_property_upstream::drm_property_destroy_user_blobs,
+    drm_syncobj_upstream::SyncobjHandles,
     uapi_drm_types::DrmEvent,
 };
 
 const DRIVER_LEGACY: u32 = 1 << 26;
-const DRIVER_SYNCOBJ: u32 = 1 << 5;
 
 static CLIENT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -236,6 +237,18 @@ impl OpenFile {
             mutex_unlock(&raw mut (*dev).filelist_mutex);
             Ok(Self(file))
         }
+    }
+
+    /// The device feature set is fixed before publication.
+    pub fn driver_features(&self) -> u32 {
+        // SAFETY: The open client retains its minor and the parent device.
+        unsafe { (*(*(*self.as_ptr()).minor).dev).driver_features }
+    }
+
+    /// The table is initialized before publication and detached only on final close.
+    pub fn syncobjs(&self) -> Option<&SyncobjHandles> {
+        // SAFETY: Borrow only the immutable table field. Its entries synchronize internally.
+        unsafe { (*self.as_ptr()).syncobj_handles.as_ref() }
     }
 
     /// Borrow the client for a synchronous DRM operation.

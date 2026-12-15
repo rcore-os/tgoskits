@@ -22,12 +22,13 @@ use drm_kapi::{
 use kdrm_core::{
     drm_device_types::DrmDevice,
     drm_file_types::DrmFile,
+    drm_file_upstream::OpenFile,
     drm_gem_types::DrmGemObject,
     drm_gem_upstream::{
         drm_gem_handle_create, drm_gem_handle_delete, drm_gem_object_get, drm_gem_object_lookup,
         drm_gem_object_put,
     },
-    drm_syncobj_upstream::{DrmSyncobj, FenceRef, lookup_syncobj},
+    drm_syncobj_upstream::{DrmSyncobj, FenceRef},
 };
 use linux_drm_uapi::virtgpu::*;
 
@@ -1231,20 +1232,11 @@ fn copy_bytes(pointer: u64, size: usize, limit: usize) -> Result<Vec<u8>, i32> {
     Ok(bytes)
 }
 
-/// # Safety
-///
-/// If non-null, `data` must point to a valid kernel-space `DrmVirtgpuExecbuffer` ioctl buffer,
-/// and `file` must point to an active, valid `DrmFile`.
-pub(in crate::compat::drm) unsafe extern "C" fn ioctl_execbuffer(
-    _dev: *mut DrmDevice,
-    data: *mut c_void,
-    file: *mut DrmFile,
+pub(in crate::compat::drm) fn execbuffer(
+    open: &OpenFile,
+    request: &mut DrmVirtgpuExecbuffer,
 ) -> i32 {
-    if data.is_null() || file.is_null() {
-        return NEG_EINVAL;
-    }
-    // SAFETY: `data` was validated non-null and points to a kernel `DrmVirtgpuExecbuffer` buffer.
-    let mut request = unsafe { *data.cast::<DrmVirtgpuExecbuffer>() };
+    let file = open.as_ptr();
     if request.flags & !VIRTGPU_EXECBUF_FLAGS != 0
         || request.size as usize > MAX_COMMAND
         || request.num_bo_handles as usize > MAX_HANDLES
@@ -1309,10 +1301,10 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_execbuffer(
         Ok(handles) => handles,
         Err(error) => return error,
     };
-    if let Err(error) = wait_input_syncobjs(file, &request) {
+    if let Err(error) = wait_input_syncobjs(open, request) {
         return error;
     }
-    let output_syncobjs = match collect_output_syncobjs(file, &request) {
+    let output_syncobjs = match collect_output_syncobjs(open, request) {
         Ok(output) => output,
         Err(error) => return error,
     };
@@ -1415,12 +1407,10 @@ pub(in crate::compat::drm) unsafe extern "C" fn ioctl_execbuffer(
     if reservation_error != 0 {
         return reservation_error;
     }
-    // SAFETY: `data` was validated non-null and points to a writable `DrmVirtgpuExecbuffer` buffer.
-    unsafe { *data.cast::<DrmVirtgpuExecbuffer>() = request };
     0
 }
 
-fn wait_input_syncobjs(file: *mut DrmFile, request: &DrmVirtgpuExecbuffer) -> Result<(), i32> {
+fn wait_input_syncobjs(open: &OpenFile, request: &DrmVirtgpuExecbuffer) -> Result<(), i32> {
     let descriptors = copy_strided_syncobjs(
         request.in_syncobjs,
         request.syncobj_stride,
@@ -1430,8 +1420,10 @@ fn wait_input_syncobjs(file: *mut DrmFile, request: &DrmVirtgpuExecbuffer) -> Re
         if descriptor.flags & !VIRTGPU_EXECBUF_SYNCOBJ_FLAGS != 0 {
             return Err(NEG_EINVAL);
         }
-        // SAFETY: The ioctl pins the session for the handle lookup.
-        let object = unsafe { lookup_syncobj(file, descriptor.handle)? };
+        let object = open
+            .syncobjs()
+            .ok_or(NEG_ENOENT)?
+            .lookup(descriptor.handle)?;
         object.wait_input(
             descriptor.point,
             descriptor.flags & VIRTGPU_EXECBUF_SYNCOBJ_RESET != 0,
@@ -1441,7 +1433,7 @@ fn wait_input_syncobjs(file: *mut DrmFile, request: &DrmVirtgpuExecbuffer) -> Re
 }
 
 fn collect_output_syncobjs(
-    file: *mut DrmFile,
+    open: &OpenFile,
     request: &DrmVirtgpuExecbuffer,
 ) -> Result<Vec<ExecOutputSyncobj>, i32> {
     let descriptors = copy_strided_syncobjs(
@@ -1457,8 +1449,10 @@ fn collect_output_syncobjs(
         if descriptor.flags != 0 {
             return Err(NEG_EINVAL);
         }
-        // SAFETY: The ioctl pins the session for the handle lookup.
-        let object = unsafe { lookup_syncobj(file, descriptor.handle)? };
+        let object = open
+            .syncobjs()
+            .ok_or(NEG_ENOENT)?
+            .lookup(descriptor.handle)?;
         output.push(ExecOutputSyncobj {
             object,
             point: descriptor.point,

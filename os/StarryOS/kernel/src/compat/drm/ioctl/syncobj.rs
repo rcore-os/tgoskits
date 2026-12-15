@@ -5,11 +5,10 @@ use alloc::{sync::Arc, vec::Vec};
 
 use drm_kapi::config::{EFAULT, EINVAL, ENOMEM, EOPNOTSUPP};
 use kdrm_core::{
-    drm_file_types::DrmFile,
+    drm_file_upstream::OpenFile,
     drm_ioctl_upstream::{DRIVER_SYNCOBJ, DRIVER_SYNCOBJ_TIMELINE},
     drm_syncobj_upstream::{
-        DrmSyncobj, EventSignal, create_syncobj_handle, destroy_syncobj_handle, lookup_syncobj,
-        set_binary_state, signal_points, wait_syncobjs,
+        DrmSyncobj, EventSignal, SyncobjHandles, set_binary_state, signal_points, wait_syncobjs,
     },
 };
 use linux_drm_uapi::{
@@ -28,7 +27,7 @@ use linux_drm_uapi::{
     },
 };
 
-use super::user_memory;
+use super::{record, user_memory};
 use crate::{
     file::{event::EventFd, get_file_like},
     task::UserTaskRef,
@@ -46,15 +45,10 @@ impl EventSignal for EventFd {
 /// guard or handle-table lock is held across a fence wait.
 struct Session<'a> {
     current: &'a UserTaskRef,
-    file: *mut DrmFile,
+    handles: &'a SyncobjHandles,
 }
 
 impl Session<'_> {
-    fn lookup(&self, handle: u32) -> Result<Arc<DrmSyncobj>, i32> {
-        // SAFETY: dispatch retains the session until the reference is acquired.
-        unsafe { lookup_syncobj(self.file, handle) }
-    }
-
     fn array<T: bytemuck::Pod + Default>(&self, address: u64, count: u32) -> Result<Vec<T>, i32> {
         let count = count as usize;
         if count == 0 || count > MAX_SYNCOBJ_COUNT {
@@ -88,7 +82,7 @@ impl Session<'_> {
             .try_reserve_exact(handles.len())
             .map_err(|_| -ENOMEM)?;
         for handle in handles {
-            objects.push(self.lookup(handle)?);
+            objects.push(self.handles.lookup(handle)?);
         }
         Ok(objects)
     }
@@ -142,18 +136,11 @@ impl Session<'_> {
         if args.flags & !DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0 || args.pad != 0 {
             return Err(-EINVAL);
         }
-        let object = self.lookup(args.handle)?;
+        let object = self.handles.lookup(args.handle)?;
         let file = get_file_like(args.fd).map_err(|_| -crate::Errno::EBADF.into_raw())?;
         let target = file.downcast_arc::<EventFd>().map_err(|_| -EINVAL)?;
         object.register_eventfd(target, args.point, args.flags != 0)
     }
-}
-
-/// The envelope can contain a larger userspace record. Only borrow the
-/// canonical prefix, leaving any extension unchanged on copyout.
-fn record<T: bytemuck::Pod>(payload: &mut [u8]) -> Result<&mut T, i32> {
-    let prefix = payload.get_mut(..size_of::<T>()).ok_or(-EINVAL)?;
-    bytemuck::try_from_bytes_mut(prefix).map_err(|_| -EINVAL)
 }
 
 struct Wait<'a> {
@@ -167,17 +154,13 @@ struct Wait<'a> {
     first: &'a mut u32,
 }
 
-/// # Safety
-/// The caller keeps the session live and passes the canonical command and
-/// its aligned, initialized, zero-extended payload after checking access.
-pub(super) unsafe fn handle(
+pub(super) fn handle(
     current: &UserTaskRef,
-    file: *mut DrmFile,
+    file: &OpenFile,
     cmd: u32,
     payload: &mut [u8],
 ) -> Result<(), i32> {
-    // SAFETY: The open session retains the device and its immutable features.
-    let features = unsafe { (*(*(*file).minor).dev).driver_features };
+    let features = file.driver_features();
     let required = match cmd {
         DRM_IOCTL_SYNCOBJ_CREATE
         | DRM_IOCTL_SYNCOBJ_DESTROY
@@ -191,15 +174,15 @@ pub(super) unsafe fn handle(
     if features & required == 0 {
         return Err(-EOPNOTSUPP);
     }
-    let session = Session { current, file };
+    let handles = file.syncobjs().ok_or(-EOPNOTSUPP)?;
+    let session = Session { current, handles };
     match cmd {
         DRM_IOCTL_SYNCOBJ_CREATE => {
             let args = record::<DrmSyncobjCreate>(payload)?;
             if args.flags & !DRM_SYNCOBJ_CREATE_SIGNALED != 0 {
                 return Err(-EINVAL);
             }
-            // SAFETY: dispatch retains the file through insertion.
-            args.handle = unsafe { create_syncobj_handle(file, args.flags != 0)? };
+            args.handle = handles.create(args.flags != 0)?;
             Ok(())
         }
         DRM_IOCTL_SYNCOBJ_DESTROY => {
@@ -207,8 +190,7 @@ pub(super) unsafe fn handle(
             if args.pad != 0 {
                 return Err(-EINVAL);
             }
-            // SAFETY: dispatch retains the file through removal.
-            unsafe { destroy_syncobj_handle(file, args.handle) }
+            handles.destroy(args.handle)
         }
         DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD => session.export(record(payload)?),
         DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE => session.import(record(payload)?),
@@ -236,8 +218,8 @@ pub(super) unsafe fn handle(
             if args.pad != 0 || args.flags & !DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT != 0 {
                 return Err(-EINVAL);
             }
-            let dst = session.lookup(args.dst_handle)?;
-            let src = session.lookup(args.src_handle)?;
+            let dst = handles.lookup(args.dst_handle)?;
+            let src = handles.lookup(args.src_handle)?;
             dst.transfer_from(&src, args.src_point, args.dst_point, args.flags != 0)
         }
         DRM_IOCTL_SYNCOBJ_WAIT => {

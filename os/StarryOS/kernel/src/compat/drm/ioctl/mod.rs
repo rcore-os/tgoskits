@@ -8,7 +8,8 @@ use core::sync::atomic::Ordering;
 
 use drm_kapi::config::{EFAULT, EINVAL, ENODEV, ENOTTY};
 use kdrm_core::{
-    drm_file_types::{ClientName, DrmFile},
+    drm_file_types::ClientName,
+    drm_file_upstream::OpenFile,
     drm_ioctl_upstream::drm_ioctl_permit,
     drm_lease_upstream::{PendingLease, prepare_lease},
 };
@@ -24,13 +25,11 @@ use crate::{StarryResult, task::UserTaskRef};
 /// Run an ioctl using the calling thread's actual process address space.
 ///
 /// # Safety
-/// `session` must be null or the live DRM session borrowed from the open file
-/// for this ioctl, with live device and minor backpointers. `current` must be
-/// the executing user task, since legacy handlers also resolve credentials
-/// and nested pointers there.
+/// `current` must be the executing task since legacy handlers also resolve
+/// credentials and nested pointers through the calling thread.
 pub(crate) unsafe fn ioctl(
     current: &UserTaskRef,
-    session: *mut DrmFile,
+    open: &OpenFile,
     cmd: u32,
     arg: usize,
     open_lessee: impl FnOnce(u32, PendingLease) -> StarryResult<i32>,
@@ -48,7 +47,7 @@ pub(crate) unsafe fn ioctl(
             .is_ok_and(|mm| user_memory::write(&mm, arg, data))
     };
     // SAFETY: The caller retains the open file, minor and device.
-    let result = unsafe { dispatch(current, session, cmd, read, write, open_lessee) };
+    let result = unsafe { dispatch(current, open, cmd, read, write, open_lessee) };
     if result < 0 {
         Err(errno_from_linux(result))
     } else {
@@ -57,19 +56,16 @@ pub(crate) unsafe fn ioctl(
 }
 
 /// # Safety
-/// A non-null session, its minor and its device must remain live through
-/// both user copies and the registered callback.
+/// The supplied copy operations must use the current task's address space.
 unsafe fn dispatch(
     current: &UserTaskRef,
-    session: *mut DrmFile,
+    open: &OpenFile,
     cmd: u32,
     read: impl FnOnce(&mut [u8]) -> bool,
     write: impl FnOnce(&[u8]) -> bool,
     open_lessee: impl FnOnce(u32, PendingLease) -> StarryResult<i32>,
 ) -> i32 {
-    if session.is_null() {
-        return -EINVAL;
-    }
+    let session = open.as_ptr();
     // SAFETY: The open session owns both backpointers for this dispatch.
     let dev = unsafe { (*(*session).minor).dev };
     // SAFETY: Only borrow the atomic, which may change during user copies.
@@ -162,12 +158,22 @@ unsafe fn dispatch(
             }
             Handler::Noop => 0,
             Handler::Invalid => -EINVAL,
-            // SAFETY: The checked session stays live through the operation.
-            Handler::Syncobj => unsafe { syncobj::handle(current, session, request.cmd, payload) }
+            Handler::Syncobj => syncobj::handle(current, open, request.cmd, payload)
                 .map_or_else(|error| error, |()| 0),
+            Handler::ExecBuffer => match record(payload) {
+                Ok(args) => super::backend::virtgpu::execbuffer(open, args),
+                Err(error) => error,
+            },
             // SAFETY: The descriptor supplies the canonical size and callback.
             // The envelope provides aligned, initialized bytes for that size.
             Handler::Registered(func) => unsafe { func(dev, payload.as_mut_ptr().cast(), session) },
         }
     })
+}
+
+/// The envelope can contain a larger userspace record. Only borrow the
+/// canonical prefix, leaving any extension unchanged on copyout.
+fn record<T: bytemuck::Pod>(payload: &mut [u8]) -> Result<&mut T, i32> {
+    let prefix = payload.get_mut(..size_of::<T>()).ok_or(-EINVAL)?;
+    bytemuck::try_from_bytes_mut(prefix).map_err(|_| -EINVAL)
 }

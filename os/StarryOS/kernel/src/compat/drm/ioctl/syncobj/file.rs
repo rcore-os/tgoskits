@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
 use drm_kapi::config::{EINVAL, ENOMEM};
-use kdrm_core::drm_syncobj_upstream::{DrmSyncobj, FenceRef, export_sync_file, insert_syncobj};
+use kdrm_core::drm_syncobj_upstream::{DrmSyncobj, FenceRef};
 use linux_drm_uapi::{
     uapi_drm_consts::{
         DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE, DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE,
@@ -82,11 +82,10 @@ impl Session<'_> {
         const TIMELINE: u32 = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE;
         let point = validate(args, SYNC_FILE, TIMELINE)?;
         if args.flags & SYNC_FILE != 0 {
-            // SAFETY: The ioctl keeps this DRM session live through export.
-            args.fd = unsafe { export_sync_file(self.file, args.handle, point) }?;
+            args.fd = self.handles.export_sync_file(args.handle, point)?;
             return Ok(());
         }
-        let object = self.lookup(args.handle).map_err(|_| -EINVAL)?;
+        let object = self.handles.lookup(args.handle).map_err(|_| -EINVAL)?;
         let slot = FileDescriptorReservation::new().map_err(|e| -e.linux_errno().into_raw())?;
         let inner = Arc::try_new(SyncobjFile {
             object,
@@ -107,12 +106,11 @@ impl Session<'_> {
         let point = validate(args, SYNC_FILE, TIMELINE)?;
         if args.flags & SYNC_FILE != 0 {
             let fence = FenceRef::from_sync_file(args.fd)?;
-            return self.lookup(args.handle)?.submit(fence, point);
+            return self.handles.lookup(args.handle)?.submit(fence, point);
         }
         let file = get_file_like(args.fd).map_err(|_| -EINVAL)?;
         let source = file.downcast_arc::<SyncobjFile>().map_err(|_| -EINVAL)?;
-        // SAFETY: The ioctl retains the session until the table owns the new reference.
-        args.handle = unsafe { insert_syncobj(self.file, source.object.clone()) }?;
+        args.handle = self.handles.insert(source.object.clone())?;
         Ok(())
     }
 }
