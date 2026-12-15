@@ -387,21 +387,6 @@ unsafe fn drm_connector_remove(connector: *mut DrmConnector) {
     }
 }
 
-/// `strlen()` on a NUL-terminated C string.
-/// # Safety
-///
-/// `s` must point to a valid null-terminated C string.
-unsafe fn c_strlen(s: *const c_char) -> usize {
-    // SAFETY: `s` points to a valid null-terminated C string; compute its length.
-    unsafe {
-        let mut len = 0usize;
-        while *s.add(len) != 0 {
-            len += 1;
-        }
-        len
-    }
-}
-
 // upstream: drm_connector.c drm_connector_attach_edid_property()
 #[unsafe(no_mangle)]
 /// # Safety

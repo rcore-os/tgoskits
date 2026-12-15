@@ -6,7 +6,6 @@ use core::ffi::c_void;
 
 use kdrm_core::{
     drm_atomic_uapi_upstream::drm_mode_atomic_ioctl,
-    drm_color_mgmt_upstream::{drm_mode_gamma_get_ioctl, drm_mode_gamma_set_ioctl},
     drm_connector_upstream::{drm_connector_property_set_ioctl, drm_mode_getconnector},
     drm_crtc_upstream::{drm_mode_getcrtc, drm_mode_setcrtc},
     drm_device_types::DrmDevice,
@@ -208,12 +207,8 @@ const REQUESTS: &[Request] = &[
     registered(DRM_IOCTL_MODE_GETPLANE, drm_mode_getplane, 0),
     registered(DRM_IOCTL_MODE_SETPLANE, drm_mode_setplane, DRM_MASTER),
     registered(DRM_IOCTL_MODE_CURSOR, drm_mode_cursor_ioctl, DRM_MASTER),
-    registered(DRM_IOCTL_MODE_GETGAMMA, drm_mode_gamma_get_ioctl, 0),
-    registered(
-        DRM_IOCTL_MODE_SETGAMMA,
-        drm_mode_gamma_set_ioctl,
-        DRM_MASTER,
-    ),
+    request(DRM_IOCTL_MODE_GETGAMMA, Handler::Property, 0),
+    request(DRM_IOCTL_MODE_SETGAMMA, Handler::Property, DRM_MASTER),
     registered(DRM_IOCTL_MODE_GETENCODER, drm_mode_getencoder, 0),
     registered(DRM_IOCTL_MODE_GETCONNECTOR, drm_mode_getconnector, 0),
     request(DRM_IOCTL_MODE_ATTACHMODE, Handler::Noop, DRM_MASTER),

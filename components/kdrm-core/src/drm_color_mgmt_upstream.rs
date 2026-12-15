@@ -1,23 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//! Port of Linux `drivers/gpu/drm/drm_color_mgmt.c`.
-//!
-//! Gamma/degamma/CTM/LUT property attachment, legacy gamma ioctls, color
-//! encoding/range enum properties, LUT validation and the gamma/palette
-//! fill helpers. Functions are named and ordered as in the C file; the C
-//! `static` helpers stay private here.
+//! Color properties, lookup tables and serialized legacy gamma updates.
 
-// The Linux ports state the invariant of each C-ABI call once in the module
-// header, as the GT ports do; per-block SAFETY prose is not repeated.
-
-use core::{
-    ffi::{c_char, c_void},
-    mem::size_of,
-};
+use alloc::vec::Vec;
+use core::{ffi::c_char, mem::size_of};
 
 use drm_kapi::{
     assert::warn_on,
-    config::{EFAULT, EINVAL, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, GFP_KERNEL},
+    config::{EINVAL, ENODEV, ENOENT, ENOMEM, GFP_KERNEL},
 };
 
 use crate::{
@@ -42,12 +32,11 @@ use crate::{
     },
     drm_crtc_types::DrmCrtc,
     drm_device_types::DrmDevice,
-    drm_file_types::DrmFile,
-    drm_mode_object_upstream::{DRIVER_MODESET, drm_core_check_feature},
+    drm_file_upstream::OpenFile,
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     drm_plane_types::DrmPlane,
     drm_property_types::{DrmPropEnumList, DrmPropertyBlob},
-    uapi_drm_mode_types::{DrmColorLut, DrmColorLut32, DrmModeCrtcLut},
+    uapi_drm_mode_types::{DrmColorLut, DrmColorLut32},
 };
 
 /// `DRM_COLOR_LUT_EQUAL_CHANNELS` (include/drm/drm_color_mgmt.h).
@@ -208,16 +197,16 @@ unsafe fn drm_crtc_supports_legacy_gamma(crtc: *mut DrmCrtc) -> bool {
     // Reading mode_config properties and querying mode object properties via `drm_mode_obj_find_prop_id`
     // is safe and does not mutate shared state.
     unsafe {
-        let config = core::ptr::addr_of!((*(*crtc).dev).mode_config);
-        let gamma_id = (*(*config).gamma_lut_property).base.id;
-        let degamma_id = (*(*config).degamma_lut_property).base.id;
-
         if (*crtc).gamma_size == 0 {
             return false;
         }
         if (*(*crtc).funcs).gamma_set.is_some() {
             return true;
         }
+        let config = core::ptr::addr_of!((*(*crtc).dev).mode_config);
+        let gamma_id = (*(*config).gamma_lut_property).base.id;
+        let degamma_id = (*(*config).degamma_lut_property).base.id;
+
         !drm_mode_obj_find_prop_id(core::ptr::addr_of_mut!((*crtc).base), gamma_id).is_null()
             || !drm_mode_obj_find_prop_id(core::ptr::addr_of_mut!((*crtc).base), degamma_id)
                 .is_null()
@@ -331,142 +320,85 @@ unsafe fn drm_crtc_legacy_gamma_set(
 
 /// Legacy GAMMA_SET ioctl: copies the user's R/G/B ramps into the gamma store
 /// and programs them.
-// upstream: drm_color_mgmt.c drm_mode_gamma_set_ioctl()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev` must point to an initialized `DrmDevice` supporting modesetting.
-/// `data` must point to a readable `DrmModeCrtcLut` ioctl argument buffer.
-/// `file_priv` must be a valid open `DrmFile` or null.
-pub unsafe extern "C" fn drm_mode_gamma_set_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file_priv: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `data` is cast to `*mut DrmModeCrtcLut` and valid for reads. `drm_crtc_find` verifies CRTC existence.
-    // Under `with_modeset_lock_all`, `(*crtc).gamma_store` is accessed with exclusive lock; `copy_from_user`
-    // safely validates userspace pointers and copies `size` bytes into the allocated disjoint regions
-    // `r_base`, `g_base`, and `b_base` of `gamma_store`. Calling `drm_crtc_legacy_gamma_set` forwards valid buffers.
-    unsafe {
-        let crtc_lut = data as *mut DrmModeCrtcLut;
-
-        if !drm_core_check_feature(dev, DRIVER_MODESET) {
-            return -EOPNOTSUPP;
-        }
-
-        let crtc = crate::drm_crtc_upstream::drm_crtc_find(dev, file_priv, (*crtc_lut).crtc_id);
+impl OpenFile {
+    fn gamma_crtc(&self, id: u32) -> Result<*mut DrmCrtc, i32> {
+        let file = self.as_ptr();
+        // SAFETY: The open file pins the device and its registered CRTCs.
+        let crtc =
+            unsafe { crate::drm_crtc_upstream::drm_crtc_find((*(*file).minor).dev, file, id) };
         if crtc.is_null() {
-            return -ENOENT;
+            Err(-ENOENT)
+        } else {
+            Ok(crtc)
         }
+    }
 
-        if !drm_crtc_supports_legacy_gamma(crtc) {
-            return -ENOSYS;
+    /// Copy all channels under one CRTC lock. User output can fault after
+    /// this snapshot without blocking other display operations.
+    pub fn gamma(&self, id: u32, size: u32) -> Result<Vec<u16>, i32> {
+        let crtc = self.gamma_crtc(id)?;
+        // SAFETY: The session retains the CRTC. Its channel size and storage
+        // are fixed during setup. Only the sample values change under lock.
+        unsafe {
+            let mut samples = gamma_buffer((*crtc).gamma_size, size)?;
+            if !samples.is_empty() {
+                let lock = &raw mut (*crtc).mutex;
+                let error = drm_modeset_lock(lock, core::ptr::null_mut());
+                if error != 0 {
+                    return Err(error);
+                }
+                core::ptr::copy_nonoverlapping(
+                    (*crtc).gamma_store,
+                    samples.as_mut_ptr(),
+                    samples.len(),
+                );
+                drm_modeset_unlock(lock);
+            }
+            Ok(samples)
         }
+    }
 
-        // memcpy into gamma store
-        if (*crtc_lut).gamma_size != (*crtc).gamma_size {
-            return -EINVAL;
+    /// Check support before length and sample access, as in SETGAMMA.
+    pub fn set_gamma(
+        &self,
+        id: u32,
+        size: u32,
+        read: impl FnOnce(&mut [u16]) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        let crtc = self.gamma_crtc(id)?;
+        // SAFETY: The session retains the CRTC and fixed channel allocation.
+        // A supported table has three nonempty, contiguous channels. Only
+        // kernel-owned values are accessed during modeset retries.
+        unsafe {
+            if !drm_crtc_supports_legacy_gamma(crtc) {
+                return Err(-ENOSYS);
+            }
+            let mut samples = gamma_buffer((*crtc).gamma_size, size)?;
+            read(&mut samples)?;
+            let error = with_modeset_lock_all((*crtc).dev, 0, |ctx| {
+                let red = (*crtc).gamma_store;
+                core::ptr::copy_nonoverlapping(samples.as_ptr(), red, samples.len());
+                let green = red.add(size as usize);
+                let blue = green.add(size as usize);
+                drm_crtc_legacy_gamma_set(crtc, red, green, blue, size, ctx)
+            });
+            if error != 0 {
+                return Err(error);
+            }
+            Ok(())
         }
-
-        with_modeset_lock_all(dev, 0, |ctx| {
-            let size = ((*crtc_lut).gamma_size as usize) * size_of::<u16>();
-            let r_base = (*crtc).gamma_store as *mut c_void;
-            if drm_kapi::usercopy::copy_from_user(r_base, (*crtc_lut).red as *const c_void, size)
-                != 0
-            {
-                return -EFAULT;
-            }
-
-            let g_base = (r_base as *mut u8).add(size) as *mut c_void;
-            if drm_kapi::usercopy::copy_from_user(g_base, (*crtc_lut).green as *const c_void, size)
-                != 0
-            {
-                return -EFAULT;
-            }
-
-            let b_base = (g_base as *mut u8).add(size) as *mut c_void;
-            if drm_kapi::usercopy::copy_from_user(b_base, (*crtc_lut).blue as *const c_void, size)
-                != 0
-            {
-                return -EFAULT;
-            }
-
-            drm_crtc_legacy_gamma_set(
-                crtc,
-                r_base as *mut u16,
-                g_base as *mut u16,
-                b_base as *mut u16,
-                (*crtc).gamma_size,
-                ctx,
-            )
-        })
     }
 }
 
-/// Legacy GAMMA_GET ioctl: copies the gamma store back to userspace.
-// upstream: drm_color_mgmt.c drm_mode_gamma_get_ioctl()
-#[unsafe(no_mangle)]
-/// # Safety
-/// `dev` must point to an initialized `DrmDevice`.
-/// `data` must point to a readable and writable `DrmModeCrtcLut` ioctl buffer.
-/// `file_priv` must be a valid open `DrmFile` or null.
-pub unsafe extern "C" fn drm_mode_gamma_get_ioctl(
-    dev: *mut DrmDevice,
-    data: *mut c_void,
-    file_priv: *mut DrmFile,
-) -> i32 {
-    // SAFETY: `data` is cast to `DrmModeCrtcLut`. `drm_crtc_find` returns a valid CRTC or null.
-    // `(*crtc).mutex` is locked during the read of `(*crtc).gamma_store` and unlocked before returning.
-    // `copy_to_user` safely transfers `size` bytes from each disjoint channel buffer into user memory.
-    unsafe {
-        let crtc_lut = data as *mut DrmModeCrtcLut;
-        let mut ret: i32 = 0;
-
-        if !drm_core_check_feature(dev, DRIVER_MODESET) {
-            return -EOPNOTSUPP;
-        }
-
-        let crtc = crate::drm_crtc_upstream::drm_crtc_find(dev, file_priv, (*crtc_lut).crtc_id);
-        if crtc.is_null() {
-            return -ENOENT;
-        }
-
-        // memcpy into gamma store
-        if (*crtc_lut).gamma_size != (*crtc).gamma_size {
-            return -EINVAL;
-        }
-
-        drm_modeset_lock(
-            core::ptr::addr_of_mut!((*crtc).mutex),
-            core::ptr::null_mut(),
-        );
-
-        let size = ((*crtc_lut).gamma_size as usize) * size_of::<u16>();
-        let r_base = (*crtc).gamma_store as *const c_void;
-        if drm_kapi::usercopy::copy_to_user((*crtc_lut).red as *mut c_void, r_base, size) != 0 {
-            ret = -EFAULT;
-            // goto out
-            drm_modeset_unlock(core::ptr::addr_of_mut!((*crtc).mutex));
-            return ret;
-        }
-
-        let g_base = (r_base as *const u8).add(size) as *const c_void;
-        if drm_kapi::usercopy::copy_to_user((*crtc_lut).green as *mut c_void, g_base, size) != 0 {
-            ret = -EFAULT;
-            drm_modeset_unlock(core::ptr::addr_of_mut!((*crtc).mutex));
-            return ret;
-        }
-
-        let b_base = (g_base as *const u8).add(size) as *const c_void;
-        if drm_kapi::usercopy::copy_to_user((*crtc_lut).blue as *mut c_void, b_base, size) != 0 {
-            ret = -EFAULT;
-            drm_modeset_unlock(core::ptr::addr_of_mut!((*crtc).mutex));
-            return ret;
-        }
-
-        // out:
-        drm_modeset_unlock(core::ptr::addr_of_mut!((*crtc).mutex));
-        ret
+fn gamma_buffer(expected: u32, requested: u32) -> Result<Vec<u16>, i32> {
+    if requested != expected {
+        return Err(-EINVAL);
     }
+    let count = (expected as usize).checked_mul(3).ok_or(-ENOMEM)?;
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(count).map_err(|_| -ENOMEM)?;
+    samples.resize(count, 0);
+    Ok(samples)
 }
 
 // upstream: drm_color_mgmt.c color_encoding_name[]

@@ -4,11 +4,12 @@ use drm_kapi::config::{EFAULT, EINVAL, EOPNOTSUPP};
 use kdrm_core::drm_mode_object_upstream::DRIVER_MODESET;
 use linux_drm_uapi::{
     uapi_drm_consts::{
-        DRM_IOCTL_MODE_CREATEPROPBLOB, DRM_IOCTL_MODE_DESTROYPROPBLOB, DRM_IOCTL_MODE_GETPROPBLOB,
-        DRM_IOCTL_MODE_GETPROPERTY, DRM_MODE_PROP_BITMASK, DRM_MODE_PROP_BLOB, DRM_MODE_PROP_ENUM,
+        DRM_IOCTL_MODE_CREATEPROPBLOB, DRM_IOCTL_MODE_DESTROYPROPBLOB, DRM_IOCTL_MODE_GETGAMMA,
+        DRM_IOCTL_MODE_GETPROPBLOB, DRM_IOCTL_MODE_GETPROPERTY, DRM_IOCTL_MODE_SETGAMMA,
+        DRM_MODE_PROP_BITMASK, DRM_MODE_PROP_BLOB, DRM_MODE_PROP_ENUM,
     },
     uapi_drm_mode_types::{
-        DrmModeCreateBlob, DrmModeDestroyBlob, DrmModeGetBlob, DrmModeGetProperty,
+        DrmModeCreateBlob, DrmModeCrtcLut, DrmModeDestroyBlob, DrmModeGetBlob, DrmModeGetProperty,
     },
 };
 
@@ -32,6 +33,40 @@ pub(super) fn handle(
             .map_err(|_| -EFAULT)
     };
     match cmd {
+        DRM_IOCTL_MODE_GETGAMMA | DRM_IOCTL_MODE_SETGAMMA => {
+            let args = record::<DrmModeCrtcLut>(payload)?;
+            let addresses = [args.red, args.green, args.blue];
+            let size = args.gamma_size as usize;
+            if cmd == DRM_IOCTL_MODE_SETGAMMA {
+                return open
+                    .core
+                    .set_gamma(args.crtc_id, args.gamma_size, |samples| {
+                        let mm = pin()?;
+                        for (address, channel) in
+                            addresses.into_iter().zip(samples.chunks_exact_mut(size))
+                        {
+                            if !user_memory::read(
+                                &mm,
+                                address as usize,
+                                bytemuck::cast_slice_mut(channel),
+                            ) {
+                                return Err(-EFAULT);
+                            }
+                        }
+                        Ok(())
+                    });
+            }
+            let samples = open.core.gamma(args.crtc_id, args.gamma_size)?;
+            if !samples.is_empty() {
+                let mm = pin()?;
+                for (address, channel) in addresses.into_iter().zip(samples.chunks_exact(size)) {
+                    if !user_memory::write(&mm, address as usize, bytemuck::cast_slice(channel)) {
+                        return Err(-EFAULT);
+                    }
+                }
+            }
+            Ok(())
+        }
         DRM_IOCTL_MODE_GETPROPERTY => metadata(current, open, record(payload)?),
         DRM_IOCTL_MODE_CREATEPROPBLOB => {
             let args = record::<DrmModeCreateBlob>(payload)?;

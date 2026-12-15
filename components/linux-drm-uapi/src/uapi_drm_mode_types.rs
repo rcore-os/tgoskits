@@ -236,6 +236,7 @@ pub struct DrmModeCursor2 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DrmModeCrtcLut {
     pub crtc_id: u32,
     pub gamma_size: u32,

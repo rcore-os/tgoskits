@@ -55,6 +55,10 @@ struct drm_mode_mode_info {
     uint16_t vdisplay, vsync_start, vsync_end, vtotal, vscan;
     uint32_t vrefresh, flags, kind; char name[32];
 };
+struct drm_mode_crtc_lut {
+    uint32_t crtc_id, gamma_size;
+    uint64_t red, green, blue;
+};
 struct drm_mode_crtc {
     uint64_t set_connectors_ptr; uint32_t count_connectors;
     uint32_t crtc_id; uint32_t fb_id; uint32_t x; uint32_t y;
@@ -123,6 +127,8 @@ struct drm_event_vblank {
 };
 
 #define DRM_IOCTL_MODE_GETRESOURCES      _IOWR('d', 0xA0, struct drm_mode_card_res)
+#define DRM_IOCTL_MODE_GETGAMMA          _IOWR('d', 0xA4, struct drm_mode_crtc_lut)
+#define DRM_IOCTL_MODE_SETGAMMA          _IOWR('d', 0xA5, struct drm_mode_crtc_lut)
 #define DRM_IOCTL_MODE_GETCRTC           _IOWR('d', 0xA1, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_SETCRTC           _IOWR('d', 0xA2, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_RMFB              _IOWR('d', 0xAF, uint32_t)
@@ -661,6 +667,14 @@ int main(void)
     struct drm_mode_fb_cmd2 next_fb = fb;
     next_fb.fb_id = 0;
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &next_fb), 0, "ADDFB2 ARGB flip target");
+
+    /* The virtual output has no legacy gamma table. A zero-sized read
+     * needs no storage. A write checks support before validating length. */
+    struct drm_mode_crtc_lut lut = { .crtc_id = crtc_ids[0] };
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETGAMMA, &lut), 0, "empty gamma read");
+    lut.gamma_size = 1;
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_GETGAMMA, &lut), EINVAL, "wrong gamma length");
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_SETGAMMA, &lut), ENOSYS, "no legacy gamma support");
 
     struct drm_crtc_get_sequence before_flip = { .crtc_id = crtc_ids[0] };
     CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &before_flip), 0,
