@@ -17,6 +17,26 @@ const FPSIMD_VREGS_OFFSET: usize = 16;
 /// Every record starts on a 16-byte boundary while it fits `__reserved`.
 const RECORD_ALIGNMENT: usize = 16;
 
+const PSTATE_MODE: u64 = 0x1f;
+const PSTATE_DAIF: u64 = 0xf << 6;
+const PSTATE_SS: u64 = 1 << 21;
+// Linux arm64 valid_native_regs() clears these reserved bits. Starry keeps
+// single-step in the ptrace layer, not in the hardware return image.
+const PSTATE_RES0: u64 =
+    (0xffff_ffff << 32) | (0b11 << 26) | (0b11 << 22) | (0xff << 13) | (1 << 5);
+
+fn signal_pstate(spsr: u64) -> u64 {
+    spsr & !(PSTATE_RES0 | PSTATE_SS | PSTATE_DAIF)
+}
+
+fn validate_signal_pstate(pstate: u64) -> SignalResult<u64> {
+    let pstate = pstate & !(PSTATE_RES0 | PSTATE_SS);
+    if pstate & (PSTATE_MODE | PSTATE_DAIF) != 0 {
+        return Err(malformed_frame());
+    }
+    Ok(pstate)
+}
+
 core::arch::global_asm!(
     "
 .section .text
@@ -57,23 +77,21 @@ impl MContext {
             regs: uctx.x,
             sp: uctx.sp,
             pc: uctx.elr,
-            pstate: uctx.spsr,
+            pstate: signal_pstate(uctx.spsr),
             __reserved_align: [0; 8],
             __reserved: MContextPadding([0; 4096]),
         }
     }
 
     pub fn restore(&self, uctx: &mut UserContext) -> SignalResult<()> {
-        // SPSR.M[4] (nRW) is outside the runtime helper's M[3:0] mask.
-        const SPSR_NRW: u64 = 1 << 4;
-
+        let pstate = validate_signal_pstate(self.pstate)?;
         uctx.x = self.regs;
         uctx.sp = self.sp;
         uctx.elr = self.pc;
-        uctx.spsr = self.pstate;
-        if uctx.spsr & SPSR_NRW != 0 || !uctx.has_interruptible_user_return_mode() {
-            return Err(malformed_frame());
-        }
+        uctx.spsr = pstate;
+        // Use the existing runtime EL0 mode and interrupt policy; the ABI
+        // validation above must not accept that internal SPSR as user input.
+        uctx.prepare_clone_child_return_state();
         Ok(())
     }
 }

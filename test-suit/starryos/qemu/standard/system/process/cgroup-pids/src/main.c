@@ -35,6 +35,8 @@ static int fail_count;
 #define CLONE_INTO_PATH CGROUP2_PATH "/clone-into"
 #define NESTED_PARENT_PATH CGROUP2_PATH "/nested-parent"
 #define NESTED_CHILD_PATH NESTED_PARENT_PATH "/nested-child"
+#define DELEGATE_PATH CGROUP2_PATH "/nsdelegate"
+#define DELEGATE_LIMIT DELEGATE_PATH "/pids.max"
 #define CLONE_STACK_SIZE (64 * 1024)
 #define CLONE_INTO_CGROUP (1ULL << 33)
 
@@ -153,6 +155,78 @@ static void expect_write_errno(const char *path, const char *value,
     }
     errno = saved_errno;
     CHECK(result == -1 && saved_errno == expected_errno, msg);
+}
+
+static int check_delegated_limit(void)
+{
+    if (write_text(DELEGATE_PATH "/cgroup.procs", "0") != 0 ||
+        unshare(CLONE_NEWCGROUP) != 0) {
+        perror("enter the test cgroup namespace");
+        return 1;
+    }
+
+    char value[32];
+    if (read_text(DELEGATE_LIMIT, value, sizeof(value)) < 0 ||
+        strcmp(value, "64\n") != 0) {
+        fprintf(stderr, "FAIL | delegated root limit must be readable as 64\n");
+        return 1;
+    }
+    int fd = open(DELEGATE_LIMIT, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        perror("open delegated root pids.max");
+        return 1;
+    }
+    errno = 0;
+    ssize_t result = write(fd, "65", 2);
+    int saved_errno = errno;
+    close(fd);
+    if (result != -1 || saved_errno != EPERM) {
+        fprintf(stderr, "FAIL | delegated root write must return EPERM (result=%zd, errno=%d)\n",
+                result, saved_errno);
+        return 1;
+    }
+    if (read_text(DELEGATE_LIMIT, value, sizeof(value)) < 0 ||
+        strcmp(value, "64\n") != 0) {
+        fprintf(stderr, "FAIL | rejected write changed the delegated root limit\n");
+        return 1;
+    }
+    return 0;
+}
+
+static void test_nsdelegate_limit(void)
+{
+    int result = mkdir(DELEGATE_PATH, 0755);
+    CHECK(result == 0, "create isolated nsdelegate cgroup");
+    if (result != 0) {
+        return;
+    }
+    result = mount(NULL, CGROUP2_PATH, NULL, MS_REMOUNT, "nsdelegate");
+    CHECK(result == 0, "enable nsdelegate on the test mount");
+    if (result == 0) {
+        result = write_text(DELEGATE_LIMIT, "64");
+        CHECK(result == 0, "initial namespace can write the test cgroup limit");
+        if (result == 0) {
+            expect_text(DELEGATE_LIMIT, "64\n", "authorized limit is readable");
+            pid_t child = fork();
+            if (child == 0) {
+                _exit(check_delegated_limit());
+            }
+            int status = 0;
+            pid_t waited = -1;
+            if (child > 0) {
+                do {
+                    waited = waitpid(child, &status, 0);
+                } while (waited < 0 && errno == EINTR);
+            }
+            CHECK(child > 0 && waited == child && WIFEXITED(status) &&
+                      WEXITSTATUS(status) == 0,
+                  "nsdelegate root pids.max is readable but rejects a write without changing");
+            expect_text(DELEGATE_LIMIT, "64\n", "parent reads unchanged limit");
+        }
+        CHECK(mount(NULL, CGROUP2_PATH, NULL, MS_REMOUNT, "") == 0,
+              "restore the test mount options");
+    }
+    CHECK(rmdir(DELEGATE_PATH) == 0, "remove the nsdelegate test cgroup");
 }
 
 int main(void)
@@ -410,6 +484,7 @@ int main(void)
           "migration back preserves ancestor pids.peak");
     CHECK(read_number(NESTED_CHILD_PATH "/pids.peak") == 2,
           "migration back preserves leaf pids.peak");
+    test_nsdelegate_limit();
 
     printf("------------------------------------------------\n");
     printf("  DONE: %d pass, %d fail\n", pass_count, fail_count);

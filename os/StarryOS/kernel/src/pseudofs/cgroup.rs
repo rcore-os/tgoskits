@@ -317,25 +317,14 @@ impl OpenedFileIo for OpenedCgroupControl {
         let nsdelegate = NSDELEGATE.load(Ordering::Acquire);
         if let Some(opener) = &self.procs {
             let writer = crate::task::current_user_task();
-            let writer_root = nsdelegate.then(|| delegated_root(&writer)).flatten();
-            // Starry's nsdelegate is stricter than the Linux ABI: both the
-            // opened scope and the writing task's scope constrain migration.
-            // The writer's identity is not used for the POSIX write check.
-            let roots = [opener.root.as_deref(), writer_root.as_deref()];
-            let both;
-            let scopes: &[_] = match (nsdelegate, &roots) {
-                (true, [Some(opener), Some(writer)]) => {
-                    both = [*opener, *writer];
-                    &both
-                }
-                (true, [Some(root), None] | [None, Some(root)]) => core::slice::from_ref(root),
-                _ => &[],
-            };
+            // The opened file carries cgroup authority. The current task is
+            // still needed to resolve the PID in the writer's PID namespace.
+            let root = opener.root.as_deref().filter(|_| nsdelegate);
             crate::cgroup::write_procs(
                 &writer,
                 self.control.cgroup.clone(),
                 buf,
-                scopes,
+                root.as_slice(),
                 &opener.cred,
             )?;
             return Ok(buf.len());
