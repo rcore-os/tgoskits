@@ -338,11 +338,9 @@ unsafe fn drm_connector_init_only(
         mutex_init(core::ptr::addr_of_mut!((*connector).mutex));
         mutex_init(core::ptr::addr_of_mut!((*connector).cec.mutex));
         mutex_init(core::ptr::addr_of_mut!((*connector).eld_mutex));
-        mutex_init(core::ptr::addr_of_mut!((*connector).edid_override_mutex));
         mutex_init(core::ptr::addr_of_mut!((*connector).hdmi.infoframes.lock));
         mutex_init(core::ptr::addr_of_mut!((*connector).hdmi_audio.lock));
 
-        (*connector).edid_blob_ptr = core::ptr::null_mut();
         (*connector).epoch_counter = 0;
         (*connector).tile_blob_ptr = core::ptr::null_mut();
         (*connector).status = CONNECTOR_STATUS_UNKNOWN;

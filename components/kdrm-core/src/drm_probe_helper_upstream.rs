@@ -23,7 +23,8 @@ use crate::{
     drm_modeset_lock_types::DrmModesetAcquireCtx,
     uapi_drm_consts::{
         DRM_MODE_CONNECTOR_DISPLAYPORT, DRM_MODE_FLAG_3D_MASK, DRM_MODE_FLAG_DBLSCAN,
-        DRM_MODE_FLAG_INTERLACE, DRM_MODE_TYPE_USERDEF,
+        DRM_MODE_FLAG_INTERLACE, DRM_MODE_FLAG_NHSYNC, DRM_MODE_FLAG_NVSYNC, DRM_MODE_FLAG_PHSYNC,
+        DRM_MODE_FLAG_PVSYNC, DRM_MODE_TYPE_DRIVER, DRM_MODE_TYPE_USERDEF,
     },
 };
 
@@ -429,21 +430,58 @@ unsafe fn drm_helper_probe_add_cmdline_mode(connector: *mut DrmConnector) -> i32
 unsafe fn drm_helper_probe_get_modes(connector: *mut DrmConnector) -> i32 {
     // SAFETY: `connector` is valid per caller preconditions. If `helper_private` is non-null,
     // it points to a valid `DrmConnectorHelperFuncs` with an optional `get_modes` hook.
-    // `drm_edid_override_connector_update` operates on the live connector.
-    unsafe {
-        let funcs: *mut DrmConnectorHelperFuncs = (*connector).helper_private;
-        if funcs.is_null() || (*funcs).get_modes.is_none() {
-            return 0;
+    let get_modes = unsafe { (*connector).helper_private.as_ref() }.and_then(|ops| ops.get_modes);
+    // SAFETY: The caller retains the connector throughout the driver probe.
+    get_modes.map_or(0, |get| unsafe { get(connector) }.max(0))
+}
+
+/// VESA DMT timings within the two fallback limits used by connector probing
+/// (1024x768 or 640x480, at most 61 Hz). Native output modes take precedence.
+///
+/// # Safety
+/// The caller holds the live connector's mode list lock.
+unsafe fn add_fallback_modes(connector: *mut DrmConnector, max_width: u16, max_height: u16) -> i32 {
+    use crate::drm_modes_upstream::{drm_mode_create, drm_mode_probed_add, drm_mode_set_name};
+
+    const POSITIVE: u32 = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC;
+    const NEGATIVE: u32 = DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC;
+    // Pixel clock in kHz, horizontal and vertical active/sync start/sync end/total, polarity.
+    let timings = [
+        (25175, [640, 656, 752, 800], [480, 490, 492, 525], NEGATIVE),
+        (36000, [800, 824, 896, 1024], [600, 601, 603, 625], POSITIVE),
+        (40000, [800, 840, 968, 1056], [600, 601, 605, 628], POSITIVE),
+        (33750, [848, 864, 976, 1088], [480, 486, 494, 517], POSITIVE),
+        (
+            65000,
+            [1024, 1048, 1184, 1344],
+            [768, 771, 777, 806],
+            NEGATIVE,
+        ),
+    ];
+    let mut count = 0;
+    for (clock, horizontal, vertical, flags) in timings {
+        if horizontal[0] > max_width || vertical[0] > max_height {
+            continue;
         }
-        let mut count = (*funcs).get_modes.unwrap()(connector);
-        if count < 0 {
-            count = 0;
+        // SAFETY: The device is live and the new mode is exclusively owned
+        // until it is linked into the connector's list below.
+        let Some(mode) = (unsafe { drm_mode_create((*connector).dev).as_mut() }) else {
+            continue;
+        };
+        mode.r#type = DRM_MODE_TYPE_DRIVER as u8;
+        mode.status = MODE_OK;
+        mode.clock = clock;
+        [mode.hdisplay, mode.hsync_start, mode.hsync_end, mode.htotal] = horizontal;
+        [mode.vdisplay, mode.vsync_start, mode.vsync_end, mode.vtotal] = vertical;
+        mode.flags = flags;
+        // SAFETY: The initialized mode transfers to the locked connector.
+        unsafe {
+            drm_mode_set_name(mode);
+            drm_mode_probed_add(connector, mode);
         }
-        if count == 0 && (*connector).status == CONNECTOR_STATUS_CONNECTED {
-            count = crate::drm_edid_upstream::drm_edid_override_connector_update(connector);
-        }
-        count
+        count += 1;
     }
+    count
 }
 
 /// # Safety
@@ -491,10 +529,6 @@ unsafe fn __drm_helper_update_and_validate(
                 continue;
             }
             (*mode).status = drm_mode_validate_flag(mode, allowed_flags);
-            if (*mode).status != MODE_OK {
-                continue;
-            }
-            (*mode).status = crate::drm_modes_upstream::drm_mode_validate_ycbcr420(mode, connector);
             if (*mode).status != MODE_OK {
                 continue;
             }
@@ -603,10 +637,6 @@ pub unsafe extern "C" fn drm_helper_probe_single_connector_modes(
         if status as u32 == CONNECTOR_STATUS_DISCONNECTED {
             // SAFETY: `connector` and `dev` are valid and live; pruning modes operates on `connector->modes`.
             unsafe {
-                crate::drm_edid_upstream::drm_connector_update_edid_property(
-                    connector,
-                    core::ptr::null(),
-                );
                 crate::drm_modes_upstream::drm_mode_prune_invalid(
                     dev,
                     core::ptr::addr_of_mut!((*connector).modes),
@@ -623,7 +653,7 @@ pub unsafe extern "C" fn drm_helper_probe_single_connector_modes(
                 || status as u32 == CONNECTOR_STATUS_UNKNOWN)
         {
             // SAFETY: `connector` is valid and live per caller preconditions.
-            count = unsafe { crate::drm_edid_upstream::drm_add_modes_noedid(connector, 1024, 768) };
+            count = unsafe { add_fallback_modes(connector, 1024, 768) };
             // SAFETY: `connector` is valid and live, so reading `connector_type` is sound.
             if unsafe { (*connector).connector_type as u32 == DRM_MODE_CONNECTOR_DISPLAYPORT } {
                 // SAFETY: `connector` is valid and live.
@@ -656,7 +686,7 @@ pub unsafe extern "C" fn drm_helper_probe_single_connector_modes(
             && unsafe { (*connector).connector_type as u32 == DRM_MODE_CONNECTOR_DISPLAYPORT }
         {
             // SAFETY: `connector` is valid and live.
-            count = unsafe { crate::drm_edid_upstream::drm_add_modes_noedid(connector, 640, 480) };
+            count = unsafe { add_fallback_modes(connector, 640, 480) };
             // SAFETY: `connector` is valid and live; `ctx` is our active acquire context.
             let ret =
                 unsafe { __drm_helper_update_and_validate(connector, max_x, max_y, &mut ctx) };

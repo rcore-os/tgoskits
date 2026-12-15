@@ -24,7 +24,6 @@ pub mod dma_fence_unwrap;
 pub mod dma_resv;
 pub mod fields;
 pub mod gem_memory;
-pub mod i2c;
 pub mod iopoll;
 pub mod irq_work;
 pub mod kernel_core;

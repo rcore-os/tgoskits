@@ -35,11 +35,10 @@ use crate::{
         DRM_MODE_PANEL_ORIENTATION_UNKNOWN, DRM_MODE_TV_MODE_MONOCHROME, DRM_MODE_TV_MODE_NTSC,
         DRM_MODE_TV_MODE_NTSC_443, DRM_MODE_TV_MODE_NTSC_J, DRM_MODE_TV_MODE_PAL,
         DRM_MODE_TV_MODE_PAL_M, DRM_MODE_TV_MODE_PAL_N, DRM_MODE_TV_MODE_SECAM, DrmCmdlineMode,
-        DrmConnector, DrmConnectorTvMode, DrmDisplayInfo,
+        DrmConnector, DrmConnectorTvMode,
     },
     drm_connector_upstream::drm_get_tv_mode_from_name,
     drm_device_types::DrmDevice,
-    drm_edid_upstream::{drm_match_cea_mode, drm_mode_fixup_1366x768},
     drm_modes_types::*,
     hdmi_types::{
         HDMI_PICTURE_ASPECT_4_3, HDMI_PICTURE_ASPECT_16_9, HDMI_PICTURE_ASPECT_64_27,
@@ -1351,25 +1350,6 @@ pub unsafe extern "C" fn drm_mode_validate_size(
     MODE_OK
 }
 
-// upstream: drm_modes.c drm_mode_validate_ycbcr420()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `mode` must point to a valid, properly aligned, and readable [`DrmDisplayMode`].
-/// - `connector` must point to a valid, properly aligned, and initialized [`DrmConnector`].
-pub unsafe extern "C" fn drm_mode_validate_ycbcr420(
-    mode: *const DrmDisplayMode,
-    connector: *mut DrmConnector,
-) -> DrmModeStatus {
-    // SAFETY: connector is a valid, properly aligned DrmConnector per caller contract.
-    let c = unsafe { &*connector };
-    // SAFETY: &c.display_info is a valid reference embedded in connector, and mode is valid per caller contract.
-    if !c.ycbcr_420_allowed && unsafe { drm_mode_is_420_only(&c.display_info, mode) } {
-        return MODE_NO_420;
-    }
-    MODE_OK
-}
-
 // upstream: drm_modes.c drm_mode_status_names[] (designated by MODE_* + 3)
 fn drm_mode_status_name(status: DrmModeStatus) -> Option<&'static core::ffi::CStr> {
     Some(match status {
@@ -2383,8 +2363,12 @@ pub unsafe extern "C" fn drm_mode_create_from_cmdline_mode(
     // valid for setting mode flags and CRTC info.
     unsafe {
         (*mode).r#type |= DRM_MODE_TYPE_USERDEF as u8;
-        if c.xres == 1366 {
-            drm_mode_fixup_1366x768(mode);
+        // CVT and GTF round the common 1366x768 panel width to 1368.
+        if c.xres == 1366 && (*mode).hdisplay == 1368 && (*mode).vdisplay == 768 {
+            (*mode).hdisplay = 1366;
+            (*mode).hsync_start -= 1;
+            (*mode).hsync_end -= 1;
+            drm_mode_set_name(mode);
         }
         drm_mode_set_crtcinfo(mode, CRTC_INTERLACE_HALVE_V as i32);
     }
@@ -2504,58 +2488,6 @@ pub unsafe extern "C" fn drm_mode_convert_umode(
     // SAFETY: out is a valid, initialized DrmDisplayMode.
     unsafe { drm_mode_set_crtcinfo(out, CRTC_INTERLACE_HALVE_V as i32) };
     0
-}
-
-// upstream: drm_modes.c drm_mode_is_420_only(): test_bit(vic, y420_vdb_modes)
-#[inline]
-fn test_bit_vic(vic: u8, bitmap: &[u64; 4]) -> bool {
-    (bitmap[(vic / 64) as usize] >> (vic % 64)) & 1 != 0
-}
-
-// upstream: drm_modes.c drm_mode_is_420_only()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `display` must point to a valid, properly aligned, readable [`DrmDisplayInfo`].
-/// - `mode` must point to a valid, properly aligned, readable [`DrmDisplayMode`].
-pub unsafe extern "C" fn drm_mode_is_420_only(
-    display: *const DrmDisplayInfo,
-    mode: *const DrmDisplayMode,
-) -> bool {
-    // SAFETY: mode points to a valid DrmDisplayMode readable per caller contract.
-    let vic = unsafe { drm_match_cea_mode(mode) };
-    // SAFETY: display points to a valid DrmDisplayInfo readable per caller contract.
-    test_bit_vic(vic, unsafe { &(*display).hdmi.y420_vdb_modes })
-}
-
-// upstream: drm_modes.c drm_mode_is_420_also()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `display` must point to a valid, properly aligned, readable [`DrmDisplayInfo`].
-/// - `mode` must point to a valid, properly aligned, readable [`DrmDisplayMode`].
-pub unsafe extern "C" fn drm_mode_is_420_also(
-    display: *const DrmDisplayInfo,
-    mode: *const DrmDisplayMode,
-) -> bool {
-    // SAFETY: mode points to a valid DrmDisplayMode readable per caller contract.
-    let vic = unsafe { drm_match_cea_mode(mode) };
-    // SAFETY: display points to a valid DrmDisplayInfo readable per caller contract.
-    test_bit_vic(vic, unsafe { &(*display).hdmi.y420_cmdb_modes })
-}
-
-// upstream: drm_modes.c drm_mode_is_420()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - `display` must point to a valid, properly aligned, readable [`DrmDisplayInfo`].
-/// - `mode` must point to a valid, properly aligned, readable [`DrmDisplayMode`].
-pub unsafe extern "C" fn drm_mode_is_420(
-    display: *const DrmDisplayInfo,
-    mode: *const DrmDisplayMode,
-) -> bool {
-    // SAFETY: Forwards display and mode to drm_mode_is_420_only and drm_mode_is_420_also.
-    unsafe { drm_mode_is_420_only(display, mode) || drm_mode_is_420_also(display, mode) }
 }
 
 // upstream: drm_modes.c drm_set_preferred_mode()
