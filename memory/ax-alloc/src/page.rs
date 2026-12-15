@@ -241,6 +241,38 @@ impl OwnedPages {
         self.storage.contiguous_segment(self.requested_pages)
     }
 
+    /// Returns the requested extent if all owned blocks form one linear view.
+    ///
+    /// Unlike [`Self::contiguous_segment`], this does not imply that the extent
+    /// can be released as one block. The original owner retains every block.
+    pub fn linear_extent(&self) -> Option<PageSegment> {
+        let first = self.segments().min_by_key(|part| part.physical_start)?;
+        let start = first.physical_start.as_usize();
+        let base = first.virtual_start.as_usize();
+        let size = self.requested_pages.checked_mul(PAGE_SIZE)?;
+        start.checked_add(size)?;
+        base.checked_add(size)?;
+        let mut covered = 0usize;
+        // The allocator owns disjoint blocks. Equal offsets in both views,
+        // containment and the total length therefore prove there are no holes,
+        // independent of the order in which the blocks were acquired.
+        for part in self.segments() {
+            let offset = part.physical_start.as_usize().checked_sub(start)?;
+            let len = part.page_count.get().checked_mul(PAGE_SIZE)?;
+            if offset.checked_add(len)? > size || part.virtual_start.as_usize() != base + offset {
+                return None;
+            }
+            covered = covered.checked_add(len)?;
+        }
+        if covered != size {
+            return None;
+        }
+        Some(PageSegment {
+            page_count: NonZeroUsize::new(self.requested_pages)?,
+            ..first
+        })
+    }
+
     /// Writes zeros over the requested pages.
     ///
     /// This is the initialization step for a fresh allocation. `&mut self` makes

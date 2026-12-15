@@ -215,26 +215,17 @@ fn allocate_arceos_ram(request: HostRamRequest) -> Option<HostRam> {
     let mut pages = modules::ax_alloc::global_allocator()
         .allocate_pages(page_request)
         .ok()?;
-    let mut segments: Vec<_> = pages.segments().collect();
-    segments.sort_unstable_by_key(|segment| segment.physical_start);
-    let segment = segments.first()?;
-    let physical = segment.physical_start.as_usize();
-    let virtual_start = segment.virtual_start.as_usize();
-    if !physical.is_multiple_of(request.physical_alignment())
-        || !virtual_start.is_multiple_of(request.virtual_alignment())
+    let segment = pages.linear_extent()?;
+    if !segment
+        .physical_start
+        .as_usize()
+        .is_multiple_of(request.physical_alignment())
+        || !segment
+            .virtual_start
+            .as_usize()
+            .is_multiple_of(request.virtual_alignment())
+        || segment.page_count != request.pages()
     {
-        return None;
-    }
-    let mut covered = 0;
-    for part in &segments {
-        if physical.checked_add(covered)? != part.physical_start.as_usize()
-            || virtual_start.checked_add(covered)? != part.virtual_start.as_usize()
-        {
-            return None;
-        }
-        covered = covered.checked_add(part.page_count.get().checked_mul(PAGE_SIZE_4K)?)?;
-    }
-    if covered != length {
         return None;
     }
     pages.zero();

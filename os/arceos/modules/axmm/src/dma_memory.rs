@@ -35,19 +35,24 @@ use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr};
 
 use crate::{
     AddrSpace, MmError, MmResult,
-    aspace::{DIRECT_MAP_WRITE_BACK_FLAGS, NonCacheableRecord, NonCacheableState, RecordInsertion},
+    aspace::{DIRECT_MAP_WRITE_BACK_FLAGS, DirectMapRecord, DirectMapState, RecordInsertion},
     kernel_aspace, kernel_aspace_initialized,
 };
 
+#[cfg(target_arch = "aarch64")]
+mod loan;
+#[cfg(target_arch = "aarch64")]
+pub use loan::LoanablePages;
+
 /// Registrations attempted before a contended record table is reported busy.
-const NON_CACHEABLE_RESERVE_ATTEMPTS: usize = 4;
+const DIRECT_MAP_RESERVE_ATTEMPTS: usize = 4;
 
 /// Direction of one direct-map attribute switch.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SwitchDirection {
-    /// Normal write-back to Normal non-cacheable, before a device is programmed.
-    ToNonCacheable,
-    /// Normal non-cacheable to Normal write-back, after every access stopped.
+    /// Leave the canonical write-back mapping.
+    FromWriteBack,
+    /// Restore write-back after external access stopped.
     ToWriteBack,
 }
 
@@ -82,11 +87,9 @@ enum RecordDisposition {
 /// are then still non-cacheable or in an unknown state.
 fn record_disposition(direction: SwitchDirection, outcome: &SwitchOutcome) -> RecordDisposition {
     match (direction, outcome) {
-        (SwitchDirection::ToNonCacheable, SwitchOutcome::Applied) => RecordDisposition::Keep,
-        (SwitchDirection::ToNonCacheable, SwitchOutcome::NotStarted(_)) => {
-            RecordDisposition::Forget
-        }
-        (SwitchDirection::ToNonCacheable, SwitchOutcome::Unconfirmed(_)) => {
+        (SwitchDirection::FromWriteBack, SwitchOutcome::Applied) => RecordDisposition::Keep,
+        (SwitchDirection::FromWriteBack, SwitchOutcome::NotStarted(_)) => RecordDisposition::Forget,
+        (SwitchDirection::FromWriteBack, SwitchOutcome::Unconfirmed(_)) => {
             RecordDisposition::Quarantine
         }
         (SwitchDirection::ToWriteBack, SwitchOutcome::Applied) => RecordDisposition::Forget,
@@ -103,14 +106,15 @@ fn apply_record_disposition(
     index: usize,
     direction: SwitchDirection,
     outcome: &SwitchOutcome,
+    external: DirectMapState,
 ) {
     match record_disposition(direction, outcome) {
         RecordDisposition::Keep => {
-            aspace.mark_non_cacheable(index, NonCacheableState::NonCacheable);
+            aspace.mark_direct_map(index, external);
         }
-        RecordDisposition::Forget => aspace.forget_non_cacheable(index),
+        RecordDisposition::Forget => aspace.forget_direct_map(index),
         RecordDisposition::Quarantine => {
-            aspace.mark_non_cacheable(index, NonCacheableState::Quarantined);
+            aspace.mark_direct_map(index, DirectMapState::Quarantined);
         }
     }
 }
@@ -224,7 +228,7 @@ impl NonCacheablePages {
             segment,
             size,
             &mut scratch.0,
-            SwitchDirection::ToNonCacheable,
+            SwitchDirection::FromWriteBack,
         ) {
             SwitchOutcome::Applied => Ok(Self {
                 segment,
@@ -363,6 +367,24 @@ fn switch_direct_map_run(
     scratch: &mut LeafReplacementScratch<ArchPagingMeta>,
     direction: SwitchDirection,
 ) -> SwitchOutcome {
+    transition_direct_map(
+        segment,
+        size,
+        direction,
+        DirectMapState::NonCacheable,
+        |pt| replace_run(pt, segment, size, scratch, direction),
+    )
+}
+
+/// Serialize the descriptor change and its range registration together. A
+/// returning owner must claim the same kind of record it published.
+fn transition_direct_map(
+    segment: PageSegment,
+    size: usize,
+    direction: SwitchDirection,
+    external: DirectMapState,
+    change: impl FnOnce(&mut PageTable) -> Option<Result<(), LeafReplacementError>>,
+) -> SwitchOutcome {
     if !kernel_aspace_initialized() {
         return SwitchOutcome::NotStarted(MmError::BadState(
             "kernel address space is not initialized",
@@ -373,13 +395,13 @@ fn switch_direct_map_run(
     // the address-space lock: room for one more record is reserved outside it and
     // handed in. The block below owns the guard, so both the replaced table and
     // the unused reservation drop after the lock is released.
-    let mut spare: Option<Vec<NonCacheableRecord>> = None;
-    for _ in 0..NON_CACHEABLE_RESERVE_ATTEMPTS {
+    let mut spare: Option<Vec<DirectMapRecord>> = None;
+    for _ in 0..DIRECT_MAP_RESERVE_ATTEMPTS {
         let (outcome, replaced) = {
             let mut replaced = None;
             let mut aspace = kernel_aspace().lock_irqsave();
             let expected_flags = match direction {
-                SwitchDirection::ToNonCacheable => DIRECT_MAP_WRITE_BACK_FLAGS,
+                SwitchDirection::FromWriteBack => DIRECT_MAP_WRITE_BACK_FLAGS,
                 SwitchDirection::ToWriteBack => {
                     DIRECT_MAP_WRITE_BACK_FLAGS | MappingFlags::UNCACHED
                 }
@@ -391,10 +413,11 @@ fn switch_direct_map_run(
             // preflight passed, so it never publishes a range it will not switch.
             let claimed = match direction {
                 SwitchDirection::ToWriteBack => {
-                    match aspace.claim_non_cacheable_restore(
+                    match aspace.claim_direct_map_restore(
                         segment.virtual_start,
                         segment.physical_start,
                         size,
+                        external,
                     ) {
                         Some(index) => Some(index),
                         None => {
@@ -404,15 +427,27 @@ fn switch_direct_map_run(
                             // therefore an invariant violation; the caller leaks
                             // the owner and no other range is created or changed.
                             return SwitchOutcome::NotStarted(MmError::BadState(
-                                "the non-cacheable DMA record of this run is gone",
+                                "the direct-map record of this run is gone",
                             ));
                         }
                     }
                 }
-                SwitchDirection::ToNonCacheable => None,
+                SwitchDirection::FromWriteBack => None,
             };
 
-            let preflight = preflight_direct_map_run(&aspace, segment, size, expected_flags);
+            let preflight = match (direction, external) {
+                #[cfg(target_arch = "aarch64")]
+                (SwitchDirection::ToWriteBack, DirectMapState::Withdrawn) => {
+                    // The leaf walker revalidates vacant slots in the original
+                    // root. There are no live mapping flags to compare here.
+                    if aspace.page_table_root() == ax_hal::KernelMmu::read_kernel_page_table() {
+                        Ok(())
+                    } else {
+                        Err(MmError::BadState("kernel translation root changed"))
+                    }
+                }
+                _ => preflight_direct_map_run(&aspace, segment, size, expected_flags),
+            };
             let index = match (claimed, preflight) {
                 (Some(index), Err(error)) => {
                     // The restore cannot even start, yet its leaves are still
@@ -422,19 +457,20 @@ fn switch_direct_map_run(
                         index,
                         direction,
                         &SwitchOutcome::NotStarted(error),
+                        external,
                     );
                     return SwitchOutcome::NotStarted(error);
                 }
                 (Some(index), Ok(())) => index,
                 (None, Err(error)) => return SwitchOutcome::NotStarted(error),
                 (None, Ok(())) => {
-                    let record = NonCacheableRecord::new(
+                    let record = DirectMapRecord::new(
                         segment.virtual_start,
                         segment.physical_start,
                         size,
-                        NonCacheableState::Switching,
+                        DirectMapState::Switching,
                     );
-                    match aspace.begin_non_cacheable(record, &mut spare) {
+                    match aspace.begin_direct_map_change(record, &mut spare) {
                         RecordInsertion::Registered {
                             index,
                             retired: table,
@@ -461,12 +497,7 @@ fn switch_direct_map_run(
                 }
             };
 
-            // SAFETY: the run is covered by whole live leaves of the kernel
-            // direct map in the root hardware currently loads, and no other
-            // linear kernel area or recorded range covers the same addresses or
-            // frames. Every agent that could still use the old attributes is
-            // excluded by the caller's proof, stated in `convert` and `release`.
-            let switched = replace_run(aspace.page_table_mut(), segment, size, scratch, direction);
+            let switched = change(aspace.page_table_mut());
             let outcome = match switched {
                 None => SwitchOutcome::NotStarted(MmError::Unsupported),
                 Some(Ok(())) => SwitchOutcome::Applied,
@@ -478,7 +509,7 @@ fn switch_direct_map_run(
                 }
             };
             // The record follows the descriptors it describes.
-            apply_record_disposition(&mut aspace, index, direction, &outcome);
+            apply_record_disposition(&mut aspace, index, direction, &outcome, external);
             (outcome, replaced)
         };
         drop(replaced);
@@ -504,12 +535,12 @@ fn replace_run(
         // `UNCACHED` is the only bit that separates Normal non-cacheable from
         // Normal write-back, so every other attribute is preserved.
         Ok(match direction {
-            SwitchDirection::ToNonCacheable => flags | MappingFlags::UNCACHED,
+            SwitchDirection::FromWriteBack => flags | MappingFlags::UNCACHED,
             SwitchDirection::ToWriteBack => flags & !MappingFlags::UNCACHED,
         })
     };
     let before_break = || match direction {
-        SwitchDirection::ToNonCacheable => publish_write_back_contents_for_device(start, size),
+        SwitchDirection::FromWriteBack => publish_write_back_contents_for_device(start, size),
         SwitchDirection::ToWriteBack => drain_non_cacheable_stores(),
     };
 
@@ -609,7 +640,7 @@ fn log_quarantine(segment: PageSegment, size: usize, cause: MmError) {
 }
 
 /// Reserves room for `needed` records outside the address-space lock.
-fn reserve_record_table(needed: usize) -> MmResult<Vec<NonCacheableRecord>> {
+fn reserve_record_table(needed: usize) -> MmResult<Vec<DirectMapRecord>> {
     let mut table = Vec::new();
     table.try_reserve(needed).map_err(|_| MmError::NoMemory)?;
     Ok(table)
@@ -705,15 +736,15 @@ mod tests {
         let unconfirmed = Unconfirmed(MmError::BadState("invalidation failed"));
 
         assert_eq!(
-            record_disposition(SwitchDirection::ToNonCacheable, &Applied),
+            record_disposition(SwitchDirection::FromWriteBack, &Applied),
             Keep
         );
         assert_eq!(
-            record_disposition(SwitchDirection::ToNonCacheable, &not_started),
+            record_disposition(SwitchDirection::FromWriteBack, &not_started),
             Forget
         );
         assert_eq!(
-            record_disposition(SwitchDirection::ToNonCacheable, &unconfirmed),
+            record_disposition(SwitchDirection::FromWriteBack, &unconfirmed),
             Quarantine
         );
 

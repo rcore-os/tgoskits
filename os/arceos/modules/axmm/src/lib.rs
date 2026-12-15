@@ -30,6 +30,8 @@ use ax_sync::RawSpinLock;
 
 #[cfg(feature = "copy")]
 pub use self::aspace::RootEntryShare;
+#[cfg(target_arch = "aarch64")]
+pub use self::dma_memory::LoanablePages;
 pub use self::{
     aspace::AddrSpace,
     dma_memory::NonCacheablePages,

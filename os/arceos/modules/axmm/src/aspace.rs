@@ -57,11 +57,14 @@ fn intervals_overlap(a_start: usize, a_size: usize, b_start: usize, b_size: usiz
 /// State of one physical range whose kernel direct-map leaves are not
 /// write-back.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum NonCacheableState {
+pub(crate) enum DirectMapState {
     /// The address-space lock is inside a transaction over these leaves.
     Switching,
     /// The leaves are non-cacheable and one owner holds the pages.
     NonCacheable,
+    /// The host leaves were withdrawn for an exclusive external owner.
+    #[cfg(target_arch = "aarch64")]
+    Withdrawn,
     /// Either the attributes are unconfirmed, or the leaves are non-cacheable
     /// without a recoverable owner. The range must never be handed out again.
     Quarantined,
@@ -74,19 +77,19 @@ pub(crate) enum NonCacheableState {
 /// an unrelated virtual address, and a virtual interval can be reused for other
 /// frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct NonCacheableRecord {
+pub(crate) struct DirectMapRecord {
     pub(crate) vaddr: VirtAddr,
     pub(crate) paddr: PhysAddr,
     pub(crate) size: usize,
-    pub(crate) state: NonCacheableState,
+    pub(crate) state: DirectMapState,
 }
 
-impl NonCacheableRecord {
+impl DirectMapRecord {
     pub(crate) const fn new(
         vaddr: VirtAddr,
         paddr: PhysAddr,
         size: usize,
-        state: NonCacheableState,
+        state: DirectMapState,
     ) -> Self {
         Self {
             vaddr,
@@ -110,7 +113,7 @@ pub(crate) enum RecordInsertion {
     /// registration replaced and must be dropped after the lock is released.
     Registered {
         index: usize,
-        retired: Option<Vec<NonCacheableRecord>>,
+        retired: Option<Vec<DirectMapRecord>>,
     },
     /// The table has no room and cannot grow under the lock. The caller must
     /// reserve `needed` records outside the lock and retry.
@@ -125,11 +128,11 @@ pub(crate) enum RecordInsertion {
 /// Every other address space keeps this table empty, so the guard on the
 /// ordinary mapping paths costs one emptiness test.
 #[derive(Default)]
-pub(crate) struct NonCacheableTable {
-    records: Vec<NonCacheableRecord>,
+pub(crate) struct DirectMapTable {
+    records: Vec<DirectMapRecord>,
 }
 
-impl NonCacheableTable {
+impl DirectMapTable {
     fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
@@ -140,7 +143,7 @@ impl NonCacheableTable {
         vaddr: VirtAddr,
         size: usize,
         paddr: Option<PhysAddr>,
-    ) -> Option<&NonCacheableRecord> {
+    ) -> Option<&DirectMapRecord> {
         self.records
             .iter()
             .find(|record| record.intersects(vaddr, size, paddr))
@@ -151,13 +154,19 @@ impl NonCacheableTable {
     /// Returns `None` when no live record can be claimed. A record that exists in
     /// another state is quarantined here rather than reused: only a live record
     /// may start a restore.
-    fn claim_restore(&mut self, vaddr: VirtAddr, paddr: PhysAddr, size: usize) -> Option<usize> {
+    fn claim_restore(
+        &mut self,
+        vaddr: VirtAddr,
+        paddr: PhysAddr,
+        size: usize,
+        expected: DirectMapState,
+    ) -> Option<usize> {
         let index = self.exact(vaddr, paddr, size)?;
-        if self.state(index) != Some(NonCacheableState::NonCacheable) {
-            self.set_state(index, NonCacheableState::Quarantined);
+        if self.state(index) != Some(expected) {
+            self.set_state(index, DirectMapState::Quarantined);
             return None;
         }
-        self.set_state(index, NonCacheableState::Switching);
+        self.set_state(index, DirectMapState::Switching);
         Some(index)
     }
 
@@ -168,11 +177,11 @@ impl NonCacheableTable {
         })
     }
 
-    fn state(&self, index: usize) -> Option<NonCacheableState> {
+    fn state(&self, index: usize) -> Option<DirectMapState> {
         self.records.get(index).map(|record| record.state)
     }
 
-    fn set_state(&mut self, index: usize, state: NonCacheableState) {
+    fn set_state(&mut self, index: usize, state: DirectMapState) {
         if let Some(record) = self.records.get_mut(index) {
             record.state = state;
         }
@@ -188,15 +197,15 @@ impl NonCacheableTable {
     /// outside the lock with room for at least `len + 1` records.
     fn register(
         &mut self,
-        record: NonCacheableRecord,
-        spare: &mut Option<Vec<NonCacheableRecord>>,
+        record: DirectMapRecord,
+        spare: &mut Option<Vec<DirectMapRecord>>,
     ) -> RecordInsertion {
         if self
             .conflict(record.vaddr, record.size, Some(record.paddr))
             .is_some()
         {
             return RecordInsertion::Rejected(MmError::BadState(
-                "direct-map run overlaps a non-cacheable range",
+                "direct-map run overlaps a protected direct-map range",
             ));
         }
         self.insert(record, spare)
@@ -205,8 +214,8 @@ impl NonCacheableTable {
     /// Appends `record` once `register` accepted the range.
     fn insert(
         &mut self,
-        record: NonCacheableRecord,
-        spare: &mut Option<Vec<NonCacheableRecord>>,
+        record: DirectMapRecord,
+        spare: &mut Option<Vec<DirectMapRecord>>,
     ) -> RecordInsertion {
         let needed = self.records.len().saturating_add(1);
         if self.records.len() < self.records.capacity() {
@@ -260,7 +269,7 @@ pub struct AddrSpace {
     pt: PageTable,
     tlb_quarantine: TlbQuarantine,
     /// Physical ranges whose kernel direct-map leaves are not write-back.
-    non_cacheable: NonCacheableTable,
+    direct_map_records: DirectMapTable,
 }
 
 /// Borrowed capability for installing a bounded set of root page-table
@@ -348,7 +357,7 @@ impl AddrSpace {
 
     /// Borrows the page table for an internal transaction.
     ///
-    /// This deliberately bypasses the non-cacheable guard of the ordinary
+    /// This deliberately bypasses the direct-map guard of the ordinary
     /// mapping paths: the whole-leaf attribute switch has to reach the descriptors
     /// of a recorded range. Every other caller inherits the same obligations, and a
     /// mapping installed through this borrow is invisible to that guard.
@@ -491,12 +500,12 @@ impl AddrSpace {
             areas: MemorySet::new(),
             pt: PageTable::new(PagingAllocator).map_err(|_| MmError::NoMemory)?,
             tlb_quarantine: TlbQuarantine::new(),
-            non_cacheable: NonCacheableTable::default(),
+            direct_map_records: DirectMapTable::default(),
         })
     }
 
     /// Rejects a mapping or permission change that would touch a registered
-    /// non-cacheable direct-map range, whatever state its record is in.
+    /// protected direct-map range, whatever state its record is in.
     ///
     /// This is the whole guard of the ordinary mapping paths: a range recorded
     /// here may be reachable only through the non-cacheable leaves that the owner
@@ -505,61 +514,66 @@ impl AddrSpace {
     /// revoke. Only the kernel address space holds records, so a mapping made in
     /// another address space is not visible here and stays the caller's
     /// obligation.
-    fn reject_non_cacheable_mutation(
+    fn reject_direct_map_conflict(
         &self,
         vaddr: VirtAddr,
         size: usize,
         paddr: Option<PhysAddr>,
     ) -> MmResult {
-        if self.non_cacheable.is_empty() {
+        if self.direct_map_records.is_empty() {
             return Ok(());
         }
-        if self.non_cacheable.conflict(vaddr, size, paddr).is_some() {
+        if self
+            .direct_map_records
+            .conflict(vaddr, size, paddr)
+            .is_some()
+        {
             return Err(MmError::BadState(
-                "mutation overlaps a non-cacheable direct-map range",
+                "mutation overlaps a protected direct-map range",
             ));
         }
         Ok(())
     }
 
-    /// Registers a direct-map range that a held lock is switching to
-    /// non-cacheable.
+    /// Reserves a direct-map range before changing or withdrawing its leaves.
     ///
     /// Runs under the address-space lock and therefore never allocates: the only
     /// storage it may grow into is the caller's `spare` table, reserved outside
     /// the lock.
-    pub(crate) fn begin_non_cacheable(
+    pub(crate) fn begin_direct_map_change(
         &mut self,
-        record: NonCacheableRecord,
-        spare: &mut Option<Vec<NonCacheableRecord>>,
+        record: DirectMapRecord,
+        spare: &mut Option<Vec<DirectMapRecord>>,
     ) -> RecordInsertion {
-        self.non_cacheable.register(record, spare)
+        self.direct_map_records.register(record, spare)
     }
 
-    /// Claims the live non-cacheable record of this range for a restore.
+    /// Claims the live direct-map record of this range for a restore.
     ///
     /// A restore has to claim its record before it checks anything else, so that
     /// every later failure inside the same critical section can quarantine
     /// exactly this range. `None` therefore means either that the record is not
     /// live (it was quarantined here) or, which is an invariant violation, that a
     /// published owner's record disappeared.
-    pub(crate) fn claim_non_cacheable_restore(
+    pub(crate) fn claim_direct_map_restore(
         &mut self,
         vaddr: VirtAddr,
         paddr: PhysAddr,
         size: usize,
+        expected: DirectMapState,
     ) -> Option<usize> {
-        self.non_cacheable.claim_restore(vaddr, paddr, size)
+        self.direct_map_records
+            .claim_restore(vaddr, paddr, size, expected)
     }
 
     /// Moves one record to its new state under the address-space lock.
-    pub(crate) fn mark_non_cacheable(&mut self, index: usize, state: NonCacheableState) {
-        self.non_cacheable.set_state(index, state);
+    pub(crate) fn mark_direct_map(&mut self, index: usize, state: DirectMapState) {
+        self.direct_map_records.set_state(index, state);
     }
 
     /// Drops one record, so the range becomes ordinary memory again.
-    pub(crate) fn forget_non_cacheable(&mut self, index: usize) {
-        self.non_cacheable.remove(index);
+    pub(crate) fn forget_direct_map(&mut self, index: usize) {
+        self.direct_map_records.remove(index);
     }
 
     fn retry_tlb_quarantine(&mut self) -> MmResult {
@@ -662,7 +676,7 @@ impl AddrSpace {
         // A new linear mapping is the one path that can alias frames an owner
         // already switched to non-cacheable, including the overwrite fallback of
         // the generic I/O mapper.
-        self.reject_non_cacheable_mutation(start_vaddr, size, Some(start_paddr))?;
+        self.reject_direct_map_conflict(start_vaddr, size, Some(start_paddr))?;
 
         if unmap_overlap
             && self
@@ -757,10 +771,10 @@ impl AddrSpace {
         // Only a kernel address space with a recorded run pays for the scan, and
         // the list carries the frames themselves, so the guard sees the real
         // physical pages of every entry instead of one interval.
-        if !self.non_cacheable.is_empty() {
+        if !self.direct_map_records.is_empty() {
             let mut checked = start;
             for page in pages {
-                self.reject_non_cacheable_mutation(checked, PAGE_SIZE_4K, Some(*page))?;
+                self.reject_direct_map_conflict(checked, PAGE_SIZE_4K, Some(*page))?;
                 checked += PAGE_SIZE_4K;
             }
         }
@@ -1041,7 +1055,7 @@ impl AddrSpace {
         if !start.is_aligned_4k() || !is_aligned_4k(size) {
             return Err(MmError::InvalidInput("unmap range is not page aligned"));
         }
-        self.reject_non_cacheable_mutation(start, size, None)?;
+        self.reject_direct_map_conflict(start, size, None)?;
 
         let mut gather = TlbGather::new();
         let operation = self
@@ -1126,7 +1140,7 @@ impl AddrSpace {
             return Err(MmError::InvalidInput("protect range is not page aligned"));
         }
         // A permission change would rewrite the very attributes the owner holds.
-        self.reject_non_cacheable_mutation(start, size, None)?;
+        self.reject_direct_map_conflict(start, size, None)?;
 
         let mut gather = TlbGather::new();
         let operation = self
@@ -1143,9 +1157,9 @@ impl AddrSpace {
         // remaining statement about attributes the owner gave up confirming.
         // The kernel address space is a static that is never torn down, and no
         // user address space can hold a record.
-        if !self.non_cacheable.is_empty() {
+        if !self.direct_map_records.is_empty() {
             return Err(MmError::BadState(
-                "address space still holds a non-cacheable direct-map range",
+                "address space still holds a protected direct-map range",
             ));
         }
         let mut gather = TlbGather::new();
@@ -1293,13 +1307,8 @@ mod tests {
     const RUN: usize = 0xffff_8000_0000_0000;
     const PHYS: usize = 0x4000_0000;
 
-    fn record(
-        vaddr: usize,
-        paddr: usize,
-        size: usize,
-        state: NonCacheableState,
-    ) -> NonCacheableRecord {
-        NonCacheableRecord::new(
+    fn record(vaddr: usize, paddr: usize, size: usize, state: DirectMapState) -> DirectMapRecord {
+        DirectMapRecord::new(
             VirtAddr::from_usize(vaddr),
             PhysAddr::from_usize(paddr),
             size,
@@ -1309,7 +1318,7 @@ mod tests {
 
     /// Registers one record the way the address-space lock does: the table grows
     /// only into capacity the caller reserved before taking the lock.
-    fn record_run(table: &mut NonCacheableTable, run: NonCacheableRecord) -> usize {
+    fn record_run(table: &mut DirectMapTable, run: DirectMapRecord) -> usize {
         let mut spare = None;
         match table.register(run, &mut spare) {
             RecordInsertion::Registered { index, .. } => index,
@@ -1333,8 +1342,8 @@ mod tests {
 
     #[test]
     fn recorded_run_refuses_aliases_and_permission_changes() {
-        let mut table = NonCacheableTable::default();
-        let switched = record(RUN, PHYS, 2 * PAGE_SIZE_4K, NonCacheableState::NonCacheable);
+        let mut table = DirectMapTable::default();
+        let switched = record(RUN, PHYS, 2 * PAGE_SIZE_4K, DirectMapState::NonCacheable);
         record_run(&mut table, switched);
 
         // A conversion of the same frames through another direct-map address,
@@ -1343,12 +1352,7 @@ mod tests {
         let mut spare = None;
         assert!(matches!(
             table.register(
-                record(
-                    RUN + 0x1000,
-                    PHYS,
-                    PAGE_SIZE_4K,
-                    NonCacheableState::Switching
-                ),
+                record(RUN + 0x1000, PHYS, PAGE_SIZE_4K, DirectMapState::Switching),
                 &mut spare,
             ),
             RecordInsertion::Rejected(_)
@@ -1359,7 +1363,7 @@ mod tests {
                     0x2000,
                     PHYS + PAGE_SIZE_4K,
                     PAGE_SIZE_4K,
-                    NonCacheableState::Switching
+                    DirectMapState::Switching
                 ),
                 &mut spare,
             ),
@@ -1394,13 +1398,13 @@ mod tests {
 
     #[test]
     fn restore_frees_the_range_and_failure_keeps_the_guard() {
-        let mut table = NonCacheableTable::default();
-        let run = record(RUN, PHYS, PAGE_SIZE_4K, NonCacheableState::Switching);
+        let mut table = DirectMapTable::default();
+        let run = record(RUN, PHYS, PAGE_SIZE_4K, DirectMapState::Switching);
         let index = record_run(&mut table, run);
 
         // A restore starts from the live record and only from it.
-        table.set_state(index, NonCacheableState::NonCacheable);
-        assert_eq!(table.state(index), Some(NonCacheableState::NonCacheable));
+        table.set_state(index, DirectMapState::NonCacheable);
+        assert_eq!(table.state(index), Some(DirectMapState::NonCacheable));
         assert!(
             table
                 .conflict(run.vaddr, run.size, Some(run.paddr))
@@ -1417,13 +1421,13 @@ mod tests {
         );
         let again = record_run(
             &mut table,
-            record(RUN, PHYS, PAGE_SIZE_4K, NonCacheableState::Switching),
+            record(RUN, PHYS, PAGE_SIZE_4K, DirectMapState::Switching),
         );
         assert_eq!(again, 0);
 
         // A refused or unconfirmed restore keeps the range recorded, so no
         // conversion and no ordinary mapping may touch it again.
-        table.set_state(again, NonCacheableState::Quarantined);
+        table.set_state(again, DirectMapState::Quarantined);
         assert!(
             table
                 .conflict(run.vaddr, run.size, Some(run.paddr))
@@ -1432,7 +1436,7 @@ mod tests {
         let mut spare = None;
         assert!(matches!(
             table.register(
-                record(RUN, PHYS, PAGE_SIZE_4K, NonCacheableState::Switching),
+                record(RUN, PHYS, PAGE_SIZE_4K, DirectMapState::Switching),
                 &mut spare,
             ),
             RecordInsertion::Rejected(_)
@@ -1441,32 +1445,35 @@ mod tests {
 
     #[test]
     fn restore_claim_only_accepts_a_live_record() {
-        let mut table = NonCacheableTable::default();
-        let run = record(RUN, PHYS, PAGE_SIZE_4K, NonCacheableState::Switching);
+        let mut table = DirectMapTable::default();
+        let run = record(RUN, PHYS, PAGE_SIZE_4K, DirectMapState::Switching);
         let index = record_run(&mut table, run);
         let untouched = record(
             RUN + 0x10_0000,
             PHYS + 0x10_0000,
             PAGE_SIZE_4K,
-            NonCacheableState::NonCacheable,
+            DirectMapState::NonCacheable,
         );
         let untouched_index = record_run(&mut table, untouched);
 
         // A live record is claimed and marked as switching.
-        table.set_state(index, NonCacheableState::NonCacheable);
+        table.set_state(index, DirectMapState::NonCacheable);
         assert_eq!(
-            table.claim_restore(run.vaddr, run.paddr, run.size),
+            table.claim_restore(run.vaddr, run.paddr, run.size, DirectMapState::NonCacheable),
             Some(index)
         );
-        assert_eq!(table.state(index), Some(NonCacheableState::Switching));
+        assert_eq!(table.state(index), Some(DirectMapState::Switching));
 
         // A record that is not live cannot start a restore: it is quarantined
         // rather than reused, and no other range is touched.
-        assert_eq!(table.claim_restore(run.vaddr, run.paddr, run.size), None);
-        assert_eq!(table.state(index), Some(NonCacheableState::Quarantined));
+        assert_eq!(
+            table.claim_restore(run.vaddr, run.paddr, run.size, DirectMapState::NonCacheable),
+            None
+        );
+        assert_eq!(table.state(index), Some(DirectMapState::Quarantined));
         assert_eq!(
             table.state(untouched_index),
-            Some(NonCacheableState::NonCacheable)
+            Some(DirectMapState::NonCacheable)
         );
 
         // A range without a record reports the invariant violation and leaves the
@@ -1476,19 +1483,20 @@ mod tests {
                 VirtAddr::from_usize(0x1000),
                 PhysAddr::from_usize(0x2000),
                 PAGE_SIZE_4K,
+                DirectMapState::NonCacheable,
             ),
             None
         );
         assert_eq!(
             table.state(untouched_index),
-            Some(NonCacheableState::NonCacheable)
+            Some(DirectMapState::NonCacheable)
         );
     }
 
     #[test]
     fn record_table_grows_only_into_reserved_capacity() {
-        let mut table = NonCacheableTable::default();
-        let run = record(RUN, PHYS, PAGE_SIZE_4K, NonCacheableState::Switching);
+        let mut table = DirectMapTable::default();
+        let run = record(RUN, PHYS, PAGE_SIZE_4K, DirectMapState::Switching);
         let mut spare = None;
         assert!(matches!(
             table.register(run, &mut spare),
