@@ -225,6 +225,8 @@ define_options! {
     // ---- Socket level options (SO_*) ----
     ReuseAddress(bool),
     ReusePort(bool),
+    // Permit IPv4 broadcast destinations for datagram sends.
+    Broadcast(bool),
     Error(i32),
     DontRoute(bool),
     SendBuffer(usize),
