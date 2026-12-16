@@ -548,30 +548,60 @@ class ExplicitAxvisorCheckRoutingTests(unittest.TestCase):
         import os
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            # Keep inputs separate so the probe's helper directory cannot
+            # accidentally account for VM configs, prerequisites or assets.
             shared = root / 'test-suit/axvisor/common'
-            shared.mkdir(parents=True)
-            guest = shared / 'guest.toml'
+            guest = root / 'apps/axvisor/normal/demo/configs/guest.toml'
+            guest.parent.mkdir(parents=True)
             guest.write_text('[base]\nid=1\n')
-            probe = shared / 'probe.py'
-            probe.write_text('# fixture\n')
+            probe = shared / 'probes/probe.py'
+            probe.parent.mkdir(parents=True)
+            probe.write_text('import helper\n')
+            helper = probe.with_name('helper.py')
+            helper.touch()
+            asset = shared / 'assets/index.html'
+            asset.parent.mkdir()
+            asset.touch()
             preparation = shared / 'enter.toml'
-            preparation.write_text("[[shell_check_steps]]\nshell_cmd='prepare'\n")
+            preparation.write_text(
+                "[[shell_check_steps]]\nshell_cmd='prepare'\n"
+                "[host_http_probe]\nprobe_script='probes/probe.py'\nasset_dir='assets'\n"
+            )
             checks = []
             for identity in ('behavior-a', 'behavior-b'):
                 group = root / 'test-suit/axvisor/qemu/aarch64' / identity
                 (group / 'operation').mkdir(parents=True)
                 (group / 'build-aarch64-unknown-none-softfloat.toml').write_text(
-                    "target='aarch64-unknown-none-softfloat'\nvm_configs=['test-suit/axvisor/common/guest.toml']\n")
+                    "target='aarch64-unknown-none-softfloat'\n"
+                    f"vm_configs=['{guest.relative_to(root).as_posix()}']\n")
                 (group / 'qemu-aarch64.toml').write_text(
                     f"args=[]\nuefi=false\nfail_regex=[]\n[axbuild]\nid='{identity}'\nchecks=['operation/test.toml']\n")
-                relative = os.path.relpath(probe, group / 'operation')
-                (group / 'operation/test.toml').write_text(f"requires=['{os.path.relpath(preparation, group / 'operation')}']\n[host_http_probe]\nprobe_script='{relative}'\n")
+                relative = os.path.relpath(preparation, group / 'operation')
+                (group / 'operation/test.toml').write_text(f"requires=['{relative}']\n")
                 checks.append({'id': identity, 'name': identity, 'command': 'fixture', 'suite': [
                     {'kind': 'axvisor-qemu', 'arch': 'aarch64', 'cases': [identity]}]})
-            ci_suite.validate_suite_catalog(root, checks)
-            for source in (guest, probe, preparation):
-                rows = ci_suite.resolve_suite_selections(root, checks, [source.relative_to(root).as_posix()])
-                self.assertEqual({row.template_id for row in rows}, {'behavior-a', 'behavior-b'})
+            unrelated = guest.with_name('independent.toml')
+            unrelated.touch()
+            registration = {'kind': 'axvisor-qemu', 'arch': 'aarch64',
+                            'paths': [unrelated.relative_to(root).as_posix()]}
+            external = {'id': 'external', 'name': 'External', 'command': 'run external',
+                        'suite': [registration]}
+            catalog = [*checks, external]
+            ci_suite.validate_suite_catalog(root, catalog)
+            for source in (guest, preparation, probe, helper, asset):
+                with self.subTest(changed=source):
+                    rows = ci_suite.resolve_suite_selections(
+                        root, catalog, [source.relative_to(root).as_posix()]
+                    )
+                    self.assertEqual({row.template_id for row in rows}, {'behavior-a', 'behavior-b'})
+
+            for prefix in (guest.parent, preparation, probe, helper, asset):
+                with self.subTest(external=prefix):
+                    path = prefix.relative_to(root).as_posix()
+                    registration['paths'] = [path]
+                    with self.assertRaises(ci_suite.SuiteRouteError) as caught:
+                        ci_suite.validate_suite_catalog(root, catalog)
+                    self.assertIn(f"check 'external' suite path `{path}` overlaps", str(caught.exception))
 
 
 class ExternalSuitePathTests(unittest.TestCase):

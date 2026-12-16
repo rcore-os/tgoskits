@@ -56,7 +56,9 @@ arch = "x86_64"
 
 `kind` 必须属于 `ci_suite.py` 的 `SUPPORTED_SUITE_KINDS`。QEMU 注册要求 `arch`，board 注册要求 `board`；`cases` 可以限制覆盖的 case。注册用于把套件路径映射到已有运行能力，不只是给 Actions 增加一个标签。
 
-无法由 `qemu-<arch>.toml`、`board-<board>.toml` 或 build wrapper 发现的独立脚本，可以在对应的 `[[check.suite]]` 注册中声明 `paths`。每个元素是规范化的仓库相对路径前缀，可以指向共享根目录或架构专属文件，并且在加载清单时必须存在。路径必须位于 CI 识别的测试套件根目录内，不能落在 Starry NixOS 手工目录，也不能与常规 runtime case 的目录或配置文件重叠，避免注册无法由影响分析触发或遮蔽普通用例。命中路径的变更跳过常规 runtime case discovery，直接选择该注册所属检查并执行它的完整 `command`；同一注册不能同时声明 `paths` 和 `cases`，`ktest-*` 与 `starry-app-*` 注册已经拥有各自的路径字段，也不能再声明 `paths`。
+无法由 `qemu-<arch>.toml`、`board-<board>.toml` 或构建包装目录发现的独立脚本，可以在对应的 `[[check.suite]]` 中声明 `paths`。每个元素是规范化的仓库相对路径前缀，可以指向共享根目录或架构专属文件。命中后，CI 跳过普通用例发现，直接执行所属检查的完整 `command`。同一注册不能同时声明 `paths` 和 `cases`，`ktest-*` 与 `starry-app-*` 也不能声明 `paths`。
+
+`validate_suite_catalog()` 要求路径存在、位于 CI 识别的测试套件根目录内，且不在 Starry NixOS 手工运行目录中。为防止增量检查漏掉普通用例，外部路径也不能与普通用例的目录、配置或递归引用的输入重叠。例如，即使 `vm_configs` 指向用例目录外的共享配置，也不能把该配置或其父目录注册给外部脚本。`requires` 引入的前置步骤、探针脚本所在目录和 `asset_dir` 指定的资源目录同样受保护。
 
 ```toml
 [[check]]

@@ -5,6 +5,7 @@ import re
 import tomllib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -319,63 +320,49 @@ def _is_manual_suite_path(path: Path) -> bool:
 def _ordinary_suite_paths(
     workspace_root: Path,
     registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
-    runtime_cases: Sequence[_RuntimeCase],
-) -> list[Path]:
+    runtime_cases: Iterable[_RuntimeCase],
+) -> Iterable[Path]:
     """Paths whose changes already route through ordinary suite discovery."""
-    owned: list[Path] = []
-
-    def add(path: Path) -> None:
-        try:
-            owned.append(path.relative_to(workspace_root))
-        except ValueError:
-            pass
-
-    for runtime_case in runtime_cases:
-        for path in (
-            runtime_case.case_dir,
-            runtime_case.wrapper_dir,
-            runtime_case.runtime_config,
-            runtime_case.build_config,
-        ):
-            add(path)
+    for case in runtime_cases:
+        yield case.case_dir.relative_to(workspace_root)
+        yield case.wrapper_dir.relative_to(workspace_root)
+        for source in _runtime_input_paths(case, workspace_root):
+            if source.is_relative_to(workspace_root):
+                yield source.relative_to(workspace_root)
     for group, marker in (
         ("cpu", "normal/suite.toml"),
         ("drivers", "suite.toml"),
     ):
         relative = SUITE_ROOTS["arceos"] / group
         if (workspace_root / relative / marker).is_file():
-            owned.append(relative)
+            yield relative
     for suite_manifest in sorted(
         (workspace_root / SUITE_ROOTS["arceos"]).glob("board-*/suite.toml")
     ):
-        owned.append(suite_manifest.parent.relative_to(workspace_root))
+        yield suite_manifest.parent.relative_to(workspace_root)
     starry_common = SUITE_ROOTS["starry"] / "common"
     if (workspace_root / starry_common).is_dir():
-        owned.append(starry_common)
+        yield starry_common
     for _check, registration in registrations:
         if registration["kind"] in STARRY_APP_SUITE_KINDS:
             for case in registration.get("cases", ()):
-                owned.append(STARRY_APP_SUITE_ROOT / case)
+                yield STARRY_APP_SUITE_ROOT / case
         if registration["kind"] in KTEST_SUITE_KINDS:
             for config in _ktest_declared_paths(registration):
                 if config.is_absolute() or ".." in config.parts:
                     continue
-                owned.append(config)
-                owned.append(config.parent)
-    return owned
+                yield config
+                yield config.parent
 
 
 def _validate_external_suite_paths_do_not_shadow(
-    check: dict[str, Any],
-    registration: dict[str, Any],
-    ordinary_paths: Sequence[Path],
+    external_paths: dict[Path, str], ordinary_paths: Iterable[Path],
 ) -> None:
-    for value in registration["paths"]:
-        path = Path(value)
-        for owned in ordinary_paths:
+    for owned in ordinary_paths:
+        for path, check_id in external_paths.items():
             if _is_prefix(path, owned) or _is_prefix(owned, path):
                 raise SuiteRouteError(
-                    f"check '{check['id']}' suite path `{value}` overlaps "
+                    f"check '{check_id}' suite path `{path.as_posix()}` overlaps "
                     f"ordinary suite path `{owned.as_posix()}`"
                 )
 
@@ -384,10 +371,14 @@ def validate_suite_catalog(
     workspace_root: Path,
     checks: Sequence[dict[str, Any]],
 ) -> None:
+    workspace_root = workspace_root.resolve()
     registrations = _suite_registrations(checks)
+    external_paths: dict[Path, str] = {}
     for check, registration in registrations:
         if "paths" in registration:
             _validate_external_suite_registration(workspace_root, check, registration)
+            for value in registration["paths"]:
+                external_paths.setdefault(Path(value), check["id"])
     _validate_starry_app_registrations(workspace_root, registrations)
     arceos_runtime_cases = _discover_runtime_cases(
         workspace_root / SUITE_ROOTS["arceos"], "arceos"
@@ -400,20 +391,13 @@ def validate_suite_catalog(
         ),
         "axvisor": _discover_os_runtime_cases(workspace_root, "axvisor"),
     }
-    ordinary_paths = _ordinary_suite_paths(
-        workspace_root,
-        registrations,
-        [
-            *arceos_runtime_cases,
-            *discovered["starry"],
-            *discovered["axvisor"],
-        ],
-    )
+    if external_paths:
+        cases = chain(arceos_runtime_cases, discovered["starry"], discovered["axvisor"])
+        _validate_external_suite_paths_do_not_shadow(
+            external_paths, _ordinary_suite_paths(workspace_root, registrations, cases)
+        )
     for check, registration in registrations:
         if "paths" in registration:
-            _validate_external_suite_paths_do_not_shadow(
-                check, registration, ordinary_paths
-            )
             continue
         kind = registration["kind"]
         if kind in STARRY_APP_SUITE_KINDS:
@@ -1219,8 +1203,8 @@ def _discover_runtime_cases(root: Path, os_name: str) -> list[_RuntimeCase]:
     return cases
 
 
-def _references_runtime_input(case: _RuntimeCase, changed: Path, workspace_root: Path) -> bool:
-    """Route shared declared files to every consumer, independent of folder names."""
+def _runtime_input_paths(case: _RuntimeCase, workspace_root: Path) -> Iterable[Path]:
+    """Yield the files and directory prefixes used by both routing and validation."""
     pending = [case.runtime_config, case.build_config]
     sidecar = case.case_dir / "host-initramfs.toml"
     if sidecar.is_file():
@@ -1232,21 +1216,17 @@ def _references_runtime_input(case: _RuntimeCase, changed: Path, workspace_root:
             continue
         seen.add(source)
         if source.is_dir():
-            if _is_prefix(changed.resolve(), source):
-                return True
+            yield source
             continue
         if not source.is_file():
             continue
-        if changed.resolve() == source:
-            return True
         if source.suffix != ".toml":
-            # A probe may import helpers alongside itself. Conservatively keep
-            # that explicitly referenced helper directory in its consumer set.
-            if _is_prefix(changed.resolve(), source.parent):
-                return True
+            # A probe may import helpers alongside itself.
+            yield source.parent
             continue
+        yield source
         document = _toml_document(source)
-        if source == case.runtime_config.resolve() and case.check is not None:
+        if case.check is not None and source == case.runtime_config.resolve():
             pending.append(case.check)
         else:
             for entry in document.get("axbuild", {}).get("checks", []):
@@ -1261,14 +1241,17 @@ def _references_runtime_input(case: _RuntimeCase, changed: Path, workspace_root:
         assets = document.get("host_http_probe", {}).get("asset_dir")
         if assets:
             pending.append(source.parent / assets)
-    return False
 
 
 def _matching_runtime_cases(
     cases: Sequence[_RuntimeCase], path: Path, workspace_root: Path | None = None,
 ) -> list[_RuntimeCase]:
     if workspace_root is not None:
-        dependencies = [case for case in cases if _references_runtime_input(case, path, workspace_root)]
+        changed = path.resolve()
+        dependencies = [
+            case for case in cases
+            if any(_is_prefix(changed, source) for source in _runtime_input_paths(case, workspace_root))
+        ]
         if dependencies:
             return dependencies
 
