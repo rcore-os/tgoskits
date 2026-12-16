@@ -1,0 +1,294 @@
+//! Pure-safe terminal capability query responder and incremental ANSI/UTF-8 stream decoder.
+
+/// Incremental scanner for terminal capability queries emitted by Ink / xterm TUIs.
+#[derive(Default)]
+pub struct QueryResponder {
+    pending: Vec<u8>,
+    pub queries_answered: usize,
+}
+
+impl QueryResponder {
+    /// Feeds raw PTY master bytes and returns any terminal query responses to write back.
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(chunk);
+        let mut replies = Vec::new();
+        let mut i = 0;
+
+        while i < self.pending.len() {
+            if self.pending[i] != 0x1b {
+                i += 1;
+                continue;
+            }
+            let rem = &self.pending[i..];
+            if rem.len() < 2 {
+                break;
+            }
+            match rem[1] {
+                b'[' => {
+                    let Some(end) = find_csi_end(rem) else {
+                        if rem.len() <= 32 {
+                            break;
+                        }
+                        i += 2;
+                        continue;
+                    };
+                    let seq = &rem[..=end];
+                    if let Some(reply) = csi_query_reply(seq) {
+                        replies.extend_from_slice(reply);
+                        self.queries_answered += 1;
+                    }
+                    i += end + 1;
+                }
+                b']' => {
+                    let Some(end) = find_osc_end(rem) else {
+                        if rem.len() <= 32 {
+                            break;
+                        }
+                        i += 2;
+                        continue;
+                    };
+                    let seq = &rem[..=end];
+                    if let Some(reply) = osc_query_reply(seq) {
+                        replies.extend_from_slice(reply);
+                        self.queries_answered += 1;
+                    }
+                    i += end + 1;
+                }
+                _ => {
+                    i += 2;
+                }
+            }
+        }
+
+        if i > 0 {
+            self.pending.drain(..i);
+        }
+        replies
+    }
+}
+
+fn find_csi_end(seq: &[u8]) -> Option<usize> {
+    for (idx, &b) in seq.iter().enumerate().skip(2) {
+        if (0x40..=0x7E).contains(&b) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn find_osc_end(seq: &[u8]) -> Option<usize> {
+    let mut j = 2;
+    while j < seq.len() {
+        if seq[j] == 0x07 {
+            return Some(j);
+        }
+        if seq[j] == 0x1b && j + 1 < seq.len() && seq[j + 1] == b'\\' {
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn csi_query_reply(seq: &[u8]) -> Option<&'static [u8]> {
+    match seq {
+        b"\x1b[6n" => Some(b"\x1b[1;1R"),
+        b"\x1b[c" | b"\x1b[0c" => Some(b"\x1b[?62;c"),
+        b"\x1b[>c" | b"\x1b[>0c" => Some(b"\x1b[>0;0;0c"),
+        b"\x1b[?u" => Some(b"\x1b[?0u"),
+        _ => None,
+    }
+}
+
+fn osc_query_reply(seq: &[u8]) -> Option<&'static [u8]> {
+    if seq.starts_with(b"\x1b]10;?") {
+        Some(b"\x1b]10;rgb:ffff/ffff/ffff\x07")
+    } else if seq.starts_with(b"\x1b]11;?") {
+        Some(b"\x1b]11;rgb:0000/0000/0000\x07")
+    } else {
+        None
+    }
+}
+
+/// Append-only incremental ANSI escape & UTF-8 decoder.
+///
+/// Holds back incomplete trailing ANSI escape sequences and incomplete trailing UTF-8
+/// multi-byte runes so committed text in `output()` grows strictly monotonically and
+/// byte offsets saved via `output().len()` always remain valid char boundaries.
+#[derive(Default)]
+pub struct AnsiStream {
+    esc_buf: Vec<u8>,
+    utf8_buf: Vec<u8>,
+    output: String,
+}
+
+impl AnsiStream {
+    pub fn push(&mut self, chunk: &[u8]) {
+        self.esc_buf.extend_from_slice(chunk);
+        let mut i = 0;
+
+        while i < self.esc_buf.len() {
+            if self.esc_buf[i] != 0x1b {
+                self.utf8_buf.push(self.esc_buf[i]);
+                i += 1;
+                continue;
+            }
+            let rem = &self.esc_buf[i..];
+            if rem.len() < 2 {
+                break;
+            }
+            match rem[1] {
+                b'[' => {
+                    let Some(end) = find_csi_end(rem) else {
+                        if rem.len() <= 64 {
+                            break;
+                        }
+                        i += 2;
+                        continue;
+                    };
+                    i += end + 1;
+                }
+                b']' | b'P' | b'_' | b'^' => {
+                    let Some(end) = find_osc_end(rem) else {
+                        if rem.len() <= 256 {
+                            break;
+                        }
+                        i += 2;
+                        continue;
+                    };
+                    i += end + 1;
+                }
+                _ => {
+                    i += 2;
+                }
+            }
+        }
+
+        if i > 0 {
+            self.esc_buf.drain(..i);
+        }
+        self.flush_utf8(false);
+    }
+
+    pub fn finish(&mut self) {
+        self.flush_utf8(true);
+    }
+
+    pub fn output(&self) -> &str {
+        &self.output
+    }
+
+    fn flush_utf8(&mut self, force_eof: bool) {
+        let mut pos = 0;
+        while pos < self.utf8_buf.len() {
+            match std::str::from_utf8(&self.utf8_buf[pos..]) {
+                Ok(valid) => {
+                    self.output.push_str(valid);
+                    pos = self.utf8_buf.len();
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&self.utf8_buf[pos..pos + valid_up_to])
+                            .expect("valid UTF-8 prefix");
+                        self.output.push_str(valid);
+                        pos += valid_up_to;
+                    }
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            self.output.push('\u{FFFD}');
+                            pos += invalid_len;
+                        }
+                        None => {
+                            if force_eof {
+                                self.output.push('\u{FFFD}');
+                                pos = self.utf8_buf.len();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if pos > 0 {
+            self.utf8_buf.drain(..pos);
+        }
+    }
+}
+
+/// Safely slices `text` from `offset`, clamping to the nearest valid char boundary.
+pub fn slice_from_offset(text: &str, offset: usize) -> &str {
+    let mut start = offset.min(text.len());
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    &text[start..]
+}
+
+/// Checks whether `text` contains a maximal contiguous run of `U+2500` (`─`) of exact length `cols`.
+pub fn has_exact_rule_width(text: &str, cols: usize) -> bool {
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '─' {
+            run += 1;
+        } else {
+            if run == cols {
+                return true;
+            }
+            run = 0;
+        }
+    }
+    run == cols
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_responder_handles_split_escape_sequences() {
+        let mut r = QueryResponder::default();
+        assert!(r.feed(b"hello \x1b").is_empty());
+        assert!(r.feed(b"[6").is_empty());
+        assert_eq!(r.feed(b"n\x1b[?u"), b"\x1b[1;1R\x1b[?0u");
+        assert_eq!(r.queries_answered, 2);
+
+        assert_eq!(r.feed(b"\x1b[c\x1b[>0c"), b"\x1b[?62;c\x1b[>0;0;0c");
+        assert_eq!(r.queries_answered, 4);
+
+        assert!(r.feed(b"\x1b]11;").is_empty());
+        assert_eq!(r.feed(b"?\x1b\\"), b"\x1b]11;rgb:0000/0000/0000\x07");
+        assert_eq!(r.queries_answered, 5);
+    }
+
+    #[test]
+    fn ansi_stream_is_monotonic_across_split_utf8_and_escapes() {
+        let mut s = AnsiStream::default();
+        // Split 2-byte UTF-8 middle-dot (0xC2 0xB7) + 3-byte rule char (0xE2 0x94 0x80)
+        // across chunks along with a split CSI sequence.
+        s.push(b"\x1b[32mOK\x1b[0m \xc2");
+        let off1 = s.output().len();
+        assert_eq!(s.output(), "OK ");
+
+        s.push(b"\xb7\xe2\x94");
+        let off2 = s.output().len();
+        assert!(off2 >= off1);
+        assert_eq!(slice_from_offset(s.output(), off1), "·");
+
+        s.push(b"\x80\x1b]0;title\x07\x1b[?2004hL3_TURN1_ACK\x1b[?2004l");
+        assert_eq!(slice_from_offset(s.output(), off2), "─L3_TURN1_ACK");
+        assert_eq!(s.output(), "OK ·─L3_TURN1_ACK");
+    }
+
+    #[test]
+    fn exact_rule_width_distinguishes_100_from_120() {
+        let r120 = format!("top\n{}\nbottom\n", "─".repeat(120));
+        assert!(has_exact_rule_width(&r120, 120));
+        assert!(!has_exact_rule_width(&r120, 100));
+
+        let r100 = format!("top\n{}\nbottom\n", "─".repeat(100));
+        assert!(has_exact_rule_width(&r100, 100));
+        assert!(!has_exact_rule_width(&r100, 120));
+    }
+}
