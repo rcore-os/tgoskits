@@ -3831,7 +3831,7 @@ checksum = "80bb028c8b4148c9ee0cca68fcd9add6044e81d3619f48577ddf13a263d047a2"
 [[package]]
 name = "fitimage"
 version = "0.1.7"
-source = "git+https://github.com/ZR233/ostool.git?rev=cae5ad9a1002ce054ec83423dc117763e74efe00#cae5ad9a1002ce054ec83423dc117763e74efe00"
+source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -4369,7 +4369,7 @@ dependencies = [
 [[package]]
 name = "httpboot-protocol"
 version = "0.6.1"
-source = "git+https://github.com/ZR233/ostool.git?rev=cae5ad9a1002ce054ec83423dc117763e74efe00#cae5ad9a1002ce054ec83423dc117763e74efe00"
+source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
 dependencies = [
  "serde",
  "serde_json",
@@ -4900,7 +4900,7 @@ dependencies = [
 [[package]]
 name = "jkconfig"
 version = "0.2.5"
-source = "git+https://github.com/ZR233/ostool.git?rev=cae5ad9a1002ce054ec83423dc117763e74efe00#cae5ad9a1002ce054ec83423dc117763e74efe00"
+source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
 dependencies = [
  "anyhow",
  "cargo_metadata",
@@ -6060,7 +6060,7 @@ dependencies = [
 [[package]]
 name = "ostool"
 version = "0.33.0"
-source = "git+https://github.com/ZR233/ostool.git?rev=cae5ad9a1002ce054ec83423dc117763e74efe00#cae5ad9a1002ce054ec83423dc117763e74efe00"
+source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6103,7 +6103,7 @@ dependencies = [
 [[package]]
 name = "ostool-core"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/ostool.git?rev=cae5ad9a1002ce054ec83423dc117763e74efe00#cae5ad9a1002ce054ec83423dc117763e74efe00"
+source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6130,7 +6130,7 @@ dependencies = [
 [[package]]
 name = "ostool-serial"
 version = "0.2.2"
-source = "git+https://github.com/ZR233/ostool.git?rev=cae5ad9a1002ce054ec83423dc117763e74efe00#cae5ad9a1002ce054ec83423dc117763e74efe00"
+source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
 dependencies = [
  "futures-util",
  "httpboot-protocol 0.6.1",
@@ -6147,7 +6147,7 @@ dependencies = [
 [[package]]
 name = "ostool-service"
 version = "0.1.0"
-source = "git+https://github.com/ZR233/ostool.git?rev=cae5ad9a1002ce054ec83423dc117763e74efe00#cae5ad9a1002ce054ec83423dc117763e74efe00"
+source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9664,7 +9664,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "uboot-shell"
 version = "0.2.12"
-source = "git+https://github.com/ZR233/ostool.git?rev=cae5ad9a1002ce054ec83423dc117763e74efe00#cae5ad9a1002ce054ec83423dc117763e74efe00"
+source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
 dependencies = [
  "colored",
  "futures",

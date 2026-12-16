@@ -366,7 +366,8 @@ log = "0.4"
 loom = "0.7.2"
 # FIT ramdisks need a load property for Rockchip U-Boot (drivercraft/ostool#207).
 # HTTP Boot uploads must use the v7 protocol expected by ostool-server 0.10.
-ostool = { git = "https://github.com/ZR233/ostool.git", rev = "cae5ad9a1002ce054ec83423dc117763e74efe00" }
+# Temporary until the Studio board interfaces ship in a release (drivercraft/ostool#236).
+ostool = { git = "https://github.com/drivercraft/ostool.git", rev = "24c0338655b2659e7c1a57b325e114a924afd496" }
 riscv = { version = "0.16.1", default-features = false }
 sbi-rt = { version = "0.0.4", default-features = false }
 uefi = "0.37.0"

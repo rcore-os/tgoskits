@@ -23,7 +23,7 @@ Linux 下的构建、测试与运行会把命令、输出、进度和终态写�
 
 ## 1. 开发环境
 
-在 Linux 的 TGOSKits 根目录运行。准备项目固定工具链、x86_64 QEMU、StarryOS 的 [Qt 图形应用依赖](../../apps/starry/qt-calc/README.md)。交互操作需要包含 [Studio 服务](https://github.com/drivercraft/ostool/pull/234) 的 ostool CLI。先在配套 ostool 分支执行 `cargo build --locked -p ostool --bin ostool`，将其 `target/debug` 放到 PATH 最前面。
+在 Linux 的 TGOSKits 根目录运行。准备项目固定工具链、x86_64 QEMU、StarryOS 的 [Qt 图形应用依赖](../../apps/starry/qt-calc/README.md)。交互操作需要包含 [Studio 服务](https://github.com/drivercraft/ostool/pull/234) 的 ostool CLI。板卡表单需要 [板卡接口](https://github.com/drivercraft/ostool/pull/236)。先在 ostool 的 `24c0338` 提交执行 `cargo build --locked -p ostool --bin ostool`，将其 `target/debug` 放到 PATH 最前面。
 
 ### 1.1 检查环境与计划
 
