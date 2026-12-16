@@ -1,6 +1,6 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 
-use axfs_ng_vfs::{NodePermission, VfsError, VfsResult};
+use axfs_ng_vfs::{NodePermission, OpenAccess, VfsError, VfsResult};
 use ddebug::ControlFile;
 
 use super::SimpleFs;
@@ -11,14 +11,14 @@ use crate::{
 };
 
 pub struct DynDebugControlObj {
-    control: Mutex<ControlFile<DynamicDebugOps>>,
+    control: Arc<Mutex<ControlFile<DynamicDebugOps>>>,
     snapshot: Mutex<Option<Vec<u8>>>,
 }
 
 impl DynDebugControlObj {
     fn new(control: ControlFile<DynamicDebugOps>) -> Self {
         Self {
-            control: Mutex::new(control),
+            control: Arc::new(Mutex::new(control)),
             snapshot: Mutex::new(None),
         }
     }
@@ -34,11 +34,20 @@ impl DynDebugControlObj {
 }
 
 impl DirectRwFsFileOps for DynDebugControlObj {
+    fn open(&self, access: OpenAccess) -> VfsResult<Option<Self>> {
+        // Writers share the callsite configuration. Only readers need a
+        // private snapshot that survives independent reads at offset zero.
+        Ok(access.contains(OpenAccess::READ).then(|| Self {
+            control: self.control.clone(),
+            snapshot: Mutex::new(None),
+        }))
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let mut snapshot = self.snapshot.lock();
         if snapshot.is_none() || offset == 0 {
             let data = self.control.lock().read().unwrap_or_else(|_| String::new());
-            *snapshot = Some(data.into_bytes().to_vec());
+            *snapshot = Some(data.into_bytes());
         }
         let data = snapshot.as_ref().unwrap();
         if offset >= data.len() as u64 {
