@@ -23,13 +23,17 @@ struct IrqWorker {
 
 /// Starts the scheduler-owned deferred dispatcher on every eligible target.
 ///
+/// If any configured housekeeping CPU is offline, returns
+/// [`TaskError::NotReady`] without publishing a partial table. The caller
+/// can retry after online. Each installed worker pins its target thereafter.
+///
 /// A controller with separate EOI and deactivate operations supplies the
 /// local deactivation primitive. The worker keeps the hardware activation
 /// active while the callback runs, so a level cannot storm and an edge stays
 /// pending in the controller. An acknowledge is never moved to another CPU.
 pub fn start_threaded_irqs(complete: CompleteActivation) -> Result<(), TaskError> {
     WORKERS.get_or_try_init(|| {
-        let housekeeping = ax_task::sched::housekeeping_cpu_set()?;
+        let housekeeping = ax_task::sched::complete_housekeeping_set()?;
         let mut workers = Vec::with_capacity(housekeeping.topology_len());
         workers.resize_with(housekeeping.topology_len(), || None::<Arc<IrqWorker>>);
         for cpu in housekeeping.iter() {

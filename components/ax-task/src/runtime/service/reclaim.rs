@@ -65,7 +65,7 @@ pub fn start_deferred_task_work_service() -> Result<(), TaskError> {
     let system = runtime_task_system()?;
     system.begin_task_work_worker_install()?;
     let worker = match ThreadBuilder::new(String::from("ax-task-reaper"))
-        .affinity(system.housekeeping_cpu_span())
+        .affinity(system.housekeeping_cpu_span().clone())
         .spawn(task_work_service_entry)
     {
         Ok(worker) => worker,

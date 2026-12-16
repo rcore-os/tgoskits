@@ -275,6 +275,8 @@ fn idle_cpu_reservation_round_trip() {
     wait_for(|| boundary_handle.execution_reclaimed());
     boundary_handle.join().unwrap();
     offline_does_not_lock_global_mm();
+    #[cfg(target_arch = "aarch64")]
+    dispatch_after_reonline();
     current::set_current_thread_affinity(original).unwrap();
     println!("task_cpu_lifecycle: idle owner offline/online and reservation release OK");
 }
@@ -408,4 +410,48 @@ fn offline_waits_for_owner_publication(target: &ax_task::sched::CpuSet) {
         wait_for_idle_cycle(),
         "removing the timer veto must permit offline after both readers were released"
     );
+}
+
+#[cfg(target_arch = "aarch64")]
+fn dispatch_after_reonline() {
+    use ax_hal::irq::{
+        self, DeferredActivation, IrqAffinity, IrqRequest, IrqReturn, ThreadedRoute,
+    };
+    use ax_task::sched::{CpuId, CpuSet};
+
+    // Start last: a live, pinned dispatcher itself vetoes CPU offline.
+    ax_runtime::irq::start_threaded_irqs(|_| panic!("message has no active token")).unwrap();
+    let mut target = CpuSet::empty(ax_hal::cpu_num());
+    target.insert(CpuId::new(1));
+    ax_runtime::thread::creation_probe::request_idle_cpu_round_trip(1).unwrap();
+    assert!(
+        !wait_for_idle_cycle(),
+        "a pinned dispatcher must veto offline"
+    );
+    let observed = Arc::new(AtomicUsize::new(usize::MAX));
+    let handler = observed.clone();
+    // QEMU virt: use an otherwise unused SPI and inject a message through
+    // the same deferred queue used by the GIC top half.
+    let id = irq::resolve_irq_source(irq::IrqSource::AcpiGsi(100)).unwrap();
+    let request = IrqRequest::new(move |_| {
+        handler.store(ax_hal::percpu::this_cpu_id(), Ordering::Release);
+        IrqReturn::Handled
+    })
+    .affinity(IrqAffinity::Fixed(irq::CpuId(1)));
+    let handle = irq::request_irq(id, request).unwrap();
+    ax_runtime::thread::builder("reonline-irq".into())
+        .affinity(target)
+        .spawn(move || {
+            let _guard = ax_task::sync::IrqSaveGuard::new();
+            assert!(matches!(
+                ax_runtime::irq::publish_deferred_irq(id, DeferredActivation::Message),
+                Ok(ThreadedRoute::Queued(irq::CpuId(1)))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    wait_for(|| observed.load(Ordering::Acquire) != usize::MAX);
+    irq::free_irq(handle).unwrap();
+    assert_eq!(observed.load(Ordering::Acquire), 1);
 }

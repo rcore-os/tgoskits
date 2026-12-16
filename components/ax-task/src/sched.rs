@@ -60,6 +60,18 @@ pub fn housekeeping_cpu_set() -> Result<CpuSet, TaskError> {
     Ok(runtime_task_system()?.housekeeping_cpu_set())
 }
 
+/// Returns the full placement set for fixed per-CPU housekeeping services.
+///
+/// Returns [`TaskError::NotReady`] if a configured target is offline. This
+/// snapshot does not reserve placement. Callers must still handle a failed
+/// pinned spawn and publish their service only after every spawn succeeds.
+pub fn complete_housekeeping_set() -> Result<CpuSet, TaskError> {
+    validate_task_context()?;
+    runtime_task_system()?
+        .complete_housekeeping_set()?
+        .try_clone()
+}
+
 /// Acquires a CPU reservation in the current scheduler's exclusive pool.
 pub fn lease_exclusive_cpu(cpu: CpuId) -> Result<crate::runtime::ExclusiveCpuLease, TaskError> {
     runtime_task_system()?.lease_exclusive_cpu(cpu)

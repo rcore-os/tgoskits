@@ -73,8 +73,19 @@ impl TaskSystem {
     }
 
     /// Returns the configured span, including CPUs that may come online later.
-    pub(crate) fn housekeeping_cpu_span(&self) -> CpuSet {
-        self.partitions.housekeeping.clone()
+    pub(crate) fn housekeeping_cpu_span(&self) -> &CpuSet {
+        &self.partitions.housekeeping
+    }
+
+    // A fixed per-CPU service cannot publish a partial table: CPUs absent
+    // from today's online set can still receive work after a later online.
+    pub(crate) fn complete_housekeeping_set(&self) -> Result<&CpuSet, TaskError> {
+        let span = self.housekeeping_cpu_span();
+        let domain = self.partitions.shared.lock();
+        if span.iter().any(|cpu| !domain.online.contains(cpu)) {
+            return Err(TaskError::NotReady);
+        }
+        Ok(span)
     }
 
     /// Returns the currently online CPUs available for housekeeping services.
