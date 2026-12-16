@@ -56,7 +56,7 @@ impl QueryResponder {
                     }
                 },
                 b']' => {
-                    let Some(end) = find_osc_end(rem) else {
+                    let Some(end) = find_ctrl_str_end(rem, true) else {
                         if rem.len() <= MAX_INCOMPLETE_QUERY_LEN {
                             break;
                         }
@@ -99,10 +99,10 @@ fn scan_csi(seq: &[u8]) -> CsiScan {
     CsiScan::Incomplete
 }
 
-fn find_osc_end(seq: &[u8]) -> Option<usize> {
+fn find_ctrl_str_end(seq: &[u8], allow_bel: bool) -> Option<usize> {
     let mut j = 2;
     while j < seq.len() {
-        if seq[j] == 0x07 {
+        if allow_bel && seq[j] == 0x07 {
             return Some(j);
         }
         if seq[j] == 0x1b && j + 1 < seq.len() && seq[j + 1] == b'\\' {
@@ -176,7 +176,8 @@ impl AnsiStream {
                     }
                 },
                 b']' | b'P' | b'_' | b'^' => {
-                    let Some(end) = find_osc_end(rem) else {
+                    let allow_bel = rem[1] == b']';
+                    let Some(end) = find_ctrl_str_end(rem, allow_bel) else {
                         if rem.len() <= MAX_INCOMPLETE_OSC_LEN {
                             break;
                         }
@@ -334,5 +335,17 @@ mod tests {
         let r100 = format!("top\n{}\nbottom\n", "─".repeat(100));
         assert!(has_exact_rule_width(&r100, 100));
         assert!(!has_exact_rule_width(&r100, 120));
+    }
+
+    #[test]
+    fn ansi_stream_ignores_bel_inside_dcs_apc_pm_until_st() {
+        let mut s = AnsiStream::default();
+        // DCS (`ESC P`), APC (`ESC _`), and PM (`ESC ^`) must terminate only on ST (`ESC \`),
+        // never on an embedded BEL (`0x07`), whereas OSC (`ESC ]`) still accepts BEL.
+        s.push(b"A\x1bPtmux;\x07L3_FAKE_DCS\x1b\\B");
+        s.push(b"\x1b_Gf=24;\x07L3_FAKE_APC\x1b");
+        assert_eq!(s.output(), "AB");
+        s.push(b"\\C\x1b^pm\x07L3_FAKE_PM\x1b\\D\x1b]0;title\x07E");
+        assert_eq!(s.output(), "ABCDE");
     }
 }
