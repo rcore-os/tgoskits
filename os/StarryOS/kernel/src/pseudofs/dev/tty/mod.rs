@@ -23,7 +23,7 @@ use starry_signal::{SignalInfo, Signo};
 pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
 use self::terminal::{
     Terminal, WindowSize,
-    ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, output_min_write_room},
+    ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite},
     termios::{Termios, Termios2},
 };
 pub use self::{
@@ -484,14 +484,8 @@ fn apply_termios_update<W: TtyWrite>(
 impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
     fn poll(&self) -> IoEvents {
         let _ = self.writer.open();
-        let min_out = if self.is_ptm {
-            1
-        } else {
-            let term = self.terminal.load_termios();
-            output_min_write_room(term.as_ref())
-        };
         let mut events = self.terminal.job_control.poll();
-        events.set(IoEvents::OUT, self.writer.poll_write(min_out));
+        events.set(IoEvents::OUT, self.writer.poll_write());
         if self.is_ptm || events.contains(IoEvents::IN) {
             events.set(IoEvents::IN, self.ldisc.lock().poll_read());
         }

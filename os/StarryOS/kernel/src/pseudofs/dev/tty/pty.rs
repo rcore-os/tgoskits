@@ -13,7 +13,7 @@ use super::{
     terminal::{
         Terminal,
         ldisc::{
-            ProcessMode, TtyConfig, TtyRead, TtyWrite, output_min_write_room,
+            ProcessMode, TtyConfig, TtyRead, TtyWrite, output_newline_bytes,
             translate_output_prefix,
         },
         termios::Termios2,
@@ -339,21 +339,20 @@ impl TtyWrite for PtyWriter {
             return Err(crate::StarryError::WouldBlock);
         }
         unsafe { self.poll_rx_peer.wake(IoEvents::IN) };
-        let min_ready = term.map_or(1, output_min_write_room);
-        if remaining >= min_ready {
-            // Relay remaining TX capacity to the next exclusive waiter so a
-            // short write cannot strand another blocked writer while space
+        if remaining > 0 {
+            // Relay remaining positive TX capacity to the next exclusive waiter
+            // so a short write cannot strand another blocked writer while space
             // remains available.
             unsafe { self.poll_tx_self.wake(IoEvents::OUT) };
         }
         Ok(consumed)
     }
 
-    fn poll_write(&self, min_bytes: usize) -> bool {
+    fn poll_write(&self) -> bool {
         if self.slave_peer_gone() {
             return true;
         }
-        self.producer.lock().vacant_len() >= min_bytes.max(1)
+        self.producer.lock().vacant_len() > 0
     }
 
     fn tx_poll_source(&self) -> Option<Arc<PollSet>> {
@@ -407,11 +406,10 @@ impl TtyWrite for PtyWriter {
             // canonical -> non-canonical update flushes any buffered line.
             unsafe { self.poll_rx_peer.wake(IoEvents::IN) };
         }
-        if output_min_write_room(new) < output_min_write_room(old) {
-            // Disabling OPOST/ONLCR lowers the slave TX readiness threshold
-            // from 2 bytes to 1 byte; notify shared pollers and blocked
-            // writers on the slave TX queue regardless of which end ran
-            // tcsetattr.
+        if output_newline_bytes(new) < output_newline_bytes(old) {
+            // Disabling OPOST/ONLCR lowers the atomic newline requirement from
+            // 2 bytes to 1 byte; notify any slave writer waiting for `\r\n`
+            // room regardless of which end ran tcsetattr.
             let slave_tx = if self.master {
                 &self.poll_tx_peer
             } else {

@@ -552,11 +552,37 @@ static void test_multi_blocked_writers_wake_on_master_close(void) {
 }
 
 /* -------------------------------------------------------------------------
- * Case 7: Disabling OPOST | ONLCR via tcsetattr lowers TX readiness threshold
- *         from 2 bytes to 1 byte and wakes both poll(POLLOUT) and a blocked
- *         write("\n", 1) when exactly 1 byte of buffer room is free.
+ * Case 7: With OPOST | ONLCR enabled and exactly 1 byte of PTY buffer room
+ *         left, general poll(POLLOUT) / epoll(EPOLLOUT) must stay ready and
+ *         an ordinary 1-byte write must succeed (Linux positive-room semantics),
+ *         while '\n' still requires 2 bytes atomically (EAGAIN / blocks until
+ *         disabling ONLCR via tcsetattr wakes it).
  * ------------------------------------------------------------------------- */
 static void test_termios_onlcr_toggle_tx_readiness(void) {
+    /* First probe the PTY slave->master ring capacity on a throwaway pair. */
+    int pm = -1, ps = -1;
+    if (open_raw_pty(&pm, &ps) != 0) {
+        check(0, "case7_termios_onlcr_toggle_tx_readiness", "probe open_raw_pty failed");
+        return;
+    }
+    fcntl(ps, F_SETFL, O_NONBLOCK);
+    size_t cap = 0;
+    for (int i = 0; i < 65536; i++) {
+        ssize_t w = write(ps, "A", 1);
+        if (w == 1) {
+            cap++;
+        } else {
+            break;
+        }
+    }
+    close(ps);
+    close(pm);
+
+    if (cap < 2) {
+        check(0, "case7_termios_onlcr_toggle_tx_readiness", "probed cap < 2");
+        return;
+    }
+
     int m = -1, s = -1;
     if (open_raw_pty(&m, &s) != 0) {
         check(0, "case7_termios_onlcr_toggle_tx_readiness", "open_raw_pty failed");
@@ -569,87 +595,102 @@ static void test_termios_onlcr_toggle_tx_readiness(void) {
     onlcr_t.c_oflag |= (OPOST | ONLCR);
     tcsetattr(s, TCSANOW, &onlcr_t);
 
-    /*
-     * Write single 'A' bytes without reading master (so master's ldisc never
-     * pumps the ring buffer) until poll(POLLOUT, 0) transitions from ready to
-     * not-ready. On a fixed-capacity ring buffer with ONLCR (min_room == 2),
-     * that transition lands on the exact room == 1 boundary.
-     */
-    fcntl(s, F_SETFL, O_NONBLOCK);
-    size_t filled = 0;
-    struct pollfd pfd = {.fd = s, .events = POLLOUT, .revents = 0};
-    for (int i = 0; i < 65536; i++) {
-        pfd.revents = 0;
-        if (poll(&pfd, 1, 0) == 0) {
-            break;
-        }
-        ssize_t w = write(s, "A", 1);
-        if (w == 1) {
-            filled++;
-            continue;
-        }
-        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            break;
-        }
-        break;
-    }
-
-    errno = 0;
-    ssize_t nl_nb = write(s, "\n", 1);
-    int nl_nb_err = errno;
-    fcntl(s, F_SETFL, 0);
-
-    pfd.revents = 0;
-    int pr_before = poll(&pfd, 1, 20);
-    short rev_before = pfd.revents;
-
-    if (filled > 4096 && (nl_nb == 1 || pr_before != 0)) {
-        /* Host Linux uses multi-page async flip-buffers (~18 KiB) rather than
-         * a 2-byte ONLCR poll threshold. Verify disabling ONLCR switches
-         * output to raw '\n' cleanly. */
+    if (cap > 4096) {
+        /* Host Linux uses multi-page async flip-buffers (~18 KiB); verify
+         * positive-room POLLOUT + ordinary write + ONLCR toggle cleanly. */
+        struct pollfd pfd = {.fd = s, .events = POLLOUT, .revents = 0};
+        int poll_ready = (poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLOUT) != 0);
+        ssize_t wz = write(s, "Z", 1);
         tcsetattr(m, TCSANOW, &raw_t);
-        fcntl(m, F_SETFL, O_NONBLOCK);
-        unsigned char sink[1024];
-        while (read(m, sink, sizeof(sink)) > 0) {}
-        ssize_t w2 = write(s, "\n", 1);
-        unsigned char out[4] = {0};
+        ssize_t wnl = write(s, "\n", 1);
+        unsigned char out[8] = {0};
         struct pollfd mp = {.fd = m, .events = POLLIN, .revents = 0};
         (void)poll(&mp, 1, 500);
-        ssize_t r2 = read(m, out, sizeof(out));
+        ssize_t r = read(m, out, sizeof(out));
         close(s);
         close(m);
         char msg[160];
-        snprintf(msg, sizeof(msg), "chunked_buf_host filled=%zu w2=%zd r2=%zd b0=0x%x",
-                 filled, w2, r2, out[0]);
-        check(w2 == 1 && r2 == 1 && out[0] == '\n',
+        snprintf(msg, sizeof(msg), "host_buf cap=%zu poll=%d wz=%zd wnl=%zd r=%zd",
+                 cap, poll_ready, wz, wnl, r);
+        check(poll_ready && wz == 1 && wnl == 1 && r == 2 &&
+                  out[0] == 'Z' && out[1] == '\n',
               "case7_termios_onlcr_toggle_tx_readiness", msg);
         return;
     }
 
-    /* Phase 7A: on fixed 4 KiB PTY (StarryOS), poll(POLLOUT) uses the exact
-     * 2->1 byte threshold so disabling ONLCR wakes a blocked poll(POLLOUT).
-     * (Host Linux's n_tty_poll uses WAKEUP_CHARS=256 rather than 1 byte.) */
-    int poll_slept = 1;
-    int poll_ok = 1;
-    if (filled <= 4096) {
-        pid_t poll_kid = fork();
-        if (poll_kid == 0) {
-            close(m);
-            struct pollfd kpfd = {.fd = s, .events = POLLOUT, .revents = 0};
-            int pr = poll(&kpfd, 1, 3000);
-            close(s);
-            _exit((pr == 1 && (kpfd.revents & POLLOUT) != 0) ? 0 : 1);
-        }
-        poll_slept = (wait_child_sleeping(poll_kid, 3000) == 0);
-        tcsetattr(m, TCSANOW, &raw_t);
-        int st_poll = 0;
-        waitpid(poll_kid, &st_poll, 0);
-        poll_ok = (poll_slept && WIFEXITED(st_poll) && WEXITSTATUS(st_poll) == 0);
+    /* Phase 7A: fill to exact room == 1 (cap - 1 bytes) with OPOST | ONLCR on.
+     * Assert poll(POLLOUT) and epoll(EPOLLOUT) are ready, '\n' gets EAGAIN
+     * (never splits \r\n), and an ordinary byte 'Z' succeeds and fills the ring. */
+    fcntl(s, F_SETFL, O_NONBLOCK);
+    size_t filled_a = 0;
+    while (filled_a < cap - 1) {
+        ssize_t w = write(s, "A", 1);
+        if (w != 1) break;
+        filled_a++;
     }
 
-    /* Phase 7B: re-enable ONLCR while room is still 1; child blocks in write("\n", 1);
-     * parent disables ONLCR on master -> child wakes and writes 1 raw '\n' byte. */
-    tcsetattr(m, TCSANOW, &onlcr_t);
+    struct pollfd pfd = {.fd = s, .events = POLLOUT, .revents = 0};
+    int pr_1free = poll(&pfd, 1, 0);
+    int pollout_1free = (pr_1free == 1 && (pfd.revents & POLLOUT) != 0);
+
+    int epfd = epoll_create1(0);
+    int ep_1free = 0;
+    if (epfd >= 0) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLOUT;
+        ev.data.fd = s;
+        if (epoll_ctl(epfd, EPOLL_CTL_ADD, s, &ev) == 0) {
+            struct epoll_event out_ev;
+            memset(&out_ev, 0, sizeof(out_ev));
+            int er = epoll_wait(epfd, &out_ev, 1, 0);
+            ep_1free = (er == 1 && (out_ev.events & EPOLLOUT) != 0);
+        }
+        close(epfd);
+    }
+
+    errno = 0;
+    ssize_t nl_nb = write(s, "\n", 1);
+    int nl_nb_eagain = (nl_nb == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+    ssize_t ord_w = write(s, "Z", 1);
+    pfd.revents = 0;
+    int pollout_0free = (poll(&pfd, 1, 0) == 0 && pfd.revents == 0);
+    errno = 0;
+    ssize_t full_w = write(s, "Z", 1);
+    int full_eagain = (full_w == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+    /* Verify master receives (cap - 1) 'A' bytes followed by 'Z' (no partial '\r'). */
+    unsigned char *drain_a = malloc(cap + 16);
+    size_t got_a = 0;
+    fcntl(m, F_SETFL, O_NONBLOCK);
+    while (got_a < cap + 16) {
+        ssize_t r = read(m, drain_a + got_a, (cap + 16) - got_a);
+        if (r <= 0) break;
+        got_a += (size_t)r;
+    }
+    int phase_a_data = (got_a == cap && drain_a[cap - 1] == 'Z' && drain_a[cap - 2] == 'A');
+    free(drain_a);
+    close(s);
+    close(m);
+
+    /* Phase 7B: on a fresh pair at room == 1 with OPOST | ONLCR on, a blocking
+     * write("\n", 1) sleeps (needs 2 bytes for \r\n); disabling ONLCR on master
+     * wakes it and writes 1 raw '\n' byte into the last slot. */
+    if (open_raw_pty(&m, &s) != 0) {
+        check(0, "case7_termios_onlcr_toggle_tx_readiness", "phase7b open_raw_pty failed");
+        return;
+    }
+    tcsetattr(s, TCSANOW, &onlcr_t);
+    fcntl(s, F_SETFL, O_NONBLOCK);
+    size_t filled_b = 0;
+    while (filled_b < cap - 1) {
+        ssize_t w = write(s, "A", 1);
+        if (w != 1) break;
+        filled_b++;
+    }
+    fcntl(s, F_SETFL, 0);
+
     pid_t wr_kid = fork();
     if (wr_kid == 0) {
         close(m);
@@ -664,29 +705,27 @@ static void test_termios_onlcr_toggle_tx_readiness(void) {
     waitpid(wr_kid, &st_wr, 0);
     int wr_ok = (wr_slept && WIFEXITED(st_wr) && WEXITSTATUS(st_wr) == 0);
 
-    /* Drain all buffered bytes and verify the final byte written was raw '\n' (not '\r\n'). */
-    size_t expect_rem = filled + 1;
-    unsigned char *drain = malloc(expect_rem + 16);
-    size_t got = 0;
+    unsigned char *drain_b = malloc(cap + 16);
+    size_t got_b = 0;
     fcntl(m, F_SETFL, O_NONBLOCK);
-    while (got < expect_rem + 16) {
-        ssize_t r = read(m, drain + got, (expect_rem + 16) - got);
+    while (got_b < cap + 16) {
+        ssize_t r = read(m, drain_b + got_b, (cap + 16) - got_b);
         if (r <= 0) break;
-        got += (size_t)r;
+        got_b += (size_t)r;
     }
-    int tail_ok = (got == expect_rem && got >= 2 &&
-                   drain[got - 1] == '\n' && drain[got - 2] == 'A');
-    free(drain);
+    int tail_ok = (got_b == cap && drain_b[cap - 1] == '\n' && drain_b[cap - 2] == 'A');
+    free(drain_b);
     close(s);
     close(m);
 
-    int ok = (nl_nb == -1 && (nl_nb_err == EAGAIN || nl_nb_err == EWOULDBLOCK) &&
-              pr_before == 0 && rev_before == 0 && poll_ok && wr_ok && tail_ok);
-    char msg[220];
+    int ok = (filled_a == cap - 1 && pollout_1free && ep_1free &&
+              nl_nb_eagain && ord_w == 1 && pollout_0free && full_eagain &&
+              phase_a_data && filled_b == cap - 1 && wr_ok && tail_ok);
+    char msg[260];
     snprintf(msg, sizeof(msg),
-             "filled=%zu nl_nb=(%zd,%d) pr_before=%d(0x%x) poll_ok=%d(slept=%d) wr_ok=%d(slept=%d) got=%zu/%zu tail_ok=%d",
-             filled, nl_nb, nl_nb_err, pr_before, rev_before, poll_ok, poll_slept,
-             wr_ok, wr_slept, got, expect_rem, tail_ok);
+             "cap=%zu poll1=%d ep1=%d nl_eagain=%d ord_w=%zd poll0=%d full_eagain=%d data_a=%d wr_ok=%d(slept=%d) tail_b=%d",
+             cap, pollout_1free, ep_1free, nl_nb_eagain, ord_w, pollout_0free,
+             full_eagain, phase_a_data, wr_ok, wr_slept, tail_ok);
     check(ok, "case7_termios_onlcr_toggle_tx_readiness", msg);
 }
 

@@ -97,9 +97,10 @@ pub trait TtyWrite: Send + Sync + 'static {
     /// input bytes (or `Err(WouldBlock)` / `Err(Io)` / backend error).
     fn write_user(&self, term: Option<&Termios2>, buf: &[u8]) -> StarryResult<usize>;
 
-    /// Returns whether the output path can accept at least `min_bytes` bytes,
-    /// or has a peer-hangup error that must wake a blocked writer.
-    fn poll_write(&self, _min_bytes: usize) -> bool {
+    /// Returns whether the output path has any positive write room (Linux
+    /// `tty_write_room() > 0`), or has a peer-hangup error that must wake a
+    /// blocked writer.
+    fn poll_write(&self) -> bool {
         true
     }
 
@@ -165,15 +166,13 @@ pub(crate) fn onlcr_enabled(term: &Termios2) -> bool {
     term.has_oflag(OPOST) && term.has_oflag(ONLCR)
 }
 
-/// Minimum free output-buffer room required before `poll(POLLOUT)` reports
-/// writable.
+/// Returns the byte count required to emit a single `\n` atomically under
+/// `term` (`2` when `OPOST | ONLCR` expands `\n` to `\r\n`, else `1`).
 ///
-/// When `OPOST | ONLCR` is active, a single `\n` expands to two bytes
-/// (`\r\n`), so requiring 2 free bytes ensures any 1-byte write after `POLLOUT`
-/// makes forward progress without `EAGAIN`. Ordinary 1-byte characters still
-/// need only 1 output byte and succeed when 1 byte is free; `\n` waits until
-/// 2 bytes are free or `tcsetattr` disables `OPOST`/`ONLCR`.
-pub(crate) fn output_min_write_room(term: &Termios2) -> usize {
+/// General `POLLOUT` readiness uses positive write room (`> 0`) to match Linux
+/// `n_tty_poll` / `pty_write_room`; this helper is used only to decide whether
+/// a `termios` update may unblock a writer waiting for `\r\n` room.
+pub(crate) fn output_newline_bytes(term: &Termios2) -> usize {
     if onlcr_enabled(term) { 2 } else { 1 }
 }
 
@@ -1458,7 +1457,7 @@ mod tests {
     #[test]
     fn translate_output_prefix_preserves_crlf_atomicity_and_counts_input() {
         let onlcr = Termios2::default();
-        assert_eq!(super::output_min_write_room(&onlcr), 2);
+        assert_eq!(super::output_newline_bytes(&onlcr), 2);
 
         // 1 byte free: ordinary char fits, newline does not split.
         let mut out = Vec::new();
@@ -1483,7 +1482,7 @@ mod tests {
 
         // Disabled ONLCR passes through 1:1.
         let raw: Termios2 = bytemuck::Zeroable::zeroed();
-        assert_eq!(super::output_min_write_room(&raw), 1);
+        assert_eq!(super::output_newline_bytes(&raw), 1);
         out.clear();
         assert_eq!(
             super::translate_output_prefix(Some(&raw), b"a\nb", 2, |c| out.extend_from_slice(c)),
