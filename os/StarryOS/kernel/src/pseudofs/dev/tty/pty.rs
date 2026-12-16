@@ -360,6 +360,10 @@ impl TtyWrite for PtyWriter {
         Some(Arc::clone(&self.poll_tx_self))
     }
 
+    fn peer_closed(&self) -> bool {
+        self.peer_closed.load(Ordering::Acquire)
+    }
+
     fn discard_output(&self) -> crate::StarryResult<()> {
         {
             let _producer = self.producer.lock();

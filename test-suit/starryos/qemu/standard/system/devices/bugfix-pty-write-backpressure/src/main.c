@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -1063,6 +1064,107 @@ static void test_tcoflush_wakes_blocked_writer(void) {
     close(m);
 }
 
+/*
+ * Case 11: Closing the last PTY master fd causes slave poll() and epoll_wait()
+ * (including a blocked waiter registered with events=0 for hangup-only) to
+ * wake up and report POLLHUP / EPOLLHUP, matching Linux TTY_OTHER_CLOSED.
+ */
+static void test_master_close_reports_pollhup(void) {
+    int m = -1, s = -1;
+    if (open_raw_pty(&m, &s) < 0) {
+        check(0, "case11_master_close_reports_pollhup", "open_raw_pty failed");
+        return;
+    }
+
+    /* Before master closes, neither poll(events=0) nor epoll(EPOLLIN) sees HUP. */
+    struct pollfd pre_pfd = {.fd = s, .events = 0, .revents = 0};
+    int pre_poll_ok = (poll(&pre_pfd, 1, 0) == 0 && pre_pfd.revents == 0);
+
+    int epfd = epoll_create1(0);
+    if (epfd < 0) {
+        close(s);
+        close(m);
+        check(0, "case11_master_close_reports_pollhup", "epoll_create1 failed");
+        return;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.fd = s;
+    int ep_add_ok = (epoll_ctl(epfd, EPOLL_CTL_ADD, s, &ev) == 0);
+    struct epoll_event pre_ev;
+    int pre_ep_ok = (epoll_wait(epfd, &pre_ev, 1, 0) == 0);
+
+    int rep_pipe[2];
+    if (pipe(rep_pipe) < 0) {
+        close(epfd);
+        close(s);
+        close(m);
+        check(0, "case11_master_close_reports_pollhup", "pipe failed");
+        return;
+    }
+
+    /* Block a child in poll(s, events=0, 3000) to verify hangup-only wake + POLLHUP. */
+    pid_t child = fork();
+    if (child == 0) {
+        close(m);
+        close(epfd);
+        close(rep_pipe[0]);
+        struct pollfd cpfd = {.fd = s, .events = 0, .revents = 0};
+        int pr = poll(&cpfd, 1, 3000);
+        int res[2] = {pr, (int)cpfd.revents};
+        if (write(rep_pipe[1], res, sizeof(res)) != (ssize_t)sizeof(res)) _exit(2);
+        close(rep_pipe[1]);
+        close(s);
+        _exit(0);
+    }
+    close(rep_pipe[1]);
+
+    int child_slept = (wait_child_sleeping(child, 3000) == 0);
+
+    /* Final master close: must wake blocked poll waiter and publish POLLHUP/EPOLLHUP. */
+    close(m);
+    m = -1;
+
+    int child_res[2] = {-1, 0};
+    struct pollfd rpfd = {.fd = rep_pipe[0], .events = POLLIN, .revents = 0};
+    int child_woke = (poll(&rpfd, 1, 3000) == 1 && (rpfd.revents & POLLIN) != 0);
+    if (child_woke) {
+        if (read(rep_pipe[0], child_res, sizeof(child_res)) != (ssize_t)sizeof(child_res)) {
+            child_res[0] = -2;
+        }
+    } else {
+        kill(child, SIGKILL);
+    }
+    close(rep_pipe[0]);
+    int st = 0;
+    waitpid(child, &st, 0);
+
+    /* Re-query poll(POLLIN|POLLOUT) and epoll_wait after master close. */
+    struct pollfd post_pfd = {.fd = s, .events = POLLIN | POLLOUT, .revents = 0};
+    int post_poll_rc = poll(&post_pfd, 1, 0);
+    int post_poll_hup = (post_poll_rc == 1 && (post_pfd.revents & POLLHUP) != 0);
+
+    struct epoll_event post_ev;
+    memset(&post_ev, 0, sizeof(post_ev));
+    int post_ep_rc = epoll_wait(epfd, &post_ev, 1, 1000);
+    int post_ep_hup = (post_ep_rc == 1 && (post_ev.events & EPOLLHUP) != 0);
+
+    int child_hup = (child_woke && child_res[0] == 1 && (child_res[1] & POLLHUP) != 0);
+    int ok = (pre_poll_ok && ep_add_ok && pre_ep_ok && child_slept &&
+              child_hup && post_poll_hup && post_ep_hup);
+    char msg[240];
+    snprintf(msg, sizeof(msg),
+             "pre=(%d,%d,%d) slept=%d child=(%d,%d,0x%x) poll=(%d,0x%x) epoll=(%d,0x%x)",
+             pre_poll_ok, ep_add_ok, pre_ep_ok, child_slept,
+             child_woke, child_res[0], child_res[1],
+             post_poll_rc, post_pfd.revents, post_ep_rc, post_ev.events);
+    check(ok, "case11_master_close_reports_pollhup", msg);
+
+    close(epfd);
+    close(s);
+}
+
 int main(void) {
     test_slave_blocking_large_write();
     test_master_blocking_large_write();
@@ -1074,6 +1176,7 @@ int main(void) {
     test_partial_write_eintr_preserves_progress();
     test_concurrent_large_writes_serialized();
     test_tcoflush_wakes_blocked_writer();
+    test_master_close_reports_pollhup();
 
     if (failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", failures);

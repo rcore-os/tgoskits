@@ -109,6 +109,12 @@ pub trait TtyWrite: Send + Sync + 'static {
         None
     }
 
+    /// Returns whether the peer end of this terminal has closed (Linux
+    /// `TTY_OTHER_CLOSED`), so `Tty::poll()` reports `IoEvents::HUP`.
+    fn peer_closed(&self) -> bool {
+        false
+    }
+
     fn flush_echo_before_input(&self) -> bool {
         false
     }

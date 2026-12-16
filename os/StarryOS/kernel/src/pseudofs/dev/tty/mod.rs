@@ -495,6 +495,9 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
         if self.is_ptm || events.contains(IoEvents::IN) {
             events.set(IoEvents::IN, self.ldisc.lock().poll_read());
         }
+        if self.writer.peer_closed() {
+            events.insert(IoEvents::HUP);
+        }
         events
     }
 
@@ -507,14 +510,16 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
         if !self.is_ptm {
             unsafe { self.terminal.job_control.register_shared(sink, events) };
         }
-        if events.contains(IoEvents::IN) {
+        let rx_events = events & (IoEvents::IN | IoEvents::HUP);
+        if !rx_events.is_empty() {
             let source = self.ldisc.lock().rx_poll_source();
-            unsafe { sink.register_shared(&source, IoEvents::IN) };
+            unsafe { sink.register_shared(&source, rx_events) };
         }
-        if events.contains(IoEvents::OUT)
+        let tx_events = events & (IoEvents::OUT | IoEvents::HUP);
+        if !tx_events.is_empty()
             && let Some(source) = self.writer.tx_poll_source()
         {
-            unsafe { sink.register_shared(&source, IoEvents::OUT) };
+            unsafe { sink.register_shared(&source, tx_events) };
         }
     }
 
@@ -531,14 +536,16 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
                     .register_shared(sink.as_shared(), events)
             };
         }
-        if events.contains(IoEvents::IN) {
+        let rx_events = events & (IoEvents::IN | IoEvents::HUP);
+        if !rx_events.is_empty() {
             let source = self.ldisc.lock().rx_poll_source();
-            unsafe { sink.register_exclusive(&source, IoEvents::IN) };
+            unsafe { sink.register_exclusive(&source, rx_events) };
         }
-        if events.contains(IoEvents::OUT)
+        let tx_events = events & (IoEvents::OUT | IoEvents::HUP);
+        if !tx_events.is_empty()
             && let Some(source) = self.writer.tx_poll_source()
         {
-            unsafe { sink.register_exclusive(&source, IoEvents::OUT) };
+            unsafe { sink.register_exclusive(&source, tx_events) };
         }
     }
 }
