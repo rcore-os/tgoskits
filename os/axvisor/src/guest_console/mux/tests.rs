@@ -715,3 +715,46 @@ fn stale_backends_leave_output_arbitration_unchanged() {
     assert_eq!(replaced.try_write(b"late replaced output"), 0);
     assert_eq!(mux.core.lock_state().output.snapshot(), replaced_snapshot);
 }
+
+#[cfg_attr(axtest, axtest::axtest)]
+#[cfg_attr(not(axtest), test)]
+fn live_output_follows_the_unwritten_replay_suffix() {
+    let mux = &GUEST_CONSOLE_MUX;
+    let id = 73;
+    let backend = mux.core.create_serial_backend(id);
+    mux.mark_running(id);
+    let mut worker = SerialOutputWorker::default();
+    let mut replay = Vec::new();
+    for _ in 0..5 {
+        let bytes = [b'r'; SERIAL_BATCH];
+        assert_eq!(backend.try_write(&bytes), bytes.len());
+        replay.extend_from_slice(&bytes);
+        worker
+            .service(
+                || 0,
+                |_, bytes| {
+                    assert!(bytes.is_empty());
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+    assert!(mux.attach(id));
+    let queued = mux.activate(id).unwrap();
+    assert_eq!(queued, replay);
+    let mut output = queued[..512].to_vec();
+    assert_eq!(backend.try_write(b"live"), 4);
+    worker
+        .service(
+            || queued.len() - 512,
+            |prior, bytes| {
+                output.extend_from_slice(&queued[512..512 + prior]);
+                output.extend_from_slice(bytes);
+                Ok(())
+            },
+        )
+        .unwrap();
+    mux.remove(id);
+    replay.extend_from_slice(b"live");
+    assert!(output == replay, "live bytes overtook queued replay");
+}

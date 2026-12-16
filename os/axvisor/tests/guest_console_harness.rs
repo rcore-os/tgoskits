@@ -14,7 +14,7 @@ pub(crate) mod host {
 pub(crate) fn drain_output() {
     let mut worker = mux::SerialOutputWorker::default();
     while worker
-        .service(|_| Ok(()))
+        .service(|| 0, |_, _| Ok(()))
         .expect("service virtual serial output")
     {}
 }

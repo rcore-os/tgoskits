@@ -204,11 +204,21 @@ fn run_host_output_worker(output: TaskConsoleOutput) {
             return;
         }
         loop {
-            let batch = HOST_OUTPUT.take_batch();
+            let batch = HOST_OUTPUT.take_batch(HOST_OUTPUT_BATCH_CAPACITY);
             let work = write_host_output_batch(&output, &mut terminal, &batch).and_then(|()| {
-                serial.service(|bytes| {
-                    terminal.write(bytes, |bytes| output.write_all(bytes).map(|_| ()))
-                })
+                serial.service(
+                    || HOST_OUTPUT.queue.lock_unpoisoned().queued_bytes(),
+                    |mut prior, bytes| {
+                        // Only this worker dequeues. Release the queue and routing
+                        // locks before waiting for any physical UART writes.
+                        while prior != 0 {
+                            let prefix = HOST_OUTPUT.take_batch(prior);
+                            prior -= prefix.len;
+                            write_host_output_batch(&output, &mut terminal, &prefix)?;
+                        }
+                        terminal.write(bytes, |bytes| output.write_all(bytes).map(|_| ()))
+                    },
+                )
             });
             match work {
                 Ok(progress) if progress || !batch.is_empty() => {}
@@ -283,7 +293,7 @@ impl HostOutput {
         }
     }
 
-    fn take_batch(&self) -> HostOutputBatch {
+    fn take_batch(&self, limit: usize) -> HostOutputBatch {
         let mut batch = HostOutputBatch {
             bytes: [0; HOST_OUTPUT_BATCH_CAPACITY],
             len: 0,
@@ -291,7 +301,7 @@ impl HostOutput {
         };
         let mut queue = self.queue.lock_unpoisoned();
         batch.dropped_bytes = queue.take_dropped_bytes();
-        batch.len = queue.dequeue(&mut batch.bytes);
+        batch.len = queue.dequeue(&mut batch.bytes[..limit.min(HOST_OUTPUT_BATCH_CAPACITY)]);
         batch
     }
 }

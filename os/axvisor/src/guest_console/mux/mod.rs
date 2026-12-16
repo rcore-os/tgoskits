@@ -681,7 +681,6 @@ impl ConsoleCore {
         bytes: &[u8],
         output: &mut Vec<u8>,
     ) -> bool {
-        let _output_guard = self.lock_output();
         let mut state = self.lock_state();
         if state
             .guests
@@ -771,7 +770,8 @@ impl SerialOutputWorker {
     /// Drains at most one batch from each UART per worker sweep.
     pub(super) fn service(
         &mut self,
-        mut emit: impl FnMut(&[u8]) -> RuntimeResult,
+        queued_bytes: impl Fn() -> usize,
+        mut emit: impl FnMut(usize, &[u8]) -> RuntimeResult,
     ) -> RuntimeResult<bool> {
         let core = &GUEST_CONSOLE_MUX.core;
         self.streams
@@ -800,15 +800,28 @@ impl SerialOutputWorker {
                 continue;
             }
             formatted.clear();
-            if !core.format_output(vm_id, generation, &bytes[..count], formatted) {
-                continue;
-            }
+            // Activation queues replay under the same lock. Snapshot only the
+            // bytes ahead of this live chunk so later host traffic cannot
+            // overtake it or keep the worker draining indefinitely.
+            let prior = {
+                let _output_guard = core.lock_output();
+                if !core.format_output(vm_id, generation, &bytes[..count], formatted) {
+                    continue;
+                }
+                if formatted.is_empty() {
+                    0
+                } else {
+                    queued_bytes()
+                }
+            };
             #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
             {
                 use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
                 record(Event::UartBatch, vm_id as u64, count as u64);
             }
-            emit(formatted)?;
+            if !formatted.is_empty() {
+                emit(prior, formatted)?;
+            }
             #[cfg(any(feature = "web", all(test, axtest)))]
             crate::control::network_console::submit_guest_output(vm_id, &bytes[..count]);
             transport.queues.lock_irqsave().tx.drain(..count);
