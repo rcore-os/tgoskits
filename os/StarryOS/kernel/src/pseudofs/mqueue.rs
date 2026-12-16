@@ -13,10 +13,10 @@
 
 use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 
-use axfs_ng_vfs::{Filesystem, NodePermission, VfsError, VfsResult};
+use axfs_ng_vfs::{DirEntry, Filesystem, NamespaceAccess, NodePermission, VfsError, VfsResult};
 
 use crate::{
-    ipc::mqueue::{MQUEUE_MAGIC, lookup_by_short_name, registry_names},
+    ipc::mqueue::{MQUEUE_MAGIC, MessageQueue, lookup_by_short_name, registry_names},
     pseudofs::{NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs},
 };
 
@@ -33,8 +33,14 @@ impl SimpleDirOps for MqueueDir {
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
         let queue = lookup_by_short_name(name).ok_or(VfsError::NotFound)?;
         let file = {
-            let queue = queue.clone();
-            SimpleFile::new_regular(self.fs.clone(), move || Ok(queue.status_line()))
+            SimpleFile::new_regular_with_data(
+                self.fs.clone(),
+                {
+                    let queue = queue.clone();
+                    move || Ok(queue.status_line())
+                },
+                Arc::downgrade(&queue),
+            )
         };
         // Report the mqueue inode's real metadata (Linux `mqueue_get_inode`
         // stamps `i_mode`/`i_uid`/`i_gid` and the inode times), so `stat` on
@@ -56,6 +62,23 @@ impl SimpleDirOps for MqueueDir {
         // `stat("/dev/mqueue/<name>")` matches Linux (st_size == 80).
         file.set_fixed_size(queue.inode_size());
         Ok(NodeOpsMux::File(file))
+    }
+
+    fn revalidate_child_in(
+        &self,
+        access: NamespaceAccess<'_>,
+        name: &str,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        let Some(queue) = lookup_by_short_name(name) else {
+            return Ok(false);
+        };
+        let owner = expected
+            .user_data()
+            .get::<alloc::sync::Weak<MessageQueue>>();
+        let current = owner.is_some_and(|owner| owner.ptr_eq(&Arc::downgrade(&queue)));
+        access.defer_drop(queue);
+        Ok(current)
     }
 
     fn is_cacheable(&self) -> bool {

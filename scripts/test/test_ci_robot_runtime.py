@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Integration checks for the deployed single-guest robot applications.
 
-These applications require host-owned MMC and private guest images. Check their
+These applications require host-owned MMC and distinct guest root images. Check their
 build/guest/smoke assembly here, separately from generic CI planning. Hardware
 motion and storage I/O still require the board tests.
 """
@@ -33,6 +33,33 @@ def boot_option(cmdline: str, name: str) -> str | None:
 
 
 class RobotRuntimeIntegrationTests(unittest.TestCase):
+    def test_dual_robot_checks_use_the_short_flow(self):
+        for mode, script in (
+            ("linux", 'sudo -n "$d/run_dual_pick_ci_once.sh"'),
+            ("starry", "/home/orangepi/robot-ci/0.2.0/dual/starry/run_dual_pick_ci_once.sh"),
+        ):
+            with self.subTest(mode=mode):
+                path = WORKSPACE_ROOT / BOARD_SUITE_ROOT / (
+                    f"robot/dual-{mode}-zephyr/board-orangepi-5-plus-dualguest-robot.toml"
+                )
+                steps = tomllib.loads(path.read_text())["shell_check_steps"]
+                launches = [
+                    step["shell_cmd"] for step in steps
+                    if script in step.get("shell_cmd", "")
+                    and "--min-fps" in step["shell_cmd"]
+                ]
+                self.assertEqual(len(launches), 1)
+                self.assertIn(f"{script} --pick-park --min-fps 28", launches[0])
+                if mode == "linux":
+                    self.assertTrue(
+                        any(
+                            step.get("shell_cmd", "").startswith(
+                                "d=/home/orangepi/robot-ci/0.2.0/dual/linux; "
+                            )
+                            for step in steps
+                        )
+                    )
+
     def applications(self):
         for system in ("linux", "starry"):
             application = WORKSPACE_ROOT / BOARD_SUITE_ROOT / f"robot-real-{system}"
@@ -51,18 +78,26 @@ class RobotRuntimeIntegrationTests(unittest.TestCase):
             ]
 
     def test_robot_guests_keep_host_mmc_and_mount_distinct_image_roots(self):
-        images = []
+        images = {
+            "linux": "/guest/rootfs-aarch64-orangepi-jammy-0.img",
+            "starry": "/guest/rootfs-aarch64-orangepi-jammy-1.img",
+        }
         for system, application, guest, boards in self.applications():
             with self.subTest(system=system):
-                # BallPick-Robot is the deployment compatibility boundary; the
-                # native Starry suite uses a different physical board type.
                 interactive = tomllib.loads(
                     (application / "configs/uboot-shell.toml").read_text()
                 )
                 root = boot_option(guest["kernel"]["cmdline"], "root")
                 self.assertEqual(root, "/dev/vda")
+                self.assertEqual(
+                    [device["path"] for device in guest["devices"]["passthrough"]],
+                    ["/", "/serial@feb90000"],
+                )
+                dtb = BOARD_SUITE_ROOT / "robot/common/orangepi-5-plus-robot-uart6.dtb"
+                self.assertTrue((WORKSPACE_ROOT / dtb).is_file())
                 for board in [interactive, *(config for _, config in boards)]:
-                    self.assertEqual(board["board_type"], "BallPick-Robot")
+                    self.assertEqual(board["board_type"], "OrangePi-5-Plus-Robot-UART6")
+                    self.assertEqual(board["dtb_file"], str(dtb))
                     self.assertEqual(
                         boot_option(board["cmdline"], "axvisor.vm_start"),
                         str(guest["base"]["id"]),
@@ -73,17 +108,13 @@ class RobotRuntimeIntegrationTests(unittest.TestCase):
                     if device["model"] == "virtio-blk"
                 ]
                 self.assertEqual(len(disks), 1)
-                image = disks[0]["path"]
-                self.assertTrue(Path(image).is_absolute(), image)
-                self.assertFalse(image.startswith("/dev/"), image)
+                self.assertEqual(disks[0]["path"], images[system])
                 self.assertEqual(disks[0]["filesystem"], "ext4")
-                images.append(image)
                 excluded = {device["path"] for device in guest["devices"]["disabled"]}
                 self.assertTrue(
                     {"/mmc@fe2c0000", "/mmc@fe2e0000"} <= excluded,
                     "robot guests must leave both physical MMC controllers to the host",
                 )
-        self.assertEqual(len(images), len(set(images)), "guest root images must be private")
 
     def test_starry_preparation_builds_the_kernel_used_by_the_guest(self):
         for system, _, guest, boards in self.applications():
@@ -126,7 +157,7 @@ class RobotRuntimeIntegrationTests(unittest.TestCase):
         ]
         launch = [
             index for index, step in enumerate(steps)
-            if "run_single_pick_ci_once.sh" in step.get("shell_cmd", "")
+            if "run_single_pick_ci.sh" in step.get("shell_cmd", "")
         ]
         self.assertEqual(len(attach), 1, "attach to the selected guest before launching")
         self.assertEqual(len(launch), 1, "run the single-pick launcher once")
@@ -138,12 +169,12 @@ class RobotRuntimeIntegrationTests(unittest.TestCase):
         command = steps[launch[0]]["shell_cmd"]
         patterns = steps[launch[0]]["success_regex"]
         matches = lambda text: any(re.search(pattern, text) for pattern in patterns)
-        for attempts in (1, 2):
-            self.assertTrue(matches(f"[ROBOT_CI] RESULT=PASS attempts={attempts}\n"))
+        self.assertTrue(matches("[ROBOT_CI] RESULT=PASS attempts=1\n"))
         for text in (
             command,
             "[ROBOT_CI] APPLICATION_PASS flow=1\n",
             "[ROBOT_CI] RESULT=FAIL attempts=2\n",
+            "[ROBOT_CI] RESULT=PASS attempts=2\n",
             "[ROBOT_CI] RESULT=PASS attempts=3\n",
             "[ROBOT_CI] RESULT=PASS attempts=1 garbage\n",
         ):
@@ -169,9 +200,9 @@ class RobotRuntimeIntegrationTests(unittest.TestCase):
         # all configured guest commands in one shell, including the
         # actual deployment-directory assignment. Remap cd at the host
         # filesystem boundary; no robot binary can run on the host.
-        script = directory / "run_single_pick_ci_once.sh"
+        script = directory / "run_single_pick_ci.sh"
         script.write_text(
-            '#!/bin/sh\n[ "$FEETECH_DEV" = auto ] || exit 69\n'
+            '#!/bin/sh\n[ "$*" = "--pick-park 28.0" ] || exit 69\n'
             'printf "[ROBOT_CI] RESULT=PASS attempts=1\\n"\n'
             'exit "$ROBOT_TEST_EXIT"\n'
         )
@@ -189,15 +220,13 @@ class RobotRuntimeIntegrationTests(unittest.TestCase):
         )
         remap_directory = '''
 cd() {
-    [ "$1" = /home/orangepi/robot/aka-rk3588-single ] || return 68
+    [ "$1" = /home/orangepi/robot-ci/0.3.0/single ] || return 68
     command cd "$ROBOT_TEST_DIRECTORY"
 }
 '''
         for launcher_status, sync_status in ((0, 0), (7, 0), (0, 8)):
             environment = {
                 **os.environ, "PATH": f"{directory}:{os.environ['PATH']}",
-                # The configured command must override an inherited selector.
-                "FEETECH_DEV": "must-be-set-by-config",
                 "ROBOT_TEST_DIRECTORY": str(directory),
                 "ROBOT_TEST_EXIT": str(launcher_status),
                 "ROBOT_TEST_SYNC_EXIT": str(sync_status),

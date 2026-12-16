@@ -1,78 +1,98 @@
 use ax_lazyinit::OnceLock;
 use ax_plat::mem::{
-    CpuSharedMemoryModel, DCacheOp, IomapAttrs, IomapDecision, IomapError, MemIf, PhysAddr,
-    RawRange, StageOneTlbDomain, VirtAddr, VirtAddrRange, VirtualAddressSpaceError,
+    CpuSharedMemoryModel, DCacheOp, IomapAttrs, IomapDecision, IomapError, MemIf, MemRegionFlags,
+    PhysAddr, PhysMemRegion, StageOneTlbDomain, VirtAddr, VirtAddrRange, VirtualAddressSpaceError,
     VirtualAddressSpaceLayout,
 };
 use heapless::Vec;
-use someboot::ArchTrait;
-use somehal::mem::MemoryType;
+use someboot::{
+    ArchTrait,
+    mem::{MemoryCache, MemoryDescriptor, MemoryMapping, MemoryType},
+};
 
-// Resource/live-object clipping can create more fragments than a firmware-only
-// map. Every platform list must accept the complete inherited map budget.
-const MAX_BOOT_REGIONS: usize = someboot::handoff::protocol::MAX_REGIONS;
-static RAM_LIST: OnceLock<Vec<RawRange, MAX_BOOT_REGIONS>> = OnceLock::new();
-static RESERVED_LIST: OnceLock<Vec<RawRange, MAX_BOOT_REGIONS>> = OnceLock::new();
-static MMIO_LIST: OnceLock<Vec<RawRange, MAX_BOOT_REGIONS>> = OnceLock::new();
+const MAX_PHYS_MEMORY_REGIONS: usize = someboot::mem::MAX_PHYS_MEMORY_REGIONS;
+static REGIONS: OnceLock<Vec<PhysMemRegion, MAX_PHYS_MEMORY_REGIONS>> = OnceLock::new();
 static VIRTUAL_ADDRESS_SPACE: OnceLock<
     Result<VirtualAddressSpaceLayout, VirtualAddressSpaceError>,
 > = OnceLock::new();
 
-#[cfg(target_arch = "x86_64")]
-const X86_FIXED_MMIO_RANGES: &[RawRange] = &[
-    (0xfec0_0000, 0x1000), // IOAPIC
-    (0xfed0_0000, 0x1000), // HPET
-    (0xfee0_0000, 0x1000), // LAPIC
-];
-
-#[cfg(target_arch = "x86_64")]
-const X86_RESERVED_RAM_RANGES: &[RawRange] = &[
-    // Match the static q35 platform: the low 2 MiB contains legacy holes and
-    // boot-time data such as the AP trampoline, and must not enter the heap.
-    (0, 0x20_0000),
-];
-
-#[cfg(target_arch = "loongarch64")]
-const LOONGARCH_RESERVED_RAM_RANGES: &[RawRange] = &[
-    // Keep the low RAM identity-mappable for passthrough DMA used by the
-    // LoongArch QEMU virt machine.
-    (0, 0x1000_0000),
-];
-
 struct MemIfImpl;
 
-fn push_non_overlapping<const N: usize>(list: &mut Vec<RawRange, N>, range: RawRange) {
-    let (start, size) = range;
-    if size == 0 {
-        return;
-    }
+fn region_flags(descriptor: &MemoryDescriptor) -> MemRegionFlags {
+    let MemoryMapping::Mapped {
+        cache,
+        writable,
+        executable,
+    } = descriptor.mapping
+    else {
+        return MemRegionFlags::RESERVED | MemRegionFlags::NO_MAP;
+    };
+    let mut flags = MemRegionFlags::READ;
+    flags.set(MemRegionFlags::WRITE, writable);
+    flags.set(MemRegionFlags::EXECUTE, executable);
+    flags.set(MemRegionFlags::DEVICE, cache == MemoryCache::Device);
+    flags.set(MemRegionFlags::UNCACHED, cache == MemoryCache::Uncached);
+    flags.set(
+        MemRegionFlags::FREE,
+        descriptor.memory_type == MemoryType::Free,
+    );
+    flags.set(
+        MemRegionFlags::RESERVED,
+        descriptor.memory_type != MemoryType::Free,
+    );
+    flags.set(
+        MemRegionFlags::RECLAIMABLE,
+        descriptor.memory_type == MemoryType::ReclaimableInitramfs,
+    );
+    flags
+}
 
-    list.sort_unstable_by_key(|&(start, _)| start);
-    let original_len = list.len();
-    let mut cursor = start;
-    let end = start.saturating_add(size);
-    for index in 0..original_len {
-        let (existing_start, existing_size) = list[index];
-        let existing_end = existing_start.saturating_add(existing_size);
-        if existing_end <= cursor {
+fn runtime_memory_regions() -> Vec<PhysMemRegion, MAX_PHYS_MEMORY_REGIONS> {
+    let mut output: Vec<PhysMemRegion, MAX_PHYS_MEMORY_REGIONS> = Vec::new();
+    for descriptor in somehal::mem::memory_map() {
+        let start = descriptor.physical_start;
+        let end = start
+            .checked_add(descriptor.size_in_bytes)
+            .expect("memory range overflows");
+        if start == end {
             continue;
         }
-        if existing_start >= end {
-            break;
-        }
-        if existing_start > cursor {
-            list.push((cursor, existing_start - cursor)).unwrap();
-        }
-        cursor = cursor.max(existing_end);
-        if cursor >= end {
-            break;
+        let flags = region_flags(descriptor);
+        let name = if flags.contains(MemRegionFlags::DEVICE) {
+            "mmio"
+        } else if flags.contains(MemRegionFlags::FREE) {
+            "free memory"
+        } else {
+            "reserved"
+        };
+        output
+            .push(PhysMemRegion {
+                paddr: PhysAddr::from_usize(start),
+                size: end - start,
+                flags,
+                name,
+            })
+            .expect("physical memory inventory capacity exceeded");
+    }
+    for region in &mut output {
+        if region.flags.contains(MemRegionFlags::FREE) {
+            let start = region.paddr.as_usize();
+            let end = (start + region.size) & !(ax_plat::mem::PAGE_SIZE_4K - 1);
+            let aligned = start
+                .checked_next_multiple_of(ax_plat::mem::PAGE_SIZE_4K)
+                .expect("RAM alignment overflows");
+            region.paddr = PhysAddr::from_usize(aligned);
+            region.size = end.saturating_sub(aligned);
         }
     }
-
-    if cursor < end {
-        list.push((cursor, end - cursor)).unwrap();
-    }
-    list.sort_unstable_by_key(|&(start, _)| start);
+    output.retain(|region| region.size != 0);
+    ax_plat::mem::check_sorted_ranges_overlap(
+        output
+            .iter()
+            .map(|region| (region.paddr.as_usize(), region.size)),
+    )
+    .expect("physical memory regions overlap");
+    output
 }
 
 #[impl_plat_interface]
@@ -117,67 +137,8 @@ impl MemIf for MemIfImpl {
         }
     }
 
-    fn phys_ram_ranges() -> &'static [RawRange] {
-        RAM_LIST.call_once(|| {
-            let mut list = Vec::new();
-            for r in somehal::mem::memory_map() {
-                if matches!(r.memory_type, MemoryType::Free) {
-                    list.push((r.physical_start, r.size_in_bytes)).unwrap();
-                }
-            }
-            if let Some(archive) = somehal::initramfs_range().filter(|range| range.reclaimable) {
-                // The archive is RAM, but the reserved list still excludes it
-                // from the boot allocator until unpacking has finished.
-                push_non_overlapping(&mut list, (archive.start, archive.end - archive.start));
-            }
-            list
-        })
-    }
-
-    fn reserved_phys_ram_ranges() -> &'static [RawRange] {
-        RESERVED_LIST.call_once(|| {
-            let mut list = Vec::new();
-            for r in somehal::mem::memory_map() {
-                if matches!(
-                    r.memory_type,
-                    MemoryType::Reserved
-                        | MemoryType::KImage
-                        | MemoryType::PerCpuData
-                        | MemoryType::BootData
-                        | MemoryType::BootReclaimable
-                ) {
-                    push_non_overlapping(&mut list, (r.physical_start, r.size_in_bytes));
-                }
-            }
-            #[cfg(target_arch = "x86_64")]
-            for &range in X86_RESERVED_RAM_RANGES {
-                push_non_overlapping(&mut list, range);
-            }
-            #[cfg(target_arch = "loongarch64")]
-            if !someboot::handoff::takeover_completed() {
-                for &range in LOONGARCH_RESERVED_RAM_RANGES {
-                    push_non_overlapping(&mut list, range);
-                }
-            }
-            list
-        })
-    }
-
-    fn mmio_ranges() -> &'static [RawRange] {
-        MMIO_LIST.call_once(|| {
-            let mut list = Vec::new();
-            for r in somehal::mem::memory_map() {
-                if matches!(r.memory_type, MemoryType::Mmio) {
-                    push_non_overlapping(&mut list, (r.physical_start, r.size_in_bytes));
-                }
-            }
-            #[cfg(target_arch = "x86_64")]
-            for &range in X86_FIXED_MMIO_RANGES {
-                // QEMU/OVMF does not always report fixed PC chipset MMIO holes.
-                push_non_overlapping(&mut list, range);
-            }
-            list
-        })
+    fn phys_memory_regions() -> &'static [PhysMemRegion] {
+        REGIONS.call_once(runtime_memory_regions).as_slice()
     }
 
     fn prepare_iomap(

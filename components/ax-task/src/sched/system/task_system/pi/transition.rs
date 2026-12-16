@@ -45,3 +45,6 @@ pub(super) fn owner_rq_needs_current_settlement<C: Eq>(
         PiOwnerRqAccountingPath::Inactive => false,
     }
 }
+
+#[cfg(test)]
+mod tests;

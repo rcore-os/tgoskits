@@ -43,6 +43,7 @@ harness = false
 required-features = ["axtest", "tls"]
 
 [features]
+rt-trace = ["ax-std/rt-trace", "arm_vgic/rt-trace"]
 host-fs = ["dep:ax-driver"]
 host-test = [
     "ax-std/host-test",
@@ -57,12 +58,12 @@ tls = ["ax-std/tls", "cpu-local/tls"]
 [dependencies]
 ax-block.workspace = true
 axtest = { workspace = true, optional = true }
-log = "0.4"
-bit_field = "0.10"
-bitflags = "2.9"
+log.workspace = true
+bit_field.workspace = true
+bitflags.workspace = true
 byte-unit = { version = "5", default-features = false, features = ["byte"] }
 thiserror = { workspace = true }
-serde = { version = "1.0.204", default-features = false, features = ["derive"] }
+serde = { workspace = true, features = ["derive"] }
 
 # System independent crates provided by ArceOS.
 ax-cpu.workspace = true
@@ -100,7 +101,7 @@ toml = { workspace = true }
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 ax-driver = { workspace = true, optional = true, features = ["pci"] }
 x86 = "0.52"
-paste = "1.0.15"
+paste.workspace = true
 raw-cpuid = "11.0"
 x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
 x86_vlapic = { workspace = true }
@@ -116,14 +117,14 @@ riscv_vplic = { workspace = true }
 [target.'cfg(target_arch = "loongarch64")'.dependencies]
 ax-plat = { workspace = true }
 ax-cpu = { workspace = true, features = ["virtualization"] }
-tock-registers = "0.10"
+tock-registers.workspace = true
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 trait-ffi.workspace = true
 aarch64-cpu-ext = "0.1"
-aarch64-cpu = "11.0"
+aarch64-cpu.workspace = true
 ax-cpu = { workspace = true, features = ["virtualization"] }
 aarch64_sysreg.workspace = true
-tock-registers = "0.10"
+tock-registers.workspace = true
 arm_vgic = { workspace = true }
 arm-gic-driver = { workspace = true, features = ["rdif"] }
 axklib.workspace = true
