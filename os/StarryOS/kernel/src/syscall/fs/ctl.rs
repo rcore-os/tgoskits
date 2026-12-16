@@ -25,8 +25,9 @@ use super::PosixCredPolicy;
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        Directory, File, FileLike, current_fd_table, fd_is_path, get_file_like, resolve_at,
-        resolve_at_with_boundary_checked, with_fs,
+        Directory, File, FileLike, InodeKey, current_fd_table, fd_is_path, get_file_like,
+        inotify::{ReplacedTarget, RenameEvent},
+        resolve_at, resolve_at_with_boundary_checked, with_fs,
     },
     mm::{VmMutPtr, VmPtr, vm_load_path_string, vm_load_string, vm_write_slice},
     task::UserTaskRef,
@@ -80,12 +81,12 @@ const _: () = {
     assert!(offset_of!(FiemapExtent, flags) == 40);
 };
 
-fn path_info_at(dirfd: i32, path: &str) -> StarryResult<(String, bool)> {
-    with_fs(dirfd, |fs| {
-        let loc = fs.resolve_no_follow(path)?;
-        let is_dir = loc.metadata()?.node_type == NodeType::Directory;
-        Ok((loc.absolute_path()?.to_string(), is_dir))
-    })
+fn join_child_path(dir_path: &str, name: &str) -> String {
+    if dir_path == "/" {
+        alloc::format!("/{name}")
+    } else {
+        alloc::format!("{dir_path}/{name}")
+    }
 }
 
 /// The ioctl() system call manipulates the underlying device parameters
@@ -360,9 +361,9 @@ pub fn sys_mkdirat(
     } else {
         dirfd
     };
-    let result = with_fs(resolve_dirfd, |fs| {
+    let location = with_fs(resolve_dirfd, |fs| {
         match fs.create_dir(&path, mode, uid, gid, &mutation_cred) {
-            Ok(_) => Ok(0),
+            Ok(location) => Ok(location),
             // mkdir on an existing path should report EEXIST.
             // Use no-follow lookup so dangling symlinks are treated as existing
             // entries, and avoid converting empty-path invalid input.
@@ -373,13 +374,9 @@ pub fn sys_mkdirat(
             }
             Err(err) => Err(err.into()),
         }
-    });
-    if result.is_ok()
-        && let Ok((path, _)) = path_info_at(dirfd, &path)
-    {
-        crate::file::inotify::notify_create_path(&path, true);
-    }
-    result
+    })?;
+    crate::file::inotify::notify_create_location(&location, true);
+    Ok(0)
 }
 
 pub fn sys_mknodat(
@@ -660,12 +657,20 @@ pub fn sys_unlinkat(
         return Err(StarryError::InvalidInput);
     }
 
-    let deleted = path_info_at(dirfd, &path).ok();
     let resolve_dirfd = if path.starts_with('/') {
         AT_FDCWD
     } else {
         dirfd
     };
+    let target_loc = with_fs(resolve_dirfd, |fs| Ok(fs.resolve_no_follow(&path)?)).ok();
+    let target_info = target_loc.as_ref().map(|loc| {
+        let (inode, parent_inode, name, abs_path) = crate::file::inotify::location_info(loc);
+        let is_dir = loc
+            .metadata()
+            .map(|metadata| metadata.node_type == NodeType::Directory)
+            .unwrap_or(false);
+        (inode, parent_inode, name, abs_path, is_dir)
+    });
     let result = with_fs(resolve_dirfd, |fs| {
         if flags & AT_REMOVEDIR as i32 != 0 {
             fs.remove_dir(&path, &mutation_cred)?;
@@ -674,11 +679,30 @@ pub fn sys_unlinkat(
         }
         Ok(0)
     });
-    if result.is_ok()
-        && let Some((path, is_dir)) = deleted
+    let delete_notification = match (result.is_ok(), target_loc, target_info) {
+        (true, Some(loc), Some((inode, parent_inode, name, abs_path, is_dir))) => {
+            let target_destroyed = is_dir
+                || loc
+                    .metadata()
+                    .map(|metadata| metadata.nlink == 0)
+                    .unwrap_or(true);
+            drop(loc);
+            Some((inode, parent_inode, name, abs_path, is_dir, target_destroyed))
+        }
+        _ => None,
+    };
+    if let Some((inode, parent_inode, name, abs_path, is_dir, target_destroyed)) =
+        delete_notification
     {
         // Notify watchers only after the filesystem deletion has succeeded.
-        crate::file::inotify::notify_delete_path(&path, is_dir);
+        crate::file::inotify::notify_delete_location(
+            inode,
+            parent_inode,
+            name.as_deref(),
+            &abs_path,
+            is_dir,
+            target_destroyed,
+        );
     }
     result
 }
@@ -1231,6 +1255,36 @@ pub fn sys_renameat2(
         ))
     })?;
 
+    let old_dir_inode = InodeKey::for_location(&old_dir);
+    let new_dir_inode = InodeKey::for_location(&new_dir);
+
+    let old_location = with_fs(old_dirfd, |fs| Ok(fs.resolve_no_follow(&old_path)?)).ok();
+    let old_info = old_location.as_ref().map(|loc| {
+        let inode = InodeKey::for_location(loc);
+        let abs_path = loc.absolute_path().ok().map(|path| path.to_string());
+        let is_dir = loc
+            .metadata()
+            .map(|metadata| metadata.node_type == NodeType::Directory)
+            .unwrap_or(false);
+        (inode, abs_path, is_dir)
+    });
+    drop(old_location);
+
+    let target_loc = with_fs(new_dirfd, |fs| Ok(fs.resolve_no_follow(&new_path)?)).ok();
+    let target_info = target_loc.as_ref().map(|loc| {
+        let inode = InodeKey::for_location(loc);
+        let abs_path = loc.absolute_path().ok().map(|path| path.to_string());
+        let is_dir = loc
+            .metadata()
+            .map(|metadata| metadata.node_type == NodeType::Directory)
+            .unwrap_or(false);
+        (inode, abs_path, is_dir)
+    });
+    let new_target_path = new_dir
+        .absolute_path()
+        .ok()
+        .map(|dir| join_child_path(dir.as_ref(), &new_name));
+
     // Propagate the filesystem errno directly to match renameat2 callers.
     with_fs(AT_FDCWD, |fs| {
         Ok(fs.rename_locations_with_boundaries_and_search(
@@ -1242,6 +1296,73 @@ pub fn sys_renameat2(
             &mutation_cred,
         )?)
     })?;
+
+    if let Some((old_inode, old_abs, old_is_dir)) = old_info {
+        let same_target = target_info
+            .as_ref()
+            .is_some_and(|(target_inode, _, _)| *target_inode == old_inode);
+        if !same_target && !(old_dir_inode == new_dir_inode && old_name == new_name) {
+            let new_abs = target_info
+                .as_ref()
+                .and_then(|(_, abs_path, _)| abs_path.clone())
+                .or(new_target_path);
+            if matches!(options, RenameOptions::EXCHANGE) {
+                if let Some((target_inode, target_abs, target_is_dir)) = target_info {
+                    let first = RenameEvent {
+                        old_inode,
+                        old_dir_inode,
+                        old_name: old_name.as_ref(),
+                        old_abs: old_abs.as_deref(),
+                        new_dir_inode,
+                        new_name: new_name.as_ref(),
+                        new_abs: new_abs.as_deref(),
+                        is_dir: old_is_dir,
+                    };
+                    let second = RenameEvent {
+                        old_inode: target_inode,
+                        old_dir_inode: new_dir_inode,
+                        old_name: new_name.as_ref(),
+                        old_abs: target_abs.as_deref(),
+                        new_dir_inode: old_dir_inode,
+                        new_name: old_name.as_ref(),
+                        new_abs: old_abs.as_deref(),
+                        is_dir: target_is_dir,
+                    };
+                    drop(target_loc);
+                    crate::file::inotify::notify_exchange(&first, &second);
+                }
+            } else {
+                let replaced = target_info.map(|(target_inode, _, target_is_dir)| {
+                    let destroyed = target_is_dir
+                        || target_loc
+                            .as_ref()
+                            .map(|loc| {
+                                loc.metadata()
+                                    .map(|metadata| metadata.nlink == 0)
+                                    .unwrap_or(true)
+                            })
+                            .unwrap_or(true);
+                    ReplacedTarget {
+                        inode: target_inode,
+                        is_dir: target_is_dir,
+                        destroyed,
+                    }
+                });
+                drop(target_loc);
+                let event = RenameEvent {
+                    old_inode,
+                    old_dir_inode,
+                    old_name: old_name.as_ref(),
+                    old_abs: old_abs.as_deref(),
+                    new_dir_inode,
+                    new_name: new_name.as_ref(),
+                    new_abs: new_abs.as_deref(),
+                    is_dir: old_is_dir,
+                };
+                crate::file::inotify::notify_rename(&event, replaced);
+            }
+        }
+    }
     Ok(0)
 }
 
