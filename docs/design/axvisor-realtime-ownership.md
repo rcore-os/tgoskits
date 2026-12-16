@@ -32,6 +32,12 @@ Distributor 发布全局配置，SPI/LPI 各持有唯一 IRQ 记录，各 vCPU �
 
 vCPU 执行者持有 CPU pin 和本地 IRQ exclusion。入客事务装载列表寄存器、执行客户机、回收硬件状态，再与双路定时器电平统一提交。物理应答在该 CPU 上完成或显式移交。发生装载或回收错误时，只有确认回滚后才允许重新入客。WFI 等待通过现有可重启定时器发布带世代的完成状态，在 park 前重查。
 
+`start_threaded_irqs` 在发布分发表前通过 `complete_housekeeping_set` 检查所有配置的 housekeeping CPU 是否在线。若有 CPU 离线，初始化返回 `TaskError::NotReady`，待 CPU 上线后可以重试。所有工作线程创建成功后才发布表。工作线程各自固定到一个 CPU，调度器的 `threads_allow_cpu_offline` 会拒绝让没有其他可运行位置的线程失去该 CPU。
+
+块设备扩展队列时，`BlockRuntimeOps::worker_cpu` 把队列槽位映射到 housekeeping CPU。队列线程和对应 IRQ 使用同一个 CPU 编号。这样即使独占 CPU 位于编号中间，普通队列也不会绑定到它。
+
+StarryOS 修改内核指令时，`stop_machine` 必须让每个在线 CPU 暂停并同步指令缓存。调度器按 `KernelStop` 线程的单核亲和性选择目标调度域，普通线程仍受共享域限制。AArch64 的 `perf::cpu_worker` 只为共享核初始化 PMU，溢出中断也只登记到这些 CPU。
+
 普通设备 IRQ 通过有界 top-half 发布工作，由 housekeeping 处理。IRQ 登记项持有队列节点，发布时无需分配。SPI 在原 CPU 的线程完成回调后解除 Active，LPI 在控制器完成应答后记录消息次数，由同一所有者处理。物理 UART 接收使用已登记的 hard handler，在有限批次内收走硬件 FIFO 的数据，再由现有串口线程处理后续 I/O。串口 IRQ 和线程均留在 housekeeping。PL011 与 16550 的 MMIO 修改虚拟寄存器和 FIFO，再通知现有 console worker。worker 在前端锁外完成格式化及宿主 I/O。FIFO 满时保留合法提交的数据及对应状态，消费后通知可写空间。
 
 ## 3. 验证与对照
@@ -40,7 +46,11 @@ vCPU 执行者持有 CPU pin 和本地 IRQ exclusion。入客事务装载列表�
 
 ### 3.1 正确性
 
-`cargo xtask test --since origin/dev` 验证被影响的软件包。通过有序握手验证租约争用、跨域 PI、中断重路由及后端暂缓。GICv2 和 GICv3 的 QEMU 用例分别验证对应的寄存器和 vCPU 生命周期。StarryOS 验证空池下的原有行为和有池下的有效 affinity。
+`cargo xtask test --since origin/dev` 验证被影响的软件包。通过有序握手验证租约争用、跨域 PI、中断重路由及后端暂缓。GICv2 和 GICv3 的 QEMU 用例分别验证对应的寄存器和 vCPU 生命周期。
+
+`cargo xtask arceos test qemu -g rust --arch aarch64 -c task-cpu-lifecycle` 在 CPU 1 离线期间检查完整集合不可用。重新上线后启动分发器，检查绑定的工作线程阻止再次下线，再用软件注入 `DeferredActivation::Message`，确认回调在 CPU 1 上运行。该用例不触发物理 SPI 或 LPI。
+
+`cargo xtask starry test qemu --arch aarch64 -c qemu/exclusive-affinity` 在四核虚拟机上将 CPU 2 设为独占核。用户程序直接调用 `sched_getaffinity`，检查初始掩码为 `0xb`。用 `sched_setaffinity` 同时请求 CPU 1 和 2 后，只能读回 CPU 1。单独请求 CPU 2 应返回 `EINVAL`，原掩码保持不变。
 
 ### 3.2 性能
 
