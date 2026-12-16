@@ -1,6 +1,8 @@
 use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec::Vec};
 
-use axfs_ng_vfs::{NodeFlags, SpecialNodeKind, VfsError, VfsResult};
+use axfs_ng_vfs::{
+    DirEntry, NamespaceAccess, NodeFlags, NodeOps, SpecialNodeKind, VfsError, VfsResult,
+};
 
 use super::{
     descriptor::{
@@ -22,6 +24,22 @@ pub(super) struct UsbRootDir {
 }
 
 impl SimpleDirOps for UsbRootDir {
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        name: &str,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        let Ok(bus) = expected.downcast::<SimpleDir<UsbBusDir>>() else {
+            return Ok(false);
+        };
+        let bus = bus.operations();
+        // Bus numbers belong to the fixed host set of one manager.
+        Ok(Arc::ptr_eq(&self.manager, &bus.manager)
+            && parse_numeric_component(name) == Some(bus.bus_num)
+            && self.manager.bus_numbers().contains(&bus.bus_num))
+    }
+
     fn is_cacheable(&self) -> bool {
         false
     }
@@ -65,6 +83,20 @@ struct UsbBusDir {
 }
 
 impl SimpleDirOps for UsbBusDir {
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        name: &str,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        let Some(binding) = expected.user_data().get::<super::UsbBinding>() else {
+            return Ok(false);
+        };
+        Ok(binding.bus == self.bus_num
+            && Some(binding.device) == parse_numeric_component(name)
+            && binding.current(&self.manager).is_some())
+    }
+
     fn is_cacheable(&self) -> bool {
         false
     }
@@ -84,12 +116,12 @@ impl SimpleDirOps for UsbBusDir {
         let Some(device_num) = parse_numeric_component(name) else {
             return Err(VfsError::NotFound);
         };
-        let (_, generation) = self
+        let (snapshot, generation) = self
             .manager
             .device_snapshot_with_generation(self.bus_num, device_num)
             .ok_or(VfsError::NotFound)?;
 
-        Ok(DeviceNode::new(
+        let node = DeviceNode::new(
             self.fs.clone(),
             SpecialNodeKind::CharacterDevice,
             usb_device_id(self.bus_num, device_num),
@@ -99,8 +131,12 @@ impl SimpleDirOps for UsbBusDir {
                 device_num,
                 generation,
             }),
-        )
-        .into_ops())
+        );
+        node.inode_user_data()
+            .expect("device owns inode data")
+            .lock()
+            .insert(super::UsbBinding::new(&snapshot, generation));
+        Ok(node.into_ops())
     }
 }
 

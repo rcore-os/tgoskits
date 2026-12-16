@@ -50,12 +50,16 @@ pub fn unix_to_dos(datetime: Duration) -> fatfs::DateTime {
     )
 }
 
-pub fn file_metadata(fs: &FatFilesystemInner, file: &ff::File, node_type: NodeType) -> Metadata {
+pub fn file_metadata(
+    fs: &FatFilesystemInner,
+    file: &ff::File,
+    node_type: NodeType,
+    inode: u64,
+) -> Metadata {
     let size = file.size().unwrap_or(0) as u64;
     let block_size = fs.inner.bytes_per_sector();
     Metadata {
-        // TODO: inode
-        inode: 1,
+        inode,
         device: 0,
         nlink: 1,
         mode: NodePermission::default(),

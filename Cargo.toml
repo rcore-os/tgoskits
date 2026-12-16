@@ -140,6 +140,7 @@ members = [
     "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/guest",
     "apps/starry/qemu/rust-hello/rust",
     "tools/hardware-kit",
+    "apps/starry/claude-code/runner",
     "tools/qperf",
     "tools/qperf/analyzer",
     "xtask",
