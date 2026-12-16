@@ -138,6 +138,17 @@ pub fn setup_guest_fdt_from_vmm(
         Vec::new()
     };
     selected_device_names.extend(appended_device_names);
+    if crate_config.base.cpu_dvfs.is_guest() && !base_is_root {
+        // Walk the assigned CPUs' OPP, clock and supply dependencies through
+        // the same selection rules as devices with explicitly assigned MMIO.
+        let phys_cpu_ids = crate_config.base.phys_cpu_ids.as_deref().unwrap_or(&[]);
+        selected_device_names.extend(fdt.iter_node_ids().filter_map(|id| {
+            let path = fdt.path_of(id);
+            let cpu = path.strip_prefix("/cpus/cpu@")?;
+            (!cpu.contains('/') && super::create::need_cpu_node(phys_cpu_ids, &fdt, id, &path))
+                .then_some(path)
+        }));
+    }
     reserve_excluded_device_ranges(vm_cfg, crate_config, fdt_bytes)?;
     let excluded_device_paths = vm_cfg
         .excluded_devices()

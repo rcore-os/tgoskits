@@ -64,12 +64,7 @@ pub(crate) fn create_guest_fdt(
     let mut guest_tree = FdtTree::clone_filtered(fdt, |node_id, path, node| {
         policy.should_keep(node_id, path, node)
     })?;
-    // A derived guest tree must not inherit the host CPU's DVFS controls. The
-    // CPU clock, OPP and regulator providers are physical host resources; the
-    // guest may still use the rest of the passthrough tree, but it must not be
-    // given bindings that make its cpufreq driver a second owner of those
-    // resources.
-    strip_cpu_power_dependencies(&mut guest_tree)?;
+    project_cpu_power_dependencies(&mut guest_tree, crate_config.base.cpu_dvfs.is_guest())?;
     prune_cpu_references(fdt, &mut guest_tree)?;
     super::disabled::apply(&mut guest_tree, crate_config)?;
     // With vCPU over-subscription (more guest vCPUs than host physical CPUs)
@@ -79,7 +74,7 @@ pub(crate) fn create_guest_fdt(
     Ok(guest_tree.finish())
 }
 
-fn strip_cpu_power_dependencies(guest: &mut FdtTree) -> AxVmResult {
+fn project_cpu_power_dependencies(guest: &mut FdtTree, guest_owns_cpufreq: bool) -> AxVmResult {
     const HOST_POWER_PROPERTIES: &[&str] = &[
         "#cooling-cells",
         "clock-names",
@@ -91,20 +86,35 @@ fn strip_cpu_power_dependencies(guest: &mut FdtTree) -> AxVmResult {
         "mem-supply",
         "nvmem-cell-names",
         "nvmem-cells",
+        "operating-points",
         "operating-points-v2",
         "rockchip,pvtm-freq",
         "rockchip,pvtm-low-len-sel",
         "rockchip,pvtm-voltage-sel",
     ];
 
+    let mut has_cpu_opps = false;
     let cpu_ids = super::tree::cpu_node_ids(guest.inner()).collect::<Vec<_>>();
     for node_id in cpu_ids {
         let node = guest.inner_mut().node_mut(node_id).ok_or_else(|| {
             ax_err_type!(InvalidData, "guest CPU node disappeared during filtering")
         })?;
+        has_cpu_opps |= ["operating-points", "operating-points-v2"]
+            .iter()
+            .any(|name| node.get_property(name).is_some());
         for name in HOST_POWER_PROPERTIES {
-            node.remove_property(name);
+            // Guest DVFS can use its published native OPPs. CPU idle and
+            // cache references remain governed by the virtual platform.
+            if !guest_owns_cpufreq || matches!(*name, "cpu-idle-states" | "next-level-cache") {
+                node.remove_property(name);
+            }
         }
+    }
+    if guest_owns_cpufreq && !has_cpu_opps {
+        return Err(ax_err_type!(
+            Unsupported,
+            "cpu_dvfs = guest requires native CPU OPP bindings for the assigned CPUs"
+        ));
     }
     Ok(())
 }

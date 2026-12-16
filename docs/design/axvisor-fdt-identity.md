@@ -32,6 +32,12 @@ ITS 允许多实例。`its::install_registers()` 先按 profile 路径绑定；�
 
 这一限制作用于显式 DTB 的 CPU 替换路径。宿主完整派生设备树的 `create_guest_fdt()` 也会删除选中 CPU 上的 OPP、时钟、供电、PVTM、NVMEM 和 thermal cooling 绑定；Axvisor 继续转发 SCMI mailbox，以便客户机使用分配设备所需的时钟和供电服务。由于客户机 CPU 节点不再引用宿主 CPU 的 SCMI clock、OPP 和 regulator，标准 cpufreq 驱动没有宿主 CPU 调频入口，不会成为 CPU 电源轨的第二个所有者。本次不新增独立客户机直通设备的任意路径或 GPA 重定位配置；既有直通资源映射仍需遵循已有配置契约，不能把本次身份修复解释为该能力已经可用。
 
+#### 客户机原生 CPU DVFS
+
+客户机在 `[base]` 设置 `cpu_dvfs = "guest"` 后，派生 DTB 保留分配给该客户机的
+CPU 时钟、OPP、供电和温控绑定。CPU idle-state 和缓存引用继续按现有规则移除。
+省略此项时沿用宿主所有权。详见[客户机配置中的 CPU 调频](../docs/architecture/axvisor/guest-configuration.md#cpu-调频)。
+
 ### 2.2 失败与验证
 
 `phandle_index()` 拒绝重复、保留值、错误长度以及 `phandle` 与 `linux,phandle` 不一致的输入。最终运行期固件输出再次检查编号唯一性。它不是任意厂商 binding 的全树语义校验器；未改写的客户机属性仍由对应设备模型和客户机驱动的契约约束。

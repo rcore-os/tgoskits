@@ -81,6 +81,7 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 | `id` | 非负整数 | `0` | VM ID；注册阶段还会拒绝与现有 VM 重复的 ID |
 | `name` | 字符串 | 空字符串 | VM 名称 |
 | `guest_type` | `"virtualized"` 或 `"passthrough"` | `"virtualized"` | 决定地址空间的初始策略，见 3.4 节 |
+| `cpu_dvfs` | `"host"` 或 `"guest"` | `"host"` | 指定物理 CPU 调频归属。通常只在申请原生调频的客户机中显式设为 `"guest"` |
 | `cpu_num` | 非负整数 | `0` | vCPU 数量 |
 | `phys_cpu_ids` | 整数数组或省略 | `None` | 配置 `phys_cpu_sets` 时表示各 vCPU 对客户机暴露的 ID；未配置时同时作为宿主 FDT CPU selector 与客户机 ID |
 | `phys_cpu_sets` | 整数数组或省略 | `None` | 按数组位置给出各 vCPU 的最终宿主 pCPU affinity 位图；在 FDT-backed AArch64/RISC-V 路径中必须与 `phys_cpu_ids` 等长且每项只选择一个宿主 pCPU |
@@ -91,6 +92,16 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 `VcpuPlacement::plan()` 校验每个独占 vCPU 都绑定到 `runtime.exclusive_cpu_pool` 中单独的逻辑 CPU。省略 CPU 亲和性时，共享 vCPU 使用可用的共享 CPU 集。AxVM 启动时一次申请所有租约，停机并完成线程和中断清理后释放。AArch64 独占 vCPU 在 GICv3 具备映射条件时使用硬件辅助的定时器投递。GICv2 使用软件投递。
 
 默认 `console0` 模拟宿主调试串口的型号、地址、中断和固件身份：AArch64/RISC-V 从宿主 FDT 中选定的控制台读取，x86/LoongArch 从 ACPI SPCR 读取。没有选定串口时使用 machine profile 的固定资源；已经选定但描述无效时直接报错。镜像需要固定串口地址时，可在 `[[devices.virtual]]` 的串口 model 下指定 `address`。例如 Orange Pi 5 Plus 上使用 QEMU PL011 地址的 Linux 客户机配置 `model = "pl011-mmio"` 和 `address = 0x09000000`；此时串口地址优先于宿主，中断自动分配，固件描述使用最终资源。
+
+#### CPU 调频
+
+在选定客户机的 `[base]` 加入 `cpu_dvfs = "guest"` 即可申请原生调频。省略时由宿主管理。
+若已有客户机占用，或宿主调频策略正在运行，创建请求会被拒绝。销毁占用的实例后，
+其他客户机可重新申请。
+
+直通客户机需使用宿主派生的 DTB，通过 `phys_cpu_ids` 绑定物理 CPU，并省略
+`phys_cpu_sets` 和 `dtb_path`。宿主 DTB 须提供分配 CPU 的 OPP 绑定。调频会影响同一
+物理频域的宿主和其他客户机。
 
 ### 3.2 `kernel`
 
