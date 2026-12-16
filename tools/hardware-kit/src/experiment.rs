@@ -311,6 +311,12 @@ fn execute(ws: &Workspace, name: &str, build: bool, server: &str, ty: &str) -> R
         fs::write(&path, toml::to_string_pretty(&config)?)?;
     }
     let mut cmd = xtask(ws)?;
+    if mode == "qemu"
+        && env::var_os("OSTOOL_SERVICE_DIR").is_none()
+        && let Some(run) = env::var_os("TG_EXECUTION_DIR")
+    {
+        cmd.env("OSTOOL_SERVICE_DIR", PathBuf::from(run).join("service"));
+    }
     cmd.args([meta["os"].as_str().unwrap(), mode, "--config"])
         .arg(path);
     if !build {

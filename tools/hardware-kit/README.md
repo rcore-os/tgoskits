@@ -19,6 +19,8 @@ cargo xtask experiment run demo
 
 本机板卡登记需要配套 ostool CLI。用 `cargo xtask experiment boards --server local` 查本机板型，远端换成完整 HTTP(S) 地址。一次运行可用 `cargo xtask experiment run NAME --server https://lab.example.org --board-type Rock-4D`，不传时沿用原有配置。远程 U-Boot 板测需要 ostool-server 0.11.0 或更高版本。
 
+Linux 上普通 QEMU 命令由 xtask 随本次运行启动隔离的 ostool 服务，结束时一并关闭，不需要另装 CLI。显式设置 `OSTOOL_SERVICE_DIR` 时沿用指定的服务。交互作业和本机板卡管理仍使用配套 CLI。
+
 Linux 下的构建、测试与运行会把命令、输出、进度和终态写入 `.tgos/runs/<id>/`，Studio 关闭期间也会记录。日志可能含本地路径和运行输出，分享前请检查敏感信息。界面只能停止由网页发起的前台命令，终端启动的命令在原终端停止。独立受管设备作业仍通过设备页控制。
 
 ## 1. 开发环境

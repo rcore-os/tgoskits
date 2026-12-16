@@ -2,6 +2,8 @@
 #![cfg_attr(not(any(windows, unix)), no_std)]
 
 #[cfg(target_os = "linux")]
+mod foreground;
+#[cfg(target_os = "linux")]
 mod record;
 
 #[cfg(any(windows, unix))]
@@ -20,9 +22,15 @@ async fn main() -> anyhow::Result<()> {
             .skip(1)
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("workspace");
+        if argv.iter().take(3).any(|v| v == "qemu") && foreground::private_service() {
+            return foreground::run().await;
+        }
+        // A downloaded CI binary may have been built in a different checkout.
+        let cwd = std::env::current_dir()?;
+        let root = cwd
+            .ancestors()
+            .find(|p| p.join("scripts/axbuild/Cargo.toml").is_file())
+            .unwrap_or(&cwd);
         if record::selected(&argv)
             && let Ok(code) = record::execute(root, &argv).await
         {

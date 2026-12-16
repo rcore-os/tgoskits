@@ -8823,6 +8823,7 @@ version = "0.5.11"
 dependencies = [
  "anyhow",
  "axbuild",
+ "ostool-service",
  "rustix",
  "serde_json",
  "tokio",

@@ -82,6 +82,14 @@ pub async fn execute(root: &Path, args: &[String]) -> Result<i32> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if matches!(
+        args.first().map(String::as_str),
+        Some("arceos" | "starry" | "axvisor")
+    ) && args.iter().take(3).any(|s| s == "qemu")
+        && env::var_os("OSTOOL_SERVICE_DIR").is_none()
+    {
+        command.env("OSTOOL_SERVICE_DIR", dir.join("service"));
+    }
     let gui = env::var("TG_RUN_SOURCE").as_deref() == Ok("gui");
     if gui {
         command.process_group(0);
