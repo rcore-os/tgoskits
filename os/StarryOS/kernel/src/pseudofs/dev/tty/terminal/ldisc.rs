@@ -470,6 +470,10 @@ pub struct LineDiscipline<R, W> {
     pushback: [u8; BUF_SIZE],
     pushback_head: usize,
     pushback_len: usize,
+    /// Input-flush generation: bumped whenever queued input is discarded
+    /// (`TCIFLUSH`/`TCSETSF`). A pushback whose chunk was taken under an
+    /// older generation must not re-publish bytes the flush already dropped.
+    flush_gen: u64,
     input_ready: Arc<PollSet>,
     worker_source: Arc<PollSet>,
     eof_ready: Arc<AtomicBool>,
@@ -578,6 +582,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             pushback: [0; BUF_SIZE],
             pushback_head: 0,
             pushback_len: 0,
+            flush_gen: 0,
             input_ready,
             worker_source,
             eof_ready,
@@ -609,9 +614,18 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
     /// Returns the un-delivered suffix of the most recent `take_rx` chunk to
     /// the front of the queue. The suffix is a subset of what `take_rx` just
     /// removed, so it always fits next to the remaining stash.
-    pub fn push_back_rx(&mut self, bytes: &[u8]) {
+    ///
+    /// `taken_gen` is the [`Self::flush_gen`] value sampled when the chunk
+    /// was taken. If an input flush ran since, the suffix is dropped: the
+    /// flush already discarded this input and must not be undone (Linux
+    /// consumes under `termios_rwsem`, so a flush always wins). Returns
+    /// whether the bytes were accepted.
+    pub fn push_back_rx(&mut self, bytes: &[u8], taken_gen: u64) -> bool {
         if bytes.is_empty() {
-            return;
+            return true;
+        }
+        if taken_gen != self.flush_gen {
+            return false;
         }
         assert!(bytes.len() + self.pushback_len <= BUF_SIZE);
         if self.pushback_len > 0 {
@@ -631,6 +645,13 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         // publishes it.
         let source = self.rx_poll_source();
         unsafe { source.wake(IoEvents::IN) };
+        true
+    }
+
+    /// Generation of the current input-flush state, sampled together with a
+    /// chunk take so its pushback can detect intervening flushes.
+    pub fn flush_gen(&self) -> u64 {
+        self.flush_gen
     }
 
     pub fn drain_input(&mut self) -> StarryResult<()> {
@@ -649,6 +670,9 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         // the rest of the queue.
         self.pushback_head = 0;
         self.pushback_len = 0;
+        // Invalidate every in-flight chunk: a pushback taken before this
+        // flush must stay dropped once its user copy faults.
+        self.flush_gen = self.flush_gen.wrapping_add(1);
         self.eof_ready.store(false, Ordering::Release);
         Ok(())
     }
@@ -1441,6 +1465,7 @@ mod tests {
             pushback: [0; BUF_SIZE],
             pushback_head: 0,
             pushback_len: 0,
+            flush_gen: 0,
             input_ready: input_ready.clone(),
             worker_source,
             eof_ready,
@@ -1514,6 +1539,7 @@ mod tests {
             pushback: [0; BUF_SIZE],
             pushback_head: 0,
             pushback_len: 0,
+            flush_gen: 0,
             input_ready,
             worker_source,
             eof_ready,
@@ -1531,7 +1557,7 @@ mod tests {
 
         *terminal.termios.lock_irqsave() =
             Arc::new(noncanonical_termios().with_vmin_vtime(5, 1));
-        ldisc.push_back_rx(b"Q");
+        ldisc.push_back_rx(b"Q", ldisc.flush_gen());
         assert!(
             ldisc.poll_read(),
             "VTIME>0 must poll ready on 1 byte below VMIN"
@@ -1543,12 +1569,12 @@ mod tests {
         // VTIME=0 keeps the VMIN threshold (test-tty-canon-switch subtest4).
         *terminal.termios.lock_irqsave() =
             Arc::new(noncanonical_termios().with_vmin_vtime(5, 0));
-        ldisc.push_back_rx(b"Q");
+        ldisc.push_back_rx(b"Q", ldisc.flush_gen());
         assert!(
             !ldisc.poll_read(),
             "VTIME=0 must still hold out for VMIN"
         );
-        ldisc.push_back_rx(b"WERTY");
+        ldisc.push_back_rx(b"WERTY", ldisc.flush_gen());
         assert!(ldisc.poll_read(), "VMIN satisfied must poll ready");
     }
 
@@ -1568,7 +1594,7 @@ mod tests {
         let mut registrar = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&waker);
         unsafe { registrar.register(input_ready.as_ref(), axpoll::IoEvents::IN) };
 
-        ldisc.push_back_rx(b"back");
+        ldisc.push_back_rx(b"back", ldisc.flush_gen());
         assert!(
             flag.0.load(Ordering::Acquire),
             "pushback must wake registered waiters"
@@ -1576,5 +1602,37 @@ mod tests {
         let mut out = [0u8; 8];
         let n = ldisc.read(&mut out).unwrap();
         assert_eq!(&out[..n], b"back");
+    }
+
+    #[test]
+    fn push_back_rx_after_flush_is_dropped() {
+        // The un-delivered suffix of a chunk taken before TCIFLUSH/TCSETSF
+        // must not reappear after the flush returned: the flush discards this
+        // input and a later short-copy fault may not undo it (Linux consumes
+        // under termios_rwsem, so the flush always wins).
+        //
+        // The Passive variant is used because `drain_input` locks the
+        // InterruptDriven reader, and host unit tests have no ax-task runtime.
+        let terminal = Arc::new(Terminal::default());
+        let mut ldisc = LineDiscipline::new(
+            terminal.clone(),
+            TtyConfig {
+                reader: MockReader::new(Vec::new()),
+                writer: MockWriter,
+                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
+            },
+        );
+
+        let taken_gen = ldisc.flush_gen();
+        ldisc.drain_input().unwrap();
+        assert!(
+            !ldisc.push_back_rx(b"staged", taken_gen),
+            "a chunk taken before the flush must stay dropped"
+        );
+        assert_eq!(ldisc.rx_available(), 0);
+
+        // A chunk taken after the flush is accepted again.
+        assert!(ldisc.push_back_rx(b"new", ldisc.flush_gen()));
+        assert_eq!(ldisc.rx_available(), 3);
     }
 }

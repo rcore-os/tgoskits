@@ -458,17 +458,21 @@ impl File {
             .ok_or(StarryError::NotATty)?;
         let canonical = policy.canonical;
         let chunk = match read.map_err(StarryError::from) {
-            Ok(taken) => {
+            Ok((taken, flush_gen)) => {
                 // One partial copy stops at the fault point and reports its
                 // prefix; only a fault before the first byte fails the read,
                 // because no count is observable then. Either way the bytes
                 // that never reached the user buffer go back to the tty
                 // queue: Linux's do_tty_read advances the read buffer only
-                // past the bytes copy_to_iter actually copied.
+                // past the bytes copy_to_iter actually copied. The take's
+                // flush generation travels with them so a concurrent input
+                // flush stays authoritative (the pushback is dropped then).
                 match dst.write(&buf[..taken]) {
                     Ok(copied) => {
                         if copied < taken {
-                            device.driver.push_back_tty_bytes(&buf[copied..taken]);
+                            device
+                                .driver
+                                .push_back_tty_bytes(&buf[copied..taken], flush_gen);
                         }
                         Ok(TtyChunk {
                             taken,
@@ -477,7 +481,7 @@ impl File {
                         })
                     }
                     Err(err) => {
-                        device.driver.push_back_tty_bytes(&buf[..taken]);
+                        device.driver.push_back_tty_bytes(&buf[..taken], flush_gen);
                         Err(StarryError::from(err))
                     }
                 }
