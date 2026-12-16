@@ -40,8 +40,11 @@ pub(crate) type VCpu = AxVCpu<ArchVCpu>;
 /// Architecture-independent observation copied from the owning vCPU task.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VcpuSnapshot {
+    /// VM-local vCPU identifier.
     pub id: usize,
+    /// Current execution state observed for this vCPU.
     pub state: VmVcpuState,
+    /// Allowed host physical CPU affinity mask, or `None` when unbound.
     pub phys_cpu_set: Option<usize>,
     /// Base policy sampled from the active host task; `None` without an owner task.
     pub host_base_policy: Option<crate::SchedulePolicy>,
@@ -151,13 +154,21 @@ impl AxVMResources {
     }
 }
 
+/// Architecture-prepared inputs for one VM's fw_cfg device.
 pub struct FwCfgDeviceConfig {
+    /// Configured fw_cfg transport base (MMIO GPA or x86 PIO selector port).
     pub base: GuestPhysAddr,
+    /// Configured transport span in bytes (`0x0c` for the x86 PIO profile).
     pub size: usize,
+    /// Architecture-prepared kernel image payload.
     pub kernel: FwCfgKernelPayload,
+    /// Optional initrd bytes exposed through fw_cfg.
     pub initrd: Option<Arc<[u8]>>,
+    /// Optional guest kernel command line.
     pub cmdline: Option<String>,
+    /// Number of guest CPUs reported through fw_cfg.
     pub cpu_num: u16,
+    /// Platform memory layout and ACPI firmware inputs.
     pub platform: FwCfgPlatformConfig,
 }
 

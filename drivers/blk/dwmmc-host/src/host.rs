@@ -199,6 +199,7 @@ impl IrqCore {
     }
 }
 
+/// Driven Synopsys DesignWare Mobile Storage Host controller instance.
 pub struct DwMmc {
     pub(crate) regs: VolatilePtr<'static, RegisterBlock>,
     pub(crate) base_addr: usize,
@@ -303,6 +304,7 @@ impl DwMmc {
         self.fifo_config = config;
     }
 
+    /// Returns the FIFO capability currently programmed into the controller.
     pub const fn fifo_config(&self) -> FifoConfig {
         self.fifo_config
     }
@@ -546,6 +548,9 @@ impl DwMmc {
         self.regs.clksrc().write(0);
     }
 
+    /// Enables controller completion and error interrupts.
+    ///
+    /// Callers must install the IRQ endpoint before enabling this mask.
     pub fn enable_completion_irq(&mut self) {
         self.completion_irq_enabled.store(true, Ordering::Release);
         self.regs.intmask().write(
@@ -556,12 +561,14 @@ impl DwMmc {
         self.regs.ctrl().update(|r| r.with_int_enable(true));
     }
 
+    /// Disables all controller completion and error interrupt sources.
     pub fn disable_completion_irq(&mut self) {
         self.completion_irq_enabled.store(false, Ordering::Release);
         self.regs.intmask().write(0);
         self.regs.ctrl().update(|r| r.with_int_enable(false));
     }
 
+    /// Returns whether completion interrupts are currently enabled.
     pub fn completion_irq_enabled(&self) -> bool {
         self.completion_irq_enabled.load(Ordering::Acquire)
     }

@@ -20,6 +20,8 @@ use crate::mmio::iomap;
 
 mod rdif_glue;
 
+/// Parser adapter that translates Rockchip FDT pinctrl and GPIO bindings into
+/// portable RDIF pinctrl settings.
 pub use rdif_glue::RockchipFdtPinctrlParser;
 use rdif_glue::{ROCKCHIP_PIN_CONFIG_DRIVE_RAW, gpio_bank_index};
 
@@ -75,6 +77,7 @@ crate::model_register!(
     ],
 );
 
+/// Rockchip pin-controller interface discovered from an FDT pinctrl node.
 pub struct RockchipPinCtrl {
     inner: PinCtrl,
     driver_name: &'static str,
@@ -87,6 +90,16 @@ impl RockchipPinCtrl {
         Self { inner, driver_name }
     }
 
+    /// Applies the pinctrl and GPIO configuration for a fixed-regulator node.
+    ///
+    /// The regulator node is looked up by `phandle`. After configuring its
+    /// pins, this waits for the firmware-declared `startup-delay-us` in
+    /// microseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OnProbeError`] if the active FDT is unavailable, the phandle
+    /// is missing, or applying the regulator configuration fails.
     pub fn enable_fixed_regulator(&mut self, phandle: Phandle) -> Result<(), OnProbeError> {
         let fdt = live_fdt()?;
         let node = fdt.get_by_phandle(phandle).ok_or_else(|| {

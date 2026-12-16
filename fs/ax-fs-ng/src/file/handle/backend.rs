@@ -25,20 +25,31 @@ pub trait OpenedFileIo: Send + Sync {
         Err(VfsError::OperationNotSupported)
     }
 
+    /// Returns the current logical length of the file in bytes.
     fn len(&self) -> VfsResult<u64>;
+    /// Returns whether the current logical length is zero.
     fn is_empty(&self) -> VfsResult<bool> {
         self.len().map(|len| len == 0)
     }
+    /// Returns node behavior flags that affect how I/O is dispatched.
     fn flags(&self) -> NodeFlags;
+    /// Reads up to `buf.len()` bytes starting at byte `offset`.
+    ///
+    /// Returns the number of bytes read, which may be less than requested.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
+    /// Writes up to `buf.len()` bytes starting at byte `offset`.
+    ///
+    /// Returns the number of bytes written, which may be less than requested.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
     /// Returns the number of bytes written and the resulting end offset.
     fn append(&self, _buf: &[u8]) -> VfsResult<(usize, u64)> {
         Err(VfsError::InvalidInput)
     }
+    /// Truncates or extends the file to `len` bytes.
     fn set_len(&self, _len: u64) -> VfsResult<()> {
         Err(VfsError::InvalidInput)
     }
+    /// Flushes cached data, and metadata when `data_only` is false, to storage.
     fn sync(&self, data_only: bool) -> VfsResult<()>;
 }
 
@@ -73,7 +84,9 @@ pub enum FileBackend {
     Direct(Location),
     /// The opened handle has independent I/O, and the location supplies metadata.
     Opened {
+        /// Location used for metadata and permission checks.
         location: Location,
+        /// Positioned I/O implementation selected for this open handle.
         io: Arc<dyn OpenedFileIo>,
     },
 }

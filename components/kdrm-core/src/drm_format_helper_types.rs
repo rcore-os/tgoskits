@@ -10,14 +10,20 @@
 use core::{ffi::c_void, mem::size_of};
 
 #[repr(C)]
+/// Temporary scratch allocation reused by DRM format conversion helpers.
 pub struct DrmFormatConvStateTmp {
+    /// Pointer to the scratch buffer, or null when no buffer is allocated.
     pub mem: *mut c_void,
+    /// Capacity of `mem` in bytes.
     pub size: usize,
+    /// Whether `mem` was supplied by the caller instead of allocated by DRM.
     pub preallocated: bool,
 }
 
 #[repr(C)]
+/// Reusable conversion state passed across DRM format conversion operations.
 pub struct DrmFormatConvState {
+    /// Temporary scratch buffer state retained between conversion calls.
     pub tmp: DrmFormatConvStateTmp,
 }
 

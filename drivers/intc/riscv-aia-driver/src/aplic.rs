@@ -18,10 +18,15 @@ const TARGET: usize = 0x3004;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum SourceMode {
+    /// Source is disabled and does not generate interrupts.
     Inactive    = 0,
+    /// Interrupt is latched on a low-to-high input transition.
     EdgeRising  = 4,
+    /// Interrupt is latched on a high-to-low input transition.
     EdgeFalling = 5,
+    /// Interrupt remains pending while the input is high.
     LevelHigh   = 6,
+    /// Interrupt remains pending while the input is low.
     LevelLow    = 7,
 }
 

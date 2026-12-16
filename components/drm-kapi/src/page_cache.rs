@@ -15,7 +15,9 @@ use crate::{
 /// Cache attribute requested for a page array.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CacheAttribute {
+    /// Normal write-back cached memory semantics.
     WriteBack,
+    /// Write-combining memory semantics for device mappings.
     WriteCombine,
 }
 

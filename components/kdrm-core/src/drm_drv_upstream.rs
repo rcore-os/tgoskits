@@ -34,19 +34,27 @@ use crate::{
     },
 };
 
+/// Minor type ID for primary DRM device nodes.
 pub const DRM_MINOR_PRIMARY: c_int = 0;
+/// Minor type ID for legacy DRM control nodes.
 pub const DRM_MINOR_CONTROL: c_int = 1;
+/// Minor type ID for render-only DRM device nodes.
 pub const DRM_MINOR_RENDER: c_int = 2;
+/// Minor type ID for accel DRM device nodes.
 pub const DRM_MINOR_ACCEL: c_int = 3;
 
 #[repr(C)]
+/// Snapshot of the task associated with a DRM device wedge event.
 pub struct DrmWedgeTaskInfo {
+    /// Process ID of the task that triggered the wedge event.
     pub pid: i32,
+    /// Fixed 16-byte NUL-padded task command name.
     pub comm: [u8; 16],
 }
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_minors_xa
 #[unsafe(no_mangle)]
+/// Global XArray mapping allocated DRM minor indices to minor objects.
 pub static mut drm_minors_xa: XArray = XArray::new(XA_FLAGS_ALLOC);
 
 // upstream: drivers/gpu/drm/drm_drv.c drm_minor_get_xa()
@@ -328,6 +336,7 @@ pub unsafe extern "C" fn drm_dev_wedged_event(
 #[repr(C, align(8))]
 pub struct DrmFsInode {
     _before_i_mapping: [u8; 48],
+    /// Address-space pointer backing the anonymous DRM device inode.
     pub i_mapping: *mut c_void,
     mapping_file: *mut drm_kapi::shmem::File,
     _tail: [u8; 480],

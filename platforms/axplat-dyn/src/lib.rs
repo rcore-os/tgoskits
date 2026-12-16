@@ -1,3 +1,9 @@
+//! Dynamic platform runtime backed by `somehal` boot services.
+//!
+//! This crate adapts the `ax_plat` interface to a hardware description
+//! discovered at boot and exposes initialization, timer, IRQ, and resource
+//! helpers for dynamically configured platforms.
+
 #![no_std]
 
 extern crate alloc;
@@ -13,6 +19,7 @@ extern crate log;
 mod boot;
 mod console;
 mod cpu;
+/// Device probing and discovery for the dynamic platform.
 pub mod drivers;
 mod generic_timer;
 mod init;
@@ -29,6 +36,8 @@ pub use generic_timer::try_init_epoch_offset;
 #[doc(hidden)]
 pub use somehal::console::deferred_boot_console_failure;
 pub use somehal::{ExecutionSnapshot, HandoffError, PhysicalRange, boot_resources};
+
+/// Returns the framework IRQ number used for inter-processor interrupts.
 pub fn ipi_irq() -> ax_plat::irq::IrqId {
     somehal::irq::ipi_irq()
 }

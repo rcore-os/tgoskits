@@ -27,6 +27,7 @@ use crate::{
 };
 
 bitflags! {
+    /// Per-inode behavior flags consumed by VFS I/O layers.
     #[derive(Debug, Clone, Copy)]
     pub struct NodeFlags: u32 {
         /// Indicates that this file behaves like a stream.
@@ -114,25 +115,33 @@ pub trait NodeOps: Send + Sync + 'static {
 
 /// Persistent extended-attribute capability owned by a filesystem inode.
 pub trait XattrOps: Send + Sync {
+    /// Returns the value stored under `name`, or [`VfsError::DataMissing`] if absent.
     fn get_xattr(&self, name: &[u8]) -> VfsResult<Vec<u8>>;
 
+    /// Returns the names of all extended attributes on this inode.
     fn list_xattrs(&self) -> VfsResult<Vec<Vec<u8>>>;
 
+    /// Stores `value` under `name` according to `mode`.
     fn set_xattr(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> VfsResult<()>;
 
+    /// Removes the extended attribute `name`, or returns [`VfsError::DataMissing`].
     fn remove_xattr(&self, name: &[u8]) -> VfsResult<()>;
 }
 
 /// Create/replace policy passed through VFS without Linux flag bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XattrSetMode {
+    /// Create the attribute or replace its existing value.
     Upsert,
+    /// Create the attribute and fail with [`VfsError::AlreadyExists`] if present.
     Create,
+    /// Replace an existing attribute and fail with [`VfsError::DataMissing`] if absent.
     Replace,
 }
 
 /// Reads the target stored by a symbolic-link inode.
 pub trait SymlinkOps: NodeOps {
+    /// Returns the symbolic link's literal target string.
     fn read_link(&self) -> VfsResult<String>;
 
     /// Whether a successful ordinary `read_link` returns a target that cannot
@@ -145,9 +154,13 @@ pub trait SymlinkOps: NodeOps {
 /// Special inode kinds whose open semantics are assigned by the operating system.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SpecialNodeKind {
+    /// A named pipe.
     Fifo,
+    /// A socket endpoint.
     Socket,
+    /// A character device.
     CharacterDevice,
+    /// A block device.
     BlockDevice,
 }
 
@@ -233,12 +246,14 @@ impl fmt::Debug for NodeBody {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DentryId(usize);
 
+/// Key identifying a mount root or a named directory entry within a mount tree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum ReferenceKey {
     Root,
     Entry(DentryId),
 }
 
+/// Identity metadata linking a dentry to its parent and name.
 #[derive(Debug)]
 pub struct Reference {
     position: DentryPosition,
@@ -255,6 +270,9 @@ enum SlotBinding {
 }
 
 impl Reference {
+    /// Creates a reference with an optional parent and entry name.
+    ///
+    /// Use [`Self::root`] to create a mount-root reference.
     pub fn new(parent: Option<DirEntry>, name: String) -> Self {
         let name = Arc::from(name);
         Self {
@@ -291,6 +309,7 @@ impl Reference {
         }
     }
 
+    /// Creates the canonical reference for a mount root directory.
     pub fn root() -> Self {
         Self {
             position: DentryPosition::Root,
@@ -330,6 +349,8 @@ impl DentryPosition {
         }
     }
 
+    /// Returns the parent entry for linked, disconnected, and indeterminate
+    /// positions.
     pub fn parent(&self) -> Option<&DirEntry> {
         match self {
             Self::Linked { parent, .. }
@@ -339,6 +360,7 @@ impl DentryPosition {
         }
     }
 
+    /// Returns this position's entry name; root positions use an empty string.
     pub fn name(&self) -> &str {
         match self {
             Self::Linked { name, .. }
@@ -366,17 +388,24 @@ impl fmt::Debug for DentryPosition {
     }
 }
 
+/// Type-erased per-inode storage keyed by Rust [`TypeId`].
 #[derive(Default, Clone)]
 pub struct TypeMap(SmallVec<[(TypeId, Arc<dyn Any + Send + Sync>); 2]>);
 impl TypeMap {
+    /// Creates an empty type map.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Appends `value` to the map.
+    ///
+    /// Lookups return the first matching type, so inserting a type that is
+    /// already present does not replace the existing value.
     pub fn insert<T: Any + Send + Sync>(&mut self, value: T) {
         self.0.push((TypeId::of::<T>(), Arc::new(value)));
     }
 
+    /// Returns the first value stored for type `T`, if any.
     pub fn get<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
         self.0
             .iter()
@@ -390,6 +419,7 @@ impl TypeMap {
             .and_then(|value| value.downcast().ok())
     }
 
+    /// Returns the existing value for `T`, or creates and stores one with `f`.
     pub fn get_or_insert_with<T: Any + Send + Sync>(&mut self, f: impl FnOnce() -> T) -> Arc<T> {
         if let Some(value) = self.get::<T>() {
             value
@@ -452,9 +482,13 @@ impl fmt::Debug for Inner {
     }
 }
 
+/// A shared directory entry handle combining a node with its dentry identity.
+///
+/// Clones refer to the same underlying node, metadata, and user data.
 #[derive(Debug, Clone)]
 pub struct DirEntry(Arc<Inner>);
 
+/// Non-owning handle to a [`DirEntry`].
 #[derive(Debug, Clone)]
 pub struct WeakDirEntry(Weak<Inner>);
 
@@ -468,6 +502,7 @@ impl WeakDirEntry {
         core::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&entry.0))
     }
 
+    /// Returns a strong entry handle while the underlying dentry is still alive.
     pub fn upgrade(&self) -> Option<DirEntry> {
         self.0.upgrade().map(DirEntry)
     }
@@ -475,23 +510,31 @@ impl WeakDirEntry {
 
 #[inherit_methods(from = "self.0.node")]
 impl DirEntry {
+    /// Returns the inode number of this entry.
     pub fn inode(&self) -> u64;
 
+    /// Returns the filesystem that owns this entry.
     pub fn filesystem(&self) -> &dyn FilesystemOps;
 
+    /// Applies `update` to the node's metadata.
     pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
 
+    /// Returns the node's size in bytes.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> VfsResult<u64>;
 
+    /// Returns the node's behavior flags.
     pub fn flags(&self) -> NodeFlags;
 
+    /// Returns the inode's persistence writeback policy.
     pub fn writeback_policy(&self) -> VfsResult<WritebackPolicy>;
 
+    /// Flushes node data, and metadata when `data_only` is false, to storage.
     pub fn sync(&self, data_only: bool) -> VfsResult<()>;
 }
 
 impl DirEntry {
+    /// Creates a regular-file dentry for `node` with the supplied reference.
     pub fn new_file(node: FileNode, reference: Reference) -> Self {
         Self::new_file_cyclic(|_| node, reference)
     }
@@ -546,6 +589,9 @@ impl DirEntry {
         Self::new_leaf_cyclic(|this| NodeBody::Symlink(node(this)), reference)
     }
 
+    /// Creates a directory dentry using `node_fn` and a weak self-reference.
+    ///
+    /// The callback may retain the weak entry to break parent/child cycles.
     pub fn new_dir(node_fn: impl FnOnce(WeakDirEntry) -> DirNode, reference: Reference) -> Self {
         Self(Arc::new_cyclic(|this| Inner {
             node: NodeBody::Directory(Box::new(
@@ -558,6 +604,7 @@ impl DirEntry {
         }))
     }
 
+    /// Returns metadata for this entry with its type synchronized to the node body.
     pub fn metadata(&self) -> VfsResult<Metadata> {
         self.0.node.metadata().map(|mut metadata| {
             metadata.node_type = self.0.node.node_type();
@@ -565,6 +612,9 @@ impl DirEntry {
         })
     }
 
+    /// Downcasts the underlying node operations to a concrete backend type.
+    ///
+    /// Returns [`VfsError::InvalidInput`] when the node is not an instance of `T`.
     pub fn downcast<T: NodeOps>(&self) -> VfsResult<Arc<T>> {
         self.0
             .node
@@ -574,10 +624,12 @@ impl DirEntry {
             .map_err(|_| VfsError::InvalidInput)
     }
 
+    /// Creates a non-owning handle to this entry.
     pub fn downgrade(&self) -> WeakDirEntry {
         WeakDirEntry(Arc::downgrade(&self.0))
     }
 
+    /// Returns the mount-tree identity key for this entry.
     pub(crate) fn key(&self) -> ReferenceKey {
         // Only a dentry created without a parent can be a filesystem root.
         // Moving a named entry never changes its mount key.
@@ -671,10 +723,12 @@ impl DirEntry {
         Ok(Some(NameChange(self)))
     }
 
+    /// Returns the stable identity of this dentry while it is alive.
     pub fn id(&self) -> DentryId {
         DentryId(self.as_ptr())
     }
 
+    /// Returns a consistent snapshot of this dentry's namespace position.
     pub fn position(&self) -> DentryPosition {
         self.0.position.lock().clone()
     }
@@ -781,14 +835,17 @@ impl DirEntry {
         }
     }
 
+    /// Returns the node type represented by this entry's node body.
     pub fn node_type(&self) -> NodeType {
         self.0.node.node_type()
     }
 
+    /// Returns the parent directory entry, or `None` if this entry has no parent.
     pub fn parent(&self) -> Option<Self> {
         self.0.position.lock().parent().cloned()
     }
 
+    /// Returns this entry's name; mount roots use an empty string.
     pub fn name(&self) -> Arc<str> {
         match &*self.0.position.lock() {
             DentryPosition::Linked { name, .. }
@@ -804,6 +861,9 @@ impl DirEntry {
         self.0.position.lock().parent().is_none()
     }
 
+    /// Returns whether `self` is `other` or one of its directory ancestors.
+    ///
+    /// The walk follows stored parent references within the filesystem tree.
     pub fn is_ancestor_of(&self, other: &Self) -> VfsResult<bool> {
         let mut current = other.clone();
         loop {
@@ -835,6 +895,10 @@ impl DirEntry {
         }
     }
 
+    /// Builds the absolute path of this entry from its parent chain.
+    ///
+    /// Path construction stops at a reference without a parent and roots the
+    /// result at `/`; mountpoints are not traversed by this method.
     pub fn absolute_path(&self) -> VfsResult<PathBuf> {
         let mut components = vec![];
         self.collect_absolute_path(&mut components)?;
@@ -843,14 +907,22 @@ impl DirEntry {
             .collect())
     }
 
+    /// Returns whether this entry is a regular file or a special file.
+    ///
+    /// Directories and symbolic links return `false`.
     pub fn is_file(&self) -> bool {
         matches!(self.0.node, NodeBody::Regular(_) | NodeBody::Special(..))
     }
 
+    /// Returns whether this entry is a directory.
     pub fn is_dir(&self) -> bool {
         matches!(self.0.node, NodeBody::Directory(_))
     }
 
+    /// Returns the regular-file node, or an error for other node types.
+    ///
+    /// Returns [`VfsError::IsADirectory`] for directories and
+    /// [`VfsError::InvalidInput`] for special files and symbolic links.
     pub fn as_file(&self) -> VfsResult<&FileNode> {
         match &self.0.node {
             NodeBody::Regular(file) => Ok(file),
@@ -867,6 +939,7 @@ impl DirEntry {
         }
     }
 
+    /// Returns the directory node, or [`VfsError::NotADirectory`] for other types.
     pub fn as_dir(&self) -> VfsResult<&DirNode> {
         match &self.0.node {
             NodeBody::Directory(dir) => Ok(dir),
@@ -874,10 +947,14 @@ impl DirEntry {
         }
     }
 
+    /// Returns whether both handles point to the same underlying dentry.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Returns the underlying dentry address for identity hashing and diagnostics.
+    ///
+    /// The returned address must not be dereferenced.
     pub fn as_ptr(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
     }
@@ -890,10 +967,13 @@ impl DirEntry {
         }
     }
 
+    /// Reads the symbolic link target, or returns [`VfsError::InvalidData`] if
+    /// this entry is not a symbolic link.
     pub fn read_link(&self) -> VfsResult<String> {
         self.as_symlink()?.read_link()
     }
 
+    /// Locks and returns inode-owned state, falling back to dentry-local state.
     pub fn user_data(&self) -> RawSpinLockGuard<'_, TypeMap> {
         match self.0.node.inode_user_data() {
             Some(state) => state.lock(),
@@ -901,6 +981,8 @@ impl DirEntry {
         }
     }
 
+    /// Returns the extended attribute `name`, or [`VfsError::OperationNotSupported`]
+    /// when the inode does not support extended attributes.
     pub fn get_xattr(&self, name: &[u8]) -> VfsResult<Vec<u8>> {
         self.0
             .node
@@ -909,6 +991,8 @@ impl DirEntry {
             .get_xattr(name)
     }
 
+    /// Lists extended-attribute names, or returns
+    /// [`VfsError::OperationNotSupported`] when unsupported.
     pub fn list_xattrs(&self) -> VfsResult<Vec<Vec<u8>>> {
         self.0
             .node
@@ -917,6 +1001,8 @@ impl DirEntry {
             .list_xattrs()
     }
 
+    /// Sets extended attribute `name` according to `mode`, or returns
+    /// [`VfsError::OperationNotSupported`] when unsupported.
     pub fn set_xattr(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> VfsResult<()> {
         self.0
             .node
@@ -925,6 +1011,8 @@ impl DirEntry {
             .set_xattr(name, value, mode)
     }
 
+    /// Removes extended attribute `name`, or returns
+    /// [`VfsError::OperationNotSupported`] when unsupported.
     pub fn remove_xattr(&self, name: &[u8]) -> VfsResult<()> {
         self.0
             .node

@@ -26,6 +26,7 @@ const REGION_GRANULE: usize = 2 * 1024 * 1024;
 static GLOBAL_ALLOCATOR_LIVE: AtomicBool = AtomicBool::new(false);
 
 #[doc(hidden)]
+/// Resets the process-wide initialized-region guard for isolated tests.
 pub fn __reset_global_allocator_singleton_for_tests() {
     GLOBAL_ALLOCATOR_LIVE.store(false, Ordering::Release);
 }

@@ -19,16 +19,26 @@ use drm_kapi::{
 use crate::{drm_dp_types::DpSdp, hdmi_types::*};
 
 // Constants from Linux include/linux/hdmi.h & include/drm/display/drm_dp.h
+/// 24-bit HDMI Licensing IEEE organizationally unique identifier.
 pub const HDMI_IEEE_OUI: u32 = 0x000c03;
+/// 24-bit HDMI Forum IEEE organizationally unique identifier.
 pub const HDMI_FORUM_IEEE_OUI: u32 = 0xc45dd8;
+/// Size in bytes of the common HDMI infoframe header.
 pub const HDMI_INFOFRAME_HEADER_SIZE: usize = 4;
+/// Payload size in bytes of an AVI infoframe, excluding the common header.
 pub const HDMI_AVI_INFOFRAME_SIZE: usize = 13;
+/// Payload size in bytes of an SPD infoframe, excluding the common header.
 pub const HDMI_SPD_INFOFRAME_SIZE: usize = 25;
+/// Payload size in bytes of an Audio infoframe, excluding the common header.
 pub const HDMI_AUDIO_INFOFRAME_SIZE: usize = 10;
+/// Payload size in bytes of a DRM infoframe, excluding the common header.
 pub const HDMI_DRM_INFOFRAME_SIZE: usize = 26;
+/// Payload size in bytes of a Vendor infoframe, excluding the common header.
 pub const HDMI_VENDOR_INFOFRAME_SIZE: usize = 4;
+/// Largest infoframe payload size supported by this module, in bytes.
 pub const HDMI_MAX_INFOFRAME_SIZE: usize = 27;
 
+/// Second SDP header byte identifying an audio stream SDP.
 pub const DP_SDP_AUDIO_INFOFRAME_HB2: u8 = 0x1b;
 
 macro_rules! hdmi_log {

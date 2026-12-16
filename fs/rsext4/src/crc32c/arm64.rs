@@ -1,3 +1,5 @@
+//! ARMv8 CRC32C instruction backend.
+
 // In `core::arch::aarch64`, the intrinsics with the `c` suffix implement the
 // Castagnoli polynomial used by CRC32C.
 

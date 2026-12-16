@@ -20,6 +20,7 @@ mod fat;
 #[cfg(feature = "fat")]
 pub use fat::register_vfat;
 
+/// Extended filesystem adapter for block-backed volumes.
 #[cfg(feature = "ext4")]
 pub mod ext4;
 

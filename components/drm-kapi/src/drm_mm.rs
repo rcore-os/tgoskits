@@ -28,9 +28,13 @@ const DRM_MM_NODE_SCANNED_BIT: u32 = 1;
 
 /// `enum drm_mm_insert_mode` and `DRM_MM_INSERT_ONCE` from include/drm/drm_mm.h.
 pub const DRM_MM_INSERT_BEST: u32 = 0;
+/// Selects the lowest-address hole that can satisfy an allocation.
 pub const DRM_MM_INSERT_LOW: u32 = 1;
+/// Selects the highest-address hole that can satisfy an allocation.
 pub const DRM_MM_INSERT_HIGH: u32 = 2;
+/// Selects a hole using the eviction-order stack.
 pub const DRM_MM_INSERT_EVICT: u32 = 3;
+/// Mode modifier that performs at most one allocation attempt.
 pub const DRM_MM_INSERT_ONCE: u32 = 1 << 31;
 
 /// `struct drm_mm_scan` from include/drm/drm_mm.h (80 bytes on x86_64).

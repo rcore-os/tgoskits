@@ -232,9 +232,13 @@ struct Hardware {
 /// A fault reported by EVTQ. `address` is the device-supplied IOVA.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SmmuFault {
+    /// Event identifier reported by the SMMU event record.
     pub event_id: u8,
+    /// Stream identifier of the transaction that faulted.
     pub stream: StreamId,
+    /// Device-supplied I/O virtual address that could not be translated.
     pub address: u64,
+    /// True for a read transaction; false for a write transaction.
     pub read: bool,
 }
 

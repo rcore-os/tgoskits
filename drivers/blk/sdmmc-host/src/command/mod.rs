@@ -3,12 +3,16 @@ use crate::data::DataDirection;
 /// SD/SDIO/MMC command packet submitted on the CMD line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Command {
+    /// Command index placed in the CMD line packet.
     pub index: u8,
+    /// 32-bit command argument sent after the command index.
     pub argument: u32,
+    /// Response format expected from the card.
     pub response: ResponseType,
 }
 
 impl Command {
+    /// Creates a command packet with the supplied index, argument, and response.
     pub const fn new(index: u8, argument: u32, response: ResponseType) -> Self {
         Self {
             index,
@@ -17,14 +21,17 @@ impl Command {
         }
     }
 
+    /// Returns the command index.
     pub const fn index(self) -> u8 {
         self.index
     }
 
+    /// Returns the 32-bit command argument.
     pub const fn argument(self) -> u32 {
         self.argument
     }
 
+    /// Returns a copy of this command with a different expected response.
     pub const fn with_response(self, response: ResponseType) -> Self {
         Self { response, ..self }
     }
@@ -87,14 +94,23 @@ fn crc7_update(crc: u8, byte: u8) -> u8 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ResponseType {
+    /// The command has no response phase.
     None,
+    /// 48-bit R1 response carrying card status with CRC7.
     R1,
+    /// R1 response followed by busy signaling on DAT0.
     R1b,
+    /// 136-bit R2 response carrying CID or CSD with CRC7.
     R2,
+    /// 48-bit R3 response carrying OCR without CRC.
     R3,
+    /// 48-bit R4 response carrying SDIO OCR without CRC.
     R4,
+    /// 48-bit R5 response carrying SDIO status with CRC7.
     R5,
+    /// 48-bit R6 response carrying the relative card address with CRC7.
     R6,
+    /// 48-bit R7 response carrying interface-condition status with CRC7.
     R7,
 }
 
@@ -108,15 +124,19 @@ pub enum ResponseType {
 /// - Each word is the big-endian value of the corresponding response bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawResponse {
+    /// Response format associated with the captured words.
     pub ty: ResponseType,
+    /// Raw response words; word zero carries a 48-bit payload.
     pub words: [u32; 4],
 }
 
 impl RawResponse {
+    /// Creates a raw response from its format and four captured words.
     pub const fn new(ty: ResponseType, words: [u32; 4]) -> Self {
         Self { ty, words }
     }
 
+    /// Creates an empty response with all words zeroed.
     pub const fn empty() -> Self {
         Self {
             ty: ResponseType::None,

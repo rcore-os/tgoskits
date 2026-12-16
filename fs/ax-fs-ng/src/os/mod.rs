@@ -1,3 +1,5 @@
+//! Operating-system capabilities consumed by `ax-fs-ng`.
+
 pub(crate) use ax_block::os::dma;
 pub mod entropy;
 pub(crate) use ax_block::os::irq;
