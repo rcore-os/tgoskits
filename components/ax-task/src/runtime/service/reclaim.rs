@@ -97,6 +97,9 @@ fn task_work_service_loop() -> Result<(), TaskError> {
         if let Some(claim) = doorbell.claim_pending() {
             debug_assert_ne!(claim.epoch(), 0);
         }
+        if system.retired_waiters.drain(BATCH_LIMIT) {
+            doorbell.reassert_pending();
+        }
         let batch = service_task_work_pass(system, &doorbell, BATCH_LIMIT)?;
         let pending_after_pass = doorbell.claim_pending().is_some();
         match task_work_service_action(batch, pending_after_pass, BATCH_LIMIT) {

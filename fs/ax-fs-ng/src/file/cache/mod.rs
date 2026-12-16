@@ -1600,15 +1600,18 @@ impl CacheIo {
         self.write_at_with_completion_and_privs(buf, offset, false, |_| Ok(()))
     }
 
-    /// Runs completion after releasing cache locks while retaining write admission.
-    pub(crate) fn write_at_with_completion_and_privs(
+    /// Runs `prepare` before acquiring cache locks and `complete` after releasing
+    /// them, all under a single filesystem cached-write admission guard.
+    pub(crate) fn write_at_with_hooks_and_privs(
         &self,
         buf: impl Read + IoBuf,
         offset: u64,
         preserve_privs: bool,
+        prepare: impl FnOnce() -> VfsResult<()>,
         complete: impl FnOnce(usize) -> VfsResult<()>,
     ) -> VfsResult<usize> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
+        prepare()?;
         let written = {
             let _layout = self.shared.mapping_layout_lock.lock();
             let mut update = self.shared.lock_for_update();
@@ -1618,19 +1621,33 @@ impl CacheIo {
         Ok(written)
     }
 
+    /// Runs completion after releasing cache locks while retaining write admission.
+    pub(crate) fn write_at_with_completion_and_privs(
+        &self,
+        buf: impl Read + IoBuf,
+        offset: u64,
+        preserve_privs: bool,
+        complete: impl FnOnce(usize) -> VfsResult<()>,
+    ) -> VfsResult<usize> {
+        self.write_at_with_hooks_and_privs(buf, offset, preserve_privs, || Ok(()), complete)
+    }
+
     /// Appends `buf` to the end of the file. Returns `(bytes_written, new_end)`.
     pub fn append(&self, buf: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
         self.append_with_completion_and_privs(buf, false, |_| Ok(()))
     }
 
-    /// Runs completion after releasing cache locks while retaining write admission.
-    pub(crate) fn append_with_completion_and_privs(
+    /// Runs `prepare` before acquiring cache locks and `complete` after releasing
+    /// them, all under a single filesystem cached-write admission guard.
+    pub(crate) fn append_with_hooks_and_privs(
         &self,
         buf: impl Read + IoBuf,
         preserve_privs: bool,
+        prepare: impl FnOnce() -> VfsResult<()>,
         complete: impl FnOnce(usize) -> VfsResult<()>,
     ) -> VfsResult<(usize, u64)> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
+        prepare()?;
         let (written, end) = {
             let _layout = self.shared.mapping_layout_lock.lock();
             let mut update = self.shared.lock_for_update();
@@ -1640,6 +1657,16 @@ impl CacheIo {
         }?;
         complete(written)?;
         Ok((written, end))
+    }
+
+    /// Runs completion after releasing cache locks while retaining write admission.
+    pub(crate) fn append_with_completion_and_privs(
+        &self,
+        buf: impl Read + IoBuf,
+        preserve_privs: bool,
+        complete: impl FnOnce(usize) -> VfsResult<()>,
+    ) -> VfsResult<(usize, u64)> {
+        self.append_with_hooks_and_privs(buf, preserve_privs, || Ok(()), complete)
     }
 
     pub fn writeback(&self) -> VfsResult<alloc::vec::Vec<u32>> {

@@ -226,6 +226,10 @@ impl TaskSystem {
                 let updated = SchedulingEntity::Deadline(deadline.clone());
                 if let Some(mut active) = core.sched().active_option(sched) {
                     active.replace_base_entity(updated);
+                    // A sleeper has an off-rq active record. Replenishment can
+                    // move its absolute wait key even though no enqueue runs.
+                    // A PI donor, when present, still owns effective urgency.
+                    core.publish_effective_schedule(active.policy(), active.entity());
                 } else {
                     let updated_in_rq = if rq_throttled && !deadline.is_throttled() {
                         replenish = true;
@@ -238,7 +242,7 @@ impl TaskSystem {
                     if !updated_in_rq {
                         task_runtime::fatal_invariant(0x444c_1104, core.id().as_u64() as usize);
                     }
-                    if core.effective_policy_snapshot() == sched.policy.base {
+                    if sched.pi.donor.is_none() {
                         core.publish_effective_schedule(sched.policy.base, &updated);
                     }
                 }

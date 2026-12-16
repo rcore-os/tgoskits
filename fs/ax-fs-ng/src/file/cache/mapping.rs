@@ -86,17 +86,19 @@ impl CacheIo {
         publish().map(Some)
     }
 
-    /// Upgrades a shared mapping to writable only while the backing page stays dirty.
+    /// Upgrades a shared mapping to writable only while no cache or mapping
+    /// update is in progress and the backing page stays dirty (or in-memory).
     pub fn with_current_writable_backing<T, E>(
         &self,
         number: u32,
         publish: impl FnOnce() -> Result<T, E>,
     ) -> Result<Option<T>, E> {
         let mut cache = self.shared.page_cache.lock();
-        if self
-            .shared
-            .mapping_update_in_progress
-            .load(Ordering::Acquire)
+        if self.shared.updating.load(Ordering::Acquire)
+            || self
+                .shared
+                .mapping_update_in_progress
+                .load(Ordering::Acquire)
             || (!self.in_memory() && !cache.get_mut(&number).is_some_and(|page| page.dirty))
         {
             return Ok(None);

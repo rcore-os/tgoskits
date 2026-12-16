@@ -448,6 +448,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "arceos-riscv64-efi-test"
+version = "0.1.0"
+dependencies = [
+ "ax-alloc",
+ "ax-std",
+ "someboot",
+ "uefi-raw",
+]
+
+[[package]]
 name = "arceos-scheduler-latency-bench"
 version = "0.1.0"
 dependencies = [
@@ -1276,6 +1286,7 @@ dependencies = [
  "const-str",
  "irq-framework",
  "rdif-intc",
+ "rdif-serial",
  "rdrive",
  "thiserror 2.0.21",
 ]
@@ -1407,6 +1418,7 @@ dependencies = [
  "ax-sched",
  "axpanic",
  "cfg-if",
+ "intrusive-collections",
  "lock_api",
  "loom",
  "sbi-rt",
@@ -1614,6 +1626,7 @@ dependencies = [
  "anyhow",
  "ax-net",
  "ax-std",
+ "efi-boot",
  "httpboot-protocol",
  "object 0.38.1",
  "serde",
@@ -1912,6 +1925,21 @@ dependencies = [
  "serde_repr",
  "thiserror 2.0.21",
  "toml 1.1.8+spec-1.1.0",
+]
+
+[[package]]
+name = "ballpick-zephyr-task-switch"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ax-driver",
+ "ax-runtime",
+ "ax-std",
+ "ax-sync",
+ "axtest",
+ "axvisor",
+ "axvm",
+ "axvmconfig",
 ]
 
 [[package]]
@@ -3334,6 +3362,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "efi-boot"
+version = "0.1.0"
+dependencies = [
+ "uefi",
+ "uefi-raw",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4595,6 +4631,15 @@ name = "intel-itco-watchdog"
 version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "intrusive-collections"
+version = "0.9.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "189d0897e4cbe8c75efedf3502c18c887b05046e59d28404d4d8e46cbc4d1e86"
+dependencies = [
+ "memoffset",
 ]
 
 [[package]]
@@ -7137,6 +7182,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "riscv-aia-driver"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "riscv-decode"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8030,6 +8082,7 @@ dependencies = [
  "bit_field",
  "byte-unit",
  "byteorder",
+ "efi-boot",
  "fdt-edit",
  "fdt-raw",
  "heapless",
@@ -8042,6 +8095,7 @@ dependencies = [
  "prettyplease 0.3.0",
  "quote",
  "ranges-ext",
+ "rdif-serial",
  "sbi-rt",
  "smccc",
  "some-serial",
@@ -8078,8 +8132,10 @@ dependencies = [
  "page-table-generic",
  "rdif-intc",
  "rdif-msi",
+ "rdif-serial",
  "rdrive",
  "riscv",
+ "riscv-aia-driver",
  "sbi-rt",
  "someboot",
  "somehal-macros",

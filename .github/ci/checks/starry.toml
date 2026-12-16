@@ -9,11 +9,12 @@ group = "Starry"
 [[check]]
 id = "test-starry-riscv64-qemu"
 impact_targets = ["starry:riscv64"]
-name = "QEMU riscv64 · Suites"
+name = "QEMU riscv64 · Suites + UART IRQ (AIA and PLIC)"
 cache_key = "test-starry-riscv64"
 apk_region = "us"
 download_xtask_bin_artifact = true
 command = '''
+# Discovers both qemu/riscv64-serial-irq profiles along with the standard suite.
 target/debug/tg-xtask starry test qemu --arch riscv64
 target/debug/tg-xtask ktest qemu -p starry-kernel --arch riscv64
 '''
@@ -30,8 +31,16 @@ cache_key = "test-starry-riscv64-linux-kexec"
 apk_region = "us"
 download_xtask_bin_artifact = true
 command = '''
-bash test-suit/starryos/qemu/linux-kexec/ci.sh
+XTASK_BIN=target/debug/tg-xtask bash test-suit/starryos/qemu/linux-kexec/ci.sh riscv64
 '''
+
+[[check.suite]]
+kind = "starry-qemu"
+arch = "riscv64"
+paths = [
+    "test-suit/starryos/qemu/linux-kexec",
+    "test-suit/starryos/qemu/linux-kexec/linux-riscv64.config",
+]
 
 [[check]]
 id = "test-starry-aarch64-qemu"
@@ -49,6 +58,25 @@ target/debug/tg-xtask ktest qemu -p starry-kernel --arch aarch64 \
 [[check.suite]]
 kind = "starry-qemu"
 arch = "aarch64"
+
+[[check]]
+id = "test-starry-aarch64-linux-kexec"
+impact_targets = ["starry:aarch64"]
+name = "QEMU aarch64 · Linux kexec"
+cache_key = "test-starry-aarch64-linux-kexec"
+apk_region = "us"
+download_xtask_bin_artifact = true
+command = '''
+XTASK_BIN=target/debug/tg-xtask bash test-suit/starryos/qemu/linux-kexec/ci.sh aarch64
+'''
+
+[[check.suite]]
+kind = "starry-qemu"
+arch = "aarch64"
+paths = [
+    "test-suit/starryos/qemu/linux-kexec",
+    "test-suit/starryos/qemu/linux-kexec/linux-arm64.config",
+]
 
 [[check]]
 id = "test-starry-loongarch64-qemu"

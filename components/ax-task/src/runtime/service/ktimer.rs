@@ -163,7 +163,16 @@ fn service_current_ktimer_pass(owner: CpuId) -> Result<KtimerServicePass, TaskEr
             task_runtime::publish_scheduler_deadline(update);
         }
         if let Some(wake) = wake {
-            let _wake_result = wake.wake();
+            #[cfg(feature = "fault-injection")]
+            let paused = crate::diagnostics::park_wake_race::before_soft_deadline_publish(
+                wake.receiver.id(),
+            );
+            let _wake_result =
+                system.wake_park_generation(wake.receiver.runtime_core_arc(), wake.generation);
+            #[cfg(feature = "fault-injection")]
+            if paused {
+                crate::diagnostics::park_wake_race::after_soft_deadline_publish();
+            }
         }
     }
     if let Some(mut timer) = kernel_timer.take() {

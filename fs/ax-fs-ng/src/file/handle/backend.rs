@@ -143,7 +143,7 @@ impl FileBackend {
 
     /// Writes `src` to the file at `offset`.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
-        self.write_at_with_privs(src, offset, false)
+        self.write_at_with_prepare_and_privs(src, offset, false, || Ok(()))
     }
 
     /// Writes `src` to the file at `offset` while preserving set-id bits.
@@ -152,25 +152,34 @@ impl FileBackend {
         src: impl Read + IoBuf,
         offset: u64,
     ) -> VfsResult<usize> {
-        self.write_at_with_privs(src, offset, true)
+        self.write_at_with_prepare_and_privs(src, offset, true, || Ok(()))
     }
 
-    fn write_at_with_privs(
+    /// Writes `src` to the file at `offset`, running `prepare` before mutating
+    /// data and inside the single cached-write admission guard for cached files.
+    pub(crate) fn write_at_with_prepare_and_privs(
         &self,
         src: impl Read + IoBuf,
         offset: u64,
         preserve_privs: bool,
+        prepare: impl FnOnce() -> VfsResult<()>,
     ) -> VfsResult<usize> {
         match self {
-            Self::Cached(cached) => {
-                cached.write_at_with_completion_and_privs(src, offset, preserve_privs, |written| {
-                    Self::finish_cached_write(cached, written)
-                })
-            }
+            Self::Cached(cached) => cached.write_at_with_hooks_and_privs(
+                src,
+                offset,
+                preserve_privs,
+                prepare,
+                |written| Self::finish_cached_write(cached, written),
+            ),
             Self::Direct(location) => {
+                prepare()?;
                 Self::write_direct_location(location, src, offset, preserve_privs)
             }
-            Self::Opened { io, .. } => Self::write_direct(io.as_ref(), src, offset),
+            Self::Opened { io, .. } => {
+                prepare()?;
+                Self::write_direct(io.as_ref(), src, offset)
+            }
         }
     }
 
@@ -268,27 +277,31 @@ impl FileBackend {
 
     /// Appends `src` to the end of the file. Returns `(bytes_written, new_end)`.
     pub fn append(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
-        self.append_with_privs(src, false)
+        self.append_with_prepare_and_privs(src, false, || Ok(()))
     }
 
     /// Appends `src` to the end of the file while preserving set-id bits.
     pub fn append_preserving_privs(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
-        self.append_with_privs(src, true)
+        self.append_with_prepare_and_privs(src, true, || Ok(()))
     }
 
-    fn append_with_privs(
+    /// Appends `src` to the end of the file, running `prepare` before mutating
+    /// data and inside the single cached-write admission guard for cached files.
+    pub(crate) fn append_with_prepare_and_privs(
         &self,
         mut src: impl Read + IoBuf,
         preserve_privs: bool,
+        prepare: impl FnOnce() -> VfsResult<()>,
     ) -> VfsResult<(usize, u64)> {
         match self {
             Self::Cached(cached) => {
-                cached.append_with_completion_and_privs(src, preserve_privs, |written| {
+                cached.append_with_hooks_and_privs(src, preserve_privs, prepare, |written| {
                     Self::finish_cached_write(cached, written)
                 })
             }
             Self::Opened { .. } => Err(VfsError::InvalidInput),
             Self::Direct(loc) => {
+                prepare()?;
                 if loc.flags().contains(NodeFlags::PACKET) {
                     let record = Self::stage_record(src)?;
                     let file = loc.entry().as_file()?;

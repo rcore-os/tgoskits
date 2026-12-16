@@ -11,8 +11,7 @@ pub(super) static OPS: MemoryAddressOps = MemoryAddressOps {
 
 fn is_ram(address: usize) -> bool {
     mem::phys_ram_ranges()
-        .iter()
-        .any(|&(base, len)| address.checked_sub(base).is_some_and(|offset| offset < len))
+        .any(|(base, len)| address.checked_sub(base).is_some_and(|offset| offset < len))
 }
 
 fn virt_to_phys(pointer: *const u8) -> Option<u64> {
@@ -23,7 +22,7 @@ fn virt_to_phys(pointer: *const u8) -> Option<u64> {
     // KAPI's allocator owns ordinary pages in the platform direct RAM map.
     // Do not translate a user address, device aperture or arbitrary kernel
     // mapping by subtracting a platform offset from an unvalidated pointer.
-    for &(physical_start, len) in mem::phys_ram_ranges() {
+    for (physical_start, len) in mem::phys_ram_ranges() {
         let virtual_start = mem::phys_to_virt(PhysAddr::from(physical_start)).as_usize();
         if let Some(offset) = address.checked_sub(virtual_start)
             && offset < len

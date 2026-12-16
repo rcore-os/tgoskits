@@ -1141,9 +1141,6 @@ pub fn sys_utimensat(
     mut flags: u32,
 ) -> StarryResult<isize> {
     const UTIMENSAT_VALID_FLAGS: u32 = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW;
-    if flags & !UTIMENSAT_VALID_FLAGS != 0 {
-        return Err(StarryError::InvalidInput);
-    }
     if path.is_null() && dirfd != AT_FDCWD {
         flags |= AT_EMPTY_PATH;
     }
@@ -1171,7 +1168,11 @@ pub fn sys_utimensat(
         (Some(time), Some(time), true)
     };
     if atime.is_none() && mtime.is_none() {
+        // Linux returns this no-op before validating flags.
         return Ok(0);
+    }
+    if flags & !UTIMENSAT_VALID_FLAGS != 0 {
+        return Err(StarryError::InvalidInput);
     }
 
     // Resolve file and check permissions.

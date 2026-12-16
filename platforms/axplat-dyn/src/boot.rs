@@ -97,6 +97,10 @@ impl KernelOp for Kernel {
     fn current_cpu_idx(&self) -> Option<usize> {
         Some(ax_plat::percpu::this_cpu_id())
     }
+
+    fn irq_cpu_online(&self, cpu_index: usize) -> bool {
+        ax_plat::irq::is_cpu_online(cpu_index)
+    }
 }
 
 impl MmioOp for Kernel {

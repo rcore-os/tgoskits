@@ -47,18 +47,6 @@ pub const CONSOLE_IRQ_RX_READY: u32 = 1 << 0;
 pub const CONSOLE_IRQ_RX_ERROR: u32 = 1 << 1;
 pub const CONSOLE_IRQ_OVERRUN: u32 = 1 << 2;
 
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-pub(crate) fn early_mmio() -> Option<MemoryDescriptor> {
-    with_boot_console(|console| match console.output {
-        EarlyConsole::Serial {
-            resource: SerialResource::Mmio { paddr, len },
-            ..
-        } => early_mmio_region(paddr, len),
-        _ => None,
-    })
-    .flatten()
-}
-
 pub(crate) fn early_mmio_region(paddr: usize, len: usize) -> Option<MemoryDescriptor> {
     let align = page_size();
     let start = paddr & !(align - 1);
@@ -750,6 +738,25 @@ impl BootConsole {
         match serial.try_read(&mut byte) {
             Ok(1) => Some(byte[0]),
             Err(err) if err.bytes_transferred == 1 => Some(byte[0]),
+            _ => None,
+        }
+    }
+
+    /// Identifies the UART actually acquired by the boot console.
+    ///
+    /// The MMIO address remains physical across page-table changes. SBI, EFI,
+    /// and absent or failed UART selections have no hardware address here.
+    pub const fn serial_address(&self) -> Option<rdif_serial::SerialAddress> {
+        match self.output {
+            EarlyConsole::Serial {
+                resource: SerialResource::Mmio { paddr, .. },
+                ..
+            } => Some(rdif_serial::SerialAddress::Mmio(paddr)),
+            #[cfg(target_arch = "x86_64")]
+            EarlyConsole::Serial {
+                resource: SerialResource::Port(port),
+                ..
+            } => Some(rdif_serial::SerialAddress::Port(port)),
             _ => None,
         }
     }

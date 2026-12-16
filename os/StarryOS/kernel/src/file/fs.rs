@@ -5,7 +5,10 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
-use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext};
+use ax_fs_ng::{
+    file::FileCursor,
+    vfs::{FileBackend, FileFlags, FsContext},
+};
 use axfs_ng_vfs::{
     DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, MountUseGuard,
     NodeFlags, NodeType, PinnedLocation, VfsResult,
@@ -325,16 +328,57 @@ impl File {
 
 impl File {
     fn node_flags(&self) -> NodeFlags {
-        self.device
-            .as_ref()
-            .map_or_else(
-                || self.inner.location().flags(),
-                |device| device.driver.flags(),
-            )
+        self.device.as_ref().map_or_else(
+            || self.inner.location().flags(),
+            |device| device.driver.flags(),
+        )
     }
 
     fn is_blocking(&self) -> bool {
         self.node_flags().contains(NodeFlags::BLOCKING)
+    }
+
+    /// Use the borrowed writer for an ordered transfer, including poll retries.
+    pub(crate) fn write_with_cursor(
+        &self,
+        src: &mut IoSrc,
+        mut cursor: Option<&mut FileCursor<'_>>,
+    ) -> StarryResult<usize> {
+        let inner = self.inner();
+        let packet_record = if !self.is_blocking() && self.node_flags().contains(NodeFlags::PACKET)
+        {
+            inner.access(FileFlags::WRITE)?;
+            Some(Self::stage_packet_record(src)?)
+        } else {
+            None
+        };
+        let mut write = |src: &mut IoSrc| match cursor.as_deref_mut() {
+            Some(writer) => writer.write(src),
+            None => inner.write(src),
+        };
+        let result: StarryResult<usize> = if likely(self.is_blocking()) {
+            Ok(write(src)?)
+        } else {
+            let task = current_user_task();
+            block_on_user(
+                &task,
+                poll_io(self, IoEvents::OUT, self.nonblocking(), || {
+                    if let Some(record) = &packet_record {
+                        Ok(write(&mut record.as_slice())?)
+                    } else {
+                        Ok(write(&mut *src)?)
+                    }
+                }),
+            )
+            .into_result()?
+        };
+        if let Ok(bytes) = result
+            && bytes > 0
+        {
+            let path = path_for(inner.location()).into_owned();
+            crate::file::inotify::notify_modify_path(&path);
+        }
+        result
     }
 
     fn stage_packet_record(src: &mut IoSrc<'_>) -> StarryResult<Vec<u8>> {
@@ -387,36 +431,7 @@ impl FileLike for File {
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
-        let inner = self.inner();
-        let packet_record = if !self.is_blocking() && self.node_flags().contains(NodeFlags::PACKET) {
-            inner.access(FileFlags::WRITE)?;
-            Some(Self::stage_packet_record(src)?)
-        } else {
-            None
-        };
-        let result: StarryResult<usize> = if likely(self.is_blocking()) {
-            Ok(inner.write(src)?)
-        } else {
-            let task = current_user_task();
-            block_on_user(
-                &task,
-                poll_io(self, IoEvents::OUT, self.nonblocking(), || {
-                    if let Some(record) = &packet_record {
-                        Ok(inner.write(record.as_slice())?)
-                    } else {
-                        Ok(inner.write(&mut *src)?)
-                    }
-                }),
-            )
-            .into_result()?
-        };
-        if let Ok(bytes) = result
-            && bytes > 0
-        {
-            let path = path_for(inner.location()).into_owned();
-            crate::file::inotify::notify_modify_path(&path);
-        }
-        result
+        self.write_with_cursor(src, None)
     }
 
     fn stat(&self) -> StarryResult<Kstat> {

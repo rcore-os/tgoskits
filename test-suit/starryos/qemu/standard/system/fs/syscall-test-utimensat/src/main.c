@@ -345,12 +345,52 @@ void test_both_omit(void)
 	TEST_START("both_omit");
 	unlink(NONFILE);
 
-	/* Both OMIT on non-existent file should succeed (POSIX) */
-	struct timespec ts[2];
-	ts[0].tv_nsec = UTIME_OMIT;
-	ts[1].tv_nsec = UTIME_OMIT;
-	CHECK_RET(utimensat(AT_FDCWD, NONFILE, ts, 0), 0,
+	/* Both OMIT on a non-existent file should skip path lookup. */
+	struct timespec omit_ts[2] = {
+		{ .tv_sec = 1000000000, .tv_nsec = UTIME_OMIT },
+		{ .tv_sec = 1100000000, .tv_nsec = UTIME_OMIT },
+	};
+	CHECK_RET(syscall(SYS_utimensat, AT_FDCWD, NONFILE, omit_ts, 0), 0,
 		  "utimensat both OMIT non-existent");
+
+	unlink(TMPFILE);
+	create_tmpfile(TMPFILE);
+	struct timespec old_ts[2] = {
+		{ .tv_sec = 1200000000, .tv_nsec = 123456789 },
+		{ .tv_sec = 1300000000, .tv_nsec = 987654321 },
+	};
+	CHECK_RET(syscall(SYS_utimensat, AT_FDCWD, TMPFILE, old_ts, 0), 0,
+		  "set times before both OMIT");
+
+	/* With nothing to update, Linux accepts the call before validating flags. */
+	CHECK_RET(syscall(SYS_utimensat, AT_FDCWD, TMPFILE, omit_ts, 0xDEAD), 0,
+		  "both OMIT with invalid flags");
+	int fd = open(TMPFILE, O_RDONLY);
+	if (fd < 0) {
+		int saved_errno = errno;
+		FAIL_CALL("open for fd-only both OMIT", fd, saved_errno);
+		goto cleanup;
+	}
+	CHECK_RET(syscall(SYS_utimensat, fd, NULL, omit_ts, 0xDEAD), 0,
+		  "fd-only both OMIT with invalid flags");
+	close(fd);
+
+	struct stat st;
+	int ret = stat(TMPFILE, &st);
+	if (ret != 0) {
+		int saved_errno = errno;
+		FAIL_CALL("stat after both OMIT", ret, saved_errno);
+		goto cleanup;
+	}
+	CHECK(st.st_atim.tv_sec == 1200000000 &&
+		      st.st_atim.tv_nsec == 123456789,
+	      "both OMIT changed atime");
+	CHECK(st.st_mtim.tv_sec == 1300000000 &&
+		      st.st_mtim.tv_nsec == 987654321,
+	      "both OMIT changed mtime");
+
+cleanup:
+	unlink(TMPFILE);
 	TEST_DONE();
 }
 
@@ -990,13 +1030,19 @@ void test_invalid_flags(void)
 	unlink(TMPFILE);
 	create_tmpfile(TMPFILE);
 
-	struct timespec ts[2];
-	ts[0].tv_nsec = UTIME_NOW;
-	ts[1].tv_nsec = UTIME_NOW;
+	struct timespec ts[2] = {
+		{ .tv_sec = 1800000000, .tv_nsec = UTIME_NOW },
+		{ .tv_sec = 1900000000, .tv_nsec = UTIME_NOW },
+	};
 
 	/* 0xDEAD is not a valid flag combination */
-	CHECK_ERR(utimensat(AT_FDCWD, TMPFILE, ts, 0xDEAD), EINVAL,
+	CHECK_ERR(syscall(SYS_utimensat, AT_FDCWD, TMPFILE, ts, 0xDEAD), EINVAL,
 		  "invalid flags");
+
+	/* Linux copies the time array before rejecting invalid flags. */
+	struct timespec *bad_times = (struct timespec *)(uintptr_t)1;
+	CHECK_ERR(syscall(SYS_utimensat, AT_FDCWD, TMPFILE, bad_times, 0xDEAD),
+		  EFAULT, "time copy before invalid flags");
 
 	unlink(TMPFILE);
 	TEST_DONE();

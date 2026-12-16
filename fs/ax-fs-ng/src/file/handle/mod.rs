@@ -13,7 +13,11 @@ use super::{
     access::WriteAccess,
     open::{FileFlags, OpenOptions, OpenResult},
 };
-use crate::{fs_core::FsContext, os::sync::Mutex, vfs_error_to_io_error};
+use crate::{
+    fs_core::FsContext,
+    os::sync::{Mutex, MutexGuard},
+    vfs_error_to_io_error,
+};
 
 mod backend;
 pub use backend::{FileBackend, MAX_PACKET_RECORD, OpenedFileIo};
@@ -116,6 +120,20 @@ pub(crate) fn touch_file_modified_time_locked(location: &Location, guard: &Inode
     }
 }
 
+/// Clears set-id privilege bits (unless `preserve_privs` is set) and updates
+/// `mtime` before writing data to a regular file while holding the inode lock.
+pub(crate) fn prepare_file_write_locked(
+    location: &Location,
+    guard: &InodeMetadataGuard<'_>,
+    preserve_privs: bool,
+) -> VfsResult<()> {
+    if !preserve_privs {
+        clear_file_privs_locked(location, guard)?;
+    }
+    touch_file_modified_time_locked(location, guard);
+    Ok(())
+}
+
 /// Updates `mtime` without acquiring the inode lock (for non-regular files and
 /// mmap write-fault dirtying).
 pub(crate) fn touch_file_modified_time_unlocked(location: &Location) {
@@ -124,6 +142,88 @@ pub(crate) fn touch_file_modified_time_unlocked(location: &Location) {
     }
     if let Err(err) = location.touch_mtime(crate::os::wall_time()) {
         warn!("Failed to update file modification metadata: {err:?}");
+    }
+}
+
+/// A scoped cursor holding this open file description's position mutex.
+/// Only completed writes can move the cursor. Do not re-enter position-based
+/// operations on this file while the guard is live.
+pub struct FileCursor<'a> {
+    file: &'a File,
+    position: MutexGuard<'a, u64>,
+}
+
+impl FileCursor<'_> {
+    /// Returns the current offset while the position mutex is held.
+    pub fn position(&self) -> u64 {
+        *self.position
+    }
+
+    /// Writes with the same access, append and accounting rules as [File::write].
+    pub fn write(&mut self, src: impl Read + IoBuf) -> ax_io::Result<usize> {
+        self.write_with_privs(src, crate::os::current_has_setid_exemption())
+    }
+
+    /// Writes with the same access, append and accounting rules as [File::write],
+    /// preserving set-id bits when `preserve_privs` is `true`.
+    pub fn write_with_privs(
+        &mut self,
+        src: impl Read + IoBuf,
+        preserve_privs: bool,
+    ) -> ax_io::Result<usize> {
+        self.file.check_write()?;
+        if !self.file.location().node_type().is_device()
+            && let Ok(f) = self.file.access(FileFlags::APPEND)
+        {
+            if f.location().node_type() == NodeType::RegularFile && !src.is_empty() {
+                f.location().with_inode_lock(|guard| {
+                    let (written, new_size) = f
+                        .append_with_prepare_and_privs(src, preserve_privs, || {
+                            prepare_file_write_locked(f.location(), guard, preserve_privs)
+                        })
+                        .map_err(vfs_error_to_io_error)?;
+                    if written != 0 {
+                        *self.position = new_size;
+                    }
+                    Ok(written)
+                })
+            } else {
+                let (written, new_size) = if preserve_privs {
+                    f.append_preserving_privs(src)
+                } else {
+                    f.append(src)
+                }
+                .map_err(vfs_error_to_io_error)?;
+                if written != 0 {
+                    *self.position = new_size;
+                    touch_file_modified_time_unlocked(f.location());
+                }
+                Ok(written)
+            }
+        } else {
+            self.write_at_current_with_privs(src, preserve_privs)
+                .map_err(vfs_error_to_io_error)
+        }
+    }
+
+    /// Writes at the locked offset, ignoring append like [File::write_at].
+    /// Used when the caller has already bounded the write at this position.
+    pub fn write_at_current(&mut self, src: impl Read + IoBuf) -> VfsResult<usize> {
+        self.write_at_current_with_privs(src, crate::os::current_has_setid_exemption())
+    }
+
+    /// Writes at the locked offset while preserving set-id bits when
+    /// `preserve_privs` is `true`.
+    pub fn write_at_current_with_privs(
+        &mut self,
+        src: impl Read + IoBuf,
+        preserve_privs: bool,
+    ) -> VfsResult<usize> {
+        let written = self
+            .file
+            .write_at_with_privs(src, *self.position, preserve_privs)?;
+        *self.position += written as u64;
+        Ok(written)
     }
 }
 
@@ -230,6 +330,69 @@ impl File {
         self.position.as_ref().map(|m| *m.lock())
     }
 
+    /// Whether this description has a cursor, without acquiring it.
+    pub fn has_position(&self) -> bool {
+        self.position.is_some()
+    }
+
+    /// Locks the cursor for sequential I/O. Streams have no cursor.
+    pub fn lock_cursor(&self) -> Option<FileCursor<'_>> {
+        let position = self.position.as_ref()?;
+        #[cfg(test)]
+        tests::before_cursor_lock(self);
+        Some(FileCursor {
+            file: self,
+            position: position.lock(),
+        })
+    }
+
+    /// Stages one read and commits only the prefix accepted by the destination.
+    /// Returns (bytes read, bytes written). Other cursor users can run between
+    /// chunks, never between staging and committing a single chunk.
+    ///
+    /// Pass the destination description for a positioned output. The callback
+    /// must use the supplied writer without reacquiring either cursor. Return
+    /// exactly the number of bytes accepted, or an error if none were written.
+    pub fn transfer_chunk<E: From<VfsError>>(
+        &self,
+        output: Option<&File>,
+        buf: &mut [u8],
+        write: impl FnOnce(&[u8], Option<&mut FileCursor<'_>>) -> Result<usize, E>,
+    ) -> Result<(usize, usize), E> {
+        if buf.is_empty() {
+            return Ok((0, 0));
+        }
+        // The borrowed descriptions stay live and immovable for this call.
+        // Order their sleepable mutexes by identity, independent of fd or inode.
+        let shared = output.is_some_and(|out| core::ptr::eq(self, out));
+        let distinct = output.filter(|_| !shared);
+        let (input, mut dest) = if let Some(out) = distinct
+            && core::ptr::from_ref(out) < core::ptr::from_ref(self)
+        {
+            let dest = out.lock_cursor();
+            (self.lock_cursor(), dest)
+        } else {
+            (self.lock_cursor(), distinct.and_then(File::lock_cursor))
+        };
+        let mut input = input.ok_or(VfsError::InvalidInput)?;
+        let read = self.read_for_io(&mut *buf, input.position())?;
+        if read == 0 {
+            return Ok((0, 0));
+        }
+        let written = if shared {
+            // The destination write advances the one shared cursor.
+            write(&buf[..read], Some(&mut input))?
+        } else {
+            let written = write(&buf[..read], dest.as_mut())?;
+            if written > read {
+                return Err(VfsError::InvalidInput.into());
+            }
+            *input.position += written as u64;
+            written
+        };
+        Ok((read, written))
+    }
+
     /// Returns a reference to the underlying [`FileBackend`].
     pub fn backend(&self) -> VfsResult<&FileBackend> {
         self.access(FileFlags::empty())?;
@@ -305,18 +468,9 @@ impl File {
         let file = self.access(FileFlags::WRITE)?;
         if file.location().node_type() == NodeType::RegularFile && !src.is_empty() {
             file.location().with_inode_lock(|guard| {
-                if !preserve_privs {
-                    clear_file_privs_locked(file.location(), guard)?;
-                }
-                let written = if preserve_privs {
-                    file.write_at_preserving_privs(src, offset)?
-                } else {
-                    file.write_at(src, offset)?
-                };
-                if written > 0 {
-                    touch_file_modified_time_locked(file.location(), guard);
-                }
-                Ok(written)
+                file.write_at_with_prepare_and_privs(src, offset, preserve_privs, || {
+                    prepare_file_write_locked(file.location(), guard, preserve_privs)
+                })
             })
         } else {
             let written = if preserve_privs {
@@ -457,73 +611,38 @@ impl File {
         self.inner.sync(data_only)
     }
 
+    /// Reads at an explicit offset with the access accounting of [Self::read].
+    pub fn read_for_io(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
+        self.read_at(dst, offset)
+    }
+
     /// Reads data from the current position, advancing the cursor.
     pub fn read(&self, dst: impl Write + IoBufMut) -> ax_io::Result<usize> {
         if let Some(pos) = self.position.as_ref() {
             let mut pos = pos.lock();
-            self.read_at(dst, *pos)
+            self.read_for_io(dst, *pos)
                 .map_err(vfs_error_to_io_error)
                 .inspect(|n| {
                     *pos += *n as u64;
                 })
         } else {
-            self.read_at(dst, 0).map_err(vfs_error_to_io_error)
+            self.read_for_io(dst, 0).map_err(vfs_error_to_io_error)
         }
+    }
+
+    fn check_write(&self) -> ax_io::Result<()> {
+        // O_RDONLY|O_APPEND must not grant write access.
+        self.access(FileFlags::WRITE)
+            .map_err(vfs_error_to_io_error)?;
+        Ok(())
     }
 
     /// Writes data at the current position (or appends), advancing the cursor.
     pub fn write(&self, src: impl Read + IoBuf) -> ax_io::Result<usize> {
-        // WRITE bit is mandatory for any write path, regardless of whether
-        // APPEND is set. Otherwise O_RDONLY|O_APPEND fd would silently
-        // succeed writes (since access(APPEND) only checks the APPEND bit).
-        // Fixes bug-open-rdonly-append-promotes-rw (the part inside axfs).
-        self.access(FileFlags::WRITE)
-            .map_err(vfs_error_to_io_error)?;
-        if let Some(pos) = self.position.as_ref() {
-            let mut pos = pos.lock();
-            if !self.location().node_type().is_device()
-                && let Ok(f) = self.access(FileFlags::APPEND)
-            {
-                let preserve_privs = crate::os::current_has_setid_exemption();
-                if f.location().node_type() == NodeType::RegularFile && !src.is_empty() {
-                    f.location().with_inode_lock(|guard| {
-                        if !preserve_privs {
-                            clear_file_privs_locked(f.location(), guard)
-                                .map_err(vfs_error_to_io_error)?;
-                        }
-                        let (written, new_size) = if preserve_privs {
-                            f.append_preserving_privs(src)
-                        } else {
-                            f.append(src)
-                        }
-                        .map_err(vfs_error_to_io_error)?;
-                        if written != 0 {
-                            *pos = new_size;
-                            touch_file_modified_time_locked(f.location(), guard);
-                        }
-                        Ok(written)
-                    })
-                } else {
-                    let (written, new_size) = if preserve_privs {
-                        f.append_preserving_privs(src)
-                    } else {
-                        f.append(src)
-                    }
-                    .map_err(vfs_error_to_io_error)?;
-                    if written != 0 {
-                        *pos = new_size;
-                        touch_file_modified_time_unlocked(f.location());
-                    }
-                    Ok(written)
-                }
-            } else {
-                self.write_at(src, *pos)
-                    .map_err(vfs_error_to_io_error)
-                    .inspect(|n| {
-                        *pos += *n as u64;
-                    })
-            }
+        if let Some(mut writer) = self.lock_cursor() {
+            writer.write(src)
         } else {
+            self.check_write()?;
             self.write_at(src, 0).map_err(vfs_error_to_io_error)
         }
     }
@@ -1034,6 +1153,119 @@ mod tests {
         assert_eq!(tracker.mtime_updates.load(Ordering::Relaxed), 3);
     }
 
+    std::thread_local! {
+        static CURSOR_LOCKS: core::cell::RefCell<Option<alloc::vec::Vec<usize>>> =
+            const { core::cell::RefCell::new(None) };
+    }
+
+    // Observe attempts before blocking so recursive locking fails immediately.
+    pub(super) fn before_cursor_lock(file: &File) {
+        CURSOR_LOCKS.with_borrow_mut(|trace| {
+            if let Some(locks) = trace {
+                let id = core::ptr::from_ref(file).addr();
+                assert!(!locks.contains(&id), "recursive cursor lock");
+                locks.push(id);
+            }
+        });
+    }
+
+    #[test]
+    fn transfer_locks_each_description_once_in_the_same_order_in_both_directions() {
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name: "transfer-lock-order-test",
+                readonly: false,
+            }),
+        );
+        let mut node = MetadataTrackingTestFile::new(
+            &WRITABLE_TEST_FILESYSTEM,
+            Arc::new(TimestampTracker::default()),
+        );
+        node.packet_record = Some(Arc::new(std::sync::Mutex::new(b"abcdef".to_vec())));
+        let location = Location::new(
+            Mountpoint::new_root(&filesystem),
+            test_entry(Arc::new(node)),
+        );
+        let open = || {
+            File::new(
+                FileBackend::new_direct(location.clone()),
+                FileFlags::READ | FileFlags::WRITE,
+            )
+        };
+        let (a, b) = (open(), open());
+
+        let transfer = |mut src: &File, mut dst: &File| {
+            src.seek(SeekFrom::Start(0)).unwrap();
+            dst.seek(SeekFrom::Start(0)).unwrap();
+            CURSOR_LOCKS.set(Some(alloc::vec::Vec::with_capacity(2)));
+            let progress =
+                src.transfer_chunk::<VfsError>(Some(dst), &mut [0; 3], |bytes, writer| {
+                    assert!(src.position.as_ref().unwrap().try_lock().is_none());
+                    assert!(dst.position.as_ref().unwrap().try_lock().is_none());
+                    assert_eq!(bytes, b"abc");
+                    writer.unwrap().write_at_current(bytes)
+                });
+            let locks = CURSOR_LOCKS.take().unwrap();
+            assert_eq!(progress.unwrap(), (3, 3));
+            assert_eq!(src.position(), Some(3));
+            assert_eq!(dst.position(), Some(3));
+            locks
+        };
+
+        let a_id = core::ptr::from_ref(&a).addr();
+        let b_id = core::ptr::from_ref(&b).addr();
+        let mut ordered = [a_id, b_id];
+        ordered.sort_unstable();
+        assert_eq!(transfer(&a, &b), ordered);
+        assert_eq!(transfer(&b, &a), ordered);
+        assert_eq!(transfer(&a, &a), [a_id]);
+    }
+
+    #[test]
+    fn short_transfer_reserves_the_cursor_until_the_consumer_accepts_a_prefix() {
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name: "short-transfer-test",
+                readonly: true,
+            }),
+        );
+        let mut node = MetadataTrackingTestFile::new(
+            &READONLY_TEST_FILESYSTEM,
+            Arc::new(TimestampTracker::default()),
+        );
+        node.packet_record = Some(Arc::new(std::sync::Mutex::new(b"abcdefgh".to_vec())));
+        let location = Location::new(
+            Mountpoint::new_root(&filesystem),
+            test_entry(Arc::new(node)),
+        );
+        let file = File::new(FileBackend::new_direct(location), FileFlags::READ);
+
+        // Rendezvous inside the write, while six bytes are staged but no
+        // progress is committed. A racing read must start at the accepted prefix.
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let mut accepted = [0; 3];
+            let progress = file.transfer_chunk::<VfsError>(None, &mut [0; 6], |bytes, _| {
+                let shared = &file;
+                scope.spawn(move || {
+                    let locked = shared.position.as_ref().unwrap().try_lock().is_none();
+                    tx.send(locked).unwrap();
+                    let mut next = [0; 2];
+                    assert_eq!(shared.read(&mut next[..]).unwrap(), 2);
+                    assert_eq!(&next, b"de");
+                });
+                assert!(rx.recv().unwrap());
+                accepted.copy_from_slice(&bytes[..3]);
+                Ok(accepted.len())
+            });
+            assert_eq!(progress.unwrap(), (6, 3));
+            assert_eq!(&accepted, b"abc");
+        });
+        assert_eq!(file.position(), Some(5));
+    }
+
     #[test]
     fn direct_read_preserves_progress_before_a_later_error() {
         let filesystem = Filesystem::new(
@@ -1242,8 +1474,10 @@ mod tests {
         data: std::sync::Mutex<alloc::vec::Vec<u8>>,
         fail_metadata: std::sync::Mutex<Option<VfsError>>,
         fail_update_metadata: std::sync::Mutex<Option<VfsError>>,
+        fail_sync: std::sync::Mutex<Option<VfsError>>,
         writeback_policy: WritebackPolicy,
         backing_writes: AtomicUsize,
+        mtime_updates: AtomicUsize,
         mode_seen_on_backing_write: std::sync::Mutex<Option<NodePermission>>,
         race: std::sync::Mutex<Option<Arc<RaceScript>>>,
         lock_held_on_backing_write: std::sync::Mutex<Option<bool>>,
@@ -1262,8 +1496,10 @@ mod tests {
                 data: std::sync::Mutex::new(data.to_vec()),
                 fail_metadata: std::sync::Mutex::new(None),
                 fail_update_metadata: std::sync::Mutex::new(None),
+                fail_sync: std::sync::Mutex::new(None),
                 writeback_policy,
                 backing_writes: AtomicUsize::new(0),
+                mtime_updates: AtomicUsize::new(0),
                 mode_seen_on_backing_write: std::sync::Mutex::new(None),
                 race: std::sync::Mutex::new(None),
                 lock_held_on_backing_write: std::sync::Mutex::new(None),
@@ -1336,6 +1572,9 @@ mod tests {
             if let Some(err) = *self.fail_update_metadata.lock().unwrap() {
                 return Err(err);
             }
+            if update.mtime.is_some() {
+                self.mtime_updates.fetch_add(1, Ordering::Relaxed);
+            }
             if let Some(mode) = update.mode {
                 *self.mode.lock().unwrap() = mode;
                 let race = self.race.lock().unwrap().clone();
@@ -1357,6 +1596,9 @@ mod tests {
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
+            if let Some(err) = *self.fail_sync.lock().unwrap() {
+                return Err(err);
+            }
             Ok(())
         }
 
@@ -1676,6 +1918,130 @@ mod tests {
                 "expected backing_write before chmod_b, got {events:?}"
             );
             assert_eq!(node.mode.lock().unwrap().bits(), mode_b.bits());
+        });
+    }
+
+    #[test]
+    fn cached_sync_failure_still_updates_mtime_while_priv_clear_failure_does_not() {
+        crate::os::memory::test_support::with_test_page_provider(true, |_| {
+            let (node, location, file, _cached) = make_priv_race_fixture("sync-failure-mtime");
+            let append_file = OpenOptions::new()
+                .write(true)
+                .append(true)
+                .open_loc(location)
+                .unwrap()
+                .into_file()
+                .unwrap();
+
+            // Privilege clearing failure aborts before touching mtime or cache.
+            *node.fail_update_metadata.lock().unwrap() = Some(VfsError::Io);
+            assert_eq!(file.write_at(&b"P"[..], 0), Err(VfsError::Io));
+            assert_eq!(
+                append_file.write(&b"Q"[..]),
+                Err(vfs_error_to_io_error(VfsError::Io))
+            );
+            assert_eq!(node.mtime_updates.load(Ordering::Relaxed), 0);
+            *node.fail_update_metadata.lock().unwrap() = None;
+
+            // Synchronous writeback sync(false) failure still leaves cached data
+            // and mtime updated on both write_at and O_APPEND write paths.
+            *node.fail_sync.lock().unwrap() = Some(VfsError::Io);
+            assert_eq!(file.write_at(&b"X"[..], 0), Err(VfsError::Io));
+            assert_eq!(node.mtime_updates.load(Ordering::Relaxed), 1);
+            let mut buf = [0u8; 8];
+            assert_eq!(file.read_at(&mut buf[..], 0).unwrap(), 8);
+            assert_eq!(&buf, b"Xriginal");
+
+            assert_eq!(
+                append_file.write(&b"!"[..]),
+                Err(vfs_error_to_io_error(VfsError::Io))
+            );
+            assert_eq!(node.mtime_updates.load(Ordering::Relaxed), 2);
+            let mut extended = [0u8; 9];
+            assert_eq!(file.read_at(&mut extended[..], 0).unwrap(), 9);
+            assert_eq!(&extended, b"Xriginal!");
+        });
+    }
+
+    #[test]
+    fn cached_multipage_write_source_error_after_first_page_updates_mtime() {
+        struct FailAfterFirstPageReader {
+            remaining: usize,
+            first_page_len: usize,
+            first_page_done: bool,
+            fill: u8,
+        }
+
+        impl ax_io::IoBuf for FailAfterFirstPageReader {
+            fn remaining(&self) -> usize {
+                self.remaining
+            }
+        }
+
+        impl ax_io::Read for FailAfterFirstPageReader {
+            fn read(&mut self, buf: &mut [u8]) -> ax_io::Result<usize> {
+                if self.first_page_done {
+                    return Err(vfs_error_to_io_error(VfsError::Io));
+                }
+                let n = buf.len().min(self.first_page_len);
+                buf[..n].fill(self.fill);
+                self.remaining -= n;
+                self.first_page_done = true;
+                Ok(n)
+            }
+        }
+
+        crate::os::memory::test_support::with_test_page_provider(true, |_| {
+            let page_size = 4096;
+            let filesystem = Filesystem::new(
+                crate::filesystem_domain(),
+                Arc::new(TestFilesystem {
+                    name: "multipage-source-err-mtime",
+                    readonly: false,
+                }),
+            );
+            let node = Arc::new(PrivClearingTestFile::new(
+                &WRITABLE_TEST_FILESYSTEM,
+                NodePermission::from_bits_truncate(0o0644),
+                &[],
+                WritebackPolicy::default(),
+            ));
+            let location = Location::new(
+                Mountpoint::new_root(&filesystem),
+                DirEntry::new_file(FileNode::new(node.clone()), Reference::root()),
+            );
+            let cached = FileBackend::new_cached(location.clone()).unwrap();
+            let file = File::new(cached, FileFlags::READ | FileFlags::WRITE);
+            let append_file = OpenOptions::new()
+                .write(true)
+                .append(true)
+                .open_loc(location)
+                .unwrap()
+                .into_file()
+                .unwrap();
+
+            // Multi-page write_at fails while reading page 2 after writing page 1.
+            let src = FailAfterFirstPageReader {
+                remaining: page_size * 2,
+                first_page_len: page_size,
+                first_page_done: false,
+                fill: 0x3a,
+            };
+            assert_eq!(file.write_at(src, 0), Err(VfsError::Io));
+            assert_eq!(node.mtime_updates.load(Ordering::Relaxed), 1);
+
+            // Multi-page O_APPEND write fails while reading page 2 after writing page 1.
+            let append_src = FailAfterFirstPageReader {
+                remaining: page_size * 2,
+                first_page_len: page_size,
+                first_page_done: false,
+                fill: 0x5c,
+            };
+            assert_eq!(
+                append_file.write(append_src),
+                Err(vfs_error_to_io_error(VfsError::Io))
+            );
+            assert_eq!(node.mtime_updates.load(Ordering::Relaxed), 2);
         });
     }
 }
