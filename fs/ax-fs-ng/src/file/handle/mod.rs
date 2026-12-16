@@ -109,19 +109,20 @@ pub(crate) fn clear_file_privs_locked(
 }
 
 /// Updates `mtime` after a logical content modification while holding the inode lock.
-pub(crate) fn touch_file_modified_time_locked(location: &Location, guard: &InodeMetadataGuard<'_>) {
+pub(crate) fn touch_file_modified_time_locked(
+    location: &Location,
+    guard: &InodeMetadataGuard<'_>,
+) -> VfsResult<()> {
     if location.is_readonly() || location.entry().write_timestamps_override() {
-        return;
+        return Ok(());
     }
-    if let Err(err) = location.update_metadata_locked(
+    location.update_metadata_locked(
         guard,
         MetadataUpdate {
             mtime: Some(crate::os::wall_time()),
             ..Default::default()
         },
-    ) {
-        warn!("Failed to update file modification metadata: {err:?}");
-    }
+    )
 }
 
 /// Clears set-id privilege bits (unless `preserve_privs` is set) and updates
@@ -134,7 +135,7 @@ pub(crate) fn prepare_file_write_locked(
     if !preserve_privs {
         clear_file_privs_locked(location, guard)?;
     }
-    touch_file_modified_time_locked(location, guard);
+    touch_file_modified_time_locked(location, guard)?;
     Ok(())
 }
 
@@ -551,7 +552,7 @@ impl File {
                 } else {
                     file.set_len(len)?;
                 }
-                touch_file_modified_time_locked(file.location(), guard);
+                touch_file_modified_time_locked(file.location(), guard)?;
                 Ok(())
             })
         } else {
@@ -620,7 +621,7 @@ impl File {
                 } else {
                     file.operate_range(offset, len, operation)?;
                 }
-                touch_file_modified_time_locked(file.location(), guard);
+                touch_file_modified_time_locked(file.location(), guard)?;
                 Ok(())
             })
         } else {
@@ -1993,6 +1994,115 @@ mod tests {
                 Err(vfs_error_to_io_error(VfsError::Io))
             );
             assert_eq!(node.mtime_updates.load(Ordering::Relaxed), 2);
+        });
+    }
+
+    fn make_mtime_test_location() -> (Arc<PrivClearingTestFile>, Location) {
+        let domain = axfs_ng_vfs::VfsDomain::new();
+        let test_fs = TestFilesystem {
+            domain: domain.clone(),
+            readonly: false,
+        };
+        let filesystem = Filesystem::new(&domain, Arc::new(test_fs.clone()));
+        let node = Arc::new(PrivClearingTestFile::new(
+            test_fs,
+            NodePermission::from_bits_truncate(0o0644),
+            b"original",
+            WritebackPolicy::SYNCHRONOUS,
+        ));
+        let location = Location::new(
+            Mountpoint::new_root(&filesystem),
+            DirEntry::new_file(FileNode::new(node.clone()), Reference::root()),
+        );
+        (node, location)
+    }
+
+    fn assert_write_aborts_on_mtime_failure(
+        node: &PrivClearingTestFile,
+        file: &File,
+        append_file: &File,
+    ) {
+        *node.fail_update_metadata.lock().unwrap() = Some(VfsError::Io);
+        assert_eq!(file.write_at(&b"Y"[..], 0), Err(VfsError::Io));
+        assert_eq!(
+            file.write(&b"Z"[..]),
+            Err(vfs_error_to_io_error(VfsError::Io))
+        );
+        assert_eq!(
+            append_file.write(&b"A"[..]),
+            Err(vfs_error_to_io_error(VfsError::Io))
+        );
+
+        assert_eq!(node.backing_writes.load(Ordering::Relaxed), 0);
+        assert_eq!(node.mtime_updates.load(Ordering::Relaxed), 0);
+        assert_eq!(&*node.data.lock().unwrap(), b"original");
+        let mut buf = [0u8; 8];
+        assert_eq!(file.read_at(&mut buf[..], 0).unwrap(), 8);
+        assert_eq!(&buf, b"original");
+        let mut cursor = file;
+        assert_eq!(cursor.seek(SeekFrom::Current(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn write_aborts_without_modifying_data_when_mtime_update_fails() {
+        // Cached path with synchronous writeback.
+        crate::os::memory::test_support::with_test_page_provider(true, |_| {
+            let (node, location) = make_mtime_test_location();
+            let cached = FileBackend::new_cached(location.clone()).unwrap();
+            let file = File::new(cached, FileFlags::READ | FileFlags::WRITE);
+            let append_file = OpenOptions::new()
+                .write(true)
+                .append(true)
+                .open_loc(location)
+                .unwrap()
+                .into_file()
+                .unwrap();
+            assert_write_aborts_on_mtime_failure(&node, &file, &append_file);
+        });
+
+        // Direct path.
+        let (node, location) = make_mtime_test_location();
+        let direct = FileBackend::new_direct(location.clone());
+        let file = File::new(direct, FileFlags::READ | FileFlags::WRITE);
+        let append_file = OpenOptions::new()
+            .write(true)
+            .direct(true)
+            .append(true)
+            .open_loc(location)
+            .unwrap()
+            .into_file()
+            .unwrap();
+        assert_write_aborts_on_mtime_failure(&node, &file, &append_file);
+    }
+
+    #[test]
+    fn metadata_mutations_propagate_mtime_update_failure() {
+        crate::os::memory::test_support::with_test_page_provider(true, |_| {
+            let (node, location) = make_mtime_test_location();
+            let cached = crate::file::CachedFile::get_or_create(location.clone()).unwrap();
+            let file = File::new(
+                FileBackend::Cached(cached.clone()),
+                FileFlags::READ | FileFlags::WRITE,
+            );
+
+            *node.fail_update_metadata.lock().unwrap() = Some(VfsError::Io);
+            assert_eq!(file.set_len(0), Err(VfsError::Io));
+            assert_eq!(
+                file.operate_range(0, 4, FileRangeOperation::PunchHole),
+                Err(VfsError::Io)
+            );
+            assert_eq!(
+                cached.operate_range_clearing_privs(0, 4, FileRangeOperation::PunchHole),
+                Err(VfsError::Io)
+            );
+            assert!(matches!(
+                OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open_loc(location),
+                Err(VfsError::Io)
+            ));
+            assert_eq!(node.mtime_updates.load(Ordering::Relaxed), 0);
         });
     }
 }

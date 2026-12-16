@@ -1007,7 +1007,7 @@ impl CachedFile {
             } else {
                 self.operate_range(offset, len, operation)?;
             }
-            super::handle::touch_file_modified_time_locked(&self.location, guard);
+            super::handle::touch_file_modified_time_locked(&self.location, guard)?;
             Ok(())
         })
     }

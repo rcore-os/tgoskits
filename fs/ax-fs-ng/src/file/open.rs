@@ -306,7 +306,7 @@ impl OpenOptions {
                     } else {
                         backend.set_len(0)?;
                     }
-                    super::handle::touch_file_modified_time_locked(backend.location(), guard);
+                    super::handle::touch_file_modified_time_locked(backend.location(), guard)?;
                     VfsResult::Ok(())
                 })?;
             }
