@@ -708,12 +708,15 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         if term.canonical() {
             return self.eof_ready.load(Ordering::Acquire) || self.rx_available() > 0;
         }
-        // VMIN=0 means read() returns immediately with 0 bytes if empty, but
-        // poll() should still only report POLLIN when actual data is present.
-        // This matches Linux n_tty behavior: minimum_chars_to_read() treats
-        // VMIN=0 as requiring at least 1 byte to wake poll().
+        // Linux `input_available_p` (n_tty.c:1910) computes the poll
+        // threshold as `poll && !TIME_CHAR && MIN_CHAR ? MIN_CHAR : 1`: with
+        // VTIME>0 (or VMIN=0) a single queued byte already reports POLLIN,
+        // and only a plain VMIN target holds out for the full count
+        // (n_tty_poll 2438-2445).
         let vmin = term.special_char(VMIN) as usize;
-        self.rx_available() > 0 && (vmin == 0 || self.rx_available() >= vmin)
+        let vtime = term.special_char(VTIME) as usize;
+        let threshold = if vtime == 0 && vmin > 0 { vmin } else { 1 };
+        self.rx_available() >= threshold
     }
 
     pub fn rx_poll_source(&self) -> Arc<PollSet> {
