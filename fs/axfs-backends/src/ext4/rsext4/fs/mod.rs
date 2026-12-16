@@ -617,4 +617,4 @@ impl FilesystemOps for Ext4Filesystem {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

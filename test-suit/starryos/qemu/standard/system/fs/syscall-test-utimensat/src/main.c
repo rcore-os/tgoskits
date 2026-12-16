@@ -468,13 +468,67 @@ void test_ebadf(void)
 	TEST_DONE();
 }
 
-/* ================================================================ */
+/* Advance the guest clock past the one-second timestamp granularity of stat(2). */
+static void advance_realtime_clock(long delta_sec)
+{
+	struct timespec now;
+
+	CHECK_RET(syscall(SYS_clock_gettime, CLOCK_REALTIME, &now), 0,
+		  "clock_gettime");
+	now.tv_sec += delta_sec;
+	CHECK_RET(syscall(SYS_clock_settime, CLOCK_REALTIME, &now), 0,
+		  "clock_settime");
+}
+
+static struct stat path_status(const char *path)
+{
+	struct stat st;
+	if (stat(path, &st) != 0) {
+		perror(path);
+		exit(1);
+	}
+	return st;
+}
+
+/* An explicit atime-only update (mtime UTIME_OMIT) is a metadata change and
+ * must advance ctime, like Linux notify_change. */
+void test_explicit_atime_only_advances_ctime(void)
+{
+	TEST_START("explicit_atime_only_advances_ctime");
+	syscall(SYS_unlinkat, AT_FDCWD, TMPFILE, 0);
+	create_tmpfile(TMPFILE);
+
+	struct stat st0 = path_status(TMPFILE);
+	advance_realtime_clock(2);
+
+	struct timespec ts[2];
+	ts[0].tv_sec = 1000000000;
+	ts[0].tv_nsec = 5;
+	ts[1].tv_nsec = UTIME_OMIT;
+	CHECK_RET(syscall(SYS_utimensat, AT_FDCWD, TMPFILE, ts, 0), 0,
+		  "utimensat atime only");
+
+	struct stat st1 = path_status(TMPFILE);
+	CHECK(st1.st_atim.tv_sec == 1000000000 && st1.st_atim.tv_nsec == 5,
+	      "atime not set to explicit value");
+	CHECK(st1.st_mtim.tv_sec == st0.st_mtim.tv_sec &&
+		      st1.st_mtim.tv_nsec == st0.st_mtim.tv_nsec,
+	      "UTIME_OMIT changed mtime");
+	CHECK(st1.st_ctim.tv_sec > st0.st_ctim.tv_sec ||
+		      (st1.st_ctim.tv_sec == st0.st_ctim.tv_sec &&
+		       st1.st_ctim.tv_nsec > st0.st_ctim.tv_nsec),
+	      "explicit atime-only update did not advance ctime");
+
+	syscall(SYS_unlinkat, AT_FDCWD, TMPFILE, 0);
+	TEST_DONE();
+}
 
 int main(void)
 {
 	printf("STARRY_GROUPED_TEST_START\n");
 
 	test_set_specific_times();
+	test_explicit_atime_only_advances_ctime();
 	test_ext4_whole_times();
 	test_utime_now();
 	test_utime_omit();

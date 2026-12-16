@@ -257,4 +257,75 @@ mod tests {
         drop(anonymous);
         assert_eq!(filesystem.stat().unwrap().blocks_free, before);
     }
+
+    #[test]
+    fn ramfs_timestamps_track_creation_touch_atime_metadata_and_hard_links() {
+        use core::{
+            sync::atomic::{AtomicU64, Ordering},
+            time::Duration,
+        };
+
+        use ax_fs_ng::os::memory::test_support::with_test_page_provider;
+        use axfs_ng_vfs::{MetadataUpdate, Mountpoint, VfsDomain};
+
+        static TEST_CLOCK_SECS: AtomicU64 = AtomicU64::new(0);
+        fn test_wall_clock() -> Duration {
+            Duration::from_secs(TEST_CLOCK_SECS.load(Ordering::Acquire))
+        }
+
+        with_test_page_provider(true, |_| {
+            let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o644), 10, 20);
+
+            TEST_CLOCK_SECS.store(100, Ordering::Release);
+            let (fs, _) = MemoryFs::create_with_clock(
+                &VfsDomain::new(),
+                MemoryKind::Ramfs,
+                resident_file,
+                test_wall_clock,
+            );
+            let root = Mountpoint::new_root(&fs).root_location();
+            let root_meta = root.metadata().unwrap();
+            assert_eq!(root_meta.atime, Duration::from_secs(100));
+            assert_eq!(root_meta.mtime, Duration::from_secs(100));
+            assert_eq!(root_meta.ctime, Duration::from_secs(100));
+
+            let file = root.create("alpha", CreateSpec::Regular, attr).unwrap();
+            let created = file.metadata().unwrap();
+            assert_eq!(created.atime, Duration::from_secs(100));
+            assert_eq!(created.mtime, Duration::from_secs(100));
+            assert_eq!(created.ctime, Duration::from_secs(100));
+
+            // Implicit read `touch_atime` updates `atime` without advancing `ctime`.
+            TEST_CLOCK_SECS.store(150, Ordering::Release);
+            file.touch_atime(Duration::from_secs(150)).unwrap();
+            let touched = file.metadata().unwrap();
+            assert_eq!(touched.atime, Duration::from_secs(150));
+            assert_eq!(touched.mtime, Duration::from_secs(100));
+            assert_eq!(touched.ctime, Duration::from_secs(100));
+
+            // Empty `update_metadata` keeps `ctime`; explicit update advances `ctime`.
+            TEST_CLOCK_SECS.store(200, Ordering::Release);
+            file.update_metadata(MetadataUpdate::default()).unwrap();
+            assert_eq!(file.metadata().unwrap().ctime, Duration::from_secs(100));
+
+            file.update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o600)),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(file.metadata().unwrap().ctime, Duration::from_secs(200));
+
+            // Linking and unlinking advance `ctime` of the surviving inode.
+            TEST_CLOCK_SECS.store(250, Ordering::Release);
+            let linked = root.link("beta", &file).unwrap();
+            assert_eq!(file.metadata().unwrap().nlink, 2);
+            assert_eq!(file.metadata().unwrap().ctime, Duration::from_secs(250));
+
+            TEST_CLOCK_SECS.store(300, Ordering::Release);
+            root.unlink("beta", false).unwrap();
+            drop(linked);
+            assert_eq!(file.metadata().unwrap().nlink, 1);
+            assert_eq!(file.metadata().unwrap().ctime, Duration::from_secs(300));
+        });
+    }
 }

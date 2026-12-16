@@ -332,6 +332,16 @@ impl FilesystemOps for OverlayFs {
     }
 }
 
+pub(super) fn touch_upper_atime(
+    upper: Option<Location>,
+    atime: core::time::Duration,
+) -> VfsResult<()> {
+    match upper {
+        Some(upper) => upper.touch_atime(atime),
+        None => Ok(()),
+    }
+}
+
 #[cfg(all(test, feature = "host-test"))]
 pub(crate) use tests::assert_copy_up_after_publish_failure;
 #[cfg(all(test, feature = "host-test"))]

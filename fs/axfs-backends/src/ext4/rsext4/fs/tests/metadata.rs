@@ -376,3 +376,83 @@ fn scoped_create_follows_the_retained_ordinary_ext4_link() {
     assert_eq!(file.read_at(&mut bytes[..], 0), Ok(6));
     assert_eq!(&bytes, b"native");
 }
+
+#[cfg(feature = "vfs")]
+#[test]
+fn ext4_implicit_read_keeps_ctime_and_write_only_keeps_atime() {
+    use core::{
+        sync::atomic::{AtomicI64, Ordering},
+        time::Duration,
+    };
+
+    use ax_fs_ng::{file::OpenOptions, os::memory::test_support::with_test_page_provider};
+
+    with_test_page_provider(true, |_| {
+        let clock_secs = Arc::new(AtomicI64::new(1_800_000_000));
+        let (_, root, _) = super::sync_policy::background_mount_with_clock(super::SteppingClock(
+            Arc::clone(&clock_secs),
+        ));
+        let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0);
+        let file_loc = root.create("target", CreateSpec::Regular, attr).unwrap();
+
+        let writer = OpenOptions::new()
+            .write(true)
+            .open_loc(file_loc.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        assert_eq!(writer.write_at(b"payload".as_slice(), 0), Ok(7));
+        drop(writer);
+
+        let baseline_time = Duration::from_secs(1_000_000_000);
+        file_loc
+            .update_metadata(MetadataUpdate {
+                atime: Some(baseline_time),
+                mtime: Some(baseline_time),
+                ..Default::default()
+            })
+            .unwrap();
+        let before_read = file_loc.metadata().unwrap();
+        clock_secs.store(1_800_000_005, Ordering::Release);
+
+        let reader = OpenOptions::new()
+            .read(true)
+            .open_loc(file_loc.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        let mut buf = [0; 7];
+        assert_eq!(reader.read(&mut buf[..]).unwrap(), 7);
+        assert_eq!(&buf, b"payload");
+        drop(reader);
+
+        let after_read = file_loc.metadata().unwrap();
+        assert_ne!(after_read.atime, before_read.atime);
+        assert_eq!(after_read.ctime, before_read.ctime);
+        assert_eq!(after_read.mtime, before_read.mtime);
+
+        file_loc
+            .update_metadata(MetadataUpdate {
+                atime: Some(baseline_time),
+                mtime: Some(baseline_time),
+                ..Default::default()
+            })
+            .unwrap();
+        let before_write = file_loc.metadata().unwrap();
+        clock_secs.store(1_800_000_010, Ordering::Release);
+
+        let write_only = OpenOptions::new()
+            .write(true)
+            .open_loc(file_loc.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        assert_eq!(write_only.write(b"updated".as_slice()).unwrap(), 7);
+        drop(write_only);
+
+        let after_write = file_loc.metadata().unwrap();
+        assert_eq!(after_write.atime, before_write.atime);
+        assert_ne!(after_write.mtime, before_write.mtime);
+        assert!(after_write.ctime > before_write.ctime);
+    });
+}

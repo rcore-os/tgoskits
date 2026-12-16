@@ -28,7 +28,7 @@ use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,
     FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps, Metadata, MetadataUpdate,
     NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs, SymlinkOps,
-    TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    TimestampOps, TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
 use slab::Slab;
@@ -112,6 +112,9 @@ impl QuotaCharge {
 /// Supplies file operations and optional typed inode state for the VFS.
 pub type StorageFactory = fn(QuotaCharge, &mut TypeMap) -> Box<dyn FileStorage>;
 
+/// Returns the current wall-clock timestamp for newly created and modified inodes.
+pub type WallClock = fn() -> Duration;
+
 /// The supported RAM filesystem configurations.
 pub enum MemoryKind {
     Ramfs,
@@ -125,6 +128,7 @@ pub enum MemoryKind {
 pub struct MemoryFs {
     domain: Arc<VfsDomain>,
     storage: StorageFactory,
+    wall_clock: WallClock,
     self_ref: Weak<Self>,
     name: &'static str,
     fs_type: u32,
@@ -196,6 +200,16 @@ impl MemoryFs {
         kind: MemoryKind,
         storage: StorageFactory,
     ) -> (Filesystem, Arc<Self>) {
+        Self::create_with_clock(domain, kind, storage, ax_block::os::time::wall_time)
+    }
+
+    /// Creates a filesystem using the supplied realtime clock for inode timestamps.
+    pub fn create_with_clock(
+        domain: &Arc<VfsDomain>,
+        kind: MemoryKind,
+        storage: StorageFactory,
+        wall_clock: WallClock,
+    ) -> (Filesystem, Arc<Self>) {
         let (name, fs_type, size_limit, inode_limit) = match kind {
             MemoryKind::Ramfs => ("ramfs", RAMFS_MAGIC, None, None),
             MemoryKind::Tmpfs { bytes, inodes } => ("tmpfs", TMPFS_MAGIC, bytes, inodes),
@@ -204,6 +218,7 @@ impl MemoryFs {
             domain: domain.clone(),
             self_ref: this.clone(),
             storage,
+            wall_clock,
             name,
             fs_type,
             size_limit,
@@ -228,6 +243,10 @@ impl MemoryFs {
         );
         *handle.root.lock_irqsave() = Some(root.downgrade());
         (Filesystem::new(domain, handle.clone()), handle)
+    }
+
+    fn now(&self) -> Duration {
+        (self.wall_clock)()
     }
 
     fn get(&self, ino: u64) -> Arc<Inode> {
@@ -377,8 +396,11 @@ impl FilesystemOps for MemoryFs {
 fn release_inode(fs: &MemoryFs, inode: &Arc<Inode>, nlink: u64) {
     let mut inodes = fs.inodes.lock_irqsave();
     let mut metadata = inode.metadata.lock_irqsave();
-    if nlink != 0 && metadata.node_type != NodeType::Directory && metadata.nlink > 1 {
-        fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
+    if nlink != 0 && metadata.node_type != NodeType::Directory {
+        if metadata.nlink > 1 {
+            fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
+        }
+        metadata.ctime = fs.now();
     }
     metadata.nlink -= nlink;
     if metadata.nlink == 0 && Arc::strong_count(inode) == 2 {
@@ -471,6 +493,7 @@ impl Inode {
         let entry = inodes.vacant_entry();
         let ino = entry.key() as u64 + 1;
         let node_type = spec.node_type();
+        let now = fs.now();
         let metadata = Metadata {
             device: 0,
             inode: ino,
@@ -485,9 +508,9 @@ impl Inode {
             block_size: 4096,
             blocks: 0,
             rdev: spec.device().unwrap_or_default(),
-            atime: Duration::default(),
-            mtime: Duration::default(),
-            ctime: Duration::default(),
+            atime: now,
+            mtime: now,
+            ctime: now,
         };
         let result = Arc::new(Self {
             fs: Arc::downgrade(fs),
@@ -617,6 +640,7 @@ impl InodeRef {
         }
         fs.reserve_inode()?;
         metadata.nlink += 1;
+        metadata.ctime = fs.now();
         Ok(Self {
             fs,
             ino: inode.ino,
@@ -776,6 +800,13 @@ impl NodeOps for MemoryNode {
         if let Some(mtime) = update.mtime {
             metadata.mtime = mtime;
         }
+        if update.mode.is_some()
+            || update.owner.is_some()
+            || update.mtime.is_some()
+            || update.atime.is_some()
+        {
+            metadata.ctime = self.fs.now();
+        }
         Ok(())
     }
 
@@ -792,11 +823,30 @@ impl NodeOps for MemoryNode {
     }
 
     fn flags(&self) -> NodeFlags {
-        NodeFlags::ALWAYS_CACHE
+        NodeFlags::ALWAYS_CACHE | NodeFlags::SYNCHRONOUS_MTIME
     }
 
     fn xattr_ops(&self) -> Option<&dyn XattrOps> {
         Some(self.inode.as_ref())
+    }
+
+    fn timestamp_ops(&self) -> Option<&dyn TimestampOps> {
+        Some(self)
+    }
+}
+
+impl TimestampOps for MemoryNode {
+    fn touch_after_mutation(&self) -> VfsResult<()> {
+        let now = self.fs.now();
+        let mut metadata = self.inode.metadata.lock_irqsave();
+        metadata.mtime = now;
+        metadata.ctime = now;
+        Ok(())
+    }
+
+    fn touch_atime(&self, atime: Duration) -> VfsResult<()> {
+        self.inode.metadata.lock_irqsave().atime = atime;
+        Ok(())
     }
 }
 

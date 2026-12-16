@@ -427,7 +427,13 @@ fn open_unlinked_hardlink_reuses_dirty_cache_until_final_inode_retirement() {
 }
 
 pub(super) fn background_mount() -> (Arc<Ext4Filesystem>, Location, Arc<AtomicUsize>) {
-    let (mut filesystem, flushes) = test_filesystem(false);
+    background_mount_with_clock(Ext4Clock)
+}
+
+pub(super) fn background_mount_with_clock<C: rsext4::Clock + Clone + Send + 'static>(
+    clock: C,
+) -> (Arc<Ext4Filesystem>, Location, Arc<AtomicUsize>) {
+    let (mut filesystem, flushes) = test_filesystem_with_clock(clock, false);
     filesystem
         .lock()
         .ext4

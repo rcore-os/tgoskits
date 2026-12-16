@@ -1585,6 +1585,7 @@ dependencies = [
 name = "axfs-ramfs"
 version = "0.1.0"
 dependencies = [
+ "ax-block",
  "ax-sync",
  "axfs-ng-vfs",
  "hashbrown 0.16.1",

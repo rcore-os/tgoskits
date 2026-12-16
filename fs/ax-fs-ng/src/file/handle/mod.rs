@@ -54,9 +54,9 @@ impl FileCursor<'_> {
     pub fn write(&mut self, src: impl Read + IoBuf) -> ax_io::Result<usize> {
         self.file.check_write()?;
         if !self.file.location().node_type().is_device()
-            && let Ok(f) = self.file.access(FileFlags::APPEND)
+            && self.file.flags().contains(FileFlags::APPEND)
         {
-            let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
+            let (written, new_size) = self.file.append(src).map_err(vfs_error_to_io_error)?;
             if written != 0 {
                 *self.position = new_size;
             }
@@ -275,9 +275,34 @@ impl File {
         self.access(FileFlags::READ)?.read_at(dst, offset)
     }
 
+    fn needs_deferred_write_timestamp(backend: &FileBackend) -> bool {
+        !matches!(backend, FileBackend::Cached(file) if file.in_memory())
+            && !backend
+                .location()
+                .flags()
+                .contains(NodeFlags::SYNCHRONOUS_MTIME)
+    }
+
+    fn record_written(&self, backend: &FileBackend, written: usize) {
+        if written != 0 && Self::needs_deferred_write_timestamp(backend) {
+            self.access_flags.fetch_or(2, Ordering::AcqRel);
+        }
+    }
+
     /// Writes a number of bytes starting from a given offset.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
-        self.access(FileFlags::WRITE)?.write_at(src, offset)
+        let backend = self.access(FileFlags::WRITE)?;
+        let written = backend.write_at(src, offset)?;
+        self.record_written(backend, written);
+        Ok(written)
+    }
+
+    /// Appends `src` to the end of the file, returning `(written, new_size)`.
+    pub fn append(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
+        let backend = self.access(FileFlags::APPEND)?;
+        let (written, new_size) = backend.append(src)?;
+        self.record_written(backend, written);
+        Ok((written, new_size))
     }
 
     /// Truncates or extends the file to `len` bytes.
@@ -343,7 +368,6 @@ impl File {
     }
 
     fn check_write(&self) -> ax_io::Result<()> {
-        self.access_flags.fetch_or(3, Ordering::AcqRel);
         // O_RDONLY|O_APPEND must not grant write access.
         self.access(FileFlags::WRITE)
             .map_err(vfs_error_to_io_error)?;
@@ -433,17 +457,23 @@ static DROP_METADATA_UPDATE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 impl Drop for File {
     fn drop(&mut self) {
         let flags = self.access_flags.load(Ordering::Acquire);
-        if needs_metadata_update_on_drop(self.inner.location(), flags) {
+        let location = self.location();
+        if needs_metadata_update_on_drop(location, flags) {
             #[cfg(test)]
             DROP_METADATA_UPDATE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-            let mut update = axfs_ng_vfs::MetadataUpdate::default();
-            if flags & 1 != 0 {
-                update.atime = Some(crate::os::wall_time());
-            }
-            if flags & 2 != 0 {
-                update.mtime = Some(crate::os::wall_time());
-            }
-            if let Err(err) = self.inner.location().update_metadata(update) {
+            let now = crate::os::wall_time();
+            let result = if flags & 2 != 0 {
+                location.update_metadata(axfs_ng_vfs::MetadataUpdate {
+                    atime: (flags & 1 != 0).then_some(now),
+                    mtime: Some(now),
+                    ..Default::default()
+                })
+            } else {
+                location.touch_atime(now)
+            };
+            if let Err(err) = result
+                && err != VfsError::OperationNotSupported
+            {
                 warn!("Failed to update file times on drop: {err:?}");
             }
         }
@@ -462,6 +492,7 @@ mod tests {
     use axfs_ng_vfs::{
         DeviceId, DirEntry, FileNode, Filesystem, FilesystemOps, Metadata, MetadataUpdate,
         Mountpoint, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs,
+        TimestampOps,
     };
 
     use super::*;
@@ -499,8 +530,11 @@ mod tests {
     struct MetadataTrackingTestFile {
         filesystem: TestFilesystem,
         metadata_updates: Arc<AtomicUsize>,
+        last_metadata_update: Arc<std::sync::Mutex<Option<MetadataUpdate>>>,
         read_record_size: Option<usize>,
         packet_record: Option<Arc<std::sync::Mutex<alloc::vec::Vec<u8>>>>,
+        resident_data: Option<axfs_ng_vfs::RawSpinLock<axfs_ng_vfs::TypeMap>>,
+        fail_metadata_updates: Option<VfsError>,
     }
 
     impl MetadataTrackingTestFile {
@@ -520,9 +554,21 @@ mod tests {
             Self {
                 filesystem,
                 metadata_updates: Arc::new(AtomicUsize::new(0)),
+                last_metadata_update: Arc::new(std::sync::Mutex::new(None)),
                 read_record_size: None,
                 packet_record: None,
+                resident_data: None,
+                fail_metadata_updates: None,
             }
+        }
+
+        fn with_in_memory_error(mut self, err: VfsError) -> Self {
+            let pages = crate::file::ResidentPages::new(|_, _| Ok(()));
+            let mut map = axfs_ng_vfs::TypeMap::new();
+            map.insert(pages);
+            self.resident_data = Some(axfs_ng_vfs::RawSpinLock::new(map));
+            self.fail_metadata_updates = Some(err);
+            self
         }
     }
 
@@ -550,8 +596,12 @@ mod tests {
             })
         }
 
-        fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
+        fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+            if let Some(err) = self.fail_metadata_updates {
+                return Err(err);
+            }
             self.metadata_updates.fetch_add(1, Ordering::Relaxed);
+            *self.last_metadata_update.lock().unwrap() = Some(update);
             Ok(())
         }
 
@@ -568,13 +618,41 @@ mod tests {
         }
 
         fn flags(&self) -> NodeFlags {
-            if self.packet_record.is_some() {
+            if self.resident_data.is_some() {
+                NodeFlags::ALWAYS_CACHE | NodeFlags::SYNCHRONOUS_MTIME
+            } else if self.packet_record.is_some() {
                 NodeFlags::NON_CACHEABLE | NodeFlags::PACKET
             } else if self.read_record_size.is_some() {
                 NodeFlags::NON_CACHEABLE
             } else {
                 NodeFlags::empty()
             }
+        }
+
+        fn inode_user_data(&self) -> Option<&axfs_ng_vfs::RawSpinLock<axfs_ng_vfs::TypeMap>> {
+            self.resident_data.as_ref()
+        }
+
+        fn timestamp_ops(&self) -> Option<&dyn TimestampOps> {
+            Some(self)
+        }
+    }
+
+    impl TimestampOps for MetadataTrackingTestFile {
+        fn touch_after_mutation(&self) -> VfsResult<()> {
+            self.update_metadata(MetadataUpdate {
+                mtime: Some(Duration::ZERO),
+                ..Default::default()
+            })
+        }
+
+        fn touch_atime(&self, atime: Duration) -> VfsResult<()> {
+            self.metadata_updates.fetch_add(1, Ordering::Relaxed);
+            *self.last_metadata_update.lock().unwrap() = Some(MetadataUpdate {
+                atime: Some(atime),
+                ..Default::default()
+            });
+            Ok(())
         }
     }
 
@@ -627,7 +705,11 @@ mod tests {
         }
 
         fn set_len(&self, _len: u64) -> VfsResult<()> {
-            Err(VfsError::ReadOnlyFilesystem)
+            if self.resident_data.is_some() {
+                Ok(())
+            } else {
+                Err(VfsError::ReadOnlyFilesystem)
+            }
         }
     }
 
@@ -673,6 +755,31 @@ mod tests {
 
         assert_eq!(metadata_updates.load(Ordering::Relaxed), 1);
         assert_eq!(DROP_METADATA_UPDATE_ATTEMPTS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn write_only_file_drop_omits_atime_update() {
+        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset_drop_metadata_update_attempts();
+        let mut node = MetadataTrackingTestFile::fixture(false);
+        node.packet_record = Some(Arc::new(std::sync::Mutex::new(alloc::vec::Vec::new())));
+        let metadata_updates = node.metadata_updates.clone();
+        let last_update = node.last_metadata_update.clone();
+        let location = node.into_location();
+        let file = File::new(FileBackend::new_direct(location), FileFlags::WRITE);
+        assert_eq!(file.write(b"hello".as_slice()).unwrap(), 5);
+        drop(file);
+
+        assert_eq!(metadata_updates.load(Ordering::Relaxed), 1);
+        let update = last_update
+            .lock()
+            .unwrap()
+            .take()
+            .expect("drop update recorded");
+        assert!(update.atime.is_none());
+        assert!(update.mtime.is_some());
     }
 
     std::thread_local! {
@@ -829,5 +936,130 @@ mod tests {
         ));
         assert_eq!(file.read_at(&mut actual[..], 0).unwrap(), payload.len());
         assert_eq!(actual, payload);
+    }
+
+    #[test]
+    fn positioned_write_marks_deferred_mtime_without_atime() {
+        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut node = MetadataTrackingTestFile::fixture(false);
+        node.packet_record = Some(Arc::new(std::sync::Mutex::new(alloc::vec::Vec::new())));
+        let updates = Arc::clone(&node.metadata_updates);
+        let last_update = Arc::clone(&node.last_metadata_update);
+        let location = node.into_location();
+        let file = File::new(
+            FileBackend::Direct(location),
+            FileFlags::READ | FileFlags::WRITE,
+        );
+
+        assert_eq!(file.write_at(b"hello".as_slice(), 0).unwrap(), 5);
+        drop(file);
+
+        assert_eq!(updates.load(Ordering::Relaxed), 1);
+        let update = last_update.lock().unwrap().take().unwrap();
+        assert_eq!(update.atime, None);
+        assert!(update.mtime.is_some());
+    }
+
+    #[test]
+    fn in_memory_write_propagates_metadata_update_error() {
+        crate::os::memory::test_support::with_test_page_provider(true, |_| {
+            let node = MetadataTrackingTestFile::fixture(false).with_in_memory_error(VfsError::Io);
+            let location = node.into_location();
+            let backend =
+                FileBackend::Cached(crate::file::CachedFile::get_or_create(location).unwrap());
+            let file = File::new(backend, FileFlags::WRITE);
+
+            assert_eq!(file.write_at(b"x".as_slice(), 0), Err(VfsError::Io));
+        });
+    }
+
+    #[cfg(feature = "native-resident")]
+    #[test]
+    fn in_memory_operate_range_updates_timestamps_and_respects_readonly() {
+        use core::sync::atomic::AtomicU64;
+
+        use axfs_ng_vfs::{CreateAttr, CreateSpec};
+        use axfs_ramfs::{MemoryFs, MemoryKind};
+
+        static RANGE_CLOCK_SECS: AtomicU64 = AtomicU64::new(0);
+        fn step_clock() -> Duration {
+            Duration::from_secs(RANGE_CLOCK_SECS.load(Ordering::Acquire))
+        }
+
+        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::os::memory::test_support::with_test_page_provider(true, |_| {
+            RANGE_CLOCK_SECS.store(100, Ordering::Release);
+            let domain = axfs_ng_vfs::VfsDomain::new();
+            let (fs, _) = MemoryFs::create_with_clock(
+                &domain,
+                MemoryKind::Tmpfs {
+                    bytes: None,
+                    inodes: None,
+                },
+                crate::file::resident_file,
+                step_clock,
+            );
+            let root = Mountpoint::new_root(&fs).root_location();
+            let loc = root
+                .create(
+                    "range",
+                    CreateSpec::Regular,
+                    CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
+                )
+                .unwrap();
+
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open_loc(loc.clone())
+                .unwrap()
+                .into_file()
+                .unwrap();
+
+            RANGE_CLOCK_SECS.store(200, Ordering::Release);
+            file.preallocate(0, 64, PreallocationMode::ExtendSize)
+                .unwrap();
+            let allocated = loc.metadata().unwrap();
+            assert_eq!(allocated.ctime, Duration::from_secs(200));
+            assert_eq!(allocated.mtime, allocated.ctime);
+
+            RANGE_CLOCK_SECS.store(300, Ordering::Release);
+            file.operate_range(
+                0,
+                32,
+                FileRangeOperation::ZeroRange(PreallocationMode::KeepSize),
+            )
+            .unwrap();
+            assert_eq!(loc.metadata().unwrap().ctime, Duration::from_secs(300));
+
+            RANGE_CLOCK_SECS.store(400, Ordering::Release);
+            file.operate_range(0, 32, FileRangeOperation::PunchHole)
+                .unwrap();
+            assert_eq!(loc.metadata().unwrap().ctime, Duration::from_secs(400));
+
+            RANGE_CLOCK_SECS.store(500, Ordering::Release);
+            let cached = match file.backend().unwrap() {
+                FileBackend::Cached(cached) => cached.clone(),
+                _ => panic!("expected cached tmpfs backend"),
+            };
+            let io: &crate::file::CacheIo = &cached;
+            io.set_len(96).unwrap();
+            let resized = loc.metadata().unwrap();
+            assert_eq!(resized.ctime, Duration::from_secs(500));
+            assert_eq!(resized.mtime, resized.ctime);
+            RANGE_CLOCK_SECS.store(600, Ordering::Release);
+            io.write_at(b"x".as_slice(), 0).unwrap();
+            let written = loc.metadata().unwrap();
+            assert_eq!(written.ctime, Duration::from_secs(600));
+            assert_eq!(written.mtime, written.ctime);
+            RANGE_CLOCK_SECS.store(700, Ordering::Release);
+            loc.mountpoint().set_filesystem_readonly(true).unwrap();
+            cached.set_len(128).unwrap();
+            assert_eq!(loc.metadata().unwrap().ctime, written.ctime);
+        });
     }
 }

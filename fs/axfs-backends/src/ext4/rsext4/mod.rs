@@ -1,4 +1,4 @@
-mod fs;
+pub(super) mod fs;
 mod inode;
 mod util;
 use alloc::boxed::Box;
@@ -30,7 +30,7 @@ pub(crate) type MountedExt4 =
 #[derive(Default)]
 pub(crate) struct Ext4Observer;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Ext4Clock;
 
 #[derive(Default)]
