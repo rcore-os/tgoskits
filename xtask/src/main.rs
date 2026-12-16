@@ -4,27 +4,22 @@
 #[cfg(any(windows, unix))]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let mut args = std::env::args_os().skip(1).peekable();
-    let command = args.next();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap();
-    let mut process = match command.as_deref().and_then(|s| s.to_str()) {
-        Some("hardware") => {
-            let mut cmd = std::process::Command::new("python3");
-            cmd.arg("-B")
-                .arg(root.join("tools/hardware-kit/hardware.py"))
-                .env("TG_XTASK", std::env::current_exe()?);
-            cmd
-        }
-        Some("studio") => {
-            let mut cmd = std::process::Command::new("python3");
-            cmd.arg("-B").arg(root.join("tools/hardware-kit/studio.py"));
-            cmd
-        }
-        _ => return axbuild::run().await,
+    let mut args = std::env::args_os().skip(1);
+    let Some(command) = args.next() else {
+        return axbuild::run().await;
     };
-    std::process::exit(process.args(args).status()?.code().unwrap_or(1));
+    if command != "hardware" && command != "studio" {
+        return axbuild::run().await;
+    }
+
+    // Build the host-only tool on demand so other xtask commands stay lightweight.
+    let status = std::process::Command::new("cargo")
+        .args(["run", "--quiet", "-p", "tg-studio", "--"])
+        .arg(command)
+        .args(args)
+        .env("TG_XTASK", std::env::current_exe()?)
+        .status()?;
+    std::process::exit(status.code().unwrap_or(1));
 }
 
 #[cfg(not(any(windows, unix)))]

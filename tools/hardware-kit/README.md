@@ -2,27 +2,24 @@
 
 ## 1. 开发环境
 
-在 Linux 的 TGOSKits 根目录运行。准备项目固定工具链、x86_64 QEMU、StarryOS 的 [Qt 图形应用依赖](../../apps/starry/qt-calc/README.md) 和 Python 3.10 以上版本。交互操作需要包含 [Studio 服务](https://github.com/drivercraft/ostool/pull/234) 的 ostool CLI。先在配套 ostool 分支执行 `cargo build --locked -p ostool --bin ostool`，将其 `target/debug` 放到 PATH 最前面。
+在 Linux 的 TGOSKits 根目录运行。准备项目固定工具链、x86_64 QEMU、StarryOS 的 [Qt 图形应用依赖](../../apps/starry/qt-calc/README.md)。交互操作需要包含 [Studio 服务](https://github.com/drivercraft/ostool/pull/234) 的 ostool CLI。先在配套 ostool 分支执行 `cargo build --locked -p ostool --bin ostool`，将其 `target/debug` 放到 PATH 最前面。
 
 ### 1.1 检查环境与计划
 
 `doctor` 检查运行中的服务能力。纯构建不要求服务在线。`inspect` 读取当前预设和板测配置，显示现有 UVC 支持，不推断实际接入的设备已经能工作。
 
 ```sh
-python3 -m venv target/hardware-venv
-. target/hardware-venv/bin/activate
-python3 -m pip install -r tools/hardware-kit/requirements.txt
 cargo xtask hardware doctor --json
 cargo xtask hardware inspect --preset orangepi-5-plus --json
 cargo xtask hardware plan check tools/hardware-kit/examples/opi-usb.json
-python3 tools/hardware-kit/check.py
+cargo xtask hardware plan check tools/hardware-kit/examples/qemu-input.json
 ```
 
-`check.py` 校验 [计划格式](spec/plan.schema.json)、引用及依赖环。合法计划可以包含阻塞步骤。缺少型号、协议或回环夹具时保留未知。运行入口只接受明确选择的交互配置，计划文字不会拼接到命令中。
+[计划校验器](src/plan.rs) 校验 [计划格式](spec/plan.schema.json)、引用及依赖环。合法计划可以包含阻塞步骤。缺少型号、协议或回环夹具时保留未知。运行入口只接受明确选择的交互配置，计划文字不会拼接到命令中。
 
 ## 2. 工作区
 
-每个 Linux checkout 或 worktree 运行一个独立的 Studio 进程。计划在本地 SQLite 中，浏览器仅观察并复制反馈。没有 ostool 时可以管理计划，设备页需要配套 CLI。首次使用前安装上面的 Python 依赖，使用 Node.js 22.12 以上版本构建本地前端。
+每个 Linux checkout 或 worktree 运行一个独立的 Studio 进程。计划在本地 SQLite 中，浏览器仅观察并复制反馈。没有 ostool 时可以管理计划，设备页需要配套 CLI。构建 Web 版时使用 Node.js 22.12 以上版本生成前端。Rust 编译时嵌入页面和布局 Worker，运行时无需 Node.js 或 Python。未生成前端也可以使用硬件和计划命令。
 
 ### 2.1 启动与切换
 
@@ -35,9 +32,17 @@ cargo xtask studio status
 cargo xtask studio list
 ```
 
-[实例管理](studio.py) 在用户目录登记工作区 ID、根路径、进程启动时间和端口。默认先尝试上次成功的端口，再从 7840 顺序绑定。显式指定的端口冲突时报错。顶部选择器打开另一实例，需要独立配对。移动目录前执行 `cargo xtask studio stop`。同一文件系统内移动保留身份，复制目录或跨文件系统迁移生成新身份，原作业关联不再生效。工作区保留在 `.tgos/studio/`，清理构建目录会丢失尚未导出的运行文件。
+[实例管理](src/instance.rs) 在用户目录登记工作区 ID、根路径、进程启动时间和端口。默认先尝试上次成功的端口，再从 7840 顺序绑定。显式指定的端口冲突时报错。顶部选择器打开另一实例，需要独立配对。移动目录前执行 `cargo xtask studio stop`。同一文件系统内移动保留身份，复制目录或跨文件系统迁移生成新身份，原作业关联不再生效。工作区保留在 `.tgos/studio/`，清理构建目录会丢失尚未导出的运行文件。
 
-### 2.2 SSH 转发
+### 2.2 升级与回退
+
+`cargo xtask studio` 和 `cargo xtask hardware` 按需构建独立的 Linux 宿主工具 `tg-studio`。其余 xtask 命令直接调用 axbuild，不引入 Web 和 SQLite 依赖。使用默认构建目录时，可从各工作区根目录直接执行同一份 `target/debug/tg-studio studio` 二进制。构建和配置查询仍使用 xtask。自定义 Cargo 目标目录时以实际路径为准。
+
+升级前停止旧实例，保留 `.tgos/studio` 和 `target/hardware/runs`。工作区身份、SQLite 表、事件序号和 v2 证据包格式保持不变。重新构建前端后运行 `cargo xtask studio restart`，原有配对失效。回退时先停止实例，再切回旧版本重建页面与工具。已复制的旧命令请保留 tgos 引用，改用下文的 context 命令。
+
+[服务](src/server.rs) 通过 Axum 提供只读计划查询和 SSE 通知。存储层在一次 SQLite 写事务中提交状态及事件，导出使用同一个读快照。设备页通过[本机代理](src/device.rs)按浏览器会话单独配对，只向配套 ostool 服务转交允许的作业请求。工作区启动失败时查看 `.tgos/studio/studio.log`。
+
+### 2.3 SSH 转发
 
 在远端工作区执行第一条命令，在浏览器所在机器执行第二条。第二个工作区可使用 7841 和 8841。使用不同浏览器端口时要为每份工作区显式传入映射，远端无法检测本地转发是否已建立。
 
@@ -54,7 +59,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8840:127.0.0.1:7840 linux-dev
 
 ### 3.1 创建与推进
 
-[计划存储](store.py) 在事务中保存完整版本和事件。将样例替换为当前任务计划。改图时提交完整新文件，将 revision 加一，不能直接提交带进度字段的查询结果。移除节点后保留历史，新节点可以用 `replaces` 引用已移除的 ID。依赖或验收变化会将该节点重置为待开始。并行节点分别更新，遇到版本冲突先重新读取。
+[计划存储](src/store.rs) 在事务中保存完整版本和事件。将样例替换为当前任务计划。改图时提交完整新文件，将 revision 加一，不能直接提交带进度字段的查询结果。移除节点后保留历史，新节点可以用 `replaces` 引用已移除的 ID。依赖或验收变化会将该节点重置为待开始。并行节点分别更新，遇到版本冲突先重新读取。
 
 ```sh
 cargo xtask hardware plan create --file tools/hardware-kit/examples/qemu-input.json
@@ -64,7 +69,7 @@ cargo xtask hardware plan apply --file revised.json
 cargo xtask hardware node attach --plan qemu-input --node manual --run RUN_ID
 ```
 
-节点写入只依赖本工作区的身份锁。编译期间可用 `python3 -B tools/hardware-kit/hardware.py` 替换 `cargo xtask hardware` 执行 plan、node、context 和 export，不需要等待 Cargo 构建锁。只有管理 Web 实例时才写用户级登记目录。
+节点写入只依赖本工作区的身份锁。编译期间可用 `target/debug/tg-studio hardware` 替换 `cargo xtask hardware` 执行 plan、node、context 和 export，不需要等待 Cargo 构建锁。只有管理 Web 实例时才写用户级登记目录。
 
 流程图使用 React Flow 和 ELK，手机默认使用分阶段列表。通过多选按钮或 Shift 多选，点击阶段标题选中整个阶段，点击箭头折叠。选择节点后可补充要求并复制给 Agent。复制的命令通过 UUID、计划和节点 ID 查询当前状态、原版本及后继节点。在其他工作区执行时拒绝访问，已登记的目标会提示路径。浏览器不会发送聊天消息，也不执行计划文本。
 
@@ -76,7 +81,7 @@ cargo xtask hardware node attach --plan qemu-input --node manual --run RUN_ID
 
 ```sh
 cargo xtask hardware export --format zip --output studio.zip
-(cd tools/hardware-kit && python3 -B -m unittest test_studio)
+cargo xtask hardware export --format md --output studio.md
 ```
 
 ## 4. 图形交互
@@ -97,7 +102,7 @@ cargo xtask hardware run --plan tools/hardware-kit/examples/qemu-input.json \
 
 ### 4.2 隔离复测与证据
 
-`replay.py` 校验保留的 ELF、根盘和启动请求摘要，在新作业中用独立磁盘重放输入。只有客体鼠标与键盘事件顺序正确、结果为 56、没有人工接管且清理成功，才生成 `replay.json`。复测通过主动取消结束保活，作业终态为 canceled。手动运行需在工作台单独停止。
+[复测命令](src/jobs/replay.rs) 校验保留的 ELF、根盘和启动请求摘要，在新作业中用独立磁盘重放输入。只有客体鼠标与键盘事件顺序正确、结果为 56、没有人工接管且清理成功，才生成 `replay.json`。复测通过主动取消结束保活，作业终态为 canceled。手动运行需在工作台单独停止。
 
 ```sh
 cargo xtask hardware report RUN_ID --json

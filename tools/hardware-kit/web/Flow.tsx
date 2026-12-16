@@ -273,7 +273,7 @@ export default function Flow({ p, s, selected, set, device }: Props) {
             note ? "我的要求：" + note : "请查看所选任务的最新上下文。",
             ...refs.map(
               (ref) =>
-                "python3 -B tools/hardware-kit/hardware.py context '" +
+                "cargo xtask hardware context '" +
                 ref +
                 "' --json",
             ),
