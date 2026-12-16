@@ -41,6 +41,8 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <poll.h>
+#include <pthread.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -425,6 +427,58 @@ static long aio_wait_one(aio_context_t ctx, struct io_event *event)
     struct timespec timeout = {5, 0};
     memset(event, 0, sizeof *event);
     return syscall(SYS_io_getevents, ctx, 1, 1, event, &timeout);
+}
+
+// --- concurrent short-copy pushback vs TCIFLUSH -------------------------
+//
+// The reader thread's short copy leaves an un-delivered suffix that the
+// kernel returns to the tty input queue; the flusher thread discards queued
+// input with TCIFLUSH.  Linux never revives flushed bytes (n_tty consumes
+// under termios_rwsem), so whenever the flush returns before the read
+// returns, none of that batch may be readable afterwards: the only way bytes
+// survive is a stale pushback landing after the flush already emptied the
+// queue.
+
+#define FLUSH_RACE_ATTEMPTS 100
+
+static pthread_barrier_t race_start;
+static pthread_barrier_t race_done;
+static char *race_area; // two pages; the second is PROT_NONE
+static long race_page;
+static volatile sig_atomic_t race_flush_done;
+static int race_read_ret[FLUSH_RACE_ATTEMPTS];
+static int race_flush_ret[FLUSH_RACE_ATTEMPTS];
+static int race_flush_first[FLUSH_RACE_ATTEMPTS];
+
+static void *flush_race_reader(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < FLUSH_RACE_ATTEMPTS; i++) {
+        pthread_barrier_wait(&race_start);
+        // Sixty-four queued bytes, eight writable bytes then PROT_NONE: the
+        // read takes the batch, copies 8 and pushes the 56-byte suffix back.
+        char *end = race_area + race_page - 8;
+        ssize_t ret = read(slave_fd, end, 4096);
+        race_read_ret[i] = (int)ret;
+        // If the flush already returned before this read returned, the batch
+        // must be gone for good — a stale pushback landing after the flush is
+        // the only way bytes could survive.
+        race_flush_first[i] = race_flush_done ? 1 : 0;
+        pthread_barrier_wait(&race_done);
+    }
+    return NULL;
+}
+
+static void *flush_race_flusher(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < FLUSH_RACE_ATTEMPTS; i++) {
+        pthread_barrier_wait(&race_start);
+        race_flush_ret[i] = tcflush(slave_fd, TCIFLUSH);
+        race_flush_done = 1;
+        pthread_barrier_wait(&race_done);
+    }
+    return NULL;
 }
 
 int main(void)
@@ -1353,6 +1407,124 @@ int main(void)
             munmap(area, (size_t)page * 2);
         free(sent);
         free(back);
+    }
+
+    // 19. poll() readiness uses the Linux threshold (n_tty.c:1910:
+    //     `amt = poll && !TIME_CHAR && MIN_CHAR ? MIN_CHAR : 1`): with
+    //     VMIN=5 VTIME=1 a single queued byte already reports POLLIN.
+    drain();
+    {
+        if (set_cc(5, 1) != 0) {
+            check("vmin5_vtime1_poll_ready_after_one_byte", 0,
+                  "tcsetattr failed");
+        } else if (write(master_fd, "Q", 1) != 1) {
+            check("vmin5_vtime1_poll_ready_after_one_byte", 0,
+                  "master write failed");
+        } else {
+            usleep(100 * 1000);
+            struct pollfd pfd;
+            pfd.fd = slave_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, 500);
+            char detail[96];
+            snprintf(detail, sizeof detail, "poll=%d revents=%#x", pr,
+                     pfd.revents);
+            check("vmin5_vtime1_poll_ready_after_one_byte",
+                  pr == 1 && (pfd.revents & POLLIN) != 0, detail);
+        }
+    }
+
+    // 20. Without VTIME the VMIN threshold still applies to poll: one byte
+    //     below VMIN=5 must not report POLLIN (test-tty-canon-switch
+    //     subtest4 semantics).
+    drain();
+    {
+        if (set_cc(5, 0) != 0) {
+            check("vmin5_vtime0_poll_waits_for_vmin", 0, "tcsetattr failed");
+        } else if (write(master_fd, "Q", 1) != 1) {
+            check("vmin5_vtime0_poll_waits_for_vmin", 0, "master write failed");
+        } else {
+            usleep(100 * 1000);
+            struct pollfd pfd;
+            pfd.fd = slave_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, 300);
+            char detail[96];
+            snprintf(detail, sizeof detail, "poll=%d revents=%#x", pr,
+                     pfd.revents);
+            check("vmin5_vtime0_poll_waits_for_vmin", pr == 0, detail);
+        }
+    }
+
+    // 21. Concurrent short-copy pushback vs TCIFLUSH (thread pair above):
+    //     whenever the flush returns before the read returns, none of that
+    //     batch may be readable afterwards.
+    {
+        enum { SENT = 64 };
+        int revived = 0, raced = 0;
+        char detail[192] = "none";
+        pthread_t reader_th, flusher_th;
+        race_page = sysconf(_SC_PAGESIZE);
+        race_area = mmap(NULL, (size_t)race_page * 2, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        int setup_ok =
+            race_area != MAP_FAILED &&
+            mprotect(race_area + race_page, (size_t)race_page, PROT_NONE) == 0 &&
+            pthread_barrier_init(&race_start, NULL, 3) == 0 &&
+            pthread_barrier_init(&race_done, NULL, 3) == 0 && set_cc(0, 0) == 0;
+        if (!setup_ok) {
+            check("flush_race_drops_stale_pushback", 0, "setup failed");
+        } else if (pthread_create(&reader_th, NULL, flush_race_reader, NULL) !=
+                       0 ||
+                   pthread_create(&flusher_th, NULL, flush_race_flusher,
+                                  NULL) != 0) {
+            check("flush_race_drops_stale_pushback", 0, "pthread_create failed");
+        } else {
+            for (int i = 0; i < FLUSH_RACE_ATTEMPTS; i++) {
+                char sent[SENT];
+                memset(sent, 'A' + (i % 26), sizeof sent);
+                drain();
+                ssize_t wrote = 0;
+                while (wrote < (ssize_t)sizeof sent) {
+                    ssize_t w =
+                        write(master_fd, sent + wrote, sizeof sent - wrote);
+                    if (w <= 0)
+                        break;
+                    wrote += w;
+                }
+                // Let the pty reader queue the batch before the race.
+                usleep(20 * 1000);
+                race_flush_done = 0;
+                pthread_barrier_wait(&race_start);
+                pthread_barrier_wait(&race_done);
+                if (race_flush_first[i] && race_flush_ret[i] == 0) {
+                    raced++;
+                    char tmp[256];
+                    ssize_t rest = read(slave_fd, tmp, sizeof tmp);
+                    if (rest > 0) {
+                        revived++;
+                        if (revived == 1)
+                            snprintf(detail, sizeof detail,
+                                     "attempt %d revived %zd bytes (read=%d)",
+                                     i, rest, race_read_ret[i]);
+                    }
+                }
+            }
+            pthread_join(reader_th, NULL);
+            pthread_join(flusher_th, NULL);
+            char summary[256];
+            if (revived == 0)
+                snprintf(summary, sizeof summary,
+                         "attempts=%d flush-first=%d revived=0",
+                         FLUSH_RACE_ATTEMPTS, raced);
+            else
+                snprintf(summary, sizeof summary,
+                         "attempts=%d flush-first=%d revived=%d first: %s",
+                         FLUSH_RACE_ATTEMPTS, raced, revived, detail);
+            check("flush_race_drops_stale_pushback", revived == 0, summary);
+        }
     }
 
     if (set_cc(1, 0) != 0)

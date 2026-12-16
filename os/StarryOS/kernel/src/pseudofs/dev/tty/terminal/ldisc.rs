@@ -1425,6 +1425,9 @@ mod tests {
         let mut ldisc = LineDiscipline {
             terminal: terminal.clone(),
             buf_rx,
+            pushback: [0; BUF_SIZE],
+            pushback_head: 0,
+            pushback_len: 0,
             input_ready: input_ready.clone(),
             worker_source,
             eof_ready,
@@ -1471,5 +1474,94 @@ mod tests {
         unsafe { passive_reg.register(passive_ldisc.input_ready.as_ref(), axpoll::IoEvents::IN) };
         passive_ldisc.on_termios_updated();
         assert!(!passive_flag.0.load(Ordering::Acquire));
+    }
+
+    /// Builds an `InterruptDriven` placeholder discipline like the test above:
+    /// host unit tests have no ax-task runtime, so the reader side is a stub.
+    fn placeholder_ldisc(terminal: &Arc<Terminal>) -> LineDiscipline<ChunkedReader, MockWriter> {
+        let (buf_tx, buf_rx) = ReadBuf::default().split();
+        let eof_ready = Arc::new(AtomicBool::new(false));
+        let input_ready = Arc::new(PollSet::new());
+        let worker_source = Arc::new(PollSet::new());
+        let (dummy_tx, _) = ReadBuf::default().split();
+        let placeholder = Arc::new(crate::sync::Mutex::new(InputReader {
+            terminal: terminal.clone(),
+            reader: ChunkedReader::new(&[]),
+            echo: EchoQueue::new(MockWriter, worker_source.clone()),
+            buf_tx: dummy_tx,
+            read_buf: [0; BUF_SIZE],
+            read_range: 0..0,
+            line_buf: Vec::new(),
+            line_read: None,
+            eof_ready: eof_ready.clone(),
+        }));
+        LineDiscipline {
+            terminal: terminal.clone(),
+            buf_rx,
+            pushback: [0; BUF_SIZE],
+            pushback_head: 0,
+            pushback_len: 0,
+            input_ready,
+            worker_source,
+            eof_ready,
+            processor: super::Processor::InterruptDriven(placeholder),
+        }
+    }
+
+    #[test]
+    fn poll_read_vtime_polls_on_first_byte() {
+        // Linux `input_available_p` (n_tty.c:1910): `amt = poll && !TIME_CHAR
+        // && MIN_CHAR ? MIN_CHAR : 1` — when VTIME>0 a poll reports POLLIN at
+        // the first queued byte even below VMIN (n_tty_poll 2438-2445).
+        let terminal = Arc::new(Terminal::default());
+        let mut ldisc = placeholder_ldisc(&terminal);
+
+        *terminal.termios.lock_irqsave() =
+            Arc::new(noncanonical_termios().with_vmin_vtime(5, 1));
+        ldisc.push_back_rx(b"Q");
+        assert!(
+            ldisc.poll_read(),
+            "VTIME>0 must poll ready on 1 byte below VMIN"
+        );
+
+        let mut out = [0u8; 8];
+        assert_eq!(ldisc.read(&mut out).unwrap(), 1);
+
+        // VTIME=0 keeps the VMIN threshold (test-tty-canon-switch subtest4).
+        *terminal.termios.lock_irqsave() =
+            Arc::new(noncanonical_termios().with_vmin_vtime(5, 0));
+        ldisc.push_back_rx(b"Q");
+        assert!(
+            !ldisc.poll_read(),
+            "VTIME=0 must still hold out for VMIN"
+        );
+        ldisc.push_back_rx(b"WERTY");
+        assert!(ldisc.poll_read(), "VMIN satisfied must poll ready");
+    }
+
+    #[test]
+    fn push_back_rx_wakes_registered_waiters() {
+        // The un-delivered suffix of a short user copy becomes readable again,
+        // so the input event source must be notified: a waiter that registered
+        // on the empty-queue dip would otherwise sleep through the revival.
+        let terminal = Arc::new(Terminal::default());
+        let mut ldisc = placeholder_ldisc(&terminal);
+        *terminal.termios.lock_irqsave() =
+            Arc::new(noncanonical_termios().with_vmin_vtime(1, 0));
+
+        let input_ready = ldisc.rx_poll_source();
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = core::task::Waker::from(flag.clone());
+        let mut registrar = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&waker);
+        unsafe { registrar.register(input_ready.as_ref(), axpoll::IoEvents::IN) };
+
+        ldisc.push_back_rx(b"back");
+        assert!(
+            flag.0.load(Ordering::Acquire),
+            "pushback must wake registered waiters"
+        );
+        let mut out = [0u8; 8];
+        let n = ldisc.read(&mut out).unwrap();
+        assert_eq!(&out[..n], b"back");
     }
 }
