@@ -1,7 +1,13 @@
 use alloc::sync::Arc;
+use core::{
+    borrow::Borrow,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use ax_display::{DisplayError, PixelFormat};
 use ax_graphics::SharedFramebuffer;
+use ax_mm::SharedBuffer;
 use ax_runtime::hal::cpu::user::user_copy;
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use dma_api::CpuMemoryType;
@@ -9,6 +15,7 @@ use dma_api::CpuMemoryType;
 use crate::{
     device::DeviceDriver,
     mm::{SharedMapping, VmMutPtr},
+    task::{self, future::IrqNotify},
 };
 
 // Types from https://github.com/Tangzh33/asterinas
@@ -82,22 +89,58 @@ struct FixScreenInfo {
     pub _padding2: u16,     // Explicit tail bytes in the 64-bit ABI
 }
 
-async fn refresh_task() {
-    let delay = core::time::Duration::from_secs_f32(1. / 60.);
-    loop {
-        match ax_display::framebuffer_flush() {
-            Ok(()) => {}
-            // A modeset can own the pipeline. Recheck the active image on
-            // the next tick instead of resubmitting a stale boot image.
-            Err(DisplayError::Busy) => debug!("Deferring boot framebuffer refresh: display busy"),
-            Err(error) => warn!("Failed to refresh framebuffer: {error}"),
+#[derive(Default)]
+struct Refresh {
+    pending: IrqNotify,
+    mappings: AtomicUsize,
+}
+
+impl Refresh {
+    fn run(&self) {
+        let mut retry = false;
+        loop {
+            // Only mapped stores bypass write_at. A write or a new mapping
+            // racing this check leaves a pending notification for wait().
+            if !retry && self.mappings.load(Ordering::Acquire) == 0 {
+                self.pending.wait();
+            }
+            retry = match ax_display::framebuffer_flush() {
+                Ok(()) => false,
+                Err(DisplayError::Busy) => true,
+                Err(error) => {
+                    warn!("Failed to refresh framebuffer: {error}");
+                    false
+                }
+            };
+            task::sleep(Duration::from_secs_f32(1. / 60.));
         }
-        crate::task::future::sleep(delay).await;
+    }
+}
+
+// Each mmap owns one anchor, shared by its VMA splits and inherited aliases.
+struct FrameBufferMapping {
+    buffer: Arc<SharedBuffer>,
+    refresh: Arc<Refresh>,
+}
+
+impl Borrow<SharedBuffer> for FrameBufferMapping {
+    fn borrow(&self) -> &SharedBuffer {
+        &self.buffer
+    }
+}
+
+impl Drop for FrameBufferMapping {
+    fn drop(&mut self) {
+        if self.refresh.mappings.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // The last store may have happened after the last periodic tick.
+            self.refresh.pending.notify();
+        }
     }
 }
 
 pub struct FrameBuffer {
     mapping: Arc<SharedFramebuffer>,
+    refresh: Arc<Refresh>,
 }
 
 /// Node cacheability of storage that a page owner published.
@@ -114,10 +157,12 @@ fn node_flags(memory_type: CpuMemoryType) -> NodeFlags {
 impl FrameBuffer {
     pub fn open() -> Option<Self> {
         let mapping = ax_graphics::shared_boot_framebuffer()?;
+        let refresh = Arc::new(Refresh::default());
+        let worker = refresh.clone();
         crate::task::kernel_thread_builder("fb-refresh".into())
-            .spawn(|| crate::task::future::block_on(refresh_task()))
+            .spawn(move || worker.run())
             .expect("failed to spawn kernel thread");
-        Some(Self { mapping })
+        Some(Self { mapping, refresh })
     }
 }
 impl DeviceDriver for FrameBuffer {
@@ -164,6 +209,9 @@ impl DeviceDriver for FrameBuffer {
         // borrow of the externally accessible storage.
         let remaining =
             unsafe { user_copy(mapping.cpu_address().as_ptr().add(off), buf.as_ptr(), count) };
+        if remaining < count {
+            self.refresh.pending.notify();
+        }
         if remaining == 0 {
             Ok(count)
         } else {
@@ -288,8 +336,15 @@ impl DeviceDriver for FrameBuffer {
         if end > self.mapping.physical().size() as u64 {
             return None;
         }
+        let owner = Arc::new(FrameBufferMapping {
+            buffer: self.mapping.shared_buffer(),
+            refresh: self.refresh.clone(),
+        });
+        if self.refresh.mappings.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.refresh.pending.notify();
+        }
         Some(SharedMapping::shared_buffer(
-            self.mapping.shared_buffer(),
+            owner,
             crate::mm::OffsetMode::Bytes,
         ))
     }
