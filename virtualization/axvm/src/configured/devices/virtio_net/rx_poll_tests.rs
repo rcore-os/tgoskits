@@ -15,15 +15,18 @@ use super::*;
 static NEXT_PORT: AtomicUsize = AtomicUsize::new(1);
 
 const MMIO_BASE: u64 = 0x1000_0000;
-const QUEUE_SIZE: u16 = 64;
+// Keep enough RX buffers for a continuous burst larger than the removed
+// third-round 64-frame poll cap.
+const QUEUE_SIZE: u16 = 128;
 const DESC_BASE: usize = 0x4000;
-const AVAIL_BASE: usize = 0x4400;
-const USED_BASE: usize = 0x4490;
-const RING_END: usize = 0x46a0;
+const AVAIL_BASE: usize = 0x4800;
+const USED_BASE: usize = 0x4a00;
+const RING_END: usize = 0x4f00;
 const BUFFER_BASE: usize = 0x1_0000;
 const BUFFER_STRIDE: usize = 0x100;
 const BUFFER_LEN: u32 = 128;
 const FRAME_LEN: usize = 64;
+const PREVIOUS_RX_POLL_BUDGET: usize = 64;
 const MEM_LEN: usize = BUFFER_BASE + QUEUE_SIZE as usize * BUFFER_STRIDE;
 
 struct TestWakeTarget {
@@ -465,32 +468,34 @@ fn rx_poll_flushes_finite_batches_under_continuous_inflow() {
 }
 
 #[test]
-fn rx_poll_frame_budget_stops_continuous_inflow_and_schedules_continuation() {
-    let mut harness = RxHarness::new(RX_POLL_FRAME_BUDGET);
+fn rx_poll_drains_continuous_inflow_past_old_budget_without_self_wake() {
+    const EXTRA_FRAMES: usize = 8;
+    const TOTAL_FRAMES: usize = PREVIOUS_RX_POLL_BUDGET + EXTRA_FRAMES + 1;
+    let mut harness = RxHarness::new(TOTAL_FRAMES);
     harness.enqueue(0x11);
-    harness.inject_after_payload(RX_POLL_FRAME_BUDGET + 8, 0x5a);
+    harness.inject_after_payload(TOTAL_FRAMES - 1, 0x5a);
 
-    harness.poll().expect("bounded continuous RX poll");
+    harness.poll().expect("continuous RX poll drains ingress");
 
     let snapshot = harness.snapshot();
-    assert_eq!(snapshot.rx.delivered.frames, RX_POLL_FRAME_BUDGET as u64);
+    assert_eq!(snapshot.rx.delivered.frames, TOTAL_FRAMES as u64);
     assert_eq!(snapshot.rx.no_guest_buffer.frames, 0);
-    assert_eq!(snapshot.wake.poll_runs, 1);
-    assert_eq!(snapshot.wake.wake_notify_ok, 1);
+    assert_eq!(snapshot.wake.wake_notifications, 0);
+    assert_eq!(snapshot.wake.wake_notify_ok, 0);
+    assert_eq!(snapshot.wake.wake_notify_errors, 0);
     let delivered_prefix = usize::from(harness.used_idx());
-    assert_eq!(delivered_prefix, RX_POLL_FRAME_BUDGET);
+    assert_eq!(delivered_prefix, TOTAL_FRAMES);
     let batches = delivered_prefix.div_ceil(RX_IRQ_BATCH_FRAMES);
     assert_eq!(harness.sink.attempts.load(Ordering::Acquire), batches);
-    assert!(harness.endpoint.has_pending_ingress());
-    assert!(harness.wake.ingress_lock_free.load(Ordering::Acquire));
+    assert!(!harness.endpoint.has_pending_ingress());
     assert_used_prefix(&harness, delivered_prefix);
 }
 
 #[test]
-fn rx_poll_frame_budget_counts_failed_frames_and_preserves_valid_tail() {
-    let mut harness = RxHarness::new(RX_POLL_FRAME_BUDGET);
+fn rx_poll_drops_invalid_frames_and_delivers_valid_tail_without_self_wake() {
+    let mut harness = RxHarness::new(2);
     let oversized = std::vec![0xee; MAX_FRAME_SIZE + 1];
-    for _ in 0..RX_POLL_FRAME_BUDGET - 1 {
+    for _ in 0..PREVIOUS_RX_POLL_BUDGET - 1 {
         assert!(harness.endpoint.deliver_ingress(&oversized));
     }
     harness.enqueue(0x01);
@@ -498,52 +503,35 @@ fn rx_poll_frame_budget_counts_failed_frames_and_preserves_valid_tail() {
 
     harness
         .poll()
-        .expect("poll counts failed frames toward its budget");
+        .expect("poll drops invalid frames and delivers the valid tail");
 
     let snapshot = harness.snapshot();
-    assert_eq!(snapshot.rx.delivered.frames, 1);
+    assert_eq!(snapshot.rx.delivered.frames, 2);
     assert_eq!(
         snapshot.rx.drop_invalid_frame.frames,
-        (RX_POLL_FRAME_BUDGET - 1) as u64
+        (PREVIOUS_RX_POLL_BUDGET - 1) as u64
     );
-    assert_eq!(snapshot.wake.wake_notify_ok, 1);
-    let delivered_prefix = usize::from(harness.used_idx());
-    assert_eq!(delivered_prefix, 1);
-    let first_batches = delivered_prefix.div_ceil(RX_IRQ_BATCH_FRAMES);
-    assert_eq!(harness.sink.attempts.load(Ordering::Acquire), first_batches);
-    assert!(harness.endpoint.has_pending_ingress());
-    assert!(harness.wake.ingress_lock_free.load(Ordering::Acquire));
-
-    harness.poll().expect("retained valid tail is delivered");
-
-    let snapshot = harness.snapshot();
-    let total_delivered = usize::from(harness.used_idx());
-    assert_eq!(snapshot.rx.delivered.frames, total_delivered as u64);
-    assert_eq!(total_delivered, 2);
-    assert_eq!(snapshot.wake.wake_notify_ok, 1);
-    let tail_batches = (total_delivered - delivered_prefix).div_ceil(RX_IRQ_BATCH_FRAMES);
-    assert_eq!(
-        harness.sink.attempts.load(Ordering::Acquire),
-        first_batches + tail_batches
-    );
-    assert_used_prefix(&harness, total_delivered);
+    assert_eq!(snapshot.wake.wake_notifications, 0);
+    assert_eq!(snapshot.wake.wake_notify_ok, 0);
+    assert_eq!(harness.sink.attempts.load(Ordering::Acquire), 2);
+    assert_used_prefix(&harness, 2);
     assert!(!harness.endpoint.has_pending_ingress());
 }
 
 #[test]
-fn rx_poll_frame_budget_exact_empty_tail_does_not_wake() {
-    let mut harness = RxHarness::new(RX_POLL_FRAME_BUDGET);
-    for _ in 0..RX_POLL_FRAME_BUDGET {
+fn rx_poll_exact_old_budget_burst_without_tail_does_not_wake() {
+    let mut harness = RxHarness::new(PREVIOUS_RX_POLL_BUDGET);
+    for _ in 0..PREVIOUS_RX_POLL_BUDGET {
         harness.enqueue(0x01);
     }
 
-    harness.poll().expect("exact-budget RX poll");
+    harness.poll().expect("exact burst RX poll");
 
     let snapshot = harness.snapshot();
-    assert_eq!(snapshot.rx.delivered.frames, RX_POLL_FRAME_BUDGET as u64);
+    assert_eq!(snapshot.rx.delivered.frames, PREVIOUS_RX_POLL_BUDGET as u64);
     assert_eq!(snapshot.wake.wake_notifications, 0);
     let delivered_prefix = usize::from(harness.used_idx());
-    assert_eq!(delivered_prefix, RX_POLL_FRAME_BUDGET);
+    assert_eq!(delivered_prefix, PREVIOUS_RX_POLL_BUDGET);
     let batches = delivered_prefix.div_ceil(RX_IRQ_BATCH_FRAMES);
     assert_eq!(harness.sink.attempts.load(Ordering::Acquire), batches);
     assert_used_prefix(&harness, delivered_prefix);
@@ -551,57 +539,74 @@ fn rx_poll_frame_budget_exact_empty_tail_does_not_wake() {
 }
 
 #[test]
-fn rx_poll_frame_budget_at_no_guest_buffer_does_not_busy_wake() {
-    let mut harness = RxHarness::new(RX_POLL_FRAME_BUDGET - 1);
-    for _ in 0..RX_POLL_FRAME_BUDGET {
+fn rx_poll_no_guest_buffer_does_not_busy_wake_and_retries_tail() {
+    let mut harness = RxHarness::new(PREVIOUS_RX_POLL_BUDGET - 1);
+    for _ in 0..PREVIOUS_RX_POLL_BUDGET {
         harness.enqueue(0x01);
     }
 
     harness
         .poll()
-        .expect("budget lands on missing guest buffer");
+        .expect("missing guest buffer preserves backpressure");
 
     let snapshot = harness.snapshot();
     assert_eq!(
         snapshot.rx.delivered.frames,
-        (RX_POLL_FRAME_BUDGET - 1) as u64
+        (PREVIOUS_RX_POLL_BUDGET - 1) as u64
     );
     assert_eq!(snapshot.rx.no_guest_buffer.frames, 1);
     assert_eq!(snapshot.wake.wake_notifications, 0);
-    assert_eq!(usize::from(harness.used_idx()), RX_POLL_FRAME_BUDGET - 1);
+    assert_eq!(usize::from(harness.used_idx()), PREVIOUS_RX_POLL_BUDGET - 1);
     assert!(harness.endpoint.has_pending_ingress());
 
-    harness.publish_rx_buffers(RX_POLL_FRAME_BUDGET - 1, 1);
+    harness.publish_rx_buffers(PREVIOUS_RX_POLL_BUDGET - 1, 1);
     harness
         .poll()
         .expect("posted buffer drains the retained tail");
 
     let snapshot = harness.snapshot();
-    assert_eq!(snapshot.rx.delivered.frames, RX_POLL_FRAME_BUDGET as u64);
+    assert_eq!(snapshot.rx.delivered.frames, PREVIOUS_RX_POLL_BUDGET as u64);
     assert_eq!(snapshot.wake.wake_notifications, 0);
-    assert_used_prefix(&harness, RX_POLL_FRAME_BUDGET);
+    assert_used_prefix(&harness, PREVIOUS_RX_POLL_BUDGET);
     assert!(!harness.endpoint.has_pending_ingress());
 }
 
 #[test]
-fn rx_poll_frame_budget_notify_failure_preserves_completed_frames_and_backlog() {
-    let mut harness = RxHarness::new(RX_POLL_FRAME_BUDGET);
-    for _ in 0..=RX_POLL_FRAME_BUDGET {
-        harness.enqueue(0x01);
+fn rx_poll_irq_failure_with_rejected_wake_preserves_backlog() {
+    let available = RX_IRQ_BATCH_FRAMES + 1;
+    let mut harness = RxHarness::new(available);
+    for byte in 0..available as u8 {
+        harness.enqueue(byte);
     }
+    harness.sink.set_fail(true);
     harness.wake.set_fail(true);
 
-    harness
-        .poll()
-        .expect("wake failure does not invalidate completed RX work");
+    let error = harness.poll().expect_err("first batch IRQ pulse fails");
+    assert!(matches!(
+        error,
+        DeviceManagerError::InvalidState {
+            operation: "pulse virtio-net RX interrupt",
+            ..
+        }
+    ));
 
     let snapshot = harness.snapshot();
-    assert_eq!(snapshot.rx.delivered.frames, RX_POLL_FRAME_BUDGET as u64);
+    assert_eq!(snapshot.rx.delivered.frames, RX_IRQ_BATCH_FRAMES as u64);
     assert_eq!(snapshot.wake.wake_notify_ok, 0);
     assert_eq!(snapshot.wake.wake_notify_errors, 1);
-    assert_eq!(usize::from(harness.used_idx()), RX_POLL_FRAME_BUDGET);
+    assert_eq!(harness.used_idx(), RX_IRQ_BATCH_FRAMES as u16);
     assert!(harness.endpoint.has_pending_ingress());
     assert!(harness.wake.ingress_lock_free.load(Ordering::Acquire));
+
+    harness.sink.set_fail(false);
+    harness.wake.set_fail(false);
+    harness.poll().expect("remaining RX frame is retried");
+
+    let snapshot = harness.snapshot();
+    assert_eq!(snapshot.rx.delivered.frames, available as u64);
+    assert_eq!(snapshot.wake.wake_notify_errors, 1);
+    assert_used_prefix(&harness, available);
+    assert!(!harness.endpoint.has_pending_ingress());
 }
 
 #[test]
