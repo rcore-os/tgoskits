@@ -158,6 +158,12 @@ def manage():
     with s.lock("instances.lock"):
         all_live = list(instances())
         old = next((i for i in all_live if i["id"] == wid), None)
+        if (
+            old
+            and old["root"] != str(s.ROOT)
+            and a.action not in ("restart", "stop", "list")
+        ):
+            raise ValueError("工作区已移动，请使用 studio restart")
         if a.action == "list":
             result = []
             for i in all_live:
@@ -308,6 +314,12 @@ async def serve(info, fd, ready):
 
     @web.middleware
     async def guard(r, handler):
+        identity_file = s.HOME / "workspace.json"
+        if (
+            not identity_file.exists()
+            or json.loads(identity_file.read_text())["id"] != wid
+        ):
+            raise web.HTTPConflict()
         origin = r.headers.get("Origin")
         if (
             r.host != host

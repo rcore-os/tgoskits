@@ -124,7 +124,14 @@ def run(args):
     if len(inspect("qemu-x86_64")["devices"]) != 3:
         raise ValueError("缺少图形或输入设备")
     for old in RUNS.glob("*/project.json"):
-        prior = json.loads(old.read_text())["plan"]
+        archive = old.with_name("plan.json")
+        prior = (
+            json.loads(archive.read_text())
+            if archive.exists()
+            else json.loads(old.read_text()).get("plan")
+        )
+        if not prior:
+            continue
         if (
             prior["plan_id"] == plan["plan_id"]
             and prior != plan
@@ -145,6 +152,9 @@ def run(args):
         "plan_sha256": hashlib.sha256(args.plan.read_bytes()).hexdigest(),
         "dirty": bool(command("git", "status", "--porcelain")),
     }
+    (directory / "plan.json").write_text(
+        json.dumps(project.pop("plan"), ensure_ascii=False)
+    )
     request.write_text(json.dumps(project, ensure_ascii=False))
     with (directory / "build.log").open("w") as log:
         result = subprocess.run(
@@ -185,7 +195,10 @@ def report(run_id):
     if doctor()["instance"] != info["instance"]:
         raise ValueError("服务已重启，不能将旧作业关联到新实例")
     status = json.loads(job("inspect", info["job_id"]))
-    if status["project"]["run_id"] != run_id:
+    if (
+        status["project"]["run_id"] != run_id
+        or status["project"]["workspace"] != store.identity()
+    ):
         raise ValueError("作业与运行不匹配")
     if status["sequence"]:
         job("frame", info["job_id"], "--output", directory / "frame.png")

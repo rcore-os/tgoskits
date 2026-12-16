@@ -34,6 +34,7 @@ function App() {
     [filter, query] = useState("");
   useEffect(() => {
     sessionStorage.page = page;
+    if (page === 1) sessionStorage.flow = "1";
     sessionStorage.plan = plan;
     sessionStorage.selection = JSON.stringify(selected);
   }, [page, plan, selected]);
@@ -347,23 +348,27 @@ function App() {
               </div>
             </>
           )}
-          {p && (page === 1 || plan || selected.length > 0) && (
-            <div
-              className="flow"
-              style={{ display: page === 1 ? "flex" : "none" }}
-            >
-              <Suspense fallback="正在加载流程…">
-                <Flow
-                  key={p.plan_id}
-                  p={p}
-                  s={s}
-                  selected={selected}
-                  set={set}
-                  device={device}
-                />
-              </Suspense>
-            </div>
-          )}
+          {p &&
+            (page === 1 ||
+              plan ||
+              selected.length > 0 ||
+              sessionStorage.flow) && (
+              <div
+                className="flow"
+                style={{ display: page === 1 ? "flex" : "none" }}
+              >
+                <Suspense fallback="正在加载流程…">
+                  <Flow
+                    key={p.plan_id}
+                    p={p}
+                    s={s}
+                    selected={selected}
+                    set={set}
+                    device={device}
+                  />
+                </Suspense>
+              </div>
+            )}
           {page === 2 && (
             <>
               <select

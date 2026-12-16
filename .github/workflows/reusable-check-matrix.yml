@@ -231,17 +231,6 @@ jobs:
       - name: Show Rust version
         run: rustc --version
 
-      - name: Prepare local QEMU service
-        id: local_ostool
-        if: contains(matrix.command, 'qemu') || contains(matrix.command, 'test-suit')
-        run: |
-          set -euo pipefail
-          if ! ostool service run --help >/dev/null 2>&1; then
-            cargo install --locked --root "$RUNNER_TEMP/ostool" --version 0.33.0 --bin ostool ostool
-            echo "$RUNNER_TEMP/ostool/bin" >> "$GITHUB_PATH"
-          fi
-          echo "OSTOOL_SERVICE_DIR=$(mktemp -d "$RUNNER_TEMP/ostool-service.XXXXXXXX")" >> "$GITHUB_ENV"
-
       - name: Run command
         env:
           MATRIX_APK_REGION: ${{ matrix.apk_region }}
@@ -295,11 +284,6 @@ jobs:
             sed 's/^/+ /' "${command_file}"
             exit "${status}"
           fi
-
-      - name: Stop job-local QEMU service
-        if: always() && steps.local_ostool.outcome == 'success'
-        run: |
-          if test -f "$OSTOOL_SERVICE_DIR/endpoint.json"; then ostool service stop; fi
 
       - name: Measure disk after command
         if: always() && runner.environment == 'github-hosted' && matrix.group == 'Starry'

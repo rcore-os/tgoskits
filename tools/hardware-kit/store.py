@@ -108,6 +108,12 @@ def apply(db, plan, create):
     old = current(db, pid) if last else {"steps": []}
     previous = {n["id"]: n for n in old["steps"]}
     nodes = {n["id"]: n for n in plan["steps"]}
+    retired = {
+        row[0] for row in db.execute("SELECT node FROM progress WHERE plan=?", (pid,))
+    } - nodes.keys()
+    for node in nodes.values():
+        if set(node.get("replaces", [])) - retired:
+            raise ValueError("replaces 只能引用本计划已经移除的节点")
     for nid in previous.keys() - nodes.keys():
         db.execute(
             "UPDATE progress SET status='superseded' WHERE plan=? AND node=?",

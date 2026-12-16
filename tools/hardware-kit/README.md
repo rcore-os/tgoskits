@@ -2,7 +2,7 @@
 
 ## 1. 开发环境
 
-在 Linux 的 TGOSKits 根目录运行。准备项目固定工具链、x86_64 QEMU、StarryOS 的 [Qt 图形应用依赖](../../apps/starry/qt-calc/README.md) 和 Python 3.9 以上版本。交互操作需要包含 [Studio 服务](https://github.com/drivercraft/ostool/issues/228) 的 ostool CLI。先在配套 ostool 分支执行 `cargo build --locked -p ostool --bin ostool`，将其 `target/debug` 放到 PATH 最前面。
+在 Linux 的 TGOSKits 根目录运行。准备项目固定工具链、x86_64 QEMU、StarryOS 的 [Qt 图形应用依赖](../../apps/starry/qt-calc/README.md) 和 Python 3.10 以上版本。交互操作需要包含 [Studio 服务](https://github.com/drivercraft/ostool/pull/234) 的 ostool CLI。先在配套 ostool 分支执行 `cargo build --locked -p ostool --bin ostool`，将其 `target/debug` 放到 PATH 最前面。
 
 ### 1.1 检查环境与计划
 
@@ -20,11 +20,66 @@ python3 tools/hardware-kit/check.py
 
 `check.py` 校验 [计划格式](spec/plan.schema.json)、引用及依赖环。合法计划可以包含阻塞步骤。缺少型号、协议或回环夹具时保留未知。运行入口只接受明确选择的交互配置，计划文字不会拼接到命令中。
 
-## 2. 图形交互
+## 2. 工作区
 
-`cargo xtask studio` 将当前工作区登记到本机服务并打印一次性配对码。在浏览器打开 `http://127.0.0.1:7840/`，远程使用时先执行 `ssh -N -L 127.0.0.1:7840:127.0.0.1:7840 linux-dev`。请勿将配对码写入项目日志或录屏。
+每个 Linux checkout 或 worktree 运行一个独立的 Studio 进程。计划在本地 SQLite 中，浏览器仅观察并复制反馈。没有 ostool 时可以管理计划，设备页需要配套 CLI。首次使用前安装上面的 Python 依赖，使用 Node.js 22.12 以上版本构建本地前端。
 
-### 2.1 启动和接管
+### 2.1 启动与切换
+
+在仓库根目录执行以下命令。生产页面与布局 Worker 都从本机加载。终端输出中含两分钟内有效的一次性配对码，不能写入共享日志。再次启动同一工作区会复用进程并轮换未使用的配对码。
+
+```sh
+(cd tools/hardware-kit/web && npm ci && npm run build)
+cargo xtask studio
+cargo xtask studio status
+cargo xtask studio list
+```
+
+[实例管理](studio.py) 在用户目录登记工作区 ID、根路径、进程启动时间和端口。默认先尝试上次成功的端口，再从 7840 顺序绑定。显式指定的端口冲突时报错。顶部选择器打开另一实例，需要独立配对。移动目录前执行 `cargo xtask studio stop`。同一文件系统内移动保留身份，复制目录或跨文件系统迁移生成新身份，原作业关联不再生效。工作区保留在 `.tgos/studio/`，清理构建目录会丢失尚未导出的运行文件。
+
+### 2.2 SSH 转发
+
+在远端工作区执行第一条命令，在浏览器所在机器执行第二条。第二个工作区可使用 7841 和 8841。使用不同浏览器端口时要为每份工作区显式传入映射，远端无法检测本地转发是否已建立。
+
+```sh
+cargo xtask studio restart --port 7840 --browser 127.0.0.1:8840
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8840:127.0.0.1:7840 linux-dev
+```
+
+访问 `http://127.0.0.1:8840/`。工作台只监听回环地址，校验 Host 和 Origin，浏览器令牌存于当前标签页。服务按工作区 UUID 筛选作业。同一 Unix 用户下的本地程序属于可信边界。停止或重启工作台不停止设备，重新配对后可以继续观察。回退代码前先停止工作台，按需单独停止作业并导出证据。
+
+## 3. 任务编排
+
+计划由 Agent 编写，`inspect` 只提供事实。使用 [计划定义](spec/plan.schema.json) 描述目标、证据和步骤。同一上游可以连接多个下游，汇合节点在 `needs` 中列出全部前置节点。可选的 `stages` 数组包含 id 和 title，步骤用 `stage` 引用。阶段仅用于分组，执行顺序由步骤依赖决定。
+
+### 3.1 创建与推进
+
+[计划存储](store.py) 在事务中保存完整版本和事件。将样例替换为当前任务计划。改图时提交完整新文件，将 revision 加一，不能直接提交带进度字段的查询结果。移除节点后保留历史，新节点可以用 `replaces` 引用已移除的 ID。依赖或验收变化会将该节点重置为待开始。并行节点分别更新，遇到版本冲突先重新读取。
+
+```sh
+cargo xtask hardware plan create --file tools/hardware-kit/examples/qemu-input.json
+cargo xtask hardware plan list --json
+cargo xtask hardware node update --plan qemu-input --node inspect --status running --message "核对配置"
+cargo xtask hardware plan apply --file revised.json
+cargo xtask hardware node attach --plan qemu-input --node manual --run RUN_ID
+```
+
+流程图使用 React Flow 和 ELK，按 Shift 多选，点击阶段标题选中整个阶段，点击箭头折叠。选择节点后可补充要求并复制给 Agent。复制的命令通过 UUID、计划和节点 ID 查询当前状态、原版本及后继节点。在其他工作区执行时只提示路径。浏览器不会发送聊天消息，也不执行计划文本。
+
+### 3.2 交接与验证
+
+动态页显示进度变化，验收页提供 Markdown、JSON 和 ZIP。ZIP 包含历史计划、报告与已关联且仍存在的串口、截图及复测结果。导出材料可能含设备日志，分享前应检查内容。实际任务由 Agent 推进，界面状态本身不证明测试通过。
+
+```sh
+cargo xtask hardware export --format zip --output studio.zip
+(cd tools/hardware-kit && python3 -B -m unittest test_studio)
+```
+
+## 4. 图形交互
+
+启动工作台后可以在设备页查看所属作业。使用配套 ostool CLI 构建交互作业，工作区原有的 SDK 和常规板测入口保持不变。
+
+### 4.1 启动和接管
 
 使用下列命令提交一次运行。构建记录和复测输入保存在 `target/hardware/runs/RUN_ID`，其中根盘会占用数 GiB。返回的 `run_id` 关联工作区构建和报告，`job_id` 对应 ostool 的实际运行。两者都不代表验收成功。
 
@@ -36,7 +91,7 @@ cargo xtask hardware run --plan tools/hardware-kit/examples/qemu-input.json \
 
 等待串口出现 `QT_CALC_INTERACTIVE_READY` 后接管。用鼠标点击 7 和乘号，键盘输入 8 并回车，观察客户机显示的 56 和串口事件，再交还控制。刷新页面后仍可选择原作业。交互用例使用 [Qt Quick 测试程序](../../apps/starry/qt-calc/Input.qml)，原版 Qalculate 启动测试仍由 `cargo xtask starry app qemu -t qt-calc --arch x86_64` 执行。
 
-### 2.2 隔离复测与证据
+### 4.2 隔离复测与证据
 
 `replay.py` 校验保留的 ELF、根盘和启动请求摘要，在新作业中用独立磁盘重放输入。只有客体鼠标与键盘事件顺序正确、结果为 56、没有人工接管且清理成功，才生成 `replay.json`。复测通过主动取消结束保活，作业终态为 canceled。手动运行需在工作台单独停止。
 

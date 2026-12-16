@@ -42,7 +42,7 @@ export default function Device({ j }: { j: Job }) {
       try {
         token = (await (await api(path("input"), { type: "claim" })).json())
           .token;
-        if (closed) return release();
+        if (closed || !document.hasFocus()) return release();
         $("screen").focus();
         $("notice").textContent = "";
       } catch {
@@ -95,7 +95,8 @@ export default function Device({ j }: { j: Job }) {
         e.preventDefault();
         input({ type: "key", key: k, down: type === "keydown" });
       });
-    let lastMove = 0;
+    let lastMove = 0,
+      lastRead = 0;
     for (const type of ["pointermove", "pointerdown", "pointerup"] as const)
       canvas.addEventListener(type, (e) => {
         if (!token) return;
@@ -121,6 +122,7 @@ export default function Device({ j }: { j: Job }) {
           down: type === "pointerdown",
         });
       });
+    canvas.onpointercancel = release;
     canvas.oncontextmenu = (e) => e.preventDefault();
     async function refresh() {
       if (closed) return;
@@ -143,7 +145,7 @@ export default function Device({ j }: { j: Job }) {
           seq = active.sequence;
           generation = active.generation;
         }
-        if (offset !== active.job.bytes) {
+        if (offset !== active.job.bytes || Date.now() - lastRead > 30000) {
           show(
             (active.job.log_truncated ? "[日志尾部]\n" : "") +
               (await (await api(path("uart"))).text()).replace(
@@ -152,6 +154,7 @@ export default function Device({ j }: { j: Job }) {
               ),
           );
           offset = active.job.bytes;
+          lastRead = Date.now();
         }
       } catch {
         release();

@@ -125,7 +125,7 @@ export default function Flow({ p, s, selected, set, device }: Props) {
               r.children!.map((n) => [n.id, { x: n.x!, y: n.y! }]),
             ),
           );
-          if (!Object.keys(positions).length)
+          if (!Object.keys(positions).length || collapsed.length > 0)
             setTimeout(
               () => view.current?.fitView({ maxZoom: 1, padding: 0.1 }),
               100,
