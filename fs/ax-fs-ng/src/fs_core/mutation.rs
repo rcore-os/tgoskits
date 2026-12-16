@@ -352,6 +352,61 @@ mod tests {
     use crate::test_memory;
 
     #[test]
+    fn rename_keeps_the_selected_parent_when_its_name_is_reused() {
+        use core::cell::Cell;
+
+        use axfs_ng_vfs::AllowAllPolicy;
+
+        struct MoveParent<'a> {
+            fs: &'a FsContext,
+            destination: Location,
+            moved: Cell<bool>,
+        }
+
+        impl AccessPolicy for MoveParent<'_> {
+            fn check_access(&self, dir: &Location, _: NodePermission) -> VfsResult<()> {
+                if dir.ptr_eq(&self.destination) && !self.moved.replace(true) {
+                    self.fs.rename("old", "held", &AllowAllPolicy)?;
+                    self.fs.rename("replacement", "old", &AllowAllPolicy)?;
+                }
+                Ok(())
+            }
+
+            fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+                Ok(())
+            }
+
+            fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+                Ok(())
+            }
+        }
+
+        let fs = FsContext::new(test_memory::isolated_root()).unwrap();
+        let mkdir = |name: &str| {
+            fs.create_dir(
+                name,
+                NodePermission::from_bits_truncate(0o755),
+                0,
+                0,
+                &AllowAllPolicy,
+            )
+            .unwrap()
+        };
+        mkdir("old");
+        mkdir("replacement");
+        let original = mkdir("old/item");
+        let replacement = mkdir("replacement/item");
+        let policy = MoveParent {
+            fs: &fs,
+            destination: mkdir("dest"),
+            moved: Cell::new(false),
+        };
+        fs.rename("old/item", "dest/item", &policy).unwrap();
+        assert!(fs.resolve("dest/item").unwrap().ptr_eq(&original));
+        assert!(fs.resolve("old/item").unwrap().ptr_eq(&replacement));
+    }
+
+    #[test]
     fn a_concurrent_publication_does_not_turn_a_policy_error_into_a_retry() {
         use core::cell::Cell;
 
