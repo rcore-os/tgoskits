@@ -260,7 +260,13 @@ fn endpoint(value: &str) -> Result<String> {
 }
 fn options(args: &mut Vec<String>, server: &str, ty: &str) -> Result<()> {
     if !server.is_empty() {
-        args.extend(["--server".into(), endpoint(server)?]);
+        let url = endpoint(server)?;
+        // Explicit URLs must not inherit a different port from a project or user profile.
+        let port = reqwest::Url::parse(&url)?.port_or_known_default();
+        args.extend(["--server".into(), url]);
+        if let Some(port) = port {
+            args.extend(["--port".into(), port.to_string()]);
+        }
     }
     if !ty.is_empty() {
         ensure!(!ty.starts_with('-') && ty.len() < 128, "板型无效");
@@ -356,7 +362,11 @@ fn boards(server: &str) -> Result<Value> {
     if server.is_empty() {
         return ostool(&["board", "types"]);
     }
-    ostool(&["board", "types", "--server", &endpoint(server)?])
+    let mut args = vec![];
+    options(&mut args, server, "")?;
+    Ok(serde_json::from_str(&output(
+        Command::new("ostool").args(["board", "types"]).args(args),
+    )?)?)
 }
 fn register(id: &str, value: &Value) -> Result<Value> {
     let mut cmd = Command::new("ostool");
@@ -555,7 +565,7 @@ fn launch_test(ws: &Workspace, r: &Value) -> Result<Value> {
             .unwrap()
             .into(),
     ]);
-    runs::launch(ws, &args)
+    runs::launch(ws, &args, r)
 }
 pub fn request(ws: &Workspace, r: Value) -> Result<Value> {
     let get = |k: &str| r[k].as_str().unwrap_or_default();
@@ -564,7 +574,7 @@ pub fn request(ws: &Workspace, r: Value) -> Result<Value> {
     let id = get("id");
     match get("action") {
         "templates" => templates(ws, os),
-        "parse"=>Ok(json!({"data":parse(get("text"))?})),
+        "parse" => Ok(json!({"data":parse(get("text"))?})),
         "catalog" => catalog(ws, os, get("kind")),
         "test" => launch_test(ws, &r),
         "sources" => sources(ws, os),
@@ -577,15 +587,26 @@ pub fn request(ws: &Workspace, r: Value) -> Result<Value> {
             let meta = info(&folder(ws, name)?)?;
             let mut args = vec!["experiment".into(), get("action").into(), name.into()];
             if meta["kind"] == "board" && get("action") == "run" {
-                options(&mut args, get("server"), get("boardType"))?;
+                if !get("server").is_empty() {
+                    args.extend(["--server".into(), endpoint(get("server"))?]);
+                }
+                options(&mut args, "", get("boardType"))?;
             }
-            runs::launch(ws, &args)
+            runs::launch(ws, &args, &r)
         }
         "boards" => boards(get("server")),
         "local" => ostool(&["board", "local"]),
         "schema" => ostool(&["board", "schema"]),
         "register" => register(id, &r["data"]),
         "scan" => ostool(&["device", "scan"]),
+        "repeat" => {
+            let saved = runs::repeat(ws, id)?;
+            ensure!(
+                matches!(saved["action"].as_str(), Some("run" | "build" | "test")),
+                "无效记录"
+            );
+            request(ws, saved)
+        }
         "runs" => runs::list(ws),
         "log" => runs::details(ws, id, r["offset"].as_u64()),
         "cancel" => runs::cancel(ws, id),

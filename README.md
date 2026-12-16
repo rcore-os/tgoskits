@@ -13,6 +13,23 @@
 
 English | [中文](README_CN.md)
 
+## Quick start
+
+### For developers
+
+On Linux, install the pinned Rust toolchain, Node.js 22.12+ and npm. Run `cargo xtask studio` from the checkout. The first launch builds the UI. Open the printed `url` and paste the separate single-use pairing code within two minutes. Each checkout gets its own port.
+
+- **测试用例** runs existing cases. Install QEMU for the target architecture or choose a local or remote board server for a single run.
+- **实验配置** creates an independent copy of a preset. Preview edits, save and run. **运行记录** shows browser, terminal and agent logs.
+
+[Remote access, board prerequisites and CLI examples](tools/hardware-kit/README.md)
+
+### For agents
+
+Read the [repository rules](AGENTS.md) and [hardware adaptation skill](.agents/skills/hardware-adaptation/SKILL.md). Try this prompt.
+
+> $hardware-adaptation Open Studio for this checkout. For remote work, set up SSH forwarding and give me a verified browser link. Create an independent ArceOS experiment from qemu-aarch64, run it and show the logs in Studio. Keep existing test configurations intact and return the run reference.
+
 ## 1. Introduction
 
 TGOSKits is an integrated repository for operating system and virtualization development. It brings together ArceOS, StarryOS, Axvisor, shared components, platform crates, and driver infrastructure in one workspace. A unified `cargo xtask` entry point is used for build, run, debug, and test workflows, making the repository suitable for component development, cross-system integration, and system-level validation.

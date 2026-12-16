@@ -29,6 +29,7 @@ function useData(action: string, params: Data = {}, refresh = 0) {
     [error, fail] = useState("");
   const key = JSON.stringify(params);
   useEffect(() => {
+    if (!action) return;
     let off = false;
     set([]);
     fail("");
@@ -99,7 +100,7 @@ function Runs({ page, go, notify }: Props) {
         const el = ref.current,
           follow =
             !el || el.scrollTop + el.clientHeight >= el.scrollHeight - 30;
-        const more = data.offset - offset! >= 65536;
+        const more = offset !== undefined && data.offset - offset >= 65536;
         offset = data.offset;
         set((old) => ({
           ...data,
@@ -174,7 +175,11 @@ function Runs({ page, go, notify }: Props) {
                 }
               </small>
               <code>{r.args.join(" ")}</code>
-              <time>{new Date(r.started * 1000).toLocaleString()}</time>
+              <time>
+                {new Date(r.started * 1000).toLocaleString("zh-CN", {
+                  hour12: false,
+                })}
+              </time>
             </button>
           ))}
         </div>
@@ -184,6 +189,22 @@ function Runs({ page, go, notify }: Props) {
           <Line>
             <b>运行输出</b>
             <small>{log.id.slice(0, 8)}</small>
+            {log.repeatable && !log.active && (
+              <button
+                onClick={async () => {
+                  try {
+                    const r = await call("repeat", { id: log.id });
+                    sessionStorage.run = r.id;
+                    pick(r.id);
+                  } catch (e) {
+                    fail(String(e));
+                  }
+                }}
+              >
+                <Play />
+                再次运行
+              </button>
+            )}
             <button
               onClick={() =>
                 navigator.clipboard
@@ -238,10 +259,12 @@ function Connection({ on }: { on: (v: Data) => void }) {
     [ty, select] = useState("");
   const server = mode === "remote" ? url : mode;
   const [checked, check] = useState(false);
+  const queryId = useRef(0);
   useEffect(() => {
     on({ server, boardType: ty, disabled: !!mode && !checked });
   }, [mode, server, ty, checked]);
   function reset() {
+    queryId.current++;
     set([]);
     select("");
     check(false);
@@ -273,12 +296,19 @@ function Connection({ on }: { on: (v: Data) => void }) {
         <button
           disabled={!server}
           onClick={async () => {
+            const id = ++queryId.current;
             try {
               const list = await call("boards", { server });
+              if (id !== queryId.current) return;
               set(list);
-              check(true);
-              fail(list.length ? "" : "暂无可用板型");
+              check(list.some((item: Data) => item.available > 0));
+              fail(
+                list.some((item: Data) => item.available > 0)
+                  ? ""
+                  : "暂无可用板型",
+              );
             } catch (e) {
+              if (id !== queryId.current) return;
               reset();
               fail(String(e));
             }
@@ -328,12 +358,84 @@ function Form({
       }
       return result;
     }
-    return normalize(schema);
+    const out = normalize(schema);
+    const titles: Record<string, string> = {
+      id: "设备编号",
+      board_type: "板型",
+      disabled: "停用",
+      notes: "备注",
+      serial: "串口",
+      boot: "启动方式",
+      power_management: "电源管理",
+      log: "日志级别",
+      package: "构建包",
+      target: "编译目标",
+      max_cpu_num: "最大 CPU 数",
+      features: "功能",
+      args: "QEMU 参数",
+      timeout: "超时（秒）",
+      server: "板卡服务器",
+      port: "端口",
+      vm_configs: "客体配置",
+      cmdline: "内核命令行",
+      tags: "标签",
+      rustflags: "编译参数",
+      fail_regex: "失败判定",
+      success_regex: "成功判定",
+    };
+    const keys = Object.keys(out.properties || {});
+    // Prefer fields relevant to this document. Keep optional settings accessible.
+    const priority = [
+      "id",
+      "board_type",
+      "disabled",
+      "notes",
+      "serial",
+      "power_management",
+      "boot",
+      "package",
+      "target",
+      "log",
+      "max_cpu_num",
+      "server",
+      "port",
+      "timeout",
+      "cmdline",
+      "uefi",
+      "to_bin",
+      "args",
+      "vm_configs",
+    ];
+    const ordered = [
+      ...new Set([...priority, ...Object.keys(data), ...keys]),
+    ].filter((k) => keys.includes(k));
+    out.properties = Object.fromEntries(
+      ordered.map((k) => [
+        k,
+        {
+          ...out.properties[k],
+          title: titles[k] || out.properties[k].title || k,
+        },
+      ]),
+    );
+    return out;
   }, [schema]);
+  const ui = useMemo(
+    () => ({
+      type: "VerticalLayout",
+      elements: Object.entries(simple.properties).map(([k, field]) => ({
+        type: "Control",
+        scope: "#/properties/" + k,
+        label: (field as Data).title,
+      })),
+    }),
+    [simple],
+  );
   return (
     <div className="configForm">
       <JsonForms
         schema={simple}
+        uischema={ui}
         data={data}
         ajv={ajv}
         validationMode="NoValidation"
@@ -361,7 +463,7 @@ function Editor({
     [err, fail] = useState(""),
     [saveAs, rename] = useState("");
   const board = target.local;
-  const ports = useData(board ? "scan" : "list");
+  const ports = useData(board ? "scan" : "");
   useEffect(() => {
     let off = false;
     (async () => {
@@ -403,7 +505,13 @@ function Editor({
   return (
     <section>
       <Line>
-        <h2>{target.path || target.id || target.file || "登记实体板"}</h2>
+        <h2>
+          {target.path ||
+            target.id ||
+            (target.file
+              ? target.name + " / " + target.file + ".toml"
+              : "登记实体板")}
+        </h2>
         <button onClick={close}>关闭</button>
       </Line>
       <Warning text={err} />
@@ -531,8 +639,17 @@ function Tests({
   const [q, search] = useState(""),
     [arch, choose] = useState(""),
     [connection, connect] = useState<Data>({});
-  const choices = [...new Set(rows.flatMap((x) => x.archs || [x.board]))];
-  const matches = rows.filter(
+  const compatible = rows.filter(
+    (c) =>
+      !connection.boardType ||
+      c.board.toLowerCase() === connection.boardType.toLowerCase() ||
+      c.board
+        .toLowerCase()
+        .startsWith(connection.boardType.toLowerCase() + "-"),
+  );
+  const choices = [...new Set(compatible.flatMap((x) => x.archs || [x.board]))];
+  useEffect(() => choose(""), [connection.boardType]);
+  const matches = compatible.filter(
     (c) =>
       (!arch || (c.archs || [c.board]).includes(arch)) &&
       [c.name, c.group, c.board]
@@ -564,6 +681,7 @@ function Tests({
       </Line>
       <Warning text={error} />
       <section>
+        {matches.length === 0 && <small>当前目标没有匹配的用例</small>}
         {matches.map((c) => (
           <Case
             key={JSON.stringify(c) + arch}
@@ -804,11 +922,7 @@ export default function Workbench(props: Props) {
     [err, fail] = useState(""),
     [version, refresh] = useState(0),
     [busy, wait] = useState(false);
-  const { rows, error } = useData(
-    "list",
-    { version },
-    page === 5 || page === 0 ? 4000 : 0,
-  );
+  const { rows, error } = useData(page === 5 ? "list" : "", { version }, 4000);
   function done() {
     edit(undefined);
     refresh((v) => v + 1);

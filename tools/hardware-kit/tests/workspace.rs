@@ -167,3 +167,74 @@ fn moved_workspace_keeps_snapshots_copy_cannot_claim_them() {
     let error = cli(&root, &["context", &reference]).output().unwrap();
     assert!(String::from_utf8_lossy(&error.stderr).contains("工作区不匹配"));
 }
+
+#[test]
+fn experiment_clones_and_endpoint_overrides_are_per_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("tools/hardware-kit")).unwrap();
+    let base = root.join(".tgos/experiments/base");
+    fs::create_dir_all(&base).unwrap();
+    fs::write(base.join("experiment.toml"), "os='starry'\nkind='board'").unwrap();
+    fs::write(base.join("build.toml"), "log='Info'").unwrap();
+    fs::write(base.join("board.toml"), "board_type='test'").unwrap();
+    let task = root.join("task");
+    fs::write(
+        &task,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\ncat \"$6\" > selected\n",
+    )
+    .unwrap();
+    fs::set_permissions(&task, fs::Permissions::from_mode(0o700)).unwrap();
+    let execute = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tg-studio"))
+            .current_dir(root)
+            .env("TG_XTASK", &task)
+            .env_remove("TG_EXECUTION_DIR")
+            .arg("experiment")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(execute(&["clone", "base", "fork"]).status.success());
+    assert!(!execute(&["clone", "base", "fork"]).status.success());
+    fs::write(base.join("board.toml"), "board_type='changed'").unwrap();
+    for (server, expected) in [
+        (
+            Some("https://lab.example.org:9443"),
+            "--server\nhttps://lab.example.org:9443/\n--port\n9443\n",
+        ),
+        (Some("local"), "--server\nlocal://service/\n"),
+        (None, ""),
+    ] {
+        let mut args = vec!["run", "fork"];
+        if let Some(server) = server {
+            args.extend(["--server", server]);
+        }
+        let result = execute(&args);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let actual = fs::read_to_string(root.join("args")).unwrap();
+        assert_eq!(
+            actual.lines().skip(6).collect::<Vec<_>>(),
+            expected.lines().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("selected")).unwrap(),
+            "board_type='test'"
+        );
+    }
+    assert!(
+        !execute(&[
+            "run",
+            "fork",
+            "--server",
+            "https://user:password@lab.example.org"
+        ])
+        .status
+        .success()
+    );
+}

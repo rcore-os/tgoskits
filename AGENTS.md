@@ -14,6 +14,8 @@
 
 ## 2. 项目工作流
 
+涉及 Studio 启动、SSH 转发、实验配置或板测时，先读 [hardware-adaptation](.agents/skills/hardware-adaptation/SKILL.md) 的工作区与连接步骤。
+
 以下规则约束验证、持续集成、拉取请求和项目协作流程。
 
 ### 2.1 本地验证

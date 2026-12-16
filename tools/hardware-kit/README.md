@@ -1,5 +1,26 @@
 # TGOS Studio 硬件适配与复测
 
+在 Linux 运行 `cargo xtask studio`。前端产物不存在时自动执行 npm 安装和构建。修改前端源码后，在 web 目录重新执行 `npm run build`，再从根目录执行 `cargo xtask studio restart`。
+
+## 测试与独立实验
+
+**测试用例** 从 ArceOS、StarryOS、Axvisor 的测试目录发现已有 QEMU 和实体板用例，按目标选择后运行。**实验配置** 用各系统的 `config ls` 和 `config show` 展开模板。
+
+```sh
+cargo xtask experiment templates --os arceos
+cargo xtask experiment create demo --os arceos --preset qemu-aarch64
+cargo xtask experiment clone demo demo2
+cargo xtask experiment list
+cargo xtask experiment show demo
+cargo xtask experiment run demo
+```
+
+每个实验在 `.tgos/experiments/<name>/` 保存元数据、build.toml 和 qemu.toml 或 board.toml。Axvisor 客体配置复制为 guest-*.toml。源代码、镜像和工具链仍由工作区提供。编辑项目原文件会影响所有引用它的测例，先检查变更。另存的项目文件与原文件同目录，不自动改变测试引用。独立试验请在实验列表另存整个实验。
+
+本机板卡登记需要配套 ostool CLI。用 `cargo xtask experiment boards --server local` 查本机板型，远端换成完整 HTTP(S) 地址。一次运行可用 `cargo xtask experiment run NAME --server https://lab.example.org --board-type Rock-4D`，不传时沿用原有配置。临时使用 Cargo.toml 固定的 ostool Git 修订，正式版本发布后同步切回发布依赖与 CLI。
+
+Linux 下的构建、测试与运行会把命令、输出、进度和终态写入 `.tgos/runs/<id>/`，Studio 关闭期间也会记录。日志可能含本地路径和运行输出，分享前请检查敏感信息。界面只能停止由网页发起的前台命令，终端启动的命令在原终端停止。独立受管设备作业仍通过设备页控制。
+
 ## 1. 开发环境
 
 在 Linux 的 TGOSKits 根目录运行。准备项目固定工具链、x86_64 QEMU、StarryOS 的 [Qt 图形应用依赖](../../apps/starry/qt-calc/README.md)。交互操作需要包含 [Studio 服务](https://github.com/drivercraft/ostool/pull/234) 的 ostool CLI。先在配套 ostool 分支执行 `cargo build --locked -p ostool --bin ostool`，将其 `target/debug` 放到 PATH 最前面。
@@ -19,14 +40,13 @@ cargo xtask hardware plan check tools/hardware-kit/examples/qemu-input.json
 
 ## 2. 工作区
 
-每个 Linux checkout 或 worktree 运行一个独立的 Studio 进程。计划在本地 SQLite 中，浏览器仅观察并复制反馈。没有 ostool 时可以管理计划，设备页需要配套 CLI。构建 Web 版时使用 Node.js 22.12 以上版本生成前端。Rust 编译时嵌入页面和布局 Worker，运行时无需 Node.js 或 Python。未生成前端也可以使用硬件和计划命令。
+每个 Linux checkout 或 worktree 运行一个独立的 Studio 进程。计划在本地 SQLite 中，浏览器可查看进展、编辑配置和发起运行。没有 ostool 时可以管理计划，设备页需要配套 CLI。构建 Web 版时使用 Node.js 22.12 以上版本生成前端。Rust 编译时嵌入页面和布局 Worker，运行时无需 Node.js 或 Python。未生成前端也可以使用硬件和计划命令。
 
 ### 2.1 启动与切换
 
 在仓库根目录执行以下命令。生产页面与布局 Worker 都从本机加载。终端输出中含两分钟内有效的一次性配对码，不能写入共享日志。再次启动同一工作区会复用进程并轮换未使用的配对码。
 
 ```sh
-(cd tools/hardware-kit/web && npm ci && npm run build)
 cargo xtask studio
 cargo xtask studio status
 cargo xtask studio list
@@ -36,13 +56,15 @@ cargo xtask studio list
 
 ### 2.2 升级与回退
 
-`cargo xtask studio` 和 `cargo xtask hardware` 按需构建独立的 Linux 宿主工具 `tg-studio`。其余 xtask 命令直接调用 axbuild，不引入 Web 和 SQLite 依赖。使用默认构建目录时，可从各工作区根目录直接执行同一份 `target/debug/tg-studio studio` 二进制。构建和配置查询仍使用 xtask。自定义 Cargo 目标目录时以实际路径为准。
+`cargo xtask studio` 和 `cargo xtask hardware` 按需构建独立的 Linux 宿主工具 `tg-studio`。实验命令也复用该工具，其他项目命令调用 axbuild，不引入 Web 和 SQLite 依赖。使用默认构建目录时，可从各工作区根目录直接执行同一份 `target/debug/tg-studio studio` 二进制。构建和配置查询仍使用 xtask。自定义 Cargo 目标目录时以实际路径为准。
 
 升级前停止旧实例，保留 `.tgos/studio` 和 `target/hardware/runs`。工作区身份、SQLite 表、事件序号和 v2 证据包格式保持不变。重新构建前端后运行 `cargo xtask studio restart`，原有配对失效。回退时先停止实例，再切回旧版本重建页面与工具。已复制的旧命令请保留 tgos 引用，改用下文的 context 命令。
 
 [服务](src/server.rs) 通过 Axum 提供只读计划查询和 SSE 通知。存储层在一次 SQLite 写事务中提交状态及事件，导出使用同一个读快照。设备页通过[本机代理](src/device.rs)按浏览器会话单独配对，只向配套 ostool 服务转交允许的作业请求。工作区启动失败时查看 `.tgos/studio/studio.log`。
 
 ### 2.3 SSH 转发
+
+优先在浏览器所在机器运行 [studio-ssh](studio-ssh)，例如 `tools/hardware-kit/studio-ssh linux-dev /home/me/tgoskits 8840`。需要 Bash、OpenSSH、curl、python3 和已可用的登录配置。脚本会输出经过检查的链接和关闭隧道的命令。首次启动需要远端非交互式 PATH 中有 Cargo、Node.js 和 npm。已有转发可以直接复用，配对码在远端用 `cargo xtask studio` 刷新。
 
 在远端工作区执行第一条命令，在浏览器所在机器执行第二条。第二个工作区可使用 7841 和 8841。使用不同浏览器端口时要为每份工作区显式传入映射，远端无法检测本地转发是否已建立。
 

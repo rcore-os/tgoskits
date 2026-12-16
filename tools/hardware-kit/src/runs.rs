@@ -76,6 +76,7 @@ pub fn details(ws: &Workspace, id: &str, offset: Option<u64>) -> Result<Value> {
     let dir = directory(ws, id)?;
     let mut run = summary(ws, id)?;
     let (text, next) = tail(dir.join("output.log"), offset)?;
+    run["repeatable"] = json!(dir.join("request.json").is_file());
     run["log"] = json!(text);
     run["offset"] = json!(next);
     let events = tail(dir.join("events.jsonl"), None).unwrap_or_default().0;
@@ -100,7 +101,15 @@ pub fn cancel(ws: &Workspace, id: &str) -> Result<Value> {
     Ok(json!(true))
 }
 
-pub fn launch(ws: &Workspace, args: &[String]) -> Result<Value> {
+pub fn repeat(ws: &Workspace, id: &str) -> Result<Value> {
+    let run = summary(ws, id)?;
+    ensure!(
+        run["source"] == "gui" && run["active"] != true,
+        "请等待运行结束"
+    );
+    load(directory(ws, id)?.join("request.json"))
+}
+pub fn launch(ws: &Workspace, args: &[String], request: &Value) -> Result<Value> {
     let id = Uuid::new_v4().to_string();
     let mut child = xtask(ws)?
         .args(args)
@@ -115,5 +124,30 @@ pub fn launch(ws: &Workspace, args: &[String]) -> Result<Value> {
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(json!({"id":id}))
+    // Only replay typed selections. Re-check the catalog and endpoint at each launch.
+    let mut selected = json!({});
+    for key in [
+        "action",
+        "name",
+        "kind",
+        "os",
+        "case",
+        "arch",
+        "server",
+        "boardType",
+    ] {
+        if let Some(value) = request.get(key) {
+            selected[key] = value.clone();
+        }
+    }
+    for _ in 0..100 {
+        if let Ok(dir) = directory(ws, &id)
+            && dir.join("run.json").exists()
+        {
+            crate::workspace::save(dir.join("request.json"), &selected)?;
+            return Ok(json!({"id":id}));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    anyhow::bail!("未收到启动记录，请在运行记录中确认状态")
 }

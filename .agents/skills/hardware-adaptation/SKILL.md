@@ -1,9 +1,22 @@
 ---
 name: hardware-adaptation
-description: 为 tgoskits / StarryOS 识别目标硬件能力、生成适配计划，按缺口复用配置或开发驱动与平台代码，使用 xtask、ostool 和目标侧证据验证定制 OS。适用于外设接入、板级移植、首次启动、串口与 QEMU 交互验证。
+description: 为 tgoskits / StarryOS 识别目标硬件能力、生成适配计划，按缺口复用配置或开发驱动与平台代码，使用 xtask、ostool 和目标侧证据验证定制 OS。适用于外设接入、板级移植、首次启动、串口与 QEMU 交互验证、Studio 启动、SSH 转发和实验管理。
 ---
 
 # 硬件适配
+
+## 打开 Studio 与选择运行目标
+
+先确认浏览器所在机器、工作区所在机器、板卡服务器三者。用户要打开页面时，按下列位置操作。只使用已有授权的主机、账户和 SSH 密钥。
+
+1. 浏览器和仓库在同一台 Linux 机器时，在仓库根运行 `cargo xtask studio`。用 `curl --noproxy '*' -fsS "$url" >/dev/null` 检查返回的页面。已运行的实例会复用，重新执行会更新一次性配对码。
+2. 能操作浏览器所在机器且仓库在远端时，在本机根据已有 SSH 别名和远端绝对路径执行 `tools/hardware-kit/studio-ssh HOST /absolute/checkout`。先用 `ssh -G HOST` 核对身份和目标。脚本会在远端启动 Studio，绑定本机回环端口，验证网页并打印链接、关闭转发命令和配对码。保留可用的隧道。复用已有转发前核对端口、主机和工作区。端口冲突时选空闲本机端口作为第三个参数。已启动的工作区需要改变映射时先确认可以中断当前页面，再用 `cargo xtask studio restart --browser 127.0.0.1:本机端口`。禁止关闭无关进程、跳过主机密钥验证或开放公网监听。
+3. 只能操作远端时，运行 `cargo xtask studio`，用实际 SSH 别名替换输出中示例主机名，给用户一条可在浏览器所在机器执行的 `ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:浏览器端口:127.0.0.1:服务端口 HOST` 命令。没有别名就询问。明确标注链接在本机执行转发后生效，不得声称已验证用户机器。
+4. 回复中把实际返回的 URL 写成可点击的 Markdown 链接，单独交付一次性配对码或告知用户从私有终端读取。不得把码拼进 URL、提交、截图、视频或共享日志。过期时在同一工作区重新取码，无需重建隧道。
+
+现有测例用 `cargo xtask arceos test qemu --list` 等入口。新实验先在目标 OS 用 `config ls` 选模板，再用 `cargo xtask experiment create NAME --os arceos --preset qemu-aarch64`。用 `experiment show NAME` 核对内容，只编辑 `.tgos/experiments/NAME/` 的独立文件，执行 `cargo xtask experiment run NAME`。设置 `TG_RUN_SOURCE=agent`，有关联节点时设置 `TG_TASK_REF` 为节点引用。用 `.tgos/runs/<id>/run.json` 核对命令、来源、时间和退出状态，返回 `tgos://workspace/<工作区 UUID>/run/<id>`。
+
+板测按单次运行选择。先用 `cargo xtask experiment boards --server local` 或 `--server https://实际实验室地址` 查板型。把同一地址传给 `cargo xtask experiment run NAME --server 地址`，必要时加 `--board-type 板型`。直接使用各系统的 `test board` 时，本机用 `--server local://service/`。省略参数沿用项目和 ostool 配置。不要为一次运行改写全局配置。远端只查询板型和执行已获授权的测试。不要将凭据放入命令行。
 
 目标是给出一份针对指定硬件和能力的可复现交付。先读当前仓库 AGENTS.md，保留按行为命中的全部强制规则。宿主负责编辑与推理。不要凭本技能假设新命令、服务或图形支持已存在。
 
