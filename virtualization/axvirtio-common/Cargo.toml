@@ -20,6 +20,7 @@ axvm-types.workspace = true
 ax-sync = { workspace = true, features = ["sleep"] }
 log.workspace = true
 mbarrier = "0.1"
+smallvec = { version = "1", default-features = false }
 
 [dev-dependencies]
 ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }

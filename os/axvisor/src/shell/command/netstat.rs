@@ -27,6 +27,13 @@
 //!   including rings, descriptors, the VirtIO header, and payload.
 //! - `work_wake` counts calls accepted or rejected by the run work port;
 //!   `poll_runs` counts actual DMA poll callbacks executed for the port.
+//! - `timing_*` values are cumulative inclusive wall-clock nanoseconds from the
+//!   host monotonic clock. Nested stages overlap and are not exclusive CPU
+//!   time; call counts include failed stage attempts.
+//! - `switch_lock` and `ingress_alloc/copy` are guest TX switch observer
+//!   samples attributed to the source port. Undersize frames do not acquire
+//!   the registry lock, and rejected target deliveries contribute no buffer
+//!   allocation or copy.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -187,6 +194,14 @@ fn print_legend() {
          guest_copy_bytes=successful DeviceContext bytes including ring/descriptor/header+payload; \
          mmio_exit=accesses routed to this device"
     );
+    println!(
+        "virtio-net timing: cumulative inclusive wall time in ns; nested stages overlap and are \
+         not exclusive CPU time; tx_notify=TX queue-notify MMIO write through IRQ pulse; \
+         rx_poll=one poll_dma callback; switch_forward=switch_from_port; switch_lock=guest TX \
+         registry lock wait/hold; ingress_alloc/copy=source-attributed target ingress buffer \
+         allocations/copied bytes; guest_mem=attempted DeviceContext reads/writes; \
+         irq_pulse=MMIO+RX pulse attempts; work_wake=wake-target notification attempts"
+    );
 }
 
 fn print_port(snapshot: &VirtioNetPortStats, interval: Option<IntervalRates>) {
@@ -311,6 +326,48 @@ fn print_port(snapshot: &VirtioNetPortStats, interval: Option<IntervalRates>) {
         irq.rx_errors,
     );
 
+    let irq_pulse_calls = irq.mmio_requested.saturating_add(irq.rx_requested);
+    println!(
+        "  timing_paths: tx_notify={}ns/{}calls/{}avg rx_poll={}ns/{}calls/{}avg switch_forward={}ns/{}calls/{}avg",
+        mmio.tx_notify_ns,
+        mmio.tx_notify_calls,
+        average_ns(mmio.tx_notify_ns, mmio.tx_notify_calls),
+        wake.poll_ns,
+        wake.poll_runs,
+        average_ns(wake.poll_ns, wake.poll_runs),
+        tx.switch_forward_ns,
+        tx.switch_forward_calls,
+        average_ns(tx.switch_forward_ns, tx.switch_forward_calls),
+    );
+    println!(
+        "  timing_switch: lock_wait={}ns/{}samples/{}avg lock_hold={}ns/{}avg ingress_alloc={} ingress_copy={}B",
+        tx.switch_lock_wait_ns,
+        tx.switch_lock_samples,
+        average_ns(tx.switch_lock_wait_ns, tx.switch_lock_samples),
+        tx.switch_lock_hold_ns,
+        average_ns(tx.switch_lock_hold_ns, tx.switch_lock_samples),
+        tx.switch_ingress_allocations,
+        tx.switch_ingress_copied_bytes,
+    );
+    println!(
+        "  timing_guest_mem: read={}ns/{}calls/{}avg write={}ns/{}calls/{}avg",
+        copies.read_ns,
+        copies.read_calls,
+        average_ns(copies.read_ns, copies.read_calls),
+        copies.write_ns,
+        copies.write_calls,
+        average_ns(copies.write_ns, copies.write_calls),
+    );
+    println!(
+        "  timing_irq_wake: irq_pulse={}ns/{}calls/{}avg work_wake={}ns/{}calls/{}avg",
+        irq.pulse_ns,
+        irq_pulse_calls,
+        average_ns(irq.pulse_ns, irq_pulse_calls),
+        wake.work_wake_ns,
+        wake.wake_notifications,
+        average_ns(wake.work_wake_ns, wake.wake_notifications),
+    );
+
     match interval {
         Some(rates) => println!(
             "  interval: {:.3}s tx_delta={}f/{}B tx_pps={:.1} rx_delta={}f/{}B rx_pps={:.1}",
@@ -324,6 +381,10 @@ fn print_port(snapshot: &VirtioNetPortStats, interval: Option<IntervalRates>) {
         ),
         None => println!("  interval: baseline only; run netstat again for delta and pps"),
     }
+}
+
+fn average_ns(total_ns: u64, calls: u64) -> u64 {
+    if calls == 0 { 0 } else { total_ns / calls }
 }
 
 fn interval_rates(

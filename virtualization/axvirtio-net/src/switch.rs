@@ -31,6 +31,58 @@ impl SwitchPortId {
     }
 }
 
+/// Result and measured packet-buffer work of one switch-to-port delivery.
+///
+/// Ports that do not instrument their ingress path leave the accounting fields
+/// `None`. Implementations must report only work actually performed by that
+/// delivery, not estimates derived from the frame length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchDelivery {
+    /// Whether the port accepted the frame into its bounded ingress queue.
+    pub accepted: bool,
+    /// Packet-buffer allocations performed while enqueuing this frame, if
+    /// measured by the port.
+    pub packet_buffer_allocations: Option<u64>,
+    /// Frame bytes copied while enqueuing this frame, if measured by the port.
+    pub copied_bytes: Option<u64>,
+}
+
+/// Optional hook for per-source-port switch data-plane measurements.
+///
+/// The hook owns the time source: this crate adds no clock dependency and
+/// never calls [`now_ns`](Self::now_ns) unless a caller passes an observer to
+/// [`VirtualSwitch::switch_from_port_observed`].
+///
+/// All recorded values are increments attributed to the frame's source port.
+/// The `record_*` methods run only after the switch registry lock has been
+/// released. [`now_ns`](Self::now_ns) is the only hook method that may run
+/// while that lock is held, so implementations must keep it cheap,
+/// non-blocking, and free of re-entry into the switch.
+///
+/// Accounting covers the switch-to-port delivery only: switch header parsing
+/// and target-snapshot bookkeeping are not reported as packet-buffer work, and
+/// [`VirtualSwitch::switch_from_uplink`] has no source port and is not
+/// instrumented.
+pub trait SwitchObserver: Send + Sync {
+    /// Returns monotonic time in nanoseconds from one clock source.
+    fn now_ns(&self) -> u64;
+
+    /// Records time spent acquiring and holding the switch registry lock.
+    ///
+    /// `wait_ns` covers acquisition before the lock was obtained; `hold_ns`
+    /// covers the critical section through release. Backward clock steps
+    /// saturate both values to zero.
+    fn record_lock_timing(&self, source: SwitchPortId, wait_ns: u64, hold_ns: u64);
+
+    /// Records a non-zero packet-buffer allocation increment observed for one
+    /// copy of `source`'s frame.
+    fn record_packet_buffer_allocations(&self, source: SwitchPortId, allocations: u64);
+
+    /// Records a non-zero frame-copy increment observed for one copy of
+    /// `source`'s frame.
+    fn record_copied_bytes(&self, source: SwitchPortId, bytes: u64);
+}
+
 /// Capability the switch exercises on a registered port.
 ///
 /// Implemented by the concrete per-port endpoint in the hypervisor glue; tests
@@ -51,6 +103,20 @@ pub trait SwitchPort: Send + Sync {
     /// no longer active, so the caller can count the drop without aborting the
     /// rest of a broadcast fan-out (design §5.3).
     fn deliver_ingress(&self, frame: &[u8]) -> bool;
+    /// Delivers a frame while reporting actual packet-buffer work.
+    ///
+    /// The switch calls this instead of [`deliver_ingress`](Self::deliver_ingress)
+    /// only when an observer is supplied to
+    /// [`VirtualSwitch::switch_from_port_observed`]. The default preserves the
+    /// existing delivery behavior and reports no accounting, so uninstrumented
+    /// ports need no changes.
+    fn deliver_ingress_observed(&self, frame: &[u8]) -> SwitchDelivery {
+        SwitchDelivery {
+            accepted: self.deliver_ingress(frame),
+            packet_buffer_allocations: None,
+            copied_bytes: None,
+        }
+    }
     /// Schedules the consumer after a frame was accepted by its ingress queue.
     ///
     /// The switch invokes this only after releasing its registry lock. The
@@ -218,6 +284,28 @@ impl VirtualSwitch {
     /// lock). Returns whether the caller must additionally submit the frame to
     /// the host uplink (design §5.1 decision table).
     pub fn switch_from_port(&self, src_id: SwitchPortId, frame: &[u8]) -> EgressOutcome {
+        self.switch_from_port_observed(src_id, frame, None)
+    }
+
+    /// Switches a guest-transmitted frame and optionally reports per-source
+    /// lock timing and actual ingress delivery work to `observer`.
+    ///
+    /// Forwarding decisions, drops, aggregate counters and notifications are
+    /// identical to [`switch_from_port`](Self::switch_from_port). With no
+    /// observer, no clock is read and no hook is called.
+    ///
+    /// Only the registry lock used to classify this frame is measured. Frames
+    /// rejected before that lock is acquired produce no lock timing.
+    /// [`SwitchObserver::now_ns`] is read once before acquisition, once right
+    /// after acquisition while the lock is held, and once after release; all
+    /// `record_*` callbacks and observed port deliveries run after the lock is
+    /// released.
+    pub fn switch_from_port_observed(
+        &self,
+        src_id: SwitchPortId,
+        frame: &[u8],
+        observer: Option<&dyn SwitchObserver>,
+    ) -> EgressOutcome {
         let header = match ethernet_destination(frame) {
             Some(header) => header,
             None => {
@@ -227,25 +315,47 @@ impl VirtualSwitch {
         };
 
         // Snapshot the decision under the table lock; deliver outside it.
-        let decision = {
+        let lock_wait_started_ns = observer.map(|observer| observer.now_ns());
+        let (locked, lock_acquired_ns) = {
             let registry = self.registry.lock();
-            let Some(src_port) = registry.by_id.get(&src_id) else {
-                drop(registry);
-                self.stats.inc(&self.stats.inactive_generation_drop);
-                return EgressOutcome::dropped(SwitchDropReason::InactiveGeneration);
+            let lock_acquired_ns = observer.map(|observer| observer.now_ns());
+            let locked = match registry.by_id.get(&src_id) {
+                None => LockedOutcome::InactiveGeneration,
+                Some(src_port) if !src_port.is_active() => LockedOutcome::InactiveGeneration,
+                // Anti-spoof: the Ethernet source must be the MAC this port owns.
+                Some(src_port) if header.src != src_port.port.guest_mac() => {
+                    LockedOutcome::SourceMacViolation
+                }
+                Some(_) => {
+                    LockedOutcome::Forward(classify_destination(&header.dst, src_id, &registry))
+                }
             };
-            if !src_port.is_active() {
-                drop(registry);
+            (locked, lock_acquired_ns)
+        };
+        let lock_released_ns = observer.map(|observer| observer.now_ns());
+        if let (Some(observer), Some(wait_started), Some(acquired), Some(released)) = (
+            observer,
+            lock_wait_started_ns,
+            lock_acquired_ns,
+            lock_released_ns,
+        ) {
+            observer.record_lock_timing(
+                src_id,
+                acquired.saturating_sub(wait_started),
+                released.saturating_sub(acquired),
+            );
+        }
+
+        let decision = match locked {
+            LockedOutcome::Forward(decision) => decision,
+            LockedOutcome::InactiveGeneration => {
                 self.stats.inc(&self.stats.inactive_generation_drop);
                 return EgressOutcome::dropped(SwitchDropReason::InactiveGeneration);
             }
-            // Anti-spoof: the Ethernet source must be the MAC this port owns.
-            if header.src != src_port.port.guest_mac() {
-                drop(registry);
+            LockedOutcome::SourceMacViolation => {
                 self.stats.inc(&self.stats.source_mac_violation);
                 return EgressOutcome::dropped(SwitchDropReason::SourceMacViolation);
             }
-            classify_destination(&header.dst, src_id, &registry)
         };
 
         let Decision {
@@ -253,14 +363,15 @@ impl VirtualSwitch {
             uplink,
         } = decision;
         let class = header.class();
+        let observation = observer.map(|observer| (src_id, observer));
         match local_targets {
             LocalTargets::None => {}
             LocalTargets::One(target) => {
-                self.deliver_and_notify(&target, frame, class);
+                self.deliver_and_notify(&target, frame, class, observation);
             }
             LocalTargets::Many(targets) => {
                 for target in targets {
-                    self.deliver_and_notify(&target, frame, class);
+                    self.deliver_and_notify(&target, frame, class, observation);
                 }
             }
         }
@@ -316,11 +427,11 @@ impl VirtualSwitch {
         match targets {
             LocalTargets::None => {}
             LocalTargets::One(target) => {
-                self.deliver_and_notify(&target, frame, class);
+                self.deliver_and_notify(&target, frame, class, None);
             }
             LocalTargets::Many(targets) => {
                 for target in targets {
-                    self.deliver_and_notify(&target, frame, class);
+                    self.deliver_and_notify(&target, frame, class, None);
                 }
             }
         }
@@ -333,8 +444,41 @@ impl VirtualSwitch {
     /// could strand the final frame of a burst. Each accepted frame therefore
     /// keeps the existing immediate notification contract, while rejected or
     /// withdrawn targets neither wake nor block the remaining fan-out.
-    fn deliver_and_notify(&self, target: &RegisteredPort, frame: &[u8], class: DestinationClass) {
-        if !target.is_active() || !target.port.deliver_ingress(frame) {
+    fn deliver_and_notify(
+        &self,
+        target: &RegisteredPort,
+        frame: &[u8],
+        class: DestinationClass,
+        observer: Option<(SwitchPortId, &dyn SwitchObserver)>,
+    ) {
+        if !target.is_active() {
+            return;
+        }
+
+        match observer {
+            Some((source, observer)) => {
+                let delivery = target.port.deliver_ingress_observed(frame);
+                self.finish_delivery(target, class, delivery.accepted);
+                if let Some(allocations) = delivery
+                    .packet_buffer_allocations
+                    .filter(|allocations| *allocations != 0)
+                {
+                    observer.record_packet_buffer_allocations(source, allocations);
+                }
+                if let Some(bytes) = delivery.copied_bytes.filter(|bytes| *bytes != 0) {
+                    observer.record_copied_bytes(source, bytes);
+                }
+            }
+            None => {
+                let accepted = target.port.deliver_ingress(frame);
+                self.finish_delivery(target, class, accepted);
+            }
+        }
+    }
+
+    /// Applies post-delivery accounting and notification for an accepted copy.
+    fn finish_delivery(&self, target: &RegisteredPort, class: DestinationClass, accepted: bool) {
+        if !accepted {
             return;
         }
         self.stats.inc(class.counter(&self.stats));
@@ -350,6 +494,13 @@ impl VirtualSwitch {
 struct Decision {
     local_targets: LocalTargets,
     uplink: bool,
+}
+
+/// Classification result produced before the registry lock is released.
+enum LockedOutcome {
+    Forward(Decision),
+    InactiveGeneration,
+    SourceMacViolation,
 }
 
 /// Known unicast keeps its single target inline; only real fan-out allocates.
@@ -540,6 +691,8 @@ mod tests {
         delivered: Mutex<alloc::vec::Vec<alloc::vec::Vec<u8>>>,
         accept: AtomicUsize,
         notifications: AtomicUsize,
+        observed_calls: AtomicUsize,
+        observed_report: Mutex<Option<(u64, u64)>>,
         on_first_notify: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
@@ -552,6 +705,8 @@ mod tests {
                 delivered: Mutex::new(alloc::vec::Vec::new()),
                 accept: AtomicUsize::new(usize::MAX),
                 notifications: AtomicUsize::new(0),
+                observed_calls: AtomicUsize::new(0),
+                observed_report: Mutex::new(None),
                 on_first_notify: Mutex::new(None),
             })
         }
@@ -564,12 +719,20 @@ mod tests {
             self.accept.store(capacity, Ordering::Release);
         }
 
+        fn set_observed_report(&self, allocations: u64, copied_bytes: u64) {
+            *self.observed_report.lock() = Some((allocations, copied_bytes));
+        }
+
         fn delivered(&self) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
             self.delivered.lock().clone()
         }
 
         fn notifications(&self) -> usize {
             self.notifications.load(Ordering::Acquire)
+        }
+
+        fn observed_calls(&self) -> usize {
+            self.observed_calls.load(Ordering::Relaxed)
         }
 
         fn on_first_notify(&self, action: impl FnOnce() + Send + 'static) {
@@ -599,12 +762,113 @@ mod tests {
             delivered.push(frame.to_vec());
             true
         }
+        fn deliver_ingress_observed(&self, frame: &[u8]) -> SwitchDelivery {
+            self.observed_calls.fetch_add(1, Ordering::Relaxed);
+            let accepted = self.deliver_ingress(frame);
+            match *self.observed_report.lock() {
+                Some((packet_buffer_allocations, copied_bytes)) => SwitchDelivery {
+                    accepted,
+                    packet_buffer_allocations: Some(packet_buffer_allocations),
+                    copied_bytes: Some(copied_bytes),
+                },
+                None => SwitchDelivery {
+                    accepted,
+                    packet_buffer_allocations: None,
+                    copied_bytes: None,
+                },
+            }
+        }
         fn notify_ingress(&self) {
             let action = self.on_first_notify.lock().take();
             self.notifications.fetch_add(1, Ordering::Release);
             if let Some(action) = action {
                 action();
             }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Observation {
+        LockTiming {
+            source: SwitchPortId,
+            wait_ns: u64,
+            hold_ns: u64,
+        },
+        Allocations {
+            source: SwitchPortId,
+            allocations: u64,
+        },
+        CopiedBytes {
+            source: SwitchPortId,
+            bytes: u64,
+        },
+    }
+
+    struct FakeObserver {
+        switch: Arc<VirtualSwitch>,
+        timestamps: Vec<u64>,
+        next_timestamp: AtomicUsize,
+        events: Mutex<Vec<Observation>>,
+    }
+
+    impl FakeObserver {
+        fn new(switch: Arc<VirtualSwitch>, timestamps: Vec<u64>) -> Self {
+            Self {
+                switch,
+                timestamps,
+                next_timestamp: AtomicUsize::new(0),
+                events: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn assert_registry_unlocked(&self) {
+            assert!(
+                self.switch.registry.try_lock().is_some(),
+                "observer callback ran while the switch registry lock was held"
+            );
+        }
+
+        fn now_calls(&self) -> usize {
+            self.next_timestamp.load(Ordering::Relaxed)
+        }
+
+        fn take_events(&self) -> Vec<Observation> {
+            let mut events = self.events.lock();
+            core::mem::take(&mut *events)
+        }
+    }
+
+    impl SwitchObserver for FakeObserver {
+        fn now_ns(&self) -> u64 {
+            let index = self.next_timestamp.fetch_add(1, Ordering::Relaxed);
+            self.timestamps
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| *self.timestamps.last().unwrap_or(&0))
+        }
+
+        fn record_lock_timing(&self, source: SwitchPortId, wait_ns: u64, hold_ns: u64) {
+            self.assert_registry_unlocked();
+            self.events.lock().push(Observation::LockTiming {
+                source,
+                wait_ns,
+                hold_ns,
+            });
+        }
+
+        fn record_packet_buffer_allocations(&self, source: SwitchPortId, allocations: u64) {
+            self.assert_registry_unlocked();
+            self.events.lock().push(Observation::Allocations {
+                source,
+                allocations,
+            });
+        }
+
+        fn record_copied_bytes(&self, source: SwitchPortId, bytes: u64) {
+            self.assert_registry_unlocked();
+            self.events
+                .lock()
+                .push(Observation::CopiedBytes { source, bytes });
         }
     }
 
@@ -694,6 +958,156 @@ mod tests {
             BURST as u64
         );
         assert_eq!(switch.stats().broadcast_copies.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            b.observed_calls(),
+            0,
+            "the default path must not invoke observed delivery"
+        );
+    }
+
+    #[test]
+    fn observed_switch_reports_per_source_lock_timing_and_actual_delivery_work() {
+        let switch = VirtualSwitch::new();
+        let a = FakePort::new(port_id(1), MAC_A);
+        let b = FakePort::new(port_id(2), MAC_B);
+        let c = FakePort::new(port_id(3), MAC_C);
+        let _ra = switch.register_owned(a.clone()).unwrap();
+        let _rb = switch.register_owned(b.clone()).unwrap();
+        let _rc = switch.register_owned(c.clone()).unwrap();
+        b.set_observed_report(2, 42);
+        c.set_observed_report(1, 21);
+        a.set_observed_report(4, 50);
+
+        let observer = FakeObserver::new(switch.clone(), alloc::vec![100, 130, 170, 500, 520, 560]);
+
+        let outcome =
+            switch.switch_from_port_observed(port_id(1), &frame([0xff; 6], MAC_A), Some(&observer));
+        assert_eq!(outcome, EgressOutcome::Forwarded { uplink: true });
+        assert_eq!(observer.now_calls(), 3);
+        let first_events = observer.take_events();
+        assert_eq!(
+            first_events.first(),
+            Some(&Observation::LockTiming {
+                source: port_id(1),
+                wait_ns: 30,
+                hold_ns: 40,
+            })
+        );
+        assert_eq!(
+            first_events
+                .iter()
+                .filter(|event| matches!(event, Observation::LockTiming { .. }))
+                .count(),
+            1
+        );
+        assert!(first_events.contains(&Observation::Allocations {
+            source: port_id(1),
+            allocations: 2,
+        }));
+        assert!(first_events.contains(&Observation::Allocations {
+            source: port_id(1),
+            allocations: 1,
+        }));
+        assert!(first_events.contains(&Observation::CopiedBytes {
+            source: port_id(1),
+            bytes: 42,
+        }));
+        assert!(first_events.contains(&Observation::CopiedBytes {
+            source: port_id(1),
+            bytes: 21,
+        }));
+        assert_eq!(b.delivered().len(), 1);
+        assert_eq!(c.delivered().len(), 1);
+        assert_eq!(b.notifications(), 1);
+        assert_eq!(c.notifications(), 1);
+        assert!(a.delivered().is_empty());
+        assert_eq!(switch.stats().broadcast_copies.load(Ordering::Relaxed), 2);
+
+        let outcome =
+            switch.switch_from_port_observed(port_id(2), &frame(MAC_A, MAC_B), Some(&observer));
+        assert_eq!(outcome, EgressOutcome::Forwarded { uplink: false });
+        assert_eq!(observer.now_calls(), 6);
+        assert_eq!(
+            observer.take_events(),
+            alloc::vec![
+                Observation::LockTiming {
+                    source: port_id(2),
+                    wait_ns: 20,
+                    hold_ns: 40,
+                },
+                Observation::Allocations {
+                    source: port_id(2),
+                    allocations: 4,
+                },
+                Observation::CopiedBytes {
+                    source: port_id(2),
+                    bytes: 50,
+                },
+            ]
+        );
+        assert_eq!(a.delivered().len(), 1);
+        assert_eq!(a.notifications(), 1);
+        assert_eq!(a.observed_calls(), 1);
+        assert_eq!(b.observed_calls(), 1);
+        assert_eq!(c.observed_calls(), 1);
+    }
+
+    #[test]
+    fn observed_paths_preserve_drops_and_unreported_delivery_semantics() {
+        let (switch, a, b, _ra, _rb) = two_port_switch();
+        let observer = FakeObserver::new(switch.clone(), alloc::vec![100, 140, 200, 300, 330, 360]);
+
+        let outcome = switch.switch_from_port_observed(
+            port_id(1),
+            &[0u8; ETHERNET_HEADER_LEN - 1],
+            Some(&observer),
+        );
+        assert_eq!(outcome, EgressOutcome::Dropped(SwitchDropReason::Undersize));
+        assert_eq!(observer.now_calls(), 0);
+        assert!(observer.take_events().is_empty());
+        assert_eq!(switch.stats().undersize_drop.load(Ordering::Relaxed), 1);
+
+        let outcome =
+            switch.switch_from_port_observed(port_id(1), &frame(MAC_B, MAC_B), Some(&observer));
+        assert_eq!(
+            outcome,
+            EgressOutcome::Dropped(SwitchDropReason::SourceMacViolation)
+        );
+        assert_eq!(observer.now_calls(), 3);
+        assert_eq!(
+            observer.take_events(),
+            alloc::vec![Observation::LockTiming {
+                source: port_id(1),
+                wait_ns: 40,
+                hold_ns: 60,
+            }]
+        );
+        assert_eq!(
+            switch.stats().source_mac_violation.load(Ordering::Relaxed),
+            1
+        );
+        assert!(a.delivered().is_empty());
+        assert!(b.delivered().is_empty());
+        assert_eq!(a.notifications(), 0);
+        assert_eq!(b.notifications(), 0);
+
+        // B does not report buffer accounting: delivery still occurs, and the
+        // switch must not fabricate allocation or copy samples.
+        let outcome =
+            switch.switch_from_port_observed(port_id(1), &frame(MAC_B, MAC_A), Some(&observer));
+        assert_eq!(outcome, EgressOutcome::Forwarded { uplink: false });
+        assert_eq!(observer.now_calls(), 6);
+        assert_eq!(
+            observer.take_events(),
+            alloc::vec![Observation::LockTiming {
+                source: port_id(1),
+                wait_ns: 30,
+                hold_ns: 30,
+            }]
+        );
+        assert_eq!(b.delivered().len(), 1);
+        assert_eq!(b.notifications(), 1);
+        assert_eq!(b.observed_calls(), 1);
     }
 
     #[test]

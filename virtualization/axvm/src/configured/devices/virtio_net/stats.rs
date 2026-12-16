@@ -13,6 +13,14 @@
 //! already-enabled ports counting until they are recreated.
 //! Disabled ports allocate no counters and perform no counting atomics or
 //! extra registry locking on the forwarding path.
+//!
+//! Stage timings use the host monotonic clock only for ports with diagnostics
+//! enabled. They are cumulative inclusive wall-clock durations in nanoseconds:
+//! nested stages overlap, and the values are not exclusive CPU time. Guest
+//! memory timings are accumulated locally per MMIO write or DMA poll and
+//! committed once at batch end to avoid per-field atomics.
+//! Guest TX switch lock and target-ingress buffer work come from the switch
+//! observer and are only attached to ports created with diagnostics enabled.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::{
@@ -23,8 +31,10 @@ use std::{
 
 use axvirtio_net::{
     NetError,
-    switch::{EgressOutcome, SwitchDropReason, SwitchPortId},
+    switch::{EgressOutcome, SwitchDropReason, SwitchObserver, SwitchPortId},
 };
+
+use crate::host::{HostTime, default_host};
 
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 static DIAGNOSTICS_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -82,6 +92,15 @@ pub struct VirtioNetMmioStats {
     pub guest_queue_notify_rx: u64,
     /// Queue-notify writes naming the TX queue (queue index 1).
     pub guest_queue_notify_tx: u64,
+    /// Cumulative wall time spent handling TX queue-notify MMIO writes, in
+    /// nanoseconds.
+    ///
+    /// Covers TX descriptor/frame processing, scoped guest-memory accesses,
+    /// switch forwarding, and any completion IRQ pulse. This inclusive time
+    /// overlaps the nested timing stages and is not exclusive CPU time.
+    pub tx_notify_ns: u64,
+    /// Number of TX queue-notify MMIO write attempts included in `tx_notify_ns`.
+    pub tx_notify_calls: u64,
 }
 
 /// Guest-to-switch/host transmit counters.
@@ -92,6 +111,43 @@ pub struct VirtioNetTxStats {
     pub l2: VirtioNetFrameCounters,
     /// Frames the switch classified as forwarded.
     pub switch_forwarded: VirtioNetFrameCounters,
+    /// Cumulative wall time spent in `VirtualSwitch::switch_from_port` calls
+    /// for this port's transmissions, in nanoseconds.
+    ///
+    /// Includes switch classification, registry lock wait/hold, ingress
+    /// delivery (including packet-buffer allocation/copy), and target-port
+    /// wake notifications. This overlaps TX MMIO timing and is not exclusive
+    /// CPU time.
+    pub switch_forward_ns: u64,
+    /// Number of switch forwarding calls included in `switch_forward_ns`,
+    /// including all forwarded and dropped switch outcomes.
+    pub switch_forward_calls: u64,
+    /// Cumulative time spent waiting to acquire the switch registry lock while
+    /// classifying guest TX frames from this port, in nanoseconds.
+    ///
+    /// Frames rejected as undersize before lock acquisition are excluded.
+    /// Pair with `switch_lock_samples`; this is nested under
+    /// `switch_forward_ns` and is not exclusive CPU time.
+    pub switch_lock_wait_ns: u64,
+    /// Cumulative time holding the switch registry lock while classifying
+    /// guest TX frames from this port, in nanoseconds.
+    ///
+    /// Pair with `switch_lock_samples`; this is nested under
+    /// `switch_forward_ns` and is not exclusive CPU time.
+    pub switch_lock_hold_ns: u64,
+    /// Number of switch registry lock timing samples included in
+    /// `switch_lock_wait_ns` and `switch_lock_hold_ns`.
+    pub switch_lock_samples: u64,
+    /// Actual packet-buffer allocations performed by target ports while
+    /// enqueuing frames transmitted from this source port.
+    ///
+    /// A broadcast or multicast frame can contribute one allocation per
+    /// accepted local target.
+    pub switch_ingress_allocations: u64,
+    /// Actual frame bytes copied into target-port ingress buffers for frames
+    /// transmitted from this source port, summed across accepted local target
+    /// copies.
+    pub switch_ingress_copied_bytes: u64,
     /// Frames dropped by the switch as shorter than an Ethernet header.
     pub switch_drop_undersize: VirtioNetFrameCounters,
     /// Frames dropped because their source MAC did not match the owning port.
@@ -168,8 +224,22 @@ pub struct VirtioNetWakeStats {
     pub wake_notify_ok: u64,
     /// Work-port notifications rejected by the run (`DeviceWorkPort::notify`).
     pub wake_notify_errors: u64,
+    /// Cumulative wall time spent in wake-target notification attempts, in
+    /// nanoseconds.
+    ///
+    /// Includes failed notifications and is recorded on the port being woken.
+    /// This is nested under RX-poll, RX-kick, or switch-forward work and is not
+    /// exclusive CPU time. Pair with `wake_notifications` for the call count.
+    pub work_wake_ns: u64,
     /// Actual `poll_dma` callback executions for this device.
     pub poll_runs: u64,
+    /// Cumulative wall time spent executing `poll_dma` callbacks, in
+    /// nanoseconds.
+    ///
+    /// Includes ingress dequeue, guest-memory accesses, RX IRQ pulses, and any
+    /// requeue wake path. Nested stages overlap and this is not exclusive CPU
+    /// time. Pair with `poll_runs` for the call count.
+    pub poll_ns: u64,
 }
 
 /// Guest-memory bytes copied through scoped `DeviceContext` capabilities.
@@ -189,6 +259,24 @@ pub struct VirtioNetCopyStats {
     pub poll_read_bytes: u64,
     /// Guest-memory bytes written during DMA-poll callbacks.
     pub poll_write_bytes: u64,
+    /// Cumulative wall time spent attempting guest-memory reads through scoped
+    /// `DeviceContext` callbacks, in nanoseconds.
+    ///
+    /// Aggregates MMIO-write and DMA-poll callbacks, includes failed attempts,
+    /// and overlaps the enclosing TX/RX timing stage. It is not exclusive CPU
+    /// time; `*_bytes` fields still count successful bytes only.
+    pub read_ns: u64,
+    /// Number of guest-memory read attempts included in `read_ns`.
+    pub read_calls: u64,
+    /// Cumulative wall time spent attempting guest-memory writes through scoped
+    /// `DeviceContext` callbacks, in nanoseconds.
+    ///
+    /// Aggregates MMIO-write and DMA-poll callbacks, includes failed attempts,
+    /// and overlaps the enclosing TX/RX timing stage. It is not exclusive CPU
+    /// time; `*_bytes` fields still count successful bytes only.
+    pub write_ns: u64,
+    /// Number of guest-memory write attempts included in `write_ns`.
+    pub write_calls: u64,
 }
 
 /// Completion-interrupt pulse counters.
@@ -206,6 +294,14 @@ pub struct VirtioNetIrqStats {
     pub rx_pulses: u64,
     /// RX-delivery interrupt pulses that failed.
     pub rx_errors: u64,
+    /// Cumulative wall time spent in completion-interrupt pulse attempts, in
+    /// nanoseconds.
+    ///
+    /// Includes both MMIO-triggered and RX-delivery attempts, including
+    /// failures. Pair with `mmio_requested + rx_requested` for the call count.
+    /// This is nested under TX MMIO or RX poll timing and is not exclusive CPU
+    /// time.
+    pub pulse_ns: u64,
 }
 
 /// Point-in-time snapshot for one live VirtIO-net port.
@@ -291,9 +387,24 @@ pub(super) enum RxKickOutcome {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct TimingBatch {
+    pub(super) total_ns: u64,
+    pub(super) calls: u64,
+}
+
+impl TimingBatch {
+    pub(super) fn record(&mut self, elapsed_ns: u64) {
+        self.total_ns = self.total_ns.saturating_add(elapsed_ns);
+        self.calls = self.calls.saturating_add(1);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct CopiedBytes {
     pub(super) read: u64,
     pub(super) write: u64,
+    pub(super) read_time: TimingBatch,
+    pub(super) write_time: TimingBatch,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -313,8 +424,14 @@ struct PortMeters {
     mmio_write_errors: AtomicU64,
     guest_queue_notify_rx: AtomicU64,
     guest_queue_notify_tx: AtomicU64,
+    tx_mmio_notify: TimingAtomics,
 
     tx_switch_forwarded: FrameAtomics,
+    switch_forward: TimingAtomics,
+    switch_lock_wait: TimingAtomics,
+    switch_lock_hold_ns: AtomicU64,
+    switch_ingress_allocations: AtomicU64,
+    switch_ingress_copied_bytes: AtomicU64,
     tx_switch_drop_undersize: FrameAtomics,
     tx_switch_drop_source_mac: FrameAtomics,
     tx_switch_drop_inactive: FrameAtomics,
@@ -343,17 +460,82 @@ struct PortMeters {
     rx_kick_idle: AtomicU64,
     wake_notify_ok: AtomicU64,
     wake_notify_errors: AtomicU64,
+    work_wake_ns: AtomicU64,
     poll_runs: AtomicU64,
+    rx_poll_ns: AtomicU64,
 
     mmio_copy_read_bytes: AtomicU64,
     mmio_copy_write_bytes: AtomicU64,
     poll_copy_read_bytes: AtomicU64,
     poll_copy_write_bytes: AtomicU64,
+    guest_mem_read: TimingAtomics,
+    guest_mem_write: TimingAtomics,
 
     mmio_irq_pulses: AtomicU64,
     mmio_irq_errors: AtomicU64,
     rx_irq_pulses: AtomicU64,
     rx_irq_errors: AtomicU64,
+    irq_pulse_ns: AtomicU64,
+}
+
+#[derive(Default)]
+struct TimingAtomics {
+    total_ns: AtomicU64,
+    calls: AtomicU64,
+}
+
+impl TimingAtomics {
+    fn add_batch(&self, elapsed_ns: u64, calls: u64) {
+        if calls == 0 {
+            return;
+        }
+        add_value(&self.total_ns, elapsed_ns);
+        add_value(&self.calls, calls);
+    }
+
+    fn snapshot(&self) -> TimingBatch {
+        TimingBatch {
+            total_ns: load(&self.total_ns),
+            calls: load(&self.calls),
+        }
+    }
+}
+
+pub(super) struct StageTimer<'a> {
+    target: StageTarget<'a>,
+    started_ns: u64,
+}
+
+#[derive(Clone, Copy)]
+enum StageTarget<'a> {
+    WithCalls(&'a TimingAtomics),
+    DurationOnly(&'a AtomicU64),
+}
+
+impl<'a> StageTimer<'a> {
+    fn with_calls(counter: &'a TimingAtomics) -> Self {
+        Self {
+            target: StageTarget::WithCalls(counter),
+            started_ns: monotonic_now_ns(),
+        }
+    }
+
+    fn duration_only(counter: &'a AtomicU64) -> Self {
+        Self {
+            target: StageTarget::DurationOnly(counter),
+            started_ns: monotonic_now_ns(),
+        }
+    }
+}
+
+impl Drop for StageTimer<'_> {
+    fn drop(&mut self) {
+        let elapsed_ns = monotonic_now_ns().saturating_sub(self.started_ns);
+        match self.target {
+            StageTarget::WithCalls(counter) => counter.add_batch(elapsed_ns, 1),
+            StageTarget::DurationOnly(counter) => add_value(counter, elapsed_ns),
+        }
+    }
 }
 
 pub(super) struct PortCounters {
@@ -402,6 +584,14 @@ impl PortCounters {
             QueueNotifyKind::Rx => increment(&self.meters.guest_queue_notify_rx),
             QueueNotifyKind::Tx => increment(&self.meters.guest_queue_notify_tx),
         }
+    }
+
+    pub(super) fn time_tx_mmio_notify(&self) -> StageTimer<'_> {
+        StageTimer::with_calls(&self.meters.tx_mmio_notify)
+    }
+
+    pub(super) fn time_switch_forward(&self) -> StageTimer<'_> {
+        StageTimer::with_calls(&self.meters.switch_forward)
     }
 
     pub(super) fn record_tx_switch_outcome(&self, outcome: EgressOutcome, frame_len: usize) {
@@ -483,18 +673,37 @@ impl PortCounters {
         increment(&self.meters.wake_notify_errors);
     }
 
+    pub(super) fn time_work_wake(&self) -> StageTimer<'_> {
+        StageTimer::duration_only(&self.meters.work_wake_ns)
+    }
+
     pub(super) fn record_poll_run(&self) {
         increment(&self.meters.poll_runs);
+    }
+
+    pub(super) fn time_rx_poll(&self) -> StageTimer<'_> {
+        StageTimer::duration_only(&self.meters.rx_poll_ns)
     }
 
     pub(super) fn record_mmio_copies(&self, bytes: CopiedBytes) {
         add_bytes(&self.meters.mmio_copy_read_bytes, bytes.read);
         add_bytes(&self.meters.mmio_copy_write_bytes, bytes.write);
+        self.record_memory_time(bytes);
     }
 
     pub(super) fn record_poll_copies(&self, bytes: CopiedBytes) {
         add_bytes(&self.meters.poll_copy_read_bytes, bytes.read);
         add_bytes(&self.meters.poll_copy_write_bytes, bytes.write);
+        self.record_memory_time(bytes);
+    }
+
+    fn record_memory_time(&self, copied: CopiedBytes) {
+        self.meters
+            .guest_mem_read
+            .add_batch(copied.read_time.total_ns, copied.read_time.calls);
+        self.meters
+            .guest_mem_write
+            .add_batch(copied.write_time.total_ns, copied.write_time.calls);
     }
 
     pub(super) fn record_mmio_irq_pulse(&self) {
@@ -513,7 +722,16 @@ impl PortCounters {
         increment(&self.meters.rx_irq_errors);
     }
 
+    pub(super) fn time_irq_pulse(&self) -> StageTimer<'_> {
+        StageTimer::duration_only(&self.meters.irq_pulse_ns)
+    }
+
     pub(super) fn snapshot(&self) -> VirtioNetPortStats {
+        let tx_notify = self.meters.tx_mmio_notify.snapshot();
+        let switch_forward = self.meters.switch_forward.snapshot();
+        let switch_lock_wait = self.meters.switch_lock_wait.snapshot();
+        let guest_read = self.meters.guest_mem_read.snapshot();
+        let guest_write = self.meters.guest_mem_write.snapshot();
         let tx_switch_forwarded = self.meters.tx_switch_forwarded.snapshot();
         let tx_switch_drop_undersize = self.meters.tx_switch_drop_undersize.snapshot();
         let tx_switch_drop_source_mac = self.meters.tx_switch_drop_source_mac.snapshot();
@@ -567,10 +785,19 @@ impl PortCounters {
                 write_errors: load(&self.meters.mmio_write_errors),
                 guest_queue_notify_rx: load(&self.meters.guest_queue_notify_rx),
                 guest_queue_notify_tx: load(&self.meters.guest_queue_notify_tx),
+                tx_notify_ns: tx_notify.total_ns,
+                tx_notify_calls: tx_notify.calls,
             },
             tx: VirtioNetTxStats {
                 l2: tx_l2,
                 switch_forwarded: tx_switch_forwarded,
+                switch_forward_ns: switch_forward.total_ns,
+                switch_forward_calls: switch_forward.calls,
+                switch_lock_wait_ns: switch_lock_wait.total_ns,
+                switch_lock_hold_ns: load(&self.meters.switch_lock_hold_ns),
+                switch_lock_samples: switch_lock_wait.calls,
+                switch_ingress_allocations: load(&self.meters.switch_ingress_allocations),
+                switch_ingress_copied_bytes: load(&self.meters.switch_ingress_copied_bytes),
                 switch_drop_undersize: tx_switch_drop_undersize,
                 switch_drop_source_mac: tx_switch_drop_source_mac,
                 switch_drop_inactive: tx_switch_drop_inactive,
@@ -604,13 +831,19 @@ impl PortCounters {
                 wake_notifications,
                 wake_notify_ok,
                 wake_notify_errors,
+                work_wake_ns: load(&self.meters.work_wake_ns),
                 poll_runs: load(&self.meters.poll_runs),
+                poll_ns: load(&self.meters.rx_poll_ns),
             },
             copies: VirtioNetCopyStats {
                 mmio_read_bytes: load(&self.meters.mmio_copy_read_bytes),
                 mmio_write_bytes: load(&self.meters.mmio_copy_write_bytes),
                 poll_read_bytes: load(&self.meters.poll_copy_read_bytes),
                 poll_write_bytes: load(&self.meters.poll_copy_write_bytes),
+                read_ns: guest_read.total_ns,
+                read_calls: guest_read.calls,
+                write_ns: guest_write.total_ns,
+                write_calls: guest_write.calls,
             },
             irq: VirtioNetIrqStats {
                 mmio_requested: mmio_pulses.saturating_add(mmio_errors),
@@ -619,8 +852,28 @@ impl PortCounters {
                 rx_requested: rx_pulses.saturating_add(rx_errors),
                 rx_pulses,
                 rx_errors,
+                pulse_ns: load(&self.meters.irq_pulse_ns),
             },
         }
+    }
+}
+
+impl SwitchObserver for PortCounters {
+    fn now_ns(&self) -> u64 {
+        monotonic_now_ns()
+    }
+
+    fn record_lock_timing(&self, _source: SwitchPortId, wait_ns: u64, hold_ns: u64) {
+        self.meters.switch_lock_wait.add_batch(wait_ns, 1);
+        add_value(&self.meters.switch_lock_hold_ns, hold_ns);
+    }
+
+    fn record_packet_buffer_allocations(&self, _source: SwitchPortId, allocations: u64) {
+        add_value(&self.meters.switch_ingress_allocations, allocations);
+    }
+
+    fn record_copied_bytes(&self, _source: SwitchPortId, bytes: u64) {
+        add_value(&self.meters.switch_ingress_copied_bytes, bytes);
     }
 }
 
@@ -678,14 +931,25 @@ fn increment(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
-fn add_bytes(counter: &AtomicU64, bytes: u64) {
-    if bytes != 0 {
-        counter.fetch_add(bytes, Ordering::Relaxed);
+fn add_value(counter: &AtomicU64, value: u64) {
+    if value != 0 {
+        counter.fetch_add(value, Ordering::Relaxed);
     }
+}
+
+fn add_bytes(counter: &AtomicU64, bytes: u64) {
+    add_value(counter, bytes);
 }
 
 fn load(counter: &AtomicU64) -> u64 {
     counter.load(Ordering::Relaxed)
+}
+
+pub(super) fn monotonic_now_ns() -> u64 {
+    default_host()
+        .monotonic_time()
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 #[cfg(test)]
@@ -732,5 +996,66 @@ mod tests {
             "dropping a device must remove its live diagnostic entry"
         );
         assert!(stats_for_mac(mac).is_none());
+    }
+
+    #[test]
+    fn stage_timings_accumulate_batches_into_snapshot() {
+        let mac = unique_test_mac();
+        let source = SwitchPortId::new(9, 0, 0);
+        let counters = PortCounters::allocate(None, source, 3, mac);
+        let mut copied = CopiedBytes {
+            read: 10,
+            write: 20,
+            read_time: TimingBatch {
+                total_ns: 40,
+                calls: 2,
+            },
+            write_time: TimingBatch {
+                total_ns: 30,
+                calls: 1,
+            },
+        };
+        counters.record_mmio_copies(copied);
+
+        copied.read = 5;
+        copied.write = 0;
+        copied.read_time = TimingBatch {
+            total_ns: 10,
+            calls: 1,
+        };
+        copied.write_time = TimingBatch {
+            total_ns: 0,
+            calls: 2,
+        };
+        counters.record_poll_copies(copied);
+
+        counters.meters.tx_mmio_notify.add_batch(100, 1);
+        counters.meters.tx_mmio_notify.add_batch(50, 2);
+        add_value(&counters.meters.rx_poll_ns, 80);
+        counters.meters.switch_forward.add_batch(25, 1);
+        add_value(&counters.meters.work_wake_ns, 9);
+        add_value(&counters.meters.irq_pulse_ns, 7);
+        counters.record_lock_timing(source, 11, 17);
+        counters.record_lock_timing(source, 0, 0);
+        counters.record_packet_buffer_allocations(source, 2);
+        counters.record_copied_bytes(source, 128);
+
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.mmio.tx_notify_ns, 150);
+        assert_eq!(snapshot.mmio.tx_notify_calls, 3);
+        assert_eq!(snapshot.wake.poll_ns, 80);
+        assert_eq!(snapshot.tx.switch_forward_ns, 25);
+        assert_eq!(snapshot.tx.switch_forward_calls, 1);
+        assert_eq!(snapshot.tx.switch_lock_wait_ns, 11);
+        assert_eq!(snapshot.tx.switch_lock_hold_ns, 17);
+        assert_eq!(snapshot.tx.switch_lock_samples, 2);
+        assert_eq!(snapshot.tx.switch_ingress_allocations, 2);
+        assert_eq!(snapshot.tx.switch_ingress_copied_bytes, 128);
+        assert_eq!(snapshot.copies.read_ns, 50);
+        assert_eq!(snapshot.copies.read_calls, 3);
+        assert_eq!(snapshot.copies.write_ns, 30);
+        assert_eq!(snapshot.copies.write_calls, 3);
+        assert_eq!(snapshot.wake.work_wake_ns, 9);
+        assert_eq!(snapshot.irq.pulse_ns, 7);
     }
 }
