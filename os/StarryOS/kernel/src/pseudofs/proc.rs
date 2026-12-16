@@ -2244,6 +2244,8 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
                 "domainname",
                 uts_name_proc_file(&fs, UtsNameField::Domainname),
             );
+            kernel.add("overflowuid", unsupported_limit_sysctl_file(&fs, "65534\n"));
+            kernel.add("overflowgid", unsupported_limit_sysctl_file(&fs, "65534\n"));
             kernel.add("random", {
                 let mut random = DirSchema::new();
                 if let Some(boot_id) = boot_id_proc_file(fs.clone()) {

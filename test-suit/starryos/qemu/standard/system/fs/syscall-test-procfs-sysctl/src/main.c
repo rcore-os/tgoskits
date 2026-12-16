@@ -68,6 +68,8 @@ int main(void)
               "/proc/cmdline newline-terminated");
     }
 
+    check_uint_file("/proc/sys/kernel/overflowuid", 1);
+    check_uint_file("/proc/sys/kernel/overflowgid", 1);
     check_uint_file("/proc/sys/vm/overcommit_memory", 0);
     check_uint_file("/proc/sys/vm/max_map_count", 1);
     check_uint_file("/proc/sys/fs/file-max", 1);
