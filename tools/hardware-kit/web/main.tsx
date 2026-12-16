@@ -9,10 +9,14 @@ import {
   GitBranch,
   Layers3,
   ArrowUpRight,
+  CircleAlert,
+  LoaderCircle,
+  CircleCheck,
   ChevronRight,
 } from "lucide-react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { api, status, download, type State, type Job } from "./model";
+import { Reports } from "./Evidence";
+import { api, status, type State, type Job } from "./model";
 import Device from "./Device";
 import "./style.css";
 const Flow = lazy(() => import("./Flow"));
@@ -25,16 +29,22 @@ function App() {
     [jobs, setJobs] = useState<Job[]>([]),
     [online, connect] = useState(false),
     [sync, signal] = useState(false);
-  const [page, go] = useState(Number(sessionStorage.page) || 0),
+  const [hasFlow, keepFlow] = useState(false);
+  const [page, changePage] = useState(Number(sessionStorage.page) || 0),
     [plan, pick] = useState(sessionStorage.plan || ""),
     [selected, set] = useState<string[]>(
       JSON.parse(sessionStorage.selection || "[]"),
     ),
     [job, target] = useState(""),
     [filter, query] = useState("");
+  function go(i: number) {
+    changePage(i);
+
+    document.querySelector("article")?.scrollTo(0, 0);
+  }
   useEffect(() => {
     sessionStorage.page = page;
-    if (page === 1) sessionStorage.flow = "1";
+    if (page === 1) keepFlow(true);
     sessionStorage.plan = plan;
     sessionStorage.selection = JSON.stringify(selected);
   }, [page, plan, selected]);
@@ -54,7 +64,20 @@ function App() {
             await api("events", undefined, ctl.signal)
           ).body!.getReader();
           while (!(await reader.read()).done) {
-            load(await (await api("state", undefined, ctl.signal)).json());
+            const next: State = await (
+              await api("state", undefined, ctl.signal)
+            ).json();
+            if (
+              sessionStorage.workspace &&
+              sessionStorage.workspace !== next.workspace
+            ) {
+              set([]);
+              pick("");
+              target("");
+              changePage(0);
+            }
+            sessionStorage.workspace = next.workspace;
+            load(next);
             signal(true);
           }
         } catch {
@@ -159,6 +182,12 @@ function App() {
         .includes(filter)
     );
   });
+  const focus = all.filter((n) =>
+    ["failed", "waiting", "blocked", "verifying", "running"].includes(n.status),
+  );
+  const attention = focus.filter(
+    (n) => !["running", "verifying"].includes(n.status),
+  );
   const feed = (
     <div className="feed">
       {events.slice(0, page === 0 ? 6 : undefined).map((e) => (
@@ -173,7 +202,11 @@ function App() {
             )
           }
         >
-          <time>{new Date(e.ts * 1000).toLocaleString("zh-CN")}</time>
+          <time title={new Date(e.ts * 1000).toLocaleString("zh-CN")}>
+            {new Date(e.ts * 1000).toLocaleTimeString("zh-CN", {
+              hour12: false,
+            })}
+          </time>
           <label className={e.kind}>{status[e.kind]}</label>
           <div>
             <b>
@@ -243,7 +276,11 @@ function App() {
           <div className="row mb-4">
             <h1>{pages[page]}</h1>
             {page === 1 && p && (
-              <select value={p.plan_id} onChange={(e) => open(e.target.value)}>
+              <select
+                aria-label="适配计划"
+                value={p.plan_id}
+                onChange={(e) => open(e.target.value)}
+              >
                 {s.plans.map((t) => (
                   <option key={t.plan_id} value={t.plan_id}>
                     {t.plan_id} · v{t.revision}
@@ -253,68 +290,97 @@ function App() {
             )}
           </div>
           {!p && page !== 2 && (
-            <section>
-              <h3>等待 Agent 创建首个适配计划</h3>
-              <p>告诉 Agent 目标、设备和验收条件，再通过以下命令登记计划。</p>
-              <code>cargo xtask hardware plan create --file plan.json</code>
+            <section className="empty">
+              <Workflow />
+              <h3>尚无适配计划</h3>
+              <button
+                className="primary"
+                onClick={() =>
+                  navigator.clipboard
+                    .writeText(
+                      "$hardware-adaptation 请根据当前工作区和我的适配目标，创建计划并持续更新节点进展。",
+                    )
+                    .then(() => error("已复制"))
+                    .catch(() =>
+                      error("请在 Codex 中输入 $hardware-adaptation"),
+                    )
+                }
+              >
+                复制给 Agent
+              </button>
+              <output>{err}</output>
             </section>
           )}
           {page === 0 && p && (
             <>
-              <div className="metrics">
-                {[
-                  ["适配计划", s.plans.length],
-                  [
-                    "已完成",
-                    all.filter((n) => n.status === "completed").length +
-                      " / " +
-                      all.length,
-                  ],
-                  [
-                    "正在执行",
-                    all.filter((n) =>
-                      ["running", "verifying"].includes(n.status),
-                    ).length,
-                  ],
-                  [
-                    "需要关注",
-                    all.filter((n) =>
-                      ["blocked", "failed", "waiting"].includes(n.status),
-                    ).length,
-                  ],
-                ].map(([name, value]) => (
-                  <section key={name}>
-                    <small>{name}</small>
-                    <h2>{value}</h2>
-                  </section>
-                ))}
+              <div className="summary">
+                <span>
+                  <Workflow />
+                  计划 <b>{s.plans.length}</b>
+                </span>
+                <span>
+                  <CircleCheck />
+                  已完成{" "}
+                  <b>
+                    {all.filter((n) => n.status === "completed").length} /{" "}
+                    {all.length}
+                  </b>
+                </span>
+                <span className="running">
+                  <LoaderCircle />
+                  执行中 <b>{focus.length - attention.length}</b>
+                </span>
+                <span className="waiting">
+                  <CircleAlert />
+                  需关注 <b>{attention.length}</b>
+                </span>
               </div>
               <div className="columns">
                 <div>
+                  {attention.length > 0 && (
+                    <section className="attention">
+                      {attention.map((n) => (
+                        <button
+                          className="task"
+                          key={n.plan + n.id}
+                          onClick={() => open(n.plan, n.id)}
+                        >
+                          <label className={n.status}>{status[n.status]}</label>
+                          <div>
+                            <b>{n.title}</b>
+                            <p>{n.message}</p>
+                          </div>
+                          <ChevronRight />
+                        </button>
+                      ))}
+                    </section>
+                  )}
                   <h3>适配计划</h3>
                   {s.plans.map((t) => (
                     <section className="plan" key={t.plan_id}>
                       <button
-                        className="row w-full"
+                        className="planhead"
                         onClick={() => open(t.plan_id)}
                       >
-                        <Workflow />
-                        {t.plan_id}
-                        <small>v{t.revision}</small>
-                        <ArrowUpRight className="ml-auto" />
+                        <div>
+                          <small>
+                            {t.plan_id} · v{t.revision}
+                          </small>
+                          <h3>{t.goal}</h3>
+                        </div>
+                        <ArrowUpRight />
                       </button>
-                      <p>{t.goal}</p>
+                      <div className="row">
+                        <small>{t.target.identity}</small>
+                      </div>
                       <div className="bars">
                         {t.steps.map((n) => (
                           <i key={n.id} className={n.status} title={n.title} />
                         ))}
                       </div>
                       {t.steps
-                        .filter(
-                          (n) =>
-                            !["completed", "pending", "skipped"].includes(
-                              n.status,
-                            ),
+                        .filter((n) =>
+                          ["running", "verifying"].includes(n.status),
                         )
                         .map((n) => (
                           <button
@@ -325,18 +391,30 @@ function App() {
                             <label className={n.status}>
                               {status[n.status]}
                             </label>
-                            {n.title}
-                            <ChevronRight className="ml-auto" />
+                            <div>
+                              <b>{n.title}</b>
+                              <p>{n.message}</p>
+                            </div>
+                            <ChevronRight />
                           </button>
                         ))}
+                      <button className="link" onClick={() => open(t.plan_id)}>
+                        <Workflow />
+                        查看流程
+                        <span>
+                          {
+                            t.steps.filter((n) => n.status === "completed")
+                              .length
+                          }{" "}
+                          / {t.steps.length}
+                        </span>
+                      </button>
                     </section>
                   ))}
-                  <h3>调试目标</h3>
-                  {s.plans.map((t) => (
-                    <p key={t.plan_id}>{t.target.identity}</p>
-                  ))}
+                  {jobs.length > 0 && <h3>设备作业</h3>}
                   {jobs.map((j) => (
                     <button key={j.job.id} onClick={() => device(j.job.id)}>
+                      <Monitor />
                       QEMU · {j.job.id.slice(0, 8)} · {j.job.phase}
                     </button>
                   ))}
@@ -348,55 +426,64 @@ function App() {
               </div>
             </>
           )}
-          {p &&
-            (page === 1 ||
-              plan ||
-              selected.length > 0 ||
-              sessionStorage.flow) && (
-              <div
-                className="flow"
-                style={{ display: page === 1 ? "flex" : "none" }}
-              >
-                <Suspense fallback="正在加载流程…">
-                  <Flow
-                    key={p.plan_id}
-                    p={p}
-                    s={s}
-                    selected={selected}
-                    set={set}
-                    device={device}
-                  />
-                </Suspense>
-              </div>
-            )}
+          {p && (page === 1 || hasFlow) && (
+            <div
+              className="flow"
+              style={{ display: page === 1 ? "flex" : "none" }}
+            >
+              <Suspense fallback="正在加载流程…">
+                <Flow
+                  key={p.plan_id}
+                  p={p}
+                  s={s}
+                  selected={selected}
+                  set={set}
+                  device={device}
+                />
+              </Suspense>
+            </div>
+          )}
           {page === 2 && (
             <>
-              <select
-                aria-label="作业"
-                value={active?.job.id || ""}
-                onChange={(e) => target(e.target.value)}
-              >
-                {!active && <option value="">选择作业</option>}
-                {jobs.map((j) => (
-                  <option key={j.job.id} value={j.job.id}>
-                    QEMU · {j.job.id.slice(0, 8)} · {j.job.phase}
-                  </option>
-                ))}
-              </select>
-              {s.links
-                .filter((l) => l.job === active?.job.id)
-                .map((l) => (
-                  <button
-                    key={l.node + l.plan}
-                    onClick={() => open(l.plan, l.node)}
+              <div className="row jobbar">
+                {jobs.length > 0 && (
+                  <select
+                    aria-label="作业"
+                    value={active?.job.id || ""}
+                    onChange={(e) => target(e.target.value)}
                   >
-                    {l.plan} / {l.node}
-                  </button>
-                ))}
+                    {!active && <option value="">选择作业</option>}
+                    {jobs.map((j) => (
+                      <option key={j.job.id} value={j.job.id}>
+                        QEMU · {j.job.id.slice(0, 8)} · {j.job.phase}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {s.links
+                  .filter((l) => l.job === active?.job.id)
+                  .map((l) => (
+                    <button
+                      key={l.node + l.plan}
+                      onClick={() => open(l.plan, l.node)}
+                    >
+                      {l.plan} / {l.node}
+                    </button>
+                  ))}
+              </div>
               {online && active ? (
                 <Device key={active.job.id} j={active} />
               ) : (
-                <p>{online ? "当前没有可用作业" : "设备服务未连接"}</p>
+                <section className="empty">
+                  <Monitor />
+                  <h3>{online ? "当前没有可用作业" : "设备服务未连接"}</h3>
+                  {p && (
+                    <button onClick={() => go(4)}>
+                      查看验收报告
+                      <ChevronRight />
+                    </button>
+                  )}
+                </section>
               )}
             </>
           )}
@@ -410,46 +497,7 @@ function App() {
               {feed}
             </>
           )}
-          {page === 4 && (
-            <>
-              <div className="row">
-                {["md", "json", "zip"].map((fmt) => (
-                  <button
-                    key={fmt}
-                    onClick={async () =>
-                      download(
-                        "studio." + fmt,
-                        await (await api("export/" + fmt)).blob(),
-                      )
-                    }
-                  >
-                    导出 {fmt.toUpperCase()}
-                  </button>
-                ))}
-              </div>
-              <p>
-                状态由 Agent 更新。关联运行仅提供核查依据，验收以实际证据为准。
-              </p>
-              {all.map((n) => (
-                <section key={n.plan + n.id}>
-                  <small>{n.plan}</small>
-                  <button onClick={() => open(n.plan, n.id)}>
-                    <label className={n.status}>{status[n.status]}</label>
-                    {n.title}
-                  </button>
-                  <p>验收 · {n.acceptance}</p>
-                  <p>进展 · {n.message || "未记录"}</p>
-                  {s.links
-                    .filter((l) => l.node === n.id && l.plan === n.plan)
-                    .map((l) => (
-                      <button key={l.run} onClick={() => device(l.job)}>
-                        运行 · {l.run}
-                      </button>
-                    ))}
-                </section>
-              ))}
-            </>
-          )}
+          {page === 4 && p && <Reports s={s} open={open} device={device} />}
         </article>
       </main>
     </div>

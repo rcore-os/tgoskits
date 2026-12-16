@@ -171,7 +171,7 @@ export default function Device({ j }: { j: Job }) {
     };
   }, [j.job.id]);
   return (
-    <div ref={ref}>
+    <div ref={ref} className="console">
       <div className="row">
         <span id="mode" />
         <button

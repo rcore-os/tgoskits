@@ -2,6 +2,7 @@
 
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -38,16 +39,15 @@ def write(path, data):
 
 
 @contextlib.contextmanager
-def lock(name):
-    REG.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (REG / name).open("a") as file:
+def lock(path):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.open("a") as file:
         fcntl.flock(file, fcntl.LOCK_EX)
         yield
 
 
 def identity():
-    with lock("identity.lock"):
-        HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lock(HOME / "identity.lock"):
         file = HOME / "workspace.json"
         info = json.loads(file.read_text()) if file.exists() else {}
         stat = HOME.stat()
@@ -55,9 +55,6 @@ def identity():
         if info.get("key") != key:
             info = {"id": str(uuid.uuid4()), "key": key}
             write(file, info)
-        path = REG / (info["id"] + ".path")
-        if not path.exists() or path.read_text() != str(ROOT):
-            path.write_text(str(ROOT))
         return info["id"]
 
 
@@ -70,6 +67,10 @@ def database(change=False):
         CREATE TABLE IF NOT EXISTS plans(id TEXT, rev INTEGER, body TEXT, PRIMARY KEY(id,rev));
         CREATE TABLE IF NOT EXISTS progress(plan TEXT,node TEXT,status TEXT,message TEXT,PRIMARY KEY(plan,node));
         CREATE TABLE IF NOT EXISTS runs(workspace TEXT,plan TEXT,node TEXT,run TEXT,job TEXT,PRIMARY KEY(workspace,plan,node,run));
+        CREATE TABLE IF NOT EXISTS evidence(
+            id INTEGER PRIMARY KEY, workspace TEXT, plan TEXT, node TEXT,
+            name TEXT, digest TEXT, content BLOB,
+            UNIQUE(workspace,plan,node,name,digest));
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY,ts REAL,plan TEXT,node TEXT,kind TEXT,message TEXT);
         """)
         with db:
@@ -157,6 +158,20 @@ def change(db, a, wid):
             (a.status, a.message, a.plan, a.node),
         )
         event(db, a.plan, a.node, a.status, a.message)
+    elif a.file:
+        path = a.file.resolve(strict=True)
+        if not path.is_relative_to(ROOT) or not path.is_file():
+            raise ValueError("证据必须是当前工作区内的普通文件")
+        with path.open("rb") as stream:
+            raw = stream.read(4 * 1024 * 1024 + 1)
+        if len(raw) > 4 * 1024 * 1024:
+            raise ValueError("单份证据上限 4 MiB")
+        digest = hashlib.sha256(raw).hexdigest()
+        if db.execute(
+            "INSERT OR IGNORE INTO evidence(workspace,plan,node,name,digest,content) VALUES(?,?,?,?,?,?)",
+            (wid, a.plan, a.node, path.name, digest, raw),
+        ).rowcount:
+            event(db, a.plan, a.node, "evidence", path.name)
     else:
         run = str(uuid.UUID(a.run))
         path = RUNS / run
@@ -187,7 +202,20 @@ def snapshot(db, wid):
             n.update(status=r["status"], message=r["message"])
         plans.append(p)
     events = [dict(r) for r in db.execute("SELECT * FROM events ORDER BY seq DESC")]
-    return {"workspace": wid, "plans": plans, "events": events, "links": links}
+    files = [
+        dict(r)
+        for r in db.execute(
+            "SELECT id,plan,node,name,digest,length(content) AS size FROM evidence WHERE workspace=? ORDER BY id DESC",
+            (wid,),
+        )
+    ]
+    return {
+        "workspace": wid,
+        "plans": plans,
+        "events": events,
+        "links": links,
+        "files": files,
+    }
 
 
 def context(db, wid, ref):
@@ -233,6 +261,7 @@ def context(db, wid, ref):
         ],
         "revision_changed": bool(rev and int(rev) != p["revision"]),
         "events": [e for e in data["events"] if e["plan"] == pid and e["node"] in ids],
+        "files": [f for f in data["files"] if f["plan"] == pid and f["node"] in ids],
         "links": [e for e in data["links"] if e["plan"] == pid and e["node"] in ids],
     }
 
@@ -258,6 +287,11 @@ def export(db, wid, fmt):
                 for r in data["links"]
                 if r["plan"] == p["plan_id"] and r["node"] == n["id"]
             )
+            lines.extend(
+                f"{f['name']} · {f['digest']}"
+                for f in data["files"]
+                if f["plan"] == p["plan_id"] and f["node"] == n["id"]
+            )
     md = "\n\n".join(lines).encode()
     if fmt == "md":
         return md
@@ -267,6 +301,10 @@ def export(db, wid, fmt):
         z.writestr("report.json", raw)
         for row in db.execute("SELECT * FROM plans"):
             z.writestr(f"plans/{row['id']}-{row['rev']}.json", row["body"])
+        for row in db.execute(
+            "SELECT id,content FROM evidence WHERE workspace=?", (wid,)
+        ):
+            z.writestr(f"evidence/{row['id']}.bin", row["content"])
         for run in {r["run"] for r in data["links"]}:
             for name in ("replay.json", "uart.log", "frame.png", "report.json"):
                 path = RUNS / run / name

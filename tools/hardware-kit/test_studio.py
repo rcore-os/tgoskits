@@ -1,10 +1,12 @@
 """Run with python3 -m unittest test_studio from this directory."""
 
 import concurrent.futures
+import io
 import json
 import shutil
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -83,6 +85,46 @@ class WorkspaceTests(unittest.TestCase):
                     other,
                     f"tgos://workspace/{self.wid}/plan/qemu-input/node/inspect",
                 )
+
+    def test_plan_without_user_registry(self):
+        # A sandbox can write the checkout but not the user's instance registry.
+        with patch.object(store, "REG", Path("/proc/self/no-studio-state")):
+            self.assertEqual(store.identity(), self.wid)
+            with store.database() as db:
+                self.assertEqual(
+                    store.snapshot(db, self.wid)["plans"][0]["plan_id"], "qemu-input"
+                )
+
+    def test_file_evidence_is_a_snapshot(self):
+        file = store.ROOT / "debug.bin"
+        file.write_bytes(b"")
+        cmd = SimpleNamespace(
+            plan="qemu-input", node="inspect", verb="attach", file=file
+        )
+        with store.database(True) as db:
+            store.change(db, cmd, self.wid)
+            file.write_bytes(b"ok")
+            store.change(db, cmd, self.wid)
+            store.change(db, cmd, self.wid)
+        file.unlink()
+        with store.database() as db:
+            data = store.context(
+                db,
+                self.wid,
+                f"tgos://workspace/{self.wid}/plan/qemu-input/node/inspect",
+            )
+            self.assertEqual([f["size"] for f in data["files"]], [2, 0])
+            self.assertFalse(store.snapshot(db, "another")["files"])
+            with zipfile.ZipFile(
+                io.BytesIO(store.export(db, self.wid, "zip"))
+            ) as bundle:
+                self.assertEqual(
+                    [bundle.read(f"evidence/{f['id']}.bin") for f in data["files"]],
+                    [b"ok", b""],
+                )
+            file.symlink_to(Path(__file__).resolve())
+            with self.assertRaisesRegex(ValueError, "当前工作区"):
+                store.change(db, cmd, self.wid)
 
     def test_port_collision(self):
         with studio.bind(0, None) as one:

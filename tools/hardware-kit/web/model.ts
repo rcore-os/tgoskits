@@ -38,9 +38,18 @@ export type State = {
     kind: string;
     message: string;
   }[];
+  files: {
+    id: number;
+    plan: string;
+    node: string;
+    name: string;
+    size: number;
+    digest: string;
+  }[];
   links: { plan: string; node: string; job: string; run: string }[];
 };
 export const status: Record<string, string> = {
+  evidence: "归档",
   pending: "待开始",
   running: "进行中",
   waiting: "待反馈",

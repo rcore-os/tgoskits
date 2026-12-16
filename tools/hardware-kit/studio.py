@@ -155,7 +155,8 @@ def manage():
     if a.port is not None and not 1 <= a.port <= 65535:
         raise ValueError("无效端口")
     wid = s.identity()
-    with s.lock("instances.lock"):
+    with s.lock(s.REG / "instances.lock"):
+        (s.REG / (wid + ".path")).write_text(str(s.ROOT))
         all_live = list(instances())
         old = next((i for i in all_live if i["id"] == wid), None)
         if (
@@ -345,7 +346,7 @@ async def serve(info, fd, ready):
     async def pair(r):
         token = (await r.text()).strip()
         file = pair_file(wid)
-        with s.lock("instances.lock"):
+        with s.lock(s.REG / "instances.lock"):
             ticket = json.loads(file.read_text()) if file.exists() else {}
             if ticket.get("expires", 0) <= time.time() or not secrets.compare_digest(
                 token.encode(), ticket["ticket"].encode()
@@ -388,6 +389,20 @@ async def serve(info, fd, ready):
             await asyncio.sleep(0.6)
         return response
 
+    async def evidence(r):
+        with s.database() as db:
+            row = db.execute(
+                "SELECT content FROM evidence WHERE workspace=? AND id=?",
+                (wid, r.match_info["id"]),
+            ).fetchone()
+        if row is None:
+            raise web.HTTPNotFound()
+        return web.Response(
+            body=row[0],
+            content_type="application/octet-stream",
+            headers={"Content-Disposition": "attachment"},
+        )
+
     async def download(r):
         def bundle():
             with s.database() as db:
@@ -413,6 +428,7 @@ async def serve(info, fd, ready):
                 web.static("/assets", DIST / "assets"),
                 web.post("/api/pair", pair),
                 web.get("/api/state", state),
+                web.get("/api/evidence/{id:[0-9]+}", evidence),
                 web.get("/api/events", events),
                 web.get("/api/export/{fmt:zip|md|json}", download),
                 web.get("/api/jobs", devices.proxy),

@@ -64,9 +64,13 @@ cargo xtask hardware plan apply --file revised.json
 cargo xtask hardware node attach --plan qemu-input --node manual --run RUN_ID
 ```
 
-流程图使用 React Flow 和 ELK，按 Shift 多选，点击阶段标题选中整个阶段，点击箭头折叠。选择节点后可补充要求并复制给 Agent。复制的命令通过 UUID、计划和节点 ID 查询当前状态、原版本及后继节点。在其他工作区执行时只提示路径。浏览器不会发送聊天消息，也不执行计划文本。
+节点写入只依赖本工作区的身份锁。编译期间可用 `python3 -B tools/hardware-kit/hardware.py` 替换 `cargo xtask hardware` 执行 plan、node、context 和 export，不需要等待 Cargo 构建锁。只有管理 Web 实例时才写用户级登记目录。
+
+流程图使用 React Flow 和 ELK，手机默认使用分阶段列表。通过多选按钮或 Shift 多选，点击阶段标题选中整个阶段，点击箭头折叠。选择节点后可补充要求并复制给 Agent。复制的命令通过 UUID、计划和节点 ID 查询当前状态、原版本及后继节点。在其他工作区执行时拒绝访问，已登记的目标会提示路径。浏览器不会发送聊天消息，也不执行计划文本。
 
 ### 3.2 交接与验证
+
+前台 QEMU 测试用 `cargo xtask hardware node attach --plan PLAN --node NODE --file FILE` 保存工作区内单个普通文件的快照。单份上限 4 MiB，允许空文件作为对照。报告按节点展示文件大小，下载时核对 SHA-256。ZIP 中的 `report.json` 用 files 数组记录节点、原文件名、摘要和编号，对应 `evidence/编号.bin`。归档前排除令牌、私钥及无关信息。
 
 动态页显示进度变化，验收页提供 Markdown、JSON 和 ZIP。ZIP 包含历史计划、报告与已关联且仍存在的串口、截图及复测结果。导出材料可能含设备日志，分享前应检查内容。实际任务由 Agent 推进，界面状态本身不证明测试通过。
 

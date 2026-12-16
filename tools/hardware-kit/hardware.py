@@ -208,29 +208,7 @@ def report(run_id):
     return status
 
 
-def workspace_command():
-    parser = argparse.ArgumentParser(prog="cargo xtask hardware")
-    sub = parser.add_subparsers(dest="action", required=True)
-    plan = sub.add_parser("plan").add_subparsers(dest="verb", required=True)
-    node = sub.add_parser("node").add_subparsers(dest="verb", required=True)
-    for name in ("create", "apply", "list"):
-        cmd = plan.add_parser(name)
-        if name != "list":
-            cmd.add_argument("--file", type=Path, required=True)
-    for name in ("update", "attach"):
-        cmd = node.add_parser(name)
-        cmd.add_argument("--plan", required=True)
-        cmd.add_argument("--node", required=True)
-        if name == "update":
-            cmd.add_argument("--status", choices=store.STATES, required=True)
-            cmd.add_argument("--message", required=True)
-        else:
-            cmd.add_argument("--run", required=True)
-    sub.add_parser("context").add_argument("ref")
-    out = sub.add_parser("export")
-    out.add_argument("--output", type=Path, required=True)
-    out.add_argument("--format", choices=["json", "md", "zip"], default="zip")
-    args = parser.parse_args([a for a in sys.argv[1:] if a != "--json"])
+def workspace_command(args):
     wid = store.identity()
     with store.database(
         args.action == "node" or getattr(args, "verb", None) in ("create", "apply")
@@ -251,33 +229,75 @@ def workspace_command():
             plan = check.load(args.file)
             store.apply(db, plan, args.verb == "create")
             result = {"plan": plan["plan_id"], "revision": plan["revision"]}
-    print(json.dumps(result, ensure_ascii=False))
+    return result
 
 
 def main():
-    if sys.argv[1:2] in (["node"], ["context"], ["export"]) or (
-        sys.argv[1:2] == ["plan"] and sys.argv[2:3] != ["check"]
-    ):
-        return workspace_command()
     parser = argparse.ArgumentParser(prog="cargo xtask hardware")
-    commands = parser.add_subparsers(required=True)
-    for name in ("doctor", "inspect", "plan", "run", "report", "replay"):
-        p = commands.add_parser(name)
-        p.add_argument("--json", action="store_true")
-        p.set_defaults(action=name)
-        if name == "inspect":
-            p.add_argument("--preset", required=True)
-        elif name == "plan":
-            p.add_argument("verb", choices=["check"])
-            p.add_argument("plan", type=Path)
-        elif name == "run":
-            p.add_argument("--plan", type=Path, required=True)
-            p.add_argument("--profile", choices=["qt-calc-interactive"], required=True)
-            p.add_argument("--detach", action="store_true", required=True)
-        elif name in ("report", "replay"):
-            p.add_argument("run_id")
+    commands = parser.add_subparsers(dest="action", required=True)
+    for action in (
+        "doctor",
+        "inspect",
+        "run",
+        "report",
+        "replay",
+        "plan",
+        "node",
+        "export",
+        "context",
+    ):
+        cmd = commands.add_parser(action)
+        cmd.add_argument("--json", action="store_true")
+        if action in ("plan", "node"):
+            verbs = cmd.add_subparsers(dest="verb", required=True)
+            for name in (
+                ("check", "create", "apply", "list")
+                if action == "plan"
+                else ("update", "attach")
+            ):
+                sub = verbs.add_parser(name)
+                sub.add_argument(
+                    "--json", action="store_true", default=argparse.SUPPRESS
+                )
+                if name == "check":
+                    sub.add_argument("plan", type=Path)
+                elif name in ("create", "apply"):
+                    sub.add_argument("--file", type=Path, required=True)
+                elif action == "node":
+                    sub.add_argument("--plan", required=True)
+                    sub.add_argument("--node", required=True)
+                    if name == "update":
+                        sub.add_argument(
+                            "--status", choices=store.STATES, required=True
+                        )
+                        sub.add_argument("--message", required=True)
+                    else:
+                        evidence = sub.add_mutually_exclusive_group(required=True)
+                        evidence.add_argument("--run")
+                        evidence.add_argument("--file", type=Path)
+        elif action == "export":
+            cmd.add_argument("--output", type=Path, required=True)
+            cmd.add_argument("--format", choices=["json", "md", "zip"], default="zip")
+        elif action == "context":
+            cmd.add_argument("ref")
+        elif action == "inspect":
+            cmd.add_argument("--preset", required=True)
+        elif action == "run":
+            cmd.add_argument("--plan", type=Path, required=True)
+            cmd.add_argument(
+                "--profile", choices=["qt-calc-interactive"], required=True
+            )
+            cmd.add_argument("--detach", action="store_true", required=True)
+        elif action in ("report", "replay"):
+            cmd.add_argument("run_id")
     args = parser.parse_args()
-    if args.action == "plan":
+    if not XTASK and args.action in ("inspect", "run"):
+        parser.error("构建和配置查询请使用 cargo xtask hardware " + args.action)
+    if args.action in ("node", "context", "export") or (
+        args.action == "plan" and args.verb != "check"
+    ):
+        result = workspace_command(args)
+    elif args.action == "plan":
         plan, blocked = checked(args.plan)
         result = {
             "plan_id": plan["plan_id"],
@@ -305,7 +325,7 @@ def main():
 
 
 if __name__ == "__main__":
-    XTASK = os.environ["TG_XTASK"]
+    XTASK = os.environ.get("TG_XTASK")
     try:
         main()
     except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError) as error:
