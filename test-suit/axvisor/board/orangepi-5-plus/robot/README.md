@@ -15,8 +15,9 @@
 
 ## 真机 CI 资产
 
-所有真机用例使用 `OrangePi-5-Plus-Robot-UART6`。部署在原生 Linux 下进行，独立目录
-`/home/orangepi/robot-ci/0.2.0` 保存运行程序，`/guest/robot-ci/0.2.0` 保存客户机资产。
+所有真机用例使用 `OrangePi-5-Plus-Robot-UART6`，在原生 Linux 下部署。各感知系统的运行包
+放在其根文件系统的 `/home/orangepi/robot-ci` 下，按版本和场景分别存放。
+
 两个 AxVisor 单客户机场景和原生 StarryOS 使用同一份 AKA 0.3.0 单客户机程序、板卡标定和
 板端 CI 启动器 `run_single_pick_ci.sh`。将启动器和运行包部署到物理根盘与两个现有 VirtIO 根盘的
 `/home/orangepi/robot-ci/0.3.0/single`。
@@ -40,7 +41,8 @@ fdtput -t s "$dtb" /serial@feb90000 status okay
 双客户机感知程序分别放入 `/home/orangepi/robot-ci/0.2.0/dual/linux` 和
 `/home/orangepi/robot-ci/0.2.0/dual/starry`，
 控制固件 `orangepi-robot-control-sdk.bin` 和对应设备树 `orangepi-robot-control-sdk.dtb`
-放入 `/guest/robot-ci/0.2.0/zephyr`。StarryOS 感知端取自 AKA 0.2.0 双客户机发布包。
+放在 AxVisor 宿主文件系统的 `/guest/robot-ci/0.2.0/zephyr`。StarryOS 感知端取自 AKA 0.2.0
+双客户机发布包。
 Linux 感知端使用 Linux 后端构建的 `tennis-perception`，按同版短流程协议配套部署。
 Linux 感知程序需要读取 IVSHMEM 的 PCI capability。按 [Linux 启动与授权说明](dual-linux-zephyr/README.md)
 配置固定脚本和参数的免密授权。CI 通过 `sudo -n` 在部署目录直接运行感知程序。

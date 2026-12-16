@@ -3,7 +3,9 @@
 该场景通过 AxVisor 同时启动 StarryOS 感知客户机和 Zephyr 控制客户机：
 
 - StarryOS 为 peer 0，Zephyr 为 peer 1，同属 `ivshmem-pci` group 9；
-- 感知程序和控制固件须通过公共 `ivshmem.h` 传递 48 字节 `PerceptionResultV2`。现有外部版本使用 `ivc-sdk` 的发布/订阅接口，需在 `aka-rk3588` 迁移并由 TGOSImages 重建。在取得配套产物前，双客户机业务验收受阻；
+- 感知程序和控制固件通过公共 `ivshmem.h` 接口传输 48 字节的 `PerceptionResultV2`。
+  AKA 0.2.0 StarryOS 感知程序与板端配套的 Zephyr 控制固件及设备树已通过
+  `--pick-park` 真机 CI 短流程，部署时应使用配套版本。
 - Zephyr 保留1 ms非阻塞轮询、最新帧策略、50 ms机械臂插值和350 ms输入看门狗；
 - UART6 只分配给 Zephyr，摄像头、NPU 和 SD 根存储由 StarryOS 使用。
 - RTL8125 及其 PCIe、ITS/LPI 资源由 AxVisor 独占，用于 `8080` 网页 Shell。
