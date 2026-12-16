@@ -433,10 +433,11 @@ impl DirNode {
     }
 
     fn forget_removed_entry(entry: Option<DirEntry>) {
-        if let Some(entry) = entry
-            && let Ok(dir) = entry.as_dir()
-        {
-            dir.clear_cached_entries();
+        if let Some(entry) = entry {
+            entry.mark_unlinked();
+            if let Ok(dir) = entry.as_dir() {
+                dir.clear_cached_entries();
+            }
         }
     }
 
@@ -503,6 +504,7 @@ impl DirNode {
             .mut_ops()?
             .unlink(name, is_dir)
             .inspect_err(|_| self.invalidate_missing_entries())?;
+        entry.mark_unlinked();
         let removed = self.remove_cache_after_mutation(name);
         Self::forget_removed_entry(removed);
         Ok(())
@@ -653,7 +655,14 @@ impl DirNode {
                 self.invalidate_missing_entries();
                 dst_dir.invalidate_missing_entries();
             })
-            .inspect(|_| self.update_cache_after_rename(source, dst_dir, target, options))
+            .inspect(|_| {
+                self.update_cache_after_rename(source, dst_dir, target, options);
+                if !options.exchange()
+                    && let Some(destination) = &destination
+                {
+                    destination.mark_unlinked();
+                }
+            })
     }
 
     /// Opens (or creates) a file in the directory.

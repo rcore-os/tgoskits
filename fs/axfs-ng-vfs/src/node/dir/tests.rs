@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, string::String, sync::Arc};
 use core::{
     any::Any,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use hashbrown::HashMap;
@@ -176,6 +176,34 @@ fn an_alias_mutation_during_lookup_prevents_negative_publication() {
     assert!(directory.lookup("created").is_ok());
 }
 
+#[test]
+fn unlink_marks_retained_entries_unlinked() {
+    let (directory, _) = fixture();
+    let created = create_directory(&directory, "victim");
+    let looked_up = directory.lookup("victim").unwrap();
+    assert!(!created.is_unlinked());
+    assert!(!looked_up.is_unlinked());
+
+    directory.unlink("victim", true).unwrap();
+    assert!(created.is_unlinked());
+    assert!(looked_up.is_unlinked());
+}
+
+#[test]
+fn rename_overwrite_marks_only_replaced_entry_unlinked() {
+    let (directory, _) = fixture();
+    let source = create_directory(&directory, "source");
+    let replaced = create_directory(&directory, "destination");
+    assert!(!source.is_unlinked());
+    assert!(!replaced.is_unlinked());
+
+    directory
+        .rename("source", &directory, "destination")
+        .unwrap();
+    assert!(replaced.is_unlinked());
+    assert!(!source.is_unlinked());
+}
+
 fn fixture() -> (Arc<DirNode>, Arc<ScriptedDirectory>) {
     let backend = Arc::new(ScriptedDirectory::default());
     (Arc::new(DirNode::new(backend.clone())), backend)
@@ -204,7 +232,10 @@ enum CachePolicy {
     Mixed,
 }
 
+static NEXT_INODE: AtomicU64 = AtomicU64::new(1000);
+
 struct ScriptedDirectory {
+    inode: u64,
     entries: RawSpinLock<HashMap<String, DirEntry>>,
     lookups: AtomicUsize,
     lookup_error: RawSpinLock<VfsError>,
@@ -217,6 +248,7 @@ struct ScriptedDirectory {
 impl Default for ScriptedDirectory {
     fn default() -> Self {
         Self {
+            inode: 1,
             entries: RawSpinLock::new(HashMap::new()),
             lookups: AtomicUsize::new(0),
             lookup_error: RawSpinLock::new(VfsError::NotFound),
@@ -230,7 +262,7 @@ impl Default for ScriptedDirectory {
 
 impl NodeOps for ScriptedDirectory {
     fn inode(&self) -> u64 {
-        1
+        self.inode
     }
     fn metadata(&self) -> VfsResult<Metadata> {
         Err(VfsError::Unsupported)
@@ -282,7 +314,7 @@ impl DirNodeOps for ScriptedDirectory {
     }
 
     fn read_dir(&self, _: DirectoryCursor, _: &mut dyn DirEntrySink) -> VfsResult<usize> {
-        Err(VfsError::Unsupported)
+        Ok(0)
     }
 
     fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
@@ -297,8 +329,14 @@ impl DirMutOps for ScriptedDirectory {
         _: CreateSpec<'_>,
         _: CreateAttr,
     ) -> VfsResult<DirEntry> {
+        let inode = NEXT_INODE.fetch_add(1, Ordering::Relaxed);
         let entry = DirEntry::new_dir(
-            |_| DirNode::new(Arc::new(Self::default())),
+            move |_| {
+                DirNode::new(Arc::new(ScriptedDirectory {
+                    inode,
+                    ..Default::default()
+                }))
+            },
             Reference::root(),
         );
         self.entries
@@ -318,12 +356,33 @@ impl DirMutOps for ScriptedDirectory {
         Err(VfsError::Unsupported)
     }
 
-    fn unlink(&self, _: &str, _: bool) -> VfsResult<()> {
-        Err(VfsError::Unsupported)
+    fn unlink(&self, name: &str, _: bool) -> VfsResult<()> {
+        self.entries
+            .lock()
+            .remove(name)
+            .map(|_| ())
+            .ok_or(VfsError::NotFound)
     }
 
-    fn rename(&self, _: &str, _: &DirNode, _: &str, _: RenameOptions) -> VfsResult<()> {
-        Err(VfsError::Unsupported)
+    fn rename(
+        &self,
+        src_name: &str,
+        dst_dir: &DirNode,
+        dst_name: &str,
+        options: RenameOptions,
+    ) -> VfsResult<()> {
+        let destination = dst_dir.downcast::<ScriptedDirectory>()?;
+        let source = self
+            .entries
+            .lock()
+            .remove(src_name)
+            .ok_or(VfsError::NotFound)?;
+        let replaced = destination.entries.lock().insert(dst_name.into(), source);
+        if options.exchange() {
+            let replaced = replaced.ok_or(VfsError::NotFound)?;
+            self.entries.lock().insert(src_name.into(), replaced);
+        }
+        Ok(())
     }
 }
 

@@ -12,6 +12,7 @@ use core::{
     any::{Any, TypeId},
     fmt, iter,
     ops::Deref,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use bitflags::bitflags;
@@ -287,6 +288,7 @@ struct Inner {
     node: NodeBody,
     reference: Reference,
     user_data: RawSpinLock<TypeMap>,
+    unlinked: AtomicBool,
 }
 
 impl fmt::Debug for Inner {
@@ -348,6 +350,7 @@ impl DirEntry {
             node,
             reference,
             user_data: RawSpinLock::new(TypeMap::default()),
+            unlinked: AtomicBool::new(false),
         }))
     }
 
@@ -361,6 +364,7 @@ impl DirEntry {
             node: NodeBody::Directory(node_fn(WeakDirEntry(this.clone()))),
             reference,
             user_data: RawSpinLock::new(TypeMap::default()),
+            unlinked: AtomicBool::new(false),
         }))
     }
 
@@ -403,6 +407,14 @@ impl DirEntry {
     /// Checks if the entry is a root of a mount point.
     pub fn is_root_of_mount(&self) -> bool {
         self.0.reference.parent.is_none()
+    }
+
+    pub(crate) fn mark_unlinked(&self) {
+        self.0.unlinked.store(true, Ordering::Release);
+    }
+
+    pub fn is_unlinked(&self) -> bool {
+        self.0.unlinked.load(Ordering::Acquire)
     }
 
     pub fn is_ancestor_of(&self, other: &Self) -> VfsResult<bool> {

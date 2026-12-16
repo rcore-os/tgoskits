@@ -1,6 +1,6 @@
 use alloc::{
     ffi::CString,
-    string::{String, ToString},
+    string::ToString,
     vec,
     vec::Vec,
 };
@@ -79,14 +79,6 @@ const _: () = {
     assert!(size_of::<FiemapExtent>() == 56);
     assert!(offset_of!(FiemapExtent, flags) == 40);
 };
-
-fn path_info_at(dirfd: i32, path: &str) -> StarryResult<(String, bool)> {
-    with_fs(dirfd, |fs| {
-        let loc = fs.resolve_no_follow(path)?;
-        let is_dir = loc.metadata()?.node_type == NodeType::Directory;
-        Ok((loc.absolute_path()?.to_string(), is_dir))
-    })
-}
 
 /// The ioctl() system call manipulates the underlying device parameters
 /// of special files.
@@ -360,9 +352,9 @@ pub fn sys_mkdirat(
     } else {
         dirfd
     };
-    let result = with_fs(resolve_dirfd, |fs| {
+    let location = with_fs(resolve_dirfd, |fs| {
         match fs.create_dir(&path, mode, uid, gid, &mutation_cred) {
-            Ok(_) => Ok(0),
+            Ok(location) => Ok(location),
             // mkdir on an existing path should report EEXIST.
             // Use no-follow lookup so dangling symlinks are treated as existing
             // entries, and avoid converting empty-path invalid input.
@@ -373,13 +365,9 @@ pub fn sys_mkdirat(
             }
             Err(err) => Err(err.into()),
         }
-    });
-    if result.is_ok()
-        && let Ok((path, _)) = path_info_at(dirfd, &path)
-    {
-        crate::file::inotify::notify_create_path(&path, true);
-    }
-    result
+    })?;
+    crate::file::inotify::notify_create_location(&location, true);
+    Ok(0)
 }
 
 pub fn sys_mknodat(
@@ -660,27 +648,40 @@ pub fn sys_unlinkat(
         return Err(StarryError::InvalidInput);
     }
 
-    let deleted = path_info_at(dirfd, &path).ok();
     let resolve_dirfd = if path.starts_with('/') {
         AT_FDCWD
     } else {
         dirfd
     };
+    let is_dir = flags & AT_REMOVEDIR as i32 != 0;
     let result = with_fs(resolve_dirfd, |fs| {
-        if flags & AT_REMOVEDIR as i32 != 0 {
-            fs.remove_dir(&path, &mutation_cred)?;
+        let removed = if is_dir {
+            fs.remove_dir_with_location(&path, &mutation_cred)?
         } else {
-            fs.remove_file(&path, &mutation_cred)?;
-        }
-        Ok(0)
+            fs.remove_file_with_location(&path, &mutation_cred)?
+        };
+        // Build the notification from the entry the VFS actually unlinked.
+        let (inode, parent_inode, name, abs_path) =
+            crate::file::inotify::location_info(&removed);
+        let target_destroyed = is_dir
+            || removed
+                .metadata()
+                .map(|metadata| metadata.nlink == 0)
+                .unwrap_or(true);
+        Ok((inode, parent_inode, name, abs_path, target_destroyed))
     });
-    if result.is_ok()
-        && let Some((path, is_dir)) = deleted
-    {
+    if let Ok((inode, parent_inode, name, abs_path, target_destroyed)) = &result {
         // Notify watchers only after the filesystem deletion has succeeded.
-        crate::file::inotify::notify_delete_path(&path, is_dir);
+        crate::file::inotify::notify_delete_location(
+            *inode,
+            *parent_inode,
+            name.as_deref(),
+            abs_path,
+            is_dir,
+            *target_destroyed,
+        );
     }
-    result
+    result.map(|_| 0)
 }
 
 #[cfg(target_arch = "x86_64")]
