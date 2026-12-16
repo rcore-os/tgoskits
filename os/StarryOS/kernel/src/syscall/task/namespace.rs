@@ -4,7 +4,7 @@ use core::ops::DerefMut;
 use ax_fs_ng::{FS_CONTEXT, FsContextScope, exclusive_fs_context};
 use linux_raw_sys::general::{
     CLONE_FILES, CLONE_FS, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
-    CLONE_NEWUSER, CLONE_NEWUTS,
+    CLONE_NEWUSER, CLONE_NEWUTS, O_PATH,
 };
 
 use crate::{
@@ -181,19 +181,22 @@ pub fn sys_setns(
     fd: u32,
     nstype: u32,
 ) -> crate::StarryResult<isize> {
+    // Linux fdget() excludes path-only handles before checking the namespace
+    // type. Inspect the same open description that will be used below.
+    let file_like = get_file_like(fd as i32)?;
+    if file_like.open_flags() & O_PATH != 0 {
+        return Err(StarryError::BadFileDescriptor);
+    }
     if nstype != 0 && nstype & !SUPPORTED_SETNS_FLAGS != 0 {
         warn!("sys_setns: unsupported nstype {:#x}", nstype);
         return Err(StarryError::InvalidInput);
     }
 
-    let file_like = get_file_like(fd as i32)?;
-
-    // ── 方式一: NsFd (from /proc/<pid>/ns/<type>) ────────────────────
+    // Namespace descriptors and pidfds have distinct flag rules.
     if let Some(nsfd) = file_like.downcast_ref::<NsFd>() {
         return setns_via_nsfd(current, nsfd, nstype);
     }
 
-    // ── 方式二: PidFd (from pidfd_open) ─────────────────────────────
     if let Some(pidfd) = file_like.downcast_ref::<PidFd>() {
         return setns_via_pidfd(current, pidfd, nstype);
     }

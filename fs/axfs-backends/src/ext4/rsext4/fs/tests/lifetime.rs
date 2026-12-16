@@ -92,6 +92,58 @@ fn unwrapped_inode_reference_prevents_reap_until_the_last_owner_is_dropped() {
 }
 
 #[test]
+fn freed_inode_number_does_not_carry_an_old_reap_into_its_next_allocation() {
+    let (filesystem, _) = test_filesystem(false);
+    let mut state = filesystem.lock();
+    let root = state.ext4.root_inode();
+    let create = |state: &mut Ext4State, name| {
+        state
+            .ext4
+            .create_regular_file(
+                MutationContext::new(0, 0, 0, 0),
+                root,
+                FileName::new(name).unwrap(),
+                FilePermissions::new(0o600).unwrap(),
+            )
+            .unwrap()
+            .number
+    };
+    let old = create(&mut state, b"old-orphan");
+    let removed = state
+        .ext4
+        .unlink(root, FileName::new(b"old-orphan").unwrap())
+        .unwrap();
+    assert!(removed.requires_reap());
+    let old_claim = state.publish_zero_link(old).unwrap();
+    state
+        .try_reap_unlinked(filesystem.cache.as_ref(), filesystem.id, old_claim)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.ext4.inode(old).unwrap_err().kind(),
+        rsext4::Ext4ErrorKind::NotFound
+    );
+
+    // Schedule the next allocation and unlink immediately at the publication
+    // boundary, before an unlocked cleanup of the old claim could execute.
+    let new = create(&mut state, b"new-orphan");
+    assert_eq!(new, old, "fixture must reuse the just-freed inode number");
+    let removed = state
+        .ext4
+        .unlink(root, FileName::new(b"new-orphan").unwrap())
+        .unwrap();
+    assert!(removed.requires_reap());
+    let new_claim = state
+        .publish_zero_link(new)
+        .expect("the new allocation must be able to claim its own reap");
+    state
+        .try_reap_unlinked(filesystem.cache.as_ref(), filesystem.id, new_claim)
+        .unwrap()
+        .unwrap();
+    assert!(!state.has_pending_reaps());
+}
+
+#[test]
 fn moving_an_allocation_reference_into_a_wrapper_does_not_register_it_twice() {
     let (filesystem, _) = test_filesystem(false);
     let filesystem = Arc::new(filesystem);
@@ -640,55 +692,5 @@ fn dropping_uncached_surviving_alias_reaps_dirty_file_immediately() {
             after_free + 4 >= before_free,
             "blocks leaked after uncached alias drop: before={before_free} after={after_free}"
         );
-    });
-}
-
-#[cfg(feature = "vfs")]
-#[test]
-fn a_reap_completion_keeps_the_removal_published_by_the_recycled_inode() {
-    use std::sync::Mutex as StdMutex;
-
-    use ax_fs_ng::os::memory::test_support::with_test_page_provider;
-
-    with_test_page_provider(true, |_| {
-        let (filesystem, root, _) = sync_policy::background_mount();
-
-        let reclaimed = create_regular(&root, "reclaimed");
-        let reclaimed_number = InodeNumber::new(reclaimed.inode() as u32).unwrap();
-        drop(reclaimed);
-
-        // The core releases the inode before its reap completes, so the next
-        // file reuses the number and publishes its own removal while the
-        // earlier completion is still running. Consuming that completion must
-        // not drop the new removal.
-        let recycled = Arc::new(StdMutex::new(None));
-        let recycled_in_hook = recycled.clone();
-        let hook = root.clone();
-        filesystem.set_reap_observer(Some(Arc::new(move |reaped| {
-            assert_eq!(reaped, reclaimed_number);
-            let reused = create_regular(&hook, "reused");
-            let number = InodeNumber::new(reused.inode() as u32).unwrap();
-            assert_eq!(number, reaped, "the reaped inode number is reusable");
-            let cached = CachedFile::get_or_create(reused.clone()).unwrap();
-            assert_eq!(cached.write_at(&[0x5au8; 16 * 1024][..], 0), Ok(16 * 1024));
-            drop(cached);
-            drop(reused);
-            hook.unlink("reused", false).unwrap();
-            *recycled_in_hook.lock().unwrap() = Some(number);
-        })));
-
-        root.unlink("reclaimed", false).unwrap();
-
-        let number = recycled
-            .lock()
-            .unwrap()
-            .expect("the reclaimed inode must be observed");
-        let mut state = filesystem.lock();
-        assert_eq!(
-            state.ext4.inode(number).unwrap_err().kind(),
-            rsext4::Ext4ErrorKind::NotFound,
-            "the recycled inode removal must be reaped"
-        );
-        assert!(!state.has_pending_reaps());
     });
 }

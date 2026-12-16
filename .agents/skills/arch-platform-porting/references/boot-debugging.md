@@ -117,6 +117,15 @@ ROC 部署固件会在交接时追加自身控制 DTB 的参数，控制 DTB 中
 
 ## 机器人单客户机交互
 
+真机 CI 的 UART6 配置和运行包放置见源码路径
+`test-suit/axvisor/board/orangepi-5-plus/robot/README.md`。AxVisor + Linux、AxVisor +
+StarryOS 和原生 StarryOS 都让感知所在系统通过 `/dev/ttyS6` 控制执行器；双客户机由
+Zephyr 持有 UART6。UART6 板卡启动时使用自动用例中的同一组 U-Boot 初始化命令。
+单客户机的 VirtIO 根盘由宿主持有，客户机 DT 需要 UART6 的 pinctrl 和 GPIO 等依赖。
+使用 `--pick-park` 验证两个性能窗口、模拟抓取、收臂反馈、停车和程序退出。
+
+### USB 演示应用
+
 单客户机应用位于 `apps/axvisor/normal/board-ballpick-robot/robot-real-linux` 和
 `apps/axvisor/normal/board-ballpick-robot/robot-real-starry`。两者由单个客户机通过 USB
 使用摄像头 `0ac8:0346` 和 Feetech 控制器 `1a86:55d3`，用

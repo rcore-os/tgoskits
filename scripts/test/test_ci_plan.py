@@ -1837,11 +1837,18 @@ command = "true"
         owner_ids = {selection.template_id for selection in selections}
         self.assertEqual(len(owner_ids), len(selections))
         self.assertEqual(len(selections), 3)
+        promoted = "test-orangepi-5-plus-robot-real-axvisor-starryos"
         for selection in selections:
-            self.assertNotIn(selection.template_id, starry_rows)
-            self.assertNotIn(selection.template_id, axvisor_rows)
-            self.assertIn(selection.template_id, nightly_rows)
-            command = nightly_rows[selection.template_id]["command"]
+            check_id = selection.template_id
+            self.assertNotIn(check_id, starry_rows)
+            if check_id == promoted:
+                self.assertNotIn(check_id, nightly_rows)
+                row = axvisor_rows[check_id]
+            else:
+                self.assertNotIn(check_id, axvisor_rows)
+                row = nightly_rows[check_id]
+            self.assertEqual(row["resource_group"], "orangepi-5-plus-robot-uart6")
+            command = row["command"]
             self.assertEqual(command.count("cargo xtask"), 1)
             self.assertEqual(command.count("--board "), 1)
 

@@ -1,5 +1,5 @@
 #[cfg(any(feature = "ext4", feature = "fat"))]
-use alloc::sync::Arc;
+use alloc::{string::ToString, sync::Arc};
 use core::{
     mem::offset_of,
     sync::atomic::{AtomicU32, Ordering},
@@ -7,12 +7,14 @@ use core::{
 
 #[cfg(any(feature = "ext4", feature = "fat"))]
 use ax_fs_ng::BlockFilesystemType;
-use ax_fs_ng::vfs::FileBackend;
+#[cfg(any(feature = "ext4", feature = "fat"))]
+use ax_fs_ng::file::{FileBackend, FileFlags};
+use ax_fs_ng::file::{FileDataBinding, FileDataHandle};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 #[cfg(any(feature = "ext4", feature = "fat"))]
 use axfs_ng_vfs::{Filesystem, Location, WeakFilesystem};
 use linux_raw_sys::{
-    general::{O_ACCMODE, O_RDONLY},
+    general::{O_ACCMODE, O_DIRECT, O_RDONLY},
     ioctl::{
         BLKFLSBUF, BLKGETSIZE, BLKGETSIZE64, BLKIOMIN, BLKIOOPT, BLKPG, BLKRAGET, BLKRASET,
         BLKROGET, BLKROSET, BLKRRPART, BLKSSZGET,
@@ -53,10 +55,22 @@ pub struct LoopDevice {
 }
 
 struct LoopBinding {
-    file: FileBackend,
+    data: FileDataBinding,
     file_name: [u8; 64],
     flags: u32,
     rundown: bool,
+}
+
+impl LoopBinding {
+    fn publish_data_state(&self) {
+        self.data
+            .publish_state(self.flags & LO_FLAGS_READ_ONLY as u32 != 0, self.rundown);
+    }
+
+    fn set_flags(&mut self, flags: u32) {
+        self.flags = flags;
+        self.publish_data_state();
+    }
 }
 
 #[derive(Default)]
@@ -99,20 +113,45 @@ impl LoopDevice {
     }
 
     fn bind(&self, file: &crate::file::File, name: [u8; 64], mut flags: u32) -> VfsResult<()> {
-        let backend = file.inner().backend()?.clone();
         if file.open_flags() & O_ACCMODE == O_RDONLY {
             flags |= LO_FLAGS_READ_ONLY as u32;
         }
+        // Preparation can enter a source provider and mount admission. Never
+        // perform it under this target's binding lock. An opened loop source
+        // captures only an existing ACTIVE binding and its actual DeviceOpen.
+        let opened = file.inner();
+        let data = if axfs_backends::overlay::is_overlay_file(opened.location().entry()) {
+            axfs_backends::overlay::prepare_file_data(opened, file.open_flags() & O_DIRECT != 0)?
+        } else {
+            FileDataHandle::from_prepared_backing(opened)?
+        };
+        let data = FileDataBinding::new(data, flags & LO_FLAGS_READ_ONLY as u32 != 0)?;
+        self.install_binding(data, name, flags)
+    }
+
+    fn install_binding(&self, data: FileDataBinding, name: [u8; 64], flags: u32) -> VfsResult<()> {
         let mut state = self.state.lock();
         if state.binding.is_some() {
             return Err(VfsError::ResourceBusy);
         }
+        // Only atomic reads of captured state, never provider I/O under state.
+        data.check_active()?;
         state.binding = Some(LoopBinding {
-            file: backend,
+            data,
             file_name: name,
             flags,
             rundown: false,
         });
+        Ok(())
+    }
+
+    fn clear_binding(&self) -> VfsResult<()> {
+        let mut state = self.state.lock();
+        let only_opener = state.openers == 1;
+        let binding = state.binding_mut()?;
+        binding.flags |= LO_FLAGS_AUTOCLEAR as u32;
+        binding.rundown = only_opener;
+        binding.publish_data_state();
         Ok(())
     }
 
@@ -148,9 +187,12 @@ impl LoopDevice {
         Ok(res)
     }
 
-    /// Clone the underlying file of the loop device.
-    pub fn clone_file(&self) -> VfsResult<FileBackend> {
-        Ok(self.state.lock().binding()?.file.clone())
+    /// Captures the current ACTIVE immutable data binding, not a driver that
+    /// might acquire a different binding later. No data I/O runs under the lock.
+    fn data_snapshot(&self) -> VfsResult<FileDataHandle> {
+        let data = self.state.lock().binding()?.data.data_handle();
+        data.check_active()?;
+        Ok(data)
     }
 }
 
@@ -166,6 +208,21 @@ impl BlockDeviceDriver for LoopDevice {
         if !readonly && self.is_read_only()? {
             return Err(VfsError::ReadOnlyFilesystem);
         }
+        // Preparation captures this ACTIVE binding through the real open
+        // lease. Neither the mounted image nor its I/O calls back into loop.
+        let source_name = source.absolute_path()?.to_string();
+        let opened = ax_fs_ng::File::new(
+            FileBackend::Opened {
+                location: source,
+                io: lease,
+            },
+            if readonly {
+                FileFlags::READ
+            } else {
+                FileFlags::READ | FileFlags::WRITE
+            },
+        );
+        let data = FileDataHandle::from_prepared_backing(&opened)?;
         let mut mounted = self.filesystem.lock();
         if let Some((mounted_kind, filesystem)) = mounted
             .as_ref()
@@ -179,40 +236,32 @@ impl BlockDeviceDriver for LoopDevice {
             }
             return Ok(filesystem);
         }
-        // The file image retains the open driver until all filesystem I/O is released.
-        let backend = FileBackend::Opened {
-            location: source,
-            io: lease,
-        };
-        let filesystem = ax_fs_ng::vfs::new_filesystem_from_file(backend, kind, readonly)?;
+        let filesystem =
+            ax_fs_ng::vfs::new_filesystem_from_file(data, source_name, kind, readonly)?;
         *mounted = Some((kind, filesystem.downgrade()));
         Ok(filesystem)
     }
 }
 
 impl DeviceDriver for LoopDevice {
+    fn prepare_data(&self) -> VfsResult<FileDataHandle> {
+        self.data_snapshot()
+    }
+
     fn len(&self) -> VfsResult<u64> {
-        self.clone_file()?.len()
+        self.data_snapshot()?.len()
     }
 
     fn sync(&self, data_only: bool) -> VfsResult<()> {
-        self.clone_file()?.sync(data_only)
+        self.data_snapshot()?.sync(data_only)
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        self.clone_file()?.read_at(buf, offset)
+        self.data_snapshot()?.read_at(buf, offset)
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        let file = {
-            let state = self.state.lock();
-            let binding = state.binding()?;
-            if binding.flags & LO_FLAGS_READ_ONLY as u32 != 0 {
-                return Err(VfsError::ReadOnlyFilesystem);
-            }
-            binding.file.clone()
-        };
-        file.write_at(buf, offset)
+        self.data_snapshot()?.write_at(buf, offset)
     }
 
     fn open(&self, exclusive: bool) -> VfsResult<()> {
@@ -270,11 +319,7 @@ impl DeviceDriver for LoopDevice {
                 self.bind(file, [0; 64], 0)?;
             }
             LOOP_CLR_FD => {
-                let mut state = self.state.lock();
-                let only_opener = state.openers == 1;
-                let binding = state.binding_mut()?;
-                binding.flags |= LO_FLAGS_AUTOCLEAR as u32;
-                binding.rundown = only_opener;
+                self.clear_binding()?;
             }
             LOOP_GET_STATUS => {
                 write_loop_info(current, arg as *mut loop_info, self.get_info()?)?;
@@ -298,7 +343,7 @@ impl DeviceDriver for LoopDevice {
                         break;
                     }
                 }
-                binding.flags = info.lo_flags as u32;
+                binding.set_flags(info.lo_flags as u32);
             }
             LOOP_GET_STATUS64 => {
                 write_loop_info64(current, arg as *mut loop_info64, self.get_info64()?)?;
@@ -314,7 +359,7 @@ impl DeviceDriver for LoopDevice {
                 let mut state = self.state.lock();
                 let binding = state.binding_mut()?;
                 binding.file_name = info.lo_file_name;
-                binding.flags = info.lo_flags;
+                binding.set_flags(info.lo_flags);
             }
             LOOP_CONFIGURE => {
                 // `loop_config` is a C ioctl payload copied from the guest ABI.
@@ -335,7 +380,7 @@ impl DeviceDriver for LoopDevice {
                 self.bind(file, cfg.info.lo_file_name, cfg.info.lo_flags)?;
             }
             BLKGETSIZE | BLKGETSIZE64 => {
-                let sectors = if let Ok(f) = self.clone_file() {
+                let sectors = if let Ok(f) = self.data_snapshot() {
                     f.len()? / 512
                 } else {
                     return Err(VfsError::NoSuchDeviceOrAddress);
@@ -385,7 +430,7 @@ impl DeviceDriver for LoopDevice {
                 } else {
                     flags &= !(LO_FLAGS_READ_ONLY as u32);
                 }
-                binding.flags = flags;
+                binding.set_flags(flags);
             }
             BLKRAGET => {
                 (arg as *mut u32)
@@ -408,7 +453,7 @@ impl DeviceDriver for LoopDevice {
                 return Err(VfsError::NotATty);
             }
             BLKFLSBUF => {
-                self.clone_file()?.sync(true)?;
+                self.data_snapshot()?.sync(true)?;
             }
             BLKIOMIN => {
                 // minimum I/O size
@@ -463,11 +508,11 @@ impl DeviceDriver for LoopDevice {
     }
 
     fn shared_mapping(&self, _offset: u64, _length: u64) -> Option<SharedMapping> {
-        if let Ok(FileBackend::Cached(cache)) = self.clone_file() {
-            Some(SharedMapping::cached(cache))
-        } else {
-            None
-        }
+        self.data_snapshot()
+            .ok()?
+            .cached_mapping()
+            .ok()?
+            .map(SharedMapping::cached)
     }
 
     fn flags(&self) -> NodeFlags {
@@ -554,4 +599,112 @@ fn write_loop_info64(
         info.lo_encrypt_key,
     )?;
     Ok(user.write_field(current, offset_of!(loop_info64, lo_init), info.lo_init)?)
+}
+
+#[cfg(all(test, axtest))]
+mod tests {
+    use alloc::sync::Arc;
+
+    use ax_fs_ng::file::{OpenOptions, OpenedFileIo};
+    use axfs_ng_vfs::{CreateAttr, CreateSpec, Mountpoint, NodePermission};
+
+    use super::*;
+    use crate::device::DeviceOpen;
+
+    #[axtest::axtest]
+    fn prepared_loop_stack_retains_real_opens_and_revokes_old_snapshots() {
+        let root = Mountpoint::new_root(&axfs_backends::memory::tmpfs()).root_location();
+        let location = root
+            .create(
+                "image",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o600), 0, 0),
+            )
+            .unwrap();
+        let image = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open_loc(location)
+            .unwrap()
+            .into_file()
+            .unwrap();
+        image.set_len(4096).unwrap();
+        image.write_at(b"base".as_slice(), 0).unwrap();
+        let native = FileDataHandle::from_prepared_backing(&image).unwrap();
+        let older = Arc::new(LoopDevice::new(1, DeviceId::new(7, 1)));
+        let older_open = DeviceOpen::new(older.clone(), false).unwrap();
+        assert!(matches!(
+            older_open.clone().prepare_data(),
+            Err(VfsError::NoSuchDeviceOrAddress)
+        ));
+        older
+            .install_binding(
+                FileDataBinding::new(native.clone(), false).unwrap(),
+                [0; 64],
+                0,
+            )
+            .unwrap();
+        let backing = older_open.clone().prepare_data().unwrap();
+        drop(older_open);
+
+        let newer = Arc::new(LoopDevice::new(2, DeviceId::new(7, 2)));
+        newer
+            .install_binding(
+                FileDataBinding::new(backing, false).unwrap(),
+                [0; 64],
+                LO_FLAGS_AUTOCLEAR as u32,
+            )
+            .unwrap();
+        let newer_open = DeviceOpen::new(newer.clone(), false).unwrap();
+        let snapshot = newer_open.clone().prepare_data().unwrap();
+        drop(newer_open);
+        assert_eq!(older.state.lock().openers, 1);
+        assert_eq!(newer.state.lock().openers, 1);
+        let mut bytes = [0; 4];
+        assert_eq!(snapshot.read_at(&mut bytes, 0), Ok(4));
+        assert_eq!(&bytes, b"base");
+
+        older
+            .state
+            .lock()
+            .binding_mut()
+            .unwrap()
+            .set_flags(LO_FLAGS_READ_ONLY as u32);
+        assert_eq!(
+            snapshot.write_at(b"nest", 0),
+            Err(VfsError::ReadOnlyFilesystem)
+        );
+        older.state.lock().binding_mut().unwrap().set_flags(0);
+        assert_eq!(snapshot.write_at(b"nest", 0), Ok(4));
+        assert_eq!(image.read_at(&mut bytes[..], 0), Ok(4));
+        assert_eq!(&bytes, b"nest");
+
+        older.clear_binding().unwrap();
+        assert!(matches!(
+            older.data_snapshot(),
+            Err(VfsError::NoSuchDeviceOrAddress)
+        ));
+        assert_eq!(
+            snapshot.read_at(&mut bytes, 0),
+            Err(VfsError::NoSuchDeviceOrAddress)
+        );
+        assert!(matches!(
+            older.install_binding(
+                FileDataBinding::new(native.clone(), false).unwrap(),
+                [0; 64],
+                0,
+            ),
+            Err(VfsError::ResourceBusy)
+        ));
+        // Only the snapshot retains the real open of newer, whose binding
+        // retains the real open of older. Both closes drain outside locks.
+        drop(snapshot);
+        assert_eq!(newer.state.lock().openers, 0);
+        assert!(newer.state.lock().binding.is_none());
+        assert_eq!(older.state.lock().openers, 0);
+        assert!(older.state.lock().binding.is_none());
+        older
+            .install_binding(FileDataBinding::new(native, false).unwrap(), [0; 64], 0)
+            .unwrap();
+    }
 }

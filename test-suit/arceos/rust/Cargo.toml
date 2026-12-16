@@ -107,7 +107,7 @@ debug-panic-path = ["ax-std", "dep:axbacktrace", "ax-std/backtrace", "ax-std/fs"
 display-basic = ["ax-std", "dep:ax-graphics", "ax-driver/virtio-gpu", "ax-std/display"]
 eventfd-epoll = ["ax-std", "ax-std/fd", "dep:libc"]
 exception-breakpoint = ["ax-std"]
-lockdep-baseline = ["ax-std", "dep:axfs-ng-vfs", "ax-std/alloc"]
+lockdep-baseline = ["ax-std", "dep:axfs-ramfs", "dep:axfs-ng-vfs", "ax-std/alloc"]
 lockdep-detect = [
     "ax-std",
     "dep:axfs-ng-vfs",
@@ -137,6 +137,7 @@ ax-ipi = { workspace = true, optional = true }
 ax-memory-addr.workspace = true
 ax-std = { workspace = true, optional = true, features = ["default"] }
 axbacktrace = { workspace = true, optional = true }
+axfs-ramfs = { workspace = true, optional = true }
 axfs-ng-vfs = { workspace = true, optional = true }
 intel-itco-watchdog = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
