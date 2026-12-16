@@ -15,7 +15,7 @@ use ax_std::os::arceos::task::{
 };
 use axpoll::{IoEvents, PollRegistration, PollSource, Pollable, RegistrationMode};
 use linux_raw_sys::{
-    general::{O_RDONLY, O_WRONLY, PIPEFS_MAGIC, S_IFIFO},
+    general::{O_RDONLY, O_RDWR, O_WRONLY, PIPEFS_MAGIC, S_IFIFO},
     ioctl::FIONREAD,
 };
 use ringbuf::{
@@ -24,7 +24,7 @@ use ringbuf::{
 };
 use starry_signal::{SignalInfo, Signo};
 
-use super::{FileLike, InodeKey, Kstat, StatfsIdentity};
+use super::{File, FileLike, InodeKey, Kstat, StatfsIdentity};
 use crate::{
     StarryError, StarryResult,
     file::{IoDst, IoSrc},
@@ -40,6 +40,8 @@ const RING_BUFFER_INIT_SIZE: usize = 65536; // 64 KiB
 const RING_BUFFER_MAX_SIZE: usize = 1024 * 1024; // 1 MiB
 
 const PIPE_BUF: usize = PAGE_SIZE_4K;
+
+static NEXT_PIPE_INODE: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(feature = "qperf-metrics")]
 static PIPE_READ_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -537,7 +539,15 @@ impl Drop for PipeWaitSet {
     }
 }
 
+struct AnonymousPipeInode {
+    ino: u64,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
 struct Shared {
+    anonymous_inode: Option<AnonymousPipeInode>,
     state: Mutex<PipeState>,
     // One coherent Linux-style READ_ONCE view of data, capacity, and peers.
     readiness: AtomicU64,
@@ -604,9 +614,10 @@ fn pipe_write_reader_wake_due(
 }
 
 impl Shared {
-    fn new(state: PipeState) -> Self {
+    fn new(state: PipeState, anonymous_inode: Option<AnonymousPipeInode>) -> Self {
         let readiness = state.readiness();
         Self {
+            anonymous_inode,
             state: Mutex::new(state),
             readiness: AtomicU64::new(readiness.0),
             wait_rx: PipeWaitSet::new(),
@@ -824,7 +835,49 @@ pub struct Pipe {
     access: PipeAccess,
     shared: Arc<Shared>,
     non_blocking: AtomicBool,
-    named: Option<named::NamedFile>,
+    named: Option<Arc<File>>,
+    // A nonblocking reader opened without a writer reports HUP only after
+    // a writer has opened at least once.
+    initial_writer_generation: Option<u64>,
+}
+
+/// An anonymous pipe reference which does not keep a reader or writer open.
+pub(crate) struct AnonymousPipePath(Arc<Shared>);
+
+impl AnonymousPipePath {
+    pub(crate) fn reopen(&self, task: &crate::task::UserTaskRef, flags: u32) -> StarryResult<Pipe> {
+        Pipe::open_channel(task, self.0.clone(), None, flags)
+    }
+
+    pub(crate) fn stat(&self) -> Kstat {
+        anonymous_pipe_stat(&self.0)
+    }
+
+    pub(crate) fn path(&self) -> Cow<'static, str> {
+        anonymous_pipe_path(&self.0)
+    }
+}
+
+fn anonymous_pipe_stat(shared: &Shared) -> Kstat {
+    let inode = shared
+        .anonymous_inode
+        .as_ref()
+        .expect("anonymous pipe inode");
+    Kstat {
+        ino: inode.ino,
+        mode: inode.mode,
+        uid: inode.uid,
+        gid: inode.gid,
+        ..Default::default()
+    }
+}
+
+fn anonymous_pipe_path(shared: &Shared) -> Cow<'static, str> {
+    let inode = shared
+        .anonymous_inode
+        .as_ref()
+        .expect("anonymous pipe inode");
+    format!("pipe:[{}]", inode.ino).into()
 }
 
 impl Drop for Pipe {
@@ -854,41 +907,41 @@ impl Drop for Pipe {
 }
 
 impl Pipe {
+    #[cfg(test)]
     pub fn new() -> (Pipe, Pipe) {
+        Self::new_owned((0, 0))
+    }
+
+    pub(crate) fn new_owned((uid, gid): (u32, u32)) -> (Pipe, Pipe) {
         let mut state = PipeState::empty();
         state.add_endpoint(PipeAccess::ReadWrite);
-        let shared = Arc::new(Shared::new(state));
+        let inode = AnonymousPipeInode {
+            ino: NEXT_PIPE_INODE.fetch_add(1, Ordering::Relaxed),
+            uid,
+            gid,
+            mode: S_IFIFO | 0o600,
+        };
+        let shared = Arc::new(Shared::new(state, Some(inode)));
         let read_end = Pipe {
             access: PipeAccess::Read,
             shared: shared.clone(),
             non_blocking: AtomicBool::new(false),
             named: None,
+            initial_writer_generation: None,
         };
         let write_end = Pipe {
             access: PipeAccess::Write,
             shared,
             non_blocking: AtomicBool::new(false),
             named: None,
+            initial_writer_generation: None,
         };
         (read_end, write_end)
     }
 
-    /// Opens another file description for the same pipe endpoint.
-    ///
-    /// Unlike `dup`, reopening `/proc/self/fd/<n>` creates independent file
-    /// status flags while retaining the same underlying pipe buffer. The
-    /// endpoint count must therefore be incremented so closing either file
-    /// description cannot prematurely report EOF or a broken pipe.
-    pub(crate) fn reopen(&self, non_blocking: bool) -> Pipe {
+    pub(crate) fn anonymous_path(&self) -> AnonymousPipePath {
         debug_assert!(self.named.is_none());
-        self.shared
-            .update_state(|state| state.add_endpoint(self.access));
-        Pipe {
-            access: self.access,
-            shared: self.shared.clone(),
-            non_blocking: AtomicBool::new(non_blocking),
-            named: None,
-        }
+        AnonymousPipePath(self.shared.clone())
     }
 
     pub const fn is_read(&self) -> bool {
@@ -1105,6 +1158,7 @@ impl Pipe {
             shared: self.shared.clone(),
             non_blocking: AtomicBool::new(self.nonblocking()),
             named: None,
+            initial_writer_generation: None,
         }
     }
 
@@ -1117,6 +1171,7 @@ impl Pipe {
             shared: self.shared.clone(),
             non_blocking: AtomicBool::new(self.nonblocking()),
             named: None,
+            initial_writer_generation: None,
         }
     }
 
@@ -1373,10 +1428,7 @@ impl FileLike for Pipe {
         if let Some(file) = self.named_file() {
             return file.stat();
         }
-        Ok(Kstat {
-            mode: S_IFIFO | if self.is_read() { 0o444 } else { 0o222 },
-            ..Default::default()
-        })
+        Ok(anonymous_pipe_stat(&self.shared))
     }
 
     fn inode_key(&self) -> Option<InodeKey> {
@@ -1387,7 +1439,7 @@ impl FileLike for Pipe {
         if let Some(file) = self.named_file() {
             return file.path();
         }
-        format!("pipe:[{}]", self as *const _ as usize).into()
+        anonymous_pipe_path(&self.shared)
     }
 
     fn open_flags(&self) -> u32 {
@@ -1395,7 +1447,11 @@ impl FileLike for Pipe {
             return file.open_flags()
                 & !(linux_raw_sys::general::O_NONBLOCK | linux_raw_sys::general::O_APPEND);
         }
-        if self.is_read() { O_RDONLY } else { O_WRONLY }
+        match self.access {
+            PipeAccess::Read => O_RDONLY,
+            PipeAccess::Write => O_WRONLY,
+            PipeAccess::ReadWrite => O_RDWR,
+        }
     }
 
     fn append(&self) -> bool {
@@ -1441,11 +1497,7 @@ impl Pollable for Pipe {
     fn poll(&self) -> IoEvents {
         // Linux reports POLLOUT when the pipe has a free PIPE_BUF-sized slot,
         // independently of whether the reader has already closed.
-        let (readiness, suppress_hup) = if let Some(generation) = self
-            .named
-            .as_ref()
-            .and_then(|named| named.initial_writer_generation)
-        {
+        let (readiness, suppress_hup) = if let Some(generation) = self.initial_writer_generation {
             // Peer presence and its generation must describe the same instant:
             // mixing snapshots could report HUP as the first writer arrives.
             let state = self.shared.state.lock();

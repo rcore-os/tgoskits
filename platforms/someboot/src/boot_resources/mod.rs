@@ -209,7 +209,9 @@ macro_rules! declare_boot_resources {
 mod allocation;
 #[cfg(not(target_os = "uefi"))]
 mod intervals;
-#[cfg(all(feature = "boot-resources", target_os = "uefi"))]
+#[cfg(all(feature = "boot-resources", efi, not(target_os = "uefi")))]
+pub(crate) use allocation::discard_static_plan;
+#[cfg(all(feature = "efi-handoff", target_os = "uefi"))]
 pub(crate) use allocation::firmware::boot_services_active;
 #[cfg(all(
     feature = "boot-resources",
@@ -226,7 +228,7 @@ pub(crate) use allocation::prepare_inherited_plan;
 ))]
 pub(crate) use allocation::retained_resources;
 #[cfg(all(feature = "boot-resources", target_os = "uefi"))]
-pub use allocation::{Allocation, reserve};
+pub use allocation::{Allocation, reserve, reserve_image};
 #[cfg(all(feature = "boot-resources", efi, not(target_os = "uefi")))]
 pub(crate) use allocation::{boot_snapshots, prepare_static_plan};
 #[cfg(not(target_os = "uefi"))]

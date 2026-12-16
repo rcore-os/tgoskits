@@ -8,13 +8,18 @@ use std::{
 use anyhow::{Context, bail, ensure};
 use clap::{Args, Subcommand};
 
-use crate::support::process::ProcessExt;
+use crate::support::{ovmf::OvmfFirmware, process::ProcessExt};
+
+mod esp_qemu;
 
 pub(crate) const AXLOADER_PACKAGE: &str = "axloader";
 pub(crate) const AXLOADER_BIN: &str = "axloader";
 pub(crate) const LAUNCHER_BIN: &str = "axloader-launcher";
 pub(crate) const DEFAULT_UEFI_TARGET: &str = "x86_64-unknown-uefi";
 pub(crate) const LOONGARCH64_UEFI_TARGET: &str = "loongarch64-unknown-uefi";
+const RISCV64_UEFI_TARGET: &str = "riscv64-unknown-uefi";
+const PE_MACHINE_RISCV64: u16 = 0x5064;
+const ELF_MACHINE_RISCV64: u16 = 243;
 const PE_MACHINE_X86_64: u16 = 0x8664;
 const PE_MACHINE_LOONGARCH64: u16 = 0x6264;
 const PE32_PLUS_MAGIC: u16 = 0x020b;
@@ -30,7 +35,8 @@ const SHT_RELA: u32 = 4;
 const SHT_REL: u32 = 9;
 const SHT_RELR: u32 = 19;
 const SHF_ALLOC: u64 = 2;
-const R_LARCH_RELATIVE: u32 = 3;
+// R_LARCH_RELATIVE and R_RISCV_RELATIVE share the same encoding.
+const ELF_RELATIVE: u32 = 3;
 const ELF64_WORD_SIZE: u64 = 8;
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
@@ -53,7 +59,7 @@ pub struct ArgsTest {
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum TestCommand {
-    /// Run axloader host checks and persistent QEMU FAT scenarios
+    /// Run host checks and the target's QEMU boot scenarios
     Qemu(ArgsTestQemu),
 }
 
@@ -124,14 +130,41 @@ fn build_with_context(
         args.release || !args.debug,
         false,
     )
+    .map(|_| ())
 }
 
 async fn test_with_context(
     workspace: &crate::context::WorkspaceContext,
     args: ArgsTest,
 ) -> anyhow::Result<()> {
-    match args.command {
-        TestCommand::Qemu(args) => crate::test::ota::test_qemu(workspace, args).await,
+    let TestCommand::Qemu(args) = args.command;
+    let local = args.target == RISCV64_UEFI_TARGET;
+    ensure!(
+        !local || !args.server_only,
+        "--server-only requires an OTA target"
+    );
+    let firmware = match (args.firmware_code, args.firmware_vars) {
+        (Some(code), Some(vars)) => Some(OvmfFirmware::from_paths(code, vars)?),
+        (None, None) => None,
+        _ => bail!("--firmware-code and --firmware-vars must be supplied together"),
+    };
+    run_cargo(
+        workspace.root(),
+        workspace.target_dir(),
+        ["test", "-p", AXLOADER_PACKAGE, "--all-targets"],
+    )?;
+    run_loader_check(workspace.root(), workspace.target_dir(), &args.target)?;
+    let loader = run_loader_build(
+        workspace.root(),
+        workspace.target_dir(),
+        &args.target,
+        true,
+        !local,
+    )?;
+    if local {
+        esp_qemu::test(workspace, &loader, firmware).await
+    } else {
+        crate::test::ota::test_direct_ota(workspace, &args.target, args.server_only, firmware).await
     }
 }
 
@@ -162,13 +195,13 @@ pub(crate) fn run_loader_check(
     command.exec()
 }
 
-pub(crate) fn run_loader_build(
+fn run_loader_build(
     workspace_root: &Path,
     target_dir: &Path,
     target: &str,
     release: bool,
     inject_202_write_failure: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PathBuf> {
     let plan = LoaderBuildPlan::for_target(target)?;
     let mut args = vec![
         "build".to_string(),
@@ -178,16 +211,20 @@ pub(crate) fn run_loader_build(
         plan.cargo_target.clone(),
         "--bin".to_string(),
         AXLOADER_BIN.to_string(),
-        "--bin".to_string(),
-        LAUNCHER_BIN.to_string(),
-        "--features".to_string(),
-        if inject_202_write_failure {
-            "uefi-launcher,qemu-fail-202-write"
-        } else {
-            "uefi-launcher"
-        }
-        .to_string(),
     ];
+    if target != RISCV64_UEFI_TARGET {
+        args.extend([
+            "--bin".into(),
+            LAUNCHER_BIN.into(),
+            "--features".into(),
+            if inject_202_write_failure {
+                "uefi-launcher,qemu-fail-202-write"
+            } else {
+                "uefi-launcher"
+            }
+            .into(),
+        ]);
+    }
     args.extend(plan.cargo_args.iter().cloned());
     append_target_rustflags(&mut args, &plan);
     if release {
@@ -204,26 +241,21 @@ pub(crate) fn run_loader_build(
 
     let profile = if release { "release" } else { "debug" };
     let output_dir = target_dir.join(target).join(profile);
-    let (loader_relocations, launcher_relocations) = if plan.convert_elf {
-        (
-            Some(convert_elf_to_efi(&output_dir, AXLOADER_BIN)?),
-            Some(convert_elf_to_efi(&output_dir, LAUNCHER_BIN)?),
-        )
-    } else {
-        (None, None)
-    };
-    validate_efi(
-        &output_dir.join(format!("{AXLOADER_BIN}.efi")),
-        plan.pe_machine,
-        plan.strict_loong_pe,
-        loader_relocations.as_deref(),
-    )?;
-    validate_efi(
-        &output_dir.join(format!("{LAUNCHER_BIN}.efi")),
-        plan.pe_machine,
-        plan.strict_loong_pe,
-        launcher_relocations.as_deref(),
-    )
+    for binary in [AXLOADER_BIN, LAUNCHER_BIN] {
+        if binary == LAUNCHER_BIN && target == RISCV64_UEFI_TARGET {
+            continue;
+        }
+        let relocations = plan
+            .elf_machine
+            .map(|machine| convert_elf_to_efi(&output_dir, binary, machine))
+            .transpose()?;
+        validate_efi(
+            &output_dir.join(format!("{binary}.efi")),
+            plan.pe_machine,
+            relocations.as_deref(),
+        )?;
+    }
+    Ok(output_dir.join(format!("{AXLOADER_BIN}.efi")))
 }
 
 struct LoaderBuildPlan {
@@ -231,9 +263,8 @@ struct LoaderBuildPlan {
     cargo_args: Vec<String>,
     rustflags: Vec<String>,
     env: HashMap<String, String>,
-    convert_elf: bool,
+    elf_machine: Option<u16>,
     pe_machine: u16,
-    strict_loong_pe: bool,
 }
 
 impl LoaderBuildPlan {
@@ -244,21 +275,24 @@ impl LoaderBuildPlan {
                 cargo_args: Vec::new(),
                 rustflags: Vec::new(),
                 env: HashMap::new(),
-                convert_elf: false,
+                elf_machine: None,
                 pe_machine: PE_MACHINE_X86_64,
-                strict_loong_pe: false,
             }),
-            LOONGARCH64_UEFI_TARGET => {
+            LOONGARCH64_UEFI_TARGET | RISCV64_UEFI_TARGET => {
+                let (elf, pe) = if target == RISCV64_UEFI_TARGET {
+                    (ELF_MACHINE_RISCV64, PE_MACHINE_RISCV64)
+                } else {
+                    (ELF_MACHINE_LOONGARCH64, PE_MACHINE_LOONGARCH64)
+                };
                 let resolved = crate::build::bare_build_target_for(target)
-                    .context("LoongArch UEFI target resolver returned no target")?;
+                    .context("UEFI target resolver returned no target")?;
                 Ok(Self {
                     cargo_target: resolved.target,
                     cargo_args: resolved.cargo_args,
                     rustflags: resolved.rustflags,
                     env: resolved.env,
-                    convert_elf: true,
-                    pe_machine: PE_MACHINE_LOONGARCH64,
-                    strict_loong_pe: true,
+                    elf_machine: Some(elf),
+                    pe_machine: pe,
                 })
             }
             _ => bail!("unsupported axloader UEFI target `{target}`"),
@@ -286,14 +320,14 @@ fn append_target_rustflags(args: &mut Vec<String>, plan: &LoaderBuildPlan) {
     args.push(format!("target.{target_key}.rustflags={rustflags}"));
 }
 
-fn convert_elf_to_efi(output_dir: &Path, binary: &str) -> anyhow::Result<Vec<u64>> {
+fn convert_elf_to_efi(output_dir: &Path, binary: &str, machine: u16) -> anyhow::Result<Vec<u64>> {
     let elf = output_dir.join(binary);
     ensure!(
         elf.is_file(),
         "cargo did not produce ELF at {}",
         elf.display()
     );
-    let relocations = validate_loong_elf(&elf)?;
+    let relocations = validate_loader_elf(&elf, machine)?;
     let efi = output_dir.join(format!("{binary}.efi"));
     let mut command = StdCommand::new(llvm_objcopy()?);
     command.args(["-O", "binary"]).arg(&elf).arg(&efi);
@@ -303,7 +337,7 @@ fn convert_elf_to_efi(output_dir: &Path, binary: &str) -> anyhow::Result<Vec<u64
     Ok(relocations)
 }
 
-fn validate_loong_elf(path: &Path) -> anyhow::Result<Vec<u64>> {
+fn validate_loader_elf(path: &Path, machine: u16) -> anyhow::Result<Vec<u64>> {
     let image = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     ensure!(
         image.len() >= 64,
@@ -322,11 +356,11 @@ fn validate_loong_elf(path: &Path) -> anyhow::Result<Vec<u64>> {
     );
     ensure!(
         read_u16(&image, 16)? == ELF_TYPE_DYN,
-        "{}: LoongArch UEFI image must be ET_DYN",
+        "{}: UEFI image must be ET_DYN",
         path.display()
     );
     ensure!(
-        read_u16(&image, 18)? == ELF_MACHINE_LOONGARCH64,
+        read_u16(&image, 18)? == machine,
         "{}: unexpected ELF machine",
         path.display()
     );
@@ -416,7 +450,7 @@ fn validate_loong_elf(path: &Path) -> anyhow::Result<Vec<u64>> {
                     let target = read_u64(&image, relocation)?;
                     let info = read_u64(&image, relocation + 8)?;
                     ensure!(
-                        info as u32 == R_LARCH_RELATIVE && info >> 32 == 0,
+                        info as u32 == ELF_RELATIVE && info >> 32 == 0,
                         "{}: unsupported ELF relocation type",
                         path.display()
                     );
@@ -503,7 +537,6 @@ fn llvm_objcopy() -> anyhow::Result<PathBuf> {
 fn validate_efi(
     path: &Path,
     expected_machine: u16,
-    strict_loong: bool,
     relocation_targets: Option<&[u64]>,
 ) -> anyhow::Result<()> {
     let image = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
@@ -574,10 +607,10 @@ fn validate_efi(
         "{}: invalid PE alignment",
         path.display()
     );
-    if strict_loong {
+    if relocation_targets.is_some() {
         ensure!(
             read_u64(&image, optional + 24)? == 0,
-            "{}: LoongArch EFI ImageBase must be zero",
+            "{}: Self-relocating EFI ImageBase must be zero",
             path.display()
         );
         let directory_count = read_u32(&image, optional + 108)?;
@@ -592,7 +625,7 @@ fn validate_efi(
             ensure!(
                 read_u32(&image, optional + 112 + 5 * 8)? == 0
                     && read_u32(&image, optional + 112 + 5 * 8 + 4)? == 0,
-                "{}: LoongArch EFI base relocations are unsupported",
+                "{}: Self-relocating EFI base relocations are unsupported",
                 path.display()
             );
         }

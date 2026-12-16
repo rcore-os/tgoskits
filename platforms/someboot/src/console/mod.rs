@@ -47,18 +47,6 @@ pub const CONSOLE_IRQ_RX_READY: u32 = 1 << 0;
 pub const CONSOLE_IRQ_RX_ERROR: u32 = 1 << 1;
 pub const CONSOLE_IRQ_OVERRUN: u32 = 1 << 2;
 
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-pub(crate) fn early_mmio() -> Option<MemoryDescriptor> {
-    with_boot_console(|console| match console.output {
-        EarlyConsole::Serial {
-            resource: SerialResource::Mmio { paddr, len },
-            ..
-        } => early_mmio_region(paddr, len),
-        _ => None,
-    })
-    .flatten()
-}
-
 pub(crate) fn early_mmio_region(paddr: usize, len: usize) -> Option<MemoryDescriptor> {
     let align = page_size();
     let start = paddr & !(align - 1);

@@ -82,6 +82,10 @@ impl EventFd {
 }
 
 impl FileLike for EventFd {
+    fn open_flags(&self) -> u32 {
+        linux_raw_sys::general::O_RDWR
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Pseudo(
             linux_raw_sys::general::ANON_INODE_FS_MAGIC,

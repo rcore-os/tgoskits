@@ -2,8 +2,8 @@ use alloc::{borrow::Cow, boxed::Box, string::ToString, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, Location, MetadataUpdate, NodeOps, NodePermission, Reference,
-    SpecialNodeKind, VfsResult,
+    DeviceId, DirEntry, Location, MetadataUpdate, NamespaceAccess, NodeOps, NodePermission,
+    Reference, SpecialNodeKind, VfsResult,
 };
 use flatten_objects::FlattenObjects;
 
@@ -51,10 +51,13 @@ const PTY_SLOTS: usize = 16;
 /// PTY index space and mount options owned by one devpts filesystem instance.
 pub(crate) struct PtsInstance {
     options: DevPtsOptions,
-    table: RawSpinLock<FlattenObjects<Arc<DeviceNode>, PTY_SLOTS>>,
-    /// Slaves that outlived their master: the node is gone, the index is not
-    /// yet free.
-    hidden: RawSpinLock<[bool; PTY_SLOTS]>,
+    table: RawSpinLock<FlattenObjects<Slave, PTY_SLOTS>>,
+}
+
+/// A closed master hides its slave without freeing the index until last close.
+struct Slave {
+    node: Arc<DeviceNode>,
+    hidden: bool,
 }
 
 impl PtsInstance {
@@ -62,28 +65,27 @@ impl PtsInstance {
         Arc::new(Self {
             options,
             table: RawSpinLock::new(FlattenObjects::new()),
-            hidden: RawSpinLock::new([false; PTY_SLOTS]),
         })
     }
 
     /// Linux devpts_pty_kill() removes the node when the master closes, even
     /// while the slave is still open.
     pub(crate) fn hide_slave(&self, index: u32) {
-        if let Some(hidden) = self.hidden.lock_irqsave().get_mut(index as usize) {
-            *hidden = true;
+        if let Some(slave) = self.table.lock_irqsave().get_mut(index as usize) {
+            slave.hidden = true;
         }
     }
 
-    /// Frees the index once neither end of the pty is open.
     pub(crate) fn release_slave(&self, index: u32) {
-        let removed = {
-            let mut table = self.table.lock_irqsave();
-            if let Some(hidden) = self.hidden.lock_irqsave().get_mut(index as usize) {
-                *hidden = false;
-            }
-            table.remove(index as usize)
-        };
+        let removed = self.table.lock_irqsave().remove(index as usize);
         drop(removed);
+    }
+
+    fn visible_slave(&self, name: &str) -> Option<Arc<DeviceNode>> {
+        let index = name.parse::<usize>().ok()?;
+        let table = self.table.lock_irqsave();
+        let slave = table.get(index)?;
+        (!slave.hidden).then(|| slave.node.clone())
     }
 
     pub(crate) fn add_slave(&self, fs: Arc<SimpleFs>, pty: Arc<PtyDriver>) -> StarryResult<u32> {
@@ -103,12 +105,16 @@ impl PtsInstance {
 
         let mut table = self.table.lock_irqsave();
         let pty_number = table
-            .add(device)
+            .add(Slave {
+                node: device,
+                hidden: false,
+            })
             .map_err(|_| StarryError::TooManyOpenFiles)? as u32;
         terminal.pty_number.store(pty_number, Ordering::Release);
         table
             .get(pty_number as usize)
             .unwrap()
+            .node
             .set_device_id(DeviceId::new(136, pty_number));
         Ok(pty_number)
     }
@@ -162,22 +168,31 @@ impl PtsDir {
 impl SimpleDirOps for PtsDir {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
         let mut names = Vec::from([Cow::Borrowed("ptmx")]);
-        let hidden = *self.instance.hidden.lock_irqsave();
+        let table = self.instance.table.lock_irqsave();
         names.extend(
-            self.instance
-                .table
-                .lock_irqsave()
+            table
                 .ids()
-                .filter(|&id| !hidden[id])
-                .map(|it| Cow::Owned(it.to_string())),
+                .filter(|&i| !table.get(i).unwrap().hidden)
+                .map(|i| Cow::Owned(i.to_string())),
         );
         Box::new(names.into_iter())
     }
 
-    fn is_cacheable(&self) -> bool {
-        // A freed index is handed to the next pty, so a cached entry would
-        // still name the previous pty's slave.
-        false
+    fn is_cacheable_child(&self, name: &str) -> bool {
+        name == "ptmx"
+    }
+
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        name: &str,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        let expected = expected.downcast::<DeviceNode>()?;
+        Ok(self
+            .instance
+            .visible_slave(name)
+            .is_some_and(|node| Arc::ptr_eq(&node, &expected)))
     }
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
@@ -188,26 +203,10 @@ impl SimpleDirOps for PtsDir {
                 .map(DeviceNode::into_ops);
         }
 
-        let id = name
-            .parse::<usize>()
-            .map_err(|_| StarryError::InvalidData)?;
-        if self
-            .instance
-            .hidden
-            .lock_irqsave()
-            .get(id)
-            .copied()
-            .unwrap_or(false)
-        {
-            return Err(StarryError::NotFound.into());
-        }
         let pty = self
             .instance
-            .table
-            .lock_irqsave()
-            .get(id)
-            .ok_or(StarryError::NotFound)?
-            .clone();
+            .visible_slave(name)
+            .ok_or(StarryError::NotFound)?;
         Ok(pty.into_ops())
     }
 }

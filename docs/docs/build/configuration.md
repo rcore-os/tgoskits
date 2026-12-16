@@ -106,7 +106,7 @@ DWARF = "y"
 | `log` | `Warn` | 转成 `AX_LOG=<小写级别>` |
 | `max_cpu_num` | 无 | 写入 `SMP`；大于 1 时显式增加 `smp` 能力；0 非法 |
 | `rustflags` | `[]` | 每项为一个完整 rustc 参数；在 std/no_std Cargo 配置生成后，追加到当前有效来源，不做 shell 展开 |
-| `[runtime]` | 各项均未指定 | `task_stack_size` 控制任务栈字节数，`scheduler_tick_ms` 控制调度 tick 毫秒数，`nohz_full` 选择允许按需停 tick 的逻辑 CPU |
+| `[runtime]` | 各项均未指定 | `task_stack_size` 控制任务栈字节数，`scheduler_tick_ms` 控制调度 tick 毫秒数，`nohz_full` 选择允许按需停 tick 的逻辑 CPU，`exclusive_cpu_pool` 和 `housekeeping_cpus` 定义宿主资源分区 |
 | `[env]` | 空表 | 原样加入 Cargo 环境；保留的日志和 runtime 参数必须使用 typed 字段 |
 
 根级 `rustflags` 复用 `append_cargo_rustflags()`：没有显式环境覆盖时保留 target 配置中的栈保护、调试和链接参数。显式 `CARGO_ENCODED_RUSTFLAGS` 或 `RUSTFLAGS` 仍按 Cargo 的原优先级覆盖配置来源，追加项进入该有效来源，不会自动恢复被遮蔽的默认值。需要在默认参数之上扩展时使用根级数组；完整契约见 [axbuild 构建参数追加](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/axbuild-rustflags.md)。
@@ -118,6 +118,17 @@ DWARF = "y"
 scheduler_tick_ms = 10
 nohz_full = "4-7"
 ```
+
+`runtime.exclusive_cpu_pool` 使用同样的逻辑 CPU 列表语法，保留给持有 `ExclusiveCpuLease` 的任务。AArch64 SMP 宿主支持该配置。省略 `runtime.housekeeping_cpus` 时，所有共享 CPU 可处理宿主管理工作。显式指定时必须选择非空共享子集，并包含启动 CPU。启用独占池不会改变按需停 tick 的配置。
+
+```toml
+[runtime]
+exclusive_cpu_pool = "4-7"
+housekeeping_cpus = "0-3"
+nohz_full = "4-7"
+```
+
+独占域复用相同的调度策略并独立计算预算。宿主内核可通过 `TaskSystemConfig::with_exclusive_rt_bandwidth()` 为独占域指定 RT 周期和预算。默认继承共享域参数。
 
 当前支持使用稳定调度时钟的 AArch64，SMP 还需支持调度 IPI。配置支持逻辑编号 0 至 127，构建和启动时分别检查 CPU 容量和实际拓扑。清空列表即可恢复原来的周期策略。
 

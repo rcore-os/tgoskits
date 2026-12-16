@@ -17,9 +17,9 @@ default = []
 host-test = ["ax-sync/host-test"]
 
 [dependencies]
-log = "0.4.19"
-paste = "1.0.15"
-tock-registers = "0.10.0"
+log.workspace = true
+paste.workspace = true
+tock-registers.workspace = true
 bit = "0.1.1"
 # The PIT keeps its task-side host-timer registration behind a sleepable
 # `ax_sync::Mutex`: registering or cancelling a host timer may allocate or wait,

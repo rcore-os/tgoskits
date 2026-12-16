@@ -144,6 +144,8 @@ open07
 open11
 open_tree01
 openat01
+openat201
+openat202
 openat203
 pause02
 personality01
@@ -224,6 +226,7 @@ socketpair02
 splice01
 stat02
 statfs02
+statfs03
 statx12
 sync_file_range01
 sysinfo01

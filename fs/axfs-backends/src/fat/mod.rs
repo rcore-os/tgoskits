@@ -7,7 +7,7 @@ mod probe;
 mod util;
 
 use alloc::{boxed::Box, string::String, sync::Arc};
-use core::cell::UnsafeCell;
+use core::cell::{Ref, RefCell, RefMut};
 
 use ax_block::{BlockDevice, BlockResult, VolumePermissions, block::BlockRegion};
 use ax_fs_ng::{
@@ -41,7 +41,7 @@ impl BlockFilesystemBackend for VfatBackend {
         device: Box<dyn BlockDevice>,
         region: BlockRegion,
         readonly: bool,
-        _cache: Arc<dyn CacheHost>,
+        cache: Arc<dyn CacheHost>,
         permissions: Option<VolumePermissions>,
     ) -> VfsResult<Filesystem> {
         if readonly && let Some(permissions) = &permissions {
@@ -49,7 +49,7 @@ impl BlockFilesystemBackend for VfatBackend {
                 .restrict_read_only()
                 .map_err(block_error_to_vfs_error)?;
         }
-        FatFilesystem::mount(domain, device, region, permissions)
+        FatFilesystem::mount(domain, device, region, cache, permissions)
     }
 }
 
@@ -92,32 +92,26 @@ impl fatfs::Seek for SeekableDisk {
     }
 }
 
-/// A reference to an object within a filesystem.
-pub(crate) struct FsRef<T> {
-    inner: UnsafeCell<Option<T>>,
-}
+/// The filesystem lock serializes all cursor access. A removed entry has
+/// no cursor, even if a caller still retains an unpinned VFS node.
+struct FsRef<T>(RefCell<Option<T>>);
 
 impl<T> FsRef<T> {
-    pub fn new(inner: T) -> Self {
-        Self {
-            inner: UnsafeCell::new(Some(inner)),
-        }
+    fn new(inner: T) -> Self {
+        Self(RefCell::new(Some(inner)))
     }
 
-    pub fn borrow<'a>(&self, _fs: &'a FatFilesystemInner) -> &'a T {
-        // SAFETY: The filesystem guard serializes access to the cursor.
-        // Its owning node retains the filesystem and `take` requires exclusive access.
-        unsafe { (*self.inner.get()).as_ref().expect("live FAT cursor") }
+    fn borrow<'a>(&'a self, _fs: &'a FatFilesystemInner) -> VfsResult<Ref<'a, T>> {
+        Ref::filter_map(self.0.borrow(), Option::as_ref)
+            .map_err(|_| axfs_ng_vfs::VfsError::NotFound)
     }
 
-    #[allow(clippy::mut_from_ref)]
-    pub fn borrow_mut<'a>(&self, _fs: &'a FatFilesystemInner) -> &'a mut T {
-        // SAFETY: The filesystem guard serializes access to the cursor.
-        // Its owning node retains the filesystem and `take` requires exclusive access.
-        unsafe { (*self.inner.get()).as_mut().expect("live FAT cursor") }
+    fn borrow_mut<'a>(&'a self, _fs: &'a FatFilesystemInner) -> VfsResult<RefMut<'a, T>> {
+        RefMut::filter_map(self.0.borrow_mut(), Option::as_mut)
+            .map_err(|_| axfs_ng_vfs::VfsError::NotFound)
     }
 
-    pub fn take(&mut self) -> T {
-        self.inner.get_mut().take().expect("live FAT cursor")
+    fn replace(&self, _fs: &FatFilesystemInner, next: Option<T>) {
+        drop(self.0.replace(next));
     }
 }

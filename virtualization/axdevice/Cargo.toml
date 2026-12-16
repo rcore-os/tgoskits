@@ -14,7 +14,7 @@ license = "Apache-2.0"
 host-test = ["ax-sync/host-test"]
 
 [dependencies]
-log = "0.4"
+log.workspace = true
 # Ordinary device state uses the task-sleepable `ax_sync::Mutex`, which is
 # gated behind `ax-sync/sleep`; the native provider is supplied by the kernel
 # runtime and a host test provider by the packages' test support modules.
@@ -37,5 +37,5 @@ harness = false
 ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
 ax-crate-interface = { workspace = true }
 divan = "0.1.21"
-paste = "1.0"
+paste.workspace = true
 rand = { version = "0.10", features = ["std_rng"] }
