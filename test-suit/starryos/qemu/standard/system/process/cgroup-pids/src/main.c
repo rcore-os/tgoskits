@@ -37,6 +37,8 @@ static int fail_count;
 #define NESTED_CHILD_PATH NESTED_PARENT_PATH "/nested-child"
 #define DELEGATE_PATH CGROUP2_PATH "/nsdelegate"
 #define DELEGATE_LIMIT DELEGATE_PATH "/pids.max"
+#define DELEGATE_CONTROL DELEGATE_PATH "/cgroup.subtree_control"
+#define DELEGATE_LEAF DELEGATE_PATH "/leaf"
 #define CLONE_STACK_SIZE (64 * 1024)
 #define CLONE_INTO_CGROUP (1ULL << 33)
 
@@ -157,6 +159,42 @@ static void expect_write_errno(const char *path, const char *value,
     CHECK(result == -1 && saved_errno == expected_errno, msg);
 }
 
+static int check_outside_migration(uid_t opener, int expected_errno)
+{
+    /* The parent is visible by PID but its cgroup is outside our delegation.
+     * Both openers can write the leaf; only root can write the common ancestor.
+     * Always issue the write as root to exercise the descriptor's credentials. */
+    pid_t parent = getppid();
+    char pid[32];
+    snprintf(pid, sizeof(pid), "%ld", (long)parent);
+    if (parent <= 0 || seteuid(opener) != 0) {
+        perror("prepare delegated migration opener");
+        return 1;
+    }
+    int fd = open(DELEGATE_LEAF "/cgroup.procs", O_WRONLY | O_CLOEXEC);
+    if (fd < 0 || seteuid(0) != 0) {
+        perror("open writable delegated cgroup.procs and restore root");
+        return 1;
+    }
+    ssize_t result = write(fd, pid, strlen(pid));
+    int saved_errno = errno;
+    close(fd);
+    if (result != -1 || saved_errno != expected_errno) {
+        fprintf(stderr, "FAIL | outside migration expected errno=%d (result=%zd, errno=%d)\n",
+                expected_errno, result, saved_errno);
+        return 1;
+    }
+    if (read_number(PRE_ENABLE_PATH "/cgroup.procs") != parent ||
+        read_number(PRE_ENABLE_PATH "/pids.current") != 1 ||
+        read_number(DELEGATE_LEAF "/cgroup.procs") != getpid() ||
+        read_number(DELEGATE_LEAF "/pids.current") != 1 ||
+        read_number(DELEGATE_LEAF "/pids.peak") != 1) {
+        fprintf(stderr, "FAIL | denied migration changed membership or task charges\n");
+        return 1;
+    }
+    return 0;
+}
+
 static int check_delegated_limit(void)
 {
     if (write_text(DELEGATE_PATH "/cgroup.procs", "0") != 0 ||
@@ -190,7 +228,41 @@ static int check_delegated_limit(void)
         fprintf(stderr, "FAIL | rejected write changed the delegated root limit\n");
         return 1;
     }
-    return 0;
+
+    /* Keep the namespace root fixed but empty of direct members before +pids. */
+    if (write_text(DELEGATE_LEAF "/cgroup.procs", "0") != 0) {
+        perror("move into the delegated leaf");
+        return 1;
+    }
+    errno = 0;
+    if (write_text(DELEGATE_CONTROL, "+unknown") != -1 || errno != EINVAL) {
+        fprintf(stderr, "FAIL | delegated root must reject an unknown controller with EINVAL\n");
+        return 1;
+    }
+    if (access(DELEGATE_LEAF "/pids.max", F_OK) != -1 || errno != ENOENT) {
+        fprintf(stderr, "FAIL | delegated leaf exposes pids.max before +pids\n");
+        return 1;
+    }
+    if (write_text(DELEGATE_CONTROL, "+pids") != 0) {
+        perror("enable pids at the delegated root");
+        return 1;
+    }
+    if (read_text(DELEGATE_CONTROL, value, sizeof(value)) < 0 ||
+        strcmp(value, "pids\n") != 0) {
+        fprintf(stderr, "FAIL | delegated root must report pids enabled\n");
+        return 1;
+    }
+    if (write_text(DELEGATE_LEAF "/pids.max", "32") != 0 ||
+        read_text(DELEGATE_LEAF "/pids.max", value, sizeof(value)) < 0 ||
+        strcmp(value, "32\n") != 0) {
+        fprintf(stderr, "FAIL | delegated leaf must gain a writable pids.max\n");
+        return 1;
+    }
+    if (chmod(DELEGATE_LEAF "/cgroup.procs", 0666) != 0) {
+        perror("allow both migration openers to write the leaf");
+        return 1;
+    }
+    return check_outside_migration(1000, EACCES) || check_outside_migration(0, ENOENT);
 }
 
 static void test_nsdelegate_limit(void)
@@ -207,6 +279,12 @@ static void test_nsdelegate_limit(void)
         CHECK(result == 0, "initial namespace can write the test cgroup limit");
         if (result == 0) {
             expect_text(DELEGATE_LIMIT, "64\n", "authorized limit is readable");
+            result = mkdir(DELEGATE_LEAF, 0755);
+            CHECK(result == 0, "create leaf below the delegated root");
+        }
+        if (result == 0) {
+            CHECK(write_text(PRE_ENABLE_PATH "/cgroup.procs", "0") == 0,
+                  "place the parent outside the delegated subtree");
             pid_t child = fork();
             if (child == 0) {
                 _exit(check_delegated_limit());
@@ -220,8 +298,11 @@ static void test_nsdelegate_limit(void)
             }
             CHECK(child > 0 && waited == child && WIFEXITED(status) &&
                       WEXITSTATUS(status) == 0,
-                  "nsdelegate root pids.max is readable but rejects a write without changing");
+                  "nsdelegate protects root pids.max, allows +pids and checks migration DAC before scope");
             expect_text(DELEGATE_LIMIT, "64\n", "parent reads unchanged limit");
+            CHECK(write_text(CGROUP2_PATH "/cgroup.procs", "0") == 0,
+                  "return the parent to the hierarchy root");
+            CHECK(rmdir(DELEGATE_LEAF) == 0, "remove the delegated leaf");
         }
         CHECK(mount(NULL, CGROUP2_PATH, NULL, MS_REMOUNT, "") == 0,
               "restore the test mount options");

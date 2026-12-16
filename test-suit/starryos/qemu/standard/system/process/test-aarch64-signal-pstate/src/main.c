@@ -4,13 +4,19 @@
 #include <signal.h>
 #include <stdint.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
 
 #define SIGNAL_ENTRY_NZCV UINT64_C(0x60000000)
 #define SIGNAL_RETURN_NZCV UINT64_C(0x90000000)
 #define SIGNAL_MODE_DAIF_NZCV UINT64_C(0xf00003df)
+#define PSTATE_MODE_EL1H 0x5
+#define PSTATE_IRQ_MASK (1 << 7)
+
 static volatile sig_atomic_t signal_pstate_matches;
+static volatile sig_atomic_t invalid_bits;
+static volatile sig_atomic_t marker_fd;
 
 static void signal_pstate_handler(int signo, siginfo_t *info, void *opaque)
 {
@@ -21,7 +27,50 @@ static void signal_pstate_handler(int signo, siginfo_t *info, void *opaque)
 
     signal_pstate_matches =
         (pstate & SIGNAL_MODE_DAIF_NZCV) == SIGNAL_ENTRY_NZCV;
-    ctx->uc_mcontext.pstate = SIGNAL_RETURN_NZCV;
+    ctx->uc_mcontext.pstate = SIGNAL_RETURN_NZCV | invalid_bits;
+    /* A fault before the handler edits the frame is not a rejection. */
+    if (invalid_bits != 0 && write(marker_fd, "!", 1) != 1) {
+        _exit(1);
+    }
+}
+
+static void check_invalid_pstate(sig_atomic_t bits, const char *description)
+{
+    int marker[2];
+    if (pipe(marker) != 0) {
+        CHECK(0, "create PSTATE handler marker pipe");
+        return;
+    }
+
+    pid_t child = fork();
+    if (child == 0) {
+        close(marker[0]);
+        marker_fd = marker[1];
+        invalid_bits = bits;
+        if (syscall(SYS_tgkill, getpid(), gettid(), SIGUSR1) != 0) {
+            _exit(2);
+        }
+        _exit(42); /* Unexpectedly resumed after rt_sigreturn. */
+    }
+    close(marker[1]);
+    if (child < 0) {
+        close(marker[0]);
+        CHECK(0, "fork a child for invalid PSTATE");
+        return;
+    }
+
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    char byte;
+    int edited = waited == child && read(marker[0], &byte, 1) == 1 && byte == '!';
+    close(marker[0]);
+    char message[192];
+    snprintf(message, sizeof(message), "%s (edited=%d, wait status=0x%x)",
+             description, edited, waited == child ? (unsigned int)status : ~0u);
+    CHECK(edited && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV, message);
 }
 
 static void check_signal_pstate(pid_t pid, pid_t tid)
@@ -66,6 +115,10 @@ static void check_signal_pstate(pid_t pid, pid_t tid)
           "signal frame exports native EL0 PSTATE with DAIF clear and live NZCV");
     CHECK(observed == SIGNAL_RETURN_NZCV,
           "rt_sigreturn restores the handler's legal NZCV");
+
+    /* Children inherit the same handler and unblocked SIGUSR1. */
+    check_invalid_pstate(PSTATE_MODE_EL1H, "rt_sigreturn rejects EL1h with SIGSEGV");
+    check_invalid_pstate(PSTATE_IRQ_MASK, "rt_sigreturn rejects DAIF.I with SIGSEGV");
 }
 
 int main(void)

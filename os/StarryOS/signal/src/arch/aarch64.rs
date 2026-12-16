@@ -29,12 +29,9 @@ fn signal_pstate(spsr: u64) -> u64 {
     spsr & !(PSTATE_RES0 | PSTATE_SS | PSTATE_DAIF)
 }
 
-fn validate_signal_pstate(pstate: u64) -> SignalResult<u64> {
+fn validate_signal_pstate(pstate: u64) -> Option<u64> {
     let pstate = pstate & !(PSTATE_RES0 | PSTATE_SS);
-    if pstate & (PSTATE_MODE | PSTATE_DAIF) != 0 {
-        return Err(malformed_frame());
-    }
-    Ok(pstate)
+    (pstate & (PSTATE_MODE | PSTATE_DAIF) == 0).then_some(pstate)
 }
 
 core::arch::global_asm!(
@@ -83,8 +80,16 @@ impl MContext {
         }
     }
 
+    // Linux restore_sigframe has loaded regs->sp before validating PSTATE
+    // and FPSIMD. Report that address without installing the rejected frame.
+    fn invalid_frame(&self) -> SignalError {
+        SignalError::InvalidFrame {
+            saved_sp: self.sp as usize,
+        }
+    }
+
     pub fn restore(&self, uctx: &mut UserContext) -> SignalResult<()> {
-        let pstate = validate_signal_pstate(self.pstate)?;
+        let pstate = validate_signal_pstate(self.pstate).ok_or_else(|| self.invalid_frame())?;
         uctx.x = self.regs;
         uctx.sp = self.sp;
         uctx.elr = self.pc;
@@ -179,42 +184,42 @@ impl SignalFpState {
         let mut fpsimd = None;
         loop {
             if reserved.len() - offset < CONTEXT_HEADER_SIZE {
-                return Err(malformed_frame());
+                return Err(mcontext.invalid_frame());
             }
             if !offset.is_multiple_of(RECORD_ALIGNMENT) {
-                return Err(malformed_frame());
+                return Err(mcontext.invalid_frame());
             }
             let magic = read_u32(reserved, offset);
             let size = read_u32(reserved, offset + 4) as usize;
             if magic == 0 {
                 // The list ends with an empty terminator record.
                 if size != 0 {
-                    return Err(malformed_frame());
+                    return Err(mcontext.invalid_frame());
                 }
                 break;
             }
             if reserved.len() - offset < size {
-                return Err(malformed_frame());
+                return Err(mcontext.invalid_frame());
             }
             match magic {
                 FPSIMD_MAGIC => {
                     if fpsimd.is_some() || size != FPSIMD_CONTEXT_SIZE {
-                        return Err(malformed_frame());
+                        return Err(mcontext.invalid_frame());
                     }
                     fpsimd = Some(offset);
                 }
                 ESR_MAGIC => {}
                 // Unknown extensions are rejected instead of being guessed at.
-                _ => return Err(malformed_frame()),
+                _ => return Err(mcontext.invalid_frame()),
             }
             if size < CONTEXT_HEADER_SIZE || !size.is_multiple_of(RECORD_ALIGNMENT) {
-                return Err(malformed_frame());
+                return Err(mcontext.invalid_frame());
             }
             offset += size;
         }
 
         let Some(fpsimd) = fpsimd else {
-            return Err(malformed_frame());
+            return Err(mcontext.invalid_frame());
         };
         let mut state = FpState {
             fpsr: read_u32(reserved, fpsimd + FPSIMD_FPSR_OFFSET),
@@ -243,15 +248,6 @@ impl Default for SignalFpState {
 
 /// FPSIMD image to install after `rt_sigreturn` decoded a valid frame.
 pub type SignalFpRestore = FpState;
-
-/// Rejects an unusable AArch64 signal frame.
-///
-/// Linux returns `-EINVAL` from `restore_sigframe` and then injects SIGSEGV
-/// from `rt_sigreturn`. `SignalError` has no frame variant, so the rejection
-/// reuses the user-memory error the x86_64 payload decoder also reports.
-fn malformed_frame() -> SignalError {
-    SignalError::from(crate::VmError::BadAddress)
-}
 
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     let mut value = [0u8; 4];

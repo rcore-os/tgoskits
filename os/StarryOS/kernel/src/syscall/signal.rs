@@ -7,7 +7,7 @@ use linux_raw_sys::general::{
     SS_ONSTACK, kernel_sigaction, siginfo, timespec,
 };
 #[cfg(target_arch = "aarch64")]
-use starry_signal::{SEGV_ACCERR, SEGV_MAPERR};
+use starry_signal::{SEGV_ACCERR, SEGV_MAPERR, SignalError};
 use starry_signal::{SignalInfo, SignalSet, SignalStack, Signo};
 
 #[cfg(target_arch = "aarch64")]
@@ -503,17 +503,16 @@ pub fn sys_rt_sigreturn(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // Linux validates the frame stack pointer before reading the frame and
-        // treats every unusable frame the same way, so the read only happens
-        // for an aligned pointer.
-        let restored = if uctx.sp().is_multiple_of(SIGFRAME_ALIGNMENT) {
-            Some(current.as_thread().signal().restore(&mut user_memory, uctx))
-        } else {
-            None
-        };
-        match restored {
-            Some(Ok(state)) => ax_runtime::thread::replace_current_user_fp_state(state)?,
-            _ => return sigreturn_badframe(current, uctx),
+        let frame_sp = uctx.sp();
+        if !frame_sp.is_multiple_of(SIGFRAME_ALIGNMENT) {
+            return sigreturn_badframe(current, uctx, frame_sp);
+        }
+        match current.as_thread().signal().restore(&mut user_memory, uctx) {
+            Ok(state) => ax_runtime::thread::replace_current_user_fp_state(state)?,
+            Err(SignalError::InvalidFrame { saved_sp }) => {
+                return sigreturn_badframe(current, uctx, saved_sp);
+            }
+            Err(_) => return sigreturn_badframe(current, uctx, frame_sp),
         }
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -531,7 +530,7 @@ const SIGFRAME_ALIGNMENT: usize = 16;
 /// Reports the SIGSEGV Linux injects for a rejected `rt_sigreturn` frame.
 ///
 /// Linux `badframe` never turns a rejected frame into a syscall error: it
-/// reports SIGSEGV at the frame stack pointer and returns 0. Delivery must
+/// reports SIGSEGV at the saved SP if decoded, or the frame SP if not. Delivery must
 /// happen before userspace resumes, so the restart guard armed by
 /// `block_next_signal` is consumed first.
 ///
@@ -543,9 +542,9 @@ const SIGFRAME_ALIGNMENT: usize = 16;
 fn sigreturn_badframe(
     current: &crate::task::UserTaskRef,
     uctx: &mut UserContext,
+    fault_address: usize,
 ) -> crate::StarryResult<isize> {
     let _ = current.as_thread().unblock_next_signal_check();
-    let fault_address = uctx.sp();
     let code = frame_fault_code(current, fault_address);
     raise_signal_fatal(
         SignalInfo::new_fault(Signo::SIGSEGV, code, fault_address),
@@ -556,8 +555,7 @@ fn sigreturn_badframe(
 
 /// Classifies a rejected signal frame the way Linux `arm64_notify_segfault` does.
 ///
-/// The reported address is the frame's stack pointer, and Linux distinguishes a
-/// present mapping (`SEGV_ACCERR`) from an unmapped address (`SEGV_MAPERR`).
+/// Classify the same address sent to userspace as `si_addr`.
 #[cfg(target_arch = "aarch64")]
 fn frame_fault_code(current: &crate::task::UserTaskRef, fault_address: usize) -> i32 {
     let Ok(aspace) = current.as_thread().proc_data.pin_aspace() else {

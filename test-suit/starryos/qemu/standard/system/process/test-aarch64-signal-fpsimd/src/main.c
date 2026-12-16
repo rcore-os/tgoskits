@@ -22,6 +22,7 @@
 #include "test_framework.h"
 
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -341,6 +342,8 @@ enum bad_frame_case {
 #define BADFRAME_FPCR (1u << 25)
 
 static volatile sig_atomic_t active_bad_frame_case;
+static _Atomic uintptr_t bad_frame_saved_sp;
+_Static_assert(ATOMIC_LONG_LOCK_FREE == 2, "signal handlers require lock-free SP access");
 
 static void bad_frame_handler(int signo, siginfo_t *info, void *opaque)
 {
@@ -364,6 +367,7 @@ static void bad_frame_handler(int signo, siginfo_t *info, void *opaque)
         /* Drop the record so the list is just its terminator. */
         write_u32(reserved, 0);
         write_u32(reserved + 4, 0);
+        bad_frame_saved_sp = context->uc_mcontext.sp;
         break;
     case BAD_FRAME_DUPLICATE:
         /* A second FPSIMD record, with the terminator moved behind it. */
@@ -437,12 +441,19 @@ static void badframe_segv_handler(int signo, siginfo_t *info, void *opaque)
     uint64_t fpcr;
     int kept;
 
-    (void)signo;
-    (void)info;
     (void)opaque;
     __asm__ volatile("mrs %0, fpsr\n\tmrs %1, fpcr" : "=r"(fpsr), "=r"(fpcr));
     kept = ((uint32_t)fpsr & BADFRAME_FPSR) == BADFRAME_FPSR &&
            ((uint32_t)fpcr & BADFRAME_FPCR) == BADFRAME_FPCR;
+    /* Linux reads the interrupted SP before rejecting the FPSIMD record.
+     * It points into the mapped stack, not at the handler's return frame. */
+    uintptr_t saved_sp = bad_frame_saved_sp;
+    if (signo != SIGSEGV || !info || !saved_sp || (uintptr_t)info->si_addr != saved_sp) {
+        _exit(2);
+    }
+    if (info->si_code != SEGV_ACCERR) {
+        _exit(3);
+    }
     _exit(kept ? 0 : 1);
 }
 
@@ -483,7 +494,7 @@ static void check_rejected_frame_keeps_live_fp(void)
 
     waited = waitpid(child, &status, 0);
     snprintf(message, sizeof(message),
-             "rejected frame keeps the live FP control state (wait status=0x%x)",
+             "rejected frame keeps live FP and reports saved SP with SEGV_ACCERR (wait status=0x%x)",
              (unsigned int)(waited == child ? status : -1));
     CHECK(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, message);
 }

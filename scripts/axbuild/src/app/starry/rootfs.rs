@@ -101,9 +101,14 @@ async fn prepare_default_qemu_app_rootfs(
         return Ok(PreparedAppRootfs::borrowed(rootfs_path.to_path_buf()));
     }
 
-    let default_rootfs =
-        rootfs::ensure_rootfs_in_tmp_dir(workspace_root, target_dir, arch, target).await?;
-    let run = create_default_app_rootfs_run(workspace_root, app, &default_rootfs, rootfs_path)?;
+    let config = crate::image::config::ImageConfig::read_config(workspace_root, target_dir)?;
+    let run = {
+        let (base, _lock) =
+            rootfs::pull_locked_rootfs(workspace_root, arch, target, &config).await?;
+        create_default_app_rootfs_run(workspace_root, app, &base, rootfs_path)?
+    };
+    // Both host prebuilds and guest-only apps need the selected mirror.
+    rootfs::prepare_app_rootfs_image(workspace_root, &run.rootfs_path)?;
     if let Some(prebuild_path) = app.prebuild_path.as_deref() {
         inject::set_directory_owner_and_mode(&run.rootfs_path, "/root", 0, 0, 0o700)?;
         reset_dir(&run.staging_root)?;
@@ -155,10 +160,6 @@ fn create_default_app_rootfs_run(
     })?;
     let rootfs_path = directory.path().join(image_name);
     copy_file_fast(default_rootfs, &rootfs_path)?;
-    // A host prebuild may unpack the image to run apk, while other apps fetch
-    // packages after boot. Apply the mirror before either path sees the copy,
-    // without leaving a per-invocation mirror in the shared Alpine cache.
-    rootfs::ensure_apk_region_in_rootfs(&rootfs_path)?;
 
     Ok(DefaultAppRootfsRun {
         staging_root: directory.path().join("staging-root"),
@@ -266,55 +267,5 @@ mod tests {
         drop(second);
         assert!(!first_dir.exists());
         assert!(!second_dir.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn default_app_rootfs_applies_apk_mirror_to_every_run_copy() {
-        let workspace = tempfile::tempdir().unwrap();
-        let root = workspace.path();
-        let fixture = root.join("fixture");
-        fs::create_dir_all(fixture.join("etc/apk")).unwrap();
-        let baked_repositories = "# distro sources\n\
-            https://baked-mirror.invalid/alpine/v3.23/main\n\
-            https://baked-mirror.invalid/alpine/v3.23/community\n";
-        fs::write(fixture.join("etc/apk/repositories"), baked_repositories).unwrap();
-        let image = root.join("rootfs-riscv64-alpine.img");
-        fs::File::create(&image).unwrap().set_len(16 << 20).unwrap();
-        assert!(
-            Command::new("mkfs.ext4")
-                .args(["-q", "-F", "-d"])
-                .arg(&fixture)
-                .arg(&image)
-                .status()
-                .unwrap()
-                .success()
-        );
-
-        let mirror = crate::starry::apk::apk_mirror_from_env().unwrap();
-        let expected = format!("# distro sources\n{mirror}/v3.23/main\n{mirror}/v3.23/community\n");
-        for prebuild_path in [None, Some(root.join("prebuild.sh"))] {
-            let app = StarryAppCase {
-                name: "fixture".to_string(),
-                kind: super::super::types::StarryAppKind::Qemu,
-                case_dir: root.to_path_buf(),
-                prebuild_path,
-                requires: Vec::new(),
-                benchmark: false,
-            };
-            let run = create_default_app_rootfs_run(root, &app, &image, &image).unwrap();
-            let repositories = "/etc/apk/repositories";
-            assert_ne!(run.rootfs_path, image);
-            assert_eq!(
-                inject::read_text_file(&run.rootfs_path, repositories).unwrap(),
-                Some(expected.clone())
-            );
-            assert_eq!(
-                inject::read_text_file(&image, repositories)
-                    .unwrap()
-                    .as_deref(),
-                Some(baked_repositories)
-            );
-        }
     }
 }

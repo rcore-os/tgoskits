@@ -200,6 +200,8 @@ impl StarryError {
             Self::Errno(errno) => *errno,
             Self::Vm(error) => vm_errno(*error),
             Self::Signal(SignalError::UserMemory(error)) => vm_errno(*error),
+            #[cfg(target_arch = "aarch64")]
+            Self::Signal(SignalError::InvalidFrame { .. }) => Errno::EFAULT,
             Self::Signal(SignalError::NoMemory) => Errno::ENOMEM,
             Self::Mm(error) => mm_errno(*error),
             Self::Vfs(error) => vfs_errno(*error),

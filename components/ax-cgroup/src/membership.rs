@@ -367,16 +367,18 @@ fn migrate_process(
     authorize: impl FnOnce(Option<&CgroupNode>) -> CgroupResult<()>,
 ) -> CgroupResult<()> {
     let mut state = state()?.lock_irqsave();
+    let old_path = ancestry(old);
+    let target_path = ancestry(target);
+    let (old_unique, target_unique) = unique_paths(&old_path, &target_path);
+    // Linux cgroup_procs_write_permission checks the common ancestor's
+    // write permission before revealing whether an endpoint is out of scope.
+    authorize(old_path.get(old_unique.len()).map(Arc::as_ref))?;
     if scopes
         .iter()
         .any(|root| !(at_or_below(old, root) && at_or_below(target, root)))
     {
         return Err(CgroupError::NotFound);
     }
-    let old_path = ancestry(old);
-    let target_path = ancestry(target);
-    let (old_unique, target_unique) = unique_paths(&old_path, &target_path);
-    authorize(old_path.get(old_unique.len()).map(Arc::as_ref))?;
 
     if state.has_pending_task(process_id) {
         return Err(CgroupError::ResourceBusy);
@@ -745,6 +747,12 @@ mod tests {
         );
         assert_eq!(
             membership.migrate_authorized(pid, src.clone(), &[], |_| false),
+            Err(CgroupError::PermissionDenied),
+        );
+        // The source is outside the destination's delegated subtree, but
+        // the common ancestor's write permission is checked first.
+        assert_eq!(
+            membership.migrate_authorized(pid, dst.clone(), &[&common, &dst], may_write),
             Err(CgroupError::PermissionDenied),
         );
         common.update_procs_permissions(Some(0o664), Some((0, 42)));
