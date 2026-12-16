@@ -9,6 +9,6 @@ license.workspace = true
 [dependencies]
 axfs-ng-vfs.workspace = true
 ax-sync = { workspace = true, features = ["sleep"] }
-hashbrown = "0.16"
+hashbrown.workspace = true
 log.workspace = true
-slab = { version = "0.4", default-features = false }
+slab.workspace = true
