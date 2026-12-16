@@ -1,6 +1,7 @@
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::{
     hint::spin_loop,
+    mem::ManuallyDrop,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -144,8 +145,35 @@ struct CoreSubmitState {
     current_start: usize,
     current_number: usize,
     current_int_mask: u32,
-    completed: usize,
     inflight: bool,
+}
+
+/// A failed call may leave one published chunk on each active core.
+/// Dropping the device cannot prove that its DMA has stopped.
+pub(super) struct UnfinishedSubmission {
+    states: Vec<CoreSubmitState>,
+    imports: ManuallyDrop<Vec<Box<dyn Send + Sync>>>,
+    faulted: bool,
+}
+
+impl CoreSubmitState {
+    fn poll(&mut self, core: &crate::registers::RknpuCore) -> Result<Option<u32>, RknpuError> {
+        let status = rknpu_fuzz_status(core.pc().interrupt_status.get());
+        if status == 0 {
+            return Ok(None);
+        }
+        if status != self.current_int_mask {
+            warn!(
+                "rknpu core {} status={status:#x}, expected {:#x}",
+                self.core_idx, self.current_int_mask
+            );
+            return Err(RknpuError::TaskError);
+        }
+        core.pc().clean_interrupts();
+        mbarrier::mb();
+        self.inflight = false;
+        Ok(Some(status))
+    }
 }
 
 /// A monotonic deadline shared by all polling phases of one submission.
@@ -259,6 +287,7 @@ impl Rknpu {
         tasks: &mut [RknpuTask],
         clock: &mut impl FnMut() -> u64,
     ) -> Result<(), RknpuError> {
+        self.reap_submission()?;
         if args.flags & 1 << 1 > 0 {
             debug!("Nonblock task");
         }
@@ -310,7 +339,6 @@ impl Rknpu {
                 current_start: 0,
                 current_number: 0,
                 current_int_mask: 0,
-                completed: 0,
                 inflight: false,
             });
         }
@@ -344,6 +372,62 @@ impl Rknpu {
             );
         }
 
+        // A zero mask cannot distinguish completion from a quiet engine.
+        // Validate every chunk before publishing the first core's command.
+        for state in &states {
+            for chunk in
+                tasks[state.task_iter..state.task_end].chunks(self.data.max_submit_number as usize)
+            {
+                if chunk.last().is_none_or(|task| task.int_mask == 0) {
+                    return Err(RknpuError::InvalidParameter);
+                }
+            }
+        }
+
+        let imports = self.gem.begin_imports()?;
+        let result = self.run_chunks(&mut states, args, tasks, clock);
+        if states.iter().any(|state| state.inflight) {
+            self.unfinished = Some(UnfinishedSubmission {
+                states,
+                imports: ManuallyDrop::new(imports),
+                faulted: result != Err(RknpuError::Timeout),
+            });
+        }
+        result
+    }
+
+    /// Retire only chunks already published before a timeout. Never start
+    /// remaining work or deliver a second result for the interrupted call.
+    pub fn reap_submission(&mut self) -> Result<(), RknpuError> {
+        let Some(submission) = self.unfinished.as_mut() else {
+            return Ok(());
+        };
+        if submission.faulted {
+            return Err(RknpuError::TaskError);
+        }
+        for state in submission.states.iter_mut().filter(|state| state.inflight) {
+            match state.poll(&self.base[state.core_idx]) {
+                Ok(Some(_)) => (),
+                Ok(None) => return Err(RknpuError::DeviceBusy),
+                Err(error) => {
+                    submission.faulted = true;
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(done) = self.unfinished.take() {
+            drop(ManuallyDrop::into_inner(done.imports));
+        }
+        Ok(())
+    }
+
+    fn run_chunks(
+        &mut self,
+        states: &mut [CoreSubmitState],
+        args: &mut RknpuSubmit,
+        tasks: &mut [RknpuTask],
+        clock: &mut impl FnMut() -> u64,
+    ) -> Result<(), RknpuError> {
         let deadline = SubmitDeadline::from_timeout(clock(), args.timeout);
         for state in states.iter_mut() {
             self.clear_pending_interrupts(state.core_idx, deadline, clock)?;
@@ -363,7 +447,7 @@ impl Rknpu {
                 if wait_count.is_multiple_of(RKNPU_SYNC_POLL_LOG_INTERVAL) {
                     warn!(
                         "rknpu submit: still waiting for core_mask={:#x}, polled {} times",
-                        core_mask, wait_count
+                        args.core_mask, wait_count
                     );
                 }
             }
@@ -483,23 +567,9 @@ impl Rknpu {
         args: &mut RknpuSubmit,
         tasks: &mut [RknpuTask],
     ) -> Result<bool, RknpuError> {
-        let status = self.base[state.core_idx].pc().interrupt_status.get();
-        let status = rknpu_fuzz_status(status);
-
-        if status != state.current_int_mask {
-            if status != 0 {
-                warn!(
-                    "rknpu submit: core {} unexpected interrupt status={:#x}, int_mask={:#x}",
-                    state.core_idx, status, state.current_int_mask
-                );
-                return Err(RknpuError::TaskError);
-            }
+        let Some(int_status) = state.poll(&self.base[state.core_idx])? else {
             return Ok(false);
-        }
-
-        let int_status = status;
-        self.base[state.core_idx].pc().clean_interrupts();
-
+        };
         if state.current_number == 0 {
             return Err(RknpuError::InvalidParameter);
         }
@@ -508,12 +578,9 @@ impl Rknpu {
             .get_mut(last_task_index)
             .ok_or(RknpuError::InvalidParameter)?
             .int_status = int_status;
-        state.completed = state.completed.saturating_add(state.current_number);
 
         if state.task_iter < state.task_end {
             self.submit_next_chunk(state, args, tasks)?;
-        } else {
-            state.inflight = false;
         }
 
         Ok(true)
@@ -588,13 +655,18 @@ mod tests {
 
     #[test]
     fn direct_dma_submit_is_rejected_before_hardware_access() {
-        let mut npu = Rknpu::new(
-            &[NonNull::dangling()],
-            crate::RknpuConfig {
-                rknpu_type: crate::RknpuType::Rk3588,
-            },
-            direct_dma(),
-        )
+        let mut registers = [0u32; 0x10000 / size_of::<u32>()];
+        // SAFETY: this aligned register bank outlives the test device and
+        // the direct-domain rejection path never issues a hardware command.
+        let mut npu = unsafe {
+            Rknpu::new(
+                &[NonNull::from(&mut registers).cast()],
+                crate::RknpuConfig {
+                    rknpu_type: crate::RknpuType::Rk3588,
+                },
+                direct_dma(),
+            )
+        }
         .expect("direct DMA is valid for non-submit GEM operations");
         npu.set_iommu_enabled(true);
         assert!(!npu.user_submit_supported());

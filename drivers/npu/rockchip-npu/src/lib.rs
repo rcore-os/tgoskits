@@ -84,6 +84,7 @@ pub enum RknpuAction {
 
 pub struct Rknpu {
     base: Vec<RknpuCore>,
+    unfinished: Option<ioctrl::UnfinishedSubmission>,
     #[allow(dead_code)]
     config: RknpuConfig,
     data: RknpuData,
@@ -98,9 +99,10 @@ impl Rknpu {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `base_addr` is the correctly mapped and
-    /// aligned physical address of the RKNPU register file and that it remains
-    /// valid for the lifetime of the returned structure.
+    /// Each base must denote a distinct, powered, aligned register window for
+    /// the configured NPU. Keep it exclusively mapped for this device and its
+    /// interrupt handlers until all accesses have stopped. No other publisher
+    /// may start commands or reset the cores during that time.
     ///
     /// # Errors
     ///
@@ -110,7 +112,7 @@ impl Rknpu {
     ///
     /// A direct DMA domain is accepted for GEM allocation and mapping, but it
     /// does not enable user-controlled task submission.
-    pub fn new(
+    pub unsafe fn new(
         base_addrs: &[NonNull<u8>],
         config: RknpuConfig,
         dma: DeviceDma,
@@ -121,11 +123,21 @@ impl Rknpu {
         if matches!(dma.info().domain(), dma_api::DmaDomainId::Translated(_)) {
             return Err(RknpuError::IommuError);
         }
+        if base_addrs.is_empty()
+            || base_addrs
+                .iter()
+                .any(|base| !base.cast::<u32>().is_aligned())
+        {
+            return Err(RknpuError::InvalidParameter);
+        }
         let data = RknpuData::new(config.rknpu_type);
 
         Ok(Self {
+            unfinished: None,
             base: base_addrs
                 .iter()
+                // SAFETY: each window has the lifetime and exclusive access
+                // required by this constructor.
                 .map(|&addr| unsafe { RknpuCore::new(addr) })
                 .collect(),
             data,
@@ -381,6 +393,7 @@ impl Rknpu {
     // }
 
     pub fn submit(&mut self, job: &mut Submit) -> Result<(), RknpuError> {
+        self.reap_submission()?;
         self.base[0].submit(&self.data, job)
     }
 
