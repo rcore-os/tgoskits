@@ -144,6 +144,12 @@ pub struct TWaiter<C> {
     finished: Arc<FinishedData<C>>,
 }
 
+impl<C> Drop for TWaiter<C> {
+    fn drop(&mut self) {
+        self.finished.taken.store(false, Ordering::Release);
+    }
+}
+
 impl<C> Future for TWaiter<C> {
     type Output = C;
 
