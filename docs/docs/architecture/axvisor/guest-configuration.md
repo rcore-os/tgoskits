@@ -126,6 +126,8 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 
 配置不直接授予宿主地址。来源默认 `allocated`，位置默认 `fixed`；常见区域只需指定 `gpa` 和 `size`，普通 RAM 默认可读、可写、可执行。
 
+生成客户机设备树时，AxVisor 保留 `[kernel].cmdline` 中显式指定的根分区挂载模式（`ro` 或 `rw`）。省略 `cmdline` 并沿用设备树中已有的 `/chosen/bootargs` 时，仍按原有规则将 `ro` 改为 `rw`。
+
 ```toml
 [kernel]
 memory_regions = [
