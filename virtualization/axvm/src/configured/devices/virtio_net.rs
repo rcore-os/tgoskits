@@ -53,6 +53,9 @@ const INGRESS_MAX_BYTES: usize = 64 * MAX_FRAME_SIZE;
 // loop and work scheduling. An isolated frame or the tail of a burst is flushed
 // as soon as the poll exits, so it never waits for a later arrival.
 const RX_IRQ_BATCH_FRAMES: usize = 16;
+// Bound one poll so continuously replenished ingress cannot hold a vCPU
+// indefinitely. Frames that fail device delivery still consume this budget.
+const RX_POLL_FRAME_BUDGET: usize = 64;
 
 static NEXT_PORT_ID: AtomicUsize = AtomicUsize::new(0);
 static INTERNAL_SWITCH: Mutex<Option<Arc<VirtualSwitch>>> = Mutex::new(None);
@@ -1073,11 +1076,17 @@ impl DmaPollableDeviceOps for VirtioNetRuntimeDevice {
             stats.record_poll_run();
         }
         let mut memory = ScopedDeviceMemory::new(context, grant, stats);
+        let mut polled_frames = 0usize;
         let mut batch_frames = 0usize;
         let mut batch_irq_pending = false;
         let mut irq_failure = None;
+        let mut stopped_for_guest_buffer = false;
 
-        while let Some(frame) = self.endpoint.pop_ingress() {
+        while polled_frames < RX_POLL_FRAME_BUDGET {
+            let Some(frame) = self.endpoint.pop_ingress() else {
+                break;
+            };
+            polled_frames += 1;
             batch_frames += 1;
             let frame_len = frame.len();
             match self.model.receive_frame_with_memory(&frame, &mut memory) {
@@ -1098,6 +1107,7 @@ impl DmaPollableDeviceOps for VirtioNetRuntimeDevice {
                         stats.record_rx_no_guest_buffer(frame_len);
                     }
                     self.endpoint.requeue_ingress(frame);
+                    stopped_for_guest_buffer = true;
                     break;
                 }
                 Err(error) => {
@@ -1118,10 +1128,14 @@ impl DmaPollableDeviceOps for VirtioNetRuntimeDevice {
             }
         }
 
+        let frame_budget_exhausted = polled_frames == RX_POLL_FRAME_BUDGET;
         if irq_failure.is_none() {
             irq_failure = self.flush_rx_irq(&mut batch_irq_pending, stats).err();
         }
-        if irq_failure.is_some() {
+        // A budget-exhausted poll still needs a follow-up when frames remain,
+        // except when the last frame found no guest buffer: waking then would
+        // spin without progress.
+        if irq_failure.is_some() || (frame_budget_exhausted && !stopped_for_guest_buffer) {
             self.endpoint.notify_if_pending_ingress();
         }
 

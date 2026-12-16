@@ -604,6 +604,36 @@ unsafe fn copy_from_guest_segment(mut source: *const u8, destination: &mut [u8])
         source = unsafe { source.add(1) };
         index += 1;
     }
+    let word_count = (destination.len() - index) / VOLATILE_WORD_BYTES;
+    if word_count != 0
+        && (destination[index..].as_ptr() as usize).is_multiple_of(VOLATILE_WORD_ALIGN)
+    {
+        // SAFETY: `destination` is an initialized, exclusively borrowed host
+        // slice and the overlap check above proves it does not alias guest
+        // memory. Every bit pattern is a valid u64, so `align_to_mut` may
+        // expose an aligned u64 view. The guard below requires its prefix to
+        // be empty and its middle slice to cover every complete remaining
+        // word; otherwise no guest access occurs and the fallback loop runs.
+        let (aligned_prefix, aligned_words, _) =
+            unsafe { destination[index..].align_to_mut::<u64>() };
+        if aligned_prefix.is_empty() && aligned_words.len() == word_count {
+            for destination_word in aligned_words {
+                // SAFETY: the caller retained the whole readable segment, and
+                // the head loop left `source` naturally aligned because bytes
+                // remain. Each iteration advances over one of the remaining
+                // complete guest words, so this read is one aligned u64 within
+                // the segment. It remains a distinct volatile access in
+                // ascending order and creates no Rust reference over
+                // concurrently modified guest memory.
+                *destination_word = unsafe { source.cast::<u64>().read_volatile() };
+                // SAFETY: eight bytes just read remain within the validated
+                // segment, so one word of advance stays in bounds or ends at
+                // its end.
+                source = unsafe { source.add(VOLATILE_WORD_BYTES) };
+            }
+            index += word_count * VOLATILE_WORD_BYTES;
+        }
+    }
     while destination.len() - index >= VOLATILE_WORD_BYTES {
         // SAFETY: the head loop left `source` naturally aligned and the loop
         // condition leaves at least one complete eight-byte word readable.
@@ -658,6 +688,33 @@ unsafe fn copy_to_guest_segment(mut destination: *mut u8, source: &[u8]) {
         destination = unsafe { destination.add(1) };
         index += 1;
     }
+    let word_count = (source.len() - index) / VOLATILE_WORD_BYTES;
+    if word_count != 0 && (source[index..].as_ptr() as usize).is_multiple_of(VOLATILE_WORD_ALIGN) {
+        // SAFETY: `source` is an initialized, immutably borrowed host slice and
+        // the overlap check above proves it does not alias guest memory. Every
+        // bit pattern is a valid u64, so `align_to` may expose an aligned u64
+        // view. The guard below requires its prefix to be empty and its middle
+        // slice to cover every complete remaining word; otherwise no guest
+        // access occurs and the fallback loop runs.
+        let (aligned_prefix, aligned_words, _) = unsafe { source[index..].align_to::<u64>() };
+        if aligned_prefix.is_empty() && aligned_words.len() == word_count {
+            for &word in aligned_words {
+                // SAFETY: the caller retained the whole writable segment, and
+                // the head loop left `destination` naturally aligned because
+                // bytes remain. Each iteration advances over one of the
+                // remaining complete guest words, so this store is one aligned
+                // u64 within the segment. It remains a distinct volatile access
+                // in ascending order and creates no Rust reference over
+                // concurrently modified guest memory.
+                unsafe { destination.cast::<u64>().write_volatile(word) };
+                // SAFETY: eight bytes just written remain within the validated
+                // segment, so one word of advance stays in bounds or ends at
+                // its end.
+                destination = unsafe { destination.add(VOLATILE_WORD_BYTES) };
+            }
+            index += word_count * VOLATILE_WORD_BYTES;
+        }
+    }
     while source.len() - index >= VOLATILE_WORD_BYTES {
         let mut word = [0u8; VOLATILE_WORD_BYTES];
         word.copy_from_slice(&source[index..index + VOLATILE_WORD_BYTES]);
@@ -690,6 +747,9 @@ mod tests {
     use crate::{RunId, VmKey};
 
     const BACKING_BYTES: usize = 0x40;
+
+    #[repr(align(8))]
+    struct AlignedHost([u8; BACKING_BYTES]);
 
     fn backing() -> Arc<MemoryBacking> {
         // Retain a real allocation without depending on host paging setup.
@@ -771,6 +831,70 @@ mod tests {
         assert_eq!(&observed[..4], &[0xee; 4]);
         assert_eq!(&observed[4..4 + payload.len()], payload.as_slice());
         assert_eq!(&observed[4 + payload.len()..], &[0xee; 0x14]);
+    }
+
+    #[test]
+    fn copies_words_at_host_and_guest_relative_alignment_boundaries() {
+        let memory = memory_port(vec![mapping(
+            0x1000,
+            BACKING_BYTES,
+            MappingFlags::READ | MappingFlags::WRITE,
+            backing(),
+            0,
+        )]);
+
+        for (guest_offset, host_offset, read_offset, len) in [
+            (0usize, 0, 0, 32),
+            (0, 1, 1, 39),
+            (1, 1, 1, 40),
+            (1, 0, 0, 40),
+            (7, 7, 0, 57),
+            (3, 0, 3, 49),
+        ] {
+            memory
+                .write_bytes(GuestPhysAddr::from(0x1000), &[0xee; BACKING_BYTES])
+                .unwrap();
+            let mut host = AlignedHost([0; BACKING_BYTES]);
+            for (index, byte) in host.0[host_offset..host_offset + len]
+                .iter_mut()
+                .enumerate()
+            {
+                *byte = (index as u8).wrapping_mul(13).wrapping_add(7);
+            }
+            memory
+                .write_bytes(
+                    GuestPhysAddr::from(0x1000 + guest_offset),
+                    &host.0[host_offset..host_offset + len],
+                )
+                .unwrap();
+
+            let mut copy = AlignedHost([0; BACKING_BYTES]);
+            memory
+                .read_bytes(
+                    GuestPhysAddr::from(0x1000 + guest_offset),
+                    &mut copy.0[read_offset..read_offset + len],
+                )
+                .unwrap();
+            assert_eq!(
+                &copy.0[read_offset..read_offset + len],
+                &host.0[host_offset..host_offset + len]
+            );
+
+            let mut observed = AlignedHost([0; BACKING_BYTES]);
+            memory
+                .read_bytes(GuestPhysAddr::from(0x1000), &mut observed.0)
+                .unwrap();
+            assert!(observed.0[..guest_offset].iter().all(|&byte| byte == 0xee));
+            assert_eq!(
+                &observed.0[guest_offset..guest_offset + len],
+                &host.0[host_offset..host_offset + len]
+            );
+            assert!(
+                observed.0[guest_offset + len..]
+                    .iter()
+                    .all(|&byte| byte == 0xee)
+            );
+        }
     }
 
     #[test]

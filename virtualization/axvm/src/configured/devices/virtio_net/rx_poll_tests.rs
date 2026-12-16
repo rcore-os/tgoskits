@@ -26,11 +26,42 @@ const BUFFER_LEN: u32 = 128;
 const FRAME_LEN: usize = 64;
 const MEM_LEN: usize = BUFFER_BASE + QUEUE_SIZE as usize * BUFFER_STRIDE;
 
-struct TestWakeTarget;
+struct TestWakeTarget {
+    fail: AtomicBool,
+    ingress_lock_free: AtomicBool,
+    endpoint: Mutex<Option<Weak<PortEndpoint>>>,
+}
+
+impl TestWakeTarget {
+    fn new() -> Self {
+        Self {
+            fail: AtomicBool::new(false),
+            ingress_lock_free: AtomicBool::new(false),
+            endpoint: Mutex::new(None),
+        }
+    }
+
+    fn set_fail(&self, fail: bool) {
+        self.fail.store(fail, Ordering::Release);
+    }
+}
 
 impl WakeTarget for TestWakeTarget {
     fn notify(&self) -> Result<(), crate::runtime::queue::SignalError> {
-        Ok(())
+        let endpoint = {
+            let slot = self.endpoint.lock().expect("wake endpoint slot poisoned");
+            slot.as_ref().and_then(Weak::upgrade)
+        };
+        if let Some(endpoint) = endpoint
+            && endpoint.try_lock_ingress().is_ok()
+        {
+            self.ingress_lock_free.store(true, Ordering::Release);
+        }
+        if self.fail.load(Ordering::Acquire) {
+            Err(crate::runtime::queue::SignalError::Closed)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -180,6 +211,7 @@ struct RxHarness {
     runtime: Arc<VirtioNetRuntimeDevice>,
     endpoint: Arc<PortEndpoint>,
     sink: Arc<TestIrqSink>,
+    wake: Arc<TestWakeTarget>,
     memory: TestMemory,
     grant: DmaGrant,
 }
@@ -199,14 +231,17 @@ impl RxHarness {
         let mac_reservation = reserve_guest_mac(mac).expect("reserve test guest MAC");
 
         let switch = VirtualSwitch::new();
+        let wake = Arc::new(TestWakeTarget::new());
         let endpoint = PortEndpoint::new(
             port_id,
             mac,
             switch.clone(),
             Some(stats::PortCounters::allocate(None, port_id, 0, mac)),
-            Arc::new(TestWakeTarget),
+            wake.clone(),
         );
         endpoint.activate();
+        *wake.endpoint.lock().expect("wake endpoint slot poisoned") =
+            Some(Arc::downgrade(&endpoint));
 
         let sink = Arc::new(TestIrqSink::new());
         *sink.endpoint.lock().expect("irq endpoint slot poisoned") =
@@ -252,6 +287,7 @@ impl RxHarness {
             runtime,
             endpoint,
             sink,
+            wake,
             memory: TestMemory::new(),
             grant,
         };
@@ -426,6 +462,146 @@ fn rx_poll_flushes_finite_batches_under_continuous_inflow() {
     assert_irq(&harness, batches as u64, batches as u64, 0);
     assert!(!harness.endpoint.has_pending_ingress());
     assert!(harness.sink.ingress_lock_free.load(Ordering::Acquire));
+}
+
+#[test]
+fn rx_poll_frame_budget_stops_continuous_inflow_and_schedules_continuation() {
+    let mut harness = RxHarness::new(RX_POLL_FRAME_BUDGET);
+    harness.enqueue(0x11);
+    harness.inject_after_payload(RX_POLL_FRAME_BUDGET + 8, 0x5a);
+
+    harness.poll().expect("bounded continuous RX poll");
+
+    let snapshot = harness.snapshot();
+    assert_eq!(snapshot.rx.delivered.frames, RX_POLL_FRAME_BUDGET as u64);
+    assert_eq!(snapshot.rx.no_guest_buffer.frames, 0);
+    assert_eq!(snapshot.wake.poll_runs, 1);
+    assert_eq!(snapshot.wake.wake_notify_ok, 1);
+    let delivered_prefix = usize::from(harness.used_idx());
+    assert_eq!(delivered_prefix, RX_POLL_FRAME_BUDGET);
+    let batches = delivered_prefix.div_ceil(RX_IRQ_BATCH_FRAMES);
+    assert_eq!(harness.sink.attempts.load(Ordering::Acquire), batches);
+    assert!(harness.endpoint.has_pending_ingress());
+    assert!(harness.wake.ingress_lock_free.load(Ordering::Acquire));
+    assert_used_prefix(&harness, delivered_prefix);
+}
+
+#[test]
+fn rx_poll_frame_budget_counts_failed_frames_and_preserves_valid_tail() {
+    let mut harness = RxHarness::new(RX_POLL_FRAME_BUDGET);
+    let oversized = std::vec![0xee; MAX_FRAME_SIZE + 1];
+    for _ in 0..RX_POLL_FRAME_BUDGET - 1 {
+        assert!(harness.endpoint.deliver_ingress(&oversized));
+    }
+    harness.enqueue(0x01);
+    harness.enqueue(0x02);
+
+    harness
+        .poll()
+        .expect("poll counts failed frames toward its budget");
+
+    let snapshot = harness.snapshot();
+    assert_eq!(snapshot.rx.delivered.frames, 1);
+    assert_eq!(
+        snapshot.rx.drop_invalid_frame.frames,
+        (RX_POLL_FRAME_BUDGET - 1) as u64
+    );
+    assert_eq!(snapshot.wake.wake_notify_ok, 1);
+    let delivered_prefix = usize::from(harness.used_idx());
+    assert_eq!(delivered_prefix, 1);
+    let first_batches = delivered_prefix.div_ceil(RX_IRQ_BATCH_FRAMES);
+    assert_eq!(harness.sink.attempts.load(Ordering::Acquire), first_batches);
+    assert!(harness.endpoint.has_pending_ingress());
+    assert!(harness.wake.ingress_lock_free.load(Ordering::Acquire));
+
+    harness.poll().expect("retained valid tail is delivered");
+
+    let snapshot = harness.snapshot();
+    let total_delivered = usize::from(harness.used_idx());
+    assert_eq!(snapshot.rx.delivered.frames, total_delivered as u64);
+    assert_eq!(total_delivered, 2);
+    assert_eq!(snapshot.wake.wake_notify_ok, 1);
+    let tail_batches = (total_delivered - delivered_prefix).div_ceil(RX_IRQ_BATCH_FRAMES);
+    assert_eq!(
+        harness.sink.attempts.load(Ordering::Acquire),
+        first_batches + tail_batches
+    );
+    assert_used_prefix(&harness, total_delivered);
+    assert!(!harness.endpoint.has_pending_ingress());
+}
+
+#[test]
+fn rx_poll_frame_budget_exact_empty_tail_does_not_wake() {
+    let mut harness = RxHarness::new(RX_POLL_FRAME_BUDGET);
+    for _ in 0..RX_POLL_FRAME_BUDGET {
+        harness.enqueue(0x01);
+    }
+
+    harness.poll().expect("exact-budget RX poll");
+
+    let snapshot = harness.snapshot();
+    assert_eq!(snapshot.rx.delivered.frames, RX_POLL_FRAME_BUDGET as u64);
+    assert_eq!(snapshot.wake.wake_notifications, 0);
+    let delivered_prefix = usize::from(harness.used_idx());
+    assert_eq!(delivered_prefix, RX_POLL_FRAME_BUDGET);
+    let batches = delivered_prefix.div_ceil(RX_IRQ_BATCH_FRAMES);
+    assert_eq!(harness.sink.attempts.load(Ordering::Acquire), batches);
+    assert_used_prefix(&harness, delivered_prefix);
+    assert!(!harness.endpoint.has_pending_ingress());
+}
+
+#[test]
+fn rx_poll_frame_budget_at_no_guest_buffer_does_not_busy_wake() {
+    let mut harness = RxHarness::new(RX_POLL_FRAME_BUDGET - 1);
+    for _ in 0..RX_POLL_FRAME_BUDGET {
+        harness.enqueue(0x01);
+    }
+
+    harness
+        .poll()
+        .expect("budget lands on missing guest buffer");
+
+    let snapshot = harness.snapshot();
+    assert_eq!(
+        snapshot.rx.delivered.frames,
+        (RX_POLL_FRAME_BUDGET - 1) as u64
+    );
+    assert_eq!(snapshot.rx.no_guest_buffer.frames, 1);
+    assert_eq!(snapshot.wake.wake_notifications, 0);
+    assert_eq!(usize::from(harness.used_idx()), RX_POLL_FRAME_BUDGET - 1);
+    assert!(harness.endpoint.has_pending_ingress());
+
+    harness.publish_rx_buffers(RX_POLL_FRAME_BUDGET - 1, 1);
+    harness
+        .poll()
+        .expect("posted buffer drains the retained tail");
+
+    let snapshot = harness.snapshot();
+    assert_eq!(snapshot.rx.delivered.frames, RX_POLL_FRAME_BUDGET as u64);
+    assert_eq!(snapshot.wake.wake_notifications, 0);
+    assert_used_prefix(&harness, RX_POLL_FRAME_BUDGET);
+    assert!(!harness.endpoint.has_pending_ingress());
+}
+
+#[test]
+fn rx_poll_frame_budget_notify_failure_preserves_completed_frames_and_backlog() {
+    let mut harness = RxHarness::new(RX_POLL_FRAME_BUDGET);
+    for _ in 0..=RX_POLL_FRAME_BUDGET {
+        harness.enqueue(0x01);
+    }
+    harness.wake.set_fail(true);
+
+    harness
+        .poll()
+        .expect("wake failure does not invalidate completed RX work");
+
+    let snapshot = harness.snapshot();
+    assert_eq!(snapshot.rx.delivered.frames, RX_POLL_FRAME_BUDGET as u64);
+    assert_eq!(snapshot.wake.wake_notify_ok, 0);
+    assert_eq!(snapshot.wake.wake_notify_errors, 1);
+    assert_eq!(usize::from(harness.used_idx()), RX_POLL_FRAME_BUDGET);
+    assert!(harness.endpoint.has_pending_ingress());
+    assert!(harness.wake.ingress_lock_free.load(Ordering::Acquire));
 }
 
 #[test]
