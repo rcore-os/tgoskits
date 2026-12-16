@@ -16,6 +16,7 @@ mod domain;
 #[cfg(any(test, target_arch = "riscv64", target_arch = "aarch64"))]
 pub(crate) mod endpoint;
 
+pub(crate) use domain::with_intc_by_domain;
 #[cfg(axtest)]
 pub use domain::with_irq_domains_locked_for_test;
 pub use domain::{
@@ -80,7 +81,7 @@ fn irq_routes() -> RawSpinLockIrqSaveGuard<'static, Vec<IrqRoute>> {
 }
 
 pub fn set_controller_irq_enabled(irq: IrqId, enabled: bool) -> Result<(), IrqError> {
-    domain::with_intc_by_domain(irq.domain, |intc| intc.set_enabled(irq, enabled))
+    with_intc_by_domain(irq.domain, |intc| intc.set_enabled(irq, enabled))
 }
 
 /// Routes one controller-owned IRQ through its registered controller capability.
@@ -89,12 +90,12 @@ pub fn set_controller_irq_enabled(irq: IrqId, enabled: bool) -> Result<(), IrqEr
 /// report `Unsupported` here; the platform adapter performs that routing in its
 /// architecture backend instead of downcasting inside a shared helper.
 pub fn set_controller_irq_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
-    domain::with_intc_by_domain(irq.domain, |intc| intc.set_affinity(irq, affinity))
+    with_intc_by_domain(irq.domain, |intc| intc.set_affinity(irq, affinity))
 }
 
 /// Validates one controller-owned IRQ without accessing registers.
 pub fn validate_controller_irq(irq: IrqId) -> Result<(), IrqError> {
-    domain::with_intc_by_domain(irq.domain, |intc| intc.validate_irq(irq))
+    with_intc_by_domain(irq.domain, |intc| intc.validate_irq(irq))
 }
 
 #[must_use = "dropping ActiveIrq completes the interrupt in the interrupt controller"]

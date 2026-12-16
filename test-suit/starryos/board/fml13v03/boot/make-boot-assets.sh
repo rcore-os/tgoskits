@@ -33,8 +33,6 @@ if [ ! -f "$full_dtb" ]; then
 fi
 
 mkdir -p "$out_dir"
-work_dir=$(mktemp -d "$out_dir/assets.XXXXXX")
-trap 'rm -rf "$work_dir"' EXIT
 
 # The boot DTB is the complete board tree. Keeping every /memory and
 # /reserved-memory node lets someboot derive its RAM map and reservations from
@@ -42,19 +40,15 @@ trap 'rm -rf "$work_dir"' EXIT
 # needs no separate alias window on RISC-V.
 cp -f "$full_dtb" "$boot_dtb"
 
-root="$work_dir/root"
-mkdir -p "$root"/{bin,dev,lib,proc,root,sys,tmp}
-
-debugfs -R "dump /bin/busybox $root/bin/busybox" "$rootfs" >/dev/null 2>&1
-debugfs -R "dump /lib/ld-musl-riscv64.so.1 $root/lib/ld-musl-riscv64.so.1" "$rootfs" >/dev/null 2>&1
-chmod 755 "$root/bin/busybox" "$root/lib/ld-musl-riscv64.so.1"
-
-install -m 755 "$case_dir/init" "$root/init"
-for applet in sh mount echo cat ls ps sleep uname dmesg grep poweroff reboot mkdir; do
-    ln -s busybox "$root/bin/$applet"
-done
-
-(cd "$root" && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9) > "$initramfs"
+# Resolve a relative STARRY_ROOTFS before switching to the workspace.
+if [[ "$rootfs" != /* ]]; then
+    rootfs="$PWD/$rootfs"
+fi
+cd "$repo_root"
+cargo xtask image busybox-initramfs \
+    --rootfs "$rootfs" --arch riscv64 --init "$case_dir/init" \
+    --output "$initramfs" \
+    --applets sh,mount,echo,cat,ls,ps,sleep,uname,dmesg,grep,poweroff,reboot,mkdir
 echo "initramfs: $initramfs"
 sha256sum "$initramfs"
 echo "dtb: $boot_dtb"

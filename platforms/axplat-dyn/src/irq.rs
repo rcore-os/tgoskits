@@ -8,7 +8,7 @@ mod loongarch64_hv;
 #[cfg(all(target_arch = "riscv64", feature = "hv"))]
 mod riscv64_hv;
 #[cfg(any(all(target_arch = "riscv64", feature = "hv"), test))]
-const RISCV_PLIC_SOURCE_COUNT: usize = 1024;
+use ax_riscv_plic::SOURCE_COUNT as RISCV_PLIC_SOURCE_COUNT;
 
 struct IrqIfImpl;
 

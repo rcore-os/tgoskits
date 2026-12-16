@@ -6,15 +6,13 @@
 
 use std::{
     fs,
-    io::Write,
     path::{Component, Path, PathBuf},
 };
 
-use anyhow::{Context, bail, ensure};
-use flate2::Compression;
+use anyhow::{Context, ensure};
 use ostool::build::config::Cargo;
 
-use crate::{axvisor::rootfs, context::ResolvedAxvisorRequest, rootfs::inject::read_binary_file};
+use crate::{axvisor::rootfs, context::ResolvedAxvisorRequest, image::busybox};
 
 const OUTPUT_ENV: &str = "AXVISOR_TEST_BUSYBOX_INITRAMFS";
 const OVMF_OUTPUT_ENV: &str = "AXVISOR_TEST_X86_OVMF_OUTPUT";
@@ -47,7 +45,9 @@ pub(super) fn configured_rootfs_image_path(
         .transpose()
 }
 
-const BUSYBOX_PATH: &str = "/bin/busybox";
+const APPLETS: &[&str] = &[
+    "awk", "cat", "cmp", "date", "dd", "dmesg", "grep", "mount", "od", "sed", "sh", "sleep",
+];
 // These bounds are the fixed Q35 guest aperture used by the x86 AxVM provider;
 // the end bound is exclusive.
 // Keep them synchronized with `virtualization/axvm/src/arch/x86_64/pci_config.rs`.
@@ -733,9 +733,10 @@ pub(crate) async fn prepare_configured_busybox_initramfs(
                     rootfs::qemu_rootfs_path(request, workspace_root, target_dir, None)?
                 }
             };
-        if let Err(first_error) =
-            prepare_busybox_initramfs(&rootfs_path, &output_path, &request.arch)
-        {
+        let init = init_script();
+        let prepare =
+            || busybox::prepare(&rootfs_path, &output_path, &request.arch, &init, APPLETS);
+        if let Err(first_error) = prepare() {
             // A managed image may have been left partially extracted by an
             // interrupted runner. Rebuild only that owned path; never remove
             // an explicit user supplied rootfs.
@@ -751,15 +752,13 @@ pub(crate) async fn prepare_configured_busybox_initramfs(
                 )
             })?;
             rootfs::ensure_qemu_assets_ready(request, workspace_root, target_dir, None).await?;
-            prepare_busybox_initramfs(&rootfs_path, &output_path, &request.arch).with_context(
-                || {
-                    format!(
-                        "managed rootfs {} remained invalid after re-extraction (initial error: \
-                         {first_error:#})",
-                        rootfs_path.display()
-                    )
-                },
-            )?;
+            prepare().with_context(|| {
+                format!(
+                    "managed rootfs {} remained invalid after re-extraction (initial error: \
+                     {first_error:#})",
+                    rootfs_path.display()
+                )
+            })?;
         }
         println!(
             "prepared Axvisor QEMU test initramfs: {}",
@@ -794,101 +793,6 @@ fn resolve_output_path(
     Ok(workspace_root.join(configured_output))
 }
 
-fn prepare_busybox_initramfs(
-    rootfs_path: &Path,
-    output_path: &Path,
-    arch: &str,
-) -> anyhow::Result<()> {
-    let busybox = required_rootfs_file(rootfs_path, BUSYBOX_PATH)?;
-    let loader_path = musl_loader_path(arch)?;
-    let loader = required_rootfs_file(rootfs_path, loader_path)?;
-    let archive = build_busybox_initramfs(&busybox, loader_path, &loader)?;
-    let output_parent = output_path.parent().with_context(|| {
-        format!(
-            "initramfs output path has no parent: {}",
-            output_path.display()
-        )
-    })?;
-    fs::create_dir_all(output_parent).with_context(|| {
-        format!(
-            "failed to create initramfs output directory {}",
-            output_parent.display()
-        )
-    })?;
-    let mut temporary = tempfile::NamedTempFile::new_in(output_parent)?;
-    temporary.write_all(&archive)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist(output_path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("failed to install {}", output_path.display()))?;
-    Ok(())
-}
-
-fn required_rootfs_file(rootfs_path: &Path, guest_path: &str) -> anyhow::Result<Vec<u8>> {
-    let contents = read_binary_file(rootfs_path, guest_path)?.with_context(|| {
-        format!(
-            "managed rootfs {} does not contain required file {guest_path}",
-            rootfs_path.display()
-        )
-    })?;
-    ensure!(
-        !contents.is_empty(),
-        "managed rootfs {} contains an empty required file {guest_path}",
-        rootfs_path.display()
-    );
-    Ok(contents)
-}
-
-fn musl_loader_path(arch: &str) -> anyhow::Result<&'static str> {
-    match arch {
-        "aarch64" => Ok("/lib/ld-musl-aarch64.so.1"),
-        "loongarch64" => Ok("/lib/ld-musl-loongarch64.so.1"),
-        "riscv64" => Ok("/lib/ld-musl-riscv64.so.1"),
-        "x86_64" => Ok("/lib/ld-musl-x86_64.so.1"),
-        unsupported => {
-            bail!("BusyBox test initramfs does not support architecture `{unsupported}`")
-        }
-    }
-}
-
-fn build_busybox_initramfs(
-    busybox: &[u8],
-    loader_path: &str,
-    loader: &[u8],
-) -> anyhow::Result<Vec<u8>> {
-    let init_script = init_script();
-    let loader_archive_path = loader_path
-        .strip_prefix('/')
-        .context("initramfs guest path must be absolute")?;
-    let mut archive = crate::image::InitramfsBuilder::new();
-    for directory in ["bin", "dev", "proc", "root", "sys", "tmp"] {
-        archive.add_directory(directory, 0o755)?;
-    }
-    if let Some(parent) = Path::new(loader_archive_path).parent()
-        && parent != Path::new("")
-        && parent != Path::new(".")
-    {
-        let mut current = PathBuf::new();
-        for component in parent.components() {
-            if let Component::Normal(component) = component {
-                current.push(component);
-                archive
-                    .add_directory(current.to_str().context("loader path is not UTF-8")?, 0o755)?;
-            }
-        }
-    }
-    archive.add_file("bin/busybox", busybox, 0o755)?;
-    archive.add_file(loader_archive_path, loader, 0o755)?;
-    archive.add_file("init", &init_script, 0o755)?;
-    for applet in [
-        "awk", "cat", "cmp", "date", "dd", "dmesg", "grep", "mount", "od", "sed", "sh", "sleep",
-    ] {
-        archive.add_symlink(&format!("bin/{applet}"), "busybox", 0o777)?;
-    }
-    archive.build(crate::image::InitramfsCompression::Gzip(Compression::fast()))
-}
-
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -916,8 +820,16 @@ mod tests {
 
     #[test]
     fn generated_archive_packs_busybox_loader_and_applet_links() {
-        let compressed =
-            build_busybox_initramfs(b"busybox", "/lib/ld-musl-test.so.1", b"loader").unwrap();
+        let compressed = busybox::archive(
+            b"busybox",
+            "/lib/ld-musl-test.so.1",
+            b"loader",
+            &init_script(),
+            APPLETS,
+        )
+        .unwrap()
+        .build(busybox::COMPRESSION)
+        .unwrap();
         let mut archive = Vec::new();
         GzDecoder::new(compressed.as_slice())
             .read_to_end(&mut archive)
@@ -928,7 +840,10 @@ mod tests {
         assert_eq!(entries.get("lib/ld-musl-test.so.1").unwrap(), b"loader");
         let init = entries.get("init").unwrap();
         assert!(init.starts_with(b"#!/bin/busybox sh"));
-        assert_eq!(entries.get("bin/sh").unwrap(), b"busybox");
+        assert_eq!(init, &init_script());
+        for applet in APPLETS {
+            assert_eq!(entries[&format!("bin/{applet}")], b"busybox");
+        }
     }
 
     #[cfg(unix)]

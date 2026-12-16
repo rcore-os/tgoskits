@@ -47,7 +47,11 @@ somehal.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
+ax-riscv-plic.workspace = true
 ax-sync.workspace = true
+
+[dev-dependencies]
+ax-riscv-plic.workspace = true
 
 [package.metadata.axplat]
 platform = "dyn"

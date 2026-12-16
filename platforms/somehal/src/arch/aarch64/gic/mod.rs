@@ -1,7 +1,6 @@
 use arm_gic_driver::fdt_parse_irq_config;
 use irq_framework::{IrqDomainId, IrqId};
 use rdif_intc::{Intc, Interface};
-use rdrive::Device;
 
 mod its;
 mod trigger;
@@ -80,34 +79,23 @@ pub(crate) fn owns_domain(domain: IrqDomainId) -> bool {
     published_domain() == Some(domain)
 }
 
-fn get_primary_gicd() -> Result<Device<Intc>, crate::irq::IrqError> {
-    let domain = published_domain().ok_or(crate::irq::IrqError::Unsupported)?;
-    crate::irq::intc_by_domain(domain)
-}
-
 pub fn with_gic_domain<T: Interface, R>(
     domain: IrqDomainId,
     f: impl FnOnce(&mut T) -> R,
 ) -> Result<R, crate::irq::IrqError> {
-    let mut intc = crate::irq::intc_by_domain(domain)?
-        .try_lock()
-        .map_err(|_| crate::irq::IrqError::Busy)?;
-    let gic = intc
-        .typed_mut::<T>()
-        .ok_or(crate::irq::IrqError::Unsupported)?;
-    Ok(f(gic))
+    crate::irq::with_intc_by_domain(domain, |intc| {
+        let gic = intc
+            .typed_mut::<T>()
+            .ok_or(crate::irq::IrqError::Unsupported)?;
+        Ok(f(gic))
+    })
 }
 
 pub fn with_primary_gic<T: Interface, R>(
     f: impl FnOnce(&mut T) -> R,
 ) -> Result<R, crate::irq::IrqError> {
-    let mut intc = get_primary_gicd()?
-        .try_lock()
-        .map_err(|_| crate::irq::IrqError::Busy)?;
-    let gic = intc
-        .typed_mut::<T>()
-        .ok_or(crate::irq::IrqError::Unsupported)?;
-    Ok(f(gic))
+    let domain = published_domain().ok_or(crate::irq::IrqError::Unsupported)?;
+    with_gic_domain(domain, f)
 }
 
 pub fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), crate::irq::IrqError> {

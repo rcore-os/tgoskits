@@ -15,6 +15,7 @@ use crate::{
     support::download::file_sha256,
 };
 
+pub(crate) mod busybox;
 pub mod config;
 pub mod registry;
 pub mod spec;
@@ -71,6 +72,21 @@ pub enum Command {
     Check(ArgsCheck),
     /// Build a reproducible host newc archive from a directory.
     PackInitramfs(ArgsPackInitramfs),
+    /// Build a gzip-compressed BusyBox initramfs from an ext rootfs image.
+    BusyboxInitramfs {
+        #[arg(long)]
+        rootfs: PathBuf,
+        #[arg(long)]
+        arch: String,
+        /// Executable script to install as /init.
+        #[arg(long)]
+        init: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Comma-separated commands to link to /bin/busybox.
+        #[arg(long, value_delimiter = ',', required = true)]
+        applets: Vec<String>,
+    },
 }
 
 #[derive(ClapArgs)]
@@ -160,6 +176,18 @@ async fn execute(args: ImageArgs) -> anyhow::Result<()> {
             }
         }
         Command::PackInitramfs(pack) => pack_initramfs(pack),
+        Command::BusyboxInitramfs {
+            rootfs,
+            arch,
+            init,
+            output,
+            applets,
+        } => {
+            let init =
+                fs::read(&init).with_context(|| format!("failed to read {}", init.display()))?;
+            let applets = applets.iter().map(String::as_str).collect::<Vec<_>>();
+            busybox::prepare(&rootfs, &output, &arch, &init, &applets)
+        }
     }
 }
 

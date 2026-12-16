@@ -57,6 +57,7 @@ impl<T> CpuEndpointsBuilder<T> {
 }
 
 /// Frozen per-CPU endpoint table.
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct CpuEndpoints<T> {
     entries: Box<[Option<T>]>,
 }

@@ -223,6 +223,8 @@ Build Config 需要在 axbuild 默认参数上追加 CPU 或代码生成选项�
 6. 一次性定时器平台必须先确认当前定时中断，再进入会重新编程下一事件的代码。LoongArch 定时处理器不能在 `_handle_irq()` 或 `dispatch_irq()` 后清除 `TICLR`，否则时钟滴答路径刚设置的近截止事件可能被迟到确认清除，使定时休眠挂起。
    LoongArch EIOINTC 的锁存事件也必须在设备派发前确认：`EioIntcCpuInterface::claim()` 已清除返回的 pending 位，平台的 `ActiveIrq` 不得在处理结束后再次清除，否则会覆盖处理期间同来源的新事件。LIOINTC 的电平来源和其他控制器的完成协议独立，不能套用 EIO 的规则。
 7. RISC-V 平台级中断控制器平台在启用 `sie.SEXT` 前取得全部监管者上下文所有权：清除固件或启动加载器遗留来源启用位、初始化阈值，并维护软件“来源已启用”状态，不从非零优先级推断。中断框架可以在动作禁用时设置亲和性，但亲和性变化不得提前启用来源。多实例时按固件 owner 登记独立 domain，并在全部 PreKernel 探测结束后一次性发布逻辑 CPU 到 `(domain, context, register port)` 的不可变 endpoint 表；认领只查一次当前 CPU，完成使用原 claim 携带的端口，不按 kind 或 `rdrive` 回查控制器。没有 endpoint 的 CPU 保持 `SEXT` 关闭，有 PLIC 但主核没有 endpoint 时启动失败。QEMU `virt` 的 `reg` 窗口可能远小于固定 64 MiB 寄存器布局，驱动必须保存映射长度并按实际 source/context 边界校验访问范围。HV 延迟完成当前仍限单 PLIC。
+   动态平台通过 `VirtualAddressSpaceLayout::boot_image()` 向正式页表提供可选的内核映像范围，用于补齐映像映射。`BootLayout.cpu_area` 留在 someboot 内部，用于逐核布局和启动栈计算。
+
    RISC-V 与 x86_64 的 per-CPU 预留区直接使用既有 RAM 直映（`PAGE_OFFSET` 或 `PHYS_VIRT_OFFSET` 加物理地址），不再维护独立 `PERCPU_BASE` 窗口和反向转换特判；启动建表必须验证 CPU 区落在已映射 RAM 内，否则失败而不是补一段独立映射。建表前用 `someboot::mem::plan_layout()` 校验 RAM 区间、页对齐 extent、Sv39/canonical 窗口、镜像/CPU 区物理与虚拟冲突；反向转换按 `someboot::mem::kimage_va_range()` 的精确镜像区间分类，不能再用 `VA >= VM_LOAD_ADDRESS` 阈值。AArch64 EL1 启动时 TTBR0 和 TTBR1 共用根表，各自覆盖 48 位窗口。RAM 只建一次映射，低地址恒等映射与 `PAGE_OFFSET + PA` 直映共享表项。运行期重建直映时保持相同基址，避免将未登记的启动别名复制到内核虚拟分配区。EL2 使用恒等映射。
 8. 可行时把根因转化为回归测试或定向 QEMU 用例。
 

@@ -75,8 +75,11 @@ test-suit/starryos/board/fml13v03/boot/make-boot-assets.sh
 ```
 
 内核 Image 位于 `target/riscv64gc-unknown-none-elf/release/starryos.bin`。
-资源生成脚本需要宿主提供 `debugfs` 和 `cpio`，并使用受管的 Alpine
-rootfs（镜像缺失时会执行 `cargo xtask starry rootfs --arch riscv64`）。每次
+资源生成脚本调用 `cargo xtask image busybox-initramfs`，通过宿主的 `debugfs`
+读取 BusyBox 和 musl 加载器，由 axbuild 生成压缩归档。脚本使用 `sha256sum`
+输出校验和。默认使用受管的 Alpine 根盘，缺失时会执行
+`cargo xtask starry rootfs --arch riscv64`。也可用 `STARRY_ROOTFS` 指定已有的
+RISC-V Alpine 根盘。每次
 运行前都要重新生成，因为板端和 U-Boot runner 会就地追加内核符号表。
 
 ## 手动 U-Boot 启动

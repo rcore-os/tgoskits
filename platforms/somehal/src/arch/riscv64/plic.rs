@@ -420,7 +420,7 @@ fn register_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
                 info.node.name()
             ))
         })?;
-    for context in plan.contexts().iter().filter_map(|context| *context) {
+    for (_, context) in plan.contexts().iter() {
         handler.reset_context(context.ordinal()).map_err(|error| {
             OnProbeError::other(format!(
                 "[{}] failed to reset PLIC context {}: {error:?}",
@@ -439,19 +439,7 @@ fn register_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
                 ))
             })?;
 
-    let mut builder = CpuEndpointsBuilder::new(plan.cpu_capacity());
-    for (cpu_idx, context) in plan.contexts().iter().enumerate() {
-        let Some(context) = *context else {
-            continue;
-        };
-        builder.bind(cpu_idx, context).map_err(|error| {
-            OnProbeError::other(format!(
-                "[{}] failed to bind PLIC context to CPU {cpu_idx}: {error:?}",
-                info.node.name()
-            ))
-        })?;
-    }
-    let contexts = Arc::new(builder.freeze());
+    let contexts = Arc::new(plan.into_contexts());
     let sources = source_count.max_source_id();
     let port = Arc::new(PlicRegisterPort {
         handler,
@@ -469,7 +457,7 @@ fn register_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     info!(
         "RISC-V PLIC {} registered as {domain:?} with CPU contexts {:?}",
         info.node.name(),
-        plan.contexts()
+        contexts
     );
     dev.register(rdif_intc::Intc::new(domain, plic));
     PLIC_INSTANCES.lock_irqsave().push(PlicInstance {

@@ -260,31 +260,36 @@ pub(super) fn finalize_boot_domains() {
 /// is returned, so a stale owner mapping cannot silently operate another
 /// controller.
 pub fn intc_by_domain(domain: IrqDomainId) -> Result<rdrive::Device<Intc>, IrqError> {
-    let record = domain_by_id(domain).ok_or(IrqError::Unsupported)?;
-    let intc = rdrive::get::<Intc>(record.owner).map_err(|_| IrqError::Unsupported)?;
-    {
-        let intc = intc.try_lock().map_err(|_| IrqError::Busy)?;
-        if intc.domain() != domain {
-            // The owner has a controller capability, but it is not the one this
-            // domain names. Do not fall back to another capability of the same
-            // owner; report the controller as unusable instead of a bad line.
-            return Err(IrqError::Controller);
-        }
-    }
-    Ok(intc)
+    let device = lookup_intc(domain)?;
+    with_checked_intc(&device, domain, |_| Ok(()))?;
+    Ok(device)
 }
 
-pub(super) fn with_intc_by_domain<T>(
-    domain: IrqDomainId,
-    f: impl FnOnce(&mut Intc) -> Result<T, IrqError>,
-) -> Result<T, IrqError> {
+fn lookup_intc(domain: IrqDomainId) -> Result<rdrive::Device<Intc>, IrqError> {
     let record = domain_by_id(domain).ok_or(IrqError::Unsupported)?;
-    let intc = rdrive::get::<Intc>(record.owner).map_err(|_| IrqError::Unsupported)?;
-    let mut intc = intc.try_lock().map_err(|_| IrqError::Busy)?;
+    rdrive::get::<Intc>(record.owner).map_err(|_| IrqError::Unsupported)
+}
+
+// Validate the identity and run the operation under the same device lock.
+fn with_checked_intc<R>(
+    device: &rdrive::Device<Intc>,
+    domain: IrqDomainId,
+    f: impl FnOnce(&mut Intc) -> Result<R, IrqError>,
+) -> Result<R, IrqError> {
+    let mut intc = device.try_lock().map_err(|_| IrqError::Busy)?;
     if intc.domain() != domain {
         return Err(IrqError::Controller);
     }
     f(&mut intc)
+}
+
+/// The callback must not reacquire the same controller.
+pub(crate) fn with_intc_by_domain<R>(
+    domain: IrqDomainId,
+    f: impl FnOnce(&mut Intc) -> Result<R, IrqError>,
+) -> Result<R, IrqError> {
+    let device = lookup_intc(domain)?;
+    with_checked_intc(&device, domain, f)
 }
 
 #[cfg(test)]

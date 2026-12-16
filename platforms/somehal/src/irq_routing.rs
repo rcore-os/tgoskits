@@ -1,7 +1,10 @@
 #![cfg(any(test, target_arch = "loongarch64", target_arch = "riscv64"))]
 
 #[cfg(any(test, target_arch = "riscv64"))]
-use crate::irq::{CPU_LOCAL_IRQ_DOMAIN, IrqSource};
+use crate::irq::{
+    CPU_LOCAL_IRQ_DOMAIN, IrqSource,
+    endpoint::{CpuEndpointBindError, CpuEndpoints, CpuEndpointsBuilder},
+};
 #[cfg(any(test, target_arch = "riscv64"))]
 use crate::irq::{HwIrq, IrqError, IrqId};
 
@@ -256,11 +259,11 @@ pub(crate) const PLIC_SUPERVISOR_EXTERNAL_CAUSE: u32 = 9;
 /// Source 0 is reserved by the specification; `riscv,ndev` counts implemented
 /// sources starting at source 1.
 #[cfg(any(test, target_arch = "riscv64"))]
-pub(crate) const PLIC_SOURCE_ID_MAX: usize = 1023;
+pub(crate) const PLIC_SOURCE_ID_MAX: usize = ax_riscv_plic::SOURCE_COUNT - 1;
 
 /// Number of context register blocks in the PLIC layout.
 #[cfg(any(test, target_arch = "riscv64"))]
-pub(crate) const PLIC_CONTEXT_COUNT: usize = 15872;
+use ax_riscv_plic::CONTEXT_COUNT as PLIC_CONTEXT_COUNT;
 
 #[cfg(any(test, target_arch = "riscv64"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -386,7 +389,7 @@ impl PlicContextId {
 #[cfg(any(test, target_arch = "riscv64"))]
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct PlicContextPlan {
-    contexts: alloc::vec::Vec<Option<PlicContextId>>,
+    contexts: CpuEndpoints<PlicContextId>,
     supervisor_pairs: usize,
     max_bound_context: Option<PlicContextId>,
 }
@@ -394,7 +397,7 @@ pub(crate) struct PlicContextPlan {
 #[cfg(any(test, target_arch = "riscv64"))]
 impl PlicContextPlan {
     /// Returns the per-logical-CPU context slots.
-    pub(crate) fn contexts(&self) -> &[Option<PlicContextId>] {
+    pub(crate) fn contexts(&self) -> &CpuEndpoints<PlicContextId> {
         &self.contexts
     }
 
@@ -412,10 +415,10 @@ impl PlicContextPlan {
         self.max_bound_context
     }
 
-    /// Returns the number of logical CPU slots.
+    /// Transfers the frozen slots to the controller.
     #[cfg(target_arch = "riscv64")]
-    pub(crate) fn cpu_capacity(&self) -> usize {
-        self.contexts.len()
+    pub(crate) fn into_contexts(self) -> CpuEndpoints<PlicContextId> {
+        self.contexts
     }
 }
 
@@ -432,7 +435,7 @@ pub(crate) fn plan_plic_contexts(
     cpu_capacity: usize,
     mut resolve_cpu: impl FnMut(u32) -> Result<Option<usize>, PlicTopologyError>,
 ) -> Result<PlicContextPlan, PlicTopologyError> {
-    let mut contexts = alloc::vec![None; cpu_capacity];
+    let mut builder = CpuEndpointsBuilder::new(cpu_capacity);
     let mut supervisor_pairs = 0;
     let mut max_bound_context = None;
 
@@ -449,12 +452,16 @@ pub(crate) fn plan_plic_contexts(
             // a hardware context but no endpoint in this run.
             continue;
         };
-        let Some(slot) = contexts.get_mut(cpu_idx) else {
-            return Err(PlicTopologyError::CpuOutOfRange { cpu_idx });
-        };
-        if slot.replace(context).is_some() {
-            return Err(PlicTopologyError::DuplicateCpu { cpu_idx });
-        }
+        builder
+            .bind(cpu_idx, context)
+            .map_err(|error| match error {
+                CpuEndpointBindError::CpuOutOfRange { cpu_idx } => {
+                    PlicTopologyError::CpuOutOfRange { cpu_idx }
+                }
+                CpuEndpointBindError::AlreadyBound { cpu_idx } => {
+                    PlicTopologyError::DuplicateCpu { cpu_idx }
+                }
+            })?;
         max_bound_context = Some(context);
     }
 
@@ -463,7 +470,7 @@ pub(crate) fn plan_plic_contexts(
     }
 
     Ok(PlicContextPlan {
-        contexts,
+        contexts: builder.freeze(),
         supervisor_pairs,
         max_bound_context,
     })
@@ -763,12 +770,11 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(
-            plan.contexts(),
-            &[
-                Some(PlicContextId::new(1).unwrap()),
-                Some(PlicContextId::new(3).unwrap()),
-            ][..]
+        assert!(
+            plan.contexts()
+                .iter()
+                .map(|(cpu, id)| (cpu, id.ordinal()))
+                .eq([(0, 1), (1, 3)])
         );
         assert_eq!(plan.supervisor_pairs(), 2);
         assert_eq!(plan.max_bound_context().unwrap().ordinal(), 3);
@@ -809,7 +815,8 @@ mod tests {
         let plan = plan_plic_contexts([(10, 9)], 1, |_| Ok(None)).unwrap();
 
         assert_eq!(plan.supervisor_pairs(), 1);
-        assert_eq!(plan.contexts(), &[None][..]);
+        assert!(!plan.contexts().has_bound());
+        assert_eq!(plan.contexts().get(0), None);
         assert_eq!(plan.max_bound_context(), None);
     }
 

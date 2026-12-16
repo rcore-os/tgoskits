@@ -185,22 +185,12 @@ impl MemIf for MemIfImpl {
                 .map_err(|()| VirtualAddressSpaceError::InvalidRange)?;
             let kernel = VirtAddrRange::try_from(source.kernel())
                 .map_err(|()| VirtualAddressSpaceError::InvalidRange)?;
-            // The same planned layout that built the boot table names the
-            // critical leaves the runtime takeover must preserve.
+            // Preserve the image leaves from the planned boot table.
             let boot_image = someboot::mem::boot_layout()
                 .map(|layout| VirtAddrRange::try_from(layout.image.virt_range()))
                 .transpose()
                 .map_err(|()| VirtualAddressSpaceError::InvalidRange)?;
-            let boot_cpu_area = someboot::mem::boot_layout()
-                .map(|layout| VirtAddrRange::try_from(layout.cpu_area.virt_range()))
-                .transpose()
-                .map_err(|()| VirtualAddressSpaceError::InvalidRange)?;
-            VirtualAddressSpaceLayout::try_new_with_boot_windows(
-                user,
-                kernel,
-                boot_image,
-                boot_cpu_area,
-            )
+            VirtualAddressSpaceLayout::try_new_with_boot_image(user, kernel, boot_image)
         })
     }
 
