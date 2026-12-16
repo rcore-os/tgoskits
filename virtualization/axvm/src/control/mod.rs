@@ -67,6 +67,7 @@ struct RunState {
     revision: MemoryRevision,
     decode: Arc<DecodeMemory>,
     participants: BTreeMap<usize, Participant>,
+    exclusive_cpus: Vec<Option<crate::host::task::ExclusiveCpuLease>>,
     cancelled_startups: Vec<(usize, Box<crate::runtime::vcpus::PreparedVcpuThread>)>,
     startup_replies: BTreeMap<usize, StartupReply>,
     activations: Vec<u64>,

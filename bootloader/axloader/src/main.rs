@@ -36,14 +36,19 @@ fn main() {
     not(all(target_arch = "loongarch64", feature = "arceos-efi"))
 ))]
 compile_error!(
-    "axloader supports x86_64/LoongArch UEFI or LoongArch arceos-efi; select a supported backend"
+    "axloader supports x86_64/LoongArch/RISC-V UEFI or LoongArch arceos-efi; select a supported \
+     backend"
 );
 
 #[cfg(all(
     target_os = "uefi",
-    not(any(target_arch = "x86_64", target_arch = "loongarch64"))
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "loongarch64",
+        target_arch = "riscv64"
+    ))
 ))]
-compile_error!("axloader UEFI backend is only implemented for x86_64 and LoongArch64");
+compile_error!("axloader UEFI backend is only implemented for x86_64, LoongArch64 and RISC-V64");
 
 #[cfg(all(
     any(windows, unix),
@@ -54,6 +59,10 @@ fn main() {}
 
 #[cfg(all(target_os = "uefi", target_arch = "loongarch64"))]
 #[path = "arch/loongarch64/mod.rs"]
+mod arch;
+
+#[cfg(all(target_os = "uefi", target_arch = "riscv64"))]
+#[path = "arch/riscv64/mod.rs"]
 mod arch;
 
 #[cfg(target_os = "uefi")]

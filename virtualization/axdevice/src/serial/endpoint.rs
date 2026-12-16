@@ -2,19 +2,45 @@
 
 use alloc::sync::Arc;
 
-use ax_sync::{Mutex, MutexGuard};
-use axdevice_base::{DeviceError, DeviceResult, IrqLine};
+use ax_sync::Mutex;
+use axdevice_base::{DeviceError, DeviceId, DeviceResult, IrqLine};
 
 use super::SerialBackend;
 
 pub(super) const RX_POLL_BUFFER_SIZE: usize = 64;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PollState {
+    Running,
+    Suspended,
+    Stopped,
+}
+
+/// The worker may coalesce register writes, but must preserve a low level
+/// between two assertions. Otherwise a controller that already latched the
+/// first assertion cannot observe the next one.
+pub(super) enum IrqUpdate {
+    Low,
+    High,
+    Reassert,
+}
+
+impl IrqUpdate {
+    pub(super) fn sample(asserted: bool, lowered: &mut bool) -> Self {
+        match (asserted, core::mem::take(lowered)) {
+            (false, _) => Self::Low,
+            (true, false) => Self::High,
+            (true, true) => Self::Reassert,
+        }
+    }
+}
+
 pub(super) struct SerialEndpoint {
     backend: Arc<dyn SerialBackend>,
     irq: IrqLine,
-    rx_read: Mutex<()>,
-    irq_update: Mutex<()>,
+    poll_state: Mutex<PollState>,
     irq_operation: &'static str,
+    work: Option<(DeviceId, Arc<dyn crate::WorkAccessPort>)>,
 }
 
 impl SerialEndpoint {
@@ -26,28 +52,58 @@ impl SerialEndpoint {
         Self {
             backend,
             irq,
-            rx_read: Mutex::new(()),
-            irq_update: Mutex::new(()),
+            poll_state: Mutex::new(PollState::Running),
             irq_operation,
+            work: None,
         }
     }
 
-    pub(super) fn lock_rx(&self) -> MutexGuard<'_, ()> {
-        // A poll may carry the only coalesced work notification. Wait for an
-        // earlier read rather than discard the obligation to check the backend.
-        self.rx_read.lock()
+    pub(super) fn while_running(&self, poll: impl FnOnce() -> DeviceResult) -> DeviceResult {
+        let control = self.poll_state.lock();
+        if *control == PollState::Running {
+            poll()
+        } else {
+            Ok(())
+        }
     }
 
-    pub(super) fn try_lock_rx(&self) -> Option<MutexGuard<'_, ()>> {
-        // Register consumption can reenter from a backend callback. Its refill
-        // must not wait for that callback's own in-flight read. Avoid even a
-        // recursive try_lock: the native lockdep provider rejects that attempt.
-        // This observation only skips work; try_lock still establishes ownership
-        // if another task acquires the gate after the observation.
-        if self.rx_read.is_locked() {
-            return None;
+    pub(super) fn reset(&self, reset: impl FnOnce()) -> DeviceResult {
+        let _control = self.poll_state.lock();
+        reset();
+        self.refresh_irq(|| IrqUpdate::Low)
+    }
+
+    pub(super) fn suspend(&self, stopping: bool) {
+        let mut control = self.poll_state.lock();
+        if stopping {
+            *control = PollState::Stopped;
+        } else if *control != PollState::Stopped {
+            *control = PollState::Suspended;
         }
-        self.rx_read.try_lock()
+    }
+
+    pub(super) fn resume(&self) -> DeviceResult {
+        let mut control = self.poll_state.lock();
+        if *control == PollState::Stopped {
+            return Ok(());
+        }
+        *control = PollState::Running;
+        drop(control);
+        self.notify()
+    }
+
+    pub(super) fn attach_work(&mut self, work: Option<(DeviceId, Arc<dyn crate::WorkAccessPort>)>) {
+        self.work = work;
+    }
+
+    /// Publishes work after dropping the register-state guard.
+    pub(super) fn notify(&self) -> DeviceResult {
+        if !self.backend.notify_poller()
+            && let Some((id, work)) = &self.work
+        {
+            work.notify_work(*id).map_err(DeviceError::from)?;
+        }
+        Ok(())
     }
 
     /// Reads only the capacity reserved by the UART, then publishes its IRQ.
@@ -55,12 +111,12 @@ impl SerialEndpoint {
         &self,
         capacity: usize,
         receive: impl FnOnce(&[u8]),
-        irq_level: impl FnOnce() -> bool,
+        irq_level: impl FnOnce() -> IrqUpdate,
     ) -> DeviceResult {
         let mut completion = RxCompletion(Some(receive));
         let mut bytes = [0; RX_POLL_BUFFER_SIZE];
         let capacity = capacity.min(bytes.len());
-        let count = self.backend.read(&mut bytes[..capacity]).min(capacity);
+        let count = self.backend.try_read(&mut bytes[..capacity]).min(capacity);
         completion.finish(&bytes[..count]);
         self.refresh_irq(irq_level)
     }
@@ -69,17 +125,13 @@ impl SerialEndpoint {
         self.backend.try_write(bytes).min(bytes.len())
     }
 
-    pub(super) fn refresh_irq(&self, irq_level: impl FnOnce() -> bool) -> DeviceResult {
-        // Every caller releases its UART state guard before this gate. Read
-        // the current level after acquiring it, so an older MMIO/poll snapshot
-        // cannot overwrite a newer transition. The state guard is released
-        // again before entering the controller sink. As with IrqLine's own
-        // transition gates, the sink must not synchronously reenter this UART.
-        let _update = self.irq_update.lock();
-        let result = if irq_level() {
-            self.irq.assert()
-        } else {
-            self.irq.deassert()
+    pub(super) fn refresh_irq(&self, irq_level: impl FnOnce() -> IrqUpdate) -> DeviceResult {
+        // The task-side poll gate serializes controller publication. MMIO
+        // never enters this gate or reaches a controller sink.
+        let result = match irq_level() {
+            IrqUpdate::Low => self.irq.deassert(),
+            IrqUpdate::High => self.irq.assert(),
+            IrqUpdate::Reassert => self.irq.deassert().and_then(|()| self.irq.assert()),
         };
         result.map_err(|error| DeviceError::Backend {
             operation: self.irq_operation,

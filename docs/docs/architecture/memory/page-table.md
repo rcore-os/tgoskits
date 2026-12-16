@@ -58,7 +58,7 @@ pub trait FrameAllocator: Clone + Sync + Send + 'static {
 
 | 类型 | 表达内容 | 不表达的内容 |
 | --- | --- | --- |
-| `MemAttributes` | Normal、PerCpu、Device、Uncached | DMA coherence 协议 |
+| `MemoryCache` | Normal、Device、Uncached | DMA coherence 协议 |
 | `PteConfig` | read/writable/executable/lower/dirty/global 与内存属性 | frame allocation policy；paddr 与 huge 由 `PageTableEntry::new_page(paddr, config, is_huge)` 参数表达 |
 | `PagingError` | NoMemory、NotMapped、alignment、conflict、hierarchy 等 | syscall errno 与 signal |
 | `axcpu::paging::MappingFlags` | 主机页表 read/write/execute/user/device/uncached 位 | 虚拟内存区域 pathname、写时复制 owner |
@@ -76,11 +76,11 @@ pub struct PteConfig {
     pub lower: bool,
     pub dirty: bool,
     pub global: bool,
-    pub mem_attr: MemAttributes,
+    pub cache: MemoryCache,
 }
 ```
 
-`MemAttributes` 使用枚举，是因为一次映射只能选择 Normal、PerCpu、Device 或 Uncached 之一。组合权限只存在于具体上下文：主机使用 `axcpu::paging::MappingFlags`，AxVM 将 `axvm_types::MappingFlags` 转换为 `PteConfig`，someboot 直接为启动映射构造 `PteConfig`。
+启动清单和 `PteConfig.cache` 共用 `kernutil::memory::MemoryCache`。逐核区使用 `Normal`。x86_64、AArch64 和 RISC-V 通过 `apply_mapping_policy()` 传递缓存和权限，拒绝将 `NoMap` 转为有效页表项。x86_64 的设备和不可缓存 RAM 采用相同的硬件编码。未启用 T-Head MAE 的 RISC-V 依赖物理内存属性确定设备类型。
 
 ## 3. 主机页表
 

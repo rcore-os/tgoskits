@@ -1,14 +1,11 @@
 use core::time::Duration;
 
 use crate::{
-    runtime::service::reclaim::quiesce_irq_wait,
-    sync::irq::{IrqRegisterResult, IrqWaitCell, IrqWaitRegistration, IrqWaitToken},
+    runtime::{service::reclaim::quiesce_irq_wait, task_runtime},
+    sync::irq::{IrqRegisterResult, IrqWaitCell, IrqWaitRegistration},
     thread::{
         TaskError, ThreadWakeHandle,
-        current::{
-            park::{CurrentParkStart, begin_current_park},
-            validate_blocking_context,
-        },
+        current::{acquire_worker_park_permit, park::wait_for_direct_wake},
     },
     time::MonotonicDeadline,
 };
@@ -53,82 +50,43 @@ impl IrqWorkerWaiter {
     /// completion workers: the producer wakes the scheduler task directly and
     /// the scheduler remains the sole owner of its blocked/runnable state.
     pub fn wait(&self, event: &IrqWaitCell) -> Result<(), TaskError> {
-        validate_blocking_context()?;
-        match event.register(&self.registration) {
-            IrqRegisterResult::Occupied => Err(TaskError::InvalidConfiguration),
-            IrqRegisterResult::ConsumedPending => Ok(()),
-            IrqRegisterResult::Registered(token)
-            | IrqRegisterResult::NotificationInFlight(token) => wait_token(token, None).map(|_| ()),
-        }
+        self.wait_until(event, None).map(|_| ())
     }
 
-    /// Waits until notification or a relative timeout expires.
-    ///
-    /// The absolute deadline is armed directly on the scheduler park; this
-    /// path builds no task wait queue and allocates no waiter storage.
+    /// Returns true if the relative timeout elapsed with the cell still attached.
     pub fn wait_timeout(&self, event: &IrqWaitCell, timeout: Duration) -> Result<bool, TaskError> {
-        self.wait_until_deadline(
+        self.wait_until(
             event,
-            crate::runtime::task_runtime::monotonic_now().deadline_after(timeout),
+            Some(task_runtime::monotonic_now().deadline_after(timeout)),
         )
     }
 
-    /// Waits until notification or an absolute deadline, without rebasing it.
-    ///
-    /// Unlike sampling a rounded remaining duration across retries, the
-    /// caller's deadline is armed directly on each park, so repeated
-    /// unrelated wakes or notifications cannot extend the wait. The wait
-    /// path owns no second task wait queue and does not rebuild waiter
-    /// storage on each park. Returns `true` when the deadline was reached
-    /// without a consumed notification; a notification consumed before or
-    /// concurrently with the deadline wins and returns `false`.
+    /// Waits until notification or the supplied absolute deadline, without
+    /// extending the deadline on unrelated wakes. Returns `true` if the
+    /// deadline elapsed with the cell still attached.
     pub fn wait_until_deadline(
         &self,
         event: &IrqWaitCell,
         deadline: MonotonicDeadline,
     ) -> Result<bool, TaskError> {
-        validate_blocking_context()?;
-        match event.register(&self.registration) {
-            IrqRegisterResult::Occupied => Err(TaskError::InvalidConfiguration),
-            IrqRegisterResult::ConsumedPending => Ok(false),
-            IrqRegisterResult::Registered(token)
-            | IrqRegisterResult::NotificationInFlight(token) => wait_token(token, Some(deadline)),
-        }
+        self.wait_until(event, Some(deadline))
     }
-}
 
-fn wait_token(
-    token: IrqWaitToken<'_>,
-    deadline: Option<MonotonicDeadline>,
-) -> Result<bool, TaskError> {
-    let outcome = (|| -> Result<bool, TaskError> {
-        loop {
-            if !token.is_attached() {
-                return Ok(false);
-            }
-            if let Some(deadline) = deadline
-                && crate::runtime::task_runtime::monotonic_now().reached(deadline)
-            {
-                return Ok(true);
-            }
-            match begin_current_park()? {
-                CurrentParkStart::Notified => {}
-                CurrentParkStart::Prepared(mut park) => {
-                    if let Some(deadline) = deadline
-                        && let Err(error) = park.arm_deadline(deadline)
-                    {
-                        park.cancel()?;
-                        return Err(error);
-                    }
-                    let _resume = park.commit()?;
-                }
-            }
-        }
-    })();
-    let quiesce = quiesce_irq_wait(token);
-    match (outcome, quiesce) {
-        (Ok(timed_out), Ok(())) => Ok(timed_out),
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
+    fn wait_until(
+        &self,
+        event: &IrqWaitCell,
+        deadline: Option<MonotonicDeadline>,
+    ) -> Result<bool, TaskError> {
+        let permit = acquire_worker_park_permit()?;
+        let token = match event.register(&self.registration) {
+            IrqRegisterResult::Occupied => return Err(TaskError::InvalidConfiguration),
+            IrqRegisterResult::ConsumedPending => return Ok(false),
+            IrqRegisterResult::Registered(token)
+            | IrqRegisterResult::NotificationInFlight(token) => token,
+        };
+        let result = wait_for_direct_wake(&permit, deadline, || !token.is_attached());
+        // A timer or scheduler failure must also release the IRQ registration.
+        quiesce_irq_wait(token)?;
+        result
     }
 }

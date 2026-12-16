@@ -56,7 +56,15 @@ impl PreparedMigrationDelivery {
         self.target
     }
 
-    pub(crate) fn commit(mut self) {
+    pub(crate) fn commit(self) {
+        self.publish(InboxOperation::Migration);
+    }
+
+    pub(crate) fn commit_initial_activation(self) {
+        self.publish(InboxOperation::InitialActivation);
+    }
+
+    fn publish(mut self, operation: InboxOperation) {
         let publication = self
             .publication
             .take()
@@ -80,6 +88,11 @@ impl PreparedMigrationDelivery {
             self.placement_demand,
             pointer.expose_provenance(),
         );
+        let message = match operation {
+            InboxOperation::Migration => message,
+            InboxOperation::InitialActivation => message.for_initial_activation(),
+            _ => unreachable!("only runqueue transfers have a reserved delivery"),
+        };
         match publication.publish_owner_control(node, message) {
             PublishResult::Published => {}
             PublishResult::AlreadyPending => unsafe {
@@ -148,7 +161,7 @@ impl CpuRemote {
     ) {
         let _irq = IrqScope::enter();
         let _idle_pull_work = self.begin_idle_pull_work();
-        let migration = message.operation() == InboxOperation::Migration;
+        let migration = message.is_placement_transfer();
         if migration {
             self.reserve_incoming_migration(message.placement_demand());
         }

@@ -183,7 +183,11 @@ fn clear_field(
         "env" => {
             base.remove("env");
         }
-        "runtime.task_stack_size" | "runtime.scheduler_tick_ms" | "runtime.nohz_full" => {
+        "runtime.task_stack_size"
+        | "runtime.scheduler_tick_ms"
+        | "runtime.nohz_full"
+        | "runtime.exclusive_cpu_pool"
+        | "runtime.housekeeping_cpus" => {
             if let Some(toml::Value::Table(runtime)) = base.get_mut("runtime") {
                 runtime.remove(&path["runtime.".len()..]);
             }
@@ -204,7 +208,8 @@ fn clear_field(
                     "unset",
                     path,
                     "max_cpu_num, runtime.task_stack_size, runtime.scheduler_tick_ms, \
-                     runtime.nohz_full, env, env.KEY, or an allowed OS optional field",
+                     runtime.nohz_full, runtime.exclusive_cpu_pool, runtime.housekeeping_cpus, \
+                     env, env.KEY, or an allowed OS optional field",
                 ));
             }
         }

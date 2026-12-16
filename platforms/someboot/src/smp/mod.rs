@@ -1,7 +1,5 @@
 use core::{alloc::Layout, mem::size_of};
 
-use kernutil::memory::MemoryType;
-
 use crate::{
     ArchTrait, DCacheOp,
     arch::Arch,
@@ -12,6 +10,8 @@ use crate::{
 
 mod cpu_iter;
 mod layout;
+#[cfg(all(efi, target_arch = "riscv64"))]
+pub(crate) use layout::early_cpu_area_layout;
 
 struct ReservedCpuAreas {
     start: usize,
@@ -27,7 +27,10 @@ static RESERVED_CPU_AREAS: BootCell<ReservedCpuAreas> = BootCell::new(ReservedCp
 static CPU_AREA_RUNTIME_COUNT: BootCell<usize> = BootCell::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-enum PerCpuLayoutError {
+pub(crate) enum PerCpuLayoutError {
+    #[cfg(any(all(efi, target_arch = "riscv64"), test))]
+    #[error("boot hart {hart_id:#x} is missing from the firmware CPU topology")]
+    MissingBootHart { hart_id: usize },
     #[error("firmware did not provide any usable CPU")]
     EmptyCpuSet,
     #[error("per-CPU layout alignment {alignment:#x} is not a nonzero power of two")]
@@ -90,9 +93,7 @@ fn cpu_area_template_alignment() -> Result<usize, PerCpuLayoutError> {
     Ok(alignment)
 }
 
-pub(crate) fn alloc_percpu() {
-    layout::allocate_cpu_areas();
-}
+pub(crate) use layout::{BootCpuLayout, boot_cpu_layout, initialize_cpu_areas};
 
 /// Returns the reserved, mapped storage for the platform to construct typed CPU-local data.
 pub fn reserved_percpu_layout() -> Option<PerCpuDataLayout> {
@@ -518,25 +519,6 @@ pub(crate) fn allocated_cpu_count() -> usize {
 /// Physical region that owns every runtime CPU area, metadata record, and stack.
 pub(crate) fn cpu_area_region() -> core::ops::Range<usize> {
     RESERVED_CPU_AREAS.start..RESERVED_CPU_AREAS.end
-}
-
-fn allocate_cpu_area_region(layout: Layout) -> usize {
-    unsafe { crate::mem::ram::flush_to_memory_map(MemoryType::Reserved) };
-
-    let Some(physical_base) =
-        (unsafe { crate::mem::ram::alloc_and_flush_to_memory_map(layout, MemoryType::PerCpuData) })
-    else {
-        crate::entry::abort_boot(format_args!(
-            "not enough boot memory for {} bytes of per-CPU storage",
-            layout.size(),
-        ));
-    };
-    // SAFETY: the early bump allocator uniquely owns this complete allocation,
-    // and the existing early physical mapping makes it writable. Clearing raw
-    // storage prevents stale firmware bytes from being mistaken for values;
-    // final-high typed initialization still constructs every Rust object.
-    unsafe { crate::mem::phys_to_virt(physical_base).write_bytes(0, layout.size()) };
-    physical_base
 }
 
 #[cfg(test)]

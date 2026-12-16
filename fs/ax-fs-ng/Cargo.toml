@@ -8,24 +8,26 @@ description = "ArceOS filesystem module"
 license.workspace = true
 
 [features]
-host-test = ["ax-block/host-test", "ax-sync/host-test", "axfs-ng-vfs/host-test"]
+host-test = ["native-resident", "ax-block/host-test", "ax-sync/host-test", "axfs-ng-vfs/host-test"]
+native-resident = ["dep:axfs-ramfs"]
 native-block = ["ax-block/cache", "ax-block/write-zeroes"]
 vfs = ["ax-sync/sleep", "ax-block/reclaim"]
 
 [dependencies]
 ax-block.workspace = true
 axfs-ng-vfs = { workspace = true }
+axfs-ramfs = { workspace = true, optional = true }
 ax-io = { workspace = true, features = ["alloc"] }
 ax-lazyinit.workspace = true
 axpoll.workspace = true
 ax-sync = { workspace = true, features = ["sleep"] }
-bitflags = "2.10"
+bitflags.workspace = true
 dma-api = { workspace = true }
 heapless.workspace = true
 irq-framework = { workspace = true }
 log = { workspace = true }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
-lru = "0.16"
+lru.workspace = true
 rdif-block = { workspace = true }
 scope-local = { workspace = true }
 
@@ -39,3 +41,8 @@ ax-runtime = { path = "../../os/arceos/modules/axruntime", features = ["host-tes
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
+
+[[package.metadata.clippy.configurations]]
+name = "prepared-file-image"
+target = "x86_64-unknown-linux-gnu"
+features = ["host-test", "vfs", "native-block"]

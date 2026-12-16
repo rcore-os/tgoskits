@@ -2,16 +2,15 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
 };
 
 use anyhow::{Context, bail};
 use clap::ValueEnum;
 use tempfile::tempdir;
-use tokio::{process::Command, time::timeout};
+use tokio::process::Command;
 
 use super::{cases::BenchCase, sandbox::ReviewSandbox, scoring::ReviewFinding};
-use crate::support::process::retry_text_file_busy;
+use crate::support::process::{retry_text_file_busy, run_process};
 
 const CODEX_REVIEW_PROMPT: &str = "$review-single-pr offline-benchmark";
 const CLAUDE_REVIEW_PROMPT: &str = "/review-single-pr offline-benchmark";
@@ -318,35 +317,6 @@ fn claude_schema(schema: &str) -> anyhow::Result<String> {
         .context("Claude JSON Schema must be an object")?;
     object.remove("$schema");
     serde_json::to_string(&schema).context("failed to serialize Claude JSON Schema")
-}
-
-async fn run_process(
-    command: &mut Command,
-    timeout_secs: u64,
-    description: &str,
-) -> anyhow::Result<()> {
-    command
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
-    let mut child = retry_text_file_busy(|| command.spawn())
-        .with_context(|| format!("failed to spawn {description}"))?;
-    let status = match timeout(Duration::from_secs(timeout_secs), child.wait()).await {
-        Ok(status) => status.with_context(|| format!("failed to wait for {description}"))?,
-        Err(_) => {
-            child
-                .kill()
-                .await
-                .with_context(|| format!("failed to terminate timed-out {description}"))?;
-            let _ = child.wait().await;
-            bail!("{description} timed out after {timeout_secs} seconds");
-        }
-    };
-    if status.success() {
-        Ok(())
-    } else {
-        bail!("{description} exited with status {status}")
-    }
 }
 
 fn copy_nonempty_output(source: &Path, destination: &Path, role: &str) -> anyhow::Result<()> {
