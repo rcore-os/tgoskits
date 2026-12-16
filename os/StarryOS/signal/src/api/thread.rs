@@ -563,6 +563,10 @@ impl ThreadSignalManager {
         {
             let mut candidate = frame.uctx;
             frame.ucontext.mcontext.restore(&mut candidate);
+            // Linux `valid_native_regs` clears the architecturally reserved
+            // SPSR bits before accepting a user-written return state; do the
+            // same before validating the candidate.
+            candidate.sanitize_user_return_state();
             if !candidate.has_interruptible_user_return_mode() {
                 return Err(crate::SignalError::BadFrame);
             }

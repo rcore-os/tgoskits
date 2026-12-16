@@ -126,6 +126,16 @@ impl UserContext {
             && self.tf.spsr & runtime_daif.mask() == runtime_daif.value
     }
 
+    /// SPSR bits the architecture mandates as RES0, mirroring Linux
+    /// `SPSR_EL1_AARCH64_RES0_BITS` in `valid_native_regs`.
+    const SPSR_RES0_BITS: u64 = 0xFFFF_FFFF_0CDF_E020;
+
+    /// Clears the architecturally reserved SPSR bits from this user return
+    /// state so a user-written non-canonical value never reaches `eret`.
+    pub fn sanitize_user_return_state(&mut self) {
+        self.tf.spsr &= !Self::SPSR_RES0_BITS;
+    }
+
     /// Enters user space without validating the runtime transition.
     ///
     /// It restores the user registers and jumps to the user entry point

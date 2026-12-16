@@ -482,21 +482,34 @@ static void tamper_pstate_handler(int sig, siginfo_t *info, void *uctx)
     sc->pstate = (sc->pstate & ~0x1Full) | 0x9ull;
 }
 
-static int run_state_child(int tamper)
+static void res0_pstate_handler(int sig, siginfo_t *info, void *uctx)
+{
+    (void)sig;
+    (void)info;
+    struct t_sigcontext *sc = &((struct t_ucontext *)uctx)->uc_mcontext;
+    /* Set bit20, inside the architecturally reserved SPSR range20:13, while
+     * keeping EL0/DAIF intact — only a kernel that clears RES0 bits before
+     * `eret` can resume the child safely. */
+    sc->pstate |= 1u << 20;
+}
+
+static int run_state_child(int mode)
 {
     pid_t pid = fork();
     if (pid == 0) {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
-        sa.sa_sigaction = tamper ? tamper_pstate_handler : legal_state_handler;
+        sa.sa_sigaction = mode == 1   ? tamper_pstate_handler
+                         : mode == 2 ? res0_pstate_handler
+                                     : legal_state_handler;
         sa.sa_flags = SA_SIGINFO;
         sigemptyset(&sa.sa_mask);
         if (sigaction(SIGUSR1, &sa, NULL) != 0)
             _exit(90);
         raise(SIGUSR1);
-        /* The legal child resumes here; a wrongly accepted tampered frame
-         * would also land here and fail the exit-status check. */
-        _exit(tamper ? 98 : 0);
+        /* The legal and RES0 children resume here; a wrongly accepted EL1
+         * frame would also land here and fail the exit-status check. */
+        _exit(mode == 1 ? 98 : 0);
     }
     int status = 0;
     waitpid(pid, &status, 0);
@@ -775,9 +788,10 @@ int main(int argc, char **argv)
     }
 
     /* 8. Return-state validation in isolated subprocesses: an untouched
-     *    frame must resume normally, while a pstate tampered to EL1 must
-     *    kill the child with SIGSEGV (the synchronous bad-frame path) and
-     *    must never panic the kernel. */
+     *    frame must resume normally, a pstate tampered to EL1 must kill the
+     *    child with SIGSEGV (the synchronous bad-frame path), and an
+     *    architecturally reserved SPSR bit must be cleared so the child
+     *    resumes safely — none may panic the kernel. */
     {
         int legal = run_state_child(0);
         CHECK(WIFEXITED(legal) && WEXITSTATUS(legal) == 0,
@@ -795,6 +809,16 @@ int main(int argc, char **argv)
             printf("  SKIP | qemu-user does not validate rt_sigreturn pstate "
                    "(child status=0x%x); enforcement verified on StarryOS\n",
                    (unsigned)illegal);
+        }
+        int res0 = run_state_child(2);
+        if (WIFEXITED(res0) && WEXITSTATUS(res0) == 0) {
+            CHECK(1, "RES0-tampered pstate cleared, child resumes safely");
+        } else if (running_on_starry()) {
+            CHECK(0, "RES0-tampered pstate cleared, child resumes safely");
+        } else {
+            printf("  SKIP | qemu-user rt_sigreturn RES0 handling differs "
+                   "(child status=0x%x); enforcement verified on StarryOS\n",
+                   (unsigned)res0);
         }
     }
 
