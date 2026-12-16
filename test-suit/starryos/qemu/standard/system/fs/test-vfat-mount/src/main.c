@@ -21,6 +21,7 @@
 
 #define LOOP_SET_FD 0x4c00
 #define LOOP_CLR_FD 0x4c01
+#define LOOP_GET_STATUS64 0x4c05
 #define FSCONFIG_SET_STRING 1
 #define FSCONFIG_CMD_CREATE 6
 #define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
@@ -37,6 +38,33 @@ static void require(int condition, const char *operation)
         fprintf(stderr, "FAIL: %s: %s\n", operation, strerror(errno));
         exit(1);
     }
+}
+
+/* The cross libc has no linux/loop.h. Keep the fixed-width Linux UAPI layout. */
+struct loop_info64 {
+    uint64_t lo_device, lo_inode, lo_rdevice, lo_offset, lo_sizelimit;
+    uint32_t lo_number, lo_encrypt_type, lo_encrypt_key_size, lo_flags;
+    uint8_t lo_file_name[64], lo_crypt_name[64], lo_encrypt_key[32];
+    uint64_t lo_init[2];
+};
+_Static_assert(sizeof(struct loop_info64) == 232, "Linux loop_info64 ABI");
+
+static void release_loop(int fd, const char *path)
+{
+    require(ioctl(fd, LOOP_CLR_FD, 0) == 0, "request loop autoclear");
+    require(close(fd) == 0, "close loop device");
+
+    /* No other opener remains in this fixture. Verify release before a
+     * subsequent mount or sync can reclaim stale filesystem caches. */
+    struct loop_info64 info;
+    int probe = open(path, O_RDONLY | O_CLOEXEC);
+    require(probe >= 0, "reopen loop device");
+    errno = 0;
+    if (ioctl(probe, LOOP_GET_STATUS64, &info) != -1 || errno != ENXIO) {
+        fprintf(stderr, "FAIL: %s expected unbound loop device (errno=%d)\n", path, errno);
+        exit(EXIT_FAILURE);
+    }
+    require(close(probe) == 0, "close loop probe");
 }
 
 static void put_u16(uint8_t *field, uint16_t value)
@@ -151,8 +179,7 @@ static void test_native_resident_ext4(void)
                 errno == EEXIST, "exclusive create preserves an installed name");
     require(close(fd) == 0 && close(dir) == 0 && umount(MOUNTPOINT) == 0,
             "release native-loop ext4 file and mount");
-    require(ioctl(loop, LOOP_CLR_FD, 0) == 0 && close(loop) == 0,
-            "release the retained native loop binding");
+    release_loop(loop, block_path);
     require(unlink(block_path) == 0, "remove ext4 loop block inode");
 }
 
@@ -260,15 +287,15 @@ int main(void)
                 memcmp(buf, "vfat!", sizeof buf) == 0,
             "read bytes persisted by the legacy VFAT mount");
     close(file);
-    require(umount(MOUNTPOINT) == 0 && ioctl(loop, LOOP_CLR_FD, 0) == 0,
-            "release VFAT mount and loop binding");
-    close(loop);
-    close(image);
+    require(umount(MOUNTPOINT) == 0, "unmount VFAT");
+    release_loop(loop, BLOCK_NODE);
+    require(close(image) == 0, "close VFAT image");
     test_native_resident_ext4();
-    require(unlink(VOLUME) == 0 && unlink(BLOCK_NODE) == 0 &&
-                rmdir(MOUNTPOINT) == 0 && umount(FIXTURE) == 0 &&
-                rmdir(FIXTURE) == 0,
-            "remove VFAT test fixture");
+    require(unlink(VOLUME) == 0, "unlink VFAT image");
+    require(unlink(BLOCK_NODE) == 0, "unlink VFAT loop node");
+    require(rmdir(MOUNTPOINT) == 0, "remove filesystem mountpoint");
+    require(umount(FIXTURE) == 0, "unmount fixture tmpfs");
+    require(rmdir(FIXTURE) == 0, "remove fixture directory");
     puts("VFAT mount APIs and registry passed");
     return 0;
 }
