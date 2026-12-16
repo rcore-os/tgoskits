@@ -83,6 +83,14 @@ pub struct PassthroughInterrupt {
     pub trigger: InterruptTriggerMode,
 }
 
+/// Native CPU DVFS is reserved only if the generated DTB exposes CPU OPPs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CpuDvfs {
+    Host,
+    Available,
+    Guest,
+}
+
 /// Runtime configuration for one VM.
 #[derive(Debug)]
 pub struct AxVMConfig {
@@ -99,6 +107,7 @@ pub struct AxVMConfig {
     reserved_address_ranges: Vec<ReservedAddressConfig>,
     pass_through_ports: Vec<HostPortAssignment>,
     guest_profile: GuestProfile,
+    pub(crate) cpu_dvfs: CpuDvfs,
     memory_regions: Vec<GuestRamRequest>,
     boot_policy: GuestBootPolicy,
     // Physical interrupt sources forwarded to the guest in passthrough mode.
@@ -178,6 +187,7 @@ impl AxVMConfig {
             reserved_address_ranges: params.reserved_address_ranges,
             pass_through_ports: params.pass_through_ports,
             guest_profile: params.guest_profile,
+            cpu_dvfs: CpuDvfs::Host,
             memory_regions: params.memory_regions,
             boot_policy: params.boot_policy,
             passthrough_irq_list: Vec::new(),
@@ -389,6 +399,17 @@ impl AxVMConfig {
     /// Returns whether device selection starts from the host machine.
     pub fn uses_host_profile(&self) -> bool {
         self.guest_profile == GuestProfile::Passthrough
+    }
+
+    /// Allow boot preparation to expose native CPU DVFS when the host has
+    /// no frequency driver. Only a host-derived DTB can claim ownership.
+    pub fn allow_native_cpu_dvfs(&mut self) {
+        self.cpu_dvfs = CpuDvfs::Available;
+    }
+
+    /// Returns whether the guest uses the host passthrough profile.
+    pub fn uses_passthrough_address_space(&self) -> bool {
+        self.uses_host_profile()
     }
 
     /// Returns the machine-owned virtual serial resources.

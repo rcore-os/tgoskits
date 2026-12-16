@@ -38,6 +38,7 @@ pub(crate) fn create_guest_fdt(
     passthrough_device_names: &[String],
     crate_config: &GuestConfig,
     excluded_device_paths: &[String],
+    guest_owns_cpu_dvfs: bool,
 ) -> AxVmResult<Vec<u8>> {
     let phys_cpu_ids = crate_config
         .base
@@ -62,7 +63,7 @@ pub(crate) fn create_guest_fdt(
     let mut guest_tree = FdtTree::clone_filtered(fdt, |node_id, path, node| {
         policy.should_keep(node_id, path, node)
     })?;
-    project_cpu_power_dependencies(&mut guest_tree, crate_config.base.cpu_dvfs.is_guest())?;
+    project_cpu_power_dependencies(&mut guest_tree, guest_owns_cpu_dvfs)?;
     prune_cpu_references(fdt, &mut guest_tree)?;
     super::disabled::apply(&mut guest_tree, crate_config)?;
     // With vCPU over-subscription (more guest vCPUs than host physical CPUs)
@@ -91,15 +92,11 @@ fn project_cpu_power_dependencies(guest: &mut FdtTree, guest_owns_cpufreq: bool)
         "rockchip,pvtm-voltage-sel",
     ];
 
-    let mut has_cpu_opps = false;
     let cpu_ids = super::tree::cpu_node_ids(guest.inner()).collect::<Vec<_>>();
     for node_id in cpu_ids {
         let node = guest.inner_mut().node_mut(node_id).ok_or_else(|| {
             ax_err_type!(InvalidData, "guest CPU node disappeared during filtering")
         })?;
-        has_cpu_opps |= ["operating-points", "operating-points-v2"]
-            .iter()
-            .any(|name| node.get_property(name).is_some());
         for name in HOST_POWER_PROPERTIES {
             // Guest DVFS can use its published native OPPs. CPU idle and
             // cache references remain governed by the virtual platform.
@@ -107,12 +104,6 @@ fn project_cpu_power_dependencies(guest: &mut FdtTree, guest_owns_cpufreq: bool)
                 node.remove_property(name);
             }
         }
-    }
-    if guest_owns_cpufreq && !has_cpu_opps {
-        return Err(ax_err_type!(
-            Unsupported,
-            "cpu_dvfs = guest requires native CPU OPP bindings for the assigned CPUs"
-        ));
     }
     Ok(())
 }
@@ -1130,7 +1121,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let dtb = super::create_guest_fdt(&fdt, &[], &cfg, &[]).unwrap();
+        let dtb = super::create_guest_fdt(&fdt, &[], &cfg, &[], false).unwrap();
         let reparsed = Fdt::from_bytes(&dtb).unwrap();
 
         assert!(reparsed.get_by_path_id("/cpus/cpu@101").is_some());
@@ -1143,7 +1134,7 @@ mod tests {
         cfg.base.phys_cpu_ids = Some(std::vec![0x100, 0x101]);
         cfg.base.phys_cpu_sets = Some(std::vec![1, 1]);
         assert!(matches!(
-            super::create_guest_fdt(&fdt, &[], &cfg, &[]),
+            super::create_guest_fdt(&fdt, &[], &cfg, &[], false),
             Err(crate::AxVmError::InvalidConfig { detail }) if detail.contains("/cpus/cpu@101")
         ));
     }
@@ -1180,9 +1171,14 @@ mod tests {
             ..Default::default()
         };
 
-        let dtb =
-            super::create_guest_fdt(&host, &passthrough_devices, &cfg, &excluded_device_paths)
-                .unwrap();
+        let dtb = super::create_guest_fdt(
+            &host,
+            &passthrough_devices,
+            &cfg,
+            &excluded_device_paths,
+            false,
+        )
+        .unwrap();
         let guest = Fdt::from_bytes(&dtb).unwrap();
 
         assert!(guest.get_by_path_id("/soc").is_some());
@@ -1223,7 +1219,7 @@ mod tests {
             .map(|device| device.path.clone())
             .collect::<std::vec::Vec<_>>();
 
-        let dtb = super::create_guest_fdt(&fdt, &selected, &cfg, &excluded).unwrap();
+        let dtb = super::create_guest_fdt(&fdt, &selected, &cfg, &excluded, false).unwrap();
         let guest = Fdt::from_bytes(&dtb).unwrap();
 
         assert!(guest.get_by_path_id("/soc/pci@30000000").is_none());
@@ -1289,13 +1285,13 @@ mod tests {
         cfg.base.phys_cpu_ids = Some(std::vec![0]);
         let paths: [std::string::String; 2] =
             ["/interrupt-controller@1000".into(), "/peripheral".into()];
-        let bytes = super::create_guest_fdt(&fdt, &[], &cfg, &[]).unwrap();
+        let bytes = super::create_guest_fdt(&fdt, &[], &cfg, &[], false).unwrap();
         let guest = Fdt::from_bytes(&bytes).unwrap();
         assert!(guest.get_by_path_id("/machine").is_some());
         for path in &paths {
             assert!(guest.get_by_path_id(path).is_none());
         }
-        let bytes = super::create_guest_fdt(&fdt, &paths, &cfg, &[]).unwrap();
+        let bytes = super::create_guest_fdt(&fdt, &paths, &cfg, &[], false).unwrap();
         let guest = Fdt::from_bytes(&bytes).unwrap();
         for path in &paths {
             assert!(guest.get_by_path_id(path).is_some());
@@ -1303,7 +1299,7 @@ mod tests {
                 .disabled
                 .push(PhysicalDeviceRef { path: path.clone() });
         }
-        let bytes = super::create_guest_fdt(&fdt, &paths, &cfg, &paths).unwrap();
+        let bytes = super::create_guest_fdt(&fdt, &paths, &cfg, &paths, false).unwrap();
         let guest = Fdt::from_bytes(&bytes).unwrap();
         for path in &paths {
             assert!(guest.get_by_path_id(path).is_none());
@@ -1311,7 +1307,7 @@ mod tests {
         cfg.devices.disabled.push(PhysicalDeviceRef {
             path: "/machine".into(),
         });
-        assert!(super::create_guest_fdt(&fdt, &paths, &cfg, &paths).is_err());
+        assert!(super::create_guest_fdt(&fdt, &paths, &cfg, &paths, false).is_err());
     }
 
     #[test]
@@ -1329,7 +1325,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let dtb = super::create_guest_fdt(&fdt, &[], &cfg, &[]).unwrap();
+        let dtb = super::create_guest_fdt(&fdt, &[], &cfg, &[], false).unwrap();
         let reparsed = Fdt::from_bytes(&dtb).unwrap();
 
         assert!(reparsed.get_by_path_id("/psci").is_some());
@@ -1381,7 +1377,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let dtb = super::create_guest_fdt(&fdt, &[], &cfg, &[]).unwrap();
+        let dtb = super::create_guest_fdt(&fdt, &[], &cfg, &[], false).unwrap();
         let reparsed = Fdt::from_bytes(&dtb).unwrap();
         let plic = reparsed.get_by_path("/soc/plic@c000000").unwrap();
         assert!(reparsed.get_by_path_id("/its@8080000").is_some());
@@ -1424,7 +1420,7 @@ mod tests {
             ..Default::default()
         };
 
-        let dtb = super::create_guest_fdt(&host, &passthrough_devices, &cfg, &[]).unwrap();
+        let dtb = super::create_guest_fdt(&host, &passthrough_devices, &cfg, &[], false).unwrap();
         let guest = Fdt::from_bytes(&dtb).unwrap();
         // Resource extraction reparses the filtered firmware before installing devices.
         find_all_passthrough_devices(&vm_cfg, &guest).unwrap();
@@ -1516,7 +1512,7 @@ mod tests {
             ..Default::default()
         };
 
-        let dtb = super::create_guest_fdt(&host, &[], &cfg, &[]).unwrap();
+        let dtb = super::create_guest_fdt(&host, &[], &cfg, &[], false).unwrap();
         let guest = Fdt::from_bytes(&dtb).unwrap();
 
         // `cpu@1` and `cpu@2` have no host CPU node, so they are cloned from

@@ -2,7 +2,7 @@
 
 use std::format;
 
-use axvmconfig::{GuestConfig, GuestType};
+use axvmconfig::GuestConfig;
 
 use super::{BootImageProvider, fdt::GuestDtbImage, images::ImageLoaderCore};
 use crate::{AxVM, AxVmResult, PreparedMemoryLayout, ax_err, config::AxVMConfig};
@@ -53,24 +53,8 @@ pub fn prepare_guest_boot(
     mut config: GuestConfig,
     provider: &dyn BootImageProvider,
 ) -> AxVmResult<PreparedGuestBoot> {
-    let guest_owns_cpu_dvfs = config.base.cpu_dvfs.is_guest();
-    if guest_owns_cpu_dvfs
-        && (config.base.guest_type != GuestType::Passthrough
-            || config.kernel.dtb_path.is_some()
-            || config.base.phys_cpu_sets.is_some()
-            || config.base.phys_cpu_ids.is_none())
-    {
-        return ax_err!(
-            InvalidInput,
-            "cpu_dvfs = guest requires a passthrough guest, a host-derived DTB and native \
-             phys_cpu_ids without phys_cpu_sets"
-        );
-    }
     validate_kernel_image(&config, provider)?;
     let guest_dtb = crate::arch::current::prepare_guest_boot(vm_config, &mut config, provider)?;
-    if guest_owns_cpu_dvfs && guest_dtb.is_none() {
-        return ax_err!(Unsupported, "guest CPU DVFS requires a host-derived DTB");
-    }
     let initial_ramdisk_len = vm_config
         .image_config
         .ramdisk
