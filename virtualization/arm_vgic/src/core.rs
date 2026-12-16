@@ -12,8 +12,8 @@ use axdevice_base::{
 use axvm_types::AccessWidth;
 
 use crate::{
-    ArmVgicConfig, EventId, GicV3Backend, GicV3Native, GicV3VcpuBinding, GicV3VcpuWake, GicVcpuId,
-    GuestMemory, HostGicVersion, ItsDeviceId, LpiId, PhysicalIrqId, SpiId, TriggerMode,
+    ArmVgicConfig, EventId, GicV3Backend, GicV3Native, GicV3VcpuWake, GicVcpuId, GuestMemory,
+    HostGicVersion, ItsDeviceId, LpiId, PhysicalIrqId, SpiId, TriggerMode, VcpuInterruptBinding,
     VgicController, VgicError, VgicResult,
 };
 
@@ -131,7 +131,7 @@ impl VgicCore {
         &self,
         vcpu: usize,
         wake: Arc<dyn GicV3VcpuWake>,
-    ) -> VgicResult<GicV3VcpuBinding> {
+    ) -> VgicResult<VcpuInterruptBinding> {
         let affinity = self
             .config
             .vcpu_affinities()

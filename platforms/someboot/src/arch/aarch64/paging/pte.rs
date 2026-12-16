@@ -9,7 +9,7 @@ use ax_cpu::{
     paging::{DescriptorFlags, PageTableEntry, TableMeta},
 };
 
-use crate::mem::{MemAttributes, PteConfig};
+use crate::mem::{MemoryCache, PteConfig};
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -47,12 +47,12 @@ impl PageTableEntry for Entry {
         #[cfg(feature = "hv")]
         flags.set(DescriptorFlags::UXN, !config.executable);
 
-        let (slot, shareability) = match config.mem_attr {
-            MemAttributes::Device => (0, DescriptorFlags::SH_OUTER),
+        let (slot, shareability) = match config.cache {
+            MemoryCache::Device => (0, DescriptorFlags::SH_OUTER),
             // CPU-local aliases remain ordinary coherent RAM, including when
             // another CPU accesses their published runtime state.
-            MemAttributes::Normal | MemAttributes::PerCpu => (1, DescriptorFlags::SH_INNER),
-            MemAttributes::Uncached => (2, DescriptorFlags::SH_OUTER),
+            MemoryCache::Normal => (1, DescriptorFlags::SH_INNER),
+            MemoryCache::Uncached => (2, DescriptorFlags::SH_OUTER),
         };
         flags |= shareability;
         flags = flags
@@ -94,10 +94,10 @@ impl PageTableEntry for Entry {
             lower,
             dirty: flags.contains(DescriptorFlags::AF),
             global: !flags.contains(DescriptorFlags::NON_GLOBAL),
-            mem_attr: match flags.attribute_index() {
-                0 => MemAttributes::Device,
-                2 => MemAttributes::Uncached,
-                _ => MemAttributes::Normal,
+            cache: match flags.attribute_index() {
+                0 => MemoryCache::Device,
+                2 => MemoryCache::Uncached,
+                _ => MemoryCache::Normal,
             },
         }
     }

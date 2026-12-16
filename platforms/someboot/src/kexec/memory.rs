@@ -38,8 +38,8 @@ impl KexecBootInfo {
             }
         }
         if let Some(range) = reclaimed_initrd {
-            // The cold firmware path uses Reserved for an archive cut from Free;
-            // the receipt, not the descriptor kind, proves that it was returned.
+            // The wire keeps archive pages pinned until the allocator receipt
+            // proves the transfer, including pages marked ReclaimableInitramfs.
             assign(&mut map, range, FREE, |kind| {
                 matches!(kind, BOOT_DATA | RESERVED)
             })?;
@@ -73,11 +73,8 @@ impl KexecBootInfo {
         if map.len + 2 * MAX_RECLAIM_RANGES > MAX_MAP_ENTRIES {
             return Err(KexecError::Capacity);
         }
-        // The receiver's boot allocator needs a Free region strictly above
-        // 8 MiB (`mem::start_boot_allocation`) after the final snapshot
-        // overlay is applied. Reject an impossible map early; the seal path
-        // checks the final map again because protected ranges can consume
-        // more than a fixed margin.
+        // Keep the handoff's contiguous 8 MiB headroom requirement. The
+        // receiver plans exact FDT, CPU and page-table allocations separately.
         if !has_boot_allocation_free(&map) {
             return Err(KexecError::Capacity);
         }

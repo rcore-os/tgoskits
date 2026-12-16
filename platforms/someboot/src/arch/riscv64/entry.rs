@@ -223,17 +223,7 @@ fn kexec_primary(_hart_id: usize, boot_info_paddr: usize) -> ! {
         crate::entry::abort_boot(format_args!("invalid kexec handoff record: {error}"));
     }
     println!("RISC-V64 kexec entry.");
-
-    let kernel_code_start_lma = ext_sym_addr!(_head);
-    let kernel_code_end_lma = ext_sym_addr!(__kernel_code_end);
-
-    crate::entry::primary_init_early(PrimaryCpuInitInfo {
-        kernel_start: kernel_code_start_lma.into(),
-        kernel_end: kernel_code_end_lma.into(),
-        kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
-    });
-    super::initialize_timebase();
-    super::paging::enable_mmu(crate::console::early_mmio())
+    primary_init()
 }
 
 fn primary_entry(fdt_addr: usize) -> ! {
@@ -246,16 +236,30 @@ fn primary_entry(fdt_addr: usize) -> ! {
     <<super::Arch as crate::ArchTrait>::Console as crate::console::ArchConsoleOps>::init();
     println!("RISC-V64 SBI kernel entry.");
 
-    let kernel_code_start_lma = ext_sym_addr!(_head);
-    let kernel_code_end_lma = ext_sym_addr!(__kernel_code_end);
+    primary_init()
+}
 
-    crate::entry::primary_init_early(PrimaryCpuInitInfo {
-        kernel_start: kernel_code_start_lma.into(),
-        kernel_end: kernel_code_end_lma.into(),
-        kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
-    });
+#[cfg(efi)]
+pub(super) fn enter_after_efi_exit(plan: crate::entry::PrimaryBootPlan) -> ! {
+    let _ = super::sbi::set_timer(u64::MAX);
+    <<super::Arch as crate::ArchTrait>::Console as crate::console::ArchConsoleOps>::init();
+    let memory = crate::entry::execute_primary(plan);
     super::initialize_timebase();
-    super::paging::enable_mmu(crate::console::early_mmio())
+    super::paging::enable_mmu(memory)
+}
+
+fn primary_init() -> ! {
+    let memory = crate::entry::primary_init_early(primary_init_info());
+    super::initialize_timebase();
+    super::paging::enable_mmu(memory)
+}
+
+pub(super) fn primary_init_info() -> PrimaryCpuInitInfo {
+    PrimaryCpuInitInfo {
+        kernel_start: ext_sym_addr!(_head).into(),
+        kernel_end: ext_sym_addr!(__kernel_code_end).into(),
+        kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
+    }
 }
 
 /// Re-establishes the standard global pointer after entering the high virtual

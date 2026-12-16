@@ -20,7 +20,10 @@ use axdevice_base::*;
 
 use crate::{interrupt::*, *};
 
-/// A device capability that can be polled by the VM runtime.
+/// A capability that advances device work in a schedulable context.
+///
+/// Register handlers publish work and return. The poll owner can advance
+/// device FIFOs and host backends outside the register-state lock.
 pub trait PollableDeviceOps: Send + Sync {
     /// Advances the device using the current monotonic time in nanoseconds.
     fn poll(&self, now_ns: u64) -> DeviceManagerResult;

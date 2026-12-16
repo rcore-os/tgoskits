@@ -84,7 +84,6 @@ on:
       - "apps/axvisor/normal/qemu-timer-stress/build-aarch64-unknown-none-softfloat.toml"
       - "apps/linux/ivshmem/uio/LICENSE"
       - "apps/zephyr/ivshmem/zephyr/module.yml"
-      - "apps/starry/claw-code-regression/build-x86_64-unknown-none.toml"
       - "apps/starry/qemu/build-x86_64-unknown-none.toml"
       - "apps/starry/selfhost/build-x86_64-unknown-none.toml"
       - "apps/starry/stress/git-https/build-x86_64-unknown-none.toml"

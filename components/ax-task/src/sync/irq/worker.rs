@@ -1,15 +1,13 @@
 use core::time::Duration;
 
 use crate::{
-    runtime::service::reclaim::quiesce_irq_wait,
-    sync::{
-        WaitQueue,
-        irq::{IrqRegisterResult, IrqWaitCell, IrqWaitRegistration},
-    },
+    runtime::{service::reclaim::quiesce_irq_wait, task_runtime},
+    sync::irq::{IrqRegisterResult, IrqWaitCell, IrqWaitRegistration},
     thread::{
         TaskError, ThreadWakeHandle,
-        current::park::{CurrentParkStart, begin_current_park},
+        current::{acquire_worker_park_permit, park::wait_for_direct_wake},
     },
+    time::MonotonicDeadline,
 };
 
 /// Fixed-owner waiter for one hard-IRQ notification cell.
@@ -38,41 +36,32 @@ impl IrqWorkerWaiter {
     /// completion workers: the producer wakes the scheduler task directly and
     /// the scheduler remains the sole owner of its blocked/runnable state.
     pub fn wait(&self, event: &IrqWaitCell) -> Result<(), TaskError> {
-        match event.register(&self.registration) {
-            IrqRegisterResult::Occupied => Err(TaskError::InvalidConfiguration),
-            IrqRegisterResult::ConsumedPending => Ok(()),
-            IrqRegisterResult::Registered(token)
-            | IrqRegisterResult::NotificationInFlight(token) => loop {
-                if !token.is_attached() {
-                    return quiesce_irq_wait(token);
-                }
-                match begin_current_park()? {
-                    CurrentParkStart::Notified => {}
-                    CurrentParkStart::Prepared(park) => {
-                        let _resume = park.commit()?;
-                    }
-                }
-            },
-        }
+        self.wait_until(event, None).map(|_| ())
     }
 
-    /// Waits until notification or a relative timeout expires.
-    ///
-    /// The timeout path retains the generic wait-queue race arbitration until
-    /// the IRQ registration exposes a typed notify-versus-timeout outcome.
-    /// The unbounded completion hot path uses [`Self::wait`] and owns no
-    /// detached task wait queue.
+    /// Returns true if the relative timeout elapsed with the cell still attached.
     pub fn wait_timeout(&self, event: &IrqWaitCell, timeout: Duration) -> Result<bool, TaskError> {
-        match event.register(&self.registration) {
-            IrqRegisterResult::Occupied => Err(TaskError::InvalidConfiguration),
-            IrqRegisterResult::ConsumedPending => Ok(false),
+        self.wait_until(
+            event,
+            Some(task_runtime::monotonic_now().deadline_after(timeout)),
+        )
+    }
+
+    fn wait_until(
+        &self,
+        event: &IrqWaitCell,
+        deadline: Option<MonotonicDeadline>,
+    ) -> Result<bool, TaskError> {
+        let permit = acquire_worker_park_permit()?;
+        let token = match event.register(&self.registration) {
+            IrqRegisterResult::Occupied => return Err(TaskError::InvalidConfiguration),
+            IrqRegisterResult::ConsumedPending => return Ok(false),
             IrqRegisterResult::Registered(token)
-            | IrqRegisterResult::NotificationInFlight(token) => {
-                let park = WaitQueue::new();
-                let timed_out = park.wait_timeout_until(timeout, || !token.is_attached());
-                quiesce_irq_wait(token)?;
-                Ok(timed_out)
-            }
-        }
+            | IrqRegisterResult::NotificationInFlight(token) => token,
+        };
+        let result = wait_for_direct_wake(&permit, deadline, || !token.is_attached());
+        // A timer or scheduler failure must also release the IRQ registration.
+        quiesce_irq_wait(token)?;
+        result
     }
 }

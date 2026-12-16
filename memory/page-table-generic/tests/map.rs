@@ -1154,3 +1154,109 @@ fn map_page_rejects_page_size_missing_from_table_levels() {
     ));
     assert!(!page_table.is_mapped(VirtAddr::from_usize(0x20_0000)));
 }
+
+#[test]
+fn mapping_frame_budget_matches_real_child_tables() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct Budget(Arc<AtomicUsize>);
+
+    impl Budget {
+        fn new(frames: usize) -> Self {
+            Self(Arc::new(AtomicUsize::new(frames)))
+        }
+
+        fn remaining(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    impl FrameAllocator for Budget {
+        fn alloc_frame(&self) -> Option<PhysAddr> {
+            self.0
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .ok()?;
+            Fram4k.alloc_frame()
+        }
+
+        fn dealloc_frame(&self, frame: PhysAddr) {
+            Fram4k.dealloc_frame(frame);
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn phys_to_virt(&self, paddr: PhysAddr) -> *mut u8 {
+            Fram4k.phys_to_virt(paddr)
+        }
+    }
+
+    type Table = PageTable<T4kL3, Budget>;
+    let page = T4kL3::PAGE_SIZE;
+    let huge = 2 * MB;
+    let aligned = MapConfig {
+        vaddr: (4 * MB).into(),
+        paddr: (8 * MB).into(),
+        size: huge,
+        pte: MappingFlags::READ.into(),
+        allow_huge: true,
+        flush: false,
+    };
+    let partial = MapConfig {
+        size: huge - 1,
+        ..aligned
+    };
+    let mixed = MapConfig {
+        vaddr: (4 * MB - page).into(),
+        paddr: (8 * MB - page).into(),
+        size: huge + 2 * page,
+        ..aligned
+    };
+
+    for (mapping, frames, first_level) in [(aligned, 1, 2), (partial, 2, 1), (mixed, 3, 1)] {
+        let estimate = Table::mapping_table_frames(&mapping).unwrap();
+        assert_eq!(estimate, frames);
+
+        let budget = Budget::new(1 + estimate);
+        let mut table = Table::new(budget.clone()).unwrap();
+        table.map(&mapping).unwrap();
+        assert_eq!(budget.remaining(), 0);
+        assert_eq!(
+            table.translate_with_level(mapping.vaddr).unwrap().2,
+            first_level
+        );
+
+        let mut short = Table::new(Budget::new(estimate)).unwrap();
+        assert_eq!(short.map(&mapping), Err(PagingError::NoMemory));
+    }
+
+    let adjacent = MapConfig {
+        vaddr: (4 * MB - 2 * page).into(),
+        paddr: (8 * MB - 2 * page).into(),
+        size: page,
+        ..aligned
+    };
+    let estimates = Table::mapping_table_frames(&mixed).unwrap()
+        + Table::mapping_table_frames(&adjacent).unwrap();
+    let budget = Budget::new(1 + estimates);
+    let mut table = Table::new(budget.clone()).unwrap();
+    table.map(&mixed).unwrap();
+    table.map(&adjacent).unwrap();
+    assert_eq!(
+        budget.remaining(),
+        Table::mapping_table_frames(&adjacent).unwrap()
+    );
+    for (vaddr, paddr, level) in [
+        (adjacent.vaddr, adjacent.paddr, 1),
+        (mixed.vaddr, mixed.paddr, 1),
+        (aligned.vaddr, aligned.paddr, 2),
+        ((6 * MB).into(), (10 * MB).into(), 1),
+    ] {
+        let (mapped, _, actual_level) = table.translate_with_level(vaddr).unwrap();
+        assert_eq!((mapped, actual_level), (paddr, level));
+    }
+}

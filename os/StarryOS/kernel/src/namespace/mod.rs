@@ -12,6 +12,7 @@ pub use ipc::{IpcNamespace, ROOT_IPC_NS};
 pub use net::{NetNamespace, ROOT_NET_NS};
 pub use user::{ROOT_USER_NS, UserNamespace};
 pub(crate) use user::ns_capable;
+pub(crate) use uts::version_banner;
 pub use uts::{ROOT_UTS_NS, UtNamespace, build_utsname};
 
 use crate::sync::RawSpinLock;

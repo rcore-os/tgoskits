@@ -81,7 +81,7 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
         PageTableRef::from_paddr(ax_hal::KernelMmu::read_kernel_page_table(), PagingAllocator)
     };
     let mut aspace = AddrSpace::new_empty(base, size)?;
-    for r in ax_hal::mem::memory_regions() {
+    for r in ax_hal::mem::memory_regions().filter(|r| !r.flags.contains(MemRegionFlags::NO_MAP)) {
         // mapped range should contain the whole region if it is not aligned.
         let start = r.paddr.align_down_4k();
         let end = (r.paddr + r.size).align_up_4k();

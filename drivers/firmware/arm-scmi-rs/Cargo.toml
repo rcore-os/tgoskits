@@ -11,17 +11,17 @@ categories = ["embedded", "hardware-support", "no-std", "os"]
 
 [dependencies]
 ax-sync = { workspace = true }
-bitflags = "2"
-log = "0.4"
+bitflags.workspace = true
+log.workspace = true
 mbarrier = "0.1"
 smccc = "0.2"
-thiserror = {version = "2", default-features = false}
-tock-registers = "0.10"
-nb = "1"
+thiserror.workspace = true
+tock-registers.workspace = true
+nb.workspace = true
 aarch64-cpu-ext = "0.1"
 
 [dev-dependencies]
-num-align = "0.1"
+num-align.workspace = true
 
 # Integration test is temporarily disabled.
 # [[test]]
