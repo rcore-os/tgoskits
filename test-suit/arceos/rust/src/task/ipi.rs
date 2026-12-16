@@ -137,16 +137,17 @@ fn exercise_irq_masked_idle_wake(target_cpu: usize, sender_cpu: usize) {
             // interrupt-masked boundary while allowing the emulator to run
             // another vCPU.
             ax_cpu::interrupt::wait_for_irqs_disabled();
-            if !IDLE_IPI_ACKNOWLEDGED.load(Ordering::Acquire) {
-                ax_cpu::interrupt::disable_irqs();
-            }
+            assert!(
+                ax_cpu::interrupt::irqs_enabled(),
+                "IRQ-masked idle wait must return with IRQ delivery enabled"
+            );
+            // The IPI may complete at any point after the wait returns.
+            // Mask before checking the flag so a retry cannot miss the wake.
+            ax_cpu::interrupt::disable_irqs();
         }
 
         set_idle_test_timer_irq_enabled(true);
-        assert!(
-            ax_cpu::interrupt::irqs_enabled(),
-            "IRQ-masked idle wait must return with IRQ delivery enabled"
-        );
+        ax_cpu::interrupt::enable_irqs();
     });
 
     let sender = thread::spawn(move || {

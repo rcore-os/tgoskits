@@ -5,12 +5,34 @@ use std::{boxed::Box, vec::Vec};
 use axvm_types::VmArchVcpuOps;
 
 use super::super::{AxVMResources, VCpu};
-use crate::AxVmResult;
+use crate::{AxVmError, AxVmResult, config::PhysCpuList};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum VcpuPlacementRequest {
+    Shared { affinity: usize },
+    Exclusive { cpu: usize },
+}
+
+impl VcpuPlacementRequest {
+    pub(crate) const fn affinity(self) -> usize {
+        match self {
+            Self::Shared { affinity } => affinity,
+            Self::Exclusive { cpu } => 1 << cpu,
+        }
+    }
+
+    pub(crate) const fn exclusive_cpu(self) -> Option<usize> {
+        match self {
+            Self::Shared { .. } => None,
+            Self::Exclusive { cpu } => Some(cpu),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VcpuPlacement {
     pub(crate) id: usize,
-    pub(crate) phys_cpu_set: Option<usize>,
+    pub(crate) placement: VcpuPlacementRequest,
     pub(crate) phys_cpu_id: usize,
 }
 
@@ -41,7 +63,7 @@ impl PreparedVcpus {
             vcpus.push(VCpu::new(
                 vm_id,
                 placement.id,
-                placement.phys_cpu_set,
+                Some(placement.placement.affinity()),
                 arch_config,
             )?);
         }
@@ -91,17 +113,79 @@ impl<'a> IntoIterator for &'a mut PreparedVcpus {
     }
 }
 
-impl AxVMResources {
-    pub(crate) fn vcpu_placements(&self, config: &crate::config::AxVMConfig) -> Vec<VcpuPlacement> {
-        config
-            .phys_cpu_ls
-            .get_vcpu_affinities_pcpu_ids()
+impl VcpuPlacement {
+    pub(crate) fn plan(config: &PhysCpuList) -> AxVmResult<Vec<Self>> {
+        use crate::host::task;
+        let enabled = crate::percpu::enabled_cpu_mask();
+        let shared = task::active_cpu_set()
+            .map_err(|error| AxVmError::host("read shared CPU availability", error))?
+            .iter()
+            .filter(|cpu| cpu.as_usize() < usize::BITS as usize)
+            .fold(0usize, |mask, cpu| mask | (1usize << cpu.as_usize()))
+            & enabled;
+        let pool = task::exclusive_cpu_pool()
+            .map_err(|error| AxVmError::host("read host exclusive CPU pool", error))?
+            as usize
+            & enabled;
+        let mappings = config.get_vcpu_affinities_pcpu_ids();
+        let mut requested = std::vec![false; mappings.len()];
+        for &id in config.exclusive_vcpus() {
+            let selected = requested.get_mut(id).ok_or_else(|| {
+                AxVmError::invalid_config(std::format!(
+                    "exclusive_vcpus names nonexistent vCPU {id}"
+                ))
+            })?;
+            if core::mem::replace(selected, true) {
+                return Err(AxVmError::invalid_config(std::format!(
+                    "vCPU {id} is selected twice"
+                )));
+            }
+        }
+        let mut assigned = 0usize;
+        mappings
             .into_iter()
-            .map(|(id, phys_cpu_set, phys_cpu_id)| VcpuPlacement {
-                id,
-                phys_cpu_set,
-                phys_cpu_id,
+            .map(|(id, affinity, phys_cpu_id)| {
+                let placement = if requested[id] {
+                    let mask = affinity
+                        .filter(|mask| mask.is_power_of_two() && mask & pool == *mask)
+                        .ok_or_else(|| {
+                            AxVmError::invalid_config(std::format!(
+                                "exclusive vCPU {id} needs a single enabled CPU in the exclusive \
+                                 pool"
+                            ))
+                        })?;
+                    if assigned & mask != 0 {
+                        return Err(AxVmError::invalid_config(
+                            "multiple vCPUs request the same exclusive CPU",
+                        ));
+                    }
+                    assigned |= mask;
+                    VcpuPlacementRequest::Exclusive {
+                        cpu: mask.trailing_zeros() as usize,
+                    }
+                } else {
+                    let affinity = affinity.unwrap_or(shared);
+                    if affinity == 0 || affinity & shared != affinity {
+                        return Err(AxVmError::invalid_config(std::format!(
+                            "shared vCPU {id} affinity must select enabled CPUs in the shared \
+                             partition"
+                        )));
+                    }
+                    VcpuPlacementRequest::Shared { affinity }
+                };
+                Ok(Self {
+                    id,
+                    placement,
+                    phys_cpu_id,
+                })
             })
+            .collect()
+    }
+
+    pub(crate) fn mappings(placements: &[Self]) -> Vec<(usize, Option<usize>, usize)> {
+        placements
+            .iter()
+            .map(|p| (p.id, Some(p.placement.affinity()), p.phys_cpu_id))
             .collect()
     }
 }

@@ -36,6 +36,8 @@ pub enum InboxOperation {
     SchedulerTick,
     /// Deliver one coalesced Deadline overrun in ordinary task context.
     DeadlineOverrun,
+    /// Makes an unpublished task runnable on its first owner CPU.
+    InitialActivation,
 }
 
 /// Allocation-free scheduler request copied into owner CPU storage.
@@ -88,6 +90,20 @@ impl InboxMessage {
             balance_class: None,
             payload,
         }
+    }
+
+    /// Marks a reserved runqueue delivery as the task's first activation.
+    pub(crate) fn for_initial_activation(mut self) -> Self {
+        assert_eq!(self.operation, InboxOperation::Migration);
+        self.operation = InboxOperation::InitialActivation;
+        self
+    }
+
+    pub(crate) const fn is_placement_transfer(self) -> bool {
+        matches!(
+            self.operation,
+            InboxOperation::Migration | InboxOperation::InitialActivation
+        )
     }
 
     /// Creates an owner-local affinity reconciliation request.

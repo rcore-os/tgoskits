@@ -60,6 +60,7 @@ default = ["ax-std/net"]
 host-xtask = []
 axtest = []
 sstc = ["axvm/sstc"]
+rt-trace = ["axvm/rt-trace"]
 # Web control plane: HTTP API, browser console, and the optional dashboard.
 web = [
   "ax-std/net",

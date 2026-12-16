@@ -298,6 +298,10 @@ pub struct VMBaseConfig {
     ///   each mask must be non-zero, fit the host CPU width, and select one host CPU.
     ///   Other scheduler paths may support masks selecting multiple physical CPUs.
     pub phys_cpu_sets: Option<Vec<usize>>,
+    /// Zero-based vCPU indices that require exclusive host CPU leases.
+    /// Each selected vCPU needs a singleton affinity in the host's exclusive pool.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclusive_vcpus: Vec<usize>,
 }
 
 /// The configuration structure for the guest VM kernel.
