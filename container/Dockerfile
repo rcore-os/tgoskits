@@ -127,6 +127,7 @@ RUN set -eux; \
       aarch64-unknown-linux-musl \
       riscv64gc-unknown-linux-musl \
       loongarch64-unknown-linux-musl; \
+    cargo install ostool --version 0.33.0 --locked --bin ostool; \
     cargo install cargo-binutils --locked; \
     rust_sysroot="$(rustc --print sysroot)"; \
     ln -s "${rust_sysroot}"/lib/libLLVM.so.* "${rust_sysroot}/lib/libLLVM.so"; \
