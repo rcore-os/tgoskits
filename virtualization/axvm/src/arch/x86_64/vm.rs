@@ -62,7 +62,6 @@ impl X86_64Arch {
         let vm_id = vm.id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
-            let placements = &resources.vcpu_placements;
             let devices = PreparedDevices::build_planned(resources, ports)?;
             let interrupt_controller = devices
                 .devices()
@@ -75,6 +74,7 @@ impl X86_64Arch {
                 .services()
                 .require::<X86InterruptDomainRuntimeKey>()?
                 .run_binding();
+            let placements = &resources.vcpu_placements;
             let mut vcpus = PreparedVcpus::create(vm_id, placements, |placement| {
                 Ok(X86VcpuCreateConfig::new(AxvmX86VlapicRuntime::new(
                     vm_id,
