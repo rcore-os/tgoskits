@@ -1,0 +1,483 @@
+#!/bin/sh
+set -eu
+
+OK=0
+STAGE="init"
+SESSION="starry-cmux"
+WORK="/tmp/cmux-tui-smoke"
+SRV_PID=""
+REMOTE_CLI_PID=""
+term_claude=""
+term_codex=""
+GUEST_ARCH="$(uname -m)"
+HAS_HARNESSES=0
+if [ "$GUEST_ARCH" = "x86_64" ]; then
+    HAS_HARNESSES=1
+fi
+
+cleanup() {
+    rc=$?
+    if [ "$OK" -ne 1 ]; then
+        echo "ERROR: cmux-tui-smoke failed during stage=${STAGE} (rc=${rc})" >&2
+        if [ -f "$WORK/server.log" ]; then
+            echo "--- server.log ---" >&2
+            cat "$WORK/server.log" >&2 || true
+        fi
+        if [ -n "$SRV_PID" ]; then
+            echo "--- agent list ---" >&2
+            cmux-tui --session "$SESSION" --json agent list >&2 2>&1 || true
+            if [ -n "$term_claude" ]; then
+                echo "--- term_claude screen ---" >&2
+                cmux-tui --session "$SESSION" --json terminal "$term_claude" screen read >&2 2>&1 || true
+            fi
+            if [ -n "$term_codex" ]; then
+                echo "--- term_codex screen ---" >&2
+                cmux-tui --session "$SESSION" --json terminal "$term_codex" screen read >&2 2>&1 || true
+            fi
+        fi
+    fi
+    if [ -n "$SRV_PID" ]; then
+        cmux-tui --session "$SESSION" server stop >/dev/null 2>&1 || true
+        kill "$SRV_PID" >/dev/null 2>&1 || true
+        wait "$SRV_PID" >/dev/null 2>&1 || true
+    fi
+    if [ -n "$REMOTE_CLI_PID" ]; then
+        kill "$REMOTE_CLI_PID" >/dev/null 2>&1 || true
+        wait "$REMOTE_CLI_PID" >/dev/null 2>&1 || true
+    fi
+    if [ -f /run/cmux-dropbear-2229.pid ]; then
+        kill "$(cat /run/cmux-dropbear-2229.pid 2>/dev/null)" >/dev/null 2>&1 || true
+        rm -f /run/cmux-dropbear-2229.pid
+    fi
+    rm -rf "$WORK" /tmp/cmux-collab-repo \
+        /root/.local/state/cmux-smoke-rstate /root/.local/state/cmux-smoke-cstate \
+        /root/.local/state/cmux-smoke-client.sock
+    if [ "$OK" -ne 1 ]; then
+        echo "STARRY_CMUX_TUI_FAILED"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+rm -rf "$WORK" /tmp/cmux-collab-repo
+mkdir -p "$WORK/home/.claude" "$WORK/home/.codex" "$WORK/tmp" "$WORK/data" "$WORK/cfg"
+
+export HOME="$WORK/home"
+export TMPDIR="$WORK/tmp"
+export XDG_DATA_HOME="$WORK/data"
+export XDG_CONFIG_HOME="$WORK/cfg"
+export USER="root"
+export SHELL="/bin/sh"
+export TERM="xterm-256color"
+export PATH="${CMUX_SMOKE_PREPEND_PATH:+$CMUX_SMOKE_PREPEND_PATH:}/usr/local/bin:/usr/sbin:/usr/bin:/bin:/sbin"
+export DISABLE_AUTOUPDATER=1
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export DISABLE_TELEMETRY=1
+export DISABLE_ERROR_REPORTING=1
+export CODEX_HOME="$HOME/.codex"
+
+STAGE="1/5-tools-and-hooks"
+echo "=== [1/5] Verify cmux-tui and guest runtime tools (arch=${GUEST_ARCH}) ==="
+cmux_ver="$(cmux-tui --version)"
+echo "cmux-tui --version: $cmux_ver"
+printf '%s\n' "$cmux_ver" | grep -q '^cmux 0\.1\.0 '
+test "$(cmux --version)" = "$cmux_ver"
+
+if [ "$HAS_HARNESSES" -eq 1 ]; then
+    claude_ver="$(claude --version)"
+    echo "claude --version: $claude_ver"
+    printf '%s\n' "$claude_ver" | grep -q '^2\.1\.331 (Claude Code)$'
+
+    codex_ver="$(codex --version)"
+    echo "codex --version: $codex_ver"
+    printf '%s\n' "$codex_ver" | grep -q '^codex-cli 0\.115\.0$'
+
+    rg_ver="$(rg --version | head -n 1)"
+    echo "rg --version: $rg_ver"
+    printf '%s\n' "$rg_ver" | grep -q '^ripgrep 15\.1\.0'
+else
+    echo "arch=${GUEST_ARCH}: StarryOS claude-code and codex-cli binaries are x86_64-only; verifying Alpine ripgrep"
+    rg_ver="$(rg --version | head -n 1)"
+    echo "rg --version: $rg_ver"
+    printf '%s\n' "$rg_ver" | grep -Eq '^ripgrep [0-9]+\.'
+fi
+
+git_ver="$(git --version)"
+echo "git --version: $git_ver"
+printf '%s\n' "$git_ver" | grep -q 'git version'
+
+bash_ver="$(bash --version | head -n 1)"
+echo "bash --version: $bash_ver"
+printf '%s\n' "$bash_ver" | grep -q 'GNU bash'
+test "$(bash -lc 'echo bash_ok')" = "bash_ok"
+
+curl_ver="$(curl --version | head -n 1)"
+echo "curl --version: $curl_ver"
+printf '%s\n' "$curl_ver" | grep -q '^curl '
+
+if [ -f /etc/profile.d/cmux-node.sh ]; then
+    # shellcheck disable=SC1091
+    . /etc/profile.d/cmux-node.sh
+fi
+node_ver="$(node --version)"
+echo "node --version: $node_ver"
+printf '%s\n' "$node_ver" | grep -q '^v24\.'
+test "$(nodejs --version)" = "$node_ver"
+test "$(node -e 'process.title = "cmux-node-test"; console.log(new Intl.NumberFormat("en-US").format(12345))' extra-arg)" = "12,345"
+
+npm_ver="$(npm --version)"
+echo "npm --version: $npm_ver"
+printf '%s\n' "$npm_ver" | grep -Eq '^[0-9]+\.[0-9]+\.'
+test "$(npx --version)" = "$npm_ver"
+
+hook_install_json="$(cmux-tui --json agent hook install claude codex)"
+echo "hook install: $hook_install_json"
+test -s "$HOME/.claude/settings.json"
+test -s "$HOME/.codex/hooks.json"
+test -x "$XDG_DATA_HOME/cmux-tui/bin/cmux-tui-hook"
+hook_status_json="$(cmux-tui --json agent hook status claude codex)"
+printf '%s\n' "$hook_status_json" | grep -q '"provider":"claude","state":"installed"'
+printf '%s\n' "$hook_status_json" | grep -q '"provider":"codex","state":"installed"'
+echo "STAGE1_TOOLS_AND_HOOKS_OK"
+
+STAGE="2/5-server-and-split"
+echo "=== [2/5] Start durable cmux-tui server (with remote-ws) and split panes ==="
+chmod og-w / 2>/dev/null || true
+rm -rf /root/.local/state/cmux-smoke-rstate
+mkdir -p /root/.local/state/cmux-smoke-rstate
+chmod 0700 /root /root/.local /root/.local/state /root/.local/state/cmux-smoke-rstate
+cmux-tui server start --session "$SESSION" \
+    --remote \
+    --remote-ws "127.0.0.1:7789" \
+    --remote-ws-trusted-carrier \
+    --remote-state-dir /root/.local/state/cmux-smoke-rstate \
+    >"$WORK/server.log" 2>&1 &
+SRV_PID="$!"
+
+ready=0
+i=0
+while [ "$i" -lt 200 ]; do
+    if status_json="$(cmux-tui --session "$SESSION" --json server status 2>/dev/null)"; then
+        if printf '%s\n' "$status_json" | grep -q '"status":"running"'; then
+            ready=1
+            echo "server status: $status_json"
+            break
+        fi
+    fi
+    i=$((i + 1))
+    usleep 100000 2>/dev/null || sleep 1
+done
+if [ "$ready" -ne 1 ]; then
+    echo "server failed to reach running state; log:" >&2
+    cat "$WORK/server.log" >&2 || true
+    exit 1
+fi
+
+ws_json="$(cmux-tui --session "$SESSION" --json workspace create --name agents)"
+pane_claude="$(printf '%s\n' "$ws_json" | grep -o 'pane_[0-9a-f]\{32\}' | head -n 1)"
+term_claude="$(printf '%s\n' "$ws_json" | grep -o 'term_[0-9a-f]\{32\}' | head -n 1)"
+test -n "$pane_claude"
+test -n "$term_claude"
+
+split_json="$(cmux-tui --session "$SESSION" --json pane "$pane_claude" split --right)"
+pane_codex="$(printf '%s\n' "$split_json" | grep -o 'pane_[0-9a-f]\{32\}' | head -n 1)"
+term_codex="$(printf '%s\n' "$split_json" | grep -o 'term_[0-9a-f]\{32\}' | head -n 1)"
+test -n "$pane_codex"
+test -n "$term_codex"
+test "$pane_claude" != "$pane_codex"
+test "$term_claude" != "$term_codex"
+echo "split topology: claude=($pane_claude,$term_claude) codex=($pane_codex,$term_codex)"
+
+STAGE="3/5-claude-and-codex-in-ptys"
+echo "=== [3/5] Execute workloads inside split cmux-tui PTYs (Ghostty VT) ==="
+if [ "$HAS_HARNESSES" -eq 1 ]; then
+    cmux-tui --quiet --session "$SESSION" terminal "$term_claude" write \
+        --text "claude --version && claude --help | grep -q -- '--print' && test -S \"\$CMUX_TUI_SOCKET\" && printf '\\033[32mCLAUDE_PTY_%s\\033[0m\\n' READY"
+    cmux-tui --quiet --session "$SESSION" terminal "$term_claude" keys enter
+
+    cmux-tui --quiet --session "$SESSION" terminal "$term_codex" write \
+        --text "codex --version && codex exec --help | grep -q 'Usage:' && test -S \"\$CMUX_TUI_SOCKET\" && printf '\\033[36mCODEX_PTY_%s\\033[0m\\n' READY"
+    cmux-tui --quiet --session "$SESSION" terminal "$term_codex" keys enter
+else
+    cmux-tui --quiet --session "$SESSION" terminal "$term_claude" write \
+        --text "node -e 'console.log(\"NODE_LEFT_\" + process.arch)' && test -S \"\$CMUX_TUI_SOCKET\" && printf '\\033[32mCLAUDE_PTY_%s\\033[0m\\n' READY"
+    cmux-tui --quiet --session "$SESSION" terminal "$term_claude" keys enter
+
+    cmux-tui --quiet --session "$SESSION" terminal "$term_codex" write \
+        --text "rg --version | head -n 1 && git --version >/dev/null && test -S \"\$CMUX_TUI_SOCKET\" && printf '\\033[36mCODEX_PTY_%s\\033[0m\\n' READY"
+    cmux-tui --quiet --session "$SESSION" terminal "$term_codex" keys enter
+fi
+
+w_claude="$(cmux-tui --session "$SESSION" --json terminal "$term_claude" screen wait --pattern '(?m)^CLAUDE_PTY_READY$' --timeout-ms 45000)"
+printf '%s\n' "$w_claude" | grep -q '"matched"[[:space:]]*:[[:space:]]*true'
+scr_claude="$(cmux-tui --session "$SESSION" --json terminal "$term_claude" screen read)"
+if [ "$HAS_HARNESSES" -eq 1 ]; then
+    printf '%s\n' "$scr_claude" | grep -Eq '(\\n|"text":")2\.1\.331 \(Claude Code\)(\\n|")'
+else
+    printf '%s\n' "$scr_claude" | grep -Eq '(\\n|"text":")NODE_LEFT_arm64(\\n|")'
+fi
+printf '%s\n' "$scr_claude" | grep -Eq '(\\n|"text":")CLAUDE_PTY_READY(\\n|")'
+if printf '%s\n' "$scr_claude" | grep -q '\\u001b\[32m'; then
+    echo "error: raw ANSI SGR leaked into Ghostty VT screen text" >&2
+    exit 1
+fi
+
+w_codex="$(cmux-tui --session "$SESSION" --json terminal "$term_codex" screen wait --pattern '(?m)^CODEX_PTY_READY$' --timeout-ms 45000)"
+printf '%s\n' "$w_codex" | grep -q '"matched"[[:space:]]*:[[:space:]]*true'
+scr_codex="$(cmux-tui --session "$SESSION" --json terminal "$term_codex" screen read)"
+if [ "$HAS_HARNESSES" -eq 1 ]; then
+    printf '%s\n' "$scr_codex" | grep -Eq '(\\n|"text":")codex-cli 0\.115\.0(\\n|")'
+else
+    printf '%s\n' "$scr_codex" | grep -Eq '(\\n|"text":")ripgrep [0-9]+\.'
+fi
+printf '%s\n' "$scr_codex" | grep -Eq '(\\n|"text":")CODEX_PTY_READY(\\n|")'
+if printf '%s\n' "$scr_codex" | grep -q '\\u001b\[36m'; then
+    echo "error: raw ANSI SGR leaked into Ghostty VT screen text" >&2
+    exit 1
+fi
+echo "STAGE3_REAL_CLAUDE_AND_CODEX_IN_PTYS_OK"
+
+STAGE="4/5-bidirectional-collab"
+echo "=== [4/5] Bidirectional multi-terminal communication loop ==="
+mkdir -p /tmp/cmux-collab-repo
+(
+    cd /tmp/cmux-collab-repo
+    git init -q
+    git config user.name "StarryOS cmux"
+    git config user.email "cmux@starry.local"
+    cat > net_port.rs <<'RS'
+pub fn port_check() -> bool {
+    let marker = "STARRY_AGENT_COLLAB_TOKEN_77";
+    !marker.is_empty()
+}
+RS
+    git add net_port.rs
+    git commit -q -m "seed collab workspace"
+)
+expected_sha="$(sha256sum /tmp/cmux-collab-repo/net_port.rs | awk '{print $1}')"
+short_sha="$(printf '%.16s' "$expected_sha")"
+
+cat > "$WORK/codex-peer.sh" <<'CODEX_PEER'
+#!/bin/sh
+set -eu
+printf '{"session_id":"starry-codex-01"}' | "$CMUX_TUI_HOOK" codex SessionStart >/dev/null
+printf 'CODEX_AGENT_%s\n' LISTENING
+
+IFS=' ' read -r cmd repo token reply_term
+test "$cmd" = "TASK_SCAN"
+
+printf '{"session_id":"starry-codex-01","prompt":"scan repo"}' | "$CMUX_TUI_HOOK" codex UserPromptSubmit >/dev/null
+
+# Wait until the server ingests the asynchronous hook frame and marks us working.
+seen_working=0
+poll_i=0
+while [ "$poll_i" -lt 150 ]; do
+    self_list="$(cmux-tui --json agent list)"
+    if printf '%s\n' "$self_list" | grep -q "\"state\":\"working\",\"terminal_id\":\"$CMUX_TUI_TERMINAL_ID\""; then
+        seen_working=1
+        break
+    fi
+    poll_i=$((poll_i + 1))
+    usleep 50000 2>/dev/null || sleep 1
+done
+test "$seen_working" -eq 1
+
+if [ "$(uname -m)" = "x86_64" ]; then
+    codex --version >/dev/null
+fi
+hit="$(rg -n --no-heading "$token" "$repo/net_port.rs" | cut -d: -f1)"
+digest="$(sha256sum "$repo/net_port.rs" | awk '{print $1}')"
+
+cmux-tui --quiet notification create \
+    --title "codex-scan-done" \
+    --body "line=${hit};sha=${digest}"
+
+cmux-tui --quiet terminal "$reply_term" write --text "REPLY_SCAN ${hit} ${digest}"
+cmux-tui --quiet terminal "$reply_term" keys enter
+
+printf '{"session_id":"starry-codex-01"}' | "$CMUX_TUI_HOOK" codex Stop >/dev/null
+short_digest="$(printf '%.16s' "$digest")"
+printf 'CODEX_PEER_%s:%s\n' DONE "$short_digest"
+CODEX_PEER
+chmod 0755 "$WORK/codex-peer.sh"
+
+cat > "$WORK/claude-peer.sh" <<'CLAUDE_PEER'
+#!/bin/sh
+set -eu
+expected_sha="$1"
+printf '{"session_id":"starry-claude-01"}' | "$CMUX_TUI_HOOK" claude SessionStart >/dev/null
+
+# Discover peer Codex terminal via shared cmux-tui agent registry.
+peer_term=""
+tries=0
+while [ "$tries" -lt 150 ]; do
+    agents_json="$(cmux-tui --json agent list)"
+    for t in $(printf '%s\n' "$agents_json" | grep -o 'term_[0-9a-f]\{32\}'); do
+        if [ "$t" != "$CMUX_TUI_TERMINAL_ID" ]; then
+            peer_term="$t"
+            break
+        fi
+    done
+    if [ -n "$peer_term" ]; then
+        break
+    fi
+    tries=$((tries + 1))
+    usleep 100000 2>/dev/null || sleep 1
+done
+test -n "$peer_term"
+
+if [ "$(uname -m)" = "x86_64" ]; then
+    claude --version >/dev/null
+fi
+printf '{"session_id":"starry-claude-01","prompt":"coordinate scan"}' | "$CMUX_TUI_HOOK" claude UserPromptSubmit >/dev/null
+
+cmux-tui --quiet terminal "$peer_term" write \
+    --text "TASK_SCAN /tmp/cmux-collab-repo STARRY_AGENT_COLLAB_TOKEN_77 $CMUX_TUI_TERMINAL_ID"
+cmux-tui --quiet terminal "$peer_term" keys enter
+
+printf '{"session_id":"starry-claude-01"}' | "$CMUX_TUI_HOOK" claude Stop >/dev/null
+
+IFS=' ' read -r reply_cmd reply_line reply_sha
+test "$reply_cmd" = "REPLY_SCAN"
+test "$reply_line" = "2"
+test "$reply_sha" = "$expected_sha"
+
+# Wait for Codex peer screen completion and cross-check notification ledger.
+short_expected="$(printf '%.16s' "$expected_sha")"
+w_peer="$(cmux-tui --json terminal "$peer_term" screen wait --pattern "(?m)^CODEX_PEER_DONE:${short_expected}\$" --timeout-ms 30000)"
+printf '%s\n' "$w_peer" | grep -q '"matched"[[:space:]]*:[[:space:]]*true'
+
+notifs="$(cmux-tui --json notification list)"
+printf '%s\n' "$notifs" | grep -q '"title":"codex-scan-done"'
+printf '%s\n' "$notifs" | grep -q "sha=${expected_sha}"
+
+printf 'CLAUDE_CODEX_COLLAB_%s:%s\n' OK "$short_expected"
+CLAUDE_PEER
+chmod 0755 "$WORK/claude-peer.sh"
+
+# Start Codex peer first and wait until it is listening on stdin, then start Claude peer.
+cmux-tui --quiet --session "$SESSION" terminal "$term_codex" write --text "$WORK/codex-peer.sh"
+cmux-tui --quiet --session "$SESSION" terminal "$term_codex" keys enter
+w_listen="$(cmux-tui --session "$SESSION" --json terminal "$term_codex" screen wait --pattern '(?m)^CODEX_AGENT_LISTENING$' --timeout-ms 30000)"
+printf '%s\n' "$w_listen" | grep -q '"matched"[[:space:]]*:[[:space:]]*true'
+
+cmux-tui --quiet --session "$SESSION" terminal "$term_claude" write --text "$WORK/claude-peer.sh $expected_sha"
+cmux-tui --quiet --session "$SESSION" terminal "$term_claude" keys enter
+
+w_collab="$(cmux-tui --session "$SESSION" --json terminal "$term_claude" screen wait --pattern "(?m)^CLAUDE_CODEX_COLLAB_OK:${short_sha}\$" --timeout-ms 45000)"
+printf '%s\n' "$w_collab" | grep -q '"matched"[[:space:]]*:[[:space:]]*true'
+
+final_agents=""
+idle_count=0
+poll_idle=0
+while [ "$poll_idle" -lt 150 ]; do
+    final_agents="$(cmux-tui --session "$SESSION" --json agent list)"
+    idle_count="$(printf '%s\n' "$final_agents" | grep -o '"state":"idle"' | wc -l | tr -d ' ')"
+    if [ "$idle_count" -eq 2 ]; then
+        break
+    fi
+    poll_idle=$((poll_idle + 1))
+    usleep 50000 2>/dev/null || sleep 1
+done
+echo "final agents: $final_agents"
+test "$idle_count" -eq 2
+echo "STAGE4_BIDIRECTIONAL_COLLAB_OK"
+
+STAGE="5/5-pty-attach-detach-and-remote"
+echo "=== [5/5] Live TUI PTY attach/detach, SSH remote access, remote-ws bridge, and server stop ==="
+/usr/libexec/cmux-tui/pty-attach-probe "$(command -v cmux-tui)" "$SESSION" "CLAUDE_CODEX_COLLAB_OK"
+/usr/libexec/cmux-tui/pty-attach-probe "$(command -v cmux-tui)" "$SESSION" "CODEX_PEER_DONE" "$term_codex"
+
+# Server must survive both full-session and single-terminal client detaches.
+post_detach_status="$(cmux-tui --session "$SESSION" --json server status)"
+printf '%s\n' "$post_detach_status" | grep -q '"status":"running"'
+
+# Verify native SSH session inspection over dropbear + dbclient.
+mkdir -p /root/.ssh "$WORK/empty-ssh-home"
+chmod 0700 /root/.ssh
+if [ -f /root/.ssh/authorized_keys ]; then
+    cp -f /root/.ssh/authorized_keys "$WORK/orig_authorized_keys"
+fi
+dropbearkey -t ed25519 -f "$WORK/host_ed25519" >/dev/null 2>&1
+dropbearkey -t ed25519 -f "$WORK/client_ed25519" >/dev/null 2>&1
+dropbearkey -y -f "$WORK/client_ed25519" 2>/dev/null | grep '^ssh-ed25519 ' >> /root/.ssh/authorized_keys
+chmod 0600 /root/.ssh/authorized_keys
+dropbear -E -p 2229 -r "$WORK/host_ed25519" -P /run/cmux-dropbear-2229.pid >"$WORK/dropbear.log" 2>&1
+
+ssh_terms="$(HOME="$WORK/empty-ssh-home" dbclient -y -y -i "$WORK/client_ed25519" -p 2229 root@127.0.0.1 \
+    "TMPDIR='$TMPDIR' /usr/local/bin/cmux-tui --session '$SESSION' --json terminal list" 2>/dev/null | tr -d '\r')"
+printf '%s\n' "$ssh_terms" | grep -q "$term_claude"
+printf '%s\n' "$ssh_terms" | grep -q "$term_codex"
+
+if [ -f "$WORK/orig_authorized_keys" ]; then
+    mv -f "$WORK/orig_authorized_keys" /root/.ssh/authorized_keys
+    chmod 0600 /root/.ssh/authorized_keys
+else
+    rm -f /root/.ssh/authorized_keys
+fi
+if [ -f /run/cmux-dropbear-2229.pid ]; then
+    kill "$(cat /run/cmux-dropbear-2229.pid)" 2>/dev/null || true
+    rm -f /run/cmux-dropbear-2229.pid
+fi
+
+# Verify cmux-tui native remote-ws network bridge (Noise + WebSocket -> mapped local socket).
+rm -rf /root/.local/state/cmux-smoke-cstate /root/.local/state/cmux-smoke-client.sock
+mkdir -p /root/.local/state/cmux-smoke-cstate
+chmod 0700 /root /root/.local /root/.local/state /root/.local/state/cmux-smoke-cstate
+cmux-tui remote connect "ws://127.0.0.1:7789/v1/link" \
+    --carrier \
+    --headless \
+    --local-socket /root/.local/state/cmux-smoke-client.sock \
+    --state-dir /root/.local/state/cmux-smoke-cstate \
+    >"$WORK/remote-client.log" 2>&1 &
+REMOTE_CLI_PID="$!"
+
+remote_ready=0
+ri=0
+remote_terms=""
+while [ "$ri" -lt 200 ]; do
+    if [ -S /root/.local/state/cmux-smoke-client.sock ]; then
+        if remote_terms="$(cmux-tui --socket /root/.local/state/cmux-smoke-client.sock --json terminal list 2>/dev/null)"; then
+            remote_ready=1
+            break
+        fi
+    fi
+    if ! kill -0 "$REMOTE_CLI_PID" 2>/dev/null; then
+        echo "error: remote connect exited early; log:" >&2
+        cat "$WORK/remote-client.log" >&2 || true
+        exit 1
+    fi
+    ri=$((ri + 1))
+    usleep 100000 2>/dev/null || sleep 1
+done
+if [ "$remote_ready" -ne 1 ]; then
+    echo "error: timed out waiting for remote-ws mapped socket; log:" >&2
+    cat "$WORK/remote-client.log" >&2 || true
+    exit 1
+fi
+printf '%s\n' "$remote_terms" | grep -q "$term_claude"
+printf '%s\n' "$remote_terms" | grep -q "$term_codex"
+
+cmux-tui --socket /root/.local/state/cmux-smoke-client.sock --quiet notification create \
+    --title "remote-ws-bridge" \
+    --body "verified-over-ws"
+bridge_notifs="$(cmux-tui --session "$SESSION" --json notification list)"
+printf '%s\n' "$bridge_notifs" | grep -q '"title":"remote-ws-bridge"'
+printf '%s\n' "$bridge_notifs" | grep -q 'verified-over-ws'
+
+kill "$REMOTE_CLI_PID" 2>/dev/null || true
+wait "$REMOTE_CLI_PID" 2>/dev/null || true
+REMOTE_CLI_PID=""
+rm -rf /root/.local/state/cmux-smoke-cstate /root/.local/state/cmux-smoke-client.sock
+
+cmux-tui --session "$SESSION" server stop
+wait "$SRV_PID" 2>/dev/null || true
+SRV_PID=""
+
+if cmux-tui --session "$SESSION" --json server status >/dev/null 2>&1; then
+    echo "error: server still running after server stop" >&2
+    exit 1
+fi
+echo "STAGE5_ATTACH_DETACH_AND_STOP_OK"
+
+OK=1
+echo "STARRY_CMUX_TUI_PASSED"
