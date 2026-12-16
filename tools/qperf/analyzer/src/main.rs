@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use object::{Object, ObjectSection, ObjectSymbol};
+use object::{Object, ObjectSection, ObjectSymbol, SymbolMap, SymbolMapName};
 use regex::Regex;
 
 const MAX_QPERF_RECORD_BYTES: usize = 256 * 1024;
@@ -209,6 +209,7 @@ fn cmd_resolve(args: ResolveArgs) -> anyhow::Result<()> {
     let elf_data = std::fs::read(&args.elf).context("failed to read ELF file")?;
     let elf_obj = object::File::parse(&*elf_data)
         .map_err(|err| anyhow::anyhow!("failed to parse ELF: {err}"))?;
+    let symbols = ElfSymbols::new(&elf_obj);
     let loader = addr2line::Loader::new(&args.elf)
         .map_err(|err| anyhow::anyhow!("failed to create addr2line loader: {err}"))?;
     let focus = args
@@ -293,7 +294,7 @@ fn cmd_resolve(args: ResolveArgs) -> anyhow::Result<()> {
             let symbols = symbol_cache.entry(lookup_ip).or_insert_with(|| {
                 resolve_symbols(
                     &loader,
-                    &elf_obj,
+                    &symbols,
                     lookup_ip,
                     !args.no_demangle,
                     args.symbol_style,
@@ -748,18 +749,18 @@ fn print_hotspots(hotspots: &HashMap<String, u64>, total: u64, top_n: usize) {
 
 fn resolve_symbols(
     loader: &addr2line::Loader,
-    elf_obj: &object::File<'_>,
+    symbols: &ElfSymbols<'_>,
     ip: u64,
     demangle: bool,
     style: SymbolStyle,
 ) -> Vec<String> {
-    if let Some(symbol) = zero_sized_text_symbol(elf_obj, ip, demangle, style) {
+    if let Some(symbol) = zero_sized_text_symbol(&symbols.text, ip, demangle, style) {
         return vec![symbol];
     }
 
     let mut result = Vec::new();
     let Ok(mut frames) = loader.find_frames(ip) else {
-        return symtab_fallback(elf_obj, ip, demangle, style);
+        return symtab_fallback(symbols, ip, demangle, style);
     };
     while let Ok(Some(frame)) = frames.next() {
         let func = if demangle {
@@ -779,21 +780,21 @@ fn resolve_symbols(
         result.push(format_symbol_style(&func, style));
     }
     if result.is_empty() {
-        symtab_fallback(elf_obj, ip, demangle, style)
+        symtab_fallback(symbols, ip, demangle, style)
     } else {
         result
     }
 }
 
 fn symtab_fallback(
-    elf_obj: &object::File<'_>,
+    symbols: &ElfSymbols<'_>,
     ip: u64,
     demangle: bool,
     style: SymbolStyle,
 ) -> Vec<String> {
-    let symbol_map = elf_obj.symbol_map();
-    symbol_map
-        .get(ip)
+    symbols
+        .all
+        .before(ip)
         .filter(|symbol| !should_skip_symbol_name(symbol.name()))
         .map(|symbol| {
             vec![format_symbol_name(
@@ -806,60 +807,60 @@ fn symtab_fallback(
         .unwrap_or_else(|| vec![format!("0x{ip:x}")])
 }
 
-struct TextSymbol {
-    address: u64,
-    size: u64,
-    name: String,
+struct ElfSymbols<'data> {
+    all: SymbolMap<SymbolMapName<'data>>,
+    text: SymbolMap<SymbolMapName<'data>>,
+}
+
+impl<'data> ElfSymbols<'data> {
+    fn new(elf_obj: &object::File<'data>) -> Self {
+        // Object::symbol_map infers missing sizes. Keep the original sizes for
+        // assembly labels that take precedence over enclosing DWARF frames.
+        let text = elf_obj
+            .symbols()
+            .filter_map(|symbol| {
+                let in_text_section = symbol
+                    .section_index()
+                    .and_then(|index| elf_obj.section_by_index(index).ok())
+                    .is_some_and(|section| {
+                        section.kind() == object::SectionKind::Text
+                            || matches!(section.name(), Ok(".head.text" | ".text"))
+                    });
+                if !in_text_section
+                    && !(symbol.is_definition() && symbol.kind() == object::SymbolKind::Text)
+                {
+                    return None;
+                }
+                Some(SymbolMapName::new(
+                    symbol.address(),
+                    symbol.size(),
+                    symbol.name().ok()?,
+                ))
+            })
+            .collect();
+        Self {
+            all: elf_obj.symbol_map(),
+            text: SymbolMap::new(text),
+        }
+    }
 }
 
 fn zero_sized_text_symbol(
-    elf_obj: &object::File<'_>,
+    text: &SymbolMap<SymbolMapName<'_>>,
     ip: u64,
     demangle: bool,
     style: SymbolStyle,
 ) -> Option<String> {
-    let mut symbols = elf_obj
-        .symbols()
-        .filter_map(|symbol| {
-            let in_text_section = symbol
-                .section_index()
-                .and_then(|index| elf_obj.section_by_index(index).ok())
-                .is_some_and(|section| {
-                    section.kind() == object::SectionKind::Text
-                        || matches!(section.name(), Ok(".head.text" | ".text"))
-                });
-            if !in_text_section
-                && !(symbol.is_definition() && symbol.kind() == object::SymbolKind::Text)
-            {
-                return None;
-            }
-            Some(TextSymbol {
-                address: symbol.address(),
-                size: symbol.size(),
-                name: symbol.name().ok()?.to_string(),
-            })
-        })
-        .collect::<Vec<_>>();
-    symbols.sort_unstable_by_key(|symbol| symbol.address);
-    let (symbol, offset) = select_zero_sized_text_symbol(&symbols, ip)?;
-    if should_skip_symbol_name(&symbol.name) {
+    let symbol = text.containing(ip)?;
+    if symbol.size() != 0 || should_skip_symbol_name(symbol.name()) {
         return None;
     }
-    Some(format_symbol_name(&symbol.name, offset, demangle, style))
-}
-
-fn select_zero_sized_text_symbol(symbols: &[TextSymbol], ip: u64) -> Option<(&TextSymbol, u64)> {
-    let index = symbols.partition_point(|symbol| symbol.address <= ip);
-    let index = index.checked_sub(1)?;
-    let symbol = &symbols[index];
-    if symbol.size != 0 {
-        return None;
-    }
-    let next_address = symbols
-        .get(index + 1)
-        .map(|next| next.address)
-        .unwrap_or(u64::MAX);
-    (ip < next_address).then_some((symbol, ip - symbol.address))
+    Some(format_symbol_name(
+        symbol.name(),
+        ip - symbol.address(),
+        demangle,
+        style,
+    ))
 }
 
 fn should_skip_symbol_name(name: &str) -> bool {
@@ -961,7 +962,9 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use super::{ResolveStats, TextSymbol, read_qperf_records, select_zero_sized_text_symbol};
+    use object::{SymbolMap, SymbolMapName};
+
+    use super::{ResolveStats, SymbolStyle, read_qperf_records, zero_sized_text_symbol};
 
     #[test]
     fn malformed_legacy_trace_length_returns_error_without_panic() {
@@ -994,28 +997,15 @@ mod tests {
 
     #[test]
     fn zero_sized_assembly_symbol_owns_addresses_until_the_next_symbol() {
-        let symbols = vec![
-            TextSymbol {
-                address: 0x1000,
-                size: 0x80,
-                name: "rust_function".to_string(),
-            },
-            TextSymbol {
-                address: 0x1080,
-                size: 0,
-                name: "user_copy".to_string(),
-            },
-            TextSymbol {
-                address: 0x1200,
-                size: 0,
-                name: "syscall_entry".to_string(),
-            },
-        ];
-
-        let (symbol, offset) = select_zero_sized_text_symbol(&symbols, 0x1100).unwrap();
-
-        assert_eq!(symbol.name, "user_copy");
-        assert_eq!(offset, 0x80);
-        assert!(select_zero_sized_text_symbol(&symbols, 0x107f).is_none());
+        let symbols = SymbolMap::new(vec![
+            SymbolMapName::new(0x1000, 0x80, "rust_function"),
+            SymbolMapName::new(0x1080, 0, "user_copy"),
+            SymbolMapName::new(0x1200, 0, "syscall_entry"),
+        ]);
+        let resolve = |ip| zero_sized_text_symbol(&symbols, ip, false, SymbolStyle::Full);
+        assert_eq!(resolve(0x107f), None);
+        assert_eq!(resolve(0x1080).as_deref(), Some("user_copy"));
+        assert_eq!(resolve(0x1100).as_deref(), Some("user_copy+0x80"));
+        assert_eq!(resolve(0x1200).as_deref(), Some("syscall_entry"));
     }
 }

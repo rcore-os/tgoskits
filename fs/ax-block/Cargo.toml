@@ -16,9 +16,9 @@ host-test = ["ax-sync/host-test"]
 atomic-waker.workspace = true
 ax-lazyinit.workspace = true
 ax-sync = { workspace = true, features = ["sleep"] }
-bitflags = { version = "2.10", optional = true }
+bitflags = { workspace = true, optional = true }
 dma-api.workspace = true
-hashbrown = { version = "0.16", optional = true }
+hashbrown = { workspace = true, optional = true }
 irq-framework.workspace = true
 log.workspace = true
 rdif-block.workspace = true

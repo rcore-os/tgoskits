@@ -24,7 +24,8 @@ const WARNING: &str = "warning: enabling the `neon` target feature on the curren
 const FUTURE_WARNING: &str = "warning: this was previously accepted by the compiler but is being \
                               phased out; it will become a hard error in a future release!";
 const ISSUE_NOTE: &str = "note: for more information, see issue #134375 <https://github.com/rust-lang/rust/issues/134375>";
-const ALLOWED_PACKAGES: &[&str] = &["core@0.0.0", "memchr@2.8.3"];
+// The pinned build-std lockfile uses 2.8.3, while the workspace resolves 2.8.4.
+const ALLOWED_PACKAGES: &[&str] = &["core@0.0.0", "memchr@2.8.3", "memchr@2.8.4"];
 const CORE_CONTEXT_NOTES: &[&str] = &[
     "note: this warning originates in the macro `impl_internal_sve_predicate` (in Nightly builds, \
      run with -Z macro-backtrace for more info)",
@@ -478,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn approved_report_accepts_allowed_package_subset() {
+    fn report_accepts_build_std_and_workspace_memchr_versions() {
         let core_diagnostic = approved_diagnostic("core@0.0.0")
             .replace("> \n", &format!(">    = {}\n> \n", CORE_CONTEXT_NOTES[0]));
         let packages = validate_report_json(&report_json(
@@ -486,11 +487,12 @@ mod tests {
             &[
                 ("core@0.0.0", core_diagnostic),
                 ("memchr@2.8.3", approved_diagnostic("memchr@2.8.3")),
+                ("memchr@2.8.4", approved_diagnostic("memchr@2.8.4")),
             ],
         ))
         .unwrap();
 
-        assert_eq!(packages, ["core@0.0.0", "memchr@2.8.3"]);
+        assert_eq!(packages, ["core@0.0.0", "memchr@2.8.3", "memchr@2.8.4"]);
     }
 
     #[test]
