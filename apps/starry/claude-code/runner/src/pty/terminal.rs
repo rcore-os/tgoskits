@@ -1,5 +1,15 @@
 //! Pure-safe terminal capability query responder and incremental ANSI/UTF-8 stream decoder.
 
+const MAX_INCOMPLETE_CSI_LEN: usize = 64;
+const MAX_INCOMPLETE_QUERY_LEN: usize = 32;
+const MAX_INCOMPLETE_OSC_LEN: usize = 4096;
+
+enum CsiScan {
+    Complete(usize),
+    AbortedAt(usize),
+    Incomplete,
+}
+
 /// Incremental scanner for terminal capability queries emitted by Ink / xterm TUIs.
 #[derive(Default)]
 pub struct QueryResponder {
@@ -8,10 +18,12 @@ pub struct QueryResponder {
 }
 
 impl QueryResponder {
-    /// Feeds raw PTY master bytes and returns any terminal query responses to write back.
-    pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+    /// Scans raw PTY master bytes and returns `(reply_bytes, matched_query_count)` without
+    /// incrementing `queries_answered` until the caller confirms the write succeeded.
+    pub(super) fn scan(&mut self, chunk: &[u8]) -> (Vec<u8>, usize) {
         self.pending.extend_from_slice(chunk);
         let mut replies = Vec::new();
+        let mut matched = 0usize;
         let mut i = 0;
 
         while i < self.pending.len() {
@@ -24,24 +36,28 @@ impl QueryResponder {
                 break;
             }
             match rem[1] {
-                b'[' => {
-                    let Some(end) = find_csi_end(rem) else {
-                        if rem.len() <= 32 {
+                b'[' => match scan_csi(rem) {
+                    CsiScan::Complete(end) => {
+                        let seq = &rem[..=end];
+                        if let Some(reply) = csi_query_reply(seq) {
+                            replies.extend_from_slice(reply);
+                            matched += 1;
+                        }
+                        i += end + 1;
+                    }
+                    CsiScan::AbortedAt(next_esc) => {
+                        i += next_esc;
+                    }
+                    CsiScan::Incomplete => {
+                        if rem.len() <= MAX_INCOMPLETE_QUERY_LEN {
                             break;
                         }
                         i += 2;
-                        continue;
-                    };
-                    let seq = &rem[..=end];
-                    if let Some(reply) = csi_query_reply(seq) {
-                        replies.extend_from_slice(reply);
-                        self.queries_answered += 1;
                     }
-                    i += end + 1;
-                }
+                },
                 b']' => {
                     let Some(end) = find_osc_end(rem) else {
-                        if rem.len() <= 32 {
+                        if rem.len() <= MAX_INCOMPLETE_QUERY_LEN {
                             break;
                         }
                         i += 2;
@@ -50,7 +66,7 @@ impl QueryResponder {
                     let seq = &rem[..=end];
                     if let Some(reply) = osc_query_reply(seq) {
                         replies.extend_from_slice(reply);
-                        self.queries_answered += 1;
+                        matched += 1;
                     }
                     i += end + 1;
                 }
@@ -63,17 +79,24 @@ impl QueryResponder {
         if i > 0 {
             self.pending.drain(..i);
         }
-        replies
+        (replies, matched)
+    }
+
+    pub(super) fn record_answered(&mut self, count: usize) {
+        self.queries_answered += count;
     }
 }
 
-fn find_csi_end(seq: &[u8]) -> Option<usize> {
+fn scan_csi(seq: &[u8]) -> CsiScan {
     for (idx, &b) in seq.iter().enumerate().skip(2) {
+        if b == 0x1b {
+            return CsiScan::AbortedAt(idx);
+        }
         if (0x40..=0x7E).contains(&b) {
-            return Some(idx);
+            return CsiScan::Complete(idx);
         }
     }
-    None
+    CsiScan::Incomplete
 }
 
 fn find_osc_end(seq: &[u8]) -> Option<usize> {
@@ -138,19 +161,23 @@ impl AnsiStream {
                 break;
             }
             match rem[1] {
-                b'[' => {
-                    let Some(end) = find_csi_end(rem) else {
-                        if rem.len() <= 64 {
+                b'[' => match scan_csi(rem) {
+                    CsiScan::Complete(end) => {
+                        i += end + 1;
+                    }
+                    CsiScan::AbortedAt(next_esc) => {
+                        i += next_esc;
+                    }
+                    CsiScan::Incomplete => {
+                        if rem.len() <= MAX_INCOMPLETE_CSI_LEN {
                             break;
                         }
                         i += 2;
-                        continue;
-                    };
-                    i += end + 1;
-                }
+                    }
+                },
                 b']' | b'P' | b'_' | b'^' => {
                     let Some(end) = find_osc_end(rem) else {
-                        if rem.len() <= 256 {
+                        if rem.len() <= MAX_INCOMPLETE_OSC_LEN {
                             break;
                         }
                         i += 2;
@@ -189,9 +216,11 @@ impl AnsiStream {
                 Err(err) => {
                     let valid_up_to = err.valid_up_to();
                     if valid_up_to > 0 {
-                        let valid = std::str::from_utf8(&self.utf8_buf[pos..pos + valid_up_to])
-                            .expect("valid UTF-8 prefix");
-                        self.output.push_str(valid);
+                        if let Ok(valid) =
+                            std::str::from_utf8(&self.utf8_buf[pos..pos + valid_up_to])
+                        {
+                            self.output.push_str(valid);
+                        }
                         pos += valid_up_to;
                     }
                     match err.error_len() {
@@ -246,6 +275,14 @@ pub fn has_exact_rule_width(text: &str, cols: usize) -> bool {
 mod tests {
     use super::*;
 
+    impl QueryResponder {
+        fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+            let (replies, matched) = self.scan(chunk);
+            self.record_answered(matched);
+            replies
+        }
+    }
+
     #[test]
     fn query_responder_handles_split_escape_sequences() {
         let mut r = QueryResponder::default();
@@ -260,13 +297,17 @@ mod tests {
         assert!(r.feed(b"\x1b]11;").is_empty());
         assert_eq!(r.feed(b"?\x1b\\"), b"\x1b]11;rgb:0000/0000/0000\x07");
         assert_eq!(r.queries_answered, 5);
+
+        // Truncated CSI immediately followed by a fresh ESC[6n query must not swallow '[' (0x5B).
+        assert_eq!(r.feed(b"\x1b[32\x1b[6n"), b"\x1b[1;1R");
+        assert_eq!(r.queries_answered, 6);
     }
 
     #[test]
     fn ansi_stream_is_monotonic_across_split_utf8_and_escapes() {
         let mut s = AnsiStream::default();
         // Split 2-byte UTF-8 middle-dot (0xC2 0xB7) + 3-byte rule char (0xE2 0x94 0x80)
-        // across chunks along with a split CSI sequence.
+        // across chunks along with a split CSI sequence and a long split OSC 8 link (>256 bytes).
         s.push(b"\x1b[32mOK\x1b[0m \xc2");
         let off1 = s.output().len();
         assert_eq!(s.output(), "OK ");
@@ -276,7 +317,10 @@ mod tests {
         assert!(off2 >= off1);
         assert_eq!(slice_from_offset(s.output(), off1), "·");
 
-        s.push(b"\x80\x1b]0;title\x07\x1b[?2004hL3_TURN1_ACK\x1b[?2004l");
+        let long_url = format!("\x1b]8;;file:///workspace/{}", "a".repeat(512));
+        s.push(b"\x80");
+        s.push(long_url.as_bytes());
+        s.push(b"\x07\x1b[?2004hL3_TURN1_ACK\x1b]8;;\x07\x1b[?2004l");
         assert_eq!(slice_from_offset(s.output(), off2), "─L3_TURN1_ACK");
         assert_eq!(s.output(), "OK ·─L3_TURN1_ACK");
     }

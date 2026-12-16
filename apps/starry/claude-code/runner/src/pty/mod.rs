@@ -6,16 +6,19 @@ mod terminal;
 use std::{
     ffi::c_int,
     fs::File,
-    io::ErrorKind,
+    io::{self, ErrorKind},
     process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
 pub use terminal::{AnsiStream, QueryResponder, has_exact_rule_width, slice_from_offset};
 
+const DROP_REAP_POLL_MS: c_int = 25;
+const DROP_REAP_ATTEMPTS: usize = 40;
+
 /// Interactive child process attached to a real Linux PTY master/slave pair.
 pub struct PtySession {
-    master: File,
+    master: Option<File>,
     child: Child,
     responder: QueryResponder,
     stream: AnsiStream,
@@ -38,9 +41,10 @@ impl PtySession {
             .stderr(Stdio::from(slave_err));
 
         sys::configure_child_ctty(&mut cmd);
+
         let child = cmd.spawn().map_err(|e| format!("spawn PTY child: {e}"))?;
         Ok(Self {
-            master,
+            master: Some(master),
             child,
             responder: QueryResponder::default(),
             stream: AnsiStream::default(),
@@ -57,22 +61,43 @@ impl PtySession {
     }
 
     pub fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.write_all_io(bytes)
+            .map_err(|e| format!("write PTY master: {e}"))
+    }
+
+    fn write_all_io(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let master = self
+            .master
+            .as_ref()
+            .ok_or_else(|| io::Error::new(ErrorKind::BrokenPipe, "PTY master already closed"))?;
         let mut written = 0;
         let deadline = Instant::now() + Duration::from_secs(5);
         while written < bytes.len() {
-            match sys::write_fd(&self.master, &bytes[written..]) {
-                Ok(0) => return Err("write PTY master returned 0 bytes".to_string()),
+            match sys::write_fd(master, &bytes[written..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        ErrorKind::WriteZero,
+                        "write PTY master returned 0 bytes",
+                    ));
+                }
                 Ok(n) => {
                     written += n;
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
-                        return Err("timed out writing to PTY master".to_string());
+                        return Err(io::Error::new(
+                            ErrorKind::TimedOut,
+                            "timed out writing to PTY master",
+                        ));
                     }
-                    let _ = sys::poll_single_fd(&self.master, sys::POLLOUT, 50);
+                    if let Err(poll_err) = sys::poll_single_fd(master, sys::POLLOUT, 50)
+                        && poll_err.kind() != ErrorKind::Interrupted
+                    {
+                        return Err(poll_err);
+                    }
                 }
-                Err(err) => return Err(format!("write PTY master: {err}")),
+                Err(err) => return Err(err),
             }
         }
         Ok(())
@@ -80,7 +105,11 @@ impl PtySession {
 
     /// Updates PTY window dimensions via `TIOCSWINSZ`, relying on kernel `SIGWINCH` delivery.
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<(), String> {
-        sys::set_winsize(&self.master, rows, cols).map_err(|e| format!("resize TIOCSWINSZ: {e}"))
+        let master = self
+            .master
+            .as_ref()
+            .ok_or_else(|| "PTY master already closed".to_string())?;
+        sys::set_winsize(master, rows, cols).map_err(|e| format!("resize TIOCSWINSZ: {e}"))
     }
 
     pub fn is_alive(&mut self) -> Result<bool, String> {
@@ -171,7 +200,12 @@ impl PtySession {
             sys::poll_timeout_only(timeout_ms);
             return Ok(());
         }
-        match sys::poll_single_fd(&self.master, sys::POLLIN, timeout_ms) {
+        let Some(master) = self.master.as_ref() else {
+            self.master_eof = true;
+            sys::poll_timeout_only(timeout_ms);
+            return Ok(());
+        };
+        match sys::poll_single_fd(master, sys::POLLIN, timeout_ms) {
             Ok(Some(revents)) if (revents & (sys::POLLIN | sys::POLLHUP | sys::POLLERR)) != 0 => {
                 self.drain_nonblocking()?;
             }
@@ -185,7 +219,11 @@ impl PtySession {
     fn drain_nonblocking(&mut self) -> Result<(), String> {
         let mut buf = [0u8; 4096];
         loop {
-            match sys::read_fd(&self.master, &mut buf) {
+            let Some(master) = self.master.as_ref() else {
+                self.master_eof = true;
+                break;
+            };
+            match sys::read_fd(master, &mut buf) {
                 Ok(0) => {
                     self.master_eof = true;
                     break;
@@ -193,14 +231,23 @@ impl PtySession {
                 Ok(n) => {
                     let chunk = &buf[..n];
                     self.stream.push(chunk);
-                    let reply = self.responder.feed(chunk);
+                    let (reply, matched) = self.responder.scan(chunk);
                     if !reply.is_empty() {
-                        let _ = self.write_all(&reply);
+                        match self.write_all_io(&reply) {
+                            Ok(()) => self.responder.record_answered(matched),
+                            Err(err) if sys::is_pty_hangup(&err) => {
+                                self.master_eof = true;
+                                break;
+                            }
+                            Err(err) => {
+                                return Err(format!("write PTY terminal query reply: {err}"));
+                            }
+                        }
                     }
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                Err(err) if err.raw_os_error() == Some(sys::EIO_ERRNO) => {
+                Err(err) if sys::is_pty_hangup(&err) => {
                     self.master_eof = true;
                     break;
                 }
@@ -219,9 +266,17 @@ impl PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
+        // Close master first so the kernel delivers SIGHUP to the foreground session,
+        // then kill and reap with a strict upper time bound so error reporting never hangs.
+        drop(self.master.take());
         if let Ok(None) = self.child.try_wait() {
             let _ = self.child.kill();
-            let _ = self.child.wait();
+            for _ in 0..DROP_REAP_ATTEMPTS {
+                match self.child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => sys::poll_timeout_only(DROP_REAP_POLL_MS),
+                }
+            }
         }
     }
 }
@@ -239,7 +294,8 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args([
             "-c",
-            "trap 'echo GOT_WINCH' WINCH; echo READY; read line; echo ECHO:$line",
+            "got=0; trap 'got=1; echo GOT_WINCH' WINCH; echo READY;              while ! read \
+             line; do [ \"$got\" -eq 1 ] || exit 1; got=0; done;              echo ECHO:$line",
         ]);
         let mut pty = PtySession::spawn(cmd, 40, 120).expect("spawn sh in PTY");
         pty.wait_until("READY", Duration::from_secs(5), |s| s.contains("READY"))

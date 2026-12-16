@@ -93,6 +93,9 @@ fn handle_l3_request(req: &MockRequest, state: &Mutex<L3State>) -> MockResponse 
     if !req.stream {
         return bad_req("expected stream=true");
     }
+    if req.headers.get("anthropic-version").map(String::as_str) != Some("2023-06-01") {
+        return bad_req("missing or invalid anthropic-version header");
+    }
     if req.tools.is_empty() {
         return bad_req("expected non-empty tools list");
     }
@@ -108,7 +111,9 @@ fn handle_l3_request(req: &MockRequest, state: &Mutex<L3State>) -> MockResponse 
         .iter()
         .rposition(|(r, t)| r == "user" && t.contains(PROMPT_2));
 
-    let mut st = state.lock().expect("l3 state mutex");
+    let Ok(mut st) = state.lock() else {
+        return bad_req("l3 state mutex poisoned");
+    };
     if let (Some(p1_idx), Some(a1_idx), Some(p2_idx)) =
         (user_has_p1, assistant_has_ack1, user_has_p2)
     {
@@ -308,7 +313,10 @@ pub fn run_l3(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(),
         return Err(format!("interactive claude exited with {status}"));
     }
 
-    let st = l3_state.lock().expect("l3 state mutex").clone();
+    let st = l3_state
+        .lock()
+        .map_err(|_| "l3 state mutex poisoned".to_string())?
+        .clone();
     if (
         stats.total_requests,
         stats.sse_responses,
@@ -349,7 +357,7 @@ mod tests {
         MockRequest {
             method: "POST".to_string(),
             path: "/v1/messages".to_string(),
-            headers: BTreeMap::new(),
+            headers: BTreeMap::from([("anthropic-version".to_string(), "2023-06-01".to_string())]),
             body_json: body,
             model: "claude-sonnet".to_string(),
             stream: true,
