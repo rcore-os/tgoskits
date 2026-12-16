@@ -11,6 +11,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use ax_hal::irq::{self, IrqRequest, IrqReturn, ShareMode};
 use ax_std::os::arceos::{
     driver::{BindingIrq, BindingIrqSource},
     modules::ax_runtime::{console, serial},
@@ -65,15 +66,18 @@ pub fn run() -> crate::TestResult {
     let irq_cpu_mask = Arc::new(AtomicUsize::new(0));
     let callback_count = Arc::clone(&irq_count);
     let callback_cpu_mask = Arc::clone(&irq_cpu_mask);
-    let handle = axklib::irq::request_shared(irq, move |context| {
+    // Shared actions must match the runtime UART handler's hard IRQ mode.
+    let observer = IrqRequest::new(move |context| {
         let cpu_bit = 1usize.checked_shl(context.cpu.0 as u32).unwrap_or(0);
         callback_cpu_mask.fetch_or(cpu_bit, Ordering::AcqRel);
         callback_count.fetch_add(1, Ordering::AcqRel);
         // The runtime console handler owns the UART registers and consumes the
         // byte; this observer only records which CPU the PLIC delivered to.
-        axklib::irq::IrqReturn::Unhandled
+        IrqReturn::Unhandled
     })
-    .expect("register PLIC0 UART IRQ observer");
+    .hard_handler()
+    .share_mode(ShareMode::Shared);
+    let handle = irq::request_irq(irq, observer).expect("register PLIC0 UART IRQ observer");
 
     let input = console::take_input().expect("take exclusive console input");
     // Both phases move the real PLIC0 target: the second phase can only land on
@@ -84,13 +88,11 @@ pub fn run() -> crate::TestResult {
         (2, "PLIC0_SERIAL_RX_READY_2", b'Y', socket0_cpus[1]),
     ] {
         irq_cpu_mask.store(0, Ordering::Release);
-        ax_hal::irq::set_affinity(
-            irq,
-            ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(target)),
-        )
-        .unwrap_or_else(|error| {
-            panic!("phase {phase}: retarget PLIC0 to logical CPU {target} failed: {error:?}")
-        });
+        irq::set_affinity(irq, irq::IrqAffinity::Fixed(irq::CpuId(target))).unwrap_or_else(
+            |error| {
+                panic!("phase {phase}: retarget PLIC0 to logical CPU {target} failed: {error:?}")
+            },
+        );
 
         println!("{marker}");
         let mut items = [serial::RxItem::default(); 16];
@@ -134,18 +136,15 @@ pub fn run() -> crate::TestResult {
     let foreign_cpu = (0..someboot::smp::cpu_count())
         .find(|cpu| !socket0_cpus.contains(cpu))
         .expect("the dual-socket topology needs a CPU outside PLIC0");
-    match ax_hal::irq::set_affinity(
-        irq,
-        ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(foreign_cpu)),
-    ) {
-        Err(ax_hal::irq::IrqError::InvalidCpu) => {}
+    match irq::set_affinity(irq, irq::IrqAffinity::Fixed(irq::CpuId(foreign_cpu))) {
+        Err(irq::IrqError::InvalidCpu) => {}
         other => panic!("PLIC0 accepted a target CPU {foreign_cpu} without a context: {other:?}"),
     }
     println!("PLIC0 rejected foreign target CPU {foreign_cpu}");
     println!("PLIC0 UART IRQ {irq:?} stayed within socket0 CPUs {socket0_cpus:?}");
 
-    axklib::irq::disable(handle).unwrap();
-    axklib::irq::free(handle).unwrap();
+    irq::disable_irq(handle).unwrap();
+    irq::free_irq(handle).unwrap();
     println!("ARCEOS_RISCV_PLIC0_UART_PASSED");
     Ok(())
 }

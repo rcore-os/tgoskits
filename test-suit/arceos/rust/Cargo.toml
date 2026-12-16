@@ -75,7 +75,6 @@ plic0-uart-rx = [
     "dep:ax-runtime",
     "ax-std/alloc",
     "dep:ax-hal",
-    "dep:axklib",
     "dep:someboot",
     "dep:somehal",
 ]
