@@ -43,10 +43,12 @@ pub enum RxOutcome {
 
 /// Bounded reusable staging buffer for one synchronous frame path.
 ///
-/// Capacity is retained across frames and grows only on demand to the exact
-/// validated frame length. Callers hold the owning queue lock and then the
-/// scratch mutex, so no frame borrow can outlive its guest-memory access or
-/// backend call.
+/// Initialized storage is retained as a high-water mark across frames and grows
+/// only on demand to the exact validated frame length. TX reuses that storage
+/// because every returned byte is overwritten from guest memory before use; RX
+/// clears only the header and overwrites the payload. Callers hold the owning
+/// queue lock and then the scratch mutex, so no frame borrow can outlive its
+/// guest-memory access or backend call.
 struct FrameScratch {
     bytes: Vec<u8>,
     #[cfg(test)]
@@ -62,20 +64,40 @@ impl FrameScratch {
         }
     }
 
-    /// Replaces the buffer with `len` zeroed bytes, reusing existing capacity.
-    fn prepare(&mut self, len: usize) -> Result<&mut [u8], NetError> {
-        self.bytes.clear();
-        if self.bytes.capacity() < len {
-            self.bytes
-                .try_reserve_exact(len)
-                .map_err(|_| NetError::FrameTooLarge)?;
-            #[cfg(test)]
-            {
-                self.reservations += 1;
+    /// Returns exactly `len` initialized bytes without clearing storage that is
+    /// already within the retained high-water mark.
+    fn ensure_len(&mut self, len: usize) -> Result<&mut [u8], NetError> {
+        if self.bytes.len() < len {
+            if self.bytes.capacity() < len {
+                self.bytes
+                    .try_reserve_exact(len - self.bytes.len())
+                    .map_err(|_| NetError::FrameTooLarge)?;
+                #[cfg(test)]
+                {
+                    self.reservations += 1;
+                }
             }
+            self.bytes.resize(len, 0);
         }
-        self.bytes.resize(len, 0);
-        Ok(self.bytes.as_mut_slice())
+        Ok(&mut self.bytes[..len])
+    }
+
+    /// Returns storage for one TX frame whose bytes are all overwritten from
+    /// guest memory before parsing or transmission.
+    fn prepare_tx(&mut self, len: usize) -> Result<&mut [u8], NetError> {
+        self.ensure_len(len)
+    }
+
+    /// Returns a zeroed virtio-net header followed by `frame`, reusing
+    /// initialized payload storage without clearing it first.
+    fn prepare_rx(&mut self, header_len: usize, frame: &[u8]) -> Result<&[u8], NetError> {
+        let len = header_len
+            .checked_add(frame.len())
+            .ok_or(NetError::FrameTooLarge)?;
+        let bytes = self.ensure_len(len)?;
+        bytes[..header_len].fill(0);
+        bytes[header_len..len].copy_from_slice(frame);
+        Ok(&bytes[..len])
     }
 }
 
@@ -329,7 +351,9 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
         if readable_len < header_len || readable_len - header_len > MAX_FRAME_SIZE {
             return Err(NetError::FrameTooLarge);
         }
-        let buf = scratch.prepare(readable_len)?;
+        // Scratch storage may contain a prior frame, so the descriptor loop
+        // below must overwrite every byte before parsing or transmitting.
+        let buf = scratch.prepare_tx(readable_len)?;
         let mut offset = 0usize;
         for d in chain.readable() {
             let end = offset
@@ -419,8 +443,7 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
         // Prepare the reusable buffer before consuming the head so allocation
         // failure backpressures the frame without leaking a guest descriptor.
         let mut scratch = self.rx_scratch.lock();
-        let output = scratch.prepare(needed)?;
-        output[header_len..].copy_from_slice(frame);
+        let output = scratch.prepare_rx(header_len, frame)?;
 
         // All checks passed: consume the head and write header + frame.
         rx.update_last_avail_idx(last.wrapping_add(1));
@@ -489,23 +512,56 @@ mod tests {
     use super::FrameScratch;
 
     #[test]
-    fn frame_scratch_reuses_capacity_without_stale_bytes() {
+    fn frame_scratch_reuses_initialized_tx_storage_until_growth() {
         let mut scratch = FrameScratch::new();
 
-        scratch.prepare(4096).unwrap().fill(0x5a);
+        scratch.prepare_tx(4096).unwrap().fill(0x5a);
         assert_eq!(scratch.reservations, 1);
         let capacity = scratch.bytes.capacity();
         assert!(capacity >= 4096);
 
-        for len in [64, 4096, 17, 4096] {
-            let buf = scratch.prepare(len).unwrap();
-            assert_eq!(buf.len(), len);
-            assert!(buf.iter().all(|&byte| byte == 0));
-        }
+        let reused = scratch.prepare_tx(64).unwrap();
+        assert_eq!(reused.len(), 64);
+        assert!(reused.iter().all(|&byte| byte == 0x5a));
+        reused.fill(0x11);
+
+        let rewidened = scratch.prepare_tx(4096).unwrap();
+        assert_eq!(rewidened.len(), 4096);
+        assert!(rewidened[..64].iter().all(|&byte| byte == 0x11));
+        assert!(rewidened[64..].iter().all(|&byte| byte == 0x5a));
         assert_eq!(scratch.reservations, 1);
         assert_eq!(scratch.bytes.capacity(), capacity);
 
-        scratch.prepare(8192).unwrap();
+        let grown = scratch.prepare_tx(8192).unwrap();
+        assert_eq!(grown.len(), 8192);
+        assert!(grown[4096..].iter().all(|&byte| byte == 0));
         assert_eq!(scratch.reservations, 2);
+    }
+
+    #[test]
+    fn frame_scratch_rx_zeroes_header_and_overwrites_payload() {
+        let mut scratch = FrameScratch::new();
+        scratch.prepare_tx(12).unwrap().fill(0x5a);
+        assert_eq!(scratch.reservations, 1);
+
+        let first_payload = [0x5a; 2048];
+        let first = scratch.prepare_rx(12, &first_payload).unwrap();
+        assert_eq!(first.len(), 2060);
+        assert!(first[..12].iter().all(|&byte| byte == 0));
+        assert_eq!(&first[12..], &first_payload);
+        assert_eq!(scratch.reservations, 2);
+        let capacity = scratch.bytes.capacity();
+
+        // Make the header stale non-zero again, then shrink to a legacy header
+        // and shorter payload. Only the new header needs clearing.
+        scratch.prepare_tx(12).unwrap().fill(0xcc);
+        let second_payload = [0xa5; 128];
+        let second = scratch.prepare_rx(10, &second_payload).unwrap();
+        assert_eq!(second.len(), 138);
+        assert!(second[..10].iter().all(|&byte| byte == 0));
+        assert_eq!(&second[10..], &second_payload);
+        assert_eq!(scratch.reservations, 2);
+        assert_eq!(scratch.bytes.capacity(), capacity);
+        assert!(scratch.bytes[138..].iter().all(|&byte| byte == 0x5a));
     }
 }
