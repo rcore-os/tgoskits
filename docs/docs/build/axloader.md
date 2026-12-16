@@ -5,26 +5,28 @@ sidebar_label: "Axloader"
 
 # Axloader
 
-`cargo xtask axloader` 为 x86_64 和 LoongArch64 构建同一套原生 UEFI 装载器。两者共享固件网络、串口身份、HTTP v7、A/B OTA、ELF 校验和 someboot 固件交接。客户端只上传实际文件；设备按本地 `TargetSpec` 检查 machine、EFI 符号和装载约束，并从本机符号约定选择入口。通用 legacy LoongArch axstd 后端仍保留，但不是新默认路径；LoongArch 原生路径直接加载目标 ArceOS ELF。
+`cargo xtask axloader` 支持 RISC-V 本地 ELF 启动和 x86_64、LoongArch64 网络启动。三种原生 UEFI 目标共用 ELF 装载与 someboot 交接。后两者共享固件网络、串口身份、HTTP v7、A/B OTA。客户端只上传实际文件；设备按本地 `TargetSpec` 检查 machine、EFI 符号和装载约束，并从本机符号约定选择入口。通用 legacy LoongArch axstd 后端仍保留，但不是新默认路径；LoongArch 原生路径直接加载目标 ArceOS ELF。
 
 ## 1. 构建入口
 
-本地入口由 `scripts/axbuild/src/axloader/mod.rs` 提供。原生目标为 `x86_64-unknown-uefi` 与 `loongarch64-unknown-uefi`，产物包含负责选择 A/B 槽的启动器和提供设备接口的装载器。LoongArch 使用自定义 ELF/PIC target，再由 `llvm-objcopy` 生成零 ImageBase、无 PE base relocation 的 EFI。
+本地入口由 `scripts/axbuild/src/axloader/mod.rs` 提供。网络启动目标为 `x86_64-unknown-uefi` 与 `loongarch64-unknown-uefi`，产物包含负责选择 A/B 槽的启动器和提供设备接口的装载器。LoongArch 和 RISC-V 使用自定义 ELF/PIC target，再由 `llvm-objcopy` 生成零 ImageBase、无 PE base relocation 的 EFI。
 
 ### 1.1 命令
 
-`build` 构建 EFI 文件，`test qemu` 依次执行宿主测试、UEFI target 检查、release 构建和真实网络场景。
+`build` 构建 EFI 文件，`test qemu` 依次执行宿主测试、UEFI target 检查、release 构建和目标对应的启动场景。
 
 ```text
 cargo xtask axloader <subcommand>
   build   构建 axloader EFI
   test
-    qemu  执行宿主测试、UEFI check 和真实网络启动/OTA
+    qemu  执行宿主测试、UEFI 目标检查和对应架构的启动测试
 ```
 
-常用命令如下；项目验证应从工作区根目录执行。
+从工作区根目录执行对应架构的命令。RISC-V 使用本地 ESP，x86_64 和 LoongArch64 验证网络启动与 OTA。
 
 ```bash
+cargo xtask axloader build --target riscv64-unknown-uefi --release
+cargo xtask axloader test qemu --target riscv64-unknown-uefi
 cargo xtask axloader build --target x86_64-unknown-uefi --release
 cargo xtask axloader build --target loongarch64-unknown-uefi --release
 cargo xtask axloader test qemu --target x86_64-unknown-uefi
@@ -35,7 +37,24 @@ cargo xtask axloader test qemu --target loongarch64-unknown-uefi \
 
 ### 1.2 产物与布局
 
-`run_loader_build()` 生成两个 EFI 文件。安装后的 ESP 由固定启动器选择装载器槽，普通 OTA 只写非活动槽。
+RISC-V 只生成 `target/riscv64-unknown-uefi/release/axloader.efi`。
+将它作为 `EFI/BOOT/BOOTRISCV64.EFI`，在同一 ESP 的 `EFI/BOOT/` 放置
+保留符号表的 `kernel.elf`，按需添加 `cmdline.txt` 和 `initramfs.cpio`。
+固件启动装载器后，装载器解析 ELF 的 `efi_pe_entry`，由目标内核退出 Boot Services。
+RISC-V 和 LoongArch64 原生加载器都要求保留 `__rela_dyn_begin` 和
+`__rela_dyn_end`。内核入口只处理这两个符号之间的 RELA 记录。
+装载器按 `PT_LOAD` 核对装入内存的重定位节，拒绝范围外的记录及非空的 REL、RELR 节。
+
+RISC-V 测试默认通过 ostool 获取 EDK II，缓存目录可用 `TGOS_OVMF_DIR` 指定。
+也可用 `--firmware-code` 和 `--firmware-vars` 指定一对本地固件文件。
+每次启动使用独立的变量文件副本，默认超时为 90 秒，可用 `AXBUILD_TEST_TIMEOUT_SCALE` 放大。
+RISC-V 测试内核和配置位于 `bootloader/axloader/test-payloads/riscv64-efi/`。
+`build-flat.toml` 构建平坦地址的 Hello World，
+`build-runtime.toml` 构建高地址的运行时服务测试内核。
+拒绝用例复用第二次构建的 ELF，只修改内存副本中的一条重定位记录。
+测试日志保存在目标目录下的 `axbuild/arceos-riscv64-uefi/run-*/serial.log`。
+
+x86_64 和 LoongArch64 的 `run_loader_build()` 生成两个 EFI 文件。安装后的 ESP 由固定启动器选择装载器槽，普通 OTA 只写非活动槽。
 
 | 产物 | ESP 位置 | 职责 |
 | --- | --- | --- |
@@ -183,12 +202,12 @@ sequenceDiagram
 | `DELETE /api/v1/boot/jobs/{id}` | 释放当前事务；failed 事务同样可通过 DELETE 释放 |
 | `POST /api/v1/boot/jobs/{id}/start` | 在本机唯一解析实际 ELF，核对 `X-Serial-Binding`，成功写完 `202 ready_to_handoff` 后才交接 |
 
-x86_64 的本地目标使用 machine `62` 和 `__x86_64_efi_pe_entry`，原生 LoongArch64 使用 machine `258` 和 `efi_pe_entry`。这些值由设备 `TargetSpec` 持有，状态 `arch` 只用于显示和诊断；主机不据此做准入。当前 backend 是 x86_64 UEFI 和 LoongArch64 `arceos-efi`/原生 UEFI，不能把未验证的目标描述成已有 RISC-V axloader backend。原生加载器通过 `someboot::handoff::PreparedHandoff` 安装带 NUL 的 UCS-2 EFI LoadOptions，并为可选 initramfs 注册 Linux EFI `EFI_LOAD_FILE2_PROTOCOL` 提供者。启动文件单个上限 256 MiB，请求头上限 4 KiB，只接受定长 body。上传、GET 状态和 OTA 状态不受串口门禁限制；没有隧道需求的调用方必须显式使用 `direct` continue。
+x86_64 的本地目标使用 machine `62` 和 `__x86_64_efi_pe_entry`，原生 LoongArch64 使用 machine `258` 和 `efi_pe_entry`。这些值由设备 `TargetSpec` 持有，状态 `arch` 只用于显示和诊断；主机不据此做准入。网络启动支持 x86_64 UEFI 和 LoongArch64 的 `arceos-efi` 与原生 UEFI。RISC-V 本地启动使用 machine `243` 和 `efi_pe_entry`，不处理 HTTP 请求。原生加载器通过 `someboot::handoff::PreparedHandoff` 安装带 NUL 的 UCS-2 EFI LoadOptions，并为可选 initramfs 注册 Linux EFI `EFI_LOAD_FILE2_PROTOCOL` 提供者。启动文件单个上限 256 MiB，请求头上限 4 KiB，只接受定长 body。上传、GET 状态和 OTA 状态不受串口门禁限制；没有隧道需求的调用方必须显式使用 `direct` continue。
 
 LoongArch 原生请求只传文件字节。`target::LOONGARCH64_UEFI` 提供本机 machine、
 `efi_pe_entry`、装载/链接地址与允许的 `R_LARCH_RELATIVE` 策略。
 `ElfImage::parse()` 在 start 中只执行一次，拒绝错误 machine、缺失或不可执行入口、
-重叠/溢出 `PT_LOAD` 和不支持的 RELA/RELR，并把 machine 实际值与期望值、本地要求的
+重叠或溢出的 `PT_LOAD` 以及不支持的重定位格式，并把 machine 实际值与期望值、本地要求的
 符号写入错误消息。复制前清零完整分配范围，复制后刷新 LoongArch 指令缓存。目标入口
 仍须自行应用重定位并调用 `ExitBootServices`。
 
@@ -253,7 +272,8 @@ EFI 镜像上限 32 MiB。待试槽确认前拒绝内核启动；启动失败、
 
 ## 3. 安装与本地验证
 
-安装脚本支持两种入口：
+RISC-V 按第 1.2 节把装载器和内核放在同一 ESP 的 `EFI/BOOT/` 下。
+`build-install-efi.sh` 支持为 x86_64 和 LoongArch64 全新安装 A/B 启动器，旧布局迁移仅适用于 x86_64。
 
 ```bash
 # 全新安装：不要求 ESP 中存在旧 BOOTX64.EFI
@@ -282,25 +302,27 @@ EFI 镜像上限 32 MiB。待试槽确认前拒绝内核启动；启动失败、
 A/B 均写入 native loader，旧 `BOOTLOONGARCH64.EFI` 只保存为
 `BOOTLOONGARCH64.PREVIOUS.EFI`，不进入 OTA 回退槽。
 
-QEMU 验证使用真实 FAT 磁盘、OVMF VARS 和 SLiRP `hostfwd`。`scripts/axbuild/src/test/ota/ota_qemu.rs` 属于宿主测试编排层，负责创建 ESP、启动 QEMU、调用设备 HTTP 接口并跨多次启动复用同一磁盘。
+x86_64 和 LoongArch64 的 QEMU 验证使用真实 FAT 磁盘、OVMF VARS 和 SLiRP `hostfwd`。`scripts/axbuild/src/test/ota/ota_qemu.rs` 负责创建 ESP、启动 QEMU、调用设备 HTTP 接口并跨多次启动复用同一磁盘。
 
 ### 3.1 执行链
 
-`test qemu` 的每一步都有不同责任：宿主测试验证纯状态和解析，UEFI check 验证目标组合，QEMU 场景验证固件网络、持久磁盘和真实内核交接。
+`test qemu` 先运行 axloader 宿主测试，检查 UEFI 目标并构建 release 产物。RISC-V 的 `esp_qemu::test()` 为每次启动创建独立的只读 ESP 和可写的固件变量副本，关闭虚拟网卡，由 EDK II 启动 `BOOTRISCV64.EFI`。
 
-1. 执行 `cargo test -p axloader --all-targets`。
-2. 检查 `axloader` 的当前原生 UEFI 目标；LoongArch 使用 custom JSON、`core,alloc` 和 ELF 转换。
-3. release 构建当前架构的启动器和装载器。x86_64 还准备 StarryOS、AxVisor guest ELF 与归档；LoongArch64 准备 ArceOS cmdline/initramfs 烟测 ELF。
-4. 把启动器、A/B 槽和双状态记录写入真实 FAT 镜像。
-5. 用 `hostfwd` 调用客户机 TCP `2999`，先读取状态并完成 `bound/direct` continue，再覆盖直连启动、OTA、重启确认和回滚。这里只证明 HTTP；真实 UDP 广播留待隔离 TAP 或实机。
-6. 在五种可选载荷组合中观察启动后的内核输出。
-7. x86_64 继续上传 StarryOS 和 AxVisor guest 载荷；LoongArch 通过 native HTTP loader 直接启动 ArceOS cmdline/initramfs 烟测 ELF，并完成 HTTP/OTA 场景。该路径不创建 AxVisor 宿主或虚拟机。
+x86_64 和 LoongArch64 的 `test_direct_ota()` 在构建后执行网络启动测试。
+
+1. 准备 ArceOS 命令行和 initramfs 测试内核。x86_64 还准备 StarryOS、AxVisor guest ELF 与归档。
+2. 把启动器、A/B 槽和双状态记录写入真实 FAT 镜像。
+3. 用 `hostfwd` 调用客户机 TCP `2999`，先读取状态并完成 `bound/direct` continue，再覆盖直连启动、OTA、重启确认和回滚。真实 UDP 广播需要隔离 TAP 或实机验证。
+4. 在五种可选载荷组合中观察启动后的内核输出。
+5. x86_64 继续上传 StarryOS 和 AxVisor guest 载荷。LoongArch64 直接启动 ArceOS 内核。
 
 该流程不会安装 systemd 服务，不会修改 runner、板卡配置或实体设备。x86_64 需要 `qemu-system-x86_64`、KVM；LoongArch 使用 `qemu-system-loongarch64`、`virt`、`la464`、TCG、Loong UEFI CODE/VARS 和 `BOOTLOONGARCH64.EFI`。两种架构都由宿主侧 fatfs 创建真实 FAT ESP，不需要 mtools。
 
 ### 3.2 成功判据
 
-测试必须到达目标内核，`ready_to_handoff` 只表示 axloader 已准备交接。五种组合分别验证无附加载荷、仅 cmdline、仅 initramfs、两者都有和 ESP initramfs 回退。
+RISC-V 的 `check_serial()` 检查完整串口记录，任何一次内核 panic 都会使测试失败。平坦地址启动要求装载偏移为零，并验证启动资源、命令行和 initramfs。高地址启动要求非零偏移、串口重新绑定和 EFI `GetTime()` 调用成功。非法重定位用例必须先进入内核并返回 `EFI_LOAD_ERROR`，再由固件报告 `Load Error`。装载器提前拒绝 ELF 会使该用例失败。
+
+网络启动测试必须到达目标内核，`ready_to_handoff` 只表示 axloader 已准备交接。五种组合分别验证无附加载荷、仅 cmdline、仅 initramfs、两者都有和 ESP initramfs 回退。
 
 202 资源所有权回归使用仅 QEMU 测试构建启用的 `qemu-fail-202-write` feature。
 它只对固定测试 boot ID 的首次真实 prepare 结果注入一次提交错误，生产构建完全

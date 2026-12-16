@@ -130,4 +130,48 @@ mod tests {
         child.reset_uninstalled_for_loader().unwrap();
         parent.reset_uninstalled_for_loader().unwrap();
     }
+
+    #[axtest::axtest]
+    fn willneed_fragment_accepts_linear_and_shared_anonymous_as_noop() {
+        let base = VirtAddr::from_usize(0x7300_0000);
+        let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+        let mut aspace = AddrSpace::new_empty(base, PAGE_SIZE_4K * 4).unwrap();
+        aspace
+            .map(
+                base,
+                PAGE_SIZE_4K,
+                flags,
+                false,
+                MappingOperation::new_linear(base, PhysAddr::from_usize(0x1000), false),
+            )
+            .unwrap();
+        aspace
+            .map(
+                base + PAGE_SIZE_4K,
+                PAGE_SIZE_4K,
+                flags,
+                false,
+                MappingOperation::new_shared(
+                    base + PAGE_SIZE_4K,
+                    Arc::new(SharedMemoryObject::allocate(PAGE_SIZE_4K, PAGE_SIZE_4K).unwrap()),
+                ),
+            )
+            .unwrap();
+
+        let linear_frag = aspace
+            .next_advice_fragment(base, base + PAGE_SIZE_4K)
+            .unwrap();
+        assert!(linear_frag.willneed(|| false).is_ok());
+
+        let shared_frag = aspace
+            .next_advice_fragment(base + PAGE_SIZE_4K, base + PAGE_SIZE_4K * 2)
+            .unwrap();
+        assert!(shared_frag.willneed(|| false).is_ok());
+        assert!(matches!(
+            aspace.pt.query(base + PAGE_SIZE_4K),
+            Err(PagingError::NotMapped)
+        ));
+
+        aspace.reset_uninstalled_for_loader().unwrap();
+    }
 }

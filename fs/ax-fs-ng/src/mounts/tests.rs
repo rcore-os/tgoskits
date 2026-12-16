@@ -87,6 +87,7 @@ fn shutdown_preserves_mounts_registered_by_an_unlocked_callback() {
 }
 
 struct ShutdownFilesystem {
+    domain: Arc<axfs_ng_vfs::VfsDomain>,
     name: &'static str,
     fail: AtomicBool,
     registry: Arc<MountRegistry>,
@@ -100,6 +101,7 @@ fn test_filesystem(
     calls: &Arc<Mutex<Vec<&'static str>>>,
 ) -> Arc<ShutdownFilesystem> {
     Arc::new(ShutdownFilesystem {
+        domain: crate::filesystem_domain().clone(),
         name,
         fail: AtomicBool::new(false),
         registry: registry.clone(),
@@ -109,6 +111,10 @@ fn test_filesystem(
 }
 
 impl FilesystemOps for ShutdownFilesystem {
+    fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+        &self.domain
+    }
+
     fn name(&self) -> &str {
         self.name
     }

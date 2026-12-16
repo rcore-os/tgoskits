@@ -7,8 +7,9 @@ use core::marker::PhantomPinned;
 use ax_block::{BlockDevice, block::BlockRegion};
 use ax_sync::{Mutex, MutexGuard};
 use axfs_ng_vfs::{
-    DirEntry, Filesystem, FilesystemOps, Reference, StatFs, VfsDomain, VfsResult, WeakDirEntry,
-    path::MAX_NAME_LEN,
+    CacheHost, DirEntry, Filesystem, FilesystemCapabilities, FilesystemId, FilesystemMountLease,
+    FilesystemOps, InodeId, NamespaceWrite, Reference, StatFs, VfsDomain, VfsError, VfsResult,
+    WeakDirEntry, path::MAX_NAME_LEN,
 };
 use slab::Slab;
 
@@ -22,10 +23,25 @@ use super::{
 pub struct FatFilesystemInner {
     pub inner: ff::FileSystem,
     inode_allocator: Slab<()>,
+    namespace_uncertain: bool,
     _pinned: PhantomPinned,
 }
 
 impl FatFilesystemInner {
+    pub(super) fn check_namespace(&self) -> VfsResult<()> {
+        if self.namespace_uncertain {
+            Err(VfsError::Io)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn quarantine_namespace(&mut self) {
+        // A partial write can expose a different SFN alias. Until remount,
+        // do not authenticate any name by guessing which aliases changed.
+        self.namespace_uncertain = true;
+    }
+
     pub(crate) fn alloc_inode(&mut self) -> u64 {
         self.inode_allocator.insert(()) as u64 + 1
     }
@@ -36,12 +52,51 @@ impl FatFilesystemInner {
 }
 
 pub struct FatFilesystem {
+    id: FilesystemId,
+    cache: Arc<dyn CacheHost>,
+    domain: Arc<VfsDomain>,
     inner: Mutex<FatFilesystemInner>,
-    disk_flusher: SeekableDiskFlusher,
+    pub(super) disk_flusher: SeekableDiskFlusher,
     self_ref: Weak<Self>,
+    mount_lease: Mutex<Weak<FatMountLease>>,
     root_dir: Mutex<Option<WeakDirEntry>>,
     /// Original device authority, retained while current writes are revoked.
     permissions: Option<ax_block::VolumePermissions>,
+}
+
+/// A cached FAT cursor owns its filesystem and therefore the loop device.
+/// Retire those cursors when the last mount leaves, before an unrelated
+/// cache scan or another mount can observe the old device binding.
+struct FatMountLease(Arc<FatFilesystem>);
+
+impl core::fmt::Debug for FatMountLease {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("FatMountLease").field(&self.0.id).finish()
+    }
+}
+
+impl FilesystemMountLease for FatMountLease {}
+
+impl Drop for FatMountLease {
+    fn drop(&mut self) {
+        let fs = &self.0;
+        // Serialize retirement with publication of the next mount. Cache
+        // writeback may take the FAT lock, so never hold that lock here.
+        let installed = fs.mount_lease.lock();
+        if !core::ptr::eq(installed.as_ptr(), self) {
+            return;
+        }
+        if let Err(error) = fs.cache.retire_filesystem(fs.id) {
+            log::error!("failed to retire final FAT mount cache: {error:?}");
+            return;
+        }
+        let root = fs.root_dir.lock().as_ref().and_then(WeakDirEntry::upgrade);
+        if let Some(root) = root {
+            root.as_dir()
+                .expect("FAT root directory")
+                .clear_cached_entries();
+        }
+    }
 }
 
 impl FatFilesystem {
@@ -49,6 +104,7 @@ impl FatFilesystem {
         domain: &Arc<VfsDomain>,
         dev: Box<dyn BlockDevice>,
         region: BlockRegion,
+        cache: Arc<dyn CacheHost>,
         permissions: Option<ax_block::VolumePermissions>,
     ) -> VfsResult<Filesystem> {
         let disk = SeekableDisk::new(dev, region);
@@ -56,20 +112,36 @@ impl FatFilesystem {
         let inner = FatFilesystemInner {
             inner: ff::FileSystem::new(disk, fatfs::FsOptions::new()).map_err(into_vfs_err)?,
             inode_allocator: Slab::new(),
+            namespace_uncertain: false,
             _pinned: PhantomPinned,
         };
-        let result = Arc::new_cyclic(|self_ref| Self {
-            inner: Mutex::new(inner),
-            disk_flusher,
-            self_ref: self_ref.clone(),
-            root_dir: Mutex::new(None),
-            permissions,
-        });
-        Ok(Filesystem::new(domain, result))
+        Filesystem::try_new_with(domain, |id| {
+            Ok(Arc::new_cyclic(|self_ref| Self {
+                id,
+                cache,
+                domain: domain.clone(),
+                inner: Mutex::new(inner),
+                disk_flusher,
+                self_ref: self_ref.clone(),
+                mount_lease: Mutex::new(Weak::new()),
+                root_dir: Mutex::new(None),
+                permissions,
+            }))
+        })
     }
 }
 
 impl FatFilesystem {
+    /// A removed FAT record has no orphan storage. Its closed, dirty pages
+    /// must leave the writeback registry before the inode number is reused.
+    pub(super) fn retire_file(&self, txn: &mut NamespaceWrite<'_>, entry: DirEntry) {
+        let cache = self.cache.clone();
+        let id = self.id;
+        // Cache I/O can acquire the FAT mutex. Keep the node alive and
+        // release both the native and namespace locks before draining it.
+        txn.defer(move || cache.forget_inode(id, InodeId::new(entry.inode())));
+    }
+
     /// Locks the shared FAT state.
     ///
     /// FAT operations may block on channel-backed block completion while this
@@ -77,9 +149,23 @@ impl FatFilesystem {
     pub(crate) fn lock(&self) -> MutexGuard<'_, FatFilesystemInner> {
         self.inner.lock()
     }
+
+    pub(super) fn flush_metadata_buffer(&self, _state: &FatFilesystemInner) -> VfsResult<()> {
+        self.disk_flusher
+            .flush_metadata_buffer()
+            .map_err(ax_fs_ng::block_error_to_vfs_error)
+    }
 }
 
 impl FilesystemOps for FatFilesystem {
+    fn domain(&self) -> &Arc<VfsDomain> {
+        &self.domain
+    }
+
+    fn capabilities(&self) -> FilesystemCapabilities {
+        FilesystemCapabilities::SHARED_INODE_CACHE
+    }
+
     fn name(&self) -> &str {
         "vfat"
     }
@@ -114,6 +200,18 @@ impl FilesystemOps for FatFilesystem {
             return Err(ax_fs_ng::block_error_to_vfs_error(error));
         }
         Ok(())
+    }
+
+    fn mount_lease(&self) -> Option<Arc<dyn FilesystemMountLease>> {
+        let mut installed = self.mount_lease.lock();
+        if let Some(lease) = installed.upgrade() {
+            return Some(lease);
+        }
+        let lease = Arc::new(FatMountLease(
+            self.self_ref.upgrade().expect("live FAT owner"),
+        ));
+        *installed = Arc::downgrade(&lease);
+        Some(lease)
     }
 
     fn root_dir(&self) -> DirEntry {

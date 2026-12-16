@@ -55,6 +55,11 @@ impl Drop for DeviceOpen {
 
 #[inherit_methods(from = "self.driver")]
 impl OpenedFileIo for DeviceOpen {
+    fn prepare_data(self: Arc<Self>) -> VfsResult<ax_fs_ng::file::FileDataHandle> {
+        let data = self.driver.prepare_data()?;
+        Ok(data.with_open_lease(self))
+    }
+
     fn len(&self) -> VfsResult<u64>;
     fn flags(&self) -> NodeFlags;
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
