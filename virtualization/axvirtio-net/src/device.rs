@@ -41,6 +41,44 @@ pub enum RxOutcome {
     NoGuestBuffer,
 }
 
+/// Bounded reusable staging buffer for one synchronous frame path.
+///
+/// Capacity is retained across frames and grows only on demand to the exact
+/// validated frame length. Callers hold the owning queue lock and then the
+/// scratch mutex, so no frame borrow can outlive its guest-memory access or
+/// backend call.
+struct FrameScratch {
+    bytes: Vec<u8>,
+    #[cfg(test)]
+    reservations: usize,
+}
+
+impl FrameScratch {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            #[cfg(test)]
+            reservations: 0,
+        }
+    }
+
+    /// Replaces the buffer with `len` zeroed bytes, reusing existing capacity.
+    fn prepare(&mut self, len: usize) -> Result<&mut [u8], NetError> {
+        self.bytes.clear();
+        if self.bytes.capacity() < len {
+            self.bytes
+                .try_reserve_exact(len)
+                .map_err(|_| NetError::FrameTooLarge)?;
+            #[cfg(test)]
+            {
+                self.reservations += 1;
+            }
+        }
+        self.bytes.resize(len, 0);
+        Ok(self.bytes.as_mut_slice())
+    }
+}
+
 /// A VirtIO 1.x MMIO network device with one RX/TX queue pair.
 ///
 /// `B` is the host transmit backend; `T` translates guest physical addresses.
@@ -53,6 +91,10 @@ pub struct VirtioMmioNetDevice<B: NetworkBackend, T: GuestMemoryAccessor + Clone
     link: Mutex<LinkStatus>,
     backend: B,
     accessor: Arc<T>,
+    /// Reusable staging buffers released with the device. Lock order is queue
+    /// lock, then scratch lock; contention blocks rather than dropping a frame.
+    tx_scratch: Mutex<FrameScratch>,
+    rx_scratch: Mutex<FrameScratch>,
 }
 
 impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T> {
@@ -92,6 +134,8 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
             link: Mutex::new(net_config.link),
             backend,
             accessor,
+            tx_scratch: Mutex::new(FrameScratch::new()),
+            rx_scratch: Mutex::new(FrameScratch::new()),
         })
     }
 
@@ -234,6 +278,10 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
         };
         let last = tx.get_last_avail_idx();
         let pending = avail_idx.wrapping_sub(last).min(tx.size);
+        if pending == 0 {
+            return DeviceEvent::None;
+        }
+        let mut scratch = self.tx_scratch.lock();
         for _ in 0..pending {
             if tx.is_faulted() {
                 warn!(
@@ -247,7 +295,7 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
                 Ok(None) => break,
                 Err(_) => break, // ring corruption; stop draining
             };
-            let notify = match self.process_one_tx(tx, head, memory) {
+            let notify = match self.process_one_tx(tx, head, memory, &mut scratch) {
                 Ok(notify) => notify,
                 Err(error) => {
                     warn!("virtio-net failed to process TX descriptor {head}: {error:?}");
@@ -271,6 +319,7 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
         tx: &mut axvirtio_common::VirtioQueue<T>,
         head: u16,
         memory: &mut dyn axvirtio_common::GuestMemory,
+        scratch: &mut FrameScratch,
     ) -> Result<bool, NetError> {
         let chain = tx.descriptor_chain_with_memory(head, memory)?;
 
@@ -280,23 +329,19 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
         if readable_len < header_len || readable_len - header_len > MAX_FRAME_SIZE {
             return Err(NetError::FrameTooLarge);
         }
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(readable_len)
-            .map_err(|_| NetError::FrameTooLarge)?;
+        let buf = scratch.prepare(readable_len)?;
+        let mut offset = 0usize;
         for d in chain.readable() {
-            let start = buf.len();
-            buf.resize(
-                start
-                    .checked_add(d.len as usize)
-                    .ok_or(NetError::FrameTooLarge)?,
-                0,
-            );
+            let end = offset
+                .checked_add(d.len as usize)
+                .ok_or(NetError::FrameTooLarge)?;
             memory
-                .read(d.base_addr, &mut buf[start..])
+                .read(d.base_addr, &mut buf[offset..end])
                 .map_err(|_| NetError::GuestMemoryFault)?;
+            offset = end;
         }
 
-        let hdr = VirtioNetHdr::from_le_bytes(&buf).ok_or(NetError::InvalidDescriptor)?;
+        let hdr = VirtioNetHdr::from_le_bytes(&buf[..]).ok_or(NetError::InvalidDescriptor)?;
         if hdr.requests_offload() {
             return Err(NetError::UnsupportedOffload);
         }
@@ -371,9 +416,15 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
             return Err(NetError::FrameTooLarge);
         }
 
+        // Prepare the reusable buffer before consuming the head so allocation
+        // failure backpressures the frame without leaking a guest descriptor.
+        let mut scratch = self.rx_scratch.lock();
+        let output = scratch.prepare(needed)?;
+        output[header_len..].copy_from_slice(frame);
+
         // All checks passed: consume the head and write header + frame.
         rx.update_last_avail_idx(last.wrapping_add(1));
-        self.write_rx_payload(&chain, header_len, frame, memory)?;
+        self.write_rx_payload(&chain, output, memory)?;
 
         let notify = rx
             .complete_with_memory(head, needed as u32, memory)
@@ -392,22 +443,17 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
     fn write_rx_payload(
         &self,
         chain: &DescriptorChain,
-        header_len: usize,
-        frame: &[u8],
+        payload: &[u8],
         memory: &mut dyn axvirtio_common::GuestMemory,
     ) -> Result<(), NetError> {
-        let mut output: Vec<u8> = Vec::with_capacity(header_len + frame.len());
-        output.resize(header_len, 0); // zero header
-        output.extend_from_slice(frame);
-
         let mut off = 0usize;
         for d in chain.writable() {
-            if off >= output.len() {
+            if off >= payload.len() {
                 break;
             }
-            let n = (output.len() - off).min(d.len as usize);
+            let n = (payload.len() - off).min(d.len as usize);
             memory
-                .write(d.base_addr, &output[off..off + n])
+                .write(d.base_addr, &payload[off..off + n])
                 .map_err(|_| NetError::GuestMemoryFault)?;
             off += n;
         }
@@ -435,5 +481,31 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
         self.state.bump_config_generation();
         self.state.set_interrupt(vc::VIRTIO_MMIO_INT_CONFIG);
         DeviceEvent::InterruptPending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameScratch;
+
+    #[test]
+    fn frame_scratch_reuses_capacity_without_stale_bytes() {
+        let mut scratch = FrameScratch::new();
+
+        scratch.prepare(4096).unwrap().fill(0x5a);
+        assert_eq!(scratch.reservations, 1);
+        let capacity = scratch.bytes.capacity();
+        assert!(capacity >= 4096);
+
+        for len in [64, 4096, 17, 4096] {
+            let buf = scratch.prepare(len).unwrap();
+            assert_eq!(buf.len(), len);
+            assert!(buf.iter().all(|&byte| byte == 0));
+        }
+        assert_eq!(scratch.reservations, 1);
+        assert_eq!(scratch.bytes.capacity(), capacity);
+
+        scratch.prepare(8192).unwrap();
+        assert_eq!(scratch.reservations, 2);
     }
 }

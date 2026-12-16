@@ -1,5 +1,7 @@
 //! Configured VirtIO MMIO network devices connected by an internal L2 switch.
 
+mod stats;
+
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::{
     boxed::Box,
@@ -15,14 +17,20 @@ use axdevice_base::{
     BusKind, Device, DeviceAccess, DeviceContext, DeviceError, DmaGrant, InterruptSharing,
     InterruptTrigger, IrqLine, Resource,
 };
-use axvirtio_common::{GuestMemory, NoGuestMemoryAccessor, VirtioError};
+use axvirtio_common::{
+    GuestMemory, NoGuestMemoryAccessor, VirtioError, constants::VIRTIO_MMIO_QUEUE_NOTIFY,
+};
 use axvirtio_net::{
-    DeviceEvent, MAX_FRAME_SIZE, NetworkBackend, NetworkBackendError, RxOutcome,
-    VirtioMmioNetDevice, VirtioNetConfig,
+    DeviceEvent, MAX_FRAME_SIZE, NetworkBackend, NetworkBackendError, RX_QUEUE_INDEX, RxOutcome,
+    TX_QUEUE_INDEX, VirtioMmioNetDevice, VirtioNetConfig,
     switch::{EgressOutcome, SwitchPort, SwitchPortId, SwitchPortRegistration, VirtualSwitch},
 };
 use axvm_types::GuestPhysAddr;
 use axvmconfig::VirtualDeviceRequest;
+pub use stats::{
+    VirtioNetCopyStats, VirtioNetFrameCounters, VirtioNetIrqStats, VirtioNetMmioStats,
+    VirtioNetPortStats, VirtioNetRxStats, VirtioNetTxStats, VirtioNetWakeStats,
+};
 
 use super::EMULATED_MMIO_PLACEMENT_ALIGNMENT;
 use crate::{ConfiguredDeviceError, ConfiguredModelRegistration, DeviceInstantiationContext};
@@ -261,6 +269,7 @@ fn create_device_node(
     let model: Arc<dyn DeviceModel> = Arc::new(VirtioNetModel {
         guest_mac,
         controller,
+        vm_id: context.vm_id(),
     });
     let mut node = DeviceNodeSpec::virtual_device(id, model);
     if let Some(controller_node) = context.default_wired_controller_node() {
@@ -321,6 +330,7 @@ struct VirtioNetModel {
     /// Configured guest MAC, or `None` to auto-assign one at build time.
     guest_mac: Option<[u8; 6]>,
     controller: axdevice_base::InterruptControllerId,
+    vm_id: Option<usize>,
 }
 
 impl DeviceModel for VirtioNetModel {
@@ -382,10 +392,24 @@ impl DeviceModel for VirtioNetModel {
             detail: format!("{error}"),
         })?;
         let guest_mac = mac_reservation.mac;
+        let work_device_id = context.work_device_id();
+        let (port_stats, stats_registration) = if stats::diagnostics_enabled() {
+            let counters = stats::PortCounters::allocate(
+                self.vm_id,
+                port_id,
+                work_device_id.as_u32(),
+                guest_mac,
+            );
+            let registration = stats::register(counters.clone());
+            (Some(counters), Some(registration))
+        } else {
+            (None, None)
+        };
         let endpoint = PortEndpoint::new(
             port_id,
             guest_mac,
             switch.clone(),
+            port_stats,
             Arc::new(AxvmWakeTarget {
                 port: crate::services::DeviceWorkPort::from_device_signal(
                     context
@@ -394,7 +418,7 @@ impl DeviceModel for VirtioNetModel {
                             operation: "bind virtio-net work port",
                             detail: "runtime work capability is unavailable".into(),
                         })?,
-                    context.work_device_id(),
+                    work_device_id,
                 ),
             }),
         );
@@ -439,8 +463,10 @@ impl DeviceModel for VirtioNetModel {
             irq,
             grant: grant.clone(),
             endpoint,
+            mmio_base: base,
             _registration: registration,
             _mac_reservation: mac_reservation,
+            _stats_registration: stats_registration,
             resources: std::vec![
                 Resource::MmioRange { base, size },
                 Resource::IrqLine {
@@ -473,15 +499,37 @@ pub fn switch_from_physical_rx(frame: &[u8]) {
     if frame.len() >= 12 {
         let mut source = [0u8; 6];
         source.copy_from_slice(&frame[6..12]);
-        if GUEST_MACS
+        let reflected = GUEST_MACS
             .lock()
             .expect("virtio-net guest MAC set poisoned")
-            .contains(&source)
-        {
+            .contains(&source);
+        if reflected {
+            if let Some(stats) = stats::stats_for_mac(source) {
+                stats.record_rx_host_reflected_drop(frame.len());
+            }
             return;
         }
     }
     internal_switch().switch_from_uplink(frame);
+}
+
+/// Returns point-in-time diagnostic counters for live VirtIO-net ports that
+/// were created while diagnostics were enabled.
+pub fn virtio_net_stats() -> Vec<VirtioNetPortStats> {
+    stats::snapshots()
+}
+
+/// Returns whether VirtIO-net ports created after this call collect diagnostics.
+pub fn virtio_net_diagnostics_enabled() -> bool {
+    stats::diagnostics_enabled()
+}
+
+/// Sets whether VirtIO-net ports created after this call collect diagnostics.
+///
+/// Existing ports keep the setting captured at creation. Disabling does not
+/// remove or stop counters on ports that were already created while enabled.
+pub fn set_virtio_net_diagnostics_enabled(enabled: bool) {
+    stats::set_diagnostics_enabled(enabled);
 }
 
 #[derive(Clone)]
@@ -492,17 +540,56 @@ struct SwitchBackend {
 
 impl NetworkBackend for SwitchBackend {
     fn transmit(&self, frame: &[u8]) -> Result<(), NetworkBackendError> {
-        if let EgressOutcome::Forwarded { uplink: true } =
-            self.switch.switch_from_port(self.endpoint.id(), frame)
-        {
+        let outcome = self.switch.switch_from_port(self.endpoint.id(), frame);
+        let stats = self.endpoint.stats();
+        if let Some(stats) = stats {
+            stats.record_tx_switch_outcome(outcome, frame.len());
+        }
+        if let EgressOutcome::Forwarded { uplink: true } = outcome {
             // Frames that must leave the virtual fabric go to the physical
             // uplink when one is installed. Without a bridge there is no host
             // destination, so the switch still drops the frame locally.
             if let Some(uplink) = PHYSICAL_UPLINK.get() {
-                uplink.submit_guest_egress(frame).map_err(|error| {
-                    warn!("physical uplink rejected guest egress: {error}");
-                    NetworkBackendError::TransmitFailed
-                })?;
+                match uplink.submit_guest_egress(frame) {
+                    Ok(()) => {
+                        if let Some(stats) = stats {
+                            stats.record_tx_uplink_outcome(
+                                stats::UplinkOutcome::Submitted,
+                                frame.len(),
+                            );
+                        }
+                    }
+                    Err(PhysicalUplinkError::Backpressure) => {
+                        if let Some(stats) = stats {
+                            stats.record_tx_uplink_outcome(
+                                stats::UplinkOutcome::Backpressure,
+                                frame.len(),
+                            );
+                        }
+                        warn!(
+                            "physical uplink rejected guest egress: {}",
+                            PhysicalUplinkError::Backpressure
+                        );
+                        return Err(NetworkBackendError::TransmitFailed);
+                    }
+                    Err(PhysicalUplinkError::InvalidFrame) => {
+                        if let Some(stats) = stats {
+                            stats.record_tx_uplink_outcome(
+                                stats::UplinkOutcome::Invalid,
+                                frame.len(),
+                            );
+                        }
+                        warn!(
+                            "physical uplink rejected guest egress: {}",
+                            PhysicalUplinkError::InvalidFrame
+                        );
+                        return Err(NetworkBackendError::TransmitFailed);
+                    }
+                }
+            } else {
+                if let Some(stats) = stats {
+                    stats.record_tx_uplink_outcome(stats::UplinkOutcome::Missing, frame.len());
+                }
             }
         }
         Ok(())
@@ -513,7 +600,7 @@ impl NetworkBackend for SwitchBackend {
         // kick wakes only when ingress has a frame, avoiding a poll from an
         // empty queue. The ingress lock is released before waking because the
         // published poll request takes the same lock.
-        if self.endpoint.note_rx_kick() {
+        if self.endpoint.note_rx_kick() == stats::RxKickOutcome::Wake {
             self.endpoint.notify_ingress();
         }
     }
@@ -522,6 +609,7 @@ impl NetworkBackend for SwitchBackend {
 struct PortEndpoint {
     id: SwitchPortId,
     mac: [u8; 6],
+    stats: Option<Arc<stats::PortCounters>>,
     ingress: Mutex<IngressQueue>,
     active: AtomicBool,
     wake_target: Arc<dyn WakeTarget>,
@@ -537,6 +625,12 @@ enum DeliveryState {
     DeliveringWithKick,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IngressLimit {
+    FrameCount,
+    ByteCount,
+}
+
 #[derive(Default)]
 struct IngressQueue {
     frames: VecDeque<Vec<u8>>,
@@ -550,10 +644,15 @@ impl IngressQueue {
         self.delivery != DeliveryState::Idle || !self.frames.is_empty()
     }
 
-    fn can_accept(&self, frame_len: usize) -> bool {
+    fn admission(&self, frame_len: usize) -> Result<(), IngressLimit> {
         let pending_frames = self.frames.len() + usize::from(self.delivery != DeliveryState::Idle);
-        pending_frames < INGRESS_CAPACITY
-            && frame_len <= INGRESS_MAX_BYTES.saturating_sub(self.payload_bytes)
+        if pending_frames >= INGRESS_CAPACITY {
+            return Err(IngressLimit::FrameCount);
+        }
+        if frame_len > INGRESS_MAX_BYTES.saturating_sub(self.payload_bytes) {
+            return Err(IngressLimit::ByteCount);
+        }
+        Ok(())
     }
 
     fn push_back(&mut self, frame: Vec<u8>) {
@@ -587,20 +686,21 @@ impl IngressQueue {
         self.delivery = DeliveryState::Idle;
     }
 
-    fn note_rx_kick(&mut self) -> bool {
+    fn note_rx_kick(&mut self) -> stats::RxKickOutcome {
         match self.delivery {
-            DeliveryState::Idle => !self.frames.is_empty(),
+            DeliveryState::Idle if self.frames.is_empty() => stats::RxKickOutcome::Idle,
+            DeliveryState::Idle => stats::RxKickOutcome::Wake,
             DeliveryState::Delivering => {
                 self.delivery = DeliveryState::DeliveringWithKick;
-                false
+                stats::RxKickOutcome::Deferred
             }
-            DeliveryState::DeliveringWithKick => false,
+            DeliveryState::DeliveringWithKick => stats::RxKickOutcome::Coalesced,
         }
     }
 }
 
 trait WakeTarget: Send + Sync {
-    fn notify(&self);
+    fn notify(&self) -> Result<(), crate::runtime::queue::SignalError>;
 }
 
 struct AxvmWakeTarget {
@@ -608,13 +708,15 @@ struct AxvmWakeTarget {
 }
 
 impl WakeTarget for AxvmWakeTarget {
-    fn notify(&self) {
+    fn notify(&self) -> Result<(), crate::runtime::queue::SignalError> {
         // Publish the poll request before kicking vCPU0. Polling synchronously
         // from the sender's device access would let two VM device runtimes
         // re-enter each other.
-        if let Err(error) = self.port.notify() {
+        let result = self.port.notify();
+        if let Err(error) = &result {
             debug!("virtio-net RX work port rejected notification: {error}");
         }
+        result
     }
 }
 
@@ -623,11 +725,13 @@ impl PortEndpoint {
         id: SwitchPortId,
         mac: [u8; 6],
         switch: Arc<VirtualSwitch>,
+        stats: Option<Arc<stats::PortCounters>>,
         wake_target: Arc<dyn WakeTarget>,
     ) -> Arc<Self> {
         Arc::new(Self {
             id,
             mac,
+            stats,
             ingress: Mutex::new(IngressQueue::default()),
             active: AtomicBool::new(false),
             wake_target,
@@ -654,8 +758,16 @@ impl PortEndpoint {
         self.lock_ingress().complete_in_flight(frame_len);
     }
 
-    fn note_rx_kick(&self) -> bool {
-        self.lock_ingress().note_rx_kick()
+    fn note_rx_kick(&self) -> stats::RxKickOutcome {
+        let outcome = self.lock_ingress().note_rx_kick();
+        if let Some(stats) = self.stats.as_deref() {
+            stats.record_rx_kick(outcome);
+        }
+        outcome
+    }
+
+    fn stats(&self) -> Option<&stats::PortCounters> {
+        self.stats.as_deref()
     }
 
     fn has_pending_ingress(&self) -> bool {
@@ -698,35 +810,86 @@ impl SwitchPort for PortEndpoint {
     }
 
     fn deliver_ingress(&self, frame: &[u8]) -> bool {
-        let mut ingress = self.lock_ingress();
-        if !self.is_active() || !ingress.can_accept(frame.len()) {
-            return false;
+        let outcome = {
+            let mut ingress = self.lock_ingress();
+            if !self.is_active() {
+                stats::IngressOutcome::Inactive
+            } else {
+                match ingress.admission(frame.len()) {
+                    Ok(()) => {
+                        ingress.push_back(frame.into());
+                        stats::IngressOutcome::Accepted
+                    }
+                    Err(IngressLimit::FrameCount) => stats::IngressOutcome::FrameLimit,
+                    Err(IngressLimit::ByteCount) => stats::IngressOutcome::ByteLimit,
+                }
+            }
+        };
+        if let Some(stats) = self.stats.as_deref() {
+            stats.record_rx_ingress_outcome(outcome, frame.len());
         }
-        ingress.push_back(frame.into());
-        true
+        outcome == stats::IngressOutcome::Accepted
     }
 
     fn notify_ingress(&self) {
-        self.wake_target.notify();
+        match self.wake_target.notify() {
+            Ok(()) => {
+                if let Some(stats) = self.stats.as_deref() {
+                    stats.record_wake_notify_ok();
+                }
+            }
+            Err(_) => {
+                if let Some(stats) = self.stats.as_deref() {
+                    stats.record_wake_notify_error();
+                }
+            }
+        }
     }
 }
 
 struct ScopedDeviceMemory<'a> {
     context: &'a mut dyn DeviceContext,
     grant: &'a DmaGrant,
+    copied: Option<stats::CopiedBytes>,
+}
+
+impl<'a> ScopedDeviceMemory<'a> {
+    fn new(
+        context: &'a mut dyn DeviceContext,
+        grant: &'a DmaGrant,
+        counters: Option<&stats::PortCounters>,
+    ) -> Self {
+        Self {
+            context,
+            grant,
+            copied: counters.map(|_| stats::CopiedBytes::default()),
+        }
+    }
+
+    fn finish(self) -> Option<stats::CopiedBytes> {
+        self.copied
+    }
 }
 
 impl GuestMemory for ScopedDeviceMemory<'_> {
     fn read(&mut self, guest_addr: GuestPhysAddr, data: &mut [u8]) -> Result<(), VirtioError> {
         self.context
             .read_guest_memory(self.grant, guest_addr, data)
-            .map_err(|_| VirtioError::InvalidAddress)
+            .map_err(|_| VirtioError::InvalidAddress)?;
+        if let Some(copied) = &mut self.copied {
+            copied.read = copied.read.saturating_add(data.len() as u64);
+        }
+        Ok(())
     }
 
     fn write(&mut self, guest_addr: GuestPhysAddr, data: &[u8]) -> Result<(), VirtioError> {
         self.context
             .write_guest_memory(self.grant, guest_addr, data)
-            .map_err(|_| VirtioError::InvalidAddress)
+            .map_err(|_| VirtioError::InvalidAddress)?;
+        if let Some(copied) = &mut self.copied {
+            copied.write = copied.write.saturating_add(data.len() as u64);
+        }
+        Ok(())
     }
 }
 
@@ -735,9 +898,12 @@ struct VirtioNetRuntimeDevice {
     irq: IrqLine,
     grant: DmaGrant,
     endpoint: Arc<PortEndpoint>,
+    mmio_base: u64,
     _registration: SwitchPortRegistration,
     /// Removes this guest MAC from the loop-guard set when the device drops.
     _mac_reservation: GuestMacReservation,
+    /// Removes this device's live diagnostic entry when the device drops.
+    _stats_registration: Option<stats::PortStatsRegistration>,
     resources: Box<[Resource]>,
 }
 
@@ -755,18 +921,29 @@ impl Device for VirtioNetRuntimeDevice {
         access: &DeviceAccess,
         _context: &mut dyn DeviceContext,
     ) -> Result<u64, DeviceError> {
-        if access.bus() != BusKind::Mmio {
-            return Err(DeviceError::OutOfRange {
-                addr: access.address(),
-            });
+        let stats = self.endpoint.stats();
+        if let Some(stats) = stats {
+            stats.record_mmio_read_exit();
         }
-        self.model
-            .mmio_read(
-                GuestPhysAddr::from(access.address() as usize),
-                access.width(),
-            )
-            .map(|value| value as u64)
-            .map_err(map_virtio_error)
+        let result = if access.bus() != BusKind::Mmio {
+            Err(DeviceError::OutOfRange {
+                addr: access.address(),
+            })
+        } else {
+            self.model
+                .mmio_read(
+                    GuestPhysAddr::from(access.address() as usize),
+                    access.width(),
+                )
+                .map(|value| value as u64)
+                .map_err(map_virtio_error)
+        };
+        if result.is_err()
+            && let Some(stats) = stats
+        {
+            stats.record_mmio_read_error();
+        }
+        result
     }
 
     fn write(
@@ -775,25 +952,49 @@ impl Device for VirtioNetRuntimeDevice {
         value: u64,
         context: &mut dyn DeviceContext,
     ) -> Result<(), DeviceError> {
+        let stats = self.endpoint.stats();
+        if let Some(stats) = stats {
+            stats.record_mmio_write_exit();
+        }
         if access.bus() != BusKind::Mmio {
+            if let Some(stats) = stats {
+                stats.record_mmio_write_error();
+            }
             return Err(DeviceError::OutOfRange {
                 addr: access.address(),
             });
         }
-        let mut memory = ScopedDeviceMemory {
-            context,
-            grant: &self.grant,
+        let queue_notify = stats.and_then(|_| self.queue_notify_kind(access, value));
+        let mut memory = ScopedDeviceMemory::new(context, &self.grant, stats);
+        let event_result = self.model.mmio_write_with_memory(
+            GuestPhysAddr::from(access.address() as usize),
+            access.width(),
+            value as usize,
+            &mut memory,
+        );
+        if let (Some(stats), Some(copied)) = (stats, memory.finish()) {
+            stats.record_mmio_copies(copied);
+        }
+        let event = match event_result {
+            Ok(event) => event,
+            Err(error) => {
+                if let Some(stats) = stats {
+                    stats.record_mmio_write_error();
+                }
+                return Err(map_virtio_error(error));
+            }
         };
-        let event = self
-            .model
-            .mmio_write_with_memory(
-                GuestPhysAddr::from(access.address() as usize),
-                access.width(),
-                value as usize,
-                &mut memory,
-            )
-            .map_err(map_virtio_error)?;
-        self.pulse_if_pending(event)?;
+        if let Some(kind) = queue_notify
+            && let Some(stats) = stats
+        {
+            stats.record_guest_queue_notify(kind);
+        }
+        if let Err(error) = self.pulse_if_pending(event, stats) {
+            if let Some(stats) = stats {
+                stats.record_mmio_write_error();
+            }
+            return Err(error);
+        }
         Ok(())
     }
 }
@@ -805,43 +1006,112 @@ impl DmaPollableDeviceOps for VirtioNetRuntimeDevice {
         context: &mut dyn DeviceContext,
         grant: &DmaGrant,
     ) -> DeviceManagerResult {
-        let mut memory = ScopedDeviceMemory { context, grant };
+        let stats = self.endpoint.stats();
+        if let Some(stats) = stats {
+            stats.record_poll_run();
+        }
+        let mut memory = ScopedDeviceMemory::new(context, grant, stats);
+        let mut irq_failure = None;
 
         while let Some(frame) = self.endpoint.pop_ingress() {
+            let frame_len = frame.len();
             match self.model.receive_frame_with_memory(&frame, &mut memory) {
-                Ok(RxOutcome::Delivered { notify, .. }) => {
-                    let irq_result = if notify { self.irq.pulse() } else { Ok(()) };
-                    self.endpoint.complete_ingress(frame.len());
+                Ok(RxOutcome::Delivered {
+                    frame_len: delivered_len,
+                    notify,
+                }) => {
+                    if let Some(stats) = stats {
+                        stats.record_rx_delivered(delivered_len);
+                    }
+                    let irq_result = if notify {
+                        let result = self.irq.pulse();
+                        if let Some(stats) = stats {
+                            if result.is_ok() {
+                                stats.record_rx_irq_pulse();
+                            } else {
+                                stats.record_rx_irq_error();
+                            }
+                        }
+                        result
+                    } else {
+                        Ok(())
+                    };
+                    self.endpoint.complete_ingress(frame_len);
                     if let Err(error) = irq_result {
                         self.endpoint.notify_if_pending_ingress();
-                        return Err(DeviceManagerError::InvalidState {
-                            operation: "pulse virtio-net RX interrupt",
-                            detail: format!("{error}"),
-                        });
+                        irq_failure = Some(error);
+                        break;
                     }
                 }
                 Ok(RxOutcome::NoGuestBuffer) => {
+                    if let Some(stats) = stats {
+                        stats.record_rx_no_guest_buffer(frame_len);
+                    }
                     self.endpoint.requeue_ingress(frame);
                     break;
                 }
                 Err(error) => {
-                    self.endpoint.complete_ingress(frame.len());
+                    if let Some(stats) = stats {
+                        stats.record_rx_poll_error(&error, frame_len);
+                    }
+                    self.endpoint.complete_ingress(frame_len);
                     warn!("virtio-net drops an ingress frame: {error:?}");
                 }
             }
         }
+        if let (Some(stats), Some(copied)) = (stats, memory.finish()) {
+            stats.record_poll_copies(copied);
+        }
 
-        Ok(())
+        match irq_failure {
+            Some(error) => Err(DeviceManagerError::InvalidState {
+                operation: "pulse virtio-net RX interrupt",
+                detail: format!("{error}"),
+            }),
+            None => Ok(()),
+        }
     }
 }
 
 impl VirtioNetRuntimeDevice {
-    fn pulse_if_pending(&self, event: DeviceEvent) -> Result<(), DeviceError> {
+    fn queue_notify_kind(
+        &self,
+        access: &DeviceAccess,
+        value: u64,
+    ) -> Option<stats::QueueNotifyKind> {
+        let offset = access.address().checked_sub(self.mmio_base)?;
+        if offset != VIRTIO_MMIO_QUEUE_NOTIFY as u64 {
+            return None;
+        }
+        match value as u16 {
+            RX_QUEUE_INDEX => Some(stats::QueueNotifyKind::Rx),
+            TX_QUEUE_INDEX => Some(stats::QueueNotifyKind::Tx),
+            _ => None,
+        }
+    }
+
+    fn pulse_if_pending(
+        &self,
+        event: DeviceEvent,
+        stats: Option<&stats::PortCounters>,
+    ) -> Result<(), DeviceError> {
         if event == DeviceEvent::InterruptPending {
-            self.irq.pulse().map_err(|error| DeviceError::Backend {
-                operation: "pulse virtio-net interrupt",
-                detail: format!("{error}"),
-            })?;
+            match self.irq.pulse() {
+                Ok(()) => {
+                    if let Some(stats) = stats {
+                        stats.record_mmio_irq_pulse();
+                    }
+                }
+                Err(error) => {
+                    if let Some(stats) = stats {
+                        stats.record_mmio_irq_error();
+                    }
+                    return Err(DeviceError::Backend {
+                        operation: "pulse virtio-net interrupt",
+                        detail: format!("{error}"),
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -875,7 +1145,7 @@ mod tests {
     }
 
     impl WakeTarget for RecordingWakeTarget {
-        fn notify(&self) {
+        fn notify(&self) -> Result<(), crate::runtime::queue::SignalError> {
             let endpoint = {
                 let slot = self.endpoint.lock().expect("wake endpoint slot poisoned");
                 slot.as_ref().and_then(Weak::upgrade)
@@ -889,7 +1159,19 @@ mod tests {
                 }
             }
             self.notifications.fetch_add(1, Ordering::AcqRel);
+            Ok(())
         }
+    }
+
+    fn test_port_stats(port_id: SwitchPortId, mac: [u8; 6]) -> Arc<stats::PortCounters> {
+        stats::PortCounters::allocate(None, port_id, 0, mac)
+    }
+
+    fn port_snapshot(endpoint: &PortEndpoint) -> VirtioNetPortStats {
+        endpoint
+            .stats()
+            .expect("test endpoint must have diagnostics enabled")
+            .snapshot()
     }
 
     /// Builds an active port whose wake target records notifications and can
@@ -897,12 +1179,10 @@ mod tests {
     fn backend_with_recorder() -> (Arc<PortEndpoint>, Arc<RecordingWakeTarget>, SwitchBackend) {
         let switch = VirtualSwitch::new();
         let wake_target = Arc::new(RecordingWakeTarget::default());
-        let endpoint = PortEndpoint::new(
-            SwitchPortId::new(0, 0, 1),
-            [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
-            switch.clone(),
-            wake_target.clone(),
-        );
+        let port_id = SwitchPortId::new(0, 0, 1);
+        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let stats = Some(test_port_stats(port_id, mac));
+        let endpoint = PortEndpoint::new(port_id, mac, switch.clone(), stats, wake_target.clone());
         *wake_target
             .endpoint
             .lock()
@@ -922,6 +1202,10 @@ mod tests {
         backend.rx_queue_notified();
 
         assert_eq!(wake_target.notifications.load(Ordering::Acquire), 0);
+        let snapshot = port_snapshot(&_endpoint);
+        assert_eq!(snapshot.wake.rx_kick_idle, 1);
+        assert_eq!(snapshot.wake.rx_kick_wake, 0);
+        assert_eq!(snapshot.wake.wake_notifications, 0);
     }
 
     #[test]
@@ -934,6 +1218,10 @@ mod tests {
         backend.rx_queue_notified();
 
         assert_eq!(wake_target.notifications.load(Ordering::Acquire), 1);
+        let snapshot = port_snapshot(&endpoint);
+        assert_eq!(snapshot.wake.rx_queue_notify_calls, 1);
+        assert_eq!(snapshot.wake.rx_kick_wake, 1);
+        assert_eq!(snapshot.wake.wake_notify_ok, 1);
         // The edge only re-publishes the poll request; `poll_dma` stays the
         // sole consumer and still sees the retained frame first.
         let frame = endpoint.pop_ingress().expect("frame remains queued");
@@ -944,6 +1232,10 @@ mod tests {
         // idle kick must not wake the VM.
         backend.rx_queue_notified();
         assert_eq!(wake_target.notifications.load(Ordering::Acquire), 1);
+        let snapshot = port_snapshot(&endpoint);
+        assert_eq!(snapshot.wake.rx_queue_notify_calls, 2);
+        assert_eq!(snapshot.wake.rx_kick_idle, 1);
+        assert_eq!(snapshot.wake.wake_notify_ok, 1);
     }
 
     #[test]
@@ -982,6 +1274,14 @@ mod tests {
         endpoint.complete_ingress(first.len());
         assert!(endpoint.has_pending_ingress());
         assert!(endpoint.deliver_ingress(&[0xff]));
+
+        let snapshot = port_snapshot(&endpoint);
+        assert_eq!(
+            snapshot.rx.ingress_accepted.frames,
+            (INGRESS_CAPACITY + 1) as u64
+        );
+        assert_eq!(snapshot.rx.ingress_frame_limit_drop.frames, 3);
+        assert_eq!(snapshot.rx.ingress_frame_limit_drop.bytes, 3);
     }
 
     #[test]
@@ -1010,6 +1310,18 @@ mod tests {
         let next = endpoint.pop_ingress().expect("released byte is reusable");
         assert_eq!(next.as_slice(), &[0x01]);
         endpoint.complete_ingress(next.len());
+
+        let snapshot = port_snapshot(&endpoint);
+        assert_eq!(
+            snapshot.rx.ingress_accepted.frames,
+            (frame_count + 1) as u64
+        );
+        assert_eq!(
+            snapshot.rx.ingress_accepted.bytes,
+            (frame_count * MAX_FRAME_SIZE + 1) as u64
+        );
+        assert_eq!(snapshot.rx.ingress_byte_limit_drop.frames, 3);
+        assert_eq!(snapshot.rx.ingress_byte_limit_drop.bytes, 3);
     }
 
     #[test]
@@ -1020,12 +1332,17 @@ mod tests {
         let frame = endpoint.pop_ingress().expect("last frame is queued");
         backend.rx_queue_notified();
         backend.rx_queue_notified();
+        let snapshot = port_snapshot(&endpoint);
+        assert_eq!(snapshot.wake.rx_kick_deferred, 1);
+        assert_eq!(snapshot.wake.rx_kick_coalesced, 1);
+        assert_eq!(snapshot.wake.wake_notifications, 0);
 
         // An in-flight kick is coalesced with the frame instead of waking an
         // overlapping poll.
         assert_eq!(wake_target.notifications.load(Ordering::Acquire), 0);
         endpoint.requeue_ingress(frame);
         assert_eq!(wake_target.notifications.load(Ordering::Acquire), 1);
+        assert_eq!(port_snapshot(&endpoint).wake.wake_notify_ok, 1);
         assert!(
             wake_target
                 .ingress_lock_free_in_notify
@@ -1038,6 +1355,9 @@ mod tests {
         endpoint.complete_ingress(retried.len());
         backend.rx_queue_notified();
         assert_eq!(wake_target.notifications.load(Ordering::Acquire), 1);
+        let snapshot = port_snapshot(&endpoint);
+        assert_eq!(snapshot.wake.rx_kick_idle, 1);
+        assert_eq!(snapshot.wake.wake_notify_ok, 1);
     }
 
     #[test]
@@ -1061,6 +1381,188 @@ mod tests {
         let second = endpoint.pop_ingress().expect("second frame follows");
         assert_eq!(second.as_slice(), &[0x20]);
         endpoint.complete_ingress(second.len());
+    }
+
+    #[test]
+    fn disabled_port_preserves_wake_path_without_diagnostic_counters() {
+        let switch = VirtualSwitch::new();
+        let wake_target = Arc::new(RecordingWakeTarget::default());
+        let endpoint = PortEndpoint::new(
+            SwitchPortId::new(6, 0, 0),
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x66],
+            switch.clone(),
+            None,
+            wake_target.clone(),
+        );
+        *wake_target
+            .endpoint
+            .lock()
+            .expect("wake endpoint slot poisoned") = Some(Arc::downgrade(&endpoint));
+        endpoint.activate();
+        assert!(endpoint.deliver_ingress(&[0x01]));
+
+        let backend = SwitchBackend {
+            endpoint: endpoint.clone(),
+            switch,
+        };
+        backend.rx_queue_notified();
+
+        assert_eq!(wake_target.notifications.load(Ordering::Acquire), 1);
+        assert!(endpoint.stats().is_none());
+    }
+
+    #[test]
+    fn inactive_ingress_is_not_counted_as_capacity_backpressure() {
+        let (endpoint, _wake_target, _backend) = backend_with_recorder();
+        endpoint.active.store(false, Ordering::Release);
+
+        assert!(!endpoint.deliver_ingress(&[0x01]));
+
+        let snapshot = port_snapshot(&endpoint);
+        assert_eq!(
+            snapshot.rx.ingress_inactive_drop,
+            VirtioNetFrameCounters {
+                frames: 1,
+                bytes: 1
+            }
+        );
+        assert_eq!(snapshot.rx.ingress_frame_limit_drop.frames, 0);
+        assert_eq!(snapshot.rx.ingress_byte_limit_drop.frames, 0);
+    }
+
+    #[test]
+    fn switch_backend_records_switch_drop_stage_and_preserves_drop_semantics() {
+        let switch = VirtualSwitch::new();
+        let port_id = SwitchPortId::new(5, 0, 0);
+        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x55];
+        let stats = Some(test_port_stats(port_id, mac));
+        let endpoint = PortEndpoint::new(
+            port_id,
+            mac,
+            switch.clone(),
+            stats,
+            Arc::new(RecordingWakeTarget::default()),
+        );
+        let _registration = switch
+            .register_owned(endpoint.clone())
+            .expect("register test port");
+        endpoint.activate();
+        let backend = SwitchBackend {
+            endpoint: endpoint.clone(),
+            switch,
+        };
+
+        // The device model treats switch drops as completed transmissions; the
+        // backend must preserve that result while exposing the exact drop stage.
+        backend
+            .transmit(&[0xde, 0xad])
+            .expect("drop is not an error");
+        let snapshot = port_snapshot(&endpoint);
+        assert_eq!(
+            snapshot.tx.l2,
+            VirtioNetFrameCounters {
+                frames: 1,
+                bytes: 2
+            }
+        );
+        assert_eq!(
+            snapshot.tx.switch_drop_undersize,
+            VirtioNetFrameCounters {
+                frames: 1,
+                bytes: 2
+            }
+        );
+        assert_eq!(snapshot.tx.switch_forwarded.frames, 0);
+
+        let spoofed = [0xff; 14];
+        backend.transmit(&spoofed).expect("drop is not an error");
+        let snapshot = port_snapshot(&endpoint);
+        assert_eq!(
+            snapshot.tx.l2,
+            VirtioNetFrameCounters {
+                frames: 2,
+                bytes: 16
+            }
+        );
+        assert_eq!(
+            snapshot.tx.switch_drop_source_mac,
+            VirtioNetFrameCounters {
+                frames: 1,
+                bytes: 14
+            }
+        );
+    }
+
+    struct CopyDeviceContext {
+        deny_read: bool,
+    }
+
+    impl DeviceContext for CopyDeviceContext {
+        fn device_id(&self) -> axdevice_base::DeviceId {
+            axdevice_base::DeviceId::new(0)
+        }
+
+        fn read_guest_memory(
+            &mut self,
+            _grant: &DmaGrant,
+            _addr: GuestPhysAddr,
+            _data: &mut [u8],
+        ) -> Result<(), DeviceError> {
+            if self.deny_read {
+                Err(DeviceError::NotFound)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn write_guest_memory(
+            &mut self,
+            _grant: &DmaGrant,
+            _addr: GuestPhysAddr,
+            _data: &[u8],
+        ) -> Result<(), DeviceError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn device_memory_copy_counter_records_only_successful_bytes() {
+        let counters = test_port_stats(
+            SwitchPortId::new(0, 0, 1),
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x99],
+        );
+        let grant = DmaGrant::new();
+        let mut context = CopyDeviceContext { deny_read: true };
+
+        {
+            let mut memory = ScopedDeviceMemory::new(&mut context, &grant, Some(counters.as_ref()));
+            let mut output = [0u8; 3];
+            assert!(
+                memory
+                    .read(GuestPhysAddr::from(0x1000), &mut output)
+                    .is_err()
+            );
+            memory
+                .write(GuestPhysAddr::from(0x2000), &[0u8; 7])
+                .expect("write copy succeeds");
+            counters.record_mmio_copies(memory.finish().expect("diagnostics enabled"));
+        }
+
+        context.deny_read = false;
+        {
+            let mut memory = ScopedDeviceMemory::new(&mut context, &grant, Some(counters.as_ref()));
+            let mut output = [0u8; 5];
+            memory
+                .read(GuestPhysAddr::from(0x3000), &mut output)
+                .expect("read copy succeeds");
+            counters.record_mmio_copies(memory.finish().expect("diagnostics enabled"));
+        }
+
+        let copies = counters.snapshot().copies;
+        assert_eq!(copies.mmio_read_bytes, 5);
+        assert_eq!(copies.mmio_write_bytes, 7);
+        assert_eq!(copies.poll_read_bytes, 0);
+        assert_eq!(copies.poll_write_bytes, 0);
     }
 
     #[test]

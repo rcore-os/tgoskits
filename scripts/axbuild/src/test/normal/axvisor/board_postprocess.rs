@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{self, Read, Write},
     path::Path,
@@ -29,7 +30,20 @@ struct PerformanceReportConfig {
     name: String,
     #[serde(default)]
     require_complete_iperf3_matrix: bool,
+    #[serde(default)]
     expected_iperf3_pairs: Option<usize>,
+    #[serde(default)]
+    expected_iperf3_pair_order: Vec<String>,
+    #[serde(default)]
+    expected_iperf3_duration_seconds: Option<u64>,
+    #[serde(default)]
+    iperf3_duration_tolerance_seconds: Option<u64>,
+    #[serde(default)]
+    expected_iperf3_streams: Option<u32>,
+    #[serde(default)]
+    expected_cpufreq_hz: Option<u64>,
+    #[serde(default)]
+    expected_cpufreq_domains: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -215,10 +229,84 @@ fn validate_report_config(config: &PerformanceReportConfig, path: &Path) -> anyh
         "`performance_report.expected_iperf3_pairs` must be greater than zero in {}",
         path.display()
     );
+    let has_iperf3_expectations = config.expected_iperf3_pairs.is_some()
+        || !config.expected_iperf3_pair_order.is_empty()
+        || config.expected_iperf3_duration_seconds.is_some()
+        || config.iperf3_duration_tolerance_seconds.is_some()
+        || config.expected_iperf3_streams.is_some()
+        || config.expected_cpufreq_hz.is_some()
+        || !config.expected_cpufreq_domains.is_empty();
     ensure!(
-        config.expected_iperf3_pairs.is_none() || config.require_complete_iperf3_matrix,
-        "`performance_report.expected_iperf3_pairs` requires `require_complete_iperf3_matrix = \
-         true` in {}",
+        !has_iperf3_expectations || config.require_complete_iperf3_matrix,
+        "iperf3 matrix expectations require `require_complete_iperf3_matrix = true` in {}",
+        path.display()
+    );
+    ensure!(
+        config
+            .expected_iperf3_pair_order
+            .iter()
+            .all(|pair| !pair.trim().is_empty() && !pair.contains(',')),
+        "`performance_report.expected_iperf3_pair_order` entries must be non-empty and contain no \
+         commas in {}",
+        path.display()
+    );
+    ensure!(
+        config
+            .expected_iperf3_pair_order
+            .iter()
+            .collect::<HashSet<_>>()
+            .len()
+            == config.expected_iperf3_pair_order.len(),
+        "`performance_report.expected_iperf3_pair_order` must not contain duplicates in {}",
+        path.display()
+    );
+    if let Some(expected_pairs) = config.expected_iperf3_pairs
+        && !config.expected_iperf3_pair_order.is_empty()
+    {
+        ensure!(
+            config.expected_iperf3_pair_order.len() == expected_pairs,
+            "`performance_report.expected_iperf3_pair_order` length must match \
+             `expected_iperf3_pairs` in {}",
+            path.display()
+        );
+    }
+    ensure!(
+        config.expected_iperf3_duration_seconds != Some(0),
+        "`performance_report.expected_iperf3_duration_seconds` must be greater than zero in {}",
+        path.display()
+    );
+    ensure!(
+        config.expected_iperf3_streams != Some(0),
+        "`performance_report.expected_iperf3_streams` must be greater than zero in {}",
+        path.display()
+    );
+    ensure!(
+        config.expected_cpufreq_hz != Some(0),
+        "`performance_report.expected_cpufreq_hz` must be greater than zero in {}",
+        path.display()
+    );
+    ensure!(
+        config
+            .expected_cpufreq_domains
+            .iter()
+            .all(|&domain| domain > 0),
+        "`performance_report.expected_cpufreq_domains` must contain positive domains in {}",
+        path.display()
+    );
+    ensure!(
+        config
+            .expected_cpufreq_domains
+            .iter()
+            .collect::<HashSet<_>>()
+            .len()
+            == config.expected_cpufreq_domains.len(),
+        "`performance_report.expected_cpufreq_domains` must not contain duplicates in {}",
+        path.display()
+    );
+    ensure!(
+        config.expected_cpufreq_hz.is_none() || !config.expected_cpufreq_domains.is_empty(),
+        "`performance_report.expected_cpufreq_domains` must not be empty when \
+         `expected_cpufreq_hz` is set in {}",
         path.display()
     );
     Ok(())
@@ -275,6 +363,40 @@ fn run_ci_perf_report(
             .arg("--expect-iperf3-pairs")
             .arg(expected_pairs.to_string());
     }
+    if !config.expected_iperf3_pair_order.is_empty() {
+        command
+            .arg("--expect-iperf3-pair-order")
+            .arg(config.expected_iperf3_pair_order.join(","));
+    }
+    if let Some(duration) = config.expected_iperf3_duration_seconds {
+        command
+            .arg("--expect-iperf3-duration-seconds")
+            .arg(duration.to_string());
+    }
+    if let Some(tolerance) = config.iperf3_duration_tolerance_seconds {
+        command
+            .arg("--iperf3-duration-tolerance-seconds")
+            .arg(tolerance.to_string());
+    }
+    if let Some(streams) = config.expected_iperf3_streams {
+        command
+            .arg("--expect-iperf3-streams")
+            .arg(streams.to_string());
+    }
+    if let Some(cpufreq_hz) = config.expected_cpufreq_hz {
+        command
+            .arg("--expect-cpufreq-hz")
+            .arg(cpufreq_hz.to_string());
+    }
+    if !config.expected_cpufreq_domains.is_empty() {
+        let domains = config
+            .expected_cpufreq_domains
+            .iter()
+            .map(|domain| domain.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        command.arg("--expect-cpufreq-domains").arg(domains);
+    }
     let output = command
         .output()
         .with_context(|| format!("failed to run {}", script.display()))?;
@@ -314,6 +436,17 @@ id = "fixture/performance"
 name = "Fixture performance"
 require_complete_iperf3_matrix = true
 expected_iperf3_pairs = 4
+expected_iperf3_pair_order = [
+  "linux-linux",
+  "starryos-starryos",
+  "arceos-arceos",
+  "linux-starryos",
+]
+expected_iperf3_duration_seconds = 60
+iperf3_duration_tolerance_seconds = 1
+expected_iperf3_streams = 1
+expected_cpufreq_hz = 1800000000
+expected_cpufreq_domains = [1, 2]
 "#,
         )
         .unwrap();
@@ -326,8 +459,41 @@ expected_iperf3_pairs = 4
                 name: "Fixture performance".into(),
                 require_complete_iperf3_matrix: true,
                 expected_iperf3_pairs: Some(4),
+                expected_iperf3_pair_order: vec![
+                    "linux-linux".into(),
+                    "starryos-starryos".into(),
+                    "arceos-arceos".into(),
+                    "linux-starryos".into(),
+                ],
+                expected_iperf3_duration_seconds: Some(60),
+                iperf3_duration_tolerance_seconds: Some(1),
+                expected_iperf3_streams: Some(1),
+                expected_cpufreq_hz: Some(1_800_000_000),
+                expected_cpufreq_domains: vec![1, 2],
             }
         );
+    }
+
+    #[test]
+    fn rejects_mismatched_iperf3_pair_order() {
+        let config: BoardPostprocessConfig = toml::from_str(
+            r#"
+[performance_report]
+parser = "ci_perf_report"
+id = "fixture/performance"
+name = "Fixture performance"
+require_complete_iperf3_matrix = true
+expected_iperf3_pairs = 4
+expected_iperf3_pair_order = ["linux-linux"]
+"#,
+        )
+        .unwrap();
+
+        let error =
+            validate_report_config(&config.performance_report, Path::new("postprocess.toml"))
+                .unwrap_err();
+
+        assert!(error.to_string().contains("length must match"));
     }
 
     #[test]

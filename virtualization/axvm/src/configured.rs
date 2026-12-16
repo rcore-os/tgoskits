@@ -19,8 +19,11 @@ pub(crate) use append::append_configured_devices;
 pub use devices::{
     VIRTUAL_CPUFREQ_MAX_PERFORMANCE, VIRTUAL_CPUFREQ_MODEL, VirtualCpuFreqOptions,
     virtio_net::{
-        PhysicalUplink, PhysicalUplinkError, install_physical_uplink, physical_uplink_installed,
-        reserve_host_mac, switch_from_physical_rx,
+        PhysicalUplink, PhysicalUplinkError, VirtioNetCopyStats, VirtioNetFrameCounters,
+        VirtioNetIrqStats, VirtioNetMmioStats, VirtioNetPortStats, VirtioNetRxStats,
+        VirtioNetTxStats, VirtioNetWakeStats, install_physical_uplink, physical_uplink_installed,
+        reserve_host_mac, set_virtio_net_diagnostics_enabled, switch_from_physical_rx,
+        virtio_net_diagnostics_enabled, virtio_net_stats,
     },
     virtio_pci::{VirtioPciFunction, virtio_capabilities},
 };

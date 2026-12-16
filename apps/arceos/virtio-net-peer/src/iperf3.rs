@@ -1,10 +1,13 @@
-//! Minimal iperf3 3.19.1 TCP server/client used by the virtio-net benchmark.
+//! Minimal iperf3 3.19.1-compatible TCP server/client (`arceos-compat-v1`)
+//! used by the virtio-net benchmark.
 //!
 //! This module intentionally implements only the protocol subset exercised by a
 //! single-stream IPv4 TCP test: forward or reverse, time-limited, with result
 //! exchange and optional server output. The wire layout follows
 //! `iperf-3.19.1/src`: 37-byte cookies, one-byte control states, and big-endian
-//! length-prefixed JSON.
+//! length-prefixed JSON. The protocol compatibility target stays `3.19.1` for
+//! interoperability, while benchmark logs identify this implementation as
+//! `arceos-compat-v1`.
 
 use std::{
     io,
@@ -28,6 +31,11 @@ const CONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const INITIAL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const BENCHMARK_DURATION_SECONDS: u64 = 60;
 const BENCHMARK_DURATION: Duration = Duration::from_secs(BENCHMARK_DURATION_SECONDS);
+/// Tolerance for control/timer jitter before treating a short transfer as an
+/// abnormal early exit.
+const EARLY_END_TOLERANCE: Duration = Duration::from_millis(500);
+const IPERF3_COMPAT_VERSION: &str = "3.19.1";
+const IMPLEMENTATION_ID: &str = "arceos-compat-v1";
 
 const TEST_START: u8 = 1;
 const TEST_RUNNING: u8 = 2;
@@ -411,12 +419,15 @@ fn serve_control_session(listener: &TcpListener) -> io::Result<()> {
         ));
     }
 
+    // The measured window starts before TEST_START is published, so it covers
+    // the client's full timer interval and an early TEST_END is unambiguous.
+    let started = Instant::now();
     control.write_state(TEST_START)?;
     control.write_state(TEST_RUNNING)?;
 
     let transfer = match parameters.direction() {
-        Direction::Forward => receive_until_test_end(&control, &data, &parameters)?,
-        Direction::Reverse => send_until_test_end(&control, &data, &parameters)?,
+        Direction::Forward => receive_until_test_end(&control, &data, &parameters, started)?,
+        Direction::Reverse => send_until_test_end(&control, &data, &parameters, started)?,
     };
 
     control.write_state(EXCHANGE_RESULTS)?;
@@ -468,8 +479,8 @@ fn receive_until_test_end(
     control: &TcpSocket,
     data: &TcpSocket,
     parameters: &TestParameters,
+    started: Instant,
 ) -> io::Result<TransferResult> {
-    let started = Instant::now();
     let hard_deadline = started + parameters.duration + Duration::from_secs(10);
     let mut buffer = vec![0u8; parameters.block_len];
     let mut bytes = 0u64;
@@ -517,6 +528,7 @@ fn receive_until_test_end(
     }
 
     let elapsed = started.elapsed();
+    ensure_full_duration(elapsed, parameters.duration, parameters.direction())?;
     Ok(TransferResult { bytes, elapsed })
 }
 
@@ -524,8 +536,8 @@ fn send_until_test_end(
     control: &TcpSocket,
     data: &TcpSocket,
     parameters: &TestParameters,
+    started: Instant,
 ) -> io::Result<TransferResult> {
-    let started = Instant::now();
     let hard_deadline = started + parameters.duration + Duration::from_secs(10);
     let buffer = vec![0x5au8; parameters.block_len];
     let mut bytes = 0u64;
@@ -573,6 +585,7 @@ fn send_until_test_end(
     }
 
     let elapsed = started.elapsed();
+    ensure_full_duration(elapsed, parameters.duration, parameters.direction())?;
     Ok(TransferResult { bytes, elapsed })
 }
 
@@ -602,13 +615,18 @@ pub(super) fn run_client(server_ip: Ipv4Addr) -> io::Result<()> {
                     Direction::Forward => ("arceos-client", "arceos-server"),
                     Direction::Reverse => ("arceos-server", "arceos-client"),
                 };
+                let throughput = format_throughput(throughput_gbps);
+                let elapsed = format_elapsed_seconds(result.elapsed);
                 println!(
                     "AXVISOR_IPERF3_RESULT=PASS direction={} status=0 duration_seconds={} \
                      streams=1 throughput_gbps={} sender={sender} receiver={receiver} \
-                     pair=arceos-arceos",
+                     pair=arceos-arceos implementation={} receiver_bytes={} \
+                     elapsed_seconds={elapsed}",
                     direction.as_str(),
                     BENCHMARK_DURATION_SECONDS,
-                    format_throughput(throughput_gbps),
+                    throughput,
+                    IMPLEMENTATION_ID,
+                    result.bytes,
                 );
                 match direction {
                     Direction::Forward => forward_status = Some(0),
@@ -678,8 +696,8 @@ fn run_client_direction(server_ip: Ipv4Addr, direction: Direction) -> io::Result
     )?;
 
     let local = match direction {
-        Direction::Forward => send_for_duration(&data, BENCHMARK_DURATION)?,
-        Direction::Reverse => receive_for_duration(&data, BENCHMARK_DURATION)?,
+        Direction::Forward => send_for_duration(&control, &data, BENCHMARK_DURATION)?,
+        Direction::Reverse => receive_for_duration(&control, &data, BENCHMARK_DURATION)?,
     };
     control.write_state(TEST_END)?;
     wait_for_state(
@@ -708,10 +726,12 @@ fn run_client_direction(server_ip: Ipv4Addr, direction: Direction) -> io::Result
     data.shutdown();
     control.shutdown();
 
-    match direction {
-        Direction::Forward => result_from_json(&server_results),
-        Direction::Reverse => Ok(local),
-    }
+    let result = match direction {
+        Direction::Forward => result_from_json(&server_results)?,
+        Direction::Reverse => local,
+    };
+    ensure_full_duration(result.elapsed, BENCHMARK_DURATION, direction)?;
+    Ok(result)
 }
 
 fn client_parameters(direction: Direction) -> Value {
@@ -726,16 +746,21 @@ fn client_parameters(direction: Direction) -> Value {
     if direction == Direction::Reverse {
         parameters.insert(String::from("reverse"), Value::Bool(true));
     }
-    parameters.insert(String::from("client_version"), json!("3.19.1"));
+    parameters.insert(String::from("client_version"), json!(IPERF3_COMPAT_VERSION));
     Value::Object(parameters)
 }
 
-fn send_for_duration(data: &TcpSocket, duration: Duration) -> io::Result<TransferResult> {
+fn send_for_duration(
+    control: &TcpSocket,
+    data: &TcpSocket,
+    duration: Duration,
+) -> io::Result<TransferResult> {
+    let buffer = vec![0x5au8; DEFAULT_BLOCK_LEN];
     let started = Instant::now();
     let deadline = started + duration;
-    let buffer = vec![0x5au8; DEFAULT_BLOCK_LEN];
     let mut bytes = 0u64;
     while Instant::now() < deadline {
+        ensure_control_idle(control, "sending benchmark data")?;
         if data
             .poll()
             .map_err(|error| api_io_error("poll data socket", error))?
@@ -756,18 +781,22 @@ fn send_for_duration(data: &TcpSocket, duration: Duration) -> io::Result<Transfe
         }
         thread::yield_now();
     }
-    Ok(TransferResult {
-        bytes,
-        elapsed: started.elapsed(),
-    })
+    let elapsed = started.elapsed();
+    ensure_full_duration(elapsed, duration, Direction::Forward)?;
+    Ok(TransferResult { bytes, elapsed })
 }
 
-fn receive_for_duration(data: &TcpSocket, duration: Duration) -> io::Result<TransferResult> {
+fn receive_for_duration(
+    control: &TcpSocket,
+    data: &TcpSocket,
+    duration: Duration,
+) -> io::Result<TransferResult> {
+    let mut buffer = vec![0u8; DEFAULT_BLOCK_LEN];
     let started = Instant::now();
     let deadline = started + duration;
-    let mut buffer = vec![0u8; DEFAULT_BLOCK_LEN];
     let mut bytes = 0u64;
     while Instant::now() < deadline {
+        ensure_control_idle(control, "receiving benchmark data")?;
         if data
             .poll()
             .map_err(|error| api_io_error("poll data socket", error))?
@@ -788,10 +817,43 @@ fn receive_for_duration(data: &TcpSocket, duration: Duration) -> io::Result<Tran
         }
         thread::yield_now();
     }
-    Ok(TransferResult {
-        bytes,
-        elapsed: started.elapsed(),
-    })
+    let elapsed = started.elapsed();
+    ensure_full_duration(elapsed, duration, Direction::Reverse)?;
+    Ok(TransferResult { bytes, elapsed })
+}
+
+fn ensure_control_idle(control: &TcpSocket, phase: &str) -> io::Result<()> {
+    if control
+        .poll()
+        .map_err(|error| api_io_error("poll control socket", error))?
+        .readable
+    {
+        let state = control.read_state(now_deadline(CONTROL_TIMEOUT))?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected iperf3 state {state} while {phase}"),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_full_duration(
+    elapsed: Duration,
+    requested: Duration,
+    direction: Direction,
+) -> io::Result<()> {
+    if elapsed.saturating_add(EARLY_END_TOLERANCE) < requested {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "iperf3 {} transfer ended after {:.6}s, before requested {}s",
+                direction.as_str(),
+                elapsed.as_secs_f64(),
+                requested.as_secs(),
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn begin_control_session(
@@ -996,12 +1058,31 @@ fn throughput_gbps(bytes: u64, elapsed: Duration) -> io::Result<f64> {
 }
 
 fn format_throughput(value: f64) -> String {
-    let mut text = format!("{value:.9}");
-    while text.ends_with('0') {
-        text.pop();
+    let scientific = format!("{value:.8e}");
+    let Some((mantissa, exponent)) = scientific.split_once('e') else {
+        return scientific;
+    };
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        return scientific;
+    };
+    let mut digits = mantissa.replace('.', "");
+    while digits.len() > 6 && digits.ends_with('0') {
+        digits.pop();
     }
-    if text.ends_with('.') {
-        text.pop();
+
+    let decimal_position = exponent + 1;
+    if decimal_position <= 0 {
+        let zeros = "0".repeat((-decimal_position) as usize);
+        format!("0.{zeros}{digits}")
+    } else if decimal_position as usize >= digits.len() {
+        let zeros = "0".repeat(decimal_position as usize - digits.len());
+        format!("{digits}{zeros}")
+    } else {
+        let split = decimal_position as usize;
+        format!("{}.{}", &digits[..split], &digits[split..])
     }
-    text
+}
+
+fn format_elapsed_seconds(elapsed: Duration) -> String {
+    format!("{:.9}", elapsed.as_secs_f64())
 }

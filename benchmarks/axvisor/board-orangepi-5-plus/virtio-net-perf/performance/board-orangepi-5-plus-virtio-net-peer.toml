@@ -21,11 +21,19 @@ fail_regex = [
 ]
 timeout = 1200
 
+# Require the exact 1.8 GHz checkpoint on both A76 domains, including both
+# per-domain read-back records before the checkpoint marker.
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
 shell_cmd = "cpufreq set --frequency-hz 1800000000 --domains 1,2"
-success_regex = ['(?m)^AXVISOR_CPUFREQ_SET=PASS domains=1,2 nominal_hz=[1-9][0-9]*\s*$']
+success_regex = ['(?m)^AXVISOR_CPUFREQ_FIXED domain=1 nominal_hz=1800000000 readback_hz=1800000000 readback_source=runtime-current-opp\s*$']
 timeout = 120
+
+[[shell_check_steps]]
+success_regex = ['(?m)^AXVISOR_CPUFREQ_FIXED domain=2 nominal_hz=1800000000 readback_hz=1800000000 readback_source=runtime-current-opp\s*$']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^AXVISOR_CPUFREQ_SET=PASS domains=1,2 nominal_hz=1800000000\s*$']
 
 # Pair 1: Linux/Linux, ESnet iperf3 3.19.1.
 [[shell_check_steps]]
@@ -167,12 +175,12 @@ success_regex = ['(?m)^(?:\[VM 6\] )?AXVISOR_VIRTIO_NET_BENCH_READY role=client 
 
 [[shell_check_steps]]
 success_regex = [
-  '(?m)^(?:\[VM 6\] )?AXVISOR_IPERF3_RESULT=PASS direction=forward status=0 duration_seconds=60 streams=1 throughput_gbps=(?:0\.0*[1-9][0-9]*|[1-9][0-9]*(?:\.[0-9]+)?) sender=arceos-client receiver=arceos-server pair=arceos-arceos\s*$',
+  '(?m)^(?:\[VM 6\] )?AXVISOR_IPERF3_RESULT=PASS direction=forward status=0 duration_seconds=60 streams=1 throughput_gbps=(?:0\.0*[1-9][0-9]*|[1-9][0-9]*(?:\.[0-9]+)?) sender=arceos-client receiver=arceos-server pair=arceos-arceos implementation=arceos-compat-v1 receiver_bytes=[1-9][0-9]* elapsed_seconds=(?:0\.0*[1-9][0-9]*|[1-9][0-9]*(?:\.[0-9]+)?)\s*$',
 ]
 
 [[shell_check_steps]]
 success_regex = [
-  '(?m)^(?:\[VM 6\] )?AXVISOR_IPERF3_RESULT=PASS direction=reverse status=0 duration_seconds=60 streams=1 throughput_gbps=(?:0\.0*[1-9][0-9]*|[1-9][0-9]*(?:\.[0-9]+)?) sender=arceos-server receiver=arceos-client pair=arceos-arceos\s*$',
+  '(?m)^(?:\[VM 6\] )?AXVISOR_IPERF3_RESULT=PASS direction=reverse status=0 duration_seconds=60 streams=1 throughput_gbps=(?:0\.0*[1-9][0-9]*|[1-9][0-9]*(?:\.[0-9]+)?) sender=arceos-server receiver=arceos-client pair=arceos-arceos implementation=arceos-compat-v1 receiver_bytes=[1-9][0-9]* elapsed_seconds=(?:0\.0*[1-9][0-9]*|[1-9][0-9]*(?:\.[0-9]+)?)\s*$',
 ]
 
 [[shell_check_steps]]
@@ -264,14 +272,22 @@ shell_cmd = "vm delete --force 8"
 success_regex = ['(?m)^✓ VM\[8\] deleted completely\s*$']
 timeout = 120
 
+# Re-check both A76 domains after all VMs are removed; both per-domain
+# read-back records must precede the status marker.
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
 shell_cmd = "cpufreq status"
-success_regex = ['(?m)^AXVISOR_CPUFREQ_STATUS=PASS domains=1,2 nominal_hz=[1-9][0-9]*\s*$']
+success_regex = ['(?m)^AXVISOR_CPUFREQ_STATUS domain=1 nominal_hz=1800000000 readback_hz=1800000000 readback_source=runtime-current-opp match=true\s*$']
 timeout = 120
 
 [[shell_check_steps]]
+success_regex = ['(?m)^AXVISOR_CPUFREQ_STATUS domain=2 nominal_hz=1800000000 readback_hz=1800000000 readback_source=runtime-current-opp match=true\s*$']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^AXVISOR_CPUFREQ_STATUS=PASS domains=1,2 nominal_hz=1800000000\s*$']
+
+[[shell_check_steps]]
 shell_prefix = "axvisor:/$"
-shell_cmd = "echo AXVISOR_IPERF3_MATRIX=PASS pairs=linux-linux,starryos-starryos,arceos-arceos,linux-starryos"
-success_regex = ['(?m)^AXVISOR_IPERF3_MATRIX=PASS pairs=linux-linux,starryos-starryos,arceos-arceos,linux-starryos\s*$']
+shell_cmd = "echo AXVISOR_IPERF3_MATRIX=END pairs=linux-linux,starryos-starryos,arceos-arceos,linux-starryos"
+success_regex = ['(?m)^AXVISOR_IPERF3_MATRIX=END pairs=linux-linux,starryos-starryos,arceos-arceos,linux-starryos\s*$']
 timeout = 30

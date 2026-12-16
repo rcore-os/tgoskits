@@ -4,3 +4,14 @@ id = "performance/orangepi-5-plus-virtio-net-peer"
 name = "Board OrangePi 5 Plus · Inter-VM virtio-net performance"
 require_complete_iperf3_matrix = true
 expected_iperf3_pairs = 4
+expected_iperf3_pair_order = [
+  "linux-linux",
+  "starryos-starryos",
+  "arceos-arceos",
+  "linux-starryos",
+]
+expected_iperf3_duration_seconds = 60
+iperf3_duration_tolerance_seconds = 1
+expected_iperf3_streams = 1
+expected_cpufreq_hz = 1800000000
+expected_cpufreq_domains = [1, 2]

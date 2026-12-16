@@ -1081,6 +1081,18 @@
   line-height: 1.7;
 }
 
+.unverifiedNote {
+  margin-top: 1.25rem;
+  margin-bottom: 0;
+  padding: 0.65rem 0.85rem;
+  border: 1px solid var(--bench-watch-border);
+  border-radius: 10px;
+  background: var(--bench-watch-soft);
+  color: var(--bench-watch);
+  font-size: 0.88rem;
+  line-height: 1.6;
+}
+
 /* Interaction feedback. */
 @media (prefers-reduced-motion: no-preference) {
   .segment,

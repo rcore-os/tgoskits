@@ -92,6 +92,7 @@ crate::model_register!(
 
 struct VirtIoNetDevice<T: VirtIoTransport, const RING_SIZE: usize> {
     inner: Arc<VirtioNetInnerCell<T, RING_SIZE>>,
+    rx_header_len: usize,
 }
 
 impl<T: VirtIoTransport, const RING_SIZE: usize> VirtIoNetDevice<T, RING_SIZE> {
@@ -100,8 +101,11 @@ impl<T: VirtIoTransport, const RING_SIZE: usize> VirtIoNetDevice<T, RING_SIZE> {
             transport.clone(),
         )?;
         raw.disable_interrupts();
+        let mut header = [0_u8; 16];
+        let rx_header_len = raw.fill_buffer_header(&mut header)?;
         Ok(Self {
             inner: Arc::new(VirtioNetInnerCell::new(NetInner::new(raw, transport))),
+            rx_header_len,
         })
     }
 }
@@ -116,6 +120,7 @@ impl<T: VirtIoTransport + 'static, const RING_SIZE: usize> NetDevice
     for VirtIoNetDevice<T, RING_SIZE>
 {
     fn into_parts(self: Box<Self>) -> Result<NetDeviceParts, NetError> {
+        let rx_header_len = self.rx_header_len;
         let inner = self.inner;
         let mac = inner.with_task(|state| state.raw.mac_address());
 
@@ -131,6 +136,7 @@ impl<T: VirtIoTransport + 'static, const RING_SIZE: usize> NetDevice
                     }),
                     rx: Box::new(NetRxQueue {
                         inner: Arc::clone(&inner),
+                        rx_header_len,
                     }),
                 },
                 irq_control: Box::new(VirtioNetIrqControl {
@@ -384,21 +390,40 @@ impl<T: VirtIoTransport, const RING_SIZE: usize> NetInner<T, RING_SIZE> {
 
     fn reclaim_tx(&mut self) -> Option<DmaBuffer> {
         let token = self.raw.poll_transmit()?;
-        let inflight = self.tx_inflight.remove(&token)?;
-        let _ = unsafe { self.raw.transmit_complete(token, &inflight.staging) };
-        Some(inflight.buffer)
+        let completed = {
+            let inflight = self.tx_inflight.get(&token)?;
+            // SAFETY: The token came from `poll_transmit`, and the task/IRQ
+            // gate keeps the staging buffer stable until completion returns.
+            unsafe { self.raw.transmit_complete(token, &inflight.staging) }
+        };
+        if completed.is_err() {
+            return None;
+        }
+        self.tx_inflight
+            .remove(&token)
+            .map(|inflight| inflight.buffer)
     }
 
     fn submit_rx(&mut self, mut buffer: DmaBuffer) -> Result<(), SubmitError> {
-        let rx_buffer =
-            unsafe { core::slice::from_raw_parts_mut(buffer.as_ptr().as_ptr(), buffer.capacity()) };
-        let token = match unsafe { self.raw.receive_begin(rx_buffer) } {
+        let capacity = buffer.capacity();
+        if let Err(error) = buffer.set_len(capacity) {
+            return Err(SubmitError::new(buffer, error));
+        }
+
+        let submit_result = {
+            // SAFETY: The task/IRQ gate excludes concurrent queue access, and
+            // `buffer` uniquely owns the allocation submitted for this token.
+            let rx_buffer =
+                unsafe { core::slice::from_raw_parts_mut(buffer.as_ptr().as_ptr(), capacity) };
+            // SAFETY: `rx_buffer` is the full allocation previously submitted
+            // to the receive queue, and the device does not access it until the
+            // descriptor is made available by this call.
+            unsafe { self.raw.receive_begin(rx_buffer) }
+        };
+        let token = match submit_result {
             Ok(token) => token,
             Err(error) => return Err(SubmitError::new(buffer, map_net_error(error))),
         };
-        if let Err(error) = buffer.set_len(buffer.capacity()) {
-            return Err(SubmitError::new(buffer, error));
-        }
         self.rx_inflight.insert(token, RxInflight { buffer });
         Ok(())
     }
@@ -413,22 +438,45 @@ impl<T: VirtIoTransport, const RING_SIZE: usize> NetInner<T, RING_SIZE> {
 
     fn reclaim_rx(&mut self) -> Option<RxCompletion> {
         let token = self.raw.poll_receive()?;
-        let inflight = self.rx_inflight.remove(&token)?;
-        let bytes = unsafe {
-            core::slice::from_raw_parts_mut(
-                inflight.buffer.as_ptr().as_ptr(),
-                inflight.buffer.capacity(),
-            )
+        let result = {
+            let inflight = self.rx_inflight.get(&token)?;
+            // SAFETY: `inflight` uniquely owns the allocation, and the
+            // task/IRQ gate excludes concurrent queue access.
+            let rx_buffer = unsafe {
+                core::slice::from_raw_parts_mut(
+                    inflight.buffer.as_ptr().as_ptr(),
+                    inflight.buffer.capacity(),
+                )
+            };
+            // SAFETY: `token` came from `poll_receive`, `rx_buffer` is the same
+            // allocation originally passed for that token, and no concurrent
+            // queue operation can recycle the descriptor during this call.
+            unsafe { self.raw.receive_complete(token, rx_buffer) }
         };
-        let (header_len, packet_len) =
-            unsafe { self.raw.receive_complete(token, bytes) }.unwrap_or((0, 0));
-        if packet_len > 0 {
-            bytes.copy_within(header_len..header_len + packet_len, 0);
+
+        match result {
+            Ok((header_len, packet_len)) => {
+                // Return the complete device-written length so the runtime can
+                // synchronize it for the CPU before removing the fixed
+                // virtio-net header reported by `IRxQueue::rx_prefix_len`.
+                let total_len = header_len.saturating_add(packet_len);
+                let inflight = self.rx_inflight.remove(&token)?;
+                Some(RxCompletion {
+                    buffer: inflight.buffer,
+                    packet_len: total_len,
+                })
+            }
+            Err(VirtIoError::IoError) => {
+                // `receive_complete` already popped a descriptor whose used
+                // length was shorter than the virtio-net header.
+                let inflight = self.rx_inflight.remove(&token)?;
+                Some(RxCompletion {
+                    buffer: inflight.buffer,
+                    packet_len: 0,
+                })
+            }
+            Err(_) => None,
         }
-        Some(RxCompletion {
-            buffer: inflight.buffer,
-            packet_len,
-        })
     }
 
     fn has_pending_completion(&mut self) -> bool {
@@ -480,6 +528,7 @@ impl<T: VirtIoTransport, const RING_SIZE: usize> ITxQueue for NetTxQueue<T, RING
 
 struct NetRxQueue<T: VirtIoTransport, const RING_SIZE: usize> {
     inner: Arc<VirtioNetInnerCell<T, RING_SIZE>>,
+    rx_header_len: usize,
 }
 
 impl<T: VirtIoTransport, const RING_SIZE: usize> IRxQueue for NetRxQueue<T, RING_SIZE> {
@@ -489,6 +538,10 @@ impl<T: VirtIoTransport, const RING_SIZE: usize> IRxQueue for NetRxQueue<T, RING
 
     fn config(&self) -> QueueConfig {
         self.inner.queue_config()
+    }
+
+    fn rx_prefix_len(&self) -> usize {
+        self.rx_header_len
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {

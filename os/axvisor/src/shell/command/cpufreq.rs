@@ -93,7 +93,6 @@ mod command {
     }
 
     fn set_fixed_checkpoint(cmd: &ParsedCommand) -> anyhow::Result<FixedCheckpoint> {
-        *checkpoint_lock()? = None;
         ensure!(
             cmd.positional_args.is_empty(),
             "cpufreq set does not accept positional arguments"
@@ -127,24 +126,29 @@ mod command {
             );
         }
 
-        let mut applied = Vec::with_capacity(domains.len());
+        // Keep the previous checkpoint across pure validation failures, but
+        // clear it immediately before the first mutation so a partial set can
+        // never validate as a complete checkpoint. The runtime does not expose
+        // a previous governor policy to restore safely after a late failure.
+        *checkpoint_lock()? = None;
+
+        let mut verified = Vec::with_capacity(domains.len());
         // Only the explicitly selected domains enter the driver path.
         for domain in &domains {
             if let Err(error) = cpufreq::set_fixed_frequency(*domain, nominal_hz) {
                 return Err(anyhow::anyhow!(
                     "failed_domain={} succeeded_domains={} set={error}",
                     domain.raw(),
-                    format_applied(&applied)
+                    format_domains_or_none(&verified)
                 ));
             }
-            applied.push(*domain);
             let readback_hz = cpufreq::snapshot(*domain)
                 .map(|snapshot| snapshot.current_opp.frequency_hz)
                 .map_err(|error| {
                     anyhow::anyhow!(
                         "failed_domain={} succeeded_domains={} readback={error}",
                         domain.raw(),
-                        format_applied(&applied)
+                        format_domains_or_none(&verified)
                     )
                 })?;
             ensure!(
@@ -152,8 +156,9 @@ mod command {
                 "failed_domain={} succeeded_domains={} nominal_hz={nominal_hz} \
                  readback_hz={readback_hz}",
                 domain.raw(),
-                format_applied(&applied)
+                format_domains_or_none(&verified)
             );
+            verified.push(*domain);
             println!(
                 "AXVISOR_CPUFREQ_FIXED domain={} nominal_hz={nominal_hz} \
                  readback_hz={readback_hz} readback_source=runtime-current-opp",
@@ -231,7 +236,7 @@ mod command {
             .join(",")
     }
 
-    fn format_applied(domains: &[DomainId]) -> String {
+    fn format_domains_or_none(domains: &[DomainId]) -> String {
         if domains.is_empty() {
             "none".to_string()
         } else {

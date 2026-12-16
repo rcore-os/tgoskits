@@ -7,6 +7,7 @@ import {
   UNIT_CONVERSIONS,
   aggregatesSeries,
   caseCategory,
+  caseDescription,
   caseDefinition,
   caseOrigin,
   caseTitle,
@@ -95,6 +96,25 @@ test('case metadata falls back to derived values for unknown cases', () => {
   assert.equal(caseCategory('sysbench'), 'cpu');
   assert.equal(caseTitle('brand-new'), 'brand-new');
   assert.equal(caseCategory('brand-new'), 'other');
+});
+
+test('virtio-net cases keep their migrated descriptions and direction labels', () => {
+  assert.equal(
+    caseDescription('virtio-net-iperf3'),
+    'AxVisor 中 Linux/StarryOS 的 ESnet iperf3 与 ArceOS 的 iperf3-compatible guest 组合经内置 virtio-net 的 TCP receiver 吞吐量；仅展示通过完整矩阵复核的结果，历史与当前数据按各自单位分图。',
+  );
+  assert.equal(
+    caseDescription('virtio-net-peer'),
+    'AxVisor 中 ArceOS/ArceOS legacy virtio-net 的 TX/RX 轮次吞吐量；TX 和 RX 观察同一轮流量，不对应 iperf3 forward/reverse，历史与当前数据按各自单位分图。',
+  );
+  assert.equal(
+    groupTitle('virtio-net-peer', 'tx'),
+    '发送端 TX（TX 轮次不代表 iperf3 forward 方向）',
+  );
+  assert.equal(
+    groupTitle('virtio-net-peer', 'rx'),
+    '接收端 RX（RX 轮次不代表 iperf3 reverse 方向）',
+  );
 });
 
 test('the catalog only marks the repeated-sample case and the hidden case', () => {

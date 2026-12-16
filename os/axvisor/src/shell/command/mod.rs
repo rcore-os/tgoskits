@@ -16,12 +16,14 @@ mod base;
 #[cfg(any(target_arch = "aarch64", test))]
 mod cpufreq;
 mod history;
+mod netstat;
 mod vm;
 
 pub use base::*;
 #[cfg(target_arch = "aarch64")]
 use cpufreq::cpufreq_command;
 pub use history::{CommandHistory, redraw_line};
+use netstat::netstat_command;
 pub use vm::*;
 
 use std::string::String;
@@ -377,6 +379,7 @@ fn build_command_tree() -> BTreeMap<String, CommandNode> {
 
     build_base_cmd(&mut tree);
     build_vm_cmd(&mut tree);
+    tree.insert("netstat".to_string(), netstat_command());
     #[cfg(target_arch = "aarch64")]
     tree.insert("cpufreq".to_string(), cpufreq_command());
 

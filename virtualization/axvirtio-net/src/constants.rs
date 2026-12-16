@@ -5,6 +5,16 @@
 //! module only defines network-specific values.
 
 // --- Feature bits (first version advertises MAC, STATUS and VERSION_1 only) ---
+//
+// VIRTIO_F_RING_EVENT_IDX is intentionally not advertised yet. Advertising it
+// requires every RX/TX drain exit to publish `avail_event` (or clear
+// `NO_NOTIFY`), execute a barrier, recheck `avail.idx`, and report a raced
+// publication. Supported guest drivers must also use wrapping
+// `vring_need_event` arithmetic and mask interrupts through `used_event`; the
+// workspace's virtio-drivers 0.13.0 currently violates both requirements.
+//
+// Multi-queue and offload capabilities are likewise not advertised: this
+// device has one RX/TX queue pair and rejects any non-zero offload header.
 
 /// Device feature: MAC address provided in config space.
 pub const VIRTIO_NET_F_MAC: u64 = 1 << 5;
@@ -12,7 +22,8 @@ pub const VIRTIO_NET_F_MAC: u64 = 1 << 5;
 pub const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
 /// Device feature: maximum MTU reported in config space (not in first version).
 pub const VIRTIO_NET_F_MTU: u64 = 1 << 3;
-/// Features advertised by the first version: only what is fully implemented.
+/// Features advertised by the first version: only what is end-to-end
+/// implemented and safe to negotiate.
 pub const AXVIRTIO_NET_FEATURES: u64 =
     axvirtio_common::VIRTIO_F_VERSION_1 | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS;
 

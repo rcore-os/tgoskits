@@ -79,6 +79,28 @@ export const CASES = {
     // index-0..29 are 30 rounds of the same measurement, not 30 metrics.
     aggregate: true,
   },
+  'virtio-net-iperf3': {
+    title: 'virtio-net iperf3 吞吐',
+    origin: 'custom',
+    description:
+      'AxVisor 中 Linux/StarryOS 的 ESnet iperf3 与 ArceOS 的 iperf3-compatible guest 组合经内置 virtio-net 的 TCP receiver 吞吐量；仅展示通过完整矩阵复核的结果，历史与当前数据按各自单位分图。',
+    category: 'network',
+    suite: {kind: 'axvisor-board', board: 'orangepi-5-plus-virtio-net-peer', cases: ['performance']},
+    source: 'benchmarks/axvisor/board-orangepi-5-plus/virtio-net-perf',
+  },
+  'virtio-net-peer': {
+    title: 'legacy virtio-net peer 吞吐',
+    origin: 'custom',
+    description:
+      'AxVisor 中 ArceOS/ArceOS legacy virtio-net 的 TX/RX 轮次吞吐量；TX 和 RX 观察同一轮流量，不对应 iperf3 forward/reverse，历史与当前数据按各自单位分图。',
+    category: 'network',
+    suite: {kind: 'axvisor-board', board: 'orangepi-5-plus-virtio-net-peer', cases: ['performance']},
+    source: 'benchmarks/axvisor/board-orangepi-5-plus/virtio-net-perf',
+    groups: {
+      tx: '发送端 TX（TX 轮次不代表 iperf3 forward 方向）',
+      rx: '接收端 RX（RX 轮次不代表 iperf3 reverse 方向）',
+    },
+  },
   sysbench: {
     title: 'sysbench CPU',
     origin: 'suite',

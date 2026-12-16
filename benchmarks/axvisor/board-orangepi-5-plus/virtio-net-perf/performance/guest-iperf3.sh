@@ -44,81 +44,219 @@ run_direction() {
     shift 3
 
     mkdir -p /tmp
-    log="/tmp/axvisor-iperf3-${direction}.log"
+    raw_log="/tmp/axvisor-iperf3-${direction}.json"
+    err_log="/tmp/axvisor-iperf3-${direction}.err"
     printf 'AXVISOR_IPERF3_BEGIN pair=%s direction=%s duration_seconds=%s streams=%s\n' \
         "$pair" "$direction" "$duration" "$streams"
 
-    iperf3 -c "$server_ip" -t "$duration" -P "$streams" --format m \
-        --get-server-output "$@" >"$log" 2>&1
+    # Disable periodic interval records with -i 0 while keeping the final raw
+    # JSON, including end.sum_received, on the console for later review.
+    iperf3 -c "$server_ip" -t "$duration" -P "$streams" -i 0 -J "$@" >"$raw_log" 2>"$err_log"
     status=$?
-    display_log="${log}.gbps"
+    cat "$raw_log"
+    cat "$err_log" >&2
 
-    throughput_gbps=$(
-        awk -v display_log="$display_log" '
-            function format_gbps(gbps, text) {
-                text = sprintf("%.9f", gbps)
-                sub(/0+$/, "", text)
-                sub(/[.]$/, "", text)
-                return text
-            }
-
-            BEGIN {
-                server_output = 0
-                found = 0
-                throughput = 0
-            }
-
-            /^Server output:/ {
-                server_output = 1
-            }
-
-            !server_output && /receiver/ {
-                for (i = 1; i <= NF; i++) {
-                    if (i == 1 || $(i - 1) !~ /^[0-9]+([.][0-9]+)?$/) {
-                        continue
+    parsed=""
+    if [ "$status" -eq 0 ]; then
+        parsed=$(
+            awk '
+                # Walk the JSON structure: require the top-level .start.version
+                # to identify iperf 3.19.1, and read receiver data only from
+                # the top-level end.sum_received object.
+                function set_scalar(value) {
+                    if (container[depth] == "o") {
+                        if (path[depth] == ".start" && key[depth] == "version") {
+                            iperf_version = value
+                        } else if (path[depth] == ".end.sum_received") {
+                            if (key[depth] == "bytes") {
+                                receiver_bytes = value
+                            } else if (key[depth] == "seconds") {
+                                elapsed_seconds = value
+                            }
+                        }
                     }
-                    candidate = $(i - 1)
-                    if (candidate + 0 <= 0) {
-                        continue
+                    key[depth] = ""
+                }
+
+                function open_container(kind,    new_path) {
+                    if (depth == 0) {
+                        new_path = ""
+                    } else if (container[depth] == "o") {
+                        new_path = path[depth] "." key[depth]
+                        key[depth] = ""
+                    } else {
+                        new_path = path[depth] "[]"
                     }
-                    if ($i == "Mbits/sec") {
-                        throughput = candidate / 1000
-                        found = 1
-                    } else if ($i == "Gbits/sec") {
-                        throughput = candidate
-                        found = 1
+                    depth++
+                    container[depth] = kind
+                    path[depth] = new_path
+                    key[depth] = ""
+                }
+
+                function close_container() {
+                    if (depth > 0) {
+                        container[depth] = ""
+                        path[depth] = ""
+                        key[depth] = ""
+                        depth--
                     }
                 }
-            }
 
-            {
-                for (i = 2; i <= NF; i++) {
-                    if ($(i - 1) !~ /^[0-9]+([.][0-9]+)?$/) {
-                        continue
+                function format_fixed(text, min_digits,    mantissa, exponent, pos, zeros, i) {
+                    mantissa = text
+                    sub(/[eE].*$/, "", mantissa)
+                    gsub(/[.]/, "", mantissa)
+                    while (length(mantissa) > min_digits && substr(mantissa, length(mantissa), 1) == "0") {
+                        mantissa = substr(mantissa, 1, length(mantissa) - 1)
                     }
-                    if ($i == "Mbits/sec") {
-                        $(i - 1) = format_gbps($(i - 1) / 1000)
-                        $i = "Gbps"
-                    } else if ($i == "Gbits/sec") {
-                        $(i - 1) = format_gbps($(i - 1))
-                        $i = "Gbps"
+                    exponent = text
+                    sub(/^.*[eE]/, "", exponent)
+                    pos = exponent + 1
+                    if (pos <= 0) {
+                        zeros = ""
+                        for (i = 0; i < -pos; i++) {
+                            zeros = zeros "0"
+                        }
+                        return "0." zeros mantissa
+                    }
+                    if (pos >= length(mantissa)) {
+                        zeros = ""
+                        for (i = length(mantissa); i < pos; i++) {
+                            zeros = zeros "0"
+                        }
+                        return mantissa zeros
+                    }
+                    return substr(mantissa, 1, pos) "." substr(mantissa, pos + 1)
+                }
+
+                function format_gbps(gbps) {
+                    return format_fixed(sprintf("%.8e", gbps), 6)
+                }
+
+                function normalize_decimal(value,    normalized) {
+                    normalized = ""
+                    if (value ~ /^[0-9]+$/) {
+                        return value ".0"
+                    }
+                    if (value ~ /^[0-9]+[.][0-9]+$/) {
+                        return value
+                    }
+                    normalized = format_fixed(sprintf("%.11e", value + 0), 1)
+                    if (normalized !~ /[.]/) {
+                        return normalized ".0"
+                    }
+                    return normalized
+                }
+
+                {
+                    line = $0
+                    for (column = 1; column <= length(line); column++) {
+                        c = substr(line, column, 1)
+
+                        if (in_string) {
+                            if (escaped) {
+                                string_value = string_value c
+                                escaped = 0
+                            } else if (c == "\\") {
+                                escaped = 1
+                            } else if (c == "\"") {
+                                in_string = 0
+                                string_token = string_value
+                                string_ready = 1
+                            } else {
+                                string_value = string_value c
+                            }
+                            continue
+                        }
+
+                        if (string_ready) {
+                            if (c == " " || c == "\t" || c == "\r") {
+                                continue
+                            }
+                            if (c == ":") {
+                                if (depth > 0 && container[depth] == "o") {
+                                    key[depth] = string_token
+                                }
+                                string_ready = 0
+                                continue
+                            }
+                            set_scalar(string_token)
+                            string_ready = 0
+                        }
+
+                        if (in_primitive) {
+                            if (c == " " || c == "\t" || c == "\r" || c == "," || c == "}" || c == "]") {
+                                set_scalar(primitive)
+                                in_primitive = 0
+                                primitive = ""
+                            } else {
+                                primitive = primitive c
+                                continue
+                            }
+                        }
+
+                        if (c == " " || c == "\t" || c == "\r") {
+                            continue
+                        } else if (c == "\"") {
+                            in_string = 1
+                            escaped = 0
+                            string_value = ""
+                        } else if (c == "{") {
+                            open_container("o")
+                        } else if (c == "[") {
+                            open_container("a")
+                        } else if (c == "}") {
+                            close_container()
+                        } else if (c == "]") {
+                            close_container()
+                        } else if (c == ",") {
+                            if (depth > 0) {
+                                key[depth] = ""
+                            }
+                        } else if (c == ":") {
+                            # Object keys consume their colon when the string completes.
+                        } else {
+                            primitive = c
+                            in_primitive = 1
+                        }
                     }
                 }
-                print > display_log
-            }
 
-            END {
-                if (found && throughput > 0) {
-                    print format_gbps(throughput)
+                END {
+                    if (iperf_version == "iperf 3.19.1" &&
+                        receiver_bytes ~ /^[0-9]*[1-9][0-9]*$/ &&
+                        elapsed_seconds ~ /^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ &&
+                        elapsed_seconds + 0 > 0) {
+                        seconds = normalize_decimal(elapsed_seconds)
+                        gbps = receiver_bytes * 8.0 / elapsed_seconds / 1000000000.0
+                        if (gbps > 0) {
+                            printf "%s %s %s\n", format_gbps(gbps), receiver_bytes, seconds
+                            exit 0
+                        }
+                    }
+                    exit 1
                 }
-            }
-        ' "$log"
-    )
-    cat "$display_log"
+            ' "$raw_log"
+        )
+    fi
 
-    if [ "$status" -eq 0 ] && [ -n "$throughput_gbps" ]; then
-        printf 'AXVISOR_IPERF3_RESULT=PASS pair=%s direction=%s status=0 duration_seconds=%s streams=%s throughput_gbps=%s sender=%s receiver=%s\n' \
-            "$pair" "$direction" "$duration" "$streams" "$throughput_gbps" "$sender" "$receiver"
+    throughput_gbps=""
+    receiver_bytes=""
+    elapsed_seconds=""
+    if [ -n "$parsed" ]; then
+        set -- $parsed
+        throughput_gbps=${1:-}
+        receiver_bytes=${2:-}
+        elapsed_seconds=${3:-}
+    fi
+
+    if [ "$status" -eq 0 ] &&
+        [ -n "$throughput_gbps" ] &&
+        [ -n "$receiver_bytes" ] &&
+        [ -n "$elapsed_seconds" ]; then
+        printf 'AXVISOR_IPERF3_RESULT=PASS pair=%s direction=%s status=0 duration_seconds=%s streams=%s throughput_gbps=%s sender=%s receiver=%s implementation=esnet-3.19.1 receiver_bytes=%s elapsed_seconds=%s\n' \
+            "$pair" "$direction" "$duration" "$streams" "$throughput_gbps" \
+            "$sender" "$receiver" "$receiver_bytes" "$elapsed_seconds"
         return 0
     fi
 

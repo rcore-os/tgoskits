@@ -91,7 +91,13 @@ and `cpufreq status [--domains <ID[,ID...]>]`. `set` accepts only an exact OPP
 currently available on every selected domain, applies it through
 `ax-runtime::cpufreq`, and immediately reads it back. `status` compares the last
 successful checkpoint. The reported `readback_hz` is `current_opp`, not a PMU
-frequency measurement. Other architectures do not register the command.
+frequency measurement. Pure validation failures leave the previous checkpoint
+intact; the checkpoint is cleared before the first mutation so a partially
+applied `set` cannot validate. If a multi-domain `set` fails after earlier
+domains were applied, `succeeded_domains` lists only domains with confirmed
+exact read-back. The runtime cannot restore a previous governor policy, so no
+frequency-only rollback is attempted. Other architectures do not register the
+command.
 
 ## Compilation
 

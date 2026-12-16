@@ -61,9 +61,12 @@ pub use configured::{
     ConfiguredDeviceCatalog, ConfiguredDeviceError, ConfiguredModelConstructor,
     ConfiguredModelRegistration, DefaultVirtualDeviceIntent, DeviceInstantiationContext,
     FixedDeviceBindings, FixedWiredBinding, PhysicalUplink, PhysicalUplinkError,
-    VIRTUAL_CPUFREQ_MAX_PERFORMANCE, VIRTUAL_CPUFREQ_MODEL, VirtioPciFunction,
+    VIRTUAL_CPUFREQ_MAX_PERFORMANCE, VIRTUAL_CPUFREQ_MODEL, VirtioNetCopyStats,
+    VirtioNetFrameCounters, VirtioNetIrqStats, VirtioNetMmioStats, VirtioNetPortStats,
+    VirtioNetRxStats, VirtioNetTxStats, VirtioNetWakeStats, VirtioPciFunction,
     VirtualCpuFreqOptions, install_physical_uplink, physical_uplink_installed, reserve_host_mac,
-    switch_from_physical_rx, virtio_capabilities,
+    set_virtio_net_diagnostics_enabled, switch_from_physical_rx, virtio_capabilities,
+    virtio_net_diagnostics_enabled, virtio_net_stats,
 };
 pub use error::{AxVmError, AxVmResult};
 pub(crate) use error::{ax_err, ax_err_type};

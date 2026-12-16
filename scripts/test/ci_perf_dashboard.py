@@ -11,19 +11,44 @@ untouched. ``ci_perf_pages.py`` applies the increments during the Pages build.
 import json
 from pathlib import Path
 
+IPERF3_METRIC_PREFIX = "virtio-net-iperf3"
+VERIFIED_METRIC_FIELD = "verified"
+
+
+def _is_iperf3_metric(metric: dict[str, object]) -> bool:
+    name = metric.get("name")
+    return isinstance(name, str) and (
+        name == IPERF3_METRIC_PREFIX or name.startswith(f"{IPERF3_METRIC_PREFIX}/")
+    )
+
+
+def _metric_has_verification(metric: dict[str, object]) -> bool:
+    return not _is_iperf3_metric(metric) or metric.get(VERIFIED_METRIC_FIELD) is True
+
+
+def _validate_metric_entry(
+    metric: object,
+    context: str,
+) -> None:
+    if not isinstance(metric, dict):
+        raise ValueError(f"invalid metric entry in {context}: {metric!r}")
+    name = metric.get("name")
+    unit = metric.get("unit")
+    value = metric.get("value")
+    if not isinstance(name, str) or not name or not isinstance(unit, str):
+        raise ValueError(f"invalid metric entry in {context}: {metric!r}")
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise ValueError(f"metric '{name}' has a non-numeric value: {value!r}")
+    if not _metric_has_verification(metric):
+        raise ValueError(f"unverified iperf3 metric '{name}' in {context}")
+
 
 def load_metrics(path: Path) -> list[dict[str, object]]:
     metrics = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(metrics, list) or not metrics:
         raise ValueError(f"{path} must contain a non-empty metrics array")
     for metric in metrics:
-        name = metric.get("name")
-        unit = metric.get("unit")
-        value = metric.get("value")
-        if not isinstance(name, str) or not name or not isinstance(unit, str):
-            raise ValueError(f"invalid metric entry in {path}: {metric!r}")
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
-            raise ValueError(f"metric '{name}' has a non-numeric value: {value!r}")
+        _validate_metric_entry(metric, str(path))
     return metrics
 
 
@@ -80,6 +105,8 @@ def update_history(
     ``source=None`` preserves the old list-in/list-out API used by callers
     that keep a single history in isolation.
     """
+    for metric in metrics:
+        _validate_metric_entry(metric, "history update")
     if source is None:
         if not isinstance(history, list):
             raise ValueError("source is required for multi-source history")

@@ -4,8 +4,8 @@
 //! destination, hands frame to target port's ingress. Knows nothing about
 //! AxVM, IRQs, DMA, host queues or QEMU. Testable with fake sinks.
 
-use alloc::{collections::BTreeMap, sync::Arc};
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ax_sync::Mutex;
 
@@ -95,10 +95,39 @@ impl SwitchStats {
     }
 }
 
+/// One port plus the switch's own registration liveness bit.
+///
+/// The endpoint also exposes `SwitchPort::is_active`, but a concrete adapter may
+/// leave that endpoint bit set while its registration is being torn down. An
+/// in-flight fan-out snapshot holds this wrapper alive, so withdrawing the
+/// registration invalidates later deliveries without changing the `SwitchPort`
+/// interface.
+struct RegisteredPort {
+    port: Arc<dyn SwitchPort>,
+    live: AtomicBool,
+}
+
+impl RegisteredPort {
+    fn new(port: Arc<dyn SwitchPort>) -> Arc<Self> {
+        Arc::new(Self {
+            port,
+            live: AtomicBool::new(true),
+        })
+    }
+
+    fn withdraw(&self) {
+        self.live.store(false, Ordering::Release);
+    }
+
+    fn is_active(&self) -> bool {
+        self.live.load(Ordering::Acquire) && self.port.is_active()
+    }
+}
+
 /// Both port indices behind one lock (design §7).
 #[derive(Default)]
 struct SwitchRegistry {
-    by_id: BTreeMap<SwitchPortId, Arc<dyn SwitchPort>>,
+    by_id: BTreeMap<SwitchPortId, Arc<RegisteredPort>>,
     by_mac: BTreeMap<[u8; 6], SwitchPortId>,
 }
 
@@ -144,7 +173,7 @@ impl VirtualSwitch {
             self.stats.inc(&self.stats.duplicate_mac_rejected);
             return Err(SwitchError::DuplicateMac(mac));
         }
-        registry.by_id.insert(id, port);
+        registry.by_id.insert(id, RegisteredPort::new(port));
         registry.by_mac.insert(mac, id);
         drop(registry);
         Ok(SwitchPortRegistration {
@@ -160,10 +189,12 @@ impl VirtualSwitch {
         let Some(port) = registry.by_id.remove(&id) else {
             return;
         };
+        let mac = port.port.guest_mac();
+        port.withdraw();
         // Remove the MAC index only if it still points at this generation; a
         // newer generation must not lose its entry because of an old one.
-        if registry.by_mac.get(&port.guest_mac()) == Some(&id) {
-            registry.by_mac.remove(&port.guest_mac());
+        if registry.by_mac.get(&mac) == Some(&id) {
+            registry.by_mac.remove(&mac);
         }
     }
 
@@ -209,7 +240,7 @@ impl VirtualSwitch {
                 return EgressOutcome::dropped(SwitchDropReason::InactiveGeneration);
             }
             // Anti-spoof: the Ethernet source must be the MAC this port owns.
-            if header.src != src_port.guest_mac() {
+            if header.src != src_port.port.guest_mac() {
                 drop(registry);
                 self.stats.inc(&self.stats.source_mac_violation);
                 return EgressOutcome::dropped(SwitchDropReason::SourceMacViolation);
@@ -217,28 +248,26 @@ impl VirtualSwitch {
             classify_destination(&header.dst, src_id, &registry)
         };
 
-        for target in decision.local_targets.iter() {
-            if target.deliver_ingress(frame) {
-                target.notify_ingress();
-                match header.class() {
-                    DestinationClass::Broadcast => {
-                        self.stats.inc(&self.stats.broadcast_copies);
-                    }
-                    DestinationClass::Multicast => {
-                        self.stats.inc(&self.stats.multicast_copies);
-                    }
-                    DestinationClass::Unicast => {
-                        self.stats.inc(&self.stats.local_unicast_forwarded);
-                    }
+        let Decision {
+            local_targets,
+            uplink,
+        } = decision;
+        let class = header.class();
+        match local_targets {
+            LocalTargets::None => {}
+            LocalTargets::One(target) => {
+                self.deliver_and_notify(&target, frame, class);
+            }
+            LocalTargets::Many(targets) => {
+                for target in targets {
+                    self.deliver_and_notify(&target, frame, class);
                 }
             }
         }
-        if decision.uplink {
+        if uplink {
             self.stats.inc(&self.stats.host_tx_requested);
         }
-        EgressOutcome::Forwarded {
-            uplink: decision.uplink,
-        }
+        EgressOutcome::Forwarded { uplink }
     }
 
     /// Distributes a frame that arrived from the host uplink.
@@ -255,49 +284,79 @@ impl VirtualSwitch {
             }
         };
 
-        let targets: alloc::vec::Vec<Arc<dyn SwitchPort>> = {
+        let targets = {
             let registry = self.registry.lock();
             match header.class() {
-                DestinationClass::Unicast => match registry.by_mac.get(&header.dst) {
-                    Some(id) => registry.by_id.get(id).cloned().into_iter().collect(),
+                DestinationClass::Unicast => match registry
+                    .by_mac
+                    .get(&header.dst)
+                    .and_then(|id| registry.by_id.get(id))
+                    .cloned()
+                {
+                    Some(target) => LocalTargets::One(target),
                     None => {
                         drop(registry);
                         self.stats.inc(&self.stats.unknown_unicast_drop);
                         return;
                     }
                 },
-                DestinationClass::Broadcast | DestinationClass::Multicast => registry
-                    .by_id
-                    .values()
-                    .filter(|port| port.is_active())
-                    .cloned()
-                    .collect(),
+                DestinationClass::Broadcast | DestinationClass::Multicast => {
+                    let targets: Vec<Arc<RegisteredPort>> = registry
+                        .by_id
+                        .values()
+                        .filter(|port| port.is_active())
+                        .cloned()
+                        .collect();
+                    LocalTargets::Many(targets)
+                }
             }
         };
 
-        for target in targets {
-            if target.deliver_ingress(frame) {
-                target.notify_ingress();
-                match header.class() {
-                    DestinationClass::Broadcast => {
-                        self.stats.inc(&self.stats.broadcast_copies);
-                    }
-                    DestinationClass::Multicast => {
-                        self.stats.inc(&self.stats.multicast_copies);
-                    }
-                    DestinationClass::Unicast => {
-                        self.stats.inc(&self.stats.local_unicast_forwarded);
-                    }
+        let class = header.class();
+        match targets {
+            LocalTargets::None => {}
+            LocalTargets::One(target) => {
+                self.deliver_and_notify(&target, frame, class);
+            }
+            LocalTargets::Many(targets) => {
+                for target in targets {
+                    self.deliver_and_notify(&target, frame, class);
                 }
             }
+        }
+    }
+
+    /// Delivers one accepted copy and notifies immediately, outside the
+    /// registry lock.
+    ///
+    /// `SwitchPort` has no batch-tail or flush hook, so coalescing across calls
+    /// could strand the final frame of a burst. Each accepted frame therefore
+    /// keeps the existing immediate notification contract, while rejected or
+    /// withdrawn targets neither wake nor block the remaining fan-out.
+    fn deliver_and_notify(&self, target: &RegisteredPort, frame: &[u8], class: DestinationClass) {
+        if !target.is_active() || !target.port.deliver_ingress(frame) {
+            return;
+        }
+        self.stats.inc(class.counter(&self.stats));
+        // Recheck registration liveness after ingress so a re-entrant callback
+        // that unregistered this port does not receive a wake for teardown.
+        if target.is_active() {
+            target.port.notify_ingress();
         }
     }
 }
 
 /// Forwarding decision captured under the table lock.
 struct Decision {
-    local_targets: alloc::vec::Vec<Arc<dyn SwitchPort>>,
+    local_targets: LocalTargets,
     uplink: bool,
+}
+
+/// Known unicast keeps its single target inline; only real fan-out allocates.
+enum LocalTargets {
+    None,
+    One(Arc<RegisteredPort>),
+    Many(Vec<Arc<RegisteredPort>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,6 +364,16 @@ enum DestinationClass {
     Unicast,
     Multicast,
     Broadcast,
+}
+
+impl DestinationClass {
+    fn counter(self, stats: &SwitchStats) -> &AtomicU64 {
+        match self {
+            Self::Unicast => &stats.local_unicast_forwarded,
+            Self::Multicast => &stats.multicast_copies,
+            Self::Broadcast => &stats.broadcast_copies,
+        }
+    }
 }
 
 /// Parsed Ethernet header slices of an inbound frame.
@@ -358,25 +427,29 @@ fn classify_destination(
     match class {
         DestinationClass::Unicast => match registry.by_mac.get(dst) {
             Some(target_id) if *target_id != src_id => Decision {
-                local_targets: registry.by_id.get(target_id).into_iter().cloned().collect(),
+                local_targets: registry
+                    .by_id
+                    .get(target_id)
+                    .cloned()
+                    .map_or(LocalTargets::None, LocalTargets::One),
                 uplink: false,
             },
             // Self-directed or unknown unicast: do not loop back to the source
             // and do not flood locally; let the host uplink handle it.
             _ => Decision {
-                local_targets: alloc::vec::Vec::new(),
+                local_targets: LocalTargets::None,
                 uplink: true,
             },
         },
         DestinationClass::Broadcast | DestinationClass::Multicast => {
-            let local_targets = registry
+            let local_targets: Vec<Arc<RegisteredPort>> = registry
                 .by_id
-                .values()
-                .filter(|port| port.is_active() && port.id() != src_id)
-                .cloned()
+                .iter()
+                .filter(|(id, port)| **id != src_id && port.is_active())
+                .map(|(_, port)| Arc::clone(port))
                 .collect();
             Decision {
-                local_targets,
+                local_targets: LocalTargets::Many(local_targets),
                 uplink: true,
             }
         }
@@ -454,7 +527,7 @@ impl core::fmt::Debug for SwitchPortRegistration {
 
 #[cfg(test)]
 mod tests {
-    use alloc::sync::Arc;
+    use alloc::{boxed::Box, sync::Arc};
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
@@ -467,6 +540,7 @@ mod tests {
         delivered: Mutex<alloc::vec::Vec<alloc::vec::Vec<u8>>>,
         accept: AtomicUsize,
         notifications: AtomicUsize,
+        on_first_notify: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl FakePort {
@@ -478,6 +552,7 @@ mod tests {
                 delivered: Mutex::new(alloc::vec::Vec::new()),
                 accept: AtomicUsize::new(usize::MAX),
                 notifications: AtomicUsize::new(0),
+                on_first_notify: Mutex::new(None),
             })
         }
 
@@ -495,6 +570,11 @@ mod tests {
 
         fn notifications(&self) -> usize {
             self.notifications.load(Ordering::Acquire)
+        }
+
+        fn on_first_notify(&self, action: impl FnOnce() + Send + 'static) {
+            let action: Box<dyn FnOnce() + Send> = Box::new(action);
+            *self.on_first_notify.lock() = Some(action);
         }
     }
 
@@ -520,7 +600,11 @@ mod tests {
             true
         }
         fn notify_ingress(&self) {
+            let action = self.on_first_notify.lock().take();
             self.notifications.fetch_add(1, Ordering::Release);
+            if let Some(action) = action {
+                action();
+            }
         }
     }
 
@@ -535,6 +619,7 @@ mod tests {
 
     const MAC_A: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
     const MAC_B: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x57];
+    const MAC_C: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x58];
     const MAC_HOST: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
 
     fn port_id(vm: usize) -> SwitchPortId {
@@ -588,12 +673,27 @@ mod tests {
     #[test]
     fn known_unicast_delivers_only_to_target_without_uplink() {
         let (switch, a, b, _ra, _rb) = two_port_switch();
-        let outcome = switch.switch_from_port(port_id(1), &frame(MAC_B, MAC_A));
-        assert_eq!(outcome, EgressOutcome::Forwarded { uplink: false });
+        const BURST: usize = 64;
+        for expected in 1..=BURST {
+            let outcome = switch.switch_from_port(port_id(1), &frame(MAC_B, MAC_A));
+            assert_eq!(outcome, EgressOutcome::Forwarded { uplink: false });
+            assert_eq!(
+                b.notifications(),
+                expected,
+                "each accepted frame through the tail must notify immediately"
+            );
+        }
         assert!(a.delivered().is_empty());
-        assert_eq!(b.delivered().len(), 1);
+        assert_eq!(b.delivered().len(), BURST);
         assert_eq!(a.notifications(), 0);
-        assert_eq!(b.notifications(), 1);
+        assert_eq!(
+            switch
+                .stats()
+                .local_unicast_forwarded
+                .load(Ordering::Relaxed),
+            BURST as u64
+        );
+        assert_eq!(switch.stats().broadcast_copies.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -603,6 +703,8 @@ mod tests {
         assert_eq!(outcome, EgressOutcome::Forwarded { uplink: true });
         assert!(a.delivered().is_empty()); // source excluded
         assert_eq!(b.delivered().len(), 1);
+        assert_eq!(a.notifications(), 0);
+        assert_eq!(b.notifications(), 1);
     }
 
     #[test]
@@ -612,7 +714,9 @@ mod tests {
         let outcome = switch.switch_from_port(port_id(2), &frame(mcast, MAC_B));
         assert_eq!(outcome, EgressOutcome::Forwarded { uplink: true });
         assert_eq!(a.delivered().len(), 1);
+        assert_eq!(a.notifications(), 1);
         assert!(b.delivered().is_empty()); // source excluded
+        assert_eq!(b.notifications(), 0);
     }
 
     #[test]
@@ -645,7 +749,9 @@ mod tests {
         let (switch, a, b, _ra, _rb) = two_port_switch();
         switch.switch_from_uplink(&frame(MAC_A, MAC_HOST));
         assert_eq!(a.delivered().len(), 1);
+        assert_eq!(a.notifications(), 1);
         assert!(b.delivered().is_empty());
+        assert_eq!(b.notifications(), 0);
     }
 
     #[test]
@@ -654,6 +760,8 @@ mod tests {
         switch.switch_from_uplink(&frame([0xff; 6], MAC_HOST));
         assert_eq!(a.delivered().len(), 1);
         assert_eq!(b.delivered().len(), 1);
+        assert_eq!(a.notifications(), 1);
+        assert_eq!(b.notifications(), 1);
     }
 
     #[test]
@@ -674,23 +782,76 @@ mod tests {
         // While registered, A receives host broadcasts.
         switch.switch_from_uplink(&frame([0xff; 6], MAC_HOST));
         assert_eq!(a.delivered().len(), 1);
+        assert_eq!(a.notifications(), 1);
+        assert_eq!(b.notifications(), 1);
 
         drop(ra);
         // After A's registration is dropped, only B receives the broadcast.
         switch.switch_from_uplink(&frame([0xff; 6], MAC_HOST));
         assert_eq!(a.delivered().len(), 1); // unchanged
         assert_eq!(b.delivered().len(), 2);
+        assert_eq!(a.notifications(), 1);
+        assert_eq!(b.notifications(), 2);
+    }
+
+    #[test]
+    fn reentrant_notify_withdraws_later_targets_without_losing_progress() {
+        let switch = VirtualSwitch::new();
+        let a = FakePort::new(port_id(1), MAC_A);
+        let b = FakePort::new(port_id(2), MAC_B);
+        let c = FakePort::new(port_id(3), MAC_C);
+        let _ra = switch.register_owned(a.clone()).unwrap();
+        let rb = switch.register_owned(b.clone()).unwrap();
+        let _rc = switch.register_owned(c.clone()).unwrap();
+
+        let callback_switch = switch.clone();
+        a.on_first_notify(move || {
+            drop(rb);
+            let outcome = callback_switch.switch_from_port(port_id(3), &frame(MAC_A, MAC_C));
+            assert_eq!(outcome, EgressOutcome::Forwarded { uplink: false });
+        });
+
+        switch.switch_from_uplink(&frame([0xff; 6], MAC_HOST));
+
+        assert_eq!(a.delivered().len(), 2); // broadcast plus nested unicast
+        assert_eq!(a.notifications(), 2);
+        assert!(b.delivered().is_empty()); // withdrawn before its turn
+        assert_eq!(b.notifications(), 0);
+        assert_eq!(c.delivered().len(), 1); // fan-out continues past B
+        assert_eq!(c.notifications(), 1);
+        assert_eq!(switch.stats().broadcast_copies.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            switch
+                .stats()
+                .local_unicast_forwarded
+                .load(Ordering::Relaxed),
+            1
+        );
     }
 
     #[test]
     fn one_full_ingress_does_not_block_other_copies_or_uplink() {
         let (switch, a, b, _ra, _rb) = two_port_switch();
+        const BURST: usize = 64;
         a.set_capacity(0); // A's ingress rejects everything.
-        let outcome = switch.switch_from_port(port_id(1), &frame([0xff; 6], MAC_A));
-        // Broadcast still requests the uplink and still reaches B.
-        assert_eq!(outcome, EgressOutcome::Forwarded { uplink: true });
+        for _ in 0..BURST {
+            let outcome = switch.switch_from_port(port_id(1), &frame([0xff; 6], MAC_A));
+            // Broadcast still requests the uplink and still reaches B.
+            assert_eq!(outcome, EgressOutcome::Forwarded { uplink: true });
+        }
         assert!(a.delivered().is_empty());
-        assert_eq!(b.delivered().len(), 1);
+        assert_eq!(a.notifications(), 0);
+        assert_eq!(b.delivered().len(), BURST);
+        assert_eq!(b.notifications(), BURST);
+
+        // Releasing ingress space resumes delivery and immediate notification
+        // without waiting for a batch boundary.
+        a.set_capacity(1);
+        let outcome = switch.switch_from_port(port_id(2), &frame([0xff; 6], MAC_B));
+        assert_eq!(outcome, EgressOutcome::Forwarded { uplink: true });
+        assert_eq!(a.delivered().len(), 1);
+        assert_eq!(a.notifications(), 1);
+        assert_eq!(b.notifications(), BURST);
     }
 
     #[test]
@@ -701,6 +862,8 @@ mod tests {
         assert_eq!(outcome, EgressOutcome::Forwarded { uplink: true });
         assert!(a.delivered().is_empty()); // source
         assert_eq!(b.delivered().len(), 0); // inactive
+        assert_eq!(a.notifications(), 0);
+        assert_eq!(b.notifications(), 0);
     }
 
     #[test]

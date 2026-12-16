@@ -1,12 +1,12 @@
 //! Orange Pi 5 Plus limits established by measurements on the board.
 
-/// Maximum delivered CPU rate confirmed for a PVTM voltage grade.
-/// A device-tree OPP above this ceiling is not sufficient evidence to use it.
+/// Maximum delivered CPU rate confirmed for production exposure by PVTM grade.
+/// A device-tree OPP above this ceiling is not sufficient evidence to use it,
+/// and grades without a validated ceiling return `None` so callers fail closed.
 pub(super) const fn verified_maximum_hz(little: bool, grade: u8) -> Option<u64> {
     match (little, grade) {
         (true, 0 | 1) => Some(1_800_000_000),
         (false, 0) => Some(2_256_000_000),
-        (false, 1 | 2) => Some(1_800_000_000),
         (false, 3) => Some(2_352_000_000),
         _ => None,
     }
@@ -19,14 +19,16 @@ mod tests {
     use super::{super as cpufreq, verified_maximum_hz};
 
     #[test]
-    fn verified_grade_rates_match_board_measurements() {
+    fn only_validated_grade_rates_are_exposed() {
         assert_eq!(verified_maximum_hz(true, 0), Some(1_800_000_000));
         assert_eq!(verified_maximum_hz(true, 1), Some(1_800_000_000));
         assert_eq!(verified_maximum_hz(false, 0), Some(2_256_000_000));
-        assert_eq!(verified_maximum_hz(false, 1), Some(1_800_000_000));
-        assert_eq!(verified_maximum_hz(false, 2), Some(1_800_000_000));
         assert_eq!(verified_maximum_hz(false, 3), Some(2_352_000_000));
         assert_eq!(verified_maximum_hz(true, 2), None);
+        // A76 grades 1/2 only have experimental calibration data and remain
+        // fail-closed until independent review approves them.
+        assert_eq!(verified_maximum_hz(false, 1), None);
+        assert_eq!(verified_maximum_hz(false, 2), None);
         assert_eq!(verified_maximum_hz(false, 4), None);
     }
 
