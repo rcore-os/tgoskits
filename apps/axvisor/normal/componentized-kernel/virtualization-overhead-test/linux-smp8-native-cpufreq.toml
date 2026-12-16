@@ -1,0 +1,28 @@
+[base]
+id = 1
+name = "ubuntu-smp8-native-cpufreq"
+guest_type = "passthrough"
+cpu_dvfs = "guest"
+cpu_num = 8
+phys_cpu_ids = [0x000, 0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700]
+
+[kernel]
+entry_point = 0x2_4008_0000
+kernel_load_addr = 0x2_4008_0000
+kernel_path = "/guest/linux/orangepi-5-plus"
+dtb_load_addr = 0x2_4000_0000
+cmdline = """\
+  root=/dev/mmcblk0p2 ro rootwait rootfstype=ext4 fsck.mode=skip \
+  earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 loglevel=1 \
+  cpuidle.off=1 clk_ignore_unused rodata=off init=/bin/sh devtmpfs.mount=1 cma=128M \
+  -- -c "/usr/bin/setsid --fork --wait --ctty /bin/sh -i </dev/ttyS2 >/dev/ttyS2 2>&1; exec /bin/sh -i"\
+"""
+memory_regions = [
+  [0xb000_0000, 0x1000_0000, 0x7, 2],
+  [0xc000_0000, 0x3000_0000, 0x7, 2],
+  [0x2_4000_0000, 0x4000_0000, 0x7, 1],
+]
+
+[devices]
+passthrough = []
+disabled = [{ path = "/mmc@fe2c0000" }]

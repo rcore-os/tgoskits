@@ -1,0 +1,4 @@
+features = ["ax-driver/rockchip-sdhci"]
+target = "aarch64-unknown-none-softfloat"
+log = "Error"
+vm_configs = ["apps/axvisor/normal/componentized-kernel/virtualization-overhead-test/linux-smp8-native-cpufreq.toml"]
