@@ -1,0 +1,453 @@
+import { useEffect, useState, lazy, Suspense } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  LayoutDashboard,
+  Workflow,
+  Monitor,
+  Activity,
+  FileCheck2,
+  GitBranch,
+  Layers3,
+  ArrowUpRight,
+  ChevronRight,
+} from "lucide-react";
+import * as Dialog from "@radix-ui/react-dialog";
+import { api, status, download, type State, type Job } from "./model";
+import Device from "./Device";
+import "./style.css";
+const Flow = lazy(() => import("./Flow"));
+const pages = ["项目总览", "流程进展", "设备控制", "动态记录", "验收报告"];
+const icons = [LayoutDashboard, Workflow, Monitor, Activity, FileCheck2];
+function App() {
+  const [auth, login] = useState(!!sessionStorage.studio),
+    [err, error] = useState(""),
+    [s, load] = useState<State>(),
+    [jobs, setJobs] = useState<Job[]>([]),
+    [online, connect] = useState(false),
+    [sync, signal] = useState(false);
+  const [page, go] = useState(Number(sessionStorage.page) || 0),
+    [plan, pick] = useState(sessionStorage.plan || ""),
+    [selected, set] = useState<string[]>(
+      JSON.parse(sessionStorage.selection || "[]"),
+    ),
+    [job, target] = useState(""),
+    [filter, query] = useState("");
+  useEffect(() => {
+    sessionStorage.page = page;
+    sessionStorage.plan = plan;
+    sessionStorage.selection = JSON.stringify(selected);
+  }, [page, plan, selected]);
+  useEffect(() => {
+    if (!auth) return;
+    const ctl = new AbortController(),
+      quit = () => {
+        login(false);
+        load(undefined);
+        setJobs([]);
+      };
+    window.addEventListener("unpaired", quit);
+    async function stream() {
+      while (!ctl.signal.aborted)
+        try {
+          const reader = (
+            await api("events", undefined, ctl.signal)
+          ).body!.getReader();
+          while (!(await reader.read()).done) {
+            load(await (await api("state", undefined, ctl.signal)).json());
+            signal(true);
+          }
+        } catch {
+          signal(false);
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+    }
+    stream();
+    return () => {
+      ctl.abort();
+      window.removeEventListener("unpaired", quit);
+    };
+  }, [auth]);
+  useEffect(() => {
+    if (!auth || !s || !(page === 2 || s.links.length)) return;
+    let off = false;
+    async function poll() {
+      try {
+        const data = await (await api("jobs")).json();
+        if (!off) {
+          setJobs(
+            data.items.sort(
+              (a: Job, b: Job) => b.project.started - a.project.started,
+            ),
+          );
+          connect(true);
+        }
+      } catch {
+        connect(false);
+      }
+      if (!off) setTimeout(poll, page === 2 ? 260 : 4000);
+    }
+    poll();
+    return () => {
+      off = true;
+    };
+  }, [auth, page, !!s, !!s?.links.length]);
+  if (!auth)
+    return (
+      <Dialog.Root open>
+        <Dialog.Content className="login">
+          <Dialog.Title>TGOS Studio</Dialog.Title>
+          <Dialog.Description>输入此工作区的一次性配对码</Dialog.Description>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const r = await fetch("/api/pair", {
+                method: "POST",
+                body: String(new FormData(e.currentTarget).get("code")).trim(),
+              });
+              if (!r.ok) return error("配对码无效或已过期");
+              sessionStorage.studio = await r.json();
+              error("");
+              login(true);
+            }}
+          >
+            <input
+              name="code"
+              type="password"
+              required
+              autoComplete="off"
+              placeholder="配对码"
+            />
+            <button className="primary">连接工作区</button>
+            {err}
+          </form>
+        </Dialog.Content>
+      </Dialog.Root>
+    );
+  if (!s) return <p>正在连接工作区…</p>;
+  const p = s.plans.find((x) => x.plan_id === plan) || s.plans[0],
+    all = s.plans.flatMap((t) =>
+      t.steps.map((n) => ({ ...n, plan: t.plan_id })),
+    );
+  const open = (id: string, n?: string) => {
+    pick(id);
+    set(n ? [n] : []);
+    go(1);
+  };
+  const device = (id: string) => {
+    target(id);
+    go(2);
+  };
+  const active = job ? jobs.find((j) => j.job.id === job) : jobs[0];
+  const events = s.events.filter((e) => {
+    const a = all.find((n) => n.id === e.node && n.plan === e.plan);
+    return (
+      page !== 3 ||
+      [
+        e.plan,
+        e.node,
+        e.kind,
+        status[e.kind],
+        e.message,
+        a?.title,
+        a?.stage,
+        ...s.links
+          .filter((l) => l.plan === e.plan && l.node === e.node)
+          .map((l) => l.job),
+      ]
+        .join(" ")
+        .includes(filter)
+    );
+  });
+  const feed = (
+    <div className="feed">
+      {events.slice(0, page === 0 ? 6 : undefined).map((e) => (
+        <button
+          key={e.seq}
+          onClick={() =>
+            open(
+              e.plan,
+              all.some((n) => n.id === e.node && n.plan === e.plan)
+                ? e.node!
+                : undefined,
+            )
+          }
+        >
+          <time>{new Date(e.ts * 1000).toLocaleString("zh-CN")}</time>
+          <label className={e.kind}>{status[e.kind]}</label>
+          <div>
+            <b>
+              {all.find((n) => n.id === e.node && n.plan === e.plan)?.title ||
+                e.plan}
+            </b>
+            <p>{e.message}</p>
+          </div>
+        </button>
+      ))}
+    </div>
+  );
+  return (
+    <div className="app">
+      <nav>
+        <strong className="row">
+          <Layers3 />
+          TGOS Studio
+        </strong>
+        {pages.map((name, i) => {
+          const Icon = icons[i];
+          return (
+            <button
+              key={name}
+              className={page === i ? "active" : ""}
+              onClick={() => go(i)}
+            >
+              <Icon />
+              {name}
+            </button>
+          );
+        })}
+        <small className="mt-auto">
+          WORKSPACE
+          <br />
+          {s.workspace.slice(0, 8)} · :{location.port}
+        </small>
+      </nav>
+      <main>
+        <header className="row">
+          <select
+            aria-label="切换项目"
+            value={s.workspace}
+            onChange={(e) => {
+              const i = s.instances.find((i) => i.id === e.target.value);
+              if (i)
+                window.open(
+                  "http://127.0.0.1:" + i.port + "/",
+                  "_blank",
+                  "noopener",
+                );
+            }}
+          >
+            {s.instances.map((i) => (
+              <option key={i.id} value={i.id}>
+                {i.name} · {i.port}
+              </option>
+            ))}
+          </select>
+          <span className="row branch">
+            <GitBranch />
+            {s.branch || "HEAD"}
+          </span>
+          <small className="ml-auto">{sync ? "● 实时同步" : "正在重连"}</small>
+        </header>
+        <article>
+          <div className="row mb-4">
+            <h1>{pages[page]}</h1>
+            {page === 1 && p && (
+              <select value={p.plan_id} onChange={(e) => open(e.target.value)}>
+                {s.plans.map((t) => (
+                  <option key={t.plan_id} value={t.plan_id}>
+                    {t.plan_id} · v{t.revision}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+          {!p && page !== 2 && (
+            <section>
+              <h3>等待 Agent 创建首个适配计划</h3>
+              <p>告诉 Agent 目标、设备和验收条件，再通过以下命令登记计划。</p>
+              <code>cargo xtask hardware plan create --file plan.json</code>
+            </section>
+          )}
+          {page === 0 && p && (
+            <>
+              <div className="metrics">
+                {[
+                  ["适配计划", s.plans.length],
+                  [
+                    "已完成",
+                    all.filter((n) => n.status === "completed").length +
+                      " / " +
+                      all.length,
+                  ],
+                  [
+                    "正在执行",
+                    all.filter((n) =>
+                      ["running", "verifying"].includes(n.status),
+                    ).length,
+                  ],
+                  [
+                    "需要关注",
+                    all.filter((n) =>
+                      ["blocked", "failed", "waiting"].includes(n.status),
+                    ).length,
+                  ],
+                ].map(([name, value]) => (
+                  <section key={name}>
+                    <small>{name}</small>
+                    <h2>{value}</h2>
+                  </section>
+                ))}
+              </div>
+              <div className="columns">
+                <div>
+                  <h3>适配计划</h3>
+                  {s.plans.map((t) => (
+                    <section className="plan" key={t.plan_id}>
+                      <button
+                        className="row w-full"
+                        onClick={() => open(t.plan_id)}
+                      >
+                        <Workflow />
+                        {t.plan_id}
+                        <small>v{t.revision}</small>
+                        <ArrowUpRight className="ml-auto" />
+                      </button>
+                      <p>{t.goal}</p>
+                      <div className="bars">
+                        {t.steps.map((n) => (
+                          <i key={n.id} className={n.status} title={n.title} />
+                        ))}
+                      </div>
+                      {t.steps
+                        .filter(
+                          (n) =>
+                            !["completed", "pending", "skipped"].includes(
+                              n.status,
+                            ),
+                        )
+                        .map((n) => (
+                          <button
+                            className="task"
+                            key={n.id}
+                            onClick={() => open(t.plan_id, n.id)}
+                          >
+                            <label className={n.status}>
+                              {status[n.status]}
+                            </label>
+                            {n.title}
+                            <ChevronRight className="ml-auto" />
+                          </button>
+                        ))}
+                    </section>
+                  ))}
+                  <h3>调试目标</h3>
+                  {s.plans.map((t) => (
+                    <p key={t.plan_id}>{t.target.identity}</p>
+                  ))}
+                  {jobs.map((j) => (
+                    <button key={j.job.id} onClick={() => device(j.job.id)}>
+                      QEMU · {j.job.id.slice(0, 8)} · {j.job.phase}
+                    </button>
+                  ))}
+                </div>
+                <div>
+                  <h3>最近动态</h3>
+                  {feed}
+                </div>
+              </div>
+            </>
+          )}
+          {p && (page === 1 || plan || selected.length > 0) && (
+            <div
+              className="flow"
+              style={{ display: page === 1 ? "flex" : "none" }}
+            >
+              <Suspense fallback="正在加载流程…">
+                <Flow
+                  key={p.plan_id}
+                  p={p}
+                  s={s}
+                  selected={selected}
+                  set={set}
+                  device={device}
+                />
+              </Suspense>
+            </div>
+          )}
+          {page === 2 && (
+            <>
+              <select
+                aria-label="作业"
+                value={active?.job.id || ""}
+                onChange={(e) => target(e.target.value)}
+              >
+                {!active && <option value="">选择作业</option>}
+                {jobs.map((j) => (
+                  <option key={j.job.id} value={j.job.id}>
+                    QEMU · {j.job.id.slice(0, 8)} · {j.job.phase}
+                  </option>
+                ))}
+              </select>
+              {s.links
+                .filter((l) => l.job === active?.job.id)
+                .map((l) => (
+                  <button
+                    key={l.node + l.plan}
+                    onClick={() => open(l.plan, l.node)}
+                  >
+                    {l.plan} / {l.node}
+                  </button>
+                ))}
+              {online && active ? (
+                <Device key={active.job.id} j={active} />
+              ) : (
+                <p>{online ? "当前没有可用作业" : "设备服务未连接"}</p>
+              )}
+            </>
+          )}
+          {page === 3 && (
+            <>
+              <input
+                placeholder="筛选计划、节点、阶段、作业或状态"
+                value={filter}
+                onChange={(e) => query(e.target.value)}
+              />
+              {feed}
+            </>
+          )}
+          {page === 4 && (
+            <>
+              <div className="row">
+                {["md", "json", "zip"].map((fmt) => (
+                  <button
+                    key={fmt}
+                    onClick={async () =>
+                      download(
+                        "studio." + fmt,
+                        await (await api("export/" + fmt)).blob(),
+                      )
+                    }
+                  >
+                    导出 {fmt.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+              <p>
+                状态由 Agent 更新。关联运行仅提供核查依据，验收以实际证据为准。
+              </p>
+              {all.map((n) => (
+                <section key={n.plan + n.id}>
+                  <small>{n.plan}</small>
+                  <button onClick={() => open(n.plan, n.id)}>
+                    <label className={n.status}>{status[n.status]}</label>
+                    {n.title}
+                  </button>
+                  <p>验收 · {n.acceptance}</p>
+                  <p>进展 · {n.message || "未记录"}</p>
+                  {s.links
+                    .filter((l) => l.node === n.id && l.plan === n.plan)
+                    .map((l) => (
+                      <button key={l.run} onClick={() => device(l.job)}>
+                        运行 · {l.run}
+                      </button>
+                    ))}
+                </section>
+              ))}
+            </>
+          )}
+        </article>
+      </main>
+    </div>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);

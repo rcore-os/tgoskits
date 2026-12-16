@@ -48,8 +48,11 @@ def validate(plan, validator):
         raise ValueError(f"{exc.json_path} {exc.message}") from exc
     steps = index(plan["steps"], "steps")
     facts = index(plan["facts"], "facts")
+    stages = index(plan.get("stages", []), "stages")
     graph = TopologicalSorter()
     for step in plan["steps"]:
+        if "stage" in step and step["stage"] not in stages:
+            raise ValueError(f"未定义阶段 {step['stage']}")
         for field, ids in (("needs", steps), ("requires", facts)):
             bad = set(step[field]) - ids
             if bad:

@@ -42,6 +42,17 @@
         }
       }
     },
+    "stages": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "title"],
+        "properties": {
+          "id": { "$ref": "#/$defs/id" },
+          "title": { "$ref": "#/$defs/text" }
+        }
+      }
+    },
     "steps": {
       "type": "array",
       "minItems": 1,
@@ -52,6 +63,8 @@
         "properties": {
           "id": { "$ref": "#/$defs/id" },
           "title": { "$ref": "#/$defs/text" },
+          "stage": { "$ref": "#/$defs/id" },
+          "replaces": { "$ref": "#/$defs/refs" },
           "needs": {
             "$ref": "#/$defs/refs",
             "description": "依赖的步骤 ID。计划允许前向引用，不允许环。"

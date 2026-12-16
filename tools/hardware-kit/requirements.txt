@@ -1,1 +1,2 @@
 jsonschema>=4.18,<5
+aiohttp>=3.12,<4

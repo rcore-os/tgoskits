@@ -18,11 +18,8 @@ async fn main() -> anyhow::Result<()> {
             cmd
         }
         Some("studio") => {
-            let mut cmd = std::process::Command::new("ostool");
-            cmd.arg("studio").arg("--workspace").arg(root);
-            if args.peek().is_none() {
-                cmd.args(["--listen", "127.0.0.1:7840"]);
-            }
+            let mut cmd = std::process::Command::new("python3");
+            cmd.arg("-B").arg(root.join("tools/hardware-kit/studio.py"));
             cmd
         }
         _ => return axbuild::run().await,
