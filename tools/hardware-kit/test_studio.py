@@ -118,6 +118,10 @@ class WorkspaceTests(unittest.TestCase):
             with zipfile.ZipFile(
                 io.BytesIO(store.export(db, self.wid, "zip"))
             ) as bundle:
+                self.assertIn("debug.bin · 0 B", bundle.read("report.md").decode())
+                self.assertEqual(
+                    json.loads(bundle.read("report.json"))["export_version"], 2
+                )
                 self.assertEqual(
                     [bundle.read(f"evidence/{f['id']}.bin") for f in data["files"]],
                     [b"ok", b""],

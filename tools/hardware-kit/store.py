@@ -268,10 +268,16 @@ def context(db, wid, ref):
 
 def export(db, wid, fmt):
     data = snapshot(db, wid)
+    data["export_version"] = 2
+    data["event_seq"] = data["events"][0]["seq"] if data["events"] else 0
     raw = json.dumps(data, indent=2, ensure_ascii=False).encode()
     if fmt == "json":
         return raw
-    lines = ["# TGOS Studio", wid]
+    lines = [
+        "# TGOS Studio",
+        wid,
+        f"导出 v2 · 事件 {data['event_seq']} · {len(data['files'])} 份文件",
+    ]
     for p in data["plans"]:
         lines.extend(["## " + p["plan_id"], p["goal"]])
         for n in p["steps"]:
@@ -288,7 +294,7 @@ def export(db, wid, fmt):
                 if r["plan"] == p["plan_id"] and r["node"] == n["id"]
             )
             lines.extend(
-                f"{f['name']} · {f['digest']}"
+                f"{f['name']} · {f['size']} B · SHA-256 {f['digest']} · evidence/{f['id']}.bin"
                 for f in data["files"]
                 if f["plan"] == p["plan_id"] and f["node"] == n["id"]
             )

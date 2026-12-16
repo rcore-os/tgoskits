@@ -34,10 +34,10 @@ const types = {
       <Handle type="target" position={Position.Left} />
       <div className="row">
         <i />
-        {String(data.tag)}
+        <span className="truncate">{String(data.tag)}</span>
         <span className="ml-auto">{status[String(data.status)]}</span>
       </div>
-      <strong>{String(data.title)}</strong>
+      <strong title={String(data.title)}>{String(data.title)}</strong>
       <Handle type="source" position={Position.Right} />
     </div>
   ),
@@ -409,12 +409,14 @@ export default function Flow({ p, s, selected, set, device }: Props) {
             >
               <Background color="#344156" gap={22} />
               <Controls showInteractive={false} />
-              <MiniMap
-                pannable
-                zoomable
-                nodeColor="#539f98"
-                maskColor="#0c142187"
-              />
+              {ids.length > 10 && (
+                <MiniMap
+                  pannable
+                  zoomable
+                  nodeColor="#539f98"
+                  maskColor="#0c142187"
+                />
+              )}
             </ReactFlow>
           </div>
         </div>

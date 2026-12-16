@@ -1,5 +1,6 @@
+import * as Dialog from "@radix-ui/react-dialog";
 import { useState } from "react";
-import { FileDown, Paperclip, Monitor, ChevronRight } from "lucide-react";
+import { FileDown, Paperclip, X, Monitor, ChevronRight } from "lucide-react";
 import { api, download, status, type State } from "./model";
 
 type Props = {
@@ -10,6 +11,11 @@ type Props = {
 };
 export function Evidence({ s, plan, node, device }: Props) {
   const [error, fail] = useState("");
+  const [preview, view] = useState<{
+    file: State["files"][number];
+    blob: Blob;
+    text: string;
+  }>();
   const files = s.files.filter((f) => f.plan === plan && f.node === node);
   const runs = s.links.filter((f) => f.plan === plan && f.node === node);
   if (!files.length && !runs.length) return null;
@@ -38,7 +44,21 @@ export function Evidence({ s, plan, node, device }: Props) {
                 (x) => x.toString(16).padStart(2, "0"),
               ).join("");
               if (hash !== f.digest) throw Error("digest mismatch");
-              download(f.name, blob);
+              const bytes = new Uint8Array(
+                await blob.slice(0, 65536).arrayBuffer(),
+              );
+              const text = bytes.includes(0)
+                ? Array.from(bytes.slice(0, 256), (v) =>
+                    v.toString(16).padStart(2, "0"),
+                  ).join(" ")
+                : new TextDecoder().decode(bytes);
+              view({
+                file: f,
+                blob,
+                text:
+                  text +
+                  (blob.size > (bytes.includes(0) ? 256 : 65536) ? "\n…" : ""),
+              });
               fail("");
             } catch {
               fail("下载或校验失败");
@@ -48,9 +68,39 @@ export function Evidence({ s, plan, node, device }: Props) {
           <Paperclip />
           {f.name}
           <small>{f.size} B</small>
-          <FileDown />
         </button>
       ))}
+      {preview && (
+        <Dialog.Root
+          open
+          onOpenChange={(v) => {
+            if (!v) view(undefined);
+          }}
+        >
+          <Dialog.Portal>
+            <Dialog.Overlay className="shade" />
+            <Dialog.Content className="preview">
+              <div className="row">
+                <Dialog.Title>{preview.file.name}</Dialog.Title>
+                <Dialog.Close className="ml-auto" aria-label="关闭预览">
+                  <X />
+                </Dialog.Close>
+              </div>
+              <Dialog.Description>
+                {preview.file.size} B · SHA-256 {preview.file.digest}
+              </Dialog.Description>
+              <pre>{preview.blob.size === 0 ? "空文件" : preview.text}</pre>
+              <button
+                className="primary"
+                onClick={() => download(preview.file.name, preview.blob)}
+              >
+                <FileDown />
+                下载原件
+              </button>
+            </Dialog.Content>
+          </Dialog.Portal>
+        </Dialog.Root>
+      )}
       {error && <output>{error}</output>}
     </div>
   );
@@ -75,7 +125,14 @@ export function Reports({
             onClick={async () => {
               try {
                 download(
-                  "studio." + fmt,
+                  [
+                    s.name,
+                    s.workspace.slice(0, 8),
+                    "v2",
+                    s.events[0]?.seq ?? 0,
+                  ].join("-") +
+                    "." +
+                    fmt,
                   await (await api("export/" + fmt)).blob(),
                 );
                 fail("");

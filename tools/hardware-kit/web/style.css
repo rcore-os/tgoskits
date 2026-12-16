@@ -555,7 +555,7 @@ summary {
 .cardnode {
   width: 220px;
   height: 88px;
-  padding: 13px 15px;
+  padding: 10px 14px;
   background: #172436;
   color: #edf4ff;
   border: 1px solid #3c5067;
@@ -569,12 +569,14 @@ summary {
   flex-wrap: nowrap;
 }
 .cardnode strong {
-  display: block;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   font-size: 16px;
-  margin-top: 9px;
+  line-height: 1.25;
+  margin-top: 5px;
   overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 .cardnode i {
   height: 8px;
@@ -764,4 +766,41 @@ nav strong.row {
 }
 .detail {
   scrollbar-width: thin;
+}
+
+.cardnode .ml-auto {
+  flex-shrink: 0;
+}
+.shade {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background: #030912bd;
+}
+.preview {
+  position: fixed;
+  z-index: 31;
+  inset: 50% auto auto 50%;
+  transform: translate(-50%, -50%);
+  width: min(760px, 94vw);
+  padding: 20px;
+  background: #131e2e;
+  border: 1px solid #35475b;
+  border-radius: 14px;
+}
+.preview h2 {
+  font-size: 18px;
+  word-break: break-all;
+}
+.preview p {
+  font: 12px/1.6 monospace;
+}
+.preview pre {
+  height: auto;
+  min-height: 80px;
+  max-height: 52dvh;
+  margin: 15px 0;
+}
+.preview .primary {
+  margin-left: auto;
 }
