@@ -99,9 +99,15 @@ impl Location {
             let key = child.mount_key();
             let next = child.mountpoint.children.lock().get(&key).cloned();
             let Some(mount) = next else { break };
-            if domain.namespace_epoch() != epoch {
+            // The prefix already proves the covered dentry. Check only the
+            // attachment we just crossed, including stacked and bind roots.
+            if domain.namespace_epoch() != epoch
+                || !alloc::sync::Arc::ptr_eq(domain, mount.domain())
+                || !mount.anchor.lock().as_ref()?.covered.ptr_eq(&child.entry)
+            {
                 return None;
             }
+            mount.root.validate_binding().ok()?;
             child = mount.root_location();
         }
         domain.confirms_epoch(epoch).then_some(child)

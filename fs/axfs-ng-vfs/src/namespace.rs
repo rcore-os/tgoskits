@@ -157,12 +157,17 @@ impl VfsDomain {
     /// Samples the version before path selection. Only wait for a writer
     /// if it is already publishing. This grants no access to backend state.
     pub fn stable_epoch(&self) -> u64 {
-        let epoch = self.namespace_epoch();
-        if epoch & 1 == 0 {
-            epoch
-        } else {
-            self.read_namespace().epoch()
+        // A short publication may finish while we sample. Do not join
+        // the sleep queue just to read a version, but bound the wait for
+        // preempted writers and backends that need I/O.
+        for _ in 0..128 {
+            let epoch = self.namespace_epoch();
+            if epoch & 1 == 0 {
+                return epoch;
+            }
+            core::hint::spin_loop();
         }
+        self.read_namespace().epoch()
     }
 
     /// Finishes an optimistic observation begun at an even epoch. This
@@ -184,6 +189,9 @@ impl VfsDomain {
 
     /// Opens a query only if the observed epoch is still current.
     pub fn read_if_epoch(&self, expected: u64) -> VfsResult<NamespaceRead<'_>> {
+        if self.namespace_epoch() != expected {
+            return Err(VfsError::WouldBlock);
+        }
         let read = self.read_namespace();
         if read.epoch() != expected {
             return Err(VfsError::WouldBlock);
@@ -202,6 +210,9 @@ impl VfsDomain {
     ///
     /// A failure does not mark a write in progress or advance the epoch.
     pub fn write_if_epoch(&self, expected: u64) -> VfsResult<NamespaceWrite<'_>> {
+        if self.namespace_epoch() != expected {
+            return Err(VfsError::WouldBlock);
+        }
         let guard = self.namespace.lock();
         let epoch = self.namespace_epoch.load(Ordering::Relaxed);
         if epoch != expected {

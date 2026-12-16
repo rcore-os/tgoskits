@@ -257,7 +257,7 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
             .intersects(ResolveFlags::BENEATH | ResolveFlags::IN_ROOT)
     }
 
-    fn root(&self) -> &Location {
+    fn root(&self) -> &'ctx Location {
         if self.scoped() {
             self.context.current_dir()
         } else {
@@ -299,28 +299,27 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
             return Ok(ControlFlow::Continue(selected));
         }
         let followed = self.followed;
-        let prepared = retry_walk(self.flags, || {
+        let target = retry_walk(self.flags, || {
             self.followed = followed;
-            let prepared = self.prepare(path, WalkIntent::lookup(follow_final))?;
+            let (start, epoch, target) = self.select(path, WalkIntent::lookup(follow_final))?;
             // Only ordinary positive lookups can finish optimistically.
             // Open, scoped walks and typed jumps keep their full admission.
-            let domain = prepared.start.mountpoint().domain();
-            if prepared.flags.is_empty()
+            let domain = start.mountpoint().domain();
+            if self.flags.is_empty()
                 && self.followed == followed
                 && self.stable_prefix
-                && matches!(prepared.target, WalkTarget::Existing(_))
-                && domain.confirms_epoch(prepared.epoch)
+                && matches!(target, WalkTarget::Existing(_))
+                && domain.confirms_epoch(epoch)
             {
-                return Ok(prepared);
+                return Ok(target);
             }
-            let read = domain
-                .read_if_epoch(prepared.epoch)
-                .map_err(WalkError::epoch)?;
+            let prepared = self.hold(start, epoch, target);
+            let read = domain.read_if_epoch(epoch).map_err(WalkError::epoch)?;
             prepared.validate_in(read.access())?;
             drop(read);
-            Ok(prepared)
+            Ok(prepared.target)
         })?;
-        match prepared.target {
+        match target {
             WalkTarget::Existing(location) => Ok(ControlFlow::Continue(location)),
             WalkTarget::Missing { .. } => Err(VfsError::NotFound),
             WalkTarget::Terminal(target) => Ok(ControlFlow::Break(target)),
@@ -332,6 +331,26 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
         path: &Path,
         intent: WalkIntent,
     ) -> WalkResult<PreparedPath<T>> {
+        let (start, epoch, target) = self.select(path, intent)?;
+        Ok(self.hold(start, epoch, target))
+    }
+
+    // Only admissions that outlive selection need their own origin references.
+    fn hold(&self, start: &Location, epoch: u64, target: WalkTarget<T>) -> PreparedPath<T> {
+        PreparedPath {
+            start: start.clone(),
+            effective_root: self.root().clone(),
+            flags: self.flags,
+            epoch,
+            target,
+        }
+    }
+
+    fn select(
+        &mut self,
+        path: &Path,
+        intent: WalkIntent,
+    ) -> WalkResult<(&'ctx Location, u64, WalkTarget<T>)> {
         if path.as_str().is_empty() {
             return Err(VfsError::NotFound.into());
         }
@@ -341,14 +360,14 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
         // Absolute requests select the effective root, not the cwd/dirfd.
         // Relative requests retain a covered held start without following its cover.
         let start = if path.is_absolute() {
-            self.root().clone()
+            self.root()
         } else {
-            self.context.current_dir().clone()
+            self.context.current_dir()
         };
-        let domain = start.mountpoint().domain().clone();
+        let domain = start.mountpoint().domain();
         let sampled = domain.stable_epoch();
-        self.stable_prefix = start.has_stable_origin(&domain, sampled)
-            && (start.ptr_eq(self.root()) || self.root().has_stable_origin(&domain, sampled));
+        self.stable_prefix = start.has_stable_origin(domain, sampled)
+            && (start.ptr_eq(self.root()) || self.root().has_stable_origin(domain, sampled));
         let epoch = if self.stable_prefix {
             sampled
         } else {
@@ -379,13 +398,7 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
             }
             other => other?,
         };
-        Ok(PreparedPath {
-            start,
-            effective_root: self.root().clone(),
-            flags: self.flags,
-            epoch,
-            target,
-        })
+        Ok((start, epoch, target))
     }
 
     fn resolve_core(
@@ -447,11 +460,6 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
                         let domain = location.mountpoint().domain();
                         location.prepare_namespace_lookup(name)?;
                         let selected = if let Some(hit) = location.lookup_cached_at(name, epoch) {
-                            if self.stable_prefix
-                                && !Arc::ptr_eq(location.mountpoint(), hit.mountpoint())
-                            {
-                                self.stable_prefix = hit.has_stable_origin(domain, epoch);
-                            }
                             Ok(hit)
                         } else {
                             self.stable_prefix = false;

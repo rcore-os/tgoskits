@@ -44,7 +44,9 @@ pub(crate) fn current_fs_snapshot() -> FsContext {
     // that copy before parking. Writers may sleep, so always bound the wait.
     for _ in 0..16 {
         if let Some(fs) = context.try_lock() {
-            return fs.clone().with_link_resolver(crate::pseudofs::starry_link_resolver);
+            return fs
+                .clone()
+                .with_link_resolver(crate::pseudofs::starry_link_resolver);
         }
         core::hint::spin_loop();
     }
