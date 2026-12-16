@@ -1,8 +1,8 @@
 //! POSIX per-process interval timers (timer_create, timer_settime, etc.)
 
-use alloc::collections::BTreeMap;
 #[cfg(axtest)]
 use alloc::sync::Weak;
+use alloc::{collections::BTreeMap, sync::Arc};
 use core::{
     mem,
     ops::Bound::{Excluded, Included, Unbounded},
@@ -14,13 +14,14 @@ use ax_runtime::hal::time::{NANOS_PER_SEC, monotonic_time_nanos, wall_time};
 use linux_raw_sys::general::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW,
     CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
-    SIGEV_NONE, SIGEV_SIGNAL,
+    SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, SIGEV_THREAD_ID,
 };
 use starry_signal::{SignalInfo, Signo};
 
-#[cfg(axtest)]
-use super::PidIdentity;
-use super::timer::{AlarmChange, AlarmSlot, AlarmTarget, AlarmToken};
+use super::{
+    PidIdentity,
+    timer::{AlarmChange, AlarmSlot, AlarmTarget, AlarmToken},
+};
 use crate::{StarryError, StarryResult, sync::Mutex, time::ClockDeadline};
 
 const EXPIRY_SCAN_BATCH_SIZE: usize = 16;
@@ -59,6 +60,7 @@ impl TimerClockSnapshot {
 
 struct ExpiryOutcome {
     signal: Option<SignalInfo>,
+    thread_target: Option<Arc<PidIdentity>>,
     alarm_change: AlarmChange,
 }
 
@@ -71,7 +73,13 @@ impl ExpiryOutcome {
         if self.alarm_change.is_current_generation()
             && let Some(signal) = self.signal
         {
-            emitter(signal);
+            if let Some(identity) = self.thread_target {
+                if let Some(task) = identity.live_task() {
+                    let _ = super::send_signal_to_task(&task, None, Some(signal));
+                }
+            } else {
+                emitter(signal);
+            }
         }
         self.alarm_change.apply(target);
     }
@@ -111,6 +119,8 @@ struct PosixTimer {
     clock_id: u32,
     /// Signal to deliver on expiry (None for SIGEV_NONE).
     signo: Option<Signo>,
+    /// Stable target generation for SIGEV_THREAD_ID, retained until deletion.
+    thread_target: Option<Arc<PidIdentity>>,
     /// The sigev_value passed by the user at timer_create time.
     /// Delivered back in siginfo_t.si_value on expiry.
     sigev_value: i64,
@@ -168,6 +178,7 @@ impl PosixTimer {
             };
             return Some(ExpiryOutcome {
                 signal,
+                thread_target: self.thread_target.clone(),
                 alarm_change,
             });
         }
@@ -178,6 +189,7 @@ impl PosixTimer {
             // again.
             ExpiryOutcome {
                 signal: None,
+                thread_target: None,
                 alarm_change: self.alarm_slot.replace(Some(self.alarm_deadline())),
             }
         })
@@ -190,6 +202,14 @@ pub struct TimerSpec {
     pub value_nsec: i64,
     pub interval_sec: i64,
     pub interval_nsec: i64,
+}
+
+/// Notification parameters copied from userspace and an already-resolved target.
+pub struct TimerEvent {
+    pub notify: u32,
+    pub signo: i32,
+    pub value: i64,
+    pub thread_target: Option<Arc<PidIdentity>>,
 }
 
 /// Per-process POSIX timer table.
@@ -230,6 +250,17 @@ fn is_valid_clock(clock_id: u32) -> bool {
     )
 }
 
+/// Validates the clock before resolving notification targets, as Linux does.
+pub(crate) fn validate_timer_clock(clock_id: u32) -> StarryResult<()> {
+    if is_supported_timer_clock(clock_id) {
+        Ok(())
+    } else if is_valid_clock(clock_id) {
+        Err(StarryError::OperationNotSupported)
+    } else {
+        Err(StarryError::InvalidInput)
+    }
+}
+
 fn clock_now_ns(clock_id: u32) -> u64 {
     match clock_id {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE => {
@@ -263,24 +294,21 @@ impl PosixTimerTable {
     }
 
     /// Create a new POSIX timer. Returns the timer ID.
-    pub fn create(
-        &self,
-        clock_id: u32,
-        sigev_notify: u32,
-        sigev_signo: i32,
-        sigev_value: i64,
-    ) -> StarryResult<i32> {
-        if !is_supported_timer_clock(clock_id) {
-            if is_valid_clock(clock_id) {
-                return Err(StarryError::OperationNotSupported);
-            } else {
-                return Err(StarryError::InvalidInput);
-            }
-        }
+    pub fn create(&self, clock_id: u32, event: TimerEvent) -> StarryResult<i32> {
+        validate_timer_clock(clock_id)?;
+        let TimerEvent {
+            notify: sigev_notify,
+            signo: sigev_signo,
+            value: sigev_value,
+            thread_target,
+        } = event;
 
         let signo = match sigev_notify {
             SIGEV_NONE => None,
-            SIGEV_SIGNAL => {
+            SIGEV_SIGNAL | SIGEV_THREAD | SIGEV_THREAD_ID => {
+                if sigev_notify == SIGEV_THREAD_ID && thread_target.is_none() {
+                    return Err(StarryError::InvalidInput);
+                }
                 if sigev_signo <= 0 || sigev_signo > 64 {
                     return Err(StarryError::InvalidInput);
                 }
@@ -293,6 +321,7 @@ impl PosixTimerTable {
         let timer = PosixTimer {
             clock_id,
             signo,
+            thread_target,
             sigev_value,
             interval_ns: 0,
             deadline_clock_id: clock_id,
@@ -544,7 +573,15 @@ fn posix_timer_clock_validation_rules_hold_for_test() -> bool {
 #[cfg(axtest)]
 fn posix_timer_active_gate_rules_hold_for_test() -> bool {
     let timers = PosixTimerTable::default();
-    let Ok(id) = timers.create(CLOCK_MONOTONIC, SIGEV_NONE, 0, 0) else {
+    let Ok(id) = timers.create(
+        CLOCK_MONOTONIC,
+        TimerEvent {
+            notify: SIGEV_NONE,
+            signo: 0,
+            value: 0,
+            thread_target: None,
+        },
+    ) else {
         return false;
     };
     if timers.has_armed_timers() {
@@ -593,6 +630,7 @@ fn posix_timer_clock_sampling_rules_hold_for_test() -> bool {
                 clock_id: CLOCK_MONOTONIC,
                 deadline_clock_id: CLOCK_MONOTONIC,
                 signo: None,
+                thread_target: None,
                 sigev_value: 0,
                 interval_ns: 0,
                 deadline_ns: 1,
@@ -618,7 +656,15 @@ fn posix_timer_clock_sampling_rules_hold_for_test() -> bool {
 #[cfg(axtest)]
 fn posix_timer_saturating_timespec_rules_hold_for_test() -> bool {
     let table = PosixTimerTable::default();
-    let Ok(id) = table.create(CLOCK_MONOTONIC, SIGEV_NONE, 0, 0) else {
+    let Ok(id) = table.create(
+        CLOCK_MONOTONIC,
+        TimerEvent {
+            notify: SIGEV_NONE,
+            signo: 0,
+            value: 0,
+            thread_target: None,
+        },
+    ) else {
         return false;
     };
     if table
@@ -659,6 +705,7 @@ fn posix_timer_expiry_batch_rules_hold_for_test() -> bool {
                     clock_id: CLOCK_MONOTONIC,
                     deadline_clock_id: CLOCK_MONOTONIC,
                     signo: Some(Signo::SIGALRM),
+                    thread_target: None,
                     sigev_value: id as i64,
                     interval_ns: 0,
                     deadline_ns: 1,
@@ -699,6 +746,7 @@ fn posix_timer_stale_expiry_signal_is_suppressed_for_test() -> bool {
                 clock_id: CLOCK_MONOTONIC,
                 deadline_clock_id: CLOCK_MONOTONIC,
                 signo: Some(Signo::SIGALRM),
+                thread_target: None,
                 sigev_value: 7,
                 interval_ns: 0,
                 deadline_ns: 1,
