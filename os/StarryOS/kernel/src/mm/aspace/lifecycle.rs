@@ -1086,21 +1086,27 @@ impl MmPin {
         let base_epoch = plan.base_epoch;
         let range_start = plan.range.start;
         let preimage = plan.preimage;
-        let prepared = { AddrSpace::prepare_page_fault_with_pin(plan, Some(self)) };
-        let prepared = match prepared {
+        let prepared = match AddrSpace::prepare_page_fault_with_pin(plan, Some(self)) {
             Ok(prepared) => prepared,
-            Err(result) => {
+            Err(error) => {
                 // A competing fault can retire the old COW owner before
                 // preparation looks it up. An error from that obsolete view
-                // must not become a signal against the replacement mapping.
-                let aspace = self.0.aspace.lock();
-                return if aspace.vm_epoch() != base_epoch
-                    || !preimage.matches(range_start, &aspace.pt)
-                {
-                    FaultResult::Retry
-                } else {
-                    result
+                // must not become a signal against the replacement mapping or
+                // emit a spurious fault-preparation warning.
+                let stale = {
+                    let aspace = self.0.aspace.lock();
+                    aspace.vm_epoch() != base_epoch
+                        || !preimage.matches(range_start, &aspace.pt)
                 };
+                if stale {
+                    trace!(
+                        "retrying stale page fault preparation for {vaddr:?} (epoch={base_epoch:?}): {:?}",
+                        error.result,
+                    );
+                    return FaultResult::Retry;
+                }
+                error.emit_warning();
+                return error.into_fault_result();
             }
         };
         let mut attempt = prepared.into_apply_attempt();
@@ -1908,18 +1914,36 @@ mod tests {
             .plan_page_fault(start, write, pin.0.transparent_huge_page_mode())
             .ok()
             .unwrap();
+        let stale_for_sync = pin
+            .lock()
+            .plan_page_fault(start, write, pin.0.transparent_huge_page_mode())
+            .ok()
+            .unwrap();
         assert!(matches!(
             pin.handle_page_fault_result(start, write),
             FaultResult::Handled
         ));
         let current = pin.lock().pt.query(start).unwrap();
         assert!(current.1.contains(MappingFlags::WRITE));
+        let warnings_before = super::super::page_fault_prepare_warning_count_for_test();
         let result = pin.resolve_page_fault_plan(stale, start);
         assert!(
             matches!(result, FaultResult::Retry),
             "stale COW result: {result:?}"
         );
+        assert_eq!(
+            super::super::page_fault_prepare_warning_count_for_test(),
+            warnings_before
+        );
         assert_eq!(pin.lock().pt.query(start).unwrap(), current);
+        assert!(matches!(
+            AddrSpace::prepare_page_fault(stale_for_sync),
+            Err(FaultResult::Unmapped)
+        ));
+        assert_eq!(
+            super::super::page_fault_prepare_warning_count_for_test(),
+            warnings_before + 1
+        );
 
         {
             let mut space = pin.lock();
@@ -2000,7 +2024,7 @@ mod tests {
         );
         assert!(!pin.handle_page_fault(start, PageFaultFlags::EXECUTE));
         assert!(!pin.handle_page_fault(start + 0x1000, PageFaultFlags::WRITE));
-        let exhausted = AddrSpace::classify_fault_error(false, crate::StarryError::NoMemory);
+        let exhausted = AddrSpace::classify_fault_error(false, &crate::StarryError::NoMemory);
         pin.lock().mutation_gate.mark_needs_repair();
         let quarantined = pin.handle_page_fault_result(start, PageFaultFlags::WRITE);
         // This test did not damage any PTE; release its synthetic quarantine.
