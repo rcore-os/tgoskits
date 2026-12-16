@@ -48,6 +48,42 @@ fn is_text_file_busy(_error: &io::Error) -> bool {
     false
 }
 
+pub(crate) async fn run_process(
+    command: &mut tokio::process::Command,
+    timeout_secs: u64,
+    description: &str,
+) -> anyhow::Result<()> {
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    let mut child = retry_text_file_busy(|| command.spawn())
+        .with_context(|| format!("failed to spawn {description}"))?;
+    let status = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
+        Ok(status) => status.with_context(|| format!("failed to wait for {description}"))?,
+        Err(_) => {
+            child
+                .kill()
+                .await
+                .with_context(|| format!("failed to terminate timed-out {description}"))?;
+            let _ = child.wait().await;
+            bail!("{description} timed out after {timeout_secs} seconds");
+        }
+    };
+    if status.success() {
+        Ok(())
+    } else {
+        bail!("{description} exited with status {status}")
+    }
+}
+
+pub(crate) fn output_tail(text: &str, limit: usize) -> String {
+    text.chars()
+        .rev()
+        .take(limit)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
+}
+
 pub(crate) fn run_cargo_output(
     workspace_root: &Path,
     args: &[String],

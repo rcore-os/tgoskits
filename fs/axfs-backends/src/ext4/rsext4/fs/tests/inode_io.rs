@@ -6,6 +6,78 @@ use axfs_ng_vfs::{FileRangeOperation, NodePermission};
 
 use super::*;
 
+#[test]
+fn prepared_ext4_data_preserves_io_mode_and_open_unlinked_identity() {
+    use ax_fs_ng::file::{FileDataHandle, OpenOptions};
+
+    ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
+        let (_filesystem, root, _) = super::sync_policy::background_mount();
+        let location = root
+            .create(
+                "image",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::default(), 0, 0),
+            )
+            .unwrap();
+        let direct = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .direct(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        direct.write_at(b"disk!".as_slice(), 0).unwrap();
+        let direct_data = FileDataHandle::from_prepared_backing(&direct).unwrap();
+        let cached = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        let cached_data = FileDataHandle::from_prepared_backing(&cached).unwrap();
+        cached_data.write_at(b"cache", 0).unwrap();
+        let mut bytes = [0; 5];
+        // Turning Direct into Cached would read the dirty "cache" bytes.
+        assert_eq!(direct_data.read_at(&mut bytes, 0), Ok(5));
+        assert_eq!(&bytes, b"disk!");
+        cached_data.sync(false).unwrap();
+        assert_eq!(direct_data.read_at(&mut bytes, 0), Ok(5));
+        assert_eq!(&bytes, b"cache");
+        drop((direct, cached, location));
+
+        root.rename("image", &root, "renamed").unwrap();
+        root.unlink("renamed", false).unwrap();
+        let replacement = root
+            .create(
+                "image",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::default(), 0, 0),
+            )
+            .unwrap();
+        replacement
+            .entry()
+            .as_file()
+            .unwrap()
+            .write_at(b"fresh", 0)
+            .unwrap();
+        cached_data.write_at(b"owner", 0).unwrap();
+        cached_data.sync(false).unwrap();
+        assert_eq!(direct_data.read_at(&mut bytes, 0), Ok(5));
+        assert_eq!(&bytes, b"owner");
+        assert_eq!(
+            replacement
+                .entry()
+                .as_file()
+                .unwrap()
+                .read_at(&mut bytes, 0),
+            Ok(5)
+        );
+        assert_eq!(&bytes, b"fresh");
+    });
+}
+
 std::thread_local! {
     static PROBE: RefCell<Option<MutationProbe>> = const { RefCell::new(None) };
 }

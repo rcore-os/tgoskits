@@ -12,6 +12,14 @@ selected as `-t benchmark/<case>`. They stay out of `cargo xtask starry app
 qemu --all`; the equally named QEMU smoke cases that remain in this directory
 keep their original names.
 
+## Harness contributions
+
+StarryOS maintains DeepSeek Harness (DSH), Claude Code and Codex CLI.
+We do not accept other agent harnesses or changes specific to them.
+If another harness exposes a system bug or missing feature, please describe
+the failing system operation in the issue and submit a standalone fix with
+a minimal regression test. See [#3408](https://github.com/rcore-os/tgoskits/issues/3408).
+
 ## Case Layout
 
 ```text
@@ -80,25 +88,6 @@ python3 -m http.server 8000
 ```
 
 See `resource-monitor/README.md` for the demo usage, log export flow, and file format.
-
-## PicoClaw CLI
-
-The `picoclaw-cli` case is an opt-in StarryOS x86_64 QEMU workflow for checking
-PicoClaw compatibility in three stages: offline CLI smoke, online agent request,
-and gateway service smoke. It also provides an interactive StarryOS shell for
-manual PicoClaw use. It prepares local-only release assets and rootfs images
-under `target/picoclaw/` and `target/axbuild/rootfs/`.
-
-```bash
-apps/starry/picoclaw-cli/prepare_picoclaw_rootfs.sh
-cargo xtask starry qemu \
-  --arch x86_64 \
-  --qemu-config apps/starry/picoclaw-cli/qemu-x86_64-picoclaw-offline.toml \
-  --rootfs target/axbuild/rootfs/rootfs-x86_64-picoclaw.img
-```
-
-See `picoclaw-cli/README.md` for the online agent, gateway, and interactive
-flows.
 
 ## K230 KPU NNCase
 
@@ -231,23 +220,6 @@ cargo xtask starry app qemu -t sbcl --arch x86_64
 ```bash
 cargo xtask starry app qemu -t sbcl --arch x86_64 --qemu-config qemu-x86_64-manual.toml
 ```
-
-## jcode
-
-The `jcode` case is an x86_64 QEMU app workflow that downloads the jcode AI coding
-agent from GitHub releases, patches the glibc-linked binary for musl compatibility
-using `patchelf`, builds a glibc stub shared library, and injects everything into
-the app rootfs overlay.
-
-```bash
-apps/starry/jcode/prepare_jcode_rootfs.sh
-cargo xtask starry qemu \
-  --arch x86_64 \
-  --qemu-config apps/starry/jcode/qemu-x86_64.toml \
-  --rootfs target/axbuild/rootfs/rootfs-x86_64-jcode.img
-```
-
-See `jcode/README.md` for interactive usage and troubleshooting.
 
 ## Nginx
 

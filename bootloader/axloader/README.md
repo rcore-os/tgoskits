@@ -1,5 +1,20 @@
 # axloader
 
+RISC-V 使用本地 ESP 启动。x86_64 和 LoongArch64 原生装载器提供下文的网络控制与 OTA。
+
+## RISC-V 本地启动
+
+将 `target/riscv64-unknown-uefi/release/axloader.efi` 安装为
+`EFI/BOOT/BOOTRISCV64.EFI`。同目录放可信的 RISC-V ELF64 内核
+`kernel.elf`，保留符号表及 `efi_pe_entry`、`__rela_dyn_begin`、
+`__rela_dyn_end`。someboot 在固件退出前读取可选的 `cmdline.txt` 和
+`initramfs.cpio`。内核必须与固件提供的设备树和 RISC-V Boot Protocol 兼容。
+装载器只检查 ELF 结构与装载契约，部署时由介质提供方保证内核来源可信。
+
+QEMU 测试使用 EDK II 和独立的只读 ESP，覆盖平坦地址、高地址运行时服务及
+启动栈重定位拒绝。固件文件可用 `--firmware-code` 和 `--firmware-vars` 成对指定。
+RISC-V 只生成装载器，安装时无需 A/B 启动器。网络、OTA 和板卡设备树适配不在此路径中。
+
 ## 1. 网络控制
 
 ### 1.1 设备接口
@@ -62,8 +77,8 @@ HTTP `CloseToken` 只做有界等待；超时后用 `Configure(NULL)` 按 Tcp4 r
 `handoff_stage: http_close_start/http_closed/listener_closed/resources_closed/target_enter`。
 
 `cmdline` 与 `initramfs` 相互独立且都可省略。设备端固定 `TargetSpec` 决定 ELF
-machine、EFI 入口符号和装载约束，状态里的 `arch` 只是开放字符串诊断值；当前只实现
-x86_64 UEFI 和 LoongArch64 UEFI/arceos-efi，不声称有 RISC-V axloader backend。
+machine、EFI 入口符号和装载约束。状态里的 `arch` 仅供诊断。
+HTTP 启动适用于 x86_64 UEFI 和 LoongArch64 UEFI/arceos-efi。RISC-V 从本地 ESP 读取内核。
 axloader 把命令行编码成带 NUL
 结尾的 UCS-2，临时安装到自身 `EFI_LOADED_IMAGE_PROTOCOL.LoadOptions`；没有
 命令行时显式安装空 LoadOptions，避免把 axloader 自身参数传给内核。归档存在时，
@@ -105,7 +120,7 @@ sequenceDiagram
 
 ### 2.1 本次身份与门禁
 
-每次启动的 `serial_id` 是独立 128 位 ID。两个原生 UEFI 目标都优先使用 UEFI RNG，
+每次启动的 `serial_id` 是独立 128 位 ID。两个网络启动目标都优先使用 UEFI RNG，
 缺失时使用固件单调计数和运行时信息派生控制面身份。
 `SerialBeacon::progress()` 每 250 ms 启动 ASCII 身份帧发送，以最多 4 字节的部分写入推进。
 `BootServer` 状态与 UDP 公告关联同一 serial_id 和 epoch；网络确认后停止身份帧。
@@ -139,10 +154,13 @@ and rejects tables larger than 1 MiB.
 
 ## Supported targets
 
-| Architecture | Rust UEFI target | EFI boot filename |
-| --- | --- | --- |
-| `x86_64` | `x86_64-unknown-uefi` | `BOOTX64.EFI` |
-| `loongarch64` | `loongarch64-unknown-uefi` | `BOOTLOONGARCH64.EFI` |
+`cargo xtask axloader build` 按目标选择启动方式。安装时将对应的启动文件放在 ESP 的 `EFI/BOOT/` 下。
+
+| 架构 | UEFI 目标 | 固件启动文件 | 启动方式 |
+| --- | --- | --- | --- |
+| `x86_64` | `x86_64-unknown-uefi` | `BOOTX64.EFI` | A/B 启动器加载网络装载器 |
+| `loongarch64` | `loongarch64-unknown-uefi` | `BOOTLOONGARCH64.EFI` | A/B 启动器加载网络装载器 |
+| `riscv64` | `riscv64-unknown-uefi` | `BOOTRISCV64.EFI` | axloader 直接读取同目录的 `kernel.elf` |
 
 x86_64 and LoongArch64 use the same native UEFI loader code, firmware network
 protocols, HTTP v7/OTA transaction, serial identity and ELF handoff. The device
@@ -160,22 +178,18 @@ LoongArch inherited-handoff mode and never runs ArceOS as loader internals. A
 target uploaded over HTTP is ordinary ELF and must
 complete its own EFI-entry relocation and handoff.
 
-Both native entries disable the firmware watchdog immediately after UEFI
-helper initialization and before OTA, network or SerialIO waits. Firmware BDS
-normally starts a five-minute watchdog around `StartImage`; an unattended
-loader must explicitly cancel it with zero timeout and a non-reserved
-application `WatchdogCode` (`>= 0x10000`). A failed `SetWatchdogTimer` call is
-reported and fails initialization. This does not call `ExitBootServices`; the
-target still owns that transition. The Loongson `V00011003` event from
+固件 BDS 通常在 `StartImage` 时启动五分钟看门狗。原生入口初始化 UEFI helpers 后，
+在等待 OTA、网络或串口之前，使用零超时和应用区 `WatchdogCode`（`>= 0x10000`）
+关闭看门狗。`SetWatchdogTimer` 失败时输出诊断并返回错误。
+`ExitBootServices` 仍由目标内核调用。
+The Loongson `V00011003` event from
 `WatchdogTimerDxe` is a watchdog expiry, not a LoongArch CPU exception.
 
-One firmware controller must expose SNP, IP4Config2, UDP4 service binding and
-TCP4 service binding; broadcast does not prove this bundle. Automatic serial
-identity requires a uniquely selectable UEFI SerialIo device associated with
-ConOut. Missing protocols are reported through ConOut as
-`loader_net_controller[...]`, `loader_tcp4_listen_failed`,
-`loader_serial_probe` and `loader_serial_unavailable`; absence of SerialIo is
-never replaced with a synthetic 115200 identity.
+RISC-V 本地启动无需网络设备。网络启动要求同一固件控制器提供 SNP、IP4Config2、
+UDP4 和 TCP4 服务，广播成功只能证明部分协议可用。自动获取串口身份还要求从
+ConOut 关联的 UEFI SerialIo 设备中唯一选定一个。协议缺失时可在 ConOut 查看
+`loader_net_controller[...]`、`loader_tcp4_listen_failed`、`loader_serial_probe`
+和 `loader_serial_unavailable`。没有 SerialIo 时不会虚构波特率为 115200 的串口身份。
 
 `boot-resources` 可独立于网络、OTA 和交接生产端使用；`efi-handoff` 组合 EFI 与
 资源能力，替代已经删除的 `efi-loader`。普通 EFI 内核消费交接始终随 `cfg(efi)`，
@@ -189,6 +203,8 @@ Use the project task runner:
 
 ```bash
 rustup target add x86_64-unknown-uefi
+cargo xtask axloader build --target riscv64-unknown-uefi --release
+cargo xtask axloader test qemu --target riscv64-unknown-uefi
 cargo xtask axloader build --target x86_64-unknown-uefi --release
 cargo xtask axloader build --target loongarch64-unknown-uefi --release
 cargo xtask clippy --package axloader
@@ -201,6 +217,7 @@ cargo xtask axloader test qemu --target loongarch64-unknown-uefi \
 The outputs are:
 
 ```text
+target/riscv64-unknown-uefi/release/axloader.efi
 target/x86_64-unknown-uefi/release/axloader.efi
 target/x86_64-unknown-uefi/release/axloader-launcher.efi
 target/loongarch64-unknown-uefi/release/axloader.efi
@@ -209,7 +226,7 @@ target/loongarch64-unknown-uefi/release/axloader-launcher.efi
 
 ### Native QEMU verification
 
-`test qemu` uses the same real FAT/OTA/HTTP transaction for both native targets.
+x86_64 和 LoongArch64 的 `test qemu` 复用 FAT、OTA 和 HTTP 事务。RISC-V 直接从 ESP 加载 ELF。
 The Loong profile selects `qemu-system-loongarch64`, `virt`, `la464`, Loong
 UEFI firmware, `BOOTLOONGARCH64.EFI`, and the local LoongArch `TargetSpec`
 whose EFI symbol is `efi_pe_entry`. Its ArceOS smoke target must print `HOST_CMDLINE` and
@@ -288,8 +305,8 @@ MAC 也不是身份认证。若以后要求内核验签，须先让 A/B 都执�
 
 ## Install to removable media
 
-脚本支持 x86_64 与 LoongArch64 的全新安装和旧布局迁移。全新安装适用于已经格式化但没有
-可用架构 launcher 的可写 FAT ESP，不需要旧装载器：
+RISC-V 按本文开头的本地启动布局复制文件。A/B 安装脚本支持 x86_64 和 LoongArch64
+全新安装，旧布局迁移仅适用于 x86_64。全新安装需要已格式化的可写 FAT ESP。
 
 ```bash
 ./bootloader/axloader/scripts/build-install-efi.sh \

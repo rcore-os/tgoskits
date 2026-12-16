@@ -496,7 +496,7 @@ fn prepare_root(
             .root_location(),
     )?;
     if action == RootAction::MountReadOnly {
-        context.root_dir().mountpoint().set_readonly(true);
+        context.root_dir().mountpoint().set_readonly(true)?;
     }
     let mut owners = alloc::vec![filesystem];
     mount_additional_partitions(
@@ -916,9 +916,9 @@ mod tests {
     use core::{any::Any, time::Duration};
 
     use axfs_ng_vfs::{
-        DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps, FileNode, Filesystem,
-        FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, Reference, RegularFileOps,
-        StatFs, VfsResult, WeakDirEntry,
+        DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, Filesystem, FilesystemOps,
+        Metadata, MetadataUpdate, NodeFlags, NodeOps, Reference, RegularFileOps, StatFs, VfsResult,
+        WeakDirEntry,
     };
     use rdif_block::DeviceInfo;
 
@@ -1006,6 +1006,7 @@ mod tests {
     }
 
     struct ReadonlyFs {
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
         root: std::sync::OnceLock<DirEntry>,
         userdata_kind: Option<NodeType>,
         shutdown_name: Option<&'static str>,
@@ -1026,15 +1027,17 @@ mod tests {
 
     impl ReadonlyFs {
         fn new(userdata_kind: Option<NodeType>) -> Arc<Self> {
-            Self::new_with_options(userdata_kind, None, None)
+            Self::new_with_options(crate::filesystem_domain(), userdata_kind, None, None)
         }
 
         fn new_with_options(
+            domain: &Arc<axfs_ng_vfs::VfsDomain>,
             userdata_kind: Option<NodeType>,
             shutdown_name: Option<&'static str>,
             shutdown_log: Option<Arc<std::sync::Mutex<Vec<&'static str>>>>,
         ) -> Arc<Self> {
             let fs = Arc::new(Self {
+                domain: domain.clone(),
                 root: std::sync::OnceLock::new(),
                 userdata_kind,
                 shutdown_name,
@@ -1054,14 +1057,19 @@ mod tests {
         }
 
         fn new_with_shutdown_log(
+            domain: &Arc<axfs_ng_vfs::VfsDomain>,
             name: &'static str,
             shutdown_log: Arc<std::sync::Mutex<Vec<&'static str>>>,
         ) -> Arc<Self> {
-            Self::new_with_options(None, Some(name), Some(shutdown_log))
+            Self::new_with_options(domain, None, Some(name), Some(shutdown_log))
         }
     }
 
     impl FilesystemOps for ReadonlyFs {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
+
         fn name(&self) -> &str {
             "readonly-test"
         }
@@ -1150,7 +1158,11 @@ mod tests {
             Ok(0)
         }
 
-        fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        fn lookup_in(
+            &self,
+            _: axfs_ng_vfs::NamespaceAccess<'_>,
+            name: &axfs_ng_vfs::NameKey,
+        ) -> VfsResult<DirEntry> {
             let name = name.as_str();
             match name {
                 "." => self.this.upgrade().ok_or(VfsError::NotFound),
@@ -1188,7 +1200,7 @@ mod tests {
             }
         }
 
-        fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        fn namespace_mut_ops(&self) -> VfsResult<&dyn axfs_ng_vfs::NamespaceDirMutOps> {
             Err(VfsError::ReadOnlyFilesystem)
         }
     }
@@ -1783,14 +1795,14 @@ mod tests {
             let shutdown_log = Arc::new(std::sync::Mutex::new(Vec::new()));
             let root_fs = Filesystem::new(
                 &domain,
-                ReadonlyFs::new_with_shutdown_log("root", shutdown_log.clone()),
+                ReadonlyFs::new_with_shutdown_log(&domain, "root", shutdown_log.clone()),
             );
             let additional_fs = Filesystem::new(
                 &domain,
-                ReadonlyFs::new_with_shutdown_log("additional", shutdown_log.clone()),
+                ReadonlyFs::new_with_shutdown_log(&domain, "additional", shutdown_log.clone()),
             );
-            let root = crate::mount_initial_filesystem(&domain, &root_fs, "test-root").unwrap();
-            let mountpoint = ensure_mountpoint_dir_result(&root, "/userdata").unwrap();
+            let context = crate::mount_initial_filesystem(&domain, &root_fs, "test-root").unwrap();
+            let mountpoint = ensure_mountpoint_dir_result(context.root_dir(), "/userdata").unwrap();
             #[cfg(feature = "vfs")]
             {
                 let _busy = crate::file::BusyDirtyCachedFile::new();

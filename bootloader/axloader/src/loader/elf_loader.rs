@@ -85,7 +85,7 @@ fn allocate_load_region(
         .ok_or(ElfLoadError::SegmentAddressOverflow)?;
     let request =
         |placement| ResourceRequest::new(ResourceId(1), bytes, UEFI_PAGE_SIZE as u64, placement);
-    match boot_resources::reserve(request(Placement::At(preferred_load_addr))) {
+    match boot_resources::reserve_image(request(Placement::At(preferred_load_addr))) {
         Ok(allocation) => Ok(allocation),
         Err(_) => {
             // Relocatable EFI targets apply their own load bias at entry.
@@ -94,7 +94,7 @@ fn allocate_load_region(
                 preferred_load_addr,
                 page_count
             );
-            boot_resources::reserve(request(Placement::Anywhere))
+            boot_resources::reserve_image(request(Placement::Anywhere))
                 .map_err(|_| ElfLoadError::AllocateFailed)
         }
     }

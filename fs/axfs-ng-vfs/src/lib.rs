@@ -9,6 +9,7 @@ extern crate std;
 mod domain;
 mod fs;
 mod mount;
+mod namespace;
 mod node;
 pub mod path;
 mod policy;
@@ -21,6 +22,7 @@ mod writeback_policy;
 pub use domain::{MountAdmission, VfsDomain};
 pub use fs::*;
 pub use mount::*;
+pub use namespace::{NamespaceAccess, NamespaceRead, NamespaceWrite};
 pub use node::*;
 pub use policy::{AccessPolicy, AllowAllPolicy};
 pub use registry::{
@@ -109,4 +111,4 @@ pub enum VfsError {
 
 pub type VfsResult<T = ()> = Result<T, VfsError>;
 
-pub use ax_sync::{RawSpinLock, RawSpinLockGuard};
+pub use ax_sync::{Mutex as NamespaceMutex, RawSpinLock, RawSpinLockGuard};

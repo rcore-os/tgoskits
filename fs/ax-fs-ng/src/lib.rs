@@ -21,7 +21,7 @@ extern crate log;
 use alloc::sync::Arc;
 
 use ax_lazyinit::OnceLock;
-use axfs_ng_vfs::{Location, VfsDomain};
+use axfs_ng_vfs::VfsDomain;
 pub use axfs_ng_vfs::{VfsError, VfsResult};
 
 pub mod api;
@@ -68,7 +68,7 @@ fn mount_initial_filesystem(
     domain: &Arc<VfsDomain>,
     fs: &axfs_ng_vfs::Filesystem,
     source: &str,
-) -> VfsResult<Location> {
+) -> VfsResult<highlevel::FsContext> {
     info!("  filesystem type: {:?}", fs.name());
 
     // Keep an immutable namespace anchor; the actual root mount can then be
@@ -79,24 +79,21 @@ fn mount_initial_filesystem(
         SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
     });
     let anchor = axfs_ng_vfs::Mountpoint::new_root_with_source(&anchor_fs, "nullfs");
-    anchor.set_readonly(true);
+    anchor.set_readonly(true)?;
     let mp = anchor.root_location().mount_with_source(fs, source)?;
-    Ok(mp.root_location())
+    // The child has only a weak parent link. Capture the namespace before
+    // releasing the last local owner of the anchor.
+    highlevel::FsContext::new(mp.root_location())
 }
 
-fn finish_filesystem_init(fs: axfs_ng_vfs::Filesystem, source: &str) -> Location {
+fn finish_filesystem_init(fs: axfs_ng_vfs::Filesystem, source: &str) {
     let publication = mounts::registry()
         .begin()
         .expect("initial filesystem admission");
-    let root = mount_initial_filesystem(filesystem_domain(), &fs, source)
+    let context = mount_initial_filesystem(filesystem_domain(), &fs, source)
         .expect("initial filesystem mount");
     publication.retain(&fs);
-    highlevel::ROOT_FS_CONTEXT.call_once(|| {
-        highlevel::FsContext::new(root.clone())
-            .expect("initial filesystem root must be live")
-            .into_shared()
-    });
-    root
+    highlevel::ROOT_FS_CONTEXT.call_once(|| context.into_shared());
 }
 
 /// Returns the VFS domain shared by filesystems assembled by this runtime.

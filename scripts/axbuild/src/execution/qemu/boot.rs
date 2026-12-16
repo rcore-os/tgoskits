@@ -66,11 +66,12 @@ pub(super) fn parse_smp_qemu_value(value: &str) -> Option<usize> {
 }
 
 pub(crate) fn apply_timeout_scale(qemu: &mut QemuConfig) {
-    let Some(timeout) = qemu.timeout else {
-        return;
-    };
+    qemu.timeout = qemu.timeout.map(scaled_timeout_secs);
+}
+
+pub(crate) fn scaled_timeout_secs(timeout: u64) -> u64 {
     if timeout == 0 {
-        return;
+        return timeout;
     }
 
     let scale = match std::env::var(TIMEOUT_SCALE_ENV) {
@@ -82,13 +83,13 @@ pub(crate) fn apply_timeout_scale(qemu: &mut QemuConfig) {
                      1",
                     value.trim()
                 );
-                return;
+                return timeout;
             }
         },
-        Err(_) => return,
+        Err(_) => return timeout,
     };
 
-    qemu.timeout = timeout.checked_mul(scale).or(Some(u64::MAX));
+    timeout.saturating_mul(scale)
 }
 
 pub(crate) fn qemu_timeout_summary(qemu: &QemuConfig) -> String {

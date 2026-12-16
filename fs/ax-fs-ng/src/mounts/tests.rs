@@ -13,16 +13,17 @@ use super::*;
 fn shutdown_pins_failed_and_unvisited_owners_and_never_retries_closed_children() {
     let registry = Arc::new(MountRegistry::new());
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let first = test_filesystem("first", &registry, &calls);
-    let middle = test_filesystem("middle", &registry, &calls);
-    let last = test_filesystem("last", &registry, &calls);
+    let domain = VfsDomain::with_mount_admission(Some(registry.clone()));
+    let first = test_filesystem(&domain, "first", &registry, &calls);
+    let middle = test_filesystem(&domain, "middle", &registry, &calls);
+    let last = test_filesystem(&domain, "last", &registry, &calls);
     middle.fail.store(true, Ordering::Release);
     let publication = registry.begin().unwrap();
-    let root = Filesystem::new(crate::filesystem_domain(), first.clone());
+    let root = Filesystem::new(&domain, first.clone());
     publication.retain(&root);
-    let dynamic = Filesystem::new(crate::filesystem_domain(), middle.clone());
+    let dynamic = Filesystem::new(&domain, middle.clone());
     publication.track(&dynamic);
-    publication.retain(&Filesystem::new(crate::filesystem_domain(), last.clone()));
+    publication.retain(&Filesystem::new(&domain, last.clone()));
     // Reusing a mounted volume must not move it past a dependent mount.
     publication.track(&root);
     let middle_lifetime = Arc::downgrade(&middle);
@@ -63,7 +64,7 @@ fn publication_excludes_shutdown_and_preparation_excludes_real_mounts() {
     });
     let target = Mountpoint::new_root(&anchor).root_location();
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let late = Filesystem::new(&domain, test_filesystem("late", &registry, &calls));
+    let late = Filesystem::new(&domain, test_filesystem(&domain, "late", &registry, &calls));
     let publication = registry.begin().unwrap();
     assert_eq!(
         registry.shutdown(|| panic!("raced publication")),
@@ -91,6 +92,7 @@ fn publication_excludes_shutdown_and_preparation_excludes_real_mounts() {
 }
 
 struct ShutdownFilesystem {
+    domain: Arc<axfs_ng_vfs::VfsDomain>,
     name: &'static str,
     fail: AtomicBool,
     registry: Weak<MountRegistry>,
@@ -98,11 +100,13 @@ struct ShutdownFilesystem {
 }
 
 fn test_filesystem(
+    domain: &Arc<VfsDomain>,
     name: &'static str,
     registry: &Arc<MountRegistry>,
     calls: &Arc<Mutex<Vec<&'static str>>>,
 ) -> Arc<ShutdownFilesystem> {
     Arc::new(ShutdownFilesystem {
+        domain: domain.clone(),
         name,
         fail: AtomicBool::new(false),
         registry: Arc::downgrade(registry),
@@ -111,6 +115,10 @@ fn test_filesystem(
 }
 
 impl FilesystemOps for ShutdownFilesystem {
+    fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+        &self.domain
+    }
+
     fn name(&self) -> &str {
         self.name
     }
