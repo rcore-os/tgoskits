@@ -276,7 +276,7 @@ impl Axvisor {
             let build_group = &build_groups[case_artifact.build_group_index];
             let case = case_artifact.case;
             let case_name = &case.case.case.name;
-            crate::progress::report(&case_name, "running", total);
+            crate::progress::report(case_name, "running", total);
             println!("[{completed}/{total}] axvisor qemu {case_name}");
 
             let case_started = Instant::now();
@@ -338,12 +338,12 @@ impl Axvisor {
             let duration = case_started.elapsed();
             match result {
                 Ok(()) => {
-                    crate::progress::report(&case_name, "passed", total);
+                    crate::progress::report(case_name, "passed", total);
                     println!("ok: {case_name} ({duration:.2?})");
                     summary.pass_with_detail(case_name, format!("{duration:.2?}"));
                 }
                 Err(err) => {
-                    crate::progress::report(&case_name, "failed", total);
+                    crate::progress::report(case_name, "failed", total);
                     eprintln!("failed: {}: {err:#}", case_name);
                     summary.fail_with_detail(case_name, format!("{duration:.2?}"));
                 }
