@@ -27,3 +27,22 @@ impl CoreCapabilities {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unimplemented_generation_advertises_no_operations() {
+        let caps = CoreCapabilities::detect(
+            RgaVersion::Rga3,
+            RgaHardwareVersion {
+                raw: 0,
+                major: 0,
+                minor: 0,
+            },
+        );
+        assert!(!(caps.copy || caps.fill || caps.resize || caps.csc));
+        assert_eq!(caps.max_dimension, 0);
+    }
+}
