@@ -114,28 +114,20 @@ fn tree_removes_stale_initrd_when_no_ramdisk_is_present() {
 }
 
 #[test]
-fn explicit_cmdline_replaces_host_bootargs() {
-    let mut tree = FdtTree::from_bytes(&sample_dtb()).unwrap();
-
-    tree.patch_chosen(
-        None,
-        Some(
-            "root=/dev/mmcblk0p2 rw console=ttyAMA2,1500000 earlycon=pl011,mmio32,0xfeb50000 \
-             rootwait",
-        ),
-    )
-    .unwrap();
-    let bytes = tree.finish();
-    let reparsed = Fdt::from_bytes(&bytes).unwrap();
-    let chosen = reparsed.get_by_path("/chosen").unwrap();
-
-    assert_eq!(
-        chosen.as_node().get_property("bootargs").unwrap().as_str(),
-        Some(
-            "root=/dev/mmcblk0p2 rw console=ttyAMA2,1500000 earlycon=pl011,mmio32,0xfeb50000 \
-             rootwait fsck.repair=yes"
-        )
-    );
+fn explicit_cmdline_replaces_host_bootargs_and_preserves_root_mode() {
+    for mode in ["ro", "rw"] {
+        let mut tree = FdtTree::from_bytes(&sample_dtb()).unwrap();
+        let cmdline = format!("root=/dev/mmcblk0p2 {mode} console=ttyAMA2,1500000 rootwait");
+        tree.patch_chosen(None, Some(&cmdline)).unwrap();
+        let bytes = tree.finish();
+        let reparsed = Fdt::from_bytes(&bytes).unwrap();
+        let chosen = reparsed.get_by_path("/chosen").unwrap();
+        let expected = format!("{cmdline} fsck.repair=yes");
+        assert_eq!(
+            chosen.as_node().get_property("bootargs").unwrap().as_str(),
+            Some(expected.as_str())
+        );
+    }
 }
 
 #[test]

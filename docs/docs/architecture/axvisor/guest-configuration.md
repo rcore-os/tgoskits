@@ -124,6 +124,8 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 | `cmdline` | 字符串或省略 | `None` | 客户机内核命令行；x86 Linux direct boot 要求提供，不承载宿主 `axvisor.vm_start` 选择器 |
 | `memory_regions` | 四元数组列表 | 空列表 | 客户机内存描述，格式为 `[gpa, size, flags, map_type]` |
 
+生成客户机设备树时，AxVisor 保留 `[kernel].cmdline` 中显式指定的根分区挂载模式（`ro` 或 `rw`）。省略 `cmdline` 并沿用设备树中已有的 `/chosen/bootargs` 时，仍按原有规则将 `ro` 改为 `rw`。
+
 `configured_memory_region_count` 是 `VMKernelConfig` 的运行时辅助字段，带有 `#[serde(skip)]`，不属于 TOML schema。至少一段可用内存、2 MiB 布局对齐、镜像落点等检查发生在 memory/boot prepare；因此 TOML 能解析不代表镜像和内存布局一定可执行。
 
 `memory_regions` 的 `map_type` 使用数字表示：

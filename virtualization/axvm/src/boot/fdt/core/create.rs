@@ -915,7 +915,7 @@ mod tests {
 
         assert_eq!(
             sanitize_bootargs(bootargs),
-            "root=/dev/mmcblk0p2 rw rootwait rootfstype=ext4 fsckfix"
+            "root=/dev/mmcblk0p2 ro rootwait rootfstype=ext4 fsckfix"
         );
     }
 
