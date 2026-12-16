@@ -1,6 +1,7 @@
 mod access;
 mod cache;
 mod handle;
+mod native_resident;
 mod open;
 mod page;
 
@@ -20,7 +21,10 @@ pub use cache::{
 #[cfg(feature = "vfs")]
 pub use cache::{page_cache_reclaim, sync_all_cached_files, sync_filesystem_cached_files};
 pub use handle::{
-    File, FileBackend, FileCursor, MAX_PACKET_RECORD, OpenedFileIo, touch_location_atime,
+    File, FileBackend, FileCursor, FileDataBinding, FileDataHandle, MAX_PACKET_RECORD,
+    OpenedFileIo, touch_location_atime,
 };
+#[cfg(feature = "native-resident")]
+pub use native_resident::resident_file;
 pub use open::{FileFlags, OpenOptions, OpenResult};
 pub use page::{CachedPageBacking, CachedPageBytes, PageCache};

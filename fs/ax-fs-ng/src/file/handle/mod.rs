@@ -4,8 +4,8 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use ax_io::{SeekFrom, prelude::*};
 use axfs_ng_vfs::{
     AtimePolicy, FileExtentMap, FileExtentTarget, FileRangeOperation, InodeMetadataGuard, Location,
-    MetadataUpdate, NodeFlags, NodePermission, NodeType, PreallocationMode, VfsError, VfsResult,
-    path::Path,
+    MetadataUpdate, NodeFlags, NodePermission, NodeType, PinnedLocation, PreallocationMode,
+    VfsError, VfsResult, path::Path,
 };
 use axpoll::{IoEvents, Pollable};
 
@@ -20,7 +20,9 @@ use crate::{
 };
 
 mod backend;
+mod data;
 pub use backend::{FileBackend, MAX_PACKET_RECORD, OpenedFileIo};
+pub use data::{FileDataBinding, FileDataHandle};
 
 /// Provides `std::fs::File`-like interface.
 pub struct File {
@@ -28,6 +30,8 @@ pub struct File {
     inner: FileBackend,
     flags: AtomicU8,
     position: Option<Mutex<u64>>,
+    // Field drop order keeps the lease through backend/owner destruction.
+    mount_lease: Option<PinnedLocation>,
 }
 
 const RELATIME_UPDATE_SECONDS: u64 = 24 * 60 * 60;
@@ -106,7 +110,7 @@ pub(crate) fn clear_file_privs_locked(
 
 /// Updates `mtime` after a logical content modification while holding the inode lock.
 pub(crate) fn touch_file_modified_time_locked(location: &Location, guard: &InodeMetadataGuard<'_>) {
-    if location.is_readonly() {
+    if location.is_readonly() || location.entry().write_timestamps_override() {
         return;
     }
     if let Err(err) = location.update_metadata_locked(
@@ -173,33 +177,16 @@ impl FileCursor<'_> {
     ) -> ax_io::Result<usize> {
         self.file.check_write()?;
         if !self.file.location().node_type().is_device()
-            && let Ok(f) = self.file.access(FileFlags::APPEND)
+            && self.file.access(FileFlags::APPEND).is_ok()
         {
-            if f.location().node_type() == NodeType::RegularFile && !src.is_empty() {
-                f.location().with_inode_lock(|guard| {
-                    let (written, new_size) = f
-                        .append_with_prepare_and_privs(src, preserve_privs, || {
-                            prepare_file_write_locked(f.location(), guard, preserve_privs)
-                        })
-                        .map_err(vfs_error_to_io_error)?;
-                    if written != 0 {
-                        *self.position = new_size;
-                    }
-                    Ok(written)
-                })
-            } else {
-                let (written, new_size) = if preserve_privs {
-                    f.append_preserving_privs(src)
-                } else {
-                    f.append(src)
-                }
+            let (written, new_size) = self
+                .file
+                .append_with_privs(src, preserve_privs)
                 .map_err(vfs_error_to_io_error)?;
-                if written != 0 {
-                    *self.position = new_size;
-                    touch_file_modified_time_unlocked(f.location());
-                }
-                Ok(written)
+            if written != 0 {
+                *self.position = new_size;
             }
+            Ok(written)
         } else {
             self.write_at_current_with_privs(src, preserve_privs)
                 .map_err(vfs_error_to_io_error)
@@ -257,10 +244,27 @@ impl File {
         };
         Self {
             write_access: None,
+            mount_lease: None,
             inner,
             flags: AtomicU8::new(flags.bits()),
             position,
         }
+    }
+
+    /// Builds an open description using the lease from pathname admission.
+    pub(super) fn from_admitted(inner: FileBackend, flags: FileFlags, pin: PinnedLocation) -> Self {
+        debug_assert!(inner.location().ptr_eq(pin.location()));
+        let mut file = Self::new(inner, flags);
+        file.mount_lease = Some(pin);
+        file
+    }
+
+    /// Returns the mount-use lease inherited from pathname admission.
+    ///
+    /// Low-level anonymous/device files built with `new` may have no lease;
+    /// their caller remains responsible for the existing object lifetime.
+    pub fn mount_lease(&self) -> Option<&PinnedLocation> {
+        self.mount_lease.as_ref()
     }
 
     /// Returns the writer lease retained by this open file description.
@@ -482,6 +486,46 @@ impl File {
                 touch_file_modified_time_unlocked(file.location());
             }
             Ok(written)
+        }
+    }
+
+    /// Appends bytes to the end of the file atomically and returns
+    /// `(bytes_written, new_file_size)`.
+    pub fn append_at_end(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
+        self.append_with_privs(src, crate::os::current_has_setid_exemption())
+    }
+
+    /// Appends bytes to the end of the file while preserving `S_ISUID` and
+    /// executable `S_ISGID` bits.
+    pub fn append_at_end_preserving_privs(
+        &self,
+        src: impl Read + IoBuf,
+    ) -> VfsResult<(usize, u64)> {
+        self.append_with_privs(src, true)
+    }
+
+    fn append_with_privs(
+        &self,
+        src: impl Read + IoBuf,
+        preserve_privs: bool,
+    ) -> VfsResult<(usize, u64)> {
+        let file = self.access(FileFlags::WRITE)?;
+        if file.location().node_type() == NodeType::RegularFile && !src.is_empty() {
+            file.location().with_inode_lock(|guard| {
+                file.append_with_prepare_and_privs(src, preserve_privs, || {
+                    prepare_file_write_locked(file.location(), guard, preserve_privs)
+                })
+            })
+        } else {
+            let (written, new_size) = if preserve_privs {
+                file.append_preserving_privs(src)?
+            } else {
+                file.append(src)?
+            };
+            if written != 0 {
+                touch_file_modified_time_unlocked(file.location());
+            }
+            Ok((written, new_size))
         }
     }
 
@@ -727,20 +771,11 @@ mod tests {
 
     use super::*;
 
+    #[derive(Clone)]
     struct TestFilesystem {
-        name: &'static str,
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
         readonly: bool,
     }
-
-    static READONLY_TEST_FILESYSTEM: TestFilesystem = TestFilesystem {
-        name: "readonly-file-drop-test",
-        readonly: true,
-    };
-
-    static WRITABLE_TEST_FILESYSTEM: TestFilesystem = TestFilesystem {
-        name: "writable-file-drop-test",
-        readonly: false,
-    };
 
     #[derive(Default)]
     struct TimestampTracker {
@@ -755,8 +790,12 @@ mod tests {
     }
 
     impl FilesystemOps for TestFilesystem {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
+
         fn name(&self) -> &str {
-            self.name
+            "file-handle-test"
         }
 
         fn is_readonly(&self) -> bool {
@@ -765,7 +804,7 @@ mod tests {
 
         fn root_dir(&self) -> DirEntry {
             test_entry(Arc::new(MetadataTrackingTestFile::new(
-                &READONLY_TEST_FILESYSTEM,
+                self.clone(),
                 Arc::new(TimestampTracker::default()),
             )))
         }
@@ -776,7 +815,7 @@ mod tests {
     }
 
     struct MetadataTrackingTestFile {
-        filesystem: &'static dyn FilesystemOps,
+        filesystem: TestFilesystem,
         tracker: Arc<TimestampTracker>,
         times: std::sync::Mutex<(Duration, Duration, Duration)>,
         read_record_size: Option<usize>,
@@ -785,7 +824,22 @@ mod tests {
     }
 
     impl MetadataTrackingTestFile {
-        fn new(filesystem: &'static dyn FilesystemOps, tracker: Arc<TimestampTracker>) -> Self {
+        fn fixture(readonly: bool) -> Self {
+            Self::new(
+                TestFilesystem {
+                    domain: axfs_ng_vfs::VfsDomain::new(),
+                    readonly,
+                },
+                Arc::new(TimestampTracker::default()),
+            )
+        }
+
+        fn into_location(self) -> Location {
+            let fs = Filesystem::new(&self.filesystem.domain, Arc::new(self.filesystem.clone()));
+            Location::new(Mountpoint::new_root(&fs), test_entry(Arc::new(self)))
+        }
+
+        fn new(filesystem: TestFilesystem, tracker: Arc<TimestampTracker>) -> Self {
             Self {
                 filesystem,
                 tracker,
@@ -840,7 +894,7 @@ mod tests {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            self.filesystem
+            &self.filesystem
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -928,23 +982,9 @@ mod tests {
 
     #[test]
     fn readonly_file_read_skips_metadata_update() {
-        let tracker = Arc::new(TimestampTracker::default());
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "readonly-file-read-test",
-                readonly: true,
-            }),
-        );
-        let mountpoint = Mountpoint::new_root(&filesystem);
-        let location = Location::new(
-            mountpoint,
-            test_entry(Arc::new(MetadataTrackingTestFile::new(
-                &READONLY_TEST_FILESYSTEM,
-                tracker.clone(),
-            ))),
-        );
-
+        let node = MetadataTrackingTestFile::fixture(true);
+        let tracker = node.tracker.clone();
+        let location = node.into_location();
         let file = File::new(FileBackend::new_direct(location), FileFlags::READ);
         let mut byte = [0];
         assert_eq!(file.read(&mut byte[..]).unwrap(), 1);
@@ -955,22 +995,9 @@ mod tests {
 
     #[test]
     fn writable_file_read_updates_atime_immediately_and_not_on_drop() {
-        let tracker = Arc::new(TimestampTracker::default());
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "writable-file-read-test",
-                readonly: false,
-            }),
-        );
-        let mountpoint = Mountpoint::new_root(&filesystem);
-        let location = Location::new(
-            mountpoint,
-            test_entry(Arc::new(MetadataTrackingTestFile::new(
-                &WRITABLE_TEST_FILESYSTEM,
-                tracker.clone(),
-            ))),
-        );
+        let node = MetadataTrackingTestFile::fixture(false);
+        let tracker = node.tracker.clone();
+        let location = node.into_location();
 
         let file = File::new(FileBackend::new_direct(location), FileFlags::READ);
         let mut byte = [0];
@@ -991,23 +1018,21 @@ mod tests {
 
     #[test]
     fn relatime_and_strictatime_follow_linux_mount_policies() {
+        let domain = axfs_ng_vfs::VfsDomain::new();
+        let test_fs = TestFilesystem {
+            domain: domain.clone(),
+            readonly: false,
+        };
         let tracker = Arc::new(TimestampTracker::default());
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "relatime-file-read-test",
-                readonly: false,
-            }),
-        );
+        let filesystem = Filesystem::new(&domain, Arc::new(test_fs.clone()));
         let mountpoint = Mountpoint::new_root(&filesystem);
-        mountpoint.set_mount_options(axfs_ng_vfs::MountOptions {
-            atime: AtimePolicy::Relative,
-            ..Default::default()
-        });
-        let node = Arc::new(MetadataTrackingTestFile::new(
-            &WRITABLE_TEST_FILESYSTEM,
-            tracker.clone(),
-        ));
+        mountpoint
+            .set_mount_options(axfs_ng_vfs::MountOptions {
+                atime: AtimePolicy::Relative,
+                ..Default::default()
+            })
+            .unwrap();
+        let node = Arc::new(MetadataTrackingTestFile::new(test_fs, tracker.clone()));
         let location = Location::new(mountpoint.clone(), test_entry(node.clone()));
         let file = File::new(FileBackend::new_direct(location.clone()), FileFlags::READ);
 
@@ -1063,10 +1088,12 @@ mod tests {
         assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 3);
 
         // Strict atime updates even when atime is newer than mtime/ctime and within 24h.
-        mountpoint.set_mount_options(axfs_ng_vfs::MountOptions {
-            atime: AtimePolicy::Strict,
-            ..Default::default()
-        });
+        mountpoint
+            .set_mount_options(axfs_ng_vfs::MountOptions {
+                atime: AtimePolicy::Strict,
+                ..Default::default()
+            })
+            .unwrap();
         node.set_times(
             Duration::from_secs(999_999),
             Duration::from_secs(100),
@@ -1079,27 +1106,16 @@ mod tests {
 
     #[test]
     fn noatime_mount_skips_atime_update_on_read() {
-        let tracker = Arc::new(TimestampTracker::default());
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "noatime-file-read-test",
-                readonly: false,
-            }),
-        );
-        let mountpoint = Mountpoint::new_root(&filesystem);
-        mountpoint.set_mount_options(axfs_ng_vfs::MountOptions {
-            atime: AtimePolicy::Never,
-            ..Default::default()
-        });
-        let location = Location::new(
-            mountpoint,
-            test_entry(Arc::new(MetadataTrackingTestFile::new(
-                &WRITABLE_TEST_FILESYSTEM,
-                tracker.clone(),
-            ))),
-        );
-
+        let node = MetadataTrackingTestFile::fixture(false);
+        let tracker = node.tracker.clone();
+        let location = node.into_location();
+        location
+            .mountpoint()
+            .set_mount_options(axfs_ng_vfs::MountOptions {
+                atime: AtimePolicy::Never,
+                ..Default::default()
+            })
+            .unwrap();
         let file = File::new(FileBackend::new_direct(location), FileFlags::READ);
         let mut byte = [0];
         assert_eq!(file.read(&mut byte[..]).unwrap(), 1);
@@ -1109,20 +1125,10 @@ mod tests {
 
     #[test]
     fn writable_file_write_and_truncate_update_mtime_only_without_drop_clobber() {
-        let tracker = Arc::new(TimestampTracker::default());
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "writable-file-write-test",
-                readonly: false,
-            }),
-        );
-        let mut node = MetadataTrackingTestFile::new(&WRITABLE_TEST_FILESYSTEM, tracker.clone());
+        let mut node = MetadataTrackingTestFile::fixture(false);
+        let tracker = node.tracker.clone();
         node.allow_plain_writes = true;
-        let location = Location::new(
-            Mountpoint::new_root(&filesystem),
-            test_entry(Arc::new(node)),
-        );
+        let location = node.into_location();
 
         let file = File::new(
             FileBackend::new_direct(location),
@@ -1171,22 +1177,9 @@ mod tests {
 
     #[test]
     fn transfer_locks_each_description_once_in_the_same_order_in_both_directions() {
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "transfer-lock-order-test",
-                readonly: false,
-            }),
-        );
-        let mut node = MetadataTrackingTestFile::new(
-            &WRITABLE_TEST_FILESYSTEM,
-            Arc::new(TimestampTracker::default()),
-        );
+        let mut node = MetadataTrackingTestFile::fixture(false);
         node.packet_record = Some(Arc::new(std::sync::Mutex::new(b"abcdef".to_vec())));
-        let location = Location::new(
-            Mountpoint::new_root(&filesystem),
-            test_entry(Arc::new(node)),
-        );
+        let location = node.into_location();
         let open = || {
             File::new(
                 FileBackend::new_direct(location.clone()),
@@ -1224,22 +1217,9 @@ mod tests {
 
     #[test]
     fn short_transfer_reserves_the_cursor_until_the_consumer_accepts_a_prefix() {
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "short-transfer-test",
-                readonly: true,
-            }),
-        );
-        let mut node = MetadataTrackingTestFile::new(
-            &READONLY_TEST_FILESYSTEM,
-            Arc::new(TimestampTracker::default()),
-        );
+        let mut node = MetadataTrackingTestFile::fixture(true);
         node.packet_record = Some(Arc::new(std::sync::Mutex::new(b"abcdefgh".to_vec())));
-        let location = Location::new(
-            Mountpoint::new_root(&filesystem),
-            test_entry(Arc::new(node)),
-        );
+        let location = node.into_location();
         let file = File::new(FileBackend::new_direct(location), FileFlags::READ);
 
         // Rendezvous inside the write, while six bytes are staged but no
@@ -1268,22 +1248,9 @@ mod tests {
 
     #[test]
     fn direct_read_preserves_progress_before_a_later_error() {
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "direct-read-progress-test",
-                readonly: true,
-            }),
-        );
-        let mut node = MetadataTrackingTestFile::new(
-            &READONLY_TEST_FILESYSTEM,
-            Arc::new(TimestampTracker::default()),
-        );
+        let mut node = MetadataTrackingTestFile::fixture(true);
         node.read_record_size = Some(32);
-        let location = Location::new(
-            Mountpoint::new_root(&filesystem),
-            test_entry(Arc::new(node)),
-        );
+        let location = node.into_location();
         let file = File::new(FileBackend::new_direct(location), FileFlags::READ);
 
         // A first-record error must remain an error and leave the cursor intact.
@@ -1306,22 +1273,9 @@ mod tests {
     #[cfg(feature = "vfs")]
     #[test]
     fn packet_append_rejects_a_complete_invalid_record_without_committing_its_prefix() {
-        let mut node = MetadataTrackingTestFile::new(
-            &WRITABLE_TEST_FILESYSTEM,
-            Arc::new(TimestampTracker::default()),
-        );
+        let mut node = MetadataTrackingTestFile::fixture(false);
         node.packet_record = Some(Arc::new(std::sync::Mutex::new(vec![3])));
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "packet-append-test",
-                readonly: false,
-            }),
-        );
-        let location = Location::new(
-            Mountpoint::new_root(&filesystem),
-            test_entry(Arc::new(node)),
-        );
+        let location = node.into_location();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1469,7 +1423,7 @@ mod tests {
     }
 
     struct PrivClearingTestFile {
-        filesystem: &'static dyn FilesystemOps,
+        filesystem: TestFilesystem,
         mode: std::sync::Mutex<NodePermission>,
         data: std::sync::Mutex<alloc::vec::Vec<u8>>,
         fail_metadata: std::sync::Mutex<Option<VfsError>>,
@@ -1485,7 +1439,7 @@ mod tests {
 
     impl PrivClearingTestFile {
         fn new(
-            filesystem: &'static dyn FilesystemOps,
+            filesystem: TestFilesystem,
             mode: NodePermission,
             data: &[u8],
             writeback_policy: WritebackPolicy,
@@ -1592,7 +1546,7 @@ mod tests {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            self.filesystem
+            &self.filesystem
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -1661,16 +1615,15 @@ mod tests {
 
     #[test]
     fn cached_modification_aborts_before_publishing_when_priv_clearing_fails() {
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "priv-clear-failure-test",
-                readonly: false,
-            }),
-        );
+        let domain = axfs_ng_vfs::VfsDomain::new();
+        let test_fs = TestFilesystem {
+            domain: domain.clone(),
+            readonly: false,
+        };
+        let filesystem = Filesystem::new(&domain, Arc::new(test_fs.clone()));
         let setid_mode = NodePermission::from_bits_truncate(0o6755);
         let node = Arc::new(PrivClearingTestFile::new(
-            &WRITABLE_TEST_FILESYSTEM,
+            test_fs,
             setid_mode,
             b"original",
             axfs_ng_vfs::WritebackPolicy::SYNCHRONOUS,
@@ -1753,23 +1706,22 @@ mod tests {
     }
 
     fn make_priv_race_fixture(
-        name: &'static str,
+        _name: &'static str,
     ) -> (
         Arc<PrivClearingTestFile>,
         Location,
         File,
         crate::file::CachedFile,
     ) {
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name,
-                readonly: false,
-            }),
-        );
+        let domain = axfs_ng_vfs::VfsDomain::new();
+        let test_fs = TestFilesystem {
+            domain: domain.clone(),
+            readonly: false,
+        };
+        let filesystem = Filesystem::new(&domain, Arc::new(test_fs.clone()));
         let setid_mode = NodePermission::from_bits_truncate(0o6755);
         let node = Arc::new(PrivClearingTestFile::new(
-            &WRITABLE_TEST_FILESYSTEM,
+            test_fs,
             setid_mode,
             b"original",
             WritebackPolicy::SYNCHRONOUS,
@@ -1993,15 +1945,14 @@ mod tests {
 
         crate::os::memory::test_support::with_test_page_provider(true, |_| {
             let page_size = 4096;
-            let filesystem = Filesystem::new(
-                crate::filesystem_domain(),
-                Arc::new(TestFilesystem {
-                    name: "multipage-source-err-mtime",
-                    readonly: false,
-                }),
-            );
+            let domain = axfs_ng_vfs::VfsDomain::new();
+            let test_fs = TestFilesystem {
+                domain: domain.clone(),
+                readonly: false,
+            };
+            let filesystem = Filesystem::new(&domain, Arc::new(test_fs.clone()));
             let node = Arc::new(PrivClearingTestFile::new(
-                &WRITABLE_TEST_FILESYSTEM,
+                test_fs,
                 NodePermission::from_bits_truncate(0o0644),
                 &[],
                 WritebackPolicy::default(),

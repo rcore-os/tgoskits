@@ -51,10 +51,12 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
     // Default mounts use AtimePolicy::Relative, which skips updating an atime
     // newer than mtime/ctime (such as u32::MAX below); use Strict to verify
     // implicit direct-read atime updates without forcing a journal commit.
-    root.mountpoint().set_mount_options(MountOptions {
-        atime: AtimePolicy::Strict,
-        ..Default::default()
-    });
+    root.mountpoint()
+        .set_mount_options(MountOptions {
+            atime: AtimePolicy::Strict,
+            ..Default::default()
+        })
+        .unwrap();
     let entry = root
         .create(
             "input",

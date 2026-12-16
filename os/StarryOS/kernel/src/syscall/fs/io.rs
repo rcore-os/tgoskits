@@ -225,7 +225,9 @@ pub fn sys_truncate(
     if length < 0 {
         return Err(StarryError::InvalidInput);
     }
-    let location = ax_fs_ng::vfs::current_fs_context().lock().resolve(&path)?;
+    let cred = current.as_thread().cred();
+    let location =
+        crate::file::current_fs_snapshot().resolve_checked(&path, |dir| cred.check_search(dir))?;
     if location.node_type() == axfs_ng_vfs::NodeType::Directory {
         return Err(StarryError::IsADirectory);
     }
@@ -238,23 +240,7 @@ pub fn sys_truncate(
     if (length as u64) > u32::MAX as u64 * 4096 {
         return Err(StarryError::from(Errno::EFBIG));
     }
-    // Check write permission against current credentials following the
-    // same owner/group/other + root-bypass rules as faccessat2(2).
-    let cred = current.as_thread().cred();
-    if cred.fsuid != 0 {
-        let metadata = location.metadata()?;
-        let (file_uid, file_gid, file_mode) = (metadata.uid, metadata.gid, metadata.mode);
-        let has_write = if cred.fsuid == file_uid {
-            file_mode.contains(NodePermission::OWNER_WRITE)
-        } else if cred.fsgid == file_gid || cred.groups.contains(&file_gid) {
-            file_mode.contains(NodePermission::GROUP_WRITE)
-        } else {
-            file_mode.contains(NodePermission::OTHER_WRITE)
-        };
-        if !has_write {
-            return Err(StarryError::from(Errno::EACCES));
-        }
-    }
+    axfs_ng_vfs::AccessPolicy::check_access(cred.as_ref(), &location, NodePermission::OTHER_WRITE)?;
     // Linux checks write permission before acquiring inode write access.
     let file = OpenOptions::new()
         .write(true)

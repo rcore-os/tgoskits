@@ -3,7 +3,6 @@ use core::{
     mem::{offset_of, size_of},
 };
 
-use ax_fs_ng::vfs::current_fs_context;
 use ax_memory_addr::PAGE_SIZE_4K;
 use axfs_ng_vfs::{AtimePolicy, Location, MountFlags};
 use linux_raw_sys::general::{
@@ -16,8 +15,7 @@ use linux_raw_sys::general::{
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        ResolveAtResult, StatfsIdentity, get_file_like, metadata_to_kstat, resolve_at,
-        resolve_at_checked, resolve_fd,
+        ResolveAtResult, StatfsIdentity, get_file_like, resolve_at, resolve_at_metadata, resolve_fd,
     },
     mm::{UserPtr, VmMutPtr, VmPtr, vm_load_path_string},
 };
@@ -113,7 +111,8 @@ pub fn sys_fstatat(
 
     debug!("sys_fstatat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    let loc = resolve_at(dirfd, path.as_deref(), flags)?;
+    let cred = current.as_thread().cred();
+    let loc = resolve_at_metadata(dirfd, path.as_deref(), flags, &cred)?;
     write_stat(current, statbuf, loc.stat()?.into())?;
 
     Ok(0)
@@ -174,7 +173,8 @@ pub fn sys_statx(
         .transpose()?;
     debug!("sys_statx <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    let resolved = resolve_at(dirfd, path.as_deref(), flags)?;
+    let cred = current.as_thread().cred();
+    let resolved = resolve_at_metadata(dirfd, path.as_deref(), flags, &cred)?;
     let mut status: statx = resolved.stat()?.into();
     if let ResolveAtResult::File(location) = &resolved {
         status.stx_mask |= linux_raw_sys::general::STATX_MNT_ID;
@@ -227,10 +227,7 @@ pub fn sys_faccessat2(
     } else {
         current_cred.for_real_id_access()
     };
-    let file = resolve_at_checked(dirfd, path.as_deref(), flags, |directory| {
-        let metadata = metadata_to_kstat(&directory.metadata()?);
-        check_dac_access(&cred, &metadata, X_OK).map_err(axfs_ng_vfs::VfsError::from)
-    })?;
+    let file = resolve_at_metadata(dirfd, path.as_deref(), flags, &cred)?;
     if mode == 0 {
         return Ok(0);
     }
@@ -367,7 +364,9 @@ pub fn sys_statfs(
     let path = vm_load_path_string(current, path)?;
     debug!("sys_statfs <= path: {path:?}");
 
-    let location = current_fs_context().lock().resolve(path)?;
+    let cred = current.as_thread().cred();
+    let location =
+        crate::file::current_fs_snapshot().resolve_checked(path, |dir| cred.check_search(dir))?;
     write_statfs(
         current,
         buf,
@@ -608,9 +607,14 @@ pub fn sys_name_to_handle_at(
     } else {
         (flags & AT_EMPTY_PATH) | AT_SYMLINK_NOFOLLOW
     };
-    let loc = resolve_at(dirfd, path.as_deref(), resolve_flags)?
-        .into_file()
-        .ok_or(StarryError::InvalidInput)?;
+    let loc = resolve_at(
+        dirfd,
+        path.as_deref(),
+        resolve_flags,
+        &current.as_thread().cred(),
+    )?
+    .into_file()
+    .ok_or(StarryError::InvalidInput)?;
     let header_ptr = UserPtr::from(handle);
     let mut header = header_ptr.read(current)?;
     let capacity = header.handle_bytes as usize;

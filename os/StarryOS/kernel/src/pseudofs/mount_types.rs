@@ -77,7 +77,7 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
         create_context: || {
             Ok(Box::new(OverlayMount::new(
                 ax_fs_ng::filesystem_domain().clone(),
-                |path| ax_fs_ng::vfs::current_fs_context().lock().resolve(path),
+                resolve_mount_path,
             )))
         },
     },
@@ -95,6 +95,11 @@ static DEVTMPFS: LazyInit<Filesystem> = LazyInit::new();
 static SYSFS: LazyInit<Filesystem> = LazyInit::new();
 static MQUEUE: LazyInit<Filesystem> = LazyInit::new();
 static DEBUGFS: LazyInit<Filesystem> = LazyInit::new();
+
+fn resolve_mount_path(path: &str) -> VfsResult<axfs_ng_vfs::Location> {
+    let cred = current_user_task().as_thread().cred();
+    crate::file::current_fs_snapshot().resolve_checked(path, |dir| cred.check_search(dir))
+}
 
 pub(super) fn register(
     devtmpfs: Filesystem,
@@ -169,7 +174,7 @@ impl MountConfigContext for BlockMount {
             .source
             .filter(|path| !path.is_empty())
             .ok_or(VfsError::InvalidInput)?;
-        let source = ax_fs_ng::vfs::current_fs_context().lock().resolve(path)?;
+        let source = resolve_mount_path(path)?;
         let metadata = source.metadata()?;
         if metadata.node_type != NodeType::BlockDevice {
             return Err(VfsError::NotABlockDevice);
@@ -201,7 +206,7 @@ impl MountConfigContext for NamespaceMount {
             Self::Proc(namespace) => new_procfs(namespace),
             Self::Cgroup(root) => new_cgroup2fs(root),
         };
-        filesystem.set_readonly(request.readonly);
+        filesystem.set_readonly(request.readonly)?;
         Ok(filesystem)
     }
 }
@@ -290,7 +295,7 @@ impl MountConfigContext for MemoryMount {
             owner: Some(self.owner),
             ..Default::default()
         })?;
-        filesystem.set_readonly(request.readonly);
+        filesystem.set_readonly(request.readonly)?;
         Ok(filesystem)
     }
 }
@@ -317,7 +322,7 @@ impl MountConfigContext for DevPtsMount {
 
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let filesystem = new_devptsfs(self.0);
-        filesystem.set_readonly(request.readonly);
+        filesystem.set_readonly(request.readonly)?;
         Ok(filesystem)
     }
 }

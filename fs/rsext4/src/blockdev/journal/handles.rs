@@ -462,10 +462,16 @@ impl<B: BlockIo> Jbd2Dev<B> {
         self.inner.discard_held();
         let mut first_error = None;
         for before in handle.before_images.into_iter().rev() {
-            if let Err(error) = self.inner.write_blocks(&before.1, before.0, 1)
-                && first_error.is_none()
-            {
-                first_error = Some(error);
+            if let Err(error) = self.inner.write_blocks(&before.1, before.0, 1) {
+                // A failed write can still have restored the original bytes.
+                // Verify against the transaction's exact preimage, not a
+                // subsequent lookup that could manufacture a slot identity.
+                let mut current = alloc::vec![0; before.1.len()];
+                let restored = self.read_blocks_uncached(&mut current, before.0, 1).is_ok()
+                    && current.as_slice() == before.1.as_ref();
+                if !restored && first_error.is_none() {
+                    first_error = Some(error);
+                }
             }
         }
         self.inner.discard_held();

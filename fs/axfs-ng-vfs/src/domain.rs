@@ -17,6 +17,9 @@ pub struct VfsDomain {
     pub(crate) id: u64,
     filesystem_types: FilesystemRegistry,
     extensions: RawSpinLock<TypeMap>,
+    /// Acquired before topology, native filesystem, and short node locks.
+    pub(crate) namespace: Mutex<()>,
+    pub(crate) namespace_epoch: AtomicU64,
     /// Acquired before node-local locks for topology mutations.
     pub(crate) topology: Mutex<()>,
     topology_version: AtomicU64,
@@ -39,6 +42,8 @@ impl VfsDomain {
             id,
             filesystem_types: FilesystemRegistry::new(),
             extensions: RawSpinLock::new(TypeMap::new()),
+            namespace: Mutex::new(()),
+            namespace_epoch: AtomicU64::new(0),
             topology: Mutex::new(()),
             topology_version: AtomicU64::new(1),
             next_filesystem_id: AtomicU64::new(1),

@@ -15,6 +15,16 @@ pub const MAX_PACKET_RECORD: usize = 1 << 17;
 
 /// I/O selected when an operating system opens a special inode.
 pub trait OpenedFileIo: Send + Sync {
+    /// Captures an already established immutable data binding.
+    ///
+    /// Never return an endpoint that may acquire or switch its backing later.
+    /// Retain this open's actual lifetime lease in the returned handle; default
+    /// providers cannot certify this contract. Preparation may take a binding
+    /// lock, but subsequent handle I/O must not enter it or resolve paths.
+    fn prepare_data(self: Arc<Self>) -> VfsResult<super::FileDataHandle> {
+        Err(VfsError::OperationNotSupported)
+    }
+
     fn len(&self) -> VfsResult<u64>;
     fn is_empty(&self) -> VfsResult<bool> {
         self.len().map(|len| len == 0)

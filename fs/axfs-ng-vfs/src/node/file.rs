@@ -57,6 +57,21 @@ pub struct FileExtentMap {
 }
 
 pub trait RegularFileOps: NodeOps {
+    /// Pins this native file's data owner without resolving a name.
+    ///
+    /// The returned node must be this exact object. Its native length, data,
+    /// writeback-policy and sync operations must use held state, never pathname
+    /// lookup, namespace mutation, or implicit copy-up. This does not certify
+    /// the filesystem's underlying device stack: a consumer that nests I/O must
+    /// separately retain and validate that stack's prepared backing leases.
+    ///
+    /// Layered files must first prepare their actual backing at a higher layer,
+    /// then pin that backing instead of returning a pathname-aware wrapper.
+    /// Unknown providers are deliberately unsupported.
+    fn pin_data(self: Arc<Self>) -> VfsResult<FileNode> {
+        Err(VfsError::OperationNotSupported)
+    }
+
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
 

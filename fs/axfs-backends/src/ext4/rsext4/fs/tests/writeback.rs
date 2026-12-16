@@ -406,28 +406,34 @@ fn direct_ext4_read_honors_mount_atime_policies() {
     };
 
     // Never: direct read must leave atime untouched even when mtime >= atime.
-    mount.set_mount_options(MountOptions {
-        atime: AtimePolicy::Never,
-        ..Default::default()
-    });
+    mount
+        .set_mount_options(MountOptions {
+            atime: AtimePolicy::Never,
+            ..Default::default()
+        })
+        .unwrap();
     let mut buf = [0u8; 5];
     assert_eq!(open_direct().read_at(&mut buf[..], 0).unwrap(), 5);
     assert_eq!(&buf, b"hello");
     assert_eq!(location.metadata().unwrap().atime, fresh_atime);
 
     // Relative with fresh atime (> mtime, > ctime, < 24h old): direct read must skip atime.
-    mount.set_mount_options(MountOptions {
-        atime: AtimePolicy::Relative,
-        ..Default::default()
-    });
+    mount
+        .set_mount_options(MountOptions {
+            atime: AtimePolicy::Relative,
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(open_direct().read_at(&mut buf[..], 0).unwrap(), 5);
     assert_eq!(location.metadata().unwrap().atime, fresh_atime);
 
     // Strict: direct read updates atime without altering ctime.
-    mount.set_mount_options(MountOptions {
-        atime: AtimePolicy::Strict,
-        ..Default::default()
-    });
+    mount
+        .set_mount_options(MountOptions {
+            atime: AtimePolicy::Strict,
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(open_direct().read_at(&mut buf[..], 0).unwrap(), 5);
     let after_strict = location.metadata().unwrap();
     assert_ne!(after_strict.atime, fresh_atime);
@@ -602,26 +608,30 @@ fn symlink_read_link_honors_mount_atime_policies() {
     assert_eq!(location.metadata().unwrap().atime, fresh_atime);
 
     // Never (noatime): VFS-controlled atime helper must leave atime untouched.
-    mount.set_mount_options(MountOptions {
-        atime: AtimePolicy::Never,
-        ..Default::default()
-    });
+    mount
+        .set_mount_options(MountOptions {
+            atime: AtimePolicy::Never,
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(location.read_link().unwrap(), "target");
     ax_fs_ng::file::touch_location_atime(&location);
     assert_eq!(location.metadata().unwrap().atime, fresh_atime);
 
     // Read-only mount: even under Strict policy, atime must stay untouched.
-    mount.set_mount_options(MountOptions {
-        atime: AtimePolicy::Strict,
-        ..Default::default()
-    });
-    mount.set_readonly(true);
+    mount
+        .set_mount_options(MountOptions {
+            atime: AtimePolicy::Strict,
+            ..Default::default()
+        })
+        .unwrap();
+    mount.set_readonly(true).unwrap();
     assert_eq!(location.read_link().unwrap(), "target");
     ax_fs_ng::file::touch_location_atime(&location);
     assert_eq!(location.metadata().unwrap().atime, fresh_atime);
 
     // Writable mount under Strict: VFS-controlled atime helper advances atime without changing ctime.
-    mount.set_readonly(false);
+    mount.set_readonly(false).unwrap();
     assert_eq!(location.read_link().unwrap(), "target");
     ax_fs_ng::file::touch_location_atime(&location);
     let after_strict = location.metadata().unwrap();
