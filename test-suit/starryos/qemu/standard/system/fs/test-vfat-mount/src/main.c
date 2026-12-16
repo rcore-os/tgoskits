@@ -57,7 +57,7 @@ static void make_volume(int fd)
     boot[13] = 1;                   /* sectors per cluster */
     put_u16(boot + 14, 1);           /* reserved boot sector */
     boot[16] = 2;                   /* number of FAT copies */
-    put_u16(boot + 17, 16);         /* fixed root directory entries */
+    put_u16(boot + 17, 16);          /* fixed root directory entries */
     put_u16(boot + 19, sectors);
     boot[21] = 0xf8;                 /* fixed media */
     put_u16(boot + 22, fat_sectors);
@@ -205,6 +205,18 @@ int main(void)
             "failed rename preserves the open VFAT file");
     require(fstatat(dir, "value.txt", &after, 0) == 0 && after.st_ino == before.st_ino,
             "failed rename preserves the source name and identity");
+    require(mkdirat(dir, "child", 0700) == 0, "create VFAT subdirectory");
+    int child = openat(dir, "child", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    require(child >= 0, "open VFAT subdirectory");
+    errno = 0;
+    require(renameat(dir, "child", dir, too_long_for_root) == -1 &&
+                (errno == EIO || errno == ENOSPC),
+            "reject an oversized directory rename");
+    char entries[512];
+    require(syscall(SYS_getdents64, child, entries, sizeof entries) > 0,
+            "failed rename preserves the open VFAT directory");
+    require(close(child) == 0 && unlinkat(dir, "child", AT_REMOVEDIR) == 0,
+            "remove original directory after failed rename");
     require(renameat(dir, "VALUE.TXT", dir, "long filename.txt") == 0,
             "rename an open VFAT file");
     int replacement = openat(dir, "value.txt", O_CREAT | O_EXCL | O_RDWR, 0600);
