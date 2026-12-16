@@ -791,6 +791,86 @@ fn wait_tty_read<T>(
     }
 }
 
+/// A write sink over the submitting process's captured address space and user
+/// segments (the AIO worker runs on a kernel thread without the submitter's
+/// `UserTaskRef`).
+///
+/// Copies are probed one page at a time under one address-space lock, so a
+/// copy fault stops the transfer at the fault point and the copied prefix is
+/// reported as a short write — the tty read path then commits only the
+/// delivered prefix, exactly like the synchronous `copy_to_iter` flow. A
+/// fault before the first byte of a write is `BadAddress`.
+struct AioUserDst<'a> {
+    aspace: &'a MmPin,
+    segments: &'a [UserSegment],
+    /// Bytes already consumed across the segments.
+    offset: usize,
+}
+
+impl AioUserDst<'_> {
+    fn total(&self) -> usize {
+        self.segments.iter().map(|segment| segment.len).sum()
+    }
+}
+
+impl ax_io::Write for AioUserDst<'_> {
+    fn write(&mut self, buf: &[u8]) -> ax_io::Result<usize> {
+        let mut guard = self.aspace.lock();
+        let mut count = 0usize;
+        let mut seg_start = 0usize;
+        for segment in self.segments {
+            let seg_end = seg_start + segment.len;
+            let cursor = self.offset + count;
+            if cursor >= seg_end {
+                seg_start = seg_end;
+                continue;
+            }
+            let mut pos = cursor.max(seg_start) - seg_start;
+            while pos < segment.len && count < buf.len() {
+                let addr = VirtAddr::from(segment.start.as_usize() + pos);
+                // mprotect-level faults are page-granular; probing per page
+                // keeps the partial-write boundary at the faulting page.
+                let page_room = PAGE_SIZE_4K - (addr.as_usize() & (PAGE_SIZE_4K - 1));
+                let len = page_room.min(segment.len - pos).min(buf.len() - count);
+                if !guard.can_access_range(addr, len, MappingFlags::WRITE) {
+                    return if count == 0 {
+                        Err(ax_io::IoError::BadAddress)
+                    } else {
+                        Ok(count)
+                    };
+                }
+                guard
+                    .write(addr, &buf[count..count + len])
+                    .map_err(|_| ax_io::IoError::BadAddress)?;
+                pos += len;
+                count += len;
+            }
+            seg_start = seg_end;
+            if count == buf.len() {
+                break;
+            }
+        }
+        self.offset += count;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> ax_io::Result {
+        Ok(())
+    }
+}
+
+impl ax_io::IoBuf for AioUserDst<'_> {
+    fn remaining(&self) -> usize {
+        self.total() - self.offset
+    }
+}
+
+impl ax_io::IoBufMut for AioUserDst<'_> {
+    fn remaining_mut(&self) -> usize {
+        self.total() - self.offset
+    }
+}
+
 // Execute a positioned read and copy the bytes into the original user buffer.
 fn execute_read(
     context: &AioContext,
@@ -798,23 +878,36 @@ fn execute_read(
     offset: u64,
     dst: &UserBuffer,
 ) -> StarryResult<isize> {
-    let mut data = vec![0; dst.len];
-    let read = if file.tty_read_policy().is_some() {
+    if file.tty_read_policy().is_some() {
         // A tty has no file position; Linux AIO reaches the line discipline
         // through `read_iter`, so honor the same blocking and VMIN/VTIME
         // semantics as a synchronous read instead of issuing one non-blocking
         // pop that reports EAGAIN or a premature short read.
-        let mut data_slice: &mut [u8] = &mut data;
-        if file.nonblocking() {
-            file.inner().read(&mut data_slice)?
+        //
+        // The copy target is the submitter's captured segments, not a kernel
+        // staging Vec: a user-copy fault stops the transfer at the fault point
+        // and the tty read path commits only the delivered prefix, leaving
+        // the rest of the input readable (Linux's `copy_to_iter` advances only
+        // past the copied bytes). The old staging flow consumed the input and
+        // dropped it when `write_user_segments` failed.
+        let mut user_dst = AioUserDst {
+            aspace: &context.aspace,
+            segments: &dst.segments,
+            offset: 0,
+        };
+        let read = if file.nonblocking() {
+            read_tty_with_policy(file, &mut user_dst, |_, operation| {
+                TtyWait::Ready(operation())
+            })?
         } else {
-            read_tty_with_policy(file, &mut data_slice, |deadline, operation| {
+            read_tty_with_policy(file, &mut user_dst, |deadline, operation| {
                 wait_tty_read(context, file, deadline, operation)
             })?
-        }
-    } else {
-        file.inner().read_at(&mut data[..], offset)?
-    };
+        };
+        return Ok(read as isize);
+    }
+    let mut data = vec![0; dst.len];
+    let read = file.inner().read_at(&mut data[..], offset)?;
     write_user_segments(&context.aspace, dst, &data[..read])?;
     Ok(read as isize)
 }
