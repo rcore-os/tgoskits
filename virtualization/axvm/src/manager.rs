@@ -591,6 +591,7 @@ struct RegistryState {
 struct Instance {
     key: VmKey,
     shared: Arc<ControlShared>,
+    guest_owns_cpu_dvfs: bool,
 }
 
 /// AxVM-owned registry and control plane for one hypervisor instance.
@@ -655,12 +656,13 @@ impl VmManager {
     ///
     /// # Errors
     ///
-    /// Returns an error when the identifier is already reserved, the create
-    /// entry is closed, the instance generation is exhausted, or the control
-    /// task cannot be spawned. Failures during resource initialization are
-    /// reported by the returned operation.
+    /// Returns an error when the identifier or requested native CPU DVFS
+    /// ownership is already reserved, the create entry is closed, the instance
+    /// generation is exhausted, or the control task cannot be spawned.
+    /// Failures during resource initialization are reported by the operation.
     pub fn create(&self, plan: VmCreatePlan) -> AxVmResult<VmOperation<VmHandle>> {
         let vm_id = plan.config.id();
+        let guest_owns_cpu_dvfs = plan.boot.config().base.cpu_dvfs.is_guest();
 
         let (shared, operation, completion) = {
             let mut registry = self.registry.lock_unpoisoned();
@@ -675,6 +677,19 @@ impl VmManager {
                 return Err(AxVmError::resource_conflict(
                     "VM instance identifier",
                     std::format!("VM {vm_id} is already registered"),
+                ));
+            }
+            if guest_owns_cpu_dvfs
+                && let Some((&owner, _)) = registry
+                    .entries
+                    .iter()
+                    .find(|(_, instance)| instance.guest_owns_cpu_dvfs)
+            {
+                return Err(AxVmError::resource_conflict(
+                    "native CPU DVFS",
+                    format_args!(
+                        "VM[{vm_id}] requested guest ownership; VM[{owner}] already owns it"
+                    ),
                 ));
             }
             // The atomic only allocates a unique number; registry publication
@@ -704,6 +719,7 @@ impl VmManager {
                 Instance {
                     key,
                     shared: shared.clone(),
+                    guest_owns_cpu_dvfs,
                 },
             );
             (shared, operation, completion)
@@ -1532,6 +1548,7 @@ mod tests {
             Instance {
                 key,
                 shared: shared.clone(),
+                guest_owns_cpu_dvfs: false,
             },
         );
         (registry, shared, exit)
@@ -1824,6 +1841,7 @@ mod tests {
             Instance {
                 key: new_key,
                 shared: new_shared,
+                guest_owns_cpu_dvfs: false,
             },
         );
 

@@ -40,8 +40,13 @@ pub(crate) fn prepare_guest_vm(
     let image_provider = AxvisorBootImageProvider;
     let mut vm_create_config =
         GuestConfig::from_toml(raw_cfg).context("parse VM TOML configuration")?;
-    materialize_guest_cpufreq_tables(&mut vm_create_config, backend.as_ref())?;
     let configured_vm_id = vm_create_config.base.id;
+    if vm_create_config.base.cpu_dvfs.is_guest() && ax_runtime::cpufreq::domain_count().is_some() {
+        bail!(
+            "VM[{configured_vm_id}] cannot own CPU DVFS while the host frequency policy is active"
+        );
+    }
+    materialize_guest_cpufreq_tables(&mut vm_create_config, backend.as_ref())?;
 
     if let Some(path) = crate::guest_images::missing_guest_image(&vm_create_config) {
         bail!("guest image `{path}` does not exist");

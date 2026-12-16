@@ -396,6 +396,29 @@ fn boot_protocol_name(protocol: VMBootProtocol) -> &'static str {
     }
 }
 
+/// Owner of physical CPU frequency and voltage control.
+#[cfg_attr(all(feature = "std", any(windows, unix)), derive(schemars::JsonSchema))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CpuDvfsOwner {
+    /// Keep native frequency control with the host.
+    #[default]
+    Host,
+    /// Expose native frequency control to this guest.
+    Guest,
+}
+
+impl CpuDvfsOwner {
+    /// Whether this configuration claims native CPU DVFS.
+    pub const fn is_guest(&self) -> bool {
+        matches!(self, Self::Guest)
+    }
+
+    fn is_host(&self) -> bool {
+        !self.is_guest()
+    }
+}
+
 /// The configuration structure for the guest VM base info.
 #[cfg_attr(all(feature = "std", any(windows, unix)), derive(schemars::JsonSchema))]
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -412,6 +435,9 @@ pub struct VMBaseConfig {
         schemars(with = "GuestProfile")
     )]
     pub guest_type: GuestProfile,
+    /// Native CPU DVFS owner. Omit to keep control with the host.
+    #[serde(skip_serializing_if = "CpuDvfsOwner::is_host")]
+    pub cpu_dvfs: CpuDvfsOwner,
     // Resources.
     /// The number of virtual CPUs.
     pub cpu_num: usize,
