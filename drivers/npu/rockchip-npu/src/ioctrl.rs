@@ -83,7 +83,7 @@ pub struct RknpuSubmit {
     pub reserved: u32,
     /// 任务基地址
     pub task_base_addr: u64,
-    /// 硬件运行时间
+    /// Elapsed nanoseconds from hardware submission to observed completion.
     pub hw_elapse_time: i64,
     /// RKNPU 核心掩码
     pub core_mask: u32,
@@ -428,7 +428,8 @@ impl Rknpu {
         tasks: &mut [RknpuTask],
         clock: &mut impl FnMut() -> u64,
     ) -> Result<(), RknpuError> {
-        let deadline = SubmitDeadline::from_timeout(clock(), args.timeout);
+        let start_ns = clock();
+        let deadline = SubmitDeadline::from_timeout(start_ns, args.timeout);
         for state in states.iter_mut() {
             self.clear_pending_interrupts(state.core_idx, deadline, clock)?;
             self.submit_next_chunk(state, args, tasks)?;
@@ -455,7 +456,7 @@ impl Rknpu {
         })?;
 
         args.task_counter = args.task_number;
-        args.hw_elapse_time = (args.timeout / 2) as _;
+        args.hw_elapse_time = i64::try_from(clock().saturating_sub(start_ns)).unwrap_or(i64::MAX);
 
         Ok(())
     }
