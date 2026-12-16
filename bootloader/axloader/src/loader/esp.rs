@@ -4,21 +4,34 @@ use alloc::vec::Vec;
 use efi_boot::files;
 use someboot::handoff::HandoffError;
 use uefi::{
-    Status, boot,
-    proto::media::file::{File, FileAttribute, FileMode},
+    CStr16, Status, boot,
+    proto::media::file::{File, FileAttribute, FileMode, RegularFile},
 };
 
 use super::{elf_loader, execution::BootExecution};
 use crate::logln;
 
-fn read_kernel() -> uefi::Result<Vec<u8>> {
-    let mut fs = boot::get_image_file_system(boot::image_handle())?;
+fn open(path: &CStr16) -> uefi::Result<Option<RegularFile>> {
+    let mut fs = match boot::get_image_file_system(boot::image_handle()) {
+        Ok(fs) => fs,
+        Err(error) if matches!(error.status(), Status::UNSUPPORTED | Status::NOT_FOUND) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     let mut volume = fs.open_volume()?;
-    let mut file = files::regular_file(volume.open(
-        uefi::cstr16!("\\EFI\\BOOT\\kernel.elf"),
-        FileMode::Read,
-        FileAttribute::empty(),
-    )?)?;
+    let handle = match volume.open(path, FileMode::Read, FileAttribute::empty()) {
+        Ok(file) => file,
+        Err(error) if error.status() == Status::NOT_FOUND => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    files::regular_file(handle).map(Some)
+}
+
+pub(super) fn read_kernel() -> uefi::Result<Option<Vec<u8>>> {
+    let Some(mut file) = open(uefi::cstr16!(r"\EFI\BOOT\kernel.elf"))? else {
+        return Ok(None);
+    };
     let len = files::file_size(&mut file)?;
     let mut bytes = Vec::new();
     bytes
@@ -26,17 +39,10 @@ fn read_kernel() -> uefi::Result<Vec<u8>> {
         .map_err(|_| Status::OUT_OF_RESOURCES)?;
     bytes.resize(len, 0);
     files::read_exact_file(&mut file, &mut bytes)?;
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
-pub(super) fn run() -> Status {
-    let bytes = match read_kernel() {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            logln!("kernel_read_failed: {error:?}");
-            return error.status();
-        }
-    };
+pub(super) fn run(bytes: Vec<u8>) -> Status {
     let elf = match elf_loader::load_elf(&bytes) {
         Ok(elf) => elf,
         Err(error) => {

@@ -8,13 +8,38 @@ use core::cell::RefCell;
 pub use axloader::boot_job::FileKind;
 use axloader::boot_job::{BootJob, BootJobStore, operation_error};
 use httpboot_protocol::{
-    DeviceBootJob, DeviceBootStatus, DeviceOperationError, LoaderHardwareInfo,
-    MAX_HTTP_BOOT_INITRAMFS_BYTES, MacAddress,
+    DeviceBootStatus, DeviceOperationError, LoaderHardwareInfo, MAX_HTTP_BOOT_INITRAMFS_BYTES,
+    MacAddress,
 };
 
 use super::{elf_loader, execution::BootExecution};
 
+#[cfg(target_arch = "riscv64")]
+pub(super) struct Trees {
+    // Drop the replacement before the tree to which it points.
+    uploaded: Option<super::fdt::Fdt>,
+    base: super::fdt::Fdt,
+}
+
+#[cfg(target_arch = "riscv64")]
+impl Trees {
+    fn restore_base(&mut self) -> Result<(), DeviceOperationError> {
+        if let Some(tree) = &mut self.uploaded {
+            tree.restore().map_err(|e| {
+                operation_error(
+                    "dtb_restore_failed",
+                    format!("cannot restore original DTB: {e:?}"),
+                )
+            })?;
+            self.uploaded = None;
+        }
+        Ok(())
+    }
+}
+
 pub struct BootServer {
+    #[cfg(target_arch = "riscv64")]
+    trees: Trees,
     epoch: String,
     mac_address: MacAddress,
     current_mac_address: MacAddress,
@@ -30,12 +55,18 @@ impl BootServer {
         current_mac_address: MacAddress,
         hardware: LoaderHardwareInfo,
         serial: Rc<RefCell<httpboot_protocol::LoaderSerialStatus>>,
+        #[cfg(target_arch = "riscv64")] base: super::fdt::Fdt,
     ) -> Self {
         Self {
             epoch,
             mac_address,
             current_mac_address,
             hardware,
+            #[cfg(target_arch = "riscv64")]
+            trees: Trees {
+                base,
+                uploaded: None,
+            },
             jobs: BootJobStore::default(),
             serial,
         }
@@ -73,12 +104,68 @@ impl BootServer {
         self.jobs.failure(id)
     }
 
-    pub fn create(&mut self, manifest: DeviceBootJob) -> Result<bool, DeviceOperationError> {
-        self.jobs.create(
-            manifest,
-            MAX_HTTP_BOOT_INITRAMFS_BYTES,
-            MAX_HTTP_BOOT_INITRAMFS_BYTES,
-        )
+    pub fn create(&mut self, body: &[u8]) -> Result<bool, DeviceOperationError> {
+        let limit = MAX_HTTP_BOOT_INITRAMFS_BYTES;
+        #[cfg(target_arch = "riscv64")]
+        {
+            self.jobs.create_with_optional_dtb(body, limit, limit)
+        }
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            let manifest = serde_json::from_slice(body).map_err(|_| {
+                operation_error(
+                    "invalid_boot_manifest",
+                    "boot manifest JSON does not match the v7 schema",
+                )
+            })?;
+            self.jobs.create(manifest, limit, limit)
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(super) fn into_trees(self) -> Trees {
+        self.trees
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub fn dtb_descriptor(
+        &self,
+        id: &str,
+    ) -> Result<&httpboot_protocol::DeviceBootImage, DeviceOperationError> {
+        self.jobs.job(id)?.dtb().ok_or_else(|| {
+            operation_error("dtb_not_requested", "boot manifest does not request a DTB")
+        })
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub fn receive_dtb(
+        &mut self,
+        id: &str,
+        read: impl FnOnce(&mut [u8]) -> uefi::Result<()>,
+    ) -> Result<(), DeviceOperationError> {
+        let descriptor = self.dtb_descriptor(id)?;
+        let digest =
+            axloader::integrity::decode_sha256(&descriptor.sha256).expect("validated DTB digest");
+        match self.trees.base.receive(
+            descriptor.size as usize,
+            digest,
+            self.trees.uploaded.is_some(),
+            read,
+        ) {
+            Ok(Some(tree)) => self.trees.uploaded = Some(tree),
+            Ok(None) => {}
+            Err(error) => {
+                let code = match error.status() {
+                    uefi::Status::CRC_ERROR => "image_digest_mismatch",
+                    uefi::Status::END_OF_FILE => "image_size_mismatch",
+                    _ => "dtb_prepare_failed",
+                };
+                let error = operation_error(code, format!("DTB upload failed: {error:?}"));
+                self.fail(id, error.clone())?;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     pub fn descriptor(
@@ -86,6 +173,13 @@ impl BootServer {
         id: &str,
         kind: FileKind,
     ) -> Result<&httpboot_protocol::DeviceBootImage, DeviceOperationError> {
+        #[cfg(target_arch = "riscv64")]
+        if self.jobs.job(id)?.dtb().is_some() && self.trees.uploaded.is_none() {
+            return Err(operation_error(
+                "dtb_not_uploaded",
+                "install the declared DTB before other images",
+            ));
+        }
         self.jobs.descriptor(id, kind)
     }
 
@@ -95,10 +189,20 @@ impl BootServer {
         kind: FileKind,
         data: alloc::vec::Vec<u8>,
     ) -> Result<(), DeviceOperationError> {
-        self.jobs.upload(id, kind, data)
+        let result = self.jobs.upload(id, kind, data);
+        #[cfg(target_arch = "riscv64")]
+        if result.is_err() && matches!(self.jobs.failure(id), Ok(Some(_))) {
+            self.trees.restore_base()?;
+        }
+        result
     }
 
     pub fn cancel(&mut self, id: &str) -> Result<(), DeviceOperationError> {
+        #[cfg(target_arch = "riscv64")]
+        {
+            self.jobs.failure(id)?;
+            self.trees.restore_base()?;
+        }
         self.jobs.cancel(id)
     }
 
@@ -107,7 +211,10 @@ impl BootServer {
         id: &str,
         error: DeviceOperationError,
     ) -> Result<(), DeviceOperationError> {
-        self.jobs.fail(id, error)
+        self.jobs.fail(id, error)?;
+        #[cfg(target_arch = "riscv64")]
+        self.trees.restore_base()?;
+        Ok(())
     }
 
     pub fn prepare(
@@ -136,7 +243,7 @@ impl BootServer {
         }
         let prepared = load_execution(job);
         if let Err(error) = &prepared {
-            self.jobs.fail(id, error.clone())?;
+            self.fail(id, error.clone())?;
         }
         prepared
     }
