@@ -650,7 +650,7 @@ impl VmManager {
     /// Failures during resource initialization are reported by the operation.
     pub fn create(&self, plan: VmCreatePlan) -> AxVmResult<VmOperation<VmHandle>> {
         let vm_id = plan.config.id();
-        let guest_owns_cpu_dvfs = plan.boot.config().base.cpu_dvfs.is_guest();
+        let guest_owns_cpu_dvfs = plan.config.cpu_dvfs == crate::config::CpuDvfs::Guest;
 
         let (shared, operation, completion) = {
             let mut registry = self.registry.lock_unpoisoned();

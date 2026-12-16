@@ -60,7 +60,7 @@ cd /componentized-kernel/guest-tests/lmbench
 
 ## 3. 客户机采样
 
-返回测试机的仓库根目录，执行以下命令。[构建配置](build-aarch64-unknown-none-softfloat.toml) 将 AxVisor 日志级别设为 `Error`，[客户机配置](linux-smp8-native-cpufreq.toml) 分配 8 个 vCPU 和 2 GiB 内存，并将 CPU 调频交给客户机。
+返回测试机的仓库根目录，执行以下命令。[构建配置](build-aarch64-unknown-none-softfloat.toml) 将 AxVisor 日志级别设为 `Error`，未启用宿主调频。[客户机配置](linux-smp8-native-cpufreq.toml) 分配 8 个 vCPU 和 2 GiB 内存，直通客户机自动获得原生 CPU 调频能力。
 
 ```sh
 case_dir=apps/axvisor/normal/componentized-kernel/virtualization-overhead-test

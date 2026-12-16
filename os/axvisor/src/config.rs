@@ -41,11 +41,6 @@ pub(crate) fn prepare_guest_vm(
     let mut vm_create_config =
         GuestConfig::from_toml(raw_cfg).context("parse VM TOML configuration")?;
     let configured_vm_id = vm_create_config.base.id;
-    if vm_create_config.base.cpu_dvfs.is_guest() && ax_runtime::cpufreq::domain_count().is_some() {
-        bail!(
-            "VM[{configured_vm_id}] cannot own CPU DVFS while the host frequency policy is active"
-        );
-    }
     materialize_guest_cpufreq_tables(&mut vm_create_config, backend.as_ref())?;
 
     if let Some(path) = crate::guest_images::missing_guest_image(&vm_create_config) {
@@ -61,6 +56,9 @@ pub(crate) fn prepare_guest_vm(
 
     let mut vm_config = build_axvm_config(&vm_create_config, ivshmem_registry)?;
     validate_guest_cpufreq_placement(&vm_config, backend.as_ref())?;
+    if ax_runtime::cpufreq::is_disabled() {
+        vm_config.allow_native_cpu_dvfs();
+    }
     let release_host_filesystem = vm_config_needs_host_filesystem_release(&vm_create_config);
     let prepared_boot = prepare_guest_boot(&mut vm_config, vm_create_config, &image_provider)
         .with_context(|| format!("prepare boot resources for VM[{configured_vm_id}]"))?;

@@ -343,6 +343,14 @@ pub fn set_fixed_frequency(domain: DomainId, frequency_hz: u64) -> Result<(), Fr
     submit(|completion| Request::SetFixed(domain, frequency_hz, completion))
 }
 
+/// Returns true only when the initialized host has no CPU frequency driver.
+/// A failed probe or an unpublished domain table does not release ownership.
+pub fn is_disabled() -> bool {
+    !ax_driver::HAS_CPUFREQ_DRIVER
+        && rdrive::is_initialized()
+        && rdrive::get_one::<rdif_cpufreq::CpuFreq>().is_none()
+}
+
 /// Returns the number of host frequency domains known to the policy worker.
 pub fn domain_count() -> Option<usize> {
     let count = DOMAIN_COUNT.load(Ordering::Acquire);

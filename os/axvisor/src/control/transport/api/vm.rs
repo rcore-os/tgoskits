@@ -243,7 +243,6 @@ fn form_config(params: FormParams, rootfs_path: Option<&str>) -> Result<GuestCon
             id: params.id.unwrap_or(0),
             name: params.name,
             guest_type: params.guest_type,
-            cpu_dvfs: Default::default(),
             cpu_num: params.cpu_num,
             phys_cpu_ids: Some((0..params.cpu_num).collect()),
             // Keep guest CPU IDs distinct from host affinity. Prefer a CPU

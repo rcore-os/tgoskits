@@ -138,16 +138,32 @@ pub fn setup_guest_fdt_from_vmm(
         Vec::new()
     };
     selected_device_names.extend(appended_device_names);
-    if crate_config.base.cpu_dvfs.is_guest() && !base_is_root {
-        // Walk the assigned CPUs' OPP, clock and supply dependencies through
-        // the same selection rules as devices with explicitly assigned MMIO.
-        let phys_cpu_ids = crate_config.base.phys_cpu_ids.as_deref().unwrap_or(&[]);
-        selected_device_names.extend(fdt.iter_node_ids().filter_map(|id| {
+    // Only a generated tree with native CPU identities can expose host OPPs.
+    // Keep the normal filtering path on platforms without CPU frequency tables.
+    let mut guest_owns_cpu_dvfs = false;
+    if vm_cfg.cpu_dvfs == CpuDvfs::Available
+        && crate_config.base.guest_type == GuestType::Passthrough
+        && crate_config.base.phys_cpu_sets.is_none()
+        && let Some(ids) = crate_config.base.phys_cpu_ids.as_deref()
+    {
+        for id in super::tree::cpu_node_ids(&fdt) {
+            let Some(node) = fdt.node(id) else { continue };
+            if node.get_property("operating-points").is_none()
+                && node.get_property("operating-points-v2").is_none()
+            {
+                continue;
+            }
             let path = fdt.path_of(id);
-            let cpu = path.strip_prefix("/cpus/cpu@")?;
-            (!cpu.contains('/') && super::create::need_cpu_node(phys_cpu_ids, &fdt, id, &path))
-                .then_some(path)
-        }));
+            if !super::create::need_cpu_node(ids, &fdt, id, &path) {
+                continue;
+            }
+            guest_owns_cpu_dvfs = true;
+            if base_is_root {
+                break;
+            }
+            // Include clock, supply and OPP providers for exact selectors.
+            selected_device_names.push(path);
+        }
     }
     reserve_excluded_device_ranges(vm_cfg, crate_config, fdt_bytes)?;
     let excluded_device_paths = vm_cfg
@@ -161,12 +177,17 @@ pub fn setup_guest_fdt_from_vmm(
         &excluded_device_paths,
         &fdt,
     )?;
-    super::create::create_guest_fdt(
+    let dtb = super::create::create_guest_fdt(
         &fdt,
         &passthrough_device_names,
         crate_config,
         &excluded_device_paths,
-    )
+        guest_owns_cpu_dvfs,
+    )?;
+    if guest_owns_cpu_dvfs {
+        vm_cfg.cpu_dvfs = CpuDvfs::Guest;
+    }
+    Ok(dtb)
 }
 
 fn is_reserved_memory_path(node_path: &str) -> bool {
