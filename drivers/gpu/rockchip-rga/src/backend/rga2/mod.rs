@@ -38,7 +38,7 @@ const SYS_CTRL_SOFT_RESET: u32 = (1 << 3) | (1 << 4);
 const SYS_CTRL_RUN: u32 = (1 << 1) | (1 << 2) | (1 << 5) | (1 << 6);
 
 /// RGA2 core controller. The mapped blit pool owns the command and image leases.
-pub struct Rga2Backend {
+pub(crate) struct Rga2Backend {
     base: NonNull<u8>,
 }
 
@@ -46,7 +46,10 @@ pub struct Rga2Backend {
 unsafe impl Send for Rga2Backend {}
 
 impl Rga2Backend {
-    pub fn new(base: NonNull<u8>) -> Self {
+    /// # Safety
+    /// The caller exclusively owns a powered RGA2 window through VERSION_INFO
+    /// and keeps it mapped for the lifetime of this backend.
+    pub(crate) unsafe fn new(base: NonNull<u8>) -> Self {
         Self { base }
     }
 

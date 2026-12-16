@@ -1,6 +1,5 @@
 //! Generation-specific RGA hardware backends behind one trait (spec §20.1).
 pub mod rga2;
-pub mod rga3;
 
 use crate::{
     RgaHardwareVersion, RgaVersion,

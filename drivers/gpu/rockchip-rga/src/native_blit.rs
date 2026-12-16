@@ -77,6 +77,11 @@ pub(super) fn mapping_error(error: DmaAccessError) -> BlitError {
     }
 }
 
+pub(super) fn acknowledge_completion(backend: &mut dyn RgaBackend) {
+    backend.ack();
+    fence(Ordering::SeqCst);
+}
+
 impl NativeBlit {
     pub(super) fn new(dma: DeviceDma) -> Result<Self, BlitError> {
         if dma.info().domain() != DmaDomainId::Direct {
@@ -138,7 +143,7 @@ impl NativeBlit {
     }
 
     /// # Safety
-    /// The caller established a permanent stop for this core's DMA.
+    /// Every DMA access in this closed pool has ended and cannot resume.
     pub(super) unsafe fn retire_quarantine_after_stop(&mut self) -> Result<(), DmaAccessError> {
         if !self.pool.is_closed() {
             return Ok(());
@@ -295,8 +300,7 @@ impl NativeBlit {
             RgaStatus::Error => self.fail(BlitError::Hardware(backend.diag().int)),
             RgaStatus::Done => {
                 let pending = self.pending.take()?;
-                backend.ack();
-                fence(Ordering::SeqCst);
+                acknowledge_completion(backend);
                 // SAFETY: RGA2's all-command-finished flag is armed and
                 // cleared before each launch. This is the only command in
                 // flight and the flag is authoritative for its accesses.
@@ -329,7 +333,7 @@ impl NativeBlit {
     fn fail(&mut self, error: BlitError) -> Option<BlitCompletion> {
         let pending = self.pending.take()?;
         // Error and timeout terminate the operation result, not DMA. Keep the
-        // command and every image lease until a platform stop proof exists.
+        // command and every image lease until completion or a proven stop.
         self.pool.quarantine();
         Some(Completion {
             operation: pending.id,

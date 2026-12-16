@@ -3,7 +3,7 @@
 //! `#![no_std]`, OS-independent. Provides per-generation hardware backends behind the
 //! [`backend::RgaBackend`] trait: the RGA2 backend programs real copy/fill commands over MMIO
 //! using contiguous DMA buffers with the local MMU disabled (direct physical addressing); the
-//! RGA3 backend is a skeleton pending its IOMMU/task-register path. Higher layers (OS glue,
+//! RGA3 register layout is unsupported and rejected before MMIO. Higher layers (OS glue,
 //! IRQ completion, clock/power management) are the responsibility of the platform crate.
 
 #![cfg_attr(not(test), no_std)]
@@ -23,7 +23,7 @@ use rdif_blit::{
 };
 
 use crate::{
-    backend::{RgaBackend, RgaDiag, RgaStatus, rga2::Rga2Backend, rga3::Rga3Backend},
+    backend::{RgaBackend, RgaDiag, RgaStatus, rga2::Rga2Backend},
     capabilities::CoreCapabilities,
     native_blit::NativeBlit,
 };
@@ -94,26 +94,63 @@ pub enum CoreState {
 /// One mapped RGA core: a generation-specific backend plus its lifecycle state.
 pub struct RgaCore {
     config: RgaCoreConfig,
-    backend: Box<dyn RgaBackend>,
+    backend: Rga2Backend,
     caps: CoreCapabilities,
     state: CoreState,
     native: Option<NativeBlit>,
 }
 
 impl RgaCore {
-    fn new(resource: RgaCoreResource) -> Self {
-        let backend: Box<dyn RgaBackend> = match resource.config.version {
-            RgaVersion::Rga2 => Box::new(Rga2Backend::new(resource.base)),
-            RgaVersion::Rga3 => Box::new(Rga3Backend::new(resource.base)),
-        };
+    /// # Safety
+    /// The resource must meet the ownership and lifetime requirements of
+    /// `RockchipRga::new`.
+    unsafe fn new(resource: RgaCoreResource) -> error::Result<Self> {
+        if resource.config.version != RgaVersion::Rga2 {
+            return Err(error::RgaError::Unsupported);
+        }
+        if resource.size < backend::rga2::registers::VERSION_INFO + size_of::<u32>()
+            || !resource.base.cast::<u32>().is_aligned()
+        {
+            return Err(error::RgaError::Invalid);
+        }
+        // SAFETY: the caller owns this powered mapping and the last RGA2
+        // register we access fits in the aligned window.
+        let backend = unsafe { Rga2Backend::new(resource.base) };
         let version = backend.read_version();
         let caps = CoreCapabilities::detect(resource.config.version, version);
-        Self {
+        Ok(Self {
             config: resource.config,
             backend,
             caps,
             state: CoreState::Idle,
             native: None,
+        })
+    }
+
+    fn reap_timeout(&mut self) {
+        if self.state != CoreState::Recovering {
+            return;
+        }
+        let Some(native) = self.native.as_mut() else {
+            self.state = CoreState::Offline;
+            return;
+        };
+        match self.backend.poll() {
+            RgaStatus::Busy => (),
+            RgaStatus::Error => self.state = CoreState::Offline,
+            RgaStatus::Done => {
+                native_blit::acknowledge_completion(&mut self.backend);
+                // SAFETY: the timed-out command was the sole publisher. Its
+                // all-finished flag was cleared before launch and no reset or
+                // new command can intervene while this core is recovering.
+                if unsafe { native.retire_quarantine_after_stop() }.is_ok() {
+                    // The closed pool and its old mappings must stay invalid.
+                    self.native = None;
+                    self.state = CoreState::Idle;
+                } else {
+                    self.state = CoreState::Offline;
+                }
+            }
         }
     }
 
@@ -160,9 +197,19 @@ impl RockchipRga {
     /// clocks and DMA routing live until hardware access has stopped.
     /// If rebinding a previously used window, the caller must first prove
     /// that no DMA from the previous binding can still reach memory.
-    pub unsafe fn new(resources: &[RgaCoreResource], dma: DeviceDma) -> Self {
-        let cores = resources.iter().copied().map(RgaCore::new).collect();
-        Self { cores, dma }
+    pub unsafe fn new(resources: &[RgaCoreResource], dma: DeviceDma) -> error::Result<Self> {
+        if resources.is_empty() {
+            return Err(error::RgaError::Invalid);
+        }
+        let cores = resources
+            .iter()
+            .copied()
+            .map(|resource| {
+                // SAFETY: the caller grants exclusive ownership of each window.
+                unsafe { RgaCore::new(resource) }
+            })
+            .collect::<error::Result<_>>()?;
+        Ok(Self { cores, dma })
     }
 
     pub fn core_count(&self) -> usize {
@@ -175,14 +222,6 @@ impl RockchipRga {
 
     pub fn cores(&self) -> &[RgaCore] {
         &self.cores
-    }
-
-    pub fn cores_mut(&mut self) -> &mut [RgaCore] {
-        &mut self.cores
-    }
-
-    pub fn core_mut(&mut self, i: usize) -> Option<&mut RgaCore> {
-        self.cores.get_mut(i)
     }
 
     fn rga2(&self) -> Option<&RgaCore> {
@@ -251,7 +290,8 @@ impl RockchipRga {
     fn native_blit(&mut self) -> core::result::Result<&NativeBlit, BlitError> {
         let dma = self.dma.clone();
         let core = self.rga2_mut().ok_or(BlitError::Unsupported)?;
-        if core.state == CoreState::Offline {
+        core.reap_timeout();
+        if matches!(core.state, CoreState::Offline | CoreState::Recovering) {
             return Err(BlitError::Offline);
         }
         if core.native.is_none() {
@@ -265,11 +305,11 @@ impl RockchipRga {
     pub fn timeout_blit(&mut self, operation: OperationId) -> Option<BlitCompletion> {
         let core = self.rga2_mut()?;
         let native = core.native.as_mut()?;
-        let completion = native.timeout(core.backend.as_mut(), operation)?;
-        core.state = if completion.result.is_ok() {
-            CoreState::Idle
-        } else {
-            CoreState::Offline
+        let completion = native.timeout(&mut core.backend, operation)?;
+        core.state = match completion.result {
+            Ok(()) => CoreState::Idle,
+            Err(BlitError::Timeout) => CoreState::Recovering,
+            Err(_) => CoreState::Offline,
         };
         Some(completion)
     }
@@ -292,7 +332,12 @@ impl RockchipRga {
     pub unsafe fn retire_quarantine_after_stop(
         &mut self,
     ) -> core::result::Result<(), DmaAccessError> {
-        if let Some(native) = self.rga2_mut().and_then(|core| core.native.as_mut()) {
+        if let Some(core) = self.rga2_mut()
+            && let Some(native) = core.native.as_mut()
+        {
+            if core.state == CoreState::Recovering {
+                core.state = CoreState::Offline;
+            }
             // SAFETY: the caller provided a stop proof for this exact core.
             unsafe { native.retire_quarantine_after_stop()? };
         }
@@ -323,7 +368,7 @@ impl BlitDevice for RockchipRga {
 
     fn check(&self, request: &BlitOperation) -> core::result::Result<(), BlitError> {
         let core = self.rga2().ok_or(BlitError::Unsupported)?;
-        if core.state == CoreState::Offline {
+        if matches!(core.state, CoreState::Offline | CoreState::Recovering) {
             return Err(BlitError::Offline);
         }
         core.native
@@ -351,7 +396,7 @@ impl BlitDevice for RockchipRga {
                 error: BlitError::Mapping,
             });
         };
-        let result = native.submit(core.backend.as_mut(), request);
+        let result = native.submit(&mut core.backend, request);
         if result.is_ok() {
             core.state = CoreState::Running;
         } else if native.quarantined_accesses() != 0 {
@@ -361,9 +406,10 @@ impl BlitDevice for RockchipRga {
     }
 
     fn service(&mut self, complete: &mut dyn FnMut(BlitCompletion)) {
-        if let Some(core) = self.rga2_mut()
-            && let Some(native) = core.native.as_mut()
-            && let Some(completion) = native.service(core.backend.as_mut())
+        let Some(core) = self.rga2_mut() else { return };
+        core.reap_timeout();
+        if let Some(native) = core.native.as_mut()
+            && let Some(completion) = native.service(&mut core.backend)
         {
             core.state = if completion.result.is_ok() {
                 CoreState::Idle

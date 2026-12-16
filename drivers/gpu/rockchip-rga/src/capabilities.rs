@@ -1,4 +1,4 @@
-//! Per-core capability snapshot (seeds the spec §11.2 matrix). PR-1: copy/fill only.
+//! Operations implemented by each hardware generation.
 use crate::{RgaHardwareVersion, RgaVersion};
 
 #[derive(Debug, Clone, Copy)]
@@ -16,14 +16,15 @@ pub struct CoreCapabilities {
 
 impl CoreCapabilities {
     pub fn detect(generation: RgaVersion, version: RgaHardwareVersion) -> Self {
+        let supported = matches!(generation, RgaVersion::Rga2);
         Self {
             generation,
             version,
-            max_dimension: 8192,
-            copy: true,
-            fill: matches!(generation, RgaVersion::Rga2),
-            resize: matches!(generation, RgaVersion::Rga2),
-            csc: matches!(generation, RgaVersion::Rga2),
+            max_dimension: if supported { 8192 } else { 0 },
+            copy: supported,
+            fill: supported,
+            resize: supported,
+            csc: supported,
         }
     }
 }
