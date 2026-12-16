@@ -400,6 +400,8 @@ pub unsafe fn retire_buffer(mut request: render::ResourceTeardownRequest) {
 
 /// Allows resource teardown while deferred device work reports an error.
 /// Callers must only complete or release resources, never start new work.
+/// This wakes direct waiters without calling the completion notifier. A
+/// teardown that drains unrelated work must schedule its own completion pass.
 pub fn with_gpu_for_cleanup<R>(
     access: impl FnOnce(&mut dyn RenderDevice) -> R,
 ) -> Result<R, GpuError> {
@@ -422,7 +424,9 @@ pub fn with_gpu_for_cleanup<R>(
         // an immediate interrupt. Arm the worker before waiting on a result.
         session::kick_worker(&owner);
     }
-    notify_completions();
+    // The completion worker itself uses this path to poll pending fences.
+    // Calling its notifier here would reschedule every unsuccessful poll.
+    GPU_WAIT_QUEUE.notify_all();
     result
 }
 
