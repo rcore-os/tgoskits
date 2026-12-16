@@ -1,4 +1,4 @@
-#![cfg(all(not(target_os = "none"), feature = "copy-from"))]
+#![cfg(not(target_os = "none"))]
 
 mod mocks;
 
@@ -9,7 +9,6 @@ const PAGE_SIZE: usize = 0x1000;
 const ROOT_ENTRY_SIZE: usize = 1 << 39;
 const SV39_ROOT_BLOCK_SIZE: usize = 1 << 30;
 const KERNEL_SPACE_BASE: usize = 0xffff_8000_0000_0000;
-const KERNEL_IMAGE_BASE: usize = 0xffff_ffff_8000_0000;
 
 #[derive(Debug, Clone, Copy)]
 struct T4kL3RootBlocks;
@@ -35,6 +34,7 @@ fn map_page<A: FrameAllocator>(page_table: &mut PageTable<T4kL4, A>, vaddr: usiz
         .unwrap();
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn copies_canonical_high_root_entries() {
     const KERNEL_BASE: usize = 0xffff_8000_0000_0000;
@@ -56,6 +56,7 @@ fn copies_canonical_high_root_entries() {
     );
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn copied_root_entries_remain_shared_and_borrowed() {
     const FIRST_PAGE: usize = 0x20_0000;
@@ -89,6 +90,7 @@ fn copied_root_entries_remain_shared_and_borrowed() {
     );
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn detaching_borrower_reclaims_only_its_owned_root() {
     const FIRST_PAGE: usize = 0x20_0000;
@@ -144,6 +146,7 @@ fn detaching_owner_reclaims_leaf_tables_and_root() {
     assert_eq!(allocator.allocated_count(), 0);
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn preallocated_root_entry_survives_empty_unmap_and_later_publication() {
     const FIRST_PAGE: usize = 0x20_0000;
@@ -173,6 +176,7 @@ fn preallocated_root_entry_survives_empty_unmap_and_later_publication() {
     );
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn preallocated_root_entry_splits_existing_root_block() {
     const REPLACED_PAGE: usize = 0x20_0000;
@@ -230,9 +234,11 @@ fn preallocated_root_entry_splits_existing_root_block() {
     );
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn cloned_missing_root_entries_preserve_boot_only_kernel_mappings() {
     const DIRECT_PAGE: usize = KERNEL_SPACE_BASE + 0x20_0000;
+    const KERNEL_IMAGE_BASE: usize = 0xffff_ffff_8000_0000;
     const KERNEL_IMAGE_PAGE: usize = KERNEL_IMAGE_BASE + 0x40_0000;
 
     let allocator = TrackedFram4k::new();
