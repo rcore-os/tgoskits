@@ -35,5 +35,5 @@ axbacktrace = { workspace = true, optional = true }
 buddy-slab-allocator = { workspace = true, optional = true }
 cfg-if.workspace = true
 log.workspace = true
-strum = { version = "0.27.2", default-features = false, features = ["derive"] }
+strum = { workspace = true, features = ["derive"] }
 thiserror.workspace = true

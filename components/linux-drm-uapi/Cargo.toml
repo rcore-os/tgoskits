@@ -7,4 +7,4 @@ repository.workspace = true
 description = "no_std definitions for the Linux DRM userspace ABI"
 
 [dependencies]
-bytemuck = { version = "1.23", features = ["derive"] }
+bytemuck = { workspace = true, features = ["derive"] }
