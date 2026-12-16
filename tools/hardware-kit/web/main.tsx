@@ -1,4 +1,6 @@
 import { useEffect, useState, lazy, Suspense } from "react";
+import { FlaskConical, ListChecks, Terminal } from "lucide-react";
+const Workbench = lazy(() => import("./Workbench"));
 import { createRoot } from "react-dom/client";
 import {
   LayoutDashboard,
@@ -20,8 +22,26 @@ import { api, status, type State, type Job } from "./model";
 import Device from "./Device";
 import "./style.css";
 const Flow = lazy(() => import("./Flow"));
-const pages = ["项目总览", "流程进展", "设备控制", "动态记录", "验收报告"];
-const icons = [LayoutDashboard, Workflow, Monitor, Activity, FileCheck2];
+const pages = [
+  "项目总览",
+  "流程进展",
+  "设备控制",
+  "动态记录",
+  "验收报告",
+  "实验配置",
+  "测试用例",
+  "运行记录",
+];
+const icons = [
+  LayoutDashboard,
+  Workflow,
+  Monitor,
+  Activity,
+  FileCheck2,
+  FlaskConical,
+  ListChecks,
+  Terminal,
+];
 function App() {
   const [auth, login] = useState(!!sessionStorage.studio),
     [err, error] = useState(""),
@@ -228,7 +248,8 @@ function App() {
           <Layers3 />
           TGOS Studio
         </strong>
-        {pages.map((name, i) => {
+        {[0, 5, 6, 7, 2, 1, 3, 4].map((i) => {
+          const name = pages[i];
           const Icon = icons[i];
           return (
             <button
@@ -291,7 +312,12 @@ function App() {
               </select>
             )}
           </div>
-          {!p && page !== 2 && (
+          {[0, 2, 5, 6, 7].includes(page) && (
+            <Suspense fallback={<LoaderCircle />}>
+              <Workbench key={page} page={page} go={go} notify={error} />
+            </Suspense>
+          )}
+          {!p && [1, 3, 4].includes(page) && (
             <section className="empty">
               <Workflow />
               <h3>尚无适配计划</h3>

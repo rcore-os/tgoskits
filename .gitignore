@@ -87,3 +87,6 @@ loongarch64-axvisor-guest-tests.md
 offline-monitor-analysis*.html
 
 /.tgos/studio/
+
+/.tgos/runs/
+/.tgos/experiments/

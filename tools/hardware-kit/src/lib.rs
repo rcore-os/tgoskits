@@ -2,10 +2,12 @@
 #![cfg(target_os = "linux")]
 
 mod device;
+mod experiment;
 mod instance;
 mod jobs;
 mod plan;
 mod report;
+mod runs;
 mod server;
 mod store;
 mod workspace;
@@ -28,6 +30,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(subcommand)]
+    Experiment(experiment::Action),
     /// Manage the local dashboard for this checkout.
     Studio(instance::Options),
     /// Manage adaptation plans and interactive jobs.
@@ -149,6 +153,7 @@ struct Attachment {
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
     let response = match cli.command {
+        Command::Experiment(action) => experiment::cli(&Workspace::open()?, action)?,
         Command::Serve(options) => return instance::serve(Workspace::open()?, options),
         Command::Studio(options) => instance::manage(&Workspace::open()?, options)?,
         Command::Hardware(action) => hardware(action)?,
@@ -186,6 +191,9 @@ fn hardware(action: Hardware) -> Result<Value> {
         Node(command) => store::change(&Workspace::open()?, command),
         Context { reference } => {
             let ws = Workspace::open()?;
+            if reference.starts_with(&format!("tgos://workspace/{}/run/", ws.id)) {
+                return runs::context(&ws, reference.rsplit('/').next().unwrap_or_default());
+            }
             ws.read(|db| store::context(db, &ws, &reference))
         }
         Export { format, output } => {

@@ -11,3 +11,8 @@ version = "0.5.11"
 anyhow = { workspace = true }
 axbuild.workspace = true
 tokio = { version = "1.0", features = ["full"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+serde_json = "1"
+uuid = {version="1", features=["v4"]}
+rustix = {version="1", features=["process"]}

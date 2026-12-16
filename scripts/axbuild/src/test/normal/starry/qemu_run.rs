@@ -163,6 +163,7 @@ impl Starry {
             for case in &cases {
                 completed += 1;
                 let case_name = &case.case.name;
+                crate::progress::report(&case_name, "running", total);
                 println!("[{completed}/{total}] starry qemu {case_name}");
 
                 let case_started = Instant::now();
@@ -182,6 +183,7 @@ impl Starry {
                     .with_context(|| format!("starry qemu test failed for case `{case_name}`"))
                 {
                     Ok(()) => {
+                        crate::progress::report(&case_name, "passed", total);
                         println!("ok: {case_name}");
                         reports.push(StarryQemuCaseReport {
                             name: case_name.clone(),
@@ -190,6 +192,7 @@ impl Starry {
                         });
                     }
                     Err(err) => {
+                        crate::progress::report(&case_name, "failed", total);
                         eprintln!("failed: {case_name}: {err:#}");
                         reports.push(StarryQemuCaseReport {
                             name: case_name.clone(),

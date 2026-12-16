@@ -69,7 +69,7 @@ export async function api(path: string, body?: unknown, signal?: AbortSignal) {
     headers: { Authorization: "Bearer " + sessionStorage.studio },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal,
-    keepalive: body !== undefined,
+    keepalive: body !== undefined && path !== "workbench",
   });
   if (r.status === 401) {
     sessionStorage.removeItem("studio");

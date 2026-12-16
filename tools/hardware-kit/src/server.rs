@@ -245,6 +245,10 @@ pub(crate) fn router(ws: Workspace, instance: &Instance) -> Result<Router> {
         ws,
     });
     let router = Router::new()
+        .route(
+            "/api/workbench",
+            post(workbench).layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
         .route("/api/pair", post(pair))
         .route("/api/state", get(state))
         .route("/api/events", get(events))
@@ -260,4 +264,16 @@ pub(crate) fn router(ws: Workspace, instance: &Instance) -> Result<Router> {
         .layer(DefaultBodyLimit::max(16384))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app))
+}
+
+async fn workbench(State(app): State<Shared>, body: String) -> Result<Json<Value>, Code> {
+    blocking(move || {
+        let result = serde_json::from_str(&body)
+            .map_err(anyhow::Error::from)
+            .and_then(|request| crate::experiment::request(&app.ws, request));
+        Ok(Json(
+            result.unwrap_or_else(|e| json!({"error":format!("{e:#}")})),
+        ))
+    })
+    .await
 }
