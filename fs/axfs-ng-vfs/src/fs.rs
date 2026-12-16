@@ -89,6 +89,12 @@ pub trait FilesystemOps: Send + Sync {
     fn shutdown(&self) -> VfsResult<()> {
         self.flush()
     }
+
+    /// Returns whether `inode` has zero directory links and at most one remaining
+    /// backend inode reference (the cache backing handle itself).
+    fn is_sole_unlinked_inode(&self, _inode: InodeId) -> bool {
+        false
+    }
 }
 
 /// Stable identity shared by every mount of one filesystem instance within its domain.
@@ -126,6 +132,11 @@ impl InodeId {
     pub const fn new(number: u64) -> Self {
         Self(number)
     }
+
+    /// Returns the filesystem-native numeric value of this inode identity.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
 }
 
 /// Selects the writeback guarantees required by a filesystem backend.
@@ -143,6 +154,16 @@ pub trait CacheHost: Send + Sync {
 
     fn retire_filesystem(&self, id: FilesystemId) -> VfsResult<()>;
 
+    /// Notifies the page cache that `inode` reached zero directory links with no
+    /// other backend inode references outside the cache backing handle.
+    ///
+    /// Open descriptors may still access and flush the inode; once the final
+    /// dentry, descriptor, and backing reference leave, cached dirty pages are
+    /// discarded instead of written back to disk.
+    fn mark_inode_unlinked(&self, id: FilesystemId, inode: InodeId) {
+        let _ = (id, inode);
+    }
+
     fn forget_inode(&self, id: FilesystemId, inode: InodeId);
 
     fn prune_unused(&self);
@@ -153,7 +174,7 @@ pub trait CacheHost: Send + Sync {
 pub(crate) struct FilesystemMountState {
     pub(crate) id: FilesystemId,
     pub(crate) domain: Arc<crate::VfsDomain>,
-    pub(crate) anonymous_device: u64,
+    anonymous_device: u64,
     readonly: AtomicBool,
     _instance_lease: Option<Arc<dyn FilesystemMountLease>>,
 }
@@ -270,6 +291,11 @@ impl Filesystem {
     /// Returns the identity shared by every mount of this filesystem instance.
     pub fn id(&self) -> FilesystemId {
         self.mount_state.id
+    }
+
+    /// Returns the device number shared by mounts that do not supply a backing device.
+    pub fn anonymous_device(&self) -> u64 {
+        self.mount_state.anonymous_device
     }
 
     /// Returns the VFS read-only state shared by all mounts of this instance.

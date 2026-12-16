@@ -8,7 +8,7 @@ use ax_memory_addr::PhysAddrRange;
 use axpoll::{IoEvents, Pollable};
 use sg2002_tpu::ion::IonBuffer;
 
-use super::{FileLike, Kstat};
+use super::{FileLike, Kstat, StatfsIdentity};
 use crate::{StarryError, StarryResult, mm::SharedMapping, pseudofs::dev::ION_DEVICE};
 
 /// Ion Buffer 文件
@@ -55,6 +55,12 @@ impl Pollable for IonBufferFile {
 }
 
 impl FileLike for IonBufferFile {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(
+            linux_raw_sys::general::DMA_BUF_MAGIC,
+        ))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::InvalidInput)
     }

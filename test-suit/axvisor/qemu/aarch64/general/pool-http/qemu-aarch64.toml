@@ -25,8 +25,7 @@ fail_regex = [
     "(?i)permission denied",
     "(?m)^(?:echo|cat|rm): (?:can't (?:open|remove) |cannot remove |/tmp/axvisor-nvme-rw:)",
     "(?i)unhandled page fault",
-    "ivc publish failed",
-    "ivc subscribe failed",
+    "VM\\[\\d+\\] boot failed",
     "(?i)kernel panic",
 ]
 timeout = 600
@@ -42,7 +41,7 @@ request_timeout_secs = 60
 [host_http_probe.env]
 AXVISOR_POOL_VM_IDS = "12,13,14"
 AXVISOR_POOL_DIRECTORY = "/pool"
-AXVISOR_POOL_BUILTIN_IDS = "1,2,3,4,6"
+AXVISOR_POOL_BUILTIN_IDS = "3,4,6"
 
 [axbuild]
 id = "qemu/aarch64/general/pool-http"

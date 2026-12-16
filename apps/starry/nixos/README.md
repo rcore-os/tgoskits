@@ -58,10 +58,11 @@ STARRY_NIXOS_REUSE_ROOTFS=1 \
   cargo xtask starry app qemu -t nixos --arch x86_64 --cap nix
 ```
 
-The `Starry Apps` workflow runs this acceptance command for pull requests that
-change this application, on its nightly schedule, and on manual dispatch. Its
+The `Starry Apps` workflow runs this acceptance command on its nightly schedule
+and supports manual dispatch. Its
 dedicated job uses `docker.io/nixos/nix:2.33.1`. The `requires` manifest keeps
-generic `--all` jobs on hosts without Nix from selecting this app.
+generic `--all` jobs on hosts without Nix from selecting this app. To run
+individual cases, see the [StarryOS NixOS test suite](../../../test-suit/starryos/nixos/README.md).
 
 Use the repository's pinned Rust toolchain and install the host prerequisites
 listed above. Do not rebuild or switch the host NixOS system. The commands do

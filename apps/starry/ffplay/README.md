@@ -4,24 +4,10 @@
 compositor，然后通过 ffplay (SDL2 Wayland 输出) 播放测试视频，验证从内核
 DRM 到 Mesa 用户态再到 Wayland 协议的全链路连通性。
 
-## 当前状态
+## 验证范围
 
-| 组件 | 状态 | 备注 |
-|---|---|---|
-| Weston DRM + GL (llvmpipe) | ✅ 正常 | `--renderer=gl` 路径，GL 初始化 25-100s |
-| Mesa EGL | ✅ 正常 | EGL 1.5 + Mesa Project，llvmpipe fallback |
-| ffplay + SDL Wayland | ✅ 正常 | 160p 视频播放，循环播放 |
-| PRIME dma-buf 导出/导入 | ✅ 正常 | dumb buffer → dma-buf fd → GEM handle |
-| DRM_CAP_PRIME | ✅ 正常 | 返回 import/export bitmask |
-
-## 已知问题
-
-- **exit code 123**：SDL2 + musl 在进程退出时 PLT lazy binding 失败，触发
-  abort。通过 `LD_BIND_NOW=1` 强制 eager binding 修复。
-- **`EGL Wayland extension: no`**：Mesa 的 swrast 驱动不提供 Wayland 平台扩展，
-  这是预期行为。Weston 使用 DRM 平台驱动（virtio-gpu），不依赖此扩展。
-- **`virtio_gpu: driver missing`**：overlay 中未安装 `mesa-dri-gallium` 的
-  virtio-gpu DRI 驱动，Mesa 回退到 llvmpipe 软渲染。不影响功能。
+`test_ffplay.sh` 验证 Weston DRM/GL 合成、Mesa llvmpipe 和 ffplay 的 SDL Wayland 视频输出。
+QEMU 配置不提供音频设备，本用例不验证音频播放。
 
 ## 内核需求
 
@@ -44,12 +30,8 @@ ffplay 的 SDL2 Wayland 后端通过 `LIBGL_ALWAYS_SOFTWARE=1` 强制软件渲�
 
 ## 测试流程
 
-1. 检查 `/dev/dri/card0` 存在
-2. 启动 Weston（`kiosk-shell`，DRM 后端，GL 渲染器 llvmpipe）
-3. 等待 Wayland socket 就绪（最多 300 秒，每 10 秒打印进度）
-4. 用 ffplay 播放测试视频（`-loop 0` 循环，`-x 284 -y 160`，300 秒超时）
-5. 接受 exit code 0、123、124 为通过
-6. 输出 `FFPLAY_TEST_PASSED` 或 `FFPLAY_TEST_FAILED`
+`test_ffplay.sh` 启动 Weston 并等待 Wayland socket，再用 ffplay 播放短视频。
+ffplay 必须解码多帧并在片尾正常退出。Weston 注册扫描输出帧缓冲失败、播放超时或非零退出都判失败。
 
 失败时自动 dump：Weston 日志最后 30 行 + Weston stderr + ffplay stderr。
 
@@ -61,10 +43,11 @@ cargo xtask starry app qemu -t ffplay --arch x86_64
 
 这会依次：
 - 构建 StarryOS 内核（含 DRM display + PRIME dma-buf 支持）
-- 运行 `prebuild.sh` 构建 rootfs overlay（安装 Alpine 包、拷贝 Mesa/GL/SDL
-  运行时库、下载并压缩测试视频到 160p）
-- 启动 QEMU（virtio-gpu-pci 284×160，VNC :0，4 核 2G，UEFI 启动）
-- 等待测试结果（QEMU 进程超时 3600 秒，ffplay 超时 300 秒）
+- 运行 `prebuild.sh`：按 Alpine 包安装结果注入 Weston、Mesa 和 ffplay；需要时扩容本次运行的 rootfs 副本，不修改共享镜像；用宿主 `ffmpeg` 生成 320×180 测试视频
+- 启动 QEMU（virtio-gpu-pci 320×180，VNC :0，4 核 2G，UEFI 启动）
+- 等待测试结果（Weston socket 等待上限 300 秒，ffplay 播放上限 60 秒）
+
+`qemu-x86_64.toml` 选择 320×180：320 对齐 DRM 的 CVT 水平像素粒度和 GBM 行距，满足当前 virtio-gpu 2D 扫描输出对紧密行距的要求。
 
 ## 查看画面
 
@@ -74,27 +57,16 @@ QEMU 使用 VNC 输出，连接查看：
 vncviewer localhost:5900
 ```
 
-## 手动运行
-
-如果只想构建 overlay 不进 QEMU：
-
-```bash
-bash apps/starry/ffplay/prebuild.sh
-```
-
-需要设置环境变量 `STARRY_ROOTFS`、`STARRY_STAGING_ROOT`、
-`STARRY_OVERLAY_DIR`。
-
 ## 依赖的 Alpine 包
+
+`prebuild.sh` 保留基础镜像的 Alpine 版本，默认从 Alpine 官方 CDN 下载，可用 `STARRY_APK_MIRROR` 指定镜像。Mesa 驱动别名保留为符号链接。
 
 | 包 | 用途 |
 |---|---|
-| weston + weston-backend-drm + kiosk-shell | Wayland compositor + DRM 后端 |
+| weston（含 kiosk-shell）和 weston-backend-drm | Wayland compositor + DRM 后端 |
 | mesa-gbm | GBM 缓冲区管理（drm-backend 需要） |
-| mesa + mesa-egl + mesa-gl | Mesa GL 库 |
+| mesa-egl / mesa-gl / mesa-gles / mesa-dri-gallium | EGL、GL、GLES 和 llvmpipe 驱动 |
 | libinput | 输入设备抽象 |
 | libxkbcommon + xkeyboard-config | 键盘映射编译 |
 | pixman | 软件渲染引擎 |
 | ffplay + sdl2 | 带 SDL2 Wayland 后端的媒体播放器 |
-| ffmpeg | 合成测试视频（下载失败时备用） |
-| wget | 下载测试视频 |

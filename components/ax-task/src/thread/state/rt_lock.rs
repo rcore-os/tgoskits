@@ -37,7 +37,7 @@ impl ThreadLifecycle {
             if observed & RTLOCK_ACTIVE == 0 || decode_state(observed) != ThreadState::Running {
                 return Err(TaskError::InvalidConfiguration);
             }
-            let restored = observed >> SAVED_SHIFT;
+            let restored = restore_ordinary_state(observed);
             match self.state.compare_exchange_weak(
                 observed,
                 restored,
@@ -74,19 +74,20 @@ mod tests {
     fn ordinary_wake_is_saved_until_rt_lock_handoff() {
         let state = ThreadLifecycle::new();
         state.transition(ThreadState::Running).unwrap();
-        state.transition(ThreadState::Parking).unwrap();
+        state.enter_parking(1).unwrap();
         state.enter_rt_lock_wait().unwrap();
         assert!(state.in_rt_lock_wait());
-        state.transition(ThreadState::Parking).unwrap();
+        state.enter_parking(2).unwrap();
         assert_eq!(
             state.publish_blocked_from_parking().unwrap(),
             ParkPublication::Blocked
         );
-        let wake = state.publish_wake();
+        assert!(state.publish_park_wake(2).is_none());
+        let wake = state.publish_park_wake(1).unwrap();
         assert!(wake.saved_state_only());
         assert_eq!(state.state(), ThreadState::Blocked);
         assert!(!state.consume_wake(false));
-        assert!(state.publish_wake().already_pending());
+        assert!(state.publish_park_wake(1).unwrap().already_pending());
 
         let handoff = state.publish_rt_lock_wake().unwrap();
         assert!(!handoff.saved_state_only());
@@ -98,6 +99,7 @@ mod tests {
         state.restore_rt_lock_wait().unwrap();
         assert!(!state.in_rt_lock_wait());
         assert_eq!(state.state(), ThreadState::Parking);
+        assert_eq!(state.ordinary_park_generation(), 1);
         assert_eq!(
             state.publish_blocked_from_parking().unwrap(),
             ParkPublication::Notified
@@ -146,19 +148,23 @@ mod tests {
 
 #[cfg(all(test, not(miri)))]
 mod loom_tests {
-    use loom::sync::{Arc, atomic::AtomicU16};
+    use loom::sync::{Arc, atomic::AtomicU64};
 
     use super::*;
 
     #[test]
     fn ordinary_notification_survives_rt_lock_entry_and_restore() {
         loom::model(|| {
-            let publication = Arc::new(AtomicU16::new(ThreadState::Running as u16));
+            let generation = 7 << GENERATION_SHIFT;
+            let publication = Arc::new(AtomicU64::new(generation | ThreadState::Running as u64));
             let wake_state = Arc::clone(&publication);
             let waker = loom::thread::spawn(move || {
                 wake_state
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |observed| {
-                        Some(publish_ordinary_notification(observed))
+                        Some(publish_ordinary_notification(
+                            observed,
+                            WAKE_STATE_PUBLISHED,
+                        ))
                     })
                     .unwrap();
             });
@@ -169,12 +175,13 @@ mod loom_tests {
                 .unwrap();
             publication
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |observed| {
-                    Some(observed >> SAVED_SHIFT)
+                    Some(restore_ordinary_state(observed))
                 })
                 .unwrap();
             waker.join().unwrap();
             let final_state = publication.load(Ordering::Acquire);
             assert_eq!(final_state & WAKE_STATE_PUBLISHED, WAKE_STATE_PUBLISHED);
+            assert_eq!(final_state & !LIFECYCLE_MASK, generation);
             assert_eq!(decode_state(final_state), ThreadState::Running);
         });
     }

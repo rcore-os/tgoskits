@@ -1,0 +1,40 @@
+[base]
+id = 3
+name = "starry-ivshmem-mix-peer-2"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_ids = [2]
+
+[kernel]
+entry_point = 0x8020_0000
+kernel_path = "${workspace}/target/axbuild/images/qemu-aarch64/ivshmem-mix/starry/starryos.bin"
+kernel_load_addr = 0x8020_0000
+dtb_load_addr = 0x8000_0000
+ramdisk_path = "${workspace}/target/axbuild/images/qemu-aarch64/ivshmem-mix/starry/initramfs.cpio.gz"
+ramdisk_load_addr = 0x8400_0000
+cmdline = "loglevel=7 rdinit=/init"
+memory_regions = [
+  [0x8000_0000, 0x1000_0000, 0x7, 0],
+]
+
+[devices]
+passthrough = []
+disabled = [
+  { path = "/virtio_mmio@a003000" },
+  { path = "/virtio_mmio@a003200" },
+  { path = "/virtio_mmio@a003400" },
+  { path = "/virtio_mmio@a003600" },
+  { path = "/virtio_mmio@a003800" },
+  { path = "/virtio_mmio@a003a00" },
+  { path = "/virtio_mmio@a003c00" },
+  { path = "/virtio_mmio@a003e00" },
+  { path = "/pcie@10000000" },
+]
+
+[[devices.virtual]]
+id = "ivshmem0"
+model = "ivshmem-pci"
+group_id = 9
+peer_id = 2
+max_peers = 4
+output_size = 0x18000

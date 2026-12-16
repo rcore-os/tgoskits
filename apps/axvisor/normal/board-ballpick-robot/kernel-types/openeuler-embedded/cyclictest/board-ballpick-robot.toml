@@ -1,0 +1,82 @@
+board_type = "BallPick-Robot"
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=1"
+timeout = 480
+fail_regex = [
+    'Kernel panic - not syncing',
+    'Failed to initialize guest VM',
+    'Failed to start VM',
+    '(?m)^CASE_FAILED\b',
+]
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm list"
+success_regex = ['(?m)^1[ \t]+openeuler-embedded[ \t]+running\b']
+timeout = 30
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+success_regex = ['Attached VM\[1\] console']
+timeout = 30
+
+[[shell_check_steps]]
+shell_prefix = "~ #"
+shell_cmd = '''
+sh -eu <<'GUEST_CASE'
+test "$(cat /sys/devices/system/cpu/online)" = 0-3
+cd /guest-tests/cyclictest-1.00
+test "$(./cyclictest --help | sed -n '1p')" = 'cyclictest V 1.00'
+
+results=$(mktemp -d /root/openeuler-embedded-cyclictest.XXXXXX)
+hist=/tmp/latency-ssh.log
+if [ -e "$hist" ]; then
+    mv "$hist" "$results/previous-latency-ssh.log"
+fi
+./cyclictest -p 90 -m -i 10 -n -h 100 -l 1000000 -a 2-3 --histfile="$hist" &
+pid=$!
+for attempt in 1 2 3 4 5; do
+    for status in /proc/"$pid"/task/*/status; do
+        case "$status" in
+            /proc/"$pid"/task/"$pid"/status) continue ;;
+        esac
+        if grep -Eq '^Cpus_allowed_list:[[:space:]]*2$' "$status" 2>/dev/null; then
+            grep -E '^Pid:|^Cpus_allowed_list:' "$status" > "$results/affinity.log"
+            break 2
+        fi
+    done
+    sleep 1
+done
+rc=0
+wait "$pid" || rc=$?
+printf '\nCYCLICTEST_EXIT=%s results=%s\n' "$rc" "$results"
+test "$rc" -eq 0
+test -s "$results/affinity.log"
+cat "$results/affinity.log"
+cp "$hist" "$results/latency-ssh.log"
+cat "$hist"
+awk '
+    /^[0-9]+[[:space:]]+[0-9]+$/ { buckets++; samples += $2 }
+    /^# Histogram Overflows:/ && NF == 4 { overflows++; samples += $4 }
+    /^# Min Latencies:/ { min++ }
+    /^# Avg Latencies:/ { avg++ }
+    /^# Max Latencies:/ { max++ }
+    END {
+        printf "CYCLICTEST_SAMPLES %.0f\n", samples
+        exit !(buckets == 100 && overflows == 1 && min == 1 && avg == 1 &&
+               max == 1 && samples == 1000000)
+    }
+' "$hist"
+sync
+printf '\nCASE_%s case=openeuler-embedded-cyclictest results=%s\n' PASSED "$results"
+GUEST_CASE
+rc=$?
+test "$rc" -eq 0 || printf '\nCASE_%s case=openeuler-embedded-cyclictest exit=%s\n' FAILED "$rc"
+'''
+success_regex = ['(?m)^CASE_PASSED case=openeuler-embedded-cyclictest results=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_cmd = "poweroff"
+success_regex = ['reboot: Power down']
+timeout = 30

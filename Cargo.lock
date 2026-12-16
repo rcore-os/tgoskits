@@ -411,23 +411,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "arceos-ivc-publisher"
+name = "arceos-ivshmem-pci"
 version = "0.1.0"
 dependencies = [
  "ax-mm",
  "ax-std",
- "axhvc",
- "axivc",
+ "axivshmem",
+ "fdt-parser",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "arceos-ivc-subscriber"
+name = "arceos-ivshmem-publisher"
 version = "0.1.0"
 dependencies = [
- "ax-mm",
+ "arceos-ivshmem-pci",
  "ax-std",
- "axhvc",
- "axivc",
+]
+
+[[package]]
+name = "arceos-ivshmem-subscriber"
+version = "0.1.0"
+dependencies = [
+ "arceos-ivshmem-pci",
+ "ax-std",
+ "ivshmem-demo-protocol",
 ]
 
 [[package]]
@@ -437,6 +445,16 @@ dependencies = [
  "ax-mm",
  "ax-std",
  "fdt-parser",
+]
+
+[[package]]
+name = "arceos-riscv64-efi-test"
+version = "0.1.0"
+dependencies = [
+ "ax-alloc",
+ "ax-std",
+ "someboot",
+ "uefi-raw",
 ]
 
 [[package]]
@@ -1268,6 +1286,7 @@ dependencies = [
  "const-str",
  "irq-framework",
  "rdif-intc",
+ "rdif-serial",
  "rdrive",
  "thiserror 2.0.21",
 ]
@@ -1399,6 +1418,7 @@ dependencies = [
  "ax-sched",
  "axpanic",
  "cfg-if",
+ "intrusive-collections",
  "lock_api",
  "loom",
  "sbi-rt",
@@ -1579,7 +1599,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "axivc"
+name = "axivshmem"
 version = "0.1.1"
 dependencies = [
  "thiserror 2.0.21",
@@ -1606,6 +1626,7 @@ dependencies = [
  "anyhow",
  "ax-net",
  "ax-std",
+ "efi-boot",
  "httpboot-protocol",
  "object 0.38.1",
  "serde",
@@ -1904,6 +1925,21 @@ dependencies = [
  "serde_repr",
  "thiserror 2.0.21",
  "toml 1.1.8+spec-1.1.0",
+]
+
+[[package]]
+name = "ballpick-zephyr-task-switch"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ax-driver",
+ "ax-runtime",
+ "ax-std",
+ "ax-sync",
+ "axtest",
+ "axvisor",
+ "axvm",
+ "axvmconfig",
 ]
 
 [[package]]
@@ -3326,6 +3362,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "efi-boot"
+version = "0.1.0"
+dependencies = [
+ "uefi",
+ "uefi-raw",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4590,6 +4634,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "intrusive-collections"
+version = "0.9.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "189d0897e4cbe8c75efedf3502c18c887b05046e59d28404d4d8e46cbc4d1e86"
+dependencies = [
+ "memoffset",
+]
+
+[[package]]
 name = "io-kit-sys"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4641,6 +4694,13 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+
+[[package]]
+name = "ivshmem-demo-protocol"
+version = "0.1.0"
+dependencies = [
+ "axivshmem",
+]
 
 [[package]]
 name = "jiff"
@@ -5101,6 +5161,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e752191d037c44ad111a8caa762921926658402f01cc1253f7bef2020ece4f5e"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "linux-ivshmem-subscriber"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axivshmem",
+ "cc",
+ "ivshmem-demo-protocol",
+ "libc",
 ]
 
 [[package]]
@@ -7111,6 +7182,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "riscv-aia-driver"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "riscv-decode"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7986,7 +8064,6 @@ version = "0.7.8"
 dependencies = [
  "bitflags 2.13.2",
  "heapless",
- "log",
  "rdif-serial",
  "thiserror 2.0.21",
  "tock-registers 0.10.1",
@@ -8005,6 +8082,7 @@ dependencies = [
  "bit_field",
  "byte-unit",
  "byteorder",
+ "efi-boot",
  "fdt-edit",
  "fdt-raw",
  "heapless",
@@ -8017,6 +8095,7 @@ dependencies = [
  "prettyplease 0.3.0",
  "quote",
  "ranges-ext",
+ "rdif-serial",
  "sbi-rt",
  "smccc",
  "some-serial",
@@ -8038,6 +8117,7 @@ dependencies = [
  "anyhow",
  "arm-gic-driver",
  "ax-cpu",
+ "ax-crate-interface",
  "ax-lazyinit",
  "ax-percpu",
  "ax-riscv-plic",
@@ -8052,13 +8132,17 @@ dependencies = [
  "page-table-generic",
  "rdif-intc",
  "rdif-msi",
+ "rdif-serial",
  "rdrive",
  "riscv",
+ "riscv-aia-driver",
  "sbi-rt",
  "someboot",
  "somehal-macros",
  "thiserror 2.0.21",
  "tock-registers 0.10.1",
+ "uefi",
+ "x86",
  "x86-apic-driver",
 ]
 
@@ -8160,7 +8244,7 @@ dependencies = [
  "axbacktrace",
  "axfs-backends",
  "axfs-ng-vfs",
- "axhvc",
+ "axivshmem",
  "axklib",
  "axplat-dyn",
  "axpoll",
@@ -8640,6 +8724,13 @@ dependencies = [
  "anyhow",
  "axbuild",
  "tokio",
+]
+
+[[package]]
+name = "tgos-ivshmem-zephyr"
+version = "0.1.0"
+dependencies = [
+ "axivshmem",
 ]
 
 [[package]]

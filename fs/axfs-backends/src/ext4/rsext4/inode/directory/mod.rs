@@ -13,7 +13,10 @@ use rsext4::{
 };
 
 use super::{
-    super::{fs::NamespaceChange, util::directory_entry_type_to_vfs},
+    super::{
+        fs::{NamespaceChange, ZeroLinkTransition},
+        util::directory_entry_type_to_vfs,
+    },
     Inode, LocatedInode, into_vfs_err,
 };
 
@@ -230,7 +233,7 @@ impl DirMutOps for Inode {
         } else {
             NamespaceChange::Directory
         };
-        let reap_claim = self.lifetime.mutate_namespace(scope, |state| {
+        let transition = self.lifetime.mutate_namespace(scope, |state| {
             let info = state
                 .ext4
                 .lookup_child(self.number(), raw_name)?
@@ -246,15 +249,13 @@ impl DirMutOps for Inode {
             } else {
                 state.ext4.unlink(self.number(), raw_name)
             }?;
-            if outcome.requires_reap() {
-                Ok(state.publish_zero_link(outcome.inode))
+            Ok(if outcome.requires_reap() {
+                state.publish_zero_link_transition(outcome.inode)
             } else {
-                Ok(None)
-            }
+                ZeroLinkTransition::None
+            })
         })?;
-        if let Some(claim) = reap_claim {
-            self.fs().reap(claim)?;
-        }
+        self.fs().finish_zero_link(transition)?;
         self.finish_directory_change()
     }
 
@@ -286,7 +287,7 @@ impl DirMutOps for Inode {
             (true, false, true) => rsext4::RenameOptions::WHITEOUT_NO_REPLACE,
             _ => return Err(VfsError::InvalidInput),
         };
-        let reap_claim = self
+        let transition = self
             .lifetime
             .mutate_namespace(NamespaceChange::Topology, |state| {
                 state.ensure_linked_parent(dst_dir.number())?;
@@ -299,14 +300,12 @@ impl DirMutOps for Inode {
                 )?;
                 Ok(
                     match outcome.replaced.filter(|outcome| outcome.requires_reap()) {
-                        Some(outcome) => state.publish_zero_link(outcome.inode),
-                        None => None,
+                        Some(outcome) => state.publish_zero_link_transition(outcome.inode),
+                        None => ZeroLinkTransition::None,
                     },
                 )
             })?;
-        if let Some(claim) = reap_claim {
-            self.fs().reap(claim)?;
-        }
+        self.fs().finish_zero_link(transition)?;
         if !self.fs().background_writeback_enabled()
             || self.writeback_policy()?.syncs_directory()
             || dst_dir.writeback_policy()?.syncs_directory()

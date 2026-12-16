@@ -1,0 +1,39 @@
+[base]
+id = 2
+name = "arceos-ivshmem-smoke-subscriber"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_ids = [1]
+
+[kernel]
+entry_point = 0x8020_0000
+kernel_path = "${workspace}/target/aarch64-unknown-linux-musl/release/arceos-ivshmem-subscriber.bin"
+kernel_load_addr = 0x8020_0000
+dtb_load_addr = 0x8000_0000
+cmdline = "axvisor.ivshmem_case=arceos-message-smoke"
+memory_regions = [
+  [0x8000_0000, 0x1000_0000, 0x7, 0],
+]
+
+[devices]
+disabled = [
+  { path = "/virtio_mmio@a003000" },
+  { path = "/virtio_mmio@a003200" },
+  { path = "/virtio_mmio@a003400" },
+  { path = "/virtio_mmio@a003600" },
+  { path = "/virtio_mmio@a003800" },
+  { path = "/virtio_mmio@a003a00" },
+  { path = "/virtio_mmio@a003c00" },
+  { path = "/virtio_mmio@a003e00" },
+  { path = "/pcie@10000000" },
+]
+
+[[devices.virtual]]
+id = "ivshmem0"
+model = "ivshmem-pci"
+group_id = 10
+peer_id = 1
+max_peers = 2
+common_size = 0
+output_size = 0x7000
+message_lanes = false

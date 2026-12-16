@@ -1,4 +1,4 @@
-use core::{arch::global_asm, hint::spin_loop, sync::atomic::Ordering};
+use core::{arch::global_asm, hint::spin_loop, num::NonZeroU64};
 
 use x86::msr::{
     IA32_APIC_BASE, IA32_X2APIC_APICID, IA32_X2APIC_ESR, IA32_X2APIC_ICR, rdmsr, wrmsr,
@@ -8,7 +8,13 @@ use crate::{mem::phys_to_virt, power::CpuOnError, smp::PerCpuMeta};
 
 pub const AP_TRAMPOLINE_PADDR: usize = 0x8000;
 const AP_TRAMPOLINE_VECTOR: u8 = (AP_TRAMPOLINE_PADDR >> 12) as u8;
-const AP_TRAMPOLINE_SIZE: usize = 0x1000;
+const AP_TRAMPOLINE_SIZE: usize = crate::consts::PAGE_SIZE;
+pub(super) const AP_TRAMPOLINE_MAPPING: crate::mem::MemoryMapping =
+    crate::mem::MemoryMapping::Mapped {
+        cache: crate::mem::MemoryCache::Normal,
+        writable: true,
+        executable: true,
+    };
 
 const LAPIC_REG_ESR: u32 = 0x280;
 const LAPIC_REG_ICR_LOW: u32 = 0x300;
@@ -88,6 +94,8 @@ __x86_ap_long_mode:
     movq __x86_ap_trampoline_stack(%rip), %rsp
     movq __x86_ap_trampoline_arg(%rip), %rdi
     movq __x86_ap_trampoline_entry(%rip), %rax
+    # Match the SysV C entry stack alignment without returning to the trampoline.
+    pushq $0
     jmp *%rax
 
     .balign 8
@@ -146,56 +154,67 @@ fn current_apic_id() -> usize {
     }
 }
 
+/// The trampoline loads CR3 through EAX before entering long mode.
+pub(crate) fn ap_boot_cr3(root_paddr: usize) -> Option<u32> {
+    u32::try_from(root_paddr).ok()
+}
+
 pub(crate) fn kick_secondary_cpu(
     apic_id: usize,
     entry: usize,
     arg: usize,
+    tsc_hz: NonZeroU64,
 ) -> Result<(), CpuOnError> {
     if apic_id == current_apic_id() {
         return Err(CpuOnError::AlreadyOn);
     }
     let apic_id = u32::try_from(apic_id).map_err(|_| CpuOnError::InvalidParameters)?;
     let meta = unsafe { &*(phys_to_virt(arg) as *const PerCpuMeta) };
-    if meta.boot_table_paddr > u32::MAX as usize {
-        return Err(CpuOnError::Other(anyhow::anyhow!(
+    let cr3 = ap_boot_cr3(meta.boot_table_paddr).ok_or_else(|| {
+        CpuOnError::Other(anyhow::anyhow!(
             "x86 AP startup requires <4G CR3, got {:#x}",
             meta.boot_table_paddr
-        )));
-    }
+        ))
+    })?;
 
+    // A single-CPU plan does not own the trampoline. Never write to a
+    // firmware reservation if AP start is requested without a matching grant.
+    if !crate::mem::memory_map().iter().any(|region| {
+        region.memory_type == crate::mem::MemoryType::BootData
+            && region.mapping == AP_TRAMPOLINE_MAPPING
+            && region.physical_start <= AP_TRAMPOLINE_PADDR
+            && AP_TRAMPOLINE_PADDR + AP_TRAMPOLINE_SIZE
+                <= region.physical_start + region.size_in_bytes
+    }) {
+        return Err(CpuOnError::InvalidParameters);
+    }
     let entry_virt = crate::mem::__kimage_va(entry) as usize;
     prepare_trampoline(
-        meta.boot_table_paddr as u64,
+        cr3,
         meta.stack_top_virt as u64,
         arg as u64,
         entry_virt as u64,
     );
 
     send_ipi(apic_id, ICR_INIT_ASSERT)?;
-    delay_us(10_000);
+    delay_us(10_000, tsc_hz);
     send_ipi(apic_id, ICR_INIT_DEASSERT)?;
-    delay_us(200);
+    delay_us(200, tsc_hz);
     send_ipi(apic_id, ICR_STARTUP_BASE | AP_TRAMPOLINE_VECTOR as u32)?;
-    delay_us(200);
+    delay_us(200, tsc_hz);
     send_ipi(apic_id, ICR_STARTUP_BASE | AP_TRAMPOLINE_VECTOR as u32)?;
     Ok(())
 }
 
-fn us_to_tsc_ticks(us: u64) -> u64 {
-    let freq = super::trap::tsc_freq() as u128;
-    let ticks = (freq * us as u128) / 1_000_000;
-    ticks.max(1) as u64
-}
-
-fn delay_us(us: u64) {
+fn delay_us(us: u64, tsc_hz: NonZeroU64) {
     let start = ax_cpu::timer::read_counter();
-    let target = us_to_tsc_ticks(us);
+    let target = ((tsc_hz.get() as u128 * us as u128) / 1_000_000).max(1) as u64;
     while ax_cpu::timer::read_counter().wrapping_sub(start) < target {
         spin_loop();
     }
 }
 
-fn prepare_trampoline(cr3: u64, stack: u64, arg: u64, entry: u64) {
+fn prepare_trampoline(cr3: u32, stack: u64, arg: u64, entry: u64) {
     let src_start = core::ptr::addr_of!(__x86_ap_trampoline_start);
     let src_end = core::ptr::addr_of!(__x86_ap_trampoline_end);
     let len = src_end as usize - src_start as usize;
@@ -223,7 +242,7 @@ fn prepare_trampoline(cr3: u64, stack: u64, arg: u64, entry: u64) {
         write_u64(
             dst,
             sym_offset(core::ptr::addr_of!(__x86_ap_trampoline_cr3)),
-            cr3,
+            u64::from(cr3),
         );
         write_u64(
             dst,
@@ -242,7 +261,7 @@ fn prepare_trampoline(cr3: u64, stack: u64, arg: u64, entry: u64) {
         );
     }
 
-    core::sync::atomic::fence(Ordering::SeqCst);
+    ax_cpu::barrier::data_fence();
 }
 
 fn sym_offset(sym: *const u8) -> usize {

@@ -45,7 +45,7 @@
 </g>
 <g><rect x="732.0" y="507" width="328.0" height="80" rx="12" fill="var(--os-diagram-cell, #fff)" stroke="var(--os-diagram-border, #d7e2e9)" stroke-width="1.5"/>
 <text x="896.0" y="537" font-size="22" font-weight="650" text-anchor="middle">虚拟 I/O 与通信</text>
-<text x="896.0" y="566" font-size="17" font-weight="400" text-anchor="middle">axvirtio-* · axivc · axhvc</text>
+<text x="896.0" y="566" font-size="17" font-weight="400" text-anchor="middle">axvirtio-* · ivshmem-pci · axhvc</text>
 </g>
 <path d="M550 588V606m-6-8 6 8 6-8" fill="none" stroke="var(--os-diagram-arrow, #779bab)" stroke-width="2"/>
 <g><rect x="40.0" y="617" width="501.0" height="80" rx="12" fill="var(--os-diagram-cell, #fff)" stroke="var(--os-diagram-border, #d7e2e9)" stroke-width="1.5"/>

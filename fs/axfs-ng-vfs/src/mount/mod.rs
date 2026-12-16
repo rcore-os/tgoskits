@@ -255,18 +255,24 @@ impl Drop for DetachedMount {
         let domain = self.root.domain();
         let topology = domain.topology.lock();
         let mut unlinked = vec![self.root.clone()];
+        let mut detached_locations = Vec::new();
         let mut index = 0;
         while index < unlinked.len() {
             let mount = unlinked[index].clone();
             let children = core::mem::take(&mut *mount.children.lock());
             unlinked.extend(children.into_values());
-            mount.location.lock().take();
+            // Defer dropping detached Locations until both the RawSpinLock and
+            // domain.topology lock are released.
+            if let Some(detached) = mount.location.lock().take() {
+                detached_locations.push(detached);
+            }
             mount.leave_propagation_relations_locked();
             index += 1;
         }
         domain.topology_changed();
         drop(topology);
         // Releasing final filesystem owners may invoke sleepable callbacks.
+        drop(detached_locations);
         drop(unlinked);
     }
 }
@@ -405,12 +411,7 @@ impl Mountpoint {
         location_in_parent: Option<Location>,
         source: &str,
     ) -> Arc<Self> {
-        Self::new_with_device_source(
-            fs,
-            location_in_parent,
-            fs.mount_state.anonymous_device,
-            source,
-        )
+        Self::new_with_device_source(fs, location_in_parent, fs.anonymous_device(), source)
     }
 
     /// Creates a mountpoint with an explicitly selected filesystem device
@@ -1280,7 +1281,7 @@ impl Location {
         source: &str,
         options: MountOptions,
     ) -> VfsResult<Arc<Mountpoint>> {
-        self.mount_with_device_options(fs, fs.mount_state.anonymous_device, source, options)
+        self.mount_with_device_options(fs, fs.anonymous_device(), source, options)
     }
 
     /// Mounts a filesystem with an explicitly selected device number and

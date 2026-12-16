@@ -19,7 +19,7 @@ dtb_load_addr = 0x4000_0000
 # Keep PID 1 waiting while a new session leader acquires the console tty.
 # The interactive shell can then deliver Ctrl+C to foreground applications.
 # The host retains eMMC; the guest mounts its private ext4 image over VirtIO.
-cmdline = 'root=/dev/sda rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 init=/bin/sh HOME=/root USER=root HOSTNAME=starry -- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /usr/bin/setsid --fork --wait --ctty /bin/sh -i"'
+cmdline = 'root=/dev/vda rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 init=/bin/sh HOME=/root USER=root HOSTNAME=starry -- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /usr/bin/setsid --fork --wait --ctty /bin/sh -i"'
 
 # Keep a fixed 256 MiB region below 4 GiB for the kernel and DMA32 devices,
 # while allowing ordinary allocations to use the 2 GiB high-memory region.

@@ -2,7 +2,11 @@ use std::{fs, path::Path};
 
 use tempfile::tempdir;
 
-use super::{load_qemu_app_case_fields, prepare_qemu_app_case, resolve_qemu_config};
+use super::{
+    DEFAULT_ROOTFS_MIN_FREE_MIB, DefaultRootfsPreparation, RootfsPreparation,
+    load_qemu_app_case_fields, prepare_qemu_app_case, qemu_app_rootfs_preparation,
+    resolve_qemu_config,
+};
 use crate::starry::app::{
     discover_apps,
     test_support::{write_case_file, write_test_image_config},
@@ -229,4 +233,80 @@ fn qemu_case_fields_load_grouped_commands_and_subcases() {
         vec!["/usr/bin/app-sqlite", "/usr/bin/app-sqlite-deep"]
     );
     assert_eq!(fields.test_case.subcases.len(), 2);
+}
+
+#[test]
+fn default_rootfs_preparation_reads_min_free_mib() {
+    let root = tempdir().unwrap();
+    write_case_file(
+        root.path(),
+        "doom",
+        "qemu-x86_64.toml",
+        "args = []\nuefi = true\nto_bin = true\nfail_regex = \
+         []\n\n[rootfs_preparation]\nmin_free_mib = 256\n",
+    );
+    let app = discover_apps(root.path())
+        .unwrap()
+        .into_iter()
+        .find(|app| app.name == "doom")
+        .unwrap();
+    let config = root.path().join("apps/starry/doom/qemu-x86_64.toml");
+
+    let preparation = qemu_app_rootfs_preparation(&app, &config).unwrap();
+
+    assert_eq!(
+        preparation,
+        RootfsPreparation::Default(DefaultRootfsPreparation { min_free_mib: 256 })
+    );
+}
+
+#[test]
+fn default_rootfs_preparation_defaults_min_free_mib() {
+    let root = tempdir().unwrap();
+    write_case_file(
+        root.path(),
+        "doom",
+        "qemu-x86_64.toml",
+        "args = []\nuefi = true\nto_bin = true\nfail_regex = []\n",
+    );
+    let app = discover_apps(root.path())
+        .unwrap()
+        .into_iter()
+        .find(|app| app.name == "doom")
+        .unwrap();
+    let config = root.path().join("apps/starry/doom/qemu-x86_64.toml");
+
+    let preparation = qemu_app_rootfs_preparation(&app, &config).unwrap();
+
+    match preparation {
+        RootfsPreparation::Default(config) => {
+            assert_eq!(config.min_free_mib, DEFAULT_ROOTFS_MIN_FREE_MIB);
+        }
+        other => panic!("unexpected rootfs preparation: {other:?}"),
+    }
+}
+
+#[test]
+fn app_owned_rootfs_preparation_rejects_min_free_mib() {
+    let root = tempdir().unwrap();
+    write_case_file(
+        root.path(),
+        "doom",
+        "qemu-x86_64.toml",
+        "args = []\nuefi = true\nto_bin = true\nfail_regex = []\n\n[rootfs_preparation]\nmode = \
+         \"app-owned\"\nbuilder = \"build-rootfs.sh\"\ntarget_arch = \"x86_64\"\nmin_free_mib = \
+         256\n",
+    );
+    let app = discover_apps(root.path())
+        .unwrap()
+        .into_iter()
+        .find(|app| app.name == "doom")
+        .unwrap();
+    let config = root.path().join("apps/starry/doom/qemu-x86_64.toml");
+
+    let error = qemu_app_rootfs_preparation(&app, &config)
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("min_free_mib"), "unexpected error: {error}");
 }

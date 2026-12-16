@@ -4,7 +4,6 @@ timeout = 2400
 cases = [
     "shell-and-block/qemu-aarch64.toml",
     "pool/qemu-aarch64.toml",
-    "ivc/qemu-aarch64.toml",
     "pool-http/qemu-aarch64.toml",
     "dashboard/qemu-aarch64.toml",
 ]

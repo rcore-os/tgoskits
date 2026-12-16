@@ -5,7 +5,7 @@ use ax_plat::{
     impl_plat_interface,
     init::InitIf,
     irq::{HwIrq, IpiTarget, IrqError, IrqId, IrqIf, IrqNumber, IrqSource, TrapVector},
-    mem::{CpuSharedMemoryModel, DCacheOp, IomapAttrs, IomapDecision, IomapError, MemIf, RawRange},
+    mem::{CpuSharedMemoryModel, DCacheOp, IomapAttrs, IomapDecision, IomapError, MemIf},
     power::PowerIf,
     time::TimeIf,
 };
@@ -44,6 +44,10 @@ impl ConsoleIf for DummyConsole {
         Err(ConsoleDeviceIdError::NotSpecified)
     }
 
+    fn early_serial_address() -> Option<ax_plat::console::SerialAddress> {
+        None
+    }
+
     fn begin_runtime_handoff() -> ConsoleHandoffResult {
         Ok(())
     }
@@ -79,15 +83,7 @@ impl MemIf for DummyMem {
         ax_plat::mem::StageOneTlbDomain::Unavailable
     }
 
-    fn phys_ram_ranges() -> &'static [RawRange] {
-        &[]
-    }
-
-    fn reserved_phys_ram_ranges() -> &'static [RawRange] {
-        &[]
-    }
-
-    fn mmio_ranges() -> &'static [RawRange] {
+    fn phys_memory_regions() -> &'static [ax_plat::mem::PhysMemRegion] {
         &[]
     }
 

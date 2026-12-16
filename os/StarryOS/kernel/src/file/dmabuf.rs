@@ -25,9 +25,9 @@ use kdrm_core::{
     drm_dma_buf_upstream::dma_buf_export,
     drm_prime_upstream::{DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps},
 };
-use linux_raw_sys::general::O_RDWR;
+use linux_raw_sys::general::{DMA_BUF_MAGIC, O_RDWR};
 
-use super::{FileLike, Kstat, dma_buf_seek};
+use super::{FileLike, Kstat, StatfsIdentity, dma_buf_seek};
 use crate::{StarryError, StarryResult, mm::SharedMapping, sync::Mutex};
 
 const DMA_BUF_MASK: u64 = u32::MAX as u64;
@@ -345,6 +345,10 @@ impl Pollable for DmaBufFile {
 }
 
 impl FileLike for DmaBufFile {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(DMA_BUF_MAGIC))
+    }
+
     fn seek(&self, pos: ax_io::SeekFrom) -> StarryResult<u64> {
         dma_buf_seek(self.alloc.size as u64, pos)
     }

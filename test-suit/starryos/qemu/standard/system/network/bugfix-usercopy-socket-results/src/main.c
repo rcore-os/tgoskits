@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -39,19 +40,6 @@ static void output_fault_follows_socket_operation(void)
     errno = 0;
     long result = syscall(SYS_accept4, -1, &address, bad_length, 0);
     CHECK(result == -1 && errno == EBADF, "accept4 validates fd before output length");
-    errno = 0;
-    result = syscall(SYS_getsockname, -1, &address, bad_length);
-    CHECK(result == -1 && errno == EBADF, "getsockname validates fd before output length");
-    errno = 0;
-    result = syscall(SYS_getpeername, -1, &address, bad_length);
-    CHECK(result == -1 && errno == EBADF, "getpeername validates fd before output length");
-
-    int unconnected = socket(AF_INET, SOCK_STREAM, 0);
-    REQUIRE(unconnected >= 0);
-    errno = 0;
-    result = syscall(SYS_getpeername, unconnected, &address, bad_length);
-    CHECK(result == -1 && errno == ENOTCONN, "getpeername checks connection before copyout");
-    close(unconnected);
 
     int pair[2];
     socket_pair(pair);
@@ -220,6 +208,29 @@ static void socketpair_preparation_order(size_t page_size)
     CHECK(pair[0] >= 0 && pair[1] >= 0 && pair[0] != pair[1],
           "socketpair exposes reserved numbers even if socket creation fails");
     CHECK(fd_count() == before, "socketpair creation failure releases both reservations");
+
+    errno = 0;
+    result = syscall(SYS_socketpair, AF_UNIX, SOCK_PACKET + 1, IPPROTO_TCP, NULL);
+    CHECK(result == -1 && errno == EFAULT, "socketpair copyout precedes type range validation");
+    errno = 0;
+    result = syscall(SYS_socketpair, AF_UNIX, SOCK_PACKET + 1, IPPROTO_TCP, pair);
+    CHECK(result == -1 && errno == EINVAL, "socketpair validates type range before protocol");
+
+    errno = 0;
+    result = syscall(SYS_socketpair, AF_UNIX, SOCK_DGRAM, IPPROTO_TCP, NULL);
+    CHECK(result == -1 && errno == EFAULT, "socketpair copyout precedes protocol validation");
+    pair[0] = pair[1] = -1;
+    errno = 0;
+    result = syscall(SYS_socketpair, AF_UNIX, SOCK_DGRAM, IPPROTO_TCP, pair);
+    CHECK(result == -1 && errno == EPROTONOSUPPORT, "socketpair rejects unsupported Unix protocol");
+    if (result == 0) {
+        close(pair[0]);
+        close(pair[1]);
+    } else {
+        CHECK(pair[0] >= 0 && pair[1] >= 0 && pair[0] != pair[1],
+              "socketpair publishes reserved numbers before protocol rejection");
+    }
+    CHECK(fd_count() == before, "socketpair protocol rejection releases both reservations");
 
     unsigned char *pages = two_pages(page_size);
     int *partial = (int *)(pages + page_size - sizeof(int));

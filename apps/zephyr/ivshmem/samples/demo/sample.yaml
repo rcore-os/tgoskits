@@ -1,0 +1,6 @@
+sample:
+  name: TGOS IVSHMEM functional demo
+tests:
+  sample.tgos_ivshmem.demo:
+    tags: ivshmem
+    platform_allow: orangepi_5_plus_rk3588

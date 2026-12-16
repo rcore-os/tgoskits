@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     build::CommonConfig,
     context::{AppContext, WorkspaceContext},
-    support::ovmf::OvmfFirmware,
+    support::{ovmf::OvmfFirmware, process::output_tail},
 };
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(75);
@@ -41,8 +41,8 @@ impl QemuChild {
         let stderr = fs::read_to_string(root.join("qemu-stderr.log")).unwrap_or_default();
         bail!(
             "QEMU exited before the test completed: {status}; serial tail:\n{}\nstderr tail:\n{}",
-            tail(&serial, 4096),
-            tail(&stderr, 4096),
+            output_tail(&serial, 4096),
+            output_tail(&stderr, 4096),
         )
     }
 }
@@ -54,16 +54,6 @@ impl Drop for QemuChild {
             let _ = child.wait();
         }
     }
-}
-
-fn tail(text: &str, limit: usize) -> String {
-    text.chars()
-        .rev()
-        .take(limit)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -261,7 +251,7 @@ async fn status(
     let log = fs::read_to_string(root.join("ota-qemu.log")).unwrap_or_default();
     bail!(
         "OTA status timed out: {last}; QEMU serial tail:\n{}",
-        tail(&log, 2048)
+        output_tail(&log, 2048)
     )
 }
 
@@ -374,7 +364,7 @@ async fn build_boot_kernels(
     Ok(BootKernels { cmdline, initramfs })
 }
 
-pub(super) async fn test_direct_ota(
+pub(crate) async fn test_direct_ota(
     workspace: &WorkspaceContext,
     target: &str,
     server_only: bool,

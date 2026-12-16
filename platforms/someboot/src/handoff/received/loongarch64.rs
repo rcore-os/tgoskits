@@ -1,31 +1,18 @@
 //! LoongArch consumption of the architecture-neutral handoff record.
-use core::{
-    cell::UnsafeCell,
-    sync::atomic::{AtomicUsize, Ordering},
-};
 
-pub(crate) use crate::handoff::protocol::HANDOFF_GUID;
 use crate::{
+    boot_cell::BootCell,
     handoff::protocol::{HandoffRecord, memory_kind},
     mem::{MemoryDescriptor, MemoryType, add_memory_descriptor},
 };
-pub(crate) const RETIRED_HANDOFF_GUID: uefi::Guid =
-    uefi::guid!("5d34b5d2-9a5b-4d0f-8e3c-6bb3dfc6a1fe");
-static INHERITED_PAYLOAD: AtomicUsize = AtomicUsize::new(0);
-struct SnapshotStorage(UnsafeCell<HandoffRecord>);
-// SAFETY: the EFI boot CPU initializes this once, before SMP or OS entry. It is
-// immutable afterward, independently of the producer's reusable firmware table.
-unsafe impl Sync for SnapshotStorage {}
-static SNAPSHOT: SnapshotStorage = SnapshotStorage(UnsafeCell::new(HandoffRecord::empty()));
+#[cfg(feature = "efi-handoff")]
+static INHERITED_TABLE: BootCell<usize> = BootCell::new(0);
+static SNAPSHOT: BootCell<Option<HandoffRecord>> = BootCell::new(None);
 
 /// # Safety
-/// Early boot only, before consumers or SMP. The trusted firmware allocation
-/// must stay live until its memory map and resources have been restored.
-pub(crate) unsafe fn remember_inherited_payload(pointer: *const HandoffRecord) {
-    // SAFETY: the EFI configuration entry supplies the retained allocation.
-    let payload =
-        unsafe { HandoffRecord::from_ptr(pointer) }.expect("invalid inherited EFI handoff");
-    assert!(payload.boot_services_exited(), "expected post-EBS handoff");
+/// Early boot only, before consumers or SMP. The record has been validated as
+/// post-EBS. If publishing is enabled, its table slot must stay live for reuse.
+pub(crate) unsafe fn remember_inherited_payload(payload: &HandoffRecord) {
     for resource in payload.resource_slice().expect("validated resource count") {
         assert!(
             resource.range.end().is_some_and(|end| end <= 1 << 48),
@@ -34,22 +21,21 @@ pub(crate) unsafe fn remember_inherited_payload(pointer: *const HandoffRecord) {
     }
     // SAFETY: boot CPU only, and this destination is never written again.
     unsafe {
-        SNAPSHOT.0.get().write(*payload);
         crate::handoff::received::remember(payload.metadata());
+        #[cfg(feature = "efi-handoff")]
+        INHERITED_TABLE.update(|address| *address = core::ptr::from_ref(payload) as usize);
+        SNAPSHOT.update(|snapshot| *snapshot = Some(*payload));
     }
-    INHERITED_PAYLOAD.store(pointer as usize, Ordering::Release);
 }
 
+#[cfg(feature = "efi-handoff")]
 pub(crate) fn inherited_table() -> Option<usize> {
-    let address = INHERITED_PAYLOAD.load(Ordering::Acquire);
+    let address = *INHERITED_TABLE;
     (address != 0).then_some(address)
 }
 
 pub(crate) fn inherited_payload() -> Option<&'static HandoffRecord> {
-    inherited_table()?;
-    // SAFETY: release/acquire publishes the immutable per-image copy, which is
-    // separate from the reusable configuration table modified by producers.
-    Some(unsafe { &*SNAPSHOT.0.get() })
+    SNAPSHOT.as_ref()
 }
 
 fn receiver_map(payload: &HandoffRecord) -> crate::handoff::memory::BootMap {
@@ -92,17 +78,20 @@ pub(crate) fn restore_inherited_memory_map() {
     }
 }
 
-pub(crate) fn encode_kind(kind: MemoryType) -> u32 {
-    match kind {
+#[cfg(feature = "efi-handoff")]
+fn encode_kind(kind: MemoryType) -> Result<u32, crate::handoff::HandoffError> {
+    Ok(match kind {
         MemoryType::Free => memory_kind::FREE,
         MemoryType::Ram => memory_kind::RAM,
         MemoryType::KImage => memory_kind::KIMAGE,
-        MemoryType::Reserved => memory_kind::RESERVED,
+        // The inherited wire format can retain runtime RAM as reserved
+        // when its mapping uses the same policy as ordinary reservations.
+        MemoryType::Reserved | MemoryType::FirmwareRuntime => memory_kind::RESERVED,
         MemoryType::Mmio => memory_kind::MMIO,
         MemoryType::PerCpuData => memory_kind::PER_CPU,
-        MemoryType::BootData => memory_kind::BOOT_DATA,
+        MemoryType::BootData | MemoryType::ReclaimableInitramfs => memory_kind::BOOT_DATA,
         MemoryType::BootReclaimable => memory_kind::RECLAIMABLE,
-    }
+    })
 }
 fn decode_kind(kind: u32) -> MemoryType {
     match kind {
@@ -117,25 +106,34 @@ fn decode_kind(kind: u32) -> MemoryType {
         _ => unreachable!("validated boot memory kind"),
     }
 }
-static TAKEN_OVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+struct TakeoverReport {
+    ranges: [crate::handoff::ReclaimedMemory; crate::handoff::protocol::MAX_REGIONS],
+    count: usize,
+}
 
-pub(crate) fn complete_takeover() {
+static RECLAIMED: BootCell<Option<TakeoverReport>> = BootCell::new(None);
+
+/// # Safety
+/// The primary CPU must complete takeover before publishing the memory map to
+/// any concurrent readers. No earlier memory-map borrow may survive.
+pub(crate) unsafe fn complete_takeover() {
     let Some(payload) = inherited_payload() else {
         return;
     };
-    assert!(
-        !TAKEN_OVER.swap(true, Ordering::AcqRel),
-        "boot memory already completed"
-    );
-    let mut next = crate::mem::MemoryMap::new();
+    assert!(RECLAIMED.is_none(), "boot memory already completed");
     let mut reclaimed =
         [crate::handoff::ReclaimedMemory::EMPTY; crate::handoff::protocol::MAX_REGIONS];
     let mut reclaimed_count = 0;
     let mut ram = 0usize;
     let mut pools = 0usize;
-    for region in crate::mem::memory_map() {
-        let region = region.clone();
-        if region.memory_type == MemoryType::BootReclaimable {
+    // Preserve boundaries between returned pages and pre-existing free banks.
+    // Otherwise a large bank's allocator metadata can absorb an entire small
+    // returned range at the start of the combined bank.
+    let release = |map: &mut crate::mem::MemoryMap| {
+        for region in map
+            .iter_mut()
+            .filter(|region| region.memory_type == MemoryType::BootReclaimable)
+        {
             let range = crate::boot_resources::PhysicalRange::new(
                 region.physical_start as u64,
                 region.size_in_bytes as u64,
@@ -161,23 +159,21 @@ pub(crate) fn complete_takeover() {
             reclaimed_count += 1;
             pools += pool_bytes as usize;
             ram += region.size_in_bytes - pool_bytes as usize;
+            region.memory_type = MemoryType::Free;
+            region.mapping = region.memory_type.default_mapping();
         }
-    }
-    let mut completed = current_map::<512>().expect("receiver boot map capacity");
-    completed.complete_takeover();
-    for region in &completed.regions[..completed.len] {
-        next.push(MemoryDescriptor::new_with_range(
-            region.range.start as usize..region.range.end().unwrap() as usize,
-            decode_kind(region.kind),
-        ))
-        .expect("boot memory map capacity");
-    }
-    crate::mem::replace_boot_map(next);
-    // SAFETY: the boot CPU publishes this once before platform entry/SMP.
+    };
+    // SAFETY: takeover is exclusive and precedes publication to the allocator.
+    unsafe { crate::mem::update_boot_memory_map(release) };
+    // SAFETY: the boot CPU publishes the completed report once before SMP.
     unsafe {
-        RECLAIMED.0.get().write(reclaimed);
+        RECLAIMED.update(|report| {
+            *report = Some(TakeoverReport {
+                ranges: reclaimed,
+                count: reclaimed_count,
+            });
+        });
     }
-    RECLAIMED_COUNT.store(reclaimed_count, Ordering::Release);
     for record in &reclaimed[..reclaimed_count] {
         crate::console::_print(format_args!(
             "boot_memory_reclaimed {:#x}..{:#x} ram={} resources={}\n",
@@ -205,33 +201,26 @@ pub(crate) fn complete_takeover() {
 
 /// Export the frozen startup map plus ownership transfers completed afterward.
 #[cfg(feature = "efi-handoff")]
-pub(crate) fn export_map() -> Result<crate::handoff::memory::BootMap, crate::handoff::HandoffError>
-{
+pub(crate) fn export_map(
+    reclaimed_archive: Option<crate::boot_resources::PhysicalRange>,
+) -> Result<crate::handoff::memory::BootMap, crate::handoff::HandoffError> {
     let mut map = current_map()?;
-    if let Some(range) = crate::boot_payload::returned_pages() {
-        map.assign(range, memory_kind::FREE)?;
+    if let Some(range) = reclaimed_archive {
+        map.reclaim_initramfs(crate::boot_payload::reclaimable_archive_pages(), range)?;
     }
     Ok(map)
 }
 
-struct ReclaimedStorage(
-    UnsafeCell<[crate::handoff::ReclaimedMemory; crate::handoff::protocol::MAX_REGIONS]>,
-);
-// SAFETY: initialized once by the boot CPU, immutable after release publication.
-unsafe impl Sync for ReclaimedStorage {}
-static RECLAIMED: ReclaimedStorage = ReclaimedStorage(UnsafeCell::new(
-    [crate::handoff::ReclaimedMemory::EMPTY; crate::handoff::protocol::MAX_REGIONS],
-));
-static RECLAIMED_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub(crate) fn reclaimed_memory() -> &'static [crate::handoff::ReclaimedMemory] {
-    let count = RECLAIMED_COUNT.load(Ordering::Acquire);
-    // SAFETY: publication makes all initialized records immutable and visible.
-    unsafe { &(&*RECLAIMED.0.get())[..count] }
+    RECLAIMED
+        .as_ref()
+        .map_or(&[], |report| &report.ranges[..report.count])
 }
 pub(crate) fn takeover_completed() -> bool {
-    TAKEN_OVER.load(Ordering::Acquire)
+    RECLAIMED.is_some()
 }
 
+#[cfg(feature = "efi-handoff")]
 fn current_map<const N: usize>()
 -> Result<crate::handoff::memory::BootMap<N>, crate::handoff::HandoffError> {
     use crate::handoff::{memory::BootMap, protocol::MemoryRegion};
@@ -241,12 +230,40 @@ fn current_map<const N: usize>()
         return Err(crate::handoff::HandoffError::InvalidProtocol);
     }
     for (i, r) in regions.iter().enumerate() {
+        use crate::mem::{MemoryCache, MemoryMapping};
+
+        let kind = match (r.memory_type, r.mapping) {
+            // LoongArch EFI runtime accesses these regions through DMWs.
+            // The windows select the cache policy and have no per-page
+            // write or execute permissions. Preserve the actual window and
+            // reservation using the v4 record's existing kinds.
+            (
+                MemoryType::FirmwareRuntime,
+                MemoryMapping::Mapped {
+                    cache: MemoryCache::Normal,
+                    ..
+                },
+            ) => memory_kind::RESERVED,
+            (
+                MemoryType::FirmwareRuntime,
+                MemoryMapping::Mapped {
+                    cache: MemoryCache::Device,
+                    ..
+                },
+            ) => memory_kind::MMIO,
+            (_, MemoryMapping::NoMap) => {
+                // The receiver re-applies exclusions from the retained FDT.
+                memory_kind::RESERVED
+            }
+            (kind, mapping) if mapping == kind.default_mapping() => encode_kind(kind)?,
+            _ => return Err(crate::handoff::HandoffError::InvalidProtocol),
+        };
         map.regions[i] = MemoryRegion {
             range: crate::boot_resources::PhysicalRange::new(
                 r.physical_start as u64,
                 r.size_in_bytes as u64,
             ),
-            kind: encode_kind(r.memory_type),
+            kind,
             reserved: 0,
         };
     }

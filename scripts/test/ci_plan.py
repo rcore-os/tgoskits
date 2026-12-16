@@ -6,7 +6,7 @@ import os
 import re
 import shlex
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,14 @@ if sys.version_info < (3, 11):
     raise SystemExit("ci_plan.py requires Python 3.11 or newer")
 
 import tomllib
-from ci_impact import ARCH_TARGETS, CiImpact, analyze_pull_request, render_summary
+from ci_impact import (
+    ARCH_TARGETS,
+    CiImpact,
+    ImpactError,
+    analyze_pull_request,
+    load_workspace_package_roots,
+    render_summary,
+)
 from ci_runner_profiles import (
     GLOBAL_DEFAULT_RUNNER,
     RunnerProfileError,
@@ -83,7 +90,6 @@ SUPPORTED_IMPACT_TARGETS = {
     for os_name in ("arceos", "starry", "axvisor")
     for arch in ("aarch64", "x86_64", "riscv64", "loongarch64")
 }
-SUPPORTED_IMPACT_PACKAGES = {"axloader", "someboot"}
 CHECK_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 TOP_LEVEL_FIELDS = {
     "schema_version",
@@ -160,7 +166,11 @@ class PlanContext:
         )
 
 
-def load_catalog(manifests: Iterable[Path]) -> list[dict[str, Any]]:
+def load_catalog(
+    manifests: Iterable[Path],
+    *,
+    workspace_packages: Mapping[str, Path] | None = None,
+) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     runner_profiles = _load_runner_profiles(RUNNER_PROFILES_MANIFEST)
@@ -206,7 +216,7 @@ def load_catalog(manifests: Iterable[Path]) -> list[dict[str, Any]]:
             checks.append(check)
 
     _validate_artifact_contract(checks)
-    _validate_impact_contract(checks)
+    _validate_impact_contract(checks, workspace_packages)
     try:
         validate_suite_catalog(WORKSPACE_ROOT, checks)
     except SuiteRouteError as error:
@@ -229,12 +239,15 @@ def _build_main_plan(
         and context.impact.exclusive
         and context.impact.test_suite_paths
     )
-    static_rows = [] if suite_only else _plan_phase(checks, "static", context)
-    test_rows = (
-        _plan_suite_rows(checks, context)
-        if suite_only
-        else _plan_phase(checks, "test", context) + _plan_suite_rows(checks, context)
-    )
+    if suite_only:
+        test_rows = _plan_suite_rows(checks, context)
+        static_rows = _plan_artifact_producers(checks, test_rows, context)
+    else:
+        static_rows = _plan_phase(checks, "static", context)
+        impact_rows = _plan_phase(checks, "test", context)
+        test_rows = impact_rows + _plan_suite_rows(
+            checks, context, {row["id"] for row in impact_rows}
+        )
     if suite_only and not test_rows:
         # A PR changing only nightly scenarios still receives static checks.
         static_rows = _plan_phase(checks, "static", context)
@@ -248,6 +261,39 @@ def _build_main_plan(
     }
     outputs.update(_build_test_group_outputs(test_rows))
     return outputs
+
+
+def _plan_artifact_producers(
+    checks: list[dict[str, Any]],
+    test_rows: list[dict[str, Any]],
+    context: PlanContext,
+) -> list[dict[str, Any]]:
+    """Add only the static producers required by selected whole-check rows."""
+    artifact_names = {
+        row.get("xtask_bin_artifact_name", "tg-xtask-bin")
+        for row in test_rows
+        if row.get("download_xtask_bin_artifact", False)
+    }
+    if not artifact_names:
+        return []
+    producers = [
+        check
+        for check in checks
+        if check["phase"] == "static"
+        and check.get("upload_xtask_bin_artifact", False)
+        and check.get("xtask_bin_artifact_name", "tg-xtask-bin") in artifact_names
+    ]
+    rows = _plan_phase(producers, "static", context)
+    produced = {
+        row.get("xtask_bin_artifact_name", "tg-xtask-bin") for row in rows
+    }
+    missing = sorted(artifact_names - produced)
+    if missing:
+        raise PlanError(
+            "selected suite requires unavailable xtask artifact: "
+            + ", ".join(missing)
+        )
+    return rows
 
 
 def _build_test_group_outputs(
@@ -579,11 +625,6 @@ def _validate_check(
     impact_packages = check.get("impact_packages")
     if impact_packages is not None:
         _validate_string_array(impact_packages, "impact_packages", location)
-        unsupported_packages = set(impact_packages) - SUPPORTED_IMPACT_PACKAGES
-        if unsupported_packages:
-            raise PlanError(
-                f"{location} has unsupported impact_packages: {sorted(unsupported_packages)}"
-            )
 
     pull_request_command = check.get("pull_request_command")
     if pull_request_command is not None and (
@@ -638,9 +679,10 @@ def _validate_suite_registrations(suite: Any, location: str) -> None:
             raise PlanError(f"{suite_location} qemu registration cannot declare board")
         if not is_qemu and arch is not None:
             raise PlanError(f"{suite_location} board registration cannot declare arch")
-        cases = registration.get("cases")
-        if cases is not None:
-            _validate_string_array(cases, "cases", suite_location)
+        for field in ("cases", "paths"):
+            value = registration.get(field)
+            if value is not None:
+                _validate_string_array(value, field, suite_location)
 
 
 def _validate_string_array(value: Any, field: str, location: str) -> None:
@@ -677,11 +719,23 @@ def _validate_artifact_contract(checks: list[dict[str, Any]]) -> None:
             )
 
 
-def _validate_impact_contract(checks: list[dict[str, Any]]) -> None:
+def _validate_impact_contract(
+    checks: list[dict[str, Any]], workspace_packages: Mapping[str, Path] | None
+) -> None:
     for check in checks:
+        impact_packages = check.get("impact_packages", ())
+        if impact_packages:
+            if workspace_packages is None:
+                workspace_packages = load_workspace_package_roots(WORKSPACE_ROOT)
+            unknown_packages = set(impact_packages) - workspace_packages.keys()
+            if unknown_packages:
+                raise PlanError(
+                    f"{check['source']}: check '{check['id']}' has unknown workspace "
+                    f"packages in impact_packages: {', '.join(sorted(unknown_packages))}"
+                )
         if check["phase"] != "test" or check["group"] == "Workspace":
             continue
-        if not check.get("impact_targets") and not check.get("impact_packages"):
+        if not check.get("impact_targets") and not impact_packages:
             raise PlanError(
                 f"test check '{check['id']}' must declare impact_targets or impact_packages"
             )
@@ -732,7 +786,9 @@ def _resolve_input_fallbacks(
 
 
 def _plan_suite_rows(
-    checks: list[dict[str, Any]], context: PlanContext
+    checks: list[dict[str, Any]],
+    context: PlanContext,
+    selected_check_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     impact = context.impact
     if (
@@ -755,10 +811,18 @@ def _plan_suite_rows(
     except SuiteRouteError as error:
         raise PlanError(str(error)) from error
 
+    selected = selected_check_ids or set()
     checks_by_id = {check["id"]: check for check in checks}
     rows = []
     for selection in selections:
         template = checks_by_id[selection.template_id]
+        # A package-triggered run already covers its suite. A precise OS
+        # input alone can still require a separate case command.
+        if selection.template_id in selected and (
+            selection.whole_check
+            or set(template.get("impact_packages", ())).intersection(impact.affected_packages)
+        ):
+            continue
         if template.get("nightly_only", False) and not context.include_nightly:
             continue
         if not _is_enabled(template, context):
@@ -778,6 +842,8 @@ def _normalize_suite_selection(
     context: PlanContext,
 ) -> dict[str, Any]:
     row = _normalize_check(template, context)
+    if selection.whole_check:
+        return row
     # Change verification runs the check's complete
     # `pull_request_command` instead of the exact suite command. Both commands
     # already contain their own prerequisites, so the normalized command is kept
@@ -861,6 +927,17 @@ def _allows_self_hosted(check: dict[str, Any], context: PlanContext) -> bool:
     )
 
 
+def _matches_impact_os_fallback(check: dict[str, Any], selection: str) -> bool:
+    """Match an OS-wide input fallback to a check with impact targets only."""
+    os_name, separator, remainder = selection.partition(":")
+    if not separator or remainder != "all":
+        return False
+    return any(
+        target.partition(":")[0] == os_name
+        for target in check.get("impact_targets", ())
+    )
+
+
 def _matches_impact(check: dict[str, Any], context: PlanContext) -> bool:
     impact = context.impact
     if not context.uses_change_verification or impact is None or impact.full:
@@ -881,6 +958,11 @@ def _matches_impact(check: dict[str, Any], context: PlanContext) -> bool:
     if input_matches:
         return True
     if impact.input_selections:
+        if any(
+            _matches_impact_os_fallback(check, selection)
+            for selection in impact.input_selections
+        ):
+            return True
         return bool(impact_packages.intersection(impact.affected_packages))
 
     return bool(
@@ -1094,13 +1176,25 @@ def main() -> int:
         enabled_boolean_inputs=frozenset(args.boolean_input),
         impact=impact,
     )
-    if args.mode == "main" and context.uses_change_verification:
-        context = replace(
-            context, impact=analyze_pull_request(WORKSPACE_ROOT, args.since_ref)
-        )
     try:
         if args.mode == "main":
-            checks = load_catalog(MAIN_PLAN_MANIFESTS)
+            workspace_packages = load_workspace_package_roots(WORKSPACE_ROOT)
+            checks = load_catalog(
+                MAIN_PLAN_MANIFESTS, workspace_packages=workspace_packages
+            )
+            if context.uses_change_verification:
+                ci_package_roots = {
+                    workspace_packages[name]
+                    for check in checks
+                    for name in check.get("impact_packages", ())
+                }
+                context = replace(
+                    context,
+                    impact=analyze_pull_request(
+                        WORKSPACE_ROOT, args.since_ref,
+                        ci_package_roots=tuple(sorted(ci_package_roots)),
+                    ),
+                )
             context = _resolve_input_fallbacks(checks, context)
             impact = context.impact
             outputs = _build_main_plan(checks, context)
@@ -1110,7 +1204,7 @@ def main() -> int:
             outputs = build_axvisor_nightly_plan(context)
         else:
             outputs = build_starry_apps_plan(context, _selection_names(args.apps), _selection_names(args.arches))
-    except (OSError, PlanError, tomllib.TOMLDecodeError) as error:
+    except (ImpactError, OSError, PlanError, tomllib.TOMLDecodeError) as error:
         print(f"CI planning failed: {error}", file=sys.stderr)
         return 1
 

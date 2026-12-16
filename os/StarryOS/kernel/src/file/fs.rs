@@ -5,10 +5,13 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
-use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext};
+use ax_fs_ng::{
+    file::FileCursor,
+    vfs::{FileBackend, FileFlags, FsContext},
+};
 use axfs_ng_vfs::{
     DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, MountUseGuard,
-    NodeFlags, PinnedLocation, VfsResult,
+    NodeFlags, NodeType, PinnedLocation, VfsResult,
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::{
@@ -16,7 +19,7 @@ use linux_raw_sys::{
     ioctl::TIOCSCTTY,
 };
 
-use super::{FileLike, InodeKey, Kstat, get_file_like};
+use super::{FileLike, InodeKey, Kstat, StatfsIdentity, get_file_like};
 use crate::{
     StarryError, StarryResult,
     device::{DeviceOpen, driver_at},
@@ -24,7 +27,7 @@ use crate::{
     mm::{SharedMapping, VmPtr},
     sync::Mutex,
     task::{
-        current_user_task,
+        PidIdentity, PidNumber, current_pid_view, current_user_task,
         future::{block_on_user, poll_io},
     },
 };
@@ -212,6 +215,11 @@ pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
     }
 }
 
+enum FileOwner {
+    Process(Arc<PidIdentity>),
+    ProcessGroup(Arc<PidIdentity>),
+}
+
 /// File wrapper for `ax_fs_ng::fops::File`.
 pub struct File {
     inner: ax_fs_ng::File,
@@ -219,6 +227,7 @@ pub struct File {
     device: Option<Arc<DeviceOpen>>,
     poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
     nonblock: AtomicBool,
+    owner: Mutex<Option<FileOwner>>,
     detached_mount: Option<DetachedMount>,
     _mount_use: MountUseGuard,
 }
@@ -298,9 +307,18 @@ impl File {
             device,
             poll_source,
             nonblock: AtomicBool::new(false),
+            owner: Mutex::new(None),
             detached_mount: None,
             _mount_use: mount_use,
         })
+    }
+
+    fn owner_state(&self) -> StarryResult<&Mutex<Option<FileOwner>>> {
+        // File also wraps devices and path-only handles, which keep their prior behavior.
+        if self.inner.is_path() || self.inner.location().node_type() != NodeType::RegularFile {
+            return Err(StarryError::NotATty);
+        }
+        Ok(&self.owner)
     }
 
     pub fn inner(&self) -> &ax_fs_ng::File {
@@ -309,14 +327,72 @@ impl File {
 }
 
 impl File {
+    fn node_flags(&self) -> NodeFlags {
+        self.device.as_ref().map_or_else(
+            || self.inner.location().flags(),
+            |device| device.driver.flags(),
+        )
+    }
+
     fn is_blocking(&self) -> bool {
-        self.device
-            .as_ref()
-            .map_or_else(
-                || self.inner.location().flags(),
-                |device| device.driver.flags(),
+        self.node_flags().contains(NodeFlags::BLOCKING)
+    }
+
+    /// Use the borrowed writer for an ordered transfer, including poll retries.
+    pub(crate) fn write_with_cursor(
+        &self,
+        src: &mut IoSrc,
+        mut cursor: Option<&mut FileCursor<'_>>,
+    ) -> StarryResult<usize> {
+        let inner = self.inner();
+        let packet_record = if !self.is_blocking() && self.node_flags().contains(NodeFlags::PACKET)
+        {
+            inner.access(FileFlags::WRITE)?;
+            Some(Self::stage_packet_record(src)?)
+        } else {
+            None
+        };
+        let mut write = |src: &mut IoSrc| match cursor.as_deref_mut() {
+            Some(writer) => writer.write(src),
+            None => inner.write(src),
+        };
+        let result: StarryResult<usize> = if likely(self.is_blocking()) {
+            Ok(write(src)?)
+        } else {
+            let task = current_user_task();
+            block_on_user(
+                &task,
+                poll_io(self, IoEvents::OUT, self.nonblocking(), || {
+                    if let Some(record) = &packet_record {
+                        Ok(write(&mut record.as_slice())?)
+                    } else {
+                        Ok(write(&mut *src)?)
+                    }
+                }),
             )
-            .contains(NodeFlags::BLOCKING)
+            .into_result()?
+        };
+        if let Ok(bytes) = result
+            && bytes > 0
+        {
+            let path = path_for(inner.location()).into_owned();
+            crate::file::inotify::notify_modify_path(&path);
+        }
+        result
+    }
+
+    fn stage_packet_record(src: &mut IoSrc<'_>) -> StarryResult<Vec<u8>> {
+        let len = src.remaining();
+        if len > ax_fs_ng::file::MAX_PACKET_RECORD {
+            return Err(StarryError::InvalidInput);
+        }
+        let mut record = Vec::new();
+        record
+            .try_reserve_exact(len)
+            .map_err(|_| StarryError::NoMemory)?;
+        record.resize(len, 0);
+        src.read_exact(&mut record)?;
+        Ok(record)
     }
 }
 
@@ -326,6 +402,10 @@ fn path_for(loc: &Location) -> Cow<'static, str> {
 }
 
 impl FileLike for File {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Mounted(self.inner.location()))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         if self.inner().flags().contains(FileFlags::WRITE) && !self.inner().is_path() {
             Ok(())
@@ -351,26 +431,7 @@ impl FileLike for File {
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
-        let inner = self.inner();
-        let result: StarryResult<usize> = if likely(self.is_blocking()) {
-            Ok(inner.write(src)?)
-        } else {
-            let task = current_user_task();
-            block_on_user(
-                &task,
-                poll_io(self, IoEvents::OUT, self.nonblocking(), || {
-                    Ok(inner.write(&mut *src)?)
-                }),
-            )
-            .into_result()?
-        };
-        if let Ok(bytes) = result
-            && bytes > 0
-        {
-            let path = path_for(inner.location()).into_owned();
-            crate::file::inotify::notify_modify_path(&path);
-        }
-        result
+        self.write_with_cursor(src, None)
     }
 
     fn stat(&self) -> StarryResult<Kstat> {
@@ -430,6 +491,53 @@ impl FileLike for File {
 
     fn nonblocking(&self) -> bool {
         self.nonblock.load(Ordering::Acquire)
+    }
+
+    fn owner(&self) -> StarryResult<i32> {
+        // Keep the owner stable until its role and namespace number have been checked.
+        let owner = self.owner_state()?.lock();
+        let Some(owner) = owner.as_ref() else {
+            return Ok(0);
+        };
+        let view = current_pid_view();
+        let (number, is_group) = match owner {
+            FileOwner::Process(identity) => (
+                view.visible_number(identity)
+                    .filter(|_| identity.has_public_process()),
+                false,
+            ),
+            FileOwner::ProcessGroup(identity) => (
+                view.visible_number(identity).filter(|_| {
+                    identity
+                        .process_group()
+                        .is_some_and(|group| group.has_attached_process())
+                }),
+                true,
+            ),
+        };
+        let number = number
+            .and_then(|number| i32::try_from(number.get()).ok())
+            .unwrap_or(0);
+        Ok(if is_group { -number } else { number })
+    }
+
+    fn set_owner(&self, owner: i32) -> StarryResult {
+        let state = self.owner_state()?;
+        let magnitude = owner.checked_abs().ok_or(StarryError::InvalidInput)?;
+        let target = if let Some(number) = PidNumber::new(magnitude as u32) {
+            // Like find_vpid(), lookup does not require the selected role to be attached yet.
+            let identity = current_pid_view().resolve_identity(number)?;
+            Some(if owner < 0 {
+                FileOwner::ProcessGroup(identity)
+            } else {
+                FileOwner::Process(identity)
+            })
+        } else {
+            None
+        };
+        let previous = core::mem::replace(&mut *state.lock(), target);
+        drop(previous);
+        Ok(())
     }
 
     fn append(&self) -> bool {
@@ -544,6 +652,10 @@ impl Directory {
 }
 
 impl FileLike for Directory {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Mounted(self.inner()))
+    }
+
     fn supports_epoll(&self) -> bool {
         false
     }

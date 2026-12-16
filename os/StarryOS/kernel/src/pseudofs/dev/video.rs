@@ -25,7 +25,7 @@ use starry_vm::VmError;
 use crate::{
     StarryError, StarryResult,
     device::DeviceDriver,
-    file::{File as KernelFile, FileLike, Kstat},
+    file::{File as KernelFile, FileLike, Kstat, StatfsIdentity},
     mm::{SharedMapping, vm_read_slice, vm_write_slice},
     task::{
         UserTaskRef,
@@ -321,6 +321,10 @@ impl Drop for V4l2File {
 }
 
 impl FileLike for V4l2File {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.base.statfs_identity()
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         self.base.validate_write_access()
     }
