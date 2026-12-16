@@ -475,20 +475,33 @@ enum Processor<R, W> {
     Passive(Box<SimpleReader<R>>, Arc<PollSet>),
 }
 
+/// One chunk of tty input taken from the queue by a read, owned by that take
+/// until [`LineDiscipline::commit_take`].
+///
+/// The bytes are removed from the readable queue when taken but kept here so
+/// a short user copy can return its un-delivered suffix to the exact stream
+/// position it came from. Concurrent takes each own one entry — there is no
+/// shared fixed stash to overflow — and an input flush drops the entries, so
+/// a stale commit finds nothing to restore (the flush wins, as in Linux where
+/// consumption runs under `termios_rwsem`).
+struct TakenChunk {
+    /// Take id: unique per chunk take, used by `commit_take`.
+    id: u64,
+    /// Undelivered bytes; the committed prefix is drained from the front.
+    data: VecDeque<u8>,
+    /// Whether the remaining bytes are readable. Clear while the take's user
+    /// copy is still in flight: those bytes are owned by the reader.
+    readable: bool,
+}
+
 pub struct LineDiscipline<R, W> {
     terminal: Arc<Terminal>,
     buf_rx: CachingCons<ReadBuf>,
-    /// Bytes popped from `buf_rx` that a user copy failed to deliver. They
-    /// are served before `buf_rx` on the next read so a faulting copy never
-    /// consumes input it did not report; Linux advances the tty read buffer
-    /// only past the bytes `copy_to_iter` actually copied.
-    pushback: [u8; BUF_SIZE],
-    pushback_head: usize,
-    pushback_len: usize,
-    /// Input-flush generation: bumped whenever queued input is discarded
-    /// (`TCIFLUSH`/`TCSETSF`). A pushback whose chunk was taken under an
-    /// older generation must not re-publish bytes the flush already dropped.
-    flush_gen: u64,
+    /// Taken chunks in stream order (front = earliest bytes). Readable
+    /// leftovers are served before `buf_rx`, which always holds later input.
+    taken: Vec<TakenChunk>,
+    /// Last handed-out take id.
+    next_take_id: u64,
     input_ready: Arc<PollSet>,
     worker_source: Arc<PollSet>,
     eof_ready: Arc<AtomicBool>,
@@ -594,10 +607,8 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         Self {
             terminal,
             buf_rx,
-            pushback: [0; BUF_SIZE],
-            pushback_head: 0,
-            pushback_len: 0,
-            flush_gen: 0,
+            taken: Vec::new(),
+            next_take_id: 0,
             input_ready,
             worker_source,
             eof_ready,
@@ -605,68 +616,87 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         }
     }
 
-    /// Bytes currently readable: pushed-back un-delivered bytes come first.
+    /// Bytes currently readable: committed leftovers of taken chunks come
+    /// first (they precede fresh input in the stream), then `buf_rx`.
     fn rx_available(&self) -> usize {
-        self.pushback_len + self.buf_rx.occupied_len()
+        let leftovers: usize = self
+            .taken
+            .iter()
+            .filter(|chunk| chunk.readable)
+            .map(|chunk| chunk.data.len())
+            .sum();
+        leftovers + self.buf_rx.occupied_len()
     }
 
-    /// Takes queued input, preferring the bytes pushed back after a short
-    /// user copy so they keep their original position in the stream.
-    fn take_rx(&mut self, buf: &mut [u8]) -> usize {
-        if self.pushback_len == 0 {
-            return self.buf_rx.pop_slice(buf);
+    /// Takes one chunk of queued input for a user copy and returns it with
+    /// its take id. Readable leftovers of earlier takes are served before
+    /// fresh input so the stream order holds; the chunk is owned by the
+    /// caller until [`Self::commit_take`].
+    fn take_rx(&mut self, buf: &mut [u8]) -> (usize, u64) {
+        if let Some(index) = self
+            .taken
+            .iter()
+            .position(|chunk| chunk.readable && !chunk.data.is_empty())
+        {
+            let n = buf.len().min(self.taken[index].data.len());
+            let popped: Vec<u8> = self.taken[index].data.drain(..n).collect();
+            buf[..n].copy_from_slice(&popped);
+            self.next_take_id += 1;
+            let id = self.next_take_id;
+            // The take owns the popped bytes until its commit; its entry sits
+            // right in front of the rest of the source chunk.
+            self.taken.insert(
+                index,
+                TakenChunk {
+                    id,
+                    data: popped.into(),
+                    readable: false,
+                },
+            );
+            if self.taken[index + 1].data.is_empty() {
+                self.taken.remove(index + 1);
+            }
+            return (n, id);
         }
-        let n = buf.len().min(self.pushback_len);
-        buf[..n].copy_from_slice(&self.pushback[self.pushback_head..self.pushback_head + n]);
-        self.pushback_head += n;
-        self.pushback_len -= n;
-        if self.pushback_len == 0 {
-            self.pushback_head = 0;
+        self.next_take_id += 1;
+        let id = self.next_take_id;
+        let n = self.buf_rx.pop_slice(buf);
+        if n > 0 {
+            self.taken.push(TakenChunk {
+                id,
+                data: buf[..n].iter().copied().collect(),
+                readable: false,
+            });
         }
-        n
+        (n, id)
     }
 
-    /// Returns the un-delivered suffix of the most recent `take_rx` chunk to
-    /// the front of the queue. The suffix is a subset of what `take_rx` just
-    /// removed, so it always fits next to the remaining stash.
+    /// Commits a take after its user copy: the first `delivered` bytes of the
+    /// chunk reached user memory and are consumed, and the un-delivered
+    /// suffix becomes readable again at the chunk's original stream position.
     ///
-    /// `taken_gen` is the [`Self::flush_gen`] value sampled when the chunk
-    /// was taken. If an input flush ran since, the suffix is dropped: the
-    /// flush already discarded this input and must not be undone (Linux
-    /// consumes under `termios_rwsem`, so a flush always wins). Returns
-    /// whether the bytes were accepted.
-    pub fn push_back_rx(&mut self, bytes: &[u8], taken_gen: u64) -> bool {
-        if bytes.is_empty() {
+    /// A missing entry means an input flush (`TCIFLUSH`/`TCSETSF`) already
+    /// discarded the chunk — the flush wins, exactly as in Linux where
+    /// consumption runs under `termios_rwsem` and cannot be rolled back.
+    /// Returns whether the take was still present. A non-empty restored
+    /// suffix publishes `IoEvents::IN`: a waiter that registered while the
+    /// chunk was in flight (the queue looked empty) must re-check, and the
+    /// queue state is committed before the notification.
+    pub fn commit_take(&mut self, id: u64, delivered: usize) -> bool {
+        let Some(index) = self.taken.iter().position(|chunk| chunk.id == id) else {
+            return false;
+        };
+        let chunk = &mut self.taken[index];
+        let delivered = delivered.min(chunk.data.len());
+        chunk.data.drain(..delivered);
+        if chunk.data.is_empty() {
+            self.taken.remove(index);
             return true;
         }
-        if taken_gen != self.flush_gen {
-            return false;
-        }
-        assert!(bytes.len() + self.pushback_len <= BUF_SIZE);
-        if self.pushback_len > 0 {
-            // Keep the newer remainder behind the returned older bytes.
-            self.pushback.copy_within(
-                self.pushback_head..self.pushback_head + self.pushback_len,
-                bytes.len(),
-            );
-        }
-        self.pushback[..bytes.len()].copy_from_slice(bytes);
-        self.pushback_head = 0;
-        self.pushback_len += bytes.len();
-        // The bytes are readable again, so the notification is mandatory: a
-        // waiter that registered while the queue looked empty (between the
-        // chunk take and this pushback) sleeps on `rx_poll_source` and would
-        // otherwise never re-check. Queue state is committed first; the wake
-        // publishes it.
+        chunk.readable = true;
         let source = self.rx_poll_source();
         unsafe { source.wake(IoEvents::IN) };
         true
-    }
-
-    /// Generation of the current input-flush state, sampled together with a
-    /// chunk take so its pushback can detect intervening flushes.
-    pub fn flush_gen(&self) -> u64 {
-        self.flush_gen
     }
 
     pub fn drain_input(&mut self) -> StarryResult<()> {
@@ -681,13 +711,10 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
                 self.buf_rx.clear();
             }
         }
-        // A pending pushback holds un-delivered input and is discarded with
-        // the rest of the queue.
-        self.pushback_head = 0;
-        self.pushback_len = 0;
-        // Invalidate every in-flight chunk: a pushback taken before this
-        // flush must stay dropped once its user copy faults.
-        self.flush_gen = self.flush_gen.wrapping_add(1);
+        // In-flight and leftover chunks hold input that was popped for a user
+        // copy; the flush discards them with the rest of the queue. A later
+        // commit_take finds no entry and restores nothing.
+        self.taken.clear();
         self.eof_ready.store(false, Ordering::Release);
         Ok(())
     }
@@ -794,7 +821,11 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
 
     pub fn read(&mut self, buf: &mut [u8]) -> StarryResult<usize> {
         let policy = self.read_policy();
-        self.read_with_policy(buf, policy)
+        // This path hands the bytes straight to a kernel buffer, so the take
+        // is committed in full here; only user copies commit incrementally.
+        let (read, take_id) = self.read_with_policy(buf, policy)?;
+        self.commit_take(take_id, read);
+        Ok(read)
     }
 
     /// Reads with the VMIN/VTIME values captured when this read started.
@@ -808,17 +839,18 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         &mut self,
         buf: &mut [u8],
         policy: TtyReadPolicy,
-    ) -> StarryResult<usize> {
+    ) -> StarryResult<(usize, u64)> {
         self.read_with_prefix(buf, None, policy)
     }
 
     /// Frames a single master read, rather than each backend buffer refill.
     pub fn read_packet(&mut self, buf: &mut [u8]) -> StarryResult<usize> {
-        self.read_with_prefix(
-            buf,
-            Some(linux_raw_sys::general::TIOCPKT_DATA as u8),
-            self.read_policy(),
-        )
+        let policy = self.read_policy();
+        // The prefix is framing, not queue content: commit only payload bytes.
+        let (total, take_id) =
+            self.read_with_prefix(buf, Some(linux_raw_sys::general::TIOCPKT_DATA as u8), policy)?;
+        self.commit_take(take_id, total.saturating_sub(1));
+        Ok(total)
     }
 
     fn read_with_prefix(
@@ -826,9 +858,9 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         buf: &mut [u8],
         prefix: Option<u8>,
         policy: TtyReadPolicy,
-    ) -> StarryResult<usize> {
+    ) -> StarryResult<(usize, u64)> {
         if buf.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         if let Processor::Passive(_, _) = &self.processor {
             if let Processor::Passive(reader, _) = &mut self.processor {
@@ -840,7 +872,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             } else {
                 0
             };
-            let read = self.take_rx(&mut buf[prefix_len..]);
+            let (read, take_id) = self.take_rx(&mut buf[prefix_len..]);
             return if read == 0 {
                 // An empty stream has no data header, including at EOF.
                 let closed = match &self.processor {
@@ -848,12 +880,12 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
                     _ => false,
                 };
                 if closed {
-                    Ok(0)
+                    Ok((0, 0))
                 } else {
                     Err(StarryError::WouldBlock)
                 }
             } else {
-                Ok(prefix_len + read)
+                Ok((prefix_len + read, take_id))
             };
         }
         if prefix.is_some() {
@@ -877,28 +909,28 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         let available = self.rx_available();
         if available == 0 {
             if policy.canonical && self.eof_ready.swap(false, Ordering::AcqRel) {
-                return Ok(0);
+                return Ok((0, 0));
             }
             if vmin == 0 && vtime == 0 {
-                return Ok(0);
+                return Ok((0, 0));
             }
             return Err(StarryError::WouldBlock);
         }
         if !policy.canonical && vtime > 0 {
             // The file layer races this read against the VTIME deadline; return
             // whatever has arrived so it can accumulate or time out.
-            let read = self.take_rx(buf);
+            let (read, take_id) = self.take_rx(buf);
             unsafe { self.worker_source.wake(IoEvents::OUT) };
-            return Ok(read);
+            return Ok((read, take_id));
         }
         if available < target {
             return Err(StarryError::WouldBlock);
         }
 
-        let read = self.take_rx(buf);
+        let (read, take_id) = self.take_rx(buf);
         // Buffer space was freed before waking the input pump.
         unsafe { self.worker_source.wake(IoEvents::OUT) };
-        Ok(read)
+        Ok((read, take_id))
     }
 }
 
@@ -908,7 +940,10 @@ mod tests {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use axpoll_set::PollSet;
-    use ringbuf::traits::{Observer, Split};
+    use ringbuf::{
+        CachingProd,
+        traits::{Observer, Producer, Split},
+    };
 
     use super::{
         BUF_SIZE, EchoQueue, InputReader, LineDiscipline, ProcessMode, ReadBuf, TtyConfig, TtyRead,
@@ -1503,10 +1538,8 @@ mod tests {
         let mut ldisc = LineDiscipline {
             terminal: terminal.clone(),
             buf_rx,
-            pushback: [0; BUF_SIZE],
-            pushback_head: 0,
-            pushback_len: 0,
-            flush_gen: 0,
+            taken: Vec::new(),
+            next_take_id: 0,
             input_ready: input_ready.clone(),
             worker_source,
             eof_ready,
@@ -1557,7 +1590,13 @@ mod tests {
 
     /// Builds an `InterruptDriven` placeholder discipline like the test above:
     /// host unit tests have no ax-task runtime, so the reader side is a stub.
-    fn placeholder_ldisc(terminal: &Arc<Terminal>) -> LineDiscipline<ChunkedReader, MockWriter> {
+    /// The returned producer half is how tests plant input.
+    fn placeholder_ldisc(
+        terminal: &Arc<Terminal>,
+    ) -> (
+        LineDiscipline<ChunkedReader, MockWriter>,
+        CachingProd<ReadBuf>,
+    ) {
         let (buf_tx, buf_rx) = ReadBuf::default().split();
         let eof_ready = Arc::new(AtomicBool::new(false));
         let input_ready = Arc::new(PollSet::new());
@@ -1574,18 +1613,17 @@ mod tests {
             line_read: None,
             eof_ready: eof_ready.clone(),
         }));
-        LineDiscipline {
+        let ldisc = LineDiscipline {
             terminal: terminal.clone(),
             buf_rx,
-            pushback: [0; BUF_SIZE],
-            pushback_head: 0,
-            pushback_len: 0,
-            flush_gen: 0,
+            taken: Vec::new(),
+            next_take_id: 0,
             input_ready,
             worker_source,
             eof_ready,
             processor: super::Processor::InterruptDriven(placeholder),
-        }
+        };
+        (ldisc, buf_tx)
     }
 
     #[test]
@@ -1594,11 +1632,11 @@ mod tests {
         // && MIN_CHAR ? MIN_CHAR : 1` — when VTIME>0 a poll reports POLLIN at
         // the first queued byte even below VMIN (n_tty_poll 2438-2445).
         let terminal = Arc::new(Terminal::default());
-        let mut ldisc = placeholder_ldisc(&terminal);
+        let (mut ldisc, mut buf_tx) = placeholder_ldisc(&terminal);
 
         *terminal.termios.lock_irqsave() =
             Arc::new(noncanonical_termios().with_vmin_vtime(5, 1));
-        ldisc.push_back_rx(b"Q", ldisc.flush_gen());
+        assert_eq!(buf_tx.push_slice(b"Q"), 1);
         assert!(
             ldisc.poll_read(),
             "VTIME>0 must poll ready on 1 byte below VMIN"
@@ -1610,24 +1648,30 @@ mod tests {
         // VTIME=0 keeps the VMIN threshold (test-tty-canon-switch subtest4).
         *terminal.termios.lock_irqsave() =
             Arc::new(noncanonical_termios().with_vmin_vtime(5, 0));
-        ldisc.push_back_rx(b"Q", ldisc.flush_gen());
+        assert_eq!(buf_tx.push_slice(b"Q"), 1);
         assert!(
             !ldisc.poll_read(),
             "VTIME=0 must still hold out for VMIN"
         );
-        ldisc.push_back_rx(b"WERTY", ldisc.flush_gen());
+        assert_eq!(buf_tx.push_slice(b"WERTY"), 5);
         assert!(ldisc.poll_read(), "VMIN satisfied must poll ready");
     }
 
     #[test]
-    fn push_back_rx_wakes_registered_waiters() {
-        // The un-delivered suffix of a short user copy becomes readable again,
-        // so the input event source must be notified: a waiter that registered
-        // on the empty-queue dip would otherwise sleep through the revival.
+    fn commit_take_wakes_registered_waiters() {
+        // The un-delivered suffix of a short user copy becomes readable again
+        // at its stream position, so the input event source must be notified:
+        // a waiter that registered while the chunk was in flight (the queue
+        // looked empty) would otherwise sleep through the revival.
         let terminal = Arc::new(Terminal::default());
-        let mut ldisc = placeholder_ldisc(&terminal);
+        let (mut ldisc, mut buf_tx) = placeholder_ldisc(&terminal);
         *terminal.termios.lock_irqsave() =
             Arc::new(noncanonical_termios().with_vmin_vtime(1, 0));
+        assert_eq!(buf_tx.push_slice(b"back"), 4);
+
+        let mut staging = [0u8; 8];
+        let (taken, take_id) = ldisc.take_rx(&mut staging);
+        assert_eq!(&staging[..taken], b"back");
 
         let input_ready = ldisc.rx_poll_source();
         let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
@@ -1635,10 +1679,11 @@ mod tests {
         let mut registrar = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&waker);
         unsafe { registrar.register(input_ready.as_ref(), axpoll::IoEvents::IN) };
 
-        ldisc.push_back_rx(b"back", ldisc.flush_gen());
+        // Zero bytes delivered: the whole chunk goes back and wakes waiters.
+        assert!(ldisc.commit_take(take_id, 0));
         assert!(
             flag.0.load(Ordering::Acquire),
-            "pushback must wake registered waiters"
+            "commit of un-delivered bytes must wake registered waiters"
         );
         let mut out = [0u8; 8];
         let n = ldisc.read(&mut out).unwrap();
@@ -1646,7 +1691,7 @@ mod tests {
     }
 
     #[test]
-    fn push_back_rx_after_flush_is_dropped() {
+    fn commit_take_after_flush_is_dropped() {
         // The un-delivered suffix of a chunk taken before TCIFLUSH/TCSETSF
         // must not reappear after the flush returned: the flush discards this
         // input and a later short-copy fault may not undo it (Linux consumes
@@ -1658,22 +1703,64 @@ mod tests {
         let mut ldisc = LineDiscipline::new(
             terminal.clone(),
             TtyConfig {
-                reader: MockReader::new(Vec::new()),
+                reader: MockReader::new(b"staged".to_vec()),
                 writer: MockWriter,
                 process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
             },
         );
 
-        let taken_gen = ldisc.flush_gen();
+        let mut staging = [0u8; 8];
+        let policy = ldisc.read_policy();
+        let (taken, take_id) = ldisc.read_with_policy(&mut staging, policy).unwrap();
+        assert_eq!(&staging[..taken], b"staged");
+
         ldisc.drain_input().unwrap();
         assert!(
-            !ldisc.push_back_rx(b"staged", taken_gen),
+            !ldisc.commit_take(take_id, 0),
             "a chunk taken before the flush must stay dropped"
         );
         assert_eq!(ldisc.rx_available(), 0);
+    }
 
-        // A chunk taken after the flush is accepted again.
-        assert!(ldisc.push_back_rx(b"new", ldisc.flush_gen()));
-        assert_eq!(ldisc.rx_available(), 3);
+    #[test]
+    fn concurrent_takes_commit_out_of_order_without_loss_or_reorder() {
+        // Round-5 review F-006: two concurrent readers can each hold a
+        // 4096-byte chunk in flight. Committing them in any order must never
+        // overflow a shared stash nor reorder the stream — the old fixed
+        // stash asserted on the second pushback (verified panic before this
+        // change).
+        let terminal = Arc::new(Terminal::default());
+        let (mut ldisc, mut buf_tx) = placeholder_ldisc(&terminal);
+
+        let first = [b'A'; BUF_SIZE];
+        let second = [b'B'; BUF_SIZE];
+        assert_eq!(buf_tx.push_slice(&first), BUF_SIZE);
+        let mut staging_a = vec![0u8; BUF_SIZE];
+        let (taken_a, id_a) = ldisc.take_rx(&mut staging_a);
+        assert_eq!(taken_a, BUF_SIZE);
+        assert_eq!(buf_tx.push_slice(&second), BUF_SIZE);
+        let mut staging_b = vec![0u8; BUF_SIZE];
+        let (taken_b, id_b) = ldisc.take_rx(&mut staging_b);
+        assert_eq!(taken_b, BUF_SIZE);
+
+        // Both copies faulted completely: commit in reverse take order.
+        assert!(ldisc.commit_take(id_b, 0));
+        assert!(ldisc.commit_take(id_a, 0));
+        assert_eq!(ldisc.rx_available(), BUF_SIZE * 2);
+
+        // Reading it all back keeps the stream order: A's bytes come first.
+        let mut out = vec![0u8; BUF_SIZE * 2];
+        let mut got = 0;
+        while got < out.len() {
+            let (n, id) = ldisc.take_rx(&mut out[got..]);
+            if n == 0 {
+                break;
+            }
+            ldisc.commit_take(id, n);
+            got += n;
+        }
+        assert_eq!(got, BUF_SIZE * 2);
+        assert!(out[..BUF_SIZE].iter().all(|b| *b == b'A'));
+        assert!(out[BUF_SIZE..].iter().all(|b| *b == b'B'));
     }
 }

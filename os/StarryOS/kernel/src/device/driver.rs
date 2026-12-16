@@ -114,16 +114,16 @@ pub trait DeviceDriver: Send + Sync {
         None
     }
 
-    /// Returns un-delivered bytes to the tty input queue after a short user
-    /// copy. `read_tty_policy_at` popped them into a kernel buffer, but the
-    /// copy to the user buffer faulted first, so they must remain readable:
-    /// Linux advances the tty read buffer only past the bytes `copy_to_iter`
-    /// actually copied. `flush_gen` is the input-flush generation sampled
-    /// when the chunk was taken; if a concurrent `TCIFLUSH`/`TCSETSF`
-    /// discarded the queue since, the bytes are dropped — the flush must not
-    /// be undone by a stale pushback. Non-tty devices never short-copy this
-    /// way and keep the no-op.
-    fn push_back_tty_bytes(&self, _bytes: &[u8], _flush_gen: u64) {}
+    /// Commits a tty chunk take after its user copy. `delivered` is the
+    /// number of bytes that reached user memory; only that prefix is
+    /// consumed and the un-delivered suffix of the chunk taken by
+    /// `read_tty_policy_at` becomes readable again at its original stream
+    /// position (Linux advances the tty read buffer only past the bytes
+    /// `copy_to_iter` actually copied). A take id whose chunk was discarded
+    /// by a concurrent `TCIFLUSH`/`TCSETSF` finds nothing to restore: the
+    /// flush wins, as in Linux where consumption runs under `termios_rwsem`.
+    /// Non-tty devices never short-copy this way and keep the no-op.
+    fn commit_tty_bytes(&self, _take_id: u64, _delivered: usize) {}
 
     /// Selects the open file implementation after VFS authorization.
     fn open_file(

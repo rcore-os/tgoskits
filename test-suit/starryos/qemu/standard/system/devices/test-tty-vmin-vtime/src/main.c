@@ -1527,6 +1527,138 @@ int main(void)
         }
     }
 
+    // 22. An AIO tty read whose user buffer becomes inaccessible between
+    //     submit and copy must report EFAULT WITHOUT consuming the input.
+    //     Linux AIO copies straight through read_iter's copy_to_iter, which
+    //     advances only the copied prefix; the old kernel-Vec staging read
+    //     the input first and dropped it when the user copy failed.
+    drain();
+    {
+        long page = sysconf(_SC_PAGESIZE);
+        char *area = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        aio_context_t ctx = 0;
+        if (set_cc(1, 0) != 0) {
+            check("aio_faulty_buffer_keeps_input", 0, "tcsetattr failed");
+        } else if (area == MAP_FAILED || aio_setup(&ctx) != 0) {
+            check("aio_faulty_buffer_keeps_input", 0, "setup failed");
+        } else {
+            struct iocb cb;
+            struct io_event event = {0};
+            // Submit while the buffer is still valid and no input is queued:
+            // the VMIN=1 read blocks in the worker, so the mapping change
+            // below deterministically lands before the copy.
+            long submitted =
+                aio_submit_read(ctx, &cb, slave_fd, area + page, 16, 0xA2);
+            usleep(50 * 1000);
+            int prot = mprotect(area + page, (size_t)page, PROT_NONE);
+            ssize_t wrote = write(master_fd, "HELLO", 5);
+            long got = submitted == 1 ? aio_wait_one(ctx, &event) : -1;
+            char back[16] = {0};
+            ssize_t ret = timed_read(16, back, &elapsed, &interrupted);
+            char detail[192];
+            snprintf(detail, sizeof detail,
+                     "submit=%ld prot=%d wrote=%zd events=%ld res=%lld "
+                     "back=%zd",
+                     submitted, prot, wrote, got, (long long)event.res, ret);
+            check("aio_faulty_buffer_keeps_input",
+                  submitted == 1 && prot == 0 && wrote == 5 && got == 1 &&
+                      event.res == -EFAULT && ret == 5 &&
+                      memcmp(back, "HELLO", 5) == 0,
+                  detail);
+        }
+        if (area != MAP_FAILED)
+            munmap(area, (size_t)page * 2);
+        syscall(SYS_io_destroy, ctx);
+    }
+
+    // 23. Concurrent short-copy readers must neither panic (the old shared
+    //     pushback stash asserted once two in-flight chunks were both
+    //     returned) nor lose or duplicate input: every queued byte reaches
+    //     exactly one reader or is still readable afterwards.
+    {
+        enum { ATTEMPTS = 30, BATCH = 4096 };
+        int lost = 0;
+        char detail[192] = "none";
+        if (set_cc(0, 0) != 0) {
+            check("concurrent_short_copy_accounting", 0, "tcsetattr failed");
+        }
+        for (int i = 0; i < ATTEMPTS && !lost; i++) {
+            char *sent = malloc(BATCH);
+            char *back = malloc(BATCH * 2);
+            if (!sent || !back) {
+                free(sent);
+                free(back);
+                check("concurrent_short_copy_accounting", 0, "malloc failed");
+                break;
+            }
+            memset(sent, 'A' + (i % 26), BATCH);
+            drain();
+            ssize_t wrote = 0;
+            while (wrote < BATCH) {
+                ssize_t w = write(master_fd, sent + wrote, BATCH - wrote);
+                if (w <= 0)
+                    break;
+                wrote += w;
+            }
+            // Two children short-copy concurrently: each request sees up to
+            // the whole batch but its buffer faults after eight bytes.
+            long page = sysconf(_SC_PAGESIZE);
+            char *area = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            int accounted = 0;
+            if (area != MAP_FAILED &&
+                mprotect(area + page, (size_t)page, PROT_NONE) == 0) {
+                char *end = area + page - 8;
+                int pipes[2];
+                if (pipe(pipes) == 0) {
+                    pid_t kids[2] = {0, 0};
+                    for (int which = 0; which < 2; which++) {
+                        pid_t child = fork();
+                        if (child == 0) {
+                            close(pipes[0]);
+                            ssize_t r = read(slave_fd, end, BATCH);
+                            long value = r;
+                            ssize_t w2 = write(pipes[1], &value, sizeof value);
+                            (void)w2;
+                            _exit(0);
+                        }
+                        kids[which] = child;
+                    }
+                    close(pipes[1]);
+                    for (int which = 0; which < 2; which++) {
+                        long value = 0;
+                        ssize_t r = read(pipes[0], &value, sizeof value);
+                        if (r == (ssize_t)sizeof value && value > 0)
+                            accounted += (int)value;
+                    }
+                    close(pipes[0]);
+                    for (int which = 0; which < 2; which++)
+                        reap(kids[which]);
+                }
+            }
+            ssize_t rest = 0;
+            for (int n = 0; n < 16; n++) {
+                ssize_t r = read(slave_fd, back, BATCH * 2);
+                if (r <= 0)
+                    break;
+                rest += r;
+            }
+            accounted += (int)rest;
+            if (wrote != BATCH || accounted != BATCH) {
+                lost = 1;
+                snprintf(detail, sizeof detail,
+                         "attempt %d wrote=%zd readers+rest=%d", i, wrote,
+                         accounted);
+            }
+            if (area != MAP_FAILED)
+                munmap(area, (size_t)page * 2);
+            free(sent);
+            free(back);
+        }
+        check("concurrent_short_copy_accounting", !lost, detail);
+    }
+
     if (set_cc(1, 0) != 0)
         printf("test-tty-vmin-vtime: WARN could not restore termios\n");
 

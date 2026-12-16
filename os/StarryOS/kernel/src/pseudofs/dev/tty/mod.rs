@@ -591,21 +591,18 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
         let result = if self.is_ptm || !self.terminal.job_control.current_in_foreground() {
             Err(VfsError::WouldBlock)
         } else {
-            // The flush generation is sampled with the take, under the same
-            // lock: no discard can slip between the two, so a later pushback
-            // detects every flush that happened after this chunk left the
-            // queue.
-            let flush_gen = ldisc.flush_gen();
+            // The returned take id owns the popped chunk until the caller
+            // commits it after its user copy; a flush in between discards the
+            // chunk and the commit restores nothing.
             ldisc.read_with_policy(buf, effective)
-                .map(|taken| (taken, flush_gen))
                 .map_err(VfsError::from)
         };
         Some((current, result))
     }
 
-    fn push_back_tty_bytes(&self, bytes: &[u8], flush_gen: u64) {
+    fn commit_tty_bytes(&self, take_id: u64, delivered: usize) {
         let mut ldisc = self.ldisc.lock();
-        ldisc.push_back_rx(bytes, flush_gen);
+        ldisc.commit_take(take_id, delivered);
     }
 }
 

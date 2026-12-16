@@ -470,22 +470,18 @@ impl File {
             .ok_or(StarryError::NotATty)?;
         let canonical = policy.canonical;
         let chunk = match read.map_err(StarryError::from) {
-            Ok((taken, flush_gen)) => {
+            Ok((taken, take_id)) => {
                 // One partial copy stops at the fault point and reports its
                 // prefix; only a fault before the first byte fails the read,
-                // because no count is observable then. Either way the bytes
-                // that never reached the user buffer go back to the tty
-                // queue: Linux's do_tty_read advances the read buffer only
-                // past the bytes copy_to_iter actually copied. The take's
-                // flush generation travels with them so a concurrent input
-                // flush stays authoritative (the pushback is dropped then).
+                // because no count is observable then. Either way the commit
+                // consumes only the bytes that reached user memory and the
+                // un-delivered suffix of the taken chunk becomes readable
+                // again at its stream position: Linux's do_tty_read advances
+                // the read buffer only past the bytes copy_to_iter actually
+                // copied.
                 match dst.write(&buf[..taken]) {
                     Ok(copied) => {
-                        if copied < taken {
-                            device
-                                .driver
-                                .push_back_tty_bytes(&buf[copied..taken], flush_gen);
-                        }
+                        device.driver.commit_tty_bytes(take_id, copied);
                         Ok(TtyChunk {
                             taken,
                             copied,
@@ -493,7 +489,7 @@ impl File {
                         })
                     }
                     Err(err) => {
-                        device.driver.push_back_tty_bytes(&buf[..taken], flush_gen);
+                        device.driver.commit_tty_bytes(take_id, 0);
                         Err(StarryError::from(err))
                     }
                 }
