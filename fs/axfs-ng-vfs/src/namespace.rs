@@ -165,10 +165,12 @@ impl VfsDomain {
         }
     }
 
-    pub(crate) fn confirms_epoch(&self, epoch: u64) -> bool {
+    /// Finishes an optimistic observation begun at an even epoch. This
+    /// confirms only namespace publication, never dynamic backend state.
+    pub fn confirms_epoch(&self, epoch: u64) -> bool {
         // Complete all locally locked observations before the closing sample.
         core::sync::atomic::fence(Ordering::Acquire);
-        self.namespace_epoch() == epoch
+        epoch & 1 == 0 && self.namespace_epoch() == epoch
     }
 
     /// Opens a read transaction. May sleep; must not be called recursively.

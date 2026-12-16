@@ -113,8 +113,9 @@ impl FsContext {
             .status
     }
 
-    /// Prepares both parent paths in one unchanged namespace view, then
-    /// authorizes and renames the actual slots under the domain writer.
+    /// Resolve each parent once, then select both final names under the writer.
+    /// A concurrent move of a parent must not redirect the operation to a
+    /// replacement at its old pathname. Disconnected parents fail admission.
     pub fn rename_paths_with_effect(
         &self,
         from: &Path,
@@ -124,28 +125,35 @@ impl FsContext {
     ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
         let (target_context, to) = destination;
         let source_start = self.path_start(from);
-        let target_start = target_context.path_start(to);
-        with_writer(
-            source_start.mountpoint().domain(),
-            || {
+        let domain = source_start.mountpoint().domain();
+        // A special final component can synthesize a name from a dentry's
+        // position. Only that case depends on the selection epoch.
+        let derived_name = from.file_name().is_none() || to.file_name().is_none();
+        let (source, name, target, new_name, mut write) =
+            retry_walk(ResolveFlags::empty(), || {
+                let epoch = derived_name.then(|| domain.stable_epoch());
                 let (source, name) = self.mutation_parent(from, policy)?;
                 let (target, new_name) = target_context.mutation_parent(to, policy)?;
                 source.prepare_namespace_lookup(&name)?;
                 target.prepare_namespace_lookup(&new_name)?;
-                Ok((source, name, target, new_name))
-            },
-            |write, (source, name, target, new_name)| {
-                for origin in [
-                    source_start,
-                    target_start,
-                    self.root_dir(),
-                    target_context.root_dir(),
-                ] {
-                    origin.validate_namespace_origin_in(write.access())?;
-                }
-                source.rename_checked_in(write, name, (target, new_name), options, policy)
-            },
-        )
+                let write = match epoch {
+                    Some(epoch) => domain.write_if_epoch(epoch).map_err(WalkError::epoch)?,
+                    None => domain.write_namespace(),
+                };
+                Ok((source, name, target, new_name, write))
+            })?;
+        let origins = [
+            source_start,
+            target_context.path_start(to),
+            self.root_dir(),
+            target_context.root_dir(),
+        ];
+        for (i, origin) in origins.iter().enumerate() {
+            if !origins[..i].iter().any(|prior| prior.ptr_eq(origin)) {
+                origin.validate_namespace_origin_in(write.access())?;
+            }
+        }
+        source.rename_checked_in(&mut write, &name, (&target, &new_name), options, policy)
     }
 
     /// Creates a new, empty directory at the provided path.

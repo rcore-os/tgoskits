@@ -222,6 +222,9 @@ pub(super) struct PathWalk<'ctx, 'a, T = Infallible> {
     resolver: &'a mut dyn LinkResolver<T>,
     check_search: &'a dyn Fn(&Location) -> VfsResult<()>,
     pub(super) followed: usize,
+    // A stable origin followed only by permanent, exact cache hits.
+    // A guarded step or ".." requires a fresh proof of the final chain.
+    stable_prefix: bool,
 }
 
 impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
@@ -240,6 +243,7 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
             resolver,
             check_search,
             followed: 0,
+            stable_prefix: false,
         })
     }
 
@@ -303,20 +307,13 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
             let domain = prepared.start.mountpoint().domain();
             if prepared.flags.is_empty()
                 && self.followed == followed
-                && let WalkTarget::Existing(location) = &prepared.target
-                && location.has_stable_origin(domain, prepared.epoch)
-                && prepared.start.has_stable_origin(domain, prepared.epoch)
-                && (prepared.start.ptr_eq(&prepared.effective_root)
-                    || prepared
-                        .effective_root
-                        .has_stable_origin(domain, prepared.epoch))
+                && self.stable_prefix
+                && matches!(prepared.target, WalkTarget::Existing(_))
+                && domain.confirms_epoch(prepared.epoch)
             {
                 return Ok(prepared);
             }
-            let read = prepared
-                .start
-                .mountpoint()
-                .domain()
+            let read = domain
                 .read_if_epoch(prepared.epoch)
                 .map_err(WalkError::epoch)?;
             prepared.validate_in(read.access())?;
@@ -350,9 +347,9 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
         };
         let domain = start.mountpoint().domain().clone();
         let sampled = domain.stable_epoch();
-        let epoch = if start.has_stable_origin(&domain, sampled)
-            && (start.ptr_eq(self.root()) || self.root().has_stable_origin(&domain, sampled))
-        {
+        self.stable_prefix = start.has_stable_origin(&domain, sampled)
+            && (start.ptr_eq(self.root()) || self.root().has_stable_origin(&domain, sampled));
+        let epoch = if self.stable_prefix {
             sampled
         } else {
             let read = domain.read_namespace();
@@ -420,10 +417,11 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
                         let root = self.root();
                         if !segment.tail.initial {
                             self.check_mount(&location, root)?;
+                            location = root.clone();
                         }
-                        location = root.clone();
                     }
                     Component::ParentDir => {
+                        self.stable_prefix = false;
                         self.search(&location)?;
                         let domain = location.mountpoint().domain().clone();
                         let read = domain.read_if_epoch(epoch).map_err(WalkError::epoch)?;
@@ -446,11 +444,17 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
                         self.search(&location)?;
                         let final_component = components.next().is_none();
                         let terminal_component = final_component && segment.tail.terminal;
-                        let domain = location.mountpoint().domain().clone();
+                        let domain = location.mountpoint().domain();
                         location.prepare_namespace_lookup(name)?;
                         let selected = if let Some(hit) = location.lookup_cached_at(name, epoch) {
+                            if self.stable_prefix
+                                && !Arc::ptr_eq(location.mountpoint(), hit.mountpoint())
+                            {
+                                self.stable_prefix = hit.has_stable_origin(domain, epoch);
+                            }
                             Ok(hit)
                         } else {
+                            self.stable_prefix = false;
                             let read = domain.read_if_epoch(epoch).map_err(WalkError::epoch)?;
                             location.lookup_no_follow_in(read.access(), name)
                         };

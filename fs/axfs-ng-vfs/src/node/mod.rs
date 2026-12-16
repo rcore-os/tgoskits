@@ -579,9 +579,14 @@ impl DirEntry {
     }
 
     pub(crate) fn key(&self) -> ReferenceKey {
-        match self.position() {
-            DentryPosition::Root => ReferenceKey::Root,
-            _ => ReferenceKey::Entry(self.id()),
+        // Only a dentry created without a parent can be a filesystem root.
+        // Moving a named entry never changes its mount key.
+        if self.0.slot_binding == SlotBinding::Unbound
+            && matches!(&*self.0.position.lock(), DentryPosition::Root)
+        {
+            ReferenceKey::Root
+        } else {
+            ReferenceKey::Entry(self.id())
         }
     }
 
@@ -705,27 +710,32 @@ impl DirEntry {
         let mut dynamic = Vec::new();
         loop {
             check.check_epoch()?;
-            let position = current.position();
+            let position = current.0.position.lock();
             position.validate_binding()?;
             if mount_root.is_some_and(|root| current.ptr_eq(root)) {
                 break;
             }
-            match position {
-                DentryPosition::Linked { parent, name } => {
-                    if matches!(
-                        current.0.slot_binding,
-                        SlotBinding::DynamicBacking | SlotBinding::Ephemeral
-                    ) {
-                        let BindingCheck::Guarded(access) = check else {
-                            return Err(VfsError::WouldBlock);
-                        };
-                        dynamic.push((access, parent.clone(), name, current));
-                    }
-                    current = parent;
+            let DentryPosition::Linked { parent, name } = &*position else {
+                if mount_root.is_none() {
+                    break;
                 }
-                DentryPosition::Root if mount_root.is_none() => break,
-                _ => return Err(VfsError::NotFound),
+                return Err(VfsError::NotFound);
+            };
+            let parent = parent.clone();
+            if matches!(
+                current.0.slot_binding,
+                SlotBinding::DynamicBacking | SlotBinding::Ephemeral
+            ) {
+                let BindingCheck::Guarded(access) = check else {
+                    return Err(VfsError::WouldBlock);
+                };
+                let name = name.clone();
+                drop(position);
+                dynamic.push((access, parent.clone(), name, current));
+            } else {
+                drop(position);
             }
+            current = parent;
         }
         // Check a dynamic edge only after its parent has proven reachability
         // from the mount root. Never search above a bind mount's root.

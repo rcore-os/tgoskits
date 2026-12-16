@@ -274,7 +274,9 @@ impl Location {
             return Err(VfsError::CrossesDevices);
         }
         self.validate_namespace_origin_in(txn.access())?;
-        target_dir.validate_namespace_origin_in(txn.access())?;
+        if !self.ptr_eq(target_dir) {
+            target_dir.validate_namespace_origin_in(txn.access())?;
+        }
         policy.check_access(self, NodePermission::OTHER_EXEC)?;
         policy.check_access(target_dir, NodePermission::OTHER_EXEC)?;
         self.entry.as_dir()?.rename_authorized_in(

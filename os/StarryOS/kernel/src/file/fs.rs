@@ -39,7 +39,16 @@ const DFS_IOCTL_ATOMIC_WRITE_SET: u32 = 0x4004_9502;
 
 /// Takes the context before invoking inode operations.
 pub(crate) fn current_fs_snapshot() -> FsContext {
-    let fs = ax_fs_ng::vfs::current_fs_context().lock().clone();
+    let context = ax_fs_ng::vfs::current_fs_context();
+    // Readers only copy an Arc. Give another CPU a short chance to finish
+    // that copy before parking. Writers may sleep, so always bound the wait.
+    for _ in 0..16 {
+        if let Some(fs) = context.try_lock() {
+            return fs.clone().with_link_resolver(crate::pseudofs::starry_link_resolver);
+        }
+        core::hint::spin_loop();
+    }
+    let fs = context.lock().clone();
     fs.with_link_resolver(crate::pseudofs::starry_link_resolver)
 }
 
