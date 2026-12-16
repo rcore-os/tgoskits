@@ -125,6 +125,7 @@ Starry perf 使用 `ax_cpu::pmu::Pmu` 的有作用域会话；Linux event/cache 
 - **启动描述符复用**：someboot 的 `PteConfig` 和 `TableMeta` 保留启动属性与几何策略，硬件标志和地址编码通过 `ax_cpu::paging` 取得。不得以运行期默认策略替换启动层的脏位、全局位、MAIR 槽或共享属性。AArch64 查询写权限必须取反 `AP_RO`；LoongArch 有效位不能覆盖 `NR` 的读禁止语义。通过 ArceOS `cpu/paging` 运行真实启动描述符的属性回归。
 - **地址空间切换分配边界**：调度器在禁用中断的切换路径使用值类型 `SchedulerAddressSpaceActivation`，只转移已有 MM 所有者，不新建 `Box`、`Arc` 分配或扩容退休队列。MM 退休和异常 activation 使用创建时内嵌的 `MmWorkLink`；没有 root-switch proof 时必须保留实际强引用，不能只留下活动计数。最后一次 MM 析构由可睡眠回收入口取得唯一所有者后执行。
 - **kexec 热交接**：发送端和接收端共用 versioned `KexecBootInfo`，接收端在清 BSS 前保存物理窗口指针，使用镜像自有栈，校验记录、内存图、RELA 引用和载荷后才访问。AArch64 的 `.kexec.note` 必须同时归入 text `PT_LOAD`，否则 `objcopy -O binary` 会在错误 LMA 覆盖数据；`PT_NOTE` 只应包含 note 或零填充，不能吞入后续段。跳板在 MMU 关闭前按物理地址执行，AArch64 应为它建立独立的低半页表并只写入 TTBR0，不能复用内核地址空间中可能已被 vmap 占用的低地址；RISC-V 使用 `satp=0`、`fence.i` 和硬件 hart ID。两架构都必须以新内核实际输出为切换判据，不能用冷启动成功替代。
+- **热启动内存规划**：热入口先比对交接记录与当前镜像的 RELA 边界，再复用冷启动的重定位检查。`direct_plan()` 从交接记录取得内存图和 initramfs，不再追加设备树 RAM 或读取旧的 `/chosen/linux,initrd-*`。仍按设备树排除 `no-map` 页，只有 `execute_primary()` 能发布内存规划接受的归档。
 - **固件地址与设备映射**：固件表暴露 LoongArch 直接映射窗口等处理器可见别名时，在体系结构边界规范化后再交给扁平设备树内存、早期控制台或设备映射后端。不得把体系结构掩码藏入通用 `mem` 或 `common`，也不得在驱动重复。`phys_to_virt` 与 `virt_to_phys` 只用于内存直接映射；设备资源通过 `ax-mm::iomap()`，由 `ax_hal::mem::prepare_iomap()` 先给出体系结构或平台决定，再退到页表设备映射。LoongArch 非缓存窗口放在 `someboot::ArchTrait::ioremap_device()` 后面。
 - **驱动与根文件系统**：检查外围部件互连总线命令位、设备映射、直接内存访问宽度、非易失性存储消息信号扩展中断或传统中断路由、块设备可见性、根文件系统修补和控制台或输入功能。QEMU 宿主根磁盘使用非易失性存储，不能静默退回 `virtio-blk`；绕过宿主块运行时的客户机虚拟设备二进制接口属于另一范围。
 - **RISC-V 客户机 initrd 与 virtio-mmio**：RISC-V 客户机使用 initrd 时，先确保客户机设备树存在 `/chosen`，再由客户机配置写入 `bootargs`、`stdout-path` 与 `linux,initrd-{start,end}`。virtio-mmio 块设备使用 PLIC 单单元中断绑定；宿主 PCI 与 NVMe 仍由 Axvisor 所有时，从客户机设备树禁用宿主 PCI 桥。
@@ -142,7 +143,7 @@ Starry perf 使用 `ax_cpu::pmu::Pmu` 的有作用域会话；Linux event/cache 
 - 地址转换辅助函数使用前，先取得内存映射和内核映像物理范围。
 - 重定位或切换高地址后，使用运行时安全符号地址辅助函数，不直接使用编译期地址。
 - x86_64 直接位置无关可执行启动在进入 Rust 前，由裸函数和相对指令指针入口应用受支持的 `R_X86_64_RELATIVE`。统一可扩展固件接口头可以共用头部节，但原始入口符号仍是直接加载入口，加载偏移后其物理地址保持有效。
-- AArch64 需要在 Rust 全局保存异常级转换状态时，把它传入重定位后入口，不能在重定位前写可重定位静态变量。统一可扩展固件接口入口按通用固件重定位契约适配 `relocate::apply`，在公共异常级设置前初始化统一可扩展固件接口、扁平设备树和高级配置与电源接口，不能重进会清理未初始化数据段或覆盖已取得设备树地址的直接启动路径。
+- AArch64 需要在 Rust 全局保存异常级转换状态时，把它传入重定位后入口，不能在重定位前写可重定位静态变量。统一可扩展固件接口的 `efi_pe_entry` 先调用 `relocate::try_apply`。若重定位失败，恢复固件栈并返回 `EFI_LOAD_ERROR`，此时尚未调用启动服务。成功后在公共异常级设置前初始化统一可扩展固件接口、扁平设备树和高级配置与电源接口，不能重进会清理未初始化数据段或覆盖已取得设备树地址的直接启动路径。
 - 未初始化数据段只清理一次，且先保存其中的入口数据。
 - `tls` 与 `uspace` 同时启用时采用 `uspace` 的寄存器所有权，不启用内核 TLS。相关软件包在 `build.rs` 由 `CARGO_FEATURE_TLS` 存在且 `CARGO_FEATURE_USPACE` 不存在派生内部 `kernel_tls` cfg；Cargo feature 必须完整转发到 `cpu-local` 和启动层，自定义 cfg 不跨包传播。`someboot::Build::kernel_tls` 与源码 cfg 消费同一次计算结果，不能使用 AArch64 启动调整后的 `Build::uspace` 反推内核 TLS。
 - 线程局部存储与无线程局部存储使用不同链接布局。后者拒绝 `.tdata` 和 `.tbss` 并省略 `PT_TLS`；前者保留线程局部存储程序头和启动数据。

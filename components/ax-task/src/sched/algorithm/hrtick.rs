@@ -17,3 +17,6 @@ pub(crate) fn finish_hrtick_delta_ns(delta_ns: u64, irq_util_avg: u32) -> u64 {
     };
     scaled_delta.max(MIN_HRTICK_DELTA_NS)
 }
+
+#[cfg(test)]
+mod tests;

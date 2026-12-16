@@ -244,7 +244,9 @@ impl TaskSystem {
             }
             state.queue_exited_thread(exiting);
         }
-        self.root_domain.lock().release_deadline(held_reservation);
+        self.domain_of_thread(exited_core.sched())
+            .lock()
+            .release_deadline(held_reservation);
         exited_core.notify_affinity_waiters();
         drop(permit);
         self.finish_owner_selection(

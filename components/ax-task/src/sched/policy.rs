@@ -310,6 +310,14 @@ impl SchedulePolicy {
         }
     }
 
+    /// Only absolute server deadlines are meaningful across different tasks.
+    pub(crate) fn wait_urgency(self, absolute: Option<u64>) -> Option<SchedulingUrgency> {
+        match self {
+            Self::Deadline(_) => absolute.map(|end| SchedulingUrgency::new(self.class_rank(), end)),
+            _ => Some(self.scheduling_urgency().for_wait()),
+        }
+    }
+
     /// Returns the fixed real-time priority for FIFO/RR policies.
     pub(crate) const fn rt_priority(self) -> Option<RtPriority> {
         match self {
@@ -367,6 +375,15 @@ pub(crate) struct SchedulingUrgency {
 }
 
 impl SchedulingUrgency {
+    /// Fair weight affects run queue service, never handoff or donation.
+    pub(crate) const fn for_wait(self) -> Self {
+        if self.class_rank == SchedulePolicy::fair(Nice::ZERO, FairMode::Normal).class_rank() {
+            Self::new(self.class_rank, 0)
+        } else {
+            self
+        }
+    }
+
     /// Creates class-local urgency; lower values are more urgent.
     pub const fn new(class_rank: u8, primary: u64) -> Self {
         Self {
@@ -465,3 +482,34 @@ mod tests;
 
 mod deadline;
 pub(crate) use deadline::{DeadlineEntity, DeadlineServer};
+
+#[cfg(test)]
+mod wait_order_tests {
+    use super::*;
+
+    #[test]
+    fn only_absolute_deadlines_and_effective_rt_priority_affect_wait_order() {
+        let deadline = |relative| {
+            SchedulePolicy::deadline(
+                DeadlinePolicy::new(1, relative, 100, DeadlineFlags::NONE).unwrap(),
+            )
+        };
+        let early = deadline(90).wait_urgency(Some(100)).unwrap();
+        let late = deadline(5).wait_urgency(Some(110)).unwrap();
+        let priority = RtPriority::new(70).unwrap();
+        let fifo = SchedulePolicy::fifo(priority).wait_urgency(None).unwrap();
+        let rr = SchedulePolicy::round_robin(priority)
+            .wait_urgency(None)
+            .unwrap();
+        let idle = SchedulePolicy::fair(Nice::new(19).unwrap(), FairMode::Idle)
+            .wait_urgency(None)
+            .unwrap();
+        let normal = SchedulePolicy::fair(Nice::new(-20).unwrap(), FairMode::Normal)
+            .wait_urgency(None)
+            .unwrap();
+        assert_eq!(deadline(5).wait_urgency(None), None);
+        assert!(early < late && late < fifo && fifo < normal);
+        assert_eq!(fifo, rr);
+        assert_eq!(idle, normal);
+    }
+}

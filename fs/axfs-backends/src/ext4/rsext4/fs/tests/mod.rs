@@ -19,6 +19,8 @@ mod metadata;
 mod namespace;
 mod persistence;
 mod read;
+#[cfg(all(feature = "memory", feature = "vfs"))]
+mod resident_create;
 mod sync_policy;
 mod write;
 mod writeback;
@@ -92,6 +94,7 @@ impl FsBlockDevice for SharedMemoryDevice {
         if self.read_only {
             return Err(BlockError::Io);
         }
+        namespace::observe_create_device_write(block_id, buf.len())?;
         writeback::observe_device_write()?;
         write::observe_device_write(block_id, buf.len())?;
         let start = usize::try_from(block_id)
@@ -123,6 +126,10 @@ impl FsBlockDevice for SharedMemoryDevice {
 pub(super) fn observe_ext4_lock_attempt() {
     metadata::inspect_ext4_lock();
     inode_io::inspect_ext4_lock();
+}
+
+pub(super) fn observe_create_pin() -> rsext4::Ext4Result<()> {
+    namespace::observe_create_pin()
 }
 
 fn formatted_test_storage() -> (Arc<StdMutex<Vec<u8>>>, Arc<AtomicUsize>) {
@@ -183,6 +190,7 @@ fn mount_test_storage(
 
     (
         Ext4Filesystem {
+            domain: ax_fs_ng::filesystem_domain().clone(),
             id: FilesystemId::allocate(ax_fs_ng::filesystem_domain()),
             cache: ax_fs_ng::block_filesystem::page_cache_host(),
             self_ref: Weak::new(),
@@ -211,9 +219,17 @@ fn mount_test_storage(
 
 // Host fixtures assemble a backend without workers. Reserve the published
 // identity before moving that backend behind its final Arc.
-fn publish_fixture(mut backend: Ext4Filesystem) -> (Arc<Ext4Filesystem>, Filesystem) {
+fn publish_fixture(backend: Ext4Filesystem) -> (Arc<Ext4Filesystem>, Filesystem) {
+    publish_fixture_in(backend, &VfsDomain::new())
+}
+
+fn publish_fixture_in(
+    mut backend: Ext4Filesystem,
+    domain: &Arc<VfsDomain>,
+) -> (Arc<Ext4Filesystem>, Filesystem) {
     let mut retained = None;
-    let vfs = Filesystem::try_new_with(ax_fs_ng::filesystem_domain(), |id| {
+    let vfs = Filesystem::try_new_with(domain, |id| {
+        backend.domain = domain.clone();
         backend.id = id;
         let backend = Arc::new_cyclic(|weak| {
             backend.self_ref = weak.clone();

@@ -13,15 +13,15 @@ default = ["alloc"]
 alloc = []
 
 [dependencies]
-bytemuck = { version = "1.24", features = [
+bytemuck = { workspace = true, features = [
     "align_offset",
     "const_zeroed",
     "zeroable_maybe_uninit",
-] }
+], default-features = true }
 thiserror.workspace = true
 
 [dev-dependencies]
-bytemuck = { version = "1.24", features = ["derive"] }
+bytemuck = { workspace = true, features = ["derive"], default-features = true }
 
 [package.metadata.docs.rs]
 all-features = true

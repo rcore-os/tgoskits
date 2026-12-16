@@ -621,35 +621,6 @@ pub fn virtio_mmio_registers() -> Option<impl Iterator<Item = Option<(usize, usi
     }))
 }
 
-/// Physical RAM ranges reported by the hot record.
-///
-/// Only usable RAM is returned; the receiver uses this instead of the inherited
-/// FDT memory nodes when building its boot mapping.
-pub fn ram_ranges() -> heapless::Vec<core::ops::Range<usize>, MAX_MAP_ENTRIES> {
-    let mut ranges = heapless::Vec::new();
-    if let Some(record) = record() {
-        for entry in &record.map[..record.map_len as usize] {
-            if matches!(
-                entry.kind,
-                map_kind::FREE
-                    | map_kind::RAM
-                    | map_kind::KIMAGE
-                    | map_kind::BOOT_DATA
-                    | map_kind::RECLAIMABLE
-                    | map_kind::PER_CPU
-            ) {
-                // SAFETY: `KexecBootInfo` is validated; the range fits in usize.
-                let start = entry.start as usize;
-                let end = entry.start.saturating_add(entry.len) as usize;
-                if start < end {
-                    let _ = ranges.push(start..end);
-                }
-            }
-        }
-    }
-    ranges
-}
-
 fn memory_type(kind: u32) -> MemoryType {
     match kind {
         map_kind::FREE => MemoryType::Free,
@@ -668,10 +639,10 @@ fn memory_kind(memory_type: MemoryType) -> u32 {
         MemoryType::Free => map_kind::FREE,
         MemoryType::Ram => map_kind::RAM,
         MemoryType::KImage => map_kind::KIMAGE,
-        MemoryType::Reserved => map_kind::RESERVED,
+        MemoryType::Reserved | MemoryType::FirmwareRuntime => map_kind::RESERVED,
         MemoryType::Mmio => map_kind::MMIO,
         MemoryType::PerCpuData => map_kind::PER_CPU,
-        MemoryType::BootData => map_kind::BOOT_DATA,
+        MemoryType::BootData | MemoryType::ReclaimableInitramfs => map_kind::BOOT_DATA,
         MemoryType::BootReclaimable => map_kind::RECLAIMABLE,
     }
 }
@@ -680,14 +651,12 @@ fn memory_kind(memory_type: MemoryType) -> u32 {
 ///
 /// Runs once on the boot CPU before the boot allocator starts. A malformed map
 /// is a terminal boot failure, not a recoverable syscall error.
-pub fn init_memory_map() -> Option<()> {
-    let record = record()?;
-    for entry in &record.map[..record.map_len as usize] {
-        crate::mem::add_memory_descriptor(MemoryDescriptor {
-            physical_start: entry.start as usize,
-            size_in_bytes: entry.len as usize,
-            memory_type: memory_type(entry.kind),
-        })
+pub(crate) fn init_memory_map(record: &KexecBootInfo) {
+    for entry in record.entries() {
+        crate::mem::add_memory_descriptor(MemoryDescriptor::new_with_range(
+            entry.start as usize..(entry.start + entry.len) as usize,
+            memory_type(entry.kind),
+        ))
         .unwrap_or_else(|error| {
             crate::entry::abort_boot(format_args!(
                 "kexec memory map conflict at {:#x}+{:#x}: {error:?}",
@@ -697,13 +666,12 @@ pub fn init_memory_map() -> Option<()> {
     }
 
     if let Some(pages) = memory::page_cover(record.initrd) {
-        crate::boot_payload::publish_inherited(
+        crate::boot_payload::stage_inherited(
             record.initrd.start as usize,
             record.initrd.end().expect("validated initrd range") as usize,
             pages,
         );
     }
-    Some(())
 }
 
 #[cfg(test)]

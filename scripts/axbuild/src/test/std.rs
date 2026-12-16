@@ -424,6 +424,7 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "ax-input"
         | "ax-ipi"
         | "ax-log"
+        | "ax-task"
         | "ax-runtime"
         | "ax-api"
         | "ax-posix-api"

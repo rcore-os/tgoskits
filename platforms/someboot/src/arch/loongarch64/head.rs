@@ -1,10 +1,10 @@
 use core::arch::naked_asm;
 
+use efi_boot::pe::*;
+
+use super::efi::efi_pe_entry;
 // use super::entry::kernel_entry;
-use crate::{
-    arch::addrspace::{EFI_IMAGE_BASE, KERNEL_LOAD_ADDRESS},
-    efi_stub::{efi_pe_entry, pe::*},
-};
+use crate::arch::addrspace::{EFI_IMAGE_BASE, KERNEL_LOAD_ADDRESS};
 
 /// LoongArch64 kernel header implementing functionality similar to
 /// Linux arch/loongarch/kernel/head.S _head section
