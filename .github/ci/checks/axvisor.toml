@@ -267,6 +267,15 @@ cargo xtask axloader test qemu --target x86_64-unknown-uefi
 '''
 
 [[check]]
+id = "test-axloader-riscv64-efi"
+impact_packages = ["axloader", "someboot", "arceos-riscv64-efi-test", "arceos-helloworld"]
+impact_targets = ["arceos:riscv64"]
+name = "UEFI riscv64 · AxLoader local ELF handoff"
+runner = "ubuntu-base"
+cache_key = ""
+command = "cargo xtask axloader test qemu --target riscv64-unknown-uefi"
+
+[[check]]
 id = "test-axloader-loongarch64-efi"
 impact_packages = ["axloader", "someboot"]
 name = "UEFI loongarch64 · AxLoader HTTP boot"

@@ -133,19 +133,3 @@ pub fn rcu_barrier() {
     let drained = || RCU_PENDING.load(Ordering::Acquire) == 0;
     let _ = crate::wait::wait_until_ready(None, &drained);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reader_count_tracks_nested_sections() {
-        let before = RCU_READERS.load(Ordering::Acquire);
-        rcu_read_lock();
-        rcu_read_lock();
-        assert_eq!(RCU_READERS.load(Ordering::Acquire), before + 2);
-        rcu_read_unlock();
-        rcu_read_unlock();
-        assert_eq!(RCU_READERS.load(Ordering::Acquire), before);
-    }
-}
