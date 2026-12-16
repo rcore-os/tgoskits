@@ -185,7 +185,7 @@ fn plan_devices(
     ];
     for port in config.pass_through_ports() {
         let id = DeviceNodeId::new(std::format!("host-port-{:x}", port.base))?;
-        nodes.push(DeviceNodeSpec::virtual_device(
+        nodes.push(DeviceNodeSpec::forwarded_host_device(
             id,
             std::sync::Arc::new(super::port::HostPortPassthroughDeviceModel::new(
                 port.base,
@@ -316,25 +316,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn x86_device_plan_intercepts_absent_platform_registers() {
+    fn x86_device_plan_distinguishes_emulated_traps_from_host_passthrough() {
         use crate::vm::prepare::device_plan::ArchitectureVmPlan;
 
         let mut catalog = crate::ConfiguredDeviceCatalog::new();
         crate::machine::register_devices(&mut catalog).unwrap();
-        let config = AxVMConfig::new(AxVMConfigParams {
-            id: 1,
-            name: "x86-platform-mmio-test".into(),
-            phys_cpu_ls: PhysCpuList::new(1, None, None),
-            memory_regions: std::vec![axvm_types::GuestRamRequest::fixed(0, 0x2000_0000).unwrap()],
-            virtual_device_catalog: std::sync::Arc::new(catalog),
-            ..Default::default()
-        });
-        let device_plan = plan_devices(
-            &config,
-            std::sync::Arc::new(axdevice::FwCfgPayloadSlot::new()),
-        )
-        .unwrap();
-        let graph = ArchitectureVmPlan::devices(&device_plan).graph();
+        let catalog = std::sync::Arc::new(catalog);
+        let plan = |pass_through_ports| {
+            let config = AxVMConfig::new(AxVMConfigParams {
+                pass_through_ports,
+                id: 1,
+                name: "x86-platform-mmio-test".into(),
+                phys_cpu_ls: PhysCpuList::new(1, None, None),
+                memory_regions: std::vec![
+                    axvm_types::GuestRamRequest::fixed(0, 0x2000_0000).unwrap()
+                ],
+                virtual_device_catalog: std::sync::Arc::clone(&catalog),
+                ..Default::default()
+            });
+            plan_devices(
+                &config,
+                std::sync::Arc::new(axdevice::FwCfgPayloadSlot::new()),
+            )
+            .unwrap()
+        };
+        let emulated = plan(std::vec![]);
+        assert!(!emulated.devices().has_host_passthrough());
+        let graph = emulated.devices().graph();
         for (name, base, size) in [
             ("amd-fch-mmio", 0xfed8_0000, 0x1_0000),
             ("tpm-tis-mmio", 0xfed4_0000, 0x5000),
@@ -350,6 +358,13 @@ mod tests {
                 std::vec![(ResourceSlot::new("registers").unwrap(), base, size)]
             );
         }
+
+        let forwarded = plan(std::vec![HostPortAssignment {
+            base: 0x6000,
+            length: 0x80
+        }]);
+        assert!(forwarded.devices().graph().host_mappings().next().is_none());
+        assert!(forwarded.devices().has_host_passthrough());
     }
 
     #[test]

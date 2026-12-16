@@ -183,16 +183,9 @@ impl Owner {
             let run = self.run.as_mut().expect("started run");
             run.signals
                 .set_poll_owner(instances.first().map(|instance| instance.vcpu_id))?;
-            // A mapped physical device may start bus mastering from the
-            // first guest instruction, even if a later wakeup fails.
-            run.physical_dma_possible = self
-                .vm
-                .resources
-                .planned_devices()
-                .graph()
-                .host_mappings()
-                .next()
-                .is_some();
+            // A physical device can start DMA on the first guest instruction,
+            // even if a later wakeup fails.
+            run.physical_dma_possible = self.vm.resources.planned_devices().has_host_passthrough();
             run.admission.store(true, Ordering::Release);
             for member in run.participants.values() {
                 run.signals
