@@ -74,6 +74,15 @@ impl TaskSystem {
         let requested = spec.take_affinity();
         let mut permit = None;
         let affinity = match core::mem::replace(&mut spec.placement, ThreadPlacement::Shared) {
+            // Text patching must rendezvous with every CPU, including CPUs
+            // outside the caller's domain. Only a single-CPU kernel stopper
+            // can join the target domain without an exclusive task permit.
+            ThreadPlacement::Shared if matches!(policy, SchedulePolicy::KernelStop) => {
+                let affinity = requested.ok_or(TaskError::InvalidConfiguration)?;
+                validate_affinity(&affinity, self.config.cpu_count())?;
+                initial_cpu = affinity.sole_cpu().ok_or(TaskError::InvalidConfiguration)?;
+                affinity
+            }
             ThreadPlacement::Shared => {
                 let allowed = &self.partitions.shared_affinity;
                 let affinity = match requested {
