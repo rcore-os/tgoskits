@@ -36,6 +36,7 @@ impl X86_64Arch {
     pub(crate) fn create_vm_resources(
         config: &mut AxVMConfig,
         fw_cfg_payload: std::sync::Arc<axdevice::FwCfgPayloadSlot>,
+        vcpu_mappings: &[(usize, Option<usize>, usize)],
     ) -> AxVmResult<AxVMResources> {
         // Reject a placement this target cannot describe before the device plan
         // or any firmware artifact embeds a different memory picture.
@@ -43,8 +44,7 @@ impl X86_64Arch {
         #[cfg(feature = "host-fs")]
         apply_host_serial(config)?;
         let device_plan = plan_devices(config, fw_cfg_payload)?;
-        let placements = config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();
-        let levels = guest_page_table_levels(&placements)?;
+        let levels = guest_page_table_levels(vcpu_mappings)?;
         let page_table = nested_paging::NestedPageTable::new(levels)?;
         AxVMResources::from_page_table(page_table, device_plan, |root_paddr| {
             let gpa_bits = match levels {
@@ -62,7 +62,7 @@ impl X86_64Arch {
         let vm_id = vm.id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
-            let placements = resources.vcpu_placements(config);
+            let placements = &resources.vcpu_placements;
             let devices = PreparedDevices::build_planned(resources, ports)?;
             let interrupt_controller = devices
                 .devices()
@@ -75,7 +75,7 @@ impl X86_64Arch {
                 .services()
                 .require::<X86InterruptDomainRuntimeKey>()?
                 .run_binding();
-            let mut vcpus = PreparedVcpus::create(vm_id, &placements, |placement| {
+            let mut vcpus = PreparedVcpus::create(vm_id, placements, |placement| {
                 Ok(X86VcpuCreateConfig::new(AxvmX86VlapicRuntime::new(
                     vm_id,
                     placement.id,

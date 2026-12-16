@@ -588,7 +588,11 @@ impl ArchOps for X86_64Arch {
         irq::exit_runtime(vm)
     }
 
-    fn prepare_vcpu(vcpu: &mut Self::VCpu, entry: &Self::Entry) -> AxVmResult {
+    fn prepare_vcpu(
+        vcpu: &mut Self::VCpu,
+        entry: &Self::Entry,
+        _exclusive_cpu: Option<usize>,
+    ) -> AxVmResult {
         entry.prepare_vcpu(vcpu)
     }
 

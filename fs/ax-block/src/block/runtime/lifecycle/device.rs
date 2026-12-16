@@ -846,10 +846,9 @@ impl InstallUpdateTransaction {
         if teardown_started && (!self.queues.is_empty() || !self.endpoints.is_empty()) {
             return Err(self.fail(BlkError::Io));
         }
-        let online_cpus = runtime_ops()
-            .map_err(|_| BlkError::Other("block runtime adapter is not installed"))?
-            .online_cpu_count()
-            .max(1);
+        let ops =
+            runtime_ops().map_err(|_| BlkError::Other("block runtime adapter is not installed"))?;
+        let online_cpus = ops.online_cpu_count().max(1);
         let queue_count = self.queues.len();
         if self
             .device
@@ -924,7 +923,8 @@ impl InstallUpdateTransaction {
                 self.queues.insert(0, queue);
                 return Err(self.fail(BlkError::InvalidRequest));
             }
-            let cpu = (self.candidates.len() + self.prepared_hctxs.len()) % online_cpus;
+            let slot = (self.candidates.len() + self.prepared_hctxs.len()) % online_cpus;
+            let cpu = ops.worker_cpu(slot);
             match Hctx::prepare(queue, cpu, observer.clone(), Arc::clone(&event_port)) {
                 Ok(hctx) => {
                     // Caches, batches and the prepare/submit pair may each

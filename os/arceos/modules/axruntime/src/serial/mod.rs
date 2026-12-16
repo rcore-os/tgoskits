@@ -1171,6 +1171,7 @@ fn serial_irq_request(
     primary_cpu: usize,
 ) -> ax_hal::irq::IrqRequest {
     request
+        .hard_handler()
         .share_mode(ax_hal::irq::ShareMode::Shared)
         .affinity(ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(
             primary_cpu,

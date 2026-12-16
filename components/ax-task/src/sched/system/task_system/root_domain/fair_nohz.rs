@@ -179,14 +179,11 @@ impl RootDomainFairNoHz {
     }
 
     pub(super) fn has_source(&self, runqueues: &[Arc<CpuRemote>]) -> bool {
-        self.pushable_sources
-            .iter()
-            .zip(runqueues)
-            .any(|(published, remote)| {
-                published.load(Ordering::SeqCst)
-                    && remote.accepts_placement()
-                    && remote.is_scheduler_ready()
-            })
+        runqueues.iter().any(|remote| {
+            self.is_source(remote.owner())
+                && remote.accepts_placement()
+                && remote.is_scheduler_ready()
+        })
     }
 
     fn find_next_balancer(

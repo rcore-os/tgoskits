@@ -43,6 +43,7 @@ harness = false
 required-features = ["axtest", "tls"]
 
 [features]
+rt-trace = ["ax-std/rt-trace", "arm_vgic/rt-trace"]
 host-fs = ["dep:ax-driver"]
 host-test = [
     "ax-std/host-test",

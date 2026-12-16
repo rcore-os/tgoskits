@@ -63,6 +63,7 @@ axtest = []
 # AArch64 pool QEMU case drives against a real running guest.
 ram-aperture-test = ["axvm/ram-aperture-test"]
 sstc = ["axvm/sstc"]
+rt-trace = ["axvm/rt-trace"]
 # Web control plane: HTTP API, browser console, and the optional dashboard.
 web = [
   "ax-std/net",
