@@ -453,7 +453,7 @@ pub fn sys_sync_file_range(fd: c_int, offset: i64, nbytes: i64, flags: u32) -> S
     // Linux resolves the descriptor before validating range arguments and
     // flags, so an invalid descriptor takes precedence over EINVAL.
     let any = get_file_like(fd)?;
-    if offset < 0 || nbytes < 0 {
+    if offset < 0 || nbytes < 0 || offset.checked_add(nbytes).is_none() {
         return Err(StarryError::from(Errno::EINVAL));
     }
     if (flags & !SYNC_FILE_RANGE_ALL) != 0 {
@@ -694,6 +694,8 @@ fn copy_user_iov_read_buf(source: IoVectorBuf<'_>) -> StarryResult<Vec<u8>> {
 
 /// Input side of an in-kernel file transfer.
 enum SendFileSource<'a> {
+    /// A regular file whose position must stay owned until the write completes.
+    Implicit(Arc<File>),
     Direct(Arc<dyn FileLike>),
     Offset {
         file: Arc<File>,
@@ -742,18 +744,61 @@ impl SendFileSource<'_> {
     fn has_data(&self) -> bool {
         match self {
             SendFileSource::Direct(file) => file.poll(),
-            SendFileSource::Offset { file, .. } => file.poll(),
+            SendFileSource::Implicit(file) | SendFileSource::Offset { file, .. } => file.poll(),
         }
         .contains(IoEvents::IN)
     }
 
-    fn read(&mut self, mut buf: &mut [u8]) -> StarryResult<usize> {
-        match self {
-            SendFileSource::Direct(file) => file.read(&mut buf),
-            SendFileSource::Offset { file, position, .. } => {
-                Ok(file.inner().read_at(&mut buf, **position)?)
+    fn transfer_chunk(
+        &mut self,
+        current: &UserTaskRef,
+        dst: &mut SendFileDestination,
+        mode: &TransferMode,
+        buf: &mut [u8],
+    ) -> StarryResult<(usize, usize)> {
+        let read = match self {
+            Self::Implicit(input) => {
+                let SendFileDestination::Direct(output) = dst else {
+                    return Err(StarryError::InvalidInput);
+                };
+                // Only file-backed outputs own an ax-fs-ng cursor. Keep the
+                // wrapper for pipe/socket I/O and memfd seal enforcement.
+                let target = File::from_file_like(output).ok();
+                return input.inner().transfer_chunk(
+                    target.as_deref().map(File::inner),
+                    buf,
+                    |mut data, writer| {
+                        memfd_checks_before_stream_write(output, data.len() as u64)?;
+                        match (writer, target.as_deref()) {
+                            (Some(writer), Some(file)) => {
+                                if let Some(memfd) = output.downcast_ref::<Memfd>() {
+                                    memfd.write_with_cursor(&mut data, writer)
+                                } else {
+                                    file.write_with_cursor(&mut data, Some(writer))
+                                }
+                            }
+                            (None, _) => output.write(&mut data),
+                            (Some(_), None) => Err(StarryError::InvalidInput),
+                        }
+                    },
+                );
             }
+            Self::Direct(file) => {
+                let mut remaining = &mut *buf;
+                file.read(&mut remaining)?
+            }
+            Self::Offset { file, position, .. } => {
+                if matches!(mode, TransferMode::Sendfile) {
+                    file.inner().read_for_io(&mut *buf, **position)?
+                } else {
+                    file.inner().read_at(&mut *buf, **position)?
+                }
+            }
+        };
+        if read == 0 {
+            return Ok((0, 0));
         }
+        Ok((read, dst.write(current, &buf[..read])?))
     }
 }
 
@@ -782,12 +827,18 @@ impl SendFileDestination {
     }
 }
 
+enum TransferMode {
+    Sendfile,
+    CopyFileRange,
+    Splice { nonblock: bool },
+}
+
 fn do_send(
     current: &UserTaskRef,
     mut src: SendFileSource<'_>,
     mut dst: SendFileDestination,
     len: usize,
-    nonblock: bool,
+    mode: TransferMode,
 ) -> StarryResult<usize> {
     let mut buf = vec![0; 0x1000];
     let mut total_written = 0;
@@ -802,29 +853,26 @@ fn do_send(
             // source (e.g. an empty pipe) and nothing has been transferred yet,
             // fail with EAGAIN instead of blocking on the read below. Without
             // this flag the read blocks, matching Linux's default splice.
-            if nonblock {
+            if matches!(mode, TransferMode::Splice { nonblock: true }) {
                 return Err(StarryError::WouldBlock);
             }
         }
         let to_read = buf.len().min(remaining);
-        let bytes_read = match src.read(&mut buf[..to_read]) {
-            Ok(n) => n,
-            Err(StarryError::WouldBlock) if total_written > 0 => break,
-            Err(e) => return Err(e),
-        };
-        if bytes_read == 0 {
-            break;
-        }
-
-        let bytes_written = match dst.write(current, &buf[..bytes_read]) {
-            Ok(n) => n,
-            // Socket send buffer full after partial progress: return what we
-            // managed to transfer so far rather than propagating EAGAIN.
-            // Linux sendfile(2) semantics: return the count of bytes written
-            // when a short write happens, NOT -EAGAIN.
-            Err(StarryError::WouldBlock) if total_written > 0 => break,
-            Err(e) => return Err(e),
-        };
+        let (bytes_read, bytes_written) =
+            match src.transfer_chunk(current, &mut dst, &mode, &mut buf[..to_read]) {
+                Ok((0, _)) => break,
+                Ok(progress) => progress,
+                // sendfile reports the accepted prefix even if a later chunk fails.
+                // Preserve the other callers' existing error and writeback rules.
+                Err(e)
+                    if total_written > 0
+                        && (matches!(mode, TransferMode::Sendfile)
+                            || matches!(e, StarryError::WouldBlock)) =>
+                {
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
         // Advance source offset by bytes actually transferred (partial dst.write
         // must not skip unread source data).
         if let SendFileSource::Offset {
@@ -885,13 +933,23 @@ fn sendfile(
     let input = get_file_like(in_fd)?;
     let file = File::from_file_like(&input)?;
     file.inner().access(FileFlags::READ)?;
+    if position
+        .as_deref()
+        .is_some_and(|position| *position > u32::MAX as u64)
+    {
+        return Err(StarryError::InvalidInput);
+    }
     let src = match position {
-        Some(position) if *position > u32::MAX as u64 => return Err(StarryError::InvalidInput),
         Some(position) => SendFileSource::Offset {
             file,
             position,
             writeback: None,
         },
+        None if file.inner().location().node_type() == NodeType::RegularFile
+            && file.inner().has_position() =>
+        {
+            SendFileSource::Implicit(file)
+        }
         None => SendFileSource::Direct(input),
     };
 
@@ -904,7 +962,7 @@ fn sendfile(
 
     let dst = SendFileDestination::Direct(output);
 
-    do_send(current, src, dst, len, false).map(|n: usize| n as _)
+    do_send(current, src, dst, len, TransferMode::Sendfile).map(|n| n as _)
 }
 
 pub fn sys_copy_file_range(
@@ -1003,7 +1061,7 @@ pub fn sys_copy_file_range(
         SendFileDestination::Direct(get_file_like(fd_out)?)
     };
 
-    do_send(current, src, dst, len, false).map(|n: usize| n as isize)
+    do_send(current, src, dst, len, TransferMode::CopyFileRange).map(|n: usize| n as isize)
 }
 
 pub fn sys_splice(
@@ -1151,7 +1209,15 @@ pub fn sys_splice(
         SendFileDestination::Direct(f)
     };
 
-    let n = do_send(current, src, dst, len, flags & SPLICE_F_NONBLOCK != 0)?;
+    let n = do_send(
+        current,
+        src,
+        dst,
+        len,
+        TransferMode::Splice {
+            nonblock: flags & SPLICE_F_NONBLOCK != 0,
+        },
+    )?;
 
     isize::try_from(n).map_err(|_| StarryError::InvalidInput)
 }

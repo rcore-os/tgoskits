@@ -424,6 +424,10 @@ static void test_namespace_and_mount_lifetime(int restore_nsfd)
 
 int main(void)
 {
+    char init_group[PATH_MAX];
+    require_true(read_text_file("/proc/1/cgroup", init_group, sizeof(init_group)) > 0,
+                 "namespace init has a readable cgroup entry");
+
     mount_cgroup2(GLOBAL_MOUNT);
     ensure_dir(PARENT_GROUP);
     ensure_dir(CHILD_GROUP);

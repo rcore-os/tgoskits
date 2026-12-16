@@ -20,6 +20,7 @@ pub fn run() -> crate::TestResult {
     lifecycle::run();
     test_wait();
     test_deadline_wait();
+    test_blocked_deadline_order();
     test_wait_timeout_until();
     test_release_all_runtime_tasks();
     Ok(())
@@ -335,4 +336,56 @@ fn test_deadline_wait() {
     assert_eq!(api::ax_wait_queue_wake(queue.as_ref(), u32::MAX), 0);
     set_current_thread_affinity(original_affinity).unwrap();
     println!("task_wait_queue: Deadline admission/block/wake/reclaim OK");
+}
+
+fn test_blocked_deadline_order() {
+    use ax_task::{
+        sched::{DeadlineFlags, DeadlinePolicy, SchedulePolicy},
+        sync::{WaitOrder, WaitQueue},
+        thread::ThreadState,
+    };
+
+    let queue = Arc::new(WaitQueue::with_order(WaitOrder::Priority));
+    let ready = Arc::new(AtomicUsize::new(0));
+    let winner = Arc::new(AtomicUsize::new(0));
+    let spawn = |id| {
+        let queue = queue.clone();
+        let ready = ready.clone();
+        let winner = winner.clone();
+        let worker = ax_std::os::arceos::thread::builder("deadline-order".into())
+            .spawn(move || {
+                queue.wait_until(|| ready.load(Ordering::Acquire) != 0);
+                let _ = winner.compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire);
+            })
+            .unwrap();
+        let limit = std::time::Instant::now() + Duration::from_secs(5);
+        while worker.state() != ThreadState::Blocked {
+            assert!(std::time::Instant::now() < limit, "waiter did not register");
+            thread::yield_now();
+        }
+        worker
+    };
+    let first = spawn(1);
+    let second = spawn(2);
+    for (worker, end) in [(&first, 5_000_000_000), (&second, 100_000_000)] {
+        worker
+            .set_policy(SchedulePolicy::deadline(
+                DeadlinePolicy::new(1_000_000, end, end, DeadlineFlags::NONE).unwrap(),
+            ))
+            .unwrap();
+    }
+    ready.store(1, Ordering::Release);
+    assert!(queue.notify_one());
+    let limit = std::time::Instant::now() + Duration::from_secs(5);
+    while winner.load(Ordering::Acquire) == 0 {
+        assert!(
+            std::time::Instant::now() < limit,
+            "selected waiter did not resume"
+        );
+        thread::yield_now();
+    }
+    assert_eq!(winner.load(Ordering::Acquire), 2);
+    queue.notify_all();
+    first.join().unwrap();
+    second.join().unwrap();
 }

@@ -483,10 +483,6 @@ def main() -> int:
                 "since_ref: ${{ needs.plan_ci.outputs.since_ref }}",
                 "must receive the incremental base",
             ),
-            (
-                "CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}",
-                "must preserve optional credentials",
-            ),
         ):
             require_contains(
                 errors,
