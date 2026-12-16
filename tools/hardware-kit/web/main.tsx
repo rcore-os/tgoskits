@@ -161,7 +161,9 @@ function App() {
     target(id);
     go(2);
   };
-  const active = job ? jobs.find((j) => j.job.id === job) : jobs[0];
+  const active = job
+    ? jobs.find((j) => j.job.id === job)
+    : (jobs.find((j) => j.job.phase === "running") ?? jobs[0]);
   const events = s.events.filter((e) => {
     const a = all.find((n) => n.id === e.node && n.plan === e.plan);
     return (

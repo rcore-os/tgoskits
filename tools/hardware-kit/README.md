@@ -75,7 +75,7 @@ cargo xtask hardware node attach --plan qemu-input --node manual --run RUN_ID
 
 ### 3.2 交接与验证
 
-前台 QEMU 测试用 `cargo xtask hardware node attach --plan PLAN --node NODE --file FILE` 保存工作区内单个普通文件的快照。单份上限 4 MiB，允许空文件作为对照。报告按节点展示文件大小，下载时核对 SHA-256。ZIP 中的 `report.json` 用 files 数组记录节点、原文件名、摘要和编号，对应 `evidence/编号.bin`。归档前排除令牌、私钥及无关信息。
+前台 QEMU 测试用 `cargo xtask hardware node attach --plan PLAN --node NODE --file FILE` 保存工作区内单个普通文件的快照。单份上限 4 MiB，允许空文件作为对照。归档时计算一次 SHA-256，用于同名文件去重和离线核对。预览与下载直接读取快照。ZIP 中的 `report.json` 用 files 数组记录节点、原文件名、摘要和编号，对应 `evidence/编号.bin`。归档前排除令牌、私钥及无关信息。
 
 动态页显示进度变化，验收页提供 Markdown、JSON 和 ZIP。ZIP 包含历史计划、报告与已关联且仍存在的串口、截图及复测结果。导出材料可能含设备日志，分享前应检查内容。实际任务由 Agent 推进，界面状态本身不证明测试通过。
 
@@ -102,7 +102,7 @@ cargo xtask hardware run --plan tools/hardware-kit/examples/qemu-input.json \
 
 ### 4.2 隔离复测与证据
 
-[复测命令](src/jobs/replay.rs) 校验保留的 ELF、根盘和启动请求摘要，在新作业中用独立磁盘重放输入。只有客体鼠标与键盘事件顺序正确、结果为 56、没有人工接管且清理成功，才生成 `replay.json`。复测通过主动取消结束保活，作业终态为 canceled。手动运行需在工作台单独停止。
+[复测命令](src/jobs/replay.rs) 读取本工作区保存的启动请求，确认 ELF 和根盘存在，在新作业中用独立写层重放输入。启动和复测均不扫描镜像计算摘要，若手动替换过文件，复测反映的是当前内容。旧版 baseline.json 不再使用。只有客体鼠标与键盘事件顺序正确、结果为 56、没有人工接管且清理成功，才生成 `replay.json`。复测通过主动取消结束保活，作业终态为 canceled。手动运行需在工作台单独停止。
 
 ```sh
 cargo xtask hardware report RUN_ID --json

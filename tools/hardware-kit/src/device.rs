@@ -29,10 +29,12 @@ pub(crate) struct Session {
     url: String,
     key: String,
 }
+
 struct Endpoint {
     port: u16,
     retry: Instant,
 }
+
 pub(crate) struct Devices {
     workspace: Uuid,
     client: Client,
@@ -61,6 +63,7 @@ impl Devices {
             }),
         })
     }
+
     async fn connect(&self) -> Result<Session> {
         // Serialize ticket creation and consumption, never ordinary frame/input traffic.
         let mut endpoint = self.endpoint.lock().await;
@@ -153,6 +156,7 @@ impl Devices {
         Ok((status, [(header::CONTENT_TYPE, mime)], bytes).into_response())
     }
 }
+
 pub(crate) async fn list(
     State(app): State<Arc<App>>,
     Extension(actor): Extension<Actor>,
@@ -161,6 +165,7 @@ pub(crate) async fn list(
         .request(actor, Method::GET, "/jobs".into(), Bytes::new())
         .await
 }
+
 pub(crate) async fn proxy(
     State(app): State<Arc<App>>,
     Extension(actor): Extension<Actor>,

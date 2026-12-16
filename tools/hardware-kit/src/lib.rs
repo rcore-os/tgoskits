@@ -60,7 +60,7 @@ enum Hardware {
     Run {
         #[arg(long)]
         plan: PathBuf,
-        #[arg(long,value_parser=["qt-calc-interactive"])]
+        #[arg(long, value_parser = ["qt-calc-interactive"])]
         profile: String,
         #[arg(long, required = true)]
         detach: bool,
@@ -72,6 +72,7 @@ enum Hardware {
         run_id: Uuid,
     },
 }
+
 #[derive(Subcommand)]
 enum PlanCommand {
     Check {
@@ -87,6 +88,7 @@ enum PlanCommand {
     },
     List,
 }
+
 #[derive(ValueEnum, Clone, Copy)]
 enum Format {
     Json,
@@ -101,6 +103,7 @@ struct Node {
     #[arg(long)]
     node: String,
 }
+
 #[derive(ValueEnum, Clone, Copy)]
 enum Status {
     Pending,
@@ -131,6 +134,7 @@ enum NodeCommand {
         source: Attachment,
     },
 }
+
 #[derive(clap::Args)]
 #[group(required = true, multiple = false)]
 struct Attachment {
@@ -144,11 +148,10 @@ struct Attachment {
 /// The private server process owns its runtime until stopped.
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
-    let ws = Workspace::open()?;
     let response = match cli.command {
-        Command::Serve(options) => return instance::serve(ws, options),
-        Command::Studio(options) => instance::manage(&ws, options)?,
-        Command::Hardware(action) => hardware(&ws, action)?,
+        Command::Serve(options) => return instance::serve(Workspace::open()?, options),
+        Command::Studio(options) => instance::manage(&Workspace::open()?, options)?,
+        Command::Hardware(action) => hardware(action)?,
     };
     if cli.json {
         println!("{response}")
@@ -158,37 +161,44 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-fn hardware(ws: &Workspace, action: Hardware) -> Result<Value> {
+fn hardware(action: Hardware) -> Result<Value> {
     use Hardware::*;
     match action {
         Doctor => jobs::doctor(),
-        Inspect { preset } => jobs::inspect(ws, &preset),
-        Run { plan, profile, .. } => jobs::run(ws, &plan, &profile),
-        Report { run_id } => jobs::report(ws, run_id),
-        Replay { run_id } => jobs::replay(ws, run_id),
+        Inspect { preset } => jobs::inspect(&Workspace::open()?, &preset),
+        Run { plan, profile, .. } => jobs::run(&Workspace::open()?, &plan, &profile),
+        Report { run_id } => jobs::report(&Workspace::open()?, run_id),
+        Replay { run_id } => jobs::replay(&Workspace::open()?, run_id),
         Plan(PlanCommand::Check { plan }) => {
             let checked = plan::Plan::load(&fs::read(plan)?)?;
-            Ok(
-                json!({"plan_id":checked.plan_id,"revision":checked.revision,"blocked":checked.blocked()?}),
-            )
+            Ok(json!({
+                "plan_id": checked.plan_id,
+                "revision": checked.revision,
+                "blocked": checked.blocked
+            }))
         }
-        Plan(PlanCommand::List) => ws.read(|db| store::snapshot(db, ws.id)),
-        Plan(command) => {
-            let create = matches!(command, PlanCommand::Create { .. });
-            let file = match command {
-                PlanCommand::Create { file } | PlanCommand::Apply { file } => file,
-                _ => unreachable!(),
-            };
-            let plan = plan::Plan::load(&fs::read(file)?)?;
-            ws.write(|db| store::apply(db, &plan, create))?;
-            Ok(json!({"plan":plan.plan_id,"revision":plan.revision}))
+        Plan(PlanCommand::List) => {
+            let ws = Workspace::open()?;
+            ws.read(|db| store::snapshot(db, ws.id))
         }
-        Node(command) => store::change(ws, command),
-        Context { reference } => ws.read(|db| store::context(db, ws, &reference)),
+        Plan(PlanCommand::Create { file }) => apply_plan(file, true),
+        Plan(PlanCommand::Apply { file }) => apply_plan(file, false),
+        Node(command) => store::change(&Workspace::open()?, command),
+        Context { reference } => {
+            let ws = Workspace::open()?;
+            ws.read(|db| store::context(db, &ws, &reference))
+        }
         Export { format, output } => {
-            let bytes = ws.read(|db| report::export(db, ws, format))?;
+            let ws = Workspace::open()?;
+            let bytes = ws.read(|db| report::export(db, &ws, format))?;
             fs::write(&output, bytes)?;
-            Ok(json!({"path":output}))
+            Ok(json!({"path": output}))
         }
     }
+}
+
+fn apply_plan(file: PathBuf, create: bool) -> Result<Value> {
+    let plan = plan::Plan::load(&fs::read(file)?)?;
+    Workspace::open()?.write(|db| store::apply(db, &plan, create))?;
+    Ok(json!({"plan": plan.plan_id, "revision": plan.revision}))
 }

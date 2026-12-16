@@ -187,7 +187,7 @@ pub(crate) fn change(ws: &Workspace, command: NodeCommand) -> Result<Value> {
                 }
             }
         }
-        Ok(json!({"plan":pid,"node":node}))
+        Ok(json!({"plan": pid, "node": node}))
     })
 }
 
@@ -247,7 +247,7 @@ pub(crate) fn snapshot(db: &Connection, id: Uuid) -> Result<Value> {
          ORDER BY id DESC",
         [&wid],
     )?;
-    Ok(json!({"workspace":wid,"plans":plans,"events":events,"links":links,"files":files}))
+    Ok(json!({"workspace": wid, "plans": plans, "events": events, "links": links, "files": files}))
 }
 
 pub(crate) fn context(db: &Connection, ws: &Workspace, reference: &str) -> Result<Value> {
@@ -290,7 +290,7 @@ pub(crate) fn context(db: &Connection, ws: &Workspace, reference: &str) -> Resul
         let steps = select(&p);
         if !steps.is_empty() {
             ids.extend(steps.iter().map(|s| s["id"].clone()));
-            history.push(json!({"revision":p["revision"],"steps":steps}));
+            history.push(json!({"revision": p["revision"], "steps": steps}));
         }
     }
     ensure!(!history.is_empty(), "找不到引用的节点或阶段");
@@ -313,7 +313,15 @@ pub(crate) fn context(db: &Connection, ws: &Workspace, reference: &str) -> Resul
             .filter(|v| v["plan"] == pid && ids.contains(&v["node"]))
             .collect::<Vec<_>>()
     };
-    Ok(
-        json!({"workspace":ws.id,"plan":plan,"selected":select(plan),"history":history,"replaced_by":replaced_by,"revision_changed":rev.is_some_and(|r|plan["revision"]!=r),"events":related("events"),"files":related("files"),"links":related("links")}),
-    )
+    Ok(json!({
+        "workspace": ws.id,
+        "plan": plan,
+        "selected": select(plan),
+        "history": history,
+        "replaced_by": replaced_by,
+        "revision_changed": rev.is_some_and(|r|plan["revision"]!=r),
+        "events": related("events"),
+        "files": related("files"),
+        "links": related("links")
+    }))
 }

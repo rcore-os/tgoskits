@@ -28,6 +28,8 @@ fn setup(root: &Path) -> Value {
     p["stages"] = json!([{"id":"start","title":"准备"}]);
     p["steps"][0]["stage"] = json!("start");
     fs::write(root.join("plan.json"), p.to_string()).unwrap();
+    run(root, &["plan", "check", "plan.json"]);
+    assert!(!root.join(".tgos").exists());
     run(root, &["plan", "create", "--file", "plan.json"]);
     p
 }

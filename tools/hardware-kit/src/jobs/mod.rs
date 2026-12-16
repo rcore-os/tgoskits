@@ -30,6 +30,7 @@ fn output(cmd: &mut Command) -> Result<String> {
     );
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
+
 fn logged(cmd: &mut Command, dir: &Path) -> Result<()> {
     let path = dir.join("build.log");
     let log = File::create(&path)?;
@@ -37,6 +38,7 @@ fn logged(cmd: &mut Command, dir: &Path) -> Result<()> {
     ensure!(status.success(), "提交失败，查看 {}", path.display());
     Ok(())
 }
+
 fn xtask(ws: &Workspace) -> Result<Command> {
     let mut cmd = Command::new(
         std::env::var_os("TG_XTASK").context("请通过 cargo xtask hardware 执行构建或配置查询")?,
@@ -74,6 +76,7 @@ fn children(path: &Path) -> Result<Vec<PathBuf>> {
     paths.sort();
     Ok(paths)
 }
+
 pub(crate) fn inspect(ws: &Workspace, preset: &str) -> Result<Value> {
     let list = output(xtask(ws)?.args(["starry", "config", "ls"]))?;
     let Some(target) = list
@@ -82,10 +85,10 @@ pub(crate) fn inspect(ws: &Workspace, preset: &str) -> Result<Value> {
         .and_then(|row| row.split_whitespace().last())
     else {
         return Ok(
-            json!({"preset":preset,"status":"blocked","missing":["preset","toolchain","boot evidence"]}),
+            json!({"preset": preset, "status": "blocked", "missing": ["preset","toolchain","boot evidence"]}),
         );
     };
-    let mut catalog = json!({"preset":preset,"target":target,"status":"configured"});
+    let mut catalog = json!({"preset": preset, "target": target, "status": "configured"});
     let mut tests = Vec::new();
     let base = ws.root.join("test-suit/starryos/board").join(preset);
     if base.is_dir() {
@@ -105,11 +108,20 @@ pub(crate) fn inspect(ws: &Workspace, preset: &str) -> Result<Value> {
             };
             let builds = configs("build-")?;
             for config in configs("board-")? {
-                tests.push(json!({"selector":format!("board-{preset}/{name}"),"config":config,"builds":builds}));
+                tests.push(json!({
+                    "selector": format!("board-{preset}/{name}"),
+                    "config": config,
+                    "builds": builds
+                }));
                 if name == "uvc-v4l2" {
                     for build in &builds {
                         if fs::read_to_string(ws.root.join(build))?.contains("starry-kernel/uvc") {
-                            catalog["uvc"] = json!({"route":"R0","feature":"starry-kernel/uvc","evidence":config,"device_verified":false});
+                            catalog["uvc"] = json!({
+                                "route": "R0",
+                                "feature": "starry-kernel/uvc",
+                                "evidence": config,
+                                "device_verified": false
+                            });
                         }
                     }
                 }
@@ -156,7 +168,7 @@ fn check_history(ws: &Workspace, plan: &Plan) -> Result<()> {
 pub(crate) fn run(ws: &Workspace, path: &Path, profile: &str) -> Result<Value> {
     let bytes = fs::read(path)?;
     let plan = Plan::load(&bytes)?;
-    let blocked = plan.blocked()?;
+    let blocked = &plan.blocked;
     ensure!(
         blocked.is_empty() && plan.target.kind == "qemu" && plan.target.preset == "qemu-x86_64",
         "此计划不能启动图形 profile，阻塞步骤 {blocked:?}"
@@ -173,7 +185,14 @@ pub(crate) fn run(ws: &Workspace, path: &Path, profile: &str) -> Result<Value> {
     let dir = ws.runs().join(id.to_string());
     fs::create_dir_all(&dir)?;
     let git = |args: &[&str]| output(Command::new("git").current_dir(&ws.root).args(args));
-    let project = json!({"workspace":ws.id,"started":now(),"profile":profile,"run_id":id,"commit":git(&["rev-parse","HEAD"])?,"plan_sha256":hex::encode(ring::digest::digest(&ring::digest::SHA256,&bytes)),"dirty":!git(&["status","--porcelain"])?.is_empty()});
+    let project = json!({
+        "workspace": ws.id,
+        "started": now(),
+        "profile": profile,
+        "run_id": id,
+        "commit": git(&["rev-parse","HEAD"])?,
+        "dirty": !git(&["status","--porcelain"])?.is_empty()
+    });
     let request = dir.join("project.json");
     fs::write(dir.join("plan.json"), bytes)?;
     save(&request, &project)?;
@@ -200,7 +219,6 @@ pub(crate) fn run(ws: &Workspace, path: &Path, profile: &str) -> Result<Value> {
         "服务实例发生变化，请核对 {}",
         dir.display()
     );
-    save(dir.join("baseline.json"), &replay::baseline(&dir)?)?;
     receipt["run_id"] = json!(id);
     receipt["directory"] = json!(dir);
     Ok(receipt)
@@ -211,6 +229,7 @@ impl Job {
     fn from_receipt(receipt: &Value) -> Result<Self> {
         Ok(Self(serde_json::from_value(receipt["job_id"].clone())?))
     }
+
     fn command(&self, action: &str) -> Command {
         let mut cmd = Command::new("ostool");
         cmd.args([
@@ -222,11 +241,13 @@ impl Job {
         ]);
         cmd
     }
+
     fn status(&self) -> Result<Value> {
         Ok(serde_json::from_str(&output(
             &mut self.command("inspect"),
         )?)?)
     }
+
     fn frame(&self, dir: &Path) -> Result<()> {
         output(
             self.command("frame")
@@ -235,6 +256,7 @@ impl Job {
         )?;
         Ok(())
     }
+
     fn input(&self, event: Value) -> Result<Value> {
         let mut child = self
             .command("input")
@@ -252,6 +274,7 @@ impl Job {
         Ok(serde_json::from_slice(&reply.stdout)?)
     }
 }
+
 pub(crate) fn report(ws: &Workspace, id: Uuid) -> Result<Value> {
     let dir = ws.runs().join(id.to_string());
     let receipt = load(dir.join("project.launch.receipt.json"))?;

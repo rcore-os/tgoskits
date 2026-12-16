@@ -265,17 +265,12 @@ export default function Flow({ p, s, selected, set, device }: Props) {
             ...(mode === "full"
               ? [
                   ...links.map((l) => "运行 " + l.run),
-                  ...files.map(
-                    (f) => "证据 " + f.name + " · SHA-256 " + f.digest,
-                  ),
+                  ...files.map((f) => "证据 " + f.name + " · " + f.size + " B"),
                 ]
               : []),
             note ? "我的要求：" + note : "请查看所选任务的最新上下文。",
             ...refs.map(
-              (ref) =>
-                "cargo xtask hardware context '" +
-                ref +
-                "' --json",
+              (ref) => "cargo xtask hardware context '" + ref + "' --json",
             ),
           ].join("\n");
     if (!navigator.clipboard) {

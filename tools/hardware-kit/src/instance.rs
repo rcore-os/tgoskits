@@ -34,6 +34,7 @@ pub(crate) struct Options {
     #[arg(long,value_parser=address)]
     browser: Option<u16>,
 }
+
 #[derive(ValueEnum, Clone, Copy, PartialEq)]
 enum Action {
     Start,
@@ -64,6 +65,7 @@ pub(crate) struct Instance {
     pid: u32,
     start: String,
 }
+
 fn start_time(pid: u32) -> Option<String> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
@@ -72,10 +74,12 @@ fn start_time(pid: u32) -> Option<String> {
     }
     Some(fields.nth(18)?.to_owned())
 }
+
 impl Instance {
     fn live(&self) -> bool {
         start_time(self.pid).as_ref() == Some(&self.start)
     }
+
     fn stop(&self) -> Result<()> {
         let pid = Pid::from_raw(self.pid.try_into()?).context("无效进程")?;
         let fd = process::pidfd_open(pid, PidfdFlags::empty())?;
@@ -90,6 +94,7 @@ impl Instance {
         }
         bail!("等待 Studio 关闭超时")
     }
+
     fn describe(&self) -> Result<Value> {
         let mut result = json!(self);
         let db = self.root.join(".tgos/studio/studio.db");
@@ -139,7 +144,7 @@ fn bind(port: Option<u16>, previous: Option<u16>) -> Result<TcpListener> {
 
 fn launch(ws: &Workspace, port: Option<u16>, browser: Option<u16>) -> Result<Instance> {
     ensure!(
-        cfg!(studio_web),
+        server::has_assets(),
         "请先在 tools/hardware-kit/web 执行 npm ci 和 npm run build，再运行 cargo xtask studio"
     );
     let mut cmd = Command::new(std::env::current_exe()?);
@@ -185,6 +190,7 @@ fn launch(ws: &Workspace, port: Option<u16>, browser: Option<u16>) -> Result<Ins
 pub(crate) fn token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
+
 pub(crate) fn manage(ws: &Workspace, options: Options) -> Result<Value> {
     let dir = registry()?;
     let _guard = lock(&dir, "instances.lock")?;
@@ -221,10 +227,10 @@ pub(crate) fn manage(ws: &Workspace, options: Options) -> Result<Value> {
         }
     }
     if action == Action::Stop {
-        return Ok(json!({"stopped":true}));
+        return Ok(json!({"stopped": true}));
     }
     if action == Action::Status {
-        return running.map_or_else(|| Ok(json!({"running":false})), |i| i.describe());
+        return running.map_or_else(|| Ok(json!({"running": false})), |i| i.describe());
     }
     let instance = match running {
         Some(i) => i,
@@ -233,7 +239,7 @@ pub(crate) fn manage(ws: &Workspace, options: Options) -> Result<Value> {
     let ticket = token();
     save(
         dir.join(format!("{}.ticket", ws.id)),
-        &json!({"ticket":ticket,"expires":now()+120.0}),
+        &json!({"ticket": ticket, "expires": now()+120.0}),
     )?;
     let mut result = json!(instance);
     result["ticket"] = json!(ticket);

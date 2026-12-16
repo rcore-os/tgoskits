@@ -18,7 +18,10 @@ pub(crate) struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     stages: Option<Vec<Stage>>,
     pub steps: Vec<Step>,
+    #[serde(skip)]
+    pub blocked: BTreeSet<String>,
 }
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Target {
     id: String,
@@ -26,17 +29,20 @@ pub(crate) struct Target {
     pub preset: String,
     identity: String,
 }
+
 #[derive(Serialize, Deserialize)]
 struct Fact {
     id: String,
     status: String,
     source: String,
 }
+
 #[derive(Serialize, Deserialize)]
 struct Stage {
     id: String,
     title: String,
 }
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Step {
     pub id: String,
@@ -49,6 +55,7 @@ pub(crate) struct Step {
     pub requires: Vec<String>,
     pub acceptance: String,
 }
+
 fn index<'a>(items: impl Iterator<Item = &'a String>) -> Result<HashSet<&'a str>> {
     let mut ids = HashSet::new();
     for id in items {
@@ -56,6 +63,7 @@ fn index<'a>(items: impl Iterator<Item = &'a String>) -> Result<HashSet<&'a str>
     }
     Ok(ids)
 }
+
 impl Plan {
     pub fn load(bytes: &[u8]) -> Result<Self> {
         let schema: Value = serde_json::from_str(include_str!("../spec/plan.schema.json"))?;
@@ -65,11 +73,12 @@ impl Plan {
             .validate(&raw)
             .map_err(|e| anyhow::anyhow!("{} {e}", e.instance_path()))?;
         // Deserialize from the original bytes to reject duplicate struct keys.
-        let plan: Self = serde_json::from_slice(bytes)?;
-        plan.blocked()?;
+        let mut plan: Self = serde_json::from_slice(bytes)?;
+        plan.blocked = plan.check_graph()?;
         Ok(plan)
     }
-    pub fn blocked(&self) -> Result<BTreeSet<&str>> {
+
+    fn check_graph(&self) -> Result<BTreeSet<String>> {
         let ids = index(self.steps.iter().map(|s| &s.id))?;
         let facts = index(self.facts.iter().map(|s| &s.id))?;
         let stages = index(self.stages.iter().flatten().map(|s| &s.id))?;
@@ -104,7 +113,7 @@ impl Plan {
             if step.requires.iter().any(|r| missing.contains(r))
                 || step.needs.iter().any(|n| blocked.contains(n.as_str()))
             {
-                blocked.insert(step.id.as_str());
+                blocked.insert(step.id.clone());
             }
             for &j in dependents.get(step.id.as_str()).into_iter().flatten() {
                 pending[j] -= 1;
@@ -127,9 +136,9 @@ mod tests {
     fn check_references_and_reject_execution_fields() {
         let example = include_bytes!("../examples/qemu-input.json");
         let base: Value = serde_json::from_slice(example).unwrap();
-        assert!(Plan::load(example).unwrap().blocked().unwrap().is_empty());
+        assert!(Plan::load(example).unwrap().blocked.is_empty());
         let board = Plan::load(include_bytes!("../examples/opi-usb.json")).unwrap();
-        assert!(board.blocked().unwrap().contains("loopback"));
+        assert!(board.blocked.contains("loopback"));
         let first = &base["steps"][0]["id"];
         for (path, value) in [
             ("/steps/0/needs", json!(["unknown-step"])),
@@ -168,7 +177,7 @@ mod tests {
                 "{key}"
             );
         }
-        let duplicate = String::from_utf8_lossy(example).replacen('{', r#"{"revision":3,"#, 1);
+        let duplicate = String::from_utf8_lossy(example).replacen('{', r#"{"revision": 3,"#, 1);
         assert!(Plan::load(duplicate.as_bytes()).is_err());
     }
 }

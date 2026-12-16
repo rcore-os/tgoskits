@@ -1,7 +1,6 @@
 //! Independent input verification for the 1024x768 Qt guest.
 use std::{
-    fs::{self, File},
-    io::Read,
+    fs,
     path::Path,
     process::Command,
     thread::sleep,
@@ -14,24 +13,6 @@ use uuid::Uuid;
 
 use super::{Job, doctor, logged, output};
 use crate::workspace::{Workspace, load, now, save};
-
-pub(super) fn baseline(dir: &Path) -> Result<Value> {
-    let mut result = json!({});
-    let mut chunk = vec![0; 1024 * 1024];
-    for name in ["kernel.elf", "rootfs.img", "project.launch.json"] {
-        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-        let mut file = File::open(dir.join(name))?;
-        loop {
-            let n = file.read(&mut chunk)?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&chunk[..n]);
-        }
-        result[name] = json!(hex::encode(hash.finish()));
-    }
-    Ok(result)
-}
 
 impl Job {
     fn wait_for(&self, seconds: u64, ready: impl Fn(&Value) -> Result<bool>) -> Result<Value> {
@@ -50,31 +31,48 @@ impl Job {
         }
         bail!("复测超时 {}", self.0)
     }
+
     fn exercise(&self, dir: &Path) -> Result<Vec<String>> {
         let screen = self.wait_for(300, |s| {
             Ok(s["ready"] == true && s["size"] == json!([1024, 768]))
         })?;
-        let token = self.input(json!({"type":"claim"}))?["token"].take();
+        let token = self.input(json!({"type": "claim"}))?["token"].take();
         ensure!(token.is_string(), "未取得输入权");
         // Give Weston time to focus the newly entered surface before clicking.
         for x in [150, 170, 854] {
-            self.input(json!({"type":"pointer","token":token,"generation":screen["generation"],"x":x,"y":326,"button":null,"down":false}))?;
+            self.input(json!({
+                "type": "pointer",
+                "token": token,
+                "generation": screen["generation"],
+                "x": x,
+                "y": 326,
+                "button": null,
+                "down": false
+            }))?;
             sleep(Duration::from_millis(550));
             if x == 150 {
                 continue;
             }
             for down in [true, false] {
-                self.input(json!({"type":"pointer","token":token,"generation":screen["generation"],"x":x,"y":326,"button":"left","down":down}))?;
+                self.input(json!({
+                    "type": "pointer",
+                    "token": token,
+                    "generation": screen["generation"],
+                    "x": x,
+                    "y": 326,
+                    "button": "left",
+                    "down": down
+                }))?;
                 sleep(Duration::from_millis(180));
             }
         }
         for key in ["8", "ret"] {
             for down in [true, false] {
-                self.input(json!({"type":"key","token":token,"key":key,"down":down}))?;
+                self.input(json!({"type": "key", "token": token, "key": key, "down": down}))?;
                 sleep(Duration::from_millis(180));
             }
         }
-        self.input(json!({"type":"release","token":token}))?;
+        self.input(json!({"type": "release", "token": token}))?;
         self.wait_for(15, |_| {
             Ok(output(&mut self.command("log"))?.contains("QT_RESULT 7 * 8 = 56"))
         })?;
@@ -96,6 +94,7 @@ impl Job {
         self.wait_for(3, |_| Ok(true))?;
         Ok(events)
     }
+
     fn cleanup(&self) -> Result<Value> {
         output(&mut self.command("cancel"))?;
         let terminal: Value = serde_json::from_str(&output(
@@ -115,17 +114,20 @@ impl Job {
 pub(crate) fn replay(ws: &Workspace, parent_id: Uuid) -> Result<Value> {
     doctor()?;
     let parent = ws.runs().join(parent_id.to_string());
-    let saved = load(parent.join("baseline.json"))?;
-    ensure!(
-        baseline(&parent)? == saved,
-        "构建输入已改变，拒绝复用历史证据"
-    );
     let mut launch = load(parent.join("project.launch.json"))?;
     let project = &mut launch["project"];
     ensure!(
         project["workspace"] == ws.id.to_string() && project["run_id"] == parent_id.to_string(),
         "旧工作区运行需要重新构建"
     );
+    for name in ["kernel.elf", "rootfs.img"] {
+        let path = parent.join(name);
+        ensure!(
+            path.is_file(),
+            "复测文件缺失，请重新构建 {}",
+            path.display()
+        );
+    }
     let id = Uuid::new_v4();
     let dir = ws.runs().join(id.to_string());
     fs::create_dir(&dir)?;
@@ -150,7 +152,6 @@ pub(crate) fn replay(ws: &Workspace, parent_id: Uuid) -> Result<Value> {
     receipt["events"] = json!(result?);
     receipt["cleanup"] = cleanup;
     receipt["run_id"] = json!(id);
-    receipt["baseline"] = saved;
     receipt["guest_result"] = json!(56);
     receipt["intervened"] = json!(false);
     save(dir.join("replay.json"), &receipt)?;

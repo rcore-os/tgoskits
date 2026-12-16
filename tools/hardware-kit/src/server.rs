@@ -10,6 +10,7 @@ use axum::{
     response::{IntoResponse, Response, Sse, sse::Event},
     routing::{get, post},
 };
+use rust_embed::RustEmbed;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
@@ -27,6 +28,7 @@ pub(crate) struct Actor {
     expires: f64,
     pub session: Arc<Mutex<Option<Session>>>,
 }
+
 pub(crate) struct App {
     ws: Workspace,
     host: String,
@@ -90,6 +92,7 @@ async fn guard(State(app): State<Shared>, mut req: Request, next: Next) -> Resul
     }
     Ok(response)
 }
+
 async fn pair(State(app): State<Shared>, body: String) -> Result<Json<String>, Code> {
     let id = app.ws.id;
     let valid = blocking(move || {
@@ -126,6 +129,7 @@ async fn pair(State(app): State<Shared>, body: String) -> Result<Json<String>, C
     );
     Ok(Json(key))
 }
+
 async fn state(State(app): State<Shared>) -> Result<Json<Value>, Code> {
     blocking(move || {
         let mut data = app.ws.read(|db| store::snapshot(db, app.ws.id))?;
@@ -135,7 +139,7 @@ async fn state(State(app): State<Shared>) -> Result<Json<Value>, Code> {
             instances()?
                 .iter()
                 .filter(|i| !app.mapped || i.mapped)
-                .map(|i| json!({"id":i.id,"name":i.name,"port":i.browser}))
+                .map(|i| json!({"id": i.id, "name": i.name, "port": i.browser}))
                 .collect::<Vec<_>>()
         );
         Ok(Json(data))
@@ -177,6 +181,7 @@ async fn events(
         });
     Sse::new(stream)
 }
+
 async fn evidence(State(app): State<Shared>, Path(id): Path<i64>) -> Result<Response, Code> {
     use rusqlite::OptionalExtension;
     let bytes = blocking(move || {
@@ -194,18 +199,23 @@ async fn evidence(State(app): State<Shared>, Path(id): Path<i64>) -> Result<Resp
     .ok_or(Code::NOT_FOUND)?;
     Ok(([(header::CONTENT_DISPOSITION, "attachment")], bytes).into_response())
 }
+
 async fn download(State(app): State<Shared>, Path(fmt): Path<String>) -> Result<Vec<u8>, Code> {
     use clap::ValueEnum;
     let format = Format::from_str(&fmt, false).map_err(|_| Code::NOT_FOUND)?;
     blocking(move || app.ws.read(|db| report::export(db, &app.ws, format))).await
 }
 
-#[cfg(studio_web)]
+#[derive(RustEmbed)]
+#[folder = "web/dist/"]
+#[allow_missing = true]
+struct Web;
+
+pub(crate) fn has_assets() -> bool {
+    Web::get("index.html").is_some()
+}
+
 async fn asset(uri: axum::http::Uri) -> Result<Response, Code> {
-    use rust_embed::RustEmbed;
-    #[derive(RustEmbed)]
-    #[folder = "web/dist/"]
-    struct Web;
     let path = match uri.path() {
         "/" => "index.html",
         p if p.starts_with("/assets/") => &p[1..],
@@ -245,7 +255,6 @@ pub(crate) fn router(ws: Workspace, instance: &Instance) -> Result<Router> {
             "/api/jobs/{id}/{action}",
             get(crate::device::proxy).post(crate::device::proxy),
         );
-    #[cfg(studio_web)]
     let router = router.fallback(get(asset));
     Ok(router
         .layer(DefaultBodyLimit::max(16384))

@@ -34,16 +34,6 @@ export function Evidence({ s, plan, node, device }: Props) {
           onClick={async () => {
             try {
               const blob = await (await api("evidence/" + f.id)).blob();
-              const hash = Array.from(
-                new Uint8Array(
-                  await crypto.subtle.digest(
-                    "SHA-256",
-                    await blob.arrayBuffer(),
-                  ),
-                ),
-                (x) => x.toString(16).padStart(2, "0"),
-              ).join("");
-              if (hash !== f.digest) throw Error("digest mismatch");
               const bytes = new Uint8Array(
                 await blob.slice(0, 65536).arrayBuffer(),
               );
@@ -61,7 +51,7 @@ export function Evidence({ s, plan, node, device }: Props) {
               });
               fail("");
             } catch {
-              fail("下载或校验失败");
+              fail("下载失败");
             }
           }}
         >
@@ -86,9 +76,7 @@ export function Evidence({ s, plan, node, device }: Props) {
                   <X />
                 </Dialog.Close>
               </div>
-              <Dialog.Description>
-                {preview.file.size} B · SHA-256 {preview.file.digest}
-              </Dialog.Description>
+              <Dialog.Description>{preview.file.size} B</Dialog.Description>
               <pre>{preview.blob.size === 0 ? "空文件" : preview.text}</pre>
               <button
                 className="primary"
