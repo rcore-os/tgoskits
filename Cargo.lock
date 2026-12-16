@@ -1485,7 +1485,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "getrandom 0.3.4",
- "httpboot-protocol 0.6.0",
+ "httpboot-protocol",
  "indicatif",
  "jkconfig 0.1.8",
  "libc",
@@ -1629,7 +1629,7 @@ dependencies = [
  "ax-net",
  "ax-std",
  "efi-boot",
- "httpboot-protocol 0.6.0",
+ "httpboot-protocol",
  "object 0.38.1",
  "serde",
  "serde_json",
@@ -3831,7 +3831,8 @@ checksum = "80bb028c8b4148c9ee0cca68fcd9add6044e81d3619f48577ddf13a263d047a2"
 [[package]]
 name = "fitimage"
 version = "0.1.7"
-source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e07c5be8e720622c718afeae97c70f8430253772f030bff4b81e1001de11b741"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -4367,15 +4368,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "httpboot-protocol"
-version = "0.6.1"
-source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4900,7 +4892,8 @@ dependencies = [
 [[package]]
 name = "jkconfig"
 version = "0.2.5"
-source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59eeb5ea30288afa65e106ebfb412e0742853afaeed94f128e8390161866605b"
 dependencies = [
  "anyhow",
  "cargo_metadata",
@@ -6059,8 +6052,9 @@ dependencies = [
 
 [[package]]
 name = "ostool"
-version = "0.33.0"
-source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a86ccc4470978257dc5113122003628667564f0a1971646a631cc9127cb259f5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6074,7 +6068,7 @@ dependencies = [
  "fdt-edit",
  "fitimage",
  "futures",
- "httpboot-protocol 0.6.1",
+ "httpboot-protocol",
  "indicatif",
  "jkconfig 0.2.5",
  "log",
@@ -6102,12 +6096,13 @@ dependencies = [
 
 [[package]]
 name = "ostool-core"
-version = "0.1.0"
-source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "249c261f050fd3d242f18cba3b25cd5dbdd5dd251f4ed7b00af84014f05f63d1"
 dependencies = [
  "anyhow",
  "chrono",
- "httpboot-protocol 0.6.1",
+ "httpboot-protocol",
  "log",
  "nix 0.30.1",
  "nusb",
@@ -6130,10 +6125,11 @@ dependencies = [
 [[package]]
 name = "ostool-serial"
 version = "0.2.2"
-source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8971d34e1fb1e8dbf4d64a48a1933fc5decf7eafa4e34f954f53f2f91147030"
 dependencies = [
  "futures-util",
- "httpboot-protocol 0.6.1",
+ "httpboot-protocol",
  "libc",
  "log",
  "nix 0.30.1",
@@ -6146,8 +6142,9 @@ dependencies = [
 
 [[package]]
 name = "ostool-service"
-version = "0.1.0"
-source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85b4d542c1200eb76969a5bf1cbbf6e020d10d8b9704d147a58c10b830457299"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6157,7 +6154,7 @@ dependencies = [
  "fs4",
  "futures",
  "futures-util",
- "httpboot-protocol 0.6.1",
+ "httpboot-protocol",
  "keyring",
  "log",
  "mime_guess",
@@ -9664,7 +9661,8 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "uboot-shell"
 version = "0.2.12"
-source = "git+https://github.com/drivercraft/ostool.git?rev=24c0338655b2659e7c1a57b325e114a924afd496#24c0338655b2659e7c1a57b325e114a924afd496"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88ac4561cf3f3cc433eed3d236670e2c5253469bac77ba30c405a2ec71ab39e4"
 dependencies = [
  "colored",
  "futures",

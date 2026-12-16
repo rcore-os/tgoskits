@@ -17,13 +17,13 @@ cargo xtask experiment run demo
 
 每个实验在 `.tgos/experiments/<name>/` 保存元数据、build.toml 和 qemu.toml 或 board.toml。Axvisor 客体配置复制为 guest-*.toml。源代码、镜像和工具链仍由工作区提供。编辑项目原文件会影响所有引用它的测例，先检查变更。另存的项目文件与原文件同目录，不自动改变测试引用。独立试验请在实验列表另存整个实验。
 
-本机板卡登记需要配套 ostool CLI。用 `cargo xtask experiment boards --server local` 查本机板型，远端换成完整 HTTP(S) 地址。一次运行可用 `cargo xtask experiment run NAME --server https://lab.example.org --board-type Rock-4D`，不传时沿用原有配置。临时使用 Cargo.toml 固定的 ostool Git 修订，正式版本发布后同步切回发布依赖与 CLI。
+本机板卡登记需要配套 ostool CLI。用 `cargo xtask experiment boards --server local` 查本机板型，远端换成完整 HTTP(S) 地址。一次运行可用 `cargo xtask experiment run NAME --server https://lab.example.org --board-type Rock-4D`，不传时沿用原有配置。远程 U-Boot 板测需要 ostool-server 0.11.0 或更高版本。
 
 Linux 下的构建、测试与运行会把命令、输出、进度和终态写入 `.tgos/runs/<id>/`，Studio 关闭期间也会记录。日志可能含本地路径和运行输出，分享前请检查敏感信息。界面只能停止由网页发起的前台命令，终端启动的命令在原终端停止。独立受管设备作业仍通过设备页控制。
 
 ## 1. 开发环境
 
-在 Linux 的 TGOSKits 根目录运行。准备项目固定工具链、x86_64 QEMU、StarryOS 的 [Qt 图形应用依赖](../../apps/starry/qt-calc/README.md)。交互操作需要包含 [Studio 服务](https://github.com/drivercraft/ostool/pull/234) 的 ostool CLI。板卡表单需要 [板卡接口](https://github.com/drivercraft/ostool/pull/236)。先在 ostool 的 `24c0338` 提交执行 `cargo build --locked -p ostool --bin ostool`，将其 `target/debug` 放到 PATH 最前面。
+在 Linux 的 TGOSKits 根目录运行。准备项目固定工具链、x86_64 QEMU、StarryOS 的 [Qt 图形应用依赖](../../apps/starry/qt-calc/README.md)。交互操作需要包含 [Studio 服务](https://github.com/drivercraft/ostool/pull/234) 的 ostool CLI。板卡表单需要 [板卡接口](https://github.com/drivercraft/ostool/pull/236)。执行 `cargo install ostool --version 0.33.1 --locked` 安装配套 CLI。
 
 ### 1.1 检查环境与计划
 
