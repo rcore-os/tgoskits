@@ -5,7 +5,7 @@ use ax_cpu::{
     paging::{DescriptorFlags, PageTableEntry, Pte, TableMeta},
 };
 
-use crate::mem::{MemAttributes, PteConfig};
+use crate::mem::{MemoryCache, PteConfig};
 
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(transparent)]
@@ -25,10 +25,10 @@ impl PageTableEntry for Entry {
         #[cfg(feature = "thead-mae")]
         {
             flags |= DescriptorFlags::SH;
-            match config.mem_attr {
-                MemAttributes::Device => flags |= DescriptorFlags::SO,
-                MemAttributes::Uncached => flags |= DescriptorFlags::B,
-                MemAttributes::Normal | MemAttributes::PerCpu => {
+            match config.cache {
+                MemoryCache::Device => flags |= DescriptorFlags::SO,
+                MemoryCache::Uncached => flags |= DescriptorFlags::B,
+                MemoryCache::Normal => {
                     flags |= DescriptorFlags::B | DescriptorFlags::C;
                 }
             }
@@ -53,7 +53,7 @@ impl PageTableEntry for Entry {
             lower: flags.contains(DescriptorFlags::U),
             global: flags.contains(DescriptorFlags::G),
             dirty: flags.contains(DescriptorFlags::D),
-            mem_attr: memory_attribute(flags),
+            cache: memory_attribute(flags),
         }
     }
 
@@ -80,7 +80,7 @@ impl PageTableEntry for Entry {
 }
 
 #[cfg(feature = "thead-mae")]
-fn memory_attribute(flags: DescriptorFlags) -> MemAttributes {
+fn memory_attribute(flags: DescriptorFlags) -> MemoryCache {
     let attributes = flags
         & (DescriptorFlags::SEC
             | DescriptorFlags::SH
@@ -88,17 +88,17 @@ fn memory_attribute(flags: DescriptorFlags) -> MemAttributes {
             | DescriptorFlags::C
             | DescriptorFlags::SO);
     if attributes.bits() == (DescriptorFlags::SO | DescriptorFlags::SH).bits() {
-        MemAttributes::Device
+        MemoryCache::Device
     } else if attributes.bits() == (DescriptorFlags::B | DescriptorFlags::SH).bits() {
-        MemAttributes::Uncached
+        MemoryCache::Uncached
     } else {
-        MemAttributes::Normal
+        MemoryCache::Normal
     }
 }
 
 #[cfg(not(feature = "thead-mae"))]
-fn memory_attribute(_flags: DescriptorFlags) -> MemAttributes {
-    MemAttributes::Normal
+fn memory_attribute(_flags: DescriptorFlags) -> MemoryCache {
+    MemoryCache::Normal
 }
 
 #[derive(Clone, Copy)]

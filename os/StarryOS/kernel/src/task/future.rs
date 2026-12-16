@@ -24,7 +24,7 @@ use ax_std::os::arceos::{
         executor::LocalExecutor,
         sync::{
             WaitQueue,
-            irq::{IrqRegisterResult, IrqWaitCell, IrqWaitRegistration},
+            irq::{IrqWaitCell, IrqWorkerWaiter},
         },
         time::{MonotonicDeadline, MonotonicInstant},
     },
@@ -134,14 +134,8 @@ where
     F: IntoFuture,
     A: Fn() -> bool,
 {
-    let wait = WaitQueue::new();
     let output = executor.run(future.into_future(), |condition| {
-        let ready = || condition.should_abort() || should_abort();
-        if let Some(deadline) = deadline {
-            let _timed_out = wait.wait_until_deadline(deadline, ready);
-        } else {
-            wait.wait_until(ready);
-        }
+        condition.park_until(deadline, &should_abort).expect("user executor park failed");
     });
     drop(executor);
     output
@@ -176,13 +170,12 @@ fn user_executor(task: &UserTaskRef) -> LocalExecutor {
 /// lifetime rule required by the callback payload itself.
 pub struct IrqNotify {
     event: IrqWaitCell,
-    park: WaitQueue,
     waiter: OnceLock<IrqNotifyWaiter>,
 }
 
 struct IrqNotifyWaiter {
     owner: scheduler::thread::ThreadId,
-    registration: IrqWaitRegistration,
+    worker: IrqWorkerWaiter,
 }
 
 impl IrqNotify {
@@ -190,7 +183,6 @@ impl IrqNotify {
     pub const fn new() -> Self {
         Self {
             event: IrqWaitCell::new(),
-            park: WaitQueue::new(),
             waiter: OnceLock::new(),
         }
     }
@@ -211,22 +203,10 @@ impl IrqNotify {
     /// Blocks the sole service thread until one notification is available.
     #[track_caller]
     pub fn wait(&self) {
-        let registration = self.current_registration();
-        match self.event.register(registration) {
-            IrqRegisterResult::ConsumedPending => {}
-            IrqRegisterResult::Registered(token)
-            | IrqRegisterResult::NotificationInFlight(token) => {
-                self.park.wait_until(|| !token.is_attached());
-                scheduler::sync::irq::quiesce_irq_wait(token)
-                    .unwrap_or_else(|error| panic!("Starry IRQ waiter could not quiesce: {error}"));
-            }
-            IrqRegisterResult::Occupied => {
-                panic!("Starry IRQ notification was consumed by concurrent waiters")
-            }
-        }
+        self.current_worker().wait(&self.event).expect("Starry IRQ worker wait failed");
     }
 
-    fn current_registration(&self) -> &IrqWaitRegistration {
+    fn current_worker(&self) -> &IrqWorkerWaiter {
         let current = scheduler::thread::current::current_thread_handle()
             .unwrap_or_else(|error| panic!("IRQ service has no scheduler thread: {error}"));
         let current_id = current.id();
@@ -234,14 +214,14 @@ impl IrqNotify {
             let wake_owner = current.wake_handle();
             IrqNotifyWaiter {
                 owner: current_id,
-                registration: IrqWaitRegistration::new(wake_owner),
+                worker: IrqWorkerWaiter::new(wake_owner),
             }
         });
         assert_eq!(
             waiter.owner, current_id,
             "an IrqNotify may be consumed by only one fixed service thread"
         );
-        &waiter.registration
+        &waiter.worker
     }
 }
 

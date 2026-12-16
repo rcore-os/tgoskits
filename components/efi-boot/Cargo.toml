@@ -1,0 +1,21 @@
+[package]
+name = "efi-boot"
+version = "0.1.0"
+description = "UEFI firmware protocols and handoff support for boot code"
+edition.workspace = true
+authors.workspace = true
+license = "MPL-2.0"
+repository.workspace = true
+categories = ["embedded", "no-std"]
+
+[features]
+alloc = []
+
+[dependencies]
+uefi.workspace = true
+uefi-raw.workspace = true
+
+[[package.metadata.clippy.configurations]]
+name = "uefi-publication"
+target = "x86_64-unknown-uefi"
+features = ["alloc"]
