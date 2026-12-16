@@ -60,6 +60,7 @@ default = ["ax-std/net"]
 host-xtask = []
 axtest = []
 sstc = ["axvm/sstc"]
+rt-trace = ["axvm/rt-trace"]
 # Web control plane: HTTP API, browser console, and the optional dashboard.
 web = [
   "ax-std/net",
@@ -67,7 +68,7 @@ web = [
   "dep:axum",
   "dep:futures-util",
   "dep:serde_json",
-  "dep:sha1",
+  "dep:sha1-websocket",
   "dep:tokio",
 ]
 # React dashboard served from the same listener. `axbuild` builds the frontend
@@ -92,7 +93,7 @@ toml = { workspace = true, features = ["std", "serde"] }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)', 'cfg(feature, values("ax-std"))'] }
 
 [target.'cfg(any(not(any(windows, unix)), target_env = "musl"))'.dependencies]
-log = "0.4"
+log.workspace = true
 axum = { version = "0.8", optional = true }
 futures-util = { version = "0.3", optional = true, features = ["sink"] }
 serde_json = { version = "1", optional = true }
@@ -100,13 +101,13 @@ serde_json = { version = "1", optional = true }
 # hash, and sha1's default x86_64 build compiles SSE intrinsics that the
 # no-vector kernel target cannot lower. `force-soft` keeps the software
 # implementation; the alias reference satisfies unused_crate_dependencies.
-sha1 = { version = "0.10", optional = true, features = ["force-soft"] }
+sha1-websocket = { workspace = true, optional = true, features = ["force-soft"] }
 # The runtime only enables the IO driver (`enable_io()`), so no `time` driver
 # and thus no `timerfd` syscall is needed. `rt` + `net` cover the manually
 # built current-thread runtime and `TcpListener`; `sync` + `macros` add the
 # per-browser event channel and the `select!` that serves `/ws/events` and
 # watches for a client that closes the socket.
-tokio = { version = "1", optional = true, features = ["macros", "net", "rt", "sync"] }
+tokio = { workspace = true, optional = true, features = ["macros", "net", "rt", "sync"] }
 
 # System dependent modules provided by ArceOS.
 ax-hal.workspace = true
@@ -140,8 +141,8 @@ ax-hal = { path = "../arceos/modules/axhal" }
 # xtask dependencies (only used on host platforms)
 [target.'cfg(any(windows, all(unix, not(target_env = "musl"))))'.dependencies]
 axbuild = { workspace = true }
-clap = { version = "4.6", features = ["derive"] }
-tokio = { version = "1", features = ["full"] }
+clap = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["full"] }
 
 [build-dependencies]
 anyhow = { workspace = true, features = ["std"] }

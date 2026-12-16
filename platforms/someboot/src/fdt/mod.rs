@@ -6,9 +6,12 @@ mod resource;
 pub(crate) use earlycon::confirms_uart;
 #[cfg(not(target_arch = "riscv64"))]
 pub(crate) use earlycon::stdout_registers as stdout_console;
-pub(crate) use memory::{console_overlaps_ram, console_shares_reserved_page};
-#[allow(unused)]
-pub use memory::{init_memory_map, memories};
+#[cfg(efi)]
+pub(crate) use memory::initramfs_from_fdt;
+pub(crate) use memory::{
+    append_fdt_ram, checked_memory_tree, console_overlaps_ram, console_shares_reserved_page,
+    direct_boot_initramfs, no_map_regions, reserve_fdt_initramfs, reserve_static_memory,
+};
 
 use crate::mem::phys_to_virt;
 
@@ -52,12 +55,28 @@ pub(crate) fn set_fdt_addr_phys_if_valid(fdt_addr: usize) -> bool {
 }
 
 pub(crate) fn fdt_base() -> Option<fdt_raw::Fdt<'static>> {
+    let fdt = fdt_raw::Fdt::from_bytes(fdt_bytes()?).ok()?;
+    let header = fdt.header();
+    // The raw iterator assumes both block extents are in bounds. Full token
+    // validation happens before the boot memory planner consumes reservations.
+    [
+        (header.off_dt_struct, header.size_dt_struct),
+        (header.off_dt_strings, header.size_dt_strings),
+    ]
+    .into_iter()
+    .all(|(offset, size)| {
+        offset
+            .checked_add(size)
+            .is_some_and(|end| end <= header.totalsize)
+    })
+    .then_some(fdt)
+}
+
+pub(crate) fn fdt_bytes() -> Option<&'static [u8]> {
     let fdt_addr = fdt_addr()?;
     // SAFETY: the global FDT address points to firmware memory or the saved
     // early RAM copy, both of which stay valid for the boot lifetime.
-    let slice = unsafe { validated_fdt_slice(fdt_addr)? };
-    let fdt = fdt_raw::Fdt::from_bytes(slice).ok()?;
-    Some(fdt)
+    unsafe { validated_fdt_slice(fdt_addr) }
 }
 
 pub(crate) fn boot_entropy() -> Option<[u8; 32]> {
@@ -80,24 +99,28 @@ pub fn set_cmdline() -> Option<()> {
     Some(())
 }
 
-pub(crate) fn save_fdt() {
-    let Some(src) = fdt_addr() else {
+pub(crate) fn save_fdt(destination: Option<core::ops::Range<usize>>) {
+    let Some(destination) = destination else {
         return;
     };
-    // SAFETY: the current FDT address is expected to reference firmware memory
-    // that is readable until we copy it into early RAM below.
-    let Some(slice) = (unsafe { validated_fdt_slice(src) }) else {
-        return;
-    };
-    let size = slice.len();
-
-    let fdt_buff = unsafe {
-        crate::mem::ram::alloc(core::alloc::Layout::from_size_align(size, 8).unwrap()).unwrap()
-    };
-
+    let src = fdt_addr().expect("preflight selected an FDT copy");
+    // SAFETY: the source remains retained and the committed plan owns
+    // the destination. Firmware may use a no-map source before handoff.
+    let slice = unsafe { validated_fdt_slice(src) }.expect("FDT changed after preflight");
+    assert_eq!(
+        slice.len(),
+        destination.len(),
+        "FDT length changed after preflight"
+    );
+    // SAFETY: the writable destination belongs to the boot CPU. The
+    // retained source and destination may overlap.
     unsafe {
-        core::ptr::copy_nonoverlapping(slice.as_ptr(), phys_to_virt(fdt_buff), size);
-        FDT_ADDR = fdt_buff;
+        core::ptr::copy(
+            slice.as_ptr(),
+            phys_to_virt(destination.start),
+            destination.len(),
+        );
+        FDT_ADDR = destination.start;
     }
 }
 
@@ -119,8 +142,8 @@ unsafe fn validated_fdt_slice<'a>(ptr: *mut u8) -> Option<&'a [u8]> {
         return None;
     }
 
-    // SAFETY: the header totalsize is bounded above before constructing the
-    // slice. `Fdt::from_bytes` below then validates the whole blob structure.
+    // SAFETY: the caller supplies readable storage and the header totalsize
+    // was checked against the boot size limit before constructing the slice.
     let slice = unsafe { core::slice::from_raw_parts(ptr.cast_const(), total_size) };
     fdt_raw::Fdt::from_bytes(slice).ok()?;
     Some(slice)
@@ -216,10 +239,9 @@ mod tests {
         let mut saved_memory = Vec::new();
         saved_memory.resize(fdt_size + 64, sentinel);
         let saved_start = saved_memory.as_mut_ptr() as usize;
-        crate::mem::ram::init(saved_start..saved_start + saved_memory.len());
 
         assert!(set_fdt_addr_phys_if_valid(fdt_data.as_mut_ptr() as usize));
-        save_fdt();
+        save_fdt(Some(saved_start..saved_start + fdt_size));
 
         let saved_ptr = fdt_addr().expect("saved fdt address");
         let saved_slice = unsafe { core::slice::from_raw_parts(saved_ptr.cast_const(), fdt_size) };

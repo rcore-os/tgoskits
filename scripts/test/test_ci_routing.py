@@ -418,22 +418,16 @@ class ConcurrencyRoutingTests(unittest.TestCase):
         )
         self.assertIn("queue: max", concurrency)
 
-    def test_matrix_entries_use_distinct_concurrency_groups(self) -> None:
+    def test_matrix_shares_a_concurrency_group_only_for_uart6_robot(self) -> None:
         workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
         job = mapping_block(mapping_block(workflow, "jobs", 0), "run", 2)
         concurrency = mapping_block(job, "concurrency", 4)
         self.assertIn(
-            "group: ci-resource-${{ format('run-{0}-{1}', github.run_id, matrix.id) }}",
+            "group: ci-resource-${{ "
+            "matrix.resource_group == 'orangepi-5-plus-robot-uart6' "
+            "&& matrix.resource_group || format('run-{0}-{1}', github.run_id, matrix.id) }}",
             concurrency,
         )
-        self.assertNotIn("matrix.resource_group", concurrency)
-
-        def group(run_id: int, check_id: str = "check") -> str:
-            return f"ci-resource-run-{run_id}-{check_id}"
-
-        for run_id in (1, 2):
-            self.assertEqual(group(run_id), f"ci-resource-run-{run_id}-check")
-        self.assertNotEqual(group(1), group(1, check_id="other"))
         self.assertIn("queue: max", concurrency)
         self.assertIn("cancel-in-progress: false", concurrency)
 

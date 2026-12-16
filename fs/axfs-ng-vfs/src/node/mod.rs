@@ -3,6 +3,7 @@ mod file;
 
 use alloc::{
     borrow::ToOwned,
+    boxed::Box,
     string::String,
     sync::{Arc, Weak},
     vec,
@@ -10,7 +11,7 @@ use alloc::{
 };
 use core::{
     any::{Any, TypeId},
-    fmt, iter,
+    fmt, iter, mem,
     ops::Deref,
 };
 
@@ -21,8 +22,8 @@ use inherit_methods_macro::inherit_methods;
 use smallvec::SmallVec;
 
 use crate::{
-    FilesystemOps, Metadata, MetadataUpdate, NodeType, RawSpinLock, RawSpinLockGuard, VfsError,
-    VfsResult, WritebackPolicy, path::PathBuf,
+    FilesystemOps, Metadata, MetadataUpdate, NamespaceAccess, NodeType, RawSpinLock,
+    RawSpinLockGuard, VfsError, VfsResult, WritebackPolicy, namespace::BindingCheck, path::PathBuf,
 };
 
 bitflags! {
@@ -133,6 +134,12 @@ pub enum XattrSetMode {
 /// Reads the target stored by a symbolic-link inode.
 pub trait SymlinkOps: NodeOps {
     fn read_link(&self) -> VfsResult<String>;
+
+    /// Whether a successful ordinary `read_link` returns a target that cannot
+    /// change for as long as this backing object lives.
+    fn has_immutable_target(&self) -> bool {
+        false
+    }
 }
 
 /// Special inode kinds whose open semantics are assigned by the operating system.
@@ -174,7 +181,7 @@ impl From<SpecialNodeKind> for NodeType {
 enum NodeBody {
     Regular(FileNode),
     Special(Arc<dyn NodeOps>, SpecialNodeKind),
-    Directory(DirNode),
+    Directory(Box<DirNode>),
     Symlink(Arc<dyn SymlinkOps>),
 }
 
@@ -205,7 +212,7 @@ impl Deref for NodeBody {
         match &self {
             NodeBody::Regular(file) => file.deref(),
             NodeBody::Special(node, _) => node.as_ref(),
-            NodeBody::Directory(dir) => dir.deref(),
+            NodeBody::Directory(dir) => (**dir).deref(),
             NodeBody::Symlink(link) => link.as_ref(),
         }
     }
@@ -222,29 +229,140 @@ impl fmt::Debug for NodeBody {
     }
 }
 
-pub type ReferenceKey = (usize, String);
+/// Object identity, valid for comparisons while a strong or weak owner exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DentryId(usize);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ReferenceKey {
+    Root,
+    Entry(DentryId),
+}
 
 #[derive(Debug)]
 pub struct Reference {
-    parent: Option<DirEntry>,
-    name: String,
+    position: DentryPosition,
+    transient_mount_slot: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotBinding {
+    Unbound,
+    Backing,
+    MountShadow,
+    DynamicBacking,
+    Ephemeral,
 }
 
 impl Reference {
     pub fn new(parent: Option<DirEntry>, name: String) -> Self {
-        Self { parent, name }
+        let name = Arc::from(name);
+        Self {
+            transient_mount_slot: false,
+            position: match parent {
+                Some(parent) => DentryPosition::Linked { parent, name },
+                None => DentryPosition::Anonymous { name },
+            },
+        }
+    }
+
+    pub(crate) fn transient_mount_slot(parent: DirEntry, name: String) -> Self {
+        Self {
+            transient_mount_slot: true,
+            ..Self::new(Some(parent), name)
+        }
+    }
+
+    fn slot_binding(&self) -> SlotBinding {
+        let Some(dir) = self
+            .position
+            .parent()
+            .and_then(|parent| parent.as_dir().ok())
+        else {
+            return SlotBinding::Unbound;
+        };
+        if self.transient_mount_slot {
+            return SlotBinding::MountShadow;
+        }
+        match dir.inner().namespace_lookup_policy(self.position.name()) {
+            NamespaceLookupPolicy::Permanent => SlotBinding::Backing,
+            NamespaceLookupPolicy::Revalidate => SlotBinding::DynamicBacking,
+            NamespaceLookupPolicy::Ephemeral => SlotBinding::Ephemeral,
+        }
     }
 
     pub fn root() -> Self {
-        Self::new(None, String::new())
+        Self {
+            position: DentryPosition::Root,
+            transient_mount_slot: false,
+        }
+    }
+}
+
+/// A consistent snapshot of a dentry's name and relation to its parent.
+#[derive(Clone)]
+pub enum DentryPosition {
+    Root,
+    Linked {
+        parent: DirEntry,
+        name: Arc<str>,
+    },
+    Disconnected {
+        parent: DirEntry,
+        name: Arc<str>,
+    },
+    /// The old spelling cannot authenticate new access after a native I/O failure.
+    Indeterminate {
+        parent: DirEntry,
+        name: Arc<str>,
+    },
+    Anonymous {
+        name: Arc<str>,
+    },
+}
+
+impl DentryPosition {
+    fn validate_binding(&self) -> VfsResult<()> {
+        match self {
+            Self::Root | Self::Linked { .. } => Ok(()),
+            Self::Indeterminate { .. } => Err(VfsError::Io),
+            Self::Disconnected { .. } | Self::Anonymous { .. } => Err(VfsError::NotFound),
+        }
     }
 
-    pub fn key(&self) -> ReferenceKey {
-        let address = self
-            .parent
-            .as_ref()
-            .map_or(0, |it| Arc::as_ptr(&it.0) as usize);
-        (address, self.name.clone())
+    pub fn parent(&self) -> Option<&DirEntry> {
+        match self {
+            Self::Linked { parent, .. }
+            | Self::Disconnected { parent, .. }
+            | Self::Indeterminate { parent, .. } => Some(parent),
+            Self::Root | Self::Anonymous { .. } => None,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Linked { name, .. }
+            | Self::Disconnected { name, .. }
+            | Self::Indeterminate { name, .. }
+            | Self::Anonymous { name } => name,
+            Self::Root => "",
+        }
+    }
+}
+
+impl fmt::Debug for DentryPosition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Self::Root => "Root",
+            Self::Linked { .. } => "Linked",
+            Self::Disconnected { .. } => "Disconnected",
+            Self::Indeterminate { .. } => "Indeterminate",
+            Self::Anonymous { .. } => "Anonymous",
+        };
+        f.debug_struct(kind)
+            .field("parent", &self.parent().map(DirEntry::id))
+            .field("name", &self.name())
+            .finish()
     }
 }
 
@@ -283,9 +401,44 @@ impl TypeMap {
     }
 }
 
+#[derive(Default)]
+struct NameUse {
+    users: usize,
+    retiring: bool,
+    attachments: usize,
+    changing: bool,
+}
+
+// A covered name remains pinned until every copy of this anchor is retired.
+pub(crate) struct MountNamePin(DirEntry);
+
+impl fmt::Debug for MountNamePin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("MountNamePin").field(&self.0.id()).finish()
+    }
+}
+
+impl Drop for MountNamePin {
+    fn drop(&mut self) {
+        self.0.0.name_use.lock().attachments -= 1;
+    }
+}
+
+pub(crate) struct NameChange<'a>(&'a DirEntry);
+
+impl Drop for NameChange<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.0.name_use.lock();
+        state.changing = false;
+        state.retiring = false;
+    }
+}
+
 struct Inner {
     node: NodeBody,
-    reference: Reference,
+    position: RawSpinLock<DentryPosition>,
+    name_use: RawSpinLock<NameUse>,
+    slot_binding: SlotBinding,
     user_data: RawSpinLock<TypeMap>,
 }
 
@@ -294,7 +447,7 @@ impl fmt::Debug for Inner {
         f.debug_struct("Inner")
             .field("node", &self.node)
             .field("node_type", &self.node.node_type())
-            .field("reference", &self.reference)
+            .field("position", &self.position.lock().clone())
             .finish()
     }
 }
@@ -306,6 +459,15 @@ pub struct DirEntry(Arc<Inner>);
 pub struct WeakDirEntry(Weak<Inner>);
 
 impl WeakDirEntry {
+    fn is_alive(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+
+    /// Compares exact dentry identity without upgrading or running a destructor.
+    pub fn points_to(&self, entry: &DirEntry) -> bool {
+        core::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&entry.0))
+    }
+
     pub fn upgrade(&self) -> Option<DirEntry> {
         self.0.upgrade().map(DirEntry)
     }
@@ -331,7 +493,15 @@ impl DirEntry {
 
 impl DirEntry {
     pub fn new_file(node: FileNode, reference: Reference) -> Self {
-        Self::new_leaf(NodeBody::Regular(node), reference)
+        Self::new_file_cyclic(|_| node, reference)
+    }
+
+    /// Creates a regular entry whose backend can retain that entry weakly.
+    pub fn new_file_cyclic(
+        node: impl FnOnce(WeakDirEntry) -> FileNode,
+        reference: Reference,
+    ) -> Self {
+        Self::new_leaf_cyclic(|this| NodeBody::Regular(node(this)), reference)
     }
 
     /// Creates an inode with FIFO, socket, or device open semantics.
@@ -340,26 +510,50 @@ impl DirEntry {
         kind: SpecialNodeKind,
         reference: Reference,
     ) -> Self {
-        Self::new_leaf(NodeBody::Special(node, kind), reference)
+        Self::new_special_cyclic(|_| node, kind, reference)
     }
 
-    fn new_leaf(node: NodeBody, reference: Reference) -> Self {
-        Self(Arc::new(Inner {
-            node,
-            reference,
+    /// Creates a special entry whose backend can retain that entry weakly.
+    pub fn new_special_cyclic(
+        node: impl FnOnce(WeakDirEntry) -> Arc<dyn NodeOps>,
+        kind: SpecialNodeKind,
+        reference: Reference,
+    ) -> Self {
+        Self::new_leaf_cyclic(|this| NodeBody::Special(node(this), kind), reference)
+    }
+
+    // The weak entry cannot be upgraded until construction has returned.
+    fn new_leaf_cyclic(node: impl FnOnce(WeakDirEntry) -> NodeBody, reference: Reference) -> Self {
+        Self(Arc::new_cyclic(|this| Inner {
+            node: node(WeakDirEntry(this.clone())),
+            slot_binding: reference.slot_binding(),
+            position: RawSpinLock::new(reference.position),
+            name_use: RawSpinLock::default(),
             user_data: RawSpinLock::new(TypeMap::default()),
         }))
     }
 
     /// Creates a symbolic-link entry with its dedicated target capability.
     pub fn new_symlink(node: Arc<dyn SymlinkOps>, reference: Reference) -> Self {
-        Self::new_leaf(NodeBody::Symlink(node), reference)
+        Self::new_symlink_cyclic(|_| node, reference)
+    }
+
+    /// Creates a symlink entry whose backend can retain that entry weakly.
+    pub fn new_symlink_cyclic(
+        node: impl FnOnce(WeakDirEntry) -> Arc<dyn SymlinkOps>,
+        reference: Reference,
+    ) -> Self {
+        Self::new_leaf_cyclic(|this| NodeBody::Symlink(node(this)), reference)
     }
 
     pub fn new_dir(node_fn: impl FnOnce(WeakDirEntry) -> DirNode, reference: Reference) -> Self {
         Self(Arc::new_cyclic(|this| Inner {
-            node: NodeBody::Directory(node_fn(WeakDirEntry(this.clone()))),
-            reference,
+            node: NodeBody::Directory(Box::new(
+                node_fn(WeakDirEntry(this.clone())).with_entry(WeakDirEntry(this.clone())),
+            )),
+            slot_binding: reference.slot_binding(),
+            position: RawSpinLock::new(reference.position),
+            name_use: RawSpinLock::default(),
             user_data: RawSpinLock::new(TypeMap::default()),
         }))
     }
@@ -384,8 +578,207 @@ impl DirEntry {
         WeakDirEntry(Arc::downgrade(&self.0))
     }
 
-    pub fn key(&self) -> ReferenceKey {
-        self.0.reference.key()
+    pub(crate) fn key(&self) -> ReferenceKey {
+        // Only a dentry created without a parent can be a filesystem root.
+        // Moving a named entry never changes its mount key.
+        if self.0.slot_binding == SlotBinding::Unbound
+            && matches!(&*self.0.position.lock(), DentryPosition::Root)
+        {
+            ReferenceKey::Root
+        } else {
+            ReferenceKey::Entry(self.id())
+        }
+    }
+
+    pub(crate) fn pin_mount_name(&self) -> VfsResult<MountNamePin> {
+        if matches!(
+            self.0.slot_binding,
+            SlotBinding::Ephemeral | SlotBinding::Unbound
+        ) {
+            // Neither ephemeral nor anonymous entries have a stable mount slot.
+            return Err(VfsError::OperationNotSupported);
+        }
+        let mut use_state = self.0.name_use.lock();
+        if use_state.changing || !self.is_linked() {
+            return Err(VfsError::ResourceBusy);
+        }
+        use_state.attachments += 1;
+        Ok(MountNamePin(self.clone()))
+    }
+
+    /// Keep the covered identity reachable until the last attachment leaves.
+    /// The next lookup then revalidates the underlying view.
+    fn has_dynamic_cover(&self) -> bool {
+        self.0.slot_binding == SlotBinding::DynamicBacking && self.0.name_use.lock().attachments > 0
+    }
+
+    fn is_mount_shadow(&self) -> bool {
+        self.0.slot_binding == SlotBinding::MountShadow
+    }
+
+    // Called while the parent cache owns this shadow. Serialize retirement
+    // with anchor capture, without acquiring the mount topology lock.
+    fn try_retire_mount_shadow(&self) -> bool {
+        debug_assert!(self.0.slot_binding == SlotBinding::MountShadow);
+        let use_state = self.0.name_use.lock();
+        if use_state.attachments != 0 {
+            return false;
+        }
+        // A location held across eviction must not attach to a hidden slot.
+        self.disconnect();
+        true
+    }
+
+    pub(crate) fn acquire_user(&self) -> VfsResult<()> {
+        let mut state = self.0.name_use.lock();
+        if state.retiring {
+            return Err(VfsError::ResourceBusy);
+        }
+        state.users += 1;
+        Ok(())
+    }
+
+    pub(crate) fn release_user(&self) {
+        self.0.name_use.lock().users -= 1;
+    }
+
+    /// Excludes new pins until the current name change finishes. Backends
+    /// without orphan storage must call this before freeing an object's data.
+    pub fn exclude_users_for_removal(&self) -> VfsResult<()> {
+        let mut state = self.0.name_use.lock();
+        if !state.changing {
+            return Err(VfsError::BadState);
+        }
+        if state.users != 0 {
+            return Err(VfsError::ResourceBusy);
+        }
+        state.retiring = true;
+        Ok(())
+    }
+
+    pub(crate) fn begin_name_change(&self) -> VfsResult<Option<NameChange<'_>>> {
+        if !matches!(
+            self.0.slot_binding,
+            SlotBinding::Backing | SlotBinding::DynamicBacking
+        ) {
+            return Ok(None);
+        }
+        let mut use_state = self.0.name_use.lock();
+        if use_state.attachments != 0 || use_state.changing {
+            return Err(VfsError::ResourceBusy);
+        }
+        use_state.changing = true;
+        Ok(Some(NameChange(self)))
+    }
+
+    pub fn id(&self) -> DentryId {
+        DentryId(self.as_ptr())
+    }
+
+    pub fn position(&self) -> DentryPosition {
+        self.0.position.lock().clone()
+    }
+
+    /// Whether the snapshot is a root or a linked name.
+    pub fn is_linked(&self) -> bool {
+        matches!(
+            &*self.0.position.lock(),
+            DentryPosition::Root | DentryPosition::Linked { .. }
+        )
+    }
+
+    pub(crate) fn validate_binding(&self) -> VfsResult<()> {
+        self.0.position.lock().validate_binding()
+    }
+
+    // A mount-scoped proof must reach that mount's root, not just any
+    // filesystem root. A bare directory has no mount and uses the latter.
+    pub(crate) fn validate_binding_chain(
+        &self,
+        access: NamespaceAccess<'_>,
+        mount_root: Option<&Self>,
+    ) -> VfsResult<()> {
+        self.check_binding_chain(BindingCheck::Guarded(access), mount_root)
+    }
+
+    pub(crate) fn check_binding_chain(
+        &self,
+        check: BindingCheck<'_>,
+        mount_root: Option<&Self>,
+    ) -> VfsResult<()> {
+        let mut current = self.clone();
+        let mut dynamic = Vec::new();
+        loop {
+            check.check_epoch()?;
+            let position = current.0.position.lock();
+            position.validate_binding()?;
+            if mount_root.is_some_and(|root| current.ptr_eq(root)) {
+                break;
+            }
+            let DentryPosition::Linked { parent, name } = &*position else {
+                if mount_root.is_none() {
+                    break;
+                }
+                return Err(VfsError::NotFound);
+            };
+            let parent = parent.clone();
+            if matches!(
+                current.0.slot_binding,
+                SlotBinding::DynamicBacking | SlotBinding::Ephemeral
+            ) {
+                let BindingCheck::Guarded(access) = check else {
+                    return Err(VfsError::WouldBlock);
+                };
+                let name = name.clone();
+                drop(position);
+                dynamic.push((access, parent.clone(), name, current));
+            } else {
+                drop(position);
+            }
+            current = parent;
+        }
+        // Check a dynamic edge only after its parent has proven reachability
+        // from the mount root. Never search above a bind mount's root.
+        for (access, parent, name, child) in dynamic.into_iter().rev() {
+            parent
+                .as_dir()?
+                .validate_held_child_in(access, &name, &child)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_linked_at(&self, parent: &Self, name: &str) -> bool {
+        matches!(
+            &*self.0.position.lock(),
+            DentryPosition::Linked { parent: actual, name: component }
+                if actual.ptr_eq(parent) && component.as_ref() == name
+        )
+    }
+
+    fn relocate(&self, parent: DirEntry, name: Arc<str>) -> DentryPosition {
+        mem::replace(
+            &mut *self.0.position.lock(),
+            DentryPosition::Linked { parent, name },
+        )
+    }
+
+    fn disconnect(&self) {
+        self.end_binding(false);
+    }
+
+    fn end_binding(&self, indeterminate: bool) {
+        let mut position = self.0.position.lock();
+        if let DentryPosition::Linked { parent, name } = &*position {
+            let (parent, name) = (parent.clone(), name.clone());
+            let next = if indeterminate {
+                DentryPosition::Indeterminate { parent, name }
+            } else {
+                DentryPosition::Disconnected { parent, name }
+            };
+            let old = mem::replace(&mut *position, next);
+            drop(position);
+            drop(old);
+        }
     }
 
     pub fn node_type(&self) -> NodeType {
@@ -393,16 +786,22 @@ impl DirEntry {
     }
 
     pub fn parent(&self) -> Option<Self> {
-        self.0.reference.parent.clone()
+        self.0.position.lock().parent().cloned()
     }
 
-    pub fn name(&self) -> &str {
-        &self.0.reference.name
+    pub fn name(&self) -> Arc<str> {
+        match &*self.0.position.lock() {
+            DentryPosition::Linked { name, .. }
+            | DentryPosition::Disconnected { name, .. }
+            | DentryPosition::Indeterminate { name, .. }
+            | DentryPosition::Anonymous { name } => name.clone(),
+            DentryPosition::Root => Arc::from(""),
+        }
     }
 
     /// Checks if the entry is a root of a mount point.
     pub fn is_root_of_mount(&self) -> bool {
-        self.0.reference.parent.is_none()
+        self.0.position.lock().parent().is_none()
     }
 
     pub fn is_ancestor_of(&self, other: &Self) -> VfsResult<bool> {
@@ -420,21 +819,25 @@ impl DirEntry {
         Ok(false)
     }
 
-    pub(crate) fn collect_absolute_path(&self, components: &mut Vec<String>) {
+    pub(crate) fn collect_absolute_path(&self, components: &mut Vec<String>) -> VfsResult<()> {
         let mut current = self.clone();
         loop {
-            components.push(current.name().to_owned());
-            if let Some(parent) = current.parent() {
+            let position = current.position();
+            if matches!(position, DentryPosition::Indeterminate { .. }) {
+                return Err(VfsError::Io);
+            }
+            components.push(position.name().to_owned());
+            if let Some(parent) = position.parent().cloned() {
                 current = parent;
             } else {
-                break;
+                return Ok(());
             }
         }
     }
 
     pub fn absolute_path(&self) -> VfsResult<PathBuf> {
         let mut components = vec![];
-        self.collect_absolute_path(&mut components);
+        self.collect_absolute_path(&mut components)?;
         Ok(iter::once("/")
             .chain(components.iter().map(String::as_str).rev())
             .collect())

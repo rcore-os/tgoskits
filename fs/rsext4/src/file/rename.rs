@@ -56,11 +56,45 @@ impl Default for RenameOptions {
     }
 }
 
+/// The namespace transition committed by the core rename transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenameEffect {
+    #[default]
+    Unchanged,
+    Moved {
+        source: InodeNumber,
+    },
+    Exchanged {
+        source: InodeNumber,
+        target: InodeNumber,
+    },
+}
+
 /// Result of a rename that may have detached an existing target inode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[must_use]
 pub struct RenameOutcome {
+    pub effect: RenameEffect,
     pub replaced: Option<UnlinkOutcome>,
+}
+
+/// Confirmed rename evidence, or loss of certainty about the two names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameMutationEffect {
+    Known(RenameOutcome),
+    Indeterminate,
+}
+
+impl NamespaceOutcome<RenameMutationEffect> {
+    pub(crate) fn into_rename_result(self) -> Ext4Result<RenameOutcome> {
+        self.completion?;
+        match self.effect {
+            RenameMutationEffect::Known(outcome) => Ok(outcome),
+            RenameMutationEffect::Indeterminate => {
+                Err(Ext4Error::corrupted().with_operation("rename:missing_effect"))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -275,6 +309,7 @@ fn rename_replace<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     request: RenameEntryRequest<'_>,
     resolved: ResolvedRename,
+    editing: &mut bool,
 ) -> Ext4Result<RenameOutcome> {
     let ResolvedRename {
         old_parent_inode,
@@ -321,6 +356,7 @@ fn rename_replace<B: BlockIo>(
         _ => None,
     };
 
+    *editing = true;
     replace_or_add_destination(fs, device, request, source, &new_parent_inode, destination)?;
     let (source_parent, source_entry) =
         if request.old_parent == request.new_parent && destination.is_none() {
@@ -374,7 +410,10 @@ fn rename_replace<B: BlockIo>(
         (Some(target), Some(links)) => Some(publish_replacement_unlink(fs, device, target, links)?),
         _ => None,
     };
-    Ok(RenameOutcome { replaced })
+    Ok(RenameOutcome {
+        effect: RenameEffect::Moved { source: source.ino },
+        replaced,
+    })
 }
 
 fn exchange_parent_links(
@@ -410,6 +449,7 @@ fn rename_exchange<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     request: RenameEntryRequest<'_>,
     resolved: ResolvedRename,
+    editing: &mut bool,
 ) -> Ext4Result<RenameOutcome> {
     let ResolvedRename {
         old_parent_inode,
@@ -439,6 +479,7 @@ fn rename_exchange<B: BlockIo>(
         target_inode.is_dir(),
     )?;
 
+    *editing = true;
     replace_named_entry_at(
         fs,
         device,
@@ -494,7 +535,13 @@ fn rename_exchange<B: BlockIo>(
     )?;
     fs.touch_inode_ctime_for_link_change(device, source.ino)?;
     fs.touch_inode_ctime_for_link_change(device, target.ino)?;
-    Ok(RenameOutcome::default())
+    Ok(RenameOutcome {
+        effect: RenameEffect::Exchanged {
+            source: source.ino,
+            target: target.ino,
+        },
+        replaced: None,
+    })
 }
 
 fn prepare_rename<B: BlockIo>(
@@ -576,10 +623,26 @@ fn flush_rename_metadata<B: BlockIo>(
 }
 
 /// Renames two entries after both parent directories have been resolved.
-pub(crate) fn rename_inode_at<B: BlockIo>(
+pub(crate) fn rename_inode_at_with_effect<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     device: &mut Jbd2Dev<B>,
     request: RenameEntryRequest<'_>,
+) -> NamespaceOutcome<RenameMutationEffect> {
+    NamespaceOutcome::from_atomic_attempt(
+        device,
+        RenameMutationEffect::Known(RenameOutcome::default()),
+        RenameMutationEffect::Indeterminate,
+        |device, editing| {
+            rename_inode_at(fs, device, request, editing).map(RenameMutationEffect::Known)
+        },
+    )
+}
+
+fn rename_inode_at<B: BlockIo>(
+    fs: &mut Ext4FileSystem,
+    device: &mut Jbd2Dev<B>,
+    request: RenameEntryRequest<'_>,
+    editing: &mut bool,
 ) -> Ext4Result<RenameOutcome> {
     let Some(resolved) = prepare_rename(fs, device, request)? else {
         return Ok(RenameOutcome::default());
@@ -592,9 +655,9 @@ pub(crate) fn rename_inode_at<B: BlockIo>(
     let counters_before = fs.group_counter_snapshot();
     fs.with_metadata_transaction(device, credits, |fs, device| {
         let outcome = if request.options.exchange() {
-            rename_exchange(fs, device, request, resolved)?
+            rename_exchange(fs, device, request, resolved, editing)?
         } else {
-            rename_replace(fs, device, request, resolved)?
+            rename_replace(fs, device, request, resolved, editing)?
         };
         flush_rename_metadata(fs, device, request, resolved, &counters_before)?;
         Ok(outcome)
@@ -632,7 +695,7 @@ pub fn rename<B: BlockIo>(
         get_inode_with_num(fs, device, &old_parent_path)?.ok_or_else(Ext4Error::not_found)?;
     let (new_parent, _) =
         get_inode_with_num(fs, device, &new_parent_path)?.ok_or_else(Ext4Error::not_found)?;
-    rename_inode_at(
+    rename_inode_at_with_effect(
         fs,
         device,
         RenameEntryRequest {
@@ -643,4 +706,5 @@ pub fn rename<B: BlockIo>(
             options,
         },
     )
+    .into_rename_result()
 }

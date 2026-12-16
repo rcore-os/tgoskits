@@ -6,15 +6,17 @@ pub use ax_cpu::trap::{InterruptedContext, InterruptedPrivilege, TrapOrigin};
 pub use ax_plat::irq::init_secondary_boot_irqs;
 pub use ax_plat::irq::{
     AARCH64_GIC_DOMAIN, AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger,
-    AutoEnable, BoxedIrqHandler, CPU_LOCAL_IRQ_DOMAIN, CpuId, CpuMask, HwIrq, IrqAffinity,
-    IrqContext, IrqDomainId, IrqError, IrqExecution, IrqHandle, IrqId, IrqNumber, IrqOrigin,
-    IrqOutcome, IrqRequest, IrqReturn, IrqScope, IrqSource, IrqStatus, IrqTrigger,
-    LEGACY_IRQ_DOMAIN, LOONGARCH_EIOINTC_DOMAIN, LOONGARCH_PCH_PIC_DOMAIN, RISCV_PLIC_DOMAIN,
-    ShareMode, TrapVector, X86_IOAPIC_DOMAIN, X86_LAPIC_DOMAIN, cpu_online, disable_irq,
-    dispatch_irq, enable_irq, free_irq, in_irq_context, init_boot_irqs, irq_status, is_cpu_online,
-    legacy_irq, legacy_irq_raw, request_irq, request_percpu_irq, request_shared_irq,
-    resolve_irq_source, resolve_percpu_irq, run_on_cpu_sync, set_enable, set_run_on_cpu_sync,
-    set_trigger, synchronize_irq, try_legacy_irq,
+    AutoEnable, BoxedIrqHandler, CPU_LOCAL_IRQ_DOMAIN, CpuId, CpuMask, DeferredActivation, HwIrq,
+    IrqAffinity, IrqContext, IrqDomainId, IrqError, IrqExecution, IrqHandle, IrqId, IrqNumber,
+    IrqOrigin, IrqOutcome, IrqRequest, IrqReturn, IrqScope, IrqSource, IrqStatus, IrqTrigger,
+    LEGACY_IRQ_DOMAIN, LOONGARCH_EIOINTC_DOMAIN, LOONGARCH_PCH_PIC_DOMAIN, PlatformIrqDispatch,
+    RISCV_PLIC_DOMAIN, ShareMode, ThreadedRoute, TrapVector, X86_IOAPIC_DOMAIN, X86_LAPIC_DOMAIN,
+    close_global_irq_target, cpu_online, disable_irq, dispatch_irq, enable_irq, free_irq,
+    in_irq_context, init_boot_irqs, initialize_housekeeping_irqs, irq_status, is_cpu_online,
+    legacy_irq, legacy_irq_raw, publish_threaded_irq, reopen_global_irq_target, request_irq,
+    request_percpu_irq, request_shared_irq, resolve_irq_source, resolve_percpu_irq,
+    run_on_cpu_sync, set_enable, set_run_on_cpu_sync, set_threaded_irq_wait, set_trigger,
+    synchronize_irq, take_threaded_irq, try_legacy_irq,
 };
 #[cfg(feature = "ipi")]
 pub use ax_plat::irq::{IpiTarget, send_ipi};
@@ -58,6 +60,15 @@ pub fn handle_irq(vector: usize, origin: TrapOrigin) -> bool {
 /// or enabling local IRQs.
 pub fn handle_acknowledged_irq(irq: IrqId, complete: impl FnOnce()) -> IrqOutcome {
     with_irq_entry_and_completion(|| {}, || dispatch_irq(irq, IrqOrigin::Kernel), complete)
+}
+
+/// Runs an already claimed top-half with the hardware acknowledgement retained
+/// until the callback and the controller's completion operation both return.
+pub fn run_hard_irq<E>(
+    dispatch: PlatformIrqDispatch,
+    complete: impl FnOnce() -> Result<(), E>,
+) -> Result<IrqOutcome, (PlatformIrqDispatch, E)> {
+    with_irq_entry(|| {}, || dispatch.run(complete))
 }
 
 fn with_irq_entry<T>(prepare: impl FnOnce(), dispatch: impl FnOnce() -> T) -> T {

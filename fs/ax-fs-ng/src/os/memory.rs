@@ -171,15 +171,27 @@ pub mod test_support {
     static TEST_PAGE_PROVIDER: TestPageProvider = TestPageProvider::new();
     static TEST_PAGE_PROVIDER_LOCK: Mutex<()> = Mutex::new(());
 
-    pub fn with_test_page_provider<R>(
-        translate: bool,
-        f: impl FnOnce(&TestPageProvider) -> R,
-    ) -> R {
-        let _guard = TEST_PAGE_PROVIDER_LOCK
+    /// Isolates real page allocations from other tests' failure injection
+    /// and allocation counters. Keep the guard until the fixture is dropped.
+    #[must_use]
+    pub fn lock_test_page_provider() -> impl Drop {
+        acquire_provider(true)
+    }
+
+    fn acquire_provider(translate: bool) -> impl Drop {
+        let guard = TEST_PAGE_PROVIDER_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         install_page_provider(&TEST_PAGE_PROVIDER);
         TEST_PAGE_PROVIDER.reset(translate);
+        guard
+    }
+
+    pub fn with_test_page_provider<R>(
+        translate: bool,
+        f: impl FnOnce(&TestPageProvider) -> R,
+    ) -> R {
+        let _guard = acquire_provider(translate);
         let result = f(&TEST_PAGE_PROVIDER);
         TEST_PAGE_PROVIDER.translate.store(true, Ordering::Release);
         result

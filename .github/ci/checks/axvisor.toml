@@ -267,6 +267,15 @@ cargo xtask axloader test qemu --target x86_64-unknown-uefi
 '''
 
 [[check]]
+id = "test-axloader-riscv64-efi"
+impact_packages = ["axloader", "someboot", "arceos-riscv64-efi-test", "arceos-helloworld"]
+impact_targets = ["arceos:riscv64"]
+name = "UEFI riscv64 · AxLoader local ELF handoff"
+runner = "ubuntu-base"
+cache_key = ""
+command = "cargo xtask axloader test qemu --target riscv64-unknown-uefi"
+
+[[check]]
 id = "test-axloader-loongarch64-efi"
 impact_packages = ["axloader", "someboot"]
 name = "UEFI loongarch64 · AxLoader HTTP boot"
@@ -439,3 +448,20 @@ cargo xtask axvisor test board --board orangepi-5-plus-dualguest-robot
 [[check.suite]]
 kind = "axvisor-board"
 board = "orangepi-5-plus-dualguest-robot"
+
+[[check]]
+id = "test-orangepi-5-plus-robot-real-axvisor-starryos"
+impact_targets = ["axvisor:aarch64", "starry:aarch64"]
+name = "Board OrangePi 5 Plus robot UART6 · AxVisor StarryOS guest"
+runner = "board"
+cache_key = ""
+resource_group = "orangepi-5-plus-robot-uart6"
+timeout_minutes = 90
+command = '''
+cargo xtask axvisor test board \
+  --board orangepi-5-plus-robot-real-starry
+'''
+
+[[check.suite]]
+kind = "axvisor-board"
+board = "orangepi-5-plus-robot-real-starry"

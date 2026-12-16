@@ -23,6 +23,7 @@ pub use inode::*;
 pub use inode_load::{CompletedLiveInodeRead, LiveInodeRead, PreparedLiveInodeRead};
 pub use inode_writeback::{CompletedInodeTableRead, PreparedInodeTableRead};
 pub use metadata::InodeMetadataReader;
+pub use namespace::CreateOutcome;
 pub use read::{CompletedInodeRead, InodeReadPreparation, PreparedInodeRead, ValidatedInodeRead};
 pub use session::Ext4Session;
 pub use shutdown::{PreparedUnmount, UnmountReceipt};
@@ -33,18 +34,17 @@ use crate::{
     blockdev::Jbd2Dev,
     bmalloc::InodeNumber,
     checksum::{verify_ext4_dirblock_checksum, verify_ext4_dx_checksum},
-    dir::{CreateEntryRequest, FileName, LinkEntryRequest, create_directory_at},
+    dir::{CreateEntryRequest, FileName, LinkEntryRequest, create_directory_at_with_effect},
     disknode::{DeviceNumber, Ext4Inode, Ext4TimeSpec, Ext4Timestamp},
     entries::Ext4DirEntry2,
     error::{Ext4Error, Ext4ErrorKind, Ext4Result},
     file::{
         CreateInodePayload, FileExtentMap, FileExtentTarget, PreallocationOptions, RangeOperation,
         RenameEntryRequest, RenameOptions, RenameOutcome, UnlinkOutcome, XattrName, XattrNamespace,
-        XattrSetMode, create_inode_at, error_after_cleanup, find_named_entry_in_parent,
-        get_inode_xattr, inspect_inode_extents, link_inode_at, list_inode_xattrs,
-        operate_inode_range, read_inode_data_into, reap_unlinked_inode, remove_inode_xattr,
-        rename_inode_at, set_inode_xattr, truncate_inode, unlink_empty_directory_at,
-        unlink_inode_at, write_inode_data,
+        XattrSetMode, create_inode_at_with_effect, error_after_cleanup, find_named_entry_in_parent,
+        get_inode_xattr, inspect_inode_extents, list_inode_xattrs, operate_inode_range,
+        read_inode_data_into, reap_unlinked_inode, remove_inode_xattr, set_inode_xattr,
+        truncate_inode, write_inode_data,
     },
     hashtree::{
         Ext4InodeHashTreeExt, IndexedDirectoryRange, IndexedDirectoryRecord,
