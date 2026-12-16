@@ -1,6 +1,7 @@
 //! User task management.
 
 mod allocation;
+pub(crate) use allocation::{point as thread_allocation_point, try_arc as try_thread_arc};
 mod bounded_stack;
 mod cgroup_exit_invariant;
 mod cred;
@@ -428,7 +429,8 @@ pub(crate) mod process_group_probe {
         ARMED.store(true, Ordering::Release);
         ProbeWindow {
             acquisitions: ACQUISITIONS.load(Ordering::Acquire),
-            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED.load(Ordering::Acquire),
+            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED
+                .load(Ordering::Acquire),
         }
     }
 
