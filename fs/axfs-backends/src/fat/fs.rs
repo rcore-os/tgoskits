@@ -56,7 +56,7 @@ pub struct FatFilesystem {
     cache: Arc<dyn CacheHost>,
     domain: Arc<VfsDomain>,
     inner: Mutex<FatFilesystemInner>,
-    disk_flusher: SeekableDiskFlusher,
+    pub(super) disk_flusher: SeekableDiskFlusher,
     self_ref: Weak<Self>,
     root_dir: Mutex<Option<WeakDirEntry>>,
     /// Original device authority, retained while current writes are revoked.

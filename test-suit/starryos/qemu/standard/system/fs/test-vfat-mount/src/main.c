@@ -57,7 +57,7 @@ static void make_volume(int fd)
     boot[13] = 1;                   /* sectors per cluster */
     put_u16(boot + 14, 1);           /* reserved boot sector */
     boot[16] = 2;                   /* number of FAT copies */
-    put_u16(boot + 17, 512);         /* fixed root directory entries */
+    put_u16(boot + 17, 16);         /* fixed root directory entries */
     put_u16(boot + 19, sectors);
     boot[21] = 0xf8;                 /* fixed media */
     put_u16(boot + 22, fat_sectors);
@@ -181,13 +181,30 @@ int main(void)
     require(dir >= 0, "hold the mounted VFAT directory");
     const struct {
         uint64_t flags, mode, resolve;
-    } how = {O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600, RESOLVE_BENEATH};
+    } how = {O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600, RESOLVE_BENEATH};
     int file = syscall(SYS_openat2, dir, "value.txt", &how, sizeof how);
     require(file >= 0 && write(file, "vfat", 4) == 4, "write file through scoped VFAT open");
     struct stat before, after;
     require(fstat(file, &before) == 0 &&
                 fstatat(dir, "VALUE.TXT", &after, 0) == 0 && before.st_ino == after.st_ino,
             "case aliases share the same VFAT object");
+    /* A valid 208-character name needs 16 LFN records plus one short record.
+     * FAT16 cannot extend this one-sector root, even after freeing the source. */
+    char too_long_for_root[209];
+    memset(too_long_for_root, 'a', sizeof too_long_for_root - 1);
+    too_long_for_root[sizeof too_long_for_root - 1] = 0;
+    require(fsync(file) == 0, "persist the source before exhausting root slots");
+    errno = 0;
+    require(renameat(dir, "value.txt", dir, too_long_for_root) == -1 &&
+                (errno == EIO || errno == ENOSPC),
+            "reject a rename that cannot fit in the fixed FAT16 root");
+    char original[4];
+    require(pread(file, original, sizeof original, 0) == sizeof original &&
+                memcmp(original, "vfat", sizeof original) == 0 &&
+                pwrite(file, "v", 1, 0) == 1 && fsync(file) == 0,
+            "failed rename preserves the open VFAT file");
+    require(fstatat(dir, "value.txt", &after, 0) == 0 && after.st_ino == before.st_ino,
+            "failed rename preserves the source name and identity");
     require(renameat(dir, "VALUE.TXT", dir, "long filename.txt") == 0,
             "rename an open VFAT file");
     int replacement = openat(dir, "value.txt", O_CREAT | O_EXCL | O_RDWR, 0600);

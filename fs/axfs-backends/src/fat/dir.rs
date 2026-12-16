@@ -436,18 +436,18 @@ impl NamespaceDirMutOps for FatDirNode {
                 self.fs.flush_metadata_buffer(&fs)?;
             }
             let name = target.key().as_str();
-            // Drop the clean editor before its on-disk slot can be reused.
-            // No concurrent data operation can observe this gap.
-            moving.replace(&fs, None)?;
-            effect.source = SlotAfter::Indeterminate;
-            effect.target = SlotAfter::Indeterminate;
-            from.rename(source.key().as_str(), &to, name)
-                .map_err(into_vfs_err)?;
-            let installed = find_unique_entry(&to, name)?.ok_or(VfsError::Io)?;
-            if installed.file_name() != name {
-                return Err(VfsError::Io);
-            }
-            moving.replace(&fs, Some(installed))?;
+            // fatfs deletes the source before it knows the destination fits.
+            // Retain the clean cursor until the new record is visible and
+            // verified in the private directory view.
+            self.fs.disk_flusher.stage_directory_writes(|| {
+                from.rename(source.key().as_str(), &to, name)
+                    .map_err(into_vfs_err)?;
+                let installed = find_unique_entry(&to, name)?.ok_or(VfsError::Io)?;
+                if installed.file_name() != name {
+                    return Err(VfsError::Io);
+                }
+                moving.replace(&fs, Some(installed))
+            })?;
             effect.source = SlotAfter::Absent;
             effect.target = SlotAfter::Source;
             self.fs.flush_metadata_buffer(&fs)
