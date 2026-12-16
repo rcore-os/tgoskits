@@ -33,8 +33,8 @@ Linux 配置保留 `clk_ignore_unused` 和 `pd_ignore_unused`，防止启动末�
 ```text
 /guest/robot-dual/linux/Image
 /guest/robot-dual/linux/initramfs.cpio
-/guest/robot-dual/zephyr/orangepi-robot-control-sdk.bin
-/guest/robot-dual/zephyr/orangepi-robot-control-sdk.dtb
+/guest/robot-ci/0.2.0/zephyr/orangepi-robot-control-sdk.bin
+/guest/robot-ci/0.2.0/zephyr/orangepi-robot-control-sdk.dtb
 ```
 
 Linux `dtb_load_addr` 为 `0xbfe0_0000`，在首段保留内存的末尾，低于次段的 initramfs 起点 `0xc000_0000`。Zephyr 共用的 `dtb_load_addr` 为 `0x47e0_0000`，在 128 MiB 客户机内存的末尾。
@@ -58,7 +58,7 @@ IMAGES/orangepi/dualguest-robot/orangepi-robot-control-sdk.bin
 IMAGES/orangepi/dualguest-robot/orangepi-robot-control-sdk.dtb
 ```
 
-构建入口要求 `--images-dir` 指向新目录。把同一次构建的 `.bin` 和 `.dtb` 复制到板端 `/guest/robot-dual/zephyr/`。该 DTB 保留 ITS，由 AxVisor 填入运行时 PCI 主桥与 MSI 路由。
+构建入口要求 `--images-dir` 指向新目录。把同一次构建的 `.bin` 和 `.dtb` 复制到板端 `/guest/robot-ci/0.2.0/zephyr/`。该 DTB 保留 ITS，由 AxVisor 填入运行时 PCI 主桥与 MSI 路由。
 
 Linux 客户机内核需要内建 `CONFIG_PCI_HOST_GENERIC=y` 来枚举 AxVisor 的 ECAM 主桥，并启用 `CONFIG_PCI_MSI=y` 和 `CONFIG_ARM_GIC_V3_ITS_PCI=y`。Linux 根文件系统应包含同一构建的内核模块和 `ivshmem.ko`，以及 Linux 版感知程序、模型和运行脚本。
 
@@ -188,17 +188,18 @@ Axvisor: exit
 Linux 登录 Shell 出现 `orangepi@orangepi5plus:~` 提示符后，由本目录的 board 配置运行：
 
 ```sh
-sudo -n /home/orangepi/robot-ci/aka-rk3588-dual/run_dual_pick_ci_once.sh --min-fps 28
+sudo -n /home/orangepi/robot-ci/0.2.0/dual/linux/run_dual_pick_ci_once.sh \
+  --pick-park --min-fps 28
 ```
 
 宿主 cmdline 以 `axvisor.vm_start=1` 启动 Linux、以 `axvisor.vm_prepare=2` 在开机时
 完成 Zephyr 的创建但不启动（直通 Linux 会接管宿主存储，延迟启动的 guest 必须先
-完成镜像加载，之后的 `vm start` 不再需要宿主文件 I/O）。原校验脚本放到后台并把
+完成镜像加载，之后的 `vm start` 不再需要宿主文件 I/O）。感知测试脚本放到后台并把
 输出记入临时文件。当日志出现 `ROBOT_CONFIG_WAIT type=1` 时，发布端已经完成 ivshmem
 发布及共享区初始化，board runner 才切回宿主用 `vm start 2` 启动已就绪的 Zephyr，
-再返回 Linux 等待原校验脚本退出。就绪标记的轮询
+再返回 Linux 等待该脚本退出。就绪标记的轮询
 预算为 300×0.1 秒；轮询期间进程提前退出或预算内未见标记都判失败，失败收尾仍会等待
-校验脚本自身结束（其 BEGIN ACK 时限为 90 秒），更长时间由板级 `timeout` 兜底。
+测试脚本自行结束（其 BEGIN ACK 时限为 90 秒），更长时间由板级 `timeout` 兜底。
 这建立明确的初始化依赖，避免 Zephyr 的非阻塞首次订阅在共享区尚未就绪时失败，随后
 因直通 VM 的关闭映射被保留而无法再次取得订阅槽。启动顺序不代替配置交换和完整动作验收。
 感知阶段不实时回放串口日志，防止串口反压耗尽控制器输入期限；结束后回放并保留原退出码。
@@ -206,23 +207,19 @@ sudo -n /home/orangepi/robot-ci/aka-rk3588-dual/run_dual_pick_ci_once.sh --min-f
 感知端和控制端按以下顺序处理消息和失败：
 
 1. **配置。** Linux 读取本板标定与控制参数，发送带 session、配置 CRC 的 `BEGIN`、
-   9 条 `CHUNK`、`COMMIT`。Zephyr 逐条返回 `ACK`，校验并应用配置后返回 `APPLIED`。
+   `CHUNK` 和 `COMMIT`。Zephyr 逐条返回 `ACK`，校验并应用配置后返回 `APPLIED`。
    回复错误、拒绝或超时均失败；BEGIN 最多等 90 秒。配置完成后才开始性能计时。
 2. **感知与动作。** Linux 每帧真实采集、解码、运行 NPU 和红桶检测，经 ivshmem 发送
    48 字节 `PerceptionResultV2`：序号、时间戳及球/桶的可见性、位置、大小、置信度。
    Zephyr 取最新有效结果决定底盘动作，以独立的 50 ms 周期推进机械臂；逐帧结果
    **没有 ACK**。前两个约 10 秒窗口各须达到 28 FPS。约第 20 秒起仍真实推理，
-   但把发送给 Zephyr 的球/桶结果替换为预设场景，以驱动实际控制流程。
-3. **执行反馈。** Zephyr 检查机械臂受检终点，随后对三轮依次执行停止、正转、停止、
-   反转、停止。每阶段最多 2 秒，读取实际位置与速度；正反转需方向和位置变化正确，
-   停车需四组采样的位置稳定、速度在允许范围内。检查位 `checks=31` 仅在周期、终点、
-   停车命令、双向运动和最终停车反馈都完成后才成立。错误会锁定本次 CI 失败。
-4. **完成回复。** 感知程序至少运行 62 秒后发送 `CONTROL_FINISH`，等待最多 10 秒；
-   期间继续发送末尾场景，避免输入断流。Zephyr 返回 `CONTROL_RESULT`，状态为
-   `pending`、`failed` 或 `success`，附本次 session、配置 CRC、完成周期、检查位和错误码。
-   旧会话回复不能充当成功；失败回复、错误检查位或等不到成功回复都会使 CI 失败。
-5. **最终判定。** Linux 关闭摄像头、释放模型并关闭 ivshmem 后，才生成唯一的
-   `DUAL_PICK_APPLICATION_PASS`。脚本核对两个窗口、匹配的控制结果、至少 62 秒时长、
+   但将感知结果切换到模拟到球，触发一次抓取。
+3. Zephyr 在抓取后执行收臂，要求在 2.5 秒内取得连续三次容差内的关节反馈。三轮
+   要通过正反转反馈，最后确认停车。短流程控制结果要求 `cycles=0 checks=126`。
+4. 感知端查询 `CONTROL_FINISH`，继续发送感知数据直到收到同一会话的控制结果。
+   控制端返回 `pending` 时继续等待，失败结果或超时使本次检查失败。
+5. Linux 关闭摄像头、释放模型并关闭 ivshmem，输出
+   `DUAL_PICK_APPLICATION_PASS`。脚本核对两个窗口、匹配的短流程控制结果、至少 25 秒时长、
    清理及零退出码；board 入口还须 `sync` 成功，才输出独占一行的
    `DUAL_PICK_CI_PASS guest=linux-zephyr`。中间日志和 Zephyr 串口文字不能代替最终结果。
 
@@ -233,10 +230,17 @@ NPU 调用错误、ivshmem 发送失败或丢帧、执行器读写/反馈错误�
 地面行驶、长期稳定性或硬件急停。
 
 本 SD 场景使用板卡类型 `OrangePi-5-Plus-Robot-UART6`，与 StarryOS + Zephyr 场景顺序
-共用同一块板。感知程序、Zephyr 镜像和 CI 脚本须配套更新。Linux 还需为上述
-固定命令配置限定的免密 sudo。board 入口以 `shell_check_steps` 逐步注入短命令。
-双客户机运行目录 `/home/orangepi/robot-ci/aka-rk3588-dual` 独立于单客户机
-`/home/orangepi/robot-ci/aka-rk3588` 与通用 `/home/orangepi/robot/aka-rk3588`。
+共用同一块板。感知程序、Zephyr 镜像和 CI 脚本须配套更新。感知程序的运行目录
+`/home/orangepi/robot-ci/0.2.0/dual/linux` 独立于单客户机
+`/home/orangepi/robot-ci/0.3.0/single` 与通用 `/home/orangepi/robot/aka-rk3588`。
+
+Linux 感知程序需要以 root 权限读取 IVSHMEM 的 PCI capability。该板的 `orangepi`
+账户仅供已有 Linux 客户机 root 权限的维护人员使用。用 `visudo` 在
+`/etc/sudoers.d/robot-ci-020-dual-linux-direct` 配置下列固定命令及参数的免密授权。
+
+```sudoers
+orangepi ALL=(root) NOPASSWD: /home/orangepi/robot-ci/0.2.0/dual/linux/run_dual_pick_ci_once.sh --pick-park --min-fps 28
+```
 
 ## 6. 如需迁移到 eMMC
 

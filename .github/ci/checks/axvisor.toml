@@ -448,3 +448,20 @@ cargo xtask axvisor test board --board orangepi-5-plus-dualguest-robot
 [[check.suite]]
 kind = "axvisor-board"
 board = "orangepi-5-plus-dualguest-robot"
+
+[[check]]
+id = "test-orangepi-5-plus-robot-real-axvisor-starryos"
+impact_targets = ["axvisor:aarch64", "starry:aarch64"]
+name = "Board OrangePi 5 Plus robot UART6 · AxVisor StarryOS guest"
+runner = "board"
+cache_key = ""
+resource_group = "orangepi-5-plus-robot-uart6"
+timeout_minutes = 90
+command = '''
+cargo xtask axvisor test board \
+  --board orangepi-5-plus-robot-real-starry
+'''
+
+[[check.suite]]
+kind = "axvisor-board"
+board = "orangepi-5-plus-robot-real-starry"
