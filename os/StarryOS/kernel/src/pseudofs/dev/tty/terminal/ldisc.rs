@@ -625,6 +625,9 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
     /// the front of the queue. The suffix is a subset of what `take_rx` just
     /// removed, so it always fits next to the remaining stash.
     pub fn push_back_rx(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         assert!(bytes.len() + self.pushback_len <= BUF_SIZE);
         if self.pushback_len > 0 {
             // Keep the newer remainder behind the returned older bytes.
@@ -636,6 +639,13 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         self.pushback[..bytes.len()].copy_from_slice(bytes);
         self.pushback_head = 0;
         self.pushback_len += bytes.len();
+        // The bytes are readable again, so the notification is mandatory: a
+        // waiter that registered while the queue looked empty (between the
+        // chunk take and this pushback) sleeps on `rx_poll_source` and would
+        // otherwise never re-check. Queue state is committed first; the wake
+        // publishes it.
+        let source = self.rx_poll_source();
+        unsafe { source.wake(IoEvents::IN) };
     }
 
     pub fn drain_input(&mut self) -> StarryResult<()> {
