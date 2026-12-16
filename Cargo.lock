@@ -501,6 +501,7 @@ dependencies = [
  "ax-task",
  "axbacktrace",
  "axfs-ng-vfs",
+ "axfs-ramfs",
  "axklib",
  "dma-api",
  "intel-itco-watchdog",

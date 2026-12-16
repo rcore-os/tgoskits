@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "test_framework.h"
 #include <fcntl.h>
+#include <dirent.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <sys/mount.h>
@@ -37,6 +38,21 @@ int main(void)
     CHECK_RET(stat("/sys/class/drm", &st), 0, "/sys/class/drm 应可 stat");
     CHECK(S_ISDIR(st.st_mode), "/sys/class/drm 应是目录");
 
+    DIR *classes = opendir("/sys/class");
+    CHECK(classes != NULL, "enumerate the sysfs class directory");
+    if (classes) {
+        struct dirent *entry;
+        int drm_seen = 0;
+        while ((entry = readdir(classes)) != NULL) {
+            if (!strcmp(entry->d_name, "drm")) {
+                drm_seen = 1;
+                CHECK(entry->d_ino == st.st_ino, "readdir and stat use the same DRM inode");
+            }
+        }
+        CHECK(drm_seen, "DRM subsystem is enumerated");
+        closedir(classes);
+    }
+
     /* card0 必须存在并且是软链 (libudev 的 realpath 要求) */
     CHECK_RET(lstat("/sys/class/drm/card0", &st), 0,
               "/sys/class/drm/card0 应可 lstat");
@@ -57,6 +73,7 @@ int main(void)
     /* 解析后的真实目录里的 dev / uevent 必须可读 */
     CHECK_RET(stat("/sys/class/drm/card0/dev", &st), 0,
               "card0/dev 应可读 (libudev udev_device_new_from_devnum)");
+    CHECK((st.st_mode & 0777) == 0444, "dev attribute is read-only");
     char buf[256];
     CHECK_RET(read_file("/sys/class/drm/card0/dev", buf, sizeof(buf)), 0,
               "card0/dev 内容可读");
