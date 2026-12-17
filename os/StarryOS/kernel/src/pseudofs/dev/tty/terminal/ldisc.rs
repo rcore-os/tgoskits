@@ -465,10 +465,12 @@ enum Processor<R, W> {
 ///
 /// The bytes are removed from the readable queue when taken but kept here so
 /// a short user copy can return its un-delivered suffix to the exact stream
-/// position it came from. Concurrent takes each own one entry — there is no
-/// shared fixed stash to overflow — and an input flush drops the entries, so
-/// a stale commit finds nothing to restore (the flush wins, as in Linux where
-/// consumption runs under `termios_rwsem`).
+/// position it came from. A take holding the stream front is a FIFO barrier:
+/// later input is not handed out until the take commits, so a restored suffix
+/// always precedes later bytes — the same ordering Linux gets by serializing
+/// readers with `atomic_read_lock` / read cookies. An input flush drops the
+/// entries, so a stale commit finds nothing to restore (the flush wins, as in
+/// Linux where consumption runs under `termios_rwsem`).
 struct TakenChunk {
     /// Take id: unique per chunk take, used by `commit_take`.
     id: u64,
@@ -482,8 +484,9 @@ struct TakenChunk {
 pub struct LineDiscipline<R, W> {
     terminal: Arc<Terminal>,
     buf_rx: CachingCons<ReadBuf>,
-    /// Taken chunks in stream order (front = earliest bytes). Readable
-    /// leftovers are served before `buf_rx`, which always holds later input.
+    /// Taken chunks in stream order (front = earliest bytes). Only the front
+    /// is ever serviceable; `buf_rx` is read only when this list is empty, so
+    /// an uncommitted front take blocks every later byte behind it.
     taken: Vec<TakenChunk>,
     /// Last handed-out take id.
     next_take_id: u64,
@@ -602,8 +605,13 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
     }
 
     /// Bytes currently readable: committed leftovers of taken chunks come
-    /// first (they precede fresh input in the stream), then `buf_rx`.
+    /// first (they precede fresh input in the stream), then `buf_rx`. Bytes
+    /// behind an uncommitted take are not readable — the FIFO barrier — so
+    /// the count is zero while a take is in flight.
     fn rx_available(&self) -> usize {
+        if self.take_blocked() {
+            return 0;
+        }
         let leftovers: usize = self
             .taken
             .iter()
@@ -613,35 +621,52 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         leftovers + self.buf_rx.occupied_len()
     }
 
+    /// Whether the stream front is owned by an uncommitted take. While this
+    /// holds, no later byte may be delivered: the take's short user copy could
+    /// still restore an un-delivered suffix that belongs before them.
+    fn take_blocked(&self) -> bool {
+        self.taken.first().is_some_and(|chunk| !chunk.readable)
+    }
+
     /// Takes one chunk of queued input for a user copy and returns it with
     /// its take id. Readable leftovers of earlier takes are served before
     /// fresh input so the stream order holds; the chunk is owned by the
     /// caller until [`Self::commit_take`].
+    ///
+    /// Returns `(0, 0)` when the FIFO barrier blocks the take. Public paths
+    /// gate on [`Self::take_blocked`] first and answer `WouldBlock`, so this
+    /// is defense in depth only.
     fn take_rx(&mut self, buf: &mut [u8]) -> (usize, u64) {
-        if let Some(index) = self
+        if self
             .taken
-            .iter()
-            .position(|chunk| chunk.readable && !chunk.data.is_empty())
+            .first()
+            .is_some_and(|chunk| chunk.readable && !chunk.data.is_empty())
         {
-            let n = buf.len().min(self.taken[index].data.len());
-            let popped: Vec<u8> = self.taken[index].data.drain(..n).collect();
+            let n = buf.len().min(self.taken[0].data.len());
+            let popped: Vec<u8> = self.taken[0].data.drain(..n).collect();
             buf[..n].copy_from_slice(&popped);
             self.next_take_id += 1;
             let id = self.next_take_id;
             // The take owns the popped bytes until its commit; its entry sits
             // right in front of the rest of the source chunk.
             self.taken.insert(
-                index,
+                0,
                 TakenChunk {
                     id,
                     data: popped.into(),
                     readable: false,
                 },
             );
-            if self.taken[index + 1].data.is_empty() {
-                self.taken.remove(index + 1);
+            if self.taken[1].data.is_empty() {
+                self.taken.remove(1);
             }
             return (n, id);
+        }
+        // FIFO barrier: an uncommitted take owns the stream front, and `buf_rx`
+        // always holds later input. Serving it would reorder the stream once
+        // the earlier take restores its un-delivered suffix.
+        if self.take_blocked() {
+            return (0, 0);
         }
         self.next_take_id += 1;
         let id = self.next_take_id;
@@ -663,10 +688,12 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
     /// A missing entry means an input flush (`TCIFLUSH`/`TCSETSF`) already
     /// discarded the chunk — the flush wins, exactly as in Linux where
     /// consumption runs under `termios_rwsem` and cannot be rolled back.
-    /// Returns whether the take was still present. A non-empty restored
-    /// suffix publishes `IoEvents::IN`: a waiter that registered while the
-    /// chunk was in flight (the queue looked empty) must re-check, and the
-    /// queue state is committed before the notification.
+    /// Returns whether the take was still present. Whenever the commit leaves
+    /// readable input — a restored un-delivered suffix, or `buf_rx` exposed by
+    /// the barrier lift — `IoEvents::IN` is published: a waiter that
+    /// registered while the take blocked the stream (the queue looked empty)
+    /// must re-check, and the queue state is committed before the
+    /// notification.
     pub fn commit_take(&mut self, id: u64, delivered: usize) -> bool {
         let Some(index) = self.taken.iter().position(|chunk| chunk.id == id) else {
             return false;
@@ -676,11 +703,15 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         chunk.data.drain(..delivered);
         if chunk.data.is_empty() {
             self.taken.remove(index);
-            return true;
+        } else {
+            chunk.readable = true;
         }
-        chunk.readable = true;
-        let source = self.rx_poll_source();
-        unsafe { source.wake(IoEvents::IN) };
+        // A full-consume commit removes the entry and lifts the FIFO barrier:
+        // later input in `buf_rx` becomes takeable and must wake waiters too.
+        if self.rx_available() > 0 {
+            let source = self.rx_poll_source();
+            unsafe { source.wake(IoEvents::IN) };
+        }
         true
     }
 
@@ -827,6 +858,13 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
     ) -> StarryResult<(usize, u64)> {
         if buf.is_empty() {
             return Ok((0, 0));
+        }
+        // FIFO barrier: an uncommitted take owns the stream front. Waiting is
+        // always correct — the commit that lifts the barrier publishes
+        // `IoEvents::IN` — and it keeps the VMIN=0/VTIME=0 fast path from
+        // reporting "no data" while bytes are merely in flight behind it.
+        if self.take_blocked() {
+            return Err(StarryError::WouldBlock);
         }
         if let Processor::Passive(_, _) = &self.processor {
             if let Processor::Passive(reader, _) = &mut self.processor {
@@ -1778,12 +1816,11 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_takes_commit_out_of_order_without_loss_or_reorder() {
-        // Round-5 review F-006: two concurrent readers can each hold a
-        // 4096-byte chunk in flight. Committing them in any order must never
-        // overflow a shared stash nor reorder the stream — the old fixed
-        // stash asserted on the second pushback (verified panic before this
-        // change).
+    fn take_rx_serializes_behind_in_flight_take() {
+        // Round-6 review F-001: concurrent readers are serialized by the FIFO
+        // barrier, like Linux's `atomic_read_lock`. The second take starts
+        // only after the first commits, which also makes the round-5 shared
+        // stash overflow this test used to pin unreachable.
         let terminal = Arc::new(Terminal::default());
         let (mut ldisc, mut buf_tx) = placeholder_ldisc(&terminal);
 
@@ -1794,12 +1831,12 @@ mod tests {
         let (taken_a, id_a) = ldisc.take_rx(&mut staging_a);
         assert_eq!(taken_a, BUF_SIZE);
         assert_eq!(buf_tx.push_slice(&second), BUF_SIZE);
-        let mut staging_b = vec![0u8; BUF_SIZE];
-        let (taken_b, id_b) = ldisc.take_rx(&mut staging_b);
-        assert_eq!(taken_b, BUF_SIZE);
 
-        // Both copies faulted completely: commit in reverse take order.
-        assert!(ldisc.commit_take(id_b, 0));
+        // The second take is blocked behind A's uncommitted chunk.
+        let mut staging_b = vec![0u8; BUF_SIZE];
+        assert_eq!(ldisc.take_rx(&mut staging_b), (0, 0));
+
+        // A's copy faulted completely: its bytes return before B's.
         assert!(ldisc.commit_take(id_a, 0));
         assert_eq!(ldisc.rx_available(), BUF_SIZE * 2);
 
