@@ -187,7 +187,8 @@ int main(void)
           "faulted packet is consumed, not replayed");
 
     /* 3. Capacity truncation is not an error: a clean short buffer returns
-     * the short count. */
+     * the short count, and recvmsg raises the MSG_TRUNC flag (Linux
+     * packet_recvmsg). */
     char small[8];
     check(send_marked_request(fd, &local, &peer, gateway_ip, 205),
           "queue reply tag 205 for the capacity shortfall");
@@ -195,6 +196,19 @@ int main(void)
     ret = recvfrom(fd, small, sizeof(small), 0, NULL, NULL);
     check(ret == (ssize_t)sizeof(small),
           "capacity shortfall returns the short count");
+    check(send_marked_request(fd, &local, &peer, gateway_ip, 206),
+          "queue reply tag 206 for the truncation flag");
+    struct iovec small_iov;
+    small_iov.iov_base = small;
+    small_iov.iov_len = sizeof(small);
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &small_iov;
+    msg.msg_iovlen = 1;
+    errno = 0;
+    ret = recvmsg(fd, &msg, 0);
+    check(ret == (ssize_t)sizeof(small), "recvmsg capacity shortfall copies 8");
+    check((msg.msg_flags & MSG_TRUNC) != 0,
+          "recvmsg raises MSG_TRUNC on capacity truncation");
 
     close(fd);
     printf("RESULT: %d passed / %d failed\n", passed, failed);
