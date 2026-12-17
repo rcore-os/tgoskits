@@ -530,7 +530,7 @@ impl Starry {
             qemu_test::apply_timeout_scale(&mut qemu);
             return self
                 .app
-                .run_qemu_external_kernel(cargo, qemu, &prepared_starry_elf)
+                .run_qemu_external_kernel(cargo, qemu, &prepared_starry_elf.with_extension("elf"))
                 .await;
         }
         let mut case = prepared_case.case.clone();
