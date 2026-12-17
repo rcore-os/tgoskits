@@ -483,6 +483,7 @@ impl Starry {
             .context("stage ELF for external-kernel runner")?;
         if let Some(external_kernel) = &prepared_case.external_kernel {
             let mut qemu = prepared_case.qemu.clone();
+            qemu.to_bin = false;
             let workspace_root = self.app.workspace_root().to_path_buf();
             let target_dir = self.app.target_dir().to_path_buf();
             let expand = |raw: &str| {
