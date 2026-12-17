@@ -210,6 +210,21 @@ int main(void)
     check(recv_ack_seq(fd, 0) == 8,
           "the peeked datagram is consumed by the real receive");
 
+    /* 5. A zero-length buffer is a capacity truncation, not an error:
+     * recvmsg returns 0 and raises MSG_TRUNC. */
+    check(send_ack_request(fd, 9), "queue ack 9 for the zero-length buffer");
+    struct iovec empty_iov;
+    empty_iov.iov_base = area;
+    empty_iov.iov_len = 0;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &empty_iov;
+    msg.msg_iovlen = 1;
+    errno = 0;
+    ret = recvmsg(fd, &msg, 0);
+    check(ret == 0, "zero-length recvmsg returns 0");
+    check((msg.msg_flags & MSG_TRUNC) != 0,
+          "zero-length recvmsg raises MSG_TRUNC");
+
     close(fd);
     printf("RESULT: %d passed / %d failed\n", passed, failed);
     if (failed == 0) {
