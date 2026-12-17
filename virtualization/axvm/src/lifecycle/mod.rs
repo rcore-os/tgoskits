@@ -2,4 +2,4 @@
 
 pub mod status;
 
-pub use status::{StopReason, VmStatus};
+pub use status::{RunRetirement, StopReason, VmStatus};

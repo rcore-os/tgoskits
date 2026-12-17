@@ -184,7 +184,7 @@ fn owns_device_resources(node: &fdt_edit::Node) -> bool {
 }
 
 /// A disabled ancestor also disables its entire device subtree.
-pub(super) fn node_enabled(fdt: &Fdt, mut id: NodeId) -> bool {
+pub(crate) fn node_enabled(fdt: &Fdt, mut id: NodeId) -> bool {
     loop {
         if let Some(status) = fdt.node(id).and_then(|n| n.get_property("status"))
             && !matches!(status.data.as_slice(), b"okay\0" | b"ok\0")
