@@ -11,7 +11,7 @@ use axdevice::{
 use axvm_types::*;
 
 use crate::{
-    AxVmError, AxVmResult,
+    AxVmError, AxVmResult, VmKey,
     arch::current::{ArchNestedPageTable, ArchVCpu},
     ax_err_type,
     boot::GuestBootDescription,
@@ -23,6 +23,9 @@ use crate::{
 };
 
 pub(crate) mod boot;
+mod host_access;
+pub(crate) use host_access::HostAccess;
+pub use host_access::HostDmaBlocker;
 pub(crate) mod memory;
 pub(crate) mod prepare;
 pub(crate) mod stage2;
@@ -74,10 +77,11 @@ pub(crate) struct AxVMResources {
     pub(crate) vcpu_list: Option<Box<[Option<VCpu>]>>,
     pub(crate) devices: Option<Arc<DeviceRuntime>>,
     pub(crate) interrupt_controller: Option<Arc<dyn axdevice_base::VirtualInterruptController>>,
-    pub(crate) address_layout: Option<VmAddressLayout>,
     pub(crate) boot_description: GuestBootDescription,
     pub(crate) device_plan: Arc<crate::arch::current::ArchVmPlan>,
     pub(crate) boot_leases: Vec<MappingLease>,
+    pub(crate) address_layout: Option<VmAddressLayout>,
+    pub(crate) host_access: Option<HostAccess>,
 }
 
 impl AxVMResources {
@@ -104,10 +108,11 @@ impl AxVMResources {
             vcpu_list: None,
             devices: None,
             interrupt_controller: None,
-            address_layout: None,
             boot_description: GuestBootDescription::none(),
             device_plan: Arc::new(device_plan),
             boot_leases: Vec::new(),
+            address_layout: None,
+            host_access: None,
         })
     }
 
@@ -132,6 +137,7 @@ impl AxVMResources {
         self.vcpu_list = None;
         self.interrupt_controller = None;
         self.address_layout = None;
+        self.host_access = None;
         let root = self.stage2_remap.prepare_root(
             self.nested_paging.levels,
             self.boot_leases
@@ -196,7 +202,7 @@ impl VMMemoryRegion {
 
 /// Construction state. It is moved into one control owner and is never shared.
 pub(crate) struct AxVM {
-    id: VMId,
+    key: VmKey,
     name: String,
     config: AxVMConfig,
     pub(crate) resources: AxVMResources,
@@ -205,7 +211,11 @@ pub(crate) struct AxVM {
 }
 
 impl AxVM {
-    pub(crate) fn new(mut config: AxVMConfig, ports: RuntimeAccessPorts) -> AxVmResult<Self> {
+    pub(crate) fn new(
+        key: VmKey,
+        mut config: AxVMConfig,
+        ports: RuntimeAccessPorts,
+    ) -> AxVmResult<Self> {
         let placements = prepare::vcpus::VcpuPlacement::plan(&config.phys_cpu_ls)?;
         let fw_cfg_payload = Arc::new(FwCfgPayloadSlot::new());
         let mut resources = crate::arch::current::CurrentArch::create_vm_resources(
@@ -215,7 +225,7 @@ impl AxVM {
         )?;
         resources.vcpu_placements = placements;
         Ok(Self {
-            id: config.id(),
+            key,
             name: config.name(),
             config,
             resources,
@@ -225,7 +235,10 @@ impl AxVM {
     }
 
     pub(crate) const fn id(&self) -> VMId {
-        self.id
+        self.key.vm_id()
+    }
+    pub(crate) const fn key(&self) -> VmKey {
+        self.key
     }
     pub(crate) fn name(&self) -> String {
         self.name.clone()
@@ -235,6 +248,12 @@ impl AxVM {
     }
     pub(crate) fn config_mut(&mut self) -> &mut AxVMConfig {
         &mut self.config
+    }
+    pub(crate) fn host_dma_blocker(&self) -> Option<HostDmaBlocker> {
+        match &self.resources.host_access {
+            Some(access) => access.dma_blocker(),
+            None => Some(HostDmaBlocker::UnpreparedAddressSpace),
+        }
     }
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn uses_host_profile(&self) -> bool {
@@ -304,7 +323,7 @@ impl AxVM {
     ) -> AxVmResult<R> {
         read(self.resources.planned_devices().graph())
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "loongarch64")]
     pub(crate) fn set_guest_device_tree(
         &mut self,
         address: GuestPhysAddr,
@@ -394,7 +413,11 @@ impl AxVM {
         MappingLease::new(GuestRange::new(guest, size)?, flags, backing, 0)
     }
 
-    pub(crate) fn prepare_memory_layout(&mut self) -> AxVmResult<PreparedMemoryLayout> {
+    pub(crate) fn prepare_memory_layout(
+        &mut self,
+        source: &axvmconfig::VMKernelConfig,
+        initial_ramdisk_len: Option<usize>,
+    ) -> AxVmResult<PreparedMemoryLayout> {
         if self.resources.boot_leases.is_empty() {
             // Image copies use the leases directly. The architecture installs
             // the complete set once, when preparing the new run's devices.
@@ -426,9 +449,13 @@ impl AxVM {
                 "previous handoff is still active",
             ));
         }
-        let layout = PreparedMemoryLayout::new(self.memory_regions())?;
+        let mut layout = PreparedMemoryLayout::new(self.memory_regions())?;
         let main = layout.main_memory();
-        boot::BootImagePlan::new(main.gpa, main.is_identical()).apply_to_config(&mut self.config);
+        layout.ramdisk = boot::BootImagePlan::new(main.gpa, main.is_identical()).apply_to_config(
+            &mut self.config,
+            source,
+            initial_ramdisk_len,
+        )?;
         Ok(layout)
     }
 

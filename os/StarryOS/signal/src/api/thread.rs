@@ -370,7 +370,7 @@ impl ThreadSignalManager {
                 fpstate,
             )
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = fpstate;
         #[cfg(not(target_arch = "x86_64"))]
         let aligned_sp = {
@@ -380,9 +380,9 @@ impl ThreadSignalManager {
             frame_address & !(layout.align() - 1)
         };
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let mut ucontext = UContext::new(uctx, prepared.restore_blocked);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let ucontext = UContext::new(uctx, prepared.restore_blocked);
         #[cfg(target_arch = "x86_64")]
         {
@@ -391,6 +391,8 @@ impl ThreadSignalManager {
                 return SignalOSAction::CoreDump;
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        ucontext.set_fpstate(&fpstate);
         let frame_ptr = aligned_sp as *mut SignalFrame;
         if frame_ptr
             .vm_write(
@@ -551,23 +553,32 @@ impl ThreadSignalManager {
 
         #[cfg(target_arch = "x86_64")]
         let restored_fpstate = crate::arch::SignalFpState::restore(vm, frame.ucontext.fpstate())?;
+        #[cfg(target_arch = "aarch64")]
+        let restored_fpstate = frame.ucontext.fpstate()?;
 
         // RISC-V mcontext restores every user-visible register. Preserve the
         // live kernel-owned sstatus instead of copying it from the user stack.
+        #[cfg(target_arch = "riscv64")]
+        frame.ucontext.mcontext.restore(uctx);
         #[cfg(not(target_arch = "riscv64"))]
         {
-            *uctx = frame.uctx;
+            // Validate the candidate before publishing any frame state.
+            let mut restored = frame.uctx;
+            #[cfg(target_arch = "aarch64")]
+            frame.ucontext.mcontext.restore(&mut restored)?;
+            #[cfg(not(target_arch = "aarch64"))]
+            frame.ucontext.mcontext.restore(&mut restored);
+            *uctx = restored;
         }
-        frame.ucontext.mcontext.restore(uctx);
 
         *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
         if frame.used_sigaltstack != 0 {
             self.leave_stack();
         }
         self.possibly_has_signal.store(true, Ordering::Release);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         return Ok(restored_fpstate);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         Ok(())
     }
 

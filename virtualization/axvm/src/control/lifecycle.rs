@@ -10,7 +10,7 @@ use std::{
 
 use super::{Confirmation, Owner, RunState};
 use crate::{
-    AxVmError, AxVmResult, OperationId, RunId, VmStatus,
+    AxVmError, AxVmResult, OperationId, RunId, RunRetirement, VmStatus,
     arch::current::{self, CurrentArch},
     architecture::ArchOps,
     guest_memory::{CommittedRam, DecodeMemory, GuestMemoryPort, MemoryRevision},
@@ -18,6 +18,9 @@ use crate::{
     runtime::vcpus::{VcpuCommand, VcpuEvent},
     services::{DevicePorts, RunServices, RunSignalWorker, RunSignals},
 };
+
+#[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
+mod tests;
 
 impl Owner {
     pub(super) fn prepare_run(
@@ -32,7 +35,9 @@ impl Owner {
         signals.bind_control(Arc::downgrade(&self.shared));
         self.vm.replace_access_ports(ports.access_ports());
         self.vm.clear_boot_payload();
-        let memory = self.vm.prepare_memory_layout()?;
+        let memory = self
+            .vm
+            .prepare_memory_layout(&self.boot.config().kernel, self.boot.initial_ramdisk_len())?;
         let revision = MemoryRevision {
             run: id,
             sequence: 1,
@@ -42,7 +47,7 @@ impl Owner {
         let committed = CommittedRam::from_leases(revision, &self.vm.resources.boot_leases)?;
         self.boot
             .clone()
-            .load_images(memory.main_memory().clone(), &mut self.vm, &*self.images)?;
+            .load_images(&memory, &mut self.vm, &*self.images)?;
         self.vm.prepare()?;
         // Image and device preparation may cache data beyond the loaded images,
         // including BSS and early stacks. Retire those aliases before the next
@@ -96,7 +101,6 @@ impl Owner {
             services,
             architecture,
             admission: Arc::new(AtomicBool::new(false)),
-            physical_dma_possible: false,
             committed,
             decode,
             participants: BTreeMap::new(),
@@ -107,6 +111,7 @@ impl Owner {
             joined_activations: vec![0; count],
             topology,
             failure: None,
+            retained_halt_started: false,
             pending_memory: None,
             memory_operation: None,
             retired_entries: 0,
@@ -117,6 +122,9 @@ impl Owner {
     }
 
     pub(super) fn start(&mut self, operation: OperationId) -> AxVmResult<RunId> {
+        // A guest shutdown may retain a stopped run whose physical devices
+        // still own its backing. It must not start another activation.
+        self.require_host_dma_quiescence()?;
         if self.run.is_none() {
             let generation = next_generation(&mut self.run_generation, "VM run")?;
             let id = RunId::new(self.shared.key(), generation);
@@ -126,6 +134,12 @@ impl Owner {
                 Arc::downgrade(&self.shared),
                 self.cpu_freq_backend.clone(),
             );
+            // Publish a non-stopped snapshot before provisioning replacement
+            // backends; lifecycle observers must not close their new generation
+            // using the previous run's Stopped state.
+            self.run_retirement = None;
+            self.state = VmStatus::Ready;
+            self.publish();
             if let Err(error) = self.prepare_run(id, signals, ports) {
                 self.record_failure(error.clone());
                 return Err(error);
@@ -148,26 +162,11 @@ impl Owner {
         match RunSignalWorker::start(run.signals.clone()) {
             Ok(worker) => run.worker = Some(worker),
             Err(error) => {
-                return match self.stop(operation) {
-                    Ok(()) => Err(error),
-                    Err(cleanup) => Err(AxVmError::lifecycle_rollback(
-                        "start VM signal worker",
-                        error,
-                        cleanup,
-                    )),
-                };
+                return Err(self.rollback_start(operation, "start VM signal worker", error));
             }
         }
         if let Err(error) = CurrentArch::enter_runtime(&mut self.vm, &run.signals) {
-            return match self.stop(operation) {
-                Ok(()) => Err(error),
-                Err(cleanup) => {
-                    let failure =
-                        AxVmError::lifecycle_rollback("start IRQ runtime", error, cleanup);
-                    self.record_failure(failure.clone());
-                    Err(failure)
-                }
-            };
+            return Err(self.rollback_start(operation, "start IRQ runtime", error));
         }
         self.last_run = Some(id);
         self.last_stop_reason = None;
@@ -179,13 +178,12 @@ impl Owner {
                 instances.push(self.spawn_vcpu(cpu, operation, None)?);
             }
             self.wait_confirm(operation, &instances, Confirmation::Started)?;
+            #[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
+            tests::after_start(self)?;
             self.resume_participants(operation)?;
             let run = self.run.as_mut().expect("started run");
             run.signals
                 .set_poll_owner(instances.first().map(|instance| instance.vcpu_id))?;
-            // A physical device can start DMA on the first guest instruction,
-            // even if a later wakeup fails.
-            run.physical_dma_possible = self.vm.resources.planned_devices().has_host_passthrough();
             run.admission.store(true, Ordering::Release);
             for member in run.participants.values() {
                 run.signals
@@ -195,21 +193,47 @@ impl Owner {
             Ok(())
         })();
         if let Err(error) = result {
-            let cleanup = self.stop(operation);
-            if let Err(cleanup) = cleanup {
-                self.record_failure(cleanup);
-            }
-            return Err(error);
+            return Err(self.rollback_start(operation, "start vCPUs", error));
         }
         self.state = VmStatus::Running;
         self.publish();
         Ok(id)
     }
 
+    fn rollback_start(
+        &mut self,
+        operation: OperationId,
+        context: &'static str,
+        error: AxVmError,
+    ) -> AxVmError {
+        // A failed startup still owns its tasks and interrupt producers. The
+        // DMA gate prevents reclamation, never execution rollback, including
+        // a run already marked Failed by a startup event.
+        match self.shutdown_run(operation) {
+            Ok(RunRetirement::Released) => error,
+            Ok(RunRetirement::Retained { .. }) => {
+                self.record_failure(error.clone());
+                error
+            }
+            Err(cleanup) => {
+                let failure = AxVmError::lifecycle_rollback(context, error, cleanup);
+                self.record_failure(failure.clone());
+                failure
+            }
+        }
+    }
+
     pub(super) fn pause(&mut self, operation: OperationId) -> AxVmResult {
         if self.state == VmStatus::Paused {
             return Ok(());
         }
+        self.require_host_dma_quiescence()?;
+        self.pause_run(operation)
+    }
+
+    // Quiesce CPU and modeled producers without claiming physical DMA is idle.
+    // Callers must enforce DMA policy before revoking mappings or backing.
+    pub(super) fn pause_run(&mut self, operation: OperationId) -> AxVmResult {
         self.state = VmStatus::Pausing;
         self.publish();
         let quiet = self.park_participants(operation).and_then(|()| {
@@ -290,36 +314,76 @@ impl Owner {
         Ok(())
     }
 
-    pub(super) fn stop(&mut self, operation: OperationId) -> AxVmResult {
-        let result = self.stop_run(operation);
-        if let Err(error) = &result {
-            self.record_failure(error.clone());
-        }
-        result
-    }
-
-    pub(super) fn require_dma_quiescence(&self, operation: &'static str) -> AxVmResult {
-        if self
-            .run
-            .as_ref()
-            .is_some_and(|run| run.physical_dma_possible)
-        {
-            return Err(AxVmError::unsupported(
-                operation,
-                "passthrough DMA quiescence is unconfirmed",
-            ));
+    pub(super) fn require_host_dma_quiescence(&self) -> AxVmResult {
+        // Host assignments do not participate in DeviceLifecycle yet. An empty
+        // lifecycle-device list therefore cannot prove their DMA has stopped.
+        // Keep the running owner and its backing intact on policy rejection.
+        if let Some(blocker) = self.host_dma_blocker() {
+            return Err(blocker.into_error("quiesce VM devices"));
         }
         Ok(())
     }
 
-    fn stop_run(&mut self, operation: OperationId) -> AxVmResult {
-        // Internal stops (faults and start rollback) also retain the entire
-        // run on failure, but must freeze admission via record_failure.
-        self.require_dma_quiescence("retire VM run")?;
-        self.last_stop_reason
-            .get_or_insert(crate::StopReason::Clean);
-        self.shared.publish_run_services(None);
+    fn host_dma_blocker(&self) -> Option<crate::vm::HostDmaBlocker> {
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|run| self.last_run == Some(run.id))
+        {
+            self.vm.host_dma_blocker()
+        } else {
+            None
+        }
+    }
+
+    /// Management requests must be rejected before changing a live DMA owner.
+    pub(super) fn stop(&mut self, operation: OperationId) -> AxVmResult {
+        self.require_host_dma_quiescence()?;
+        self.shutdown_run(operation).map(|_| ())
+    }
+
+    /// Guest exits and startup rollback must stop execution even when direct
+    /// access prevents releasing memory. Only a released run can be restarted.
+    pub(super) fn shutdown_run(&mut self, operation: OperationId) -> AxVmResult<RunRetirement> {
+        let result = self.retire_run(operation);
+        match &result {
+            Ok(retirement) => self.run_retirement = Some(*retirement),
+            Err(error) => self.record_failure(error.clone()),
+        }
+        result
+    }
+
+    fn retire_run(&mut self, operation: OperationId) -> AxVmResult<RunRetirement> {
+        let blocker = self.host_dma_blocker();
+        if let Some(blocker) = blocker {
+            #[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
+            tests::before_retained_shutdown(self);
+            // Only an earlier halt can leave architecture teardown incomplete.
+            // Failure during another operation still needs its execution stopped.
+            if self.state == VmStatus::Failed
+                && self
+                    .run
+                    .as_ref()
+                    .expect("physical DMA run")
+                    .retained_halt_started
+            {
+                return Err(self.last_failure.clone().unwrap_or_else(|| {
+                    AxVmError::invalid_state("shut down guest", "run has failed")
+                }));
+            }
+            if self.state == VmStatus::Stopped {
+                return Ok(RunRetirement::Retained { blocker });
+            }
+            self.run
+                .as_mut()
+                .expect("physical DMA run")
+                .retained_halt_started = true;
+        } else {
+            self.last_stop_reason
+                .get_or_insert(crate::StopReason::Clean);
+        }
         if self.run.is_none() {
+            self.shared.publish_run_services(None);
             if let Some(ports) = &self.preparing_ports {
                 ports.close();
                 ports.suspend()?;
@@ -333,8 +397,62 @@ impl Owner {
             }
             self.vm.resources.stage2_remap.retire_stopped_bars()?;
             self.state = VmStatus::Stopped;
-            return Ok(());
+            return Ok(RunRetirement::Released);
         }
+        self.halt_run(operation)?;
+        if blocker.is_none() {
+            self.retire_failed_memory_update()?;
+            self.invalidate_root(self.vm.resources.nested_paging)?;
+            self.vm.resources.stage2_remap.retire_stopped_bars()?;
+            self.run
+                .as_ref()
+                .expect("retire stopped memory")
+                .services
+                .memory()
+                .retire()?;
+            // Dynamic grants belong to this run. Clear their translations
+            // while the run still retains every backing, before dropping it.
+            self.vm.resources.stage2_remap.clear_stopped()?;
+            let resources = &self.vm.resources;
+            if resources.boot_leases.iter().any(|lease| lease.exclusive()) {
+                for lease in &resources.boot_leases {
+                    // SAFETY: no physical device was exposed to the guest. All
+                    // vCPUs and software devices retired, the old root was
+                    // invalidated on every execution CPU and is now empty.
+                    // The host owner drains coherent lines before reopening WB.
+                    unsafe { lease.restore_host_access()? };
+                }
+            }
+        }
+        let run = self.run.as_mut().expect("close stopped run");
+        run.ports.close();
+        // Execution and its producers are quiet even when DMA still owns VM backing.
+        for lease in &mut run.exclusive_cpus {
+            if let Some(owned) = lease {
+                owned
+                    .release()
+                    .map_err(|error| AxVmError::host("release retired vCPU CPU", error))?;
+                *lease = None;
+            }
+        }
+        self.state = VmStatus::Stopped;
+        if let Some(blocker) = blocker {
+            // Keep the run, page tables, DMA backing and IVC mappings until reset.
+            info!(
+                "VM[{}] guest execution stopped; retaining physical device resources until host \
+                 reset",
+                self.vm.id()
+            );
+            Ok(RunRetirement::Retained { blocker })
+        } else {
+            self.run = None;
+            Ok(RunRetirement::Released)
+        }
+    }
+
+    /// Closes execution and joins its owners without releasing guest memory.
+    fn halt_run(&mut self, operation: OperationId) -> AxVmResult {
+        self.shared.publish_run_services(None);
         // Retire the exact run generation before teardown. If a later teardown
         // step fails, this retired run must still be unable to influence host
         // CPU-frequency policy. The binding is released from `close()` once
@@ -405,43 +523,6 @@ impl Owner {
         if let Some(error) = failure {
             return Err(error);
         }
-        self.retire_failed_memory_update()?;
-        self.invalidate_root(self.vm.resources.nested_paging)?;
-        self.vm.resources.stage2_remap.retire_stopped_bars()?;
-        self.run
-            .as_ref()
-            .expect("retire stopped memory")
-            .services
-            .memory()
-            .retire()?;
-        // Dynamic grants belong to this run. Clear their translations
-        // while the run still retains every backing, before dropping it.
-        self.vm.resources.stage2_remap.clear_stopped()?;
-        let resources = &self.vm.resources;
-        if resources.boot_leases.iter().any(|lease| lease.exclusive()) {
-            for lease in &resources.boot_leases {
-                // SAFETY: no physical device was exposed to the guest. All
-                // vCPUs and software devices retired, the old root was
-                // invalidated on every execution CPU and is now empty.
-                // The host owner drains coherent lines before reopening WB.
-                unsafe { lease.restore_host_access()? };
-            }
-        }
-        self.shared.publish_run_services(None);
-        // Device routes, decode views and workers are now quiet. New starts
-        // prepare fresh controllers and fresh ports for another RunId.
-        let run = self.run.as_mut().expect("close stopped run");
-        run.ports.close();
-        for lease in &mut run.exclusive_cpus {
-            if let Some(owned) = lease {
-                owned
-                    .release()
-                    .map_err(|error| AxVmError::host("release retired vCPU CPU", error))?;
-                *lease = None;
-            }
-        }
-        self.run = None;
-        self.state = VmStatus::Stopped;
         Ok(())
     }
 }

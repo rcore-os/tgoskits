@@ -13,6 +13,7 @@ use crate::{AxVmResult, ax_err_type};
 pub struct PreparedMemoryLayout {
     main_memory: VMMemoryRegion,
     regions: Vec<VMMemoryRegion>,
+    pub(crate) ramdisk: Option<super::boot::RamdiskPlacement>,
 }
 
 impl PreparedMemoryLayout {
@@ -24,6 +25,7 @@ impl PreparedMemoryLayout {
         Ok(Self {
             main_memory,
             regions,
+            ramdisk: None,
         })
     }
 

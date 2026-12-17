@@ -166,6 +166,7 @@ impl VmDevicePlan {
         Ok(Self { graph })
     }
 
+    #[cfg(test)]
     pub(crate) fn has_host_passthrough(&self) -> bool {
         // Forwarded I/O ports can control a physical device without adding
         // a stage-2 mapping. An explicit host mapping also grants access.

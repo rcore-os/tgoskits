@@ -64,14 +64,29 @@ impl Owner {
             None => committed.with_revision(revision),
         };
         let resources = &self.vm.resources;
+        if let Some(MemoryUpdate::Map(lease)) = update
+            && resources.host_access.as_ref().is_some_and(|access| {
+                access.overlaps_pending(lease.range.start, lease.range.length)
+            })
+        {
+            return Err(AxVmError::resource_conflict(
+                "guest mapping",
+                "new lease overlaps deferred host mappings",
+            ));
+        }
         let mut devices = Vec::new();
-        if let Some(layout) = &resources.address_layout {
-            devices.extend(layout.mappings().iter().map(|mapping| LinearMapping {
-                guest: mapping.gpa,
-                host: mapping.hpa,
-                size: mapping.size,
-                flags: mapping.flags,
-            }));
+        if let Some(access) = &resources.host_access {
+            devices.extend(
+                access
+                    .installed_mappings()
+                    .iter()
+                    .map(|mapping| LinearMapping {
+                        guest: mapping.gpa,
+                        host: mapping.hpa,
+                        size: mapping.size,
+                        flags: mapping.flags,
+                    }),
+            );
         }
         // The live table is evidence only. Build both the expected and the
         // replacement views exclusively from retained owners.
@@ -206,8 +221,10 @@ impl Owner {
         // and backing owner. Physical DMA can keep using those addresses while
         // the CPU owners install the new root. Revocation still needs a driver
         // or IOMMU quiescence capability; CPU stop is not evidence of DMA stop.
-        if matches!(&update, MemoryUpdate::Unmap(_)) {
-            self.require_dma_quiescence("update guest memory")?;
+        if matches!(&update, MemoryUpdate::Unmap(_))
+            && let Some(blocker) = self.vm.host_dma_blocker()
+        {
+            return Err(blocker.into_error("update guest memory"));
         }
         let bars = self.vm.resources.stage2_remap.freeze()?;
         let prepared = self.prepare_memory_update(Some(&update), expected, &bars)?;
@@ -243,7 +260,9 @@ impl Owner {
             return Err(self.transition_error(VmStatus::Paused, "update memory"));
         }
         if was_running {
-            self.pause(operation)?;
+            // update_memory rejected physical revocation before this point;
+            // additive mappings retain all translations and backing used by DMA.
+            self.pause_run(operation)?;
         } else if was_ready {
             let run = self.run.as_ref().expect("quiesce prepared devices");
             let quiet = run.ports.suspend().and_then(|()| {

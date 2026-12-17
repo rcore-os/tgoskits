@@ -76,7 +76,7 @@ flowchart TD
 
 ## 3. 运行入口与边界
 
-资源由同一目录上层的测例配置消费：`virtualization/axvm/tests/vcpu-runtime/guest-builds.toml` 的 `host_prepare` 调用 `python3 virtualization/axvm/tests/guests/virq/prepare.py`，`host-initramfs.toml` 把 `<target>/axbuild/axvm/vcpu-runtime/resources` 装成宿主内存根，并把 `<target>/axbuild/axvm/vcpu-runtime/vm.toml` 连同镜像打包进 `/guest/builtin/configs` 与 `/guest/builtin/images`。运行入口是 `cargo xtask ktest qemu -p axvm --test vcpu_runtime --arch aarch64 --config virtualization/axvm/tests/vcpu-runtime/build-aarch64-unknown-none-softfloat.toml --qemu-config virtualization/axvm/tests/vcpu-runtime/qemu-aarch64.toml`。
+[AArch64 运行配置](../../vcpu-runtime/aarch64/) 中的 `guest-builds.toml` 通过 `host_prepare` 调用 `prepare.py`。`host-initramfs.toml` 将生成的测试数据、VM 配置与镜像打包进宿主内存根。构建依赖就绪后，按 [vCPU 运行时测试](../../vcpu-runtime/README.md) 中的 AArch64 命令运行。
 
 判定归 axtest：宿主内核的测试目标读 `/tests/vcpu-runtime.toml` 与 `/guest/builtin/configs/vm-2.toml` 建立客户机、投递中断、比对 mailbox，并在结束时由 `run_kernel_tests()` 输出 `AXTEST_SUITE_OK`，任何失败用例都会让内核以 `AXTEST_SUITE_FAIL` 结束。本目录只负责让这些资源存在且自洽：它不启动宿主、不重试投递、也不把“没有报错”当作通过。
 

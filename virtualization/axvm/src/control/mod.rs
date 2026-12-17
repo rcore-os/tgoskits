@@ -64,9 +64,6 @@ struct RunState {
     services: Arc<RunServices>,
     architecture: Arc<<CurrentArch as ArchOps>::Entry>,
     admission: Arc<AtomicBool>,
-    // Sticky across pause, failed updates and vCPU exit. None of those
-    // transitions proves a device stopped using guest physical memory.
-    physical_dma_possible: bool,
     /// Sole source of RAM grants and the published translation revision.
     committed: CommittedRam,
     decode: Arc<DecodeMemory>,
@@ -78,6 +75,7 @@ struct RunState {
     joined_activations: Vec<u64>,
     topology: Vec<(usize, u64)>,
     failure: Option<AxVmError>,
+    retained_halt_started: bool,
     pending_memory: Option<memory::PreparedMemoryUpdate>,
     memory_operation: Option<OperationId>,
     retired_entries: u64,
@@ -158,6 +156,7 @@ struct Owner {
     current_operation: Option<OperationId>,
     last_failure: Option<AxVmError>,
     last_stop_reason: Option<crate::StopReason>,
+    run_retirement: Option<crate::RunRetirement>,
     deferred: VecDeque<ControlMessage>,
     guest_stop: Option<RunId>,
     preparing_ports: Option<Arc<DevicePorts>>,
@@ -186,7 +185,7 @@ pub(crate) fn run(
         Arc::downgrade(&shared),
         plan.cpu_freq_backend.clone(),
     );
-    let vm = match AxVM::new(plan.config, ports.access_ports()) {
+    let vm = match AxVM::new(shared.key(), plan.config, ports.access_ports()) {
         Ok(vm) => vm,
         Err(error) => {
             // The port bound this first run generation before AxVM accepted
@@ -212,6 +211,7 @@ pub(crate) fn run(
         current_operation: Some(creation.id()),
         last_failure: None,
         last_stop_reason: None,
+        run_retirement: None,
         deferred: VecDeque::new(),
         guest_stop: None,
         preparing_ports: Some(ports.clone()),
@@ -242,7 +242,7 @@ pub(crate) fn run(
                         owner.guest_stop = None;
                         drop(observer);
                         completion.accept();
-                        let result = owner.stop(completion.id());
+                        let result = owner.shutdown_run(completion.id()).map(|_| ());
                         owner.finish(result, completion);
                     }
                     Err(error) => {
@@ -273,13 +273,12 @@ pub(crate) fn run(
 
 impl Owner {
     fn command(&mut self, command: Command, exit: &ControlExit) -> bool {
-        // Reject administrative requests before changing the published state,
-        // stop reason or admission. A guest reset must not be acknowledged
-        // as stopped unless this generation can actually be retired.
+        // Reject management requests before changing a live DMA owner's state.
+        // Nonreturning guest resets instead stop execution and retain backing.
         if matches!(
-            command,
-            Command::Stop(..) | Command::Reset(_) | Command::Destroy(_)
-        ) && let Err(error) = self.require_dma_quiescence("retire VM run")
+            &command,
+            Command::Stop(..) | Command::Reset(..) | Command::Destroy(..)
+        ) && let Err(error) = self.require_host_dma_quiescence()
         {
             command.reject(error);
             return false;
@@ -338,13 +337,17 @@ impl Owner {
                     || self.run.as_ref().is_none_or(|current| current.id != run)
                 {
                     completion.finish(Err(AxVmError::OperationCancelled { operation }));
-                } else if let Err(error) = self.require_dma_quiescence("reset guest") {
-                    completion.finish(Err(error));
                 } else {
                     // A reset guest must leave before stop can join it. Reply
                     // only after this FIFO command validates the original run.
+                    self.last_stop_reason = Some(crate::StopReason::GuestReset);
                     completion.finish(Ok(GuestReply::Stopped));
-                    let result = self.stop(operation).and_then(|()| self.start(operation));
+                    let result =
+                        self.shutdown_run(operation)
+                            .and_then(|retirement| match retirement {
+                                crate::RunRetirement::Released => self.start(operation).map(|_| ()),
+                                crate::RunRetirement::Retained { .. } => Ok(()),
+                            });
                     if let Err(error) = result {
                         self.last_failure = Some(error);
                     }

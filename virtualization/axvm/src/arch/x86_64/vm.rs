@@ -10,7 +10,7 @@ use crate::{
     config::*,
     layout::*,
     vm::{
-        prepare::{device_plan::*, devices::*, vcpus::*, *},
+        prepare::{address_space::HostMappingInstall, device_plan::*, devices::*, vcpus::*, *},
         *,
     },
 };
@@ -59,7 +59,8 @@ impl X86_64Arch {
     }
 
     pub(crate) fn init_vm(vm: &mut AxVM) -> AxVmResult {
-        let vm_id = vm.id();
+        let key = vm.key();
+        let vm_id = key.vm_id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
             let devices = PreparedDevices::build_planned(resources, ports)?;
@@ -82,16 +83,21 @@ impl X86_64Arch {
                     std::sync::Arc::clone(&binding),
                 )))
             })?;
+            // Defer implicit mappings only if there are no explicit assignments.
+            let install = if config.pass_through_devices().is_empty()
+                && config.pass_through_addresses().is_empty()
+                && config.pass_through_ports().is_empty()
+            {
+                HostMappingInstall::OnFirstFault
+            } else {
+                HostMappingInstall::Immediate
+            };
             resources.prepare_guest_address_space(
-                vm_id,
+                key,
                 config,
                 &ARCH_OWNED_REGIONS,
-                &devices
-                    .devices()
-                    .direct_mappings()
-                    .iter()
-                    .map(|(_, mapping)| *mapping)
-                    .collect::<std::vec::Vec<_>>(),
+                devices.devices(),
+                install,
             )?;
             resources.map_arch_address_space()?;
             let intercepted_ports = resources.resolved_port_intercepts()?;
@@ -183,6 +189,19 @@ fn plan_devices(
         )
         .with_dependency(controller_id.clone()),
     ];
+    let ovmf = matches!(
+        config.boot_policy(),
+        GuestBootPolicy::AdjustKernelForBootProtocol {
+            protocol: axvmconfig::VMBootProtocol::Uefi,
+        }
+    );
+    if ovmf {
+        // Q35 has no virtual TPM. Keep firmware discovery off the host TPM.
+        nodes.push(DeviceNodeSpec::virtual_device(
+            DeviceNodeId::new("unassigned-tpm")?,
+            super::unassigned_mmio_model(0xfed4_0000, 0x1_0000),
+        ));
+    }
     for port in config.pass_through_ports() {
         let id = DeviceNodeId::new(std::format!("host-port-{:x}", port.base))?;
         nodes.push(DeviceNodeSpec::forwarded_host_device(
@@ -206,7 +225,7 @@ fn plan_devices(
         nodes,
         &[],
         super::resource_pools::create(config)?,
-        super::pci_config::provider()?,
+        super::pci_config::provider(ovmf)?,
     )?))
 }
 
