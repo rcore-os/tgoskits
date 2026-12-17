@@ -10,9 +10,46 @@
 
 测试机需要可运行仓库的 `cargo board`、`cargo xtask` 命令，以及安装了 `pexpect` 的 Python 3。以下启动命令均在仓库根目录的交互式终端执行。将 `<board-type>`、`<board-server>`、`<board-port>` 替换为实际板型、服务器地址和端口。两次启动需使用同一块物理板。
 
-本用例按 RK3588 Orange Pi 5 Plus 的八核 eMMC 布局配置。裸机从 U-Boot 的 `mmc 0:1` 读取 `/Image`、`/uInitrd` 和 `/dtb/rockchip/rk3588-orangepi-5-plus.dtb`，使用 `mmc 0:2` 作为根分区。客户机使用已有的 `/guest/linux/orangepi-5-plus` 内核和直通的 `/dev/mmcblk0p2` 根分区。两份内核应为同一构建。
+本用例按 RK3588 Orange Pi 5 Plus 的八核 eMMC 布局配置。裸机和八核客户机都使用 `/componentized-kernel/guest/linux/6.1.99-rockchip-rk3588`，确保比较两侧使用同一份内核。两侧按顺序使用同一个 Ubuntu 根分区 `/dev/mmcblk0p2`，客户机通过 eMMC 直通访问。本板 eMMC 使用 `/mmc@fe2e0000`，配置中禁用的 `/mmc@fe2c0000` 对应可移动 SD 卡槽。
 
-### 1.2 板端测试文件
+### 1.2 板端启动文件
+
+[裸机启动脚本](boot-native.py) 从 U-Boot 的 `mmc 0:2`（Linux 中的 `/dev/mmcblk0p2`）加载以下三个文件。[八核客户机配置](linux-smp8-native-cpufreq.toml) 通过 `kernel_path` 引用其中的内核。
+
+```text
+/componentized-kernel/guest/
+├── linux/6.1.99-rockchip-rk3588
+├── uInitrd
+└── dtb/rk3588-orangepi-5-plus.dtb
+```
+
+已部署的板卡跳过下面的复制步骤。在新板卡上先通过原生 Ubuntu 的 root Shell 准备这些文件，再运行本用例。以下示例适用于启动分区挂载在 `/boot` 的布局。用 `findmnt` 确认来源为 `/dev/mmcblk0p1`，若挂载点不同，请调整 `boot`。用 `uname -r` 确认原生内核为 `6.1.99-rockchip-rk3588`。
+
+```sh
+boot=/boot
+findmnt -no SOURCE -T "$boot/Image"
+uname -r
+```
+
+从启动分区复制同一套内核、初始内存盘和设备树。已有同名文件时保留原文件，`cmp` 逐一核对内容。若出现差异，先核对板卡和内核构建，避免混用不同版本的启动文件。
+
+```sh
+(
+    set -eu
+    dir=/componentized-kernel/guest
+    dtb=rk3588-orangepi-5-plus.dtb
+    mkdir -p "$dir/linux" "$dir/dtb"
+    cp -n "$boot/Image" "$dir/linux/6.1.99-rockchip-rk3588"
+    cp -n "$boot/uInitrd" "$dir/uInitrd"
+    cp -n "$boot/dtb/rockchip/$dtb" "$dir/dtb/$dtb"
+    cmp "$boot/Image" "$dir/linux/6.1.99-rockchip-rk3588"
+    cmp "$boot/uInitrd" "$dir/uInitrd"
+    cmp "$boot/dtb/rockchip/$dtb" "$dir/dtb/$dtb"
+    sync
+)
+```
+
+### 1.3 板端测试文件
 
 板端需有 Bash、Python 3、GNU coreutils 和 util-linux。首次部署时，在测试机上下载并解包 Ubuntu 22.04 Jammy 发布的 [ARM64 LMBench 软件包](https://packages.ubuntu.com/en/jammy/lmbench)。已有相同版本时直接复用。
 

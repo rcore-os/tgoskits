@@ -8,7 +8,7 @@ phys_cpu_ids = [0x000, 0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700]
 [kernel]
 entry_point = 0x2_4008_0000
 kernel_load_addr = 0x2_4008_0000
-kernel_path = "/guest/linux/orangepi-5-plus"
+kernel_path = "/componentized-kernel/guest/linux/6.1.99-rockchip-rk3588"
 dtb_load_addr = 0x2_4000_0000
 cmdline = """\
   root=/dev/mmcblk0p2 ro rootwait rootfstype=ext4 fsck.mode=skip \
@@ -24,4 +24,5 @@ memory_regions = [
 
 [devices]
 passthrough = []
+# fe2c0000 is the removable SD slot. The eMMC root disk uses fe2e0000.
 disabled = [{ path = "/mmc@fe2c0000" }]

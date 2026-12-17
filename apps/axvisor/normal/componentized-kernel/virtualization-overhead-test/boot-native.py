@@ -14,9 +14,9 @@ BOOT_COMMANDS = (
     "fsck.mode=skip earlycon=uart8250,mmio32,0xfeb50000 console=ttyS2,1500000 "
     "loglevel=1 cpuidle.off=1 clk_ignore_unused rodata=off init=/bin/sh devtmpfs.mount=1 "
     "cma=128M mem=2G",
-    "load mmc 0:1 ${ramdisk_addr_r} /uInitrd",
-    "load mmc 0:1 ${kernel_addr_r} /Image",
-    "load mmc 0:1 ${fdt_addr_r} /dtb/rockchip/rk3588-orangepi-5-plus.dtb",
+    "load mmc 0:2 ${ramdisk_addr_r} /componentized-kernel/guest/uInitrd",
+    "load mmc 0:2 ${kernel_addr_r} /componentized-kernel/guest/linux/6.1.99-rockchip-rk3588",
+    "load mmc 0:2 ${fdt_addr_r} /componentized-kernel/guest/dtb/rk3588-orangepi-5-plus.dtb",
     "fdt addr ${fdt_addr_r}",
     "fdt resize 65536",
 )
