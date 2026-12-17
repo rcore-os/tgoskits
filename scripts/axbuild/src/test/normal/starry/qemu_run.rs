@@ -477,6 +477,12 @@ impl Starry {
             self.app
                 .prepare_elf_artifact(prepared_starry_elf.clone(), true)
                 .await?;
+            let source_bin = built_elf.with_extension("bin");
+            let prepared_bin = prepared_starry_elf.with_extension("bin");
+            if source_bin.is_file() && source_bin != prepared_bin {
+                std::fs::copy(source_bin, prepared_bin)
+                    .context("stage isolated external-kernel binary")?;
+            }
         }
         crate::axvisor::guest_build::prepare_with_env(
             &mut self.app,
