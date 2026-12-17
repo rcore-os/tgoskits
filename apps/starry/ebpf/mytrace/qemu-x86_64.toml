@@ -18,5 +18,9 @@ timeout = 240
 
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
-shell_cmd = "/usr/bin/mytrace&"
-success_regex = ['(?m)^Waiting for Ctrl-C\.\.\.\s*$']
+shell_cmd = "echo hello-mytrace > /tmp/rsi-mytrace-auto && /usr/bin/mytrace &"
+
+[[shell_check_steps]]
+shell_prefix = "Waiting for Ctrl-C..."
+shell_cmd = "cat /tmp/rsi-mytrace-auto"
+success_regex = ['Kernel tracepoint sys_enter_openat called, filename :/tmp/rsi-mytrace-auto\r?\n']

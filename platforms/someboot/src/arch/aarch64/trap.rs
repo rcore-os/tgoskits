@@ -2,6 +2,8 @@
 
 use ax_cpu::trap::boot::{BootException, BootTrapHandler, TrapKind};
 
+use crate::entry::fatal_boot_exception;
+
 struct BootTraps;
 
 #[trait_ffi::impl_extern_trait]
@@ -9,11 +11,13 @@ impl BootTrapHandler for BootTraps {
     fn handle(exception: &BootException) {
         match exception.kind {
             TrapKind::Synchronous => match (exception.syndrome >> 26) & 0x3f {
-                0x15 => log::warn!("No syscall is supported during boot"),
+                0x15 => println!("No syscall is supported during boot"),
                 0x3c => {}
-                _ => panic!("Unhandled boot exception: {exception:#x?}"),
+                _ => {
+                    fatal_boot_exception(format_args!("Unhandled boot exception: {exception:#x?}"))
+                }
             },
-            _ => panic!("Unexpected boot interrupt: {exception:#x?}"),
+            _ => fatal_boot_exception(format_args!("Unexpected boot interrupt: {exception:#x?}")),
         }
     }
 }

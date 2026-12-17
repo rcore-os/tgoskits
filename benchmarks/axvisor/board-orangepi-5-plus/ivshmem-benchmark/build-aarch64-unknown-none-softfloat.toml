@@ -4,7 +4,7 @@ features = [
   "ax-driver/rockchip-sdhci",
   "ax-driver/rk3588-pcie",
 ]
-log = "Info"
+log = "Error"
 target = "aarch64-unknown-none-softfloat"
 vm_configs = [
   "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/guest-linux.toml",

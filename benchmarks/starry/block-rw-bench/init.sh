@@ -37,15 +37,16 @@ esac
 
 attempt=1
 while [ "$attempt" -le "$download_attempts" ]; do
-  rm -f "$download"
-  if command -v curl >/dev/null 2>&1; then
-    curl --connect-timeout 10 --max-time 30 -fsSL "$url" -o "$download" || true
-  elif command -v wget >/dev/null 2>&1; then
-    wget -T 30 -O "$download" "$url" || true
-  else
-    break
-  fi
-  if [ -s "$download" ]; then
+  rm -f "$download" || break
+  if {
+    if command -v curl >/dev/null 2>&1; then
+      curl --connect-timeout 10 --max-time 30 -fsSL "$url" -o "$download"
+    elif command -v wget >/dev/null 2>&1; then
+      wget -T 30 -O "$download" "$url"
+    else
+      break
+    fi
+  } && [ -s "$download" ]; then
     helper_ready=1
     echo "block-rw-bench: helper=session-http attempt=$attempt"
     break
@@ -61,6 +62,7 @@ if [ "$helper_ready" = "1" ] &&
   helper_program="$program"
 else
   helper_ready=0
+  rm -f "$download"
 fi
 if [ "$helper_ready" = "0" ] && [ -s "$staged_program" ]; then
   helper_program="$staged_program"
@@ -71,22 +73,16 @@ fi
 if [ "$helper_ready" = "1" ] &&
   mkdir -p "$workdir"; then
   export BLOCK_RW_BENCH_WORKDIR="$workdir"
-  if "$helper_program" >"$helper_log" 2>&1; then
-    cat "$helper_log"
-    if grep -Fqx "$BLOCK_RW_BENCH_SUCCESS_MARKER" "$helper_log" && sync; then
-      helper_passed=1
-    fi
-  else
-    cat "$helper_log"
+  if "$helper_program" >"$helper_log" 2>&1 &&
+    grep -Fqx -e "$BLOCK_RW_BENCH_SUCCESS_MARKER" "$helper_log"; then
+    helper_passed=1
   fi
+  # The board runner ends the session on this marker, so keep the helper's
+  # copy in its log and emit the serial verdict only after the final sync.
+  grep -Fvx -e "$BLOCK_RW_BENCH_SUCCESS_MARKER" "$helper_log"
 fi
 
-# End the board session on one explicit verdict line, on both paths. The
-# success marker is only repeated after the helper exited zero and its own log
-# held that exact marker line, so the wrapper never turns a failed run into a
-# pass. The verdict is carried by the marker, not by the exit status.
-if [ "$helper_passed" = "1" ]; then
-  sync
+if [ "$helper_passed" = "1" ] && sync; then
   printf '\n%s\n' "$BLOCK_RW_BENCH_SUCCESS_MARKER"
 else
   printf '\n%s\n' "${marker}_FAILED"

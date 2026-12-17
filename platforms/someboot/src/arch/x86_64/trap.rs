@@ -17,7 +17,7 @@ impl ax_cpu::trap::boot::BootTrapHandler for BootTrap {
             println!("x86_64 breakpoint: {exception:#x?}");
             return;
         }
-        panic!("x86_64 boot exception: {exception:#x?}");
+        crate::entry::fatal_boot_exception(format_args!("x86_64 boot exception: {exception:#x?}"));
     }
 }
 

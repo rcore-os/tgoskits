@@ -45,7 +45,6 @@ impl AxVM {
         let retired = self.resources.reset_transient_resources()?;
         drop(retired);
         let prepared = initialize(&mut self.resources, &self.config)?;
-        self.resources.phys_cpu_ls = self.config.phys_cpu_ls.clone();
         self.resources.vcpu_list = Some(
             prepared
                 .vcpus

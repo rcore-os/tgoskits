@@ -523,8 +523,8 @@ impl Axvisor {
         let (mut qemu, prepared_assets) = self
             .load_qemu_case_config(request, case, asset_config, web_ui_dist)
             .await?;
-        crate::execution::qemu::append_backtrace_map(
-            &mut qemu,
+        let symbol_initramfs = crate::execution::qemu::prepare_qemu_initramfs_with_symbols(
+            &qemu,
             &kernel.with_extension("axbt"),
             &request.target,
         )?;
@@ -547,6 +547,9 @@ impl Axvisor {
         // timeout and fails the run (no `/__probe_result` relay inside the
         // guest).
         let host_checks = super::host_checks::prepare(&mut qemu, &case.case)?;
+        if let Some(archive) = &symbol_initramfs {
+            qemu.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+        }
         // Both conditions must hold for a probe case: QEMU must run cleanly (a
         // fail_regex match, terminal timeout, or spawn/exit error fails the run
         // even when the probe passed), and the HTTP probe verdict must be

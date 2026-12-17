@@ -12,6 +12,14 @@ selected as `-t benchmark/<case>`. They stay out of `cargo xtask starry app
 qemu --all`; the equally named QEMU smoke cases that remain in this directory
 keep their original names.
 
+## Harness contributions
+
+StarryOS maintains DeepSeek Harness (DSH), Claude Code and Codex CLI.
+We do not accept other agent harnesses or changes specific to them.
+If another harness exposes a system bug or missing feature, please describe
+the failing system operation in the issue and submit a standalone fix with
+a minimal regression test. See [#3408](https://github.com/rcore-os/tgoskits/issues/3408).
+
 ## Case Layout
 
 ```text
@@ -80,25 +88,6 @@ python3 -m http.server 8000
 ```
 
 See `resource-monitor/README.md` for the demo usage, log export flow, and file format.
-
-## PicoClaw CLI
-
-The `picoclaw-cli` case is an opt-in StarryOS x86_64 QEMU workflow for checking
-PicoClaw compatibility in three stages: offline CLI smoke, online agent request,
-and gateway service smoke. It also provides an interactive StarryOS shell for
-manual PicoClaw use. It prepares local-only release assets and rootfs images
-under `target/picoclaw/` and `target/axbuild/rootfs/`.
-
-```bash
-apps/starry/picoclaw-cli/prepare_picoclaw_rootfs.sh
-cargo xtask starry qemu \
-  --arch x86_64 \
-  --qemu-config apps/starry/picoclaw-cli/qemu-x86_64-picoclaw-offline.toml \
-  --rootfs target/axbuild/rootfs/rootfs-x86_64-picoclaw.img
-```
-
-See `picoclaw-cli/README.md` for the online agent, gateway, and interactive
-flows.
 
 ## K230 KPU NNCase
 
@@ -212,22 +201,25 @@ cargo xtask starry app run -t mariadb --arch x86_64
 cargo xtask starry app run -t mariadb --arch riscv64
 ```
 
-## jcode
+## SBCL
 
-The `jcode` case is an x86_64 QEMU app workflow that downloads the jcode AI coding
-agent from GitHub releases, patches the glibc-linked binary for musl compatibility
-using `patchelf`, builds a glibc stub shared library, and injects everything into
-the app rootfs overlay.
+`sbcl` 在 StarryOS x86_64 QEMU 中运行 Debian 的 Steel Bank Common Lisp。
+[`prebuild.sh`](sbcl/prebuild.sh) 校验并解包固定版本的 SBCL、glibc 和 Zstandard，
+只写入本次运行的 rootfs，保留 Alpine 原有的 musl loader。首次准备需要联网下载，
+客户机运行不需要联网。
 
 ```bash
-apps/starry/jcode/prepare_jcode_rootfs.sh
-cargo xtask starry qemu \
-  --arch x86_64 \
-  --qemu-config apps/starry/jcode/qemu-x86_64.toml \
-  --rootfs target/axbuild/rootfs/rootfs-x86_64-jcode.img
+cargo xtask starry app qemu -t sbcl --arch x86_64
 ```
 
-See `jcode/README.md` for interactive usage and troubleshooting.
+[`smoke.lisp`](sbcl/smoke.lisp) 将 Lisp 源文件编译为 FASL 后加载，读取 shell 子进程的
+输出并检查退出码，再用 Lisp 线程调用编译后的函数。全部通过后输出 `STARRY_SBCL_SMOKE_PASSED`。
+
+要使用交互式 REPL，运行以下命令，在客户机提示符下输入 `sbcl`，再以 `(quit)` 退出。
+
+```bash
+cargo xtask starry app qemu -t sbcl --arch x86_64 --qemu-config qemu-x86_64-manual.toml
+```
 
 ## Nginx
 

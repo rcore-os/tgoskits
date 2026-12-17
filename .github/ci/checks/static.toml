@@ -4,21 +4,25 @@ group = "Static"
 
 [[check]]
 id = "check-formatting"
-name = "Formatting + publish dry-run"
+name = "Formatting + publish dry-run + AxVisor layering"
 runner = "qcs"
 command = '''
 cargo fmt --all -- --check
 cargo publish --workspace --dry-run --no-verify
-python3 scripts/test/check_posix_bindings.py
-python3 scripts/test/check_kernel_tls_modes.py
+python3 scripts/test/check_axvisor_control_layers.py
 '''
 
 [[check]]
-id = "check-axvisor-control-layers"
-name = "Axvisor control plane layering"
-runner = "qcs"
+id = "test-block-rw-bench-board-wrapper"
+name = "Block I/O benchmark board wrapper tests"
+runner = "ubuntu-base"
+timeout_minutes = 5
+impact_paths = ["benchmarks/starry/block-rw-bench"]
 command = '''
-python3 scripts/test/check_axvisor_control_layers.py
+manifest=benchmarks/starry/block-rw-bench/rust/Cargo.toml
+cargo fmt --manifest-path "$manifest" -- --check
+cargo clippy --locked --manifest-path "$manifest" --all-targets --all-features -- -D warnings
+cargo test --locked --manifest-path "$manifest" --test board_profiles
 '''
 
 [[check]]

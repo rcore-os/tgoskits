@@ -12,7 +12,8 @@ args = [
     "-vga",
     "none",
     "-device",
-    "virtio-gpu-pci,xres=284,yres=160",
+    # Keep CVT's horizontal granularity and the packed 32-bit GBM stride aligned.
+    "virtio-gpu-pci,xres=320,yres=180",
     "-device",
     "virtio-tablet-pci",
     "-device",
@@ -37,11 +38,11 @@ fail_regex = [
     "(?i)\\bpanic(?:ked)?\\b",
     "(?i)page fault",
     "(?i)segmentation fault",
-    "FFPLAY_TEST_FAILED",
+    "(?m)^FFPLAY_TEST_FAILED\\s*$",
 ]
 timeout = 3600
 
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
 shell_cmd = "/usr/bin/test_ffplay.sh"
-success_regex = ["FFPLAY_TEST_PASSED"]
+success_regex = ["(?m)^FFPLAY_TEST_PASSED\\s*$"]

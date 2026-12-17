@@ -8,6 +8,9 @@ timeout = 40
 success_regex = ["(?m)^UEFI firmware entry at EL2"]
 
 [[shell_check_steps]]
+success_regex = ['(?m)^Found FDT at address: 0x[0-9a-f]+']
+
+[[shell_check_steps]]
 success_regex = ["(?m)^UEFI ExitBootServices at EL2"]
 
 [[shell_check_steps]]

@@ -1,12 +1,10 @@
 //! Default private ArceOS host adapter for AxVM.
 
 use std::{
-    sync::{
-        OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, OnceLock},
     thread,
     time::Duration,
+    vec::Vec,
 };
 
 use ax_memory_addr::PAGE_SIZE_4K;
@@ -477,6 +475,31 @@ pub(crate) fn intx_forwarding_trigger(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fn enable_exclusive_cpu_virtualization(cpu_id: usize) -> AxVmResult {
+    unsafe fn enable(argument: *mut ()) {
+        // SAFETY: the caller owns this result storage until the synchronous
+        // rendezvous ends. The IPI handler is its only writer.
+        let result = unsafe { &mut *argument.cast::<Option<AxVmResult>>() };
+        let enabled =
+            crate::percpu::init_current_cpu().and_then(|()| crate::percpu::enable_current_cpu());
+        if enabled.is_ok() {
+            crate::percpu::mark_cpu_enabled(arceos_host().this_cpu_id());
+        }
+        *result = Some(enabled);
+    }
+    let mut result = None;
+    run_on_cpu_sync(
+        cpu_id,
+        enable,
+        (&mut result as *mut Option<AxVmResult>).cast(),
+    )
+    .map_err(|error| AxVmError::host("initialize exclusive CPU virtualization", error))?;
+    result.ok_or_else(|| {
+        AxVmError::resource_unavailable("virtualization CPU", "rendezvous returned no result")
+    })?
+}
+
 impl HostPlatform for ArceOsHost {
     fn has_hardware_support(&self) -> bool {
         CurrentArch::has_hardware_support()
@@ -491,11 +514,8 @@ impl HostPlatform for ArceOsHost {
     }
 
     fn enable_virtualization_on_all_cpus(&self) -> AxVmResult {
-        static CORES: AtomicUsize = AtomicUsize::new(0);
-
         crate::arch::current::prepare_host_virtualization()?;
         info!("Enabling hardware virtualization support on all cores...");
-        CORES.store(0, Ordering::Release);
         crate::percpu::reset_enabled_cpu_mask();
 
         let cpu_count = self.cpu_count();
@@ -503,40 +523,60 @@ impl HostPlatform for ArceOsHost {
         info!("Core {current_cpu} is initializing hardware virtualization support...");
         self.enable_virtualization_on_current_cpu()?;
         info!("Hardware virtualization support enabled on core {current_cpu}");
-        CORES.store(1, Ordering::Release);
+        // Each secondary owns a single publication slot. A timed-out task
+        // still retains its Arc until it returns.
+        let results: Arc<[OnceLock<AxVmResult>]> = (0..cpu_count)
+            .map(|_| OnceLock::new())
+            .collect::<Vec<_>>()
+            .into();
+        let _ = results[current_cpu].set(Ok(()));
 
-        for cpu_id in 0..cpu_count {
+        let exclusive_pool = runtime_task::sched::exclusive_cpu_pool()
+            .map_err(|error| AxVmError::host("read virtualization CPU resources", error))?;
+        for (cpu_id, result) in results.iter().enumerate() {
             if cpu_id == current_cpu {
                 continue;
             }
+            #[cfg(target_arch = "aarch64")]
+            if 1u128
+                .checked_shl(cpu_id as u32)
+                .is_some_and(|bit| bit & exclusive_pool != 0)
+            {
+                info!("Core {cpu_id} is initializing hardware virtualization support...");
+                let _ = result.set(enable_exclusive_cpu_virtualization(cpu_id));
+                continue;
+            }
+            let _ = exclusive_pool;
             let affinity = cpu_set_one(cpu_id);
+            let task_results = Arc::clone(&results);
             // SAFETY: no OS extension is transferred and the affinity is
             // validated against the current runtime topology above.
-            let _task = {
-                ax_std::os::arceos::thread::builder(std::format!("axvm-hv-init-{cpu_id}"))
-                    .stack_size(AXVM_KERNEL_STACK_SIZE)
-                    .affinity(affinity)
-                    .spawn(move || {
-                        let host = arceos_host();
-                        info!("Core {cpu_id} is initializing hardware virtualization support...");
-                        host.enable_virtualization_on_current_cpu()
-                            .expect("failed to enable hardware virtualization");
-                        info!("Hardware virtualization support enabled on core {cpu_id}");
-                        let _ = CORES.fetch_add(1, Ordering::Release);
-                    })
-            }
-            .unwrap_or_else(|error| {
-                panic!("failed to spawn AxVM CPU {cpu_id} initialization task: {error}")
-            });
-            if cpu_id != self.this_cpu_id() {
-                send_ipi(cpu_id);
+            match ax_std::os::arceos::thread::builder(std::format!("axvm-hv-init-{cpu_id}"))
+                .stack_size(AXVM_KERNEL_STACK_SIZE)
+                .affinity(affinity)
+                .spawn(move || {
+                    info!("Core {cpu_id} is initializing hardware virtualization support...");
+                    let _ = task_results[cpu_id]
+                        .set(arceos_host().enable_virtualization_on_current_cpu());
+                }) {
+                Ok(_task) => {
+                    if cpu_id != self.this_cpu_id() {
+                        send_ipi(cpu_id);
+                    }
+                }
+                Err(error) => {
+                    let _ = result.set(Err(AxVmError::host(
+                        "spawn virtualization CPU initialization task",
+                        error,
+                    )));
+                }
             }
         }
 
-        info!("Waiting for all cores to enable hardware virtualization...");
+        info!("Waiting for all cores to complete virtualization discovery...");
         let start = self.monotonic_time();
         let mut wait_rounds = 0usize;
-        while CORES.load(Ordering::Acquire) != cpu_count {
+        while results.iter().any(|result| result.get().is_none()) {
             thread::yield_now();
             wait_rounds = wait_rounds.wrapping_add(1);
             if wait_rounds.is_multiple_of(256) {
@@ -546,15 +586,41 @@ impl HostPlatform for ArceOsHost {
                 break;
             }
         }
+        for (cpu_id, result) in results.iter().enumerate() {
+            if cpu_id == current_cpu {
+                continue;
+            }
+            let result = result.get().ok_or_else(|| {
+                AxVmError::resource_unavailable(
+                    "virtualization CPU",
+                    std::format!("core {cpu_id} did not complete virtualization discovery"),
+                )
+            })?;
+            match result {
+                Ok(()) => info!("Hardware virtualization support enabled on core {cpu_id}"),
+                Err(
+                    error @ AxVmError::Backend {
+                        source: axvm_types::VmBackendError::Unsupported,
+                        ..
+                    },
+                ) => warn!("Hardware virtualization unavailable on core {cpu_id}: {error}"),
+                Err(error) => {
+                    warn!(
+                        "Hardware virtualization initialization failed on core {cpu_id}: {error}"
+                    );
+                    return Err(error.clone());
+                }
+            }
+        }
         crate::arch::current::register_platform_irq_injector();
-        let enabled_count = CORES.load(Ordering::Acquire);
+        let enabled_mask = crate::percpu::enabled_cpu_mask();
+        let enabled_count = enabled_mask.count_ones() as usize;
         if enabled_count == cpu_count {
             info!("All cores have enabled hardware virtualization support.");
         } else {
             warn!(
-                "Only {enabled_count}/{cpu_count} cores enabled hardware virtualization before \
-                 timeout; continuing with host CPU mask {:#x}",
-                crate::percpu::enabled_cpu_mask()
+                "Hardware virtualization enabled on {enabled_count}/{cpu_count} cores; available \
+                 host CPU mask {enabled_mask:#x}"
             );
         }
         Ok(())

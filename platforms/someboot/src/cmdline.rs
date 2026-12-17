@@ -1,4 +1,4 @@
-use crate::boot_cell::BootCell;
+use crate::{boot_cell::BootCell, console::EarlyUartInitError};
 
 static CMDLINE: BootCell<[u8; 0x1000]> = BootCell::new([0; 0x1000]);
 
@@ -48,47 +48,48 @@ pub fn var(key: &str) -> Option<&'static str> {
     None
 }
 
+/// Explicit register access mode from the kernel command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EarlyconIo {
+    Io,
+    Mmio,
+    Mmio16,
+    Mmio32,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct EarlyconConfig {
     pub uart_type: &'static str,
-    pub io_type: &'static str,
+    /// The UART binding resolves an omitted access mode.
+    pub io_type: Option<EarlyconIo>,
     pub base_addr: Option<usize>,
     pub options: Option<&'static str>,
 }
 
-fn parse_earlycon_argument(val: &'static str) -> Option<EarlyconConfig> {
-    // 参考 Linux earlycon 语法，支持以下常见形式：
-    // 1) earlycon=<drv>
-    // 2) earlycon=<drv>,<io>,<addr>[,<opts>]
-    //    其中 <io> ∈ { io, mmio, mmio32 }，<addr> 支持 0xHEX 或十进制
-    // 3) earlycon=<drv>,<addr>[,<opts>] （省略 io，默认按 mmio 处理）
-    // 4) 兼容同义词：uart|uart8250|8250|ns16550|ns16550a 统一视作 ns16550
+fn parse_earlycon_argument(
+    val: &'static str,
+) -> Option<Result<EarlyconConfig, EarlyUartInitError>> {
+    // Accept <drv>, <drv>,<addr>[,<opts>] and <drv>,<io>,<addr>[,<opts>].
+    // Preserve an omitted I/O mode for the UART binding to resolve.
 
-    // 注意：cmdline::var 返回 &'static str，故从中切片得到的 &str 仍为 'static
-    // 保证后续所有派生切片均来源于 &'static str
+    // Parsed fields borrow from the static kernel command line.
     let s: &'static str = val.trim();
     if s.is_empty() {
         return None;
     }
 
-    // 拆分逗号，但也保留原字符串用于 args 切片
     let mut parts = s.split(',');
-    let first_raw = parts.next()?; // 来源于 s (&'static str)
+    let first_raw = parts.next()?;
     let first = first_raw.trim();
 
-    // 规范化驱动名
-    // 驱动名用原始 first（保持 'static 切片），若是同义词替换为固定字面量
+    // Normalize 8250 aliases. Keep `xscale` for the MMIO variant that sets IER.UUE.
     let uart_type: &'static str = match first {
         "uart" | "uart8250" | "8250" | "ns16550" | "ns16550a" => "ns16550",
         _ => first,
     };
 
-    // 预设输出字段
-    #[cfg(not(target_arch = "x86_64"))]
-    let mut io_type = "mmio32";
-    #[cfg(target_arch = "x86_64")]
-    let mut io_type = "io";
+    let mut io_type = None;
 
     let mut base_addr: Option<usize> = None;
     let mut options: Option<&'static str> = None;
@@ -99,7 +100,13 @@ fn parse_earlycon_argument(val: &'static str) -> Option<EarlyconConfig> {
             continue;
         }
         if part.contains("io") {
-            io_type = part;
+            io_type = Some(match part {
+                "io" => EarlyconIo::Io,
+                "mmio" => EarlyconIo::Mmio,
+                "mmio16" => EarlyconIo::Mmio16,
+                "mmio32" => EarlyconIo::Mmio32,
+                _ => return Some(Err(EarlyUartInitError::UnsupportedIoMode)),
+            });
             continue;
         }
         if part.starts_with("0x") {
@@ -109,19 +116,16 @@ fn parse_earlycon_argument(val: &'static str) -> Option<EarlyconConfig> {
         options = Some(part);
     }
 
-    Some(EarlyconConfig {
+    Some(Ok(EarlyconConfig {
         uart_type,
         io_type,
         base_addr,
         options,
-    })
+    }))
 }
 
-pub fn earlycon() -> Option<EarlyconConfig> {
-    let val = crate::cmdline::var("earlycon")?;
-
-    let config = parse_earlycon_argument(val)?;
-    Some(config)
+pub(crate) fn earlycon() -> Option<Result<EarlyconConfig, EarlyUartInitError>> {
+    parse_earlycon_argument(var("earlycon")?)
 }
 
 /// 解析十进制或 0x 开头的十六进制 usize
@@ -131,5 +135,38 @@ fn parse_usize(s: &str) -> Option<usize> {
         usize::from_str_radix(hex, 16).ok()
     } else {
         t.parse::<usize>().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EarlyUartInitError, EarlyconIo, parse_earlycon_argument};
+
+    #[test]
+    fn earlycon_arguments_preserve_omitted_access_mode() {
+        let omitted = parse_earlycon_argument("ns16550,0x10000000,115200n8")
+            .unwrap()
+            .unwrap();
+        assert_eq!(omitted.io_type, None);
+        assert_eq!(omitted.base_addr, Some(0x1000_0000));
+        assert_eq!(omitted.options, Some("115200n8"));
+        for (argument, mode) in [
+            ("uart8250,io,0x10000000,115200n8", EarlyconIo::Io),
+            ("uart8250,mmio,0x10000000,115200n8", EarlyconIo::Mmio),
+            ("uart8250,mmio16,0x10000000,115200n8", EarlyconIo::Mmio16),
+            ("uart8250,mmio32,0x10000000,115200n8", EarlyconIo::Mmio32),
+        ] {
+            let explicit = parse_earlycon_argument(argument).unwrap().unwrap();
+            assert_eq!(explicit.uart_type, omitted.uart_type);
+            assert_eq!(explicit.base_addr, omitted.base_addr);
+            assert_eq!(explicit.options, omitted.options);
+            assert_eq!(explicit.io_type, Some(mode));
+            assert_ne!(explicit.io_type, omitted.io_type, "{argument}");
+        }
+        assert!(parse_earlycon_argument("").is_none());
+        assert!(matches!(
+            parse_earlycon_argument("ns16550,mmio64,0x10000000"),
+            Some(Err(EarlyUartInitError::UnsupportedIoMode))
+        ));
     }
 }

@@ -147,6 +147,10 @@ populate_overlay() {
         done)
     fi
 
+    # Preserve Fontconfig rules and their links to /usr/share/fontconfig.
+    mkdir -p "$overlay_dir/etc"
+    cp -a "$staging_root/etc/fonts" "$overlay_dir/etc/"
+
     # Test script
     install -Dm0755 "$app_dir/test_qcalc.sh" "$overlay_dir/usr/bin/test-qcalc.sh"
 }

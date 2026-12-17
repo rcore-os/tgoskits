@@ -66,11 +66,12 @@ pub(super) fn parse_smp_qemu_value(value: &str) -> Option<usize> {
 }
 
 pub(crate) fn apply_timeout_scale(qemu: &mut QemuConfig) {
-    let Some(timeout) = qemu.timeout else {
-        return;
-    };
+    qemu.timeout = qemu.timeout.map(scaled_timeout_secs);
+}
+
+pub(crate) fn scaled_timeout_secs(timeout: u64) -> u64 {
     if timeout == 0 {
-        return;
+        return timeout;
     }
 
     let scale = match std::env::var(TIMEOUT_SCALE_ENV) {
@@ -82,18 +83,93 @@ pub(crate) fn apply_timeout_scale(qemu: &mut QemuConfig) {
                      1",
                     value.trim()
                 );
-                return;
+                return timeout;
             }
         },
-        Err(_) => return,
+        Err(_) => return timeout,
     };
 
-    qemu.timeout = timeout.checked_mul(scale).or(Some(u64::MAX));
+    timeout.saturating_mul(scale)
 }
 
 pub(crate) fn qemu_timeout_summary(qemu: &QemuConfig) -> String {
     match qemu.timeout {
         Some(0) | None => "disabled".to_string(),
         Some(timeout) => format!("{timeout}s"),
+    }
+}
+
+/// Temporarily pins the current process (and spawned QEMU child processes) to
+/// the requested host CPUs on Linux, restoring the original mask on drop.
+pub(crate) struct HostCpuAffinityGuard {
+    #[cfg(target_os = "linux")]
+    previous: Option<libc::cpu_set_t>,
+}
+
+impl HostCpuAffinityGuard {
+    pub(crate) fn apply(cpus: &[usize]) -> anyhow::Result<Self> {
+        if cpus.is_empty() {
+            return Ok(Self {
+                #[cfg(target_os = "linux")]
+                previous: None,
+            });
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::mem::size_of;
+
+            let max_cpus = libc::CPU_SETSIZE as usize;
+            // SAFETY: `cpu_set_t` is a plain C bitmask initialized via `CPU_ZERO`.
+            let mut previous: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            // SAFETY: pid 0 targets the calling thread with a valid buffer of `size_of::<cpu_set_t>()`.
+            let get_rc =
+                unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut previous) };
+            if get_rc != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("failed to read current host CPU affinity");
+            }
+            // SAFETY: `cpu_set_t` is initialized via `CPU_ZERO` before setting bits.
+            let mut target: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `target` is a valid aligned `cpu_set_t`.
+            unsafe { libc::CPU_ZERO(&mut target) };
+            for &cpu in cpus {
+                anyhow::ensure!(
+                    cpu < max_cpus,
+                    "host CPU index {cpu} exceeds CPU_SETSIZE ({max_cpus})"
+                );
+                // SAFETY: `cpu < CPU_SETSIZE` was verified immediately above.
+                unsafe { libc::CPU_SET(cpu, &mut target) };
+            }
+            // SAFETY: pid 0 targets the calling thread with an initialized `cpu_set_t`.
+            let set_rc =
+                unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &target) };
+            if set_rc != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("failed to pin host CPU affinity to {cpus:?}"));
+            }
+            Ok(Self {
+                previous: Some(previous),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!(
+                "warning: --host-cpu-affinity {cpus:?} is only supported on Linux; continuing \
+                 without pinning"
+            );
+            Ok(Self {})
+        }
+    }
+}
+
+impl Drop for HostCpuAffinityGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(previous) = &self.previous {
+            // SAFETY: `previous` was populated by a successful `sched_getaffinity` call.
+            let _ = unsafe {
+                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), previous)
+            };
+        }
     }
 }

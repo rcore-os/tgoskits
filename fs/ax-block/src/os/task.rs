@@ -36,9 +36,14 @@ pub trait BlockRuntimeOps: Send + Sync {
     /// Returns the logical CPU executing the caller.
     fn current_cpu(&self) -> usize;
 
-    /// Returns the number of CPUs whose scheduler, IPI, and local IRQ path are
-    /// fully online.
+    /// Returns the number of online CPUs available for block workers.
     fn online_cpu_count(&self) -> usize;
+
+    /// Maps a slot below `online_cpu_count()` to the logical CPU used for
+    /// both the queue worker and its interrupt. Dense CPU sets use identity.
+    fn worker_cpu(&self, slot: usize) -> usize {
+        slot
+    }
 
     /// Returns whether the current context may block.
     fn can_block(&self) -> bool;

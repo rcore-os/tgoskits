@@ -34,13 +34,15 @@ cfg_select! {
         #[path = "arch/riscv64/mod.rs"]
         pub mod arch;
 
+        #[cfg(any(target_arch = "loongarch64", test))]
+        #[path = "arch/loongarch64/loongson.rs"]
+        mod loongson;
+
         mod acpi;
         mod boot_cell;
         mod boot_payload;
         mod cmdline;
         pub(crate) mod consts;
-        #[cfg(efi)]
-        mod efi_stub;
         mod elf;
         mod entropy;
         mod entry;
@@ -51,6 +53,7 @@ cfg_select! {
         pub mod power;
 
         pub mod smp;
+        mod source;
         pub mod timer;
 
         pub use acpi::rsdp_addr_phys;
@@ -65,7 +68,7 @@ cfg_select! {
         pub fn firmware_system_table() -> Option<core::ptr::NonNull<core::ffi::c_void>> {
             #[cfg(efi)]
             {
-                efi_stub::system_table().map(core::ptr::NonNull::cast)
+                source::efi::system_table().map(core::ptr::NonNull::cast)
             }
             #[cfg(not(efi))]
             {
@@ -135,7 +138,10 @@ cfg_select! {
             fn virtual_address_space()
             -> Result<mem::VirtualAddressSpaceLayout, mem::VirtualAddressSpaceError>;
             fn is_kernel_relocated_at(addr: usize) -> bool {
-                (crate::consts::VM_LOAD_ADDRESS..usize::MAX).contains(&addr)
+                // Flat-linked targets need no virtual image transition by default.
+                // Architectures with a distinct runtime mapping override this method.
+                crate::consts::VM_LOAD_ADDRESS == crate::consts::KERNEL_LOAD_ADDRESS
+                    || (crate::consts::VM_LOAD_ADDRESS..usize::MAX).contains(&addr)
             }
 
             fn is_mmu_enabled() -> bool;
@@ -319,15 +325,15 @@ cfg_select! {
         fn prime_entry() -> ! {
             // The runtime entry publishes boot-owned state before enabling IRQs.
             ax_cpu::interrupt::disable_irqs();
-            fdt::setup_earlycon();
-            let _ = acpi::earlycon::acpi_setup_earlycon();
+            // SAFETY: the primary reached its final stack and mappings, and
+            // relocation and the architecture's transition barriers are done.
+            unsafe { console::finish_relocation() };
+            println!("MMU ok...");
             #[cfg(target_arch = "aarch64")]
             arch::prepare_power();
 
             println!("Trap vector at {:#x}", arch::Arch::trap_addr());
 
-            // mem::init_after_mmu();
-            mem::memory_map_setup();
             mem::print_memory_map();
 
             unsafe extern "C" {

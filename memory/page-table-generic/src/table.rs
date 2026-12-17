@@ -679,6 +679,18 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         self.inner.root.paddr
     }
 
+    /// Counts child frames needed to map this range into an empty page table.
+    ///
+    /// The count excludes the root and requires neither an allocator nor a
+    /// live table. For successive nonconflicting requests, the sum of their
+    /// counts is an upper bound because mappings can reuse child frames.
+    ///
+    /// Address and size validation matches [`PageTableRef::map`]. The count
+    /// assumes that the request can be mapped successfully.
+    pub fn mapping_table_frames(config: &MapConfig<PteConfigOf<T>>) -> PagingResult<usize> {
+        PageTableRef::<T, A>::mapping_config(config)?.table_frames::<T, A>()
+    }
+
     /// Preallocates and retains the root directories covering `range`.
     ///
     /// This is the page-table analogue of Linux preallocating the vmalloc
@@ -1170,7 +1182,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         start_vaddr.as_usize().checked_add(size).ok_or_else(|| {
             PagingError::address_overflow("Virtual address overflow in map_region")
         })?;
-        self.validate_address_width(start_vaddr, size, "map_region")?;
+        Self::validate_address_width(start_vaddr, size, "map_region")?;
 
         let mut offset = 0;
         let mut flush_addrs = heapless::Vec::<VirtAddr, TARGETED_FLUSH_LIMIT>::new();
@@ -1315,7 +1327,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
             return Ok(());
         }
         self.validate_unmap_params(range.start, size)?;
-        self.validate_address_width(range.start, size, "unmap_owned")
+        Self::validate_address_width(range.start, size, "unmap_owned")
     }
 
     /// Unmaps one occupied leaf without reclaiming detached intermediate
@@ -1388,7 +1400,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
                 "Virtual address not aligned to map-deposit leaf size",
             ));
         }
-        self.validate_address_width(vaddr, page_size, "plan_map_page")?;
+        Self::validate_address_width(vaddr, page_size, "plan_map_page")?;
 
         let mut parent = self.root.clone();
         let mut level = Frame::<T, A>::PT_LEVEL;
@@ -1591,7 +1603,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
                 "Page move endpoints must align to the source leaf",
             ));
         }
-        self.validate_address_width(destination_vaddr, source.page_size, "plan_move_page")?;
+        Self::validate_address_width(destination_vaddr, source.page_size, "plan_move_page")?;
 
         let destination = match self.plan_map_page(destination_vaddr, source.page_size) {
             Ok(plan) if plan.attach_level == plan.target_level => {
@@ -2092,25 +2104,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
 
     /// 映射虚拟地址范围到物理地址范围
     pub fn map(&mut self, config: &MapConfig<PteConfigOf<T>>) -> PagingResult {
-        self.validate_mapping(config.vaddr, config.paddr, config.size)?;
-
-        let end_vaddr = config
-            .vaddr
-            .as_usize()
-            .checked_add(config.size)
-            .map(VirtAddr::from_usize)
-            .ok_or_else(|| PagingError::address_overflow("Virtual address overflow in map"))?;
-        self.root.map_range_recursive(MapRecursiveConfig {
-            start_vaddr: config.vaddr,
-            start_paddr: config.paddr,
-            end_vaddr,
-            level: Frame::<T, A>::PT_LEVEL,
-            allow_huge: config.allow_huge,
-            flush: config.flush,
-            pte_template: config.pte,
-        })?;
-
-        Ok(())
+        self.root.map_range_recursive(Self::mapping_config(config)?)
     }
 
     /// 取消映射虚拟地址范围
@@ -2141,7 +2135,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
                 ));
             }
         };
-        self.validate_address_width(start_vaddr, size, "unmap")?;
+        Self::validate_address_width(start_vaddr, size, "unmap")?;
 
         self.root.unmap_range_recursive(UnmapRecursiveConfig {
             start_vaddr,
@@ -2172,7 +2166,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
                 ));
             }
         };
-        self.validate_address_width(config.start_vaddr, config.size, "unmap_with_config")?;
+        Self::validate_address_width(config.start_vaddr, config.size, "unmap_with_config")?;
 
         self.root.unmap_range_recursive(UnmapRecursiveConfig {
             start_vaddr: config.start_vaddr,
@@ -2287,40 +2281,56 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         (level != 0 && level <= T::LEVEL_BITS.len()).then(|| Frame::<T, A>::level_size(level))
     }
 
-    pub(crate) fn validate_mapping(
-        &self,
-        vaddr: VirtAddr,
-        paddr: PhysAddr,
-        size: usize,
-    ) -> PagingResult {
+    fn mapping_config(
+        config: &MapConfig<PteConfigOf<T>>,
+    ) -> PagingResult<MapRecursiveConfig<PteConfigOf<T>>> {
+        let MapConfig {
+            vaddr,
+            paddr,
+            size,
+            pte,
+            allow_huge,
+            flush,
+        } = *config;
         if size == 0 {
             return Err(PagingError::invalid_size("Size cannot be zero"));
         }
-
         if !vaddr.as_usize().is_multiple_of(T::PAGE_SIZE) {
             return Err(PagingError::alignment_error(
                 "Virtual address not page aligned",
             ));
         }
-
         if !paddr.as_usize().is_multiple_of(T::PAGE_SIZE) {
             return Err(PagingError::alignment_error(
                 "Physical address not page aligned",
             ));
         }
 
-        if vaddr.as_usize().checked_add(size).is_none()
-            || paddr.as_usize().checked_add(size).is_none()
+        // A partial final page still consumes a full base page. Keep the
+        // requested end for block selection so padding cannot create a block.
+        let overflow = || PagingError::address_overflow("Virtual or physical address overflow");
+        let mapped_size = size
+            .checked_next_multiple_of(T::PAGE_SIZE)
+            .ok_or_else(overflow)?;
+        if vaddr.as_usize().checked_add(mapped_size).is_none()
+            || paddr.as_usize().checked_add(mapped_size).is_none()
         {
-            return Err(PagingError::address_overflow(
-                "Virtual or physical address overflow",
-            ));
+            return Err(overflow());
         }
-        self.validate_address_width(vaddr, size, "map")
+        Self::validate_address_width(vaddr, size, "map")?;
+
+        Ok(MapRecursiveConfig {
+            start_vaddr: vaddr,
+            start_paddr: paddr,
+            end_vaddr: VirtAddr::from_usize(vaddr.as_usize() + size),
+            level: Frame::<T, A>::PT_LEVEL,
+            allow_huge,
+            flush,
+            pte_template: pte,
+        })
     }
 
     fn validate_address_width(
-        &self,
         start_vaddr: VirtAddr,
         size: usize,
         operation: &'static str,

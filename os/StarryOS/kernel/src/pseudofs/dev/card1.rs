@@ -10,15 +10,15 @@ use ax_memory_addr::{PhysAddr, PhysAddrRange};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
 use bytemuck::{AnyBitPattern, NoUninit};
-use linux_raw_sys::general::O_CLOEXEC;
+use linux_raw_sys::general::{DMA_BUF_MAGIC, O_CLOEXEC};
 
 use super::drm::{DrmUnique, DrmVersion};
 use crate::{
     StarryError, StarryResult,
     device::DeviceDriver,
     file::{
-        File as KernelFile, FileLike, IoDst, IoSrc, Kstat, add_file_like, current_fd_table,
-        dma_buf_seek,
+        File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity, add_file_like,
+        current_fd_table, dma_buf_seek,
         dmabuf::{ContiguousDmaBuf, resolve_contiguous_dmabuf},
         release_locks_on_close,
     },
@@ -521,6 +521,10 @@ fn task_base_addr_is_valid(address: u64, dma_range_valid: bool) -> bool {
 }
 
 impl FileLike for Card1File {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.base.statfs_identity()
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         self.base.validate_write_access()
     }
@@ -548,7 +552,7 @@ impl FileLike for Card1File {
         let _operation = self.operation.lock();
         retry_deferred_gem_destroys();
         let nr = ioctl_nr(cmd);
-        info!("card1: cmd {cmd:#x}, nr {nr:#x}, arg {arg:#x}");
+        debug!("card1: cmd {cmd:#x}, nr {nr:#x}, arg {arg:#x}");
         if is_driver_ioctl(nr) {
             let op = RknpuCmd::try_from(nr).map_err(|_| StarryError::NotATty)?;
             return Ok(self.rknpu_driver_ioctl(current, op, arg)?);
@@ -632,7 +636,7 @@ impl Card1File {
         op: RknpuCmd,
         arg: usize,
     ) -> VfsResult<usize> {
-        info!("rknpu_driver_ioctl: op = {:?}", op);
+        debug!("rknpu_driver_ioctl: op = {:?}", op);
         match op {
             RknpuCmd::Submit => {
                 let mut submit_args = RknpuSubmit::default();
@@ -933,6 +937,10 @@ impl ExportedGemBuffer {
 }
 
 impl FileLike for ExportedGemBuffer {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(DMA_BUF_MAGIC))
+    }
+
     fn seek(&self, pos: ax_io::SeekFrom) -> StarryResult<u64> {
         dma_buf_seek(self.range.size() as u64, pos)
     }

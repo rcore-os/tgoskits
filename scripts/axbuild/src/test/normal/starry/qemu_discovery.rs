@@ -25,11 +25,42 @@ pub(crate) fn parse_test_target(
     Ok((arch, target))
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct StarryQemuCaseMetadata {
+    #[serde(default)]
+    external_kernel: Option<String>,
+    #[serde(default)]
+    axbuild: StarryQemuAxbuildSection,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct StarryQemuAxbuildSection {
+    #[serde(default)]
+    standalone: bool,
+}
+
 pub(crate) fn discover_qemu_cases(
     workspace_root: &Path,
     arch: &str,
     target: &str,
     selected_case: Option<&str>,
+) -> anyhow::Result<Vec<StarryQemuCase>> {
+    discover_qemu_cases_with_options(workspace_root, arch, target, selected_case, false)
+}
+
+struct QemuSelectionOptions<'a> {
+    selected_case: Option<&'a str>,
+    grouped_subcase_filter: Option<BTreeSet<String>>,
+    ltp_case_id: Option<&'a str>,
+    include_standalone: bool,
+}
+
+pub(crate) fn discover_qemu_cases_with_options(
+    workspace_root: &Path,
+    arch: &str,
+    target: &str,
+    selected_case: Option<&str>,
+    include_standalone: bool,
 ) -> anyhow::Result<Vec<StarryQemuCase>> {
     let test_suite_dir = require_test_suite_dir(workspace_root)?;
     if let Some(selected) = selected_case {
@@ -43,9 +74,12 @@ pub(crate) fn discover_qemu_cases(
                 &test_suite_dir,
                 arch,
                 target,
-                Some("qemu/openrc"),
-                None,
-                None,
+                QemuSelectionOptions {
+                    selected_case: Some("qemu/openrc"),
+                    grouped_subcase_filter: None,
+                    ltp_case_id: None,
+                    include_standalone: true,
+                },
             );
         }
     }
@@ -58,9 +92,12 @@ pub(crate) fn discover_qemu_cases(
             &test_suite_dir,
             arch,
             target,
-            Some(direct_case),
-            None,
-            None,
+            QemuSelectionOptions {
+                selected_case: Some(direct_case),
+                grouped_subcase_filter: None,
+                ltp_case_id: None,
+                include_standalone: true,
+            },
         );
     }
 
@@ -69,9 +106,12 @@ pub(crate) fn discover_qemu_cases(
         &test_suite_dir,
         arch,
         target,
-        selection.parent_case.as_deref(),
-        selection.grouped_subcase_filter,
-        selection.ltp_case_id.as_deref(),
+        QemuSelectionOptions {
+            selected_case: selection.parent_case.as_deref(),
+            grouped_subcase_filter: selection.grouped_subcase_filter,
+            ltp_case_id: selection.ltp_case_id.as_deref(),
+            include_standalone: include_standalone || selected_case.is_some(),
+        },
     )
 }
 
@@ -80,10 +120,14 @@ fn load_qemu_cases_for_selection(
     test_suite_dir: &Path,
     arch: &str,
     target: &str,
-    selected_case: Option<&str>,
-    grouped_subcase_filter: Option<BTreeSet<String>>,
-    ltp_case_id: Option<&str>,
+    options: QemuSelectionOptions<'_>,
 ) -> anyhow::Result<Vec<StarryQemuCase>> {
+    let QemuSelectionOptions {
+        selected_case,
+        grouped_subcase_filter,
+        ltp_case_id,
+        include_standalone,
+    } = options;
     let cases =
         qemu_test::discover_qemu_cases(test_suite_dir, arch, target, None, "Starry", "qemu")
             .or_else(|error| {
@@ -117,7 +161,10 @@ fn load_qemu_cases_for_selection(
                     ltp_case_id,
                 )
             })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+            .collect::<anyhow::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|case| include_standalone || !case.standalone)
+            .collect::<Vec<_>>();
     if cases.is_empty() {
         // Preserve the existing missing-architecture diagnostic where possible.
         let _ = qemu_test::discover_qemu_cases(
@@ -257,6 +304,11 @@ fn load_qemu_case(
             build_input.config.common.target
         );
     }
+    let metadata: StarryQemuCaseMetadata = toml::from_str(
+        &fs::read_to_string(&case.qemu_config_path)
+            .with_context(|| format!("failed to read {}", case.qemu_config_path.display()))?,
+    )
+    .with_context(|| format!("failed to parse {}", case.qemu_config_path.display()))?;
     let mut test_case = qemu_test::load_test_qemu_case_fields(
         super::layout::case_id(&case.display_name),
         super::layout::case_id(&case.name),
@@ -278,6 +330,8 @@ fn load_qemu_case(
         build_group,
         build_config_path,
         build_input,
+        standalone: metadata.axbuild.standalone,
+        external_kernel: metadata.external_kernel,
     })
 }
 

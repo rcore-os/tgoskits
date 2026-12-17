@@ -119,6 +119,9 @@ pub fn boot_entropy() -> Option<[u8; 32]> {
 
 #[cfg(not(any(test, feature = "host-test")))]
 pub use axplat_dyn::boot_resources;
+#[cfg(not(any(test, feature = "host-test")))]
+#[doc(hidden)]
+pub use axplat_dyn::deferred_boot_console_failure;
 /// Reports host archive pages transferred to the general allocator.
 #[cfg(not(any(test, feature = "host-test")))]
 pub use axplat_dyn::reclaimed_initramfs;

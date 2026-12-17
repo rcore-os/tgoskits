@@ -174,6 +174,11 @@ impl ArmTimerSnapshot {
         }
     }
 
+    /// Whether sleeping requires the host to arm an emulated CNTP wakeup.
+    pub(super) const fn needs_physical_timer_wakeup(self) -> bool {
+        self.physical_timer.delivery_enabled()
+    }
+
     /// Returns whether one timer currently asserts its PPI level.
     pub const fn irq_asserted(self, kind: ArmTimerKind, physical_counter: u64) -> bool {
         self.context(kind)

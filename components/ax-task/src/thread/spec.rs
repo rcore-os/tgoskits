@@ -174,6 +174,16 @@ impl CpuSet {
         })
     }
 
+    pub(crate) fn try_clone(&self) -> Result<Self, super::TaskError> {
+        let mut words = crate::thread::allocation::try_vec(self.words.len())?;
+        words.extend_from_slice(&self.words);
+        Ok(Self {
+            words,
+            topology_len: self.topology_len,
+            allowed_count: self.allowed_count,
+        })
+    }
+
     /// Creates an empty CPU set for a topology.
     pub fn empty(cpu_count: usize) -> Self {
         Self {
@@ -564,12 +574,20 @@ impl ThreadExtensionView {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum ThreadPlacement {
+    Shared,
+    Exclusive(crate::runtime::ExclusiveThreadPermit),
+    LocalService,
+}
+
 /// Validated inputs used to create a scheduler thread record.
 #[derive(Debug)]
 pub struct ThreadSpec {
     pub(crate) execution: Option<Arc<crate::thread::execution::ThreadExecution>>,
     policy: SchedulePolicy,
     affinity: Option<CpuSet>,
+    pub(crate) placement: ThreadPlacement,
     // Runtime resources must be dropped before the extension that owns their
     // address-space and entry metadata, including on fallback destruction.
     resources: ThreadResources,
@@ -583,6 +601,7 @@ impl ThreadSpec {
             execution: None,
             policy,
             affinity: None,
+            placement: ThreadPlacement::Shared,
             resources: ThreadResources::NONE,
             extension: None,
         }
@@ -591,6 +610,14 @@ impl ThreadSpec {
     /// Restricts the thread to an explicit CPU set.
     pub fn with_affinity(mut self, affinity: CpuSet) -> Self {
         self.affinity = Some(affinity);
+        self
+    }
+
+    /// Transfers the sole workload permit for a leased CPU.
+    ///
+    /// An explicit affinity, if also supplied, must select that CPU alone.
+    pub fn with_exclusive_permit(mut self, permit: crate::runtime::ExclusiveThreadPermit) -> Self {
+        self.placement = ThreadPlacement::Exclusive(permit);
         self
     }
 

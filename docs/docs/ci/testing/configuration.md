@@ -21,17 +21,16 @@ manifest 使用 `schema_version = 3`，声明 `phase`、`group` 和非空 `check
 | --- | --- |
 | `id`、`name`、`command` | 必填且非空；`id` 在整个目录载入结果中唯一，`name` 用于显示 |
 | `default_runner`、`runner` | 文件默认 profile 和单项覆盖；省略时使用 `ubuntu-base` |
+| `[defaults]` | 可选的清单级默认字段表，自动合入每条 `[[check]]` 并允许单项覆盖 |
 | `group` | 可选的单项覆盖，覆盖清单级分组；共享 `benchmarks.toml` 用它区分 `AxVisor` 与 `Starry Apps` 的 bench case 和结果矩阵 |
-| `impact_targets`、`impact_packages` | 声明平台或软件包影响；非 Workspace 的 OS 测试必须至少声明一类 |
+| `impact_targets`、`impact_packages`、`impact_paths` | 声明平台、软件包或仓库相对路径影响；非 Workspace 的 OS 测试必须至少声明一类 |
 | `pull_request_command` | PR 或同仓普通分支 push 的影响分析为非全量时，完整替换普通命令；`dev`、`main`、tag、手动运行及全量回退不使用此覆盖 |
 | `fetch_depth` | 默认 `1`，可用非负深度、`full` 或 `incremental`。`incremental` 使用主 CI 的 `CI_INCREMENTAL_FETCH_DEPTH` |
 | `timeout_minutes` | 整个 job 的正整数超时；默认 `360` |
 | `cache_key` | 默认空；自托管行不允许非空值 |
-| `upload_xtask_bin_artifact`、`download_xtask_bin_artifact` | 任务工具 producer/consumer，单项不能同时启用两者 |
+| `upload_xtask_bin_artifact`、`download_xtask_bin_artifact` | 任务工具 producer/consumer，单项不能同时启用两者；消费行通过 `cargo` shim 与 `XTASK_BIN` 自动复用预构建二进制 |
 | `xtask_bin_artifact_name` | 默认 `tg-xtask-bin`，消费者必须匹配 producer |
-| `container_preflight` | `none`、`qemu-user` 或 `full`，省略时按环境推导 |
-| `node_version` | 默认空；非空时（如 `24`）矩阵在执行命令前用官方 `actions/setup-node` 安装该 Node 版本，供命令内 npm 使用 |
-| `requires_mkimage` | 布尔值，默认 `false`；为 `true` 时预检必须让 `mkimage` 和 `dtc` 可用（分别由 `u-boot-tools` 与 `device-tree-compiler` 提供） |
+| `node_version` | 默认空；非空时（如 `24`）在非容器宿主上用 `actions/setup-node` 安装该 Node 版本，供命令内 npm 使用 |
 | `events`、`enable_boolean_input` | 满足声明事件或启用布尔输入时选中，用于定时/手动检查 |
 | `required_base_branch` | 仅匹配指向指定 base 的 PR |
 | `wifi_secrets`、`apk_region` | Wi-Fi 凭据开关和 APK 区域环境值 |
@@ -55,6 +54,26 @@ arch = "x86_64"
 ```
 
 `kind` 必须属于 `ci_suite.py` 的 `SUPPORTED_SUITE_KINDS`。QEMU 注册要求 `arch`，board 注册要求 `board`；`cases` 可以限制覆盖的 case。注册用于把套件路径映射到已有运行能力，不只是给 Actions 增加一个标签。
+
+无法由 `qemu-<arch>.toml`、`board-<board>.toml` 或 build wrapper 发现的独立脚本，可以在对应的 `[[check.suite]]` 注册中声明 `paths`。每个元素是规范化的仓库相对路径前缀，可以指向共享根目录或架构专属文件，并且在加载清单时必须存在。命中路径的变更跳过常规 runtime case discovery，直接选择该注册所属检查并执行它的完整 `command`；同一注册不能同时声明 `paths` 和 `cases`，`ktest-*` 与 `starry-app-*` 注册已经拥有各自的路径字段，也不能再声明 `paths`。
+
+```toml
+[[check]]
+id = "test-starry-example"
+name = "Example · Suites"
+impact_targets = ["starry:aarch64"]
+command = "bash test-suit/starryos/example/shared/run.sh aarch64"
+
+[[check.suite]]
+kind = "starry-qemu"
+arch = "aarch64"
+paths = [
+    "test-suit/starryos/example/shared",
+    "test-suit/starryos/example/aarch64.config",
+]
+```
+
+一个路径命中多个注册时，只有最深前缀的注册获得归属。因此共享根目录变更会同时选择声明它的各个架构检查，而放在更深架构配置文件路径下的变更只选择声明该文件的检查。共享身份和可用性仍由同一 `[[check.suite]]` 注册与所属检查计算，未命中任何注册的套件路径仍然使规划明确失败。
 
 位于 `apps/axvisor/<组>/` 下、仅由人工发起的用例，可以在用例目录放置 `ci.toml`，内容为 `mode = "manual"`。该声明覆盖目录内的配置和用例文件。CI 优先按已有登记选择任务，只有未命中任何登记的路径才使用这项声明。手工运行仍使用原来的 AxVisor app 入口。
 

@@ -124,7 +124,7 @@ impl Ext4Filesystem {
         self.sync_with_commit_gate(checkpoint)
     }
 
-    pub(super) fn persist_latched_abort(&self) {
+    pub(in crate::ext4::rsext4) fn persist_latched_abort(&self) {
         if !self.writeback.enabled {
             return;
         }
