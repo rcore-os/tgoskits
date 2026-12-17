@@ -464,6 +464,7 @@ impl Starry {
         asset_target_dir: &Path,
     ) -> anyhow::Result<()> {
         let prepared_starry_elf = built_elf.to_path_buf();
+        let original_elf = std::fs::read(built_elf).context("read original ELF")?;
         crate::axvisor::guest_build::prepare_with_env(
             &mut self.app,
             &prepared_case.case.qemu_config_path,
@@ -476,6 +477,8 @@ impl Starry {
             ],
         )
         .await?;
+        std::fs::write(built_elf, original_elf)
+            .context("restore ELF after external-kernel preparation")?;
         if let Some(external_kernel) = &prepared_case.external_kernel {
             let mut qemu = prepared_case.qemu.clone();
             let workspace_root = self.app.workspace_root().to_path_buf();
