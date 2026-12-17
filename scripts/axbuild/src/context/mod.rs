@@ -256,6 +256,7 @@ impl AppContext {
         &mut self,
         cargo: &Cargo,
         qemu: QemuConfig,
+        runtime_elf: &std::path::Path,
     ) -> anyhow::Result<()> {
         let success_regex = crate::support::qemu_success::configured_success_regex(&qemu);
         let success_output =
@@ -285,6 +286,9 @@ impl AppContext {
             },
             self.build_config_path.as_deref(),
         )?;
+        self.invocation
+            .prepare_elf_artifact(runtime_elf.to_path_buf(), false)
+            .await?;
         let result =
             ostool_qemu::run_qemu(&mut invocation, &qemu, RunQemuOptions { dtb_dump: false }).await;
         drop(output_capture);
