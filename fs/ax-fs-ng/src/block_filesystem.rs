@@ -220,8 +220,6 @@ pub(crate) fn probe_block(
     Ok(None)
 }
 
-/// Returns the cache services for a block backend mounted by this runtime.
-#[cfg(feature = "native-block")]
 /// Mounts a block filesystem read-only from an already registered backend.
 #[cfg(feature = "native-block")]
 pub fn mount_block_filesystem_readonly(
@@ -326,6 +324,8 @@ impl BlockDevice for ReadOnlyBlockDevice {
     }
 }
 
+/// Returns the cache services for a block backend mounted by this runtime.
+#[cfg(feature = "native-block")]
 pub fn page_cache_host() -> Arc<dyn CacheHost> {
     Arc::new(crate::file::PageCacheHost)
 }

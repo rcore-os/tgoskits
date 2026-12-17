@@ -4,12 +4,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ax_lazyinit::LazyLock;
 use ax_runtime::{
     console::{self, TaskConsoleInput, TaskConsoleOutput},
-    irq::FixedIrqWorkerSignal,
     serial::{
-        Config, DataBits, Parity, RxFlag, RxItem, SerialRuntimeHandle, SerialRxSubscription,
+        Config, DataBits, Parity, RxItem, SerialRuntimeHandle, SerialRxSubscription,
         SerialTaskOutput, StopBits,
     },
 };
+#[cfg(target_arch = "riscv32")]
+use ax_runtime::{irq::FixedIrqWorkerSignal, serial::RxFlag};
 use axfs_ng_vfs::{VfsError, VfsResult};
 
 use super::{
