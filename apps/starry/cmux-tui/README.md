@@ -16,7 +16,7 @@
 | `claude` | `2.1.331` (仅 `x86_64`) | `/usr/local/bin/claude` | `target/claude-code/assets/2.1.331/` |
 | `codex` 与内置 `rg` | `0.115.0-linux-x64` / `15.1.0` (仅 `x86_64`) | `/usr/local/bin/codex`、`/usr/local/bin/rg` | `target/codex/assets/` |
 | `bash`、`curl`、`dropbear` 与 `rg` | Alpine `v3.23` (`x86_64`、`aarch64`，其中 Alpine `rg` 在 `aarch64` 注入) | `/bin/bash`、`/usr/bin/curl`、`/usr/sbin/dropbear`、`/usr/bin/dbclient`、`/usr/bin/rg` 及依赖库 | `target/cmux-tui/guest-tools/<arch>/` |
-| `node`、`npm` 与 `npx` | Alpine `v3.23` Node 24 LTS (`x86_64`、`aarch64`) | `/usr/bin/node`、`/usr/bin/nodejs`、`/usr/local/bin/npm`、`/usr/local/bin/npx`、`/usr/share/icu/` | `target/cmux-tui/guest-tools/<arch>/`（附带待内核 PR `#3357` 合入后移除的 `fix-proctitle.js` 防护） |
+| `node`、`npm` 与 `npx` | Alpine `v3.23` Node 24 LTS (`x86_64`、`aarch64`) | `/usr/bin/node`、`/usr/bin/nodejs`、`/usr/local/bin/npm`、`/usr/local/bin/npx`、`/usr/share/icu/` | `target/cmux-tui/guest-tools/<arch>/`（附带用户态 `fix-proctitle.js` 标题保护） |
 | `pty-attach-probe` | 本地源码静态编译 (`x86_64`、`aarch64`) | `/usr/libexec/cmux-tui/pty-attach-probe` | 由 `tests/pty_attach_probe.c` 经 `musl-gcc` 或 `clang` 配合 Alpine sysroot 静态编译 |
 | `cmux-tui-smoke.sh` | 离线测试脚本 (`x86_64`、`aarch64`) | `/usr/bin/cmux-tui-smoke.sh` | 由 `tests/cmux-tui-smoke.sh` 注入 |
 
@@ -65,7 +65,7 @@ cargo xtask starry app qemu -t cmux-tui --arch aarch64
 
 `qemu-x86_64.toml` 与 `qemu-aarch64.toml` 在客户机登录提示符出现后自动运行 `/usr/bin/cmux-tui-smoke.sh`。脚本依次验证五项行为，任一断言失败均输出诊断日志与 `STARRY_CMUX_TUI_FAILED` 并令外层命令返回非零退出码：
 
-1. 校验 `cmux-tui`、`rg`、`git`、`bash`、`curl`、`node`（含 `Intl` ICU 格式化）、`npm` 与 `npx` 版本（在 `x86_64` 上同时校验 `claude` 与 `codex` 版本），执行 `cmux-tui agent hook install claude codex` 确认生命周期钩子就绪。
+1. 校验 `cmux-tui`、`rg`、`git`、`bash`、`curl`、`node`（含 `Intl` ICU 格式化）版本以及预置 `npm`、`npx` 归档完整性（在 `x86_64` 上同时校验 `claude` 与 `codex` 版本），执行 `cmux-tui agent hook install claude codex` 确认生命周期钩子就绪。
 2. 启动带 `--remote --remote-ws 127.0.0.1:7789` 的 `cmux-tui server start` 守护进程，创建 `agents` 工作区并拆分为左右两个独立伪终端。
 3. 在两个伪终端内并发执行真实子进程负载（`x86_64` 执行 `claude` 与 `codex` 二进制，`aarch64` 执行 `node` 与 `rg`/`git`）及带 SGR 颜色序列的状态输出，通过 `screen wait` 与 `screen read` 验证 `libghostty-vt` 正确剥离 ANSI 转义码。
 4. 运行双终端双向协同闭环：两侧通过 `cmux-tui-hook` 上报生命周期；左侧终端经 `agent list` 发现右侧终端并下发 Git 仓库检索任务；右侧终端切换至 `working`、调用 `rg` 计算行号与 SHA-256、写入会话通知并反向回传结果，最终两侧均回到 `idle`。

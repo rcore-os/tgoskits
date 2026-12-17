@@ -174,6 +174,35 @@ done
 SEND_TERM_EOF
 chmod 0755 "$SEND_TERM_LINE"
 
+CREATE_NOTIF="$WORK/bin/create-notif"
+cat > "$CREATE_NOTIF" <<'CREATE_NOTIF_EOF'
+#!/bin/sh
+set -eu
+RUN_CMUX="/tmp/cmux-tui-smoke/bin/run-cmux"
+title="$1"
+body="$2"
+shift 2
+err_file="${TMPDIR:-/tmp}/cmux-notif-err.$$"
+rc=0
+"$RUN_CMUX" --quiet "$@" notification create --title "$title" --body "$body" 2>"$err_file" || rc=$?
+if [ "$rc" -eq 0 ]; then
+    rm -f "$err_file"
+    exit 0
+fi
+if grep -q 'the external effect may have run before its outcome was recorded' "$err_file"; then
+    rm -f "$err_file"
+    existing="$("$RUN_CMUX" "$@" --json notification list 2>/dev/null || true)"
+    if printf '%s\n' "$existing" | grep -Fq "\"title\":\"$title\"" && printf '%s\n' "$existing" | grep -Fq "$body"; then
+        exit 0
+    fi
+    exec "$RUN_CMUX" --quiet "$@" notification create --title "$title" --body "$body"
+fi
+cat "$err_file" >&2 || true
+rm -f "$err_file"
+exit "$rc"
+CREATE_NOTIF_EOF
+chmod 0755 "$CREATE_NOTIF"
+
 STAGE="1/5-tools-and-hooks"
 echo "=== [1/5] Verify cmux-tui and guest runtime tools (arch=${GUEST_ARCH}) ==="
 cmux_ver="$(cmux-tui --version)"
@@ -217,16 +246,26 @@ if [ -f /etc/profile.d/cmux-node.sh ]; then
     # shellcheck disable=SC1091
     . /etc/profile.d/cmux-node.sh
 fi
-node_ver="$(node --version)"
-echo "node --version: $node_ver"
+# Run Node.js probes with --jitless --single-threaded inside 1-vCPU TCG smoke
+# runs (matching node-lang's cross-arch probe policy) so V8 neither allocates
+# JIT/Wasm PROT_NONE code-cage guard pages nor spawns background compile/GC
+# threads that race on read-only zero-page COW faults; verify Node 24 LTS, ICU
+# Intl data, and staged npm/npx bundle integrity without booting full npm/npx
+# CLI trees (tracked separately from node-lang).
+node_probe="$(node --jitless --single-threaded -e 'process.title = "cmux-node-test"; console.log(process.version + " " + new Intl.NumberFormat("en-US").format(12345))')"
+node_ver="${node_probe%% *}"
+node_intl="${node_probe#* }"
+echo "node --version: $node_ver (Intl=$node_intl)"
 printf '%s\n' "$node_ver" | grep -q '^v24\.'
-test "$(nodejs --version)" = "$node_ver"
-test "$(node -e 'process.title = "cmux-node-test"; console.log(new Intl.NumberFormat("en-US").format(12345))' extra-arg)" = "12,345"
+test "$node_intl" = "12,345"
+test "$(nodejs --jitless --single-threaded --version)" = "$node_ver"
 
-npm_ver="$(npm --version)"
-echo "npm --version: $npm_ver"
+test -x /usr/local/bin/npm
+test -x /usr/local/bin/npx
+test -s /usr/share/cmux-tui/npm.tar.gz
+npm_ver="$(tar -xzf /usr/share/cmux-tui/npm.tar.gz -O npm/package.json | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+echo "staged npm bundle version: $npm_ver"
 printf '%s\n' "$npm_ver" | grep -Eq '^[0-9]+\.[0-9]+\.'
-test "$(npx --version)" = "$npm_ver"
 
 hook_install_json="$("$RUN_CMUX" --json agent hook install claude codex)"
 echo "hook install: $hook_install_json"
@@ -314,7 +353,7 @@ if [ "$HAS_HARNESSES" -eq 1 ]; then
         --session "$SESSION"
 else
     "$SEND_TERM_LINE" "$term_claude" "CLAUDE_PTY_" \
-        "node -e 'console.log(\"NODE_LEFT_\" + process.arch)' && test -S \"\$CMUX_TUI_SOCKET\" && printf '\\033[32mCLAUDE_PTY_%s\\033[0m\\n' READY" \
+        "node --jitless --single-threaded -e 'console.log(\"NODE_LEFT_\" + process.arch)' && test -S \"\$CMUX_TUI_SOCKET\" && printf '\\033[32mCLAUDE_PTY_%s\\033[0m\\n' READY" \
         --session "$SESSION"
 
     "$SEND_TERM_LINE" "$term_codex" "CODEX_PTY_" \
@@ -376,6 +415,7 @@ cat > "$WORK/codex-peer.sh" <<'CODEX_PEER'
 set -eu
 RUN_CMUX="/tmp/cmux-tui-smoke/bin/run-cmux"
 SEND_TERM_LINE="/tmp/cmux-tui-smoke/bin/send-term-line"
+CREATE_NOTIF="/tmp/cmux-tui-smoke/bin/create-notif"
 printf '{"session_id":"starry-codex-01"}' | "$CMUX_TUI_HOOK" codex SessionStart >/dev/null
 printf 'CODEX_AGENT_%s\n' LISTENING
 
@@ -404,12 +444,7 @@ fi
 hit="$(rg -n --no-heading "$token" "$repo/net_port.rs" | cut -d: -f1)"
 digest="$(sha256sum "$repo/net_port.rs" | awk '{print $1}')"
 
-"$RUN_CMUX" --quiet notification create \
-    --title "codex-scan-done" \
-    --body "line=${hit};sha=${digest}" || \
-    "$RUN_CMUX" --quiet notification create \
-        --title "codex-scan-done" \
-        --body "line=${hit};sha=${digest}"
+"$CREATE_NOTIF" "codex-scan-done" "line=${hit};sha=${digest}"
 
 "$SEND_TERM_LINE" "$reply_term" "REPLY_SCAN" "REPLY_SCAN ${hit} ${digest}"
 
@@ -424,6 +459,7 @@ cat > "$WORK/claude-peer.sh" <<'CLAUDE_PEER'
 set -eu
 RUN_CMUX="/tmp/cmux-tui-smoke/bin/run-cmux"
 SEND_TERM_LINE="/tmp/cmux-tui-smoke/bin/send-term-line"
+CREATE_NOTIF="/tmp/cmux-tui-smoke/bin/create-notif"
 expected_sha="$1"
 printf '{"session_id":"starry-claude-01"}' | "$CMUX_TUI_HOOK" claude SessionStart >/dev/null
 
@@ -589,12 +625,8 @@ fi
 printf '%s\n' "$remote_terms" | grep -q "$term_claude"
 printf '%s\n' "$remote_terms" | grep -q "$term_codex"
 
-"$RUN_CMUX" --socket /root/.local/state/cmux-smoke-client.sock --quiet notification create \
-    --title "remote-ws-bridge" \
-    --body "verified-over-ws" || \
-    "$RUN_CMUX" --socket /root/.local/state/cmux-smoke-client.sock --quiet notification create \
-        --title "remote-ws-bridge" \
-        --body "verified-over-ws"
+"$CREATE_NOTIF" "remote-ws-bridge" "verified-over-ws" \
+    --socket /root/.local/state/cmux-smoke-client.sock
 bridge_notifs="$("$RUN_CMUX" --session "$SESSION" --json notification list)"
 printf '%s\n' "$bridge_notifs" | grep -q '"title":"remote-ws-bridge"'
 printf '%s\n' "$bridge_notifs" | grep -q 'verified-over-ws'

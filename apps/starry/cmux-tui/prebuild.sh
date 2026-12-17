@@ -72,22 +72,38 @@ trap cleanup EXIT INT TERM
 
 [[ -n "$overlay_dir" ]] || { echo "error: STARRY_OVERLAY_DIR is required" >&2; exit 1; }
 
+compiler_supports_static_link() {
+    local cc_bin="$1"
+    local out="$tmp_dir/cc-static-check.$$"
+    if printf 'int main(void) { return 0; }\n' | "$cc_bin" -x c - -static -o "$out" >/dev/null 2>&1; then
+        rm -f "$out"
+        return 0
+    fi
+    rm -f "$out"
+    return 1
+}
+
 find_static_c_compiler() {
-    local candidate
-    for candidate in \
-        "${arch}-linux-musl-gcc" \
-        "${arch}-unknown-linux-musl-gcc" \
-        "/opt/${arch}-linux-musl-cross/bin/${arch}-linux-musl-gcc" \
-        "/opt/cross/${arch}-linux-musl-cross/bin/${arch}-linux-musl-gcc"; do
-        if command -v "$candidate" >/dev/null 2>&1; then
-            command -v "$candidate"
+    local candidate resolved
+    local -a candidates=(
+        "${arch}-linux-musl-gcc"
+        "${arch}-linux-musl-cc"
+        "${arch}-unknown-linux-musl-gcc"
+        "${arch}-unknown-linux-musl-cc"
+        "/opt/${arch}-linux-musl-cross/bin/${arch}-linux-musl-gcc"
+        "/opt/${arch}-linux-musl-cross/bin/${arch}-linux-musl-cc"
+        "/opt/cross/${arch}-linux-musl-cross/bin/${arch}-linux-musl-gcc"
+        "/opt/cross/${arch}-linux-musl-cross/bin/${arch}-linux-musl-cc"
+    )
+    if [[ "$host_os" = "Linux" && "$normalized_host_arch" = "$arch" ]]; then
+        candidates+=("musl-gcc" "gcc")
+    fi
+    for candidate in "${candidates[@]}"; do
+        if resolved="$(command -v "$candidate" 2>/dev/null)" && compiler_supports_static_link "$resolved"; then
+            printf '%s\n' "$resolved"
             return 0
         fi
     done
-    if [[ "$host_os" = "Linux" && "$normalized_host_arch" = "$arch" ]] && command -v gcc >/dev/null 2>&1; then
-        command -v gcc
-        return 0
-    fi
     return 1
 }
 
@@ -354,11 +370,20 @@ run_in_staging() {
 alpine_https_mirrors() {
     local candidate existing seen
     local -a candidates=()
+    local -a default_mirrors=(
+        "https://dl-cdn.alpinelinux.org/alpine"
+        "https://mirrors.tuna.tsinghua.edu.cn/alpine"
+    )
+    if [[ "${STARRY_APK_REGION:-}" = "china" ]]; then
+        default_mirrors=(
+            "https://mirrors.tuna.tsinghua.edu.cn/alpine"
+            "https://dl-cdn.alpinelinux.org/alpine"
+        )
+    fi
     for candidate in \
         "${STARRY_APK_MIRROR:-}" \
         "${ALPINE_MIRROR:-}" \
-        "https://dl-cdn.alpinelinux.org/alpine" \
-        "https://mirrors.tuna.tsinghua.edu.cn/alpine"; do
+        "${default_mirrors[@]}"; do
         [[ -n "$candidate" ]] || continue
         candidate="${candidate%/}"
         if [[ "$candidate" != https://* ]]; then
@@ -774,9 +799,8 @@ prepare_alpine_guest_tools() {
     tar -czf "$stage_cache/usr/share/cmux-tui/npm.tar.gz" \
         -C "$staging_root/usr/lib/node_modules" npm
 
-    # Temporary user-space guard against libuv uv_set_process_title() underflow
-    # while StarryOS kernel PR #3357 (loader.rs contiguous argv stack layout)
-    # is pending merge into dev; remove once #3357 lands.
+    # Keep process.title assignments inside JavaScript so Node CLI tools do not
+    # overwrite adjacent argv/env stack memory via libuv uv_set_process_title().
     cat > "$stage_cache/usr/share/cmux-tui/fix-proctitle.js" <<'FIXEOF'
 'use strict';
 let currentTitle = process.argv0 || 'node';
@@ -881,6 +905,10 @@ compile_pty_attach_probe() {
             fi
             "${extract_cmd[@]}" -R "rdump /usr/include $sysroot/usr" "$rootfs_img" >/dev/null
             "${extract_cmd[@]}" -R "rdump /usr/lib $sysroot/usr" "$rootfs_img" >/dev/null
+            if [[ ! -f "$sysroot/usr/include/unistd.h" || ! -f "$sysroot/usr/lib/libc.a" ]]; then
+                echo "error: debugfs extraction of Alpine C headers/static libc into $sysroot failed" >&2
+                exit 1
+            fi
         fi
         gcc_dir="$(find "$sysroot/usr/lib/gcc" -name 'crtbeginT.o' -exec dirname {} \; 2>/dev/null | head -n 1)"
         if [[ -z "$gcc_dir" ]]; then
