@@ -11,10 +11,13 @@ use harness_suite::{
         Adapter,
         manifest::{AgentManifest, DIMENSIONS},
     },
-    core::{DimResult, RunOptions, Status, print_matrix, report::to_agent_json, run_agent},
+    core::{
+        DimResult, RunOptions, Status, gate::matrix_gate, print_matrix, report::to_agent_json,
+        run_agent,
+    },
     mock::{json::Json, server::MockServer},
     protocol::{MockReply, ModelRequest, ToolCall, protocol_by_id},
-    registry::Registry,
+    registry::{Registry, Tier},
 };
 
 static SELFTEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -421,7 +424,7 @@ fn run_command(args: &[String]) -> ExitCode {
         workdir_base.as_deref(),
         suite_bin_dir.as_deref(),
     ) {
-        Ok(results) => {
+        Ok((results, tier, caps)) => {
             if results.is_empty() {
                 eprintln!("harness-suite: no dimensions selected; refusing a zero-row matrix");
                 return ExitCode::from(2);
@@ -436,7 +439,15 @@ fn run_command(args: &[String]) -> ExitCode {
                 }
                 println!("HARNESS_JSON_WRITTEN: {}", path.display());
             }
-            if results.iter().any(|result| result.status == Status::Fail) {
+            // Full matrices are gated: #3412 requires D1_FS/D2_SHELL to PASS
+            // for `required` agents and every declared capability to PASS.
+            // A filtered `--only-dim` run is a one-row view and is not gated.
+            let violations = matrix_gate(&results, tier, &caps, dim.is_none());
+            for line in &violations {
+                eprintln!("harness-suite: {line}");
+            }
+            if results.iter().any(|result| result.status == Status::Fail) || !violations.is_empty()
+            {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -468,7 +479,7 @@ fn run_agent_rows(
     dim: Option<&str>,
     workdir_base: Option<&Path>,
     suite_bin_dir: Option<&Path>,
-) -> Result<Vec<DimResult>, String> {
+) -> Result<(Vec<DimResult>, Tier, Vec<String>), String> {
     let registry = Registry::load(registry_path)?;
     let entry = registry.find(agent_id).ok_or_else(|| {
         format!(
@@ -516,14 +527,18 @@ fn run_agent_rows(
         None => unique_run_root(&std::env::temp_dir(), agent_id),
     };
 
-    Ok(run_agent(
-        &manifest,
-        &RunOptions {
-            adapter_dir: &adapter_dir,
-            suite_bin_dir: &suite_bin_dir,
-            base_workdir: &base,
-            only_dim: dim,
-        },
+    Ok((
+        run_agent(
+            &manifest,
+            &RunOptions {
+                adapter_dir: &adapter_dir,
+                suite_bin_dir: &suite_bin_dir,
+                base_workdir: &base,
+                only_dim: dim,
+            },
+        ),
+        entry.tier,
+        manifest.caps.clone(),
     ))
 }
 
