@@ -12,6 +12,9 @@ pub(super) const PCI_MEMORY_BASE: u64 = 0xc000_0000;
 pub(super) const PCI_MEMORY_SIZE: u64 = 0x1000_0000;
 const CONFIG_SLOT: &str = "config-ports";
 const ECAM_SLOT: &str = "ecam";
+// OVMF uses its build-time Q35 PCIEXBAR before consuming the guest MCFG.
+const OVMF_ECAM_BASE: u64 = 0xe000_0000;
+const OVMF_ECAM_SLOT: &str = "ovmf-ecam";
 const MEMORY_SLOT: &str = "memory-aperture";
 const PCIEXBAR_OFFSET: u16 = 0x60;
 const PCIEXBAR_SIZE: u16 = 8;
@@ -21,10 +24,11 @@ pub(super) fn host_key() -> PciHostKey {
     PciHostKey::new("x86-q35").expect("static x86 PCI host key is valid")
 }
 
-pub(super) fn provider() -> DeviceManagerResult<PciHostProvider> {
+pub(super) fn provider(ovmf: bool) -> DeviceManagerResult<PciHostProvider> {
     let host_id = DeviceNodeId::new(PCI_HOST_NODE)?;
     let model: Arc<dyn DeviceModel> = Arc::new(X86PciHostModel {
         host_id: host_id.clone(),
+        ovmf,
     });
     let node = DeviceNodeSpec::virtual_device(host_id.clone(), model);
     let provider = PciHostProvider::new(host_key(), node, ResourceSlot::new(MEMORY_SLOT)?)
@@ -50,11 +54,12 @@ pub(super) fn provider() -> DeviceManagerResult<PciHostProvider> {
 
 struct X86PciHostModel {
     host_id: DeviceNodeId,
+    ovmf: bool,
 }
 
 impl DeviceModel for X86PciHostModel {
     fn requirements(&self) -> DeviceManagerResult<DeviceRequirements> {
-        DeviceRequirements::new()
+        let requirements = DeviceRequirements::new()
             .with_pio(
                 ResourceSlot::new(CONFIG_SLOT)?,
                 X86PciConfigFrontend::PORT_SIZE,
@@ -72,7 +77,17 @@ impl DeviceModel for X86PciHostModel {
                 PCI_MEMORY_SIZE,
                 PCI_MEMORY_SIZE,
                 ResourceRequest::Fixed(PCI_MEMORY_BASE),
+            )?;
+        if self.ovmf {
+            requirements.with_mmio(
+                ResourceSlot::new(OVMF_ECAM_SLOT)?,
+                PCI_ECAM_SIZE,
+                PCI_ECAM_SIZE,
+                ResourceRequest::Fixed(OVMF_ECAM_BASE),
             )
+        } else {
+            Ok(requirements)
+        }
     }
 
     fn firmware(&self) -> DeviceFirmwareSpec {
@@ -120,6 +135,14 @@ impl DeviceModel for X86PciHostModel {
             ecam.1,
             binding.clone(),
         )?));
+        if self.ovmf {
+            let (base, size) = context.mmio(OVMF_ECAM_SLOT)?;
+            bundle.add_device(Arc::new(PciEcamConfigFrontend::try_new(
+                base,
+                size,
+                binding.clone(),
+            )?));
+        }
         bundle.add_device(Arc::new(PciMemoryApertureDevice::new(
             memory.0,
             memory.1,
@@ -184,7 +207,7 @@ mod tests {
                 DeviceNodeId::new("ioapic").unwrap(),
             ))
             .unwrap();
-        graph.register_pci_host(provider().unwrap()).unwrap();
+        graph.register_pci_host(provider(false).unwrap()).unwrap();
         let mut pools = ResourcePools::new();
         pools
             .allow_fixed_pio(

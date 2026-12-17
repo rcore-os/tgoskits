@@ -17,19 +17,10 @@ impl MachinePlatform for Riscv64Arch {
 }
 
 impl BootImagePlatform for Riscv64Arch {
-    fn load_guest_dtb(
+    fn load_images_from_filesystem(
         loader: &mut crate::boot::images::ImageLoaderCore<'_>,
-        dtb: &crate::boot::fdt::GuestDtbImage,
     ) -> AxVmResult {
-        let bytes = dtb.as_bytes();
-        let source = std::ptr::NonNull::new(bytes.as_ptr() as *mut u8)
-            .ok_or_else(|| ax_err_type!(InvalidData, "Guest DTB pointer is null"))?;
-        crate::boot::fdt::core::create::update_fdt(
-            source,
-            bytes.len(),
-            &mut *loader.vm,
-            &loader.config,
-        )
+        loader.load_fdt_images()
     }
 }
 

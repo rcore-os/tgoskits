@@ -1,13 +1,18 @@
 //! Shared GICv3 Distributor state.
 
 use alloc::vec::Vec;
+use core::{
+    ops::{Deref, DerefMut},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
+use ax_sync::{RawSpinLock, RawSpinLockIrqSaveGuard};
 use axvm_types::AccessWidth;
 
 use crate::{
-    GicAffinity, GicV3SpiOwnership, IntId, InterruptRecord, InterruptState, Priority,
+    GicAffinity, GicV3SpiOwnership, GicVcpuId, IntId, InterruptRecord, InterruptState, Priority,
     RegisterRegion, SpiId, TriggerMode, VgicError, VgicResult,
-    controller::ControllerConfig as GicV3Config,
+    controller::{ControllerConfig as GicV3Config, SpiBacking},
     register::{
         GICD_CTLR, GICD_ICACTIVER, GICD_ICENABLER, GICD_ICFGR, GICD_ICPENDR, GICD_IGROUPR,
         GICD_IIDR, GICD_IPRIORITYR, GICD_IROUTER, GICD_ISACTIVER, GICD_ISENABLER, GICD_ISPENDR,
@@ -15,11 +20,34 @@ use crate::{
     },
 };
 
+/// A shared SPI has one architectural record. Routing changes and LR fold
+/// both use this record, even when its configured target and owner differ.
+pub(crate) struct IrqRecord {
+    interrupt: InterruptRecord,
+    explicitly_owned: bool,
+    fixed_route: bool,
+    pub(crate) delivery_owner: Option<GicVcpuId>,
+    pub(crate) backing: Option<SpiBacking>,
+    pub(crate) releasing: bool,
+}
+
+impl Deref for IrqRecord {
+    type Target = InterruptRecord;
+
+    fn deref(&self) -> &Self::Target {
+        &self.interrupt
+    }
+}
+
+impl DerefMut for IrqRecord {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.interrupt
+    }
+}
+
 pub(crate) struct DistributorState {
-    enabled: bool,
-    interrupts: Vec<InterruptRecord>,
-    explicitly_owned: Vec<bool>,
-    fixed_routes: Vec<bool>,
+    enabled: AtomicBool,
+    interrupts: Vec<RawSpinLock<IrqRecord>>,
 }
 
 impl DistributorState {
@@ -27,54 +55,72 @@ impl DistributorState {
         let mut interrupts = Vec::with_capacity(spi_count);
         for index in 0..spi_count {
             let raw = 32 + index as u32;
-            interrupts.push(InterruptRecord::new(
-                IntId::Spi(SpiId::new(raw)?),
-                TriggerMode::Level,
-            ));
+            interrupts.push(RawSpinLock::new(IrqRecord {
+                interrupt: InterruptRecord::new(IntId::Spi(SpiId::new(raw)?), TriggerMode::Level),
+                explicitly_owned: false,
+                fixed_route: false,
+                delivery_owner: None,
+                backing: None,
+                releasing: false,
+            }));
         }
         Ok(Self {
-            enabled: false,
-            explicitly_owned: alloc::vec![false; interrupts.len()],
-            fixed_routes: alloc::vec![false; interrupts.len()],
+            enabled: AtomicBool::new(false),
             interrupts,
         })
     }
 
-    pub(crate) const fn enabled(&self) -> bool {
-        self.enabled
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
     }
 
-    pub(crate) fn set_enabled_for_rollback(&mut self, enabled: bool) {
-        self.enabled = enabled;
+    pub(crate) fn set_enabled_for_rollback(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
     }
 
-    pub(crate) fn interrupt(&self, spi: SpiId) -> VgicResult<&InterruptRecord> {
+    pub(crate) fn interrupt(
+        &self,
+        spi: SpiId,
+    ) -> VgicResult<RawSpinLockIrqSaveGuard<'_, IrqRecord>> {
         self.interrupts
             .get((spi.raw() - 32) as usize)
+            .map(RawSpinLock::lock_irqsave)
             .ok_or(VgicError::InvalidIntId { raw: spi.raw() })
     }
 
-    pub(crate) fn interrupt_mut(&mut self, spi: SpiId) -> VgicResult<&mut InterruptRecord> {
-        self.interrupts
-            .get_mut((spi.raw() - 32) as usize)
-            .ok_or(VgicError::InvalidIntId { raw: spi.raw() })
+    pub(crate) fn backing(&self, spi: SpiId) -> Option<SpiBacking> {
+        self.interrupt(spi).ok().and_then(|record| record.backing)
     }
 
-    pub(crate) fn set_trigger(&mut self, spi: SpiId, trigger: TriggerMode) -> VgicResult {
-        self.interrupt_mut(spi)?.set_trigger(trigger);
+    /// Visits configured records in INTID order. Only control-plane callers
+    /// enumerate all bindings. The data plane addresses a single SPI directly.
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = (SpiId, SpiBacking)> + '_ {
+        self.interrupts.iter().filter_map(|slot| {
+            let record = slot.lock_irqsave();
+            let IntId::Spi(spi) = record.intid() else {
+                unreachable!("Distributor slots always contain SPIs");
+            };
+            Some((spi, record.backing?))
+        })
+    }
+
+    pub(crate) fn set_releasing(&self, spi: SpiId, releasing: bool) -> VgicResult<bool> {
+        let mut record = self.interrupt(spi)?;
+        let changed = record.releasing != releasing;
+        record.releasing = releasing;
+        Ok(changed)
+    }
+
+    pub(crate) fn set_trigger(&self, spi: SpiId, trigger: TriggerMode) -> VgicResult {
+        self.interrupt(spi)?.set_trigger(trigger);
         Ok(())
     }
 
-    pub(crate) fn set_route(&mut self, spi: SpiId, route: GicAffinity) -> VgicResult {
-        self.interrupt_mut(spi)?.set_route(route);
-        Ok(())
-    }
-
-    pub(crate) fn set_cpu_target_mask(&mut self, spi: SpiId, mask: u8) -> VgicResult {
-        if self.fixed_routes[(spi.raw() - 32) as usize] {
-            return Ok(());
+    pub(crate) fn set_cpu_target_mask(&self, spi: SpiId, mask: u8) -> VgicResult {
+        let mut record = self.interrupt(spi)?;
+        if !record.fixed_route {
+            record.set_cpu_target_mask(mask);
         }
-        self.interrupt_mut(spi)?.set_cpu_target_mask(mask);
         Ok(())
     }
 
@@ -82,21 +128,17 @@ impl DistributorState {
         Ok(self.interrupt(spi)?.cpu_target_mask().unwrap_or(1))
     }
 
-    pub(crate) fn claim_software_spi(&mut self, spi: SpiId) -> VgicResult {
+    pub(crate) fn claim_software_spi(&self, spi: SpiId) -> VgicResult {
         self.claim_spi(spi, None)
     }
 
-    pub(crate) fn claim_physical_spi(&mut self, spi: SpiId, route: GicAffinity) -> VgicResult {
+    pub(crate) fn claim_physical_spi(&self, spi: SpiId, route: GicAffinity) -> VgicResult {
         self.claim_spi(spi, Some(route))
     }
 
-    fn claim_spi(&mut self, spi: SpiId, fixed_route: Option<GicAffinity>) -> VgicResult {
-        let index = (spi.raw() - 32) as usize;
-        let owned = self
-            .explicitly_owned
-            .get_mut(index)
-            .ok_or(VgicError::InvalidIntId { raw: spi.raw() })?;
-        if *owned {
+    fn claim_spi(&self, spi: SpiId, fixed_route: Option<GicAffinity>) -> VgicResult {
+        let mut record = self.interrupt(spi)?;
+        if record.explicitly_owned {
             return Err(VgicError::NativeState {
                 operation: "claim GICv3 SPI",
                 vcpu: None,
@@ -106,34 +148,23 @@ impl DistributorState {
                 detail: crate::NativeStateDetail::None,
             });
         }
-        *owned = true;
-        self.fixed_routes[index] = fixed_route.is_some();
+        record.explicitly_owned = true;
+        record.fixed_route = fixed_route.is_some();
         if let Some(route) = fixed_route {
-            self.interrupt_mut(spi)?.set_route(route);
+            record.set_route(route);
         }
         Ok(())
     }
 
-    pub(crate) fn release_spi_claim(&mut self, spi: SpiId) -> VgicResult {
-        let index = (spi.raw() - 32) as usize;
-        *self
-            .explicitly_owned
-            .get_mut(index)
-            .ok_or(VgicError::InvalidIntId { raw: spi.raw() })? = false;
-        self.fixed_routes[index] = false;
-        let interrupt = self.interrupt_mut(spi)?;
-        interrupt.clear_route();
-        interrupt.set_trigger(TriggerMode::Level);
-        Ok(())
-    }
-
-    pub(crate) fn set_level(&mut self, spi: SpiId, asserted: bool) -> VgicResult {
-        self.interrupt_mut(spi)?.set_level(asserted);
-        Ok(())
-    }
-
-    pub(crate) fn pulse(&mut self, spi: SpiId) -> VgicResult {
-        self.interrupt_mut(spi)?.pulse();
+    pub(crate) fn release_spi_claim(&self, spi: SpiId) -> VgicResult {
+        let mut record = self.interrupt(spi)?;
+        record.explicitly_owned = false;
+        record.fixed_route = false;
+        record.delivery_owner = None;
+        record.backing = None;
+        record.releasing = false;
+        record.clear_route();
+        record.set_trigger(TriggerMode::Level);
         Ok(())
     }
 
@@ -155,7 +186,7 @@ impl DistributorState {
         match offset {
             GICD_CTLR => {
                 require_width(offset, width, AccessWidth::Dword, "read")?;
-                Ok((self.enabled as u64) << 1 | 1 << 4)
+                Ok((self.enabled() as u64) << 1 | 1 << 4)
             }
             GICD_TYPER => {
                 require_width(offset, width, AccessWidth::Dword, "read")?;
@@ -229,7 +260,7 @@ impl DistributorState {
     }
 
     pub(crate) fn write(
-        &mut self,
+        &self,
         offset: u64,
         width: AccessWidth,
         value: u64,
@@ -245,17 +276,19 @@ impl DistributorState {
         match offset {
             GICD_CTLR => {
                 require_width(offset, width, AccessWidth::Dword, "write")?;
-                self.enabled = value & (1 << 1) != 0;
-                if self.enabled {
-                    candidates.extend(
-                        self.interrupts
-                            .iter()
-                            .filter(|interrupt| interrupt.deliverable())
-                            .filter_map(|interrupt| match interrupt.intid() {
-                                IntId::Spi(spi) => Some(spi),
-                                _ => None,
-                            }),
-                    );
+                let enabled = value & (1 << 1) != 0;
+                self.enabled.store(enabled, Ordering::Release);
+                if enabled {
+                    candidates.extend(self.interrupts.iter().filter_map(|record| {
+                        let record = record.lock_irqsave();
+                        if record.deliverable()
+                            && let IntId::Spi(spi) = record.intid()
+                        {
+                            Some(spi)
+                        } else {
+                            None
+                        }
+                    }));
                 }
             }
             _ if word_index(offset, GICD_ISENABLER, 32).is_some() => {
@@ -265,15 +298,20 @@ impl DistributorState {
                     GICD_ISENABLER,
                     value,
                     config,
-                    Some(candidates),
+                    candidates,
                     |interrupt| interrupt.set_enabled(true),
                 )?;
             }
             _ if word_index(offset, GICD_ICENABLER, 32).is_some() => {
                 require_width(offset, width, AccessWidth::Dword, "write")?;
-                self.write_flags(offset, GICD_ICENABLER, value, config, None, |interrupt| {
-                    interrupt.set_enabled(false)
-                })?;
+                self.write_flags(
+                    offset,
+                    GICD_ICENABLER,
+                    value,
+                    config,
+                    candidates,
+                    |interrupt| interrupt.set_enabled(false),
+                )?;
             }
             _ if word_index(offset, GICD_ISPENDR, 32).is_some() => {
                 require_width(offset, width, AccessWidth::Dword, "write")?;
@@ -282,21 +320,31 @@ impl DistributorState {
                     GICD_ISPENDR,
                     value,
                     config,
-                    Some(candidates),
+                    candidates,
                     |interrupt| interrupt.set_pending(true),
                 )?;
             }
             _ if word_index(offset, GICD_ICPENDR, 32).is_some() => {
                 require_width(offset, width, AccessWidth::Dword, "write")?;
-                self.write_flags(offset, GICD_ICPENDR, value, config, None, |interrupt| {
-                    interrupt.set_pending(false)
-                })?;
+                self.write_flags(
+                    offset,
+                    GICD_ICPENDR,
+                    value,
+                    config,
+                    candidates,
+                    |interrupt| interrupt.set_pending(false),
+                )?;
             }
             _ if word_index(offset, GICD_ISACTIVER, 32).is_some() => {
                 require_width(offset, width, AccessWidth::Dword, "write")?;
-                self.write_flags(offset, GICD_ISACTIVER, value, config, None, |interrupt| {
-                    interrupt.set_active(true)
-                })?;
+                self.write_flags(
+                    offset,
+                    GICD_ISACTIVER,
+                    value,
+                    config,
+                    candidates,
+                    |interrupt| interrupt.set_active(true),
+                )?;
             }
             _ if word_index(offset, GICD_ICACTIVER, 32).is_some() => {
                 require_width(offset, width, AccessWidth::Dword, "write")?;
@@ -305,12 +353,12 @@ impl DistributorState {
                     GICD_ICACTIVER,
                     value,
                     config,
-                    Some(candidates),
+                    candidates,
                     InterruptRecord::complete,
                 )?;
             }
             _ if (GICD_IPRIORITYR..GICD_IPRIORITYR + 1020).contains(&offset) => {
-                self.write_priorities(offset, width, value, config)?;
+                self.write_priorities(offset, width, value, config, candidates)?;
             }
             _ if word_index(offset, GICD_ICFGR, 64).is_some() => {
                 require_width(offset, width, AccessWidth::Dword, "write")?;
@@ -324,10 +372,9 @@ impl DistributorState {
                     if !self.guest_owns_spi(spi, config)? {
                         return Ok(());
                     }
-                    if !self.fixed_routes[(spi.raw() - 32) as usize] {
-                        self.set_route(spi, GicAffinity::from_mpidr(value))?;
-                    }
-                    if self.interrupt(spi)?.deliverable() {
+                    let mut record = self.interrupt(spi)?;
+                    if !record.fixed_route {
+                        record.set_route(GicAffinity::from_mpidr(value));
                         candidates.push(spi);
                     }
                 }
@@ -351,7 +398,7 @@ impl DistributorState {
             if raw >= 32
                 && let Ok(spi) = SpiId::new(raw)
                 && self.guest_owns_spi(spi, config).unwrap_or(false)
-                && self.interrupt(spi).is_ok_and(&predicate)
+                && self.interrupt(spi).is_ok_and(|record| predicate(&record))
             {
                 value |= 1 << bit;
             }
@@ -360,12 +407,12 @@ impl DistributorState {
     }
 
     fn write_flags(
-        &mut self,
+        &self,
         offset: u64,
         canonical_base: u64,
         value: u64,
         config: &GicV3Config,
-        mut candidates: Option<&mut Vec<SpiId>>,
+        candidates: &mut Vec<SpiId>,
         mut update: impl FnMut(&mut InterruptRecord),
     ) -> VgicResult<()> {
         let index = ((offset - canonical_base) % 0x80) / 4;
@@ -377,17 +424,10 @@ impl DistributorState {
             if raw >= 32
                 && let Ok(spi) = SpiId::new(raw)
                 && self.guest_owns_spi(spi, config)?
-                && let Ok(interrupt) = self.interrupt_mut(spi)
+                && let Ok(mut interrupt) = self.interrupt(spi)
             {
-                update(interrupt);
-                // Only the flag writes that can make an interrupt newly
-                // deliverable report candidates, matching the pre-refactor
-                // per-register behaviour.
-                if interrupt.deliverable()
-                    && let Some(candidates) = candidates.as_mut()
-                {
-                    candidates.push(spi);
-                }
+                update(&mut interrupt);
+                candidates.push(spi);
             }
         }
         Ok(())
@@ -414,20 +454,22 @@ impl DistributorState {
     }
 
     fn write_priorities(
-        &mut self,
+        &self,
         offset: u64,
         width: AccessWidth,
         value: u64,
         config: &GicV3Config,
+        candidates: &mut Vec<SpiId>,
     ) -> VgicResult {
         for byte in 0..width.size() {
             let raw = (offset - GICD_IPRIORITYR) as u32 + byte as u32;
             if raw >= 32
                 && let Ok(spi) = SpiId::new(raw)
                 && self.guest_owns_spi(spi, config)?
-                && let Ok(interrupt) = self.interrupt_mut(spi)
+                && let Ok(mut interrupt) = self.interrupt(spi)
             {
                 interrupt.set_priority(Priority::new((value >> (byte * 8)) as u8));
+                candidates.push(spi);
             }
         }
         Ok(())
@@ -451,14 +493,14 @@ impl DistributorState {
         Ok(value)
     }
 
-    fn write_configuration(&mut self, offset: u64, value: u64, config: &GicV3Config) -> VgicResult {
+    fn write_configuration(&self, offset: u64, value: u64, config: &GicV3Config) -> VgicResult {
         let index = (offset - GICD_ICFGR) / 4;
         for entry in 0..16u32 {
             let raw = index as u32 * 16 + entry;
             if raw >= 32
                 && let Ok(spi) = SpiId::new(raw)
                 && self.guest_owns_spi(spi, config)?
-                && let Ok(interrupt) = self.interrupt_mut(spi)
+                && let Ok(mut interrupt) = self.interrupt(spi)
             {
                 let trigger = if value & (0b10 << (entry * 2)) != 0 {
                     TriggerMode::Edge
@@ -484,10 +526,7 @@ impl DistributorState {
         if config.spi_ownership() == GicV3SpiOwnership::AllGuestOwned {
             return Ok(true);
         }
-        self.explicitly_owned
-            .get((spi.raw() - 32) as usize)
-            .copied()
-            .ok_or(VgicError::InvalidIntId { raw: spi.raw() })
+        Ok(self.interrupt(spi)?.explicitly_owned)
     }
 }
 

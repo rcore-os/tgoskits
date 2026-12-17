@@ -62,6 +62,9 @@ submodule never fails the gate - the synthetic legs always run and gate.
 
 ## Build / run
 
+Use the base rootfs's stable `main` and `community` repositories for FFmpeg. `cargo xtask`
+applies `STARRY_APK_REGION` or `STARRY_APK_MIRROR` before prebuild without changing the branch.
+
 `prebuild.sh` extracts the base Alpine rootfs, `apk add`s the `ffmpeg` runtime for the target arch via
 qemu-user, cross-compiles the four cells with a host musl-cross toolchain (the cells link only libc/libm
 and shell out to the on-target ffmpeg CLI, so no target gcc is used - the staging gcc's cc1 cannot exec

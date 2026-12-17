@@ -52,7 +52,7 @@ pub mod config;
 
 pub use ax_cpumask::CpuMask;
 pub use ax_std::os::arceos::task::sched::{RtPriority, SchedulePolicy};
-pub use axdevice::{IvshmemLinkRegistry, SerialBackend, SerialBackendFactory};
+pub use axdevice::{IvshmemLinkRegistry, PollableDeviceOps, SerialBackend, SerialBackendFactory};
 pub use axvm_types::{
     AccessWidth, GuestPhysAddr, HostPhysAddr, InterruptTriggerMode, MappingFlags, Port, SysRegAddr,
     VMId, VmBackendError, VmVcpuState,
@@ -77,7 +77,7 @@ pub use irq::model::{
     DeliveryToken, InterruptControllerEndpoint, InterruptSourceId, RunEpoch, SourceEvent,
     VcpuLocalInterrupts, VcpuLocalTimer, VcpuTimerIngress,
 };
-pub use lifecycle::{StopReason, VmStatus};
+pub use lifecycle::{RunRetirement, StopReason, VmStatus};
 pub use manager::{
     CpuObservation, DeviceObservation, GuestCpuFreqBackend, GuestCpuFreqError, MemoryObservation,
     VmConfigSnapshot, VmCreatePlan, VmHandle, VmLifecycleSubscription, VmManager, VmSnapshot,
@@ -86,7 +86,9 @@ pub use operation::VmOperation;
 pub use runtime::queue::SignalError;
 pub use services::VcpuInterruptPort;
 pub(crate) use vm::AxVM;
-pub use vm::{FwCfgDeviceConfig, PreparedMemoryLayout, VMMemoryRegion, VcpuSnapshot};
+pub use vm::{
+    FwCfgDeviceConfig, HostDmaBlocker, PreparedMemoryLayout, VMMemoryRegion, VcpuSnapshot,
+};
 
 /// Returns the guest identity currently loaded on this CPU.
 pub fn current_vm_id() -> Option<VMId> {
@@ -103,6 +105,32 @@ pub(crate) type AxVMPerCpu = vcpu::AxPerCpu<arch::current::ArchPerCpu>;
 
 #[cfg(test)]
 mod host_link_symbols {
+    // Linux host tests link without the kernel runtime linker script and never
+    // execute supervisor trap recovery. Keep each empty table aligned and its
+    // start/end at the same non-null address; separate Rust statics would not
+    // guarantee those bounds describe an empty range.
+    #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
+    core::arch::global_asm!(
+        ".pushsection .rodata.axvm_host_exception_tables, \"a\"",
+        ".balign 4",
+        ".global _ex_table_start, _ex_table_end",
+        ".global _nofault_ex_table_start, _nofault_ex_table_end",
+        "_ex_table_start:",
+        "_ex_table_end:",
+        "_nofault_ex_table_start:",
+        "_nofault_ex_table_end:",
+        ".byte 0",
+        ".popsection",
+    );
+
+    #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
+    #[test]
+    fn host_image_links_cpu_trap_dependencies() {
+        // Taking the address retains the real trap entry and its recovery
+        // dependencies without executing privileged code under qemu-user.
+        std::hint::black_box(ax_cpu::boot::init_trap as fn());
+    }
+
     #[unsafe(no_mangle)]
     static STACK_SIZE: usize = 0;
     #[unsafe(no_mangle)]

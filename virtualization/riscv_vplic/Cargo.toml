@@ -17,7 +17,7 @@ default = []
 ax-sync = { workspace = true, features = ["sleep"] }
 axdevice_base = { workspace = true }
 axvm-types = { workspace = true }
-bitmaps = { version = "3.2", default-features = false }
+bitmaps.workspace = true
 thiserror = { workspace = true }
 
 [dev-dependencies]

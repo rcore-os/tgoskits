@@ -13,7 +13,12 @@ use crate::{
     machine::GuestTimerProfile,
     vm::{
         AxVM, AxVMResources,
-        prepare::{PreparedVm, devices::PreparedDevices, vcpus::PreparedVcpus},
+        prepare::{
+            PreparedVm,
+            address_space::HostMappingInstall,
+            devices::PreparedDevices,
+            vcpus::{PreparedVcpus, VcpuPlacement},
+        },
     },
 };
 
@@ -21,22 +26,23 @@ impl Aarch64Arch {
     pub(crate) fn create_vm_resources(
         config: &mut AxVMConfig,
         _fw_cfg_payload: Arc<axdevice::FwCfgPayloadSlot>,
+        vcpu_mappings: &[(usize, Option<usize>, usize)],
     ) -> AxVmResult<AxVMResources> {
         let device_plan = Aarch64VmPlan::new(config)?;
-        let placements = config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();
-        let levels = guest_page_table_levels(&placements)?;
+        let levels = guest_page_table_levels(vcpu_mappings)?;
         let page_table = npt::NestedPageTable::new(levels)?;
         AxVMResources::from_page_table(page_table, device_plan, |root_paddr| {
-            nested_paging_config(root_paddr, levels, &placements)
+            nested_paging_config(root_paddr, levels, vcpu_mappings)
         })
     }
 
     pub(crate) fn init_vm(vm: &mut AxVM) -> AxVmResult {
-        let vm_id = vm.id();
+        let key = vm.key();
+        let vm_id = key.vm_id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
-            let vcpu_mappings = config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();
-            let placements = resources.vcpu_placements(config);
+            let placements = &resources.vcpu_placements;
+            let vcpu_mappings = VcpuPlacement::mappings(placements);
             let timer_profile = config.timer_profile().cloned().ok_or_else(|| {
                 AxVmError::invalid_config("AArch64 machine profile has no architectural timer")
             })?;
@@ -44,7 +50,7 @@ impl Aarch64Arch {
             let host_irq_config = super::gic::host_irq_config()
                 .map_err(|error| AxVmError::interrupt("discover host IRQ CPU interface", error))?;
             let dtb_addr = config.image_config().dtb_load_gpa.unwrap_or_default();
-            let mut vcpus = PreparedVcpus::create(vm_id, &placements, |placement| {
+            let mut vcpus = PreparedVcpus::create(vm_id, placements, |placement| {
                 Ok(ArmVcpuCreateConfig {
                     mpidr_el1: placement.phys_cpu_id as _,
                     dtb_addr: dtb_addr.as_usize(),
@@ -62,20 +68,17 @@ impl Aarch64Arch {
                         crate::AxVmError::interrupt("attach vCPU to virtual GIC", error)
                     })?;
                 vcpu.with_backend(|backend| {
-                    backend.attach_vgic(vgic_runtime.native().clone(), binding, timer_config)
+                    backend.attach_vgic(vgic_runtime.native().clone(), binding, timer_config)?;
+                    Ok::<_, AxVmError>(())
                 })?;
             }
 
             resources.prepare_guest_address_space(
-                vm_id,
+                key,
                 config,
                 &[],
-                &devices
-                    .devices()
-                    .direct_mappings()
-                    .iter()
-                    .map(|(_, mapping)| *mapping)
-                    .collect::<std::vec::Vec<_>>(),
+                devices.devices(),
+                HostMappingInstall::Immediate,
             )?;
             vcpus.setup(resources, config, move |_config, _memory_regions| {
                 Ok(ArmVcpuSetupConfig::new(timer_config, host_irq_config))
