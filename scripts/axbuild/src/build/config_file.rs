@@ -72,8 +72,18 @@ pub(crate) fn validate_config_target(common: &CommonConfig) -> Result<(), Config
     let target = common.target.as_deref().ok_or_else(|| {
         invalid_config_value("target", "<unspecified>", "a resolved build target")
     })?;
-    crate::context::arch_for_target_checked(target)
+    let arch = crate::context::arch_for_target_checked(target)
         .map_err(|_| invalid_config_value("target", target, "a supported kernel build target"))?;
+    if arch == "riscv32"
+        && let Some(max_cpu_num) = common.max_cpu_num
+        && max_cpu_num > 1
+    {
+        return Err(invalid_config_value(
+            "max_cpu_num",
+            max_cpu_num,
+            "1 on RISC-V32 (the atomic backend assumes a single hart)",
+        ));
+    }
     Ok(())
 }
 
