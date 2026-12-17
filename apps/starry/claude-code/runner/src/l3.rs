@@ -14,8 +14,8 @@ use std::{
 
 use crate::{
     json::Value,
-    mock::{MockRequest, MockResponse, MockServer},
-    pty::{PtySession, has_exact_rule_width, slice_from_offset},
+    mock::{MockRequest, MockResponse, MockServer, MockStats},
+    pty::{PtySession, QuerySummary, has_exact_rule_width, slice_from_offset},
     workdir::WorkdirGuard,
 };
 
@@ -309,7 +309,7 @@ pub fn run_l3(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(),
     })?;
     pty.write_all(b"\r")?;
     let status = pty.wait_exit(Duration::from_secs(60))?;
-    let queries_answered = pty.queries_answered();
+    let query_summary = pty.query_summary();
     let stats = server.shutdown()?;
     if !status.success() {
         return Err(format!("interactive claude exited with {status}"));
@@ -319,6 +319,26 @@ pub fn run_l3(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(),
         .lock()
         .map_err(|_| "l3 state mutex poisoned".to_string())?
         .clone();
+    verify_l3_outcome(&stats, &st, query_summary)?;
+
+    println!(
+        "L3_MOCK_STATS: total_requests={} sse_responses={} auth_verified={} turn1={} \
+         turn2_hist={} pty_queries={}",
+        stats.total_requests,
+        stats.sse_responses,
+        stats.auth_verified,
+        st.turn1_seen == 1,
+        st.turn2_history_verified,
+        query_summary.answered
+    );
+    println!("STARRY_CLAUDE_CODE_L3_PASSED");
+    Ok(())
+}
+
+/// Pinned `claude 2.1.331` deterministically probes Kitty keyboard (`ESC[?u`) and Primary DA1 (`ESC[c`).
+const MIN_EXPECTED_PTY_QUERIES: usize = 2;
+
+fn verify_l3_outcome(stats: &MockStats, st: &L3State, queries: QuerySummary) -> Result<(), String> {
     if (
         stats.total_requests,
         stats.sse_responses,
@@ -331,18 +351,16 @@ pub fn run_l3(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(),
     {
         return Err(format!("L3 stats mismatch: stats={stats:?} state={st:?}"));
     }
-
-    println!(
-        "L3_MOCK_STATS: total_requests={} sse_responses={} auth_verified={} turn1={} \
-         turn2_hist={} pty_queries={}",
-        stats.total_requests,
-        stats.sse_responses,
-        stats.auth_verified,
-        st.turn1_seen == 1,
-        st.turn2_history_verified,
-        queries_answered
-    );
-    println!("STARRY_CLAUDE_CODE_L3_PASSED");
+    if queries.answered < MIN_EXPECTED_PTY_QUERIES
+        || !queries.has_primary_da1()
+        || !queries.has_kitty_keyboard()
+    {
+        return Err(format!(
+            "L3 terminal query responder check failed: expected >= {MIN_EXPECTED_PTY_QUERIES} \
+             answered queries including Primary DA1 (`ESC[c`) and Kitty keyboard (`ESC[?u`), got \
+             {queries:?}"
+        ));
+    }
     Ok(())
 }
 
@@ -422,5 +440,42 @@ mod tests {
             handle_l3_request(&r_bad, &st),
             MockResponse::JsonError { status: 400, .. }
         ));
+    }
+
+    #[test]
+    fn verify_l3_outcome_rejects_missing_or_partial_terminal_query_replies() {
+        use crate::pty::QueryResponder;
+
+        let stats = MockStats {
+            total_requests: 2,
+            sse_responses: 2,
+            auth_verified: 2,
+            tool_calls_emitted: 0,
+            tool_results_received: 0,
+            tool_errors_received: 0,
+        };
+        let st = L3State {
+            turn1_seen: 1,
+            turn2_seen: 1,
+            turn2_history_verified: true,
+        };
+
+        // Broken responder answering 0 queries must fail even if both HTTP turns succeeded.
+        assert!(verify_l3_outcome(&stats, &st, QuerySummary::default()).is_err());
+
+        // Partial responder answering only DA1 (missing Kitty keyboard query) must fail.
+        let mut partial = QueryResponder::default();
+        partial.feed(b"\x1b[c");
+        assert!(verify_l3_outcome(&stats, &st, partial.summary()).is_err());
+
+        // Responder answering unrelated CPR queries without DA1 + Kitty keyboard must fail.
+        let mut wrong_kinds = QueryResponder::default();
+        wrong_kinds.feed(b"\x1b[6n\x1b[6n");
+        assert!(verify_l3_outcome(&stats, &st, wrong_kinds.summary()).is_err());
+
+        // Pinned claude 2.1.331 startup query burst (`ESC[?u` + `ESC[c`) must pass.
+        let mut ok_resp = QueryResponder::default();
+        ok_resp.feed(b"\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c");
+        assert!(verify_l3_outcome(&stats, &st, ok_resp.summary()).is_ok());
     }
 }

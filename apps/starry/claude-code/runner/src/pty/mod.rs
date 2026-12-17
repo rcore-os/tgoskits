@@ -11,7 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use terminal::{AnsiStream, QueryResponder, has_exact_rule_width, slice_from_offset};
+pub use terminal::{
+    AnsiStream, QueryResponder, QuerySummary, has_exact_rule_width, slice_from_offset,
+};
 
 /// Interactive child process attached to a real Linux PTY master/slave pair.
 pub struct PtySession {
@@ -55,8 +57,8 @@ impl PtySession {
         self.stream.output().len()
     }
 
-    pub fn queries_answered(&self) -> usize {
-        self.responder.queries_answered
+    pub fn query_summary(&self) -> QuerySummary {
+        self.responder.summary()
     }
 
     pub fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
@@ -408,5 +410,30 @@ mod tests {
             proc_terminated(grandchild_pid),
             "derived grandchild {grandchild_pid} escaped PtySession::Drop cleanup"
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pty_session_answers_terminal_queries_over_real_pty() {
+        if !std::path::Path::new("/dev/ptmx").exists() {
+            return;
+        }
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"stty -icanon -echo && printf '\033[?u\033[c' && hex=$(dd bs=1 count=12 2>/dev/null | od -An -tx1 | tr -d ' \n') && printf '\nREPLY_HEX:%s\n' "$hex""#,
+        ]);
+        let mut pty = PtySession::spawn(cmd, 24, 80).expect("spawn sh for PTY query test");
+        // Expected reply bytes: `\x1b[?0u` (`1b5b3f3075`) + `\x1b[?62;c` (`1b5b3f36323b63`).
+        pty.wait_until("QUERY_REPLY_HEX", Duration::from_secs(5), |s| {
+            s.contains("REPLY_HEX:1b5b3f30751b5b3f36323b63")
+        })
+        .expect("child must read back exact Kitty + DA1 replies from PTY slave stdin");
+        let status = pty.wait_exit(Duration::from_secs(5)).expect("wait exit");
+        assert!(status.success(), "unexpected status: {status}");
+        let summary = pty.query_summary();
+        assert_eq!(summary.answered, 2);
+        assert!(summary.has_kitty_keyboard());
+        assert!(summary.has_primary_da1());
     }
 }

@@ -10,20 +10,51 @@ enum CsiScan {
     Incomplete,
 }
 
+const QUERY_KIND_CPR: u8 = 1 << 0;
+const QUERY_KIND_PRIMARY_DA1: u8 = 1 << 1;
+const QUERY_KIND_SECONDARY_DA2: u8 = 1 << 2;
+const QUERY_KIND_KITTY_KBD: u8 = 1 << 3;
+const QUERY_KIND_OSC_FG: u8 = 1 << 4;
+const QUERY_KIND_OSC_BG: u8 = 1 << 5;
+
+/// Summary of terminal capability queries whose replies were written back to the PTY master.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuerySummary {
+    pub answered: usize,
+    kinds_mask: u8,
+}
+
+impl QuerySummary {
+    pub const fn has_primary_da1(self) -> bool {
+        (self.kinds_mask & QUERY_KIND_PRIMARY_DA1) != 0
+    }
+
+    pub const fn has_kitty_keyboard(self) -> bool {
+        (self.kinds_mask & QUERY_KIND_KITTY_KBD) != 0
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ScanMatch {
+    pub count: usize,
+    pub kinds_mask: u8,
+}
+
 /// Incremental scanner for terminal capability queries emitted by Ink / xterm TUIs.
 #[derive(Default)]
 pub struct QueryResponder {
     pending: Vec<u8>,
     pub queries_answered: usize,
+    answered_kinds_mask: u8,
 }
 
 impl QueryResponder {
-    /// Scans raw PTY master bytes and returns `(reply_bytes, matched_query_count)` without
-    /// incrementing `queries_answered` until the caller confirms the write succeeded.
-    pub(super) fn scan(&mut self, chunk: &[u8]) -> (Vec<u8>, usize) {
+    /// Scans raw PTY master bytes and returns `(reply_bytes, matched_queries)` without
+    /// recording them as answered until the caller confirms the PTY master write succeeded.
+    pub(super) fn scan(&mut self, chunk: &[u8]) -> (Vec<u8>, ScanMatch) {
         self.pending.extend_from_slice(chunk);
         let mut replies = Vec::new();
-        let mut matched = 0usize;
+        let mut matched = ScanMatch::default();
         let mut i = 0;
 
         while i < self.pending.len() {
@@ -39,9 +70,10 @@ impl QueryResponder {
                 b'[' => match scan_csi(rem) {
                     CsiScan::Complete(end) => {
                         let seq = &rem[..=end];
-                        if let Some(reply) = csi_query_reply(seq) {
+                        if let Some((reply, kind)) = csi_query_reply(seq) {
                             replies.extend_from_slice(reply);
-                            matched += 1;
+                            matched.count += 1;
+                            matched.kinds_mask |= kind;
                         }
                         i += end + 1;
                     }
@@ -64,9 +96,10 @@ impl QueryResponder {
                         continue;
                     };
                     let seq = &rem[..=end];
-                    if let Some(reply) = osc_query_reply(seq) {
+                    if let Some((reply, kind)) = osc_query_reply(seq) {
                         replies.extend_from_slice(reply);
-                        matched += 1;
+                        matched.count += 1;
+                        matched.kinds_mask |= kind;
                     }
                     i += end + 1;
                 }
@@ -82,8 +115,16 @@ impl QueryResponder {
         (replies, matched)
     }
 
-    pub(super) fn record_answered(&mut self, count: usize) {
-        self.queries_answered += count;
+    pub(super) fn record_answered(&mut self, matched: ScanMatch) {
+        self.queries_answered += matched.count;
+        self.answered_kinds_mask |= matched.kinds_mask;
+    }
+
+    pub fn summary(&self) -> QuerySummary {
+        QuerySummary {
+            answered: self.queries_answered,
+            kinds_mask: self.answered_kinds_mask,
+        }
     }
 }
 
@@ -113,21 +154,21 @@ fn find_ctrl_str_end(seq: &[u8], allow_bel: bool) -> Option<usize> {
     None
 }
 
-fn csi_query_reply(seq: &[u8]) -> Option<&'static [u8]> {
+fn csi_query_reply(seq: &[u8]) -> Option<(&'static [u8], u8)> {
     match seq {
-        b"\x1b[6n" => Some(b"\x1b[1;1R"),
-        b"\x1b[c" | b"\x1b[0c" => Some(b"\x1b[?62;c"),
-        b"\x1b[>c" | b"\x1b[>0c" => Some(b"\x1b[>0;0;0c"),
-        b"\x1b[?u" => Some(b"\x1b[?0u"),
+        b"\x1b[6n" => Some((b"\x1b[1;1R", QUERY_KIND_CPR)),
+        b"\x1b[c" | b"\x1b[0c" => Some((b"\x1b[?62;c", QUERY_KIND_PRIMARY_DA1)),
+        b"\x1b[>c" | b"\x1b[>0c" => Some((b"\x1b[>0;0;0c", QUERY_KIND_SECONDARY_DA2)),
+        b"\x1b[?u" => Some((b"\x1b[?0u", QUERY_KIND_KITTY_KBD)),
         _ => None,
     }
 }
 
-fn osc_query_reply(seq: &[u8]) -> Option<&'static [u8]> {
+fn osc_query_reply(seq: &[u8]) -> Option<(&'static [u8], u8)> {
     if seq.starts_with(b"\x1b]10;?") {
-        Some(b"\x1b]10;rgb:ffff/ffff/ffff\x07")
+        Some((b"\x1b]10;rgb:ffff/ffff/ffff\x07", QUERY_KIND_OSC_FG))
     } else if seq.starts_with(b"\x1b]11;?") {
-        Some(b"\x1b]11;rgb:0000/0000/0000\x07")
+        Some((b"\x1b]11;rgb:0000/0000/0000\x07", QUERY_KIND_OSC_BG))
     } else {
         None
     }
@@ -277,7 +318,7 @@ mod tests {
     use super::*;
 
     impl QueryResponder {
-        fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+        pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
             let (replies, matched) = self.scan(chunk);
             self.record_answered(matched);
             replies
