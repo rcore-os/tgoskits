@@ -15,20 +15,43 @@ English | [中文](README_CN.md)
 
 ## Quick start
 
-### For developers
+Choose the path that fits your workflow. Studio discovers existing test configurations and can create an isolated experiment from a board preset without changing the source configuration.
 
-On Linux, install the pinned Rust toolchain, Node.js 22.12+ and npm. Run `cargo xtask studio` from the checkout. The first launch builds the UI. Open the printed `url` and paste the separate single-use pairing code within two minutes. Each checkout gets its own port.
+<table>
+<tr>
+<th>Manual use</th>
+<th>Use an AI Agent</th>
+</tr>
+<tr>
+<td valign="top">
 
-- **测试用例** runs existing cases. Install QEMU for the target architecture or choose a local or remote board server for a single run.
-- **实验配置** creates an independent copy of a preset. Preview edits, save and run. **运行记录** shows browser, terminal and agent logs.
+On Linux, install the pinned Rust toolchain, Node.js 22.12+ and npm, then run:
 
-[Remote access, board prerequisites and CLI examples](tools/hardware-kit/README.md)
+```bash
+cargo xtask studio
+```
 
-### For agents
+Open the printed `url` and enter the single-use pairing code within two minutes. In Studio, run existing ArceOS, StarryOS, or Axvisor cases, or create an isolated experiment from a preset, edit its configuration, preview the diff, and run it. Each checkout has its own port, and each run can select a local or remote server.
 
-Read the [repository rules](AGENTS.md) and [hardware adaptation skill](.agents/skills/hardware-adaptation/SKILL.md). Try this prompt.
+</td>
+<td valign="top">
 
-> $hardware-adaptation Open Studio for this checkout. For remote work, set up SSH forwarding and give me a verified browser link. Create an independent ArceOS experiment from qemu-aarch64, run it and show the logs in Studio. Keep existing test configurations intact and return the run reference.
+Copy the prompt below to Claude Code, Codex, Cursor, Trae, GitHub Copilot, or another AI Agent. The agent reads the repository rules and hardware skill, then returns a Studio link, run reference, and log location.
+
+```text
+Complete a reproducible hardware or virtual-board test in the current TGOSKits checkout:
+1. Read AGENTS.md and .agents/skills/hardware-adaptation/SKILL.md.
+2. Start cargo xtask studio. If the checkout is remote, establish SSH forwarding and give me a browser-ready link.
+3. Discover existing ArceOS, StarryOS, and Axvisor cases and available servers first.
+4. Prefer an isolated experiment created from the qemu-aarch64 preset. Do not modify existing test configurations. For a physical board, select the server for this run.
+5. Run the test, update progress in Studio, and show the logs. Return the run reference, final status, failure reason if any, and log path.
+```
+
+</td>
+</tr>
+</table>
+
+Reopen the agent after setup to continue the same workflow. See [hardware adaptation and replay](tools/hardware-kit/README.md) for remote access, board prerequisites, and CLI examples.
 
 ## 1. Introduction
 
