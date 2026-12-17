@@ -344,7 +344,11 @@ impl BootPlatform {
         {
             self.inputs.fixed_ram()
         }
-        #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
+        #[cfg(any(
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "aarch64"
+        ))]
         {
             None
         }
@@ -455,7 +459,7 @@ fn kimage_descriptor(range: Range<usize>) -> MemoryDescriptor {
     )
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn kimage_is_initialized() -> bool {
     // SAFETY: primary setup publishes these immutable image bounds before
     // starting other CPUs. The EFI entry can query them before publication.
@@ -601,7 +605,12 @@ pub(crate) fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
 }
 
 /// Coalesces temporary RAM aliases after no-map pages have been split out.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    test
+))]
 pub(crate) fn visit_boot_ram<'a, E: From<NoMapError>>(
     map: impl IntoIterator<Item = &'a MemoryDescriptor>,
     mut visit: impl FnMut(Range<usize>, MemoryMapping) -> Result<(), E>,
@@ -804,7 +813,11 @@ fn set_archive_ownership(
 
 /// Validated mapping requests carried across the handoff boundary.
 pub(crate) struct BootMappingMemory {
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    ))]
     pub(crate) uart: Option<MemoryDescriptor>,
     pub(crate) mappings: mmu::MappingPlan,
 }
@@ -819,7 +832,11 @@ pub(crate) struct PreparedBootMemory {
 impl PreparedBootMemory {
     pub(crate) fn activate_allocations(self) -> BootMappingMemory {
         let memory = BootMappingMemory {
-            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "riscv32",
+                target_arch = "riscv64"
+            ))]
             uart: None,
             mappings: self.mappings,
         };

@@ -1,6 +1,8 @@
 use alloc::sync::Arc;
-use core::sync::atomic::Ordering;
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::Ordering;
 use inherit_methods_macro::inherit_methods;
 
 use crate::{CachedWriteAdmission, DirEntry, RawSpinLock, VfsError, VfsResult};

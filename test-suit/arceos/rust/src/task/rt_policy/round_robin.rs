@@ -1,12 +1,6 @@
-use std::{
-    hint,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    time::Instant,
-};
+use std::{hint, sync::Arc, time::Instant};
 
+use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use ax_std::os::arceos::{
     api::task::{self as api, AxWaitQueueHandle},
     guard::PreemptIrqSaveGuard,
@@ -36,15 +30,7 @@ static DYNAMIC_WAKE_DELTA_TICKS: AtomicU64 = AtomicU64::new(0);
 static DYNAMIC_ADVANCED_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 pub(super) fn run() -> crate::TestResult {
-    use std::{
-        println,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        },
-        thread, time,
-        vec::Vec,
-    };
+    use std::{println, sync::Arc, thread, time, vec::Vec};
 
     use ax_std::os::arceos::{
         api::task::{AxCpuMask, ax_set_current_affinity},

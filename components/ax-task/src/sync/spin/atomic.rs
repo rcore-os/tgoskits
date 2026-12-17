@@ -1,11 +1,10 @@
 //! Physical spin and read-write lock state transitions.
 
+use core::hint::spin_loop;
+
 #[cfg(feature = "smp")]
-use core::sync::atomic::AtomicBool;
-use core::{
-    hint::spin_loop,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use ax_atomic::AtomicBool;
+use ax_atomic::{AtomicUsize, Ordering};
 
 const READER: usize = 1;
 const WRITER: usize = 1 << (usize::BITS - 1);

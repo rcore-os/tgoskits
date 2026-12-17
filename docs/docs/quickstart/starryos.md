@@ -246,7 +246,7 @@ SG2002 路径需要 someboot 完成固件交接，并由板级支持、串口和
 
 | 类型 | crates | feature 或实现位置 | 作用 |
 | --- | --- | --- | --- |
-| 早期启动 | `someboot` | `platforms/someboot/src/arch/riscv64/` | 接收 U-Boot 传入的 FDT，建立页表并进入内核 |
+| 早期启动 | `someboot` | `platforms/someboot/src/arch/riscv/riscv64/` | 接收 U-Boot 传入的 FDT，建立页表并进入内核 |
 | CPU 与动态平台 | `ax-cpu`、`axplat-dyn`、`ax-hal` | `axplat-dyn` feature `thead-mae` | 提供玄铁 C906/RISC-V 上下文、陷阱和动态平台接口 |
 | 板级支持 | `starry-kernel`、`sg200x-bsp` | `starry-kernel` feature `sg2002` | 提供 SG2002 板级设备和用户态支持 |
 | 驱动发现 | `rdrive`、`ax-driver` | `drivers/ax-driver/` | 根据 FDT 探测并注册板载设备 |

@@ -73,12 +73,17 @@ pub(crate) fn resume_masked_level_oneshot(
 }
 
 /// Keeps platform clock-event deadlines ahead of the current raw counter.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    test
+))]
 pub(crate) fn next_cpu_timer_deadline(now: u64, requested: u64) -> u64 {
     requested.max(now.saturating_add(1))
 }
 
-#[cfg(any(target_arch = "riscv64", test))]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64", test))]
 pub(crate) mod riscv64_interval {
     /// Returns the SBI comparator value used to disarm a one-shot timer.
     pub(crate) const fn stopped_deadline() -> u64 {

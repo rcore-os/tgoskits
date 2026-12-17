@@ -1,7 +1,8 @@
 //! Time-related operations.
 
-use core::sync::atomic::{AtomicI64, Ordering};
 pub use core::time::Duration;
+
+use ax_atomic::{AtomicI64, Ordering};
 
 /// A measurement of the system clock.
 ///

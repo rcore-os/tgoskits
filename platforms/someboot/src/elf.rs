@@ -2,16 +2,48 @@ use core::ops::Range;
 
 // RELA 重定位结构 (参考 include/uapi/linux/elf.h)
 #[repr(C)]
+#[cfg(target_pointer_width = "64")]
 pub struct Rela {
     pub r_offset: u64, // 需要重定位的地址
     pub r_info: u64,   // 类型和符号索引
     pub r_addend: i64, // 加数值
 }
 
+#[repr(C)]
+#[cfg(target_pointer_width = "32")]
+pub struct Rela {
+    pub r_offset: u32, // 需要重定位的地址
+    pub r_info: u32,   // 类型和符号索引
+    pub r_addend: i32, // 加数值
+}
+
+#[cfg(target_pointer_width = "64")]
 impl Rela {
+    /// ELF64_R_TYPE: the type occupies the low 32 bits of `r_info`.
     #[inline]
     fn r_type_raw(&self) -> u32 {
-        (self.r_info & 0xFFFFFFFF) as u32
+        self.r_info as u32
+    }
+
+    /// ELF64_R_INFO: the full symbol-and-type word.
+    #[inline]
+    fn r_info_raw(&self) -> u64 {
+        self.r_info
+    }
+}
+
+#[cfg(target_pointer_width = "32")]
+impl Rela {
+    /// ELF32_R_TYPE: the type occupies the low 8 bits of `r_info`.
+    #[inline]
+    fn r_type_raw(&self) -> u32 {
+        (self.r_info & 0xFF) as u32
+    }
+
+    /// ELF32_R_INFO: the full symbol-and-type word.
+    #[inline]
+    fn r_info_raw(&self) -> u64 {
+        u64::from(self.r_info)
     }
 }
 
@@ -61,7 +93,7 @@ pub unsafe fn apply_reloc(
         let Some(target_end) = target.checked_add(size_of::<usize>()) else {
             return false;
         };
-        if reloc.r_info != u64::from(r_type)
+        if reloc.r_info_raw() != u64::from(r_type)
             || !target.is_multiple_of(align_of::<usize>())
             || target < writable.start
             || target_end > writable.end

@@ -8,11 +8,9 @@
 //! scopes and scopes that overlap on other CPUs never disturb each other.
 //! Allocations made while no scope is active cost one relaxed atomic load.
 
-use core::{
-    alloc::{GlobalAlloc, Layout},
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-};
+use core::alloc::{GlobalAlloc, Layout};
 
+use ax_atomic::{AtomicU64, AtomicUsize, Ordering};
 use ax_sync::{PreemptGuard, PreemptIrqSaveGuard};
 
 /// Number of scopes active on any CPU; the record hook counts while it is

@@ -1,6 +1,8 @@
 //! Fair wake-affinity relationship tracking.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::{
     thread::{ThreadCore, ThreadId},

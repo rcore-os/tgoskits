@@ -1,6 +1,8 @@
 //! Intrusive multi-producer, single-consumer coroutine inboxes.
 
-use core::{ptr, sync::atomic::Ordering};
+use core::ptr;
+
+use ax_atomic::Ordering;
 
 use super::CoroutineHeader;
 use crate::runtime::delivery::epoch::EpochMpscQueue;

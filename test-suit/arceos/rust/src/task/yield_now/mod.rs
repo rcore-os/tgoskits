@@ -17,6 +17,11 @@ use ax_std::os::arceos::{
 };
 
 fn test_spin_lock_contention() {
+    // The raw-lock holder disables preemption and IRQs; on one CPU the
+    // releaser cannot be scheduled.
+    if ax_std::os::arceos::task::sched::cpu_topology_len().unwrap_or(1) <= 1 {
+        return;
+    }
     let lock = Arc::new(RawSpinLock::new(()));
     let held = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));

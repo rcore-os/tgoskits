@@ -1,8 +1,8 @@
 //! The arrival list gives constant-time FIFO unlink and a fixed broadcast
 //! frontier. Priority queues additionally index the same nodes by urgency.
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
+use ax_atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use intrusive_collections::{
     KeyAdapter, LinkedList, LinkedListAtomicLink, RBTree, RBTreeAtomicLink, intrusive_adapter,
 };

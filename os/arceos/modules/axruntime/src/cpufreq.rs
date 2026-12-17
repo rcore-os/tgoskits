@@ -5,11 +5,9 @@
 //! limits, and serializes all driver access from kernel callers.
 
 use alloc::{collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
-use core::{
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
+use core::time::Duration;
 
+use ax_atomic::{AtomicBool, Ordering};
 pub use rdif_cpufreq::{DomainId, DomainInfo, FrequencyError, FrequencyLimits, OperatingPoint};
 
 use crate::task::sync::{Mutex, WaitQueue};
@@ -259,7 +257,7 @@ struct CpuBusy {
 }
 
 static STARTED: AtomicBool = AtomicBool::new(false);
-static DOMAIN_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static DOMAIN_COUNT: ax_atomic::AtomicUsize = ax_atomic::AtomicUsize::new(0);
 static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
 static GUEST_REQUESTS: Mutex<GuestRequests> = Mutex::new(GuestRequests::new());
 static GUEST_DOMAIN_EFFECTIVE: Mutex<Vec<Option<u32>>> = Mutex::new(Vec::new());

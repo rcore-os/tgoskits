@@ -1,10 +1,8 @@
 //! Generation-based single ownership for the smoltcp protocol executor.
 
-use core::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::Duration,
-};
+use core::time::Duration;
 
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
 use ax_task::sync::WaitQueue;
 
 use crate::observe::ProtoYieldReason;

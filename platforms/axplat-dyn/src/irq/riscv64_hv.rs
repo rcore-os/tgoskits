@@ -1,7 +1,6 @@
 //! Split host PLIC completion for RISC-V passthrough devices.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-
+use ax_atomic::{AtomicUsize, Ordering};
 #[cfg(all(target_arch = "riscv64", feature = "hv"))]
 use ax_plat::irq::{HwIrq, IrqError, IrqId, RiscvHvIrqIf};
 
