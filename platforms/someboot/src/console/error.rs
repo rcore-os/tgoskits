@@ -87,7 +87,6 @@ pub(crate) enum EarlyUartInitError {
     BootDataConflict,
     #[error("UART pages cannot be separated from ACPI tables")]
     AcpiTableConflict,
-    #[cfg(efi)]
     #[error("UART shares pages with EFI memory")]
     FirmwareMemoryConflict,
     #[error("UART overlaps RAM described by the device tree")]

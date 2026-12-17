@@ -36,7 +36,7 @@ pub fn sleep(dur: core::time::Duration) {
 /// The deadline is measured against the monotonic clock.
 #[track_caller]
 pub fn sleep_until(deadline: ax_api::time::AxTimeValue) {
-    api::ax_sleep_until(deadline);
+    api::ax_sleep_until(deadline).expect("invalid sleep deadline or scheduler context");
 }
 
 /// Returns an estimate of the default amount of parallelism a program should use.

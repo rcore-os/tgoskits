@@ -74,3 +74,6 @@ pub(crate) fn owner_spin_progress_gates(
 ) -> bool {
     same_owner && owner_on_cpu && waiter_is_top && !need_resched
 }
+
+#[cfg(test)]
+mod tests;

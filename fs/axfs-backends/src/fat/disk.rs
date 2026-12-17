@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, sync::Arc, vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::mem;
 
 use ax_block::{
@@ -33,6 +33,10 @@ pub struct SeekableDiskFlusher {
 struct SeekableDiskState {
     dev: RegionBlockDevice<Box<dyn FsBlockDevice>>,
 
+    // A rename edits at most two LFN/SFN sets and their parent records.
+    directory_writes: VecDeque<(u64, Vec<u8>)>,
+    directory_start: Option<u64>,
+    staging: bool,
     block_id: u64,
     offset: usize,
     block_size_log2: u8,
@@ -55,6 +59,9 @@ impl SeekableDisk {
         Self {
             state: Arc::new(Mutex::new(SeekableDiskState {
                 dev: RegionBlockDevice::new(dev, region),
+                directory_writes: VecDeque::new(),
+                directory_start: None,
+                staging: false,
                 block_id: 0,
                 offset: 0,
                 block_size_log2,
@@ -93,12 +100,51 @@ impl SeekableDisk {
 
     /// Read from the disk, returns the number of bytes read.
     pub fn read(&mut self, buf: &mut [u8]) -> FsBlockResult<usize> {
-        self.state.lock().read(buf)
+        let mut state = self.state.lock();
+        state.publish_directory_writes()?;
+        let start = state.position();
+        let n = state.read(buf)?;
+        let end = start + n as u64;
+        for (pos, data) in &state.directory_writes {
+            let first = start.max(*pos);
+            let last = end.min(*pos + data.len() as u64);
+            if first < last {
+                let dst = (first - start) as usize;
+                let src = (first - pos) as usize;
+                let len = (last - first) as usize;
+                buf[dst..dst + len].copy_from_slice(&data[src..src + len]);
+            }
+        }
+        Ok(n)
     }
 
     /// Write to the disk, returns the number of bytes written.
     pub fn write(&mut self, buf: &[u8]) -> FsBlockResult<usize> {
-        self.state.lock().write(buf)
+        let mut state = self.state.lock();
+        state.publish_directory_writes()?;
+        let pos = state.position();
+        // Keep FAT allocation, dirty flags and newly allocated cluster
+        // initialization in sync with fatfs's in-memory free-space counters.
+        // Directory records are 32 bytes. fatfs zeros new clusters in sectors.
+        if !state.staging
+            || state.directory_start.is_none_or(|start| pos < start)
+            || (buf.len() == 512 && buf.iter().all(|&b| b == 0))
+        {
+            return state.write(buf);
+        }
+        let end = pos
+            .checked_add(buf.len() as u64)
+            .filter(|&end| end <= state.size())
+            .ok_or(FsBlockError::InvalidState)?;
+        state.set_position(end)?;
+        if let Some((prev, data)) = state.directory_writes.back_mut()
+            && *prev + data.len() as u64 == pos
+        {
+            data.extend_from_slice(buf);
+        } else {
+            state.directory_writes.push_back((pos, buf.to_vec()));
+        }
+        Ok(buf.len())
     }
 }
 
@@ -114,6 +160,31 @@ impl SeekableDiskFlusher {
     /// Queries the retained backing authority without relying on VFS flags.
     pub(super) fn is_read_only(&self) -> bool {
         self.state.lock().dev.is_read_only()
+    }
+
+    /// The caller holds the FAT mutex across the edit, including cursor
+    /// replacement. Never hold the disk mutex while calling back into fatfs.
+    pub(super) fn stage_directory_writes(
+        &self,
+        edit: impl FnOnce() -> axfs_ng_vfs::VfsResult<()>,
+    ) -> axfs_ng_vfs::VfsResult<()> {
+        self.state
+            .lock()
+            .begin_directory_edit()
+            .map_err(ax_fs_ng::block_error_to_vfs_error)?;
+        let result = edit();
+        let mut state = self.state.lock();
+        state.staging = false;
+        if result.is_err() {
+            state.directory_writes.clear();
+        }
+        result
+    }
+
+    pub(super) fn flush_metadata_buffer(&self) -> FsBlockResult<()> {
+        let mut state = self.state.lock();
+        state.publish_directory_writes()?;
+        state.flush_buffer()
     }
 
     pub fn flush(&self) -> FsBlockResult<()> {
@@ -153,7 +224,61 @@ impl SeekableDiskState {
         Ok(())
     }
 
+    fn begin_directory_edit(&mut self) -> FsBlockResult<()> {
+        if self.staging {
+            return Err(FsBlockError::InvalidState);
+        }
+        self.publish_directory_writes()?;
+        self.flush_buffer()?;
+        if self.directory_start.is_none() {
+            self.directory_start = Some(self.directory_offset()?);
+        }
+        self.staging = true;
+        Ok(())
+    }
+
+    fn directory_offset(&mut self) -> FsBlockResult<u64> {
+        // The mounted BPB places the fixed root (FAT12/16) or data area
+        // (FAT32) immediately after the reserved sectors and all FAT copies.
+        self.dev.read_block(0, &mut self.read_buffer)?;
+        let boot = self
+            .read_buffer
+            .get(..512)
+            .ok_or(FsBlockError::InvalidState)?;
+        let word = |i: usize| u64::from(u16::from_le_bytes([boot[i], boot[i + 1]]));
+        let sectors = match word(22) {
+            0 => word(36) | (word(38) << 16),
+            short => short,
+        };
+        Ok((word(14) + u64::from(boot[16]) * sectors) * word(11))
+    }
+
+    // Keep the failed record and its successors for retry before further
+    // I/O. Never let the writeback cursor change the caller's seek position.
+    fn publish_directory_writes(&mut self) -> FsBlockResult<()> {
+        if self.staging || self.directory_writes.is_empty() {
+            return Ok(());
+        }
+        self.flush_buffer()?;
+        let block_size = self.block_size();
+        while let Some(&(mut pos, ref data)) = self.directory_writes.front() {
+            let mut bytes = data.as_slice();
+            while !bytes.is_empty() {
+                let block = pos >> self.block_size_log2;
+                let offset = pos as usize & (block_size - 1);
+                let n = bytes.len().min(block_size - offset);
+                self.dev.read_block(block, &mut self.read_buffer)?;
+                self.read_buffer[offset..offset + n].copy_from_slice(take(&mut bytes, n));
+                self.dev.write_block(block, &self.read_buffer)?;
+                pos += n as u64;
+            }
+            self.directory_writes.pop_front();
+        }
+        Ok(())
+    }
+
     fn sync(&mut self) -> FsBlockResult<()> {
+        self.publish_directory_writes()?;
         self.flush_buffer()?;
         self.dev.flush()
     }
@@ -263,6 +388,7 @@ mod tests {
     struct MemoryBlockDevice {
         storage: Arc<Mutex<Vec<u8>>>,
         fail_flush: bool,
+        fail_write_once: bool,
         read_only: bool,
     }
 
@@ -302,6 +428,9 @@ mod tests {
         }
 
         fn write_block(&mut self, block_id: u64, buf: &[u8]) -> FsBlockResult<()> {
+            if mem::take(&mut self.fail_write_once) {
+                return Err(FsBlockError::Io);
+            }
             if self.read_only {
                 return Err(FsBlockError::Unsupported);
             }
@@ -339,6 +468,7 @@ mod tests {
             let mut device = MemoryBlockDevice {
                 storage: Arc::new(Mutex::new(storage)),
                 fail_flush: false,
+                fail_write_once: false,
                 read_only: true,
             };
 
@@ -358,6 +488,7 @@ mod tests {
         let device = MemoryBlockDevice {
             storage: storage.clone(),
             fail_flush: false,
+            fail_write_once: false,
             read_only: false,
         };
         let mut disk = SeekableDisk::new(Box::new(device), BlockRegion::from_num_blocks(1));
@@ -374,6 +505,7 @@ mod tests {
         let device = MemoryBlockDevice {
             storage: storage.clone(),
             fail_flush: true,
+            fail_write_once: false,
             read_only: false,
         };
         let mut disk = SeekableDisk::new(Box::new(device), BlockRegion::from_num_blocks(1));
@@ -385,12 +517,48 @@ mod tests {
     }
 
     #[test]
+    fn committed_directory_edits_retry_before_later_io_without_moving_the_cursor() {
+        let storage = Arc::new(Mutex::new(vec![0; 1536]));
+        {
+            let mut boot = storage.lock().unwrap();
+            boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+            boot[14] = 1;
+        }
+        let device = MemoryBlockDevice {
+            storage: storage.clone(),
+            fail_flush: false,
+            fail_write_once: true,
+            read_only: false,
+        };
+        let mut disk = SeekableDisk::new(Box::new(device), BlockRegion::from_num_blocks(3));
+        let flusher = disk.flusher();
+        flusher
+            .stage_directory_writes(|| {
+                disk.set_position(1022).unwrap();
+                disk.write(b"name").unwrap();
+                disk.set_position(1022).unwrap();
+                let mut name = [0; 4];
+                disk.read(&mut name).unwrap();
+                assert_eq!(&name, b"name");
+                assert_eq!(&storage.lock().unwrap()[1022..1026], &[0; 4]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(flusher.flush_metadata_buffer(), Err(FsBlockError::Io));
+        assert_eq!(disk.position(), 1026);
+        disk.write(b"!").unwrap();
+        disk.flush().unwrap();
+        assert_eq!(&storage.lock().unwrap()[1022..1027], b"name!");
+    }
+
+    #[test]
     fn final_root_reference_releases_fat_backing_device() {
         let storage = Arc::new(Mutex::new(vec![0; 2 * 1024 * 1024]));
         let region = BlockRegion::from_num_blocks(4096);
         let device = MemoryBlockDevice {
             storage: storage.clone(),
             fail_flush: false,
+            fail_write_once: false,
             read_only: false,
         };
         let mut disk = SeekableDisk::new(Box::new(device), region);
@@ -402,9 +570,11 @@ mod tests {
             Box::new(MemoryBlockDevice {
                 storage: storage.clone(),
                 fail_flush: false,
+                fail_write_once: false,
                 read_only: false,
             }),
             region,
+            ax_fs_ng::block_filesystem::page_cache_host(),
             None,
         )
         .unwrap();
@@ -433,6 +603,7 @@ mod tests {
             Box::new(MemoryBlockDevice {
                 storage: storage.clone(),
                 fail_flush: false,
+                fail_write_once: false,
                 read_only: false,
             }),
             region,
@@ -446,9 +617,11 @@ mod tests {
                 Box::new(MemoryBlockDevice {
                     storage: storage.clone(),
                     fail_flush: false,
+                    fail_write_once: false,
                     read_only,
                 }),
                 region,
+                ax_fs_ng::block_filesystem::page_cache_host(),
                 None,
             )
             .unwrap();

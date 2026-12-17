@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CommonDefaults, ConfigError, NoHzFullCpus, RuntimeEnv, resolve_runtime};
+use crate::{CommonDefaults, ConfigError, LogicalCpuList, RuntimeEnv, resolve_runtime};
 
 /// Common owned build inputs, before target selection and runtime fallback.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,7 +33,13 @@ pub struct RuntimeOptions {
     pub scheduler_tick_ms: Option<u64>,
     /// Logical CPU list for adaptive scheduler ticks, for example "1,4-7".
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub nohz_full: Option<NoHzFullCpus>,
+    pub nohz_full: Option<LogicalCpuList>,
+    /// Logical CPUs reserved for host-wide exclusive leases.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclusive_cpu_pool: Option<LogicalCpuList>,
+    /// Shared logical CPUs available for ordinary host IRQ and worker placement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub housekeeping_cpus: Option<LogicalCpuList>,
 }
 
 /// Logging threshold selected by the final configuration.
@@ -108,6 +114,8 @@ impl CommonConfig {
                 "AX_TASK_STACK_SIZE" => Some("use runtime.task_stack_size instead"),
                 "AX_SCHEDULER_TICK_MS" => Some("use runtime.scheduler_tick_ms instead"),
                 "AX_NOHZ_FULL" => Some("use runtime.nohz_full instead"),
+                "AX_EXCLUSIVE_CPU_POOL" => Some("use runtime.exclusive_cpu_pool instead"),
+                "AX_HOUSEKEEPING_CPUS" => Some("use runtime.housekeeping_cpus instead"),
                 _ => None,
             };
             if let Some(expected) = replacement {

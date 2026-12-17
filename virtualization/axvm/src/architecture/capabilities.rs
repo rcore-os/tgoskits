@@ -101,16 +101,7 @@ pub(crate) trait BootImagePlatform {
 
     fn load_images_from_filesystem(
         loader: &mut crate::boot::images::ImageLoaderCore<'_>,
-    ) -> AxVmResult {
-        loader.load_standard_images_from_filesystem(Self::load_guest_dtb)
-    }
-
-    fn load_guest_dtb(
-        _loader: &mut crate::boot::images::ImageLoaderCore<'_>,
-        _dtb: &crate::boot::fdt::GuestDtbImage,
-    ) -> AxVmResult {
-        Ok(())
-    }
+    ) -> AxVmResult;
 
     fn guest_boot_policy(
         config: &axvmconfig::GuestConfig,

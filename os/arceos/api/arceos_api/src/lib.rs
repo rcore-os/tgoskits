@@ -99,9 +99,10 @@ pub mod task {
     }
 
     define_api! {
-        /// Current task is going to sleep, it will be woken up at the given monotonic deadline.
+        /// Sleeps to a finite monotonic deadline. Returns whether the first
+        /// sample was strictly earlier. Out-of-range values return InvalidInput.
         #[track_caller]
-        pub fn ax_sleep_until(deadline: crate::time::AxTimeValue);
+        pub fn ax_sleep_until(deadline: crate::time::AxTimeValue) -> crate::ApiResult<bool>;
 
         /// Current task gives up the CPU time voluntarily, and switches to another
         /// ready task.
