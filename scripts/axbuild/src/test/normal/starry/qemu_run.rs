@@ -479,6 +479,8 @@ impl Starry {
         .await?;
         std::fs::write(built_elf, original_elf)
             .context("restore ELF after external-kernel preparation")?;
+        std::fs::copy(built_elf, built_elf.with_extension("elf"))
+            .context("stage ELF for external-kernel runner")?;
         if let Some(external_kernel) = &prepared_case.external_kernel {
             let mut qemu = prepared_case.qemu.clone();
             let workspace_root = self.app.workspace_root().to_path_buf();
