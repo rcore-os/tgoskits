@@ -59,13 +59,19 @@ impl TimerClockSnapshot {
 }
 
 struct ExpiryOutcome {
+    timer_id: i32,
     signal: Option<SignalInfo>,
     thread_target: Option<Arc<PidIdentity>>,
     alarm_change: AlarmChange,
 }
 
 impl ExpiryOutcome {
-    fn apply(self, target: AlarmTarget, emitter: &mut impl FnMut(SignalInfo)) {
+    fn apply(
+        self,
+        table: &PosixTimerTable,
+        target: AlarmTarget,
+        emitter: &mut impl FnMut(SignalInfo),
+    ) {
         // settime/delete/exec invalidate the slot generation before updating
         // the alarm queue. Mirror Linux's it_signal_seq check at the signal
         // publication boundary so an expiry collected by an older generation
@@ -76,6 +82,9 @@ impl ExpiryOutcome {
             if let Some(identity) = self.thread_target {
                 if let Some(task) = identity.live_task() {
                     let _ = super::send_signal_to_task(&task, None, Some(signal));
+                } else if let AlarmChange::Schedule { token, .. } = &self.alarm_change {
+                    table.stop_thread_alarm(self.timer_id, token);
+                    return;
                 }
             } else {
                 emitter(signal);
@@ -106,9 +115,14 @@ impl ExpiryScanBatch {
         }
     }
 
-    fn apply(self, target: AlarmTarget, emitter: &mut impl FnMut(SignalInfo)) {
+    fn apply(
+        self,
+        table: &PosixTimerTable,
+        target: AlarmTarget,
+        emitter: &mut impl FnMut(SignalInfo),
+    ) {
         for outcome in self.outcomes {
-            outcome.apply(target.clone(), emitter);
+            outcome.apply(table, target.clone(), emitter);
         }
     }
 }
@@ -144,11 +158,29 @@ impl PosixTimer {
         }
     }
 
-    fn poll_expiry(&mut self, now: u64, trigger: Option<&AlarmToken>) -> Option<ExpiryOutcome> {
-        if self.deadline_ns == 0 {
-            return None;
+    fn remaining_ns(&self, clocks: TimerClockSnapshot) -> u64 {
+        let now = clocks.now(self.deadline_clock_id);
+        // Linux common_timer_get() advances a pending periodic timer on
+        // demand, even when its target exited and no alarm will wake us.
+        if self.thread_target.is_some()
+            && self.deadline_ns != 0
+            && now >= self.deadline_ns
+            && let Some(elapsed) = (now - self.deadline_ns).checked_rem(self.interval_ns)
+        {
+            return self.interval_ns - elapsed;
         }
-        if trigger.is_some_and(|token| !self.alarm_slot.matches(token)) {
+        self.deadline_ns.saturating_sub(now)
+    }
+
+    fn poll_expiry(
+        &mut self,
+        timer_id: i32,
+        now: u64,
+        trigger: Option<&AlarmToken>,
+    ) -> Option<ExpiryOutcome> {
+        if trigger.is_some_and(|token| !self.alarm_slot.matches(token))
+            || !self.alarm_slot.is_armed()
+        {
             return None;
         }
 
@@ -177,6 +209,7 @@ impl PosixTimer {
                 self.alarm_slot.replace(None)
             };
             return Some(ExpiryOutcome {
+                timer_id,
                 signal,
                 thread_target: self.thread_target.clone(),
                 alarm_change,
@@ -188,6 +221,7 @@ impl PosixTimer {
             // Its queue entry was consumed, so publish the remaining interval
             // again.
             ExpiryOutcome {
+                timer_id,
                 signal: None,
                 thread_target: None,
                 alarm_change: self.alarm_slot.replace(Some(self.alarm_deadline())),
@@ -283,9 +317,25 @@ fn timespec_to_nanos_saturated(seconds: i64, nanoseconds: i64) -> u64 {
 impl PosixTimerTable {
     fn publish_armed_state(&self, timers: &BTreeMap<i32, PosixTimer>) {
         self.armed.store(
-            timers.values().any(|timer| timer.deadline_ns != 0),
+            timers.values().any(|timer| timer.alarm_slot.is_armed()),
             Ordering::Release,
         );
+    }
+
+    // Target lookup happens outside the table lock. A concurrent settime,
+    // delete or exec may already have replaced the collected generation.
+    fn stop_thread_alarm(&self, id: i32, token: &AlarmToken) {
+        let cancellation = {
+            let timers = self.timers.lock();
+            let Some(timer) = timers.get(&id) else { return };
+            if !timer.alarm_slot.matches(token) {
+                return;
+            }
+            let cancellation = timer.alarm_slot.replace(None);
+            self.publish_armed_state(&timers);
+            cancellation
+        };
+        cancellation.apply_cancellation();
     }
 
     /// Returns whether an expiry scan can observe an armed timer.
@@ -398,12 +448,7 @@ impl PosixTimerTable {
 
             // Compute old remaining time
             let old_interval = timer.interval_ns;
-            let old_remaining = if timer.deadline_ns > 0 {
-                let now = clocks.now(timer.deadline_clock_id);
-                timer.deadline_ns.saturating_sub(now)
-            } else {
-                0
-            };
+            let old_remaining = timer.remaining_ns(clocks);
 
             // Compute new values
             let new_value_ns = timespec_to_nanos_saturated(value_sec, value_nsec);
@@ -450,14 +495,7 @@ impl PosixTimerTable {
         let timers = self.timers.lock();
         let timer = timers.get(&id).ok_or(())?;
 
-        let remaining = if timer.deadline_ns > 0 {
-            let now = clocks.now(timer.deadline_clock_id);
-            timer.deadline_ns.saturating_sub(now)
-        } else {
-            0
-        };
-
-        Ok((timer.interval_ns, remaining))
+        Ok((timer.interval_ns, timer.remaining_ns(clocks)))
     }
 
     pub(crate) fn poll_expired_for(
@@ -493,7 +531,7 @@ impl PosixTimerTable {
             let batch = self.collect_expiry_batch(cursor, upper_id, trigger, clocks);
             let complete = batch.complete;
             let next_cursor = batch.last_scanned_id;
-            batch.apply(target.clone(), &mut emitter);
+            batch.apply(self, target.clone(), &mut emitter);
             if complete {
                 break;
             }
@@ -522,7 +560,7 @@ impl PosixTimerTable {
                 };
                 batch.last_scanned_id = Some(id);
                 if let Some(outcome) =
-                    timer.poll_expiry(clocks.now(timer.deadline_clock_id), trigger)
+                    timer.poll_expiry(id, clocks.now(timer.deadline_clock_id), trigger)
                 {
                     batch.push(outcome);
                 }
@@ -618,6 +656,14 @@ fn posix_timer_active_gate_rules_hold_for_test() -> bool {
 }
 
 #[cfg(axtest)]
+fn test_armed_slot() -> AlarmSlot {
+    let slot = AlarmSlot::new();
+    // Synthetic scans consume the deadline directly, without a queue worker.
+    let _ = slot.replace(Some(ClockDeadline::Monotonic(Duration::from_nanos(1))));
+    slot
+}
+
+#[cfg(axtest)]
 fn posix_timer_clock_sampling_rules_hold_for_test() -> bool {
     use core::cell::Cell;
 
@@ -634,7 +680,7 @@ fn posix_timer_clock_sampling_rules_hold_for_test() -> bool {
                 sigev_value: 0,
                 interval_ns: 0,
                 deadline_ns: 1,
-                alarm_slot: AlarmSlot::new(),
+                alarm_slot: test_armed_slot(),
             },
         );
         table.publish_armed_state(&timers);
@@ -709,7 +755,7 @@ fn posix_timer_expiry_batch_rules_hold_for_test() -> bool {
                     sigev_value: id as i64,
                     interval_ns: 0,
                     deadline_ns: 1,
-                    alarm_slot: AlarmSlot::new(),
+                    alarm_slot: test_armed_slot(),
                 },
             );
         }
@@ -750,7 +796,7 @@ fn posix_timer_stale_expiry_signal_is_suppressed_for_test() -> bool {
                 sigev_value: 7,
                 interval_ns: 0,
                 deadline_ns: 1,
-                alarm_slot: AlarmSlot::new(),
+                alarm_slot: test_armed_slot(),
             },
         );
         table.publish_armed_state(&timers);
@@ -787,7 +833,9 @@ fn posix_timer_stale_expiry_signal_is_suppressed_for_test() -> bool {
     }
 
     let emitted = Cell::new(0);
-    batch.apply(test_alarm_target(), &mut |_| emitted.set(emitted.get() + 1));
+    batch.apply(&table, test_alarm_target(), &mut |_| {
+        emitted.set(emitted.get() + 1)
+    });
     emitted.get() == 0
 }
 
@@ -830,6 +878,85 @@ mod axtests {
     #[axtest::axtest]
     fn posix_timer_expiry_batch_rules_hold() {
         assert!(super::posix_timer_expiry_batch_rules_hold_for_test());
+    }
+
+    #[axtest::axtest]
+    fn periodic_timer_stops_waking_after_target_exit() {
+        use super::*;
+        use crate::task::{
+            new_test_pid_namespace, new_test_process_identity, new_test_thread_identity,
+        };
+
+        let namespace = new_test_pid_namespace();
+        let (process, _tgid) = new_test_process_identity(&namespace);
+        let (thread, _tid) =
+            new_test_thread_identity(&namespace, &process, Arc::new(AtomicBool::new(false)));
+        let table = PosixTimerTable::default();
+        let id = table
+            .create(
+                CLOCK_MONOTONIC,
+                TimerEvent {
+                    notify: SIGEV_THREAD_ID,
+                    signo: Signo::SIGUSR1 as i32,
+                    value: 1,
+                    thread_target: Some(thread.clone()),
+                },
+            )
+            .unwrap();
+        let arm = || {
+            table
+                .settime(
+                    test_alarm_target(),
+                    id,
+                    0,
+                    TimerSpec {
+                        value_sec: 3600,
+                        value_nsec: 0,
+                        interval_sec: 3600,
+                        interval_nsec: 0,
+                    },
+                )
+                .unwrap()
+        };
+        arm();
+        let (slot, deadline) = {
+            let timers = table.timers.lock();
+            let timer = &timers[&id];
+            (timer.alarm_slot.clone(), timer.deadline_ns)
+        };
+        assert!(slot.is_queued_for_test());
+        thread.mark_task_exited().complete();
+
+        // Advance the scan clock while the real deadline remains far in the future.
+        table.poll_expired_at(
+            test_alarm_target(),
+            None,
+            |_| deadline,
+            |_| panic!("misdirected signal"),
+        );
+        assert!(
+            !slot.is_queued_for_test(),
+            "exited thread still has a periodic alarm"
+        );
+        assert!(!table.has_armed_timers());
+
+        // A concurrent settime must survive cancellation of the old expiry.
+        arm();
+        let old = table.collect_expiry_batch(
+            None,
+            id,
+            None,
+            TimerClockSnapshot::capture(|_| deadline * 2),
+        );
+        let AlarmChange::Schedule { token, .. } = &old.outcomes[0].alarm_change else {
+            panic!("expected periodic expiry");
+        };
+        arm();
+        table.stop_thread_alarm(id, token);
+        assert!(table.has_armed_timers());
+        assert!(slot.is_queued_for_test());
+        assert!(table.delete(id));
+        assert!(!slot.is_queued_for_test());
     }
 
     #[axtest::axtest]

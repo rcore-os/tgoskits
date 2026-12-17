@@ -92,6 +92,27 @@ int main(void)
     REQUIRE(syscall(SYS_timer_settime, id, 0, &spec, NULL) == 0);
     struct timespec guard = { .tv_nsec = 100000000 };
     REQUIRE(sigtimedwait(&timer_mask, NULL, &guard) == -1 && errno == EAGAIN);
+    /* The target has exited. A periodic timer still reports its logical
+       next expiry even though there is no thread to wake. */
+    struct itimerspec periodic = {
+        .it_value.tv_nsec = 1,
+        .it_interval.tv_nsec = 10000000,
+    };
+    REQUIRE(syscall(SYS_timer_settime, id, TIMER_ABSTIME, &periodic, NULL) == 0);
+    REQUIRE(sigtimedwait(&timer_mask, NULL, &guard) == -1 && errno == EAGAIN);
+    REQUIRE(syscall(SYS_timer_gettime, id, &state) == 0);
+    REQUIRE(state.it_interval.tv_sec == 0 &&
+            state.it_interval.tv_nsec == periodic.it_interval.tv_nsec);
+    REQUIRE(state.it_value.tv_sec == 0 && state.it_value.tv_nsec > 0 &&
+            state.it_value.tv_nsec <= periodic.it_interval.tv_nsec);
+    struct itimerspec disarm = {0};
+    REQUIRE(syscall(SYS_timer_settime, id, 0, &disarm, &state) == 0);
+    REQUIRE(state.it_interval.tv_sec == 0 &&
+            state.it_interval.tv_nsec == periodic.it_interval.tv_nsec);
+    REQUIRE(state.it_value.tv_sec == 0 && state.it_value.tv_nsec > 0 &&
+            state.it_value.tv_nsec <= periodic.it_interval.tv_nsec);
+    REQUIRE(syscall(SYS_timer_gettime, id, &state) == 0);
+    REQUIRE(state.it_value.tv_sec == 0 && state.it_value.tv_nsec == 0);
     REQUIRE(syscall(SYS_timer_delete, id) == 0);
 
     /* An exited target cannot be reused or replaced with a process target. */

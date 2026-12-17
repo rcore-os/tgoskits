@@ -22,10 +22,14 @@ Alpine Vim 9.2.1202 使用 SIGEV_THREAD 实现输入超时。musl 先创建辅�
 
 用户 sigevent 通过当前任务用户内存接口完整复制。只解释整数和 union 的值，不解引用用户指针。时钟先于通知目标校验。创建失败不登记定时器，timerid 复制失败沿用删除回滚。
 
+周期定时器到期时，`ExpiryOutcome::apply` 在锁外查找目标线程。如果线程已经退出，`PosixTimerTable::stop_thread_alarm` 在表锁内核对定时器 ID、槽位和代际，取消当次调度并更新进程的活动标志，再在锁外清理队列。并发的 `timer_settime` 如果已替换代际，旧事件就不能撤销新设置。
+
+`AlarmSlot::is_armed` 表示内核是否需要安排唤醒。停止唤醒后，进程仍持有定时器 ID、周期和期限。参照 Linux [信号目标查找](https://github.com/torvalds/linux/blob/7b20d05fd38de8e0be168956f6fd241d750c7d69/kernel/signal.c#L2056) 和 [周期回读](https://github.com/torvalds/linux/blob/7b20d05fd38de8e0be168956f6fd241d750c7d69/kernel/time/posix-timers.c#L684-L746)，`PosixTimer::remaining_ns` 按经过的整周期计算到下一个周期的剩余时间，供 `timer_gettime` 和 `timer_settime` 的旧值共用。显式解除定时后剩余时间为零。
+
 ## 范围、回滚与审查
 
-此改动只补充通知目标，未增加 CPU 时钟支持，也不修改 POSIX 定时器排队、overrun 或绝对时间算法。每个线程定向定时器及在途到期结果额外持有一个引用。回滚源码并重启即可，无持久数据迁移。此 Linux ABI 和信号路径需要领域审查，本文及回归证据供合入前审查使用。
+此改动覆盖线程定向通知和目标退出后的周期调度。CPU 时钟、信号排队和 overrun 计算沿用原有实现。每个线程定向定时器及在途到期结果额外持有一个引用。回滚源码并重启即可，无持久数据迁移。此 Linux ABI 和信号路径需要领域审查，本文及回归证据供合入前审查使用。
 
 ## 验证计划
 
-复用 qemu/system 共享启动，新增一个完整 POSIX 定时器功能程序，不新增 QEMU 配置或默认独立启动。先在 Linux 对照，然后在未修复内核确认同一程序因 SIGEV_THREAD_ID 返回 EINVAL 而失败，再修复后验证。采用 cargo fmt、cargo xtask clippy --package starry-kernel --jobs 1 及定向 QEMU。标准库入口按实际软件包选择结果记录。真实 Vim 另在独立演示镜像快照验证，不触碰当前用户实例。
+通过 `qemu/system/test-posix-timers` 验证真实线程退出后仍可查询、解除和删除定时器，并核对信号没有误投。内核用例 `periodic_timer_stops_waking_after_target_exit` 使用可控的到期时间，直接检查目标退出后队列中是否仍有该定时器，并在旧到期事件处理期间重新设置定时器，验证新的唤醒仍然有效。两个用例都复用既有 QEMU 启动批次。
