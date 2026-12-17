@@ -57,6 +57,7 @@ impl Starry {
             println!("{}", qemu_test::render_case_tree("qemu", case_names));
             return Ok(());
         }
+        crate::context::ensure_qemu_system_available(&arch)?;
         let package = crate::context::STARRY_PACKAGE;
 
         println!(

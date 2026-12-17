@@ -101,6 +101,7 @@ pub(super) async fn run_qemu_unit(
         },
         args.no_default_features,
     )?;
+    crate::context::ensure_qemu_system_available(&unit.arch)?;
     prepare_ktest_cargo(&mut cargo, target, unit.runtime, args.coverage);
     apply_qemu_cargo_options(&mut cargo, args);
     app.set_debug_mode(false)?;
