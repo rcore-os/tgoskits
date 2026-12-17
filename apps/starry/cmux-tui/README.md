@@ -8,7 +8,7 @@
 
 ### 1.1 资产与叠加层
 
-`prebuild.sh` 在准备 `$STARRY_OVERLAY_DIR` 叠加层时对外部二进制执行固定版本与 SHA-256 摘要校验，在 `x86_64` 上直接复用 `apps/starry/claude-code` 与 `apps/starry/codex-cli` 位于 `target/` 下的缓存目录，并从对应架构的基础 Alpine `v3.23` 镜像暂存提取 `bash`、`curl`、`dropbear` SSH 组件、`nodejs`（含 `icu-data-full` 与按需解包的 `npm.tar.gz`）以及 `aarch64` 所需的 `ripgrep`。叠加层中各组件的版本、目标路径与来源如下：
+`prebuild.sh` 在准备 `$STARRY_OVERLAY_DIR` 叠加层时对外部二进制执行固定版本与 SHA-256 摘要校验，在 `x86_64` 上直接复用 `apps/starry/claude-code` 与 `apps/starry/codex-cli` 位于 `target/` 下的缓存目录；对于 Alpine `v3.23` 客户机运行工具，脚本先由宿主机原生 `curl` 经 HTTPS 拉取 `APKINDEX.tar.gz` 与所需 `.apk` 包至本地缓存仓库，再调用暂存根目录内的 `/sbin/apk add --no-network` 配合 `--keys-dir` 完成离线公钥签名校验与解包，提取 `bash`、`curl`、`dropbear` SSH 组件、`nodejs`（含 `icu-data-full` 与按需解包的 `npm.tar.gz`）以及 `aarch64` 所需的 `ripgrep`。叠加层中各组件的版本、目标路径与来源如下：
 
 | 组件名称 | 锁定版本与适用架构 | 客户机目标路径 | 宿主机缓存与构建来源 |
 | --- | --- | --- | --- |
@@ -75,7 +75,7 @@ cargo xtask starry app qemu -t cmux-tui --arch aarch64
 
 ### 2.2 手动与跨机器交互
 
-交互配置 `qemu-x86_64-interactive.toml` 与 `qemu-aarch64-interactive.toml` 将宿主机 `:2222` 转发至客户机 SSH `:22`、将 `:7788` 转发至客户机 `cmux-tui` 远程 WebSocket 端口（进入客户机终端后可按需自行配置环境变量或凭据文件）：
+交互配置 `qemu-x86_64-interactive.toml` 与 `qemu-aarch64-interactive.toml` 默认仅在宿主机本地回环地址 `127.0.0.1` 上将 `:2222` 转发至客户机 SSH `:22`、将 `:7788` 转发至客户机 `7788` 端口，避免默认向外部网络裸露控制端口（进入客户机终端后可按需自行配置环境变量或凭据文件）：
 
 ```bash
 # 启动 x86_64 交互式会话（含 claude 与 codex）
@@ -91,24 +91,39 @@ cargo xtask starry app qemu \
   --qemu-config qemu-aarch64-interactive.toml
 ```
 
-进入客户机 `root@starry:~#` 后，可直接使用上游原生 `cmux` 命令启动带远程监听的持久会话（或启动 `dropbear` 开放 SSH 挂载）：
+进入客户机 `root@starry:~#` 后，先在 `/root/.ssh/authorized_keys` 中配置允许接入的公钥并启动 `dropbear`，随后将 `--remote-ws` 仅绑定在客户机回环地址 `127.0.0.1:7788` 上，并通过 `cmux remote enroll create` 生成受权限保护的单次设备配对邀请码：
 
 ```sh
+mkdir -p -m 0700 /root/.ssh /root/.local/state/cmux-remote
+dropbearkey -t ed25519 -f /root/.ssh/dropbear_ed25519_host_key
+dropbear -r /root/.ssh/dropbear_ed25519_host_key -p 22
+
 cmux agent hook install claude codex
 cmux server start --session starry \
-  --remote --remote-ws 0.0.0.0:7788 \
-  --remote-ws-insecure-bind --remote-ws-trusted-carrier \
+  --remote --remote-ws 127.0.0.1:7788 \
   --remote-state-dir /root/.local/state/cmux-remote &
+cmux remote enroll create --session starry \
+  --state-dir /root/.local/state/cmux-remote > /root/cmux.invite
+chmod 0600 /root/cmux.invite
 ```
 
-随后在宿主机或局域网另一台机器上，可直接使用原生 `cmux remote connect` 接入同一会话或将其映射为本地控制套接字跨机调度：
+在宿主机本地（直接访问 `127.0.0.1:2222`）或局域网另一台机器（通过宿主机 SSH 跳板 `-J <host-user>@<qemu-host>` 访问宿主机回环上的 `127.0.0.1:2222`）上，先通过已认证的客户机 SSH 会话建立本地回环端口转发并取回单次配对邀请文件，再凭邀请文件完成设备配对并挂载交互界面或导出本地控制套接字：
 
 ```bash
-# 直接通过远程 WebSocket 挂载完整交互式 cmux-tui 界面
-cmux remote connect ws://<host-ip>:7788/v1/link --carrier
+# 本机直连示例（跨机器联调时在 ssh 命令中增加 -J <host-user>@<qemu-host> 跳板）
+ssh -p 2222 root@127.0.0.1 "cat /root/cmux.invite" > ~/.local/state/cmux-starry.invite
+chmod 0600 ~/.local/state/cmux-starry.invite
+ssh -N -L 127.0.0.1:7788:127.0.0.1:7788 -p 2222 root@127.0.0.1 &
 
-# 或映射为本地套接字供宿主机侧脚本与其他代理直接调用 agent list / terminal write / screen read
-cmux remote connect ws://<host-ip>:7788/v1/link --carrier --headless --local-socket ~/.local/state/cmux-starry.sock
+# 凭邀请文件发起首次认证配对（如服务端处于审批模式，可在客户机执行 cmux remote enroll pending 与 approve <id> 确认）
+cmux remote connect ws://127.0.0.1:7788/v1/link \
+  --invite-file ~/.local/state/cmux-starry.invite \
+  --headless --local-socket ~/.local/state/cmux-starry.sock
+
+# 也可无需 WebSocket 端口，直接走已认证的 SSH 通道映射本地控制套接字或进入交互界面
+cmux remote ssh root@127.0.0.1:2222 \
+  --no-install --remote-binary /usr/local/bin/cmux-tui \
+  --session starry --headless --local-socket ~/.local/state/cmux-starry.sock
 ```
 
-若启用了 `dropbear` SSH 服务，也可从外部多个终端窗口通过 `ssh -tt -p 2222 root@<host-ip> "cmux attach --session starry --terminal <term_id>"` 分别无边框全屏挂载单个终端槽位。
+除 WebSocket 配对隧道外，外部多个终端窗口也可通过已认证的 SSH 会话执行 `ssh -tt -p 2222 root@127.0.0.1 "cmux attach --session starry --terminal <term_id>"`（跨机器同样配合 `-J` 跳板）分别全屏挂载单个终端槽位。`--remote-ws-trusted-carrier` 会跳过设备配对并向所有可达连接直接授予终端写入与会话控制权限（`tests/cmux-tui-smoke.sh` 仅在客户机内部 `127.0.0.1:7789` 自环离线测试中使用该标志），跨机器联调时不得将其与 `0.0.0.0` 或 `--remote-ws-insecure-bind` 组合暴露在共享网络上。

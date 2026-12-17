@@ -52,8 +52,8 @@ RG_SHA256="ebeaf56f8a25e102e9419933423738b3a2a613a444fd749d695e15eba53f71f2"
 
 cmux_asset_dir="$workspace/target/cmux-tui/assets/${CMUX_TUI_VERSION}-${arch}"
 guest_tools_cache="$workspace/target/cmux-tui/guest-tools/${arch}"
+apk_repo_root="$workspace/target/cmux-tui/apk-repo"
 claude_asset_dir="$workspace/target/claude-code/assets/${CLAUDE_VERSION}"
-apk_cache_root="$workspace/target/claude-code/apk-cache"
 codex_asset_dir="$workspace/target/codex/assets"
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/starry-cmux-tui.XXXXXX")"
 own_staging=0
@@ -194,7 +194,7 @@ host_requires_fakeroot() {
 ensure_host_tools() {
     local missing=()
     local cmd
-    for cmd in curl tar sha256sum install ln cp; do
+    for cmd in curl tar sha256sum awk install ln cp; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
 
@@ -242,6 +242,16 @@ ensure_host_tools() {
     exit 1
 }
 
+host_https_fetch() {
+    local url="$1"
+    local dest="$2"
+    if [[ "$url" != https://* ]]; then
+        echo "error: refusing non-HTTPS download URL: $url" >&2
+        return 1
+    fi
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 20 "$url" -o "$dest"
+}
+
 verify_sha256() {
     local expected="$1"
     local path="$2"
@@ -270,7 +280,7 @@ prepare_cmux_tui_assets() {
     else
         echo "prebuild: downloading ${CMUX_TUI_PKG} ${CMUX_TUI_VERSION}..."
         local tgz="$tmp_dir/cmux-tui.tgz"
-        curl -fsSL "$CMUX_TUI_URL" -o "$tgz"
+        host_https_fetch "$CMUX_TUI_URL" "$tgz"
         mkdir -p "$tmp_dir/cmux-pkg"
         tar -xzf "$tgz" -C "$tmp_dir/cmux-pkg"
         require_sha256 "$CMUX_TUI_BIN_SHA256" "$tmp_dir/cmux-pkg/package/bin/cmux-tui"
@@ -293,7 +303,7 @@ prepare_claude_assets() {
     else
         echo "prebuild: downloading claude ${CLAUDE_VERSION} (linux-x64-musl)..."
         local dl="$tmp_dir/claude.download"
-        curl -fsSL "$CLAUDE_URL" -o "$dl"
+        host_https_fetch "$CLAUDE_URL" "$dl"
         require_sha256 "$CLAUDE_SHA256" "$dl"
         install -m 0755 "$dl" "$cached"
     fi
@@ -311,7 +321,7 @@ prepare_codex_assets() {
     else
         echo "prebuild: downloading @openai/codex ${CODEX_VERSION}..."
         local tgz="$tmp_dir/codex.tgz"
-        curl -fsSL "$CODEX_URL" -o "$tgz"
+        host_https_fetch "$CODEX_URL" "$tgz"
         mkdir -p "$tmp_dir/codex-pkg"
         tar -xzf "$tgz" -C "$tmp_dir/codex-pkg"
         local src_codex="$tmp_dir/codex-pkg/package/vendor/x86_64-unknown-linux-musl/codex/codex"
@@ -335,25 +345,205 @@ run_in_staging() {
             "$@"
     else
         env -u LD_PRELOAD \
-            SSL_CERT_FILE="$staging_root/etc/ssl/certs/ca-certificates.crt" \
             QEMU_LD_PREFIX="$staging_root" \
             LD_LIBRARY_PATH="$staging_root/lib:$staging_root/usr/lib:$staging_root/usr/local/lib" \
             "$qemu_runner" -U LD_PRELOAD -L "$staging_root" "$@"
     fi
 }
 
-run_in_staging_with_retry() {
-    local attempt max_attempts=3
-    for attempt in $(seq 1 "$max_attempts"); do
-        if run_in_staging "$@"; then
-            return 0
+alpine_https_mirrors() {
+    local candidate existing seen
+    local -a candidates=()
+    for candidate in \
+        "${STARRY_APK_MIRROR:-}" \
+        "${ALPINE_MIRROR:-}" \
+        "https://dl-cdn.alpinelinux.org/alpine" \
+        "https://mirrors.tuna.tsinghua.edu.cn/alpine"; do
+        [[ -n "$candidate" ]] || continue
+        candidate="${candidate%/}"
+        if [[ "$candidate" != https://* ]]; then
+            echo "prebuild: ignoring non-HTTPS Alpine mirror '$candidate'" >&2
+            continue
         fi
-        if [[ "$attempt" -eq "$max_attempts" ]]; then
+        seen=0
+        for existing in "${candidates[@]}"; do
+            if [[ "$existing" = "$candidate" ]]; then
+                seen=1
+                break
+            fi
+        done
+        [[ "$seen" -eq 0 ]] && candidates+=("$candidate")
+    done
+    printf '%s\n' "${candidates[@]}"
+}
+
+fetch_alpine_index_https() {
+    local alpine_branch="$1"
+    local repo="$2"
+    local local_repo_root="$3"
+    local force_refresh="$4"
+    local dest="$local_repo_root/$repo/$arch/APKINDEX.tar.gz"
+    local extracted="$tmp_dir/APKINDEX.$repo"
+
+    mkdir -p "$local_repo_root/$repo/$arch"
+    if [[ "$force_refresh" -eq 1 || ! -s "$dest" ]]; then
+        local mirror ok=0
+        while IFS= read -r mirror; do
+            rm -f "$dest.tmp"
+            if host_https_fetch "$mirror/$alpine_branch/$repo/$arch/APKINDEX.tar.gz" "$dest.tmp" 2>/dev/null \
+                && tar -tzf "$dest.tmp" APKINDEX >/dev/null 2>&1; then
+                mv -f "$dest.tmp" "$dest"
+                ok=1
+                break
+            fi
+        done < <(alpine_https_mirrors)
+        rm -f "$dest.tmp"
+        if [[ "$ok" -ne 1 ]]; then
+            echo "error: failed to fetch HTTPS Alpine APKINDEX for ${alpine_branch}/${repo}/${arch}" >&2
             return 1
         fi
-        echo "prebuild: apk command failed, retrying ($attempt/$max_attempts)..." >&2
-        sleep $((attempt * 2))
+    fi
+
+    tar -xzf "$dest" -O APKINDEX > "$extracted" 2>/dev/null
+    [[ -s "$extracted" ]]
+}
+
+find_apk_repo_for_pkg_ver() {
+    local pkg="$1"
+    local ver="$2"
+    local repo
+    for repo in main community; do
+        if awk -v pkg="$pkg" -v ver="$ver" '
+            BEGIN { RS=""; FS="\n"; found = 0 }
+            {
+                p = ""; v = ""
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "P:" pkg) p = pkg
+                    else if ($i == "V:" ver) v = ver
+                }
+                if (p != "" && v != "") { found = 1; exit 0 }
+            }
+            END { exit(found ? 0 : 1) }
+        ' "$tmp_dir/APKINDEX.$repo"; then
+            printf '%s\n' "$repo"
+            return 0
+        fi
     done
+    return 1
+}
+
+fetch_alpine_pkg_https() {
+    local alpine_branch="$1"
+    local repo="$2"
+    local pkg="$3"
+    local ver="$4"
+    local local_repo_root="$5"
+    local dest="$local_repo_root/$repo/$arch/${pkg}-${ver}.apk"
+
+    if [[ -s "$dest" ]]; then
+        return 0
+    fi
+    mkdir -p "$local_repo_root/$repo/$arch"
+    local mirror
+    while IFS= read -r mirror; do
+        rm -f "$dest.tmp"
+        if host_https_fetch "$mirror/$alpine_branch/$repo/$arch/${pkg}-${ver}.apk" "$dest.tmp" 2>/dev/null \
+            && [[ -s "$dest.tmp" ]]; then
+            mv -f "$dest.tmp" "$dest"
+            return 0
+        fi
+    done < <(alpine_https_mirrors)
+    rm -f "$dest.tmp"
+    return 1
+}
+
+# Fetch APKINDEX.tar.gz and the exact resolved .apk closure on the host over
+# HTTPS, then run staged `/sbin/apk add --no-network` against the local file
+# repository. This avoids qemu-user guest TLS emulation failures while preserving
+# both host TLS transport security and Alpine RSA package signature verification.
+install_alpine_packages_via_host_https() {
+    local alpine_branch="$1"
+    local local_repo_root="$2"
+    shift 2
+    local -a pkgs=("$@")
+    local repos_file="$tmp_dir/local-apk-repositories"
+    printf '%s/main\n%s/community\n' "$local_repo_root" "$local_repo_root" > "$repos_file"
+
+    local refresh
+    for refresh in 0 1; do
+        if ! fetch_alpine_index_https "$alpine_branch" main "$local_repo_root" "$refresh" \
+            || ! fetch_alpine_index_https "$alpine_branch" community "$local_repo_root" "$refresh"; then
+            [[ "$refresh" -eq 0 ]] && continue
+            return 1
+        fi
+
+        local sim_out=""
+        if ! sim_out="$(run_in_staging "$staging_root/sbin/apk" \
+            add --simulate --no-network \
+            --root "$staging_root" \
+            --repositories-file "$repos_file" \
+            --keys-dir "$staging_root/etc/apk/keys" \
+            --no-scripts \
+            "${pkgs[@]}")"; then
+            [[ "$refresh" -eq 0 ]] && continue
+            return 1
+        fi
+
+        local -a resolved_pairs=()
+        mapfile -t resolved_pairs < <(printf '%s\n' "$sim_out" | awk '
+            {
+                for (i = 1; i <= NF; i++) {
+                    if ($i ~ /^(Installing|Upgrading|Downgrading|Reinstalling)$/) {
+                        pkg = $(i + 1)
+                        ver = $NF
+                        gsub(/^[()]+|[()]+$/, "", ver)
+                        if (pkg != "" && ver != "") {
+                            print pkg " " ver
+                        }
+                        break
+                    }
+                }
+            }
+        ')
+        if [[ ${#resolved_pairs[@]} -eq 0 ]]; then
+            echo "error: apk --simulate produced an empty package plan" >&2
+            return 1
+        fi
+
+        local pair pkg ver repo fetch_failed=0
+        for pair in "${resolved_pairs[@]}"; do
+            pkg="${pair%% *}"
+            ver="${pair##* }"
+            if ! repo="$(find_apk_repo_for_pkg_ver "$pkg" "$ver")"; then
+                fetch_failed=1
+                break
+            fi
+            if ! fetch_alpine_pkg_https "$alpine_branch" "$repo" "$pkg" "$ver" "$local_repo_root"; then
+                fetch_failed=1
+                break
+            fi
+        done
+        if [[ "$fetch_failed" -ne 0 ]]; then
+            if [[ "$refresh" -eq 0 ]]; then
+                echo "prebuild: refreshing cached Alpine APKINDEX for ${alpine_branch}/${arch}..."
+                continue
+            fi
+            echo "error: failed to download resolved Alpine packages via host HTTPS" >&2
+            return 1
+        fi
+
+        if run_in_staging "$staging_root/sbin/apk" \
+            add --no-network \
+            --root "$staging_root" \
+            --repositories-file "$repos_file" \
+            --keys-dir "$staging_root/etc/apk/keys" \
+            --no-scripts \
+            "${pkgs[@]}"; then
+            return 0
+        fi
+        [[ "$refresh" -eq 0 ]] || return 1
+    done
+    return 1
 }
 
 normalize_guest_path() {
@@ -526,28 +716,13 @@ prepare_alpine_guest_tools() {
     "${extract_cmd[@]}" -R "rdump / $staging_root" "$rootfs_img" >/dev/null
     [[ -x "$staging_root/sbin/apk" ]] || { echo "error: base rootfs missing /sbin/apk" >&2; exit 1; }
 
-    local alpine_branch apk_cache_dir
+    local alpine_branch local_repo_root
     alpine_branch="$(detect_alpine_branch)"
-    apk_cache_dir="${apk_cache_root}/${arch}-${alpine_branch}"
-    mkdir -p "$apk_cache_dir"
-
-    [[ -f /etc/resolv.conf ]] && cp -f /etc/resolv.conf "$staging_root/etc/resolv.conf" || true
-    if [[ ! -s "$staging_root/etc/apk/repositories" ]]; then
-        mkdir -p "$staging_root/etc/apk"
-        printf "https://dl-cdn.alpinelinux.org/alpine/%s/main\nhttps://dl-cdn.alpinelinux.org/alpine/%s/community\n" \
-            "$alpine_branch" "$alpine_branch" > "$staging_root/etc/apk/repositories"
-    fi
+    local_repo_root="${apk_repo_root}/${alpine_branch}"
+    mkdir -p "$local_repo_root"
 
     snapshot_base_libs
 
-    local -a apk_args=(
-        add
-        --root "$staging_root"
-        --repositories-file "$staging_root/etc/apk/repositories"
-        --keys-dir "$staging_root/etc/apk/keys"
-        --cache-dir "$apk_cache_dir"
-        --no-scripts
-    )
     local -a pkgs=(bash curl dropbear dropbear-dbclient dropbear-ssh nodejs icu-data-full npm)
     local -a closure_roots=(
         /bin/bash /usr/bin/curl /usr/sbin/dropbear /usr/bin/dropbearkey /usr/bin/dbclient /usr/bin/node
@@ -557,14 +732,8 @@ prepare_alpine_guest_tools() {
         closure_roots+=(/usr/bin/rg)
     fi
 
-    echo "prebuild: staging Alpine ${alpine_branch} (${arch}) guest tools..."
-    if compgen -G "$apk_cache_dir/*.apk" >/dev/null; then
-        if ! run_in_staging "$staging_root/sbin/apk" "${apk_args[@]}" --no-network "${pkgs[@]}"; then
-            run_in_staging_with_retry "$staging_root/sbin/apk" "${apk_args[@]}" "${pkgs[@]}"
-        fi
-    else
-        run_in_staging_with_retry "$staging_root/sbin/apk" "${apk_args[@]}" "${pkgs[@]}"
-    fi
+    echo "prebuild: staging Alpine ${alpine_branch} (${arch}) guest tools via host HTTPS + signed offline apk..."
+    install_alpine_packages_via_host_https "$alpine_branch" "$local_repo_root" "${pkgs[@]}"
 
     local stage_cache="$tmp_dir/guest-tools-stage"
     mkdir -p "$stage_cache/usr/bin" "$stage_cache/usr/local/bin" "$stage_cache/usr/share/cmux-tui" "$stage_cache/etc/profile.d"
