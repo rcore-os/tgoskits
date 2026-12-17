@@ -22,7 +22,7 @@ async fn main() -> anyhow::Result<()> {
             .skip(1)
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        if argv.iter().take(3).any(|v| v == "qemu") && foreground::private_service() {
+        if argv.iter().any(|v| v == "qemu") && foreground::private_service() {
             return foreground::run().await;
         }
         // A downloaded CI binary may have been built in a different checkout.
