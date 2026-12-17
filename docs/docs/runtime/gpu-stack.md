@@ -2,9 +2,9 @@
 
 ## 1. 分层与唯一所有者
 
-\`rdif-display\`、\`rdif-blit\` 与 VirtIO 专用协议分别提供输出、2D 操作和渲染。
-\`ax-graphics\` 管理原生会话、资源、同步和完成；同一设备只注册一次。
-ArceOS framebuffer 走原生显示路径，不依赖 DRM。Starry 的 \`compat/drm\`
+`rdif-display`、`rdif-blit` 与 VirtIO 专用协议分别提供输出、2D 操作和渲染。
+`ax-graphics` 管理原生会话、资源、同步和完成；同一设备只注册一次。
+ArceOS framebuffer 走原生显示路径，不依赖 DRM。Starry 的 `compat/drm`
 在实际文件、权限、用户内存和 VMA 上提供 Linux 兼容行为。
 
 ## 2. 资源与完成

@@ -50,7 +50,7 @@ Buddy 管理同一组真实 RAM 区段，接收半开 PA 范围、带余数的 P
    原 owner；否则隔离完整区段和关联资源，不当作自由页重新使用。
 
 转换不在 Buddy 锁下等待跨核确认。用户 mmap、内核映射、拷贝、ptrace 与 guest
-映射遵守 backing 属性与 owner 范围；\`mprotect\` 不改变缓存类型。MMIO 使用自身
+映射遵守 backing 属性与 owner 范围；`mprotect` 不改变缓存类型。MMIO 使用自身
 设备内存类型和权限，不借用普通 RAM 类型。
 
 ## 缓存维护与租约

@@ -365,7 +365,7 @@ offline commit 才安装安全 root、撤 active handle/CPU bit 并停止本地 
 在 unmap 与同 VA 安装之间还会显式重试一次，确认前 VA 和 frame
 都不能复用。
 
-动态 DMA 内存属性转换是独立的规范直映事务，不经通用 \`protect()\` 修改
+动态 DMA 内存属性转换是独立的规范直映事务，不经通用 `protect()` 修改
 带活跃邻页的大映射。其整叶所有权、cache maintenance、BBM、全作用域失效和
 失败隔离约束见[共享 DMA 设计](dma-coherent-remap.md#属性转换事务)。
 
