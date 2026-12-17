@@ -74,14 +74,21 @@ pub(crate) fn validate_config_target(common: &CommonConfig) -> Result<(), Config
     })?;
     let arch = crate::context::arch_for_target_checked(target)
         .map_err(|_| invalid_config_value("target", target, "a supported kernel build target"))?;
-    if arch == "riscv32"
-        && let Some(max_cpu_num) = common.max_cpu_num
-        && max_cpu_num > 1
-    {
+    validate_config_arch(arch, common)
+}
+
+/// Enforce configuration constraints for an already resolved build architecture.
+pub(crate) fn validate_config_arch(arch: &str, common: &CommonConfig) -> Result<(), ConfigError> {
+    if arch == "riscv32" && common.max_cpu_num != Some(1) {
+        let value = common.max_cpu_num.map_or_else(
+            || "<unset>".to_owned(),
+            |max_cpu_num| max_cpu_num.to_string(),
+        );
         return Err(invalid_config_value(
             "max_cpu_num",
-            max_cpu_num,
-            "1 on RISC-V32 (the atomic backend assumes a single hart)",
+            value,
+            "an explicit `max_cpu_num = 1` on RISC-V32 (the single-core atomic backend requires \
+             exactly one hart)",
         ));
     }
     Ok(())
