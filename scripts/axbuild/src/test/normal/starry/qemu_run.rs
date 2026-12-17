@@ -468,6 +468,8 @@ impl Starry {
                 self.app
                     .prepare_elf_artifact(built_elf.to_path_buf(), true)
                     .await?;
+                std::fs::copy(built_elf.with_extension("elf"), built_elf)
+                    .context("restore ELF path for external-kernel runner")?;
                 built_elf.with_extension("elf")
             } else {
                 built_elf.to_path_buf()
@@ -486,10 +488,6 @@ impl Starry {
         .await?;
         if let Some(external_kernel) = &prepared_case.external_kernel {
             let mut qemu = prepared_case.qemu.clone();
-            // The external kernel is supplied explicitly below. Keep `to_bin`
-            // disabled for ostool so it does not look for the Cargo ELF after
-            // the host preparation step has produced the required artifacts.
-            qemu.to_bin = false;
             let workspace_root = self.app.workspace_root().to_path_buf();
             let target_dir = self.app.target_dir().to_path_buf();
             let expand = |raw: &str| {
