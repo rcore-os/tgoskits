@@ -1,8 +1,10 @@
 //! Deterministic cross-CPU interleavings between successive parks and wake publication.
 
-use core::{hint::spin_loop, time::Duration};
-
-use ax_atomic::{AtomicU8, AtomicU64, Ordering};
+use core::{
+    hint::spin_loop,
+    sync::atomic::{AtomicU8, AtomicU64, Ordering},
+    time::Duration,
+};
 
 use crate::{
     runtime::{lock::PreemptScope, task_runtime},
