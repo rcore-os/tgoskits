@@ -1,4 +1,4 @@
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc};
 
 use axfs_ng_vfs::{NodePermission, OpenAccess, VfsError, VfsResult};
 use ddebug::ControlFile;
@@ -11,24 +11,34 @@ use crate::{
 };
 
 pub struct DynDebugControlObj {
-    control: Arc<Mutex<ControlFile<DynamicDebugOps>>>,
-    snapshot: Mutex<Option<Vec<u8>>>,
+    state: Arc<Mutex<ControlState>>,
+    snapshot: Mutex<Option<Arc<[u8]>>>,
+}
+
+struct ControlState {
+    control: ControlFile<DynamicDebugOps>,
+    snapshot: Option<Arc<[u8]>>,
 }
 
 impl DynDebugControlObj {
     fn new(control: ControlFile<DynamicDebugOps>) -> Self {
         Self {
-            control: Arc::new(Mutex::new(control)),
+            state: Arc::new(Mutex::new(ControlState {
+                control,
+                snapshot: None,
+            })),
             snapshot: Mutex::new(None),
         }
     }
 
     fn apply_command(&self, data: &[u8]) -> VfsResult<()> {
         let content = core::str::from_utf8(data).map_err(|_| VfsError::InvalidInput)?;
-        self.control
-            .lock()
+        let mut state = self.state.lock();
+        state
+            .control
             .write(content)
             .map_err(|_| VfsError::InvalidInput)?;
+        state.snapshot = None;
         Ok(())
     }
 }
@@ -38,7 +48,7 @@ impl DirectRwFsFileOps for DynDebugControlObj {
         // Writers share the callsite configuration. Only readers need a
         // private snapshot that survives independent reads at offset zero.
         Ok(access.contains(OpenAccess::READ).then(|| Self {
-            control: self.control.clone(),
+            state: self.state.clone(),
             snapshot: Mutex::new(None),
         }))
     }
@@ -46,8 +56,17 @@ impl DirectRwFsFileOps for DynDebugControlObj {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let mut snapshot = self.snapshot.lock();
         if snapshot.is_none() || offset == 0 {
-            let data = self.control.lock().read().unwrap_or_else(|_| String::new());
-            *snapshot = Some(data.into_bytes());
+            let mut state = self.state.lock();
+            let data = state.snapshot.get_or_insert_with(|| {
+                Arc::<[u8]>::from(
+                    state
+                        .control
+                        .read()
+                        .unwrap_or_else(|_| String::new())
+                        .into_bytes(),
+                )
+            });
+            *snapshot = Some(data.clone());
         }
         let data = snapshot.as_ref().unwrap();
         if offset >= data.len() as u64 {
