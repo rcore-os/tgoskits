@@ -6,14 +6,9 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{
-    any::Any,
-    iter,
-    ops::Deref,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
-    time::Duration,
-};
+use core::{any::Any, iter, ops::Deref, time::Duration};
 
+use ax_atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use hashbrown::{HashMap, HashSet};
 use inherit_methods_macro::inherit_methods;
 
@@ -1413,10 +1408,9 @@ mod tests {
         boxed::Box,
         string::{String, ToString},
     };
-    use core::{
-        any::Any,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use core::any::Any;
+
+    use ax_atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::StatFs;

@@ -9,12 +9,9 @@
 //! Datagram protocols apply the same broadcast policy when selecting a route.
 //! Blocking, timeout, and signal semantics belong to the consuming OS.
 
-use core::{
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering},
-    task::Waker,
-    time::Duration,
-};
+use core::{task::Waker, time::Duration};
 
+use ax_atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use smoltcp::wire::IpAddress;
 
 use crate::{

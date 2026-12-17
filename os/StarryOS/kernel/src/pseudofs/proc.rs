@@ -440,6 +440,7 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
         });
     }
 
+    #[cfg(not(target_arch = "riscv32"))]
     root.add("dynamic_debug", {
         let mut dynamic_debug = DirSchema::new();
 

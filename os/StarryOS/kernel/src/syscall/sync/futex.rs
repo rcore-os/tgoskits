@@ -4,12 +4,8 @@ use ax_runtime::hal::{
     cpu::user::{UserAccessError, UserAtomicError, UserAtomicU32Op},
     time::monotonic_time,
 };
-use linux_raw_sys::general::{
-    FUTEX_CLOCK_REALTIME, FUTEX_CMP_REQUEUE, FUTEX_OP_ADD, FUTEX_OP_ANDN, FUTEX_OP_CMP_EQ,
-    FUTEX_OP_CMP_GE, FUTEX_OP_CMP_GT, FUTEX_OP_CMP_LE, FUTEX_OP_CMP_LT, FUTEX_OP_CMP_NE,
-    FUTEX_OP_OPARG_SHIFT, FUTEX_OP_OR, FUTEX_OP_SET, FUTEX_OP_XOR, FUTEX_REQUEUE, FUTEX_WAIT,
-    FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET, FUTEX_WAKE_OP, robust_list_head, timespec,
-};
+use linux_raw_sys::general::{FUTEX_CLOCK_REALTIME, FUTEX_CMP_REQUEUE, FUTEX_OP_ADD, FUTEX_OP_ANDN, FUTEX_OP_CMP_EQ, FUTEX_OP_CMP_GE, FUTEX_OP_CMP_GT, FUTEX_OP_CMP_LE, FUTEX_OP_CMP_LT, FUTEX_OP_CMP_NE, FUTEX_OP_OPARG_SHIFT, FUTEX_OP_OR, FUTEX_OP_SET, FUTEX_OP_XOR, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET, FUTEX_WAKE_OP, robust_list_head};
+use crate::syscall::AbiTimespec;
 
 use crate::{
     StarryError, StarryResult,
@@ -241,7 +237,7 @@ fn parse_futex_op(futex_op: u32) -> StarryResult<ParsedFutexOp> {
 fn futex_wait_timeout(
     current: &UserTaskRef,
     op: &ParsedFutexOp,
-    timeout: *const timespec,
+    timeout: *const AbiTimespec,
 ) -> crate::StarryResult<Option<ClockDeadline>> {
     let Some(ts) = timeout.nullable() else {
         return Ok(None);
@@ -271,7 +267,7 @@ pub fn sys_futex(
     uaddr: *const u32,
     futex_op: u32,
     value: u32,
-    timeout: *const timespec,
+    timeout: *const AbiTimespec,
     uaddr2: *mut u32,
     value3: u32,
 ) -> StarryResult<isize> {

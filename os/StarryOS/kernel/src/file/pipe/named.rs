@@ -1,5 +1,6 @@
 //! FIFO and anonymous pipe reopens share endpoint accounting and rendezvous.
 
+use ax_atomic::AtomicBool;
 use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -113,7 +114,7 @@ impl Pipe {
         let endpoint = Self {
             access,
             shared,
-            non_blocking: core::sync::atomic::AtomicBool::new(nonblocking),
+            non_blocking: AtomicBool::new(nonblocking),
             named,
             initial_writer_generation,
         };

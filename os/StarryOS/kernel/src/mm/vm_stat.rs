@@ -16,7 +16,7 @@
 //! double-unmap or a race never wraps to u64::MAX; it is always read as
 //! `max(0, value)`.
 
-use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use ax_atomic::{AtomicI64, AtomicU64, Ordering};
 
 /// All VmX accounting for one address space.
 ///

@@ -12,16 +12,19 @@ use core::ptr;
 pub use page_meta::{PFN_NONE, PageFlags, PageMeta};
 use page_meta::{free_list_push, free_list_remove};
 
+#[cfg(target_pointer_width = "64")]
+use crate::interface;
 use crate::{
     align_up,
     error::{AllocError, AllocResult},
-    interface, is_aligned,
+    is_aligned,
 };
 
 /// Maximum buddy order. With 4 KiB pages this gives 2^20 × 4 KiB = 4 GiB blocks.
 pub const MAX_ORDER: usize = 20;
 
 /// DMA32 zone upper bound (4 GiB physical).
+#[cfg(target_pointer_width = "64")]
 const DMA32_LIMIT: usize = 0x1_0000_0000;
 
 fn normalize_region(
@@ -662,9 +665,15 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
                     continue;
                 };
                 let addr = section.heap_start + target_pfn * PAGE_SIZE;
+                #[cfg(target_pointer_width = "64")]
                 let phys = interface::virt_to_phys(addr);
+                #[cfg(target_pointer_width = "64")]
                 let block_bytes = (1usize << alloc_order) * PAGE_SIZE;
-                if phys + block_bytes <= DMA32_LIMIT && addr.is_multiple_of(align) {
+                #[cfg(target_pointer_width = "64")]
+                let within_dma32 = phys + block_bytes <= DMA32_LIMIT;
+                #[cfg(target_pointer_width = "32")]
+                let within_dma32 = true;
+                if within_dma32 && addr.is_multiple_of(align) {
                     unsafe {
                         free_list_remove(
                             section.meta,

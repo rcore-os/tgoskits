@@ -3,11 +3,9 @@
 use alloc::sync::{Arc, Weak};
 #[cfg(feature = "lockdep")]
 use core::cell::UnsafeCell;
-use core::{
-    marker::PhantomData,
-    mem::ManuallyDrop,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-};
+use core::{marker::PhantomData, mem::ManuallyDrop};
+
+use ax_atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 mod wake_batch;
 pub use wake_batch::ThreadWakeBatch;

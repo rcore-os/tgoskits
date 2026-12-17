@@ -1,7 +1,8 @@
 //! Reader/writer sleeping locks sharing Linux RT's single-writer PI gate.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicUsize, Ordering};
+
+use ax_atomic::{AtomicUsize, Ordering};
 
 use super::{Mutex, MutexBackend, RawSpinLock};
 use crate::{

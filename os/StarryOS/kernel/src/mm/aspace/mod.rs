@@ -3,7 +3,9 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::{fmt, sync::atomic::AtomicUsize};
+use core::{fmt};
+use ax_atomic::AtomicUsize;
+
 
 use ax_fs_ng::file::CachedPagePin;
 use ax_memory_addr::{
@@ -810,7 +812,7 @@ pub struct AddrSpace {
     /// Lock-free scheduler view of the last published mutation epoch.  It is
     /// shared with `MmInner`; every commit updates it before returning so an
     /// activation cannot install a stale generation.
-    published_epoch: Arc<core::sync::atomic::AtomicU64>,
+    published_epoch: Arc<ax_atomic::AtomicU64>,
     /// All VmX counters for this address space.  Maintained automatically by
     /// `map`, `unmap`, `clear`, and `try_clone`; never touch from outside mm/.
     pub vm_stat: ProcessVmStat,
@@ -1679,7 +1681,7 @@ impl AddrSpace {
             pt: PageTable::new(PagingAllocator).map_err(|_| StarryError::NoMemory)?,
             pte_domain: PageTableDomain::new(),
             mutation_gate: MutationGate::new(),
-            published_epoch: Arc::new(core::sync::atomic::AtomicU64::new(0)),
+            published_epoch: Arc::new(ax_atomic::AtomicU64::new(0)),
             vm_stat: ProcessVmStat::new(),
             resident_pages: ResidentPageCounts::default(),
             resident_watermark: ResidentWatermark::new(),
@@ -1711,7 +1713,7 @@ impl AddrSpace {
         self.tlb_targets.clone()
     }
 
-    pub(crate) fn published_epoch_source(&self) -> Arc<core::sync::atomic::AtomicU64> {
+    pub(crate) fn published_epoch_source(&self) -> Arc<ax_atomic::AtomicU64> {
         self.published_epoch.clone()
     }
 
@@ -1728,7 +1730,7 @@ impl AddrSpace {
                 self.resident_pages = next_resident;
                 self.published_epoch.store(
                     receipt.new_epoch.get(),
-                    core::sync::atomic::Ordering::Release,
+                    ax_atomic::Ordering::Release,
                 );
                 self.resident_watermark
                     .observe_resident_total(self.resident_pages.total());
@@ -1738,7 +1740,7 @@ impl AddrSpace {
                 self.resident_pages = next_resident;
                 self.published_epoch.store(
                     self.mutation_gate.current_epoch().get(),
-                    core::sync::atomic::Ordering::Release,
+                    ax_atomic::Ordering::Release,
                 );
                 // The epoch and mapping graph are already published even
                 // though old translations and owners remain quarantined.
@@ -1823,7 +1825,7 @@ impl AddrSpace {
             // Linux's loaded-mm footprint. A bit can only be cleared after
             // another root is installed and the local TLB is flushed.
             let live_targets =
-                pending_targets & tlb_targets.load(core::sync::atomic::Ordering::Acquire);
+                pending_targets & tlb_targets.load(ax_atomic::Ordering::Acquire);
             if request.ranges.is_empty() && live_targets != 0 {
                 ax_runtime::hal::cache::flush_tlb_all_on_cpus(live_targets)
                     .map_err(Self::map_tlb_shootdown_error)?;
@@ -3688,7 +3690,7 @@ impl AddrSpace {
         ranges: &[VirtAddrRange],
     ) -> StarryResult<MappingGraphSnapshot> {
         #[cfg(all(test, axtest))]
-        MAPPING_GRAPH_SNAPSHOT_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        MAPPING_GRAPH_SNAPSHOT_CALLS.fetch_add(1, ax_atomic::Ordering::Relaxed);
         let slot_count = ranges
             .iter()
             .map(|range| self.mapping_slots_overlapping(*range).count())
@@ -3760,12 +3762,12 @@ impl AddrSpace {
 
     #[cfg(all(test, axtest))]
     fn reset_mapping_graph_snapshot_calls_for_test(&self) {
-        MAPPING_GRAPH_SNAPSHOT_CALLS.store(0, core::sync::atomic::Ordering::Relaxed);
+        MAPPING_GRAPH_SNAPSHOT_CALLS.store(0, ax_atomic::Ordering::Relaxed);
     }
 
     #[cfg(all(test, axtest))]
     fn mapping_graph_snapshot_calls_for_test(&self) -> usize {
-        MAPPING_GRAPH_SNAPSHOT_CALLS.load(core::sync::atomic::Ordering::Relaxed)
+        MAPPING_GRAPH_SNAPSHOT_CALLS.load(ax_atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn resident_hiwater_pages(&self) -> u64 {
@@ -6273,7 +6275,7 @@ impl AddrSpace {
     }
 
     fn ensure_quiescent_for_content_clear(&self) -> StarryResult {
-        if self.tlb_targets.load(core::sync::atomic::Ordering::Acquire) != 0
+        if self.tlb_targets.load(ax_atomic::Ordering::Acquire) != 0
             || self.mutation_gate.pending_count() != 0
             || self.pending_retired_mapping_batches() != 0
         {
@@ -6411,7 +6413,7 @@ impl AddrSpace {
         // this check in the owning address-space object as a second line of
         // defence: callers must not be able to clear a root merely because an
         // `Arc` happened to be the last strong reference.
-        if self.tlb_targets.load(core::sync::atomic::Ordering::Acquire) != 0
+        if self.tlb_targets.load(ax_atomic::Ordering::Acquire) != 0
             || self.mutation_gate.pending_count() != 0
             || self.pending_retired_mapping_batches() != 0
         {
@@ -7713,7 +7715,7 @@ impl Drop for AddrSpace {
 #[cfg(test)]
 mod tests {
     use alloc::sync::Arc;
-    use core::sync::atomic::AtomicUsize;
+    use ax_atomic::AtomicUsize;
 
     use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr};
 

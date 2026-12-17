@@ -70,6 +70,8 @@ pub(super) fn std_build_target_for(target: &str) -> anyhow::Result<StdBuildTarge
         ("aarch64-unknown-linux-musl", "aarch64-linux-musl")
     } else if target.starts_with("riscv64") {
         ("riscv64gc-unknown-linux-musl", "riscv64-linux-musl")
+    } else if target.starts_with("riscv32") {
+        ("riscv32gc-unknown-linux-musl", "riscv32-linux-musl")
     } else if target.starts_with("loongarch64-") {
         ("loongarch64-unknown-linux-musl", "loongarch64-linux-musl")
     } else {
@@ -97,6 +99,7 @@ pub(crate) fn std_check_target_for(target: &str) -> Option<super::bare_build::Ca
         target,
         "x86_64-unknown-linux-musl"
             | "aarch64-unknown-linux-musl"
+            | "riscv32gc-unknown-linux-musl"
             | "riscv64gc-unknown-linux-musl"
             | "loongarch64-unknown-linux-musl"
     ) {
@@ -172,6 +175,8 @@ pub(super) fn std_c_target_flags(target_name: &str) -> Vec<&'static str> {
         vec!["-mgeneral-regs-only"]
     } else if target_name.starts_with("riscv64") {
         vec!["-march=rv64gc", "-mabi=lp64d", "-mcmodel=medany"]
+    } else if target_name.starts_with("riscv32") {
+        vec!["-march=rv32imac", "-mabi=ilp32", "-mcmodel=medany"]
     } else if target_name.starts_with("loongarch64-") {
         vec!["-mabi=lp64s", "-msoft-float"]
     } else {
@@ -595,6 +600,8 @@ pub(super) fn lld_machine_for_std_target(target: &str) -> anyhow::Result<&'stati
         Ok("aarch64elf")
     } else if target.starts_with("riscv64") {
         Ok("elf64lriscv")
+    } else if target.starts_with("riscv32") {
+        Ok("elf32lriscv")
     } else if target.starts_with("loongarch64-") {
         Ok("elf64loongarch")
     } else {

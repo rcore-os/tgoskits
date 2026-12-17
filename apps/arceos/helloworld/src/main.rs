@@ -1,4 +1,10 @@
-#[cfg(feature = "arceos")]
+#![cfg_attr(target_os = "none", no_std, no_main)]
+
+#[cfg(target_os = "none")]
+#[macro_use]
+extern crate ax_std;
+
+#[cfg(all(feature = "arceos", not(target_os = "none")))]
 use ax_std as _;
 
 #[cfg(feature = "boot-resources-smoke")]
@@ -7,7 +13,7 @@ mod resources;
 #[cfg(all(feature = "loong-efi-smoke", target_arch = "loongarch64"))]
 mod reclaimed;
 
-fn main() {
+fn app_main() {
     #[cfg(feature = "boot-resources-smoke")]
     resources::exercise();
     #[cfg(any(feature = "cmdline-smoke", feature = "initramfs-smoke"))]
@@ -38,4 +44,15 @@ fn main() {
     #[cfg(all(feature = "loong-efi-smoke", target_arch = "loongarch64"))]
     reclaimed::exercise();
     println!("Hello, world!");
+}
+
+#[cfg(not(target_os = "none"))]
+fn main() {
+    app_main();
+}
+
+#[cfg(target_os = "none")]
+#[unsafe(no_mangle)]
+pub extern "C" fn main() {
+    app_main();
 }

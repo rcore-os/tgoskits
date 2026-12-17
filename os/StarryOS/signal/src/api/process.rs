@@ -476,7 +476,19 @@ fn kernel_sigaction_words(action: kernel_sigaction) -> [usize; 4] {
     ]
 }
 
-#[cfg(not(sa_restorer))]
+#[cfg(all(not(sa_restorer), target_pointer_width = "32"))]
+fn kernel_sigaction_words(action: kernel_sigaction) -> [usize; 4] {
+    [
+        action
+            .sa_handler_kernel
+            .map_or(0, |handler| handler as usize),
+        action.sa_flags as usize,
+        action.sa_mask.sig[0] as usize,
+        action.sa_mask.sig[1] as usize,
+    ]
+}
+
+#[cfg(all(not(sa_restorer), target_pointer_width = "64"))]
 fn kernel_sigaction_words(action: kernel_sigaction) -> [usize; 3] {
     [
         action
@@ -496,7 +508,16 @@ const _: () = {
     assert!(offset_of!(kernel_sigaction, sa_mask) == 3 * size_of::<usize>());
 };
 
-#[cfg(not(sa_restorer))]
+#[cfg(all(not(sa_restorer), target_pointer_width = "32"))]
+const _: () = {
+    // handler + flags + two 32-bit halves of the 64-bit signal mask.
+    assert!(size_of::<kernel_sigaction>() == 4 * size_of::<usize>());
+    assert!(offset_of!(kernel_sigaction, sa_handler_kernel) == 0);
+    assert!(offset_of!(kernel_sigaction, sa_flags) == size_of::<usize>());
+    assert!(offset_of!(kernel_sigaction, sa_mask) == 2 * size_of::<usize>());
+};
+
+#[cfg(all(not(sa_restorer), target_pointer_width = "64"))]
 const _: () = {
     assert!(size_of::<kernel_sigaction>() == 3 * size_of::<usize>());
     assert!(offset_of!(kernel_sigaction, sa_handler_kernel) == 0);

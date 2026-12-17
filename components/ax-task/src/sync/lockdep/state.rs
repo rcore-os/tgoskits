@@ -1,9 +1,6 @@
-use core::{
-    cell::UnsafeCell,
-    fmt,
-    panic::Location,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
-};
+use core::{cell::UnsafeCell, fmt, panic::Location};
+
+use ax_atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 #[cfg(all(
     feature = "lockdep",
@@ -16,9 +13,6 @@ const MAX_LOCK_CLASSES: usize = 1024;
 const MAX_HELD_LOCKS: usize = 32;
 const MAX_HELD_LOCK_SNAPSHOT: usize = MAX_HELD_LOCKS;
 const WORDS_PER_ROW: usize = MAX_LOCK_CLASSES.div_ceil(64);
-const LOCK_SUBCLASS_BITS: usize = 3;
-const LOCK_SUBCLASS_MASK: usize = (1 << LOCK_SUBCLASS_BITS) - 1;
-
 pub type LockSubclass = u32;
 pub const DEFAULT_LOCK_SUBCLASS: LockSubclass = 0;
 
@@ -389,22 +383,25 @@ pub enum LockdepCheckError {
 
 struct ClassRegistry {
     keys: [usize; MAX_LOCK_CLASSES],
+    subclasses: [LockSubclass; MAX_LOCK_CLASSES],
 }
 
 impl ClassRegistry {
     const fn new() -> Self {
         Self {
             keys: [0; MAX_LOCK_CLASSES],
+            subclasses: [DEFAULT_LOCK_SUBCLASS; MAX_LOCK_CLASSES],
         }
     }
 
-    fn find_or_register(&mut self, key: usize) -> u32 {
+    fn find_or_register(&mut self, key: usize, subclass: LockSubclass) -> u32 {
         let max_id = NEXT_CLASS_ID
             .load(Ordering::Acquire)
             .min(MAX_LOCK_CLASSES as u32);
 
         for class_id in 1..max_id {
-            if self.keys[class_id as usize] == key {
+            if self.keys[class_id as usize] == key && self.subclasses[class_id as usize] == subclass
+            {
                 return class_id;
             }
         }
@@ -417,15 +414,14 @@ impl ClassRegistry {
         }
 
         self.keys[new_id as usize] = key;
+        self.subclasses[new_id as usize] = subclass;
         new_id
     }
 
     fn subclass(&self, class_id: u32) -> LockSubclass {
-        self.keys
+        self.subclasses
             .get(class_id as usize)
             .copied()
-            .filter(|key| *key != 0)
-            .map(class_key_subclass)
             .unwrap_or(DEFAULT_LOCK_SUBCLASS)
     }
 }
@@ -581,7 +577,7 @@ fn ensure_class(
         0 => {
             // SAFETY: protected by the global graph spinlock above.
             let classes = unsafe { &mut *GRAPH_STATE.classes.get() };
-            let id = classes.find_or_register(pack_class_key(key, DEFAULT_LOCK_SUBCLASS));
+            let id = classes.find_or_register(key as usize, DEFAULT_LOCK_SUBCLASS);
             map.class_id.store(id, Ordering::Release);
             id
         }
@@ -593,34 +589,13 @@ fn ensure_class(
     } else {
         // SAFETY: protected by the global graph spinlock above.
         let classes = unsafe { &mut *GRAPH_STATE.classes.get() };
-        classes.find_or_register(pack_class_key(key, subclass))
+        classes.find_or_register(key as usize, subclass)
     };
 
     LockdepState {
         class_id,
         caller: class_key_to_location(class_key),
     }
-}
-
-fn pack_class_key(class_key: *const Location<'static>, subclass: LockSubclass) -> usize {
-    let key = class_key as usize;
-    let subclass = subclass as usize;
-    if subclass > LOCK_SUBCLASS_MASK {
-        lockdep_fatal(format_args!(
-            "lockdep: subclass {subclass} exceeds maximum {}",
-            LOCK_SUBCLASS_MASK
-        ));
-    }
-    if key & LOCK_SUBCLASS_MASK != 0 {
-        lockdep_fatal(format_args!(
-            "lockdep: class key {key:#x} is not aligned enough to encode subclasses"
-        ));
-    }
-    key | subclass
-}
-
-fn class_key_subclass(key: usize) -> LockSubclass {
-    (key & LOCK_SUBCLASS_MASK) as LockSubclass
 }
 
 fn class_subclass(class_id: u32) -> LockSubclass {

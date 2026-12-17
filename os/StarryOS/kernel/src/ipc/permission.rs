@@ -35,12 +35,47 @@ pub struct IpcPerm {
     /// Padding
     pub pad: c_ushort,
     /// Explicitly initialized ABI alignment bytes before the 64-bit fields.
+    ///
+    /// Linux `ipc64_perm` relies on natural `unsigned long` alignment here:
+    /// 64-bit targets need four padding bytes between `__pad2` and
+    /// `__unused1`, while 32-bit targets are already aligned at offset 28.
+    #[cfg(target_pointer_width = "64")]
     pub alignment_pad: u32,
     /// Unused field
     pub unused0: c_long,
     /// Unused field
     pub unused1: c_long,
 }
+
+// `struct ipc64_perm` (asm-generic). 32-bit `unsigned long` fields give a
+// 36-byte record; 64-bit targets give 48 bytes. Assert every field offset so
+// a field-width change cannot silently shift userspace IPC ABI fields.
+const _: () = {
+    use core::mem::{offset_of, size_of};
+
+    assert!(offset_of!(IpcPerm, key) == 0);
+    assert!(offset_of!(IpcPerm, uid) == 4);
+    assert!(offset_of!(IpcPerm, gid) == 8);
+    assert!(offset_of!(IpcPerm, cuid) == 12);
+    assert!(offset_of!(IpcPerm, cgid) == 16);
+    assert!(offset_of!(IpcPerm, mode) == 20);
+    assert!(offset_of!(IpcPerm, seq) == 24);
+    assert!(offset_of!(IpcPerm, pad) == 26);
+
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert!(size_of::<IpcPerm>() == 36);
+        assert!(offset_of!(IpcPerm, unused0) == 28);
+        assert!(offset_of!(IpcPerm, unused1) == 32);
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert!(size_of::<IpcPerm>() == 48);
+        assert!(offset_of!(IpcPerm, alignment_pad) == 28);
+        assert!(offset_of!(IpcPerm, unused0) == 32);
+        assert!(offset_of!(IpcPerm, unused1) == 40);
+    }
+};
 
 impl IpcPerm {
     /// Applies the fields that Linux permits userspace to change via IPC_SET.

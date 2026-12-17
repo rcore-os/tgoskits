@@ -17,6 +17,7 @@ if sys.version_info < (3, 11):
 import tomllib
 from ci_impact import (
     ARCH_TARGETS,
+    CI_IMPACT_ARCHES,
     CiImpact,
     ImpactError,
     analyze_pull_request,
@@ -86,8 +87,8 @@ TEST_GROUP_OUTPUT_PREFIXES = {
 }
 SUPPORTED_IMPACT_TARGETS = {
     f"{os_name}:{arch}"
-    for os_name in ("arceos", "starry", "axvisor")
-    for arch in ("aarch64", "x86_64", "riscv64", "loongarch64")
+    for os_name, arches in CI_IMPACT_ARCHES.items()
+    for arch in arches
 }
 CHECK_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 TOP_LEVEL_FIELDS = {

@@ -10,9 +10,10 @@ use alloc::vec::Vec;
 
 pub(crate) use ax_runtime::task::sync::{
     InterruptibleMutexExt, LockdepMutexExt, Mutex, MutexGuard, PreemptGuard, PreemptIrqSaveGuard,
-    RawSpinLock, RawSpinLockGuard, RawSpinLockIrqSaveBackend, RawSpinLockIrqSaveGuard,
-    RawSpinRwLock,
+    RawSpinLock, RawSpinLockGuard, RawSpinLockIrqSaveGuard, RawSpinRwLock,
 };
+#[cfg(not(target_arch = "riscv32"))]
+pub(crate) use ax_runtime::task::sync::RawSpinLockIrqSaveBackend;
 
 /// Ensures that an IRQ-protected vector can accept `additional` elements
 /// without invoking the allocator while its guard is held.

@@ -1,3 +1,6 @@
+
+use crate::syscall::AbiTimespec;
+
 use alloc::{
     collections::{BTreeMap, VecDeque},
     string::String,
@@ -5,12 +8,9 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{
-    ffi::c_int,
-    mem::{MaybeUninit, offset_of, size_of},
-    slice,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-};
+use core::{ffi::c_int, mem::{MaybeUninit, offset_of, size_of}, slice};
+use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
 
 use ax_fs_ng::vfs::FileFlags;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange, align_up_4k};
@@ -18,7 +18,6 @@ use ax_runtime::hal::{paging::MappingFlags, time::monotonic_time};
 use ax_std::os::arceos::task::sync::WaitQueue;
 use axpoll::IoEvents;
 use axpoll_set::PollSet;
-use linux_raw_sys::general::timespec;
 use starry_signal::SignalSet;
 
 use crate::{
@@ -1128,7 +1127,7 @@ fn wait_for_inflight_drain(context: &AioContext) {
 // Read an optional relative timeout from userspace.
 fn read_timeout(
     current: &crate::task::UserTaskRef,
-    timeout: *const timespec,
+    timeout: *const AbiTimespec,
 ) -> crate::StarryResult<Option<core::time::Duration>> {
     if timeout.is_null() {
         return Ok(None);
@@ -1192,7 +1191,7 @@ fn do_io_getevents(
     min_nr: isize,
     nr: isize,
     events: *mut IoEvent,
-    timeout: *const timespec,
+    timeout: *const AbiTimespec,
 ) -> StarryResult<isize> {
     if min_nr < 0 || nr < 0 || min_nr > nr {
         return Err(StarryError::InvalidInput);
@@ -1417,7 +1416,7 @@ pub fn sys_io_getevents(
     min_nr: isize,
     nr: isize,
     events: *mut IoEvent,
-    timeout: *const timespec,
+    timeout: *const AbiTimespec,
 ) -> StarryResult<isize> {
     debug!("sys_io_getevents <= ctx: {ctx:#x}, min_nr: {min_nr}, nr: {nr}, events: {events:p}");
     let context = lookup_context(current, ctx)?;
@@ -1433,7 +1432,7 @@ pub fn sys_io_pgetevents(
     min_nr: isize,
     nr: isize,
     events: *mut IoEvent,
-    timeout: *const timespec,
+    timeout: *const AbiTimespec,
     sigmask: usize,
 ) -> crate::StarryResult<isize> {
     let context = lookup_context(current, ctx)?;

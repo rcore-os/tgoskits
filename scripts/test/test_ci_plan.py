@@ -947,6 +947,69 @@ paths = ["{suite.as_posix()}", "{suite.as_posix()}/riscv64.config"]
             self.assertEqual(selections[0].template_id, "board-suite")
             self.assertIn("first,second", selections[0].command)
 
+    def test_supported_impact_targets_match_registered_checks(self) -> None:
+        catalog = ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS)
+        declared = {
+            target
+            for check in catalog
+            for target in check.get("impact_targets", ())
+        }
+        self.assertTrue(declared)
+        self.assertLessEqual(declared, ci_plan.SUPPORTED_IMPACT_TARGETS)
+        self.assertIn("starry:riscv32", declared)
+        self.assertNotIn("arceos:riscv32", ci_plan.SUPPORTED_IMPACT_TARGETS)
+        self.assertNotIn("axvisor:riscv32", ci_plan.SUPPORTED_IMPACT_TARGETS)
+
+    def test_arceos_riscv32_suite_paths_fall_back_to_registered_qemu_checks(self) -> None:
+        catalog = ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS)
+        expected_ids = {
+            check["id"]
+            for check in catalog
+            if check.get("group") == "ArceOS"
+            and any(
+                registration.get("kind") == "arceos-qemu"
+                and registration.get("group") is None
+                for registration in check.get("suite", ())
+            )
+        }
+        self.assertEqual(
+            expected_ids,
+            {
+                "test-arceos-x86-64-qemu",
+                "test-arceos-riscv64-qemu",
+                "test-arceos-aarch64-qemu-app-suites",
+                "test-arceos-loongarch64-qemu",
+            },
+        )
+        for path in (
+            "test-suit/arceos/rust/qemu-riscv32.toml",
+            "test-suit/arceos/rust/build-riscv32imac-unknown-none-elf.toml",
+            "test-suit/arceos/rust/src/task/yield_now/fp/riscv32.rs",
+        ):
+            with self.subTest(path=path):
+                context = ci_plan.PlanContext(
+                    repository="rcore-os/tgoskits",
+                    repository_owner="rcore-os",
+                    event_name="pull_request",
+                    head_repository="rcore-os/tgoskits",
+                    base_ref="dev",
+                    impact=ci_plan.CiImpact(
+                        full=False,
+                        reason="fixture",
+                        changed_paths=(path,),
+                        test_suite_paths=(path,),
+                        exclusive=True,
+                    ),
+                )
+                plan = ci_plan.build_main_plan(context)
+                rows = self.assert_unique_ids(plan["arceos_matrix"]["include"])
+                self.assertEqual(
+                    {row["template_id"] for row in rows.values()},
+                    expected_ids,
+                )
+                self.assertEqual(plan["starry_matrix"]["include"], [])
+                self.assertEqual(plan["axvisor_matrix"]["include"], [])
+
     def test_unregistered_test_suite_fails_planning(self) -> None:
         context = ci_plan.PlanContext(
             repository="rcore-os/tgoskits",

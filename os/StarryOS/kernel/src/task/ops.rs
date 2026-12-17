@@ -332,6 +332,18 @@ fn wake_robust_futex(proc_data: &ProcessData, address: usize) {
     resolve_futex_for_process_teardown(proc_data, address).wake(1, u32::MAX);
 }
 
+#[inline]
+fn futex_offset_i64(offset: core::ffi::c_long) -> i64 {
+    #[cfg(target_pointer_width = "32")]
+    {
+        i64::from(offset)
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        offset
+    }
+}
+
 fn handle_futex_death(
     current: &UserTaskRef,
     thr: &Thread,
@@ -474,7 +486,7 @@ fn exit_robust_list(
         };
         let next_entry = node.next;
         if entry != pending {
-            handle_futex_death(current, thr, entry, offset, false).unwrap_or_else(|err| {
+            handle_futex_death(current, thr, entry, futex_offset_i64(offset), false).unwrap_or_else(|err| {
                 debug!("robust list: failed to clean entry {entry:?}: {err:?}");
             });
         }
@@ -490,7 +502,7 @@ fn exit_robust_list(
 
     // Process the pending entry that was skipped in the loop
     if !pending.is_null() && !core::ptr::eq(pending, end_ptr) {
-        handle_futex_death(current, thr, pending, offset, true).unwrap_or_else(|err| {
+        handle_futex_death(current, thr, pending, futex_offset_i64(offset), true).unwrap_or_else(|err| {
             debug!("robust list: failed to clean pending entry {pending:?}: {err:?}");
         });
     }
@@ -569,6 +581,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     // exiting thread, not just the last in the group.
     #[cfg(target_arch = "aarch64")]
     crate::perf::task::on_task_exit(thr);
+    #[cfg(not(target_arch = "riscv32"))]
     crate::perf::sw::on_task_exit(thr);
 
     // Robust futex ownership must be released before clone-child-tid wakes a

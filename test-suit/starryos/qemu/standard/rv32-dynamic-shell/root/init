@@ -1,0 +1,3 @@
+#!/bin/sh
+echo STARRY_RV32_DYNAMIC_SH_PASSED
+read line

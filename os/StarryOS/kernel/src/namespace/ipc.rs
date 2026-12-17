@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use core::sync::atomic::AtomicU64;
+use ax_atomic::AtomicU64;
 
 use crate::sync::RawSpinLock;
 
@@ -22,13 +22,13 @@ pub struct IpcNamespace {
 impl IpcNamespace {
     pub fn new_root() -> Self {
         Self {
-            ns_id: NEXT_IPC_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            ns_id: NEXT_IPC_NS_ID.fetch_add(1, ax_atomic::Ordering::Relaxed),
         }
     }
 
     pub fn clone_ns(&self) -> Self {
         Self {
-            ns_id: NEXT_IPC_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            ns_id: NEXT_IPC_NS_ID.fetch_add(1, ax_atomic::Ordering::Relaxed),
         }
     }
 }

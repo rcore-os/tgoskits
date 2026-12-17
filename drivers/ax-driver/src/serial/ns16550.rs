@@ -5,10 +5,12 @@ use log::info;
 use rdif_serial::SerialAddress;
 #[cfg(target_arch = "x86_64")]
 use rdrive::probe::acpi::AcpiResourceAddress;
+#[cfg(not(target_arch = "riscv32"))]
+use rdrive::probe::acpi::AcpiSerialAddressSpace;
 use rdrive::{
     probe::{
         OnProbeError,
-        acpi::{AcpiId, AcpiInfo, AcpiSerialAddressSpace, ProbeAcpi},
+        acpi::{AcpiId, AcpiInfo, ProbeAcpi},
         fdt::FdtInfo,
     },
     register::ProbeFdt,
@@ -402,6 +404,7 @@ fn acpi_mmio_serial(info: &AcpiInfo<'_>) -> Result<AcpiSerialResource, OnProbeEr
     })
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn spcr_baudrate(info: &AcpiInfo<'_>, address: SerialAddress) -> u32 {
     let (space, base) = match address {
         SerialAddress::Mmio(base) => (AcpiSerialAddressSpace::Memory, base as u64),
@@ -414,6 +417,12 @@ fn spcr_baudrate(info: &AcpiInfo<'_>, address: SerialAddress) -> u32 {
         .filter(|console| console.address_space == space && console.registers.base == base)
         .and_then(|console| console.baud_rate)
         .unwrap_or(0)
+}
+
+/// RV32 builds use the ACPI stub, which carries no SPCR table.
+#[cfg(target_arch = "riscv32")]
+fn spcr_baudrate(_info: &AcpiInfo<'_>, _address: SerialAddress) -> u32 {
+    0
 }
 
 #[cfg(test)]

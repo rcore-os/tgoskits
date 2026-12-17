@@ -3,7 +3,6 @@ use alloc::sync::Arc;
 use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use ax_runtime::hal::{paging::MappingFlags, time::wall_time};
 use bytemuck::AnyBitPattern;
-use linux_raw_sys::general::*;
 
 use super::{
     IPC_CREAT, IPC_EXCL, IPC_INFO, IPC_PRIVATE, IPC_RMID, IPC_SET, IPC_STAT, SHM_INFO, SHM_STAT,
@@ -278,7 +277,7 @@ pub fn sys_shmctl(
             .shmid_ds
             .shm_perm
             .update_from_user(&requested.shm_perm);
-        shm_inner.shmid_ds.shm_ctime = wall_time().as_secs() as __kernel_time_t;
+        shm_inner.shmid_ds.set_ctime(wall_time().as_secs());
         return Ok(0);
     }
     if cmd != IPC_STAT {

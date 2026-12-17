@@ -149,6 +149,7 @@ fn plan_run(
         bail!("Rust profile `{profile}` selects no target tests");
     }
     build_config.common.validate()?;
+    crate::build::validate_config_arch(arch, &build_config.common)?;
     let guest_cpus = build_config.common.max_cpu_num.unwrap_or(1);
     let build_identity = serde_json::to_vec(&(
         &case.package,

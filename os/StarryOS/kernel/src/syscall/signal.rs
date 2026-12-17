@@ -4,10 +4,12 @@ use core::{future::poll_fn, task::Poll};
 use ax_runtime::hal::cpu::user::UserContext;
 use linux_raw_sys::general::{
     MINSIGSTKSZ, SI_TKILL, SI_USER, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, SS_DISABLE, SS_FLAG_BITS,
-    SS_ONSTACK, kernel_sigaction, siginfo, timespec,
+    SS_ONSTACK, kernel_sigaction, siginfo,
 };
 #[cfg(target_arch = "aarch64")]
 use starry_signal::{SEGV_ACCERR, SEGV_MAPERR, SignalError};
+
+use crate::syscall::AbiTimespec;
 use starry_signal::{SignalInfo, SignalSet, SignalStack, Signo};
 
 #[cfg(target_arch = "aarch64")]
@@ -573,7 +575,7 @@ pub fn sys_rt_sigtimedwait(
     uctx: &mut UserContext,
     set: *const SignalSet,
     info: *mut siginfo,
-    timeout: *const timespec,
+    timeout: *const AbiTimespec,
     sigsetsize: usize,
 ) -> StarryResult<isize> {
     check_sigset_size(sigsetsize)?;

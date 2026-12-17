@@ -27,6 +27,7 @@ use kbpf_basic::{
     linux_bpf::{perf_event_attr, perf_event_mmap_page, perf_event_sample_format},
     perf::{PerfProbeArgs, bpf::BpfPerfEvent},
 };
+#[cfg(not(target_arch = "riscv32"))]
 use kprobe::PtRegs;
 use rbpf::EbpfVmRaw;
 
@@ -592,6 +593,7 @@ impl OwnedEbpfVm {
 
     /// Execute the wrapped BPF program with a `PtRegs` as the single-pointer
     /// context argument the kprobe/kretprobe ABI expects.
+    #[cfg(not(target_arch = "riscv32"))]
     pub fn execute_with_ptregs(&self, pt_regs: &mut PtRegs) -> Result<u64, rbpf::lib::Error> {
         // SAFETY: kbpf-basic's kprobe-context contract passes a raw
         // pointer to `PtRegs` as the program context; we hand the same

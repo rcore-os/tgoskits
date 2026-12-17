@@ -15,6 +15,7 @@
 //! map (`crate::pseudofs::proc::KALLSYMS`), the same table `perf::kprobe`
 //! resolves names against.
 
+#[cfg(not(target_arch = "riscv32"))]
 mod kprint;
 mod kshim;
 
@@ -309,7 +310,9 @@ pub fn delete_module(name: &str) -> StarryResult<()> {
 /// `printk`-side init: feed the C `lwprintf` library a callback that
 /// emits each character through `ax_print!`, so loaded modules can use
 /// `printk` / `pr_info!` and get bytes on the host console.
+#[cfg(not(target_arch = "riscv32"))]
 struct StdOut;
+#[cfg(not(target_arch = "riscv32"))]
 impl lwprintf_rs::CustomOutPut for StdOut {
     fn putch(ch: i32) -> i32 {
         ax_print!("{}", ch as u8 as char);
@@ -320,6 +323,7 @@ impl lwprintf_rs::CustomOutPut for StdOut {
 /// Initialize the LKM subsystem. Must be called at kernel start, before
 /// any `sys_init_module(2)` arrives.
 pub fn init_kmod() {
+    #[cfg(not(target_arch = "riscv32"))]
     lwprintf_rs::lwprintf_init::<StdOut>();
     ax_println!("kmod subsystem initialized");
 }

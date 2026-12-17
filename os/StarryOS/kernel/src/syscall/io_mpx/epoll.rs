@@ -5,10 +5,8 @@ use core::{
 
 use axpoll::IoEvents;
 use bitflags::bitflags;
-use linux_raw_sys::general::{
-    EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLEXCLUSIVE, epoll_event,
-    timespec,
-};
+use linux_raw_sys::general::{EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLEXCLUSIVE, epoll_event};
+use crate::syscall::AbiTimespec;
 use starry_signal::SignalSet;
 
 use crate::{
@@ -282,7 +280,7 @@ pub fn sys_epoll_pwait2(
     epfd: i32,
     events: UserPtr<epoll_event>,
     maxevents: i32,
-    timeout: UserConstPtr<timespec>,
+    timeout: UserConstPtr<AbiTimespec>,
     sigmask: UserConstPtr<SignalSet>,
     sigsetsize: usize,
 ) -> crate::StarryResult<isize> {

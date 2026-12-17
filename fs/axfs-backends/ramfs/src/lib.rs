@@ -14,15 +14,11 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    any::Any,
-    borrow::Borrow,
-    cmp::Ordering,
-    num::NonZeroU64,
-    sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
-    time::Duration,
-};
+use core::{any::Any, borrow::Borrow, cmp::Ordering, num::NonZeroU64, time::Duration};
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU64, Ordering as AtomicOrdering};
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,

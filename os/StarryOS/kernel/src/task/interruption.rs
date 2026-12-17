@@ -1,6 +1,8 @@
 //! Generation boundary for task-interruption publication and acknowledgement.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU64, Ordering};
 
 /// One owner-side observation of the interruption state.
 #[derive(Clone, Copy)]
