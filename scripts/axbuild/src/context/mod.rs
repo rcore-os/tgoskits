@@ -278,10 +278,18 @@ impl AppContext {
         let mut invocation = Self::new_invocation(&self.workspace, self.debug)
             .context("failed to initialize ostool invocation for external kernel")?;
         reject_raw_target_dir_args(cargo)?;
+        let mut runtime_cargo = cargo.clone();
+        runtime_cargo.target = if cargo.target.contains("riscv64") {
+            "riscv64gc-unknown-none-elf".into()
+        } else if cargo.target.contains("aarch64") {
+            "aarch64-unknown-none-softfloat".into()
+        } else {
+            cargo.target.clone()
+        };
         ostool_build::activate_build_config(
             &mut invocation,
             &BuildConfig {
-                system: BuildSystem::Cargo(Box::new(cargo.clone())),
+                system: BuildSystem::Cargo(Box::new(runtime_cargo)),
                 ..Default::default()
             },
             self.build_config_path.as_deref(),
