@@ -125,6 +125,7 @@ pub enum MemoryKind {
 pub struct MemoryFs {
     domain: Arc<VfsDomain>,
     storage: StorageFactory,
+    wall_time: Option<fn() -> Duration>,
     self_ref: Weak<Self>,
     name: &'static str,
     fs_type: u32,
@@ -187,7 +188,7 @@ impl Drop for MemoryFs {
 }
 
 impl MemoryFs {
-    /// Creates a filesystem whose namespace uses the supplied domain.
+    /// Creates a filesystem without automatic directory timestamps.
     ///
     /// The storage factory and its storage must not re-enter VFS namespace
     /// operations on construction or retirement.
@@ -195,6 +196,19 @@ impl MemoryFs {
         domain: &Arc<VfsDomain>,
         kind: MemoryKind,
         storage: StorageFactory,
+    ) -> (Filesystem, Arc<Self>) {
+        Self::create_with_clock(domain, kind, storage, None)
+    }
+
+    /// Creates a filesystem with an optional wall clock for directory changes.
+    ///
+    /// The clock returns time since the Unix epoch and must not block or
+    /// re-enter the VFS while the namespace writer is held.
+    pub fn create_with_clock(
+        domain: &Arc<VfsDomain>,
+        kind: MemoryKind,
+        storage: StorageFactory,
+        wall_time: Option<fn() -> Duration>,
     ) -> (Filesystem, Arc<Self>) {
         let (name, fs_type, size_limit, inode_limit) = match kind {
             MemoryKind::Ramfs => ("ramfs", RAMFS_MAGIC, None, None),
@@ -204,6 +218,7 @@ impl MemoryFs {
             domain: domain.clone(),
             self_ref: this.clone(),
             storage,
+            wall_time,
             name,
             fs_type,
             size_limit,
