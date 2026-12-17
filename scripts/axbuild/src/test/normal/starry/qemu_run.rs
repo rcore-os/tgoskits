@@ -465,10 +465,11 @@ impl Starry {
     ) -> anyhow::Result<()> {
         let prepared_starry_elf =
             if prepared_case.external_kernel.is_some() && prepared_case.qemu.to_bin {
+                let original_elf = std::fs::read(built_elf).context("read original ELF")?;
                 self.app
                     .prepare_elf_artifact(built_elf.to_path_buf(), true)
                     .await?;
-                std::fs::copy(built_elf.with_extension("elf"), built_elf)
+                std::fs::write(built_elf, original_elf)
                     .context("restore ELF path for external-kernel runner")?;
                 built_elf.with_extension("elf")
             } else {
