@@ -89,6 +89,12 @@ impl Starry {
             args.qemu_config.as_deref(),
         )
         .await?;
+        crate::axvisor::guest_build::prepare_with_env(
+            &mut self.app,
+            &app.case_dir.join("prepare-anchor"),
+            &[("AXBUILD_ARCH", case.arch.clone())],
+        )
+        .await?;
         let build_input = match case.build_input.clone() {
             Some(input) => input,
             None => crate::build::load_config_input(self.app.workspace_root(), None, None)?,
@@ -313,6 +319,12 @@ impl Starry {
             .await?;
         app::configure_board_init_step(&mut board_config, &case.init_cmd)?;
         let arch = arch_for_target_checked(&case.target)?;
+        crate::axvisor::guest_build::prepare_with_env(
+            &mut self.app,
+            &case.case_dir.join("prepare-anchor"),
+            &[("AXBUILD_ARCH", arch.to_string())],
+        )
+        .await?;
         let session_assets = app::prepare_app_board_session_assets(
             self.app.workspace_root(),
             self.app.target_dir(),

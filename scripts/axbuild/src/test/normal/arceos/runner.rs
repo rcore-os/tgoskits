@@ -127,6 +127,7 @@ pub(crate) async fn test_qemu(arceos: &mut ArceOS, args: ArgsTestQemu) -> anyhow
         return Ok(());
     }
 
+    let _affinity_guard = qemu_test::HostCpuAffinityGuard::apply(&args.host_cpu_affinity)?;
     for flow in groups {
         match flow {
             QemuTestFlow::Rust => {
