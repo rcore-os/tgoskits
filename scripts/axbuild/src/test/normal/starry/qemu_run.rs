@@ -463,8 +463,16 @@ impl Starry {
         asset_config: &case::CaseAssetConfig,
         asset_target_dir: &Path,
     ) -> anyhow::Result<()> {
-        let prepared_starry_elf = built_elf.to_path_buf();
-        let original_elf = std::fs::read(built_elf).context("read original ELF")?;
+        let prepared_starry_elf = if prepared_case.external_kernel.is_some() {
+            let path = built_elf.with_file_name(format!(
+                "{}.external.elf",
+                built_elf.file_stem().unwrap_or_default().to_string_lossy()
+            ));
+            std::fs::copy(built_elf, &path).context("stage ELF for asset preparation")?;
+            path
+        } else {
+            built_elf.to_path_buf()
+        };
         crate::axvisor::guest_build::prepare_with_env(
             &mut self.app,
             &prepared_case.case.qemu_config_path,
@@ -477,10 +485,6 @@ impl Starry {
             ],
         )
         .await?;
-        std::fs::write(built_elf, original_elf)
-            .context("restore ELF after external-kernel preparation")?;
-        std::fs::copy(built_elf, built_elf.with_extension("elf"))
-            .context("stage ELF for external-kernel runner")?;
         if let Some(external_kernel) = &prepared_case.external_kernel {
             let mut qemu = prepared_case.qemu.clone();
             qemu.to_bin = false;
