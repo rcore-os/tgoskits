@@ -8,7 +8,7 @@
 
 ### 1.1 工具链
 
-基础镜像包含 Ubuntu 24.04、QEMU 11.1.1、四种架构的 musl C/C++ 交叉编译器、用户态静态 QEMU，以及 `rust-toolchain.toml` 指定的 Rust 工具链。额外安装四种架构的 musl Rust targets，供应用辅助程序使用。
+基础镜像包含 Ubuntu 24.04、QEMU 11.1.1、四种架构的 musl C/C++ 交叉编译器、四种架构的用户态静态 QEMU、五种架构的系统模拟器（含 `qemu-system-riscv32`），以及 `rust-toolchain.toml` 指定的 Rust 工具链（含 `rust-src`）。额外安装四种架构的 musl Rust targets，供应用辅助程序使用；RV32 内核与 Starry 目标使用自定义 JSON target 和 `-Z build-std`，由 `rust-src` 构建，不额外安装 riscv32 rustup target。
 
 Node 24.11.1 自带 npm 11，宿主 JDK 17 编译 Java 测试资产，`container/install-go.sh` 提供经 SHA256 校验的 Go 1.26.3。eBPF 使用 `bpf-linker 0.13.0`；HDL 的 Verilator、Icarus Verilog、Yosys 和 Bluespec 版本由 `apps/starry/hdl-lang/setup-hdl-toolchain.sh` 统一维护。
 
@@ -36,7 +36,7 @@ docker build -t tgoskits-ci:axvisor-lvz -f container/Dockerfile.axvisor-lvz \
 
 ### 2.2 检查与运行
 
-`check-env.sh` 在构建末尾执行工具检查和四架构 C/Rust 编译运行探针。可以断网重跑，确认固定环境完整。
+`check-env.sh` 在构建末尾执行工具检查、五种架构系统模拟器与 `rust-src` 校验，以及四架构 C/Rust 编译运行探针。可以断网重跑，确认固定环境完整。
 
 ```bash
 docker run --rm --network none tgoskits-ci:base \
