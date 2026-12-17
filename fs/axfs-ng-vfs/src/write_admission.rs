@@ -87,78 +87,28 @@ pub fn write_admission_frozen() -> bool {
 #[cfg(test)]
 mod tests {
     use alloc::sync::Arc;
-    use core::any::Any;
 
     use super::*;
-    use crate::{path::ValidatedName, *};
-
-    struct StubFs;
-    struct StubNode;
-
-    static STUB_FS: StubFs = StubFs;
-
-    impl FilesystemOps for StubFs {
-        fn name(&self) -> &str {
-            "stub"
-        }
-        fn root_dir(&self) -> DirEntry {
-            let node: Arc<dyn DirNodeOps> = Arc::new(StubNode);
-            DirEntry::new_dir(|_| DirNode::new(node), Reference::root())
-        }
-        fn stat(&self) -> VfsResult<StatFs> {
-            Err(VfsError::InvalidInput)
-        }
-    }
-
-    impl NodeOps for StubNode {
-        fn inode(&self) -> u64 {
-            0
-        }
-        fn metadata(&self) -> VfsResult<Metadata> {
-            Err(VfsError::InvalidInput)
-        }
-        fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
-            Err(VfsError::InvalidInput)
-        }
-        fn filesystem(&self) -> &dyn FilesystemOps {
-            &STUB_FS
-        }
-        fn sync(&self, _data_only: bool) -> VfsResult<()> {
-            Err(VfsError::InvalidInput)
-        }
-        fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-            self
-        }
-    }
-
-    impl DirNodeOps for StubNode {
-        fn read_dir(
-            &self,
-            _cursor: DirectoryCursor,
-            _sink: &mut dyn DirEntrySink,
-        ) -> VfsResult<usize> {
-            Ok(0)
-        }
-        fn lookup(&self, _name: ValidatedName<'_>) -> VfsResult<DirEntry> {
-            Err(VfsError::NotFound)
-        }
-        fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
-            Err(VfsError::ReadOnlyFilesystem)
-        }
-    }
+    use crate::{
+        VfsDomain,
+        tree::{DirSchema, SimpleDir, SimpleFs},
+    };
 
     #[test]
     fn freeze_guard_rejects_cached_write_admission() {
-        let fs = StubFs;
-        assert!(CachedWriteGuard::acquire(&fs).is_ok());
+        let fs = SimpleFs::new_with(&VfsDomain::new(), "admission".into(), 0, |fs| {
+            SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
+        });
+        let root = fs.root_dir();
+        let backend = root.filesystem();
+        assert!(CachedWriteGuard::acquire(backend).is_ok());
         freeze_write_admission();
-        assert!(write_admission_frozen());
-        assert!(matches!(
-            CachedWriteGuard::acquire(&fs),
-            Err(VfsError::ReadOnlyFilesystem)
-        ));
+        let frozen = write_admission_frozen();
+        let result = CachedWriteGuard::acquire(backend);
         unfreeze_write_admission();
+        assert!(frozen);
+        assert!(matches!(result, Err(VfsError::ReadOnlyFilesystem)));
         assert!(!write_admission_frozen());
-        assert!(CachedWriteGuard::acquire(&fs).is_ok());
+        assert!(CachedWriteGuard::acquire(backend).is_ok());
     }
 }
