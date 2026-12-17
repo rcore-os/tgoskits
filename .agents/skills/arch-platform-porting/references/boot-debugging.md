@@ -663,6 +663,22 @@ cargo xtask starry board \
 - 逻辑处理器标识与固件标识分离，LoongArch 固件标识不保证是连续数组索引。
 - 顺序不确定时对照本地 Linux LoongArch 代码，重点检查直接映射窗口、控制与状态寄存器写入、地址转换缓存填充向量、异常入口、多处理器参数交接和缓存屏障。
 
+## StarryOS LoongArch64 应用启动
+
+在 LoongArch64 上运行 StarryOS QEMU 应用时，先确认运行器是否需要传递宿主提供的 `initramfs` 或内核命令行。只要携带其中一项，当前 Ostool 就需要通过 UEFI 交接。以 [py-tui 的 QEMU 配置](../../../../apps/starry/py-tui/qemu-loongarch64.toml)为例，`uefi = true` 选择固件启动，`to_bin = true` 让构建器准备二进制镜像。单独开启 `to_bin` 不会启用固件交接。
+
+即使应用使用 NVMe 上的 Alpine 根文件系统，启动时仍可能需要 `initramfs`。[StarryOS 应用运行器](../../../../scripts/axbuild/src/starry/mod.rs)在 `run_qemu_artifact()` 中调用 [`append_backtrace_map()`](../../../../scripts/axbuild/src/execution/qemu/host_initramfs.rs)，将构建生成的内核回溯符号文件 `starryos.axbt` 和可用的 `starryos.axks` 加入归档。如果应用没有提供归档，构建器会为这些文件创建一份。因此，仅查看应用目录中是否有 `host-initramfs.toml` 无法判断能否直接启动。
+
+若出现 `direct QEMU host initramfs/cmdline handoff is unsupported for LoongArch64`，运行器在启动内核前就已拒绝直接加载。先核对实际选中的 QEMU 配置和日志中的 `host initramfs` 路径。使用 UEFI 时，Ostool 将镜像放在 EFI 系统分区的 `EFI/BOOT/BOOTLOONGARCH64.EFI`，并将归档放在同目录下的 `initramfs.cpio`。[someboot](../../../../platforms/someboot/src/efi_stub/mod.rs) 输出 `UEFI host initramfs loaded` 表示已读入归档，接下来还要检查应用是否运行成功。
+
+从仓库根目录显式选择 `py-tui` 进行验证。该命令只使用应用的 LoongArch64 QEMU 配置，实体板卡的启动方式仍由各自的板卡配置决定。
+
+```bash
+cargo xtask starry app qemu -t py-tui --arch loongarch64
+```
+
+按当前[应用用例](../../../../apps/starry/py-tui/README.md)的验收条件，确认输出包含 `PY_TUI_OK=8/8` 和 `TEST PASSED`，且命令退出码为 0。若已进入 StarryOS 但缺少这些标记，检查 `/usr/bin/run-pytui.sh` 的输出和各组测试结果。
+
 ## 查找本地 Linux 源码
 
 需要以 Linux 行为作为体系结构参考时，先找本地内核树，不依赖记忆或在线搜索：
