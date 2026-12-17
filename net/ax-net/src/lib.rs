@@ -1009,6 +1009,7 @@ fn start_protocol_executor(owner_cpu: usize) {
     );
     let worker = ax_task::thread::ThreadBuilder::new("net-protocol".to_owned())
         .affinity(affinity)
+        .stack_size(consts::NET_THREAD_STACK_SIZE)
         .spawn(move || {
             if ax_hal::percpu::this_cpu_id() != owner_cpu {
                 PROTOCOL_AFFINITY_STATUS.store(2, Ordering::Release);

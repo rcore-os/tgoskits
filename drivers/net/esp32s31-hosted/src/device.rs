@@ -19,7 +19,9 @@ use crate::{
 };
 
 pub const DRIVER_NAME: &str = "esp32s31-hosted-wifi";
-const DEFAULT_QUEUE_SIZE: usize = 32;
+// Every SHM queue token consumes one 4 KiB DMA page regardless of a 2 KiB
+// frame size, so keep the ring small enough for the board's SRAM budget.
+const DEFAULT_QUEUE_SIZE: usize = 8;
 const DEFAULT_FRAME_SIZE: usize = 2048;
 const DEFAULT_CONTROL_TIMEOUT_NANOS: u64 = 30_000_000_000;
 const DEFAULT_AP_READY_DELAY_NANOS: u64 = 100_000_000;

@@ -13,16 +13,17 @@ use crate::{
     protocol::{
         ApInfo, AssocEvent, AuthEvent, BootError, BootInfo, CAPABILITY_CHECKSUM_ENABLED,
         CMD_ADD_KEY, CMD_AP_CONFIG, CMD_DEINIT_INTERFACE, CMD_DISCONNECT, CMD_INIT_INTERFACE,
-        CMD_RESPONSE_BUSY, CMD_RESPONSE_SUCCESS, CMD_SCAN_REQUEST, CMD_STA_ASSOC, CMD_STA_AUTH,
-        CMD_STA_SET_AUTHORIZED, CommandResponse, DISCONNECT_TYPE_DEAUTH, DisconnectEvent,
-        ETH_HEADER_LEN, EVENT_ASSOC_RX, EVENT_AUTH_RX, EVENT_SCAN_RESULT, EVENT_STA_DISCONNECT,
-        IF_AP, IF_INTERNAL, IF_STA, PKT_CMD_RESPONSE, PKT_DATA, PKT_EAPOL, PKT_EVENT, ParseError,
-        PayloadHeader, RSN_IE_CCMP_PSK, ScanResult, WIFI_WPA_ALG_CCMP,
-        build_command_frame_with_reserved, build_frame, cmd_add_key_data, cmd_ap_config_data,
-        cmd_disconnect_data, cmd_init_interface_data, cmd_scan_data, cmd_sta_assoc_data,
-        cmd_sta_auth_data, cmd_sta_set_authorized_data, extract_eapol_ethernet, frame_checksum,
-        parse_assoc_event, parse_auth_event, parse_boot_event, parse_command_response,
-        parse_disconnect_event, parse_event_header, parse_scan_event, wrap_eapol_ethernet,
+        CMD_RESPONSE_BUSY, CMD_RESPONSE_SUCCESS, CMD_SCAN_REQUEST, CMD_SET_DEFAULT_KEY,
+        CMD_STA_ASSOC, CMD_STA_AUTH, CMD_STA_SET_AUTHORIZED, CommandResponse,
+        DISCONNECT_TYPE_DEAUTH, DisconnectEvent, ETH_HEADER_LEN, EVENT_ASSOC_RX, EVENT_AUTH_RX,
+        EVENT_SCAN_RESULT, EVENT_STA_DISCONNECT, IF_AP, IF_INTERNAL, IF_STA, PKT_CMD_RESPONSE,
+        PKT_DATA, PKT_EAPOL, PKT_EVENT, ParseError, PayloadHeader, RSN_IE_CCMP_PSK, ScanResult,
+        WIFI_WPA_ALG_CCMP, build_command_frame_with_reserved, build_frame, cmd_add_key_data,
+        cmd_ap_config_data, cmd_disconnect_data, cmd_init_interface_data, cmd_scan_data,
+        cmd_set_default_key_data, cmd_sta_assoc_data, cmd_sta_auth_data,
+        cmd_sta_set_authorized_data, extract_eapol_ethernet, frame_checksum, parse_assoc_event,
+        parse_auth_event, parse_boot_event, parse_command_response, parse_disconnect_event,
+        parse_event_header, parse_scan_event, wrap_eapol_ethernet,
     },
     shm::{PushResult, ShmError, ShmTransport},
 };
@@ -144,11 +145,13 @@ enum ConnectStage {
     WaitAssocResp,
     WaitAssocEvent,
     WaitHandshake,
+    SendM4,
     AddPairwiseKey,
     WaitPairwiseKeyResp,
     AddGroupKey,
     WaitGroupKeyResp,
-    SendM4,
+    SendDefaultKey,
+    WaitDefaultKeyResp,
     SendAuthorize,
     WaitAuthorizeResp,
 }
@@ -948,6 +951,21 @@ impl CoreState {
                     if !connect.assoc_ok || connect.keys.is_none() {
                         return Ok(StepAction::Wait { retry_at: None });
                     }
+                    connect.stage = ConnectStage::SendM4;
+                }
+                ConnectStage::SendM4 => {
+                    self.flush_control_tx();
+                    if !self.control_tx.is_empty() {
+                        return Ok(StepAction::Wait { retry_at: None });
+                    }
+                    let ap = connect.ap.as_ref().ok_or(EspError::InvalidState)?;
+                    let keys = connect.keys.as_ref().ok_or(EspError::InvalidState)?;
+                    let local_mac = self.mac_address();
+                    let ethernet = wrap_eapol_ethernet(ap.bssid, local_mac, &keys.m4);
+                    if !self.try_send_eapol(IF_STA, &ethernet)? {
+                        return Ok(StepAction::Wait { retry_at: None });
+                    }
+                    log::info!("[wifi] WPA2 M4 sent to bssid={:02x?}", ap.bssid);
                     connect.stage = ConnectStage::AddPairwiseKey;
                 }
                 ConnectStage::AddPairwiseKey => {
@@ -1007,7 +1025,7 @@ impl CoreState {
                         return Ok(StepAction::Wait { retry_at: None });
                     };
                     match response.status {
-                        CMD_RESPONSE_SUCCESS => connect.stage = ConnectStage::SendM4,
+                        CMD_RESPONSE_SUCCESS => connect.stage = ConnectStage::SendDefaultKey,
                         CMD_RESPONSE_BUSY => {
                             connect.stage = ConnectStage::AddGroupKey;
                             return Ok(StepAction::Wait {
@@ -1022,19 +1040,38 @@ impl CoreState {
                         }
                     }
                 }
-                ConnectStage::SendM4 => {
-                    self.flush_control_tx();
-                    if !self.control_tx.is_empty() {
-                        return Ok(StepAction::Wait { retry_at: None });
-                    }
-                    let ap = connect.ap.as_ref().ok_or(EspError::InvalidState)?;
+                ConnectStage::SendDefaultKey => {
                     let keys = connect.keys.as_ref().ok_or(EspError::InvalidState)?;
-                    let local_mac = self.mac_address();
-                    let ethernet = wrap_eapol_ethernet(ap.bssid, local_mac, &keys.m4);
-                    if !self.try_send_eapol(IF_STA, &ethernet)? {
-                        return Ok(StepAction::Wait { retry_at: None });
+                    let data = cmd_set_default_key_data(u32::from(keys.group_key_index));
+                    match self.try_send_command(IF_STA, CMD_SET_DEFAULT_KEY, 0, &data)? {
+                        Some(seq) => {
+                            connect.expected_seq = seq;
+                            connect.stage = ConnectStage::WaitDefaultKeyResp;
+                        }
+                        None => return Ok(StepAction::Wait { retry_at: None }),
                     }
-                    connect.stage = ConnectStage::SendAuthorize;
+                }
+                ConnectStage::WaitDefaultKeyResp => {
+                    let Some(response) =
+                        self.take_response(CMD_SET_DEFAULT_KEY, connect.expected_seq)
+                    else {
+                        return Ok(StepAction::Wait { retry_at: None });
+                    };
+                    match response.status {
+                        CMD_RESPONSE_SUCCESS => connect.stage = ConnectStage::SendAuthorize,
+                        CMD_RESPONSE_BUSY => {
+                            connect.stage = ConnectStage::SendDefaultKey;
+                            return Ok(StepAction::Wait {
+                                retry_at: Some(now_nanos.saturating_add(RETRY_DELAY_NANOS)),
+                            });
+                        }
+                        status => {
+                            return Err(EspError::Command {
+                                cmd: CMD_SET_DEFAULT_KEY,
+                                status,
+                            });
+                        }
+                    }
                 }
                 ConnectStage::SendAuthorize => {
                     let ap = connect.ap.as_ref().ok_or(EspError::InvalidState)?;

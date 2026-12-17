@@ -54,6 +54,7 @@ sg2002-cvi-usb-camera = [
 uvc = ["dep:ax-media", "dep:media-uvc"]
 axtest = ["ax-runtime/fault-injection", "ax-alloc/alloc-audit", "dep:axtest"]
 axtest-coverage = ["ax-alloc/alloc-audit", "dep:axtest", "axtest/coverage"]
+esp32s31-wifi = ["ax-driver/esp32s31-wifi", "ax-net/esp32s31-lowmem"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)', 'cfg(axtest_coverage)', 'cfg(feature, values("ax-std"))'] }

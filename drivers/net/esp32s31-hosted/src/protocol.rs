@@ -48,6 +48,7 @@ pub const CMD_SCAN_REQUEST: u8 = 4;
 pub const CMD_DISCONNECT: u8 = 6;
 pub const CMD_DEINIT_INTERFACE: u8 = 7;
 pub const CMD_ADD_KEY: u8 = 8;
+pub const CMD_SET_DEFAULT_KEY: u8 = 10;
 pub const CMD_STA_AUTH: u8 = 11;
 pub const CMD_STA_ASSOC: u8 = 12;
 pub const CMD_AP_CONFIG: u8 = 24;
@@ -645,6 +646,13 @@ pub fn cmd_add_key_data(
     data
 }
 
+pub fn cmd_set_default_key_data(index: u32) -> Vec<u8> {
+    let mut data = vec![0u8; 68];
+    data[4..8].copy_from_slice(&index.to_le_bytes());
+    data[65] = 1; // set_cur
+    data
+}
+
 pub fn cmd_sta_set_authorized_data(bssid: [u8; 6], authorized: bool) -> Vec<u8> {
     let mut data = vec![0u8; 8];
     data[..6].copy_from_slice(&bssid);
@@ -682,4 +690,23 @@ pub enum ParseError {
     UnexpectedEvent,
     #[error("malformed information element")]
     InvalidInformationElement,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_default_key_payload_marks_only_the_selected_group_key_current() {
+        let payload = cmd_set_default_key_data(2);
+        assert_eq!(payload.len(), 68);
+        assert_eq!(u32::from_le_bytes(payload[4..8].try_into().unwrap()), 2);
+        assert_eq!(payload[65], 1);
+        assert!(
+            payload
+                .iter()
+                .enumerate()
+                .all(|(index, &byte)| { index == 4 || index == 5 || index == 65 || byte == 0 })
+        );
+    }
 }
