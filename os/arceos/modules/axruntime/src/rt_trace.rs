@@ -1,8 +1,8 @@
 //! Fixed per-CPU trace for AArch64 real-time measurements.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use ax_atomic::{AtomicBool, AtomicU64, Ordering};
 use ax_sync::{Mutex, RawSpinLock};
 
 const CAPACITY: usize = 2048;
