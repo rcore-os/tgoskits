@@ -24,6 +24,12 @@ impl Rela {
     fn r_type_raw(&self) -> u32 {
         self.r_info as u32
     }
+
+    /// ELF64_R_INFO: the full symbol-and-type word.
+    #[inline]
+    fn r_info_raw(&self) -> u64 {
+        self.r_info
+    }
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -32,6 +38,12 @@ impl Rela {
     #[inline]
     fn r_type_raw(&self) -> u32 {
         (self.r_info & 0xFF) as u32
+    }
+
+    /// ELF32_R_INFO: the full symbol-and-type word.
+    #[inline]
+    fn r_info_raw(&self) -> u64 {
+        u64::from(self.r_info)
     }
 }
 
@@ -81,7 +93,7 @@ pub unsafe fn apply_reloc(
         let Some(target_end) = target.checked_add(size_of::<usize>()) else {
             return false;
         };
-        if u64::from(reloc.r_info) != u64::from(r_type)
+        if reloc.r_info_raw() != u64::from(r_type)
             || !target.is_multiple_of(align_of::<usize>())
             || target < writable.start
             || target_end > writable.end
