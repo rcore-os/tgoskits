@@ -162,5 +162,29 @@ class ContainerPublishTests(unittest.TestCase):
         self.assert_targets(set(), EVENT_NAME="workflow_dispatch", REF_NAME="feature", MANUAL_TARGET="all")
 
 
+class ContainerQemuCoverageTests(unittest.TestCase):
+    def test_registered_qemu_archs_are_built_and_preflighted(self) -> None:
+        dockerfile = (WORKSPACE_ROOT / "container/Dockerfile").read_text(
+            encoding="utf-8"
+        )
+        target_line = next(
+            line for line in dockerfile.splitlines() if "--target-list=" in line
+        )
+        targets = set(
+            target_line.split("--target-list=", 1)[1].split()[0].split(",")
+        )
+        check_env = (WORKSPACE_ROOT / "container/check-env.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("rust-src", check_env)
+        self.assertIn(
+            "for arch in aarch64 riscv32 riscv64 loongarch64 x86_64; do", check_env
+        )
+        self.assertIn('command -v "qemu-system-$arch"', check_env)
+        for arch in ("aarch64", "riscv32", "riscv64", "loongarch64", "x86_64"):
+            with self.subTest(arch=arch):
+                self.assertIn(f"{arch}-softmmu", targets)
+
+
 if __name__ == "__main__":
     unittest.main()

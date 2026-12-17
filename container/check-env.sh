@@ -32,6 +32,12 @@ temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
 printf '#include <stdio.h>\nint main(void) { puts("container-c-ok"); }\n' > "$temporary/hello.c"
 printf 'fn main() { println!("container-rust-ok"); }\n' > "$temporary/hello.rs"
+# RV32 kernel and Starry builds use custom JSON targets with -Z build-std,
+# which consume rust-src instead of a preinstalled rustup target.
+rustup component list --installed | grep -Fx rust-src
+for arch in aarch64 riscv32 riscv64 loongarch64 x86_64; do
+    command -v "qemu-system-$arch"
+done
 installed_targets="$(rustup target list --installed)"
 for arch in x86_64 aarch64 riscv64 loongarch64; do
     case "$arch" in
@@ -39,7 +45,6 @@ for arch in x86_64 aarch64 riscv64 loongarch64; do
         *) target="$arch-unknown-linux-musl" ;;
     esac
     printf '%s\n' "$installed_targets" | grep -Fx "$target"
-    command -v "qemu-system-$arch"
     command -v "qemu-$arch-static"
     "$arch-linux-musl-gcc" -static "$temporary/hello.c" -o "$temporary/hello-c"
     "qemu-$arch-static" "$temporary/hello-c" | grep -Fx container-c-ok
