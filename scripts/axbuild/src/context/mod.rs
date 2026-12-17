@@ -294,7 +294,7 @@ impl AppContext {
             },
             None,
         )?;
-        self.invocation
+        invocation
             .prepare_elf_artifact(runtime_elf.to_path_buf(), false)
             .await?;
         let result =
