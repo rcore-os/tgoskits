@@ -73,7 +73,8 @@ fn resolve_vmconfig(
                 source.display()
             )
         })?;
-        let expanded = expand_path_variables(Path::new(value), scope).with_context(|| {
+        let value = expand_env_default_placeholders(value);
+        let expanded = expand_path_variables(Path::new(&value), scope).with_context(|| {
             format!(
                 "failed to expand VM config {} field kernel.{field}",
                 source.display()
@@ -106,6 +107,41 @@ fn resolve_vmconfig(
     let resolved = toml::to_string_pretty(&document)
         .context("failed to serialize resolved Axvisor VM config")?;
     install_resolved_config(source, output_dir, &resolved)
+}
+
+/// Expands `${env:NAME:-DEFAULT}` placeholders using the process environment,
+/// falling back to `DEFAULT` when `NAME` is unset or empty. Plain `${env:NAME}`
+/// placeholders without `:-` are left untouched for `ostool` to resolve strictly.
+pub(crate) fn expand_env_default_placeholders(input: &str) -> String {
+    expand_env_default_placeholders_with(input, |name| std::env::var(name).ok())
+}
+
+fn expand_env_default_placeholders_with(
+    input: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${env:") {
+        output.push_str(&rest[..start]);
+        let after_prefix = &rest[start + "${env:".len()..];
+        let Some(end) = after_prefix.find('}') else {
+            output.push_str(&rest[start..]);
+            return output;
+        };
+        let body = &after_prefix[..end];
+        if let Some((name, default)) = body.split_once(":-") {
+            match lookup(name).filter(|value| !value.is_empty()) {
+                Some(value) => output.push_str(&value),
+                None => output.push_str(default),
+            }
+        } else {
+            output.push_str(&rest[start..start + "${env:".len() + end + 1]);
+        }
+        rest = &after_prefix[end + 1..];
+    }
+    output.push_str(rest);
+    output
 }
 
 fn install_resolved_config(
@@ -219,5 +255,30 @@ ramdisk_path = "../images/initramfs.cpio"
                 Some(path.to_string_lossy().as_ref())
             );
         }
+    }
+
+    #[test]
+    fn env_default_placeholders_use_env_or_fallback_and_preserve_strict_env() {
+        let lookup = |name: &str| match name {
+            "SET_VAR" => Some("/custom/assets".to_string()),
+            "EMPTY_VAR" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_env_default_placeholders_with("${env:SET_VAR:-/default}/linux", lookup),
+            "/custom/assets/linux"
+        );
+        assert_eq!(
+            expand_env_default_placeholders_with("${env:EMPTY_VAR:-/default}/linux", lookup),
+            "/default/linux"
+        );
+        assert_eq!(
+            expand_env_default_placeholders_with("${env:MISSING_VAR:-/default}/linux", lookup),
+            "/default/linux"
+        );
+        assert_eq!(
+            expand_env_default_placeholders_with("${env:STRICT_VAR}/linux", lookup),
+            "${env:STRICT_VAR}/linux"
+        );
     }
 }

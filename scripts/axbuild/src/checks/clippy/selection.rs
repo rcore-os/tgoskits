@@ -74,12 +74,28 @@ pub(super) fn resolve_requested_packages(
             .map(|pkg| pkg.name.to_string())
             .collect()
     } else if let Some(since) = args.since.as_deref() {
-        match crate::support::git::select_incremental_packages(
-            workspace_root,
-            metadata,
-            all_packages,
-            since,
-        )? {
+        let since = since.trim();
+        let selection = if since.is_empty() && args.fallback_full {
+            crate::support::git::IncrementalPackageSelection::Full {
+                reason: "incremental base ref is empty".to_string(),
+            }
+        } else {
+            match crate::support::git::select_incremental_packages(
+                workspace_root,
+                metadata,
+                all_packages,
+                since,
+            ) {
+                Ok(selection) => selection,
+                Err(error) if args.fallback_full => {
+                    crate::support::git::IncrementalPackageSelection::Full {
+                        reason: format!("incremental clippy selection failed: {error:#}"),
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        match selection {
             crate::support::git::IncrementalPackageSelection::Packages { changed, affected } => {
                 let changed_count = changed.iter().collect::<BTreeSet<_>>().len();
                 let selections = incremental_clippy_selections(changed, affected);

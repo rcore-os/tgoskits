@@ -42,7 +42,7 @@ SUITE_FIELDS = {
     "board_config",
     "paths",
 }
-ARCEOS_GENERIC_QEMU_GROUPS = {"cpu", "drivers"}
+ARCEOS_GENERIC_QEMU_GROUPS = {"boot", "cpu", "drivers"}
 SUITE_ROOTS = {
     "arceos": Path("test-suit/arceos"),
     "starry": Path("test-suit/starryos"),
@@ -1027,6 +1027,11 @@ def _discover_runtime_cases(root: Path, os_name: str) -> list[_RuntimeCase]:
     for runtime_config in sorted(root.rglob("qemu-*.toml")):
         parsed = _parse_qemu_config_name(runtime_config.stem)
         if parsed is None:
+            continue
+        if (
+            os_name == "starry"
+            and _toml_document(runtime_config).get("axbuild", {}).get("standalone", False)
+        ):
             continue
         arch, variant = parsed
         build_config = _nearest_qemu_build_config(

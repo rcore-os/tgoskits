@@ -88,9 +88,24 @@ pub(crate) fn run_cargo_output(
     workspace_root: &Path,
     args: &[String],
 ) -> Result<std::process::Output> {
-    Command::new("cargo")
-        .current_dir(workspace_root)
-        .args(args)
+    let mut command = Command::new("cargo");
+    command.current_dir(workspace_root).args(args);
+    #[cfg(unix)]
+    {
+        let mut entries: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+            .map(|value| std::env::split_paths(&value).collect())
+            .unwrap_or_default();
+        for dir in ["/usr/sbin", "/sbin"] {
+            let candidate = std::path::PathBuf::from(dir);
+            if !entries.iter().any(|existing| existing == &candidate) {
+                entries.push(candidate);
+            }
+        }
+        if let Ok(path) = std::env::join_paths(&entries) {
+            command.env("PATH", path);
+        }
+    }
+    command
         .output()
         .with_context(|| format!("failed to spawn `cargo {}`", args.join(" ")))
 }
