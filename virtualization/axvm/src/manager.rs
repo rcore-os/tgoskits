@@ -649,70 +649,7 @@ impl VmManager {
     /// generation is exhausted, or the control task cannot be spawned.
     /// Failures during resource initialization are reported by the operation.
     pub fn create(&self, plan: VmCreatePlan) -> AxVmResult<VmOperation<VmHandle>> {
-        let vm_id = plan.config.id();
-        let guest_owns_cpu_dvfs = plan.config.cpu_dvfs == crate::config::CpuDvfs::Guest;
-
-        let (shared, operation, completion) = {
-            let mut registry = self.registry.lock_unpoisoned();
-            if registry.closed {
-                let vm = VmKey::new(
-                    vm_id,
-                    registry.generations.get(&vm_id).copied().unwrap_or(0),
-                );
-                return Err(AxVmError::EntryClosed { vm });
-            }
-            if registry.entries.contains_key(&vm_id) {
-                return Err(AxVmError::resource_conflict(
-                    "VM instance identifier",
-                    std::format!("VM {vm_id} is already registered"),
-                ));
-            }
-            if guest_owns_cpu_dvfs
-                && let Some((&owner, _)) = registry
-                    .entries
-                    .iter()
-                    .find(|(_, instance)| instance.guest_owns_cpu_dvfs)
-            {
-                return Err(AxVmError::resource_conflict(
-                    "native CPU DVFS",
-                    format_args!(
-                        "VM[{vm_id}] requested guest ownership; VM[{owner}] already owns it"
-                    ),
-                ));
-            }
-            // The atomic only allocates a unique number; registry publication
-            // establishes visibility of the corresponding instance state.
-            let generation = VM_INSTANCE_GENERATION
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                    value.checked_add(1)
-                })
-                .map_err(|_| {
-                    AxVmError::resource_unavailable(
-                        "VM instance generation",
-                        "identity generation exhausted",
-                    )
-                })?
-                + 1;
-            registry.generations.insert(vm_id, generation);
-            let key = VmKey::new(vm_id, generation);
-            let exit = Arc::new(ControlExit::new(
-                key,
-                Arc::downgrade(&self.registry),
-                self.lifecycle.clone(),
-            ));
-            let shared = ControlShared::new(key, exit);
-            let (operation, completion) = shared.new_operation()?;
-            registry.entries.insert(
-                vm_id,
-                Instance {
-                    key,
-                    shared: shared.clone(),
-                    guest_owns_cpu_dvfs,
-                },
-            );
-            (shared, operation, completion)
-        };
-
+        let (shared, operation, completion) = self.reserve_instance(&plan.config)?;
         if let Err(error) = Self::spawn_control_task(&shared, plan, completion) {
             // The reservation never produced a control task. Publish the
             // explicit creation failure: close the exact command entry, reject
@@ -725,6 +662,76 @@ impl VmManager {
         }
 
         Ok(operation)
+    }
+
+    /// Reserve the instance and its exclusive resources in one registry transaction.
+    fn reserve_instance(
+        &self,
+        config: &AxVMConfig,
+    ) -> AxVmResult<(
+        Arc<ControlShared>,
+        VmOperation<VmHandle>,
+        OperationCompletion<VmHandle>,
+    )> {
+        let vm_id = config.id();
+        let guest_owns_cpu_dvfs = config.cpu_dvfs == crate::config::CpuDvfs::Guest;
+
+        let mut registry = self.registry.lock_unpoisoned();
+        if registry.closed {
+            let vm = VmKey::new(
+                vm_id,
+                registry.generations.get(&vm_id).copied().unwrap_or(0),
+            );
+            return Err(AxVmError::EntryClosed { vm });
+        }
+        if registry.entries.contains_key(&vm_id) {
+            return Err(AxVmError::resource_conflict(
+                "VM instance identifier",
+                std::format!("VM {vm_id} is already registered"),
+            ));
+        }
+        if guest_owns_cpu_dvfs
+            && let Some((&owner, _)) = registry
+                .entries
+                .iter()
+                .find(|(_, instance)| instance.guest_owns_cpu_dvfs)
+        {
+            return Err(AxVmError::resource_conflict(
+                "native CPU DVFS",
+                format_args!("VM[{vm_id}] requested guest ownership; VM[{owner}] already owns it"),
+            ));
+        }
+        // The atomic only allocates a unique number; registry publication
+        // establishes visibility of the corresponding instance state.
+        let generation = VM_INSTANCE_GENERATION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| {
+                AxVmError::resource_unavailable(
+                    "VM instance generation",
+                    "identity generation exhausted",
+                )
+            })?
+            + 1;
+        registry.generations.insert(vm_id, generation);
+        let key = VmKey::new(vm_id, generation);
+        let exit = Arc::new(ControlExit::new(
+            key,
+            Arc::downgrade(&self.registry),
+            self.lifecycle.clone(),
+        ));
+        let shared = ControlShared::new(key, exit);
+        let (operation, completion) = shared.new_operation()?;
+        registry.entries.insert(
+            vm_id,
+            Instance {
+                key,
+                shared: shared.clone(),
+                guest_owns_cpu_dvfs,
+            },
+        );
+        Ok((shared, operation, completion))
     }
 
     /// Returns the handle for one numeric VM identifier, if it is registered and
@@ -1778,6 +1785,41 @@ mod tests {
         assert_eq!(handle.join_control_task(), Err(error));
         // The exact reservation was removed so the identifier can be reused.
         assert!(!registry.lock_unpoisoned().entries.contains_key(&7));
+    }
+
+    #[test]
+    fn native_cpu_dvfs_stays_exclusive_until_owner_exit() {
+        // VM 7 does not request DVFS and can coexist with either owner.
+        let (registry, ..) = scenario();
+        let manager = VmManager {
+            registry,
+            lifecycle: Arc::new(LifecycleEvents::default()),
+        };
+        let mut first = AxVMConfig::default_for_test(8, "first");
+        let mut second = AxVMConfig::default_for_test(9, "second");
+        first.cpu_dvfs = crate::config::CpuDvfs::Guest;
+        second.cpu_dvfs = crate::config::CpuDvfs::Guest;
+
+        let (owner, ..) = manager.reserve_instance(&first).unwrap();
+        let assert_conflict = || {
+            assert!(matches!(
+                manager.reserve_instance(&second),
+                Err(AxVmError::ResourceConflict {
+                    resource: "native CPU DVFS",
+                    ..
+                })
+            ));
+        };
+        assert_conflict();
+        owner.publish(observation(&owner, VmStatus::Stopped, None), Vec::new());
+        assert_conflict();
+        owner.close_for_destroy(&owner.exit);
+        owner.exit.on_task_exit();
+        let (next, ..) = manager.reserve_instance(&second).unwrap();
+
+        // A failed control task launch must also release the reservation.
+        next.fail_creation(&staging_failure());
+        assert!(manager.reserve_instance(&first).is_ok());
     }
 
     /// A join on a reservation that has not staged must wait for the staging

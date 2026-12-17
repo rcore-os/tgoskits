@@ -880,7 +880,7 @@ mod tests {
         parse_vm_interrupt, reserve_excluded_device_ranges, resolve_phys_cpu_sets,
         setup_guest_fdt_from_vmm,
     };
-    use crate::config::{AxVMConfig, AxVMConfigParams, PhysCpuList};
+    use crate::config::{AxVMConfig, AxVMConfigParams, CpuDvfs, PhysCpuList};
 
     #[test]
     fn reserved_memory_outside_guest_ram_keeps_firmware_without_adding_mappings() {
@@ -1705,6 +1705,81 @@ mod tests {
                 "selector list {selectors:?} handed a physical device to a virtualized guest"
             );
             assert!(guest.get_by_path_id("/soc/pci@30000000").is_none());
+        }
+    }
+
+    #[test]
+    fn native_dvfs_bindings_follow_cpu_ownership() {
+        let mut host = Fdt::from_bytes(&fdt_with_pci_hosts_and_endpoint()).unwrap();
+        let cpu = host.get_by_path_id("/cpus/cpu@0").unwrap();
+        let bindings = [
+            ("operating-points-v2", "opp-table", 2),
+            ("clocks", "clock", 3),
+            ("cpu-supply", "regulator", 4),
+        ];
+        for (property, provider, id) in bindings {
+            let node = host.add_node(host.root_id(), Node::new(provider));
+            host.node_mut(node)
+                .unwrap()
+                .set_property(prop_u32("phandle", id));
+            if property == "clocks" {
+                host.node_mut(node)
+                    .unwrap()
+                    .set_property(prop_u32("#clock-cells", 0));
+            }
+            host.node_mut(cpu)
+                .unwrap()
+                .set_property(prop_u32(property, id));
+        }
+        let dtb = host.encode();
+        use CpuDvfs::{Available, Guest, Host};
+        use GuestType::{Passthrough, Virtualized};
+        for (name, guest_type, affinity, initial, expected) in [
+            ("native", Passthrough, None, Available, Guest),
+            ("host driver", Passthrough, None, Host, Host),
+            (
+                "explicit affinity",
+                Passthrough,
+                Some(vec![1]),
+                Available,
+                Available,
+            ),
+            ("virtualized", Virtualized, None, Available, Available),
+        ] {
+            let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
+                name: name.into(),
+                phys_cpu_ls: PhysCpuList::new(1, Some(vec![0]), affinity.clone()),
+                ..Default::default()
+            });
+            if initial == Available {
+                vm_cfg.allow_native_cpu_dvfs();
+            }
+            let config = GuestConfig {
+                base: axvmconfig::VMBaseConfig {
+                    guest_type,
+                    phys_cpu_ids: Some(vec![0]),
+                    phys_cpu_sets: affinity,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let bytes = setup_guest_fdt_from_vmm(dtb.as_ref(), &mut vm_cfg, &config).unwrap();
+            assert_eq!(vm_cfg.cpu_dvfs, expected, "{name}");
+            let guest = Fdt::from_bytes(&bytes).unwrap();
+            let cpu = guest.get_by_path("/cpus/cpu@0").unwrap().as_node();
+            for (property, provider, _) in bindings {
+                let binding = cpu.get_property(property);
+                if expected == Guest {
+                    let id = binding.unwrap().get_u32().unwrap();
+                    assert_eq!(
+                        guest.get_by_phandle(id.into()).unwrap().path(),
+                        format!("/{provider}"),
+                        "{name}: {property}"
+                    );
+                } else {
+                    assert!(binding.is_none(), "{name} exposed {property}");
+                }
+            }
         }
     }
 
