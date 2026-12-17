@@ -14,14 +14,9 @@ timeout_minutes = 45
 # The unified QEMU smoke build carries `web-ui`, so axbuild runs npm.
 node_version = "24"
 command = '''
-echo "==> axvisor aarch64 shared general boot (five CI checks)"
-cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/general
-echo "==> axvisor aarch64 virtio-blk ArceOS guest"
-timeout 240s apps/arceos/virtio-blk-test/run.sh
-echo "==> axvisor aarch64 five virtio-net guest vCPUs on two host CPUs"
-timeout 600s apps/arceos/virtio-net-peer/run.sh --vcpus
-echo "==> axvisor aarch64 PCI memory test ArceOS guest"
-cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/pci-memory-test
+echo "==> axvisor aarch64 QEMU suites (general, virtio-blk, virtio-net-peer vCPUs, PCI memory)"
+cargo xtask axvisor test qemu --arch aarch64 \
+  --test-case qemu/aarch64/general,qemu/aarch64/virtio-blk-test,qemu/aarch64/virtio-net-peer-vcpus,qemu/aarch64/pci-memory-test
 echo "==> axvisor aarch64 axtest"
 cargo xtask ktest qemu -p axvisor --test axtest --arch aarch64 \
   --config os/axvisor/tests/build-memory-root-aarch64.toml \
@@ -33,18 +28,19 @@ cargo xtask ktest qemu -p axvm --test vcpu_runtime --arch aarch64 \
   --config virtualization/axvm/tests/vcpu-runtime/aarch64/build.toml \
   --qemu-config virtualization/axvm/tests/vcpu-runtime/aarch64/qemu.toml
 echo "==> axvm aarch64 library tests"
-bash scripts/test/run_cross_test_checked.sh --arch aarch64 --package axvm \
-  --features axvm/host-test --no-default-features --lib \
-  --expect arch::aarch64::fdt:: \
-  --expect arch::aarch64::pci_plan:: \
-  --expect boot::fdt::core::parser:: \
-  --expect tree_clones_missing_guest_cpu_nodes_with_fresh_phandles
+cargo xtask cross-test --arch aarch64 --package axvm \
+  --features axvm/host-test --no-default-features --lib
 '''
 
 [[check.suite]]
 kind = "axvisor-qemu"
 arch = "aarch64"
-cases = ["qemu/aarch64/general", "qemu/aarch64/pci-memory-test"]
+cases = [
+  "qemu/aarch64/general",
+  "qemu/aarch64/virtio-blk-test",
+  "qemu/aarch64/virtio-net-peer-vcpus",
+  "qemu/aarch64/pci-memory-test",
+]
 
 [[check.suite]]
 # The two-vCPU runtime case is a ktest execution unit of its own: the AxVM
@@ -101,11 +97,7 @@ echo "==> axvisor aarch64 HTTP control-plane, message smoke, ivshmem-mesh and iv
 # Keep all cases in one axbuild invocation. The QEMU runner groups cases by
 # Cargo identity before building, so equal AxVisor kernels are compiled once
 # and their per-case initramfs/runtime inputs are still prepared independently.
-# `ivshmem-mesh` builds its 99 ArceOS guests from this checkout, while
-# `ivshmem-mix` uses its managed guest image bundle.
-# The message smoke builds and runs its publisher/subscriber pair from this
-# checkout, so it remains independent of the managed bundle release.
-make -C apps/starry/ivshmem test
+# `ivshmem-smoke` runs `make -C apps/starry/ivshmem test` via its `guest-builds.toml`.
 cargo xtask axvisor test qemu --arch aarch64 \
   --test-case qemu/aarch64/http-control-plane,qemu/aarch64/ivshmem-smoke,qemu/aarch64/ivshmem-mesh,qemu/aarch64/ivshmem-mix
 '''
@@ -135,13 +127,8 @@ cargo xtask ktest qemu -p axvm --test vcpu_runtime --arch riscv64 \
   --config virtualization/axvm/tests/vcpu-runtime/riscv64/build.toml \
   --qemu-config virtualization/axvm/tests/vcpu-runtime/riscv64/qemu.toml
 echo "==> axvm riscv64 library tests"
-bash scripts/test/run_cross_test_checked.sh --arch riscv64 --package axvm \
-  --features axvm/host-test --no-default-features --lib \
-  --expect arch::riscv64::ipi:: \
-  --expect arch::riscv64::rfence:: \
-  --expect vm::host_access::tests:: \
-  --expect boot::fdt::core::parser:: \
-  --expect tree_clones_missing_guest_cpu_nodes_with_fresh_phandles
+cargo xtask cross-test --arch riscv64 --package axvm \
+  --features axvm/host-test --no-default-features --lib
 '''
 
 [[check.suite]]
@@ -167,26 +154,10 @@ download_xtask_bin_artifact = true
 node_version = "24"
 command = '''
 echo "==> axvm loongarch64 guest timer ownership"
-bash scripts/test/run_cross_test_checked.sh --arch loongarch64 --package axvm \
+cargo xtask cross-test --arch loongarch64 --package axvm \
   --features axvm/host-test --no-default-features --lib guest_csr
 echo "==> axvisor loongarch64 Linux guests"
-task_capture_bin=$(mktemp -d)
-task_capture_state=$(mktemp -d "$PWD/target/ci-qemu-state.XXXXXX")
-ln -s "$PWD/scripts/test/qemu_state_capture.py" "$task_capture_bin/qemu-system-loongarch64"
-task_status=0
-TGOS_QEMU_CAPTURE_REAL="$(command -v qemu-system-loongarch64)" \
-TGOS_QEMU_CAPTURE_DIR="$task_capture_state" \
-AXBUILD_QEMU_SYSTEM_LOONGARCH64="$task_capture_bin/qemu-system-loongarch64" \
-  cargo xtask axvisor test qemu --arch loongarch64 || task_status=$?
-if [ "$task_status" -ne 0 ]; then
-  python3 scripts/test/qemu_state_capture.py --report "$task_capture_state" \
-    || printf '%s\n' 'QEMU state report failed' >&2
-  rm "$task_capture_bin/qemu-system-loongarch64"
-  rmdir "$task_capture_bin"
-  exit "$task_status"
-fi
-rm "$task_capture_bin/qemu-system-loongarch64"
-rmdir "$task_capture_bin"
+cargo xtask axvisor test qemu --arch loongarch64
 echo "==> axvm loongarch64 IOCSR isolation axtest"
 cargo xtask ktest qemu --package axvm-kernel-tests --test loongarch_iocsr --arch loongarch64 \
   --config virtualization/test_crates/axvm-kernel-tests/build-loongarch64-unknown-none-softfloat.toml \
@@ -262,7 +233,7 @@ impact_packages = ["axloader", "someboot"]
 name = "UEFI loongarch64 · AxLoader HTTP boot"
 runner = "ubuntu-axvisor-lvz"
 timeout_minutes = 90
-command = "python3 bootloader/axloader/scripts/loong-qemu-smoke.py"
+command = "cargo xtask axloader test qemu --target loongarch64-unknown-none-softfloat"
 
 [[check]]
 id = "test-starry-self-hosted-board-orangepi-5-plus"
@@ -284,12 +255,7 @@ name = "Board OrangePi 5 Plus · Linux + StarryOS + Zephyr"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 90
-command = '''
-echo "==> build the StarryOS guest from this checkout"
-cargo xtask starry build --config test-suit/axvisor/board/orangepi-5-plus/triple-guest-functional/starry-guest-build.toml --smp 1 &&
-echo "==> axvisor OrangePi 5 Plus all-virtualized triple guest" &&
-cargo xtask axvisor test board --test-case board/orangepi-5-plus/triple-guest-functional --board orangepi-5-plus-triple-guest-functional
-'''
+command = "cargo xtask axvisor test board --test-case board/orangepi-5-plus/triple-guest-functional --board orangepi-5-plus-triple-guest-functional"
 
 [[check.suite]]
 kind = "axvisor-board"
@@ -313,7 +279,7 @@ id = "test-axvisor-self-hosted-board-roc-rk3568-pc-linux"
 impact_targets = ["axvisor:aarch64"]
 name = "Board ROC-RK3568-PC · Linux guest"
 runner = "board"
-command = "RUST_LOG=info,uboot_shell=debug AXVISOR_GUEST_ASSETS=/userdata/rootfs_overlay/guest cargo xtask axvisor test board --board roc-rk3568-pc-linux"
+command = "cargo xtask axvisor test board --board roc-rk3568-pc-linux"
 
 [[check.suite]]
 kind = "axvisor-board"
@@ -337,14 +303,7 @@ name = "Board ASUS NUC15CRH · Linux guest"
 runner = "board"
 timeout_minutes = 45
 download_xtask_bin_artifact = true
-command = '''
-TARGET_DIR="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-STAGING_DIR="$TARGET_DIR/axbuild/board-assets/asus-nuc15crh-linux"
-mkdir -p "$STAGING_DIR"
-cargo xtask image pull qemu-x86_64 --extract-dir "$STAGING_DIR"
-cargo xtask image pull initramfs-x86_64-busybox.cpio.gz --extract-dir "$STAGING_DIR"
-cargo xtask axvisor test board --board asus-nuc15crh-linux
-'''
+command = "cargo xtask axvisor test board --board asus-nuc15crh-linux"
 
 [[check.suite]]
 kind = "axvisor-board"

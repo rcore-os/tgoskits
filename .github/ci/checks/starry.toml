@@ -30,7 +30,7 @@ id = "test-starry-riscv64-linux-kexec"
 impact_targets = ["starry:riscv64"]
 name = "QEMU riscv64 · Linux kexec"
 cache_key = "test-starry-riscv64-linux-kexec"
-command = "bash test-suit/starryos/qemu/linux-kexec/ci.sh riscv64"
+command = "cargo xtask starry test qemu --arch riscv64 -c linux-kexec"
 
 [[check.suite]]
 kind = "starry-qemu"
@@ -60,7 +60,7 @@ id = "test-starry-aarch64-linux-kexec"
 impact_targets = ["starry:aarch64"]
 name = "QEMU aarch64 · Linux kexec"
 cache_key = "test-starry-aarch64-linux-kexec"
-command = "bash test-suit/starryos/qemu/linux-kexec/ci.sh aarch64"
+command = "cargo xtask starry test qemu --arch aarch64 -c linux-kexec"
 
 [[check.suite]]
 kind = "starry-qemu"

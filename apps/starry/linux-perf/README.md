@@ -40,5 +40,5 @@ cargo xtask starry app board -t linux-perf -b OrangePi-5-Plus
 该回归同时由 Workspace CI 的 `std tests` 检查执行。
 
 ```bash
-bash apps/starry/linux-perf/test-download.sh
+python3 apps/starry/linux-perf/test-download.py
 ```

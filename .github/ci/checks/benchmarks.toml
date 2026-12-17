@@ -242,15 +242,9 @@ resource_group = "orangepi-5-plus"
 timeout_minutes = 90
 download_xtask_bin_artifact = true
 command = '''
-# `build-image-runner.sh` cross compiles the image runner and its fixed
-# validation assets. The case's CMake pipeline packs that install tree into the
-# deploy archive `starry app board` uploads as a board session file; the board
-# downloads it when its session has a working network and otherwise falls back
-# to the tree predeployed in the persistent Linux rootfs at
-# /guest/npu_demo/ci-v2.
-echo "==> build the UVC + RKNN image runner"
-env -u CC -u CXX -u CROSS_COMPILE benchmarks/starry/orangepi-5-plus-uvc-rknn/build-image-runner.sh
-echo "==> Starry performance · OrangePi UVC + RKNN benchmark"
+# `prepare.toml` invokes `build-image-runner.sh` before CMake packs the deploy
+# archive into the board session upload root (local runs may set
+# `UVC_RKNN_SKIP_BUILD=1` to reuse an existing install tree).
 cargo xtask starry app board \
   -t benchmark/orangepi-5-plus-uvc-rknn \
   --board-config configs/board-orangepi-5-plus-bench.toml \
