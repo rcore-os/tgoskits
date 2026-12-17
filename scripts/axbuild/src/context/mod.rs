@@ -292,7 +292,7 @@ impl AppContext {
                 system: BuildSystem::Cargo(Box::new(runtime_cargo)),
                 ..Default::default()
             },
-            self.build_config_path.as_deref(),
+            None,
         )?;
         self.invocation
             .prepare_elf_artifact(runtime_elf.to_path_buf(), false)
