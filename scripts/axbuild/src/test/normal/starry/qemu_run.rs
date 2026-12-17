@@ -473,6 +473,11 @@ impl Starry {
         } else {
             built_elf.to_path_buf()
         };
+        if prepared_case.external_kernel.is_some() {
+            self.app
+                .prepare_elf_artifact(prepared_starry_elf.clone(), true)
+                .await?;
+        }
         crate::axvisor::guest_build::prepare_with_env(
             &mut self.app,
             &prepared_case.case.qemu_config_path,
