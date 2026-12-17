@@ -37,6 +37,7 @@ pub use {
 
 pub use self::mutex::{
     InterruptibleMutexExt, LockdepMutexExt, Mutex, MutexBackend, MutexGuard, PiWaitError,
+    TimedMutexExt,
 };
 #[cfg(not(feature = "lockdep"))]
 pub type LockSubclass = u32;
