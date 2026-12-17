@@ -196,22 +196,12 @@ pub fn handle_syscall(
     // enabled check and does not collect the six arguments.
     trace_sys_enter(uctx, raw_sysno as i64);
 
-    #[cfg(target_pointer_width = "32")]
-    let raw_abi32 = dispatch_abi32_extra(current, uctx, raw_sysno);
-    #[cfg(not(target_pointer_width = "32"))]
-    let raw_abi32: Option<crate::StarryResult<isize>> = None;
-
-    let sysno = if raw_abi32.is_some() {
-        None
-    } else {
-        let Some(sysno) = Sysno::new(raw_sysno) else {
-            warn!("Invalid syscall number: {raw_sysno}");
-            uctx.set_retval(-Errno::ENOSYS.into_raw() as _);
-            return SyscallRestart::Allowed;
-        };
-        trace!("Syscall {sysno:?}");
-        Some(sysno)
+    let Some(sysno) = Sysno::new(raw_sysno) else {
+        warn!("Invalid syscall number: {raw_sysno}");
+        uctx.set_retval(-Errno::ENOSYS.into_raw() as _);
+        return SyscallRestart::Allowed;
     };
+    trace!("Syscall {sysno:?}");
 
     // Snapshot sepc before dispatching: if a signal handler is installed
     // during the syscall, the handler redirects uctx.ip() elsewhere.
@@ -219,10 +209,7 @@ pub fn handle_syscall(
     // non-x86_64 arches retval and arg0 (signo) share a register.
     let prev_ip = uctx.ip();
 
-    let result = if let Some(result) = raw_abi32 {
-        result
-    } else {
-        match sysno.expect("raw ABI dispatch and Sysno are exclusive") {
+    let result = match sysno {
         // fs ctl
         Sysno::ioctl => sys_ioctl(
             current,
@@ -1871,7 +1858,6 @@ pub fn handle_syscall(
             warn!("Unimplemented syscall: {raw_sysno} (tid={tid})");
             Err(StarryError::Unsupported)
         }
-        }
     };
     debug!("Syscall {raw_sysno} return {result:?}");
     let restart = if matches!(&result, Err(StarryError::InterruptedNoRestart)) {
@@ -1879,9 +1865,9 @@ pub fn handle_syscall(
     } else if matches!(&result, Err(StarryError::Interrupted))
         && {
             #[cfg(not(target_pointer_width = "32"))]
-            let wait_family = matches!(sysno, Some(Sysno::wait4) | Some(Sysno::waitid));
+            let wait_family = matches!(sysno, Sysno::wait4 | Sysno::waitid);
             #[cfg(target_pointer_width = "32")]
-            let wait_family = raw_sysno == 260 || matches!(sysno, Some(Sysno::waitid));
+            let wait_family = matches!(sysno, Sysno::waitid);
             wait_family
         }
     {
@@ -1898,59 +1884,6 @@ pub fn handle_syscall(
         uctx.set_retval(new_retval);
     }
     restart
-}
-
-/// Dispatches the 32-bit syscall numbers absent from the `syscalls` table.
-///
-/// The table omits a few legacy numbers that still exist on 32-bit Linux
-/// (`wait4`, `gettimeofday`, `renameat`, `fstat`, `newfstatat`, `io_getevents`).
-#[cfg(target_pointer_width = "32")]
-fn dispatch_abi32_extra(
-    current: &UserTaskRef,
-    uctx: &mut UserContext,
-    raw_sysno: usize,
-) -> Option<crate::StarryResult<isize>> {
-    const SYS_IO_GETEVENTS: usize = 4;
-    const SYS_RENAMEAT: usize = 38;
-    const SYS_NEWFSTATAT: usize = 79;
-    const SYS_FSTAT: usize = 80;
-    const SYS_GETTIMEOFDAY: usize = 169;
-    const SYS_WAIT4: usize = 260;
-
-    let result = match raw_sysno {
-        SYS_IO_GETEVENTS => sys_io_getevents(
-            current,
-            uctx.arg0() as _,
-            uctx.arg1() as _,
-            uctx.arg2() as _,
-            uctx.arg3() as _,
-            uctx.arg4() as _,
-        ),
-        SYS_RENAMEAT => sys_renameat(
-            current,
-            uctx.arg0() as _,
-            uctx.arg1() as _,
-            uctx.arg2() as _,
-            uctx.arg3() as _,
-        ),
-        SYS_NEWFSTATAT => sys_fstatat(
-            current,
-            uctx.arg0() as _,
-            uctx.arg1() as _,
-            uctx.arg2() as _,
-            uctx.arg3() as _,
-        ),
-        SYS_FSTAT => sys_fstat(current, uctx.arg0() as _, uctx.arg1() as _),
-        SYS_GETTIMEOFDAY => sys_gettimeofday(current, uctx.arg0() as _, uctx.arg1() as _),
-        SYS_WAIT4 => sys_waitpid(
-            current,
-            uctx.arg0() as _,
-            uctx.arg1() as _,
-            uctx.arg2() as _,
-        ),
-        _ => return None,
-    };
-    Some(result)
 }
 
 #[cfg(feature = "axtest")]

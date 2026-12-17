@@ -52,6 +52,7 @@ impl msqid_ds {
                 mode,
                 seq: 0,
                 pad: 0,
+                #[cfg(target_pointer_width = "64")]
                 alignment_pad: 0,
                 unused0: 0,
                 unused1: 0,
@@ -863,6 +864,7 @@ pub fn sys_msgctl(
             mode: 0o600,
             pad: 0,
             seq: 0,
+            #[cfg(target_pointer_width = "64")]
             alignment_pad: 0,
             unused0: 0,
             unused1: 0,
