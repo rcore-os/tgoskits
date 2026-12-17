@@ -44,6 +44,7 @@ use linux_raw_sys::{
 use crate::{
     Errno, StarryError, StarryResult,
     file::{FileLike, IoDst, IoSrc, StatfsIdentity, net::in_root_net_ns},
+    mm::write_record,
     sync::Mutex,
     task::{
         current_user_task,
@@ -595,7 +596,10 @@ impl NetlinkSocket {
         };
         // Cap at the message length; netlink datagrams are not coalesced.
         let full = msg.len();
-        let copied = dst.write(&msg)?;
+        // Record semantics: a user-copy fault is EFAULT (Linux
+        // `skb_copy_datagram_msg`), and `truncated` then only ever means the
+        // declared capacity was smaller than the datagram.
+        let copied = write_record(dst, &msg)?;
         let truncated = full > copied;
         Ok((if truncate { full } else { copied }, truncated))
     }

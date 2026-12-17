@@ -213,6 +213,26 @@ pub(super) fn vm_error_to_io_error(error: VmError) -> IoError {
     }
 }
 
+/// Copies one datagram/record to a user destination with Linux record
+/// semantics: exactly `min(record.len(), remaining_mut())` bytes, or an error.
+///
+/// A user-copy fault is [`IoError::BadAddress`] even when a prefix already
+/// reached user memory — Linux's `skb_copy_datagram_msg` faults propagate as
+/// `-EFAULT` — so a short return can only mean the declared capacity was
+/// smaller than the record (truncation). Stream-like readers keep the plain
+/// [`Write::write`] short-write semantics instead.
+pub fn write_record<D: Write + IoBufMut + ?Sized>(dst: &mut D, record: &[u8]) -> IoResult<usize> {
+    let want = record.len().min(dst.remaining_mut());
+    let copied = dst.write(&record[..want])?;
+    if copied < want {
+        // The transfer stopped short of the requested copy: the destination
+        // still had capacity, so a user-copy fault tore it, and Linux reports
+        // that as EFAULT instead of a truncated datagram.
+        return Err(IoError::BadAddress);
+    }
+    Ok(copied)
+}
+
 impl IoBuf for IoVectorBufIo<'_> {
     fn remaining(&self) -> usize {
         self.inner.len
