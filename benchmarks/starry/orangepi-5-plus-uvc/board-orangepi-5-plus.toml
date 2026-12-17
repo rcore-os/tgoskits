@@ -4,6 +4,7 @@ cmdline = 'root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32
 board_type = "OrangePi-5-Plus"
 fail_regex = [
   '(?m)^UVC_SESSION_ASSET_FAILED$',
+  '(?m)^UVC_HELPER_FAILED exit=[0-9]+\s*$',
   '(?m)^UVC_FRAME_VALIDATION_FAILED$',
   '(?i)\bpanic(?:ked)?\b',
   '(?m)^uvc-fps: error: .*$',

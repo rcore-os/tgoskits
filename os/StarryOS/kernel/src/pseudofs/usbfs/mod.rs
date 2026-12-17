@@ -32,7 +32,7 @@ pub(crate) use manager::{SubmittedTransfer, SubmittedTransferInner};
 use self::{irq::manager, manager::UsbFsManager, tree::UsbRootDir};
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{File as KernelFile, FileLike, IoDst, IoSrc, Kstat},
+    file::{File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity},
     mm::{VmMutPtr, VmPtr, vm_load, vm_write_slice},
     pseudofs::{DirMaker, SimpleDir, SimpleFs},
     sync::{Mutex, RawSpinLock},
@@ -110,7 +110,31 @@ pub(super) fn sysfs_directory(fs: Arc<SimpleFs>) -> Option<DirMaker> {
     Some(sysfs::usb_directory(fs, manager))
 }
 
+/// One USB connection, including the generation of a reused bus address.
+struct UsbBinding {
+    bus: u8,
+    device: u8,
+    generation: u64,
+}
+
+impl UsbBinding {
+    fn new(snapshot: &descriptor::UsbDeviceSnapshot, generation: u64) -> Self {
+        Self {
+            bus: snapshot.bus_num,
+            device: snapshot.device_num,
+            generation,
+        }
+    }
+
+    fn current(&self, manager: &manager::UsbFsManager) -> Option<descriptor::UsbDeviceSnapshot> {
+        let (snapshot, generation) =
+            manager.device_snapshot_with_generation(self.bus, self.device)?;
+        (generation == self.generation).then_some(snapshot)
+    }
+}
+
 #[derive(Clone)]
+#[cfg_attr(feature = "uvc", derive(PartialEq, Eq))]
 pub(crate) struct UsbDeviceSnapshotInfo {
     pub(crate) bus_num: u8,
     pub(crate) device_num: u8,
@@ -187,6 +211,12 @@ pub(crate) fn usb_device_snapshots() -> Vec<UsbDeviceSnapshotInfo> {
         }
     }
     snapshots
+}
+
+/// Checks a published USB snapshot without opening a device or copying descriptors.
+#[cfg(feature = "uvc")]
+pub(crate) fn usb_snapshot_is_current(snapshot: &UsbDeviceSnapshotInfo) -> bool {
+    manager().is_some_and(|manager| manager.snapshot_is_current(snapshot))
 }
 
 pub(crate) fn acquire_usb_device(bus_num: u8, device_num: u8) -> StarryResult<UsbDeviceHandle> {
@@ -1339,7 +1369,14 @@ impl UsbDeviceFile {
     fn discard_urb(&self, arg: usize) -> StarryResult<usize> {
         let _lifecycle_guard = self.lifecycle_lock.lock();
         let mut submitted = self.drain_submitted_urb_by_ptr(arg)?;
-        submitted.cancel()?;
+        match submitted.cancel() {
+            Ok(()) | Err(StarryError::Unsupported) => {}
+            Err(err) => {
+                self.submitted_urbs.lock().push_back(submitted);
+                self.ensure_urb_worker();
+                return Err(err);
+            }
+        }
         submitted.discarded = true;
 
         complete_urb(
@@ -1359,6 +1396,10 @@ impl UsbDeviceFile {
 }
 
 impl FileLike for UsbDeviceFile {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.base.statfs_identity()
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         self.base.validate_write_access()
     }

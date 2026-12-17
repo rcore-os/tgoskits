@@ -46,7 +46,9 @@ impl BlockFilesystemBackend for Ext4Backend {
     }
 }
 
-struct PreparedExt4(MountedExt4);
+struct PreparedExt4 {
+    mounted: MountedExt4,
+}
 
 impl PreparedBlockFilesystem for PreparedExt4 {
     fn into_filesystem(
@@ -54,7 +56,7 @@ impl PreparedBlockFilesystem for PreparedExt4 {
         domain: &Arc<VfsDomain>,
         cache: Arc<dyn CacheHost>,
     ) -> VfsResult<Filesystem> {
-        Ext4Filesystem::from_mounted(self.0, None, domain, cache)
+        Ext4Filesystem::from_mounted(self.mounted, None, domain, cache)
     }
 }
 
@@ -85,7 +87,7 @@ impl BlockFilesystemGrower for Ext4Backend {
                 .map_err(ext4_error_to_vfs_error)?;
         }
         let mounted = session.publish().map_err(ext4_error_to_vfs_error)?;
-        Ok(Box::new(PreparedExt4(mounted)))
+        Ok(Box::new(PreparedExt4 { mounted }))
     }
 }
 

@@ -6,9 +6,8 @@
 //! different getsockopt/setsockopt behavior in TCP, UDP, raw, Unix, and vsock
 //! transports.
 //!
-//! Blocking, timeout, and signal semantics belong to the consuming OS.  This
-//! module only stores the corresponding socket policy and registers protocol
-//! wake sources.
+//! Datagram protocols apply the same broadcast policy when selecting a route.
+//! Blocking, timeout, and signal semantics belong to the consuming OS.
 
 use core::{
     sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering},
@@ -16,10 +15,12 @@ use core::{
     time::Duration,
 };
 
+use smoltcp::wire::IpAddress;
+
 use crate::{
     NetError, NetResult,
     config::{DeviceBinding, InterfaceId},
-    get_service, interface_by_id,
+    get_control, get_service, interface_by_id,
     options::{Configurable, GetSocketOption, SetSocketOption},
 };
 
@@ -40,6 +41,8 @@ pub(crate) struct GeneralOptions {
     reuse_address: AtomicBool,
     /// Whether the socket should reuse the port (SO_REUSEPORT).
     reuse_port: AtomicBool,
+    /// Independent socket policy; does not publish other memory or resources.
+    broadcast: AtomicBool,
 
     /// Per-socket send timeout in nanoseconds; zero means no timeout.
     send_timeout_nanos: AtomicU64,
@@ -79,6 +82,7 @@ impl GeneralOptions {
             nonblock: AtomicBool::new(false),
             reuse_address: AtomicBool::new(false),
             reuse_port: AtomicBool::new(false),
+            broadcast: AtomicBool::new(false),
 
             send_timeout_nanos: AtomicU64::new(0),
             recv_timeout_nanos: AtomicU64::new(0),
@@ -105,6 +109,22 @@ impl GeneralOptions {
     /// Returns whether SO_REUSEADDR-style bind reuse is enabled.
     pub fn reuse_address(&self) -> bool {
         self.reuse_address.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether IPv4 broadcast destinations are permitted.
+    fn broadcast(&self) -> bool {
+        self.broadcast.load(Ordering::Relaxed)
+    }
+
+    /// Selects a new datagram route and checks broadcast permission on its
+    /// egress interface, even when the caller already has a source address.
+    pub fn select_datagram_source(&self, remote: &IpAddress) -> NetResult<IpAddress> {
+        let control = get_control();
+        let route = control.select_route_with_binding(remote, self.device_binding())?;
+        if !self.broadcast() && control.is_broadcast_destination(remote, &route) {
+            return Err(NetError::PermissionDenied);
+        }
+        Ok(route.source)
     }
 
     /// Returns whether SO_REUSEPORT is enabled.
@@ -215,6 +235,9 @@ impl Configurable for GeneralOptions {
             O::ReusePort(reuse) => {
                 **reuse = self.reuse_port();
             }
+            O::Broadcast(enabled) => {
+                **enabled = self.broadcast();
+            }
             O::SendTimeout(timeout) => {
                 **timeout = Duration::from_nanos(self.send_timeout_nanos.load(Ordering::Relaxed));
             }
@@ -268,6 +291,9 @@ impl Configurable for GeneralOptions {
             }
             O::ReusePort(reuse) => {
                 self.reuse_port.store(*reuse, Ordering::Relaxed);
+            }
+            O::Broadcast(enabled) => {
+                self.broadcast.store(*enabled, Ordering::Relaxed);
             }
             O::SendTimeout(timeout) => {
                 self.send_timeout_nanos

@@ -60,6 +60,6 @@ flowchart TD
 
 ### 2.2 原始负载
 
-`apps/arceos/virtio-net-peer/run.sh --vcpus` 构建四台客户机、合计五个 vCPU，并通过 `os/axvisor/configs/qemu/qemu-aarch64-vcpus.toml` 在两宿主 CPU 上运行。该用例的完整心跳规则是启动、SMP 和跨 VM 通信的端到端验收，不是精确停顿位置的探针。
+`cargo xtask axvisor test qemu --arch aarch64 -c qemu/aarch64/virtio-net-peer-vcpus` 构建四台客户机、合计五个 vCPU，并通过 `test-suit/axvisor/qemu/aarch64/virtio-net-peer-vcpus/qemu-aarch64.toml` 在两宿主 CPU 上运行。该用例的完整心跳规则是启动、SMP 和跨 VM 通信的端到端验收，不是精确停顿位置的探针。
 
 修复不得改变 guest 数量、CPU 亲和性、启动顺序、非 EFI 启动、shell 步骤、心跳判据或 360 秒 deadline。窄回归必须在真实错误实现上因预期原因失败，再在修复后通过；原命令随后仍须满足全部原始判据。连续重跑、扩大超时和放宽标记不构成根因修复。

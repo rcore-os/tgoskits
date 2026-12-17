@@ -1,0 +1,4 @@
+package = "arceos-helloworld"
+target = "riscv64gc-unknown-none-elf"
+features = ["boot-resources-smoke", "initramfs-smoke"]
+max_cpu_num = 1

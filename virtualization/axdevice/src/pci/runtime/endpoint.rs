@@ -1,4 +1,4 @@
-use alloc::{format, sync::Arc};
+use alloc::{format, sync::Arc, vec::Vec};
 
 use axdevice_base::{
     Device, DeviceContext, DeviceError, DeviceId, DeviceResult, IrqLine, RoutedDeviceGrant,
@@ -54,6 +54,36 @@ impl PciCommandRevision {
             .checked_add(1)
             .map(Self)
             .ok_or(PciError::CommandRevisionExhausted)
+    }
+}
+
+/// Monotonic revision of one root-owned pending BAR relocation.
+///
+/// The root allocates this revision while holding the config lock, before the
+/// endpoint callback runs outside that lock. Generic endpoints keep the
+/// historical immediate route publication; endpoints opting into delayed
+/// commit publish the new route only after this callback succeeds. An endpoint
+/// with direct mappings must ignore a callback whose revision is not newer
+/// than the last plan it accepted.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct PciBarRevision(u64);
+
+impl PciBarRevision {
+    /// Returns the initial revision before any accepted relocation.
+    pub const fn initial() -> Self {
+        Self(0)
+    }
+
+    /// Advances this revision by one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PciError::BarRevisionExhausted`] at `u64::MAX`.
+    pub fn next(self) -> PciResult<Self> {
+        self.0
+            .checked_add(1)
+            .map(Self)
+            .ok_or(PciError::BarRevisionExhausted)
     }
 }
 
@@ -385,6 +415,36 @@ impl PciEndpointContext for OwnerPciEndpointContext {
     }
 }
 
+/// One resolved BAR handed to an endpoint at bind time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BarAssignment {
+    bar: PciBarIndex,
+    gpa: u64,
+    size: u64,
+}
+
+impl BarAssignment {
+    /// Assembles one assignment from the resolved BAR plan.
+    pub const fn new(bar: PciBarIndex, gpa: u64, size: u64) -> Self {
+        Self { bar, gpa, size }
+    }
+
+    /// Returns the BAR slot.
+    pub const fn bar(self) -> PciBarIndex {
+        self.bar
+    }
+
+    /// Returns the assigned guest-physical address.
+    pub const fn gpa(self) -> u64 {
+        self.gpa
+    }
+
+    /// Returns the fixed BAR size in bytes.
+    pub const fn size(self) -> u64 {
+        self.size
+    }
+}
+
 /// Endpoint-owned behavior reached after authenticated PCI routing.
 ///
 /// # Device context contract
@@ -394,6 +454,17 @@ impl PciEndpointContext for OwnerPciEndpointContext {
 /// The route grant is not a substitute for endpoint DMA registration: guest
 /// memory still requires the endpoint's matching [`DmaGrant`].
 pub trait PciFunction: Device {
+    /// Returns whether root-owned config changes must wait for callback success.
+    ///
+    /// Direct-mapped endpoints can fail while updating their mappings after a
+    /// Command or BAR transition. Opting in keeps the root's committed config
+    /// and decode state unchanged until the endpoint callback succeeds. The
+    /// default preserves the immediate publication behavior used by generic
+    /// PCI endpoints and permits overlapping command callbacks.
+    fn requires_delayed_config_commit(&self) -> bool {
+        false
+    }
+
     /// Returns whether endpoint-owned interrupt state is pending.
     fn intx_pending(&self) -> bool {
         false
@@ -460,6 +531,47 @@ pub trait PciFunction: Device {
         _context: &mut dyn PciEndpointContext,
     ) -> DeviceResult {
         Ok(())
+    }
+
+    /// Observes the resolved BAR table once the endpoint route is published.
+    ///
+    /// Endpoints that map BAR ranges directly into the guest stage-2 must
+    /// override this, derive their per-section mappings, and expose them via
+    /// [`direct_mappings`](Self::direct_mappings). The callback runs without
+    /// the root state lock held, so implementations may take the stage-2
+    /// update lock.
+    ///
+    /// # Errors
+    ///
+    /// A failing endpoint rolls the whole bind back.
+    fn notify_bar_assignment(&self, bars: &[BarAssignment]) -> DeviceResult {
+        let _ = bars;
+        Ok(())
+    }
+
+    /// Observes an accepted guest BAR relocation.
+    ///
+    /// Endpoints with direct mappings must re-derive their plan and resubmit
+    /// it through the stage-2 update port. BAR probe writes never trigger
+    /// this notification. The callback runs without the root state lock held;
+    /// `revision` is the root's accepted-relocation order and implementations
+    /// must ignore stale callbacks that arrive after a newer revision.
+    fn notify_bar_relocated(
+        &self,
+        bar: PciBarIndex,
+        new_gpa: u64,
+        revision: PciBarRevision,
+    ) -> DeviceResult {
+        let _ = (bar, new_gpa, revision);
+        Ok(())
+    }
+
+    /// Returns the direct mappings currently derived from the BAR table.
+    ///
+    /// The runtime aggregates these after a successful bind so the VM
+    /// address-space build can reserve the mapped GPA ranges.
+    fn direct_mappings(&self) -> Vec<crate::DirectMapping> {
+        Vec::new()
     }
 
     /// Resets endpoint-owned state after the PCI root has restored its

@@ -1199,6 +1199,26 @@ fn rsext4_tool_layout_and_blockgroup_disk_rules_hold() {
     assert!(tool::is_numbers_power(1, 3));
     assert!(tool::is_numbers_power(27, 3));
     assert!(!tool::is_numbers_power(28, 3));
+    // Zero is a multiple of every base, and dividing by one changes nothing,
+    // so a loop that divides either never ends.
+    assert!(!tool::is_numbers_power(0, 3));
+    assert!(!tool::is_numbers_power(2, 1));
+    assert!(tool::is_numbers_power(1, 1));
+    assert!(tool::is_numbers_power(8, 2));
+    assert!(!tool::is_numbers_power(0, 0));
+    assert!(!tool::is_numbers_power(0, 1));
+    assert!(!tool::is_numbers_power(2, 0));
+    assert!(tool::is_numbers_power(1, 0));
+    // Every small pair ends, and agrees with repeated multiplication.
+    for base in 0..10usize {
+        for number in 0..200usize {
+            let mut power = 1usize;
+            while power < number && base > 1 {
+                power *= base;
+            }
+            assert_eq!(tool::is_numbers_power(number, base), power == number);
+        }
+    }
     assert!(tool::need_redundant_backup(0));
     assert!(tool::need_redundant_backup(1));
     assert!(tool::need_redundant_backup(3 * 3 * 3));

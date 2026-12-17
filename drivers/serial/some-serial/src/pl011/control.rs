@@ -28,19 +28,47 @@ impl Pl011 {
         }
     }
 
+    /// Number of bytes occupied by the registers used by this driver.
+    pub const REGISTER_LEN: usize = core::mem::size_of::<Pl011Registers>();
+
+    /// Validates the integer bounds and alignment of a PL011 register window.
+    pub fn validate_window(address: usize, mapped_len: usize) -> Result<(), ConfigError> {
+        if address == 0
+            || !address.is_multiple_of(core::mem::align_of::<Pl011Registers>())
+            || mapped_len < Self::REGISTER_LEN
+            || address.checked_add(Self::REGISTER_LEN).is_none()
+        {
+            return Err(ConfigError::RegisterError);
+        }
+        Ok(())
+    }
+
+    /// Changes the register address without accessing hardware or resetting the UART.
+    ///
+    /// # Safety
+    /// The window must map the same physical UART with device attributes and
+    /// remain valid for subsequent accesses. The caller owns the UART
+    /// exclusively and no split or emergency endpoint may use the old window.
+    pub unsafe fn rebind_mmio(
+        &mut self,
+        base: NonNull<u8>,
+        mapped_len: usize,
+    ) -> Result<(), ConfigError> {
+        Self::validate_window(base.as_ptr() as usize, mapped_len)?;
+        self.base = Reg(base.cast());
+        Ok(())
+    }
+
     pub(super) fn registers(&self) -> &Pl011Registers {
         unsafe { &*self.base.0.as_ptr() }
     }
 
-    pub(super) fn current_baudrate(&self) -> u32 {
+    pub(super) fn current_baudrate(&self) -> Option<core::num::NonZeroU32> {
         let ibrd = self.registers().uartibrd.read(UARTIBRD::BAUD_DIVINT);
         let fbrd = self.registers().uartfbrd.read(UARTFBRD::BAUD_DIVFRAC);
-        let divisor = ibrd * 64 + fbrd;
-        if divisor == 0 {
-            0
-        } else {
-            self.clock_freq * 64 / (16 * divisor)
-        }
+        let divisor = u64::from(ibrd * 64 + fbrd) * 16;
+        let baudrate = (u64::from(self.clock_freq) * 64).checked_div(divisor)?;
+        core::num::NonZeroU32::new(u32::try_from(baudrate).ok()?)
     }
 
     /// 自动检测或确定合理的时钟频率
@@ -193,16 +221,6 @@ impl Pl011 {
         // 启用 FIFO
         self.registers().uartlcr_h.modify(UARTLCR_H::FEN::SET);
 
-        // 调试信息：输出 FIFO 配置
-        #[cfg(debug_assertions)]
-        {
-            let ifls = self.registers().uartifls.get();
-            let lcr_h = self.registers().uartlcr_h.get();
-            log::debug!("UART IFLS: 0x{:02x}, LCR_H: 0x{:02x}", ifls, lcr_h);
-            log::debug!("  FIFO enabled: {}", lcr_h & (1 << 4) != 0);
-            log::debug!("  RX trigger level: 1/8");
-            log::debug!("  TX trigger level: 1/2");
-        }
         self.registers().uartimsc.set(0); // 禁用所有中断
         // 启用 UART
         self.registers()

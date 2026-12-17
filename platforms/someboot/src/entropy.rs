@@ -1,4 +1,4 @@
-use kernutil::StaticCell;
+use crate::boot_cell::BootCell;
 
 #[derive(Clone, Copy)]
 struct BootEntropy {
@@ -12,10 +12,10 @@ enum BootEntropySource {
     FdtRngSeed,
 }
 
-static BOOT_ENTROPY: StaticCell<Option<BootEntropy>> = StaticCell::uninit();
+static BOOT_ENTROPY: BootCell<Option<BootEntropy>> = BootCell::new(None);
 
-pub(crate) fn capture() {
-    let entropy = select_boot_entropy(uefi_entropy(), crate::fdt::boot_entropy())
+pub(crate) fn capture(uefi_seed: Option<[u8; 32]>) {
+    let entropy = select_boot_entropy(uefi_seed, crate::fdt::boot_entropy())
         .map(|(seed, source)| BootEntropy { seed, source });
 
     match entropy {
@@ -27,12 +27,12 @@ pub(crate) fn capture() {
             source: BootEntropySource::FdtRngSeed,
             ..
         }) => println!("Boot entropy source: FDT /chosen/rng-seed"),
-        None => warn!("No trusted boot entropy source is available"),
+        None => println!("No trusted boot entropy source is available"),
     }
 
-    // SAFETY: primary_init_early runs once on the boot CPU before secondary
+    // SAFETY: prepare_primary runs once on the boot CPU before secondary
     // CPUs start, and this publication occurs before the MMU is enabled.
-    unsafe { BOOT_ENTROPY.init_single_core(entropy) };
+    unsafe { BOOT_ENTROPY.update(|captured| *captured = entropy) };
 }
 
 /// Returns the firmware-provided seed captured for this boot.
@@ -50,16 +50,6 @@ fn select_boot_entropy(
 ) -> Option<([u8; 32], BootEntropySource)> {
     uefi.map(|seed| (seed, BootEntropySource::UefiRng))
         .or_else(|| fdt.map(|seed| (seed, BootEntropySource::FdtRngSeed)))
-}
-
-#[cfg(efi)]
-fn uefi_entropy() -> Option<[u8; 32]> {
-    crate::efi_stub::boot_entropy()
-}
-
-#[cfg(not(efi))]
-fn uefi_entropy() -> Option<[u8; 32]> {
-    None
 }
 
 #[cfg(test)]

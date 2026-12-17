@@ -1,0 +1,9 @@
+board_type = "BallPick-Robot"
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4"
+timeout = 1200
+
+[[shell_check_steps]]
+shell_prefix = "zephyr:~$"
+shell_cmd = "run_task_switch"
+success_regex = ['(?m)^Bencher end\s*$']
+timeout = 900

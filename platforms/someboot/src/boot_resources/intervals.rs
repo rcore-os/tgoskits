@@ -10,13 +10,15 @@ struct Slot {
     generation: u64,
 }
 
-pub(super) struct Arenas {
-    pub resources: [ResourceSnapshot; MAX_RESOURCES],
+/// Bounded arena metadata prepared by the boot CPU and moved to the platform.
+pub struct BootResourceArena {
+    pub(super) resources: [ResourceSnapshot; MAX_RESOURCES],
     slots: [Slot; MAX_ALLOCATIONS],
     generation: u64,
 }
-impl Arenas {
-    pub const fn new() -> Self {
+impl BootResourceArena {
+    #[cfg(any(feature = "boot-resources", test))]
+    pub(super) const fn new() -> Self {
         Self {
             resources: [ResourceSnapshot {
                 id: 0,
@@ -34,7 +36,8 @@ impl Arenas {
         }
     }
 
-    pub fn restore(
+    #[cfg(any(test, all(efi, feature = "boot-resources")))]
+    pub(super) fn restore(
         &mut self,
         resources: &[ResourceSnapshot],
         live: &[AllocationSnapshot],
@@ -101,6 +104,7 @@ impl Arenas {
         Ok((index, self.generation))
     }
 
+    /// Reserves a physical range and returns its slot and generation.
     pub fn allocate(
         &mut self,
         id: ResourceId,
@@ -149,6 +153,7 @@ impl Arenas {
         }
     }
 
+    /// Releases the reservation identified by its slot and generation.
     pub fn release(&mut self, index: usize, generation: u64) -> Result<(), ResourceError> {
         let slot = self
             .slots
@@ -161,7 +166,12 @@ impl Arenas {
         Ok(())
     }
 
-    pub fn retire(&mut self, range: PhysicalRange) -> Option<PhysicalRange> {
+    /// Retires a range inherited from the previous image and returns its arena.
+    ///
+    /// # Safety
+    /// All owners and byte borrows of the inherited allocation must have ended.
+    /// A subsequent allocation may reuse this range immediately.
+    pub unsafe fn retire_transferred(&mut self, range: PhysicalRange) -> Option<PhysicalRange> {
         if let Some(slot) = self
             .slots
             .iter_mut()
@@ -178,8 +188,13 @@ impl Arenas {
         }
     }
 
-    #[cfg(any(test, all(efi, target_arch = "loongarch64", feature = "efi-handoff")))]
-    pub fn live(&self) -> [AllocationSnapshot; MAX_ALLOCATIONS] {
+    /// Returns the resource reservations transferred into this arena.
+    pub fn resources(&self) -> &[ResourceSnapshot; MAX_RESOURCES] {
+        &self.resources
+    }
+
+    /// Returns all live allocations, including inherited allocations.
+    pub fn live_allocations(&self) -> [AllocationSnapshot; MAX_ALLOCATIONS] {
         core::array::from_fn(|i| self.slots[i].allocation)
     }
 }
@@ -194,7 +209,7 @@ mod tests {
             range: PhysicalRange::new(4096, 256 * 4096),
             initialized: 3,
         };
-        let mut arenas = Arenas::new();
+        let mut arenas = BootResourceArena::new();
         arenas.restore(&[resource], &[]).unwrap();
         let (a, ai, ag) = arenas.allocate(ResourceId(1), 4096, 4096).unwrap();
         let (b, ..) = arenas.allocate(ResourceId(1), 4096, 4096).unwrap();
@@ -214,8 +229,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(arenas.allocate(ResourceId(1), 4096, 4096).unwrap().0, a);
-        assert!(arenas.retire(b).is_some());
-        assert!(arenas.retire(b).is_none());
+        // SAFETY: the test has no mappings or byte borrows of the inherited range.
+        unsafe {
+            assert!(arenas.retire_transferred(b).is_some());
+            assert!(arenas.retire_transferred(b).is_none());
+        }
         for _ in 1..MAX_ALLOCATIONS {
             arenas.allocate(ResourceId(1), 1, 1).unwrap();
         }
@@ -232,20 +250,27 @@ mod tests {
             arenas.allocate(ResourceId(1), 4096, 4096),
             Err(ResourceError::Unavailable)
         );
-        assert!(arenas.live().contains(&survivor));
+        assert!(arenas.live_allocations().contains(&survivor));
         let smaller = ResourceSnapshot {
             range: PhysicalRange::new(resource.range.start, 4096),
             initialized: 0,
             ..resource
         };
         arenas.restore(&[smaller], &[survivor]).unwrap();
-        assert!(arenas.live().contains(&survivor));
+        assert!(arenas.live_allocations().contains(&survivor));
         assert_eq!(
             arenas.allocate(ResourceId(1), 1, 1).unwrap().0,
             smaller.range
         );
-        arenas.retire(b);
-        assert!(!arenas.live().contains(&survivor));
-        assert!(arenas.retire(PhysicalRange::default()).is_none());
+        // SAFETY: neither range has any live mapping or byte borrow.
+        unsafe {
+            arenas.retire_transferred(b);
+            assert!(
+                arenas
+                    .retire_transferred(PhysicalRange::default())
+                    .is_none()
+            );
+        }
+        assert!(!arenas.live_allocations().contains(&survivor));
     }
 }

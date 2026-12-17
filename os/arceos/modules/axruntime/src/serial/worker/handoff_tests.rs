@@ -13,6 +13,7 @@ struct Wire {
     room: AtomicUsize,
     bytes: std::sync::Mutex<Vec<u8>>,
     rx: std::sync::Mutex<VecDeque<RxSample>>,
+    control_accesses: AtomicUsize,
 }
 
 struct Port(Arc<Wire>);
@@ -20,7 +21,9 @@ impl rdif_serial::UartPort for Port {
     fn startup(&mut self, _: &Config) -> Result<(), rdif_serial::ConfigError> {
         Ok(())
     }
-    fn shutdown(&mut self) {}
+    fn shutdown(&mut self) {
+        self.0.control_accesses.fetch_add(1, Ordering::Relaxed);
+    }
     fn set_config(&mut self, _: &Config) -> Result<(), rdif_serial::ConfigError> {
         Ok(())
     }
@@ -41,7 +44,9 @@ impl rdif_serial::UartPort for Port {
         true
     }
     fn mask(&mut self, _: SerialEventSet) {}
-    fn mask_all(&mut self) {}
+    fn mask_all(&mut self) {
+        self.0.control_accesses.fetch_add(1, Ordering::Relaxed);
+    }
     fn rearm(&mut self, _: SerialEventSet) -> SerialEventSet {
         SerialEventSet::empty()
     }
@@ -115,7 +120,8 @@ fn fixture() -> (SerialRuntimeHandle, SerialWorker, Arc<Wire>) {
             device_id: rdrive::DeviceId::new(),
             firmware_path: "probe".into(),
             alias_index: None,
-            paddr: 0,
+            paddr: 0x1000,
+            address: rdif_serial::SerialAddress::Mmio(0x1000),
             initial_baudrate: 115200,
             irq: None,
         },
@@ -143,6 +149,7 @@ fn fixture() -> (SerialRuntimeHandle, SerialWorker, Arc<Wire>) {
         tty_output_lock: Mutex::new(()),
         log_barriers: AtomicUsize::new(0),
         lifecycle: RuntimeLifecycle::new(),
+        startup_baudrate: AtomicU32::new(0),
         irq_handle: OnceLock::new(),
     });
     shared.set_started(true);
@@ -232,4 +239,51 @@ fn console_event_wait_rejects_stopped_and_foreign_subscriptions() {
         logs.wait_readable_until(|| false),
         Err(RuntimeError::SerialNotStarted),
     );
+}
+
+#[test]
+fn shutdown_only_accesses_a_started_uart() {
+    let (runtime, mut worker, wire) = fixture();
+    runtime.shared.set_started(false);
+    worker.shutdown_port();
+    assert_eq!(worker.discard_rx(), Err(RuntimeError::SerialNotStarted));
+    assert_eq!(worker.discard_tx(), Err(RuntimeError::SerialNotStarted));
+    assert_eq!(wire.control_accesses.load(Ordering::Relaxed), 0);
+
+    runtime.shared.set_started(true);
+    let meta = LogRecordMeta::print(0, None);
+    assert!(
+        runtime
+            .shared
+            .publish_log(0, meta, format_args!("queued before stop"))
+            .published()
+    );
+    worker.shutdown_port();
+    assert!(!runtime.shared.started());
+    assert_eq!(wire.control_accesses.load(Ordering::Relaxed), 2);
+    assert!(!worker.logs_serviceable());
+
+    worker.shutdown_port();
+    assert_eq!(wire.control_accesses.load(Ordering::Relaxed), 2);
+
+    worker
+        .start_port(PortStart::Configure(&Config::new()))
+        .unwrap();
+    wire.room.store(64, Ordering::Relaxed);
+    assert!(!worker.service_tx().blocked);
+    assert_eq!(*wire.bytes.lock().unwrap(), b"queued before stop");
+}
+
+#[test]
+fn restart_replaces_the_recorded_startup_baudrate() {
+    let (runtime, mut worker, _) = fixture();
+    for baudrate in [Some(115_200), Some(230_400), None] {
+        worker.shutdown_port();
+        let mut config = Config::new();
+        if let Some(baudrate) = baudrate {
+            config = config.baudrate(baudrate);
+        }
+        worker.start_port(PortStart::Configure(&config)).unwrap();
+        assert_eq!(runtime.startup_baudrate().map(NonZeroU32::get), baudrate);
+    }
 }

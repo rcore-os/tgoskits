@@ -1507,11 +1507,8 @@ else
     echo "FAIL_DETAIL: busybox_raidautorun (rc=$_rc)"; echo "$_t"; bb_case_fail
 fi
 
-# busybox_killall5 — the real SIGSTOP/SIGCONT job-control killall5 relies on is
-# verified safely (forked child, no effect on this suite) by the dedicated
-# test-job-control-stop case. Here we smoke the applet and reject "applet not
-# found" so an unregistered applet can't pass: running the real session-wide
-# SIGSTOP inside this suite would risk stopping the test harness itself.
+# The LTP waitpid tests cover stopping and resuming forked children.
+# Check the applet is available by invoking help so the test harness keeps running.
 bb_case_start "busybox_killall5"
 _t=$({ timeout 10 sh -c 'busybox killall5 -h 2>&1'; echo "EXIT:$?"; } 2>&1)
 _rc=$(printf '%s\n' "$_t" | sed -n 's/^EXIT://p')

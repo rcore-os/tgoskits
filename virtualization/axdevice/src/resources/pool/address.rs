@@ -33,6 +33,26 @@ impl ResourcePools {
         )
     }
 
+    /// Excludes one MMIO range from a single owner's automatic allocation.
+    ///
+    /// The range remains available to every other requester unless it is also
+    /// present in the global reserved ledger.
+    pub fn add_auto_mmio_exclusion_for_owner(
+        &mut self,
+        owner: &DeviceNodeId,
+        range: Range<u64>,
+    ) -> DeviceManagerResult {
+        let owner: String = owner.as_str().into();
+        insert_range(
+            self.addresses
+                .automatic_mmio_exclusions_for_owner
+                .entry(owner)
+                .or_default(),
+            range,
+            "owner automatic MMIO exclusion",
+        )
+    }
+
     /// Allows fixed MMIO requests inside `range`.
     pub fn allow_fixed_mmio(&mut self, range: Range<u64>) -> DeviceManagerResult {
         insert_range(&mut self.addresses.fixed.mmio, range, "fixed MMIO")
@@ -83,6 +103,13 @@ impl ResourcePools {
     pub(crate) fn auto_mmio_for_owner(&self, owner: &str) -> &[Range<u64>] {
         self.addresses
             .automatic_mmio_for_owner
+            .get(owner)
+            .map_or(&[], |ranges| ranges.as_slice())
+    }
+
+    pub(crate) fn auto_mmio_exclusions_for_owner(&self, owner: &str) -> &[Range<u64>] {
+        self.addresses
+            .automatic_mmio_exclusions_for_owner
             .get(owner)
             .map_or(&[], |ranges| ranges.as_slice())
     }

@@ -723,6 +723,13 @@ struct PidIdentityState {
     process_exit_event: Option<Arc<PollSet>>,
 }
 
+impl PidIdentityState {
+    fn has_public_process(&self) -> bool {
+        self.publication == PidIdentityPublication::Published
+            && self.process_lifecycle.is_publicly_resolvable()
+    }
+}
+
 pub(super) enum ProcessLifecycle {
     None,
     Live(Weak<ProcessData>),
@@ -1119,11 +1126,14 @@ impl PidIdentity {
         )
     }
 
+    /// Reports whether this identity has a published TGID, including an unreaped zombie.
+    pub(crate) fn has_public_process(&self) -> bool {
+        self.state.lock_irqsave().has_public_process()
+    }
+
     pub(crate) fn public_process(&self) -> StarryResult<Arc<Process>> {
         let state = self.state.lock_irqsave();
-        if state.publication == PidIdentityPublication::Published
-            && state.process_lifecycle.is_publicly_resolvable()
-        {
+        if state.has_public_process() {
             state.process.clone().ok_or(StarryError::BadState)
         } else {
             Err(StarryError::NoSuchProcess)

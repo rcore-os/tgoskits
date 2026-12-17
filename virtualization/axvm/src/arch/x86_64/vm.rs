@@ -10,7 +10,7 @@ use crate::{
     config::*,
     layout::*,
     vm::{
-        prepare::{device_plan::*, devices::*, vcpus::*, *},
+        prepare::{address_space::HostMappingInstall, device_plan::*, devices::*, vcpus::*, *},
         *,
     },
 };
@@ -31,12 +31,12 @@ impl X86_64Arch {
     pub(crate) fn create_vm_resources(
         config: &mut AxVMConfig,
         fw_cfg_payload: std::sync::Arc<axdevice::FwCfgPayloadSlot>,
+        vcpu_mappings: &[(usize, Option<usize>, usize)],
     ) -> AxVmResult<AxVMResources> {
         #[cfg(feature = "host-fs")]
         apply_host_serial(config)?;
         let device_plan = plan_devices(config, fw_cfg_payload)?;
-        let placements = config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();
-        let levels = guest_page_table_levels(&placements)?;
+        let levels = guest_page_table_levels(vcpu_mappings)?;
         let page_table = nested_paging::NestedPageTable::new(levels)?;
         AxVMResources::from_page_table(page_table, device_plan, |root_paddr| {
             let gpa_bits = match levels {
@@ -51,10 +51,11 @@ impl X86_64Arch {
     }
 
     pub(crate) fn init_vm(vm: &mut AxVM) -> AxVmResult {
-        let vm_id = vm.id();
+        let key = vm.key();
+        let vm_id = key.vm_id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
-            let placements = resources.vcpu_placements(config);
+            let placements = &resources.vcpu_placements;
             let devices = PreparedDevices::build_planned(resources, ports)?;
             let interrupt_controller = devices
                 .devices()
@@ -67,14 +68,29 @@ impl X86_64Arch {
                 .services()
                 .require::<X86InterruptDomainRuntimeKey>()?
                 .run_binding();
-            let mut vcpus = PreparedVcpus::create(vm_id, &placements, |placement| {
+            let mut vcpus = PreparedVcpus::create(vm_id, placements, |placement| {
                 Ok(X86VcpuCreateConfig::new(AxvmX86VlapicRuntime::new(
                     vm_id,
                     placement.id,
                     std::sync::Arc::clone(&binding),
                 )))
             })?;
-            resources.prepare_guest_address_space(vm_id, config, &ARCH_OWNED_REGIONS)?;
+            // Defer implicit mappings only if there are no explicit assignments.
+            let install = if config.pass_through_devices().is_empty()
+                && config.pass_through_addresses().is_empty()
+                && config.pass_through_ports().is_empty()
+            {
+                HostMappingInstall::OnFirstFault
+            } else {
+                HostMappingInstall::Immediate
+            };
+            resources.prepare_guest_address_space(
+                key,
+                config,
+                &ARCH_OWNED_REGIONS,
+                devices.devices(),
+                install,
+            )?;
             resources.map_arch_address_space()?;
             let intercepted_ports = resources.resolved_port_intercepts()?;
             let intercepted_mmio = resources.resolved_mmio_intercepts()?;
@@ -161,6 +177,19 @@ fn plan_devices(
         )
         .with_dependency(controller_id.clone()),
     ];
+    let ovmf = matches!(
+        config.boot_policy(),
+        GuestBootPolicy::AdjustKernelForBootProtocol {
+            protocol: axvmconfig::VMBootProtocol::Uefi,
+        }
+    );
+    if ovmf {
+        // Q35 has no virtual TPM. Keep firmware discovery off the host TPM.
+        nodes.push(DeviceNodeSpec::virtual_device(
+            DeviceNodeId::new("unassigned-tpm")?,
+            super::unassigned_mmio_model(0xfed4_0000, 0x1_0000),
+        ));
+    }
     for port in config.pass_through_ports() {
         let id = DeviceNodeId::new(std::format!("host-port-{:x}", port.base))?;
         nodes.push(DeviceNodeSpec::virtual_device(
@@ -177,13 +206,14 @@ fn plan_devices(
         &controller_id,
         axdevice_base::InterruptControllerId::new(0),
         Some(super::pci_config::host_key()),
+        None,
     )?;
     Ok(SimpleVmPlan::new(VmDevicePlan::with_pci_host_for_vm(
         config,
         nodes,
         &[],
         super::resource_pools::create(config)?,
-        super::pci_config::provider()?,
+        super::pci_config::provider(ovmf)?,
     )?))
 }
 
@@ -256,6 +286,7 @@ impl AxVMResources {
         if x86_requires_apic_access_page()? {
             let gpa = x86_apic_access_page_gpa()?;
             self.address_space
+                .lock_irqsave()
                 .map_linear(
                     gpa,
                     x86_apic_access_page_addr()?,

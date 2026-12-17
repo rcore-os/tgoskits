@@ -816,6 +816,27 @@ impl FileBackend {
             .is_some_and(|page| self.0.cache.is_page_cached(page))
     }
 
+    pub(crate) fn willneed_prefetch_lease(
+        &self,
+        range: VirtAddrRange,
+    ) -> Option<super::CachedFilePrefetchLease> {
+        if range.is_empty() {
+            return None;
+        }
+        let local_start = range.start.as_usize().checked_sub(self.0.start.as_usize())?;
+        let local_end = range.end.as_usize().checked_sub(self.0.start.as_usize())?;
+        let start_pn_u64 =
+            u64::from(self.0.offset_page).checked_add((local_start / PAGE_SIZE_4K) as u64)?;
+        let end_pn_u64 =
+            u64::from(self.0.offset_page).saturating_add(local_end.div_ceil(PAGE_SIZE_4K) as u64);
+        if start_pn_u64 >= u64::from(u32::MAX) {
+            return None;
+        }
+        let start_pn = start_pn_u64 as u32;
+        let end_pn = end_pn_u64.min(u64::from(u32::MAX)) as u32;
+        super::CachedFilePrefetchLease::new(self.0.cache.clone(), start_pn, end_pn)
+    }
+
     /// Byte offset into the backing file for a virtual address inside this
     /// mapping. Used by `madvise(MADV_REMOVE)` to punch a hole in the backing
     /// (`offset_page * PAGE + (va - mapping_start)`).

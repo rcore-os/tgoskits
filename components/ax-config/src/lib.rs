@@ -4,16 +4,16 @@
 //! TOML overlays never read files or modify process environment variables.
 
 pub mod boards;
+mod cpu_list;
 mod error;
-mod nohz;
 #[cfg(feature = "toml")]
 mod overlay;
 mod preset;
 mod runtime;
 mod schema;
 
+pub use cpu_list::LogicalCpuList;
 pub use error::ConfigError;
-pub use nohz::NoHzFullCpus;
 #[cfg(feature = "toml")]
 pub use overlay::{Overlay, OverlayControls, apply_overlay, parse_overlay};
 pub use preset::{Board, CommonDefaults, CommonPreset};

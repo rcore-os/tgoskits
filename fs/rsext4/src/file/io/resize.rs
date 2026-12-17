@@ -12,9 +12,7 @@ use super::{
     transaction::{
         MetadataTransactionStart, MetadataTransactionStep, finalize_restarted_inode_update,
     },
-    zero::{
-        ZeroedTail, restore_tail_on_error, zero_mapped_inode_tail, zero_mapped_inode_tail_with_undo,
-    },
+    zero::zero_mapped_inode_tail,
     *,
 };
 
@@ -101,11 +99,11 @@ pub fn truncate_inode<B: BlockIo>(
 /// Finishes a shrink that published its new size and orphan record but whose
 /// zeroing or block removal has not completed.
 ///
-/// A restarted shrink can stop there: the commit of its new size may fail,
-/// it may yield for journal space, or zeroing its EOF tail or a later
-/// removal step may fail. The file then has its new size but may still map
-/// blocks past it, and its EOF block may still hold old bytes past it if the
-/// zeroing never reached the device.
+/// A shrink can stop there: the commit of its new size may fail, it may
+/// yield for journal space, or zeroing its EOF tail or a later removal step
+/// may fail. The file then has its new size but may still map blocks past
+/// it, and its EOF block may still hold old bytes past it if the zeroing
+/// never reached the device.
 /// The inode stays in `pending_shrinks` until the shrink finishes, whether
 /// it is still linked or only held open. Orphan recovery finishes it at the
 /// next mount. On a mounted filesystem, truncate, writes that grow the file,
@@ -239,24 +237,17 @@ fn truncate_inode_mapping<B: BlockIo>(
                 u64::from(u32::MAX) + 1,
                 &removal,
             )?;
+            let published = publish_truncate_before_zeroing(
+                device,
+                fs,
+                inode_num,
+                &mut inode,
+                truncate_size,
+                purpose,
+                restart_limit.is_some(),
+            )?;
+            zero_mapped_inode_tail(device, fs, inode_num, &mut inode, truncate_size)?;
             if let Some(credit_limit) = restart_limit {
-                // A restarted shrink commits in several transactions, so it
-                // cannot roll the tail back with them. For a user truncate
-                // the tail is zeroed only after the new size and the orphan
-                // record have committed: before that, a failure or a crash
-                // leaves the old size with its tail intact, and after it,
-                // the old bytes past the new size must never come back: a
-                // failed zeroing is not undone, orphan recovery zeroes the
-                // tail after a crash, and on a mounted filesystem a later
-                // truncate, growing write, preallocation or hole punch
-                // finishes the shrink first, even after the inode loses its
-                // last name.
-                // Recovery and reap shrink an inode whose size is already
-                // published.
-                if purpose == TruncatePurpose::UserResize {
-                    begin_restarted_truncate(device, fs, inode_num, &mut inode, truncate_size)?;
-                }
-                zero_mapped_inode_tail(device, fs, inode_num, &mut inode, truncate_size)?;
                 remove_extent_mapping_with_restarts(
                     device,
                     fs,
@@ -266,31 +257,19 @@ fn truncate_inode_mapping<B: BlockIo>(
                     u64::from(u32::MAX) + 1,
                     credit_limit,
                 )?;
-                return if purpose == TruncatePurpose::UserResize {
-                    finish_orphaned_truncate(device, fs, inode_num)
-                } else {
+                if !published {
                     inode.i_size_lo = truncate_size as u32;
                     inode.i_size_high = (truncate_size >> 32) as u32;
-                    finalize_restarted_inode_update(
+                    return finalize_restarted_inode_update(
                         device,
                         fs,
                         inode_num,
                         &mut inode,
                         Ext4InodeMetadataUpdate::truncate_access(),
-                    )
-                };
+                    );
+                }
             } else {
-                // One transaction carries the whole shrink and rolls back on
-                // failure, so a user shrink puts the zeroed tail back with it.
-                let zeroed_tail = zero_single_transaction_tail(
-                    device,
-                    fs,
-                    inode_num,
-                    &mut inode,
-                    truncate_size,
-                    purpose,
-                )?;
-                let result = commit_extent_mapping_removal(
+                commit_extent_mapping_removal(
                     device,
                     fs,
                     inode_num,
@@ -301,9 +280,12 @@ fn truncate_inode_mapping<B: BlockIo>(
                         start: MetadataTransactionStart::Join,
                         payload: removal,
                     },
-                );
-                return restore_tail_on_error(device, fs, zeroed_tail, result);
+                )?;
+                if !published {
+                    return Ok(());
+                }
             }
+            return finish_orphaned_truncate(device, fs, inode_num);
         }
 
         inode.i_size_lo = (truncate_size & 0xffff_ffff) as u32;
@@ -331,13 +313,17 @@ fn truncate_inode_mapping<B: BlockIo>(
     // Linux zeros the retained partial EOF block before detaching later
     // mappings. A corrupt hidden branch therefore still fails during the plan
     // preflight before any data or metadata is changed.
+    let published = publish_truncate_before_zeroing(
+        device,
+        fs,
+        inode_num,
+        &mut inode,
+        truncate_size,
+        purpose,
+        restart_limit.is_some(),
+    )?;
+    zero_mapped_inode_tail(device, fs, inode_num, &mut inode, truncate_size)?;
     if let Some(credit_limit) = restart_limit {
-        // As for extents: a user truncate zeroes the tail only after the new
-        // size and the orphan record have committed.
-        if purpose == TruncatePurpose::UserResize {
-            begin_restarted_truncate(device, fs, inode_num, &mut inode, truncate_size)?;
-        }
-        zero_mapped_inode_tail(device, fs, inode_num, &mut inode, truncate_size)?;
         remove_legacy_mapping_with_restarts(
             device,
             fs,
@@ -347,29 +333,19 @@ fn truncate_inode_mapping<B: BlockIo>(
             u64::from(u32::MAX) + 1,
             credit_limit,
         )?;
-        if purpose == TruncatePurpose::UserResize {
-            finish_orphaned_truncate(device, fs, inode_num)
-        } else {
+        if !published {
             inode.i_size_lo = truncate_size as u32;
             inode.i_size_high = (truncate_size >> 32) as u32;
-            finalize_restarted_inode_update(
+            return finalize_restarted_inode_update(
                 device,
                 fs,
                 inode_num,
                 &mut inode,
                 Ext4InodeMetadataUpdate::truncate_access(),
-            )
+            );
         }
     } else {
-        let zeroed_tail = zero_single_transaction_tail(
-            device,
-            fs,
-            inode_num,
-            &mut inode,
-            truncate_size,
-            purpose,
-        )?;
-        let result = commit_legacy_mapping_removal(
+        commit_legacy_mapping_removal(
             device,
             fs,
             inode_num,
@@ -380,9 +356,12 @@ fn truncate_inode_mapping<B: BlockIo>(
                 start: MetadataTransactionStart::Join,
                 payload: transaction,
             },
-        );
-        restore_tail_on_error(device, fs, zeroed_tail, result)
+        )?;
+        if !published {
+            return Ok(());
+        }
     }
+    finish_orphaned_truncate(device, fs, inode_num)
 }
 
 pub fn truncate<B: BlockIo>(
@@ -402,25 +381,38 @@ pub fn truncate<B: BlockIo>(
     truncate_inode(device, fs, inode_num, truncate_size)
 }
 
-/// Publishes the new size and the orphan record of a restarted shrink and
-/// commits them.
+/// Publishes and commits the new size and an orphan record before a user
+/// shrink zeroes its EOF tail or detaches its mappings in more than one
+/// transaction, and returns whether it did.
 ///
-/// The caller zeroes the retained EOF tail only after this returns. Without
-/// the commit, these updates would stay in the running transaction for the
-/// first removal step to join, and a failure or a crash before that
-/// transaction committed would bring back the old size over a zeroed tail.
-/// Once this succeeds, orphan recovery finishes the shrink and zeroes the
-/// tail after a crash. The inode enters `pending_shrinks` before the commit,
-/// with the new size, so a failed commit leaves it pending, and
-/// `commit_published_shrink` commits the new size before anything finishes
-/// the shrink.
-fn begin_restarted_truncate<B: BlockIo>(
+/// The tail is zeroed in place, outside any transaction, so a rollback or a
+/// journal recovery cannot bring it back. Committing first orders it: before
+/// this commit, a failure or a crash leaves the old size over an intact tail.
+/// The inode enters `pending_shrinks` with the new size, before this commit,
+/// and stays there until the shrink finishes: a failed commit leaves the
+/// new size in the running transaction, and `commit_published_shrink`
+/// commits it before anything finishes the shrink; a failed zeroing is not
+/// undone, orphan recovery finishes the shrink after a crash, and on a
+/// mounted filesystem a later truncate, growing write, preallocation or hole
+/// punch finishes it first, even after the inode loses its last name. Without
+/// the commit, these updates would stay in the running transaction, and a
+/// failed or interrupted commit of that transaction would bring back the old
+/// size over a zeroed tail. A shrink to a block boundary that fits in one
+/// transaction zeroes nothing and needs neither. Orphan recovery and the final
+/// reap shrink an inode whose size is already on disk.
+fn publish_truncate_before_zeroing<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
     inode_num: InodeNumber,
     inode: &mut Ext4Inode,
     truncate_size: u64,
-) -> Ext4Result<()> {
+    purpose: TruncatePurpose,
+    restarts: bool,
+) -> Ext4Result<bool> {
+    let zeroes_tail = !truncate_size.is_multiple_of(fs.block_size() as u64);
+    if purpose != TruncatePurpose::UserResize || !(restarts || zeroes_tail) {
+        return Ok(false);
+    }
     let original_inode = *inode;
     let updated = fs.with_metadata_transaction(device, 2, |fs, device| {
         // A failure in this transaction restores the set with the rest of
@@ -444,28 +436,8 @@ fn begin_restarted_truncate<B: BlockIo>(
         Ok(updated)
     })?;
     *inode = updated;
-    device.commit()
-}
-
-/// Zeroes the retained EOF tail of a shrink that commits in one transaction,
-/// and returns the bytes to put back if that transaction fails.
-///
-/// Only a user shrink can be rolled back to its old size. Orphan recovery
-/// and the final reap shrink an inode whose new size is already on disk, so
-/// a failure there must leave the tail zeroed rather than bring it back.
-fn zero_single_transaction_tail<B: BlockIo>(
-    device: &mut Jbd2Dev<B>,
-    fs: &mut Ext4FileSystem,
-    inode_num: InodeNumber,
-    inode: &mut Ext4Inode,
-    truncate_size: u64,
-    purpose: TruncatePurpose,
-) -> Ext4Result<Option<ZeroedTail>> {
-    if purpose == TruncatePurpose::UserResize {
-        return zero_mapped_inode_tail_with_undo(device, fs, inode_num, inode, truncate_size);
-    }
-    zero_mapped_inode_tail(device, fs, inode_num, inode, truncate_size)?;
-    Ok(None)
+    device.commit()?;
+    Ok(true)
 }
 
 /// Commits the running transaction before a pending shrink is finished.

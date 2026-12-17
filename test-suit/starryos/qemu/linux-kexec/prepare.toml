@@ -1,0 +1,1 @@
+host_prepare = ["python3", "test-suit/starryos/qemu/linux-kexec/prepare.py"]

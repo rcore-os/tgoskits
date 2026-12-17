@@ -4,7 +4,7 @@ use core::time::Duration;
 use ax_io::{Seek, SeekFrom};
 use axfs_ng_vfs::{
     FileRangeOperation, Location, Metadata, MetadataUpdate, NodePermission, NodeType,
-    PreallocationMode, VfsError, VfsResult,
+    PinnedLocation, PreallocationMode, VfsError, VfsResult,
 };
 
 use crate::{
@@ -190,7 +190,8 @@ pub struct File {
 impl File {
     pub fn open(path: &str, opts: &OpenOptions) -> VfsResult<Self> {
         let fs_context = current_fs_context();
-        let inner = opts.to_core().open(&fs_context.lock(), path)?;
+        let context = fs_context.lock().clone();
+        let inner = opts.to_core().open(&context, path)?;
         Ok(Self {
             inner: inner.into_file()?,
         })
@@ -263,7 +264,7 @@ pub enum OpenEntry {
 
 /// Immutable, cloneable handle to an open VFS directory.
 #[derive(Clone)]
-pub struct DirHandle(Location);
+pub struct DirHandle(PinnedLocation);
 
 impl DirHandle {
     pub(crate) fn location(&self) -> &Location {
@@ -283,12 +284,12 @@ pub fn open_at(
     let result = crate::api::with_at_context(dir, path, |ctx| core_opts.open(ctx, path))?;
     match result {
         OpenResult::File(inner) => Ok(OpenEntry::File(File { inner })),
-        OpenResult::Dir(location) => Ok(OpenEntry::Directory(Directory::from_location(location)?)),
+        OpenResult::Dir(location) => Ok(OpenEntry::Directory(Directory::from_pinned(location)?)),
     }
 }
 
 pub struct Directory {
-    location: Location,
+    location: PinnedLocation,
     entries: Vec<DirEntry>,
     cursor: usize,
 }
@@ -304,14 +305,19 @@ impl Directory {
         {
             return Err(VfsError::InvalidInput);
         }
-        let location = current_fs_context().lock().resolve(path)?;
-        Self::from_location(location)
+        let context = current_fs_context().lock().clone();
+        let mut options = opts.to_core();
+        options.directory(true);
+        match options.open(&context, path)? {
+            OpenResult::Dir(pin) => Self::from_pinned(pin),
+            OpenResult::File(_) => Err(VfsError::NotADirectory),
+        }
     }
 
-    pub(crate) fn from_location(location: Location) -> VfsResult<Self> {
+    pub(crate) fn from_pinned(location: PinnedLocation) -> VfsResult<Self> {
         location.check_is_dir()?;
         let mut entries = Vec::new();
-        for entry in ReadDir::from_location(location.clone())? {
+        for entry in ReadDir::from_location(location.location().clone())? {
             let entry = entry?;
             entries.push(DirEntry {
                 name: entry.name,
@@ -440,8 +446,11 @@ mod directory_tests {
         }
     }
 
-    fn test_location() -> Location {
-        axfs_ng_vfs::Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location()
+    fn test_location() -> PinnedLocation {
+        PinnedLocation::new(
+            axfs_ng_vfs::Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location(),
+        )
+        .unwrap()
     }
 
     #[test]

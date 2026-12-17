@@ -169,6 +169,22 @@ impl ArmVcpu {
         }
     }
 
+    /// Allows hardware WFI only while the guest can wake without the emulated
+    /// physical timer. Programming CNTP traps before a new entry can sleep.
+    pub(in crate::arch::aarch64) fn configure_timer_wait(
+        &mut self,
+        allow_native_wait: bool,
+    ) -> ArmVcpuResult {
+        let trap = !allow_native_wait || self.timer_snapshot()?.needs_physical_timer_wakeup();
+        let twi = HCR_EL2::TWI::SET.value;
+        if trap {
+            self.machine.system.hcr_el2 |= twi;
+        } else {
+            self.machine.system.hcr_el2 &= !twi;
+        }
+        Ok(())
+    }
+
     /// Binds this vCPU to the current physical CPU.
     pub fn bind(&mut self) -> ArmVcpuResult {
         Ok(())
@@ -273,7 +289,7 @@ impl ArmVcpu {
 
         let result = match exit.kind {
             TrapKind::Synchronous => {
-                handle_exception_sync(&mut self.machine.context, &self.machine.system, &exit)
+                handle_exception_sync(&mut self.machine.context, &mut self.machine.system, &exit)
             }
             _ => panic!("Unhandled exception {:?}", exit.kind),
         };

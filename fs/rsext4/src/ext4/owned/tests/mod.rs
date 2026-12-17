@@ -15,6 +15,7 @@ mod inode_load;
 #[cfg(feature = "USE_MULTILEVEL_CACHE")]
 mod inode_writeback;
 mod metadata;
+mod namespace;
 mod pending_shrink;
 mod read;
 mod split_power_loss;
@@ -84,6 +85,7 @@ impl BlockIo for MemoryDevice {
     }
 
     fn write(&mut self, buffer: &[u8], sector: SectorId, count: u32) -> Ext4Result<()> {
+        namespace::observe_write(false)?;
         write::observe_write(buffer.len())?;
         pending_shrink::observe_write(sector, count)?;
         let range = Self::transfer_range(sector, count, buffer.len())?;
@@ -93,7 +95,7 @@ impl BlockIo for MemoryDevice {
             .get_mut(range)
             .ok_or_else(Ext4Error::invalid_input)?
             .copy_from_slice(buffer);
-        Ok(())
+        namespace::observe_write(true)
     }
 
     fn geometry(&self) -> DeviceGeometry {
@@ -109,11 +111,11 @@ impl BlockIo for MemoryDevice {
     }
 
     fn flush(&mut self) -> Ext4Result<()> {
-        Ok(())
+        namespace::observe_flush()
     }
 
     fn barrier(&mut self) -> Ext4Result<()> {
-        Ok(())
+        namespace::observe_flush()
     }
 }
 
@@ -128,6 +130,7 @@ struct TestClock;
 
 impl Clock for TestClock {
     fn now(&self) -> Ext4Result<Ext4Timestamp> {
+        namespace::observe_clock()?;
         Ok(pending_shrink::clock_time())
     }
 }

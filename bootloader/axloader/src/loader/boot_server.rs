@@ -11,12 +11,8 @@ use httpboot_protocol::{
     DeviceBootJob, DeviceBootStatus, DeviceOperationError, LoaderHardwareInfo,
     MAX_HTTP_BOOT_INITRAMFS_BYTES, MacAddress,
 };
-use someboot::{
-    boot_resources::PhysicalRange,
-    handoff::{HandoffSpec, PreparedHandoff},
-};
 
-use super::elf_loader;
+use super::{elf_loader, execution::BootExecution};
 
 pub struct BootServer {
     epoch: String,
@@ -25,11 +21,6 @@ pub struct BootServer {
     hardware: LoaderHardwareInfo,
     jobs: BootJobStore,
     pub serial: Rc<RefCell<httpboot_protocol::LoaderSerialStatus>>,
-}
-
-pub struct BootExecution {
-    pub elf: elf_loader::LoadedElf,
-    pub handoff: PreparedHandoff,
 }
 
 impl BootServer {
@@ -154,21 +145,12 @@ impl BootServer {
 fn load_execution(job: &BootJob) -> Result<BootExecution, DeviceOperationError> {
     let bytes = job.kernel().expect("prepare checked kernel presence");
     let elf = elf_loader::load_elf(bytes).map_err(|error| error.device_error())?;
-    let handoff = PreparedHandoff::prepare(
-        HandoffSpec {
-            preserve: &[],
-            image: PhysicalRange::new(elf.load_addr, elf.load_end - elf.load_addr),
-            cmdline: job.manifest().cmdline.as_deref(),
-            initramfs: job.initramfs(),
-            metadata: None,
+    BootExecution::prepare(elf, job.manifest().cmdline.as_deref(), job.initramfs()).map_err(
+        |error| {
+            operation_error(
+                "handoff_prepare_failed",
+                format!("EFI handoff preparation failed: {error}"),
+            )
         },
-        None,
     )
-    .map_err(|error| {
-        operation_error(
-            "handoff_prepare_failed",
-            format!("EFI handoff preparation failed: {error}"),
-        )
-    })?;
-    Ok(BootExecution { elf, handoff })
 }

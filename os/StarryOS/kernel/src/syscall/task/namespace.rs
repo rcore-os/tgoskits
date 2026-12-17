@@ -4,7 +4,7 @@ use core::ops::DerefMut;
 use ax_fs_ng::{FS_CONTEXT, FsContextScope, exclusive_fs_context};
 use linux_raw_sys::general::{
     CLONE_FILES, CLONE_FS, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
-    CLONE_NEWUSER, CLONE_NEWUTS,
+    CLONE_NEWUSER, CLONE_NEWUTS, O_PATH,
 };
 
 use crate::{
@@ -40,7 +40,9 @@ fn join_mount_namespace(
     if !thread.cred().has_cap_sys_chroot() {
         return Err(StarryError::OperationNotPermitted);
     }
-    exclusive_fs_context()?.lock().set_mount_namespace(namespace)?;
+    exclusive_fs_context()?
+        .lock()
+        .set_mount_namespace(namespace)?;
     thread.proc_data.set_root_path("/".into());
     thread.proc_data.set_cwd_path("/".into());
     Ok(())
@@ -170,33 +172,36 @@ pub fn sys_unshare(current: &crate::task::UserTaskRef, flags: usize) -> crate::S
 ///
 /// # Errors
 ///
-/// * `EBADF` — `fd` is not a valid file descriptor or not a namespace fd
-/// * `EINVAL` — `nstype` does not match the namespace type, or multi-threaded
-///   process attempts to change PID namespace
+/// * `EBADF` — `fd` is not a valid file descriptor
+/// * `EINVAL` — `fd` refers to neither a namespace nor a process, `nstype` does
+///   not match the namespace type, or a multi-threaded process attempts to change PID namespace
 /// * `EPERM` — insufficient privileges (e.g. user namespace restrictions)
 pub fn sys_setns(
     current: &crate::task::UserTaskRef,
     fd: u32,
     nstype: u32,
 ) -> crate::StarryResult<isize> {
+    // Linux fdget() excludes path-only handles before checking the namespace
+    // type. Inspect the same open description that will be used below.
+    let file_like = get_file_like(fd as i32)?;
+    if file_like.open_flags() & O_PATH != 0 {
+        return Err(StarryError::BadFileDescriptor);
+    }
     if nstype != 0 && nstype & !SUPPORTED_SETNS_FLAGS != 0 {
         warn!("sys_setns: unsupported nstype {:#x}", nstype);
         return Err(StarryError::InvalidInput);
     }
 
-    let file_like = get_file_like(fd as i32)?;
-
-    // ── 方式一: NsFd (from /proc/<pid>/ns/<type>) ────────────────────
+    // Namespace descriptors and pidfds have distinct flag rules.
     if let Some(nsfd) = file_like.downcast_ref::<NsFd>() {
         return setns_via_nsfd(current, nsfd, nstype);
     }
 
-    // ── 方式二: PidFd (from pidfd_open) ─────────────────────────────
     if let Some(pidfd) = file_like.downcast_ref::<PidFd>() {
         return setns_via_pidfd(current, pidfd, nstype);
     }
 
-    Err(StarryError::BadFileDescriptor)
+    Err(StarryError::InvalidInput)
 }
 
 /// setns via an NsFd (from `/proc/<pid>/ns/<type>`).
