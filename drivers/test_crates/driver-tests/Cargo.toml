@@ -23,7 +23,7 @@ rdif-serial = { path = "../../interface/rdif-serial" }
 rdrive = { path = "../../rdrive" }
 rockchip-soc = { path = "../../soc/rockchip/rockchip-soc" }
 some-serial = { path = "../../serial/some-serial" }
-num-align = "0.1.0"
+num-align.workspace = true
 
 # These bare-test cases stay disabled by default. To run one manually, add the
 # required bare-test dependency in this test crate and enable the matching

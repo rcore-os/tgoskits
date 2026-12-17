@@ -2,7 +2,7 @@
 
 use axvm_types::AccessWidth;
 
-use super::{QueuedDelivery, RedistributorState, stage_delivery};
+use super::{QueuedDelivery, VcpuInterruptState, stage_delivery};
 use crate::{
     IntId, InterruptRecord, Priority, RegisterRegion, TriggerMode, VgicError, VgicResult,
     controller::ControllerConfig as GicV3Config,
@@ -14,7 +14,7 @@ use crate::{
     },
 };
 
-impl RedistributorState {
+impl VcpuInterruptState {
     pub(crate) fn read_private_register(
         &self,
         offset: u64,
@@ -130,21 +130,35 @@ impl RedistributorState {
                     return Ok(false);
                 }
                 self.lpis_enabled = value & 1 != 0;
-                for interrupt in self.lpis.iter_mut() {
-                    interrupt.set_enabled(self.lpis_enabled);
-                }
-                // Stage each newly deliverable LPI directly into the
-                // preallocated queue; the field-disjoint core keeps this
-                // allocation-free while the records are still borrowed.
-                for interrupt in self.lpis.iter() {
-                    if interrupt.deliverable() {
+                for index in 0..self.lpis.len() {
+                    let (lpi, handle) = &self.lpis[index];
+                    let lpi = *lpi;
+                    let mut record = handle.lock_irqsave();
+                    if self.lpis_enabled
+                        && record.target == self.vcpu
+                        && record.interrupt.deliverable()
+                    {
                         stage_delivery(
-                            &mut self.queued_deliveries,
+                            &mut self.deliveries,
                             &mut self.cpu_interface,
                             self.vcpu,
-                            self.physical_delivery_reserve,
-                            QueuedDelivery::software(interrupt.intid(), TriggerMode::Edge),
+                            QueuedDelivery::software(IntId::Lpi(lpi), TriggerMode::Edge),
+                            record.interrupt.priority(),
                         )?;
+                        record.owner = Some(self.vcpu);
+                        staged = true;
+                    } else if !self.lpis_enabled && record.owner == Some(self.vcpu) {
+                        let intid = IntId::Lpi(lpi);
+                        if self
+                            .deliveries
+                            .get(intid)
+                            .is_some_and(QueuedDelivery::is_pending_non_active)
+                        {
+                            self.deliveries.remove(intid);
+                            record.interrupt.cancel_inflight();
+                            record.owner = None;
+                        }
+                        // A live LR is checked against EnableLPIs at fold.
                         staged = true;
                     }
                 }
@@ -315,11 +329,11 @@ impl RedistributorState {
             if self.private_interrupts[bit].deliverable() {
                 let trigger = self.private_interrupts[bit].trigger();
                 stage_delivery(
-                    &mut self.queued_deliveries,
+                    &mut self.deliveries,
                     &mut self.cpu_interface,
                     self.vcpu,
-                    self.physical_delivery_reserve,
                     QueuedDelivery::software(intid, trigger),
+                    self.private_interrupts[bit].priority(),
                 )?;
                 staged = true;
             }
@@ -358,8 +372,10 @@ impl RedistributorState {
         for byte in 0..width.size() {
             let raw = first + byte;
             if config.guest_private_interrupt_mask() & (1 << raw) != 0 {
-                self.private_interrupts[raw]
-                    .set_priority(Priority::new((value >> (byte * 8)) as u8));
+                let priority = Priority::new((value >> (byte * 8)) as u8);
+                let intid = self.private_interrupts[raw].intid();
+                self.private_interrupts[raw].set_priority(priority);
+                self.update_pending_priority(intid, priority);
             }
         }
         Ok(())

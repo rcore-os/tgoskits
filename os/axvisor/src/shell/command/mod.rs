@@ -536,6 +536,11 @@ pub fn handle_builtin_commands(input: &str, history: Option<&mut CommandHistory>
     };
 
     match tokens.as_slice() {
+        #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+        [command, args @ ..] if command == "rt-trace" => {
+            trace_capture(args);
+            true
+        }
         [command, ..] if command == "history" => {
             match history {
                 Some(history) => history::handle_history_command(&tokens, history),
@@ -565,6 +570,45 @@ pub fn handle_builtin_commands(input: &str, history: Option<&mut CommandHistory>
     }
 }
 
+#[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+fn trace_capture(args: &[String]) {
+    use ax_std::os::arceos::modules::ax_runtime::rt_trace;
+    use std::io::{BufWriter, Write};
+
+    let write_capture = |path: &str| -> std::io::Result<()> {
+        let records = rt_trace::stop();
+        let mut file = BufWriter::new(std::fs::File::create(path)?);
+        writeln!(file, "counter_hz {}", rt_trace::frequency())?;
+        for cpu in records {
+            writeln!(
+                file,
+                "cpu {} overwritten {} suppressed {}",
+                cpu.cpu, cpu.overwritten, cpu.suppressed
+            )?;
+            for record in cpu.records {
+                writeln!(
+                    file,
+                    "{} {:?} {} {} {}",
+                    record.counter, record.event, record.a, record.b, record.elapsed
+                )?;
+            }
+        }
+        file.flush()
+    };
+    match args {
+        [start] if start == "start" => rt_trace::start(0),
+        [start, threshold] if start == "start" => match threshold.parse::<u64>() {
+            Ok(us) => rt_trace::start(us.saturating_mul(rt_trace::frequency()) / 1_000_000),
+            Err(_) => println!("rt-trace: threshold must be an integer in microseconds"),
+        },
+        [stop, path] if stop == "stop" => match write_capture(path) {
+            Ok(()) => println!("rt-trace: saved to {path}"),
+            Err(error) => println!("rt-trace: {error}"),
+        },
+        _ => println!("Usage: rt-trace start [threshold-us] | rt-trace stop <file>"),
+    }
+}
+
 pub fn show_available_commands() {
     println!("ArceOS Shell - Available Commands:");
     println!();
@@ -587,6 +631,8 @@ pub fn show_available_commands() {
     println!("  help <command>  Show help for a specific command");
     println!("  clear           Clear the screen");
     println!("  exit/quit       Exit the shell");
+    #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+    println!("  rt-trace        Capture per-CPU timing events to a file");
     println!();
     println!("Tip: Use 'help <command>' to see detailed usage of a command");
 }

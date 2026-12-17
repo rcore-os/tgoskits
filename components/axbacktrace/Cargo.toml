@@ -13,7 +13,7 @@ license = "Apache-2.0"
 alloc = []
 
 [dependencies]
-cfg-if = "1"
+cfg-if.workspace = true
 ax-lazyinit.workspace = true
 
 
