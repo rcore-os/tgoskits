@@ -238,7 +238,10 @@ fn recv_impl(
     debug!("sys_recv <= fd: {fd}, flags: {flags}");
 
     if let Ok(packet) = PacketSocket::from_fd(fd) {
-        let (recv, from) = packet.recv_packet(&mut dst)?;
+        let (recv, from, truncated) = packet.recv_packet(&mut dst)?;
+        // Capacity truncation raises MSG_TRUNC in `msg_flags`, matching the
+        // netlink branch below and Linux `packet_recvmsg`.
+        *truncated_out = truncated;
         let name_len = if let Some(name) = name {
             let mut len = name.capacity.read(current)?;
             from.write_to_user(current, name.addr, &mut len)?;
