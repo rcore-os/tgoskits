@@ -312,8 +312,13 @@ pub fn reap_unlinked_inode<B: BlockIo>(
 /// Effect on the named slot, independent from later orphan cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoveEffect {
+    /// No directory entry was removed from the slot.
     Unchanged,
+    /// The selected name was removed; the outcome records the inode and its
+    /// remaining link count.
     Removed(UnlinkOutcome),
+    /// Editing began, but a journal abort makes rollback unprovable, so the
+    /// slot state is unknown.
     Indeterminate,
 }
 

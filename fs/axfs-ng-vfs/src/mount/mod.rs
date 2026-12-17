@@ -1517,8 +1517,17 @@ impl Location {
 /// Display information for a held location, independent of current name lookup.
 #[derive(Debug)]
 pub struct LocationPath {
+    /// Path spelling built from stored parent and mount links without resolving names.
+    ///
+    /// Without a root this is the absolute path. With a root it is the visible
+    /// absolute path within that root, or the absolute fallback when `unreachable`
+    /// is true.
     pub path: PathBuf,
+    /// Whether the held entry has been disconnected from its directory binding.
     pub deleted: bool,
+    /// Whether the location could not be expressed within the supplied root.
+    ///
+    /// When true, `path` is the absolute fallback spelling. Always false without a root.
     pub unreachable: bool,
 }
 

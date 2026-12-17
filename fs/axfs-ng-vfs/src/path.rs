@@ -38,7 +38,7 @@ impl<'a> ValidatedName<'a> {
 
 /// A single component of a [`Path`].
 ///
-/// This corresponds to [`std::path::Component`].
+/// This corresponds to [`std::path::Component`](https://doc.rust-lang.org/std/path/enum.Component.html).
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub enum Component<'a> {
     /// The root directory marker, `/`.
@@ -168,7 +168,7 @@ impl<'a> DoubleEndedIterator for Components<'a> {
 
 /// A slice of path (akin to [`str`]).
 ///
-/// Different from [`std::path::Path`], this type is always
+/// Different from [`std::path::Path`](https://doc.rust-lang.org/std/path/struct.Path.html), this type is always
 /// UTF-8 encoded.
 #[derive(Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Path {
@@ -347,7 +347,7 @@ impl_as_ref!(str, String);
 
 /// An owned, mutable [`Path`] (akin to [`String`]).
 ///
-/// Different from [`std::path::PathBuf`], this type is always
+/// Different from [`std::path::PathBuf`](https://doc.rust-lang.org/std/path/struct.PathBuf.html), this type is always
 /// UTF-8 encoded.
 #[derive(Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PathBuf {

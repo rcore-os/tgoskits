@@ -71,13 +71,19 @@ impl Default for RenameOptions {
 /// The namespace transition committed by the core rename transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RenameEffect {
+    /// No namespace transition was committed.
     #[default]
     Unchanged,
+    /// The source entry was moved to the target name.
     Moved {
+        /// Inode number of the moved source entry.
         source: InodeNumber,
     },
+    /// The source and target entries were exchanged.
     Exchanged {
+        /// Inode number that occupied the source name before the exchange.
         source: InodeNumber,
+        /// Inode number that occupied the target name before the exchange.
         target: InodeNumber,
     },
 }
@@ -96,7 +102,10 @@ pub struct RenameOutcome {
 /// Confirmed rename evidence, or loss of certainty about the two names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenameMutationEffect {
+    /// The rename outcome is known, including a proven unchanged result.
     Known(RenameOutcome),
+    /// Editing began, but a journal abort makes rollback unprovable, so the
+    /// final names are unknown.
     Indeterminate,
 }
 

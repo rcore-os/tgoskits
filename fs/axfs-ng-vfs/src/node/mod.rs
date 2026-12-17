@@ -321,21 +321,32 @@ impl Reference {
 /// A consistent snapshot of a dentry's name and relation to its parent.
 #[derive(Clone)]
 pub enum DentryPosition {
+    /// A canonical mount-root position with no parent or entry name.
     Root,
+    /// A live binding to a name in its parent directory.
     Linked {
+        /// Parent directory entry that owns the binding.
         parent: DirEntry,
+        /// Entry name within the parent directory.
         name: Arc<str>,
     },
+    /// A binding known not to be live, retaining its former position for display only.
     Disconnected {
+        /// Former parent directory retained for display and diagnostics.
         parent: DirEntry,
+        /// Former component name retained for display and diagnostics.
         name: Arc<str>,
     },
     /// The old spelling cannot authenticate new access after a native I/O failure.
     Indeterminate {
+        /// Parent directory remembered for diagnostics; it is not an access path.
         parent: DirEntry,
+        /// Old component spelling whose current binding is unknown.
         name: Arc<str>,
     },
+    /// A parentless entry with a local name but no directory binding.
     Anonymous {
+        /// Local name used for display; it is not a resolvable directory entry.
         name: Arc<str>,
     },
 }
