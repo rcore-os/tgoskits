@@ -68,8 +68,16 @@ pub fn summary_counts(results: &[DimResult]) -> (usize, usize, usize) {
 ///
 /// Status values match the matrix rows (`PASS`/`FAIL`/`SKIP`). Detail strings
 /// are escaped through [`crate::mock::json`] so quotes, newlines and other
-/// control characters survive a round trip.
-pub fn to_agent_json(agent_id: &str, results: &[DimResult]) -> String {
+/// control characters survive a round trip. The registry `tier` and the
+/// manifest's declared `caps` travel with the rows so the merge can enforce
+/// the required-dimension gate on its side.
+pub fn to_agent_json(
+    agent_id: &str,
+    tier: crate::registry::Tier,
+    caps: &[String],
+    results: &[DimResult],
+) -> String {
+    let caps_json: Vec<Json> = caps.iter().map(|cap| Json::Str(cap.clone())).collect();
     let rows: Vec<Json> = results
         .iter()
         .map(|result| {
@@ -103,6 +111,8 @@ pub fn to_agent_json(agent_id: &str, results: &[DimResult]) -> String {
     let (passed, skipped, failed) = summary_counts(results);
     Json::Obj(vec![
         ("agent".into(), Json::Str(agent_id.into())),
+        ("tier".into(), Json::Str(tier.as_str().into())),
+        ("caps".into(), Json::Arr(caps_json)),
         ("results".into(), Json::Arr(rows)),
         (
             "summary".into(),
@@ -198,13 +208,29 @@ mod tests {
     }
 
     #[test]
+    fn json_records_tier_and_caps() {
+        let results = vec![result("D1_FS", Status::Pass, "ok")];
+        let caps = vec!["D1_FS".to_string(), "D2_SHELL".to_string()];
+        let text = to_agent_json("fake", crate::registry::Tier::Required, &caps, &results);
+        let parsed = Json::parse(&text).expect("json parses");
+        assert_eq!(parsed.get("tier").and_then(Json::as_str), Some("required"));
+        let got_caps = parsed
+            .get("caps")
+            .and_then(Json::as_array)
+            .expect("caps array");
+        assert_eq!(got_caps.len(), 2, "json: {text}");
+        assert_eq!(got_caps[0].as_str(), Some("D1_FS"));
+        assert_eq!(got_caps[1].as_str(), Some("D2_SHELL"));
+    }
+
+    #[test]
     fn json_escapes_detail() {
         let detail = "quote \" slash \\ newline \n carriage \r tab \t control \u{1} pipe | end";
         let results = vec![
             result("D1_FS", Status::Pass, detail),
             result("D2_SHELL", Status::Skip, "missing tool"),
         ];
-        let text = to_agent_json("fake", &results);
+        let text = to_agent_json("fake", crate::registry::Tier::Required, &[], &results);
 
         // Python's json.load rejects raw U+0000..U+001F inside a string, so the
         // document must escape every control character, not just `\n`.

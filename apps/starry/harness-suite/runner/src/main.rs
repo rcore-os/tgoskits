@@ -433,7 +433,7 @@ fn run_command(args: &[String]) -> ExitCode {
             // The JSON document is written even when dimensions fail: CI needs
             // the failing rows. The exit code still reflects the failures.
             if let Some(path) = json_out.as_deref() {
-                if let Err(err) = write_agent_json(path, &agent_id, &results) {
+                if let Err(err) = write_agent_json(path, &agent_id, tier, &caps, &results) {
                     eprintln!("harness-suite: {err}");
                     return ExitCode::FAILURE;
                 }
@@ -461,7 +461,13 @@ fn run_command(args: &[String]) -> ExitCode {
 }
 
 /// Write the per-agent JSON document, creating any missing parent directory.
-fn write_agent_json(path: &Path, agent_id: &str, results: &[DimResult]) -> Result<(), String> {
+fn write_agent_json(
+    path: &Path,
+    agent_id: &str,
+    tier: Tier,
+    caps: &[String],
+    results: &[DimResult],
+) -> Result<(), String> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -469,7 +475,7 @@ fn write_agent_json(path: &Path, agent_id: &str, results: &[DimResult]) -> Resul
         fs::create_dir_all(parent)
             .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
     }
-    fs::write(path, to_agent_json(agent_id, results))
+    fs::write(path, to_agent_json(agent_id, tier, caps, results))
         .map_err(|err| format!("cannot write {}: {err}", path.display()))
 }
 
