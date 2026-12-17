@@ -333,7 +333,7 @@ impl TaskSystemState {
                 || record
                     .core
                     .execution_reclaimed
-                    .load(core::sync::atomic::Ordering::Acquire)
+                    .load(ax_atomic::Ordering::Acquire)
             {
                 continue;
             }

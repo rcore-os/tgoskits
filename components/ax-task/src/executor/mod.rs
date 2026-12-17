@@ -17,10 +17,10 @@ use core::{
     future::Future,
     marker::PhantomData,
     ptr,
-    sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 
+use ax_atomic::{AtomicUsize, Ordering};
 pub use coroutine::{CoroutineHeader, CoroutineId};
 
 use self::{

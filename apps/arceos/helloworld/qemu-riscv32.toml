@@ -1,0 +1,7 @@
+args = ["-machine", "virt", "-cpu", "rv32", "-m", "256M", "-smp", "1", "-nographic", "-serial", "mon:stdio"]
+uefi = false
+to_bin = false
+fail_regex = ["(?i)\\bpanic(?:ked)?\\b"]
+
+[[shell_check_steps]]
+success_regex = ["Hello, world!"]

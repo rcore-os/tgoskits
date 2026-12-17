@@ -1,10 +1,9 @@
 use alloc::sync::Arc;
-use core::{
-    any::Any,
-    fmt,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{any::Any, fmt};
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU64, Ordering};
 use ax_sync::{Mutex, RawSpinLock};
 
 use crate::{FilesystemRegistry, TypeMap};

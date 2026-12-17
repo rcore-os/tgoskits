@@ -1,3 +1,6 @@
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+
 use super::*;
 
 const INCOMING_MIGRATION_OVERFLOW_INVARIANT: u32 = 0x4d49_474f;

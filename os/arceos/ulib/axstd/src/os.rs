@@ -36,8 +36,11 @@ pub mod arceos {
     pub use ax_runtime::{diagnostics, irq, task, thread};
 }
 
-#[cfg(feature = "std-compat")]
+#[cfg(all(feature = "std-compat", not(target_os = "none")))]
 pub mod libc_compat;
 
-#[cfg(any(feature = "std-compat", all(test, feature = "host-test")))]
+#[cfg(any(
+    all(feature = "std-compat", not(target_os = "none")),
+    all(test, feature = "host-test")
+))]
 mod futex;

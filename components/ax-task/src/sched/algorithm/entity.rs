@@ -4,8 +4,9 @@ use alloc::boxed::Box;
 use core::{
     ops::{Deref, DerefMut},
     ptr,
-    sync::atomic::{AtomicPtr, Ordering},
 };
+
+use ax_atomic::{AtomicPtr, Ordering};
 
 use crate::{
     sched::{SchedulePolicy, algorithm::FairEntity},

@@ -11,16 +11,10 @@
 extern crate std;
 
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
-use core::{
-    alloc::Layout,
-    mem::size_of,
-    num::NonZeroUsize,
-    ops::Range,
-    ptr::NonNull,
-    sync::atomic::{AtomicU16, AtomicU64, Ordering},
-};
+use core::{alloc::Layout, mem::size_of, num::NonZeroUsize, ops::Range, ptr::NonNull};
 use std::sync::{Mutex, Weak};
 
+use ax_atomic::{AtomicU16, AtomicU64, Ordering};
 use rdif_display::{
     DisplayController, DisplayEvent, DisplayState, Framebuffer, OutputId, ScanoutBuffer,
 };

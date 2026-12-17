@@ -1,6 +1,6 @@
 //! Primary CPU boot orchestration.
 
-use core::sync::atomic::Ordering;
+use ax_atomic::Ordering;
 
 const LOGO: &str = r#"
        d8888                            .d88888b.   .d8888b.
@@ -112,7 +112,7 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
 
     crate::boot_memory::init_allocator();
 
-    #[cfg(feature = "std-compat")]
+    #[cfg(all(feature = "std-compat", not(target_os = "none")))]
     crate::panic_output::install_std_hook();
 
     #[cfg(kernel_tls)]
