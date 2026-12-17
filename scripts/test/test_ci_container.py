@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 
 import os
+import re
 import subprocess
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -163,6 +165,24 @@ class ContainerPublishTests(unittest.TestCase):
 
 
 class ContainerQemuCoverageTests(unittest.TestCase):
+    def suite_qemu_architectures(self) -> set[str]:
+        checks_root = WORKSPACE_ROOT / ".github/ci/checks"
+        architectures: set[str] = set()
+        for manifest in sorted(checks_root.glob("*.toml")):
+            document = tomllib.loads(manifest.read_text(encoding="utf-8"))
+            for check in document.get("check", []):
+                for suite in check.get("suite", []) or []:
+                    if not suite.get("kind", "").endswith("-qemu"):
+                        continue
+                    arch = suite.get("arch")
+                    self.assertIsInstance(
+                        arch,
+                        str,
+                        f"{manifest}: QEMU suite in {check.get('id')} must declare arch",
+                    )
+                    architectures.add(arch)
+        return architectures
+
     def test_registered_qemu_archs_are_built_and_preflighted(self) -> None:
         dockerfile = (WORKSPACE_ROOT / "container/Dockerfile").read_text(
             encoding="utf-8"
@@ -173,17 +193,52 @@ class ContainerQemuCoverageTests(unittest.TestCase):
         targets = set(
             target_line.split("--target-list=", 1)[1].split()[0].split(",")
         )
+        softmmu = {
+            target.removesuffix("-softmmu")
+            for target in targets
+            if target.endswith("-softmmu")
+        }
         check_env = (WORKSPACE_ROOT / "container/check-env.sh").read_text(
             encoding="utf-8"
         )
         self.assertIn("rust-src", check_env)
-        self.assertIn(
-            "for arch in aarch64 riscv32 riscv64 loongarch64 x86_64; do", check_env
+        match = re.search(
+            r'for arch in ([^;\n]+); do\s*\n\s*command -v "qemu-system-\$arch"',
+            check_env,
         )
-        self.assertIn('command -v "qemu-system-$arch"', check_env)
-        for arch in ("aarch64", "riscv32", "riscv64", "loongarch64", "x86_64"):
+        self.assertIsNotNone(
+            match, 'container/check-env.sh must preflight qemu-system-$arch'
+        )
+        assert match is not None
+        preflighted = set(match.group(1).split())
+
+        required = self.suite_qemu_architectures()
+        self.assertTrue(required, "CI checks must register QEMU suites")
+        for arch in sorted(required):
             with self.subTest(arch=arch):
-                self.assertIn(f"{arch}-softmmu", targets)
+                self.assertIn(
+                    f"{arch}-softmmu",
+                    targets,
+                    "container/Dockerfile must build the QEMU system emulator for every "
+                    "registered QEMU suite architecture",
+                )
+                self.assertIn(
+                    arch,
+                    preflighted,
+                    "container/check-env.sh must preflight every registered QEMU suite arch",
+                )
+        self.assertEqual(
+            softmmu,
+            required,
+            "container/Dockerfile QEMU system targets must match registered QEMU suite "
+            "architectures",
+        )
+        self.assertEqual(
+            preflighted,
+            required,
+            "container/check-env.sh QEMU preflight arches must match registered QEMU suite "
+            "architectures",
+        )
 
 
 if __name__ == "__main__":

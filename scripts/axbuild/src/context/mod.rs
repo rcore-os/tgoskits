@@ -655,6 +655,50 @@ impl AppContext {
     }
 }
 
+/// Verifies the QEMU system emulator required by `arch` is executable before a
+/// suite spends time building artifacts.
+pub(crate) fn ensure_qemu_system_available(arch: &str) -> anyhow::Result<()> {
+    let binary = linux_qemu_spec_for_arch_checked(arch)?.binary;
+    if find_executable_on_path(binary).is_some() {
+        return Ok(());
+    }
+    if arch == "loongarch64"
+        && find_loongarch_qemu_dir().is_some_and(|dir| is_executable_file(&dir.join(binary)))
+    {
+        return Ok(());
+    }
+    bail!(
+        "missing QEMU system emulator `{binary}` for architecture `{arch}`; install it and ensure \
+         it is on PATH (the prepared CI container image must include every qemu-system executable \
+         required by the test suites)"
+    );
+}
+
+fn find_executable_on_path(binary: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .map(|dir| dir.join(binary))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 pub(crate) fn reject_raw_target_dir_args(cargo: &Cargo) -> anyhow::Result<()> {
     if cargo
         .args
