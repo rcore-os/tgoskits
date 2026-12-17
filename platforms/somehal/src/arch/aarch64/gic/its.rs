@@ -134,7 +134,7 @@ pub(super) fn set_lpi_affinity(
         .ok_or(IrqError::Unsupported)?;
     let collection = match affinity {
         crate::irq::IrqAffinity::Any => DEFAULT_COLLECTION_ID,
-        crate::irq::IrqAffinity::Fixed { cpu_id } => provider.collection_id_for_cpu(cpu_id)?,
+        crate::irq::IrqAffinity::Fixed(cpu) => provider.collection_id_for_cpu(cpu.0)?,
     };
     provider.move_lpi_to_collection(irq.hwirq.0, collection)
 }
@@ -163,24 +163,22 @@ impl GicItsProvider {
         mmio: mmio_api::MmioRaw,
         gicr_phys_base: u64,
     ) -> Result<Self, OnProbeError> {
-        let gic_domain = crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::AArch64Gic)
-            .ok_or_else(|| OnProbeError::other("AArch64 GIC IRQ domain is not registered"))?;
-        let msi_domain = crate::irq::alloc_child_irq_domain(
+        let gic_domain = super::published_domain()
+            .ok_or_else(|| OnProbeError::other("AArch64 GIC IRQ domain is not published"))?;
+        let msi_domain = crate::irq::register_child(
             owner,
             gic_domain,
             crate::irq::IrqDomainKind::MsiParent,
+            None,
         )
         .map_err(|err| {
             OnProbeError::other(format!("failed to allocate ITS MSI IRQ domain: {err:?}"))
         })?;
-        let msix_domain = crate::irq::alloc_child_irq_domain(
-            owner,
-            msi_domain,
-            crate::irq::IrqDomainKind::PciMsix,
-        )
-        .map_err(|err| {
-            OnProbeError::other(format!("failed to allocate PCI MSI-X IRQ domain: {err:?}"))
-        })?;
+        let msix_domain =
+            crate::irq::register_child(owner, msi_domain, crate::irq::IrqDomainKind::PciMsix, None)
+                .map_err(|err| {
+                    OnProbeError::other(format!("failed to allocate PCI MSI-X IRQ domain: {err:?}"))
+                })?;
         let property_table = AlignedMemory::new(LPI_PROPERTY_BYTES, 4096)
             .ok_or_else(|| OnProbeError::other("failed to allocate LPI property table"))?;
         property_table.fill(LPI_DEFAULT_PRIORITY);

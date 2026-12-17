@@ -34,18 +34,6 @@ module_driver!(
     }],
 );
 
-pub(in crate::arch) fn irq_set_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
-    let intc = crate::irq::intc_by_domain(irq.domain)?;
-    let mut intc = intc.lock().map_err(|_| IrqError::Controller)?;
-    let aplic = intc.typed_mut::<RiscvAplic>().ok_or(IrqError::Controller)?;
-    let controller = aplic.0;
-    let source = controller.routes.checked_source(irq.hwirq)?;
-    controller
-        .state
-        .lock_irqsave()
-        .set_affinity(&controller.routes, source, affinity)
-}
-
 fn probe_aplic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let (info, dev) = probe.into_parts();
     let Some(parent) = msi_parent(&info.node)? else {
@@ -99,9 +87,10 @@ fn probe_aplic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         registers.reset_msi().map_err(|err| {
             OnProbeError::other(format!("failed to select APLIC MSI mode: {err}"))
         })?;
-        let domain = crate::irq::alloc_irq_domain(
+        let domain = crate::irq::register_root(
             dev.descriptor.device_id(),
             crate::irq::IrqDomainKind::RiscvAplic,
+            None,
         )
         .map_err(|err| OnProbeError::other(format!("failed to register APLIC domain: {err:?}")))?;
         let routes = AplicMsiRoutes::new(domain, sources, &imsic.topology);
@@ -169,10 +158,6 @@ impl AplicController {
         self.routes.domain
     }
 
-    pub(in crate::arch) fn validate_hwirq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
-        self.routes.checked_source(hwirq).map(|_| ())
-    }
-
     pub(in crate::arch) fn init_current_imsic(&self, cpu_idx: usize) -> bool {
         if self.routes.topology.target_by_cpu.get(cpu_idx).is_none() {
             return false;
@@ -213,6 +198,19 @@ impl DriverGeneric for RiscvAplic {
 }
 
 impl Interface for RiscvAplic {
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        self.0.routes.checked_source(hwirq).map(|_| ())
+    }
+
+    fn set_affinity(&mut self, hwirq: HwIrq, affinity: IrqAffinity) -> Result<(), IrqError> {
+        let controller = self.0;
+        let source = controller.routes.checked_source(hwirq)?;
+        controller
+            .state
+            .lock_irqsave()
+            .set_affinity(&controller.routes, source, affinity)
+    }
+
     fn translate_fdt(
         &self,
         irq_prop: &[u32],
@@ -221,7 +219,7 @@ impl Interface for RiscvAplic {
             return Err(IrqError::InvalidIrq);
         };
         let hwirq = HwIrq(*source);
-        self.0.validate_hwirq(hwirq)?;
+        self.validate_irq(hwirq)?;
         let trigger = match flags {
             1 => Trigger::EdgeRising,
             2 => Trigger::EdgeFailling,

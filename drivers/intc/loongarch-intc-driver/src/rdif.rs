@@ -17,6 +17,11 @@ impl<A: IocsrAccess> DriverGeneric for EioIntcController<A> {
 }
 
 impl<A: IocsrAccess> Interface for EioIntcController<A> {
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        let vector = EioVector::new(hwirq.0 as usize).map_err(map_core_error)?;
+        ensure_index("EIOINTC vector", vector.raw(), self.vector_count())
+    }
+
     fn translate_fdt(&self, irq_prop: &[u32]) -> Result<ControllerIrqTranslation, IrqError> {
         let raw = first_specifier_cell("EIOINTC", irq_prop)?;
         let vector = EioVector::new(raw).map_err(map_core_error)?;
@@ -42,6 +47,10 @@ impl DriverGeneric for PchPicController {
 }
 
 impl Interface for PchPicController {
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        checked_pch_input(self, hwirq).map(|_| ())
+    }
+
     fn translate_fdt(&self, irq_prop: &[u32]) -> Result<ControllerIrqTranslation, IrqError> {
         let raw = first_specifier_cell("PCH-PIC", irq_prop)?;
         let input = PchInput::new(raw).map_err(map_core_error)?;
@@ -114,6 +123,10 @@ impl DriverGeneric for LioIntcController {
 }
 
 impl Interface for LioIntcController {
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        checked_lio_input(self, hwirq).map(|_| ())
+    }
+
     fn translate_fdt(&self, irq_prop: &[u32]) -> Result<ControllerIrqTranslation, IrqError> {
         let raw = first_specifier_cell("LIOINTC", irq_prop)?;
         let input = checked_lio_input(self, HwIrq(raw as u32))?;

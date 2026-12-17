@@ -33,7 +33,9 @@ const IRQ_ROUTE_VALID: u64 = 1 << 63;
 
 static IOAPIC_CPU_IF: X86IoApicCpuInterface = X86IoApicCpuInterface::new();
 // Publish during probe: hard-IRQ masking must not look up either registry.
-static IOAPIC_INTC: OnceLock<rdrive::Device<rdif_intc::Intc>> = OnceLock::new();
+// The controller handle carries its own domain identity so control paths can
+// validate an IRQ without querying the domain registry.
+static IOAPIC_INTC: OnceLock<(IrqDomainId, rdrive::Device<rdif_intc::Intc>)> = OnceLock::new();
 
 pub struct Plat;
 
@@ -109,7 +111,7 @@ fn probe_ioapic(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     }
 
     let owner = dev.descriptor.device_id();
-    let domain = crate::irq::alloc_irq_domain(owner, crate::irq::IrqDomainKind::X86IoApic)
+    let domain = crate::irq::register_root(owner, crate::irq::IrqDomainKind::X86IoApic, None)
         .map_err(|err| OnProbeError::other(format!("failed to register IOAPIC domain: {err:?}")))?;
     let infos: Vec<IoApicInfo> = ioapics
         .iter()
@@ -127,7 +129,7 @@ fn probe_ioapic(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     let intc = unsafe { IoApicIntc::new(&infos) };
     dev.register(rdif_intc::Intc::new(domain, intc));
     IOAPIC_INTC
-        .get_or_try_init(|| rdrive::get::<rdif_intc::Intc>(owner))
+        .get_or_try_init(|| rdrive::get::<rdif_intc::Intc>(owner).map(|device| (domain, device)))
         .map_err(|err| {
             OnProbeError::other(format!("failed to publish IOAPIC controller: {err:?}"))
         })?;
@@ -158,44 +160,46 @@ impl PlatOp for Plat {
             return Err(IrqError::InvalidIrq);
         }
 
-        if crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::X86IoApic) {
-            let intc = IOAPIC_INTC.get().ok_or(IrqError::Unsupported)?;
+        if let Some((ioapic_domain, intc)) = IOAPIC_INTC.get()
+            && *ioapic_domain == irq.domain
+        {
             let mut intc = intc.try_lock().map_err(|_| IrqError::Busy)?;
-            return match intc.set_enabled(irq.hwirq, enable) {
+            return match intc.set_enabled(irq, enable) {
                 // The GSI was never routed through configure_acpi; resolve
                 // its firmware routes on demand.
                 Err(IrqError::NotFound) => enable_unconfigured_gsi(&mut intc, irq.hwirq.0, enable),
                 other => other,
             };
         }
-        if crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::X86Msi) {
-            // MSI-X source masking is owned by the PCI endpoint table. The
-            // parent domain only validates that the allocated vector exists.
-            return IOAPIC_CPU_IF
-                .irq_for_vector(irq.hwirq.0 as usize)
-                .filter(|registered| *registered == irq)
-                .map(|_| ())
-                .ok_or(IrqError::InvalidIrq);
-        }
 
-        Err(IrqError::InvalidIrq)
+        // MSI-X source masking is owned by the PCI endpoint table. The parent
+        // domain only validates that the allocated vector exists. The vector
+        // cache stores the complete IRQ identity, so a foreign domain cannot
+        // pass this check.
+        IOAPIC_CPU_IF
+            .irq_for_vector(irq.hwirq.0 as usize)
+            .filter(|registered| *registered == irq)
+            .map(|_| ())
+            .ok_or(IrqError::InvalidIrq)
     }
 
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
         if irq.domain == X86_LAPIC_DOMAIN || irq.domain == CPU_LOCAL_IRQ_DOMAIN {
             return Err(IrqError::Unsupported);
         }
-        if crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::X86Msi) {
+        if IOAPIC_INTC
+            .get()
+            .is_none_or(|(domain, _)| *domain != irq.domain)
+        {
+            // The MSI provider owns affinity for vectors below the IOAPIC
+            // domain and rejects unrelated domains itself.
             return msi::set_irq_affinity(irq, affinity);
-        }
-        if !crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::X86IoApic) {
-            return Err(IrqError::InvalidIrq);
         }
 
         let dest = match affinity {
             crate::irq::IrqAffinity::Any => 0,
-            crate::irq::IrqAffinity::Fixed { cpu_id } => {
-                let Some(apic_id) = someboot::smp::cpu_idx_to_id(cpu_id) else {
+            crate::irq::IrqAffinity::Fixed(cpu) => {
+                let Some(apic_id) = someboot::smp::cpu_idx_to_id(cpu.0) else {
                     return Err(IrqError::InvalidCpu);
                 };
                 u8::try_from(apic_id).map_err(|_| IrqError::InvalidCpu)?
@@ -263,7 +267,9 @@ impl PlatOp for Plat {
             IrqSource::AcpiGsi(gsi) => resolve_acpi_gsi(gsi),
             IrqSource::AcpiGsiRoute(route) => resolve_acpi_route(route),
             IrqSource::ControllerLine { domain, hwirq }
-                if crate::irq::domain_is_kind(domain, crate::irq::IrqDomainKind::X86IoApic) =>
+                if IOAPIC_INTC
+                    .get()
+                    .is_some_and(|(ioapic_domain, _)| *ioapic_domain == domain) =>
             {
                 Ok(IrqId::new(domain, hwirq))
             }
@@ -276,7 +282,9 @@ impl PlatOp for Plat {
 
     fn secondary_init() {}
 
-    fn init_boot_irq_cpu(_cpu_idx: usize, _role: crate::irq::CpuBootRole) {}
+    fn init_boot_irq_cpu(_cpu_idx: usize, _role: crate::irq::CpuBootRole) -> Result<(), IrqError> {
+        Ok(())
+    }
 
     fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
         Self::send_ipi(
@@ -328,9 +336,7 @@ fn resolve_acpi_gsi(gsi: u32) -> Result<IrqId, IrqError> {
 
 fn resolve_acpi_route(route: irq_framework::AcpiGsiRoute) -> Result<IrqId, IrqError> {
     let route = route_to_rdif(route);
-    let domain = crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::X86IoApic)
-        .ok_or(IrqError::Unsupported)?;
-    let intc = crate::irq::intc_by_domain(domain)?;
+    let (_, intc) = IOAPIC_INTC.get().ok_or(IrqError::Unsupported)?;
     let mut intc = intc.lock().map_err(|_| IrqError::Controller)?;
 
     if !intc.supports_acpi_gsi(&route) {
@@ -434,7 +440,10 @@ fn set_ioapic_gsi_destination(
     gsi: u32,
     dest: u8,
 ) -> Result<bool, IrqError> {
-    let intc = crate::irq::intc_by_domain(domain)?;
+    let (ioapic_domain, intc) = IOAPIC_INTC.get().ok_or(IrqError::Unsupported)?;
+    if *ioapic_domain != domain {
+        return Err(IrqError::InvalidIrq);
+    }
     let mut intc = intc.try_lock().map_err(|_| IrqError::Busy)?;
     let ioapic = intc
         .typed_mut::<IoApicIntc>()

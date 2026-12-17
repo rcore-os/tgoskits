@@ -56,6 +56,28 @@ virtio-block-lifecycle = [
     "dep:virtio-drivers",
     "dep:zerocopy",
 ]
+# Routes one VirtIO-MMIO block IRQ through the second of two QEMU PLICs.
+virtio-plic-routing = [
+    "dep:ax-runtime",
+    "ax-std",
+    "ax-driver/virtio-blk",
+    "ax-std/alloc",
+    "dep:axklib",
+    "dep:dma-api",
+    "dep:rdif-block",
+    "dep:rdrive",
+    "dep:someboot",
+    "dep:somehal",
+]
+# Receives UART input through the first of two QEMU PLICs.
+plic0-uart-rx = [
+    "task-runtime",
+    "dep:ax-runtime",
+    "ax-std/alloc",
+    "dep:ax-hal",
+    "dep:someboot",
+    "dep:somehal",
+]
 fs-basic = ["ax-std", "ax-driver/nvme", "ax-std/alloc", "ax-std/fatfs", "dep:libc"]
 intel-itco-qemu = ["ax-std", "dep:intel-itco-watchdog"]
 nvme-qemu = [
@@ -98,6 +120,8 @@ axklib = { workspace = true, optional = true }
 dma-api = { workspace = true, optional = true }
 rdif-block = { workspace = true, optional = true }
 rdrive = { workspace = true, optional = true }
+someboot = { workspace = true, optional = true }
+somehal = { workspace = true, optional = true }
 virtio-drivers = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true }
 ax-mm = { workspace = true, optional = true }

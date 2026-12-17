@@ -69,9 +69,8 @@ pub fn new_user_aspace(base: VirtAddr, size: usize) -> MmResult<AddrSpace> {
 
 /// Creates a new address space for kernel itself.
 pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
-    let kernel = ax_hal::mem::virtual_address_space()
-        .map_err(|_| MmError::Unsupported)?
-        .kernel();
+    let virtual_layout = ax_hal::mem::virtual_address_space().map_err(|_| MmError::Unsupported)?;
+    let kernel = virtual_layout.kernel();
     let base = kernel.start;
     let size = kernel.size();
     // SAFETY: the architecture boot code installed this root before entering
@@ -96,13 +95,23 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
             aspace.map_boot_linear(vaddr, start, size, reg_flag_to_map_flag(r.flags))?;
         }
     }
-    aspace
-        .page_table_mut()
+    let table = aspace.page_table_mut();
+    table
         .clone_missing_root_entries_from(&boot_page_table, base, size)
         .map_err(|err| match err {
             PagingError::NoMemory => MmError::NoMemory,
             _ => MmError::BadState("failed to clone boot page-table entries"),
         })?;
+    // The boot image may share a root entry with rebuilt RAM. Only fill
+    // missing image pages so the runtime mappings retain their permissions.
+    if let Some(window) = virtual_layout.boot_image() {
+        table
+            .copy_missing_leaves_from(&boot_page_table, window.start, window.size())
+            .map_err(|err| match err {
+                PagingError::NoMemory => MmError::NoMemory,
+                _ => MmError::BadState("failed to preserve boot page-table leaves"),
+            })?;
+    }
     if ax_hal::mem::user_aspace_needs_kernel_mappings() {
         // x86_64 and RISC-V process roots borrow the kernel half once. Keep
         // every top-level directory stable so later vmap/ioremap mutations are

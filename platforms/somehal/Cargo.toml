@@ -18,6 +18,15 @@ target = "aarch64-unknown-none-softfloat"
 features = ["uspace"]
 
 [[package.metadata.clippy.configurations]]
+name = "riscv64-runtime-bare"
+target = "riscv64gc-unknown-none-elf"
+
+[[package.metadata.clippy.configurations]]
+name = "riscv64-runtime-hv"
+target = "riscv64gc-unknown-none-elf"
+features = ["hv"]
+
+[[package.metadata.clippy.configurations]]
 name = "loongarch64-runtime"
 target = "loongarch64-unknown-none-softfloat"
 
@@ -82,6 +91,7 @@ x86.workspace = true
 x86-apic-driver = { workspace = true, features = ["rdif"] }
 
 [dev-dependencies]
+ax-riscv-plic.workspace = true
 riscv-aia-driver.workspace = true
 ax-crate-interface.workspace = true
 ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }

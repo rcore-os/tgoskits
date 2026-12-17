@@ -184,9 +184,7 @@ register gate 和相关锁后通过 runtime task facade 主动让出一次调度
 
 ## SMP 与内存顺序
 
-IRQ affinity 和 worker cpumask 都固定到同一 `owner_cpu`，以满足当前 `UartPort` 的本地
-IRQ exclusion 契约，并避免 hard IRQ 跨核等待寄存器 gate。其他 CPU 只能通过现有有界
-TX ingress、控制队列和 RX subscription 访问 runtime，不能访问 UART 寄存器。
+worker 一直固定到 `owner_cpu`，串口 IRQ 优先使用同一个 CPU。RISC-V 的 PLIC 不一定有该 CPU 的 context；如果在注册前检查固定目标时返回 `InvalidCpu`，才使用该控制器的默认目标集合。`try_enter_irq_registers()` 不让硬中断等待寄存器 gate，遇到占用就发布重试并唤醒 worker。不持有 IRQ 端点的其他 CPU 仍通过有界 TX ingress、控制队列和 RX subscription 使用串口。
 
 这些 CPU 间队列运行在 x86_64、AArch64、RISC-V 和 LoongArch 的 coherent SMP 内存上；
 发布 head/state 使用 Release，观察 tail/state 使用 Acquire，合并门铃使用 AcqRel。不需要

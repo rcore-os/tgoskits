@@ -56,17 +56,12 @@ pub use ax_plat_macros::secondary_main;
 `platforms/ax-plat/src/irq.rs` 中定义的全局 `IrqDomainId` 预留段：
 
 ```rust
-pub const LEGACY_IRQ_DOMAIN:       IrqDomainId = IrqDomainId(0);
-pub const X86_LAPIC_DOMAIN:        IrqDomainId = IrqDomainId(1);
-pub const X86_IOAPIC_DOMAIN:       IrqDomainId = IrqDomainId(2);
-pub const AARCH64_GIC_DOMAIN:      IrqDomainId = IrqDomainId(3);
-pub const RISCV_PLIC_DOMAIN:       IrqDomainId = IrqDomainId(4);
-pub const LOONGARCH_EIOINTC_DOMAIN:IrqDomainId = IrqDomainId(5);
-pub const LOONGARCH_PCH_PIC_DOMAIN:IrqDomainId = IrqDomainId(6);
-pub const CPU_LOCAL_IRQ_DOMAIN:    IrqDomainId = IrqDomainId(u16::MAX);
+pub const LEGACY_IRQ_DOMAIN:    IrqDomainId = IrqDomainId(0);
+pub const X86_LAPIC_DOMAIN:     IrqDomainId = IrqDomainId(1);
+pub const CPU_LOCAL_IRQ_DOMAIN: IrqDomainId = IrqDomainId(u16::MAX);
 ```
 
-`somehal` 中 `alloc_irq_domain` 会在 `7..u16::MAX` 区间动态分配新 domain，详见 [somehal.md](somehal.md)。
+控制器域（IOAPIC、GIC、PLIC、EIOINTC、PCH-PIC 等）没有固定域号：`somehal` 在控制器注册时从 `2..u16::MAX` 单调分配，并把返回的 `IrqDomainId` 保存在控制器/endpoint 身份中，详见 [somehal.md](somehal.md)。
 
 ### `IpiTarget` 抽象
 

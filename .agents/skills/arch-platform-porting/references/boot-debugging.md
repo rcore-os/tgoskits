@@ -308,6 +308,8 @@ RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇
 
 ### 启动资源和逐处理器状态的所有权
 
+AArch64、RISC-V 和 x86_64 在 `MappingPlan::select()` 中按候选内存图重新收集可映射 RAM，排除设备与 `NoMap` 区间。EFI 更新内存图或放弃串口预留后，不能沿用旧候选的布局。主核只在最终 `MappingPlan::build()` 中发布布局。调用 `publish_boot_layout` 时，同时保存传给 `plan_layout` 的 RAM 区间。重定位后，`try_virt_to_phys` 借用这些只读区间排除直接映射窗口中的空洞。排查缺页或 DMA 地址转换变慢时，确认每次转换都不会重新遍历设备树或固件内存图。
+
 启动主核直接从固件枚举 CPU，将每核区域的物理区间和数量保存在 `BootCell` 中。命令行、内存图、启动页表和固件载荷同样由启动主核写入，读取方开始并发访问后保持只读。平台入口取得同步前的资源池和早期控制台，运行时的分配和控制台访问由 `somehal` 持有同步状态。
 
 主核跳转到 `__someboot_main` 后，`somehal` 使用预留区域直接调用 `ax_percpu::initialize_layout()`，随后 someboot 冻结逐处理器数量和启动记录。在启动任何次核前，主核补齐 `PerCpuMeta` 的页表根并清理对应记录的缓存。次核读取物理启动记录并开启分页，从 `__someboot_secondary` 进入 somehal 的握手，再绑定逐处理器区域和内核页表。
@@ -1364,7 +1366,7 @@ FIT 或 FDT initramfs 在 `VM Load` 后、`Memory Map` 前停住时，核对
 `boot_payload::publish()` 的实际机器码。该发布只由启动 CPU 在次处理器和
 消费者启动前执行，必须使用普通 load/store；AArch64 在 MMU 开启前不能
 依赖 `LDXR/LDAXR` 等独占原子操作完成。运行时一次性领取由 somehal 持有同步状态。
-x86_64 的 Rust 入口已在长模式分页环境。次核跳板设置 CR0.PG 后加载对齐的启动栈顶，
+x86_64 的 Rust 入口已在长模式分页环境。次核跳板须在设置 CR0.PG 前同时启用 EFER.LME 和 EFER.NXE。启动栈使用 RAM 直映，首次压栈就会访问带 NX 位的页表项，不能等到 Rust 入口再启用 NXE。开启分页后加载对齐的启动栈顶，
 压入一个零返回槽，再跳转到 C ABI 入口，保证进入时 `RSP + 8` 按 16 字节对齐。
 主核在固件调用结束后屏蔽本地 IRQ，随后切换到最终页表并安装启动 IDT。
 LoongArch 直接入口先设置直接映射窗口和 CRMD.PG；EFI 初始路径由固件提供翻译，

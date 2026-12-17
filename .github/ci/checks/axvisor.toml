@@ -151,6 +151,7 @@ output="$(cargo xtask cross-test --arch riscv64 --package axvm \
 printf '%s\n' "$output"
 # A green suite must still exercise each architecture-specific contract.
 for test in arch::riscv64::ipi:: arch::riscv64::rfence:: \
+    "::eoi_during_injection_is_retained_by_the_worker ... ok" \
     vm::host_access::tests:: \
     boot::fdt::core::parser:: tree_clones_missing_guest_cpu_nodes_with_fresh_phandles; do
   grep -F "$test" <<< "$output" | grep -E '^test .* \.\.\. ok$' > /dev/null || {

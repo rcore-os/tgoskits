@@ -167,7 +167,7 @@ fn plan_run(
     if case.case.host_http_server.is_some() {
         host_fixtures.push("http-server");
     }
-    if profile == "serial-rx" {
+    if profile == "serial-rx" || profile == "plic0-uart-rx" {
         host_fixtures.push("serial-rx");
     }
     if crate::execution::host_udp::HostUdpEchoGuard::is_configured(&runtime)? {

@@ -1,4 +1,4 @@
-#![cfg(all(not(target_os = "none"), feature = "copy-from"))]
+#![cfg(not(target_os = "none"))]
 
 mod mocks;
 
@@ -9,7 +9,6 @@ const PAGE_SIZE: usize = 0x1000;
 const ROOT_ENTRY_SIZE: usize = 1 << 39;
 const SV39_ROOT_BLOCK_SIZE: usize = 1 << 30;
 const KERNEL_SPACE_BASE: usize = 0xffff_8000_0000_0000;
-const KERNEL_IMAGE_BASE: usize = 0xffff_ffff_8000_0000;
 
 #[derive(Debug, Clone, Copy)]
 struct T4kL3RootBlocks;
@@ -35,6 +34,7 @@ fn map_page<A: FrameAllocator>(page_table: &mut PageTable<T4kL4, A>, vaddr: usiz
         .unwrap();
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn copies_canonical_high_root_entries() {
     const KERNEL_BASE: usize = 0xffff_8000_0000_0000;
@@ -56,6 +56,7 @@ fn copies_canonical_high_root_entries() {
     );
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn copied_root_entries_remain_shared_and_borrowed() {
     const FIRST_PAGE: usize = 0x20_0000;
@@ -89,6 +90,7 @@ fn copied_root_entries_remain_shared_and_borrowed() {
     );
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn detaching_borrower_reclaims_only_its_owned_root() {
     const FIRST_PAGE: usize = 0x20_0000;
@@ -144,6 +146,7 @@ fn detaching_owner_reclaims_leaf_tables_and_root() {
     assert_eq!(allocator.allocated_count(), 0);
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn preallocated_root_entry_survives_empty_unmap_and_later_publication() {
     const FIRST_PAGE: usize = 0x20_0000;
@@ -173,6 +176,7 @@ fn preallocated_root_entry_survives_empty_unmap_and_later_publication() {
     );
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn preallocated_root_entry_splits_existing_root_block() {
     const REPLACED_PAGE: usize = 0x20_0000;
@@ -230,9 +234,11 @@ fn preallocated_root_entry_splits_existing_root_block() {
     );
 }
 
+#[cfg(feature = "copy-from")]
 #[test]
 fn cloned_missing_root_entries_preserve_boot_only_kernel_mappings() {
     const DIRECT_PAGE: usize = KERNEL_SPACE_BASE + 0x20_0000;
+    const KERNEL_IMAGE_BASE: usize = 0xffff_ffff_8000_0000;
     const KERNEL_IMAGE_PAGE: usize = KERNEL_IMAGE_BASE + 0x40_0000;
 
     let allocator = TrackedFram4k::new();
@@ -264,6 +270,118 @@ fn cloned_missing_root_entries_preserve_boot_only_kernel_mappings() {
     assert_eq!(
         user.translate_phys(VirtAddr::from_usize(KERNEL_IMAGE_PAGE)),
         Ok(PhysAddr::from_usize(0x40_0000))
+    );
+}
+
+#[test]
+fn copied_missing_leaves_survive_a_rebuilt_root_entry() {
+    const DIRECT_PAGE: usize = KERNEL_SPACE_BASE + 0x20_0000;
+    const BOOT_ONLY_PAGE: usize = KERNEL_SPACE_BASE + 0x40_0000;
+
+    let allocator = TrackedFram4k::new();
+    let mut boot = PageTable::<T4kL4, TrackedFram4k>::new(allocator).unwrap();
+    map_page(&mut boot, DIRECT_PAGE, 0x20_0000);
+    map_page(&mut boot, BOOT_ONLY_PAGE, 0x40_0000);
+    map_page(&mut boot, BOOT_ONLY_PAGE + PAGE_SIZE, 0x50_0000);
+
+    // The takeover rebuilds the direct-map leaf first, so the root entry is
+    // already populated when the boot table is merged.
+    let mut cloned = PageTable::<T4kL4, TrackedFram4k>::new(allocator).unwrap();
+    map_page(&mut cloned, DIRECT_PAGE, 0x20_0000);
+    cloned
+        .clone_missing_root_entries_from(
+            &boot,
+            VirtAddr::from_usize(KERNEL_SPACE_BASE),
+            usize::MAX - KERNEL_SPACE_BASE,
+        )
+        .unwrap();
+    assert!(
+        cloned
+            .translate_phys(VirtAddr::from_usize(BOOT_ONLY_PAGE))
+            .is_err(),
+        "the old root-entry-only clone is expected to skip the populated entry"
+    );
+
+    let mut copied = PageTable::<T4kL4, TrackedFram4k>::new(allocator).unwrap();
+    map_page(&mut copied, DIRECT_PAGE, 0x20_0000);
+    copied
+        .copy_missing_leaves_from(&boot, VirtAddr::from_usize(BOOT_ONLY_PAGE), PAGE_SIZE)
+        .unwrap();
+    assert!(
+        copied
+            .translate_phys(VirtAddr::from_usize(BOOT_ONLY_PAGE + PAGE_SIZE))
+            .is_err()
+    );
+
+    assert_eq!(
+        copied.translate_phys(VirtAddr::from_usize(DIRECT_PAGE)),
+        Ok(PhysAddr::from_usize(0x20_0000))
+    );
+    assert_eq!(
+        copied.translate_phys(VirtAddr::from_usize(BOOT_ONLY_PAGE)),
+        Ok(PhysAddr::from_usize(0x40_0000))
+    );
+}
+
+#[test]
+fn partial_block_copy_fills_only_missing_pages_in_the_window() {
+    let mut boot = PageTable::<T4kL3RootBlocks, Fram4k>::new(Fram4k).unwrap();
+    boot.map_linear_pages(
+        0.into(),
+        0x4000_0000.into(),
+        SV39_ROOT_BLOCK_SIZE,
+        MappingFlags::READ.into(),
+        true,
+    )
+    .unwrap();
+    let mut managed = PageTable::<T4kL3RootBlocks, Fram4k>::new(Fram4k).unwrap();
+    managed
+        .map_page(
+            PAGE_SIZE.into(),
+            0x80_0000.into(),
+            PAGE_SIZE,
+            MappingFlags::READ.into(),
+        )
+        .unwrap();
+    managed
+        .copy_missing_leaves_from(&boot, PAGE_SIZE.into(), PAGE_SIZE * 2)
+        .unwrap();
+    assert_eq!(
+        managed.translate_phys(PAGE_SIZE.into()),
+        Ok(0x80_0000.into())
+    );
+    assert_eq!(
+        managed.translate_phys((2 * PAGE_SIZE).into()),
+        Ok(0x4000_2000.into())
+    );
+    assert!(managed.translate_phys(0.into()).is_err());
+    assert!(managed.translate_phys((3 * PAGE_SIZE).into()).is_err());
+}
+
+#[test]
+fn copied_missing_leaves_do_not_replace_rebuilt_mappings() {
+    const PAGE: usize = KERNEL_SPACE_BASE + 0x20_0000;
+    const BOOT_PADDR: usize = 0x20_0000;
+    const RUNTIME_PADDR: usize = 0x80_0000;
+
+    let allocator = TrackedFram4k::new();
+    let mut boot = PageTable::<T4kL4, TrackedFram4k>::new(allocator).unwrap();
+    map_page(&mut boot, PAGE, BOOT_PADDR);
+    let mut managed = PageTable::<T4kL4, TrackedFram4k>::new(allocator).unwrap();
+    map_page(&mut managed, PAGE, RUNTIME_PADDR);
+
+    managed
+        .copy_missing_leaves_from(
+            &boot,
+            VirtAddr::from_usize(KERNEL_SPACE_BASE),
+            ROOT_ENTRY_SIZE,
+        )
+        .unwrap();
+
+    assert_eq!(
+        managed.translate_phys(VirtAddr::from_usize(PAGE)),
+        Ok(PhysAddr::from_usize(RUNTIME_PADDR)),
+        "the rebuilt mapping keeps its physical frame and flags"
     );
 }
 

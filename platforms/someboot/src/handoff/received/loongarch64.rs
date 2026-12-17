@@ -54,7 +54,7 @@ pub(crate) fn restore_inherited_memory_map() {
         return;
     };
     let map = receiver_map(payload);
-    let image = crate::mem::kimage_range();
+    let image = crate::mem::kimage_mapping_range();
     let start = image.start;
     let end = image.end;
     for region in &map.regions[..map.len] {

@@ -215,7 +215,12 @@ fn secondary_entry() {
 
     someboot::set_kernel_page_table_paddr(meta.primary_table_paddr);
     arch::Plat::secondary_init();
-    irq::init_secondary_boot_irqs(meta.cpu_idx);
+    irq::init_secondary_boot_irqs(meta.cpu_idx).unwrap_or_else(|error| {
+        panic!(
+            "secondary CPU {} failed to initialize boot IRQs: {error:?}",
+            meta.cpu_idx
+        )
+    });
 
     unsafe extern "C" {
         fn __somehal_secondary(meta: &crate::smp::PerCpuMeta);

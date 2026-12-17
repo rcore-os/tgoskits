@@ -1,6 +1,4 @@
-use core::sync::atomic::{AtomicBool, Ordering};
-
-use kernutil::StaticCell;
+use ax_lazyinit::OnceLock;
 use loongarch_intc_driver::{
     CpuIrqLine, LIO_PARENT_COUNT, LIO_PARENT_FIRST_CPU_LINE, LioInput, LioIntcConfig,
     LioIntcCpuInterface, LioIntcParts,
@@ -27,8 +25,7 @@ struct LioRuntime {
     cpu_interface: LioIntcCpuInterface,
 }
 
-static RUNTIME: StaticCell<LioRuntime> = StaticCell::uninit();
-static REGISTERED: AtomicBool = AtomicBool::new(false);
+static RUNTIME: OnceLock<LioRuntime> = OnceLock::new();
 
 module_driver!(
     name: "Loongson LIOINTC",
@@ -83,7 +80,7 @@ pub fn complete_irq(irq: crate::irq::IrqId) {
 }
 
 fn runtime() -> Option<&'static LioRuntime> {
-    REGISTERED.load(Ordering::Acquire).then(|| &*RUNTIME)
+    RUNTIME.get()
 }
 
 pub fn resolve_acpi_route(
@@ -96,13 +93,20 @@ pub fn resolve_acpi_route(
         return Err(rdif_intc::IrqError::Controller);
     }
 
-    let domain = crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::LoongArchLioIntc)
-        .ok_or(rdif_intc::IrqError::Unsupported)?;
+    let mut selected = None;
+    for domain in crate::irq::domains_by_kind(crate::irq::IrqDomainKind::LoongArchLioIntc) {
+        let intc = crate::irq::intc_by_domain(domain.id)?;
+        let intc = intc.try_lock().map_err(|_| rdif_intc::IrqError::Busy)?;
+        if intc.supports_acpi_gsi(route) && selected.replace(domain.id).is_some() {
+            return Err(rdif_intc::IrqError::InvalidIrq);
+        }
+    }
+    let Some(domain) = selected else {
+        return Err(rdif_intc::IrqError::Unsupported);
+    };
+
     let intc = crate::irq::intc_by_domain(domain)?;
     let mut intc = intc.try_lock().map_err(|_| rdif_intc::IrqError::Busy)?;
-    if !intc.supports_acpi_gsi(route) {
-        return Err(rdif_intc::IrqError::Unsupported);
-    }
     let translation = intc.translate_acpi(route)?;
     intc.configure_acpi(&translation, route)?;
     Ok(translation.id)
@@ -361,7 +365,7 @@ fn register_liointc_with_owner(
     isr_region: LioIntcMmioRegion,
     config: LioIntcConfig,
 ) -> Result<crate::irq::IrqDomainId, OnProbeError> {
-    if REGISTERED.load(Ordering::Acquire) {
+    if RUNTIME.get().is_some() {
         return Err(OnProbeError::other(
             "Loongson LIOINTC is already registered",
         ));
@@ -387,20 +391,20 @@ fn register_liointc_with_owner(
         config.parent_input_maps(),
     );
 
-    let domain = crate::irq::alloc_irq_domain(owner, crate::irq::IrqDomainKind::LoongArchLioIntc)
-        .map_err(|error| {
-        OnProbeError::other(format!("failed to register LIOINTC domain: {error:?}"))
-    })?;
+    let domain =
+        crate::irq::register_root(owner, crate::irq::IrqDomainKind::LoongArchLioIntc, None)
+            .map_err(|error| {
+                OnProbeError::other(format!("failed to register LIOINTC domain: {error:?}"))
+            })?;
     let parent_lines = cpu_interface.parent_lines();
 
     register_controller(rdif_intc::Intc::new(domain, controller));
-    RUNTIME.init(LioRuntime {
+    let _ = RUNTIME.call_once(|| LioRuntime {
         domain,
         cpu_interface,
     });
     // Publish the CPU interface and domain only after the RDIF controller is
     // visible. Parent cascades remain disabled until this release completes.
-    REGISTERED.store(true, Ordering::Release);
     for line in parent_lines.into_iter().flatten() {
         super::boot_irq_set_enable(someboot::irq::IrqId::new(line.raw()), true);
     }

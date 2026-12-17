@@ -9,12 +9,11 @@ pub mod systick;
 pub struct Plat;
 
 fn gic_domain() -> crate::irq::IrqDomainId {
-    crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::AArch64Gic)
-        .expect("AArch64 GIC IRQ domain is not registered")
+    gic::published_domain().expect("AArch64 GIC IRQ domain is not published")
 }
 
 fn is_gic_domain(domain: crate::irq::IrqDomainId) -> bool {
-    crate::irq::domain_is_kind(domain, crate::irq::IrqDomainKind::AArch64Gic)
+    gic::owns_domain(domain)
 }
 
 pub(crate) fn gic_irq_id(hwirq: HwIrq) -> IrqId {
@@ -22,7 +21,7 @@ pub(crate) fn gic_irq_id(hwirq: HwIrq) -> IrqId {
 }
 
 pub(crate) fn gic_irq_id_checked(hwirq: HwIrq) -> Result<IrqId, IrqError> {
-    crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::AArch64Gic)
+    gic::published_domain()
         .map(|domain| IrqId::new(domain, hwirq))
         .ok_or(IrqError::Unsupported)
 }
@@ -86,7 +85,7 @@ impl PlatOp for Plat {
 
     fn secondary_init() {}
 
-    fn init_boot_irq_cpu(cpu_idx: usize, role: crate::irq::CpuBootRole) {
+    fn init_boot_irq_cpu(cpu_idx: usize, role: crate::irq::CpuBootRole) -> Result<(), IrqError> {
         match role {
             crate::irq::CpuBootRole::Primary => {}
             crate::irq::CpuBootRole::Secondary => {
@@ -94,5 +93,6 @@ impl PlatOp for Plat {
                 systick::setup_systick_irq();
             }
         }
+        Ok(())
     }
 }

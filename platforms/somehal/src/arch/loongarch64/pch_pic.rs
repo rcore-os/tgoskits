@@ -1,6 +1,4 @@
-use core::sync::atomic::{AtomicBool, Ordering};
-
-use kernutil::StaticCell;
+use ax_lazyinit::OnceLock;
 use loongarch_intc_driver::{EioVector, PchInput, PchPicConfig, PchPicCpuInterface, PchPicParts};
 use rdif_intc::AcpiGsiController;
 use rdrive::{
@@ -25,8 +23,7 @@ struct PchRuntime {
     cpu_interface: PchPicCpuInterface,
 }
 
-static RUNTIME: StaticCell<PchRuntime> = StaticCell::uninit();
-static REGISTERED: AtomicBool = AtomicBool::new(false);
+static RUNTIME: OnceLock<PchRuntime> = OnceLock::new();
 
 module_driver!(
     name: "Loongson PCH-PIC",
@@ -94,22 +91,30 @@ pub fn resolve_acpi_route(
         return Err(rdif_intc::IrqError::Controller);
     }
 
-    // Root domains have one registered owner per kind. Select that owner
-    // before borrowing so unrelated controller activity cannot return Busy.
-    let domain = crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::LoongArchPchPic)
-        .ok_or(rdif_intc::IrqError::Unsupported)?;
+    // Find the controller instance that owns this route before programming
+    // hardware. More than one match is an ambiguity, not a reason to pick the
+    // first registered domain.
+    let mut selected = None;
+    for domain in crate::irq::domains_by_kind(crate::irq::IrqDomainKind::LoongArchPchPic) {
+        let intc = crate::irq::intc_by_domain(domain.id)?;
+        let intc = intc.try_lock().map_err(|_| rdif_intc::IrqError::Busy)?;
+        if intc.supports_acpi_gsi(route) && selected.replace(domain.id).is_some() {
+            return Err(rdif_intc::IrqError::Controller);
+        }
+    }
+    let Some(domain) = selected else {
+        return Err(rdif_intc::IrqError::Unsupported);
+    };
+
     let intc = crate::irq::intc_by_domain(domain)?;
     let mut intc = intc.try_lock().map_err(|_| rdif_intc::IrqError::Busy)?;
-    if !intc.supports_acpi_gsi(route) {
-        return Err(rdif_intc::IrqError::Unsupported);
-    }
     let translation = intc.translate_acpi(route)?;
     intc.configure_acpi(&translation, route)?;
     Ok(translation.id)
 }
 
 fn runtime() -> Option<&'static PchRuntime> {
-    REGISTERED.load(Ordering::Acquire).then(|| &*RUNTIME)
+    RUNTIME.get()
 }
 
 fn external_vector_for_irq(irq: crate::irq::IrqId) -> Result<EioVector, rdif_intc::IrqError> {
@@ -154,28 +159,26 @@ fn probe_pch_pic_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let config = pch_pic_config(&mmio, base_vector, 0, input_count)
         .map_err(|error| OnProbeError::other(format!("invalid PCH-PIC config: {error}")))?;
 
-    register_pch_pic(dev, mmio, config)
+    register_pch_pic(dev, mmio, config, None)
 }
 
 fn probe_pch_pic_acpi(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     let (info, dev) = probe.into_parts();
-    let mut registered = false;
-
-    for pch_pic in info.root.routing().pch_pics() {
-        register_acpi_pch_pic(
-            PlatformDevice {
-                descriptor: dev.descriptor.clone(),
-            },
-            *pch_pic,
-        )?;
-        registered = true;
-    }
-
-    if registered {
-        Ok(())
-    } else {
-        Err(OnProbeError::NotMatch)
-    }
+    let pch_pics = info.root.routing().pch_pics();
+    let [pch_pic] = pch_pics else {
+        return if pch_pics.is_empty() {
+            Err(OnProbeError::NotMatch)
+        } else {
+            // A second PCH-PIC would reuse the same ACPI PlatformDevice id, so
+            // its Intc capability would either panic in rdrive or be shadowed
+            // by the first controller. Keep the unsupported topology explicit
+            // until controllers have a distinct capability identity.
+            Err(OnProbeError::other(
+                "multiple PCH-PIC instances are not supported",
+            ))
+        };
+    };
+    register_acpi_pch_pic(dev, *pch_pic)
 }
 
 fn register_acpi_pch_pic(dev: PlatformDevice, info: AcpiPchPic) -> Result<(), OnProbeError> {
@@ -191,7 +194,14 @@ fn register_acpi_pch_pic(dev: PlatformDevice, info: AcpiPchPic) -> Result<(), On
     ));
     let config = pch_pic_config(&mmio, 0, info.id, input_count)
         .map_err(|error| OnProbeError::other(format!("invalid ACPI PCH-PIC config: {error}")))?;
-    register_pch_pic(dev, mmio, config)
+    register_pch_pic(
+        dev,
+        mmio,
+        config,
+        Some(crate::irq::IrqDomainInstanceKey::FirmwareId(u32::from(
+            info.id,
+        ))),
+    )
 }
 
 fn pch_pic_config(
@@ -214,30 +224,34 @@ fn register_pch_pic(
     dev: PlatformDevice,
     mmio: MmioRaw,
     config: PchPicConfig,
+    instance: Option<crate::irq::IrqDomainInstanceKey>,
 ) -> Result<(), OnProbeError> {
+    if !crate::irq::domains_by_kind(crate::irq::IrqDomainKind::LoongArchPchPic).is_empty() {
+        return Err(OnProbeError::other(
+            "multiple PCH-PIC instances are not supported",
+        ));
+    }
     let PchPicParts {
         controller,
         cpu_interface,
     } = PchPicParts::new(mmio, config)
         .map_err(|error| OnProbeError::other(format!("failed to initialize PCH-PIC: {error}")))?;
-    let domain = crate::irq::alloc_irq_domain(
+    let domain = crate::irq::register_root(
         dev.descriptor.device_id(),
         crate::irq::IrqDomainKind::LoongArchPchPic,
+        instance,
     )
     .map_err(|error| {
         OnProbeError::other(format!("failed to register PCH-PIC domain: {error:?}"))
     })?;
 
     dev.register(rdif_intc::Intc::new(domain, controller));
-    if !RUNTIME.is_init() {
-        RUNTIME.init(PchRuntime {
-            domain,
-            cpu_interface,
-        });
-        // Publish only after the value is fully initialized.
-        REGISTERED.store(true, Ordering::Release);
-    } else {
-        warn!("additional Loongson PCH-PIC registered without a hard-IRQ CPU interface");
-    }
+    // The public domain registry owns the controller instance identity above.
+    // This private runtime only keeps the single PCH cascade CPU interface;
+    // the registry guard makes a second controller an explicit probe error.
+    let _ = RUNTIME.call_once(|| PchRuntime {
+        domain,
+        cpu_interface,
+    });
     Ok(())
 }

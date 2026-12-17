@@ -158,7 +158,7 @@ impl ArchTrait for Arch {
 
     fn virt_to_phys(vaddr: *const u8) -> usize {
         let vaddr = vaddr as usize;
-        if vaddr >= addrspace::VM_LOAD_ADDRESS {
+        if crate::mem::kimage_va_range().contains(&vaddr) {
             crate::mem::__kimage_va_to_pa(vaddr as *const u8)
         } else {
             addrspace::to_phys(vaddr)

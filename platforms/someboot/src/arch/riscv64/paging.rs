@@ -110,7 +110,6 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
     use crate::mem::mmu::MappingPurpose;
     let excluded = inputs.excluded;
     let kernel = inputs.kernel.clone();
-    let percpu = inputs.percpu.clone();
     let uart = inputs.uart;
     crate::mem::visit_boot_ram::<E>(map.iter(), |range, policy| {
         for mapping in ram_mappings(range, policy)? {
@@ -129,12 +128,6 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
     if let Some(mapping) = kernel_mapping(inputs.kernel_va, kernel)? {
         visit(
             MappingPurpose::Memory(crate::mem::MemoryType::KImage),
-            mapping,
-        )?;
-    }
-    if let Some(mapping) = cpu_area_mapping(percpu)? {
-        visit(
-            MappingPurpose::Memory(crate::mem::MemoryType::PerCpuData),
             mapping,
         )?;
     }
@@ -199,16 +192,6 @@ fn kernel_mapping(
 ) -> Result<Option<MapConfig<PteConfig>>, NoMapError> {
     (!is_ram_alias(start, range.start))
         .then(|| boot_mapping(start, range, MemoryCache::Normal))
-        .transpose()
-}
-
-fn cpu_area_mapping(range: Range<usize>) -> Result<Option<MapConfig<PteConfig>>, NoMapError> {
-    let vaddr = range
-        .start
-        .checked_add(super::addrspace::PERCPU_BASE)
-        .ok_or(NoMapError::InvalidRange)?;
-    (!is_ram_alias(vaddr, range.start))
-        .then(|| boot_mapping(vaddr, range, MemoryCache::Normal))
         .transpose()
 }
 

@@ -203,7 +203,7 @@ fn handle(vector) {
 }
 ```
 
-- `set_enable`、`set_affinity`：在 `ax_plat::irq::IrqAffinity` / `IpiTarget` 与 `somehal::irq` 对应枚举之间转换。
+- `set_enable`、`set_affinity`：`IrqAffinity` 与 `somehal::irq` 共用 `irq_framework` 类型，无需转换；`IpiTarget` 仍由 `axplat-dyn` 校验 CPU 在线后转发。
 - `resolve_percpu(hwirq)`：aarch64 走 `somehal::irq::aarch64_gic_irq_id_checked`；其它架构用 `CPU_LOCAL_IRQ_DOMAIN` 包装。
 - `send_ipi` / `ipi_irq`：转发 `IpiTarget` 到 `somehal::irq::send_ipi`。
 - `feature = "hv"` 时（RISC-V）：通过 `AtomicPtr<fn(usize) -> bool>` 暴露 `register_virtual_irq_injector`，让 hypervisor 注入 guest 中断。

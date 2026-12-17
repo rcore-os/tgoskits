@@ -1102,6 +1102,7 @@ fn build_runtime(
             );
             RuntimeError::from(error)
         })?;
+        let irq_affinity = serial_irq_affinity(irq_id, primary_cpu);
         let callback_bridge = bridge.clone();
         let callback_stats = stats.clone();
         let mut callback_rx = RuntimeIrqPublisher {
@@ -1128,7 +1129,7 @@ fn build_runtime(
                 callback_bridge.notify();
                 ax_hal::irq::IrqReturn::Handled
             }),
-            primary_cpu,
+            irq_affinity,
         );
         let handle = ax_hal::irq::request_irq(irq_id, request).map_err(|error| {
             warn!(
@@ -1166,16 +1167,44 @@ fn build_runtime(
     Ok(SerialRuntimeHandle { shared })
 }
 
+/// Selects the affinity requested by a serial IRQ registration.
+///
+/// The maintenance worker stays pinned to the boot CPU because it owns the
+/// UART registers and the mailbox for that port. On RISC-V the serial device's
+/// firmware `interrupt-parent` is a PLIC root whose per-CPU context set may
+/// not cover the boot CPU. Validate the worker's fixed target once through the
+/// existing platform affinity operation while the serial source is still
+/// unarmed: a PLIC validates a disabled source's target before writing any
+/// routing register, so this check neither arms the line nor duplicates an
+/// MMIO write. Only an exact `InvalidCpu` switches the request to the
+/// controller's own target set; every other error keeps the fixed request so
+/// registration itself reports the real controller failure. Other
+/// architectures request the fixed worker CPU directly.
+fn serial_irq_affinity(irq_id: ax_hal::irq::IrqId, owner_cpu: usize) -> ax_hal::irq::IrqAffinity {
+    let fixed = ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(owner_cpu));
+    if cfg!(target_arch = "riscv64")
+        && matches!(
+            ax_hal::irq::set_affinity(irq_id, fixed),
+            Err(ax_hal::irq::IrqError::InvalidCpu)
+        )
+    {
+        warn!(
+            "serial IRQ controller has no endpoint for CPU {owner_cpu}; using its own target set"
+        );
+        ax_hal::irq::IrqAffinity::Any
+    } else {
+        fixed
+    }
+}
+
 fn serial_irq_request(
     request: ax_hal::irq::IrqRequest,
-    primary_cpu: usize,
+    affinity: ax_hal::irq::IrqAffinity,
 ) -> ax_hal::irq::IrqRequest {
     request
         .hard_handler()
         .share_mode(ax_hal::irq::ShareMode::Shared)
-        .affinity(ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(
-            primary_cpu,
-        )))
+        .affinity(affinity)
         .auto_enable(ax_hal::irq::AutoEnable::No)
 }
 
@@ -1668,7 +1697,7 @@ mod tests {
     fn serial_irq_stays_disabled_until_the_worker_starts_the_port() {
         let request = serial_irq_request(
             ax_hal::irq::IrqRequest::new(|_| ax_hal::irq::IrqReturn::Handled),
-            0,
+            ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(0)),
         );
 
         assert_eq!(

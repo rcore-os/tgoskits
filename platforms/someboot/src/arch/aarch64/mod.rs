@@ -17,6 +17,8 @@ mod entry;
 mod head;
 pub(crate) mod irq;
 pub mod paging;
+
+pub(crate) const CANONICAL_HALF_BITS: usize = 48;
 mod power;
 pub(crate) use power::prepare as prepare_power;
 pub mod relocate;
@@ -34,9 +36,7 @@ pub(crate) use paging::visit_boot_mappings;
 use crate::{
     ArchTrait, SystimerArch,
     arch::{addrspace::PAGE_OFFSET, trap::trap_addr},
-    consts::VM_LOAD_ADDRESS,
     mem::{__kimage_va_to_pa, PageTableInfo},
-    smp::cpu_area_virtual_region,
     timer::{self, ArchTimerMode},
 };
 
@@ -113,16 +113,19 @@ impl ArchTrait for Arch {
     }
 
     fn virt_to_phys(vaddr: *const u8) -> usize {
+        let vaddr = vaddr as usize;
         if crate::mem::mmu::is_kernel_relocated() {
-            if cpu_area_virtual_region().contains(&(vaddr as usize)) {
-                vaddr as usize - 0xFF00_0000_0000 - PAGE_OFFSET
-            } else if vaddr as usize >= VM_LOAD_ADDRESS {
-                __kimage_va_to_pa(vaddr)
+            // The published boot layout owns the direct-map and CPU-alias
+            // windows. This fallback only classifies the kernel image and
+            // keeps the pre-MMU identity rule instead of masking arbitrary
+            // high addresses to 48 bits.
+            if crate::mem::kimage_va_range().contains(&vaddr) {
+                __kimage_va_to_pa(vaddr as *const u8)
             } else {
-                vaddr as usize & 0xffff_ffff_ffff
+                vaddr
             }
         } else {
-            vaddr as usize
+            vaddr
         }
     }
 

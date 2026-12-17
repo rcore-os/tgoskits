@@ -147,10 +147,22 @@ pub(crate) async fn run_qemu_case(
     if let Some(archive) = &symbol_initramfs {
         qemu.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
     }
-    let serial_rx = if case.case.feature.as_deref() == Some("serial-rx") {
-        Some(super::serial_rx::SerialRxFixture::start(&mut qemu).await?)
-    } else {
-        None
+    let serial_rx = match case.case.feature.as_deref() {
+        Some("serial-rx") => Some(
+            super::serial_rx::SerialRxFixture::start(
+                &mut qemu,
+                super::serial_rx::SerialRxMode::Pl011LateByte,
+            )
+            .await?,
+        ),
+        Some("plic0-uart-rx") => Some(
+            super::serial_rx::SerialRxFixture::start(
+                &mut qemu,
+                super::serial_rx::SerialRxMode::SimpleInput,
+            )
+            .await?,
+        ),
+        _ => None,
     };
     let result = arceos
         .app

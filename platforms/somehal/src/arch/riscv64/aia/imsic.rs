@@ -102,7 +102,10 @@ fn parse_imsic(info: &FdtInfo<'_>) -> Result<RiscvImsic, OnProbeError> {
     let mut seen_targets = Vec::new();
     let mut seen_harts = Vec::new();
     for (pair, address) in cells.as_chunks::<2>().0.iter().zip(addresses) {
-        let hart = crate::arch::cpu_hart_from_intc(info, Phandle::from(pair[0]))?;
+        let intc = info
+            .get_by_phandle(Phandle::from(pair[0]))
+            .ok_or_else(|| OnProbeError::other("RISC-V CPU interrupt controller is missing"))?;
+        let hart = crate::arch::cpu_hart_from_intc(intc)?;
         let target = layout
             .target(address)
             .map_err(|err| OnProbeError::other(format!("invalid IMSIC target: {err:?}")))?;

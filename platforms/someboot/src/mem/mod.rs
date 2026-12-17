@@ -7,11 +7,15 @@ pub use kernutil::memory::{
 use num_align::NumAlign;
 use ranges_ext::*;
 
+pub mod layout;
 pub mod mmu;
 pub(crate) mod no_map;
 pub(crate) mod ram;
 pub(crate) mod region;
 
+pub use layout::{
+    ArchLayoutConstraints, BootLayout, DirectMapWindow, LayoutError, LinearMapping, plan_layout,
+};
 pub use mmu::PteConfig;
 pub use no_map::{NoMapError, NoMapRegions};
 pub use page_table_generic::*;
@@ -93,6 +97,16 @@ pub(crate) fn configured_user_space(end: usize) -> Range<usize> {
 static mut VM_LOAD_OFFSET: isize = 0;
 static MEMORY_MAP: BootCell<MemoryMap> = BootCell::new(MemoryMap::new());
 
+struct BootMappings {
+    layout: Option<BootLayout>,
+    ram: heapless::Vec<Range<usize>, MEMORY_MAP_CAPACITY>,
+}
+
+static BOOT_MAPPINGS: BootCell<BootMappings> = BootCell::new(BootMappings {
+    layout: None,
+    ram: heapless::Vec::new(),
+});
+
 /// Load address of the kernel start
 static mut KIMAGE_START: Option<PhysAddr> = None;
 /// Load address of the kernel end
@@ -149,6 +163,36 @@ pub fn cpu_area_phys_to_virt(paddr: usize) -> *mut u8 {
     crate::arch::Arch::cpu_area_phys_to_virt(paddr)
 }
 
+/// Publishes the validated boot layout and the RAM ranges used to plan it.
+///
+/// # Safety
+///
+/// The boot CPU must call this once with exclusive access before starting
+/// secondary CPUs. Both the layout and its RAM ranges are immutable afterwards.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "x86_64"
+))]
+pub(crate) unsafe fn publish_boot_layout(layout: BootLayout, ram: &[Range<usize>]) {
+    // SAFETY: the boot CPU has exclusive access until secondary startup.
+    // Copy only initialized ranges into static storage before exposing the layout.
+    unsafe {
+        BOOT_MAPPINGS.update(|slot| {
+            assert!(slot.layout.is_none(), "boot layout already published");
+            slot.ram
+                .extend_from_slice(ram)
+                .expect("boot RAM ranges exceed capacity");
+            slot.layout = Some(layout);
+        });
+    }
+}
+
+/// Returns the validated boot layout once the platform has published it.
+pub fn boot_layout() -> Option<&'static BootLayout> {
+    BOOT_MAPPINGS.layout.as_ref()
+}
+
 /// kernel image 物理地址转换为内核虚拟地址
 pub(crate) fn __kimage_va(paddr: usize) -> *mut u8 {
     (paddr as isize - vm_load_offset()) as usize as *mut u8
@@ -156,6 +200,25 @@ pub(crate) fn __kimage_va(paddr: usize) -> *mut u8 {
 
 pub(crate) fn __kimage_va_to_pa(vaddr: *const u8) -> usize {
     (vaddr as usize as isize + vm_load_offset()) as usize
+}
+
+/// Virtual interval covered by the kernel-image mapping.
+///
+/// Reverse conversion must classify by this exact interval instead of a
+/// `VA >= VM_LOAD_ADDRESS` threshold: a high RAM direct-map address may lie
+/// above the image load address without belonging to the image.
+pub fn kimage_va_range() -> core::ops::Range<usize> {
+    // The inherited EFI handoff entry classifies addresses before
+    // `setup_entry()` publishes the image bounds. Nothing can be image-backed
+    // at that point, so fall back to the direct-map rules instead of treating
+    // the missing bounds as a failure.
+    let Some(start) = (unsafe { KIMAGE_START }) else {
+        return 0..0;
+    };
+    let end = unsafe { KIMAGE_END };
+    let range =
+        kimage_mapping_cover(start.as_usize()..end.as_usize()).expect("invalid image extent");
+    __kimage_va(range.start) as usize..__kimage_va(range.end) as usize
 }
 
 pub fn memory_map() -> &'static [MemoryDescriptor] {
@@ -181,6 +244,13 @@ pub fn dma_coherent_after_mapping_update() {
 /// 物理RAM实际转换为的内核虚拟地址
 pub fn phys_to_virt(paddr: usize) -> *mut u8 {
     if mmu::is_kernel_relocated() {
+        if let Some(layout) = boot_layout() {
+            // The image and CPU-area windows take precedence over the direct
+            // map because their physical bytes are covered by both.
+            return layout
+                .phys_to_virt(paddr)
+                .map_or_else(|| __va(paddr), |vaddr| vaddr as *mut u8);
+        }
         if kimage_range().contains(&paddr) {
             __kimage_va(paddr)
         } else if cpu_area_region().contains(&paddr) {
@@ -199,8 +269,33 @@ pub fn phys_to_virt(paddr: usize) -> *mut u8 {
     }
 }
 
+/// Converts one kernel virtual address back to physical memory.
+///
+/// After relocation only the planned image, CPU-area and direct-map windows
+/// are accepted. The direct-map window spans sparse-RAM holes, so a result is
+/// returned only when the physical address belongs to an actual RAM range.
+/// Vmalloc, MMIO, unplanned high addresses and direct-map holes return `None`
+/// instead of having the direct-map offset subtracted from them.
+pub fn try_virt_to_phys(vaddr: *const u8) -> Option<usize> {
+    if !mmu::is_kernel_relocated() {
+        return Some(vaddr as usize);
+    }
+    if let Some(layout) = boot_layout() {
+        // `BootLayout::virt_to_phys()` is only a window transform. Check the
+        // result against the authoritative RAM ranges so a VA in a sparse-RAM
+        // hole is not handed to DMA or cache-maintenance code as a mapping.
+        return layout.virt_to_phys_in_ram(vaddr as usize, &BOOT_MAPPINGS.ram);
+    }
+    Some(crate::arch::Arch::virt_to_phys(vaddr))
+}
+
+/// Converts one kernel virtual address back to physical memory.
+///
+/// This is the existing infallible fast path: addresses outside every planned
+/// mapping retain the pre-MMU identity meaning. Callers that need to reject an
+/// unmapped address use [`try_virt_to_phys`].
 pub fn virt_to_phys(vaddr: *const u8) -> usize {
-    crate::arch::Arch::virt_to_phys(vaddr)
+    try_virt_to_phys(vaddr).unwrap_or(vaddr as usize)
 }
 
 pub(crate) fn _fixmap_io(paddr: usize) -> *mut u8 {
@@ -601,7 +696,7 @@ pub(crate) fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
 }
 
 /// Coalesces temporary RAM aliases after no-map pages have been split out.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+#[cfg(any(not(target_arch = "loongarch64"), test))]
 pub(crate) fn visit_boot_ram<'a, E: From<NoMapError>>(
     map: impl IntoIterator<Item = &'a MemoryDescriptor>,
     mut visit: impl FnMut(Range<usize>, MemoryMapping) -> Result<(), E>,
