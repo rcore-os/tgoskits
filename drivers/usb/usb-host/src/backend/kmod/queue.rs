@@ -333,7 +333,7 @@ mod tests {
         // must remain occupied until hardware finishes the abandoned command.
         finished.clear_finished(addr);
         let reuse_before_completion = catch_unwind(AssertUnwindSafe(|| {
-            let _ = finished.take_waiter(addr);
+            drop(finished.take_waiter(addr));
         }));
         assert!(reuse_before_completion.is_err());
 
