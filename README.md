@@ -15,43 +15,7 @@ English | [中文](README_CN.md)
 
 ## Quick start
 
-Choose the path that fits your workflow. Studio discovers existing test configurations and can create an isolated experiment from a board preset without changing the source configuration.
-
-<table>
-<tr>
-<th>Manual use</th>
-<th>Use an AI Agent</th>
-</tr>
-<tr>
-<td valign="top">
-
-On Linux, install the pinned Rust toolchain, Node.js 22.12+ and npm, then run:
-
-```bash
-cargo xtask studio
-```
-
-Open the printed `url` and enter the single-use pairing code within two minutes. In Studio, run existing ArceOS, StarryOS, or Axvisor cases, or create an isolated experiment from a preset, edit its configuration, preview the diff, and run it. Each checkout has its own port, and each run can select a local or remote server.
-
-</td>
-<td valign="top">
-
-Copy the prompt below to Claude Code, Codex, Cursor, Trae, GitHub Copilot, or another AI Agent. The agent reads the repository rules and hardware skill, then returns a Studio link, run reference, and log location.
-
-```text
-Complete a reproducible hardware or virtual-board test in the current TGOSKits checkout:
-1. Read AGENTS.md and .agents/skills/hardware-adaptation/SKILL.md.
-2. Start cargo xtask studio. If the checkout is remote, establish SSH forwarding and give me a browser-ready link.
-3. Discover existing ArceOS, StarryOS, and Axvisor cases and available servers first.
-4. Prefer an isolated experiment created from the qemu-aarch64 preset. Do not modify existing test configurations. For a physical board, select the server for this run.
-5. Run the test, update progress in Studio, and show the logs. Return the run reference, final status, failure reason if any, and log path.
-```
-
-</td>
-</tr>
-</table>
-
-Reopen the agent after setup to continue the same workflow. See [hardware adaptation and replay](tools/hardware-kit/README.md) for remote access, board prerequisites, and CLI examples.
+For Studio, remote workspaces, test discovery, experiment configuration, QEMU runs, or physical-board tests, use the `hardware-adaptation` skill and describe the target system, architecture, board, and acceptance goal. The skill selects the commands supported by the current checkout, keeps existing configurations isolated, and returns reproducible run evidence.
 
 ## 1. Introduction
 
