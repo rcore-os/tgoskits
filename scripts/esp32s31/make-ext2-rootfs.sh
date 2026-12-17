@@ -62,6 +62,15 @@ cat > "$ROOT/etc/profile" <<'PROFILE'
 export HOME=/root
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 PROFILE
+cat > "$ROOT/init" <<'INIT'
+#!/bin/sh
+export HOME=/root
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PS1='~ # '
+echo STARRY_RV32_BOARD_INIT_PASSED
+exec /bin/sh
+INIT
+chmod 755 "$ROOT/init"
 if [ -n "$EXTRA" ]; then
     cp -a "$EXTRA/." "$ROOT/"
 fi

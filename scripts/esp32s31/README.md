@@ -133,6 +133,10 @@ $FLASH write-bin -c esp32s31 -p $PORT -B 921600 0x70F000 linux.size   # 最后�
 依赖 `unsquashfs`（squashfs-tools）、`mke2fs/e2fsck`（e2fsprogs）与 `fakeroot`。
 镜像默认 2 MiB，最大 8 MiB；文件属主在 `fakeroot` 下置为 root。
 
+脚本生成的镜像包含 `/init` 脚本：导出 `HOME`、`PATH` 与固定提示符 `PS1='~ # '`，
+输出 `STARRY_RV32_BOARD_INIT_PASSED` 后 `exec /bin/sh`，使板级启动进入可交互的
+动态 BusyBox shell。传入第四个参数 `EXTRA` 目录时可追加或覆盖文件。
+
 烧写 rootfs 分区：
 
 ```bash
@@ -140,3 +144,39 @@ espflash write-bin -c esp32s31 -p PORT -B 921600 0x710000 out/rootfs.ext2
 ```
 
 不需要重新烧写内核；`/dev/console` 仍由 UART0 `ttyS0` 提供。
+
+## board-test.py（板级自动化验证）
+
+`board-test.py` 在连接于 `/dev/ttyUSB0` 的 ESP32-S31 实板上执行端到端验证：
+
+1. 可选执行 `cargo xtask starry build --preset esp32s31`；
+2. 校验 `linux.size` 的 magic、镜像大小与 CRC32；
+3. 按顺序烧写分区表（可选）、rootfs（可选）、`Image`（`0x210000`）、
+   清单 `linux.size`（`0x70F000`，最后写入）；
+4. 通过 CP210x 的 DTR/RTS 线复位进入正常启动，捕获 115200 8N1 串口日志；
+5. 检查 StarryOS RV32 banner、内核初始化日志、内置 initramfs、ext2 只读根挂载
+   与用户态 init 标记 `STARRY_RV32_BOARD_INIT_PASSED`；
+6. 交互执行 `echo`、两次 `cat /proc/uptime`（间隔覆盖 32 位 tick 回绕
+   `13.42 s`）、`uname -a` 与稳定标记，确认 CLIC timer、动态用户态与 shell 持续可用；
+7. 扫描日志中的 panic、未知 trap、未路由 CLIC 输入、init 查找失败与
+   `RuntimeFailure(4)`，把完整串口日志写入 `target/esp32s31-starry/board-test.log`。
+
+完整板测流程：
+
+```bash
+cargo xtask starry build --preset esp32s31
+./scripts/esp32s31/make-ext2-rootfs.sh out/userland out/rootfs.ext2 0x200000
+python3 scripts/esp32s31/board-test.py --rootfs out/rootfs.ext2
+```
+
+只更新内核并复用板上已有 rootfs：
+
+```bash
+python3 scripts/esp32s31/board-test.py
+```
+
+不烧写、仅复位并校验当前镜像：
+
+```bash
+python3 scripts/esp32s31/board-test.py --no-flash
+```
