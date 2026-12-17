@@ -7,7 +7,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
+use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use ax_runtime::hal::{mem::phys_to_virt, trap::PageFaultFlags};
 
 use super::{
@@ -20,6 +20,61 @@ static STORED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PAGE_INS: AtomicUsize = AtomicUsize::new(0);
 static PAGE_OUTS: AtomicUsize = AtomicUsize::new(0);
 const MAX_COMPRESSED_BYTES: usize = PAGE_SIZE_4K / 2;
+pub(super) const RECENT_FAULT_WINDOW_CAPACITY: usize = 32;
+
+/// Fixed-capacity LRU window of recently faulted-in base pages protected from
+/// automatic reclaim so multi-page instructions and syscalls cannot livelock
+/// by evicting their own active working set.
+#[derive(Clone, Debug)]
+pub(super) struct RecentFaultWindow {
+    pages: [VirtAddr; RECENT_FAULT_WINDOW_CAPACITY],
+    len: usize,
+}
+
+impl RecentFaultWindow {
+    pub(super) const fn new() -> Self {
+        Self {
+            pages: [VirtAddr::from_usize(0); RECENT_FAULT_WINDOW_CAPACITY],
+            len: 0,
+        }
+    }
+
+    pub(super) fn record(&mut self, address: VirtAddr) {
+        let page = address.align_down_4k();
+        if let Some(pos) = self.pages[..self.len].iter().position(|&va| va == page) {
+            self.pages[pos..self.len].rotate_left(1);
+            return;
+        }
+        if self.len < RECENT_FAULT_WINDOW_CAPACITY {
+            self.pages[self.len] = page;
+            self.len += 1;
+        } else {
+            self.pages.copy_within(1.., 0);
+            self.pages[RECENT_FAULT_WINDOW_CAPACITY - 1] = page;
+        }
+    }
+
+    pub(super) fn contains(&self, address: VirtAddr) -> bool {
+        let page = address.align_down_4k();
+        self.pages[..self.len].contains(&page)
+    }
+
+    pub(super) fn remove_range(&mut self, range: VirtAddrRange) {
+        let mut write = 0;
+        for read in 0..self.len {
+            let va = self.pages[read];
+            if !range.contains(va) {
+                self.pages[write] = va;
+                write += 1;
+            }
+        }
+        self.len = write;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+    }
+}
 
 fn available_swap_bytes(total_ram: usize, stored_pages: usize, stored_bytes: usize) -> usize {
     let pages = (total_ram / 2 / PAGE_SIZE_4K).saturating_sub(stored_pages);
@@ -134,13 +189,19 @@ impl AddrSpace {
     }
 
     pub(super) fn forget_swap_range(&mut self, range: VirtAddrRange) {
+        self.recent_fault_pages.remove_range(range);
         while let Some((&address, _)) = self.swapped_pages.range(range.start..range.end).next() {
             self.swapped_pages.remove(&address);
         }
     }
 
+    pub(super) fn record_recent_fault_page(&mut self, address: VirtAddr) {
+        self.recent_fault_pages.record(address);
+    }
+
     pub(super) fn finish_swap_in(&mut self, address: VirtAddr) {
         if self.swapped_pages.remove(&address).is_some() {
+            self.recent_fault_pages.record(address);
             PAGE_INS.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -160,16 +221,32 @@ impl AddrSpace {
     }
 
     /// Scan a bounded number of resident slots, resuming after the last visit.
-    /// This first backend skips shared, pinned, huge, locked and file pages.
+    /// This first backend skips shared, pinned, huge, locked, file, and
+    /// recently faulted working-set pages.
     pub(crate) fn swap_out_batch(&mut self, scan_limit: usize) -> StarryResult<usize> {
-        let scan_limit = scan_limit.min(SwapPage::available_pages());
-        if scan_limit == 0 {
+        self.swap_out_batch_with_limits(scan_limit, scan_limit, None)
+    }
+
+    /// Scan up to `scan_limit` resident slots and evict at most `reclaim_limit`
+    /// cold anonymous pages, skipping `exclude_va` and the recent-fault window.
+    pub(crate) fn swap_out_batch_with_limits(
+        &mut self,
+        scan_limit: usize,
+        reclaim_limit: usize,
+        exclude_va: Option<VirtAddr>,
+    ) -> StarryResult<usize> {
+        let reclaim_limit = reclaim_limit.min(SwapPage::available_pages());
+        if scan_limit == 0 || reclaim_limit == 0 {
             return Ok(0);
         }
+        let exclude_page = exclude_va.map(MemoryAddr::align_down_4k);
         let mut keys = Vec::new();
-        keys.try_reserve(scan_limit)
+        keys.try_reserve(reclaim_limit.min(scan_limit))
             .map_err(|_| StarryError::NoMemory)?;
         for _ in 0..scan_limit {
+            if keys.len() >= reclaim_limit {
+                break;
+            }
             let next = match self.swap_scan_cursor {
                 Some(after) => self
                     .mapping_slots
@@ -180,12 +257,25 @@ impl AddrSpace {
                     .next(),
                 None => self.mapping_slots.iter().next(),
             };
-            let Some((&key, _)) = next else {
+            let Some((&key, slot)) = next else {
                 self.swap_scan_cursor = None;
                 break;
             };
             self.swap_scan_cursor = Some(key);
+            if exclude_page == Some(key.va) || self.recent_fault_pages.contains(key.va) {
+                continue;
+            }
+            if slot.page_order != PageOrder::BASE
+                || slot.resident_kind() != Some(RssKind::Anon)
+                || slot.page.state() != PageState::Present
+                || slot.page.mapping_refs() != 1
+            {
+                continue;
+            }
             keys.push(key);
+        }
+        if keys.is_empty() {
+            return Ok(0);
         }
         self.swap_out_pages(&keys)
     }
@@ -321,6 +411,12 @@ impl AddrSpace {
             range.end
         };
         self.swap_out_pages(&keys)?;
+        if let Some(covered) = VirtAddrRange::try_from_start_size(
+            range.start,
+            cursor.as_usize().saturating_sub(range.start.as_usize()),
+        ) {
+            self.recent_fault_pages.remove_range(covered);
+        }
         Ok(cursor)
     }
 }
@@ -627,5 +723,53 @@ mod tests {
             space.mutation_gate.clear_repair();
             space.reset_uninstalled_for_loader().unwrap();
         }
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+mod unit_tests {
+    use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
+
+    use super::{RECENT_FAULT_WINDOW_CAPACITY, RecentFaultWindow};
+
+    #[test]
+    fn recent_fault_window_tracks_lru_and_evicts_oldest() {
+        let base = VirtAddr::from(0x1000_0000usize);
+        let mut window = RecentFaultWindow::new();
+
+        for i in 0..RECENT_FAULT_WINDOW_CAPACITY {
+            // Unaligned addresses must normalize to their base page.
+            window.record(base + i * PAGE_SIZE_4K + 0x123);
+        }
+        assert!(window.contains(base));
+        assert!(window.contains(base + (RECENT_FAULT_WINDOW_CAPACITY - 1) * PAGE_SIZE_4K));
+
+        // Re-recording the oldest page promotes it to MRU so page 1 is evicted next.
+        window.record(base + 0x77);
+        window.record(base + RECENT_FAULT_WINDOW_CAPACITY * PAGE_SIZE_4K);
+        assert!(window.contains(base));
+        assert!(!window.contains(base + PAGE_SIZE_4K));
+        assert!(window.contains(base + RECENT_FAULT_WINDOW_CAPACITY * PAGE_SIZE_4K));
+    }
+
+    #[test]
+    fn recent_fault_window_removes_ranges_and_clears() {
+        let base = VirtAddr::from(0x2000_0000usize);
+        let mut window = RecentFaultWindow::new();
+        for i in 0..6 {
+            window.record(base + i * PAGE_SIZE_4K);
+        }
+        let remove = VirtAddrRange::from_start_size(base + PAGE_SIZE_4K, 3 * PAGE_SIZE_4K);
+        window.remove_range(remove);
+        assert!(window.contains(base));
+        assert!(!window.contains(base + PAGE_SIZE_4K));
+        assert!(!window.contains(base + 2 * PAGE_SIZE_4K));
+        assert!(!window.contains(base + 3 * PAGE_SIZE_4K));
+        assert!(window.contains(base + 4 * PAGE_SIZE_4K));
+        assert!(window.contains(base + 5 * PAGE_SIZE_4K));
+
+        window.clear();
+        assert!(!window.contains(base));
+        assert!(!window.contains(base + 5 * PAGE_SIZE_4K));
     }
 }

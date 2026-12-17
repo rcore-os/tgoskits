@@ -19,7 +19,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 
-use ax_memory_addr::{PhysAddr, VirtAddr};
+use ax_memory_addr::{MemoryAddr, PhysAddr, VirtAddr};
 use ax_runtime::{hal::trap::PageFaultFlags, task::sync::WaitQueue};
 
 use super::{
@@ -1055,15 +1055,27 @@ impl MmPin {
         access_flags: PageFaultFlags,
         available: usize,
     ) -> FaultResult {
+        const DIRECT_SWAP_SCAN_LIMIT: usize = 64;
+        const DIRECT_SWAP_RECLAIM_LIMIT: usize = 8;
+
+        let total = ax_runtime::hal::mem::total_ram_size();
+        let under_pressure = available < total / 4;
+        let fault_page = vaddr.align_down_4k();
         let plan = {
             let mut aspace = self.0.aspace.lock();
-            if available < ax_runtime::hal::mem::total_ram_size() / 8 {
+            if available < total / 8 {
                 // Couple reclaim to allocation when the background worker
-                // cannot keep up. Scan only this MM and only one bounded
-                // anonymous batch: user-copy faults may already hold file
-                // locks, so invoking file-cache reclaim here could deadlock.
+                // cannot keep up. Scan only this MM for a small cold anonymous
+                // batch while excluding the faulting page and recently faulted
+                // working-set pages: user-copy faults may already hold file
+                // locks, so invoking file-cache reclaim here could deadlock,
+                // and evicting hot pages would livelock multi-page accesses.
                 // Take the fault preimage after any swap epoch publication.
-                if let Err(error) = aspace.swap_out_batch(128) {
+                if let Err(error) = aspace.swap_out_batch_with_limits(
+                    DIRECT_SWAP_SCAN_LIMIT,
+                    DIRECT_SWAP_RECLAIM_LIMIT,
+                    Some(fault_page),
+                ) {
                     debug!(
                         "direct anonymous swap for MM {} deferred: {error}",
                         self.id().get()
@@ -1076,10 +1088,19 @@ impl MmPin {
                 Err(result) => return result,
             }
         };
-        self.resolve_page_fault_plan(plan, vaddr)
+        self.resolve_page_fault_plan_with_pressure(plan, vaddr, under_pressure)
     }
 
     fn resolve_page_fault_plan(&self, plan: PageFaultPlan, vaddr: VirtAddr) -> FaultResult {
+        self.resolve_page_fault_plan_with_pressure(plan, vaddr, false)
+    }
+
+    fn resolve_page_fault_plan_with_pressure(
+        &self,
+        plan: PageFaultPlan,
+        vaddr: VirtAddr,
+        under_pressure: bool,
+    ) -> FaultResult {
         // Allocation, file I/O and page-cache reservation happen with no
         // address-space metadata lock held. The apply phase below rechecks the
         // exact VMA epoch and PTE preimage before publishing anything.
@@ -1106,7 +1127,13 @@ impl MmPin {
         let mut attempt = prepared.into_apply_attempt();
         let outcome = {
             let mut aspace = self.0.aspace.lock();
-            aspace.apply_prepared_page_fault(&mut attempt)
+            let outcome = aspace.apply_prepared_page_fault(&mut attempt);
+            if under_pressure
+                && matches!(outcome, PageFaultApplyOutcome::Complete(FaultResult::Handled))
+            {
+                aspace.record_recent_fault_page(vaddr);
+            }
+            outcome
         };
         let result = match outcome {
             PageFaultApplyOutcome::Complete(result) => result,
@@ -1140,11 +1167,14 @@ impl MmPin {
                 {
                     FaultResult::Retry
                 } else {
-                    let aspace = self.0.aspace.lock();
+                    let mut aspace = self.0.aspace.lock();
                     if aspace
                         .acknowledge_tlb_requests(core::slice::from_ref(&request))
                         .is_ok()
                     {
+                        if under_pressure {
+                            aspace.record_recent_fault_page(vaddr);
+                        }
                         FaultResult::Handled
                     } else {
                         FaultResult::Retry
@@ -1707,7 +1737,8 @@ fn run_reclaimer(mut stop: impl FnMut() -> bool) {
                     }
                 },
             );
-            if clean != 0 || swapped != 0 {
+            let available_after = ax_alloc::global_allocator().available_bytes();
+            if (clean != 0 || swapped != 0) && available_after > available {
                 ax_std::thread::yield_now();
                 continue;
             }
@@ -1953,6 +1984,114 @@ mod tests {
         let mut contents = [0; 4096];
         pin.lock().read(start, &mut contents).unwrap();
         assert_eq!(contents, [0x5a; 4096]);
+        drop(pin);
+        let permit = handle.release_user_ref().unwrap();
+        drop(handle);
+        permit.reclaim().unwrap();
+    }
+
+    #[axtest::axtest]
+    fn low_memory_faults_preserve_recent_working_set_and_faulting_page() {
+        use ax_memory_addr::{PAGE_SIZE_4K, VirtAddrRange};
+        use ax_runtime::hal::paging::MappingFlags;
+
+        let start = VirtAddr::from(0x7540_0000);
+        let p0 = start;
+        let p1 = start + PAGE_SIZE_4K;
+        let p2 = start + 2 * PAGE_SIZE_4K;
+        let p3 = start + 3 * PAGE_SIZE_4K;
+        let aspace = Arc::new(Mutex::new(
+            AddrSpace::new_empty(start, 4 * PAGE_SIZE_4K).unwrap(),
+        ));
+        let handle = MmHandle::from_arc(aspace).unwrap();
+        let pin = handle.pin().unwrap();
+        let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+        let write = PageFaultFlags::WRITE | PageFaultFlags::USER;
+
+        {
+            let mut space = pin.lock();
+            space
+                .map(
+                    start,
+                    2 * PAGE_SIZE_4K,
+                    flags,
+                    true,
+                    MappingOperation::new_alloc(start, PAGE_SIZE_4K, "[cold-pages]"),
+                )
+                .unwrap();
+            space.write(p0, &[0x11; PAGE_SIZE_4K]).unwrap();
+            space.write(p1, &[0x22; PAGE_SIZE_4K]).unwrap();
+            space
+                .map(
+                    p2,
+                    2 * PAGE_SIZE_4K,
+                    flags,
+                    false,
+                    MappingOperation::new_alloc(p2, PAGE_SIZE_4K, "[hot-pages]"),
+                )
+                .unwrap();
+        }
+
+        // First low-memory fault reclaims cold pages (p0, p1) and protects p2.
+        assert_eq!(
+            pin.handle_page_fault_with_available_memory(p2, write, 0),
+            FaultResult::Handled
+        );
+        {
+            let space = pin.lock();
+            assert!(space.pt.query(p0).is_err());
+            assert!(space.pt.query(p1).is_err());
+            assert!(space.pt.query(p2).is_ok());
+            assert_eq!(space.swapped_page_count(), 2);
+        }
+
+        // Second low-memory fault on p3 must NOT evict recently faulted p2:
+        // both pages must remain simultaneously resident for multi-page instructions.
+        assert_eq!(
+            pin.handle_page_fault_with_available_memory(p3, write, 0),
+            FaultResult::Handled
+        );
+        {
+            let mut space = pin.lock();
+            space.write(p2, &[0x33; PAGE_SIZE_4K]).unwrap();
+            space.write(p3, &[0x44; PAGE_SIZE_4K]).unwrap();
+            assert!(space.pt.query(p2).is_ok());
+            assert!(space.pt.query(p3).is_ok());
+            // Background scan must also skip recently faulted working-set pages.
+            assert_eq!(space.swap_out_batch(16).unwrap(), 0);
+            assert!(space.pt.query(p2).is_ok());
+            assert!(space.pt.query(p3).is_ok());
+
+            // Write-protect p2 and take a low-memory write fault on p2:
+            // direct reclaim must exclude the faulting page itself and upgrade in place.
+            let key = super::super::MappingSlotKey {
+                space_id: space.id,
+                va: p2,
+            };
+            let page = space.mapping_slots.get(&key).unwrap().page.clone();
+            space.protect_mapping_slots(&[(key, page)]).unwrap();
+        }
+        assert_eq!(
+            pin.handle_page_fault_with_available_memory(p2 + 0x100, write, 0),
+            FaultResult::Handled
+        );
+        {
+            let mut space = pin.lock();
+            let (_, p2_flags, _) = space.pt.query(p2).unwrap();
+            assert!(p2_flags.contains(MappingFlags::WRITE));
+            assert!(space.pt.query(p3).is_ok());
+
+            // Explicit MADV_PAGEOUT still evicts pages regardless of recent-fault protection.
+            let hot_range = VirtAddrRange::from_start_size(p2, 2 * PAGE_SIZE_4K);
+            assert_eq!(
+                space.pageout_anonymous_batch(hot_range).unwrap(),
+                hot_range.end
+            );
+            assert!(space.pt.query(p2).is_err());
+            assert!(space.pt.query(p3).is_err());
+            assert_eq!(space.swapped_page_count(), 4);
+        }
+
         drop(pin);
         let permit = handle.release_user_ref().unwrap();
         drop(handle);
