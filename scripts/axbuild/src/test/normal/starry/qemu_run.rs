@@ -463,17 +463,24 @@ impl Starry {
         asset_config: &case::CaseAssetConfig,
         asset_target_dir: &Path,
     ) -> anyhow::Result<()> {
-        if prepared_case.external_kernel.is_some() && prepared_case.qemu.to_bin {
-            self.app
-                .prepare_elf_artifact(built_elf.to_path_buf(), true)
-                .await?;
-        }
+        let prepared_starry_elf =
+            if prepared_case.external_kernel.is_some() && prepared_case.qemu.to_bin {
+                self.app
+                    .prepare_elf_artifact(built_elf.to_path_buf(), true)
+                    .await?;
+                built_elf.with_extension("elf")
+            } else {
+                built_elf.to_path_buf()
+            };
         crate::axvisor::guest_build::prepare_with_env(
             &mut self.app,
             &prepared_case.case.qemu_config_path,
             &[
                 ("AXBUILD_ARCH", request.arch.clone()),
-                ("AXBUILD_STARRY_ELF", built_elf.display().to_string()),
+                (
+                    "AXBUILD_STARRY_ELF",
+                    prepared_starry_elf.display().to_string(),
+                ),
             ],
         )
         .await?;
