@@ -81,15 +81,15 @@ fn positioned_write_file(file_like: &Arc<dyn FileLike>) -> StarryResult<&File> {
     Ok(file)
 }
 
-fn offset_from_hilo(pos_l: __kernel_off_t, _pos_h: usize) -> __kernel_off_t {
+pub(crate) fn offset_from_hilo(pos_l: __kernel_off_t, pos_h: usize) -> i64 {
     #[cfg(target_pointer_width = "32")]
     {
-        let offset = ((_pos_h as u64) << 32) | (pos_l as u32 as u64);
-        offset as i64 as __kernel_off_t
+        (((pos_h as u64) << 32) | (pos_l as u32 as u64)) as i64
     }
 
     #[cfg(target_pointer_width = "64")]
     {
+        let _ = pos_h;
         pos_l
     }
 }
@@ -584,15 +584,13 @@ pub fn sys_preadv(
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
-    pos_l: __kernel_off_t,
-    pos_h: usize,
+    offset: i64,
 ) -> StarryResult<isize> {
-    let offset = offset_from_hilo(pos_l, pos_h);
     // preadv (unlike preadv2) does not accept offset=-1; reject negative offsets.
     if offset < 0 {
         return Err(StarryError::InvalidInput);
     }
-    sys_preadv2(current, fd, iov, iovcnt, offset, 0, 0)
+    sys_preadv2(current, fd, iov, iovcnt, offset, 0)
 }
 
 pub fn sys_pwritev(
@@ -600,15 +598,13 @@ pub fn sys_pwritev(
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
-    pos_l: __kernel_off_t,
-    pos_h: usize,
+    offset: i64,
 ) -> StarryResult<isize> {
-    let offset = offset_from_hilo(pos_l, pos_h);
     // pwritev (unlike pwritev2) does not accept offset=-1; reject negative offsets.
     if offset < 0 {
         return Err(StarryError::InvalidInput);
     }
-    sys_pwritev2(current, fd, iov, iovcnt, offset, 0, 0)
+    sys_pwritev2(current, fd, iov, iovcnt, offset, 0)
 }
 
 /// Validate preadv2/pwritev2 flags.
@@ -625,11 +621,9 @@ pub fn sys_preadv2(
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
-    pos_l: __kernel_off_t,
-    pos_h: usize,
+    offset: i64,
     flags: u32,
 ) -> StarryResult<isize> {
-    let offset = offset_from_hilo(pos_l, pos_h);
     debug!("sys_preadv2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {flags}");
     validate_rwf_flags(flags)?;
     if offset < -1 {
@@ -655,11 +649,9 @@ pub fn sys_pwritev2(
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
-    pos_l: __kernel_off_t,
-    pos_h: usize,
+    offset: i64,
     flags: u32,
 ) -> StarryResult<isize> {
-    let offset = offset_from_hilo(pos_l, pos_h);
     debug!("sys_pwritev2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {flags}");
     validate_rwf_flags(flags)?;
     if offset < -1 {
@@ -1257,13 +1249,17 @@ fn io_rwf_flags_validation_rules_hold_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn io_offset_from_hilo_rules_hold_for_test() -> bool {
-    // Test offset_from_hilo function
-    // On 64-bit, offset_from_hilo should return pos_l directly
     let result = offset_from_hilo(1000, 0);
     assert!(result == 1000);
 
     let neg_result = offset_from_hilo(-1, 0);
     assert!(neg_result == -1);
+
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(offset_from_hilo(0, 1), 1i64 << 32);
+        assert_eq!(offset_from_hilo(-1, -1i32 as usize), -1);
+    }
 
     true
 }
