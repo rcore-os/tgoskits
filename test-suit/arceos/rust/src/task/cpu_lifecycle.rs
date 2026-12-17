@@ -276,7 +276,10 @@ fn idle_cpu_reservation_round_trip() {
     boundary_handle.join().unwrap();
     offline_does_not_lock_global_mm();
     #[cfg(target_arch = "aarch64")]
-    dispatch_after_reonline();
+    {
+        exclusive_donor_keeps_its_lease();
+        dispatch_after_reonline();
+    }
     current::set_current_thread_affinity(original).unwrap();
     println!("task_cpu_lifecycle: idle owner offline/online and reservation release OK");
 }
@@ -454,4 +457,54 @@ fn dispatch_after_reonline() {
     wait_for(|| observed.load(Ordering::Acquire) != usize::MAX);
     irq::free_irq(handle).unwrap();
     assert_eq!(observed.load(Ordering::Acquire), 1);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn exclusive_donor_keeps_its_lease() {
+    use ax_task::{
+        sched::{CpuId, DeadlineFlags, DeadlinePolicy, SchedulePolicy, lease_exclusive_cpu},
+        sync::{Mutex, TimedMutexExt},
+        thread::{TaskError, ThreadState, current},
+        time::MonotonicDeadline,
+    };
+
+    // The lifecycle coordinator is pinned to shared CPU 0. Only urgency
+    // crosses the domain boundary while the exclusive waiter is blocked.
+    let owner = current::current_thread_handle().unwrap();
+    let original = owner.base_policy();
+    let placement = owner.affinity().unwrap();
+    let lease = lease_exclusive_cpu(CpuId::new(3)).unwrap();
+    let policy = SchedulePolicy::deadline(
+        DeadlinePolicy::new(20_000_000, 100_000_000, 100_000_000, DeadlineFlags::NONE).unwrap(),
+    );
+    let mutex = Arc::new(Mutex::new(()));
+    let guard = mutex.lock();
+    let contested = mutex.clone();
+    let waiter = ax_runtime::thread::builder("exclusive-pi".into())
+        .exclusive_permit(lease.permit().unwrap())
+        .policy(policy)
+        .spawn(move || {
+            assert_eq!(ax_hal::percpu::this_cpu_id(), 3);
+            // Finite waits park even while the remote owner is still running.
+            let until = ax_std::os::arceos::api::time::ax_monotonic_time() + Duration::from_secs(5);
+            let _guard = contested
+                .lock_until(MonotonicDeadline::from_duration(until))
+                .unwrap();
+            assert_eq!(ax_hal::percpu::this_cpu_id(), 3);
+        })
+        .unwrap();
+    wait_for(|| waiter.state() == ThreadState::Blocked);
+    assert_eq!(owner.effective_policy(), policy);
+    assert_eq!(owner.base_policy(), original);
+    assert_eq!(owner.affinity().unwrap(), placement);
+    assert_eq!(ax_hal::percpu::this_cpu_id(), 0);
+    assert_eq!(lease.release(), Err(TaskError::ThreadBusy));
+    drop(guard);
+    assert_eq!(waiter.join().unwrap(), 0);
+    assert_eq!(owner.effective_policy(), original);
+    wait_for(|| match lease.release() {
+        Ok(()) => true,
+        Err(TaskError::ThreadBusy) => false,
+        Err(error) => panic!("cannot release exclusive CPU: {error:?}"),
+    });
 }
