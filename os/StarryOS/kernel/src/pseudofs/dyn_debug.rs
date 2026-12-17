@@ -57,15 +57,16 @@ impl DirectRwFsFileOps for DynDebugControlObj {
         let mut snapshot = self.snapshot.lock();
         if snapshot.is_none() || offset == 0 {
             let mut state = self.state.lock();
-            let data = state.snapshot.get_or_insert_with(|| {
-                Arc::<[u8]>::from(
+            if state.snapshot.is_none() {
+                state.snapshot = Some(Arc::<[u8]>::from(
                     state
                         .control
                         .read()
                         .unwrap_or_else(|_| String::new())
                         .into_bytes(),
-                )
-            });
+                ));
+            }
+            let data = state.snapshot.as_ref().unwrap();
             *snapshot = Some(data.clone());
         }
         let data = snapshot.as_ref().unwrap();
