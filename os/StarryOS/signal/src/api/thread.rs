@@ -19,7 +19,11 @@ use crate::{
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 struct SignalFrame {
+    /// Linux RISC-V `rt_sigframe` keeps `siginfo` before `ucontext`.
+    #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+    siginfo: SignalInfo,
     ucontext: UContext,
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
     siginfo: SignalInfo,
     uctx: UserContext,
     used_sigaltstack: u8,
@@ -32,8 +36,16 @@ struct SignalFrame {
 unsafe impl bytemuck::NoUninit for SignalFrame {}
 
 const _: () = {
-    assert!(offset_of!(SignalFrame, ucontext) == 0);
-    assert!(offset_of!(SignalFrame, siginfo) == size_of::<UContext>());
+    #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+    {
+        assert!(offset_of!(SignalFrame, siginfo) == 0);
+        assert!(offset_of!(SignalFrame, ucontext) == size_of::<SignalInfo>());
+    }
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
+    {
+        assert!(offset_of!(SignalFrame, ucontext) == 0);
+        assert!(offset_of!(SignalFrame, siginfo) == size_of::<UContext>());
+    }
     assert!(offset_of!(SignalFrame, uctx) == size_of::<UContext>() + size_of::<SignalInfo>());
     assert!(
         offset_of!(SignalFrame, used_sigaltstack)
