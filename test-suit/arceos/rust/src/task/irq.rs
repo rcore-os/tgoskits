@@ -190,8 +190,8 @@ fn test_irq_completion_handoff() {
         callback,
     )
     .unwrap();
-    worker.join().unwrap();
-    receiver.join().unwrap();
+    assert_eq!(worker.join().unwrap(), 0);
+    assert_eq!(receiver.join().unwrap(), 0);
     assert!(
         full.load(Ordering::Acquire),
         "IRQ completion capacity was not enforced"
