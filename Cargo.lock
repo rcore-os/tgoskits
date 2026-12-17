@@ -166,21 +166,18 @@ dependencies = [
 name = "aic8800"
 version = "0.3.3"
 dependencies = [
- "aes-kw",
  "ax-runtime",
  "dma-api",
- "hmac",
  "log",
  "rdif-eth",
  "ringbuf",
  "sdmmc-host",
  "sdmmc-protocol",
- "sha1 0.11.0",
  "sha2 0.10.9",
- "subtle",
  "thiserror 2.0.21",
  "tock-registers 0.10.1",
  "ureq",
+ "wifi-wpa2",
  "zeroize",
 ]
 
@@ -1048,6 +1045,7 @@ dependencies = [
  "cv181x-sdhci",
  "dma-api",
  "dwmmc-host",
+ "esp32s31-hosted",
  "eth-intel",
  "fdt-edit",
  "fxmac_rs",
@@ -3625,6 +3623,16 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "esp32s31-hosted"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "rdif-eth",
+ "thiserror 2.0.21",
+ "wifi-wpa2",
 ]
 
 [[package]]
@@ -10619,6 +10627,19 @@ dependencies = [
  "lazy_static",
  "serde",
  "wezterm-dynamic",
+]
+
+[[package]]
+name = "wifi-wpa2"
+version = "0.1.0"
+dependencies = [
+ "aes-kw",
+ "hmac",
+ "pbkdf2",
+ "sha1 0.11.0",
+ "subtle",
+ "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]

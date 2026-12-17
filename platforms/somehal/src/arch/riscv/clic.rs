@@ -31,6 +31,9 @@ const S31_INTMATRIX_PASS_LEVEL_MASK: u32 = 0x300;
 const S31_INTMATRIX_PASS_LEVEL_S: u32 = 1 << 8;
 const S31_UART0_SOURCE: usize = 9;
 const S31_UART0_INPUT: usize = 32;
+/// ESP-Hosted shared-memory doorbell from hart 0: matrix source 67, CLIC input 35.
+const S31_HOSTED_SOURCE: usize = 67;
+const S31_HOSTED_INPUT: usize = 35;
 
 static S_BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -86,19 +89,8 @@ fn configure_s31_inputs() {
     let addr = S31_INTMATRIX_BASE + hart * S31_INTMATRIX_STRIDE;
     match crate::common::ioremap(addr as u64, S31_INTMATRIX_STRIDE) {
         Ok(mmio) => {
-            // SAFETY: the mapped block covers the interrupt matrix of this
-            // hart and `S31_UART0_SOURCE` is inside its 0x800-byte range.
-            unsafe {
-                let reg = mmio
-                    .as_ptr()
-                    .add(S31_UART0_SOURCE * core::mem::size_of::<u32>())
-                    as *mut u32;
-                let value = core::ptr::read_volatile(reg);
-                let value = (value & !(S31_INTMATRIX_MAP_MASK | S31_INTMATRIX_PASS_LEVEL_MASK))
-                    | (S31_UART0_INPUT as u32 & S31_INTMATRIX_MAP_MASK)
-                    | S31_INTMATRIX_PASS_LEVEL_S;
-                core::ptr::write_volatile(reg, value);
-            }
+            route_s31_source(mmio.as_ptr(), S31_UART0_SOURCE, S31_UART0_INPUT);
+            route_s31_source(mmio.as_ptr(), S31_HOSTED_SOURCE, S31_HOSTED_INPUT);
         }
         Err(err) => warn!("failed to map ESP32-S31 interrupt matrix: {err:?}"),
     }
@@ -107,7 +99,7 @@ fn configure_s31_inputs() {
     if base == 0 {
         return;
     }
-    // SAFETY: `base` maps the S-mode per-input window; both inputs are
+    // SAFETY: `base` maps the S-mode per-input window; all inputs are
     // external inputs inside the mapped range.
     unsafe {
         let ipi = base + CLIC_IPI_INPUT * CLIC_INPUT_STRIDE;
@@ -116,11 +108,33 @@ fn configure_s31_inputs() {
         core::ptr::write_volatile((ipi + CLIC_CTL) as *mut u8, CLIC_CTL_MAX);
         core::ptr::write_volatile((ipi + CLIC_IE) as *mut u8, 1);
 
-        let uart = base + S31_UART0_INPUT * CLIC_INPUT_STRIDE;
-        core::ptr::write_volatile((uart + CLIC_IP) as *mut u8, 0);
-        core::ptr::write_volatile((uart + CLIC_ATTR) as *mut u8, CLIC_ATTR_MODE_S_LEVEL);
-        core::ptr::write_volatile((uart + CLIC_CTL) as *mut u8, CLIC_CTL_MAX);
-        core::ptr::write_volatile((uart + CLIC_IE) as *mut u8, 0);
+        configure_s31_input(base, S31_UART0_INPUT);
+        configure_s31_input(base, S31_HOSTED_INPUT);
+    }
+}
+
+fn route_s31_source(matrix: *mut u8, source: usize, input: usize) {
+    // SAFETY: `matrix` maps the hart's 0x800-byte interrupt matrix and both
+    // source words are inside it.
+    unsafe {
+        let reg = matrix.add(source * core::mem::size_of::<u32>()) as *mut u32;
+        let value = core::ptr::read_volatile(reg);
+        let value = (value & !(S31_INTMATRIX_MAP_MASK | S31_INTMATRIX_PASS_LEVEL_MASK))
+            | (input as u32 & S31_INTMATRIX_MAP_MASK)
+            | S31_INTMATRIX_PASS_LEVEL_S;
+        core::ptr::write_volatile(reg, value);
+    }
+}
+
+fn configure_s31_input(base: usize, input: usize) {
+    // SAFETY: `base` maps the S-mode per-input window and `input` is inside
+    // the supported external range.
+    unsafe {
+        let reg = base + input * CLIC_INPUT_STRIDE;
+        core::ptr::write_volatile((reg + CLIC_IP) as *mut u8, 0);
+        core::ptr::write_volatile((reg + CLIC_ATTR) as *mut u8, CLIC_ATTR_MODE_S_LEVEL);
+        core::ptr::write_volatile((reg + CLIC_CTL) as *mut u8, CLIC_CTL_MAX);
+        core::ptr::write_volatile((reg + CLIC_IE) as *mut u8, 0);
     }
 }
 

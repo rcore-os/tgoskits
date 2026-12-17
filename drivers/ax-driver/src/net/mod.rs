@@ -2,6 +2,8 @@ mod binding;
 
 #[cfg(feature = "aic8800-wifi")]
 pub mod aic8800;
+#[cfg(feature = "esp32s31-wifi")]
+mod esp32s31_hosted;
 #[cfg(feature = "fxmac")]
 /// Cadence FXMAC FDT network controller support.
 pub mod fxmac;

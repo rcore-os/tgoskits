@@ -84,9 +84,7 @@ pub(crate) const SM_DISCONNECT_IND: u16 = 0x1805;
 // being staged, so they must not be mistaken for a mailbox confirmation.
 pub(crate) const SCANU_RESULT_IND: u16 = 0x1004;
 
-pub(crate) const RSN_IE_CCMP_PSK: [u8; 22] = [
-    0x30, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0,
-];
+pub(crate) use wifi_wpa2::RSN_IE_CCMP_PSK;
 
 // `struct sm_connect_req` from the Linux AIC8800 driver is sent with the
 // compiler's native C alignment.  In particular, `mac_addr` starts after the

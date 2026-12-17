@@ -21,6 +21,8 @@
 
     chosen {
         bootargs = "ro";
+        rng-seed = [5a 17 c3 89 4e b2 6d 01 f4 3c 91 28 e7 5b a0 76
+                    0d c9 42 8f 31 e6 7a b4 59 02 dd 68 a3 1e c7 95];
     };
 
     memory@50000000 {
@@ -32,6 +34,14 @@
         compatible = "espressif,esp32s31-flash";
     };
 
+    wifi: wifi@2f050000 {
+        compatible = "esp,esp32s31-hosted-shm";
+        reg = <0x2f050000 0xd000>, <0x20586014 0x8>;
+        reg-names = "shm", "doorbell";
+        interrupt-parent = <&clic>;
+        interrupts = <35 67 4>;
+    };
+
     uart0: serial@2038a000 {
         compatible = "esp,esp32s3-uart";
         reg = <0x2038a000 0x1000>;
@@ -40,7 +50,7 @@
         status = "okay";
     };
 
-    interrupt-controller@10a00000 {
+    clic: interrupt-controller@10a00000 {
         #address-cells = <0>;
         #interrupt-cells = <3>;
         compatible = "esp,esp32s31-clic";
