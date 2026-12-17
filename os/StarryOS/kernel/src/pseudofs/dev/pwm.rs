@@ -1,7 +1,8 @@
 use alloc::{borrow::Cow, boxed::Box, format, sync::Arc, vec::Vec};
+use core::time::Duration;
 
 use ax_lazyinit::LazyLock;
-use axfs_ng_vfs::{NodePermission, VfsError, VfsResult};
+use axfs_ng_vfs::{DirEntry, NamespaceAccess, NodePermission, VfsError, VfsResult};
 use rdif_pwm::{Pwm, PwmError, PwmPolarity, PwmState};
 
 use crate::{
@@ -194,10 +195,20 @@ impl SimpleDirOps for PwmChipDir {
                     }),
                 ))
             }
-            "npwm" => Ok(SimpleFile::new_regular(self.fs.clone(), move || {
-                Ok(format!("{}\n", CHIPS[index].channels.lock().len()))
-            })
-            .into()),
+            "npwm" => {
+                let file = SimpleFile::new_regular(self.fs.clone(), move || {
+                    Ok(format!("{}\n", CHIPS[index].channels.lock().len()))
+                });
+                file.set_attrs(
+                    NodePermission::from_bits_truncate(0o444),
+                    0,
+                    0,
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    Duration::ZERO,
+                );
+                Ok(file.into())
+            }
             _ => {
                 let channel = name
                     .strip_prefix("pwm")
@@ -217,6 +228,30 @@ impl SimpleDirOps for PwmChipDir {
             }
         }
     }
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        name: &str,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        let Ok(channel) = expected.downcast::<SimpleDir<PwmChannelDir>>() else {
+            // These chip attributes are fixed and not tied to an export.
+            return Ok(matches!(name, "export" | "unexport" | "npwm"));
+        };
+        let channel = channel.operations();
+        Ok(self.index == channel.index
+            && name
+                .strip_prefix("pwm")
+                .and_then(|n| n.parse::<usize>().ok())
+                == Some(channel.channel)
+            && exported_channel(
+                &CHIPS[self.index].channels.lock(),
+                channel.channel,
+                Some(channel.generation),
+            )
+            .is_ok())
+    }
+
     fn is_cacheable(&self) -> bool {
         false
     }
@@ -279,6 +314,23 @@ impl SimpleDirOps for PwmChannelDir {
             }),
         ))
     }
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        name: &str,
+        _: &DirEntry,
+    ) -> VfsResult<bool> {
+        Ok(
+            matches!(name, "period" | "duty_cycle" | "enable" | "polarity")
+                && exported_channel(
+                    &CHIPS[self.index].channels.lock(),
+                    self.channel,
+                    Some(self.generation),
+                )
+                .is_ok(),
+        )
+    }
+
     fn is_cacheable(&self) -> bool {
         false
     }

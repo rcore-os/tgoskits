@@ -16,8 +16,8 @@ log.workspace = true
 mbarrier = "0.1"
 mmio-api.workspace = true
 rdif-eth.workspace = true
-thiserror = { version = "2", default-features = false }
-tock-registers = "0.10"
+thiserror.workspace = true
+tock-registers.workspace = true
 
 [dev-dependencies]
 # Host tests link their own `ax_sync` lock backend through this macro; the

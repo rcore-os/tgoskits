@@ -10,6 +10,9 @@ mod entry;
 #[cfg(target_arch = "riscv64")]
 #[path = "riscv64/entry.rs"]
 mod entry;
+#[cfg(all(efi, target_arch = "riscv64"))]
+#[path = "riscv64/efi/mod.rs"]
+mod efi;
 pub(crate) mod irq;
 mod paging;
 mod pte;
@@ -18,7 +21,10 @@ mod relocate;
 pub(crate) mod sbi;
 mod trap;
 
+#[cfg(all(efi, target_arch = "riscv64"))]
+pub(crate) use efi::handoff::{retire_boot_page_tables, take_over_traps};
 pub(crate) use entry::_secondary_entry;
+pub(crate) use paging::visit_boot_mappings;
 pub use relocate::apply as relocate;
 
 use crate::{
@@ -40,6 +46,9 @@ fn initialize_timebase() {
     // SAFETY: the primary reads the final FDT before starting any secondary.
     unsafe { TIMEBASE_FREQ.update(|saved| *saved = frequency) };
 }
+
+#[cfg(efi)]
+pub(crate) const SUPPORTS_UNCACHED_RAM: bool = cfg!(feature = "thead-mae");
 
 pub struct Arch;
 
@@ -105,6 +114,14 @@ impl ArchTrait for Arch {
 
     fn is_mmu_enabled() -> bool {
         current_satp_mode() != 0
+    }
+
+    fn is_kernel_relocated_at(_address: usize) -> bool {
+        // EFI can place a flat-linked PIE above its linked address. An active
+        // firmware SATP or an address above VM_LOAD_ADDRESS is not sufficient
+        // evidence that the kernel has entered its own virtual image mapping.
+        crate::mem::kimage_is_initialized()
+            && sym_addr!(entry::_head) == crate::consts::VM_LOAD_ADDRESS
     }
 
     fn kernel_page_table() -> PageTableInfo {

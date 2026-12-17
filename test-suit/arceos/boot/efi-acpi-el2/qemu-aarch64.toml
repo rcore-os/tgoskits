@@ -1,0 +1,35 @@
+args = ["-machine", "virt,virtualization=on,acpi=on,gic-version=2", "-cpu", "cortex-a72", "-m", "512M", "-smp", "1", "-nographic"]
+uefi = true
+to_bin = true
+fail_regex = ['(?i)\bpanic(?:ked)?\b', "EARLY_UART_RELOCATION_FAILED", "EARLY_UART_INIT_FAILED", "Using SBI console:"]
+timeout = 40
+
+[[shell_check_steps]]
+success_regex = ["(?m)^UEFI firmware entry at EL2"]
+
+[[shell_check_steps]]
+success_regex = ["(?m)^UEFI ExitBootServices at EL2"]
+
+[[shell_check_steps]]
+success_regex = ["(?m)^UEFI handoff completed at EL2"]
+
+[[shell_check_steps]]
+success_regex = ['(?m)^EL: 1\s*$']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^Debug serial\s+:.* -> \[0x0*9000000,']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^EARLY_UART_REBOUND phys=0x0*9000000 virt=0x[0-9a-f]+ len=0x[0-9a-f]+']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^Trap vector at ']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^platform = acpi\s*$']
+
+[[shell_check_steps]]
+success_regex = ["BOOT_RESOURCES_PASSED"]
+
+[[shell_check_steps]]
+success_regex = ["Hello, world!"]

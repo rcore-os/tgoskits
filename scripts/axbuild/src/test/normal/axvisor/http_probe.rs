@@ -173,7 +173,7 @@ struct ProbeOutputCapture {
 }
 
 impl ProbeOutputCapture {
-    fn start(reader: os_pipe::PipeReader) -> Self {
+    fn start(reader: io::PipeReader) -> Self {
         Self {
             reader: spawn_output_reader(reader),
         }
@@ -230,7 +230,7 @@ fn spawn_probe_asset(
     case_dir: &Path,
     builtin_configs: Option<&Path>,
 ) -> anyhow::Result<(Child, ProbeOutputCapture)> {
-    let (reader, stdout) = os_pipe::pipe().context("failed to create probe output pipe")?;
+    let (reader, stdout) = io::pipe().context("failed to create probe output pipe")?;
     let stderr = stdout
         .try_clone()
         .context("failed to clone probe output pipe")?;

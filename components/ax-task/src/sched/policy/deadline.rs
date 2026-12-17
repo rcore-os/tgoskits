@@ -99,7 +99,7 @@ struct DeadlineServerState {
 /// Mutually exclusive CBS lifecycle owned by the Deadline class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DeadlineJobState {
-    Inactive,
+    Inactive { wait_deadline_ns: Option<u64> },
     Runnable,
     Throttled(DeadlineThrottleReason),
 }
@@ -163,6 +163,20 @@ impl DeadlineEntity {
             .with_execution_mut(DeadlineServerState::yield_job);
     }
 
+    /// A policy change while sleeping creates no job, runtime or CBS event.
+    pub(crate) fn set_inactive_wait_deadline(&self, end: u64) {
+        self.local.with_execution_mut(|state| {
+            state.state = DeadlineJobState::Inactive {
+                wait_deadline_ns: Some(end),
+            };
+        });
+    }
+
+    pub(crate) fn ordering_deadline_ns(&self) -> Option<u64> {
+        self.local
+            .with_execution(DeadlineServerState::ordering_deadline_ns)
+    }
+
     pub fn absolute_deadline_ns(&self) -> Option<u64> {
         self.local
             .with_execution(DeadlineServerState::absolute_deadline_ns)
@@ -204,7 +218,7 @@ impl DeadlineEntity {
 
     pub(crate) fn scheduling_urgency(&self) -> SchedulingUrgency {
         let deadline = self
-            .absolute_deadline_ns()
+            .ordering_deadline_ns()
             .expect("an inactive Deadline entity has no scheduler urgency");
         SchedulingUrgency::new(
             SchedulePolicy::Deadline(self.policy()).class_rank(),
@@ -219,14 +233,16 @@ impl DeadlineServerState {
             absolute_deadline: None,
             next_period: None,
             remaining_runtime_ns: 0,
-            state: DeadlineJobState::Inactive,
+            state: DeadlineJobState::Inactive {
+                wait_deadline_ns: None,
+            },
             overruns: 0,
         }
     }
 
     fn replenish_for_pi(&mut self, now_ns: u64, policy: DeadlinePolicy) {
         let now = SchedulerTimestamp::from_nanos(now_ns);
-        if matches!(self.state, DeadlineJobState::Inactive)
+        if matches!(self.state, DeadlineJobState::Inactive { .. })
             || self.absolute_deadline.is_none()
             || self.next_period.is_none()
         {
@@ -242,7 +258,7 @@ impl DeadlineServerState {
     /// Applies the CBS wake-up rule and activates a fresh job when required.
     fn activate(&mut self, now_ns: u64, policy: DeadlinePolicy, pi_boosted: bool) {
         let now = SchedulerTimestamp::from_nanos(now_ns);
-        if matches!(self.state, DeadlineJobState::Inactive)
+        if matches!(self.state, DeadlineJobState::Inactive { .. })
             || self.absolute_deadline.is_none()
             || self.next_period.is_none()
         {
@@ -363,6 +379,13 @@ impl DeadlineServerState {
         self.state = DeadlineJobState::Throttled(DeadlineThrottleReason::Yielded);
     }
 
+    fn ordering_deadline_ns(&self) -> Option<u64> {
+        match self.state {
+            DeadlineJobState::Inactive { wait_deadline_ns } => wait_deadline_ns,
+            _ => self.absolute_deadline_ns(),
+        }
+    }
+
     /// Returns the current absolute deadline.
     const fn absolute_deadline_ns(&self) -> Option<u64> {
         match self.absolute_deadline {
@@ -439,5 +462,26 @@ impl DeadlineServerState {
         self.next_period = Some(new_deadline.advance(policy.period_ns() - policy.deadline_ns()));
         self.remaining_runtime_ns = replenished_runtime as i128;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inactive_ordering_does_not_start_a_job_or_shorten_the_next_one() {
+        let mut state = DeadlineServerState::new();
+        state.state = DeadlineJobState::Inactive {
+            wait_deadline_ns: Some(123),
+        };
+        assert_eq!(state.ordering_deadline_ns(), Some(123));
+        assert_eq!(state.absolute_deadline_ns(), None);
+        assert_eq!(state.remaining_runtime_ns(), 0);
+        assert_eq!(state.next_scheduler_event_ns(), None);
+        let policy = DeadlinePolicy::new(10, 20, 40, DeadlineFlags::NONE).unwrap();
+        state.activate(200, policy, false);
+        assert_eq!(state.ordering_deadline_ns(), Some(220));
+        assert_eq!(state.remaining_runtime_ns(), 10);
     }
 }

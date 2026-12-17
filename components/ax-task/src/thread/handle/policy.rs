@@ -20,10 +20,22 @@ impl ThreadCore {
     ) {
         let absolute_deadline_ns = entity
             .deadline()
-            .and_then(crate::thread::DeadlineEntity::absolute_deadline_ns);
+            .and_then(crate::thread::DeadlineEntity::ordering_deadline_ns);
         if self.effective_schedule_matches(policy, absolute_deadline_ns) {
             return;
         }
+
+        // Serialize initial registration and rekey before making the sequence
+        // odd. Selection is linearized by the index lock, never by a seqlock
+        // read in the notifier. CBS inactivity retains the last absolute key.
+        let binding = self
+            .wait_binding
+            .lock(crate::runtime::IrqGuardSource::ExplicitScope);
+        let registration = binding.registration();
+        let _selection = policy
+            .wait_urgency(absolute_deadline_ns)
+            .zip(registration.as_ref())
+            .map(|(key, node)| node.rekey(key));
 
         // Task/rq ownership serializes writers, including rq-only schedule-out.
         // The sequence publishes a coherent snapshot to lock-free readers;
@@ -45,25 +57,16 @@ impl ThreadCore {
         expected_policy: SchedulePolicy,
         expected_deadline_ns: Option<u64>,
     ) -> bool {
-        loop {
-            let sequence = self.effective_key_sequence.load(Ordering::Acquire);
-            if sequence & 1 != 0 {
-                core::hint::spin_loop();
-                continue;
+        // Only the exclusive effective-schedule writer calls this predicate.
+        // A timer or IPI owner must not spin on a reader's sequence protocol.
+        let active = self.effective_deadline_active.load(Ordering::Relaxed);
+        let matches = match expected_deadline_ns {
+            Some(expected) => {
+                active && self.effective_deadline_ns.load(Ordering::Relaxed) == expected
             }
-            let policy = self.effective_policy.load();
-            let deadline_active = self.effective_deadline_active.load(Ordering::Relaxed);
-            let deadline_ns = self.effective_deadline_ns.load(Ordering::Relaxed);
-            fence(Ordering::Acquire);
-            if self.effective_key_sequence.load(Ordering::Acquire) != sequence {
-                continue;
-            }
-            let deadline_matches = match expected_deadline_ns {
-                Some(expected) => deadline_active && deadline_ns == expected,
-                None => !deadline_active,
-            };
-            return policy == expected_policy && deadline_matches;
-        }
+            None => !active,
+        };
+        matches && self.effective_policy.load_serialized() == expected_policy
     }
 
     pub(crate) fn effective_placement_demand(&self) -> u64 {
@@ -75,6 +78,16 @@ impl ThreadCore {
 
     pub(crate) fn effective_policy_snapshot(&self) -> SchedulePolicy {
         self.effective_policy.load()
+    }
+
+    /// The caller holds wait_binding, so the writer cannot be between fields.
+    pub(crate) fn bound_wait_urgency(&self) -> Option<SchedulingUrgency> {
+        let policy = self.effective_policy.load_serialized();
+        let deadline = self
+            .effective_deadline_active
+            .load(Ordering::Relaxed)
+            .then(|| self.effective_deadline_ns.load(Ordering::Relaxed));
+        policy.wait_urgency(deadline)
     }
 
     fn effective_scheduling_key(&self) -> SchedulingKey {
@@ -115,11 +128,7 @@ impl ThreadCore {
     /// lock handoff order or PI donation.
     pub(crate) fn effective_pi_wait_urgency(&self) -> SchedulingUrgency {
         let urgency = self.effective_scheduling_urgency();
-        if urgency.class_rank() >= 3 {
-            SchedulingUrgency::new(3, 0)
-        } else {
-            urgency
-        }
+        urgency.for_wait()
     }
 
     pub(crate) fn set_wake_cpu_hint(&self, cpu: CpuId) {
@@ -214,18 +223,23 @@ impl AtomicPolicy {
                 core::hint::spin_loop();
                 continue;
             }
-            let encoded = (
-                self.kind.load(Ordering::Relaxed),
-                self.first.load(Ordering::Relaxed),
-                self.second.load(Ordering::Relaxed),
-                self.third.load(Ordering::Relaxed),
-                self.flags.load(Ordering::Relaxed),
-            );
+            let policy = self.load_serialized();
             fence(Ordering::Acquire);
             if self.sequence.load(Ordering::Acquire) == start {
-                return decode_policy(encoded);
+                return policy;
             }
         }
+    }
+
+    fn load_serialized(&self) -> SchedulePolicy {
+        let encoded = (
+            self.kind.load(Ordering::Relaxed),
+            self.first.load(Ordering::Relaxed),
+            self.second.load(Ordering::Relaxed),
+            self.third.load(Ordering::Relaxed),
+            self.flags.load(Ordering::Relaxed),
+        );
+        decode_policy(encoded)
     }
 
     fn store(&self, policy: SchedulePolicy) {

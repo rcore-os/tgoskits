@@ -28,14 +28,14 @@ riscv-sstc = []
 
 [dependencies]
 thiserror = { workspace = true, optional = true }
-bytemuck = { version = "1.24", optional = true }
+bytemuck = { workspace = true, optional = true, default-features = true }
 trait-ffi = { workspace = true }
-log = "0.4"
+log.workspace = true
 ax-memory-addr = { workspace = true }
-bitflags.workspace = true
 page-table-generic.workspace = true
+bitflags.workspace = true
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-tock-registers = { version = "0.10", optional = true }
+tock-registers = { workspace = true, optional = true }
 ax-lazyinit = { workspace = true }
 x86 = "0.52"
 x86_64 = { version = "0.15", default-features = false, features = [
@@ -43,8 +43,8 @@ x86_64 = { version = "0.15", default-features = false, features = [
 ] }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
-aarch64-cpu = "11.0"
-tock-registers = "0.10"
+aarch64-cpu.workspace = true
+tock-registers.workspace = true
 
 [target.'cfg(any(target_arch = "riscv64", target_arch = "riscv32"))'.dependencies]
 riscv.workspace = true

@@ -149,6 +149,14 @@ fn build_info_source_from(
         .scheduler_tick_interval_nanos()
         .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
     let nohz_full_mask = config.nohz_full.mask();
+    let exclusive_cpu_pool = config.exclusive_cpu_pool.mask();
+    let housekeeping_cpus = config.housekeeping_cpus.mask();
+    if exclusive_cpu_pool != 0 && arch != "aarch64" {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "runtime.exclusive_cpu_pool currently requires AArch64 host IRQ routing",
+        ));
+    }
     if nohz_full_mask != 0 && arch != "aarch64" {
         return Err(Error::new(
             ErrorKind::InvalidInput,
@@ -167,6 +175,8 @@ fn build_info_source_from(
         pub const TASK_STACK_SIZE: usize = #task_stack_size;
         pub const SCHEDULER_TICK_INTERVAL_NANOS: u64 = #scheduler_tick_interval_nanos;
         pub const NOHZ_FULL_MASK: u128 = #nohz_full_mask;
+        pub const EXCLUSIVE_CPU_POOL: u128 = #exclusive_cpu_pool;
+        pub const HOUSEKEEPING_CPUS: u128 = #housekeeping_cpus;
     }
     .to_string())
 }

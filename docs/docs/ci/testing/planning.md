@@ -30,13 +30,13 @@ sidebar_label: "检查规划"
 
 普通分支指 `refs/heads/*` 中除 `dev`、`main` 外的分支。`ci_push_base.select_base()` 读取分页 PR 元数据，要求 head 与 base 仓库均为当前仓库、head 分支及 SHA 与本次 push 一致，并且匹配记录只指向一个有效的 base SHA。只有成功查询且全部页面为空时，工作流才尝试默认分支的 fork point；陈旧、含糊或无法解析的 PR 元数据不能证明这个默认目标。普通分支始终验证整个 topic，不能退化为只看 `before` 或最后一个提交。
 
-`CI_INCREMENTAL_FETCH_DEPTH` 统一设置规划 job、Std 和 Clippy 的浅检出深度，当前为 50 层。基线解析不会补抓历史。缺少基线或共同祖先时，`analyze_pull_request()` 保留完整矩阵；命令层的 `scripts/test/ci_workspace.sh` 也会记录不可验证的原因并执行相应全量检查。
+`CI_INCREMENTAL_FETCH_DEPTH` 统一设置规划 job、Std 和 Clippy 的浅检出深度，当前为 50 层。基线解析不会补抓历史。缺少基线或共同祖先时，`analyze_pull_request()` 保留完整矩阵；`cargo xtask clippy --since "$SINCE_REF" --fallback-full` 与 `cargo xtask test --since "$SINCE_REF" --fallback-full` 也会记录不可验证的原因并回退到相应全量检查。
 
 ### 1.2 两种增量范围
 
 `changed_paths_since()` 使用 `git diff --name-only --no-renames -z "${since_ref}...HEAD"` 取得 PR 或普通分支的完整 topic 变更，按三点 diff 计算，而不是只看最后一个提交。
 
-矩阵选择与命令内选包是两层判断。PR 或普通分支的影响分析为非全量时，`_incremental_command_override()` 使用 manifest 的 `pull_request_command` 完整替换 `command`；`workspace.toml` 因此会向 `ci_workspace.sh std` 传入基线，再由脚本执行 `cargo xtask test --since`。若分析触发全量回退，或者事件为 `dev`、`main` 的 push、tag、手动运行，则不使用该覆盖，Std 执行完整白名单。Clippy 在基线可验证时仍可按 `--since` 选包。脚本统一准备宿主工具，并在 Std 通过后运行 Linux perf、task-switch 和 qperf 检查。
+矩阵选择与命令内选包是两层判断。PR 或普通分支的影响分析为非全量时，`_incremental_command_override()` 使用 manifest 的 `pull_request_command` 完整替换 `command`；`workspace.toml` 因此直接调用 `cargo xtask test --since "$SINCE_REF" --fallback-full`。若分析触发全量回退，或者事件为 `dev`、`main` 的 push、tag、手动运行，则不使用该覆盖，Std 执行完整白名单（`cargo xtask test`）。Clippy 在基线可验证时仍按 `--since` 选包。`task-switch`、`qperf` 和 `linux-perf` 拆分为 `workspace.toml` 中按 `impact_paths` 门控的独立检查。
 
 ## 2. 软件包影响
 
@@ -82,7 +82,7 @@ sidebar_label: "检查规划"
 
 ### 3.1 模板和运行行
 
-`SuiteSelection` 关联 `template_id`、`row_id`、显示名称、命令和来源路径。模板来自检查清单中的 `[[check.suite]]`，其中 QEMU 声明架构，board 声明板卡，可用 `cases` 限制模板覆盖的用例。
+`SuiteSelection` 关联 `template_id`、`row_id`、显示名称、命令和来源路径。模板来自检查清单中的 `[[check.suite]]`，其中 QEMU 声明架构，board 声明板卡，可用 `cases` 限制模板覆盖的用例。同一注册中的 `paths` 声明外部套件根或架构专属路径：命中后跳过 runtime discovery，选择所属检查的完整命令；多个注册同时命中时由最深路径前缀决定归属。
 
 ```mermaid
 flowchart LR
@@ -98,15 +98,15 @@ flowchart LR
 
 ### 3.2 exclusive 模式
 
-有效影响输入全部是套件路径时，`CiImpact.exclusive` 为真。`_build_main_plan()` 不生成 `Preflight`，也不加入 Workspace 和普通 OS 聚合检查，只执行已注册的精确用例并集。
+有效影响输入全部是套件路径时，`CiImpact.exclusive` 为真。`_build_main_plan()` 不加入 Workspace 和普通 OS 聚合检查，只执行已注册的精确用例和外部完整检查并集。
 
-`_normalize_suite_selection()` 关闭动态行的 artifact 上传和下载，并保留精确的 `cargo xtask` 命令，因此不依赖本次没有执行的 sync-lint producer。显示名称按平台、架构或板卡、case 区分，例如 `ArceOS / QEMU riscv64 · rust/task-ipi`。
+`_normalize_suite_selection()` 对普通精确用例关闭 artifact 上传和下载，并保留精确的 `cargo xtask` 命令，因此不依赖本次没有执行的 sync-lint producer。通过 `[[check.suite]] paths` 选中的外部套件保留所属检查的完整命令、环境和 artifact 契约；如果任一选中行需要下载 `tg-xtask`，`_plan_artifact_producers()` 只补入对应 artifact 的静态 producer，缺少可用 producer 时规划失败。显示名称按平台、架构或板卡、case 区分，例如 `ArceOS / QEMU riscv64 · rust/task-ipi`。
 
 多个 suite 变更取稳定去重并集；共享 build wrapper 的变更展开到其覆盖的已注册用例。Starry 分组系统测试的子目录可以映射到 `qemu/<subcase>` selector，并分别选择拥有配置和注册的架构。
 
 ### 3.3 混合变更
 
-suite 与普通软件包同时变化时，不自动进入 exclusive。若软件包影响已经扩大到整个 OS，`_plan_suite_rows()` 不再为这个 OS 重复生成精确行；其他 OS 的独立 suite 仍可精确追加。
+suite 与普通软件包同时变化时，不自动进入 exclusive。若软件包影响已经扩大到整个 OS，`_plan_suite_rows()` 不再为这个 OS 重复生成精确行；其他 OS 的独立 suite 仍可精确追加。外部路径选中的完整检查如果已经由普通影响分析选中，会跳过重复整行；同一检查的精确 case 行仍会保留，因为它执行不同的 case 级命令。
 
 可以用以下典型输入理解选择结果。实际是否在主仓运行，仍先受[事件来源与去重](events.md)控制。
 
@@ -116,6 +116,7 @@ suite 与普通软件包同时变化时，不自动进入 exclusive。若软件�
 | 仅修改已注册的 ArceOS task-ipi 用例 | exclusive 精确行，不运行普通 Preflight |
 | 仅修改 Starry 的一个具名板卡配置 | 对应板卡检查，加公共检查 |
 | suite 与同一 OS 的核心软件包一起改动 | 以 OS 范围检查为主，不再重复精确 suite 行 |
+| 外部 `paths` 根目录与选中同一检查的 OS 输入一起改动 | 只保留普通完整检查行，跳过重复的外部整行 |
 | 仅修改 `Cargo.lock` | 完整矩阵 |
 | 修改 `ci_plan.py` 或检查清单 | 完整矩阵并运行 CI 配置回归 |
 

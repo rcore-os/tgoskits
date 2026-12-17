@@ -1,0 +1,32 @@
+# Four ArceOS virtio-net peer guests sharing the same package with distinct
+# compile-time identity (`AXVIRTIO_VM_TAG` / `AXVIRTIO_LOCAL_IP`). Exporting
+# `AXVIRTIO_CONNECT_START_DELAY_MS` in the caller overrides the per-VM default.
+
+[[arceos_builds]]
+config = "apps/arceos/build-aarch64-virtio-net-peer.toml"
+package = "arceos-virtio-net-peer"
+smp = 2
+env = { AXVIRTIO_VM_TAG = "VM1", AXVIRTIO_LOCAL_IP = "10.0.2.15" }
+env_defaults = { AXVIRTIO_CONNECT_START_DELAY_MS = "10000" }
+output_bin = "${target_dir}/aarch64-unknown-linux-musl/release/arceos-virtio-net-peer-vm1.bin"
+
+[[arceos_builds]]
+config = "apps/arceos/build-aarch64-virtio-net-peer.toml"
+package = "arceos-virtio-net-peer"
+env = { AXVIRTIO_VM_TAG = "VM2", AXVIRTIO_LOCAL_IP = "10.0.2.16" }
+env_defaults = { AXVIRTIO_CONNECT_START_DELAY_MS = "10000" }
+output_bin = "${target_dir}/aarch64-unknown-linux-musl/release/arceos-virtio-net-peer-vm2.bin"
+
+[[arceos_builds]]
+config = "apps/arceos/build-aarch64-virtio-net-peer.toml"
+package = "arceos-virtio-net-peer"
+env = { AXVIRTIO_VM_TAG = "VM3", AXVIRTIO_LOCAL_IP = "10.0.2.17" }
+env_defaults = { AXVIRTIO_CONNECT_START_DELAY_MS = "10000" }
+output_bin = "${target_dir}/aarch64-unknown-linux-musl/release/arceos-virtio-net-peer-vm3.bin"
+
+[[arceos_builds]]
+config = "apps/arceos/build-aarch64-virtio-net-peer.toml"
+package = "arceos-virtio-net-peer"
+env = { AXVIRTIO_VM_TAG = "VM4", AXVIRTIO_LOCAL_IP = "10.0.2.18" }
+env_defaults = { AXVIRTIO_CONNECT_START_DELAY_MS = "600000" }
+output_bin = "${target_dir}/aarch64-unknown-linux-musl/release/arceos-virtio-net-peer-vm4.bin"

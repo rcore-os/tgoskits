@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-use std::ptr::NonNull;
 use std::{string::String, vec::Vec};
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -31,7 +29,7 @@ pub(crate) use crate::boot::fdt::device::{
     ResolvedFdtDevice, ResolvedFdtInterrupt, ResolvedFdtProperty,
 };
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-use crate::{AxVM, GuestPhysAddr, boot::images::load_vm_image_from_memory};
+use crate::{AxVM, GuestPhysAddr};
 use crate::{
     AxVmResult, VMMemoryRegion, ax_err_type,
     machine::GuestSerialFdtInterrupt as FdtInterruptEncoding,
@@ -99,10 +97,8 @@ fn strip_cpu_power_dependencies(guest: &mut FdtTree) -> AxVmResult {
         "rockchip,pvtm-voltage-sel",
     ];
 
-    for (node_id, path) in guest.node_paths() {
-        if !path.starts_with("/cpus/cpu@") || path["/cpus/cpu@".len()..].contains('/') {
-            continue;
-        }
+    let cpu_ids = super::tree::cpu_node_ids(guest.inner()).collect::<Vec<_>>();
+    for node_id in cpu_ids {
         let node = guest.inner_mut().node_mut(node_id).ok_or_else(|| {
             ax_err_type!(InvalidData, "guest CPU node disappeared during filtering")
         })?;
@@ -254,36 +250,24 @@ fn is_ancestor_of_passthrough_device(node_path: &str, passthrough_device_names: 
     })
 }
 
-fn cpu_node_id(node_path: &str) -> Option<usize> {
-    node_path
-        .strip_prefix("/cpus/cpu@")
-        .and_then(|rest| rest.split('/').next())
-        .and_then(|id| usize::from_str_radix(id, 16).ok())
-}
-
-fn cpu_reg_address(fdt: &Fdt, node_id: NodeId) -> Option<usize> {
-    fdt.view_typed(node_id)
-        .and_then(|node| node.regs().first().map(|reg| reg.address as usize))
-}
-
 pub(crate) fn need_cpu_node(
     phys_cpu_ids: &[usize],
     fdt: &Fdt,
     node_id: NodeId,
     node_path: &str,
 ) -> bool {
-    if !node_path.starts_with("/cpus/cpu@") {
+    let Some(suffix) = node_path.strip_prefix("/cpus/cpu@") else {
         return true;
-    }
+    };
 
-    if let Some(cpu_id) = cpu_node_id(node_path) {
-        return phys_cpu_ids.contains(&cpu_id);
-    }
-
-    cpu_reg_address(fdt, node_id).is_some_and(|cpu_address| {
-        debug!("Checking CPU node {node_path} with address 0x{cpu_address:x}");
-        phys_cpu_ids.contains(&cpu_address)
-    })
+    let cpu_id = match suffix.find('/') {
+        Some(end) => fdt.get_by_path_id(&node_path[..node_path.len() - suffix.len() + end]),
+        None => Some(node_id),
+    };
+    cpu_id
+        .and_then(|cpu_id| super::tree::cpu_reg_address(fdt, cpu_id))
+        .and_then(|address| usize::try_from(address).ok())
+        .is_some_and(|hardware_cpu_id| phys_cpu_ids.contains(&hardware_cpu_id))
 }
 
 fn guest_memory_specs(
@@ -333,31 +317,15 @@ fn initrd_range_from_image_config(
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-pub fn update_fdt(
-    fdt_src: NonNull<u8>,
-    dtb_size: usize,
-    vm: &mut AxVM,
-    crate_config: &GuestConfig,
-) -> AxVmResult {
+pub(crate) fn prepare_fdt(
+    bytes: &[u8],
+    vm: &AxVM,
+    config: &GuestConfig,
+) -> AxVmResult<crate::boot::GuestDeviceTree> {
     let patch_runtime = super::selected_guest_fdt_policy().patch_runtime;
-    // SAFETY: `fdt_src` originates from `GuestDtbImage::as_bytes`, and the
-    // caller supplies the exact slice length while the image remains borrowed.
-    let fdt_bytes = unsafe { std::slice::from_raw_parts(fdt_src.as_ptr(), dtb_size) };
-    let new_fdt_bytes = patch_runtime(fdt_bytes, &*vm, crate_config)?;
-
-    load_patched_fdt(vm, new_fdt_bytes)
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-fn load_patched_fdt(vm: &mut AxVM, new_fdt_bytes: Vec<u8>) -> AxVmResult {
-    let dest_addr = calculate_dtb_load_addr(&mut *vm, new_fdt_bytes.len())?;
-    debug!(
-        "New FDT will be loaded at {:x}, size: 0x{:x}",
-        dest_addr,
-        new_fdt_bytes.len()
-    );
-    load_vm_image_from_memory(&new_fdt_bytes, dest_addr, &mut *vm)?;
-    vm.set_guest_device_tree(dest_addr, new_fdt_bytes)
+    let bytes = patch_runtime(bytes, vm, config)?;
+    let address = calculate_dtb_load_addr(vm, bytes.len())?;
+    Ok(crate::boot::GuestFdtBuilder::from_bytes(bytes).build(address))
 }
 
 pub(crate) struct GuestFdtRuntimePatch<'a> {
@@ -611,38 +579,25 @@ fn fdt_interrupt_binding(
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-pub(crate) fn calculate_dtb_load_addr(vm: &mut AxVM, fdt_size: usize) -> AxVmResult<GuestPhysAddr> {
+fn calculate_dtb_load_addr(vm: &AxVM, fdt_size: usize) -> AxVmResult<GuestPhysAddr> {
     const MB: usize = 1024 * 1024;
-
-    let main_memory =
-        vm.memory_regions().first().cloned().ok_or_else(|| {
+    let main =
+        vm.resources.memory_regions.first().ok_or_else(|| {
             ax_err_type!(InvalidInput, "VM has no memory region for DTB placement")
         })?;
-
-    let dtb_addr = {
-        let config = vm.config_mut();
-        let use_configured_dtb_addr =
-            config.image_config.dtb_load_gpa.is_some() && !main_memory.is_identical();
-
-        let dtb_addr = if let Some(configured) = config
-            .image_config
-            .dtb_load_gpa
-            .filter(|_| use_configured_dtb_addr)
-        {
-            configured
-        } else {
-            let main_memory_size = main_memory.size().min(512 * MB);
-            let addr = (main_memory.gpa + main_memory_size - fdt_size).align_down(2 * MB);
-            if fdt_size > main_memory_size {
-                error!("DTB size is larger than available memory");
-            }
-            addr
-        };
-        config.image_config.dtb_load_gpa = Some(dtb_addr);
-        dtb_addr
-    };
-
-    Ok(dtb_addr)
+    if !main.is_identical()
+        && let Some(address) = vm.config().image_config.dtb_load_gpa
+    {
+        return Ok(address);
+    }
+    let offset = main
+        .size()
+        .min(512 * MB)
+        .checked_sub(fdt_size)
+        .ok_or_else(|| {
+            crate::AxVmError::invalid_config("DTB exceeds the primary RAM placement window")
+        })?;
+    Ok((main.gpa + offset).align_down(2 * MB))
 }
 
 #[cfg(test)]
@@ -1172,9 +1127,9 @@ mod tests {
     }
 
     #[test]
-    fn generated_fdt_filters_cpu_nodes_by_unit_address() {
+    fn generated_fdt_filters_cpu_nodes_by_hardware_identity() {
         let fdt = test_fdt("cpu@0=200\ncpu@100=0\ncpu@101=100");
-        let cfg = GuestConfig {
+        let mut cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(std::vec![0x100]),
                 ..Default::default()
@@ -1184,9 +1139,19 @@ mod tests {
         let dtb = super::create_guest_fdt(&fdt, &[], &cfg, &[]).unwrap();
         let reparsed = Fdt::from_bytes(&dtb).unwrap();
 
-        assert!(reparsed.get_by_path_id("/cpus/cpu@100").is_some());
+        assert!(reparsed.get_by_path_id("/cpus/cpu@101").is_some());
         assert!(reparsed.get_by_path_id("/cpus/cpu@0").is_none());
-        assert!(reparsed.get_by_path_id("/cpus/cpu@101").is_none());
+        assert!(reparsed.get_by_path_id("/cpus/cpu@100").is_none());
+
+        // The retained cpu@101 already names hardware ID 0x100. Cloning
+        // another vCPU with that path would hide one of the two CPUs.
+        cfg.base.cpu_num = 2;
+        cfg.base.phys_cpu_ids = Some(std::vec![0x100, 0x101]);
+        cfg.base.phys_cpu_sets = Some(std::vec![1, 1]);
+        assert!(matches!(
+            super::create_guest_fdt(&fdt, &[], &cfg, &[]),
+            Err(crate::AxVmError::InvalidConfig { detail }) if detail.contains("/cpus/cpu@101")
+        ));
     }
 
     #[test]
@@ -1275,8 +1240,13 @@ mod tests {
     fn generated_fdt_selects_peripheral_interrupt_controllers_by_configuration() {
         let mut fdt = test_fdt("cpu@0=0");
         let root = fdt.root_id();
+        let (compatible, specifier): (&str, &[u32]) = if cfg!(target_arch = "aarch64") {
+            ("arm,gic-v3", &[0, 45, 4])
+        } else {
+            ("riscv,plic0", &[45])
+        };
         for (name, compatible) in [
-            ("machine", "riscv,plic0"),
+            ("machine", compatible),
             ("interrupt-controller@1000", "brcm,bcm2711-l2-intc"),
             ("peripheral", "example,gic-peripheral"),
         ] {
@@ -1294,13 +1264,13 @@ mod tests {
             .set_property(prop_u32("phandle", 9));
         fdt.node_mut(machine)
             .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
+            .set_property(prop_u32("#interrupt-cells", specifier.len() as u32));
         let peripheral = fdt.get_by_path_id("/interrupt-controller@1000").unwrap();
         fdt.node_mut(peripheral)
             .unwrap()
             .set_property(prop_u32("interrupt-parent", 9));
         let mut interrupts = Property::new("interrupts", std::vec![]);
-        interrupts.set_u32_ls(&[45]);
+        interrupts.set_u32_ls(specifier);
         fdt.node_mut(peripheral).unwrap().set_property(interrupts);
         let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
             pass_through_devices: std::vec![HostDeviceAssignment {

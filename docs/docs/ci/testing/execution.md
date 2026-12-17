@@ -79,7 +79,7 @@ flowchart TD
     command -->|失败| failure[打印实际命令并返回原退出码]
 ```
 
-自托管预检确认 `rustc`、`cargo` 可用；KVM 行还检查 `/dev/kvm` 的读写权限。容器预检按 `container_preflight` 检查 Git、用户态 QEMU 和交叉编译器；它不等于已经执行了内核 QEMU 测试。
+KVM 行检查 `/dev/kvm` 的读写权限；容器行确认 `TGOSKITS_PREBUILT_CONTAINER=1` 并持久化 `safe.directory`（镜像内静态工具链在镜像构建阶段由 `container/check-env.sh` 统一校验）。
 
 `fetch_depth` 来自矩阵。配置中的 `full` 在 GitHub 托管环境使用完整历史，在自托管环境使用两层历史。Std 和 Clippy 使用 `incremental`，由 planner 按主工作流的 `CI_INCREMENTAL_FETCH_DEPTH` 展开为 50 层。
 
@@ -87,7 +87,7 @@ flowchart TD
 
 `Run command` 将 `matrix.command` 写入 runner 临时目录的脚本，用 `bash -e -o pipefail` 执行。脚本失败后打印展开后的命令并返回相同退出码，不把错误转换成绿色步骤。
 
-`SINCE_REF`、`STARRY_APK_REGION` 等通过环境变量传入。Wi-Fi 凭据仅在 `wifi_secrets=true` 的矩阵行提供；其他行显式取消这两个变量。`CLAW_API_KEY` 由调用者按工作流配置传入。调试时不要打印凭据，也不要把是否获得 secrets 当作机器隔离的证明。
+`SINCE_REF`、`STARRY_APK_REGION` 等通过环境变量传入。Wi-Fi 凭据仅在 `wifi_secrets=true` 的矩阵行提供；其他行显式取消这两个变量。调试时不要打印凭据，也不要把是否获得 secrets 当作机器隔离的证明。
 
 ### 2.3 artifact 与缓存
 

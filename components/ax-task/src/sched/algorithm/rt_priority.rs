@@ -23,3 +23,6 @@ pub(crate) fn bitmap_highest_rt_priority(bitmap: u128) -> Option<u8> {
     let index = bitmap.trailing_zeros() as usize;
     (index < RT_PRIORITY_LEVELS).then(|| rt_priority_from_index(index))
 }
+
+#[cfg(test)]
+mod tests;

@@ -40,8 +40,9 @@ SUITE_FIELDS = {
     "config",
     "qemu_config",
     "board_config",
+    "paths",
 }
-ARCEOS_GENERIC_QEMU_GROUPS = {"cpu", "drivers"}
+ARCEOS_GENERIC_QEMU_GROUPS = {"boot", "cpu", "drivers"}
 SUITE_ROOTS = {
     "arceos": Path("test-suit/arceos"),
     "starry": Path("test-suit/starryos"),
@@ -133,6 +134,7 @@ class SuiteSelection:
     batch_key: tuple[str, str | None, Path] | None = None
     batch_cases: tuple[str, ...] = ()
     batch_command: str | None = None
+    whole_check: bool = False
 
 
 @dataclass(frozen=True)
@@ -146,6 +148,44 @@ class _RuntimeCase:
     runtime_config: Path
     build_config: Path
     check: Path | None = None
+
+
+def _external_suite_selections(
+    registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
+    path: Path,
+) -> list[SuiteSelection]:
+    """Route a changed path to the registration owning its deepest prefix."""
+    matches: dict[str, tuple[int, dict[str, Any]]] = {}
+    for check, registration in registrations:
+        paths = registration.get("paths", ())
+        if not paths:
+            continue
+        depths = [
+            len(Path(value).parts)
+            for value in paths
+            if _is_prefix(path, Path(value))
+        ]
+        if not depths:
+            continue
+        depth = max(depths)
+        existing = matches.get(check["id"])
+        if existing is None or depth > existing[0]:
+            matches[check["id"]] = (depth, check)
+    if not matches:
+        return []
+    deepest = max(depth for depth, _ in matches.values())
+    return [
+        SuiteSelection(
+            template_id=check["id"],
+            row_id=check["id"],
+            leaf_name=check["name"],
+            command=check["command"].strip(),
+            source_path=path.as_posix(),
+            whole_check=True,
+        )
+        for depth, check in matches.values()
+        if depth == deepest
+    ]
 
 
 def resolve_suite_selections(
@@ -163,11 +203,13 @@ def resolve_suite_selections(
         # The Starry NixOS flake has its own manual runner.
         if _is_prefix(path, SUITE_ROOTS["starry"] / "nixos"):
             continue
-        path_selections = _selections_for_path(
-            workspace_root,
-            registrations,
-            path,
-        )
+        path_selections = _external_suite_selections(registrations, path)
+        if not path_selections:
+            path_selections = _selections_for_path(
+                workspace_root,
+                registrations,
+                path,
+            )
         if not path_selections:
             if _is_manual_axvisor_app_path(workspace_root, path):
                 continue
@@ -229,11 +271,46 @@ def _is_manual_axvisor_app_path(workspace_root: Path, path: Path) -> bool:
     return False
 
 
+def _validate_external_suite_registration(
+    workspace_root: Path,
+    check: dict[str, Any],
+    registration: dict[str, Any],
+) -> None:
+    if registration["kind"] in STARRY_APP_SUITE_KINDS | KTEST_SUITE_KINDS:
+        raise SuiteRouteError(
+            f"check '{check['id']}' {registration['kind']} registration cannot declare paths"
+        )
+    if "cases" in registration:
+        raise SuiteRouteError(
+            f"check '{check['id']}' suite registration cannot combine paths and cases"
+        )
+    for value in registration["paths"]:
+        path = Path(value)
+        if (
+            not value
+            or "\\" in value
+            or path.is_absolute()
+            or path.as_posix() != value
+            or ".." in path.parts
+            or not path.parts
+        ):
+            raise SuiteRouteError(
+                f"check '{check['id']}' suite path `{value}` must be normalized relative paths"
+            )
+        if not (workspace_root / path).exists():
+            raise SuiteRouteError(
+                f"check '{check['id']}' registers missing suite path `{value}`"
+            )
+
+
 def validate_suite_catalog(
     workspace_root: Path,
     checks: Sequence[dict[str, Any]],
 ) -> None:
     registrations = _suite_registrations(checks)
+    for check, registration in registrations:
+        if "paths" in registration:
+            _validate_external_suite_registration(workspace_root, check, registration)
     _validate_starry_app_registrations(workspace_root, registrations)
     discovered = {
         "arceos": [case for case in _discover_runtime_cases(workspace_root / SUITE_ROOTS["arceos"], "arceos") if case.kind == "arceos-board"],
@@ -244,6 +321,8 @@ def validate_suite_catalog(
         "axvisor": _discover_os_runtime_cases(workspace_root, "axvisor"),
     }
     for check, registration in registrations:
+        if "paths" in registration:
+            continue
         kind = registration["kind"]
         if kind in STARRY_APP_SUITE_KINDS:
             continue
@@ -949,6 +1028,11 @@ def _discover_runtime_cases(root: Path, os_name: str) -> list[_RuntimeCase]:
         parsed = _parse_qemu_config_name(runtime_config.stem)
         if parsed is None:
             continue
+        if (
+            os_name == "starry"
+            and _toml_document(runtime_config).get("axbuild", {}).get("standalone", False)
+        ):
+            continue
         arch, variant = parsed
         build_config = _nearest_qemu_build_config(
             runtime_config.parent,
@@ -1237,6 +1321,8 @@ def _registered_template(
 ) -> dict[str, Any] | None:
     matches = []
     for check, registration in registrations:
+        if "paths" in registration:
+            continue
         if registration["kind"] != kind:
             continue
         if registration.get("group") != group:

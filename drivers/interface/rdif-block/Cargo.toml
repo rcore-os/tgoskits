@@ -12,6 +12,6 @@ version = "0.13.2"
 [dependencies]
 dma-api = {workspace = true}
 rdif-base = {workspace = true}
-thiserror = {version = "2", default-features = false}
+thiserror.workspace = true
 
 [features]

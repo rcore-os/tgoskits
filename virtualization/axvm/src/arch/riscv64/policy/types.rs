@@ -8,6 +8,9 @@ pub type RiscvVcpuResult<T = ()> = Result<T, RiscvVcpuError>;
 /// Errors reported by the RISC-V vCPU core.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RiscvVcpuError {
+    /// Vector bank allocation failed before binding a physical CPU.
+    #[error("RISC-V vCPU allocation failed")]
+    OutOfMemory,
     /// Caller supplied an invalid value.
     #[error("invalid RISC-V vCPU input")]
     InvalidInput,
@@ -243,6 +246,64 @@ pub struct RiscvSbiCall {
     pub arguments: [usize; 6],
 }
 
+/// A remote fence captured in the common SBI argument order.
+#[derive(Clone, Copy, Debug)]
+pub struct RiscvFenceCall {
+    pub function: usize,
+    pub arguments: [usize; 6],
+    pub legacy_a1: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RfenceAbi {
+    Legacy(usize),
+    Modern(usize),
+}
+
+impl RiscvSbiCall {
+    pub(super) fn rfence(self) -> Option<RfenceAbi> {
+        use sbi_spec::{legacy, rfnc};
+
+        let function = match self.extension {
+            legacy::LEGACY_REMOTE_FENCE_I => rfnc::REMOTE_FENCE_I,
+            legacy::LEGACY_REMOTE_SFENCE_VMA => rfnc::REMOTE_SFENCE_VMA,
+            legacy::LEGACY_REMOTE_SFENCE_VMA_ASID => rfnc::REMOTE_SFENCE_VMA_ASID,
+            rfnc::EID_RFNC => return Some(RfenceAbi::Modern(self.function)),
+            _ => return None,
+        };
+        Some(RfenceAbi::Legacy(function))
+    }
+}
+
+impl RfenceAbi {
+    pub(super) fn decode<E>(
+        self,
+        arguments: [usize; 6],
+        read_mask: impl FnOnce(usize) -> Result<usize, E>,
+    ) -> Result<RiscvFenceCall, E> {
+        Ok(match self {
+            Self::Legacy(function) => {
+                let [pointer, start, size, asid, ..] = arguments;
+                let (mask, base) = if pointer == 0 {
+                    (0, usize::MAX)
+                } else {
+                    (read_mask(pointer)?, 0)
+                };
+                RiscvFenceCall {
+                    function,
+                    arguments: [mask, base, start, size, asid, 0],
+                    legacy_a1: Some(start),
+                }
+            }
+            Self::Modern(function) => RiscvFenceCall {
+                function,
+                arguments,
+                legacy_a1: None,
+            },
+        })
+    }
+}
+
 /// VM exits returned by the RISC-V vCPU core.
 #[derive(Debug)]
 pub enum RiscvVmExit {
@@ -291,6 +352,8 @@ pub enum RiscvVmExit {
     SendIpi(RiscvIpiRequest),
     /// SBI work interpreted only after unloading the hardware backend.
     SbiCall(RiscvSbiCall),
+    /// SBI remote fence resolved in task context.
+    RemoteFence(RiscvFenceCall),
     /// Guest requested another CPU to start.
     CpuUp {
         /// Target vCPU or hart ID.
@@ -360,6 +423,8 @@ pub enum RiscvExit {
     CpuOff,
     /// An SBI console request whose guest memory is accessed in task context.
     SbiCall(RiscvSbiCall),
+    /// SBI remote fence resolved in task context.
+    RemoteFence(RiscvFenceCall),
     /// Task-side forwarding produced an owned ABI result.
     SbiResult { error: usize, value: usize },
     /// Retentive SBI hart suspend completes its ABI before parking.

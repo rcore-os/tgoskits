@@ -9,6 +9,81 @@ pub(super) fn run() {
     local_lock_serializes_preempting_tasks();
     semaphore_grants_and_cancellation();
     semaphore_hard_irq_release();
+    dynamic_wait_order();
+    donation_reorders_blocked_owner();
+    timed_pi_cleanup();
+    pi_timeout_preserves_other_donation();
+    pi_handoff_wins_over_timeout();
+}
+
+fn pi_timeout_preserves_other_donation() {
+    use ax_std::os::arceos::{
+        api::time::ax_monotonic_time,
+        sync::{PiWaitError, TimedMutexExt},
+        task::thread::{ThreadState, current},
+    };
+
+    let owner = current::current_thread_handle().unwrap();
+    let original_affinity = owner.affinity().unwrap();
+    pin_current_to_cpu(0);
+    let original_policy = owner.effective_policy();
+    let lower = SchedulePolicy::fifo(RtPriority::new(40).unwrap());
+    let higher = SchedulePolicy::fifo(RtPriority::new(80).unwrap());
+    let first = Arc::new(Mutex::new(()));
+    let second = Arc::new(Mutex::new(()));
+    let held_first = first.lock();
+    let held_second = second.lock();
+
+    // On the owner's CPU neither waiter can spin on a running owner.
+    let remaining = {
+        let first = Arc::clone(&first);
+        ax_std::os::arceos::thread::builder("pi-remaining".into())
+            .affinity(cpu_mask(0))
+            .policy(lower)
+            .spawn(move || drop(first.lock()))
+            .unwrap()
+    };
+    wait_until(
+        || remaining.state() == ThreadState::Blocked,
+        "the first PI waiter must park",
+    );
+    assert_eq!(owner.effective_policy(), lower);
+
+    let timed = {
+        let second = Arc::clone(&second);
+        ax_std::os::arceos::thread::builder("pi-timeout".into())
+            .affinity(cpu_mask(0))
+            .policy(higher)
+            .spawn(move || {
+                let deadline = pi_deadline();
+                assert_eq!(
+                    second.lock_until(deadline).err(),
+                    Some(PiWaitError::TimedOut)
+                );
+                assert!(ax_monotonic_time().as_nanos() >= u128::from(deadline.as_nanos()));
+            })
+            .unwrap()
+    };
+    wait_until(
+        || timed.state() == ThreadState::Blocked,
+        "the second PI waiter must park before timeout",
+    );
+    assert_eq!(owner.effective_policy(), higher);
+
+    timed.join().unwrap();
+    assert_eq!(owner.effective_policy(), lower);
+    assert_eq!(remaining.state(), ThreadState::Blocked);
+    drop(held_second);
+    drop(
+        second
+            .try_lock()
+            .expect("timed-out waiter left the mutex busy"),
+    );
+    assert_eq!(owner.effective_policy(), lower);
+    drop(held_first);
+    remaining.join().unwrap();
+    assert_eq!(owner.effective_policy(), original_policy);
+    current::set_current_thread_affinity(original_affinity).unwrap();
 }
 
 fn pi_boost_checks_current_priority() {
@@ -424,7 +499,7 @@ fn semaphore_grants_and_cancellation() {
         },
     };
     let semaphore = Arc::new(Semaphore::new(0));
-    ax_std::os::arceos::task::sync::fail_next_semaphore_timer_registration();
+    ax_std::os::arceos::task::sync::fail_next_park_timer_registration();
     let failure_deadline =
         MonotonicDeadline::from_duration(ax_monotonic_time() + Duration::from_secs(1));
     assert!(matches!(
@@ -473,7 +548,7 @@ fn semaphore_grants_and_cancellation() {
     );
     semaphore.up().unwrap();
     assert!(
-        !semaphore.try_down(),
+        !semaphore.try_down().unwrap(),
         "a selected FIFO grant cannot be stolen"
     );
     first.join().unwrap();
@@ -491,17 +566,17 @@ fn semaphore_grants_and_cancellation() {
     ));
     semaphore.up().unwrap();
     assert!(
-        semaphore.try_down(),
+        semaphore.try_down().unwrap(),
         "cancelled waiters must not absorb a later permit"
     );
-    assert!(!semaphore.try_down());
+    assert!(!semaphore.try_down().unwrap());
 }
 
 fn semaphore_hard_irq_release() {
     use ax_std::os::arceos::{
         api::time::ax_monotonic_time,
         task::{
-            sync::{RtSpinLock, Semaphore},
+            sync::{RtSpinLock, Semaphore, SemaphoreError, WaitOrder},
             time::{
                 MonotonicDeadline,
                 hard_timer::{
@@ -512,6 +587,8 @@ fn semaphore_hard_irq_release() {
         },
     };
     let semaphore = Arc::new(Semaphore::new(0));
+    let priority = Arc::new(Semaphore::with_order(1, WaitOrder::Priority));
+    let irq_priority = priority.clone();
     let target = Arc::clone(&semaphore);
     let callback = unsafe {
         // SAFETY: Semaphore::up uses raw IRQ-safe state and a borrowed wake
@@ -523,6 +600,9 @@ fn semaphore_hard_irq_release() {
                 Mutex::new(()).try_lock().is_none(),
                 "sleeping mutex trylock must reject hard IRQ"
             );
+            let invalid = SemaphoreError::Task(ax_task::thread::TaskError::UnsafeContext);
+            assert_eq!(irq_priority.try_down(), Err(invalid));
+            assert_eq!(irq_priority.up(), Err(invalid));
             target.up().unwrap();
             HardKernelTimerAction::Complete
         }))
@@ -533,5 +613,231 @@ fn semaphore_hard_irq_release() {
     )
     .unwrap();
     semaphore.down().unwrap();
-    assert!(!semaphore.try_down());
+    assert!(!semaphore.try_down().unwrap());
+    assert!(priority.try_down().unwrap());
+    assert!(!priority.try_down().unwrap());
+}
+
+fn dynamic_wait_order() {
+    use ax_task::{
+        sync::{PreemptGuard, Semaphore, SemaphoreError, WaitOrder},
+        thread::ThreadState,
+    };
+    pin_current_to_cpu(0);
+    for (order, rekey, expected) in [
+        (WaitOrder::Fifo, 0, 0),
+        (WaitOrder::Priority, 0, 1),
+        (WaitOrder::Priority, 80, 0),
+        (WaitOrder::Priority, 60, 0),
+        (WaitOrder::Priority, 20, 1),
+    ] {
+        let gate = Arc::new(Semaphore::with_order_bounded(0, 1, order).unwrap());
+        let winner = Arc::new(AtomicUsize::new(usize::MAX));
+        let spawn = |id, policy| {
+            let gate = gate.clone();
+            let winner = winner.clone();
+            let task = ax_std::os::arceos::thread::builder("ordered-wait".into())
+                .affinity(cpu_mask(0))
+                .policy(policy)
+                .spawn(move || {
+                    gate.down().unwrap();
+                    let _ = winner.compare_exchange(
+                        usize::MAX,
+                        id,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                })
+                .unwrap();
+            wait_until(
+                || task.state() == ThreadState::Blocked,
+                "waiter did not park",
+            );
+            task
+        };
+        let first = spawn(0, SchedulePolicy::default());
+        let second = spawn(1, SchedulePolicy::round_robin(RtPriority::new(60).unwrap()));
+        if rekey != 0 {
+            first
+                .set_policy(SchedulePolicy::fifo(RtPriority::new(90).unwrap()))
+                .unwrap();
+            first
+                .set_policy(SchedulePolicy::fifo(RtPriority::new(rekey).unwrap()))
+                .unwrap();
+        }
+        {
+            let _guard = PreemptGuard::new();
+            gate.up().unwrap();
+            assert_eq!(gate.up(), Err(SemaphoreError::CountOverflow));
+            assert!(!gate.try_down().unwrap());
+        }
+        wait_until(
+            || winner.load(Ordering::Acquire) != usize::MAX,
+            "no grant consumed",
+        );
+        assert_eq!(winner.load(Ordering::Acquire), expected);
+        gate.up().unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+    }
+}
+
+fn pi_deadline() -> ax_task::time::MonotonicDeadline {
+    use ax_std::os::arceos::api::time::ax_monotonic_time;
+    let until = ax_monotonic_time() + Duration::from_millis(100);
+    ax_task::time::MonotonicDeadline::from_nanos(until.as_nanos().try_into().unwrap()).unwrap()
+}
+
+fn timed_pi_cleanup() {
+    use ax_task::{
+        sync::{Mutex, PiWaitError, TimedMutexExt, fail_next_park_timer_registration},
+        thread::{TaskError, current::current_thread_handle},
+        time::MonotonicDeadline,
+    };
+    let owner = current_thread_handle().unwrap();
+    let original = owner.effective_policy();
+    let mutex = Arc::new(Mutex::new(()));
+    let held = mutex.lock_until(MonotonicDeadline::ORIGIN).unwrap();
+    let other = mutex.clone();
+    let waiter = ax_std::os::arceos::thread::builder("timed-pi".into())
+        .affinity(cpu_mask(1))
+        .policy(SchedulePolicy::fifo(RtPriority::new(70).unwrap()))
+        .spawn(move || {
+            // An expired wait must not consume the next timer registration.
+            fail_next_park_timer_registration();
+            assert_eq!(
+                other.lock_until(MonotonicDeadline::ORIGIN).err(),
+                Some(PiWaitError::TimedOut)
+            );
+            assert_eq!(
+                other.lock_until(pi_deadline()).err(),
+                Some(PiWaitError::Task(TaskError::TimerCapacity))
+            );
+            assert_eq!(
+                other.lock_until(pi_deadline()).err(),
+                Some(PiWaitError::TimedOut)
+            );
+        })
+        .unwrap();
+    waiter.join().unwrap();
+    assert_eq!(owner.effective_policy(), original);
+    drop(held);
+    assert!(mutex.try_lock().is_some());
+}
+
+fn pi_handoff_wins_over_timeout() {
+    use ax_std::os::arceos::{
+        api::time::ax_monotonic_time,
+        sync::TimedMutexExt,
+        task::thread::{ThreadState, current},
+    };
+
+    let owner = current::current_thread_handle().unwrap();
+    let affinity = owner.affinity().unwrap();
+    let policy = owner.base_policy();
+    pin_current_to_cpu(0);
+    let mutex = Arc::new(Mutex::new(0));
+    let mut held = mutex.lock();
+    let other = Arc::clone(&mutex);
+    let deadline_ns = Arc::new(AtomicU64::new(0));
+    let published = Arc::clone(&deadline_ns);
+    let waiter = ax_std::os::arceos::thread::builder("pi-handoff".into())
+        .affinity(cpu_mask(0))
+        .policy(SchedulePolicy::fifo(RtPriority::new(60).unwrap()))
+        .spawn(move || {
+            let deadline = pi_deadline();
+            published.store(deadline.as_nanos(), Ordering::Release);
+            let mut value = other.lock_until(deadline).unwrap();
+            assert_eq!(*value, 1);
+            *value = 2;
+        })
+        .unwrap();
+    wait_until(
+        || waiter.state() == ThreadState::Blocked,
+        "the timed PI waiter must park before handoff",
+    );
+
+    // Keep the woken waiter off this CPU until the handoff is published.
+    owner
+        .set_policy(SchedulePolicy::fifo(RtPriority::new(90).unwrap()))
+        .unwrap();
+    let deadline = u128::from(deadline_ns.load(Ordering::Acquire));
+    assert_ne!(deadline, 0);
+    wait_until(
+        || ax_monotonic_time().as_nanos() >= deadline && waiter.state() == ThreadState::Running,
+        "the timer must wake the queued waiter",
+    );
+    *held = 1;
+    drop(held);
+    owner.set_policy(policy).unwrap();
+    waiter.join().unwrap();
+    assert_eq!(*mutex.lock(), 2);
+    assert_eq!(owner.effective_policy(), policy);
+    current::set_current_thread_affinity(affinity).unwrap();
+}
+
+// An owner can be blocked on a resource with no owner of its own. Donation
+// must change its selection key, without propagating PI into the semaphore.
+fn donation_reorders_blocked_owner() {
+    use ax_task::{
+        sync::{InterruptibleMutexExt, Mutex, PiWaitError, Semaphore, WaitOrder},
+        thread::ThreadState,
+    };
+
+    pin_current_to_cpu(0);
+    for revoke in [false, true] {
+        let lock = Arc::new(Mutex::new(()));
+        let gate = Arc::new(Semaphore::with_order(0, WaitOrder::Priority));
+        let winner = Arc::new(AtomicUsize::new(0));
+        let queue = |id, policy| {
+            let gate = gate.clone();
+            let lock = lock.clone();
+            let winner = winner.clone();
+            let task = ax_std::os::arceos::thread::builder("pi-gate".into())
+                .affinity(cpu_mask(0))
+                .policy(policy)
+                .spawn(move || {
+                    let _held = (id == 1).then(|| lock.lock());
+                    gate.down().unwrap();
+                    let _ = winner.compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire);
+                })
+                .unwrap();
+            wait_until(
+                || task.state() == ThreadState::Blocked,
+                "gate did not block",
+            );
+            task
+        };
+        let owner = queue(1, SchedulePolicy::default());
+        let peer = queue(2, SchedulePolicy::fifo(RtPriority::new(50).unwrap()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let interrupted = cancel.clone();
+        let donor = ax_std::os::arceos::thread::builder("pi-gate-donor".into())
+            .affinity(cpu_mask(1))
+            .policy(SchedulePolicy::fifo(RtPriority::new(80).unwrap()))
+            .spawn(move || {
+                let result = lock.lock_interruptible(|| interrupted.load(Ordering::Acquire));
+                assert_eq!(result.err(), revoke.then_some(PiWaitError::Interrupted));
+            })
+            .unwrap();
+        wait_until(
+            || donor.state() == ThreadState::Blocked,
+            "donor did not park",
+        );
+        if revoke {
+            cancel.store(true, Ordering::Release);
+            donor.wake_handle().wake();
+            assert_eq!(donor.wait().unwrap(), 0);
+        }
+        gate.up().unwrap();
+        wait_until(
+            || winner.load(Ordering::Acquire) != 0,
+            "lost grant after PI update",
+        );
+        assert_eq!(winner.load(Ordering::Acquire), if revoke { 2 } else { 1 });
+        gate.up().unwrap();
+        for task in [owner, peer, donor] {
+            assert_eq!(task.join().unwrap(), 0);
+        }
+    }
 }

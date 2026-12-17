@@ -19,7 +19,7 @@ fn discovers_prebuild_apps_and_ignores_listed_names() {
     );
     write_case_file(
         root.path(),
-        "picoclaw-cli",
+        "claude-code",
         "prebuild.sh",
         "#!/usr/bin/env bash\n",
     );
@@ -45,7 +45,7 @@ fn discovers_prebuild_apps_and_ignores_listed_names() {
     let names = apps.iter().map(|app| app.name.as_str()).collect::<Vec<_>>();
 
     assert!(names.contains(&"codex-cli"));
-    assert!(names.contains(&"picoclaw-cli"));
+    assert!(names.contains(&"claude-code"));
     assert!(!names.contains(&"orangepi-5-plus-uvc"));
     assert!(!names.contains(&"orangepi-5-plus-uvc-rknn"));
 }

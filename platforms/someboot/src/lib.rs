@@ -34,6 +34,10 @@ cfg_select! {
         #[path = "arch/riscv/mod.rs"]
         pub mod arch;
 
+        #[cfg(any(target_arch = "loongarch64", test))]
+        #[path = "arch/loongarch64/loongson.rs"]
+        mod loongson;
+
         #[cfg(not(target_arch = "riscv32"))]
         mod acpi;
         #[cfg(target_arch = "riscv32")]
@@ -43,8 +47,6 @@ cfg_select! {
         mod boot_payload;
         mod cmdline;
         pub(crate) mod consts;
-        #[cfg(efi)]
-        mod efi_stub;
         mod elf;
         mod entropy;
         mod entry;
@@ -55,6 +57,7 @@ cfg_select! {
         pub mod power;
 
         pub mod smp;
+        mod source;
         pub mod timer;
 
         pub use acpi::rsdp_addr_phys;
@@ -69,7 +72,7 @@ cfg_select! {
         pub fn firmware_system_table() -> Option<core::ptr::NonNull<core::ffi::c_void>> {
             #[cfg(efi)]
             {
-                efi_stub::system_table().map(core::ptr::NonNull::cast)
+                source::efi::system_table().map(core::ptr::NonNull::cast)
             }
             #[cfg(not(efi))]
             {
@@ -139,7 +142,10 @@ cfg_select! {
             fn virtual_address_space()
             -> Result<mem::VirtualAddressSpaceLayout, mem::VirtualAddressSpaceError>;
             fn is_kernel_relocated_at(addr: usize) -> bool {
-                (crate::consts::VM_LOAD_ADDRESS..usize::MAX).contains(&addr)
+                // Flat-linked targets need no virtual image transition by default.
+                // Architectures with a distinct runtime mapping override this method.
+                crate::consts::VM_LOAD_ADDRESS == crate::consts::KERNEL_LOAD_ADDRESS
+                    || (crate::consts::VM_LOAD_ADDRESS..usize::MAX).contains(&addr)
             }
 
             fn is_mmu_enabled() -> bool;
@@ -332,8 +338,6 @@ cfg_select! {
 
             println!("Trap vector at {:#x}", arch::Arch::trap_addr());
 
-            // mem::init_after_mmu();
-            mem::memory_map_setup();
             mem::print_memory_map();
 
             unsafe extern "C" {

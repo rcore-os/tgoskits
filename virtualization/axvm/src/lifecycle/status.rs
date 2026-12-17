@@ -1,9 +1,22 @@
 use std::{fmt, string::String};
 
+/// Result of retiring a VM run, independently of its execution status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunRetirement {
+    /// The execution generation has released its run resources.
+    Released,
+    /// A stopped run still owns physical access and its backing.
+    Retained {
+        /// Physical access for which DMA retirement could not be proven.
+        blocker: crate::HostDmaBlocker,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StopReason {
     Clean,
     SystemDown,
+    GuestReset,
     Forced,
     Fault(String),
 }

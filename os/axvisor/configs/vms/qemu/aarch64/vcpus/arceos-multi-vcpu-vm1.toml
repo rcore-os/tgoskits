@@ -22,4 +22,4 @@ disabled = []
 [[devices.virtual]]
 id = "virtnet0"
 model = "virtio-net"
-# 本测例所有 VM 均省略 `guest_mac`，apps/arceos/virtio-net-peer/run.sh --vcpus 用例据此验收自动分配与 guest-to-guest 连通。
+# 本测例所有 VM 均省略 `guest_mac`，`cargo xtask axvisor test qemu --arch aarch64 -c qemu/aarch64/virtio-net-peer-vcpus` 用例据此验收自动分配与 guest-to-guest 连通。

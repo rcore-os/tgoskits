@@ -88,7 +88,7 @@ Starry 的四个架构 QEMU 套件使用托管 base 环境，并在普通 QEMU �
 RGA 与 kernel-TLS 配置，不会退回默认无 RGA 的 kernel 构建。不能因为它们运行内核就推断
 必须申请自托管 runner。
 
-Benchmarks 清单中的六个 Starry QEMU 性能 check 显式选择 `qcs`，直接使用自托管 host 环境，不设置 `container_preflight`；Starry 板卡性能 check 继续使用 `board` profile。
+Benchmarks 清单中的六个 Starry QEMU 性能 check 显式选择 `qcs`，直接使用自托管 host 环境；Starry 板卡性能 check 继续使用 `board` profile。
 
 ### 2.3 KVM 任务
 
@@ -109,7 +109,7 @@ Intel 和 AMD 使用不同标签，测试命令也分别选择 VMX 或 SVM 场�
 | 目标板卡或场景 | Starry 清单 | AxVisor 清单 |
 | --- | --- | --- |
 | OrangePi 5 Plus | 原生套件、原生 UVC/NPU + FT232 回环 | Linux guest、StarryOS guest 及其 UVC/NPU + FT232 回环、Zephyr 与 StarryOS 的 ivshmem 板卡基准 |
-| OrangePi 5 Plus robot USB | 原生真实机器人控制（普通 CI） | StarryOS guest 和 Linux guest 真实机器人控制，仅 nightly |
+| OrangePi 5 Plus robot UART6 | 原生 StarryOS 真实机器人控制（nightly） | StarryOS 单客户机及 Linux/StarryOS + Zephyr 双客户机（普通 CI），Linux 单客户机（nightly） |
 | AKA-00 SG2002 | 原生套件，启用 Wi-Fi 凭据 | 未声明对应行 |
 | VisionFive 2 | 原生套件 | 未声明对应行 |
 | JL LSGD2K10 | 原生套件 | 未声明对应行 |
@@ -130,29 +130,25 @@ FT232 传输通道由 board TOML 固定：原生 Starry 与 AxVisor + Starry 显
 `FTDI_TRANSPORT=usb`，AxVisor + Linux guest 显式设置 `FTDI_TRANSPORT=tty`。三条检查
 都只消费人工同版部署到固定目录的包，CI 不自动打包或部署。
 
-三条 real 检查使用板服务已注册的 `board_type = "OrangePi-5-Plus-robot"`，对应
-物理板 ID `OrangePi-5-Plus-robot-1`。其中原生 Starry 在普通 CI 运行，AxVisor +
-StarryOS guest 和 AxVisor + Linux guest 标记 `nightly_only`，只由 AxVisor Nightly
-调度。
+五个真机用例使用已注册的 `OrangePi-5-Plus-Robot-UART6` 板型，普通 CI 和 nightly 共用
+`orangepi-5-plus-robot-uart6` 资源组。普通 CI 单独调度 AxVisor + StarryOS 单客户机，
+两个双客户机用例按同一入口依次运行。AxVisor + Linux 单客户机和原生 StarryOS 由
+AxVisor Nightly 调度。
 
-资源组按物理板类型分开：三条 virtual 检查使用 `orangepi-5-plus`，三条 real 检查使用
-`orangepi-5-plus-robot`。
+单客户机在 `/home/orangepi/robot-ci/0.3.0/single` 执行
+`./run_single_pick_ci.sh --pick-park 28.0`，由当前系统直接访问 UART6（`/dev/ttyS6`）。
+AxVisor 启动的 Linux 和 StarryOS 单客户机分别使用
+`/guest/rootfs-aarch64-orangepi-jammy-0.img` 和 `/guest/rootfs-aarch64-orangepi-jammy-1.img`，
+两份现有镜像中都要在上述版本目录安装单客户机包与启动器。Linux 内核使用板端
+`/guest/linux/orangepi-5-plus-6.1.99-robot-virtio`，StarryOS 客户机内核由当前代码构建。
 
-三条 real 检查都在固定目录 `/home/orangepi/robot-ci/aka-rk3588` 下运行
-`FEETECH_DEV=auto ./run_robot_ci_once.sh 28.0`；AxVisor Linux guest 通过
-`sudo -S env FEETECH_DEV=auto` 运行同一入口。它们使用原 USB 摄像头 `0ac8:0346` 和
-USB 控制器 `1a86:55d3`，不使用 SoC UART6 `/dev/ttyS6`，也不在 VM 配置中注入额外的
-UART6 设备选择；USB 控制器仍可能在系统中呈现 USB 串口节点。AxVisor 的两条检查都从文件
-加载客户机：StarryOS 使用当前 checkout 构建的内核，由 `vm_configs` 装入宿主 initramfs
-并安装到 `/guest/builtin/images`；Linux 使用板卡已有的
-`/guest/linux/orangepi-5-plus-6.1.99`、`root=/dev/mmcblk1p2`、`console=ttyS2`。
-real Linux 使用 USB 机器人板实测的
-`/dev/mmcblk1p2`；virtual 普通板仍为 `/dev/mmcblk0p2`。
-
-所有板卡检查都依赖人工部署：CI 不下载、编译、打包或部署应用。virtual 包由
-`apps/starry/aka-rk3588/prepare-vision-usb-source.sh` 和
-`prepare-vision-usb-package.sh` 按 `apps/starry/aka-rk3588/README.md` 生成；real 包由
-`prepare-package.sh` 生成。部署、目录切换和回滚都由人工完成。
+双客户机分别在 `/home/orangepi/robot-ci/0.2.0/dual/linux` 和
+`/home/orangepi/robot-ci/0.2.0/dual/starry` 执行
+`./run_dual_pick_ci_once.sh --pick-park --min-fps 28`，由 Zephyr 独占 UART6，
+通过 IVSHMEM 接收感知数据和配置。Linux 客户机使用 `sudo -n` 直接运行感知脚本，
+免密授权只匹配上述脚本和参数。配套的 Zephyr 程序和设备树放在
+`/guest/robot-ci/0.2.0/zephyr`。部署清单和验收条件见源码目录
+`test-suit/axvisor/board/orangepi-5-plus/robot/README.md`。
 
 ## 3. 宿主要求与容量
 
@@ -164,16 +160,10 @@ profile 只描述调度条件，实际任务还依赖工具链、模拟器、存
 
 | 环境或开关 | 执行器明确检查 | 仍需按任务核实 |
 | --- | --- | --- |
-| 自托管 | `rustc`、`cargo` 存在并输出版本 | 固定工具链、目标、系统 QEMU、链接器、磁盘与网络 |
 | `require_kvm=true` | `/dev/kvm` 可读写 | VMX/SVM、嵌套能力及具体 guest 启动条件 |
-| `container_preflight=qemu-user` | Git、工作目录及四架构用户态 QEMU | 系统模拟器和任务自身的其他依赖 |
-| `container_preflight=full` | 上述检查，加四架构 musl 编译器 | 任务需要的固件、rootfs、特殊模拟器和资产 |
-| `container_preflight=none` | 不执行容器预检步骤 | 由该任务的命令负责准备或校验 |
-| `requires_mkimage=true` | `mkimage` 与 `dtc` 存在，或在 Debian/Ubuntu 宿主安装 `u-boot-tools` 和 `device-tree-compiler` | 工具版本、uImage 在板卡侧的加载条件 |
+| 容器镜像行（`container_image != ''`） | `TGOSKITS_PREBUILT_CONTAINER=1` 及持久化工作区 `safe.directory`（静态工具由 `container/check-env.sh` 在构建镜像时校验） | 任务需要的固件、rootfs、特殊模拟器和资产 |
 
 自托管行禁止非空 `cache_key`。不能为了套用托管缓存策略而开启 `rust-cache`，也不能把容器或缺少 fork secrets 当作保护宿主机器的充分隔离措施。缓存、artifact 和凭据传递详见[矩阵执行](execution.md)。
-
-构建带 companion `.its` 的目标（如 `aka-00-sg2002` 的 RISC-V uImage）需要 `mkimage` 和 `dtc`，否则 Starry 构建在 FIT/uImage 打包阶段直接报错，而不会跳过打包。声明 `requires_mkimage=true` 的 check 由此预检负责这两个依赖：已提供工具的宿主直接复用，否则只在可确认的 Debian 或 Ubuntu 宿主上安装 `u-boot-tools` 和 `device-tree-compiler`，其他宿主在预检阶段明确失败。
 
 ### 3.2 调度上限
 

@@ -101,16 +101,21 @@ fn primary_entry(fdt_addr: usize) -> ! {
     <<super::Arch as crate::ArchTrait>::Console as crate::console::ArchConsoleOps>::init();
     println!("RISC-V32 SBI kernel entry.");
 
-    let kernel_code_start_lma = ext_sym_addr!(_head);
-    let kernel_code_end_lma = ext_sym_addr!(__kernel_code_end);
+    primary_init()
+}
 
-    crate::entry::primary_init_early(PrimaryCpuInitInfo {
-        kernel_start: kernel_code_start_lma.into(),
-        kernel_end: kernel_code_end_lma.into(),
-        kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
-    });
+fn primary_init() -> ! {
+    let memory = crate::entry::primary_init_early(primary_init_info());
     super::initialize_timebase();
-    super::paging::enable_mmu(crate::console::early_mmio())
+    super::paging::enable_mmu(memory)
+}
+
+pub(super) fn primary_init_info() -> PrimaryCpuInitInfo {
+    PrimaryCpuInitInfo {
+        kernel_start: ext_sym_addr!(_head).into(),
+        kernel_end: ext_sym_addr!(__kernel_code_end).into(),
+        kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
+    }
 }
 
 /// Re-establishes the standard global pointer after entering the high virtual
