@@ -1501,6 +1501,7 @@ dependencies = [
  "object 0.38.1",
  "os_pipe",
  "ostool",
+ "ostool-service",
  "proc-macro2",
  "quote",
  "regex",
@@ -4497,7 +4498,7 @@ dependencies = [
  "gif",
  "jpeg-decoder",
  "num-traits",
- "png",
+ "png 0.17.16",
  "qoi",
  "tiff",
 ]
@@ -4646,6 +4647,16 @@ checksum = "617ee6cf8e3f66f3b4ea67a4058564628cde41901316e19f559e14c7c72c5e7b"
 dependencies = [
  "core-foundation-sys",
  "mach2 0.4.3",
+]
+
+[[package]]
+name = "io-kit-sys"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06d3a048d09fbb6597dbf7c69f40d14df4a49487db1487191618c893fc3b1c26"
+dependencies = [
+ "core-foundation-sys",
+ "mach2 0.5.0",
 ]
 
 [[package]]
@@ -5780,6 +5791,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "nusb"
+version = "0.2.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1de8b6d15f559f50760dad6c1b56fde4041f99dc96a08e55c2b41f44c7417ad9"
+dependencies = [
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "futures-core",
+ "io-kit-sys 0.5.0",
+ "js-sys",
+ "linux-raw-sys 0.12.1",
+ "log",
+ "once_cell",
+ "rustix 1.1.5",
+ "slab",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "nvme-driver"
 version = "0.8.2"
 dependencies = [
@@ -5873,9 +5906,9 @@ dependencies = [
 
 [[package]]
 name = "ostool"
-version = "0.32.1"
+version = "0.33.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fd42b0b828b4840caf2cfe27e30ed7da62b38d838879ff70083a792e4b41925"
+checksum = "a86ccc4470978257dc5113122003628667564f0a1971646a631cc9127cb259f5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5888,17 +5921,15 @@ dependencies = [
  "env_logger",
  "fdt-edit",
  "fitimage",
- "fs4",
  "futures",
  "httpboot-protocol",
  "indicatif",
  "jkconfig 0.2.5",
- "keyring",
  "log",
  "lzma-rs",
  "network-interface",
  "object 0.39.1",
- "ostool-serial",
+ "ostool-service",
  "ratatui",
  "regex",
  "reqwest",
@@ -5906,26 +5937,50 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "serialport",
  "sha2 0.11.0",
  "tar",
  "tempfile",
- "tftpd",
  "thiserror 2.0.21",
  "tokio",
- "tokio-serial",
  "tokio-tungstenite 0.28.0",
  "tokio-util",
  "toml 1.1.8+spec-1.1.0",
- "uboot-shell",
  "url",
 ]
 
 [[package]]
-name = "ostool-serial"
-version = "0.2.0"
+name = "ostool-core"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6a4436e8d5515b7edf89ff82c77fe2ac8e3567769318dfef6693ef99f24d4bb"
+checksum = "249c261f050fd3d242f18cba3b25cd5dbdd5dd251f4ed7b00af84014f05f63d1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "httpboot-protocol",
+ "log",
+ "nix 0.30.1",
+ "nusb",
+ "ostool-serial",
+ "regex",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serialport",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-modbus",
+ "tokio-serial",
+ "toml 1.1.8+spec-1.1.0",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ostool-serial"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8971d34e1fb1e8dbf4d64a48a1933fc5decf7eafa4e34f954f53f2f91147030"
 dependencies = [
  "futures-util",
  "httpboot-protocol",
@@ -5937,6 +5992,47 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-serial",
+]
+
+[[package]]
+name = "ostool-service"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85b4d542c1200eb76969a5bf1cbbf6e020d10d8b9704d147a58c10b830457299"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "fs4",
+ "futures",
+ "futures-util",
+ "httpboot-protocol",
+ "keyring",
+ "log",
+ "mime_guess",
+ "network-interface",
+ "nix 0.30.1",
+ "ostool-core",
+ "ostool-serial",
+ "png 0.18.1",
+ "reqwest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serialport",
+ "sha2 0.10.9",
+ "tempfile",
+ "tftpd",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-serial",
+ "tokio-util",
+ "toml 1.1.8+spec-1.1.0",
+ "uboot-shell",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -6239,6 +6335,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "82151a2fc869e011c153adc57cf2789ccb8d9906ce52c0b39a6b5697749d7526"
 dependencies = [
  "bitflags 1.3.2",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "png"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
+dependencies = [
+ "bitflags 2.13.2",
  "crc32fast",
  "fdeflate",
  "flate2",
@@ -7823,7 +7932,7 @@ dependencies = [
  "cfg-if",
  "core-foundation 0.10.1",
  "core-foundation-sys",
- "io-kit-sys",
+ "io-kit-sys 0.4.1",
  "libudev",
  "mach2 0.4.3",
  "nix 0.26.4",
@@ -8871,6 +8980,25 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.7",
+]
+
+[[package]]
+name = "tokio-modbus"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95d06136e737e962c71d922a09148f5a264f6609a021fdf031ad16ffd172c818"
+dependencies = [
+ "async-trait",
+ "byteorder",
+ "bytes",
+ "crc",
+ "futures-core",
+ "futures-util",
+ "log",
+ "smallvec",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

@@ -249,11 +249,10 @@ impl AppContext {
     async fn run_qemu_captured(
         &mut self,
         cargo: &Cargo,
-        mut qemu: QemuConfig,
+        qemu: QemuConfig,
         success_output: Option<crate::support::qemu_success::QemuSuccessOutput>,
     ) -> anyhow::Result<()> {
         let _path_guard = self.scoped_qemu_path(cargo)?;
-        crate::execution::qemu::apply_riscv32_direct_boot_args(&mut qemu, &cargo.target);
         let output_capture = success_output
             .as_ref()
             .map(|output| {
@@ -264,6 +263,7 @@ impl AppContext {
             .transpose()
             .context("failed to install QEMU output capture")?;
         self.activate_cargo_build_context(cargo)?;
+        crate::support::local_service::ensure_running().await?;
         let result = ostool_qemu::run_qemu(
             &mut self.invocation,
             &qemu,
@@ -342,6 +342,7 @@ impl AppContext {
             })
             .transpose()
             .context("failed to install QEMU output capture")?;
+        crate::support::local_service::ensure_running().await?;
         let stage = StageLog::start("qemu run prepared artifact");
         let result = ostool_qemu::run_qemu(
             &mut self.invocation,
@@ -361,6 +362,7 @@ impl AppContext {
     }
 
     pub(crate) async fn run_prepared_uboot(&mut self, uboot: UbootConfig) -> anyhow::Result<()> {
+        crate::support::local_service::ensure_running().await?;
         let stage = StageLog::start("uboot run prepared artifact");
         let result = ostool_uboot::run_uboot(&mut self.invocation, &uboot).await;
         if result.is_ok() {
@@ -455,6 +457,7 @@ impl AppContext {
         )?;
         prepare_stage.done();
 
+        crate::support::local_service::ensure_running().await?;
         let run_stage = StageLog::start("board run prepared artifact");
         let result =
             ostool_board::run_prepared_board(&mut self.invocation, &board_config, options).await;
@@ -484,6 +487,7 @@ impl AppContext {
         )?;
         prepare_stage.done();
 
+        crate::support::local_service::ensure_running().await?;
         let run_stage = StageLog::start("board run prepared artifact");
         let result =
             ostool_board::run_prepared_board_with_request(&mut self.invocation, board_request)
