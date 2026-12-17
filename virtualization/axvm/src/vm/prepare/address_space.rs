@@ -2,7 +2,7 @@
 
 use std::{ops::Range, vec::Vec};
 
-use axdevice::{DeviceNodeKind, DirectMapping};
+use axdevice::{DeviceNodeId, DeviceNodeKind, DeviceRuntime, DirectMapping};
 use axdevice_base::Resource;
 use axvm_types::HostDeviceAssignment;
 
@@ -12,28 +12,40 @@ use crate::{
     layout::{GuestOwnedRegion, VmRegionKind, build_address_layout},
 };
 
+pub(crate) enum HostMappingInstall {
+    Immediate,
+    #[cfg(target_arch = "x86_64")]
+    OnFirstFault,
+}
+
 impl AxVMResources {
     pub(crate) fn prepare_guest_address_space(
         &mut self,
-        vm_id: usize,
+        key: VmKey,
         config: &AxVMConfig,
         architecture_regions: &[GuestOwnedRegion],
-        direct_mappings: &[DirectMapping],
+        devices: &DeviceRuntime,
+        install: HostMappingInstall,
     ) -> AxVmResult {
+        let direct_mappings = devices.direct_mappings();
         self.validate_guest_dtb(config)?;
         let mut owned_regions = self.guest_owned_regions(config);
         owned_regions.extend_from_slice(architecture_regions);
         // Direct-mapped BAR ranges must punch holes in passthrough space:
         // the stage-2 update port maps them to the backing HPA directly, so
         // the identity window must not claim those GPAs.
-        owned_regions.extend(direct_mappings.iter().map(|mapping| {
+        owned_regions.extend(direct_mappings.iter().map(|(_, mapping)| {
             GuestOwnedRegion::new(
                 mapping.gpa_base() as usize,
                 mapping.size() as usize,
                 VmRegionKind::Reserved,
             )
         }));
-        self.map_guest_address_space(vm_id, config, &owned_regions, direct_mappings)
+        self.map_guest_address_space(key, config, &owned_regions, direct_mappings)?;
+        if matches!(install, HostMappingInstall::Immediate) {
+            self.install_host_mappings()?;
+        }
+        Ok(())
     }
 
     fn validate_guest_dtb(&self, config: &AxVMConfig) -> AxVmResult {
@@ -50,10 +62,10 @@ impl AxVMResources {
 
     fn map_guest_address_space(
         &mut self,
-        vm_id: usize,
+        key: VmKey,
         config: &AxVMConfig,
         owned_regions: &[GuestOwnedRegion],
-        direct_mappings: &[DirectMapping],
+        direct_mappings: &[(DeviceNodeId, DirectMapping)],
     ) -> AxVmResult {
         let graph = self.planned_devices().graph();
         // Direct-mapped BAR ranges leave the emulated trap registration:
@@ -61,7 +73,7 @@ impl AxVMResources {
         // instead of VM exits.
         let mut direct_ranges = direct_mappings
             .iter()
-            .map(|mapping| mapping.gpa_base()..mapping.gpa_base() + mapping.size())
+            .map(|(_, mapping)| mapping.gpa_base()..mapping.gpa_base() + mapping.size())
             .collect::<Vec<_>>();
         let emulated_resources = graph
             .nodes()
@@ -108,25 +120,17 @@ impl AxVMResources {
             &emulated_resources,
         )?;
 
-        for mapping in address_layout.mappings() {
-            debug!(
-                "VM[{vm_id}] stage2 {:?}: [{:#x}, {:#x}) -> [{:#x}, {:#x}) {:?}",
-                mapping.kind,
-                mapping.gpa.as_usize(),
-                mapping.gpa.as_usize() + mapping.size,
-                mapping.hpa.as_usize(),
-                mapping.hpa.as_usize() + mapping.size,
-                mapping.flags
-            );
-            self.address_space
-                .lock_irqsave()
-                .map_linear(mapping.gpa, mapping.hpa, mapping.size, mapping.flags)
-                .map_err(|error| AxVmError::from_addrspace("map guest address space", error))?;
-        }
+        // Reserve all host ports and physical pages, including deferred windows.
+        self.host_access = Some(HostAccess::reserve_mappings(
+            key,
+            &address_layout,
+            config.pass_through_ports(),
+        )?);
+        let vm_id = key.vm_id();
         // Direct device mappings were installed through the stage-2 update
         // port when their endpoints bound; their GPA ranges were excluded
         // from the emulated registration above, so nothing else claims them.
-        for mapping in direct_mappings {
+        for (_, mapping) in direct_mappings {
             info!(
                 "VM[{vm_id}] stage2 direct mapping: [{:#x}, {:#x}) -> [{:#x}, {:#x}) {} {}",
                 mapping.gpa_base(),
@@ -137,8 +141,20 @@ impl AxVMResources {
                 if mapping.writable() { "rw" } else { "ro" }
             );
         }
-        self.address_layout = Some(address_layout);
+        Ok(())
+    }
 
+    /// Commit the DMA barrier before any page becomes visible to a vCPU.
+    pub(crate) fn install_host_mappings(&mut self) -> AxVmResult {
+        let access = self.host_access.as_mut().ok_or_else(|| {
+            AxVmError::invalid_state("install host mappings", "address space not prepared")
+        })?;
+        for mapping in access.activate() {
+            self.address_space
+                .lock_irqsave()
+                .map_linear(mapping.gpa, mapping.hpa, mapping.size, mapping.flags)
+                .map_err(|error| AxVmError::from_addrspace("map guest address space", error))?;
+        }
         Ok(())
     }
 

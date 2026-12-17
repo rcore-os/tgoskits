@@ -14,7 +14,7 @@ static void fail(const char *operation)
 
 int main(void)
 {
-    static const char cmdline[] = "console=ttyS0 rdinit=/init -- linux-kexec";
+    static const char cmdline[] = "console=" CONSOLE " rdinit=/init -- linux-kexec";
     if (getpid() != 1)
         return 1;
     int image = open("/starry.bin", O_RDONLY);

@@ -28,7 +28,7 @@ path = "tests/std.rs"
 required-features = ["host-test"]
 
 [build-dependencies]
-ureq = "3"
+ureq = "3.6"
 sha2 = "0.10"
 
 [dev-dependencies]
@@ -45,7 +45,7 @@ dma-api = { workspace = true, optional = true }
 hmac.workspace = true
 log = { workspace = true }
 rdif-eth = { workspace = true, optional = true }
-ringbuf = { version = "0.4", default-features = false, features = ["alloc"], optional = true }
+ringbuf = { workspace = true, features = ["alloc"], optional = true }
 sdmmc-host = { workspace = true, optional = true }
 sdmmc-protocol = { workspace = true, default-features = false, features = ["sdio"] }
 sha1.workspace = true

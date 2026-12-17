@@ -25,9 +25,9 @@
 use alloc::{borrow::Cow, collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use ax_fs_ng::vfs::FileFlags;
-use ax_io::{IoBuf, SeekFrom, prelude::*};
-use ax_memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange};
+use ax_fs_ng::{file::FileCursor, vfs::FileFlags};
+use ax_io::IoBuf;
+use ax_memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange, align_down_4k};
 use ax_runtime::hal::paging::MappingFlags;
 use axfs_ng_vfs::FileRangeOperation;
 use axpoll::{IoEvents, Pollable};
@@ -97,6 +97,52 @@ impl Memfd {
             name,
             truncate_mtx: Mutex::new(()),
         })
+    }
+
+    /// Shared seal checks for ordinary writes and a transfer's locked output.
+    pub(crate) fn write_with_cursor(
+        &self,
+        src: &mut IoSrc,
+        writer: &mut FileCursor<'_>,
+    ) -> StarryResult<usize> {
+        // Hold `truncate_mtx` across the seal read and the write so a
+        // concurrent `add_seals(F_SEAL_GROW)` cannot publish in between
+        // and let an unsealed write grow the file after the seal was
+        // supposed to land. `add_seals` also takes this lock when
+        // publishing.
+        let _guard = self.truncate_mtx.lock();
+        let seals = self.get_seals();
+        if seals & F_SEAL_ANY_WRITE != 0 {
+            return Err(StarryError::OperationNotPermitted);
+        }
+        if seals & F_SEAL_GROW == 0 {
+            return self.inner.write_with_cursor(src, Some(writer));
+        }
+        // A nonempty append would grow the file. Otherwise the bounded
+        // write_at below uses the cursor regardless of later flag changes.
+        if self.append() {
+            return Err(StarryError::OperationNotPermitted);
+        }
+        // Linux shmem_write_begin rejects the first page write that would
+        // extend the inode. Earlier pages remain committed. A request fitting
+        // entirely within the last partial page is still valid.
+        let len = self.inner.inner().backend()?.location().len()? as usize;
+        let pos = writer.position() as usize;
+        let want = if src.remaining() <= len.saturating_sub(pos) {
+            src.remaining()
+        } else {
+            align_down_4k(len).saturating_sub(pos)
+        };
+        if want == 0 {
+            return Err(StarryError::OperationNotPermitted);
+        }
+        self.inner.inner().access(FileFlags::WRITE)?;
+        let mut buf = alloc::vec![0u8; want];
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        Ok(writer.write_at_current(&buf[..n])?)
     }
 
     pub fn inner(&self) -> &Arc<File> {
@@ -523,60 +569,14 @@ impl FileLike for Memfd {
         if src.remaining() == 0 {
             return Ok(0);
         }
-        // Hold `truncate_mtx` across the seal read and the write so a
-        // concurrent `add_seals(F_SEAL_GROW)` cannot publish in between
-        // and let an unsealed write grow the file after the seal was
-        // supposed to land. `add_seals` also takes this lock when
-        // publishing.
-        let _guard = self.truncate_mtx.lock();
-        let seals = self.get_seals();
-        if seals & F_SEAL_ANY_WRITE != 0 {
-            return Err(StarryError::OperationNotPermitted);
-        }
-        if seals & F_SEAL_GROW == 0 {
-            return self.inner.write(src);
-        }
-        // A nonempty append would grow the file. Otherwise the bounded
-        // write_at below uses the cursor regardless of later flag changes.
-        if self.append() {
-            return Err(StarryError::OperationNotPermitted);
-        }
-        // F_SEAL_GROW Linux semantics, verified against
-        // memfd_create + F_ADD_SEALS(F_SEAL_GROW) on a stock host:
-        //   - cross-EOF write/writev short-writes the bytes that fit
-        //     before EOF and reports that partial count.
-        //   - write starting at or past EOF returns -1 EPERM and
-        //     leaves the file untouched.
-        // The previous "write-then-rollback" approach modified in-EOF
-        // bytes before reporting failure and lost the partial-write
-        // semantics. Drain only the in-range bytes into a buffer and
-        // route them through `write_at` at the current cursor; then
-        // advance the inner cursor manually so the next sequential
-        // write picks up correctly.
-        let cur_len = self.inner.inner().backend()?.location().len()?;
-        let cursor = self.inner.inner().seek(SeekFrom::Current(0))?;
-        if cursor >= cur_len {
-            return Err(StarryError::OperationNotPermitted);
-        }
-        let max_writable = (cur_len - cursor) as usize;
-        let want = src.remaining().min(max_writable);
-        if want == 0 {
-            return Ok(0);
-        }
-        let f = self.inner.inner().access(FileFlags::WRITE)?;
-        let mut buf = alloc::vec![0u8; want];
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            return Ok(0);
-        }
-        let written = f.write_at(&buf[..n], cursor)?;
-        if written > 0 {
-            // Advance the inner cursor to match the sequential
-            // semantics expected by the caller (write(2) leaves the
-            // cursor positioned after the last byte written).
-            let _ = self.inner.inner().seek(SeekFrom::Current(written as i64));
-        }
-        Ok(written)
+        // Position(s) always precede truncate_mtx. Neither sealing nor
+        // truncation may take the cursor in the reverse order.
+        let mut writer = self
+            .inner
+            .inner()
+            .lock_cursor()
+            .ok_or(StarryError::InvalidInput)?;
+        self.write_with_cursor(src, &mut writer)
     }
 
     fn stat(&self) -> StarryResult<Kstat> {

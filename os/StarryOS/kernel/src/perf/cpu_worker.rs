@@ -1,7 +1,7 @@
 //! Cross-CPU rendezvous for PMU operations owned by another CPU.
 //!
 //! Task-bound operations and sampling registration keep a fixed task-context
-//! worker per CPU: they must join that CPU's scheduling order, or prepare and
+//! worker per shared CPU: they must join that CPU's scheduling order, or prepare and
 //! reclaim owned IRQ-visible state in ordinary context. Pure counting register
 //! transactions are bounded and allocation-free, so they run as synchronous hard
 //! calls instead. An owner CPU whose only runnable task is a busy FIFO load still
@@ -30,7 +30,7 @@ use crate::sync::{PreemptGuard, PreemptIrqSaveGuard, RawSpinLock};
 
 const COMMAND_CAPACITY: usize = 64;
 
-static CPU_WORKERS: LazyInit<Vec<Arc<PerfCpuWorker>>> = LazyInit::new();
+static CPU_WORKERS: LazyInit<Vec<Option<Arc<PerfCpuWorker>>>> = LazyInit::new();
 
 struct PerfCompletion<T> {
     result: RawSpinLock<Option<crate::StarryResult<T>>>,
@@ -234,19 +234,26 @@ fn owner_worker(owner: PerfCpuId) -> crate::StarryResult<&'static Arc<PerfCpuWor
     CPU_WORKERS
         .get()
         .and_then(|workers| workers.get(owner.as_usize()))
+        .and_then(Option::as_ref)
         .ok_or(crate::StarryError::BadState)
 }
 
-/// Starts one fixed worker per online logical CPU.
+/// Returns the CPUs that can own a PMU event and its interrupt.
+pub(super) fn worker_cpus() -> impl Iterator<Item = usize> {
+    CPU_WORKERS.iter().enumerate().filter_map(|(cpu, worker)| worker.as_ref().map(|_| cpu))
+}
+
+/// Starts one fixed worker per online shared CPU.
 pub(super) fn init() {
     let cpu_count = ax_runtime::hal::cpu_num();
+    let shared = ax_runtime::task::sched::active_cpu_set().expect("perf requires an online scheduler");
     let workers: Vec<_> = (0..cpu_count)
-        .map(|_| Arc::new(PerfCpuWorker::new()))
+        .map(|cpu| shared.contains(CpuId::new(cpu as u32)).then(|| Arc::new(PerfCpuWorker::new())))
         .collect();
     CPU_WORKERS.init_once(workers);
 
-    for cpu in 0..cpu_count {
-        let worker = Arc::clone(&CPU_WORKERS[cpu]);
+    for (cpu, worker) in CPU_WORKERS.iter().enumerate() {
+        let Some(worker) = worker.clone() else { continue };
         let mut affinity = CpuSet::empty(cpu_count);
         assert!(affinity.insert(CpuId::new(cpu as u32)));
         crate::task::kernel_thread_builder(format!("perf-cpu/{cpu}"))
@@ -255,7 +262,7 @@ pub(super) fn init() {
             .expect("failed to spawn kernel thread");
     }
 
-    for worker in CPU_WORKERS.iter() {
+    for worker in CPU_WORKERS.iter().flatten() {
         let completion = Arc::new(PerfCompletion::new());
         worker.submit(PerfCpuCommand::Initialize {
             completion: Arc::clone(&completion),

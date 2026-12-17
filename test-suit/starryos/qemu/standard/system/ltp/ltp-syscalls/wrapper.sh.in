@@ -55,6 +55,9 @@ cleanup_case_tmp()
     rm -rf -- "${case_tmp}"
 }
 trap cleanup_case_tmp EXIT HUP INT TERM
+# LTP may drop privileges before resolving an absolute path to its own
+# workspace (for example ftok(getcwd())). Permit traversal, not listing.
+chmod 0711 "${case_tmp}"
 
 export LTPROOT="${ltp_root}"
 export PATH="${binary_dir}:${ltp_root}/bin:/usr/sbin:/sbin:/usr/bin:/bin"
