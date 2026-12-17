@@ -81,20 +81,22 @@ pub fn preallocate_inode<B: BlockIo>(
         let requested = u32::try_from(hole_end - logical).map_err(|_| Ext4Error::overflow())?;
         let counters_before = fs.group_counter_snapshot();
         let current_inode = inode;
-        let chunk = fs.with_metadata_transaction(device, transaction_credits, |fs, device| {
-            allocate_unwritten_extent_chunk(
-                device,
-                fs,
-                PreallocationChunk {
-                    inode_num,
-                    inode: current_inode,
-                    logical: logical_u32,
-                    requested,
-                    huge_file_feature,
-                    counters_before: &counters_before,
-                },
-            )
-        });
+        let data = u64::from(requested);
+        let chunk =
+            fs.with_allocating_transaction(device, transaction_credits, data, |fs, device| {
+                allocate_unwritten_extent_chunk(
+                    device,
+                    fs,
+                    PreallocationChunk {
+                        inode_num,
+                        inode: current_inode,
+                        logical: logical_u32,
+                        requested,
+                        huge_file_feature,
+                        counters_before: &counters_before,
+                    },
+                )
+            });
         match chunk {
             Ok((updated_inode, allocated)) => {
                 inode = updated_inode;
