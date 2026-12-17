@@ -11,6 +11,7 @@ from pathlib import Path
 ARCH_TARGETS = {
     "aarch64": "aarch64-unknown-none-softfloat",
     "x86_64": "x86_64-unknown-none",
+    "riscv32": "riscv32imac-unknown-none-elf",
     "riscv64": "riscv64gc-unknown-none-elf",
     "loongarch64": "loongarch64-unknown-none-softfloat",
     "riscv32": "riscv32imac-unknown-none-elf",
