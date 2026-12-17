@@ -393,6 +393,9 @@ fn persist_xattrs<B: BlockIo>(
                 .is_some_and(|store| store.refcount == 1),
     );
     let credits = TransactionCredits::metadata_with_revokes(transaction_credits, revoke_records);
+    if external_image.is_some() && !external_unchanged {
+        filesystem.release_freed_blocks_for(device, credits, 0)?;
+    }
     filesystem.with_metadata_transaction(device, credits, |filesystem, device| {
         let mut allocated_block = None;
         let mut touched_bitmap_groups = Vec::<BGIndex>::new();

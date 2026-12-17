@@ -84,6 +84,8 @@ pub struct BitmapCache {
     cache: BTreeMap<CacheKey, CachedBitmap>,
     max_entries: usize,
     access_counter: u64,
+    /// How many times each bitmap has changed, kept across eviction.
+    changes: BTreeMap<CacheKey, u64>,
 }
 
 impl BitmapCache {
@@ -93,6 +95,7 @@ impl BitmapCache {
             cache: BTreeMap::new(),
             max_entries,
             access_counter: 0,
+            changes: BTreeMap::new(),
         }
     }
 
@@ -194,6 +197,8 @@ impl BitmapCache {
         self.ensure_loaded(block_dev, key, block_num)?;
         self.touch(key);
 
+        let changes = self.changes.entry(key).or_default();
+        *changes = changes.saturating_add(1);
         let bitmap = self.cache.get_mut(&key).ok_or(Ext4Error::corrupted())?;
         f(Arc::make_mut(&mut bitmap.data).as_mut_slice());
         bitmap.mark_dirty();
@@ -208,6 +213,11 @@ impl BitmapCache {
             bitmap.generation = bitmap.generation.saturating_add(1);
         }
         Ok(())
+    }
+
+    /// Returns how many times one bitmap has changed since the mount.
+    pub(crate) fn change_count(&self, key: &CacheKey) -> u64 {
+        self.changes.get(key).copied().unwrap_or(0)
     }
 
     /// Evicts one cached bitmap.

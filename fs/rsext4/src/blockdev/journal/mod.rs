@@ -36,6 +36,7 @@ struct ActiveJournalHandle {
     touched_metadata_blocks: Vec<AbsoluteBN>,
     queue_snapshot: Vec<Jbd2Update>,
     revoke_snapshot: Vec<AbsoluteBN>,
+    freed_snapshot: FreedBlocks,
 }
 
 struct ActiveDirectHandle {
@@ -71,6 +72,11 @@ impl TransactionCredits {
         self.metadata_blocks
             .checked_add(self.revoke_records.div_ceil(revoke_records_per_block))
             .ok_or_else(Ext4Error::overflow)
+    }
+
+    /// Bounds the metadata blocks an operation allocates by those it dirties.
+    pub(crate) fn metadata_block_bound(self) -> u64 {
+        u64::try_from(self.metadata_blocks).unwrap_or(u64::MAX)
     }
 
     const fn is_empty(self) -> bool {
@@ -123,12 +129,14 @@ type ClockCallback<B> = Box<dyn Fn(&B) -> Ext4Result<Ext4Timestamp> + Send>;
 mod block_io;
 mod credits;
 mod detached;
+mod freed;
 mod handles;
 mod preview;
 mod sync;
 use detached::CommitLedger;
 pub(crate) use detached::MetadataReadVersion;
 pub use detached::{CommitReceipt, ForkBlockIo, PreparedCommit, SyncTicket};
+pub(crate) use freed::FreedBlocks;
 
 /// Block device proxy that optionally routes metadata writes through JBD2.
 pub struct Jbd2Dev<B: BlockIo> {
@@ -221,11 +229,7 @@ impl<B: BlockIo> Jbd2Dev<B> {
             head: super_block.s_first,
             sequence: super_block.s_sequence,
             jbd2_super_block: super_block,
-            running_transaction: Jbd2RunningTransaction {
-                phase: Default::default(),
-                updates: Vec::new(),
-                revoked_blocks: Vec::new(),
-            },
+            running_transaction: Jbd2RunningTransaction::default(),
             committing_transaction: None,
             checkpoint_transactions: Vec::new(),
             used_log_records: 0,

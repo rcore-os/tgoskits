@@ -8,6 +8,9 @@ use super::*;
 use crate::{DeviceCapabilities, DeviceGeometry, ForkBlockIo, NoopObserver, SectorId};
 
 mod directory_read;
+mod freed_block_fuzz;
+mod freed_block_release;
+mod freed_block_reuse;
 mod inode_load;
 #[cfg(feature = "USE_MULTILEVEL_CACHE")]
 mod inode_writeback;
@@ -15,6 +18,7 @@ mod metadata;
 mod namespace;
 mod pending_shrink;
 mod read;
+mod split_power_loss;
 mod write;
 
 type TestMount = Ext4<MemoryDevice, MountedServices<(), NoopObserver>>;

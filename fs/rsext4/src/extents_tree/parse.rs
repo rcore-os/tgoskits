@@ -1230,6 +1230,9 @@ mod tests {
             4 * sectors_per_block
         );
         assert_eq!(fs.superblock.free_blocks_count(), free_blocks_before + 1);
+        // The freed leaf is available again once its transaction commits.
+        assert_ne!(fs.alloc_block(&mut dev).unwrap(), child_block);
+        dev.umount_commit().unwrap();
         assert_eq!(fs.alloc_block(&mut dev).unwrap(), child_block);
     }
 

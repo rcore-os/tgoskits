@@ -1,7 +1,7 @@
 //! Separate owners for unwritten preparation, data I/O and conversion.
 
 use super::*;
-use crate::blockdev::{ReservedJournalHandle, TransactionCredits};
+use crate::blockdev::ReservedJournalHandle;
 
 mod completion;
 mod data;
