@@ -1681,6 +1681,103 @@ mod tests {
     }
 
     #[test]
+    fn take_rx_barrier_keeps_fifo_order() {
+        // Round-6 review F-001: a second reader must not reach later input
+        // while an earlier take is still in flight, or the un-delivered
+        // suffix of a short user copy reappears after later bytes were
+        // already delivered — the stream would be reordered.
+        let terminal = Arc::new(Terminal::default());
+        let (mut ldisc, mut buf_tx) = placeholder_ldisc(&terminal);
+        *terminal.termios.lock_irqsave() =
+            Arc::new(noncanonical_termios().with_vmin_vtime(1, 0));
+        assert_eq!(buf_tx.push_slice(b"abcdef"), 6);
+        let policy = ldisc.read_policy();
+
+        let mut staging_a = [0u8; 3];
+        let (taken_a, id_a) = ldisc.read_with_policy(&mut staging_a, policy).unwrap();
+        assert_eq!(&staging_a[..taken_a], b"abc");
+
+        // Reader B must wait behind A's uncommitted take.
+        let mut staging_b = [0u8; 3];
+        let blocked = ldisc.read_with_policy(&mut staging_b, policy);
+        assert!(
+            matches!(blocked, Err(ref err) if err.is_would_block()),
+            "later input must stay behind the in-flight take, got {blocked:?}"
+        );
+
+        // A's user copy delivered only `a`; `bc` must come back before `def`.
+        assert!(ldisc.commit_take(id_a, 1));
+        let (taken_b, id_b) = ldisc.read_with_policy(&mut staging_b, policy).unwrap();
+        assert_eq!(&staging_b[..taken_b], b"bc");
+        assert!(ldisc.commit_take(id_b, taken_b));
+        let (taken_c, id_c) = ldisc.read_with_policy(&mut staging_b, policy).unwrap();
+        assert_eq!(&staging_b[..taken_c], b"def");
+        assert!(ldisc.commit_take(id_c, taken_c));
+    }
+
+    #[test]
+    fn vmin_zero_read_still_blocks_behind_in_flight_take() {
+        // The VMIN=0/VTIME=0 fast path must not report "no data" behind the
+        // FIFO barrier: the bytes exist, and Linux's serialized reader
+        // delivers them once the in-flight copy completes.
+        let terminal = Arc::new(Terminal::default());
+        let (mut ldisc, mut buf_tx) = placeholder_ldisc(&terminal);
+        *terminal.termios.lock_irqsave() =
+            Arc::new(noncanonical_termios().with_vmin_vtime(0, 0));
+        assert_eq!(buf_tx.push_slice(b"abcdef"), 6);
+        let policy = ldisc.read_policy();
+
+        let mut staging_a = [0u8; 3];
+        let (taken_a, id_a) = ldisc.read_with_policy(&mut staging_a, policy).unwrap();
+        assert_eq!(&staging_a[..taken_a], b"abc");
+
+        let mut staging_b = [0u8; 3];
+        let blocked = ldisc.read_with_policy(&mut staging_b, policy);
+        assert!(
+            matches!(blocked, Err(ref err) if err.is_would_block()),
+            "VMIN=0 must still wait behind the in-flight take, got {blocked:?}"
+        );
+
+        assert!(ldisc.commit_take(id_a, taken_a));
+        let (taken_b, id_b) = ldisc.read_with_policy(&mut staging_b, policy).unwrap();
+        assert_eq!(&staging_b[..taken_b], b"def");
+        assert!(ldisc.commit_take(id_b, taken_b));
+    }
+
+    #[test]
+    fn commit_take_wakes_on_barrier_lift() {
+        // A take that commits in full restores no suffix, but the FIFO
+        // barrier it held is gone: later input in `buf_rx` becomes takeable
+        // and waiters registered behind the barrier must wake.
+        let terminal = Arc::new(Terminal::default());
+        let (mut ldisc, mut buf_tx) = placeholder_ldisc(&terminal);
+        *terminal.termios.lock_irqsave() =
+            Arc::new(noncanonical_termios().with_vmin_vtime(1, 0));
+        assert_eq!(buf_tx.push_slice(b"back"), 4);
+        let policy = ldisc.read_policy();
+
+        let mut staging = [0u8; 8];
+        let (taken, take_id) = ldisc.read_with_policy(&mut staging, policy).unwrap();
+        assert_eq!(&staging[..taken], b"back");
+
+        // Later input arrives while the take is still in flight.
+        assert_eq!(buf_tx.push_slice(b"xy"), 2);
+
+        let input_ready = ldisc.rx_poll_source();
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = core::task::Waker::from(flag.clone());
+        let mut registrar = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&waker);
+        unsafe { registrar.register(input_ready.as_ref(), axpoll::IoEvents::IN) };
+
+        // Full delivery consumes the chunk; the barrier lift must still wake.
+        assert!(ldisc.commit_take(take_id, taken));
+        assert!(
+            flag.0.load(Ordering::Acquire),
+            "barrier lift exposing later input must wake registered waiters"
+        );
+    }
+
+    #[test]
     fn concurrent_takes_commit_out_of_order_without_loss_or_reorder() {
         // Round-5 review F-006: two concurrent readers can each hold a
         // 4096-byte chunk in flight. Committing them in any order must never
