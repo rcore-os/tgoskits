@@ -13,10 +13,13 @@ The merged output is:
     {"agents": [<input objects in input order>],
      "summary": {"passed": N, "skipped": N, "failed": N}}
 
-Exit status is 0 only when every input is valid and no agent has a failed
-dimension. Invalid input, duplicate agent ids and failed agents exit 1. When
-an input is invalid a stale output file is removed, so a green run can never
-be inferred from a previous matrix.
+Exit status is 0 only when every input is valid, no agent has a failed
+dimension and the required-dimension gate passes: `required` tier agents must
+have PASS rows on D1_FS and D2_SHELL, and every declared capability (`caps`)
+must PASS. Invalid input, duplicate agent ids, failed agents and gate
+violations exit 1; gate violations still write the matrix (CI needs the rows),
+while invalid input removes a stale output file so a green run can never be
+inferred from a previous matrix.
 """
 
 import argparse
@@ -88,7 +91,42 @@ def validate(data):
                 f"{counts[key]} `{key}` row(s)",
                 None,
             )
+    tier = data.get("tier")
+    if tier not in ("required", "full", "incubating"):
+        return "`tier` must be `required`, `full` or `incubating`", None
+    caps = data.get("caps")
+    if not isinstance(caps, list) or not all(isinstance(cap, str) and cap for cap in caps):
+        return "`caps` must be an array of non-empty strings", None
     return None, counts
+
+
+REQUIRED_DIMS = ("D1_FS", "D2_SHELL")
+
+
+def gate_violations(data):
+    """Required-dimension gate: mirrors the runner's `matrix_gate`.
+
+    `required` tier agents must PASS D1_FS and D2_SHELL (#3412); every
+    dimension the adapter declares (`caps`) must PASS — a SKIP there means the
+    coverage claim is unproven. Undeclared dimensions may SKIP."""
+    violations = []
+    agent = data["agent"]
+
+    def require_pass(dim, why):
+        row = next((row for row in data["results"] if row["id"] == dim), None)
+        if row is None:
+            violations.append(f"{agent}: {dim}: {why} missing from the matrix")
+        elif row["status"] != "PASS":
+            violations.append(
+                f"{agent}: {dim}: {why} is {row['status']} ({row['detail']}), must PASS"
+            )
+
+    if data["tier"] == "required":
+        for dim in REQUIRED_DIMS:
+            require_pass(dim, "required dimension")
+    for cap in data["caps"]:
+        require_pass(cap, "declared capability")
+    return violations
 
 
 def remove_stale_output(path):
@@ -141,6 +179,8 @@ def main(argv):
         remove_stale_output(args.out)
         return 1
 
+    violations = [line for data in agents for line in gate_violations(data)]
+
     merged = {"agents": agents, "summary": totals}
     out_dir = os.path.dirname(os.path.abspath(args.out))
     os.makedirs(out_dir, exist_ok=True)
@@ -152,7 +192,9 @@ def main(argv):
         f"TOTAL: passed={totals['passed']} skipped={totals['skipped']} "
         f"failed={totals['failed']}"
     )
-    return 1 if totals["failed"] else 0
+    for line in violations:
+        error(line)
+    return 1 if totals["failed"] or violations else 0
 
 
 if __name__ == "__main__":
