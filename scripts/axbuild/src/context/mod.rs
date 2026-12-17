@@ -255,6 +255,7 @@ impl AppContext {
     pub(crate) async fn run_qemu_external_kernel(
         &mut self,
         cargo: &Cargo,
+        arch: &str,
         qemu: QemuConfig,
     ) -> anyhow::Result<()> {
         let success_regex = crate::support::qemu_success::configured_success_regex(&qemu);
@@ -265,6 +266,7 @@ impl AppContext {
             cargo.package, cargo.target
         ));
         let _path_guard = self.scoped_qemu_path(cargo)?;
+        reject_raw_target_dir_args(cargo)?;
         let output_capture = success_output
             .as_ref()
             .map(|output| {
@@ -274,19 +276,14 @@ impl AppContext {
             })
             .transpose()
             .context("failed to install QEMU output capture")?;
-        let mut invocation = Self::new_invocation(&self.workspace, self.debug)
-            .context("failed to initialize ostool invocation for external kernel")?;
-        reject_raw_target_dir_args(cargo)?;
-        ostool_build::activate_build_config(
-            &mut invocation,
-            &BuildConfig {
-                system: BuildSystem::Cargo(Box::new(cargo.clone())),
-                ..Default::default()
-            },
-            self.build_config_path.as_deref(),
+        let spec = crate::execution::qemu::external_kernel_spec(
+            arch,
+            self.workspace_root(),
+            self.debug,
+            &qemu,
         )?;
-        let result =
-            ostool_qemu::run_qemu(&mut invocation, &qemu, RunQemuOptions { dtb_dump: false }).await;
+        crate::support::local_service::ensure_running().await?;
+        let result = crate::execution::qemu::run_external_kernel_job(spec).await;
         drop(output_capture);
         let result = crate::support::qemu_success::verify_qemu_success_contract(
             result,

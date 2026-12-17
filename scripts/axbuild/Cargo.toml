@@ -46,6 +46,7 @@ sha2 = { version = "0.10" }
 tar = { version = "0.4" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "time"] }
+tokio-tungstenite = "0.28"
 toml = { workspace = true, features = ["serde", "parse", "display"] }
 tracing = "0.1"
 xz2 = "0.1"

@@ -505,7 +505,10 @@ impl Starry {
                 qemu.args.extend(["-append".to_string(), cmdline]);
             }
             qemu_test::apply_timeout_scale(&mut qemu);
-            return self.app.run_qemu_external_kernel(cargo, qemu).await;
+            return self
+                .app
+                .run_qemu_external_kernel(cargo, &request.arch, qemu)
+                .await;
         }
         let mut case = prepared_case.case.clone();
         let growth =

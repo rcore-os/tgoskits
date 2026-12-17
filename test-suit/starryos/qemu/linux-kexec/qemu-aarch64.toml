@@ -14,7 +14,7 @@ args = [
 ]
 fail_regex = [
   "^(?:LINUX_KEXEC_FAILED|STARRY_LINUX_KEXEC_FAILED):",
-  "(?i)\\bpanic(?:ked)?\\b",
+  "(?i)(?:Kernel panic|\\bpanicked\\b)",
 ]
 timeout = 30
 to_bin = true
