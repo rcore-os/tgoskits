@@ -33,6 +33,9 @@ pub struct DwApb {
 pub type DwApbUart = Ns16550<DwApb>;
 
 impl DwApb {
+    /// Register window size, including the DesignWare extension registers.
+    pub const REGISTER_LEN: usize = UART_CPR_OFFSET + size_of::<u32>();
+
     /// Creates a register backend from an already-mapped MMIO base address.
     pub const fn new(base: usize) -> Self {
         Self {
@@ -120,13 +123,16 @@ impl Kind for DwApb {
     }
 
     fn baudrate(&self, clock_freq: u32) -> u32 {
-        // DW APB rejects LCR writes while the UART is busy. Runtime probing can
-        // overlap early-console output, so wait before selecting the divisor
-        // latch or the following reads would sample RBR/IER instead.
-        self.wait_not_busy();
-
+        // A busy UART can ignore the LCR write. Skip sampling in that case
+        // so a read intended for DLL cannot consume pending RX data.
         let lcr: LineControlFlags = self.read_flags(UART_LCR);
         self.write_flags(UART_LCR, lcr | LineControlFlags::DIVISOR_LATCH_ACCESS);
+        if !self
+            .read_flags::<LineControlFlags>(UART_LCR)
+            .contains(LineControlFlags::DIVISOR_LATCH_ACCESS)
+        {
+            return 0;
+        }
 
         let dll = self.read_reg(UART_DLL) as u64;
         let dlh = self.read_reg(UART_DLH) as u64;
@@ -266,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_baudrate_waits_for_an_idle_dw_apb_uart() {
+    fn runtime_probe_does_not_query_dw_apb_busy_status() {
         let regs = Box::leak(Box::new([0u32; 0x100 / 4]));
         regs[UART_LCR as usize] = LineControlFlags::WORD_LENGTH_8.bits() as u32;
         regs[UART_DLL as usize] = 13;
@@ -282,11 +288,10 @@ mod tests {
             tx_load_size: 1,
         };
 
-        let _ = uart.runtime_info();
+        let info = uart.runtime_info();
+        let _parts = uart.split();
 
-        assert!(
-            usr_reads.load(Ordering::SeqCst) > 0,
-            "DW APB divisor probing must observe USR.BUSY before changing DLAB"
-        );
+        assert_eq!(usr_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(info.initial_baudrate, 0);
     }
 }

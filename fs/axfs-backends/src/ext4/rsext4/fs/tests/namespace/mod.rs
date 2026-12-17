@@ -2,13 +2,21 @@
 
 use core::cell::RefCell;
 
-use axfs_ng_vfs::{
-    DirMutOps, DirNodeOps, NodeOps, NodePermission, NodeType, RenameOptions, path::ValidatedName,
-};
+use axfs_ng_vfs::{Location, NodePermission, NodeType, RenameOptions, SlotAfter};
 
 use super::*;
 
+mod create_effect;
 mod revalidation;
+mod transaction;
+
+pub(super) fn observe_create_device_write(block_id: u64, bytes: usize) -> BlockResult {
+    create_effect::observe_device_write(block_id, bytes)
+}
+
+pub(super) fn observe_create_pin() -> rsext4::Ext4Result<()> {
+    create_effect::observe_pin()
+}
 
 type FlushAction = Box<dyn FnOnce() -> BlockResult>;
 
@@ -19,7 +27,7 @@ std::thread_local! {
 pub(super) struct FlushProbe;
 
 #[test]
-fn namespace_staging_releases_lookup_before_real_flush() {
+fn namespace_staging_releases_native_guards_before_real_flush() {
     for kind in [
         CreateSpec::Regular,
         CreateSpec::Directory,
@@ -33,7 +41,7 @@ fn namespace_staging_releases_lookup_before_real_flush() {
 
         let created = root
             .create(
-                ValidatedName::parse("created").unwrap(),
+                "created",
                 kind,
                 CreateAttr::new(NodePermission::default(), 0, 0),
             )
@@ -45,9 +53,7 @@ fn namespace_staging_releases_lookup_before_real_flush() {
             assert_eq!(created.metadata().unwrap().rdev, device);
         }
         assert_eq!(
-            root.lookup(ValidatedName::parse("created").unwrap())
-                .unwrap()
-                .inode(),
+            root.lookup_no_follow("created").unwrap().inode(),
             created.inode()
         );
         assert_admission_released(&filesystem);
@@ -55,7 +61,7 @@ fn namespace_staging_releases_lookup_before_real_flush() {
 }
 
 #[test]
-fn real_checkpoint_pressure_retries_without_holding_namespace_rights() {
+fn real_checkpoint_pressure_retries_with_only_the_domain_writer_held() {
     let (filesystem, root) = fixture();
     let batch = filesystem
         .lock()
@@ -77,26 +83,17 @@ fn real_checkpoint_pressure_retries_without_holding_namespace_rights() {
         .unwrap_err();
     assert!(pressure.requires_journal_progress());
     assert_eq!(
-        root.lookup(ValidatedName::parse("pressure").unwrap())
-            .unwrap_err(),
+        root.lookup_no_follow("pressure").unwrap_err(),
         VfsError::NotFound
     );
     assert!(!filesystem.lock().staging);
-    let lookup = root.clone();
-    let probe = watch_flush(move || {
-        lookup
-            .lookup(ValidatedName::parse("witness").unwrap())
-            .expect("checkpoint pressure retained namespace exclusion");
-        Ok(())
-    });
+    let probe = observe_pressure_flush(&filesystem, &root, Ok(()));
 
     let created = create_file(&root, "pressure");
 
     probe.finish();
     assert_eq!(
-        root.lookup(ValidatedName::parse("pressure").unwrap())
-            .unwrap()
-            .inode(),
+        root.lookup_no_follow("pressure").unwrap().inode(),
         created.inode()
     );
     assert!(!filesystem.lock().ext4.writeback_checkpoint_pending());
@@ -104,15 +101,13 @@ fn real_checkpoint_pressure_retries_without_holding_namespace_rights() {
 }
 
 #[test]
-fn symlink_and_hardlink_staging_release_namespace_rights() {
+fn symlink_and_hardlink_staging_release_native_guards() {
     let (filesystem, root) = fixture();
-    let witness = root
-        .lookup(ValidatedName::parse("witness").unwrap())
-        .unwrap();
+    let witness = root.lookup_no_follow("witness").unwrap();
     let probe = lookup_during_staging(&filesystem, &root);
     let symlink = root
         .create(
-            ValidatedName::parse("symbolic").unwrap(),
+            "symbolic",
             CreateSpec::Symlink { target: "witness" },
             CreateAttr::new(NodePermission::default(), 0, 0),
         )
@@ -129,12 +124,12 @@ fn symlink_and_hardlink_staging_release_namespace_rights() {
 }
 
 #[test]
-fn unlink_and_rmdir_staging_release_both_namespace_scopes() {
+fn unlink_and_rmdir_staging_release_native_topology_and_directory_guards() {
     for kind in [CreateSpec::Regular, CreateSpec::Directory] {
         let (filesystem, root) = fixture();
         let victim = root
             .create(
-                ValidatedName::parse("victim").unwrap(),
+                "victim",
                 kind,
                 CreateAttr::new(NodePermission::default(), 0, 0),
             )
@@ -146,8 +141,7 @@ fn unlink_and_rmdir_staging_release_both_namespace_scopes() {
 
         probe.finish();
         assert_eq!(
-            root.lookup(ValidatedName::parse("victim").unwrap())
-                .unwrap_err(),
+            root.lookup_no_follow("victim").unwrap_err(),
             VfsError::NotFound
         );
         assert_eq!(victim.metadata().unwrap().nlink, 0);
@@ -165,31 +159,25 @@ fn rename_replace_and_exchange_retain_current_successful_inodes() {
         let (filesystem, root) = fixture();
         let source = create_file(&root, "source");
         let target = create_file(&root, "target");
-        let directory = filesystem.root_dir();
         let probe = lookup_during_staging(&filesystem, &root);
-
-        root.rename("source", directory.as_dir().unwrap(), "target", options)
+        let mut writer = filesystem.domain().write_namespace();
+        let outcome = root
+            .rename_in(&mut writer, "source", &root, "target", options)
             .unwrap();
+        assert_eq!(outcome.status, Ok(()));
+        assert!(matches!(outcome.effect.target, SlotAfter::Source));
+        drop(writer);
 
         probe.finish();
-        assert_eq!(
-            root.lookup(ValidatedName::parse("target").unwrap())
-                .unwrap()
-                .inode(),
-            source.inode()
-        );
+        assert!(root.lookup_no_follow("target").unwrap().ptr_eq(&source));
         if options.exchange() {
-            assert_eq!(
-                root.lookup(ValidatedName::parse("source").unwrap())
-                    .unwrap()
-                    .inode(),
-                target.inode()
-            );
+            assert!(matches!(outcome.effect.source, SlotAfter::Target));
+            assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&target));
             assert_eq!(target.metadata().unwrap().nlink, 1);
         } else {
+            assert!(matches!(outcome.effect.source, SlotAfter::Absent));
             assert_eq!(
-                root.lookup(ValidatedName::parse("source").unwrap())
-                    .unwrap_err(),
+                root.lookup_no_follow("source").unwrap_err(),
                 VfsError::NotFound
             );
             assert_eq!(target.metadata().unwrap().nlink, 0);
@@ -202,13 +190,7 @@ fn rename_replace_and_exchange_retain_current_successful_inodes() {
 fn failed_pressure_flush_returns_io_without_publishing_a_child() {
     let (filesystem, root) = fixture();
     filesystem.lock().staging = true;
-    let lookup = root.clone();
-    let probe = watch_flush(move || {
-        lookup
-            .lookup(ValidatedName::parse("witness").unwrap())
-            .unwrap();
-        Err(BlockError::Io)
-    });
+    let probe = observe_pressure_flush(&filesystem, &root, Err(BlockError::Io));
 
     assert_eq!(create_result(&root, "failed").unwrap_err(), VfsError::Io);
 
@@ -250,41 +232,63 @@ fn closed_mount_admission_rejects_namespace_mutation_without_a_guard_leak() {
     create_file(&root, "reopened");
 }
 
-fn fixture() -> (Arc<Ext4Filesystem>, Arc<Inode>) {
+fn fixture() -> (Arc<Ext4Filesystem>, Location) {
     let (filesystem, root, _) = super::sync_policy::background_mount();
-    let root: Arc<Inode> = root.entry().downcast().unwrap();
     create_file(&root, "witness");
     (filesystem, root)
 }
 
-fn create_file(root: &Inode, name: &str) -> DirEntry {
+fn create_file(root: &Location, name: &str) -> Location {
     create_result(root, name).unwrap()
 }
 
-fn create_result(root: &Inode, name: &str) -> VfsResult<DirEntry> {
+fn create_result(root: &Location, name: &str) -> VfsResult<Location> {
     root.create(
-        ValidatedName::parse(name).unwrap(),
+        name,
         CreateSpec::Regular,
         CreateAttr::new(NodePermission::default(), 0, 0),
     )
 }
 
-fn inode_number(inode: &Inode) -> InodeNumber {
-    InodeNumber::new(inode.inode().try_into().unwrap()).unwrap()
+fn inode_number(location: &Location) -> InodeNumber {
+    InodeNumber::new(location.inode().try_into().unwrap()).unwrap()
 }
 
-fn lookup_during_staging(filesystem: &Arc<Ext4Filesystem>, root: &Arc<Inode>) -> FlushProbe {
+fn lookup_during_staging(filesystem: &Arc<Ext4Filesystem>, root: &Location) -> FlushProbe {
     filesystem.lock().staging = true;
+    observe_pressure_flush(filesystem, root, Ok(()))
+}
+
+fn observe_pressure_flush(
+    filesystem: &Arc<Ext4Filesystem>,
+    root: &Location,
+    result: BlockResult,
+) -> FlushProbe {
     let filesystem = filesystem.clone();
-    let root = root.clone();
+    let parent = inode_number(root);
     watch_flush(move || {
+        assert_eq!(
+            filesystem.domain().namespace_epoch() % 2,
+            1,
+            "slot selection lost the domain writer"
+        );
         assert!(
             filesystem.inner.try_lock().is_some(),
             "flush retained mount state"
         );
-        root.lookup(ValidatedName::parse("witness").unwrap())
-            .expect("namespace lookup blocked while journal I/O progresses");
-        Ok(())
+        let _namespace = filesystem
+            .namespace
+            .lookup(parent)
+            .expect("flush retained native namespace exclusion");
+        assert!(
+            filesystem
+                .lock()
+                .ext4
+                .lookup_child_number(parent, rsext4::FileName::new(b"witness").unwrap())
+                .unwrap()
+                .is_some()
+        );
+        result
     })
 }
 

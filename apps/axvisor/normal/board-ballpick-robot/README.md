@@ -1,6 +1,9 @@
 # RK3588 板卡上的 AxVisor 应用
 
-本目录集中维护客户机功能、IVC、网络、机器人业务和任务切换测量。先选择下表中的场景，再按对应 README 准备资源和运行；不同场景不能同时占用同一块实体板卡或共享同一份可写客户机磁盘。
+本目录仅维护 BallPick-Robot 测试报告所需的内容。新增或迁入的用例须有报告中的明确对应项，
+并经人工确认。目录约束见 [AGENTS.md](AGENTS.md)。
+
+本目录集中维护客户机功能、原生 ivshmem、网络、机器人业务和任务切换测量。先选择下表中的场景，再按对应 README 准备资源和运行；不同场景不能同时占用同一块实体板卡或共享同一份可写客户机磁盘。
 
 ## 场景选择
 
@@ -12,16 +15,16 @@
 
 | 场景 | 验证内容 | 操作说明 |
 | --- | --- | --- |
-| `kernel-types` | ArceOS、Linux、StarryOS、Zephyr 功能及 cyclictest、LMBench、IOZone | [客户机检查](kernel-types/README.md) |
-| `ivc` | 三种客户机之间的消息通信、超时、取消、恢复及传输基准 | [IVC 通信](ivc/README.md) |
+| `kernel-types` | openEuler Embedded、Ubuntu、Zephyr、StarryOS 和 ArceOS 的功能检查，以及 cyclictest、LMBench 和 IOZone 测量 | [客户机检查](kernel-types/README.md) |
+| RK3588 芯片适配 | AxVisor 与 Ubuntu 客户机启动，内核、设备树和 CPU 信息查询 | [芯片适配测试](kernel-types/linux/functional/README.md#21-瑞芯微-rk3588-芯片适配测试) |
 | `pci-network` | Linux 直通 PCIe 网卡、驱动、DHCP 和 ping | [物理网络](pci-network/README.md) |
-| `virtio-net-peer` | 64 台 ArceOS 的虚拟网络及同次启动下的移除验证 | [虚拟网络](virtio-net-peer/README.md) |
-| `aka-starry-shell` | StarryOS 感知与 Zephyr 控制端协作 | [AKA 联调](aka-starry-shell/README.md) |
+| `virtio-net-peer` | 128 台 ArceOS 的虚拟网络及同次启动下的移除验证 | [虚拟网络](virtio-net-peer/README.md) |
+| `robot-real-starry-zephyr` | StarryOS 感知与 Zephyr 控制端协作 | [AKA 联调](robot-real-starry-zephyr/README.md) |
 | `robot-real-linux`、`robot-real-starry` | 单个客户机通过 USB 运行摄像头、NPU 与完整捡球程序 | [Linux 机器人检查](robot-real-linux/README.md)、[StarryOS 机器人检查](robot-real-starry/README.md) |
-| `linux-guest-checks` | 单个直通 Linux 的 NPU、图片推理及基础功能 | [Linux 交互检查](linux-guest-checks/README.md) |
-| `triple-vm-test` | Linux、StarryOS、Zephyr 同次启动下的功能和性能检查 | [三客户机交互检查](triple-vm-test/README.md) |
+| `linux-guest-checks` | 检查直通 Ubuntu 的 RKNPU 驱动、NPU 设备信息、YOLOv8 图片推理和 Linux 基础功能 | [启动与检查](linux-guest-checks/README.md)、[推理包构建与部署](linux-guest-checks/rknn-yolov8-image/README.md#编译运行包) |
+| `four-vm-test` | openEuler Embedded、Linux、Zephyr、ArceOS 同次启动下的功能和并发性能检查 | [四客户机交互检查](four-vm-test/README.md) |
 
-`linux-guest-checks`、`kernel-types/arceos` 和 `triple-vm-test` 只提供手工检查，不通过自动用例发现和判定。AKA 还要求相机、控制设备和真实校准文件；其他场景通过不代表机器人业务可用。
+`linux-guest-checks`、`kernel-types/arceos` 和 `four-vm-test` 只提供手工检查，不通过自动用例发现和判定。AKA 还要求相机、控制设备和真实校准文件；其他场景通过不代表机器人业务可用。
 
 ### 基准测量
 
@@ -29,24 +32,28 @@
 
 | 场景 | 工作量 | 正式入口 |
 | --- | --- | --- |
-| [ivc/benchmark](ivc/benchmark/README.md) | 四组各 100 次传输，核对字节数、块数和两端结果 | `cargo xtask axvisor app board` |
-| [task-switch](task-switch/README.md) | 30 轮，每轮 1,000 万次任务切换 | `cargo xtask ktest board -p axvm --test task_switch` |
+| [ivshmem](ivshmem/README.md) | Ubuntu 从既有 VirtIO 根盘启动，手动开始与 Zephyr 的四档共享内存往返测试 | `cargo xtask axvisor board`，由用例交互配置启动 |
+| [Orange Pi 5 Plus ivshmem 传输基准](../../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md) | Linux 发起、Zephyr 回显，四档各 100 次整块往返并全量核验 | `cargo xtask axvisor test board --board orangepi-5-plus-ivshmem-benchmark` |
+| [task-switch](task-switch/README.md) | Zephyr 两个线程交替执行，10 组各 1 亿次切换 | 进入 Zephyr Shell 执行 `run_task_switch` |
 
-`task-switch` 依赖 ktest 安装宿主 vCPU 的 FIFO 策略；运行时使用该应用 README 的完整命令。
+`task-switch` 通过 `ktest board` 启动专用板测程序，由测试程序设置宿主 vCPU 的 FIFO 策略，并提供人工 Shell 和自动执行入口。
 
 ## 配置布局
 
-各应用的 `configs/` 集中保存客户机描述、客户机构建参数和手动启动配置。文件只调整位置，客户机资源和测试参数保持原样；已有的 `linux-guest-checks/configs/` 沿用原布局。
+各应用的 `configs/` 集中保存客户机描述、客户机构建参数和手动启动配置。客户机按现有镜像的启动方式运行。手工测试进入串口后，按各场景的说明补齐所需的挂载和联网操作。
 
 | 文件类型 | 位置 | 原因 |
 | --- | --- | --- |
 | 客户机描述，如 `linux.toml`、`starry-smp1.toml` | 应用的 `configs/` | 集中维护镜像、磁盘、内存和设备分配 |
 | 客户机构建参数，如 `guest-build.toml`、`arceos-guest-build.toml` | 应用的 `configs/` | 由正式构建准备声明或显式命令引用 |
 | `uboot-shell.toml`、按操作系统划分的交互配置 | 应用的 `configs/` | 通过 `--board-config` 显式指定 |
+| `ci.toml` | 人工触发场景的根目录 | `mode = "manual"` 声明该场景由测试人员发起 |
 | 自动发现的 `board-*.toml`、`build-*.toml` | 原有应用或子测例目录 | 保留现有发现、构建和选择入口 |
 | `guest-builds.toml` | 与对应运行配置相邻 | 运行器从该位置读取客户机构建准备声明 |
 
 `vm_configs` 使用工作区路径引用移动后的客户机描述；`arceos_build_configs` 则相对 `guest-builds.toml` 所在目录解析。新增场景时按这两个字段各自的路径语义填写，不能直接复制另一目录的相对路径。
+
+`kernel-types` 下各系统把客户机配置和交互启动配置放在各自的 `configs/`。已登记的 `robot-real-linux` 和 `robot-real-starry` 仍由 AxVisor Nightly 调度。
 
 ## 运行环境
 
@@ -71,7 +78,7 @@ cargo xtask axvisor app board -g normal -t board-ballpick-robot --list \
 
 各应用的 `vm_configs` 决定打包的客户机描述；`/guest` 绝对路径由板卡 AxVisor 宿主读取。Linux 和 StarryOS 常用的独立磁盘分别是 `rootfs-aarch64-orangepi-jammy-0.img` 和 `-1.img`。部署时先备份原文件，再配套替换内核、DTB 和 rootfs，执行 `sync` 后释放原生 Linux 会话。
 
-`linux-guest-checks` 使用 `/guest/axvisor/` 下的独立内核、initramfs 和推理包，并让 Linux 访问板卡原生根分区，资源准备以该文档为准。ArceOS 网络与 task-switch 客户机由本仓库构建；其余发布资源和工具由 tgosimages 提供。
+`linux-guest-checks` 使用 `/guest/linux/orangepi-5-plus`、板卡原生 Ubuntu 根分区和 `/guest/axvisor/npu/` 下的推理包。ArceOS 功能用例使用板端预置的 `/guest/arceos/arceos-vm-shell.bin`。ArceOS 网络客户机由本仓库构建。Zephyr 任务切换使用板端预置的 `/guest/zephyr/task-switch/`。openEuler Embedded 使用官方内核和独立根盘，详见[镜像准备](kernel-types/README.md#openeuler-embedded-镜像)。其他发布资源和工具由 tgosimages 提供。
 
 ## 结果与会话
 
@@ -89,38 +96,22 @@ cargo xtask axvisor app board -g normal -t board-ballpick-robot --list \
 
 ### 板卡复核入口
 
-从仓库根目录使用仓库内的 StarryOS 交互配置启动宿主，直接指定配置路径和板卡连接参数。该配置启动 VM2，但不会注入客户机测试命令。
+从仓库根目录使用仓库内的 StarryOS 交互配置启动宿主，直接指定配置路径和板卡连接参数。该配置启动 VM1，测试命令由测试者手动输入。
 
 ```bash
 cargo xtask axvisor board \
   --config apps/axvisor/normal/board-ballpick-robot/kernel-types/starry/functional/build-aarch64-unknown-none-softfloat.toml \
-  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/configs/starry-uboot-shell.toml \
+  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/starry/configs/starry-uboot-shell.toml \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 ```
 
-在宿主执行 `vm console 2`，等待真正的 `root@starry:~#` 后，在客户机执行以下功能检查。命令在独立 shell 中运行，失败时不打印通过标记。
+在 AxVisor Shell 中确认 VM1 正在运行并进入串口。
 
-```sh
-sh -eu <<'GUEST_CHECK'
-mkdir -p /proc /sys /tmp
-mount -t proc proc /proc 2>/dev/null || grep -q ' /proc proc ' /proc/mounts
-[ -d /sys/class/net ] || mount -t sysfs sysfs /sys
-uname -a
-grep '^processor' /proc/cpuinfo
-printf '%s\n' AXVISOR_RESET_RW > /tmp/axvisor-reset-rw
-test "$(cat /tmp/axvisor-reset-rw)" = AXVISOR_RESET_RW
-ping -n -c 5 -W 2 -w 15 10.3.10.60
-sync
-printf '\nVM_RESET_FUNCTIONAL_PASSED\n'
-GUEST_CHECK
+```text
+vm list
+vm console 1
 ```
 
-看到通过标记后，按 `Ctrl+X`、`h` 返回宿主，执行 `vm reset 2`、`vm console 2`，再等待客户机 shell 并重复检查，共复位三轮。`reset and started successfully` 只表示宿主完成了复位与启动请求，不能代替重启后的功能结果；示例 ping 地址应与当前网络中的可达测试目标一致。
+进入 StarryOS 客户机的 Shell 后，按 [StarryOS 功能测试](kernel-types/README.md#starryos-功能测试) 依次检查系统信息、文件读写和网络。
 
-冷启动 cyclictest 使用已有自动用例；其判定仍要求完整采样、用例成功标记和外层退出码，不放宽失败匹配或启动截止时间。
-
-```bash
-cargo xtask axvisor app board -g normal \
-  -t board-ballpick-robot/kernel-types/starry/cyclictest \
-  --board-type <板卡类型> --server <服务地址> --port <端口>
-```
+通过后按 Ctrl+X、h 返回宿主，执行 `vm reset 1`。确认 VM1 恢复为 `running` 后再次进入串口并重复三项检查，共复位三轮。

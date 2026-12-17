@@ -7,6 +7,65 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[test]
+fn standard_efi_kernel_dependencies_do_not_require_a_handoff_producer() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for target in [
+        "x86_64-unknown-linux-musl",
+        "loongarch64-unknown-linux-musl",
+    ] {
+        let output = Command::new(std::env::var_os("CARGO").unwrap_or("cargo".into()))
+            .current_dir(&root)
+            .args([
+                "tree",
+                "--package",
+                "arceos-helloworld",
+                "--target",
+                target,
+                "--features",
+                "boot-resources-smoke",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}|{f}",
+            ])
+            .output()
+            .expect("resolve the EFI resource smoke application's dependency graph");
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dependency_graph = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            !dependency_graph
+                .lines()
+                .any(|line| line.starts_with("axloader v")),
+            "{target}: firmware-booted kernels must build independently of axloader"
+        );
+        let efi_boot = dependency_graph
+            .lines()
+            .find(|line| line.starts_with("efi-boot v"))
+            .expect("the EFI kernel must link the receiver library");
+        let (_, features) = efi_boot.rsplit_once('|').expect("resolved Cargo features");
+        assert!(
+            !features.split(',').any(|feature| feature == "alloc"),
+            "{target}: EFI receiver must not enable the publication allocator: {efi_boot}"
+        );
+        let someboot = dependency_graph
+            .lines()
+            .find(|line| line.starts_with("someboot v"))
+            .expect("the application must use the someboot EFI stub");
+        let (_, features) = someboot.rsplit_once('|').expect("resolved Cargo features");
+        let mut features = features.split(',');
+        assert!(
+            features.clone().any(|feature| feature == "efi")
+                && !features.any(|feature| feature == "efi-handoff"),
+            "{target}: expected the receiver-only EFI profile, got {someboot}"
+        );
+    }
+}
+
 /// This is an artifact contract, not a simulated firmware test. xtask's std
 /// runner owns this test; no xtask command builds an isolated someboot library.
 #[test]
@@ -52,7 +111,6 @@ fn native_uefi_capabilities_do_not_compile_kernel_startup() {
             }
         }
     }
-    let mut archive = None;
     for path in &files {
         let name = path.file_name().unwrap().to_str().unwrap();
         assert!(
@@ -61,40 +119,62 @@ fn native_uefi_capabilities_do_not_compile_kernel_startup() {
                 && !name.starts_with("libsome_serial-"),
             "kernel dependency compiled into native UEFI: {name}"
         );
-        if name.starts_with("libsomeboot-") && name.ends_with(".rlib") {
-            assert!(
-                archive.replace(path.clone()).is_none(),
-                "ambiguous native UEFI artifact"
-            );
-        }
     }
-    let output = Command::new("rust-nm")
-        .args(["--demangle", "--defined-only"])
-        .arg(archive.expect("native UEFI library archive"))
-        .output()
-        .expect("inspect native UEFI symbols");
+    let archive_symbols = |prefix: &str| {
+        let mut archives = files.iter().filter(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with(prefix) && name.ends_with(".rlib")
+        });
+        let archive = archives.next().expect("native UEFI library archive");
+        assert!(
+            archives.next().is_none(),
+            "ambiguous native UEFI artifact: {prefix}"
+        );
+        let output = Command::new("rust-nm")
+            .args(["--demangle", "--defined-only"])
+            .arg(archive)
+            .output()
+            .expect("inspect native UEFI symbols");
+        assert!(
+            output.status.success(),
+            "native UEFI symbol inspection failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let symbols = archive_symbols("libsomeboot-");
     assert!(
-        output.status.success(),
-        "native UEFI symbol inspection failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        symbols
+            .lines()
+            .any(|symbol| symbol.ends_with("someboot::boot_resources::allocation::reserve")),
+        "artifact must retain native EFI page reservations"
     );
-    let symbols = String::from_utf8(output.stdout).unwrap();
     assert!(
-        symbols.contains("someboot::handoff::firmware::PreparedHandoff"),
-        "artifact must contain the actual EFI capability"
+        symbols.lines().any(|symbol| {
+            symbol.contains("someboot::handoff::protocol::HandoffRecord")
+                && symbol.ends_with("::for_firmware")
+        }),
+        "artifact must contain the firmware handoff record encoder"
+    );
+    let publisher = archive_symbols("libefi_boot-");
+    assert!(
+        publisher.lines().any(|symbol| {
+            symbol.ends_with("<efi_boot::publish::payload::InitrdPublication>::publish")
+        }),
+        "efi-boot must contain the reusable firmware initramfs publisher"
     );
     for forbidden in [
         "someboot::arch::",
         "someboot::smp::",
         "someboot::prime_entry",
         "someboot::boot_resources::allocation::allocate",
-        "someboot::boot_resources::allocation::ARENAS",
+        "someboot::boot_resources::allocation::BOOT_ARENA",
         "efi_pe_entry",
         "kernel_entry",
         "__someboot_main",
     ] {
         assert!(
-            !symbols.contains(forbidden),
+            !symbols.contains(forbidden) && !publisher.contains(forbidden),
             "kernel startup symbol in native UEFI artifact: {forbidden}"
         );
     }

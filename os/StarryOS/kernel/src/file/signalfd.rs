@@ -11,7 +11,7 @@ use zerocopy::{Immutable, IntoBytes};
 
 use crate::{
     StarryError, StarryResult,
-    file::{FileLike, IoDst, IoSrc},
+    file::{FileLike, IoDst, IoSrc, StatfsIdentity},
     sync::RawSpinLock,
     task::{
         current_user_task,
@@ -126,6 +126,16 @@ impl Signalfd {
 }
 
 impl FileLike for Signalfd {
+    fn open_flags(&self) -> u32 {
+        linux_raw_sys::general::O_RDWR
+    }
+
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(
+            linux_raw_sys::general::ANON_INODE_FS_MAGIC,
+        ))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         // Linux rejects signalfd writes because the descriptor has no write
         // operation. This check precedes user-buffer validation, so EINVAL

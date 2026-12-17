@@ -1,6 +1,6 @@
 #![cfg(not(feature = "pci"))]
 
-mod common;
+pub mod common;
 
 use core::ptr::NonNull;
 use std::sync::Mutex;

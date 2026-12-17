@@ -71,10 +71,11 @@ impl TaskSystem {
             // Fair source may kick this owner as soon as the target bit is
             // visible, including while this scheduler tail is still active.
             cpu.as_mut().arm_idle_pull();
-            self.root_domain.publish_fair_idle_target(cpu.owner(), true);
+            self.domain_of_cpu(cpu.owner())
+                .publish_fair_idle_target(cpu.owner(), true);
         }
         if previous_was_idle && !next_is_idle {
-            self.root_domain
+            self.domain_of_cpu(cpu.owner())
                 .publish_fair_idle_target(cpu.owner(), false);
             // Linux `tick_nohz_idle_exit()` runs before `schedule_idle()`
             // leaves the idle task. The idle loop's IRQ-off checkpoints cannot

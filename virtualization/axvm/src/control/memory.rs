@@ -40,15 +40,24 @@ impl Owner {
             .vm
             .resources
             .address_space
+            .lock_irqsave()
             .linear_mappings()
             .map_err(|error| AxVmError::from_addrspace("snapshot guest translations", error))?;
         let mut leases = self.vm.resources.memory_leases.clone();
         match update {
             MemoryUpdate::Map(lease) => {
                 require_page_range(lease.range)?;
-                if mappings
-                    .iter()
-                    .any(|mapping| overlaps(mapping.guest.as_usize(), mapping.size, lease.range))
+                if self
+                    .vm
+                    .resources
+                    .host_access
+                    .as_ref()
+                    .is_some_and(|access| {
+                        access.overlaps_pending(lease.range.start, lease.range.length)
+                    })
+                    || mappings.iter().any(|mapping| {
+                        overlaps(mapping.guest.as_usize(), mapping.size, lease.range)
+                    })
                 {
                     return Err(AxVmError::resource_conflict(
                         "guest mapping",
@@ -109,12 +118,10 @@ impl Owner {
         }
         let old = self.vm.resources.nested_paging;
         let table = ArchNestedPageTable::new(old.levels)?;
-        let mut space = AddrSpace::new_empty(
-            table,
-            self.vm.resources.address_space.base(),
-            self.vm.resources.address_space.size(),
-        )
-        .map_err(|error| AxVmError::from_addrspace("prepare translation root", error))?;
+        let address_space = self.vm.resources.address_space.lock_irqsave();
+        let mut space = AddrSpace::new_empty(table, address_space.base(), address_space.size())
+            .map_err(|error| AxVmError::from_addrspace("prepare translation root", error))?;
+        drop(address_space);
         for mapping in mappings {
             space
                 .map_linear(mapping.guest, mapping.host, mapping.size, mapping.flags)
@@ -149,12 +156,9 @@ impl Owner {
         // the CPU owners install the new root. Revocation still needs a driver
         // or IOMMU quiescence capability; CPU stop is not evidence of DMA stop.
         if matches!(&update, MemoryUpdate::Unmap(_))
-            && !self.vm.config().pass_through_devices().is_empty()
+            && let Some(blocker) = self.vm.host_dma_blocker()
         {
-            return Err(AxVmError::unsupported(
-                "update guest memory",
-                "assigned host devices do not provide DMA quiescence",
-            ));
+            return Err(blocker.into_error("update guest memory"));
         }
         let prepared = self.prepare_memory_update(update)?;
         self.run
@@ -188,7 +192,9 @@ impl Owner {
             return Err(self.transition_error(VmStatus::Paused, "update memory"));
         }
         if was_running {
-            self.pause(operation)?;
+            // update_memory rejected physical revocation before this point;
+            // additive mappings retain all translations and backing used by DMA.
+            self.pause_run(operation)?;
         } else if was_ready {
             let run = self.run.as_ref().expect("quiesce prepared devices");
             let quiet = run.ports.suspend().and_then(|()| {
@@ -261,7 +267,10 @@ impl Owner {
                 .pending_memory
                 .take()
                 .expect("published translation revision");
-            let old_space = std::mem::replace(&mut self.vm.resources.address_space, prepared.space);
+            let old_space = {
+                let mut address_space = self.vm.resources.address_space.lock_irqsave();
+                std::mem::replace(&mut *address_space, prepared.space)
+            };
             let old_leases =
                 std::mem::replace(&mut self.vm.resources.memory_leases, prepared.leases);
             self.vm.resources.nested_paging = prepared.root;

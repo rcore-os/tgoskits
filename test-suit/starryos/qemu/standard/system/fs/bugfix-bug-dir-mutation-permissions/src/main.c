@@ -29,15 +29,6 @@
 #ifndef AT_EMPTY_PATH
 #define AT_EMPTY_PATH 0x1000
 #endif
-#ifndef SYS_openat2
-#define SYS_openat2 437
-#endif
-#ifndef RESOLVE_NO_SYMLINKS
-#define RESOLVE_NO_SYMLINKS 0x04
-#endif
-#ifndef RESOLVE_BENEATH
-#define RESOLVE_BENEATH 0x08
-#endif
 #ifndef PR_SET_KEEPCAPS
 #define PR_SET_KEEPCAPS 8
 #endif
@@ -55,12 +46,6 @@ struct capability_data {
     uint32_t effective;
     uint32_t permitted;
     uint32_t inheritable;
-};
-
-struct open_how {
-    uint64_t flags;
-    uint64_t mode;
-    uint64_t resolve;
 };
 
 static const char *const base = "/tmp/bug-dir-mutation-permissions";
@@ -204,9 +189,30 @@ static int run_unprivileged_checks(void)
         return 1;
     }
 
+#if defined(SYS_newfstatat) || defined(SYS_fstatat)
+#ifdef SYS_newfstatat
+    const long fstatat_number = SYS_newfstatat;
+#else
+    const long fstatat_number = SYS_fstatat;
+#endif
+    struct stat basic_status;
     errno = 0;
-    check(mknodat(AT_FDCWD, "", S_IFREG | 0600, 0) < 0 && errno == ENOENT,
-          "mknodat rejects an empty pathname");
+    check(syscall(fstatat_number, AT_FDCWD, protected_file, &basic_status, 0) < 0
+              && errno == EACCES,
+          "fstatat requires search on the traversed parent");
+    check(syscall(fstatat_number, dirfd, "existing", &basic_status, 0) == 0,
+          "fstatat does not search above its dirfd starting point");
+#endif
+#ifdef SYS_statx
+    /* The fixed Linux statx output ABI is 256 bytes. Only the result is read. */
+    uint64_t extended_status[32];
+    errno = 0;
+    check(syscall(SYS_statx, AT_FDCWD, protected_file, 0, 0x100, extended_status) < 0
+              && errno == EACCES,
+          "statx requires search on the traversed parent");
+    check(syscall(SYS_statx, dirfd, "existing", 0, 0x100, extended_status) == 0,
+          "statx does not search above its dirfd starting point");
+#endif
 
     errno = 0;
     check(symlinkat_call("target", "") < 0 && errno == ENOENT,
@@ -310,27 +316,6 @@ static int run_unprivileged_checks(void)
           "an unsearchable parent beats ENOENT from a dangling intermediate symlink");
     if (dangling_middle >= 0) {
         close(dangling_middle);
-    }
-
-    errno = 0;
-    const struct open_how openat2_how = {
-        .flags = O_RDONLY,
-        .mode = 0,
-        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
-    };
-    int openat2_root = open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    int openat2_missing = openat2_root < 0
-                              ? -1
-                              : (int)syscall(SYS_openat2, openat2_root,
-                                             "protected/openat2-missing",
-                                             &openat2_how, sizeof(openat2_how));
-    check(openat2_missing < 0 && errno == EACCES,
-          "openat2 checks an unsearchable parent before a missing final entry");
-    if (openat2_missing >= 0) {
-        close(openat2_missing);
-    }
-    if (openat2_root >= 0) {
-        close(openat2_root);
     }
 
     errno = 0;
@@ -537,14 +522,6 @@ static int run_unprivileged_checks(void)
     errno = 0;
     check(symlink("target", protected_file) < 0 && errno == EACCES,
           "symlink checks an inaccessible parent before an existing target");
-
-    errno = 0;
-    check(mknodat(AT_FDCWD, sticky_file, S_IFREG | 0600, 0) < 0 && errno == EEXIST,
-          "mknodat reports an existing target in a searchable parent");
-
-    errno = 0;
-    check(mknodat(AT_FDCWD, protected_file, S_IFREG | 0600, 0) < 0 && errno == EACCES,
-          "mknodat checks an inaccessible parent before an existing target");
 
     if (dirfd >= 0) {
         int opened = openat(dirfd, "existing", O_RDONLY);

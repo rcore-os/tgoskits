@@ -17,9 +17,12 @@ mod rt_rwlock;
 mod rt_spin;
 mod rwsem;
 mod semaphore;
-#[cfg(feature = "fault-injection")]
-pub use semaphore::fail_next_semaphore_timer_registration;
+pub(crate) mod wait;
 pub use semaphore::{Semaphore, SemaphoreError};
+pub use wait::WaitOrder;
+
+#[cfg(feature = "fault-injection")]
+pub use crate::thread::current::park::fail_next_park_timer_registration;
 mod spin;
 pub use local_lock::{LocalLock, LocalLockGuard};
 pub use rt_rwlock::{RtSpinRwLock, RtSpinRwLockReadGuard, RtSpinRwLockWriteGuard};
@@ -33,7 +36,8 @@ pub use {
 };
 
 pub use self::mutex::{
-    InterruptibleMutexExt, LockdepMutexExt, Mutex, MutexBackend, MutexGuard, PiMutexLockInterrupted,
+    InterruptibleMutexExt, LockdepMutexExt, Mutex, MutexBackend, MutexGuard, PiWaitError,
+    TimedMutexExt,
 };
 #[cfg(not(feature = "lockdep"))]
 pub type LockSubclass = u32;

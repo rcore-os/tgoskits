@@ -18,6 +18,7 @@ ahci-driver
 rdif-block
 aic8800
 rdif-eth
+ax-task
 ax-runtime
 ax-block
 ax-fs-ng
@@ -52,11 +53,14 @@ rockchip-soc
 sg200x-audio
 sg200x-pwm
 some-serial
+riscv-aia-driver
 virtio-gpu
 virtio-snd
 ax-arm-pl031
+efi-boot
 someboot
 ranges-ext
+somehal
 arm-gic-driver
 loongarch-intc-driver
 x86-apic-driver
@@ -74,7 +78,7 @@ axdevice
 riscv_vplic
 x86_vlapic
 axhvc
-axivc
+axivshmem
 axvirtio-blk
 axvirtio-common
 axvirtio-net
@@ -94,3 +98,4 @@ starry-signal
 starry-vm
 axbuild
 arceos-test-build
+claude-code-runner

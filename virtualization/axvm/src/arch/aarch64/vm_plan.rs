@@ -31,12 +31,22 @@ impl Aarch64VmPlan {
 
         let shared_providers = SharedProviderBootstrap::from_config(config)?;
         nodes.extend(shared_providers.device_nodes()?);
+        let default_message_controller = match vgic.config() {
+            arm_vgic::ArmVgicConfig::V3(config) => config
+                .its()
+                .first()
+                .map(|its| (config.controller_id(), its.id())),
+            arm_vgic::ArmVgicConfig::V2(_) => None,
+        };
         crate::configured::append_configured_devices(
             config,
             &mut nodes,
             &controller_id,
             vgic.config().controller_id(),
-            None,
+            // PCI-backed configured models resolve their BARs against this
+            // architecture's single generic-ECAM host.
+            Some(host_key()),
+            default_message_controller,
         )?;
 
         let mut replacement_ranges = gic_ranges(profile)?;
@@ -49,12 +59,19 @@ impl Aarch64VmPlan {
             replacement_ranges.push(serial_range(config.serial_profile())?);
         }
 
-        let devices = VmDevicePlan::with_optional_pci_host_for_vm(
+        let pci_controller = controller_id.clone();
+        let inherited_reserved = config
+            .reserved_address_ranges()
+            .iter()
+            .map(|range| (range.base_gpa, range.length))
+            .collect::<Vec<_>>();
+        let devices = VmDevicePlan::with_sized_optional_pci_host_for_vm(
             config,
             nodes,
             &replacement_ranges,
             super::resource_pools::create(vgic.config())?,
-            provider(&controller_id)?,
+            host_key(),
+            move |requests| provider_for_requests(&pci_controller, requests, &inherited_reserved),
             super::resource_pools::PCI_AUTO_MMIO_SEARCH_EXTENSION.clone(),
         )?;
         let firmware = Aarch64FirmwarePlan::new(config, vgic.config(), devices.graph())?;

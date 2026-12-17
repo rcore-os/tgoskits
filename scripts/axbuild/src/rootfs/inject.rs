@@ -19,6 +19,7 @@ use std::{
 
 use anyhow::{Context, bail, ensure};
 
+use super::resize;
 use crate::support::process::retry_text_file_busy;
 
 /// Reads a text file from a rootfs image with `debugfs`.
@@ -582,6 +583,63 @@ fn relative_symlink_target(from_dir: &Path, to: &Path) -> PathBuf {
     relative
 }
 
+/// Grows `rootfs_img` so `overlay_dir` plus `reserve_bytes` fit after injection.
+///
+/// `inject_overlay` writes through `debugfs`; an ext4 image with too little
+/// free space fails late, after the app's prebuild has already paid for
+/// downloading or compiling its payload. Callers that know their runtime
+/// needs (for example a guest package install) can pass them as a reserve.
+pub(crate) fn ensure_overlay_fits(
+    rootfs_img: &Path,
+    overlay_dir: &Path,
+    reserve_bytes: u64,
+) -> anyhow::Result<()> {
+    if !overlay_has_entries(overlay_dir)? {
+        return Ok(());
+    }
+    let overlay_bytes = overlay_size_bytes(overlay_dir)?;
+    let required = overlay_bytes.checked_add(reserve_bytes).ok_or_else(|| {
+        anyhow::anyhow!(
+            "overlay size plus reserve overflows for {}",
+            overlay_dir.display()
+        )
+    })?;
+    resize::ensure_rootfs_free_space(rootfs_img, required)
+}
+
+/// Estimates the ext4 space an overlay tree needs, rounding each entry up to a
+/// 4 KiB block. The estimate is intentionally conservative: file contents plus
+/// one block per directory and symlink is enough to keep the injection out of
+/// ENOSPC without parsing ext4 metadata.
+pub(crate) fn overlay_size_bytes(overlay_dir: &Path) -> anyhow::Result<u64> {
+    fn walk(dir: &Path, total: &mut u64) -> anyhow::Result<()> {
+        let entries =
+            fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("failed to read {}", dir.display()))?;
+            let metadata = fs::symlink_metadata(entry.path())
+                .with_context(|| format!("failed to inspect {}", entry.path().display()))?;
+            let file_type = metadata.file_type();
+            let block_bytes = if file_type.is_dir() {
+                4096
+            } else {
+                metadata.len().div_ceil(4096).saturating_mul(4096)
+            };
+            *total = total.checked_add(block_bytes).ok_or_else(|| {
+                anyhow::anyhow!("overlay size overflows while reading {}", dir.display())
+            })?;
+            if file_type.is_dir() {
+                walk(&entry.path(), total)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut total = 4096; // the overlay root's own directory block
+    walk(overlay_dir, &mut total)?;
+    Ok(total)
+}
+
 /// Injects an overlay directory tree into an existing rootfs image.
 pub(crate) fn inject_overlay(rootfs_img: &Path, overlay_dir: &Path) -> anyhow::Result<()> {
     ensure!(
@@ -904,6 +962,57 @@ mod tests {
             read_binary_file(&rootfs_img, "/payload file.bin").unwrap(),
             Some(b"injected payload".to_vec())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlay_size_rounds_entries_up_to_blocks() {
+        let root = tempdir().unwrap();
+        let overlay_dir = root.path().join("overlay");
+        fs::create_dir(&overlay_dir).unwrap();
+        fs::write(overlay_dir.join("tiny"), b"x").unwrap();
+
+        let size = overlay_size_bytes(&overlay_dir).unwrap();
+        assert_eq!(size % 4096, 0);
+        assert!(size >= 2 * 4096, "root and file blocks must both count");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_overlay_fits_grows_the_image_before_injection() {
+        let root = tempdir().unwrap();
+        let rootfs_img = root.path().join("rootfs.img");
+        assert!(
+            Command::new("truncate")
+                .args(["-s", "16M"])
+                .arg(&rootfs_img)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("mkfs.ext4")
+                .args(["-q", "-F"])
+                .arg(&rootfs_img)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let overlay_dir = root.path().join("overlay");
+        fs::create_dir(&overlay_dir).unwrap();
+        let payload = vec![0x5a; 12 * 1024 * 1024];
+        fs::write(overlay_dir.join("libgallium.so"), &payload).unwrap();
+
+        ensure_overlay_fits(&rootfs_img, &overlay_dir, 8 * 1024 * 1024).unwrap();
+        inject_overlay(&rootfs_img, &overlay_dir).unwrap();
+
+        let injected = read_binary_file(&rootfs_img, "/libgallium.so")
+            .unwrap()
+            .unwrap();
+        assert_eq!(injected.len(), payload.len());
+        assert_eq!(injected.first(), Some(&0x5a));
+        assert_eq!(injected.last(), Some(&0x5a));
     }
 
     #[cfg(unix)]

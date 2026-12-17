@@ -12,16 +12,7 @@ if(NOT DEFINED LTP_SYSCALLS_CASE OR LTP_SYSCALLS_CASE STREQUAL "")
     install(TARGETS ltp-isolation-access-context RUNTIME DESTINATION usr/bin/starry-test-suit)
 endif()
 
-if(NOT DEFINED STARRY_STAGING_ROOT)
-    message(FATAL_ERROR "STARRY_STAGING_ROOT must be provided by axbuild")
-endif()
-file(REAL_PATH "${STARRY_STAGING_ROOT}/sbin/mkfs.ext4" LTP_MKFS_EXT4)
-if(NOT EXISTS "${LTP_MKFS_EXT4}")
-    message(FATAL_ERROR "mkfs.ext4 is missing from the staging root")
-endif()
-# Install the executable itself so axbuild also discovers its shared libraries.
-install(PROGRAMS "${LTP_MKFS_EXT4}" DESTINATION sbin RENAME mkfs.ext4)
-install(FILES "${STARRY_STAGING_ROOT}/etc/mke2fs.conf" DESTINATION etc)
+include("${CMAKE_CURRENT_LIST_DIR}/../../install_mkfs_ext4.cmake")
 
 set(LTP_SYSCALLS_CASES_FILE "${CMAKE_CURRENT_LIST_DIR}/cases.txt")
 file(STRINGS "${LTP_SYSCALLS_CASES_FILE}" LTP_SYSCALLS_CASES

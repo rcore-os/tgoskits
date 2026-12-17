@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     bmalloc::BGIndex,
     cache::bitmap::CacheKey,
-    dir::{FileName, LinkEntryRequest, insert_dir_entry_raw},
+    dir::{DirectoryEntryToInsert, FileName, LinkEntryRequest, insert_dir_entry_tracked},
 };
 
 // Linux reserves EXT4_DATA_TRANS_BLOCKS + EXT4_INDEX_EXTRA_TRANS_BLOCKS + 1
@@ -11,23 +11,26 @@ use crate::{
 const HARD_LINK_TRANSACTION_CREDITS: usize = 37;
 
 /// Creates a hard link below an already resolved parent directory.
-pub(crate) fn link_inode_at<B: BlockIo>(
+pub(crate) fn link_inode_at_with_effect<'a, B: BlockIo>(
     fs: &mut Ext4FileSystem,
     block_dev: &mut Jbd2Dev<B>,
-    request: LinkEntryRequest<'_>,
-) -> Ext4Result<Ext4Inode> {
-    fs.with_allocating_transaction(
+    request: LinkEntryRequest<'a>,
+) -> NamespaceOutcome<CreateEffect<'a>, Ext4Inode> {
+    let mut progress = CreateProgress::default();
+    let completion = fs.with_allocating_transaction(
         block_dev,
         HARD_LINK_TRANSACTION_CREDITS,
         0,
-        |fs, block_dev| link_inode_at_in_transaction(fs, block_dev, request),
-    )
+        |fs, block_dev| link_inode_at_in_transaction(fs, block_dev, request, &mut progress),
+    );
+    progress.finish(block_dev, completion)
 }
 
-fn link_inode_at_in_transaction<B: BlockIo>(
+fn link_inode_at_in_transaction<'a, B: BlockIo>(
     fs: &mut Ext4FileSystem,
     block_dev: &mut Jbd2Dev<B>,
-    request: LinkEntryRequest<'_>,
+    request: LinkEntryRequest<'a>,
+    progress: &mut CreateProgress<'a>,
 ) -> Ext4Result<Ext4Inode> {
     if request.name.is_reserved() {
         return Err(Ext4Error::invalid_input());
@@ -66,14 +69,24 @@ fn link_inode_at_in_transaction<B: BlockIo>(
         .collect::<Vec<_>>();
 
     fs.set_inode_links_count(block_dev, request.target, new_links)?;
-    insert_dir_entry_raw(
+    progress.entry = Some(CreatedEntry::capture(
+        request.parent,
+        &parent_inode,
+        request.name,
+        request.target,
+        &target_inode,
+    ));
+    insert_dir_entry_tracked(
         fs,
         block_dev,
         request.parent,
         &mut parent_inode,
-        request.target,
-        request.name,
-        file_type,
+        DirectoryEntryToInsert {
+            inode: request.target,
+            name: request.name,
+            file_type,
+        },
+        &mut progress.insertion,
     )?;
 
     // Multi-level caches defer inode-table writeback. Publish both inode
@@ -129,7 +142,7 @@ pub fn link<B: BlockIo>(
     let name = FileName::new(child_name.as_bytes())?;
     let (parent, _) =
         get_inode_with_num(fs, block_dev, &parent_path)?.ok_or_else(Ext4Error::not_found)?;
-    link_inode_at(
+    link_inode_at_with_effect(
         fs,
         block_dev,
         LinkEntryRequest {
@@ -137,6 +150,7 @@ pub fn link<B: BlockIo>(
             name,
             target,
         },
-    )?;
+    )
+    .completion?;
     Ok(())
 }

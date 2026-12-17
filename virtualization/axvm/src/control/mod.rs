@@ -67,12 +67,14 @@ struct RunState {
     revision: MemoryRevision,
     decode: Arc<DecodeMemory>,
     participants: BTreeMap<usize, Participant>,
+    exclusive_cpus: Vec<Option<crate::host::task::ExclusiveCpuLease>>,
     cancelled_startups: Vec<(usize, Box<crate::runtime::vcpus::PreparedVcpuThread>)>,
     startup_replies: BTreeMap<usize, StartupReply>,
     activations: Vec<u64>,
     joined_activations: Vec<u64>,
     topology: Vec<(usize, u64)>,
     failure: Option<AxVmError>,
+    retained_halt_started: bool,
     pending_memory: Option<memory::PreparedMemoryUpdate>,
     memory_operation: Option<OperationId>,
     retired_entries: u64,
@@ -153,10 +155,10 @@ struct Owner {
     current_operation: Option<OperationId>,
     last_failure: Option<AxVmError>,
     last_stop_reason: Option<crate::StopReason>,
+    run_retirement: Option<crate::RunRetirement>,
     deferred: VecDeque<Command>,
     guest_stop: Option<RunId>,
     preparing_ports: Option<Arc<DevicePorts>>,
-    ivc_bindings: Vec<crate::runtime::ivc::IvcBinding>,
     cpu_freq_backend: Option<Arc<dyn crate::GuestCpuFreqBackend>>,
 }
 
@@ -182,7 +184,7 @@ pub(crate) fn run(
         Arc::downgrade(&shared),
         plan.cpu_freq_backend.clone(),
     );
-    let vm = match AxVM::new(plan.config, ports.access_ports()) {
+    let vm = match AxVM::new(shared.key(), plan.config, ports.access_ports()) {
         Ok(vm) => vm,
         Err(error) => {
             // The port bound this first run generation before AxVM accepted
@@ -208,10 +210,10 @@ pub(crate) fn run(
         current_operation: Some(creation.id()),
         last_failure: None,
         last_stop_reason: None,
+        run_retirement: None,
         deferred: VecDeque::new(),
         guest_stop: None,
         preparing_ports: Some(ports.clone()),
-        ivc_bindings: Vec::new(),
         cpu_freq_backend: plan.cpu_freq_backend,
     };
     match owner.prepare_run(first_run, signals, ports) {
@@ -239,7 +241,7 @@ pub(crate) fn run(
                         owner.guest_stop = None;
                         drop(observer);
                         completion.accept();
-                        let result = owner.stop(completion.id());
+                        let result = owner.shutdown_run(completion.id()).map(|_| ());
                         owner.finish(result, completion);
                     }
                     Err(error) => {
@@ -274,15 +276,12 @@ pub(crate) fn run(
 
 impl Owner {
     fn command(&mut self, command: Command, exit: &ControlExit) -> bool {
-        // Reject before accepting a stop/reset/delete or replying to a guest
-        // reset. A policy refusal must not close admission or retire producers.
+        // Reject management requests before changing a live DMA owner's state.
+        // Nonreturning guest resets instead stop execution and retain backing.
         if matches!(
             &command,
-            Command::Stop(..)
-                | Command::Reset(..)
-                | Command::GuestReset { .. }
-                | Command::Destroy(..)
-        ) && let Err(error) = self.require_stop_supported()
+            Command::Stop(..) | Command::Reset(..) | Command::Destroy(..)
+        ) && let Err(error) = self.require_host_dma_quiescence()
         {
             command.reject(error);
             return false;
@@ -344,8 +343,14 @@ impl Owner {
                 } else {
                     // A reset guest must leave before stop can join it. Reply
                     // only after this FIFO command validates the original run.
+                    self.last_stop_reason = Some(crate::StopReason::GuestReset);
                     completion.finish(Ok(0));
-                    let result = self.stop(operation).and_then(|()| self.start(operation));
+                    let result =
+                        self.shutdown_run(operation)
+                            .and_then(|retirement| match retirement {
+                                crate::RunRetirement::Released => self.start(operation).map(|_| ()),
+                                crate::RunRetirement::Retained { .. } => Ok(()),
+                            });
                     if let Err(error) = result {
                         self.last_failure = Some(error);
                     }

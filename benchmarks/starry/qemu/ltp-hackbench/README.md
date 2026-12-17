@@ -1,9 +1,8 @@
 # LTP hackbench nightly benchmark
 
-这个目录只保存 LTP `hackbench` 的 nightly benchmark 变体：`qemu-x86_64-benchmark.toml`
-要求 `--benchmark` 模式，`prebuild.sh`、affinity helper 和 runner 随 benchmark 一起自包含，
-不依赖 `apps/starry` 下的 smoke 用例。功能 smoke 仍位于
-`apps/starry/qemu/ltp-hackbench`，测量协议和输出 marker 见该目录的 README。
+`qemu-x86_64-benchmark.toml` 在客机中执行 `/usr/bin/ltp-hackbench-run benchmark`。
+本目录的 `prebuild.sh` 构建 affinity helper 并安装 runner。
+功能 smoke、采样协议和输出标记见 [hackbench 应用说明](../../../../apps/starry/qemu/ltp-hackbench/README.md)。
 
 ```bash
 cargo xtask starry app qemu \
@@ -11,3 +10,16 @@ cargo xtask starry app qemu \
   --arch x86_64 \
   --qemu-config qemu-x86_64-benchmark.toml
 ```
+
+## 2026-12-11 验证
+
+在 `dev dec1a7f9573` 上使用 QEMU 11.1.1、x86_64 MTTCG、4 vCPU、512 MiB
+和 LTP 20260529。默认 `groups=1`、`loops=1000`、`rounds=5`，
+完成 4 次预热和 20 个正式样本，4 组结果均已输出，xtask 退出码为 0。
+
+| 模式 | 1 vCPU 中位耗时（秒） | 4 vCPU 中位耗时（秒） |
+| --- | ---: | ---: |
+| 进程 | 26.143 | 11.719 |
+| 线程 | 12.099 | 6.267 |
+
+这些耗时对应本次 QEMU 运行。结果表明默认工作负载完整结束。

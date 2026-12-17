@@ -121,6 +121,46 @@ fn owner_extra_mmio_is_scoped_and_uses_global_allocation_state() {
 }
 
 #[test]
+fn owner_mmio_exclusions_only_move_that_owners_automatic_allocation() {
+    let host = DeviceNodeId::new("host").unwrap();
+    let mut pools = ResourcePools::new();
+    pools.add_auto_mmio(0x1000..0x1200).unwrap();
+    pools
+        .add_auto_mmio_exclusion_for_owner(&host, 0x1000..0x1080)
+        .unwrap();
+
+    let plan = VmResourcePlanner::new(pools)
+        .plan([
+            DevicePlanRequest::new(
+                "host",
+                DeviceRequirements::new()
+                    .with_mmio(slot("registers"), 0x80, 0x80, ResourceRequest::Auto)
+                    .unwrap(),
+            )
+            .unwrap(),
+            DevicePlanRequest::new(
+                "z-ordinary",
+                DeviceRequirements::new()
+                    .with_mmio(slot("registers"), 0x80, 0x80, ResourceRequest::Auto)
+                    .unwrap(),
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+
+    assert_eq!(
+        plan.resources("host").unwrap().mmio(&slot("registers")),
+        Ok((0x1080, 0x80))
+    );
+    assert_eq!(
+        plan.resources("z-ordinary")
+            .unwrap()
+            .mmio(&slot("registers")),
+        Ok((0x1000, 0x80))
+    );
+}
+
+#[test]
 fn fixed_mmio_still_conflicts_with_reserved_guest_memory() {
     let mut pools = ResourcePools::new();
     pools.allow_fixed_mmio(0x8000_0000..0x8000_1000).unwrap();
@@ -253,7 +293,7 @@ fn fixed_wired_irq_outside_controller_domain_is_rejected() {
     let controller = InterruptControllerId::new(0);
     let error = VmResourcePlanner::new(irq_pools(&[controller]))
         .plan([fixed_irq_request(
-            "ivc0",
+            "sensor0",
             controller,
             ControllerInputId::new(160),
             InterruptTrigger::EdgeTriggered,
@@ -267,7 +307,7 @@ fn fixed_wired_irq_outside_controller_domain_is_rejected() {
             namespace: ResourceNamespace::ControllerInput(found),
             requester,
             ..
-        } if found == controller && requester == "ivc0"
+        } if found == controller && requester == "sensor0"
     ));
 }
 

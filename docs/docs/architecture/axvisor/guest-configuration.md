@@ -84,8 +84,11 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 | `cpu_num` | 非负整数 | `0` | vCPU 数量 |
 | `phys_cpu_ids` | 整数数组或省略 | `None` | 配置 `phys_cpu_sets` 时表示各 vCPU 对客户机暴露的 ID；未配置时同时作为宿主 FDT CPU selector 与客户机 ID |
 | `phys_cpu_sets` | 整数数组或省略 | `None` | 按数组位置给出各 vCPU 的最终宿主 pCPU affinity 位图；在 FDT-backed AArch64/RISC-V 路径中必须与 `phys_cpu_ids` 等长且每项只选择一个宿主 pCPU |
+| `exclusive_vcpus` | 非负整数数组 | 空数组 | 选择从零开始编号的 vCPU，为每个 vCPU 申请一个宿主 CPU 租约 |
 
 `phys_cpu_ids` 和 `phys_cpu_sets` 是 CPU selector，不是设备资源。当显式提供 `phys_cpu_sets` 时，FDT-backed AArch64/RISC-V 的 boot prepare 要求同时提供等长的 `phys_cpu_ids`；每个 mask 必须非零、落在宿主 CPU 位宽内并且只包含一个 bit，否则返回 `InvalidInput`。此模式下 `phys_cpu_ids` 只表达客户机可见的 vCPU ID，不要求该 ID 出现在宿主 FDT；缺失的 CPU 节点由 `FdtTree::ensure_guest_cpu_nodes()` 克隆并写入客户机 `reg`。未提供 `phys_cpu_sets` 时，`phys_cpu_ids` 仍按宿主 FDT CPU 节点解析并转换为单核 affinity。`PhysCpuList` 对 `cpu_num` 与数组长度的通用日志和缺省行为保持不变，配置方仍应主动保证 vCPU 数量与数组一致。
+
+`VcpuPlacement::plan()` 校验每个独占 vCPU 都绑定到 `runtime.exclusive_cpu_pool` 中单独的逻辑 CPU。省略 CPU 亲和性时，共享 vCPU 使用可用的共享 CPU 集。AxVM 启动时一次申请所有租约，停机并完成线程和中断清理后释放。AArch64 独占 vCPU 在 GICv3 具备映射条件时使用硬件辅助的定时器投递。GICv2 使用软件投递。
 
 默认 `console0` 模拟宿主调试串口的型号、地址、中断和固件身份：AArch64/RISC-V 从宿主 FDT 中选定的控制台读取，x86/LoongArch 从 ACPI SPCR 读取。没有选定串口时使用 machine profile 的固定资源；已经选定但描述无效时直接报错。镜像需要固定串口地址时，可在 `[[devices.virtual]]` 的串口 model 下指定 `address`。例如 Orange Pi 5 Plus 上使用 QEMU PL011 地址的 Linux 客户机配置 `model = "pl011-mmio"` 和 `address = 0x09000000`；此时串口地址优先于宿主，中断自动分配，固件描述使用最终资源。
 
@@ -199,38 +202,18 @@ lpi_id
 
 这里没有 `msi_*` 通配规则；只有列表中的 `msi_device_id` 和 `msi_event_id` 会作为框架资源键被拒绝。资源如何从 Machine、host 固件和规划器产生，见 [Machine 与资源规划架构](./machine-profile.md)。
 
-### 3.6 完整示例
+### 3.6 共享内存设备示例
 
-下面的请求使用默认 catalog 已注册的 `ivc-channel`。示例没有给设备填写地址或中断：
+四端 QEMU 用例在每台客户机的清单中各声明一个 `ivshmem-pci` 端点。四端使用同一 `group_id`、`max_peers` 和 `output_size`，分别取 `peer_id` 0 至 3。以下是 ArceOS 客户机的设备条目，PCI 地址和 MSI-X 由设备图规划。[完整清单](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix/configs/peer-0.toml)
 
 ```toml
-[base]
-id = 1
-name = "linux"
-guest_type = "passthrough"
-cpu_num = 1
-phys_cpu_sets = [1]
-
-[kernel]
-entry_point = 0x4008_0000
-kernel_path = "/guest/linux/Image"
-kernel_load_addr = 0x4008_0000
-cmdline = "console=ttyAMA0"
-memory_regions = [
-  [0x4000_0000, 0x4000_0000, 0x7, 0],
-]
-
-[devices]
-passthrough = [
-  { path = "/soc/virtio_mmio@10001000" },
-]
-disabled = [
-  { path = "/pcie@10000000" },
-]
-
 [[devices.virtual]]
-id = "ivc0"
-model = "ivc-channel"
+id = "ivshmem0"
+model = "ivshmem-pci"
+group_id = 9
+peer_id = 0
+max_peers = 4
+output_size = 0x18000
 ```
 
 已注册 model 及其 options 见 [Axvisor 模拟设备框架](./emulated-devices.md)。未注册 model 仍能通过 TOML 解析和配置校验，但会在 `ConfiguredDeviceCatalog::instantiate_node()` 返回 `UnknownVirtualDeviceModel`。
@@ -277,8 +260,8 @@ CPU selector 与 `cpu_num` 的通用长度不一致仍不在表中作为统一�
 | 测试位置 | 覆盖内容 |
 | --- | --- |
 | `virtualization/axvmconfig/src/test.rs` | 三段顶层 schema、内存映射反序列化、用户内存区域计数、开放 options、重复 ID、精确资源键拒绝、物理 selector、旧字段拒绝、canonical 序列化不输出 `vm_type`、JSON Schema 和启动错误类型 |
-| `virtualization/test_crates/virtualization-tests/tests/configured_device_graph.rs` | 自定义注册项、`ConfiguredDeviceCatalog::instantiate_node()`、IVC 请求、未知 model、非法/未知 options，以及请求到设备图和运行时资源的一致性 |
-| `virtualization/axvm/src/configured/append.rs` 内单元测试 | `console0` 串口覆盖与额外串口的确定性资源规划；IVC 与默认串口共同装配，以及 IVC 的 MMIO、通知 IRQ 和运行时 binding |
+| `virtualization/test_crates/virtualization-tests/tests/configured_device_graph.rs` | 自定义注册项、`ConfiguredDeviceCatalog::instantiate_node()`、未知 model、非法/未知 options，以及请求到设备图和运行时资源的一致性 |
+| `virtualization/axvm/src/configured/append.rs` 内单元测试 | `console0` 串口覆盖与额外串口的确定性资源规划 |
 | `os/axvisor/src/config.rs` 内单元测试 | boot prepare 增补内存后同步回 `AxVMConfig` 的应用层边界 |
 
 修改持久化字段、兼容规则或设备请求格式后，至少运行：

@@ -82,6 +82,126 @@ static void check_xattr_copy_up(const char *base, const char *mountpoint, const 
             "remove overlay upper and work files");
 }
 
+static void check_nested_copy_up(const char *base, const char *mountpoint, const char *lower)
+{
+    char upper[128], work[128], options[512];
+    snprintf(upper, sizeof upper, "%s/nested-upper", base);
+    snprintf(work, sizeof work, "%s/nested-work", base);
+    snprintf(options, sizeof options, "lowerdir=%s/lo\\:wer\\,layer,upperdir=%s,workdir=%s",
+            base, upper, work);
+    require(mkdir(upper, 0700) == 0 && mkdir(work, 0700) == 0,
+            "create nested copy-up upper and work directories");
+    int lower_dir = open(lower, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    require(lower_dir >= 0, "open native lower directory");
+    require(mkdirat(lower_dir, "sub", 0755) == 0, "create lower-only directory");
+
+    require(mount("overlay", mountpoint, "overlay", 0, options) == 0,
+            "mount overlay with a lower-only child directory");
+    int merged = open(mountpoint, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    require(merged >= 0, "open merged root");
+    int held = openat(merged, "sub", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    require(held >= 0, "open lower-only child through overlay");
+    struct stat before, after;
+    require(fstat(held, &before) == 0, "stat held lower-only directory");
+    require(fchmod(held, 0700) == 0, "copy up the held directory on chmod");
+    require(fstat(held, &after) == 0 && after.st_ino == before.st_ino &&
+                (after.st_mode & 0777) == 0700,
+            "the held directory keeps its inode and uses the updated upper mode");
+
+    int upper_dir = open(upper, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    require(upper_dir >= 0, "open native upper directory");
+    require(fstatat(upper_dir, "sub", &after, 0) == 0 && (after.st_mode & 0777) == 0700,
+            "chmod materializes and changes the native upper");
+    require(fstatat(lower_dir, "sub", &after, 0) == 0 && (after.st_mode & 0777) == 0755,
+            "copy-up does not change the native lower");
+    close(held);
+    close(merged);
+    require(umount(mountpoint) == 0, "unmount nested copy-up overlay");
+    require(unlinkat(upper_dir, "sub", AT_REMOVEDIR) == 0 &&
+                unlinkat(lower_dir, "sub", AT_REMOVEDIR) == 0,
+            "remove nested copy-up directories");
+    close(upper_dir);
+    close(lower_dir);
+    require(rmdir(upper) == 0 && rmdir(work) == 0, "remove nested upper and work");
+}
+
+static void check_partial_whiteout_effects(const char *base, const char *mountpoint,
+                                           const char *lower)
+{
+    char quota[128], upper[160], work[160], options[512];
+    snprintf(quota, sizeof quota, "%s/quota", base);
+    snprintf(upper, sizeof upper, "%s/upper", quota);
+    snprintf(work, sizeof work, "%s/work", quota);
+    snprintf(options, sizeof options, "lowerdir=%s/lo\\:wer\\,layer,upperdir=%s,workdir=%s",
+            base, upper, work);
+    require(mkdir(quota, 0700) == 0 &&
+                mount("tmpfs", quota, "tmpfs", 0, "nr_inodes=5") == 0,
+            "mount a quota-limited overlay upper");
+    require(mkdir(upper, 0700) == 0 && mkdir(work, 0700) == 0,
+            "create quota upper and work");
+    int native = open(upper, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int low = open(lower, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    require(native >= 0 && low >= 0, "open native layer directories");
+    int old = openat(native, "target", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    require(old >= 0 && write(old, "old", 3) == 3, "seed the upper target");
+    close(old);
+
+    require(mount("overlay", mountpoint, "overlay", 0, options) == 0,
+            "mount overlay for partial whiteout effects");
+    int merged = open(mountpoint, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    require(merged >= 0, "open quota-limited merged view");
+    int source = openat(merged, "payload", O_RDWR | O_CLOEXEC);
+    int target = openat(merged, "target", O_RDONLY | O_CLOEXEC);
+    require(source >= 0 && target >= 0, "retain source and target before replacement");
+    require(syscall(SYS_renameat2, merged, "payload", merged, "target", 0) == -1 &&
+                errno == ENOSPC,
+            "rename moves the upper but cannot allocate its source whiteout");
+    int exposed = openat(merged, "payload", O_RDONLY | O_CLOEXEC);
+    int moved = openat(merged, "target", O_RDONLY | O_CLOEXEC);
+    require(exposed >= 0 && moved >= 0, "look up the exposed lower and moved source");
+    char bytes[8];
+    require(pwrite(source, "move!", 5, 0) == 5 &&
+                pread(moved, bytes, sizeof bytes, 0) == 5 && !memcmp(bytes, "move!", 5),
+            "target follows the original source object");
+    require(pread(exposed, bytes, sizeof bytes, 0) == 5 && !memcmp(bytes, "lower", 5),
+            "revealed lower is distinct from the promoted old source");
+    require(pread(target, bytes, sizeof bytes, 0) == 3 && !memcmp(bytes, "old", 3),
+            "replaced target fd retains its old object");
+    close(exposed);
+    close(moved);
+    close(source);
+    close(target);
+    require(unlinkat(native, "target", 0) == 0, "unlink the moved upper file natively");
+    struct stat missing;
+    require(fstatat(merged, "target", &missing, 0) == -1 && errno == ENOENT,
+            "revalidate the merged cache after native removal");
+
+    require(mkdirat(low, "sub", 0755) == 0 && mkdirat(native, "sub", 0700) == 0,
+            "make a merged empty directory over a lower directory");
+    int spare = openat(native, "spare", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    require(spare >= 0, "exhaust remaining upper inode");
+    close(spare);
+    int dir = openat(merged, "sub", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    require(dir >= 0, "retain empty merged directory");
+    require(unlinkat(merged, "sub", AT_REMOVEDIR) == -1 && errno == ENOSPC,
+            "rmdir removes upper but fails to install its whiteout");
+    exposed = openat(merged, "sub", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    struct stat before, after;
+    require(exposed >= 0 && fstat(dir, &before) == 0 && fstat(exposed, &after) == 0 &&
+                before.st_ino != after.st_ino && (before.st_mode & 0777) == 0700 &&
+                (after.st_mode & 0777) == 0755,
+            "rmdir exposes a new lower binding and retains the removed directory");
+    close(dir);
+    close(exposed);
+    close(merged);
+    require(umount(mountpoint) == 0, "unmount partial-effect overlay");
+    require(unlinkat(native, "spare", 0) == 0 && unlinkat(low, "sub", AT_REMOVEDIR) == 0,
+            "clean up native layer fixtures");
+    close(native);
+    close(low);
+    require(umount(quota) == 0 && rmdir(quota) == 0, "unmount quota upper");
+}
+
 int main(void)
 {
     char base[] = "/overlay-mount-XXXXXX";
@@ -118,6 +238,8 @@ int main(void)
     check_mount(upper);
 
     check_xattr_copy_up(base, upper, payload);
+    check_nested_copy_up(base, upper, lower);
+    check_partial_whiteout_effects(base, upper, lower);
 
     require(unlink(payload) == 0 && rmdir(lower) == 0 &&
                 rmdir(upper) == 0 && rmdir(base) == 0,

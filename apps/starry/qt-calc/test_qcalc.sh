@@ -183,6 +183,10 @@ cat /tmp/qt_err.log 2>/dev/null | head -30
 echo "QT_CALC_DIAG === Qt stdout ==="
 cat /tmp/qt_stdout.log 2>/dev/null | head -10
 
+if grep -Fq 'Fontconfig error: Cannot load default config file' /tmp/qt_err.log; then
+    fail "Fontconfig could not load its default configuration"
+fi
+
 # Check exit code — 0 (normal), 124 (timeout), 143 (SIGTERM) all indicate the
 # app ran and displayed without crashing for the full test window.
 if [ "$calc_exit_code" -eq 0 ] || [ "$calc_exit_code" -eq 124 ] || [ "$calc_exit_code" -eq 143 ]; then

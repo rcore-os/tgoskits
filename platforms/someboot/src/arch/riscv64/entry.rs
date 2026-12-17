@@ -8,6 +8,8 @@ const RISCV_LINUX_IMAGE_VERSION: usize = 0x0000_0002;
 const RISCV_LINUX_IMAGE_MAGIC: usize = 0x0056_4353_4952;
 const RISCV_LINUX_IMAGE_MAGIC2: usize = 0x0543_5352;
 
+const SSTATUS_FS_DIRTY: usize = 0b11 << 13;
+
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".head.text")]
@@ -44,9 +46,22 @@ pub unsafe extern "C" fn _head() -> ! {
     )
 }
 
+/// Enters the primary kernel using the RISC-V direct boot ABI.
+///
+/// # Safety
+/// The hart must enter in supervisor mode with paging and interrupts disabled
+/// and support the image's target ISA. The kernel image and its startup stack
+/// must be mapped by physical address, as must the FDT addressed by `_fdt_addr`.
 #[unsafe(naked)]
 pub unsafe extern "C" fn kernel_entry(_hart_id: usize, _fdt_addr: usize) -> ! {
     naked_asm!(
+        // A previous kernel can leave FS Off. The hard-float target can emit
+        // FP instructions as soon as we enter Rust, before runtime CPU setup.
+        ".if {has_fp}",
+        "li t0, {sstatus_fs_dirty}",
+        "csrs sstatus, t0",
+        "csrwi fcsr, 0",
+        ".endif",
         ".option push",
         ".option norelax",
         "lla gp, __global_pointer$",
@@ -70,6 +85,8 @@ pub unsafe extern "C" fn kernel_entry(_hart_id: usize, _fdt_addr: usize) -> ! {
         "mv a0, t2",
         "lla t1, {primary_head_entry}",
         "jr t1",
+        has_fp = const cfg!(target_feature = "f") as u8,
+        sstatus_fs_dirty = const SSTATUS_FS_DIRTY,
         primary_head_entry = sym primary_head_entry,
         abi_magic = const super::boot::ABI_MAGIC_VALUE,
         abi_version = const super::boot::ABI_VERSION_VALUE,
@@ -101,15 +118,30 @@ fn primary_entry(fdt_addr: usize) -> ! {
     <<super::Arch as crate::ArchTrait>::Console as crate::console::ArchConsoleOps>::init();
     println!("RISC-V64 SBI kernel entry.");
 
-    let kernel_code_start_lma = ext_sym_addr!(_head);
-    let kernel_code_end_lma = ext_sym_addr!(__kernel_code_end);
+    primary_init()
+}
 
-    crate::entry::primary_init_early(PrimaryCpuInitInfo {
-        kernel_start: kernel_code_start_lma.into(),
-        kernel_end: kernel_code_end_lma.into(),
+#[cfg(efi)]
+pub(super) fn enter_after_efi_exit(plan: crate::entry::PrimaryBootPlan) -> ! {
+    let _ = super::sbi::set_timer(u64::MAX);
+    <<super::Arch as crate::ArchTrait>::Console as crate::console::ArchConsoleOps>::init();
+    let memory = crate::entry::execute_primary(plan);
+    super::initialize_timebase();
+    super::paging::enable_mmu(memory)
+}
+
+fn primary_init() -> ! {
+    let memory = crate::entry::primary_init_early(primary_init_info());
+    super::initialize_timebase();
+    super::paging::enable_mmu(memory)
+}
+
+pub(super) fn primary_init_info() -> PrimaryCpuInitInfo {
+    PrimaryCpuInitInfo {
+        kernel_start: ext_sym_addr!(_head).into(),
+        kernel_end: ext_sym_addr!(__kernel_code_end).into(),
         kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
-    });
-    super::paging::enable_mmu()
+    }
 }
 
 /// Re-establishes the standard global pointer after entering the high virtual

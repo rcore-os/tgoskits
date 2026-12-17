@@ -26,8 +26,8 @@ mod routing;
 pub(crate) use cleanup::PciBindingLease;
 pub use cleanup::PciRootBindingKey;
 pub use endpoint::{
-    EndpointIrqTransitionPermit, PciBarAccess, PciCommandRevision, PciCommandState,
-    PciConfigReadEffect, PciConfigWriteEffect, PciEndpointContext, PciFunction,
+    BarAssignment, EndpointIrqTransitionPermit, PciBarAccess, PciBarRevision, PciCommandRevision,
+    PciCommandState, PciConfigReadEffect, PciConfigWriteEffect, PciEndpointContext, PciFunction,
 };
 pub use lifecycle::PciRootBinding;
 use lifecycle::PendingIrqWithdrawal;
@@ -43,9 +43,19 @@ use routing::{EndpointAdmission, EndpointBindingGeneration, EndpointRouter, Rout
 static ORPHANED_IRQ_WITHDRAWALS: Mutex<Vec<PendingIrqWithdrawal>> = Mutex::new(Vec::new());
 
 pub(super) fn pci_config_error(error: super::PciError) -> DeviceError {
-    DeviceError::InvalidInput {
-        operation: "access PCI configuration",
-        detail: alloc::format!("{error}"),
+    match error {
+        super::PciError::ConfigTransitionInProgress { function } => DeviceError::ResourceBusy {
+            operation: "access PCI configuration",
+            resource: alloc::format!("function {function} configuration transition"),
+        },
+        super::PciError::ConfigTransitionExpired { function } => DeviceError::InvalidState {
+            operation: "commit PCI configuration transition",
+            detail: alloc::format!("function {function} configuration transition expired"),
+        },
+        error => DeviceError::InvalidInput {
+            operation: "access PCI configuration",
+            detail: alloc::format!("{error}"),
+        },
     }
 }
 

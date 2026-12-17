@@ -6,9 +6,11 @@ mod action;
 mod descriptor;
 mod lock;
 mod registry;
+mod threaded;
 mod types;
 
-pub use registry::Registry;
+pub use registry::{Registry, ThreadedIrq, ThreadedRoute};
+pub use threaded::DeferredActivation;
 pub use types::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, AutoEnable, BoxedIrqHandler,
     ConcurrentBoxedIrqHandler, CpuId, CpuMask, CpuMaskIter, HwIrq, IrqAffinity, IrqContext,
