@@ -78,7 +78,6 @@ MAIN_PLAN_MANIFESTS = (
 )
 
 SUPPORTED_PHASES = {"static", "test", "starry_apps", "benchmark", "nightly"}
-SUPPORTED_PREFLIGHTS = {"none", "qemu-user", "full"}
 TEST_GROUP_OUTPUT_PREFIXES = {
     "Workspace": "workspace",
     "ArceOS": "arceos",
@@ -96,6 +95,7 @@ TOP_LEVEL_FIELDS = {
     "phase",
     "group",
     "default_runner",
+    "defaults",
     "check",
 }
 CHECK_FIELDS = {
@@ -116,22 +116,21 @@ CHECK_FIELDS = {
     "upload_xtask_bin_artifact",
     "download_xtask_bin_artifact",
     "xtask_bin_artifact_name",
-    "container_preflight",
     "node_version",
-    "requires_mkimage",
     "events",
     "enable_boolean_input",
     "impact_targets",
     "impact_packages",
+    "impact_paths",
     "pull_request_command",
     "suite",
 }
 REQUIRED_CHECK_FIELDS = {"id", "name", "command"}
+DEFAULTABLE_CHECK_FIELDS = CHECK_FIELDS - REQUIRED_CHECK_FIELDS - {"suite"}
 BOOLEAN_CHECK_FIELDS = {
     "upload_xtask_bin_artifact",
     "download_xtask_bin_artifact",
     "wifi_secrets",
-    "requires_mkimage",
 }
 
 
@@ -189,10 +188,22 @@ def load_catalog(
             raise PlanError(
                 f"{manifest} references unknown default_runner '{default_runner}'"
             )
+        manifest_defaults = document.get("defaults", {})
+        if not isinstance(manifest_defaults, dict):
+            raise PlanError(f"{manifest} defaults must be a table")
+        unknown_default_fields = set(manifest_defaults) - DEFAULTABLE_CHECK_FIELDS
+        if unknown_default_fields:
+            raise PlanError(
+                f"{manifest} defaults has unsupported fields: "
+                f"{sorted(unknown_default_fields)}"
+            )
         for index, raw_check in enumerate(document["check"], start=1):
             location = f"{manifest}:{index}"
+            if not isinstance(raw_check, dict):
+                raise PlanError(f"{location} must be a table")
+            merged_raw = {**manifest_defaults, **raw_check}
             check = _validate_check(
-                raw_check,
+                merged_raw,
                 location,
                 runner_profiles,
                 default_runner,
@@ -562,10 +573,6 @@ def _validate_check(
             f"{location} fetch_depth must be 'full', 'incremental', or a non-negative integer"
         )
 
-    preflight = check.get("container_preflight")
-    if preflight is not None and preflight not in SUPPORTED_PREFLIGHTS:
-        raise PlanError(f"{location} has an unsupported container_preflight")
-
     events = check.get("events")
     if events is not None and (
         not isinstance(events, list)
@@ -625,6 +632,16 @@ def _validate_check(
     impact_packages = check.get("impact_packages")
     if impact_packages is not None:
         _validate_string_array(impact_packages, "impact_packages", location)
+
+    impact_paths = check.get("impact_paths")
+    if impact_paths is not None:
+        _validate_string_array(impact_paths, "impact_paths", location)
+        for raw_path in impact_paths:
+            path = Path(raw_path)
+            if path.is_absolute() or ".." in path.parts:
+                raise PlanError(
+                    f"{location} impact_paths must use relative repository paths: {raw_path}"
+                )
 
     pull_request_command = check.get("pull_request_command")
     if pull_request_command is not None and (
@@ -945,7 +962,14 @@ def _matches_impact(check: dict[str, Any], context: PlanContext) -> bool:
 
     impact_targets = set(check.get("impact_targets", ()))
     impact_packages = set(check.get("impact_packages", ()))
-    if not impact_targets and not impact_packages:
+    impact_paths = tuple(Path(path) for path in check.get("impact_paths", ()))
+    if not impact_targets and not impact_packages and not impact_paths:
+        return True
+    if impact_paths and any(
+        Path(changed) == prefix or prefix in Path(changed).parents
+        for changed in impact.changed_paths
+        for prefix in impact_paths
+    ):
         return True
 
     if any(
@@ -1027,9 +1051,6 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
             raise PlanError("CI_INCREMENTAL_FETCH_DEPTH must be a positive integer")
 
     container_image = _container_image(environment, context.repository)
-    preflight = check.get("container_preflight")
-    if preflight is None:
-        preflight = "full" if container_image else "none"
 
     download_xtask = check.get("download_xtask_bin_artifact", False)
     if fallback and check["phase"] == "test":
@@ -1047,8 +1068,6 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
         "runs_on": runs_on,
         "allow_fork_pull_request": check.get("allow_fork_pull_request", False),
         "container_image": container_image,
-        "container_preflight": preflight,
-        "requires_mkimage": check.get("requires_mkimage", False),
         "command": command.strip(),
         "cache_key": check.get("cache_key", ""),
         "node_version": check.get("node_version", ""),
@@ -1100,6 +1119,7 @@ def render_runner_summary(
     lines = [
         "### Runner allocation",
         "",
+        f"- Event: `{context.event_name}` (`{context.repository}`, head `{context.head_repository or context.repository}`)",
         f"- Self-hosted checks selected: {len(self_hosted_rows)}",
         f"- GitHub-hosted checks selected: {len(rows) - len(self_hosted_rows)}",
     ]

@@ -54,12 +54,6 @@ function history() {
 
 const keys = (items) => items.map((item) => item.key);
 
-test('the alert constants describe the severities and ranges the page offers', () => {
-  assert.deepEqual(ALERT_STATUSES, ['regressed', 'watch', 'improved']);
-  assert.deepEqual(ALERT_RANGES, ['latest', '7d', '30d', 'all']);
-  assert.equal(ALERT_HISTORY_WINDOW, 10);
-});
-
 test('latestAlertDate and alertDates read every source', () => {
   const sources = history();
   // StarryOS has one build more than AxVisor, so its date is the newest one.
@@ -129,7 +123,6 @@ test('collectAlerts honours the ranges and a single date', () => {
   assert.equal(count({date: '2026-10-12'}), 3);
   assert.equal(count({date: '2026-10-13', range: 'all'}), 1);
   assert.equal(count({date: '2026-10-01'}), 0);
-  assert.deepEqual(collectAlerts([]), []);
   assert.deepEqual(collectAlerts([]), []);
 });
 

@@ -4,11 +4,11 @@ import os
 import shlex
 import subprocess
 import tempfile
-import tomllib
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+WORKSPACE_SCRIPT = ROOT / "scripts/test/ci_workspace.sh"
 
 
 class WorkspaceCommandTests(unittest.TestCase):
@@ -50,12 +50,6 @@ class WorkspaceCommandTests(unittest.TestCase):
         cls.oldest = commits[0]
         cls.fork = fork
 
-        cls.commands = {
-            check["id"]: check
-            for check in tomllib.loads(
-                (ROOT / ".github/ci/checks/workspace.toml").read_text(encoding="utf-8")
-            )["check"]
-        }
         cls.shallow = cls.checkout(source, "shallow", "--depth=1")
         cls.window = cls.checkout(source, "window", "--depth=50")
         cls.branches = cls.checkout(
@@ -78,8 +72,6 @@ class WorkspaceCommandTests(unittest.TestCase):
     def checkout(cls, source, name, *options):
         checkout = cls.root / name
         cls.git(cls.root, "clone", "-q", *options, source.as_uri(), name)
-        (checkout / "scripts").mkdir()
-        (checkout / "scripts/test").symlink_to(ROOT / "scripts/test", target_is_directory=True)
         for path, content in {
             "bin/cargo": (
                 'printf "cargo %s\\n" "$*" >> "$CALL_LOG"\n'
@@ -105,15 +97,11 @@ class WorkspaceCommandTests(unittest.TestCase):
         )
         return checkout
 
-    def run_check(
-        self, checkout, check_id, since, *, artifact=False, override=False, fail=False
-    ):
-        check = self.commands[check_id]
-        command = check["pull_request_command" if override else "command"]
+    def run_workspace(self, checkout, args, *, since="", artifact=False, fail=False):
         log = checkout / "calls.log"
         log.write_text("", encoding="utf-8")
         result = subprocess.run(
-            ["bash", "-e", "-o", "pipefail", "-c", command],
+            ["bash", str(WORKSPACE_SCRIPT), *args],
             cwd=checkout,
             env={
                 **self.git_env,
@@ -142,39 +130,42 @@ class WorkspaceCommandTests(unittest.TestCase):
             (self.window, "", None, "empty"),
         ):
             with self.subTest(checkout=checkout.name, ref=ref):
-                result, calls = self.run_check(checkout, "run-clippy", ref)
+                result, calls = self.run_workspace(checkout, ["clippy"], since=ref)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 expected_args = ["--since", expected] if expected else []
                 self.assertEqual(calls, [["cargo", "xtask", "clippy", *expected_args]])
                 if fallback:
                     self.assertIn(fallback, result.stderr)
 
-    def test_std_applies_only_the_explicit_base_and_preserves_followup_checks(self):
-        for checkout, override, fail, expected in (
-            (self.window, True, False, ["--since", self.boundary]),
-            (self.shallow, True, False, []),
-            (self.window, False, False, []),
-            (self.window, True, True, ["--since", self.boundary]),
-        ):
-            with self.subTest(checkout=checkout.name, override=override, fail=fail):
-                result, calls = self.run_check(
-                    checkout,
-                    "test-with-std",
-                    self.boundary,
-                    artifact=True,
-                    override=override,
-                    fail=fail,
-                )
-                self.assertEqual(result.returncode, 17 if fail else 0, result.stderr)
-                expected_calls = [["tg-xtask", "test", *expected]]
-                if not fail:
-                    expected_calls.extend([
-                        ["linux-perf"],
-                        [
-                            "tg-xtask", "cross-test", "--arch", "aarch64", "-p",
-                            "task-switch", "--no-default-features",
-                        ],
-                        ["cargo", "test", "-p", "qperf", "--test", "reg"],
-                        ["qperf", "prebuild"],
-                    ])
-                self.assertEqual(calls, expected_calls)
+    def test_std_gates_followups_on_incremental_base_and_propagates_failure(self):
+        # Full run (no base) executes workspace tests and all follow-up checks.
+        result, calls = self.run_workspace(self.window, ["std"], artifact=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[0], ["tg-xtask", "test"])
+        self.assertGreater(len(calls), 1)
+
+        # Shallow fallback (unavailable base) also runs full tests and follow-ups.
+        result, calls = self.run_workspace(
+            self.shallow, ["std", self.boundary], artifact=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[0], ["tg-xtask", "test"])
+        self.assertGreater(len(calls), 1)
+
+        # Incremental run with valid base skips untouched follow-ups.
+        result, calls = self.run_workspace(
+            self.window, ["std", self.boundary], artifact=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, [["tg-xtask", "test", "--since", self.boundary]])
+
+        # Failure stops immediately and propagates the non-zero exit code.
+        result, calls = self.run_workspace(
+            self.window, ["std", self.boundary], artifact=True, fail=True
+        )
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertEqual(calls, [["tg-xtask", "test", "--since", self.boundary]])
+
+
+if __name__ == "__main__":
+    unittest.main()

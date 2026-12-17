@@ -116,6 +116,7 @@ class KtestBoardSuiteTests(unittest.TestCase):
             write_board_case(root, "demo-package", "demo_case")
             check = check_with(board_registration())
 
+            ci_suite.validate_suite_catalog(root, [check])
             selections = ci_suite.resolve_suite_selections(root, [check], [DEMO_BOARD])
 
         self.assertEqual(len(selections), 1)
@@ -136,21 +137,6 @@ class KtestBoardSuiteTests(unittest.TestCase):
         self.assertEqual(len(adjacent), 1)
         self.assertEqual(adjacent[0].row_id, declared[0].row_id)
         self.assertEqual(adjacent[0].source_path, neighbour)
-
-    def test_ktest_owned_case_keeps_the_legacy_board_layout(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            write_board_case(root, "demo-package", "demo_case")
-            check = check_with(board_registration())
-
-            # The `board-*.toml` next to the generated resources still makes the
-            # directory a discoverable AxVisor board case, and the catalog stays
-            # valid because the ktest registration owns that directory.
-            ci_suite.validate_suite_catalog(root, [check])
-            selections = ci_suite.resolve_suite_selections(root, [check], [DEMO_BOARD])
-
-        self.assertEqual(len(selections), 1)
-        self.assertEqual(selections[0].template_id, DEMO_CHECK_ID)
 
     def test_unknown_package_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

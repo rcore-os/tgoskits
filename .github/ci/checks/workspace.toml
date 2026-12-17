@@ -20,11 +20,22 @@ command = "bash scripts/test/ci_workspace.sh std"
 pull_request_command = 'bash scripts/test/ci_workspace.sh std "$SINCE_REF"'
 
 [[check]]
+id = "check-posix-bindings"
+name = "POSIX binding generator ABI"
+impact_packages = ["ax-posix-api"]
+command = "python3 scripts/test/check_posix_bindings.py"
+
+[[check]]
+id = "check-kernel-tls-modes"
+name = "Kernel TLS feature propagation"
+impact_packages = ["cpu-local", "ax-cpu"]
+command = "python3 scripts/test/check_kernel_tls_modes.py"
+
+[[check]]
 id = "test-axbuild-independent"
 name = "axbuild independent package and consumer"
 fetch_depth = "100"
 timeout_minutes = 45
-cache_key = ""
 command = '''
 python3 scripts/test/check_axbuild_independence.py --since "$SINCE_REF"
 '''
@@ -35,6 +46,8 @@ name = "rsext4 fuzz targets build"
 # The fuzz crate has its own workspace, so cargo xtask never builds it.
 # Building the targets keeps them compiling against the rsext4 API; this does not run fuzzing.
 timeout_minutes = 30
+impact_packages = ["rsext4"]
+impact_paths = ["fs/rsext4"]
 command = '''
 cargo build --manifest-path fs/rsext4/fuzz/Cargo.toml --bins
 '''
