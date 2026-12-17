@@ -76,6 +76,7 @@ mod imp {
         fn ioctl(fd: c_int, request: IoctlReq, ...) -> c_int;
         fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
         fn setsid() -> c_int;
+        fn kill(pid: c_int, sig: c_int) -> c_int;
     }
 
     /// Opens an existing PTY device path with `O_RDWR | O_NOCTTY | O_CLOEXEC` and owns the fd.
@@ -238,6 +239,23 @@ mod imp {
             });
         }
     }
+
+    /// Sends `SIGKILL` to the entire process group led by `pgid` (`pgid > 1`).
+    pub(in crate::pty) fn kill_process_group(pgid: u32) {
+        const SIGKILL: c_int = 9;
+        let Ok(pgid) = c_int::try_from(pgid) else {
+            return;
+        };
+        if pgid <= 1 {
+            return;
+        }
+        // SAFETY: `kill` is an FFI syscall taking plain integers with no pointers.
+        // Since `pgid >= 2` fits in positive `c_int`, `-pgid` cannot overflow and
+        // never equals `-1`, `0`, or `1`, targeting only process group `pgid`.
+        unsafe {
+            let _ = kill(-pgid, SIGKILL);
+        }
+    }
 }
 
 #[cfg(not(all(
@@ -297,9 +315,11 @@ mod imp {
     }
 
     pub(in crate::pty) fn configure_child_ctty(_cmd: &mut Command) {}
+
+    pub(in crate::pty) fn kill_process_group(_pgid: u32) {}
 }
 
 pub(super) use imp::{
-    configure_child_ctty, open_pty_pair, poll_single_fd, poll_timeout_only, read_fd, set_winsize,
-    write_fd,
+    configure_child_ctty, kill_process_group, open_pty_pair, poll_single_fd, poll_timeout_only,
+    read_fd, set_winsize, write_fd,
 };

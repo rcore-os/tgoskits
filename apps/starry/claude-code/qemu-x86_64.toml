@@ -32,4 +32,4 @@ fail_regex = [
     "(?m)^STARRY_CLAUDE_CODE_L2_FAILED\\s*$",
     "(?m)^STARRY_CLAUDE_CODE_L3_FAILED\\s*$",
 ]
-timeout = 300
+timeout = 600

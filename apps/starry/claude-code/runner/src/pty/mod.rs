@@ -13,9 +13,6 @@ use std::{
 
 pub use terminal::{AnsiStream, QueryResponder, has_exact_rule_width, slice_from_offset};
 
-const DROP_REAP_POLL_MS: c_int = 25;
-const DROP_REAP_ATTEMPTS: usize = 40;
-
 /// Interactive child process attached to a real Linux PTY master/slave pair.
 pub struct PtySession {
     master: Option<File>,
@@ -23,6 +20,7 @@ pub struct PtySession {
     responder: QueryResponder,
     stream: AnsiStream,
     master_eof: bool,
+    child_reaped: bool,
 }
 
 impl PtySession {
@@ -49,6 +47,7 @@ impl PtySession {
             responder: QueryResponder::default(),
             stream: AnsiStream::default(),
             master_eof: false,
+            child_reaped: false,
         })
     }
 
@@ -113,11 +112,15 @@ impl PtySession {
     }
 
     pub fn is_alive(&mut self) -> Result<bool, String> {
-        Ok(self
+        let status = self
             .child
             .try_wait()
-            .map_err(|e| format!("try_wait child: {e}"))?
-            .is_none())
+            .map_err(|e| format!("try_wait child: {e}"))?;
+        if status.is_some() && !self.child_reaped {
+            sys::kill_process_group(self.child.id());
+            self.child_reaped = true;
+        }
+        Ok(status.is_none())
     }
 
     /// Polls PTY output (answering terminal queries automatically) until `predicate` holds.
@@ -148,6 +151,10 @@ impl PtySession {
                 .try_wait()
                 .map_err(|e| format!("try_wait during {label}: {e}"))?
             {
+                if !self.child_reaped {
+                    sys::kill_process_group(self.child.id());
+                    self.child_reaped = true;
+                }
                 let _ = self.drain_nonblocking();
                 self.stream.finish();
                 if predicate(self.stream.output()) {
@@ -176,6 +183,10 @@ impl PtySession {
                 .try_wait()
                 .map_err(|e| format!("try_wait exit: {e}"))?
             {
+                if !self.child_reaped {
+                    sys::kill_process_group(self.child.id());
+                    self.child_reaped = true;
+                }
                 let _ = self.drain_nonblocking();
                 self.stream.finish();
                 return Ok(status);
@@ -266,17 +277,15 @@ impl PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        // Close master first so the kernel delivers SIGHUP to the foreground session,
-        // then kill and reap with a strict upper time bound so error reporting never hangs.
+        // Close master first so the kernel delivers SIGHUP/EOF, then terminate the entire
+        // child session/process group (`pgid == child.id()` from `setsid()`) before waiting
+        // unconditionally on the direct child so neither zombies nor escaped descendants remain.
         drop(self.master.take());
-        if let Ok(None) = self.child.try_wait() {
+        if !self.child_reaped {
+            sys::kill_process_group(self.child.id());
             let _ = self.child.kill();
-            for _ in 0..DROP_REAP_ATTEMPTS {
-                match self.child.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
-                    Ok(None) => sys::poll_timeout_only(DROP_REAP_POLL_MS),
-                }
-            }
+            let _ = self.child.wait();
+            self.child_reaped = true;
         }
     }
 }
@@ -308,5 +317,96 @@ mod tests {
         .expect("must observe both ECHO and kernel TIOCSWINSZ SIGWINCH");
         let status = pty.wait_exit(Duration::from_secs(5)).expect("wait exit");
         assert!(status.success(), "unexpected status: {status}");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn timeout_drop_kills_process_group_and_reaps_session_leader() {
+        use std::path::Path;
+        if !Path::new("/dev/ptmx").exists() || !Path::new("/proc/self").exists() {
+            return;
+        }
+
+        struct PgCleanupGuard(u32);
+        impl Drop for PgCleanupGuard {
+            fn drop(&mut self) {
+                if self.0 > 1 {
+                    sys::kill_process_group(self.0);
+                }
+            }
+        }
+
+        let dir = crate::workdir::WorkdirGuard::create(None, "pty-drop-test")
+            .expect("create temp dir for PTY drop test");
+        let fifo = dir.work_dir().join("hold.fifo");
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(
+                r#"trap '' HUP TERM INT; mkfifo "$1"; (trap '' HUP TERM INT; exec 9<>"$1"; read _x <&9) & sub=$!; exec 9<>"$1"; echo "PIDS:$$:$sub"; read _y <&9"#,
+            )
+            .arg("sh")
+            .arg(&fifo);
+
+        let mut pty = PtySession::spawn(cmd, 24, 80).expect("spawn PTY session");
+        let mut parsed_pids: Option<(u32, u32)> = None;
+        pty.wait_until("SPAWN_PIDS", Duration::from_secs(5), |out| {
+            for line in out.lines() {
+                if let Some(rest) = line.trim().strip_prefix("PIDS:")
+                    && let Some((l_str, g_str)) = rest.split_once(':')
+                    && let (Ok(l_pid), Ok(g_pid)) = (l_str.parse::<u32>(), g_str.parse::<u32>())
+                {
+                    parsed_pids = Some((l_pid, g_pid));
+                    return true;
+                }
+            }
+            false
+        })
+        .expect("read leader and grandchild PIDs");
+
+        let (leader_pid, grandchild_pid) = parsed_pids.expect("PIDs parsed");
+        let _cleanup = PgCleanupGuard(leader_pid);
+
+        assert!(Path::new(&format!("/proc/{leader_pid}")).exists());
+        assert!(Path::new(&format!("/proc/{grandchild_pid}")).exists());
+
+        // Trigger real timeout error path, then drop PtySession.
+        let err = pty
+            .wait_until("NEVER_READY", Duration::from_millis(20), |out| {
+                out.contains("UNREACHABLE_SENTINEL")
+            })
+            .expect_err("wait_until must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        drop(pty);
+
+        // Direct child must already be waited/reaped synchronously before Drop returns.
+        assert!(
+            !Path::new(&format!("/proc/{leader_pid}")).exists(),
+            "session leader {leader_pid} still present (alive or zombie) after PtySession::Drop"
+        );
+
+        // Derived grandchild in the same session/process group must also be killed (either fully
+        // reaped by init/systemd or in terminal Z/X state if container PID 1 does not reap orphans).
+        fn proc_terminated(pid: u32) -> bool {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return true;
+            };
+            let Some((_, after_comm)) = stat.rsplit_once(')') else {
+                return false;
+            };
+            matches!(
+                after_comm.trim_start().as_bytes().first(),
+                Some(b'Z' | b'X' | b'x')
+            )
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !proc_terminated(grandchild_pid) && Instant::now() < deadline {
+            sys::poll_timeout_only(10);
+        }
+        assert!(
+            proc_terminated(grandchild_pid),
+            "derived grandchild {grandchild_pid} escaped PtySession::Drop cleanup"
+        );
     }
 }

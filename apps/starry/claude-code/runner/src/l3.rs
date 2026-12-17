@@ -248,7 +248,9 @@ pub fn run_l3(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(),
     let mut pty = PtySession::spawn(cmd, INITIAL_ROWS, INITIAL_COLS)?;
 
     // 1. Wait for interactive TUI prompt to finish initial render at 120 columns.
-    pty.wait_until("PROMPT_READY", Duration::from_secs(45), |s| {
+    // Under unaccelerated single-vCPU QEMU TCG, cold-starting the bundled JS runtime and Ink
+    // TUI emits no PTY bytes until initial render completes, so leave headroom for slower hosts.
+    pty.wait_until("PROMPT_READY", Duration::from_secs(180), |s| {
         has_exact_rule_width(s, INITIAL_COLS as usize)
             && (s.contains("bypass permissions") || s.contains("❯") || s.contains("Claude Code"))
     })?;
@@ -256,41 +258,41 @@ pub fn run_l3(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(),
     // 2. Turn 1: type prompt, confirm echo in TUI input, submit with CR, verify reply render.
     let off_t1 = pty.plain_len();
     pty.write_all(PROMPT_1.as_bytes())?;
-    pty.wait_until("TURN1_ECHO", Duration::from_secs(15), |s| {
+    pty.wait_until("TURN1_ECHO", Duration::from_secs(30), |s| {
         slice_from_offset(s, off_t1).contains(PROMPT_1)
     })?;
     pty.write_all(b"\r")?;
-    pty.wait_until("TURN1_ACK", Duration::from_secs(45), |s| {
+    pty.wait_until("TURN1_ACK", Duration::from_secs(90), |s| {
         slice_from_offset(s, off_t1).contains(TURN1_ACK)
     })?;
 
     // 3. SIGWINCH resize (120x40 -> 100x30): assert Ink re-renders horizontal rule at 100 cols.
     let off_resize = pty.plain_len();
     pty.resize(RESIZED_ROWS, RESIZED_COLS)?;
-    pty.wait_until("SIGWINCH_REDRAW_100", Duration::from_secs(20), |s| {
+    pty.wait_until("SIGWINCH_REDRAW_100", Duration::from_secs(60), |s| {
         has_exact_rule_width(slice_from_offset(s, off_resize), RESIZED_COLS as usize)
     })?;
 
     // 4. Turn 2: verify multi-turn context history on Mock + rendered reply in TUI.
     let off_t2 = pty.plain_len();
     pty.write_all(PROMPT_2.as_bytes())?;
-    pty.wait_until("TURN2_ECHO", Duration::from_secs(15), |s| {
+    pty.wait_until("TURN2_ECHO", Duration::from_secs(30), |s| {
         slice_from_offset(s, off_t2).contains(PROMPT_2)
     })?;
     pty.write_all(b"\r")?;
-    pty.wait_until("TURN2_ACK", Duration::from_secs(45), |s| {
+    pty.wait_until("TURN2_ACK", Duration::from_secs(90), |s| {
         slice_from_offset(s, off_t2).contains(TURN2_ACK)
     })?;
 
     // 5. Ctrl-C clears draft input while keeping interactive session alive.
     let off_draft = pty.plain_len();
     pty.write_all(DRAFT_CANCEL.as_bytes())?;
-    pty.wait_until("DRAFT_ECHO", Duration::from_secs(15), |s| {
+    pty.wait_until("DRAFT_ECHO", Duration::from_secs(30), |s| {
         slice_from_offset(s, off_draft).contains(DRAFT_CANCEL)
     })?;
     let off_ctrlc = pty.plain_len();
     pty.write_all(b"\x03")?;
-    pty.wait_until("CTRL_C_REDRAW", Duration::from_secs(15), |s| {
+    pty.wait_until("CTRL_C_REDRAW", Duration::from_secs(30), |s| {
         s.len() > off_ctrlc
     })?;
     if !pty.is_alive()? {
@@ -302,11 +304,11 @@ pub fn run_l3(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(),
     // third prompt message rejected by the mock server.)
     let off_exit = pty.plain_len();
     pty.write_all(b"/exit")?;
-    pty.wait_until("EXIT_CMD_ECHO", Duration::from_secs(15), |s| {
+    pty.wait_until("EXIT_CMD_ECHO", Duration::from_secs(30), |s| {
         slice_from_offset(s, off_exit).contains("/exit")
     })?;
     pty.write_all(b"\r")?;
-    let status = pty.wait_exit(Duration::from_secs(25))?;
+    let status = pty.wait_exit(Duration::from_secs(60))?;
     let queries_answered = pty.queries_answered();
     let stats = server.shutdown()?;
     if !status.success() {
