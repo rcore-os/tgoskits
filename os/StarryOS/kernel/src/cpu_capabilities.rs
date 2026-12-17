@@ -44,7 +44,7 @@ pub const fn elf_hwcap() -> usize {
 ///
 /// `None` means the key is unknown and the OS should report it as unsupported
 /// according to its ABI policy.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 pub const fn riscv_hwprobe(key: i64) -> Option<u64> {
     const RISCV_HWPROBE_KEY_BASE_BEHAVIOR: i64 = 3;
     const RISCV_HWPROBE_BASE_BEHAVIOR_IMA: u64 = 1 << 0;
@@ -55,9 +55,15 @@ pub const fn riscv_hwprobe(key: i64) -> Option<u64> {
     const RISCV_HWPROBE_KEY_MISALIGNED_SCALAR_PERF: i64 = 9;
     const RISCV_HWPROBE_KEY_MISALIGNED_VECTOR_PERF: i64 = 10;
 
+    #[cfg(target_arch = "riscv64")]
+    const IMA_EXT: u64 = RISCV_HWPROBE_IMA_FD | RISCV_HWPROBE_IMA_C;
+    // The RV32 target is built for the IMAC profile without the F/D extensions.
+    #[cfg(target_arch = "riscv32")]
+    const IMA_EXT: u64 = RISCV_HWPROBE_IMA_C;
+
     match key {
         RISCV_HWPROBE_KEY_BASE_BEHAVIOR => Some(RISCV_HWPROBE_BASE_BEHAVIOR_IMA),
-        RISCV_HWPROBE_KEY_IMA_EXT_0 => Some(RISCV_HWPROBE_IMA_FD | RISCV_HWPROBE_IMA_C),
+        RISCV_HWPROBE_KEY_IMA_EXT_0 => Some(IMA_EXT),
         RISCV_HWPROBE_KEY_CPUPERF_0
         | RISCV_HWPROBE_KEY_MISALIGNED_SCALAR_PERF
         | RISCV_HWPROBE_KEY_MISALIGNED_VECTOR_PERF => Some(0),

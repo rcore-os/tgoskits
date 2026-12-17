@@ -113,19 +113,6 @@ fn round_ring_entries(requested: u32, max: u32, clamp: bool) -> StarryResult<u32
     }
 }
 
-fn offset_hi(offset: i64) -> usize {
-    #[cfg(target_pointer_width = "32")]
-    {
-        ((offset as u64) >> 32) as usize
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    {
-        let _ = offset;
-        0
-    }
-}
-
 fn result_to_cqe_res(result: StarryResult<isize>) -> i32 {
     match result {
         Ok(value) => value.try_into().unwrap_or(i32::MAX),
@@ -161,8 +148,7 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
             sqe.fd,
             sqe.addr as *const IoVec,
             sqe.len as usize,
-            offset as _,
-            offset_hi(offset),
+            offset,
             sqe.rw_flags,
         ),
         IORING_OP_WRITEV => sys_pwritev2(
@@ -170,8 +156,7 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
             sqe.fd,
             sqe.addr as *const IoVec,
             sqe.len as usize,
-            offset as _,
-            offset_hi(offset),
+            offset,
             sqe.rw_flags,
         ),
         IORING_OP_FSYNC => match sqe.rw_flags {

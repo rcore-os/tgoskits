@@ -52,12 +52,26 @@ impl SyscallRestart {
     }
 }
 
+/// Decodes a raw syscall number for the active architecture.
+///
+/// The `syscalls` crate's RISC-V32 table still contains the legacy
+/// getrlimit/setrlimit entries (163/164) inherited from RISC-V64. Linux
+/// RISC-V32 omits them and returns ENOSYS, so reject those raw numbers before
+/// `Sysno::new` can map them to a 64-bit rlimit operation.
+fn sysno_from_raw(raw: usize) -> Option<Sysno> {
+    #[cfg(target_arch = "riscv32")]
+    if matches!(raw, 163 | 164) {
+        return None;
+    }
+    Sysno::new(raw)
+}
+
 pub fn syscall_allows_signal_restart(sysno: usize) -> bool {
     // Linux never restarts sleep, fd-multiplexing waits, or System V message-queue
     // blocking calls, even when the delivered handler uses SA_RESTART. Keep
     // the classification here because signal delivery only sees the syscall
     // number and the interrupted -EINTR result.
-    let Some(sysno) = Sysno::new(sysno) else {
+    let Some(sysno) = sysno_from_raw(sysno) else {
         return true;
     };
 
@@ -197,7 +211,7 @@ pub fn handle_syscall(
     // enabled check and does not collect the six arguments.
     trace_sys_enter(uctx, raw_sysno as i64);
 
-    let Some(sysno) = Sysno::new(raw_sysno) else {
+    let Some(sysno) = sysno_from_raw(raw_sysno) else {
         warn!("Invalid syscall number: {raw_sysno}");
         uctx.set_retval(-Errno::ENOSYS.into_raw() as _);
         return SyscallRestart::Allowed;
@@ -639,16 +653,14 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            uctx.arg3() as _,
-            uctx.arg4(),
+            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
         ),
         Sysno::pwritev => sys_pwritev(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            uctx.arg3() as _,
-            uctx.arg4(),
+            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
         ),
         // Kernel ABI: SYSCALL_DEFINE6(preadv2, fd, vec, vlen, pos_l, pos_h, flags)
         // arg4 is pos_h (high 32 bits of offset); flags is arg5.
@@ -657,8 +669,7 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            uctx.arg3() as _,
-            uctx.arg4() as _,
+            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
             uctx.arg5() as _,
         ),
         Sysno::pwritev2 => sys_pwritev2(
@@ -666,8 +677,7 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            uctx.arg3() as _,
-            uctx.arg4() as _,
+            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
             uctx.arg5() as _,
         ),
         Sysno::process_vm_readv => sys_process_vm_readv(
@@ -1247,6 +1257,8 @@ pub fn handle_syscall(
         // 64-bit arch, layout-identical to `rlimit64`, so route through prlimit64
         // with pid=0 (== current process). Go's syscall package invokes the legacy
         // getrlimit directly (consul on riscv64 aborts with ENOSYS otherwise).
+        // RISC-V32 rejects raw 163/164 in `sysno_from_raw`, so these arms are
+        // unreachable on that target.
         Sysno::getrlimit => sys_prlimit64(
             current,
             0,
@@ -1506,9 +1518,9 @@ pub fn handle_syscall(
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
         Sysno::riscv_flush_icache => sys_riscv_flush_icache(uctx.arg0(), uctx.arg1(), uctx.arg2()),
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
         Sysno::riscv_hwprobe => sys_riscv_hwprobe(
             current,
             uctx.arg0() as _,
