@@ -213,22 +213,36 @@ command = "cargo xtask clippy --all"
             set(plan),
             {
                 "prepare_matrix",
+                "arceos_performance_matrix",
                 "axvisor_performance_matrix",
                 "starry_performance_matrix",
                 "starry_board_performance_matrix",
             },
         )
+        arceos_rows = plan["arceos_performance_matrix"]["include"]
         axvisor_rows = plan["axvisor_performance_matrix"]["include"]
         starry_qemu_rows = plan["starry_performance_matrix"]["include"]
         starry_board_rows = plan["starry_board_performance_matrix"]["include"]
+        self.assertTrue(arceos_rows)
         self.assertTrue(axvisor_rows)
         self.assertTrue(starry_qemu_rows)
         self.assertTrue(starry_board_rows)
 
-        rows = axvisor_rows + starry_qemu_rows + starry_board_rows
+        rows = arceos_rows + axvisor_rows + starry_qemu_rows + starry_board_rows
         self.assertEqual(len(rows), len(expected_ids))
         self.assertEqual({row["id"] for row in rows}, expected_ids)
         self.assertTrue(all(row["performance_report"] for row in rows))
+        self.assertTrue(
+            all(
+                row["group"] == ci_plan.ARCEOS_BENCHMARK_GROUP
+                for row in arceos_rows
+            )
+        )
+        self.assertTrue(all("board" in row["runs_on"] for row in arceos_rows))
+        self.assertTrue(all(row["resource_group"] for row in arceos_rows))
+        self.assertTrue(
+            all(not row["download_xtask_bin_artifact"] for row in arceos_rows)
+        )
         self.assertTrue(
             all(
                 row["group"] == ci_plan.AXVISOR_BENCHMARK_GROUP
@@ -259,6 +273,12 @@ command = "cargo xtask clippy --all"
         )
         self.assertTrue(
             all(
+                row["performance_artifact_prefix"] == "arceos-nightly-performance"
+                for row in arceos_rows
+            )
+        )
+        self.assertTrue(
+            all(
                 row["performance_artifact_prefix"]
                 == "starry-apps-nightly-performance"
                 for row in starry_rows
@@ -283,6 +303,36 @@ command = "cargo xtask clippy --all"
     def test_axvisor_nightly_rejects_incremental_pr_mode(self):
         with self.assertRaises(ci_plan.PlanError):
             ci_plan.build_axvisor_nightly_plan(self.upstream)
+
+    def test_benchmark_arceos_app_cases_select_the_owning_check(self) -> None:
+        checks = ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS)
+        arceos_checks = [
+            check
+            for check in checks
+            if check["phase"] == "benchmark"
+            and check["group"] == ci_plan.ARCEOS_BENCHMARK_GROUP
+        ]
+        self.assertTrue(arceos_checks)
+
+        for check in arceos_checks:
+            suite, = check["suite"]
+            self.assertEqual(suite["kind"], "arceos-app-board")
+            self.assertTrue(suite["cases"])
+            for case in suite["cases"]:
+                path = f"apps/arceos/{case}"
+                with self.subTest(check_id=check["id"], path=path):
+                    selections = ci_plan.resolve_suite_selections(
+                        ci_plan.WORKSPACE_ROOT,
+                        checks,
+                        [path],
+                    )
+                    self.assertEqual(
+                        [
+                            (selection.template_id, selection.command)
+                            for selection in selections
+                        ],
+                        [(check["id"], check["command"].strip())],
+                    )
 
     def test_axvisor_nightly_preserves_runner_owner_restrictions(self):
         context = ci_plan.PlanContext(
@@ -1161,7 +1211,8 @@ command = "true"
         ]
         benchmark_plan = ci_plan.build_benchmarks_plan(context)
         benchmark_rows = (
-            benchmark_plan["axvisor_performance_matrix"]["include"]
+            benchmark_plan["arceos_performance_matrix"]["include"]
+            + benchmark_plan["axvisor_performance_matrix"]["include"]
             + benchmark_plan["starry_performance_matrix"]["include"]
             + benchmark_plan["starry_board_performance_matrix"]["include"]
         )

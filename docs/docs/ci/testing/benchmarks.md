@@ -24,9 +24,9 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 | --- | --- | --- |
 | `starry-apps.yml` | 四架构应用 smoke、NixOS、可选完整 Clippy | `build_starry_apps_plan()` |
 | `axvisor-nightly.yml` | `phase = "nightly"` 的 AxVisor 功能场景 | `build_axvisor_nightly_plan()` |
-| `benchmarks.yml` | `benchmarks.toml` 中全部 AxVisor 与 Starry 性能 check | `build_benchmarks_plan()` |
+| `benchmarks.yml` | `benchmarks.toml` 中全部 ArceOS、AxVisor 与 Starry 性能 check | `build_benchmarks_plan()` |
 
-`benchmarks.yml` 的 `plan` job 在定时运行读取 `dev`，手动运行固定触发该次派发的 revision，并把 `prepare_matrix`、`axvisor_performance_matrix`、`starry_performance_matrix` 和 `starry_board_performance_matrix` 传给后续 caller。手动运行只验证指定 revision，不进入性能历史发布链路；定时运行才以 `dev revision` 标签整理并发布历史。`prepare_matrix` 只构建 Starry 性能行消费的 `tg-xtask` artifact，AxVisor 性能行不被这个 artifact 门禁耦合。
+`benchmarks.yml` 的 `plan` job 在定时运行读取 `dev`，手动运行固定触发该次派发的 revision，并把 `prepare_matrix`、`arceos_performance_matrix`、`axvisor_performance_matrix`、`starry_performance_matrix` 和 `starry_board_performance_matrix` 传给后续 caller。手动运行只验证指定 revision，不进入性能历史发布链路；定时运行固定以 `dev revision` 汇总结果，其中 AxVisor 与 Starry 继续更新既有性能历史，ArceOS 只执行并展示报告。`prepare_matrix` 只构建 Starry 性能行消费的 `tg-xtask` artifact；AxVisor 与 ArceOS 性能行不被这个 artifact 门禁耦合。
 
 ### 1.2 基准调度
 
@@ -36,19 +36,22 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 
 ## 2. 清单与矩阵
 
-统一清单只定义检查，不控制执行入口。`build_benchmarks_plan()` 通过 `BENCHMARK_GROUPS` 明确接受 `AxVisor` 与 `Starry Apps` 两组，遇到未知组会返回 `PlanError`，避免新增性能 check 被静默遗漏。
+统一清单只定义检查，不控制执行入口。`build_benchmarks_plan()` 通过 `BENCHMARK_GROUPS` 明确接受 `ArceOS`、`AxVisor` 与 `Starry Apps` 三组，遇到未知组会返回 `PlanError`，避免新增性能 check 被静默遗漏。
 
 ### 2.1 矩阵分组
 
-`build_benchmarks_plan()` 在启用检查后按 `group` 和 `runs_on` 拆分矩阵。AxVisor 性能 check 进入 `axvisor_performance_matrix`；Starry Apps 中不含 `board` 的行进入 `starry_performance_matrix`，含 `board` 的行进入 `starry_board_performance_matrix`。当前清单因此规划为 3 个 AxVisor、6 个 Starry QEMU 和 5 个 Starry 板卡 check。
+`build_benchmarks_plan()` 在启用检查后按 `group` 和 `runs_on` 拆分矩阵。ArceOS 性能 check 进入单一 `arceos_performance_matrix`；AxVisor 性能 check 进入 `axvisor_performance_matrix`；Starry Apps 中不含 `board` 的行进入 `starry_performance_matrix`，含 `board` 的行进入 `starry_board_performance_matrix`。当前清单因此规划为 1 个 ArceOS 板卡、3 个 AxVisor、6 个 Starry QEMU 和 4 个 Starry 板卡 check。
 
 | `group` | 矩阵 | 运行环境 | 报告前缀 |
 | --- | --- | --- | --- |
+| `ArceOS` | `arceos_performance_matrix` | 板卡 profile | `arceos-nightly-performance` |
 | `AxVisor` | `axvisor_performance_matrix` | 板卡 profile | `axvisor-nightly-performance` |
 | `Starry Apps` | `starry_performance_matrix` | QCS 自托管 profile | `starry-apps-nightly-performance` |
 | `Starry Apps` | `starry_board_performance_matrix` | 板卡 profile | `starry-apps-nightly-performance` |
 
-Starry 板卡矩阵不设置额外的 `max_parallel` 限制，每个矩阵项使用独立的 concurrency group。`resource_group` 继续记录板卡资源类型，但不把同组矩阵项合并到同一个 GitHub 锁中；拥有多个相同标签的空闲板卡时，runner 池可以同时分发同组任务。板卡会话服务负责每个会话的资源分配和隔离。QEMU 矩阵保持并行；AxVisor 性能矩阵保持原有 `fail_fast: false`，一个板卡场景失败不会取消其他性能用例。
+ArceOS 矩阵只包含 OrangePi 5 Plus 单核板卡检查，使用 `board` profile 并声明 `resource_group = "orangepi-5-plus"`，报告使用 `arceos-nightly-performance` 前缀。该行调用 `apps/arceos/component-bench/run.sh board`，以 `--smp 1` 运行板卡构建配置。
+
+Starry 板卡矩阵不设置额外的 `max_parallel` 限制，每个矩阵项使用独立的 concurrency group。`resource_group` 继续记录板卡资源类型，但不把同组矩阵项合并到同一个 GitHub 锁中；拥有多个相同标签的空闲板卡时，runner 池可以同时分发同组任务。板卡会话服务负责每个会话的资源分配和隔离。QEMU 矩阵保持并行；ArceOS 性能矩阵与 AxVisor 性能矩阵保持 `fail_fast: false`，一个场景失败不会取消其他性能用例。
 
 AxVisor 板卡性能用例位于 `benchmarks/axvisor`；`board_test_group_roots()` 将该目录纳入默认 `.` 组，因此 `--board` 和 `--test-case` 仍通过原入口选择用例。`vm_configs` 是宿主 initramfs 的打包输入，客户机启动资源由 `prepare_guest_payload()` 放到 `/guest/builtin`，不再嵌入宿主内核。无宿主块设备的 VCPU 用例直接保留内存根。
 
@@ -64,31 +67,37 @@ OrangePi 网络吞吐检查选择 `benchmark/network-throughput` 并显式传入
 flowchart TD
     manifest[benchmarks.toml] --> plan[build_benchmarks_plan]
     plan --> prepare[prepare_matrix]
+    plan --> arceos[arceos_performance_matrix]
     plan --> axvisor[axvisor_performance_matrix]
     plan --> starryqemu[starry_performance_matrix]
     plan --> starryboard[starry_board_performance_matrix]
     prepare --> reusable[reusable-check-matrix]
+    arceos --> reusable
     axvisor --> reusable
     starryqemu --> reusable
     starryboard --> reusable
-    reusable --> updates[benchmark-updates]
+    reusable -->|AxVisor / Starry 报告| updates[benchmark-updates]
     updates --> artifact[benchmark-updates artifact]
     artifact --> docs[docs.yml]
 ```
 
-`benchmark-updates` 只在定时运行且 `plan`、`axvisor_performance`、`starry_performance` 与 `starry_board_performance` 全部成功时运行。手动派发的性能检查不会写入 dev 历史，也不会触发 docs 发布。任一性能矩阵失败时，该 job 不收集报告，也不上传 `benchmark-updates` artifact 或 dispatch `docs.yml`。
+`benchmark-updates` 只在定时运行且 `plan`、`axvisor_performance`、`starry_performance` 与 `starry_board_performance` 全部成功时运行。手动派发的性能检查不会写入 dev 历史，也不会触发 docs 发布。任一被纳入历史发布的性能矩阵失败时，该 job 不收集报告，也不上传 `benchmark-updates` artifact 或 dispatch `docs.yml`。
+
+ArceOS 性能矩阵的每个 check 独立生成并上传 Markdown/JSON artifact，其 Markdown 进入 `result` 汇总；这些报告不进入 `benchmark-updates` 或 Pages 历史发布，也不改变其他组的发布条件。
 
 ## 3. 报告与历史
 
-`reusable-check-matrix.yml` 仍负责单个 check 的报告渲染和 artifact 上传：`matrix.performance_report` 为真时，它调用 `scripts/test/ci_perf_report.py` 生成 Markdown 与 JSON，并把 artifact 命名为 `${performance_artifact_prefix}-${check_id}`。前缀由 `_normalize_check()` 根据解析后的 `group` 推导，因此统一清单中的两个性能组不会混用历史来源。
+`reusable-check-matrix.yml` 仍负责单个 check 的报告渲染和 artifact 上传：`matrix.performance_report` 为真时，它调用 `scripts/test/ci_perf_report.py` 生成 Markdown 与 JSON，并把 artifact 命名为 `${performance_artifact_prefix}-${check_id}`。前缀由 `_normalize_check()` 根据解析后的 `group` 推导，因此各性能组的报告 artifact 前缀互不混用。
+
+对于 ArceOS 组件间调用基准，`ci_perf_report.py` 保留三个有符号 ns 指标原值，并在 Markdown 中同时展示三个指标与 `COMPONENT_BENCH_OK` 成功标志。
 
 ### 3.1 汇总结果
 
-`benchmarks.yml` 的 `result` job 同时下载两个报告前缀，把每个 check 的 Markdown 合并到 workflow summary，并报告四个阶段的结果。它不负责发布历史，也不替代矩阵 job 里的详细日志；失败检查的原始输出仍在对应 Actions job。
+`benchmarks.yml` 的 `result` job 同时下载 `arceos-nightly-performance-*`、`axvisor-nightly-performance-*` 和 `starry-apps-nightly-performance-*` 三个报告前缀，把每个 check 的 Markdown 合并到 workflow summary，并报告各阶段的结果。它不负责发布历史，也不替代矩阵 job 里的详细日志；失败检查的原始输出仍在对应 Actions job。
 
 ### 3.2 历史发布
 
-`benchmark-updates` 从报告 artifact 中收集本次数据，并且只在 `plan`、`axvisor_performance`、`starry_performance` 与 `starry_board_performance` 全部成功时运行。AxVisor 只有在 `axvisor_performance` 成功时下载并纳入，Starry 只有在 QEMU 与 board 矩阵都成功时才下载并纳入。只要任一被纳入来源有 metric，job 就把本次增量写成 `axvisor.json` / `starry.json`，上传为保留 30 天的 `benchmark-updates` artifact，为 docs-pages 排队或短暂部署故障保留恢复窗口，并执行 `gh workflow run docs.yml --ref dev`，携带 benchmark run ID、固定 revision 和 UTC 日期。任一性能矩阵失败或没有任何新 metric 时，都不上传 artifact 且不触发 docs。
+`benchmark-updates` 从报告 artifact 中收集本次数据，并且只在 `plan`、`axvisor_performance`、`starry_performance` 与 `starry_board_performance` 全部成功时运行。AxVisor 只有在 `axvisor_performance` 成功时下载并纳入，Starry 只有在 QEMU 与 board 矩阵都成功时才下载并纳入；ArceOS 报告不纳入该增量。只要任一被纳入来源有 metric，job 就把本次增量写成 `axvisor.json` / `starry.json`，上传为保留 30 天的 `benchmark-updates` artifact，为 docs-pages 排队或短暂部署故障保留恢复窗口，并执行 `gh workflow run docs.yml --ref dev`，携带 benchmark run ID、固定 revision 和 UTC 日期。任一被纳入性能矩阵失败或没有任何新 metric 时，都不上传 artifact 且不触发 docs。
 
 `docs.yml` 是唯一 Pages publisher。`Prepare performance dashboard` 步骤只准备环境变量并调用 `scripts/test/ci_perf_pages.py`，该脚本通过 `actions/configure-pages` 的 `base_url` 读取线上 `benchmark/history.json`，并在脚本内复用 `ci_perf_dashboard.py` 的 `load_history`/`update_history` 合并增量。页面本身属于 Docusaurus 站点（`docs/src/pages/benchmark/`），由同一次 `yarn build` 生成，脚本只维护 `benchmark/history.json`，不再写出 `index.html`。history 存在时只使用 Pages 内容；仅当它返回 404 时，才一次性只读 `perf-data` 分支中的 `history.json` 作为 bootstrap。该 bootstrap 必须完整成功，普通文档发布才复制遗留 history；fetch 失败、文件缺失或为空都会阻止 Pages 部署。benchmark dispatch 还必须拿到线上或遗留 history 作为 seed，否则构建失败，避免空历史覆盖累计数据。随后脚本按原 schema 合并本次增量，并为新增条目记录产生它的 benchmark run ID，生成的 `history.json` 仍经现有 Pages artifact 与 deploy job 发布。线上读取使用 `Cache-Control: no-cache` 请求头和 cache-buster；线上读取的网络错误或非预期状态会阻止部署。首次 Pages 发布成功后，唯一持久历史是 Pages，`perf-data` 分支冻结且不再被任何 workflow 写入、推送或部署。
 

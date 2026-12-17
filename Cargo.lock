@@ -314,6 +314,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "arceos-component-bench"
+version = "0.1.0"
+dependencies = [
+ "ax-crate-interface",
+ "ax-std",
+]
+
+[[package]]
 name = "arceos-cpu-normal-freestanding"
 version = "0.1.0"
 dependencies = [

@@ -22,6 +22,7 @@ SUPPORTED_SUITE_KINDS = {
     "starry-board",
     "starry-app-qemu",
     "starry-app-board",
+    "arceos-app-board",
     "axvisor-qemu",
     "axvisor-board",
     KTEST_QEMU_KIND,
@@ -59,6 +60,16 @@ EXTRA_SUITE_ROOTS = {
 # kind instead of the `starry test` runtime discovery.
 STARRY_APP_SUITE_ROOT = Path("benchmarks/starry")
 STARRY_APP_SUITE_KINDS = frozenset({"starry-app-qemu", "starry-app-board"})
+# ArceOS board benchmarks are applications under `apps/arceos` that run through
+# their own script together with the board and build configurations they load.
+# They are not `test-suit/arceos` runtime cases, so they need an app suite kind
+# of their own. Unlike a Starry benchmark case, which is one directory, an
+# ArceOS app registration owns every application path its check runs from.
+ARCEOS_APP_SUITE_ROOT = Path("apps/arceos")
+ARCEOS_APP_SUITE_KINDS = frozenset({"arceos-app-board"})
+# App suite kinds own the paths they declare instead of a runtime case
+# capability, so an OS input selection never claims them.
+APP_SUITE_KINDS = STARRY_APP_SUITE_KINDS | ARCEOS_APP_SUITE_KINDS
 
 
 def _starry_case_id(path: str) -> str:
@@ -235,6 +246,7 @@ def validate_suite_catalog(
 ) -> None:
     registrations = _suite_registrations(checks)
     _validate_starry_app_registrations(workspace_root, registrations)
+    _validate_arceos_app_registrations(workspace_root, registrations)
     discovered = {
         "arceos": [case for case in _discover_runtime_cases(workspace_root / SUITE_ROOTS["arceos"], "arceos") if case.kind == "arceos-board"],
         "starry": _discover_runtime_cases(
@@ -246,6 +258,8 @@ def validate_suite_catalog(
     for check, registration in registrations:
         kind = registration["kind"]
         if kind in STARRY_APP_SUITE_KINDS:
+            continue
+        if kind in ARCEOS_APP_SUITE_KINDS:
             continue
         if kind in KTEST_SUITE_KINDS:
             _validate_ktest_registration(workspace_root, check, registration)
@@ -325,7 +339,7 @@ def check_matches_input(check: dict[str, Any], selection: str) -> bool:
     if remainder == "all":
         return any(
             _kind_os(registration["kind"]) == os_name
-            and registration["kind"] not in STARRY_APP_SUITE_KINDS
+            and registration["kind"] not in APP_SUITE_KINDS
             for registration in registrations
         )
 
@@ -334,7 +348,7 @@ def check_matches_input(check: dict[str, Any], selection: str) -> bool:
         return False
     for registration in registrations:
         kind = registration["kind"]
-        if kind in STARRY_APP_SUITE_KINDS or _kind_os(kind) != os_name:
+        if kind in APP_SUITE_KINDS or _kind_os(kind) != os_name:
             continue
         if (
             platform == "qemu"
@@ -534,6 +548,8 @@ def _selections_for_path(
         return selections
     if _is_prefix(path, STARRY_APP_SUITE_ROOT):
         return _starry_app_selections(registrations, path)
+    if _is_prefix(path, ARCEOS_APP_SUITE_ROOT):
+        return _arceos_app_selections(registrations, path)
     for os_name in ("starry", "axvisor"):
         if any(_is_prefix(path, root) for root in _suite_roots(os_name)):
             return _discovered_selections(
@@ -572,6 +588,50 @@ def _starry_app_selections(
                 )
             )
     return selections
+
+
+def _arceos_app_selections(
+    registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
+    path: Path,
+) -> list[SuiteSelection]:
+    """Route an `apps/arceos` change to the benchmark check owning its deepest case.
+
+    An ArceOS app benchmark declares the application paths it runs from
+    relative to `apps/arceos`. The deepest declared case wins, so a
+    mode-specific board or build configuration selects only the check that
+    loads it while the shared application directory selects every mode. The
+    owning check contributes its own command unchanged, and every file of one
+    check produces the same row instead of one row per declared path.
+    """
+    matches: dict[str, tuple[int, dict[str, Any]]] = {}
+    for check, registration in registrations:
+        if registration["kind"] not in ARCEOS_APP_SUITE_KINDS:
+            continue
+        depths = [
+            len(Path(case).parts)
+            for case in registration.get("cases", ())
+            if _is_prefix(path, ARCEOS_APP_SUITE_ROOT / case)
+        ]
+        if not depths:
+            continue
+        depth = max(depths)
+        existing = matches.get(check["id"])
+        if existing is None or depth > existing[0]:
+            matches[check["id"]] = (depth, check)
+    if not matches:
+        return []
+    deepest = max(depth for depth, _ in matches.values())
+    return [
+        SuiteSelection(
+            template_id=check["id"],
+            row_id=check["id"],
+            leaf_name=check["name"],
+            command=check["command"].strip(),
+            source_path=path.as_posix(),
+        )
+        for depth, check in matches.values()
+        if depth == deepest
+    ]
 
 
 def _arceos_selections(
@@ -1295,6 +1355,46 @@ def _validate_starry_app_registrations(
                 raise SuiteRouteError(
                     f"check '{check['id']}' registers missing Starry app case "
                     f"`{case}` under {STARRY_APP_SUITE_ROOT}"
+                )
+
+
+def _validate_arceos_app_registrations(
+    workspace_root: Path,
+    registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
+) -> None:
+    """Validate the application paths an ArceOS board benchmark declares.
+
+    Every declared case must be a normalized relative path that already exists
+    under `apps/arceos`: the registration names the paths the check runs from,
+    it does not promise a layout the repository does not have. An ArceOS app
+    benchmark owns its case directory together with the board and build
+    configurations it loads, so a case may be a directory or a single file.
+    """
+    for check, registration in registrations:
+        if registration["kind"] not in ARCEOS_APP_SUITE_KINDS:
+            continue
+        cases = registration.get("cases")
+        if not cases:
+            raise SuiteRouteError(
+                f"check '{check['id']}' arceos app registration must declare cases"
+            )
+        for case in cases:
+            relative = Path(case)
+            if (
+                "\\" in case
+                or relative.is_absolute()
+                or relative.as_posix() != case
+                or not relative.parts
+                or ".." in relative.parts
+            ):
+                raise SuiteRouteError(
+                    f"check '{check['id']}' arceos app case `{case}` must be a "
+                    "normalized relative path"
+                )
+            if not (workspace_root / ARCEOS_APP_SUITE_ROOT / relative).exists():
+                raise SuiteRouteError(
+                    f"check '{check['id']}' registers missing arceos app case "
+                    f"`{case}` under {ARCEOS_APP_SUITE_ROOT}"
                 )
 
 

@@ -61,6 +61,18 @@ STARRY_NETWORK_PATTERN = re.compile(
     r"STARRY_NETWORK_BENCH_RESULT\s+case=(?P<case>\S+)\s+direction=(?P<direction>\S+)\s+median_mbps=(?P<value>[-+]?\d+(?:\.\d+)?)"
 )
 STARRY_UVC_FPS_PATTERN = re.compile(r"uvc-fps:\s+done\s+(?P<fields>.*)")
+COMPONENT_BENCH_METRIC_PATTERN = re.compile(
+    r"^(?P<name>(?:component_minus_inline|direct_minus_inline|extra_abstraction)"
+    r"_median_ns_per_call)\s*=\s*(?P<value>[-+]?\d+(?:\.\d+)?)$"
+)
+COMPONENT_BENCH_METRIC_NAMES = frozenset(
+    {
+        "component_minus_inline_median_ns_per_call",
+        "direct_minus_inline_median_ns_per_call",
+        "extra_abstraction_median_ns_per_call",
+    }
+)
+COMPONENT_BENCH_SUCCESS_MARKER = "COMPONENT_BENCH_OK"
 FIELD_PATTERN = re.compile(r"(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\[[^\]]*\]|\S+)")
 
 LINE_PREFIXES = ("[VM 1] ", "[test_output] ")
@@ -145,10 +157,39 @@ def ivshmem_case_table(cases: list[dict[str, str]], *, roundtrip: bool) -> str:
     return markdown_table(title, headers, rows)
 
 
+def parse_component_benchmarks(
+    log_text: str,
+) -> tuple[list[dict[str, str]], bool]:
+    metrics: list[dict[str, str]] = []
+    succeeded = False
+    for raw_line in log_text.splitlines():
+        line = strip_line_prefixes(raw_line)
+        if line == COMPONENT_BENCH_SUCCESS_MARKER:
+            succeeded = True
+        elif match := COMPONENT_BENCH_METRIC_PATTERN.search(line):
+            metrics.append(
+                {
+                    "name": match["name"],
+                    "unit": "ns",
+                    "value": match["value"],
+                }
+            )
+    if metrics or succeeded:
+        metric_names = {metric["name"] for metric in metrics}
+        if (
+            not succeeded
+            or len(metrics) != len(COMPONENT_BENCH_METRIC_NAMES)
+            or metric_names != COMPONENT_BENCH_METRIC_NAMES
+        ):
+            raise ValueError("incomplete or unsuccessful ArceOS component benchmark result")
+    return metrics, succeeded
+
+
 def render_report(check_id: str, check_name: str, log_text: str) -> str:
     vcpu_samples, vcpu_results, ivshmem_cases, ivshmem_results, task_switch_groups = parse_log(
         log_text
     )
+    component_metrics, component_succeeded = parse_component_benchmarks(log_text)
     starry_metrics = render_starry_benchmarks(log_text)
     roundtrip_cases = [case for case in ivshmem_cases if case.get("mode") == "roundtrip"]
     legacy_cases = [case for case in ivshmem_cases if "mode" not in case]
@@ -169,6 +210,23 @@ def render_report(check_id: str, check_name: str, log_text: str) -> str:
             ivshmem_case_table(roundtrip_cases, roundtrip=True) if roundtrip_cases else "",
             key_value_table("IVSHMEM benchmark result", ivshmem_results)
             if ivshmem_results
+            else "",
+            markdown_table(
+                "ArceOS component benchmark metrics",
+                ["name", "unit", "value"],
+                [
+                    [metric["name"], metric["unit"], metric["value"]]
+                    for metric in component_metrics
+                ],
+            )
+            if component_metrics
+            else "",
+            markdown_table(
+                "ArceOS component benchmark status",
+                ["status"],
+                [[COMPONENT_BENCH_SUCCESS_MARKER]],
+            )
+            if component_succeeded
             else "",
             markdown_table(
                 "Starry benchmark metrics",
@@ -236,6 +294,7 @@ def metric_datasize(datasize: str) -> str:
 def render_benchmarks(log_text: str) -> list[dict[str, object]]:
     """Metrics in github-action-benchmark's customBiggerIsBetter JSON format."""
     _, vcpu_results, ivshmem_cases, _, task_switch_groups = parse_log(log_text)
+    component_metrics, _ = parse_component_benchmarks(log_text)
     benchmarks: list[dict[str, object]] = []
     for result in vcpu_results:
         if "blocks_per_second" in result:
@@ -269,6 +328,13 @@ def render_benchmarks(log_text: str) -> list[dict[str, object]]:
                 "unit": "cycles",
                 "value": float(group["avg_cycles"]),
             }
+        )
+    for metric in component_metrics:
+        _append_metric(
+            benchmarks,
+            f"component-bench/{metric['name']}",
+            metric["unit"],
+            metric["value"],
         )
     benchmarks.extend(render_starry_benchmarks(log_text))
     return benchmarks

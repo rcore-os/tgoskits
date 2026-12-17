@@ -131,6 +131,37 @@ test('matchChecks requires every declared suite field to match', () => {
   assert.deepEqual(matchChecks({kind: 'starry-app-qemu'}, []), []);
 });
 
+test('component-bench maps its OrangePi 5 Plus board check', () => {
+  const definition = caseDefinition('component-bench');
+  assert.equal(definition.category, 'cpu');
+  assert.equal(definition.source, 'apps/arceos/component-bench');
+
+  const arceosChecks = [
+    {
+      id: 'arceos-board',
+      name: 'Board',
+      runner: 'board',
+      suites: [{kind: 'arceos-app-board', board: 'orangepi-5-plus'}],
+    },
+    {
+      id: 'other-board',
+      name: 'Other board',
+      runner: 'board',
+      suites: [{kind: 'arceos-app-board', board: 'aka-00-sg2002'}],
+    },
+  ];
+  assert.deepEqual(
+    matchChecks(definition.suite, arceosChecks).map((check) => check.id),
+    ['arceos-board'],
+  );
+
+  const provenance = describeProvenance('component-bench', arceosChecks);
+  assert.deepEqual(provenance.checks.map((check) => check.id), ['arceos-board']);
+  assert.deepEqual(provenance.environments.map((environment) => environment.id), [
+    'board:orangepi-5-plus',
+  ]);
+});
+
 test('describeProvenance resolves checks, physical environments, and source directory', () => {
   const blockIo = describeProvenance('block-io', checks);
   assert.deepEqual(blockIo.checks.map((check) => check.id), ['starry-performance-block-io-x86-64']);

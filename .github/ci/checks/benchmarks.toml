@@ -74,6 +74,31 @@ config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unk
 board_config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus-task-switch.toml"
 
 # ---------------------------------------------------------------------------
+# ArceOS performance checks (group = "ArceOS")
+# ---------------------------------------------------------------------------
+
+[[check]]
+id = "arceos-performance-component-bench-orangepi-5-plus"
+group = "ArceOS"
+impact_targets = ["arceos:aarch64"]
+name = "Board OrangePi 5 Plus · ArceOS component call latency"
+runner = "board"
+resource_group = "orangepi-5-plus"
+timeout_minutes = 30
+command = '''
+apps/arceos/component-bench/run.sh board
+'''
+
+[[check.suite]]
+kind = "arceos-app-board"
+board = "orangepi-5-plus"
+cases = [
+    "component-bench",
+    "component-bench/board-orangepi-5-plus.toml",
+    "component-bench/build-aarch64-unknown-none-softfloat.toml",
+]
+
+# ---------------------------------------------------------------------------
 # Starry Apps performance checks (group = "Starry Apps")
 # ---------------------------------------------------------------------------
 
