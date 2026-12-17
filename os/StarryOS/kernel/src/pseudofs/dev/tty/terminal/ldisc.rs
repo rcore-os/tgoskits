@@ -688,11 +688,13 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
     /// A missing entry means an input flush (`TCIFLUSH`/`TCSETSF`) already
     /// discarded the chunk — the flush wins, exactly as in Linux where
     /// consumption runs under `termios_rwsem` and cannot be rolled back.
-    /// Returns whether the take was still present. Whenever the commit leaves
-    /// readable input — a restored un-delivered suffix, or `buf_rx` exposed by
-    /// the barrier lift — `IoEvents::IN` is published: a waiter that
-    /// registered while the take blocked the stream (the queue looked empty)
-    /// must re-check, and the queue state is committed before the
+    /// Returns whether the take was still present. Every in-flight take is
+    /// the FIFO barrier, so every commit lifts it and publishes
+    /// `IoEvents::IN` unconditionally: a waiter that registered while the take
+    /// blocked the stream must wake and re-check even when the queue ends up
+    /// empty (a `VMIN=0` read then completes with 0 bytes instead of sleeping
+    /// until unrelated future input), and later input in `buf_rx` exposed by
+    /// the lift wakes with it. The queue state is committed before the
     /// notification.
     pub fn commit_take(&mut self, id: u64, delivered: usize) -> bool {
         let Some(index) = self.taken.iter().position(|chunk| chunk.id == id) else {
@@ -706,12 +708,8 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         } else {
             chunk.readable = true;
         }
-        // A full-consume commit removes the entry and lifts the FIFO barrier:
-        // later input in `buf_rx` becomes takeable and must wake waiters too.
-        if self.rx_available() > 0 {
-            let source = self.rx_poll_source();
-            unsafe { source.wake(IoEvents::IN) };
-        }
+        let source = self.rx_poll_source();
+        unsafe { source.wake(IoEvents::IN) };
         true
     }
 
@@ -732,6 +730,11 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         // commit_take finds no entry and restores nothing.
         self.taken.clear();
         self.eof_ready.store(false, Ordering::Release);
+        // The flush lifts any FIFO barrier and changes readiness: parked
+        // readers must wake and re-check (Linux's `n_tty_flush_buffer` wakes
+        // `read_wait`).
+        let source = self.rx_poll_source();
+        unsafe { source.wake(IoEvents::IN) };
         Ok(())
     }
 
