@@ -446,6 +446,32 @@ features = ["cpu-tests/io"]
             std_entry = ci_suite.resolve_suite_selections(root, checks, ["test-suit/arceos/cpu/normal/std/Cargo.toml"])
             self.assertIn("board-io", {item.template_id for item in std_entry})
 
+    def test_unregistered_arch_path_falls_back_to_registered_cpu_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checks = self.make_workspace(root)
+            cases = {
+                "test-suit/arceos/cpu/src/io/riscv32.rs": {
+                    "cpu-aarch64",
+                    "cpu-x86_64",
+                    "board-io",
+                },
+                "test-suit/arceos/cpu/normal/configs/riscv32/io/qemu.toml": {
+                    "cpu-aarch64",
+                    "cpu-x86_64",
+                },
+            }
+            for source, expected in cases.items():
+                with self.subTest(source=source):
+                    selections = ci_suite.resolve_suite_selections(root, checks, [source])
+                    self.assertEqual(
+                        {item.template_id for item in selections},
+                        expected,
+                    )
+                    self.assertTrue(
+                        all("riscv32" not in item.command for item in selections)
+                    )
+
     def test_board_scoped_source_routes_only_its_board_consumers(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -495,6 +521,90 @@ features = ["cpu-tests/io"]
             (root / "test-suit/arceos/cpu/normal/configs/x86_64/beta/qemu.toml").unlink()
             with self.assertRaises(ci_suite.SuiteRouteError):
                 ci_suite.validate_suite_catalog(root, checks)
+
+class ArceosRustSuiteArchRoutingTests(unittest.TestCase):
+    def make_workspace(self, root: Path) -> list[dict]:
+        board = root / "test-suit/arceos/board-demo/probe"
+        board.mkdir(parents=True)
+        (board / "build-aarch64-unknown-none-softfloat.toml").write_text(
+            'package = "arceos-test-suit"\n'
+            'target = "aarch64-unknown-none-softfloat"\n'
+        )
+        (board / "board-demo.toml").write_text('board_type = "Demo"\n')
+        (board.parent / "suite.toml").write_text('''
+schema_version = 1
+board = "demo"
+run_order = ["probe"]
+[batches.probe]
+arch = "aarch64"
+image = "std"
+executor = "rust"
+package = "arceos-test-suit"
+build_config = "probe/build-aarch64-unknown-none-softfloat.toml"
+board_config = "probe/board-demo.toml"
+[[batches.probe.tests]]
+id = "delivery"
+entry = "crate::task::delivery::run"
+returns = "result"
+features = []
+''')
+        checks = [
+            {
+                "id": f"arceos-{arch}",
+                "name": f"QEMU {arch}",
+                "command": "fixture",
+                "suite": [{"kind": "arceos-qemu", "arch": arch}],
+            }
+            for arch in ("aarch64", "x86_64", "riscv64", "loongarch64")
+        ]
+        checks.append(
+            {
+                "id": "arceos-board",
+                "name": "Board demo",
+                "command": "fixture",
+                "suite": [
+                    {"kind": "arceos-board", "board": "demo", "cases": ["probe"]}
+                ],
+            }
+        )
+        return checks
+
+    def test_unregistered_arch_falls_back_to_registered_qemu_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checks = self.make_workspace(root)
+            expected = {f"arceos-{arch}" for arch in ("aarch64", "x86_64", "riscv64", "loongarch64")}
+            for source in (
+                "test-suit/arceos/rust/qemu-riscv32.toml",
+                "test-suit/arceos/rust/build-riscv32imac-unknown-none-elf.toml",
+                "test-suit/arceos/rust/src/task/yield_now/fp/riscv32.rs",
+            ):
+                with self.subTest(source=source):
+                    selections = ci_suite.resolve_suite_selections(root, checks, [source])
+                    self.assertEqual({item.template_id for item in selections}, expected)
+
+    def test_registered_and_unregistered_arch_paths_do_not_route_to_board_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checks = self.make_workspace(root)
+            arch_sources = {
+                "test-suit/arceos/rust/qemu-riscv64.toml": {"arceos-riscv64"},
+                "test-suit/arceos/rust/src/task/yield_now/fp/riscv64.rs": {
+                    "arceos-riscv64"
+                },
+                "test-suit/arceos/rust/src/task/yield_now/fp/riscv32.rs": {
+                    f"arceos-{arch}" for arch in ("aarch64", "x86_64", "riscv64", "loongarch64")
+                },
+            }
+            for source, expected in arch_sources.items():
+                with self.subTest(source=source):
+                    selections = ci_suite.resolve_suite_selections(root, checks, [source])
+                    self.assertEqual({item.template_id for item in selections}, expected)
+            shared = ci_suite.resolve_suite_selections(
+                root, checks, ["test-suit/arceos/rust/suite.toml"]
+            )
+            self.assertIn("arceos-board", {item.template_id for item in shared})
+
 
 class DriverBatchRoutingTests(unittest.TestCase):
     def test_shared_driver_image_routes_members_and_rejects_missing_output_fixture(self):

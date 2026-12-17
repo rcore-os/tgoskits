@@ -16,6 +16,13 @@ ARCH_TARGETS = {
     "loongarch64": "loongarch64-unknown-none-softfloat",
     "riscv32": "riscv32imac-unknown-none-elf",
 }
+# Architectures with registered CI checks for each OS. ArceOS RV32 has no CI
+# check yet and AxVisor does not support RV32; Starry registers RV32 QEMU.
+CI_IMPACT_ARCHES = {
+    "arceos": tuple(arch for arch in ARCH_TARGETS if arch != "riscv32"),
+    "starry": tuple(ARCH_TARGETS),
+    "axvisor": tuple(arch for arch in ARCH_TARGETS if arch != "riscv32"),
+}
 OS_ROOT_PACKAGES = {
     "arceos": "arceos-test-suit",
     "starry": "starryos",
@@ -152,7 +159,7 @@ class CiImpact:
             targets=tuple(
                 f"{os_name}:{arch}"
                 for os_name in OS_ROOT_PACKAGES
-                for arch in ARCH_TARGETS
+                for arch in CI_IMPACT_ARCHES[os_name]
             ),
         )
 
@@ -412,11 +419,16 @@ def analyze_changed_paths(
             for os_name, root_id in root_ids.items():
                 if root_id in affected_ids:
                     affected_oses.add(os_name)
-            if _affected_axtest_runs_in_arceos_ci(metadata, affected_ids, arch):
+            if (
+                _affected_axtest_runs_in_arceos_ci(metadata, affected_ids, arch)
+                and arch in CI_IMPACT_ARCHES["arceos"]
+            ):
                 targets.add(f"arceos:{arch}")
 
         for os_name in affected_oses:
-            targets.update(f"{os_name}:{arch}" for arch in ARCH_TARGETS)
+            targets.update(
+                f"{os_name}:{arch}" for arch in CI_IMPACT_ARCHES[os_name]
+            )
 
         return CiImpact(
             full=False,
@@ -767,12 +779,13 @@ def _input_selection_targets(selection: str) -> set[str]:
     if os_name not in OS_ROOT_PACKAGES:
         return set()
     _, _, value = detail.partition(":")
+    supported = CI_IMPACT_ARCHES[os_name]
     if value in ARCH_TARGETS:
-        return {f"{os_name}:{value}"}
+        return {f"{os_name}:{value}"} if value in supported else set()
     arches = _arch_hints(Path(value))
     if arches:
-        return {f"{os_name}:{arch}" for arch in arches}
-    return {f"{os_name}:{arch}" for arch in ARCH_TARGETS}
+        return {f"{os_name}:{arch}" for arch in arches if arch in supported}
+    return {f"{os_name}:{arch}" for arch in supported}
 
 
 def _arch_hints(path: Path) -> set[str]:
