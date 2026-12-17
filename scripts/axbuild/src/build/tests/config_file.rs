@@ -112,32 +112,60 @@ CUSTOM = "literal ${value}"
 }
 
 #[test]
-fn riscv32_rejects_multiple_cpus_before_cargo_build() {
+fn riscv32_requires_explicit_single_cpu_before_cargo_build() {
     let root = tempfile::tempdir().unwrap();
     let source_path = root.path().join("synthetic-riscv32.toml");
     let source = source_path.as_path();
-    let input = "target = 'riscv32imac-unknown-none-elf'\nmax_cpu_num = 2";
-    let arceos: ArceosConfig =
-        parse_build_config(source, &format!("package = 'synthetic-app'\n{input}")).unwrap();
-    let starry: StarryConfig = parse_build_config(source, input).unwrap();
-    let axvisor: AxvisorConfig = parse_build_config(source, input).unwrap();
-    for error in [
-        arceos.validate().unwrap_err(),
-        starry.validate().unwrap_err(),
-        axvisor.validate().unwrap_err(),
+    for (input, value_hint) in [
+        (
+            "target = 'riscv32imac-unknown-none-elf'",
+            "max_cpu_num=\"<unset>\"",
+        ),
+        (
+            "target = 'riscv32imac-unknown-none-elf'\nmax_cpu_num = 2",
+            "max_cpu_num=\"2\"",
+        ),
     ] {
-        let message = error.to_string();
-        assert!(
-            message.contains("max_cpu_num") && message.contains("RISC-V32"),
-            "{message}"
-        );
+        let arceos: ArceosConfig =
+            parse_build_config(source, &format!("package = 'synthetic-app'\n{input}")).unwrap();
+        let starry: StarryConfig = parse_build_config(source, input).unwrap();
+        let axvisor: AxvisorConfig = parse_build_config(source, input).unwrap();
+        for error in [
+            arceos.validate().unwrap_err(),
+            starry.validate().unwrap_err(),
+            axvisor.validate().unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains(value_hint), "{message}");
+            assert!(
+                message.contains("RISC-V32") && message.contains("max_cpu_num = 1"),
+                "{message}"
+            );
+        }
     }
+    let zero: ArceosConfig = parse_build_config(
+        source,
+        "package = 'synthetic-app'\ntarget = 'riscv32imac-unknown-none-elf'\nmax_cpu_num = 0",
+    )
+    .unwrap();
+    assert!(
+        zero.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("nonzero CPU capacity")
+    );
     let single: ArceosConfig = parse_build_config(
         source,
         "package = 'synthetic-app'\ntarget = 'riscv32imac-unknown-none-elf'\nmax_cpu_num = 1",
     )
     .unwrap();
     single.validate().unwrap();
+    let riscv64_multicore: ArceosConfig = parse_build_config(
+        source,
+        "package = 'synthetic-app'\ntarget = 'riscv64gc-unknown-none-elf'\nmax_cpu_num = 2",
+    )
+    .unwrap();
+    riscv64_multicore.validate().unwrap();
 }
 
 #[test]
