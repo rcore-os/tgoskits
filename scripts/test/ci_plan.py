@@ -87,7 +87,7 @@ TEST_GROUP_OUTPUT_PREFIXES = {
 SUPPORTED_IMPACT_TARGETS = {
     f"{os_name}:{arch}"
     for os_name in ("arceos", "starry", "axvisor")
-    for arch in ("aarch64", "x86_64", "riscv64", "loongarch64")
+    for arch in ARCH_TARGETS
 }
 CHECK_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 TOP_LEVEL_FIELDS = {
