@@ -33,6 +33,12 @@ PARTITION_TABLE_ADDR = 0x8000
 IMAGE_ADDR = 0x210000
 MANIFEST_ADDR = 0x70F000
 ROOTFS_ADDR = 0x710000
+PARTITION_SIZE = 0x500000
+IMAGE_LOAD_ADDR = 0x5000_0000
+IMAGE_SPAN_LIMIT = 0x50E8_0000
+IMAGE_MAGIC = b"RISCV\0\0\0"
+IMAGE_MAGIC2 = 0x0543_5352
+MANIFEST_SIZE = 4096
 MANIFEST_MAGIC = 0x455A_4953
 TICK_WRAP_SECONDS = 2**32 / 320_000_000  # 32-bit time CSR at 320 MHz
 BOOT_PROMPT = re.compile(rb"(?:^|\r?\n)(?:~|/) # ")
@@ -56,21 +62,77 @@ class TestFailure(Exception):
     pass
 
 
+def baud_speed(baud):
+    name = f"B{baud}"
+    if not hasattr(termios, name):
+        raise TestFailure(f"unsupported console baud rate {baud}")
+    return getattr(termios, name)
+
+
+def configure_tty(fd, baud):
+    attrs = termios.tcgetattr(fd)
+    attrs[0] = 0
+    attrs[1] = 0
+    attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+    attrs[3] = 0
+    speed = baud_speed(baud)
+    attrs[4] = speed
+    attrs[5] = speed
+    attrs[6][termios.VMIN] = 0
+    attrs[6][termios.VTIME] = 0
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    termios.tcflush(fd, termios.TCIFLUSH)
+
+
+def preflight_serial(port, baud):
+    baud_speed(baud)
+    try:
+        fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError as error:
+        raise TestFailure(f"cannot open serial port {port}: {error}") from error
+    try:
+        configure_tty(fd, baud)
+    except (OSError, termios.error) as error:
+        raise TestFailure(f"cannot configure serial port {port}: {error}") from error
+    finally:
+        os.close(fd)
+
+
+def preflight_log(log_path):
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "ab"):
+            pass
+    except OSError as error:
+        raise TestFailure(f"cannot write board test log {log_path}: {error}") from error
+
+
+def resolve_espflash(explicit):
+    candidates = [explicit] if explicit else [shutil.which("espflash")]
+    if not explicit:
+        candidates.append(str(Path.home() / ".cargo" / "bin" / "espflash"))
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = Path(candidate).expanduser()
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+        found = shutil.which(candidate)
+        if found:
+            return found
+    raise TestFailure(
+        f"espflash executable not found or not executable: {explicit or 'espflash'}"
+    )
+
+
 class SerialPort:
     def __init__(self, port, baud):
         self.fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-        attrs = termios.tcgetattr(self.fd)
-        attrs[0] = 0
-        attrs[1] = 0
-        attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
-        attrs[3] = 0
-        speed = getattr(termios, f"B{baud}")
-        attrs[4] = speed
-        attrs[5] = speed
-        attrs[6][termios.VMIN] = 0
-        attrs[6][termios.VTIME] = 0
-        termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
-        termios.tcflush(self.fd, termios.TCIFLUSH)
+        try:
+            configure_tty(self.fd, baud)
+        except BaseException:
+            os.close(self.fd)
+            raise
         self.capture = bytearray()
         self.log_file = None
 
@@ -126,11 +188,43 @@ class SerialPort:
         return output
 
 
+def verify_image(image, data):
+    if len(data) < 0x40:
+        raise TestFailure(
+            f"image {image} is {len(data)} B, smaller than the 64-byte RISC-V header"
+        )
+    if data[0x30:0x38] != IMAGE_MAGIC:
+        raise TestFailure(f"image {image} is missing the RISCV magic at 0x30")
+    magic2 = struct.unpack("<I", data[0x38:0x3C])[0]
+    if magic2 != IMAGE_MAGIC2:
+        raise TestFailure(
+            f"image {image} magic2 is {magic2:#x}, expected {IMAGE_MAGIC2:#x}"
+        )
+    span = struct.unpack("<Q", data[0x10:0x18])[0]
+    if span < len(data):
+        raise TestFailure(
+            f"image {image} span {span:#x} is smaller than its size {len(data):#x}"
+        )
+    if IMAGE_LOAD_ADDR + span > IMAGE_SPAN_LIMIT:
+        raise TestFailure(
+            f"image {image} span {span:#x} exceeds the loader limit "
+            f"{IMAGE_SPAN_LIMIT:#x} from {IMAGE_LOAD_ADDR:#x}"
+        )
+    if len(data) > PARTITION_SIZE - 12:
+        raise TestFailure(
+            f"image {image} is {len(data)} B, exceeding the {PARTITION_SIZE:#x} B "
+            f"linux partition payload limit {PARTITION_SIZE - 12} B"
+        )
+
+
 def verify_manifest(image, manifest):
     data = image.read_bytes()
+    verify_image(image, data)
     raw = manifest.read_bytes()
-    if len(raw) < 12:
-        raise TestFailure(f"manifest {manifest} is shorter than 12 bytes")
+    if len(raw) != MANIFEST_SIZE:
+        raise TestFailure(
+            f"manifest {manifest} is {len(raw)} B, expected {MANIFEST_SIZE} B"
+        )
     magic, size, crc = struct.unpack("<III", raw[-12:])
     if magic != MANIFEST_MAGIC:
         raise TestFailure(f"manifest magic is {magic:#x}, expected {MANIFEST_MAGIC:#x}")
@@ -204,9 +298,15 @@ def run(args):
         Path(args.partition_table).expanduser().resolve() if args.partition_table else None
     )
     log_path = Path(args.log).expanduser().resolve()
-    espflash = args.espflash or shutil.which("espflash") or str(
-        Path.home() / ".cargo" / "bin" / "espflash"
-    )
+
+    baud_speed(args.baud)
+    if args.flash_baud <= 0:
+        raise TestFailure(f"invalid flash baud rate {args.flash_baud}")
+    preflight_serial(args.port, args.baud)
+    preflight_log(log_path)
+    espflash = None
+    if not args.no_flash:
+        espflash = resolve_espflash(args.espflash)
 
     if args.build:
         subprocess.run(
@@ -268,22 +368,37 @@ def run(args):
 
         uptime_out = serial.command("cat /proc/uptime", args.command_timeout)
         first_uptime = parse_uptime(uptime_out)
-        print(f"timer: first uptime {first_uptime:.2f}s; waiting past tick wrap", flush=True)
-        time.sleep(args.wrap_wait)
-        uptime_out = serial.command("cat /proc/uptime", args.command_timeout)
-        second_uptime = parse_uptime(uptime_out)
-        if second_uptime < first_uptime + args.wrap_wait - 3.0:
+        print(f"timer: first uptime {first_uptime:.2f}s", flush=True)
+        if first_uptime >= TICK_WRAP_SECONDS:
             raise TestFailure(
-                f"uptime did not advance across wait: {first_uptime:.2f}s -> {second_uptime:.2f}s"
+                f"first uptime sample {first_uptime:.2f}s is not before the 32-bit "
+                f"tick wrap ({TICK_WRAP_SECONDS:.2f}s); cannot bracket the wrap"
             )
-        if second_uptime <= TICK_WRAP_SECONDS:
+        deadline = time.monotonic() + args.wrap_timeout
+        second_uptime = first_uptime
+        samples = 0
+        while second_uptime <= TICK_WRAP_SECONDS:
+            if time.monotonic() >= deadline:
+                raise TestFailure(
+                    f"uptime {second_uptime:.2f}s did not pass the 32-bit tick wrap "
+                    f"({TICK_WRAP_SECONDS:.2f}s) within {args.wrap_timeout}s"
+                )
+            uptime_out = serial.command("cat /proc/uptime", args.command_timeout)
+            second_uptime = parse_uptime(uptime_out)
+            samples += 1
+            if second_uptime < first_uptime:
+                raise TestFailure(
+                    f"uptime went backwards: {first_uptime:.2f}s -> {second_uptime:.2f}s"
+                )
+            print(f"timer: uptime sample {second_uptime:.2f}s", flush=True)
+        if not (first_uptime < TICK_WRAP_SECONDS < second_uptime):
             raise TestFailure(
-                f"uptime {second_uptime:.2f}s did not pass the 32-bit tick wrap "
-                f"({TICK_WRAP_SECONDS:.2f}s)"
+                f"tick wrap not bracketed: {first_uptime:.2f}s -> {second_uptime:.2f}s "
+                f"(wrap {TICK_WRAP_SECONDS:.2f}s)"
             )
         print(
-            f"timer: uptime advanced to {second_uptime:.2f}s past the "
-            f"{TICK_WRAP_SECONDS:.2f}s tick wrap",
+            f"timer: uptime crossed the {TICK_WRAP_SECONDS:.2f}s tick wrap in "
+            f"{samples} resample(s): {first_uptime:.2f}s -> {second_uptime:.2f}s",
             flush=True,
         )
 
@@ -347,15 +462,15 @@ def main():
     parser.add_argument("--boot-timeout", type=float, default=60.0)
     parser.add_argument("--command-timeout", type=float, default=40.0)
     parser.add_argument(
-        "--wrap-wait",
+        "--wrap-timeout",
         type=float,
-        default=8.0,
-        help="seconds to wait between uptime samples to cross the tick wrap",
+        default=60.0,
+        help="seconds allowed for uptime sampling to cross the tick wrap",
     )
     args = parser.parse_args()
     try:
         run(args)
-    except (TestFailure, subprocess.CalledProcessError) as error:
+    except Exception as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
     return 0

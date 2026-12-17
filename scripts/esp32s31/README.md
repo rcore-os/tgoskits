@@ -150,22 +150,41 @@ espflash write-bin -c esp32s31 -p PORT -B 921600 0x710000 out/rootfs.ext2
 `board-test.py` 在连接于 `/dev/ttyUSB0` 的 ESP32-S31 实板上执行端到端验证：
 
 1. 可选执行 `cargo xtask starry build --preset esp32s31`；
-2. 校验 `linux.size` 的 magic、镜像大小与 CRC32；
-3. 按顺序烧写分区表（可选）、rootfs（可选）、`Image`（`0x210000`）、
+2. 首次烧写前校验串口可打开、波特率可解析、`espflash` 可执行、日志路径可写；
+3. 校验 `Image` 的 RISC-V 头 magic、span、载荷上限（`<= 0x500000 - 12`），以及
+   `linux.size` 恰好 4096 字节、magic、镜像大小与 CRC32；任一失败在烧写前拒绝；
+4. 按顺序烧写分区表（可选）、rootfs（可选）、`Image`（`0x210000`）、
    清单 `linux.size`（`0x70F000`，最后写入）；
-4. 通过 CP210x 的 DTR/RTS 线复位进入正常启动，捕获 115200 8N1 串口日志；
-5. 检查 StarryOS RV32 banner、内核初始化日志、内置 initramfs、ext2 只读根挂载
+5. 通过 CP210x 的 DTR/RTS 线复位进入正常启动，捕获 115200 8N1 串口日志；
+6. 检查 StarryOS RV32 banner、内核初始化日志、内置 initramfs、ext2 只读根挂载
    与用户态 init 标记 `STARRY_RV32_BOARD_INIT_PASSED`；
-6. 交互执行 `echo`、两次 `cat /proc/uptime`（间隔覆盖 32 位 tick 回绕
-   `13.42 s`）、`uname -a` 与稳定标记，确认 CLIC timer、动态用户态与 shell 持续可用；
-7. 扫描日志中的 panic、未知 trap、未路由 CLIC 输入、init 查找失败与
+7. 交互执行 `echo`，循环采样 `cat /proc/uptime` 直到跨过 32 位 tick 回绕
+   `13.42 s`（显式断言首采样 `< 13.42 s`、末采样 `> 13.42 s`，带超时），再执行
+   `uname -a` 与稳定标记，确认 CLIC timer、动态用户态与 shell 持续可用；
+8. 扫描日志中的 panic、未知 trap、未路由 CLIC 输入、init 查找失败与
    `RuntimeFailure(4)`，把完整串口日志写入 `target/esp32s31-starry/board-test.log`。
 
-完整板测流程：
+完整板测流程（首次从厂商分区布局切换时烧写分区表）：
 
 ```bash
 cargo xtask starry build --preset esp32s31
+./scripts/esp32s31/extract-userland.sh <squashfs-or-flash> [offset] out/userland
 ./scripts/esp32s31/make-ext2-rootfs.sh out/userland out/rootfs.ext2 0x200000
+python3 scripts/esp32s31/board-test.py \
+    --partition-table scripts/esp32s31/partition-table.bin \
+    --rootfs out/rootfs.ext2
+```
+
+或先用 `espflash` 单独写入分区表：
+
+```bash
+espflash write-bin -c esp32s31 -p /dev/ttyUSB0 -B 921600 0x8000 \
+    scripts/esp32s31/partition-table.bin
+```
+
+分区表已写入后只更新 rootfs/内核：
+
+```bash
 python3 scripts/esp32s31/board-test.py --rootfs out/rootfs.ext2
 ```
 
@@ -180,3 +199,5 @@ python3 scripts/esp32s31/board-test.py
 ```bash
 python3 scripts/esp32s31/board-test.py --no-flash
 ```
+
+说明：本次实板验证未走 `--partition-table` 分支，分区表沿用板上已写入版本。
