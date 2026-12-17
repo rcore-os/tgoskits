@@ -1816,6 +1816,78 @@ mod tests {
     }
 
     #[test]
+    fn commit_take_wakes_on_empty_barrier_lift() {
+        // Final review of round 6: a full-consume commit lifts the FIFO
+        // barrier with an EMPTY queue. A reader parked behind the barrier must
+        // still wake and re-check: a VMIN=0 read then completes with 0 bytes
+        // instead of sleeping until unrelated future input arrives (Linux
+        // wakes the reader when the serialized reader unlocks).
+        let terminal = Arc::new(Terminal::default());
+        let (mut ldisc, mut buf_tx) = placeholder_ldisc(&terminal);
+        *terminal.termios.lock_irqsave() =
+            Arc::new(noncanonical_termios().with_vmin_vtime(1, 0));
+        assert_eq!(buf_tx.push_slice(b"back"), 4);
+        let policy = ldisc.read_policy();
+
+        let mut staging = [0u8; 8];
+        let (taken, take_id) = ldisc.read_with_policy(&mut staging, policy).unwrap();
+        assert_eq!(&staging[..taken], b"back");
+
+        let input_ready = ldisc.rx_poll_source();
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = core::task::Waker::from(flag.clone());
+        let mut registrar = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&waker);
+        unsafe { registrar.register(input_ready.as_ref(), axpoll::IoEvents::IN) };
+
+        // Full delivery with nothing behind it: the lift must wake anyway.
+        assert!(ldisc.commit_take(take_id, taken));
+        assert_eq!(ldisc.rx_available(), 0);
+        assert!(
+            flag.0.load(Ordering::Acquire),
+            "barrier lift with an empty queue must still wake registered waiters"
+        );
+    }
+
+    #[test]
+    fn drain_input_wakes_waiters_behind_in_flight_take() {
+        // Final review of round 6: TCIFLUSH during an in-flight copy discards
+        // the taken chunk and lifts the barrier; a reader parked behind it
+        // must wake and re-check instead of sleeping forever.
+        //
+        // The Passive variant is used because `drain_input` locks the
+        // InterruptDriven reader, and host unit tests have no ax-task runtime.
+        let terminal = Arc::new(Terminal::default());
+        let mut ldisc = LineDiscipline::new(
+            terminal.clone(),
+            TtyConfig {
+                reader: MockReader::new(b"back".to_vec()),
+                writer: MockWriter,
+                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
+            },
+        );
+        *terminal.termios.lock_irqsave() =
+            Arc::new(noncanonical_termios().with_vmin_vtime(1, 0));
+        let policy = ldisc.read_policy();
+
+        let mut staging = [0u8; 8];
+        let (taken, take_id) = ldisc.read_with_policy(&mut staging, policy).unwrap();
+        assert_eq!(&staging[..taken], b"back");
+
+        let input_ready = ldisc.rx_poll_source();
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = core::task::Waker::from(flag.clone());
+        let mut registrar = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&waker);
+        unsafe { registrar.register(input_ready.as_ref(), axpoll::IoEvents::IN) };
+
+        ldisc.drain_input().unwrap();
+        assert!(
+            flag.0.load(Ordering::Acquire),
+            "flush lifting the barrier must wake registered waiters"
+        );
+        assert!(!ldisc.commit_take(take_id, 0), "the flush wins");
+    }
+
+    #[test]
     fn take_rx_serializes_behind_in_flight_take() {
         // Round-6 review F-001: concurrent readers are serialized by the FIFO
         // barrier, like Linux's `atomic_read_lock`. The second take starts
