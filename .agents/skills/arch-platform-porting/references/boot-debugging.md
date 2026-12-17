@@ -83,6 +83,8 @@ x86 直接启动 Linux 时，修改内核命令行策略前核验：
 
 Q35 的 PCI ECAM 地址和几何必须由同一个已解析设备图同时驱动运行时映射、PCIEXBAR、MCFG 与资源保留。MCFG 和根级 `PNP0C02` `_CRS` 描述 ECAM；不要把 ECAM 加入 `PCI0._CRS` 的转发窗口。直接 Linux 启动还需在 E820 保留同一区间。验证时让 direct、fw_cfg/OVMF 与 PCI 枚举断言确认 MCFG 可读且 Linux `/proc/iomem` 登记相同的 `PCI MMCONFIG` 范围。细节见 [x86 Q35 ECAM 设计](../../../../docs/design/axvisor-x86-q35-ecam.md)。
 
+x86 Q35 上，OVMF 使用[固件内置的 ECAM 基址](https://github.com/tianocore/edk2/blob/master/OvmfPkg/OvmfPkgX64.dsc) `0xe0000000`。UEFI 客户机在这里使用同一虚拟 PCI 根的别名窗口，MCFG 与 PCIEXBAR 仍指向 `0xb0000000`。[固件探测的 TPM 窗口](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/PlatformInitLib/Platform.c) `0xfed40000..0xfed50000` 按未安装设备处理。两者均由客户机设备图占用。验证时确认固件探测没有触发宿主直通映射，另用实际读写隐式窗口的客户机确认缺少 DMA 停稳证明时删除被拒绝。
+
 x86 OVMF 或基本输入输出系统启动时，核验设备图固定的端口窗口 `0x510..0x512` 与 `0x514..0x51c` 已陷入，并确认 fw_cfg 发布 `etc/acpi/tables`、`etc/acpi/rsdp` 和 `etc/table-loader`。选择器读取成功不能证明表已安装；检查表加载器的直接内存访问操作，并确认 Linux 通过扩展系统描述表发现 `DSDT`、`APIC`、`FACP`、`SPCR`。Linux 的 `/sys/firmware/acpi/tables` 不导出根扩展系统描述表。
 
 Axvisor x86 嵌套 OVMF 用例按下列顺序调试：
@@ -238,6 +240,8 @@ GPIO、SCMI、IOC、PHP GRF 和 PHY GRF 依赖。`pci=nomsi` 明确验证物理 
 调试时先确认类型化逐处理器布局已最终确定并冻结，再绑定处理器。次处理器同时检查体系结构寄存器及其定义镜像，例如 RISC-V `sscratch` 或 LoongArch KS3。第二个逐处理器当前上下文变量可能掩盖普通执行中的陈旧寄存器，却在陷阱或虚拟处理器退出时失败，因此不得作为后备。
 
 RISC-V H 扩展的异常探测由 `ax_cpu::capability::has_hypervisor_extension` 维护。探测仅在固定 CSR 指令窗口借用 `sscratch`，正常路径和非法指令路径都必须在返回 Rust 前恢复原值，再恢复宿主向量和中断状态。检查迁移时运行 ArceOS `cpu/hypervisor-probe` 的 H 开启和关闭配置；ISA 字符串或 H 开启后的启动成功不能证明异常返回路径。宿主与客户机整数寄存器共用 `ax_cpu::registers::GeneralRegisters`，汇编偏移通过 `GprIndex::byte_offset` 获取。客户机入口位于 `axcpu/src/arch/riscv64/entry/guest.S`，在返回 Rust 前保存退出 CSR 并恢复宿主 FP、FCSR、TLS 和 scratch。ArceOS `cpu/guest-entry` 覆盖可信 VS 代码的两次进入与退出；Bare 翻译用例不能替代二阶段隔离和绑定生命周期验证。
+
+排查 AxVM 客户机向量能力时，从最终 Guest DTB 的启用 CPU 节点开始核对。无 DTB 或无向量声明的客户机保留标量调度策略；向量客户机检查实际绑核的宿主设备树 ISA 与硬件探测 VLEN。AArch64 宿主次核初始化失败时，检查任务或独占核 IPI 的逐核结果。仅成功完成初始化的核进入 vCPU 候选，协调者会报告失败与超时。
 
 ## 最终映像运行模式
 
