@@ -3,11 +3,17 @@
  *
  * The file stores one array of nightly entries per source:
  *
- *   {"axvisor": [{"date", "revision", "run_id"?, "metrics": [{name, unit, value}]}]}
+ *   {"axvisor": [{"date", "revision", "run_id"?, "metrics": [{name, unit, value, verified?}]}]}
  *
  * A metric name is a path: the first segment is the case, the last segment is
  * the series label and everything between them is the chart group. The unit
- * splits a group, because one chart can only show one unit.
+ * splits a group, because one chart can only show one unit. After any catalog
+ * conversion, the same metric name in different displayed units stays
+ * separate, so a historical unit change never mixes values in one chart.
+ *
+ * Historical `virtio-net-iperf3` entries are only valid when the report marks
+ * them `verified: true`; unverified entries are withheld and recorded on the
+ * source so the page can explain the omission.
  *
  * One metric per chart: a path and unit that hold more than one series give
  * every series a chart of its own, so a chart only ever compares the same
@@ -31,28 +37,20 @@ import {
 } from './catalog.js';
 
 export const SOURCE_TITLES = {axvisor: 'AxVisor', starry: 'StarryOS'};
+export const UNVERIFIED_IPERF3_NOTE = '历史 iperf3 结果缺少完整复核证据，未作为有效成绩展示。';
+
+const IPERF3_METRIC_PREFIX = 'virtio-net-iperf3';
 
 const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(value);
+const metricKey = (name, unit) => `${name}\u0000${unit}`;
 
-/**
- * Show a published unit as another one: the unit becomes the displayed one
- * and every value is scaled, so charts, tables, alerts and exports all speak
- * the same unit.
- */
-function convertUnits(unitsByName, valuesByName) {
-  for (const [name, unit] of unitsByName) {
-    const conversion = UNIT_CONVERSIONS[unit];
-    if (!conversion) continue;
-    unitsByName.set(name, conversion.unit);
-    const values = valuesByName.get(name);
-    if (!values) continue;
-    for (let index = 0; index < values.length; index += 1) {
-      // Rounded, so a scaled value does not carry float noise into ratios.
-      if (isFiniteNumber(values[index])) {
-        values[index] = Number((values[index] * conversion.factor).toFixed(6));
-      }
-    }
+function isUnverifiedIperf3Metric(metric) {
+  const {name} = metric;
+  if (typeof name !== 'string') return false;
+  if (name !== IPERF3_METRIC_PREFIX && !name.startsWith(`${IPERF3_METRIC_PREFIX}/`)) {
+    return false;
   }
+  return metric.verified !== true;
 }
 
 function compareText(left, right) {
@@ -71,20 +69,32 @@ function isEntry(entry) {
 
 function readMetrics(entry) {
   const values = new Map();
-  const units = new Map();
-  const names = [];
+  const keys = [];
+  let hasUnverifiedIperf3 = false;
   for (const metric of entry.metrics) {
     if (metric === null || typeof metric !== 'object') continue;
+    if (isUnverifiedIperf3Metric(metric)) {
+      hasUnverifiedIperf3 = true;
+      continue;
+    }
     const {name, unit, value} = metric;
     if (typeof name !== 'string' || name === '' || !isFiniteNumber(value)) continue;
     // A disabled case is not measured any more, so its metrics never enter the
     // normalized data: no series, no group, no case, no CSV row.
     if (caseDefinition(name.split('/')[0])?.disabled === true) continue;
-    if (!values.has(name)) names.push(name);
-    values.set(name, value);
-    if (typeof unit === 'string' && unit !== '' && !units.has(name)) units.set(name, unit);
+
+    const publishedUnit = typeof unit === 'string' ? unit : '';
+    const conversion = UNIT_CONVERSIONS[publishedUnit];
+    const displayUnit = conversion?.unit ?? publishedUnit;
+    // Rounded, so a scaled value does not carry float noise into ratios.
+    const displayValue = conversion
+      ? Number((value * conversion.factor).toFixed(6))
+      : value;
+    const key = metricKey(name, displayUnit);
+    if (!values.has(key)) keys.push({key, name, unit: displayUnit});
+    values.set(key, displayValue);
   }
-  return {names, units, values};
+  return {keys, values, hasUnverifiedIperf3};
 }
 
 function readRunId(entry) {
@@ -140,10 +150,16 @@ function buildSource(sourceId, entries) {
   });
 
   const builds = [];
-  const valuesByName = new Map();
-  const unitsByName = new Map();
+  const metricsByKey = new Map();
+  const buildMetricKeys = [];
+  let hasUnverifiedIperf3 = false;
   for (const {entry, id, revision, runId} of sorted) {
-    const {names, units, values} = readMetrics(entry);
+    const {
+      keys,
+      values,
+      hasUnverifiedIperf3: unverifiedIperf3,
+    } = readMetrics(entry);
+    if (unverifiedIperf3) hasUnverifiedIperf3 = true;
     const index = builds.length;
     builds.push({
       id,
@@ -152,34 +168,53 @@ function buildSource(sourceId, entries) {
       revision,
       shortRevision: revision.slice(0, 7),
       runId,
-      metricCount: names.length,
-      names,
+      metricCount: keys.length,
+      names: keys.map(({name}) => name),
     });
-    for (const name of names) {
-      if (!valuesByName.has(name)) {
-        valuesByName.set(name, new Array(index).fill(null));
-        unitsByName.set(name, units.get(name) ?? '');
+    buildMetricKeys.push(keys.map(({key}) => key));
+    for (const {key, name, unit} of keys) {
+      if (!metricsByKey.has(key)) {
+        metricsByKey.set(key, {
+          name,
+          unit,
+          values: new Array(index).fill(null),
+        });
       }
-      valuesByName.get(name)[index] = values.get(name);
+      metricsByKey.get(key).values[index] = values.get(key);
     }
   }
   // A series that first appeared in a later build keeps explicit nulls for
   // the earlier builds instead of array holes.
-  for (const values of valuesByName.values()) {
-    for (let index = values.length; index < builds.length; index += 1) values[index] = null;
+  for (const metric of metricsByKey.values()) {
+    for (let index = metric.values.length; index < builds.length; index += 1) {
+      metric.values[index] = null;
+    }
   }
 
-  convertUnits(unitsByName, valuesByName);
+  // Keep the published metric name as the series id unless the same name
+  // exists in more than one unit; those need distinct ids to coexist.
+  const unitsByName = new Map();
+  for (const {name, unit} of metricsByKey.values()) {
+    if (!unitsByName.has(name)) unitsByName.set(name, new Set());
+    unitsByName.get(name).add(unit);
+  }
+  const seriesIdByKey = new Map();
+  for (const [key, {name, unit}] of metricsByKey) {
+    seriesIdByKey.set(
+      key,
+      unitsByName.get(name).size > 1 ? `${name}|${unit}` : name,
+    );
+  }
 
   // Series order follows the newest build first, so the page shows the current
   // metric order and appends metrics that only older builds measured.
   const order = [];
   const seen = new Set();
   for (let index = builds.length - 1; index >= 0; index -= 1) {
-    for (const name of builds[index].names) {
-      if (seen.has(name)) continue;
-      seen.add(name);
-      order.push(name);
+    for (const key of buildMetricKeys[index]) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      order.push(key);
     }
   }
 
@@ -192,15 +227,17 @@ function buildSource(sourceId, entries) {
   // than one series gives every series a chart of its own, so a single-series
   // group keeps its id and its title.
   const sizeByGroup = new Map();
-  for (const name of order) {
-    const {path} = splitMetricName(name);
-    const baseId = `${path}|${unitsByName.get(name) ?? ''}`;
+  for (const key of order) {
+    const metric = metricsByKey.get(key);
+    const {path} = splitMetricName(metric.name);
+    const baseId = `${path}|${metric.unit}`;
     sizeByGroup.set(baseId, (sizeByGroup.get(baseId) ?? 0) + 1);
   }
 
-  for (const name of order) {
-    const {caseId, label, path, subPath} = splitMetricName(name);
-    const unit = unitsByName.get(name) ?? '';
+  for (const key of order) {
+    const metric = metricsByKey.get(key);
+    const {caseId, label, path, subPath} = splitMetricName(metric.name);
+    const unit = metric.unit;
     const baseId = `${path}|${unit}`;
     // Repeated samples of one load are the only series that stay together.
     const split = !aggregatesSeries(caseId) && (sizeByGroup.get(baseId) ?? 0) > 1;
@@ -240,8 +277,9 @@ function buildSource(sourceId, entries) {
       benchmarkCase.groups.push(group);
     }
 
+    const seriesId = seriesIdByKey.get(key);
     const entry = {
-      id: name,
+      id: seriesId,
       source: sourceId,
       caseId,
       groupId,
@@ -249,12 +287,12 @@ function buildSource(sourceId, entries) {
       title: seriesLabel(label),
       unit,
       direction,
-      values: valuesByName.get(name),
+      values: metric.values,
     };
     series.push(entry);
-    seriesById.set(name, entry);
-    group.seriesIds.push(name);
-    benchmarkCase.seriesIds.push(name);
+    seriesById.set(seriesId, entry);
+    group.seriesIds.push(seriesId);
+    benchmarkCase.seriesIds.push(seriesId);
   }
 
   return {
@@ -264,6 +302,7 @@ function buildSource(sourceId, entries) {
     series,
     seriesById,
     cases: [...cases.values()].sort((left, right) => compareCaseIds(left.id, right.id)),
+    hasUnverifiedIperf3,
   };
 }
 

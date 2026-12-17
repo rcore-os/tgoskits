@@ -84,6 +84,16 @@ AxVisor 管理 Shell 使用 `shlex` 的 POSIX 风格规则拆分命令行。单�
 
 分词不提供变量展开、glob、管道、通用重定向或 job control。命令查找、选项校验和 handler 行为仍由 AxVisor 自身实现。
 
+AArch64 构建提供 `cpufreq set --frequency-hz <HZ> --domains <ID[,ID...]>`
+和 `cpufreq status [--domains <ID[,ID...]>]`。`set` 只接受所选 domain 当前
+可用的精确 OPP，通过 `ax-runtime::cpufreq` 应用并立即回读；`status` 使用最近
+一次成功 `set` 保存的目标复核。输出中的 `readback_hz` 来自
+`current_opp`，不是 PMU 实测频率。纯预检失败会保留上一次 checkpoint；首次
+写入前会先清除 checkpoint，避免部分生效的 `set` 通过校验。多域 `set` 在
+前序域已生效后失败时，错误中的 `succeeded_domains` 只列出已完成精确回读的域；
+运行时无法恢复原 governor 策略，因此不做仅恢复频率的回滚。其他架构不注册
+该命令。
+
 串口管理 Shell 的 `shell::console_init` 支持方向键浏览历史和移动光标、Delete 删除光标处字符、Home/End 或 Ctrl+A/E 移到行首/行尾。Ctrl+W 删除前一个词，Ctrl+U 清空当前行，Ctrl+K 删除光标到行尾，Ctrl+C 取消尚未执行的输入。SGR 鼠标报告等未支持的 CSI 序列会完整消费，不会混入命令。
 
 串口管理 Shell 的 `history` 内建命令由 `handle_builtin_commands` 分派，并操作 `CommandHistory` 保存的当前会话记录。列表按保留窗口从 1 开始编号，并显示 `history` 自身；`history -c` 清空包括自身在内的全部记录，之后方向键不会带回旧命令。`history -N` 显示最后 N 条，N 为正十进制整数，计数包含当前命令自身，输出沿用完整历史中的原始编号。

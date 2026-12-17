@@ -99,16 +99,19 @@ pub struct RxQueue {
     pool: NetBufferPool,
     config: QueueConfig,
     posted: usize,
+    rx_prefix_len: usize,
 }
 
 impl RxQueue {
     fn new(queue: Box<dyn IRxQueue>, pool: NetBufferPool) -> Self {
         let config = queue.config();
+        let rx_prefix_len = queue.rx_prefix_len();
         Self {
             queue,
             pool,
             config,
             posted: 0,
+            rx_prefix_len,
         }
     }
 
@@ -129,37 +132,51 @@ impl RxQueue {
 
     /// Posts fresh buffers up to `budget` or until the queue reaches capacity.
     pub fn initial_refill(&mut self, budget: usize) -> Result<usize, NetError> {
-        let mut submitted = 0;
-        while submitted < budget && self.posted < self.capacity() {
-            let buffer = self.pool.allocate(self.config.buf_size)?;
-            match self.submit(buffer) {
-                Ok(()) => submitted += 1,
-                Err(error) => {
-                    let (_, reason) = error.into_parts();
-                    return Err(reason);
-                }
-            }
+        if budget == 0 || self.posted >= self.capacity() {
+            return Ok(0);
         }
-        Ok(submitted)
+        self.begin_refill();
+        let mut submitted = 0;
+        let result = loop {
+            if submitted >= budget || self.posted >= self.capacity() {
+                break Ok(submitted);
+            }
+            let buffer = match self.pool.allocate(self.config.buf_size) {
+                Ok(buffer) => buffer,
+                Err(error) => break Err(error),
+            };
+            if let Err(error) = self.submit(buffer) {
+                let (_, reason) = error.into_parts();
+                break Err(reason);
+            }
+            submitted += 1;
+        };
+        self.flush();
+        result
     }
 
-    /// Returns one completed packet and synchronizes its payload for the CPU.
+    /// Returns one completed packet, synchronizes its device-written bytes for
+    /// the CPU, and removes any configured receive prefix.
     pub fn reclaim(&mut self) -> Option<RxCompletion> {
         let completion = self.queue.reclaim()?;
         self.posted = self
             .posted
             .checked_sub(1)
             .expect("RX driver reclaimed more buffers than were posted");
-        // A corrupted descriptor may report a length beyond both the queue
-        // contract and its actual allocation. Synchronize only memory the
-        // token owns, while preserving the raw length for the protocol owner
-        // to reject and recycle deterministically.
-        let sync_len = completion
-            .packet_len
-            .min(self.config.buf_size)
-            .min(completion.buffer.capacity());
-        completion.buffer.complete_for_cpu(sync_len);
-        Some(completion)
+        if self.rx_prefix_len == 0 {
+            // A corrupted descriptor may report a length beyond both the queue
+            // contract and its actual allocation. Synchronize only memory the
+            // token owns, while preserving the raw length for the protocol owner
+            // to reject and recycle deterministically.
+            let sync_len = completion
+                .packet_len
+                .min(self.config.buf_size)
+                .min(completion.buffer.capacity());
+            completion.buffer.complete_for_cpu(sync_len);
+            return Some(completion);
+        }
+
+        Some(complete_prefixed_rx(completion, self.rx_prefix_len))
     }
 
     /// Recycles a protocol-consumed token back to the device.
@@ -168,6 +185,17 @@ impl RxQueue {
             return Err(SubmitError::new(buffer, error));
         }
         self.submit(buffer)
+    }
+
+    /// Starts one bounded receive-refill batch whose notifications are merged
+    /// until [`flush`](Self::flush).
+    pub fn begin_refill(&mut self) {
+        self.queue.begin_refill();
+    }
+
+    /// Emits the merged receive notification for the current refill batch.
+    pub fn flush(&mut self) {
+        self.queue.flush();
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
@@ -181,6 +209,41 @@ impl RxQueue {
     pub const fn posted(&self) -> usize {
         self.posted
     }
+}
+
+fn complete_prefixed_rx(mut completion: RxCompletion, prefix_len: usize) -> RxCompletion {
+    let capacity = completion.buffer.capacity();
+    let received_len = completion.packet_len;
+    let sync_len = received_len.min(capacity);
+
+    // Complete the device-to-CPU transition for the complete device-written
+    // range before inspecting or moving the prefix and payload.
+    if sync_len > 0 {
+        completion.buffer.complete_for_cpu(sync_len);
+    }
+
+    // Preserve an oversized device-written length so the protocol owner rejects
+    // and recycles the token instead of reading outside the allocation.
+    if received_len > capacity {
+        return completion;
+    }
+    if received_len < prefix_len {
+        completion.packet_len = 0;
+        return completion;
+    }
+
+    let packet_len = received_len - prefix_len;
+    if packet_len > 0 {
+        if completion.buffer.set_len(capacity).is_err() {
+            completion.packet_len = 0;
+            return completion;
+        }
+        completion.buffer.write_with_cpu(|bytes| {
+            bytes.copy_within(prefix_len..received_len, 0);
+        });
+    }
+    completion.packet_len = packet_len;
+    completion
 }
 
 /// Prepared task-context ownership for one driver poll group.
@@ -323,11 +386,14 @@ fn queue_dma(device_dma: &DeviceDma, config: QueueConfig) -> DeviceDma {
 mod tests {
     // DMA pool locks use the same provider as the kernel integration.
     extern crate ax_runtime as _;
+    extern crate std;
     use alloc::{
         alloc::{alloc_zeroed, dealloc},
         collections::VecDeque,
+        vec::Vec,
     };
     use core::{num::NonZeroUsize, ptr::NonNull};
+    use std::sync::{Arc, Mutex};
 
     use dma_api::{DmaAllocHandle, DmaConstraints, DmaError, DmaMapHandle};
 
@@ -390,7 +456,84 @@ mod tests {
         unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
     }
 
-    struct RetryRxQueue;
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum DmaSync {
+        Clean(usize),
+        Invalidate(usize),
+    }
+
+    struct RecordingDma {
+        syncs: Arc<Mutex<Vec<DmaSync>>>,
+    }
+
+    impl dma_api::DmaOp for RecordingDma {
+        fn page_size(&self) -> usize {
+            4096
+        }
+
+        unsafe fn alloc_contiguous(
+            &self,
+            _constraints: DmaConstraints,
+            layout: Layout,
+        ) -> Option<DmaAllocHandle> {
+            unsafe { TestDma::allocate(layout) }
+        }
+
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+            unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        }
+
+        unsafe fn alloc_coherent(
+            &self,
+            _constraints: DmaConstraints,
+            layout: Layout,
+        ) -> Option<DmaAllocHandle> {
+            unsafe { TestDma::allocate(layout) }
+        }
+
+        unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+            unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+            Ok(())
+        }
+
+        unsafe fn map_streaming(
+            &self,
+            _constraints: DmaConstraints,
+            addr: NonNull<u8>,
+            size: NonZeroUsize,
+            _direction: DmaDirection,
+        ) -> Result<DmaMapHandle, DmaError> {
+            let layout = Layout::from_size_align(size.get(), 1)?;
+            Ok(unsafe {
+                DmaMapHandle::new(addr, (addr.as_ptr() as usize as u64).into(), layout, None)
+            })
+        }
+
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+
+        fn flush(&self, _addr: NonNull<u8>, size: usize) {
+            self.syncs.lock().unwrap().push(DmaSync::Clean(size));
+        }
+
+        fn invalidate(&self, _addr: NonNull<u8>, size: usize) {
+            self.syncs.lock().unwrap().push(DmaSync::Invalidate(size));
+        }
+    }
+
+    #[derive(Debug, Default, Eq, PartialEq)]
+    struct RxNotifyTrace {
+        batches: usize,
+        batch_submissions: usize,
+        immediate_submissions: usize,
+        flushes: usize,
+    }
+
+    struct NotifyRxQueue {
+        trace: Arc<Mutex<RxNotifyTrace>>,
+        refuse_after: Option<usize>,
+        buffers: Vec<DmaBuffer>,
+        in_batch: bool,
+    }
 
     struct PlainTxQueue;
 
@@ -417,7 +560,7 @@ mod tests {
         }
     }
 
-    impl IRxQueue for RetryRxQueue {
+    impl IRxQueue for NotifyRxQueue {
         fn id(&self) -> NetQueueId {
             NetQueueId::new(0)
         }
@@ -427,16 +570,40 @@ mod tests {
                 dma_mask: u64::MAX,
                 align: 64,
                 buf_size: 256,
-                ring_size: 2,
+                ring_size: 4,
             }
         }
 
         fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
-            Err(SubmitError::new(buffer, NetError::Retry))
+            let mut trace = self.trace.lock().unwrap();
+            let submission = trace.batch_submissions + trace.immediate_submissions + 1;
+            if self.in_batch {
+                trace.batch_submissions += 1;
+            } else {
+                trace.immediate_submissions += 1;
+            }
+            if self.refuse_after.is_some_and(|limit| submission > limit) {
+                return Err(SubmitError::new(buffer, NetError::Retry));
+            }
+            self.buffers.push(buffer);
+            Ok(())
+        }
+
+        fn begin_refill(&mut self) {
+            self.in_batch = true;
+            self.trace.lock().unwrap().batches += 1;
+        }
+
+        fn flush(&mut self) {
+            self.in_batch = false;
+            self.trace.lock().unwrap().flushes += 1;
         }
 
         fn reclaim(&mut self) -> Option<RxCompletion> {
-            None
+            Some(RxCompletion {
+                buffer: self.buffers.pop()?,
+                packet_len: 0,
+            })
         }
     }
 
@@ -472,6 +639,55 @@ mod tests {
         }
     }
 
+    struct PrefixedRxQueue {
+        buffers: VecDeque<DmaBuffer>,
+        raw_lengths: VecDeque<usize>,
+        prefix_len: usize,
+    }
+
+    impl IRxQueue for PrefixedRxQueue {
+        fn id(&self) -> NetQueueId {
+            NetQueueId::new(0)
+        }
+
+        fn config(&self) -> QueueConfig {
+            QueueConfig {
+                dma_mask: u64::MAX,
+                align: 64,
+                buf_size: 256,
+                ring_size: 4,
+            }
+        }
+
+        fn rx_prefix_len(&self) -> usize {
+            self.prefix_len
+        }
+
+        fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+            self.buffers.push_back(buffer);
+            Ok(())
+        }
+
+        fn reclaim(&mut self) -> Option<RxCompletion> {
+            let raw_len = self.raw_lengths.pop_front()?;
+            let mut buffer = self.buffers.pop_front()?;
+            let write_len = raw_len.min(buffer.capacity());
+            if write_len > self.prefix_len {
+                let prefix_len = self.prefix_len;
+                buffer.write_with_cpu(|bytes| {
+                    bytes[..prefix_len].fill(0xa5);
+                    for (offset, byte) in bytes[prefix_len..write_len].iter_mut().enumerate() {
+                        *byte = offset as u8;
+                    }
+                });
+            }
+            Some(RxCompletion {
+                buffer,
+                packet_len: raw_len,
+            })
+        }
+    }
+
     fn test_device_dma() -> DeviceDma {
         static DMA: TestDma = TestDma;
         DeviceDma::new(
@@ -482,6 +698,19 @@ mod tests {
             ),
             &DMA,
         )
+    }
+
+    fn noncoherent_device_dma(syncs: Arc<Mutex<Vec<DmaSync>>>) -> DeviceDma {
+        let op: Arc<dyn dma_api::DmaOp> = Arc::new(RecordingDma { syncs });
+        DeviceDma::new_shared(
+            dma_api::DmaDeviceInfo::new(
+                dma_api::DmaDomainId::Direct,
+                dma_api::DmaCoherency::NonCoherent,
+                DmaConstraints::new(u64::MAX),
+            ),
+            op,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -509,16 +738,73 @@ mod tests {
         assert_eq!(buffer.len(), 128);
     }
 
-    #[test]
-    fn initial_refill_propagates_retry_instead_of_publishing_an_empty_queue() {
-        let config = RetryRxQueue.config();
-        let pool = make_pool(&test_device_dma(), config, DmaDirection::FromDevice).unwrap();
-        let mut rx = RxQueue::new(Box::new(RetryRxQueue), pool);
+    fn notify_rx_queue(refuse_after: Option<usize>) -> (RxQueue, Arc<Mutex<RxNotifyTrace>>) {
+        let trace = Arc::new(Mutex::new(RxNotifyTrace::default()));
+        let queue = NotifyRxQueue {
+            trace: Arc::clone(&trace),
+            refuse_after,
+            buffers: Vec::new(),
+            in_batch: false,
+        };
+        let pool = make_pool(&test_device_dma(), queue.config(), DmaDirection::FromDevice).unwrap();
+        (RxQueue::new(Box::new(queue), pool), trace)
+    }
 
-        let error = rx.initial_refill(1).unwrap_err();
+    #[test]
+    fn initial_refill_flushes_a_partial_batch_before_returning() {
+        let (mut rx, trace) = notify_rx_queue(Some(1));
+
+        let error = rx.initial_refill(2).unwrap_err();
+
+        assert!(matches!(error, NetError::Retry));
+        assert_eq!(rx.posted(), 1);
+        assert_eq!(
+            *trace.lock().unwrap(),
+            RxNotifyTrace {
+                batches: 1,
+                batch_submissions: 2,
+                immediate_submissions: 0,
+                flushes: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn initial_refill_closes_batch_when_first_submission_fails() {
+        let (mut rx, trace) = notify_rx_queue(Some(0));
+
+        let error = rx.initial_refill(2).unwrap_err();
 
         assert!(matches!(error, NetError::Retry));
         assert_eq!(rx.posted(), 0);
+        assert_eq!(
+            *trace.lock().unwrap(),
+            RxNotifyTrace {
+                batches: 1,
+                batch_submissions: 1,
+                immediate_submissions: 0,
+                flushes: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn initial_refill_flushes_its_tail_and_single_recycle_stays_immediate() {
+        let (mut rx, trace) = notify_rx_queue(None);
+
+        assert_eq!(rx.initial_refill(2).unwrap(), 2);
+        let buffer = rx.allocate_replacement().unwrap();
+        rx.recycle(buffer).unwrap();
+
+        assert_eq!(
+            *trace.lock().unwrap(),
+            RxNotifyTrace {
+                batches: 1,
+                batch_submissions: 2,
+                immediate_submissions: 1,
+                flushes: 1,
+            }
+        );
     }
 
     #[test]
@@ -542,6 +828,99 @@ mod tests {
             .expect("the next descriptor must remain visible");
         assert_eq!(valid.packet_len, 64);
         assert_eq!(rx.posted(), 1);
+    }
+
+    #[test]
+    fn prefixed_rx_synchronizes_before_removing_header_and_bounds_lengths() {
+        let syncs = Arc::new(Mutex::new(Vec::new()));
+        let queue = PrefixedRxQueue {
+            buffers: VecDeque::new(),
+            raw_lengths: VecDeque::from([5, 64, 257]),
+            prefix_len: 12,
+        };
+        let config = queue.config();
+        let pool = make_pool(
+            &noncoherent_device_dma(Arc::clone(&syncs)),
+            config,
+            DmaDirection::FromDevice,
+        )
+        .unwrap();
+        let mut rx = RxQueue::new(Box::new(queue), pool);
+        assert_eq!(rx.initial_refill(3).unwrap(), 3);
+
+        syncs.lock().unwrap().clear();
+        let truncated = rx.reclaim().expect("truncated frame must complete");
+        assert_eq!(truncated.packet_len, 0);
+        {
+            let recorded = syncs.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0], DmaSync::Invalidate(5));
+        }
+
+        syncs.lock().unwrap().clear();
+        let valid = rx.reclaim().expect("valid prefixed frame must complete");
+        assert_eq!(valid.packet_len, 52);
+        {
+            let recorded = syncs.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0], DmaSync::Invalidate(64));
+        }
+        valid.buffer.read_with_cpu(valid.packet_len, |payload| {
+            for (offset, byte) in payload.iter().enumerate() {
+                assert_eq!(*byte, offset as u8);
+            }
+        });
+
+        syncs.lock().unwrap().clear();
+        let oversized = rx.reclaim().expect("oversized frame must still complete");
+        assert_eq!(oversized.packet_len, 257);
+        {
+            let recorded = syncs.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0], DmaSync::Invalidate(256));
+        }
+        assert_eq!(rx.posted(), 0);
+    }
+
+    #[test]
+    fn non_prefixed_rx_keeps_completion_sync_and_raw_length() {
+        let syncs = Arc::new(Mutex::new(Vec::new()));
+        let queue = ScriptedRxQueue {
+            buffers: VecDeque::new(),
+            packet_lengths: VecDeque::from([300]),
+        };
+        let config = queue.config();
+        let pool = make_pool(
+            &noncoherent_device_dma(Arc::clone(&syncs)),
+            config,
+            DmaDirection::FromDevice,
+        )
+        .unwrap();
+        let mut rx = RxQueue::new(Box::new(queue), pool);
+        assert_eq!(rx.initial_refill(1).unwrap(), 1);
+
+        syncs.lock().unwrap().clear();
+        let completion = rx.reclaim().expect("completion must be returned");
+        assert_eq!(completion.packet_len, 300);
+        let recorded = syncs.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0], DmaSync::Invalidate(256));
+    }
+
+    #[test]
+    fn rx_prefix_length_is_explicit_per_queue() {
+        let prefixed = PrefixedRxQueue {
+            buffers: VecDeque::new(),
+            raw_lengths: VecDeque::new(),
+            prefix_len: 12,
+        };
+        assert_eq!(prefixed.rx_prefix_len(), 12);
+
+        let plain = ScriptedRxQueue {
+            buffers: VecDeque::new(),
+            packet_lengths: VecDeque::new(),
+        };
+        assert_eq!(plain.rx_prefix_len(), 0);
     }
 
     #[test]

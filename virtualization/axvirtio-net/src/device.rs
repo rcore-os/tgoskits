@@ -41,6 +41,66 @@ pub enum RxOutcome {
     NoGuestBuffer,
 }
 
+/// Bounded reusable staging buffer for one synchronous frame path.
+///
+/// Initialized storage is retained as a high-water mark across frames and grows
+/// only on demand to the exact validated frame length. TX reuses that storage
+/// because every returned byte is overwritten from guest memory before use; RX
+/// clears only the header and overwrites the payload. Callers hold the owning
+/// queue lock and then the scratch mutex, so no frame borrow can outlive its
+/// guest-memory access or backend call.
+struct FrameScratch {
+    bytes: Vec<u8>,
+    #[cfg(test)]
+    reservations: usize,
+}
+
+impl FrameScratch {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            #[cfg(test)]
+            reservations: 0,
+        }
+    }
+
+    /// Returns exactly `len` initialized bytes without clearing storage that is
+    /// already within the retained high-water mark.
+    fn ensure_len(&mut self, len: usize) -> Result<&mut [u8], NetError> {
+        if self.bytes.len() < len {
+            if self.bytes.capacity() < len {
+                self.bytes
+                    .try_reserve_exact(len - self.bytes.len())
+                    .map_err(|_| NetError::FrameTooLarge)?;
+                #[cfg(test)]
+                {
+                    self.reservations += 1;
+                }
+            }
+            self.bytes.resize(len, 0);
+        }
+        Ok(&mut self.bytes[..len])
+    }
+
+    /// Returns storage for one TX frame whose bytes are all overwritten from
+    /// guest memory before parsing or transmission.
+    fn prepare_tx(&mut self, len: usize) -> Result<&mut [u8], NetError> {
+        self.ensure_len(len)
+    }
+
+    /// Returns a zeroed virtio-net header followed by `frame`, reusing
+    /// initialized payload storage without clearing it first.
+    fn prepare_rx(&mut self, header_len: usize, frame: &[u8]) -> Result<&[u8], NetError> {
+        let len = header_len
+            .checked_add(frame.len())
+            .ok_or(NetError::FrameTooLarge)?;
+        let bytes = self.ensure_len(len)?;
+        bytes[..header_len].fill(0);
+        bytes[header_len..len].copy_from_slice(frame);
+        Ok(&bytes[..len])
+    }
+}
+
 /// A VirtIO 1.x MMIO network device with one RX/TX queue pair.
 ///
 /// `B` is the host transmit backend; `T` translates guest physical addresses.
@@ -53,6 +113,10 @@ pub struct VirtioMmioNetDevice<B: NetworkBackend, T: GuestMemoryAccessor + Clone
     link: Mutex<LinkStatus>,
     backend: B,
     accessor: Arc<T>,
+    /// Reusable staging buffers released with the device. Lock order is queue
+    /// lock, then scratch lock; contention blocks rather than dropping a frame.
+    tx_scratch: Mutex<FrameScratch>,
+    rx_scratch: Mutex<FrameScratch>,
 }
 
 impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T> {
@@ -92,6 +156,8 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
             link: Mutex::new(net_config.link),
             backend,
             accessor,
+            tx_scratch: Mutex::new(FrameScratch::new()),
+            rx_scratch: Mutex::new(FrameScratch::new()),
         })
     }
 
@@ -234,6 +300,10 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
         };
         let last = tx.get_last_avail_idx();
         let pending = avail_idx.wrapping_sub(last).min(tx.size);
+        if pending == 0 {
+            return DeviceEvent::None;
+        }
+        let mut scratch = self.tx_scratch.lock();
         for _ in 0..pending {
             if tx.is_faulted() {
                 warn!(
@@ -247,7 +317,7 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
                 Ok(None) => break,
                 Err(_) => break, // ring corruption; stop draining
             };
-            let notify = match self.process_one_tx(tx, head, memory) {
+            let notify = match self.process_one_tx(tx, head, memory, &mut scratch) {
                 Ok(notify) => notify,
                 Err(error) => {
                     warn!("virtio-net failed to process TX descriptor {head}: {error:?}");
@@ -271,6 +341,7 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
         tx: &mut axvirtio_common::VirtioQueue<T>,
         head: u16,
         memory: &mut dyn axvirtio_common::GuestMemory,
+        scratch: &mut FrameScratch,
     ) -> Result<bool, NetError> {
         let chain = tx.descriptor_chain_with_memory(head, memory)?;
 
@@ -280,23 +351,21 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
         if readable_len < header_len || readable_len - header_len > MAX_FRAME_SIZE {
             return Err(NetError::FrameTooLarge);
         }
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(readable_len)
-            .map_err(|_| NetError::FrameTooLarge)?;
+        // Scratch storage may contain a prior frame, so the descriptor loop
+        // below must overwrite every byte before parsing or transmitting.
+        let buf = scratch.prepare_tx(readable_len)?;
+        let mut offset = 0usize;
         for d in chain.readable() {
-            let start = buf.len();
-            buf.resize(
-                start
-                    .checked_add(d.len as usize)
-                    .ok_or(NetError::FrameTooLarge)?,
-                0,
-            );
+            let end = offset
+                .checked_add(d.len as usize)
+                .ok_or(NetError::FrameTooLarge)?;
             memory
-                .read(d.base_addr, &mut buf[start..])
+                .read(d.base_addr, &mut buf[offset..end])
                 .map_err(|_| NetError::GuestMemoryFault)?;
+            offset = end;
         }
 
-        let hdr = VirtioNetHdr::from_le_bytes(&buf).ok_or(NetError::InvalidDescriptor)?;
+        let hdr = VirtioNetHdr::from_le_bytes(&buf[..]).ok_or(NetError::InvalidDescriptor)?;
         if hdr.requests_offload() {
             return Err(NetError::UnsupportedOffload);
         }
@@ -371,9 +440,14 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
             return Err(NetError::FrameTooLarge);
         }
 
+        // Prepare the reusable buffer before consuming the head so allocation
+        // failure backpressures the frame without leaking a guest descriptor.
+        let mut scratch = self.rx_scratch.lock();
+        let output = scratch.prepare_rx(header_len, frame)?;
+
         // All checks passed: consume the head and write header + frame.
         rx.update_last_avail_idx(last.wrapping_add(1));
-        self.write_rx_payload(&chain, header_len, frame, memory)?;
+        self.write_rx_payload(&chain, output, memory)?;
 
         let notify = rx
             .complete_with_memory(head, needed as u32, memory)
@@ -392,22 +466,17 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
     fn write_rx_payload(
         &self,
         chain: &DescriptorChain,
-        header_len: usize,
-        frame: &[u8],
+        payload: &[u8],
         memory: &mut dyn axvirtio_common::GuestMemory,
     ) -> Result<(), NetError> {
-        let mut output: Vec<u8> = Vec::with_capacity(header_len + frame.len());
-        output.resize(header_len, 0); // zero header
-        output.extend_from_slice(frame);
-
         let mut off = 0usize;
         for d in chain.writable() {
-            if off >= output.len() {
+            if off >= payload.len() {
                 break;
             }
-            let n = (output.len() - off).min(d.len as usize);
+            let n = (payload.len() - off).min(d.len as usize);
             memory
-                .write(d.base_addr, &output[off..off + n])
+                .write(d.base_addr, &payload[off..off + n])
                 .map_err(|_| NetError::GuestMemoryFault)?;
             off += n;
         }
@@ -435,5 +504,64 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
         self.state.bump_config_generation();
         self.state.set_interrupt(vc::VIRTIO_MMIO_INT_CONFIG);
         DeviceEvent::InterruptPending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameScratch;
+
+    #[test]
+    fn frame_scratch_reuses_initialized_tx_storage_until_growth() {
+        let mut scratch = FrameScratch::new();
+
+        scratch.prepare_tx(4096).unwrap().fill(0x5a);
+        assert_eq!(scratch.reservations, 1);
+        let capacity = scratch.bytes.capacity();
+        assert!(capacity >= 4096);
+
+        let reused = scratch.prepare_tx(64).unwrap();
+        assert_eq!(reused.len(), 64);
+        assert!(reused.iter().all(|&byte| byte == 0x5a));
+        reused.fill(0x11);
+
+        let rewidened = scratch.prepare_tx(4096).unwrap();
+        assert_eq!(rewidened.len(), 4096);
+        assert!(rewidened[..64].iter().all(|&byte| byte == 0x11));
+        assert!(rewidened[64..].iter().all(|&byte| byte == 0x5a));
+        assert_eq!(scratch.reservations, 1);
+        assert_eq!(scratch.bytes.capacity(), capacity);
+
+        let grown = scratch.prepare_tx(8192).unwrap();
+        assert_eq!(grown.len(), 8192);
+        assert!(grown[4096..].iter().all(|&byte| byte == 0));
+        assert_eq!(scratch.reservations, 2);
+    }
+
+    #[test]
+    fn frame_scratch_rx_zeroes_header_and_overwrites_payload() {
+        let mut scratch = FrameScratch::new();
+        scratch.prepare_tx(12).unwrap().fill(0x5a);
+        assert_eq!(scratch.reservations, 1);
+
+        let first_payload = [0x5a; 2048];
+        let first = scratch.prepare_rx(12, &first_payload).unwrap();
+        assert_eq!(first.len(), 2060);
+        assert!(first[..12].iter().all(|&byte| byte == 0));
+        assert_eq!(&first[12..], &first_payload);
+        assert_eq!(scratch.reservations, 2);
+        let capacity = scratch.bytes.capacity();
+
+        // Make the header stale non-zero again, then shrink to a legacy header
+        // and shorter payload. Only the new header needs clearing.
+        scratch.prepare_tx(12).unwrap().fill(0xcc);
+        let second_payload = [0xa5; 128];
+        let second = scratch.prepare_rx(10, &second_payload).unwrap();
+        assert_eq!(second.len(), 138);
+        assert!(second[..10].iter().all(|&byte| byte == 0));
+        assert_eq!(&second[10..], &second_payload);
+        assert_eq!(scratch.reservations, 2);
+        assert_eq!(scratch.bytes.capacity(), capacity);
+        assert!(scratch.bytes[138..].iter().all(|&byte| byte == 0x5a));
     }
 }

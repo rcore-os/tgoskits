@@ -33,24 +33,26 @@ export default function CaseSection({
   );
   const shared = {windowBuilds, windowStart, currentId, hidden};
 
-  // Charts of one measurement path belong together: the four percentiles of a
-  // wakeup scenario, the four block sizes of one direction. They keep the
-  // order of the case and get the title of their path.
+  // Charts of one measurement path and unit belong together: the four
+  // percentiles of a wakeup scenario, the four block sizes of one direction.
+  // Different units stay in separate sections, and both keep the order of the
+  // case and the title of their path.
   const chartGroups = useMemo(() => {
-    const byPath = new Map();
+    const byPathAndUnit = new Map();
     for (const entry of groups) {
-      const path = entry.group.path;
-      if (!byPath.has(path)) {
-        byPath.set(path, {
-          path,
+      const unit = entry.group.unit;
+      const key = `${entry.group.path}|${unit}`;
+      if (!byPathAndUnit.has(key)) {
+        byPathAndUnit.set(key, {
+          key,
           title: groupTitle(benchmarkCase.id, entry.group.subPath),
-          unit: entry.group.unit,
+          unit,
           charts: [],
         });
       }
-      byPath.get(path).charts.push(entry);
+      byPathAndUnit.get(key).charts.push(entry);
     }
-    return [...byPath.values()];
+    return [...byPathAndUnit.values()];
   }, [groups, benchmarkCase.id]);
 
   return (
@@ -97,7 +99,7 @@ export default function CaseSection({
       {view === 'charts' ? (
         <div className={styles.chartGroups}>
           {chartGroups.map((entry) => (
-            <section className={styles.chartGroup} key={entry.path}>
+            <section className={styles.chartGroup} key={entry.key}>
               <header className={styles.chartGroupHead}>
                 <h4 className={styles.chartGroupTitle}>{entry.title}</h4>
                 <span className={styles.chartGroupMeta}>

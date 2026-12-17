@@ -28,6 +28,12 @@ class LoadMetricsTests(unittest.TestCase):
         metrics = [
             {"name": "vcpu-perf/blocks_per_second", "unit": "blocks/s", "value": 1.5},
             {"name": "sysbench/cpu-1", "unit": "events/s", "value": 2},
+            {
+                "name": "virtio-net-iperf3/forward/throughput",
+                "unit": "Gbps",
+                "value": 0.495,
+                "verified": True,
+            },
         ]
         self.assertEqual(ci_perf_dashboard.load_metrics(self.write(metrics)), metrics)
 
@@ -35,6 +41,7 @@ class LoadMetricsTests(unittest.TestCase):
         for payload in (
             [],
             {},
+            ["not-a-metric"],
             [{"unit": "ns", "value": 1.0}],
             [{"name": "", "unit": "ns", "value": 1.0}],
             [{"name": "m", "value": 1.0}],
@@ -44,6 +51,20 @@ class LoadMetricsTests(unittest.TestCase):
             with self.subTest(payload=payload):
                 with self.assertRaises(ValueError):
                     ci_perf_dashboard.load_metrics(self.write(payload))
+
+    def test_load_metrics_rejects_unverified_iperf3_metrics(self) -> None:
+        base = {
+            "name": "virtio-net-iperf3/forward/throughput",
+            "unit": "Gbps",
+            "value": 0.495,
+        }
+        for verified in (None, False, "true"):
+            metric = dict(base)
+            if verified is not None:
+                metric["verified"] = verified
+            with self.subTest(verified=verified):
+                with self.assertRaisesRegex(ValueError, "unverified iperf3 metric"):
+                    ci_perf_dashboard.load_metrics(self.write([metric]))
 
 
 class LoadHistoryTests(unittest.TestCase):
@@ -75,6 +96,22 @@ class LoadHistoryTests(unittest.TestCase):
             with self.subTest(payload=payload):
                 with self.assertRaises(ValueError):
                     ci_perf_dashboard.load_history(self.write(payload))
+
+    def test_unverified_iperf3_history_remains_readable(self) -> None:
+        entry = {
+            "date": "2026-09-16",
+            "revision": "legacy",
+            "metrics": [
+                {
+                    "name": "virtio-net-iperf3/forward/throughput",
+                    "unit": "Gbps",
+                    "value": 0.495,
+                }
+            ],
+        }
+        self.assertEqual(
+            ci_perf_dashboard.load_history(self.write([entry])), {"axvisor": [entry]}
+        )
 
 
 class UpdateHistoryTests(unittest.TestCase):
@@ -187,6 +224,67 @@ class UpdateHistoryTests(unittest.TestCase):
     def test_empty_source_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             ci_perf_dashboard.update_history({}, "2026-09-20", "rev", [], "")
+
+    def test_update_history_rejects_unverified_iperf3_metrics(self) -> None:
+        metrics = [
+            {
+                "name": "virtio-net-iperf3/forward/throughput",
+                "unit": "Gbps",
+                "value": 0.495,
+            }
+        ]
+        for history, source in (([], None), ({"axvisor": []}, "axvisor")):
+            with self.subTest(source=source):
+                with self.assertRaisesRegex(
+                    ValueError, "unverified iperf3 metric"
+                ):
+                    ci_perf_dashboard.update_history(
+                        history,
+                        "2026-09-20",
+                        "rev",
+                        metrics,
+                        source,
+                        "123456",
+                    )
+
+    def test_update_history_records_verified_iperf3_metric(self) -> None:
+        metrics = [
+            {
+                "name": "virtio-net-iperf3/forward/throughput",
+                "unit": "Gbps",
+                "value": 0.495,
+                "verified": True,
+            }
+        ]
+        starry_entry = {
+            "date": "2026-09-19",
+            "revision": "starry-rev",
+            "metrics": [],
+        }
+
+        history = ci_perf_dashboard.update_history(
+            {"starry": [starry_entry]},
+            "2026-09-20",
+            "ax-rev",
+            metrics,
+            "axvisor",
+            "123456",
+        )
+
+        self.assertEqual(
+            history,
+            {
+                "starry": [starry_entry],
+                "axvisor": [
+                    {
+                        "date": "2026-09-20",
+                        "revision": "ax-rev",
+                        "run_id": "123456",
+                        "metrics": metrics,
+                    }
+                ],
+            },
+        )
 
 
 if __name__ == "__main__":

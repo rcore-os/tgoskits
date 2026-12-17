@@ -56,6 +56,7 @@ export {
 export {chartAnchor, isFiniteNumber, linePath} from './geometry.js';
 export {
   SOURCE_TITLES,
+  UNVERIFIED_IPERF3_NOTE,
   buildIndex,
   buildLabel,
   findBuild,

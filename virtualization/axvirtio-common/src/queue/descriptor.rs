@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 
 use axvm_types::GuestPhysAddr;
+use smallvec::SmallVec;
 
 use crate::{
     VirtioDeviceID,
@@ -8,6 +9,10 @@ use crate::{
     error::{VirtioError, VirtioResult},
     memory::GuestMemory,
 };
+
+/// Number of descriptors stored inline before a chain falls back to heap
+/// storage.
+const INLINE_DESCRIPTOR_CAPACITY: usize = 4;
 
 /// VirtIO queue descriptor structure.
 ///
@@ -117,13 +122,16 @@ pub struct DescriptorChain {
     /// Head descriptor index of this chain (the value read from the avail ring).
     head: u16,
     /// Descriptors in chain order, starting at `head`.
-    descriptors: Vec<VirtQueueDesc>,
+    descriptors: SmallVec<[VirtQueueDesc; INLINE_DESCRIPTOR_CAPACITY]>,
 }
 
 impl DescriptorChain {
     /// Construct a chain from its head index and ordered descriptors.
     pub fn new(head: u16, descriptors: Vec<VirtQueueDesc>) -> Self {
-        Self { head, descriptors }
+        Self {
+            head,
+            descriptors: SmallVec::from_vec(descriptors),
+        }
     }
 
     /// The head descriptor index (avail-ring entry value).
@@ -133,7 +141,7 @@ impl DescriptorChain {
 
     /// All descriptors in chain order.
     pub fn descriptors(&self) -> &[VirtQueueDesc] {
-        &self.descriptors
+        self.descriptors.as_slice()
     }
 
     /// Number of descriptors in the chain.
@@ -352,7 +360,7 @@ impl DescriptorTable {
             return Err(VirtioError::InvalidDescriptor);
         }
 
-        let mut descriptors = Vec::new();
+        let mut descriptors = SmallVec::new();
         let mut current = head;
         loop {
             if current >= self.size {
@@ -382,7 +390,7 @@ impl DescriptorTable {
             }
         }
 
-        Ok(DescriptorChain::new(head, descriptors))
+        Ok(DescriptorChain { head, descriptors })
     }
 
     /// Get the total length of a descriptor chain
@@ -532,5 +540,128 @@ mod tests {
         assert_eq!(DescriptorTable::layout_size(4), 64);
         // Boundary: the largest queue size still counts every descriptor.
         assert_eq!(DescriptorTable::layout_size(256), 4096);
+    }
+
+    #[test]
+    fn descriptor_chain_inline_and_heap_paths_preserve_traversal() {
+        let mut mem = vec![0u8; 4096];
+        let base_ptr = mem.as_mut_ptr() as usize;
+        let translator = TestTranslator {
+            base_host_ptr: base_ptr,
+        };
+        let mut memory = crate::AddressSpaceMemory::new(&translator);
+
+        let table = DescriptorTable::new(
+            GuestPhysAddr::from(0x10usize),
+            (INLINE_DESCRIPTOR_CAPACITY + 1) as u16,
+        );
+        let descriptors = [
+            VirtQueueDesc::new(GuestPhysAddr::from(0x1000usize), 8, VIRTQ_DESC_F_NEXT, 1),
+            VirtQueueDesc::new(
+                GuestPhysAddr::from(0x2000usize),
+                12,
+                VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+                2,
+            ),
+            VirtQueueDesc::new(GuestPhysAddr::from(0x3000usize), 4, VIRTQ_DESC_F_NEXT, 3),
+            VirtQueueDesc::new(GuestPhysAddr::from(0x4000usize), 20, VIRTQ_DESC_F_WRITE, 0),
+        ];
+        for (index, desc) in descriptors.iter().enumerate() {
+            table.write_desc(index as u16, desc, &mut memory).unwrap();
+        }
+
+        let short = table.descriptor_chain(0, &mut memory).unwrap();
+        assert!(!short.descriptors.spilled());
+        assert_eq!(short.head(), 0);
+        assert_eq!(short.len(), INLINE_DESCRIPTOR_CAPACITY);
+        assert_eq!(
+            short
+                .descriptors()
+                .iter()
+                .map(|desc| desc.base_addr.as_usize())
+                .collect::<Vec<_>>(),
+            vec![0x1000, 0x2000, 0x3000, 0x4000]
+        );
+        assert_eq!(short.readable_len().unwrap(), 12);
+        assert_eq!(short.writable_len().unwrap(), 32);
+        assert_eq!(short.readable().count(), 2);
+        assert_eq!(short.writable().count(), 2);
+
+        table
+            .write_desc(
+                3,
+                &VirtQueueDesc::new(
+                    GuestPhysAddr::from(0x4000usize),
+                    20,
+                    VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+                    4,
+                ),
+                &mut memory,
+            )
+            .unwrap();
+        table
+            .write_desc(
+                4,
+                &VirtQueueDesc::new(GuestPhysAddr::from(0x5000usize), 6, VIRTQ_DESC_F_WRITE, 0),
+                &mut memory,
+            )
+            .unwrap();
+
+        let long = table.descriptor_chain(0, &mut memory).unwrap();
+        assert!(long.descriptors.spilled());
+        assert_eq!(long.len(), INLINE_DESCRIPTOR_CAPACITY + 1);
+        assert_eq!(
+            long.descriptors()
+                .iter()
+                .map(|desc| desc.base_addr.as_usize())
+                .collect::<Vec<_>>(),
+            vec![0x1000, 0x2000, 0x3000, 0x4000, 0x5000]
+        );
+        assert_eq!(long.readable_len().unwrap(), 12);
+        assert_eq!(long.writable_len().unwrap(), 38);
+        assert_eq!(long.writable().count(), 3);
+
+        let inline_constructed = DescriptorChain::new(0, descriptors.to_vec());
+        assert_eq!(inline_constructed.head(), 0);
+        assert_eq!(inline_constructed.len(), INLINE_DESCRIPTOR_CAPACITY);
+        let heap_constructed = DescriptorChain::new(0, long.descriptors().to_vec());
+        assert_eq!(heap_constructed.head(), 0);
+        assert_eq!(heap_constructed.len(), INLINE_DESCRIPTOR_CAPACITY + 1);
+
+        table
+            .write_desc(
+                4,
+                &VirtQueueDesc::new(
+                    GuestPhysAddr::from(0x5000usize),
+                    6,
+                    VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+                    0,
+                ),
+                &mut memory,
+            )
+            .unwrap();
+        assert_eq!(
+            table.descriptor_chain(0, &mut memory).unwrap_err(),
+            VirtioError::InvalidDescriptor
+        );
+    }
+
+    #[test]
+    fn descriptor_chain_rejects_overflowing_buffer_range() {
+        let mut mem = vec![0u8; 4096];
+        let base_ptr = mem.as_mut_ptr() as usize;
+        let translator = TestTranslator {
+            base_host_ptr: base_ptr,
+        };
+        let mut memory = crate::AddressSpaceMemory::new(&translator);
+
+        let table = DescriptorTable::new(GuestPhysAddr::from(0x10usize), 1);
+        let desc = VirtQueueDesc::new(GuestPhysAddr::from(usize::MAX - 3), 8, 0, 0);
+        table.write_desc(0, &desc, &mut memory).unwrap();
+
+        assert_eq!(
+            table.descriptor_chain(0, &mut memory).unwrap_err(),
+            VirtioError::InvalidDescriptor
+        );
     }
 }

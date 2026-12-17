@@ -1,0 +1,7 @@
+package = "arceos-virtio-net-peer"
+env = { AXVIRTIO_ROLE = "auto", AXVIRTIO_IPERF3 = "1" }
+features = ["net", "ax-driver/virtio-net", "iperf3-compat"]
+log = "Warn"
+target = "aarch64-unknown-none-softfloat"
+max_cpu_num = 1
+to_bin = true

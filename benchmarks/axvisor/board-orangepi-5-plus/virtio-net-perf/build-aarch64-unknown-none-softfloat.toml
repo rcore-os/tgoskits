@@ -1,0 +1,17 @@
+features = [
+  "ax-driver/rk3588-cpufreq",
+  "ax-driver/rockchip-dwmmc",
+  "ax-driver/rockchip-sdhci",
+]
+log = "Info"
+target = "aarch64-unknown-none-softfloat"
+vm_configs = [
+  "benchmarks/axvisor/board-orangepi-5-plus/virtio-net-perf/performance/virtio-net-linux-server.toml",
+  "benchmarks/axvisor/board-orangepi-5-plus/virtio-net-perf/performance/virtio-net-linux-client.toml",
+  "benchmarks/axvisor/board-orangepi-5-plus/virtio-net-perf/performance/virtio-net-starryos-server.toml",
+  "benchmarks/axvisor/board-orangepi-5-plus/virtio-net-perf/performance/virtio-net-starryos-client.toml",
+  "benchmarks/axvisor/board-orangepi-5-plus/virtio-net-perf/performance/virtio-net-arceos-server.toml",
+  "benchmarks/axvisor/board-orangepi-5-plus/virtio-net-perf/performance/virtio-net-arceos-client.toml",
+  "benchmarks/axvisor/board-orangepi-5-plus/virtio-net-perf/performance/virtio-net-linux-starryos-server.toml",
+  "benchmarks/axvisor/board-orangepi-5-plus/virtio-net-perf/performance/virtio-net-linux-starryos-client.toml",
+]

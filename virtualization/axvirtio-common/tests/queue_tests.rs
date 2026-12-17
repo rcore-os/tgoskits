@@ -85,6 +85,26 @@ impl axvirtio_common::GuestMemory for PublishAfterAvailEventWrite {
     }
 }
 
+struct RejectMemory;
+
+impl axvirtio_common::GuestMemory for RejectMemory {
+    fn read(
+        &mut self,
+        _guest_addr: GuestPhysAddr,
+        _data: &mut [u8],
+    ) -> axvirtio_common::VirtioResult<()> {
+        Err(VirtioError::InvalidAddress)
+    }
+
+    fn write(
+        &mut self,
+        _guest_addr: GuestPhysAddr,
+        _data: &[u8],
+    ) -> axvirtio_common::VirtioResult<()> {
+        Err(VirtioError::InvalidAddress)
+    }
+}
+
 /// A fully-wired queue plus its guest-memory layout offsets.
 struct Fixture {
     mem: Arc<MockMem>,
@@ -373,6 +393,38 @@ fn event_idx_rearm_detects_available_index_wraparound() {
 
     assert!(f.queue.rearm_available_event().unwrap());
     assert_eq!(f.avail_event(), u16::MAX);
+}
+
+#[test]
+fn rearm_without_event_idx_is_noop_without_guest_memory_access() {
+    let mut f = Fixture::new(4);
+    f.queue.set_ready(false);
+    assert!(
+        !f.queue
+            .rearm_available_event_with_memory(&mut RejectMemory)
+            .unwrap(),
+        "a closed queue must be a no-op without EVENT_IDX"
+    );
+    assert!(!f.queue.is_faulted());
+
+    f.queue.set_ready(true);
+    assert!(
+        !f.queue
+            .rearm_available_event_with_memory(&mut RejectMemory)
+            .unwrap(),
+        "a ready queue must not access ring memory without EVENT_IDX"
+    );
+    assert!(!f.queue.is_faulted());
+
+    let mem = Arc::new(MockMem::new(0));
+    let mut unconfigured = VirtioQueue::new(0, 4, mem);
+    assert!(
+        !unconfigured
+            .rearm_available_event_with_memory(&mut RejectMemory)
+            .unwrap(),
+        "an unconfigured queue must be a no-op without EVENT_IDX"
+    );
+    assert!(!unconfigured.is_faulted());
 }
 
 #[test]
@@ -987,14 +1039,23 @@ fn complete_writes_used_element_and_advances_idx() {
 }
 
 #[test]
-fn no_interrupt_flag_suppresses_notification() {
+fn no_interrupt_flag_suppresses_notification_without_event_idx() {
     let mut f = Fixture::new(4);
     f.set_avail_flags(VIRTQ_AVAIL_F_NO_INTERRUPT);
+    f.set_used_event(0);
     let notify = f.queue.complete(3, 64).unwrap();
     // Completion still happens (used ring updated)...
     assert_eq!(f.used_idx(), 1);
-    // ...but the driver must not be interrupted.
+    // ...but the driver must not be interrupted; without EVENT_IDX the
+    // available-ring flag is authoritative and used_event is ignored.
     assert!(!notify);
+
+    f.set_avail_flags(0);
+    f.set_used_event(u16::MAX);
+    assert!(
+        f.queue.complete(4, 16).unwrap(),
+        "without EVENT_IDX, used_event must not suppress notifications"
+    );
 }
 
 #[test]
@@ -1012,6 +1073,27 @@ fn event_idx_notifies_only_at_the_requested_used_index() {
         !f.queue.complete(2, 32).unwrap(),
         "the next completion must stay suppressed until used_event advances"
     );
+}
+
+#[test]
+fn event_idx_notification_wraps_used_index() {
+    let mut f = Fixture::new(4);
+    f.queue.event_idx_enabled = true;
+    f.set_used_event(u16::MAX);
+    f.queue
+        .get_used_ring_mut()
+        .unwrap()
+        .set_used_idx(u16::MAX - 1);
+
+    assert!(
+        !f.queue.complete(1, 0).unwrap(),
+        "reaching used_event must not notify until the used index passes it"
+    );
+    assert!(
+        f.queue.complete(2, 0).unwrap(),
+        "crossing used_event through u16 wraparound must notify"
+    );
+    assert_eq!(f.used_idx(), 0);
 }
 
 #[test]

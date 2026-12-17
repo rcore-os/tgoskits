@@ -283,6 +283,8 @@ pub struct GuestMemoryPort {
 impl GuestMemoryPort {
     /// Copies from one revision while retaining its backing for the whole call.
     /// This task-context operation returns an error while access is closed.
+    /// Guest RAM may be modified concurrently, so the result is a volatile
+    /// byte copy rather than an atomic snapshot.
     pub fn read_bytes(&self, address: GuestPhysAddr, output: &mut [u8]) -> AxVmResult {
         self.with_access(|access| access.read(address, output))
             .map_err(|error| AxVmError::device("admit guest memory read", error))?
@@ -291,6 +293,8 @@ impl GuestMemoryPort {
 
     /// Copies into guest RAM without returning a guest reference. Access may
     /// block in task context; it is refused during translation publication.
+    /// Writes use volatile stores and publish each copied segment through the
+    /// architecture's guest-memory visibility hook.
     pub fn write_bytes(&self, address: GuestPhysAddr, input: &[u8]) -> AxVmResult {
         self.with_access(|access| access.write(address, input))
             .map_err(|error| AxVmError::device("admit guest memory write", error))?
@@ -450,7 +454,7 @@ impl AccessLease {
         start: GuestPhysAddr,
         length: usize,
         write: bool,
-        mut byte: impl FnMut(usize, *mut u8),
+        mut copy_segment: impl FnMut(usize, *mut u8, usize),
     ) -> DeviceResult {
         start
             .as_usize()
@@ -485,9 +489,7 @@ impl AccessLease {
             let offset = current - mapping.range.start.as_usize();
             let count = (mapping.range.length - offset).min(length - copied);
             let address = mapping.backing.virtual_start + mapping.backing_offset + offset;
-            for index in 0..count {
-                byte(copied + index, (address + index) as *mut u8);
-            }
+            copy_segment(copied, address as *mut u8, count);
             if write {
                 crate::arch::current::make_guest_memory_visible(address.into(), count);
             }
@@ -512,18 +514,26 @@ impl Drop for AccessLease {
 
 impl GuestMemoryAccess for AccessLease {
     fn read(&mut self, addr: GuestPhysAddr, out: &mut [u8]) -> DeviceResult {
-        self.copy(addr, out.len(), false, |index, pointer| {
-            // SAFETY: the access lease validated this RAM byte and retains its
-            // backing. Volatile loads expose no Rust reference to guest bytes.
-            out[index] = unsafe { pointer.read_volatile() };
+        self.copy(addr, out.len(), false, |copied, pointer, count| {
+            // SAFETY: `copy` selected a mapping containing the whole segment,
+            // verified read permission, and retains its backing through this
+            // lease. The helper preserves byte-wise order on overlap and never
+            // creates a Rust reference over guest memory.
+            unsafe {
+                copy_from_guest_segment(pointer as *const u8, &mut out[copied..copied + count]);
+            }
         })
     }
 
     fn write(&mut self, addr: GuestPhysAddr, data: &[u8]) -> DeviceResult {
-        self.copy(addr, data.len(), true, |index, pointer| {
-            // SAFETY: the access lease validated write permission and retains
-            // the backing. The only Rust slice is the caller-owned input.
-            unsafe { pointer.write_volatile(data[index]) };
+        self.copy(addr, data.len(), true, |copied, pointer, count| {
+            // SAFETY: `copy` selected a mapping containing the whole segment,
+            // verified write permission, and retains its backing through this
+            // lease. The helper never creates a Rust reference over guest
+            // memory, and `copy` performs the visibility hook after this call.
+            unsafe {
+                copy_to_guest_segment(pointer, &data[copied..copied + count]);
+            }
         })
     }
 }
@@ -542,5 +552,411 @@ fn memory_closed() -> DeviceError {
     DeviceError::InvalidState {
         operation: "access guest memory",
         detail: "memory access admission is closed".into(),
+    }
+}
+
+const VOLATILE_WORD_ALIGN: usize = std::mem::align_of::<u64>();
+const VOLATILE_WORD_BYTES: usize = std::mem::size_of::<u64>();
+
+fn ranges_overlap(
+    first_start: usize,
+    first_len: usize,
+    second_start: usize,
+    second_len: usize,
+) -> bool {
+    let first_end = first_start.saturating_add(first_len);
+    let second_end = second_start.saturating_add(second_len);
+    first_start < second_end && second_start < first_end
+}
+
+/// Copies one validated guest-RAM segment with volatile loads.
+///
+/// Guest bytes may be modified concurrently, so no Rust reference is created
+/// over them. Aligned eight-byte words cover the middle of non-overlapping
+/// ranges, while single bytes cover unaligned head and tail bytes. Overlapping
+/// caller output retains the original forward byte order.
+///
+/// # Safety
+///
+/// `source..source + destination.len()` must be a live RAM segment retained by
+/// the calling access lease and readable for the whole call.
+unsafe fn copy_from_guest_segment(mut source: *const u8, destination: &mut [u8]) {
+    if ranges_overlap(
+        source as usize,
+        destination.len(),
+        destination.as_ptr() as usize,
+        destination.len(),
+    ) {
+        for (index, byte) in destination.iter_mut().enumerate() {
+            // SAFETY: the caller validated the whole segment and `index` remains
+            // below `destination.len()`.
+            *byte = unsafe { source.add(index).read_volatile() };
+        }
+        return;
+    }
+
+    let mut index = 0;
+    while index < destination.len() && !(source as usize).is_multiple_of(VOLATILE_WORD_ALIGN) {
+        // SAFETY: the caller validated the whole segment and `index` is below
+        // `destination.len()`.
+        destination[index] = unsafe { source.read_volatile() };
+        // SAFETY: one byte just read remains within the validated segment.
+        source = unsafe { source.add(1) };
+        index += 1;
+    }
+    let word_count = (destination.len() - index) / VOLATILE_WORD_BYTES;
+    if word_count != 0
+        && (destination[index..].as_ptr() as usize).is_multiple_of(VOLATILE_WORD_ALIGN)
+    {
+        // SAFETY: `destination` is an initialized, exclusively borrowed host
+        // slice and the overlap check above proves it does not alias guest
+        // memory. Every bit pattern is a valid u64, so `align_to_mut` may
+        // expose an aligned u64 view. The guard below requires its prefix to
+        // be empty and its middle slice to cover every complete remaining
+        // word; otherwise no guest access occurs and the fallback loop runs.
+        let (aligned_prefix, aligned_words, _) =
+            unsafe { destination[index..].align_to_mut::<u64>() };
+        if aligned_prefix.is_empty() && aligned_words.len() == word_count {
+            for destination_word in aligned_words {
+                // SAFETY: the caller retained the whole readable segment, and
+                // the head loop left `source` naturally aligned because bytes
+                // remain. Each iteration advances over one of the remaining
+                // complete guest words, so this read is one aligned u64 within
+                // the segment. It remains a distinct volatile access in
+                // ascending order and creates no Rust reference over
+                // concurrently modified guest memory.
+                *destination_word = unsafe { source.cast::<u64>().read_volatile() };
+                // SAFETY: eight bytes just read remain within the validated
+                // segment, so one word of advance stays in bounds or ends at
+                // its end.
+                source = unsafe { source.add(VOLATILE_WORD_BYTES) };
+            }
+            index += word_count * VOLATILE_WORD_BYTES;
+        }
+    }
+    while destination.len() - index >= VOLATILE_WORD_BYTES {
+        // SAFETY: the head loop left `source` naturally aligned and the loop
+        // condition leaves at least one complete eight-byte word readable.
+        let word = unsafe { source.cast::<u64>().read_volatile() };
+        destination[index..index + VOLATILE_WORD_BYTES].copy_from_slice(&word.to_ne_bytes());
+        // SAFETY: eight bytes just read remain within the validated segment.
+        source = unsafe { source.add(VOLATILE_WORD_BYTES) };
+        index += VOLATILE_WORD_BYTES;
+    }
+    while index < destination.len() {
+        // SAFETY: the caller validated the whole segment and `index` is below
+        // `destination.len()`.
+        destination[index] = unsafe { source.read_volatile() };
+        // SAFETY: one byte just read remains within the validated segment.
+        source = unsafe { source.add(1) };
+        index += 1;
+    }
+}
+
+/// Copies one validated guest-RAM segment with volatile stores.
+///
+/// Guest bytes may be modified concurrently, so no Rust reference is created
+/// over them. Aligned eight-byte words cover the middle of non-overlapping
+/// ranges, while single bytes cover unaligned head and tail bytes. Overlapping
+/// caller input retains the original forward byte order.
+///
+/// # Safety
+///
+/// `destination..destination + source.len()` must be a live RAM segment
+/// retained by the calling access lease and writable for the whole call.
+unsafe fn copy_to_guest_segment(mut destination: *mut u8, source: &[u8]) {
+    if ranges_overlap(
+        destination as usize,
+        source.len(),
+        source.as_ptr() as usize,
+        source.len(),
+    ) {
+        for (index, byte) in source.iter().enumerate() {
+            // SAFETY: the caller validated the whole segment and `index` remains
+            // below `source.len()`.
+            unsafe { destination.add(index).write_volatile(*byte) };
+        }
+        return;
+    }
+
+    let mut index = 0;
+    while index < source.len() && !(destination as usize).is_multiple_of(VOLATILE_WORD_ALIGN) {
+        // SAFETY: the caller validated the whole segment and `index` is below
+        // `source.len()`.
+        unsafe { destination.write_volatile(source[index]) };
+        // SAFETY: one byte just written remains within the validated segment.
+        destination = unsafe { destination.add(1) };
+        index += 1;
+    }
+    let word_count = (source.len() - index) / VOLATILE_WORD_BYTES;
+    if word_count != 0 && (source[index..].as_ptr() as usize).is_multiple_of(VOLATILE_WORD_ALIGN) {
+        // SAFETY: `source` is an initialized, immutably borrowed host slice and
+        // the overlap check above proves it does not alias guest memory. Every
+        // bit pattern is a valid u64, so `align_to` may expose an aligned u64
+        // view. The guard below requires its prefix to be empty and its middle
+        // slice to cover every complete remaining word; otherwise no guest
+        // access occurs and the fallback loop runs.
+        let (aligned_prefix, aligned_words, _) = unsafe { source[index..].align_to::<u64>() };
+        if aligned_prefix.is_empty() && aligned_words.len() == word_count {
+            for &word in aligned_words {
+                // SAFETY: the caller retained the whole writable segment, and
+                // the head loop left `destination` naturally aligned because
+                // bytes remain. Each iteration advances over one of the
+                // remaining complete guest words, so this store is one aligned
+                // u64 within the segment. It remains a distinct volatile access
+                // in ascending order and creates no Rust reference over
+                // concurrently modified guest memory.
+                unsafe { destination.cast::<u64>().write_volatile(word) };
+                // SAFETY: eight bytes just written remain within the validated
+                // segment, so one word of advance stays in bounds or ends at
+                // its end.
+                destination = unsafe { destination.add(VOLATILE_WORD_BYTES) };
+            }
+            index += word_count * VOLATILE_WORD_BYTES;
+        }
+    }
+    while source.len() - index >= VOLATILE_WORD_BYTES {
+        let mut word = [0u8; VOLATILE_WORD_BYTES];
+        word.copy_from_slice(&source[index..index + VOLATILE_WORD_BYTES]);
+        // SAFETY: the head loop left `destination` naturally aligned and the
+        // loop condition leaves at least one complete eight-byte word writable.
+        unsafe {
+            destination
+                .cast::<u64>()
+                .write_volatile(u64::from_ne_bytes(word))
+        };
+        // SAFETY: eight bytes just written remain within the validated segment.
+        destination = unsafe { destination.add(VOLATILE_WORD_BYTES) };
+        index += VOLATILE_WORD_BYTES;
+    }
+    while index < source.len() {
+        // SAFETY: the caller validated the whole segment and `index` is below
+        // `source.len()`.
+        unsafe { destination.write_volatile(source[index]) };
+        // SAFETY: one byte just written remains within the validated segment.
+        destination = unsafe { destination.add(1) };
+        index += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{RunId, VmKey};
+
+    const BACKING_BYTES: usize = 0x40;
+
+    #[repr(align(8))]
+    struct AlignedHost([u8; BACKING_BYTES]);
+
+    fn backing() -> Arc<MemoryBacking> {
+        // Retain a real allocation without depending on host paging setup.
+        let word_count = BACKING_BYTES.div_ceil(std::mem::size_of::<u64>());
+        let allocation: Arc<Vec<u64>> = Arc::new(vec![0; word_count]);
+        let virtual_start = allocation.as_ptr() as usize;
+        let reservation: Arc<dyn Send + Sync> = allocation;
+        Arc::new(MemoryBacking {
+            virtual_start,
+            length: BACKING_BYTES,
+            allocation: None,
+            _reservation: Some(reservation),
+        })
+    }
+
+    fn mapping(
+        start: usize,
+        length: usize,
+        flags: MappingFlags,
+        backing: Arc<MemoryBacking>,
+        backing_offset: usize,
+    ) -> MappingLease {
+        // Unit tests build the already-validated lease directly against the
+        // retained allocation above instead of translating host addresses.
+        MappingLease {
+            range: GuestRange::new(GuestPhysAddr::from(start), length)
+                .expect("valid test guest range"),
+            host: HostPhysAddr::from_usize(backing.virtual_start + backing_offset),
+            flags,
+            backing,
+            backing_offset,
+        }
+    }
+
+    fn memory_port(mappings: Vec<MappingLease>) -> GuestMemoryPort {
+        GuestMemoryPort::new(
+            MemoryRevision {
+                run: RunId::new(VmKey::new(1, 1), 1),
+                sequence: 1,
+            },
+            mappings,
+            || {},
+        )
+    }
+
+    #[test]
+    fn copies_unaligned_bytes_across_segments_without_touching_neighbors() {
+        let memory = memory_port(vec![
+            mapping(
+                0x1000,
+                0x20,
+                MappingFlags::READ | MappingFlags::WRITE,
+                backing(),
+                0,
+            ),
+            mapping(
+                0x1020,
+                0x20,
+                MappingFlags::READ | MappingFlags::WRITE,
+                backing(),
+                6,
+            ),
+        ]);
+
+        memory
+            .write_bytes(GuestPhysAddr::from(0x1000), &[0xee; 0x40])
+            .unwrap();
+        let payload: Vec<u8> = (0..0x28)
+            .map(|index| (index as u8).wrapping_mul(7).wrapping_add(3))
+            .collect();
+        memory
+            .write_bytes(GuestPhysAddr::from(0x1004), &payload)
+            .unwrap();
+
+        let mut observed = [0u8; 0x40];
+        memory
+            .read_bytes(GuestPhysAddr::from(0x1000), &mut observed)
+            .unwrap();
+        assert_eq!(&observed[..4], &[0xee; 4]);
+        assert_eq!(&observed[4..4 + payload.len()], payload.as_slice());
+        assert_eq!(&observed[4 + payload.len()..], &[0xee; 0x14]);
+    }
+
+    #[test]
+    fn copies_words_at_host_and_guest_relative_alignment_boundaries() {
+        let memory = memory_port(vec![mapping(
+            0x1000,
+            BACKING_BYTES,
+            MappingFlags::READ | MappingFlags::WRITE,
+            backing(),
+            0,
+        )]);
+
+        for (guest_offset, host_offset, read_offset, len) in [
+            (0usize, 0, 0, 32),
+            (0, 1, 1, 39),
+            (1, 1, 1, 40),
+            (1, 0, 0, 40),
+            (7, 7, 0, 57),
+            (3, 0, 3, 49),
+        ] {
+            memory
+                .write_bytes(GuestPhysAddr::from(0x1000), &[0xee; BACKING_BYTES])
+                .unwrap();
+            let mut host = AlignedHost([0; BACKING_BYTES]);
+            for (index, byte) in host.0[host_offset..host_offset + len]
+                .iter_mut()
+                .enumerate()
+            {
+                *byte = (index as u8).wrapping_mul(13).wrapping_add(7);
+            }
+            memory
+                .write_bytes(
+                    GuestPhysAddr::from(0x1000 + guest_offset),
+                    &host.0[host_offset..host_offset + len],
+                )
+                .unwrap();
+
+            let mut copy = AlignedHost([0; BACKING_BYTES]);
+            memory
+                .read_bytes(
+                    GuestPhysAddr::from(0x1000 + guest_offset),
+                    &mut copy.0[read_offset..read_offset + len],
+                )
+                .unwrap();
+            assert_eq!(
+                &copy.0[read_offset..read_offset + len],
+                &host.0[host_offset..host_offset + len]
+            );
+
+            let mut observed = AlignedHost([0; BACKING_BYTES]);
+            memory
+                .read_bytes(GuestPhysAddr::from(0x1000), &mut observed.0)
+                .unwrap();
+            assert!(observed.0[..guest_offset].iter().all(|&byte| byte == 0xee));
+            assert_eq!(
+                &observed.0[guest_offset..guest_offset + len],
+                &host.0[host_offset..host_offset + len]
+            );
+            assert!(
+                observed.0[guest_offset + len..]
+                    .iter()
+                    .all(|&byte| byte == 0xee)
+            );
+        }
+    }
+
+    #[test]
+    fn permission_failures_preserve_segments_and_partial_writes() {
+        let mut memory = memory_port(vec![
+            mapping(
+                0x2000,
+                0x10,
+                MappingFlags::READ | MappingFlags::WRITE,
+                backing(),
+                3,
+            ),
+            mapping(0x2010, 0x10, MappingFlags::READ, backing(), 5),
+            mapping(0x3000, 8, MappingFlags::WRITE, backing(), 0),
+        ]);
+
+        assert_eq!(
+            memory.write(GuestPhysAddr::from(0x200b), &[0x5a; 0x10]),
+            Err(DeviceError::ReadOnly)
+        );
+        let mut observed = [0u8; 0x10];
+        memory
+            .read_bytes(GuestPhysAddr::from(0x200b), &mut observed)
+            .unwrap();
+        assert_eq!(&observed[..5], &[0x5a; 5]);
+        assert_eq!(&observed[5..], &[0; 11]);
+
+        let mut output = [0xa5; 8];
+        assert_eq!(
+            memory.read(GuestPhysAddr::from(0x3000), &mut output),
+            Err(DeviceError::WriteOnly)
+        );
+        assert_eq!(output, [0xa5; 8]);
+    }
+
+    #[test]
+    fn empty_copies_do_not_resolve_mappings_and_overflow_is_rejected() {
+        let mut memory = memory_port(Vec::new());
+
+        assert!(
+            memory
+                .read_bytes(GuestPhysAddr::from(usize::MAX), &mut [])
+                .is_ok()
+        );
+        assert!(
+            memory
+                .write_bytes(GuestPhysAddr::from(usize::MAX), &[])
+                .is_ok()
+        );
+
+        let mut output = [0u8; 1];
+        assert_eq!(
+            memory.read(GuestPhysAddr::from(usize::MAX), &mut output),
+            Err(DeviceError::OutOfRange {
+                addr: usize::MAX as u64,
+            })
+        );
+        assert_eq!(
+            memory.write(GuestPhysAddr::from(usize::MAX), &[0u8]),
+            Err(DeviceError::OutOfRange {
+                addr: usize::MAX as u64,
+            })
+        );
     }
 }

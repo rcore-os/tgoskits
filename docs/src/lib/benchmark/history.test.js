@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {compareSeries, summarizeComparisons} from './compare.js';
 import {
+  UNVERIFIED_IPERF3_NOTE,
   buildIndex,
   buildLabel,
   findBuild,
@@ -154,6 +155,96 @@ test('one unit per chart group splits a case into separate groups', () => {
     'uvc|MiB/s',
   ]);
   assert.equal(uvc.groups[0].title, 'UVC 视频采集');
+});
+
+test('one metric name in different units stays in separate series and groups', () => {
+  const name = 'virtio-net-peer/tx/throughput';
+  const [source] = normalizeHistory({
+    axvisor: [
+      {
+        date: '2026-09-19',
+        revision: 'mbps-rev',
+        metrics: [{name, unit: 'Mbps', value: 512}],
+      },
+      {
+        date: '2026-09-20',
+        revision: 'gbps-rev',
+        metrics: [
+          {name, unit: 'Mbps', value: 495},
+          {name, unit: 'Gbps', value: 0.495},
+        ],
+      },
+    ],
+  });
+  const peer = source.cases.find((item) => item.id === 'virtio-net-peer');
+  assert.deepEqual(
+    peer.groups.map((group) => [group.id, group.unit]),
+    [
+      ['virtio-net-peer/tx|Mbps', 'Mbps'],
+      ['virtio-net-peer/tx|Gbps', 'Gbps'],
+    ],
+  );
+  const mbps = source.seriesById.get(`${name}|Mbps`);
+  const gbps = source.seriesById.get(`${name}|Gbps`);
+  assert.equal(mbps.unit, 'Mbps');
+  assert.equal(gbps.unit, 'Gbps');
+  assert.deepEqual(mbps.values, [512, 495]);
+  assert.deepEqual(gbps.values, [null, 0.495]);
+  assert.equal(source.builds[1].metricCount, 2);
+  assert.equal(source.hasUnverifiedIperf3, false);
+});
+
+test('unverified virtio-net-iperf3 history is hidden and flagged on the source', () => {
+  const unverified = {
+    name: 'virtio-net-iperf3/forward/throughput',
+    unit: 'Gbps',
+    value: 0.111,
+  };
+  const verified = {
+    name: 'virtio-net-iperf3/forward/throughput',
+    unit: 'Gbps',
+    value: 0.222,
+    verified: true,
+  };
+  const [source] = normalizeHistory({
+    axvisor: [
+      {
+        date: '2026-09-19',
+        revision: 'legacy',
+        metrics: [
+          unverified,
+          {name: 'vcpu-perf/blocks_per_second', unit: 'blocks/s', value: 1},
+        ],
+      },
+      {
+        date: '2026-09-20',
+        revision: 'verified',
+        metrics: [verified],
+      },
+    ],
+  });
+  assert.equal(UNVERIFIED_IPERF3_NOTE, '历史 iperf3 结果缺少完整复核证据，未作为有效成绩展示。');
+  assert.equal(source.hasUnverifiedIperf3, true);
+  assert.deepEqual(
+    source.seriesById.get('virtio-net-iperf3/forward/throughput').values,
+    [null, 0.222],
+  );
+  // A metric outside the virtio-net-iperf3 prefix keeps working without the
+  // verification flag.
+  assert.equal(source.seriesById.has('vcpu-perf/blocks_per_second'), true);
+
+  const [legacyOnly] = normalizeHistory({
+    axvisor: [{date: '2026-09-19', revision: 'legacy', metrics: [unverified]}],
+  });
+  assert.equal(legacyOnly.hasUnverifiedIperf3, true);
+  assert.equal(legacyOnly.builds[0].metricCount, 0);
+  assert.equal(legacyOnly.cases.length, 0);
+  assert.deepEqual(legacyOnly.series, []);
+
+  const [verifiedOnly] = normalizeHistory({
+    axvisor: [{date: '2026-09-20', revision: 'verified', metrics: [verified]}],
+  });
+  assert.equal(verifiedOnly.hasUnverifiedIperf3, false);
 });
 
 test('invalid metrics are dropped and run ids must be numeric', () => {

@@ -568,10 +568,16 @@ impl<T: GuestMemoryAccessor + Clone> VirtioQueue<T> {
 
     /// Rearms driver-to-device notifications after the available ring is drained.
     ///
-    /// When event index was negotiated, the device publishes the next available
-    /// index it expects, executes a full memory barrier, then rechecks `avail.idx`.
-    /// A `true` result means a driver publication raced with rearming and must be
-    /// consumed before the device waits for another notification.
+    /// When event index was negotiated, the device clears the device-owned
+    /// `VIRTQ_USED_F_NO_NOTIFY` flag, publishes the next available index it
+    /// expects to `avail_event`, executes a full memory barrier, then rechecks
+    /// `avail.idx`. A `true` result means a driver publication raced with
+    /// rearming and must be consumed before the device waits for another
+    /// notification.
+    ///
+    /// Without `VIRTIO_F_RING_EVENT_IDX`, this is a no-op and performs no queue
+    /// memory accesses. The legacy path leaves `NO_NOTIFY` clear so drivers
+    /// continue notifying normally.
     pub fn rearm_available_event(&mut self) -> VirtioResult<bool> {
         let accessor = self.accessor.clone();
         let mut memory = crate::AddressSpaceMemory::new(&*accessor);
@@ -675,8 +681,9 @@ impl<T: GuestMemoryAccessor + Clone> VirtioQueue<T> {
     /// Returns [`VirtioError::QueueNotReady`] when a ring is not configured
     /// (not a runtime failure, so the queue is not faulted) and
     /// [`VirtioError::QueueFaulted`] when the queue is already faulted. Any
-    /// failure while writing the used ring or reading the available flags is
-    /// treated as a runtime failure and latches the fault.
+    /// failure while writing the used ring or reading the driver's
+    /// notification-suppression state is treated as a runtime failure and
+    /// latches the fault.
     pub fn complete_with_memory(
         &mut self,
         head: u16,
@@ -863,10 +870,12 @@ impl<T: GuestMemoryAccessor + Clone> VirtioQueue<T> {
 
     /// Whether the device should interrupt the driver after updating the used ring.
     ///
-    /// Per the VirtIO specification the device honors the *available* ring's
-    /// `VIRTQ_AVAIL_F_NO_INTERRUPT` flag. The used ring's `VIRTQ_USED_F_NO_NOTIFY`
-    /// flag is the opposite direction (the driver reads it to decide whether to
-    /// kick the device), so it must not gate device-to-driver interrupts.
+    /// When `VIRTIO_F_RING_EVENT_IDX` was negotiated, the decision is based on
+    /// the driver-owned `used_event` index. Otherwise the device honors the
+    /// *available* ring's `VIRTQ_AVAIL_F_NO_INTERRUPT` flag. The used ring's
+    /// `VIRTQ_USED_F_NO_NOTIFY` flag is the opposite direction (the driver reads
+    /// it to decide whether to kick the device), so it must not gate
+    /// device-to-driver interrupts.
     ///
     /// Returns [`VirtioError::QueueFaulted`] when the queue is faulted,
     /// [`VirtioError::QueueNotReady`] when the available ring is not
@@ -942,8 +951,14 @@ mod event_idx_tests {
     use super::event_idx_should_notify;
 
     #[test]
-    fn notification_formula_handles_used_index_wraparound() {
+    fn notification_formula_matches_wrapping_vring_need_event() {
+        assert!(!event_idx_should_notify(4, 4, 4));
+        assert!(event_idx_should_notify(4, 5, 4));
+        assert!(!event_idx_should_notify(5, 5, 4));
+        assert!(event_idx_should_notify(5, 6, 5));
         assert!(event_idx_should_notify(u16::MAX, 0, u16::MAX));
+        assert!(event_idx_should_notify(u16::MAX - 1, 0, u16::MAX - 1));
+        assert!(!event_idx_should_notify(1, 0, u16::MAX - 1));
     }
 }
 

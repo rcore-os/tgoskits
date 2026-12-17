@@ -1,7 +1,8 @@
 //! Orange Pi 5 Plus limits established by measurements on the board.
 
-/// Maximum delivered CPU rate confirmed for a PVTM voltage grade.
-/// A device-tree OPP above this ceiling is not sufficient evidence to use it.
+/// Maximum delivered CPU rate confirmed for production exposure by PVTM grade.
+/// A device-tree OPP above this ceiling is not sufficient evidence to use it,
+/// and grades without a validated ceiling return `None` so callers fail closed.
 pub(super) const fn verified_maximum_hz(little: bool, grade: u8) -> Option<u64> {
     match (little, grade) {
         (true, 0 | 1) => Some(1_800_000_000),
@@ -18,13 +19,21 @@ mod tests {
     use super::{super as cpufreq, verified_maximum_hz};
 
     #[test]
-    fn unmeasured_grade_rates_are_excluded() {
+    fn only_validated_grade_rates_are_exposed() {
         assert_eq!(verified_maximum_hz(true, 0), Some(1_800_000_000));
         assert_eq!(verified_maximum_hz(true, 1), Some(1_800_000_000));
         assert_eq!(verified_maximum_hz(false, 0), Some(2_256_000_000));
         assert_eq!(verified_maximum_hz(false, 3), Some(2_352_000_000));
+        assert_eq!(verified_maximum_hz(true, 2), None);
+        // A76 grades 1/2 only have experimental calibration data and remain
+        // fail-closed until independent review approves them.
         assert_eq!(verified_maximum_hz(false, 1), None);
+        assert_eq!(verified_maximum_hz(false, 2), None);
+        assert_eq!(verified_maximum_hz(false, 4), None);
+    }
 
+    #[test]
+    fn unready_domains_reject_frequency_operations() {
         // Only this host test changes these boot/policy flags. The internal
         // ring remains available for DSU accounting, but is not a public OPP.
         let domain = cpufreq::FrequencyDomain::Big1;

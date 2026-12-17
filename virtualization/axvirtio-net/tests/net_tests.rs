@@ -11,11 +11,12 @@ use axdevice_base::{
     InterruptControllerId, InterruptTriggerMode, IrqResult, NoopDeviceContext, Resource,
     WiredIrqInput, WiredIrqSink,
 };
+use axvirtio_common::GuestMemory;
 // Re-export the MMIO register offsets from the common constants.
 use axvirtio_common::constants as vc;
 use axvirtio_net::{
     DeviceEvent, LinkStatus, ManagedVirtioNetDevice, NetError, NetworkBackend, NetworkBackendError,
-    RxOutcome, VirtioMmioNetDevice, VirtioNetConfig,
+    RxOutcome, VirtioError, VirtioMmioNetDevice, VirtioNetConfig, VirtioResult,
 };
 use axvm_types::{AccessWidth, GuestPhysAddr};
 
@@ -55,6 +56,42 @@ impl GuestMemoryAccessor for MockMem {
         } else {
             None
         }
+    }
+}
+
+/// Guest-memory adapter that partially accesses one chosen range and then
+/// returns an error, leaving the caller's destination/source state observable.
+struct FaultingMemory<'a> {
+    mem: &'a MockMem,
+    fail_read_at: Option<usize>,
+    fail_write_at: Option<usize>,
+}
+
+impl GuestMemory for FaultingMemory<'_> {
+    fn read(&mut self, guest_addr: GuestPhysAddr, data: &mut [u8]) -> VirtioResult<()> {
+        if self.fail_read_at == Some(guest_addr.as_usize()) {
+            self.fail_read_at = None;
+            let partial = data.len() / 2;
+            data[..partial].fill(0xee);
+            return Err(VirtioError::InvalidAddress);
+        }
+        self.mem
+            .read_buffer(guest_addr, data)
+            .map_err(|_| VirtioError::InvalidAddress)
+    }
+
+    fn write(&mut self, guest_addr: GuestPhysAddr, data: &[u8]) -> VirtioResult<()> {
+        if self.fail_write_at == Some(guest_addr.as_usize()) {
+            self.fail_write_at = None;
+            let partial = data.len() / 2;
+            self.mem
+                .write_buffer(guest_addr, &data[..partial])
+                .map_err(|_| VirtioError::InvalidAddress)?;
+            return Err(VirtioError::InvalidAddress);
+        }
+        self.mem
+            .write_buffer(guest_addr, data)
+            .map_err(|_| VirtioError::InvalidAddress)
     }
 }
 
@@ -235,13 +272,18 @@ impl Harness {
         b[14..16].copy_from_slice(&next.to_le_bytes());
         self.mem.put(off, &b);
     }
-    fn set_avail(&self, avail: usize, pos: u16, head: u16, idx: u16) {
-        let mut b = [0u8; 4];
-        b[2..4].copy_from_slice(&idx.to_le_bytes());
-        self.mem.put(avail, &b);
+    fn set_avail_head(&self, avail: usize, pos: u16, head: u16) {
         let mut e = [0u8; 2];
         e.copy_from_slice(&head.to_le_bytes());
         self.mem.put(avail + 4 + pos as usize * 2, &e);
+    }
+    fn set_avail_idx(&self, avail: usize, idx: u16) {
+        self.mem.put(avail + 2, &idx.to_le_bytes());
+    }
+    fn set_avail(&self, avail: usize, pos: u16, head: u16, idx: u16) {
+        self.mem.put(avail, &0u16.to_le_bytes());
+        self.set_avail_head(avail, pos, head);
+        self.set_avail_idx(avail, idx);
     }
     fn used_idx(&self, used: usize) -> u16 {
         u16::from_le_bytes([self.mem.buf[used + 2], self.mem.buf[used + 3]])
@@ -280,6 +322,11 @@ fn device_identity_and_features() {
     assert_eq!(
         feats & axvirtio_net::VIRTIO_NET_F_STATUS,
         axvirtio_net::VIRTIO_NET_F_STATUS
+    );
+    assert_eq!(
+        feats & vc::VIRTIO_F_RING_EVENT_IDX,
+        0,
+        "EVENT_IDX stays disabled until drain rearm and guest-driver wrap/mask prerequisites hold"
     );
 }
 
@@ -342,9 +389,15 @@ fn feature_negotiation_rejects_unsupported_bits() {
         vc::VIRTIO_MMIO_STATUS,
         vc::VIRTIO_STATUS_ACKNOWLEDGE | vc::VIRTIO_STATUS_DRIVER,
     );
-    // Claim an unsupported feature bit in the low word.
+    // EVENT_IDX is intentionally unadvertised: even combined with otherwise
+    // valid advertised features, negotiating it must fail.
     h.w(vc::VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0);
-    h.w(vc::VIRTIO_MMIO_DRIVER_FEATURES, 0xffff_ffff);
+    let advertised_lo = h.r(vc::VIRTIO_MMIO_DEVICE_FEATURES);
+    assert_eq!(advertised_lo & vc::VIRTIO_F_RING_EVENT_IDX as u32, 0);
+    h.w(
+        vc::VIRTIO_MMIO_DRIVER_FEATURES,
+        advertised_lo | vc::VIRTIO_F_RING_EVENT_IDX as u32,
+    );
     h.w(vc::VIRTIO_MMIO_STATUS, vc::VIRTIO_STATUS_FEATURES_OK);
     let status = h.r(vc::VIRTIO_MMIO_STATUS);
     assert_eq!(
@@ -484,6 +537,172 @@ fn tx_backend_error_still_completes_used() {
 }
 
 #[test]
+fn tx_batch_reuses_scratch_and_preserves_progress() {
+    let h = Harness::new();
+    h.bring_up();
+
+    let payloads = [vec![0x11; 1024], vec![0x22; 17], vec![0x33; 64]];
+    let make_frame = |payload: &[u8], offload: bool| {
+        let mut frame = vec![0u8; NEGOTIATED_HEADER_SIZE];
+        if offload {
+            frame[1] = 1; // unsupported gso_type
+        } else {
+            frame.extend_from_slice(payload);
+        }
+        frame
+    };
+    let frames = [
+        make_frame(payloads[0].as_slice(), false),
+        make_frame(payloads[1].as_slice(), false),
+        make_frame(&[], true),
+        make_frame(payloads[2].as_slice(), false),
+    ];
+    let offsets = [0x200usize, 0x700, 0x800, 0x900];
+    for (index, frame) in frames.iter().enumerate() {
+        let addr = h.tx_desc + offsets[index];
+        h.write_desc(h.tx_desc, index as u16, addr, frame.len() as u32, 0, 0);
+        h.mem.put(addr, frame);
+        h.set_avail_head(h.tx_avail, index as u16, index as u16);
+    }
+    h.set_avail_idx(h.tx_avail, frames.len() as u16);
+
+    assert_eq!(
+        h.w(vc::VIRTIO_MMIO_QUEUE_NOTIFY, 1),
+        DeviceEvent::InterruptPending
+    );
+    {
+        let sent = h.backend.frames.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0].as_slice(), payloads[0].as_slice());
+        assert_eq!(sent[1].as_slice(), payloads[1].as_slice());
+        assert_eq!(sent[2].as_slice(), payloads[2].as_slice());
+    }
+    assert_eq!(h.used_idx(h.tx_used), 4);
+    for index in 0..4u16 {
+        assert_eq!(h.used_elem(h.tx_used, index), (index as u32, 0));
+    }
+    assert_ne!(
+        h.r(vc::VIRTIO_MMIO_INTERRUPT_STATUS) & vc::VIRTIO_MMIO_INT_VRING,
+        0
+    );
+
+    // Wrap the available ring and reuse descriptor 0 for the batch tail.
+    let tail_payload = [0x44; 8];
+    let tail_frame = make_frame(&tail_payload[..], false);
+    let tail_addr = h.tx_desc + 0xA00;
+    h.write_desc(h.tx_desc, 0, tail_addr, tail_frame.len() as u32, 0, 0);
+    h.mem.put(tail_addr, &tail_frame);
+    h.set_avail_head(h.tx_avail, 0, 0);
+    h.set_avail_idx(h.tx_avail, 5);
+    assert_eq!(
+        h.w(vc::VIRTIO_MMIO_QUEUE_NOTIFY, 1),
+        DeviceEvent::InterruptPending
+    );
+    {
+        let sent = h.backend.frames.lock().unwrap();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[3].as_slice(), &tail_payload[..]);
+    }
+    assert_eq!(h.used_idx(h.tx_used), 5);
+    assert_eq!(h.used_elem(h.tx_used, 0), (0, 0));
+}
+
+#[test]
+fn tx_scratch_reuse_does_not_leak_after_partial_guest_read() {
+    let h = Harness::new();
+    h.bring_up();
+
+    let warmup_payload = vec![0x5a; 512];
+    let mut warmup = vec![0u8; NEGOTIATED_HEADER_SIZE];
+    warmup.extend_from_slice(&warmup_payload);
+    h.write_desc(h.tx_desc, 0, h.tx_desc + 0x100, warmup.len() as u32, 0, 0);
+    h.mem.put(h.tx_desc + 0x100, &warmup);
+    h.set_avail(h.tx_avail, 0, 0, 1);
+    assert_eq!(
+        h.w(vc::VIRTIO_MMIO_QUEUE_NOTIFY, 1),
+        DeviceEvent::InterruptPending
+    );
+    assert_eq!(h.backend.calls(), 1);
+
+    // The second descriptor fails after half of its destination slice has
+    // been overwritten, leaving a mixture of old and new bytes in scratch.
+    let failed_header = [0u8; NEGOTIATED_HEADER_SIZE];
+    let failed_payload = [0x3c; 256];
+    h.write_desc(
+        h.tx_desc,
+        1,
+        h.tx_desc + 0x300,
+        failed_header.len() as u32,
+        vc::VIRTQ_DESC_F_NEXT,
+        2,
+    );
+    h.write_desc(
+        h.tx_desc,
+        2,
+        h.tx_desc + 0x400,
+        failed_payload.len() as u32,
+        0,
+        0,
+    );
+    h.mem.put(h.tx_desc + 0x300, &failed_header);
+    h.mem.put(h.tx_desc + 0x400, &failed_payload);
+    h.set_avail_head(h.tx_avail, 1, 1);
+    h.set_avail_idx(h.tx_avail, 2);
+
+    let mut failing = FaultingMemory {
+        mem: h.mem.as_ref(),
+        fail_read_at: Some(h.tx_desc + 0x400),
+        fail_write_at: None,
+    };
+    assert_eq!(
+        h.device
+            .mmio_write_with_memory(
+                GuestPhysAddr::from(BASE_IPA + vc::VIRTIO_MMIO_QUEUE_NOTIFY),
+                AccessWidth::Dword,
+                1,
+                &mut failing,
+            )
+            .unwrap(),
+        DeviceEvent::InterruptPending
+    );
+    assert_eq!(
+        h.backend.calls(),
+        1,
+        "the failed TX frame must not reach the backend"
+    );
+    assert_eq!(h.used_idx(h.tx_used), 2);
+    assert_eq!(h.used_elem(h.tx_used, 1), (1, 0));
+
+    // Reuse the scratch for a shorter frame and then grow back to the warm-up
+    // size. Any stale byte from either prior frame would leak into the payload.
+    let short_payload = [0x11; 64];
+    let mut short = vec![0u8; NEGOTIATED_HEADER_SIZE];
+    short.extend_from_slice(&short_payload);
+    h.write_desc(h.tx_desc, 3, h.tx_desc + 0x500, short.len() as u32, 0, 0);
+    h.mem.put(h.tx_desc + 0x500, &short);
+    h.set_avail_head(h.tx_avail, 2, 3);
+    h.set_avail_idx(h.tx_avail, 3);
+    let _ = h.w(vc::VIRTIO_MMIO_QUEUE_NOTIFY, 1);
+
+    let full_payload = [0x22; 512];
+    let mut full = vec![0u8; NEGOTIATED_HEADER_SIZE];
+    full.extend_from_slice(&full_payload);
+    h.write_desc(h.tx_desc, 0, h.tx_desc + 0x600, full.len() as u32, 0, 0);
+    h.mem.put(h.tx_desc + 0x600, &full);
+    h.set_avail_head(h.tx_avail, 3, 0);
+    h.set_avail_idx(h.tx_avail, 4);
+    let _ = h.w(vc::VIRTIO_MMIO_QUEUE_NOTIFY, 1);
+
+    let sent = h.backend.frames.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0].as_slice(), &warmup_payload[..]);
+    assert_eq!(sent[1].as_slice(), &short_payload[..]);
+    assert_eq!(sent[2].as_slice(), &full_payload[..]);
+    drop(sent);
+    assert_eq!(h.used_idx(h.tx_used), 4);
+}
+
+#[test]
 fn tx_avail_pre_read_failure_faults_queue_and_stops_drain() {
     let h = Harness::new();
     h.bring_up();
@@ -595,6 +814,181 @@ fn rx_delivers_header_plus_frame() {
     assert_eq!(id, 0);
     assert_eq!(len as usize, NEGOTIATED_HEADER_SIZE + frame.len());
     assert!(h.r(vc::VIRTIO_MMIO_INTERRUPT_STATUS) & vc::VIRTIO_MMIO_INT_VRING != 0);
+}
+
+#[test]
+fn rx_reuses_scratch_and_splits_across_descriptors() {
+    let h = Harness::new();
+    h.bring_up();
+
+    let first_frame = vec![0x5a; 2048];
+    let second_frame = vec![0xa5; 128];
+    let first_total = NEGOTIATED_HEADER_SIZE + first_frame.len();
+    let second_total = NEGOTIATED_HEADER_SIZE + second_frame.len();
+
+    let first_addr = h.rx_desc + 0x1000;
+    h.write_desc(
+        h.rx_desc,
+        0,
+        first_addr,
+        first_total as u32,
+        vc::VIRTQ_DESC_F_WRITE,
+        0,
+    );
+
+    // Split the 12-byte header and 128-byte payload across three writable
+    // descriptors: 5 + 20 + 115 bytes.
+    let split_lengths = [5usize, 20, second_total - 25];
+    let second_addrs = [h.rx_desc + 0x2000, h.rx_desc + 0x2100, h.rx_desc + 0x2200];
+    for index in 0..3usize {
+        let desc_index = (index + 1) as u16;
+        let next = if index < 2 { desc_index + 1 } else { 0 };
+        let mut flags = vc::VIRTQ_DESC_F_WRITE;
+        if index < 2 {
+            flags |= vc::VIRTQ_DESC_F_NEXT;
+        }
+        h.write_desc(
+            h.rx_desc,
+            desc_index,
+            second_addrs[index],
+            split_lengths[index] as u32,
+            flags,
+            next,
+        );
+    }
+    h.set_avail_head(h.rx_avail, 0, 0);
+    h.set_avail_head(h.rx_avail, 1, 1);
+    h.set_avail_idx(h.rx_avail, 2);
+
+    assert_eq!(
+        h.device.receive_frame(&first_frame).unwrap(),
+        RxOutcome::Delivered {
+            frame_len: first_frame.len(),
+            notify: true,
+        }
+    );
+    assert_eq!(
+        h.device.receive_frame(&second_frame).unwrap(),
+        RxOutcome::Delivered {
+            frame_len: second_frame.len(),
+            notify: true,
+        }
+    );
+
+    assert_eq!(h.used_idx(h.rx_used), 2);
+    assert_eq!(h.used_elem(h.rx_used, 0), (0, first_total as u32));
+    assert_eq!(h.used_elem(h.rx_used, 1), (1, second_total as u32));
+
+    let first_got = h.mem.peek(first_addr, first_total);
+    assert!(first_got[..NEGOTIATED_HEADER_SIZE].iter().all(|&b| b == 0));
+    assert_eq!(&first_got[NEGOTIATED_HEADER_SIZE..], &first_frame[..]);
+
+    let mut second_got = Vec::with_capacity(second_total);
+    for (addr, len) in second_addrs.iter().zip(split_lengths) {
+        second_got.extend_from_slice(&h.mem.peek(*addr, len));
+    }
+    assert!(second_got[..NEGOTIATED_HEADER_SIZE].iter().all(|&b| b == 0));
+    assert_eq!(&second_got[NEGOTIATED_HEADER_SIZE..], &second_frame[..]);
+}
+
+#[test]
+fn rx_scratch_reuse_does_not_leak_after_partial_guest_write() {
+    let h = Harness::new();
+    h.bring_up();
+
+    let first_frame = vec![0x5a; 512];
+    let first_total = NEGOTIATED_HEADER_SIZE + first_frame.len();
+    h.write_desc(
+        h.rx_desc,
+        0,
+        h.rx_desc + 0x1000,
+        first_total as u32,
+        vc::VIRTQ_DESC_F_WRITE,
+        0,
+    );
+    h.set_avail(h.rx_avail, 0, 0, 1);
+    assert_eq!(
+        h.device.receive_frame(&first_frame).unwrap(),
+        RxOutcome::Delivered {
+            frame_len: first_frame.len(),
+            notify: true,
+        }
+    );
+
+    // Split the failed delivery across two writable descriptors. The second
+    // write commits half of its payload before returning an error.
+    let failed_frame = vec![0x3c; 256];
+    let failed_total = NEGOTIATED_HEADER_SIZE + failed_frame.len();
+    let first_chunk = 16usize;
+    h.write_desc(
+        h.rx_desc,
+        1,
+        h.rx_desc + 0x2000,
+        first_chunk as u32,
+        vc::VIRTQ_DESC_F_WRITE | vc::VIRTQ_DESC_F_NEXT,
+        2,
+    );
+    h.write_desc(
+        h.rx_desc,
+        2,
+        h.rx_desc + 0x2100,
+        (failed_total - first_chunk) as u32,
+        vc::VIRTQ_DESC_F_WRITE,
+        0,
+    );
+    h.set_avail_head(h.rx_avail, 1, 1);
+    h.set_avail_idx(h.rx_avail, 2);
+
+    let mut failing = FaultingMemory {
+        mem: h.mem.as_ref(),
+        fail_read_at: None,
+        fail_write_at: Some(h.rx_desc + 0x2100),
+    };
+    let err = h
+        .device
+        .receive_frame_with_memory(&failed_frame, &mut failing)
+        .unwrap_err();
+    assert!(
+        matches!(err, NetError::GuestMemoryFault),
+        "expected a guest-memory write failure, got {err:?}"
+    );
+    assert_eq!(
+        h.used_idx(h.rx_used),
+        1,
+        "a partially written frame must not complete its RX head"
+    );
+
+    // The next smaller frame must rebuild its zero header and overwrite the
+    // whole payload even though scratch still holds bytes from both attempts.
+    let next_frame = vec![0xa5; 64];
+    let next_total = NEGOTIATED_HEADER_SIZE + next_frame.len();
+    let next_capacity = 1024usize;
+    let next_addr = h.rx_desc + 0x3000;
+    h.mem.put(next_addr, &[0x77; 1024]);
+    h.write_desc(
+        h.rx_desc,
+        3,
+        next_addr,
+        next_capacity as u32,
+        vc::VIRTQ_DESC_F_WRITE,
+        0,
+    );
+    h.set_avail_head(h.rx_avail, 2, 3);
+    h.set_avail_idx(h.rx_avail, 3);
+    assert_eq!(
+        h.device.receive_frame(&next_frame).unwrap(),
+        RxOutcome::Delivered {
+            frame_len: next_frame.len(),
+            notify: true,
+        }
+    );
+
+    assert_eq!(h.used_idx(h.rx_used), 2);
+    assert_eq!(h.used_elem(h.rx_used, 1), (3, next_total as u32));
+    let got = h.mem.peek(next_addr, next_capacity);
+    assert!(got[..NEGOTIATED_HEADER_SIZE].iter().all(|&b| b == 0));
+    assert_eq!(&got[NEGOTIATED_HEADER_SIZE..next_total], &next_frame[..]);
+    assert!(got[next_total..].iter().all(|&b| b == 0x77));
 }
 
 #[test]

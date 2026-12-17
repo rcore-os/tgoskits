@@ -539,6 +539,7 @@ version = "0.1.0"
 dependencies = [
  "ax-net",
  "ax-std",
+ "serde_json",
 ]
 
 [[package]]
@@ -1465,6 +1466,7 @@ dependencies = [
  "env_logger",
  "fatfs",
  "fdt-edit",
+ "filedescriptor",
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
@@ -1763,6 +1765,7 @@ dependencies = [
  "axvm-types",
  "log",
  "mbarrier",
+ "smallvec",
 ]
 
 [[package]]

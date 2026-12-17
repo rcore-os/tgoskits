@@ -1019,6 +1019,28 @@ pub trait IRxQueue: Send + 'static {
     /// DMA buffer configuration for this queue.
     fn config(&self) -> QueueConfig;
 
+    /// Fixed number of leading bytes prepended by the device to each
+    /// received frame.
+    ///
+    /// The prefix length must remain constant for the lifetime of the queue;
+    /// consumers may query it once while constructing the queue. The default
+    /// is zero, preserving drivers whose received bytes start at the frame.
+    ///
+    /// When this value is non-zero, [`IRxQueue::reclaim`] must report the
+    /// complete device-written length, including the prefix, in
+    /// [`RxCompletion::packet_len`] and leave the buffer unmodified. The
+    /// consumer synchronizes that complete range for the CPU before reading or
+    /// removing the prefix.
+    fn rx_prefix_len(&self) -> usize {
+        0
+    }
+
+    /// Marks subsequent submissions as one bounded refill batch.
+    ///
+    /// A driver may merge transport notifications until [`IRxQueue::flush`].
+    /// Descriptor publication is unchanged; the default notifies immediately.
+    fn begin_refill(&mut self) {}
+
     /// Submit an empty DMA buffer to hardware.
     ///
     /// `bus_addr` must point to a DMA-capable buffer whose total size is `len`.
@@ -1026,9 +1048,16 @@ pub trait IRxQueue: Send + 'static {
     /// device event that can wake the fixed-CPU poll owner after it rearms IRQs.
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError>;
 
+    /// Ends the current refill batch after emitting at most one merged device
+    /// notification if requested. This does not wait for completion.
+    fn flush(&mut self) {}
+
     /// Reclaim the next completed receive buffer.
     ///
-    /// Returns the original token and the received byte count.
+    /// Returns the original token and the received byte count. When
+    /// [`IRxQueue::rx_prefix_len`] is non-zero, the count is the complete
+    /// device-written length including that fixed prefix, and the consumer
+    /// removes the prefix after completing device-to-CPU DMA synchronization.
     fn reclaim(&mut self) -> Option<RxCompletion>;
 }
 
@@ -1037,7 +1066,8 @@ pub trait IRxQueue: Send + 'static {
 pub struct RxCompletion {
     /// Original buffer token submitted to the queue.
     pub buffer: DmaBuffer,
-    /// Number of received bytes at the beginning of `buffer`.
+    /// Number of received bytes at the beginning of `buffer`, including
+    /// [`IRxQueue::rx_prefix_len`] when it is non-zero.
     pub packet_len: usize,
 }
 

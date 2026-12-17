@@ -242,7 +242,9 @@ fn submit_failure_and_reclaim_preserve_unique_dma_token() {
     assert_eq!(reclaimed.bus_addr(), bus_addr);
 
     let mut rx = MockRxQueue::new();
+    rx.begin_refill();
     rx.submit(reclaimed).unwrap();
+    rx.flush();
     let completion = rx.reclaim().unwrap();
     assert_eq!(completion.buffer.bus_addr(), bus_addr);
     assert_eq!(completion.packet_len, 64);

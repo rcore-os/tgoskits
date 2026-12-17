@@ -410,6 +410,11 @@ pub(super) struct PendingRxRefill {
     replacement: DmaBuffer,
 }
 
+enum RxRefillExit {
+    PublishBlocked,
+    Permanent(NetError),
+}
+
 pub(super) const fn hardware_retry_outcome(work: usize) -> GroupPollOutcome {
     // The driver returned the token because only a future device event can
     // make progress.  Rearm the IRQ before sleeping instead of spinning on
@@ -701,11 +706,17 @@ impl QueueGroupExecutor {
         let rx_budget = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
         let mut received = 0;
         let mut rx_refill_blocked = false;
+        let mut rx_refill_exit = None;
+        let mut rx_refill_open = false;
         loop {
             while !rx_refill_blocked && work < cpu_budget {
                 let Some(pending) = self.pending_rx_refill.pop_front() else {
                     break;
                 };
+                if !rx_refill_open {
+                    self.group.rx.begin_refill();
+                    rx_refill_open = true;
+                }
                 match self.group.rx.recycle(pending.replacement) {
                     Ok(()) => {
                         work += 1;
@@ -713,7 +724,8 @@ impl QueueGroupExecutor {
                             let len = completion.packet_len;
                             if let Err(completion) = self.rx_ready.push(completion) {
                                 self.pending_rx = Some(completion);
-                                return GroupPollOutcome::Blocked(work);
+                                rx_refill_exit = Some(RxRefillExit::PublishBlocked);
+                                break;
                             }
                             report_rx_publish(RxPublishReport {
                                 identity: self.shared.identity,
@@ -728,9 +740,9 @@ impl QueueGroupExecutor {
                             completion: pending.completion,
                             replacement,
                         });
-                        if !matches!(reason, NetError::Retry) {
-                            self.disable_after_error("RX refill", &reason);
-                            return GroupPollOutcome::Failed(work);
+                        if !matches!(&reason, NetError::Retry) {
+                            rx_refill_exit = Some(RxRefillExit::Permanent(reason));
+                            break;
                         }
                         // The device asked to wait; the token stays retained.
                         // Only a retry is retryable here: a link-down during
@@ -741,10 +753,12 @@ impl QueueGroupExecutor {
                             reason: QueueBackpressureReason::Retry,
                         });
                         rx_refill_blocked = true;
+                        break;
                     }
                 }
             }
-            if work >= cpu_budget
+            if rx_refill_exit.is_some()
+                || work >= cpu_budget
                 || received >= rx_budget
                 || self.pending_rx_refill.len() >= self.group.rx.capacity()
             {
@@ -782,6 +796,17 @@ impl QueueGroupExecutor {
             });
         }
 
+        if rx_refill_open {
+            self.group.rx.flush();
+        }
+        match rx_refill_exit {
+            Some(RxRefillExit::PublishBlocked) => return GroupPollOutcome::Blocked(work),
+            Some(RxRefillExit::Permanent(reason)) => {
+                self.disable_after_error("RX refill", &reason);
+                return GroupPollOutcome::Failed(work);
+            }
+            None => {}
+        }
         if rx_refill_blocked {
             return rx_refill_retry_outcome(work, received);
         }

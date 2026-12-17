@@ -14,6 +14,7 @@ import {STATUS_LABELS} from '../../components/benchmark/Status';
 import styles from '../../components/benchmark/styles.module.css';
 import useBenchmarkHistory from '../../hooks/useBenchmarkHistory';
 import {
+  UNVERIFIED_IPERF3_NOTE,
   caseCategories,
   chartAnchor,
   compareSeries,
@@ -494,6 +495,11 @@ export default function BenchmarkPage() {
 
             <div className={styles.content}>
               {mode === 'source' && <ControlBar view={view} onChange={update} />}
+              {mode === 'source' && view.source.hasUnverifiedIperf3 && (
+                <p className={`${styles.container} ${styles.unverifiedNote}`} role="note">
+                  {UNVERIFIED_IPERF3_NOTE}
+                </p>
+              )}
 
               {alerts ? (
                 <AlertsBoard sources={sources} onOpenChart={openChart} />

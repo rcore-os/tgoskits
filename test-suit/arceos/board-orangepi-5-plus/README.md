@@ -42,10 +42,13 @@ PMU保留原计数器范围、启停保持、溢出清除及每核两次真实IR
 
 cpufreq断言8核和三个RK3588时钟域，切换OPP并以PMU周期数/架构计时器40ms采样测量实际频率，误差门限12%；保留共享域并发和温控检查。温控通过受控温度输入验证真实调频/电压执行，不表示真实加热或传感器校准。
 
-- `CPU_CPUFREQ_THERMAL_OK`：完整温控路径通过。
+- `CPU_CPUFREQ_THERMAL_DOWNGRADE domain=...`：该域正常上限高于热限，在 86 °C 已实际降档；迟滞和恢复由后续 80/79 °C 检查及最终标记确认。
+- `CPU_CPUFREQ_THERMAL_LIMIT_ONLY domain=...`：该域正常上限不高于热限，只验证未越界，不计为降档覆盖。
+- `CPU_CPUFREQ_THERMAL_OK`：至少一个域完成实际热限降档、迟滞和恢复，且全部 ready 域通过上限检查。
+- `CPU_CPUFREQ_THERMAL_DOWNGRADE_UNCOVERED limit_only_domains=...`：全部 ready 域均无降频空间，本次只验证上限，不声称降档已覆盖。
 - `CPU_CPUFREQ_THERMAL_SKIP_UNREADY domains=...` 表示存在未就绪的频率域，本次跳过完整温控验证。`domains` 为未就绪域的数量。
 
-两条路径最终均须正常返回；报告分开记录。pmu-user保留逐核真实EL0、PMU权限、寄存器/IRQ现场、地址空间与ASID生命周期检查。
+上述温控路径最终均须正常返回；报告按实际覆盖情况分开记录。pmu-user保留逐核真实EL0、PMU权限、寄存器/IRQ现场、地址空间与ASID生命周期检查。
 
 整批成员顺序执行，失败立即中止。kernel最终标记为`BOARD_BATCH_OK batch=kernel selection=all`，单项的selection为实际成员；pmu-user为`BOARD_BATCH_OK batch=pmu-user selection=all`。中间阶段成功不能提前结束外层板测，panic或单项失败向外层返回非零。声明式批次只接受一个被动完成步骤；交互命令或多个宿主步骤会显式报错，不能被完成标记替换丢弃。
 

@@ -245,36 +245,95 @@ fn wait_for_snapshots(
 
 fn assert_controlled_thermal_limits(domains: &[&DomainInfo]) {
     let normal = wait_for_snapshots(domains, |_| true);
-    let caps = [1_608_000_000, 2_208_000_000, 2_208_000_000];
-    for (domain, snapshot) in domains.iter().zip(&normal) {
-        assert!(
-            snapshot.limits.max_hz > caps[domain.id.raw() as usize],
-            "domain {:?} has no high OPP for the hot-limit test",
-            domain.id
-        );
-    }
+    assert!(
+        normal
+            .iter()
+            .all(|snapshot| snapshot.current_opp.frequency_hz == snapshot.limits.max_hz),
+        "thermal baseline is not at each domain's maximum OPP"
+    );
+    let thermal_caps_hz = [1_608_000_000, 2_208_000_000, 2_208_000_000];
+    let allowed_max_hz: std::vec::Vec<_> = normal
+        .iter()
+        .map(|snapshot| {
+            snapshot
+                .limits
+                .max_hz
+                .min(thermal_caps_hz[snapshot.info.id.raw() as usize])
+        })
+        .collect();
+    let requires_downgrade: std::vec::Vec<_> = normal
+        .iter()
+        .zip(&allowed_max_hz)
+        .map(|(snapshot, &max_hz)| snapshot.limits.max_hz > max_hz)
+        .collect();
+    let has_downgrade_coverage = requires_downgrade.iter().any(|&required| required);
+    let within_hot_limits = |snapshots: &[DomainSnapshot]| {
+        snapshots
+            .iter()
+            .zip(&normal)
+            .zip(&allowed_max_hz)
+            .zip(&requires_downgrade)
+            .all(|(((now, before), &max_hz), &downgrade)| {
+                now.limits.max_hz <= max_hz
+                    && now.current_opp.frequency_hz <= now.limits.max_hz
+                    && (!downgrade
+                        || (now.limits.max_hz < before.limits.max_hz
+                            && now.current_opp.frequency_hz < before.current_opp.frequency_hz))
+            })
+    };
 
     set_test_cpu_temperature_mc(Some(86_000));
-    let hot = wait_for_snapshots(domains, |snapshots| {
-        snapshots.iter().zip(&normal).all(|(now, before)| {
-            now.limits.max_hz < before.limits.max_hz
-                && now.current_opp.frequency_hz <= now.limits.max_hz
-        })
-    });
-    for (domain, snapshot) in domains.iter().zip(&hot) {
-        assert!(snapshot.limits.max_hz <= caps[domain.id.raw() as usize]);
-        assert_domain(domain, snapshot.current_opp);
+    let hot = wait_for_snapshots(domains, within_hot_limits);
+    for (((domain, now), before), &max_hz) in
+        domains.iter().zip(&hot).zip(&normal).zip(&allowed_max_hz)
+    {
+        if before.limits.max_hz > max_hz {
+            assert!(
+                now.limits.max_hz < before.limits.max_hz
+                    && now.current_opp.frequency_hz < before.current_opp.frequency_hz
+                    && now.current_opp.frequency_hz <= now.limits.max_hz,
+                "domain {:?} did not downgrade at 86 C: normal={:?} hot={:?} \
+                 allowed_max_hz={max_hz}",
+                domain.id,
+                before,
+                now
+            );
+            std::println!(
+                "CPU_CPUFREQ_THERMAL_DOWNGRADE domain={} baseline_hz={} hot_limit_hz={} \
+                 hot_opp_hz={}",
+                domain.id.raw(),
+                before.current_opp.frequency_hz,
+                now.limits.max_hz,
+                now.current_opp.frequency_hz
+            );
+        } else {
+            assert!(
+                now.limits.max_hz <= max_hz && now.current_opp.frequency_hz <= now.limits.max_hz,
+                "domain {:?} exceeded its baseline upper limit at 86 C: normal={:?} hot={:?} \
+                 allowed_max_hz={max_hz}",
+                domain.id,
+                before,
+                now
+            );
+            std::println!(
+                "CPU_CPUFREQ_THERMAL_LIMIT_ONLY domain={} baseline_hz={} hot_limit_hz={} \
+                 hot_opp_hz={}",
+                domain.id.raw(),
+                before.current_opp.frequency_hz,
+                now.limits.max_hz,
+                now.current_opp.frequency_hz
+            );
+        }
+        assert_domain(domain, now.current_opp);
     }
     set_test_cpu_temperature_mc(Some(80_000));
     std::thread::sleep(Duration::from_millis(150));
-    for snapshot in wait_for_snapshots(domains, |_| true) {
-        assert!(snapshot.limits.max_hz < normal[snapshot.info.id.raw() as usize].limits.max_hz);
-    }
+    wait_for_snapshots(domains, within_hot_limits);
     set_test_cpu_temperature_mc(Some(79_000));
     let restored = wait_for_snapshots(domains, |snapshots| {
         snapshots.iter().zip(&normal).all(|(now, before)| {
             now.limits.max_hz == before.limits.max_hz
-                && now.current_opp.frequency_hz == before.limits.max_hz
+                && now.current_opp.frequency_hz == before.current_opp.frequency_hz
         })
     });
     for (domain, snapshot) in domains.iter().zip(&restored) {
@@ -321,7 +380,14 @@ fn assert_controlled_thermal_limits(domains: &[&DomainInfo]) {
             .all(|(now, before)| now.current_opp.voltage_uv == before.current_opp.voltage_uv)
     });
     set_test_cpu_temperature_mc(None);
-    std::println!("CPU_CPUFREQ_THERMAL_OK");
+    if has_downgrade_coverage {
+        std::println!("CPU_CPUFREQ_THERMAL_OK");
+    } else {
+        std::println!(
+            "CPU_CPUFREQ_THERMAL_DOWNGRADE_UNCOVERED limit_only_domains={}",
+            domains.len()
+        );
+    }
 }
 
 /// Checks RK3588 frequency transitions and the existing thermal-control contract.

@@ -59,6 +59,27 @@ impl ax_sync::interface::SpinOps for HostLocks {
     }
 }
 
+struct HostContextOps;
+
+#[ax_crate_interface::impl_interface]
+impl ax_sync::interface::ContextOps for HostContextOps {
+    fn enter(_context: u8) -> ContextState {
+        ContextState::new(0, 0)
+    }
+
+    fn exit(_context: u8, _state: ContextState) {}
+
+    fn irq_return_preempt_enter() -> usize {
+        0
+    }
+
+    fn irq_return_preempt_exit(_state: usize) {}
+
+    fn hardirq_enter() {}
+
+    fn hardirq_exit() {}
+}
+
 const WRITER: usize = 1 << (usize::BITS - 1);
 
 fn try_rwlock(state: &AtomicUsize, mode: u8) -> bool {
