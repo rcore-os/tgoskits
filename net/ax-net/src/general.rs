@@ -12,7 +12,6 @@
 use core::{task::Waker, time::Duration};
 
 use ax_atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
-
 use smoltcp::wire::IpAddress;
 
 use crate::{

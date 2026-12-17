@@ -3,6 +3,10 @@ use core::{arch::asm, ops::Range};
 use page_table_generic::{MapConfig, PagingResult};
 use ranges_ext::RangeOp;
 
+#[cfg(target_arch = "riscv32")]
+use crate::mem::mmu::sv32_boot_mapping as boot_mapping;
+#[cfg(target_arch = "riscv64")]
+use crate::mem::mmu::sv39_boot_mapping as boot_mapping;
 use crate::{
     mem::{
         __kimage_va, BootMapView, MemoryCache, MemoryMapping, MemoryType, NoMapError, PteConfig,
@@ -10,11 +14,6 @@ use crate::{
     },
     smp::PerCpuMeta,
 };
-
-#[cfg(target_arch = "riscv32")]
-use crate::mem::mmu::sv32_boot_mapping as boot_mapping;
-#[cfg(target_arch = "riscv64")]
-use crate::mem::mmu::sv39_boot_mapping as boot_mapping;
 
 pub fn enable_mmu(memory: crate::mem::BootMappingMemory) -> ! {
     let uart_mapping = setup_page_table(memory).unwrap_or_else(|error| {

@@ -4,15 +4,15 @@ mod _macros;
 mod addrspace;
 mod boot;
 pub(crate) mod console;
+#[cfg(all(efi, target_arch = "riscv64"))]
+#[path = "riscv64/efi/mod.rs"]
+mod efi;
 #[cfg(target_arch = "riscv32")]
 #[path = "riscv32/entry.rs"]
 mod entry;
 #[cfg(target_arch = "riscv64")]
 #[path = "riscv64/entry.rs"]
 mod entry;
-#[cfg(all(efi, target_arch = "riscv64"))]
-#[path = "riscv64/efi/mod.rs"]
-mod efi;
 pub(crate) mod irq;
 mod paging;
 mod pte;
