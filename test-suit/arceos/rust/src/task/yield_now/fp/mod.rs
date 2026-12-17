@@ -31,6 +31,8 @@ cfg_select! {
 }
 
 pub(super) fn run() {
+    #[cfg(target_arch = "riscv32")]
+    registers::check_initial_state_reset();
     let cpu_count = ax_std::os::arceos::task::sched::cpu_topology_len().unwrap();
     let cpu = usize::from(cpu_count > 1);
     let overlap = Arc::new(Barrier::new(2));

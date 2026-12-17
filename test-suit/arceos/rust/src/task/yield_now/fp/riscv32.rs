@@ -24,3 +24,36 @@ pub(super) fn value(_: u32, index: usize) -> u32 {
 pub(super) fn matches(actual: u32, expected: u32) -> bool {
     actual == expected
 }
+
+#[inline(always)]
+fn read_fcsr() -> u32 {
+    let bits;
+    // SAFETY: reads the floating-point control and status register only.
+    unsafe {
+        core::arch::asm!("frcsr {bits}", bits = out(reg) bits, options(nomem, nostack));
+    }
+    bits
+}
+
+#[inline(always)]
+fn write_fcsr(bits: u32) {
+    // SAFETY: the caller restores the saved value before returning.
+    unsafe {
+        core::arch::asm!("fscsr x0, {bits}", bits = in(reg) bits, options(nomem, nostack));
+    }
+}
+
+/// A fresh task starts with `FS::Initial`, which must not inherit the previous
+/// task's rounding mode or exception flags.
+pub(super) fn check_initial_state_reset() {
+    let saved = read_fcsr();
+    // Round toward negative infinity with the inexact flag accumulated.
+    write_fcsr((2 << 5) | 1);
+    let observed = std::thread::spawn(read_fcsr).join().unwrap();
+    write_fcsr(saved);
+    assert_eq!(
+        observed & 0xff,
+        0,
+        "fresh task inherited the previous task's fcsr"
+    );
+}

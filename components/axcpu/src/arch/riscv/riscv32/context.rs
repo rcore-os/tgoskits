@@ -47,7 +47,7 @@ impl FpState {
         unsafe { save_fp_registers(self) }
     }
 
-    /// Clears all floating-point registers to zero
+    /// Clears all floating-point registers and resets `fcsr` to zero
     #[inline]
     pub fn clear() {
         unsafe { clear_fp_registers() }
@@ -393,6 +393,7 @@ unsafe extern "C" fn clear_fp_registers() {
         include_fp_asm_macros!(),
         "
         CLEAR_FLOAT_REGS
+        fscsr x0, x0
         ret"
     )
 }
