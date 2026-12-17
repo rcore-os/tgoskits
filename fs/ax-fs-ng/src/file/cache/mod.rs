@@ -987,8 +987,34 @@ impl CachedFile {
         &self.location
     }
 
-    /// Clears set-id privilege bits (unless exempt via `CAP_FSETID`), performs
-    /// `operation` on `[offset, offset + len)`, and updates `mtime` atomically
+    /// Truncates or extends the file to `len` bytes, running `prepare` once
+    /// before mutating cached or backing state.
+    pub(crate) fn set_len_with_prepare_and_privs(
+        &self,
+        len: u64,
+        preserve_privs: bool,
+        prepare: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<()> {
+        self.io
+            .set_len_with_hooks_and_privs(len, preserve_privs, prepare)
+    }
+
+    /// Applies `operation` on `[offset, offset + len)`, validating bounds and
+    /// backend support before calling `prepare` once.
+    pub(crate) fn operate_range_with_prepare_and_privs(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+        preserve_privs: bool,
+        prepare: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<()> {
+        self.io
+            .operate_range_with_hooks_and_privs(offset, len, operation, preserve_privs, prepare)
+    }
+
+    /// Clears set-id privilege bits (unless exempt via `CAP_FSETID`), updates
+    /// `mtime`, and performs `operation` on `[offset, offset + len)` atomically
     /// under this inode's lock.
     pub fn operate_range_clearing_privs(
         &self,
@@ -999,16 +1025,13 @@ impl CachedFile {
         super::handle::validate_range_operation(offset, len, operation, self.in_memory())?;
         let preserve_privs = crate::os::current_has_setid_exemption();
         self.location.with_inode_lock(|guard| {
-            if !preserve_privs {
-                super::handle::clear_file_privs_locked(&self.location, guard)?;
-            }
-            if preserve_privs {
-                self.operate_range_preserving_privs(offset, len, operation)?;
-            } else {
-                self.operate_range(offset, len, operation)?;
-            }
-            super::handle::touch_file_modified_time_locked(&self.location, guard)?;
-            Ok(())
+            self.operate_range_with_prepare_and_privs(
+                offset,
+                len,
+                operation,
+                preserve_privs,
+                || super::handle::prepare_file_write_locked(&self.location, guard, preserve_privs),
+            )
         })
     }
 

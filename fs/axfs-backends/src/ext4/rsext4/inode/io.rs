@@ -96,6 +96,47 @@ impl RegularFileOps for Inode {
         self.set_len_with_privs(len, false)
     }
 
+    fn validate_range_operation(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: VfsRangeOperation,
+    ) -> VfsResult<()> {
+        self.require_regular_data()?;
+        if len == 0 {
+            return Err(VfsError::InvalidInput);
+        }
+        let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
+        let block_bytes = self.fs().block_size();
+        let inode = self.lifetime.metadata().map_err(into_vfs_err)?;
+        match operation {
+            VfsRangeOperation::PunchHole => Ok(()),
+            VfsRangeOperation::Allocate(_) | VfsRangeOperation::ZeroRange(_) => {
+                if !inode.flags.contains(rsext4::InodeFlags::EXTENTS) {
+                    return Err(VfsError::OperationNotSupported);
+                }
+                if end.div_ceil(block_bytes) > u64::from(u32::MAX) + 1 {
+                    return Err(VfsError::FileTooLarge);
+                }
+                Ok(())
+            }
+            VfsRangeOperation::CollapseRange | VfsRangeOperation::InsertRange => {
+                if !offset.is_multiple_of(block_bytes) || !len.is_multiple_of(block_bytes) {
+                    return Err(VfsError::InvalidInput);
+                }
+                if !inode.flags.contains(rsext4::InodeFlags::EXTENTS) {
+                    return Err(VfsError::OperationNotSupported);
+                }
+                if matches!(operation, VfsRangeOperation::InsertRange)
+                    && end.div_ceil(block_bytes) > u64::from(u32::MAX) + 1
+                {
+                    return Err(VfsError::FileTooLarge);
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn operate_range(&self, offset: u64, len: u64, operation: VfsRangeOperation) -> VfsResult<()> {
         self.operate_range_with_privs(offset, len, operation, true)
     }

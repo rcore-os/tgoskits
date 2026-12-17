@@ -75,20 +75,15 @@ pub(crate) fn validate_range_operation(
     Ok(())
 }
 
-/// Clears `S_ISUID` and executable `S_ISGID` before content modification on regular files
-/// while holding the inode lock.
-pub(crate) fn clear_file_privs_locked(
-    location: &Location,
-    guard: &InodeMetadataGuard<'_>,
-) -> VfsResult<()> {
+fn cleared_privs_mode(location: &Location) -> VfsResult<Option<NodePermission>> {
     if crate::os::current_has_setid_exemption() {
-        return Ok(());
+        return Ok(None);
     }
     if location.entry().clear_privs_override()? {
-        return Ok(());
+        return Ok(None);
     }
     if location.node_type() != NodeType::RegularFile {
-        return Ok(());
+        return Ok(None);
     }
     let meta = location.metadata()?;
     let mut updated = meta.mode;
@@ -96,46 +91,34 @@ pub(crate) fn clear_file_privs_locked(
     if updated.contains(NodePermission::GROUP_EXEC) {
         updated.remove(NodePermission::SET_GID);
     }
-    if updated.bits() != meta.mode.bits() {
-        location.update_metadata_locked(
-            guard,
-            MetadataUpdate {
-                mode: Some(updated),
-                ..Default::default()
-            },
-        )?;
-    }
-    Ok(())
-}
-
-/// Updates `mtime` after a logical content modification while holding the inode lock.
-pub(crate) fn touch_file_modified_time_locked(
-    location: &Location,
-    guard: &InodeMetadataGuard<'_>,
-) -> VfsResult<()> {
-    if location.is_readonly() || location.entry().write_timestamps_override() {
-        return Ok(());
-    }
-    location.update_metadata_locked(
-        guard,
-        MetadataUpdate {
-            mtime: Some(crate::os::wall_time()),
-            ..Default::default()
-        },
-    )
+    Ok((updated.bits() != meta.mode.bits()).then_some(updated))
 }
 
 /// Clears set-id privilege bits (unless `preserve_privs` is set) and updates
-/// `mtime` before writing data to a regular file while holding the inode lock.
+/// `mtime` atomically in a single metadata update before writing data to a
+/// regular file while holding the inode lock.
 pub(crate) fn prepare_file_write_locked(
     location: &Location,
     guard: &InodeMetadataGuard<'_>,
     preserve_privs: bool,
 ) -> VfsResult<()> {
-    if !preserve_privs {
-        clear_file_privs_locked(location, guard)?;
+    let mode = if preserve_privs {
+        None
+    } else {
+        cleared_privs_mode(location)?
+    };
+    let mtime = (!location.is_readonly() && !location.entry().write_timestamps_override())
+        .then(crate::os::wall_time);
+    if mode.is_some() || mtime.is_some() {
+        location.update_metadata_locked(
+            guard,
+            MetadataUpdate {
+                mode,
+                mtime,
+                ..Default::default()
+            },
+        )?;
     }
-    touch_file_modified_time_locked(location, guard)?;
     Ok(())
 }
 
@@ -544,16 +527,9 @@ impl File {
         let file = self.access(FileFlags::WRITE)?;
         if file.location().node_type() == NodeType::RegularFile {
             file.location().with_inode_lock(|guard| {
-                if !preserve_privs {
-                    clear_file_privs_locked(file.location(), guard)?;
-                }
-                if preserve_privs {
-                    file.set_len_preserving_privs(len)?;
-                } else {
-                    file.set_len(len)?;
-                }
-                touch_file_modified_time_locked(file.location(), guard)?;
-                Ok(())
+                file.set_len_with_prepare_and_privs(len, preserve_privs, || {
+                    prepare_file_write_locked(file.location(), guard, preserve_privs)
+                })
             })
         } else {
             if preserve_privs {
@@ -613,16 +589,13 @@ impl File {
         validate_range_operation(offset, len, operation, in_memory)?;
         if file.location().node_type() == NodeType::RegularFile {
             file.location().with_inode_lock(|guard| {
-                if !preserve_privs {
-                    clear_file_privs_locked(file.location(), guard)?;
-                }
-                if preserve_privs {
-                    file.operate_range_preserving_privs(offset, len, operation)?;
-                } else {
-                    file.operate_range(offset, len, operation)?;
-                }
-                touch_file_modified_time_locked(file.location(), guard)?;
-                Ok(())
+                file.operate_range_with_prepare_and_privs(
+                    offset,
+                    len,
+                    operation,
+                    preserve_privs,
+                    || prepare_file_write_locked(file.location(), guard, preserve_privs),
+                )
             })
         } else {
             if preserve_privs {
@@ -962,6 +935,10 @@ mod tests {
                 return Ok(buf.len());
             }
             Err(VfsError::ReadOnlyFilesystem)
+        }
+
+        fn write_without_timestamps(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+            self.write_at(buf, offset)
         }
 
         fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
@@ -1429,7 +1406,10 @@ mod tests {
         data: std::sync::Mutex<alloc::vec::Vec<u8>>,
         fail_metadata: std::sync::Mutex<Option<VfsError>>,
         fail_update_metadata: std::sync::Mutex<Option<VfsError>>,
+        fail_mtime_update: std::sync::Mutex<Option<VfsError>>,
         fail_sync: std::sync::Mutex<Option<VfsError>>,
+        allow_range_ops: core::sync::atomic::AtomicBool,
+        packet: core::sync::atomic::AtomicBool,
         writeback_policy: WritebackPolicy,
         backing_writes: AtomicUsize,
         mtime_updates: AtomicUsize,
@@ -1451,7 +1431,10 @@ mod tests {
                 data: std::sync::Mutex::new(data.to_vec()),
                 fail_metadata: std::sync::Mutex::new(None),
                 fail_update_metadata: std::sync::Mutex::new(None),
+                fail_mtime_update: std::sync::Mutex::new(None),
                 fail_sync: std::sync::Mutex::new(None),
+                allow_range_ops: core::sync::atomic::AtomicBool::new(true),
+                packet: core::sync::atomic::AtomicBool::new(false),
                 writeback_policy,
                 backing_writes: AtomicUsize::new(0),
                 mtime_updates: AtomicUsize::new(0),
@@ -1527,6 +1510,11 @@ mod tests {
             if let Some(err) = *self.fail_update_metadata.lock().unwrap() {
                 return Err(err);
             }
+            if update.mtime.is_some()
+                && let Some(err) = *self.fail_mtime_update.lock().unwrap()
+            {
+                return Err(err);
+            }
             if update.mtime.is_some() {
                 self.mtime_updates.fetch_add(1, Ordering::Relaxed);
             }
@@ -1562,7 +1550,11 @@ mod tests {
         }
 
         fn flags(&self) -> NodeFlags {
-            NodeFlags::empty()
+            if self.packet.load(Ordering::Acquire) {
+                NodeFlags::NON_CACHEABLE | NodeFlags::PACKET
+            } else {
+                NodeFlags::empty()
+            }
         }
 
         fn writeback_policy(&self) -> VfsResult<WritebackPolicy> {
@@ -1603,12 +1595,26 @@ mod tests {
             Ok(())
         }
 
-        fn operate_range(
+        fn validate_range_operation(
             &self,
             _offset: u64,
             _len: u64,
             _operation: FileRangeOperation,
         ) -> VfsResult<()> {
+            if self.allow_range_ops.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(VfsError::OperationNotSupported)
+            }
+        }
+
+        fn operate_range(
+            &self,
+            offset: u64,
+            len: u64,
+            operation: FileRangeOperation,
+        ) -> VfsResult<()> {
+            self.validate_range_operation(offset, len, operation)?;
             self.record_backing_write();
             Ok(())
         }
@@ -2087,6 +2093,86 @@ mod tests {
 
             *node.fail_update_metadata.lock().unwrap() = Some(VfsError::Io);
             assert_eq!(file.set_len(0), Err(VfsError::Io));
+            assert_eq!(file.set_len(16), Err(VfsError::Io));
+            assert_eq!(
+                file.operate_range(0, 4, FileRangeOperation::PunchHole),
+                Err(VfsError::Io)
+            );
+            assert_eq!(
+                cached.operate_range_clearing_privs(0, 4, FileRangeOperation::PunchHole),
+                Err(VfsError::Io)
+            );
+            assert!(matches!(
+                OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open_loc(location.clone()),
+                Err(VfsError::Io)
+            ));
+
+            assert_eq!(node.backing_writes.load(Ordering::Relaxed), 0);
+            assert_eq!(node.mtime_updates.load(Ordering::Relaxed), 0);
+            assert_eq!(&*node.data.lock().unwrap(), b"original");
+            assert_eq!(node.len().unwrap(), 8);
+            assert_eq!(file.backend().unwrap().len().unwrap(), 8);
+            assert_eq!(cached.len(), 8);
+            let mut buf = [0u8; 8];
+            assert_eq!(cached.read_at(&mut buf[..], 0).unwrap(), 8);
+            assert_eq!(&buf, b"original");
+        });
+
+        // Direct path must also abort before mutating data or length.
+        let (node, location) = make_mtime_test_location();
+        let file = File::new(
+            FileBackend::new_direct(location.clone()),
+            FileFlags::READ | FileFlags::WRITE,
+        );
+        *node.fail_update_metadata.lock().unwrap() = Some(VfsError::Io);
+        assert_eq!(file.set_len(0), Err(VfsError::Io));
+        assert_eq!(file.set_len(16), Err(VfsError::Io));
+        assert_eq!(
+            file.operate_range(0, 4, FileRangeOperation::PunchHole),
+            Err(VfsError::Io)
+        );
+        assert!(matches!(
+            OpenOptions::new()
+                .write(true)
+                .direct(true)
+                .truncate(true)
+                .open_loc(location),
+            Err(VfsError::Io)
+        ));
+        assert_eq!(node.backing_writes.load(Ordering::Relaxed), 0);
+        assert_eq!(node.mtime_updates.load(Ordering::Relaxed), 0);
+        assert_eq!(&*node.data.lock().unwrap(), b"original");
+        assert_eq!(node.len().unwrap(), 8);
+        assert_eq!(file.backend().unwrap().len().unwrap(), 8);
+    }
+
+    #[test]
+    fn setid_and_mtime_update_failure_leaves_setid_bits_and_data_intact() {
+        let setid_mode = NodePermission::from_bits_truncate(0o6755);
+
+        // Cached path (including O_APPEND).
+        crate::os::memory::test_support::with_test_page_provider(true, |_| {
+            let (node, location, file, cached) = make_priv_race_fixture("setid-mtime-atomic");
+            let append_file = OpenOptions::new()
+                .write(true)
+                .append(true)
+                .open_loc(location.clone())
+                .unwrap()
+                .into_file()
+                .unwrap();
+
+            *node.fail_mtime_update.lock().unwrap() = Some(VfsError::Io);
+            assert_eq!(file.write_at(&b"X"[..], 0), Err(VfsError::Io));
+            assert_eq!(
+                append_file.write(&b"A"[..]),
+                Err(vfs_error_to_io_error(VfsError::Io))
+            );
+            assert_eq!(append_file.append_at_end(&b"B"[..]), Err(VfsError::Io));
+            assert_eq!(file.set_len(0), Err(VfsError::Io));
+            assert_eq!(file.set_len(16), Err(VfsError::Io));
             assert_eq!(
                 file.operate_range(0, 4, FileRangeOperation::PunchHole),
                 Err(VfsError::Io)
@@ -2102,7 +2188,401 @@ mod tests {
                     .open_loc(location),
                 Err(VfsError::Io)
             ));
+
+            assert_eq!(node.mode.lock().unwrap().bits(), setid_mode.bits());
             assert_eq!(node.mtime_updates.load(Ordering::Relaxed), 0);
+            assert_eq!(node.backing_writes.load(Ordering::Relaxed), 0);
+            assert_eq!(&*node.data.lock().unwrap(), b"original");
+            assert_eq!(node.len().unwrap(), 8);
+            assert_eq!(cached.len(), 8);
+            let mut buf = [0u8; 8];
+            assert_eq!(cached.read_at(&mut buf[..], 0).unwrap(), 8);
+            assert_eq!(&buf, b"original");
         });
+
+        // Direct path (including O_APPEND).
+        let domain = axfs_ng_vfs::VfsDomain::new();
+        let test_fs = TestFilesystem {
+            domain: domain.clone(),
+            readonly: false,
+        };
+        let filesystem = Filesystem::new(&domain, Arc::new(test_fs.clone()));
+        let node = Arc::new(PrivClearingTestFile::new(
+            test_fs,
+            setid_mode,
+            b"original",
+            WritebackPolicy::SYNCHRONOUS,
+        ));
+        let location = Location::new(
+            Mountpoint::new_root(&filesystem),
+            DirEntry::new_file(FileNode::new(node.clone()), Reference::root()),
+        );
+        let direct_file = File::new(
+            FileBackend::new_direct(location.clone()),
+            FileFlags::READ | FileFlags::WRITE,
+        );
+        let direct_append = OpenOptions::new()
+            .write(true)
+            .direct(true)
+            .append(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+
+        *node.fail_mtime_update.lock().unwrap() = Some(VfsError::Io);
+        assert_eq!(direct_file.write_at(&b"X"[..], 0), Err(VfsError::Io));
+        assert_eq!(
+            direct_append.write(&b"A"[..]),
+            Err(vfs_error_to_io_error(VfsError::Io))
+        );
+        assert_eq!(direct_append.append_at_end(&b"B"[..]), Err(VfsError::Io));
+        assert_eq!(direct_file.set_len(0), Err(VfsError::Io));
+        assert_eq!(direct_file.set_len(16), Err(VfsError::Io));
+        assert_eq!(
+            direct_file.operate_range(0, 4, FileRangeOperation::PunchHole),
+            Err(VfsError::Io)
+        );
+        assert!(matches!(
+            OpenOptions::new()
+                .write(true)
+                .direct(true)
+                .truncate(true)
+                .open_loc(location),
+            Err(VfsError::Io)
+        ));
+
+        assert_eq!(node.mode.lock().unwrap().bits(), setid_mode.bits());
+        assert_eq!(node.mtime_updates.load(Ordering::Relaxed), 0);
+        assert_eq!(node.backing_writes.load(Ordering::Relaxed), 0);
+        assert_eq!(&*node.data.lock().unwrap(), b"original");
+        assert_eq!(node.len().unwrap(), 8);
+    }
+
+    #[test]
+    fn invalid_and_unsupported_operations_have_no_metadata_side_effects() {
+        struct UnsupportedSetLenIo;
+
+        impl OpenedFileIo for UnsupportedSetLenIo {
+            fn len(&self) -> VfsResult<u64> {
+                Ok(8)
+            }
+
+            fn flags(&self) -> NodeFlags {
+                NodeFlags::empty()
+            }
+
+            fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
+                Ok(0)
+            }
+
+            fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
+                Ok(0)
+            }
+
+            fn sync(&self, _data_only: bool) -> VfsResult<()> {
+                Ok(())
+            }
+        }
+
+        struct PacketOpenedIo;
+
+        impl OpenedFileIo for PacketOpenedIo {
+            fn len(&self) -> VfsResult<u64> {
+                Ok(8)
+            }
+
+            fn flags(&self) -> NodeFlags {
+                NodeFlags::NON_CACHEABLE | NodeFlags::PACKET
+            }
+
+            fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
+                Ok(0)
+            }
+
+            fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
+                Ok(buf.len())
+            }
+
+            fn supports_append(&self) -> bool {
+                true
+            }
+
+            fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+                Ok((buf.len(), buf.len() as u64))
+            }
+
+            fn sync(&self, _data_only: bool) -> VfsResult<()> {
+                Ok(())
+            }
+        }
+
+        crate::os::memory::test_support::with_test_page_provider(true, |_| {
+            let (node, location, file, cached) = make_priv_race_fixture("no-side-effect-errors");
+            let setid_mode = NodePermission::from_bits_truncate(0o6755);
+            let direct_file = File::new(
+                FileBackend::new_direct(location.clone()),
+                FileFlags::READ | FileFlags::WRITE,
+            );
+            let opened_file = File::new(
+                FileBackend::new_direct(location.clone()),
+                FileFlags::READ | FileFlags::WRITE,
+            )
+            .bind_opened_io(Arc::new(UnsupportedSetLenIo));
+            let opened_packet_file = File::new(
+                FileBackend::new_direct(location),
+                FileFlags::READ | FileFlags::WRITE,
+            )
+            .bind_opened_io(Arc::new(PacketOpenedIo));
+
+            // Invalid zero-length and out-of-bounds shifted range operations.
+            assert_eq!(
+                file.operate_range(0, 0, FileRangeOperation::PunchHole),
+                Err(VfsError::InvalidInput)
+            );
+            assert_eq!(
+                cached.operate_range_clearing_privs(0, 0, FileRangeOperation::PunchHole),
+                Err(VfsError::InvalidInput)
+            );
+            assert_eq!(
+                file.operate_range(4, 4, FileRangeOperation::CollapseRange),
+                Err(VfsError::InvalidInput)
+            );
+            assert_eq!(
+                cached.operate_range_clearing_privs(4, 4, FileRangeOperation::CollapseRange),
+                Err(VfsError::InvalidInput)
+            );
+            assert_eq!(
+                direct_file.operate_range(4, 4, FileRangeOperation::CollapseRange),
+                Err(VfsError::InvalidInput)
+            );
+            assert_eq!(
+                file.operate_range(8, 4, FileRangeOperation::InsertRange),
+                Err(VfsError::InvalidInput)
+            );
+            assert_eq!(
+                file.operate_range(0, u64::MAX, FileRangeOperation::InsertRange),
+                Err(VfsError::FileTooLarge)
+            );
+            assert_eq!(
+                direct_file.operate_range(8, 4, FileRangeOperation::InsertRange),
+                Err(VfsError::InvalidInput)
+            );
+            assert_eq!(
+                direct_file.operate_range(0, u64::MAX, FileRangeOperation::InsertRange),
+                Err(VfsError::FileTooLarge)
+            );
+
+            // Backend that rejects validate_range_operation().
+            node.allow_range_ops.store(false, Ordering::Release);
+            assert_eq!(
+                file.operate_range(0, 4, FileRangeOperation::PunchHole),
+                Err(VfsError::OperationNotSupported)
+            );
+            assert_eq!(
+                cached.operate_range_clearing_privs(0, 4, FileRangeOperation::PunchHole),
+                Err(VfsError::OperationNotSupported)
+            );
+            assert_eq!(
+                direct_file.operate_range(0, 4, FileRangeOperation::PunchHole),
+                Err(VfsError::OperationNotSupported)
+            );
+
+            // OpenedFileIo without set_len, append, or range operation support.
+            assert_eq!(opened_file.set_len(0), Err(VfsError::InvalidInput));
+            assert_eq!(
+                opened_file.append_at_end(&b"x"[..]),
+                Err(VfsError::InvalidInput)
+            );
+            assert_eq!(
+                opened_file.operate_range(0, 4, FileRangeOperation::PunchHole),
+                Err(VfsError::OperationNotSupported)
+            );
+
+            // Oversized PACKET writes (> MAX_PACKET_RECORD) on Direct and Opened.
+            let oversized = alloc::vec![0u8; MAX_PACKET_RECORD + 1];
+            node.packet.store(true, Ordering::Release);
+            assert_eq!(
+                direct_file.write_at(&oversized[..], 0),
+                Err(VfsError::InvalidInput)
+            );
+            assert_eq!(
+                direct_file.append_at_end(&oversized[..]),
+                Err(VfsError::InvalidInput)
+            );
+            node.packet.store(false, Ordering::Release);
+            assert_eq!(
+                opened_packet_file.write_at(&oversized[..], 0),
+                Err(VfsError::InvalidInput)
+            );
+            assert_eq!(
+                opened_packet_file.append_at_end(&oversized[..]),
+                Err(VfsError::InvalidInput)
+            );
+
+            assert_eq!(node.mode.lock().unwrap().bits(), setid_mode.bits());
+            assert_eq!(node.mtime_updates.load(Ordering::Relaxed), 0);
+            assert_eq!(node.backing_writes.load(Ordering::Relaxed), 0);
+            assert_eq!(&*node.data.lock().unwrap(), b"original");
+            assert_eq!(node.len().unwrap(), 8);
+            assert_eq!(cached.len(), 8);
+            let mut buf = [0u8; 8];
+            assert_eq!(cached.read_at(&mut buf[..], 0).unwrap(), 8);
+            assert_eq!(&buf, b"original");
+        });
+    }
+
+    #[test]
+    fn prepare_file_write_locked_respects_override_matrix_and_aborts_on_error() {
+        struct OverrideMatrixTestFile {
+            filesystem: TestFilesystem,
+            mode: std::sync::Mutex<NodePermission>,
+            clear_privs_result: VfsResult<bool>,
+            write_timestamps_override: bool,
+            updates: std::sync::Mutex<alloc::vec::Vec<(Option<NodePermission>, Option<Duration>)>>,
+        }
+
+        impl NodeOps for OverrideMatrixTestFile {
+            fn inode(&self) -> u64 {
+                3
+            }
+
+            fn metadata(&self) -> VfsResult<Metadata> {
+                Ok(Metadata {
+                    device: 1,
+                    inode: self.inode(),
+                    nlink: 1,
+                    mode: *self.mode.lock().unwrap(),
+                    node_type: NodeType::RegularFile,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    block_size: 4096,
+                    blocks: 0,
+                    rdev: DeviceId::default(),
+                    atime: Duration::ZERO,
+                    mtime: Duration::ZERO,
+                    ctime: Duration::ZERO,
+                })
+            }
+
+            fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+                if let Some(mode) = update.mode {
+                    *self.mode.lock().unwrap() = mode;
+                }
+                self.updates
+                    .lock()
+                    .unwrap()
+                    .push((update.mode, update.mtime));
+                Ok(())
+            }
+
+            fn filesystem(&self) -> &dyn FilesystemOps {
+                &self.filesystem
+            }
+
+            fn sync(&self, _data_only: bool) -> VfsResult<()> {
+                Ok(())
+            }
+
+            fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+                self
+            }
+
+            fn flags(&self) -> NodeFlags {
+                NodeFlags::empty()
+            }
+
+            fn clear_privs_override(&self) -> VfsResult<bool> {
+                self.clear_privs_result
+            }
+
+            fn write_timestamps_override(&self) -> bool {
+                self.write_timestamps_override
+            }
+        }
+
+        impl RegularFileOps for OverrideMatrixTestFile {
+            fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
+                Ok(0)
+            }
+
+            fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
+                Ok(buf.len())
+            }
+
+            fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+                Ok((buf.len(), buf.len() as u64))
+            }
+
+            fn set_len(&self, _len: u64) -> VfsResult<()> {
+                Ok(())
+            }
+        }
+
+        let run_case = |clear_privs_result: VfsResult<bool>, write_timestamps_override: bool| {
+            let domain = axfs_ng_vfs::VfsDomain::new();
+            let test_fs = TestFilesystem {
+                domain: domain.clone(),
+                readonly: false,
+            };
+            let filesystem = Filesystem::new(&domain, Arc::new(test_fs.clone()));
+            let setid_mode = NodePermission::from_bits_truncate(0o6755);
+            let node = Arc::new(OverrideMatrixTestFile {
+                filesystem: test_fs,
+                mode: std::sync::Mutex::new(setid_mode),
+                clear_privs_result,
+                write_timestamps_override,
+                updates: std::sync::Mutex::new(alloc::vec::Vec::new()),
+            });
+            let location = Location::new(
+                Mountpoint::new_root(&filesystem),
+                DirEntry::new_file(FileNode::new(node.clone()), Reference::root()),
+            );
+            let result = location
+                .with_inode_lock(|guard| prepare_file_write_locked(&location, guard, false));
+            let final_mode = *node.mode.lock().unwrap();
+            let updates = node.updates.lock().unwrap().clone();
+            (result, final_mode, updates)
+        };
+
+        let setid_mode = NodePermission::from_bits_truncate(0o6755);
+        let cleared_mode = NodePermission::from_bits_truncate(0o0755);
+
+        // (false, false): clears set-id bits and updates mtime in one update.
+        let (res, mode, updates) = run_case(Ok(false), false);
+        assert_eq!(res, Ok(()));
+        assert_eq!(mode.bits(), cleared_mode.bits());
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0.map(|m| m.bits()), Some(cleared_mode.bits()));
+        assert!(updates[0].1.is_some());
+
+        // (false, true): clears set-id bits only, skips mtime update.
+        let (res, mode, updates) = run_case(Ok(false), true);
+        assert_eq!(res, Ok(()));
+        assert_eq!(mode.bits(), cleared_mode.bits());
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0.map(|m| m.bits()), Some(cleared_mode.bits()));
+        assert!(updates[0].1.is_none());
+
+        // (true, false): skips set-id clearing, updates mtime only.
+        let (res, mode, updates) = run_case(Ok(true), false);
+        assert_eq!(res, Ok(()));
+        assert_eq!(mode.bits(), setid_mode.bits());
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].0.is_none());
+        assert!(updates[0].1.is_some());
+
+        // (true, true): skips both set-id clearing and mtime update.
+        let (res, mode, updates) = run_case(Ok(true), true);
+        assert_eq!(res, Ok(()));
+        assert_eq!(mode.bits(), setid_mode.bits());
+        assert!(updates.is_empty());
+
+        // clear_privs_override() == Err(_): aborts early without touching mtime.
+        let (res, mode, updates) = run_case(Err(VfsError::Io), false);
+        assert_eq!(res, Err(VfsError::Io));
+        assert_eq!(mode.bits(), setid_mode.bits());
+        assert!(updates.is_empty());
     }
 }

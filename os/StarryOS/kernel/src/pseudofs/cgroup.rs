@@ -335,8 +335,16 @@ impl OpenedFileIo for OpenedCgroupControl {
         self.control.write_content(buf)
     }
 
+    fn supports_append(&self) -> bool {
+        true
+    }
+
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         Ok((self.write_at(buf, 0)?, 0))
+    }
+
+    fn supports_set_len(&self) -> bool {
+        true
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {

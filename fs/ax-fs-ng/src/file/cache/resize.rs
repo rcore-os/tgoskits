@@ -112,21 +112,17 @@ impl RetiredPageBatch {
 impl CacheIo {
     /// Reserves backing storage and keeps the cached length coherent.
     pub fn preallocate(&self, offset: u64, len: u64, mode: PreallocationMode) -> VfsResult<()> {
-        self.preallocate_with_privs(offset, len, mode, false)
+        self.operate_range(offset, len, FileRangeOperation::Allocate(mode))
     }
 
-    fn preallocate_with_privs(
+    fn preallocate_admitted(
         &self,
         offset: u64,
         len: u64,
+        end: u64,
         mode: PreallocationMode,
         preserve_privs: bool,
     ) -> VfsResult<()> {
-        let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
-        if len == 0 {
-            return Err(VfsError::InvalidInput);
-        }
-        let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
         let _layout = self.shared.mapping_layout_lock.lock();
         let _writeback = self.shared.writeback_lock.lock();
         let _io = self.shared.io_lock.lock();
@@ -154,7 +150,7 @@ impl CacheIo {
         len: u64,
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
-        self.operate_range_with_privs(offset, len, operation, false)
+        self.operate_range_with_hooks_and_privs(offset, len, operation, false, || Ok(()))
     }
 
     /// Applies a mapping-changing range operation while preserving set-id bits.
@@ -164,27 +160,61 @@ impl CacheIo {
         len: u64,
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
-        self.operate_range_with_privs(offset, len, operation, true)
+        self.operate_range_with_hooks_and_privs(offset, len, operation, true, || Ok(()))
     }
 
-    fn operate_range_with_privs(
+    /// Applies a mapping-changing range operation, validating bounds and backend
+    /// support before calling `prepare` once under the cached-write guard.
+    ///
+    /// Callers must hold the inode's `InodeLock` across this call so
+    /// `observed_len` preflight checks and `operate_shifted_range` cannot
+    /// observe a concurrent truncation or resize between validation and commit.
+    pub(crate) fn operate_range_with_hooks_and_privs(
         &self,
         offset: u64,
         len: u64,
         operation: FileRangeOperation,
         preserve_privs: bool,
+        prepare: impl FnOnce() -> VfsResult<()>,
     ) -> VfsResult<()> {
-        if let FileRangeOperation::Allocate(mode) = operation {
-            return self.preallocate_with_privs(offset, len, mode, preserve_privs);
-        }
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
+        super::super::handle::validate_range_operation(offset, len, operation, self.in_memory())?;
+        if !self.in_memory() {
+            self.file.validate_range_operation(offset, len, operation)?;
+        }
+        let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
+        if matches!(
+            operation,
+            FileRangeOperation::CollapseRange | FileRangeOperation::InsertRange
+        ) {
+            let observed_len = self.shared.len();
+            match operation {
+                FileRangeOperation::CollapseRange => {
+                    if end >= observed_len {
+                        return Err(VfsError::InvalidInput);
+                    }
+                }
+                FileRangeOperation::InsertRange => {
+                    if offset >= observed_len {
+                        return Err(VfsError::InvalidInput);
+                    }
+                    observed_len
+                        .checked_add(len)
+                        .ok_or(VfsError::FileTooLarge)?;
+                }
+                _ => unreachable!(),
+            }
+        }
+        prepare()?;
+        if let FileRangeOperation::Allocate(mode) = operation {
+            return self.preallocate_admitted(offset, len, end, mode, preserve_privs);
+        }
         if matches!(
             operation,
             FileRangeOperation::CollapseRange | FileRangeOperation::InsertRange
         ) {
             return self.operate_shifted_range(offset, len, operation, preserve_privs);
         }
-        let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
         loop {
             // Fault invalidation callbacks may re-enter the page cache through
             // an address space, so this must stay separate from the I/O lock.
@@ -632,16 +662,25 @@ impl CacheIo {
 
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
-        self.set_len_with_privs(len, false)
+        self.set_len_with_hooks_and_privs(len, false, || Ok(()))
     }
 
     /// Truncates or extends the file to `len` bytes while preserving set-id bits.
     pub fn set_len_preserving_privs(&self, len: u64) -> VfsResult<()> {
-        self.set_len_with_privs(len, true)
+        self.set_len_with_hooks_and_privs(len, true, || Ok(()))
     }
 
-    fn set_len_with_privs(&self, len: u64, preserve_privs: bool) -> VfsResult<()> {
+    /// Truncates or extends the file to `len` bytes, running `prepare` once
+    /// under the filesystem cached-write guard before acquiring cache locks or
+    /// mutating cached or backing state.
+    pub(crate) fn set_len_with_hooks_and_privs(
+        &self,
+        len: u64,
+        preserve_privs: bool,
+        prepare: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<()> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
+        prepare()?;
         let file = &self.file;
         loop {
             let observed_len = self.shared.len();

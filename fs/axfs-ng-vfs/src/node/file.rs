@@ -91,8 +91,12 @@ pub trait RegularFileOps: NodeOps {
 
     /// Writes dirty page-cache contents to backing storage without updating
     /// logical write timestamps (`mtime`/`ctime`).
-    fn write_without_timestamps(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        self.write_at(buf, offset)
+    ///
+    /// Every cacheable non-resident backend must override this method so
+    /// page-cache writeback cannot clobber explicit timestamps (for example
+    /// those set by `futimens`).
+    fn write_without_timestamps(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        Err(VfsError::OperationNotSupported)
     }
 
     /// Appends data to the file.
@@ -114,6 +118,21 @@ pub trait RegularFileOps: NodeOps {
     /// `S_ISGID`) bits (used for `CAP_FSETID`).
     fn set_len_preserving_privs(&self, len: u64) -> VfsResult<()> {
         self.set_len(len)
+    }
+
+    /// Validates whether this backend supports `operation` on
+    /// `[offset, offset + len)` without mutating state.
+    ///
+    /// Callers run this read-only preflight before clearing set-id bits or
+    /// updating timestamps so unsupported or invalid range operations fail
+    /// without metadata side effects.
+    fn validate_range_operation(
+        &self,
+        _offset: u64,
+        _len: u64,
+        _operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        Err(VfsError::OperationNotSupported)
     }
 
     /// Applies one storage or mapping operation to a byte range.

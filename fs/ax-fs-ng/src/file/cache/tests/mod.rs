@@ -313,6 +313,10 @@ impl RegularFileOps for CacheTestFile {
         Ok(buf.len())
     }
 
+    fn write_without_timestamps(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.write_at(buf, offset)
+    }
+
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         let offset = self.state.lock().unwrap().logical_len;
         let written = self.write_at(buf, offset as u64)?;
@@ -330,6 +334,19 @@ impl RegularFileOps for CacheTestFile {
         self.state.lock().unwrap().logical_len =
             usize::try_from(len).map_err(|_| VfsError::InvalidInput)?;
         Ok(())
+    }
+
+    fn validate_range_operation(
+        &self,
+        _offset: u64,
+        _len: u64,
+        operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        if matches!(operation, FileRangeOperation::Allocate(_)) {
+            Err(VfsError::OperationNotSupported)
+        } else {
+            Ok(())
+        }
     }
 
     fn operate_range(&self, offset: u64, len: u64, operation: FileRangeOperation) -> VfsResult<()> {

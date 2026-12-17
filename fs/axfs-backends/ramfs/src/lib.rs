@@ -822,12 +822,38 @@ impl RegularFileOps for MemoryNode {
         self.inode.storage()?.write(self.file_node()?, buf, offset)
     }
 
+    fn write_without_timestamps(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.write_at(buf, offset)
+    }
+
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         self.inode.storage()?.append(self.file_node()?, buf)
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
         self.inode.storage()?.resize(self.file_node()?, len)
+    }
+
+    fn validate_range_operation(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        if len == 0 {
+            return Err(VfsError::InvalidInput);
+        }
+        offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
+        if matches!(
+            operation,
+            FileRangeOperation::Allocate(axfs_ng_vfs::PreallocationMode::ExtendSize)
+                | FileRangeOperation::PunchHole
+                | FileRangeOperation::ZeroRange(_)
+        ) {
+            Ok(())
+        } else {
+            Err(VfsError::OperationNotSupported)
+        }
     }
 
     fn operate_range(&self, offset: u64, len: u64, operation: FileRangeOperation) -> VfsResult<()> {

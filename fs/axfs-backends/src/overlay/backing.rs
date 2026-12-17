@@ -12,7 +12,7 @@ use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     DirEntry, FileExtentMap, FileExtentTarget, FileNode, FileRangeOperation, FilesystemOps,
     Location, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType, Reference, RegularFileOps,
-    SymlinkOps, TypeMap, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    SymlinkOps, TypeMap, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 
 use super::{
@@ -379,6 +379,40 @@ impl RegularFileOps for OverlayFile {
 
     fn set_len_preserving_privs(&self, len: u64) -> VfsResult<()> {
         open_write(self.ensure_upper()?)?.set_len_preserving_privs(len)
+    }
+
+    /// Forwards range validation to the materialized upper file when present.
+    ///
+    /// Before copy-up (`upper` is `None`), the upper filesystem does not expose
+    /// a file-free range-operation capability query (and backends such as ext4
+    /// depend on per-inode flags like `EXT4_EXTENTS_FL`). After checking that
+    /// this overlay has a writable upper layer and valid range bounds, backend
+    /// validation is deferred to `open_write(self.ensure_upper()?)?.operate_range(...)`;
+    /// `clear_privs_override()` and `write_timestamps_override()` already suppress
+    /// outer metadata side effects until the upper file itself validates.
+    fn validate_range_operation(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        if let Some(upper) = self.owner.upper() {
+            return upper
+                .entry()
+                .as_file()?
+                .validate_range_operation(offset, len, operation);
+        }
+        if self.current().node_type() != NodeType::RegularFile {
+            return Err(VfsError::OperationNotSupported);
+        }
+        if self.fs.work_dir.is_none() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        if len == 0 {
+            return Err(VfsError::InvalidInput);
+        }
+        offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
+        Ok(())
     }
 
     fn operate_range(&self, offset: u64, len: u64, operation: FileRangeOperation) -> VfsResult<()> {
