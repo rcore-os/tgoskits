@@ -221,5 +221,93 @@ class PerformanceReportTests(unittest.TestCase):
                 "task-switch", "Task switch", "AXVISOR_TASK_SWITCH_BENCH_BEGIN groups=10"
             )
 
+    def test_performance_report_renders_arceos_component_benchmark(self):
+        log_text = "\n".join(
+            [
+                "component_bench rounds=31 iterations_per_round=100000 "
+                "metric=median_paired_batch_mean_per_call_ns",
+                "component_minus_inline_median_ns_per_call=-4.902",
+                "direct_minus_inline_median_ns_per_call=-3.675",
+                "extra_abstraction_median_ns_per_call=-1.227",
+                "COMPONENT_BENCH_OK",
+            ]
+        )
+
+        report = ci_perf_report.render_report(
+            "arceos-performance-component-bench-orangepi-5-plus",
+            "Board OrangePi 5 Plus · ArceOS component call latency",
+            log_text,
+        )
+
+        self.assertIn("#### ArceOS component benchmark metrics", report)
+        self.assertIn(
+            "| component_minus_inline_median_ns_per_call | ns | -4.902 |",
+            report,
+        )
+        self.assertIn(
+            "| direct_minus_inline_median_ns_per_call | ns | -3.675 |",
+            report,
+        )
+        self.assertIn(
+            "| extra_abstraction_median_ns_per_call | ns | -1.227 |",
+            report,
+        )
+        self.assertIn("#### ArceOS component benchmark status", report)
+        self.assertIn("| COMPONENT_BENCH_OK |", report)
+        self.assertEqual(
+            ci_perf_report.render_benchmarks(log_text),
+            [
+                {
+                    "name": "component-bench/component_minus_inline_median_ns_per_call",
+                    "unit": "ns",
+                    "value": -4.902,
+                },
+                {
+                    "name": "component-bench/direct_minus_inline_median_ns_per_call",
+                    "unit": "ns",
+                    "value": -3.675,
+                },
+                {
+                    "name": "component-bench/extra_abstraction_median_ns_per_call",
+                    "unit": "ns",
+                    "value": -1.227,
+                },
+            ],
+        )
+
+    def test_arceos_component_benchmark_rejects_incomplete_results(self):
+        base_lines = [
+            "component_bench rounds=31 iterations_per_round=100000 "
+            "metric=median_paired_batch_mean_per_call_ns",
+            "component_minus_inline_median_ns_per_call=-4.902",
+            "direct_minus_inline_median_ns_per_call=-3.675",
+            "extra_abstraction_median_ns_per_call=-1.227",
+            "COMPONENT_BENCH_OK",
+        ]
+        cases = {
+            "missing metric": [
+                line
+                for line in base_lines
+                if not line.startswith("extra_abstraction_median_ns_per_call=")
+            ],
+            "marker only": ["COMPONENT_BENCH_OK"],
+            "missing success marker": [
+                line for line in base_lines if line != "COMPONENT_BENCH_OK"
+            ],
+        }
+
+        for case, lines in cases.items():
+            with self.subTest(case=case):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "ArceOS component benchmark",
+                ):
+                    ci_perf_report.render_report(
+                        "arceos-performance-component-bench-orangepi-5-plus",
+                        "Board OrangePi 5 Plus · ArceOS component call latency",
+                        "\n".join(lines),
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

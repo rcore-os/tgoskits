@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 from scripts.test.check_ci_routing import (
+    REGISTRATION_ONLY_BENCHMARK_JOBS,
     check_mirrored_payload_consistency,
     list_items_in_order,
     mapping_block,
@@ -621,6 +622,13 @@ class ScheduledWorkflowOwnershipTests(unittest.TestCase):
                 )
 
         board_job = mapping_block(jobs, "starry_board_performance", 2)
+        result_job = mapping_block(jobs, "result", 2)
+        self.assertIn("arceos_performance", list_items_in_order(result_job, "needs", 4))
+        self.assertIn("pattern: arceos-nightly-performance-*", result_job)
+        self.assertIn(
+            "ArceOS performance=${{ needs.arceos_performance.result }}",
+            result_job,
+        )
         self.assertIn(
             "revision-label: ${{ github.event_name == 'schedule' && 'dev revision' || 'tested revision' }}",
             workflow,
@@ -654,13 +662,18 @@ class ScheduledWorkflowOwnershipTests(unittest.TestCase):
                 mapping_block(jobs, job_id, 2),
             )
         }
-        expected_jobs = {"plan", *performance_jobs}
         self.assertTrue(performance_jobs)
+        self.assertTrue(REGISTRATION_ONLY_BENCHMARK_JOBS <= performance_jobs)
+        history_performance_jobs = performance_jobs - REGISTRATION_ONLY_BENCHMARK_JOBS
+        expected_jobs = {"plan", *history_performance_jobs}
         update_needs = set(list_items_in_order(benchmark_updates, "needs", 4))
         self.assertTrue(expected_jobs <= update_needs)
+        self.assertTrue(REGISTRATION_ONLY_BENCHMARK_JOBS.isdisjoint(update_needs))
         for job_id in sorted(expected_jobs):
             with self.subTest(job_id=job_id):
                 self.assertIn(f"needs.{job_id}.result == 'success'", benchmark_updates_condition)
+        for job_id in sorted(REGISTRATION_ONLY_BENCHMARK_JOBS):
+            self.assertNotIn(f"needs.{job_id}.result", benchmark_updates_condition)
         self.assertIn(
             "INCLUDE_AXVISOR: ${{ needs.axvisor_performance.result == 'success' }}",
             benchmark_updates,

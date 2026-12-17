@@ -48,7 +48,7 @@ QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可�
 | `ci.yml / plan_ci` | 去重、清理旧 run、配置校验和规划 | 主 CI 矩阵之前执行；跨仓 PR 不分配 |
 | `starry-apps.yml / plan` | 定时或手动应用矩阵规划 | 应用矩阵之前执行 |
 | `axvisor-nightly.yml / plan` | AxVisor 非性能 nightly 矩阵规划 | nightly 矩阵之前执行 |
-| `benchmarks.yml / plan` | 统一性能清单的 AxVisor、Starry QEMU 和 Starry 板卡矩阵规划 | 性能矩阵之前执行 |
+| `benchmarks.yml / plan` | 统一性能清单的 ArceOS、AxVisor、Starry QEMU 和 Starry 板卡矩阵规划 | 性能矩阵之前执行 |
 | `container-publish.yml / publish` | 构建并发布测试容器 | 独立工作流，不是主 CI 的前置 job |
 | `docs.yml / build` | 构建文档并上传 Pages artifact | 文档工作流的构建阶段 |
 | `docs.yml / deploy` | 部署 Pages artifact | 等待文档构建成功 |
@@ -88,7 +88,7 @@ Starry 的四个架构 QEMU 套件使用托管 base 环境，并在普通 QEMU �
 RGA 与 kernel-TLS 配置，不会退回默认无 RGA 的 kernel 构建。不能因为它们运行内核就推断
 必须申请自托管 runner。
 
-Benchmarks 清单中的六个 Starry QEMU 性能 check 显式选择 `qcs`，直接使用自托管 host 环境，不设置 `container_preflight`；Starry 板卡性能 check 继续使用 `board` profile。
+Benchmarks 清单中的六个 Starry QEMU 性能 check 显式选择 `qcs`，直接使用自托管 host 环境，不设置 `container_preflight`；ArceOS、AxVisor 与 Starry 的板卡性能 check 继续使用 `board` profile。
 
 ### 2.3 KVM 任务
 

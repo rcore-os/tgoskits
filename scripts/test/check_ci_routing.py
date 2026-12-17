@@ -17,6 +17,7 @@ LEGACY_BRANCH_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/ci-branch-push.yml"
 CI_PERF_PAGES_SCRIPT = WORKSPACE_ROOT / "scripts/test/ci_perf_pages.py"
 CI_PLAN_ACTION = WORKSPACE_ROOT / ".github/actions/ci-plan/action.yml"
 CI_RESULT_ACTION = WORKSPACE_ROOT / ".github/actions/ci-result/action.yml"
+REGISTRATION_ONLY_BENCHMARK_JOBS = frozenset({"arceos_performance"})
 
 
 def main() -> int:
@@ -608,14 +609,23 @@ def main() -> int:
             mapping_block(benchmark_jobs, job_id, 2),
         )
     }
-    expected_benchmark_jobs = {"plan", *performance_jobs}
+    history_performance_jobs = performance_jobs - REGISTRATION_ONLY_BENCHMARK_JOBS
+    expected_benchmark_jobs = {"plan", *history_performance_jobs}
     if not performance_jobs:
         errors.append("benchmark updates must have performance matrix producers")
     update_needs = set(list_items_in_order(benchmark_updates, "needs", 4))
+    gated_registration_only = sorted(
+        performance_jobs & REGISTRATION_ONLY_BENCHMARK_JOBS & update_needs
+    )
+    if gated_registration_only:
+        errors.append(
+            "registration-only benchmark producers must not gate history updates: "
+            + ", ".join(gated_registration_only)
+        )
     missing_needs = expected_benchmark_jobs - update_needs
     if missing_needs:
         errors.append(
-            "benchmark updates must depend on every performance producer: "
+            "benchmark updates must depend on every history performance producer: "
             + ", ".join(sorted(missing_needs))
         )
     for matrix_name in sorted(expected_benchmark_jobs):

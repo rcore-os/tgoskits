@@ -15,13 +15,13 @@ sidebar_label: "配置维护"
 
 manifest 使用 `schema_version = 3`，声明 `phase`、`group` 和非空 `check` 数组。主 CI 使用 `static`、`test`，定时应用 smoke 清单使用 `starry_apps`。性能清单使用 `benchmark`，只由基准工作流读取；AxVisor 非性能 nightly 清单使用 `nightly`，只由 AxVisor Nightly 读取。文件名为 `benchmarks.toml` 的清单是自动 nightly 性能报告语义的唯一权威来源：加载它的每个 check 自动获得 `nightly_only` 与 `performance_report`，因此 check 不再声明这些布尔值；phase 为 `nightly` 的清单则让其中每个 check 自动成为 `nightly_only`。旧 schema 和未知字段会被拒绝。
 
-清单级 `group` 是默认值，单个 check 可以用 `group` 覆盖它。AxVisor 与 Starry 的性能 check 因此能共用一个 `benchmarks.toml`：每个 check 标注自己的 `group`（`AxVisor` 或 `Starry Apps`），`build_benchmarks_plan()` 一次读取全部性能 check，再按 `group` 和 `runs_on` 拆成 `axvisor_performance_matrix`、`starry_performance_matrix` 与 `starry_board_performance_matrix`；`build_starry_apps_plan()` 与 `build_axvisor_nightly_plan()` 只读取各自的非性能清单。解析后的 `group` 仍决定各 check 的性能报告 artifact 前缀（`axvisor-nightly-performance`、`starry-apps-nightly-performance`），所以报告与历史记录的分组不变。
+清单级 `group` 是默认值，单个 check 可以用 `group` 覆盖它。ArceOS、AxVisor 与 Starry 的性能 check 因此能共用一个 `benchmarks.toml`：每个 check 标注自己的 `group`（`ArceOS`、`AxVisor` 或 `Starry Apps`），`build_benchmarks_plan()` 一次读取全部性能 check，再按 `group` 和 `runs_on` 拆成 `arceos_performance_matrix`、`axvisor_performance_matrix`、`starry_performance_matrix` 与 `starry_board_performance_matrix`；`build_starry_apps_plan()` 与 `build_axvisor_nightly_plan()` 只读取各自的非性能清单。解析后的 `group` 仍决定各 check 的性能报告 artifact 前缀（`arceos-nightly-performance`、`axvisor-nightly-performance`、`starry-apps-nightly-performance`）；历史发布仍只收集既有 AxVisor 与 Starry 增量。
 
 | 字段 | 作用与约束 |
 | --- | --- |
 | `id`、`name`、`command` | 必填且非空；`id` 在整个目录载入结果中唯一，`name` 用于显示 |
 | `default_runner`、`runner` | 文件默认 profile 和单项覆盖；省略时使用 `ubuntu-base` |
-| `group` | 可选的单项覆盖，覆盖清单级分组；共享 `benchmarks.toml` 用它区分 `AxVisor` 与 `Starry Apps` 的 bench case 和结果矩阵 |
+| `group` | 可选的单项覆盖，覆盖清单级分组；共享 `benchmarks.toml` 用它区分 `ArceOS`、`AxVisor` 与 `Starry Apps` 的 bench case 和结果矩阵 |
 | `impact_targets`、`impact_packages` | 声明平台或软件包影响；非 Workspace 的 OS 测试必须至少声明一类 |
 | `pull_request_command` | PR 或同仓普通分支 push 的影响分析为非全量时，完整替换普通命令；`dev`、`main`、tag、手动运行及全量回退不使用此覆盖 |
 | `fetch_depth` | 默认 `1`，可用非负深度、`full` 或 `incremental`。`incremental` 使用主 CI 的 `CI_INCREMENTAL_FETCH_DEPTH` |

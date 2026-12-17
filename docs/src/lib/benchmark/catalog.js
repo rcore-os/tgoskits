@@ -79,6 +79,15 @@ export const CASES = {
     // index-0..29 are 30 rounds of the same measurement, not 30 metrics.
     aggregate: true,
   },
+  'component-bench': {
+    title: '组件间调用延迟',
+    origin: 'custom',
+    description:
+      'ArceOS 单核 unikernel 中组件接口调用相对内联与直接调用的每次调用中位延迟，单位 ns。',
+    category: 'cpu',
+    suite: {kind: 'arceos-board', board: 'orangepi-5-plus'},
+    source: 'apps/arceos/component-bench',
+  },
   sysbench: {
     title: 'sysbench CPU',
     origin: 'suite',
@@ -442,8 +451,9 @@ export function caseTitle(caseId) {
 export const ORIGIN_LABELS = {suite: '通用', custom: '自研'};
 
 /**
- * Whether a case is a common benchmark suite or a measurement AxVisor or
- * StarryOS implemented itself. A case the catalog does not know has none.
+ * Whether a case is a common benchmark suite or a measurement AxVisor,
+ * StarryOS or ArceOS implemented itself. A case the catalog does not know has
+ * none.
  */
 export function caseOrigin(caseId) {
   return definitionOf(caseId)?.origin ?? '';
