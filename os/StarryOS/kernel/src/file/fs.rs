@@ -487,6 +487,37 @@ impl File {
         Ok((policy, chunk))
     }
 
+    /// One raw (pty master) chunk with the same take/commit discipline as
+    /// [`Self::read_tty_chunk`]: only the bytes that reached user memory are
+    /// consumed and the un-delivered suffix becomes readable again at its
+    /// stream position. `taken == 0` in the result is EOF.
+    fn read_tty_raw_chunk(&self, dst: &mut IoDst) -> StarryResult<Option<TtyChunk>> {
+        let device = self.device.as_ref().ok_or(StarryError::NotATty)?;
+        let len = dst.remaining_mut().min(4096);
+        if len == 0 {
+            return Err(StarryError::InvalidInput);
+        }
+        let mut buf = [0u8; 4096];
+        let Some(read) = device.driver.read_tty_raw_at(&mut buf[..len]) else {
+            return Ok(None);
+        };
+        let (taken, take_id) = read.map_err(StarryError::from)?;
+        match dst.write(&buf[..taken]) {
+            Ok(copied) => {
+                device.driver.commit_tty_bytes(take_id, copied);
+                Ok(Some(TtyChunk {
+                    taken,
+                    copied,
+                    canonical: false,
+                }))
+            }
+            Err(err) => {
+                device.driver.commit_tty_bytes(take_id, 0);
+                Err(StarryError::from(err))
+            }
+        }
+    }
+
     fn stage_packet_record(src: &mut IoSrc<'_>) -> StarryResult<Vec<u8>> {
         let len = src.remaining();
         if len > ax_fs_ng::file::MAX_PACKET_RECORD {
@@ -499,6 +530,34 @@ impl File {
         record.resize(len, 0);
         src.read_exact(&mut record)?;
         Ok(record)
+    }
+}
+
+/// One raw-tty read attempt: drain what is queued into `dst` with the
+/// take/commit discipline and report the delivered count. `WouldBlock`
+/// means the queue is empty while the peer is open; `Ok(0)` is EOF. A
+/// user-copy fault with progress returns the delivered prefix (the restored
+/// suffix stays readable); a zero-progress fault reports the error. This is
+/// the pty master's twin of the `read_tty_with_policy` loop — Linux runs
+/// master and slave through the same `tty_read` read_iter copy discipline.
+pub(crate) fn read_tty_raw_stream(file: &File, dst: &mut IoDst) -> StarryResult<usize> {
+    let mut total = 0;
+    loop {
+        match file.read_tty_raw_chunk(dst) {
+            Ok(None) => return Err(StarryError::NotATty),
+            Ok(Some(chunk)) => {
+                total += chunk.copied;
+                if chunk.taken == 0 || chunk.copied < chunk.taken {
+                    // EOF, or a short copy ends the read: Linux's do_tty_read
+                    // returns the delivered prefix and leaves the rest.
+                    return Ok(total);
+                }
+                if dst.remaining_mut() == 0 {
+                    return Ok(total);
+                }
+            }
+            Err(error) => return if total > 0 { Ok(total) } else { Err(error) },
+        }
     }
 }
 
@@ -709,20 +768,27 @@ impl FileLike for File {
         // releases the terminal lock before sleeping. Linux releases
         // `termios_rwsem` while sleeping, so a concurrent `TCSETS` completes
         // but does not change this read's decisions. The pty master carries
-        // no termios (`tty_read_policy` is `None`) and must stay on the
-        // ordinary path below: `read_tty_policy_at` reports `WouldBlock` for
-        // it forever, so the helper would never finish.
+        // no termios (`tty_read_policy` is `None`) and reads through the raw
+        // take/commit helper instead: `read_tty_policy_at` reports
+        // `WouldBlock` for it forever, so the policy helper would never
+        // finish, and the generic staging path would drop the un-copied
+        // suffix of a torn copy.
         if self.tty_read_policy().is_some() && !self.nonblocking() {
             return read_tty_with_policy_user(self, dst);
         }
-        if likely(self.is_blocking()) {
+        let raw_tty = self.is_tty() && self.tty_read_policy().is_none();
+        if likely(self.is_blocking()) && !raw_tty {
             Ok(inner.read(dst)?)
         } else {
             let task = current_user_task();
             block_on_user(
                 &task,
                 poll_io(self, IoEvents::IN, self.nonblocking(), || {
-                    Ok(inner.read(&mut *dst)?)
+                    if raw_tty {
+                        read_tty_raw_stream(self, &mut *dst)
+                    } else {
+                        Ok(inner.read(&mut *dst)?)
+                    }
                 }),
             )
             .into_result()?
