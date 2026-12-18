@@ -299,16 +299,15 @@ fn normalize_optional_string(value: &mut Option<String>) {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, path::PathBuf};
-
     use super::BoardRunConfig;
     use crate::{
-        board::{
-            ensure_run_config_in_dir, global_config::BoardGlobalConfig, read_run_config_from_path,
-        },
+        board::global_config::BoardGlobalConfig,
+        board::{ensure_run_config_in_dir, read_run_config_from_path},
         build::config::{BuildConfig, BuildSystem, Cargo},
         invocation::{Invocation, InvocationOptions},
     };
+    use std::collections::HashMap;
+    use std::path::PathBuf;
 
     #[derive(serde::Serialize)]
     struct LegacyBoardRunConfigFixture {

@@ -104,8 +104,7 @@ impl FitConfig {
                     .is_some_and(|address| address != base)
                 {
                     bail!(
-                        "cannot derive BIN FIT load address: __executable_start differs from the \
-                         first payload LMA; set load explicitly"
+                        "cannot derive BIN FIT load address: __executable_start differs from the first payload LMA; set load explicitly"
                     );
                 }
                 Ok(base)
@@ -117,8 +116,7 @@ impl FitConfig {
                     .is_some_and(|address| address != base)
                 {
                     bail!(
-                        "cannot derive ELF FIT load address: __executable_start differs from the \
-                         ELF container base; set load explicitly"
+                        "cannot derive ELF FIT load address: __executable_start differs from the ELF container base; set load explicitly"
                     );
                 }
                 Ok(base)
@@ -181,14 +179,12 @@ pub(crate) fn loongarch_image_entry(
     let image_load_addr = read_image_header_u64(payload, LOONGARCH_IMAGE_LOAD_OFFSET)?;
     let entry_offset = image_entry.checked_sub(image_load_addr).ok_or_else(|| {
         anyhow!(
-            "invalid LoongArch image header: entry {image_entry:#x} precedes load address \
-             {image_load_addr:#x}"
+            "invalid LoongArch image header: entry {image_entry:#x} precedes load address {image_load_addr:#x}"
         )
     })?;
     if entry_offset >= payload.len() as u64 {
         bail!(
-            "invalid LoongArch image header: entry offset {entry_offset:#x} exceeds image size \
-             {:#x}",
+            "invalid LoongArch image header: entry offset {entry_offset:#x} exceeds image size {:#x}",
             payload.len()
         );
     }
@@ -256,9 +252,7 @@ fn elf_load_base(metadata: &ElfMetadata) -> Result<u64> {
         let base = elf_container_base(segment)?;
         if base != first {
             bail!(
-                "PT_LOAD at file offset {:#x} requires base {first:#x}, but PT_LOAD at file \
-                 offset {:#x} requires base {base:#x}; no single load address preserves this \
-                 layout; overriding load/entry does not rearrange payload bytes",
+                "PT_LOAD at file offset {:#x} requires base {first:#x}, but PT_LOAD at file offset {:#x} requires base {base:#x}; no single load address preserves this layout; overriding load/entry does not rearrange payload bytes",
                 first_segment.file_offset,
                 segment.file_offset,
             );
@@ -366,9 +360,8 @@ fn checked_end(start: u64, size: u64, kind: &str) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use object::Architecture;
-
     use super::*;
+    use object::Architecture;
 
     #[test]
     fn resolves_payload_addresses_and_rejects_ambiguous_auto_values() {

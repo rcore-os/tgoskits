@@ -14,8 +14,7 @@ fn public_api_matches_invocation_runtime_construction() {
 
 fn configure_zerocopy_rustflags() {
     let rustflags = std::env::var("RUSTFLAGS").unwrap_or_default();
-    let zerocopy_cfg = "--cfg no_zerocopy_simd_x86_avx12_1_89_0 --check-cfg \
-                        cfg(no_zerocopy_simd_x86_avx12_1_89_0)";
+    let zerocopy_cfg = "--cfg no_zerocopy_simd_x86_avx12_1_89_0 --check-cfg cfg(no_zerocopy_simd_x86_avx12_1_89_0)";
     if !rustflags.contains("no_zerocopy_simd_x86_avx12_1_89_0") {
         unsafe {
             std::env::set_var(
@@ -67,8 +66,7 @@ ostool = {{ path = "{}" }}
         .expect("failed to write public API probe manifest");
     std::fs::write(
         src_dir.join("main.rs"),
-        "fn main() {\n    let _ = \
-         core::mem::size_of::<ostool::build::CargoQemuOverrideArgs>();\n}\n",
+        "fn main() {\n    let _ = core::mem::size_of::<ostool::build::CargoQemuOverrideArgs>();\n}\n",
     )
     .expect("failed to write public API probe source");
 

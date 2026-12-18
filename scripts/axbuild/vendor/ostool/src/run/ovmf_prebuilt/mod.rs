@@ -5,10 +5,10 @@ mod error;
 mod fetch;
 mod source_constants;
 
+use fetch::update_cache;
 use std::path::{Path, PathBuf};
 
 pub use error::Error;
-use fetch::update_cache;
 
 /// Which prebuilt to download.
 #[derive(Clone, Debug, Eq, PartialEq)]

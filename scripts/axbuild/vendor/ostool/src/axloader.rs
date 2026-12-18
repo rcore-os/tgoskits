@@ -1,13 +1,9 @@
 //! Command-line input for the local axloader service.
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
-
-use clap::Subcommand;
-use tokio::sync::{mpsc, oneshot};
-
 use crate::sterm::{AsyncTerminal, TerminalConfig};
+use clap::Subcommand;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
 #[derive(Debug, Subcommand)]
 pub enum AxloaderCommand {
     /// Automatically discover/configure the UART and boot a kernel through axloader.

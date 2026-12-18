@@ -108,8 +108,7 @@ fn expand_shell_command(
             let relative_path = normalize_relative_path(Path::new(relative_path))?;
             let url = uploaded_files.get(&relative_path).ok_or_else(|| {
                 anyhow!(
-                    "shell check command references shared session file `{relative_path}` that \
-                     was not uploaded"
+                    "shell check command references shared session file `{relative_path}` that was not uploaded"
                 )
             })?;
             Ok(Some(url.to_string()))

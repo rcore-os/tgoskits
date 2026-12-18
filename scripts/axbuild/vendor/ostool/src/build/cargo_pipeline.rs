@@ -632,8 +632,7 @@ mod tests {
         fs::create_dir_all(root.join("app/src")).unwrap();
         fs::write(
             root.join("app/Cargo.toml"),
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \
-             \"2024\"\n\n[dependencies]\nsomeboot = { path = \"../someboot\" }\n",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nsomeboot = { path = \"../someboot\" }\n",
         )
         .unwrap();
         fs::write(root.join("app/src/main.rs"), "fn main() {}\n").unwrap();
@@ -646,8 +645,7 @@ mod tests {
         fs::write(root.join("someboot/src/lib.rs"), "pub fn marker() {}\n").unwrap();
         fs::write(
             root.join("someboot/build-info.toml"),
-            "[x86_64-unknown-none]\ncargoargs = [\"--someboot-cargoarg\"]\nrustflags = \
-             [\"-Cdebuginfo=2\"]\n",
+            "[x86_64-unknown-none]\ncargoargs = [\"--someboot-cargoarg\"]\nrustflags = [\"-Cdebuginfo=2\"]\n",
         )
         .unwrap();
     }
@@ -675,8 +673,7 @@ mod tests {
         fs::create_dir_all(root.join("log/src")).unwrap();
         fs::write(
             root.join("log/Cargo.toml"),
-            "[package]\nname = \"log\"\nversion = \"0.1.0\"\nedition = \
-             \"2024\"\n\n[features]\nmax_level_info = []\nrelease_max_level_info = []\n",
+            "[package]\nname = \"log\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\nmax_level_info = []\nrelease_max_level_info = []\n",
         )
         .unwrap();
         fs::write(root.join("log/src/lib.rs"), "pub fn marker() {}\n").unwrap();
@@ -962,14 +959,7 @@ mod tests {
         fs::write(
             &cargo_bin,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \
-                 '{{\"reason\":\"compiler-artifact\",\"package_id\":\"{package_id}\",\"\
-                 manifest_path\":\"{root}/Cargo.toml\",\"target\":{{\"kind\":[\"bin\"],\"\
-                 crate_types\":[\"bin\"],\"name\":\"kernel\",\"src_path\":\"{root}/src/main.rs\",\\
-                 "edition\":\"2024\",\"doc\":true,\"doctest\":false,\"test\":true}},\"profile\":\
-                 {{\"opt_level\":\"0\",\"debuginfo\":0,\"debug_assertions\":true,\"\
-                 overflow_checks\":true,\"test\":false}},\"features\":[],\"filenames\":[],\"\
-                 executable\":\"{root}/target/kernel\",\"fresh\":false}}'\n",
+                "#!/bin/sh\nprintf '%s\\n' '{{\"reason\":\"compiler-artifact\",\"package_id\":\"{package_id}\",\"manifest_path\":\"{root}/Cargo.toml\",\"target\":{{\"kind\":[\"bin\"],\"crate_types\":[\"bin\"],\"name\":\"kernel\",\"src_path\":\"{root}/src/main.rs\",\"edition\":\"2024\",\"doc\":true,\"doctest\":false,\"test\":true}},\"profile\":{{\"opt_level\":\"0\",\"debuginfo\":0,\"debug_assertions\":true,\"overflow_checks\":true,\"test\":false}},\"features\":[],\"filenames\":[],\"executable\":\"{root}/target/kernel\",\"fresh\":false}}'\n",
                 root = temp.path().display()
             ),
         )

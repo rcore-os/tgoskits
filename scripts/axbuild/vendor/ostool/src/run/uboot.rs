@@ -8,10 +8,9 @@ use std::{
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use colored::Colorize;
+
 use log::info;
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
-#[cfg(test)]
-use ostool_service::uboot::{build_network_boot_request, new_uboot_shell, quote_uboot_bootargs};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::{
@@ -19,6 +18,9 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::mpsc,
 };
+
+#[cfg(test)]
+use ostool_service::uboot::{build_network_boot_request, new_uboot_shell, quote_uboot_bootargs};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 
 use crate::{
@@ -1279,9 +1281,8 @@ where
         println!("{}", "Interacting with U-Boot shell...".green());
 
         if !self.config.shell_check_steps.is_empty() {
-            use std::io::Write;
-
             use ostool_service::uboot::CheckResponse;
+            use std::io::Write;
             loop {
                 match receive(&mut serial_rx).await? {
                     CheckResponse::Output(bytes) => {
@@ -1528,8 +1529,7 @@ mod tests {
     fn write_single_crate_manifest(dir: &std::path::Path) {
         std::fs::write(
             dir.join("Cargo.toml"),
-            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \
-             \"2024\"\n\n[workspace]\n",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
         )
         .unwrap();
         std::fs::create_dir_all(dir.join("src")).unwrap();

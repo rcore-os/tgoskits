@@ -103,7 +103,7 @@ pub(crate) fn generate(
     })();
     if result.is_err() {
         // Tempfiles clean themselves up; discard stale or partially published outputs too.
-        for (_, path, ..) in &requested {
+        for (_, path, _, _) in &requested {
             if let Err(error) = fs::remove_file(path)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
@@ -162,8 +162,7 @@ fn metadata_summary(metadata: &ElfMetadata) -> Vec<u8> {
     } else {
         for segment in &metadata.load_segments {
             summary.push_str(&format!(
-                "  virtual_address: 0x{:x}\n  physical_address: 0x{:x}\n  file_offset: 0x{:x}\n  \
-                 file_size: 0x{:x}\n  memory_size: 0x{:x}\n  alignment: 0x{:x}\n  flags: 0x{:x}\n",
+                "  virtual_address: 0x{:x}\n  physical_address: 0x{:x}\n  file_offset: 0x{:x}\n  file_size: 0x{:x}\n  memory_size: 0x{:x}\n  alignment: 0x{:x}\n  flags: 0x{:x}\n",
                 segment.virtual_address,
                 segment.physical_address,
                 segment.file_offset,

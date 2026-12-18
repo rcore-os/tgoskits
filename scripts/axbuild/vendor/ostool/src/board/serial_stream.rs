@@ -1,16 +1,15 @@
-use std::{
-    io::ErrorKind,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
+
+use std::io::ErrorKind;
 
 use anyhow::Context as _;
 use futures::{SinkExt, StreamExt};
 use tokio::{io::AsyncReadExt, task::JoinHandle, time::timeout};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::{
-    Message,
     client::IntoClientRequest as _,
     http::{HeaderValue, header::AUTHORIZATION},
 };
@@ -83,8 +82,7 @@ pub async fn connect_serial_stream(
                             break;
                         }
                         anyhow::bail!(
-                            "ostool-server closed the serial websocket; the board session may \
-                             have been released"
+                            "ostool-server closed the serial websocket; the board session may have been released"
                         );
                     }
                     Message::Ping(_) => {}
@@ -280,7 +278,6 @@ mod tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-
     use tokio::{
         sync::{Notify, oneshot},
         task::JoinHandle,

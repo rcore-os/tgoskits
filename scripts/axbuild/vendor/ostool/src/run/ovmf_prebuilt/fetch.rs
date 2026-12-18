@@ -1,17 +1,13 @@
-use std::{
-    fs,
-    future::Future,
-    io::{self, Cursor, ErrorKind},
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
-};
-
+use super::{Error, Source, error::MirrorAttempt};
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::{Client, header::RANGE};
 use sha2::{Digest, Sha256};
+use std::fs;
+use std::future::Future;
+use std::io::{self, Cursor, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tar::Archive;
-
-use super::{Error, Source, error::MirrorAttempt};
 
 /// User-Agent header to send with download requests.
 const USER_AGENT: &str = "https://github.com/drivercraft/ostool";
@@ -358,10 +354,7 @@ async fn download_url(client: Client, url: String) -> Result<Vec<u8>, Error> {
         let pb = ProgressBar::new(total);
         pb.set_style(
             ProgressStyle::default_bar()
-                .template(
-                    "{msg}\n{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] \
-                     {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
-                )
+                .template("{msg}\n{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})")
                 .unwrap()
                 .progress_chars("#>-"),
         );
@@ -470,6 +463,12 @@ fn extract(tarball_data: &[u8], prebuilt_dir: &Path) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        Mirror, MirrorCandidate, ProbeStats, download_source_message, ranked_mirrors_by_probe,
+        update_cache_with_fetchers,
+    };
+    use crate::run::ovmf_prebuilt::{Error, Source};
+    use sha2::{Digest, Sha256};
     use std::{
         cell::RefCell,
         fs,
@@ -477,15 +476,7 @@ mod tests {
         io::{self, Cursor, ErrorKind},
         time::Duration,
     };
-
-    use sha2::{Digest, Sha256};
     use tempfile::TempDir;
-
-    use super::{
-        Mirror, MirrorCandidate, ProbeStats, download_source_message, ranked_mirrors_by_probe,
-        update_cache_with_fetchers,
-    };
-    use crate::run::ovmf_prebuilt::{Error, Source};
 
     const TEST_MIRRORS: &[Mirror] = &[
         Mirror {

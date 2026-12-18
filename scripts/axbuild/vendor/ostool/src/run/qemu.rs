@@ -24,12 +24,14 @@
 use std::{
     ffi::OsString,
     io,
-    path::{Path, PathBuf},
+    path::Path,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Instant,
 };
 
 use anyhow::{Context, anyhow};
+
 use object::Architecture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -42,10 +44,8 @@ use crate::{
     invocation::Invocation,
     ovmf::{Arch, FileType, Prebuilt, Source, default_cache_dir},
     process::ProcessContext,
-    project::{
-        ProjectLayout, metadata,
-        variables::{self, VariableScope},
-    },
+    project::variables::{self, VariableScope},
+    project::{ProjectLayout, metadata},
     run::{
         execution::{RunnerExecutionSummary, RunnerExitStatus},
         qemu_plan::{QemuBootSource, QemuCommandPlanInput, build_qemu_command_plan},
@@ -842,8 +842,16 @@ pub(crate) fn resolve_qemu_config_path_in_dir(
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        QemuConfig, QemuRunInput, QemuRunner, RunQemuOptions, build_default_qemu_config,
+        default_qemu_config_for_cargo, ensure_config_for_cargo, ensure_qemu_config_at_path,
+        infer_target_arch, read_config_from_path, read_qemu_config_at_path,
+        resolve_qemu_config_path_in_dir, run_qemu_with_config, shutdown_qemu_writer_task,
+        write_qemu_input,
+    };
+    use crate::run::execution::timeout_duration;
+    use object::Architecture;
     use std::{
-        collections::HashMap,
         path::{Path, PathBuf},
         pin::Pin,
         sync::{
@@ -853,18 +861,9 @@ mod tests {
         task::{Context, Poll},
         time::Duration,
     };
-
-    use object::Architecture;
     use tempfile::TempDir;
     use tokio::io::AsyncWrite;
 
-    use super::{
-        QemuConfig, QemuRunInput, QemuRunner, RunQemuOptions, build_default_qemu_config,
-        default_qemu_config_for_cargo, ensure_config_for_cargo, ensure_qemu_config_at_path,
-        infer_target_arch, read_config_from_path, read_qemu_config_at_path,
-        resolve_qemu_config_path_in_dir, run_qemu_with_config, shutdown_qemu_writer_task,
-        write_qemu_input,
-    };
     use crate::{
         artifact::{
             runtime::{RuntimeArtifactOptions, prepare_runtime_artifacts},
@@ -876,11 +875,11 @@ mod tests {
         },
         invocation::{Invocation, InvocationOptions},
         run::{
-            execution::timeout_duration,
             output_matcher::FailStreamMatcher,
             shell_check::{ShellCheckMatcher, ShellCheckStep, normalize_shell_check_steps},
         },
     };
+    use std::collections::HashMap;
 
     #[derive(Clone, Copy)]
     enum WriterFailure {
@@ -1053,8 +1052,7 @@ mod tests {
     fn write_single_crate_manifest(dir: &std::path::Path) {
         std::fs::write(
             dir.join("Cargo.toml"),
-            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \
-             \"2024\"\n\n[workspace]\n",
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
         )
         .unwrap();
         std::fs::create_dir_all(dir.join("src")).unwrap();

@@ -450,9 +450,6 @@ fn build_fit_config(
 mod tests {
     use std::{fs, path::Path};
 
-    use fdt_edit::{Fdt, Node, Property};
-    use object::Architecture;
-
     use super::{
         FitInput, FitOs, build_fit_config, default_output_path, fit_arch_name,
         generate_configured_fit, loongarch_image_entry,
@@ -465,6 +462,8 @@ mod tests {
         process::ProcessContext,
         project::variables::VariableScope,
     };
+    use fdt_edit::{Fdt, Node, Property};
+    use object::Architecture;
 
     fn write_u16(data: &mut [u8], offset: usize, value: u16) {
         data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());

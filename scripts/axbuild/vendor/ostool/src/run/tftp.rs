@@ -132,8 +132,7 @@ fn handle_tftp_staging_directory_removal(
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Err(err).context(format!(
-            "failed to remove TFTP staging directory {}; configure group write access on its \
-             parent directory",
+            "failed to remove TFTP staging directory {}; configure group write access on its parent directory",
             target_dir.display()
         )),
         Err(err) => Err(err).with_path("failed to remove TFTP staging directory", target_dir),

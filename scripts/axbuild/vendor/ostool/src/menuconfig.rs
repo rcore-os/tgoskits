@@ -9,17 +9,18 @@
 //! - U-Boot settings (`.uboot.toml`)
 //! - UEFI HTTP Boot settings (`.httpboot.toml`)
 
-use anyhow::{Context, Result};
+use anyhow::Context;
+use anyhow::Result;
 use clap::ValueEnum;
 use log::info;
 use tokio::fs;
 
-use crate::{
-    build::{config::BuildConfig, config_hooks, config_loader},
-    invocation::Invocation,
-    run::{httpboot::HttpBootConfig, qemu::QemuConfig, uboot::UbootConfig},
-    utils::PathResultExt,
-};
+use crate::build::{config::BuildConfig, config_hooks, config_loader};
+use crate::invocation::Invocation;
+use crate::run::httpboot::HttpBootConfig;
+use crate::run::qemu::QemuConfig;
+use crate::run::uboot::UbootConfig;
+use crate::utils::PathResultExt;
 
 /// Menu configuration mode selector.
 #[derive(ValueEnum, Clone, Debug)]
@@ -184,10 +185,10 @@ impl MenuConfigHandler {
 
 #[cfg(test)]
 mod tests {
-    use jkconfig::data::{menu::MenuRoot, types::ElementType};
-    use schemars::schema_for;
-
     use crate::build::config::BuildConfig;
+    use jkconfig::data::menu::MenuRoot;
+    use jkconfig::data::types::ElementType;
+    use schemars::schema_for;
 
     #[test]
     fn test_log_field_is_enum_not_oneof() {
