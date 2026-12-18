@@ -14,12 +14,15 @@ pub mod block;
 #[cfg(feature = "virtio-gpu")]
 pub mod display;
 #[cfg(feature = "virtio-input")]
+/// Virtio input device discovery and registration.
 pub mod input;
 #[cfg(feature = "virtio-net")]
+/// Virtio network device discovery and registration.
 pub mod net;
 #[cfg(feature = "virtio-socket")]
 pub mod vsock;
 
+/// Stable name used for VirtIO MMIO registrations and diagnostics.
 pub const MMIO_DEVICE_NAME: &str = "virtio-mmio";
 
 #[cfg(any(
@@ -77,8 +80,10 @@ fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe:
     register_static_transport(platform_device, device_type, transport)
 }
 
+/// Virtio HAL implementation backed by the kernel's DMA and MMIO services.
 pub struct VirtIoHalImpl(PhantomData<()>);
 
+/// Returns whether any VirtIO MMIO device driver is enabled in this build.
 pub const fn has_static_mmio_drivers() -> bool {
     cfg!(any(
         feature = "virtio-blk",
@@ -175,6 +180,12 @@ unsafe impl VirtIoHal for VirtIoHalImpl {
     }
 }
 
+/// Probes a mapped VirtIO MMIO register window.
+///
+/// Returns the discovered device type and an MMIO transport, or `None` when
+/// the pointer is null, the size is zero, or the header is not a valid VirtIO
+/// MMIO device. The caller must ensure the register window is valid and
+/// remains mapped for the returned transport's lifetime.
 pub fn probe_mmio_device(
     reg_base: *mut u8,
     reg_size: usize,
@@ -188,6 +199,15 @@ pub fn probe_mmio_device(
     Some((transport.device_type(), transport))
 }
 
+/// Maps and registers a static VirtIO MMIO device.
+///
+/// `base` and `size` describe the MMIO register window in bytes.
+///
+/// # Errors
+///
+/// Returns [`rdrive::probe::OnProbeError::NotMatch`] when no static VirtIO
+/// MMIO driver is enabled or the window is not a VirtIO MMIO device, and an
+/// error when the window cannot be mapped or the device cannot be registered.
 pub fn register_static_mmio(
     plat_dev: rdrive::PlatformDevice,
     base: usize,
@@ -215,6 +235,17 @@ pub fn register_static_mmio(
     feature = "virtio-input",
     feature = "virtio-socket",
 ))]
+/// Registers a VirtIO MMIO transport according to its device type.
+///
+/// Block and socket devices require an explicit IRQ binding and are rejected
+/// here; network, GPU, and input devices are dispatched to their module
+/// registration helpers.
+///
+/// # Errors
+///
+/// Returns [`rdrive::probe::OnProbeError::NotMatch`] for unsupported device
+/// types and an error for device types that cannot use static registration or
+/// fail to initialize.
 pub fn register_static_transport<T: Transport + Send + 'static>(
     _plat_dev: rdrive::PlatformDevice,
     ty: DeviceType,
@@ -248,6 +279,12 @@ pub fn register_static_transport<T: Transport + Send + 'static>(
     feature = "virtio-input",
     feature = "virtio-socket",
 )))]
+/// Rejects static VirtIO MMIO transport registration in builds without VirtIO
+/// device support.
+///
+/// # Errors
+///
+/// Always returns [`rdrive::probe::OnProbeError::NotMatch`].
 pub fn register_static_transport<T: Transport + 'static>(
     _plat_dev: rdrive::PlatformDevice,
     _ty: DeviceType,
@@ -256,6 +293,15 @@ pub fn register_static_transport<T: Transport + 'static>(
     Err(rdrive::probe::OnProbeError::NotMatch)
 }
 
+/// Maps and probes the first MMIO region of an FDT VirtIO device node.
+///
+/// A missing `reg` size defaults to 4 KiB.
+///
+/// # Errors
+///
+/// Returns [`rdrive::probe::OnProbeError`] if the node has no `reg` property,
+/// the window cannot be mapped, or the header is not a valid VirtIO MMIO
+/// device.
 pub fn probe_fdt_mmio_device(
     info: &rdrive::register::FdtInfo<'_>,
 ) -> Result<(DeviceType, MmioTransport<'static>), rdrive::probe::OnProbeError> {
@@ -276,6 +322,7 @@ pub fn probe_fdt_mmio_device(
 }
 
 #[cfg(feature = "virtio-net")]
+/// Converts a VirtIO driver error into a static diagnostic message.
 pub fn map_virtio_error(err: VirtIoError) -> &'static str {
     match err {
         VirtIoError::QueueFull => "virtio queue full",

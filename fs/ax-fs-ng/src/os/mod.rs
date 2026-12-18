@@ -1,3 +1,5 @@
+//! Operating-system capabilities consumed by `ax-fs-ng`.
+
 pub mod entropy;
 pub(crate) use ax_block::os::irq;
 pub mod memory;

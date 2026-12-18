@@ -43,9 +43,13 @@ use crate::compat::drm::{
 };
 
 pub const DRM_PLANE_COMMIT_ACTIVE_ONLY: u32 = 1 << 0;
+/// Flag to skip plane disable callbacks when the plane's CRTC is undergoing a modeset.
 pub const DRM_PLANE_COMMIT_NO_DISABLE_AFTER_MODESET: u32 = 1 << 1;
+/// DPMS state value selecting normal display operation.
 pub const DRM_MODE_DPMS_ON: i32 = 0;
+/// DPMS state value selecting display power-off.
 pub const DRM_MODE_DPMS_OFF: i32 = 3;
+/// Page-flip flag requesting an asynchronous flip without vblank waiting.
 pub const DRM_MODE_PAGE_FLIP_ASYNC: u32 = 0x02;
 
 /// # Safety

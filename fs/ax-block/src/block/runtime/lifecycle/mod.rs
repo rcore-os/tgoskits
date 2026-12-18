@@ -77,7 +77,9 @@ static BLOCK_RUNTIME: OnceLock<Arc<BlockRuntime>> = OnceLock::new();
 /// One platform IRQ resolved before the portable controller enters runtime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlockIrqSource {
+    /// Platform-defined identifier for the interrupt controller source.
     pub source_id: usize,
+    /// Resolved interrupt identifier assigned to this controller or group.
     pub irq: IrqId,
 }
 
@@ -96,6 +98,10 @@ pub struct RdifBlockGroup {
 }
 
 impl RdifBlockDevice {
+    /// Creates a device description from a controller and its platform IRQs.
+    ///
+    /// The IRQ list may be empty for controllers that do not deliver
+    /// interrupts; each source is retained for registration during startup.
     pub fn new_with_irqs(
         name: impl Into<String>,
         irqs: impl IntoIterator<Item = BlockIrqSource>,
@@ -110,6 +116,9 @@ impl RdifBlockDevice {
 }
 
 impl RdifBlockGroup {
+    /// Creates a controller-group description from a group and its IRQs.
+    ///
+    /// The supplied IRQ sources are retained and bound during group startup.
     pub fn new_with_irqs(
         name: impl Into<String>,
         irqs: impl IntoIterator<Item = BlockIrqSource>,
@@ -130,6 +139,10 @@ pub struct BlockRuntime {
 }
 
 impl BlockRuntime {
+    /// Starts every device that can be initialized and returns the runtime.
+    ///
+    /// Devices whose controller fails to start are logged and omitted; the
+    /// remaining devices stay available. No global runtime is installed.
     pub fn from_rdif_devices(devices: impl IntoIterator<Item = RdifBlockDevice>) -> Self {
         let mut registered = Vec::new();
         for device in devices {
@@ -147,6 +160,10 @@ impl BlockRuntime {
         }
     }
 
+    /// Starts devices and controller groups and returns the combined runtime.
+    ///
+    /// Failures are logged and the affected source is omitted. Group members
+    /// are added to the runtime's device list when their group starts.
     pub fn from_rdif_sources(
         devices: impl IntoIterator<Item = RdifBlockDevice>,
         groups: impl IntoIterator<Item = RdifBlockGroup>,
@@ -166,6 +183,11 @@ impl BlockRuntime {
         runtime
     }
 
+    /// Starts the supplied devices and installs the first runtime process-wide.
+    ///
+    /// The returned runtime is always the newly constructed value, even when
+    /// an earlier runtime was already installed; the global slot retains the
+    /// first runtime.
     pub fn install_from_rdif_devices(
         devices: impl IntoIterator<Item = RdifBlockDevice>,
     ) -> Arc<Self> {
@@ -174,6 +196,11 @@ impl BlockRuntime {
         runtime
     }
 
+    /// Starts devices and groups and installs the first runtime process-wide.
+    ///
+    /// The returned runtime is always the newly constructed value, even when
+    /// an earlier runtime was already installed; the global slot retains the
+    /// first runtime.
     pub fn install_from_rdif_sources(
         devices: impl IntoIterator<Item = RdifBlockDevice>,
         groups: impl IntoIterator<Item = RdifBlockGroup>,
@@ -183,6 +210,7 @@ impl BlockRuntime {
         runtime
     }
 
+    /// Returns all device handles registered in this runtime.
     pub fn devices(&self) -> &[Arc<DeviceRef>] {
         &self.devices
     }
@@ -1117,10 +1145,12 @@ impl DeviceRef {
         Ok(())
     }
 
+    /// Returns the stable name supplied when this device was registered.
     pub fn name(&self) -> &str {
         &self.inner.name
     }
 
+    /// Returns the device geometry and limits advertised by the controller.
     pub fn device_info(&self) -> DeviceInfo {
         self.inner.published_device_info()
     }

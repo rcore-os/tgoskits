@@ -15,12 +15,16 @@ impl From<u32> for ClkId {
     }
 }
 
+/// Hardware reset operations exposed by a Rockchip clock and reset unit.
 pub trait ResetOp {
+    /// Asserts reset for `id`, holding the selected block in reset.
     fn reset_assert(&mut self, id: RstId);
 
+    /// Deasserts reset for `id`, allowing the selected block to run.
     fn reset_deassert(&mut self, id: RstId);
 }
 
+/// Clock-gating and rate-control operations exposed by a Rockchip CRU.
 pub trait ClockOp {
     /// 使能时钟
     ///
@@ -99,11 +103,19 @@ pub trait ClockOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockMmioWriteProtection {
     /// Reject every write overlapping this byte range.
-    Deny { offset: usize, length: usize },
+    Deny {
+        /// Byte offset of the protected window in the provider MMIO mapping.
+        offset: usize,
+        /// Length of the protected window in bytes.
+        length: usize,
+    },
     /// Strip protected value and write-enable bits from a 32-bit masked write.
     MaskedWrite32 {
+        /// Byte offset of the target 32-bit register in the provider MMIO mapping.
         offset: usize,
+        /// Low-halfword value bits to strip from writes to protected fields.
         value_mask: u32,
+        /// High-halfword write-enable bits to strip so protected fields stay unchanged.
         write_enable_mask: u32,
     },
 }
@@ -115,9 +127,13 @@ pub trait ClockAssignmentProtection {
     fn assignment_mmio_write_protection(&self, id: ClkId) -> Option<Vec<ClockMmioWriteProtection>>;
 }
 
+/// Rockchip clock and reset unit selected at runtime by SoC variant.
 pub enum Cru {
+    /// RK3568 CRU implementation for clock, reset, and assignment protection.
     Rk3568(crate::variants::rk3568::cru::Cru),
+    /// RK3576 CRU implementation for clock, reset, and assignment protection.
     Rk3576(crate::variants::rk3576::cru::Cru),
+    /// RK3588 CRU implementation for clock, reset, and assignment protection.
     Rk3588(crate::variants::rk3588::cru::Cru),
 }
 

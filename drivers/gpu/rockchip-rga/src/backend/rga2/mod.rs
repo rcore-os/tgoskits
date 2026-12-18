@@ -46,6 +46,8 @@ pub(crate) struct Rga2Backend {
 unsafe impl Send for Rga2Backend {}
 
 impl Rga2Backend {
+    /// Constructs an RGA2 backend over the supplied MMIO base.
+    ///
     /// # Safety
     /// The caller exclusively owns a powered RGA2 window through VERSION_INFO
     /// and keeps it mapped for the lifetime of this backend.

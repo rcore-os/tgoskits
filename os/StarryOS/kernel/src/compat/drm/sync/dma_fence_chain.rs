@@ -121,6 +121,7 @@ pub unsafe fn dma_fence_chain_contained(fence: *mut DmaFence) -> *mut DmaFence {
     }
 }
 
+/// Default fence operations for chain-link fences.
 pub static DMA_FENCE_CHAIN_OPS: DmaFenceOps = DmaFenceOps {
     get_driver_name: Some(chain_driver_name),
     get_timeline_name: Some(chain_timeline_name),

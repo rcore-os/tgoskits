@@ -127,6 +127,16 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
         .register_net_with_info("virtio-net", net, dma, binding)
 }
 
+/// Registers a VirtIO network transport discovered from an FDT node.
+///
+/// The FDT node supplies the interrupt binding and the DMA addressing, which
+/// the shared VirtIO MMIO resolver turns into the requester the device uses.
+/// At least one wired IRQ source is required.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if the network device cannot be initialized, the
+/// FDT interrupt binding cannot be resolved, or the DMA binding is refused.
 pub(super) fn register_fdt_transport<T: Transport + Send + 'static>(
     info: &rdrive::register::FdtInfo<'_>,
     plat_dev: PlatformDevice,

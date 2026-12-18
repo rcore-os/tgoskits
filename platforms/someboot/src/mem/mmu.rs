@@ -1,3 +1,5 @@
+//! Boot-time page-table construction and mapping operations.
+
 use core::ops::Range;
 
 use page_table_generic::{MapConfig, PageTable};
@@ -5,8 +7,10 @@ pub use page_table_generic::{PagingError, PagingResult};
 
 use crate::{boot_cell::BootCell, mem::ram::Ram};
 
+/// Page table parameterized by the active architecture and a frame allocator.
 pub type ArchPageTable<A> = PageTable<<crate::arch::Arch as crate::ArchTrait>::P, A>;
 
+/// Page-table leaf entry type used by the active architecture.
 pub type ArchPte = <<crate::arch::Arch as crate::ArchTrait>::P as page_table_generic::TableMeta>::P;
 
 use super::MemoryCache;
@@ -14,12 +18,19 @@ use super::MemoryCache;
 /// Boot-time leaf descriptor attributes interpreted by each architecture.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PteConfig {
+    /// Whether the mapping permits readable accesses.
     pub read: bool,
+    /// Whether the mapping permits write accesses.
     pub writable: bool,
+    /// Whether the mapping permits instruction fetches.
     pub executable: bool,
+    /// Whether the mapping is accessible to lower-privilege execution.
     pub lower: bool,
+    /// Whether the page-table entry is marked dirty.
     pub dirty: bool,
+    /// Whether the mapping is global across address-space switches.
     pub global: bool,
+    /// Cacheability attributes applied to the mapped memory.
     pub cache: MemoryCache,
 }
 
@@ -437,6 +448,9 @@ pub(crate) fn new_boot_table() -> ArchPageTable<Ram> {
     })
 }
 
+/// Creates an architecture page table backed by `allocator`.
+///
+/// Returns a [`PagingError`] if the root page-table allocation fails.
 pub fn new_page_table<A: page_table_generic::FrameAllocator>(
     allocator: A,
 ) -> Result<ArchPageTable<A>, PagingError> {
@@ -487,6 +501,7 @@ pub(crate) fn verify_uart_mapping(
     Ok(())
 }
 
+/// Reports whether the calling CPU currently has paging enabled.
 pub fn is_mmu_enabled() -> bool {
     <crate::arch::Arch as crate::ArchTrait>::is_mmu_enabled()
 }
@@ -497,10 +512,12 @@ pub(crate) fn is_kernel_relocated() -> bool {
     )
 }
 
+/// Mapping and unmapping operations on boot page tables.
 pub trait PageTableOp {
-    /// 映射虚拟地址范围到物理地址范围
+    /// Maps a virtual address range to a physical address range.
     fn map(&mut self, config: &page_table_generic::MapConfig<PteConfig>) -> PagingResult;
 
+    /// Removes the mapping of `size` bytes starting at `start_vaddr`.
     fn unmap(&mut self, start_vaddr: page_table_generic::VirtAddr, size: usize)
     -> PagingResult<()>;
 }

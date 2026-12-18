@@ -1,3 +1,5 @@
+//! RDIF block-controller adapter for an SD/MMC card and IRQ endpoint.
+
 use alloc::{boxed::Box, string::String, sync::Arc, vec};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
@@ -97,6 +99,10 @@ where
     H::TransactionRequest<'static>: Send,
     H::BusRequest: Send,
 {
+    /// Creates a controller for an already initialized card.
+    ///
+    /// Takes ownership of the card and hard-IRQ endpoint and publishes the
+    /// configured capacity until the controller starts.
     pub fn new(card: SdMmcCard<H>, irq: H::IrqHandle, config: BlockConfig) -> Self {
         let diagnostic_identity = card.diagnostic_identity().map(String::from);
         let init_status = Arc::new(BlockInitStatus::initialized(config.capacity_blocks()));
@@ -166,6 +172,7 @@ where
         }
     }
 
+    /// Returns the active device and queue configuration.
     pub const fn config(&self) -> &BlockConfig {
         &self.config
     }

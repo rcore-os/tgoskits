@@ -7,6 +7,8 @@
 //! Linux DRM type definitions. Source headers:
 //! `include/drm/drm_color_mgmt.h`
 
+/// YCbCr color encoding standard selected by a plane property.
 pub type DrmColorEncoding = u32;
 
+/// Quantization range used for YCbCr samples.
 pub type DrmColorRange = u32;

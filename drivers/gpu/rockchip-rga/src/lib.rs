@@ -38,18 +38,23 @@ mod native_blit;
 /// Rockchip RGA hardware generation known by this driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RgaVersion {
+    /// Legacy RGA2 generation programmed through a 32-word command block.
     Rga2,
+    /// RGA3 task/register generation; currently a non-submitting skeleton.
     Rga3,
 }
 
 /// Static description for one RGA core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RgaCoreConfig {
+    /// Hardware generation used to select the backend implementation.
     pub version: RgaVersion,
+    /// Zero-based index of the core among the platform-provided RGA cores.
     pub core_index: u8,
 }
 
 impl RgaCoreConfig {
+    /// Creates a configuration for an RGA2 core at `core_index`.
     pub const fn rga2(core_index: u8) -> Self {
         Self {
             version: RgaVersion::Rga2,
@@ -57,6 +62,7 @@ impl RgaCoreConfig {
         }
     }
 
+    /// Creates a configuration for an RGA3 core at `core_index`.
     pub const fn rga3(core_index: u8) -> Self {
         Self {
             version: RgaVersion::Rga3,
@@ -68,26 +74,37 @@ impl RgaCoreConfig {
 /// OS-glue supplied resource for one mapped RGA core.
 #[derive(Debug, Clone, Copy)]
 pub struct RgaCoreResource {
+    /// Non-null base of the mapped MMIO register block, valid for the core's lifetime.
     pub base: NonNull<u8>,
+    /// Size of the mapped register block in bytes.
     pub size: usize,
+    /// Optional platform interrupt identifier; the polling backend does not consume it.
     pub irq: Option<usize>,
+    /// Generation and index identifying the core to construct.
     pub config: RgaCoreConfig,
 }
 
 /// Raw hardware version decoded from the RGA version register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RgaHardwareVersion {
+    /// Raw 32-bit value read from the hardware version register.
     pub raw: u32,
+    /// Major version byte decoded from register bits 31:24.
     pub major: u8,
+    /// Minor version nibble decoded from register bits 23:20.
     pub minor: u8,
 }
 
 /// Lifecycle state of one RGA core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreState {
+    /// Ready for a new operation; the initial state and state after clean completion.
     Idle,
+    /// An operation has been submitted and awaits completion.
     Running,
+    /// A backend reset is in progress.
     Recovering,
+    /// Recovery failed; the core cannot accept operations until reset succeeds.
     Offline,
 }
 
@@ -154,22 +171,27 @@ impl RgaCore {
         }
     }
 
+    /// Returns the static generation and index configuration copied from the resource.
     pub fn config(&self) -> RgaCoreConfig {
         self.config
     }
 
+    /// Returns the capability snapshot detected during construction.
     pub fn capabilities(&self) -> &CoreCapabilities {
         &self.caps
     }
 
+    /// Returns the current lifecycle state of the core.
     pub fn state(&self) -> CoreState {
         self.state
     }
 
+    /// Returns the decoded hardware version captured during construction.
     pub fn version(&self) -> RgaHardwareVersion {
         self.caps.version
     }
 
+    /// Polls the backend once without blocking and returns its completion status.
     pub fn poll_status(&self) -> RgaStatus {
         self.backend.poll()
     }
@@ -212,14 +234,17 @@ impl RockchipRga {
         Ok(Self { cores, dma })
     }
 
+    /// Returns the number of cores owned by this device.
     pub fn core_count(&self) -> usize {
         self.cores.len()
     }
 
+    /// Returns the core at `index`, or `None` when `index` is out of range.
     pub fn core(&self, index: usize) -> Option<&RgaCore> {
         self.cores.get(index)
     }
 
+    /// Returns all cores in the order supplied to [`Self::new`].
     pub fn cores(&self) -> &[RgaCore] {
         &self.cores
     }
@@ -344,6 +369,7 @@ impl RockchipRga {
         Ok(())
     }
 
+    /// Returns the shared DMA allocator context used by this device.
     pub fn dma(&self) -> &DeviceDma {
         &self.dma
     }

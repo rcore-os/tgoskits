@@ -9,22 +9,31 @@
 use super::registers;
 use crate::operation::{Blit, CscStandard, ImageDesc, RgaOperation};
 
+/// One 32-word RGA2 mode command block encoded for direct physical addressing.
+///
+/// Words map linearly to the mode registers starting at `MODE_BASE`; the block is not submitted
+/// until a backend copies it into device-visible DMA memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandBuffer {
     words: [u32; registers::CMD_BUFFER_WORDS],
 }
 
 impl CommandBuffer {
+    /// Creates an all-zero command block ready for register writes.
     pub const fn zeroed() -> Self {
         Self {
             words: [0; registers::CMD_BUFFER_WORDS],
         }
     }
 
+    /// Returns all 32 command words in ascending register-offset order.
     pub fn words(&self) -> &[u32; registers::CMD_BUFFER_WORDS] {
         &self.words
     }
 
+    /// Returns the command word for an MMIO register offset.
+    ///
+    /// Returns `None` when `register` is outside the mode command block or is not 4-byte aligned.
     pub fn register(&self, register: usize) -> Option<u32> {
         command_index(register).map(|index| self.words[index])
     }
@@ -377,6 +386,12 @@ pub fn encode_fill(dst: ImageDesc, color: u32) -> crate::error::Result<CommandBu
     Ok(buf)
 }
 
+/// Encodes `op` into a direct-physical-addressing RGA2 command block.
+///
+/// Copy, fill, and blit variants are dispatched to their respective encoders. The operation is
+/// not validated here; callers must invoke [`RgaOperation::validate`] or submit through
+/// [`crate::RgaCore::start`] so zero dimensions and out-of-range geometry never reach encoding.
+/// The `Result` is currently always `Ok` for an operation that passed validation.
 pub fn encode(op: &RgaOperation) -> crate::error::Result<CommandBuffer> {
     match op {
         RgaOperation::Copy { src, dst } => encode_copy(*src, *dst),

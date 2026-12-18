@@ -18,9 +18,17 @@ use crate::{VirtioQueue, VirtioResult, constants as vc, error::VirtioError, mmio
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MmioReadOutcome {
     /// A standard register value.
-    Standard(u32),
+    Standard(
+        /// Raw value read from the standard MMIO register.
+        u32,
+    ),
     /// A read inside the device-specific config region; the device interprets it.
-    DeviceConfig { offset: u64, width: AccessWidth },
+    DeviceConfig {
+        /// Byte offset within the device-specific configuration region.
+        offset: u64,
+        /// Width of the configuration access the device must service.
+        width: AccessWidth,
+    },
 }
 
 /// Side effect an MMIO write asks the device driver (block/net) to perform.
@@ -29,7 +37,10 @@ pub enum MmioWriteAction {
     /// Nothing for the device to do.
     None,
     /// The guest kicked a queue; the device runs its data path.
-    QueueNotified(u16),
+    QueueNotified(
+        /// Index of the queue whose notification doorbell was written.
+        u16,
+    ),
     /// The guest wrote status 0; the device is fully reset.
     Reset,
     /// An acknowledged interrupt bit was raised again after the guest's last

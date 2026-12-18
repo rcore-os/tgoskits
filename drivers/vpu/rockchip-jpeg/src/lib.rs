@@ -88,7 +88,11 @@ pub enum JpuError {
     DecodeTimeout,
     /// Hardware reported a decode error.
     #[error("JPEG hardware decode failed: {0}")]
-    Decode(#[source] DecodeError),
+    Decode(
+        /// Detailed error decoded from the hardware status register.
+        #[source]
+        DecodeError,
+    ),
 }
 
 /// Physical (or device-visible) base addresses for one decode.

@@ -91,7 +91,9 @@ pub fn IrqNumber(raw: usize) -> Result<IrqId, IrqError> {
     legacy_irq(raw)
 }
 
+/// Kernel DMA operation provider backed by [`Klib`].
 pub mod dma;
+/// Kernel MMIO mapping provider backed by [`Klib`].
 pub mod mmio;
 
 /// The kernel helper trait that platform implementations must provide.

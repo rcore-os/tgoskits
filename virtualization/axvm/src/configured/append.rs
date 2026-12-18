@@ -5,8 +5,11 @@ use super::*;
 /// The machine-derived request and its non-user-configurable fixed identity.
 #[derive(Clone, Debug)]
 pub struct DefaultVirtualDeviceIntent {
+    /// Machine-generated request used when guest configuration does not override it.
     pub request: VirtualDeviceRequest,
+    /// Machine-derived resources that guest configuration may not override.
     pub fixed_resources: FixedDeviceBindings,
+    /// Host firmware identity to preserve for the replacement device, if any.
     pub firmware_identity: Option<DeviceFirmwareBinding>,
 }
 

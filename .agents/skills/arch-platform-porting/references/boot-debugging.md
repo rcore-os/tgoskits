@@ -305,8 +305,8 @@ StarryOS 的 x86_64 裸机产物是位置无关可执行映像，不带 QEMU 直
 RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇编中开放
 `sstatus.FS` 并清零 `fcsr`，再进入 Rust。Linux kexec 可以在 `FS=Off` 时交接，
 而 RV64GC 早期 Rust（包括内存图的大小格式化）可在运行时初始化前执行浮点指令。
-冷启动通过不能证明这项入口契约。使用 [Linux kexec 接收用例](../../../../test-suit/starryos/qemu/linux-kexec/run.sh)
-在同一个 RISC-V QEMU 实例确认 Linux 装载镜像后，Starry 的 PID 1 收到新启动参数并读取新初始内存文件系统。
+冷启动通过不能证明这项入口契约。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs`
+的反汇编契约测试验证 `kernel_entry` 在进入 Rust 前完成 `sstatus.FS` 使能与 `fcsr` 清零；需要端到端手工验证 Linux kexec 交接时，使用 [apps/starry/linux-kexec](../../../../apps/starry/linux-kexec/README.md)。
 
 ### 启动资源和逐处理器状态的所有权
 
@@ -463,7 +463,7 @@ BUSY/TXFF，且 entry/exit 仍增长，先核对重复初始化及发送使能�
 
 ## AArch64 Linux Image 装载范围
 
-AArch64 的 `_head` 必须用 `__kernel_code_end - _head` 填写 Linux `Image` 头的 `image_size`，让内核段覆盖 `.bss`、CPU0 启动栈和页对齐末端。Linux arm64 kexec 把 initrd 放在 `kernel + image_size`；若该字段像基线一样止于 `_edata`，initrd 会落入新内核的 BSS 或启动栈，接收端在建立内存图时冲突。`__kernel_code_end` 由 `platforms/someboot/src/ld/bss.ld` 在 `.bss` 的 CPU0 栈和页对齐之后定义，字段位于 `platforms/someboot/src/arch/aarch64/head.rs`，与 Linux `arch/arm64/kernel/image.h` 的 `_end - _text` 内核大小约定一致。
+AArch64 的 `_head` 必须用 `__kernel_code_end - _head` 填写 Linux `Image` 头的 `image_size`，让内核段覆盖 `.bss`、CPU0 启动栈和页对齐末端。Linux arm64 kexec 把 initrd 放在 `kernel + image_size`；若该字段像基线一样止于 `_edata`，initrd 会落入新内核的 BSS 或启动栈，接收端在建立内存图时冲突。`__kernel_code_end` 由 `platforms/someboot/src/ld/bss.ld` 在 `.bss` 的 CPU0 栈和页对齐之后定义，字段位于 `platforms/someboot/src/arch/aarch64/head.rs`，与 Linux `arch/arm64/kernel/image.h` 的 `_end - _text` 内核大小约定一致。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs` 与 `scripts/axbuild/src/starry/build.rs` 中的 `validate_aarch64_image_artifact()` 自动校验该头部契约。
 
 ## GICv3 ITS 挂起表
 

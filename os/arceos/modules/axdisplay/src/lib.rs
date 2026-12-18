@@ -4,6 +4,7 @@
 
 pub use ax_graphics::{DisplayError, DisplayInfo, render::PixelFormat};
 
+/// Result type for display operations, defaulting to unit on success.
 pub type DisplayResult<T = ()> = Result<T, DisplayError>;
 
 /// Whether the registered device has a CPU-mappable boot framebuffer.

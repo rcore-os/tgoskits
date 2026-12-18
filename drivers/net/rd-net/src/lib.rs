@@ -1,3 +1,9 @@
+//! Portable network-device ownership and queue preparation.
+//!
+//! This crate consumes a portable `NetDevice` and separates its queues,
+//! control endpoints, IRQ endpoints, and DMA buffer pools into runtime-owned
+//! parts before workers or interrupts are started.
+
 #![no_std]
 
 extern crate alloc;
@@ -6,6 +12,7 @@ use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
 use core::alloc::Layout;
 
 use dma_api::{ContiguousBufferPool, DeviceDma, DmaDirection};
+/// Re-exports the portable Ethernet device and queue interfaces used here.
 pub use rdif_eth::*;
 
 fn other_error(message: &'static str) -> NetError {

@@ -27,8 +27,11 @@ use crate::compat::drm::runtime::{
 
 /// Bit positions of `DmaFence::flags`, matching the layout drivers test directly.
 pub const DMA_FENCE_FLAG_INLINE_LOCK_BIT: u32 = 1;
+/// Flag bit indicating that the fence has completed signaling.
 pub const DMA_FENCE_FLAG_SIGNALED_BIT: u32 = 3;
+/// Flag bit indicating that the stored timestamp has been published.
 pub const DMA_FENCE_FLAG_TIMESTAMP_BIT: u32 = 4;
+/// Flag bit indicating that the `enable_signaling` callback completed.
 pub const DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT: u32 = 5;
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;

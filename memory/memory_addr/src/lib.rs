@@ -1,3 +1,5 @@
+//! Architecture-independent memory address types, page iterators, and
+//! alignment helpers.
 #![cfg_attr(not(test), no_std)]
 #![doc = include_str!("../README.md")]
 

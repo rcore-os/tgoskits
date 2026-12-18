@@ -20,14 +20,17 @@ mod placement;
 pub use direct::{NonCacheableDmaOwner, bind_direct};
 pub use placement::DirectPagePlan;
 
+/// DMA operation provider that allocates and maps buffers through [`crate::Klib`].
 pub struct KlibDma;
 
 static DMA: KlibDma = KlibDma;
 
+/// Returns the shared DMA operation provider.
 pub fn op() -> &'static KlibDma {
     &DMA
 }
 
+/// Creates a DMA view for one device using this kernel DMA backend.
 pub fn device(info: DmaDeviceInfo) -> DeviceDma {
     DeviceDma::new(info, op())
 }

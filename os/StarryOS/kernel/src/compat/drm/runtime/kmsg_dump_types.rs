@@ -12,16 +12,23 @@ use core::mem::size_of;
 use crate::compat::drm::runtime::types::ListHead;
 
 #[repr(C)]
+/// Registered kernel-log dumper that receives panic and shutdown notifications.
 pub struct KmsgDumper {
+    /// List linkage in the global registry of kmsg dumpers.
     pub list: ListHead,
+    /// Callback invoked to dump kernel log records for the requested reason.
     pub dump: Option<unsafe extern "C" fn(*mut KmsgDumper, *mut KmsgDumpDetail)>,
+    /// Highest-severity reason for which this dumper requests notification.
     pub max_reason: KmsgDumpReason,
+    /// Whether this dumper is currently linked in the global registry.
     pub registered: bool,
 }
 
+/// Reason indicating why kernel-log dumping was triggered.
 pub type KmsgDumpReason = u32;
 
 #[repr(C)]
+/// Opaque kernel-log snapshot details passed to a `KmsgDumper` callback.
 pub struct KmsgDumpDetail {
     _opaque: [u8; 0],
 }

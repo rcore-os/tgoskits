@@ -16,6 +16,7 @@ use crate::{
     pci::PciIrqLease,
 };
 
+/// Stable name used for NVMe driver registrations and diagnostics.
 pub const DEVICE_NAME: &str = "nvme";
 const DEFAULT_PAGE_SIZE: usize = 0x1000;
 const MAX_MSIX_VECTORS: u16 = 65;

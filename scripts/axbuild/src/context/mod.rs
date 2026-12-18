@@ -249,55 +249,6 @@ impl AppContext {
         result
     }
 
-    /// Runs a QEMU configuration that supplies its own `-kernel` argument
-    /// (for example a Linux image that kexecs into a built guest) while still
-    /// applying `ostool`'s arch detection, timeout, and serial check contract.
-    pub(crate) async fn run_qemu_external_kernel(
-        &mut self,
-        cargo: &Cargo,
-        qemu: QemuConfig,
-    ) -> anyhow::Result<()> {
-        let success_regex = crate::support::qemu_success::configured_success_regex(&qemu);
-        let success_output =
-            crate::support::qemu_success::capture_required_success_output(&success_regex);
-        let stage = StageLog::start(format!(
-            "qemu run external-kernel package={} target={}",
-            cargo.package, cargo.target
-        ));
-        let _path_guard = self.scoped_qemu_path(cargo)?;
-        let output_capture = success_output
-            .as_ref()
-            .map(|output| {
-                crate::support::qemu_output_capture::QemuOutputCaptureGuard::install(Some(
-                    output.clone(),
-                ))
-            })
-            .transpose()
-            .context("failed to install QEMU output capture")?;
-        let mut invocation = Self::new_invocation(&self.workspace, self.debug)
-            .context("failed to initialize ostool invocation for external kernel")?;
-        reject_raw_target_dir_args(cargo)?;
-        ostool_build::activate_build_config(
-            &mut invocation,
-            &BuildConfig {
-                system: BuildSystem::Cargo(Box::new(cargo.clone())),
-                ..Default::default()
-            },
-            self.build_config_path.as_deref(),
-        )?;
-        let result =
-            ostool_qemu::run_qemu(&mut invocation, &qemu, RunQemuOptions { dtb_dump: false }).await;
-        drop(output_capture);
-        let result = crate::support::qemu_success::verify_qemu_success_contract(
-            result,
-            success_output.as_ref(),
-        );
-        if result.is_ok() {
-            stage.done();
-        }
-        result
-    }
-
     async fn run_qemu_captured(
         &mut self,
         cargo: &Cargo,

@@ -12,19 +12,29 @@ use core::mem::{align_of, size_of};
 use crate::compat::drm::{display::property_types::DrmProperty, runtime::types::Kref};
 
 #[repr(C, align(8))]
+/// Base reference-counted object embedded in user-visible DRM entities.
 #[derive(Default)]
 pub struct DrmModeObject {
+    /// Unique object identifier exposed through the DRM UAPI.
     pub id: u32,
+    /// DRM object type discriminator (`DRM_MODE_OBJECT_*`).
     pub r#type: u32,
+    /// Attached property descriptors and current values, or null if none exist.
     pub properties: *mut DrmObjectProperties,
+    /// Reference count controlling the lifetime of this object.
     pub refcount: Kref,
+    /// Optional callback run when the final reference is dropped.
     pub free_cb: Option<unsafe extern "C" fn(*mut Kref)>,
 }
 
 #[repr(C)]
+/// Fixed-capacity property storage attached to a DRM mode object.
 pub struct DrmObjectProperties {
+    /// Number of populated entries in `properties` and `values`.
     pub count: i32,
+    /// Property descriptors corresponding by index to `values`.
     pub properties: [*mut DrmProperty; 64],
+    /// Current 64-bit values for the corresponding property descriptors.
     pub values: [u64; 64],
 }
 

@@ -17,11 +17,22 @@ pub mod ep;
 #[cfg(any(kmod, umod))]
 pub mod transfer;
 
+/// Event reported after the controller interrupt handler drains a work batch.
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// No pending controller event was available.
     Nothing,
-    PortChange { port: u8 },
-    TransferActivity { count: usize },
+    /// A root-hub port changed state.
+    PortChange {
+        /// Changed port identifier, or `0` when the backend reports an aggregate change.
+        port: u8,
+    },
+    /// Endpoint transfers completed or reported completion status.
+    TransferActivity {
+        /// Number of coalesced completion notifications represented by this event.
+        count: usize,
+    },
+    /// The controller stopped or reported no actionable port or transfer event.
     Stopped,
 }
 

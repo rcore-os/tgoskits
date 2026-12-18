@@ -1,3 +1,5 @@
+//! Scheduler, CPU topology, and wait-notify capabilities for block I/O.
+
 use alloc::{boxed::Box, string::String, sync::Arc};
 use core::{
     sync::atomic::{AtomicBool, Ordering},
@@ -93,6 +95,10 @@ pub fn has_runtime_ops() -> bool {
 }
 
 #[cfg(any(test, feature = "host-test"))]
+/// Installs the host-test runtime and time providers for block I/O tests.
+///
+/// The test runtime remains active process-wide until replaced. The time
+/// provider is installed only if no provider was previously registered.
 pub fn install_test_runtime_ops() {
     set_runtime_ops(&tests::TEST_RUNTIME_OPS);
     crate::os::time::set_time_provider(&tests::TEST_TIME_PROVIDER);
@@ -108,6 +114,7 @@ pub fn test_can_block(can_block: bool) -> TestCanBlockGuard {
 }
 
 #[cfg(any(test, feature = "host-test"))]
+/// Restores the previous blocking capability when dropped.
 pub struct TestCanBlockGuard {
     previous: bool,
 }
@@ -120,11 +127,13 @@ impl Drop for TestCanBlockGuard {
 }
 
 #[cfg(any(test, feature = "host-test"))]
+/// Resets the host-test timeout-wait counter to zero.
 pub fn reset_test_wait_timeout_count() {
     tests::TEST_WAIT_TIMEOUTS.store(0, Ordering::Relaxed);
 }
 
 #[cfg(any(test, feature = "host-test"))]
+/// Returns the number of timeout waits observed by the host-test runtime.
 pub fn test_wait_timeout_count() -> usize {
     tests::TEST_WAIT_TIMEOUTS.load(Ordering::Relaxed)
 }

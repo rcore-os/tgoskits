@@ -8,10 +8,14 @@ use dma_api::DeviceDma;
 
 use crate::{RknpuError, ioctrl::RknpuMemSync};
 
+/// Resolved CPU and device view of one GEM handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GemBufferInfo {
+    /// CPU-visible virtual base address of the buffer.
     pub obj_addr: usize,
+    /// Device-visible DMA or physical base address of the buffer.
     pub dma_addr: u64,
+    /// Buffer length in bytes.
     pub size: usize,
 }
 
@@ -140,6 +144,7 @@ pub unsafe trait GemImport: Any + Send + Sync {
     fn sync_cpu(&self, end: bool);
 }
 
+/// Device-wide registry of owned and imported GEM buffers.
 pub struct GemPool {
     dma: DeviceDma,
     pool: BTreeMap<u32, Arc<dyn GemImport>>,
@@ -148,6 +153,7 @@ pub struct GemPool {
 }
 
 impl GemPool {
+    /// Creates an empty GEM pool backed by `dma` with per-device quotas.
     pub fn new(dma: DeviceDma) -> Self {
         GemPool {
             dma,
@@ -188,10 +194,18 @@ impl GemPool {
         Ok(active.into_values().collect())
     }
 
+    /// Looks up `handle` and returns its addresses and size.
+    ///
+    /// Returns `None` when the handle is not registered or has been destroyed.
     pub fn get_buffer_info(&self, handle: u32) -> Option<GemBufferInfo> {
         self.pool.get(&handle).map(|buffer| buffer.info())
     }
 
+    /// A lifetime retainer for the buffer backing `handle`. Cloning the returned
+    /// `Arc` keeps the physical pages alive independent of the pool, so a mapping
+    /// (card1 `mmap` / PRIME export) can outlive a `destroy` without dangling.
+    ///
+    /// Returns `None` when the handle is not registered or has been destroyed.
     pub fn buffer_retainer(&self, handle: u32) -> Option<Arc<dyn Any + Send + Sync>> {
         Some(self.pool.get(&handle)?.clone())
     }
@@ -208,6 +222,15 @@ impl GemPool {
             .map(|info| (info.obj_addr, info.size))
     }
 
+    /// Synchronizes a byte range of the GEM buffer containing `args.obj_addr`.
+    ///
+    /// `args.offset` is added to the offset of `args.obj_addr` within its
+    /// buffer. A zero `args.size` selects the remainder of that buffer. Flag
+    /// bit 0 prepares the range for device access and bit 1 completes device
+    /// writes for CPU access; imported buffers are coherent and require no
+    /// cache maintenance. Returns [`RknpuError::InvalidHandle`] when no buffer
+    /// contains `args.obj_addr`, or [`RknpuError::InvalidParameter`] for owned
+    /// buffers when the resolved range is out of bounds.
     pub fn sync(&mut self, args: &mut RknpuMemSync) -> Result<(), RknpuError> {
         const RKNPU_MEM_SYNC_TO_DEVICE: u32 = 1 << 0;
         const RKNPU_MEM_SYNC_FROM_DEVICE: u32 = 1 << 1;
@@ -238,6 +261,9 @@ impl GemPool {
         Err(RknpuError::InvalidHandle)
     }
 
+    /// Removes `handle` from the pool; destroying an unknown handle is a no-op.
+    ///
+    /// Owned backing remains alive while a mapping or retainer still pins it.
     pub fn destroy(&mut self, handle: u32) {
         self.pool.remove(&handle);
     }

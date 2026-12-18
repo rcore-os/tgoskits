@@ -1,3 +1,5 @@
+//! Symmetric multiprocessing startup and per-CPU metadata management.
+
 use core::{alloc::Layout, mem::size_of};
 
 use crate::{
@@ -161,17 +163,23 @@ pub(crate) fn finalize_secondary_boot_metadata() -> bool {
 
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
+/// Architecture-neutral per-CPU metadata published for boot and runtime use.
 pub struct PerCpuMeta {
+    /// Physical address of the top of this CPU's boot stack.
     pub stack_top: usize,
     /// The hardware ID of the CPU, e.g. hart id in RISC-V or MPIDR in ARM
     pub cpu_id: usize,
     /// The logical index of the CPU, assigned by the bootloader or determined by the OS
     pub cpu_idx: usize,
 
+    /// Virtual address corresponding to `stack_top`.
     pub stack_top_virt: usize,
+    /// Virtual address of the common secondary-CPU entry point.
     pub entry_virt: usize,
 
+    /// Physical address of the boot page-table root used by secondary CPUs.
     pub boot_table_paddr: usize,
+    /// Physical address of the primary kernel page-table root.
     pub primary_table_paddr: usize,
     /// Immutable boot capacity in the Linux 0..=1024 scale.
     pub capacity: u16,
@@ -214,10 +222,12 @@ pub(crate) fn cpu_area_virtual_region() -> core::ops::Range<usize> {
     start as usize..end as usize
 }
 
+/// Iterates over all published per-CPU metadata records in logical CPU order.
 pub fn cpu_meta_list() -> impl Iterator<Item = PerCpuMeta> {
     CpuMetaIter { next: 0 }
 }
 
+/// Returns the published metadata for logical CPU `idx`, if allocated.
 pub fn cpu_meta(idx: usize) -> Option<PerCpuMeta> {
     if idx >= runtime_cpu_count() {
         return None;
@@ -279,6 +289,10 @@ pub(crate) fn cpu_area_phys(idx: usize) -> Option<usize> {
     layout::cpu_area_phys(idx)
 }
 
+/// Returns a virtual pointer to the reserved CPU-local data area for `idx`.
+///
+/// Returns `None` before CPU areas are allocated or when `idx` is out of
+/// range.
 pub fn percpu_data_ptr(idx: usize) -> Option<*mut u8> {
     cpu_area_phys(idx).map(cpu_area_phys_to_virt)
 }
@@ -338,12 +352,18 @@ pub fn early_current_hart_id() -> usize {
     Arch::cpu_current_hartid()
 }
 
+/// Returns the logical index of the calling CPU from the early boot register
+/// convention.
+///
+/// Panics if the current hardware ID is absent from the discovered CPU list.
 pub fn early_current_cpu_idx() -> usize {
     let hart_id = early_current_hart_id();
     cpu_id_to_idx(hart_id)
         .unwrap_or_else(|| panic!("Current CPU hart id {hart_id:#x} not found in CPU list"))
 }
 
+/// Returns the logical index of the calling CPU, or `None` if its hardware ID
+/// is not present in the discovered CPU list.
 pub fn try_early_cpu_idx() -> Option<usize> {
     cpu_id_to_idx(early_current_hart_id())
 }
@@ -405,16 +425,30 @@ where
     }
 }
 
+/// Maps a firmware hardware CPU ID to its dense logical CPU index.
+///
+/// Uses published per-CPU metadata after CPU startup is finalized and falls
+/// back to firmware CPU enumeration before publication. Returns `None` when
+/// the hardware ID is unknown or published metadata is inconsistent.
 pub fn cpu_id_to_idx(hardware_id: usize) -> Option<usize> {
     let runtime_count = runtime_cpu_count();
     cpu_id_to_idx_from_sources(hardware_id, runtime_count, cpu_meta_slot, __cpu_id_list)
 }
 
+/// Maps a dense logical CPU index to its firmware hardware CPU ID.
+///
+/// Uses published per-CPU metadata when available and firmware enumeration
+/// before publication. Returns `None` for an out-of-range index or
+/// inconsistent metadata.
 pub fn cpu_idx_to_id(cpu_index: usize) -> Option<usize> {
     let runtime_count = runtime_cpu_count();
     cpu_idx_to_id_from_sources(cpu_index, runtime_count, cpu_meta_slot, __cpu_id_list)
 }
 
+/// Returns the number of CPUs discovered by the boot runtime.
+///
+/// Returns the published runtime slot count once available; otherwise it
+/// counts the firmware-enumerated CPU list.
 pub fn cpu_count() -> usize {
     let runtime_count = runtime_cpu_count();
     cpu_count_from_sources(runtime_count, __cpu_id_list)

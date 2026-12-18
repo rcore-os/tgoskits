@@ -31,18 +31,23 @@ fn copy_rect(r: &DrmRect) -> DrmRect {
 
 // upstream: include/drm/drm_rect.h drm_rect_width()
 #[inline]
+/// Returns the rectangle width `x2 - x1` in pixels; may be negative for an inverted
+/// rectangle.
 pub fn drm_rect_width(r: &DrmRect) -> i32 {
     r.x2 - r.x1
 }
 
 // upstream: include/drm/drm_rect.h drm_rect_height()
 #[inline]
+/// Returns the rectangle height `y2 - y1` in pixels; may be negative for an inverted
+/// rectangle.
 pub fn drm_rect_height(r: &DrmRect) -> i32 {
     r.y2 - r.y1
 }
 
 // upstream: include/drm/drm_rect.h drm_rect_visible()
 #[inline]
+/// Returns `true` when both rectangle width and height are positive.
 pub fn drm_rect_visible(r: &DrmRect) -> bool {
     drm_rect_width(r) > 0 && drm_rect_height(r) > 0
 }

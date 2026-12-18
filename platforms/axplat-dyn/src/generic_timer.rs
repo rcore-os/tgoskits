@@ -189,6 +189,14 @@ fn resume_oneshot(
     resume_interval(interval);
 }
 
+/// Initializes the wall-clock offset from a firmware epoch time.
+///
+/// `epoch_time_nanos` is the current Unix time in nanoseconds. The first
+/// successful call records the offset between that time and the boot timer;
+/// later calls leave the existing offset unchanged.
+///
+/// Returns `true` if this call installed the offset, or `false` if it was
+/// already initialized.
 pub fn try_init_epoch_offset(epoch_time_nanos: u64) -> bool {
     let boot_offset = epoch_time_nanos.saturating_sub(ticks_to_nanos(current_ticks()));
     EPOCH_OFFSET_NANOS
