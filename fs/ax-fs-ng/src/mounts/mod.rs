@@ -16,11 +16,10 @@ struct Entry {
     owner: Option<Filesystem>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Active,
-    Preparing,
-    Draining,
+    ShuttingDown,
     Retry,
     Closed,
 }
@@ -111,47 +110,71 @@ impl MountRegistry {
         Ok(Publication(self))
     }
 
-    pub(crate) fn shutdown(&self, prepare: impl FnOnce() -> VfsResult<()>) -> VfsResult<()> {
+    pub(crate) fn prepare_shutdown(
+        &self,
+        prepare: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<FilesystemShutdown<'_>> {
         let mut state = self.0.lock();
-        match state.phase {
-            Phase::Closed => return Ok(()),
-            // A publisher can itself call into the filesystem. Do not wait
-            // for it or report success against an incomplete snapshot.
-            Phase::Active if state.publishing == 0 => {
-                state.phase = Phase::Preparing;
-                drop(state);
-                if let Err(error) = prepare() {
-                    self.0.lock().phase = Phase::Active;
-                    return Err(error);
-                }
-                state = self.0.lock();
-            }
-            Phase::Retry => {}
-            _ => return Err(VfsError::ResourceBusy),
+        // A publisher can itself call into the filesystem. Do not wait for
+        // it or report success against an incomplete snapshot.
+        if state.publishing != 0 || state.phase == Phase::ShuttingDown {
+            return Err(VfsError::ResourceBusy);
         }
-        state.phase = Phase::Draining;
-        let mut pending = core::mem::take(&mut state.filesystems);
+        let shutdown = FilesystemShutdown {
+            registry: self,
+            pending: core::mem::take(&mut state.filesystems),
+            restore: core::mem::replace(&mut state.phase, Phase::ShuttingDown),
+        };
         drop(state);
+        if shutdown.restore == Phase::Active {
+            prepare()?;
+        }
+        Ok(shutdown)
+    }
 
+    pub(crate) fn shutdown(&self, prepare: impl FnOnce() -> VfsResult<()>) -> VfsResult<()> {
+        self.prepare_shutdown(prepare)?.commit()
+    }
+}
+
+/// Exclusive reservation for a filesystem shutdown. Dropping it before
+/// commit restores the previous mount admission state without closing a backend.
+#[must_use = "dropping the reservation cancels filesystem shutdown"]
+pub struct FilesystemShutdown<'a> {
+    registry: &'a MountRegistry,
+    pending: Vec<Entry>,
+    restore: Phase,
+}
+
+impl FilesystemShutdown<'_> {
+    /// Drains and closes live filesystems in reverse registration order.
+    /// Keep workers, devices and IRQs available until this returns success.
+    /// On error, some filesystems may already be closed. Do not resume users
+    /// or stop devices; a retry starts at the failed filesystem.
+    pub fn commit(mut self) -> VfsResult<()> {
+        self.restore = Phase::Retry;
         // Even a failed weak upgrade can run a final backend destructor.
-        for entry in &mut pending {
+        for entry in &mut self.pending {
             if entry.owner.is_none() {
                 entry.owner = entry.weak.upgrade();
             }
         }
-        while let Some(entry) = pending.last() {
-            if let Some(fs) = &entry.owner
-                && let Err(error) = fs.shutdown()
-            {
-                let mut state = self.0.lock();
-                state.filesystems = pending;
-                state.phase = Phase::Retry;
-                return Err(error);
+        while let Some(entry) = self.pending.last() {
+            if let Some(fs) = &entry.owner {
+                fs.shutdown()?;
             }
-            pending.pop();
+            self.pending.pop();
         }
-        self.0.lock().phase = Phase::Closed;
+        self.restore = Phase::Closed;
         Ok(())
+    }
+}
+
+impl Drop for FilesystemShutdown<'_> {
+    fn drop(&mut self) {
+        let mut state = self.registry.0.lock();
+        state.filesystems = core::mem::take(&mut self.pending);
+        state.phase = self.restore;
     }
 }
 

@@ -43,6 +43,11 @@ fn shutdown_pins_failed_and_unvisited_owners_and_never_retries_closed_children()
         .fail
         .store(false, Ordering::Release);
 
+    let retry = registry
+        .prepare_shutdown(|| panic!("retry flushed a closed child"))
+        .unwrap();
+    drop(retry);
+    assert!(matches!(registry.begin(), Err(VfsError::ResourceBusy)));
     registry
         .shutdown(|| panic!("retry touched closed children"))
         .unwrap();
@@ -86,7 +91,17 @@ fn publication_excludes_shutdown_and_preparation_excludes_real_mounts() {
     let publication = registry.begin().unwrap();
     publication.retain(&late);
     drop(publication);
-    registry.shutdown(|| Ok(())).unwrap();
+    let reserved = registry.prepare_shutdown(|| Ok(())).unwrap();
+    reject();
+    assert_eq!(registry.shutdown(|| Ok(())), Err(VfsError::ResourceBusy));
+    drop(reserved);
+    assert!(calls.lock().unwrap().is_empty());
+    drop(registry.begin().unwrap());
+    registry
+        .prepare_shutdown(|| Ok(()))
+        .unwrap()
+        .commit()
+        .unwrap();
     reject();
     assert_eq!(*calls.lock().unwrap(), ["late"]);
 }

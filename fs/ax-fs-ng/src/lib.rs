@@ -53,6 +53,10 @@ pub use error::block_error_to_vfs_error;
 pub(crate) use error::{BlockError, BlockResult, io_error_to_vfs_error, vfs_error_to_io_error};
 #[cfg(feature = "vfs")]
 pub use highlevel::*;
+pub use mounts::FilesystemShutdown;
+/// Filesystem construction and high-level VFS entry points.
+///
+/// This module is available only with the `vfs` feature.
 #[cfg(feature = "vfs")]
 pub mod vfs {
     /// Create a filesystem from an owned file source.
@@ -100,6 +104,14 @@ fn finish_filesystem_init(fs: axfs_ng_vfs::Filesystem, source: &str) {
 pub fn filesystem_domain() -> &'static Arc<VfsDomain> {
     static DOMAIN: OnceLock<Arc<VfsDomain>> = OnceLock::new();
     DOMAIN.call_once(|| VfsDomain::with_mount_admission(Some(mounts::registry().clone())))
+}
+
+/// Reserves the mount set and flushes cached files before a terminal transition.
+/// Stop external producers first, as for [`shutdown_filesystems`]. This may
+/// block. A cache error or cancellation leaves active mounts available; no
+/// backend closes until [`FilesystemShutdown::commit`].
+pub fn prepare_filesystem_shutdown() -> VfsResult<FilesystemShutdown<'static>> {
+    mounts::registry().prepare_shutdown(prepare_shutdown)
 }
 
 /// Shuts down this runtime's filesystems in reverse dependency order.

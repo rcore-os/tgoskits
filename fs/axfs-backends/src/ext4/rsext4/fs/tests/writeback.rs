@@ -252,6 +252,49 @@ fn cached_write_guard_releases_admission_on_an_error_return() {
 }
 
 #[test]
+fn shutdown_waits_for_an_admitted_journal_flush_before_unmount() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    ax_block::os::task::install_test_runtime_ops();
+    let (filesystem, root, _) = super::sync_policy::background_mount();
+    root.create(
+        "pending",
+        CreateSpec::Regular,
+        CreateAttr::new(NodePermission::default(), 0, 0),
+    )
+    .unwrap();
+    let (entered, flushing) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let writer = filesystem.clone();
+    let flush = thread::spawn(move || {
+        let probe = super::namespace::watch_flush(move || {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        });
+        writer.sync_to_disk().unwrap();
+        probe.finish();
+    });
+    flushing.recv_timeout(Duration::from_secs(5)).unwrap();
+    // The device cannot complete the outstanding flush until shutdown has
+    // actually registered a waiter, with operation admission already closed.
+    let closing = Arc::downgrade(&filesystem);
+    filesystem.admission.on_drain_wait(move || {
+        let closing = closing.upgrade().unwrap();
+        assert!(!closing.lock().shutdown_attempted);
+        assert!(matches!(
+            closing.admit_operation(),
+            Err(VfsError::ResourceBusy)
+        ));
+        release.send(()).unwrap();
+    });
+    filesystem.shutdown().unwrap();
+    flush.join().unwrap();
+    assert!(filesystem.lock().shutdown_attempted);
+    assert_eq!(filesystem.sync_to_disk(), Err(VfsError::ResourceBusy));
+}
+
+#[test]
 fn shutdown_flushes_cached_pages_before_closing_internal_inode_writes() {
     with_test_page_provider(true, |_| {
         let (backend, _) = test_filesystem(false);

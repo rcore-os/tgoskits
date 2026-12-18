@@ -154,6 +154,11 @@ impl Admission {
     }
 
     #[cfg(test)]
+    pub(super) fn on_drain_wait(&self, release: impl FnOnce() + Send + 'static) {
+        self.changed.set_waiting_hook(release);
+    }
+
+    #[cfg(test)]
     pub(super) fn active_count(&self) -> usize {
         self.state.lock_irqsave().active
     }
