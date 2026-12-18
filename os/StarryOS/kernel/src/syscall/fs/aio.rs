@@ -906,10 +906,55 @@ fn execute_read(
         };
         return Ok(read as isize);
     }
+    if file.is_tty() {
+        // The pty master (and any tty without a line-discipline policy) is
+        // still a tty read in Linux: `aio_read` runs the same `read_iter` for
+        // master and slave (tty_fops are shared), so a blocking request must
+        // wait for input or close instead of completing early from one
+        // non-blocking attempt that reports EAGAIN.
+        return read_raw_tty_aio(context, file, offset, dst);
+    }
     let mut data = vec![0; dst.len];
     let read = file.inner().read_at(&mut data[..], offset)?;
     write_user_segments(&context.aspace, dst, &data[..read])?;
     Ok(read as isize)
+}
+
+// Execute a blocking read on a raw tty (pty master): sleep on the device's
+// input readiness until the passive queue yields bytes or the peer closes.
+//
+// The destination is the submitter's captured segments (see `execute_read`);
+// `read_at` drains whatever is readable into them in one pass and reports
+// `WouldBlock` only when the queue is empty, which is the signal to wait
+// again. A raw stream has no VTIME, so the request carries no deadline;
+// `wait_tty_read` still aborts when the AIO context is destroyed. This is
+// the master half of Linux's shared `tty_read` read_iter.
+fn read_raw_tty_aio(
+    context: &AioContext,
+    file: &Arc<File>,
+    offset: u64,
+    dst: &UserBuffer,
+) -> StarryResult<isize> {
+    let mut user_dst = AioUserDst {
+        aspace: &context.aspace,
+        segments: &dst.segments,
+        offset: 0,
+    };
+    if ax_io::IoBufMut::remaining_mut(&user_dst) == 0 {
+        return Ok(0);
+    }
+    if file.nonblocking() {
+        return Ok(file.inner().read_at(&mut user_dst, offset)? as isize);
+    }
+    match wait_tty_read(context, file, None, || {
+        Ok(file.inner().read_at(&mut user_dst, offset)?)
+    }) {
+        TtyWait::Ready(result) => Ok(result? as isize),
+        // A request without a deadline cannot time out; never panic if that
+        // ever changes.
+        TtyWait::TimedOut => Err(StarryError::WouldBlock),
+        TtyWait::Interrupted => Err(StarryError::Interrupted),
+    }
 }
 
 // Execute a positioned write to a regular file or memfd.
