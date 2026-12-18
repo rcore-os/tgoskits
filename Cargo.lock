@@ -371,6 +371,7 @@ dependencies = [
  "ax-fs-ng",
  "ax-hal",
  "ax-std",
+ "some-serial",
  "someboot",
 ]
 
