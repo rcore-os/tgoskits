@@ -582,8 +582,48 @@ impl Drop for EpollInner {
 }
 
 impl EpollInner {
+    /// Reports whether at least one queued interest is still ready.
+    ///
+    /// A queued entry can go stale without an epoll_wait cycle: a direct
+    /// read() of the watched file drains the pending data, but the interest
+    /// stays in the ready queue until epoll_wait consumes it.  Polling the
+    /// epoll fd directly (or through a nested epoll) must not report
+    /// readiness for such an entry, so re-poll each queued interest and only
+    /// report readiness that still matches its subscription (issue #3422).
     pub(super) fn has_ready_events(&self) -> bool {
-        !self.ready_queue.lock_irqsave().is_empty() || self.overflow_ready.load(Ordering::Acquire)
+        if self.overflow_ready.load(Ordering::Acquire) {
+            return true;
+        }
+        let len = {
+            let queue = self.ready_queue.lock_irqsave();
+            if queue.is_empty() {
+                return false;
+            }
+            queue.len()
+        };
+        let mut entries: Vec<Weak<EpollInterest>> = Vec::new();
+        if entries.try_reserve(len).is_err() {
+            // Cannot snapshot the queue; fall back to the conservative check.
+            return true;
+        }
+        {
+            let queue = self.ready_queue.lock_irqsave();
+            for entry in queue.iter().take(len) {
+                entries.push(entry.clone());
+            }
+        }
+        entries.into_iter().any(|weak| {
+            let Some(interest) = weak.upgrade() else {
+                return false;
+            };
+            if !interest.is_enabled() {
+                return false;
+            }
+            let Some(file) = interest.key.get_file() else {
+                return false;
+            };
+            !match_ready_events(file.poll(), interest.event.events).is_empty()
+        })
     }
 
     pub(super) unsafe fn register_shared_poll_waiter(&self, sink: &mut dyn SharedRegistrationSink) {
