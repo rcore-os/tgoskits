@@ -79,7 +79,8 @@ impl NodeOps for Inode {
     }
 
     fn flags(&self) -> NodeFlags {
-        NodeFlags::BLOCKING
+        // rsext4 updates mtime/ctime synchronously on direct inode writes.
+        NodeFlags::BLOCKING | NodeFlags::SYNCHRONOUS_MTIME
     }
 
     fn writeback_policy(&self) -> VfsResult<WritebackPolicy> {

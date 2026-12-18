@@ -454,5 +454,39 @@ fn ext4_implicit_read_keeps_ctime_and_write_only_keeps_atime() {
         assert_eq!(after_write.atime, before_write.atime);
         assert_ne!(after_write.mtime, before_write.mtime);
         assert!(after_write.ctime > before_write.ctime);
+
+        let direct_loc = root
+            .create("direct-target", CreateSpec::Regular, attr)
+            .unwrap();
+        direct_loc
+            .update_metadata(MetadataUpdate {
+                atime: Some(baseline_time),
+                mtime: Some(baseline_time),
+                ..Default::default()
+            })
+            .unwrap();
+        let before_direct = direct_loc.metadata().unwrap();
+
+        clock_secs.store(1_800_000_020, Ordering::Release);
+        let direct_writer = OpenOptions::new()
+            .write(true)
+            .direct(true)
+            .open_loc(direct_loc.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        assert_eq!(direct_writer.write_at(b"direct!".as_slice(), 0).unwrap(), 7);
+        let during_direct = direct_loc.metadata().unwrap();
+        assert_eq!(during_direct.atime, before_direct.atime);
+        assert_eq!(during_direct.mtime, Duration::from_secs(1_800_000_020));
+        assert_eq!(during_direct.ctime, Duration::from_secs(1_800_000_020));
+
+        // Closing an O_DIRECT handle must preserve synchronous write timestamps.
+        clock_secs.store(1_800_000_030, Ordering::Release);
+        drop(direct_writer);
+        let after_direct_drop = direct_loc.metadata().unwrap();
+        assert_eq!(after_direct_drop.atime, before_direct.atime);
+        assert_eq!(after_direct_drop.mtime, during_direct.mtime);
+        assert_eq!(after_direct_drop.ctime, during_direct.ctime);
     });
 }

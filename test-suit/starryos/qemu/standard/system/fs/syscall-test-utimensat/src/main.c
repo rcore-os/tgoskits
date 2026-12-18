@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <errno.h>
 
+#include "../../realtime_clock.h"
 #include "test_framework.h"
 
 #define TMPFILE  "/tmp/test-utimensat-file"
@@ -466,18 +467,6 @@ void test_ebadf(void)
 	CHECK_ERR(utimensat(badfd, "relative/path", ts, 0), EBADF, "EBADF");
 
 	TEST_DONE();
-}
-
-/* Advance the guest clock past the one-second timestamp granularity of stat(2). */
-static void advance_realtime_clock(long delta_sec)
-{
-	struct timespec now;
-
-	CHECK_RET(syscall(SYS_clock_gettime, CLOCK_REALTIME, &now), 0,
-		  "clock_gettime");
-	now.tv_sec += delta_sec;
-	CHECK_RET(syscall(SYS_clock_settime, CLOCK_REALTIME, &now), 0,
-		  "clock_settime");
 }
 
 static struct stat path_status(const char *path)

@@ -11,6 +11,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../../realtime_clock.h"
+
 #define FSOPEN_CLOEXEC 0x00000001
 #define FSCONFIG_SET_STRING 1
 #define FSCONFIG_CMD_CREATE 6
@@ -28,14 +30,6 @@ static void require(int condition, const char *operation)
         fprintf(stderr, "FAIL: %s: %s\n", operation, strerror(errno));
         exit(1);
     }
-}
-
-static void advance_realtime_clock(long delta_sec)
-{
-    struct timespec now;
-    require(syscall(SYS_clock_gettime, CLOCK_REALTIME, &now) == 0, "clock_gettime");
-    now.tv_sec += delta_sec;
-    require(syscall(SYS_clock_settime, CLOCK_REALTIME, &now) == 0, "clock_settime");
 }
 
 static void check_mount(const char *path)

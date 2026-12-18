@@ -135,7 +135,10 @@ impl CacheIo {
             self.shared.update_len_max(end);
             self.shared.publish_mapping_epoch(next_epoch);
         }
-        Ok(extended)
+        // Even a non-extending allocation modifies the file's allocation state
+        // and must refresh in-memory timestamps on success; `extended` only
+        // gates EOF growth and mapping-epoch publication.
+        Ok(true)
     }
 
     /// Applies a mapping-changing range operation without allowing cached
@@ -623,13 +626,14 @@ impl CacheIo {
 
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
-        self.finish_in_memory_mutation(self.set_len_tracked(len)?)
+        self.set_len_tracked(len)?;
+        self.finish_in_memory_mutation(true)
     }
 
-    fn set_len_tracked(&self, len: u64) -> VfsResult<bool> {
+    fn set_len_tracked(&self, len: u64) -> VfsResult<()> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         let file = &self.file;
-        let changed = loop {
+        loop {
             let observed_len = self.shared.len();
             // Reserve the infallible publication value before callbacks,
             // cache removal, zeroing, or backing-file mutation.  In
@@ -770,7 +774,7 @@ impl CacheIo {
                     self.finish_prepared_page(prepared);
                 }
                 drop(io);
-                break true;
+                return Ok(());
             }
 
             if len < old_len {
@@ -848,14 +852,13 @@ impl CacheIo {
                 if let Some(retired) = retired_pages {
                     retired.retire_invalidated();
                 }
-                break true;
+                return Ok(());
             }
 
             self.resize_backing(len)?;
             self.shared.set_len(len);
             drop(io);
-            break false;
-        };
-        Ok(changed)
+            return Ok(());
+        }
     }
 }

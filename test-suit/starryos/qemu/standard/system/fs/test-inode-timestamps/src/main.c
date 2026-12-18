@@ -11,10 +11,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../../realtime_clock.h"
+
 #define TMPFILE  "/tmp/test-inode-ts-file"
 #define TMPFILE2 "/tmp/test-inode-ts-file2"
 #define EXT4DIR  "/var/tmp"
 #define EXT4FILE "/var/tmp/test-inode-ts-ext4"
+#define EXT4DIRECTFILE "/var/tmp/test-inode-ts-ext4-direct"
 #define EXT4_SUPER_MAGIC 0xEF53U
 
 #ifndef UTIME_NOW
@@ -82,16 +85,6 @@ static int timespec_gt(struct timespec a, struct timespec b)
 {
 	return a.tv_sec > b.tv_sec ||
 	       (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec);
-}
-
-static void advance_realtime_clock(long delta_sec)
-{
-	struct timespec now;
-	CHECK_RET(syscall(SYS_clock_gettime, CLOCK_REALTIME, &now), 0,
-		  "clock_gettime");
-	now.tv_sec += delta_sec;
-	CHECK_RET(syscall(SYS_clock_settime, CLOCK_REALTIME, &now), 0,
-		  "clock_settime");
 }
 
 static int sys_open_at(const char *path, int flags, mode_t mode)
@@ -198,13 +191,41 @@ static void test_fallocate_and_truncate_timestamps(void)
 	struct stat t0 = fd_status(fd);
 
 	advance_realtime_clock(2);
+	CHECK_RET(syscall(SYS_fallocate, fd, 0, (off_t)0, (off_t)1), 0,
+		  "fallocate non-extending");
+	struct stat t_non_ext = fd_status(fd);
+	CHECK(t_non_ext.st_size == 6, "fallocate non-extending size mismatch");
+	char verify_buf[8] = { 0 };
+	CHECK_RET(syscall(SYS_pread64, fd, verify_buf, 6, (off_t)0), 6,
+		  "pread64 after non-extending fallocate");
+	CHECK(memcmp(verify_buf, "abcdef", 6) == 0,
+	      "fallocate non-extending corrupted data");
+	CHECK(timespec_gt(t_non_ext.st_mtim, t0.st_mtim),
+	      "fallocate non-extending did not advance mtime");
+	CHECK(timespec_gt(t_non_ext.st_ctim, t0.st_ctim),
+	      "fallocate non-extending did not advance ctime");
+
+	advance_realtime_clock(2);
+	errno = 0;
+	long keep_ret = syscall(SYS_fallocate, fd, FALLOC_FL_KEEP_SIZE,
+				(off_t)0, (off_t)16);
+	CHECK(keep_ret == -1 && errno == EOPNOTSUPP,
+	      "fallocate keep size should fail with EOPNOTSUPP");
+	struct stat t_keep = fd_status(fd);
+	CHECK(t_keep.st_size == 6, "unsupported fallocate changed size");
+	CHECK(timespec_eq(t_keep.st_mtim, t_non_ext.st_mtim),
+	      "unsupported fallocate changed mtime");
+	CHECK(timespec_eq(t_keep.st_ctim, t_non_ext.st_ctim),
+	      "unsupported fallocate changed ctime");
+
+	advance_realtime_clock(2);
 	CHECK_RET(syscall(SYS_fallocate, fd, 0, (off_t)0, (off_t)64), 0,
 		  "fallocate extend size");
 	struct stat t1 = fd_status(fd);
 	CHECK(t1.st_size == 64, "fallocate extend size mismatch");
-	CHECK(timespec_gt(t1.st_mtim, t0.st_mtim),
+	CHECK(timespec_gt(t1.st_mtim, t_non_ext.st_mtim),
 	      "fallocate extend did not advance mtime");
-	CHECK(timespec_gt(t1.st_ctim, t0.st_ctim),
+	CHECK(timespec_gt(t1.st_ctim, t_non_ext.st_ctim),
 	      "fallocate extend did not advance ctime");
 
 	advance_realtime_clock(2);
@@ -236,25 +257,81 @@ static void test_fallocate_and_truncate_timestamps(void)
 	      "ftruncate did not advance mtime");
 	CHECK(timespec_gt(t4.st_ctim, t3.st_ctim),
 	      "ftruncate did not advance ctime");
+
+	CHECK_RET(syscall(SYS_pwrite64, fd, "abcd", 4, (off_t)0), 4,
+		  "seed 4-byte contents before equal-length ftruncate");
+	struct stat t_pre_eq = fd_status(fd);
+	advance_realtime_clock(2);
+	CHECK_RET(syscall(SYS_ftruncate, fd, (off_t)4), 0,
+		  "equal-length ftruncate");
+	struct stat t_eq_ftrunc = fd_status(fd);
+	CHECK(t_eq_ftrunc.st_size == 4,
+	      "equal-length ftruncate size mismatch");
+	memset(verify_buf, 0, sizeof(verify_buf));
+	CHECK_RET(syscall(SYS_pread64, fd, verify_buf, 4, (off_t)0), 4,
+		  "pread64 after equal-length ftruncate");
+	CHECK(memcmp(verify_buf, "abcd", 4) == 0,
+	      "equal-length ftruncate corrupted data");
+	CHECK(timespec_gt(t_eq_ftrunc.st_mtim, t_pre_eq.st_mtim),
+	      "equal-length ftruncate did not advance mtime");
+	CHECK(timespec_gt(t_eq_ftrunc.st_ctim, t_pre_eq.st_ctim),
+	      "equal-length ftruncate did not advance ctime");
 	CHECK_RET(syscall(SYS_close, fd), 0, "close after ftruncate");
+
+	advance_realtime_clock(2);
+	CHECK_RET(syscall(SYS_truncate, TMPFILE, (off_t)4), 0,
+		  "equal-length truncate");
+	struct stat t_eq_trunc = path_status(TMPFILE);
+	CHECK(t_eq_trunc.st_size == 4, "equal-length truncate size mismatch");
+	CHECK(timespec_gt(t_eq_trunc.st_mtim, t_eq_ftrunc.st_mtim),
+	      "equal-length truncate did not advance mtime");
+	CHECK(timespec_gt(t_eq_trunc.st_ctim, t_eq_ftrunc.st_ctim),
+	      "equal-length truncate did not advance ctime");
 
 	advance_realtime_clock(2);
 	CHECK_RET(syscall(SYS_truncate, TMPFILE, (off_t)1), 0, "truncate");
 	struct stat truncated = path_status(TMPFILE);
 	CHECK(truncated.st_size == 1, "truncate did not change size");
-	CHECK(timespec_gt(truncated.st_mtim, t4.st_mtim),
+	CHECK(timespec_gt(truncated.st_mtim, t_eq_trunc.st_mtim),
 	      "truncate did not advance mtime");
-	CHECK(timespec_gt(truncated.st_ctim, t4.st_ctim),
+	CHECK(timespec_gt(truncated.st_ctim, t_eq_trunc.st_ctim),
 	      "truncate did not advance ctime");
 
 	advance_realtime_clock(2);
 	int trunc_fd = sys_open_at(TMPFILE, O_WRONLY | O_TRUNC, 0);
 	CHECK_RET(syscall(SYS_close, trunc_fd), 0, "close after O_TRUNC");
 	struct stat t5 = path_status(TMPFILE);
+	CHECK(t5.st_size == 0, "O_TRUNC did not empty file");
 	CHECK(timespec_gt(t5.st_mtim, truncated.st_mtim),
 	      "O_TRUNC did not advance mtime");
 	CHECK(timespec_gt(t5.st_ctim, truncated.st_ctim),
 	      "O_TRUNC did not advance ctime");
+
+	int empty_fd = sys_open_at(TMPFILE, O_RDWR, 0);
+	advance_realtime_clock(2);
+	CHECK_RET(syscall(SYS_ftruncate, empty_fd, (off_t)0), 0,
+		  "empty file ftruncate(0)");
+	struct stat t_empty_ftrunc = fd_status(empty_fd);
+	CHECK(t_empty_ftrunc.st_size == 0,
+	      "empty file ftruncate(0) changed size");
+	CHECK(timespec_gt(t_empty_ftrunc.st_mtim, t5.st_mtim),
+	      "empty file ftruncate(0) did not advance mtime");
+	CHECK(timespec_gt(t_empty_ftrunc.st_ctim, t5.st_ctim),
+	      "empty file ftruncate(0) did not advance ctime");
+	CHECK_RET(syscall(SYS_close, empty_fd), 0,
+		  "close after empty file ftruncate(0)");
+
+	advance_realtime_clock(2);
+	int empty_trunc_fd = sys_open_at(TMPFILE, O_WRONLY | O_TRUNC, 0);
+	CHECK_RET(syscall(SYS_close, empty_trunc_fd), 0,
+		  "close after empty file O_TRUNC");
+	struct stat t_empty_otrunc = path_status(TMPFILE);
+	CHECK(t_empty_otrunc.st_size == 0,
+	      "empty file O_TRUNC changed size");
+	CHECK(timespec_gt(t_empty_otrunc.st_mtim, t_empty_ftrunc.st_mtim),
+	      "empty file O_TRUNC did not advance mtime");
+	CHECK(timespec_gt(t_empty_otrunc.st_ctim, t_empty_ftrunc.st_ctim),
+	      "empty file O_TRUNC did not advance ctime");
 
 	sys_unlink_ignore(TMPFILE);
 	TEST_DONE();
@@ -428,7 +505,69 @@ static void test_ext4_read_write_and_pwrite_timestamps(void)
 	CHECK(timespec_gt(after_pwrite.st_ctim, before_pwrite.st_ctim),
 	      "ext4 pwrite64-only did not advance ctime");
 
+	pfd = sys_open_at(EXT4FILE, O_WRONLY, 0);
+	CHECK_RET(syscall(SYS_pwrite64, pfd, "x", 1, (off_t)0), 1,
+		  "cached pwrite64 before utimensat");
+	CHECK_RET(syscall(SYS_fsync, pfd), 0, "fsync before utimensat");
+	CHECK_RET(syscall(SYS_utimensat, AT_FDCWD, EXT4FILE, seed, 0), 0,
+		  "set explicit ext4 mtime after pwrite64");
+	struct stat explicit_time = fd_status(pfd);
+	CHECK(timespec_eq(explicit_time.st_mtim, seed[1]),
+	      "utimensat did not set ext4 mtime");
+	advance_realtime_clock(2);
+	CHECK_RET(syscall(SYS_close, pfd), 0, "close after utimensat");
+	struct stat after_close = path_status(EXT4FILE);
+	CHECK(timespec_eq(after_close.st_mtim, explicit_time.st_mtim),
+	      "close overwrote explicit ext4 mtime");
+	CHECK(timespec_eq(after_close.st_ctim, explicit_time.st_ctim),
+	      "close changed ext4 ctime after utimensat");
+
 	sys_unlink_ignore(EXT4FILE);
+
+	_Alignas(4096) static unsigned char direct_buf[4096];
+	memset(direct_buf, 'D', sizeof(direct_buf));
+	sys_unlink_ignore(EXT4DIRECTFILE);
+	int dfd = sys_open_at(EXT4DIRECTFILE,
+			      O_CREAT | O_EXCL | O_WRONLY | O_DIRECT, 0644);
+	CHECK_RET(syscall(SYS_pwrite64, dfd, direct_buf,
+			  (size_t)sizeof(direct_buf), (off_t)0),
+		  (long)sizeof(direct_buf), "seed ext4 O_DIRECT file");
+	CHECK_RET(syscall(SYS_close, dfd), 0,
+		  "close seeded ext4 O_DIRECT file");
+
+	CHECK_RET(syscall(SYS_utimensat, AT_FDCWD, EXT4DIRECTFILE, seed, 0), 0,
+		  "set ext4 O_DIRECT baseline times");
+	struct stat before_direct = path_status(EXT4DIRECTFILE);
+
+	advance_realtime_clock(2);
+	dfd = sys_open_at(EXT4DIRECTFILE, O_WRONLY | O_DIRECT, 0);
+	memset(direct_buf, 'E', sizeof(direct_buf));
+	CHECK_RET(syscall(SYS_pwrite64, dfd, direct_buf,
+			  (size_t)sizeof(direct_buf), (off_t)0),
+		  (long)sizeof(direct_buf), "O_DIRECT pwrite64 ext4 file");
+	struct stat after_direct_write = fd_status(dfd);
+	CHECK(after_direct_write.st_size == (off_t)sizeof(direct_buf),
+	      "ext4 O_DIRECT pwrite64 size mismatch");
+	CHECK(timespec_eq(after_direct_write.st_atim, before_direct.st_atim),
+	      "ext4 O_DIRECT pwrite64 changed atime");
+	CHECK(timespec_gt(after_direct_write.st_mtim, before_direct.st_mtim),
+	      "ext4 O_DIRECT pwrite64 did not advance mtime");
+	CHECK(timespec_gt(after_direct_write.st_ctim, before_direct.st_ctim),
+	      "ext4 O_DIRECT pwrite64 did not advance ctime");
+
+	advance_realtime_clock(2);
+	CHECK_RET(syscall(SYS_close, dfd), 0, "close ext4 O_DIRECT fd");
+	struct stat after_direct_close = path_status(EXT4DIRECTFILE);
+	CHECK(timespec_eq(after_direct_close.st_atim, before_direct.st_atim),
+	      "ext4 O_DIRECT close changed atime");
+	CHECK(timespec_eq(after_direct_close.st_mtim,
+			  after_direct_write.st_mtim),
+	      "ext4 O_DIRECT close re-stamped mtime");
+	CHECK(timespec_eq(after_direct_close.st_ctim,
+			  after_direct_write.st_ctim),
+	      "ext4 O_DIRECT close re-stamped ctime");
+
+	sys_unlink_ignore(EXT4DIRECTFILE);
 	TEST_DONE();
 }
 

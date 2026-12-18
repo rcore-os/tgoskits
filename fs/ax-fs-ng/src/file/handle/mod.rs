@@ -95,7 +95,7 @@ impl File {
         // man 2 open: "The file offset is set to the beginning of the file"
         // — initial position is always 0, regardless of O_APPEND.
         // O_APPEND only relocates the offset BEFORE EACH WRITE (handled in
-        // `write()` via the `access(FileFlags::APPEND)` branch). Setting
+        // `write()` via the `File::append` branch). Setting
         // initial position to EOF would break read() on RDONLY|APPEND
         // (read sees EOF immediately) — see bug-open-rdonly-append-promotes-rw.
         let position = if inner.location().flags().contains(NodeFlags::STREAM) {
@@ -275,17 +275,28 @@ impl File {
         self.access(FileFlags::READ)?.read_at(dst, offset)
     }
 
-    fn needs_deferred_write_timestamp(backend: &FileBackend) -> bool {
-        !matches!(backend, FileBackend::Cached(file) if file.in_memory())
-            && !backend
-                .location()
-                .flags()
-                .contains(NodeFlags::SYNCHRONOUS_MTIME)
-    }
-
     fn record_written(&self, backend: &FileBackend, written: usize) {
-        if written != 0 && Self::needs_deferred_write_timestamp(backend) {
+        if written == 0 {
+            return;
+        }
+        let flags = match backend {
+            FileBackend::Cached(file) if file.in_memory() => return,
+            FileBackend::Opened { io, .. } => io.flags(),
+            _ => backend.location().flags(),
+        };
+        if !flags.contains(NodeFlags::SYNCHRONOUS_MTIME) {
             self.access_flags.fetch_or(2, Ordering::AcqRel);
+        } else if let FileBackend::Cached(file) = backend {
+            // Buffered writes bypass the inode's direct write hook. Deferring
+            // this stamp to close would overwrite a later explicit utimensat.
+            let update = axfs_ng_vfs::MetadataUpdate {
+                mtime: Some(crate::os::wall_time()),
+                ..Default::default()
+            };
+            if let Err(err) = file.location().update_metadata(update) {
+                // The bytes are already committed to the cache.
+                warn!("Failed to update cached file times after write: {err:?}");
+            }
         }
     }
 
@@ -299,7 +310,7 @@ impl File {
 
     /// Appends `src` to the end of the file, returning `(written, new_size)`.
     pub fn append(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
-        let backend = self.access(FileFlags::APPEND)?;
+        let backend = self.access(FileFlags::WRITE | FileFlags::APPEND)?;
         let (written, new_size) = backend.append(src)?;
         self.record_written(backend, written);
         Ok((written, new_size))
@@ -533,7 +544,9 @@ mod tests {
         last_metadata_update: Arc<std::sync::Mutex<Option<MetadataUpdate>>>,
         read_record_size: Option<usize>,
         packet_record: Option<Arc<std::sync::Mutex<alloc::vec::Vec<u8>>>>,
+        cached_backing: Option<Arc<std::sync::Mutex<alloc::vec::Vec<u8>>>>,
         resident_data: Option<axfs_ng_vfs::RawSpinLock<axfs_ng_vfs::TypeMap>>,
+        synchronous_mtime: bool,
         fail_metadata_updates: Option<VfsError>,
     }
 
@@ -557,7 +570,9 @@ mod tests {
                 last_metadata_update: Arc::new(std::sync::Mutex::new(None)),
                 read_record_size: None,
                 packet_record: None,
+                cached_backing: None,
                 resident_data: None,
+                synchronous_mtime: false,
                 fail_metadata_updates: None,
             }
         }
@@ -586,7 +601,10 @@ mod tests {
                 node_type: NodeType::RegularFile,
                 uid: 0,
                 gid: 0,
-                size: 1,
+                size: self
+                    .cached_backing
+                    .as_ref()
+                    .map_or(1, |backing| backing.lock().unwrap().len() as u64),
                 block_size: 1,
                 blocks: 1,
                 rdev: DeviceId::default(),
@@ -618,7 +636,7 @@ mod tests {
         }
 
         fn flags(&self) -> NodeFlags {
-            if self.resident_data.is_some() {
+            let mut flags = if self.resident_data.is_some() {
                 NodeFlags::ALWAYS_CACHE | NodeFlags::SYNCHRONOUS_MTIME
             } else if self.packet_record.is_some() {
                 NodeFlags::NON_CACHEABLE | NodeFlags::PACKET
@@ -626,7 +644,11 @@ mod tests {
                 NodeFlags::NON_CACHEABLE
             } else {
                 NodeFlags::empty()
+            };
+            if self.synchronous_mtime {
+                flags |= NodeFlags::SYNCHRONOUS_MTIME;
             }
+            flags
         }
 
         fn inode_user_data(&self) -> Option<&axfs_ng_vfs::RawSpinLock<axfs_ng_vfs::TypeMap>> {
@@ -658,14 +680,12 @@ mod tests {
 
     impl RegularFileOps for MetadataTrackingTestFile {
         fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-            if let Some(record) = &self.packet_record {
-                let record = record.lock().unwrap();
-                if offset >= record.len() as u64 {
-                    return Ok(0);
-                }
-                let record = &record[offset as usize..];
-                let count = record.len().min(buf.len());
-                buf[..count].copy_from_slice(&record[..count]);
+            if let Some(store) = self.cached_backing.as_ref().or(self.packet_record.as_ref()) {
+                let data = store.lock().unwrap();
+                let start = (offset as usize).min(data.len());
+                let slice = &data[start..];
+                let count = slice.len().min(buf.len());
+                buf[..count].copy_from_slice(&slice[..count]);
                 return Ok(count);
             }
             if let Some(record_size) = self.read_record_size {
@@ -690,6 +710,16 @@ mod tests {
         }
 
         fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+            if let Some(backing) = &self.cached_backing {
+                let mut backing = backing.lock().unwrap();
+                let start = offset as usize;
+                let end = start.saturating_add(buf.len());
+                if end > backing.len() {
+                    backing.resize(end, 0);
+                }
+                backing[start..end].copy_from_slice(buf);
+                return Ok(buf.len());
+            }
             let Some(record) = &self.packet_record else {
                 return Err(VfsError::ReadOnlyFilesystem);
             };
@@ -704,8 +734,11 @@ mod tests {
             self.write_at(buf, 0).map(|count| (count, count as u64))
         }
 
-        fn set_len(&self, _len: u64) -> VfsResult<()> {
-            if self.resident_data.is_some() {
+        fn set_len(&self, len: u64) -> VfsResult<()> {
+            if let Some(backing) = &self.cached_backing {
+                backing.lock().unwrap().resize(len as usize, 0);
+                Ok(())
+            } else if self.resident_data.is_some() {
                 Ok(())
             } else {
                 Err(VfsError::ReadOnlyFilesystem)
@@ -897,13 +930,24 @@ mod tests {
     }
     #[cfg(feature = "vfs")]
     #[test]
-    fn packet_append_rejects_a_complete_invalid_record_without_committing_its_prefix() {
+    fn packet_append_requires_write_access_and_commits_only_valid_records() {
         let _guard = DROP_METADATA_UPDATE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut node = MetadataTrackingTestFile::fixture(false);
         node.packet_record = Some(Arc::new(std::sync::Mutex::new(vec![3])));
         let location = node.into_location();
+        let readonly = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open_loc(location.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
+        assert_eq!(
+            readonly.append(b"x".as_slice()),
+            Err(VfsError::BadFileDescriptor)
+        );
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -960,6 +1004,45 @@ mod tests {
         let update = last_update.lock().unwrap().take().unwrap();
         assert_eq!(update.atime, None);
         assert!(update.mtime.is_some());
+    }
+
+    #[test]
+    fn synchronous_mtime_stamps_cached_writes_before_close_and_skips_direct_drop() {
+        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::os::memory::test_support::with_test_page_provider(true, |_| {
+            let mut direct_node = MetadataTrackingTestFile::fixture(false);
+            direct_node.packet_record =
+                Some(Arc::new(std::sync::Mutex::new(alloc::vec::Vec::new())));
+            direct_node.synchronous_mtime = true;
+            let direct_updates = Arc::clone(&direct_node.metadata_updates);
+            let direct_file = File::new(
+                FileBackend::Direct(direct_node.into_location()),
+                FileFlags::WRITE,
+            );
+            assert_eq!(direct_file.write_at(b"hello".as_slice(), 0).unwrap(), 5);
+            drop(direct_file);
+            assert_eq!(direct_updates.load(Ordering::Relaxed), 0);
+
+            let mut cached_node = MetadataTrackingTestFile::fixture(false);
+            cached_node.cached_backing =
+                Some(Arc::new(std::sync::Mutex::new(alloc::vec::Vec::new())));
+            cached_node.synchronous_mtime = true;
+            let cached_updates = Arc::clone(&cached_node.metadata_updates);
+            let cached_last_update = Arc::clone(&cached_node.last_metadata_update);
+            let cached_backend = FileBackend::Cached(
+                crate::file::CachedFile::get_or_create(cached_node.into_location()).unwrap(),
+            );
+            let cached_file = File::new(cached_backend, FileFlags::WRITE);
+            assert_eq!(cached_file.write_at(b"hello".as_slice(), 0).unwrap(), 5);
+            assert_eq!(cached_updates.load(Ordering::Relaxed), 1);
+            drop(cached_file);
+            assert_eq!(cached_updates.load(Ordering::Relaxed), 1);
+            let update = cached_last_update.lock().unwrap().take().unwrap();
+            assert_eq!(update.atime, None);
+            assert!(update.mtime.is_some());
+        });
     }
 
     #[test]
@@ -1027,6 +1110,24 @@ mod tests {
             assert_eq!(allocated.ctime, Duration::from_secs(200));
             assert_eq!(allocated.mtime, allocated.ctime);
 
+            RANGE_CLOCK_SECS.store(250, Ordering::Release);
+            file.preallocate(0, 16, PreallocationMode::ExtendSize)
+                .unwrap();
+            let non_extending = loc.metadata().unwrap();
+            assert_eq!(non_extending.size, 64);
+            assert_eq!(non_extending.ctime, Duration::from_secs(250));
+            assert_eq!(non_extending.mtime, non_extending.ctime);
+
+            RANGE_CLOCK_SECS.store(260, Ordering::Release);
+            assert_eq!(
+                file.preallocate(0, 16, PreallocationMode::KeepSize),
+                Err(VfsError::OperationNotSupported)
+            );
+            let unsupported = loc.metadata().unwrap();
+            assert_eq!(unsupported.size, 64);
+            assert_eq!(unsupported.ctime, Duration::from_secs(250));
+            assert_eq!(unsupported.mtime, unsupported.ctime);
+
             RANGE_CLOCK_SECS.store(300, Ordering::Release);
             file.operate_range(
                 0,
@@ -1051,6 +1152,13 @@ mod tests {
             let resized = loc.metadata().unwrap();
             assert_eq!(resized.ctime, Duration::from_secs(500));
             assert_eq!(resized.mtime, resized.ctime);
+
+            RANGE_CLOCK_SECS.store(550, Ordering::Release);
+            io.set_len(96).unwrap();
+            let same_len = loc.metadata().unwrap();
+            assert_eq!(same_len.size, 96);
+            assert_eq!(same_len.ctime, Duration::from_secs(550));
+            assert_eq!(same_len.mtime, same_len.ctime);
             RANGE_CLOCK_SECS.store(600, Ordering::Release);
             io.write_at(b"x".as_slice(), 0).unwrap();
             let written = loc.metadata().unwrap();
