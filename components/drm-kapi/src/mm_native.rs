@@ -34,12 +34,18 @@ use crate::{
 pub struct VmFlags(u64);
 
 impl VmFlags {
+    /// Mapping is accessible from user mode.
     pub const USER: Self = Self(1 << 0);
+    /// Mapping permits read access.
     pub const READ: Self = Self(1 << 1);
+    /// Mapping permits write access.
     pub const WRITE: Self = Self(1 << 2);
+    /// Mapping permits instruction fetch.
     pub const EXECUTE: Self = Self(1 << 3);
+    /// Mapping uses uncached memory semantics.
     pub const UNCACHED: Self = Self(1 << 4);
 
+    /// Returns whether every flag set in `other` is also set in `self`.
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
@@ -71,6 +77,11 @@ pub trait UserAddressSpace: Send + Sync {
     fn alive(&self) -> bool;
     /// `(base, end)` of the user virtual address range.
     fn bounds(&self) -> (usize, usize);
+    /// Returns whether `[addr, addr + size)` lies inside this live address
+    /// space's user virtual range.
+    ///
+    /// Implementations must return `false` for arithmetic overflow, unmapped
+    /// boundaries, or a destroyed address space.
     fn contains_range(&self, addr: usize, size: usize) -> bool;
     /// First free area at or after `hint` (or the base when `hint` is 0).
     fn find_free_area(&self, hint: usize, size: usize) -> Option<usize>;
@@ -94,7 +105,9 @@ pub trait UserAddressSpace: Send + Sync {
 /// Physical 4 KiB frames of a pinned user range, plus the owner that keeps
 /// them pinned.
 pub struct PinnedFrames {
+    /// Physical base addresses of the pinned 4 KiB frames, in virtual order.
     pub frames: Vec<usize>,
+    /// Pin owner that keeps the frames allocated until this value is dropped.
     pub hold: Box<dyn Any + Send>,
 }
 
@@ -263,6 +276,11 @@ pub fn install_current_user_address_space(
     }
 }
 
+/// Per-process native MM shim state protected by the translated mmap lock.
+///
+/// It caches the native VMA view of one [`UserAddressSpace`] and ties it to
+/// the matching core notifier-domain key. Obtain the current instance through
+/// [`current_mm`] or [`current_mm_ref`].
 pub struct MmStruct {
     space: Arc<dyn UserAddressSpace>,
     vmas: UnsafeCell<BTreeMap<usize, NativeVma>>,
@@ -493,11 +511,16 @@ pub unsafe fn find_vma(mm: *mut MmStruct, addr: c_ulong) -> *mut VmAreaStruct {
             .map_or(ptr::null_mut(), |v| &mut *v.area)
     }
 }
+/// Cursor for iterating the native VMAs of an [`MmStruct`].
 pub struct VmaIterator {
     mm: *mut MmStruct,
     next: c_ulong,
 }
 impl VmaIterator {
+    /// Creates an iterator positioned at virtual address `addr`.
+    ///
+    /// `mm` must remain live while the iterator is used, and the caller must
+    /// hold the matching mmap lock when passing it to [`vma_find`].
     pub fn new(mm: *mut MmStruct, addr: c_ulong) -> Self {
         Self { mm, next: addr }
     }
@@ -1544,6 +1567,10 @@ pub fn user_write_access_end() {
 /// The native usercopy path does explicit page-table lookup instead of fault
 /// recovery; these scope markers do not need to alter CPU fault state.
 pub fn pagefault_disable() {}
+/// Ends a disabled page-fault scope.
+///
+/// The native usercopy path performs explicit page-table lookup, so this
+/// marker does not change CPU fault state.
 pub fn pagefault_enable() {}
 
 /// Linux u64 pointer conversion for internal, non-user ABI pointers.

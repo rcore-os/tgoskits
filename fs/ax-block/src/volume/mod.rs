@@ -1,3 +1,5 @@
+//! Partition-table scanning, volume metadata, and growth helpers.
+
 mod device;
 mod error;
 mod gpt;

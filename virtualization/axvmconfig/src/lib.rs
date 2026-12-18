@@ -284,7 +284,8 @@ pub struct VMBaseConfig {
     pub cpu_num: usize,
     /// The physical CPU ids.
     /// - if `phys_cpu_sets` is `Some`, these are the guest-visible vCPU ids.
-    /// - otherwise, these select host CPU identities and also become the guest IDs.
+    /// - otherwise, these select host hardware CPU identities and also become the guest IDs.
+    ///   FDT-backed paths use the CPU node's `reg`, independently of its node name.
     ///
     /// Some ARM platforms will provide a specified cpu hw id in the device tree, which is
     /// read from `MPIDR_EL1` register (probably for clustering).
@@ -298,6 +299,10 @@ pub struct VMBaseConfig {
     ///   each mask must be non-zero, fit the host CPU width, and select one host CPU.
     ///   Other scheduler paths may support masks selecting multiple physical CPUs.
     pub phys_cpu_sets: Option<Vec<usize>>,
+    /// Zero-based vCPU indices that require exclusive host CPU leases.
+    /// Each selected vCPU needs a singleton affinity in the host's exclusive pool.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclusive_vcpus: Vec<usize>,
 }
 
 /// The configuration structure for the guest VM kernel.

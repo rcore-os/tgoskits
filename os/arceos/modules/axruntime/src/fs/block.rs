@@ -1,8 +1,5 @@
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
-use core::{
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
-};
+use core::time::Duration;
 
 use ax_alloc::UsageKind;
 use ax_block::{
@@ -14,7 +11,7 @@ use ax_block::{
     },
 };
 use ax_fs_ng::os::{FsPage, FsPageProvider};
-use ax_lazyinit::LazyInit;
+use ax_lazyinit::{LazyInit, OnceLock};
 use ax_task::runtime::RuntimeStatus;
 use axfs_ng_vfs::Mountpoint;
 
@@ -146,7 +143,8 @@ impl BlockThread for RuntimeBlockThread {
 
 struct RuntimeTaskOps;
 
-static ONLINE_BLOCK_CPUS: AtomicUsize = AtomicUsize::new(1);
+// Before SMP expansion only the boot CPU can service block queues.
+static BLOCK_CPUS: OnceLock<Vec<usize>> = OnceLock::new();
 
 impl BlockRuntimeOps for RuntimeTaskOps {
     fn current_cpu(&self) -> usize {
@@ -154,7 +152,11 @@ impl BlockRuntimeOps for RuntimeTaskOps {
     }
 
     fn online_cpu_count(&self) -> usize {
-        ONLINE_BLOCK_CPUS.load(Ordering::Acquire)
+        BLOCK_CPUS.get().map_or(1, Vec::len)
+    }
+
+    fn worker_cpu(&self, slot: usize) -> usize {
+        BLOCK_CPUS.get().map_or(0, |cpus| cpus[slot])
     }
 
     fn can_block(&self) -> bool {
@@ -310,7 +312,6 @@ pub(super) fn init(bootargs: Option<&str>) {
     #[cfg(feature = "fatfs")]
     axfs_backends::register_vfat().expect("register the VFAT backend before disk discovery");
 
-    ONLINE_BLOCK_CPUS.store(1, Ordering::Release);
     ax_block::os::install_dma_device_resolver(ax_driver::dma_device_for_info);
     ax_fs_ng::os::install(
         &TIME_PROVIDER,
@@ -427,7 +428,13 @@ fn release_archive_pages(archive: ax_hal::boot::Initramfs) {
 
 #[cfg(all(feature = "smp", feature = "ipi"))]
 pub(super) fn online_smp() {
-    ONLINE_BLOCK_CPUS.store(ax_hal::cpu_num().max(1), Ordering::Release);
+    BLOCK_CPUS.call_once(|| {
+        ax_task::sched::housekeeping_cpu_set()
+            .expect("block queue placement requires an online scheduler")
+            .iter()
+            .map(|cpu| cpu.as_usize())
+            .collect()
+    });
     if let Err(error) = ax_block::block::runtime::online_smp() {
         panic!("failed to expand block runtime after SMP online: {error}");
     }

@@ -28,112 +28,179 @@ use crate::{
 };
 
 #[repr(C, align(8))]
+/// Per-CRTC commit object tracking completion of an atomic update.
 pub struct DrmCrtcCommit {
+    /// CRTC to which this commit belongs.
     pub crtc: *mut DrmCrtc,
+    /// Reference count controlling the commit object's lifetime.
     pub r#ref: Kref,
+    /// Completed when the page flip has reached its target vblank.
     pub flip_done: Completion,
+    /// Completed when hardware programming is finished and the next commit may run.
     pub hw_done: Completion,
+    /// Completed after software cleanup of the superseded state has finished.
     pub cleanup_done: Completion,
+    /// List node linking this commit into the CRTC's `commit_list`.
     pub commit_entry: ListHead,
+    /// Pending vblank or page-flip event associated with the commit, or null.
     pub event: *mut DrmPendingVblankEvent,
+    /// Whether an event completion reference must be dropped if the commit is aborted.
     pub abort_completion: bool,
 }
 
 #[repr(C)]
+/// Per-colorop state slot in an atomic commit.
 pub struct DrmColoropsState {
+    /// Color operation object referenced by this slot.
     pub ptr: *mut c_void,
+    /// Color operation state queued for destruction when the commit is cleared.
     pub state: *mut c_void,
+    /// Color operation state installed before this commit.
     pub old_state: *mut c_void,
+    /// Proposed color operation state for this commit.
     pub new_state: *mut c_void,
 }
 
 #[repr(C)]
+/// Per-plane state slot in an atomic commit.
 pub struct DrmPlanesState {
+    /// Plane referenced by this commit slot.
     pub ptr: *mut DrmPlane,
+    /// Plane state scheduled for destruction when the atomic state is cleared.
     pub state_to_destroy: *mut DrmPlaneState,
+    /// Plane state installed before this commit.
     pub old_state: *mut DrmPlaneState,
+    /// Proposed plane state for this commit.
     pub new_state: *mut DrmPlaneState,
 }
 
 #[repr(C)]
+/// Per-CRTC state slot in an atomic commit.
 pub struct DrmCrtcsState {
+    /// CRTC referenced by this commit slot.
     pub ptr: *mut DrmCrtc,
+    /// CRTC state scheduled for destruction when the atomic state is cleared.
     pub state_to_destroy: *mut DrmCrtcState,
+    /// CRTC state installed before this commit.
     pub old_state: *mut DrmCrtcState,
+    /// Proposed CRTC state for this commit.
     pub new_state: *mut DrmCrtcState,
+    /// Commit tracking object created for this CRTC update, or null.
     pub commit: *mut DrmCrtcCommit,
+    /// User pointer that receives the CRTC output fence descriptor.
     pub out_fence_ptr: *mut i32,
+    /// Vblank count captured when the CRTC commit was prepared.
     pub last_vblank_count: u64,
 }
 
 #[repr(C)]
+/// Per-connector state slot in an atomic commit.
 pub struct DrmConnnectorsState {
+    /// Connector referenced by this commit slot.
     pub ptr: *mut DrmConnector,
+    /// Connector state scheduled for destruction when the atomic state is cleared.
     pub state_to_destroy: *mut DrmConnectorState,
+    /// Connector state installed before this commit.
     pub old_state: *mut DrmConnectorState,
+    /// Proposed connector state for this commit.
     pub new_state: *mut DrmConnectorState,
+    /// User pointer that receives the connector output fence descriptor.
     pub out_fence_ptr: *mut i32,
 }
 
 #[repr(C)]
+/// Driver callbacks managing state for a private atomic object.
 pub struct DrmPrivateStateFuncs {
+    /// Allocate the initial state for a private object, or return null on failure.
     pub atomic_create_state:
         Option<unsafe extern "C" fn(*mut DrmPrivateObj) -> *mut DrmPrivateState>,
+    /// Duplicate the private object's current state for a commit, or return null.
     pub atomic_duplicate_state:
         Option<unsafe extern "C" fn(*mut DrmPrivateObj) -> *mut DrmPrivateState>,
+    /// Release a private object state allocated by create or duplicate.
     pub atomic_destroy_state:
         Option<unsafe extern "C" fn(*mut DrmPrivateObj, *mut DrmPrivateState)>,
+    /// Print driver-specific private object state to a DRM printer.
     pub atomic_print_state: Option<unsafe extern "C" fn(*mut DrmPrinter, *mut DrmPrivateState)>,
 }
 
 #[repr(C, align(8))]
+/// Driver-defined private object participating in DRM atomic commits.
 pub struct DrmPrivateObj {
+    /// DRM device that owns this private object.
     pub dev: *mut DrmDevice,
+    /// List node linking this object into `mode_config.privobj_list`.
     pub head: ListHead,
+    /// Modeset lock protecting this object's state pointer.
     pub lock: DrmModesetLock,
+    /// Current installed private object state, or null.
     pub state: *mut DrmPrivateState,
+    /// Driver callbacks for private object state management.
     pub funcs: *mut DrmPrivateStateFuncs,
 }
 
 #[repr(C)]
+/// Common state header embedded in driver-specific private atomic states.
 pub struct DrmPrivateState {
+    /// Atomic commit that currently owns this state, or null when installed.
     pub state: *mut DrmAtomicCommit,
+    /// Private object that owns this state.
     pub obj: *mut DrmPrivateObj,
 }
 
 #[repr(C)]
+/// Per-private-object state slot in an atomic commit.
 pub struct DrmPrivateObjsState {
+    /// Private object referenced by this slot.
     pub ptr: *mut DrmPrivateObj,
+    /// Private state scheduled for destruction when the atomic state is cleared.
     pub state_to_destroy: *mut DrmPrivateState,
+    /// Private state installed before this commit.
     pub old_state: *mut DrmPrivateState,
+    /// Proposed private state for this commit.
     pub new_state: *mut DrmPrivateState,
 }
 
 #[repr(C, align(8))]
+/// Complete proposed state for one atomic modeset commit.
 pub struct DrmAtomicCommit {
+    /// Reference count controlling the lifetime of this atomic state.
     pub r#ref: Kref,
+    /// DRM device targeted by this commit.
     pub dev: *mut DrmDevice,
     /// bit-fields allow_modeset:1, legacy_cursor_update:1, async_update:1, duplicated:1, checked:1, plane_color_pipeline:1
     pub _bitfields_16: [u8; 1],
+    /// Array of color-operation state slots, or null when unused.
     pub colorops: *mut DrmColoropsState,
+    /// Array of plane state slots for all planes on the device.
     pub planes: *mut DrmPlanesState,
+    /// Array of CRTC state slots for all CRTCs on the device.
     pub crtcs: *mut DrmCrtcsState,
+    /// Number of entries in `connectors`.
     pub num_connector: i32,
+    /// Array of connector state slots, or null when no connectors are included.
     pub connectors: *mut DrmConnnectorsState,
+    /// Number of entries in `private_objs`.
     pub num_private_objs: i32,
+    /// Array of private-object state slots, or null when none are included.
     pub private_objs: *mut DrmPrivateObjsState,
+    /// Modeset acquire context used for locks taken by this commit, or null.
     pub acquire_ctx: *mut DrmModesetAcquireCtx,
+    /// Synthetic CRTC commit used when no real CRTC commit is available, or null.
     pub fake_commit: *mut DrmCrtcCommit,
+    /// Work item queued to run a nonblocking commit.
     pub commit_work: WorkStruct,
 }
 
 impl DrmAtomicCommit {
     #[inline]
+    /// Returns whether this commit may change modeset configuration.
     pub fn allow_modeset(&self) -> bool {
         (self._bitfields_16[0] & 1) != 0
     }
 
     #[inline]
+    /// Sets whether this commit may change modeset configuration.
     pub fn set_allow_modeset(&mut self, val: bool) {
         if val {
             self._bitfields_16[0] |= 1;
@@ -143,11 +210,14 @@ impl DrmAtomicCommit {
     }
 
     #[inline]
+    /// Returns whether this commit is a legacy cursor update eligible for relaxed
+    /// flip synchronization.
     pub fn legacy_cursor_update(&self) -> bool {
         (self._bitfields_16[0] & (1 << 1)) != 0
     }
 
     #[inline]
+    /// Sets whether this commit is a legacy cursor update.
     pub fn set_legacy_cursor_update(&mut self, val: bool) {
         if val {
             self._bitfields_16[0] |= 1 << 1;
@@ -157,11 +227,13 @@ impl DrmAtomicCommit {
     }
 
     #[inline]
+    /// Returns whether this commit uses the asynchronous single-plane update path.
     pub fn async_update(&self) -> bool {
         (self._bitfields_16[0] & (1 << 2)) != 0
     }
 
     #[inline]
+    /// Sets whether this commit uses the asynchronous single-plane update path.
     pub fn set_async_update(&mut self, val: bool) {
         if val {
             self._bitfields_16[0] |= 1 << 2;
@@ -171,11 +243,13 @@ impl DrmAtomicCommit {
     }
 
     #[inline]
+    /// Returns whether this state is a duplicated snapshot of current device state.
     pub fn duplicated(&self) -> bool {
         (self._bitfields_16[0] & (1 << 3)) != 0
     }
 
     #[inline]
+    /// Sets whether this state is a duplicated snapshot of current device state.
     pub fn set_duplicated(&mut self, val: bool) {
         if val {
             self._bitfields_16[0] |= 1 << 3;
@@ -185,11 +259,13 @@ impl DrmAtomicCommit {
     }
 
     #[inline]
+    /// Returns whether atomic validation completed successfully for this state.
     pub fn checked(&self) -> bool {
         (self._bitfields_16[0] & (1 << 4)) != 0
     }
 
     #[inline]
+    /// Sets whether atomic validation completed successfully for this state.
     pub fn set_checked(&mut self, val: bool) {
         if val {
             self._bitfields_16[0] |= 1 << 4;
@@ -199,11 +275,13 @@ impl DrmAtomicCommit {
     }
 
     #[inline]
+    /// Returns whether plane color pipeline support is enabled for this commit.
     pub fn plane_color_pipeline(&self) -> bool {
         (self._bitfields_16[0] & (1 << 5)) != 0
     }
 
     #[inline]
+    /// Sets whether plane color pipeline support is enabled for this commit.
     pub fn set_plane_color_pipeline(&mut self, val: bool) {
         if val {
             self._bitfields_16[0] |= 1 << 5;
@@ -214,16 +292,24 @@ impl DrmAtomicCommit {
 }
 
 #[repr(C)]
+/// Media-bus format and timing flags at one side of a DRM bridge.
 pub struct DrmBusCfg {
+    /// Media-bus pixel format code.
     pub format: u32,
+    /// Bitmask of bus timing and polarity flags (`DRM_BUS_FLAG_*`).
     pub flags: u32,
 }
 
 #[repr(C)]
+/// Atomic state for a DRM bridge, including its input and output bus formats.
 pub struct DrmBridgeState {
+    /// Embedded private atomic object state header.
     pub base: DrmPrivateState,
+    /// Bridge object that owns this state.
     pub bridge: *mut c_void,
+    /// Bus format and flags on the bridge input side.
     pub input_bus_cfg: DrmBusCfg,
+    /// Bus format and flags on the bridge output side.
     pub output_bus_cfg: DrmBusCfg,
 }
 

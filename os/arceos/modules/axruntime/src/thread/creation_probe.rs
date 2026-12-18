@@ -14,11 +14,17 @@ static EVENTS: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum CreationStage {
+    /// Fail the task stack allocation.
     Stack   = 1,
+    /// Fail the task TLS allocation.
     Tls     = 2,
+    /// Fail execution-context creation.
     Context = 3,
+    /// Fail binding the context to a published scheduler thread.
     Bind    = 4,
+    /// Fail user FPU/SIMD state initialization.
     Fp      = 8,
+    /// Fail address-space owner construction.
     Mm      = 9,
 }
 
@@ -26,14 +32,23 @@ pub enum CreationStage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum CreationEvent {
+    /// The stack provider was entered.
     Stack       = 1,
+    /// The TLS provider was entered.
     Tls         = 2,
+    /// The execution-context provider was entered.
     Context     = 3,
+    /// The context-to-thread binding provider was entered.
     Bind        = 4,
+    /// An execution context was destroyed.
     DropContext = 5,
+    /// TLS storage was destroyed.
     DropTls     = 6,
+    /// A task stack was destroyed.
     DropStack   = 7,
+    /// The user FPU/SIMD initialization path was entered.
     Fp          = 8,
+    /// The address-space owner construction path was entered.
     Mm          = 9,
 }
 

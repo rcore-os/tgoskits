@@ -224,11 +224,13 @@ pub fn sys_sched_getaffinity(
     let affinity = scheduler::thread::ThreadHandle::lookup(task.id())
         .and_then(|thread| thread.affinity())
         .map_err(map_task_error)?;
+    let allowed = partitioned_shared_cpus()?;
     let kernel_mask_bytes = sched_affinity_mask_bytes(cpu_count);
     let mut mask_bytes = vec![0_u8; kernel_mask_bytes.min(cpusetsize)];
     for cpu in 0..cpu_count {
         let cpu_id = u32::try_from(cpu).map_err(|_| crate::StarryError::InvalidInput)?;
-        if affinity.contains(scheduler::sched::CpuId::new(cpu_id)) {
+        let cpu_id = scheduler::sched::CpuId::new(cpu_id);
+        if affinity.contains(cpu_id) && allowed.as_ref().is_none_or(|cpus| cpus.contains(cpu_id)) {
             mask_bytes[cpu / 8] |= 1 << (cpu % 8);
         }
     }
@@ -265,6 +267,16 @@ fn check_sched_task_permission(
     }
 }
 
+/// Reports the actual shared domain when the host reserves exclusive CPUs.
+fn partitioned_shared_cpus() -> crate::StarryResult<Option<scheduler::sched::CpuSet>> {
+    if scheduler::sched::exclusive_cpu_pool().map_err(map_task_error)? == 0 {
+        return Ok(None);
+    }
+    scheduler::sched::active_cpu_set()
+        .map(Some)
+        .map_err(map_task_error)
+}
+
 pub fn sys_sched_setaffinity(
     current: &crate::task::UserTaskRef,
     pid: i32,
@@ -275,18 +287,22 @@ pub fn sys_sched_setaffinity(
     let size = (cpusetsize as usize).min(sched_affinity_mask_bytes(cpu_count));
     let user_mask = vm_load(current, user_mask, size)?;
     let mut affinity = scheduler::sched::CpuSet::empty(cpu_count);
+    let task = scheduler_task(current, pid)?;
+    check_sched_task_permission(current, &task)?;
+    let allowed = partitioned_shared_cpus()?;
     let mut any_cpu = false;
 
     for i in 0..(size * 8).min(cpu_count) {
         if user_mask[i / 8] & (1 << (i % 8)) != 0 {
             let cpu_id = u32::try_from(i).map_err(|_| crate::StarryError::InvalidInput)?;
-            affinity.insert(scheduler::sched::CpuId::new(cpu_id));
-            any_cpu = true;
+            let cpu_id = scheduler::sched::CpuId::new(cpu_id);
+            if allowed.as_ref().is_none_or(|cpus| cpus.contains(cpu_id)) {
+                affinity.insert(cpu_id);
+                any_cpu = true;
+            }
         }
     }
 
-    let task = scheduler_task(current, pid)?;
-    check_sched_task_permission(current, &task)?;
     if !any_cpu {
         return Err(crate::StarryError::InvalidInput);
     }

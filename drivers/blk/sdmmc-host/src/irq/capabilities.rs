@@ -7,14 +7,22 @@ use crate::legacy::{block::BlockRequestId, error::Error};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HostEventKind {
+    /// No event requiring runtime action is pending.
     #[default]
     None,
+    /// A command response completed.
     CommandComplete,
+    /// A data transfer completed.
     TransferComplete,
+    /// Receive-side FIFO data is ready to drain.
     ReceiveReady,
+    /// Transmit-side FIFO space is ready to fill.
     TransmitReady,
+    /// An SDIO card-interrupt source is asserted.
     CardInterrupt,
+    /// One or more controller error bits are pending.
     Error,
+    /// Status is pending but does not map to a high-level event.
     Other,
 }
 
@@ -22,20 +30,26 @@ pub enum HostEventKind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HostEventSource {
+    /// Controller-global status not owned by command or data engines.
     #[default]
     Controller,
+    /// Command-engine completion or status.
     Command,
+    /// Data-engine completion or FIFO status.
     Data,
 }
 
 /// Stable event summary extracted by a host-controller IRQ handler.
 pub trait HostEvent {
+    /// Returns the high-level event category.
     fn kind(&self) -> HostEventKind;
 
+    /// Returns the controller engine associated with this event.
     fn source(&self) -> HostEventSource {
         HostEventSource::Controller
     }
 
+    /// Returns the queue or block-request identifier for data events, if any.
     fn queue_id(&self) -> Option<BlockRequestId> {
         None
     }
@@ -61,8 +75,10 @@ impl HostEvent for () {
 /// touch DMA ownership, advance protocol state, complete requests, or call task
 /// APIs.
 pub trait SdMmcIrqHandle: Send + 'static {
+    /// Compact event snapshot returned by [`SdMmcIrqHandle::handle_irq`].
     type Event: HostEvent + Default;
 
+    /// Acknowledges hardware IRQs and returns the latched event snapshot.
     fn handle_irq(&mut self) -> Self::Event;
 }
 
@@ -100,8 +116,13 @@ impl CardIrqControl for () {
 /// Source required before the next protocol progress step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostProgressWait {
+    /// Wait for an acknowledged IRQ before attempting the next step.
     Irq,
-    Register { retry_after: Duration },
+    /// Retry a register-only transition after the supplied delay.
+    Register {
+        /// Delay before the next register poll.
+        retry_after: Duration,
+    },
 }
 
 /// Result of closing the completion-IRQ drain/rearm window.
@@ -119,8 +140,11 @@ pub enum CompletionIrqRearm {
 /// Command, data, and bus transactions are provided directly by
 /// [`crate::SdMmcHost`]; this trait intentionally does not duplicate them.
 pub trait SdMmcIrqHost: crate::SdMmcHost {
+    /// Host-specific event representation shared with the IRQ endpoint.
     type Event: HostEvent + Default;
+    /// Move-only hard-IRQ acknowledgement endpoint type.
     type IrqHandle: SdMmcIrqHandle<Event = Self::Event>;
+    /// Task-context SDIO card-interrupt control type; `()` when unsupported.
     type CardIrq: CardIrqControl;
 
     /// Consume the host into independently owned bus, hard-IRQ, and card-IRQ
@@ -129,14 +153,17 @@ pub trait SdMmcIrqHost: crate::SdMmcHost {
     where
         Self: Sized;
 
+    /// Returns whether completion IRQ delivery is currently enabled.
     fn completion_irq_enabled(&self) -> bool {
         false
     }
 
+    /// Enables completion and error IRQ delivery on the controller.
     fn enable_completion_irq(&mut self) -> Result<(), Error> {
         Ok(())
     }
 
+    /// Disables completion IRQ delivery on the controller.
     fn disable_completion_irq(&mut self) -> Result<(), Error> {
         Ok(())
     }
@@ -147,6 +174,7 @@ pub trait SdMmcIrqHost: crate::SdMmcHost {
     /// block I/O already arrives as `PreparedDma`.
     fn device_dma(&self) -> Result<&DeviceDma, Error>;
 
+    /// Returns the wait source required before the next progress step.
     fn progress_wait_kind(&self) -> HostProgressWait {
         HostProgressWait::Irq
     }

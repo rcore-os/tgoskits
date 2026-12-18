@@ -1369,7 +1369,14 @@ impl UsbDeviceFile {
     fn discard_urb(&self, arg: usize) -> StarryResult<usize> {
         let _lifecycle_guard = self.lifecycle_lock.lock();
         let mut submitted = self.drain_submitted_urb_by_ptr(arg)?;
-        submitted.cancel()?;
+        match submitted.cancel() {
+            Ok(()) | Err(StarryError::Unsupported) => {}
+            Err(err) => {
+                self.submitted_urbs.lock().push_back(submitted);
+                self.ensure_urb_worker();
+                return Err(err);
+            }
+        }
         submitted.discarded = true;
 
         complete_urb(

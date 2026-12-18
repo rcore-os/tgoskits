@@ -20,7 +20,7 @@ axpoll.workspace = true
 [dev-dependencies]
 ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
 futures = "0.3"
-tokio = { version = "1.37", features = [
+tokio = { workspace = true, features = [
     "rt-multi-thread",
     "macros",
     "time",

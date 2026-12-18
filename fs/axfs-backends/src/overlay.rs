@@ -52,6 +52,10 @@ pub struct OverlayMount {
 }
 
 impl OverlayMount {
+    /// Creates an overlay mount-option collector in `domain`.
+    ///
+    /// The `resolve` callback converts each configured layer path into a VFS
+    /// location; every resolved layer must be a directory.
     pub fn new(domain: Arc<VfsDomain>, resolve: fn(&str) -> VfsResult<Location>) -> Self {
         Self {
             options: OverlayOptions::default(),

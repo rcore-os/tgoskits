@@ -22,11 +22,14 @@ pub enum BitmapType {
 /// Cache key for one bitmap in one block group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CacheKey {
+    /// Block group that owns the bitmap.
     pub group_id: BGIndex,
+    /// Whether this key identifies the block or inode bitmap.
     pub bitmap_type: BitmapType,
 }
 
 impl CacheKey {
+    /// Creates a key for the block bitmap of `group_id`.
     pub fn new_block(group_id: BGIndex) -> Self {
         Self {
             group_id,
@@ -34,6 +37,7 @@ impl CacheKey {
         }
     }
 
+    /// Creates a key for the inode bitmap of `group_id`.
     pub fn new_inode(group_id: BGIndex) -> Self {
         Self {
             group_id,
@@ -58,6 +62,9 @@ pub struct CachedBitmap {
 }
 
 impl CachedBitmap {
+    /// Creates a clean cache entry wrapping `data` for `block_num`.
+    ///
+    /// The access timestamp and generation counter both start at zero.
     pub fn new(data: Vec<u8>, block_num: AbsoluteBN) -> Self {
         Self {
             data: Arc::new(data),
@@ -297,7 +304,10 @@ impl BitmapCache {
 /// Cache statistics.
 #[derive(Debug, Clone, Copy)]
 pub struct CacheStats {
+    /// Number of bitmap entries currently resident in the cache.
     pub total_entries: usize,
+    /// Number of resident entries with unflushed modifications.
     pub dirty_entries: usize,
+    /// Configured maximum number of resident entries.
     pub max_entries: usize,
 }

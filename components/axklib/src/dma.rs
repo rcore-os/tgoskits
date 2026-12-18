@@ -9,14 +9,17 @@ use mbarrier::mb;
 
 use crate::DmaCoherentMappingOutcome;
 
+/// DMA operation provider that allocates and maps buffers through [`crate::Klib`].
 pub struct KlibDma;
 
 static DMA: KlibDma = KlibDma;
 
+/// Returns the shared DMA operation provider.
 pub fn op() -> &'static KlibDma {
     &DMA
 }
 
+/// Creates a DMA view for one device using this kernel DMA backend.
 pub fn device(info: DmaDeviceInfo) -> DeviceDma {
     DeviceDma::new(info, op())
 }

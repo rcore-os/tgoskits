@@ -29,6 +29,7 @@ impl TaskSystem {
             self.select_priority_cpu(
                 policy,
                 Some(&entity),
+                self.domain_of_thread(core.sched()),
                 &sched.affinity.affinity,
                 None,
                 Some(owner),

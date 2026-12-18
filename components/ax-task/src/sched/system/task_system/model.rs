@@ -117,7 +117,7 @@ pub struct TaskSystem {
     // Cold-path order is registry/PI/admission -> root domain -> thread cell.
     // Wake and placement hot paths lock thread state before the target runqueue.
     pub(super) state: PreemptTicketLock<TaskSystemState>,
-    pub(super) root_domain: RootDomain,
+    pub(super) partitions: CpuPartitionTable,
     pub(super) deferred_coroutine_reclaims: SchedulerInbox,
     pub(super) deferred_thread_cancellations: SchedulerInbox,
     pub(super) deferred_deadline_callbacks: SchedulerInbox,

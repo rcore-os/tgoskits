@@ -73,6 +73,16 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     )
 }
 
+/// Registers a VirtIO GPU transport without firmware IRQ or DMA metadata.
+///
+/// The platform's default DMA coherency is used, no shared host-memory region
+/// is attached, and the resulting display is published under the `virtio-gpu`
+/// platform bus identity.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if the VirtIO GPU cannot be initialized or its
+/// outputs cannot be enumerated.
 pub fn register_transport<T: Transport + Send + 'static>(
     platform: PlatformDevice,
     transport: T,
@@ -90,6 +100,15 @@ pub fn register_transport<T: Transport + Send + 'static>(
     )
 }
 
+/// Registers a VirtIO GPU transport with explicit interrupt and DMA metadata.
+///
+/// No shared host-memory region is attached; use the PCI probe path when
+/// host-visible blob memory must be discovered from the endpoint capability.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if the VirtIO GPU cannot be initialized or its
+/// outputs cannot be enumerated.
 pub fn register_transport_with_info<T: Transport + Send + 'static>(
     platform: PlatformDevice,
     transport: T,

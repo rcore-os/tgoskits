@@ -43,7 +43,9 @@ use crate::{
 };
 
 const EACCES: i32 = 13;
+/// Driver feature bit advertising support for DRM sync objects.
 pub const DRIVER_SYNCOBJ: u32 = 1 << 5;
+/// Driver feature bit advertising support for timeline sync objects.
 pub const DRIVER_SYNCOBJ_TIMELINE: u32 = 1 << 6;
 
 type DrmIoctlFn = unsafe extern "C" fn(*mut DrmDevice, *mut c_void, *mut DrmFile) -> i32;
@@ -864,6 +866,7 @@ unsafe extern "C" {
 }
 
 // upstream: drivers/gpu/drm/drm_ioctl.c drm_ioctls
+/// DRM core ioctl table mapping command numbers to handlers and permission flags.
 pub static DRM_IOCTLS: &[DrmIoctlDesc] = &[
     ioctl_entry!(DRM_IOCTL_VERSION, drm_version, DRM_RENDER_ALLOW),
     ioctl_entry!(DRM_IOCTL_GET_UNIQUE, drm_getunique, 0),

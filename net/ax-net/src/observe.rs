@@ -57,6 +57,7 @@ const _: () = assert!(
 /// the group's owner rather than a CPU sampled at report time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QueuePollReport {
+    /// Identity of the queue group that completed this poll round.
     pub identity: NetQueueIdentity,
     /// CPU work budget handed to this poll call.  It is the round's remaining
     /// budget, so it shrinks as the round serves earlier groups.
@@ -65,6 +66,7 @@ pub struct QueuePollReport {
     /// TX reclaim, TX submit, RX recycle, RX refill or RX reclaim; it is not a
     /// frame count.
     pub work_units: usize,
+    /// Classification of how the poll round ended.
     pub outcome: QueuePollOutcome,
 }
 
@@ -98,7 +100,9 @@ const _: () = assert!(
 /// One queue rearm that did not end in the plain idle case.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QueueRearmReport {
+    /// Identity of the queue group whose rearm produced this event.
     pub identity: NetQueueIdentity,
+    /// Non-idle outcome of the rearm attempt.
     pub outcome: QueueRearmOutcome,
 }
 
@@ -148,8 +152,11 @@ const _: () = assert!(
 /// `reason` is the classified device outcome, not an accumulated cause code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QueueBackpressureReport {
+    /// Identity of the queue group that encountered backpressure.
     pub identity: NetQueueIdentity,
+    /// Queue stage whose work was retained for retry.
     pub stage: QueueBackpressureStage,
+    /// Device outcome that caused the stage to retain work.
     pub reason: QueueBackpressureReason,
 }
 
@@ -159,6 +166,7 @@ pub struct QueueBackpressureReport {
 /// and neither a completion nor a hardware send is implied.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TxSubmitReport {
+    /// Identity of the queue group that accepted the frame.
     pub identity: NetQueueIdentity,
     /// Frame length in bytes, as handed to the driver.
     pub len: usize,
@@ -170,6 +178,7 @@ pub struct TxSubmitReport {
 /// push keeps the frame on the executor side and is not reported.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RxPublishReport {
+    /// Identity of the queue group that published the frame.
     pub identity: NetQueueIdentity,
     /// Frame length in bytes.
     pub len: usize,
@@ -209,6 +218,7 @@ pub struct ProtoYieldReport {
     /// protocol owner CPU, so this is its fixed owner rather than a CPU
     /// sampled at report time.
     pub owner_cpu: usize,
+    /// Budget limit that requested the yield.
     pub reason: ProtoYieldReason,
     /// Whether protocol work was still pending when the budget asked for the
     /// yield.

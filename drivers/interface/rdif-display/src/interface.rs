@@ -4,8 +4,12 @@ use crate::{DisplayError, DisplayEvent, DisplayState, DriverGeneric, OutputId, O
 
 /// Display output and scanout control, independent of a GPU renderer.
 pub trait DisplayController: DriverGeneric {
+    /// Returns the number of display outputs exposed by the controller.
     fn output_count(&self) -> u32;
+    /// Returns fixed capabilities and connection state for output `id`.
     fn output(&self, id: OutputId) -> Result<OutputInfo, DisplayError>;
+    /// Returns the last committed state for output `id`, or `None` when no
+    /// explicit state has been recorded.
     fn current_state(&self, id: OutputId) -> Result<Option<DisplayState>, DisplayError>;
 
     /// Validate the complete state without changing the current scanout,

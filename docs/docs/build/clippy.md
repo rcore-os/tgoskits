@@ -78,7 +78,7 @@ Clippy 的代码按选择、展开、执行和报告划分，避免参数解析�
 
 `--since` 模式先通过 `support::git::select_incremental_packages` 计算直接变更包和反向依赖闭包，再从中选出直接变更包与受影响的 OS 根。Git 差异包含重命名的来源和目标路径，跨软件包移动文件时两侧都参与选择。所有选中包都使用 `--no-deps` 并展开完整 feature、target 和命名配置矩阵。Git 差异读取失败或遇到全局输入时，选择器按回退规则打印原因并全量检查。
 
-Incremental Clippy 与 Std 和 CI 规划共用 50 层的浅检出设置。`ci_workspace.sh` 在当前检出中验证基线及其与 `HEAD` 的共同祖先。历史超出范围或 force-push 断开历史时，脚本记录原因并运行全 workspace Clippy。
+Incremental Clippy 与 Std 和 CI 规划共用 50 层的浅检出设置。CI 直接执行 `cargo xtask clippy --since "$SINCE_REF" --fallback-full` 在当前检出中验证基线及其与 `HEAD` 的共同祖先；历史超出范围或 force-push 断开历史时，记录原因并自动回退为全 workspace Clippy。
 
 `--no-deps` 只禁止 Clippy 检查依赖 crate；Cargo 仍会编译选中包完成类型检查所需的依赖。
 

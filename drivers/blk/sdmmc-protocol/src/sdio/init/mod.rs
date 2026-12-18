@@ -153,6 +153,10 @@ pub struct SdMmcInitScratch {
 }
 
 impl SdMmcInitScratch {
+    /// Allocates 512-byte EXT_CSD and 64-byte switch-status DMA scratch buffers.
+    ///
+    /// Both buffers are zeroed, four-byte aligned, and mapped from device to
+    /// CPU. Returns a DMA mapping or layout error if allocation fails.
     pub fn new(device: &DeviceDma) -> Result<Self, Error> {
         Ok(Self {
             ext_csd: CpuDmaBuffer::new_zero(

@@ -2,14 +2,21 @@ use ::alloc::collections::BTreeSet;
 
 use super::{mkfs::read_superblock, *};
 
+/// Options controlling how an ext4 filesystem is mounted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MountOptions {
+    /// Disallow ordinary filesystem mutations and MMP ownership acquisition.
+    /// Explicitly enabled journal replay may still write recovery data.
     pub readonly: bool,
+    /// Replay a pending journal before exposing filesystem metadata.
     pub replay_journal: bool,
+    /// Track metadata system zones and reject mappings into them.
     pub block_validity: bool,
 }
 
 impl MountOptions {
+    /// Returns default read-write options with journal replay and block
+    /// validity enabled.
     pub const fn read_write() -> Self {
         Self {
             readonly: false,
@@ -18,6 +25,8 @@ impl MountOptions {
         }
     }
 
+    /// Returns read-only options that skip journal replay while retaining block
+    /// validity checks.
     pub const fn read_only_no_journal_replay() -> Self {
         Self {
             readonly: true,
@@ -26,6 +35,8 @@ impl MountOptions {
         }
     }
 
+    /// Returns a copy of these options with block-validity tracking enabled or
+    /// disabled.
     pub const fn with_block_validity(mut self, enabled: bool) -> Self {
         self.block_validity = enabled;
         self
@@ -51,6 +62,11 @@ enum JournalBootstrap {
 }
 
 impl Ext4FileSystem {
+    /// Returns whether the on-disk superblock has the filesystem-error state bit
+    /// set.
+    ///
+    /// The superblock checksum and geometry are validated before the state bit
+    /// is inspected; read, checksum, and geometry errors are returned.
     pub fn device_has_error_state<B: BlockIo>(block_dev: &mut Jbd2Dev<B>) -> Ext4Result<bool> {
         let superblock = read_superblock(block_dev)?;
         superblock
@@ -421,6 +437,7 @@ impl Ext4FileSystem {
         Self::mount_with_options(block_dev, MountOptions::read_write())
     }
 
+    /// Mounts with explicit [`MountOptions`] and a no-op event observer.
     pub fn mount_with_options<B: BlockIo>(
         block_dev: &mut Jbd2Dev<B>,
         options: MountOptions,
@@ -429,6 +446,8 @@ impl Ext4FileSystem {
         Self::mount_with_options_and_observer(block_dev, options, &mut observer)
     }
 
+    /// Mounts with explicit [`MountOptions`] and an observer for mount,
+    /// feature, journal, recovery, integrity, and repair events.
     pub fn mount_with_options_and_observer<B: BlockIo, O: crate::runtime::Observer>(
         block_dev: &mut Jbd2Dev<B>,
         options: MountOptions,

@@ -50,6 +50,8 @@ static CLIENT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 // upstream: drivers/gpu/drm/drm_file.c drm_global_mutex
 #[unsafe(no_mangle)]
 // SAFETY: Zeroed memory represents a valid, unlocked Mutex state.
+/// Global mutex serializing legacy DRM open, release, registration, and minor
+/// allocation paths.
 pub static mut drm_global_mutex: Mutex = unsafe { core::mem::zeroed() };
 
 // # Safety

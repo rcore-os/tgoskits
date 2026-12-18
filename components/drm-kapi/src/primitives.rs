@@ -10,11 +10,13 @@ use core::{
 };
 
 #[inline]
+/// Returns the lesser of `a` and `b` without changing their type.
 pub fn min_t<T: Ord>(a: T, b: T) -> T {
     core::cmp::min(a, b)
 }
 
 #[inline]
+/// Returns the greater of `a` and `b` without changing their type.
 pub fn max_t<T: Ord>(a: T, b: T) -> T {
     core::cmp::max(a, b)
 }
@@ -37,20 +39,34 @@ pub const fn hweight16(value: u16) -> u32 {
     value.count_ones()
 }
 
+/// Unsigned integer operations used by Linux arithmetic and bit operations.
 pub trait LinuxUnsigned: Copy + Ord {
+    /// The unsigned type's additive identity.
     const ZERO: Self;
+    /// The unsigned type's multiplicative identity.
     const ONE: Self;
+    /// Subtracts `rhs`, wrapping modulo the type's width.
     fn wrapping_sub(self, rhs: Self) -> Self;
+    /// Adds `rhs`, wrapping modulo the type's width.
     fn wrapping_add(self, rhs: Self) -> Self;
+    /// Computes the bitwise OR of `self` and `rhs`.
     fn bit_or(self, rhs: Self) -> Self;
+    /// Computes the bitwise AND of `self` and `rhs`.
     fn bit_and(self, rhs: Self) -> Self;
+    /// Computes the bitwise complement of `self`.
     fn bit_not(self) -> Self;
+    /// Returns the number of trailing zero bits.
     fn trailing_zeros(self) -> u32;
+    /// Zero-extends this value to `u64`.
     fn to_u64(self) -> u64;
+    /// Truncates or zero-extends `value` to this unsigned type.
     fn from_u64(value: u64) -> Self;
 }
 
 #[macro_export]
+/// Implements [`LinuxUnsigned`] for a comma-separated list of unsigned types.
+///
+/// `to_u64` zero-extends and `from_u64` truncates each listed primitive.
 macro_rules! impl_linux_unsigned {
     ($($t:ty),+ $(,)?) => {$ (
         impl LinuxUnsigned for $t {
@@ -81,6 +97,7 @@ pub fn round_up<T: LinuxUnsigned>(value: T, alignment: T) -> T {
 }
 
 #[inline]
+/// Rounds `value` up to the next multiple of `4096` with wrapping arithmetic.
 pub fn page_align<T: LinuxUnsigned>(value: T) -> T {
     round_up(value, T::from_u64(4096))
 }
@@ -105,6 +122,9 @@ pub fn is_power_of_2<T: LinuxUnsigned>(value: T) -> bool {
 }
 
 #[inline]
+/// Returns the offset of `value` within its 4 KiB page.
+///
+/// The result is the low 12 bits of `value` masked to `T`.
 pub fn offset_in_page<T: LinuxUnsigned + PageMask>(value: T) -> T {
     value.bit_and(T::from_page_mask().bit_not())
 }
@@ -127,10 +147,13 @@ pub unsafe fn memchr_inv(start: *const c_void, c: i32, bytes: usize) -> *mut c_v
     core::ptr::null_mut()
 }
 
+/// Unsigned type whose width can hold the 4 KiB page-offset mask.
 pub trait PageMask: LinuxUnsigned {
+    /// Returns the low-12-bit mask selecting an offset within a 4 KiB page.
     fn from_page_mask() -> Self;
 }
 #[macro_export]
+/// Implements [`PageMask`] for the listed unsigned integer types.
 macro_rules! impl_page_mask {
     ($($t:ty),+ $(,)?) => {$ (
         impl PageMask for $t {
@@ -147,20 +170,24 @@ pub fn wmb() {
 }
 
 #[inline]
+/// Orders all preceding loads before subsequent loads (Linux `rmb()`).
 pub fn rmb() {
     fence(Ordering::Acquire);
 }
 
 #[inline]
+/// Full sequentially consistent memory barrier (Linux `mb()`).
 pub fn mb() {
     fence(Ordering::SeqCst);
 }
 
 #[inline]
+/// Returns whether `value` is a nonzero power of two.
 pub fn is_power_of_2_u64(value: u64) -> bool {
     is_power_of_2(value)
 }
 
+/// Minimum value of a signed 32-bit integer (`-2^31`).
 pub const INT_MIN: i32 = i32::MIN;
 
 /// Atomic `xchg(ptr, 0)` for Linux's pointer fetch-and-zero call sites.
@@ -190,6 +217,10 @@ impl<T> AtomicZero for *const T {
 }
 
 #[inline]
+/// Atomically replaces `*place` with zero and returns its previous value.
+///
+/// The exclusive mutable borrow supplies uniqueness while the implementation
+/// uses an acquire-release atomic swap, matching Linux `xchg(place, 0)`.
 pub fn fetch_and_zero<T: AtomicZero>(place: &mut T) -> T {
     // SAFETY: a unique reference is valid, aligned, initialized storage.
     unsafe { T::swap_zero(place) }
@@ -219,6 +250,10 @@ pub fn round_jiffies_up_relative(delta: u64) -> u64 {
 }
 
 #[inline]
+/// Converts scheduler ticks to whole milliseconds at [`CONFIG_HZ`](crate::config::CONFIG_HZ).
+///
+/// Multiplication saturates at `u64::MAX`; the final division truncates toward
+/// zero.
 pub fn jiffies_to_msecs<T: LinuxUnsigned>(ticks: T) -> u64 {
     ticks.to_u64().saturating_mul(1000) / crate::config::CONFIG_HZ as u64
 }
@@ -349,6 +384,10 @@ pub unsafe fn hex_dump_to_buffer(
 }
 
 #[inline]
+/// Converts scheduler ticks to nanoseconds at [`CONFIG_HZ`](crate::config::CONFIG_HZ).
+///
+/// Multiplication saturates at `u64::MAX`; the final division truncates toward
+/// zero.
 pub fn jiffies_to_nsecs<T: LinuxUnsigned>(ticks: T) -> u64 {
     ticks
         .to_u64()
@@ -357,17 +396,23 @@ pub fn jiffies_to_nsecs<T: LinuxUnsigned>(ticks: T) -> u64 {
 }
 
 #[inline]
+/// Converts milliseconds to scheduler ticks, rounding up.
+///
+/// The conversion saturates at `u64::MAX` instead of wrapping.
 pub fn msecs_to_jiffies<T: LinuxUnsigned>(milliseconds: T) -> u64 {
     let hz = crate::config::CONFIG_HZ as u64;
     milliseconds.to_u64().saturating_mul(hz).saturating_add(999) / 1000
 }
 
 #[inline]
+/// Returns whether `value` cannot fit in a `u32`.
 pub fn overflows_u32<T: LinuxUnsigned>(value: T) -> bool {
     value.to_u64() > u32::MAX as u64
 }
 
+/// Integer types accepted by Linux bit-scan helpers.
 pub trait LinuxBitScan: Copy {
+    /// Converts this value to the 64-bit word scanned for set bits.
     fn scan_word(self) -> u64;
 }
 impl LinuxBitScan for u32 {
@@ -411,6 +456,10 @@ pub fn ffs<T: LinuxBitScan>(value: T) -> i32 {
 }
 
 #[inline]
+/// Returns the floor of the base-2 logarithm of `value`.
+///
+/// # Panics
+/// Panics if `value` is zero.
 pub fn ilog2<T: LinuxBitScan>(value: T) -> u32 {
     let value = value.scan_word();
     assert_ne!(value, 0, "Linux ilog2 requires a nonzero input");
@@ -418,21 +467,29 @@ pub fn ilog2<T: LinuxBitScan>(value: T) -> u32 {
 }
 
 #[inline]
+/// Returns the greater of `left` and `right`.
 pub fn max<T: Ord>(left: T, right: T) -> T {
     core::cmp::max(left, right)
 }
 
 #[inline]
+/// Returns the current monotonic clock value in nanoseconds as `ktime_t`.
 pub fn ktime_get() -> i64 {
     crate::clock::now_ns() as i64
 }
 
 #[inline]
+/// Returns the boot-time monotonic clock in nanoseconds.
+///
+/// This backend aliases [`ktime_get`] because the configured clock provider
+/// does not maintain a separate boot-time domain.
 pub fn ktime_get_boottime() -> i64 {
     ktime_get()
 }
 
 #[inline]
+/// Returns the raw monotonic clock in nanoseconds without wall-clock or NTP
+/// adjustments.
 pub fn ktime_get_raw() -> i64 {
     ktime_get()
 }
@@ -446,46 +503,57 @@ pub fn ktime_get_raw_fast_ns() -> u64 {
 }
 
 #[inline]
+/// Builds a nanosecond `ktime_t` from seconds and nanoseconds.
+///
+/// Both the seconds conversion and final addition saturate at the `i64` range.
 pub const fn ktime_set(secs: i64, nsecs: c_long) -> i64 {
     secs.saturating_mul(1_000_000_000).saturating_add(nsecs)
 }
 
 #[inline]
+/// Subtracts two nanosecond `ktime_t` values.
 pub const fn ktime_sub(lhs: i64, rhs: i64) -> i64 {
     lhs - rhs
 }
 
 #[inline]
+/// Adds two nanosecond `ktime_t` values, saturating at the `i64` range.
 pub const fn ktime_add(lhs: i64, rhs: i64) -> i64 {
     lhs.saturating_add(rhs)
 }
 
 #[inline]
+/// Adds `ms` milliseconds to `kt`, saturating on overflow.
 pub const fn ktime_add_ms(kt: i64, ms: i64) -> i64 {
     kt.saturating_add(ms.saturating_mul(1_000_000))
 }
 
 #[inline]
+/// Adds `us` microseconds to `kt`, saturating on overflow.
 pub const fn ktime_add_us(kt: i64, us: i64) -> i64 {
     kt.saturating_add(us.saturating_mul(1_000))
 }
 
 #[inline]
+/// Returns whether `cmp1` is later than `cmp2`.
 pub const fn ktime_after(cmp1: i64, cmp2: i64) -> bool {
     cmp1 > cmp2
 }
 
 #[inline]
+/// Returns whether `cmp1` is earlier than `cmp2`.
 pub const fn ktime_before(cmp1: i64, cmp2: i64) -> bool {
     cmp1 < cmp2
 }
 
 #[inline]
+/// Returns the signed elapsed milliseconds from `earlier` to `later`.
 pub const fn ktime_ms_delta(later: i64, earlier: i64) -> i64 {
     ktime_to_ms(ktime_sub(later, earlier))
 }
 
 #[inline]
+/// Returns the signed elapsed microseconds from `earlier` to `later`.
 pub const fn ktime_us_delta(later: i64, earlier: i64) -> i64 {
     ktime_to_us(ktime_sub(later, earlier))
 }
@@ -497,14 +565,19 @@ pub fn array_size<T: Copy, const N: usize>(_array: [T; N]) -> usize {
 }
 
 #[inline]
+/// Returns `"yes"` for true and `"no"` for false.
 pub const fn str_yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
+/// Raw pointer that can be viewed as a read-only byte pointer.
 pub trait AsConstBytePointer {
+    /// Casts this pointer to `*const u8` without dereferencing it.
     fn into_const_byte_pointer(self) -> *const u8;
 }
+/// Raw pointer that can be viewed as a mutable byte pointer.
 pub trait AsMutBytePointer {
+    /// Casts this pointer to `*mut u8` without dereferencing it.
     fn into_mut_byte_pointer(self) -> *mut u8;
 }
 impl<T> AsConstBytePointer for *const T {

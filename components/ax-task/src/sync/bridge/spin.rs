@@ -22,21 +22,33 @@ const LOCK_MODE_WRITE: u8 = 2;
 
 /// One complete external exclusive-spin acquisition request.
 pub struct SpinAcquireRequest<'lock> {
+    /// Atomic locked word for the external spin lock.
     pub locked: &'lock AtomicBool,
+    /// Lockdep class metadata for dependency tracking.
     pub class: LockClass<'lock>,
+    /// Lock address used as the lockdep instance key.
     pub lock_addr: usize,
+    /// Execution-context mode applied around the acquisition.
     pub context: u8,
+    /// Lockdep subclass index for this acquisition.
     pub subclass: u32,
+    /// Caller location attributed to this acquisition in diagnostics.
     pub caller: &'static Location<'static>,
 }
 
 /// One complete external spin read-write acquisition request.
 pub struct RwLockAcquireRequest<'lock> {
+    /// Atomic state word for the external read-write spin lock.
     pub state: &'lock AtomicUsize,
+    /// Lockdep class metadata for dependency tracking.
     pub class: LockClass<'lock>,
+    /// Lock address used as the lockdep instance key.
     pub lock_addr: usize,
+    /// Execution-context mode applied around the acquisition.
     pub context: u8,
+    /// Mode selecting a shared read or exclusive write acquisition.
     pub mode: u8,
+    /// Caller location attributed to this acquisition in diagnostics.
     pub caller: &'static Location<'static>,
 }
 

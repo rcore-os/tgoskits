@@ -26,9 +26,15 @@ bitflags::bitflags! {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IomapDecision {
     /// The platform already provided a valid virtual address.
-    Mapped(VirtAddr),
+    Mapped(
+        /// Virtual address of the existing platform-managed mapping.
+        VirtAddr,
+    ),
     /// Use the generic page-table-backed mapper with this physical address.
-    UseGeneric(PhysAddr),
+    UseGeneric(
+        /// Physical address that the generic mapper should map.
+        PhysAddr,
+    ),
 }
 
 /// Platform error for an MMIO mapping request.

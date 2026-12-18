@@ -3,17 +3,24 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use crate::{CpuId, CpuMask, IrqError, IrqId, IrqRequest, IrqScope, ShareMode, action::Action};
+use crate::{
+    CpuId, CpuMask, IrqAffinity, IrqError, IrqId, IrqRequest, IrqScope, ShareMode, action::Action,
+    threaded::PendingDispatch,
+};
 
 pub(crate) struct Descriptor {
     pub(crate) irq: IrqId,
     share_mode: ShareMode,
+    pub(crate) global_affinity: IrqAffinity,
+    pub(crate) hard_handler: bool,
     pub(crate) in_flight: AtomicUsize,
     line_desired: bool,
     line_applied: bool,
     percpu_line_desired: CpuMask,
     percpu_line_applied: CpuMask,
     pub(crate) head: *mut Action,
+    pub(crate) pending: Option<PendingDispatch>,
+    pub(crate) next_ready: Option<usize>,
 }
 
 impl Descriptor {
@@ -21,16 +28,24 @@ impl Descriptor {
         Self {
             irq,
             share_mode: request.share_mode,
+            global_affinity: request.affinity,
+            hard_handler: request.hard_handler,
             in_flight: AtomicUsize::new(0),
             line_desired: false,
             line_applied: false,
             percpu_line_desired: CpuMask::empty(),
             percpu_line_applied: CpuMask::empty(),
             head: ptr::null_mut(),
+            pending: None,
+            next_ready: None,
         }
     }
 
-    pub(crate) fn compatible_with(&mut self, request: &IrqRequest) -> Result<(), IrqError> {
+    pub(crate) fn compatible_with(
+        &mut self,
+        request: &IrqRequest,
+        fixed_global_routes: bool,
+    ) -> Result<(), IrqError> {
         let mut has_active_actions = false;
         for action in self.actions() {
             let action = unsafe { &*action };
@@ -45,10 +60,23 @@ impl Descriptor {
 
         if !has_active_actions {
             self.share_mode = request.share_mode;
+            self.global_affinity = request.affinity;
+            self.hard_handler = request.hard_handler;
             return Ok(());
         }
 
         if self.share_mode != ShareMode::Shared || request.share_mode != ShareMode::Shared {
+            return Err(IrqError::Busy);
+        }
+
+        if self.hard_handler != request.hard_handler {
+            return Err(IrqError::Busy);
+        }
+
+        if fixed_global_routes
+            && request.scope == IrqScope::Global
+            && self.global_affinity != request.affinity
+        {
             return Err(IrqError::Busy);
         }
 

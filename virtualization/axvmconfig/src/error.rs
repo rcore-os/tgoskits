@@ -73,16 +73,30 @@ pub enum AxVmConfigError {
     },
     /// A virtual-device ID is empty or contains unsupported characters.
     #[error("invalid virtual device id: {id}")]
-    InvalidVirtualDeviceId { id: String },
+    InvalidVirtualDeviceId {
+        /// The invalid virtual-device identifier.
+        id: String,
+    },
     /// A virtual-device model is not a canonical lower-case model name.
     #[error("invalid virtual device model name: {model}")]
-    InvalidVirtualDeviceModel { model: String },
+    InvalidVirtualDeviceModel {
+        /// The rejected model name.
+        model: String,
+    },
     /// More than one configured virtual device uses the same stable ID.
     #[error("duplicate virtual device id: {id}")]
-    DuplicateVirtualDeviceId { id: String },
+    DuplicateVirtualDeviceId {
+        /// The duplicated virtual-device identifier.
+        id: String,
+    },
     /// A model option attempts to specify a framework-owned numeric resource.
     #[error("virtual device {id} cannot configure framework-owned resource option {option}")]
-    ForbiddenVirtualDeviceResourceOption { id: String, option: String },
+    ForbiddenVirtualDeviceResourceOption {
+        /// The virtual device that specified the forbidden option.
+        id: String,
+        /// The framework-owned resource option name.
+        option: String,
+    },
 }
 
 impl From<toml::de::Error> for AxVmConfigError {
