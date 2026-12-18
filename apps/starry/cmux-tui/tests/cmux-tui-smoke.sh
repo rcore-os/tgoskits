@@ -4,10 +4,13 @@ set -eu
 OK=0
 CLEANUP_DONE=0
 STAGE="init"
-SESSION="starry-cmux"
-WORK="${CMUX_SMOKE_WORK:-/tmp/cmux-tui-smoke}"
+WORK=""
+STATE_RUN_DIR=""
+RUN_ID=""
+SESSION=""
 SRV_PID=""
 REMOTE_CLI_PID=""
+DROPBEAR_PID_FILE=""
 term_claude=""
 term_codex=""
 AUTH_KEYS_MODIFIED=0
@@ -37,12 +40,34 @@ normalize_octal_mode() {
     fi
 }
 
+pick_free_loopback_port() {
+    start_port="$1"
+    end_port="$2"
+    p="$start_port"
+    while [ "$p" -le "$end_port" ]; do
+        hex_p="$(printf '%04X' "$p")"
+        in_use=0
+        for tcp_table in /proc/net/tcp /proc/net/tcp6; do
+            if [ -r "$tcp_table" ] && awk -v hp=":$hex_p" 'NR > 1 && index($2, hp) > 0 { found = 1; exit 0 } END { exit(found ? 0 : 1) }' "$tcp_table"; then
+                in_use=1
+                break
+            fi
+        done
+        if [ "$in_use" -eq 0 ]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+        p=$((p + 1))
+    done
+    printf '%s\n' "$start_port"
+}
+
 restore_authorized_keys() {
     if [ "$AUTH_KEYS_MODIFIED" -ne 1 ]; then
         return 0
     fi
     if [ "$ORIG_AUTH_KEYS_EXISTED" -eq 1 ]; then
-        if [ -e "$WORK/orig_authorized_keys" ] || [ -L "$WORK/orig_authorized_keys" ]; then
+        if [ -n "$WORK" ] && { [ -e "$WORK/orig_authorized_keys" ] || [ -L "$WORK/orig_authorized_keys" ]; }; then
             rm -f /root/.ssh/authorized_keys
             cp -af "$WORK/orig_authorized_keys" /root/.ssh/authorized_keys
             if [ ! -L /root/.ssh/authorized_keys ] && [ -n "$ORIG_AUTH_KEYS_MODE" ]; then
@@ -80,6 +105,10 @@ prepare_state_dirs() {
     chmod og-w / 2>/dev/null || true
     mkdir -p /root/.local/state
     chmod 0700 /root /root/.local /root/.local/state
+    if [ -z "$STATE_RUN_DIR" ]; then
+        STATE_RUN_DIR="$(mktemp -d /root/.local/state/cmux-smoke.XXXXXX)"
+        chmod 0700 "$STATE_RUN_DIR"
+    fi
 }
 
 restore_state_dirs() {
@@ -109,33 +138,33 @@ cleanup() {
     CLEANUP_DONE=1
     if [ "$OK" -ne 1 ]; then
         echo "ERROR: cmux-tui-smoke failed during stage=${STAGE} (rc=${rc})" >&2
-        if [ -f "$WORK/server.log" ]; then
+        if [ -n "$WORK" ] && [ -f "$WORK/server.log" ]; then
             echo "--- server.log ---" >&2
             cat "$WORK/server.log" >&2 || true
         fi
-        if [ -f "$WORK/dropbear.log" ]; then
+        if [ -n "$WORK" ] && [ -f "$WORK/dropbear.log" ]; then
             echo "--- dropbear.log ---" >&2
             cat "$WORK/dropbear.log" >&2 || true
         fi
-        if [ -f "$WORK/remote-client.log" ]; then
+        if [ -n "$WORK" ] && [ -f "$WORK/remote-client.log" ]; then
             echo "--- remote-client.log ---" >&2
             cat "$WORK/remote-client.log" >&2 || true
         fi
-        if [ -n "$SRV_PID" ]; then
+        if [ -n "$SRV_PID" ] && [ -n "$SESSION" ]; then
             echo "--- agent list ---" >&2
-            /usr/local/bin/cmux-tui --session "$SESSION" --json agent list >&2 2>&1 || true
+            cmux-tui --session "$SESSION" --json agent list >&2 2>&1 || true
             if [ -n "$term_claude" ]; then
                 echo "--- term_claude screen ---" >&2
-                /usr/local/bin/cmux-tui --session "$SESSION" --json terminal "$term_claude" screen read >&2 2>&1 || true
+                cmux-tui --session "$SESSION" --json terminal "$term_claude" screen read >&2 2>&1 || true
             fi
             if [ -n "$term_codex" ]; then
                 echo "--- term_codex screen ---" >&2
-                /usr/local/bin/cmux-tui --session "$SESSION" --json terminal "$term_codex" screen read >&2 2>&1 || true
+                cmux-tui --session "$SESSION" --json terminal "$term_codex" screen read >&2 2>&1 || true
             fi
         fi
     fi
-    if [ -n "$SRV_PID" ]; then
-        /usr/local/bin/cmux-tui --session "$SESSION" server stop >/dev/null 2>&1 || true
+    if [ -n "$SRV_PID" ] && [ -n "$SESSION" ]; then
+        cmux-tui --session "$SESSION" server stop >/dev/null 2>&1 || true
         kill "$SRV_PID" >/dev/null 2>&1 || true
         wait "$SRV_PID" >/dev/null 2>&1 || true
     fi
@@ -143,15 +172,18 @@ cleanup() {
         kill "$REMOTE_CLI_PID" >/dev/null 2>&1 || true
         wait "$REMOTE_CLI_PID" >/dev/null 2>&1 || true
     fi
-    if [ -f /run/cmux-dropbear-2229.pid ]; then
-        kill "$(cat /run/cmux-dropbear-2229.pid 2>/dev/null)" >/dev/null 2>&1 || true
-        rm -f /run/cmux-dropbear-2229.pid
+    if [ -n "$DROPBEAR_PID_FILE" ] && [ -f "$DROPBEAR_PID_FILE" ]; then
+        kill "$(cat "$DROPBEAR_PID_FILE" 2>/dev/null)" >/dev/null 2>&1 || true
+        rm -f "$DROPBEAR_PID_FILE"
     fi
     restore_authorized_keys
-    rm -rf "$WORK" /tmp/cmux-collab-repo \
-        /root/.local/state/cmux-smoke-rstate /root/.local/state/cmux-smoke-cstate \
-        /root/.local/state/cmux-smoke-client.sock
+    if [ -n "$STATE_RUN_DIR" ] && [ -d "$STATE_RUN_DIR" ]; then
+        rm -rf "$STATE_RUN_DIR"
+    fi
     restore_state_dirs
+    if [ -n "$WORK" ] && [ -d "$WORK" ]; then
+        rm -rf "$WORK"
+    fi
     if [ "$OK" -ne 1 ]; then
         echo "STARRY_CMUX_TUI_FAILED"
     fi
@@ -160,9 +192,18 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-rm -rf "$WORK" /tmp/cmux-collab-repo
-mkdir -p "$WORK/home/.claude" "$WORK/home/.codex" "$WORK/tmp" "$WORK/data" "$WORK/cfg" "$WORK/bin"
+export PATH="${CMUX_SMOKE_PREPEND_PATH:+$CMUX_SMOKE_PREPEND_PATH:}/usr/local/bin:/usr/sbin:/usr/bin:/bin:/sbin"
+
+WORK_BASE="${CMUX_SMOKE_WORK_BASE:-/tmp}"
+mkdir -p "$WORK_BASE"
+WORK="$(mktemp -d "$WORK_BASE/cmux-tui-smoke.XXXXXX")"
 chmod 0700 "$WORK"
+RUN_ID="${WORK##*.}"
+SESSION="starry-cmux-${RUN_ID}"
+COLLAB_REPO="$WORK/collab-repo"
+DROPBEAR_PID_FILE="$WORK/dropbear.pid"
+
+mkdir -p "$WORK/home/.claude" "$WORK/home/.codex" "$WORK/tmp" "$WORK/data" "$WORK/cfg" "$WORK/bin"
 
 export HOME="$WORK/home"
 export TMPDIR="$WORK/tmp"
@@ -171,30 +212,76 @@ export XDG_CONFIG_HOME="$WORK/cfg"
 export USER="root"
 export SHELL="/bin/sh"
 export TERM="xterm-256color"
-export PATH="${CMUX_SMOKE_PREPEND_PATH:+$CMUX_SMOKE_PREPEND_PATH:}/usr/local/bin:/usr/sbin:/usr/bin:/bin:/sbin"
 export DISABLE_AUTOUPDATER=1
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export DISABLE_TELEMETRY=1
 export DISABLE_ERROR_REPORTING=1
 export CODEX_HOME="$HOME/.codex"
 
-RUN_CMUX="$WORK/bin/run-cmux"
-cat > "$RUN_CMUX" <<'RUN_CMUX_EOF'
+is_transient_rpc_err() {
+    err_path="$1"
+    grep -Eq 'Resource temporarily unavailable|\(os error 11\)|the external effect may have run before its outcome was recorded' "$err_path"
+}
+
+# Read-only query wrapper: structurally rejects non-query subcommands so
+# transport-level EAGAIN retries can never blindly replay a mutation RPC.
+QUERY_CMUX="$WORK/bin/query-cmux"
+cat > "$QUERY_CMUX" <<'QUERY_CMUX_EOF'
 #!/bin/sh
 set -eu
-export PATH="/usr/local/bin:/usr/sbin:/usr/bin:/bin:/sbin"
+
+is_allowed_query() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --session|--socket|--machine)
+                [ "$#" -ge 2 ] || return 1
+                shift 2
+                ;;
+            --json|--jsonl|--quiet)
+                shift
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    [ "$#" -ge 2 ] || return 1
+    scope="$1"
+    action="$2"
+    case "$scope:$action" in
+        server:status|workspace:list|pane:list|terminal:list|agent:list|notification:list)
+            return 0
+            ;;
+        terminal:*)
+            [ "$#" -ge 4 ] || return 1
+            if [ "$3" = "screen" ] && { [ "$4" = "read" ] || [ "$4" = "wait" ]; }; then
+                return 0
+            fi
+            return 1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+if ! is_allowed_query "$@"; then
+    echo "error: query-cmux only permits idempotent read-only queries; refusing: $*" >&2
+    exit 64
+fi
+
 attempt=1
 max_attempts=15
-err_file="${TMPDIR:-/tmp}/cmux-rpc-err.$$"
+err_file="${TMPDIR:-/tmp}/cmux-query-err.$$"
 while :; do
     rc=0
-    /usr/local/bin/cmux-tui "$@" 2>"$err_file" || rc=$?
+    cmux-tui "$@" 2>"$err_file" || rc=$?
     if [ "$rc" -eq 0 ]; then
         rm -f "$err_file"
         exit 0
     fi
     if [ "$attempt" -lt "$max_attempts" ] && grep -Eq 'Resource temporarily unavailable|\(os error 11\)' "$err_file"; then
-        echo "WARN: transient cmux-tui EAGAIN on '$*' (attempt ${attempt}/${max_attempts}); retrying..." >&2
+        echo "WARN: transient cmux-tui EAGAIN on read-only query '$*' (attempt ${attempt}/${max_attempts}); retrying..." >&2
         rm -f "$err_file"
         attempt=$((attempt + 1))
         usleep 100000 2>/dev/null || sleep 1
@@ -204,64 +291,137 @@ while :; do
     rm -f "$err_file"
     exit "$rc"
 done
-RUN_CMUX_EOF
-chmod 0755 "$RUN_CMUX"
+QUERY_CMUX_EOF
+chmod 0755 "$QUERY_CMUX"
 
-# Implements cmux-tui's `inspect_state_then_retry_with_new_key` contract when a
-# terminal write/keys RPC under slow TCG emulation reports `mutation.indeterminate`.
+# Execute a topology mutation that carries an explicit upstream --correlation-key
+# (server-deduplicated by cmux-tui across replays within the same generation).
+run_correlated_mutation() {
+    has_corr=0
+    for arg in "$@"; do
+        if [ "$arg" = "--correlation-key" ]; then
+            has_corr=1
+            break
+        fi
+    done
+    if [ "$has_corr" -ne 1 ]; then
+        echo "error: run_correlated_mutation requires --correlation-key: $*" >&2
+        return 64
+    fi
+    m_attempt=1
+    m_max=6
+    m_err="${TMPDIR:-/tmp}/cmux-mut-err.$$"
+    while :; do
+        m_rc=0
+        cmux-tui "$@" 2>"$m_err" || m_rc=$?
+        if [ "$m_rc" -eq 0 ]; then
+            rm -f "$m_err"
+            return 0
+        fi
+        if [ "$m_attempt" -lt "$m_max" ] && is_transient_rpc_err "$m_err"; then
+            echo "WARN: transient error on correlated mutation '$*' (attempt ${m_attempt}/${m_max}); re-querying with same correlation key..." >&2
+            rm -f "$m_err"
+            m_attempt=$((m_attempt + 1))
+            usleep 100000 2>/dev/null || sleep 1
+            continue
+        fi
+        cat "$m_err" >&2 || true
+        rm -f "$m_err"
+        return "$m_rc"
+    done
+}
+
+# Stop the session server without blind replay: on transient EAGAIN/indeterminate
+# outcome, inspect `server status` first to confirm whether the daemon already
+# stopped before attempting another stop request.
+stop_cmux_server() {
+    s_attempt=1
+    s_max=5
+    s_err="${TMPDIR:-/tmp}/cmux-stop-err.$$"
+    while :; do
+        s_rc=0
+        cmux-tui --session "$SESSION" server stop 2>"$s_err" || s_rc=$?
+        if [ "$s_rc" -eq 0 ]; then
+            rm -f "$s_err"
+            return 0
+        fi
+        if is_transient_rpc_err "$s_err"; then
+            rm -f "$s_err"
+            usleep 100000 2>/dev/null || sleep 1
+            st_rc=0
+            st_out="$(cmux-tui --session "$SESSION" --json server status 2>&1)" || st_rc=$?
+            if [ "$st_rc" -ne 0 ] && printf '%s\n' "$st_out" | grep -q '"code":"server.unavailable"'; then
+                echo "WARN: server stop outcome confirmed stopped via server.unavailable" >&2
+                return 0
+            fi
+            if printf '%s\n' "$st_out" | grep -Eq '"status":"(stopped|not_running)"'; then
+                return 0
+            fi
+            if [ "$s_attempt" -lt "$s_max" ] && printf '%s\n' "$st_out" | grep -q '"status":"running"'; then
+                echo "WARN: server confirmed still running after transient stop error; retrying (${s_attempt}/${s_max})..." >&2
+                s_attempt=$((s_attempt + 1))
+                continue
+            fi
+            echo "error: could not confirm server state after indeterminate server stop: $st_out" >&2
+            return "$s_rc"
+        fi
+        cat "$s_err" >&2 || true
+        rm -f "$s_err"
+        return "$s_rc"
+    done
+}
+
+# Single-RPC line submission (`write --bytes-base64` with trailing CR): invokes
+# `cmux-tui` directly (never `query-cmux`) and on EAGAIN/indeterminate error
+# confirms via `screen read` whether `probe_token` already echoed onto the PTY.
+# If screen state cannot be read, it fails closed instead of replaying blindly.
 SEND_TERM_LINE="$WORK/bin/send-term-line"
 cat > "$SEND_TERM_LINE" <<'SEND_TERM_EOF'
 #!/bin/sh
 set -eu
 SELF_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-RUN_CMUX="$SELF_DIR/run-cmux"
+QUERY_CMUX="$SELF_DIR/query-cmux"
 target_term="$1"
 probe_token="$2"
 line_text="$3"
 shift 3
-# Optional routing flags (e.g. --session starry-cmux) remain in "$@".
 
+if [ -z "$probe_token" ]; then
+    echo "error: send-term-line requires a non-empty probe_token for state confirmation" >&2
+    exit 64
+fi
+
+payload_b64="$(printf '%s\r' "$line_text" | base64 | tr -d '\n\r ')"
 err_file="${TMPDIR:-/tmp}/cmux-send-err.$$"
 w_attempt=1
+w_max=4
 while :; do
     rc=0
-    "$RUN_CMUX" --quiet "$@" terminal "$target_term" write --text "$line_text" 2>"$err_file" || rc=$?
-    if [ "$rc" -eq 0 ]; then
-        rm -f "$err_file"
-        break
-    fi
-    if [ "$w_attempt" -lt 4 ] && grep -q 'the external effect may have run before its outcome was recorded' "$err_file"; then
-        scr="$("$RUN_CMUX" "$@" --json terminal "$target_term" screen read 2>/dev/null || true)"
-        if [ -n "$probe_token" ] && printf '%s\n' "$scr" | grep -Fq -- "$probe_token"; then
-            echo "WARN: indeterminate write already visible on $target_term; proceeding to keys enter" >&2
-            rm -f "$err_file"
-            break
-        fi
-        echo "WARN: indeterminate write not yet visible on $target_term; retrying ($w_attempt/3)..." >&2
-        rm -f "$err_file"
-        w_attempt=$((w_attempt + 1))
-        usleep 100000 2>/dev/null || sleep 1
-        continue
-    fi
-    cat "$err_file" >&2 || true
-    rm -f "$err_file"
-    exit "$rc"
-done
-
-k_attempt=1
-while :; do
-    rc=0
-    "$RUN_CMUX" --quiet "$@" terminal "$target_term" keys enter 2>"$err_file" || rc=$?
+    cmux-tui --quiet "$@" terminal "$target_term" write --bytes-base64 "$payload_b64" 2>"$err_file" || rc=$?
     if [ "$rc" -eq 0 ]; then
         rm -f "$err_file"
         exit 0
     fi
-    if [ "$k_attempt" -lt 4 ] && grep -q 'the external effect may have run before its outcome was recorded' "$err_file"; then
-        echo "WARN: indeterminate keys enter on $target_term; retrying ($k_attempt/3)..." >&2
+    if grep -Eq 'Resource temporarily unavailable|\(os error 11\)|the external effect may have run before its outcome was recorded' "$err_file"; then
         rm -f "$err_file"
-        k_attempt=$((k_attempt + 1))
-        usleep 100000 2>/dev/null || sleep 1
-        continue
+        usleep 150000 2>/dev/null || sleep 1
+        q_rc=0
+        scr="$("$QUERY_CMUX" "$@" --json terminal "$target_term" screen read)" || q_rc=$?
+        if [ "$q_rc" -ne 0 ]; then
+            echo "error: failed to read screen on $target_term after indeterminate write; refusing blind replay" >&2
+            exit "$rc"
+        fi
+        if printf '%s\n' "$scr" | grep -Fq -- "$probe_token"; then
+            echo "WARN: indeterminate write confirmed visible on $target_term; skipping replay" >&2
+            exit 0
+        fi
+        if [ "$w_attempt" -lt "$w_max" ]; then
+            echo "WARN: indeterminate write confirmed absent on $target_term; retrying ($w_attempt/$((w_max - 1)))..." >&2
+            w_attempt=$((w_attempt + 1))
+            continue
+        fi
+        echo "error: write to $target_term exhausted retries after state checks" >&2
+        exit "$rc"
     fi
     cat "$err_file" >&2 || true
     rm -f "$err_file"
@@ -270,33 +430,54 @@ done
 SEND_TERM_EOF
 chmod 0755 "$SEND_TERM_LINE"
 
+# Notification creation helper: invokes `cmux-tui` directly and on transient
+# EAGAIN/indeterminate error inspects `notification list` before deciding whether
+# the notification already landed; fails closed if list inspection fails.
 CREATE_NOTIF="$WORK/bin/create-notif"
 cat > "$CREATE_NOTIF" <<'CREATE_NOTIF_EOF'
 #!/bin/sh
 set -eu
 SELF_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-RUN_CMUX="$SELF_DIR/run-cmux"
+QUERY_CMUX="$SELF_DIR/query-cmux"
 title="$1"
 body="$2"
 shift 2
+
 err_file="${TMPDIR:-/tmp}/cmux-notif-err.$$"
-rc=0
-"$RUN_CMUX" --quiet "$@" notification create --title "$title" --body "$body" 2>"$err_file" || rc=$?
-if [ "$rc" -eq 0 ]; then
-    rm -f "$err_file"
-    exit 0
-fi
-if grep -q 'the external effect may have run before its outcome was recorded' "$err_file"; then
-    rm -f "$err_file"
-    existing="$("$RUN_CMUX" "$@" --json notification list 2>/dev/null || true)"
-    if printf '%s\n' "$existing" | grep -Fq -- "\"title\":\"$title\"" && printf '%s\n' "$existing" | grep -Fq -- "$body"; then
+n_attempt=1
+n_max=4
+while :; do
+    rc=0
+    cmux-tui --quiet "$@" notification create --title "$title" --body "$body" 2>"$err_file" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        rm -f "$err_file"
         exit 0
     fi
-    exec "$RUN_CMUX" --quiet "$@" notification create --title "$title" --body "$body"
-fi
-cat "$err_file" >&2 || true
-rm -f "$err_file"
-exit "$rc"
+    if grep -Eq 'Resource temporarily unavailable|\(os error 11\)|the external effect may have run before its outcome was recorded' "$err_file"; then
+        rm -f "$err_file"
+        usleep 100000 2>/dev/null || sleep 1
+        q_rc=0
+        existing="$("$QUERY_CMUX" "$@" --json notification list)" || q_rc=$?
+        if [ "$q_rc" -ne 0 ]; then
+            echo "error: failed to list notifications after indeterminate create; refusing blind replay" >&2
+            exit "$rc"
+        fi
+        if printf '%s\n' "$existing" | grep -Fq -- "\"title\":\"$title\"" && printf '%s\n' "$existing" | grep -Fq -- "$body"; then
+            echo "WARN: indeterminate notification '$title' confirmed present; skipping replay" >&2
+            exit 0
+        fi
+        if [ "$n_attempt" -lt "$n_max" ]; then
+            echo "WARN: indeterminate notification '$title' confirmed absent; retrying ($n_attempt/$((n_max - 1)))..." >&2
+            n_attempt=$((n_attempt + 1))
+            continue
+        fi
+        echo "error: notification create '$title' exhausted retries after state checks" >&2
+        exit "$rc"
+    fi
+    cat "$err_file" >&2 || true
+    rm -f "$err_file"
+    exit "$rc"
+done
 CREATE_NOTIF_EOF
 chmod 0755 "$CREATE_NOTIF"
 
@@ -364,12 +545,12 @@ npm_ver="$(tar -xzf /usr/share/cmux-tui/npm.tar.gz -O npm/package.json | sed -n 
 echo "staged npm bundle version: $npm_ver"
 printf '%s\n' "$npm_ver" | grep -Eq '^[0-9]+\.[0-9]+\.'
 
-hook_install_json="$("$RUN_CMUX" --json agent hook install claude codex)"
+hook_install_json="$(cmux-tui --json agent hook install claude codex)"
 echo "hook install: $hook_install_json"
 test -s "$HOME/.claude/settings.json"
 test -s "$HOME/.codex/hooks.json"
 test -x "$XDG_DATA_HOME/cmux-tui/bin/cmux-tui-hook"
-hook_status_json="$("$RUN_CMUX" --json agent hook status claude codex)"
+hook_status_json="$(cmux-tui --json agent hook status claude codex)"
 printf '%s\n' "$hook_status_json" | grep -q '"provider":"claude","state":"installed"'
 printf '%s\n' "$hook_status_json" | grep -q '"provider":"codex","state":"installed"'
 echo "STAGE1_TOOLS_AND_HOOKS_OK"
@@ -377,13 +558,19 @@ echo "STAGE1_TOOLS_AND_HOOKS_OK"
 STAGE="2/5-server-and-split"
 echo "=== [2/5] Start durable cmux-tui server (with remote-ws) and split panes ==="
 prepare_state_dirs
-rm -rf /root/.local/state/cmux-smoke-rstate
-mkdir -p -m 0700 /root/.local/state/cmux-smoke-rstate
+SSTATE_DIR="$STATE_RUN_DIR/sstate"
+RSTATE_DIR="$STATE_RUN_DIR/rstate"
+CSTATE_DIR="$STATE_RUN_DIR/cstate"
+CLIENT_SOCK="$STATE_RUN_DIR/client.sock"
+mkdir -p -m 0700 "$SSTATE_DIR" "$RSTATE_DIR"
+WS_PORT="$(pick_free_loopback_port 7789 7819)"
+
 cmux-tui server start --session "$SESSION" \
+    --state "$SSTATE_DIR" \
     --remote \
-    --remote-ws "127.0.0.1:7789" \
+    --remote-ws "127.0.0.1:${WS_PORT}" \
     --remote-ws-trusted-carrier \
-    --remote-state-dir /root/.local/state/cmux-smoke-rstate \
+    --remote-state-dir "$RSTATE_DIR" \
     >"$WORK/server.log" 2>&1 &
 SRV_PID="$!"
 
@@ -415,25 +602,44 @@ if [ "$ready" -ne 1 ]; then
     exit 1
 fi
 
-ws_json="$("$RUN_CMUX" --session "$SESSION" --json workspace create --name agents)"
+count_json_ids() {
+    prefix="$1"
+    payload="$2"
+    printf '%s\n' "$payload" | { grep -o "\"id\":\"${prefix}_[0-9a-f]\\{32\\}\"" || true; } | wc -l | tr -d ' '
+}
+
+init_ws_count="$(count_json_ids ws "$("$QUERY_CMUX" --session "$SESSION" --json workspace list)")"
+init_pane_count="$(count_json_ids pane "$("$QUERY_CMUX" --session "$SESSION" --json pane list)")"
+init_term_count="$(count_json_ids term "$("$QUERY_CMUX" --session "$SESSION" --json terminal list)")"
+
+ws_json="$(run_correlated_mutation --session "$SESSION" --json workspace create \
+    --name agents --correlation-key "ws-agents-${RUN_ID}")"
 pane_claude="$(printf '%s\n' "$ws_json" | grep -o 'pane_[0-9a-f]\{32\}' | head -n 1)"
 term_claude="$(printf '%s\n' "$ws_json" | grep -o 'term_[0-9a-f]\{32\}' | head -n 1)"
 test -n "$pane_claude"
 test -n "$term_claude"
+ws_list_after_create="$("$QUERY_CMUX" --session "$SESSION" --json workspace list)"
+test "$(count_json_ids ws "$ws_list_after_create")" -eq $((init_ws_count + 1))
+test "$(printf '%s\n' "$ws_list_after_create" | { grep -o '"name":"agents"' || true; } | wc -l | tr -d ' ')" -eq 1
 
-split_json="$("$RUN_CMUX" --session "$SESSION" --json pane "$pane_claude" split --right)"
+split_json="$(run_correlated_mutation --session "$SESSION" --json pane "$pane_claude" split \
+    --right --correlation-key "split-codex-${RUN_ID}")"
 pane_codex="$(printf '%s\n' "$split_json" | grep -o 'pane_[0-9a-f]\{32\}' | head -n 1)"
 term_codex="$(printf '%s\n' "$split_json" | grep -o 'term_[0-9a-f]\{32\}' | head -n 1)"
 test -n "$pane_codex"
 test -n "$term_codex"
 test "$pane_claude" != "$pane_codex"
 test "$term_claude" != "$term_codex"
+panes_after_split="$("$QUERY_CMUX" --session "$SESSION" --json pane list)"
+terms_after_split="$("$QUERY_CMUX" --session "$SESSION" --json terminal list)"
+test "$(count_json_ids pane "$panes_after_split")" -eq $((init_pane_count + 2))
+test "$(count_json_ids term "$terms_after_split")" -eq $((init_term_count + 2))
 
 # Wait for both newly spawned terminal hosts and child shells to render their
-# initial prompt before injecting keystrokes in Stage 3.
-p_left="$("$RUN_CMUX" --session "$SESSION" --json terminal "$term_claude" screen wait --pattern '[#$]' --timeout-ms 30000)"
+# initial prompt before injecting commands in Stage 3.
+p_left="$("$QUERY_CMUX" --session "$SESSION" --json terminal "$term_claude" screen wait --pattern '[#$]' --timeout-ms 30000)"
 printf '%s\n' "$p_left" | grep -q '"matched"[[:space:]]*:[[:space:]]*true'
-p_right="$("$RUN_CMUX" --session "$SESSION" --json terminal "$term_codex" screen wait --pattern '[#$]' --timeout-ms 30000)"
+p_right="$("$QUERY_CMUX" --session "$SESSION" --json terminal "$term_codex" screen wait --pattern '[#$]' --timeout-ms 30000)"
 printf '%s\n' "$p_right" | grep -q '"matched"[[:space:]]*:[[:space:]]*true'
 echo "split topology: claude=($pane_claude,$term_claude) codex=($pane_codex,$term_codex)"
 
@@ -457,9 +663,9 @@ else
         --session "$SESSION"
 fi
 
-w_claude="$("$RUN_CMUX" --session "$SESSION" --json terminal "$term_claude" screen wait --pattern '(?m)^CLAUDE_PTY_READY$' --timeout-ms 45000)"
+w_claude="$("$QUERY_CMUX" --session "$SESSION" --json terminal "$term_claude" screen wait --pattern '(?m)^CLAUDE_PTY_READY$' --timeout-ms 45000)"
 printf '%s\n' "$w_claude" | grep -q '"matched"[[:space:]]*:[[:space:]]*true'
-scr_claude="$("$RUN_CMUX" --session "$SESSION" --json terminal "$term_claude" screen read)"
+scr_claude="$("$QUERY_CMUX" --session "$SESSION" --json terminal "$term_claude" screen read)"
 if [ "$HAS_HARNESSES" -eq 1 ]; then
     printf '%s\n' "$scr_claude" | grep -Eq '(\\n|"text":")2\.1\.331 \(Claude Code\)(\\n|")'
 else
@@ -471,9 +677,9 @@ if printf '%s\n' "$scr_claude" | grep -q '\\u001b\[32m'; then
     exit 1
 fi
 
-w_codex="$("$RUN_CMUX" --session "$SESSION" --json terminal "$term_codex" screen wait --pattern '(?m)^CODEX_PTY_READY$' --timeout-ms 45000)"
+w_codex="$("$QUERY_CMUX" --session "$SESSION" --json terminal "$term_codex" screen wait --pattern '(?m)^CODEX_PTY_READY$' --timeout-ms 45000)"
 printf '%s\n' "$w_codex" | grep -q '"matched"[[:space:]]*:[[:space:]]*true'
-scr_codex="$("$RUN_CMUX" --session "$SESSION" --json terminal "$term_codex" screen read)"
+scr_codex="$("$QUERY_CMUX" --session "$SESSION" --json terminal "$term_codex" screen read)"
 if [ "$HAS_HARNESSES" -eq 1 ]; then
     printf '%s\n' "$scr_codex" | grep -Eq '(\\n|"text":")codex-cli 0\.115\.0(\\n|")'
 else
@@ -488,9 +694,9 @@ echo "STAGE3_REAL_CLAUDE_AND_CODEX_IN_PTYS_OK"
 
 STAGE="4/5-bidirectional-collab"
 echo "=== [4/5] Bidirectional multi-terminal communication loop ==="
-mkdir -p /tmp/cmux-collab-repo
+mkdir -p "$COLLAB_REPO"
 (
-    cd /tmp/cmux-collab-repo
+    cd "$COLLAB_REPO"
     git init -q
     git config user.name "StarryOS cmux"
     git config user.email "cmux@starry.local"
@@ -503,14 +709,14 @@ RS
     git add net_port.rs
     git commit -q -m "seed collab workspace"
 )
-expected_sha="$(sha256sum /tmp/cmux-collab-repo/net_port.rs | awk '{print $1}')"
+expected_sha="$(sha256sum "$COLLAB_REPO/net_port.rs" | awk '{print $1}')"
 short_sha="$(printf '%.16s' "$expected_sha")"
 
 cat > "$WORK/codex-peer.sh" <<'CODEX_PEER'
 #!/bin/sh
 set -eu
 SELF_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-RUN_CMUX="$SELF_DIR/bin/run-cmux"
+QUERY_CMUX="$SELF_DIR/bin/query-cmux"
 SEND_TERM_LINE="$SELF_DIR/bin/send-term-line"
 CREATE_NOTIF="$SELF_DIR/bin/create-notif"
 printf '{"session_id":"starry-codex-01"}' | "$CMUX_TUI_HOOK" codex SessionStart >/dev/null
@@ -525,7 +731,7 @@ printf '{"session_id":"starry-codex-01","prompt":"scan repo"}' | "$CMUX_TUI_HOOK
 seen_working=0
 poll_i=0
 while [ "$poll_i" -lt 150 ]; do
-    self_list="$("$RUN_CMUX" --json agent list)"
+    self_list="$("$QUERY_CMUX" --json agent list)"
     if printf '%s\n' "$self_list" | grep -q "\"state\":\"working\",\"terminal_id\":\"$CMUX_TUI_TERMINAL_ID\""; then
         seen_working=1
         break
@@ -555,17 +761,17 @@ cat > "$WORK/claude-peer.sh" <<'CLAUDE_PEER'
 #!/bin/sh
 set -eu
 SELF_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-RUN_CMUX="$SELF_DIR/bin/run-cmux"
+QUERY_CMUX="$SELF_DIR/bin/query-cmux"
 SEND_TERM_LINE="$SELF_DIR/bin/send-term-line"
-CREATE_NOTIF="$SELF_DIR/bin/create-notif"
 expected_sha="$1"
+collab_repo="$2"
 printf '{"session_id":"starry-claude-01"}' | "$CMUX_TUI_HOOK" claude SessionStart >/dev/null
 
 # Discover peer Codex terminal via shared cmux-tui agent registry.
 peer_term=""
 tries=0
 while [ "$tries" -lt 150 ]; do
-    agents_json="$("$RUN_CMUX" --json agent list)"
+    agents_json="$("$QUERY_CMUX" --json agent list)"
     for t in $(printf '%s\n' "$agents_json" | grep -o 'term_[0-9a-f]\{32\}'); do
         if [ "$t" != "$CMUX_TUI_TERMINAL_ID" ]; then
             peer_term="$t"
@@ -586,7 +792,7 @@ fi
 printf '{"session_id":"starry-claude-01","prompt":"coordinate scan"}' | "$CMUX_TUI_HOOK" claude UserPromptSubmit >/dev/null
 
 "$SEND_TERM_LINE" "$peer_term" "TASK_SCAN" \
-    "TASK_SCAN /tmp/cmux-collab-repo STARRY_AGENT_COLLAB_TOKEN_77 $CMUX_TUI_TERMINAL_ID"
+    "TASK_SCAN $collab_repo STARRY_AGENT_COLLAB_TOKEN_77 $CMUX_TUI_TERMINAL_ID"
 
 printf '{"session_id":"starry-claude-01"}' | "$CMUX_TUI_HOOK" claude Stop >/dev/null
 
@@ -597,10 +803,10 @@ test "$reply_sha" = "$expected_sha"
 
 # Wait for Codex peer screen completion and cross-check notification ledger.
 short_expected="$(printf '%.16s' "$expected_sha")"
-w_peer="$("$RUN_CMUX" --json terminal "$peer_term" screen wait --pattern "(?m)^CODEX_PEER_DONE:${short_expected}\$" --timeout-ms 30000)"
+w_peer="$("$QUERY_CMUX" --json terminal "$peer_term" screen wait --pattern "(?m)^CODEX_PEER_DONE:${short_expected}\$" --timeout-ms 30000)"
 printf '%s\n' "$w_peer" | grep -q '"matched"[[:space:]]*:[[:space:]]*true'
 
-notifs="$("$RUN_CMUX" --json notification list)"
+notifs="$("$QUERY_CMUX" --json notification list)"
 printf '%s\n' "$notifs" | grep -q '"title":"codex-scan-done"'
 printf '%s\n' "$notifs" | grep -q "sha=${expected_sha}"
 
@@ -610,19 +816,19 @@ chmod 0755 "$WORK/claude-peer.sh"
 
 # Start Codex peer first and wait until it is listening on stdin, then start Claude peer.
 "$SEND_TERM_LINE" "$term_codex" "codex-peer.sh" "$WORK/codex-peer.sh" --session "$SESSION"
-w_listen="$("$RUN_CMUX" --session "$SESSION" --json terminal "$term_codex" screen wait --pattern '(?m)^CODEX_AGENT_LISTENING$' --timeout-ms 30000)"
+w_listen="$("$QUERY_CMUX" --session "$SESSION" --json terminal "$term_codex" screen wait --pattern '(?m)^CODEX_AGENT_LISTENING$' --timeout-ms 30000)"
 printf '%s\n' "$w_listen" | grep -q '"matched"[[:space:]]*:[[:space:]]*true'
 
-"$SEND_TERM_LINE" "$term_claude" "claude-peer.sh" "$WORK/claude-peer.sh $expected_sha" --session "$SESSION"
+"$SEND_TERM_LINE" "$term_claude" "claude-peer.sh" "$WORK/claude-peer.sh $expected_sha $COLLAB_REPO" --session "$SESSION"
 
-w_collab="$("$RUN_CMUX" --session "$SESSION" --json terminal "$term_claude" screen wait --pattern "(?m)^CLAUDE_CODEX_COLLAB_OK:${short_sha}\$" --timeout-ms 45000)"
+w_collab="$("$QUERY_CMUX" --session "$SESSION" --json terminal "$term_claude" screen wait --pattern "(?m)^CLAUDE_CODEX_COLLAB_OK:${short_sha}\$" --timeout-ms 45000)"
 printf '%s\n' "$w_collab" | grep -q '"matched"[[:space:]]*:[[:space:]]*true'
 
 final_agents=""
 idle_count=0
 poll_idle=0
 while [ "$poll_idle" -lt 150 ]; do
-    final_agents="$("$RUN_CMUX" --session "$SESSION" --json agent list)"
+    final_agents="$("$QUERY_CMUX" --session "$SESSION" --json agent list)"
     idle_count="$(printf '%s\n' "$final_agents" | grep -o '"state":"idle"' | wc -l | tr -d ' ')"
     if [ "$idle_count" -eq 2 ]; then
         break
@@ -640,7 +846,7 @@ echo "=== [5/5] Live TUI PTY attach/detach, SSH remote access, remote-ws bridge,
 /usr/libexec/cmux-tui/pty-attach-probe "$(command -v cmux-tui)" "$SESSION" "CODEX_PEER_DONE" "$term_codex"
 
 # Server must survive both full-session and single-terminal client detaches.
-post_detach_status="$("$RUN_CMUX" --session "$SESSION" --json server status)"
+post_detach_status="$("$QUERY_CMUX" --session "$SESSION" --json server status)"
 printf '%s\n' "$post_detach_status" | grep -q '"status":"running"'
 
 # Verify native SSH session inspection over dropbear + dbclient.
@@ -682,16 +888,16 @@ dropbearkey -t ed25519 -f "$WORK/client_ed25519" >/dev/null 2>&1
     dropbearkey -y -f "$WORK/client_ed25519" 2>/dev/null | grep '^ssh-ed25519 ' >> /root/.ssh/authorized_keys
 )
 chmod 0600 /root/.ssh/authorized_keys
-rm -f /run/cmux-dropbear-2229.pid
-dropbear -E -p 127.0.0.1:2229 -r "$WORK/host_ed25519" -P /run/cmux-dropbear-2229.pid >"$WORK/dropbear.log" 2>&1
+SSH_PORT="$(pick_free_loopback_port 2229 2259)"
+dropbear -E -p "127.0.0.1:${SSH_PORT}" -r "$WORK/host_ed25519" -P "$DROPBEAR_PID_FILE" >"$WORK/dropbear.log" 2>&1
 
 db_ready=0
 db_i=0
 ssh_terms=""
 while [ "$db_i" -lt 50 ]; do
-    if [ -s /run/cmux-dropbear-2229.pid ]; then
-        if ssh_terms="$(HOME="$WORK/empty-ssh-home" dbclient -y -y -i "$WORK/client_ed25519" -p 2229 root@127.0.0.1 \
-            "TMPDIR='$TMPDIR' '$RUN_CMUX' --session '$SESSION' --json terminal list" 2>/dev/null | tr -d '\r')" \
+    if [ -s "$DROPBEAR_PID_FILE" ]; then
+        if ssh_terms="$(HOME="$WORK/empty-ssh-home" dbclient -y -y -i "$WORK/client_ed25519" -p "$SSH_PORT" root@127.0.0.1 \
+            "PATH='$PATH' TMPDIR='$TMPDIR' '$QUERY_CMUX' --session '$SESSION' --json terminal list" 2>/dev/null | tr -d '\r')" \
             && [ -n "$ssh_terms" ]; then
             db_ready=1
             break
@@ -705,20 +911,19 @@ printf '%s\n' "$ssh_terms" | grep -q "$term_claude"
 printf '%s\n' "$ssh_terms" | grep -q "$term_codex"
 
 restore_authorized_keys
-if [ -f /run/cmux-dropbear-2229.pid ]; then
-    kill "$(cat /run/cmux-dropbear-2229.pid)" 2>/dev/null || true
-    rm -f /run/cmux-dropbear-2229.pid
+if [ -f "$DROPBEAR_PID_FILE" ]; then
+    kill "$(cat "$DROPBEAR_PID_FILE")" 2>/dev/null || true
+    rm -f "$DROPBEAR_PID_FILE"
 fi
 
 # Verify cmux-tui native remote-ws network bridge (Noise + WebSocket -> mapped local socket).
 prepare_state_dirs
-rm -rf /root/.local/state/cmux-smoke-cstate /root/.local/state/cmux-smoke-client.sock
-mkdir -p -m 0700 /root/.local/state/cmux-smoke-cstate
-cmux-tui remote connect "ws://127.0.0.1:7789/v1/link" \
+mkdir -p -m 0700 "$CSTATE_DIR"
+cmux-tui remote connect "ws://127.0.0.1:${WS_PORT}/v1/link" \
     --carrier \
     --headless \
-    --local-socket /root/.local/state/cmux-smoke-client.sock \
-    --state-dir /root/.local/state/cmux-smoke-cstate \
+    --local-socket "$CLIENT_SOCK" \
+    --state-dir "$CSTATE_DIR" \
     >"$WORK/remote-client.log" 2>&1 &
 REMOTE_CLI_PID="$!"
 
@@ -726,8 +931,8 @@ remote_ready=0
 ri=0
 remote_terms=""
 while [ "$ri" -lt 200 ]; do
-    if [ -S /root/.local/state/cmux-smoke-client.sock ]; then
-        if remote_terms="$(cmux-tui --socket /root/.local/state/cmux-smoke-client.sock --json terminal list 2>/dev/null)"; then
+    if [ -S "$CLIENT_SOCK" ]; then
+        if remote_terms="$(cmux-tui --socket "$CLIENT_SOCK" --json terminal list 2>/dev/null)"; then
             remote_ready=1
             break
         fi
@@ -749,17 +954,17 @@ printf '%s\n' "$remote_terms" | grep -q "$term_claude"
 printf '%s\n' "$remote_terms" | grep -q "$term_codex"
 
 "$CREATE_NOTIF" "remote-ws-bridge" "verified-over-ws" \
-    --socket /root/.local/state/cmux-smoke-client.sock
-bridge_notifs="$("$RUN_CMUX" --session "$SESSION" --json notification list)"
+    --socket "$CLIENT_SOCK"
+bridge_notifs="$("$QUERY_CMUX" --session "$SESSION" --json notification list)"
 printf '%s\n' "$bridge_notifs" | grep -q '"title":"remote-ws-bridge"'
 printf '%s\n' "$bridge_notifs" | grep -q 'verified-over-ws'
 
 kill "$REMOTE_CLI_PID" 2>/dev/null || true
 wait "$REMOTE_CLI_PID" 2>/dev/null || true
 REMOTE_CLI_PID=""
-rm -rf /root/.local/state/cmux-smoke-cstate /root/.local/state/cmux-smoke-client.sock
+rm -rf "$CSTATE_DIR" "$CLIENT_SOCK"
 
-"$RUN_CMUX" --session "$SESSION" server stop
+stop_cmux_server
 wait "$SRV_PID" 2>/dev/null || true
 SRV_PID=""
 

@@ -301,8 +301,10 @@ prepare_cmux_tui_assets() {
         tar -xzf "$tgz" -C "$tmp_dir/cmux-pkg"
         require_sha256 "$CMUX_TUI_BIN_SHA256" "$tmp_dir/cmux-pkg/package/bin/cmux-tui"
         require_sha256 "$CMUX_TUI_HOOK_SHA256" "$tmp_dir/cmux-pkg/package/bin/cmux-tui-hook"
-        install -m 0755 "$tmp_dir/cmux-pkg/package/bin/cmux-tui" "$bin"
-        install -m 0755 "$tmp_dir/cmux-pkg/package/bin/cmux-tui-hook" "$hook"
+        install -m 0755 "$tmp_dir/cmux-pkg/package/bin/cmux-tui" "$bin.tmp.$$"
+        install -m 0755 "$tmp_dir/cmux-pkg/package/bin/cmux-tui-hook" "$hook.tmp.$$"
+        mv -f "$bin.tmp.$$" "$bin"
+        mv -f "$hook.tmp.$$" "$hook"
     fi
 
     install -Dm0755 "$bin" "$overlay_dir/usr/local/bin/cmux-tui"
@@ -321,7 +323,8 @@ prepare_claude_assets() {
         local dl="$tmp_dir/claude.download"
         host_https_fetch "$CLAUDE_URL" "$dl"
         require_sha256 "$CLAUDE_SHA256" "$dl"
-        install -m 0755 "$dl" "$cached"
+        install -m 0755 "$dl" "$cached.tmp.$$"
+        mv -f "$cached.tmp.$$" "$cached"
     fi
 
     install -Dm0755 "$cached" "$overlay_dir/usr/local/bin/claude"
@@ -344,8 +347,10 @@ prepare_codex_assets() {
         local src_rg="$tmp_dir/codex-pkg/package/vendor/x86_64-unknown-linux-musl/path/rg"
         require_sha256 "$CODEX_SHA256" "$src_codex"
         require_sha256 "$RG_SHA256" "$src_rg"
-        install -m 0755 "$src_codex" "$codex_bin"
-        install -m 0755 "$src_rg" "$rg_bin"
+        install -m 0755 "$src_codex" "$codex_bin.tmp.$$"
+        install -m 0755 "$src_rg" "$rg_bin.tmp.$$"
+        mv -f "$codex_bin.tmp.$$" "$codex_bin"
+        mv -f "$rg_bin.tmp.$$" "$rg_bin"
     fi
 
     install -Dm0755 "$codex_bin" "$overlay_dir/usr/local/bin/codex"
@@ -842,7 +847,15 @@ PROFEOF
 set -eu
 if [ ! -f /usr/lib/node_modules/npm/bin/npm-cli.js ]; then
     mkdir -p /usr/lib/node_modules
-    tar -xzf /usr/share/cmux-tui/npm.tar.gz -C /usr/lib/node_modules
+    tmp_npm="$(mktemp -d /usr/lib/node_modules/.npm-extract.XXXXXX)"
+    if tar -xzf /usr/share/cmux-tui/npm.tar.gz -C "$tmp_npm" && [ -d "$tmp_npm/npm" ]; then
+        rm -rf /usr/lib/node_modules/npm
+        mv "$tmp_npm/npm" /usr/lib/node_modules/npm
+        rmdir "$tmp_npm" 2>/dev/null || rm -rf "$tmp_npm"
+    else
+        rm -rf "$tmp_npm"
+        exit 1
+    fi
 fi
 case " ${NODE_OPTIONS:-} " in
     *"/usr/share/cmux-tui/fix-proctitle.js"*) ;;
@@ -859,7 +872,15 @@ NPMEOF
 set -eu
 if [ ! -f /usr/lib/node_modules/npm/bin/npx-cli.js ]; then
     mkdir -p /usr/lib/node_modules
-    tar -xzf /usr/share/cmux-tui/npm.tar.gz -C /usr/lib/node_modules
+    tmp_npm="$(mktemp -d /usr/lib/node_modules/.npm-extract.XXXXXX)"
+    if tar -xzf /usr/share/cmux-tui/npm.tar.gz -C "$tmp_npm" && [ -d "$tmp_npm/npm" ]; then
+        rm -rf /usr/lib/node_modules/npm
+        mv "$tmp_npm/npm" /usr/lib/node_modules/npm
+        rmdir "$tmp_npm" 2>/dev/null || rm -rf "$tmp_npm"
+    else
+        rm -rf "$tmp_npm"
+        exit 1
+    fi
 fi
 case " ${NODE_OPTIONS:-} " in
     *"/usr/share/cmux-tui/fix-proctitle.js"*) ;;
@@ -929,7 +950,8 @@ compile_pty_attach_probe() {
     fi
 
     mv -f "$tmp_probe" "$probe_bin"
-    sha256sum "$app_dir/tests/pty_attach_probe.c" | awk '{print $1}' > "$hash_file"
+    sha256sum "$app_dir/tests/pty_attach_probe.c" | awk '{print $1}' > "$hash_file.tmp.$$"
+    mv -f "$hash_file.tmp.$$" "$hash_file"
 }
 
 build_guest_tests() {

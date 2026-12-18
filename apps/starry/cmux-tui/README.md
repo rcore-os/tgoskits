@@ -38,9 +38,9 @@ sequenceDiagram
     Server->>Right: "注入 CMUX_TUI_SOCKET 与 CMUX_TUI_TERMINAL_ID"
     Right->>Server: "cmux-tui-hook codex SessionStart (state=idle)"
     Left->>Server: "cmux-tui-hook claude SessionStart & agent list 发现对端"
-    Left->>Server: "terminal <right> write + keys enter 下发检索任务"
+    Left->>Server: "terminal <right> write (--bytes-base64 含回车) 下发检索任务"
     Right->>Server: "UserPromptSubmit (state=working) -> rg 检索 -> notification create"
-    Right->>Server: "terminal <left> write + keys enter 回传结果"
+    Right->>Server: "terminal <left> write (--bytes-base64 含回车) 回传结果"
     Runner->>Server: "pty-attach-probe 附加分离 / SSH 查询 / remote connect 映射套接字"
 ```
 
