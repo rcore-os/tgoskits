@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 static int fail(const char *what, long got, int err)
@@ -76,6 +77,39 @@ int main(void)
     int zero_err = errno;
     if (zero != -1 || zero_err != EFAULT)
         return fail("zero-progress tear must report -1/EFAULT", zero, zero_err);
+
+    // The vectored entry point (readv) follows the same rules: a complete
+    // first record plus a torn second record returns the 128-byte prefix,
+    // and a zero-progress tear reports -1/EFAULT (Linux signalfd_read uses
+    // one copy path for both entries).
+    if (raise(SIGUSR1) != 0 || raise(SIGUSR2) != 0)
+        return fail("raise", -1, errno);
+    struct iovec iov[2];
+    iov[0].iov_base = area + page - 128 - 4;
+    iov[0].iov_len = 128 + 4;
+    iov[1].iov_base = area + page;
+    iov[1].iov_len = 128;
+    errno = 0;
+    ssize_t torn = readv(sfd, iov, 2);
+    int torn_err = errno;
+    if (torn != 128 || torn_err != 0)
+        return fail("two-record readv must return the copied prefix of 128",
+                    torn, torn_err);
+    errno = 0;
+    ssize_t again_v = readv(sfd, iov, 2);
+    if (again_v != -1 || errno != EAGAIN)
+        return fail("readv torn record must not replay", again_v, errno);
+
+    if (raise(SIGUSR2) != 0)
+        return fail("raise", -1, errno);
+    struct iovec tear_iov;
+    tear_iov.iov_base = area + page - 4;
+    tear_iov.iov_len = 128;
+    errno = 0;
+    ssize_t zero_v = readv(sfd, &tear_iov, 1);
+    if (zero_v != -1 || errno != EFAULT)
+        return fail("zero-progress readv tear must report -1/EFAULT", zero_v,
+                    errno);
 
     puts("bugfix-signalfd-short-copy: PASS");
     return EXIT_SUCCESS;

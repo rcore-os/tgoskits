@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/timerfd.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -95,6 +96,46 @@ int main(void)
     if (after != 8 || kept != 1)
         return fail("expiration must survive the rejected read", after,
                     (int)kept);
+
+    // The vectored entry point (readv) follows the same rule: an iovec
+    // straddling into the PROT_NONE page copies the prefix and returns it
+    // as a short read (Linux timerfd_read uses one copy path for both
+    // entries).
+    its.it_value.tv_nsec = 20 * 1000 * 1000;
+    if (timerfd_settime(tfd, 0, &its, NULL) != 0)
+        return fail("timerfd_settime (readv)", -1, errno);
+    usleep(60 * 1000);
+    struct iovec iov[2];
+    iov[0].iov_base = area + page - 4;
+    iov[0].iov_len = 4;
+    iov[1].iov_base = area + page;
+    iov[1].iov_len = 4;
+    errno = 0;
+    ssize_t torn = readv(tfd, iov, 2);
+    int torn_err = errno;
+    if (torn != 4 || torn_err != 0)
+        return fail("cross-page readv must return the copied prefix of 4", torn,
+                    torn_err);
+    errno = 0;
+    uint64_t kept2 = 0;
+    struct iovec clean_iov;
+    clean_iov.iov_base = &kept2;
+    clean_iov.iov_len = sizeof kept2;
+    ssize_t after2 = readv(tfd, &clean_iov, 1);
+    if (after2 != -1 || errno != EAGAIN)
+        return fail("readv short copy consumes the count", after2, errno);
+
+    // readv control: a full copy still returns 8.
+    its.it_value.tv_nsec = 20 * 1000 * 1000;
+    if (timerfd_settime(tfd, 0, &its, NULL) != 0)
+        return fail("timerfd_settime (readv control)", -1, errno);
+    usleep(60 * 1000);
+    uint64_t ticks = 0;
+    clean_iov.iov_base = &ticks;
+    clean_iov.iov_len = sizeof ticks;
+    ssize_t full_v = readv(tfd, &clean_iov, 1);
+    if (full_v != 8)
+        return fail("control readv must return 8", full_v, errno);
 
     close(tfd);
     puts("timerfd read returns the copied prefix on a cross-page copy and "
