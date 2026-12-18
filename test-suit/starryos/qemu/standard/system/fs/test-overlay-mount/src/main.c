@@ -8,21 +8,13 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
-#include <time.h>
 #include <unistd.h>
-
-#include "../../realtime_clock.h"
 
 #define FSOPEN_CLOEXEC 0x00000001
 #define FSCONFIG_SET_STRING 1
 #define FSCONFIG_CMD_CREATE 6
 #define FSMOUNT_CLOEXEC 0x00000001
 #define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
-
-static int timespec_gt(struct timespec a, struct timespec b)
-{
-    return a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec);
-}
 
 static void require(int condition, const char *operation)
 {
@@ -210,44 +202,6 @@ static void check_partial_whiteout_effects(const char *base, const char *mountpo
     require(umount(quota) == 0 && rmdir(quota) == 0, "unmount quota upper");
 }
 
-static void check_tmpfs_write_timestamps(const char *base, const char *mountpoint)
-{
-    char storage[128], upper[160], work[160], options[640], mounted_file[160], copied[192];
-    snprintf(storage, sizeof storage, "%s/memory", base);
-    snprintf(upper, sizeof upper, "%s/upper", storage);
-    snprintf(work, sizeof work, "%s/work", storage);
-    snprintf(options, sizeof options, "lowerdir=%s/lo\\:wer\\,layer,upperdir=%s,workdir=%s",
-             base, upper, work);
-    snprintf(mounted_file, sizeof mounted_file, "%s/payload", mountpoint);
-    snprintf(copied, sizeof copied, "%s/payload", upper);
-    require(mkdir(storage, 0700) == 0, "create tmpfs mountpoint");
-    require(mount("tmpfs", storage, "tmpfs", 0, NULL) == 0, "mount tmpfs for overlay upper");
-    require(mkdir(upper, 0700) == 0 && mkdir(work, 0700) == 0, "create tmpfs upper and work");
-    require(mount("overlay", mountpoint, "overlay", 0, options) == 0, "mount overlay with tmpfs upper");
-
-    int fd = open(mounted_file, O_WRONLY | O_CLOEXEC);
-    require(fd >= 0 && write(fd, "first", 5) == 5, "copy up to tmpfs by writing");
-    struct stat first, written, closed;
-    require(fstat(fd, &first) == 0, "stat after copy-up write");
-    advance_realtime_clock(2);
-    require(write(fd, "second", 6) == 6, "write to copied-up file");
-    require(fstat(fd, &written) == 0 && written.st_size == 11, "stat after second write");
-    require(timespec_gt(written.st_ctim, first.st_ctim) &&
-                timespec_gt(written.st_mtim, first.st_mtim),
-            "overlay write advances tmpfs timestamps before close");
-    advance_realtime_clock(2);
-    require(close(fd) == 0 && stat(copied, &closed) == 0, "close and stat tmpfs upper file");
-    require(closed.st_ctim.tv_sec == written.st_ctim.tv_sec &&
-                closed.st_ctim.tv_nsec == written.st_ctim.tv_nsec &&
-                closed.st_mtim.tv_sec == written.st_mtim.tv_sec &&
-                closed.st_mtim.tv_nsec == written.st_mtim.tv_nsec,
-            "closing overlay file preserves tmpfs write timestamps");
-
-    require(umount(mountpoint) == 0 && umount(storage) == 0 && rmdir(storage) == 0,
-            "unmount overlay and tmpfs");
-    puts("overlay tmpfs write timestamps passed");
-}
-
 int main(void)
 {
     char base[] = "/overlay-mount-XXXXXX";
@@ -286,7 +240,6 @@ int main(void)
     check_xattr_copy_up(base, upper, payload);
     check_nested_copy_up(base, upper, lower);
     check_partial_whiteout_effects(base, upper, lower);
-    check_tmpfs_write_timestamps(base, upper);
 
     require(unlink(payload) == 0 && rmdir(lower) == 0 &&
                 rmdir(upper) == 0 && rmdir(base) == 0,

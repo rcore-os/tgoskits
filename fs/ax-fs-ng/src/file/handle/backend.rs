@@ -277,17 +277,16 @@ impl FileBackend {
     }
 
     fn finish_cached_write(cached: &CachedFile, written: usize) -> VfsResult<()> {
-        if written == 0 {
-            return Ok(());
-        }
-        let location = cached.location();
-        if matches!(
-            location.node_type(),
-            NodeType::RegularFile | NodeType::BlockDevice
-        ) && location
-            .entry()
-            .writeback_policy()?
-            .contains(WritebackPolicy::SYNCHRONOUS)
+        if written != 0
+            && matches!(
+                cached.location().node_type(),
+                NodeType::RegularFile | NodeType::BlockDevice
+            )
+            && cached
+                .location()
+                .entry()
+                .writeback_policy()?
+                .contains(WritebackPolicy::SYNCHRONOUS)
         {
             // Complete dirty cache pages before a write to a synchronous inode
             // is reported successful, including writes from file-backed block I/O.

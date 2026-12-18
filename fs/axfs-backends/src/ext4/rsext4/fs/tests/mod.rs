@@ -132,25 +132,7 @@ pub(super) fn observe_create_pin() -> rsext4::Ext4Result<()> {
     namespace::observe_create_pin()
 }
 
-#[derive(Clone)]
-pub(crate) struct SteppingClock(pub(crate) Arc<std::sync::atomic::AtomicI64>);
-
-impl rsext4::Clock for SteppingClock {
-    fn now(&self) -> rsext4::Ext4Result<rsext4::Ext4Timestamp> {
-        Ok(rsext4::Ext4Timestamp::new(
-            self.0.load(core::sync::atomic::Ordering::Acquire),
-            0,
-        ))
-    }
-}
-
 fn formatted_test_storage() -> (Arc<StdMutex<Vec<u8>>>, Arc<AtomicUsize>) {
-    formatted_test_storage_with_clock(Ext4Clock)
-}
-
-pub(super) fn formatted_test_storage_with_clock<C: rsext4::Clock + Send + 'static>(
-    clock: C,
-) -> (Arc<StdMutex<Vec<u8>>>, Arc<AtomicUsize>) {
     let storage = Arc::new(StdMutex::new(alloc::vec![0; TEST_DEVICE_BYTES]));
     let flushes = Arc::new(AtomicUsize::new(0));
     let blocks = (TEST_DEVICE_BYTES / TEST_SECTOR_BYTES) as u64;
@@ -164,20 +146,13 @@ pub(super) fn formatted_test_storage_with_clock<C: rsext4::Clock + Send + 'stati
         BlockRegion::from_num_blocks(blocks),
     )
     .expect("valid format-device geometry");
-    rsext4::format(disk, clock, MkfsOptions::default()).expect("format test image");
+    rsext4::format(disk, Ext4Clock, MkfsOptions::default()).expect("format test image");
 
     (storage, flushes)
 }
 
 fn test_filesystem(readonly_fallback: bool) -> (Ext4Filesystem, Arc<AtomicUsize>) {
-    test_filesystem_with_clock(Ext4Clock, readonly_fallback)
-}
-
-pub(super) fn test_filesystem_with_clock<C: rsext4::Clock + Clone + Send + 'static>(
-    clock: C,
-    readonly_fallback: bool,
-) -> (Ext4Filesystem, Arc<AtomicUsize>) {
-    let (storage, flushes) = formatted_test_storage_with_clock(clock.clone());
+    let (storage, flushes) = formatted_test_storage();
 
     if readonly_fallback {
         let mut storage = storage.lock().unwrap();
@@ -190,22 +165,13 @@ pub(super) fn test_filesystem_with_clock<C: rsext4::Clock + Clone + Send + 'stat
         superblock.to_disk_bytes(superblock_bytes);
     }
 
-    mount_test_storage_with_clock(storage, flushes, readonly_fallback, clock)
+    mount_test_storage(storage, flushes, readonly_fallback)
 }
 
 fn mount_test_storage(
     storage: Arc<StdMutex<Vec<u8>>>,
     flushes: Arc<AtomicUsize>,
     readonly_fallback: bool,
-) -> (Ext4Filesystem, Arc<AtomicUsize>) {
-    mount_test_storage_with_clock(storage, flushes, readonly_fallback, Ext4Clock)
-}
-
-fn mount_test_storage_with_clock<C: rsext4::Clock + Send + 'static>(
-    storage: Arc<StdMutex<Vec<u8>>>,
-    flushes: Arc<AtomicUsize>,
-    readonly_fallback: bool,
-    clock: C,
 ) -> (Ext4Filesystem, Arc<AtomicUsize>) {
     let blocks = (TEST_DEVICE_BYTES / TEST_SECTOR_BYTES) as u64;
 
@@ -216,7 +182,7 @@ fn mount_test_storage_with_clock<C: rsext4::Clock + Send + 'static>(
     };
     let disk = Ext4Disk::new(Box::new(mount_device), BlockRegion::from_num_blocks(blocks))
         .expect("valid mount-device geometry");
-    let services = MountServices::new(clock, Ext4Entropy, Ext4Observer)
+    let services = MountServices::new(Ext4Clock, Ext4Entropy, Ext4Observer)
         .with_mmp(Ext4Delay, MmpIdentity::default());
     let ext4 = rsext4::Ext4::mount_with_readonly_fallback(disk, services)
         .expect("mount error-state image read-only");
@@ -384,14 +350,4 @@ fn final_root_reference_releases_the_backing_device() {
         backing.upgrade().is_none(),
         "the final filesystem reference must release its backing device"
     );
-}
-
-#[cfg(feature = "host-test")]
-pub(crate) fn test_ext4_location_in(
-    domain: &Arc<axfs_ng_vfs::VfsDomain>,
-    clock_secs: Arc<std::sync::atomic::AtomicI64>,
-) -> axfs_ng_vfs::Location {
-    let (fs, _) = test_filesystem_with_clock(SteppingClock(clock_secs), false);
-    let (_, vfs) = publish_fixture_in(fs, domain);
-    axfs_ng_vfs::Mountpoint::new_root(&vfs).root_location()
 }

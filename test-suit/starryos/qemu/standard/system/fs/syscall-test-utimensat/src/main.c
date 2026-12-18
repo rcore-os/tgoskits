@@ -11,7 +11,6 @@
 #include <unistd.h>
 #include <errno.h>
 
-#include "../../realtime_clock.h"
 #include "test_framework.h"
 
 #define TMPFILE  "/tmp/test-utimensat-file"
@@ -32,6 +31,9 @@
 #endif
 #ifndef STATX_ATIME
 #define STATX_ATIME 0x00000020U
+#endif
+#ifndef STATX_CTIME
+#define STATX_CTIME 0x00000080U
 #endif
 #ifndef STATX_MTIME
 #define STATX_MTIME 0x00000040U
@@ -75,7 +77,7 @@ static int create_tmpfile(const char *path)
 		perror("creat");
 		exit(1);
 	}
-	write(fd, "x", 1);
+	CHECK_RET(write(fd, "x", 1), 1, "write tmpfile");
 	close(fd);
 	return fd;
 }
@@ -378,7 +380,7 @@ void test_empty_path(void)
 	unlink(TMPFILE);
 	int fd = open(TMPFILE, O_CREAT | O_RDWR, 0644);
 	CHECK(fd >= 0, "open tmpfile");
-	write(fd, "x", 1);
+	CHECK_RET(write(fd, "x", 1), 1, "write tmpfile");
 
 	struct timespec ts[2];
 	ts[0].tv_sec  = 1700000000;
@@ -469,55 +471,80 @@ void test_ebadf(void)
 	TEST_DONE();
 }
 
-static struct stat path_status(const char *path)
+/* ================================================================ */
+
+/* Backdate mtime so even operations in the same clock tick are observable. */
+static void backdate_dir(const char *path)
 {
-	struct stat st;
-	if (stat(path, &st) != 0) {
-		perror(path);
-		exit(1);
-	}
-	return st;
+	struct timespec times[2] = {{.tv_nsec = UTIME_OMIT}, {.tv_sec = 1}};
+	CHECK_RET(syscall(SYS_utimensat, AT_FDCWD, path, times, 0), 0, path);
 }
 
-/* An explicit atime-only update (mtime UTIME_OMIT) is a metadata change and
- * must advance ctime, like Linux notify_change. */
-void test_explicit_atime_only_advances_ctime(void)
+static void check_dir_times(const char *path, const char *operation)
 {
-	TEST_START("explicit_atime_only_advances_ctime");
-	syscall(SYS_unlinkat, AT_FDCWD, TMPFILE, 0);
-	create_tmpfile(TMPFILE);
+	struct statx_abi st;
+	long ret = syscall(SYS_statx, AT_FDCWD, path, 0,
+			   STATX_MTIME | STATX_CTIME, &st);
+	if (ret != 0) {
+		FAIL_CALL(path, ret, errno);
+		return;
+	}
+	CHECK(st.stx_mtime.tv_sec > 1 &&
+	      st.stx_mtime.tv_sec == st.stx_ctime.tv_sec &&
+	      st.stx_mtime.tv_nsec == st.stx_ctime.tv_nsec, operation);
+}
 
-	struct stat st0 = path_status(TMPFILE);
-	advance_realtime_clock(2);
+static void test_directory_times(void)
+{
+	TEST_START("directory_times");
+	const char *src = "/tmp/utimensat-src";
+	const char *dst = "/tmp/utimensat-dst";
+	const char *file = "/tmp/utimensat-src/file";
+	const char *alias = "/tmp/utimensat-src/alias";
+	const char *moved = "/tmp/utimensat-dst/file";
 
-	struct timespec ts[2];
-	ts[0].tv_sec = 1000000000;
-	ts[0].tv_nsec = 5;
-	ts[1].tv_nsec = UTIME_OMIT;
-	CHECK_RET(syscall(SYS_utimensat, AT_FDCWD, TMPFILE, ts, 0), 0,
-		  "utimensat atime only");
+	CHECK_RET(syscall(SYS_mkdirat, AT_FDCWD, src, 0700), 0, src);
+	CHECK_RET(syscall(SYS_mkdirat, AT_FDCWD, dst, 0700), 0, dst);
+	backdate_dir(src);
+	int fd = syscall(SYS_openat, AT_FDCWD, file, O_CREAT | O_EXCL | O_RDWR, 0600);
+	CHECK(fd >= 0, "create file");
+	if (fd >= 0)
+		close(fd);
+	check_dir_times(src, "create");
 
-	struct stat st1 = path_status(TMPFILE);
-	CHECK(st1.st_atim.tv_sec == 1000000000 && st1.st_atim.tv_nsec == 5,
-	      "atime not set to explicit value");
-	CHECK(st1.st_mtim.tv_sec == st0.st_mtim.tv_sec &&
-		      st1.st_mtim.tv_nsec == st0.st_mtim.tv_nsec,
-	      "UTIME_OMIT changed mtime");
-	CHECK(st1.st_ctim.tv_sec > st0.st_ctim.tv_sec ||
-		      (st1.st_ctim.tv_sec == st0.st_ctim.tv_sec &&
-		       st1.st_ctim.tv_nsec > st0.st_ctim.tv_nsec),
-	      "explicit atime-only update did not advance ctime");
+	backdate_dir(src);
+	CHECK_RET(syscall(SYS_linkat, AT_FDCWD, file, AT_FDCWD, alias, 0), 0, "link");
+	check_dir_times(src, "hard link");
 
-	syscall(SYS_unlinkat, AT_FDCWD, TMPFILE, 0);
+	backdate_dir(src);
+	CHECK_ERR(syscall(SYS_linkat, AT_FDCWD, file, AT_FDCWD, alias, 0), EEXIST, "duplicate link");
+	CHECK_RET(syscall(SYS_renameat2, AT_FDCWD, file, AT_FDCWD, alias, 0), 0, "same inode");
+	struct stat st;
+	if (stat(src, &st) == 0)
+		CHECK(st.st_mtime == 1, "failed link or no-op rename changed parent mtime");
+	else
+		FAIL_CALL(src, -1, errno);
+
+	backdate_dir(dst);
+	CHECK_RET(syscall(SYS_renameat2, AT_FDCWD, file, AT_FDCWD, moved, 0), 0, "rename");
+	check_dir_times(src, "rename source");
+	check_dir_times(dst, "rename target");
+
+	backdate_dir(src);
+	CHECK_RET(syscall(SYS_unlinkat, AT_FDCWD, alias, 0), 0, "unlink");
+	check_dir_times(src, "unlink");
+	CHECK_RET(unlink(moved), 0, moved);
+	CHECK_RET(rmdir(src), 0, src);
+	CHECK_RET(rmdir(dst), 0, dst);
 	TEST_DONE();
 }
 
 int main(void)
 {
 	printf("STARRY_GROUPED_TEST_START\n");
+	test_directory_times();
 
 	test_set_specific_times();
-	test_explicit_atime_only_advances_ctime();
 	test_ext4_whole_times();
 	test_utime_now();
 	test_utime_omit();

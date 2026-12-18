@@ -349,31 +349,6 @@ where
         self.inspect_inode(number, inode)
     }
 
-    /// Updates only the inode access time without advancing change time.
-    pub fn touch_inode_atime(
-        &mut self,
-        number: InodeNumber,
-        atime: Ext4Timestamp,
-    ) -> Ext4Result<InodeInfo> {
-        self.ensure_writable("inode:touch_atime")?;
-        let current = self.inode(number)?;
-        if current.flags.contains(InodeFlags::NO_ATIME) {
-            return Ok(current);
-        }
-        let mut inode = self.filesystem.get_inode_by_num(&mut self.device, number)?;
-        self.filesystem.finalize_inode_update(
-            &mut self.device,
-            number,
-            &mut inode,
-            Ext4InodeMetadataUpdate {
-                reason: Ext4MetadataReason::Read,
-                atime: Some(Ext4TimeSpec::Set(atime)),
-                ..Default::default()
-            },
-        )?;
-        self.inspect_inode(number, inode)
-    }
-
     pub(super) fn inspect_inode(
         &self,
         number: InodeNumber,

@@ -3,7 +3,7 @@ use core::any::Any;
 
 use axfs_ng_vfs::{
     DeviceId, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
-    RawSpinLock, SpecialNodeKind, TimestampOps, TypeMap, VfsResult,
+    RawSpinLock, SpecialNodeKind, TypeMap, VfsResult,
 };
 use inherit_methods_macro::inherit_methods;
 
@@ -73,10 +73,6 @@ impl NodeOps for DeviceNode {
 
     fn flags(&self) -> NodeFlags {
         self.ops.flags()
-    }
-
-    fn timestamp_ops(&self) -> Option<&dyn TimestampOps> {
-        self.node.timestamp_ops()
     }
 
     fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {

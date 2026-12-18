@@ -7,8 +7,8 @@ use slab::Slab;
 use super::DirMaker;
 use crate::{
     DeviceId, DirEntry, DirNode, Filesystem, FilesystemMountLease, FilesystemOps, Metadata,
-    MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, StatFs, TimestampOps, VfsDomain,
-    VfsResult, WeakDirEntry, path::MAX_NAME_LEN,
+    MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, StatFs, VfsDomain, VfsResult,
+    WeakDirEntry, path::MAX_NAME_LEN,
 };
 
 /// Returns a dummy filesystem statistics.
@@ -223,16 +223,5 @@ impl NodeOps for SimpleFsNode {
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
-    }
-
-    fn timestamp_ops(&self) -> Option<&dyn TimestampOps> {
-        Some(self)
-    }
-}
-
-impl TimestampOps for SimpleFsNode {
-    fn touch_atime(&self, atime: Duration) -> VfsResult<()> {
-        self.metadata.lock_irqsave().atime = atime;
-        Ok(())
     }
 }

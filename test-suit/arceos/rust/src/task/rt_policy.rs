@@ -20,7 +20,7 @@ use ax_std::os::arceos::{
     task::{
         sched::{CpuId, CpuSet, FairMode, Nice, RtPriority, SchedulePolicy},
         thread::{
-            ThreadId,
+            ThreadHandle, ThreadId,
             current::{current_thread_id, set_current_thread_affinity},
         },
     },
@@ -75,14 +75,10 @@ fn higher_priority_wake_preempts_current() {
 
     let worker = thread::spawn(|| {
         assert!(ax_set_current_affinity(AxCpuMask::one_shot(0)).is_ok());
-        let current = current_thread_id().expect("RT wakee must have a thread identity");
-        ax_std::os::arceos::task::thread::ThreadHandle::lookup(current)
-            .and_then(|thread| {
-                thread.set_policy(SchedulePolicy::fifo(
-                    RtPriority::new(80).expect("priority 80 must be valid"),
-                ))
-            })
-            .expect("RT wakee must enter FIFO policy");
+        ax_std::thread::set_current_policy(SchedulePolicy::fifo(
+            RtPriority::new(80).expect("priority 80 must be valid"),
+        ))
+        .expect("RT wakee must enter FIFO policy");
         WAKE_READY.store(true, Ordering::Release);
         api::ax_wait_queue_wait_until(&WAKE_WAIT, || WAKE_GO.load(Ordering::Acquire), None);
         WAKE_RAN.store(true, Ordering::Release);
@@ -100,13 +96,17 @@ fn higher_priority_wake_preempts_current() {
     );
 
     let current = current_thread_id().expect("RT controller must have a thread identity");
-    ax_std::os::arceos::task::thread::ThreadHandle::lookup(current)
-        .and_then(|thread| {
-            thread.set_policy(SchedulePolicy::fifo(
-                RtPriority::new(10).expect("priority 10 must be valid"),
-            ))
-        })
-        .expect("RT controller must enter lower-priority FIFO policy");
+    let handle = ThreadHandle::lookup(current).expect("RT controller must have a thread handle");
+    let saved_policy = handle.base_policy();
+    let fifo = SchedulePolicy::fifo(RtPriority::new(10).expect("priority 10 must be valid"));
+    ax_std::thread::set_current_policy(fifo).expect("RT controller must enter FIFO policy");
+    assert_eq!(handle.base_policy(), fifo);
+
+    assert!(matches!(
+        api::ax_set_current_policy(SchedulePolicy::KernelStop),
+        Err(ax_std::os::arceos::api::ApiError::OperationNotSupported)
+    ));
+    assert_eq!(handle.base_policy(), fifo);
     WAKE_GO.store(true, Ordering::Release);
     wait_until(
         || api::ax_wait_queue_wake(&WAKE_WAIT, 1) == 1,
@@ -117,9 +117,8 @@ fn higher_priority_wake_preempts_current() {
         "a higher-priority FIFO wakee did not preempt a runnable lower-priority FIFO task"
     );
 
-    ax_std::os::arceos::task::thread::ThreadHandle::lookup(current)
-        .and_then(|thread| thread.set_policy(SchedulePolicy::fair(Nice::ZERO, FairMode::Normal)))
-        .expect("RT controller must restore Fair policy");
+    ax_std::thread::set_current_policy(saved_policy)
+        .expect("RT controller must restore its original policy");
     worker.join().expect("RT wakee must exit normally");
 }
 

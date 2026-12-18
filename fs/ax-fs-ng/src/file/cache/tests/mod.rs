@@ -524,66 +524,6 @@ fn in_memory_inode_cache_is_shared_across_independent_dentries() {
 }
 
 #[test]
-fn in_flight_memory_write_completes_across_readonly_remount() {
-    struct RemountingSource<'a> {
-        mountpoint: &'a Mountpoint,
-        bytes: &'a [u8],
-    }
-
-    impl ax_io::IoBuf for RemountingSource<'_> {
-        fn remaining(&self) -> usize {
-            self.bytes.len()
-        }
-    }
-
-    impl ax_io::Read for RemountingSource<'_> {
-        fn read(&mut self, destination: &mut [u8]) -> ax_io::Result<usize> {
-            self.mountpoint
-                .set_filesystem_readonly(true)
-                .expect("readonly remount during in-flight write should succeed");
-            self.bytes.read(destination)
-        }
-    }
-
-    with_test_page_provider(true, |_| {
-        let filesystem = crate::test_memory::tmpfs();
-        let mountpoint = Mountpoint::new_root(&filesystem);
-        let root = mountpoint.root_location();
-        let location = root
-            .create(
-                "file",
-                axfs_ng_vfs::CreateSpec::Regular,
-                axfs_ng_vfs::CreateAttr::new(NodePermission::default(), 0, 0),
-            )
-            .unwrap();
-        let file = crate::file::open::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open_loc(location)
-            .unwrap()
-            .into_file()
-            .unwrap();
-
-        let written = file.write_at(
-            RemountingSource {
-                mountpoint: &mountpoint,
-                bytes: b"x",
-            },
-            0,
-        );
-        assert!(file.location().is_readonly());
-        let mut data = [0];
-        assert_eq!(file.read_at(&mut data[..], 0), Ok(1));
-        assert_eq!(&data, b"x");
-        assert_eq!(written, Ok(1));
-        assert_eq!(
-            file.write_at(&b"y"[..], 0),
-            Err(VfsError::ReadOnlyFilesystem)
-        );
-    });
-}
-
-#[test]
 fn writeback_completes_short_writes_before_cleaning_pages() {
     with_test_page_provider(true, |_| {
         let backing = Arc::new(CacheTestFile::new(vec![0; PAGE_SIZE]));

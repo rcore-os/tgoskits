@@ -112,22 +112,12 @@ impl RetiredPageBatch {
 impl CacheIo {
     /// Reserves backing storage and keeps the cached length coherent.
     pub fn preallocate(&self, offset: u64, len: u64, mode: PreallocationMode) -> VfsResult<()> {
-        self.finish_in_memory_mutation(self.preallocate_tracked(offset, len, mode)?)
-    }
-
-    fn preallocate_tracked(
-        &self,
-        offset: u64,
-        len: u64,
-        mode: PreallocationMode,
-    ) -> VfsResult<bool> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
         let _layout = self.shared.mapping_layout_lock.lock();
         let _writeback = self.shared.writeback_lock.lock();
         let _io = self.shared.io_lock.lock();
-        let extended = mode == PreallocationMode::ExtendSize && end > self.shared.len();
-        let next_epoch = extended
+        let next_epoch = (mode == PreallocationMode::ExtendSize && end > self.shared.len())
             .then(|| self.shared.prepare_mapping_epoch())
             .transpose()?;
         self.operate_backing(offset, len, FileRangeOperation::Allocate(mode))?;
@@ -135,10 +125,7 @@ impl CacheIo {
             self.shared.update_len_max(end);
             self.shared.publish_mapping_epoch(next_epoch);
         }
-        // Even a non-extending allocation modifies the file's allocation state
-        // and must refresh in-memory timestamps on success; `extended` only
-        // gates EOF growth and mapping-epoch publication.
-        Ok(true)
+        Ok(())
     }
 
     /// Applies a mapping-changing range operation without allowing cached
@@ -149,26 +136,15 @@ impl CacheIo {
         len: u64,
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
-        self.finish_in_memory_mutation(self.operate_range_tracked(offset, len, operation)?)
-    }
-
-    fn operate_range_tracked(
-        &self,
-        offset: u64,
-        len: u64,
-        operation: FileRangeOperation,
-    ) -> VfsResult<bool> {
         if let FileRangeOperation::Allocate(mode) = operation {
-            return self.preallocate_tracked(offset, len, mode);
+            return self.preallocate(offset, len, mode);
         }
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         if matches!(
             operation,
             FileRangeOperation::CollapseRange | FileRangeOperation::InsertRange
         ) {
-            return self
-                .operate_shifted_range(offset, len, operation)
-                .map(|_| true);
+            return self.operate_shifted_range(offset, len, operation);
         }
         let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
         loop {
@@ -240,20 +216,8 @@ impl CacheIo {
             if operation == FileRangeOperation::ZeroRange(PreallocationMode::ExtendSize) {
                 self.shared.update_len_max(end);
             }
-            let mutated = match operation {
-                FileRangeOperation::ZeroRange(PreallocationMode::ExtendSize) => {
-                    len > 0 || end > observed_len
-                }
-                FileRangeOperation::PunchHole
-                | FileRangeOperation::ZeroRange(PreallocationMode::KeepSize) => {
-                    len > 0 && offset < observed_len
-                }
-                FileRangeOperation::Allocate(_)
-                | FileRangeOperation::CollapseRange
-                | FileRangeOperation::InsertRange => unreachable!(),
-            };
             self.shared.publish_mapping_epoch(next_epoch);
-            return Ok(mutated);
+            return Ok(());
         }
     }
 
@@ -626,11 +590,6 @@ impl CacheIo {
 
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
-        self.set_len_tracked(len)?;
-        self.finish_in_memory_mutation(true)
-    }
-
-    fn set_len_tracked(&self, len: u64) -> VfsResult<()> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         let file = &self.file;
         loop {

@@ -3,7 +3,7 @@ use core::{any::Any, mem, ops::Deref};
 
 use axfs_ng_vfs::{
     FileNode, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType,
-    RegularFileOps, TimestampOps, VfsResult,
+    RegularFileOps, VfsResult,
 };
 use fatfs::{Read, Seek, SeekFrom, Write};
 
@@ -65,7 +65,12 @@ impl NodeOps for FatFileNode {
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
-        self.apply_metadata_update(update)
+        // FatFS has no ownership & permission
+
+        let fs = self.fs.lock();
+        let mut file = self.inner.borrow_mut(&fs)?;
+        update_file_metadata(&mut file, update);
+        file.flush().map_err(into_vfs_err)
     }
 
     fn filesystem(&self) -> &dyn FilesystemOps {
@@ -90,30 +95,6 @@ impl NodeOps for FatFileNode {
 
     fn flags(&self) -> NodeFlags {
         NodeFlags::BLOCKING
-    }
-
-    fn timestamp_ops(&self) -> Option<&dyn TimestampOps> {
-        Some(self)
-    }
-}
-
-impl TimestampOps for FatFileNode {
-    fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()> {
-        // FAT's accessed-date update leaves `created` (`ctime`) and `modified` (`mtime`) untouched.
-        self.apply_metadata_update(MetadataUpdate {
-            atime: Some(atime),
-            ..Default::default()
-        })
-    }
-}
-
-impl FatFileNode {
-    fn apply_metadata_update(&self, update: MetadataUpdate) -> VfsResult<()> {
-        // FatFS has no ownership & permission
-        let fs = self.fs.lock();
-        let mut file = self.inner.borrow_mut(&fs)?;
-        update_file_metadata(&mut file, update);
-        file.flush().map_err(into_vfs_err)
     }
 }
 

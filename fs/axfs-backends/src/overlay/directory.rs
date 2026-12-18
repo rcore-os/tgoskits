@@ -12,14 +12,13 @@ use ax_sync::Mutex;
 use axfs_ng_vfs::{
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileExtentMap, FileExtentTarget,
     FilesystemOps, Location, Metadata, MetadataUpdate, NameKey, NamespaceAccess,
-    NamespaceDirMutOps, NamespaceLookupPolicy, NodeFlags, NodeOps, NodeType, Reference,
-    TimestampOps, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    NamespaceDirMutOps, NamespaceLookupPolicy, NodeFlags, NodeOps, NodeType, Reference, VfsError,
+    VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 
 use super::{
     OPAQUE_MARKER_NAME, OverlayFs, WHITEOUT_DEVICE,
     backing::{OverlayBacking, OverlayFile},
-    touch_upper_atime,
 };
 
 pub(super) struct OverlayDir {
@@ -277,15 +276,6 @@ impl NodeOps for OverlayDir {
     }
     fn xattr_ops(&self) -> Option<&dyn XattrOps> {
         Some(self)
-    }
-    fn timestamp_ops(&self) -> Option<&dyn TimestampOps> {
-        Some(self)
-    }
-}
-
-impl TimestampOps for OverlayDir {
-    fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()> {
-        touch_upper_atime(self.upper(), atime)
     }
 }
 

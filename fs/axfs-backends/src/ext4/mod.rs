@@ -120,7 +120,4 @@ pub(crate) fn mount_test_volume(
 }
 
 #[cfg(all(test, feature = "host-test"))]
-pub(crate) use self::rsext4::fs::tests::test_ext4_location_in;
-
-#[cfg(all(test, feature = "host-test"))]
 mod boot_tests;

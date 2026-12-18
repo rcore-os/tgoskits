@@ -2,8 +2,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdint.h>
 #include <sched.h>
+#include <signal.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -526,6 +528,244 @@ static int check_hardlink_path_identity(void)
     return 0;
 }
 
+static int check_pipe_reopen_without_partner(void)
+{
+    int ends[2], status;
+    char devfd[64], procfd[64], pathlink[64], buf[8], byte;
+    struct stat orig_st, st;
+    struct pollfd pfd;
+
+    /* 1. Blocking O_RDONLY reopen via /dev/fd/N and /proc/self/fd/N after writer closes (<(...) pattern). */
+    MAGIC_CHECK(pipe2(ends, 0) == 0);
+    MAGIC_CHECK(write(ends[1], "ab", 2) == 2);
+    MAGIC_CHECK(close(ends[1]) == 0);
+    snprintf(devfd, sizeof(devfd), "/dev/fd/%d", ends[0]);
+    snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[0]);
+    fflush(NULL);
+    pid_t child = fork();
+    MAGIC_CHECK(child >= 0);
+    if (child == 0) {
+        alarm(2);
+        int r = syscall(SYS_openat, AT_FDCWD, devfd, O_RDONLY, 0);
+        if (r < 0) _exit(11);
+        size_t total = 0;
+        while (total < 2) {
+            ssize_t n = read(r, buf + total, 2 - total);
+            if (n <= 0) _exit(12);
+            total += (size_t)n;
+        }
+        if (memcmp(buf, "ab", 2) != 0) _exit(13);
+        if (read(r, &byte, 1) != 0) _exit(14);
+        int r2 = syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY, 0);
+        if (r2 < 0 || read(r2, &byte, 1) != 0) _exit(15);
+        close(r2);
+        close(r);
+        _exit(0);
+    }
+    MAGIC_CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    MAGIC_CHECK(close(ends[0]) == 0);
+
+    /* 2. O_RDONLY | O_NONBLOCK reopen with no writers must report POLLHUP once drained (and POLLIN | POLLHUP while buffered). */
+    MAGIC_CHECK(pipe2(ends, O_NONBLOCK) == 0);
+    MAGIC_CHECK(write(ends[1], "z", 1) == 1);
+    MAGIC_CHECK(close(ends[1]) == 0);
+    snprintf(devfd, sizeof(devfd), "/dev/fd/%d", ends[0]);
+    int r_nb = syscall(SYS_openat, AT_FDCWD, devfd, O_RDONLY | O_NONBLOCK, 0);
+    MAGIC_CHECK(r_nb >= 0);
+    pfd.fd = r_nb;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    MAGIC_CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & (POLLIN | POLLHUP)) == (POLLIN | POLLHUP));
+    MAGIC_CHECK(read(r_nb, &byte, 1) == 1 && byte == 'z');
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    MAGIC_CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLHUP) == POLLHUP);
+    MAGIC_CHECK(read(r_nb, &byte, 1) == 0);
+    MAGIC_CHECK(close(r_nb) == 0 && close(ends[0]) == 0);
+
+    /* 3. O_WRONLY and O_WRONLY | O_NONBLOCK reopen after reader closes must succeed without ENXIO or hang. */
+    MAGIC_CHECK(pipe2(ends, O_NONBLOCK) == 0);
+    MAGIC_CHECK(close(ends[0]) == 0);
+    void (*old_sigpipe)(int) = signal(SIGPIPE, SIG_IGN);
+    MAGIC_CHECK(old_sigpipe != SIG_ERR);
+    snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[1]);
+    int w_nb = syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY | O_NONBLOCK, 0);
+    MAGIC_CHECK(w_nb >= 0);
+    pfd.fd = w_nb;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    MAGIC_CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLERR) == POLLERR);
+    errno = 0;
+    MAGIC_CHECK(write(w_nb, "x", 1) == -1 && errno == EPIPE);
+    MAGIC_CHECK(close(w_nb) == 0);
+    fflush(NULL);
+    child = fork();
+    MAGIC_CHECK(child >= 0);
+    if (child == 0) {
+        alarm(2);
+        int w_blk = syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY, 0);
+        if (w_blk < 0) _exit(21);
+        errno = 0;
+        if (write(w_blk, "x", 1) != -1 || errno != EPIPE) _exit(22);
+        close(w_blk);
+        _exit(0);
+    }
+    int ok = waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    signal(SIGPIPE, old_sigpipe);
+    MAGIC_CHECK(ok && close(ends[1]) == 0);
+
+    /* 4. Reopen via O_PATH fd after both original pipe ends are closed. */
+    MAGIC_CHECK(pipe2(ends, 0) == 0);
+    MAGIC_CHECK(fstat(ends[0], &orig_st) == 0);
+    snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[0]);
+    int pathfd = syscall(SYS_openat, AT_FDCWD, procfd, O_PATH, 0);
+    MAGIC_CHECK(pathfd >= 0);
+    MAGIC_CHECK(close(ends[0]) == 0 && close(ends[1]) == 0);
+    snprintf(pathlink, sizeof(pathlink), "/proc/self/fd/%d", pathfd);
+    int w_only = syscall(SYS_openat, AT_FDCWD, pathlink, O_WRONLY | O_NONBLOCK, 0);
+    MAGIC_CHECK(w_only >= 0);
+    int r_only = syscall(SYS_openat, AT_FDCWD, pathlink, O_RDONLY, 0);
+    MAGIC_CHECK(r_only >= 0 && write(w_only, "k", 1) == 1 && read(r_only, &byte, 1) == 1 && byte == 'k');
+    int rw_fd = syscall(SYS_openat, AT_FDCWD, pathlink, O_RDWR, 0);
+    MAGIC_CHECK(rw_fd >= 0 && fstat(rw_fd, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_ino == orig_st.st_ino);
+    MAGIC_CHECK(close(rw_fd) == 0 && close(r_only) == 0 && close(w_only) == 0 && close(pathfd) == 0);
+
+    /* 5. Close -> reopen partner -> close again revival cycle for both ends. */
+    MAGIC_CHECK(pipe2(ends, O_NONBLOCK) == 0);
+    MAGIC_CHECK(close(ends[1]) == 0);
+    pfd.fd = ends[0];
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    MAGIC_CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLHUP) == POLLHUP);
+    MAGIC_CHECK(read(ends[0], &byte, 1) == 0);
+    snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[0]);
+    int w_revived = syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY | O_NONBLOCK, 0);
+    MAGIC_CHECK(w_revived >= 0);
+    pfd.revents = 0;
+    MAGIC_CHECK(poll(&pfd, 1, 0) == 0 && pfd.revents == 0);
+    errno = 0;
+    MAGIC_CHECK(read(ends[0], &byte, 1) == -1 && errno == EAGAIN);
+    MAGIC_CHECK(write(w_revived, "r", 1) == 1);
+    pfd.revents = 0;
+    MAGIC_CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & (POLLIN | POLLHUP)) == POLLIN);
+    MAGIC_CHECK(read(ends[0], &byte, 1) == 1 && byte == 'r');
+    MAGIC_CHECK(close(w_revived) == 0);
+    pfd.revents = 0;
+    MAGIC_CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLHUP) == POLLHUP);
+    MAGIC_CHECK(read(ends[0], &byte, 1) == 0);
+    MAGIC_CHECK(close(ends[0]) == 0);
+
+    MAGIC_CHECK(pipe2(ends, O_NONBLOCK) == 0);
+    MAGIC_CHECK(close(ends[0]) == 0);
+    old_sigpipe = signal(SIGPIPE, SIG_IGN);
+    MAGIC_CHECK(old_sigpipe != SIG_ERR);
+    pfd.fd = ends[1];
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    MAGIC_CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLERR) == POLLERR);
+    errno = 0;
+    MAGIC_CHECK(write(ends[1], "x", 1) == -1 && errno == EPIPE);
+    snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[1]);
+    int r_revived = syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_NONBLOCK, 0);
+    MAGIC_CHECK(r_revived >= 0);
+    pfd.revents = 0;
+    MAGIC_CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & (POLLOUT | POLLERR)) == POLLOUT);
+    MAGIC_CHECK(write(ends[1], "w", 1) == 1 && read(r_revived, &byte, 1) == 1 && byte == 'w');
+    MAGIC_CHECK(close(r_revived) == 0);
+    pfd.revents = 0;
+    MAGIC_CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLERR) == POLLERR);
+    errno = 0;
+    MAGIC_CHECK(write(ends[1], "x", 1) == -1 && errno == EPIPE);
+    signal(SIGPIPE, old_sigpipe);
+    MAGIC_CHECK(close(ends[1]) == 0);
+
+    /* 6. O_RDWR | O_NONBLOCK sole survivor after both original ends close. */
+    MAGIC_CHECK(pipe2(ends, 0) == 0);
+    snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[0]);
+    int rw_nb = syscall(SYS_openat, AT_FDCWD, procfd, O_RDWR | O_NONBLOCK, 0);
+    MAGIC_CHECK(rw_nb >= 0);
+    MAGIC_CHECK(close(ends[0]) == 0 && close(ends[1]) == 0);
+    errno = 0;
+    MAGIC_CHECK(read(rw_nb, &byte, 1) == -1 && errno == EAGAIN);
+    pfd.fd = rw_nb;
+    pfd.events = POLLIN | POLLOUT;
+    pfd.revents = 0;
+    MAGIC_CHECK(poll(&pfd, 1, 0) == 1 && pfd.revents == POLLOUT);
+    MAGIC_CHECK(write(rw_nb, "rw", 2) == 2 && read(rw_nb, buf, 2) == 2 && !memcmp(buf, "rw", 2));
+    int fl = fcntl(rw_nb, F_GETFL);
+    MAGIC_CHECK(fl >= 0 && (fl & O_ACCMODE) == O_RDWR && (fl & O_NONBLOCK) == O_NONBLOCK);
+    snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", rw_nb);
+    int r_after_rw = syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_NONBLOCK, 0);
+    MAGIC_CHECK(r_after_rw >= 0 && close(rw_nb) == 0);
+    pfd.fd = r_after_rw;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    MAGIC_CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLHUP) == POLLHUP);
+    MAGIC_CHECK(read(r_after_rw, &byte, 1) == 0 && close(r_after_rw) == 0);
+
+    /* 7. Cross-direction ends[0] -> O_WRONLY reopen; 0-byte write vs real SIGPIPE. */
+    MAGIC_CHECK(pipe2(ends, O_NONBLOCK) == 0);
+    MAGIC_CHECK(close(ends[1]) == 0);
+    snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[0]);
+    int w_cross = syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY | O_NONBLOCK, 0);
+    MAGIC_CHECK(w_cross >= 0);
+    MAGIC_CHECK(write(w_cross, "c", 1) == 1 && read(ends[0], &byte, 1) == 1 && byte == 'c');
+    MAGIC_CHECK(close(ends[0]) == 0);
+    MAGIC_CHECK(write(w_cross, "", 0) == 0);
+    fflush(NULL);
+    child = fork();
+    MAGIC_CHECK(child >= 0);
+    if (child == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        if (write(w_cross, "", 0) != 0) _exit(31);
+        (void)write(w_cross, "z", 1);
+        _exit(32);
+    }
+    MAGIC_CHECK(waitpid(child, &status, 0) == child &&
+                WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE);
+    MAGIC_CHECK(close(w_cross) == 0);
+
+    /* 8. Flag regressions for same-owner anonymous pipe reopen. */
+    MAGIC_CHECK(pipe2(ends, O_NONBLOCK) == 0);
+    snprintf(procfd, sizeof(procfd), "/proc/self/fd/%d", ends[0]);
+    int w_app = syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY | O_APPEND, 0);
+    MAGIC_CHECK(w_app >= 0);
+    fl = fcntl(w_app, F_GETFL);
+    MAGIC_CHECK(fl >= 0 && (fl & O_APPEND) == O_APPEND && (fl & O_ACCMODE) == O_WRONLY);
+    MAGIC_CHECK(fcntl(w_app, F_SETFL, fl & ~O_APPEND) == 0);
+    fl = fcntl(w_app, F_GETFL);
+    MAGIC_CHECK(fl >= 0 && (fl & O_APPEND) == 0);
+    MAGIC_CHECK(close(w_app) == 0);
+
+    errno = 0;
+    MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_DIRECT, 0) == -1 &&
+                errno == EINVAL);
+    errno = 0;
+    MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, procfd, O_WRONLY | O_DIRECT, 0) == -1 &&
+                errno == EINVAL);
+    int r_trunc = syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_TRUNC, 0);
+    MAGIC_CHECK(r_trunc >= 0 && close(r_trunc) == 0);
+    /* Pass raw kernel access-mode bits 3 directly: musl O_ACCMODE includes O_PATH. */
+    errno = 0;
+    MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, procfd, 3, 0) == -1 && errno == EINVAL);
+    errno = 0;
+    MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_CREAT | O_EXCL, 0600) == -1 &&
+                errno == EEXIST);
+    errno = 0;
+    MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_NOFOLLOW, 0) == -1 &&
+                errno == ELOOP);
+    errno = 0;
+    MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_DIRECTORY, 0) == -1 &&
+                errno == ENOTDIR);
+    int r_coe = syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY | O_CLOEXEC, 0);
+    MAGIC_CHECK(r_coe >= 0 && fcntl(r_coe, F_GETFD) == FD_CLOEXEC && close(r_coe) == 0);
+    int r_nocoe = syscall(SYS_openat, AT_FDCWD, procfd, O_RDONLY, 0);
+    MAGIC_CHECK(r_nocoe >= 0 && fcntl(r_nocoe, F_GETFD) == 0 && close(r_nocoe) == 0);
+    MAGIC_CHECK(close(ends[0]) == 0 && close(ends[1]) == 0);
+
+    return 0;
+}
+
 static int check_pipe_reopen_dac(const char *path)
 {
     MAGIC_CHECK(setresgid(65534, 65534, 65534) == 0);
@@ -533,6 +773,10 @@ static int check_pipe_reopen_dac(const char *path)
     MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_NONBLOCK, 0) == -1 &&
                 errno == EACCES);
     MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, path, O_WRONLY | O_NONBLOCK, 0) == -1 &&
+                errno == EACCES);
+    MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_TRUNC | O_NONBLOCK, 0) == -1 &&
+                errno == EACCES);
+    MAGIC_CHECK(syscall(SYS_openat, AT_FDCWD, path, 3 | O_NONBLOCK, 0) == -1 &&
                 errno == EACCES);
     int fd = syscall(SYS_openat, AT_FDCWD, path, O_PATH, 0);
     MAGIC_CHECK(fd >= 0 && close(fd) == 0);
@@ -580,6 +824,7 @@ static int check_magic_pipe(void)
     MAGIC_CHECK(before.st_uid == creator_uid && before.st_gid == creator_gid &&
                 (before.st_mode & 0777) == 0600);
     MAGIC_CHECK(WEXITSTATUS(status) == 0);
+    MAGIC_CHECK(check_pipe_reopen_without_partner() == 0);
     MAGIC_CHECK(close(ends[1]) == 0);
     /* A path reference must not count as an open writer. A nonblocking
        reader observes EOF, rather than EAGAIN, even with pathfd still open. */

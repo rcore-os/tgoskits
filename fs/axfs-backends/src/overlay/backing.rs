@@ -12,13 +12,12 @@ use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     DirEntry, FileExtentMap, FileExtentTarget, FileNode, FileRangeOperation, FilesystemOps,
     Location, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType, Reference, RegularFileOps,
-    SymlinkOps, TimestampOps, TypeMap, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    SymlinkOps, TypeMap, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 
 use super::{
     OverlayFs,
-    copy_up::{open_append, open_read, open_write},
-    touch_upper_atime,
+    copy_up::{open_read, open_write},
 };
 
 #[derive(Clone)]
@@ -278,11 +277,7 @@ impl NodeOps for OverlayFile {
     }
 
     fn flags(&self) -> NodeFlags {
-        // Overlay regular-file writes/resizes delegate synchronously via `open_write(upper)`,
-        // so outer `File::drop` must not overwrite `mtime`/`ctime` when closing the handle.
-        (self.current().flags() & !NodeFlags::ALWAYS_CACHE)
-            | NodeFlags::NON_CACHEABLE
-            | NodeFlags::SYNCHRONOUS_MTIME
+        (self.current().flags() & !NodeFlags::ALWAYS_CACHE) | NodeFlags::NON_CACHEABLE
     }
 
     fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
@@ -291,16 +286,6 @@ impl NodeOps for OverlayFile {
 
     fn xattr_ops(&self) -> Option<&dyn XattrOps> {
         Some(self)
-    }
-
-    fn timestamp_ops(&self) -> Option<&dyn TimestampOps> {
-        Some(self)
-    }
-}
-
-impl TimestampOps for OverlayFile {
-    fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()> {
-        touch_upper_atime(self.owner.upper(), atime)
     }
 }
 
@@ -346,7 +331,7 @@ impl RegularFileOps for OverlayFile {
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
-        open_append(self.ensure_upper()?)?.append(buf)
+        open_write(self.ensure_upper()?)?.backend()?.append(buf)
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {

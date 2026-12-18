@@ -453,10 +453,3 @@ pub(super) fn open_read(loc: Location) -> VfsResult<File> {
 pub(super) fn open_write(loc: Location) -> VfsResult<File> {
     OpenOptions::new().write(true).open_loc(loc)?.into_file()
 }
-pub(super) fn open_append(loc: Location) -> VfsResult<File> {
-    OpenOptions::new()
-        .write(true)
-        .append(true)
-        .open_loc(loc)?
-        .into_file()
-}

@@ -3,10 +3,14 @@
 use alloc::sync::Arc;
 use core::num::NonZeroU64;
 
-use ax_fs_ng::{file::resident_file, filesystem_domain};
+use ax_fs_ng::{file::resident_file, filesystem_domain, os::wall_time};
 use axfs_ng_vfs::Filesystem;
 pub use axfs_ramfs::MemoryFs;
 use axfs_ramfs::MemoryKind;
+
+fn create_memory_fs(kind: MemoryKind) -> (Filesystem, Arc<MemoryFs>) {
+    MemoryFs::create_with_clock(filesystem_domain(), kind, resident_file, Some(wall_time))
+}
 
 /// Creates a tmpfs instance with its default limits.
 pub fn tmpfs() -> Filesystem {
@@ -15,12 +19,7 @@ pub fn tmpfs() -> Filesystem {
 
 /// Creates a tmpfs instance with explicitly configured limits.
 pub fn tmpfs_with_limits(bytes: Option<u64>, inodes: Option<NonZeroU64>) -> Filesystem {
-    MemoryFs::create(
-        filesystem_domain(),
-        MemoryKind::Tmpfs { bytes, inodes },
-        resident_file,
-    )
-    .0
+    create_memory_fs(MemoryKind::Tmpfs { bytes, inodes }).0
 }
 
 /// Creates the internal tmpfs used for anonymous files.
@@ -29,12 +28,12 @@ pub fn tmpfs_with_handle() -> (Filesystem, Arc<MemoryFs>) {
         bytes: None,
         inodes: None,
     };
-    MemoryFs::create(filesystem_domain(), kind, resident_file)
+    create_memory_fs(kind)
 }
 
 /// Creates an empty ramfs filesystem.
 pub fn ramfs() -> Filesystem {
-    MemoryFs::create(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
+    create_memory_fs(MemoryKind::Ramfs).0
 }
 
 #[cfg(all(test, feature = "host-test"))]
@@ -259,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn ramfs_timestamps_track_creation_touch_atime_metadata_and_hard_links() {
+    fn ramfs_timestamps_track_creation_metadata_and_hard_links() {
         use core::{
             sync::atomic::{AtomicU64, Ordering},
             time::Duration,
@@ -281,7 +280,7 @@ mod tests {
                 &VfsDomain::new(),
                 MemoryKind::Ramfs,
                 resident_file,
-                test_wall_clock,
+                Some(test_wall_clock),
             );
             let root = Mountpoint::new_root(&fs).root_location();
             let root_meta = root.metadata().unwrap();
@@ -295,15 +294,19 @@ mod tests {
             assert_eq!(created.mtime, Duration::from_secs(100));
             assert_eq!(created.ctime, Duration::from_secs(100));
 
-            // Implicit read `touch_atime` updates `atime` without advancing `ctime`.
+            // Time-only updates also come from implicit reads.
             TEST_CLOCK_SECS.store(150, Ordering::Release);
-            file.touch_atime(Duration::from_secs(150)).unwrap();
+            file.update_metadata(MetadataUpdate {
+                atime: Some(Duration::from_secs(150)),
+                ..Default::default()
+            })
+            .unwrap();
             let touched = file.metadata().unwrap();
             assert_eq!(touched.atime, Duration::from_secs(150));
             assert_eq!(touched.mtime, Duration::from_secs(100));
             assert_eq!(touched.ctime, Duration::from_secs(100));
 
-            // Empty `update_metadata` keeps `ctime`; explicit update advances `ctime`.
+            // An empty update must leave the inode unchanged.
             TEST_CLOCK_SECS.store(200, Ordering::Release);
             file.update_metadata(MetadataUpdate::default()).unwrap();
             assert_eq!(file.metadata().unwrap().ctime, Duration::from_secs(100));
@@ -315,17 +318,49 @@ mod tests {
             .unwrap();
             assert_eq!(file.metadata().unwrap().ctime, Duration::from_secs(200));
 
+            TEST_CLOCK_SECS.store(225, Ordering::Release);
+            file.update_metadata(MetadataUpdate {
+                owner: Some((12, 24)),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(file.metadata().unwrap().ctime, Duration::from_secs(225));
+
             // Linking and unlinking advance `ctime` of the surviving inode.
             TEST_CLOCK_SECS.store(250, Ordering::Release);
             let linked = root.link("beta", &file).unwrap();
             assert_eq!(file.metadata().unwrap().nlink, 2);
             assert_eq!(file.metadata().unwrap().ctime, Duration::from_secs(250));
 
+            TEST_CLOCK_SECS.store(275, Ordering::Release);
+            assert!(matches!(
+                root.link("beta", &file),
+                Err(VfsError::AlreadyExists)
+            ));
+            let rejected = file.metadata().unwrap();
+            assert_eq!(rejected.nlink, 2);
+            assert_eq!(rejected.ctime, Duration::from_secs(250));
+
             TEST_CLOCK_SECS.store(300, Ordering::Release);
             root.unlink("beta", false).unwrap();
+            // Releasing the stale entry must not stamp the inode a second time.
+            TEST_CLOCK_SECS.store(325, Ordering::Release);
             drop(linked);
             assert_eq!(file.metadata().unwrap().nlink, 1);
             assert_eq!(file.metadata().unwrap().ctime, Duration::from_secs(300));
+
+            let (fs, _) = MemoryFs::create(&VfsDomain::new(), MemoryKind::Ramfs, resident_file);
+            let root = Mountpoint::new_root(&fs).root_location();
+            let initial = root.metadata().unwrap();
+            assert_eq!(initial.atime, Duration::ZERO);
+            assert_eq!(initial.mtime, Duration::ZERO);
+            assert_eq!(initial.ctime, Duration::ZERO);
+            root.update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o700)),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(root.metadata().unwrap().ctime, Duration::ZERO);
         });
     }
 }

@@ -60,11 +60,6 @@ bitflags! {
         /// The direct backend then calls the node once per request instead
         /// of filling or draining the caller's buffer across records.
         const PACKET = 0x0010;
-
-        /// Indicates that writes, truncations, and range operations maintain
-        /// modification and change times synchronously on the inode, so higher
-        /// file-handle layers must not re-stamp `mtime` on `Drop`.
-        const SYNCHRONOUS_MTIME = 0x0020;
     }
 }
 
@@ -111,29 +106,11 @@ pub trait NodeOps: Send + Sync + 'static {
         None
     }
 
-    /// Returns the optional implicit access-time capability (`atime` without bumping `ctime`).
-    fn timestamp_ops(&self) -> Option<&dyn TimestampOps> {
-        None
-    }
-
     /// Returns inode-owned state that survives eviction of directory entries.
     /// Memory filesystems use this for file contents shared by hard links.
     fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
         None
     }
-}
-
-/// Implicit timestamp capability owned by nodes that maintain access,
-/// modification, and status-change times outside explicit `MetadataUpdate`
-/// calls.
-pub trait TimestampOps: Send + Sync {
-    /// Stamps mtime and ctime together after a resident data change.
-    fn touch_after_mutation(&self) -> VfsResult<()> {
-        Err(VfsError::OperationNotSupported)
-    }
-
-    /// Updates `atime` on implicit read access without advancing `ctime`.
-    fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()>;
 }
 
 /// Persistent extended-attribute capability owned by a filesystem inode.
@@ -1053,14 +1030,5 @@ impl DirEntry {
             .xattr_ops()
             .ok_or(VfsError::OperationNotSupported)?
             .remove_xattr(name)
-    }
-
-    /// Updates `atime` on implicit read access when supported by the node.
-    pub fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()> {
-        self.0
-            .node
-            .timestamp_ops()
-            .ok_or(VfsError::OperationNotSupported)?
-            .touch_atime(atime)
     }
 }

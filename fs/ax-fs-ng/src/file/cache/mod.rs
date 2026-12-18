@@ -763,7 +763,6 @@ impl Drop for CachedFileOwner {
 /// Buffered I/O and mapping state associated with a regular inode.
 #[derive(Clone)]
 pub struct CacheIo {
-    resident_location: Option<Location>,
     file: FileNode,
     shared: CachedFileOwner,
     readahead: Arc<Mutex<ReadAheadState>>,
@@ -817,7 +816,6 @@ impl ResidentPages {
     /// Binds resident I/O to the inode being accessed.
     pub fn bind(&self, file: FileNode) -> CacheIo {
         CacheIo {
-            resident_location: None,
             file,
             shared: CachedFileOwner::acquire(self.shared.clone()),
             readahead: Arc::new(Mutex::new(ReadAheadState::new())),
@@ -846,8 +844,7 @@ impl CachedFile {
         let file = location.entry().as_file()?.clone();
         let resident = location.user_data().get::<ResidentPages>();
         if let Some(pages) = resident {
-            let mut io = pages.bind(file);
-            io.resident_location = Some(location.clone());
+            let io = pages.bind(file);
             return Ok(Self { location, io });
         }
 
@@ -931,11 +928,9 @@ impl CachedFile {
     }
 
     fn disk(location: Location, file: FileNode, shared: CachedFileOwner) -> Self {
-        let resident_location = Some(location.clone());
         Self {
             location,
             io: CacheIo {
-                resident_location,
                 file,
                 shared,
                 readahead: Arc::new(Mutex::new(ReadAheadState::new())),
@@ -951,25 +946,6 @@ impl CachedFile {
 }
 
 impl CacheIo {
-    fn finish_in_memory_mutation(&self, changed: bool) -> VfsResult<()> {
-        if !changed
-            || !self.in_memory()
-            || self
-                .resident_location
-                .as_ref()
-                .is_some_and(Location::is_readonly)
-        {
-            return Ok(());
-        }
-        match self.file.timestamp_ops() {
-            Some(ops) => match ops.touch_after_mutation() {
-                Ok(()) | Err(VfsError::ReadOnlyFilesystem) => Ok(()),
-                Err(err) => Err(err),
-            },
-            None => Ok(()),
-        }
-    }
-
     fn resize_backing(&self, len: u64) -> VfsResult<()> {
         match &self.resident_resize {
             Some(resize) => resize.set_len(len),
@@ -1535,7 +1511,6 @@ impl CacheIo {
             let mut update = self.shared.lock_for_update();
             self.write_at_locked(buf, offset, &mut update)
         }?;
-        self.finish_in_memory_mutation(written != 0)?;
         complete(written)?;
         Ok(written)
     }
@@ -1559,7 +1534,6 @@ impl CacheIo {
             self.write_at_locked(buf, len, &mut update)
                 .map(|written| (written, len + written as u64))
         }?;
-        self.finish_in_memory_mutation(written != 0)?;
         complete(written)?;
         Ok((written, end))
     }
