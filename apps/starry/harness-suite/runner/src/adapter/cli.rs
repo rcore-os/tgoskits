@@ -121,10 +121,22 @@ impl Adapter {
             .ok_or_else(|| format!("adapter `{}` has an empty launch command", self.manifest.id))?;
 
         let mut command = Command::new(program);
+        // The suite runs offline against the loopback mock only: clear the
+        // inherited environment so real credentials and proxies can never
+        // reach the harness, then restore the minimal allowlist its tools
+        // need (PATH for sh/gcc/git, the isolated HOME, and an explicit
+        // no-proxy for the loopback mock) before applying manifest env.
         command
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()),
+            )
+            .env("HOME", &self.home)
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
             .args(arguments)
             .current_dir(&self.workdir)
-            .env("HOME", &self.home)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
