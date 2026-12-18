@@ -19,7 +19,12 @@ use crate::{
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 struct SignalFrame {
+    // Linux arm64 `struct rt_sigframe` places `siginfo` before `ucontext`.
+    #[cfg(target_arch = "aarch64")]
+    siginfo: SignalInfo,
     ucontext: UContext,
+    // Other architectures keep the existing `ucontext`-first layout.
+    #[cfg(not(target_arch = "aarch64"))]
     siginfo: SignalInfo,
     uctx: UserContext,
     used_sigaltstack: u8,
@@ -32,12 +37,21 @@ struct SignalFrame {
 unsafe impl bytemuck::NoUninit for SignalFrame {}
 
 const _: () = {
-    assert!(offset_of!(SignalFrame, ucontext) == 0);
-    assert!(offset_of!(SignalFrame, siginfo) == size_of::<UContext>());
-    assert!(offset_of!(SignalFrame, uctx) == size_of::<UContext>() + size_of::<SignalInfo>());
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert!(size_of::<SignalInfo>() == 128);
+        assert!(offset_of!(SignalFrame, siginfo) == 0);
+        assert!(offset_of!(SignalFrame, ucontext) == 128);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        assert!(offset_of!(SignalFrame, ucontext) == 0);
+        assert!(offset_of!(SignalFrame, siginfo) == size_of::<UContext>());
+    }
+    assert!(offset_of!(SignalFrame, uctx) == size_of::<SignalInfo>() + size_of::<UContext>());
     assert!(
         offset_of!(SignalFrame, used_sigaltstack)
-            == size_of::<UContext>() + size_of::<SignalInfo>() + size_of::<UserContext>()
+            == size_of::<SignalInfo>() + size_of::<UContext>() + size_of::<UserContext>()
     );
     assert!(size_of::<SignalFrame>() == offset_of!(SignalFrame, used_sigaltstack) + 16);
 };

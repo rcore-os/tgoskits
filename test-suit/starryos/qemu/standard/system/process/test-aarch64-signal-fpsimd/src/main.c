@@ -44,6 +44,9 @@
 #define VREG_BYTES 16
 #define VREG_HALF_BYTES (VREG_COUNT / 2 * VREG_BYTES)
 #define VREG_ALL_BYTES (VREG_COUNT * VREG_BYTES)
+/* Linux arm64 `struct rt_sigframe` places the 128-byte `siginfo` first, so
+ * SA_SIGINFO delivers `ucontext` exactly 128 bytes after the `siginfo`. */
+#define RT_SIGFRAME_UCONTEXT_OFFSET 128u
 
 _Static_assert(offsetof(mcontext_t, __reserved) == 288,
                "uc_mcontext.__reserved must sit at Linux arm64 offset 288");
@@ -138,6 +141,7 @@ static volatile sig_atomic_t frame_size_ok[2];
 static volatile sig_atomic_t frame_layout_ok[2];
 static volatile sig_atomic_t frame_vregs_ok[2];
 static volatile sig_atomic_t frame_control_ok[2];
+static volatile sig_atomic_t sigframe_abi_ok[2];
 static volatile sig_atomic_t nested_vregs_ok;
 
 static void fill_pattern(uint8_t (*pattern)[VREG_BYTES], uint8_t tag)
@@ -228,7 +232,6 @@ static void signal_handler(int signo, siginfo_t *info, void *opaque)
     const void *junk;
     ucontext_t *context = opaque;
 
-    (void)info;
     handler_depth = level;
     if (signo != SIGURG || level > 2) {
         unexpected_handler = 1;
@@ -236,6 +239,9 @@ static void signal_handler(int signo, siginfo_t *info, void *opaque)
         return;
     }
     slot = level - 1;
+    sigframe_abi_ok[slot] =
+        info != NULL &&
+        (uintptr_t)opaque == (uintptr_t)info + RT_SIGFRAME_UCONTEXT_OFFSET;
 
     reserved = (uint8_t *)(void *)&context->uc_mcontext.__reserved[0];
     found = find_fpsimd_record(reserved, &record_offset, &terminator);
@@ -563,6 +569,8 @@ int main(void)
     CHECK(inner_seen == 1, "nested SIGURG (SA_NODEFER) reached the handler");
     CHECK(unexpected_handler == 0, "the handler only observed the expected deliveries");
     CHECK(handler_depth == 0, "the handler returned through ordinary nesting");
+    CHECK(sigframe_abi_ok[0] && sigframe_abi_ok[1],
+          "SA_SIGINFO passes ucontext 128 bytes after siginfo");
 
     CHECK(frame_magic_ok[0], "outer frame carries an FPSIMD record (magic 0x46508001)");
     CHECK(frame_size_ok[0], "outer FPSIMD record declares the Linux 528-byte size");
