@@ -508,4 +508,60 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn launch_clears_host_environment_and_keeps_allowlist() {
+        let root = temp_root("env");
+        // Sensitive host variables must never reach the harness: the suite runs
+        // offline against the loopback mock and must not pick up real
+        // credentials or proxies from the parent environment.
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-parent-secret");
+        std::env::set_var("HTTP_PROXY", "http://bad-proxy:1");
+        let cmd = Json::Arr(
+            [
+                "/bin/sh",
+                "-c",
+                r#"printf 'key=%s proxy=%s suite=%s path=%s home=%s' "${ANTHROPIC_API_KEY:-none}" "${HTTP_PROXY:-none}" "${SUITE_TEST_VAR:-none}" "$([ -n "${PATH:-}" ] && echo yes || echo no)" "$([ -n "${HOME:-}" ] && echo yes || echo no)""#,
+            ]
+            .iter()
+            .map(|argument| Json::Str((*argument).to_string()))
+            .collect(),
+        );
+        let manifest = Json::Obj(vec![
+            ("id".into(), Json::Str("test".into())),
+            ("protocol".into(), Json::Str("anthropic".into())),
+            (
+                "launch".into(),
+                Json::Obj(vec![
+                    ("mode".into(), Json::Str("exec".into())),
+                    ("cmd".into(), cmd),
+                    (
+                        "env".into(),
+                        Json::Obj(vec![(
+                            "SUITE_TEST_VAR".into(),
+                            Json::Str("from-manifest".into()),
+                        )]),
+                    ),
+                ]),
+            ),
+        ]);
+        let adapter = Adapter::new(
+            AgentManifest::parse(&manifest).expect("manifest"),
+            root.to_path_buf(),
+            root.to_path_buf(),
+            root.join("work"),
+            root.join("home"),
+            "http://127.0.0.1:1",
+        );
+        adapter.prepare().expect("prepare");
+        let mut process = adapter.launch("").expect("launch");
+        let status = process.wait_timeout(Duration::from_secs(5)).expect("exit");
+        assert!(status.success(), "{status}");
+        assert_eq!(
+            process.stdout,
+            "key=none proxy=none suite=from-manifest path=yes home=yes"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
