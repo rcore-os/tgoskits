@@ -32,10 +32,18 @@ const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 
 #[cfg(unix)]
 const SIGKILL: i32 = 9;
+#[cfg(unix)]
+const SIGTERM: i32 = 15;
+#[cfg(unix)]
+const WNOHANG: i32 = 1;
+#[cfg(unix)]
+const PR_SET_CHILD_SUBREAPER: i32 = 36;
 
 #[cfg(unix)]
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn prctl(option: i32, ...) -> i32;
 }
 
 /// A prepared adapter bound to one isolated workspace.
@@ -147,8 +155,15 @@ impl Adapter {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            // Own process group so kill_tree can reap grandchildren.
+            // Own process group so kill_tree can reap grandchildren...
             command.process_group(0);
+            // ...and become a child subreaper so `setsid()` descendants that
+            // orphan themselves are adopted here instead of escaping to init
+            // (house pattern: apps/starry/codex-cli/tests/supervise.py).
+            // Safety: prctl is the libc syscall; the flag is process-wide.
+            if unsafe { prctl(PR_SET_CHILD_SUBREAPER, 1usize) } != 0 {
+                return Err("prctl(PR_SET_CHILD_SUBREAPER) failed".to_string());
+            }
         }
 
         let mut child = command
@@ -226,6 +241,110 @@ fn take_output(buffer: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Kill and reap adopted descendants (see `PR_SET_CHILD_SUBREAPER`).
+///
+/// SIGTERM with a 5 s grace first, then SIGKILL with 2 s, mirroring
+/// `apps/starry/codex-cli/tests/supervise.py`. A descendant that survives
+/// both is an explicit error; zombies count as collected (they hold no
+/// pipes).
+#[cfg(unix)]
+fn reap_adopted_descendants() -> Result<(), String> {
+    let mut remaining = surviving_descendants();
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    for pid in &remaining {
+        unsafe { kill(*pid, SIGTERM) };
+    }
+    let mut deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        reap_pids(&remaining);
+        remaining = surviving_descendants();
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        thread::sleep(DRAIN_POLL_INTERVAL);
+    }
+    for pid in &remaining {
+        unsafe { kill(*pid, SIGKILL) };
+    }
+    deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        reap_pids(&remaining);
+        remaining = surviving_descendants();
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        thread::sleep(DRAIN_POLL_INTERVAL);
+    }
+    Err(format!("descendants survived cleanup: {remaining:?}"))
+}
+
+/// Collect specific pids only. `waitpid(-1)` is process-wide here and would
+/// steal children other threads are still waiting on (observed: parallel
+/// dimension runs lost their harness to another test's cleanup).
+#[cfg(unix)]
+fn reap_pids(pids: &[i32]) {
+    for pid in pids {
+        unsafe { waitpid(*pid, std::ptr::null_mut(), WNOHANG) };
+    }
+}
+
+#[cfg(not(unix))]
+fn reap_adopted_descendants() -> Result<(), String> {
+    Ok(())
+}
+
+/// Live descendants that cleanup owns: the calling thread's own children
+/// plus the main thread's. `PR_SET_CHILD_SUBREAPER` reparents orphans to the
+/// thread-group leader (verified: a `setsid()` grandchild adopted from a
+/// worker thread lands in `/proc/<pid>/children` of the main thread), so
+/// `launch`/`finish` on one thread must consult both lists. Sibling worker
+/// threads' children are deliberately excluded — one agent's cleanup must
+/// never kill another agent's live harness (tests serialise launches for
+/// the same reason; production runs one agent per process).
+#[cfg(unix)]
+fn surviving_descendants() -> Vec<i32> {
+    let mut pids = Vec::new();
+    let leader = std::process::id();
+    // The `children` file exists only under `task/<tid>/`; the main thread's
+    // tid equals the tgid, so its list lives at `/proc/<pid>/task/<pid>/`.
+    for path in [
+        "/proc/thread-self/children".to_string(),
+        format!("/proc/{leader}/task/{leader}/children"),
+    ] {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for field in text.split_whitespace() {
+            if let Ok(pid) = field.parse::<i32>() {
+                if process_running(pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+#[cfg(unix)]
+fn process_running(pid: i32) -> bool {
+    if unsafe { kill(pid, 0) } != 0 {
+        return false;
+    }
+    // A zombie holds no pipes; treat it as collected so a child owned by
+    // another thread cannot fail the cleanup.
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|stat| {
+            stat.rsplit_once(')')
+                .and_then(|(_, rest)| rest.chars().nth(1))
+                != Some('Z')
+        })
+        .unwrap_or(false)
+}
+
 /// A spawned harness process with captured output.
 pub struct AgentProcess {
     child: Child,
@@ -252,21 +371,30 @@ impl AgentProcess {
     /// timeout (or if `try_wait` fails) the whole process group is killed
     /// before an error is returned, so no child is leaked. Output draining is
     /// bounded so a surviving grandchild holding the pipes cannot hang this
-    /// call past the deadline.
+    /// call past the deadline; incomplete descendant cleanup is reported as
+    /// an error instead of being detached.
     pub fn wait_timeout(&mut self, timeout: Duration) -> Result<ExitStatus, String> {
         let deadline = Instant::now() + timeout;
         loop {
             match self.child.try_wait() {
-                Ok(Some(status)) => return Ok(self.finish(status)),
+                Ok(Some(status)) => return self.finish(status),
                 Ok(None) => {}
                 Err(err) => {
-                    let _ = self.kill_tree();
-                    return Err(format!("wait for agent: {err}"));
+                    let cleanup = self.kill_tree().err();
+                    return Err(match cleanup {
+                        Some(cleanup) => format!("wait for agent: {err}; cleanup: {cleanup}"),
+                        None => format!("wait for agent: {err}"),
+                    });
                 }
             }
             if Instant::now() >= deadline {
-                let _ = self.kill_tree();
-                return Err(format!("agent did not exit within {timeout:?}"));
+                let cleanup = self.kill_tree().err();
+                return Err(match cleanup {
+                    Some(cleanup) => {
+                        format!("agent did not exit within {timeout:?}; cleanup: {cleanup}")
+                    }
+                    None => format!("agent did not exit within {timeout:?}"),
+                });
             }
             thread::sleep(POLL_INTERVAL);
         }
@@ -304,20 +432,29 @@ impl AgentProcess {
             .child
             .wait()
             .map_err(|err| format!("wait for agent: {err}"))?;
-        Ok(self.finish(status))
+        self.finish(status)
     }
 
-    /// Record the status, then wait up to [`DRAIN_TIMEOUT`] for the drain
-    /// threads to hit EOF. Threads still blocked at the deadline are detached
-    /// and the output captured so far is published.
-    fn finish(&mut self, status: ExitStatus) -> ExitStatus {
+    /// Record the status, reclaim adopted descendants, then wait up to
+    /// [`DRAIN_TIMEOUT`] for the drain threads to hit EOF. An incomplete
+    /// cleanup is an explicit error: the output captured so far is published,
+    /// but a drain thread still blocked at the deadline means a descendant
+    /// survived with an inherited pipe, and that must not be silently
+    /// detached into the next dimension.
+    fn finish(&mut self, status: ExitStatus) -> Result<ExitStatus, String> {
         self.reaped = true;
         self.status = Some(status);
+
+        // Kill-and-reap whatever the subreaper adopted (`setsid()` escapees
+        // and orphaned grandchildren): their exit closes the inherited pipes
+        // so the drain threads can reach EOF.
+        let cleanup = reap_adopted_descendants();
 
         let deadline = Instant::now() + DRAIN_TIMEOUT;
         while !self.drains_finished() && Instant::now() < deadline {
             thread::sleep(DRAIN_POLL_INTERVAL);
         }
+        let drains_stalled = !self.drains_finished();
         for handle in [self.stdout_thread.take(), self.stderr_thread.take()]
             .into_iter()
             .flatten()
@@ -325,12 +462,20 @@ impl AgentProcess {
             if handle.is_finished() {
                 let _ = handle.join();
             }
-            // Not finished: dropping the handle detaches the thread.
+            // Not finished: the thread keeps running; the caller is told the
+            // cleanup was incomplete instead of the stall being hidden.
         }
 
         self.stdout = take_output(&self.stdout_buffer);
         self.stderr = take_output(&self.stderr_buffer);
-        status
+        cleanup?;
+        if drains_stalled {
+            return Err(format!(
+                "drain threads did not reach EOF within {DRAIN_TIMEOUT:?}: \
+                 descendant cleanup left a pipe open"
+            ));
+        }
+        Ok(status)
     }
 
     fn drains_finished(&self) -> bool {
@@ -354,6 +499,10 @@ mod tests {
     use crate::{adapter::manifest::AgentManifest, mock::json::Json};
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    /// Serialises tests that spawn processes: adopted orphans share the main
+    /// thread's children list across parallel tests, so one test's cleanup
+    /// would otherwise race another test's harness.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn temp_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
@@ -374,9 +523,10 @@ mod tests {
             .expect("numeric pid")
     }
 
-    /// `kill(pid, 0)` reports liveness; a fully reaped process is ESRCH.
+    /// Cleanup success means no live process holding pipes; a zombie has
+    /// already released its file descriptors and counts as collected.
     fn process_alive(pid: i32) -> bool {
-        unsafe { kill(pid, 0) == 0 }
+        process_running(pid)
     }
 
     fn test_adapter(root: &Path, command: &[&str]) -> Adapter {
@@ -473,6 +623,7 @@ mod tests {
 
     #[test]
     fn kill_tree_after_successful_wait_is_a_noop() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let root = temp_root("noop");
         let adapter = test_adapter(&root, &["/bin/sh", "-c", "exit 3"]);
         adapter.prepare().expect("prepare");
@@ -493,6 +644,7 @@ mod tests {
 
     #[test]
     fn wait_timeout_reaps_orphans_holding_pipes() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let root = temp_root("drain");
         let adapter = test_adapter(&root, &["/bin/sh", "-c", "sleep 300 & echo pid=$!"]);
         adapter.prepare().expect("prepare");
@@ -517,6 +669,7 @@ mod tests {
 
     #[test]
     fn kill_tree_reaps_setsid_descendants() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let root = temp_root("reap");
         let adapter = test_adapter(
             &root,
@@ -540,6 +693,7 @@ mod tests {
 
     #[test]
     fn finish_reports_error_when_drain_threads_stall() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         // White-box: a drain thread that never reaches EOF must surface as an
         // explicit error instead of being silently detached.
         let mut child = Command::new("/bin/sh")
@@ -570,6 +724,7 @@ mod tests {
 
     #[test]
     fn captured_output_is_capped() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let root = temp_root("cap");
         let adapter = test_adapter(
             &root,
@@ -591,6 +746,7 @@ mod tests {
 
     #[test]
     fn launch_clears_host_environment_and_keeps_allowlist() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let root = temp_root("env");
         // Sensitive host variables must never reach the harness: the suite runs
         // offline against the loopback mock and must not pick up real
