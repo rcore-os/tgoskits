@@ -1250,11 +1250,13 @@ fn passthrough_drains_data_and_flushes_before_disabling_irqs() {
         let later = Arc::clone(&runtime.devices()[1]);
         {
             let _atomic = crate::os::task::test_can_block(false);
+            assert!(!runtime.can_drain());
             assert_eq!(
                 runtime.release_irqs_for_passthrough(),
                 Err(BlockError::WouldBlock)
             );
         }
+        assert!(runtime.can_drain());
         let request = if flush {
             flush_request(RequestFlags::NONE)
         } else {
@@ -1304,6 +1306,7 @@ fn passthrough_drains_data_and_flushes_before_disabling_irqs() {
             );
         });
         assert_eq!(runtime.release_irqs_for_passthrough(), Ok(1));
+        assert!(!runtime.can_drain());
         assert!(queue_owner.upgrade().is_none());
         assert_eq!(runtime.release_irqs_for_passthrough(), Ok(0));
         for subscription in core::iter::once(first).chain(queued) {

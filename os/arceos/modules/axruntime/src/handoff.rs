@@ -2,6 +2,20 @@
 //!
 //! Firmware context and target entry validation remain owned by someboot.
 
+/// Checks whether this CPU and the bound devices support terminal handoff.
+/// Call while the old system can still reject the transition. The actual
+/// shutdown must still drain requests and confirm device quiescence.
+pub fn supported() -> bool {
+    if crate::hal::cpu_num() != 1 || !crate::devices::supports_shutdown() {
+        return false;
+    }
+    #[cfg(feature = "fs")]
+    if !ax_block::block::runtime::BlockRuntime::handoff_supported() {
+        return false;
+    }
+    true
+}
+
 /// Stops runtime services and invokes `enter` with this CPU's IRQs and
 /// preemption disabled. A shutdown failure or a returning target resets the
 /// machine; the stopped runtime is never resumed.
@@ -20,10 +34,7 @@
 /// state and interrupt mask, as required by its calling convention. A kernel
 /// that has replaced that execution context must not return to this caller.
 pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
-    if crate::hal::cpu_num() != 1
-        || !crate::devices::supports_shutdown()
-        || cfg!(feature = "uspace")
-    {
+    if cfg!(feature = "uspace") || !supported() {
         reset_with_error("unsupported runtime handoff configuration");
     }
 

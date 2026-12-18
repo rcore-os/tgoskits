@@ -228,6 +228,22 @@ impl BlockRuntime {
         BLOCK_RUNTIME.get().map(|runtime| runtime.devices())
     }
 
+    /// Checks for known blockers before an irreversible handoff. This does
+    /// not close submission or replace the final drain and hardware checks.
+    pub fn handoff_supported() -> bool {
+        BLOCK_RUNTIME
+            .get()
+            .is_none_or(|runtime| runtime.can_drain())
+    }
+
+    fn can_drain(&self) -> bool {
+        !self.startup_failed
+            && (self.devices.is_empty() || !request_cannot_block())
+            && self.devices.iter().all(|device| {
+                device.inner.lifecycle_gate.lock_irqsave().phase == DevicePhase::Ready
+            })
+    }
+
     fn online_smp(&self) -> Result<(), BlkError> {
         for device in &self.devices {
             device.online_smp()?;

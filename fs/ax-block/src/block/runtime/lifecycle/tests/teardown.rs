@@ -487,6 +487,7 @@ fn clean_device_start_failure_does_not_block_passthrough() {
             fail_shutdown: false,
         }),
     )]);
+    assert!(runtime.can_drain());
     assert_eq!(runtime.release_irqs_for_passthrough(), Ok(0));
 }
 
@@ -500,6 +501,7 @@ fn retained_device_start_failure_blocks_passthrough() {
             fail_shutdown: true,
         }),
     )]);
+    assert!(!runtime.can_drain());
     assert_eq!(
         runtime.release_irqs_for_passthrough(),
         Err(BlockError::Unsupported)
