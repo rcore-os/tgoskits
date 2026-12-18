@@ -586,44 +586,59 @@ impl EpollInner {
     ///
     /// A queued entry can go stale without an epoll_wait cycle: a direct
     /// read() of the watched file drains the pending data, but the interest
-    /// stays in the ready queue until epoll_wait consumes it.  Polling the
-    /// epoll fd directly (or through a nested epoll) must not report
-    /// readiness for such an entry, so re-poll each queued interest and only
-    /// report readiness that still matches its subscription (issue #3422).
-    pub(super) fn has_ready_events(&self) -> bool {
+    /// stays in the ready queue. An entry that is no longer ready (or whose
+    /// target is gone or disabled) is dropped from the queue here, matching
+    /// Linux' `__ep_eventpoll_poll()` recheck: keeping its `in_ready_queue`
+    /// set would suppress the next legitimate wakeup. The waker is re-armed
+    /// and rechecked so readiness that arrives concurrently is not lost.
+    pub(super) fn has_ready_events(self: &Arc<Self>) -> bool {
         if self.overflow_ready.load(Ordering::Acquire) {
             return true;
         }
-        let len = {
-            let queue = self.ready_queue.lock_irqsave();
-            if queue.is_empty() {
+        let entries = loop {
+            let len = self.ready_queue.lock_irqsave().len();
+            if len == 0 {
                 return false;
             }
-            queue.len()
-        };
-        let mut entries: Vec<Weak<EpollInterest>> = Vec::new();
-        if entries.try_reserve(len).is_err() {
-            // Cannot snapshot the queue; fall back to the conservative check.
-            return true;
-        }
-        {
+            let mut entries: Vec<Weak<EpollInterest>> = Vec::new();
+            if entries.try_reserve(len).is_err() {
+                // Cannot snapshot the queue; fall back to the conservative check.
+                return true;
+            }
             let queue = self.ready_queue.lock_irqsave();
-            for entry in queue.iter().take(len) {
+            if queue.len() > entries.capacity() {
+                continue;
+            }
+            for entry in queue.iter() {
                 entries.push(entry.clone());
             }
-        }
-        entries.into_iter().any(|weak| {
+            break entries;
+        };
+        let mut any_ready = false;
+        for weak in entries {
             let Some(interest) = weak.upgrade() else {
-                return false;
+                self.remove_ready_entries_for(&weak);
+                continue;
             };
-            if !interest.is_enabled() {
-                return false;
+            let ready = interest.is_enabled()
+                && interest.key.get_file().is_some_and(|file| {
+                    !match_ready_events(file.poll(), interest.event.events).is_empty()
+                });
+            if ready {
+                any_ready = true;
+                continue;
             }
-            let Some(file) = interest.key.get_file() else {
-                return false;
-            };
-            !match_ready_events(file.poll(), interest.event.events).is_empty()
-        })
+            // Expired entry: drop its queue membership so a later readiness can
+            // enqueue and wake waiters again, then re-arm the waker and recheck
+            // so readiness arriving concurrently is published.
+            interest.mark_not_in_queue();
+            self.remove_ready_entries_for(&weak);
+            self.register_waker(&interest, true);
+            if interest.is_in_queue() {
+                any_ready = true;
+            }
+        }
+        any_ready
     }
 
     pub(super) unsafe fn register_shared_poll_waiter(&self, sink: &mut dyn SharedRegistrationSink) {

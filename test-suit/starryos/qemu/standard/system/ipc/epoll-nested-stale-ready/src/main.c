@@ -4,14 +4,27 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/epoll.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /*
  * A nested epoll descriptor must stop reporting readiness once the only
- * watched file has been drained by a direct read(). The inner epoll is
- * polled/waited through instead of being epoll_wait'ed itself, which is the
- * path that used to trust its stale ready queue (issue #3422).
+ * watched file has been drained by a direct read() (issue #3422). Dropping
+ * the stale readiness must not lose a later wakeup: after the stale entry is
+ * cleared, a new write must wake both a nested epoll_wait() and poll(epfd).
  */
+static pid_t write_later(int fd, const char *byte)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        usleep(300 * 1000);
+        ssize_t ignored = write(fd, byte, 1);
+        (void)ignored;
+        _exit(0);
+    }
+    return pid;
+}
+
 int main(void)
 {
     TEST_START("epoll nested stale readiness after direct drain");
@@ -45,6 +58,29 @@ int main(void)
     CHECK_RET(pr, 0, "poll(ep2) reports no stale readiness after drain");
     CHECK((pfd.revents & POLLIN) == 0, "poll(ep2) revents has no stale POLLIN");
     CHECK_RET(er, 0, "epoll_wait(ep1) reports no stale readiness after drain");
+
+    /* A later write must still wake a nested epoll_wait despite the stale recheck. */
+    pid_t pid = write_later(p[1], "y");
+    CHECK(pid >= 0, "fork writer for nested epoll_wait");
+    int woke = epoll_wait(ep1, out, 4, 5000);
+    CHECK_RET(woke, 1, "epoll_wait(ep1) is woken by a later write");
+    if (woke == 1) {
+        CHECK((out[0].events & EPOLLIN) != 0, "nested epoll_wait reports EPOLLIN");
+    }
+    waitpid(pid, NULL, 0);
+    CHECK_RET(read(p[0], &c, 1), 1, "drain after nested wakeup");
+    CHECK_RET(poll(&pfd, 1, 0), 0, "poll(ep2) clears the stale entry again");
+
+    /* The same must hold for poll(epfd) blocking on the stale-rechecked epoll. */
+    pid = write_later(p[1], "z");
+    CHECK(pid >= 0, "fork writer for poll(ep2)");
+    struct pollfd blocking = { .fd = ep2, .events = POLLIN, .revents = 0 };
+    int woke_poll = poll(&blocking, 1, 5000);
+    CHECK_RET(woke_poll, 1, "poll(ep2) is woken by a later write");
+    if (woke_poll == 1) {
+        CHECK((blocking.revents & POLLIN) != 0, "blocking poll(ep2) reports POLLIN");
+    }
+    waitpid(pid, NULL, 0);
 
     close(ep1);
     close(ep2);
