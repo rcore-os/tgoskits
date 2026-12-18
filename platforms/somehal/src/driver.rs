@@ -23,6 +23,11 @@ pub fn rdrive_setup() {
             );
         }
     } else {
-        warn!("No FDT or ACPI RSDP found; skip rdrive initialization");
+        // ESP32-S31 的加载器不传设备树，也没有 ACPI：用静态平台初始化
+        // 驱动器注册表，设备由板级代码显式注册。
+        info!("No FDT or ACPI RSDP found; initialize rdrive with a static platform");
+        if let Err(err) = rdrive::init(rdrive::Platform::Static) {
+            warn!("failed to initialize rdrive with a static platform: {err:?}");
+        }
     }
 }

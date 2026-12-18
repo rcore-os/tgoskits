@@ -207,11 +207,27 @@ unsafe extern "C" fn secondary_early_trap() -> ! {
     )
 }
 
+// The ESP32-S31 S-mode CLIC keeps the stvec base in bits [31:6], so every
+// supervisor trap vector must be 64-byte aligned. Naked Rust functions do not
+// control their own alignment, so route stvec through an aligned trampoline.
+core::arch::global_asm!(
+    ".section .text.__ax_cpu_riscv_secondary_early_trap, \"ax\"",
+    ".balign 64",
+    ".global __ax_cpu_riscv_secondary_early_trap",
+    "__ax_cpu_riscv_secondary_early_trap:",
+    "j {target}",
+    target = sym secondary_early_trap,
+);
+
+unsafe extern "C" {
+    fn __ax_cpu_riscv_secondary_early_trap();
+}
+
 #[unsafe(naked)]
 pub(crate) unsafe extern "C" fn _secondary_entry(_hartid: usize, _cpu_meta_paddr: usize) -> ! {
     naked_asm!(
         "csrci sstatus, 2",
-        "csrw sie, zero",
+        // 该板没有实现 `sie` CSR（CLIC 用每输入使能位），不能再写它。
         ".option push",
         ".option norelax",
         "lla gp, __global_pointer$",
@@ -238,7 +254,7 @@ pub(crate) unsafe extern "C" fn _secondary_entry(_hartid: usize, _cpu_meta_paddr
         "lla t1, {secondary_start}",
         "jr t1",
         secondary_start = sym secondary_start,
-        secondary_early_trap = sym secondary_early_trap,
+        secondary_early_trap = sym __ax_cpu_riscv_secondary_early_trap,
         stack_top_offset = const offset_of!(PerCpuMeta, stack_top),
         abi_magic = const super::boot::ABI_MAGIC_VALUE,
         abi_version = const super::boot::ABI_VERSION_VALUE,

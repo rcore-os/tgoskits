@@ -1,10 +1,9 @@
 //! Task-context owners for the control port and physical PCM queue groups.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
-use core::{
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    time::Duration,
-};
+use core::{ sync::atomic::{AtomicBool, AtomicUsize, Ordering}, time::Duration};
 
 use ax_driver::BindingInfo;
 use ax_runtime::hal::irq::{self, AutoEnable, IrqHandle, IrqRequest, IrqReturn, ShareMode};

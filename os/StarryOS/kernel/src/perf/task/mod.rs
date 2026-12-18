@@ -63,14 +63,13 @@
 //! mode (`-F`, `sample_freq`); inherited child events share the root output
 //! through the same owned redirect boundary.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    any::Any,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use core::{ any::Any, sync::atomic::{AtomicBool, Ordering}};
 
 use ax_memory_addr::PhysAddr;
 

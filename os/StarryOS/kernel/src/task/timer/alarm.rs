@@ -24,9 +24,13 @@ pub(crate) struct AlarmToken {
 
 impl AlarmSlot {
     pub(crate) fn new() -> Self {
-        let id = NEXT_ALARM_SLOT_ID
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .unwrap_or_else(|_| panic!("alarm slot identity space exhausted"));
+        let id = crate::sync::try_update_u64(
+            &NEXT_ALARM_SLOT_ID,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |id| id.checked_add(1),
+        )
+        .unwrap_or_else(|_| panic!("alarm slot identity space exhausted"));
         Self {
             state: Arc::new(AlarmSlotState {
                 id,
@@ -37,17 +41,19 @@ impl AlarmSlot {
 
     pub(crate) fn replace(&self, deadline: Option<ClockDeadline>) -> AlarmChange {
         let armed = deadline.is_some();
-        let previous = self
-            .state
-            .generation_and_armed
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+        let previous = crate::sync::try_update_u64(
+            &self.state.generation_and_armed,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |state| {
                 let generation = state >> 1;
                 generation
                     .checked_add(1)
                     .filter(|next| *next <= u64::MAX >> 1)
                     .map(|next| (next << 1) | u64::from(armed))
-            })
-            .unwrap_or_else(|_| panic!("alarm generation space exhausted"));
+            },
+        )
+        .unwrap_or_else(|_| panic!("alarm generation space exhausted"));
         let token = AlarmToken {
             slot: self.clone(),
             generation: (previous >> 1) + 1,

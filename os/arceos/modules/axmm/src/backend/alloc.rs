@@ -1,8 +1,11 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     fmt,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::Ordering,
 };
+
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::AtomicU64;
 
 use ax_alloc::{UsageKind, global_allocator};
 use ax_hal::{
@@ -26,12 +29,20 @@ pub struct KernelVirtualAllocationId(u64);
 
 impl KernelVirtualAllocationId {
     fn allocate() -> Option<Self> {
-        NEXT_KERNEL_VIRTUAL_ALLOCATION_ID
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |next| {
-                next.checked_add(1)
-            })
-            .ok()
-            .map(Self)
+        // portable-atomic 还没有 `try_update`；用等价的 CAS 循环保持语义。
+        let mut current = NEXT_KERNEL_VIRTUAL_ALLOCATION_ID.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(1)?;
+            match NEXT_KERNEL_VIRTUAL_ALLOCATION_ID.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(previous) => return Some(Self(previous)),
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     #[cfg(test)]

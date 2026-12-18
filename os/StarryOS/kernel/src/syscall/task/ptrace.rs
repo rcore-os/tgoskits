@@ -12,15 +12,21 @@ use core::slice;
 use ax_memory_addr::PAGE_SIZE_4K;
 use ax_memory_addr::{MemoryAddr, VirtAddr};
 use ax_runtime::hal::paging::MappingFlags;
-use starry_signal::{SignalInfo, Signo};
+use starry_signal::Signo;
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "x86_64"
+))]
+use starry_signal::SignalInfo;
 
 #[cfg(any(
     target_arch = "riscv64",
     target_arch = "aarch64",
-    target_arch = "loongarch64"
+    target_arch = "loongarch64",
+    target_arch = "x86_64"
 ))]
-use crate::task::PtraceStopFpData;
-#[cfg(target_arch = "x86_64")]
 use crate::task::PtraceStopFpData;
 use crate::{
     Errno, StarryError, StarryResult,
@@ -96,7 +102,7 @@ const PTRACE_OPTION_MASK: usize = PTRACE_O_TRACESYSGOOD
     | PTRACE_O_TRACEVFORKDONE
     | PTRACE_O_TRACEEXIT;
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 const EBREAK_INSN: u16 = 0x9002;
 #[cfg(target_arch = "aarch64")]
 const AARCH64_BRK_INSN: u32 = 0xd4200000;
@@ -1504,7 +1510,7 @@ pub fn ptrace_setup_singlestep(
     uctx.rflags |= 1 << 8;
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub fn ptrace_setup_singlestep(
     tracee: &ProcessData,
     tid: TidNumber,
@@ -1663,7 +1669,7 @@ pub fn ptrace_setup_singlestep(
     ax_cpu::cache::flush_icache_all();
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub fn ptrace_restore_singlestep_insn(
     tracee: &ProcessData,
     tid: TidNumber,
@@ -1711,6 +1717,7 @@ pub fn ptrace_restore_singlestep_insn(
 /// current user PC.
 #[cfg(any(
     target_arch = "riscv64",
+    target_arch = "riscv32",
     target_arch = "aarch64",
     target_arch = "loongarch64"
 ))]
@@ -1735,12 +1742,12 @@ pub fn ptrace_complete_singlestep_breakpoint_if_at_ip(
     true
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 fn riscv_insn_len(first_half: u16) -> usize {
     if first_half & 0x3 != 0x3 { 2 } else { 4 }
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 fn riscv_next_pc(
     insn: u32,
     insn_len: usize,
@@ -1800,7 +1807,7 @@ fn riscv_next_pc(
     }
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 fn riscv_compressed_next_pc(
     insn: u16,
     pc: usize,
@@ -1842,7 +1849,7 @@ fn riscv_compressed_next_pc(
     pc + 2
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 fn riscv_cj_imm(insn: u16) -> u16 {
     (((insn >> 12) & 0x1) << 11)
         | (((insn >> 11) & 0x1) << 4)
@@ -1854,7 +1861,7 @@ fn riscv_cj_imm(insn: u16) -> u16 {
         | (((insn >> 2) & 0x1) << 5)
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 fn riscv_cb_imm(insn: u16) -> u16 {
     (((insn >> 12) & 0x1) << 8)
         | (((insn >> 10) & 0x3) << 3)
@@ -1863,13 +1870,13 @@ fn riscv_cb_imm(insn: u16) -> u16 {
         | (((insn >> 2) & 0x1) << 5)
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 fn riscv_sign_extend(value: u32, bits: u32) -> isize {
     let shift = usize::BITS - bits;
     ((value as usize) << shift) as isize >> shift
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 fn riscv_add_pc(base: usize, offset: isize) -> usize {
     if offset >= 0 {
         base.wrapping_add(offset as usize)
@@ -1878,7 +1885,7 @@ fn riscv_add_pc(base: usize, offset: isize) -> usize {
     }
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 fn riscv_reg(uctx: &ax_runtime::hal::cpu::user::UserContext, index: usize) -> usize {
     match index {
         0 => 0,
@@ -2116,7 +2123,7 @@ fn loongarch_reg(uctx: &ax_runtime::hal::cpu::user::UserContext, index: usize) -
     }
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 fn ptrace_read_u16_unlocked(aspace: &mut AddrSpace, addr: usize) -> StarryResult<u16> {
     ptrace_populate_remote_range(aspace, addr, size_of::<u16>(), MappingFlags::READ)?;
     let mut bytes = [0u8; size_of::<u16>()];
@@ -2126,6 +2133,7 @@ fn ptrace_read_u16_unlocked(aspace: &mut AddrSpace, addr: usize) -> StarryResult
 
 #[cfg(any(
     target_arch = "riscv64",
+    target_arch = "riscv32",
     target_arch = "aarch64",
     target_arch = "loongarch64"
 ))]
@@ -2136,7 +2144,7 @@ fn ptrace_read_u32_unlocked(aspace: &mut AddrSpace, addr: usize) -> StarryResult
     Ok(u32::from_ne_bytes(bytes))
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 fn ptrace_write_u16_unlocked(aspace: &mut AddrSpace, addr: usize, data: u16) -> StarryResult {
     ptrace_populate_remote_range(aspace, addr, size_of::<u16>(), MappingFlags::WRITE)?;
     aspace.write(VirtAddr::from_usize(addr), &data.to_ne_bytes())?;

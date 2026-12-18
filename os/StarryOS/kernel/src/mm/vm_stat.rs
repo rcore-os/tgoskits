@@ -16,7 +16,9 @@
 //! double-unmap or a race never wraps to u64::MAX; it is always read as
 //! `max(0, value)`.
 
-use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicI64, AtomicU64};
+use core::sync::atomic::{ Ordering};
 
 /// All VmX accounting for one address space.
 ///

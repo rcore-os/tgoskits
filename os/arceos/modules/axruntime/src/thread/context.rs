@@ -386,7 +386,11 @@ fn create_runtime_context_parts(
     );
     match RuntimeContext::allocate(context, stack_handle, InitialPreemptionState::Enabled) {
         Ok(context) => RuntimeHandleResult::success(context.expose_provenance()),
-        Err(status) => RuntimeHandleResult::failure(status),
+        Err(status) => {
+            #[cfg(target_arch = "riscv32")]
+            super::resources::report_alloc_failure("context");
+            RuntimeHandleResult::failure(status)
+        }
     }
 }
 

@@ -504,7 +504,14 @@ pub(super) fn device_ioctl(
             // (ENODEV, then EFAULT, then EOPNOTSUPP) and parity with the sibling SIOC*IF* arms.
             SIOCETHTOOL => {
                 read_ifreq_interface(current, arg)?;
+                // `ifr_ifru` 里的 `ifr_data` 是原生指针，按目标指针宽度读取。
+                #[cfg(target_pointer_width = "64")]
                 let data_ptr = usize::from_ne_bytes(read_user_bytes::<8>(
+                    current,
+                    (arg + IFREQ_DATA_OFFSET) as *const u8,
+                )?);
+                #[cfg(target_pointer_width = "32")]
+                let data_ptr = usize::from_ne_bytes(read_user_bytes::<4>(
                     current,
                     (arg + IFREQ_DATA_OFFSET) as *const u8,
                 )?);

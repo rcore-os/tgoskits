@@ -7,6 +7,7 @@
 //! in an inner `Arc` so that an active `mmap` keeps the pages alive even if the
 //! fd is closed first; it is freed only when both the fd and every mmap drop.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
 use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 #[cfg(any(feature = "jpeg", feature = "rknpu", feature = "rga"))]
 use core::ffi::c_int;
@@ -392,12 +393,10 @@ impl FileLike for DmaBufFile {
 mod tests {
     extern crate std;
 
-    use core::{
-        alloc::Layout,
-        num::NonZeroUsize,
-        ptr::NonNull,
-        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-    };
+    use core::{ alloc::Layout, num::NonZeroUsize, ptr::NonNull, sync::atomic::{ AtomicUsize, Ordering}};
+
+    // RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+    use portable_atomic::AtomicU64;
 
     use dma_api::{
         DeviceDma, DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp,

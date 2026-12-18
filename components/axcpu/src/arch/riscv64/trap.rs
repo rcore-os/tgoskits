@@ -2,6 +2,7 @@ use core::mem::size_of;
 
 #[cfg(feature = "fp-simd")]
 use riscv::register::sstatus;
+#[cfg_attr(target_arch = "riscv32", allow(unused_imports))]
 use riscv::{
     interrupt::{
         Trap,
@@ -164,63 +165,132 @@ unsafe extern "C" fn riscv_trap_handler(raw_tf: *mut RawTrapFrame) {
     handle_trap(&mut tf);
 }
 
+/// RV32/CLIC 页错误分发：用户态缺页和内核态 user-copy 缺页都要交给运行时
+/// 解析，与 riscv64 保持一致。只有普通内核地址缺页才会落到 panic。
+#[cfg(target_arch = "riscv32")]
+fn riscv32_page_fault(tf: &mut KernelTrapFrame<'_>, flags: PageFaultFlags) {
+    handle_page_fault(tf, flags);
+}
+
 fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
     let scause = scause::read();
-    // HLV/HSV/HLVX can fault on access, alignment or either translation stage.
-    // Only explicitly registered nofault PCs may bypass normal trap policy;
-    // an IRQ or an unrelated kernel fault is never consumed by this path.
-    #[cfg(feature = "exception-table")]
-    let fixed = matches!(
-        scause.bits(),
-        0 | 1 | 4 | 5 | 6 | 7 | 12 | 13 | 15 | 20 | 21 | 23
-    ) && tf.raw.0.fixup_nofault_exception();
-    #[cfg(not(feature = "exception-table"))]
-    let fixed = false;
-    if !fixed {
-        if let Ok(cause) = scause.cause().try_into::<I, E>() {
-            match cause {
-                Trap::Exception(E::LoadPageFault) => handle_page_fault(tf, PageFaultFlags::READ),
-                Trap::Exception(E::StorePageFault) => handle_page_fault(tf, PageFaultFlags::WRITE),
-                Trap::Exception(E::InstructionPageFault) => {
-                    handle_page_fault(tf, PageFaultFlags::EXECUTE)
-                }
-                Trap::Exception(E::Breakpoint) => handle_breakpoint(tf),
-                Trap::Interrupt(_) => {
-                    crate::trap::dispatch_irq(
-                        scause.bits(),
-                        crate::trap::TrapOrigin::Kernel,
-                        Some(tf.snapshot().interrupted_context()),
-                    );
-                }
-                _ => {
-                    let snapshot = tf.snapshot();
-                    let bt =
-                        crate::trap::diagnostics::BacktraceDisplay(snapshot.backtrace_registers());
-                    panic!(
-                        "Unhandled trap {:?} @ {:#x}, stval={:#x}:\n{:#x?}\n{}",
-                        cause,
-                        tf.raw.0.sepc,
-                        stval::read(),
-                        snapshot,
-                        bt
-                    );
-                }
-            }
-        } else {
-            let snapshot = tf.snapshot();
-            let bt = crate::trap::diagnostics::BacktraceDisplay(snapshot.backtrace_registers());
-            panic!(
-                "Unknown trap {:#x?} @ {:#x}:\n{:#x?}\n{}",
-                scause.cause(),
-                tf.raw.0.sepc,
-                snapshot,
-                bt
+    // ESP32-S31 的 S 模式 CLIC 在 scause 的 [30:12] 位携带电平/特权信息，
+    // 中断号与异常号只占低 12 位；`riscv` crate 的标准解码不适用。
+    #[cfg(target_arch = "riscv32")]
+    {
+        const CLIC_INTERRUPT_BIT: usize = 1 << (usize::BITS as usize - 1);
+        const CLIC_CAUSE_MASK: usize = 0xfff;
+        let raw = scause.bits();
+        crate::trap::riscv32_dbg::TRAP_COUNT
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        crate::trap::riscv32_dbg::PREV_SCAUSE.store(
+            crate::trap::riscv32_dbg::LAST_SCAUSE.load(core::sync::atomic::Ordering::Relaxed),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        crate::trap::riscv32_dbg::PREV_SEPC.store(
+            crate::trap::riscv32_dbg::LAST_SEPC.load(core::sync::atomic::Ordering::Relaxed),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        crate::trap::riscv32_dbg::PREV_STVAL.store(
+            crate::trap::riscv32_dbg::LAST_STVAL.load(core::sync::atomic::Ordering::Relaxed),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        crate::trap::riscv32_dbg::LAST_SCAUSE
+            .store(raw as u32, core::sync::atomic::Ordering::Relaxed);
+        crate::trap::riscv32_dbg::LAST_SEPC
+            .store(tf.raw.0.sepc as u32, core::sync::atomic::Ordering::Relaxed);
+        crate::trap::riscv32_dbg::LAST_STVAL
+            .store(stval::read() as u32, core::sync::atomic::Ordering::Relaxed);
+        if raw & CLIC_INTERRUPT_BIT != 0 {
+            crate::trap::dispatch_irq(
+                raw,
+                crate::trap::TrapOrigin::Kernel,
+                Some(tf.snapshot().interrupted_context()),
             );
+            return;
+        }
+        match raw & CLIC_CAUSE_MASK {
+            12 => riscv32_page_fault(tf, PageFaultFlags::EXECUTE),
+            13 => riscv32_page_fault(tf, PageFaultFlags::READ),
+            15 => riscv32_page_fault(tf, PageFaultFlags::WRITE),
+            3 => handle_breakpoint(tf),
+            code => {
+                let snapshot = tf.snapshot();
+                let bt =
+                    crate::trap::diagnostics::BacktraceDisplay(snapshot.backtrace_registers());
+                panic!(
+                    "Unhandled RISC-V32 exception {code} @ {:#x}, stval={:#x}:\n{:#x?}\n{}",
+                    tf.raw.0.sepc,
+                    stval::read(),
+                    snapshot,
+                    bt
+                );
+            }
         }
     }
 
-    // Update tf.sstatus to preserve current hardware FS state
-    // This replaces the assembly-level FS handling workaround
-    #[cfg(feature = "fp-simd")]
-    tf.raw.0.sstatus.set_fs(sstatus::read().fs());
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        // HLV/HSV/HLVX can fault on access, alignment or either translation stage.
+        // Only explicitly registered nofault PCs may bypass normal trap policy;
+        // an IRQ or an unrelated kernel fault is never consumed by this path.
+        #[cfg(feature = "exception-table")]
+        let fixed = matches!(
+            scause.bits(),
+            0 | 1 | 4 | 5 | 6 | 7 | 12 | 13 | 15 | 20 | 21 | 23
+        ) && tf.raw.0.fixup_nofault_exception();
+        #[cfg(not(feature = "exception-table"))]
+        let fixed = false;
+        if !fixed {
+            if let Ok(cause) = scause.cause().try_into::<I, E>() {
+                match cause {
+                    Trap::Exception(E::LoadPageFault) => handle_page_fault(tf, PageFaultFlags::READ),
+                    Trap::Exception(E::StorePageFault) => {
+                        handle_page_fault(tf, PageFaultFlags::WRITE)
+                    }
+                    Trap::Exception(E::InstructionPageFault) => {
+                        handle_page_fault(tf, PageFaultFlags::EXECUTE)
+                    }
+                    Trap::Exception(E::Breakpoint) => handle_breakpoint(tf),
+                    Trap::Interrupt(_) => {
+                        crate::trap::dispatch_irq(
+                            scause.bits(),
+                            crate::trap::TrapOrigin::Kernel,
+                            Some(tf.snapshot().interrupted_context()),
+                        );
+                    }
+                    _ => {
+                        let snapshot = tf.snapshot();
+                        let bt = crate::trap::diagnostics::BacktraceDisplay(
+                            snapshot.backtrace_registers(),
+                        );
+                        panic!(
+                            "Unhandled trap {:?} @ {:#x}, stval={:#x}:\n{:#x?}\n{}",
+                            cause,
+                            tf.raw.0.sepc,
+                            stval::read(),
+                            snapshot,
+                            bt
+                        );
+                    }
+                }
+            } else {
+                let snapshot = tf.snapshot();
+                let bt =
+                    crate::trap::diagnostics::BacktraceDisplay(snapshot.backtrace_registers());
+                panic!(
+                    "Unknown trap {:#x?} @ {:#x}:\n{:#x?}\n{}",
+                    scause.cause(),
+                    tf.raw.0.sepc,
+                    snapshot,
+                    bt
+                );
+            }
+        }
+
+        // Update tf.sstatus to preserve current hardware FS state
+        // This replaces the assembly-level FS handling workaround
+        #[cfg(feature = "fp-simd")]
+        tf.raw.0.sstatus.set_fs(sstatus::read().fs());
+    }
 }

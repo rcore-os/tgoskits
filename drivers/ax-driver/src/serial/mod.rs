@@ -8,6 +8,8 @@ use rdif_serial::{
 };
 use rdrive::{Device, DeviceId, DriverGeneric, probe::acpi::AcpiInfo, register::FdtInfo};
 
+#[cfg(target_arch = "riscv32")]
+mod esp32s31;
 mod ns16550;
 mod pl011;
 mod rockchip_fiq;

@@ -196,6 +196,13 @@ pub fn memories() -> impl Iterator<Item = Range<usize>> {
             }
         }
     }
+    // 无设备树时（ESP32-S31 加载器只传 a1=0），RAM 来自静态板级描述。
+    // 这里必须返回整块 PSRAM 而不只是 Free 段：内核镜像、根盘与启动数据
+    // 都要在启用 MMU 前建立恒等映射。
+    #[cfg(target_arch = "riscv32")]
+    if res.is_empty() {
+        res.push(crate::arch::BOARD_RAM.clone()).ok();
+    }
     res.into_iter()
 }
 

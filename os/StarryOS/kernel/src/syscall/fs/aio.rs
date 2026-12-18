@@ -1,3 +1,5 @@
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{
     collections::{BTreeMap, VecDeque},
     string::String,
@@ -5,12 +7,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{
-    ffi::c_int,
-    mem::{MaybeUninit, offset_of, size_of},
-    slice,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-};
+use core::{ ffi::c_int, mem::{MaybeUninit, offset_of, size_of}, slice, sync::atomic::{AtomicBool, AtomicUsize, Ordering}};
 
 use ax_fs_ng::vfs::FileFlags;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange, align_up_4k};
@@ -1411,6 +1408,7 @@ pub fn sys_io_submit(
 }
 
 // Retrieve completed events from an AIO context.
+#[cfg_attr(target_arch = "riscv32", allow(dead_code))]
 pub fn sys_io_getevents(
     current: &crate::task::UserTaskRef,
     ctx: AioContextId,

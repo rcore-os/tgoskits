@@ -8,20 +8,23 @@ use core::ffi::c_int;
 use bytemuck::{AnyBitPattern, NoUninit};
 
 /// DRM version query used by the RKNPU companion node.
+///
+/// 指针字段用 `usize` 建模（C 里是 `char __user *`），ILP32 下自然收窄到 4 字节。
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, AnyBitPattern, NoUninit)]
 pub struct DrmVersion {
     pub version_major: c_int,
     pub version_minor: c_int,
     pub version_patchlevel: c_int,
-    /// Explicit 64-bit ABI alignment bytes before the pointer-sized fields.
+    /// 64 位 C ABI 在 3 个 `int` 之后有隐式对齐填充，显式写出以满足 `NoUninit`。
+    #[cfg(target_pointer_width = "64")]
     pub _padding: u32,
     pub name_len: usize,
-    pub name: u64,
+    pub name: usize,
     pub date_len: usize,
-    pub date: u64,
+    pub date: usize,
     pub desc_len: usize,
-    pub desc: u64,
+    pub desc: usize,
 }
 
 /// DRM unique query used by the RKNPU companion node.
@@ -29,7 +32,7 @@ pub struct DrmVersion {
 #[derive(Debug, Default, Clone, Copy, AnyBitPattern, NoUninit)]
 pub struct DrmUnique {
     pub unique_len: usize,
-    pub unique: u64,
+    pub unique: usize,
 }
 
 #[cfg(feature = "rknpu")]

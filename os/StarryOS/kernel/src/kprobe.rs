@@ -507,7 +507,7 @@ pub(crate) fn trapframe_to_ptregs(tf: &UserRegisters) -> kprobe::PtRegs {
             ss: tf.ss as usize,
         }
     }
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     {
         kprobe::PtRegs {
             epc: tf.sepc,
@@ -634,7 +634,7 @@ pub(crate) fn ptregs_write_back(pt: &kprobe::PtRegs, tf: &mut UserRegisters) {
         tf.rsp = pt.rsp as u64;
         tf.ss = pt.ss as u64;
     }
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     {
         tf.sepc = pt.epc;
         tf.regs.ra = pt.ra;

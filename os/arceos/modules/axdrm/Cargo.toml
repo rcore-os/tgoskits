@@ -11,6 +11,7 @@ host-test = ["ax-gpu/host-test", "ax-task/host-test"]
 
 [dependencies]
 ax-gpu.workspace = true
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 ax-hal.workspace = true
 ax-lazyinit.workspace = true
 ax-memory-addr.workspace = true

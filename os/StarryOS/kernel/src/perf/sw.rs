@@ -6,14 +6,13 @@
 //! CPU. Inherited task bindings keep slice-local scheduling state while sharing
 //! the aggregate count owned by the original event.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    any::Any,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-};
+use core::{ any::Any, sync::atomic::{AtomicBool, AtomicUsize, Ordering}};
 
 use ax_lazyinit::LazyInit;
 use axpoll::{IoEvents, Pollable};

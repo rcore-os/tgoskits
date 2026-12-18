@@ -76,7 +76,10 @@ pub type Pte = Rv32Pte;
 
 #[cfg(target_arch = "riscv32")]
 impl Rv32Pte {
-    const PHYS_ADDR_MASK: u32 = (1 << 22) - 1;
+    /// Sv32 的 PPN 占 bit[31:10]；bit[9:0] 是标志位，不能并入物理页号。
+    const PPN_MASK: u32 = !((1 << 10) - 1);
+    /// Sv32 的 PPN 字段宽度为 22 位。
+    const PPN_MAX: u32 = (1 << 22) - 1;
 
     /// Returns the descriptor flags, excluding the physical page number.
     pub fn flags(self) -> DescriptorFlags {
@@ -84,15 +87,12 @@ impl Rv32Pte {
     }
 
     fn physical_page_base(self) -> PhysAddr {
-        PhysAddr::from_usize(((self.0 & Self::PHYS_ADDR_MASK) >> 10) as usize * PAGE_SIZE)
+        PhysAddr::from_usize(((self.0 & Self::PPN_MASK) >> 10) as usize * PAGE_SIZE)
     }
 
     /// Encodes a physical page base and flags without selecting mapping policy.
     pub const fn from_parts(paddr: PhysAddr, flags: DescriptorFlags) -> Self {
-        Self(
-            (((paddr.as_usize() as u32 >> 12) & Self::PHYS_ADDR_MASK) << 10)
-                | (flags.bits() as u32),
-        )
+        Self((((paddr.as_usize() as u32 >> 12) & Self::PPN_MAX) << 10) | (flags.bits() as u32))
     }
 
     fn leaf_flags(config: MappingFlags) -> DescriptorFlags {

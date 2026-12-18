@@ -1032,6 +1032,7 @@ dependencies = [
  "drm-kapi",
  "kdrm-core",
  "log",
+ "portable-atomic",
  "rdif-display",
  "rdif-gpu",
  "spin",
@@ -1107,6 +1108,7 @@ dependencies = [
  "heapless",
  "log",
  "page-table-generic",
+ "portable-atomic",
  "quote",
  "rdrive",
  "thiserror 2.0.21",
@@ -1210,6 +1212,7 @@ dependencies = [
  "ax-sync",
  "log",
  "page-table-generic",
+ "portable-atomic",
  "thiserror 2.0.21",
 ]
 
@@ -1235,6 +1238,7 @@ dependencies = [
  "heapless",
  "irq-framework",
  "log",
+ "portable-atomic",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "rd-net",
@@ -1361,6 +1365,7 @@ dependencies = [
  "dma-api",
  "indoc",
  "irq-framework",
+ "portable-atomic",
  "quote",
  "rd-net",
  "rdif-block",
@@ -1654,6 +1659,7 @@ dependencies = [
  "cpu-local",
  "heapless",
  "log",
+ "portable-atomic",
  "rdrive",
  "someboot",
  "somehal",
@@ -5162,8 +5168,6 @@ checksum = "d26c52dbd32dccf2d10cac7725f8eae5296885fb5703b261f7d0a0739ec807ab"
 [[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litemap"
@@ -8259,6 +8263,7 @@ dependencies = [
  "media-uvc",
  "num_enum",
  "ouroboros",
+ "portable-atomic",
  "rand 0.10.3",
  "rbpf",
  "rdif-audio",

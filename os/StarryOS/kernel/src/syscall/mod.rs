@@ -28,6 +28,14 @@ use crate::{
     },
 };
 
+/// 把 64 位参数从两个 32 位寄存器（低字在前）拼回来。
+///
+/// RV32 的 `*64` 系列系统调用把 64 位偏移/长度拆成相邻两个参数。
+#[cfg(target_arch = "riscv32")]
+fn join_i64(lo: usize, hi: usize) -> i64 {
+    (((hi as u64) << 32) | (lo as u64)) as i64
+}
+
 /// Whether an interrupted syscall result may be restarted by SA_RESTART.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SyscallRestart {
@@ -49,8 +57,7 @@ impl SyscallRestart {
     }
 }
 
-pub fn syscall_allows_signal_restart(sysno: usize) -> bool {
-    // Linux never restarts sleep, fd-multiplexing waits, or System V message-queue
+pub fn syscall_allows_signal_restart(sysno: usize) -> bool {    // Linux never restarts sleep, fd-multiplexing waits, or System V message-queue
     // blocking calls, even when the delivered handler uses SA_RESTART. Keep
     // the classification here because signal delivery only sees the syscall
     // number and the interrupted -EINTR result.
@@ -58,16 +65,24 @@ pub fn syscall_allows_signal_restart(sysno: usize) -> bool {
         return true;
     };
 
+    // RV32 的表里没有旧式 time32/time32-free 入口，只有对应的 time64 变体。
+    #[cfg(not(target_arch = "riscv32"))]
     if matches!(
         sysno,
-        Sysno::nanosleep
-            | Sysno::clock_nanosleep
-            | Sysno::ppoll
-            | Sysno::pselect6
-            | Sysno::epoll_pwait
-            | Sysno::epoll_pwait2
-            | Sysno::msgsnd
-            | Sysno::msgrcv
+        Sysno::nanosleep | Sysno::clock_nanosleep | Sysno::ppoll | Sysno::pselect6
+    ) {
+        return false;
+    }
+    #[cfg(target_arch = "riscv32")]
+    if matches!(
+        sysno,
+        Sysno::clock_nanosleep_time64 | Sysno::ppoll_time64 | Sysno::pselect6_time64
+    ) {
+        return false;
+    }
+    if matches!(
+        sysno,
+        Sysno::epoll_pwait | Sysno::epoll_pwait2 | Sysno::msgsnd | Sysno::msgrcv
     ) {
         return false;
     }
@@ -80,6 +95,19 @@ pub fn syscall_allows_signal_restart(sysno: usize) -> bool {
     }
 
     true
+}
+
+/// Whether this syscall is a wait-family call whose interruption is restartable.
+fn syscall_is_wait(sysno: Sysno) -> bool {
+    // RV32 的表里没有 wait4，用户态等待统一走 waitid。
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        matches!(sysno, Sysno::wait4 | Sysno::waitid)
+    }
+    #[cfg(target_arch = "riscv32")]
+    {
+        matches!(sysno, Sysno::waitid)
+    }
 }
 
 ax_tracepoint::define_event_trace!(
@@ -257,7 +285,7 @@ pub fn handle_syscall(
         ),
         #[cfg(target_arch = "x86_64")]
         Sysno::rename => sys_rename(current, uctx.arg0() as _, uctx.arg1() as _),
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32")))]
         Sysno::renameat => sys_renameat(
             current,
             uctx.arg0() as _,
@@ -426,7 +454,16 @@ pub fn handle_syscall(
         Sysno::utime => sys_utime(current, uctx.arg0() as _, uctx.arg1() as _),
         #[cfg(target_arch = "x86_64")]
         Sysno::utimes => sys_utimes(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::utimensat => sys_utimensat(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::utimensat_time64 => sys_utimensat(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
@@ -469,7 +506,15 @@ pub fn handle_syscall(
         #[cfg(target_arch = "x86_64")]
         Sysno::dup2 => sys_dup2(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::dup3 => sys_dup3(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::fcntl => sys_fcntl(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+        ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::fcntl64 => sys_fcntl(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
@@ -502,14 +547,42 @@ pub fn handle_syscall(
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::lseek => sys_lseek(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::llseek => sys_llseek(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+        ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::truncate => sys_truncate(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::truncate64 => {
+            sys_truncate(current, uctx.arg0() as _, join_i64(uctx.arg1(), uctx.arg2()))
+        }
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::ftruncate => sys_ftruncate(uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::ftruncate64 => {
+            sys_ftruncate(uctx.arg0() as _, join_i64(uctx.arg1(), uctx.arg2()))
+        }
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::fallocate => sys_fallocate(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
             uctx.arg3() as _,
+        ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::fallocate => sys_fallocate(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            join_i64(uctx.arg2(), uctx.arg3()),
+            join_i64(uctx.arg4(), uctx.arg5()),
         ),
         Sysno::fsync => sys_fsync(uctx.arg0() as _),
         Sysno::fdatasync => sys_fdatasync(uctx.arg0() as _),
@@ -519,12 +592,21 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::fadvise64 => sys_fadvise64(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::fadvise64_64 => sys_fadvise64(
+            uctx.arg0() as _,
+            join_i64(uctx.arg1(), uctx.arg2()),
+            join_i64(uctx.arg3(), uctx.arg4()),
+            uctx.arg5() as _,
+        ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::pread64 => sys_pread64(
             current,
             uctx.arg0() as _,
@@ -532,12 +614,29 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::pread64 => sys_pread64(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            join_i64(uctx.arg3(), uctx.arg4()),
+        ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::pwrite64 => sys_pwrite64(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
             uctx.arg3() as _,
+        ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::pwrite64 => sys_pwrite64(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            join_i64(uctx.arg3(), uctx.arg4()),
         ),
         Sysno::preadv => sys_preadv(
             current,
@@ -601,6 +700,7 @@ pub fn handle_syscall(
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::io_getevents => sys_io_getevents(
             current,
             uctx.arg0() as _,
@@ -609,7 +709,18 @@ pub fn handle_syscall(
             uctx.arg3() as _,
             uctx.arg4() as _,
         ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::io_pgetevents => sys_io_pgetevents(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+            uctx.arg5(),
+        ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::io_pgetevents_time64 => sys_io_pgetevents(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
@@ -641,7 +752,16 @@ pub fn handle_syscall(
             uctx.arg2(),
             uctx.arg3() as _,
         ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::sendfile => sys_sendfile(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::sendfile64 => sys_sendfile(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
@@ -677,7 +797,17 @@ pub fn handle_syscall(
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::ppoll => sys_ppoll(
+            current,
+            uctx.arg0().into(),
+            uctx.arg1() as _,
+            uctx.arg2().into(),
+            uctx.arg3().into(),
+            uctx.arg4() as _,
+        ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::ppoll_time64 => sys_ppoll(
             current,
             uctx.arg0().into(),
             uctx.arg1() as _,
@@ -694,7 +824,18 @@ pub fn handle_syscall(
             uctx.arg3().into(),
             uctx.arg4().into(),
         ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::pselect6 => sys_pselect6(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1().into(),
+            uctx.arg2().into(),
+            uctx.arg3().into(),
+            uctx.arg4().into(),
+            uctx.arg5().into(),
+        ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::pselect6_time64 => sys_pselect6(
             current,
             uctx.arg0() as _,
             uctx.arg1().into(),
@@ -809,6 +950,7 @@ pub fn handle_syscall(
         ),
         Sysno::inotify_rm_watch => sys_inotify_rm_watch(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::timerfd_create => sys_timerfd_create(uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::timerfd_settime => sys_timerfd_settime(
             current,
             uctx.arg0() as _,
@@ -816,7 +958,20 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::timerfd_settime64 => sys_timerfd_settime(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::timerfd_gettime => sys_timerfd_gettime(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::timerfd_gettime64 => {
+            sys_timerfd_gettime(current, uctx.arg0() as _, uctx.arg1() as _)
+        }
 
         // pidfd
         Sysno::pidfd_open => sys_pidfd_open(current, uctx.arg0() as _, uctx.arg1() as _),
@@ -840,6 +995,8 @@ pub fn handle_syscall(
         // fs stat
         #[cfg(target_arch = "x86_64")]
         Sysno::stat => sys_stat(current, uctx.arg0() as _, uctx.arg1() as _),
+        // RV32 的 stat 族只保留 statx。
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::fstat => sys_fstat(current, uctx.arg0() as _, uctx.arg1() as _),
         #[cfg(target_arch = "x86_64")]
         Sysno::lstat => sys_lstat(current, uctx.arg0() as _, uctx.arg1() as _),
@@ -851,7 +1008,7 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64", target_arch = "riscv32")))]
         Sysno::fstatat => sys_fstatat(
             current,
             uctx.arg0() as _,
@@ -883,8 +1040,15 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::statfs => sys_statfs(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::fstatfs => sys_fstatfs(current, uctx.arg0() as _, uctx.arg1() as _),
+        // Linux statfs64(path, size, buf) 把结构大小放在第三个参数，忽略它。
+        #[cfg(target_arch = "riscv32")]
+        Sysno::statfs64 => sys_statfs(current, uctx.arg0() as _, uctx.arg2() as _),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::fstatfs64 => sys_fstatfs(current, uctx.arg0() as _, uctx.arg2() as _),
         Sysno::name_to_handle_at => sys_name_to_handle_at(
             current,
             uctx.arg0() as _,
@@ -897,6 +1061,7 @@ pub fn handle_syscall(
 
         // mm
         Sysno::brk => sys_brk(current, uctx.arg0() as _),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::mmap => sys_mmap(
             current,
             uctx.arg0(),
@@ -905,6 +1070,17 @@ pub fn handle_syscall(
             uctx.arg3() as _,
             uctx.arg4() as _,
             uctx.arg5() as _,
+        ),
+        // RV32 用 mmap2，最后一个参数是以 4 KiB 为单位的文件偏移。
+        #[cfg(target_arch = "riscv32")]
+        Sysno::mmap2 => sys_mmap(
+            current,
+            uctx.arg0(),
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+            (uctx.arg5() as isize) << 12,
         ),
         Sysno::munmap => sys_munmap(current, uctx.arg0(), uctx.arg1() as _),
         Sysno::mprotect => sys_mprotect(current, uctx.arg0(), uctx.arg1() as _, uctx.arg2() as _),
@@ -936,8 +1112,18 @@ pub fn handle_syscall(
 
         // task sched
         Sysno::sched_yield => sys_sched_yield(),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::nanosleep => sys_nanosleep(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::clock_nanosleep => sys_clock_nanosleep(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::clock_nanosleep_time64 => sys_clock_nanosleep(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
@@ -967,10 +1153,15 @@ pub fn handle_syscall(
         Sysno::sched_setparam => sys_sched_setparam(current, uctx.arg0() as _, uctx.arg1() as _),
         Sysno::sched_get_priority_min => sys_sched_get_priority_min(uctx.arg0() as _),
         Sysno::sched_get_priority_max => sys_sched_get_priority_max(uctx.arg0() as _),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::sched_rr_get_interval => {
             sys_sched_rr_get_interval(current, uctx.arg0() as _, uctx.arg1() as _)
         }
-        #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "loongarch64",
+            target_arch = "riscv32"
+        ))]
         Sysno::sched_rr_get_interval_time64 => {
             sys_sched_rr_get_interval_time64(current, uctx.arg0() as _, uctx.arg1() as _)
         }
@@ -1121,6 +1312,7 @@ pub fn handle_syscall(
         Sysno::setns => sys_setns(current, uctx.arg0() as _, uctx.arg1() as _),
         Sysno::exit => sys_exit(uctx.arg0() as _),
         Sysno::exit_group => sys_exit_group(uctx.arg0() as _),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::wait4 => sys_waitpid(
             current,
             uctx.arg0() as _,
@@ -1165,7 +1357,17 @@ pub fn handle_syscall(
         ),
         Sysno::rt_sigpending => sys_rt_sigpending(current, uctx.arg0() as _, uctx.arg1() as _),
         Sysno::rt_sigreturn => sys_rt_sigreturn(current, uctx),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::rt_sigtimedwait => sys_rt_sigtimedwait(
+            current,
+            uctx,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::rt_sigtimedwait_time64 => sys_rt_sigtimedwait(
             current,
             uctx,
             uctx.arg0() as _,
@@ -1198,7 +1400,18 @@ pub fn handle_syscall(
             uctx.arg3() as _,
         ),
         Sysno::sigaltstack => sys_sigaltstack(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::futex => sys_futex(
+            futex_context,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+            uctx.arg5() as _,
+        ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::futex_time64 => sys_futex(
             futex_context,
             uctx.arg0() as _,
             uctx.arg1() as _,
@@ -1299,11 +1512,23 @@ pub fn handle_syscall(
         Sysno::time => sys_time(current, uctx.arg0() as _),
         #[cfg(target_arch = "x86_64")]
         Sysno::alarm => sys_alarm(current, uctx.arg0() as _),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::gettimeofday => sys_gettimeofday(current, uctx.arg0() as _, uctx.arg1() as _),
         Sysno::times => sys_times(current, uctx.arg0() as _),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::clock_gettime => sys_clock_gettime(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::clock_settime => sys_clock_settime(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::clock_getres => sys_clock_getres(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::clock_gettime64 => sys_clock_gettime(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::clock_settime64 => sys_clock_settime(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::clock_getres_time64 => {
+            sys_clock_getres(current, uctx.arg0() as _, uctx.arg1() as _)
+        }
         Sysno::getitimer => sys_getitimer(current, uctx.arg0() as _, uctx.arg1() as _),
         Sysno::setitimer => sys_setitimer(
             current,
@@ -1345,6 +1570,7 @@ pub fn handle_syscall(
             uctx.arg3() as _,
         ),
         Sysno::mq_unlink => sys_mq_unlink(current, uctx.arg0() as _),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::mq_timedsend => sys_mq_timedsend(
             current,
             uctx.arg0() as _,
@@ -1353,7 +1579,26 @@ pub fn handle_syscall(
             uctx.arg3() as _,
             uctx.arg4() as _,
         ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::mq_timedsend_time64 => sys_mq_timedsend(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+        ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::mq_timedreceive => sys_mq_timedreceive(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+        ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::mq_timedreceive_time64 => sys_mq_timedreceive(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
@@ -1480,7 +1725,17 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::recvmmsg => sys_recvmmsg(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1().into(),
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4().into(),
+        ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::recvmmsg_time64 => sys_recvmmsg(
             current,
             uctx.arg0() as _,
             uctx.arg1().into(),
@@ -1554,6 +1809,7 @@ pub fn handle_syscall(
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::timer_settime => sys_timer_settime(
             current,
             uctx.arg0() as _,
@@ -1561,7 +1817,18 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::timer_settime64 => sys_timer_settime(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::timer_gettime => sys_timer_gettime(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_arch = "riscv32")]
+        Sysno::timer_gettime64 => sys_timer_gettime(current, uctx.arg0() as _, uctx.arg1() as _),
         Sysno::timer_delete => sys_timer_delete(current, uctx.arg0() as _),
 
         _ => {
@@ -1573,9 +1840,7 @@ pub fn handle_syscall(
     debug!("Syscall {sysno} return {result:?}");
     let restart = if matches!(&result, Err(StarryError::InterruptedNoRestart)) {
         SyscallRestart::Suppressed
-    } else if matches!(&result, Err(StarryError::Interrupted))
-        && matches!(sysno, Sysno::wait4 | Sysno::waitid)
-    {
+    } else if matches!(&result, Err(StarryError::Interrupted)) && syscall_is_wait(sysno) {
         // Linux do_wait() returns ERESTARTSYS. Other interrupted operations
         // may need restart-block state (for example a saved sleep deadline),
         // so do not infer the no-handler policy from EINTR alone.
@@ -1612,9 +1877,21 @@ fn syscall_signal_restart_rules_hold_for_test() -> bool {
 
     assert!(syscall_allows_signal_restart(Sysno::read as usize));
     assert!(syscall_allows_signal_restart(Sysno::write as usize));
+    #[cfg(not(target_arch = "riscv32"))]
     for sysno in [
         Sysno::ppoll,
         Sysno::pselect6,
+        Sysno::epoll_pwait,
+        Sysno::epoll_pwait2,
+        Sysno::msgsnd,
+        Sysno::msgrcv,
+    ] {
+        assert!(!syscall_allows_signal_restart(sysno as usize));
+    }
+    #[cfg(target_arch = "riscv32")]
+    for sysno in [
+        Sysno::ppoll_time64,
+        Sysno::pselect6_time64,
         Sysno::epoll_pwait,
         Sysno::epoll_pwait2,
         Sysno::msgsnd,

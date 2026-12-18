@@ -20,7 +20,10 @@ use crate::{
 };
 
 /// Default usable stack size for portable kernel service threads.
-pub const DEFAULT_KERNEL_THREAD_STACK_SIZE: usize = 256 * 1024;
+///
+/// ESP32-S31 只有 14.5 MiB PSRAM，而每个线程栈都会立即占用物理页；
+/// ktimers/ax-task-reaper 等内置服务线程栈帧不足 1 KiB，32 KiB 足够。
+pub const DEFAULT_KERNEL_THREAD_STACK_SIZE: usize = 32 * 1024;
 
 /// Configuration shared by kernel and user execution contexts.
 #[derive(Debug)]
@@ -94,7 +97,9 @@ impl ThreadBuilder {
 
     /// Creates and activates a kernel thread without an external publication transaction.
     pub fn spawn(self, entry: impl FnOnce() + Send + 'static) -> Result<ThreadHandle, TaskError> {
-        self.prepare(entry)?.publish()
+        let prepared = self.prepare(entry)?;
+        let published = prepared.publish();
+        published
     }
 
     /// Creates a thread using an architecture-specific resource constructor.
@@ -127,7 +132,8 @@ impl ThreadBuilder {
         if let Some(affinity) = self.affinity.take() {
             spec = spec.with_affinity(affinity);
         }
-        Ok(PreparedThread::new(system.create_thread(spec)?))
+        let created = system.create_thread(spec)?;
+        Ok(PreparedThread::new(created))
     }
 
     fn stack_request(&self) -> StackRequest {

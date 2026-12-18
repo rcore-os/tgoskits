@@ -1,7 +1,9 @@
 //! Transactional topology tracking for nested epoll instances.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{ Ordering};
 
 use super::epoll::EpollInner;
 use crate::{
@@ -79,10 +81,14 @@ pub(super) fn prepare_nested_link(
         return Err(StarryError::FilesystemLoop);
     }
 
-    let edge_id = NEXT_EPOLL_EDGE_ID
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .map(EpollEdgeId)
-        .map_err(|_| StarryError::NoMemory)?;
+    let edge_id = crate::sync::try_update_u64(
+        &NEXT_EPOLL_EDGE_ID,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |id| id.checked_add(1),
+    )
+    .map(EpollEdgeId)
+    .map_err(|_| StarryError::NoMemory)?;
     Ok(EpollTopologyLink {
         id: edge_id,
         node: Arc::downgrade(target),

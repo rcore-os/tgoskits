@@ -1,10 +1,9 @@
 //! Owned perf ring destination shared by task and IRQ producers.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::sync::{Arc, Weak};
-use core::{
-    any::Any,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use core::{ any::Any, sync::atomic::{AtomicBool, Ordering}};
 
 struct PerfRingState {
     ring_vaddr: usize,

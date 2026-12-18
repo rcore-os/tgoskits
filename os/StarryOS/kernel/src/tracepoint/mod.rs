@@ -8,6 +8,8 @@ mod sched_filter;
 mod trace;
 mod trace_pipe;
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{
     collections::BTreeMap,
     format,
@@ -15,13 +17,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::{
-    cell::UnsafeCell,
-    mem::MaybeUninit,
-    num::NonZero,
-    ops::Deref,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-};
+use core::{ cell::UnsafeCell, mem::MaybeUninit, num::NonZero, ops::Deref, sync::atomic::{AtomicBool, AtomicUsize, Ordering}};
 
 use ax_lazyinit::LazyInit;
 use ax_runtime::hal::{percpu::this_cpu_id, time::monotonic_time_nanos};

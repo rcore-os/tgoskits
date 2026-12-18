@@ -41,7 +41,14 @@ use alloc::sync::Arc;
 use core::any::Any;
 
 pub(crate) use process_ptrace::{PtraceAttachMode, PtraceWaitAction, PtraceWaitStop};
-pub use process_ptrace::{PtraceStopFpData, SyscallTraceState};
+pub use process_ptrace::SyscallTraceState;
+#[cfg(any(
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "x86_64"
+))]
+pub use process_ptrace::PtraceStopFpData;
 use starry_signal::{
     Signo,
     api::{ProcessSignalManager, SignalActions},

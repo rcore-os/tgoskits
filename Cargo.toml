@@ -10,6 +10,9 @@ categories = ["os", "no-std"]
 [profile.release]
 # Optimize the scheduler/runtime boundary across crate and codegen-unit edges.
 lto = "fat"
+# ESP32-S31 的 PSRAM 只有 14.5 MiB，内核镜像直接占用物理内存；按体积优化
+# 可把 .text 从 ~7.4 MiB 压到更低，为线程栈/用户态留出空间。
+opt-level = "s"
 
 [workspace]
 resolver = "3"
@@ -394,3 +397,5 @@ kprobe = { path = "vendor/kprobe" }
 kbpf-basic = { path = "vendor/kbpf-basic" }
 # kmod-loader 0.3.1 没有 riscv32 后端；本地先复用 riscv64 定义（ELF32 支持待补）。
 kmod-loader = { path = "vendor/kmod-loader" }
+# linux-raw-sys 0.12.1 把 riscv32 的 time_t 生成为 32 位；RV32 实际只用 time64 ABI。
+linux-raw-sys = { path = "vendor/linux-raw-sys" }

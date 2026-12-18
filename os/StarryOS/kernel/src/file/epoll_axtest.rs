@@ -1,12 +1,14 @@
 //! Deterministic concurrency hooks for epoll kernel tests.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{borrow::Cow, boxed::Box, sync::Arc, task::Wake, vec::Vec};
 #[cfg(all(test, axtest))]
 use alloc::sync::Weak;
 #[cfg(all(test, axtest))]
 use core::ptr;
 #[cfg(all(test, axtest))]
-use core::sync::atomic::{AtomicPtr, AtomicU64};
+use core::sync::atomic::{AtomicPtr};
 use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::Waker,

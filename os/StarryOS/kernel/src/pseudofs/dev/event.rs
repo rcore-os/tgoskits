@@ -29,10 +29,7 @@ use axfs_ng_vfs::{DeviceId, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
 use bitmaps::Bitmap;
-use linux_raw_sys::{
-    general::{__kernel_old_time_t, __kernel_suseconds_t},
-    ioctl::{EVIOCGID, EVIOCGRAB, EVIOCGVERSION},
-};
+use linux_raw_sys::ioctl::{EVIOCGID, EVIOCGRAB, EVIOCGVERSION};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::{
@@ -411,17 +408,18 @@ fn return_zero_bits(
     Ok(len)
 }
 
+/// `struct input_event` 的时间前缀：内核 ABU 在 64 位与 ILP32(time64) 下
+/// 都是两个 8 字节字，避免 32 位 timeval 的尾部填充。
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, Immutable)]
 pub struct KernelTimeval {
-    pub tv_sec: __kernel_old_time_t,
-    pub tv_usec: __kernel_suseconds_t,
+    pub tv_sec: i64,
+    pub tv_usec: i64,
 }
 
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, Immutable)]
-struct InputEvent {
-    time: KernelTimeval,
+struct InputEvent {    time: KernelTimeval,
     event_type: u16,
     code: u16,
     value: i32,

@@ -1,5 +1,6 @@
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::AtomicU64;
 use alloc::sync::Arc;
-use core::sync::atomic::AtomicU64;
 
 use crate::sync::RawSpinLock;
 

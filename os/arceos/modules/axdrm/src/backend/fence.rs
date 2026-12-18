@@ -8,9 +8,12 @@ use core::{
     ffi::{c_char, c_void},
     mem::{MaybeUninit, offset_of, size_of},
     ptr,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::AtomicU64;
 
 use ax_gpu::rdif_gpu::{Completion, CompletionStatus, GpuError};
 use ax_lazyinit::LazyInit;

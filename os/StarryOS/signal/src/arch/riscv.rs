@@ -19,8 +19,25 @@ signal_trampoline:
 #[derive(Clone, Copy)]
 pub struct MContext {
     gregs: SignalGeneralRegisters,
-    fpstate: [usize; 66],
+    fpstate: [usize; FP_STATE_WORDS],
 }
+
+// Linux RISC-V `union __riscv_fp_state` 固定为 528 字节（Q 状态最大）；
+// ILP32 下按 32 位字切开，偏移量仍与 C 布局一致。
+const FP_STATE_BYTES: usize = 528;
+#[cfg(target_pointer_width = "64")]
+const FP_STATE_WORDS: usize = FP_STATE_BYTES / 8;
+#[cfg(target_pointer_width = "32")]
+const FP_STATE_WORDS: usize = FP_STATE_BYTES / 4;
+
+#[cfg(target_pointer_width = "64")]
+const UCONTEXT_MCONTEXT_OFFSET: usize = 176;
+#[cfg(target_pointer_width = "32")]
+const UCONTEXT_MCONTEXT_OFFSET: usize = 160;
+#[cfg(target_pointer_width = "64")]
+const UCONTEXT_SIZE: usize = 960;
+#[cfg(target_pointer_width = "32")]
+const UCONTEXT_SIZE: usize = 816;
 
 // SAFETY: both fields are contiguous integer storage, and their combined size
 // is already a multiple of the declared 16-byte alignment.
@@ -30,7 +47,7 @@ impl MContext {
     pub fn new(uctx: &UserContext) -> Self {
         Self {
             gregs: SignalGeneralRegisters::new(uctx),
-            fpstate: [0; 66],
+            fpstate: [0; FP_STATE_WORDS],
         }
     }
 
@@ -190,7 +207,9 @@ impl UContext {
 const _: () = {
     assert!(size_of::<SignalGeneralRegisters>() == 32 * size_of::<usize>());
     assert!(core::mem::offset_of!(MContext, fpstate) == 32 * size_of::<usize>());
-    assert!(size_of::<MContext>() == 98 * size_of::<usize>());
-    assert!(core::mem::offset_of!(UContext, mcontext) == 176);
-    assert!(size_of::<UContext>() == 960);
+    assert!(
+        size_of::<MContext>() == 32 * size_of::<usize>() + FP_STATE_BYTES
+    );
+    assert!(core::mem::offset_of!(UContext, mcontext) == UCONTEXT_MCONTEXT_OFFSET);
+    assert!(size_of::<UContext>() == UCONTEXT_SIZE);
 };

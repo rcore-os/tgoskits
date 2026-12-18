@@ -3,7 +3,11 @@ use alloc::{sync::Arc, vec, vec::Vec};
 use ax_runtime::hal::{self, time::TimeValue};
 use ax_std::os::arceos::task as scheduler;
 use bytemuck::{Pod, Zeroable};
-#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv32"
+))]
 use linux_raw_sys::general::__kernel_timespec;
 use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_MONOTONIC, CLOCK_REALTIME, PRIO_PGRP, PRIO_PROCESS, PRIO_USER,
@@ -15,7 +19,11 @@ use super::schedule_abi::{
     check_reset_on_fork_permission, linux_policy_number, linux_sched_priority, parse_sched_attr,
     parse_setscheduler, sched_attr_from_policy, scheduler_priority_max, scheduler_priority_min,
 };
-#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv32"
+))]
 use crate::syscall::time::write_kernel_timespec;
 use crate::{
     StarryError,
@@ -50,6 +58,7 @@ pub fn sys_sched_get_priority_max(policy: i32) -> crate::StarryResult<isize> {
     Ok(scheduler_priority_max(policy)? as isize)
 }
 
+#[cfg_attr(target_arch = "riscv32", allow(dead_code))]
 pub fn sys_sched_rr_get_interval(
     current: &crate::task::UserTaskRef,
     pid: i32,
@@ -60,7 +69,11 @@ pub fn sys_sched_rr_get_interval(
     Ok(0)
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv32"
+))]
 pub fn sys_sched_rr_get_interval_time64(
     current: &crate::task::UserTaskRef,
     pid: i32,
@@ -137,6 +150,7 @@ fn sleep_relative(
 }
 
 /// Sleep some nanoseconds
+#[cfg_attr(target_arch = "riscv32", allow(dead_code))]
 pub fn sys_nanosleep(
     current: &crate::task::UserTaskRef,
     req: *const timespec,

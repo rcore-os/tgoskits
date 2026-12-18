@@ -20,6 +20,13 @@ pub const DEFAULT_DEADLINE_CAP_PERCENT: u8 = 95;
 /// storage for this many generation-bearing tasks. Like Linux embedding these
 /// nodes in `task_struct`, scheduler hot paths therefore never discover a
 /// capacity failure after a thread has been published.
+/// 默认线程容量。
+///
+/// RV32 目标（ESP32-S31）只有 14.5 MiB PSRAM，内核镜像占 8.7 MiB，
+/// 调度器线程表按 4096 预分配会直接耗尽堆，因此降到 256。
+#[cfg(target_arch = "riscv32")]
+pub const DEFAULT_THREAD_CAPACITY: usize = 256;
+#[cfg(not(target_arch = "riscv32"))]
 pub const DEFAULT_THREAD_CAPACITY: usize = 4096;
 /// Default bounded work budget for scheduler inboxes and timers.
 pub const DEFAULT_BATCH_LIMIT: usize = 64;

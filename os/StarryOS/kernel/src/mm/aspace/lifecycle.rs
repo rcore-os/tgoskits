@@ -5,19 +5,15 @@
 //! installed.  Keeping those counters in one object makes it impossible for a
 //! process reference to be mistaken for an MMU activation reference.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{
     borrow::ToOwned,
     collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    ops::{
-        Bound::{Excluded, Unbounded},
-        Deref,
-    },
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
-};
+use core::{ ops::{ Bound::{Excluded, Unbounded}, Deref}, sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering}};
 
 use ax_memory_addr::{PhysAddr, VirtAddr};
 use ax_runtime::{hal::trap::PageFaultFlags, task::sync::WaitQueue};
@@ -1037,6 +1033,12 @@ impl MmPin {
     }
 
     /// Resolves a fault under the MM's process-wide THP policy.
+    /// Translates one resident user virtual address to its physical frame.
+    #[cfg(target_arch = "riscv32")]
+    pub(crate) fn translate_phys(&self, vaddr: VirtAddr) -> crate::StarryResult<PhysAddr> {
+        self.0.aspace.lock().translate(vaddr)
+    }
+
     pub fn handle_page_fault_result(
         &self,
         vaddr: VirtAddr,

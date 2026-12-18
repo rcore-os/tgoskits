@@ -1,14 +1,11 @@
 //! Starry ownership adapter for runtime-backed scheduler threads.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{boxed::Box, string::String, sync::Arc};
 #[cfg(axtest)]
 use core::sync::atomic::AtomicUsize;
-use core::{
-    ptr,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
-    task::{Context, Poll},
-    time::Duration,
-};
+use core::{ ptr, sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering}, task::{Context, Poll}, time::Duration};
 
 use ax_std::os::arceos::task as scheduler;
 
@@ -515,7 +512,7 @@ pub struct UserThreadOptions {
     scheduler_state: UserThreadInitialSchedulerState,
     #[cfg(target_arch = "riscv64")]
     fp_state: Option<ax_cpu::registers::FpState>,
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(all(not(target_arch = "riscv64"), not(target_arch = "riscv32")))]
     fp_initialization: FpInitialization,
 }
 
@@ -528,7 +525,7 @@ impl UserThreadOptions {
             scheduler_state: UserThreadInitialSchedulerState::default_user(),
             #[cfg(target_arch = "riscv64")]
             fp_state: None,
-            #[cfg(not(target_arch = "riscv64"))]
+            #[cfg(all(not(target_arch = "riscv64"), not(target_arch = "riscv32")))]
             fp_initialization: FpInitialization::Default,
         })
     }
@@ -547,14 +544,16 @@ impl UserThreadOptions {
     }
 
     /// Captures the current hardware FP owner during resource preparation.
-    #[cfg(not(target_arch = "riscv64"))]
+    ///
+    /// RV32IMAC 目标没有浮点单元，因此不参与继承。
+    #[cfg(all(not(target_arch = "riscv64"), not(target_arch = "riscv32")))]
     pub fn inherit_current_fp(mut self) -> Self {
         self.fp_initialization = FpInitialization::InheritCurrent;
         self
     }
 }
 
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(all(not(target_arch = "riscv64"), not(target_arch = "riscv32")))]
 enum FpInitialization {
     Default,
     InheritCurrent,
@@ -595,6 +594,10 @@ where
     let mut builder = kernel_thread_builder(name)
         .policy(options.scheduler_state.policy)
         .extension(extension);
+    #[cfg(target_arch = "riscv32")]
+    {
+        builder = builder.stack_size(crate::config::USER_KERNEL_STACK_SIZE);
+    }
     if let Some(affinity) = options.scheduler_state.affinity {
         builder = builder.affinity(affinity);
     }
@@ -604,7 +607,7 @@ where
         Some(fp) => runtime_options.with_fp_state(fp),
         None => runtime_options,
     };
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(all(not(target_arch = "riscv64"), not(target_arch = "riscv32")))]
     let runtime_options = match options.fp_initialization {
         FpInitialization::InheritCurrent => runtime_options.inherit_current_fp(),
         FpInitialization::Default => runtime_options,

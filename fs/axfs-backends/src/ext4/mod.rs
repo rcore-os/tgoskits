@@ -94,6 +94,22 @@ pub fn register_ext4() -> VfsResult<()> {
     block_filesystem::register(BlockFilesystemType::new("ext4"), &Ext4Backend)
 }
 
+/// Mounts an ext4 volume directly from a caller-supplied block device.
+pub fn mount_device(
+    device: Box<dyn BlockDevice>,
+    region: BlockRegion,
+    readonly: bool,
+) -> VfsResult<Filesystem> {
+    Ext4Backend.mount(
+        ax_fs_ng::filesystem_domain(),
+        device,
+        region,
+        readonly,
+        ax_fs_ng::block_filesystem::page_cache_host(),
+        None,
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn test_register_ext4() {
     static REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();

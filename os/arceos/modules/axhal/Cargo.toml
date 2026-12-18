@@ -60,6 +60,7 @@ ax-memory-addr.workspace = true
 ax-percpu.workspace = true
 axplat-dyn = { workspace = true, default-features = false }
 page-table-generic = { workspace = true, optional = true }
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 rdrive.workspace = true
 thiserror.workspace = true
 

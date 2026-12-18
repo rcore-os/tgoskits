@@ -1,9 +1,12 @@
 //! Generation-based single ownership for the smoltcp protocol executor.
 
 use core::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::AtomicU64;
 
 use ax_task::sync::WaitQueue;
 

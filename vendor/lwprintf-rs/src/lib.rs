@@ -2,6 +2,10 @@
 //!
 #![no_std]
 #![feature(c_variadic)]
+// ESP32-S31 基线：`c_variadic` 在当前 nightly 已稳定，特性属性只会触发
+// `stable_features` 警告；RV32 的 musl 头把 `size_t` 解析为 `c_uint`，
+// 与 `usize` 位宽一致，但会触发 `suspicious_runtime_symbol_definitions`。
+#![allow(stable_features, suspicious_runtime_symbol_definitions)]
 #![deny(missing_docs)]
 #![allow(
     non_snake_case,

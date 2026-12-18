@@ -13,7 +13,7 @@ pub fn bind_dev_log() -> StarryResult<()> {
     server.bind(SocketAddrEx::Unix(UnixSocketAddr::Path("/dev/log".into())))?;
     crate::task::kernel_thread_builder("dev-log-server".into())
         .spawn(move || {
-            let mut buf = [0u8; 65536];
+            let mut buf = alloc::vec![0u8; 65536].into_boxed_slice();
             loop {
                 let mut dst = &mut buf[..];
                 let mut options = RecvOptions::default();

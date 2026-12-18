@@ -542,7 +542,9 @@ impl fmt::Debug for SignalInfo {
 pub struct SignalStack {
     pub sp: usize,
     pub flags: u32,
-    /// Explicit C ABI padding between `ss_flags` and `ss_size`.
+    /// 64 位 C ABI 在 `ss_flags` 与 `ss_size` 之间有 4 字节填充；
+    /// ILP32 下 `ss_size` 直接跟在 `ss_flags` 之后。
+    #[cfg(target_pointer_width = "64")]
     #[doc(hidden)]
     pub __padding: u32,
     pub size: usize,
@@ -554,10 +556,18 @@ unsafe impl bytemuck::NoUninit for SignalStack {}
 
 const _: () = {
     assert!(mem::offset_of!(SignalStack, sp) == 0);
-    assert!(mem::offset_of!(SignalStack, flags) == 8);
-    assert!(mem::offset_of!(SignalStack, __padding) == 12);
-    assert!(mem::offset_of!(SignalStack, size) == 16);
-    assert!(mem::size_of::<SignalStack>() == 24);
+    assert!(mem::offset_of!(SignalStack, flags) == size_of::<usize>());
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert!(mem::offset_of!(SignalStack, __padding) == 12);
+        assert!(mem::offset_of!(SignalStack, size) == 16);
+        assert!(mem::size_of::<SignalStack>() == 24);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert!(mem::offset_of!(SignalStack, size) == 8);
+        assert!(mem::size_of::<SignalStack>() == 12);
+    }
 };
 
 impl Default for SignalStack {
@@ -565,6 +575,7 @@ impl Default for SignalStack {
         Self {
             sp: 0,
             flags: SS_DISABLE,
+            #[cfg(target_pointer_width = "64")]
             __padding: 0,
             size: 0,
         }

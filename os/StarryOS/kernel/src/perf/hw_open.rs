@@ -228,9 +228,9 @@ pub(super) fn perf_event_open_hw(
             read: Arc::new(SamplingReadState {
                 loss: Arc::new(sampling::LossState::new()),
                 sample_count: Arc::new(sampling::SamplingCount::new()),
-                enabled_at_ns: core::sync::atomic::AtomicU64::new(0),
-                time_enabled_ns: core::sync::atomic::AtomicU64::new(0),
-                time_running_ns: core::sync::atomic::AtomicU64::new(0),
+                enabled_at_ns: portable_atomic::AtomicU64::new(0),
+                time_enabled_ns: portable_atomic::AtomicU64::new(0),
+                time_running_ns: portable_atomic::AtomicU64::new(0),
             }),
         }
     });

@@ -1,5 +1,5 @@
 .section .text
-.balign 4
+.balign 64
 .global trap_vector_base
 trap_vector_base:
     // LinuxCurrent owns tp as the pinned execution-context header. In kernel
@@ -16,6 +16,30 @@ trap_vector_base:
     REG_S   t0, tp, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})
     REG_S   t1, tp, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})
     REG_L   t0, tp, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)
+    // DIAG: record interrupted sepc/scause/sp/sstatus before any stack use.
+    .option push
+    .option norelax
+    lla     t0, __axcpu_trap_ring
+    .option pop
+    lw      t1, 0(t0)
+    andi    t1, t1, 63
+    slli    t1, t1, 4
+    add     t0, t0, t1
+    addi    t0, t0, 4
+    csrr    t1, sepc
+    sw      t1, 0(t0)
+    csrr    t1, scause
+    sw      t1, 4(t0)
+    sw      sp, 8(t0)
+    csrr    t1, sstatus
+    sw      t1, 12(t0)
+    .option push
+    .option norelax
+    lla     t0, __axcpu_trap_ring
+    .option pop
+    lw      t1, 0(t0)
+    addi    t1, t1, 1
+    sw      t1, 0(t0)
     addi    sp, sp, -{trapframe_size}
     // PUSH_GENERAL_REGS deliberately skips architectural x0. Initialize that
     // storage before Rust borrows RawTrapFrame as a complete typed value.
@@ -120,6 +144,29 @@ enter_user:
 .Ltrap_return:
     LDR     t0, sp, 32
     LDR     t1, sp, 33
+    // DIAG: record trap return (restored sepc, sentinel, restored sp, sstatus).
+    .option push
+    .option norelax
+    lla     t2, __axcpu_trap_ring
+    .option pop
+    lw      t3, 0(t2)
+    andi    t3, t3, 63
+    slli    t3, t3, 4
+    add     t2, t2, t3
+    addi    t2, t2, 4
+    sw      t0, 0(t2)
+    li      t3, -1
+    sw      t3, 4(t2)
+    lw      t3, 8(sp)
+    sw      t3, 8(t2)
+    sw      t1, 12(t2)
+    .option push
+    .option norelax
+    lla     t2, __axcpu_trap_ring
+    .option pop
+    lw      t3, 0(t2)
+    addi    t3, t3, 1
+    sw      t3, 0(t2)
     csrw    sepc, t0
     csrw    sstatus, t1
 
@@ -136,3 +183,10 @@ enter_user:
 .Lrestore_context_done:
     LDR     sp, sp, 2
     sret
+
+.section .bss.trap_dbg, "aw", @nobits
+.balign 4
+.global __axcpu_trap_ring
+__axcpu_trap_ring:
+    .space 4 + 64 * 16
+.text

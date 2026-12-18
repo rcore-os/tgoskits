@@ -30,17 +30,29 @@ pub struct IpcPerm {
     pub cgid: __kernel_gid_t,
     /// Permissions (least significant 9 bits define access permissions)
     pub mode: __kernel_mode_t,
+    /// 32 位 C 布局在 `mode` 与 `seq` 之间有 4 字节填充（`__pad1`）。
+    #[cfg(target_pointer_width = "32")]
+    pub alignment_pad: u32,
     /// Sequence number
     pub seq: c_ushort,
     /// Padding
     pub pad: c_ushort,
-    /// Explicitly initialized ABI alignment bytes before the 64-bit fields.
+    /// 64 位 C 布局在 64 位字段前有隐式对齐填充。
+    #[cfg(target_pointer_width = "64")]
     pub alignment_pad: u32,
     /// Unused field
     pub unused0: c_long,
     /// Unused field
     pub unused1: c_long,
 }
+
+// Linux `ipc64_perm`：64 位 48 字节，ILP32 40 字节（`unsigned long` 变窄）。
+const _: () = {
+    #[cfg(target_pointer_width = "64")]
+    assert!(core::mem::size_of::<IpcPerm>() == 48);
+    #[cfg(target_pointer_width = "32")]
+    assert!(core::mem::size_of::<IpcPerm>() == 40);
+};
 
 impl IpcPerm {
     /// Applies the fields that Linux permits userspace to change via IPC_SET.

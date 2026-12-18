@@ -199,7 +199,16 @@ pub(crate) fn establish_boot_memory_map() {
     #[cfg(efi)]
     crate::efi_stub::init_boot_memory_map();
     #[cfg(not(efi))]
-    crate::fdt::init_memory_map();
+    {
+        let firmware_map = crate::fdt::init_memory_map();
+        // 该板加载器不传设备树：按静态板级描述登记 RAM、根盘与设备窗口。
+        #[cfg(target_arch = "riscv32")]
+        if firmware_map.is_none() {
+            crate::arch::add_static_memory_map();
+        }
+        #[cfg(not(target_arch = "riscv32"))]
+        let _ = firmware_map;
+    }
 
     let kernel_range = kimage_range();
     let result = add_memory_descriptor(MemoryDescriptor {
@@ -231,10 +240,17 @@ pub(crate) unsafe fn update_boot_memory_map<R>(f: impl FnOnce(&mut MemoryMap) ->
 pub(crate) fn start_boot_allocation() {
     print_memory_map();
 
+    // ESP32-S31 的 PSRAM 只有 14.5 MiB，扣除 9 MiB 内核槽与 2 MiB 根盘后
+    // 最大连续空闲块约 3.5 MiB，不能沿用通用的 8 MiB 门槛。
+    #[cfg(target_arch = "riscv32")]
+    const MIN_FREE: usize = 2 * MB;
+    #[cfg(not(target_arch = "riscv32"))]
+    const MIN_FREE: usize = 8 * MB;
+
     let mut free_range = None;
 
     for desc in memory_map().iter() {
-        if desc.memory_type == MemoryType::Free && desc.size_in_bytes > 8 * MB {
+        if desc.memory_type == MemoryType::Free && desc.size_in_bytes > MIN_FREE {
             free_range = Some(desc.physical_start..(desc.physical_start + desc.size_in_bytes));
             break;
         }

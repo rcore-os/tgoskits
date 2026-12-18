@@ -14,6 +14,29 @@ pub(crate) use ax_runtime::task::sync::{
     RawSpinRwLock,
 };
 
+/// `core::atomic::AtomicU64::try_update` 的等价实现。
+///
+/// portable-atomic 还没有 `try_update`；这里用 CAS 循环复刻 core 的语义：
+/// `update` 返回 `None` 表示放弃并返回当前值，返回 `Some(next)` 时尝试发布，
+/// 成功后返回旧值。
+pub(crate) fn try_update_u64(
+    atomic: &portable_atomic::AtomicU64,
+    success: core::sync::atomic::Ordering,
+    failure: core::sync::atomic::Ordering,
+    mut update: impl FnMut(u64) -> Option<u64>,
+) -> Result<u64, u64> {
+    let mut current = atomic.load(failure);
+    loop {
+        let Some(next) = update(current) else {
+            return Err(current);
+        };
+        match atomic.compare_exchange_weak(current, next, success, failure) {
+            Ok(previous) => return Ok(previous),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 /// Ensures that an IRQ-protected vector can accept `additional` elements
 /// without invoking the allocator while its guard is held.
 ///

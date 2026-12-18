@@ -16,15 +16,14 @@
 //! advanced and rearmed on read/gettime, coalescing missed ticks without
 //! repeatedly waking the task while userspace has not consumed an expiration.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{
     borrow::{Cow, ToOwned},
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::Duration,
-};
+use core::{ sync::atomic::{AtomicBool, Ordering}, time::Duration};
 
 use ax_lazyinit::LazyLock;
 use ax_runtime::hal::time::monotonic_time;

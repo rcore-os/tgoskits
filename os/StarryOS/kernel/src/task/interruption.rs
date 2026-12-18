@@ -1,6 +1,8 @@
 //! Generation boundary for task-interruption publication and acknowledgement.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
+use core::sync::atomic::{ Ordering};
 
 /// One owner-side observation of the interruption state.
 #[derive(Clone, Copy)]
@@ -22,11 +24,13 @@ impl InterruptState {
 
     /// Publishes the reason before the caller wakes the scheduler thread.
     pub(crate) fn publish(&self) {
-        self.published
-            .try_update(Ordering::Release, Ordering::Relaxed, |epoch| {
-                epoch.checked_add(1)
-            })
-            .expect("task interruption generation exhausted");
+        crate::sync::try_update_u64(
+            &self.published,
+            Ordering::Release,
+            Ordering::Relaxed,
+            |epoch| epoch.checked_add(1),
+        )
+        .expect("task interruption generation exhausted");
     }
 
     /// Consumes the interruption currently visible to an interruptible wait.

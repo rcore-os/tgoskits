@@ -173,14 +173,33 @@ pub(super) fn allocate_runtime_stack(request: StackRequest) -> Result<StackHandl
     }
 }
 
+#[cfg(target_arch = "riscv32")]
+pub(super) fn report_alloc_failure(context: &str) {
+    let alloc = ax_alloc::global_allocator();
+    warn!(
+        "thread resource allocation failed at {context}: avail={:#x} used={:#x} usages={:?}",
+        alloc.available_bytes(),
+        alloc.used_bytes(),
+        alloc.usages(),
+    );
+}
+
 fn allocate_heap_stack(request: StackRequest) -> Result<StackHandle, RuntimeStatus> {
     let layout = Layout::from_size_align(request.usable_size, request.alignment)
         .map_err(|_| RuntimeStatus::InvalidArgument)?;
-    let stack = super::allocation::try_box(core::mem::MaybeUninit::<RuntimeStack>::uninit())?;
+    let stack = super::allocation::try_box(core::mem::MaybeUninit::<RuntimeStack>::uninit())
+        .inspect_err(|_| {
+            #[cfg(target_arch = "riscv32")]
+            report_alloc_failure("heap-stack-box");
+        })?;
     super::allocation::allocation_point()?;
     let pointer = ax_alloc::global_allocator()
         .alloc(layout)
-        .map_err(map_alloc_status)?;
+        .map_err(|error| {
+            #[cfg(target_arch = "riscv32")]
+            report_alloc_failure("heap-stack");
+            map_alloc_status(error)
+        })?;
     let base = pointer.as_ptr() as usize;
     let Some(usable_top) = base.checked_add(request.usable_size) else {
         ax_alloc::global_allocator().dealloc(pointer, layout);
@@ -233,21 +252,38 @@ fn allocate_virtual_stack(request: StackRequest) -> Result<StackHandle, RuntimeS
         Err(RuntimeStatus::NoMemory) if !cfg!(feature = "fault-injection") => {
             drain_cached_virtual_stacks();
             ax_mm::retry_kernel_virtual_quarantines(CACHED_VIRTUAL_STACK_COUNT);
-            super::allocation::try_box(core::mem::MaybeUninit::<RuntimeStack>::uninit())?
+            let retry = super::allocation::try_box(core::mem::MaybeUninit::<RuntimeStack>::uninit());
+            if retry.is_err() {
+                #[cfg(target_arch = "riscv32")]
+                report_alloc_failure("vstack-box-retry");
+            }
+            retry?
         }
-        result => result?,
+        result => result.map_err(|error| {
+            #[cfg(target_arch = "riscv32")]
+            report_alloc_failure("vstack-box");
+            error
+        })?,
     };
     let allocation = match ax_mm::KernelVirtualAllocation::allocate(layout) {
         Ok(allocation) => allocation,
         Err(ax_mm::MmError::NoMemory) => {
             drain_cached_virtual_stacks();
             ax_mm::retry_kernel_virtual_quarantines(CACHED_VIRTUAL_STACK_COUNT);
-            ax_mm::KernelVirtualAllocation::allocate(layout).map_err(|error| match error {
-                ax_mm::MmError::NoMemory => RuntimeStatus::NoMemory,
-                _ => RuntimeStatus::Platform,
+            ax_mm::KernelVirtualAllocation::allocate(layout).map_err(|error| {
+                #[cfg(target_arch = "riscv32")]
+                report_alloc_failure("vstack-retry");
+                match error {
+                    ax_mm::MmError::NoMemory => RuntimeStatus::NoMemory,
+                    _ => RuntimeStatus::Platform,
+                }
             })?
         }
-        Err(_) => return Err(RuntimeStatus::Platform),
+        Err(_) => {
+            #[cfg(target_arch = "riscv32")]
+            report_alloc_failure("vstack");
+            return Err(RuntimeStatus::Platform);
+        }
     };
     let stack = Box::write(
         stack,
@@ -259,6 +295,7 @@ fn allocate_virtual_stack(request: StackRequest) -> Result<StackHandle, RuntimeS
             },
         },
     );
+
     // SAFETY: the box uniquely owns the reservation and remains live until
     // the scheduler consumes this handle after the context has stopped.
     Ok(unsafe { StackHandle::from_raw(Box::into_raw(stack).expose_provenance()) })
@@ -325,6 +362,11 @@ pub(super) fn allocate_runtime_tls() -> RuntimeHandleResult {
             let area = ax_hal::tls::TlsArea::try_alloc().ok_or(RuntimeStatus::NoMemory)?;
             super::allocation::try_box(RuntimeTls { area })
         })();
+        if let Err(status) = &allocated {
+            #[cfg(all(target_arch = "riscv32", kernel_tls))]
+            report_alloc_failure("tls");
+            let _ = status;
+        }
         match allocated {
             Ok(tls) => RuntimeHandleResult::success(Box::into_raw(tls).expose_provenance()),
             Err(status) => RuntimeHandleResult::failure(status),

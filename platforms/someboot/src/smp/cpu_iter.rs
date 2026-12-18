@@ -4,8 +4,41 @@ use crate::{ArchTrait, arch::Arch};
 enum CpuIdIterState {
     Acpi(CpuIdOrder),
     Fdt(CpuIdOrder),
+    /// 无 ACPI/设备树时，riscv32 板使用静态 hart 集合。
+    #[cfg(target_arch = "riscv32")]
+    Static(StaticCpuIds),
+    #[cfg_attr(target_arch = "riscv32", allow(dead_code))]
     Default,
     Done,
+}
+
+/// 无固件 CPU 表时的静态 hart 集合：启动 hart 在前，其余按板上 hart 表补足。
+#[cfg(target_arch = "riscv32")]
+#[derive(Clone)]
+struct StaticCpuIds {
+    boot_cpu_id: usize,
+    next: usize,
+}
+
+#[cfg(target_arch = "riscv32")]
+impl StaticCpuIds {
+    fn new(boot_cpu_id: usize) -> Self {
+        Self {
+            boot_cpu_id,
+            next: 0,
+        }
+    }
+}
+
+#[cfg(target_arch = "riscv32")]
+impl Iterator for StaticCpuIds {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let id = crate::arch::static_cpu_ids(self.boot_cpu_id).nth(self.next)?;
+        self.next += 1;
+        Some(id)
+    }
 }
 
 pub(super) fn cpu_id_list() -> CpuIdIter {
@@ -40,7 +73,15 @@ impl CpuIdIter {
         {
             CpuIdIterState::Fdt(order)
         } else {
-            CpuIdIterState::Default
+            #[cfg(target_arch = "riscv32")]
+            {
+                // 该板加载器既不给设备树也不给 ACPI：使用静态双 hart 表。
+                CpuIdIterState::Static(StaticCpuIds::new(boot_cpu_id))
+            }
+            #[cfg(not(target_arch = "riscv32"))]
+            {
+                CpuIdIterState::Default
+            }
         };
         Self { state }
     }
@@ -71,6 +112,8 @@ impl Iterator for CpuIdIter {
             CpuIdIterState::Fdt(order) => {
                 crate::fdt::cpu_id_list().and_then(|cpu_ids| order.next(cpu_ids))
             }
+            #[cfg(target_arch = "riscv32")]
+            CpuIdIterState::Static(ids) => return ids.next(),
             CpuIdIterState::Default => {
                 self.state = CpuIdIterState::Done;
                 return Some(0);

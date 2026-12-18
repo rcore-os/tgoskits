@@ -359,6 +359,7 @@ impl PtRegs {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
 #[unsafe(naked)]
 pub(crate) unsafe extern "C" fn arch_rethook_trampoline<
     L: RawMutex + 'static,
@@ -430,6 +431,86 @@ pub(crate) unsafe extern "C" fn arch_rethook_trampoline<
         "ld t4, 232(sp)",
         "ld t5, 240(sp)",
         "ld t6, 248(sp)",
+        "addi sp, sp, {pt_size}",
+        "ret",
+        pt_size = const core::mem::size_of::<PtRegs>(),
+        callback = sym arch_rethook_trampoline_callback::<L,F>,
+    )
+}
+
+/// RV32 版本：寄存器宽度 4 字节，用 `sw/lw` 与 4 字节步长的偏移。
+#[cfg(target_arch = "riscv32")]
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn arch_rethook_trampoline<
+    L: RawMutex + 'static,
+    F: KprobeAuxiliaryOps + 'static,
+>() {
+    core::arch::naked_asm!(
+        "addi sp, sp, -{pt_size}",
+        //  Save all general-purpose registers
+        "sw ra, 4(sp)",
+        "sw gp, 12(sp)",
+        "sw tp, 16(sp)",
+        "sw t0, 20(sp)",
+        "sw t1, 24(sp)",
+        "sw t2, 28(sp)",
+        "sw s0, 32(sp)",
+        "sw s1, 36(sp)",
+        "sw a0, 40(sp)",
+        "sw a1, 44(sp)",
+        "sw a2, 48(sp)",
+        "sw a3, 52(sp)",
+        "sw a4, 56(sp)",
+        "sw a5, 60(sp)",
+        "sw a6, 64(sp)",
+        "sw a7, 68(sp)",
+        "sw s2, 72(sp)",
+        "sw s3, 76(sp)",
+        "sw s4, 80(sp)",
+        "sw s5, 84(sp)",
+        "sw s6, 88(sp)",
+        "sw s7, 92(sp)",
+        "sw s8, 96(sp)",
+        "sw s9, 100(sp)",
+        "sw s10, 104(sp)",
+        "sw s11, 108(sp)",
+        "sw t3, 112(sp)",
+        "sw t4, 116(sp)",
+        "sw t5, 120(sp)",
+        "sw t6, 124(sp)",
+        "mv a0, sp",
+        "call {callback}",
+        "mv ra, a0",
+        // Restore all general-purpose registers
+        "lw gp, 12(sp)",
+        "lw tp, 16(sp)",
+        "lw t0, 20(sp)",
+        "lw t1, 24(sp)",
+        "lw t2, 28(sp)",
+        "lw s0, 32(sp)",
+        "lw s1, 36(sp)",
+        "lw a0, 40(sp)",
+        "lw a1, 44(sp)",
+        "lw a2, 48(sp)",
+        "lw a3, 52(sp)",
+        "lw a4, 56(sp)",
+        "lw a5, 60(sp)",
+        "lw a6, 64(sp)",
+        "lw a7, 68(sp)",
+        "lw s2, 72(sp)",
+        "lw s3, 76(sp)",
+        "lw s4, 80(sp)",
+        "lw s5, 84(sp)",
+        "lw s6, 88(sp)",
+        "lw s7, 92(sp)",
+        "lw s8, 96(sp)",
+        "lw s9, 100(sp)",
+        "lw s10, 104(sp)",
+        "lw s11, 108(sp)",
+        "lw t3, 112(sp)",
+        "lw t4, 116(sp)",
+        "lw t5, 120(sp)",
+        "lw t6, 124(sp)",
         "addi sp, sp, {pt_size}",
         "ret",
         pt_size = const core::mem::size_of::<PtRegs>(),

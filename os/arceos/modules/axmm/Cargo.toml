@@ -12,6 +12,7 @@ copy = ["dep:page-table-generic", "page-table-generic/copy-from"]
 
 [dependencies]
 ax-cpu.workspace = true
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 ax-alloc = { workspace = true }
 ax-hal = { workspace = true, features = ["paging"] }
 ax-sync.workspace = true

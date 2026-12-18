@@ -1,6 +1,9 @@
 //! Physical scheduler timer and IPI event delivery.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
+
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::AtomicU64;
 
 const TASK_CLOCK_EVENT_IRQ_BUDGET: usize = 64;
 

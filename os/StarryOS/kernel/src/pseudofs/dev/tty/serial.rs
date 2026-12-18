@@ -355,6 +355,9 @@ impl TtyRead for SerialReader {
             }
         }
 
+        if total > 0 {
+            info!("ttyS{} read {} input bytes", self.backend.number, total);
+        }
         total
     }
 

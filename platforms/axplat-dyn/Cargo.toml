@@ -36,6 +36,7 @@ heapless = "0.9"
 log.workspace = true
 ax-memory-addr.workspace = true
 ax-percpu.workspace = true
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 rdrive.workspace = true
 someboot.workspace = true
 somehal.workspace = true

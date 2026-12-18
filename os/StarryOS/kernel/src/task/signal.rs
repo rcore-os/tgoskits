@@ -159,6 +159,25 @@ fn dump_user_crash_context(current: &UserTaskRef, uctx: &UserContext) {
             r.t6,
         );
     }
+    #[cfg(target_arch = "riscv32")]
+    {
+        let r = &uctx.regs;
+        warn!(
+            "user register dump:\n  pc(sepc)={:#010x} ra={:#010x} sp={:#010x} s0={:#010x}\n  \
+             a0={:#010x} a1={:#010x} a2={:#010x} a3={:#010x} a7={:#010x} tp={:#010x} sstatus={:#x}",
+            uctx.sepc,
+            r.ra,
+            r.sp,
+            r.s0,
+            r.a0,
+            r.a1,
+            r.a2,
+            r.a3,
+            r.a7,
+            r.tp,
+            uctx.sstatus.bits(),
+        );
+    }
     #[cfg(target_arch = "aarch64")]
     {
         warn!(
@@ -192,6 +211,7 @@ fn dump_user_crash_context(current: &UserTaskRef, uctx: &UserContext) {
     }
     #[cfg(not(any(
         target_arch = "riscv64",
+        target_arch = "riscv32",
         target_arch = "aarch64",
         target_arch = "x86_64",
         target_arch = "loongarch64",

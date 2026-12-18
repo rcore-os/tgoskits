@@ -187,6 +187,9 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
         #[cfg(feature = "ipi")]
         ax_hal::irq::set_run_on_cpu_sync(crate::ipi_delivery::run_on_cpu_sync);
     }
+    #[cfg(target_arch = "riscv32")]
+    #[cfg(not(target_arch = "riscv32"))]
+    let mark = |_b: u8| {};
     {
         info!("Initialize interrupt handlers...");
         crate::interrupt_bootstrap::init_current_cpu();

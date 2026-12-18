@@ -5,15 +5,10 @@
 //! one ordinary task-context service thread. IRQ handlers must wake a fixed
 //! service thread instead of invoking `PollSet` callbacks directly.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::AtomicU64;
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
-use core::{
-    fmt,
-    future::{Future, IntoFuture, poll_fn},
-    pin::{Pin, pin},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    task::{Context, Poll, Waker},
-    time::Duration,
-};
+use core::{ fmt, future::{Future, IntoFuture, poll_fn}, pin::{Pin, pin}, sync::atomic::{AtomicBool, Ordering}, task::{Context, Poll, Waker}, time::Duration};
 
 use ax_lazyinit::OnceLock;
 use ax_runtime::hal::time::{TimeValue, monotonic_time};

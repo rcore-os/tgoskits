@@ -1,4 +1,6 @@
 ${ld_defaults}
+/* 本板内存紧张：每 CPU 启动栈 128 KiB 足够，默认 256 KiB 浪费 512 KiB。 */
+STACK_SIZE = 0x0002_0000;
 VM_LOAD_ADDRESS = ${kernel_load_vaddr};
 
 OUTPUT_ARCH(riscv)

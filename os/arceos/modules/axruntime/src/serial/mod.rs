@@ -371,9 +371,13 @@ impl RuntimeShared {
 
     fn enable_irq(&self) -> RuntimeResult {
         let Some(handle) = self.irq_handle.get().copied() else {
+            info!("serial {} enable_irq: no handle", self.info.name);
             return Ok(());
         };
-        ax_hal::irq::enable_irq(handle).map_err(|error| {
+        info!("serial {} enable_irq: handle={handle:?}", self.info.name);
+        let result = ax_hal::irq::enable_irq(handle);
+        info!("serial {} enable_irq result: {result:?}", self.info.name);
+        result.map_err(|error| {
             warn!(
                 "failed to enable serial IRQ for {}: {error:?}",
                 self.info.name
@@ -1144,8 +1148,18 @@ fn build_runtime(
         ));
     }
 
+    let worker_stack_size = {
+        #[cfg(target_arch = "riscv32")]
+        {
+            0x8000
+        }
+        #[cfg(not(target_arch = "riscv32"))]
+        {
+            crate::thread::default_task_stack_size()
+        }
+    };
     crate::thread::builder(alloc::format!("serial{index}-maint"))
-        .stack_size(crate::thread::default_task_stack_size())
+        .stack_size(worker_stack_size)
         .policy(serial_worker_policy())
         .affinity(affinity)
         .spawn(move || worker.run())

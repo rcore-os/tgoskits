@@ -96,6 +96,8 @@ pub fn sys_execve(
     envp: *const *const c_char,
 ) -> crate::StarryResult<isize> {
     let path = vm_load_string(current, path)?;
+    #[cfg(target_arch = "riscv32")]
+    info!("sys_execve path={path:?}");
     let loc = if let Some(fd) = self_fd_number(&path) {
         match resolve_fd(fd)? {
             ResolveAtResult::File(loc) => loc,
@@ -188,6 +190,8 @@ fn do_execve(
     let mut arg_bytes = 0;
     let mut args = load_exec_vec(current, argv, &mut arg_bytes)?;
     let envs = load_exec_vec(current, envp, &mut arg_bytes)?;
+    #[cfg(target_arch = "riscv32")]
+    info!("execve args loaded: args={} envs={}", args.len(), envs.len());
 
     // Linux still supplies an empty string as argv[0] to the new image, so
     // normalize an empty argv here.
@@ -248,9 +252,19 @@ fn do_execve(
     // pinned now, so the post-teardown commit phase doesn't re-resolve
     // the pathname (the FS could change while siblings are being reaped).
     let mut image_builder = new_user_image_builder()?;
+    #[cfg(target_arch = "riscv32")]
+    info!("execve loading user app");
     let loaded_image = load_user_app(&mut image_builder, loc, &path, &args, &envs, &thr.cred())?;
+    #[cfg(target_arch = "riscv32")]
+    info!("execve user app loaded; preparing image");
     let prepared_image = image_builder.finish(loaded_image)?;
     let (new_aspace, entry_point, user_stack_base, auxv) = prepared_image.into_parts();
+    #[cfg(target_arch = "riscv32")]
+    info!(
+        "execve image prepared: entry={:#x} sp={:#x}",
+        entry_point.as_usize(),
+        user_stack_base
+    );
 
     // Registration, runtime ownership and process metadata must all be ready
     // before the first sibling is killed, which is already irreversible.
@@ -364,6 +378,8 @@ fn do_execve(
         || curr.switch_address_space(scheduler_address_space),
         |old_memory| old_memory.retire(),
     );
+    #[cfg(target_arch = "riscv32")]
+    info!("execve memory handoff done");
 
     // PR_SET_KEEPCAPS is deliberately not inherited by a new executable
     // image. Do this only after crossing the point of no return so a failed

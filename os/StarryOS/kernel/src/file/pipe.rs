@@ -1,9 +1,7 @@
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{borrow::Cow, boxed::Box, collections::VecDeque, format, sync::Arc};
-use core::{
-    mem,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    task::Waker,
-};
+use core::{ mem, sync::atomic::{AtomicBool, Ordering}, task::Waker};
 
 use ax_memory_addr::PAGE_SIZE_4K;
 use ax_std::os::arceos::task::{

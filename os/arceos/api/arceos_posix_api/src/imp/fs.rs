@@ -1,6 +1,6 @@
 use alloc::sync::Arc;
 use core::{
-    ffi::{c_char, c_int},
+    ffi::{c_char, c_int, c_long},
     mem::size_of,
     time::Duration,
 };
@@ -11,8 +11,9 @@ use ax_io::{PollState, SeekFrom};
 use super::fd_ops::{FileLike, get_file_like};
 use crate::{PosixError, PosixResult, ctypes, sync::Mutex, utils::char_ptr_to_str};
 
-const UTIME_NOW: i64 = (1 << 30) - 1;
-const UTIME_OMIT: i64 = (1 << 30) - 2;
+// `timespec.tv_nsec` 是 C `long`，32 位目标上为 32 位。
+const UTIME_NOW: c_long = (1 << 30) - 1;
+const UTIME_OMIT: c_long = (1 << 30) - 2;
 const AT_FDCWD: c_int = -100;
 const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
 const AT_REMOVEDIR: c_int = 0x200;

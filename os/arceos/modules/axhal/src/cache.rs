@@ -1,6 +1,9 @@
 //! Cache, TLB, and modified-text synchronization helpers.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::AtomicU64;
 
 use ax_cpu::cache::flush_icache_all;
 pub use ax_memory_addr::VirtAddr;
@@ -31,12 +34,22 @@ pub enum TlbShootdownError {
 }
 
 fn advance_kernel_tlb_generation() -> Result<u64, TlbShootdownError> {
-    KERNEL_TLB_GENERATION
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
-            generation.checked_add(1)
-        })
-        .map(|previous| previous + 1)
-        .map_err(|_| TlbShootdownError::GenerationExhausted)
+    // portable-atomic 还没有 `try_update`；用等价的 CAS 循环保持语义。
+    let mut current = KERNEL_TLB_GENERATION.load(Ordering::Acquire);
+    loop {
+        let next = current
+            .checked_add(1)
+            .ok_or(TlbShootdownError::GenerationExhausted)?;
+        match KERNEL_TLB_GENERATION.compare_exchange_weak(
+            current,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(previous) => return Ok(previous + 1),
+            Err(actual) => current = actual,
+        }
+    }
 }
 
 fn publish_cpu_tlb_ready_with(

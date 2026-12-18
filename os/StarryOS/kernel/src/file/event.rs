@@ -1,5 +1,7 @@
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{borrow::Cow, sync::Arc};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
@@ -44,12 +46,13 @@ impl EventFd {
         if value == 0 {
             return;
         }
-        let previous = self
-            .count
-            .try_update(Ordering::Release, Ordering::Relaxed, |count| {
-                Some(count.saturating_add(value))
-            })
-            .expect("saturating eventfd update always has a new value");
+        let previous = crate::sync::try_update_u64(
+            &self.count,
+            Ordering::Release,
+            Ordering::Relaxed,
+            |count| Some(count.saturating_add(value)),
+        )
+        .expect("saturating eventfd update always has a new value");
         let mut events = IoEvents::IN;
         events.set(IoEvents::ERR, previous.saturating_add(value) == u64::MAX);
         // SAFETY: Completion providers invoke this in task or deferred context.
@@ -68,11 +71,13 @@ impl EventFd {
             return Err(crate::StarryError::InvalidInput);
         }
         if value != 0 {
-            self.count
-                .try_update(Ordering::Release, Ordering::Acquire, |count| {
-                    (u64::MAX - count > value).then_some(count + value)
-                })
-                .map_err(|_| crate::StarryError::WouldBlock)?;
+            crate::sync::try_update_u64(
+                &self.count,
+                Ordering::Release,
+                Ordering::Acquire,
+                |count| (u64::MAX - count > value).then_some(count + value),
+            )
+            .map_err(|_| crate::StarryError::WouldBlock)?;
             // SAFETY: Invoked in task or deferred context. The counter was published
             // with Release ordering before waking observers, and no re-entrant locks are held.
             unsafe { self.poll_rx.wake(IoEvents::IN) };
@@ -108,16 +113,19 @@ impl FileLike for EventFd {
         block_on_user(
             &task,
             poll_io(self, IoEvents::IN, self.nonblocking(), || {
-                let result = self
-                    .count
-                    .try_update(Ordering::Release, Ordering::Acquire, |count| {
+                let result = crate::sync::try_update_u64(
+                    &self.count,
+                    Ordering::Release,
+                    Ordering::Acquire,
+                    |count| {
                         if count > 0 {
                             let dec = if self.semaphore { 1 } else { count };
                             Some(count - dec)
                         } else {
                             None
                         }
-                    });
+                    },
+                );
                 match result {
                     Ok(count) => {
                         let value = if self.semaphore { 1 } else { count };

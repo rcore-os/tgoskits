@@ -56,6 +56,7 @@ pub(crate) fn write_timespec(
     })
 }
 
+#[cfg_attr(target_arch = "riscv32", allow(dead_code))]
 fn write_timeval(
     current: &crate::task::UserTaskRef,
     user: *mut timeval,
@@ -96,7 +97,11 @@ fn write_itimerval(
     )
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv32"
+))]
 pub(crate) fn write_kernel_timespec(
     current: &crate::task::UserTaskRef,
     user: *mut __kernel_timespec,
@@ -174,6 +179,7 @@ pub struct Timezone {
     tz_dsttime: i32,
 }
 
+#[cfg_attr(target_arch = "riscv32", allow(dead_code))]
 pub fn sys_gettimeofday(
     current: &crate::task::UserTaskRef,
     ts: *mut timeval,

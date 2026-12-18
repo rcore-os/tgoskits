@@ -1,9 +1,6 @@
-use core::{
-    hint::spin_loop,
-    mem::{offset_of, size_of},
-    sync::atomic::{AtomicU8, AtomicU64, Ordering},
-    time::Duration,
-};
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
+use core::{ hint::spin_loop, mem::{offset_of, size_of}, sync::atomic::{AtomicU8, Ordering}, time::Duration};
 
 use ax_lazyinit::LazyInit;
 use ax_memory_addr::{PhysAddr, PhysAddrRange};

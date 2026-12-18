@@ -8,8 +8,11 @@ use core::{
     mem::size_of,
     num::NonZeroUsize,
     ptr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::Ordering,
 };
+
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::AtomicU64;
 
 use ax_gpu::rdif_gpu::{
     BlobDescriptor, BufferHandle, Completion, ContextHandle, GpuCapabilities, GpuError, Resource3d,

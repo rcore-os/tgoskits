@@ -91,9 +91,12 @@ pub(crate) fn initialize_primary(cpu_id: usize) -> Result<(), TaskError> {
     let capacities = (0..config.cpu_count())
         .map(|cpu| ax_hal::topology::cpu_capacity(cpu).ok_or(TaskError::InvalidConfiguration))
         .collect::<Result<Vec<_>, _>>()?;
+    info!("scheduler: creating task system for {cpu_count} CPUs");
     let system = Box::pin(TaskSystem::new_with_cpu_capacities(config, &capacities)?);
+    info!("scheduler: task system created");
     TASK_SYSTEM.init_once(system);
     let bootstrap = initialize_current_cpu(cpu_id)?;
+    info!("scheduler: primary CPU-local state installed");
     PRIMARY_BOOTSTRAP_THREAD.init_once(PrimaryBootstrapThread(bootstrap));
     Ok(())
 }
@@ -218,6 +221,7 @@ fn initialize_current_cpu(cpu_id: usize) -> Result<ThreadId, TaskError> {
         unsafe { with_current_cpu_pin(|pin| OFFLINE_KERNEL_ROOT.write_current(pin, kernel_root)) };
     }
     let mut cpu = system.create_cpu_local(owner)?;
+    info!("scheduler: cpu-local object created");
     // Bootstrap and idle contexts use this CPU's architecture-owned boot
     // stack/context. Migrating either record would resume a CPU on another
     // CPU's boot resources and break the bring-up continuation.
@@ -226,6 +230,7 @@ fn initialize_current_cpu(cpu_id: usize) -> Result<ThreadId, TaskError> {
         return Err(TaskError::InvalidCpu(cpu_id));
     }
     let bootstrap_resources = create_bootstrap_resources()?;
+    info!("scheduler: bootstrap resources created");
     let bootstrap_context = bootstrap_resources.context();
     #[cfg(kernel_tls)]
     let bootstrap_tls = bootstrap_resources.tls();
@@ -273,6 +278,7 @@ fn initialize_current_cpu(cpu_id: usize) -> Result<ThreadId, TaskError> {
         );
     }
     let idle_resources = create_idle_resources();
+    info!("scheduler: idle resources created");
     system.register_idle_thread(cpu.as_mut(), unsafe {
         // SAFETY: create_idle_resources returned a fresh unique bundle.
         ThreadSpec::new(SchedulePolicy::fair(Nice::ZERO, FairMode::Idle))

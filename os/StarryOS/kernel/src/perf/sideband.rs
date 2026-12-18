@@ -24,11 +24,13 @@
 //! The trailer is part of `header.size`; omitting it would desync `perf`'s parser.
 //! [`push_trailer`] appends it when [`SidebandTarget::sample_id_all`] is set.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ax_lazyinit::LazyInit;
 

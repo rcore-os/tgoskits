@@ -77,6 +77,11 @@ impl TableMeta for ArchPagingMeta {
     fn canonicalize_vaddr(vaddr: VirtAddr) -> VirtAddr {
         let address_bits = ARCH_PAGE_SIZE.trailing_zeros() as usize
             + ARCH_LEVEL_BITS.iter().copied().sum::<usize>();
+        // Sv32 covers the full 32-bit address space on a 32-bit `usize`;
+        // shifting by `usize::BITS` would overflow and zero the mask.
+        if address_bits >= usize::BITS as usize {
+            return vaddr;
+        }
         let mask = (1usize << address_bits) - 1;
         let address = vaddr.as_usize() & mask;
         if address & (1usize << (address_bits - 1)) == 0 {

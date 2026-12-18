@@ -747,6 +747,79 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         Ok(())
     }
 
+    /// Preallocates shared root directories only for slots already covering a
+    /// mapping plus those overlapping `[vmap_start, vmap_start + vmap_size)`.
+    ///
+    /// The complete `[start_vaddr, start_vaddr + size)` range is retained from
+    /// intermediate-table reclamation so shared root entries stay stable, but
+    /// unused slots outside the vmap window remain empty instead of eagerly
+    /// allocating child page tables.
+    pub fn preallocate_shared_root_entries_sparse(
+        &mut self,
+        start_vaddr: VirtAddr,
+        size: usize,
+        vmap_start: VirtAddr,
+        vmap_size: usize,
+    ) -> PagingResult
+    where
+        PteConfigOf<T>: PartialEq,
+    {
+        let Some(entries) = Self::root_entry_range(start_vaddr, size)? else {
+            return Ok(());
+        };
+        let span = RootEntrySpan {
+            start: entries.start,
+            end: entries.end,
+        };
+        if self
+            .inner
+            .retained_root_entries
+            .is_some_and(|retained| retained != span)
+        {
+            return Err(PagingError::hierarchy_error(
+                "Page table already retains a different root-entry range",
+            ));
+        }
+        self.inner.retained_root_entries = Some(span);
+        let vmap_entries = Self::root_entry_range(vmap_start, vmap_size)?;
+
+        let root_entry_size = Frame::<T, A>::level_size(Frame::<T, A>::PT_LEVEL);
+        let first_entry_vaddr = start_vaddr.align_down(root_entry_size);
+        for (entry_offset, index) in entries.enumerate() {
+            let current = self.inner.root.as_slice()[index];
+            if current.unused() {
+                let needs_vmap = vmap_entries
+                    .as_ref()
+                    .is_some_and(|range| range.contains(&index));
+                if !needs_vmap {
+                    continue;
+                }
+                let child = Frame::<T, A>::new(self.inner.root.allocator.clone())?;
+                self.inner.root.as_slice_mut()[index] = T::P::new_table(child.paddr);
+                continue;
+            }
+            if !current.present() {
+                return Err(PagingError::hierarchy_error(
+                    "Shared root entry is not a child page table",
+                ));
+            }
+            if current.huge(true) {
+                let offset = entry_offset.checked_mul(root_entry_size).ok_or_else(|| {
+                    PagingError::address_overflow("shared root entry virtual address")
+                })?;
+                let entry_vaddr = first_entry_vaddr
+                    .as_usize()
+                    .checked_add(offset)
+                    .map(VirtAddr::from_usize)
+                    .ok_or_else(|| {
+                        PagingError::address_overflow("shared root entry virtual address")
+                    })?;
+                self.split_huge_page(entry_vaddr)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Detaches every page-table frame owned by this table and transfers the
     /// release capability to `release`.  Mapped data frames are never touched.
     ///

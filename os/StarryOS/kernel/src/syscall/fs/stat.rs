@@ -69,6 +69,7 @@ pub fn sys_stat(
 /// Get file metadata by `fd` and write into `statbuf`.
 ///
 /// Return 0 if success.
+#[cfg_attr(target_arch = "riscv32", allow(dead_code))]
 pub fn sys_fstat(
     current: &crate::task::UserTaskRef,
     fd: i32,
@@ -92,6 +93,7 @@ pub fn sys_lstat(
     sys_fstatat(current, AT_FDCWD, path, statbuf, AT_SYMLINK_NOFOLLOW)
 }
 
+#[cfg_attr(target_arch = "riscv32", allow(dead_code))]
 pub fn sys_fstatat(
     current: &crate::task::UserTaskRef,
     dirfd: i32,
@@ -404,6 +406,7 @@ pub fn sys_fstatfs(
     Ok(0)
 }
 
+#[cfg_attr(target_arch = "riscv32", allow(dead_code))]
 fn write_stat(
     current: &crate::task::UserTaskRef,
     user: *mut stat,

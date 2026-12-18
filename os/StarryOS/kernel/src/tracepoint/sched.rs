@@ -8,12 +8,10 @@
 //! and `sched_process_exit` in `crate::task::ops`. Registration is by link
 //! section, so their physical location does not affect discovery.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{boxed::Box, vec::Vec};
-use core::{
-    cell::UnsafeCell,
-    mem::MaybeUninit,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-};
+use core::{ cell::UnsafeCell, mem::MaybeUninit, sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering}};
 
 use ax_lazyinit::LazyInit;
 use ax_runtime::task::runtime::switch::SchedSwitchRecord;

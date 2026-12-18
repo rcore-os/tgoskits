@@ -9,16 +9,37 @@ use ax_memory_addr::VirtAddr;
 pub use riscv::interrupt::supervisor::Exception;
 #[cfg(feature = "fp-simd")]
 use riscv::register::sstatus::FS;
+#[cfg(not(target_arch = "riscv32"))]
+use riscv::interrupt::Trap;
 use riscv::{
-    interrupt::{
-        Trap,
-        supervisor::{Exception as E, Interrupt as I},
-    },
+    interrupt::supervisor::Exception as E,
     register::{scause, sstatus::Sstatus, stval},
 };
+#[cfg(not(target_arch = "riscv32"))]
+use riscv::interrupt::supervisor::Interrupt as I;
 
 pub use crate::uspace_common::{ExceptionKind, ExceptionSyndrome, ReturnReason};
 use crate::{arch::current::context::TrapFrame, registers::GeneralRegisters, trap::PageFaultFlags};
+
+#[cfg(target_arch = "riscv32")]
+fn exception_from_code(code: usize) -> Option<E> {
+    Some(match code {
+        0 => E::InstructionMisaligned,
+        1 => E::InstructionFault,
+        2 => E::IllegalInstruction,
+        3 => E::Breakpoint,
+        4 => E::LoadMisaligned,
+        5 => E::LoadFault,
+        6 => E::StoreMisaligned,
+        7 => E::StoreFault,
+        8 => E::UserEnvCall,
+        9 => E::SupervisorEnvCall,
+        12 => E::InstructionPageFault,
+        13 => E::LoadPageFault,
+        15 => E::StorePageFault,
+        _ => return None,
+    })
+}
 
 /// Context to enter user space.
 #[derive(Debug, Clone, Copy)]
@@ -133,6 +154,47 @@ impl UserContext {
         unsafe { enter_user(self) };
 
         let scause = scause::read();
+        // ESP32-S31 的 S 模式 CLIC 在 scause 的 [30:12] 位携带电平/特权信息，
+        // 中断号与异常号只占低 12 位；riscv crate 的标准解码会直接失败。
+        #[cfg(target_arch = "riscv32")]
+        let ret = {
+            const CLIC_INTERRUPT_BIT: usize = 1 << (usize::BITS as usize - 1);
+            const CLIC_CAUSE_MASK: usize = 0xfff;
+            let raw = scause.bits();
+            let stval = stval::read();
+            if raw & CLIC_INTERRUPT_BIT != 0 {
+                crate::trap::dispatch_irq(
+                    raw,
+                    crate::trap::TrapOrigin::User,
+                    Some(self.0.interrupted_context()),
+                );
+                ReturnReason::Interrupt
+            } else {
+                match raw & CLIC_CAUSE_MASK {
+                    8 => {
+                        self.sepc += 4;
+                        ReturnReason::Syscall
+                    }
+                    12 => ReturnReason::PageFault(
+                        va!(stval),
+                        PageFaultFlags::EXECUTE | PageFaultFlags::USER,
+                    ),
+                    13 => ReturnReason::PageFault(
+                        va!(stval),
+                        PageFaultFlags::READ | PageFaultFlags::USER,
+                    ),
+                    15 => ReturnReason::PageFault(
+                        va!(stval),
+                        PageFaultFlags::WRITE | PageFaultFlags::USER,
+                    ),
+                    code => match exception_from_code(code) {
+                        Some(e) => ReturnReason::Exception(ExceptionInfo { e, stval }),
+                        None => ReturnReason::Unknown,
+                    },
+                }
+            }
+        };
+        #[cfg(not(target_arch = "riscv32"))]
         let ret = if let Ok(cause) = scause.cause().try_into::<I, E>() {
             let stval = stval::read();
             match cause {

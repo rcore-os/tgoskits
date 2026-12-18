@@ -84,6 +84,7 @@ fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<Paging
     let kimage = crate::mem::kimage_mapping_range();
     let k_start = kimage.start;
     let mut table = crate::mem::mmu::new_boot_table();
+    println!("Boot table root: {:#x}", table.root_paddr().as_usize());
 
     let ram_pte = PteConfig {
         read: true,
@@ -108,6 +109,7 @@ fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<Paging
             allow_huge: true,
             flush: false,
         })?;
+        println!("Ram mapped: {start:#x} size {size:#x}");
 
         let high = __va(start) as usize;
         if high != start {
@@ -122,6 +124,7 @@ fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<Paging
             })?;
         }
     }
+    println!("Ram loop done");
 
     let v_start = __kimage_va(k_start) as usize;
     // Map only owned image pages; the next page may belong to the UART.
@@ -139,6 +142,7 @@ fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<Paging
             flush: false,
         })?;
     }
+    println!("KImage checked");
 
     let cpu_area_region = crate::smp::cpu_area_region();
     let cpu_area_virtual_start = cpu_area_phys_to_virt(cpu_area_region.start) as usize;
@@ -166,6 +170,28 @@ fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<Paging
             flush: false,
         })?;
     }
+
+    // 设备别名窗口：somehal 的 CLIC/矩阵代码直接使用 `__io`，必须在启动
+    // 页表里就建立这些只读窗口，后续内核 aspace 会克隆对应根表项。
+    for range in crate::arch::static_mmio_ranges() {
+        let vaddr = __io(range.start) as usize;
+        print_mapping("Device", vaddr, range.start, range.len());
+        table.map(&MapConfig {
+            vaddr: vaddr.into(),
+            paddr: range.start.into(),
+            size: range.len(),
+            pte: PteConfig {
+                read: true,
+                writable: true,
+                mem_attr: MemAttributes::Device,
+                ..Default::default()
+            },
+            allow_huge: false,
+            flush: false,
+        })?;
+        println!("Device mapped: {vaddr:#x}");
+    }
+    println!("Device loop done");
 
     let uart_mapping = early_mmio.map_or(Ok(()), |region| {
         let start = region.physical_start;

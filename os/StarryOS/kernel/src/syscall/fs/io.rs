@@ -8,7 +8,7 @@ use axfs_ng_vfs::{
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
-    __kernel_off_t, FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_INSERT_RANGE, FALLOC_FL_KEEP_SIZE,
+    FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_INSERT_RANGE, FALLOC_FL_KEEP_SIZE,
     FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE,
 };
 
@@ -81,11 +81,11 @@ fn positioned_write_file(file_like: &Arc<dyn FileLike>) -> StarryResult<&File> {
     Ok(file)
 }
 
-fn offset_from_hilo(pos_l: __kernel_off_t, _pos_h: usize) -> __kernel_off_t {
+fn offset_from_hilo(pos_l: i64, _pos_h: usize) -> i64 {
     #[cfg(target_pointer_width = "32")]
     {
         let offset = ((_pos_h as u64) << 32) | (pos_l as u32 as u64);
-        offset as i64 as __kernel_off_t
+        offset as i64 as i64
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -157,7 +157,7 @@ pub fn sys_writev(
     file_like.write(&mut data.as_slice()).map(|n| n as _)
 }
 
-pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> StarryResult<isize> {
+pub fn sys_lseek(fd: c_int, offset: i64, whence: c_int) -> StarryResult<isize> {
     debug!("sys_lseek <= {fd} {offset} {whence}");
     let any_file = get_file_like(fd)?;
     let pos = match whence {
@@ -212,10 +212,28 @@ pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> StarryResu
     Ok(any_file.seek(pos)? as _)
 }
 
+/// RV32 的 `llseek`：64 位偏移分成高低两个字，结果写回用户指针。
+#[cfg(target_arch = "riscv32")]
+pub fn sys_llseek(
+    current: &UserTaskRef,
+    fd: c_int,
+    offset_high: u32,
+    offset_low: u32,
+    result: usize,
+    whence: c_int,
+) -> StarryResult<isize> {
+    let offset = (((offset_high as u64) << 32) | offset_low as u64) as i64;
+    let new_offset = sys_lseek(fd, offset, whence)? as u64;
+    if result != 0 {
+        crate::mm::vm_write_slice(current, result as *mut u64, &[new_offset])?;
+    }
+    Ok(0)
+}
+
 pub fn sys_truncate(
     current: &UserTaskRef,
     path: *const c_char,
-    length: __kernel_off_t,
+    length: i64,
 ) -> StarryResult<isize> {
     let path = vm_load_path_string(current, path)?;
     debug!("sys_truncate <= {path:?} {length}");
@@ -264,7 +282,7 @@ pub fn sys_truncate(
     Ok(0)
 }
 
-pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> StarryResult<isize> {
+pub fn sys_ftruncate(fd: c_int, length: i64) -> StarryResult<isize> {
     debug!("sys_ftruncate <= {fd} {length}");
     if length < 0 {
         return Err(StarryError::InvalidInput);
@@ -299,8 +317,8 @@ pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> StarryResult<isize> {
 pub fn sys_fallocate(
     fd: c_int,
     mode: u32,
-    offset: __kernel_off_t,
-    len: __kernel_off_t,
+    offset: i64,
+    len: i64,
 ) -> StarryResult<isize> {
     debug!("sys_fallocate <= fd: {fd}, mode: {mode}, offset: {offset}, len: {len}");
     // Linux resolves the descriptor before entering vfs_fallocate, but range
@@ -477,8 +495,8 @@ pub fn sys_sync_file_range(fd: c_int, offset: i64, nbytes: i64, flags: u32) -> S
 
 pub fn sys_fadvise64(
     fd: c_int,
-    offset: __kernel_off_t,
-    len: __kernel_off_t,
+    offset: i64,
+    len: i64,
     advice: u32,
 ) -> StarryResult<isize> {
     debug!("sys_fadvise64 <= fd: {fd}, offset: {offset}, len: {len}, advice: {advice}");
@@ -506,7 +524,7 @@ pub fn sys_pread64(
     fd: c_int,
     buf: *mut u8,
     len: usize,
-    offset: __kernel_off_t,
+    offset: i64,
 ) -> StarryResult<isize> {
     // Linux validates the signed offset before resolving the descriptor.  In
     // particular, pread64(-1, ..., -1) returns EINVAL rather than EBADF.
@@ -525,7 +543,7 @@ pub fn sys_pwrite64(
     fd: c_int,
     buf: *const u8,
     len: usize,
-    offset: __kernel_off_t,
+    offset: i64,
 ) -> StarryResult<isize> {
     if offset < 0 {
         return Err(StarryError::InvalidInput);
@@ -562,7 +580,7 @@ pub fn sys_preadv(
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
-    pos_l: __kernel_off_t,
+    pos_l: i64,
     pos_h: usize,
 ) -> StarryResult<isize> {
     let offset = offset_from_hilo(pos_l, pos_h);
@@ -578,7 +596,7 @@ pub fn sys_pwritev(
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
-    pos_l: __kernel_off_t,
+    pos_l: i64,
     pos_h: usize,
 ) -> StarryResult<isize> {
     let offset = offset_from_hilo(pos_l, pos_h);
@@ -603,7 +621,7 @@ pub fn sys_preadv2(
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
-    pos_l: __kernel_off_t,
+    pos_l: i64,
     pos_h: usize,
     flags: u32,
 ) -> StarryResult<isize> {
@@ -632,7 +650,7 @@ pub fn sys_pwritev2(
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
-    pos_l: __kernel_off_t,
+    pos_l: i64,
     pos_h: usize,
     flags: u32,
 ) -> StarryResult<isize> {

@@ -7,7 +7,10 @@
 //! the device directly.
 
 use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::AtomicU64;
 
 use ax_sync::RawSpinLock;
 use axpoll::IoEvents;

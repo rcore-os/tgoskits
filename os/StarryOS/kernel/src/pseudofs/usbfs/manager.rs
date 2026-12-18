@@ -1,10 +1,7 @@
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
-use core::{
-    cell::Cell,
-    future::poll_fn,
-    sync::atomic::{AtomicU64, Ordering},
-    task::{Context, Poll},
-};
+use core::{ cell::Cell, future::poll_fn, sync::atomic::{ Ordering}, task::{Context, Poll}};
 
 use ax_std::os::arceos::task::sync::WaitQueue;
 use crab_usb::{

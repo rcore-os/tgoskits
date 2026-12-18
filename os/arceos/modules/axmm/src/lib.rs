@@ -108,6 +108,25 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
         // every top-level directory stable so later vmap/ioremap mutations are
         // made below shared directories, matching Linux's preallocated
         // vmalloc-directory invariant without a second address-space registry.
+        #[cfg(target_arch = "riscv32")]
+        {
+            // RV32 的 14.5 MiB PSRAM 承受不起覆盖整个 768 MiB 内核窗口的 192 张
+            // 二级页表（约 768 KiB）。只为已有映射的槽位和紧邻 PSRAM 的内核
+            // vmap 窗口（0x50e8_0000..0x5400_0000）预分配，其余槽位留空。
+            aspace
+                .page_table_mut()
+                .preallocate_shared_root_entries_sparse(
+                    base,
+                    size,
+                    VirtAddr::from_usize(0x50c0_0000),
+                    0x0340_0000,
+                )
+                .map_err(|err| match err {
+                    PagingError::NoMemory => MmError::NoMemory,
+                    _ => MmError::BadState("failed to preallocate shared kernel root entries"),
+                })?;
+        }
+        #[cfg(not(target_arch = "riscv32"))]
         aspace
             .page_table_mut()
             .preallocate_shared_root_entries(base, size)

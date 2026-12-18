@@ -9,7 +9,7 @@ repository = "https://github.com/Starry-OS/starry-signal"
 license = "Apache-2.0"
 
 [dependencies]
-ax-cpu = { workspace = true, features = ["fp-simd", "uspace"] }
+ax-cpu = { workspace = true, features = ["uspace"] }
 bitflags = "2.6"
 bytemuck = "1.24"
 cfg-if = "1"
@@ -31,3 +31,7 @@ extern-trait = { workspace = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
+
+# ESP32-S31 的 RV32IMAC 目标没有浮点单元，RV32 下不启用 FP 上下文。
+[target.'cfg(not(target_arch = "riscv32"))'.dependencies]
+ax-cpu = { workspace = true, features = ["fp-simd"] }

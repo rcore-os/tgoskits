@@ -477,14 +477,19 @@ fn kernel_sigaction_words(action: kernel_sigaction) -> [usize; 4] {
 }
 
 #[cfg(not(sa_restorer))]
-fn kernel_sigaction_words(action: kernel_sigaction) -> [usize; 3] {
-    [
-        action
-            .sa_handler_kernel
-            .map_or(0, |handler| handler as usize),
-        action.sa_flags as usize,
-        action.sa_mask.sig[0] as usize,
-    ]
+fn kernel_sigaction_words(
+    action: kernel_sigaction,
+) -> [usize; size_of::<kernel_sigaction>() / size_of::<usize>()] {
+    // ILP32 的内核 sigset 是两个 32 位字，直接按字宽展开，避免把高位丢掉。
+    let mut words = [0usize; size_of::<kernel_sigaction>() / size_of::<usize>()];
+    words[0] = action
+        .sa_handler_kernel
+        .map_or(0, |handler| handler as usize);
+    words[1] = action.sa_flags as usize;
+    for (word, sig) in words[2..].iter_mut().zip(action.sa_mask.sig.iter()) {
+        *word = *sig as usize;
+    }
+    words
 }
 
 #[cfg(sa_restorer)]
@@ -498,7 +503,12 @@ const _: () = {
 
 #[cfg(not(sa_restorer))]
 const _: () = {
-    assert!(size_of::<kernel_sigaction>() == 3 * size_of::<usize>());
+    // 64 位：handler + flags + 一个 64 位 sigset 字；
+    // 32 位：handler + flags + 两个 32 位 sigset 字。
+    assert!(
+        size_of::<kernel_sigaction>()
+            == 2 * size_of::<usize>() + size_of::<linux_raw_sys::general::kernel_sigset_t>()
+    );
     assert!(offset_of!(kernel_sigaction, sa_handler_kernel) == 0);
     assert!(offset_of!(kernel_sigaction, sa_flags) == size_of::<usize>());
     assert!(offset_of!(kernel_sigaction, sa_mask) == 2 * size_of::<usize>());

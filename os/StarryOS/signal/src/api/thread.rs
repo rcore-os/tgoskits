@@ -39,7 +39,7 @@ const _: () = {
         offset_of!(SignalFrame, used_sigaltstack)
             == size_of::<UContext>() + size_of::<SignalInfo>() + size_of::<UserContext>()
     );
-    assert!(size_of::<SignalFrame>() == offset_of!(SignalFrame, used_sigaltstack) + 16);
+    assert!(size_of::<SignalFrame>() == (offset_of!(SignalFrame, used_sigaltstack) + 16 + 15) & !15);
 };
 
 enum PreparedSignal {

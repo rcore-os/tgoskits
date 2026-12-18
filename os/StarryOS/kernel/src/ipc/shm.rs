@@ -33,6 +33,9 @@ pub struct ShmidDs {
     pub(crate) shm_perm: IpcPerm,
     /// size of segment in bytes
     shm_segsz: __kernel_size_t,
+    /// ILP32 下 64 位时间字段需要对齐填充；显式写出以满足 `NoUninit`。
+    #[cfg(target_pointer_width = "32")]
+    __time_align: u32,
     /// time of last shmat()
     shm_atime: __kernel_time_t,
     /// time of last shmdt()
@@ -53,15 +56,26 @@ pub struct ShmidDs {
     __unused4: __kernel_ulong_t,
     /// Trailing reserved field present in Linux `shmid64_ds` (`__unused5`).
     __unused5: __kernel_ulong_t,
+    /// ILP32 下结构体尾部按 8 字节对齐产生的填充。
+    #[cfg(target_pointer_width = "32")]
+    __tail_align: u32,
 }
 
-// `struct shmid64_ds` (asm-generic, shared by aarch64/riscv64/loongarch64 and
-// layout-identical on x86-64): `ipc64_perm` + segsz + 3×time + 2×pid + nattch +
-// 2× trailing reserved word. Guard against accidental re-narrowing or padding.
-const _: () = assert!(
-    core::mem::size_of::<ShmidDs>() == core::mem::size_of::<IpcPerm>() + 64,
-    "ShmidDs must match Linux shmid64_ds layout"
-);
+// `struct shmid64_ds`（asm-generic）：`ipc64_perm` + segsz + 3×time + 2×pid +
+// nattch + 2×尾部保留字。ILP32 下时间字段仍是 64 位，但 `unsigned long` 变窄，
+// 因此尾部比 64 位少一个指针宽度。Guard against accidental re-narrowing or padding.
+const _: () = {
+    #[cfg(target_pointer_width = "64")]
+    assert!(
+        core::mem::size_of::<ShmidDs>() == core::mem::size_of::<IpcPerm>() + 64,
+        "ShmidDs must match Linux shmid64_ds layout"
+    );
+    #[cfg(target_pointer_width = "32")]
+    assert!(
+        core::mem::size_of::<ShmidDs>() == core::mem::size_of::<IpcPerm>() + 56,
+        "ShmidDs must match Linux shmid64_ds layout"
+    );
+};
 
 impl ShmidDs {
     fn new(key: i32, size: usize, mode: __kernel_mode_t, uid: u32, gid: u32) -> Self {
@@ -80,6 +94,8 @@ impl ShmidDs {
                 unused1: 0,
             },
             shm_segsz: size as __kernel_size_t,
+            #[cfg(target_pointer_width = "32")]
+            __time_align: 0,
             shm_atime: 0,
             shm_dtime: 0,
             shm_ctime: wall_time().as_secs() as __kernel_time_t,
@@ -88,6 +104,8 @@ impl ShmidDs {
             shm_nattch: 0,
             __unused4: 0,
             __unused5: 0,
+            #[cfg(target_pointer_width = "32")]
+            __tail_align: 0,
         }
     }
 }

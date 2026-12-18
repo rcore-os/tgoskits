@@ -364,6 +364,8 @@ pub(super) fn init(bootargs: Option<&str>) {
         }
         fs
     });
+    #[cfg(target_arch = "riscv32")]
+    let memory = memory.or_else(mount_esp32s31_psram_rootfs);
     if let Some(range) = archive {
         release_archive_pages(range);
     }
@@ -400,6 +402,120 @@ pub(super) fn init(bootargs: Option<&str>) {
         },
     );
     info!("host root selected: {kind:?}");
+}
+
+/// 加载器把 ext2 根盘放在 PSRAM 0x5090_0000（与 someboot 的 BOARD_INITRAMFS 一致）。
+/// RV32 直接以物理内存块设备挂载 ext4，不经过 IRQ/DMA 驱动的 rdif-block 运行时。
+#[cfg(target_arch = "riscv32")]
+const ESP32S31_ROOTFS_BASE: usize = 0x5090_0000;
+#[cfg(target_arch = "riscv32")]
+const ESP32S31_ROOTFS_SIZE: usize = 0x1ff_000;
+#[cfg(target_arch = "riscv32")]
+const ESP32S31_ROOTFS_BLOCK_SIZE: usize = 512;
+
+#[cfg(target_arch = "riscv32")]
+struct Esp32s31PhysRootDisk {
+    base: usize,
+    len: usize,
+}
+
+#[cfg(target_arch = "riscv32")]
+impl Esp32s31PhysRootDisk {
+    fn offset(&self, block_id: u64, len: usize) -> Option<usize> {
+        let offset = usize::try_from(block_id)
+            .ok()?
+            .checked_mul(ESP32S31_ROOTFS_BLOCK_SIZE)?;
+        let end = offset.checked_add(len)?;
+        (end <= self.len).then_some(offset)
+    }
+}
+
+#[cfg(target_arch = "riscv32")]
+impl ax_block::BlockDevice for Esp32s31PhysRootDisk {
+    fn name(&self) -> &str {
+        "esp32s31-psram-rootfs"
+    }
+
+    fn num_blocks(&self) -> u64 {
+        (self.len / ESP32S31_ROOTFS_BLOCK_SIZE) as u64
+    }
+
+    fn block_size(&self) -> usize {
+        ESP32S31_ROOTFS_BLOCK_SIZE
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    fn read_block(&mut self, block_id: u64, buf: &mut [u8]) -> BlockResult {
+        let offset = self
+            .offset(block_id, buf.len())
+            .ok_or(BlockError::InvalidRequest)?;
+        // SAFETY: the loader reserved this direct-mapped PSRAM range and the
+        // bounds above validate the complete request.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (self.base + offset) as *const u8,
+                buf.as_mut_ptr(),
+                buf.len(),
+            );
+        }
+        Ok(())
+    }
+
+    fn fork_io(&self) -> BlockResult<Box<dyn ax_block::BlockDevice>> {
+        Ok(Box::new(Self {
+            base: self.base,
+            len: self.len,
+        }))
+    }
+
+    fn write_block(&mut self, block_id: u64, buf: &[u8]) -> BlockResult {
+        let offset = self
+            .offset(block_id, buf.len())
+            .ok_or(BlockError::InvalidRequest)?;
+        // SAFETY: the loader reserved this direct-mapped PSRAM range and the
+        // bounds above validate the complete request.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                buf.as_ptr(),
+                (self.base + offset) as *mut u8,
+                buf.len(),
+            );
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> BlockResult {
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "riscv32")]
+fn mount_esp32s31_psram_rootfs() -> Option<axfs_ng_vfs::Filesystem> {
+    let disk = Esp32s31PhysRootDisk {
+        base: ESP32S31_ROOTFS_BASE,
+        len: ESP32S31_ROOTFS_SIZE,
+    };
+    let blocks = (ESP32S31_ROOTFS_SIZE / ESP32S31_ROOTFS_BLOCK_SIZE) as u64;
+    match axfs_backends::ext4::mount_device(
+        Box::new(disk),
+        ax_block::BlockRegion::from_num_blocks(blocks),
+        false,
+    ) {
+        Ok(fs) => {
+            info!(
+                "mounted esp32s31 psram rootfs: paddr={:#x} size={:#x}",
+                ESP32S31_ROOTFS_BASE, ESP32S31_ROOTFS_SIZE
+            );
+            Some(fs)
+        }
+        Err(error) => {
+            warn!("failed to mount esp32s31 psram rootfs: {error:?}");
+            None
+        }
+    }
 }
 
 fn release_archive_pages(archive: ax_hal::boot::Initramfs) {

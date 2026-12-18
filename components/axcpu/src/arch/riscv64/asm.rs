@@ -18,12 +18,18 @@ use crate::mmu::HardwareAddressSpace;
 /// and followed by a complete fence because probing itself can create tagged
 /// TLB state.
 pub fn address_space_tag_capacity() -> u32 {
+    // Sv32 的 ASID 只有 9 位，用 u16::MAX 探测会被 riscv 寄存器封装拒绝；
+    // Sv39/Sv48 的 ASID 为 16 位。
+    #[cfg(target_arch = "riscv32")]
+    const PROBE_ASID: usize = (1 << 9) - 1;
+    #[cfg(not(target_arch = "riscv32"))]
+    const PROBE_ASID: usize = u16::MAX as usize;
     let irq = crate::interrupt::irqs_enabled();
     crate::interrupt::disable_irqs();
     let original = satp::read();
     // SAFETY: the original root and mode remain installed; only the ASID field
     // is probed and the complete register is restored below.
-    unsafe { satp::set(original.mode(), u16::MAX as usize, original.ppn()) };
+    unsafe { satp::set(original.mode(), PROBE_ASID, original.ppn()) };
     let mask = satp::read().asid();
     // SAFETY: restore the exact architectural mode, ASID, and root preimage.
     unsafe { satp::set(original.mode(), original.asid(), original.ppn()) };

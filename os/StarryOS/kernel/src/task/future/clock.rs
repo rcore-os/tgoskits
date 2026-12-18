@@ -1,12 +1,9 @@
 //! Realtime deadlines retain their clock domain across scheduler wakeups.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{boxed::Box, sync::Arc, task::Wake};
-use core::{
-    future::{Future, IntoFuture, poll_fn},
-    pin::{Pin, pin},
-    sync::atomic::{AtomicU64, Ordering},
-    task::{Context, Poll, Waker},
-};
+use core::{ future::{Future, IntoFuture, poll_fn}, pin::{Pin, pin}, sync::atomic::{ Ordering}, task::{Context, Poll, Waker}};
 
 use ax_runtime::hal::time::TimeValue;
 use ax_std::os::arceos::task as scheduler;

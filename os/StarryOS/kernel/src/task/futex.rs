@@ -1,11 +1,9 @@
 //! Futex implementation.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{borrow::Cow, collections::vec_deque::VecDeque, sync::Arc};
-use core::{
-    cmp::Ordering,
-    sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering as AtomicOrdering, fence},
-    time::Duration,
-};
+use core::{ cmp::Ordering, sync::atomic::{AtomicU8, AtomicUsize, Ordering as AtomicOrdering, fence}, time::Duration};
 
 use ax_memory_addr::VirtAddr;
 use ax_runtime::hal::time::monotonic_time;
@@ -729,12 +727,22 @@ impl FutexKey {
     }
 }
 
+// 32 位目标只保留 splitmix 常量的低半部分，保证字宽内混合。
+#[cfg(target_pointer_width = "64")]
+const MIX_MUL_1: usize = 0xbf58_476d_1ce4_e5b9;
+#[cfg(target_pointer_width = "32")]
+const MIX_MUL_1: usize = 0x1ce4_e5b9;
+#[cfg(target_pointer_width = "64")]
+const MIX_MUL_2: usize = 0x94d0_49bb_1331_11eb;
+#[cfg(target_pointer_width = "32")]
+const MIX_MUL_2: usize = 0x1331_11eb;
+
 fn mix_futex_hash(first: usize, second: usize) -> usize {
     let mut value = first ^ second.rotate_left(17);
     value ^= value >> 30;
-    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9usize);
+    value = value.wrapping_mul(MIX_MUL_1);
     value ^= value >> 27;
-    value = value.wrapping_mul(0x94d0_49bb_1331_11ebusize);
+    value = value.wrapping_mul(MIX_MUL_2);
     value ^ (value >> 31)
 }
 

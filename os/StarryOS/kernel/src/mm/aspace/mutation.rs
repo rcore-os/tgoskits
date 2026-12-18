@@ -1,7 +1,9 @@
 //! Transaction states shared by all address-space mutations.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{ AtomicUsize, Ordering};
 
 use ax_memory_addr::{VirtAddr, VirtAddrRange};
 use heapless::Vec as InlineVec;
@@ -420,7 +422,17 @@ impl MutationGate {
         self.health.load(Ordering::Acquire) != 0
     }
 
+    #[track_caller]
     pub fn mark_needs_repair(&self) {
+        #[cfg(target_arch = "riscv32")]
+        if self.health.load(Ordering::Acquire) == 0 {
+            let loc = core::panic::Location::caller();
+            warn!(
+                "mutation gate marked needs_repair at {}:{}",
+                loc.file(),
+                loc.line()
+            );
+        }
         self.health.store(1, Ordering::Release);
     }
 

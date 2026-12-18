@@ -152,16 +152,33 @@ impl<const PAGE_SIZE: usize> GlobalAllocator<PAGE_SIZE> {
         // Buddy orders are relative to the section heap start. Large sections
         // need aligned starts to serve huge-page-aligned guest RAM allocations.
         // Keep page precision when the aligned layout cannot hold one granule.
+        let region_start = region.as_ptr() as usize;
+        let region_len = region.len();
         let heap_align = if BuddySection::compute_region_layout_with_heap_align::<PAGE_SIZE>(
-            region.as_ptr() as usize,
-            region.len(),
+            region_start,
+            region_len,
             REGION_GRANULE,
         )
         .is_some_and(|layout| layout.managed_heap_size >= REGION_GRANULE)
         {
             REGION_GRANULE
         } else {
-            PAGE_SIZE
+            // Multi-page slab classes (512..2048 bytes) request slab pages
+            // aligned to their whole slab span (up to 4 pages) and the buddy
+            // allocator rejects them when the section heap start is not aligned
+            // to that span. Keep small compact regions at least 4-page aligned.
+            let slab_align = 4 * PAGE_SIZE;
+            if BuddySection::compute_region_layout_with_heap_align::<PAGE_SIZE>(
+                region_start,
+                region_len,
+                slab_align,
+            )
+            .is_some()
+            {
+                slab_align
+            } else {
+                PAGE_SIZE
+            }
         };
         // SAFETY: the caller retains the same writable, disjoint region for
         // the allocator lifetime; layout selection does not publish ownership.

@@ -319,6 +319,7 @@ pub struct PtraceStopFpData;
 #[derive(Clone, Copy)]
 pub struct PtraceStopFpData(pub ax_cpu::registers::UserXstate);
 
+#[cfg_attr(target_arch = "riscv32", allow(dead_code))]
 impl ProcessData {
     /// Mark this process as traceable by its parent.
     pub fn set_ptrace_traceme(&self) {
@@ -739,6 +740,7 @@ impl ProcessData {
 
     #[cfg(any(
         target_arch = "riscv64",
+        target_arch = "riscv32",
         target_arch = "aarch64",
         target_arch = "loongarch64"
     ))]
@@ -753,6 +755,7 @@ impl ProcessData {
 
     #[cfg(any(
         target_arch = "riscv64",
+        target_arch = "riscv32",
         target_arch = "aarch64",
         target_arch = "loongarch64"
     ))]

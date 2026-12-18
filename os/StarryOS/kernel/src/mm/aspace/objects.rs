@@ -19,7 +19,7 @@ pub struct PageId(u64);
 
 impl PageId {
     pub fn allocate() -> Self {
-        static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        static NEXT_ID: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(1);
         Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
     }
 
@@ -433,7 +433,7 @@ pub struct PageObject {
     /// lease is released only after the last slot is detached and the registry
     /// drops its own reference.
     mapping_refs: core::sync::atomic::AtomicU32,
-    writeback_generation: core::sync::atomic::AtomicU64,
+    writeback_generation: portable_atomic::AtomicU64,
     /// Set only after every TLB obligation for the most recently detached
     /// reverse mapping has completed.  An evicting page cannot resume its
     /// cache eviction while this flag is false.
@@ -462,7 +462,7 @@ impl PageObject {
             state: AtomicU8::new(PageState::Reserved as u8),
             resident_kind: AtomicU8::new(RssKind::slot_value(resident_kind)),
             mapping_refs: core::sync::atomic::AtomicU32::new(0),
-            writeback_generation: core::sync::atomic::AtomicU64::new(0),
+            writeback_generation: portable_atomic::AtomicU64::new(0),
             eviction_tlb_ready: AtomicBool::new(false),
             mapping_graph: RawSpinLock::new(()),
             rmap: RmapSet::default(),
@@ -888,7 +888,8 @@ impl PageObject {
         if !self.transition(PageState::Present, PageState::Writeback) {
             return Err(WritebackError::Busy);
         }
-        let generation = match self.writeback_generation.try_update(
+        let generation = match crate::sync::try_update_u64(
+            &self.writeback_generation,
             Ordering::AcqRel,
             Ordering::Acquire,
             |current| current.checked_add(1),

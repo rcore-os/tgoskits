@@ -1,10 +1,9 @@
 //! Ring, deferred notification, and output state for ARM PMUv3 sampling.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::sync::Arc;
-use core::{
-    any::Any,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use core::{ any::Any, sync::atomic::{AtomicBool, Ordering}};
 
 use ax_alloc::GlobalPage;
 use ax_hal::mem::virt_to_phys;

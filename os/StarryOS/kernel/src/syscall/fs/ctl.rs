@@ -1151,6 +1151,7 @@ pub fn sys_rename(
 }
 
 #[cfg(not(target_arch = "riscv64"))]
+#[cfg_attr(target_arch = "riscv32", allow(dead_code))]
 pub fn sys_renameat(
     current: &UserTaskRef,
     old_dirfd: i32,

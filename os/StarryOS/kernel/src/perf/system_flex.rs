@@ -1,10 +1,9 @@
 //! Task-context multiplexing for flexible fixed-CPU PMU events.
 
+// RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
+use portable_atomic::{AtomicU64};
 use alloc::{format, sync::Arc};
-use core::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::Duration,
-};
+use core::{ sync::atomic::{AtomicBool, Ordering}, time::Duration};
 
 use ax_runtime::task::sched::{CpuId, CpuSet};
 

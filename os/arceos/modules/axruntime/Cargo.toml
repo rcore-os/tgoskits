@@ -72,6 +72,7 @@ vsock = ["net", "ax-net/vsock", "ax-driver/vsock"]
 
 [dependencies]
 ax-alloc = {workspace = true}
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 ax-cpu.workspace = true
 ax-crate-interface = {workspace = true}
 ax-ctor-bare = {workspace = true}

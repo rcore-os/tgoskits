@@ -63,6 +63,7 @@ enum WaitTarget {
     PidFd(Arc<PidIdentity>),
 }
 
+#[cfg_attr(target_arch = "riscv32", allow(dead_code))]
 enum WaitSelector {
     AnyChild,
     CurrentProcessGroup,
@@ -207,6 +208,7 @@ fn stopped_wait_signo(stop: PtraceWaitStop) -> i32 {
     (event as i32) << 8 | wait_signo
 }
 
+#[cfg_attr(target_arch = "riscv32", allow(dead_code))]
 fn stopped_wait_status(stop: PtraceWaitStop) -> i32 {
     (stopped_wait_signo(stop) << 8) | 0x7f
 }
@@ -236,6 +238,7 @@ struct WaitChildFilter {
 }
 
 impl WaitChildFilter {
+#[cfg_attr(target_arch = "riscv32", allow(dead_code))]
     fn from_waitpid_options(options: &WaitPidOptions) -> Self {
         Self {
             wall: options.contains(WaitPidOptions::WALL),
@@ -370,6 +373,7 @@ fn untraced_wait_avoids_root_pid_snapshot_for_test() -> bool {
     snapshot_calls == 0
 }
 
+#[cfg_attr(target_arch = "riscv32", allow(dead_code))]
 pub fn sys_waitpid(
     current: &crate::task::UserTaskRef,
     pid: i32,
