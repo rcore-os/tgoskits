@@ -55,26 +55,6 @@ arch = "x86_64"
 
 `kind` 必须属于 `ci_suite.py` 的 `SUPPORTED_SUITE_KINDS`。QEMU 注册要求 `arch`，board 注册要求 `board`；`cases` 可以限制覆盖的 case。注册用于把套件路径映射到已有运行能力，不只是给 Actions 增加一个标签。
 
-无法由 `qemu-<arch>.toml`、`board-<board>.toml` 或 build wrapper 发现的独立脚本，可以在对应的 `[[check.suite]]` 注册中声明 `paths`。每个元素是规范化的仓库相对路径前缀，可以指向共享根目录或架构专属文件，并且在加载清单时必须存在。命中路径的变更跳过常规 runtime case discovery，直接选择该注册所属检查并执行它的完整 `command`；同一注册不能同时声明 `paths` 和 `cases`，`ktest-*` 与 `starry-app-*` 注册已经拥有各自的路径字段，也不能再声明 `paths`。
-
-```toml
-[[check]]
-id = "test-starry-example"
-name = "Example · Suites"
-impact_targets = ["starry:aarch64"]
-command = "bash test-suit/starryos/example/shared/run.sh aarch64"
-
-[[check.suite]]
-kind = "starry-qemu"
-arch = "aarch64"
-paths = [
-    "test-suit/starryos/example/shared",
-    "test-suit/starryos/example/aarch64.config",
-]
-```
-
-一个路径命中多个注册时，只有最深前缀的注册获得归属。因此共享根目录变更会同时选择声明它的各个架构检查，而放在更深架构配置文件路径下的变更只选择声明该文件的检查。共享身份和可用性仍由同一 `[[check.suite]]` 注册与所属检查计算，未命中任何注册的套件路径仍然使规划明确失败。
-
 位于 `apps/axvisor/<组>/` 下、仅由人工发起的用例，可以在用例目录放置 `ci.toml`，内容为 `mode = "manual"`。该声明覆盖目录内的配置和用例文件。CI 优先按已有登记选择任务，只有未命中任何登记的路径才使用这项声明。手工运行仍使用原来的 AxVisor app 入口。
 
 Starry 的性能应用通过 `cargo xtask starry app ...` 运行，使用单独的 `starry-app-qemu` 和 `starry-app-board` 注册。此时 `cases` 填写相对 `benchmarks/starry` 的用例目录（例如 `block-rw-bench`、`qemu/ltp-hackbench`），命中该目录的 PR 改动会路由到注册它的性能 check；这些 check 只由基准工作流的定时或手动入口运行，PR 上解析为仅静态检查。

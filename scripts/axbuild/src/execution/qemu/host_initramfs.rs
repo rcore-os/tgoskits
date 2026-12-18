@@ -71,20 +71,28 @@ pub(crate) fn prepare_host_initramfs_payload(
     copy_fixture(&source, staging.path())?;
 
     if let Some(init_source) = fixture.init_source {
-        ensure!(arch == "aarch64", "test init source supports only aarch64");
+        ensure!(
+            matches!(arch, "aarch64" | "riscv64"),
+            "test init source supports only aarch64 and riscv64, got `{arch}`"
+        );
         let init_source = workspace_root.join(init_source);
         ensure!(
             init_source.is_file(),
             "missing init source {}",
             init_source.display()
         );
-        let entry_source = init_source.with_file_name("entry-aarch64.S");
+        let entry_source = init_source.with_file_name(format!("entry-{arch}.S"));
         ensure!(
             entry_source.is_file(),
             "missing init entry {}",
             entry_source.display()
         );
-        build_test_init(&entry_source, &init_source, &staging.path().join("init"))?;
+        build_test_init(
+            arch,
+            &entry_source,
+            &init_source,
+            &staging.path().join("init"),
+        )?;
     }
 
     crate::image::pack_initramfs_dir(staging.path(), &output)?;
@@ -181,13 +189,27 @@ pub(crate) fn prepare_initramfs_with_symbols(
     Ok(Some(output))
 }
 
-fn build_test_init(entry_source: &Path, init_source: &Path, output: &Path) -> anyhow::Result<()> {
+fn build_test_init(
+    arch: &str,
+    entry_source: &Path,
+    init_source: &Path,
+    output: &Path,
+) -> anyhow::Result<()> {
+    let (target_flag, extra_args): (&str, &[&str]) = match arch {
+        "aarch64" => ("--target=aarch64-unknown-linux-musl", &[]),
+        "riscv64" => (
+            "--target=riscv64-unknown-linux-musl",
+            &["-march=rv64gc", "-mabi=lp64d"],
+        ),
+        _ => anyhow::bail!("unsupported test init arch `{arch}`"),
+    };
     let objects = tempfile::tempdir_in(output.parent().expect("test init has a parent"))?;
     let entry_object = objects.path().join("entry.o");
     let init_object = objects.path().join("init.o");
     for (source, object) in [(entry_source, &entry_object), (init_source, &init_object)] {
         let result = Command::new("clang")
-            .arg("--target=aarch64-unknown-linux-musl")
+            .arg(target_flag)
+            .args(extra_args)
             .args([
                 "-ffreestanding",
                 "-fno-builtin",

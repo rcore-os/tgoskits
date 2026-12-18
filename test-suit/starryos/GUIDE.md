@@ -35,13 +35,7 @@ feature，等待客户机写入测试专用 `/proc/starry-test-coverage`，由�
 `coverage/starryos-<target>.profraw` 后再结束 QEMU。这个入口不参与
 `test-suit/starryos` 的用例发现或 CI case 路由。
 
-[Linux kexec 接收用例](qemu/linux-kexec/README.md) 先启动 Linux，再在同一个 QEMU
-实例中跳转到 StarryOS，验证 PID 1 的新启动参数和第二份 initramfs 的内容。该用例在
-`qemu-<arch>.toml` 中声明 `[axbuild] standalone = true`，默认 `starry test qemu`
-批次不包含此用例。使用 `cargo xtask starry test qemu --arch <arch> -c linux-kexec`
-单独运行，`<arch>` 为 `aarch64` 或 `riscv64`（本地可设 `TGOS_LINUX_KEXEC_IMAGE`
-复用已有 Linux 镜像）。CI 按架构分别执行；共享脚本和 init 源码由两个检查共同覆盖，
-Linux 配置片段只触发对应架构的检查。
+手工排查 Linux → StarryOS kexec 接收流程时，使用 [apps/starry/linux-kexec](../../apps/starry/linux-kexec/README.md)（列入 `apps/.ignore`，不参与主 CI 与夜间任务）。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs`、`scripts/axbuild/src/starry/build.rs` 的 AArch64 `Image` 头校验以及 `qemu/standard/host-initramfs`（AArch64 与 RISC-V）等效覆盖对应交接不变量。
 
 ## 发现规则与当前目录
 
