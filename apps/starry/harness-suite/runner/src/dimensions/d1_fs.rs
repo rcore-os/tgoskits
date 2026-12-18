@@ -12,7 +12,10 @@ use crate::{
         assert::assert_file_bytes,
         dimension::{DimCtx, DimResult, Dimension},
     },
-    dimensions::{append_session_output, check_tool_result, failure_reply, json_input, tool_name},
+    dimensions::{
+        append_session_output, check_terminal_marker, check_tool_result, failure_reply,
+        json_input, tool_name,
+    },
     protocol::{MockReply, ModelRequest, ToolCall},
 };
 
@@ -137,12 +140,9 @@ impl Dimension for D1Fs {
             append_session_output(&mut detail, &outcome);
             problems.push(detail);
         }
-        if !outcome.stdout.contains(D1_DONE) {
-            let mut problem = format!("agent stdout missing `{D1_DONE}` marker");
-            if !outcome.stdout.trim().is_empty() {
-                problem.push_str("; stdout: ");
-                problem.push_str(outcome.stdout.trim());
-            }
+        // Abort text wins over the marker: a session that printed both has
+        // failed the tool protocol even when the side effect landed.
+        if let Err(problem) = check_terminal_marker(&outcome.stdout, D1_DONE, FAILURE_PREFIX) {
             problems.push(problem);
         }
         if let Err(err) = &disk {
