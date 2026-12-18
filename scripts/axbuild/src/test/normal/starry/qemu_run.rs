@@ -463,26 +463,21 @@ impl Starry {
         asset_config: &case::CaseAssetConfig,
         asset_target_dir: &Path,
     ) -> anyhow::Result<()> {
-        let prepared_starry_elf = if prepared_case.external_kernel.is_some() {
-            let path = built_elf.with_file_name(format!(
-                "{}.external.elf",
-                built_elf.file_stem().unwrap_or_default().to_string_lossy()
-            ));
-            std::fs::copy(built_elf, &path).context("stage ELF for asset preparation")?;
-            path
-        } else {
-            built_elf.to_path_buf()
-        };
-        if prepared_case.external_kernel.is_some() {
+        let prepared_starry_elf =
+            if prepared_case.external_kernel.is_some() && prepared_case.qemu.to_bin {
+                let path = built_elf.with_file_name(format!(
+                    "{}.external.input",
+                    built_elf.file_stem().unwrap_or_default().to_string_lossy()
+                ));
+                std::fs::copy(built_elf, &path).context("stage ELF for asset preparation")?;
+                path
+            } else {
+                built_elf.to_path_buf()
+            };
+        if prepared_case.external_kernel.is_some() && prepared_case.qemu.to_bin {
             self.app
                 .prepare_elf_artifact(prepared_starry_elf.clone(), true)
                 .await?;
-            let source_bin = built_elf.with_extension("bin");
-            let prepared_bin = prepared_starry_elf.with_extension("bin");
-            if source_bin.is_file() && source_bin != prepared_bin {
-                std::fs::copy(source_bin, prepared_bin)
-                    .context("stage isolated external-kernel binary")?;
-            }
         }
         crate::axvisor::guest_build::prepare_with_env(
             &mut self.app,
@@ -498,7 +493,6 @@ impl Starry {
         .await?;
         if let Some(external_kernel) = &prepared_case.external_kernel {
             let mut qemu = prepared_case.qemu.clone();
-            qemu.to_bin = false;
             let workspace_root = self.app.workspace_root().to_path_buf();
             let target_dir = self.app.target_dir().to_path_buf();
             let expand = |raw: &str| {
@@ -528,7 +522,10 @@ impl Starry {
                 qemu.args.extend(["-append".to_string(), cmdline]);
             }
             qemu_test::apply_timeout_scale(&mut qemu);
-            return self.app.run_qemu_external_kernel(cargo, qemu).await;
+            return self
+                .app
+                .run_qemu_external_kernel(cargo, &request.arch, qemu)
+                .await;
         }
         let mut case = prepared_case.case.clone();
         let growth =

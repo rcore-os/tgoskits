@@ -251,10 +251,11 @@ impl AppContext {
 
     /// Runs a QEMU configuration that supplies its own `-kernel` argument
     /// (for example a Linux image that kexecs into a built guest) while still
-    /// applying `ostool`'s arch detection, timeout, and serial check contract.
+    /// using the managed QEMU service for timeouts and serial checks.
     pub(crate) async fn run_qemu_external_kernel(
         &mut self,
         cargo: &Cargo,
+        arch: &str,
         qemu: QemuConfig,
     ) -> anyhow::Result<()> {
         let success_regex = crate::support::qemu_success::configured_success_regex(&qemu);
@@ -274,39 +275,7 @@ impl AppContext {
             })
             .transpose()
             .context("failed to install QEMU output capture")?;
-        let mut invocation = Self::new_invocation(&self.workspace, self.debug)
-            .context("failed to initialize ostool invocation for external kernel")?;
-        reject_raw_target_dir_args(cargo)?;
-        let mut runtime_cargo = cargo.clone();
-        runtime_cargo.target = if cargo.target.contains("riscv64") {
-            "riscv64gc-unknown-none-elf".into()
-        } else if cargo.target.contains("aarch64") {
-            "aarch64-unknown-none-softfloat".into()
-        } else {
-            cargo.target.clone()
-        };
-        ostool_build::activate_build_config(
-            &mut invocation,
-            &BuildConfig {
-                system: BuildSystem::Cargo(Box::new(runtime_cargo)),
-                ..Default::default()
-            },
-            None,
-        )?;
-        let runtime_arch = if cargo.target.contains("riscv64") {
-            "riscv64"
-        } else if cargo.target.contains("aarch64") {
-            "aarch64"
-        } else {
-            anyhow::bail!(
-                "unsupported external QEMU target architecture: {}",
-                cargo.target
-            );
-        };
-        invocation.set_runtime_arch(runtime_arch)?;
-
-        let result =
-            ostool_qemu::run_qemu(&mut invocation, &qemu, RunQemuOptions { dtb_dump: false }).await;
+        let result = external_qemu::run(self.workspace_root(), arch, qemu).await;
         drop(output_capture);
         let result = crate::support::qemu_success::verify_qemu_success_contract(
             result,
@@ -844,3 +813,5 @@ fn prepend_dir_to_path(dir: &Path) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+mod external_qemu;

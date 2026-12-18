@@ -151,9 +151,6 @@ exclude = [
     "virtualization/test_crates",
 ]
 
-[patch.crates-io]
-ostool = { path = "scripts/axbuild/vendor/ostool" }
-
 [workspace.dependencies]
 acpi = "=7.0.0-pre2"
 cc = "1"
