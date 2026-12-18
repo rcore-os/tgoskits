@@ -19,6 +19,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mimo import APP, REPO, Session, guest, read_key, relay
 
 
+def completed_turn(data, reply):
+    """Return the last of the two required events, in either delivery order."""
+    notice = b'\x1b]9;' + reply
+    displayed = notified = False
+    # Consume whole OSC sequences, including an unfinished one at the end.
+    # The copy of the reply inside a notification is not screen output.
+    tokens = rb'\x1b\].*?(?:\x07|\x1b\\|\Z)|' + re.escape(reply)
+    for match in re.finditer(tokens, data, re.S):
+        if match[0] == reply:
+            displayed = True
+        elif match[0] in (notice + b'\x07', notice + b'\x1b\\'):
+            notified = True
+        if displayed and notified:
+            return match
+    return None
+
+
 def exercise(master, log):
     # Drive the host terminal so the StarryOS test covers the QEMU serial input
     # path as well as the Codex TUI. Only consume output from the current step.
@@ -33,7 +50,7 @@ def exercise(master, log):
         nonlocal pending
         deadline = time.monotonic() + timeout
         while True:
-            match = re.search(pattern, pending)
+            match = pattern(pending) if callable(pattern) else re.search(pattern, pending)
             if match:
                 pending = pending[match.end():]
                 return match
@@ -57,12 +74,7 @@ def exercise(master, log):
 
     def turn(prompt, reply):
         send(b'\x1b[200~' + prompt + b'\x1b[201~\r')
-        # Require both the displayed reply and a complete turn notification.
-        notice = b'\x1b]9;' + reply
-        match = until(re.escape(notice) + rb'(?:\x07|\x1b\\)', 90, reply.decode())
-        text = re.sub(rb'\x1b\].*?(?:\x07|\x1b\\)', b'', match.string[:match.start()], flags=re.S)
-        if reply not in text:
-            raise RuntimeError('turn notification without a displayed reply')
+        until(lambda data: completed_turn(data, reply), 90, reply.decode())
 
     until(rb'(?m)^CODEX_LIVE_COMPILE_PASSED\r*\n', 900, 'compilation')
     code = until(rb'CODEX_LIVE_CHAT_READY ([a-f0-9]{12})', 30, 'chat input')[1]

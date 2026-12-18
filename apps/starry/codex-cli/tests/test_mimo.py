@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import re
+import socket
 import sys
 import threading
 import tomllib
@@ -13,10 +14,35 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from live import exercise
 from mimo import MODELS, Session, guest
 
 
 class GuestTest(unittest.TestCase):
+    def test_live_turn_requires_both_reply_and_notification_in_either_order(self):
+        ready = (b'CODEX_LIVE_COMPILE_PASSED\r\nCODEX_LIVE_CHAT_READY 123456abcdef\r\n'
+                 b'OpenAI Codex mimo-v2.6-pro\r\n')
+        notice = b'\x1b]9;ReadyNow\x07'
+        done = (b'FileSaved\x1b]9;FileSaved\x1b\\exit Codex\r\n'
+                b'CODEX_LIVE_CHAT_PASSED\r\n')
+        for first, complete in (
+            (notice + b'ReadyNow', True), (b'ReadyNow' + notice, True),
+            (notice, False), (b'ReadyNow', False), (b'ReadyNow\x1b]9;ReadyNow', False),
+        ):
+            with self.subTest(first=first):
+                driver, peer = socket.socketpair()
+                with driver, peer:
+                    peer.sendall(ready + first + (done if complete else b''))
+                    peer.shutdown(socket.SHUT_WR)
+                    if complete:
+                        exercise(driver.fileno(), io.BytesIO())
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            exercise(driver.fileno(), io.BytesIO())
+                    driver.shutdown(socket.SHUT_WR)
+                    with peer.makefile('rb') as sent:
+                        self.assertEqual(b'answer.txt' in sent.read(), complete)
+
     def test_serial_failures_before_and_after_login(self):
         session = Session('fixture', MODELS[0], ['chat'])
         command, _ = guest(session, 'http://127.0.0.1', 'chat', 100, 30)

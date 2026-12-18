@@ -49,7 +49,9 @@ python3 apps/starry/codex-cli/mimo.py chat
 
 认证失败可检查套餐密钥，HTTP 429 时检查额度或稍后重试。出现连接超时或响应不完整时检查宿主网络。
 
-修改 `apps/starry/codex-cli/` 时，CI 会运行独立的 `Workspace / Codex CLI MiMo relay` 检查。测试在本机回环地址模拟请求和响应，并用串口输出样本检查 `qemu-x86_64-mimo.toml` 的失败匹配规则。遇到内核 panic 等故障时，即使登录脚本来不及打印 `CODEX_MIMO_FAILED`，QEMU 运行器也会提前报错退出。以下检查需要 Python 3.11 或更高版本，不需要密钥，也不启动 QEMU。
+只修改 `apps/starry/codex-cli/` 下的代码时，CI 根据 `.github/ci/checks/workspace.toml` 中的 `impact_paths` 选中 `Workspace / Codex CLI MiMo relay`。如果同一个 PR 还修改了测试套件，且 CI 进入精确套件模式（`exclusive`），就不会追加这项检查。此时可以在仓库根目录手动运行同一条命令。
+
+测试在本机模拟请求和响应，检查终端正文与完成通知的两种到达顺序，并用串口输出样本验证 `qemu-x86_64-mimo.toml`。遇到内核 panic 等故障时，即使登录脚本来不及打印 `CODEX_MIMO_FAILED`，QEMU 运行器也会提前报错退出。运行测试需要 Python 3.11 或更高版本，无需密钥，也不启动 QEMU。
 
 ```bash
 python3 apps/starry/codex-cli/tests/test_mimo.py -v
