@@ -424,6 +424,19 @@ mod tests {
         let with_query = request("POST", "/v1/messages?beta=true", &headers(), REQUEST_BODY);
         assert!(protocol.validate(&with_query).is_ok());
 
+        // Same-prefix paths must be rejected: only `/v1/messages` (optionally
+        // with a query string) is the Anthropic endpoint.
+        let typo = request("POST", "/v1/messages-typo", &headers(), REQUEST_BODY);
+        assert!(
+            protocol.validate(&typo).is_err(),
+            "/v1/messages-typo must not validate as the messages endpoint"
+        );
+        let nested = request("POST", "/v1/messages/extra", &headers(), REQUEST_BODY);
+        assert!(
+            protocol.validate(&nested).is_err(),
+            "/v1/messages/extra must not validate as the messages endpoint"
+        );
+
         let get = request("GET", "/v1/messages", &headers(), REQUEST_BODY);
         assert!(protocol.validate(&get).is_err());
 
