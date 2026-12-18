@@ -2,21 +2,111 @@
 set -eu
 
 OK=0
+CLEANUP_DONE=0
 STAGE="init"
 SESSION="starry-cmux"
-WORK="/tmp/cmux-tui-smoke"
+WORK="${CMUX_SMOKE_WORK:-/tmp/cmux-tui-smoke}"
 SRV_PID=""
 REMOTE_CLI_PID=""
 term_claude=""
 term_codex=""
+AUTH_KEYS_MODIFIED=0
+ORIG_SSH_DIR_EXISTED=0
+ORIG_SSH_DIR_MODE=""
+ORIG_AUTH_KEYS_EXISTED=0
+ORIG_AUTH_KEYS_MODE=""
+STATE_DIRS_MODIFIED=0
+ORIG_SLASH_MODE=""
+ORIG_ROOT_MODE=""
+ORIG_LOCAL_EXISTED=0
+ORIG_LOCAL_MODE=""
+ORIG_STATE_EXISTED=0
+ORIG_STATE_MODE=""
 GUEST_ARCH="$(uname -m)"
 HAS_HARNESSES=0
 if [ "$GUEST_ARCH" = "x86_64" ]; then
     HAS_HARNESSES=1
 fi
 
+normalize_octal_mode() {
+    m="$1"
+    if [ "${#m}" -eq 3 ]; then
+        printf '0%s\n' "$m"
+    else
+        printf '%s\n' "$m"
+    fi
+}
+
+restore_authorized_keys() {
+    if [ "$AUTH_KEYS_MODIFIED" -ne 1 ]; then
+        return 0
+    fi
+    if [ "$ORIG_AUTH_KEYS_EXISTED" -eq 1 ]; then
+        if [ -e "$WORK/orig_authorized_keys" ] || [ -L "$WORK/orig_authorized_keys" ]; then
+            rm -f /root/.ssh/authorized_keys
+            cp -af "$WORK/orig_authorized_keys" /root/.ssh/authorized_keys
+            if [ ! -L /root/.ssh/authorized_keys ] && [ -n "$ORIG_AUTH_KEYS_MODE" ]; then
+                chmod "$ORIG_AUTH_KEYS_MODE" /root/.ssh/authorized_keys
+            fi
+            rm -f "$WORK/orig_authorized_keys"
+        fi
+    else
+        rm -f /root/.ssh/authorized_keys
+    fi
+    if [ "$ORIG_SSH_DIR_EXISTED" -eq 1 ]; then
+        if [ -n "$ORIG_SSH_DIR_MODE" ] && [ -d /root/.ssh ]; then
+            chmod "$ORIG_SSH_DIR_MODE" /root/.ssh 2>/dev/null || true
+        fi
+    else
+        rmdir /root/.ssh 2>/dev/null || true
+    fi
+    AUTH_KEYS_MODIFIED=0
+}
+
+prepare_state_dirs() {
+    if [ "$STATE_DIRS_MODIFIED" -eq 0 ]; then
+        ORIG_SLASH_MODE="$(normalize_octal_mode "$(stat -c '%a' / 2>/dev/null || true)")"
+        ORIG_ROOT_MODE="$(normalize_octal_mode "$(stat -c '%a' /root 2>/dev/null || true)")"
+        if [ -d /root/.local ]; then
+            ORIG_LOCAL_EXISTED=1
+            ORIG_LOCAL_MODE="$(normalize_octal_mode "$(stat -c '%a' /root/.local 2>/dev/null || true)")"
+        fi
+        if [ -d /root/.local/state ]; then
+            ORIG_STATE_EXISTED=1
+            ORIG_STATE_MODE="$(normalize_octal_mode "$(stat -c '%a' /root/.local/state 2>/dev/null || true)")"
+        fi
+        STATE_DIRS_MODIFIED=1
+    fi
+    chmod og-w / 2>/dev/null || true
+    mkdir -p /root/.local/state
+    chmod 0700 /root /root/.local /root/.local/state
+}
+
+restore_state_dirs() {
+    if [ "$STATE_DIRS_MODIFIED" -ne 1 ]; then
+        return 0
+    fi
+    if [ "$ORIG_STATE_EXISTED" -eq 1 ]; then
+        [ -n "$ORIG_STATE_MODE" ] && [ -d /root/.local/state ] && chmod "$ORIG_STATE_MODE" /root/.local/state 2>/dev/null || true
+    else
+        rmdir /root/.local/state 2>/dev/null || true
+    fi
+    if [ "$ORIG_LOCAL_EXISTED" -eq 1 ]; then
+        [ -n "$ORIG_LOCAL_MODE" ] && [ -d /root/.local ] && chmod "$ORIG_LOCAL_MODE" /root/.local 2>/dev/null || true
+    else
+        rmdir /root/.local 2>/dev/null || true
+    fi
+    [ -n "$ORIG_ROOT_MODE" ] && [ -d /root ] && chmod "$ORIG_ROOT_MODE" /root 2>/dev/null || true
+    [ -n "$ORIG_SLASH_MODE" ] && chmod "$ORIG_SLASH_MODE" / 2>/dev/null || true
+    STATE_DIRS_MODIFIED=0
+}
+
 cleanup() {
     rc=$?
+    if [ "$CLEANUP_DONE" -ne 0 ]; then
+        return 0
+    fi
+    CLEANUP_DONE=1
     if [ "$OK" -ne 1 ]; then
         echo "ERROR: cmux-tui-smoke failed during stage=${STAGE} (rc=${rc})" >&2
         if [ -f "$WORK/server.log" ]; then
@@ -57,17 +147,22 @@ cleanup() {
         kill "$(cat /run/cmux-dropbear-2229.pid 2>/dev/null)" >/dev/null 2>&1 || true
         rm -f /run/cmux-dropbear-2229.pid
     fi
+    restore_authorized_keys
     rm -rf "$WORK" /tmp/cmux-collab-repo \
         /root/.local/state/cmux-smoke-rstate /root/.local/state/cmux-smoke-cstate \
         /root/.local/state/cmux-smoke-client.sock
+    restore_state_dirs
     if [ "$OK" -ne 1 ]; then
         echo "STARRY_CMUX_TUI_FAILED"
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 rm -rf "$WORK" /tmp/cmux-collab-repo
 mkdir -p "$WORK/home/.claude" "$WORK/home/.codex" "$WORK/tmp" "$WORK/data" "$WORK/cfg" "$WORK/bin"
+chmod 0700 "$WORK"
 
 export HOME="$WORK/home"
 export TMPDIR="$WORK/tmp"
@@ -118,7 +213,8 @@ SEND_TERM_LINE="$WORK/bin/send-term-line"
 cat > "$SEND_TERM_LINE" <<'SEND_TERM_EOF'
 #!/bin/sh
 set -eu
-RUN_CMUX="/tmp/cmux-tui-smoke/bin/run-cmux"
+SELF_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+RUN_CMUX="$SELF_DIR/run-cmux"
 target_term="$1"
 probe_token="$2"
 line_text="$3"
@@ -136,7 +232,7 @@ while :; do
     fi
     if [ "$w_attempt" -lt 4 ] && grep -q 'the external effect may have run before its outcome was recorded' "$err_file"; then
         scr="$("$RUN_CMUX" "$@" --json terminal "$target_term" screen read 2>/dev/null || true)"
-        if [ -n "$probe_token" ] && printf '%s\n' "$scr" | grep -Fq "$probe_token"; then
+        if [ -n "$probe_token" ] && printf '%s\n' "$scr" | grep -Fq -- "$probe_token"; then
             echo "WARN: indeterminate write already visible on $target_term; proceeding to keys enter" >&2
             rm -f "$err_file"
             break
@@ -178,7 +274,8 @@ CREATE_NOTIF="$WORK/bin/create-notif"
 cat > "$CREATE_NOTIF" <<'CREATE_NOTIF_EOF'
 #!/bin/sh
 set -eu
-RUN_CMUX="/tmp/cmux-tui-smoke/bin/run-cmux"
+SELF_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+RUN_CMUX="$SELF_DIR/run-cmux"
 title="$1"
 body="$2"
 shift 2
@@ -192,7 +289,7 @@ fi
 if grep -q 'the external effect may have run before its outcome was recorded' "$err_file"; then
     rm -f "$err_file"
     existing="$("$RUN_CMUX" "$@" --json notification list 2>/dev/null || true)"
-    if printf '%s\n' "$existing" | grep -Fq "\"title\":\"$title\"" && printf '%s\n' "$existing" | grep -Fq "$body"; then
+    if printf '%s\n' "$existing" | grep -Fq -- "\"title\":\"$title\"" && printf '%s\n' "$existing" | grep -Fq -- "$body"; then
         exit 0
     fi
     exec "$RUN_CMUX" --quiet "$@" notification create --title "$title" --body "$body"
@@ -279,10 +376,9 @@ echo "STAGE1_TOOLS_AND_HOOKS_OK"
 
 STAGE="2/5-server-and-split"
 echo "=== [2/5] Start durable cmux-tui server (with remote-ws) and split panes ==="
-chmod og-w / 2>/dev/null || true
+prepare_state_dirs
 rm -rf /root/.local/state/cmux-smoke-rstate
-mkdir -p /root/.local/state/cmux-smoke-rstate
-chmod 0700 /root /root/.local /root/.local/state /root/.local/state/cmux-smoke-rstate
+mkdir -p -m 0700 /root/.local/state/cmux-smoke-rstate
 cmux-tui server start --session "$SESSION" \
     --remote \
     --remote-ws "127.0.0.1:7789" \
@@ -413,9 +509,10 @@ short_sha="$(printf '%.16s' "$expected_sha")"
 cat > "$WORK/codex-peer.sh" <<'CODEX_PEER'
 #!/bin/sh
 set -eu
-RUN_CMUX="/tmp/cmux-tui-smoke/bin/run-cmux"
-SEND_TERM_LINE="/tmp/cmux-tui-smoke/bin/send-term-line"
-CREATE_NOTIF="/tmp/cmux-tui-smoke/bin/create-notif"
+SELF_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+RUN_CMUX="$SELF_DIR/bin/run-cmux"
+SEND_TERM_LINE="$SELF_DIR/bin/send-term-line"
+CREATE_NOTIF="$SELF_DIR/bin/create-notif"
 printf '{"session_id":"starry-codex-01"}' | "$CMUX_TUI_HOOK" codex SessionStart >/dev/null
 printf 'CODEX_AGENT_%s\n' LISTENING
 
@@ -457,9 +554,10 @@ chmod 0755 "$WORK/codex-peer.sh"
 cat > "$WORK/claude-peer.sh" <<'CLAUDE_PEER'
 #!/bin/sh
 set -eu
-RUN_CMUX="/tmp/cmux-tui-smoke/bin/run-cmux"
-SEND_TERM_LINE="/tmp/cmux-tui-smoke/bin/send-term-line"
-CREATE_NOTIF="/tmp/cmux-tui-smoke/bin/create-notif"
+SELF_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+RUN_CMUX="$SELF_DIR/bin/run-cmux"
+SEND_TERM_LINE="$SELF_DIR/bin/send-term-line"
+CREATE_NOTIF="$SELF_DIR/bin/create-notif"
 expected_sha="$1"
 printf '{"session_id":"starry-claude-01"}' | "$CMUX_TUI_HOOK" claude SessionStart >/dev/null
 
@@ -546,16 +644,46 @@ post_detach_status="$("$RUN_CMUX" --session "$SESSION" --json server status)"
 printf '%s\n' "$post_detach_status" | grep -q '"status":"running"'
 
 # Verify native SSH session inspection over dropbear + dbclient.
+# Back up any pre-existing /root/.ssh and authorized_keys state before mutating
+# it so restore_authorized_keys() restores exact content and modes on any exit.
+if [ -d /root/.ssh ]; then
+    ORIG_SSH_DIR_EXISTED=1
+    ORIG_SSH_DIR_MODE="$(normalize_octal_mode "$(stat -c '%a' /root/.ssh 2>/dev/null || printf '0700')")"
+else
+    ORIG_SSH_DIR_EXISTED=0
+    ORIG_SSH_DIR_MODE=""
+fi
+if [ -e /root/.ssh/authorized_keys ] || [ -L /root/.ssh/authorized_keys ]; then
+    ORIG_AUTH_KEYS_EXISTED=1
+    if [ -L /root/.ssh/authorized_keys ]; then
+        ORIG_AUTH_KEYS_MODE=""
+    else
+        ORIG_AUTH_KEYS_MODE="$(normalize_octal_mode "$(stat -c '%a' /root/.ssh/authorized_keys 2>/dev/null || printf '0600')")"
+    fi
+    cp -af /root/.ssh/authorized_keys "$WORK/orig_authorized_keys"
+else
+    ORIG_AUTH_KEYS_EXISTED=0
+    ORIG_AUTH_KEYS_MODE=""
+fi
+AUTH_KEYS_MODIFIED=1
 mkdir -p /root/.ssh "$WORK/empty-ssh-home"
-chmod 0700 /root/.ssh
-if [ -f /root/.ssh/authorized_keys ]; then
-    cp -f /root/.ssh/authorized_keys "$WORK/orig_authorized_keys"
+chmod 0700 /root/.ssh "$WORK/empty-ssh-home"
+if [ -L /root/.ssh/authorized_keys ]; then
+    # Detach any symlink before appending so the symlink target is never mutated.
+    rm -f /root/.ssh/authorized_keys
+    if [ -f "$WORK/orig_authorized_keys" ]; then
+        (umask 077 && cat "$WORK/orig_authorized_keys" > /root/.ssh/authorized_keys)
+    fi
 fi
 dropbearkey -t ed25519 -f "$WORK/host_ed25519" >/dev/null 2>&1
 dropbearkey -t ed25519 -f "$WORK/client_ed25519" >/dev/null 2>&1
-dropbearkey -y -f "$WORK/client_ed25519" 2>/dev/null | grep '^ssh-ed25519 ' >> /root/.ssh/authorized_keys
+(
+    umask 077
+    dropbearkey -y -f "$WORK/client_ed25519" 2>/dev/null | grep '^ssh-ed25519 ' >> /root/.ssh/authorized_keys
+)
 chmod 0600 /root/.ssh/authorized_keys
-dropbear -E -p 2229 -r "$WORK/host_ed25519" -P /run/cmux-dropbear-2229.pid >"$WORK/dropbear.log" 2>&1
+rm -f /run/cmux-dropbear-2229.pid
+dropbear -E -p 127.0.0.1:2229 -r "$WORK/host_ed25519" -P /run/cmux-dropbear-2229.pid >"$WORK/dropbear.log" 2>&1
 
 db_ready=0
 db_i=0
@@ -576,21 +704,16 @@ test "$db_ready" -eq 1
 printf '%s\n' "$ssh_terms" | grep -q "$term_claude"
 printf '%s\n' "$ssh_terms" | grep -q "$term_codex"
 
-if [ -f "$WORK/orig_authorized_keys" ]; then
-    mv -f "$WORK/orig_authorized_keys" /root/.ssh/authorized_keys
-    chmod 0600 /root/.ssh/authorized_keys
-else
-    rm -f /root/.ssh/authorized_keys
-fi
+restore_authorized_keys
 if [ -f /run/cmux-dropbear-2229.pid ]; then
     kill "$(cat /run/cmux-dropbear-2229.pid)" 2>/dev/null || true
     rm -f /run/cmux-dropbear-2229.pid
 fi
 
 # Verify cmux-tui native remote-ws network bridge (Noise + WebSocket -> mapped local socket).
+prepare_state_dirs
 rm -rf /root/.local/state/cmux-smoke-cstate /root/.local/state/cmux-smoke-client.sock
-mkdir -p /root/.local/state/cmux-smoke-cstate
-chmod 0700 /root /root/.local /root/.local/state /root/.local/state/cmux-smoke-cstate
+mkdir -p -m 0700 /root/.local/state/cmux-smoke-cstate
 cmux-tui remote connect "ws://127.0.0.1:7789/v1/link" \
     --carrier \
     --headless \

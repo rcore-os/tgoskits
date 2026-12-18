@@ -94,7 +94,9 @@ cargo xtask starry app qemu \
 进入客户机 `root@starry:~#` 后，先在 `/root/.ssh/authorized_keys` 中配置允许接入的公钥并启动 `dropbear`，随后将 `--remote-ws` 仅绑定在客户机回环地址 `127.0.0.1:7788` 上，并通过 `cmux remote enroll create` 生成受权限保护的单次设备配对邀请码：
 
 ```sh
-mkdir -p -m 0700 /root/.ssh /root/.local/state/cmux-remote
+mkdir -p /root/.ssh /root/.local/state/cmux-remote
+chmod og-w / 2>/dev/null || true
+chmod 0700 /root /root/.ssh /root/.local /root/.local/state /root/.local/state/cmux-remote
 dropbearkey -t ed25519 -f /root/.ssh/dropbear_ed25519_host_key
 dropbear -r /root/.ssh/dropbear_ed25519_host_key -p 22
 
@@ -102,17 +104,20 @@ cmux agent hook install claude codex
 cmux server start --session starry \
   --remote --remote-ws 127.0.0.1:7788 \
   --remote-state-dir /root/.local/state/cmux-remote &
-cmux remote enroll create --session starry \
-  --state-dir /root/.local/state/cmux-remote > /root/cmux.invite
-chmod 0600 /root/cmux.invite
+until cmux --session starry server status >/dev/null 2>&1; do sleep 1; done
+(
+  umask 077
+  cmux remote enroll create --session starry \
+    --state-dir /root/.local/state/cmux-remote > /root/cmux.invite
+)
 ```
 
 在宿主机本地（直接访问 `127.0.0.1:2222`）或局域网另一台机器（通过宿主机 SSH 跳板 `-J <host-user>@<qemu-host>` 访问宿主机回环上的 `127.0.0.1:2222`）上，先通过已认证的客户机 SSH 会话建立本地回环端口转发并取回单次配对邀请文件，再凭邀请文件完成设备配对并挂载交互界面或导出本地控制套接字：
 
 ```bash
 # 本机直连示例（跨机器联调时在 ssh 命令中增加 -J <host-user>@<qemu-host> 跳板）
-ssh -p 2222 root@127.0.0.1 "cat /root/cmux.invite" > ~/.local/state/cmux-starry.invite
-chmod 0600 ~/.local/state/cmux-starry.invite
+mkdir -p -m 0700 ~/.local/state
+(umask 077 && ssh -p 2222 root@127.0.0.1 "cat /root/cmux.invite" > ~/.local/state/cmux-starry.invite)
 ssh -N -L 127.0.0.1:7788:127.0.0.1:7788 -p 2222 root@127.0.0.1 &
 
 # 凭邀请文件发起首次认证配对（如服务端处于审批模式，可在客户机执行 cmux remote enroll pending 与 approve <id> 确认）

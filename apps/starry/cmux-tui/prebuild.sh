@@ -412,17 +412,17 @@ fetch_alpine_index_https() {
 
     mkdir -p "$local_repo_root/$repo/$arch"
     if [[ "$force_refresh" -eq 1 || ! -s "$dest" ]]; then
-        local mirror ok=0
+        local mirror ok=0 tmp_dest="$dest.tmp.$$"
         while IFS= read -r mirror; do
-            rm -f "$dest.tmp"
-            if host_https_fetch "$mirror/$alpine_branch/$repo/$arch/APKINDEX.tar.gz" "$dest.tmp" 2>/dev/null \
-                && tar -tzf "$dest.tmp" APKINDEX >/dev/null 2>&1; then
-                mv -f "$dest.tmp" "$dest"
+            rm -f "$tmp_dest"
+            if host_https_fetch "$mirror/$alpine_branch/$repo/$arch/APKINDEX.tar.gz" "$tmp_dest" 2>/dev/null \
+                && tar -tzf "$tmp_dest" APKINDEX >/dev/null 2>&1; then
+                mv -f "$tmp_dest" "$dest"
                 ok=1
                 break
             fi
         done < <(alpine_https_mirrors)
-        rm -f "$dest.tmp"
+        rm -f "$tmp_dest"
         if [[ "$ok" -ne 1 ]]; then
             echo "error: failed to fetch HTTPS Alpine APKINDEX for ${alpine_branch}/${repo}/${arch}" >&2
             return 1
@@ -469,16 +469,16 @@ fetch_alpine_pkg_https() {
         return 0
     fi
     mkdir -p "$local_repo_root/$repo/$arch"
-    local mirror
+    local mirror tmp_dest="$dest.tmp.$$"
     while IFS= read -r mirror; do
-        rm -f "$dest.tmp"
-        if host_https_fetch "$mirror/$alpine_branch/$repo/$arch/${pkg}-${ver}.apk" "$dest.tmp" 2>/dev/null \
-            && [[ -s "$dest.tmp" ]]; then
-            mv -f "$dest.tmp" "$dest"
+        rm -f "$tmp_dest"
+        if host_https_fetch "$mirror/$alpine_branch/$repo/$arch/${pkg}-${ver}.apk" "$tmp_dest" 2>/dev/null \
+            && [[ -s "$tmp_dest" ]]; then
+            mv -f "$tmp_dest" "$dest"
             return 0
         fi
     done < <(alpine_https_mirrors)
-    rm -f "$dest.tmp"
+    rm -f "$tmp_dest"
     return 1
 }
 
@@ -886,11 +886,12 @@ compile_pty_attach_probe() {
         return 0
     fi
 
-    local cc=""
+    local cc="" tmp_probe="$probe_bin.tmp.$$"
+    rm -f "$tmp_probe"
     if cc="$(find_static_c_compiler)"; then
         "$cc" -static -O2 -Wall -Wextra -Werror \
             "$app_dir/tests/pty_attach_probe.c" \
-            -o "$probe_bin"
+            -o "$tmp_probe"
     else
         local linker sysroot gcc_dir
         linker="$(resolve_lld_linker)"
@@ -924,9 +925,10 @@ compile_pty_attach_probe() {
             --ld-path="$linker" \
             -static -O2 -Wall -Wextra -Werror \
             "$app_dir/tests/pty_attach_probe.c" \
-            -o "$probe_bin"
+            -o "$tmp_probe"
     fi
 
+    mv -f "$tmp_probe" "$probe_bin"
     sha256sum "$app_dir/tests/pty_attach_probe.c" | awk '{print $1}' > "$hash_file"
 }
 
