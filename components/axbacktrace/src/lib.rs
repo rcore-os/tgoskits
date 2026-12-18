@@ -1,3 +1,5 @@
+//! Zero-copy symbol maps, kernel symbol tables, and frame-pointer backtraces.
+
 #![no_std]
 
 #[cfg(test)]
@@ -71,10 +73,15 @@ const AXBT_ARCH_LOONGARCH64: u8 = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum MapArchitecture {
+    /// x86-64 architecture.
     X86_64      = AXBT_ARCH_X86_64,
+    /// AArch64 architecture.
     Aarch64     = AXBT_ARCH_AARCH64,
+    /// 64-bit RISC-V architecture.
     Riscv64     = AXBT_ARCH_RISCV64,
+    /// 32-bit RISC-V architecture.
     Riscv32     = AXBT_ARCH_RISCV32,
+    /// 64-bit LoongArch architecture.
     LoongArch64 = AXBT_ARCH_LOONGARCH64,
 }
 
@@ -113,19 +120,39 @@ impl MapArchitecture {
 /// Errors produced while validating an AXBT map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MapError {
+    /// Input bytes are shorter than the format header.
     TooShort,
+    /// Header magic does not match the expected map format.
     BadMagic,
-    UnsupportedVersion(u16),
-    UnsupportedArchitecture(u8),
+    /// Map format version is not supported by this crate.
+    UnsupportedVersion(
+        /// Version value read from the map header.
+        u16,
+    ),
+    /// Architecture tag is not recognized by this crate.
+    UnsupportedArchitecture(
+        /// Raw architecture tag read from the map header.
+        u8,
+    ),
+    /// Map header has an empty build identifier.
     InvalidBuildId,
+    /// Text range is empty, reversed, or not representable as `usize`.
     InvalidTextRange,
+    /// Map text range falls outside the running kernel's executable range.
     TextRangeMismatch,
+    /// Record or string counts are inconsistent with the input length.
     InvalidRecordCount,
+    /// A record has an invalid range or unsupported symbol kind.
     InvalidRecordRange,
+    /// Records are not sorted by nondecreasing start address.
     RecordsNotSorted,
+    /// String offset is out of bounds or lacks a terminating NUL.
     InvalidStringOffset,
+    /// A string referenced by a record is not valid UTF-8.
     InvalidUtf8,
+    /// Map architecture does not match the current target architecture.
     ArchitectureMismatch,
+    /// A symbol map is already installed or installation is in progress.
     AlreadyInstalled,
 }
 
@@ -165,8 +192,11 @@ struct SymbolMapLayout {
 /// One function and optional source location from a [`SymbolMap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Symbol<'a> {
+    /// Function symbol name.
     pub name: &'a str,
+    /// Source file recorded for the symbol, when available.
     pub file: Option<&'a str>,
+    /// Source line recorded for the symbol, when nonzero and available.
     pub line: Option<u32>,
 }
 
@@ -174,13 +204,21 @@ pub struct Symbol<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum KernelSymbolKind {
+    /// Global text symbol (`T`).
     TextGlobal     = b'T',
+    /// Local text symbol (`t`).
     TextLocal      = b't',
+    /// Global initialized-data symbol (`D`).
     DataGlobal     = b'D',
+    /// Local initialized-data symbol (`d`).
     DataLocal      = b'd',
+    /// Global zero-initialized-data symbol (`B`).
     BssGlobal      = b'B',
+    /// Local zero-initialized-data symbol (`b`).
     BssLocal       = b'b',
+    /// Global read-only-data symbol (`R`).
     ReadOnlyGlobal = b'R',
+    /// Local read-only-data symbol (`r`).
     ReadOnlyLocal  = b'r',
 }
 
@@ -199,6 +237,7 @@ impl KernelSymbolKind {
         })
     }
 
+    /// Returns the single-character `/proc/kallsyms` type code for this kind.
     pub const fn as_char(self) -> char {
         self as u8 as char
     }
@@ -222,8 +261,11 @@ pub struct KernelSymbolMap<'a> {
 /// One entry in a [`KernelSymbolMap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KernelSymbol<'a> {
+    /// Virtual address of the symbol.
     pub address: usize,
+    /// Symbol name.
     pub name: &'a str,
+    /// Linux-compatible symbol kind.
     pub kind: KernelSymbolKind,
 }
 
@@ -318,10 +360,12 @@ impl<'a> SymbolMap<'a> {
         Ok(map)
     }
 
+    /// Returns the architecture encoded in this map.
     pub const fn architecture(&self) -> MapArchitecture {
         self.architecture
     }
 
+    /// Returns the validated executable address range.
     pub const fn text_range(&self) -> Range<usize> {
         self.text_start as usize..self.text_end as usize
     }
@@ -331,10 +375,12 @@ impl<'a> SymbolMap<'a> {
         &self.bytes[self.build_id_offset..self.build_id_offset + self.build_id_len]
     }
 
+    /// Returns the number of validated function records.
     pub const fn len(&self) -> usize {
         self.record_count
     }
 
+    /// Returns whether this map contains no function records.
     pub const fn is_empty(&self) -> bool {
         self.record_count == 0
     }
@@ -534,22 +580,27 @@ impl<'a> KernelSymbolMap<'a> {
         Ok(map)
     }
 
+    /// Returns the architecture encoded in this kernel symbol map.
     pub const fn architecture(&self) -> MapArchitecture {
         self.architecture
     }
 
+    /// Returns the opaque build identifier carried by this map.
     pub fn build_id(&self) -> &'a [u8] {
         &self.bytes[self.build_id_offset..self.build_id_offset + self.build_id_len]
     }
 
+    /// Returns the number of kernel symbol records.
     pub const fn len(&self) -> usize {
         self.record_count
     }
 
+    /// Returns whether this kernel symbol map has no records.
     pub const fn is_empty(&self) -> bool {
         self.record_count == 0
     }
 
+    /// Returns the kernel symbol at `index`, or `None` when out of range.
     pub fn symbol_at(&self, index: usize) -> Option<KernelSymbol<'a>> {
         let record = self.raw_record(index)?;
         Some(KernelSymbol {
@@ -844,18 +895,22 @@ impl Frame {
     // Subtracting the minimum instruction size gives an address that falls
     // within the calling function for the target AXBT interval lookup.
     #[cfg(target_arch = "x86_64")]
+    /// Adjusts the return address for x86-64 interval lookup.
     pub fn adjust_ip(&self) -> usize {
         self.ip.wrapping_sub(1) // variable-length, 1 byte minimum
     }
     #[cfg(target_arch = "aarch64")]
+    /// Adjusts the return address for AArch64 interval lookup.
     pub fn adjust_ip(&self) -> usize {
         self.ip.wrapping_sub(4) // fixed 4-byte instructions
     }
     #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+    /// Adjusts the return address for RISC-V interval lookup.
     pub fn adjust_ip(&self) -> usize {
         self.ip.wrapping_sub(2) // C extension: 2-byte minimum
     }
     #[cfg(target_arch = "loongarch64")]
+    /// Adjusts the return address for LoongArch64 interval lookup.
     pub fn adjust_ip(&self) -> usize {
         self.ip.wrapping_sub(4) // fixed 4-byte instructions
     }

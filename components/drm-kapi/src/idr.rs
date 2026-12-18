@@ -22,8 +22,11 @@ static RADIX_SLOTS_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 /// next-free cursor. Oracle DWARF size 24, align 8.
 #[repr(C)]
 pub struct Idr {
+    /// Root of the indexed storage that maps IDs to entry pointers.
     pub idr_rt: RadixTreeRoot,
+    /// Base ID from which allocations begin in this IDR.
     pub idr_base: u32,
+    /// Cursor hint for the next cyclic ID allocation.
     pub idr_next: u32,
 }
 const _: [(); 24] = [(); core::mem::size_of::<Idr>()];
@@ -32,16 +35,22 @@ const _: [(); 16] = [(); core::mem::offset_of!(Idr, idr_base)];
 /// Linux `struct ida` embeds one `struct xarray` as its complete ABI.
 #[repr(C)]
 pub struct Ida {
+    /// XArray marking allocated IDs with non-null sentinel entries.
     pub xa: XArray,
 }
 
 const _: [(); 16] = [(); core::mem::size_of::<Ida>()];
 const _: [(); 0] = [(); core::mem::offset_of!(Ida, xa)];
 
+/// Initializes `ida` as an empty allocator of small non-negative IDs.
 pub fn ida_init(ida: &mut Ida) {
     xarray::xa_init_flags(&mut ida.xa, 0);
 }
 
+/// Releases all storage held by `ida`.
+///
+/// The caller must not allocate from or query `ida` again until [`ida_init`]
+/// has been called.
 pub fn ida_destroy(ida: &mut Ida) {
     xarray::xa_destroy(&mut ida.xa);
 }
@@ -73,6 +82,9 @@ pub fn ida_alloc_range(ida: &mut Ida, min: u32, max: u32, gfp: u32) -> i32 {
     status
 }
 
+/// Releases `id`, making it available for a later [`ida_alloc_range`].
+///
+/// Releasing an ID that is not allocated has no effect.
 pub fn ida_free(ida: &mut Ida, id: u32) {
     let _ = xarray::xa_erase_irq::<_, u8>(&mut ida.xa, id);
 }
@@ -385,6 +397,10 @@ pub unsafe extern "C" fn radix_tree_iter_delete(
     unsafe { radix_release_if_empty(root) };
 }
 
+/// Sentinel value that reserves an IDR slot without storing a real pointer.
+///
+/// Callers must not pass this value as a normal IDR entry because lookup code
+/// treats it as an empty reservation.
 pub const IDR_RESERVED_ENTRY: *mut c_void = usize::MAX as *mut c_void;
 
 /// Linux `idr_init_base()`.

@@ -25,13 +25,31 @@ pub trait OpenedFileIo: Send + Sync {
         Err(VfsError::OperationNotSupported)
     }
 
+    /// Returns the current logical length of the file in bytes.
     fn len(&self) -> VfsResult<u64>;
+    /// Returns whether the current logical length is zero.
     fn is_empty(&self) -> VfsResult<bool> {
         self.len().map(|len| len == 0)
     }
+    /// Returns node behavior flags that affect how I/O is dispatched.
     fn flags(&self) -> NodeFlags;
+    /// Reads up to `buf.len()` bytes starting at byte `offset`.
+    ///
+    /// Returns the number of bytes read, which may be less than requested.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
+    /// Writes up to `buf.len()` bytes starting at byte `offset`.
+    ///
+    /// Returns the number of bytes written, which may be less than requested.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
+    /// Returns the number of bytes written and the resulting end offset.
+    fn append(&self, _buf: &[u8]) -> VfsResult<(usize, u64)> {
+        Err(VfsError::InvalidInput)
+    }
+    /// Truncates or extends the file to `len` bytes.
+    fn set_len(&self, _len: u64) -> VfsResult<()> {
+        Err(VfsError::InvalidInput)
+    }
+    /// Flushes cached data, and metadata when `data_only` is false, to storage.
     fn sync(&self, data_only: bool) -> VfsResult<()>;
 }
 
@@ -66,7 +84,9 @@ pub enum FileBackend {
     Direct(Location),
     /// The opened handle has independent I/O, and the location supplies metadata.
     Opened {
+        /// Location used for metadata and permission checks.
         location: Location,
+        /// Positioned I/O implementation selected for this open handle.
         io: Arc<dyn OpenedFileIo>,
     },
 }
@@ -209,49 +229,51 @@ impl FileBackend {
     }
 
     /// Appends `src` to the end of the file. Returns `(bytes_written, new_end)`.
-    pub fn append(&self, mut src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
+    pub fn append(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
         match self {
             Self::Cached(cached) => cached
                 .append_with_completion(src, |written| Self::finish_cached_write(cached, written)),
-            Self::Opened { .. } => Err(VfsError::InvalidInput),
+            Self::Opened { io, .. } => Self::append_direct(io.as_ref(), src, |buf| io.append(buf)),
             Self::Direct(loc) => {
-                if loc.flags().contains(NodeFlags::PACKET) {
-                    let record = Self::stage_record(src)?;
-                    return loc.entry().as_file()?.append(&record);
-                }
-                let mut total = 0;
-                let mut end = loc.entry().as_file()?.len()?;
-                while src.remaining() > 0 {
-                    let chunk = src.remaining().min(ax_io::DEFAULT_BUF_SIZE);
-                    let written = match src
-                        .write_to(&mut ax_io::write_fn(|buf| {
-                            loc.entry()
-                                .as_file()
-                                .map_err(vfs_error_to_io_error)?
-                                .append(buf)
-                                .map_err(vfs_error_to_io_error)
-                                .map(|(n, offset)| {
-                                    end = offset;
-                                    n
-                                })
-                        }))
-                        .map_err(io_error_to_vfs_error)
-                    {
-                        Ok(written) => written,
-                        Err(VfsError::WouldBlock) if total > 0 => break,
-                        Err(err) => return Err(err),
-                    };
-                    if written == 0 {
-                        break;
-                    }
-                    total += written;
-                    if written < chunk {
-                        break;
-                    }
-                }
-                Ok((total, end))
+                let node = loc.entry().as_file()?;
+                Self::append_direct(loc, src, |buf| node.append(buf))
             }
         }
+    }
+
+    fn append_direct(
+        io: &dyn OpenedFileIo,
+        mut src: impl Read + IoBuf,
+        mut append: impl FnMut(&[u8]) -> VfsResult<(usize, u64)>,
+    ) -> VfsResult<(usize, u64)> {
+        if io.flags().contains(NodeFlags::PACKET) {
+            return append(&Self::stage_record(src)?);
+        }
+        let mut total = 0;
+        let mut end = io.len()?;
+        while src.remaining() > 0 {
+            let chunk = src.remaining().min(ax_io::DEFAULT_BUF_SIZE);
+            let written = match src
+                .write_to(&mut ax_io::write_fn(|buf| {
+                    append(buf)
+                        .map_err(vfs_error_to_io_error)
+                        .map(|(n, offset)| {
+                            end = offset;
+                            n
+                        })
+                }))
+                .map_err(io_error_to_vfs_error)
+            {
+                Ok(written) => written,
+                Err(VfsError::WouldBlock) if total > 0 => break,
+                Err(err) => return Err(err),
+            };
+            total += written;
+            if written < chunk {
+                break;
+            }
+        }
+        Ok((total, end))
     }
 
     fn finish_cached_write(cached: &CachedFile, written: usize) -> VfsResult<()> {
@@ -296,7 +318,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.set_len(len),
             Self::Direct(loc) => loc.entry().as_file()?.set_len(len),
-            Self::Opened { .. } => Err(VfsError::InvalidInput),
+            Self::Opened { io, .. } => io.set_len(len),
         }
     }
 

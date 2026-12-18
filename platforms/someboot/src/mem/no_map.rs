@@ -13,16 +13,27 @@ pub(super) const MAX_REGIONS: usize = 128;
 /// A malformed or unrepresentable boot memory exclusion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NoMapError {
+    /// The flattened device tree or its no-map reservation encoding is invalid.
     #[error("invalid FDT reservation encoding")]
     InvalidFdt,
+    /// The physical range is empty, reversed, or overflows the address space.
     #[error("invalid or overflowing physical memory range")]
     InvalidRange,
+    /// More page-exclusion regions were encountered than the bounded list holds.
     #[error("boot memory range capacity exceeded")]
     Capacity,
+    /// A required boot mapping intersects an FDT no-map region.
     #[error("required mapping overlaps FDT no-map pages: {start:#x}..{end:#x}")]
-    MappingConflict { start: usize, end: usize },
+    MappingConflict {
+        /// Inclusive start address of the conflicting mapping.
+        start: usize,
+        /// Exclusive end address of the conflicting mapping.
+        end: usize,
+    },
+    /// A boot mapping workspace is already owned by another operation.
     #[error("boot mapping workspace is already in use")]
     MappingPlanBusy,
+    /// A physical memory reservation or mapping policy could not be applied.
     #[error("failed to reserve physical memory")]
     ReservationConflict,
 }

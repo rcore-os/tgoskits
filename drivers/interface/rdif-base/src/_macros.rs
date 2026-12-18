@@ -7,19 +7,38 @@
 macro_rules! def_driver {
     ($name:ident, $tr:path) => {
         $crate::paste! {
+            #[doc = concat!(
+                "Module containing the type-erased `",
+                stringify!($name),
+                "` driver wrapper."
+            )]
             pub mod [<$name:lower>]{
                 use super::*;
+                #[doc = concat!(
+                    "Type-erased wrapper around a boxed implementation of `",
+                    stringify!($tr),
+                    "`."
+                )]
                 pub struct $name(alloc::boxed::Box<dyn $tr>);
 
                 impl $name {
+                    #[doc = concat!(
+                        "Wraps `driver` in a type-erased `",
+                        stringify!($name),
+                        "`."
+                    )]
                     pub fn new<T: $tr>(driver: T) -> Self {
                         Self(alloc::boxed::Box::new(driver))
                     }
 
+                    /// Returns a shared reference to the wrapped driver when its
+                    /// concrete type is `T`, or `None` otherwise.
                     pub fn typed_ref<T: $tr>(&self) -> Option<&T> {
                         self.raw_any()?.downcast_ref()
                     }
 
+                    /// Returns a mutable reference to the wrapped driver when its
+                    /// concrete type is `T`, or `None` otherwise.
                     pub fn typed_mut<T: $tr>(&mut self) -> Option<&mut T> {
                         self.raw_any_mut()?.downcast_mut()
                     }

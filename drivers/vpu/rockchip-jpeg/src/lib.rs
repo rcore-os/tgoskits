@@ -88,7 +88,11 @@ pub enum JpuError {
     DecodeTimeout,
     /// Hardware reported a decode error.
     #[error("JPEG hardware decode failed: {0}")]
-    Decode(#[source] DecodeError),
+    Decode(
+        /// Detailed error decoded from the hardware status register.
+        #[source]
+        DecodeError,
+    ),
 }
 
 /// Physical (or device-visible) base addresses for one decode.
@@ -276,13 +280,21 @@ impl<M: JpuMmio> JpuCore<M> {
 pub enum SelftestError {
     /// The JPEG header could not be parsed.
     #[error("self-test JPEG parsing failed: {0}")]
-    Parse(#[source] parser::ParseError),
+    Parse(
+        /// Parser error describing the rejected JPEG header.
+        #[source]
+        parser::ParseError,
+    ),
     /// A DMA buffer allocation failed.
     #[error("self-test DMA allocation failed")]
     Alloc,
     /// The hardware decode failed.
     #[error("self-test JPEG decode failed: {0}")]
-    Decode(#[source] JpuError),
+    Decode(
+        /// Engine error that caused the self-test decode to fail.
+        #[source]
+        JpuError,
+    ),
 }
 
 /// A probed RK3588 JPEG decoder device: the hardware engine plus a DMA

@@ -19,6 +19,8 @@ pub(crate) static mut FDT_ADDR: usize = 0;
 
 const MAX_FDT_SIZE: usize = 16 * 1024 * 1024;
 
+/// Returns a virtual pointer to the retained flattened device tree, if one was
+/// recorded by the platform.
 pub fn fdt_addr() -> Option<*mut u8> {
     let fdt_addr = unsafe { FDT_ADDR };
     if fdt_addr == 0 {
@@ -27,6 +29,8 @@ pub fn fdt_addr() -> Option<*mut u8> {
     Some(phys_to_virt(fdt_addr))
 }
 
+/// Returns the physical address of the retained flattened device tree, if one
+/// was recorded by the platform.
 pub fn fdt_addr_phys() -> Option<usize> {
     let fdt_addr = unsafe { FDT_ADDR };
     if fdt_addr == 0 {

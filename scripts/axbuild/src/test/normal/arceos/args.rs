@@ -46,6 +46,13 @@ pub struct ArgsTestQemu {
     /// Print the Rust, C, CPU or driver startup plan without building or starting a machine.
     #[arg(long, conflicts_with = "list")]
     pub plan: bool,
+    /// Pin QEMU test execution to the given host CPU indices on Linux (e.g. `0` or `0,1`)
+    #[arg(
+        long = "host-cpu-affinity",
+        value_name = "CPU_LIST",
+        value_delimiter = ','
+    )]
+    pub host_cpu_affinity: Vec<usize>,
     /// Removed: Rust tests are selected with `--test-case`.
     #[arg(
         short,
@@ -141,6 +148,7 @@ mod tests {
             test_case: None,
             list: false,
             plan: false,
+            host_cpu_affinity: Vec::new(),
             package: Vec::new(),
             only_rust: false,
             only_c: false,

@@ -59,8 +59,10 @@ pub struct DirectoryCursor {
 }
 
 impl DirectoryCursor {
+    /// Cursor positioned at the beginning of a directory.
     pub const START: Self = Self::new(0);
 
+    /// Creates a cursor with a visible `offset` and no continuation state.
     pub const fn new(offset: u64) -> Self {
         Self {
             offset,
@@ -69,6 +71,7 @@ impl DirectoryCursor {
         }
     }
 
+    /// Creates a cursor with a visible offset and backend-private continuation.
     pub const fn with_continuation(offset: u64, continuation: u64) -> Self {
         Self {
             offset,
@@ -91,14 +94,17 @@ impl DirectoryCursor {
         }
     }
 
+    /// Returns the visible directory position reported to callers.
     pub const fn offset(self) -> u64 {
         self.offset
     }
 
+    /// Returns the opaque backend continuation value.
     pub const fn continuation(self) -> u64 {
         self.continuation
     }
 
+    /// Returns the directory change attribute observed with this cursor, if any.
     pub const fn observed_change_attribute(self) -> Option<u64> {
         self.observed_change_attribute
     }
@@ -110,6 +116,7 @@ impl DirectoryCursor {
 /// filesystem may populate or discard this state before an operation commits
 /// its visible cursor.
 pub trait DirectoryReadState: Send {
+    /// Returns this state as [`Any`] so a backend can recover concrete state.
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
@@ -131,10 +138,15 @@ pub struct RenameOptions {
 }
 
 impl RenameOptions {
+    /// Replace an existing destination entry.
     pub const REPLACE: Self = Self::new(false, false, false);
+    /// Fail with [`VfsError::AlreadyExists`] if the destination exists.
     pub const NO_REPLACE: Self = Self::new(true, false, false);
+    /// Atomically exchange the source and destination entries.
     pub const EXCHANGE: Self = Self::new(false, true, false);
+    /// Replace the source with a whiteout marker after moving it.
     pub const WHITEOUT: Self = Self::new(false, false, true);
+    /// Create a whiteout at the source and fail if the destination exists.
     pub const WHITEOUT_NO_REPLACE: Self = Self::new(true, false, true);
 
     const fn new(no_replace: bool, exchange: bool, whiteout: bool) -> Self {
@@ -145,14 +157,17 @@ impl RenameOptions {
         }
     }
 
+    /// Returns whether an existing destination must fail the rename.
     pub const fn no_replace(self) -> bool {
         self.no_replace
     }
 
+    /// Returns whether source and destination should be exchanged atomically.
     pub const fn exchange(self) -> bool {
         self.exchange
     }
 
+    /// Returns whether a whiteout marker should be created at the source name.
     pub const fn whiteout(self) -> bool {
         self.whiteout
     }
@@ -167,16 +182,33 @@ impl Default for RenameOptions {
 /// Parameters that must be supplied when the directory entry is created.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CreateSpec<'a> {
+    /// Create an empty regular file.
     Regular,
+    /// Create an empty directory.
     Directory,
-    Symlink { target: &'a str },
+    /// Create a symbolic link pointing to `target`.
+    Symlink {
+        /// Literal symbolic-link target.
+        target: &'a str,
+    },
+    /// Create a named pipe.
     Fifo,
+    /// Create a socket inode.
     Socket,
-    CharacterDevice(DeviceId),
-    BlockDevice(DeviceId),
+    /// Create a character device.
+    CharacterDevice(
+        /// Device number assigned to the new character device.
+        DeviceId,
+    ),
+    /// Create a block device.
+    BlockDevice(
+        /// Device number assigned to the new block device.
+        DeviceId,
+    ),
 }
 
 impl CreateSpec<'_> {
+    /// Returns the [`NodeType`] represented by this creation specification.
     pub const fn node_type(self) -> NodeType {
         match self {
             Self::Regular => NodeType::RegularFile,
@@ -189,6 +221,7 @@ impl CreateSpec<'_> {
         }
     }
 
+    /// Returns the device identifier for device-node specifications.
     pub const fn device(self) -> Option<DeviceId> {
         match self {
             Self::CharacterDevice(device) | Self::BlockDevice(device) => Some(device),
@@ -200,12 +233,16 @@ impl CreateSpec<'_> {
 /// Initial DAC attributes associated with a new inode.
 #[derive(Clone, Copy, Debug)]
 pub struct CreateAttr {
+    /// Initial permission mode of the new inode.
     pub permission: NodePermission,
+    /// Owner user ID.
     pub uid: u32,
+    /// Owner group ID.
     pub gid: u32,
 }
 
 impl CreateAttr {
+    /// Creates initial ownership and permission attributes for a new inode.
     pub const fn new(permission: NodePermission, uid: u32, gid: u32) -> Self {
         Self {
             permission,
@@ -218,6 +255,7 @@ impl CreateAttr {
 /// Resolves folded names and aliases under namespace access. A missing
 /// name must map to the key that a successful creation would install.
 pub trait NativeNameResolver {
+    /// Maps `name` to the canonical namespace key for `access`.
     fn name_key(
         &self,
         access: crate::NamespaceAccess<'_>,
@@ -225,6 +263,7 @@ pub trait NativeNameResolver {
     ) -> VfsResult<NameKey>;
 }
 
+/// Filesystem operations for a directory node.
 pub trait DirNodeOps: NodeOps {
     /// Queries allocated mappings for a filesystem-backed directory inode.
     fn map_extents(
@@ -359,7 +398,9 @@ pub trait DirNodeOps: NodeOps {
 #[derive(Clone, Copy, Debug, Default)]
 pub enum OpenCreateKind {
     #[default]
+    /// Create a regular file when creating a missing entry.
     Regular,
+    /// Create a socket inode when creating a missing entry.
     Socket,
 }
 
@@ -372,6 +413,7 @@ impl From<OpenCreateKind> for CreateSpec<'static> {
     }
 }
 
+/// A directory node with cache state and an optional mountpoint attachment.
 pub struct DirNode {
     ops: Arc<dyn DirNodeOps>,
     cache: RawSpinLock<DirectoryCache>,
@@ -394,6 +436,7 @@ impl From<DirNode> for Arc<dyn NodeOps> {
 }
 
 impl DirNode {
+    /// Wraps `ops` with an empty dentry cache and no mountpoint.
     pub fn new(ops: Arc<dyn DirNodeOps>) -> Self {
         Self {
             this: None,
@@ -403,10 +446,14 @@ impl DirNode {
         }
     }
 
+    /// Returns the underlying directory operations object.
     pub fn inner(&self) -> &Arc<dyn DirNodeOps> {
         &self.ops
     }
 
+    /// Downcasts the directory operations to a concrete backend type.
+    ///
+    /// Returns [`VfsError::InvalidInput`] when the node is not an instance of `T`.
     pub fn downcast<T: DirNodeOps>(&self) -> VfsResult<Arc<T>> {
         self.ops
             .clone()
@@ -426,6 +473,7 @@ impl DirNode {
         self.lookup_from_origin_in(self.filesystem().domain().read_namespace().access(), name)
     }
 
+    /// Reads directory entries from `cursor` into `sink` and returns the count.
     pub fn read_dir(
         &self,
         cursor: DirectoryCursor,
@@ -523,10 +571,12 @@ impl DirNode {
         .status
     }
 
+    /// Returns the mountpoint associated with this directory, if any.
     pub fn mountpoint(&self) -> Option<Arc<Mountpoint>> {
         self.mountpoint.lock().clone()
     }
 
+    /// Returns whether this directory has an associated mountpoint.
     pub fn is_mountpoint(&self) -> bool {
         self.mountpoint.lock().is_some()
     }

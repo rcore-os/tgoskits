@@ -512,27 +512,21 @@ pub fn set_phys_cpu_sets(
         return Ok(());
     }
 
-    let cpu_nodes_info: Vec<_> = fdt
-        .iter_node_ids()
-        .filter_map(|node_id| {
-            let path = fdt.path_of(node_id);
-            let node_id_from_path = path
-                .strip_prefix("/cpus/cpu@")
-                .and_then(|id| id.split('/').next())
-                .and_then(|id| usize::from_str_radix(id, 16).ok())?;
-            let hardware_cpu_id = node_regs(fdt, node_id).first()?.address as usize;
+    let hardware_cpu_ids: Vec<_> = super::tree::cpu_nodes(fdt)
+        .filter_map(|(node, address)| {
+            let hardware_cpu_id = usize::try_from(address).ok()?;
             info!(
-                "CPU node: {}, node_id: 0x{:x}, hardware_cpu_id: 0x{:x}",
-                path, node_id_from_path, hardware_cpu_id
+                "CPU node: {}, hardware_cpu_id: {hardware_cpu_id:#x}",
+                fdt.path_of(node)
             );
-            Some((node_id_from_path, hardware_cpu_id))
+            Some(hardware_cpu_id)
         })
         .collect();
-    info!("Found {} host CPU nodes", cpu_nodes_info.len());
+    info!("Found {} host CPU nodes", hardware_cpu_ids.len());
 
     let (new_phys_cpu_sets, guest_phys_cpu_ids) = resolve_phys_cpu_sets(
         phys_cpu_ids,
-        &cpu_nodes_info,
+        &hardware_cpu_ids,
         host_cpu_count,
         policy.resolve_cpu_index,
     )?;
@@ -578,7 +572,7 @@ fn validate_phys_cpu_set(mask: usize, valid_masks: usize, host_cpu_count: usize)
 
 fn resolve_phys_cpu_sets(
     phys_cpu_ids: &[usize],
-    cpu_nodes: &[(usize, usize)],
+    hardware_cpu_ids: &[usize],
     host_cpu_count: usize,
     mut resolve_cpu_index: impl FnMut(usize) -> Option<usize>,
 ) -> AxVmResult<(Vec<usize>, Vec<usize>)> {
@@ -586,15 +580,13 @@ fn resolve_phys_cpu_sets(
     let mut guest_cpu_ids = Vec::with_capacity(phys_cpu_ids.len());
 
     for &phys_cpu_id in phys_cpu_ids {
-        let &(_, hardware_cpu_id) = cpu_nodes
-            .iter()
-            .find(|(node_id, _)| *node_id == phys_cpu_id)
-            .ok_or_else(|| {
-                ax_err_type!(
-                    InvalidInput,
-                    format!("physical CPU ID 0x{phys_cpu_id:x} is missing from the host FDT")
-                )
-            })?;
+        let hardware_cpu_id = phys_cpu_id;
+        if !hardware_cpu_ids.contains(&hardware_cpu_id) {
+            return Err(ax_err_type!(
+                InvalidInput,
+                format!("physical CPU ID {hardware_cpu_id:#x} is missing from the host FDT")
+            ));
+        }
         let logical_index = resolve_cpu_index(hardware_cpu_id).ok_or_else(|| {
             ax_err_type!(
                 InvalidInput,
@@ -991,6 +983,26 @@ mod tests {
         fdt.encode().as_ref().to_vec()
     }
 
+    fn set_test_interrupt_controller(node: &mut Node) {
+        let (compatible, cells) = if cfg!(target_arch = "aarch64") {
+            ("arm,gic-v3", 3)
+        } else {
+            ("riscv,plic0", 1)
+        };
+        node.set_property(super::super::tree::prop_string("compatible", compatible));
+        node.set_property(prop_u32("#interrupt-cells", cells));
+        #[cfg(target_arch = "riscv64")]
+        node.set_property(prop_u32("riscv,ndev", 1023));
+    }
+
+    fn test_external_interrupt(source: u32) -> Vec<u32> {
+        if cfg!(target_arch = "aarch64") {
+            vec![0, source, 4]
+        } else {
+            vec![source]
+        }
+    }
+
     fn fdt_with_pci_hosts_and_endpoint() -> Vec<u8> {
         let mut fdt = Fdt::new();
         let root = fdt.root_id();
@@ -1021,16 +1033,15 @@ mod tests {
         fdt.node_mut(intc)
             .unwrap()
             .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
+        set_test_interrupt_controller(fdt.node_mut(intc).unwrap());
         fdt.node_mut(intc)
             .unwrap()
             .set_property(prop_u32("phandle", 1));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(super::super::tree::prop_string("compatible", "riscv,plic0"));
+
         let soc = fdt.add_node(root, Node::new("soc"));
+        fdt.node_mut(soc)
+            .unwrap()
+            .set_property(prop_u32_list("ranges", &[]));
         let pci = fdt.add_node(soc, Node::new("pci@30000000"));
         fdt.node_mut(pci)
             .unwrap()
@@ -1044,7 +1055,7 @@ mod tests {
             .set_property(prop_u32("interrupt-parent", 1));
         fdt.node_mut(nvme)
             .unwrap()
-            .set_property(prop_u32_list("interrupts", &[11]));
+            .set_property(prop_u32_list("interrupts", &test_external_interrupt(11)));
         // A second host bridge on a window that does not touch the first one:
         // the baseline strip has to remove every bridge the guest does not name,
         // and touching windows would merge into a single reserved range. Its
@@ -1063,7 +1074,7 @@ mod tests {
             .set_property(prop_u32("interrupt-parent", 1));
         fdt.node_mut(ethernet)
             .unwrap()
-            .set_property(prop_u32_list("interrupts", &[12]));
+            .set_property(prop_u32_list("interrupts", &test_external_interrupt(12)));
         let virtio = fdt.add_node(soc, Node::new("virtio_mmio@10001000"));
         fdt.node_mut(virtio)
             .unwrap()
@@ -1073,7 +1084,7 @@ mod tests {
             .set_property(prop_u32("interrupt-parent", 1));
         fdt.node_mut(virtio)
             .unwrap()
-            .set_property(prop_u32_list("interrupts", &[11]));
+            .set_property(prop_u32_list("interrupts", &test_external_interrupt(11)));
         fdt.view_typed_mut(virtio)
             .unwrap()
             .set_regs(&[RegInfo::new(0x1000_1000, Some(0x1000))]);
@@ -1087,9 +1098,7 @@ mod tests {
         fdt.node_mut(intc)
             .unwrap()
             .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
+        set_test_interrupt_controller(fdt.node_mut(intc).unwrap());
         fdt.node_mut(intc)
             .unwrap()
             .set_property(prop_u32("phandle", 1));
@@ -1107,7 +1116,7 @@ mod tests {
                 .set_property(prop_u32("interrupt-parent", 1));
             fdt.node_mut(node)
                 .unwrap()
-                .set_property(prop_u32_list("interrupts", &[irq]));
+                .set_property(prop_u32_list("interrupts", &test_external_interrupt(irq)));
         }
 
         fdt.encode().as_ref().to_vec()
@@ -1131,9 +1140,7 @@ mod tests {
         fdt.node_mut(intc)
             .unwrap()
             .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
+        set_test_interrupt_controller(fdt.node_mut(intc).unwrap());
         fdt.node_mut(intc)
             .unwrap()
             .set_property(prop_u32("phandle", 1));
@@ -1151,7 +1158,7 @@ mod tests {
                 .set_property(prop_u32("interrupt-parent", 1));
             fdt.node_mut(node)
                 .unwrap()
-                .set_property(prop_u32_list("interrupts", &[irq]));
+                .set_property(prop_u32_list("interrupts", &test_external_interrupt(irq)));
             fdt.view_typed_mut(node)
                 .unwrap()
                 .set_regs(&[RegInfo::new(base, Some(0x100))]);
@@ -1181,9 +1188,7 @@ mod tests {
         fdt.node_mut(intc)
             .unwrap()
             .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
+        set_test_interrupt_controller(fdt.node_mut(intc).unwrap());
         fdt.node_mut(intc)
             .unwrap()
             .set_property(prop_u32("phandle", 1));
@@ -1198,6 +1203,9 @@ mod tests {
             fdt.node_mut(bus)
                 .unwrap()
                 .set_property(prop_u32("#size-cells", 2));
+            fdt.node_mut(bus)
+                .unwrap()
+                .set_property(prop_u32_list("ranges", &[]));
         }
 
         for (parent, name, base, irq) in [
@@ -1214,7 +1222,7 @@ mod tests {
                 .set_property(prop_u32("interrupt-parent", 1));
             fdt.node_mut(node)
                 .unwrap()
-                .set_property(prop_u32_list("interrupts", &[irq]));
+                .set_property(prop_u32_list("interrupts", &test_external_interrupt(irq)));
             fdt.view_typed_mut(node)
                 .unwrap()
                 .set_regs(&[RegInfo::new(base, Some(0x100))]);
@@ -1244,9 +1252,7 @@ mod tests {
         fdt.node_mut(intc)
             .unwrap()
             .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
+        set_test_interrupt_controller(fdt.node_mut(intc).unwrap());
         fdt.node_mut(intc)
             .unwrap()
             .set_property(prop_u32("phandle", 1));
@@ -1265,7 +1271,7 @@ mod tests {
                 .set_property(prop_u32("interrupt-parent", 1));
             fdt.node_mut(node)
                 .unwrap()
-                .set_property(prop_u32_list("interrupts", &[irq]));
+                .set_property(prop_u32_list("interrupts", &test_external_interrupt(irq)));
             fdt.view_typed_mut(node)
                 .unwrap()
                 .set_regs(&[RegInfo::new(base, Some(0x1000))]);
@@ -1331,7 +1337,7 @@ mod tests {
 
     #[test]
     fn phys_cpu_set_uses_runtime_logical_index_instead_of_fdt_order() {
-        let cpu_nodes = [(0, 0), (1, 1), (2, 2), (3, 3)];
+        let cpu_nodes = [0, 1, 2, 3];
         let runtime_indices_by_hardware_id = [1, 2, 3, 0];
 
         let (cpu_sets, guest_cpu_ids) =
@@ -1346,7 +1352,7 @@ mod tests {
 
     #[test]
     fn phys_cpu_set_rejects_cpu_missing_from_runtime_topology() {
-        let error = resolve_phys_cpu_sets(&[3], &[(3, 3)], 4, |_| None).unwrap_err();
+        let error = resolve_phys_cpu_sets(&[3], &[3], 4, |_| None).unwrap_err();
 
         assert!(
             error
@@ -1357,9 +1363,8 @@ mod tests {
 
     #[test]
     fn phys_cpu_set_rejects_logical_index_outside_affinity_mask() {
-        let error =
-            resolve_phys_cpu_sets(&[3], &[(3, 3)], usize::MAX, |_| Some(usize::BITS as usize))
-                .unwrap_err();
+        let error = resolve_phys_cpu_sets(&[3], &[3], usize::MAX, |_| Some(usize::BITS as usize))
+            .unwrap_err();
 
         assert!(
             error
@@ -1370,7 +1375,7 @@ mod tests {
 
     #[test]
     fn phys_cpu_set_rejects_logical_index_outside_usable_host_cpus() {
-        let error = resolve_phys_cpu_sets(&[3], &[(3, 3)], 4, |_| Some(4)).unwrap_err();
+        let error = resolve_phys_cpu_sets(&[3], &[3], 4, |_| Some(4)).unwrap_err();
 
         assert!(error.to_string().contains("outside the 4 usable host CPUs"));
     }

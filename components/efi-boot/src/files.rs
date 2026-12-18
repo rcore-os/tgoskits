@@ -12,8 +12,11 @@ use uefi::{
 /// A loaded image's device path could not be represented as an EFI file name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImagePathError {
+    /// The loaded image has no file path or no non-empty file-path nodes.
     Missing,
+    /// Caller storage cannot hold the full path or a path node is empty.
     BufferTooSmall,
+    /// A path node lacks a NUL terminator or cannot form a valid UTF-16 string.
     Invalid,
 }
 

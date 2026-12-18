@@ -19,54 +19,78 @@ pub enum AxVmError {
     /// Allocation-free hardware failure carried out of a CPU-bound scope.
     #[error("virtualization operation {operation} failed: {source}")]
     Backend {
+        /// Name of the CPU-bound virtualization operation that failed.
         operation: &'static str,
+        /// Allocation-free backend error preserving hardware-specific facts.
         source: axvm_types::VmBackendError,
     },
     /// Carries native GIC facts out of a hardware binding without formatting.
     #[cfg(target_arch = "aarch64")]
     #[error("virtual interrupt operation {operation} failed: {source}")]
     InterruptController {
+        /// Name of the virtual interrupt operation that failed.
         operation: &'static str,
+        /// Native GIC error preserved without formatting.
         source: arm_vgic::VgicError,
     },
     /// A vCPU transition was rejected without formatting in a pinned scope.
     #[error("invalid vCPU state: expected {expected:?}, observed {actual:?}")]
     VcpuState {
+        /// State required for the requested transition.
         expected: crate::VmVcpuState,
+        /// State observed when the transition was attempted.
         actual: crate::VmVcpuState,
     },
     /// The operation belongs to an execution period that has retired.
     #[error("stale VM run {expected:?}; current run is {current:?}")]
     StaleRun {
+        /// Run whose state the operation expected to observe.
         expected: crate::RunId,
+        /// Most recently started run, or `None` if no run has started.
         current: Option<crate::RunId>,
     },
     /// The control endpoint no longer admits commands for this instance.
     #[error("VM {vm:?} command entry is closed")]
-    EntryClosed { vm: crate::VmKey },
+    EntryClosed {
+        /// Identity of the VM whose command endpoint is closed.
+        vm: crate::VmKey,
+    },
     /// The command owner exited before publishing a final result.
     #[error("VM operation {operation:?} was cancelled")]
-    OperationCancelled { operation: crate::OperationId },
+    OperationCancelled {
+        /// Identifier of the operation that did not complete.
+        operation: crate::OperationId,
+    },
     /// The VM configuration is internally inconsistent or malformed.
     #[error("invalid VM configuration: {detail}")]
-    InvalidConfig { detail: String },
+    InvalidConfig {
+        /// Diagnostic describing the malformed or inconsistent configuration.
+        detail: String,
+    },
     /// An operation received an invalid argument.
     #[error("invalid input for {operation}: {detail}")]
     InvalidInput {
+        /// Operation that rejected its input.
         operation: &'static str,
+        /// Diagnostic explaining why the argument is invalid.
         detail: String,
     },
     /// Runtime state does not allow the requested operation.
     #[error("invalid state for {operation}: {detail}")]
     InvalidState {
+        /// Operation that could not run in the current state.
         operation: &'static str,
+        /// Diagnostic describing the conflicting runtime state.
         detail: String,
     },
     /// A lifecycle transition is not valid.
     #[error("invalid VM lifecycle transition during {operation}: {from:?} -> {to:?}")]
     InvalidTransition {
+        /// Lifecycle state before the rejected transition.
         from: VmStatus,
+        /// Requested target lifecycle state.
         to: VmStatus,
+        /// Lifecycle operation that requested the transition.
         operation: &'static str,
     },
     /// A lifecycle operation failed and its compensating cleanup also failed.
@@ -74,71 +98,101 @@ pub enum AxVmError {
         "VM lifecycle operation {operation} failed: {primary}; rollback also failed: {rollback}"
     )]
     LifecycleRollback {
+        /// Lifecycle operation that failed and required rollback.
         operation: &'static str,
+        /// Formatted error from the original operation failure.
         primary: String,
+        /// Formatted error from the compensating cleanup attempt.
         rollback: String,
     },
     /// No registered VM has the requested identifier.
     #[error("VM {vm_id} was not found")]
-    VmNotFound { vm_id: VMId },
+    VmNotFound {
+        /// Numeric VM identifier that is not registered.
+        vm_id: VMId,
+    },
     /// A required VM resource is unavailable.
     #[error("VM resource {resource} is unavailable: {detail}")]
     ResourceUnavailable {
+        /// Kind or name of the missing VM resource.
         resource: &'static str,
+        /// Context identifying why the resource cannot be provided.
         detail: String,
     },
     /// A VM resource conflicts with an existing resource.
     #[error("VM resource {resource} conflicts: {detail}")]
     ResourceConflict {
+        /// Kind or name of the conflicting VM resource.
         resource: &'static str,
+        /// Context describing the conflicting owner or range.
         detail: String,
     },
     /// A physical device is permanently owned by the host.
     #[error("physical device {path} is a host-owned device")]
-    HostOwnedDevice { path: String },
+    HostOwnedDevice {
+        /// Device path or identifier permanently owned by the host.
+        path: String,
+    },
     /// The requested operation is not implemented by this host or backend.
     #[error("unsupported VM operation {operation}: {detail}")]
     Unsupported {
+        /// Operation not supported by the selected host or backend.
         operation: &'static str,
+        /// Context describing the unsupported capability.
         detail: String,
     },
     /// Host memory allocation failed.
     #[error("out of memory while {operation}")]
-    OutOfMemory { operation: &'static str },
+    OutOfMemory {
+        /// Operation whose host allocation failed.
+        operation: &'static str,
+    },
     /// Guest boot preparation or image loading failed.
     #[error("guest boot operation {operation} failed: {detail}")]
     Boot {
+        /// Guest boot preparation or image-loading step that failed.
         operation: &'static str,
+        /// Diagnostic from image loading or boot planning.
         detail: String,
     },
     /// Guest memory or nested-paging work failed.
     #[error("VM memory operation {operation} failed: {detail}")]
     Memory {
+        /// Guest memory or nested-paging operation that failed.
         operation: &'static str,
+        /// Diagnostic from the mapping or memory backend.
         detail: String,
     },
     /// Virtual-device setup or emulation failed.
     #[error("VM device operation {operation} failed: {detail}")]
     Device {
+        /// Virtual-device setup or emulation step that failed.
         operation: &'static str,
+        /// Diagnostic from the device runtime or backend.
         detail: String,
     },
     /// A virtual CPU operation failed.
     #[error("vCPU operation {operation} failed: {detail}")]
     Vcpu {
+        /// Virtual CPU setup, entry, or exit step that failed.
         operation: &'static str,
+        /// Diagnostic from the architecture vCPU backend.
         detail: String,
     },
     /// Interrupt routing or injection failed.
     #[error("VM interrupt operation {operation} failed: {detail}")]
     Interrupt {
+        /// Interrupt routing, delivery, or teardown step that failed.
         operation: &'static str,
+        /// Diagnostic from the interrupt controller or routing layer.
         detail: String,
     },
     /// A host capability used by AxVM failed.
     #[error("host operation {operation} failed: {detail}")]
     Host {
+        /// Host capability operation that failed.
         operation: &'static str,
+        /// Diagnostic from the host adapter.
         detail: String,
     },
     /// Deterministic virtual-device resource planning failed.

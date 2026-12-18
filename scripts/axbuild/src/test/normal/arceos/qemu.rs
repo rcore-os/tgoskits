@@ -98,7 +98,27 @@ pub(crate) async fn prepare_resolved_qemu_cases(
             configure(&mut qemu, case.feature.as_deref());
         }
         qemu_test::apply_timeout_scale(&mut qemu);
+        crate::axvisor::guest_build::prepare_with_env(
+            &mut arceos.app,
+            &case.case.qemu_config_path,
+            &[("AXBUILD_ARCH", request.arch.clone())],
+        )
+        .await?;
+        qemu_test::prepare_host_initramfs(
+            arceos.app.workspace_root(),
+            arceos.app.target_dir(),
+            &case.case.case_dir,
+            &request.arch,
+            &mut qemu,
+        )?;
         rootfs::prepare_default_qemu_fat32_rootfs(arceos.app.workspace_root(), &qemu)?;
+        rootfs::ensure_managed_qemu_rootfs_images(
+            arceos.app.workspace_root(),
+            arceos.app.target_dir(),
+            &request.arch,
+            &qemu,
+        )
+        .await?;
         rootfs::isolate_qemu_test_rootfs(&mut qemu)?;
         prepared.push(PreparedArceosQemuCase {
             case,

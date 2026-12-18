@@ -10,14 +10,20 @@
 use core::{ffi::c_void, mem::size_of};
 
 #[repr(C)]
+/// Address union discriminated by the accompanying `IosysMap::is_iomem` flag.
 pub union IosysMapAnon0 {
+    /// I/O-memory mapping address, valid when `is_iomem` is true.
     pub vaddr_iomem: *mut c_void,
+    /// Ordinary kernel virtual address, valid when `is_iomem` is false.
     pub vaddr: *mut c_void,
 }
 
 #[repr(C)]
+/// Descriptor for a buffer that may reside in system RAM or I/O memory.
 pub struct IosysMap {
+    /// Memory address whose interpretation depends on `is_iomem`.
     pub _anon_0: IosysMapAnon0,
+    /// Whether `_anon_0.vaddr_iomem` is valid instead of `_anon_0.vaddr`.
     pub is_iomem: bool,
 }
 

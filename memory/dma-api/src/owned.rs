@@ -7,11 +7,14 @@ use crate::{
 /// One device-visible DMA segment owned by a prepared request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DmaSegment {
+    /// Device-visible starting address of this contiguous segment.
     pub addr: DmaAddr,
+    /// Non-zero length of the segment in bytes.
     pub len: NonZeroUsize,
 }
 
 impl DmaSegment {
+    /// Creates a contiguous DMA segment with a non-zero length.
     pub const fn new(addr: DmaAddr, len: NonZeroUsize) -> Self {
         Self { addr, len }
     }
@@ -25,6 +28,11 @@ pub struct CpuDmaBuffer {
 }
 
 impl CpuDmaBuffer {
+    /// Allocates a zero-initialized contiguous byte buffer of `len` bytes.
+    ///
+    /// `align` is promoted to at least one byte. The resulting buffer is
+    /// guaranteed to be non-empty and remains CPU-owned until
+    /// [`Self::prepare_for_device`] is called.
     pub fn new_zero(
         device: &DeviceDma,
         len: NonZeroUsize,
@@ -36,6 +44,11 @@ impl CpuDmaBuffer {
         Ok(Self::from_contiguous(backing))
     }
 
+    /// Wraps an existing non-empty contiguous byte array as a CPU-owned buffer.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `backing` is empty.
     pub fn from_contiguous(backing: ContiguousArray<u8>) -> Self {
         assert!(
             !backing.is_empty(),
@@ -50,43 +63,54 @@ impl CpuDmaBuffer {
         }
     }
 
+    /// Returns the buffer length in bytes.
     pub fn len(&self) -> NonZeroUsize {
         NonZeroUsize::new(self.backing.bytes_len())
             .expect("CpuDmaBuffer never owns zero-sized backing")
     }
 
+    /// Always returns `false`; a `CpuDmaBuffer` cannot be empty.
     pub fn is_empty(&self) -> bool {
         false
     }
 
+    /// Returns the transfer direction fixed for this buffer.
     pub const fn direction(&self) -> DmaDirection {
         self.direction
     }
 
+    /// Returns the address domain of the bound DMA device.
     pub const fn domain_id(&self) -> DmaDomainId {
         self.domain
     }
 
+    /// Returns the device's cache-coherency property.
     pub fn coherency(&self) -> DmaCoherency {
         self.backing.coherency()
     }
 
+    /// Returns the CPU-visible base pointer.
     pub fn cpu_ptr(&self) -> NonNull<u8> {
         self.backing.as_ptr()
     }
 
+    /// Returns the device-visible base address.
     pub fn dma_addr(&self) -> DmaAddr {
         self.backing.dma_addr()
     }
 
+    /// Returns this buffer as one contiguous DMA segment.
     pub fn segment(&self) -> DmaSegment {
         DmaSegment::new(self.dma_addr(), self.len())
     }
 
+    /// Borrows the buffer as a CPU-visible byte slice.
     pub fn as_slice_cpu(&self) -> &[u8] {
         self.backing.as_slice_cpu()
     }
 
+    /// Borrows the buffer as a mutable CPU-visible byte slice.
+    ///
     /// # Safety
     ///
     /// The caller must ensure no device can access this buffer while the
@@ -95,10 +119,16 @@ impl CpuDmaBuffer {
         unsafe { self.backing.as_mut_slice_cpu() }
     }
 
+    /// Copies `src` into the leading bytes of the buffer on the CPU.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `src` is longer than the buffer.
     pub fn copy_from_slice_cpu(&mut self, src: &[u8]) {
         self.backing.copy_from_slice_cpu(src);
     }
 
+    /// Prepares the full buffer for device access and marks it as prepared.
     pub fn prepare_for_device(self) -> PreparedDma {
         self.backing.prepare_for_device(0..self.backing.bytes_len());
         PreparedDma { buffer: self }
@@ -111,38 +141,50 @@ pub struct PreparedDma {
 }
 
 impl PreparedDma {
+    /// Returns the prepared buffer length in bytes.
     pub fn len(&self) -> NonZeroUsize {
         self.buffer.len()
     }
 
+    /// Returns the transfer direction fixed for this buffer.
     pub const fn direction(&self) -> DmaDirection {
         self.buffer.direction()
     }
 
+    /// Returns the address domain of the bound DMA device.
     pub const fn domain_id(&self) -> DmaDomainId {
         self.buffer.domain_id()
     }
 
+    /// Returns the device's cache-coherency property.
     pub fn coherency(&self) -> DmaCoherency {
         self.buffer.coherency()
     }
 
+    /// Returns the CPU-visible base pointer.
     pub fn cpu_ptr(&self) -> NonNull<u8> {
         self.buffer.cpu_ptr()
     }
 
+    /// Returns the device-visible base address.
     pub fn dma_addr(&self) -> DmaAddr {
         self.buffer.dma_addr()
     }
 
+    /// Returns the prepared buffer as one contiguous DMA segment.
     pub fn segment(&self) -> DmaSegment {
         self.buffer.segment()
     }
 
+    /// Returns the prepared buffer's segment list.
+    ///
+    /// A contiguous buffer always produces a single segment.
     pub fn segments(&self) -> [DmaSegment; 1] {
         [self.segment()]
     }
 
+    /// Returns ownership to the CPU side without treating the buffer as
+    /// submitted to hardware.
     pub fn into_cpu_buffer(self) -> CpuDmaBuffer {
         self.buffer
     }
@@ -165,6 +207,8 @@ impl PreparedDma {
         }
     }
 
+    /// Transfers the prepared buffer into hardware-owned state.
+    ///
     /// # Safety
     ///
     /// The caller must start hardware ownership using this prepared backing
@@ -186,34 +230,43 @@ pub struct InFlightDma {
 }
 
 impl InFlightDma {
+    /// Returns the buffer length in bytes.
     pub fn len(&self) -> NonZeroUsize {
         self.prepared.len()
     }
 
+    /// Returns the transfer direction fixed for this buffer.
     pub fn direction(&self) -> DmaDirection {
         self.prepared.direction()
     }
 
+    /// Returns the address domain of the bound DMA device.
     pub fn domain_id(&self) -> DmaDomainId {
         self.prepared.domain_id()
     }
 
+    /// Returns the device's cache-coherency property.
     pub fn coherency(&self) -> DmaCoherency {
         self.prepared.coherency()
     }
 
+    /// Returns the CPU-visible base pointer while hardware owns the buffer.
     pub fn cpu_ptr(&self) -> NonNull<u8> {
         self.prepared.cpu_ptr()
     }
 
+    /// Returns the device-visible base address while hardware owns the buffer.
     pub fn dma_addr(&self) -> DmaAddr {
         self.prepared.dma_addr()
     }
 
+    /// Returns the in-flight buffer as one contiguous DMA segment.
     pub fn segment(&self) -> DmaSegment {
         self.prepared.segment()
     }
 
+    /// Returns the buffer to CPU ownership after hardware has been quiesced.
+    ///
     /// # Safety
     ///
     /// The caller must have stopped DMA bus-master access and any command/data
@@ -234,6 +287,7 @@ impl InFlightDma {
         }
     }
 
+    /// Moves the buffer into explicit quarantine so it cannot be recycled.
     pub fn quarantine(mut self) -> QuarantinedDma {
         let prepared = unsafe { ManuallyDrop::take(&mut self.prepared) };
         QuarantinedDma {
@@ -248,20 +302,28 @@ pub struct CompletedDma {
 }
 
 impl CompletedDma {
+    /// Returns the completed buffer length in bytes.
     pub fn len(&self) -> NonZeroUsize {
         self.buffer.len()
     }
 
+    /// Returns the transfer direction fixed for this buffer.
     pub const fn direction(&self) -> DmaDirection {
         self.buffer.direction()
     }
 
+    /// Copies the leading bytes of the completed buffer into `dst`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `dst` is longer than the buffer.
     pub fn copy_to_slice_cpu(&self, dst: &mut [u8]) {
         self.buffer
             .backing
             .read_with_cpu(dst.len(), |src| dst.copy_from_slice(src));
     }
 
+    /// Returns the completed buffer to CPU-owned state.
     pub fn into_cpu_buffer(self) -> CpuDmaBuffer {
         self.buffer
     }
@@ -276,10 +338,12 @@ pub struct QuarantinedDma {
 }
 
 impl QuarantinedDma {
+    /// Returns the quarantined buffer length for accounting.
     pub fn len(&self) -> NonZeroUsize {
         self.prepared.len()
     }
 
+    /// Returns the address domain of the quarantined buffer.
     pub fn domain_id(&self) -> DmaDomainId {
         self.prepared.domain_id()
     }

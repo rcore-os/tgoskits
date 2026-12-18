@@ -14,10 +14,14 @@ use crate::{
 const RKNPU_MEM_CACHEABLE: u32 = 1 << 1;
 const RKNPU_MEM_WRITE_COMBINE: u32 = 1 << 2;
 
+/// Cache policy decoded from a GEM allocation's user flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GemCachePolicy {
+    /// Do not maintain CPU caches for the buffer.
     NonCacheable,
+    /// Keep the buffer CPU-cacheable and synchronize explicitly.
     Cacheable,
+    /// Map the buffer with write-combining enabled.
     WriteCombine,
 }
 
@@ -33,12 +37,18 @@ impl GemCachePolicy {
     }
 }
 
+/// Resolved CPU and device view of one GEM handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GemBufferInfo {
+    /// CPU-visible virtual base address of the buffer.
     pub obj_addr: usize,
+    /// Device-visible DMA or physical base address of the buffer.
     pub dma_addr: u64,
+    /// Buffer length in bytes.
     pub size: usize,
+    /// User-supplied RKNPU memory flags.
     pub flags: u32,
+    /// Cache policy decoded from `flags`.
     pub cache_policy: GemCachePolicy,
 }
 
@@ -162,6 +172,7 @@ enum GemBuffer {
     Imported(ImportedBuffer),
 }
 
+/// Device-wide registry of owned and imported GEM buffers.
 pub struct GemPool {
     dma: DeviceDma,
     pool: BTreeMap<u32, GemBuffer>,
@@ -170,6 +181,7 @@ pub struct GemPool {
 }
 
 impl GemPool {
+    /// Creates an empty GEM pool backed by `dma` with per-device quotas.
     pub fn new(dma: DeviceDma) -> Self {
         GemPool {
             dma,
@@ -267,6 +279,9 @@ impl GemPool {
         handle
     }
 
+    /// Looks up `handle` and returns its addresses, size, flags, and cache policy.
+    ///
+    /// Returns `None` when the handle is not registered or has been destroyed.
     pub fn get_buffer_info(&self, handle: u32) -> Option<GemBufferInfo> {
         self.pool.get(&handle).map(|buffer| match buffer {
             GemBuffer::Owned { data, flags } => GemBufferInfo {
@@ -308,6 +323,15 @@ impl GemPool {
             .map(|info| (info.obj_addr, info.size))
     }
 
+    /// Synchronizes a byte range of the GEM buffer containing `args.obj_addr`.
+    ///
+    /// `args.offset` is added to the offset of `args.obj_addr` within its
+    /// buffer. A zero `args.size` selects the remainder of that buffer. Flag
+    /// bit 0 prepares the range for device access and bit 1 completes device
+    /// writes for CPU access; imported buffers are coherent and require no
+    /// cache maintenance. Returns [`RknpuError::InvalidHandle`] when no buffer
+    /// contains `args.obj_addr`, or [`RknpuError::InvalidParameter`] for owned
+    /// buffers when the resolved range is out of bounds.
     pub fn sync(&mut self, args: &mut RknpuMemSync) -> Result<(), RknpuError> {
         const RKNPU_MEM_SYNC_TO_DEVICE: u32 = 1 << 0;
         const RKNPU_MEM_SYNC_FROM_DEVICE: u32 = 1 << 1;
@@ -364,10 +388,17 @@ impl GemPool {
         Err(RknpuError::InvalidHandle)
     }
 
+    /// Removes `handle` from the pool; destroying an unknown handle is a no-op.
+    ///
+    /// Owned backing remains alive while a mapping or retainer still pins it.
     pub fn destroy(&mut self, handle: u32) {
         self.pool.remove(&handle);
     }
 
+    /// Prepares every owned GEM buffer for device access.
+    ///
+    /// Imported coherent buffers are left unchanged. The current implementation
+    /// cannot fail and returns `Ok(())`.
     pub fn comfirm_write_all(&mut self) -> Result<(), RknpuError> {
         for buffer in self.pool.values_mut() {
             if let GemBuffer::Owned { data, .. } = buffer {
@@ -377,6 +408,10 @@ impl GemPool {
         Ok(())
     }
 
+    /// Completes device writes for every owned GEM buffer before CPU reads.
+    ///
+    /// Imported coherent buffers are left unchanged. The current implementation
+    /// cannot fail and returns `Ok(())`.
     pub fn prepare_read_all(&mut self) -> Result<(), RknpuError> {
         for buffer in self.pool.values_mut() {
             if let GemBuffer::Owned { data, .. } = buffer {

@@ -20,18 +20,31 @@ use drm_kapi::{
 use crate::drm_device_types::DrmDevice;
 
 #[repr(C, align(8))]
+/// Authentication and lease state for a DRM master on one device.
 pub struct DrmMaster {
+    /// Reference count controlling the lifetime of this master object.
     pub refcount: Kref,
+    /// DRM device controlled by this master.
     pub dev: *mut DrmDevice,
+    /// NUL-terminated unique master token used for authentication.
     pub unique: *mut c_char,
+    /// Length in bytes of the `unique` token.
     pub unique_len: i32,
+    /// IDR mapping authentication magic values to open DRM files.
     pub magic_map: Idr,
+    /// Opaque driver-owned state associated with the master.
     pub driver_priv: *mut c_void,
+    /// Lessor master that granted this master its lease, or null if unleased.
     pub lessor: *mut DrmMaster,
+    /// Lease identifier assigned by `lessor`, or zero for a non-lessee master.
     pub lessee_id: i32,
+    /// List node linking this master into its lessor's `lessees` list.
     pub lessee_list: ListHead,
+    /// List of lessee masters that this master has leased resources to.
     pub lessees: ListHead,
+    /// IDR mapping leased object IDs to their lessee masters.
     pub leases: Idr,
+    /// IDR mapping lease IDs to lessee masters.
     pub lessee_idr: Idr,
 }
 

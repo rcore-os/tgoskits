@@ -12,7 +12,9 @@ pub type TaskEntry = Box<dyn FnOnce() + Send + 'static>;
 /// Supported Linux scheduling classes requested by KAPI worker wrappers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TaskSchedulingPolicy {
+    /// Normal time-shared scheduler policy.
     Normal,
+    /// First-in, first-out real-time scheduler policy.
     Fifo,
 }
 
@@ -25,8 +27,11 @@ pub struct TaskRuntimeOps {
     /// Stable nonzero identity unique among live tasks, or `None` if no task is
     /// current (for example, during early boot or interrupt context).
     pub current_task_id: fn() -> Option<u64>,
+    /// Returns whether the current task has been marked for rescheduling.
     pub current_need_resched: fn() -> bool,
+    /// Returns whether the current execution context may block.
     pub can_block_current: fn() -> bool,
+    /// Voluntarily yields the current task while keeping it runnable.
     pub yield_now: fn(),
     /// Sleep for at least `nanos`; returns an error if this context cannot
     /// block. The caller may fall back to cooperative polling where needed.
@@ -35,6 +40,7 @@ pub struct TaskRuntimeOps {
     /// classes must return `-EOPNOTSUPP`; they must not silently become normal.
     pub spawn_with_policy:
         fn(name: String, policy: TaskSchedulingPolicy, entry: TaskEntry) -> Result<(), i32>,
+    /// Returns the number of CPUs available to the scheduler.
     pub cpu_count: fn() -> usize,
 }
 
@@ -127,18 +133,28 @@ fn ops() -> &'static TaskRuntimeOps {
     TASK_RUNTIME.require("task runtime")
 }
 
+/// Returns the stable identity of the current task.
+///
+/// Returns `None` when no runtime provider is installed or the provider reports
+/// that there is no current task.
 pub fn current_task_id() -> Option<u64> {
     TASK_RUNTIME
         .get()
         .and_then(|provider| (provider.current_task_id)())
 }
 
+/// Returns whether the current task should be rescheduled.
+///
+/// Returns `false` when no task runtime provider is installed.
 pub fn current_need_resched() -> bool {
     TASK_RUNTIME
         .get()
         .is_some_and(|provider| (provider.current_need_resched)())
 }
 
+/// Returns whether the current execution context is allowed to block.
+///
+/// Returns `false` when no task runtime provider is installed.
 pub fn can_block_current() -> bool {
     #[cfg(test)]
     {
@@ -152,18 +168,38 @@ pub fn can_block_current() -> bool {
     }
 }
 
+/// Voluntarily yields the current task to the scheduler.
+///
+/// # Panics
+/// Panics if no task runtime provider has been installed.
 pub fn yield_now() {
     (ops().yield_now)();
 }
 
+/// Blocks the current task for at least `nanos` nanoseconds.
+///
+/// Returns the provider's failure code when the current context cannot block
+/// or when the wait fails.
+///
+/// # Panics
+/// Panics if no task runtime provider has been installed.
 pub fn sleep_ns(nanos: u64) -> Result<(), i32> {
     (ops().sleep_ns)(nanos)
 }
 
+/// Spawns a task with the normal scheduling policy.
+///
+/// Returns `-ENODEV` when no task runtime has been installed, or the
+/// provider's failure code if task creation fails.
 pub fn spawn(name: String, entry: TaskEntry) -> Result<(), i32> {
     try_spawn_with_policy(name, TaskSchedulingPolicy::Normal, entry)
 }
 
+/// Spawns a task with an explicit Linux scheduling policy.
+///
+/// Returns `-ENODEV` when no task runtime has been installed, or the
+/// provider's failure code when the policy is unsupported or task creation
+/// fails.
 pub fn spawn_with_policy(
     name: String,
     policy: TaskSchedulingPolicy,
@@ -185,6 +221,10 @@ pub fn try_spawn_with_policy(
     (runtime.spawn_with_policy)(name, policy, entry)
 }
 
+/// Returns the number of CPUs reported by the scheduler, at least one.
+///
+/// # Panics
+/// Panics if no task runtime provider has been installed.
 pub fn cpu_count() -> usize {
     (ops().cpu_count)().max(1)
 }

@@ -68,27 +68,24 @@ yarn serve
 
 ### 本地验证文档与性能看板
 
-从仓库根目录执行（使用 Node.js 24、Yarn Classic 和 uv 管理的 Python 3.13）：
+从仓库根目录执行：
 
 ```bash
 corepack enable
 yarn --cwd docs install --frozen-lockfile
 yarn --cwd docs test
-uv run --python 3.13 --no-project --with-requirements docs/tests/publisher-requirements.txt \
-  python3 -m pytest scripts/test/test_ci_perf_dashboard.py scripts/test/test_ci_perf_pages.py -q
 yarn --cwd docs build
-yarn --cwd docs test:browser
 ```
 
-普通 `yarn test` 不启动浏览器。浏览器入口需要 Node.js 24、Bash、GNU `timeout`、`curl` 和本机安装的 Chrome 或 Chromium，不需要额外的浏览器自动化包。本地可通过 `BENCHMARK_CHROMIUM` 指定浏览器可执行文件的绝对路径。默认保留 Chrome 沙箱；仅在可信的隔离开发容器以 root 运行、Chrome 无法启用沙箱时，显式设置 `BENCHMARK_CHROMIUM_NO_SANDBOX=1`，不要在 CI 或普通工作站使用该选项。
+如需验证性能历史数据发布脚本，直接运行标准库单元测试即可：
 
-入口检查两个路由产物一致，运行仅监听 loopback 的生产预览，用固定历史数据验证真实图例交互、比较结果和下载的 CSV 字节，不读取线上历史，也不修改构建目录。端口冲突时设置 `BENCHMARK_PORT`，预览另一个已构建目录时设置 `BENCHMARK_BUILD_DIR`（例如先运行 `yarn --cwd docs build --out-dir /path/to/build`）。
+```bash
+python3 -m unittest scripts/test/test_ci_perf_dashboard.py scripts/test/test_ci_perf_pages.py
+```
 
 ### PR 自动验证
 
-在 PR 的检查列表打开 **Docs PR / Verify Docs and benchmark dashboard**，确认 Job Summary 中的 `Tested PR head` 与 PR 最终 head SHA 一致，再核对 Docs 单测、Python 发布逻辑测试、生产构建和 Chrome 回归均已通过。旧 SHA 的 Actions 结果或本地测试不代表最终 head 已通过。此工作流不发布 Pages，也不运行 benchmark 配方。
-
-路径过滤按整个 PR 相对合并基点的累计差异判断，不只看最后一次提交。站点、测试及其直接输入变更才应触发；仅修改本目录的 README、未纳入站点的 `docs/design/` 或普通应用、配方源码不会触发。新增或迁移站点输入时，更新 `.github/workflows/docs-pr.yml` 的路径；增删或移动目录可见的应用或登记的配方时，同步更新相关 Docs 与元数据，确保同一个 PR 还增删或修改一项会命中的应用根元数据或精确存在性标记。标记本身的修改也会触发；路径过滤无法从普通源码的增删推断目录是否存在。
+文档站点与目录/性能清单相关改动会触发 **Docs PR / Verify Docs**，复用 `.github/actions/build-docs` 执行 `yarn test` 与 `yarn build`（含 `onBrokenLinks` / `onBrokenMarkdownLinks` 校验）。性能历史发布脚本的 Python 单元测试由主 CI（`.github/workflows/ci.yml`）统一运行；此工作流不发布 Pages，也不运行 benchmark 配方。
 
 ## 目录结构
 

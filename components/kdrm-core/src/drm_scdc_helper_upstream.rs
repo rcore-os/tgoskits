@@ -25,36 +25,59 @@ fn usleep_range(min_us: u64, max_us: u64) {
 }
 
 // SCDC slave address and register definitions from Linux drm_scdc.h / drm_scdc_helper.h
+/// I2C slave address (`0x54`) of the HDMI SCDC register block.
 pub const SCDC_I2C_SLAVE_ADDRESS: u16 = 0x54;
 
+/// SCDC register offset holding the sink version.
 pub const SCDC_SINK_VERSION: u8 = 0x01;
+/// SCDC register offset holding the source version.
 pub const SCDC_SOURCE_VERSION: u8 = 0x02;
 
+/// SCDC update-flags register 0.
 pub const SCDC_UPDATE_0: u8 = 0x10;
+/// Bit in `SCDC_UPDATE_0` used for read-request testing.
 pub const SCDC_READ_REQUEST_TEST: u8 = 1 << 2;
+/// Bit in `SCDC_UPDATE_0` signalling a CED update.
 pub const SCDC_CED_UPDATE: u8 = 1 << 1;
+/// Bit in `SCDC_UPDATE_0` signalling a status update.
 pub const SCDC_STATUS_UPDATE: u8 = 1 << 0;
 
+/// SCDC update-flags register 1 for read-request set/clear controls.
 pub const SCDC_UPDATE_1: u8 = 0x11;
 
+/// SCDC TMDS configuration register.
 pub const SCDC_TMDS_CONFIG: u8 = 0x20;
+/// TMDS configuration value selecting a 1/40 bit-clock ratio.
 pub const SCDC_TMDS_BIT_CLOCK_RATIO_BY_40: u8 = 1 << 1;
+/// TMDS configuration value selecting a 1/10 bit-clock ratio.
 pub const SCDC_TMDS_BIT_CLOCK_RATIO_BY_10: u8 = 0 << 1;
+/// Bit in `SCDC_TMDS_CONFIG` enabling TMDS scrambling.
 pub const SCDC_SCRAMBLING_ENABLE: u8 = 1 << 0;
 
+/// SCDC scrambler status register.
 pub const SCDC_SCRAMBLER_STATUS: u8 = 0x21;
+/// Bit indicating that the sink is currently descrambling TMDS data.
 pub const SCDC_SCRAMBLING_STATUS: u8 = 1 << 0;
 
+/// SCDC configuration register 0.
 pub const SCDC_CONFIG_0: u8 = 0x30;
+/// Bit in `SCDC_CONFIG_0` enabling sink read requests.
 pub const SCDC_READ_REQUEST_ENABLE: u8 = 1 << 0;
 
+/// SCDC status-flags register 0.
 pub const SCDC_STATUS_FLAGS_0: u8 = 0x40;
+/// Bit indicating clock channel 2 lock.
 pub const SCDC_CH2_LOCK: u8 = 1 << 3;
+/// Bit indicating clock channel 1 lock.
 pub const SCDC_CH1_LOCK: u8 = 1 << 2;
+/// Bit indicating clock channel 0 lock.
 pub const SCDC_CH0_LOCK: u8 = 1 << 1;
+/// Mask covering all three SCDC clock-channel lock bits.
 pub const SCDC_CH_LOCK_MASK: u8 = SCDC_CH2_LOCK | SCDC_CH1_LOCK | SCDC_CH0_LOCK;
+/// Bit indicating that a TMDS clock is detected.
 pub const SCDC_CLOCK_DETECT: u8 = 1 << 0;
 
+/// SCDC status-flags register 1.
 pub const SCDC_STATUS_FLAGS_1: u8 = 0x41;
 
 macro_rules! drm_dbg_kms {

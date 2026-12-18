@@ -10,12 +10,19 @@ mod layout;
 
 pub use layout::ConfigSpaceLayout;
 
+/// Generic PCIe host bridge configuration-space controller.
 pub struct PcieGeneric {
     mmio: Mmio,
     layout: ConfigSpaceLayout,
 }
 
 impl PcieGeneric {
+    /// Maps an ECAM configuration aperture of `mmio_size` bytes.
+    ///
+    /// The base address must be 4-byte aligned, `mmio_size` must be at least
+    /// four bytes, and the address range must not overflow. Returns
+    /// [`MapError::Invalid`] for an invalid aperture or the backend mapping
+    /// error if the MMIO mapping fails.
     pub fn new(
         mmio_base: impl Into<MmioAddr>,
         mmio_size: usize,

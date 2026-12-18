@@ -50,9 +50,15 @@ pub enum UnixSocketAddr {
     #[default]
     Unnamed,
     /// Abstract namespace address.
-    Abstract(Arc<[u8]>),
+    Abstract(
+        /// Raw abstract-name bytes, which are not NUL-terminated.
+        Arc<[u8]>,
+    ),
     /// Filesystem path address.
-    Path(Arc<str>),
+    Path(
+        /// Filesystem path bound as the socket's namespace entry.
+        Arc<str>,
+    ),
 }
 
 /// Abstract transport trait for Unix sockets.
@@ -98,9 +104,15 @@ pub trait TransportOps: Configurable + Pollable + Send + Sync {
 #[enum_dispatch(Configurable, TransportOps)]
 pub enum Transport {
     /// Stream-oriented transport.
-    Stream(StreamTransport),
+    Stream(
+        /// Byte-stream transport state.
+        StreamTransport,
+    ),
     /// Datagram-oriented transport.
-    Dgram(DgramTransport),
+    Dgram(
+        /// Message-boundary-preserving datagram transport state.
+        DgramTransport,
+    ),
 }
 impl Transport {
     fn abstract_socket_kind(&self) -> AbstractSocketKind {

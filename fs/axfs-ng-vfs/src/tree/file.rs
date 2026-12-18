@@ -57,6 +57,7 @@ where
     }
 }
 
+/// Converts a static file value into bytes for [`SimpleFileOps`] closures.
 pub trait SimpleFileContent {
     /// Converts the content into bytes.
     fn into_content(self) -> Cow<'static, [u8]>;
@@ -104,6 +105,7 @@ pub struct SimpleSymlink {
 }
 
 impl SimpleSymlink {
+    /// Creates a symbolic link whose UTF-8 target is produced by `target`.
     pub fn new(fs: Arc<SimpleFs>, target: impl SimpleFileOps) -> Arc<Self> {
         Self::new_with_inode_data(fs, target, None)
     }
@@ -313,6 +315,10 @@ pub struct SpecialFsFile<T: DirectRwFsFileOps> {
     ops: Arc<T>,
 }
 
+/// Direct, uncached positioned I/O for a pseudo-filesystem file.
+///
+/// The operations are invoked on every read or write so the file can expose
+/// live kernel state without storing a cached content buffer.
 pub trait DirectRwFsFileOps: Send + Sync + 'static {
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;

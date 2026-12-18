@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+app=$(cd "$(dirname "$0")" && pwd)
+cd "$app/../../.."
+unset NESTED_CODEX
+if [[ $# == 1 && $1 == --codex ]]; then
+    export NESTED_CODEX=1
+elif [[ $# != 0 ]]; then
+    echo "usage: $0 [--codex]" >&2
+    exit 2
+fi
+export AXBUILD_NO_SNAPSHOT=1
+export NESTED_ASSETS
+NESTED_ASSETS=$(mktemp -d)
+trap 'rm -rf -- "$NESTED_ASSETS"' EXIT
+if [[ -z ${NESTED_KERNEL:-} ]]; then
+    cargo xtask starry build --arch riscv64 --preset qemu-riscv64 --smp 1
+    NESTED_KERNEL=${CARGO_TARGET_DIR:-target}/riscv64gc-unknown-none-elf/release/starryos.bin
+fi
+cp "$NESTED_KERNEL" "$NESTED_ASSETS/inner.bin"
+mkdir -p "$NESTED_ASSETS/initrd/tmp"
+riscv64-linux-musl-gcc -static -O2 -Wall -Wextra -Werror "$app/init.c" -o "$NESTED_ASSETS/initrd/init"
+id=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+printf '%s' "$id" > "$NESTED_ASSETS/boot-id"
+echo "NESTED_EXPECTED_BOOT=$id"
+sha256sum "$NESTED_ASSETS/inner.bin"
+cp "$NESTED_ASSETS/boot-id" "$NESTED_ASSETS/initrd/"
+cargo xtask image pack-initramfs "$NESTED_ASSETS/initrd" "$NESTED_ASSETS/init.cpio"
+sha256sum "$NESTED_ASSETS/init.cpio"
+if [[ ${NESTED_CODEX:-} == 1 ]]; then
+    python3 -B "$app/codex.py"
+else
+    cargo xtask starry app qemu -t nested-qemu --arch x86_64
+fi

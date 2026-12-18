@@ -29,15 +29,22 @@ pub mod reg_offset {
 /// 对应 U-Boot 的 `struct usb2phy_reg`
 pub type Usb2PhyGrfReg = UdphyGrfReg;
 
+/// Port role within the RK3588 USB2 PHY configuration.
 #[derive(Debug, Clone, Copy)]
 #[repr(usize)]
 pub enum Usb2PhyPortId {
+    /// OTG-capable port (`otg-port` device-tree node).
     Otg,
+    /// Host-only port (`host-port` device-tree node).
     Host,
+    /// Sentinel equal to the number of real port variants, used to size configuration arrays.
     Ports,
 }
 
 impl Usb2PhyPortId {
+    /// Maps a device-tree port node name (`otg-port` or `host-port`) to its port role.
+    ///
+    /// Returns `None` for unsupported node names.
     pub fn from_node_name(name: &str) -> Option<Self> {
         match name {
             "otg-port" => Some(Usb2PhyPortId::Otg),
@@ -86,8 +93,11 @@ pub struct Usb2PhyCfg {
 ///
 /// 对应从设备树解析的信息
 pub struct Usb2PhyParam<'a> {
+    /// SoC PHY register offset used to select the matching RK3588 PHY configuration.
     pub reg: usize,
+    /// Port role whose GRF offsets and control bits should be used.
     pub port_kind: Usb2PhyPortId,
+    /// Memory-mapped USB2 PHY GRF register block.
     pub usb_grf: Mmio,
     /// 复位列表
     pub rst_list: &'a [NamedResetLine],

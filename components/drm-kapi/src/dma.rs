@@ -19,8 +19,11 @@ use crate::{
 
 /// Linux `enum dma_data_direction` values are passed through unchanged.
 pub const DMA_BIDIRECTIONAL: u32 = 0;
+/// DMA direction for streaming data from memory to the device.
 pub const DMA_TO_DEVICE: u32 = 1;
+/// DMA direction for streaming data from the device to memory.
 pub const DMA_FROM_DEVICE: u32 = 2;
+/// DMA direction used when no data transfer is performed.
 pub const DMA_NONE: u32 = 3;
 
 /// Per-host device-DMA operations.

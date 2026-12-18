@@ -15,6 +15,7 @@ use core::{
 };
 
 use drm_kapi::config::{EBUSY, EINVAL, EIO, ENODEV, EOPNOTSUPP, EPROTO, ERANGE, ETIMEDOUT};
+/// Linux errno value (`121`) for a remote I/O error.
 pub const EREMOTEIO: i32 = 121;
 
 use drm_kapi::{
@@ -64,494 +65,876 @@ fn usleep_range(min_us: u64, max_us: u64) {
 // Constants from include/drm/display/drm_dp.h & drm_dp_helper.h
 // ---------------------------------------------------------------------------
 
+/// Maximum payload size in bytes for one native DisplayPort AUX request.
 pub const DP_AUX_MAX_PAYLOAD_BYTES: usize = 16;
 
+/// AUX request type for an I2C write transaction.
 pub const DP_AUX_I2C_WRITE: u8 = 0x0;
+/// AUX request type for an I2C read transaction.
 pub const DP_AUX_I2C_READ: u8 = 0x1;
+/// AUX request type for an I2C write with status update.
 pub const DP_AUX_I2C_WRITE_STATUS_UPDATE: u8 = 0x2;
+/// AUX request flag marking a middle-of-transaction I2C transfer.
 pub const DP_AUX_I2C_MOT: u8 = 0x4;
+/// AUX request type for a native DPCD write.
 pub const DP_AUX_NATIVE_WRITE: u8 = 0x8;
+/// AUX request type for a native DPCD read.
 pub const DP_AUX_NATIVE_READ: u8 = 0x9;
 
+/// Native AUX reply code indicating acknowledgement.
 pub const DP_AUX_NATIVE_REPLY_ACK: u8 = 0x0;
+/// Native AUX reply code indicating negative acknowledgement.
 pub const DP_AUX_NATIVE_REPLY_NACK: u8 = 0x1;
+/// Native AUX reply code requesting a retry.
 pub const DP_AUX_NATIVE_REPLY_DEFER: u8 = 0x2;
+/// Mask selecting the native AUX reply code bits.
 pub const DP_AUX_NATIVE_REPLY_MASK: u8 = 0x3;
 
+/// I2C AUX reply code indicating acknowledgement.
 pub const DP_AUX_I2C_REPLY_ACK: u8 = 0x0;
+/// I2C AUX reply code indicating negative acknowledgement.
 pub const DP_AUX_I2C_REPLY_NACK: u8 = 0x4;
+/// I2C AUX reply code requesting a retry.
 pub const DP_AUX_I2C_REPLY_DEFER: u8 = 0x8;
+/// Mask selecting the I2C AUX reply code bits.
 pub const DP_AUX_I2C_REPLY_MASK: u8 = 0xc;
 
+/// DPCD register offset of the DisplayPort receiver revision.
 pub const DP_DPCD_REV: u32 = 0x000;
+/// DPCD revision value for DisplayPort 1.0.
 pub const DP_DPCD_REV_10: u8 = 0x10;
+/// DPCD revision value for DisplayPort 1.1.
 pub const DP_DPCD_REV_11: u8 = 0x11;
+/// DPCD revision value for DisplayPort 1.2.
 pub const DP_DPCD_REV_12: u8 = 0x12;
+/// DPCD revision value for DisplayPort 1.3.
 pub const DP_DPCD_REV_13: u8 = 0x13;
+/// DPCD revision value for DisplayPort 1.4.
 pub const DP_DPCD_REV_14: u8 = 0x14;
 
+/// DPCD register offset of the maximum link-rate code.
 pub const DP_MAX_LINK_RATE: u32 = 0x001;
+/// DPCD register offset of the maximum lane count and capabilities.
 pub const DP_MAX_LANE_COUNT: u32 = 0x002;
+/// Mask selecting the maximum lane count in `DP_MAX_LANE_COUNT`.
 pub const DP_MAX_LANE_COUNT_MASK: u8 = 0x1f;
+/// Bit advertising post-link-training adjustment requests.
 pub const DP_POST_LT_ADJ_REQ_SUPPORTED: u8 = 1 << 5;
+/// Bit advertising training pattern sequence 3 support.
 pub const DP_TPS3_SUPPORTED: u8 = 1 << 6;
+/// Bit advertising enhanced framing support.
 pub const DP_ENHANCED_FRAME_CAP: u8 = 1 << 7;
 
+/// DPCD register offset of the maximum downspread capability.
 pub const DP_MAX_DOWNSPREAD: u32 = 0x003;
+/// Bit advertising 0.5% maximum downspread.
 pub const DP_MAX_DOWNSPREAD_0_5: u8 = 1 << 0;
+/// Bit advertising link training without an AUX handshake.
 pub const DP_NO_AUX_HANDSHAKE_LINK_TRAINING: u8 = 1 << 6;
+/// Bit advertising training pattern sequence 4 support.
 pub const DP_TPS4_SUPPORTED: u8 = 1 << 7;
 
+/// DPCD register offset describing an embedded downstream port.
 pub const DP_DOWNSTREAMPORT_PRESENT: u32 = 0x005;
+/// Bit indicating that a downstream port is present.
 pub const DP_DWN_STRM_PORT_PRESENT: u8 = 1 << 0;
+/// Mask selecting the embedded downstream-port type.
 pub const DP_DWN_STRM_PORT_TYPE_MASK: u8 = 0x06;
+/// Downstream-port type encoding for DisplayPort.
 pub const DP_DWN_STRM_PORT_TYPE_DP: u8 = 0 << 1;
+/// Downstream-port type encoding for analog video.
 pub const DP_DWN_STRM_PORT_TYPE_ANALOG: u8 = 1 << 1;
+/// Downstream-port type encoding for TMDS.
 pub const DP_DWN_STRM_PORT_TYPE_TMDS: u8 = 2 << 1;
+/// Downstream-port type encoding for other protocols.
 pub const DP_DWN_STRM_PORT_TYPE_OTHER: u8 = 3 << 1;
+/// Bit advertising format conversion on the embedded port.
 pub const DP_FORMAT_CONVERSION: u8 = 1 << 3;
+/// Bit advertising detailed downstream-port capability data.
 pub const DP_DETAILED_CAP_INFO_AVAILABLE: u8 = 1 << 4;
 
+/// DPCD register offset of supported main-link channel coding.
 pub const DP_MAIN_LINK_CHANNEL_CODING: u32 = 0x006;
+/// Bit advertising ANSI 8b/10b channel coding.
 pub const DP_CAP_ANSI_8B10B: u8 = 1 << 0;
+/// Bit advertising ANSI 128b/132b channel coding.
 pub const DP_CAP_ANSI_128B132B: u8 = 1 << 1;
 
+/// DPCD register offset of downstream-port count and link capabilities.
 pub const DP_DOWN_STREAM_PORT_COUNT: u32 = 0x007;
+/// Mask selecting the downstream-port count.
 pub const DP_PORT_COUNT_MASK: u8 = 0x0f;
+/// Bit indicating that MSA timing parameters may be ignored.
 pub const DP_MSA_TIMING_PAR_IGNORED: u8 = 1 << 6;
+/// Bit advertising downstream-port OUI reporting.
 pub const DP_OUI_SUPPORT: u8 = 1 << 7;
 
+/// DPCD register offset of embedded DisplayPort configuration capabilities.
 pub const DP_EDP_CONFIGURATION_CAP: u32 = 0x00d;
+/// Bit advertising alternate scrambler reset.
 pub const DP_ALTERNATE_SCRAMBLER_RESET_CAP: u8 = 1 << 0;
 
+/// DPCD register offset of the link-training AUX read interval.
 pub const DP_TRAINING_AUX_RD_INTERVAL: u32 = 0x00e;
+/// Mask selecting the link-training AUX read interval.
 pub const DP_TRAINING_AUX_RD_MASK: u8 = 0x7f;
+/// Bit indicating that extended receiver capabilities are present.
 pub const DP_EXTENDED_RECEIVER_CAP_FIELD_PRESENT: u8 = 1 << 7;
 
+/// DPCD register offset of Display Stream Compression support.
 pub const DP_DSC_SUPPORT: u32 = 0x060;
+/// Bit indicating that DSC decompression is supported.
 pub const DP_DSC_DECOMPRESSION_IS_SUPPORTED: u8 = 1 << 0;
 
+/// DPCD register offset of DSC rate-control buffer and throughput data.
 pub const DP_DSC_RC_BUF_BLK_SIZE: u32 = 0x062;
+/// Bit shift of the mode-0 throughput delta in `DP_DSC_RC_BUF_BLK_SIZE`.
 pub const DP_DSC_THROUGHPUT_MODE_0_DELTA_SHIFT: u8 = 3;
+/// Mask selecting the mode-0 throughput delta in `DP_DSC_RC_BUF_BLK_SIZE`.
 pub const DP_DSC_THROUGHPUT_MODE_0_DELTA_MASK: u8 = 0x1f << DP_DSC_THROUGHPUT_MODE_0_DELTA_SHIFT;
 
+/// DPCD register offset of the first DSC slice-count capability block.
 pub const DP_DSC_SLICE_CAP_1: u32 = 0x064;
+/// Bit advertising support for one DSC slice per sink.
 pub const DP_DSC_1_PER_DP_DSC_SINK: u8 = 1 << 0;
+/// Bit advertising support for 2 DSC slices per sink.
 pub const DP_DSC_2_PER_DP_DSC_SINK: u8 = 1 << 1;
+/// Bit advertising support for 4 DSC slices per sink.
 pub const DP_DSC_4_PER_DP_DSC_SINK: u8 = 1 << 3;
+/// Bit advertising support for 6 DSC slices per sink.
 pub const DP_DSC_6_PER_DP_DSC_SINK: u8 = 1 << 4;
+/// Bit advertising support for 8 DSC slices per sink.
 pub const DP_DSC_8_PER_DP_DSC_SINK: u8 = 1 << 5;
+/// Bit advertising support for 10 DSC slices per sink.
 pub const DP_DSC_10_PER_DP_DSC_SINK: u8 = 1 << 6;
+/// Bit advertising support for 12 DSC slices per sink.
 pub const DP_DSC_12_PER_DP_DSC_SINK: u8 = 1 << 7;
 
+/// DPCD register offset of supported DSC line-buffer bit depths.
 pub const DP_DSC_LINE_BUF_BIT_DEPTH: u32 = 0x065;
+/// Mask selecting the DSC line-buffer bit depth.
 pub const DP_DSC_LINE_BUF_BIT_DEPTH_MASK: u8 = 0xf;
+/// Field value selecting a 9-bit DSC line-buffer depth.
 pub const DP_DSC_LINE_BUF_BIT_DEPTH_9: u8 = 0;
+/// Field value selecting a 10-bit DSC line-buffer depth.
 pub const DP_DSC_LINE_BUF_BIT_DEPTH_10: u8 = 1;
+/// Field value selecting an 11-bit DSC line-buffer depth.
 pub const DP_DSC_LINE_BUF_BIT_DEPTH_11: u8 = 2;
+/// Field value selecting a 12-bit DSC line-buffer depth.
 pub const DP_DSC_LINE_BUF_BIT_DEPTH_12: u8 = 3;
+/// Field value selecting a 13-bit DSC line-buffer depth.
 pub const DP_DSC_LINE_BUF_BIT_DEPTH_13: u8 = 4;
+/// Field value selecting a 14-bit DSC line-buffer depth.
 pub const DP_DSC_LINE_BUF_BIT_DEPTH_14: u8 = 5;
+/// Field value selecting a 15-bit DSC line-buffer depth.
 pub const DP_DSC_LINE_BUF_BIT_DEPTH_15: u8 = 6;
+/// Field value selecting a 16-bit DSC line-buffer depth.
 pub const DP_DSC_LINE_BUF_BIT_DEPTH_16: u8 = 7;
+/// Field value selecting an 8-bit DSC line-buffer depth.
 pub const DP_DSC_LINE_BUF_BIT_DEPTH_8: u8 = 8;
 
+/// DPCD register offset of the low byte of maximum DSC bits per pixel.
 pub const DP_DSC_MAX_BITS_PER_PIXEL_LOW: u32 = 0x067;
+/// DPCD register offset of the high byte of maximum DSC bits per pixel.
 pub const DP_DSC_MAX_BITS_PER_PIXEL_HI: u32 = 0x068;
+/// Mask selecting the two high bits of maximum DSC bits per pixel.
 pub const DP_DSC_MAX_BITS_PER_PIXEL_HI_MASK: u8 = 0x3;
 
+/// DPCD register offset of DSC decoder color-format capabilities.
 pub const DP_DSC_DEC_COLOR_FORMAT_CAP: u32 = 0x069;
+/// DPCD register offset of DSC decoder color-depth capabilities.
 pub const DP_DSC_DEC_COLOR_DEPTH_CAP: u32 = 0x06a;
+/// Bit advertising 8-bit-per-component DSC decoding.
 pub const DP_DSC_8_BPC: u8 = 1 << 1;
+/// Bit advertising 10-bit-per-component DSC decoding.
 pub const DP_DSC_10_BPC: u8 = 1 << 2;
+/// Bit advertising 12-bit-per-component DSC decoding.
 pub const DP_DSC_12_BPC: u8 = 1 << 3;
 
+/// DPCD register offset of peak DSC throughput modes.
 pub const DP_DSC_PEAK_THROUGHPUT: u32 = 0x06b;
+/// Mask selecting DSC throughput mode 0.
 pub const DP_DSC_THROUGHPUT_MODE_0_MASK: u8 = 0xf;
+/// Bit shift of DSC throughput mode 0.
 pub const DP_DSC_THROUGHPUT_MODE_0_SHIFT: u8 = 0;
+/// Mask selecting DSC throughput mode 1.
 pub const DP_DSC_THROUGHPUT_MODE_1_MASK: u8 = 0xf0;
+/// Bit shift of DSC throughput mode 1.
 pub const DP_DSC_THROUGHPUT_MODE_1_SHIFT: u8 = 4;
 
+/// DPCD register offset of the maximum DSC slice width.
 pub const DP_DSC_MAX_SLICE_WIDTH: u32 = 0x06c;
+/// Multiplier of 320 pixels applied to the encoded DSC slice width.
 pub const DP_DSC_SLICE_WIDTH_MULTIPLIER: u32 = 320;
 
+/// DPCD register offset of the second DSC slice-count capability block.
 pub const DP_DSC_SLICE_CAP_2: u32 = 0x06d;
+/// Bit advertising support for 16 DSC slices per sink.
 pub const DP_DSC_16_PER_DP_DSC_SINK: u8 = 1 << 0;
+/// Bit advertising support for 20 DSC slices per sink.
 pub const DP_DSC_20_PER_DP_DSC_SINK: u8 = 1 << 1;
+/// Bit advertising support for 24 DSC slices per sink.
 pub const DP_DSC_24_PER_DP_DSC_SINK: u8 = 1 << 2;
 
+/// DPCD register offset of the DSC bits-per-pixel increment.
 pub const DP_DSC_BITS_PER_PIXEL_INC: u32 = 0x06f;
+/// Field value selecting a 1/16 bpp DSC increment.
 pub const DP_DSC_BITS_PER_PIXEL_1_16: u8 = 0;
+/// Field value selecting a 1/8 bpp DSC increment.
 pub const DP_DSC_BITS_PER_PIXEL_1_8: u8 = 1;
+/// Field value selecting a 1/4 bpp DSC increment.
 pub const DP_DSC_BITS_PER_PIXEL_1_4: u8 = 2;
+/// Field value selecting a 1/2 bpp DSC increment.
 pub const DP_DSC_BITS_PER_PIXEL_1_2: u8 = 3;
+/// Field value selecting a 1 bpp DSC increment.
 pub const DP_DSC_BITS_PER_PIXEL_1_1: u8 = 4;
+/// Mask selecting the DSC bits-per-pixel increment.
 pub const DP_DSC_BITS_PER_PIXEL_MASK: u8 = 0x7;
 
+/// DPCD register offset of downstream-port 0 capabilities.
 pub const DP_DOWNSTREAM_PORT_0: u32 = 0x080;
+/// Mask selecting the downstream-port type.
 pub const DP_DS_PORT_TYPE_MASK: u8 = 7;
+/// Downstream-port type encoding for DisplayPort.
 pub const DP_DS_PORT_TYPE_DP: u8 = 0;
+/// Downstream-port type encoding for VGA.
 pub const DP_DS_PORT_TYPE_VGA: u8 = 1;
+/// Downstream-port type encoding for DVI.
 pub const DP_DS_PORT_TYPE_DVI: u8 = 2;
+/// Downstream-port type encoding for HDMI.
 pub const DP_DS_PORT_TYPE_HDMI: u8 = 3;
+/// Downstream-port type encoding for non-EDID video.
 pub const DP_DS_PORT_TYPE_NON_EDID: u8 = 4;
+/// Downstream-port type encoding for DisplayPort dual-mode.
 pub const DP_DS_PORT_TYPE_DP_DUALMODE: u8 = 5;
+/// Downstream-port type encoding for wireless display.
 pub const DP_DS_PORT_TYPE_WIRELESS: u8 = 6;
 
+/// Mask selecting the non-EDID fixed timing format.
 pub const DP_DS_NON_EDID_MASK: u8 = 0xf0;
+/// Non-EDID encoding for 720x480i at 60 Hz.
 pub const DP_DS_NON_EDID_720X480I_60: u8 = 1 << 4;
+/// Non-EDID encoding for 720x480i at 50 Hz.
 pub const DP_DS_NON_EDID_720X480I_50: u8 = 2 << 4;
+/// Non-EDID encoding for 1920x1080i at 60 Hz.
 pub const DP_DS_NON_EDID_1920X1080I_60: u8 = 3 << 4;
+/// Non-EDID encoding for 1920x1080i at 50 Hz.
 pub const DP_DS_NON_EDID_1920X1080I_50: u8 = 4 << 4;
+/// Non-EDID encoding for 1280x720 at 60 Hz.
 pub const DP_DS_NON_EDID_1280X720_60: u8 = 5 << 4;
+/// Non-EDID encoding for 1280x720 at 50 Hz.
 pub const DP_DS_NON_EDID_1280X720_50: u8 = 7 << 4;
 
+/// Mask selecting the maximum bits per component on a downstream port.
 pub const DP_DS_MAX_BPC_MASK: u8 = 3;
+/// Field value selecting 8 bits per component.
 pub const DP_DS_8BPC: u8 = 0;
+/// Field value selecting 10 bits per component.
 pub const DP_DS_10BPC: u8 = 1;
+/// Field value selecting 12 bits per component.
 pub const DP_DS_12BPC: u8 = 2;
+/// Field value selecting 16 bits per component.
 pub const DP_DS_16BPC: u8 = 3;
 
+/// Mask selecting the protocol converter's maximum FRL bandwidth.
 pub const DP_PCON_MAX_FRL_BW: u8 = 7 << 2;
+/// Field value advertising a maximum protocol-converter FRL bandwidth of 0 Gbps.
 pub const DP_PCON_MAX_0GBPS: u8 = 0 << 2;
+/// Field value advertising a maximum protocol-converter FRL bandwidth of 9 Gbps.
 pub const DP_PCON_MAX_9GBPS: u8 = 1 << 2;
+/// Field value advertising a maximum protocol-converter FRL bandwidth of 18 Gbps.
 pub const DP_PCON_MAX_18GBPS: u8 = 2 << 2;
+/// Field value advertising a maximum protocol-converter FRL bandwidth of 24 Gbps.
 pub const DP_PCON_MAX_24GBPS: u8 = 3 << 2;
+/// Field value advertising a maximum protocol-converter FRL bandwidth of 32 Gbps.
 pub const DP_PCON_MAX_32GBPS: u8 = 4 << 2;
+/// Field value advertising a maximum protocol-converter FRL bandwidth of 40 Gbps.
 pub const DP_PCON_MAX_40GBPS: u8 = 5 << 2;
+/// Field value advertising a maximum protocol-converter FRL bandwidth of 48 Gbps.
 pub const DP_PCON_MAX_48GBPS: u8 = 6 << 2;
 
+/// Bit advertising YCbCr 4:2:0 pass-through on an HDMI downstream port.
 pub const DP_DS_HDMI_YCBCR420_PASS_THROUGH: u8 = 1 << 2;
+/// Bit advertising YCbCr 4:4:4 to 4:2:0 conversion on an HDMI downstream port.
 pub const DP_DS_HDMI_YCBCR444_TO_420_CONV: u8 = 1 << 4;
 
+/// DPCD register offset of Forward Error Correction capabilities.
 pub const DP_FEC_CAPABILITY: u32 = 0x090;
+/// Bit indicating that Forward Error Correction is supported.
 pub const DP_FEC_CAPABLE: u8 = 1 << 0;
 
+/// DPCD register offset of protocol-converter DSC encoder capabilities.
 pub const DP_PCON_DSC_ENCODER: u32 = 0x092;
+/// DPCD register offset of the protocol-converter DSC version.
 pub const DP_PCON_DSC_VERSION: u32 = 0x093;
+/// Mask selecting the major protocol-converter DSC version.
 pub const DP_PCON_DSC_MAJOR_MASK: u8 = 0xf;
+/// Mask selecting the minor protocol-converter DSC version.
 pub const DP_PCON_DSC_MINOR_MASK: u8 = 0xf0;
+/// Bit shift of the major protocol-converter DSC version.
 pub const DP_PCON_DSC_MAJOR_SHIFT: u8 = 0;
+/// Bit shift of the minor protocol-converter DSC version.
 pub const DP_PCON_DSC_MINOR_SHIFT: u8 = 4;
 
+/// DPCD register offset of the first PCON DSC slice-count capabilities.
 pub const DP_PCON_DSC_SLICE_CAP_1: u32 = 0x096;
+/// Bit advertising one DSC slice per PCON encoder.
 pub const DP_PCON_DSC_1_PER_DSC_ENC: u8 = 1 << 0;
+/// Bit advertising 2 DSC slices per PCON encoder.
 pub const DP_PCON_DSC_2_PER_DSC_ENC: u8 = 1 << 1;
+/// Bit advertising 4 DSC slices per PCON encoder.
 pub const DP_PCON_DSC_4_PER_DSC_ENC: u8 = 1 << 3;
+/// Bit advertising 6 DSC slices per PCON encoder.
 pub const DP_PCON_DSC_6_PER_DSC_ENC: u8 = 1 << 4;
+/// Bit advertising 8 DSC slices per PCON encoder.
 pub const DP_PCON_DSC_8_PER_DSC_ENC: u8 = 1 << 5;
+/// Bit advertising 10 DSC slices per PCON encoder.
 pub const DP_PCON_DSC_10_PER_DSC_ENC: u8 = 1 << 6;
+/// Bit advertising 12 DSC slices per PCON encoder.
 pub const DP_PCON_DSC_12_PER_DSC_ENC: u8 = 1 << 7;
 
+/// DPCD register offset of the maximum PCON DSC slice width.
 pub const DP_PCON_DSC_MAX_SLICE_WIDTH: u32 = 0x09b;
 
+/// DPCD register offset of the second PCON DSC slice-count capabilities.
 pub const DP_PCON_DSC_SLICE_CAP_2: u32 = 0x09c;
+/// Bit advertising 16 DSC slices per PCON encoder.
 pub const DP_PCON_DSC_16_PER_DSC_ENC: u8 = 1 << 0;
+/// Bit advertising 20 DSC slices per PCON encoder.
 pub const DP_PCON_DSC_20_PER_DSC_ENC: u8 = 1 << 1;
+/// Bit advertising 24 DSC slices per PCON encoder.
 pub const DP_PCON_DSC_24_PER_DSC_ENC: u8 = 1 << 2;
 
+/// DPCD register offset of the PCON DSC bits-per-pixel increment.
 pub const DP_PCON_DSC_BPP_INCR: u32 = 0x09e;
+/// Mask selecting the PCON DSC bits-per-pixel increment.
 pub const DP_PCON_DSC_BPP_INCR_MASK: u8 = 0x7;
+/// Field value selecting a 1/16 bpp PCON DSC increment.
 pub const DP_PCON_DSC_ONE_16TH_BPP: u8 = 0;
+/// Field value selecting a 1/8 bpp PCON DSC increment.
 pub const DP_PCON_DSC_ONE_8TH_BPP: u8 = 1;
+/// Field value selecting a 1/4 bpp PCON DSC increment.
 pub const DP_PCON_DSC_ONE_4TH_BPP: u8 = 2;
+/// Field value selecting a 1/2 bpp PCON DSC increment.
 pub const DP_PCON_DSC_ONE_HALF_BPP: u8 = 3;
+/// Field value selecting a 1 bpp PCON DSC increment.
 pub const DP_PCON_DSC_ONE_BPP: u8 = 4;
 
+/// DPCD register 0 for overall DSC branch throughput.
 pub const DP_DSC_BRANCH_OVERALL_THROUGHPUT_0: u32 = 0x0a0;
+/// DPCD register 1 for overall DSC branch throughput.
 pub const DP_DSC_BRANCH_OVERALL_THROUGHPUT_1: u32 = 0x0a1;
+/// DPCD register offset of the maximum DSC branch line width.
 pub const DP_DSC_BRANCH_MAX_LINE_WIDTH: u32 = 0x0a2;
 
+/// DPCD link-bandwidth code for 1.62 Gbps per lane.
 pub const DP_LINK_BW_1_62: u8 = 0x06;
+/// DPCD link-bandwidth code for 2.7 Gbps per lane.
 pub const DP_LINK_BW_2_7: u8 = 0x0a;
+/// DPCD link-bandwidth code for 5.4 Gbps per lane.
 pub const DP_LINK_BW_5_4: u8 = 0x14;
+/// DPCD link-bandwidth code for 8.1 Gbps per lane.
 pub const DP_LINK_BW_8_1: u8 = 0x1e;
+/// DPCD link-bandwidth code for 10 Gbps per lane.
 pub const DP_LINK_BW_10: u8 = 0x01;
+/// DPCD link-bandwidth code for 13.5 Gbps per lane.
 pub const DP_LINK_BW_13_5: u8 = 0x04;
+/// DPCD link-bandwidth code for 20 Gbps per lane.
 pub const DP_LINK_BW_20: u8 = 0x02;
 
+/// DPCD register used to select the link-training pattern.
 pub const DP_TRAINING_PATTERN_SET: u32 = 0x102;
+/// Mask selecting the 2-bit link-training pattern selector.
 pub const DP_TRAINING_PATTERN_MASK: u8 = 0x3;
+/// Mask selecting the low nibble used by training patterns 1 through 4.
 pub const DP_TRAINING_PATTERN_MASK_1_4: u8 = 0xf;
+/// Mask selecting the 2-bit link-quality pattern selector.
 pub const DP_LINK_QUAL_PATTERN_11_MASK: u8 = 3 << 2;
 
+/// DPCD lane-0 link-quality pattern register.
 pub const DP_LINK_QUAL_LANE0_SET: u32 = 0x10b;
 
+/// Bit shift of the lane voltage-swing selector.
 pub const DP_TRAIN_VOLTAGE_SWING_SHIFT: u8 = 0;
+/// Lane training field value selecting voltage-swing level 0.
 pub const DP_TRAIN_VOLTAGE_SWING_LEVEL_0: u8 = 0;
+/// Lane training field value selecting voltage-swing level 1.
 pub const DP_TRAIN_VOLTAGE_SWING_LEVEL_1: u8 = 1 << 0;
+/// Lane training field value selecting voltage-swing level 2.
 pub const DP_TRAIN_VOLTAGE_SWING_LEVEL_2: u8 = 2;
+/// Lane training field value selecting voltage-swing level 3.
 pub const DP_TRAIN_VOLTAGE_SWING_LEVEL_3: u8 = 3;
 
+/// Bit shift of the lane pre-emphasis selector.
 pub const DP_TRAIN_PRE_EMPHASIS_SHIFT: u8 = 3;
+/// Lane training field value selecting pre-emphasis level 0.
 pub const DP_TRAIN_PRE_EMPH_LEVEL_0: u8 = 0 << 3;
+/// Lane training field value selecting pre-emphasis level 1.
 pub const DP_TRAIN_PRE_EMPH_LEVEL_1: u8 = 1 << 3;
+/// Lane training field value selecting pre-emphasis level 2.
 pub const DP_TRAIN_PRE_EMPH_LEVEL_2: u8 = 2 << 3;
+/// Lane training field value selecting pre-emphasis level 3.
 pub const DP_TRAIN_PRE_EMPH_LEVEL_3: u8 = 3 << 3;
 
+/// DPCD register for granting an extended DPRX sleep/wake timeout.
 pub const DP_EXTENDED_DPRX_SLEEP_WAKE_TIMEOUT_GRANT: u32 = 0x119;
+/// Bit granting the requested extended DPRX sleep/wake timeout.
 pub const DP_DPRX_SLEEP_WAKE_TIMEOUT_PERIOD_GRANTED: u8 = 1 << 0;
 
+/// DPCD MST payload-allocation table base address.
 pub const DP_PAYLOAD_ALLOCATE_SET: u32 = 0x1c0;
 
+/// DPCD register containing the sink count.
 pub const DP_SINK_COUNT: u32 = 0x200;
 #[inline]
+/// Decodes the sink count from DPCD register `0x200`; bit 7 contributes the
+/// upper count bit and bits 5:0 the lower six bits.
 pub const fn dp_get_sink_count(x: u8) -> i32 {
     (((x & 0x80) >> 1) | (x & 0x3f)) as i32
 }
 
+/// DPCD device-service interrupt vector register.
 pub const DP_DEVICE_SERVICE_IRQ_VECTOR: u32 = 0x201;
+/// Bit indicating an automated test request in the service IRQ vector.
 pub const DP_AUTOMATED_TEST_REQUEST: u8 = 1 << 1;
 
+/// DPCD status register for lanes 0 and 1.
 pub const DP_LANE0_1_STATUS: u32 = 0x202;
+/// DPCD status register for lanes 2 and 3.
 pub const DP_LANE2_3_STATUS: u32 = 0x203;
+/// Per-lane status bit indicating clock recovery completed.
 pub const DP_LANE_CR_DONE: u8 = 1 << 0;
+/// Per-lane status bit indicating channel equalization completed.
 pub const DP_LANE_CHANNEL_EQ_DONE: u8 = 1 << 1;
+/// Per-lane status bit indicating symbol lock.
 pub const DP_LANE_SYMBOL_LOCKED: u8 = 1 << 2;
+/// Mask covering clock recovery, channel equalization, and symbol-lock bits.
 pub const DP_CHANNEL_EQ_BITS: u8 =
     DP_LANE_CR_DONE | DP_LANE_CHANNEL_EQ_DONE | DP_LANE_SYMBOL_LOCKED;
 
+/// DPCD register for inter-lane alignment and link-training status.
 pub const DP_LANE_ALIGN_STATUS_UPDATED: u32 = 0x204;
+/// Bit indicating inter-lane alignment completed.
 pub const DP_INTERLANE_ALIGN_DONE: u8 = 1 << 0;
+/// Bit indicating a post-link-training adjustment request is in progress.
 pub const DP_POST_LT_ADJ_REQ_IN_PROGRESS: u8 = 1 << 1;
+/// Bit indicating 128b/132b DPRX equalization inter-lane alignment completed.
 pub const DP_128B132B_DPRX_EQ_INTERLANE_ALIGN_DONE: u8 = 1 << 2;
+/// Bit indicating 128b/132b DPRX CDS inter-lane alignment completed.
 pub const DP_128B132B_DPRX_CDS_INTERLANE_ALIGN_DONE: u8 = 1 << 3;
+/// Bit indicating 128b/132b link training failed.
 pub const DP_128B132B_LT_FAILED: u8 = 1 << 4;
 
+/// DPCD sink link-status register.
 pub const DP_SINK_STATUS: u32 = 0x205;
 
+/// DPCD adjustment-request register for lanes 0 and 1.
 pub const DP_ADJUST_REQUEST_LANE0_1: u32 = 0x206;
+/// DPCD adjustment-request register for lanes 2 and 3.
 pub const DP_ADJUST_REQUEST_LANE2_3: u32 = 0x207;
+/// Bit shift of lane 0 voltage-swing adjustment.
 pub const DP_ADJUST_VOLTAGE_SWING_LANE0_SHIFT: u8 = 0;
+/// Bit shift of lane 1 voltage-swing adjustment.
 pub const DP_ADJUST_VOLTAGE_SWING_LANE1_SHIFT: u8 = 4;
+/// Bit shift of lane 0 pre-emphasis adjustment.
 pub const DP_ADJUST_PRE_EMPHASIS_LANE0_SHIFT: u8 = 2;
+/// Bit shift of lane 1 pre-emphasis adjustment.
 pub const DP_ADJUST_PRE_EMPHASIS_LANE1_SHIFT: u8 = 6;
+/// Bit shift of lane 0 transmitter FFE preset adjustment.
 pub const DP_ADJUST_TX_FFE_PRESET_LANE0_SHIFT: u8 = 0;
+/// Bit shift of lane 1 transmitter FFE preset adjustment.
 pub const DP_ADJUST_TX_FFE_PRESET_LANE1_SHIFT: u8 = 4;
 
+/// DPCD automated test request register.
 pub const DP_TEST_REQUEST: u32 = 0x218;
+/// Test-request bit selecting an EDID read link test.
 pub const DP_TEST_LINK_EDID_READ: u8 = 1 << 2;
+/// DPCD register for the automated test link rate.
 pub const DP_TEST_LINK_RATE: u32 = 0x219;
+/// DPCD register for the automated test lane count.
 pub const DP_TEST_LANE_COUNT: u32 = 0x220;
 
+/// DPCD register for test CRC value `R_CR`.
 pub const DP_TEST_CRC_R_CR: u32 = 0x240;
+/// DPCD test-sink miscellaneous status register.
 pub const DP_TEST_SINK_MISC: u32 = 0x246;
+/// Mask selecting the test count field in `DP_TEST_SINK_MISC`.
 pub const DP_TEST_COUNT_MASK: u8 = 0xf;
 
+/// DPCD PHY test-pattern selection register.
 pub const DP_PHY_TEST_PATTERN: u32 = 0x248;
+/// PHY test-pattern value selecting the custom 80-bit pattern.
 pub const DP_PHY_TEST_PATTERN_80BIT_CUSTOM: u8 = 4;
+/// PHY test-pattern value selecting the CP2520 compliance pattern.
 pub const DP_PHY_TEST_PATTERN_CP2520: u8 = 5;
 
+/// DPCD HBR2 test scrambler-reset register.
 pub const DP_TEST_HBR2_SCRAMBLER_RESET: u32 = 0x24a;
+/// First DPCD register of the custom 80-bit test pattern.
 pub const DP_TEST_80BIT_CUSTOM_PATTERN_7_0: u32 = 0x250;
 
+/// DPCD automated test response register.
 pub const DP_TEST_RESPONSE: u32 = 0x260;
+/// Test-response bit acknowledging an EDID checksum write.
 pub const DP_TEST_EDID_CHECKSUM_WRITE: u8 = 1 << 2;
+/// DPCD register holding the test EDID checksum.
 pub const DP_TEST_EDID_CHECKSUM: u32 = 0x261;
 
+/// DPCD test-sink control register.
 pub const DP_TEST_SINK: u32 = 0x270;
+/// Test-sink bit starting or stopping test mode.
 pub const DP_TEST_SINK_START: u8 = 1 << 0;
 
+/// DPCD MST payload-table update status register.
 pub const DP_PAYLOAD_TABLE_UPDATE_STATUS: u32 = 0x2c0;
+/// Bit indicating the MST payload table was updated.
 pub const DP_PAYLOAD_TABLE_UPDATED: u8 = 1 << 0;
+/// Bit indicating a payload activate request was handled.
 pub const DP_PAYLOAD_ACT_HANDLED: u8 = 1 << 1;
 
+/// DPCD register offset of the sink's IEEE OUI.
 pub const DP_SINK_OUI: u32 = 0x400;
+/// DPCD register offset of a branch device's IEEE OUI.
 pub const DP_BRANCH_OUI: u32 = 0x500;
+/// DPCD register offset of the branch device ID.
 pub const DP_BRANCH_ID: u32 = 0x503;
+/// DPCD register offset of the branch hardware revision.
 pub const DP_BRANCH_HW_REV: u32 = 0x509;
+/// DPCD register offset of the branch firmware revision.
 pub const DP_BRANCH_SW_REV: u32 = 0x50a;
 
+/// DPCD sink power-state control register.
 pub const DP_SET_POWER: u32 = 0x600;
+/// Power-state field value selecting the D0 active state.
 pub const DP_SET_POWER_D0: u8 = 0x1;
+/// Power-state field value selecting the D3 low-power state.
 pub const DP_SET_POWER_D3: u8 = 0x2;
+/// Mask selecting the sink power-state field.
 pub const DP_SET_POWER_MASK: u8 = 0x3;
 
+/// Base DPCD offset of the DisplayPort 1.3 extended receiver-capability block.
 pub const DP_DP13_DPCD_REV: u32 = 0x2200;
+/// DPCD DPRX feature-enumeration register.
 pub const DP_DPRX_FEATURE_ENUMERATION_LIST: u32 = 0x2210;
+/// DPRX feature bit advertising VSC SDP colorimetry extensions.
 pub const DP_VSC_SDP_EXT_FOR_COLORIMETRY_SUPPORTED: u8 = 1 << 3;
 
+/// Continued DPRX feature-enumeration register.
 pub const DP_DPRX_FEATURE_ENUMERATION_LIST_CONT_1: u32 = 0x2214;
+/// DPRX feature bit advertising Adaptive-Sync SDP support.
 pub const DP_ADAPTIVE_SYNC_SDP_SUPPORTED: u8 = 1 << 0;
 
+/// DPCD 128b/132b training AUX read-interval register.
 pub const DP_128B132B_TRAINING_AUX_RD_INTERVAL: u32 = 0x2216;
+/// Bit selecting a 1 ms unit for the 128b/132b read interval.
 pub const DP_128B132B_TRAINING_AUX_RD_INTERVAL_1MS_UNIT: u8 = 1 << 7;
+/// Mask selecting the 128b/132b training AUX read interval.
 pub const DP_128B132B_TRAINING_AUX_RD_INTERVAL_MASK: u8 = 0x7f;
+/// Field value selecting a 400 us 128b/132b training AUX read interval.
 pub const DP_128B132B_TRAINING_AUX_RD_INTERVAL_400_US: u8 = 0x00;
+/// Field value selecting a 4 ms 128b/132b training AUX read interval.
 pub const DP_128B132B_TRAINING_AUX_RD_INTERVAL_4_MS: u8 = 0x01;
+/// Field value selecting an 8 ms 128b/132b training AUX read interval.
 pub const DP_128B132B_TRAINING_AUX_RD_INTERVAL_8_MS: u8 = 0x02;
+/// Field value selecting a 12 ms 128b/132b training AUX read interval.
 pub const DP_128B132B_TRAINING_AUX_RD_INTERVAL_12_MS: u8 = 0x03;
+/// Field value selecting a 16 ms 128b/132b training AUX read interval.
 pub const DP_128B132B_TRAINING_AUX_RD_INTERVAL_16_MS: u8 = 0x04;
+/// Field value selecting a 32 ms 128b/132b training AUX read interval.
 pub const DP_128B132B_TRAINING_AUX_RD_INTERVAL_32_MS: u8 = 0x05;
+/// Field value selecting a 64 ms 128b/132b training AUX read interval.
 pub const DP_128B132B_TRAINING_AUX_RD_INTERVAL_64_MS: u8 = 0x06;
 
+/// DPCD register requesting an extended DPRX sleep/wake timeout.
 pub const DP_EXTENDED_DPRX_SLEEP_WAKE_TIMEOUT_REQUEST: u32 = 0x2211;
+/// Timeout-period selector value for 1 ms.
 pub const DP_DPRX_SLEEP_WAKE_TIMEOUT_PERIOD_1_MS: usize = 0;
+/// Timeout-period selector value for 20 ms.
 pub const DP_DPRX_SLEEP_WAKE_TIMEOUT_PERIOD_20_MS: usize = 1;
+/// Timeout-period selector value for 40 ms.
 pub const DP_DPRX_SLEEP_WAKE_TIMEOUT_PERIOD_40_MS: usize = 2;
+/// Timeout-period selector value for 60 ms.
 pub const DP_DPRX_SLEEP_WAKE_TIMEOUT_PERIOD_60_MS: usize = 3;
+/// Timeout-period selector value for 80 ms.
 pub const DP_DPRX_SLEEP_WAKE_TIMEOUT_PERIOD_80_MS: usize = 4;
+/// Timeout-period selector value for 100 ms.
 pub const DP_DPRX_SLEEP_WAKE_TIMEOUT_PERIOD_100_MS: usize = 5;
 
+/// DPCD register of post-FRL HDMI link status.
 pub const DP_PCON_HDMI_POST_FRL_STATUS: u32 = 0x3036;
+/// Bit reporting the HDMI link mode in post-FRL status.
 pub const DP_PCON_HDMI_LINK_MODE: u8 = 1 << 0;
+/// HDMI link-mode value for TMDS.
 pub const DP_PCON_HDMI_MODE_TMDS: u8 = 0;
+/// HDMI link-mode value for FRL.
 pub const DP_PCON_HDMI_MODE_FRL: u8 = 1;
+/// Mask selecting the trained FRL bandwidth.
 pub const DP_PCON_HDMI_FRL_TRAINED_BW: u8 = 0x3f << 1;
 
+/// DPCD register of HDMI lane-0 error thresholds.
 pub const DP_PCON_HDMI_ERROR_STATUS_LN0: u32 = 0x3037;
+/// Mask selecting the HDMI error-count threshold field.
 pub const DP_PCON_HDMI_ERROR_COUNT_MASK: u8 = 0x7;
+/// Threshold bit for three or more HDMI errors.
 pub const DP_PCON_HDMI_ERROR_COUNT_THREE_PLUS: u8 = 1 << 0;
+/// Threshold bit for ten or more HDMI errors.
 pub const DP_PCON_HDMI_ERROR_COUNT_TEN_PLUS: u8 = 1 << 1;
+/// Threshold bit for one hundred or more HDMI errors.
 pub const DP_PCON_HDMI_ERROR_COUNT_HUNDRED_PLUS: u8 = 1 << 2;
 
+/// DPCD register of protocol-converter HDMI transmitter status.
 pub const DP_PCON_HDMI_TX_LINK_STATUS: u32 = 0x303b;
+/// Bit indicating the HDMI transmitter link is active.
 pub const DP_PCON_HDMI_TX_LINK_ACTIVE: u8 = 1 << 0;
+/// Bit indicating FRL is ready.
 pub const DP_PCON_FRL_READY: u8 = 1 << 1;
 
+/// DPCD protocol-converter control register 2.
 pub const DP_PROTOCOL_CONVERTER_CONTROL_2: u32 = 0x3052;
+/// Bit enabling the protocol-converter DSC encoder.
 pub const DP_PCON_ENABLE_DSC_ENCODER: u8 = 1 << 1;
+/// Mask selecting the PCON PPS override mode.
 pub const DP_PCON_ENCODER_PPS_OVERRIDE_MASK: u8 = 0x3 << 2;
+/// PPS override value disabling overrides.
 pub const DP_PCON_ENC_PPS_OVERRIDE_DISABLED: u8 = 0;
+/// PPS override value overriding encoder parameters.
 pub const DP_PCON_ENC_PPS_OVERRIDE_EN_PARAMS: u8 = 1;
+/// PPS override value overriding the encoded buffer.
 pub const DP_PCON_ENC_PPS_OVERRIDE_EN_BUFFER: u8 = 2;
+/// Mask selecting the RGB-to-YCbCr conversion mode.
 pub const DP_CONVERSION_RGB_YCBCR_MASK: u8 = 7 << 4;
 
+/// DPCD protocol-converter HDMI link configuration register 1.
 pub const DP_PCON_HDMI_LINK_CONFIG_1: u32 = 0x305a;
+/// Link-configuration value selecting a 0 Gbps maximum bandwidth.
 pub const DP_PCON_ENABLE_MAX_BW_0GBPS: u8 = 0;
+/// Link-configuration value selecting a 9 Gbps maximum bandwidth.
 pub const DP_PCON_ENABLE_MAX_BW_9GBPS: u8 = 1;
+/// Link-configuration value selecting an 18 Gbps maximum bandwidth.
 pub const DP_PCON_ENABLE_MAX_BW_18GBPS: u8 = 2;
+/// Link-configuration value selecting a 24 Gbps maximum bandwidth.
 pub const DP_PCON_ENABLE_MAX_BW_24GBPS: u8 = 3;
+/// Link-configuration value selecting a 32 Gbps maximum bandwidth.
 pub const DP_PCON_ENABLE_MAX_BW_32GBPS: u8 = 4;
+/// Link-configuration value selecting a 40 Gbps maximum bandwidth.
 pub const DP_PCON_ENABLE_MAX_BW_40GBPS: u8 = 5;
+/// Link-configuration value selecting a 48 Gbps maximum bandwidth.
 pub const DP_PCON_ENABLE_MAX_BW_48GBPS: u8 = 6;
+/// Bit enabling source-controlled PCON mode.
 pub const DP_PCON_ENABLE_SOURCE_CTL_MODE: u8 = 1 << 3;
+/// Bit enabling concurrent DP and HDMI links.
 pub const DP_PCON_ENABLE_CONCURRENT_LINK: u8 = 1 << 4;
+/// Bit enabling FRL mode on the HDMI link.
 pub const DP_PCON_ENABLE_LINK_FRL_MODE: u8 = 1 << 5;
+/// Bit enabling HPD-ready signaling.
 pub const DP_PCON_ENABLE_HPD_READY: u8 = 1 << 6;
+/// Bit enabling the HDMI output link.
 pub const DP_PCON_ENABLE_HDMI_LINK: u8 = 1 << 7;
 
+/// DPCD protocol-converter HDMI link configuration register 2.
 pub const DP_PCON_HDMI_LINK_CONFIG_2: u32 = 0x305b;
+/// Bit enabling extended FRL link training.
 pub const DP_PCON_FRL_LINK_TRAIN_EXTENDED: u8 = 1 << 6;
 
+/// Base DPCD address of the HDMI PPS override block.
 pub const DP_PCON_HDMI_PPS_OVERRIDE_BASE: u32 = 0x3100;
+/// DPCD address of the overridden PPS slice height.
 pub const DP_PCON_HDMI_PPS_OVRD_SLICE_HEIGHT: u32 = 0x3180;
+/// DPCD address of the overridden PPS slice width.
 pub const DP_PCON_HDMI_PPS_OVRD_SLICE_WIDTH: u32 = 0x3182;
+/// DPCD address of the overridden PPS bits per pixel.
 pub const DP_PCON_HDMI_PPS_OVRD_BPP: u32 = 0x3184;
 
+/// DPCD register for the LTTPR field-data structure revision.
 pub const DP_LT_TUNABLE_PHY_REPEATER_FIELD_DATA_STRUCTURE_REV: u32 = 0xf0000;
+/// DPCD register for the PHY repeater's maximum link rate.
 pub const DP_MAX_LINK_RATE_PHY_REPEATER: u32 = 0xf0001;
+/// DPCD register reporting the number of link-tunable PHY repeaters.
 pub const DP_PHY_REPEATER_CNT: u32 = 0xf0002;
+/// DPCD register controlling transparent or non-transparent LTTPR mode.
 pub const DP_PHY_REPEATER_MODE: u32 = 0xf0003;
+/// DPCD register for the PHY repeater's maximum lane count.
 pub const DP_MAX_LANE_COUNT_PHY_REPEATER: u32 = 0xf0004;
+/// DPCD register controlling the PHY repeater extended wait timeout.
 pub const DP_PHY_REPEATER_EXTENDED_WAIT_TIMEOUT: u32 = 0xf0005;
+/// Mask selecting the requested extended wake-timeout value.
 pub const DP_EXTENDED_WAKE_TIMEOUT_REQUEST_MASK: u8 = 0x7f;
+/// Bit granting the requested extended wake timeout.
 pub const DP_EXTENDED_WAKE_TIMEOUT_GRANT: u8 = 1 << 7;
 
+/// LTTPR mode value selecting transparent forwarding.
 pub const DP_PHY_REPEATER_MODE_TRANSPARENT: u8 = 0x55;
+/// LTTPR mode value selecting non-transparent addressing.
 pub const DP_PHY_REPEATER_MODE_NON_TRANSPARENT: u8 = 0xaa;
 
+/// DPCD training AUX read-interval register for LTTPR 1.
 pub const DP_TRAINING_AUX_RD_INTERVAL_PHY_REPEATER1: u32 = 0xf0020;
+/// DPCD transmitter-capability register for LTTPR 1.
 pub const DP_TRANSMITTER_CAPABILITY_PHY_REPEATER1: u32 = 0xf0021;
+/// LTTPR capability bit advertising voltage-swing level 3.
 pub const DP_VOLTAGE_SWING_LEVEL_3_SUPPORTED: u8 = 1 << 0;
+/// LTTPR capability bit advertising pre-emphasis level 3.
 pub const DP_PRE_EMPHASIS_LEVEL_3_SUPPORTED: u8 = 1 << 1;
 
+/// DPCD lane 0/1 status register for LTTPR 1.
 pub const DP_LANE0_1_STATUS_PHY_REPEATER1: u32 = 0xf0030;
+/// DPCD OUI register for LTTPR 1.
 pub const DP_OUI_PHY_REPEATER1: u32 = 0xf003d;
 
 // Sizes
+/// Size in bytes of the DPCD link-status register block.
 pub const DP_LINK_STATUS_SIZE: usize = 6;
+/// Size in bytes of the base DPCD receiver-capability block.
 pub const DP_RECEIVER_CAP_SIZE: usize = 0xf;
+/// Size in bytes of the DPCD DSC receiver-capability block.
 pub const DP_DSC_RECEIVER_CAP_SIZE: usize = 0x10;
+/// Size in bytes of the DPCD DSC branch-capability block.
 pub const DP_DSC_BRANCH_CAP_SIZE: usize = 3;
+/// Size in bytes of the eDP panel-self-refresh capability block.
 pub const EDP_PSR_RECEIVER_CAP_SIZE: usize = 2;
+/// Size in bytes of the eDP display-control capability block.
 pub const EDP_DISPLAY_CTL_CAP_SIZE: usize = 5;
+/// Size in bytes of the LTTPR common-capability block.
 pub const DP_LTTPR_COMMON_CAP_SIZE: usize = 8;
+/// Size in bytes of the LTTPR PHY-capability block.
 pub const DP_LTTPR_PHY_CAP_SIZE: usize = 3;
+/// Maximum number of downstream ports tracked in DPCD capability blocks.
 pub const DP_MAX_DOWNSTREAM_PORTS: usize = 0x10;
+/// Size in bytes of the PCON DSC encoder-capability block.
 pub const DP_PCON_DSC_ENCODER_CAP_SIZE: usize = 0xd;
 
 // SDP types
+/// SDP type value for an audio timestamp packet.
 pub const DP_SDP_AUDIO_TIMESTAMP: u8 = 0x01;
+/// SDP type value for an audio stream packet.
 pub const DP_SDP_AUDIO_STREAM: u8 = 0x02;
+/// SDP type value for a stream extension packet.
 pub const DP_SDP_EXTENSION: u8 = 0x04;
+/// SDP type value for an audio copy-management packet.
 pub const DP_SDP_AUDIO_COPYMANAGEMENT: u8 = 0x05;
+/// SDP type value for an ISRC packet.
 pub const DP_SDP_ISRC: u8 = 0x06;
+/// SDP type value for a video stream configuration packet.
 pub const DP_SDP_VSC: u8 = 0x07;
+/// SDP type value for a picture parameter set packet.
 pub const DP_SDP_PPS: u8 = 0x10;
+/// SDP type value for a VESA VSC extension packet.
 pub const DP_SDP_VSC_EXT_VESA: u8 = 0x20;
+/// SDP type value for a CEA VSC extension packet.
 pub const DP_SDP_VSC_EXT_CEA: u8 = 0x21;
+/// SDP type value for an Adaptive-Sync packet.
 pub const DP_SDP_ADAPTIVE_SYNC: u8 = 0x22;
 
 // Quirks
+/// Quirk bit index for sinks that require constant-N link-clock ratios.
 pub const DP_DPCD_QUIRK_CONSTANT_N: u32 = 0;
+/// Quirk bit index disabling panel self-refresh on affected sinks.
 pub const DP_DPCD_QUIRK_NO_PSR: u32 = 1;
+/// Quirk bit index for sinks that do not provide a valid sink-count register.
 pub const DP_DPCD_QUIRK_NO_SINK_COUNT: u32 = 2;
+/// Quirk bit index for sinks supporting DSC without virtual DPCD.
 pub const DP_DPCD_QUIRK_DSC_WITHOUT_VIRTUAL_DPCD: u32 = 3;
+/// Quirk bit index allowing the 3.24 Gbps maximum link rate.
 pub const DP_DPCD_QUIRK_CAN_DO_MAX_LINK_RATE_3_24_GBPS: u32 = 4;
+/// Quirk bit index for sinks needing DSC when expanding horizontal blanking.
 pub const DP_DPCD_QUIRK_HBLANK_EXPANSION_REQUIRES_DSC: u32 = 5;
+/// Quirk bit index for sinks whose DSC throughput is limited by bits per pixel.
 pub const DP_DPCD_QUIRK_DSC_THROUGHPUT_BPP_LIMIT: u32 = 6;
 
 // Bandwidth overhead flags
+/// Bandwidth-overhead flag accounting for Multi-Stream Transport.
 pub const DRM_DP_BW_OVERHEAD_MST: c_ulong = 1 << 0;
+/// Bandwidth-overhead flag accounting for Ultra High Bit Rate links.
 pub const DRM_DP_BW_OVERHEAD_UHBR: c_ulong = 1 << 1;
+/// Bandwidth-overhead flag accounting for spread-spectrum reference clocking.
 pub const DRM_DP_BW_OVERHEAD_SSC_REF_CLK: c_ulong = 1 << 2;
+/// Bandwidth-overhead flag accounting for Forward Error Correction.
 pub const DRM_DP_BW_OVERHEAD_FEC: c_ulong = 1 << 3;
+/// Bandwidth-overhead flag accounting for Display Stream Compression.
 pub const DRM_DP_BW_OVERHEAD_DSC: c_ulong = 1 << 4;
 
 // EDID input
+/// EDID input-byte bit indicating a digital display input.
 pub const DRM_EDID_INPUT_DIGITAL: u8 = 1 << 7;
+/// Mask selecting the EDID digital-input interface type.
 pub const DRM_EDID_DIGITAL_TYPE_MASK: u8 = 7;
+/// EDID digital-input type encoding for DisplayPort.
 pub const DRM_EDID_DIGITAL_TYPE_DP: u8 = 5;
 
 // PHY enum
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// DisplayPort PHY target selector for the DPRX or a link-tunable repeater.
 pub enum DrmDpPhy {
+    /// Direct DisplayPort receiver PHY with no repeater.
     DpPhyDprx   = 0,
+    /// Link-tunable PHY repeater 1.
     DpPhyLttpr1 = 1,
+    /// Link-tunable PHY repeater 2.
     DpPhyLttpr2 = 2,
+    /// Link-tunable PHY repeater 3.
     DpPhyLttpr3 = 3,
+    /// Link-tunable PHY repeater 4.
     DpPhyLttpr4 = 4,
+    /// Link-tunable PHY repeater 5.
     DpPhyLttpr5 = 5,
+    /// Link-tunable PHY repeater 6.
     DpPhyLttpr6 = 6,
+    /// Link-tunable PHY repeater 7.
     DpPhyLttpr7 = 7,
+    /// Link-tunable PHY repeater 8.
     DpPhyLttpr8 = 8,
 }
 pub use DrmDpPhy::*;
+/// C-style alias for [`DrmDpPhy::DpPhyDprx`].
 pub const DP_PHY_DPRX: DrmDpPhy = DrmDpPhy::DpPhyDprx;
+/// C-style alias for LTTPR PHY 1.
 pub const DP_PHY_LTTPR1: DrmDpPhy = DrmDpPhy::DpPhyLttpr1;
+/// C-style alias for LTTPR PHY 2.
 pub const DP_PHY_LTTPR2: DrmDpPhy = DrmDpPhy::DpPhyLttpr2;
+/// C-style alias for LTTPR PHY 3.
 pub const DP_PHY_LTTPR3: DrmDpPhy = DrmDpPhy::DpPhyLttpr3;
+/// C-style alias for LTTPR PHY 4.
 pub const DP_PHY_LTTPR4: DrmDpPhy = DrmDpPhy::DpPhyLttpr4;
+/// C-style alias for LTTPR PHY 5.
 pub const DP_PHY_LTTPR5: DrmDpPhy = DrmDpPhy::DpPhyLttpr5;
+/// C-style alias for LTTPR PHY 6.
 pub const DP_PHY_LTTPR6: DrmDpPhy = DrmDpPhy::DpPhyLttpr6;
+/// C-style alias for LTTPR PHY 7.
 pub const DP_PHY_LTTPR7: DrmDpPhy = DrmDpPhy::DpPhyLttpr7;
+/// C-style alias for LTTPR PHY 8.
 pub const DP_PHY_LTTPR8: DrmDpPhy = DrmDpPhy::DpPhyLttpr8;
+/// Highest supported LTTPR selector (`DpPhyLttpr8`).
 pub const DP_MAX_LTTPR_COUNT: DrmDpPhy = DrmDpPhy::DpPhyLttpr8;
 
 #[inline]
+/// Maps an LTTPR register to its DPCD address by adding `0x50` per repeater
+/// index to `reg1`; `dp_phy` is expected to be `DpPhyLttpr1..=DpPhyLttpr8`.
 pub const fn dp_lttpr_reg(dp_phy: DrmDpPhy, reg1: u32) -> u32 {
     let idx = (dp_phy as u32) - (DpPhyLttpr1 as u32);
     0x50 * idx + reg1
 }
 
 #[inline]
+/// Returns the training AUX read-interval DPCD address for an LTTPR.
 pub const fn dp_training_aux_rd_interval_phy_repeater(dp_phy: DrmDpPhy) -> u32 {
     dp_lttpr_reg(dp_phy, DP_TRAINING_AUX_RD_INTERVAL_PHY_REPEATER1)
 }
 
 #[inline]
+/// Returns the 128b/132b training AUX read-interval DPCD address for an LTTPR.
 pub const fn dp_128b132b_training_aux_rd_interval_phy_repeater(dp_phy: DrmDpPhy) -> u32 {
     dp_lttpr_reg(dp_phy, 0xf0022)
 }
 
 #[inline]
+/// Returns the lane-0/1 status DPCD address for an LTTPR.
 pub const fn dp_lane0_1_status_phy_repeater(dp_phy: DrmDpPhy) -> u32 {
     dp_lttpr_reg(dp_phy, DP_LANE0_1_STATUS_PHY_REPEATER1)
 }
 
 #[inline]
+/// Returns the OUI DPCD address for an LTTPR.
 pub const fn dp_oui_phy_repeater(dp_phy: DrmDpPhy) -> u32 {
     dp_lttpr_reg(dp_phy, DP_OUI_PHY_REPEATER1)
 }
@@ -4592,6 +4975,7 @@ pub unsafe fn drm_dp_dsc_sink_supports_format(dsc_dpcd: *const u8, output_format
 }
 
 #[inline]
+/// Returns `true` when `DP_FEC_CAPABLE` is set in the supplied FEC capability byte.
 pub const fn drm_dp_sink_supports_fec(fec_capable: u8) -> bool {
     (fec_capable & DP_FEC_CAPABLE) != 0
 }
@@ -4633,6 +5017,7 @@ pub unsafe fn drm_dp_sink_can_do_video_without_timing_msa(dpcd: *const u8) -> bo
 }
 
 #[inline]
+/// Returns `true` when `link_rate` is at least 1,000,000, the UHBR threshold.
 pub const fn drm_dp_is_uhbr_rate(link_rate: c_int) -> bool {
     link_rate >= 1000000
 }

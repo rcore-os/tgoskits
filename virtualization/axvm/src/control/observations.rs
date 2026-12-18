@@ -67,6 +67,7 @@ impl Owner {
                 current_operation: self.current_operation,
                 last_failure: self.last_failure.clone(),
                 last_stop_reason: self.last_stop_reason.clone(),
+                run_retirement: self.run_retirement,
                 cpu: CpuObservation {
                     vcpu_num: self.vm.config().phys_cpu_ls.cpu_num(),
                     running_vcpu_count: self.run.as_ref().map_or(0, |run| {

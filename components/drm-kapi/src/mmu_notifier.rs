@@ -8,27 +8,43 @@ use core::ffi::c_ulong;
 use crate::types::{HlistNode, RbNode};
 
 #[repr(C)]
+/// C-layout Linux `mmu_interval_notifier` embedded in a DRM userptr object.
 pub struct MmuIntervalNotifier {
+    /// Interval-tree link and augmented bounds for this notifier's VA range.
     pub interval_tree: IntervalTreeNode,
+    /// Callback table invoked for overlapping invalidations.
     pub ops: *const MmuIntervalNotifierOps,
+    /// Pointer to the address-space MM monitored by this notifier.
     pub mm: *mut MmStruct,
+    /// List node used when invalidation is deferred.
     pub deferred_item: HlistNode,
+    /// Sequence number observed or published during read-side validation.
     pub invalidate_seq: c_ulong,
 }
 
 #[repr(C)]
+/// Intrusive interval-tree node storing a closed virtual-address interval.
 pub struct IntervalTreeNode {
+    /// Red-black tree linkage for the interval tree.
     pub rb: RbNode,
+    /// First virtual address in the interval, inclusive.
     pub start: usize,
+    /// Last virtual address in the interval, inclusive.
     pub last: usize,
+    /// Maximum `last` value in the node's augmented subtree.
     pub subtree_last: usize,
 }
 
 #[repr(C)]
+/// Callback table for interval-based MMU invalidation notifications.
 pub struct MmuIntervalNotifierOps {
+    /// Handles a complete invalidation range in one call; returns `false` if
+    /// invalidation cannot proceed without blocking.
     pub invalidate: Option<
         unsafe extern "C" fn(*mut MmuIntervalNotifier, *const MmuNotifierRange, c_ulong) -> bool,
     >,
+    /// Begins invalidation and may return a token through the final out-pointer
+    /// for later completion.
     pub invalidate_start: Option<
         unsafe extern "C" fn(
             *mut MmuIntervalNotifier,
@@ -37,13 +53,21 @@ pub struct MmuIntervalNotifierOps {
             *mut *mut MmuIntervalNotifierFinish,
         ) -> bool,
     >,
+    /// Completes an invalidation begun by `invalidate_start`.
     pub invalidate_finish: Option<unsafe extern "C" fn(*mut MmuIntervalNotifierFinish)>,
 }
 #[repr(C)]
+/// Opaque type for a Linux `struct mmu_notifier_range` passed by the host.
+///
+/// This compatibility layer only forwards pointers to this type and never
+/// dereferences or interprets it.
 pub struct MmuNotifierRange {
     _opaque: [u8; 0],
 }
 #[repr(C)]
+/// Opaque completion token created by `invalidate_start`.
+///
+/// The token is passed back to `invalidate_finish` without being inspected.
 pub struct MmuIntervalNotifierFinish {
     _opaque: [u8; 0],
 }

@@ -22,13 +22,21 @@ use crate::{
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+/// C-layout Linux `struct xarray` header with an ordered-map backing store.
 pub struct XArray {
+    /// Spinlock protecting the stored entries and backend metadata.
     pub xa_lock: Spinlock,
+    /// Bitmask of Linux `XA_FLAGS_*` configuration flags.
     pub xa_flags: u32,
+    /// Opaque pointer to the backend entry map, or null before allocation.
     pub xa_head: *mut c_void,
 }
 
 impl XArray {
+    /// Creates an empty XArray header with the supplied flags.
+    ///
+    /// The entry map is allocated lazily when initialization or storage first
+    /// needs it.
     pub const fn new(flags: u32) -> Self {
         Self {
             xa_lock: Spinlock::new(),
@@ -47,13 +55,19 @@ struct XaEntries {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+/// Inclusive index range used by cyclic XArray allocation.
 pub struct XaLimit {
+    /// Lowest index eligible for allocation.
     pub min: u32,
+    /// Highest index eligible for allocation.
     pub max: u32,
 }
 
+/// XArray flag indicating allocation-capable entries.
 pub const XA_FLAGS_ALLOC: u32 = 1 << 1;
+/// XArray flag requesting IRQ-saving locking for the C-ABI wrappers.
 pub const XA_FLAGS_LOCK_IRQ: u32 = 1 << 2;
+/// Limit covering the full `u32` index space.
 pub const XA_LIMIT_32B: XaLimit = XaLimit {
     min: 0,
     max: u32::MAX,
@@ -82,6 +96,11 @@ unsafe fn entries<T>(array: *mut T, allocate: bool) -> *mut XaEntries {
     }
 }
 
+/// Initializes the XArray header at the start of `array` with `flags`.
+///
+/// `array` must be a properly aligned live allocation whose prefix is an
+/// `XArray` header. Initialization overwrites the header and allocates an
+/// empty backing map.
 pub fn xa_init_flags<T>(array: &mut T, flags: u32) {
     // SAFETY: `array` is an exclusive reference whose memory begins with `XArrayHeader`.
     // Mutating `xa_flags` and allocating `xa_head` via `entries` is exclusive and safe.
@@ -91,6 +110,10 @@ pub fn xa_init_flags<T>(array: &mut T, flags: u32) {
     }
 }
 
+/// Releases the backing map of the XArray header at the start of `array`.
+///
+/// The header must be an `XArray` prefix and must not be used for storage
+/// again until [`xa_init_flags`] is called.
 pub fn xa_destroy<T>(array: &mut T) {
     // SAFETY: `array` is an exclusive reference whose memory begins with `XArrayHeader`.
     // `xa_head` was allocated via `Box::into_raw` in `entries`, so reconstructing the `Box`
@@ -104,42 +127,60 @@ pub fn xa_destroy<T>(array: &mut T) {
     }
 }
 
+/// Acquires the XArray's spinlock without changing local interrupt state.
+///
+/// The array must contain an initialized `XArray` header. Callers must pair
+/// this with [`xa_unlock`].
 pub fn xa_lock<T>(array: &mut T) {
     // SAFETY: `array` is an exclusive reference whose memory begins with `XArrayHeader`,
     // containing an aligned, initialized `xa_lock`.
     unsafe { spin_lock(&mut (*header(array)).xa_lock) }
 }
 
+/// Releases the spinlock acquired by [`xa_lock`].
 pub fn xa_unlock<T>(array: &mut T) {
     // SAFETY: `array` is an exclusive reference whose memory begins with `XArrayHeader`,
     // containing an aligned, initialized `xa_lock`.
     unsafe { spin_unlock(&mut (*header(array)).xa_lock) }
 }
 
+/// Acquires the XArray spinlock and disables local interrupts.
+///
+/// Callers must pair this with [`xa_unlock_irq`] on the same CPU.
 pub fn xa_lock_irq<T>(array: &mut T) {
     // SAFETY: `array` is an exclusive reference whose memory begins with `XArrayHeader`,
     // containing an aligned, initialized `xa_lock`.
     unsafe { spin_lock_irq(&mut (*header(array)).xa_lock) }
 }
 
+/// Releases the lock acquired by [`xa_lock_irq`] and enables local interrupts.
 pub fn xa_unlock_irq<T>(array: &mut T) {
     // SAFETY: `array` is an exclusive reference whose memory begins with `XArrayHeader`,
     // containing an aligned, initialized `xa_lock`.
     unsafe { spin_unlock_irq(&mut (*header(array)).xa_lock) }
 }
 
+/// Acquires the XArray spinlock and saves/disables local interrupt state.
+///
+/// The previous interrupt state is written to `*flags` for passing to
+/// [`xa_unlock_irqrestore`].
 pub fn xa_lock_irqsave<T>(array: &mut T, flags: &mut u64) {
     // SAFETY: `array` is an exclusive reference whose memory begins with `XArrayHeader`,
     // containing an aligned, initialized `xa_lock`.
     unsafe { spin_lock_irqsave(&mut (*header(array)).xa_lock, flags) }
 }
 
+/// Releases the lock acquired by [`xa_lock_irqsave`] and restores `flags`.
 pub fn xa_unlock_irqrestore<T>(array: &mut T, flags: u64) {
     // SAFETY: `array` is an exclusive reference whose memory begins with `XArrayHeader`,
     // containing an aligned, initialized `xa_lock`.
     unsafe { spin_unlock_irqrestore(&mut (*header(array)).xa_lock, flags) }
 }
 
+/// Returns the entry stored at `index`, or null when no entry is recorded.
+///
+/// This helper does not acquire `xa_lock`; callers must hold the lock or have
+/// exclusive access while other threads may mutate the array.
 pub fn xa_load<T, V>(array: &mut T, index: u32) -> *mut V {
     // SAFETY: `array` is an exclusive reference whose memory begins with `XArrayHeader`.
     // `entries` safely retrieves the pointer to `XaEntries` without modifying ownership.
@@ -157,6 +198,10 @@ pub fn xa_load<T, V>(array: &mut T, index: u32) -> *mut V {
     }
 }
 
+/// Stores `value` at `index` without taking the XArray lock.
+///
+/// Returns the previous entry, or null when the index was empty. Callers must
+/// hold `xa_lock` and ensure `value` remains valid while stored.
 pub fn __xa_store<T, V>(array: &mut T, index: u32, value: *mut V, _flags: u32) -> *mut V {
     // SAFETY: `array` is an exclusive reference whose memory begins with `XArrayHeader`.
     // `entries(array, true)` ensures a valid `XaEntries` map is present and exclusively accessed.
@@ -170,6 +215,10 @@ pub fn __xa_store<T, V>(array: &mut T, index: u32, value: *mut V, _flags: u32) -
     }
 }
 
+/// Removes the entry at `index` without taking the XArray lock.
+///
+/// Returns the removed entry, or null when the index was empty. Callers must
+/// hold `xa_lock`.
 pub fn __xa_erase<T, V>(array: &mut T, index: u32) -> *mut V {
     // SAFETY: `array` is an exclusive reference whose memory begins with `XArrayHeader`.
     // `entries(array, false)` accesses the existing map if present.
@@ -182,6 +231,9 @@ pub fn __xa_erase<T, V>(array: &mut T, index: u32) -> *mut V {
     }
 }
 
+/// Removes and returns the entry at `index` under IRQ-saving locking.
+///
+/// Returns null when no entry is stored at `index`.
 pub fn xa_erase_irq<T, V>(array: &mut T, index: u32) -> *mut V {
     let mut flags = 0u64;
     xa_lock_irqsave(array, &mut flags);
@@ -190,6 +242,12 @@ pub fn xa_erase_irq<T, V>(array: &mut T, index: u32) -> *mut V {
     entry
 }
 
+/// Allocates the next free index cyclically within `limit`.
+///
+/// On success, stores `value` at the selected index, writes it to `*index`,
+/// advances `*next` with wraparound, and returns zero. Returns `-EINVAL` when
+/// `limit.min > limit.max`; returns `-ENOMEM` when the GFP mask lacks the
+/// allocation bit required by the heap backend or no free index exists.
 pub fn xa_alloc_cyclic_irq<T, V>(
     array: &mut T,
     index: &mut u32,
@@ -243,6 +301,10 @@ pub fn xa_alloc_cyclic_irq<T, V>(
     0
 }
 
+/// Returns a snapshot of all recorded `(index, entry)` pairs in index order.
+///
+/// The snapshot is not locked after creation; callers must serialize access
+/// with concurrent mutations.
 pub fn xa_snapshot<T>(array: &mut T) -> Vec<(u32, *mut c_void)> {
     // SAFETY: `array` is an exclusive reference whose memory starts with `XArrayHeader`.
     // It safely queries existing entries from the map into a freshly allocated Vec.
@@ -343,6 +405,11 @@ mod tests {
 const _: [(); 0] = [(); offset_of!(XArrayHeader, xa_lock)];
 
 #[macro_export]
+/// Visits a snapshot of an XArray in ascending index order.
+///
+/// Each iteration declares mutable bindings `$index: u32` and
+/// `$entry: *mut _` from [`xa_snapshot`]. The array is not locked during
+/// iteration, so the body must not rely on concurrent updates being blocked.
 macro_rules! xa_for_each {
     ($array:expr, $index:ident, $entry:ident, $body:block) => {{
         let __xa_entries = $crate::xarray::xa_snapshot($array);

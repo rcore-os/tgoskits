@@ -53,11 +53,15 @@ use reg::Dwc3Regs;
 pub use udphy::UdphyParam;
 // pub use usb2phy::Usb2Phy;
 
+/// Hardware reset line used during DWC3 controller or USB PHY initialization.
 pub trait ResetLine: Sync + Send + 'static {
+    /// Asserts the reset line, holding the associated hardware in reset.
     fn assert(&self);
+    /// Deasserts the reset line, releasing the associated hardware from reset.
     fn deassert(&self);
 }
 
+/// Reset line paired with its name for lookup and diagnostics.
 #[derive(Clone)]
 pub struct NamedResetLine {
     name: String,
@@ -65,10 +69,12 @@ pub struct NamedResetLine {
 }
 
 impl NamedResetLine {
+    /// Creates a named reset line by wrapping a concrete [`ResetLine`] in an `Arc`.
     pub fn new(name: impl Into<String>, line: impl ResetLine) -> Self {
         Self::from_arc(name, Arc::new(line))
     }
 
+    /// Creates a named reset line from an existing shared reset-line handle.
     pub fn from_arc(name: impl Into<String>, line: Arc<dyn ResetLine>) -> Self {
         Self {
             name: name.into(),
@@ -76,60 +82,105 @@ impl NamedResetLine {
         }
     }
 
+    /// Returns the reset line's name, typically from the device tree.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// Returns a new shared handle to the underlying reset line.
     pub fn line(&self) -> Arc<dyn ResetLine> {
         self.line.clone()
     }
 }
 
+/// Construction parameters for a DWC3 host controller and its companion PHYs.
 pub struct DwcNewParams<'a> {
+    /// Memory-mapped DWC3/xHCI controller register window.
     pub ctrl: Mmio,
+    /// Memory-mapped USBDP combo PHY register window.
     pub phy: Mmio,
+    /// USBDP PHY lane and reset configuration.
     pub phy_param: UdphyParam<'a>,
+    /// USB2 PHY port and reset configuration.
     pub usb2_phy_param: Usb2PhyParam<'a>,
+    /// Named reset lines available to the controller and PHYs.
     pub rst_list: &'a [NamedResetLine],
+    /// Controller feature and quirk settings.
     pub params: DwcParams,
+    /// DMA context used for controller structures and transfer buffers.
     pub dma: DeviceDma,
+    /// Operating-system hooks used during initialization and reset waits.
     pub kernel: &'static dyn KernelOp,
 }
 
+/// Controller configuration and hardware quirks for a DWC3 host instance.
 #[derive(Debug, Default, Clone)]
 pub struct DwcParams {
+    /// Operating role requested from the dual-role controller.
     pub dr_mode: DrMode,
+    /// Maximum USB link speed advertised by the controller.
     pub max_speed: Speed,
+    /// USB2 high-speed PHY interface type (8-bit UTMI, 16-bit UTMIW, or unknown).
     pub hsphy_mode: UsbPhyInterfaceMode,
+    /// Whether control transfers may use a delayed status stage.
     pub delayed_status: bool,
+    /// Whether endpoint zero uses a bounce buffer for control transfers.
     pub ep0_bounced: bool,
+    /// Whether endpoint zero is expected to enter an IN data phase.
     pub ep0_expect_in: bool,
+    /// Whether the core supports hibernation and uses hibernation scratch buffers.
     pub has_hibernation: bool,
+    /// Whether the controller requires the link power-management erratum workaround.
     pub has_lpm_erratum: bool,
+    /// Whether the USB2 PHY uses UTMI L1 suspend signaling.
     pub is_utmi_l1_suspend: bool,
+    /// Whether the controller is configured as self-powered.
     pub is_selfpowered: bool,
+    /// Whether the controller runs on an FPGA prototype with relaxed timing.
     pub is_fpga: bool,
+    /// Whether DWC3 FIFO sizes require resizing before use.
     pub needs_fifo_resize: bool,
+    /// Whether device-mode pull-ups are already connected.
     pub pullups_connected: bool,
+    /// Whether FIFO resizing should be performed during initialization.
     pub resize_fifos: bool,
+    /// Whether a SETUP packet is pending in the controller's endpoint state.
     pub setup_packet_pending: bool,
+    /// Whether a DWC3 Start Configuration command has already been issued.
     pub start_config_issued: bool,
+    /// Whether control transfers use a three-stage setup sequence.
     pub three_stage_setup: bool,
+    /// Whether USB3 data scrambling should be disabled for this controller.
     pub disable_scramble_quirk: bool,
+    /// Whether to enable the USB2 exit-LFPS workaround.
     pub u2exit_lfps_quirk: bool,
+    /// Whether to enable the `U2SSINP3OK` USB3 PHY setting.
     pub u2ss_inp3_quirk: bool,
+    /// Whether to request P0/P1/P2/P3 power-state transitions.
     pub req_p1p2p3_quirk: bool,
+    /// Whether to enable the `DEP1P2P3` power-state delay workaround.
     pub del_p1p2p3_quirk: bool,
+    /// Whether to enable the `DEPOCHANGE` PHY power-change delay workaround.
     pub del_phy_power_chg_quirk: bool,
+    /// Whether to enable LFPS filtering on the USB3 PHY.
     pub lfps_filter_quirk: bool,
+    /// Whether receiver detection should use polling.
     pub rx_detect_poll_quirk: bool,
+    /// Whether to disable USB3 PHY suspend during host operation.
     pub dis_u3_susphy_quirk: bool,
+    /// Whether to disable USB2 PHY suspend during host operation.
     pub dis_u2_susphy_quirk: bool,
+    /// Whether to disable USB3 U1/U2 link power management.
     pub dis_u1u2_quirk: bool,
+    /// Whether to disable USB2 external LPM signaling (`ENBLSLPM`).
     pub dis_enblslpm_quirk: bool,
+    /// Whether the USB2 PHY lacks a free-running clock.
     pub dis_u2_freeclk_exists_quirk: bool,
+    /// Whether to override USB3 transmitter de-emphasis.
     pub tx_de_emphasis_quirk: bool,
-    pub tx_de_emphasis: u8,        // 2 bits
+    /// Two-bit transmitter de-emphasis value used when `tx_de_emphasis_quirk` is set.
+    pub tx_de_emphasis: u8, // 2 bits
+    /// Raw 5-bit UTMI data-width setting for the USB2 PHY interface.
     pub usb2_phyif_utmi_width: u8, // 5 bits
 }
 

@@ -10,8 +10,11 @@ static PENDING: BootCell<Option<(usize, usize)>> = BootCell::new(None);
 /// Physical host archive pinned until the runtime finishes unpacking it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InitramfsRange {
+    /// Inclusive physical start address of the archive bytes.
     pub start: usize,
+    /// Exclusive physical end address of the archive bytes.
     pub end: usize,
+    /// Whether complete pages of the archive can be reclaimed after use.
     pub reclaimable: bool,
 }
 
@@ -41,10 +44,14 @@ pub struct Initramfs {
 }
 
 impl Initramfs {
+    /// Returns the physical range covering the archive's immutable bytes.
     pub fn range(&self) -> InitramfsRange {
         self.range
     }
 
+    /// Borrows the archive bytes through the architecture's direct mapping.
+    ///
+    /// The returned slice remains valid for as long as this owner is alive.
     pub fn bytes(&self) -> &[u8] {
         let pointer = crate::mem::phys_to_virt(self.range.start);
         // SAFETY: publication validated and reserved these immutable bytes;
@@ -91,7 +98,11 @@ pub(crate) fn reclaimable_archive_pages() -> Option<PhysicalRange> {
 /// Complete archive pages and the original inherited arena allocation, if any.
 #[derive(Debug, PartialEq, Eq)]
 pub struct InitramfsPages {
+    /// Complete page-aligned physical range that can be returned to the
+    /// general allocator.
     pub range: PhysicalRange,
+    /// Original inherited arena allocation, when ownership was transferred
+    /// from an earlier boot stage.
     pub inherited_allocation: Option<PhysicalRange>,
 }
 

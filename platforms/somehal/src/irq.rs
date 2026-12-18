@@ -1,9 +1,12 @@
+//! Interrupt-domain, controller, routing, and IPI management.
+
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use ax_sync::{RawSpinLock, RawSpinLockIrqSaveGuard, RawSpinLockUnpinnedGuard};
 pub use rdif_intc;
 use rdif_intc::Intc;
+/// Alias for the framework IRQ identifier passed to interrupt controllers.
 pub type ControllerIrqId = irq_framework::IrqId;
 pub use irq_framework::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, CpuId, HwIrq, IrqDomainId,
@@ -38,24 +41,41 @@ const DYNAMIC_IRQ_DOMAIN_BASE: u16 = 7;
 const INVALID_IRQ_DOMAIN: u16 = u16::MAX;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Classification of an IRQ controller domain and its position in the routing
+/// hierarchy.
 pub enum IrqDomainKind {
+    /// x86 I/O APIC external interrupt controller.
     X86IoApic,
+    /// x86 root MSI controller domain.
     X86Msi,
+    /// Arm Generic Interrupt Controller domain.
     AArch64Gic,
+    /// RISC-V Platform-Level Interrupt Controller domain.
     RiscvPlic,
+    /// RISC-V Advanced Platform-Level Interrupt Controller domain.
     RiscvAplic,
+    /// LoongArch extended I/O interrupt controller domain.
     LoongArchEioIntc,
+    /// LoongArch PCH programmable interrupt controller domain.
     LoongArchPchPic,
+    /// LoongArch LIO interrupt controller domain.
     LoongArchLioIntc,
+    /// Generic MSI parent domain that routes child MSI-X domains.
     MsiParent,
+    /// Per-device PCI MSI-X child domain.
     PciMsix,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Registered IRQ controller domain and its controller ownership.
 pub struct IrqDomain {
+    /// Framework-unique identifier assigned to this domain.
     pub id: IrqDomainId,
+    /// Registry device identifier of the controller that owns this domain.
     pub owner: DeviceId,
+    /// Parent domain in the routing hierarchy, or `None` for a root domain.
     pub parent: Option<IrqDomainId>,
+    /// Controller classification used for lookup and routing validation.
     pub kind: IrqDomainKind,
 }
 
@@ -138,10 +158,21 @@ static LOONGARCH_EIOINTC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOM
 static LOONGARCH_PCH_PIC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
 static LOONGARCH_LIOINTC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
 
+/// Allocates or returns the root IRQ domain for `owner` and `kind`.
+///
+/// A singleton controller kind may have only one root domain. Calling again
+/// with the same owner and kind returns the existing identifier. Returns
+/// [`IrqError::Unsupported`] for a non-singleton kind or a conflicting owner,
+/// and [`IrqError::NoMemory`] when no dynamic domain identifier is available.
 pub fn alloc_irq_domain(owner: DeviceId, kind: IrqDomainKind) -> Result<IrqDomainId, IrqError> {
     register_irq_domain(owner, None, kind)
 }
 
+/// Registers a root IRQ domain, optionally using a preferred dynamic ID.
+///
+/// Returns the existing domain when `owner` and `kind` already match and the
+/// preferred identifier is compatible. Returns [`IrqError::Busy`] for a
+/// conflicting preferred ID or [`IrqError::InvalidIrq`] for a reserved ID.
 pub fn register_irq_domain(
     owner: DeviceId,
     preferred: Option<IrqDomainId>,
@@ -150,6 +181,11 @@ pub fn register_irq_domain(
     register_domain(owner, preferred, None, kind)
 }
 
+/// Allocates or returns a child IRQ domain under `parent`.
+///
+/// Child domains are supported for non-singleton kinds such as MSI-X
+/// controllers. Returns [`IrqError::InvalidIrq`] when `parent` is not
+/// registered and [`IrqError::Unsupported`] for singleton controller kinds.
 pub fn alloc_child_irq_domain(
     owner: DeviceId,
     parent: IrqDomainId,
@@ -158,6 +194,11 @@ pub fn alloc_child_irq_domain(
     register_child_irq_domain(owner, None, parent, kind)
 }
 
+/// Registers a child IRQ domain under `parent` with an optional preferred ID.
+///
+/// Reuses an existing matching owner, parent, and kind when compatible.
+/// Returns [`IrqError::InvalidIrq`] for a missing parent or reserved ID and
+/// [`IrqError::Busy`] for a conflicting identifier.
 pub fn register_child_irq_domain(
     owner: DeviceId,
     preferred: Option<IrqDomainId>,
@@ -267,6 +308,7 @@ fn next_dynamic_domain(domains: &[IrqDomain]) -> Result<IrqDomainId, IrqError> {
     Err(IrqError::NoMemory)
 }
 
+/// Looks up a registered IRQ domain by its framework identifier.
 pub fn domain_by_id(id: IrqDomainId) -> Option<IrqDomain> {
     IRQ_DOMAINS
         .lock()
@@ -275,6 +317,10 @@ pub fn domain_by_id(id: IrqDomainId) -> Option<IrqDomain> {
         .copied()
 }
 
+/// Finds an IRQ domain owned by `owner`.
+///
+/// A root domain is preferred when the device publishes multiple domains;
+/// otherwise the first matching child domain is returned.
 pub fn domain_by_owner(owner: DeviceId) -> Option<IrqDomain> {
     let domains = irq_domains();
     domains
@@ -284,10 +330,15 @@ pub fn domain_by_owner(owner: DeviceId) -> Option<IrqDomain> {
         .copied()
 }
 
+/// Looks up a registered singleton IRQ domain by controller kind.
 pub fn domain_by_kind(kind: IrqDomainKind) -> Option<IrqDomain> {
     domain_by_kind_fast(kind).and_then(domain_by_id)
 }
 
+/// Returns the registered identifier for a singleton controller kind without
+/// taking the domain registry lock.
+///
+/// Returns `None` for unregistered kinds and for non-singleton kinds.
 pub fn domain_by_kind_fast(kind: IrqDomainKind) -> Option<IrqDomainId> {
     let slot = domain_slot(kind)?;
     match slot.load(Ordering::Acquire) {
@@ -296,6 +347,7 @@ pub fn domain_by_kind_fast(kind: IrqDomainKind) -> Option<IrqDomainId> {
     }
 }
 
+/// Reports whether `id` is registered with controller kind `kind`.
 pub fn domain_is_kind(id: IrqDomainId, kind: IrqDomainKind) -> bool {
     if domain_slot(kind).is_some() {
         return domain_by_kind_fast(kind) == Some(id);
@@ -303,11 +355,18 @@ pub fn domain_is_kind(id: IrqDomainId, kind: IrqDomainKind) -> bool {
     domain_by_id(id).is_some_and(|domain| domain.kind == kind)
 }
 
+/// Returns the interrupt controller device that owns `domain`.
+///
+/// Returns [`IrqError::Unsupported`] if the domain is unknown or its device is
+/// not available.
 pub fn intc_by_domain(domain: IrqDomainId) -> Result<Device<Intc>, IrqError> {
     let domain = domain_by_id(domain).ok_or(IrqError::Unsupported)?;
     rdrive::get::<Intc>(domain.owner).map_err(|_| IrqError::Unsupported)
 }
 
+/// Enables or disables `irq` directly through its owning interrupt controller.
+///
+/// Returns [`IrqError::Busy`] if the controller lock is already held.
 pub fn set_controller_irq_enabled(irq: IrqId, enabled: bool) -> Result<(), IrqError> {
     let intc = intc_by_domain(irq.domain)?;
     let mut intc = intc.try_lock().map_err(|_| IrqError::Busy)?;
@@ -315,11 +374,14 @@ pub fn set_controller_irq_enabled(irq: IrqId, enabled: bool) -> Result<(), IrqEr
 }
 
 #[must_use = "dropping ActiveIrq completes the interrupt in the interrupt controller"]
+/// An acknowledged interrupt whose controller completion runs when dropped.
 pub struct ActiveIrq {
     inner: <Plat as PlatOp>::ActiveIrq,
 }
 
 impl ActiveIrq {
+    /// Returns the framework IRQ identifier after resolving any route from the
+    /// controller-visible parent IRQ to its leaf IRQ.
     pub fn id(&self) -> IrqId {
         resolve_irq_route(Plat::active_irq_id(&self.inner))
     }
@@ -378,6 +440,12 @@ pub fn complete_deferred_riscv_plic_claim(context: usize, source: u32) -> Result
     }
 }
 
+/// Associates a controller-visible parent IRQ with its leaf IRQ.
+///
+/// `parent` must belong to a domain that is a strict ancestor of `leaf`'s
+/// domain. The mapping is idempotent for the same pair. Returns
+/// [`IrqError::InvalidIrq`] for an invalid hierarchy and [`IrqError::Busy`]
+/// when either side is already mapped to a different IRQ.
 pub fn map_irq_route(parent: IrqId, leaf: IrqId) -> Result<(), IrqError> {
     if parent == leaf {
         return Err(IrqError::InvalidIrq);
@@ -431,6 +499,9 @@ fn domain_has_strict_ancestor(
     false
 }
 
+/// Removes the mapping between `parent` and `leaf`.
+///
+/// Returns [`IrqError::InvalidIrq`] if no matching route is registered.
 pub fn unmap_irq_route(parent: IrqId, leaf: IrqId) -> Result<(), IrqError> {
     let mut routes = irq_routes();
     let Some(index) = routes
@@ -464,6 +535,7 @@ pub fn resolve_irq_route(parent: IrqId) -> IrqId {
         .map_or(parent, |route| route.leaf)
 }
 
+/// Returns the parent IRQ that routes to `leaf`, if one is registered.
 pub fn parent_irq_for_leaf(leaf: IrqId) -> Option<IrqId> {
     irq_routes()
         .iter()
@@ -477,7 +549,10 @@ pub enum IpiTarget {
     /// Send to the current CPU.
     Current,
     /// Send to a specific CPU.
-    Cpu(CpuId),
+    Cpu(
+        /// Logical identifier of the target CPU.
+        CpuId,
+    ),
 }
 
 /// Hardware routing preference for a global IRQ line.
@@ -486,7 +561,10 @@ pub enum IrqAffinity {
     /// Leave routing unchanged or platform-selected.
     Any,
     /// Route to one logical CPU.
-    Fixed { cpu_id: usize },
+    Fixed {
+        /// Logical CPU index to which the IRQ is routed.
+        cpu_id: usize,
+    },
 }
 
 fn setup_irq_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId, IrqError> {
@@ -501,16 +579,19 @@ fn setup_irq_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId, Irq
 }
 
 #[cfg(target_arch = "aarch64")]
+/// Translates and configures an FDT IRQ descriptor through `irq_parent`.
 pub fn irq_setup_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId, IrqError> {
     setup_irq_by_fdt(irq_parent, irq_cell)
 }
 
 #[cfg(target_arch = "riscv64")]
+/// Translates and configures an FDT IRQ descriptor through `irq_parent`.
 pub fn irq_setup_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId, IrqError> {
     setup_irq_by_fdt(irq_parent, irq_cell)
 }
 
 #[cfg(target_arch = "loongarch64")]
+/// Translates and configures an FDT IRQ descriptor through `irq_parent`.
 pub fn irq_setup_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId, IrqError> {
     setup_irq_by_fdt(irq_parent, irq_cell)
 }
@@ -520,37 +601,54 @@ pub fn irq_setup_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId,
     target_arch = "riscv64",
     target_arch = "loongarch64"
 )))]
+/// Translates and configures an FDT IRQ descriptor through `irq_parent`.
 pub fn irq_setup_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId, IrqError> {
     setup_irq_by_fdt(irq_parent, irq_cell)
 }
 
+/// Enables or disables `irq`, applying the operation to its parent hardware
+/// line when `irq` is a routed leaf.
 pub fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), IrqError> {
     debug!("Setting IRQ {:?} enable to {}", irq, enable);
     Plat::irq_set_enable(parent_irq_for_leaf(irq).unwrap_or(irq), enable)
 }
 
+/// Sets the hardware affinity of `irq`, applying it to the parent hardware line
+/// when `irq` is a routed leaf.
 pub fn irq_set_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
     Plat::irq_set_affinity(parent_irq_for_leaf(irq).unwrap_or(irq), affinity)
 }
 
+/// Sends the inter-processor interrupt identified by `irq` to `target`.
 pub fn send_ipi(irq: IrqId, target: IpiTarget) -> Result<(), IrqError> {
     Plat::send_ipi(irq, target)
 }
 
+/// Returns the framework IRQ identifier used for inter-processor interrupts.
 pub fn ipi_irq() -> IrqId {
     Plat::ipi_irq()
 }
 
+/// Returns the framework IRQ identifier used by the system timer.
 pub fn systick_irq() -> IrqId {
     Plat::systick_irq()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Boot role of the CPU whose interrupt state is being initialized.
 pub enum CpuBootRole {
+    /// The primary boot CPU.
     Primary,
+    /// A secondary CPU released after the primary boot.
     Secondary,
 }
 
+/// Probes pre-kernel interrupt controllers and initializes boot IRQ state for
+/// the primary CPU identified by logical index `cpu_id`.
+///
+/// If the device registry is not initialized, probes are skipped and only
+/// architecture CPU state is initialized. Returns [`IrqError::Controller`] when
+/// a required controller probe fails; optional MSI probe failures are ignored.
 pub fn init_boot_irqs(cpu_id: usize) -> Result<(), IrqError> {
     if !rdrive::is_initialized() {
         warn!("rdrive is not initialized; skip boot IRQ probe");
@@ -596,28 +694,44 @@ fn finish_boot_irq_probe_stage(
     }
 }
 
+/// Initializes boot interrupt state for the secondary CPU at logical index
+/// `cpu_id`.
 pub fn init_secondary_boot_irqs(cpu_id: usize) {
     Plat::init_secondary_boot_irqs(cpu_id);
 }
 
 #[cfg(target_arch = "aarch64")]
+/// Builds an IRQ identifier in the registered AArch64 GIC domain for `hwirq`.
+///
+/// Panics if no GIC domain has been registered.
 pub fn aarch64_gic_irq_id(hwirq: HwIrq) -> IrqId {
     crate::arch::gic_irq_id(hwirq)
 }
 
 #[cfg(target_arch = "aarch64")]
+/// Builds an IRQ identifier in the registered AArch64 GIC domain for `hwirq`.
+///
+/// Returns [`IrqError::Unsupported`] if no GIC domain has been registered.
 pub fn aarch64_gic_irq_id_checked(hwirq: HwIrq) -> Result<IrqId, IrqError> {
     crate::arch::gic_irq_id_checked(hwirq)
 }
 
+/// Claims the currently pending interrupt for the calling CPU.
+///
+/// `raw` is the architecture trap vector or interrupt cause supplied by the
+/// trap entry. Returns `None` for a spurious or unrecognized interrupt.
 pub fn begin_irq(raw: usize) -> Option<ActiveIrq> {
     Plat::begin_irq(raw).map(|inner| ActiveIrq { inner })
 }
 
+/// Resolves a firmware or controller interrupt source to a framework IRQ
+/// identifier in its owning domain.
 pub fn resolve_irq_source(source: IrqSource) -> Result<IrqId, IrqError> {
     Plat::resolve_irq_source(source)
 }
 
+/// Sends the platform inter-processor interrupt to the logical CPU at
+/// `cpu_id`.
 pub fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
     Plat::send_ipi_to_cpu(cpu_id)
 }
