@@ -16,8 +16,11 @@ const NO_CONTROLLERS: &[&str] = &[];
 /// The discretionary access metadata of a cgroup's `cgroup.procs` file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcsPermissions {
+    /// User ID of the `cgroup.procs` owner.
     pub uid: u32,
+    /// Group ID of the `cgroup.procs` owner.
     pub gid: u32,
+    /// Permission mode bits of `cgroup.procs`.
     pub mode: u16,
 }
 

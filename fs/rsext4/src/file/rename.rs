@@ -23,10 +23,18 @@ pub struct RenameOptions {
 }
 
 impl RenameOptions {
+    /// Replaces an existing destination atomically when present.
     pub const REPLACE: Self = Self::new(false, false, false);
+    /// Fails with `AlreadyExists` when the destination exists.
     pub const NO_REPLACE: Self = Self::new(true, false, false);
+    /// Atomically exchanges the source and an existing destination, failing
+    /// with `NotFound` when the destination is absent.
     pub const EXCHANGE: Self = Self::new(false, true, false);
+    /// Requests whiteout creation at the source location (currently rejected
+    /// as unsupported by the rename implementation).
     pub const WHITEOUT: Self = Self::new(false, false, true);
+    /// Requests whiteout creation while also forbidding replacement (currently
+    /// rejected as unsupported by the rename implementation).
     pub const WHITEOUT_NO_REPLACE: Self = Self::new(true, false, true);
 
     const fn new(no_replace: bool, exchange: bool, whiteout: bool) -> Self {
@@ -37,14 +45,18 @@ impl RenameOptions {
         }
     }
 
+    /// Returns whether an existing destination must not be replaced.
     pub const fn no_replace(self) -> bool {
         self.no_replace
     }
 
+    /// Returns whether the operation exchanges source and destination instead
+    /// of moving the source.
     pub const fn exchange(self) -> bool {
         self.exchange
     }
 
+    /// Returns whether a whiteout entry was requested at the source location.
     pub const fn whiteout(self) -> bool {
         self.whiteout
     }
@@ -59,13 +71,19 @@ impl Default for RenameOptions {
 /// The namespace transition committed by the core rename transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RenameEffect {
+    /// No namespace transition was committed.
     #[default]
     Unchanged,
+    /// The source entry was moved to the target name.
     Moved {
+        /// Inode number of the moved source entry.
         source: InodeNumber,
     },
+    /// The source and target entries were exchanged.
     Exchanged {
+        /// Inode number that occupied the source name before the exchange.
         source: InodeNumber,
+        /// Inode number that occupied the target name before the exchange.
         target: InodeNumber,
     },
 }
@@ -74,14 +92,20 @@ pub enum RenameEffect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[must_use]
 pub struct RenameOutcome {
+    /// Namespace transition committed by the rename.
     pub effect: RenameEffect,
+    /// Unlink outcome for a replaced destination, or `None` when no target was
+    /// removed.
     pub replaced: Option<UnlinkOutcome>,
 }
 
 /// Confirmed rename evidence, or loss of certainty about the two names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenameMutationEffect {
+    /// The rename outcome is known, including a proven unchanged result.
     Known(RenameOutcome),
+    /// Editing began, but a journal abort makes rollback unprovable, so the
+    /// final names are unknown.
     Indeterminate,
 }
 

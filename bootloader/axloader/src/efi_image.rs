@@ -13,24 +13,36 @@ const PE_BASE_RELOCATION_DIRECTORY: usize = 5;
 const PE_SECTION_HEADER_SIZE: usize = 40;
 const PE_SECTION_EXECUTE: u32 = 0x2000_0000;
 
+/// A PE section header described in image-relative and file-relative offsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Section {
+    /// Image-relative virtual address at which the section begins.
     pub virtual_address: usize,
+    /// Virtual size declared for the section, in bytes.
     pub virtual_size: usize,
+    /// File offset of the section's raw data, in bytes.
     pub raw_offset: usize,
+    /// Size of the section's raw data in the file, in bytes.
     pub raw_size: usize,
+    /// PE section characteristic flags, including execute permission.
     pub characteristics: u32,
 }
 
+/// Parsed layout fields of a fixed-base LoongArch64 EFI PE image.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Layout {
+    /// Size of the PE headers, in bytes, up to the first section.
     pub headers: usize,
+    /// Sections declared in the PE section table.
     pub sections: Vec<Section>,
+    /// Declared in-memory image size, in bytes (`SizeOfImage`).
     pub image_size: usize,
+    /// Image-relative entry address, in bytes (`AddressOfEntryPoint`).
     pub entry: usize,
 }
 
 impl Layout {
+    /// Returns whether `entry` falls inside a section with execute permission.
     pub fn entry_is_executable(&self) -> bool {
         self.sections.iter().any(|section| {
             section.characteristics & PE_SECTION_EXECUTE != 0
@@ -42,6 +54,11 @@ impl Layout {
         })
     }
 
+    /// Validates this layout against an input file of `file_size` bytes.
+    ///
+    /// Returns a static diagnostic if the headers or entry are out of bounds,
+    /// any section exceeds the image or file, sections overlap, or the entry is
+    /// outside all executable sections.
     pub fn validate(&self, file_size: usize) -> Result<(), &'static str> {
         if self.headers > self.image_size
             || self.entry < self.headers
@@ -81,6 +98,13 @@ impl Layout {
     }
 }
 
+/// Parses the headers of a fixed-base LoongArch64 EFI PE image.
+///
+/// Fails if the image lacks valid DOS/PE headers, does not target LoongArch64,
+/// uses an unsupported optional header or nonzero image base, declares base
+/// relocations, exceeds [`MAX_IMAGE_BYTES`],
+/// or has truncated headers. Section layout is checked separately by
+/// [`Layout::validate`].
 pub fn layout(image: &[u8]) -> Result<Layout, &'static str> {
     if image.len() < 0x40 || &image[..2] != b"MZ" {
         return Err("invalid EFI image signature");

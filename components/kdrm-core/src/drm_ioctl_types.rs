@@ -13,17 +13,27 @@ use core::{
 };
 
 #[repr(C)]
+/// Dispatch metadata for one DRM ioctl command.
 pub struct DrmIoctlDesc {
+    /// Encoded Linux ioctl command number.
     pub cmd: u32,
+    /// Access-control flags required to invoke this command.
     pub flags: DrmIoctlFlags,
+    /// Type-erased ioctl handler pointer whose signature depends on `cmd`.
     pub func: *mut c_void,
+    /// NUL-terminated command name used for diagnostics and fdinfo.
     pub name: *mut c_char,
 }
 
+/// Bitmask of DRM ioctl access-control requirements and allowances.
 pub type DrmIoctlFlags = u32;
+/// Caller must hold an authenticated DRM client.
 pub const DRM_AUTH: DrmIoctlFlags = 1;
+/// Caller must be the current DRM master.
 pub const DRM_MASTER: DrmIoctlFlags = 2;
+/// Caller must have superuser privileges.
 pub const DRM_ROOT_ONLY: DrmIoctlFlags = 4;
+/// Command is also allowed on render-only DRM nodes.
 pub const DRM_RENDER_ALLOW: DrmIoctlFlags = 32;
 
 unsafe impl Sync for DrmIoctlDesc {}

@@ -232,6 +232,8 @@ pub struct VmSnapshot {
     pub last_failure: Option<AxVmError>,
     /// Reason recorded by the owner for the most recent stop.
     pub last_stop_reason: Option<StopReason>,
+    /// Retirement result of the last run, if teardown reached that boundary.
+    pub run_retirement: Option<crate::RunRetirement>,
     /// CPU observation.
     pub cpu: CpuObservation,
     /// Memory observation.
@@ -597,7 +599,8 @@ impl VmManager {
     /// # Errors
     ///
     /// Returns an error when the host lacks hardware virtualization support or
-    /// host virtualization cannot be enabled on every CPU.
+    /// virtualization discovery fails or fails to complete. Secondary CPUs
+    /// without virtualization support remain excluded from vCPU placement.
     pub fn new() -> AxVmResult<Self> {
         let host = default_host();
         if !host.has_hardware_support() {
@@ -1534,6 +1537,7 @@ mod tests {
             current_operation: None,
             last_failure: None,
             last_stop_reason: None,
+            run_retirement: None,
             cpu: CpuObservation {
                 vcpu_num: 0,
                 running_vcpu_count: 0,

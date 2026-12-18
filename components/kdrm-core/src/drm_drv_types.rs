@@ -25,40 +25,72 @@ use crate::{
 };
 
 #[repr(C)]
+/// Driver registration, lifecycle callbacks and metadata for a DRM device.
 pub struct DrmDriver {
+    /// Initialize the driver for a DRM device and feature flags; returns zero or a
+    /// negative errno on failure.
     pub load: Option<unsafe extern "C" fn(*mut DrmDevice, u64) -> i32>,
+    /// Handle a new open of the DRM device; returns zero or a negative errno.
     pub open: Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmFile) -> i32>,
+    /// Run per-driver cleanup after a DRM file has been closed.
     pub postclose: Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmFile)>,
+    /// Tear down driver state when the DRM device is unregistered.
     pub unload: Option<unsafe extern "C" fn(*mut DrmDevice)>,
+    /// Free driver state when the final DRM device reference is released.
     pub release: Option<unsafe extern "C" fn(*mut DrmDevice)>,
+    /// Notify the driver that a file gained or lost DRM master status.
     pub master_set: Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmFile, bool)>,
+    /// Legacy notification that a file lost DRM master status.
     pub master_drop: Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmFile)>,
+    /// Create driver-specific debugfs entries for a DRM minor node.
     pub debugfs_init: Option<unsafe extern "C" fn(*mut DrmMinor)>,
+    /// Allocate a driver-specific GEM object of the requested size in bytes.
     pub gem_create_object: Option<unsafe extern "C" fn(*mut DrmDevice, usize) -> *mut DrmGemObject>,
+    /// Export a GEM handle as a dma-buf file descriptor; writes `prime_fd` and returns
+    /// zero or a negative errno.
     pub prime_handle_to_fd:
         Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmFile, u32, u32, *mut i32) -> i32>,
+    /// Import a dma-buf file descriptor as a GEM handle; writes the handle and returns
+    /// zero or a negative errno.
     pub prime_fd_to_handle:
         Option<unsafe extern "C" fn(*mut DrmDevice, *mut DrmFile, i32, *mut u32) -> i32>,
+    /// Wrap an imported dma-buf in a GEM object.
     pub gem_prime_import:
         Option<unsafe extern "C" fn(*mut DrmDevice, *mut c_void) -> *mut DrmGemObject>,
+    /// Wrap an imported dma-buf and its scatter-gather table in a GEM object.
     pub gem_prime_import_sg_table: Option<
         unsafe extern "C" fn(*mut DrmDevice, *mut c_void, *mut SgTable) -> *mut DrmGemObject,
     >,
+    /// Implement `DRM_IOCTL_MODE_CREATE_DUMB`; fills the command and returns zero or a
+    /// negative errno.
     pub dumb_create:
         Option<unsafe extern "C" fn(*mut DrmFile, *mut DrmDevice, *mut DrmModeCreateDumb) -> i32>,
+    /// Return a fake mmap offset for a dumb-buffer handle; zero or a negative errno.
     pub dumb_map_offset:
         Option<unsafe extern "C" fn(*mut DrmFile, *mut DrmDevice, u32, *mut u64) -> i32>,
+    /// Probe or initialize fbdev emulation for the requested surface geometry; returns
+    /// zero or a negative errno.
     pub fbdev_probe:
         Option<unsafe extern "C" fn(*mut DrmFbHelper, *mut DrmFbHelperSurfaceSize) -> i32>,
+    /// Print driver-specific per-file state to an fdinfo printer.
     pub show_fdinfo: Option<unsafe extern "C" fn(*mut DrmPrinter, *mut DrmFile)>,
+    /// Driver major version reported to userspace.
     pub major: i32,
+    /// Driver minor version reported to userspace.
     pub minor: i32,
+    /// Driver patch level reported to userspace.
     pub patchlevel: i32,
+    /// NUL-terminated short driver name.
     pub name: *mut c_char,
+    /// NUL-terminated human-readable driver description.
     pub desc: *mut c_char,
+    /// Bitmask of `DRM_DRIVER_*` feature flags.
     pub driver_features: u32,
+    /// Pointer to an array of driver-private ioctl descriptors.
     pub ioctls: *mut DrmIoctlDesc,
+    /// Number of entries in `ioctls`.
     pub num_ioctls: i32,
+    /// Opaque pointer to the driver's `file_operations` table.
     pub fops: *mut c_void,
 }
 

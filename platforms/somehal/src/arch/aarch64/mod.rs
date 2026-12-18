@@ -1,11 +1,16 @@
+//! AArch64 platform integration for the GIC and ARM generic timer.
+
 use crate::{
     common::PlatOp,
     irq::{HwIrq, IrqError, IrqId, IrqSource},
 };
 
+/// GIC interrupt-controller integration for AArch64.
 pub mod gic;
+/// ARM generic timer interrupt discovery and configuration.
 pub mod systick;
 
+/// AArch64 platform operations used by the generic IRQ framework.
 pub struct Plat;
 
 fn gic_domain() -> crate::irq::IrqDomainId {

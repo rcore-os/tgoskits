@@ -1,12 +1,16 @@
 use crate::{BlkError, DeviceInfo, QueueLimits};
 
+/// Runtime-imposed caps used when computing transfer chunk sizes.
 #[derive(Debug, Clone, Copy)]
 pub struct TransferRuntimeCaps {
+    /// Maximum bytes the runtime will transfer in one chunk.
     pub max_transfer_bytes: usize,
+    /// Maximum number of DMA segments the runtime can provide for one chunk.
     pub max_segments: usize,
 }
 
 impl TransferRuntimeCaps {
+    /// Creates runtime transfer capabilities.
     pub const fn new(max_transfer_bytes: usize, max_segments: usize) -> Self {
         Self {
             max_transfer_bytes,
@@ -15,23 +19,32 @@ impl TransferRuntimeCaps {
     }
 }
 
+/// One contiguous DMA segment within a transfer chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferSegment {
     /// Segment byte offset relative to the containing transfer chunk.
     pub byte_offset: usize,
+    /// Segment length in bytes.
     pub byte_len: usize,
 }
 
+/// One transfer chunk sized to fit device, queue, and runtime limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferChunk {
+    /// Starting logical block address of the chunk.
     pub lba: u64,
+    /// Number of logical blocks in the chunk.
     pub block_count: u32,
+    /// Byte offset of this chunk relative to the original transfer base.
     pub byte_offset: usize,
+    /// Length of this chunk in bytes.
     pub byte_len: usize,
     max_segment_size: usize,
 }
 
 impl TransferChunk {
+    /// Returns an iterator that splits this chunk into DMA segments no larger
+    /// than the device's maximum segment size.
     pub fn segments(self) -> TransferSegments {
         TransferSegments {
             remaining_len: self.byte_len,
@@ -41,6 +54,7 @@ impl TransferChunk {
     }
 }
 
+/// Iterator over the contiguous DMA segments of a transfer chunk.
 pub struct TransferSegments {
     remaining_len: usize,
     byte_offset: usize,
@@ -72,6 +86,7 @@ impl ExactSizeIterator for TransferSegments {
     }
 }
 
+/// Configured planner that splits byte ranges into hardware-sized chunks.
 #[derive(Debug, Clone, Copy)]
 pub struct TransferPlanner {
     device: DeviceInfo,
@@ -80,6 +95,11 @@ pub struct TransferPlanner {
 }
 
 impl TransferPlanner {
+    /// Computes the maximum chunk size from the intersection of device, queue,
+    /// and runtime limits.
+    ///
+    /// Returns [`BlkError::InvalidRequest`] when the block geometry, segment
+    /// limits, or runtime caps cannot produce at least one logical block.
     pub fn new(
         device: DeviceInfo,
         limits: QueueLimits,
@@ -94,10 +114,13 @@ impl TransferPlanner {
         })
     }
 
+    /// Returns the maximum number of bytes in each planned chunk.
     pub const fn chunk_size(&self) -> usize {
         self.max_chunk_size
     }
 
+    /// Creates a plan for `byte_len` bytes starting at `lba` with zero buffer
+    /// offset.
     pub fn plan(&self, lba: u64, byte_len: usize) -> Result<TransferPlan, BlkError> {
         TransferPlan::new_with_offset(
             self.device,
@@ -109,6 +132,8 @@ impl TransferPlanner {
         )
     }
 
+    /// Creates a plan starting at `lba` with `byte_len` bytes located at
+    /// `byte_offset` in the original buffer.
     pub fn plan_from(
         &self,
         lba: u64,
@@ -126,6 +151,7 @@ impl TransferPlanner {
     }
 }
 
+/// Iterator that lazily partitions a validated transfer range into chunks.
 #[derive(Debug, Clone, Copy)]
 pub struct TransferPlan {
     next_lba: u64,

@@ -5,19 +5,24 @@ use std::format;
 use axvmconfig::GuestConfig;
 
 use super::{BootImageProvider, fdt::GuestDtbImage, images::ImageLoaderCore};
-use crate::{AxVM, AxVmResult, VMMemoryRegion, ax_err, config::AxVMConfig};
+use crate::{AxVM, AxVmResult, PreparedMemoryLayout, ax_err, config::AxVMConfig};
 
 /// Architecture-prepared VM configuration and optional guest DTB.
 #[derive(Debug, Clone)]
 pub struct PreparedGuestBoot {
     config: GuestConfig,
     guest_dtb: Option<GuestDtbImage>,
+    initial_ramdisk_len: Option<usize>,
 }
 
 impl PreparedGuestBoot {
     /// Returns the architecture-enriched VM configuration.
     pub const fn config(&self) -> &GuestConfig {
         &self.config
+    }
+
+    pub(crate) fn initial_ramdisk_len(&self) -> Option<usize> {
+        self.initial_ramdisk_len
     }
 
     /// Loads all configured guest images into prepared VM memory.
@@ -28,12 +33,11 @@ impl PreparedGuestBoot {
     /// invalid, or guest memory cannot hold the configured image.
     pub(crate) fn load_images(
         self,
-        main_memory: VMMemoryRegion,
+        memory: &PreparedMemoryLayout,
         vm: &mut AxVM,
         provider: &dyn BootImageProvider,
     ) -> AxVmResult {
-        let mut loader =
-            ImageLoaderCore::new(main_memory, self.config, vm, provider, self.guest_dtb);
+        let mut loader = ImageLoaderCore::new(memory, self.config, vm, provider, self.guest_dtb);
         loader.load()
     }
 }
@@ -51,7 +55,16 @@ pub fn prepare_guest_boot(
 ) -> AxVmResult<PreparedGuestBoot> {
     validate_kernel_image(&config, provider)?;
     let guest_dtb = crate::arch::current::prepare_guest_boot(vm_config, &mut config, provider)?;
-    Ok(PreparedGuestBoot { config, guest_dtb })
+    let initial_ramdisk_len = vm_config
+        .image_config
+        .ramdisk
+        .as_ref()
+        .and_then(|ramdisk| ramdisk.size);
+    Ok(PreparedGuestBoot {
+        config,
+        guest_dtb,
+        initial_ramdisk_len,
+    })
 }
 
 fn validate_kernel_image(config: &GuestConfig, provider: &dyn BootImageProvider) -> AxVmResult {

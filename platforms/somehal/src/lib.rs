@@ -1,3 +1,8 @@
+//! Kernel-side platform HAL built on `someboot`.
+//!
+//! Provides CPU-local setup, boot resource ownership, interrupt-controller
+//! management, timer integration, and power control for TGOSKits runtimes.
+
 #![no_std]
 #![cfg_attr(not(test), no_main)]
 #![allow(unused_features)]
@@ -22,12 +27,16 @@ pub mod console;
 pub mod cpu;
 mod driver;
 mod host_initramfs;
+/// Interrupt-domain, controller, routing, and IPI management.
 pub mod irq;
 mod irq_routing;
+/// Platform identification helpers.
 pub mod platform;
+/// Secondary CPU startup and platform power controls.
 pub mod power;
 #[cfg(any(test, target_arch = "riscv64"))]
 mod riscv_aia;
+/// Kernel callbacks and logical CPU binding used by the platform HAL.
 pub mod setup;
 
 cfg_select! {
@@ -96,20 +105,28 @@ use crate::common::PlatOp;
 
 #[cfg(target_arch = "loongarch64")]
 #[path = "arch/loongarch64/mod.rs"]
+/// Architecture-specific platform implementation.
 pub mod arch;
 
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64/mod.rs"]
+/// Architecture-specific platform implementation.
 pub mod arch;
 
 #[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64/mod.rs"]
+/// Architecture-specific platform implementation.
 pub mod arch;
 
 #[cfg(target_arch = "riscv64")]
 #[path = "arch/riscv64/mod.rs"]
+/// Architecture-specific platform implementation.
 pub mod arch;
 
+/// Installs the kernel operation callbacks used by the platform HAL.
+///
+/// Call this once during early kernel initialization before CPU-local or MMIO
+/// operations rely on platform services.
 pub fn init(kernel: &'static dyn KernelOp) {
     setup::set_kernel_op(kernel);
 }
@@ -191,6 +208,10 @@ pub fn post_paging() {
 }
 
 #[unsafe(no_mangle)]
+/// Default secondary-CPU entry that parks the CPU indefinitely.
+///
+/// This fallback is used when the kernel does not install a custom
+/// `#[somehal::secondary_entry]` callback.
 pub extern "C" fn __somehal_secondary_default(_meta: &smp::PerCpuMeta) {
     loop {
         core::hint::spin_loop();

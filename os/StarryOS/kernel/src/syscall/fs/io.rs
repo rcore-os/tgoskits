@@ -9,7 +9,7 @@ use axfs_ng_vfs::{
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
     __kernel_off_t, FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_INSERT_RANGE, FALLOC_FL_KEEP_SIZE,
-    FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE,
+    FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE, O_PATH,
 };
 
 use super::memfd::{
@@ -468,10 +468,12 @@ pub fn sys_fadvise64(
     advice: u32,
 ) -> StarryResult<isize> {
     debug!("sys_fadvise64 <= fd: {fd}, offset: {offset}, len: {len}, advice: {advice}");
-    // Validate fd first: invalid/closed → EBADF, non-file/non-dir → ESPIPE.
-    // Linux fadvise64 accepts regular files, directories, and memfd fds
-    // (advisory hint).
+    // Like Linux fdget(), reject path-only descriptors before checking
+    // the file type or advice.
     let f = get_file_like(fd)?;
+    if f.open_flags() & O_PATH != 0 {
+        return Err(StarryError::BadFileDescriptor);
+    }
     if f.downcast_ref::<File>().is_none()
         && f.downcast_ref::<Directory>().is_none()
         && f.downcast_ref::<Memfd>().is_none()

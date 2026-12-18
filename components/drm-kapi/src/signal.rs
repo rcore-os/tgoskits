@@ -13,6 +13,10 @@ use core::{
     sync::atomic::{AtomicPtr, Ordering},
 };
 
+/// Host callback evaluating Linux `signal_pending_state()` for a task.
+///
+/// `state` is the Linux task-state mask. `task` is an opaque task identity and
+/// must not be dereferenced by the callback.
 pub type SignalPendingState = unsafe extern "C" fn(state: i32, task: *mut c_void) -> bool;
 
 static SIGNAL_PENDING_STATE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());

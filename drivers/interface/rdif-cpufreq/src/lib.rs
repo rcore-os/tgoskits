@@ -1,5 +1,3 @@
-#![no_std]
-
 //! CPU frequency domains and operating points shared by kernel runtimes and SoC drivers.
 //!
 //! A domain contains CPUs that must change frequency together. The SoC driver owns
@@ -7,6 +5,8 @@
 //! runtime may use this interface to implement governors without knowing those
 //! hardware details. Driver calls require ordinary task context and exclusive
 //! access; the runtime serializes calls from governors and fixed-frequency users.
+
+#![no_std]
 
 extern crate alloc;
 
@@ -21,6 +21,7 @@ custom_type!(
 );
 
 impl DomainId {
+    /// Creates a domain identifier from its provider-local numeric value.
     pub const fn new(value: u32) -> Self {
         Self(value)
     }
@@ -29,6 +30,7 @@ impl DomainId {
 /// A hardware frequency domain and the runtime logical CPUs it controls.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DomainInfo {
+    /// Identifier of this frequency domain within the driver.
     pub id: DomainId,
     /// Logical CPU indexes used by the kernel scheduler, not FDT hardware IDs.
     pub cpu_ids: Vec<usize>,
@@ -46,20 +48,28 @@ pub struct OperatingPoint {
 /// Current effective bounds for one domain, including thermal restrictions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrequencyLimits {
+    /// Minimum frequency allowed in hertz.
     pub min_hz: u64,
+    /// Maximum frequency allowed in hertz.
     pub max_hz: u64,
 }
 
+/// Errors reported by CPU frequency controllers.
 #[derive(thiserror::Error, Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrequencyError {
+    /// CPU frequency control is not supported for the requested domain or operation.
     #[error("CPU frequency control is unsupported")]
     NotSupported,
+    /// The controller is not ready to perform frequency changes.
     #[error("CPU frequency control is not ready")]
     NotReady,
+    /// The requested domain identifier is absent or invalid.
     #[error("unknown CPU frequency domain")]
     InvalidDomain,
+    /// The requested operating point is unavailable under current limits.
     #[error("requested operating point is unavailable")]
     OppUnavailable,
+    /// The hardware transition or its confirmation failed.
     #[error("CPU frequency hardware operation or confirmation failed")]
     HardwareFailure,
 }

@@ -19,6 +19,7 @@ use core::{
 };
 
 mod config;
+/// Platform register constants and interrupt descriptors for Rockchip NPUs.
 pub mod data;
 mod err;
 mod gem;
@@ -38,6 +39,7 @@ pub use osal::*;
 use rdif_base::DriverGeneric;
 pub use task::*;
 use tock_registers::interfaces::*;
+/// Userspace ioctl ABI request types and validated submission entry points.
 pub mod ioctrl;
 
 use crate::{data::RknpuData, registers::RknpuCore};
@@ -54,34 +56,64 @@ const fn version(major: u32, minor: u32, patch: u32) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum RknpuAction {
+    /// Read the hardware version from the PC version registers.
     GetHwVersion        = 0,
+    /// Return the packed driver version (`major * 10000 + minor * 100 + patch`).
     GetDrvVersion       = 1,
+    /// Query the NPU clock frequency; currently returns 0.
     GetFreq             = 2,
+    /// Request a clock-frequency change; currently a no-op returning 0.
     SetFreq             = 3,
+    /// Query the NPU supply voltage; currently returns 0.
     GetVolt             = 4,
+    /// Request a voltage change; currently returns [`RknpuError::InternalError`].
     SetVolt             = 5,
+    /// Request a device reset; currently a no-op returning 0.
     ActReset            = 6,
+    /// Query bandwidth priority; currently returns [`RknpuError::InternalError`].
     GetBwPriority       = 7,
+    /// Set bandwidth priority; currently returns [`RknpuError::InternalError`].
     SetBwPriority       = 8,
+    /// Query the expected bandwidth; currently returns [`RknpuError::InternalError`].
     GetBwExpect         = 9,
+    /// Set the expected bandwidth; currently returns [`RknpuError::InternalError`].
     SetBwExpect         = 10,
+    /// Query the bandwidth time window; currently returns [`RknpuError::InternalError`].
     GetBwTw             = 11,
+    /// Set the bandwidth time window; currently returns [`RknpuError::InternalError`].
     SetBwTw             = 12,
+    /// Clear top-level and per-core read/write amount counters.
     ActClrTotalRwAmount = 13,
+    /// Read the device-write amount counter; currently returns 0 when unsupported.
     GetDtWrAmount       = 14,
+    /// Read the device-read amount counter; currently returns 0 when unsupported.
     GetDtRdAmount       = 15,
+    /// Read the weight-read amount counter; currently returns 0 when unsupported.
     GetWtRdAmount       = 16,
+    /// Read total read/write traffic; currently returns 0 when unsupported.
     GetTotalRwAmount    = 17,
+    /// Return 1 when IOMMU-backed submissions are enabled, otherwise 0.
     GetIommuEn          = 18,
+    /// Request a process nice-value change; not applicable here and returns 0.
     SetProcNice         = 19,
+    /// Request NPU power-on; currently a no-op returning 0.
     PowerOn             = 20,
+    /// Request NPU power-off; currently a no-op returning 0.
     PowerOff            = 21,
+    /// Read total internal SRAM size; currently returns 0.
     GetTotalSramSize    = 22,
+    /// Return the configured NBUF/SRAM size, truncated to `u32`.
     GetFreeSramSize     = 23,
+    /// Query the IOMMU domain ID; currently returns 0.
     GetIommuDomainId    = 24,
+    /// Set the IOMMU domain ID; currently returns 0 without applying a change.
     SetIommuDomainId    = 25,
 }
 
+/// Top-level Rockchip NPU driver state.
+///
+/// The device owns the mapped core register windows, per-SoC capability data,
+/// DMA capability, and the shared GEM buffer pool.
 pub struct Rknpu {
     base: Vec<RknpuCore>,
     #[allow(dead_code)]
@@ -137,14 +169,20 @@ impl Rknpu {
         })
     }
 
+    /// Returns the DMA capability used by this device and its GEM pool.
     pub fn dma(&self) -> &DeviceDma {
         &self.dma
     }
 
+    /// Synchronizes a GEM buffer range for CPU or device access.
+    ///
+    /// Delegates to [`GemPool::sync`] using the address, offset, size, and
+    /// direction flags in `args`.
     pub fn mem_sync(&mut self, args: &mut ioctrl::RknpuMemSync) -> Result<(), RknpuError> {
         self.gem.sync(args)
     }
 
+    /// Initializes per-open device state; currently a no-op returning `Ok(())`.
     pub fn open(&mut self) -> Result<(), RknpuError> {
         Ok(())
     }
@@ -154,10 +192,15 @@ impl Rknpu {
         self.data.dma_mask
     }
 
+    /// Returns the combined hardware version read from core 0's PC registers.
     pub fn get_hw_version(&self) -> u32 {
         self.base[0].version()
     }
 
+    /// Clears top-level and optional per-core read/write amount counters.
+    ///
+    /// Returns `Ok(())` without hardware writes when the SoC does not provide
+    /// a top-level amount block.
     pub fn clear_rw_amount(&mut self) -> Result<(), RknpuError> {
         let Some(amount_top) = self.data.amount_top else {
             warn!("RKNPU does not support read/write amount statistics");
@@ -380,25 +423,41 @@ impl Rknpu {
     //     Ok(())
     // }
 
+    /// Submits a prepared register-command job to core 0 in PC mode.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `job.tasks.len()` exceeds the platform `max_submit_number`.
     pub fn submit(&mut self, job: &mut Submit) -> Result<(), RknpuError> {
         self.base[0].submit(&self.data, job)
     }
 
+    /// Reads, clears, and normalizes core 0's pending PC interrupt status.
     pub fn handle_interrupt0(&mut self) -> u32 {
         self.base[0].handle_interrupt()
     }
 
+    /// Creates an interrupt handler bound to mapped core `core_idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `core_idx` is not a mapped core index.
     pub fn new_irq_handler(&self, core_idx: usize) -> RknpuIrqHandler {
         RknpuIrqHandler(self.base[core_idx].clone())
     }
 }
 
+/// Sendable interrupt-servicing handle for one mapped NPU core.
+///
+/// The handle performs MMIO accesses without taking exclusive ownership of the
+/// core, so platform glue must serialize interrupt handling with submissions.
 pub struct RknpuIrqHandler(RknpuCore);
 
 unsafe impl Send for RknpuIrqHandler {}
 unsafe impl Sync for RknpuIrqHandler {}
 
 impl RknpuIrqHandler {
+    /// Reads, clears, and returns the normalized pending interrupt status.
     pub fn handle(&self) -> u32 {
         self.0.handle_interrupt()
     }

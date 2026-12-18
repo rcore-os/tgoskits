@@ -219,8 +219,11 @@ impl AddressSpace {
 /// Minimal inode owner for a LinuxKPI anonymous shmem file.
 #[repr(C)]
 pub struct Inode {
+    /// Address-space state that owns this inode's page cache.
     pub mapping: *mut AddressSpace,
+    /// Current file size in bytes, updated atomically by writes and truncation.
     pub size: AtomicU64,
+    /// NUL-terminated, zero-padded name used for diagnostics, up to 32 bytes.
     pub name: [u8; 32],
 }
 
@@ -231,13 +234,21 @@ unsafe impl Send for Inode {}
 /// Linux `struct file` prefix consumed by the DRM GEM transcription.
 #[repr(C)]
 pub struct File {
+    /// Reserved four-byte storage matching Linux `file->f_lock`; unused here.
     pub _f_lock: [u8; 4],
+    /// File open-mode bits, such as `FMODE_READ` and `FMODE_WRITE`.
     pub f_mode: u32,
+    /// Static operations table governing file callbacks.
     pub f_op: *const FileOperations,
+    /// Address-space state serving as the file's page cache.
     pub f_mapping: *mut AddressSpace,
+    /// Opaque pointer private to the file's operations and release path.
     pub _private_data: *mut c_void,
+    /// Inode owning the file's metadata and size.
     pub f_inode: *mut Inode,
+    /// Open-file flags such as `O_CLOEXEC` and `O_NONBLOCK`.
     pub f_flags: u32,
+    /// Cached Linux `IOCB_*` flags used to initialize synchronous kiocbs.
     pub f_iocb_flags: u32,
     refs: AtomicUsize,
     name: [u8; 32],
@@ -252,23 +263,38 @@ unsafe impl Send for File {}
 /// that `release` sits at its Linux offset (120), matching the DRM GEM tables.
 #[repr(C)]
 pub struct FileOperations {
+    /// Linux module-owner pointer; null in Rust-owned operation tables.
     pub owner: *mut c_void,
+    /// Bitmask of Linux `FOP_*` operation flags; unused by this shim.
     pub fop_flags: u32,
+    /// Padding that keeps subsequent pointer slots eight-byte aligned.
     pub _pad: u32,
+    /// Opaque ABI slot for Linux `->llseek`; unused by this shim.
     pub _llseek: *const c_void,
+    /// Opaque ABI slot for Linux `->read`; unused by this shim.
     pub _read: *const c_void,
+    /// Opaque ABI slot for Linux `->write`; unused by this shim.
     pub _write: *const c_void,
+    /// Opaque ABI slot for Linux `->read_iter`; unused by this shim.
     pub _read_iter: *const c_void,
+    /// Optional vector-write callback; returns bytes written on success or a
+    /// negative Linux errno on failure.
     pub write_iter: Option<unsafe extern "C" fn(*mut Kiocb, *mut IovIter) -> isize>,
+    /// Opaque ABI slot for Linux `->iopoll`; unused by this shim.
     pub _iopoll: *const c_void,
+    /// Opaque ABI slot for Linux `->iterate_shared`; unused by this shim.
     pub _iterate_shared: *const c_void,
     /// Linux `->poll(file, poll_table)` dispatch.
     pub poll: Option<unsafe extern "C" fn(*mut File, *mut crate::wait::PollTable) -> u32>,
     /// Linux `->unlocked_ioctl(file, cmd, arg)` dispatch.
     pub unlocked_ioctl: Option<unsafe extern "C" fn(*mut File, u32, usize) -> c_long>,
+    /// Opaque ABI slot for Linux compat ioctl handling; unused by this shim.
     pub _compat_ioctl: *const c_void,
+    /// Opaque ABI slot for Linux `->mmap`; unused by this shim.
     pub _mmap: *const c_void,
+    /// Opaque ABI slot for Linux `->open`; unused by this shim.
     pub _open: *const c_void,
+    /// Opaque ABI slot for Linux `->flush`; unused by this shim.
     pub _flush: *const c_void,
     /// Linux `->release(inode, file)`, run by the final `fput()`.
     pub release: Option<unsafe extern "C" fn(*mut Inode, *mut File) -> c_int>,
@@ -312,39 +338,64 @@ unsafe impl Sync for FileOperations {}
 /// Source-compatible writeback batch prefix.
 #[repr(C)]
 pub struct FolioBatch {
+    /// Number of valid folio pointers at the start of `folios`.
     pub nr: u8,
+    /// Secondary Linux batch index retained for layout; batch helpers reset it
+    /// to zero together with `nr`.
     pub i: u8,
+    /// Records whether the Linux per-CPU pagevec has been drained.
     pub percpu_pvec_drained: bool,
+    /// Padding aligning the `folios` pointer array.
     pub _pad: [u8; 5],
+    /// Fixed-capacity pointers to folios currently held by the batch.
     pub folios: [*mut Folio; PAGE_BATCH_SIZE],
 }
 
 /// Fields of Linux `struct writeback_control` used by this DRM path.
 #[repr(C)]
 pub struct WritebackControl {
+    /// Remaining folios allowed to be written before iteration stops.
     pub nr_to_write: c_long,
+    /// Number of pages skipped because they could not be written.
     pub pages_skipped: c_long,
+    /// First byte offset in the writeback scan range.
     pub range_start: u64,
+    /// Last byte offset in the writeback scan range, inclusive.
     pub range_end: u64,
+    /// Linux `WB_SYNC_*` mode selecting sync or async writeback behavior.
     pub sync_mode: c_int,
+    /// Internal Linux writeback flags; unused by this shim.
     pub _flags: u32,
+    /// Batch holding folio references between consecutive iterator calls.
     pub fbatch: FolioBatch,
+    /// Next page index to examine during the writeback scan.
     pub index: u64,
+    /// First writeback error encountered while scanning.
     pub saved_err: c_int,
+    /// Opaque storage for Linux cgroup writeback state; unused by this shim.
     pub _cgroup_writeback: [u8; 64],
 }
 
 /// The `kiocb` prefix initialized by the synchronous DRM pwrite path.
 #[repr(C)]
 pub struct Kiocb {
+    /// File targeted by the I/O request, or null for an unbound request.
     pub ki_filp: *mut File,
+    /// Byte offset at which the I/O starts and advances after success.
     pub ki_pos: i64,
+    /// Optional asynchronous completion callback invoked with the result.
     pub ki_complete: Option<unsafe extern "C" fn(*mut Kiocb, c_long)>,
+    /// Opaque owner data passed through to `ki_complete`.
     pub private: *mut c_void,
+    /// Linux `IOCB_*` flags controlling operation semantics.
     pub ki_flags: c_int,
+    /// I/O priority hint; zero for the synchronous DRM write path.
     pub ki_ioprio: u16,
+    /// Write-stream identifier; zero for the synchronous DRM write path.
     pub ki_write_stream: u8,
+    /// Padding byte aligning `ki_waitq` to pointer alignment.
     pub _pad: u8,
+    /// Opaque wait-queue pointer for asynchronous waiters; null when synchronous.
     pub ki_waitq: *mut c_void,
 }
 
@@ -352,6 +403,10 @@ pub struct Kiocb {
 /// existing source prefix; the first four words carry the LinuxKPI state.
 #[repr(C)]
 pub struct IovIter {
+    /// Private LinuxKPI iterator words initialized by `iov_iter_ubuf`.
+    ///
+    /// The first three words hold direction, buffer address, and byte count;
+    /// the remaining words are reserved to preserve the C layout.
     pub _opaque: [usize; 8],
 }
 
