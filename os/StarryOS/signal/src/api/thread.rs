@@ -597,7 +597,9 @@ impl ThreadSignalManager {
             *self.blocked.lock_irqsave() = blocked;
         }
         #[cfg(not(target_arch = "aarch64"))]
-        *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
+        {
+            *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
+        }
         if frame.used_sigaltstack != 0 {
             self.leave_stack();
         }
