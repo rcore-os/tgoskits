@@ -212,6 +212,10 @@ pub(crate) fn has_single_boot_cpu() -> bool {
         && cpus.next().is_none()
 }
 
+/// Returns the platform model name from the FDT root node.
+///
+/// The `model` property is preferred; if it is absent, the first `compatible`
+/// string is returned.
 pub fn platform_name() -> Option<&'static str> {
     platform_name_from_fdt(fdt_base()?)
 }

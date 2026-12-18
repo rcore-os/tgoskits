@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -156,7 +157,9 @@ static _Noreturn void switch_kernel(const char *elf, int initrd, size_t len,
 
 int main(void)
 {
-    static const char first_write[] = "NVMe write from the first target\n";
+    static const char first_write[] = "NVMe disk from kernel B\n";
+    static const char mapped_write[] = "NVMe mmap from kernel B\n";
+    _Static_assert(sizeof(first_write) == sizeof(mapped_write), "in-place overwrite");
     static const char second_write[] = "NVMe write from the second target\n";
     char cmdline[4097];
     if (getpid() != 1)
@@ -176,6 +179,15 @@ int main(void)
         expect_text(INITRD_PROOF, ARCHIVE_DATA);
         write_disk_proof(first_write, O_CREAT | O_EXCL);
         expect_text(DISK_PROOF, first_write);
+        // Keep a shared writable mapping alive through sync and handoff.
+        // The next kernel must see its bytes without relying on munmap/exit.
+        int fd = open_file(DISK_PROOF, O_RDWR);
+        size_t len = sizeof(mapped_write) - 1;
+        void *mapping = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mapping == MAP_FAILED)
+            fail("mmap NVMe proof");
+        close_file(fd);
+        memcpy(mapping, mapped_write, len);
         switch_kernel(SHARE "second.elf", -1, 0, (const char *)UINTPTR_MAX,
                       KEXEC_FILE_NO_INITRAMFS, "TWO_HOP_SWITCH_2");
     }
@@ -185,7 +197,7 @@ int main(void)
     // This file persists on NVMe: only the second boot's own log can tell
     // whether it took an archive. Do not infer it from the disk contents.
     expect_text(INITRD_PROOF, ARCHIVE_DATA);
-    expect_text(DISK_PROOF, first_write);
+    expect_text(DISK_PROOF, mapped_write);
     write_disk_proof(second_write, O_TRUNC);
     expect_text(DISK_PROOF, second_write);
     marker("KEXEC_SECOND_HOP_OK");

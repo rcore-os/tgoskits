@@ -38,16 +38,19 @@ pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
         reset_with_error("unsupported runtime handoff configuration");
     }
 
-    // ArceOS owns the mounts and must finish writeback while block I/O works.
     #[cfg(feature = "fs")]
-    if let Err(error) = ax_fs_ng::shutdown_filesystems() {
-        reset_with_error(error);
-    }
+    let filesystems = ax_fs_ng::prepare_filesystem_shutdown()
+        .unwrap_or_else(|error| reset_with_error(format_args!("filesystem preparation: {error}")));
 
     // SAFETY: the configuration check excludes other CPUs and unsupported
-    // devices. The application has stopped its producers and owns the target
-    // under the entry contract above; filesystem shutdown is complete.
-    unsafe { enter_terminal(|| enter(active_execution())) }
+    // devices. The application has stopped its producers and owns the target.
+    unsafe {
+        enter_terminal(
+            #[cfg(feature = "fs")]
+            filesystems,
+            || enter(active_execution()),
+        )
+    }
 }
 
 /// Protects the current task's actual stack/TLS backing and all frames of the
@@ -70,9 +73,9 @@ pub fn prepare_uspace(
 
 /// Terminal handoff for a userspace runtime (`uspace`).
 ///
-/// Unlike [`enter`], this path does not synchronize or unmount file systems:
-/// a userspace kernel owns that policy and must have committed persistent state
-/// before entering the syscall. The receiver's record must already be sealed.
+/// The userspace kernel reserves its mounts before sealing the receiver's
+/// record. Both entry paths commit filesystem shutdown while all device
+/// workers and interrupts are still available.
 ///
 /// # Safety
 /// The caller must hold the kernel's single kexec transaction, have verified the
@@ -82,15 +85,19 @@ pub fn prepare_uspace(
 /// other user tasks and stop external I/O producers before entering. Use the
 /// same task and table as [`prepare_uspace`], retaining every mapping used by
 /// the terminal callback until it transfers control.
-#[cfg(feature = "uspace")]
-pub unsafe fn enter_uspace(table: ax_mm::HandoffPageTable, enter: impl FnOnce()) -> ! {
-    if crate::hal::cpu_num() != 1 {
+#[cfg(all(feature = "uspace", feature = "fs"))]
+pub unsafe fn enter_uspace(
+    table: ax_mm::HandoffPageTable,
+    filesystems: ax_fs_ng::FilesystemShutdown<'_>,
+    enter: impl FnOnce(),
+) -> ! {
+    if !supported() {
         reset_with_error("unsupported kexec runtime configuration");
     }
     // SAFETY: the caller has completed OS admission. Keep the IRQ and worker
     // paths alive until device shutdown has drained outstanding requests.
     unsafe {
-        enter_terminal(|| {
+        enter_terminal(filesystems, || {
             // SAFETY: the terminal guard excludes IRQs and preemption; the
             // caller retains the prepared task and its execution mappings.
             table.install();
@@ -104,14 +111,24 @@ pub unsafe fn enter_uspace(table: ax_mm::HandoffPageTable, enter: impl FnOnce())
 ///
 /// # Safety
 /// The caller must admit only a single CPU and devices covered by this
-/// shutdown sequence. It must finish its filesystem policy and exclude new
-/// work from application or user tasks throughout shutdown. IRQs and kernel
-/// workers must remain available to drain outstanding device work. The target
-/// and callback must satisfy the execution and return requirements of [`enter`].
-unsafe fn enter_terminal(enter: impl FnOnce()) -> ! {
+/// shutdown sequence. It must exclude new work from application or user tasks
+/// throughout shutdown. IRQs and kernel workers must remain available to drain
+/// outstanding work. The target and callback must satisfy the execution and
+/// return requirements of [`enter`].
+unsafe fn enter_terminal(
+    #[cfg(feature = "fs")] filesystems: ax_fs_ng::FilesystemShutdown<'_>,
+    enter: impl FnOnce(),
+) -> ! {
     #[cfg(feature = "fs")]
-    if let Err(error) = ax_block::block::runtime::release_block_irqs_for_passthrough() {
-        reset_with_error(error);
+    {
+        // A final journal commit may submit more I/O. Never close block
+        // admission until every filesystem has stopped its producers.
+        if let Err(error) = filesystems.commit() {
+            reset_with_error(format_args!("filesystem: {error}"));
+        }
+        if let Err(error) = ax_block::block::runtime::release_block_irqs_for_passthrough() {
+            reset_with_error(format_args!("block: {error}"));
+        }
     }
     #[cfg(feature = "net")]
     if let Err(error) = ax_net::shutdown_network() {

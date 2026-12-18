@@ -725,6 +725,8 @@ Nix 环境按 [`qemu-nix.lock.json`](qemu/qemu-nix.lock.json) 校验软件包及
 - `qemu/kexec-abi`：直接系统调用 ABI 用例（错误顺序、flag 组合、Ready 保留、命名空间能力）。
 - `qemu/kexec-two-hop`：同一 QEMU 进程内两次真实切换，两个不同构建身份的目标 ELF 仅经 kexec 交接注入，
   首跳领取数据归档并核对 NVMe 根，第二跳零 cmdline + `KEXEC_FILE_NO_INITRAMFS` 并断言未重新领取旧归档。
+  两次都须在热入口前输出 `runtime_handoff_devices_stopped`。第二跳保留可写共享映射，目标内核须读回映射写入的内容。
+  Debug 内核挂载 ext4 时必须出现 `Mount(Succeeded)`；若出现 `Recovery(Required)`，说明旧内核没有完成干净卸载，即使能回放日志也判失败。
   默认批次会运行本用例，单独复现使用 `cargo xtask starry test qemu --arch <arch> -c kexec-two-hop`。
   `c/prepare-host.sh` 在独立的 Cargo 输出目录构建 Info 和 Debug 目标内核，避免覆盖冷启动镜像。
   每跳的 `kexec admitted` 只证明分配器接纳了非零字节，不证明旧页已再次分配。

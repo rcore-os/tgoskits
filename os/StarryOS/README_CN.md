@@ -93,6 +93,10 @@ AArch64 和 RISC-V64 在显式启用 `kexec` 功能、单核 QEMU `virt`、NVMe 
 其他线程、正在创建的子进程或尚未释放的 PID 身份会使 `reboot(LINUX_REBOOT_CMD_KEXEC)` 返回
 `EBUSY`，已装载的镜像仍可重试。这是 StarryOS 的运行限制，不是 Linux 对 kexec 的要求。
 
+`reboot(LINUX_REBOOT_CMD_KEXEC)` 在取走镜像前检查设备停运能力，预留挂载集合并写回缓存。准备失败时保留镜像，
+可排除原因后重试。提交后先等待文件系统的在途操作和后台写回退出，再排空块请求、停止 NVMe 和 DMA。
+此时停运失败会输出 `runtime_handoff_failed` 并复位，不再返回旧用户态。普通关机和重启的同步约定不变。
+
 该能力有 `cargo xtask starry test qemu` 集成用例：`kexec-abi`（ABI 与错误顺序）、`kexec-two-hop`
 （同一 QEMU 进程内两次真实切换）、`kexec-its`/`kexec-unsupported`（客体设备门禁），均通过宿主准入的
 固定 QEMU 配置运行。手动验证需要在根盘内提供带 note ELF，并在切换后由新内核输出完成标记；仅看到旧内核

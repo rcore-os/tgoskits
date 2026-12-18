@@ -9,6 +9,9 @@ unsafe extern "C" {
     fn __rela_dyn_end();
 }
 
+/// Applies x86_64 relative relocations to the loaded kernel image.
+///
+/// Panics if the linker relocation table is malformed.
 pub fn relocate() {
     assert!(try_relocate(), "invalid kernel relocation table");
 }

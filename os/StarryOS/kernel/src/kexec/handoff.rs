@@ -1,9 +1,8 @@
 //! Terminal handoff into a loaded kexec image.
 //!
-//! Everything before the first irreversible step runs in a task context. Once
-//! `ax_runtime::handoff::enter_uspace` takes the commit guard the old runtime is
-//! never resumed: any failure resets the machine instead of returning a
-//! half-shutdown scheduler.
+//! Mount reservation and snapshot preparation are reversible. Closing firmware
+//! admission commits the transfer: a subsequent shutdown failure must reset the
+//! machine rather than resume users with partially closed filesystems.
 
 #[cfg(target_os = "none")]
 use someboot::boot_resources::PhysicalRange;
@@ -20,6 +19,14 @@ pub(super) fn commit(trampoline: u64) -> crate::StarryResult<isize> {
     use core::sync::atomic::Ordering;
 
     use crate::StarryError;
+
+    if !ax_runtime::handoff::supported() {
+        return Err(super::unsupported());
+    }
+    // The sole user task is inside this syscall, so it cannot dirty shared
+    // mappings while the mount set is reserved. Cache writeback may sleep;
+    // keep IRQs enabled and leave Ready in its slot on any preparation error.
+    let filesystems = ax_fs_ng::prepare_filesystem_shutdown()?;
 
     // The transaction pins the ready image. Copy the root and visit the
     // calling task's backing pages without holding the image slot lock.
@@ -72,13 +79,13 @@ pub(super) fn commit(trampoline: u64) -> crate::StarryResult<isize> {
             boot_info,
         )
     };
-    ax_fs_ng::write_admission::freeze_write_admission();
 
-    // SAFETY: the caller holds the transaction on the only CPU. The same
-    // task, image and sealed table remain live through the terminal callback;
-    // it uses only the retained stack, kernel image and direct mappings.
+    // SAFETY: the transaction excludes other image users, and init is the
+    // only user task on the only CPU. The reserved mounts drain before device
+    // teardown. The same task, image and sealed table remain live through the
+    // callback, which uses the retained stack, kernel image and direct mappings.
     unsafe {
-        ax_runtime::handoff::enter_uspace(table, move || {
+        ax_runtime::handoff::enter_uspace(table, filesystems, move || {
             let entry = image.entry;
 
             clean_handoff_state(&image);

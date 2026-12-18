@@ -22,7 +22,7 @@ mod policy;
 mod registry;
 pub mod tree;
 mod types;
-pub mod write_admission;
+mod write_admission;
 mod writeback_policy;
 
 pub use domain::{MountAdmission, VfsDomain};
