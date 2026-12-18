@@ -46,7 +46,13 @@ pub enum LeafReplacementError {
     /// Every leaf, page-table frame and cached translation still describes the
     /// original mapping, so the caller may release its reservation and retry.
     #[error("whole-leaf transaction rejected without changing a descriptor: {0}")]
-    NotStarted(PagingError),
+    NotStarted(
+        /// Failure that stopped the transaction before any descriptor changed:
+        /// an address width the metadata cannot form, a range the live leaves do
+        /// not cover exactly, an exhausted scratch reservation, or a rejected
+        /// architecture preflight.
+        PagingError,
+    ),
     /// The original mapping was broken and the outcome is not confirmed.
     ///
     /// A pre-make invalidation or the publication step failed after the old
@@ -59,7 +65,11 @@ pub enum LeafReplacementError {
     /// retry or restore path: only the caller's own stop/reset of the affected
     /// users and a fresh mapping decision can establish a new mapping.
     #[error("whole-leaf transaction cannot be confirmed: {0}")]
-    Unconfirmed(PagingError),
+    Unconfirmed(
+        /// Invalidation failure observed after the old leaves had already been
+        /// cleared.
+        PagingError,
+    ),
 }
 
 /// One leaf captured by a whole-leaf descriptor transaction.

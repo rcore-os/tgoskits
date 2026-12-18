@@ -48,8 +48,12 @@ use virtio_gpu::render::{
 
 /// Prepared device and its DMA domain supplied by platform discovery.
 pub struct GpuRegistration {
+    /// Open device owner taken from the platform probe of this controller.
     pub device: Box<dyn GraphicsOwner>,
+    /// DMA domain the device reaches memory through; boot framebuffer
+    /// allocations are bound to it.
     pub dma: DeviceDma,
+    /// Interrupt the platform resolved for this device, absent when it has none.
     pub irq: Option<IrqId>,
 }
 
@@ -82,7 +86,11 @@ pub enum DisplayError {
     Io,
     /// The render device failed.
     #[error(transparent)]
-    Gpu(#[from] GpuError),
+    Gpu(
+        /// Error reported by the render device.
+        #[from]
+        GpuError,
+    ),
 }
 
 impl GpuRuntime {
@@ -136,6 +144,7 @@ static GPU_WAIT_QUEUE: WaitQueue = WaitQueue::new();
 /// Selects the boot framebuffer consumer for the current kernel.
 #[derive(Clone, Copy)]
 pub enum BootDisplay {
+    /// Install a native boot framebuffer that only the kernel may access.
     Native,
     /// Provide a framebuffer exported to userspace without exclusive CPU borrows.
     NativeMappable,
@@ -252,6 +261,11 @@ pub fn device_identities() -> Vec<GpuIdentity> {
         .collect()
 }
 
+/// Lists the registered owners that expose a rendering engine, each with the
+/// identity it advertises.
+///
+/// The result is empty before initialization. Each device lock is taken only
+/// for its own identity query, so no two device locks are held at once.
 pub fn registered_gpu_devices() -> Vec<(DeviceId, GpuIdentity)> {
     if !GRAPHICS.is_inited() {
         return Vec::new();

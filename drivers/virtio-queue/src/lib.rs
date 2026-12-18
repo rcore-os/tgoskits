@@ -45,7 +45,10 @@ const DESCRIPTOR_ALIGN: usize = 16;
 
 /// Byte offsets and widths inside one descriptor entry, all little-endian.
 pub const DESC_ADDR: usize = 0;
+/// Byte offset of the `len` field in one descriptor entry: the length in bytes
+/// of the buffer the descriptor names.
 pub const DESC_LEN: usize = 8;
+/// Byte offset of the `flags` field in one descriptor entry.
 pub const DESC_FLAGS: usize = 12;
 const DESC_NEXT: usize = 14;
 
@@ -69,12 +72,20 @@ pub const USED_ELEMENT_LEN: usize = 8;
 
 /// Byte offsets inside the driver area.
 const AVAIL_FLAGS: usize = 0;
+/// Byte offset of the driver area's `idx` field, the count of buffers the
+/// driver has made available.
 pub const AVAIL_IDX: usize = 2;
+/// Byte offset of the available ring itself, an array of 16-bit descriptor
+/// head indices the driver fills in publication order.
 pub const AVAIL_RING: usize = 4;
 
 /// Byte offsets inside the device area.
 const USED_FLAGS: usize = 0;
+/// Byte offset of the device area's `idx` field, the count of buffers the
+/// device has returned to the driver.
 pub const USED_IDX: usize = 2;
+/// Byte offset of the used ring itself, an array of [`USED_ELEMENT_LEN`]-byte
+/// entries the device fills in completion order.
 pub const USED_RING: usize = 4;
 
 /// One device-visible buffer of a descriptor chain.

@@ -14,22 +14,29 @@ pub use rdif_image::{ImageMapping, LayoutError, Point, Rect, Size};
 /// One image and the window used by an operation.
 #[derive(Debug, Clone)]
 pub struct Surface<I = Arc<ImageMapping>> {
+    /// Image the operation reads from or writes to.
     pub image: I,
+    /// Window the operation touches inside `image`, in image pixels.
     pub rect: Rect,
 }
 
 /// Source and destination of a two-image operation.
 #[derive(Debug, Clone)]
 pub struct Transfer<I = Arc<ImageMapping>> {
+    /// Image and window the operation reads from.
     pub src: Surface<I>,
+    /// Image and window the operation writes to.
     pub dst: Surface<I>,
 }
 
 /// YUV matrix and quantization range for RGB/YUV conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CscStandard {
+    /// BT.601 matrix with the limited (studio) quantization range.
     Bt601Limited,
+    /// BT.601 matrix with the full quantization range.
     Bt601Full,
+    /// BT.709 matrix with the limited (studio) quantization range.
     Bt709Limited,
 }
 
@@ -39,14 +46,27 @@ pub enum CscStandard {
 #[derive(Debug, Clone)]
 pub enum BlitOperation<I = Arc<ImageMapping>> {
     /// Same format and extent, with no resampling.
-    Copy(Transfer<I>),
+    Copy(
+        /// Source and destination of the copy.
+        Transfer<I>,
+    ),
     /// Solid color, packed in the destination format's memory byte order.
-    Fill { dst: Surface<I>, color: u32 },
+    Fill {
+        /// Destination window that receives the color.
+        dst: Surface<I>,
+        /// Color in the destination format, packed in that format's memory byte order.
+        color: u32,
+    },
     /// Crop, resample and/or place within the destination, without a YUV/RGB matrix.
-    Transform(Transfer<I>),
+    Transform(
+        /// Source and destination of the transform.
+        Transfer<I>,
+    ),
     /// Change pixel format, optionally using a YUV/RGB matrix and resampling.
     Convert {
+        /// Source and destination of the conversion.
         images: Transfer<I>,
+        /// YUV/RGB matrix and range, or `None` when no matrix conversion applies.
         csc: Option<CscStandard>,
     },
 }
@@ -86,43 +106,73 @@ impl<I> BlitOperation<I> {
     }
 }
 
+/// Operation classes a device implements.
+///
+/// A `true` entry means the device implements the class; the concrete formats,
+/// geometry and mappings still decide whether a given request is accepted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BlitCapabilities {
+    /// Same-format copy without resampling.
     pub copy: bool,
+    /// Solid color fill.
     pub fill: bool,
+    /// Crop, resampling and placement without a color matrix.
     pub transform: bool,
+    /// Pixel format conversion, with an optional YUV/RGB matrix.
     pub convert: bool,
 }
 
+/// Failure of a blit check, a submission or a pending operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum BlitError {
+    /// An image does not describe a valid linear layout.
     #[error("invalid image layout: {0}")]
-    Layout(#[from] LayoutError),
+    Layout(
+        /// The layout or bounds check that failed.
+        #[from]
+        LayoutError,
+    ),
+    /// A rectangle is empty, reaches outside its image, or is not aligned for its format.
     #[error("invalid blit geometry")]
     Geometry,
+    /// The device cannot perform this operation, format or parameter combination.
     #[error("unsupported operation or image format")]
     Unsupported,
+    /// A mapping does not fit this device's DMA domain or direction, or its access
+    /// lease is unusable.
     #[error("mapping is incompatible with this device or access")]
     Mapping,
+    /// Two plane byte ranges the operation reads or writes overlap each other.
     #[error("image planes overlap")]
     Overlap,
+    /// The driver could not allocate the resources the operation needs.
     #[error("unable to allocate operation resources")]
     NoMemory,
+    /// No free operation identity or resource slot is left.
     #[error("operation identities are exhausted")]
     IdExhausted,
+    /// The device is closed or quarantined and accepts no new work.
     #[error("device is offline")]
     Offline,
+    /// The device reported a hardware fault.
     #[error("hardware fault (status {0:#x})")]
-    Hardware(u32),
+    Hardware(
+        /// Status word captured from the device when the fault was detected.
+        u32,
+    ),
+    /// The device did not complete the operation within the driver's limit.
     #[error("device completion timed out")]
     Timeout,
 }
 
+/// Terminal result of one blit operation: `()` on success, otherwise the failure.
 pub type BlitCompletion = Completion<(), BlitError>;
+/// Answer to a submission; a rejected request comes back to the caller in the error.
 pub type BlitSubmission = Result<Submission<()>, SubmitError<BlitOperation, BlitError>>;
 
 /// Task-context interface for an exclusive device owner.
 pub trait BlitDevice: DriverGeneric {
+    /// Returns which operation classes this device implements.
     fn capabilities(&self) -> BlitCapabilities;
 
     /// Check the request without touching hardware, transferring ownership,

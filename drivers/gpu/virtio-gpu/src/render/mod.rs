@@ -196,7 +196,11 @@ pub enum Completion {
     ///
     /// The token is accepted by [`VirtGpuRender::wait_fence`] and
     /// [`VirtGpuRender::fence_completed`].
-    Pending(NonZeroU64),
+    Pending(
+        /// Fence token that retires when this operation and everything ordered
+        /// before it complete.
+        NonZeroU64,
+    ),
 }
 
 /// Result of a non-blocking query for a fence or completion token.
@@ -244,7 +248,10 @@ pub struct GpuCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BusIdentity {
     /// Device on a PCI bus with a numeric PCI identity.
-    Pci(PciIdentity),
+    Pci(
+        /// Identifiers the function reports in its PCI configuration space.
+        PciIdentity,
+    ),
     /// Device enumerated from platform firmware or board description.
     Platform {
         /// Stable platform device name supplied by registration or firmware.

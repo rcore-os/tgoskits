@@ -677,7 +677,10 @@ pub enum RamSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestPlacement {
     /// The guest physical address is configured.
-    Fixed(GuestPhysAddr),
+    Fixed(
+        /// Configured guest physical address of the region's first byte.
+        GuestPhysAddr,
+    ),
     /// The guest physical address is the host physical address the provider
     /// really served, never an address derived from the host virtual view.
     Identity,

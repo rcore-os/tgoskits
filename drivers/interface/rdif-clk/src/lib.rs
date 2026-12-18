@@ -214,7 +214,10 @@ pub enum SharedWindowGrant {
     /// The clocks have no mutable provider state, so no window is mediated.
     Unmediated,
     /// A narrowed owner window with the canonical union of write restrictions.
-    Granted(ClockMmioGrant),
+    Granted(
+        /// The narrowed window the trap serves and filters.
+        ClockMmioGrant,
+    ),
 }
 
 /// Restricted register access for one shared clock provider window.

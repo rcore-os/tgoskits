@@ -29,6 +29,7 @@ pub fn initial_wb_root_retired() -> bool {
     axplat_dyn::initial_wb_root_retired()
 }
 
+/// Returns false in test and host-test builds, which have no boot CPU startup.
 #[cfg(any(test, feature = "host-test"))]
 pub fn initial_wb_root_retired() -> bool {
     false
