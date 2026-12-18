@@ -635,17 +635,16 @@ impl DeviceDriver for CurrentTty {
     }
 }
 
-#[cfg(all(test, not(axtest)))]
+#[cfg(all(test, axtest))]
 mod tests {
-    use alloc::{sync::Arc, vec, vec::Vec};
-    use std::sync::{Mutex, Weak};
+    use alloc::{sync::Arc, sync::Weak, vec, vec::Vec};
 
     use axpoll_set::PollSet;
 
     use super::{
         ProcessMode, Terminal, Termios2, Tty, TtyConfig, TtyOrigin, TtyRead, TtyWrite,
     };
-    use crate::StarryResult;
+    use crate::{StarryResult, sync::RawSpinLock};
 
     /// Observes the lock state the termios transaction runs with: the
     /// `termios_serial`/`ldisc` reader locks must be free while the hardware
@@ -668,8 +667,8 @@ mod tests {
     #[derive(Clone)]
     struct ProbeWriter {
         terminal: Arc<Terminal>,
-        ldisc: Arc<Mutex<Option<Weak<Tty<MockReader, ProbeWriter>>>>>,
-        observed: Arc<Mutex<Vec<Observation>>>,
+        ldisc: Arc<RawSpinLock<Option<Weak<Tty<MockReader, ProbeWriter>>>>>,
+        observed: Arc<RawSpinLock<Vec<Observation>>>,
         fail_configuration: bool,
     }
 
@@ -679,16 +678,12 @@ mod tests {
             let update_free = self.terminal.termios_update.try_lock().is_some();
             let ldisc_free = self
                 .ldisc
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
+                .lock_irqsave()
                 .as_ref()
                 .and_then(Weak::upgrade)
                 .map(|tty| tty.ldisc.try_lock().is_some())
                 .unwrap_or(true);
-            self.observed
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push((phase, serial_free, update_free, ldisc_free));
+            self.observed.lock_irqsave().push((phase, serial_free, update_free, ldisc_free));
         }
     }
 
@@ -715,11 +710,14 @@ mod tests {
 
     fn probe_tty(
         fail_configuration: bool,
-    ) -> (Arc<Tty<MockReader, ProbeWriter>>, Arc<Mutex<Vec<Observation>>>) {
+    ) -> (
+        Arc<Tty<MockReader, ProbeWriter>>,
+        Arc<RawSpinLock<Vec<Observation>>>,
+    ) {
         let terminal = Arc::new(Terminal::default());
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let ldisc_slot: Arc<Mutex<Option<Weak<Tty<MockReader, ProbeWriter>>>>> =
-            Arc::new(Mutex::new(None));
+        let observed = Arc::new(RawSpinLock::new(Vec::new()));
+        let ldisc_slot: Arc<RawSpinLock<Option<Weak<Tty<MockReader, ProbeWriter>>>>> =
+            Arc::new(RawSpinLock::new(None));
         let writer = ProbeWriter {
             terminal: terminal.clone(),
             ldisc: ldisc_slot.clone(),
@@ -735,8 +733,7 @@ mod tests {
                 process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
             },
         );
-        *ldisc_slot.lock().unwrap_or_else(|error| error.into_inner()) =
-            Some(Arc::downgrade(&tty));
+        *ldisc_slot.lock_irqsave() = Some(Arc::downgrade(&tty));
         (tty, observed)
     }
 
@@ -744,12 +741,12 @@ mod tests {
     /// must run without the reader locks (`termios_serial`/`ldisc`). The
     /// setter transaction lock (`termios_update`) is deliberately held to
     /// serialize sample -> configure -> publish.
-    #[test]
+    #[axtest::axtest]
     fn termios_configure_runs_without_reader_locks() {
         let (tty, observed) = probe_tty(false);
         tty.apply_termios_command(Arc::new(Termios2::default_b115200()), false, false)
             .unwrap();
-        let events = observed.lock().unwrap_or_else(|error| error.into_inner());
+        let events = observed.lock_irqsave();
         let (_, serial_free, update_free, ldisc_free) = events
             .iter()
             .find(|(phase, ..)| *phase == "configure")
@@ -765,18 +762,18 @@ mod tests {
         );
     }
 
-    #[test]
+    #[axtest::axtest]
     fn termios_hardware_update_precedes_publication() {
         let (tty, observed) = probe_tty(false);
         tty.apply_termios_command(Arc::new(Termios2::default_b115200()), false, true)
             .unwrap();
-        let events = observed.lock().unwrap_or_else(|error| error.into_inner());
+        let events = observed.lock_irqsave();
         let phases: Vec<&str> = events.iter().map(|(phase, ..)| *phase).collect();
         assert_eq!(phases, vec!["drain", "configure", "published"]);
         assert_eq!(tty.terminal.load_termios().baudrate(), Some(115_200));
     }
 
-    #[test]
+    #[axtest::axtest]
     fn failed_termios_hardware_update_preserves_published_state() {
         let (tty, observed) = probe_tty(true);
         let old_baudrate = tty.terminal.load_termios().baudrate();
@@ -785,7 +782,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(tty.terminal.load_termios().baudrate(), old_baudrate);
-        let events = observed.lock().unwrap_or_else(|error| error.into_inner());
+        let events = observed.lock_irqsave();
         assert!(
             events.iter().all(|(phase, ..)| *phase != "published"),
             "a failed configuration must not publish"
