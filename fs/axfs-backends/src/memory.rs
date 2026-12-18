@@ -3,10 +3,14 @@
 use alloc::sync::Arc;
 use core::num::NonZeroU64;
 
-use ax_fs_ng::{file::resident_file, filesystem_domain};
+use ax_fs_ng::{file::resident_file, filesystem_domain, os::wall_time};
 use axfs_ng_vfs::Filesystem;
 pub use axfs_ramfs::MemoryFs;
 use axfs_ramfs::MemoryKind;
+
+fn create_memory_fs(kind: MemoryKind) -> (Filesystem, Arc<MemoryFs>) {
+    MemoryFs::create_with_clock(filesystem_domain(), kind, resident_file, Some(wall_time))
+}
 
 /// Creates a tmpfs instance with its default limits.
 pub fn tmpfs() -> Filesystem {
@@ -15,12 +19,7 @@ pub fn tmpfs() -> Filesystem {
 
 /// Creates a tmpfs instance with explicitly configured limits.
 pub fn tmpfs_with_limits(bytes: Option<u64>, inodes: Option<NonZeroU64>) -> Filesystem {
-    MemoryFs::create(
-        filesystem_domain(),
-        MemoryKind::Tmpfs { bytes, inodes },
-        resident_file,
-    )
-    .0
+    create_memory_fs(MemoryKind::Tmpfs { bytes, inodes }).0
 }
 
 /// Creates the internal tmpfs used for anonymous files.
@@ -29,12 +28,12 @@ pub fn tmpfs_with_handle() -> (Filesystem, Arc<MemoryFs>) {
         bytes: None,
         inodes: None,
     };
-    MemoryFs::create(filesystem_domain(), kind, resident_file)
+    create_memory_fs(kind)
 }
 
 /// Creates an empty ramfs filesystem.
 pub fn ramfs() -> Filesystem {
-    MemoryFs::create(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
+    create_memory_fs(MemoryKind::Ramfs).0
 }
 
 #[cfg(all(test, feature = "host-test"))]
