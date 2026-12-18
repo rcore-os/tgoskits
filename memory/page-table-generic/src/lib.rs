@@ -1,8 +1,18 @@
+//! Generic page-table construction, mapping, walking, and teardown support.
+//!
+//! Architecture crates supply a [`TableMeta`] describing page size, index
+//! widths, and PTE representation, plus a [`FrameAllocator`]. This crate then
+//! provides allocation-aware mapping, huge-page splitting, deferred table
+//! reclamation, and non-owning [`PageTableRef`] views without exposing
+//! architecture-specific descriptor layouts.
+
 #![no_std]
 
 use core::fmt::Debug;
 
 mod def;
+/// Page-table frame allocation, traversal, protection, and reclamation
+/// primitives.
 pub mod frame;
 mod map;
 mod table;
@@ -15,18 +25,30 @@ pub use map::*;
 pub use table::*;
 pub use walk::*;
 
+/// Result type used by page-table operations.
 pub type PagingResult<T = ()> = Result<T, PagingError>;
 
 /// The opaque leaf-entry configuration used by a page-table metadata type.
 pub type PteConfigOf<T> = <<T as TableMeta>::P as PageTableEntry>::PteConfig;
 
+/// Allocator and address-translation provider for page-table frames.
 pub trait FrameAllocator: Clone + Sync + Send + 'static {
+    /// Allocates and returns one page-table frame, or `None` if memory is
+    /// exhausted.
     fn alloc_frame(&self) -> Option<PhysAddr>;
 
+    /// Releases one page-table frame previously returned by this allocator.
     fn dealloc_frame(&self, frame: PhysAddr);
 
+    /// Converts a physical frame address into a writable virtual pointer.
+    ///
+    /// The returned mapping must cover at least one page-table frame.
     fn phys_to_virt(&self, paddr: PhysAddr) -> *mut u8;
 
+    /// Allocates `frames` consecutive frames aligned to at least `align` bytes.
+    ///
+    /// The default implementation supports only single-frame requests and
+    /// returns `None` for larger requests.
     fn alloc_frames(&self, frames: usize, _align: usize) -> Option<PhysAddr> {
         if frames == 1 {
             self.alloc_frame()
@@ -35,6 +57,11 @@ pub trait FrameAllocator: Clone + Sync + Send + 'static {
         }
     }
 
+    /// Releases `frames` consecutive frames beginning at `start`, using
+    /// `frame_size` as the stride between frame addresses in bytes.
+    ///
+    /// The default implementation releases each frame individually and stops
+    /// before any address arithmetic that would overflow.
     fn dealloc_frames(&self, start: PhysAddr, frames: usize, frame_size: usize) {
         if frames == 1 {
             self.dealloc_frame(start);
@@ -57,7 +84,9 @@ pub trait FrameAllocator: Clone + Sync + Send + 'static {
     }
 }
 
+/// Architecture-specific page-table geometry and TLB cooperation contract.
 pub trait TableMeta: Sync + Send + Clone + Copy + 'static {
+    /// Page-table entry representation used at every level.
     type P: PageTableEntry;
 
     /// 页面大小（支持4KB、16KB、64KB等）
@@ -155,6 +184,7 @@ pub trait TableMeta: Sync + Send + Clone + Copy + 'static {
     }
 }
 
+/// One encoded page-table descriptor.
 pub trait PageTableEntry: Debug + Sync + Send + Clone + Copy + Sized + 'static {
     /// Configuration understood by this concrete PTE format.
     type PteConfig: Copy;
@@ -206,11 +236,17 @@ pub trait PageTableEntry: Debug + Sync + Send + Clone + Copy + Sized + 'static {
     fn clear(&mut self);
 }
 
+/// Object-safe page-table operations for code that cannot name the concrete
+/// metadata and allocator types.
 pub trait PageTableOp: Send + 'static {
+    /// Architecture-defined leaf configuration used by this table.
     type PteConfig: Copy;
 
+    /// Returns the physical address of the page-table root.
     fn addr(&self) -> PhysAddr;
+    /// Maps the range described by `config`.
     fn map(&mut self, config: &MapConfig<Self::PteConfig>) -> PagingResult;
+    /// Removes mappings for `[virt_start, virt_start + size)`.
     fn unmap(&mut self, virt_start: VirtAddr, size: usize) -> Result<(), PagingError>;
 }
 

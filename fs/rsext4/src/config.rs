@@ -7,6 +7,7 @@ use crate::superblock::*;
 // ============================================================================
 /// Default filesystem block size selected by rsext4 mkfs.
 pub const BLOCK_SIZE: usize = 4096;
+/// Default filesystem block size widened to the 32-bit format used on disk.
 pub const BLOCK_SIZE_U32: u32 = BLOCK_SIZE as u32;
 /// Smallest filesystem block size supported by ext4.
 pub const MIN_BLOCK_SIZE: u32 = 1024;

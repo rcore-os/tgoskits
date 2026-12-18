@@ -23,6 +23,9 @@ impl NamespaceId {
 
 /// Receives mount table changes after the VFS releases its topology lock.
 pub trait MountEventObserver: Send + Sync {
+    /// Notifies the observer that the visible mount table changed.
+    ///
+    /// The VFS invokes this callback after releasing its topology lock.
     fn mount_changed(&self);
 }
 
@@ -148,10 +151,12 @@ impl MountNamespace {
         Self::new(root)
     }
 
+    /// Returns the identifier distinguishing this namespace within its domain.
     pub fn id(&self) -> NamespaceId {
         self.id
     }
 
+    /// Returns the current root mountpoint of this namespace.
     pub fn root_mount(&self) -> Arc<Mountpoint> {
         self.root_mount.lock().clone()
     }

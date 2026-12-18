@@ -17,47 +17,85 @@ use drm_kapi::{
 
 use crate::drm_device_types::DrmDevice;
 
+/// I2C slave address (`0x40`) of the DisplayPort dual-mode adaptor registers.
 pub const DP_DUAL_MODE_SLAVE_ADDRESS: u16 = 0x40;
 
+/// Register offset of the 16-byte HDMI identification field.
 pub const DP_DUAL_MODE_HDMI_ID: u8 = 0x00;
+/// Length in bytes of the HDMI identification field.
 pub const DP_DUAL_MODE_HDMI_ID_LEN: usize = 16;
+/// Register offset of the adaptor type and revision byte.
 pub const DP_DUAL_MODE_ADAPTOR_ID: u8 = 0x10;
+/// Mask selecting the adaptor revision bits in `DP_DUAL_MODE_ADAPTOR_ID`.
 pub const DP_DUAL_MODE_REV_MASK: u8 = 0x07;
+/// Revision value identifying a Type 2 dual-mode adaptor.
 pub const DP_DUAL_MODE_REV_TYPE2: u8 = 0x00;
+/// Mask selecting the adaptor type bits in `DP_DUAL_MODE_ADAPTOR_ID`.
 pub const DP_DUAL_MODE_TYPE_MASK: u8 = 0xf0;
+/// Type field value identifying a Type 2 dual-mode adaptor.
 pub const DP_DUAL_MODE_TYPE_TYPE2: u8 = 0xa0;
+/// Adaptor-ID bit indicating that the adaptor exposes a DPCD interface.
 pub const DP_DUAL_MODE_TYPE_HAS_DPCD: u8 = 0x08;
+/// Register offset of the adaptor's three-byte IEEE OUI.
 pub const DP_DUAL_MODE_IEEE_OUI: u8 = 0x11;
+/// Length in bytes of the adaptor IEEE OUI field.
 pub const DP_DUAL_IEEE_OUI_LEN: usize = 3;
+/// Register offset of the six-byte adaptor device identifier.
 pub const DP_DUAL_DEVICE_ID: u8 = 0x14;
+/// Length in bytes of the adaptor device identifier.
 pub const DP_DUAL_DEVICE_ID_LEN: usize = 6;
+/// Register offset of the adaptor hardware revision byte.
 pub const DP_DUAL_MODE_HARDWARE_REV: u8 = 0x1a;
+/// Register offset of the adaptor firmware major version byte.
 pub const DP_DUAL_MODE_FIRMWARE_MAJOR_REV: u8 = 0x1b;
+/// Register offset of the adaptor firmware minor version byte.
 pub const DP_DUAL_MODE_FIRMWARE_MINOR_REV: u8 = 0x1c;
+/// Register offset of the maximum TMDS clock, encoded in 2.5 MHz units.
 pub const DP_DUAL_MODE_MAX_TMDS_CLOCK: u8 = 0x1d;
+/// Register offset of the adaptor I2C speed capability byte.
 pub const DP_DUAL_MODE_I2C_SPEED_CAP: u8 = 0x1e;
+/// Register offset controlling the TMDS output-enable line.
 pub const DP_DUAL_MODE_TMDS_OEN: u8 = 0x20;
+/// Bit in `DP_DUAL_MODE_TMDS_OEN` that disables the TMDS output.
 pub const DP_DUAL_MODE_TMDS_DISABLE: u8 = 0x01;
+/// Register offset controlling HDMI pin modes such as CEC.
 pub const DP_DUAL_MODE_HDMI_PIN_CTRL: u8 = 0x21;
+/// Bit in `DP_DUAL_MODE_HDMI_PIN_CTRL` enabling the CEC pin.
 pub const DP_DUAL_MODE_CEC_ENABLE: u8 = 0x01;
+/// Register offset controlling the adaptor I2C bus speed.
 pub const DP_DUAL_MODE_I2C_SPEED_CTRL: u8 = 0x22;
 
+/// Register written to request an LSPCON mode change.
 pub const DP_DUAL_MODE_LSPCON_MODE_CHANGE: u8 = 0x40;
+/// Register reporting the current LSPCON operating mode.
 pub const DP_DUAL_MODE_LSPCON_CURRENT_MODE: u8 = 0x41;
+/// Register value selecting LSPCON protocol-converter mode.
 pub const DP_DUAL_MODE_LSPCON_MODE_PCON: u8 = 0x1;
 
+/// Identifier for the detected DisplayPort dual-mode adaptor category.
 pub type DrmDpDualModeType = u32;
+/// No DisplayPort dual-mode output is available.
 pub const DRM_DP_DUAL_MODE_NONE: DrmDpDualModeType = 0;
+/// A dual-mode adaptor was detected but its type is unknown.
 pub const DRM_DP_DUAL_MODE_UNKNOWN: DrmDpDualModeType = 1;
+/// Type 1 dual-mode adaptor driving a DVI sink.
 pub const DRM_DP_DUAL_MODE_TYPE1_DVI: DrmDpDualModeType = 2;
+/// Type 1 dual-mode adaptor driving an HDMI sink.
 pub const DRM_DP_DUAL_MODE_TYPE1_HDMI: DrmDpDualModeType = 3;
+/// Type 2 dual-mode adaptor driving a DVI sink.
 pub const DRM_DP_DUAL_MODE_TYPE2_DVI: DrmDpDualModeType = 4;
+/// Type 2 dual-mode adaptor driving an HDMI sink.
 pub const DRM_DP_DUAL_MODE_TYPE2_HDMI: DrmDpDualModeType = 5;
+/// LSPCON adaptor capable of level-shifter or protocol-converter mode.
 pub const DRM_DP_DUAL_MODE_LSPCON: DrmDpDualModeType = 6;
 
+/// Operating mode reported or requested for an LSPCON device.
 pub type DrmLspconMode = u32;
+/// Invalid or uninitialized LSPCON mode.
 pub const DRM_LSPCON_MODE_INVALID: DrmLspconMode = 0;
+/// LSPCON level-shifter mode.
 pub const DRM_LSPCON_MODE_LS: DrmLspconMode = 1;
+/// LSPCON protocol-converter mode.
 pub const DRM_LSPCON_MODE_PCON: DrmLspconMode = 2;
 
 /// # Safety

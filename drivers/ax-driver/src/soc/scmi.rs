@@ -110,6 +110,11 @@ fn clock_protocol_child(
     })
 }
 
+/// Returns the current rate of an SCMI clock in hertz.
+///
+/// `phandle` identifies the SCMI clock-provider node and `clock_id` is the
+/// provider-specific clock identifier. Returns `None` if the provider is not
+/// available or the query fails.
 pub fn clock_rate(phandle: Phandle, clock_id: u32) -> Option<u64> {
     let provider = clock_provider(phandle)?;
     let provider = provider.lock().ok()?;
@@ -123,6 +128,10 @@ pub fn clock_rate(phandle: Phandle, clock_id: u32) -> Option<u64> {
         .ok()
 }
 
+/// Enables an SCMI clock.
+///
+/// Returns `Some(())` on success, or `None` if the provider is unavailable or
+/// enabling the clock fails.
 pub fn enable_clock(phandle: Phandle, clock_id: u32) -> Option<()> {
     let provider = clock_provider(phandle)?;
     let mut provider = provider.lock().ok()?;
@@ -136,6 +145,10 @@ pub fn enable_clock(phandle: Phandle, clock_id: u32) -> Option<()> {
         .ok()
 }
 
+/// Sets an SCMI clock rate in hertz.
+///
+/// Returns `Some(())` on success, or `None` if the provider is unavailable,
+/// locked, or rejects the requested rate.
 pub fn set_clock_rate(phandle: Phandle, clock_id: u32, rate: u64) -> Option<()> {
     set_clock_rate_checked(phandle, clock_id, rate).ok()
 }

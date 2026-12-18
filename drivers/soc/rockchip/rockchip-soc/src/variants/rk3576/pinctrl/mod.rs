@@ -1,3 +1,5 @@
+//! RK3576 pin controller implementation.
+
 mod reg;
 
 use reg::PinctrlReg;
@@ -7,6 +9,10 @@ use crate::{
     pinctrl::{Iomux, PinCtrlOp, PinctrlResult, gpio::GpioBank},
 };
 
+/// RK3576 pin controller backed by IOC, optional SYS GRF, and five GPIO bank mappings.
+///
+/// The mappings must remain valid for the controller's lifetime, and callers
+/// must synchronize concurrent register access.
 pub struct PinCtrl {
     pinctrl: PinctrlReg,
     gpio_banks: [GpioBank; 5],
@@ -47,6 +53,9 @@ impl PinCtrl {
         self.pinctrl.set_mux(config.id, config.mux)
     }
 
+    /// Applies multiplexing, pull, and optional drive-strength settings.
+    ///
+    /// A later failure does not roll back earlier register writes.
     pub fn set_config(&mut self, config: PinConfig) -> PinctrlResult<()> {
         self.set_mux(&config)?;
         self.pinctrl.set_pull(config.id, config.pull)?;
@@ -56,14 +65,21 @@ impl PinCtrl {
         Ok(())
     }
 
+    /// Sets the internal pull mode for `pin`.
+    ///
+    /// `BusHold` and `PullPinDefault` are rejected with `InvalidConfig`.
     pub fn set_pull(&mut self, pin: PinId, pull: crate::Pull) -> PinctrlResult<()> {
         self.pinctrl.set_pull(pin, pull)
     }
 
+    /// Sets the RK3576 drive-strength level for `pin`; `drive` must be in `0..=15`.
     pub fn set_drive(&mut self, pin: PinId, drive: u32) -> PinctrlResult<()> {
         self.pinctrl.set_drive(pin, drive)
     }
 
+    /// Reads the current mux, pull, and drive-strength settings for `pin`.
+    ///
+    /// The returned `drive` field is always `Some`.
     pub fn get_config(&self, pin: PinId) -> PinctrlResult<PinConfig> {
         Ok(PinConfig {
             id: pin,
@@ -73,18 +89,26 @@ impl PinCtrl {
         })
     }
 
+    /// Reads the GPIO direction of `pin`, including its output latch when configured as output.
     pub fn gpio_direction(&self, pin: PinId) -> PinctrlResult<GpioDirection> {
         self.bank(pin).get_direction(pin)
     }
 
+    /// Changes the GPIO direction of `pin`, driving the initial level before enabling an output.
     pub fn set_gpio_direction(&self, pin: PinId, direction: GpioDirection) -> PinctrlResult<()> {
         self.bank(pin).set_direction(pin, direction)
     }
 
+    /// Reads the GPIO data-register bit for `pin` (`true` for high).
+    ///
+    /// The pin should be muxed to GPIO before calling this method.
     pub fn read_gpio(&self, pin: PinId) -> PinctrlResult<bool> {
         self.bank(pin).read(pin)
     }
 
+    /// Writes the GPIO data-register bit for `pin` (`true` for high).
+    ///
+    /// The pin must be configured as a GPIO output.
     pub fn write_gpio(&self, pin: PinId, value: bool) -> PinctrlResult<()> {
         self.bank(pin).write(pin, value)
     }

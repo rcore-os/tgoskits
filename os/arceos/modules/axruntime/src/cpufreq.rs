@@ -26,7 +26,10 @@ type Device = rdrive::Device<rdif_cpufreq::CpuFreq>;
 /// Linux-compatible governor names accepted by the host boot parameter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Governor {
+    /// Scales frequency from scheduler load: raise to the highest allowed OPP
+    /// under high load and lower by one OPP after a sustained idle window.
     Ondemand,
+    /// Targets the highest currently allowed OPP for every frequency domain.
     Performance,
 }
 
@@ -39,10 +42,16 @@ enum Policy {
 /// One coherent view of a domain, acquired by a single worker request.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DomainSnapshot {
+    /// Driver-reported metadata for the domain.
     pub info: DomainInfo,
+    /// Operating points currently permitted by active hardware, thermal, and
+    /// dependent-domain limits.
     pub available_opps: Vec<OperatingPoint>,
+    /// Complete board OPP table before dynamic limits are applied.
     pub all_opps: Vec<OperatingPoint>,
+    /// Most recently confirmed operating point for the domain.
     pub current_opp: OperatingPoint,
+    /// Active minimum and maximum frequency limits.
     pub limits: FrequencyLimits,
 }
 

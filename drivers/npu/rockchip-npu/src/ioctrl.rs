@@ -1,3 +1,5 @@
+//! RKNPU userspace ABI request types and validation/submission entry points.
+
 use alloc::vec::Vec;
 use core::{
     hint::spin_loop,

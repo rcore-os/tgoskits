@@ -41,7 +41,13 @@ unsafe fn owner_word<'a>(mutex: *mut Mutex) -> &'a AtomicUsize {
     unsafe { AtomicUsize::from_ptr(owner) }
 }
 
+/// Types that can designate a Linux [`Mutex`] storage slot.
 pub trait MutexPointer {
+    /// Returns a raw mutable pointer to the designated mutex.
+    ///
+    /// A borrowed reference is converted to a pointer without extending its
+    /// lifetime; the caller must keep the referenced mutex valid for every use
+    /// of the returned pointer.
     fn mutex_ptr(self) -> *mut Mutex;
 }
 

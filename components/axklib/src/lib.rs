@@ -90,17 +90,28 @@ pub fn IrqNumber(raw: usize) -> Result<IrqId, IrqError> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DmaCoherentMappingOutcome {
     /// The non-null CPU alias and required cross-CPU synchronization completed.
-    Mapped(NonNull<u8>),
+    Mapped(
+        /// Non-null uncached CPU alias for the allocated coherent pages.
+        NonNull<u8>,
+    ),
     /// The mapping transaction did not start, so the allocated pages remain safe to reclaim.
-    NotStarted(KlibError),
+    NotStarted(
+        /// Error that occurred before any mapping state changed.
+        KlibError,
+    ),
     /// The alias transaction started but its final cross-CPU state cannot be proven.
     ///
     /// Callers must quarantine the associated pages instead of returning them
     /// to the allocator.
-    StateUncertain(KlibError),
+    StateUncertain(
+        /// Error observed after the mapping transaction had started.
+        KlibError,
+    ),
 }
 
+/// Kernel DMA operation provider backed by [`Klib`].
 pub mod dma;
+/// Kernel MMIO mapping provider backed by [`Klib`].
 pub mod mmio;
 
 /// The kernel helper trait that platform implementations must provide.

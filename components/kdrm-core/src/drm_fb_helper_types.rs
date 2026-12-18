@@ -20,39 +20,68 @@ use crate::{
 };
 
 #[repr(C)]
+/// Requested DRM and fbdev surface geometry used when probing fbdev emulation.
 pub struct DrmFbHelperSurfaceSize {
+    /// Requested DRM framebuffer width in pixels.
     pub fb_width: u32,
+    /// Requested DRM framebuffer height in lines.
     pub fb_height: u32,
+    /// Requested fbdev virtual surface width in pixels.
     pub surface_width: u32,
+    /// Requested fbdev virtual surface height in lines.
     pub surface_height: u32,
+    /// Requested fbdev surface bits per pixel.
     pub surface_bpp: u32,
+    /// Requested fbdev color depth in bits per pixel.
     pub surface_depth: u32,
 }
 
 #[repr(C)]
+/// Driver callbacks used by generic fbdev emulation.
 pub struct DrmFbHelperFuncs {
+    /// Notify the driver that a clip rectangle was dirtied; returns zero or a
+    /// negative errno.
     pub fb_dirty: Option<unsafe extern "C" fn(*mut DrmFbHelper, *mut DrmClipRect) -> i32>,
+    /// Restore framebuffer contents after a modeset or resume.
     pub fb_restore: Option<unsafe extern "C" fn(*mut DrmFbHelper)>,
+    /// Notify the driver that fbdev is entering or leaving system suspend.
     pub fb_set_suspend: Option<unsafe extern "C" fn(*mut DrmFbHelper, bool)>,
 }
 
 #[repr(C, align(8))]
+/// State for an fbdev emulation client backed by DRM buffers.
 pub struct DrmFbHelper {
+    /// Embedded DRM client device that owns fbdev modesets.
     pub client: DrmClientDev,
+    /// Backing client buffer, or null before allocation.
     pub buffer: *mut DrmClientBuffer,
+    /// Framebuffer currently used for fbdev scanout, or null.
     pub fb: *mut DrmFramebuffer,
+    /// DRM device being emulated.
     pub dev: *mut DrmDevice,
+    /// Optional driver callback table for fbdev operations.
     pub funcs: *mut DrmFbHelperFuncs,
+    /// Kernel `fb_info` object exposed to the framebuffer subsystem.
     pub info: *mut FbInfo,
+    /// Pseudo palette used to translate indexed fbdev colors.
     pub pseudo_palette: [u32; 17],
+    /// Clip rectangle accumulating deferred I/O damage.
     pub damage_clip: DrmClipRect,
+    /// Spinlock protecting `damage_clip`.
     pub damage_lock: Spinlock,
+    /// Work item flushing accumulated deferred I/O damage to the driver.
     pub damage_work: WorkStruct,
+    /// Work item restoring fbdev contents after resume.
     pub resume_work: WorkStruct,
+    /// Mutex serializing fbdev helper setup and teardown.
     pub lock: Mutex,
+    /// Whether hotplug handling has been deferred.
     pub delayed_hotplug: bool,
+    /// Whether fbdev setup is deferred until the first open.
     pub deferred_setup: bool,
+    /// Preferred fbdev color depth in bits per pixel.
     pub preferred_bpp: i32,
+    /// Deferred framebuffer I/O state for mmap writes.
     pub fbdefio: FbDeferredIo,
 }
 

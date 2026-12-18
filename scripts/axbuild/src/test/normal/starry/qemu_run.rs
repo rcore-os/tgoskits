@@ -10,7 +10,7 @@ use ostool::{build::config::Cargo, run::qemu::QemuConfig};
 use super::{
     ArgsTestQemu, PreparedStarryQemuCase, StarryQemuCase, StarryQemuCaseOutcome,
     StarryQemuCaseReport, StarryQemuCaseRequirements, StarryQemuRunReport,
-    discover_all_qemu_cases_with_archs, discover_qemu_cases_with_options, finalize_qemu_case_run,
+    discover_all_qemu_cases_with_archs, discover_qemu_cases, finalize_qemu_case_run,
     parse_test_target, rootfs_scope::TestRootfsScope, starry_case_asset_config,
     start_qemu_case_host_http_server,
 };
@@ -45,12 +45,11 @@ impl Starry {
 
         let (arch, target) =
             parse_test_target(self.app.workspace_root(), &args.arch, &args.target)?;
-        let cases = discover_qemu_cases_with_options(
+        let cases = discover_qemu_cases(
             self.app.workspace_root(),
             &arch,
             &target,
             args.test_case.as_deref(),
-            args.list,
         )?;
         if args.list {
             let case_names = cases.iter().map(|case| case.case.display_name.as_str());
@@ -125,14 +124,13 @@ impl Starry {
                 .build_artifact(&build_group.request, build_group.cargo.clone())
                 .await;
             timing_stage.finish();
-            let build_output = build_result.with_context(|| {
+            build_result.with_context(|| {
                 format!(
                     "failed to build Starry qemu test artifact for build group `{}` ({})",
                     build_group.group.build_group,
                     build_group.group.build_config_path.display()
                 )
             })?;
-            let built_elf = build_output.elf_path().to_path_buf();
 
             let rootfs_scope = TestRootfsScope::new(&image_config, self.app.target_dir())?;
             let group_default_rootfs = rootfs_scope.image_path(&default_rootfs_path)?;
@@ -177,7 +175,6 @@ impl Starry {
                     .run_qemu_case(
                         &case_request,
                         &build_group.cargo,
-                        &built_elf,
                         case,
                         &asset_config,
                         &rootfs_scope.config().extract_dir,
@@ -255,8 +252,8 @@ impl Starry {
                 &request.arch,
                 &mut qemu,
             )?;
-            let diskless_host_initramfs = starry_case.external_kernel.is_some()
-                || (host_initramfs && qemu_test::host_initramfs_without_rootfs_drive(&qemu));
+            let diskless_host_initramfs =
+                host_initramfs && qemu_test::host_initramfs_without_rootfs_drive(&qemu);
             let timing_stage = timing::TimingStage::new(
                 "starry-qemu",
                 [
@@ -294,7 +291,6 @@ impl Starry {
                 rootfs_path,
                 requirements,
                 diskless_host_initramfs,
-                external_kernel: starry_case.external_kernel.clone(),
             });
         }
 
@@ -458,7 +454,6 @@ impl Starry {
         &mut self,
         request: &ResolvedStarryRequest,
         cargo: &Cargo,
-        built_elf: &Path,
         prepared_case: &PreparedStarryQemuCase,
         asset_config: &case::CaseAssetConfig,
         asset_target_dir: &Path,

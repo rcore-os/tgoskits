@@ -31,8 +31,16 @@ use rdif_gpu::{
 
 /// One device object. Headless GPUs do not need to implement display control.
 pub enum ErasedGpuDevice {
-    GpuOnly(Box<dyn GpuDevice>),
-    WithDisplay(Box<dyn GpuDisplay>),
+    /// A GPU implementation that has no display controller.
+    GpuOnly(
+        /// The headless GPU device implementation.
+        Box<dyn GpuDevice>,
+    ),
+    /// A GPU implementation that also owns and controls display outputs.
+    WithDisplay(
+        /// The GPU and display controller implementation.
+        Box<dyn GpuDisplay>,
+    ),
 }
 
 impl ErasedGpuDevice {
@@ -53,8 +61,11 @@ impl ErasedGpuDevice {
 
 /// Prepared device and its DMA domain supplied by platform discovery.
 pub struct GpuRegistration {
+    /// Erased GPU device, together with display control when available.
     pub device: ErasedGpuDevice,
+    /// DMA domain used to allocate and address memory for this GPU.
     pub dma: DeviceDma,
+    /// Optional platform interrupt that signals GPU work.
     pub irq: Option<IrqId>,
 }
 
@@ -90,6 +101,10 @@ impl MappableBacking {
         self.backing.clone()
     }
 
+    /// Returns the CPU physical address range backing this allocation.
+    ///
+    /// These are host physical pages, not necessarily the device-visible
+    /// addresses exposed by the RDIF backing's DMA segments.
     pub fn physical(&self) -> ax_memory_addr::PhysAddrRange {
         self.physical
     }
@@ -670,10 +685,15 @@ pub fn irq_id() -> Option<IrqId> {
     has_gpu().then(|| MAIN_GPU.lock().irq).flatten()
 }
 
+/// Enables software delivery of GPU interrupts to [`handle_irq`].
+///
+/// This updates the runtime gate only; the platform interrupt controller must
+/// still enable the assigned IRQ separately.
 pub fn enable_irq() {
     GPU_IRQ_ENABLED.store(true, Ordering::Release);
 }
 
+/// Disables software delivery of GPU interrupts to [`handle_irq`].
 pub fn disable_irq() {
     GPU_IRQ_ENABLED.store(false, Ordering::Release);
 }

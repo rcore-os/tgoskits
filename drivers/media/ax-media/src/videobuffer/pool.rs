@@ -46,6 +46,11 @@ pub struct VbPool<M: VbMemOps> {
 }
 
 impl<M: VbMemOps> VbPool<M> {
+    /// Creates an idle, empty buffer pool.
+    ///
+    /// Subsequent `reqbufs` requests are clamped to
+    /// `min_buffers..=max_buffers`, and `monotonic_nanos` supplies completion
+    /// timestamps when active frames are committed or aborted.
     pub fn new(alloc: M, min_buffers: u32, max_buffers: u32, monotonic_nanos: fn() -> u64) -> Self {
         Self {
             state: Mutex::new(VbPoolInner {
@@ -66,6 +71,13 @@ impl<M: VbMemOps> VbPool<M> {
     }
 
     // ── mmap ───────────────────────────────────────────────────────
+    /// Resolves a userspace mmap region to physical page addresses.
+    ///
+    /// `offset` and `length` are byte counts relative to the device's mmap
+    /// region. Returns the backing pages covering the requested range together
+    /// with an ownership guard that keeps the allocation alive while mapped.
+    /// Returns `None` for a zero length, an unmapped range, an overflow, or an
+    /// allocator that cannot expose the plane.
     pub fn mmap(
         &self,
         offset: u64,
@@ -96,18 +108,24 @@ impl<M: VbMemOps> VbPool<M> {
     }
 
     // ── poll ───────────────────────────────────────────────────────
+    /// Returns the poll set notified when buffers complete or stream errors
+    /// occur.
     pub fn vb_poll_set(&self) -> &Arc<PollSet> {
         &self.poll_set
     }
 
+    /// Returns `true` when at least one completed or failed buffer can be
+    /// dequeued with [`Self::dqbuf`].
     pub fn is_readable(&self) -> bool {
         !self.state.lock().done_queue.is_empty()
     }
 
+    /// Returns `true` while the pool is in a fatal streaming-error state.
     pub fn is_error(&self) -> bool {
         self.state.lock().error
     }
 
+    /// Returns `true` between [`Self::streamon`] and [`Self::streamoff`].
     pub fn is_streaming(&self) -> bool {
         self.state.lock().streaming
     }
@@ -182,6 +200,13 @@ impl<M: VbMemOps> VbPool<M> {
 
 /// Ioctl 委托——`reqbufs/qbuf/dqbuf/streamon/streamoff` 直接调用的池操作。
 impl<M: VbMemOps> VbPool<M> {
+    /// Allocates, replaces, or releases the pool's buffers for `VIDIOC_REQBUFS`.
+    ///
+    /// A `count` of zero releases every buffer and resets queue state. A
+    /// non-zero count is clamped to the configured minimum and maximum and
+    /// requires exactly one plane size in `plane_sizes`. Returns [`V4l2Error::Busy`]
+    /// while streaming, [`V4l2Error::InvalidArgument`] for an invalid plane
+    /// count, or the allocator error if allocation fails.
     pub fn reqbufs(&self, count: u32, plane_sizes: &[u32]) -> Result<(), V4l2Error> {
         let mut inner = self.state.lock();
         if inner.streaming {
@@ -236,6 +261,10 @@ impl<M: VbMemOps> VbPool<M> {
         Ok(())
     }
 
+    /// Queues the free buffer at `index` for driver processing.
+    ///
+    /// Returns [`V4l2Error::Io`] if the pool is in an error state, or
+    /// [`V4l2Error::InvalidArgument`] if `index` is unknown or not free.
     pub fn qbuf(&self, index: u32) -> Result<(), V4l2Error> {
         let mut inner = self.state.lock();
         if inner.error {
@@ -253,6 +282,10 @@ impl<M: VbMemOps> VbPool<M> {
         Ok(())
     }
 
+    /// Dequeues the oldest completed or failed buffer and marks it free.
+    ///
+    /// Returns [`V4l2Error::Busy`] when no buffer is ready for dequeue, or
+    /// [`V4l2Error::InvalidArgument`] if the queued state is inconsistent.
     pub fn dqbuf(&self) -> Result<u32, V4l2Error> {
         let mut inner = self.state.lock();
         let idx = inner.done_queue.pop_front().ok_or(V4l2Error::Busy)?;
@@ -267,6 +300,10 @@ impl<M: VbMemOps> VbPool<M> {
         Ok(idx)
     }
 
+    /// Validates that buffer `index` is free and eligible for later queuing.
+    ///
+    /// Returns [`V4l2Error::Io`] in an error state or
+    /// [`V4l2Error::InvalidArgument`] if `index` is unknown or not free.
     pub fn prepare_buf(&self, index: u32) -> Result<(), V4l2Error> {
         let mut inner = self.state.lock();
         if inner.error {
@@ -282,6 +319,10 @@ impl<M: VbMemOps> VbPool<M> {
         Ok(())
     }
 
+    /// Starts streaming, failing if no buffers have been allocated.
+    ///
+    /// Calling this method while already streaming is a no-op. Returns
+    /// [`V4l2Error::InvalidArgument`] when the pool has no buffers.
     pub fn streamon(&self) -> Result<(), V4l2Error> {
         let mut inner = self.state.lock();
         if inner.streaming {
@@ -294,6 +335,10 @@ impl<M: VbMemOps> VbPool<M> {
         Ok(())
     }
 
+    /// Stops streaming and resets all queued and active buffers to free.
+    ///
+    /// Invalidates outstanding leases, clears any recorded stream error, and
+    /// wakes pollers so pending operations observe the stopped state.
     pub fn streamoff(&self) {
         let mut inner = self.state.lock();
         inner.generation = inner.generation.wrapping_add(1);
@@ -310,10 +355,12 @@ impl<M: VbMemOps> VbPool<M> {
         unsafe { self.poll_set.wake(IoEvents::IN | IoEvents::ERR) };
     }
 
+    /// Returns a copy of the metadata for buffer `index`, if it exists.
     pub fn buffer_snapshot(&self, index: u32) -> Option<VbBuffer> {
         self.state.lock().buffers.get(index as usize).cloned()
     }
 
+    /// Returns the number of buffers currently allocated in the pool.
     pub fn num_buffers(&self) -> u32 {
         self.state.lock().buffers.len() as u32
     }
@@ -372,23 +419,45 @@ impl<M: VbMemOps> Drop for VbPoolLease<M> {
     }
 }
 
+/// Exclusive writable access to one active frame leased from a [`VbPool`].
+///
+/// The guard must be completed with [`Self::commit`] or [`Self::abort`].
+/// Dropping it without either leaves the frame active in the lease, which
+/// aborts the frame when the lease is dropped.
 pub struct FrameGuard<'a, M: VbMemOps> {
     lease: &'a mut VbPoolLease<M>,
 }
 
 impl<'a, M: VbMemOps> FrameGuard<'a, M> {
+    /// Wraps `lease` for exclusive frame access.
+    ///
+    /// Prefer [`VbPoolLease::try_acquire`], which ensures an active frame is
+    /// present before returning a guard.
     pub fn new(lease: &'a mut VbPoolLease<M>) -> Self {
         Self { lease }
     }
 
+    /// Returns the writable byte slice backing the active frame.
+    ///
+    /// The slice remains valid only while this guard is alive. Panics if the
+    /// lease does not currently own an active frame.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         self.lease.as_mut_slice()
     }
 
+    /// Completes the active frame with `bytesused` valid bytes and makes it
+    /// available for `DQBUF`.
+    ///
+    /// `bytesused` must not exceed the length of the active buffer. A ready
+    /// frame, if one exists, is acquired for subsequent processing.
     pub fn commit(self, bytesused: u32) {
         self.lease.commit(bytesused)
     }
 
+    /// Fails the active frame with zero valid bytes and makes it available for
+    /// `DQBUF` in the error state.
+    ///
+    /// A ready frame, if one exists, is acquired for subsequent processing.
     pub fn abort(self) {
         self.lease.abort()
     }

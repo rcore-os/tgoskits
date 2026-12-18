@@ -224,6 +224,16 @@ impl<T: Transport> Drop for RawBlock<T> {
     }
 }
 
+/// Registers a VirtIO block transport discovered from an FDT node.
+///
+/// The node must provide a wired interrupt binding, coherent DMA, and a
+/// register window large enough for the interrupt acknowledgement register.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if the IRQ binding is missing, DMA coherency is
+/// non-coherent, the MMIO registers are absent or too short, or block device
+/// initialization fails.
 pub fn register_fdt_transport<T: Transport + Send + 'static>(
     info: &rdrive::register::FdtInfo<'_>,
     platform: PlatformDevice,

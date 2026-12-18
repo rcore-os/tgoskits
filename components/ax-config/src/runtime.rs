@@ -15,11 +15,17 @@ const PAGE_SIZE: usize = 4096;
 /// Raw environment snapshot for one build request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeEnv {
+    /// Raw `SMP` environment value, if present.
     pub smp: Option<String>,
+    /// Raw `AX_TASK_STACK_SIZE` environment value, if present.
     pub task_stack_size: Option<String>,
+    /// Raw `AX_SCHEDULER_TICK_MS` environment value, if present.
     pub scheduler_tick_ms: Option<String>,
+    /// Raw `AX_NOHZ_FULL` environment value, if present.
     pub nohz_full: Option<String>,
+    /// Raw `AX_EXCLUSIVE_CPU_POOL` environment value, if present.
     pub exclusive_cpu_pool: Option<String>,
+    /// Raw `AX_HOUSEKEEPING_CPUS` environment value, if present.
     pub housekeeping_cpus: Option<String>,
 }
 
@@ -29,11 +35,17 @@ pub struct RuntimeEnv {
 /// nonzero, stack-layout and finite-clock-domain constraints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeValues {
+    /// Effective nonzero logical CPU capacity.
     pub cpu_capacity: usize,
+    /// Validated task stack size in bytes.
     pub task_stack_size: usize,
+    /// Validated scheduler tick interval in milliseconds.
     pub scheduler_tick_ms: u64,
+    /// Logical CPUs selected for adaptive scheduler ticks.
     pub nohz_full: LogicalCpuList,
+    /// Logical CPUs reserved for host-wide exclusive leases.
     pub exclusive_cpu_pool: LogicalCpuList,
+    /// Shared logical CPUs available for ordinary host IRQ and worker placement.
     pub housekeeping_cpus: LogicalCpuList,
 }
 

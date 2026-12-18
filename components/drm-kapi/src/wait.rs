@@ -23,7 +23,10 @@ use crate::{
 /// predicate is still false. `wake_all` may wake unrelated predicates, which
 /// are always rechecked before the caller proceeds.
 pub struct WaitOps {
+    /// Blocks until `ready` returns true or `timeout_ns` elapses; returns true
+    /// only when a finite timeout elapsed while `ready` remained false.
     pub wait_timeout_until: fn(timeout_ns: Option<u64>, ready: &dyn Fn() -> bool) -> bool,
+    /// Wakes all wait predicates so they can recheck their own conditions.
     pub wake_all: fn(),
 }
 
@@ -76,13 +79,22 @@ pub fn wake_all() {
 #[inline]
 pub fn might_sleep() {}
 
+/// Task state bit indicating an interruptible sleep.
 pub const TASK_INTERRUPTIBLE: u32 = 1;
+/// Task state bit indicating an uninterruptible sleep.
 pub const TASK_UNINTERRUPTIBLE: u32 = 2;
+/// Task state value indicating that no sleep is requested.
 pub const TASK_RUNNING: u32 = 0;
+/// Wait-entry flag requesting exclusive wakeup handling.
 pub const WQ_FLAG_EXCLUSIVE: u32 = 1;
+/// Wait-entry flag set after the entry has been woken.
 pub const WQ_FLAG_WOKEN: u32 = 2;
+/// Wait-entry flag marking a custom wake function.
 pub const WQ_FLAG_CUSTOM: u32 = 4;
+/// Wait-entry flag indicating that wakeup processing is complete.
 pub const WQ_FLAG_DONE: u32 = 8;
+/// Marks a wait entry for priority-ordered insertion relative to ordinary
+/// entries.
 pub const WQ_FLAG_PRIORITY: u32 = 16;
 
 /// Linux `cond_resched()` voluntary scheduling point.
@@ -308,8 +320,16 @@ pub fn msleep(milliseconds: u32) {
     let _ = wait_timeout_until(Some(nanos), &predicate);
 }
 
+/// Callback type invoked to wake one wait-queue entry.
+///
+/// Arguments are the entry, a task-state or wake mask, a synchronization flag,
+/// and an opaque key. A nonzero result means the entry was woken.
 pub type WaitQueueFunc = unsafe extern "C" fn(*mut WaitQueueEntry, u32, i32, *mut c_void) -> i32;
 
+/// Initializes `head` as an empty circular wait queue.
+///
+/// The `lock` field must already contain a valid unlocked spinlock, typically
+/// from zero-initialization; the list head is reset to point to itself.
 pub fn init_waitqueue_head(head: &mut WaitQueueHead) {
     // SAFETY: head.head is a valid mutable reference to ListHead; addr_of_mut produces an aligned pointer.
     unsafe { init_list_head(core::ptr::addr_of_mut!(head.head)) };
@@ -499,6 +519,12 @@ pub fn wait_until(timeout_ns: u64, condition: impl Fn() -> bool, yield_task: boo
     wait_timeout_until(Some(deadline.saturating_sub(start)), &condition)
 }
 
+/// Waits on `entry` until its wake callback arrives or the jiffies timeout
+/// expires.
+///
+/// A non-positive timeout returns zero immediately. On timeout this returns
+/// zero; after a wakeup it consumes [`WQ_FLAG_WOKEN`] and returns the
+/// remaining jiffies, clamped to at least one.
 pub fn wait_woken(entry: &mut WaitQueueEntry, _state: u32, timeout: i64) -> i64 {
     if timeout <= 0 {
         return 0;
@@ -522,6 +548,10 @@ pub fn wait_woken(entry: &mut WaitQueueEntry, _state: u32, timeout: i64) -> i64 
 }
 
 #[macro_export]
+/// Creates an unlinked [`WaitQueueEntry`] using [`default_wake_function`].
+///
+/// The produced entry must be added to a wait queue before waiting and must
+/// remain live until it is removed.
 macro_rules! DEFINE_WAIT {
     () => {{
         $crate::types::WaitQueueEntry {
@@ -537,6 +567,10 @@ macro_rules! DEFINE_WAIT {
 }
 
 #[macro_export]
+/// Creates an unlinked [`WaitQueueEntry`] with a custom wake callback.
+///
+/// `$function` must name an `unsafe extern "C"` function compatible with
+/// [`WaitQueueFunc`]. The produced entry must remain live until removed.
 macro_rules! DEFINE_WAIT_FUNC {
     ($function:ident) => {{
         $crate::types::WaitQueueEntry {
@@ -551,7 +585,11 @@ macro_rules! DEFINE_WAIT_FUNC {
     }};
 }
 
+/// Types that can be converted to a raw [`WaitQueueHead`] pointer.
 pub trait AsWaitQueueHeadPtr {
+    /// Returns a raw mutable pointer to the designated wait-queue head.
+    ///
+    /// Borrowed references are converted without extending their lifetime.
     fn as_wq_head_ptr(&mut self) -> *mut WaitQueueHead;
 }
 
@@ -574,6 +612,11 @@ impl AsWaitQueueHeadPtr for &mut WaitQueueHead {
 }
 
 #[macro_export]
+/// Waits until `$condition` is true while releasing a held IRQ-disabled lock.
+///
+/// On entry the caller must hold `$lock` with local interrupts disabled. Each
+/// poll iteration releases the lock with `spin_unlock_irq`, relaxes the CPU,
+/// and reacquires it with `spin_lock_irq`; the macro returns with the lock held.
 macro_rules! wait_event_lock_irq {
     ($wait_queue:expr, $condition:expr, $lock:expr $(,)?) => {{
         while !$condition {
@@ -715,12 +758,20 @@ macro_rules! wait_event_interruptible {
     }};
 }
 
+/// Optional poll registration callback stored in a [`PollTable`].
+///
+/// The callback receives the polled file, a wait queue offered by the file,
+/// and the active poll table.
 pub type PollQueueProc =
     Option<unsafe extern "C" fn(*mut crate::types::File, *mut WaitQueueHead, *mut PollTable)>;
 
 #[repr(C)]
+/// Linux `struct poll_table` header passed to file poll callbacks.
 pub struct PollTable {
+    /// Callback that registers a wait queue, or `None` when registration is
+    /// not requested.
     pub qproc: PollQueueProc,
+    /// Linux poll event mask requested by the caller.
     pub key: u32,
 }
 

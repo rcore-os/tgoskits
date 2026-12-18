@@ -3,7 +3,11 @@
 pub enum PlatformProbeError {
     /// A registered platform driver failed while probing devices.
     #[error(transparent)]
-    Probe(#[from] rdrive::ProbeError),
+    Probe(
+        /// Underlying device-probing failure.
+        #[from]
+        rdrive::ProbeError,
+    ),
 }
 
 /// Probes every device registered with the dynamic platform.
