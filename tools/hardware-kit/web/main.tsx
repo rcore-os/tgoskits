@@ -50,6 +50,19 @@ function App() {
     [online, connect] = useState(false),
     [sync, signal] = useState(false);
   const [hasFlow, keepFlow] = useState(false);
+  useEffect(() => {
+    if (auth) return;
+    const pair = new URLSearchParams(location.hash.slice(1)).get("pair");
+    if (!pair) return;
+    history.replaceState(null, "", `${location.pathname}${location.search}`);
+    fetch("/api/pair", { method: "POST", body: pair })
+      .then(async (r) => {
+        if (!r.ok) throw new Error("pairing failed");
+        sessionStorage.studio = await r.json();
+        login(true);
+      })
+      .catch(() => error("链接已过期，请让 Agent 重新生成连接链接"));
+  }, [auth]);
   const [page, changePage] = useState(Number(sessionStorage.page) || 0),
     [plan, pick] = useState(sessionStorage.plan || ""),
     [selected, set] = useState<string[]>(

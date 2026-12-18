@@ -30,5 +30,6 @@ url="http://127.0.0.1:$local_port/"
 curl --noproxy '*' -fsS --max-time 8 "$url" >/dev/null
 trap - EXIT
 printf '[打开 TGOS Studio](%s)\n' "$url"
+printf '直接配对链接  %s#pair=%s\n' "$url" "$(printf '%s' "$info" | python3 -c 'import json,sys; print(json.load(sys.stdin)["ticket"])')"
 printf '关闭转发  ssh -S %q -O exit %q && rmdir %q\n' "$dir/ctl" "$host" "$dir"
 printf '%s' "$info" | python3 -c 'import json,sys; print("一次性配对码 ",json.load(sys.stdin)["ticket"])'

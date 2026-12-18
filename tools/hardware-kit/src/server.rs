@@ -54,10 +54,16 @@ async fn blocking<T: Send + 'static>(
 async fn guard(State(app): State<Shared>, mut req: Request, next: Next) -> Result<Response, Code> {
     let headers = req.headers();
     let origin = headers.get(header::ORIGIN);
-    if headers.get(header::HOST).is_none_or(|h| h != &app.host)
-        || (origin.is_some() || req.method() == Method::POST)
-            && origin.is_none_or(|o| o != &format!("http://{}", app.host))
-    {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    let allowed_host =
+        host.is_some_and(|h| h == app.host || h == app.host.replace("127.0.0.1", "localhost"));
+    let allowed_origin = origin.is_none_or(|o| {
+        o.to_str().ok().is_some_and(|value| {
+            value == format!("http://{}", app.host)
+                || value == format!("http://{}", app.host.replace("127.0.0.1", "localhost"))
+        })
+    });
+    if !allowed_host || (origin.is_some() || req.method() == Method::POST) && !allowed_origin {
         return Err(Code::FORBIDDEN);
     }
     let path = app.ws.home.join("workspace.json");

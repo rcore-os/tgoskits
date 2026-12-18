@@ -30,6 +30,22 @@ cargo xtask hardware context 'TGOS_REFERENCE' --json
 cargo xtask hardware export --format zip --output studio.zip
 ```
 
+### 直接打开远程 Studio
+
+Linux 或 macOS 的浏览器主机可以运行下面的脚本。脚本会建立回环 SSH 转发，并输出带一次性配对令牌的链接。复制链接到同一台浏览器主机即可直接进入 Studio。
+
+```sh
+tools/hardware-kit/studio-ssh dev-box /home/user/tgoskits [LOCAL_PORT]
+```
+
+Windows 浏览器主机可以在 PowerShell 中运行对应脚本。它会建立转发、打开浏览器并自动完成配对。
+
+```powershell
+.\tools\hardware-kit\studio-ssh.ps1 -HostName dev-box -Checkout /home/user/tgoskits -LocalPort 55900
+```
+
+配对令牌只允许使用一次，短时间内有效。页面完成配对后会从地址栏移除令牌。关闭 PowerShell 或按脚本输出的命令停止转发即可结束本次会话。
+
 实体板运行可以在单次实验命令中传入 `--server SERVER` 和可选的 `--board-type BOARD_TYPE`。查询板型使用 `cargo xtask experiment boards --server SERVER`。不传 server 时才沿用项目已有配置。不要把凭据放入命令行。
 
 ## 工作区与运行数据

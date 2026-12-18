@@ -9,7 +9,7 @@ description: 在 TGOSKits 中进行硬件适配、板级移植、QEMU 或实体�
 
 ## 触发与协作
 
-用户提到 Studio、远程工作区、SSH 转发、板卡、QEMU 交互、测试发现、实验配置、运行编排或硬件适配时，使用 `hardware-adaptation`。根据实际行为再触发 `test-quality`、`arch-platform-porting`、`board-linux-starry-debug`、`starry-test-suit`、`cross-kernel-driver` 或其他适用技能。技能名用于选择流程，源码、脚本、schema 和参考资料继续使用仓库中的相对路径。
+用户只需描述目标，例如“打开当前工作区并运行最小 ArceOS QEMU 测试”。提到 Studio、远程工作区、SSH 转发、板卡、QEMU 交互、测试发现、实验配置、运行编排或硬件适配时，使用 `hardware-adaptation`。根据实际行为再触发 `test-quality`、`arch-platform-porting`、`board-linux-starry-debug`、`starry-test-suit`、`cross-kernel-driver` 或其他适用技能。技能名用于选择流程，源码、脚本、schema 和参考资料继续使用仓库中的相对路径。
 
 Agent 负责计划、配置和进度更新。Studio 和 `cargo xtask` 只提供当前工作区的事实、执行入口和事件存储，不替 Agent 决定目标或把示例当作当前任务。
 
@@ -17,9 +17,9 @@ Agent 负责计划、配置和进度更新。Studio 和 `cargo xtask` 只提供�
 
 先区分浏览器所在机器、工作区所在机器和板卡 server。
 
-- 同机时在工作区根目录运行 `cargo xtask studio`。用输出的 `url` 检查页面，再从私有终端读取两分钟内有效的一次性配对码。不要把配对码放入 URL、日志、截图、提交或导出文件。
-- 工作区在远端且能操作浏览器主机时，在浏览器主机运行 `tools/hardware-kit/studio-ssh HOST /absolute/checkout [LOCAL_PORT]`。脚本使用现有 SSH 配置，验证主机配置、建立回环转发、检查页面并输出链接和关闭命令。复用转发前核对主机、端口和工作区。
-- 只能操作远端时，在远端运行 `cargo xtask studio`，向用户提供实际 SSH 别名和回环转发命令，并明确链接需要在浏览器主机建立转发后才生效。没有 SSH 别名或授权时不要猜测。
+- 同机时在工作区根目录运行 `cargo xtask studio`。用输出的 `url` 检查页面。需要交给用户点击时，使用 `studio --json` 输出生成带 `#pair` 的短期链接，令牌只允许一次使用，页面配对后会自动清除。不要把令牌写入日志、截图、提交或导出文件。
+- 工作区在远端且能操作浏览器主机时，在浏览器主机运行 `tools/hardware-kit/studio-ssh HOST /absolute/checkout [LOCAL_PORT]`。脚本使用现有 SSH 配置，建立回环转发并输出带一次性 `#pair` 令牌的可点击链接。Windows 浏览器使用 `tools/hardware-kit/studio-ssh.ps1`，它会建立转发、打开浏览器并在页面中自动完成配对。复用转发前核对主机、端口和工作区。
+- 只能操作远端时，在远端运行 `cargo xtask studio`，向用户提供实际 SSH 别名和回环转发命令。连接链接中的令牌只短期有效，页面配对后会从地址栏删除。没有 SSH 别名或授权时不要猜测。
 - 不关闭无关进程，不跳过主机密钥校验，不开放公网监听。端口冲突时选择空闲回环端口。已有实例改变浏览器映射前先确认会中断当前页面，再使用 `cargo xtask studio restart`。
 
 每个 checkout 有独立 Studio 实例和工作区身份。页面中的运行、流程、动态记录和验收报告都按工作区隔离。实例状态异常时先查看工作区 `.tgos/studio/` 下的日志和状态，再决定是否重启。
