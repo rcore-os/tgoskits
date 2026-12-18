@@ -129,6 +129,22 @@ static pid_t spawn_writer(const struct write_plan *plan, int n)
     return pid;
 }
 
+// Child writes one byte per plan entry to the pty slave (i.e. into the
+// master's input queue). The child exits after the last write.
+static pid_t spawn_slave_writer(const struct write_plan *plan, int n)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        for (int i = 0; i < n; i++) {
+            usleep((useconds_t)plan[i].delay_ms * 1000);
+            if (write(slave_fd, &plan[i].byte, 1) != 1)
+                _exit(2);
+        }
+        _exit(0);
+    }
+    return pid;
+}
+
 static void reap(pid_t pid)
 {
     if (pid > 0) {
@@ -1657,6 +1673,71 @@ int main(void)
             free(back);
         }
         check("concurrent_short_copy_accounting", !lost, detail);
+    }
+
+    // 21. Legacy AIO on the PTY master is a blocking tty read: Linux runs
+    //     master and slave through the same read_iter, so with no input the
+    //     request must wait for the slave to write instead of completing
+    //     early with EAGAIN from a one-shot read attempt.
+    {
+        aio_context_t ctx = 0;
+        if (aio_setup(&ctx) != 0) {
+            check("aio_master_blocks_until_slave_writes", 0, "io_setup failed");
+        } else {
+            char aio_buf[16] = {0};
+            struct iocb cb;
+            struct io_event event = {0};
+            struct timespec t0, t1;
+            struct write_plan plan[] = {{200, 'M'}};
+            pid_t w = spawn_slave_writer(plan, 1);
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            long submitted = aio_submit_read(ctx, &cb, master_fd, aio_buf,
+                                             sizeof aio_buf, 0xB1);
+            long got = submitted == 1 ? aio_wait_one(ctx, &event) : -1;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            reap(w);
+            long wait_ms = elapsed_ms(&t0, &t1);
+            char detail[160];
+            snprintf(detail, sizeof detail,
+                     "submit=%ld events=%ld res=%lld elapsed=%ldms", submitted,
+                     got, (long long)event.res, wait_ms);
+            check("aio_master_blocks_until_slave_writes",
+                  submitted == 1 && got == 1 && event.res == 1 &&
+                      aio_buf[0] == 'M' && wait_ms >= 150,
+                  detail);
+            syscall(SYS_io_destroy, ctx);
+        }
+    }
+
+    // 22. Once the last slave fd closes, a PTY master AIO read completes
+    //     with 0 (EOF). This is the last case: it closes the shared slave fd.
+    {
+        if (close(slave_fd) != 0) {
+            check("aio_master_eof_returns_zero", 0, "close slave failed");
+        } else {
+            aio_context_t ctx = 0;
+            if (aio_setup(&ctx) != 0) {
+                check("aio_master_eof_returns_zero", 0, "io_setup failed");
+            } else {
+                char aio_buf[16] = {0};
+                struct iocb cb;
+                struct io_event event = {0};
+                struct timespec t0, t1;
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                long submitted = aio_submit_read(ctx, &cb, master_fd, aio_buf,
+                                                 sizeof aio_buf, 0xB2);
+                long got = submitted == 1 ? aio_wait_one(ctx, &event) : -1;
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                long wait_ms = elapsed_ms(&t0, &t1);
+                char detail[160];
+                snprintf(detail, sizeof detail,
+                         "submit=%ld events=%ld res=%lld elapsed=%ldms",
+                         submitted, got, (long long)event.res, wait_ms);
+                check("aio_master_eof_returns_zero",
+                      submitted == 1 && got == 1 && event.res == 0, detail);
+                syscall(SYS_io_destroy, ctx);
+            }
+        }
     }
 
     if (set_cc(1, 0) != 0)
