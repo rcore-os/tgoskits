@@ -8,21 +8,20 @@ pub mod session;
 mod shared_files;
 pub mod terminal;
 
-pub use request::BoardRunRequest;
-
 use std::{collections::BTreeMap, path::Path};
 
 use anyhow::Context as _;
+pub use request::BoardRunRequest;
 
-use crate::board::{
-    client::{BoardServerClient, BoardTypeSummary},
-    config::BoardRunConfig,
-    config_tui::run_board_config_tui,
-    global_config::{BoardEndpoint, BoardGlobalConfig, LoadedBoardGlobalConfig},
-    session::BoardSession,
-    shared_files::expand_board_session_variables,
-};
 use crate::{
+    board::{
+        client::{BoardServerClient, BoardTypeSummary},
+        config::BoardRunConfig,
+        config_tui::run_board_config_tui,
+        global_config::{BoardEndpoint, BoardGlobalConfig, LoadedBoardGlobalConfig},
+        session::BoardSession,
+        shared_files::expand_board_session_variables,
+    },
     build::config::{BuildConfig, BuildSystem, Cargo},
     invocation::Invocation,
     project::variables::{self, VariableScope},
@@ -116,7 +115,8 @@ pub fn render_board_table(boards: &[BoardTypeSummary]) -> String {
         .sum::<usize>();
     let mut lines = Vec::with_capacity(row_count + 1);
     lines.push(format!(
-        "{:<type_width$}  {:>avail_width$}  {:>total_width$}  {:<tags_width$}  {:<board_id_width$}  {:<date_begin_width$}  DATE END",
+        "{:<type_width$}  {:>avail_width$}  {:>total_width$}  {:<tags_width$}  \
+         {:<board_id_width$}  {:<date_begin_width$}  DATE END",
         "BOARD TYPE",
         "AVAILABLE",
         "TOTAL",
@@ -139,7 +139,8 @@ pub fn render_board_table(boards: &[BoardTypeSummary]) -> String {
         };
         let mut push_row = |board_id: &str, date_begin: &str, date_end: &str| {
             lines.push(format!(
-                "{:<type_width$}  {:>avail_width$}  {:>total_width$}  {:<tags_width$}  {:<board_id_width$}  {:<date_begin_width$}  {}",
+                "{:<type_width$}  {:>avail_width$}  {:>total_width$}  {:<tags_width$}  \
+                 {:<board_id_width$}  {:<date_begin_width$}  {}",
                 item.board_type,
                 item.available,
                 item.total,
@@ -439,7 +440,8 @@ pub async fn run_prepared_board(
 ) -> anyhow::Result<()> {
     if !board_config.session_files.is_empty() {
         anyhow::bail!(
-            "board config contains `session_files`; use BoardRunRequest::with_session_files to provide the configuration directory"
+            "board config contains `session_files`; use BoardRunRequest::with_session_files to \
+             provide the configuration directory"
         );
     }
     run_prepared_board_with_request(
@@ -551,8 +553,10 @@ async fn run_allocated_board(
 #[cfg(test)]
 mod tests {
     use super::{RunBoardOptions, board_session_setup_required, render_board_table};
-    use crate::board::client::{BoardLease, BoardTypeSummary};
-    use crate::board::config::BoardRunConfig;
+    use crate::board::{
+        client::{BoardLease, BoardTypeSummary},
+        config::BoardRunConfig,
+    };
 
     #[test]
     fn run_board_args_default_to_no_overrides() {

@@ -64,7 +64,8 @@ pub(crate) fn select_executable_artifact(
             .map(|candidate| candidate.artifact().clone())
             .ok_or_else(|| {
                 anyhow!(
-                    "binary target `{bin}` was not built for package `{package}`; check system.Cargo.bin or --bin"
+                    "binary target `{bin}` was not built for package `{package}`; check \
+                     system.Cargo.bin or --bin"
                 )
             });
     }
@@ -77,7 +78,8 @@ pub(crate) fn select_executable_artifact(
             .map(|candidate| candidate.artifact().clone())
             .ok_or_else(|| {
                 anyhow!(
-                    "test target `{test}` was not built for package `{package}`; check system.Cargo.test or --test"
+                    "test target `{test}` was not built for package `{package}`; check \
+                     system.Cargo.test or --test"
                 )
             });
     }

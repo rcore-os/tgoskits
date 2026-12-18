@@ -1,13 +1,15 @@
-use crate::sterm::TerminalInput;
+use std::sync::{Arc, Mutex};
+
 use anyhow::{Context, ensure};
 use futures::{SinkExt, StreamExt};
 use ostool_service::{jobs::Event, lifecycle};
-use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
+
+use crate::sterm::TerminalInput;
 
 pub(crate) async fn run(
     kind: &'static str,

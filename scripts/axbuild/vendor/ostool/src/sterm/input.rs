@@ -55,8 +55,9 @@ impl Drop for Input {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::{io::Write, os::unix::net::UnixStream, time::Duration};
+
+    use super::*;
 
     #[tokio::test]
     async fn cancelled_read_preserves_bytes_and_restores_shared_flags() {

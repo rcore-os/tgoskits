@@ -9,8 +9,7 @@ use std::{
     path::Path,
 };
 
-use anyhow::Context;
-use anyhow::bail;
+use anyhow::{Context, bail};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use colored::Colorize;
 
@@ -172,7 +171,9 @@ where
 /// ```rust
 /// use ostool::utils::replace_env_placeholders;
 ///
-/// unsafe { std::env::set_var("MY_VAR", "hello"); }
+/// unsafe {
+///     std::env::set_var("MY_VAR", "hello");
+/// }
 /// let result = replace_env_placeholders("Value: ${env:MY_VAR}").unwrap();
 /// assert_eq!(result, "Value: hello");
 /// ```
@@ -246,9 +247,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use chrono::{FixedOffset, Timelike as _, Utc};
     use std::env;
+
+    use chrono::{FixedOffset, Timelike as _, Utc};
+
+    use super::*;
 
     #[test]
     fn format_time_converts_to_requested_timezone() {

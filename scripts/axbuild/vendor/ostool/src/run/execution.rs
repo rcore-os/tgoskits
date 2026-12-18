@@ -140,9 +140,10 @@ pub(crate) fn timeout_duration(timeout: Option<u64>) -> Option<Duration> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::{RunnerExecutionSummary, RunnerExitStatus, timeout_duration};
     use crate::run::output_matcher::FailMatch;
-    use std::time::{Duration, Instant};
 
     fn fail_match() -> FailMatch {
         FailMatch {

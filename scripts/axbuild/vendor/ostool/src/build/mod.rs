@@ -574,6 +574,11 @@ fn run_cargo_post_build_cmds(invocation: &mut Invocation, config: &Cargo) -> any
 mod tests {
     use std::{fs, path::PathBuf};
 
+    use super::{
+        CargoBuildOutput, CargoSelector, RuntimeArtifactInput, activate_build_config,
+        activate_build_context, apply_cargo_build_outcome, build_with_config,
+        prepare_runtime_artifact,
+    };
     use crate::{
         build::{
             artifact_selector::ResolvedCargoArtifact,
@@ -582,12 +587,6 @@ mod tests {
         },
         invocation::{Invocation, InvocationOptions},
         project::resolve_project_layout,
-    };
-
-    use super::{
-        CargoBuildOutput, CargoSelector, RuntimeArtifactInput, activate_build_config,
-        activate_build_context, apply_cargo_build_outcome, build_with_config,
-        prepare_runtime_artifact,
     };
 
     #[test]

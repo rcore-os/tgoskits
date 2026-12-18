@@ -156,7 +156,8 @@ fn shared_session_file_from_response(
 ) -> anyhow::Result<SharedSessionFile> {
     let http_url = response.http_url.ok_or_else(|| {
         anyhow!(
-            "board server did not return an HTTP URL for shared session file `{requested_relative_path}`"
+            "board server did not return an HTTP URL for shared session file \
+             `{requested_relative_path}`"
         )
     })?;
     Ok(SharedSessionFile {
@@ -211,8 +212,9 @@ async fn run_heartbeat_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::{SharedSessionFileResponse, shared_session_file_from_response};
     use chrono::Utc;
+
+    use super::{SharedSessionFileResponse, shared_session_file_from_response};
 
     #[test]
     fn shared_file_keeps_the_requested_relative_path() {

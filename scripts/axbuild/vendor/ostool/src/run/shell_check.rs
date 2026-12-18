@@ -3,10 +3,13 @@ use std::{
     time::Duration,
 };
 
-use crate::project::variables::{self, VariableScope};
-use crate::sterm::{TerminalHandle, WeakTerminalHandle};
 use anyhow::Result;
 pub use ostool_service::shell_check::*;
+
+use crate::{
+    project::variables::{self, VariableScope},
+    sterm::{TerminalHandle, WeakTerminalHandle},
+};
 
 pub(crate) fn replace_strings(step: &mut ShellCheckStep, scope: &VariableScope) -> Result<()> {
     step.shell_prefix = step
@@ -186,8 +189,8 @@ impl ShellCheckDriver {
 
 fn pending_output_limit_message(step: usize, buffered: usize, limit: usize) -> String {
     format!(
-        "shell_check_steps[{step}] pending output would reach {buffered} bytes, exceeding \
-         the {limit}-byte limit"
+        "shell_check_steps[{step}] pending output would reach {buffered} bytes, exceeding the \
+         {limit}-byte limit"
     )
 }
 

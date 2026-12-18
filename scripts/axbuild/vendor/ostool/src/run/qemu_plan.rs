@@ -171,8 +171,9 @@ pub(crate) fn build_qemu_command_plan(input: QemuCommandPlanInput) -> QemuComman
 
 #[cfg(test)]
 mod tests {
-    use super::{QemuBootSource, QemuCommandPlanInput, build_qemu_command_plan};
     use std::{ffi::OsString, path::PathBuf};
+
+    use super::{QemuBootSource, QemuCommandPlanInput, build_qemu_command_plan};
 
     fn plan_args(input: QemuCommandPlanInput) -> Vec<String> {
         build_qemu_command_plan(input)

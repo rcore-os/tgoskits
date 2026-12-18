@@ -5,9 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::utils::replace_placeholders;
-
 use super::ProjectLayout;
+use crate::utils::replace_placeholders;
 
 /// Concrete variable inputs for one command or config-expansion context.
 #[derive(Clone, Debug)]

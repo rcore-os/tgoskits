@@ -36,7 +36,8 @@ pub(crate) fn classify_server_control_message(
                 ServerControlAction::Close
             } else {
                 ServerControlAction::Error(anyhow!(
-                    "ostool-server closed the serial websocket; the board session may have been released"
+                    "ostool-server closed the serial websocket; the board session may have been \
+                     released"
                 ))
             }
         }
@@ -101,7 +102,8 @@ pub async fn run_serial_terminal(
                             break;
                         }
                         return Err(anyhow!(
-                            "ostool-server closed the serial websocket; the board session may have been released"
+                            "ostool-server closed the serial websocket; the board session may \
+                             have been released"
                         ));
                     }
                     Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}

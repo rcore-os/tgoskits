@@ -6,7 +6,6 @@ use anyhow::{Context as _, Result};
 use clap::*;
 use colored::Colorize as _;
 use env_logger::Env;
-
 use log::info;
 use ostool::{
     auth::token_manager::TokenManager,
@@ -669,10 +668,11 @@ async fn try_main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&ports)?);
         }
         SubCommands::Job { server, command } => {
+            use std::io::Write;
+
             use ostool_service::{
                 client::BoardServerClient, global_config::LoadedBoardGlobalConfig,
             };
-            use std::io::Write;
             if matches!(
                 command,
                 JobCommand::Attach { .. }

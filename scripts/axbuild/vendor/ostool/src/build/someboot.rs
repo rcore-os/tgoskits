@@ -250,12 +250,13 @@ fn rustflags_to_cargo_override(target: &str, rustflags: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_build_config, detect_build_config_for_package};
     use std::{
         fs,
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    use super::{detect_build_config, detect_build_config_for_package};
 
     #[test]
     fn test_local() {
@@ -339,18 +340,19 @@ mod tests {
 
         fs::write(
             root.join("app/Cargo.toml"),
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n\
-             helper = { path = \"../helper\", default-features = false }\n\n[features]\n\
-             with-someboot = [\"helper/use-someboot\"]\n",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n\n[dependencies]\nhelper = { path = \"../helper\", default-features = \
+             false }\n\n[features]\nwith-someboot = [\"helper/use-someboot\"]\n",
         )
         .unwrap();
         fs::write(root.join("app/src/main.rs"), "fn main() {}\n").unwrap();
 
         fs::write(
             root.join("helper/Cargo.toml"),
-            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\n\
-             use-someboot = [\"dep:someboot\"]\n\n[dependencies]\n\
-             someboot = { path = \"../someboot\", optional = true }\n",
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n\n[features]\nuse-someboot = \
+             [\"dep:someboot\"]\n\n[dependencies]\nsomeboot = { path = \"../someboot\", optional \
+             = true }\n",
         )
         .unwrap();
         fs::write(root.join("helper/src/lib.rs"), "pub fn helper() {}\n").unwrap();
@@ -363,9 +365,8 @@ mod tests {
         fs::write(root.join("someboot/src/lib.rs"), "pub fn marker() {}\n").unwrap();
         fs::write(
             root.join("someboot/build-info.toml"),
-            "[x86_64-unknown-none]\n\
-             rustflags = [\"-C\", \"relocation-model=pic\"]\n\
-             cargoargs = [\"-Z\", \"build-std=core,alloc\"]\n",
+            "[x86_64-unknown-none]\nrustflags = [\"-C\", \"relocation-model=pic\"]\ncargoargs = \
+             [\"-Z\", \"build-std=core,alloc\"]\n",
         )
         .unwrap();
 

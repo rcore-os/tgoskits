@@ -103,14 +103,9 @@ mod tests {
         fs::write(
             &fake_rustc,
             format!(
-                "#!/bin/sh\n\
-                 if [ \"$1\" = \"--print\" ] && [ \"$2\" = \"sysroot\" ]; then\n\
-                 \tprintf '%s\\n' '{}'\n\
-                 elif [ \"$1\" = \"-vV\" ]; then\n\
-                 \tprintf 'host: fake-host\\n'\n\
-                 else\n\
-                 \texit 1\n\
-                 fi\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--print\" ] && [ \"$2\" = \"sysroot\" ]; \
+                 then\n\tprintf '%s\\n' '{}'\nelif [ \"$1\" = \"-vV\" ]; then\n\tprintf 'host: \
+                 fake-host\\n'\nelse\n\texit 1\nfi\n",
                 sysroot.display()
             ),
         )

@@ -516,7 +516,8 @@ targets = "aarch64-unknown-none"
     #[test]
     fn parse_rustup_targets_prioritizes_installed_entries() {
         let parsed = parse_rustup_targets(
-            "aarch64-unknown-none\nx86_64-unknown-none (installed)\nriscv64gc-unknown-none-elf\nthumbv7em-none-eabihf (installed)\n",
+            "aarch64-unknown-none\nx86_64-unknown-none \
+             (installed)\nriscv64gc-unknown-none-elf\nthumbv7em-none-eabihf (installed)\n",
         );
 
         let triples: Vec<_> = parsed.iter().map(|target| target.triple.as_str()).collect();
