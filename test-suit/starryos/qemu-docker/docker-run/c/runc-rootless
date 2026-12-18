@@ -1,0 +1,8 @@
+#!/bin/sh
+# Runtime registered with dockerd as "runc-rootless".
+#
+# This kernel refuses the cgroup-v2 device controller `bpf(2)` family with
+# EOPNOTSUPP instead of acknowledging a device policy that never takes
+# effect. Rootless runc does not program that controller, so it is the mode
+# matching what the kernel can honour (the same choice as the ctr case).
+exec /opt/docker/runc --rootless true "$@"

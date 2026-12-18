@@ -80,9 +80,9 @@
 
 ### 3.4 仓库内 docker 验证记录
 
-runc 单容器（`qemu-docker/docker-runc-run`）与 containerd `ctr run`（`qemu-docker/docker-containerd-run`）
-已分别作为 QEMU 用例在 guest 内实际跑通，见第 4 节 Phase 2、Phase 3。dockerd 尚无验证记录，
-第 5 节验证矩阵中 Phase 4 的各项即为补上该证据的入口。
+runc 单容器（`qemu-docker/docker-runc-run`）、containerd `ctr run`（`qemu-docker/docker-containerd-run`）
+与 dockerd `docker run hello-world`（`qemu-docker/docker-run`）已分别作为 QEMU 用例在 guest 内实际跑通，
+见第 4 节 Phase 2、Phase 3、Phase 4。第 5 节验证矩阵中标为未验证的各项仍是待补的证据。
 
 ## 4. 分阶段启动路径
 
@@ -138,12 +138,33 @@ memory 控制器）、CRI/CNI 网络（内核无 netfilter/CNI）、`keyctl`（r
 
 ### Phase 4 — dockerd
 
-- [ ] 部署 dockerd + docker CLI，`--storage-driver=vfs --iptables=false --bridge=none`，`DOCKER_HOST` 就绪。
-- [ ] `docker load` 预置镜像（离线 tar 注入，参考仓库现有 guest-ip/离线资产工具链）。
+- [x] 部署 dockerd + docker CLI，`--storage-driver=vfs --iptables=false --bridge=none`，`DOCKER_HOST` 就绪。
+- [x] `docker load` 预置镜像（离线 tar 注入，参考仓库现有 guest-ip/离线资产工具链）。
 - [ ] `docker run --network=host <image> <cmd>` 实际工作负载。
 - [ ] `docker ps` / `docker logs` / `docker exec` 基本生命周期操作。
 
 验收：dockerd 无 `Unimplemented` 服务；容器进程在独立 PID 命名空间 + cgroup + seccomp 约束下运行；`docker run hello` 可复现。
+
+用例：`cargo xtask starry test qemu --arch aarch64 -c qemu-docker/docker-run`，成功标记
+`DOCKER_RUN_PASSED`。Docker 静态包由 `prebuild.sh` 从上游下载并校验固定的 sha256；hello-world 镜像是
+随用例提交的 10 KB 资产，由 `rebuild-image-asset.sh` 从镜像仓库按摘要重建，测试运行时不访问镜像仓库。
+
+已验证 `docker run hello-world`：容器启动、输出镜像自带的说明文字并以 0 退出。该镜像不使用网络。
+
+dockerd 的启动参数对应本内核的能力边界，每项都有具体原因：
+
+- `--storage-driver=vfs`：无 overlayfs。
+- `--iptables=false --ip6tables=false --bridge=none`：无 netfilter，Docker 网络不可用，守护进程不得尝试
+  编写网络规则。
+- `--ip-forward=false`：内核不做 IPv4 转发，并通过 `/proc/sys/net/ipv4/ip_forward` 如实报告 `0`。缺少
+  该文件时 dockerd 在网络控制器初始化阶段直接退出；传入此参数后它不再尝试启用转发。
+- `--add-runtime runc-rootless=<wrapper> --default-runtime=runc-rootless`：非 rootless runc 会编程 cgroup v2
+  设备控制器，而内核对整族 `bpf(2)` 设备命令返回 `EOPNOTSUPP`，容器创建因此在
+  `bpf_prog_query(BPF_CGROUP_DEVICE)` 失败。这是 Phase 2、Phase 3 使用的同一选择。
+
+本阶段未验证：`--network=host` 下的联网工作负载（内核无 netfilter，Docker 网络目前不可用），
+`docker ps`、`docker logs`、`docker exec` 等生命周期操作，seccomp 配置，以及 `quotactl`、`keyctl` 等
+内核未实现的系统调用（dockerd 与 runc 会调用，目前仅为告告，不阻塞启动和运行）。
 
 ## 5. 验证矩阵
 
@@ -158,8 +179,9 @@ memory 控制器）、CRI/CNI 网络（内核无 netfilter/CNI）、`keyctl`（r
 | runc | 内核语义探针（starttime/oom NUL/memfd/pipe fchown/bpf 设备控制器拒绝） | `docker-runc-run-probe` 全部断言通过 |
 | 内核 | openat2 RESOLVE_*（`qemu/system/bugfix-openat2-resolve-constraints`） | 合规路径成功，越界 EXDEV/ELOOP，错误优先级与 Linux 一致 |
 | containerd | `ctr run`（`qemu-docker/docker-containerd-run`） | 容器经 shim 与 rootless runc 启动并输出预期文本；停止/删除与 `ctr exec` 生命周期未验证 |
-| dockerd | `docker run --network=host` | 容器内进程对外可见、日志可回收 |
-| dockerd | `docker exec`/`docker ps` | 基本生命周期操作可用 |
+| dockerd | `docker run hello-world`（`qemu-docker/docker-run`） | dockerd 启动并响应客户端，`docker load` 导入镜像，容器输出镜像自带文字并以 0 退出 |
+| dockerd | `docker run --network=host` | 未验证：内核无 netfilter，Docker 网络目前不可用 |
+| dockerd | `docker exec`/`docker ps` | 未验证 |
 
 ## 6. 风险与后续增量
 
