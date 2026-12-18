@@ -1,3 +1,5 @@
+//! Kernel callbacks and logical CPU binding used by the platform HAL.
+
 pub use cpu_local::CpuIndex;
 pub use mmio_api::{MapError, MmioAddr, MmioOp, MmioRaw};
 
@@ -19,17 +21,25 @@ pub enum CpuBindError {
     Unsupported,
     /// The logical index cannot be represented by the stable binding value.
     #[error("logical CPU index {index} is outside the CPU-local index range")]
-    InvalidCpu { index: usize },
+    InvalidCpu {
+        /// Logical CPU index that exceeds the binding's representable range.
+        index: usize,
+    },
     /// Someboot did not publish a runtime area for this logical CPU.
     #[error("someboot did not publish CPU-local area {cpu_index:?}")]
-    MissingArea { cpu_index: CpuIndex },
+    MissingArea {
+        /// Logical CPU whose per-CPU area was not published.
+        cpu_index: CpuIndex,
+    },
     /// The final image did not install its frozen typed layout.
     #[error("the final image has not installed its per-CPU layout")]
     LayoutNotInstalled,
     /// The requested CPU is outside the final image's frozen layout.
     #[error("CPU {cpu_index:?} is outside per-CPU layout area count {area_count}")]
     CpuOutOfRange {
+        /// Logical CPU requested for binding.
         cpu_index: CpuIndex,
+        /// Number of areas installed in the runtime per-CPU layout.
         area_count: u32,
     },
     /// Address calculation failed while selecting the CPU area.
@@ -40,9 +50,14 @@ pub enum CpuBindError {
     LayoutMismatch,
     /// The architecture register could not be bound to the selected area.
     #[error(transparent)]
-    CpuLocal(#[from] cpu_local::CpuLocalError),
+    CpuLocal(
+        /// Underlying CPU-local register binding error.
+        #[from]
+        cpu_local::CpuLocalError,
+    ),
 }
 
+/// Kernel callbacks used by the platform HAL for CPU binding and readiness.
 pub trait KernelOp: MmioOp {
     /// Installs the CPU-owned architecture anchor before any HAL lock or IRQ
     /// path can observe this CPU.

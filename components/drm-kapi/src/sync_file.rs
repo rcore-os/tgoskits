@@ -52,11 +52,18 @@ const POLL_ENABLED: u32 = 0;
 /// DRM syncobj and driver paths read it to install the descriptor.
 #[repr(C)]
 pub struct SyncFile {
+    /// Anonymous backing file that owns this sync_file state.
     pub file: *mut File,
+    /// NUL-terminated user-supplied name, or all zeros to derive it from the
+    /// fence driver, timeline, context, and sequence number.
     pub user_name: [c_char; 32],
+    /// Owned reference to the fence carried or merged by this sync_file.
     pub fence: *mut DmaFence,
+    /// Callback node armed on first poll to wake pollers when the fence signals.
     pub cb: DmaFenceCb,
+    /// Wait queue used by pollers waiting for fence completion.
     pub wq: WaitQueueHead,
+    /// Atomic state flags; bit 0 records that the poll callback has been armed.
     pub flags: AtomicUsize,
 }
 
@@ -74,10 +81,15 @@ pub static SYNC_FILE_FOPS: FileOperations = FileOperations {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct SyncMergeData {
+    /// NUL-terminated name for the merged sync_file, zero-padded to 32 bytes.
     pub name: [u8; 32],
+    /// Input descriptor of the second sync_file to merge.
     pub fd2: i32,
+    /// Output descriptor installed for the merged sync_file.
     pub fence: i32,
+    /// Reserved flags; callers must pass zero.
     pub flags: u32,
+    /// Reserved padding; callers must pass zero.
     pub pad: u32,
 }
 
@@ -85,10 +97,15 @@ pub struct SyncMergeData {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct SyncFenceInfo {
+    /// NUL-terminated fence timeline or object name, truncated to fit.
     pub obj_name: [u8; 32],
+    /// NUL-terminated driver name, truncated to fit.
     pub driver_name: [u8; 32],
+    /// Fence status: zero while pending, one on success, or a negative error.
     pub status: i32,
+    /// Reserved fence flags; currently reported as zero.
     pub flags: u32,
+    /// Fence signaling timestamp in nanoseconds, or zero while pending.
     pub timestamp_ns: u64,
 }
 
@@ -97,11 +114,19 @@ pub struct SyncFenceInfo {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct SyncFileInfo {
+    /// NUL-terminated sync_file name, truncated to 32 bytes.
     pub name: [u8; 32],
+    /// Aggregate fence status: zero pending, one signaled, or negative error.
     pub status: i32,
+    /// Reserved flags; callers must pass zero.
     pub flags: u32,
+    /// On input, member-record capacity or zero for summary only; on output,
+    /// the total number of leaf fences.
     pub num_fences: u32,
+    /// Reserved padding; callers must pass zero.
     pub pad: u32,
+    /// User-space address of a [`SyncFenceInfo`] array when `num_fences` is
+    /// nonzero, otherwise zero.
     pub sync_fence_info: u64,
 }
 
@@ -109,7 +134,9 @@ pub struct SyncFileInfo {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct SyncSetDeadline {
+    /// Absolute fence deadline hint in nanoseconds.
     pub deadline_ns: u64,
+    /// Reserved padding; callers must pass zero.
     pub pad: u64,
 }
 
@@ -124,8 +151,11 @@ const fn ioctl_number(dir: u32, nr: u32, size: usize) -> u32 {
 const IOC_WRITE: u32 = 1;
 const IOC_READ_WRITE: u32 = 3;
 
+/// Ioctl command for merging two sync_files (`SYNC_IOC_MERGE`).
 pub const SYNC_IOC_MERGE: u32 = ioctl_number(IOC_READ_WRITE, 3, size_of::<SyncMergeData>());
+/// Ioctl command for querying sync_file fence records (`SYNC_IOC_FILE_INFO`).
 pub const SYNC_IOC_FILE_INFO: u32 = ioctl_number(IOC_READ_WRITE, 4, size_of::<SyncFileInfo>());
+/// Ioctl command for forwarding a deadline hint (`SYNC_IOC_SET_DEADLINE`).
 pub const SYNC_IOC_SET_DEADLINE: u32 = ioctl_number(IOC_WRITE, 5, size_of::<SyncSetDeadline>());
 
 const _: () = {
@@ -554,8 +584,11 @@ unsafe fn describe_leaf(fence: *mut DmaFence, info: &mut SyncFenceInfo) -> i32 {
 
 /// Result of a `SYNC_IOC_FILE_INFO` query, ready to be copied to userspace.
 pub struct FileInfo {
+    /// Aggregate fence status: zero pending, one signaled, or negative error.
     pub status: i32,
+    /// Total number of leaf fences reachable from the sync_file fence.
     pub num_fences: u32,
+    /// NUL-terminated display name, truncated to 32 bytes.
     pub name: [u8; 32],
     /// Filled only when the caller asked for members (`num_fences != 0`).
     pub fences: Vec<SyncFenceInfo>,

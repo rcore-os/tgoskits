@@ -31,7 +31,9 @@ use crate::identity::{RunId, VcpuInstance};
 /// without consulting the VM lifecycle owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct RunEpoch {
+    /// Execution period whose interrupt state this epoch identifies.
     pub run: RunId,
+    /// Monotonic activation generation of the run for stale-event rejection.
     pub generation: u64,
 }
 
@@ -59,8 +61,11 @@ impl RunEpoch {
 /// a guest vector. Physical identity is required for ACK/EOI and teardown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct InterruptSourceId {
+    /// Interrupt controller that owns the source.
     pub controller: InterruptControllerId,
+    /// Controller-local source identifier.
     pub source: u32,
+    /// Host IRQ bound to this source, if backed by a physical interrupt.
     pub physical: Option<HostIrqId>,
 }
 
@@ -82,7 +87,9 @@ impl InterruptSourceId {
 /// Identifies one delivery until its guest EOI or retirement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct DeliveryToken {
+    /// Interrupt source that produced the in-flight delivery.
     pub source: InterruptSourceId,
+    /// Exact vCPU activation awaiting EOI or retirement.
     pub target: VcpuInstance,
 }
 
@@ -91,18 +98,25 @@ pub struct DeliveryToken {
 pub enum SourceEvent {
     /// Delivers one edge to the shared controller owner.
     Pulse {
+        /// Controller activation epoch used for stale-event rejection.
         epoch: RunEpoch,
+        /// Source whose edge is being delivered.
         source: InterruptSourceId,
     },
     /// Changes one source's electrical level.
     Level {
+        /// Controller activation epoch used for stale-event rejection.
         epoch: RunEpoch,
+        /// Source whose electrical level changed.
         source: InterruptSourceId,
+        /// `true` when the line is asserted, `false` when deasserted.
         asserted: bool,
     },
     /// Completes a delivery and preserves source identity for redelivery.
     Eoi {
+        /// Controller activation epoch used for stale-event rejection.
         epoch: RunEpoch,
+        /// Token identifying the delivery being completed.
         token: DeliveryToken,
     },
 }

@@ -46,7 +46,7 @@ gh workflow run starry-apps.yml --ref <branch> -f run_clippy_all=true
 | RISC-V | `cargo xtask starry app qemu --all --arch riscv64` | `ubuntu-base` |
 | LoongArch | `cargo xtask starry app qemu --all --arch loongarch64` | `ubuntu-base` |
 
-这些行设置 `apk_region=us` 和 `container_preflight=qemu-user`。应用检查的结果不能替代主 CI 的系统套件、板卡测试或软件包发布结果。
+这些行通过清单 `[defaults]` 继承 `apk_region=us`。应用检查的结果不能替代主 CI 的系统套件、板卡测试或软件包发布结果。
 
 `--all` 按顺序运行当前架构下的应用。某个应用构建、准备或运行失败时，记录应用名和完整错误链，继续运行后续应用，最后汇总成功、失败以及能力不足而跳过的数量；任何实际失败都会使该架构命令非零退出。全部应用均因能力不足而跳过时也不会报告成功。显式指定 `-t <应用>` 时直接返回该应用的结果。
 

@@ -9,12 +9,19 @@ pub use rdrive::{DriverGeneric, IrqId, KError, PlatformDevice, ProbeError, probe
 #[doc(hidden)]
 pub use rdrive_macros::__mod_maker;
 
+/// Generates an `ax-driver` registration static in the `.driver.register`
+/// section.
+///
+/// The macro accepts the fields of rdrive's `DriverRegister` as `name: value`
+/// pairs. It creates a uniquely named module containing a static `DRIVER`
+/// value that rdrive discovers during system bring-up.
 #[macro_export]
 macro_rules! model_register {
     (
         $($i:ident : $t:expr),+,
     ) => {
         $crate::__mod_maker! {
+            /// Auto-generated driver registration module.
             pub mod some {
                 #[allow(unused_imports)]
                 use super::*;
@@ -47,8 +54,10 @@ mod binding_info;
 mod binding_resolver;
 #[cfg(any(feature = "cv181x-sdhci", feature = "aic8800-wifi"))]
 mod cv181x;
+/// Host driver discovery and binding error types.
 pub mod error;
 mod irq_binding;
+/// Physical MMIO mapping helpers used by host drivers.
 pub mod mmio;
 #[cfg(any(
     feature = "block",
@@ -73,37 +82,50 @@ pub mod audio;
 #[cfg(feature = "block")]
 pub mod block;
 #[cfg(feature = "display")]
+/// Display controller discovery and transport registration.
 pub mod display;
 #[cfg(feature = "input")]
+/// Input device discovery and transport registration.
 pub mod input;
 #[cfg(feature = "net")]
+/// Network controller discovery and transport registration.
 pub mod net;
 #[cfg(feature = "vsock")]
+/// Virtio socket device discovery and transport registration.
 pub mod vsock;
 
 #[cfg(feature = "jpeg")]
 pub mod jpeg;
 #[cfg(feature = "pci")]
+/// PCI endpoint discovery, ECAM registration, and interrupt binding.
 pub mod pci;
 #[cfg(feature = "pwm")]
+/// PWM controller discovery and registration.
 pub mod pwm;
 #[cfg(feature = "rga")]
+/// Rockchip RGA device discovery and registration.
 pub mod rga;
 #[cfg(feature = "rknpu")]
+/// Rockchip NPU device discovery and request submission.
 pub mod rknpu;
 #[cfg(feature = "serial")]
+/// Serial controller discovery and port registration.
 pub mod serial;
 #[cfg(any(
     feature = "rockchip-soc",
     feature = "rockchip-pm",
     feature = "starfive-soc"
 ))]
+/// SoC-specific platform helpers for Rockchip and StarFive integrations.
 pub mod soc;
 #[cfg(feature = "rtc")]
+/// Real-time clock discovery and registration.
 pub mod time;
 #[cfg(feature = "usb")]
+/// USB host controller discovery, registration, and IRQ handling.
 pub mod usb;
 #[cfg(virtio_dev)]
+/// Virtio MMIO transport discovery and device registration.
 pub mod virtio;
 
 #[cfg(feature = "pci")]

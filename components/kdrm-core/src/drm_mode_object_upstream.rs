@@ -303,6 +303,8 @@ pub unsafe extern "C" fn drm_mode_object_unregister(
 
 // upstream: drm_mode_object.c drm_mode_object_lease_required()
 #[unsafe(no_mangle)]
+/// Returns `true` when the mode-object type must be covered by a DRM lease (CRTC,
+/// connector, or plane).
 pub extern "C" fn drm_mode_object_lease_required(r#type: u32) -> bool {
     matches!(
         r#type,

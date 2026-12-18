@@ -160,11 +160,17 @@ impl LoongArchPchPic {
         }
 
         let mask = 1u64 << irq;
+        // Edge requests survive a falling input until CLR. Level requests
+        // follow the wire and cannot be acknowledged by writing CLR.
         if level {
-            state.intirr |= mask;
+            if state.intedge & mask == 0 || state.last_intirr & mask == 0 {
+                state.intirr |= mask;
+            }
             state.last_intirr |= mask;
         } else {
-            state.intirr &= !mask;
+            if state.intedge & mask == 0 {
+                state.intirr &= !mask;
+            }
             state.last_intirr &= !mask;
         }
 
@@ -601,9 +607,11 @@ fn reg8_offset(offset: usize) -> Option<usize> {
 }
 
 fn clear_irq(state: &mut PchPicState, mask: u64) {
+    // Linux writes CLR before unmasking both trigger types. Acknowledge
+    // only latched edges and retain the input history for edge detection.
+    let mask = mask & state.intedge;
     let active = state.intisr & mask;
     state.intirr &= !mask;
-    state.last_intirr &= !mask;
     state.intisr &= !mask;
     queue_events_for_mask(state, active, false);
 }
@@ -761,8 +769,14 @@ mod tests {
     }
 
     #[test]
-    fn clear_asserted_irq_emits_deassert_event() {
+    fn clear_rearms_an_edge_only_after_the_input_falls() {
         let pic = LoongArchPchPic::new(GuestPhysAddr::from_usize(0x1000), 0x1000);
+        pic.write_register(
+            GuestPhysAddr::from_usize(0x1000 + PCH_PIC_INT_EDGE_LO),
+            AccessWidth::Dword,
+            1 << 5,
+        )
+        .unwrap();
         pic.write_register(
             GuestPhysAddr::from_usize(0x1000 + PCH_PIC_INT_MASK_LO),
             AccessWidth::Dword,
@@ -787,6 +801,17 @@ mod tests {
                 asserted: false
             }]
         );
+        assert_eq!(pic.set_irq_level(5, true), None);
+        assert_eq!(pic.set_irq_level(5, false), None);
+        assert_eq!(pic.set_irq_level(5, true), Some(5));
+        assert_eq!(pic.set_irq_level(5, false), None);
+        let pending = pic
+            .read_register(
+                GuestPhysAddr::from_usize(0x1000 + PCH_PIC_INT_IRR_LO),
+                AccessWidth::Dword,
+            )
+            .unwrap();
+        assert_eq!(pending, 1 << 5);
     }
 
     #[test]
@@ -803,6 +828,14 @@ mod tests {
         // same still-latched source must queue a later assert, not discard it.
         pic.write_register(address, AccessWidth::Dword, usize::MAX)
             .unwrap();
+        // Linux pch_pic_unmask_irq writes CLR even for level-triggered
+        // inputs. The device still drives the input throughout this window.
+        pic.write_register(
+            GuestPhysAddr::from_usize(0x1000 + PCH_PIC_INT_CLEAR_LO),
+            AccessWidth::Dword,
+            1 << irq,
+        )
+        .unwrap();
         pic.write_register(address, AccessWidth::Dword, !(1u32 << irq) as usize)
             .unwrap();
 

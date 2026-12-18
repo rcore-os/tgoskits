@@ -322,6 +322,10 @@ mq_notify01 7
 mq_timedsend01 34
 # mq_unlink01.c: four success and error scenarios.
 mq_unlink01 4
+# openat201.c: eight flag combinations each for dirfd and AT_FDCWD.
+openat201 16
+# openat202.c: three successful lookups and six resolution errors.
+openat202 9
 # openat203.c: nine invalid open_how and path inputs.
 openat203 9
 # rt_sigqueueinfo02.c: invalid signal, si_code and target.
@@ -427,3 +431,5 @@ mknod01 7
 stat02 2
 # LTP 20260529 testcases/kernel/syscalls/statfs/statfs02.c: complete upstream assertions.
 statfs02 6
+# statfs03: a path component lacks search permission.
+statfs03 1

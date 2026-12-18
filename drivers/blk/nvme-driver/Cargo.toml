@@ -12,11 +12,11 @@ version = "0.8.2"
 
 [dependencies]
 dma-api.workspace = true
-log = "0.4"
+log.workspace = true
 mmio-api.workspace = true
 mbarrier = "0.1"
 rdif-block.workspace = true
-tock-registers = "0.10"
+tock-registers.workspace = true
 
 # bare-test integration test is temporarily disabled.
 # [[test]]

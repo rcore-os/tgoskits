@@ -23,11 +23,17 @@ use crate::{
     types::{HlistNode, Hrtimer, TimerList},
 };
 
+/// High-resolution timer callback result requesting one-shot behavior.
 pub const HRTIMER_NORESTART: i32 = 0;
+/// High-resolution timer callback result requesting that the timer rearm.
 pub const HRTIMER_RESTART: i32 = 1;
+/// High-resolution timer mode selecting a relative expiry time.
 pub const HRTIMER_MODE_REL: i32 = 1;
+/// Linux clock identifier for the monotonic clock.
 pub const CLOCK_MONOTONIC: i32 = 1;
+/// Nanoseconds in one microsecond.
 pub const NSEC_PER_USEC: u64 = 1_000;
+/// Nanoseconds in one millisecond.
 pub const NSEC_PER_MSEC: u64 = 1_000_000;
 
 /// Failure to initialize the asynchronous timer-list executor.
@@ -57,6 +63,11 @@ const _: [(); core::mem::size_of::<usize>()] = [(); core::mem::size_of::<c_ulong
 
 /// Pointer/reference forms used by the source-order timer APIs.
 pub trait TimerListPtr {
+    /// Converts this pointer or reference into a raw [`TimerList`] pointer.
+    ///
+    /// Borrowed references are converted to mutable pointers without
+    /// extending their lifetime; the caller must keep the timer live and
+    /// serialize mutation.
     fn timer_list_ptr(self) -> *mut TimerList;
 }
 impl TimerListPtr for *mut TimerList {

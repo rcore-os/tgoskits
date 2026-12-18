@@ -107,30 +107,39 @@ pub enum Error {
     Overflow,
     /// An id that is not part of the specified range was requested to be released.
     #[error("Specified id: {0} is not in the range.")]
-    OutOfRange(u32),
+    OutOfRange(#[doc = "The id outside the managed range."] u32),
     /// An id that was already released was requested to be released.
     #[error("Specified id: {0} is already released.")]
-    AlreadyReleased(u32),
+    AlreadyReleased(#[doc = "The id that had already been released."] u32),
     /// An id  that was never allocated was requested to be released.
     #[error("Specified id: {0} was never allocated, can't release it.")]
-    NeverAllocated(u32),
+    NeverAllocated(#[doc = "The id that was never allocated."] u32),
     /// The resource we want to use or update is not available.
     #[error("The requested resource is not available.")]
     ResourceNotAvailable,
     /// The range to manage is invalid.
     #[error("The range specified: {0}-{1} is not valid.")]
-    InvalidRange(u64, u64),
+    InvalidRange(
+        #[doc = "Lower bound of the invalid range."] u64,
+        #[doc = "Upper bound of the invalid range."] u64,
+    ),
     /// Alignment value is invalid
     #[error("Alignment value is invalid.")]
     InvalidAlignment,
     /// The range that we try to insert into the interval tree is overlapping
     /// with another node from the tree.
     #[error("Addresses are overlapping.{0:?} intersects with existing {1:?}")]
-    Overlap(RangeInclusive, RangeInclusive),
+    Overlap(
+        #[doc = "The range being inserted."] RangeInclusive,
+        #[doc = "Existing range that overlaps it."] RangeInclusive,
+    ),
     /// A node state can be changed just from Free to Allocated, other transitions
     /// are not valid.
     #[error("Invalid state transition for node {0:?} from {1:?} to NodeState::Free")]
-    InvalidStateTransition(RangeInclusive, NodeState),
+    InvalidStateTransition(
+        #[doc = "Range whose node state transition was rejected."] RangeInclusive,
+        #[doc = "Current state of the node."] NodeState,
+    ),
     /// Address is unaligned
     #[error("The address is not aligned.")]
     UnalignedAddress,
@@ -139,7 +148,7 @@ pub enum Error {
     Underflow,
     /// The size of the desired resource is not invalid.
     #[error("The specified size: {0} is not valid.")]
-    InvalidSize(u64),
+    InvalidSize(#[doc = "The invalid requested size."] u64),
 }
 
 /// Wrapper over std::result::Result
@@ -306,7 +315,7 @@ pub enum AllocPolicy {
     LastMatch,
     /// Allocate a memory slot starting with the specified address
     /// if it is available.
-    ExactMatch(u64),
+    ExactMatch(#[doc = "Required starting address, which must be aligned."] u64),
 }
 
 #[cfg(test)]

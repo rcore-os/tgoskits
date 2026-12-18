@@ -57,9 +57,13 @@ pub enum Event {
 /// The invalidated interval `[start, end)` of one address space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
+    /// Identifier of the address space whose translation changed.
     pub aspace: u64,
+    /// Start of the invalidated virtual-address interval, inclusive.
     pub start: usize,
+    /// End of the invalidated virtual-address interval, exclusive.
     pub end: usize,
+    /// Kind of memory-management event that invalidated the interval.
     pub event: Event,
 }
 

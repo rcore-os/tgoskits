@@ -273,28 +273,32 @@ impl TaskContext {
         child.fp_state.save();
     }
 
-    /// Captures the current task's hardware FP/SIMD image as an owned value.
+    /// Snapshots the running task's hardware FP/SIMD image.
     ///
-    /// Kernel code uses the soft-float ABI, so while a user task is current the
-    /// hardware registers still hold that task's live image; the snapshot is a
-    /// plain read of the current hardware state.
+    /// The runtime must exclude preemption while calling this method. Eager
+    /// task switching keeps the running task's user register image in the
+    /// hardware, so `fp_state` only holds the image saved at the last switch.
     #[cfg(all(feature = "fp-simd", feature = "uspace"))]
     pub fn capture_user_fp_state(&self) -> FpState {
         assert!(
             self.task_anchor().is_some(),
-            "a userspace FP snapshot requires a bound execution context"
+            "FP snapshot requires a bound execution context"
         );
         let mut snapshot = FpState::default();
         snapshot.save();
         snapshot
     }
 
-    /// Installs an owned FP/SIMD image into the current task and hardware.
+    /// Installs a user FP/SIMD image into the running task and its hardware.
+    ///
+    /// The runtime must exclude preemption while calling this method: the task
+    /// image and the live hardware registers must change in one transaction so
+    /// a switch-out cannot save a partially installed image.
     #[cfg(all(feature = "fp-simd", feature = "uspace"))]
     pub fn replace_user_fp_state(&mut self, state: FpState) {
         assert!(
             self.task_anchor().is_some(),
-            "a userspace FP replacement requires a bound execution context"
+            "FP replacement requires a bound execution context"
         );
         self.fp_state = state;
         self.fp_state.restore();

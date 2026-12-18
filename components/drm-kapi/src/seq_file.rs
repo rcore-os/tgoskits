@@ -16,10 +16,15 @@ use crate::print::CFormatArg;
 /// The pointer passed to this type must be a live kernel-owned seq_file.
 #[repr(C)]
 pub struct SeqFile {
+    /// Caller-owned output buffer with capacity `size`, or null when unused.
     pub buf: *mut c_char,
+    /// Capacity of `buf` in bytes.
     pub size: usize,
+    /// Starting file offset represented by the current buffer contents.
     pub from: usize,
+    /// Number of valid bytes in `buf`, or `size` after an overflow.
     pub count: usize,
+    /// Minimum buffer position to pad to before appending the next record.
     pub pad_until: usize,
 }
 

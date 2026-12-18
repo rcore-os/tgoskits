@@ -31,7 +31,9 @@ pub struct IoApicInfo {
 /// trigger flag.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TriggerMode {
+    /// Interrupt is latched on an edge; deassertion does not clear the request.
     Edge,
+    /// Interrupt remains asserted while the input line is active.
     Level,
 }
 
@@ -39,7 +41,9 @@ pub enum TriggerMode {
 /// polarity flag.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PinPolarity {
+    /// The input line is asserted at a logic-high level.
     ActiveHigh,
+    /// The input line is asserted at a logic-low level.
     ActiveLow,
 }
 

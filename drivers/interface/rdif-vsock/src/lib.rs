@@ -1,3 +1,5 @@
+//! Virtio-vsock driver interface and connection event types.
+
 #![no_std]
 
 extern crate alloc;

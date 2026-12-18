@@ -103,7 +103,9 @@ unsafe extern "C" {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Timespec64 {
+    /// Signed whole-seconds component of the timestamp.
     pub tv_sec: i64,
+    /// Nanoseconds component of the timestamp.
     pub tv_nsec: i64,
 }
 

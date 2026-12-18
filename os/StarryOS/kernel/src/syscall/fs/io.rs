@@ -9,7 +9,7 @@ use axfs_ng_vfs::{
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
     __kernel_off_t, FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_INSERT_RANGE, FALLOC_FL_KEEP_SIZE,
-    FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE,
+    FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE, O_PATH,
 };
 
 use super::memfd::{
@@ -225,7 +225,9 @@ pub fn sys_truncate(
     if length < 0 {
         return Err(StarryError::InvalidInput);
     }
-    let location = ax_fs_ng::vfs::current_fs_context().lock().resolve(&path)?;
+    let cred = current.as_thread().cred();
+    let location =
+        crate::file::current_fs_snapshot().resolve_checked(&path, |dir| cred.check_search(dir))?;
     if location.node_type() == axfs_ng_vfs::NodeType::Directory {
         return Err(StarryError::IsADirectory);
     }
@@ -238,23 +240,7 @@ pub fn sys_truncate(
     if (length as u64) > u32::MAX as u64 * 4096 {
         return Err(StarryError::from(Errno::EFBIG));
     }
-    // Check write permission against current credentials following the
-    // same owner/group/other + root-bypass rules as faccessat2(2).
-    let cred = current.as_thread().cred();
-    if cred.fsuid != 0 {
-        let metadata = location.metadata()?;
-        let (file_uid, file_gid, file_mode) = (metadata.uid, metadata.gid, metadata.mode);
-        let has_write = if cred.fsuid == file_uid {
-            file_mode.contains(NodePermission::OWNER_WRITE)
-        } else if cred.fsgid == file_gid || cred.groups.contains(&file_gid) {
-            file_mode.contains(NodePermission::GROUP_WRITE)
-        } else {
-            file_mode.contains(NodePermission::OTHER_WRITE)
-        };
-        if !has_write {
-            return Err(StarryError::from(Errno::EACCES));
-        }
-    }
+    axfs_ng_vfs::AccessPolicy::check_access(cred.as_ref(), &location, NodePermission::OTHER_WRITE)?;
     // Linux checks write permission before acquiring inode write access.
     let file = OpenOptions::new()
         .write(true)
@@ -482,10 +468,12 @@ pub fn sys_fadvise64(
     advice: u32,
 ) -> StarryResult<isize> {
     debug!("sys_fadvise64 <= fd: {fd}, offset: {offset}, len: {len}, advice: {advice}");
-    // Validate fd first: invalid/closed → EBADF, non-file/non-dir → ESPIPE.
-    // Linux fadvise64 accepts regular files, directories, and memfd fds
-    // (advisory hint).
+    // Like Linux fdget(), reject path-only descriptors before checking
+    // the file type or advice.
     let f = get_file_like(fd)?;
+    if f.open_flags() & O_PATH != 0 {
+        return Err(StarryError::BadFileDescriptor);
+    }
     if f.downcast_ref::<File>().is_none()
         && f.downcast_ref::<Directory>().is_none()
         && f.downcast_ref::<Memfd>().is_none()

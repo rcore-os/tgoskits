@@ -223,6 +223,7 @@ impl IrqCore {
     }
 }
 
+/// Owned Phytium MCI/FSDIF controller instance.
 pub struct PhytiumMci {
     pub(crate) regs: VolatilePtr<'static, RegisterBlock>,
     pub(crate) base_addr: usize,
@@ -242,6 +243,14 @@ pub struct PhytiumMci {
 }
 
 impl PhytiumMci {
+    /// Constructs a controller over an already-mapped MCI register aperture.
+    ///
+    /// # Safety
+    ///
+    /// `base` must be 4-byte aligned and point to a live, exclusively owned
+    /// Phytium MCI register aperture of at least `0xfd4` bytes that includes the
+    /// private IRQ latch at offset `0xfd0` and remains mapped for the returned
+    /// controller's lifetime.
     pub unsafe fn new(base: NonNull<u8>) -> Self {
         let regs = unsafe { VolatilePtr::new(base.cast()) };
         let base_addr = base.as_ptr() as usize;
@@ -264,10 +273,22 @@ impl PhytiumMci {
         }
     }
 
+    /// Constructs a controller from a live `mmio-api` mapping.
+    ///
+    /// # Safety
+    ///
+    /// `mmio` must describe an exclusively owned, live Phytium MCI register
+    /// aperture satisfying [`PhytiumMci::new`]'s mapping requirements.
     pub unsafe fn new_from_mmio_raw(mmio: &MmioRaw) -> Self {
         unsafe { Self::new(mmio.as_nonnull_ptr()) }
     }
 
+    /// Constructs a controller from a non-zero mapped register address.
+    ///
+    /// # Safety
+    ///
+    /// `base_addr` must be non-zero and satisfy [`PhytiumMci::new`]'s mapping,
+    /// lifetime, and exclusive-ownership requirements.
     pub unsafe fn new_from_addr(base_addr: usize) -> Self {
         let base = NonNull::new(base_addr as *mut u8).expect("MMIO base address must be non-null");
         unsafe { Self::new(base) }
@@ -326,6 +347,11 @@ impl PhytiumMci {
         self.dma_poisoned = true;
     }
 
+    /// Resets the controller and programs its baseline identification timing.
+    ///
+    /// Disables clocks, interrupts, and DMA, resets the controller, FIFO, DMA,
+    /// and IDMAC state, clears pending status, and programs identification-mode
+    /// timing. Returns a timeout error if hardware does not complete a reset.
     pub fn reset_and_init(&mut self) -> Result<(), Error> {
         self.regs.clkena().write(ClkEna::new());
         self.regs.ctrl().update(|r| {
@@ -378,6 +404,11 @@ impl PhytiumMci {
         Ok(())
     }
 
+    /// Programs the external clock source, dividers, and hold behavior.
+    ///
+    /// Gates the card clock before changing clock registers and re-enables it
+    /// afterward. Returns a timeout error if the external clock fails to become
+    /// ready.
     pub fn program_timing(&mut self, timing: TimingTable) -> Result<(), Error> {
         self.use_hold_reg = timing.use_hold;
         self.update_external_clock(timing.clk_src)?;
@@ -452,6 +483,9 @@ impl PhytiumMci {
         self.regs.rintsts().write(cur);
     }
 
+    /// Enables command, data, FIFO, and error interrupts on the controller.
+    ///
+    /// Callers must install the IRQ endpoint before enabling this mask.
     pub fn enable_completion_irq(&mut self) {
         self.completion_irq_enabled.store(true, Ordering::Release);
         self.regs.intmask().write(
@@ -464,12 +498,14 @@ impl PhytiumMci {
         self.regs.ctrl().update(|r| r.with_int_enable(true));
     }
 
+    /// Disables all controller interrupt sources.
     pub fn disable_completion_irq(&mut self) {
         self.completion_irq_enabled.store(false, Ordering::Release);
         self.regs.intmask().write(0);
         self.regs.ctrl().update(|r| r.with_int_enable(false));
     }
 
+    /// Returns whether completion interrupts are currently enabled.
     pub fn completion_irq_enabled(&self) -> bool {
         self.completion_irq_enabled.load(Ordering::Acquire)
     }

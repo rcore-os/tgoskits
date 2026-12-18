@@ -12,20 +12,27 @@ use ax_gpu::{
     rdif_gpu::Backing,
 };
 
+/// Result type for display operations, defaulting to unit on success.
 pub type DisplayResult<T = ()> = Result<T, DisplayError>;
 
 /// Geometry of the boot framebuffer. No borrow or address escapes with this
 /// metadata; use [`with_framebuffer`] for CPU access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayInfo {
+    /// Visible framebuffer width in pixels.
     pub width: u32,
+    /// Visible framebuffer height in pixels.
     pub height: u32,
+    /// Number of bytes between the starts of consecutive scanlines.
     pub stride: usize,
+    /// Pixel encoding and packing used by the framebuffer.
     pub format: PixelFormat,
+    /// Total mapped framebuffer size in bytes (`stride * height`).
     pub fb_size: usize,
 }
 
 impl DisplayInfo {
+    /// Returns the scanline stride in bytes, identical to [`Self::stride`].
     pub const fn line_length(&self) -> usize {
         self.stride
     }

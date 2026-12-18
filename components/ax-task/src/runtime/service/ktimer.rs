@@ -39,6 +39,7 @@ pub fn start_current_ktimer_service() -> Result<(), TaskError> {
     );
     let worker = match ThreadBuilder::new(alloc::format!("ktimers/{}", owner.as_u32()))
         .policy(policy)
+        .local_service()
         .affinity(affinity)
         .spawn(move || ktimer_service_entry(owner))
     {

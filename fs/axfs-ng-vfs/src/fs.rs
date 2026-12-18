@@ -1,21 +1,31 @@
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 
 use inherit_methods_macro::inherit_methods;
 
-use crate::{CachedWriteAdmission, DirEntry, VfsResult};
+use crate::{CachedWriteAdmission, DirEntry, RawSpinLock, VfsError, VfsResult};
 
+/// Filesystem-wide statistics returned by [`FilesystemOps::stat`].
 pub struct StatFs {
+    /// Filesystem type magic number.
     pub fs_type: u32,
+    /// Fundamental allocation block size in bytes.
     pub block_size: u32,
+    /// Total number of data blocks in the filesystem.
     pub blocks: u64,
+    /// Number of free data blocks.
     pub blocks_free: u64,
+    /// Number of free blocks available to unprivileged callers.
     pub blocks_available: u64,
 
+    /// Total number of inodes in the filesystem.
     pub file_count: u64,
+    /// Number of unused inodes.
     pub free_file_count: u64,
 
+    /// Maximum filename component length in bytes.
     pub name_length: u32,
+    /// Optimal transfer block or fragment size in bytes.
     pub fragment_size: u32,
 }
 
@@ -38,6 +48,9 @@ bitflags::bitflags! {
 
 /// Trait for filesystem operations
 pub trait FilesystemOps: Send + Sync {
+    /// Returns the VFS domain that owns this filesystem instance.
+    fn domain(&self) -> &Arc<crate::VfsDomain>;
+
     /// Gets the name of the filesystem
     fn name(&self) -> &str;
 
@@ -150,8 +163,10 @@ pub enum CacheWriteback {
 
 /// Runtime page-cache operations available to filesystem backends.
 pub trait CacheHost: Send + Sync {
+    /// Writes back cached files belonging to `id` using the requested `mode`.
     fn writeback_filesystem(&self, id: FilesystemId, mode: CacheWriteback) -> VfsResult<()>;
 
+    /// Retires page-cache ownership for filesystem `id` after its last user leaves.
     fn retire_filesystem(&self, id: FilesystemId) -> VfsResult<()>;
 
     /// Notifies the page cache that `inode` reached zero directory links with no
@@ -164,8 +179,10 @@ pub trait CacheHost: Send + Sync {
         let _ = (id, inode);
     }
 
+    /// Forgets cached state for an inode removed from the filesystem.
     fn forget_inode(&self, id: FilesystemId, inode: InodeId);
 
+    /// Prunes cache entries with no live external owners and no dirty pages.
     fn prune_unused(&self);
 }
 
@@ -175,8 +192,25 @@ pub(crate) struct FilesystemMountState {
     pub(crate) id: FilesystemId,
     pub(crate) domain: Arc<crate::VfsDomain>,
     anonymous_device: u64,
-    readonly: AtomicBool,
+    /// Orders VFS read-only publication and namespace write admission across aliases.
+    pub(crate) write_policy: RawSpinLock<FilesystemWritePolicy>,
     _instance_lease: Option<Arc<dyn FilesystemMountLease>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FilesystemWritePolicy {
+    pub(crate) readonly: bool,
+    pub(crate) namespace_writers: usize,
+}
+
+impl FilesystemWritePolicy {
+    pub(crate) fn set_readonly(&mut self, readonly: bool) -> VfsResult<()> {
+        if readonly && !self.readonly && self.namespace_writers != 0 {
+            return Err(VfsError::ResourceBusy);
+        }
+        self.readonly = readonly;
+        Ok(())
+    }
 }
 
 impl FilesystemMountState {
@@ -190,20 +224,26 @@ impl FilesystemMountState {
             id,
             domain: domain.clone(),
             anonymous_device: domain.next_device_number.fetch_add(1, Ordering::Relaxed),
-            readonly: AtomicBool::new(readonly),
+            write_policy: RawSpinLock::new(FilesystemWritePolicy {
+                readonly,
+                namespace_writers: 0,
+            }),
             _instance_lease: lease,
         }
     }
 
     pub(crate) fn is_readonly(&self) -> bool {
-        self.readonly.load(Ordering::Acquire)
+        self.write_policy.lock().readonly
     }
 
-    pub(crate) fn set_readonly(&self, readonly: bool) {
-        self.readonly.store(readonly, Ordering::Release);
+    pub(crate) fn set_readonly(&self, readonly: bool) -> VfsResult<()> {
+        self.write_policy.lock().set_readonly(readonly)
     }
 }
 
+/// A shared handle to a mounted filesystem instance within one VFS domain.
+///
+/// Clones share the filesystem identity, mount state, and lifecycle lease.
 #[derive(Clone)]
 pub struct Filesystem {
     ops: Arc<dyn FilesystemOps>,
@@ -234,6 +274,11 @@ impl WeakFilesystem {
 
 #[inherit_methods(from = "self.ops")]
 impl Filesystem {
+    /// Returns the VFS domain that owns this filesystem instance.
+    pub fn domain(&self) -> &Arc<crate::VfsDomain> {
+        self.ops.domain()
+    }
+
     /// Creates a non-owning entry for shutdown and diagnostics registries.
     pub fn downgrade(&self) -> WeakFilesystem {
         WeakFilesystem {
@@ -241,12 +286,16 @@ impl Filesystem {
             mount_state: Arc::downgrade(&self.mount_state),
         }
     }
+    /// Returns the filesystem's registered name.
     pub fn name(&self) -> &str;
 
+    /// Returns the root directory entry of the filesystem.
     pub fn root_dir(&self) -> DirEntry;
 
+    /// Returns filesystem-wide usage statistics.
     pub fn stat(&self) -> VfsResult<StatFs>;
 
+    /// Flushes and shuts down the filesystem before its backing store is released.
     pub fn shutdown(&self) -> VfsResult<()>;
 }
 
@@ -262,6 +311,10 @@ impl Filesystem {
         ops: Arc<dyn FilesystemOps>,
         lease: Option<Arc<dyn FilesystemMountLease>>,
     ) -> Self {
+        assert!(
+            Arc::ptr_eq(domain, ops.domain()),
+            "filesystem domain mismatch"
+        );
         let id = FilesystemId::allocate(domain);
         let mount_state = Arc::new(FilesystemMountState::new(
             domain,
@@ -279,6 +332,9 @@ impl Filesystem {
     ) -> VfsResult<Self> {
         let id = FilesystemId::allocate(domain);
         let ops = build(id)?;
+        if !Arc::ptr_eq(domain, ops.domain()) {
+            return Err(VfsError::CrossesDevices);
+        }
         let mount_state = Arc::new(FilesystemMountState::new(
             domain,
             id,
@@ -303,9 +359,11 @@ impl Filesystem {
         self.mount_state.is_readonly()
     }
 
-    /// Configures VFS write protection before publishing a new mount.
-    /// This does not change the capabilities of the backing device.
-    pub fn set_readonly(&self, readonly: bool) {
-        self.mount_state.set_readonly(readonly);
+    /// Configures shared VFS write protection without reconfiguring the device.
+    ///
+    /// A new restriction returns `ResourceBusy` while a namespace write holds
+    /// write admission on any mount of this instance.
+    pub fn set_readonly(&self, readonly: bool) -> VfsResult<()> {
+        self.mount_state.set_readonly(readonly)
     }
 }

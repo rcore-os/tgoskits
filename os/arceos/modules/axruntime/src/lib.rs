@@ -60,6 +60,7 @@ pub mod cpufreq;
 mod guard;
 #[cfg(feature = "irq-time-accounting")]
 mod irq_time;
+/// Kernel virtual-address mapping operations synchronized across CPUs.
 #[cfg(feature = "paging")]
 pub mod kernel_mapping;
 mod klib;
@@ -87,6 +88,7 @@ pub mod handoff;
 mod interrupt_bootstrap;
 #[cfg(any(feature = "ipi", feature = "wake-ipi", test))]
 mod ipi_delivery;
+/// IRQ resolution, IPI notification, and coalescing worker-signal utilities.
 pub mod irq;
 mod raw_console;
 mod registers;
@@ -95,13 +97,16 @@ mod sync_provider;
 
 /// OS-independent scheduler capabilities.
 pub use ax_task as task;
+#[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+pub mod rt_trace;
 pub mod thread;
 
 #[cfg(all(feature = "net", feature = "fs"))]
 mod unix_ns;
-
 pub use ax_hal as hal;
 pub use error::{RuntimeError, RuntimeResult};
+#[cfg(all(feature = "net", feature = "fs"))]
+pub use unix_ns::{UnixPathContext, configure_unix_pathnames};
 
 /// Drains task-console output before shutting down the whole system.
 ///

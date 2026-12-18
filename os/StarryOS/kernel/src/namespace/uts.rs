@@ -56,16 +56,28 @@ impl UtNamespace {
     }
 }
 
+const SYSNAME: &str = "Linux";
+const RELEASE: &str = "10.0.0";
+const VERSION: &str = "10.0.0";
+
+/// The fields used by /proc/version are independent of the caller's UTS namespace.
+pub(crate) fn version_banner() -> alloc::string::String {
+    alloc::format!(
+        "{SYSNAME} version {RELEASE} (StarryOS {}) {VERSION}\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 /// Build a `new_utsname` from a UTS namespace.
 /// The `sysname`, `release`, `version`, and `machine` fields are
 /// system-wide constants; only `nodename` and `domainname` are
 /// per-namespace.
 pub fn build_utsname(ns: &UtNamespace) -> linux_raw_sys::system::new_utsname {
     linux_raw_sys::system::new_utsname {
-        sysname: pad_str("Linux"),
+        sysname: pad_str(SYSNAME),
         nodename: ns.nodename,
-        release: pad_str("10.0.0"),
-        version: pad_str("10.0.0"),
+        release: pad_str(RELEASE),
+        version: pad_str(VERSION),
         machine: pad_str(build_info::ARCH),
         domainname: ns.domainname,
     }

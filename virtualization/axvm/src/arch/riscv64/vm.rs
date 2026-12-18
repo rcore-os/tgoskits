@@ -3,12 +3,16 @@
 use axdevice::{DeviceFirmwareBinding, DeviceNodeId, DeviceNodeSpec};
 use axvm_types::{NestedPagingConfig, VmArchVcpuOps};
 
-use super::{policy::RiscvVcpuCreateConfig, *};
+use super::{
+    fdt::{GuestVectorProfile, VectorIsa},
+    policy::RiscvVcpuCreateConfig,
+    *,
+};
 use crate::{
     AxVmError, AxVmResult, ax_err,
     config::*,
     vm::{
-        prepare::{device_plan::*, devices::*, vcpus::*, *},
+        prepare::{address_space::HostMappingInstall, device_plan::*, devices::*, vcpus::*, *},
         *,
     },
 };
@@ -19,10 +23,10 @@ impl Riscv64Arch {
     pub(crate) fn create_vm_resources(
         config: &mut AxVMConfig,
         _fw_cfg_payload: std::sync::Arc<axdevice::FwCfgPayloadSlot>,
+        vcpu_mappings: &[(usize, Option<usize>, usize)],
     ) -> AxVmResult<AxVMResources> {
         let device_plan = plan_devices(config)?;
-        let placements = config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();
-        let levels = guest_page_table_levels(&placements)?;
+        let levels = guest_page_table_levels(vcpu_mappings)?;
         let page_table = npt::NestedPageTable::new(levels)?;
         AxVMResources::from_page_table(page_table, device_plan, |root_paddr| {
             nested_paging_config(root_paddr, levels)
@@ -30,15 +34,32 @@ impl Riscv64Arch {
     }
 
     pub(crate) fn init_vm(vm: &mut AxVM) -> AxVmResult {
-        let vm_id = vm.id();
+        let key = vm.key();
+        let vm_id = key.vm_id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
-            let placements = resources.vcpu_placements(config);
+            let placements = &resources.vcpu_placements;
             let dtb_addr = config.image_config().dtb_load_gpa.unwrap_or_default();
-            let mut vcpus = PreparedVcpus::create(vm_id, &placements, |placement| {
+            let vector = guest_vector_profile(
+                resources
+                    .boot_description
+                    .device_tree()
+                    .map(|tree| tree.bytes()),
+                placements,
+            )?;
+            let mut vcpus = PreparedVcpus::create(vm_id, placements, |placement| {
+                let (vector_register_bytes, vector_host_cpu_id) = match vector {
+                    GuestVectorProfile::Disabled => (0, None),
+                    GuestVectorProfile::Enabled { register_bytes } => (
+                        register_bytes,
+                        Some(placement.placement.affinity().trailing_zeros() as usize),
+                    ),
+                };
                 Ok(RiscvVcpuCreateConfig {
                     hart_id: placement.phys_cpu_id,
                     dtb_addr: dtb_addr.as_usize(),
+                    vector_register_bytes,
+                    vector_host_cpu_id,
                 })
             })?;
             let devices = PreparedDevices::build_planned(resources, ports)?;
@@ -46,21 +67,49 @@ impl Riscv64Arch {
                 .devices()
                 .interrupt_controller(axdevice_base::InterruptControllerId::new(0))?;
             resources.prepare_guest_address_space(
-                vm_id,
+                key,
                 config,
                 &[],
-                &devices
-                    .devices()
-                    .direct_mappings()
-                    .iter()
-                    .map(|(_, mapping)| *mapping)
-                    .collect::<std::vec::Vec<_>>(),
+                devices.devices(),
+                HostMappingInstall::Immediate,
             )?;
             vcpus.setup(resources, config, build_vcpu_setup_config)?;
 
             Ok(PreparedVm::new(vcpus, devices, interrupt_controller))
         })
     }
+}
+
+fn guest_vector_profile(
+    guest: Option<&[u8]>,
+    placements: &[VcpuPlacement],
+) -> AxVmResult<GuestVectorProfile> {
+    use crate::boot::fdt::core;
+
+    // Parse the host tree lazily. Scalar-only guests need neither the host
+    // vector description nor telemetry from the hardware vector probe.
+    let host = std::cell::OnceCell::new();
+    GuestVectorProfile::select(
+        guest,
+        placements
+            .iter()
+            .map(|placement| placement.placement.affinity()),
+        |cpu| {
+            let bytes = crate::percpu::cpu_vector_register_bytes(cpu)?;
+            let host = host
+                .get_or_init(|| {
+                    core::try_get_host_fdt()
+                        .and_then(|bytes| core::tree::FdtTree::from_bytes(bytes).ok())
+                })
+                .as_ref()?
+                .inner();
+            let (id, _) = core::tree::cpu_nodes(host).find(|&(id, hart_id)| {
+                core::node_enabled(host, id)
+                    && super::capabilities::resolve_cpu_index(hart_id as usize) == Some(cpu)
+            })?;
+            Some((bytes, VectorIsa::from_cpu(host.node(id)?)))
+        },
+    )
 }
 
 fn plan_devices(config: &AxVMConfig) -> AxVmResult<RiscvVmPlan> {

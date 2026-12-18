@@ -7,6 +7,7 @@ extern crate alloc;
 mod device;
 mod event;
 mod id;
+/// Adapter between the portable RDIF input interface and `ax_input` devices.
 pub mod rdif;
 
 use alloc::vec::Vec;

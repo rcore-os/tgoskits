@@ -2,9 +2,13 @@ bitflags::bitflags! {
     /// Restrictions attached to a single mount.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct MountFlags: u8 {
+        /// Reject write operations through this mount.
         const READ_ONLY = 1 << 0;
+        /// Ignore set-user-ID and set-group-ID permission bits.
         const NO_SUID = 1 << 1;
+        /// Do not interpret device special files on this mount.
         const NO_DEV = 1 << 2;
+        /// Do not allow execution of files from this mount.
         const NO_EXEC = 1 << 3;
     }
 }
@@ -13,15 +17,20 @@ bitflags::bitflags! {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AtimePolicy {
     #[default]
+    /// Update access time only when it is older than modification or status change time.
     Relative,
+    /// Never update access time.
     Never,
+    /// Update access time on every access.
     Strict,
 }
 
 /// Independent mount restrictions and one access time policy.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MountOptions {
+    /// Mount-wide access and device restrictions.
     pub flags: MountFlags,
+    /// Policy controlling access-time updates.
     pub atime: AtimePolicy,
 }
 

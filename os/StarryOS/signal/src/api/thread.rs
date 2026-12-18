@@ -101,10 +101,19 @@ impl Drop for ThreadSignalManager {
 }
 
 impl ThreadSignalManager {
+    /// Creates a thread signal manager with an initially empty blocked set.
+    ///
+    /// Returns an error if the manager allocation fails or the thread cannot
+    /// be registered with `proc`.
     pub fn new(tid: u32, proc: Arc<ProcessSignalManager>) -> SignalResult<Arc<Self>> {
         Self::new_with_blocked(tid, proc, SignalSet::default())
     }
 
+    /// Creates a thread signal manager with the supplied initial blocked set.
+    ///
+    /// The set is stored as supplied; callers should exclude `SIGKILL` and
+    /// `SIGSTOP`, which cannot be blocked. Returns an error if allocation or
+    /// process registration fails.
     pub fn new_with_blocked(
         tid: u32,
         proc: Arc<ProcessSignalManager>,
@@ -183,6 +192,7 @@ impl ThreadSignalManager {
         self.proc.dequeue_signal(mask)
     }
 
+    /// Returns the process-level signal manager shared by this thread.
     pub fn process(&self) -> &Arc<ProcessSignalManager> {
         &self.proc
     }
@@ -394,7 +404,7 @@ impl ThreadSignalManager {
             }
         }
         #[cfg(target_arch = "aarch64")]
-        fpstate.encode_into(&mut ucontext);
+        ucontext.set_fpstate(&fpstate);
         let frame_ptr = aligned_sp as *mut SignalFrame;
         if frame_ptr
             .vm_write(
@@ -553,61 +563,49 @@ impl ThreadSignalManager {
         // copy the saved frame back from uspace
         let frame: SignalFrame = unsafe { frame_ptr.vm_read_uninit(vm)?.assume_init() };
 
-        // aarch64 treats the frame as untrusted input: assemble the final
-        // user return state as a kernel candidate (snapshot overlaid with the
-        // user-writable mcontext), validate that candidate, and only then
-        // commit every piece of live state as one unit. A frame that fails
-        // validation is reported as `BadFrame` for the kernel's synchronous
-        // SIGSEGV path, with no partial commit and no internal assertion.
+        #[cfg(target_arch = "x86_64")]
+        let restored_fpstate = crate::arch::SignalFpState::restore(vm, frame.ucontext.fpstate())?;
+        #[cfg(target_arch = "aarch64")]
+        let restored_fpstate = frame.ucontext.fpstate()?;
+
+        // RISC-V mcontext restores every user-visible register. Preserve the
+        // live kernel-owned sstatus instead of copying it from the user stack.
+        #[cfg(target_arch = "riscv64")]
+        frame.ucontext.mcontext.restore(uctx);
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            // Validate the candidate before publishing any frame state.
+            let mut restored = frame.uctx;
+            #[cfg(target_arch = "aarch64")]
+            {
+                // Linux `valid_native_regs` clears the architecturally
+                // reserved SPSR bits before the candidate is validated.
+                restored.sanitize_user_return_state();
+                frame.ucontext.mcontext.restore(&mut restored)?;
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            frame.ucontext.mcontext.restore(&mut restored);
+            *uctx = restored;
+        }
+
+        // Keep unmaskable signals deliverable, matching `set_blocked`.
         #[cfg(target_arch = "aarch64")]
         {
-            let mut candidate = frame.uctx;
-            frame.ucontext.mcontext.restore(&mut candidate);
-            // Linux `valid_native_regs` clears the architecturally reserved
-            // SPSR bits before accepting a user-written return state; do the
-            // same before validating the candidate.
-            candidate.sanitize_user_return_state();
-            if !candidate.has_interruptible_user_return_mode() {
-                return Err(crate::SignalError::BadFrame);
-            }
-            let restored_fpstate = frame.ucontext.parse_fpsimd()?;
-            *uctx = candidate;
-            // Keep unmaskable signals deliverable, matching `set_blocked`.
             let mut blocked = frame.ucontext.sigmask;
             blocked.remove(Signo::SIGKILL);
             blocked.remove(Signo::SIGSTOP);
             *self.blocked.lock_irqsave() = blocked;
-            if frame.used_sigaltstack != 0 {
-                self.leave_stack();
-            }
-            self.possibly_has_signal.store(true, Ordering::Release);
-            return Ok(restored_fpstate);
         }
-
         #[cfg(not(target_arch = "aarch64"))]
-        {
-            #[cfg(target_arch = "x86_64")]
-            let restored_fpstate =
-                crate::arch::SignalFpState::restore(vm, frame.ucontext.fpstate())?;
-
-            // RISC-V mcontext restores every user-visible register. Preserve the
-            // live kernel-owned sstatus instead of copying it from the user stack.
-            #[cfg(not(target_arch = "riscv64"))]
-            {
-                *uctx = frame.uctx;
-            }
-            frame.ucontext.mcontext.restore(uctx);
-
-            *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
-            if frame.used_sigaltstack != 0 {
-                self.leave_stack();
-            }
-            self.possibly_has_signal.store(true, Ordering::Release);
-            #[cfg(target_arch = "x86_64")]
-            return Ok(restored_fpstate);
-            #[cfg(not(target_arch = "x86_64"))]
-            Ok(())
+        *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
+        if frame.used_sigaltstack != 0 {
+            self.leave_stack();
         }
+        self.possibly_has_signal.store(true, Ordering::Release);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        return Ok(restored_fpstate);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        Ok(())
     }
 
     /// Publishes a synchronous signal to this thread without scheduling it.
@@ -757,6 +755,8 @@ impl ThreadSignalManager {
         *self.stack.lock_irqsave() = stack.without_runtime_flags();
     }
 
+    /// Returns whether one or more signal handlers are currently executing on
+    /// the alternate signal stack.
     pub fn stack_active(&self) -> bool {
         *self.stack_active_depth.lock_irqsave() > 0
     }

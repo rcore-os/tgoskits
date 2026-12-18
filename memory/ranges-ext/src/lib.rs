@@ -1,3 +1,9 @@
+//! Ordered, mergeable half-open range-set traits and error types.
+//!
+//! [`RangeOp`] describes the metadata carried by one range, while [`VecOp`]
+//! provides conflict-aware insertion and same-kind coalescing over a range
+//! collection.
+
 #![cfg_attr(target_os = "none", no_std)]
 
 #[cfg(feature = "alloc")]
@@ -11,26 +17,44 @@ mod vec;
 mod less;
 
 #[cfg(not(target_os = "none"))]
+/// Test-oriented range and category types for exercising [`RangeOp`] and
+/// [`VecOp`] behavior.
 pub mod test_helper;
 
+/// One half-open range and the metadata used for conflict and merge decisions.
 pub trait RangeOp: Debug + Clone + Sized + Default {
+    /// Category used to decide whether two ranges may merge.
     type Kind: Debug + Eq + Clone;
+    /// Numeric address type used for `start` and `end` boundaries.
     type Type: Ord + Copy;
+    /// Returns the half-open `[start, end)` interval represented by this value.
     fn range(&self) -> Range<Self::Type>;
+    /// Returns the category of this range.
     fn kind(&self) -> Self::Kind;
+    /// Returns whether `other` is allowed to overwrite this range.
     fn overwritable(&self, other: &Self) -> bool;
+    /// Returns whether this range and `other` may be coalesced.
+    ///
+    /// The default requires both ranges to have the same [`Self::kind`].
     fn mergeable(&self, other: &Self) -> bool {
         self.kind() == other.kind()
     }
+    /// Clones this range's metadata while replacing its interval with `range`.
     fn clone_with_range(&self, range: Range<Self::Type>) -> Self;
 }
 
+/// Collection operations required by mergeable range algorithms.
 #[allow(clippy::len_without_is_empty)]
 pub trait VecOp<T: RangeOp>: Send + 'static {
+    /// Appends `item`, returning [`RangeError::Capacity`] when full.
     fn push(&mut self, item: T) -> Result<(), RangeError<T>>;
+    /// Returns the stored ranges as a slice.
     fn as_slice(&self) -> &[T];
+    /// Returns the number of stored ranges.
     fn len(&self) -> usize;
+    /// Removes and returns the range at `index`.
     fn remove(&mut self, index: usize) -> T;
+    /// Inserts `item` at `index`, returning [`RangeError::Capacity`] when full.
     fn insert(&mut self, index: usize, item: T) -> Result<(), RangeError<T>>;
 
     /// 合并相同类型且相邻或重叠的range
@@ -93,6 +117,12 @@ pub trait VecOp<T: RangeOp>: Send + 'static {
         }
     }
 
+    /// Inserts `item`, trimming, splitting, or replacing overlapping ranges.
+    ///
+    /// Existing ranges whose category is neither overwritable by `item` nor
+    /// mergeable with it produce [`RangeError::Conflict`]. Overlaps are
+    /// resolved before `item` is pushed, and newly adjacent same-kind ranges
+    /// are coalesced.
     fn merge_add(&mut self, item: T) -> Result<(), RangeError<T>> {
         let new_range = item.range();
         let mut i = 0;

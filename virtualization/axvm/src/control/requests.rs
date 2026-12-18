@@ -129,8 +129,28 @@ impl Owner {
                 }
             }
             GuestRequest::NestedFault { addr, access_flags } => {
-                // Linear RAM mappings are populated eagerly. A permission or
-                // missing-mapping fault cannot be repaired by granting access.
+                if self
+                    .vm
+                    .resources
+                    .host_access
+                    .as_ref()
+                    .is_some_and(|access| access.permits_fault(addr, access_flags))
+                {
+                    // A pause, root replacement or stop may pump this request
+                    // after checking DMA ownership. Retry the instruction on
+                    // resume without granting a new mapping during teardown.
+                    if self.state != VmStatus::Running
+                        || self.run.as_ref().is_some_and(|run| {
+                            run.memory_operation.is_some() || run.pending_memory.is_some()
+                        })
+                    {
+                        completion.finish(Ok(0));
+                        return;
+                    }
+                    let result = self.vm.resources.install_host_mappings();
+                    completion.finish(result.map(|()| 0));
+                    return;
+                }
                 let mapping = NestedPageTableOps::query(
                     self.vm.resources.address_space.lock_irqsave().page_table(),
                     addr,

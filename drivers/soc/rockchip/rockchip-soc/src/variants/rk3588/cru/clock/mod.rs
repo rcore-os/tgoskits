@@ -12,18 +12,20 @@ use crate::clock::ClkId;
 // 宏定义：批量定义时钟常量
 // =============================================================================
 
-/// 批量定义时钟 ID 常量
+/// 批量定义带说明的时钟 ID 常量
 ///
 /// # 语法
 /// ```ignore
 /// clk_id_group!(
+///     "RK3588 PLL output clock ID",
 ///     PLL_B0PLL = 1,
 ///     PLL_B1PLL = 2,
 /// );
 /// ```
 macro_rules! clk_id_group {
-    ($($name:ident = $value:expr),* $(,)?) => {
+    ($description:literal, $($name:ident = $value:expr),* $(,)?) => {
         $(
+            #[doc = concat!($description, " (`", stringify!($name), "`).")]
             pub const $name: ClkId = ClkId::new($value);
         )*
     };
@@ -34,6 +36,7 @@ macro_rules! clk_id_group {
 // =============================================================================
 
 clk_id_group!(
+    "RK3588 PLL output clock ID from Linux/u-boot `rk3588-cru.h`",
     PLL_B0PLL = 1,
     PLL_B1PLL = 2,
     PLL_LPLL = 3,
@@ -50,6 +53,7 @@ clk_id_group!(
 // =============================================================================
 
 clk_id_group!(
+    "RK3588 I2C APB clock ID from Linux/u-boot `rk3588-cru.h`",
     PCLK_I2C1 = 133,
     PCLK_I2C2 = 134,
     PCLK_I2C3 = 135,
@@ -61,6 +65,7 @@ clk_id_group!(
 );
 
 clk_id_group!(
+    "RK3588 I2C operating clock ID from Linux/u-boot `rk3588-cru.h`",
     CLK_I2C1 = 141,
     CLK_I2C2 = 142,
     CLK_I2C3 = 143,
@@ -72,6 +77,7 @@ clk_id_group!(
 );
 
 clk_id_group!(
+    "RK3588 OTP controller clock ID from Linux/u-boot `rk3588-cru.h`",
     PCLK_OTPC_NS = 149,
     CLK_OTPC_NS = 150,
     CLK_OTPC_ARB = 151,
@@ -80,13 +86,18 @@ clk_id_group!(
 );
 
 // PMU I2C (I2C0) 在 PMU CRU 中
-clk_id_group!(PCLK_I2C0 = 646, CLK_I2C0 = 647,);
+clk_id_group!(
+    "RK3588 PMU I2C clock ID from Linux/u-boot `rk3588-cru.h`",
+    PCLK_I2C0 = 646,
+    CLK_I2C0 = 647,
+);
 
 // =============================================================================
 // UART 时钟 ID
 // =============================================================================
 
 clk_id_group!(
+    "RK3588 UART APB clock ID from Linux/u-boot `rk3588-cru.h`",
     PCLK_UART1 = 171,
     PCLK_UART2 = 172,
     PCLK_UART3 = 173,
@@ -99,6 +110,7 @@ clk_id_group!(
 );
 
 clk_id_group!(
+    "RK3588 UART source, fractional, or serial clock ID from Linux/u-boot `rk3588-cru.h`",
     CLK_UART1_SRC = 180,
     CLK_UART1_FRAC = 181,
     CLK_UART1 = 182,
@@ -139,6 +151,7 @@ clk_id_group!(
 
 // PMU UART (UART0) 在 PMU CRU 中
 clk_id_group!(
+    "RK3588 PMU UART0 clock ID from Linux/u-boot `rk3588-cru.h`",
     CLK_UART0_SRC = 683,
     CLK_UART0_FRAC = 684,
     CLK_UART0 = 685,
@@ -151,6 +164,7 @@ clk_id_group!(
 // =============================================================================
 
 clk_id_group!(
+    "RK3588 SPI APB clock ID from Linux/u-boot `rk3588-cru.h`",
     PCLK_SPI0 = 158,
     PCLK_SPI1 = 159,
     PCLK_SPI2 = 160,
@@ -159,6 +173,7 @@ clk_id_group!(
 );
 
 clk_id_group!(
+    "RK3588 SPI operating clock ID from Linux/u-boot `rk3588-cru.h`",
     CLK_SPI0 = 163,
     CLK_SPI1 = 164,
     CLK_SPI2 = 165,
@@ -171,6 +186,7 @@ clk_id_group!(
 // =============================================================================
 
 clk_id_group!(
+    "RK3588 PWM or capture clock ID from Linux/u-boot `rk3588-cru.h`",
     PCLK_PWM1 = 83,
     CLK_PWM1 = 84,
     CLK_PWM1_CAPTURE = 85,
@@ -184,6 +200,7 @@ clk_id_group!(
 
 // PMU PWM 在 PMU CRU 中
 clk_id_group!(
+    "RK3588 PMU PWM clock ID from Linux/u-boot `rk3588-cru.h`",
     PCLK_PMU1PWM = 676,
     CLK_PMU1PWM = 677,
     CLK_PMU1PWM_CAPTURE = 678,
@@ -193,15 +210,24 @@ clk_id_group!(
 // ADC 时钟 ID
 // =============================================================================
 
-clk_id_group!(PCLK_SARADC = 156, CLK_SARADC = 157,);
+clk_id_group!(
+    "RK3588 SARADC clock ID from Linux/u-boot `rk3588-cru.h`",
+    PCLK_SARADC = 156,
+    CLK_SARADC = 157,
+);
 
-clk_id_group!(PCLK_TSADC = 169, CLK_TSADC = 170,);
+clk_id_group!(
+    "RK3588 TSADC clock ID from Linux/u-boot `rk3588-cru.h`",
+    PCLK_TSADC = 169,
+    CLK_TSADC = 170,
+);
 
 // =============================================================================
 // 根时钟 ID
 // =============================================================================
 
 clk_id_group!(
+    "RK3588 bus or root clock ID from Linux/u-boot `rk3588-cru.h`",
     ACLK_BUS_ROOT = 123,
     ACLK_TOP_ROOT = 270,
     PCLK_TOP_ROOT = 271,
@@ -217,6 +243,7 @@ clk_id_group!(
 // =============================================================================
 
 clk_id_group!(
+    "RK3588 storage controller clock ID from Linux/u-boot `rk3588-cru.h`",
     HCLK_SDIO = 409,
     CCLK_SRC_SDIO = 410,
     SCLK_SDIO_DRV = 704,
@@ -240,6 +267,7 @@ clk_id_group!(
 // =============================================================================
 
 clk_id_group!(
+    "RK3588 NPU clock ID from Linux/u-boot `rk3588-cru.h`",
     ACLK_NPU1 = 290,
     HCLK_NPU1 = 291,
     ACLK_NPU2 = 292,
@@ -271,13 +299,19 @@ clk_id_group!(
 // RGA2 bus clocks (gate positions in CLKGATE_CON45, see gate.rs). PR-1 brings up RGA2 only;
 // the RGA3 core clock ids (ACLK_RGA3_0=442/HCLK_RGA3_0=441/CLK_RGA3_0_CORE=443,
 // ACLK_RGA3_1=394/HCLK_RGA3_1=393/CLK_RGA3_1_CORE=395) are deferred with the RGA3 bring-up.
-clk_id_group!(HCLK_RGA2 = 438, ACLK_RGA2 = 439, CLK_RGA2_CORE = 440,);
+clk_id_group!(
+    "RK3588 RGA2 clock ID from Linux/u-boot `rk3588-cru.h`",
+    HCLK_RGA2 = 438,
+    ACLK_RGA2 = 439,
+    CLK_RGA2_CORE = 440,
+);
 
 // =============================================================================
 // GMAC 时钟 ID
 // =============================================================================
 
 clk_id_group!(
+    "RK3588 GMAC clock ID from Linux/u-boot `rk3588-cru.h`",
     CLK_GMAC0_PTP_REF = 322,
     CLK_GMAC1_PTP_REF = 323,
     CLK_GMAC_125M = 324,
@@ -289,6 +323,7 @@ clk_id_group!(
 // =============================================================================
 
 clk_id_group!(
+    "RK3588 PCIe/PHP clock ID from Linux/u-boot `rk3588-cru.h`",
     ACLK_PHP_GIC_ITS = 326,
     ACLK_MMU_PCIE = 327,
     ACLK_MMU_PHP = 328,
@@ -331,6 +366,7 @@ clk_id_group!(
 // =============================================================================
 
 clk_id_group!(
+    "RK3588 USB3OTG2 and pipe clock ID from Linux/u-boot `rk3588-cru.h`",
     ACLK_USB3OTG2 = 375,
     SUSPEND_CLK_USB3OTG2 = 376,
     REF_CLK_USB3OTG2 = 377,
@@ -352,6 +388,7 @@ clk_id_group!(
 );
 
 clk_id_group!(
+    "RK3588 USB host/OTG clock ID from Linux/u-boot `rk3588-cru.h`",
     ACLK_USB_ROOT = 411,
     HCLK_USB_ROOT = 412,
     HCLK_HOST0 = 413,
@@ -369,6 +406,7 @@ clk_id_group!(
 );
 
 clk_id_group!(
+    "RK3588 USB core or DisplayPort PHY clock ID from Linux/u-boot `rk3588-cru.h`",
     ACLK_USB = 611,
     HCLK_USB = 612,
     PCLK_USBDPPHY0 = 617,
@@ -378,6 +416,7 @@ clk_id_group!(
 );
 
 clk_id_group!(
+    "RK3588 USB/pipe PHY reference clock ID from Linux/u-boot `rk3588-cru.h`",
     CLK_USB2PHY_HDPTXRXPHY_REF = 693,
     CLK_USBDPPHY_MIPIDCPPHY_REF = 694,
     CLK_REF_PIPE_PHY0_OSC_SRC = 695,
@@ -390,7 +429,11 @@ clk_id_group!(
     CLK_REF_PIPE_PHY1 = 702,
     CLK_REF_PIPE_PHY2 = 703,
 );
-clk_id_group!(CLK_PCIE1L0_PIPE = 708, CLK_PCIE1L1_PIPE = 709,);
+clk_id_group!(
+    "RK3588 PCIe1 pipe clock ID from Linux/u-boot `rk3588-cru.h`",
+    CLK_PCIE1L0_PIPE = 708,
+    CLK_PCIE1L1_PIPE = 709,
+);
 
 // =============================================================================
 // JPEG 解码器 (VDPU) 时钟 ID
@@ -401,21 +444,39 @@ clk_id_group!(CLK_PCIE1L0_PIPE = 708, CLK_PCIE1L1_PIPE = 709,);
 // 故改用未占用的 436/437 作键。实际硬件门控由 gate.rs 中经核对的
 // CLKGATE_CON(45) bit 2/3 选择，与此键值无关。
 // =============================================================================
-clk_id_group!(ACLK_JPEG_DECODER = 436, HCLK_JPEG_DECODER = 437,);
+clk_id_group!(
+    "Synthetic RK3588 JPEG decoder gate lookup key; not an rk3588-cru.h binding",
+    ACLK_JPEG_DECODER = 436,
+    HCLK_JPEG_DECODER = 437,
+);
 
+/// USB host 3.0 compatibility alias for `PCLK_PHP_ROOT`.
 pub const PCLK_PHP_USBHOST3_0: ClkId = PCLK_PHP_ROOT;
+/// USB host 3.0 compatibility alias for `CLK_PIPEPHY2_PIPE_U3_G`.
 pub const CLK_PIPE_USBHOST3_0: ClkId = CLK_PIPEPHY2_PIPE_U3_G;
+/// USB OTG0 compatibility alias for `REF_CLK_USB3OTG0`.
 pub const CLK_REF_USB3OTG0: ClkId = REF_CLK_USB3OTG0;
+/// USB OTG0 compatibility alias for `SUSPEND_CLK_USB3OTG0`.
 pub const CLK_SUSPEND_USB3OTG0: ClkId = SUSPEND_CLK_USB3OTG0;
+/// USB OTG1 compatibility alias for `REF_CLK_USB3OTG1`.
 pub const CLK_REF_USB3OTG1: ClkId = REF_CLK_USB3OTG1;
+/// USB OTG1 compatibility alias for `SUSPEND_CLK_USB3OTG1`.
 pub const CLK_SUSPEND_USB3OTG1: ClkId = SUSPEND_CLK_USB3OTG1;
+/// USB host 3.0 compatibility alias for `ACLK_USB3OTG2`.
 pub const ACLK_USBHOST3_0: ClkId = ACLK_USB3OTG2;
+/// USB host 3.0 compatibility alias for `SUSPEND_CLK_USB3OTG2`.
 pub const CLK_SUSPEND_USBHOST3_0: ClkId = SUSPEND_CLK_USB3OTG2;
+/// USB host 3.0 compatibility alias for `REF_CLK_USB3OTG2`.
 pub const CLK_REF_USBHOST3_0: ClkId = REF_CLK_USB3OTG2;
+/// USB host 3.0 compatibility alias for `CLK_UTMI_OTG2`.
 pub const CLK_UTMI_USBHOST3_0: ClkId = CLK_UTMI_OTG2;
+/// USB host 0 compatibility alias for `HCLK_HOST0`.
 pub const CLK_USBHOST0: ClkId = HCLK_HOST0;
+/// USB host 0 arbiter compatibility alias for `HCLK_HOST_ARB0`.
 pub const CLK_USBHOST0_ARB: ClkId = HCLK_HOST_ARB0;
+/// USB host 1 compatibility alias for `HCLK_HOST1`.
 pub const CLK_USBHOST1: ClkId = HCLK_HOST1;
+/// USB host 1 arbiter compatibility alias for `HCLK_HOST_ARB1`.
 pub const CLK_USBHOST1_ARB: ClkId = HCLK_HOST_ARB1;
 
 // =============================================================================

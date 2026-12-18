@@ -63,12 +63,16 @@ enum ExitFailure {
 pub enum ExitBootServicesError {
     /// No exit call was made. The original context can still be used.
     BeforeExit {
+        /// Original boot context, still usable after the failed preparation.
         boot: FirmwareBootContext,
+        /// Firmware status returned before `ExitBootServices` was invoked.
         status: Status,
     },
     /// Firmware may have partially shut down. Ordinary Boot Services are unavailable.
     AfterExitAttempt {
+        /// Runtime-services view available for post-attempt recovery or reset.
         runtime: FirmwareRuntimeContext,
+        /// Firmware status returned by the failed exit attempt.
         status: Status,
     },
 }
@@ -101,6 +105,7 @@ impl FirmwareBootContext {
         Ok(unsafe { self.services_ptr()?.as_ref() })
     }
 
+    /// Returns the firmware handle of the currently executing image.
     pub fn image_handle(&self) -> Handle {
         self.image
     }
@@ -210,6 +215,10 @@ impl FirmwareBootContext {
         Ok((runtime, buffer.view(layout), prepared))
     }
 
+    /// Allocates `count` firmware pages of type `ty` using the given placement rule.
+    ///
+    /// The returned pointer is guaranteed to be non-null. Firmware allocation
+    /// errors are returned unchanged.
     pub fn allocate_pages(
         &self,
         kind: AllocateType,
@@ -247,6 +256,9 @@ impl FirmwareBootContext {
         unsafe { (services.free_pages)(address.as_ptr() as u64, count) }.to_result()
     }
 
+    /// Allocates a firmware pool block of `size` bytes with memory type `ty`.
+    ///
+    /// Returns a non-null pointer or the firmware allocation error.
     pub fn allocate_pool(&self, ty: MemoryType, size: usize) -> Result<NonNull<u8>> {
         let services = self.services()?;
         let mut address = ptr::null_mut();
@@ -275,6 +287,9 @@ impl FirmwareBootContext {
         unsafe { (services.install_configuration_table)(guid, address) }.to_result()
     }
 
+    /// Returns the first handle that exposes protocol `P`.
+    ///
+    /// Returns `Status::NOT_FOUND` when no handle implements the protocol.
     pub fn get_handle_for_protocol<P: ProtocolPointer + ?Sized>(&self) -> Result<Handle> {
         const BY_PROTOCOL: i32 = 2;
         let services = self.services()?;
@@ -304,6 +319,9 @@ impl FirmwareBootContext {
         handle.ok_or_else(|| Status::NOT_FOUND.into())
     }
 
+    /// Resolves `path` for protocol `P` and returns the matching device handle.
+    ///
+    /// On success, `path` is advanced past the consumed device-path nodes.
     pub fn locate_device_path<P: ProtocolPointer + ?Sized>(
         &self,
         path: &mut &DevicePath,
@@ -321,6 +339,9 @@ impl FirmwareBootContext {
         unsafe { Handle::from_ptr(handle) }.ok_or_else(|| Status::NOT_FOUND.into())
     }
 
+    /// Opens protocol `P` on `handle` exclusively for the current image.
+    ///
+    /// Returns an RAII guard that closes the protocol when dropped.
     pub fn open_protocol_exclusive<P: ProtocolPointer + ?Sized>(
         &self,
         handle: Handle,
@@ -364,6 +385,7 @@ impl FirmwareBootContext {
         })
     }
 
+    /// Opens the boot image's `SimpleFileSystem` protocol exclusively.
     pub fn get_image_file_system(&self, handle: Handle) -> Result<Protocol<'_, SimpleFileSystem>> {
         let image = self.open_protocol_exclusive::<LoadedImage>(handle)?;
         let device = image.device().ok_or(Status::UNSUPPORTED)?;

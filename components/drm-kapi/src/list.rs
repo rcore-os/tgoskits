@@ -94,10 +94,12 @@ pub unsafe fn init_list_head(head: *mut ListHead) {
     }
 }
 
+/// Returns whether `head` is an initialized empty circular list.
 pub fn list_empty(head: &ListHead) -> bool {
     core::ptr::eq(head.next, head as *const ListHead as *mut ListHead)
 }
 
+/// Returns whether `head` contains exactly one linked entry.
 pub fn list_is_singular(head: &ListHead) -> bool {
     !list_empty(head) && core::ptr::eq(head.next, head.prev)
 }
@@ -494,12 +496,21 @@ pub fn entry_from_link<T>(link: *mut ListHead, offset: usize) -> *mut T {
 }
 
 #[macro_export]
+/// Initializes memory as an empty circular [`ListHead`].
+///
+/// `$head` must evaluate to a writable, aligned pointer to memory large
+/// enough for a `ListHead`; the caller must have exclusive access during
+/// initialization.
 macro_rules! init_list_head {
     // SAFETY: `$head` is cast to `*mut ListHead` and passed to the unsafe `init_list_head`; the caller must supply writable, aligned storage for a `ListHead`.
     ($head:expr) => {{ unsafe { $crate::list::init_list_head($head as *mut $crate::types::ListHead) } }};
 }
 
 #[macro_export]
+/// Recovers a containing record pointer from an embedded [`ListHead`] pointer.
+///
+/// `$pointer` must point to the named `$member` field of a live `$container`
+/// value; the result has pointer provenance for the enclosing allocation.
 macro_rules! list_entry {
     ($pointer:expr, $container:ty, $($member:tt)+) => {{
         container_of!($pointer, $container, $($member)+)
@@ -507,6 +518,10 @@ macro_rules! list_entry {
 }
 
 #[macro_export]
+/// Recovers a containing record pointer from an embedded `LlistNode` pointer.
+///
+/// `$pointer` must point to the named `$member` field of a live `$container`
+/// value; the result has pointer provenance for the enclosing allocation.
 macro_rules! llist_entry {
     ($pointer:expr, $container:ty, $member:ident $(.$member_rest:ident)*) => {{
         container_of!($pointer, $container, $member $(.$member_rest)*)
@@ -514,6 +529,11 @@ macro_rules! llist_entry {
 }
 
 #[macro_export]
+/// Returns the first entry of a non-empty circular list.
+///
+/// `$head` must be an initialized non-empty list, and `$member` must name its
+/// embedded `ListHead` link. Dereferencing the result is unsafe like the
+/// `list_entry!` macro.
 macro_rules! list_first_entry {
     ($head:expr, $container:ty, $($member:tt)+) => {{
         let head = ($head) as *const _ as *mut $crate::types::ListHead;
@@ -523,6 +543,11 @@ macro_rules! list_first_entry {
 }
 
 #[macro_export]
+/// Returns the last entry of a non-empty circular list.
+///
+/// `$head` must be an initialized non-empty list, and `$member` must name its
+/// embedded `ListHead` link. Dereferencing the result is unsafe like the
+/// `list_entry!` macro.
 macro_rules! list_last_entry {
     ($head:expr, $container:ty, $($member:tt)+) => {{
         let head = ($head) as *const _ as *mut $crate::types::ListHead;
@@ -532,6 +557,10 @@ macro_rules! list_last_entry {
 }
 
 #[macro_export]
+/// Returns the first entry of a circular list, or a null pointer if empty.
+///
+/// `$head` must be an initialized list and `$member` must name its embedded
+/// `ListHead` link. The result is null when there is no entry to return.
 macro_rules! list_first_entry_or_null {
     ($head:expr, $container:ty, $($member:tt)+) => {{
         let head = ($head) as *const _ as *mut $crate::types::ListHead;
@@ -543,6 +572,12 @@ macro_rules! list_first_entry_or_null {
 }
 
 #[macro_export]
+/// Visits each entry of a circular list in forward order.
+///
+/// `$pos` must be a predeclared mutable pointer binding of the container type;
+/// it is overwritten with each visited entry. `$head` must remain linked for
+/// the traversal, and `$body` must not remove the current entry. Traversal
+/// reads links without synchronization, so concurrent mutation is prohibited.
 macro_rules! list_for_each_entry {
     ($pos:ident, $head:expr, $member:ident $(.$member_rest:ident)*, $body:block) => {{
         let head = ($head) as *const _ as *mut $crate::types::ListHead;
@@ -566,6 +601,12 @@ macro_rules! list_for_each_entry {
 }
 
 #[macro_export]
+/// Visits a circular list forward while allowing the current entry to be
+/// unlinked.
+///
+/// `$pos` and `$tmp` must be predeclared mutable pointer bindings of the
+/// container type. The next link is snapshotted into `$tmp` before `$body`
+/// runs, so removing `$pos` is permitted; removing `$tmp` is not.
 macro_rules! list_for_each_entry_safe {
     ($pos:ident, $tmp:ident, $head:expr, $member:ident $(.$member_rest:ident)*, $body:block) => {{
         let head = ($head) as *const _ as *mut $crate::types::ListHead;
@@ -594,6 +635,11 @@ macro_rules! list_for_each_entry_safe {
 // priolist. The safe form snapshots the next list node before the caller may
 // remove the current request, matching list_for_each_entry_safe().
 #[macro_export]
+/// Visits each entry of a circular list in reverse order.
+///
+/// `$pos` must be a predeclared mutable pointer binding of the container type,
+/// and `$body` must not remove the current entry. `$head` must remain linked
+/// and free of concurrent mutation for the duration of the traversal.
 macro_rules! list_for_each_entry_reverse {
     ($pos:ident, $head:expr, $member:ident $(.$member_rest:ident)*, $body:block) => {{
         let head = ($head) as *const _ as *mut $crate::types::ListHead;
@@ -619,6 +665,12 @@ macro_rules! list_for_each_entry_reverse {
 }
 
 #[macro_export]
+/// Visits a circular list in reverse while allowing the current entry to be
+/// unlinked.
+///
+/// This form declares `$pos` and `$tmp` with `$container` type. The previous
+/// link is snapshotted before `$body` runs, so removing `$pos` is permitted;
+/// removing `$tmp` is not.
 macro_rules! list_for_each_entry_safe_reverse {
     ($pos:ident, $tmp:ident, $container:ty, $head:expr, $member:ident $(.$member_rest:ident)*, $body:block) => {{
         // Linux's C list macro declares the iteration objects at the callsite;
@@ -650,6 +702,12 @@ macro_rules! list_for_each_entry_safe_reverse {
 }
 
 #[macro_export]
+/// Continues a reverse traversal from the entry currently referenced by
+/// `$pos` until reaching `$head`.
+///
+/// `$pos` must be a predeclared pointer to a valid entry already linked in
+/// the list. The body must not remove the current entry or mutate the list
+/// concurrently.
 macro_rules! list_for_each_entry_from_reverse {
     ($pos:ident, $head:expr, $member:ident $(.$member_rest:ident)*, $body:block) => {{
         let head = ($head) as *const _ as *mut $crate::types::ListHead;
@@ -673,6 +731,10 @@ macro_rules! list_for_each_entry_from_reverse {
 }
 
 #[macro_export]
+/// Visits a circular list forward while protected by an RCU read-side section.
+///
+/// The caller must hold an RCU read-side critical section for the full
+/// traversal so entries and their links remain valid while visited.
 macro_rules! list_for_each_entry_rcu {
     ($pos:ident, $head:expr, $member:ident $(.$member_rest:ident)*, $body:block) => {
         list_for_each_entry!($pos, $head, $member $(.$member_rest)*, $body)
@@ -680,6 +742,10 @@ macro_rules! list_for_each_entry_rcu {
 }
 
 #[macro_export]
+/// Visits raw [`ListHead`] links in reverse order.
+///
+/// `$pos` must be a predeclared mutable `*mut ListHead` binding. The body must
+/// not mutate the list concurrently or remove the current link.
 macro_rules! list_for_each_prev {
     ($pos:ident, $head:expr, $body:block) => {{
         let head = ($head) as *const _ as *mut $crate::types::ListHead;
@@ -696,6 +762,12 @@ macro_rules! list_for_each_prev {
 }
 
 #[macro_export]
+/// Visits a lock-free `llist` while snapshotting the next node before each
+/// body iteration.
+///
+/// `$head` must be the first `LlistNode` pointer. `$pos` and `$tmp` must be
+/// predeclared pointer bindings; `$body` may release the current node because
+/// its successor is saved first.
 macro_rules! llist_for_each_safe {
     ($pos:ident, $tmp:ident, $head:ident, $body:block) => {{
         let mut cursor = $head;

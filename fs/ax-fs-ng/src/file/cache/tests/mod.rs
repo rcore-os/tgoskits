@@ -57,21 +57,34 @@ where
 }
 
 struct CacheTestFilesystem {
+    domain: Arc<axfs_ng_vfs::VfsDomain>,
     name: &'static str,
     capabilities: FilesystemCapabilities,
 }
 
-static CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem {
-    name: "cache-test",
-    capabilities: FilesystemCapabilities::empty(),
-};
+fn cache_test_filesystem() -> &'static CacheTestFilesystem {
+    static FILESYSTEM: std::sync::OnceLock<CacheTestFilesystem> = std::sync::OnceLock::new();
+    FILESYSTEM.get_or_init(|| CacheTestFilesystem {
+        domain: crate::filesystem_domain().clone(),
+        name: "cache-test",
+        capabilities: FilesystemCapabilities::empty(),
+    })
+}
 #[cfg(all(feature = "native-block", feature = "vfs"))]
-static EXT4_CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem {
-    name: "shared-inode-cache-test",
-    capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
-};
+fn ext4_cache_test_filesystem() -> &'static CacheTestFilesystem {
+    static FILESYSTEM: std::sync::OnceLock<CacheTestFilesystem> = std::sync::OnceLock::new();
+    FILESYSTEM.get_or_init(|| CacheTestFilesystem {
+        domain: crate::filesystem_domain().clone(),
+        name: "shared-inode-cache-test",
+        capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
+    })
+}
 
 impl FilesystemOps for CacheTestFilesystem {
+    fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+        &self.domain
+    }
+
     fn capabilities(&self) -> FilesystemCapabilities {
         self.capabilities
     }
@@ -124,7 +137,7 @@ struct CacheTestFile {
 
 impl CacheTestFile {
     fn new(physical_data: Vec<u8>) -> Self {
-        Self::new_on(physical_data, &CACHE_TEST_FILESYSTEM)
+        Self::new_on(physical_data, cache_test_filesystem())
     }
 
     fn new_on(physical_data: Vec<u8>, filesystem: &'static CacheTestFilesystem) -> Self {
@@ -371,6 +384,7 @@ fn reopen_cached_file(backing: Arc<CacheTestFile>) -> CachedFile {
     let filesystem = Filesystem::new(
         crate::filesystem_domain(),
         Arc::new(CacheTestFilesystem {
+            domain: crate::filesystem_domain().clone(),
             name: "cache-test",
             capabilities: FilesystemCapabilities::empty(),
         }),
@@ -648,6 +662,7 @@ fn disk_cache_retention_tracks_growth_without_forcing_writeback() {
                 Filesystem::new(
                     crate::filesystem_domain(),
                     Arc::new(CacheTestFilesystem {
+                        domain: crate::filesystem_domain().clone(),
                         name: "cache-capacity-test",
                         capabilities: FilesystemCapabilities::empty(),
                     }),
@@ -1367,12 +1382,13 @@ fn retirement_waits_for_periodic_writeback_before_registry_removal() {
     with_test_page_provider(true, |_| {
         let backing = Arc::new(CacheTestFile::new_on(
             Vec::new(),
-            &EXT4_CACHE_TEST_FILESYSTEM,
+            ext4_cache_test_filesystem(),
         ));
         let entry = DirEntry::new_file(FileNode::new(backing.clone()), Reference::root());
         let filesystem = Filesystem::new(
             crate::filesystem_domain(),
             Arc::new(CacheTestFilesystem {
+                domain: crate::filesystem_domain().clone(),
                 name: "shared-inode-cache-test",
                 capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
             }),
@@ -1438,12 +1454,13 @@ fn failed_retirement_keeps_dirty_file_registered_for_retry() {
     with_test_page_provider(true, |_| {
         let backing = Arc::new(CacheTestFile::new_on(
             Vec::new(),
-            &EXT4_CACHE_TEST_FILESYSTEM,
+            ext4_cache_test_filesystem(),
         ));
         let entry = DirEntry::new_file(FileNode::new(backing.clone()), Reference::root());
         let filesystem = Filesystem::new(
             crate::filesystem_domain(),
             Arc::new(CacheTestFilesystem {
+                domain: crate::filesystem_domain().clone(),
                 name: "shared-inode-cache-test",
                 capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
             }),
@@ -2215,7 +2232,7 @@ fn writeback_aborts_when_closed_zero_link_before_after_protect_and_between_batch
         let make_file = |writes: Arc<AtomicUsize>, extra_obs: Option<WriteObserver>| {
             let backing = Arc::new(CacheTestFile::new_on(
                 vec![0u8; 3 * PAGE_SIZE],
-                &EXT4_CACHE_TEST_FILESYSTEM,
+                ext4_cache_test_filesystem(),
             ));
             backing.set_write_observer(Some(Arc::new(move |completed| {
                 if completed {
@@ -2229,6 +2246,7 @@ fn writeback_aborts_when_closed_zero_link_before_after_protect_and_between_batch
             let filesystem = Filesystem::new(
                 crate::filesystem_domain(),
                 Arc::new(CacheTestFilesystem {
+                    domain: crate::filesystem_domain().clone(),
                     name: "zero-link-writeback-abort-test",
                     capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
                 }),
@@ -2338,7 +2356,7 @@ fn raw_backing_clone_and_page_pin_defer_reclaim_and_retire_discards_dirty_cleanl
             let w = writes.clone();
             let backing = Arc::new(CacheTestFile::new_on(
                 Vec::new(),
-                &EXT4_CACHE_TEST_FILESYSTEM,
+                ext4_cache_test_filesystem(),
             ));
             backing.set_write_observer(Some(Arc::new(move |completed| {
                 if completed {
@@ -2349,6 +2367,7 @@ fn raw_backing_clone_and_page_pin_defer_reclaim_and_retire_discards_dirty_cleanl
             let filesystem = Filesystem::new(
                 crate::filesystem_domain(),
                 Arc::new(CacheTestFilesystem {
+                    domain: crate::filesystem_domain().clone(),
                     name: "page-pin-defer-reclaim-test",
                     capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
                 }),
@@ -2399,7 +2418,7 @@ fn raw_backing_clone_and_page_pin_defer_reclaim_and_retire_discards_dirty_cleanl
             let w = writes.clone();
             let backing = Arc::new(CacheTestFile::new_on(
                 Vec::new(),
-                &EXT4_CACHE_TEST_FILESYSTEM,
+                ext4_cache_test_filesystem(),
             ));
             backing.set_write_observer(Some(Arc::new(move |completed| {
                 if completed {
@@ -2411,6 +2430,7 @@ fn raw_backing_clone_and_page_pin_defer_reclaim_and_retire_discards_dirty_cleanl
             let filesystem = Filesystem::new(
                 crate::filesystem_domain(),
                 Arc::new(CacheTestFilesystem {
+                    domain: crate::filesystem_domain().clone(),
                     name: "raw-clone-retire-test",
                     capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
                 }),
@@ -2481,7 +2501,7 @@ fn raw_backing_clone_and_page_pin_defer_reclaim_and_retire_discards_dirty_cleanl
             let w = writes.clone();
             let backing = Arc::new(CacheTestFile::new_on(
                 Vec::new(),
-                &EXT4_CACHE_TEST_FILESYSTEM,
+                ext4_cache_test_filesystem(),
             ));
             backing.set_write_observer(Some(Arc::new(move |completed| {
                 if completed {
@@ -2493,6 +2513,7 @@ fn raw_backing_clone_and_page_pin_defer_reclaim_and_retire_discards_dirty_cleanl
             let filesystem = Filesystem::new(
                 crate::filesystem_domain(),
                 Arc::new(CacheTestFilesystem {
+                    domain: crate::filesystem_domain().clone(),
                     name: "mid-retire-zero-link-test",
                     capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
                 }),

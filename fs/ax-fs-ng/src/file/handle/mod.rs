@@ -5,8 +5,8 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use ax_io::{SeekFrom, prelude::*};
 use axfs_ng_vfs::{
-    FileExtentMap, FileExtentTarget, FileRangeOperation, Location, NodeFlags, PreallocationMode,
-    VfsError, VfsResult, path::Path,
+    FileExtentMap, FileExtentTarget, FileRangeOperation, Location, NodeFlags, PinnedLocation,
+    PreallocationMode, VfsError, VfsResult, path::Path,
 };
 use axpoll::{IoEvents, Pollable};
 
@@ -21,7 +21,9 @@ use crate::{
 };
 
 mod backend;
+mod data;
 pub use backend::{FileBackend, MAX_PACKET_RECORD, OpenedFileIo};
+pub use data::{FileDataBinding, FileDataHandle};
 
 /// Provides `std::fs::File`-like interface.
 pub struct File {
@@ -30,6 +32,8 @@ pub struct File {
     flags: AtomicU8,
     position: Option<Mutex<u64>>,
     access_flags: AtomicU8,
+    // Field drop order keeps the lease through backend/owner destruction.
+    mount_lease: Option<PinnedLocation>,
 }
 
 /// A scoped cursor holding this open file description's position mutex.
@@ -101,11 +105,28 @@ impl File {
         };
         Self {
             write_access: None,
+            mount_lease: None,
             inner,
             flags: AtomicU8::new(flags.bits()),
             position,
             access_flags: AtomicU8::new(0),
         }
+    }
+
+    /// Builds an open description using the lease from pathname admission.
+    pub(super) fn from_admitted(inner: FileBackend, flags: FileFlags, pin: PinnedLocation) -> Self {
+        debug_assert!(inner.location().ptr_eq(pin.location()));
+        let mut file = Self::new(inner, flags);
+        file.mount_lease = Some(pin);
+        file
+    }
+
+    /// Returns the mount-use lease inherited from pathname admission.
+    ///
+    /// Low-level anonymous/device files built with `new` may have no lease;
+    /// their caller remains responsible for the existing object lifetime.
+    pub fn mount_lease(&self) -> Option<&PinnedLocation> {
+        self.mount_lease.as_ref()
     }
 
     /// Returns the writer lease retained by this open file description.
@@ -445,26 +466,21 @@ mod tests {
 
     use super::*;
 
+    #[derive(Clone)]
     struct TestFilesystem {
-        name: &'static str,
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
         readonly: bool,
     }
-
-    static READONLY_TEST_FILESYSTEM: TestFilesystem = TestFilesystem {
-        name: "readonly-file-drop-test",
-        readonly: true,
-    };
-
-    static WRITABLE_TEST_FILESYSTEM: TestFilesystem = TestFilesystem {
-        name: "writable-file-drop-test",
-        readonly: false,
-    };
 
     static DROP_METADATA_UPDATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     impl FilesystemOps for TestFilesystem {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
+
         fn name(&self) -> &str {
-            self.name
+            "file-handle-test"
         }
 
         fn is_readonly(&self) -> bool {
@@ -472,10 +488,7 @@ mod tests {
         }
 
         fn root_dir(&self) -> DirEntry {
-            test_entry(Arc::new(MetadataTrackingTestFile::new(
-                &READONLY_TEST_FILESYSTEM,
-                Arc::new(AtomicUsize::new(0)),
-            )))
+            test_entry(Arc::new(MetadataTrackingTestFile::new(self.clone())))
         }
 
         fn stat(&self) -> VfsResult<StatFs> {
@@ -484,17 +497,29 @@ mod tests {
     }
 
     struct MetadataTrackingTestFile {
-        filesystem: &'static dyn FilesystemOps,
+        filesystem: TestFilesystem,
         metadata_updates: Arc<AtomicUsize>,
         read_record_size: Option<usize>,
         packet_record: Option<Arc<std::sync::Mutex<alloc::vec::Vec<u8>>>>,
     }
 
     impl MetadataTrackingTestFile {
-        fn new(filesystem: &'static dyn FilesystemOps, metadata_updates: Arc<AtomicUsize>) -> Self {
+        fn fixture(readonly: bool) -> Self {
+            Self::new(TestFilesystem {
+                domain: axfs_ng_vfs::VfsDomain::new(),
+                readonly,
+            })
+        }
+
+        fn into_location(self) -> Location {
+            let fs = Filesystem::new(&self.filesystem.domain, Arc::new(self.filesystem.clone()));
+            Location::new(Mountpoint::new_root(&fs), test_entry(Arc::new(self)))
+        }
+
+        fn new(filesystem: TestFilesystem) -> Self {
             Self {
                 filesystem,
-                metadata_updates,
+                metadata_updates: Arc::new(AtomicUsize::new(0)),
                 read_record_size: None,
                 packet_record: None,
             }
@@ -531,7 +556,7 @@ mod tests {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            self.filesystem
+            &self.filesystem
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -620,23 +645,9 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_drop_metadata_update_attempts();
-        let metadata_updates = Arc::new(AtomicUsize::new(0));
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "readonly-file-drop-test",
-                readonly: true,
-            }),
-        );
-        let mountpoint = Mountpoint::new_root(&filesystem);
-        let location = Location::new(
-            mountpoint,
-            test_entry(Arc::new(MetadataTrackingTestFile::new(
-                &READONLY_TEST_FILESYSTEM,
-                metadata_updates.clone(),
-            ))),
-        );
-
+        let node = MetadataTrackingTestFile::fixture(true);
+        let metadata_updates = node.metadata_updates.clone();
+        let location = node.into_location();
         let file = File::new(FileBackend::new_direct(location), FileFlags::READ);
         let mut byte = [0];
         assert_eq!(file.read(&mut byte[..]).unwrap(), 1);
@@ -652,23 +663,9 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_drop_metadata_update_attempts();
-        let metadata_updates = Arc::new(AtomicUsize::new(0));
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "writable-file-drop-test",
-                readonly: false,
-            }),
-        );
-        let mountpoint = Mountpoint::new_root(&filesystem);
-        let location = Location::new(
-            mountpoint,
-            test_entry(Arc::new(MetadataTrackingTestFile::new(
-                &WRITABLE_TEST_FILESYSTEM,
-                metadata_updates.clone(),
-            ))),
-        );
-
+        let node = MetadataTrackingTestFile::fixture(false);
+        let metadata_updates = node.metadata_updates.clone();
+        let location = node.into_location();
         let file = File::new(FileBackend::new_direct(location), FileFlags::READ);
         let mut byte = [0];
         assert_eq!(file.read(&mut byte[..]).unwrap(), 1);
@@ -699,20 +696,9 @@ mod tests {
         let _guard = DROP_METADATA_UPDATE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "transfer-lock-order-test",
-                readonly: false,
-            }),
-        );
-        let mut node =
-            MetadataTrackingTestFile::new(&WRITABLE_TEST_FILESYSTEM, Arc::new(AtomicUsize::new(0)));
+        let mut node = MetadataTrackingTestFile::fixture(false);
         node.packet_record = Some(Arc::new(std::sync::Mutex::new(b"abcdef".to_vec())));
-        let location = Location::new(
-            Mountpoint::new_root(&filesystem),
-            test_entry(Arc::new(node)),
-        );
+        let location = node.into_location();
         let open = || {
             File::new(
                 FileBackend::new_direct(location.clone()),
@@ -750,20 +736,9 @@ mod tests {
 
     #[test]
     fn short_transfer_reserves_the_cursor_until_the_consumer_accepts_a_prefix() {
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "short-transfer-test",
-                readonly: true,
-            }),
-        );
-        let mut node =
-            MetadataTrackingTestFile::new(&READONLY_TEST_FILESYSTEM, Arc::new(AtomicUsize::new(0)));
+        let mut node = MetadataTrackingTestFile::fixture(true);
         node.packet_record = Some(Arc::new(std::sync::Mutex::new(b"abcdefgh".to_vec())));
-        let location = Location::new(
-            Mountpoint::new_root(&filesystem),
-            test_entry(Arc::new(node)),
-        );
+        let location = node.into_location();
         let file = File::new(FileBackend::new_direct(location), FileFlags::READ);
 
         // Rendezvous inside the write, while six bytes are staged but no
@@ -792,20 +767,9 @@ mod tests {
 
     #[test]
     fn direct_read_preserves_progress_before_a_later_error() {
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "direct-read-progress-test",
-                readonly: true,
-            }),
-        );
-        let mut node =
-            MetadataTrackingTestFile::new(&READONLY_TEST_FILESYSTEM, Arc::new(AtomicUsize::new(0)));
+        let mut node = MetadataTrackingTestFile::fixture(true);
         node.read_record_size = Some(32);
-        let location = Location::new(
-            Mountpoint::new_root(&filesystem),
-            test_entry(Arc::new(node)),
-        );
+        let location = node.into_location();
         let file = File::new(FileBackend::new_direct(location), FileFlags::READ);
 
         // A first-record error must remain an error and leave the cursor intact.
@@ -830,20 +794,9 @@ mod tests {
         let _guard = DROP_METADATA_UPDATE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut node =
-            MetadataTrackingTestFile::new(&WRITABLE_TEST_FILESYSTEM, Arc::new(AtomicUsize::new(0)));
+        let mut node = MetadataTrackingTestFile::fixture(false);
         node.packet_record = Some(Arc::new(std::sync::Mutex::new(vec![3])));
-        let filesystem = Filesystem::new(
-            crate::filesystem_domain(),
-            Arc::new(TestFilesystem {
-                name: "packet-append-test",
-                readonly: false,
-            }),
-        );
-        let location = Location::new(
-            Mountpoint::new_root(&filesystem),
-            test_entry(Arc::new(node)),
-        );
+        let location = node.into_location();
         let file = OpenOptions::new()
             .read(true)
             .write(true)

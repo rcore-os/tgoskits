@@ -248,10 +248,12 @@ pub struct HugeSplitApplyError<T: TableMeta, A: FrameAllocator> {
 }
 
 impl<T: TableMeta, A: FrameAllocator> HugeSplitApplyError<T, A> {
+    /// Returns the validation or apply error that left the deposit unpublished.
     pub const fn error(&self) -> &PagingError {
         &self.error
     }
 
+    /// Returns the error together with the still-owned huge-split deposit.
     pub fn into_parts(self) -> (PagingError, HugeSplitDeposit<T, A>) {
         (self.error, self.deposit)
     }
@@ -283,18 +285,22 @@ impl<T: TableMeta, A: FrameAllocator> HugeSplitDeposit<T, A> {
         self.table.retired = false;
     }
 
+    /// Returns the virtual base address of the observed huge block.
     pub const fn block_vaddr(&self) -> VirtAddr {
         self.block_vaddr
     }
 
+    /// Returns the physical base address of the observed huge block.
     pub const fn block_paddr(&self) -> PhysAddr {
         self.block_paddr
     }
 
+    /// Returns the size of the observed huge block in bytes.
     pub const fn block_size(&self) -> usize {
         self.block_size
     }
 
+    /// Returns the PTE configuration of the observed huge block.
     pub const fn block_config(&self) -> PteConfigOf<T> {
         self.block_config
     }
@@ -327,26 +333,32 @@ pub struct InstalledHugeSplit<T: TableMeta> {
 }
 
 impl<T: TableMeta> InstalledHugeSplit<T> {
+    /// Returns the physical address of the page-table root used for the split.
     pub const fn root_paddr(&self) -> PhysAddr {
         self.root_paddr
     }
 
+    /// Returns the virtual base address of the original huge block.
     pub const fn block_vaddr(&self) -> VirtAddr {
         self.block_vaddr
     }
 
+    /// Returns the physical base address of the original huge block.
     pub const fn block_paddr(&self) -> PhysAddr {
         self.block_paddr
     }
 
+    /// Returns the PTE configuration of the original huge block.
     pub const fn block_config(&self) -> PteConfigOf<T> {
         self.block_config
     }
 
+    /// Returns the size of the original huge block in bytes.
     pub const fn block_size(&self) -> usize {
         self.block_size
     }
 
+    /// Returns the physical address of the installed child table.
     pub const fn child_table_paddr(&self) -> PhysAddr {
         self.child_table_paddr
     }
@@ -412,10 +424,12 @@ impl<T: TableMeta, A: FrameAllocator> Drop for ReservedMapPath<T, A> {
 }
 
 impl<T: TableMeta, A: FrameAllocator> PageTableMapPlan<T, A> {
+    /// Returns the virtual address bound to this map plan.
     pub const fn vaddr(&self) -> VirtAddr {
         self.vaddr
     }
 
+    /// Returns the leaf mapping size in bytes bound to this map plan.
     pub const fn page_size(&self) -> usize {
         self.page_size
     }
@@ -497,82 +511,104 @@ impl<T: TableMeta, A: FrameAllocator> PageTableMapPlan<T, A> {
 }
 
 impl<T: TableMeta, A: FrameAllocator> PageTableMapDeposit<T, A> {
+    /// Returns the virtual address where this deposit will install its leaf.
     pub const fn vaddr(&self) -> VirtAddr {
         self.plan.vaddr
     }
 
+    /// Returns the physical address that the deposited leaf will map.
     pub const fn paddr(&self) -> PhysAddr {
         self.paddr
     }
 
+    /// Returns the mapping size in bytes of the deposited leaf.
     pub const fn page_size(&self) -> usize {
         self.plan.page_size
     }
 }
 
 impl<T: TableMeta, A: FrameAllocator> PageTableMapApplyError<T, A> {
+    /// Returns the validation error that left the deposit unpublished.
     pub const fn error(&self) -> &PagingError {
         &self.error
     }
 
+    /// Returns the error together with the still-owned map deposit.
     pub fn into_parts(self) -> (PagingError, PageTableMapDeposit<T, A>) {
         (self.error, self.deposit)
     }
 }
 
 impl<T: TableMeta, A: FrameAllocator> PageTablePathApplyError<T, A> {
+    /// Returns the validation error that left the path unpublished.
     pub const fn error(&self) -> &PagingError {
         &self.error
     }
 
+    /// Returns the error together with the still-owned path deposit.
     pub fn into_parts(self) -> (PagingError, PageTablePathDeposit<T, A>) {
         (self.error, self.deposit)
     }
 }
 
 impl<T: TableMeta> PageTableLeafPlan<T> {
+    /// Returns the virtual address of the planned occupied leaf.
     pub const fn vaddr(&self) -> VirtAddr {
         self.vaddr
     }
 
+    /// Returns the physical address retained by the planned leaf.
     pub const fn paddr(&self) -> PhysAddr {
         self.paddr
     }
 
+    /// Returns the PTE configuration of the planned leaf.
     pub const fn config(&self) -> PteConfigOf<T> {
         self.config
     }
 
+    /// Returns the mapping size of the planned leaf in bytes.
     pub const fn page_size(&self) -> usize {
         self.page_size
     }
 }
 
 impl<T: TableMeta, A: FrameAllocator> PageTableMovePlan<T, A> {
+    /// Returns the source virtual address of the leaf being moved.
     pub const fn source_vaddr(&self) -> VirtAddr {
         self.source.vaddr
     }
 
+    /// Returns the destination virtual address for the leaf move.
     pub const fn destination_vaddr(&self) -> VirtAddr {
         self.destination_vaddr
     }
 
+    /// Returns the physical address retained by the source leaf.
     pub const fn paddr(&self) -> PhysAddr {
         self.source.paddr
     }
 
+    /// Returns the PTE configuration moved with the leaf.
     pub const fn config(&self) -> PteConfigOf<T> {
         self.source.config
     }
 
+    /// Returns the source leaf mapping size in bytes.
     pub const fn page_size(&self) -> usize {
         self.source.page_size
     }
 
+    /// Returns whether the destination already contains an occupied leaf that
+    /// will be replaced by this move.
     pub const fn destination_is_occupied(&self) -> bool {
         matches!(&self.destination, PageTableMoveDestination::Occupied(_))
     }
 
+    /// Returns the destination mapping size in bytes.
+    ///
+    /// A vacant destination receives the source leaf and reports the source
+    /// page size; an occupied destination reports its existing leaf size.
     pub const fn destination_page_size(&self) -> usize {
         match &self.destination {
             PageTableMoveDestination::Vacant(_) => self.source.page_size,
@@ -652,6 +688,11 @@ impl<T: TableMeta, A: FrameAllocator> core::fmt::Debug for PageTableMovePlan<T, 
     }
 }
 
+/// Owning page table that allocates and ultimately reclaims its table frames.
+///
+/// Mapping operations are available through [`Deref`] to [`PageTableRef`].
+/// Mapped data frames are owned by the caller and are never freed by this
+/// type's destructor.
 pub struct PageTable<T: TableMeta, A: FrameAllocator> {
     inner: PageTableRef<T, A>,
     /// Set once ownership of all page-table frames has been transferred to
@@ -662,6 +703,8 @@ pub struct PageTable<T: TableMeta, A: FrameAllocator> {
 }
 
 impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
+    /// Number of significant low virtual-address bits represented by a PTE,
+    /// including the page offset and all page-table index fields.
     pub const VALID_BITS: usize = Frame::<T, A>::PT_VALID_BITS;
 
     /// 创建一个新的页表
@@ -675,6 +718,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         })
     }
 
+    /// Returns the physical address of the root page-table frame.
     pub const fn root_paddr(&self) -> PhysAddr {
         self.inner.root.paddr
     }
@@ -1021,6 +1065,11 @@ impl<T: TableMeta, A: FrameAllocator> DerefMut for PageTable<T, A> {
     }
 }
 
+/// Non-owning view of an existing page-table hierarchy.
+///
+/// The view supports translation, mapping, unmapping, and page-table mutation,
+/// but it never reclaims the root or intermediate table frames. Use
+/// [`PageTable`] when the caller also owns frame reclamation.
 pub struct PageTableRef<T: TableMeta, A: FrameAllocator> {
     pub(crate) root: Frame<T, A>,
     /// Root directories that must remain installed after their last leaf is
@@ -2229,6 +2278,11 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         Ok(())
     }
 
+    /// Walks present descriptors intersecting `[start_vaddr, end_vaddr)`.
+    ///
+    /// The iterator includes present intermediate page-table entries as well
+    /// as leaf and huge-block mappings. Use [`Self::walk_valid`] to restrict
+    /// the result to final mappings.
     pub fn walk(
         &self,
         start_vaddr: VirtAddr,
@@ -2350,14 +2404,18 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         Ok(())
     }
 
+    /// Returns the architectural base page size in bytes.
     pub const fn page_size() -> usize {
         T::PAGE_SIZE
     }
 
+    /// Returns the number of page-table levels.
     pub const fn table_levels() -> usize {
         T::LEVEL_BITS.len()
     }
 
+    /// Returns the number of significant low virtual-address bits represented
+    /// by a page-table entry.
     pub const fn valid_bits() -> usize {
         Frame::<T, A>::PT_VALID_BITS
     }

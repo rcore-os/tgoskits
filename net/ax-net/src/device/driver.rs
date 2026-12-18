@@ -14,6 +14,7 @@ pub(crate) const ETH_ZLEN: usize = 60;
 pub(crate) const ETHERNET_FRAME_CAPACITY: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+/// Errors reported by the protocol-side Ethernet frame-port boundary.
 pub enum NetDeviceError {
     /// The bounded frame ring or DMA token pool is temporarily exhausted.
     #[error("network frame port should be retried")]
@@ -36,6 +37,7 @@ pub enum NetDeviceError {
     Dropped,
 }
 
+/// Result type returned by Ethernet frame-port operations.
 pub type NetDeviceResult<T = ()> = Result<T, NetDeviceError>;
 
 /// Inline compatibility frame used by non-DMA ports and tests.

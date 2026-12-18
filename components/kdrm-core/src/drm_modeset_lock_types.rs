@@ -15,18 +15,28 @@ use drm_kapi::{
 };
 
 #[repr(C)]
+/// Shared acquire context for DRM modeset locks using wound/wait ordering.
 pub struct DrmModesetAcquireCtx {
+    /// Underlying wound/wait acquire context and contended-lock bookkeeping.
     pub ww_ctx: WwAcquireCtx,
+    /// First contended modeset lock encountered, used to unwind and retry.
     pub contended: *mut DrmModesetLock,
+    /// Stack depot handle recording the contention site for diagnostics.
     pub stack_depot: u32,
+    /// List of modeset locks currently owned by this acquire context.
     pub locked: ListHead,
+    /// When true, fail immediately instead of sleeping while acquiring locks.
     pub trylock_only: bool,
+    /// When true, sleeping lock acquisitions may be interrupted by signals.
     pub interruptible: bool,
 }
 
 #[repr(C, align(8))]
+/// Preferred DRM modeset lock with an intrusive acquisition-list node.
 pub struct DrmModesetLock {
+    /// Wound/wait mutex that serializes mutable modeset state.
     pub mutex: WwMutex,
+    /// Intrusive list node used by an acquire context to record held locks.
     pub head: ListHead,
 }
 

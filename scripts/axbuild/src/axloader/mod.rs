@@ -17,6 +17,7 @@ pub(crate) const AXLOADER_BIN: &str = "axloader";
 pub(crate) const LAUNCHER_BIN: &str = "axloader-launcher";
 pub(crate) const DEFAULT_UEFI_TARGET: &str = "x86_64-unknown-uefi";
 pub(crate) const LOONGARCH64_UEFI_TARGET: &str = "loongarch64-unknown-uefi";
+const LOONGARCH64_ARCEOS_EFI_TARGET: &str = "loongarch64-unknown-none-softfloat";
 const RISCV64_UEFI_TARGET: &str = "riscv64-unknown-uefi";
 const PE_MACHINE_RISCV64: u16 = 0x5064;
 const ELF_MACHINE_RISCV64: u16 = 243;
@@ -138,6 +139,14 @@ async fn test_with_context(
     args: ArgsTest,
 ) -> anyhow::Result<()> {
     let TestCommand::Qemu(args) = args.command;
+    if args.target == LOONGARCH64_ARCEOS_EFI_TARGET {
+        ensure!(
+            !args.server_only && args.firmware_code.is_none() && args.firmware_vars.is_none(),
+            "--server-only and --firmware-* are not supported for \
+             `{LOONGARCH64_ARCEOS_EFI_TARGET}`"
+        );
+        return run_loongarch_arceos_efi_smoke(workspace);
+    }
     let local = args.target == RISCV64_UEFI_TARGET;
     ensure!(
         !local || !args.server_only,
@@ -166,6 +175,22 @@ async fn test_with_context(
     } else {
         crate::test::ota::test_direct_ota(workspace, &args.target, args.server_only, firmware).await
     }
+}
+
+fn run_loongarch_arceos_efi_smoke(
+    workspace: &crate::context::WorkspaceContext,
+) -> anyhow::Result<()> {
+    let script = workspace
+        .root()
+        .join("bootloader/axloader/scripts/loong-qemu-smoke.py");
+    ensure!(
+        script.is_file(),
+        "missing LoongArch arceos-efi smoke harness at {}",
+        script.display()
+    );
+    let mut command = StdCommand::new("python3");
+    command.current_dir(workspace.root()).arg(&script);
+    command.exec()
 }
 
 pub(crate) fn run_loader_check(
