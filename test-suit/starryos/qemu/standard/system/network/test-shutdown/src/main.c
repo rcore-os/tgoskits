@@ -2,8 +2,22 @@
 #include "test_framework.h"
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+static void check_full_hangup(int fd)
+{
+    struct pollfd pfd = { .fd = fd, .events = POLLIN | POLLOUT | POLLRDHUP };
+    CHECK_RET(poll(&pfd, 1, 0), 1, "full shutdown is immediately pollable");
+    CHECK_RET(pfd.revents, POLLIN | POLLOUT | POLLHUP | POLLRDHUP,
+              "full shutdown reports EOF, writable and hangup");
+
+    pfd.events = POLLIN | POLLOUT;
+    CHECK_RET(poll(&pfd, 1, 0), 1, "poll without POLLRDHUP still returns");
+    CHECK_RET(pfd.revents, POLLIN | POLLOUT | POLLHUP,
+              "POLLHUP is unconditional but POLLRDHUP is not");
+}
 
 int main(void)
 {
@@ -37,7 +51,19 @@ int main(void)
         char byte;
         CHECK_RET((int)recv(sv[1], &byte, sizeof(byte), 0), 0,
                   "peer recv returns EOF after SHUT_WR");
+        CHECK(!(peer.revents & POLLHUP), "SHUT_WR alone is not a full hangup");
+
+        int ep = epoll_create1(0);
+        CHECK(ep >= 0, "create epoll instance");
+        struct epoll_event event = { .events = 0 };
+        CHECK_RET(epoll_ctl(ep, EPOLL_CTL_ADD, sv[1], &event), 0,
+                  "watch for implicit hangup only");
+        CHECK_RET(epoll_wait(ep, &event, 1, 0), 0, "no EPOLLHUP before close");
         close(sv[0]);
+        check_full_hangup(sv[1]);
+        CHECK_RET(epoll_wait(ep, &event, 1, 0), 1, "peer close wakes epoll");
+        CHECK_RET(event.events, EPOLLHUP, "epoll returns only implicit hangup");
+        close(ep);
         close(sv[1]);
     }
 
@@ -63,6 +89,8 @@ int main(void)
                   "create socketpair");
         CHECK_RET(shutdown(sv[0], SHUT_RDWR), 0,
                   "shutdown SHUT_RDWR returns 0");
+        check_full_hangup(sv[0]);
+        check_full_hangup(sv[1]);
         close(sv[0]);
         close(sv[1]);
     }

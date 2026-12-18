@@ -78,6 +78,8 @@ fn new_channels(
     // Cross-wired close flags: each side's my_tx_closed is the other's peer_tx_closed.
     let client_tx_closed = Arc::new(AtomicBool::new(false));
     let server_tx_closed = Arc::new(AtomicBool::new(false));
+    let client_closed = Arc::new(AtomicBool::new(false));
+    let server_closed = Arc::new(AtomicBool::new(false));
     (
         Channel {
             tx: client_tx,
@@ -87,7 +89,9 @@ fn new_channels(
             tx_bytes_total: 0,
             rx_bytes_total: 0,
             my_tx_closed: client_tx_closed.clone(),
+            my_closed: client_closed.clone(),
             peer_tx_closed: server_tx_closed.clone(),
+            peer_closed: server_closed.clone(),
             poll_update: client_poll.clone(),
             peer_poll_update: server_poll.clone(),
             peer_credentials: credentials.clone(),
@@ -101,7 +105,9 @@ fn new_channels(
             tx_bytes_total: 0,
             rx_bytes_total: 0,
             my_tx_closed: server_tx_closed,
+            my_closed: server_closed,
             peer_tx_closed: client_tx_closed,
+            peer_closed: client_closed,
             poll_update: server_poll,
             peer_poll_update: client_poll,
             peer_credentials: credentials,
@@ -124,10 +130,12 @@ struct Channel {
     tx_bytes_total: u64,
     /// Cumulative byte counter for the rx direction.
     rx_bytes_total: u64,
-    /// Set to true by our Drop before waking the peer.
+    /// Write shutdown signals EOF, even when the read half remains open.
     my_tx_closed: Arc<AtomicBool>,
-    /// Set to true by the peer's Drop before it wakes us.
+    /// Full shutdown or drop additionally signals hangup.
+    my_closed: Arc<AtomicBool>,
     peer_tx_closed: Arc<AtomicBool>,
+    peer_closed: Arc<AtomicBool>,
     poll_update: Arc<PollSet>,
     /// The peer endpoint's `poll_update`.
     peer_poll_update: Arc<PollSet>,
@@ -567,40 +575,41 @@ impl TransportOps for StreamTransport {
     }
 
     fn shutdown(&self, how: Shutdown) -> NetResult<()> {
+        // Serialize separate read and write shutdowns with channel removal.
+        let mut channel = self.channel.lock();
         if how.has_read() {
             self.rx_closed.store(true, Ordering::Release);
         }
         let mut peer_poll = None;
         if how.has_write() {
             self.tx_closed.store(true, Ordering::Release);
-            if let Some(chan) = self.channel.lock().as_ref() {
+            if let Some(chan) = channel.as_ref() {
                 chan.my_tx_closed.store(true, Ordering::Release);
                 peer_poll = Some(chan.peer_poll_update.clone());
             }
         }
+        let mut wake_events = IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP;
         let taken =
             if self.rx_closed.load(Ordering::Acquire) && self.tx_closed.load(Ordering::Acquire) {
-                self.channel.lock().take()
+                wake_events |= IoEvents::HUP;
+                channel.take()
             } else {
                 None
             };
+        drop(channel);
         // Drop the taken channel after the lock is released: its queues may
         // hold the last references to files passed with SCM_RIGHTS, and
         // releasing those files can block.
         if let Some(chan) = taken {
+            chan.my_closed.store(true, Ordering::Release);
             peer_poll.get_or_insert(chan.peer_poll_update);
         }
         if let Some(poll) = peer_poll {
-            // The peer-visible write closure is published before waking readers.
-            unsafe { poll.wake(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP) };
+            // Peer-visible closure flags are published before waking waiters.
+            unsafe { poll.wake(wake_events) };
         }
-        if how.has_read() || how.has_write() {
-            // Local shutdown flags are visible before waking local pollers.
-            unsafe {
-                self.poll_state
-                    .wake(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP)
-            };
-        }
+        // Local shutdown flags are visible before waking local pollers.
+        unsafe { self.poll_state.wake(wake_events) };
         Ok(())
     }
 }
@@ -608,19 +617,25 @@ impl TransportOps for StreamTransport {
 impl Pollable for StreamTransport {
     fn poll(&self) -> IoEvents {
         let mut events = IoEvents::empty();
+        let channel = self.channel.lock();
         let rx_closed = self.rx_closed.load(Ordering::Acquire);
+        let tx_closed = self.tx_closed.load(Ordering::Acquire);
+        if (rx_closed && tx_closed)
+            || channel
+                .as_ref()
+                .is_some_and(|chan| chan.peer_closed.load(Ordering::Acquire))
+        {
+            return IoEvents::IN | IoEvents::OUT | IoEvents::HUP | IoEvents::RDHUP;
+        }
         let mut peer_eof = false;
-        if let Some(chan) = self.channel.lock().as_ref() {
+        if let Some(chan) = channel.as_ref() {
             peer_eof = chan.peer_tx_closed.load(Ordering::Acquire);
             // Report IN when data is available OR when peer has closed (EOF to drain).
             events.set(
                 IoEvents::IN,
                 !rx_closed && (chan.rx.occupied_len() > 0 || peer_eof),
             );
-            events.set(
-                IoEvents::OUT,
-                !self.tx_closed.load(Ordering::Acquire) && chan.tx.vacant_len() > 0,
-            );
+            events.set(IoEvents::OUT, !tx_closed && chan.tx.vacant_len() > 0);
         } else if let Some((conn_tx, _)) = self.conn_rx.lock().as_ref() {
             events.set(IoEvents::IN, !conn_tx.is_empty());
         }
@@ -651,14 +666,15 @@ impl StreamTransport {
         events: IoEvents,
         mut register: impl FnMut(&PollSet, IoEvents),
     ) {
-        let chan_poll = if events.intersects(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP) {
-            self.channel
-                .lock()
-                .as_ref()
-                .map(|chan| chan.poll_update.clone())
-        } else {
-            None
-        };
+        let chan_poll =
+            if events.intersects(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP) {
+                self.channel
+                    .lock()
+                    .as_ref()
+                    .map(|chan| chan.poll_update.clone())
+            } else {
+                None
+            };
         if let Some(poll) = chan_poll {
             register(&poll, events);
         } else if let Some((_, poll_new_conn)) = self.conn_rx.lock().as_ref()
@@ -679,18 +695,19 @@ impl Drop for StreamTransport {
             // and no data, reports no events, and parks forever waiting for data
             // that will never arrive.
             chan.my_tx_closed.store(true, Ordering::Release);
+            chan.my_closed.store(true, Ordering::Release);
             Some(chan.peer_poll_update.clone())
         } else {
             None
         };
         if let Some(poll) = peer_poll {
             // Peer close flag is published before waking readers.
-            unsafe { poll.wake(IoEvents::IN | IoEvents::RDHUP) };
+            unsafe { poll.wake(IoEvents::IN | IoEvents::OUT | IoEvents::HUP | IoEvents::RDHUP) };
         }
         // Local state changed because this endpoint is being dropped.
         unsafe {
             self.poll_state
-                .wake(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP)
+                .wake(IoEvents::IN | IoEvents::OUT | IoEvents::HUP | IoEvents::RDHUP)
         };
     }
 }
@@ -783,8 +800,12 @@ mod tests {
     fn write_shutdown_and_drop_wake_the_peer() {
         let (writer, reader) = StreamTransport::new_pair(1);
         let reader_hup = observe(&reader, IoEvents::IN | IoEvents::RDHUP);
+        let full_hup = observe(&reader, IoEvents::HUP);
         writer.shutdown(Shutdown::Write).unwrap();
         assert_eq!(reader_hup.woke(), 1);
+        assert_eq!(full_hup.woke(), 0);
+        writer.shutdown(Shutdown::Read).unwrap();
+        assert_eq!(full_hup.woke(), 1);
 
         let (closing, peer) = StreamTransport::new_pair(1);
         let peer_hup = observe(&peer, IoEvents::IN | IoEvents::RDHUP);
