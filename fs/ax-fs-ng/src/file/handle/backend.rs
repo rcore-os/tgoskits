@@ -43,9 +43,8 @@ pub trait OpenedFileIo: Send + Sync {
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
     /// Appends `buf` at the current end of the file.
     ///
-    /// Returns `(bytes_written, new_end)`, where `new_end` is the file length
-    /// after the append. Providers without append support report
-    /// [`VfsError::InvalidInput`].
+    /// Returns the number of bytes written and the resulting end offset.
+    /// Providers without append support report [`VfsError::InvalidInput`].
     fn append(&self, _buf: &[u8]) -> VfsResult<(usize, u64)> {
         Err(VfsError::InvalidInput)
     }
