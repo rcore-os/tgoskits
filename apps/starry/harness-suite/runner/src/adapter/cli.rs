@@ -471,8 +471,8 @@ impl AgentProcess {
         cleanup?;
         if drains_stalled {
             return Err(format!(
-                "drain threads did not reach EOF within {DRAIN_TIMEOUT:?}: \
-                 descendant cleanup left a pipe open"
+                "drain threads did not reach EOF within {DRAIN_TIMEOUT:?}: descendant cleanup \
+                 left a pipe open"
             ));
         }
         Ok(status)

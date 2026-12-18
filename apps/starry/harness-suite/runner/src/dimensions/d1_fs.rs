@@ -13,8 +13,8 @@ use crate::{
         dimension::{DimCtx, DimResult, Dimension},
     },
     dimensions::{
-        append_session_output, check_terminal_marker, check_tool_result, failure_reply,
-        json_input, tool_name,
+        append_session_output, check_terminal_marker, check_tool_result, failure_reply, json_input,
+        tool_name,
     },
     protocol::{MockReply, ModelRequest, ToolCall},
 };
