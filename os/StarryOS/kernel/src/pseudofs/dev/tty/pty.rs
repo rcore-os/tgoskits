@@ -428,18 +428,7 @@ impl TtyWrite for PtyWriter {
         Ok(self.endpoint.link.slave_locked())
     }
 
-    fn update_termios(
-        &self,
-        old: &Termios2,
-        new: &Termios2,
-        drain: bool,
-        publish: &mut dyn FnMut(),
-    ) -> crate::StarryResult<()> {
-        if drain {
-            self.drain()?;
-        }
-        self.termios_changed(old, new)?;
-        publish();
+    fn termios_published(&self, old: &Termios2, new: &Termios2) {
         if self.endpoint.master() {
             // The peer input pump shares the published termios. This is task
             // context, after publication released its guard and without a
@@ -464,7 +453,6 @@ impl TtyWrite for PtyWriter {
             flags |= TIOCPKT_IOCTL;
         }
         self.endpoint.notify_packet(flags);
-        Ok(())
     }
 
     fn close(&self) {

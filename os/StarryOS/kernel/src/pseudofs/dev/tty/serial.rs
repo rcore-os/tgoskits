@@ -416,17 +416,14 @@ impl TtyWrite for SerialWriter {
             .reconfigure(Some(serial_config_from_termios(new)), false, || {})?)
     }
 
-    fn update_termios(
-        &self,
-        old: &Termios2,
-        new: &Termios2,
-        drain: bool,
-        publish: &mut dyn FnMut(),
-    ) -> StarryResult<()> {
+    fn configure_termios(&self, old: &Termios2, new: &Termios2) -> StarryResult<()> {
+        // Reconfigure runs without the tty shared state locks (see the trait
+        // method): only the backend's own output lock is held here. The
+        // publish step is the caller's short critical section.
         self.backend.ensure_started()?;
         let config =
             termios_requires_reconfigure(old, new).then(|| serial_config_from_termios(new));
-        Ok(self.backend.output.reconfigure(config, drain, publish)?)
+        Ok(self.backend.output.reconfigure(config, false, || {})?)
     }
 }
 
