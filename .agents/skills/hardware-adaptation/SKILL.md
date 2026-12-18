@@ -18,7 +18,7 @@ Agent 负责计划、配置和进度更新。Studio 和 `cargo xtask` 只提供�
 先区分浏览器所在机器、工作区所在机器和板卡 server。
 
 - 同机时在工作区根目录运行 `cargo xtask studio`。用输出的 `url` 检查页面。需要交给用户点击时，使用 `studio --json` 输出生成带 `#pair` 的短期链接，令牌只允许一次使用，页面配对后会自动清除。不要把令牌写入日志、截图、提交或导出文件。
-- 工作区在远端且能操作浏览器主机时，在浏览器主机运行 `tools/hardware-kit/studio-ssh HOST /absolute/checkout [LOCAL_PORT]`。脚本使用现有 SSH 配置，建立回环转发并输出带一次性 `#pair` 令牌的可点击链接。Windows 浏览器使用 `tools/hardware-kit/studio-ssh.ps1`，它会建立转发、打开浏览器并在页面中自动完成配对。复用转发前核对主机、端口和工作区。
+- 工作区在远端且能操作浏览器主机时，在浏览器主机运行 `tools/hardware-kit/studio-ssh HOST /absolute/checkout [LOCAL_PORT]`。脚本使用现有 SSH 配置，建立回环转发并输出带一次性 `#pair` 令牌的可点击链接。Windows 用户优先获得一条不依赖仓库文件的 PowerShell 复制命令，命令负责 SSH 启动 Studio、建立转发和打开配对链接。用户已经检出仓库时才使用 `tools/hardware-kit/studio-ssh.ps1`。复用转发前核对主机、端口和工作区。
 - 只能操作远端时，在远端运行 `cargo xtask studio`，向用户提供实际 SSH 别名和回环转发命令。连接链接中的令牌只短期有效，页面配对后会从地址栏删除。没有 SSH 别名或授权时不要猜测。
 - 不关闭无关进程，不跳过主机密钥校验，不开放公网监听。端口冲突时选择空闲回环端口。已有实例改变浏览器映射前先确认会中断当前页面，再使用 `cargo xtask studio restart`。
 

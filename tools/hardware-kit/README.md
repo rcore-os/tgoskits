@@ -38,13 +38,15 @@ Linux 或 macOS 的浏览器主机可以运行下面的脚本。脚本会建立�
 tools/hardware-kit/studio-ssh dev-box /home/user/tgoskits [LOCAL_PORT]
 ```
 
-Windows 浏览器主机可以在 PowerShell 中运行对应脚本。它会建立转发、打开浏览器并自动完成配对。
+Windows 浏览器主机不需要下载仓库文件。直接复制下面的一条 PowerShell 命令即可建立转发、打开浏览器并自动完成配对。把 `dev-box` 和 checkout 路径替换成实际值。
 
 ```powershell
-.\tools\hardware-kit\studio-ssh.ps1 -HostName dev-box -Checkout /home/user/tgoskits -LocalPort 55900
+$h='dev-box';$c='/home/user/tgoskits';$p=55900;$j=(ssh -T -o BatchMode=yes $h "cd '$c' && cargo xtask studio --browser 127.0.0.1:$p --json"|ConvertFrom-Json);$s=Start-Process ssh -ArgumentList @('-N','-o','ExitOnForwardFailure=yes','-L',"127.0.0.1:$p`:127.0.0.1:$($j.port)",$h) -PassThru;Start-Sleep -Milliseconds 800;Start-Process "http://localhost:$p/#pair=$($j.ticket)";Wait-Process $s.Id
 ```
 
 配对令牌只允许使用一次，短时间内有效。页面完成配对后会从地址栏移除令牌。关闭 PowerShell 或按脚本输出的命令停止转发即可结束本次会话。
+
+仓库中的 `studio-ssh.ps1` 适合已经检出 TGOSKits 的 Windows 用户。远程协作时优先使用上面的可复制命令。
 
 实体板运行可以在单次实验命令中传入 `--server SERVER` 和可选的 `--board-type BOARD_TYPE`。查询板型使用 `cargo xtask experiment boards --server SERVER`。不传 server 时才沿用项目已有配置。不要把凭据放入命令行。
 
