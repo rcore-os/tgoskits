@@ -22,12 +22,14 @@
 
 #define PAGE_SIZE 4096
 #define PRESSURE_FILE "/tmp/bugfix-swap-reclaim-livelock.bin"
+#define MIXED_FILE "/tmp/bugfix-swap-reclaim-mixed.bin"
 
 static int g_pass = 0;
 static int g_fail = 0;
 
 static void cleanup_pressure_file(void) {
     unlink(PRESSURE_FILE);
+    unlink(MIXED_FILE);
 }
 
 #define CHECK(cond, msg) do {                                           \
@@ -96,6 +98,48 @@ static int exercise_multi_page_work(void) {
             }
         }
     }
+
+    /* Interleave >32 file-backed faults with anonymous working-set accesses
+     * so any file-backed pollution of the recent-fault window is exposed. */
+    const size_t file_pages = 48;
+    const size_t file_len = file_pages * PAGE_SIZE;
+    int mfd = open(MIXED_FILE, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (mfd < 0) {
+        munmap(src, len);
+        munmap(dst, len);
+        return -8;
+    }
+    unsigned char fpage[PAGE_SIZE];
+    memset(fpage, 0x6b, sizeof(fpage));
+    for (size_t p = 0; p < file_pages; p++) {
+        if (write(mfd, fpage, sizeof(fpage)) != (ssize_t)sizeof(fpage)) {
+            close(mfd);
+            munmap(src, len);
+            munmap(dst, len);
+            return -9;
+        }
+    }
+    unsigned char *fm = mmap(NULL, file_len, PROT_READ | PROT_WRITE, MAP_PRIVATE, mfd, 0);
+    close(mfd);
+    if (fm == MAP_FAILED) {
+        munmap(src, len);
+        munmap(dst, len);
+        return -10;
+    }
+    volatile unsigned char acc = 0;
+    for (size_t p = 0; p < file_pages; p++) {
+        acc ^= fm[p * PAGE_SIZE];
+        if ((p & 3) == 0) {
+            fm[p * PAGE_SIZE] = (unsigned char)(0x80 + (p & 0x3f));
+        }
+        /* Re-touch anonymous pair after file-backed faults. */
+        size_t a = p % pages;
+        size_t b = pages - 1 - a;
+        dst[b * PAGE_SIZE + 17] = src[a * PAGE_SIZE + 17];
+    }
+    (void)acc;
+    munmap(fm, file_len);
+    unlink(MIXED_FILE);
 
     /* Multi-page unaligned write to a pipe to exercise copy_from_user across pages. */
     int pfd[2];

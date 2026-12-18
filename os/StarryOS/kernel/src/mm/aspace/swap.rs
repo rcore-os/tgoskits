@@ -195,8 +195,31 @@ impl AddrSpace {
         }
     }
 
+    fn is_auto_reclaimable_anon_page(&self, address: VirtAddr) -> bool {
+        let key = MappingSlotKey {
+            space_id: self.id,
+            va: address.align_down_4k(),
+        };
+        let Some(slot) = self.mapping_slots.get(&key) else {
+            return false;
+        };
+        if slot.page_order != PageOrder::BASE
+            || slot.resident_kind() != Some(RssKind::Anon)
+            || slot.page.state() != PageState::Present
+            || slot.page.mapping_refs() != 1
+            || !slot.page.frame().is_exclusive_base_allocation()
+        {
+            return false;
+        }
+        self.vma_root.lookup_entry(key.va).is_some_and(|entry| {
+            !entry.snapshot().lock_mode.is_locked() && entry.operation().is_private_anonymous()
+        })
+    }
+
     pub(super) fn record_recent_fault_page(&mut self, address: VirtAddr) {
-        self.recent_fault_pages.record(address);
+        if self.is_auto_reclaimable_anon_page(address) {
+            self.recent_fault_pages.record(address);
+        }
     }
 
     pub(super) fn finish_swap_in(&mut self, address: VirtAddr) {
@@ -262,14 +285,14 @@ impl AddrSpace {
                 break;
             };
             self.swap_scan_cursor = Some(key);
-            if exclude_page == Some(key.va) || self.recent_fault_pages.contains(key.va) {
-                continue;
-            }
             if slot.page_order != PageOrder::BASE
                 || slot.resident_kind() != Some(RssKind::Anon)
                 || slot.page.state() != PageState::Present
                 || slot.page.mapping_refs() != 1
             {
+                continue;
+            }
+            if exclude_page == Some(key.va) || self.recent_fault_pages.contains(key.va) {
                 continue;
             }
             keys.push(key);
