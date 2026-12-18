@@ -1754,7 +1754,7 @@ int main(void)
         check("concurrent_short_copy_accounting", !lost, detail);
     }
 
-    // 21. Legacy AIO on the PTY master is a blocking tty read: Linux runs
+    // 24. Legacy AIO on the PTY master is a blocking tty read: Linux runs
     //     master and slave through the same read_iter, so with no input the
     //     request must wait for the slave to write instead of completing
     //     early with EAGAIN from a one-shot read attempt.
@@ -1788,7 +1788,111 @@ int main(void)
         }
     }
 
-    // 22. Once the last slave fd closes, a PTY master AIO read completes
+    // 25. The master side keeps the unconsumed suffix of a short copy just
+    //     like the slave side (test 18): 3000 bytes queued from the slave,
+    //     a request crossing into a PROT_NONE page after six writable bytes
+    //     returns 6, and follow-up reads recover the remaining 2994 in
+    //     order. Popping the whole batch before copying drops the suffix.
+    {
+        enum { TOTAL = 3000, PREFIX = 6 };
+        long page = sysconf(_SC_PAGESIZE);
+        char *area = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        char *sent = malloc(TOTAL);
+        char *back = malloc(TOTAL);
+        if (area == MAP_FAILED || sent == NULL || back == NULL) {
+            check("master_short_copy_keeps_unconsumed_input", 0,
+                  "allocation failed");
+        } else if (mprotect(area + page, (size_t)page, PROT_NONE) != 0) {
+            check("master_short_copy_keeps_unconsumed_input", 0,
+                  "mprotect failed");
+        } else {
+            for (int i = 0; i < TOTAL; i++)
+                sent[i] = (char)('A' + i % 26);
+            ssize_t wrote = 0;
+            while (wrote < TOTAL) {
+                ssize_t w = write(slave_fd, sent + wrote, TOTAL - wrote);
+                if (w <= 0)
+                    break;
+                wrote += w;
+            }
+            usleep(100 * 1000);
+            char *end = area + page - PREFIX;
+            // Non-blocking master reads: a lost suffix must fail the
+            // assertions, not hang the suite (the slave twin uses timed
+            // reads for the same reason).
+            int flags = fcntl(master_fd, F_GETFL, 0);
+            fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
+            ssize_t ret = read(master_fd, end, TOTAL);
+            ssize_t drained = 0;
+            for (int i = 0; i < 16 && drained < TOTAL - PREFIX; i++) {
+                ssize_t r =
+                    read(master_fd, back + drained, TOTAL - PREFIX - drained);
+                if (r <= 0)
+                    break;
+                drained += r;
+            }
+            fcntl(master_fd, F_SETFL, flags);
+            char detail[160];
+            snprintf(detail, sizeof detail,
+                     "wrote=%zd ret=%zd drained=%zd", wrote, ret, drained);
+            check("master_short_copy_keeps_unconsumed_input",
+                  wrote == TOTAL && ret == PREFIX && drained == TOTAL - PREFIX &&
+                      memcmp(end, sent, PREFIX) == 0 &&
+                      memcmp(back, sent + PREFIX, TOTAL - PREFIX) == 0,
+                  detail);
+        }
+        if (area != MAP_FAILED)
+            munmap(area, (size_t)page * 2);
+        free(sent);
+        free(back);
+    }
+
+    // 26. The master AIO read keeps the input on a user-copy fault exactly
+    //     like the slave twin (test 22): the copy target is fully PROT_NONE,
+    //     the request reports -EFAULT, and the queued bytes stay readable.
+    {
+        long page = sysconf(_SC_PAGESIZE);
+        char *area = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        aio_context_t ctx = 0;
+        if (area == MAP_FAILED || aio_setup(&ctx) != 0) {
+            check("aio_faulty_buffer_keeps_input_master", 0, "setup failed");
+        } else {
+            struct iocb cb;
+            struct io_event event = {0};
+            // Submit while the buffer is still valid and no input is queued:
+            // the blocking master read waits in the worker, so the mapping
+            // change below deterministically lands before the copy (same
+            // choreography as the slave twin, test 22).
+            long submitted =
+                aio_submit_read(ctx, &cb, master_fd, area + page, 16, 0xB3);
+            usleep(50 * 1000);
+            int prot = mprotect(area + page, (size_t)page, PROT_NONE);
+            ssize_t wrote = write(slave_fd, "HELLO", 5);
+            long got = submitted == 1 ? aio_wait_one(ctx, &event) : -1;
+            char back[16] = {0};
+            int flags = fcntl(master_fd, F_GETFL, 0);
+            fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
+            ssize_t ret = read(master_fd, back, sizeof back);
+            fcntl(master_fd, F_SETFL, flags);
+            char detail[192];
+            snprintf(detail, sizeof detail,
+                     "submit=%ld prot=%d wrote=%zd events=%ld res=%lld "
+                     "back=%zd",
+                     submitted, prot, wrote, got, (long long)event.res, ret);
+            check("aio_faulty_buffer_keeps_input_master",
+                  submitted == 1 && prot == 0 && wrote == 5 && got == 1 &&
+                      event.res == -EFAULT && ret == 5 &&
+                      memcmp(back, "HELLO", 5) == 0,
+                  detail);
+        }
+        if (area != MAP_FAILED)
+            munmap(area, (size_t)page * 2);
+        syscall(SYS_io_destroy, ctx);
+    }
+
+    // 27. Once the last slave fd closes, a PTY master AIO read completes
     //     with 0 (EOF). This is the last case: it closes the shared slave fd.
     {
         if (close(slave_fd) != 0) {
