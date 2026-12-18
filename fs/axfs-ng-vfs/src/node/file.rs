@@ -16,43 +16,61 @@ pub enum PreallocationMode {
 /// One storage or mapping operation applied to a regular-file byte range.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileRangeOperation {
+    /// Reserve backing storage.
     Allocate(PreallocationMode),
+    /// Deallocate the range while preserving zero reads.
     PunchHole,
+    /// Zero the range.
     ZeroRange(PreallocationMode),
+    /// Remove the range and shift following data left.
     CollapseRange,
+    /// Insert a hole and shift following data right.
     InsertRange,
 }
 
 /// Allocation state of one file-to-device extent mapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileExtentState {
+    /// Initialized file data.
     Initialized,
+    /// Preallocated data that reads as zero.
     Unwritten,
+    /// Data stored inline in the inode.
     Inline,
 }
 
 /// Mapping namespace selected for a file extent query.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileExtentTarget {
+    /// File data mappings.
     Data,
+    /// Extended attribute mappings.
     ExtendedAttributes,
 }
 
 /// One byte-addressed extent mapping returned by a filesystem backend.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileExtent {
+    /// Logical byte offset.
     pub logical_start: u64,
+    /// Physical byte offset.
     pub physical_start: u64,
+    /// Extent length in bytes.
     pub length: u64,
+    /// Allocation state.
     pub state: FileExtentState,
+    /// Whether adjacent mappings were merged.
     pub merged: bool,
 }
 
 /// Bounded result of a file extent query.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileExtentMap {
+    /// Materialized extent records.
     pub extents: alloc::vec::Vec<FileExtent>,
+    /// Total mappings reported by the query.
     pub mapped_extents: usize,
+    /// Whether the requested range was fully traversed.
     pub complete: bool,
 }
 
@@ -156,14 +174,17 @@ impl From<FileNode> for Arc<dyn NodeOps> {
 }
 
 impl FileNode {
+    /// Wraps regular-file operations in a cloneable node handle.
     pub fn new(ops: Arc<dyn RegularFileOps>) -> Self {
         Self(ops)
     }
 
+    /// Returns the underlying regular-file operation object.
     pub fn inner(&self) -> &Arc<dyn RegularFileOps> {
         &self.0
     }
 
+    /// Downcasts the operation object to a concrete provider type.
     pub fn downcast<T: RegularFileOps>(self: &Arc<Self>) -> VfsResult<Arc<T>> {
         self.0
             .clone()
