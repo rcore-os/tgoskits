@@ -4,7 +4,7 @@ test-suit/starryos/qemu/system/affinity-bug-proc-status-affinity,test_proc_statu
 test-suit/starryos/qemu/system/affinity-bug-sched-affinity-migrate,bug-sched-affinity-migrate,部分替代并清理,getcpu01,当前任务设置亲和性后的执行CPU与NUMA节点,父进程修改正在运行子进程的亲和性；/proc/self/stat processor字段；跨任务迁移握手,四架构getcpu01各1项TPASS：CPU3/node0；定向QEMU及共同集生成通过,test(starry): migrate affinity placement checks to LTP
 test-suit/starryos/qemu/standard/system/process/bugfix-bug-sched-affinity-abi,bug-sched-affinity-abi,部分替代并清理,sched_getaffinity01,读取亲和性掩码及检查错误长度、坏地址和无效线程,超大长度、尾部不对齐、短缓冲区写入及sched_setaffinity的宽度组合,四架构定向QEMU检查对应LTP程序和TPASS门槛。最终x86_64完整system复核执行,test(starryos): migrate more process and syscall error probes to LTP
 test-suit/starryos/qemu/system/apk-curl-equivalence,apk-curl-equivalence,保留,,,,真实curl经宿主HTTP服务下载20MiB并验证SHA256，属于应用装配验证,
-test-suit/starryos/qemu/system/block-io-bench,block-io-bench,保留,,,,块I/O性能基准，不纳入syscall测试清理,
+test-suit/starryos/qemu/system/block-io-bench,block-io-bench,清理,,,,已迁至benchmarks/starry/block-io-bench，功能校验由block-io-smoke覆盖，清理功能套件旧版副本,fix(ci,starry): align fdatasync writeback semantics and clean legacy tests
 test-suit/starryos/qemu/system/block-io-smoke,block-io-smoke,保留,,,,CMake预置rootfs上的4KiB文件，验证实际块I/O写入、fsync及回读；保留硬件与文件系统装配证据,
 test-suit/starryos/qemu/system/bugfix-alarm-syscall,bugfix-alarm-syscall,部分替代并修复,alarm02 alarm05 alarm06,首次设置/取消剩余秒数、替换、SIGALRM交付及取消；纯算法回归保留Linux半秒取整边界,线程间共享及创建线程退出后的alarm交付；setitimer与alarm的系统级小数秒互操作不再由本项C回归保留,确定性单元及x86_64同一C回归先红后绿；完整57软件包std通过；101项clippy通过；四架构alarm02/05/06分别6/3/2 TPASS；共同集生成通过,test(starry): migrate alarm checks and fix remaining-time rounding
 test-suit/starryos/qemu/system/bugfix-bug-advisory-lock-dir,bug-advisory-lock-dir,无等效项清理,,,目录FD上的flock共享/排他/释放；同进程不同OFD间读锁可见；只读目录写记录锁EBADF,已完整读取原测试及LTP flock/fcntl目录条件；静态引用与差异检查通过；未新增运行覆盖,test(starry): remove unmatched directory advisory-lock regression
@@ -367,7 +367,7 @@ test-suit/starryos/qemu/system/test-case-task-isolation,test-case-task-isolation
 test-suit/starryos/qemu/system/test-case-task-isolation,test-case-task-isolation-2-verify,待审计,,,,,
 test-suit/starryos/qemu/system/test-cgroup-ns,test-cgroup-ns,待审计,,,,,
 test-suit/starryos/qemu/system/test-clone-files-race,test-clone-files-race,待审计,,,,,
-test-suit/starryos/qemu/system/test-clone-files-race-buddy-slab,test-clone-files-race-buddy-slab,待审计,,,,,
+test-suit/starryos/qemu/system/test-clone-files-race-buddy-slab,test-clone-files-race-buddy-slab,清理,,,,与test-clone-files-race共享同一源码和标准内核构建，属于旧buddy-slab分组历史遗留重复项,fix(ci,starry): align fdatasync writeback semantics and clean legacy tests
 test-suit/starryos/qemu/system/test-clone-fp-state,test-clone-fp-state,部分替代并清理,clone01、clone02,检查clone产生子进程及其退出，CLONE_FS共享文件系统状态,克隆后浮点与向量寄存器的状态和原线程的可见行为,四架构定向QEMU检查对应LTP程序和TPASS门槛。最终x86_64完整system复核执行,test(starryos): migrate more process and syscall error probes to LTP
 test-suit/starryos/qemu/system/test-close-range,test-close-range,部分替代并清理,close_range02,关闭区间两端的描述符，拒绝非法区间，验证CLOEXEC和UNSHARE,边界端点、exec后实际关闭及原测试其余描述符组合,四架构定向QEMU均通过。共同集生成器复核对应LTP用例及完成门槛,test(starryos): migrate more filesystem and process probes to LTP
 test-suit/starryos/qemu/system/test-concurrent-mmap,test-concurrent-mmap,部分替代并清理,mmap01、msync01、msync02,检查文件映射的访问内容，以及同步和失效后读回的数据,多个CPU同时对同一文件映射的各自区域写入，以及跨进程私有映射隔离,四架构定向QEMU或同树的PR #3172正式清单已逐项核对。最终x86_64完整system复核安装和运行,test(starryos): migrate more descriptor and memory probes to LTP

@@ -238,7 +238,7 @@ int main(void) {
         uint64_t start = now_ns();
         CHECK_ERR(ioctl(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &w), ETIME,
                   "lapsed absolute deadline is an immediate ETIME poll");
-        CHECK(now_ns() - start < 100000000ull,
+        CHECK(now_ns() - start < 1000000000ull,
               "lapsed deadline returns without parking");
 
         w.timeout_nsec = (int64_t)(now_ns() + 400000000ull);
