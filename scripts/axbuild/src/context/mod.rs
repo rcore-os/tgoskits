@@ -293,6 +293,16 @@ impl AppContext {
             },
             None,
         )?;
+        invocation.set_runtime_arch(if cargo.target.contains("riscv64") {
+            object::Architecture::Riscv64
+        } else if cargo.target.contains("aarch64") {
+            object::Architecture::Aarch64
+        } else {
+            anyhow::bail!(
+                "unsupported external QEMU target architecture: {}",
+                cargo.target
+            );
+        });
         let result =
             ostool_qemu::run_qemu(&mut invocation, &qemu, RunQemuOptions { dtb_dump: false }).await;
         drop(output_capture);

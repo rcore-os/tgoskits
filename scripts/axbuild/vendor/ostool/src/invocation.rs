@@ -120,6 +120,11 @@ impl Invocation {
         self.state.arch()
     }
 
+    /// Sets the runtime architecture when the boot image is supplied externally.
+    pub fn set_runtime_arch(&mut self, arch: Architecture) {
+        self.state.arch = Some(arch);
+    }
+
     pub(crate) fn build_dir(&self) -> PathBuf {
         self.options
             .build_dir()
