@@ -225,6 +225,40 @@ int main(void)
     check((msg.msg_flags & MSG_TRUNC) != 0,
           "zero-length recvmsg raises MSG_TRUNC");
 
+    /* 6. recvmmsg, the third receive entry point, follows the same rules as
+     * recvfrom/recvmsg: a torn copy reports EFAULT and consumes the
+     * datagram, and the next clean receive sees the following ack. */
+    check(send_ack_request(fd, 10), "queue ack 10 for the recvmmsg torn copy");
+    struct mmsghdr mmsg;
+    struct iovec miov[2];
+    miov[0].iov_base = area + page - 2;
+    miov[0].iov_len = 2;
+    miov[1].iov_base = area + page;
+    miov[1].iov_len = 64;
+    memset(&mmsg, 0, sizeof(mmsg));
+    mmsg.msg_hdr.msg_iov = miov;
+    mmsg.msg_hdr.msg_iovlen = 2;
+    errno = 0;
+    ret = recvmmsg(fd, &mmsg, 1, 0, NULL);
+    check(ret == -1 && errno == EFAULT,
+          "recvmmsg torn copy reports -1/EFAULT");
+    check(send_ack_request(fd, 11), "queue ack 11 after the recvmmsg torn copy");
+    char clean[512];
+    struct iovec clean_iov;
+    clean_iov.iov_base = clean;
+    clean_iov.iov_len = sizeof(clean);
+    memset(&mmsg, 0, sizeof(mmsg));
+    mmsg.msg_hdr.msg_iov = &clean_iov;
+    mmsg.msg_hdr.msg_iovlen = 1;
+    ret = recvmmsg(fd, &mmsg, 1, 0, NULL);
+    check(ret == 1, "recvmmsg clean receive returns one datagram");
+    if (ret == 1) {
+        struct nlmsghdr_local clean_header;
+        memcpy(&clean_header, clean, sizeof(clean_header));
+        check(clean_header.nlmsg_seq == 11,
+              "recvmmsg datagram is consumed, not replayed");
+    }
+
     close(fd);
     printf("RESULT: %d passed / %d failed\n", passed, failed);
     if (failed == 0) {

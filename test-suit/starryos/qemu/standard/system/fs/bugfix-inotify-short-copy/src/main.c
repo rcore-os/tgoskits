@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 static int fail(const char *what, long got, int err)
@@ -87,6 +88,57 @@ int main(void)
                     got_err);
     if (!name || strcmp(name, "bbb") != 0)
         return fail("replayed/wrong event name", events, 0);
+
+    // The vectored entry point (readv) follows the same rule: an iovec
+    // straddling into the PROT_NONE page tears the copy, reports -1/EFAULT
+    // and consumes the faulting event (Linux inotify_read uses one copy
+    // path for both entries).
+    char f3[512], f4[512];
+    snprintf(f3, sizeof f3, "%s/ccc", dir);
+    snprintf(f4, sizeof f4, "%s/ddd", dir);
+    int c3 = open(f3, O_CREAT | O_WRONLY, 0600);
+    int c4 = open(f4, O_CREAT | O_WRONLY, 0600);
+    if (c3 < 0 || c4 < 0)
+        return fail("create", -1, errno);
+    close(c3);
+    close(c4);
+
+    struct iovec iov[2];
+    iov[0].iov_base = area + page - 2;
+    iov[0].iov_len = 2;
+    iov[1].iov_base = area + page;
+    iov[1].iov_len = 4096;
+    errno = 0;
+    ret = readv(fd, iov, 2);
+    ret_err = errno;
+    if (ret != -1 || ret_err != EFAULT)
+        return fail("torn readv event must report -1/EFAULT", ret, ret_err);
+
+    char buf2[4096];
+    struct iovec clean_iov;
+    clean_iov.iov_base = buf2;
+    clean_iov.iov_len = sizeof buf2;
+    errno = 0;
+    got = readv(fd, &clean_iov, 1);
+    got_err = errno;
+    if (got < (ssize_t)sizeof(struct inotify_event))
+        return fail("readv retry must deliver the next event", got, got_err);
+
+    events = 0;
+    name = NULL;
+    for (ssize_t off = 0; off + (ssize_t)sizeof(struct inotify_event) <= got;) {
+        const struct inotify_event *ev =
+            (const struct inotify_event *)(buf2 + off);
+        events++;
+        if (ev->len > 0)
+            name = ev->name;
+        off += (ssize_t)sizeof(struct inotify_event) + ev->len;
+    }
+    if (events != 1)
+        return fail("readv retry must deliver exactly 1 event (no replay)",
+                    events, got_err);
+    if (!name || strcmp(name, "ddd") != 0)
+        return fail("readv replayed/wrong event name", events, 0);
 
     puts("bugfix-inotify-short-copy: PASS");
     return EXIT_SUCCESS;

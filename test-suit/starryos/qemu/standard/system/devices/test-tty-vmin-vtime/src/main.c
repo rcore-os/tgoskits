@@ -38,6 +38,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/epoll.h>
+#include <sys/select.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -1471,6 +1473,83 @@ int main(void)
             snprintf(detail, sizeof detail, "poll=%d revents=%#x", pr,
                      pfd.revents);
             check("vmin5_vtime0_poll_waits_for_vmin", pr == 0, detail);
+        }
+    }
+
+    // 20b. The same VMIN threshold is honored through the select() mux
+    //      entry point: one byte below VMIN=5 must not report readability,
+    //      and satisfaction of VMIN must.
+    drain();
+    {
+        if (set_cc(5, 0) != 0) {
+            check("vmin5_vtime0_select_waits_for_vmin", 0, "tcsetattr failed");
+        } else if (write(master_fd, "Q", 1) != 1) {
+            check("vmin5_vtime0_select_waits_for_vmin", 0,
+                  "master write failed");
+        } else {
+            usleep(100 * 1000);
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(slave_fd, &rfds);
+            struct timeval tv = {0, 300 * 1000};
+            int sr = select(slave_fd + 1, &rfds, NULL, NULL, &tv);
+            char detail[96];
+            snprintf(detail, sizeof detail, "select=%d", sr);
+            check("vmin5_vtime0_select_waits_for_vmin", sr == 0, detail);
+            if (write(master_fd, "WXYZ", 4) == 4) {
+                usleep(100 * 1000);
+                FD_ZERO(&rfds);
+                FD_SET(slave_fd, &rfds);
+                tv.tv_sec = 0;
+                tv.tv_usec = 300 * 1000;
+                sr = select(slave_fd + 1, &rfds, NULL, NULL, &tv);
+                snprintf(detail, sizeof detail, "select-full=%d", sr);
+                check("vmin5_vtime0_select_ready_at_vmin", sr == 1, detail);
+            } else {
+                check("vmin5_vtime0_select_ready_at_vmin", 0,
+                      "master write failed");
+            }
+        }
+    }
+
+    // 20c. The epoll() mux entry point sees the same threshold.
+    drain();
+    {
+        if (set_cc(5, 0) != 0) {
+            check("vmin5_vtime0_epoll_waits_for_vmin", 0, "tcsetattr failed");
+        } else if (write(master_fd, "Q", 1) != 1) {
+            check("vmin5_vtime0_epoll_waits_for_vmin", 0,
+                  "master write failed");
+        } else {
+            usleep(100 * 1000);
+            int ep = epoll_create1(0);
+            struct epoll_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.events = EPOLLIN;
+            ev.data.fd = slave_fd;
+            int added =
+                ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, slave_fd, &ev) == 0;
+            int er = -1;
+            if (added) {
+                struct epoll_event out;
+                er = epoll_wait(ep, &out, 1, 300);
+            }
+            char detail[96];
+            snprintf(detail, sizeof detail, "epoll=%d added=%d", er, added);
+            check("vmin5_vtime0_epoll_waits_for_vmin", added && er == 0, detail);
+            if (added && write(master_fd, "WXYZ", 4) == 4) {
+                usleep(100 * 1000);
+                struct epoll_event out;
+                er = epoll_wait(ep, &out, 1, 300);
+                snprintf(detail, sizeof detail, "epoll-full=%d", er);
+                check("vmin5_vtime0_epoll_ready_at_vmin", er == 1, detail);
+            } else {
+                check("vmin5_vtime0_epoll_ready_at_vmin", 0,
+                      "epoll setup or master write failed");
+            }
+            if (ep >= 0) {
+                close(ep);
+            }
         }
     }
 
