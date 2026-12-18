@@ -80,6 +80,14 @@ impl OpenedFileIo for FileNode {
         self.inner().write_at(buf, offset)
     }
 
+    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        self.inner().append(buf)
+    }
+
+    fn set_len(&self, len: u64) -> VfsResult<()> {
+        self.inner().set_len(len)
+    }
+
     fn sync(&self, data_only: bool) -> VfsResult<()> {
         self.inner().sync(data_only)
     }
