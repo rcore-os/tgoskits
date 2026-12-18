@@ -30,7 +30,10 @@ impl ModelProtocol for AnthProtocol {
                 req.method
             ));
         }
-        if !req.path.starts_with("/v1/messages") {
+        // The request target includes the query string; the endpoint must be
+        // exactly `/v1/messages` so a typo like `/v1/messages-typo` or a
+        // nested path cannot masquerade as the contract route.
+        if req.path.split('?').next() != Some("/v1/messages") {
             return Err(format!(
                 "anthropic protocol requires path /v1/messages, got {}",
                 req.path
