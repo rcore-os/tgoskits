@@ -64,7 +64,8 @@ mod toolchain;
 mod wrappers;
 
 pub(crate) use c::{
-    case_c_source_dir, prepare_c_case_assets_sync, prepare_c_case_overlay_sync, prepare_host_assets,
+    c_toolchain_rootfs, case_c_source_dir, prepare_c_case_assets_sync, prepare_c_case_overlay_sync,
+    prepare_host_assets,
 };
 use c::{
     case_rust_prebuild_script_path, grouped_c_root_project_path,

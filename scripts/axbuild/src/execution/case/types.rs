@@ -223,6 +223,10 @@ impl CasePipeline {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CaseAssetLayout {
+    pub(crate) workspace_root: PathBuf,
+    /// Raw Cargo target directory (`--target-dir`), used to resolve managed
+    /// image storage (extract dir) independently of the per-target layout.
+    pub(crate) target_dir: PathBuf,
     pub(crate) work_dir: PathBuf,
     pub(crate) run_dir: PathBuf,
     /// Per-run inputs shared by the rootfs cache key and CMake configure step.
