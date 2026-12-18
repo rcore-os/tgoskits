@@ -1,8 +1,14 @@
+//! DMA capability lookup and installation for block devices.
+
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use ax_lazyinit::OnceLock;
 use dma_api::{DeviceDma, DmaDeviceInfo, DmaDomainId, DmaError, DmaOp};
 
+/// Resolves requested DMA metadata to a device-bound DMA endpoint.
+///
+/// Implementations return an error when the requested domain or metadata cannot
+/// be served by the OS-managed DMA backend.
 pub type DmaDeviceResolver = fn(DmaDeviceInfo) -> Result<DeviceDma, DmaError>;
 
 static DMA_OP: OnceLock<&'static dyn DmaOp> = OnceLock::new();
@@ -38,15 +44,21 @@ pub fn dma_device(info: DmaDeviceInfo) -> Result<DeviceDma, DmaError> {
     Ok(DeviceDma::new(info, op))
 }
 
+/// Installs the fallback DMA operation implementation for standalone use.
+///
+/// Only the first installed operation is retained. Installing an operation
+/// also marks DMA operations as available to [`has_dma_op`].
 pub fn install_dma_op(op: &'static dyn DmaOp) {
     DMA_OP.call_once(|| op);
     DMA_READY.store(true, Ordering::Release);
 }
 
+/// Returns the installed fallback DMA operation implementation, if any.
 pub fn dma_op() -> Option<&'static dyn DmaOp> {
     DMA_OP.get().copied()
 }
 
+/// Returns whether a fallback DMA operation implementation has been installed.
 pub fn has_dma_op() -> bool {
     DMA_READY.load(Ordering::Acquire)
 }

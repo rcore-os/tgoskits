@@ -10,13 +10,20 @@ use crate::types::IrqWork;
 pub const IRQ_WORK_PENDING: u32 = 0x01;
 /// Set while the callback is executing, or about to.
 pub const IRQ_WORK_BUSY: u32 = 0x02;
+/// Requests lazy dispatch that waits for the next scheduler tick instead of
+/// sending an immediate IPI.
 pub const IRQ_WORK_LAZY: u32 = 0x04;
+/// Marks the work item for hard-IRQ context in PREEMPT_RT configurations.
 pub const IRQ_WORK_HARD_IRQ: u32 = 0x08;
 /// Bits taken together when a node is claimed for queueing.
 pub const IRQ_WORK_CLAIMED: u32 = IRQ_WORK_PENDING | IRQ_WORK_BUSY;
 
 /// Types that can designate an [`IrqWork`] slot.
 pub trait IrqWorkPtr {
+    /// Converts this pointer or reference into a raw [`IrqWork`] pointer.
+    ///
+    /// The result may be null for a raw pointer and becomes invalid once a
+    /// borrowed source reference expires.
     fn irq_work_ptr(self) -> *mut IrqWork;
 }
 

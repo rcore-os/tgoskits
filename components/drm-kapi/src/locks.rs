@@ -31,14 +31,21 @@ use crate::{
 /// Provider callbacks must preserve nesting and restore the saved IRQ state
 /// exactly; LinuxKPI does not emulate scheduler or interrupt state.
 pub struct LockContextOps {
+    /// Enters a non-preemptible section, increasing the provider's nesting count.
     pub preempt_disable: fn(),
+    /// Leaves a matching preempt-disabled section.
     pub preempt_enable: fn(),
+    /// Disables local interrupts and returns the opaque state required to
+    /// restore them.
     pub irq_save_disable: fn() -> c_ulong,
     /// # Safety
     /// `flags` must be returned by the matching save callback on this CPU.
     pub irq_restore: unsafe fn(flags: c_ulong),
+    /// Disables local interrupt delivery without saving prior state.
     pub irq_disable: fn(),
+    /// Enables local interrupt delivery.
     pub irq_enable: fn(),
+    /// Returns whether local interrupt delivery is currently disabled.
     pub irqs_disabled: fn() -> bool,
 }
 
@@ -78,6 +85,10 @@ fn lock_context() -> &'static LockContextOps {
 pub struct NoPreempt;
 
 impl NoPreempt {
+    /// Disables preemption until the guard is dropped.
+    ///
+    /// # Panics
+    /// Panics if no lock-context provider has been installed.
     pub fn new() -> Self {
         preempt_disable();
         Self
@@ -100,6 +111,10 @@ impl Drop for NoPreempt {
 pub struct NoPreemptIrqSave(c_ulong);
 
 impl NoPreemptIrqSave {
+    /// Saves and disables local interrupts and disables preemption.
+    ///
+    /// Dropping the guard restores the saved interrupt state and then enables
+    /// preemption. Panics if no lock-context provider has been installed.
     pub fn new() -> Self {
         let flags = irq_save_flags();
         preempt_disable();
@@ -152,11 +167,18 @@ fn irq_restore_flags(flags: c_ulong) {
 }
 
 #[inline]
+/// Disables preemption on the current CPU or task.
+///
+/// Each call must be balanced by [`preempt_enable`]. Panics if no lock-context
+/// provider has been installed.
 pub fn preempt_disable() {
     (lock_context().preempt_disable)();
 }
 
 #[inline]
+/// Re-enables preemption after a matching [`preempt_disable`] call.
+///
+/// Panics if no lock-context provider has been installed.
 pub fn preempt_enable() {
     (lock_context().preempt_enable)();
 }

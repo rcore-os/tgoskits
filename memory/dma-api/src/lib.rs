@@ -1,3 +1,11 @@
+//! Portable DMA ownership, allocation, and mapping primitives for device
+//! drivers.
+//!
+//! The crate separates coherent descriptor memory, device-address-contiguous
+//! owned buffers, and temporary streaming mappings so drivers can express CPU
+//! and device ownership transfers without depending on an OS-specific DMA
+//! implementation.
+
 #![cfg_attr(target_os = "none", no_std)]
 #![doc = include_str!("../README.md")]
 
@@ -25,6 +33,12 @@ pub use pool::*;
 pub use streaming::*;
 
 #[derive(Clone)]
+/// Device-scoped DMA capability that combines immutable device metadata with
+/// a backend implementing [`DmaOp`].
+///
+/// Cloning shares the backend and address domain. All buffers allocated or
+/// mapped through the capability are validated against both the device
+/// constraints and the backend's reported address domain.
 pub struct DeviceDma {
     backend: DmaBackend,
     info: DmaDeviceInfo,
@@ -70,6 +84,11 @@ impl DeviceDma {
         }
     }
 
+    /// Returns a cloned capability whose allocations and mappings must also
+    /// satisfy `constraints`.
+    ///
+    /// The backend and address domain are shared with this capability; only
+    /// the device-specific address and segment constraints are replaced.
     pub fn with_constraints(&self, constraints: DmaConstraints) -> Self {
         Self {
             backend: self.backend.clone(),
@@ -77,10 +96,12 @@ impl DeviceDma {
         }
     }
 
+    /// Returns the immutable device metadata bound to this capability.
     pub const fn info(&self) -> DmaDeviceInfo {
         self.info
     }
 
+    /// Returns the backend's allocation page size in bytes.
     pub fn page_size(&self) -> usize {
         self.op().page_size()
     }
@@ -232,10 +253,21 @@ impl DeviceDma {
             .sync_map_for_cpu(handle, offset, size, direction, self.info.coherency());
     }
 
+    /// Allocates a zero-initialized coherent array of `len` values of `T`.
+    ///
+    /// The returned array uses `T`'s natural alignment. Coherent memory is
+    /// intended for descriptor rings and other shared control structures;
+    /// ordering before device submission remains the driver's responsibility.
     pub fn coherent_array_zero<T: DmaPod>(&self, len: usize) -> Result<CoherentArray<T>, DmaError> {
         CoherentArray::new_zero(self, len)
     }
 
+    /// Allocates a zero-initialized coherent array of `len` values of `T` with
+    /// at least `align` bytes of base alignment.
+    ///
+    /// The effective alignment is the greater of `align` and `align_of::<T>()`.
+    /// Returns an error if the layout is invalid, the allocation fails, or the
+    /// backend returns an address that violates the device constraints.
     pub fn coherent_array_zero_with_align<T: DmaPod>(
         &self,
         len: usize,
@@ -244,6 +276,13 @@ impl DeviceDma {
         CoherentArray::new_zero_with_align(self, len, align)
     }
 
+    /// Allocates a zero-initialized device-address-contiguous array of `len`
+    /// values of `T` for transfers in `direction`.
+    ///
+    /// The CPU mapping is normal memory, so callers use the explicit
+    /// `prepare_for_device` and `complete_for_cpu` operations, or the
+    /// higher-level `*_for_device` and `*_from_device` helpers, to transfer
+    /// ownership on non-coherent platforms.
     pub fn contiguous_array_zero<T: DmaPod>(
         &self,
         len: usize,
@@ -252,6 +291,10 @@ impl DeviceDma {
         ContiguousArray::new_zero(self, len, direction)
     }
 
+    /// Allocates a zero-initialized contiguous array with at least `align`
+    /// bytes of base alignment for transfers in `direction`.
+    ///
+    /// The effective alignment is the greater of `align` and `align_of::<T>()`.
     pub fn contiguous_array_zero_with_align<T: DmaPod>(
         &self,
         len: usize,
@@ -261,10 +304,14 @@ impl DeviceDma {
         ContiguousArray::new_zero_with_align(self, len, align, direction)
     }
 
+    /// Allocates a zero-initialized coherent value of `T` using its natural
+    /// alignment.
     pub fn coherent_box_zero<T: DmaPod>(&self) -> Result<CoherentBox<T>, DmaError> {
         CoherentBox::new_zero(self)
     }
 
+    /// Allocates a zero-initialized coherent value of `T` with at least
+    /// `align` bytes of base alignment.
     pub fn coherent_box_zero_with_align<T: DmaPod>(
         &self,
         align: usize,
@@ -272,6 +319,8 @@ impl DeviceDma {
         CoherentBox::new_zero_with_align(self, align)
     }
 
+    /// Allocates one zero-initialized contiguous value of `T` for transfers in
+    /// `direction`, using `T`'s natural alignment.
     pub fn contiguous_box_zero<T: DmaPod>(
         &self,
         direction: DmaDirection,
@@ -279,6 +328,8 @@ impl DeviceDma {
         ContiguousBox::new_zero(self, direction)
     }
 
+    /// Allocates one zero-initialized contiguous value of `T` with at least
+    /// `align` bytes of base alignment for transfers in `direction`.
     pub fn contiguous_box_zero_with_align<T: DmaPod>(
         &self,
         align: usize,
@@ -287,6 +338,12 @@ impl DeviceDma {
         ContiguousBox::new_zero_with_align(self, align, direction)
     }
 
+    /// Maps a borrowed slice for streaming DMA without preparing its contents
+    /// for device access.
+    ///
+    /// The returned mapping holds the exclusive borrow until it is unmapped or
+    /// dropped. Call [`StreamingMap::prepare_for_device`] or use
+    /// [`Self::map_streaming_slice_for_device`] before submitting the buffer.
     pub fn map_streaming_slice<'a, T: DmaPod>(
         &self,
         buff: &'a mut [T],
@@ -296,6 +353,12 @@ impl DeviceDma {
         StreamingMap::map(self, buff, align, direction)
     }
 
+    /// Maps a borrowed slice for streaming DMA and immediately prepares its
+    /// full byte range for device access.
+    ///
+    /// The returned mapping owns the exclusive borrow and performs cache and
+    /// bounce maintenance according to `T`, `align`, `direction`, and the
+    /// device coherency property.
     pub fn map_streaming_slice_for_device<'a, T: DmaPod>(
         &self,
         buff: &'a mut [T],
@@ -330,6 +393,11 @@ impl DeviceDma {
     }
 
     #[cfg(feature = "pool")]
+    /// Creates a pool that recycles contiguous byte buffers matching `layout`,
+    /// `direction`, and the device constraints.
+    ///
+    /// Up to `cap` buffers are preallocated; allocation failures during
+    /// preallocation are ignored so the pool can still serve later requests.
     pub fn contiguous_buffer_pool(
         &self,
         layout: core::alloc::Layout,

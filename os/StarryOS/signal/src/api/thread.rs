@@ -101,10 +101,19 @@ impl Drop for ThreadSignalManager {
 }
 
 impl ThreadSignalManager {
+    /// Creates a thread signal manager with an initially empty blocked set.
+    ///
+    /// Returns an error if the manager allocation fails or the thread cannot
+    /// be registered with `proc`.
     pub fn new(tid: u32, proc: Arc<ProcessSignalManager>) -> SignalResult<Arc<Self>> {
         Self::new_with_blocked(tid, proc, SignalSet::default())
     }
 
+    /// Creates a thread signal manager with the supplied initial blocked set.
+    ///
+    /// The set is stored as supplied; callers should exclude `SIGKILL` and
+    /// `SIGSTOP`, which cannot be blocked. Returns an error if allocation or
+    /// process registration fails.
     pub fn new_with_blocked(
         tid: u32,
         proc: Arc<ProcessSignalManager>,
@@ -183,6 +192,7 @@ impl ThreadSignalManager {
         self.proc.dequeue_signal(mask)
     }
 
+    /// Returns the process-level signal manager shared by this thread.
     pub fn process(&self) -> &Arc<ProcessSignalManager> {
         &self.proc
     }
@@ -729,6 +739,8 @@ impl ThreadSignalManager {
         *self.stack.lock_irqsave() = stack.without_runtime_flags();
     }
 
+    /// Returns whether one or more signal handlers are currently executing on
+    /// the alternate signal stack.
     pub fn stack_active(&self) -> bool {
         *self.stack_active_depth.lock_irqsave() > 0
     }

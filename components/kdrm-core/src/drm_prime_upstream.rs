@@ -53,57 +53,100 @@ unsafe extern "C" {
 }
 
 #[repr(C)]
+/// Callback table for dma-buf exporter operations.
 pub struct DmaBufOps {
+    /// Attach a device to the buffer; returns zero or a negative errno.
     pub attach: Option<unsafe extern "C" fn(*mut DmaBuf, *mut DmaBufAttachment) -> c_int>,
+    /// Detach a device previously attached with `attach`.
     pub detach: Option<unsafe extern "C" fn(*mut DmaBuf, *mut DmaBufAttachment)>,
+    /// Pin imported memory for the attachment; returns zero or a negative errno.
     pub pin: Option<unsafe extern "C" fn(*mut DmaBufAttachment) -> c_int>,
+    /// Undo a successful `pin` operation.
     pub unpin: Option<unsafe extern "C" fn(*mut DmaBufAttachment)>,
+    /// Map the attachment for DMA in the requested direction and return its SG table.
     pub map_dma_buf: Option<unsafe extern "C" fn(*mut DmaBufAttachment, c_int) -> *mut SgTable>,
+    /// Unmap an SG table previously returned by `map_dma_buf`.
     pub unmap_dma_buf: Option<unsafe extern "C" fn(*mut DmaBufAttachment, *mut SgTable, c_int)>,
+    /// Release exporter resources when the final dma-buf reference is dropped.
     pub release: Option<unsafe extern "C" fn(*mut DmaBuf)>,
+    /// Prepare caches for CPU access in the requested direction; returns zero or an errno.
     pub begin_cpu_access: Option<unsafe extern "C" fn(*mut DmaBuf, c_int) -> c_int>,
+    /// Complete CPU access and restore device cache coherency.
     pub end_cpu_access: Option<unsafe extern "C" fn(*mut DmaBuf, c_int) -> c_int>,
+    /// Map the buffer into a userspace VMA; returns zero or a negative errno.
     pub mmap: Option<unsafe extern "C" fn(*mut DmaBuf, *mut c_void) -> c_int>,
+    /// Map the buffer into kernel virtual address space; returns zero or an errno.
     pub vmap: Option<unsafe extern "C" fn(*mut DmaBuf, *mut c_void) -> c_int>,
+    /// Unmap a kernel virtual mapping created by `vmap`.
     pub vunmap: Option<unsafe extern "C" fn(*mut DmaBuf, *mut c_void)>,
 }
 
 #[repr(C)]
+/// Shared dma-buf object exported for cross-device buffer sharing.
 pub struct DmaBuf {
+    /// Buffer size in bytes.
     pub size: usize,
+    /// Anonymous file backing the dma-buf lifetime.
     pub file: *mut File,
+    /// List of device attachments linked through `DmaBufAttachment::node`.
     pub attachments: ListHead,
+    /// Exporter operation table supplied at export time.
     pub ops: *const DmaBufOps,
+    /// Number of active kernel virtual mappings created by `vmap`.
     pub vmapping_counter: u32,
+    /// ABI padding after `vmapping_counter`.
     pub _vmapping_pad: u32,
+    /// Kernel virtual mapping metadata, valid while `vmapping_counter > 0`.
     pub vmap_ptr: IosysMap,
+    /// Exporter name string supplied at export time.
     pub exp_name: *const c_char,
+    /// Current diagnostic name for the buffer.
     pub name: *const c_char,
+    /// Spinlock protecting updates to `name`.
     pub name_lock: Spinlock,
+    /// ABI padding after `name_lock`.
     pub _name_lock_pad: u32,
+    /// Opaque owner pointer used for lifetime and unload coordination.
     pub owner: *mut c_void,
+    /// Intrusive node linking the buffer into the global dma-buf list.
     pub list_node: ListHead,
+    /// Exporter-private data; GEM exports store their object pointer here.
     pub r#priv: *mut c_void,
+    /// Reservation object carrying implicit synchronization fences.
     pub resv: *mut DmaResv,
 }
 
 #[repr(C)]
+/// Device-specific attachment record for an imported dma-buf.
 pub struct DmaBufAttachment {
+    /// dma-buf being attached.
     pub dmabuf: *mut DmaBuf,
+    /// Importer device pointer.
     pub dev: *mut c_void,
+    /// Intrusive list node in `dmabuf.attachments`.
     pub node: ListHead,
+    /// Scatter-gather table for the current DMA mapping, or null.
     pub sg_table: *mut SgTable,
+    /// Importer-private attachment state.
     pub r#priv: *mut c_void,
 }
 
 #[repr(C)]
+/// Parameters describing a dma-buf to be created by `dma_buf_export`.
 pub struct DmaBufExportInfo {
+    /// Exporter name string used in diagnostics.
     pub exp_name: *const c_char,
+    /// Opaque owner pointer for lifetime and unload coordination.
     pub owner: *mut c_void,
+    /// Exporter operation table for the new buffer.
     pub ops: *const DmaBufOps,
+    /// Exported buffer size in bytes.
     pub size: usize,
+    /// Creation flags for the exported dma-buf.
     pub flags: c_int,
+    /// Reservation object to associate with the buffer.
     pub resv: *mut DmaResv,
+    /// Exporter-private pointer stored in the new dma-buf.
     pub r#priv: *mut c_void,
 }
 
@@ -119,6 +162,7 @@ const _: () = {
     assert!(core::mem::size_of::<DmaBufExportInfo>() == 56);
 };
 
+/// dma-buf operation table used when exporting DRM GEM objects through PRIME.
 pub static DRM_GEM_PRIME_DMABUF_OPS: DmaBufOps = DmaBufOps {
     attach: Some(drm_gem_map_attach),
     detach: Some(drm_gem_map_detach),

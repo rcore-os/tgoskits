@@ -10,23 +10,38 @@
 use core::mem::size_of;
 
 #[repr(C)]
+/// Per-plane format geometry shared by bytes-per-pixel and block descriptions.
 pub union DrmFormatInfoAnon6 {
+    /// Bytes per pixel for each of the up to four planes.
     pub cpp: [u8; 4],
+    /// Characters per block for each plane of a block-based format.
     pub char_per_block: [u8; 4],
 }
 
 #[repr(C)]
+/// Static metadata describing a DRM fourcc pixel format.
 pub struct DrmFormatInfo {
+    /// Fourcc format code (`DRM_FORMAT_*`).
     pub format: u32,
+    /// Color depth in bits per pixel.
     pub depth: u8,
+    /// Number of memory planes, from one through four.
     pub num_planes: u8,
+    /// Per-plane bytes-per-pixel or characters-per-block values.
     pub _anon_6: DrmFormatInfoAnon6,
+    /// Horizontal block size in pixels for each plane; one for linear formats.
     pub block_w: [u8; 4],
+    /// Vertical block size in pixels for each plane; one for linear formats.
     pub block_h: [u8; 4],
+    /// Horizontal chroma subsampling factor, or one for non-subsampled formats.
     pub hsub: u8,
+    /// Vertical chroma subsampling factor, or one for non-subsampled formats.
     pub vsub: u8,
+    /// Whether the format carries an alpha channel.
     pub has_alpha: bool,
+    /// Whether pixels use YCbCr rather than RGB color encoding.
     pub is_yuv: bool,
+    /// Whether pixel values index a palette instead of encoding color directly.
     pub is_color_indexed: bool,
 }
 

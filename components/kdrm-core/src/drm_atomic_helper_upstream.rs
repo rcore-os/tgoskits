@@ -37,31 +37,53 @@ use crate::{
 };
 
 #[repr(C)]
+/// Per-plane color-operation object in a DRM color pipeline.
 pub struct DrmColorop {
+    /// DRM device that owns this color operation.
     pub dev: *mut DrmDevice,
+    /// Intrusive list node linking the operation into the device colorop list.
     pub head: ListHead,
+    /// Zero-based position of this operation in its color pipeline.
     pub index: u32,
+    /// ABI padding between `index` and the embedded mode object.
     pub _pad: u32,
+    /// Embedded mode object carrying the color operation's ID and attributes.
     pub base: crate::drm_mode_object_types::DrmModeObject,
+    /// Plane that uses this color operation.
     pub plane: *mut DrmPlane,
+    /// Current atomic state for this color operation.
     pub state: *mut DrmColoropState,
 }
 #[repr(C)]
+/// Atomic state snapshot for a [`DrmColorop`].
 pub struct DrmColoropState {
+    /// Color operation to which this state belongs.
     pub colorop: *mut DrmColorop,
+    /// Whether this operation is bypassed in the current state.
     pub bypass: bool,
+    /// Selected 1D curve type for the operation.
     pub curve_1d_type: u32,
+    /// Operation-specific unsigned multiplier value.
     pub multiplier: u64,
+    /// LUT or curve data blob used by the operation, or null.
     pub data: *mut DrmPropertyBlob,
+    /// Interpolation mode used for 1D LUT sampling.
     pub lut1d_interpolation: u32,
+    /// Interpolation mode used for 3D LUT sampling.
     pub lut3d_interpolation: u32,
+    /// Atomic commit responsible for destroying this state; null for the live object state.
     pub state: *mut DrmAtomicCommit,
 }
 
+/// Flag for `drm_atomic_helper_commit_planes` to update active planes only.
 pub const DRM_PLANE_COMMIT_ACTIVE_ONLY: u32 = 1 << 0;
+/// Flag to skip plane disable callbacks when the plane's CRTC is undergoing a modeset.
 pub const DRM_PLANE_COMMIT_NO_DISABLE_AFTER_MODESET: u32 = 1 << 1;
+/// DPMS state value selecting normal display operation.
 pub const DRM_MODE_DPMS_ON: i32 = 0;
+/// DPMS state value selecting display power-off.
 pub const DRM_MODE_DPMS_OFF: i32 = 3;
+/// Page-flip flag requesting an asynchronous flip without vblank waiting.
 pub const DRM_MODE_PAGE_FLIP_ASYNC: u32 = 0x02;
 
 /// # Safety

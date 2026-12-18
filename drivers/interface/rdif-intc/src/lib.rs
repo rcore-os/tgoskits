@@ -1,3 +1,5 @@
+//! Interrupt controller driver interface for FDT and ACPI interrupt translation.
+
 #![no_std]
 
 extern crate alloc;
@@ -11,17 +13,22 @@ pub use rdif_base::{
     irq::{AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, IrqConfig, Trigger},
 };
 
+/// Resolved interrupt identifier and optional controller-specific trigger.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IrqTranslation {
+    /// Global interrupt identifier in the controller's IRQ domain.
     pub id: IrqId,
+    /// Trigger configuration resolved from firmware, if specified.
     pub trigger: Option<Trigger>,
 }
 
 impl IrqTranslation {
+    /// Creates a translation without an explicit trigger.
     pub const fn new(id: IrqId) -> Self {
         Self { id, trigger: None }
     }
 
+    /// Creates a translation with an explicit trigger configuration.
     pub const fn with_trigger(id: IrqId, trigger: Trigger) -> Self {
         Self {
             id,
@@ -29,6 +36,7 @@ impl IrqTranslation {
         }
     }
 
+    /// Combines `domain` with a controller-local translation.
     pub const fn from_controller(
         domain: IrqDomainId,
         translation: ControllerIrqTranslation,
@@ -40,13 +48,17 @@ impl IrqTranslation {
     }
 }
 
+/// Controller-local hardware interrupt and optional trigger.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ControllerIrqTranslation {
+    /// Hardware interrupt number local to the controller.
     pub hwirq: HwIrq,
+    /// Trigger configuration resolved from firmware, if specified.
     pub trigger: Option<Trigger>,
 }
 
 impl ControllerIrqTranslation {
+    /// Creates a translation without an explicit trigger.
     pub const fn new(hwirq: HwIrq) -> Self {
         Self {
             hwirq,
@@ -54,6 +66,7 @@ impl ControllerIrqTranslation {
         }
     }
 
+    /// Creates a translation with an explicit trigger configuration.
     pub const fn with_trigger(hwirq: HwIrq, trigger: Trigger) -> Self {
         Self {
             hwirq,
@@ -62,23 +75,36 @@ impl ControllerIrqTranslation {
     }
 }
 
+/// Interrupt controller operations for firmware translation and configuration.
 pub trait Interface: DriverGeneric {
+    /// Translates an FDT interrupt-specifier property into a controller-local
+    /// hardware interrupt.
+    ///
+    /// The default implementation returns [`IrqError::Unsupported`].
     fn translate_fdt(&self, _irq_prop: &[u32]) -> Result<ControllerIrqTranslation, IrqError> {
         Err(IrqError::Unsupported)
     }
 
+    /// Reports whether this controller can own the ACPI GSI described by `route`.
     fn supports_acpi_gsi(&self, _route: &AcpiGsiRoute) -> bool {
         false
     }
 
+    /// Translates an ACPI GSI route into a controller-local hardware interrupt.
+    ///
+    /// The default implementation returns [`IrqError::Unsupported`].
     fn translate_acpi(&self, _route: &AcpiGsiRoute) -> Result<ControllerIrqTranslation, IrqError> {
         Err(IrqError::Unsupported)
     }
 
+    /// Applies trigger and routing configuration for `translation`.
     fn configure(&mut self, _translation: &IrqTranslation) -> Result<(), IrqError> {
         Ok(())
     }
 
+    /// Applies ACPI-specific configuration for `translation` and `route`.
+    ///
+    /// The default implementation delegates to [`Self::configure`].
     fn configure_acpi(
         &mut self,
         translation: &IrqTranslation,
@@ -87,17 +113,22 @@ pub trait Interface: DriverGeneric {
         self.configure(translation)
     }
 
+    /// Enables or disables delivery of hardware interrupt `hwirq`.
+    ///
+    /// The default implementation returns [`IrqError::Unsupported`].
     fn set_enabled(&mut self, _hwirq: HwIrq, _enabled: bool) -> Result<(), IrqError> {
         Err(IrqError::Unsupported)
     }
 }
 
+/// Type-erased interrupt controller bound to one IRQ domain.
 pub struct Intc {
     domain: IrqDomainId,
     inner: Box<dyn Interface>,
 }
 
 impl Intc {
+    /// Creates a controller wrapper in `domain` around `driver`.
     pub fn new<T: Interface>(domain: IrqDomainId, driver: T) -> Self {
         Self {
             domain,
@@ -105,26 +136,35 @@ impl Intc {
         }
     }
 
+    /// Returns the IRQ domain owned by this controller.
     pub const fn domain(&self) -> IrqDomainId {
         self.domain
     }
 
+    /// Translates an FDT interrupt property and attaches this controller's IRQ
+    /// domain.
     pub fn translate_fdt(&self, irq_prop: &[u32]) -> Result<IrqTranslation, IrqError> {
         self.inner
             .translate_fdt(irq_prop)
             .map(|translation| IrqTranslation::from_controller(self.domain, translation))
     }
 
+    /// Reports whether the wrapped controller supports the ACPI GSI route.
     pub fn supports_acpi_gsi(&self, route: &AcpiGsiRoute) -> bool {
         self.inner.supports_acpi_gsi(route)
     }
 
+    /// Translates an ACPI GSI route and attaches this controller's IRQ domain.
     pub fn translate_acpi(&self, route: &AcpiGsiRoute) -> Result<IrqTranslation, IrqError> {
         self.inner
             .translate_acpi(route)
             .map(|translation| IrqTranslation::from_controller(self.domain, translation))
     }
 
+    /// Applies configuration after verifying that `translation` belongs to this
+    /// controller's IRQ domain.
+    ///
+    /// Returns [`IrqError::InvalidIrq`] when the domain does not match.
     pub fn configure(&mut self, translation: &IrqTranslation) -> Result<(), IrqError> {
         if translation.id.domain != self.domain {
             return Err(IrqError::InvalidIrq);
@@ -132,6 +172,10 @@ impl Intc {
         self.inner.configure(translation)
     }
 
+    /// Applies ACPI configuration after verifying that `translation` belongs to
+    /// this domain and matches the translation of `route`.
+    ///
+    /// Returns [`IrqError::InvalidIrq`] when either check fails.
     pub fn configure_acpi(
         &mut self,
         translation: &IrqTranslation,
@@ -147,14 +191,18 @@ impl Intc {
         self.inner.configure_acpi(translation, route)
     }
 
+    /// Enables or disables delivery of hardware interrupt `hwirq`.
     pub fn set_enabled(&mut self, hwirq: HwIrq, enabled: bool) -> Result<(), IrqError> {
         self.inner.set_enabled(hwirq, enabled)
     }
 
+    /// Borrows the wrapped controller as `T` when its concrete type is `T`.
     pub fn typed_ref<T: Interface>(&self) -> Option<&T> {
         self.raw_any()?.downcast_ref()
     }
 
+    /// Borrows the wrapped controller as `T` mutably when its concrete type is
+    /// `T`.
     pub fn typed_mut<T: Interface>(&mut self) -> Option<&mut T> {
         self.raw_any_mut()?.downcast_mut()
     }

@@ -6,14 +6,26 @@ use crate::{Filesystem, VfsError, VfsResult};
 
 /// Source and superblock flags supplied when creating a mount.
 pub struct MountRequest<'a> {
+    /// Optional source path or device name supplied to the filesystem backend.
     pub source: Option<&'a str>,
+    /// Whether the requested mount must be read-only.
     pub readonly: bool,
 }
 
 /// A parameter supplied while configuring one filesystem instance.
 pub enum MountParameter<'a> {
-    Flag(&'a str),
-    Value { key: &'a str, value: &'a str },
+    /// A value-less mount flag.
+    Flag(
+        /// Flag name as supplied by the caller.
+        &'a str,
+    ),
+    /// A key/value mount option.
+    Value {
+        /// Option name.
+        key: &'a str,
+        /// Option value as supplied by the caller.
+        value: &'a str,
+    },
 }
 
 impl<'a> MountParameter<'a> {
@@ -28,6 +40,7 @@ impl<'a> MountParameter<'a> {
 
 /// Backend-owned configuration for one filesystem creation.
 pub trait MountConfigContext: Send {
+    /// Applies and validates one mount parameter.
     fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()>;
 
     /// Parses the legacy mount data using this filesystem's option grammar.
@@ -45,6 +58,7 @@ pub trait MountConfigContext: Send {
 
 /// A registered factory for filesystem configuration contexts.
 pub trait FilesystemType: Send + Sync {
+    /// Returns the non-empty name used to register and look up this filesystem type.
     fn name(&self) -> &'static str;
 
     /// Reports whether this filesystem requires a block device source.
@@ -52,6 +66,7 @@ pub trait FilesystemType: Send + Sync {
         false
     }
 
+    /// Creates the backend-specific configuration context for one mount request.
     fn create_context(&self) -> VfsResult<Box<dyn MountConfigContext>>;
 }
 

@@ -10,15 +10,22 @@ use crate::{
 
 // --- ioctl commands (rga.h:27-40) ---
 
+/// Legacy ioctl command for one synchronous RGA blit.
 pub const RGA_BLIT_SYNC: u32 = 0x5017;
+/// Legacy ioctl command for queueing an asynchronous blit.
 pub const RGA_BLIT_ASYNC: u32 = 0x5018;
+/// Legacy ioctl command to flush queued RGA jobs.
 pub const RGA_FLUSH: u32 = 0x5019;
+/// Legacy ioctl command to query completion of an asynchronous blit.
 pub const RGA_GET_RESULT: u32 = 0x501a;
+/// Legacy ioctl command to query the RGA driver version.
 pub const RGA_GET_VERSION: u32 = 0x501b;
+/// Legacy ioctl command to request cache maintenance for RGA buffers.
 pub const RGA_CACHE_FLUSH: u32 = 0x501c;
 
 /// render_mode (rga.h process mode enum). CONFIRMED on the MultiRGA v1.3.1 driver.
 pub const RENDER_BITBLT: u8 = 0;
+/// Render-mode value selecting a solid-color rectangle fill.
 pub const RENDER_COLOR_FILL: u8 = 2;
 
 // --- New-style ioctl commands (rga.h, _IOC with magic 'r') ---
@@ -26,27 +33,38 @@ pub const RENDER_COLOR_FILL: u8 = 2;
 //   _IOWR('r', 3, sizeof(struct rga_buffer_pool)) = _IOWR(0x72, 3, 16)
 //   _IOW('r',  4, sizeof(struct rga_buffer_pool)) = _IOW(0x72, 4, 16)
 // sizeof(rga_buffer_pool) = 16 (uint64_t + uint32_t, padded to 8-byte alignment).
+/// `_IOWR` ioctl importing external buffers and writing back their assigned handles.
 pub const RGA_IOC_IMPORT_BUFFER: u32 = 0xC0107203;
+/// `_IOW` ioctl releasing imported buffer handles.
 pub const RGA_IOC_RELEASE_BUFFER: u32 = 0x40107204;
 // Version queries librga calls at init (rga.h):
 //   _IOR('r', 1, sizeof(rga_version_t)=28)      → driver version
 //   _IOR('r', 2, sizeof(rga_hw_versions_t)=144) → per-core hw versions
+/// `_IOR` ioctl returning the kernel driver version as [`RgaVersionT`].
 pub const RGA_IOC_GET_DRVIER_VERSION: u32 = 0x801C_7201;
+/// `_IOR` ioctl returning per-core hardware versions as [`RgaHwVersions`].
 pub const RGA_IOC_GET_HW_VERSION: u32 = 0x8090_7202;
 // Job-scheduler request API (librga ≥ v1.9 im2d path):
 //   _IOR('r',  5, sizeof(uint32_t)=4)            → create, returns request id
 //   _IOWR('r', 6, sizeof(rga_user_request)=152)  → submit (run)
 //   _IOWR('r', 7, sizeof(rga_user_request)=152)  → config (stage, no run)
 //   _IOWR('r', 8, sizeof(uint32_t)=4)            → cancel
+/// `_IOR` ioctl creating a job-scheduler request and returning its `u32` identifier.
 pub const RGA_IOC_REQUEST_CREATE: u32 = 0x8004_7205;
+/// `_IOWR` ioctl staging and synchronously running a [`RgaUserRequest`].
 pub const RGA_IOC_REQUEST_SUBMIT: u32 = 0xC098_7206;
+/// `_IOWR` ioctl staging tasks for an existing [`RgaUserRequest`] without running them.
 pub const RGA_IOC_REQUEST_CONFIG: u32 = 0xC098_7207;
+/// `_IOWR` ioctl cancelling an existing request by its `u32` identifier.
 pub const RGA_IOC_REQUEST_CANCEL: u32 = 0xC004_7208;
 
 /// Buffer type constants for rga_external_buffer.type (rga.h enum rga_memory_type).
 pub const RGA_DMA_BUFFER: u32 = 0;
+/// Buffer type selector for a userspace virtual address.
 pub const RGA_VIRTUAL_ADDRESS: u32 = 1;
+/// Buffer type selector for a raw physical address.
 pub const RGA_PHYSICAL_ADDRESS: u32 = 2;
+/// Buffer type selector for a DMA-buffer pointer.
 pub const RGA_DMA_BUFFER_PTR: u32 = 3;
 
 // --- Sub-structs (rga.h, in declaration order) ---
@@ -55,70 +73,115 @@ pub const RGA_DMA_BUFFER_PTR: u32 = 3;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RgaImgInfo {
-    pub yrgb_addr: u64,     // offset 0
-    pub uv_addr: u64,       // offset 8
-    pub v_addr: u64,        // offset 16
-    pub format: u32,        // offset 24  (kernel enum rga_surf_format, NOT librga RK_FORMAT)
-    pub act_w: u16,         // offset 28
-    pub act_h: u16,         // offset 30
-    pub x_offset: u16,      // offset 32
-    pub y_offset: u16,      // offset 34
-    pub vir_w: u16,         // offset 36
-    pub vir_h: u16,         // offset 38
-    pub endian_mode: u16,   // offset 40
-    pub alpha_swap: u16,    // offset 42
-    pub rotate_mode: u16,   // offset 44  (NEW — was missing in old mirror)
-    pub rd_mode: u16,       // offset 46  (NEW)
-    pub compact_mode: u16,  // offset 48  (NEW)
+    /// Luma/RGB base: physical address, dma-buf fd, or imported handle.
+    pub yrgb_addr: u64, // offset 0
+    /// Chroma plane base or handle; zero when absent or contiguous after luma.
+    pub uv_addr: u64, // offset 8
+    /// Base or handle of a separate Cr plane for planar YUV; zero otherwise.
+    pub v_addr: u64, // offset 16
+    /// Surface format code: kernel `rga_surf_format` or shifted librga `RK_FORMAT`.
+    pub format: u32, // offset 24  (kernel enum rga_surf_format, NOT librga RK_FORMAT)
+    /// Active, visible width in pixels.
+    pub act_w: u16, // offset 28
+    /// Active, visible height in pixels.
+    pub act_h: u16, // offset 30
+    /// Horizontal crop or placement offset in pixels.
+    pub x_offset: u16, // offset 32
+    /// Vertical crop or placement offset in pixels.
+    pub y_offset: u16, // offset 34
+    /// Virtual surface width in pixels; the backend derives byte stride from it.
+    pub vir_w: u16, // offset 36
+    /// Virtual surface height in pixels; used to compute the full luma extent.
+    pub vir_h: u16, // offset 38
+    /// Endianness selector for the plane; the current backend assumes little-endian.
+    pub endian_mode: u16, // offset 40
+    /// Alpha-channel swap selector.
+    pub alpha_swap: u16, // offset 42
+    /// Per-image rotation/transform selector; the current path assumes identity.
+    pub rotate_mode: u16, // offset 44  (NEW — was missing in old mirror)
+    /// Read/tiling mode flags, such as raster, tile, or FBC on RGA3.
+    pub rd_mode: u16, // offset 46  (NEW)
+    /// Compact 10-bit pixel storage selector.
+    pub compact_mode: u16, // offset 48  (NEW)
+    /// Endianness selector for 10-bit pixel storage.
     pub is_10b_endian: u16, // offset 50  (NEW)
-    pub enable: u16,        // offset 52  (NEW)
+    /// Nonzero when this image slot participates in the operation.
+    pub enable: u16, // offset 52  (NEW)
 }
 
+/// Endpoint-form clipping rectangle used by [`RgaReq::clip`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RectT {
+    /// Minimum horizontal clip coordinate in pixels.
     pub xmin: u16,
+    /// Maximum horizontal clip coordinate in pixels.
     pub xmax: u16,
+    /// Minimum vertical clip coordinate in pixels.
     pub ymin: u16,
+    /// Maximum vertical clip coordinate in pixels.
     pub ymax: u16,
 }
 
+/// Gradient color-fill coefficients for the alpha, blue, green, and red channels.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ColorFill {
+    /// Signed X-axis gradient coefficient for the alpha channel.
     pub gr_x_a: i16,
+    /// Signed Y-axis gradient coefficient for the alpha channel.
     pub gr_y_a: i16,
+    /// Signed X-axis gradient coefficient for the blue channel.
     pub gr_x_b: i16,
+    /// Signed Y-axis gradient coefficient for the blue channel.
     pub gr_y_b: i16,
+    /// Signed X-axis gradient coefficient for the green channel.
     pub gr_x_g: i16,
+    /// Signed Y-axis gradient coefficient for the green channel.
     pub gr_y_g: i16,
+    /// Signed X-axis gradient coefficient for the red channel.
     pub gr_x_r: i16,
+    /// Signed Y-axis gradient coefficient for the red channel.
     pub gr_y_r: i16,
 }
 
+/// Two-dimensional pixel coordinate used by line drawing.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PointT {
+    /// Horizontal pixel coordinate.
     pub x: u16,
+    /// Vertical pixel coordinate.
     pub y: u16,
 }
 
+/// Line-drawing descriptor embedded in [`RgaReq`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LineDraw {
+    /// Line start point in source pixel coordinates.
     pub start_point: PointT,
+    /// Line end point in source pixel coordinates.
     pub end_point: PointT,
+    /// Packed line color.
     pub color: u32,
+    /// Line-mode flags.
     pub flag: u32,
+    /// Line width in pixels.
     pub line_width: u32,
 }
 
+/// Per-channel fading/shading values for a render operation.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Fading {
+    /// Blue-channel fading value.
     pub b: u8,
+    /// Green-channel fading value.
     pub g: u8,
+    /// Red-channel fading value.
     pub r: u8,
+    /// Reserved padding byte; keep zero.
     pub res: u8,
 }
 
@@ -126,124 +189,197 @@ pub struct Fading {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MmuInfo {
+    /// Nonzero enables the local MMU for this request.
     pub mmu_en: u8,
     /// 7 bytes implicit padding to align base_addr at offset 8.
     pub _pad: [u8; 7],
+    /// Physical base of the page table used when `mmu_en` is set.
     pub base_addr: u64,
+    /// MMU mode and attribute flags for the request.
     pub mmu_flag: u32,
 }
 
+/// Three signed fixed-point matrix coefficients and a shared output offset.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CscCoe {
+    /// Signed coefficient for the R/V component in this CSC row.
     pub r_v: i16,
+    /// Signed coefficient for the G/Y component in this CSC row.
     pub g_y: i16,
+    /// Signed coefficient for the B/U component in this CSC row.
     pub b_u: i16,
+    /// Signed additive offset applied after the row's matrix terms.
     pub off: i32,
 }
 
+/// Explicit full color-space conversion matrix and enable flag.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FullCsc {
+    /// Nonzero enables use of the supplied `full_csc` coefficients.
     pub flag: u8,
+    /// Coefficient row for the Y output component.
     pub coe_y: CscCoe,
+    /// Coefficient row for the U output component.
     pub coe_u: CscCoe,
+    /// Coefficient row for the V output component.
     pub coe_v: CscCoe,
 }
 
+/// Numeric output range for one CSC component.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CscRange {
+    /// Upper clipping bound for the component.
     pub max: u16,
+    /// Lower clipping bound for the component.
     pub min: u16,
 }
 
+/// Output clipping ranges used with [`FullCsc`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CscClip {
+    /// Luma output clipping range.
     pub y: CscRange,
+    /// Chroma output clipping range.
     pub uv: CscRange,
 }
 
+/// Mosaic-effect controls embedded in [`RgaReq`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MosaicInfo {
+    /// Nonzero enables the mosaic effect.
     pub enable: u8,
+    /// Mosaic mode selector.
     pub mode: u8,
 }
 
+/// Per-component bounds used by OSD inversion calculations.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsdInvertFactor {
+    /// Upper alpha bound used in the inversion formula.
     pub alpha_max: u8,
+    /// Lower alpha bound used in the inversion formula.
     pub alpha_min: u8,
+    /// Upper luma/green bound used in the inversion formula.
     pub yg_max: u8,
+    /// Lower luma/green bound used in the inversion formula.
     pub yg_min: u8,
+    /// Upper chroma/red-blue bound used in the inversion formula.
     pub crb_max: u8,
+    /// Lower chroma/red-blue bound used in the inversion formula.
     pub crb_min: u8,
 }
 
+/// Packed 32-bit color used by 2-bpp OSD palettes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RgaColor {
+    /// Color stored with red, green, blue, and alpha bytes in little-endian order.
     pub value: u32,
 }
 
+/// Format and palette controls for 2-bpp OSD data.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsdBpp2 {
+    /// Color/alpha bit-order selector: 0 for CA, 1 for AC.
     pub ac_swap: u8,
+    /// Endianness selector: 0 for big-endian, 1 for little-endian.
     pub endian_swap: u8,
+    /// Explicit padding aligning `color0` and `color1` to 4 bytes; keep zero.
     pub _pad: [u8; 2], // align RgaColor (u32) to 4
+    /// First palette color for 2-bpp OSD data.
     pub color0: RgaColor,
+    /// Second palette color for 2-bpp OSD data.
     pub color1: RgaColor,
 }
 
+/// OSD statistics, block, and inversion mode controls.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsdModeCtrl {
-    pub mode: u8,              // offset 0
-    pub direction_mode: u8,    // offset 1
-    pub width_mode: u8,        // offset 2
-    pub _pad0: u8,             // offset 3 (align u16)
-    pub block_fix_width: u16,  // offset 4
-    pub block_num: u8,         // offset 6
-    pub _pad1: u8,             // offset 7 (align u16)
-    pub flags_index: u16,      // offset 8
-    pub color_mode: u8,        // offset 10
+    /// OSD calculation mode selector (statistics or automatic inversion overlap).
+    pub mode: u8, // offset 0
+    /// Calculation direction: 0 for horizontal, 1 for vertical.
+    pub direction_mode: u8, // offset 1
+    /// Width source: 0 for fixed block width, 1 for LUT-derived width.
+    pub width_mode: u8, // offset 2
+    /// Explicit padding before `block_fix_width`; keep zero.
+    pub _pad0: u8, // offset 3 (align u16)
+    /// Fixed block width selector; hardware width is `(block_fix_width + 1) * 2` pixels.
+    pub block_fix_width: u16, // offset 4
+    /// Number of OSD blocks.
+    pub block_num: u8, // offset 6
+    /// Explicit padding before `flags_index`; keep zero.
+    pub _pad1: u8, // offset 7 (align u16)
+    /// Index into the auto-inversion flags table.
+    pub flags_index: u16, // offset 8
+    /// Inversion color source: 0 for source1 color, 1 for configured data color.
+    pub color_mode: u8, // offset 10
+    /// Inversion flag source: 0 for RAM flags, 1 for the previous user result.
     pub invert_flags_mode: u8, // offset 11
+    /// Default OSD result: 0 for bright, 1 for dark.
     pub default_color_sel: u8, // offset 12
-    pub invert_enable: u8,     // offset 13
-    pub invert_mode: u8,       // offset 14
-    pub invert_thresh: u8,     // offset 15
-    pub unfix_index: u8,       // offset 16
-    pub _pad_end: u8,          // offset 17 (align struct to 2)
+    /// Bitmask selecting which OSD channels participate in inversion.
+    pub invert_enable: u8, // offset 13
+    /// Inversion calculation mode: 0 for normal `max - data`, 1 for swapped.
+    pub invert_mode: u8, // offset 14
+    /// Luma threshold above which the OSD flag becomes 1.
+    pub invert_thresh: u8, // offset 15
+    /// Index of the variable-width OSD configuration.
+    pub unfix_index: u8, // offset 16
+    /// Trailing ABI padding byte; keep zero.
+    pub _pad_end: u8, // offset 17 (align struct to 2)
 }
 
+/// OSD inversion and palette state embedded in [`RgaReq`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsdInfo {
+    /// Nonzero enables OSD processing.
     pub enable: u8,
-    pub _pad0: u8,                   // align mode_ctrl to 2
-    pub mode_ctrl: OsdModeCtrl,      // offset 2 (sizeof=18)
+    /// Explicit padding aligning `mode_ctrl` to 2 bytes; keep zero.
+    pub _pad0: u8, // align mode_ctrl to 2
+    /// OSD calculation and inversion mode controls.
+    pub mode_ctrl: OsdModeCtrl, // offset 2 (sizeof=18)
+    /// Bounds used by the alpha, luma, and chroma inversion formulas.
     pub cal_factor: OsdInvertFactor, // offset 20 (sizeof=6)
-    pub _pad1: [u8; 2],              // offset 26, align bpp2_info to 4
-    pub bpp2_info: OsdBpp2,          // offset 28 (sizeof=12)
-    pub last_flags0: u32,            // offset 40
-    pub last_flags1: u32,            // offset 44
-    pub cur_flags0: u32,             // offset 48
-    pub cur_flags1: u32,             // offset 52
+    /// Explicit padding aligning `bpp2_info` to 4 bytes; keep zero.
+    pub _pad1: [u8; 2], // offset 26, align bpp2_info to 4
+    /// Format and palette controls for 2-bpp OSD data.
+    pub bpp2_info: OsdBpp2, // offset 28 (sizeof=12)
+    /// First 32-bit word of the previous OSD iteration flags.
+    pub last_flags0: u32, // offset 40
+    /// Second 32-bit word of the previous OSD iteration flags.
+    pub last_flags1: u32, // offset 44
+    /// First 32-bit word of the current OSD flags.
+    pub cur_flags0: u32, // offset 48
+    /// Second 32-bit word of the current OSD flags.
+    pub cur_flags1: u32, // offset 52
 }
 
+/// Configuration for early pre-interrupt events during reads and writes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PreIntrInfo {
+    /// Nonzero enables pre-interrupt generation.
     pub enable: u8,
+    /// Enable pre-interrupts based on read progress.
     pub read_intr_en: u8,
+    /// Enable pre-interrupts based on write progress.
     pub write_intr_en: u8,
+    /// Enable holding reads after the read threshold is reached.
     pub read_hold_en: u8,
+    /// Read threshold count that triggers a pre-interrupt.
     pub read_threshold: u32,
+    /// Write position at which pre-interrupt reporting starts.
     pub write_start: u32,
+    /// Interval between successive write pre-interrupt events.
     pub write_step: u32,
 }
 
@@ -251,6 +387,7 @@ pub struct PreIntrInfo {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RgaFeature {
+    /// Raw 32-bit feature bitfield whose layout follows the kernel RGA UAPI.
     pub bits: u32,
 }
 
@@ -260,9 +397,13 @@ pub struct RgaFeature {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, bytemuck::Zeroable, bytemuck::Pod)]
 pub struct RgaMemoryParm {
+    /// Buffer width in pixels.
     pub width: u32,
+    /// Buffer height in pixels.
     pub height: u32,
+    /// Kernel RGA surface format code.
     pub format: u32,
+    /// Buffer size in bytes.
     pub size: u32,
 }
 
@@ -271,12 +412,18 @@ pub struct RgaMemoryParm {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
 pub struct RgaExternalBuffer {
-    pub memory: u64,                // offset 0: dma-buf fd or phys addr
-    pub r#type: u32,                // offset 8: RGA_DMA_BUFFER / RGA_DMA_BUFFER_PTR
-    pub handle: u32,                // offset 12: output handle (filled by kernel)
+    /// DMA-buf file descriptor or raw physical address selected by `type`.
+    pub memory: u64, // offset 0: dma-buf fd or phys addr
+    /// Memory type selector, such as [`RGA_DMA_BUFFER`] or [`RGA_PHYSICAL_ADDRESS`].
+    pub r#type: u32, // offset 8: RGA_DMA_BUFFER / RGA_DMA_BUFFER_PTR
+    /// Kernel-assigned buffer handle: output on import and input on release.
+    pub handle: u32, // offset 12: output handle (filled by kernel)
+    /// Width, height, format, and byte size metadata for the imported buffer.
     pub memory_parm: RgaMemoryParm, // offset 16
-    pub _reserve: [u8; 252],        // offset 32  (kernel: uint8_t reserve[252])
-    pub _padding: [u8; 4],          // offset 284: explicit LP64 tail padding
+    /// Reserved kernel ABI bytes; userspace should keep them zero.
+    pub _reserve: [u8; 252], // offset 32  (kernel: uint8_t reserve[252])
+    /// Explicit LP64 tail padding bringing the struct to 288 bytes; keep zero.
+    pub _padding: [u8; 4], // offset 284: explicit LP64 tail padding
 }
 
 impl Default for RgaExternalBuffer {
@@ -297,8 +444,10 @@ impl Default for RgaExternalBuffer {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RgaBufferPool {
+    /// Userspace address of the `RgaExternalBuffer` array.
     pub buffers_ptr: u64, // userspace pointer to RgaExternalBuffer array
-    pub size: u32,        // number of buffers
+    /// Number of entries in the buffer array.
+    pub size: u32, // number of buffers
 }
 
 // --- Version-query structs (rga.h) ---
@@ -307,9 +456,13 @@ pub struct RgaBufferPool {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, bytemuck::Zeroable, bytemuck::Pod)]
 pub struct RgaVersionT {
+    /// Major driver or hardware version number.
     pub major: u32,
+    /// Minor version number.
     pub minor: u32,
+    /// Revision number.
     pub revision: u32,
+    /// NUL-padded, 16-byte human-readable version string.
     pub string: [u8; 16],
 }
 
@@ -317,7 +470,9 @@ pub struct RgaVersionT {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, bytemuck::Zeroable, bytemuck::Pod)]
 pub struct RgaHwVersions {
+    /// Version descriptors for up to five hardware cores.
     pub version: [RgaVersionT; 5],
+    /// Number of populated entries in `version` (the detected core count).
     pub size: u32,
 }
 
@@ -327,13 +482,21 @@ pub struct RgaHwVersions {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct RgaUserRequest {
+    /// Userspace address of an array of `task_num` [`RgaReq`] tasks.
     pub task_ptr: u64,
+    /// Number of tasks at `task_ptr`; zero on submit uses previously staged tasks.
     pub task_num: u32,
+    /// Identifier created by [`RGA_IOC_REQUEST_CREATE`] for config, submit, or cancel.
     pub id: u32,
+    /// Synchronous or asynchronous mode selector; async submission is currently rejected.
     pub sync_mode: u32,
+    /// Release-fence fd for async submission, 0 or `u32::MAX` (C `-1`) when unused.
     pub release_fence_fd: u32,
+    /// Driver-specific multiprocessing configuration flags carried by the request.
     pub mpi_config_flags: u32,
+    /// Acquire-fence fd for async submission, 0 or `u32::MAX` (C `-1`) when unused.
     pub acquire_fence_fd: u32,
+    /// Reserved ABI bytes for forward compatibility; keep zero.
     pub reservr: [u8; 120],
 }
 
@@ -379,58 +542,110 @@ const _: () = assert!(core::mem::size_of::<RgaBufferPool>() == 16);
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct RgaReq {
+    /// Operation selector: `RENDER_BITBLT` for copy/blit or `RENDER_COLOR_FILL` for fill.
     pub render_mode: u8,
-    pub _pad0: [u8; 7],             // align rga_img_info_t to 8
-    pub src: RgaImgInfo,            // offset 8
-    pub dst: RgaImgInfo,            // offset 64
-    pub pat: RgaImgInfo,            // offset 120
-    pub rop_mask_addr: u64,         // offset 176
-    pub lut_addr: u64,              // offset 184
-    pub clip: RectT,                // offset 192
-    pub sina: i32,                  // offset 200
-    pub cosa: i32,                  // offset 204
-    pub alpha_rop_flag: u16,        // offset 208
-    pub scale_mode: u8,             // offset 210
-    pub _pad1: u8,                  // offset 211 (padding to align u32)
-    pub color_key_max: u32,         // offset 212
-    pub color_key_min: u32,         // offset 216
-    pub fg_color: u32,              // offset 220
-    pub bg_color: u32,              // offset 224
-    pub gr_color: ColorFill,        // offset 228
-    pub line_draw_info: LineDraw,   // offset 244
-    pub fading: Fading,             // offset 264
-    pub pd_mode: u8,                // offset 268
-    pub alpha_global_value: u8,     // offset 269
-    pub rop_code: u16,              // offset 270
-    pub bsfilter_flag: u8,          // offset 272
-    pub palette_mode: u8,           // offset 273
-    pub yuv2rgb_mode: u8,           // offset 274
-    pub endian_mode: u8,            // offset 275
-    pub rotate_mode: u8,            // offset 276
-    pub color_fill_mode: u8,        // offset 277
-    pub _pad2: [u8; 2],             // offset 278 (padding to align mmu_info.base_addr at 8)
-    pub mmu_info: MmuInfo,          // offset 280  (1+7pad+8+4 = 20, padded to 24)
-    pub alpha_rop_mode: u8,         // offset 304
-    pub src_trans_mode: u8,         // offset 305
-    pub dither_mode: u8,            // offset 306
-    pub _pad3: [u8; 1],             // offset 307 (padding to align full_csc)
-    pub full_csc: FullCsc,          // offset 308
-    pub in_fence_fd: i32,           // offset 348  (full_csc is 40 bytes: flag + 3x csc_coe_t@12)
-    pub core: u8,                   // offset 352
-    pub priority: u8,               // offset 353
-    pub _pad4: [u8; 2],             // offset 354
-    pub out_fence_fd: i32,          // offset 356
-    pub handle_flag: u8,            // offset 360
-    pub mosaic_info: MosaicInfo,    // offset 361
-    pub uvhds_mode: u8,             // offset 363
-    pub uvvds_mode: u8,             // offset 364
-    pub osd_info: OsdInfo,          // offset 368
+    /// Explicit padding aligning `src` to 8 bytes; keep zero.
+    pub _pad0: [u8; 7], // align rga_img_info_t to 8
+    /// Source image descriptor; ignored for color-fill requests.
+    pub src: RgaImgInfo, // offset 8
+    /// Destination image descriptor used by every render mode.
+    pub dst: RgaImgInfo, // offset 64
+    /// Pattern image descriptor for pattern and fading operations.
+    pub pat: RgaImgInfo, // offset 120
+    /// Physical address or imported handle of the ROP mask plane, or zero.
+    pub rop_mask_addr: u64, // offset 176
+    /// Physical address or imported handle of the color lookup table, or zero.
+    pub lut_addr: u64, // offset 184
+    /// Destination clipping rectangle in pixel coordinates.
+    pub clip: RectT, // offset 192
+    /// Sine component of the rotation matrix prepared by librga.
+    pub sina: i32, // offset 200
+    /// Cosine component of the rotation matrix prepared by librga.
+    pub cosa: i32, // offset 204
+    /// Bitmask selecting alpha blending and ROP modes; nonzero values are rejected.
+    pub alpha_rop_flag: u16, // offset 208
+    /// Scaling-filter quality hint; the current parser intentionally ignores it.
+    pub scale_mode: u8, // offset 210
+    /// Explicit padding aligning the following `u32` fields; keep zero.
+    pub _pad1: u8, // offset 211 (padding to align u32)
+    /// Upper color-key bound for compositing; nonzero values are rejected.
+    pub color_key_max: u32, // offset 212
+    /// Lower color-key bound for compositing; nonzero values are rejected.
+    pub color_key_min: u32, // offset 216
+    /// Packed foreground color; used as the solid-fill color.
+    pub fg_color: u32, // offset 220
+    /// Packed background color for masking or compositing modes.
+    pub bg_color: u32, // offset 224
+    /// Gradient-fill coefficients for each color channel.
+    pub gr_color: ColorFill, // offset 228
+    /// Line-drawing endpoints, color, flags, and width.
+    pub line_draw_info: LineDraw, // offset 244
+    /// Per-channel fading and shading configuration.
+    pub fading: Fading, // offset 264
+    /// Porter-Duff blending mode; nonzero values are rejected as unsupported.
+    pub pd_mode: u8, // offset 268
+    /// Global alpha byte applied by alpha-blend modes.
+    pub alpha_global_value: u8, // offset 269
+    /// Raster-operation code used when ROP is enabled.
+    pub rop_code: u16, // offset 270
+    /// Auxiliary filter flag carried by librga; unused by the current draw path.
+    pub bsfilter_flag: u8, // offset 272
+    /// Palette/indexed-color mode; nonzero values are rejected as unsupported.
+    pub palette_mode: u8, // offset 273
+    /// YUV-to-RGB mode selector; the current parser derives CSC from the format pair.
+    pub yuv2rgb_mode: u8, // offset 274
+    /// Pixel endianness mode; the current backend assumes little-endian memory.
+    pub endian_mode: u8, // offset 275
+    /// Rotation/transform mode; values above 1 are rejected as unsupported.
+    pub rotate_mode: u8, // offset 276
+    /// Color-fill submode selector; solid fill writes `fg_color` to the destination.
+    pub color_fill_mode: u8, // offset 277
+    /// Explicit padding aligning `mmu_info` to 8 bytes; keep zero.
+    pub _pad2: [u8; 2], // offset 278 (padding to align mmu_info.base_addr at 8)
+    /// Local-MMU configuration; ignored while the RGA2 backend runs with the MMU off.
+    pub mmu_info: MmuInfo, // offset 280  (1+7pad+8+4 = 20, padded to 24)
+    /// Alpha/ROP mode selector used together with `alpha_rop_flag`.
+    pub alpha_rop_mode: u8, // offset 304
+    /// Source transformation mode selector carried by librga.
+    pub src_trans_mode: u8, // offset 305
+    /// Dithering quality hint; the current parser intentionally ignores it.
+    pub dither_mode: u8, // offset 306
+    /// Explicit padding before `full_csc`; keep zero.
+    pub _pad3: [u8; 1], // offset 307 (padding to align full_csc)
+    /// Explicit full-CSC matrix and enable flag.
+    pub full_csc: FullCsc, // offset 308
+    /// Input acquire-fence fd, or 0/-1 when unused; the synchronous path ignores it.
+    pub in_fence_fd: i32, // offset 348  (full_csc is 40 bytes: flag + 3x csc_coe_t@12)
+    /// Requested scheduler core selector; the driver chooses an available core instead.
+    pub core: u8, // offset 352
+    /// Scheduling priority hint; currently unused by the RGA backend.
+    pub priority: u8, // offset 353
+    /// Explicit padding aligning `out_fence_fd`; keep zero.
+    pub _pad4: [u8; 2], // offset 354
+    /// Output release-fence fd, or 0/-1 when unused; the synchronous path does not set it.
+    pub out_fence_fd: i32, // offset 356
+    /// Nonzero when `src`/`dst` addresses are imported handles rather than fds or raw addresses.
+    pub handle_flag: u8, // offset 360
+    /// Mosaic-effect settings; not implemented by the current RGA2 path.
+    pub mosaic_info: MosaicInfo, // offset 361
+    /// Horizontal chroma downsampling mode; not used by the current backend.
+    pub uvhds_mode: u8, // offset 363
+    /// Vertical chroma downsampling mode; not used by the current backend.
+    pub uvvds_mode: u8, // offset 364
+    /// OSD inversion and palette configuration; unused by copy, fill, and blit.
+    pub osd_info: OsdInfo, // offset 368
+    /// Pre-interrupt thresholds and steps; not used by the current backend.
     pub pre_intr_info: PreIntrInfo, // offset 424
-    pub fg_global_alpha: u8,        // offset 440
-    pub bg_global_alpha: u8,        // offset 441
-    pub feature: RgaFeature,        // offset 444
-    pub full_csc_clip: CscClip,     // offset 448
-    pub _reserved_tail: [u8; 48],   // kernel reservr[43] + trailing pad → 504 total
+    /// Global alpha byte for the foreground plane.
+    pub fg_global_alpha: u8, // offset 440
+    /// Global alpha byte for the background plane.
+    pub bg_global_alpha: u8, // offset 441
+    /// Extended feature bitfield associated with this request.
+    pub feature: RgaFeature, // offset 444
+    /// Output clipping ranges for full-CSC conversion.
+    pub full_csc_clip: CscClip, // offset 448
+    /// Reserved tail padding keeping the struct at 504 bytes on LP64; keep zero.
+    pub _reserved_tail: [u8; 48], // kernel reservr[43] + trailing pad → 504 total
 }
 
 // Drift guards — MUST match the arm64/LP64 ABI verified via C probe.
@@ -454,32 +669,49 @@ impl Default for RgaReq {
 /// physical addresses; the kernel layer resolves them before calling `into_operation`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RgaBufferRef {
+    /// Raw luma/RGB address field from the request before fd or handle resolution.
     pub addr: u64,
+    /// Raw chroma address field from the request; zero when no separate plane is given.
     pub uv_addr: u64,
+    /// Decoded pixel format of the image plane.
     pub format: PixelFormat,
+    /// Active width in pixels.
     pub act_w: u32,
+    /// Active height in pixels.
     pub act_h: u32,
+    /// Horizontal crop or placement offset in pixels.
     pub x_offset: u32,
+    /// Vertical crop or placement offset in pixels.
     pub y_offset: u32,
+    /// Virtual surface width in pixels; converted to byte stride by `ImageDesc`.
     pub vir_w: u32,
+    /// Virtual surface height in pixels; used to derive full luma extent.
     pub vir_h: u32,
 }
 
 /// Which operation shape the parsed request maps to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParsedKind {
+    /// General crop, scale, place, and optional CSC operation.
     Blit,
+    /// Solid-color fill of the destination.
     Fill,
+    /// Same-size, same-format non-YUV bitblt.
     Copy,
 }
 
 /// A fully-parsed and validated `rga_req` ready for `into_operation`.
 #[derive(Debug, Clone, Copy)]
 pub struct ParsedRgaReq {
+    /// Operation shape selected from `render_mode` and image geometry.
     pub kind: ParsedKind,
+    /// Decoded source reference; ignored when `kind` is [`ParsedKind::Fill`].
     pub src: RgaBufferRef,
+    /// Decoded destination reference.
     pub dst: RgaBufferRef,
+    /// CSC standard selected when source and destination cross YUV/RGB.
     pub csc: Option<CscStandard>,
+    /// Packed solid-fill color copied from `RgaReq::fg_color`.
     pub fill_color: u32,
 }
 

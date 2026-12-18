@@ -20,11 +20,17 @@ use crate::constants::{VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_SIZE};
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VirtioNetHdr {
+    /// Virtio-net header flags (`VIRTIO_NET_HDR_F_*`).
     pub flags: u8,
+    /// GSO segmentation type; zero means no segmentation offload.
     pub gso_type: u8,
+    /// GSO header length in bytes; zero when offload is not negotiated.
     pub hdr_len: u16,
+    /// GSO maximum segment size in bytes; zero without segmentation offload.
     pub gso_size: u16,
+    /// Byte offset from packet start to the start of the checksummed payload.
     pub csum_start: u16,
+    /// Byte offset from `csum_start` to the checksum field.
     pub csum_offset: u16,
 }
 

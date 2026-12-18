@@ -35,11 +35,16 @@ pub(crate) struct DentryReplacement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub struct UnlinkOutcome {
+    /// Inode whose directory entry was removed.
     pub inode: InodeNumber,
+    /// Hard-link count remaining after removal; zero means the inode must be
+    /// reaped once its final live reference is dropped.
     pub remaining_links: u16,
 }
 
 impl UnlinkOutcome {
+    /// Returns whether the removed inode has no remaining links and requires
+    /// deferred reaping.
     pub const fn requires_reap(self) -> bool {
         self.remaining_links == 0
     }
@@ -307,8 +312,13 @@ pub fn reap_unlinked_inode<B: BlockIo>(
 /// Effect on the named slot, independent from later orphan cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoveEffect {
+    /// No directory entry was removed from the slot.
     Unchanged,
+    /// The selected name was removed; the outcome records the inode and its
+    /// remaining link count.
     Removed(UnlinkOutcome),
+    /// Editing began, but a journal abort makes rollback unprovable, so the
+    /// slot state is unknown.
     Indeterminate,
 }
 
@@ -947,6 +957,11 @@ fn checked_directory_record(
     Ok((inode, &data[offset + HEADER_LEN..name_end], record_end))
 }
 
+/// Returns whether a directory contains only `.` and `..` entries.
+///
+/// Validates directory-block checksums and the leading `.` and `..`
+/// records. Returns false on the first other live entry, and errors when
+/// `inode_num` is not a directory or its metadata is corrupted.
 pub fn is_dir_empty<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     block_dev: &mut Jbd2Dev<B>,

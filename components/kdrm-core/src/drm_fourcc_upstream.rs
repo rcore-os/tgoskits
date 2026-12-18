@@ -21,9 +21,13 @@ use crate::{
 
 // Host-endian aliases (drm_fourcc.h). On little-endian hosts these are the
 // plain formats.
+/// Host-endian alias of `DRM_FORMAT_XRGB1555` used for host-order framebuffers.
 pub const DRM_FORMAT_HOST_XRGB1555: u32 = DRM_FORMAT_XRGB1555;
+/// Host-endian alias of `DRM_FORMAT_RGB565` used for host-order framebuffers.
 pub const DRM_FORMAT_HOST_RGB565: u32 = DRM_FORMAT_RGB565;
+/// Host-endian alias of `DRM_FORMAT_XRGB8888` used for host-order framebuffers.
 pub const DRM_FORMAT_HOST_XRGB8888: u32 = DRM_FORMAT_XRGB8888;
+/// Host-endian alias of `DRM_FORMAT_ARGB8888` used for host-order framebuffers.
 pub const DRM_FORMAT_HOST_ARGB8888: u32 = DRM_FORMAT_ARGB8888;
 
 // upstream: drm_fourcc.c formats[] (generated; little-endian, 134 entries)
@@ -2045,6 +2049,8 @@ static FORMATS: [DrmFormatInfo; 134] = [
 
 // upstream: drm_fourcc.c drm_mode_legacy_fb_format()
 #[unsafe(no_mangle)]
+/// Converts legacy framebuffer `bpp` and `depth` values to a DRM fourcc format,
+/// returning `DRM_FORMAT_INVALID` when the combination is unsupported.
 pub extern "C" fn drm_mode_legacy_fb_format(bpp: u32, depth: u32) -> u32 {
     let mut fmt = DRM_FORMAT_INVALID;
     match bpp {
@@ -2150,6 +2156,8 @@ pub unsafe extern "C" fn drm_driver_color_mode_format(dev: *mut DrmDevice, color
 
 // upstream: drm_fourcc.c __drm_format_info()
 #[unsafe(no_mangle)]
+/// Looks up the static format descriptor for a DRM fourcc without warning; returns
+/// null when the format is not in the table.
 pub extern "C" fn __drm_format_info(format: u32) -> *const DrmFormatInfo {
     for info in FORMATS.iter() {
         if info.format == format {
@@ -2161,6 +2169,8 @@ pub extern "C" fn __drm_format_info(format: u32) -> *const DrmFormatInfo {
 
 // upstream: drm_fourcc.c drm_format_info()
 #[unsafe(no_mangle)]
+/// Looks up the static format descriptor for a DRM fourcc, warning and returning
+/// null when the format is unsupported.
 pub extern "C" fn drm_format_info(format: u32) -> *const DrmFormatInfo {
     let info = __drm_format_info(format);
     warn_on(info.is_null());

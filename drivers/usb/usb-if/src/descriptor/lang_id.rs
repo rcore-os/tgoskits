@@ -1,5 +1,10 @@
 use num_enum::{FromPrimitive, IntoPrimitive};
 
+/// Language identifier (`LANGID`) used when requesting USB string descriptors.
+///
+/// Values follow the USB-defined LANGID table, including the HID special
+/// values at the end of the table. Unknown values are preserved in
+/// [`LanguageId::Other`].
 #[repr(u16)]
 #[derive(Debug, PartialEq, Eq, IntoPrimitive, FromPrimitive, Clone, Copy)]
 pub enum LanguageId {
@@ -299,8 +304,9 @@ pub enum LanguageId {
     HidVendorDefined3    = 0xf8ff,
     /// HID (Vendor Defined 4)
     HidVendorDefined4    = 0xfcff,
+    /// Language identifier not represented by a named variant.
     #[num_enum(catch_all)]
-    Other(u16),
+    Other(#[doc = "Raw 16-bit LANGID value."] u16),
 }
 
 #[allow(clippy::derivable_impls)]

@@ -9,14 +9,18 @@ use crate::{CgroupError, CgroupNode, CgroupResult, ProcessId, sync::RawSpinLock}
 /// Whether a new task is also a new process in `cgroup.procs`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CgroupChildKind {
+    /// The new task starts a new process membership in the cgroup.
     Process,
+    /// The new task joins its parent's existing process membership.
     Thread,
 }
 
 /// Whether an exiting task ends its process membership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CgroupTaskExit {
+    /// One thread exits while the process membership remains active.
     Thread,
+    /// The last task of a process exits, ending that process membership.
     LastProcessTask,
 }
 

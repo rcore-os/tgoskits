@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// Writes `data` at byte `offset` in the file resolved from `path`.
+///
+/// Empty input returns success immediately. A missing path returns `NotFound`;
+/// allocation, size-limit, mapping, and I/O errors propagate from
+/// `write_inode_data`.
 pub fn write_file<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,

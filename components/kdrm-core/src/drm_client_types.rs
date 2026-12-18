@@ -20,35 +20,60 @@ use crate::{
 };
 
 #[repr(C)]
+/// Callback table for an in-kernel DRM client such as fbdev emulation.
 pub struct DrmClientFuncs {
+    /// Opaque owner pointer that keeps the callback provider alive.
     pub owner: *mut c_void,
+    /// Release client-owned resources when the client device is destroyed.
     pub free: Option<unsafe extern "C" fn(*mut DrmClientDev)>,
+    /// Quiesce the client when its DRM device is unregistered.
     pub unregister: Option<unsafe extern "C" fn(*mut DrmClientDev)>,
+    /// Restore client modesets; the boolean requests a forced restore. Returns zero or
+    /// a negative errno.
     pub restore: Option<unsafe extern "C" fn(*mut DrmClientDev, bool) -> i32>,
+    /// Handle a connector hotplug event; returns zero or a negative errno.
     pub hotplug: Option<unsafe extern "C" fn(*mut DrmClientDev) -> i32>,
+    /// Prepare the client for system suspend; returns zero or a negative errno.
     pub suspend: Option<unsafe extern "C" fn(*mut DrmClientDev) -> i32>,
+    /// Restore the client after system resume; returns zero or a negative errno.
     pub resume: Option<unsafe extern "C" fn(*mut DrmClientDev) -> i32>,
 }
 
 #[repr(C, align(8))]
+/// An in-kernel DRM client attached to a device for console or fbdev rendering.
 pub struct DrmClientDev {
+    /// DRM device serviced by this client.
     pub dev: *mut DrmDevice,
+    /// NUL-terminated client name used for diagnostics.
     pub name: *mut c_char,
+    /// List node linking this client into `DrmDevice::clientlist`.
     pub list: ListHead,
+    /// Client callback table.
     pub funcs: *mut DrmClientFuncs,
+    /// Synthetic DRM file used to issue modeset operations for this client.
     pub file: *mut DrmFile,
+    /// Mutex serializing updates to the client's modesets.
     pub modeset_mutex: Mutex,
+    /// Array of modeset requests for the client's connectors, or null.
     pub modesets: *mut DrmModeSet,
+    /// Whether the client is currently suspended.
     pub suspended: bool,
+    /// Whether a hotplug notification is waiting to be delivered.
     pub hotplug_pending: bool,
+    /// Whether the most recent hotplug notification failed.
     pub hotplug_failed: bool,
 }
 
 #[repr(C)]
+/// A GEM-backed buffer owned by an in-kernel DRM client.
 pub struct DrmClientBuffer {
+    /// Client that owns this buffer.
     pub client: *mut DrmClientDev,
+    /// GEM object storing the buffer backing store.
     pub gem: *mut DrmGemObject,
+    /// Kernel mapping of `gem`.
     pub map: IosysMap,
+    /// Framebuffer created from `gem`, or null until created.
     pub fb: *mut DrmFramebuffer,
 }
 
