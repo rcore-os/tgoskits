@@ -38,8 +38,9 @@ fn run() -> anyhow::Result<()> {
             snapshot.cpu.running_vcpu_count == 1
         })?;
         fixture.check_policy(policy, 1)?;
-        fixture.wait(Duration::from_secs(3500), |_, output| {
-            output.lines().any(|line| line.trim() == "Bencher end")
+        fixture.wait(Duration::from_secs(3500), |snapshot, output| {
+            snapshot.state == axvm::VmStatus::Stopped
+                && output.lines().any(|line| line.trim() == "Bencher end")
         })?;
         fixture.validate_console(|output| {
             for index in 0..SWITCH_ROUNDS {

@@ -30,8 +30,9 @@ pub fn case(result: Result<()>) -> axtest::AxTestResult {
     }
 }
 
-/// Owns the manager until all vCPU and control tasks have been joined, including
-/// an error returned by the workload or during partial VM creation.
+/// Owns the manager and joins every released run, including an error returned
+/// by the workload or during partial VM creation. A passthrough run that cannot
+/// prove DMA quiescence stays retained until host reset.
 pub fn with_vm(
     config_path: &str,
     policy: SchedulePolicy,
@@ -39,6 +40,7 @@ pub fn with_vm(
 ) -> Result<()> {
     axvm::boot::init_guest_boot_resources();
     let manager = VmManager::new().context("enable host virtualization")?;
+    let mut retained = false;
     let result = (|| {
         let serial = Arc::new(ConsoleFactory::default());
         let plan = prepare_plan(config_path, policy, serial.clone())?;
@@ -61,9 +63,20 @@ pub fn with_vm(
             "an inactive VM reports a host task"
         );
         let result = workload(&mut fixture);
+        retained = matches!(
+            fixture.vm.snapshot().run_retirement,
+            Some(axvm::RunRetirement::Retained { .. })
+        );
         fixture.flush_console()?;
         result
     })();
+    if retained {
+        // Passthrough access cannot prove DMA quiescence, so AxVM retains the
+        // run and its host resources until host reset. Keep the manager alive
+        // instead of issuing a destroy that the lifecycle must reject.
+        std::mem::forget(manager);
+        return result;
+    }
     let cleanup = manager
         .shutdown()
         .context("destroy VMs and join control tasks");
@@ -321,7 +334,32 @@ impl Fixture {
         Ok(())
     }
 
+    /// Stops and retires a releasable run, or confirms a guest-initiated
+    /// retained retirement for a passthrough run.
     pub fn stop(&mut self) -> Result<()> {
+        self.flush_console()?;
+        let snapshot = self.vm.snapshot();
+        if matches!(
+            snapshot.run_retirement,
+            Some(axvm::RunRetirement::Retained { .. })
+        ) {
+            ensure!(
+                snapshot.state == VmStatus::Stopped,
+                "retained guest did not stop"
+            );
+            ensure!(
+                snapshot.cpu.running_vcpu_count == 0,
+                "retained guest still has running vCPUs"
+            );
+            ensure!(
+                snapshot
+                    .vcpu
+                    .iter()
+                    .all(|cpu| cpu.host_base_policy.is_none()),
+                "stopped VM retained host tasks"
+            );
+            return Ok(());
+        }
         self.vm
             .stop(StopReason::Clean)?
             .wait()
