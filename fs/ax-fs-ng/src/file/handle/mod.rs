@@ -728,6 +728,9 @@ mod tests {
 
     #[test]
     fn opened_provider_append_reports_the_new_end_and_stops_at_a_short_write() {
+        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = Arc::new(AppendProviderState::new());
         let file = appended_file(&state);
 
@@ -745,6 +748,9 @@ mod tests {
 
     #[test]
     fn opened_provider_append_stages_a_whole_packet_record() {
+        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = Arc::new(AppendProviderState::new());
         state.packet.store(true, Ordering::Relaxed);
         let file = appended_file(&state);
@@ -1131,6 +1137,9 @@ mod tests {
 
         #[test]
         fn per_open_truncate_reaches_the_open_operations_and_releases_the_writer_lease() {
+            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let state = Arc::new(PerOpenState::new());
             let location = PerOpenTestFile::new(state.clone()).into_location();
 
