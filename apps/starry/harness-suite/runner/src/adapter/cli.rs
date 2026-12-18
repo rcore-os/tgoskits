@@ -365,6 +365,20 @@ mod tests {
         root
     }
 
+    fn parse_echoed_pid(stdout: &str) -> i32 {
+        stdout
+            .split_whitespace()
+            .find_map(|token| token.strip_prefix("pid="))
+            .expect("fixture must echo pid=")
+            .parse()
+            .expect("numeric pid")
+    }
+
+    /// `kill(pid, 0)` reports liveness; a fully reaped process is ESRCH.
+    fn process_alive(pid: i32) -> bool {
+        unsafe { kill(pid, 0) == 0 }
+    }
+
     fn test_adapter(root: &Path, command: &[&str]) -> Adapter {
         let cmd = Json::Arr(
             command
@@ -478,9 +492,9 @@ mod tests {
     }
 
     #[test]
-    fn wait_timeout_bounds_drain_when_grandchild_holds_pipes() {
+    fn wait_timeout_reaps_orphans_holding_pipes() {
         let root = temp_root("drain");
-        let adapter = test_adapter(&root, &["/bin/sh", "-c", "sleep 5 &"]);
+        let adapter = test_adapter(&root, &["/bin/sh", "-c", "sleep 300 & echo pid=$!"]);
         adapter.prepare().expect("prepare");
         let mut process = adapter.launch("").expect("launch");
 
@@ -488,16 +502,70 @@ mod tests {
         let status = process.wait_timeout(Duration::from_secs(10)).expect("exit");
         let elapsed = started.elapsed();
         assert!(status.success(), "{status}");
+        let pid = parse_echoed_pid(&process.stdout);
         assert!(
-            elapsed >= Duration::from_millis(1500),
-            "drain returned suspiciously early: {elapsed:?}"
+            !process_alive(pid),
+            "orphan grandchild {pid} holding the pipes must be reaped"
         );
         assert!(
-            elapsed < Duration::from_secs(4),
-            "drain was not bounded: {elapsed:?}"
+            elapsed < DRAIN_TIMEOUT,
+            "drains should end as soon as the orphan is reaped: {elapsed:?}"
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kill_tree_reaps_setsid_descendants() {
+        let root = temp_root("reap");
+        let adapter = test_adapter(
+            &root,
+            &["/bin/sh", "-c", "setsid sleep 300 & echo pid=$!; sleep 300"],
+        );
+        adapter.prepare().expect("prepare");
+        let mut process = adapter.launch("").expect("launch");
+
+        let error = process
+            .wait_timeout(Duration::from_millis(500))
+            .expect_err("timeout expected");
+        assert!(error.contains("did not exit"), "{error}");
+        let pid = parse_echoed_pid(&process.stdout);
+        assert!(
+            !process_alive(pid),
+            "setsid descendant {pid} must be reaped with the tree"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finish_reports_error_when_drain_threads_stall() {
+        // White-box: a drain thread that never reaches EOF must surface as an
+        // explicit error instead of being silently detached.
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 300")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let stderr = child.stderr.take().expect("stderr");
+        let (stderr_buffer, stderr_thread) = spawn_drain(stderr);
+        let stalled = thread::spawn(|| thread::sleep(Duration::from_secs(3600)));
+        let mut process = AgentProcess {
+            child,
+            stdout_thread: Some(stalled),
+            stderr_thread: Some(stderr_thread),
+            stdout_buffer: Arc::new(Mutex::new(Vec::new())),
+            stderr_buffer,
+            reaped: false,
+            status: None,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+
+        let error = process.kill_tree().expect_err("stalled drain must error");
+        assert!(error.contains("drain"), "{error}");
     }
 
     #[test]
