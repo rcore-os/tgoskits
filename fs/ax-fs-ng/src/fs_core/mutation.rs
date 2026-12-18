@@ -10,7 +10,7 @@ use axfs_ng_vfs::{
 
 use super::{
     FsContext, ResolveFlags,
-    walk::{WalkError, retry_walk},
+    walk::{WalkError, WalkMode, retry_walk},
 };
 
 /// Retry only a rejected epoch. A policy, resolver or backend can return its
@@ -20,10 +20,13 @@ fn with_writer<S, T>(
     select: impl Fn() -> VfsResult<S>,
     commit: impl FnOnce(&mut NamespaceWrite<'_>, &S) -> VfsResult<T>,
 ) -> VfsResult<T> {
-    let (selected, mut writer) = retry_walk(ResolveFlags::empty(), || {
-        let epoch = domain.stable_epoch();
+    let (selected, mut writer) = retry_walk(ResolveFlags::empty(), |mode| {
+        let epoch = (mode == WalkMode::Optimistic).then(|| domain.stable_epoch());
         let selected = select()?;
-        let writer = domain.write_if_epoch(epoch).map_err(WalkError::epoch)?;
+        let writer = match epoch {
+            Some(epoch) => domain.write_if_epoch(epoch).map_err(WalkError::epoch)?,
+            None => domain.write_namespace(),
+        };
         Ok((selected, writer))
     })?;
     // The selected owners outlive the guard, including on a completion error.
@@ -129,18 +132,59 @@ impl FsContext {
         // A special final component can synthesize a name from a dentry's
         // position. Only that case depends on the selection epoch.
         let derived_name = from.file_name().is_none() || to.file_name().is_none();
-        let (source, name, target, new_name, mut write) =
-            retry_walk(ResolveFlags::empty(), || {
-                let epoch = derived_name.then(|| domain.stable_epoch());
-                let (source, name) = self.mutation_parent(from, policy)?;
-                let (target, new_name) = target_context.mutation_parent(to, policy)?;
+        let (source, name, target, new_name, _derived, mut write) =
+            retry_walk(ResolveFlags::empty(), |mode| {
+                let epoch =
+                    (derived_name && mode == WalkMode::Optimistic).then(|| domain.stable_epoch());
+                let (source, name, source_derived) = self.resolve_mutation_target(from, |dir| {
+                    policy.check_access(dir, NodePermission::OTHER_EXEC)
+                })?;
+                let (target, new_name, target_derived) = target_context
+                    .resolve_mutation_target(to, |dir| {
+                        policy.check_access(dir, NodePermission::OTHER_EXEC)
+                    })?;
                 source.prepare_namespace_lookup(&name)?;
                 target.prepare_namespace_lookup(&new_name)?;
                 let write = match epoch {
                     Some(epoch) => domain.write_if_epoch(epoch).map_err(WalkError::epoch)?,
                     None => domain.write_namespace(),
                 };
-                Ok((source, name, target, new_name, write))
+                if epoch.is_none() {
+                    for (parent, slot_name, derived) in [
+                        (&source, name.as_ref(), source_derived.as_ref()),
+                        (&target, new_name.as_ref(), target_derived.as_ref()),
+                    ] {
+                        if let Some(derived) = derived {
+                            derived.validate_namespace_origin_in(write.access())?;
+                            match parent.lookup_no_follow_in(write.access(), slot_name) {
+                                Ok(current) if current.ptr_eq(derived) => {
+                                    write.access().defer_drop(current);
+                                }
+                                Ok(other) => {
+                                    drop(write);
+                                    drop(other);
+                                    return Err(WalkError::Changed);
+                                }
+                                Err(VfsError::NotFound) => {
+                                    drop(write);
+                                    return Err(WalkError::Changed);
+                                }
+                                Err(error) => {
+                                    drop(write);
+                                    return Err(error.into());
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok((
+                    source,
+                    name,
+                    target,
+                    new_name,
+                    (source_derived, target_derived),
+                    write,
+                ))
             })?;
         let origins = [
             source_start,

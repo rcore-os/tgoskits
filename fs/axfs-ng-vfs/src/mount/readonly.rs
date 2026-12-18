@@ -25,6 +25,9 @@ impl Mountpoint {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         let mut mount = self.active_uses.lock();
+        if mount.normally_unmounted {
+            return Err(VfsError::NotFound);
+        }
         policy.namespace_writers += 1;
         mount.namespace_writers += 1;
         Ok(NamespaceWriteGuard(self))
