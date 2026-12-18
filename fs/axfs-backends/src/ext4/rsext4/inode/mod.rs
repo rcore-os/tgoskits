@@ -4,8 +4,8 @@ use alloc::sync::Arc;
 
 use axfs_ng_vfs::{
     FileExtent as VfsFileExtent, FileExtentMap as VfsFileExtentMap,
-    FileExtentState as VfsFileExtentState, FileExtentTarget as VfsFileExtentTarget, NodeOps,
-    VfsResult, WeakDirEntry, WritebackPolicy,
+    FileExtentState as VfsFileExtentState, FileExtentTarget as VfsFileExtentTarget, VfsResult,
+    WeakDirEntry, WritebackPolicy,
 };
 use rsext4::InodeNumber;
 
@@ -47,23 +47,29 @@ impl Inode {
         mut operation: impl FnMut(&mut super::MountedExt4) -> rsext4::Ext4Result<T>,
     ) -> rsext4::Ext4Result<T> {
         self.fs()
-            .with_writeback_progress(|state| operation(&mut state.ext4))
+            .with_admitted_writeback_progress(|state| operation(&mut state.ext4))
     }
 
     fn finish_metadata_change(&self) -> VfsResult<()> {
         if !self.fs().background_writeback_enabled()
             || self
-                .writeback_policy()?
+                .admitted_policy()?
                 .contains(WritebackPolicy::SYNCHRONOUS)
         {
-            self.fs().sync_to_disk()?;
+            self.fs().sync_admitted_to_disk()?;
         }
         Ok(())
     }
 
-    fn finish_directory_change(&self) -> VfsResult<()> {
-        if !self.fs().background_writeback_enabled() || self.writeback_policy()?.syncs_directory() {
-            self.fs().sync_to_disk()?;
+    fn finish_directory_change(&self, destination: Option<&Self>) -> VfsResult<()> {
+        if !self.fs().background_writeback_enabled()
+            || self.admitted_policy()?.syncs_directory()
+            || destination
+                .map(Self::admitted_policy)
+                .transpose()?
+                .is_some_and(|policy| policy.syncs_directory())
+        {
+            self.fs().sync_admitted_to_disk()?;
         }
         Ok(())
     }
@@ -75,6 +81,7 @@ impl Inode {
         target: VfsFileExtentTarget,
         extent_limit: usize,
     ) -> VfsResult<VfsFileExtentMap> {
+        let _operation = self.fs().admit_operation()?;
         let mut state = self.fs().lock();
         let mappings = state
             .ext4

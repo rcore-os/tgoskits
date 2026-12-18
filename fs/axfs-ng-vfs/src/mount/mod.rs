@@ -819,6 +819,7 @@ impl Mountpoint {
     /// must not lie inside this mount.
     pub fn move_to(self: &Arc<Self>, new_location: &Location) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
+        let _publication = self.domain().admit_mount(None)?;
         let mut topology = TopologyUpdate::publication(self.domain());
         topology.pin_lineage(self);
         topology.pin_lineage(new_location.mountpoint());
@@ -864,6 +865,7 @@ impl Mountpoint {
     /// is published.
     pub fn attach_detached(self: &Arc<Self>, new_location: &Location) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
+        let _publication = self.domain().admit_mount(None)?;
         self.attach_child(new_location)
     }
 }
@@ -1384,6 +1386,7 @@ impl Location {
         if !Arc::ptr_eq(self.mountpoint.domain(), &fs.mount_state.domain) {
             return Err(VfsError::CrossesDevices);
         }
+        let _publication = self.mountpoint.domain().admit_mount(Some(fs))?;
         Mountpoint::mount_fresh(self, || {
             Mountpoint::new_with_device_source(fs, device, source, options)
         })
@@ -1408,6 +1411,7 @@ impl Location {
     /// directory/file type mismatch, or an already occupied target.
     pub fn bind_mount(&self, source: &Self, recursive: bool) -> VfsResult<Arc<Mountpoint>> {
         self.mountpoint.check_domain(source.mountpoint())?;
+        let _publication = self.mountpoint.domain().admit_mount(None)?;
         let mut topology = TopologyUpdate::publication(self.mountpoint.domain());
         if source.mountpoint().is_unbindable() {
             return Err(VfsError::InvalidInput);
