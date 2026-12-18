@@ -1,4 +1,5 @@
 [package]
+include = ["src/**", "vendor/**", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md", "LICENSE*"]
 authors.workspace = true
 categories.workspace = true
 edition.workspace = true
@@ -62,3 +63,6 @@ windows-sys = { version = "0.59", features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, default-features = true }
+
+[patch.crates-io]
+ostool = { path = "vendor/ostool" }
