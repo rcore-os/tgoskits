@@ -62,8 +62,8 @@ pub use self::{
 };
 pub(crate) use self::{
     fs::{
-        TtyWait, current_fs_snapshot, fs_snapshot, read_tty_with_policy, resolve_at,
-        resolve_at_metadata, resolve_open_file, with_fs_snapshot,
+        TtyWait, current_fs_snapshot, fs_snapshot, read_tty_raw_stream, read_tty_with_policy,
+        resolve_at, resolve_at_metadata, resolve_open_file, with_fs_snapshot,
     },
     mount_table::{MountTableFile, MountTableFormat, MountTableSource},
     pipe::AnonymousPipePath,

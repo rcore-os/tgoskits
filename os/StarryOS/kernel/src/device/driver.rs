@@ -114,6 +114,15 @@ pub trait DeviceDriver: Send + Sync {
         None
     }
 
+    /// Reads one RAW tty chunk (the pty master stream) and reports the take
+    /// id WITHOUT committing it: the caller commits only the bytes delivered
+    /// to user memory via [`Self::commit_tty_bytes`], exactly like the chunks
+    /// from `read_tty_policy_at`. `Ok((0, 0))` is EOF (the peer is closed and
+    /// the queue is drained). Devices without a raw stream return `None`.
+    fn read_tty_raw_at(&self, _buf: &mut [u8]) -> Option<VfsResult<(usize, u64)>> {
+        None
+    }
+
     /// Commits a tty chunk take after its user copy. `delivered` is the
     /// number of bytes that reached user memory; only that prefix is
     /// consumed and the un-delivered suffix of the chunk taken by

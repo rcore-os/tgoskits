@@ -570,6 +570,30 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
         Some((current, result))
     }
 
+    fn read_tty_raw_at(&self, buf: &mut [u8]) -> Option<VfsResult<(usize, u64)>> {
+        // The raw stream exists only on the passive (pty master) side; the
+        // slave side uses the policy path. The passive branch of
+        // `read_with_policy` ignores the policy and returns the take
+        // uncommitted, so the caller can commit only the delivered prefix.
+        if !self.is_ptm {
+            return None;
+        }
+        let _serial = self.terminal.termios_serial.lock();
+        let result = self
+            .ldisc
+            .lock()
+            .read_with_policy(
+                buf,
+                TtyReadPolicy {
+                    canonical: false,
+                    vmin: 0,
+                    vtime: 0,
+                },
+            )
+            .map_err(VfsError::from);
+        Some(result)
+    }
+
     fn commit_tty_bytes(&self, take_id: u64, delivered: usize) {
         let mut ldisc = self.ldisc.lock();
         ldisc.commit_take(take_id, delivered);

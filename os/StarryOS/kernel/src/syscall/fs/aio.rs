@@ -26,7 +26,7 @@ use crate::{
     Errno, StarryError, StarryResult,
     file::{
         Directory, File, FileLike, TtyWait, event::EventFd, get_file_like, memfd::Memfd,
-        read_tty_with_policy,
+        read_tty_raw_stream, read_tty_with_policy,
     },
     mm::{AddrSpace, IoVec, MappingOperation, MmPin, VmMutPtr, VmPtr},
     sync::{Mutex, RawSpinRwLock},
@@ -932,7 +932,7 @@ fn execute_read(
 fn read_raw_tty_aio(
     context: &AioContext,
     file: &Arc<File>,
-    offset: u64,
+    _offset: u64,
     dst: &UserBuffer,
 ) -> StarryResult<isize> {
     let mut user_dst = AioUserDst {
@@ -944,10 +944,10 @@ fn read_raw_tty_aio(
         return Ok(0);
     }
     if file.nonblocking() {
-        return Ok(file.inner().read_at(&mut user_dst, offset)? as isize);
+        return Ok(read_tty_raw_stream(file, &mut user_dst)? as isize);
     }
     match wait_tty_read(context, file, None, || {
-        Ok(file.inner().read_at(&mut user_dst, offset)?)
+        read_tty_raw_stream(file, &mut user_dst)
     }) {
         TtyWait::Ready(result) => Ok(result? as isize),
         // A request without a deadline cannot time out; never panic if that
