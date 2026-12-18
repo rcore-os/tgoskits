@@ -22,7 +22,7 @@ Alpine Vim 9.2.1202 使用 SIGEV_THREAD 实现输入超时。musl 先创建辅�
 
 用户 sigevent 通过当前任务用户内存接口完整复制。只解释整数和 union 的值，不解引用用户指针。时钟先于通知目标校验。创建失败不登记定时器，timerid 复制失败沿用删除回滚。
 
-周期定时器到期时，`ExpiryOutcome::apply` 在锁外查找目标线程。如果线程已经退出，`PosixTimerTable::stop_thread_alarm` 在表锁内核对定时器 ID、槽位和代际，取消当次调度并更新进程的活动标志，再在锁外清理队列。并发的 `timer_settime` 如果已替换代际，旧事件就不能撤销新设置。
+周期定时器到期时，`ExpiryOutcome::apply` 在锁外查找目标线程。如果线程已经退出，`PosixTimerTable::stop_thread_alarm` 在表锁内核对定时器 ID、槽位和代际，取消当次调度并更新进程的活动标志，再在锁外清理队列。并发的 `timer_settime` 如果已替换代际，旧事件就不能撤销新设置。`do_exit` 在同一 `thread_group_update` 门控下发布 `begin_exit`，定向发送也持有该门控。信号管理器再通过共享的处置锁串行化 `begin_exit` 与 `try_send_signal`。如果退出先发布，发送结果表示目标已退出，内核不入 pending、不处理 SIGCONT 的恢复副作用，也不唤醒 signalfd，并停止该 timer 的周期 alarm。
 
 `AlarmSlot::is_armed` 表示内核是否需要安排唤醒。停止唤醒后，进程仍持有定时器 ID、周期和期限。参照 Linux [信号目标查找](https://github.com/torvalds/linux/blob/7b20d05fd38de8e0be168956f6fd241d750c7d69/kernel/signal.c#L2056) 和 [周期回读](https://github.com/torvalds/linux/blob/7b20d05fd38de8e0be168956f6fd241d750c7d69/kernel/time/posix-timers.c#L684-L746)，`PosixTimer::remaining_ns` 按经过的整周期计算到下一个周期的剩余时间，供 `timer_gettime` 和 `timer_settime` 的旧值共用。显式解除定时后剩余时间为零。
 

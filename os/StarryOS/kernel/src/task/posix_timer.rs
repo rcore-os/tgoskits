@@ -81,7 +81,14 @@ impl ExpiryOutcome {
         {
             if let Some(identity) = self.thread_target {
                 if let Some(task) = identity.live_task() {
-                    let _ = super::send_signal_to_task(&task, None, Some(signal));
+                    if !matches!(
+                        super::send_signal_to_task(&task, None, Some(signal)),
+                        Ok(true)
+                    ) && let AlarmChange::Schedule { token, .. } = &self.alarm_change
+                    {
+                        table.stop_thread_alarm(self.timer_id, token);
+                        return;
+                    }
                 } else if let AlarmChange::Schedule { token, .. } = &self.alarm_change {
                     table.stop_thread_alarm(self.timer_id, token);
                     return;
