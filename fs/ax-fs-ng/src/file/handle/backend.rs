@@ -5,7 +5,7 @@ use core::io::BorrowedCursor;
 use ax_io::prelude::*;
 use axfs_ng_vfs::{
     FileExtentMap, FileExtentTarget, FileNode, FileRangeOperation, Location, NodeFlags, NodeType,
-    PreallocationMode, VfsError, VfsResult, WritebackPolicy,
+    PreallocationMode, RegularFileOps, VfsError, VfsResult, WritebackPolicy,
 };
 
 use crate::{file::cache::CachedFile, io_error_to_vfs_error, vfs_error_to_io_error};
@@ -288,12 +288,12 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached
                 .append_with_completion(src, |written| Self::finish_cached_write(cached, written)),
-            Self::Opened { .. } => Err(VfsError::InvalidInput),
+            Self::Opened { io, .. } => Self::append_direct(io.as_ref(), src, |buf| io.append(buf)),
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 let operations = self.regular_operations()?;
                 if operations.inner().flags().contains(NodeFlags::PACKET) {
                     let record = Self::stage_record(src)?;
-                    return operations.append(&record);
+                    return RegularFileOps::append(operations.inner().as_ref(), &record);
                 }
                 let mut total = 0;
                 let mut end = operations.len()?;
@@ -301,12 +301,12 @@ impl FileBackend {
                     let chunk = src.remaining().min(ax_io::DEFAULT_BUF_SIZE);
                     let written = match src
                         .write_to(&mut ax_io::write_fn(|buf| {
-                            operations.append(buf).map_err(vfs_error_to_io_error).map(
-                                |(n, offset)| {
+                            RegularFileOps::append(operations.inner().as_ref(), buf)
+                                .map_err(vfs_error_to_io_error)
+                                .map(|(n, offset)| {
                                     end = offset;
                                     n
-                                },
-                            )
+                                })
                         }))
                         .map_err(io_error_to_vfs_error)
                     {
@@ -325,6 +325,41 @@ impl FileBackend {
                 Ok((total, end))
             }
         }
+    }
+
+    fn append_direct(
+        io: &dyn OpenedFileIo,
+        mut src: impl Read + IoBuf,
+        mut append: impl FnMut(&[u8]) -> VfsResult<(usize, u64)>,
+    ) -> VfsResult<(usize, u64)> {
+        if io.flags().contains(NodeFlags::PACKET) {
+            return append(&Self::stage_record(src)?);
+        }
+        let mut total = 0;
+        let mut end = io.len()?;
+        while src.remaining() > 0 {
+            let chunk = src.remaining().min(ax_io::DEFAULT_BUF_SIZE);
+            let written = match src
+                .write_to(&mut ax_io::write_fn(|buf| {
+                    append(buf)
+                        .map_err(vfs_error_to_io_error)
+                        .map(|(n, offset)| {
+                            end = offset;
+                            n
+                        })
+                }))
+                .map_err(io_error_to_vfs_error)
+            {
+                Ok(written) => written,
+                Err(VfsError::WouldBlock) if total > 0 => break,
+                Err(err) => return Err(err),
+            };
+            total += written;
+            if written == 0 || written < chunk {
+                break;
+            }
+        }
+        Ok((total, end))
     }
 
     fn finish_cached_write(cached: &CachedFile, written: usize) -> VfsResult<()> {
@@ -371,7 +406,9 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.set_len(len),
             Self::Direct(loc) => loc.entry().as_file()?.set_len(len),
-            Self::OpenedRegular { operations, .. } => operations.set_len(len),
+            Self::OpenedRegular { operations, .. } => {
+                RegularFileOps::set_len(operations.inner().as_ref(), len)
+            }
             Self::Opened { io, .. } => io.set_len(len),
         }
     }
