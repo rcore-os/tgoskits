@@ -5,13 +5,40 @@ import http.server
 import io
 import json
 from pathlib import Path
+import re
 import sys
 import threading
+import tomllib
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mimo import MODELS, Session
+from mimo import MODELS, Session, guest
+
+
+class GuestTest(unittest.TestCase):
+    def test_serial_failures_before_and_after_login(self):
+        session = Session('fixture', MODELS[0], ['chat'])
+        command, _ = guest(session, 'http://127.0.0.1', 'chat', 100, 30)
+        config = Path(command[command.index('--qemu-config') + 1])
+        patterns = tomllib.loads(config.read_text())['fail_regex']
+        for line in (
+            'ARCEOS_PANIC_EMERGENCY', 'panicked at src/main.rs:42:1', 'Kernel panic: init',
+            "thread 'main' panicked at main.rs:10:2",
+            '[  0.52 axcpu:48] Page fault at 0x1000', 'Unhandled #PF @ 0x1234',
+            'Segmentation fault (core dumped)', 'codex: fatal error',
+            'kill: No such process', 'sys_prctl: unsupported option 23', 'CODEX_MIMO_FAILED',
+        ):
+            with self.subTest(line=line):
+                self.assertTrue(any(re.search(p, f'boot\r\n{line}\r\n') for p in patterns))
+
+        chat = ('Welcome to Starry OS!\r\n› Explain panic and page fault in Codex.\r\n'
+                '• A Rust error may contain "panicked at".\r\n'
+                '› Describe segmentation fault and No such process.\r\n')
+        # The serial matcher drops old bytes. Its window can start mid-prompt.
+        for start in range(len(chat)):
+            for pattern in patterns:
+                self.assertNotRegex(chat[start:], pattern)
 
 
 class RelayTest(unittest.TestCase):

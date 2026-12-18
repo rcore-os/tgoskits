@@ -11,4 +11,15 @@ args = [
 uefi = true
 to_bin = true
 timeout = 3600
-fail_regex = ["(?m)^CODEX_MIMO_FAILED\\s*$"]
+# Match early diagnostics even if the login script never runs. Require a
+# real line break: ^ also matches the start of a sliding window mid-prompt.
+fail_regex = [
+    '\nCODEX_MIMO_FAILED\r?\n',
+    '\nARCEOS_PANIC_EMERGENCY\r?\n',
+    '(?i)\n(?:\[[^\r\n]+\] +)?(?:kernel |thread .+ )?panic(?:ked)?\b',
+    '(?i)\n(?:\[[^\r\n]+\] +)?(?:unhandled )?(?:page fault\b|#PF @)',
+    '(?i)\n(?:[\w./-]+: )?(?:\d+ +)?segmentation fault\b',
+    '(?i)\n(?:\[[^\r\n]+\] +)?codex\b.*\bfatal\b',
+    '\n(?:[\w./-]+: )?No such process\b',
+    '\n(?:\[[^\r\n]+\] +)?sys_prctl: unsupported option 23',
+]
