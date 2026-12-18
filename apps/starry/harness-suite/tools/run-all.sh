@@ -21,6 +21,11 @@ mkdir -p "$out_dir"
 # the host-*.json glob and must never be merged back into itself.
 rm -f "$out_dir"/host-*.json
 
+# `cargo run --bin harness-suite` only builds the main binary; adapter
+# sidecars such as fake-agent live next to it, so build every bin up front.
+# From a clean target this is what makes the run self-contained.
+cargo build --quiet --bins --manifest-path "$root/runner/Cargo.toml"
+
 failures=0
 for agent in "$@"; do
     case "$agent" in
