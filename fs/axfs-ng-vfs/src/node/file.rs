@@ -88,6 +88,7 @@ bitflags::bitflags! {
     }
 }
 
+/// Byte-addressed regular-file operations implemented by filesystem backends.
 pub trait RegularFileOps: NodeOps {
     /// Creates operations for one new open file description after access checks.
     ///
@@ -155,6 +156,7 @@ pub trait RegularFileOps: NodeOps {
     }
 }
 
+/// Shared handle to a regular file's backend operations.
 #[derive(Clone)]
 #[repr(transparent)]
 pub struct FileNode(Arc<dyn RegularFileOps>);

@@ -41,6 +41,11 @@ pub trait OpenedFileIo: Send + Sync {
     ///
     /// Returns the number of bytes written, which may be less than requested.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
+    /// Appends `buf` at the current end of the file.
+    ///
+    /// Returns `(bytes_written, new_end)`, where `new_end` is the file length
+    /// after the append. Providers without append support report
+    /// [`VfsError::InvalidInput`].
     fn append(&self, _buf: &[u8]) -> VfsResult<(usize, u64)> {
         Err(VfsError::InvalidInput)
     }
@@ -113,7 +118,9 @@ pub enum FileBackend {
     Direct(Location),
     /// Regular-file operations owned by this open; metadata uses the location.
     OpenedRegular {
+        /// Location used for metadata and permission checks.
         location: Location,
+        /// Per-open regular-file operations created by the open hook.
         operations: FileNode,
     },
     /// The opened handle has independent I/O, and the location supplies metadata.
