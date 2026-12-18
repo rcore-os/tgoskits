@@ -10,12 +10,19 @@ use ax_task::sync::WaitQueue;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[repr(u8)]
 pub enum FenceFailure {
+    /// The device is gone, so the accepted operation has no completion left to
+    /// report.
     #[error("device lost")]
     DeviceLost = 2,
+    /// The device reported that this operation itself failed.
     #[error("device operation failed")]
     Device     = 3,
+    /// An input this operation depends on did not complete successfully, so
+    /// this operation cannot succeed either.
     #[error("required input did not complete successfully")]
     Dependency = 4,
+    /// The operation was canceled before it produced a device result, as
+    /// happens to a timeline placeholder that is never submitted.
     #[error("operation canceled")]
     Canceled   = 5,
 }
@@ -23,8 +30,12 @@ pub enum FenceFailure {
 /// A wait ending does not cancel the accepted operation or release DMA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FenceWaitError {
+    /// The wait gave up before a terminal result was published; the operation
+    /// stays accepted and may still reach a result later.
     #[error("waiting for the operation timed out")]
     Timeout,
+    /// The operation reached a terminal failure, which the fence keeps
+    /// reporting to every later waiter.
     #[error(transparent)]
     Failed(#[from] FenceFailure),
 }
@@ -61,6 +72,9 @@ pub struct Fence(Arc<FenceState>);
 pub struct FenceSignal(Arc<FenceState>);
 
 impl Fence {
+    /// Creates a pending fence and its single completion authority. This
+    /// aborts when the shared fence state cannot be allocated;
+    /// [`Fence::try_pair`] reports that failure instead.
     pub fn pair() -> (Self, FenceSignal) {
         let state = Arc::new(FenceState::new());
         (Self(state.clone()), FenceSignal(state))

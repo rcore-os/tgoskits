@@ -161,10 +161,16 @@ impl Drop for MemoryReservation {
 /// for publication/completion barriers. CPU sync must remain valid after
 /// hardware isolation has stopped all access, including translation revocation.
 pub unsafe trait DmaMappingBacking: Send + Sync + 'static {
+    /// Address domain the reported segments stay valid in.
     fn domain_id(&self) -> DmaDomainId;
+    /// Coherency the device has with the CPU for these segments.
     fn coherency(&self) -> DmaCoherency;
+    /// Directions this mapping permits; [`DmaDirection::Bidirectional`]
+    /// accepts every request.
     fn direction(&self) -> DmaDirection;
+    /// Device-visible segments in logical byte order.
     fn segments(&self) -> &[DmaSegment];
+    /// Gate shared with every other mapping and CPU alias of this storage.
     fn access_gate(&self) -> &Arc<DmaMemoryAccess>;
 
     /// Makes CPU changes visible before the device accesses the mapping.
@@ -271,9 +277,14 @@ pub unsafe trait DmaSharedMappingBacking: Send + Sync + 'static {
     /// including a view with narrower constraints, names the same device; a
     /// rebuilt capability with equal metadata does not.
     fn device(&self) -> &DeviceDma;
+    /// Cache attributes every CPU alias of the mapped bytes actually uses.
     fn cpu_memory_type(&self) -> CpuMemoryType;
+    /// Directions this mapping permits; [`DmaDirection::Bidirectional`]
+    /// accepts every request.
     fn direction(&self) -> DmaDirection;
+    /// Device-visible segments in logical byte order.
     fn segments(&self) -> &[DmaSegment];
+    /// Gate shared with every other DMA view of the same storage.
     fn access_gate(&self) -> &Arc<DmaMemoryAccess>;
 
     /// Gives write-back shared bytes to the device before one device request.
@@ -468,18 +479,22 @@ impl DmaMapping {
         NonZeroUsize::new(len).ok_or_else(|| DmaError::ZeroSizedBuffer.into())
     }
 
+    /// Logical byte length of the mapping.
     pub fn len(&self) -> NonZeroUsize {
         self.0.len
     }
 
+    /// Always `false`: a mapping covers at least one byte.
     pub const fn is_empty(&self) -> bool {
         false
     }
 
+    /// Direction the mapping was created for.
     pub fn direction(&self) -> DmaDirection {
         self.0.direction
     }
 
+    /// Device metadata of the generation that created the mapping.
     pub fn info(&self) -> DmaDeviceInfo {
         self.0.scope.info()
     }

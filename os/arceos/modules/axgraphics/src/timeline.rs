@@ -207,20 +207,35 @@ impl TimelineSignal {
 /// Why a timeline operation was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TimelineError {
+    /// A point's state or fence could not be allocated, leaving the timeline
+    /// as it was.
     #[error("timeline point state allocation failed")]
     NoMemory,
+    /// The timeline is closed and refuses this new point or placeholder.
     #[error("timeline is closed to new points")]
     Closed,
+    /// The value has no result to observe: it is already published, or it sits
+    /// at or below the submitted points without ever being tracked.
     #[error("point {0} has no result to observe any more")]
     Untracked(NonZeroU64),
+    /// A point with this value was already submitted; the submitted prefix is
+    /// never lowered and its points are not reused.
     #[error("point {0} was already submitted")]
     Duplicate(NonZeroU64),
+    /// The value is behind the submitted points, so it can no longer be
+    /// issued.
     #[error("point {0} is behind the submitted points")]
     Passed(NonZeroU64),
+    /// A tracked placeholder below the requested point would block the ordered
+    /// publish. The payload is that blocking placeholder's own value, which
+    /// the owner cancels before committing past it.
     #[error("observed point {0} must be canceled before submitting past it")]
     UncommittedFuture(NonZeroU64),
+    /// The value is not a tracked placeholder, so there is nothing to cancel.
     #[error("point {0} is not an observed point")]
     InvalidCancel(NonZeroU64),
+    /// No issued point is waiting for a result at this value: it was never
+    /// issued, it is still a placeholder, or its result was already recorded.
     #[error("point {0} is not an issued point awaiting its result")]
     NotSubmitted(NonZeroU64),
 }

@@ -126,6 +126,7 @@ impl GemReservation {
         })
     }
 
+    /// Page-aligned byte size charged to both the owner and the device.
     pub fn bytes(&self) -> usize {
         self.owner.bytes
     }
@@ -139,8 +140,18 @@ impl GemReservation {
 /// for the lifetime of this owner. The access guard must reserve that storage
 /// for the specified device, and release it only on drop after DMA stops.
 pub unsafe trait GemImport: Any + Send + Sync {
+    /// Current CPU and device view of the whole buffer, which keeps the same
+    /// live allocation for the lifetime of this owner.
     fn info(&self) -> GemBufferInfo;
+    /// Reserves the buffer for one device execution and returns a guard that
+    /// holds the reservation until it drops. `dma` is the device that will
+    /// reach the buffer, and acquisition fails when the buffer cannot be
+    /// made accessible in its scope or is already reserved.
     fn begin_access(&self, dma: &DeviceDma) -> Result<Box<dyn Send + Sync>, RknpuError>;
+    /// Runs the cache maintenance of whole-buffer CPU access. `end` is `true`
+    /// when CPU ownership ends and dirty CPU lines must be cleaned for the
+    /// device, and `false` when CPU access resumes and the CPU must observe
+    /// what the device wrote.
     fn sync_cpu(&self, end: bool);
 }
 
@@ -169,6 +180,12 @@ impl GemPool {
         handle
     }
 
+    /// Reserves `size` bytes against both the owner and the device quota,
+    /// rounded up to whole pages.
+    ///
+    /// Fails with [`RknpuError::InvalidParameter`] for a zero-sized request
+    /// and with [`RknpuError::OutOfMemory`] when the per-allocation limit or
+    /// either quota would be exceeded.
     pub fn reserve(&self, owner: &GemOwner, size: usize) -> Result<GemReservation, RknpuError> {
         GemReservation::new(owner, &self.usage, size, self.dma.page_size())
     }

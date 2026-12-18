@@ -9,33 +9,54 @@ use crate::{
 /// Failure to establish or manage a persistent DMA access.
 #[derive(Debug, thiserror::Error)]
 pub enum DmaAccessError {
+    /// An error reported by the underlying DMA mapping layer.
     #[error(transparent)]
     Dma(#[from] DmaError),
+    /// The mapping coherency differs from that of the pool device.
     #[error("mapping coherency does not match the device")]
     CoherencyMismatch,
+    /// The sum of all segment lengths does not fit in `usize`.
     #[error("total DMA mapping length overflows")]
     LengthOverflow,
+    /// The mapping has more segments than the device accepts.
     #[error("DMA mapping has {actual} segments, but the device supports at most {max}")]
-    TooManySegments { actual: usize, max: usize },
+    TooManySegments {
+        /// Segment count the mapping actually has.
+        actual: usize,
+        /// Largest segment count the device accepts.
+        max: usize,
+    },
+    /// The mapping, lease or backing belongs to another owner or generation.
     #[error("lease or mapping belongs to a different owner or generation")]
     WrongOwner,
+    /// The mapping does not permit the requested direction.
     #[error("mapping does not allow {requested:?} access (permits {allowed:?})")]
     Direction {
+        /// Direction the mapping was created for.
         allowed: DmaDirection,
+        /// Direction the caller requested.
         requested: DmaDirection,
     },
+    /// The storage already holds a conflicting CPU or device reservation.
     #[error("DMA storage has a conflicting CPU or device reservation")]
     Busy,
+    /// The mapping has no CPU byte view of its own: only owned storage can
+    /// lend its bytes to the CPU.
     #[error("CPU byte access is not supported for this mapping")]
     CpuAccessUnsupported,
+    /// The pool holds no free record slot for another lease.
     #[error("DMA access slots are exhausted")]
     Full,
+    /// The generation no longer accepts new mappings or leases.
     #[error("device generation is closed to new DMA access")]
     Closed,
+    /// The device generation has no serial number left for another lease.
     #[error("no more lease IDs in this device generation")]
     IdExhausted,
+    /// This pool never issued the lease ID, or the lease already retired.
     #[error("DMA access has already retired or was never issued")]
     UnknownLease,
+    /// The lease is quarantined, so its addresses must not be used again.
     #[error("DMA access is quarantined")]
     Quarantined,
 }
@@ -73,6 +94,7 @@ impl Eq for DmaAccessId {}
 /// Lease lifecycle as tracked by the device owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DmaAccessState {
+    /// The lease is live, so its addresses may be published to the device.
     Active,
     /// The device may still be able to reach this mapping.
     Quarantined,
@@ -91,18 +113,22 @@ pub struct DmaAccessRecord {
 }
 
 impl DmaAccessRecord {
+    /// Lease ID this record was issued for.
     pub fn id(&self) -> &DmaAccessId {
         &self.id
     }
 
+    /// Mapping the lease is granted on.
     pub fn mapping(&self) -> &DmaMapping {
         &self.mapping
     }
 
+    /// Direction the lease was issued for.
     pub const fn direction(&self) -> DmaDirection {
         self.direction
     }
 
+    /// Current lifecycle state of the lease.
     pub const fn state(&self) -> DmaAccessState {
         self.state
     }
@@ -142,18 +168,22 @@ impl DmaAccessPool {
         })
     }
 
+    /// Device metadata the pool was created for.
     pub fn info(&self) -> DmaDeviceInfo {
         self.scope.info()
     }
 
+    /// Number of leases the pool can retain at the same time.
     pub const fn capacity(&self) -> usize {
         self.capacity
     }
 
+    /// Whether the pool has stopped accepting new mappings and leases.
     pub const fn is_closed(&self) -> bool {
         self.closed
     }
 
+    /// Iterates over the leases this pool still retains.
     pub fn records(&self) -> impl ExactSizeIterator<Item = &DmaAccessRecord> {
         self.entries.iter().map(|entry| &**entry)
     }

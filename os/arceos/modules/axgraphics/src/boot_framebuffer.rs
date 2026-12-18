@@ -11,14 +11,26 @@ use super::{
 /// metadata; use [`with_boot_framebuffer`] for CPU access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayInfo {
+    /// Visible width of the scanout in pixels, the `xres` value a framebuffer
+    /// client reads.
     pub width: u32,
+    /// Visible height of the scanout in pixels, the `yres` value a framebuffer
+    /// client reads.
     pub height: u32,
+    /// Byte length of one scanline, the `line_length` value a framebuffer
+    /// client reads. The scanout holds exactly `height` lines of this length.
     pub stride: usize,
+    /// Pixel encoding of the memory the scanout reads; it fixes both the bytes
+    /// per pixel and the channel bit positions for CPU writers.
     pub format: PixelFormat,
+    /// Byte length of the framebuffer allocation CPU access may touch, which
+    /// is `stride * height` for the boot image.
     pub fb_size: usize,
 }
 
 impl DisplayInfo {
+    /// Byte length of one scanline. This is [`DisplayInfo::stride`] under the
+    /// name framebuffer clients use for it.
     pub const fn line_length(&self) -> usize {
         self.stride
     }
