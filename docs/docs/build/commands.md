@@ -43,6 +43,7 @@ cargo arceos qemu --package arceos-httpserver   # 同上
 | `cargo xtask ktest` | 在 QEMU 或板卡运行 harness=false 内核 axtest | [内核测试](./ktest) |
 | `cargo xtask clippy` | workspace clippy（feature × target 矩阵） | [Clippy 检查](./clippy) |
 | `cargo xtask sync-lint` | 可疑 `Relaxed` 原子序检查 | [Sync Lint](./sync_lint) |
+| `cargo xtask ci test` | 本地执行 `.github/ci/checks` 清单中的 CI 检查 | 本节 |
 | **辅助工具** | | |
 | `cargo xtask board` | 远程板卡管理（ls/connect/config） | [板卡管理](./board) |
 | `cargo xtask image` | TGOS rootfs/guest 镜像管理 | [镜像管理](./image) |
@@ -139,6 +140,28 @@ cargo xtask cross-test --arch riscv64 --package axvm --features host-test --lib
 ```
 
 该入口不替代 QEMU 系统启动或板卡测试。组件测试证明目标用户态下的库逻辑，真实运行路径仍需由对应系统测试覆盖。
+
+### 3.6 本地 CI 检查
+
+`cargo xtask ci test` 读取 `.github/ci/checks/*.toml` 中的 `command`，按清单与检查项的声明顺序在仓库根目录通过 `bash -e -o pipefail` 执行，首个检查失败后立即停止并返回非零。该入口复用现有 CI 清单，不另行维护命令副本；省略筛选参数时等价于 `--group all`。
+
+| 参数 | 说明 |
+|------|------|
+| `--group <GROUP>` | 按清单文件名、清单分组或 check 分组筛选，支持 `arceos`、`benchmarks`、`all` 等值 |
+| `--manifest <FILE>`（可重复） | 选择 `.github/ci/checks` 下的清单文件名或 stem；与 `--group` 互斥 |
+| `--include-board` | 显式包含 runner profile 中需要实体板卡的检查 |
+
+`--group` 匹配会归一化大小写与分隔符，因此 `Starry Apps` 与 `starry-apps` 等价。默认情况下，入口读取 `.github/ci/runner-profiles.toml`，跳过 `runs_on` 包含 `board` 的 runner profile 对应检查，并在执行前列出被跳过项；需要运行这些检查时必须显式传入 `--include-board`。
+
+```bash
+cargo xtask ci test --group arceos      # 运行 ArceOS 分组检查
+cargo xtask ci test --group benchmarks  # 运行 benchmarks.toml 检查
+cargo xtask ci test --group all         # 运行全部清单，仍跳过实体板卡检查
+cargo xtask ci test --manifest arceos.toml --manifest benchmarks.toml   # 指定清单
+cargo xtask ci test --group arceos --include-board                      # 包含板卡测试
+```
+
+本地执行只在当前宿主环境运行清单中的 shell 命令，不等同于 GitHub CI 的容器镜像、repository secrets、artifact 下载与上传、runner 预检和性能报告聚合环境；依赖这些能力的检查仍需在对应 CI workflow 中验证。
 
 ## 4. 工程工具
 
