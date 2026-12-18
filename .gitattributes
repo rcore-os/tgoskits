@@ -3,3 +3,5 @@
 *.jpg binary
 *.bin binary
 *.img binary
+# OCI image archives committed as test case assets are content-addressed.
+*.tar binary

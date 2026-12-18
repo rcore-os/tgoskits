@@ -1,0 +1,28 @@
+# Phase 3 of the StarryOS docker bring-up plan: containerd + `ctr run`.
+args = [
+    "-nographic",
+    "-cpu",
+    "cortex-a53",
+    "-m",
+    "2G",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-aarch64-debian.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0",
+]
+uefi = false
+to_bin = true
+shell_check_steps = [
+  { shell_prefix = "root@starry:", shell_cmd = "/usr/bin/containerd-run-smoke.sh", success_regex = ["(?m)^CONTAINERD_RUN_PASSED\\s*$"] },
+]
+fail_regex = [
+  "(?i)\\bpanic(?:ked)?\\b",
+  "(?m)^lockdep fatal violation\\s*$",
+  "(?m)^CONTAINERD_RUN_FAILED:",
+  "(?m)^CONTAINERD_RUN_SHELL_FAIL",
+]
+timeout = 1800

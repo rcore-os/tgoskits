@@ -78,9 +78,11 @@
 - 本方案第一版使用 **`--network=host`**（容器共享客户机网络栈）或 `--network=none`。
 - 后续增量：netfilter 表 + veth/bridge 设备，或接受"仅 host 网络"作为交付边界。
 
-### 3.4 无仓库内 docker 验证记录
+### 3.4 仓库内 docker 验证记录
 
-当前 tgoskits 无 docker/containerd/runc 在 guest 内实际跑通的记录。第 5 节的验证矩阵即为补上该证据的入口。
+runc 单容器（`qemu-docker/docker-runc-run`）与 containerd `ctr run`（`qemu-docker/docker-containerd-run`）
+已分别作为 QEMU 用例在 guest 内实际跑通，见第 4 节 Phase 2、Phase 3。dockerd 尚无验证记录，
+第 5 节验证矩阵中 Phase 4 的各项即为补上该证据的入口。
 
 ## 4. 分阶段启动路径
 
@@ -111,10 +113,28 @@
 
 ### Phase 3 — containerd（ctr 验证）
 
-- [ ] 部署 containerd，`native` snapshotter + 预导入镜像（`ctr images import` 离线 tar）。
-- [ ] `ctr run` 拉起容器，验证 shim（ttrpc over AF_UNIX SCM_RIGHTS）路径。
+- [x] 部署 containerd 1.7.24，`native` snapshotter + 预导入镜像（`ctr images import` 离线 tar）。
+- [x] `ctr run` 拉起容器，验证 shim（ttrpc over AF_UNIX）路径。
 
 验收：ctr 能列出/启动/停止容器；shim 生命周期完整（无 `ttrpc: closed` 类错误）。
+
+用例：`cargo xtask starry test qemu --arch aarch64 -c qemu-docker/docker-containerd-run`，
+成功标记 `CONTAINERD_RUN_PASSED`。containerd 与 runc 由 `prebuild.sh` 从上游发布下载并
+校验 sha256；busybox OCI 镜像是随用例提交的资产，由 `rebuild-image-asset.sh` 从镜像仓库
+按摘要重建，测试运行时不访问镜像仓库。
+
+两条与本内核能力边界一致的运行条件，均有明确原因：
+
+- **rootless runc**：`ctr run` 通过 `--runc-binary` 选用 `runc --rootless true`。非 rootless
+  runc 会编程 cgroup v2 设备控制器，而内核对整族 `bpf(2)` 设备命令返回 `EOPNOTSUPP`（不伪造
+  生效的策略），容器创建因此在 `bpf_prog_query(BPF_CGROUP_DEVICE)` 失败。rootless 模式不使用
+  该控制器，与 Phase 2 的选择相同。
+- **`--cpu-shares 0`**：默认的 shares 值会让 runc 写入 `cpu.weight`，而本内核的 cgroup v2 只
+  提供 `pids` 控制器。显式置零后 runc 不写该文件。
+
+本阶段未验证：容器的 `ctr tasks` 停止/删除生命周期、`ctr exec`、cgroup 资源限制（无 cpu、
+memory 控制器）、CRI/CNI 网络（内核无 netfilter/CNI）、`keyctl`（runc 调用，内核未实现，
+仅告告不阻塞）。
 
 ### Phase 4 — dockerd
 
@@ -137,7 +157,7 @@
 | runc | busybox `runc run`（`qemu-docker/docker-runc-run`） | Stage A：init 起停正确，ns 隔离可见；Stage B（pids.max EAGAIN）因设备控制器未实现而跳过 |
 | runc | 内核语义探针（starttime/oom NUL/memfd/pipe fchown/bpf 设备控制器拒绝） | `docker-runc-run-probe` 全部断言通过 |
 | 内核 | openat2 RESOLVE_*（`qemu/system/bugfix-openat2-resolve-constraints`） | 合规路径成功，越界 EXDEV/ELOOP，错误优先级与 Linux 一致 |
-| containerd | `ctr run` | shim 生命周期完整 |
+| containerd | `ctr run`（`qemu-docker/docker-containerd-run`） | 容器经 shim 与 rootless runc 启动并输出预期文本；停止/删除与 `ctr exec` 生命周期未验证 |
 | dockerd | `docker run --network=host` | 容器内进程对外可见、日志可回收 |
 | dockerd | `docker exec`/`docker ps` | 基本生命周期操作可用 |
 
