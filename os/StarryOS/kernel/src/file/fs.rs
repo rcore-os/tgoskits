@@ -400,7 +400,7 @@ impl File {
     }
 
     /// Whether this file's device implements tty semantics.
-    fn is_tty(&self) -> bool {
+    pub(crate) fn is_tty(&self) -> bool {
         self.device
             .as_ref()
             .is_some_and(|device| device.driver.is_tty())
