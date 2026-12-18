@@ -542,21 +542,15 @@ impl TtyWrite for UsbSerialWriter {
         self.backend.set_baudrate(new_baud)
     }
 
-    fn update_termios(
-        &self,
-        old: &Termios2,
-        new: &Termios2,
-        drain: bool,
-        publish: &mut dyn FnMut(),
-    ) -> StarryResult<()> {
+    fn configure_termios(&self, old: &Termios2, new: &Termios2) -> StarryResult<()> {
+        // `set_baud` sleeps on a USB control transfer. It runs under this
+        // backend's own output_lock only — never under termios_serial/ldisc
+        // (the tty shared state locks), which the USB RX completion path
+        // contends for. TX draining goes through `TtyWrite::drain` before
+        // this is called, and publication is the caller's tail.
         self.backend.ensure_started()?;
         let _guard = self.backend.output_lock.lock();
-        if drain {
-            self.backend.drain_tx_queue_locked()?;
-        }
-        self.termios_changed(old, new)?;
-        publish();
-        Ok(())
+        self.termios_changed(old, new)
     }
 }
 

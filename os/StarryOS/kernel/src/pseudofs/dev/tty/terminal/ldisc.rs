@@ -117,25 +117,20 @@ pub trait TtyWrite: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Applies an output-side termios transaction and publishes it last.
+    /// Configure the output hardware for a termios change.
     ///
-    /// Serial backends override this to hold their shared output lock across
-    /// drain, hardware configuration, and publication. The callback must only
-    /// publish the already-validated terminal state.
-    fn update_termios(
-        &self,
-        old: &Termios2,
-        new: &Termios2,
-        drain: bool,
-        publish: &mut dyn FnMut(),
-    ) -> StarryResult<()> {
-        if drain {
-            self.drain()?;
-        }
-        self.termios_changed(old, new)?;
-        publish();
-        Ok(())
+    /// This may sleep (USB control transfers, serial reconfigure) and is
+    /// therefore called WITHOUT the tty shared state locks
+    /// (`termios_serial`/`ldisc`) held: readers, input flushes and the USB RX
+    /// path contend for those, so a sleep under them can deadlock against a
+    /// completion that needs `ldisc`. Backend-local output locks are fine.
+    /// A failure here must leave the published termios untouched.
+    fn configure_termios(&self, old: &Termios2, new: &Termios2) -> StarryResult<()> {
+        self.termios_changed(old, new)
     }
+
+    /// Called after the new termios has been published. Must not sleep.
+    fn termios_published(&self) {}
 }
 
 pub fn write_output_bytes<W: TtyWrite + ?Sized>(writer: &W, term: &Termios2, buf: &[u8]) {

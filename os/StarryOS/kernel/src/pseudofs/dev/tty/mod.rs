@@ -293,50 +293,20 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     // Faultable user memory access inside an atomic context (preemption
                     // disabled) will call might_sleep() in handle_page_fault and panic.
                     let legacy = (arg as *const Termios).vm_read(current)?;
-                    // Linux drains TX (`tty_wait_until_sent`) before taking the
-                    // termios rwsem. A hardware serial drain sleeps in
-                    // `wait_idle`, so it must run before the three lock guards,
-                    // never while they are held (锁绝不跨睡眠); only TCSETSF and
-                    // TCSETSW drain, as before.
-                    if matches!(cmd, TCSETSF | TCSETSW) {
-                        self.writer.drain()?;
-                    }
-                    // Linux's `tty_set_termios` holds `termios_rwsem` for
-                    // writing while it applies the update and wakes readers.
-                    // `termios_serial` is that writer lock; readers hold it
-                    // only for one non-blocking sample and copy, never across
-                    // a blocking wait, so a sleeping read cannot pin it.
-                    let _serial = self.terminal.termios_serial.lock();
-                    let mut ldisc = self.ldisc.lock();
-                    let _update = self.terminal.termios_update.lock();
                     let termios = Arc::new(self.terminal.load_termios().with_legacy(legacy));
-                    // The TX drain already happened outside the guards above.
-                    // Linux's set_termios discards unread input (TCSAFLUSH)
-                    // before publishing the new termios, so a reader woken by
-                    // the update never observes input the call discarded.
-                    if cmd == TCSETSF {
-                        ldisc.drain_input()?;
-                    }
-                    apply_termios_update(&self.writer, &self.terminal, termios, false)?;
-                    ldisc.on_termios_updated();
+                    self.apply_termios_command(
+                        termios,
+                        cmd == TCSETSF,
+                        matches!(cmd, TCSETSF | TCSETSW),
+                    )?;
                 }
                 TCSETS2 | TCSETSF2 | TCSETSW2 => {
                     let termios = Arc::new((arg as *const Termios2).vm_read(current)?);
-                    // Same drain-outside-locks ordering as the legacy arm.
-                    if matches!(cmd, TCSETSF2 | TCSETSW2) {
-                        self.writer.drain()?;
-                    }
-                    // Same writer ordering as the legacy TCSETS arm.
-                    let _serial = self.terminal.termios_serial.lock();
-                    let mut ldisc = self.ldisc.lock();
-                    let _update = self.terminal.termios_update.lock();
-                    // The TX drain already happened outside the guards above.
-                    // Same flush-before-publish ordering as the legacy arm.
-                    if cmd == TCSETSF2 {
-                        ldisc.drain_input()?;
-                    }
-                    apply_termios_update(&self.writer, &self.terminal, termios, false)?;
-                    ldisc.on_termios_updated();
+                    self.apply_termios_command(
+                        termios,
+                        cmd == TCSETSF2,
+                        matches!(cmd, TCSETSF2 | TCSETSW2),
+                    )?;
                 }
                 TIOCGPGRP => {
                     let foreground = self
@@ -535,16 +505,46 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     }
 }
 
-fn apply_termios_update<W: TtyWrite>(
-    writer: &W,
-    terminal: &Terminal,
-    termios: Arc<Termios2>,
-    drain: bool,
-) -> StarryResult<()> {
-    let old = terminal.load_termios();
-    writer.update_termios(old.as_ref(), termios.as_ref(), drain, &mut || {
-        *terminal.termios.lock_irqsave() = termios.clone();
-    })
+impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
+    /// Run one termios transaction (the body of `TCSETS*`/`TCSETS2*` after
+    /// the user struct has been read).
+    ///
+    /// Ordering follows Linux `tty_set_termios` split at its sleep boundary:
+    /// the hardware configuration may sleep (USB control transfers) and runs
+    /// WITHOUT `termios_serial`/`ldisc` — readers, input flushes and the USB
+    /// RX completion path contend for those, so a sleep under them can
+    /// deadlock against a completion that needs `ldisc`. `termios_update`
+    /// serializes the whole setter transaction (sample → configure →
+    /// publish); only the two ioctl arms take it, so no setter can publish
+    /// between another setter's configure and publish. A failed
+    /// configuration publishes nothing. The publish tail is one short
+    /// non-sleeping critical section that keeps the flush-before-publish
+    /// order (TCSAFLUSH: a reader woken by the update never observes input
+    /// the call discarded), and afterwards the writer notifies its peers.
+    fn apply_termios_command(
+        &self,
+        new: Arc<Termios2>,
+        flush_input: bool,
+        drain_tx: bool,
+    ) -> StarryResult<()> {
+        let _update = self.terminal.termios_update.lock();
+        if drain_tx {
+            self.writer.drain()?;
+        }
+        let old = self.terminal.load_termios();
+        self.writer.configure_termios(old.as_ref(), new.as_ref())?;
+        {
+            let _serial = self.terminal.termios_serial.lock();
+            let mut ldisc = self.ldisc.lock();
+            if flush_input {
+                ldisc.drain_input()?;
+            }
+            *self.terminal.termios.lock_irqsave() = new;
+            ldisc.on_termios_updated();
+        }
+        self.writer.termios_published();
+        Ok(())
+    }
 }
 
 impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
@@ -638,90 +638,157 @@ impl DeviceDriver for CurrentTty {
 #[cfg(all(test, not(axtest)))]
 mod tests {
     use alloc::{sync::Arc, vec, vec::Vec};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, Weak};
 
-    use super::{Terminal, Termios2, TtyWrite, apply_termios_update};
+    use axpoll_set::PollSet;
+
+    use super::{
+        ProcessMode, Terminal, Termios2, Tty, TtyConfig, TtyOrigin, TtyRead, TtyWrite,
+    };
     use crate::StarryResult;
 
-    struct TermiosOrderWriter {
+    /// Observes the lock state the termios transaction runs with: the
+    /// `termios_serial`/`ldisc` reader locks must be free while the hardware
+    /// is configured (that call may sleep), while `termios_update` is
+    /// deliberately held to serialize the setter transaction.
+    type Observation = (&'static str, bool, bool, bool);
+
+    struct MockReader;
+
+    impl TtyRead for MockReader {
+        fn read(&mut self, _buf: &mut [u8]) -> usize {
+            0
+        }
+
+        fn discard_input(&mut self) -> StarryResult<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct ProbeWriter {
         terminal: Arc<Terminal>,
-        events: Arc<Mutex<Vec<&'static str>>>,
+        ldisc: Arc<Mutex<Option<Weak<Tty<MockReader, ProbeWriter>>>>>,
+        observed: Arc<Mutex<Vec<Observation>>>,
         fail_configuration: bool,
     }
 
-    impl TtyWrite for TermiosOrderWriter {
+    impl ProbeWriter {
+        fn record(&self, phase: &'static str) {
+            let serial_free = self.terminal.termios_serial.try_lock().is_some();
+            let update_free = self.terminal.termios_update.try_lock().is_some();
+            let ldisc_free = self
+                .ldisc
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .map(|tty| tty.ldisc.try_lock().is_some())
+                .unwrap_or(true);
+            self.observed
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push((phase, serial_free, update_free, ldisc_free));
+        }
+    }
+
+    impl TtyWrite for ProbeWriter {
         fn write(&self, _buf: &[u8]) {}
 
         fn drain(&self) -> StarryResult<()> {
-            self.events
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push("drain");
+            self.record("drain");
             Ok(())
         }
 
-        fn termios_changed(&self, _old: &Termios2, new: &Termios2) -> StarryResult<()> {
-            let event = if self.terminal.load_termios().baudrate() == new.baudrate() {
-                "configure_after_publish"
-            } else {
-                "configure_before_publish"
-            };
-            self.events
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push(event);
+        fn termios_changed(&self, _old: &Termios2, _new: &Termios2) -> StarryResult<()> {
+            self.record("configure");
             if self.fail_configuration {
                 return Err(crate::StarryError::InvalidInput);
             }
             Ok(())
         }
+
+        fn termios_published(&self) {
+            self.record("published");
+        }
+    }
+
+    fn probe_tty(
+        fail_configuration: bool,
+    ) -> (Arc<Tty<MockReader, ProbeWriter>>, Arc<Mutex<Vec<Observation>>>) {
+        let terminal = Arc::new(Terminal::default());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let ldisc_slot: Arc<Mutex<Option<Weak<Tty<MockReader, ProbeWriter>>>>> =
+            Arc::new(Mutex::new(None));
+        let writer = ProbeWriter {
+            terminal: terminal.clone(),
+            ldisc: ldisc_slot.clone(),
+            observed: observed.clone(),
+            fail_configuration,
+        };
+        let tty = Tty::new(
+            terminal,
+            TtyOrigin::Hardware,
+            TtyConfig {
+                reader: MockReader,
+                writer,
+                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
+            },
+        );
+        *ldisc_slot.lock().unwrap_or_else(|error| error.into_inner()) =
+            Some(Arc::downgrade(&tty));
+        (tty, observed)
+    }
+
+    /// The hardware configuration may sleep (USB control transfer), so it
+    /// must run without the reader locks (`termios_serial`/`ldisc`). The
+    /// setter transaction lock (`termios_update`) is deliberately held to
+    /// serialize sample -> configure -> publish.
+    #[test]
+    fn termios_configure_runs_without_reader_locks() {
+        let (tty, observed) = probe_tty(false);
+        tty.apply_termios_command(Arc::new(Termios2::default_b115200()), false, false)
+            .unwrap();
+        let events = observed.lock().unwrap_or_else(|error| error.into_inner());
+        let (_, serial_free, update_free, ldisc_free) = events
+            .iter()
+            .find(|(phase, ..)| *phase == "configure")
+            .expect("configure observed");
+        assert!(
+            *serial_free,
+            "termios_serial must not be held during configure"
+        );
+        assert!(*ldisc_free, "ldisc must not be held during configure");
+        assert!(
+            !(*update_free),
+            "termios_update serializes the setter transaction"
+        );
     }
 
     #[test]
     fn termios_hardware_update_precedes_publication() {
-        let terminal = Arc::new(Terminal::default());
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let writer = TermiosOrderWriter {
-            terminal: terminal.clone(),
-            events: events.clone(),
-            fail_configuration: false,
-        };
-
-        apply_termios_update(
-            &writer,
-            &terminal,
-            Arc::new(Termios2::default_b115200()),
-            true,
-        )
-        .unwrap();
-
-        assert_eq!(
-            *events.lock().unwrap_or_else(|error| error.into_inner()),
-            vec!["drain", "configure_before_publish"]
-        );
-        assert_eq!(terminal.load_termios().baudrate(), Some(115_200));
+        let (tty, observed) = probe_tty(false);
+        tty.apply_termios_command(Arc::new(Termios2::default_b115200()), false, true)
+            .unwrap();
+        let events = observed.lock().unwrap_or_else(|error| error.into_inner());
+        let phases: Vec<&str> = events.iter().map(|(phase, ..)| *phase).collect();
+        assert_eq!(phases, vec!["drain", "configure", "published"]);
+        assert_eq!(tty.terminal.load_termios().baudrate(), Some(115_200));
     }
 
     #[test]
     fn failed_termios_hardware_update_preserves_published_state() {
-        let terminal = Arc::new(Terminal::default());
-        let old_baudrate = terminal.load_termios().baudrate();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let writer = TermiosOrderWriter {
-            terminal: terminal.clone(),
-            events,
-            fail_configuration: true,
-        };
-
+        let (tty, observed) = probe_tty(true);
+        let old_baudrate = tty.terminal.load_termios().baudrate();
         assert!(
-            apply_termios_update(
-                &writer,
-                &terminal,
-                Arc::new(Termios2::default_b115200()),
-                false,
-            )
-            .is_err()
+            tty.apply_termios_command(Arc::new(Termios2::default_b115200()), false, false)
+                .is_err()
         );
-        assert_eq!(terminal.load_termios().baudrate(), old_baudrate);
+        assert_eq!(tty.terminal.load_termios().baudrate(), old_baudrate);
+        let events = observed.lock().unwrap_or_else(|error| error.into_inner());
+        assert!(
+            events.iter().all(|(phase, ..)| *phase != "published"),
+            "a failed configuration must not publish"
+        );
     }
 }
