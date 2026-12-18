@@ -20,6 +20,7 @@ aic8800
 rdif-eth
 ax-task
 ax-runtime
+ax-std
 ax-block
 ax-fs-ng
 ax-io
