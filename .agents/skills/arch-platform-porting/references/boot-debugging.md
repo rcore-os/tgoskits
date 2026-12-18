@@ -1,5 +1,7 @@
 # 启动调试参考
 
+AArch64 和 RISC-V64 的热入口由 `Someboot` ELF note 声明。关闭 MMU 后先按物理地址校验交接窗口和设备树，再建立内核映射。此时不得使用依赖镜像边界的 `phys_to_virt`。
+
 ## StarryNixOS 块根初始化入口
 
 `apps/starry/nixos/flake.nix` 的 `mkRootfs` 生成 `/init` 链接；块根默认候选

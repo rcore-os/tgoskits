@@ -4,13 +4,22 @@ use super::{addrspace::KERNEL_BASE, head::_head};
 
 const R_X86_64_RELATIVE: u32 = 8;
 
+unsafe extern "C" {
+    fn __rela_dyn_begin();
+    fn __rela_dyn_end();
+}
+
 pub fn relocate() {
     assert!(try_relocate(), "invalid kernel relocation table");
 }
 
 pub fn reset() {
     unsafe {
-        crate::elf::reset(R_X86_64_RELATIVE);
+        crate::elf::reset(
+            sym_addr!(__rela_dyn_begin) as _,
+            sym_addr!(__rela_dyn_end) as _,
+            R_X86_64_RELATIVE,
+        );
     }
 }
 
@@ -20,8 +29,6 @@ fn get_load_offset() -> i128 {
 
 pub(crate) extern "sysv64" fn try_relocate() -> bool {
     unsafe extern "C" {
-        fn __rela_dyn_begin();
-        fn __rela_dyn_end();
         fn _srodata();
         fn __cpu0_stack();
     }

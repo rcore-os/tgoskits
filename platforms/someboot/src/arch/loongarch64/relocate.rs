@@ -26,7 +26,11 @@ pub(crate) fn try_relocate() -> bool {
 
 pub fn reset() {
     unsafe {
-        crate::elf::reset(R_LARCH_RELATIVE);
+        crate::elf::reset(
+            sym_running_addr!(__rela_dyn_begin) as _,
+            sym_running_addr!(__rela_dyn_end) as _,
+            R_LARCH_RELATIVE,
+        );
     }
 }
 
