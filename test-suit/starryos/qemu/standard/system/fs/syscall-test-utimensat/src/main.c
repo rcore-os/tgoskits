@@ -1636,6 +1636,133 @@ void test_fallocate_allocate_semantics(void)
 	TEST_DONE();
 }
 
+void test_unprivileged_utimensat_dirty_mmap_no_writeback(void)
+{
+	TEST_START("unprivileged_utimensat_dirty_mmap_no_writeback");
+	CHECK(access(EXT4DIR, W_OK | X_OK) == 0 && is_ext4_path(EXT4DIR),
+	      "ext4 test dir not available for unprivileged dirty mmap test");
+
+	unlink(EXT4FILE);
+	int fd = open(EXT4FILE, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	CHECK(fd >= 0, "create dirty mmap perms test file");
+	CHECK_RET(fchmod(fd, 0644), 0, "fchmod 0644 dirty mmap test file");
+	CHECK_RET(ftruncate(fd, 4096), 0, "ftruncate dirty mmap test file");
+
+	struct timespec base_ts[2];
+	time_t base_sec = time(NULL) - 60;
+	base_ts[0].tv_sec = base_sec;
+	base_ts[0].tv_nsec = 0;
+	base_ts[1].tv_sec = base_sec;
+	base_ts[1].tv_nsec = 0;
+	CHECK_RET(futimens(fd, base_ts), 0, "set baseline futimens before dirty mmap");
+
+	char *map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(map != MAP_FAILED, "mmap MAP_SHARED for dirty mmap perms test");
+
+	/* Dirty page 0 and leave it mapped writable without msync/fsync. */
+	*(volatile char *)map = 'D';
+	struct stat st_before;
+	CHECK_RET(fstat(fd, &st_before), 0, "fstat after initial dirty mmap store");
+
+	pid_t pid = fork();
+	CHECK(pid >= 0, "fork unprivileged dirty mmap utimensat check");
+	if (pid == 0) {
+		if (setgid(1000) != 0 || setuid(1000) != 0)
+			_exit(10);
+
+		struct timespec exp_ts[2] = {
+			{ .tv_sec = 1000, .tv_nsec = 0 },
+			{ .tv_sec = 2000, .tv_nsec = 0 },
+		};
+		if (utimensat(AT_FDCWD, EXT4FILE, exp_ts, 0) != -1 || errno != EPERM)
+			_exit(11);
+		if (utimensat(AT_FDCWD, EXT4FILE, NULL, 0) != -1 || errno != EACCES)
+			_exit(12);
+
+		struct timespec now_ts[2] = {
+			{ .tv_sec = 0, .tv_nsec = UTIME_NOW },
+			{ .tv_sec = 0, .tv_nsec = UTIME_NOW },
+		};
+		if (utimensat(AT_FDCWD, EXT4FILE, now_ts, 0) != -1 || errno != EACCES)
+			_exit(13);
+
+#ifdef SYS_utimes
+		struct timeval tv[2] = { { 1000, 0 }, { 2000, 0 } };
+		if (syscall(SYS_utimes, EXT4FILE, tv) != -1 || errno != EPERM)
+			_exit(14);
+		if (syscall(SYS_utimes, EXT4FILE, NULL) != -1 || errno != EACCES)
+			_exit(15);
+#endif
+#ifdef SYS_utime
+		struct utimbuf ub = { 1000, 2000 };
+		if (syscall(SYS_utime, EXT4FILE, &ub) != -1 || errno != EPERM)
+			_exit(16);
+		if (syscall(SYS_utime, EXT4FILE, NULL) != -1 || errno != EACCES)
+			_exit(17);
+#endif
+		_exit(0);
+	}
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid unprivileged dirty mmap utimensat");
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "unprivileged utimensat/utimes/utime on dirty mmap file returned expected EPERM/EACCES");
+
+	struct stat st_after_denied;
+	CHECK_RET(fstat(fd, &st_after_denied), 0, "fstat after denied utimensat calls");
+	CHECK(st_after_denied.st_atim.tv_sec == st_before.st_atim.tv_sec &&
+	      st_after_denied.st_atim.tv_nsec == st_before.st_atim.tv_nsec,
+	      "denied utimensat modified atime");
+	CHECK(st_after_denied.st_mtim.tv_sec == st_before.st_mtim.tv_sec &&
+	      st_after_denied.st_mtim.tv_nsec == st_before.st_mtim.tv_nsec,
+	      "denied utimensat modified mtime");
+	CHECK(st_after_denied.st_ctim.tv_sec == st_before.st_ctim.tv_sec &&
+	      st_after_denied.st_ctim.tv_nsec == st_before.st_ctim.tv_nsec,
+	      "denied utimensat modified ctime");
+
+	/* If denied utimensat had wrongly triggered writeback and write-protected
+	 * the MAP_SHARED PTE, this store would fault into mark_mmap_dirty_page
+	 * and advance mtime/ctime. */
+	sleep(1);
+	*(volatile char *)map = 'E';
+	struct stat st_after_store;
+	CHECK_RET(fstat(fd, &st_after_store), 0, "fstat after second dirty mmap store");
+	CHECK(st_after_store.st_mtim.tv_sec == st_before.st_mtim.tv_sec &&
+	      st_after_store.st_mtim.tv_nsec == st_before.st_mtim.tv_nsec,
+	      "denied utimensat write-protected MAP_SHARED PTE (mtime advanced)");
+	CHECK(st_after_store.st_ctim.tv_sec == st_before.st_ctim.tv_sec &&
+	      st_after_store.st_ctim.tv_nsec == st_before.st_ctim.tv_nsec,
+	      "denied utimensat write-protected MAP_SHARED PTE (ctime advanced)");
+
+	/* Root futimens must succeed, flush the dirty page first, and preserve
+	 * the explicit mtime across a subsequent msync. */
+	struct timespec explicit_ts[2] = {
+		{ .tv_sec = 1111111, .tv_nsec = 0 },
+		{ .tv_sec = 2222222, .tv_nsec = 0 },
+	};
+	CHECK_RET(futimens(fd, explicit_ts), 0, "root futimens on dirty mmap file");
+	sleep(1);
+	CHECK_RET(msync((void *)map, 4096, MS_SYNC), 0, "msync after root futimens");
+
+	struct stat st_after_msync;
+	CHECK_RET(fstat(fd, &st_after_msync), 0, "fstat after msync following root futimens");
+	CHECK(st_after_msync.st_mtim.tv_sec == 2222222 &&
+	      st_after_msync.st_mtim.tv_nsec == 0,
+	      "msync overwrote explicit root futimens mtime");
+
+	CHECK_RET(munmap((void *)map, 4096), 0, "munmap dirty mmap perms file");
+	CHECK_RET(close(fd), 0, "close dirty mmap perms file");
+
+	int rfd = open(EXT4FILE, O_RDONLY);
+	CHECK(rfd >= 0, "reopen dirty mmap perms file");
+	char verify_byte = 0;
+	CHECK(pread(rfd, &verify_byte, 1, 0) == 1 && verify_byte == 'E',
+	      "dirty mmap store 'E' did not persist after root futimens and msync");
+	CHECK_RET(close(rfd), 0, "close verify fd for dirty mmap perms file");
+
+	unlink(EXT4FILE);
+	TEST_DONE();
+}
+
 /* ================================================================ */
 
 int main(void)
@@ -1663,6 +1790,7 @@ int main(void)
 	test_aio_pwrite_setid_and_times();
 	test_cap_fsetid_exemption();
 	test_fallocate_allocate_semantics();
+	test_unprivileged_utimensat_dirty_mmap_no_writeback();
 
 	printf("UTIMENSAT_TESTS_PASSED\n");
 	return 0;
