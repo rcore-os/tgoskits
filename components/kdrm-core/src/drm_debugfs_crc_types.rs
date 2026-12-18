@@ -15,22 +15,36 @@ use core::{
 use drm_kapi::types::{Spinlock, WaitQueueHead};
 
 #[repr(C)]
+/// One queued frame containing CRTC cyclic-redundancy-check values.
 pub struct DrmCrtcCrcEntry {
+    /// Whether `frame` holds a valid frame counter for this record.
     pub has_frame_counter: bool,
+    /// Frame counter associated with the captured CRC values.
     pub frame: u32,
+    /// Captured CRC values, one per configured CRC component.
     pub crcs: [u32; 10],
 }
 
 #[repr(C, align(8))]
+/// Per-CRTC CRC capture state exposed through debugfs.
 pub struct DrmCrtcCrc {
+    /// Spinlock protecting the CRC ring buffer and capture flags.
     pub lock: Spinlock,
+    /// NUL-terminated name of the active CRC source, or null when disabled.
     pub source: *mut c_char,
+    /// Whether the debugfs CRC channel is open and capture is active.
     pub opened: bool,
+    /// Whether capture dropped records because the ring buffer filled.
     pub overflow: bool,
+    /// Pointer to the circular buffer of CRC entry records.
     pub entries: *mut DrmCrtcCrcEntry,
+    /// Index of the next record slot to write.
     pub head: i32,
+    /// Index of the oldest unread record slot.
     pub tail: i32,
+    /// Number of CRC values stored in each ring-buffer entry.
     pub values_cnt: usize,
+    /// Wait queue woken when CRC records are produced or capture stops.
     pub wq: WaitQueueHead,
 }
 

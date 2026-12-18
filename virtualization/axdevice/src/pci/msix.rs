@@ -31,6 +31,7 @@ pub const MSIX_TABLE_ENTRY_SIZE: u64 = 16;
 
 /// Message Control register bits (low 16-bit half of the capability dword).
 pub const MSIX_MESSAGE_CONTROL_ENABLE: u16 = 0x8000;
+/// Message Control function-mask bit; when set, masks all MSI-X vectors.
 pub const MSIX_MESSAGE_CONTROL_FUNCTION_MASK: u16 = 0x4000;
 
 /// Largest encodable Table Size value plus one (Message Control bits 10:0).

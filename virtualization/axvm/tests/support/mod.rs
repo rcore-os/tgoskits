@@ -330,6 +330,10 @@ impl Fixture {
         let snapshot = self.vm.snapshot();
         ensure!(snapshot.state == VmStatus::Stopped, "guest did not stop");
         ensure!(
+            snapshot.run_retirement == Some(axvm::RunRetirement::Released),
+            "guest did not release its run resources"
+        );
+        ensure!(
             snapshot
                 .vcpu
                 .iter()

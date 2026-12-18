@@ -3,6 +3,7 @@ pub use rdif_base::DriverGeneric;
 
 use crate::{Descriptor, error::FdtChildProviderError, probe::fdt::FdtChild};
 
+/// Placeholder driver interface for platform devices without a concrete driver.
 pub struct Empty;
 
 impl DriverGeneric for Empty {
@@ -11,7 +12,10 @@ impl DriverGeneric for Empty {
     }
 }
 
+/// A discovered platform device that owns registration metadata and driver
+/// interfaces.
 pub struct PlatformDevice {
+    /// Discovery metadata and stable identity of this platform device.
     pub descriptor: Descriptor,
 }
 
@@ -20,6 +24,7 @@ impl PlatformDevice {
         Self { descriptor }
     }
 
+    /// Returns the discovery metadata and identity for this device.
     pub fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
@@ -67,6 +72,11 @@ impl PlatformDevice {
         crate::probe::fdt::commit_parent_and_child(self, parent_driver, child, child_driver)
     }
 
+    /// Registers a PCIe controller driver for this platform device.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the same device ID already exposes a [`PcieController`].
     pub fn register_pcie(&self, drv: PcieController) {
         crate::edit(|manager| {
             manager.dev_container.insert(self.descriptor.clone(), drv);

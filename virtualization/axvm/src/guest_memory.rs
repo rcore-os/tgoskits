@@ -26,6 +26,14 @@ pub struct GuestRange {
 }
 
 impl GuestRange {
+    /// Creates a non-empty half-open guest physical range.
+    ///
+    /// The range covers `[start, start + length)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AxVmError::InvalidConfig`] when `length` is zero or
+    /// `start + length` overflows the guest address width.
     pub fn new(start: GuestPhysAddr, length: usize) -> AxVmResult<Self> {
         if length == 0 || start.as_usize().checked_add(length).is_none() {
             return Err(AxVmError::invalid_config("invalid guest mapping range"));

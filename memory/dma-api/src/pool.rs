@@ -22,10 +22,19 @@ pub(crate) struct ContiguousBufferConfig {
 
 #[cfg(feature = "pool")]
 #[derive(Clone)]
+/// Cloneable handle to a bounded pool of contiguous byte DMA buffers.
+///
+/// Returned buffers are recycled through this pool when dropped while the pool
+/// remains alive; requests beyond the cached capacity allocate a fresh
+/// contiguous buffer.
 pub struct ContiguousBufferPool {
     inner: Arc<RawSpinLock<Inner>>,
 }
 
+/// Contiguous byte DMA buffer borrowed from a `ContiguousBufferPool`.
+///
+/// The value dereferences to [`ContiguousArray<u8>`] for the full owned-buffer
+/// API and returns its storage to the originating pool on drop.
 pub struct ContiguousBuffer {
     data: Option<ContiguousArray<u8>>,
     #[cfg(feature = "pool")]
@@ -102,6 +111,8 @@ impl ContiguousBufferPool {
         }
     }
 
+    /// Returns a recycled or newly allocated buffer matching the pool's
+    /// configured layout, direction, and device constraints.
     pub fn alloc(&self) -> Result<ContiguousBuffer, DmaError> {
         let config;
         let dev;

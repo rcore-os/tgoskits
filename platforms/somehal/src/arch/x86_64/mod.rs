@@ -1,3 +1,5 @@
+//! x86_64 platform integration for IOAPIC, LAPIC, MSI, and timer interrupts.
+
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,6 +21,7 @@ use crate::{
 
 mod lapic;
 mod msi;
+/// Local-APIC-backed system timer integration for x86_64.
 pub mod timer;
 mod vector;
 
@@ -35,6 +38,7 @@ static IOAPIC_CPU_IF: X86IoApicCpuInterface = X86IoApicCpuInterface::new();
 // Publish during probe: hard-IRQ masking must not look up either registry.
 static IOAPIC_INTC: OnceLock<rdrive::Device<rdif_intc::Intc>> = OnceLock::new();
 
+/// x86_64 platform operations used by the generic IRQ framework.
 pub struct Plat;
 
 module_driver!(
@@ -286,6 +290,7 @@ impl PlatOp for Plat {
     }
 }
 
+/// An acknowledged LAPIC interrupt whose EOI is deferred until completion.
 pub struct ActiveIrq {
     irq: IrqId,
     completion_pending: bool,
@@ -299,6 +304,7 @@ impl ActiveIrq {
         }
     }
 
+    /// Returns the framework IRQ identifier of this active interrupt.
     pub fn id(&self) -> IrqId {
         self.irq
     }

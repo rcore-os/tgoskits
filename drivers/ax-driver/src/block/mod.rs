@@ -14,6 +14,7 @@ mod cvsd;
 #[cfg(feature = "k230-sdhci")]
 mod k230_sdhci;
 #[cfg(feature = "nvme")]
+/// NVMe PCI controller discovery and block driver registration.
 pub mod nvme;
 #[cfg(feature = "phytium-mci")]
 mod phytium_mci;

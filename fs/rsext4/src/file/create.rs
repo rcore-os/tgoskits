@@ -23,12 +23,19 @@ pub(crate) enum CreateInodePayload<'a> {
 /// generations are the existing on-disk values, not new allocation epochs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreatedEntry<'a> {
+    /// Parent directory inode number.
     pub parent: InodeNumber,
+    /// On-disk generation of the parent directory when the entry was captured.
     pub parent_generation: u32,
+    /// Name of the directory entry.
     pub name: FileName<'a>,
+    /// Inode number bound by the directory entry.
     pub inode: InodeNumber,
+    /// On-disk generation of the bound inode when the entry was captured.
     pub generation: u32,
+    /// Owner user ID of the bound inode.
     pub uid: u32,
+    /// Owner group ID of the bound inode.
     pub gid: u32,
 }
 

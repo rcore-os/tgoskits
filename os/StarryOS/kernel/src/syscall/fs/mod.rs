@@ -36,6 +36,12 @@ impl Cred {
         NodePermission::from_bits_truncate(mode.bits() >> shift)
     }
 
+    /// Check MAY_WRITE for a regular inode using an authoritative DAC snapshot.
+    pub(crate) fn can_write_regular(&self, uid: u32, gid: u32, mode: NodePermission) -> bool {
+        self.check_inode(uid, gid, mode, false, NodePermission::OTHER_WRITE)
+            .is_ok()
+    }
+
     pub(crate) fn check_inode(
         &self,
         uid: u32,
@@ -118,6 +124,40 @@ impl AccessPolicy for Cred {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+
+    use super::*;
+
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
+    fn regular_write_respects_filesystem_identity_and_permission_class() {
+        let mut cred = Cred::root();
+        cred.fsuid = 123;
+        cred.fsgid = 456;
+        cred.groups = Arc::from([789]);
+        cred.cap_effective = 0;
+
+        for (uid, gid, mode, expected) in [
+            (123, 789, 0o020, false), // Owner class takes precedence over group.
+            (123, 111, 0o200, true),
+            (111, 456, 0o020, true),
+            (111, 789, 0o020, true),
+            (111, 789, 0o002, false), // Group class takes precedence over other.
+            (111, 222, 0o002, true),
+            (0, 0, 0o600, false), // Real / effective UID is not FSUID.
+        ] {
+            assert_eq!(
+                cred.can_write_regular(uid, gid, NodePermission::from_bits_truncate(mode),),
+                expected,
+                "uid={uid} gid={gid} mode={mode:o}",
+            );
+        }
+        assert!(Cred::root().can_write_regular(111, 222, NodePermission::empty()));
     }
 }
 

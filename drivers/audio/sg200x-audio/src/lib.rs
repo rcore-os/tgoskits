@@ -51,23 +51,36 @@ fn io_fence() {
 
 /// Owned mappings of the SG2002 audio and system DMA registers.
 pub struct Resources {
+    /// ADC analog frontend mapping, at least 0x20 bytes and 4-byte aligned.
     pub adc: Mmio,
+    /// DAC analog control mapping, at least 0x24 bytes and 4-byte aligned.
     pub dac: Mmio,
+    /// I2S0 capture controller mapping, at least 0x84 bytes and 4-byte aligned.
     pub i2s: Mmio,
+    /// I2S0 MCLK/clock generator mapping, at least 0x68 bytes and 4-byte aligned.
     pub mclk: Mmio,
+    /// AIAO subsystem control mapping, at least 0x64 bytes and 4-byte aligned.
     pub aiao: Mmio,
+    /// Clock and reset generator mapping, at least 0x858 bytes and 4-byte aligned.
     pub crg: Mmio,
+    /// Reset-controller mapping, at least 0x0c bytes and 4-byte aligned.
     pub reset: Mmio,
+    /// System DMAC mapping, at least 0x900 bytes and 8-byte aligned.
     pub dma: Mmio,
+    /// Board reference oscillator frequency in hertz; must be nonzero.
     pub oscillator_hz: u32,
 }
 
 /// Platform-reserved system DMAC channel and receive handshake route.
 #[derive(Clone, Copy, Debug)]
 pub struct DmaRoute {
+    /// DMAC channel index in the range `0..8`.
     pub channel: u8,
+    /// DMAC receive handshake/request selector in the range `0..16`.
     pub request: u8,
+    /// DMAC master port used for memory accesses; must be `0` or `1`.
     pub memory_master: u8,
+    /// DMAC master port used for peripheral accesses; must be `0` or `1`.
     pub peripheral_master: u8,
 }
 

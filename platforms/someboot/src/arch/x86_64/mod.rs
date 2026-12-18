@@ -1,3 +1,5 @@
+//! x86_64 boot architecture implementation.
+
 #[macro_use]
 mod _macros;
 
@@ -25,6 +27,7 @@ use crate::{ArchTrait, DCacheOp, mem::PageTableInfo, power::CpuOnError};
 #[cfg(efi)]
 pub(crate) const SUPPORTS_UNCACHED_RAM: bool = true;
 
+/// x86_64 implementation of the boot architecture operations.
 pub struct Arch;
 
 impl ArchTrait for Arch {

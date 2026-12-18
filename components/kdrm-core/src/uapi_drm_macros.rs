@@ -10,7 +10,9 @@
 /// `_IOC_NONE` / `_IOC_WRITE` / `_IOC_READ` direction bits (x86_64 generic
 /// ioctl encoding: 2-bit direction, 14-bit size, 8-bit type, 8-bit number).
 pub const IOC_NONE: u32 = 0;
+/// Direction bit (`_IOC_WRITE`) indicating that userspace writes data to the kernel.
 pub const IOC_WRITE: u32 = 1;
+/// Direction bit (`_IOC_READ`) indicating that the kernel writes data back to userspace.
 pub const IOC_READ: u32 = 2;
 
 const IOC_NRBITS: u32 = 8;
@@ -53,12 +55,18 @@ pub const DRM_IOCTL_BASE: u32 = b'd' as u32;
 pub const fn drm_io(nr: u32) -> u32 {
     io(DRM_IOCTL_BASE, nr)
 }
+/// Encodes Linux `DRM_IOR(nr, size)` as a read-direction ioctl on the DRM `'d'` type with an
+/// argument of `size` bytes.
 pub const fn drm_ior(nr: u32, size: u32) -> u32 {
     ior(DRM_IOCTL_BASE, nr, size)
 }
+/// Encodes Linux `DRM_IOW(nr, size)` as a write-direction ioctl on the DRM `'d'` type with an
+/// argument of `size` bytes.
 pub const fn drm_iow(nr: u32, size: u32) -> u32 {
     iow(DRM_IOCTL_BASE, nr, size)
 }
+/// Encodes Linux `DRM_IOWR(nr, size)` as a read/write-direction ioctl on the DRM `'d'` type with an
+/// argument of `size` bytes.
 pub const fn drm_iowr(nr: u32, size: u32) -> u32 {
     iowr(DRM_IOCTL_BASE, nr, size)
 }

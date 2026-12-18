@@ -37,6 +37,7 @@ struct DmaFenceArrayCallback {
 /// the fixed fields, one per member, so one allocation covers the whole array.
 #[repr(C)]
 pub struct DmaFenceArray {
+    /// Common DMA-fence header embedded at the start of the composite fence.
     pub base: DmaFence,
     num_fences: u32,
     num_pending: AtomicT,
@@ -79,6 +80,7 @@ unsafe fn init_container_fence(
 }
 
 #[unsafe(no_mangle)]
+/// Default fence operations for composite array fences.
 pub static dma_fence_array_ops: DmaFenceOps = DmaFenceOps {
     get_driver_name: Some(array_driver_name),
     get_timeline_name: Some(array_timeline_name),

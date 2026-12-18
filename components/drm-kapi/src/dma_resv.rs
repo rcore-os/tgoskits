@@ -27,6 +27,10 @@ use crate::{
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+/// Cursor state for iterating over the fences stored in a [`DmaResv`].
+///
+/// The layout matches Linux `struct dma_resv_iter`; initialize it through the
+/// public iteration entry points rather than by populating fields directly.
 pub struct DmaResvIter {
     obj: *mut DmaResv,
     usage: u32,

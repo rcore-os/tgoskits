@@ -21,9 +21,13 @@ use crate::sync::mutex::{
 /// Borrowed fixed storage for one external PI mutex.
 #[derive(Clone, Copy)]
 pub struct MutexStorage<'lock> {
+    /// Atomic owner word used by the scheduler priority-inheritance state.
     pub owner: &'lock AtomicU64,
+    /// Generation counter used to reject stale waiters and handoffs.
     pub generation: &'lock AtomicU64,
+    /// Atomic waiter-state word for the mutex protocol.
     pub wait_state: &'lock AtomicU8,
+    /// Inline fixed storage for scheduler-owned waiter records.
     pub wait_words: &'lock UnsafeCell<[MaybeUninit<usize>; PI_MUTEX_WAIT_STORAGE_WORDS]>,
 }
 
@@ -40,19 +44,29 @@ impl<'lock> MutexStorage<'lock> {
 
 /// Exclusive fixed storage borrowed while an external PI mutex is destroyed.
 pub struct MutexStorageMut<'lock> {
+    /// Exclusive reference to the atomic owner word.
     pub owner: &'lock mut AtomicU64,
+    /// Exclusive reference to the waiter generation counter.
     pub generation: &'lock mut AtomicU64,
+    /// Exclusive reference to the atomic waiter-state word.
     pub wait_state: &'lock mut AtomicU8,
+    /// Exclusive reference to the inline waiter storage.
     pub wait_words: &'lock mut UnsafeCell<[MaybeUninit<usize>; PI_MUTEX_WAIT_STORAGE_WORDS]>,
 }
 
 /// One complete external PI-mutex acquisition request.
 pub struct MutexAcquireRequest<'lock> {
+    /// Borrowed inline storage for this external PI mutex.
     pub storage: MutexStorage<'lock>,
+    /// Shared monotonic sequence used to assign waiter identities.
     pub next_waiter_sequence: &'lock AtomicU64,
+    /// Lockdep class metadata for dependency tracking.
     pub class: LockClass<'lock>,
+    /// Lock address used as the lockdep instance key.
     pub lock_addr: usize,
+    /// Lockdep subclass index for this acquisition.
     pub subclass: u32,
+    /// Caller location attributed to this acquisition in diagnostics.
     pub caller: &'static Location<'static>,
 }
 

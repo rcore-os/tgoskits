@@ -8,13 +8,19 @@ use super::*;
 /// inputs to on-disk ownership, umask, and quota semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MutationContext {
+    /// Owner user ID assigned to a newly created inode.
     pub uid: u32,
+    /// Owner group ID assigned to a newly created inode.
     pub gid: u32,
+    /// Project ID applied when project-quota support is enabled.
     pub project_id: u32,
+    /// Permission bits to clear from newly created entries.
     pub umask: u16,
 }
 
 impl MutationContext {
+    /// Creates a mutation context from explicit ownership, project, and umask
+    /// values.
     pub const fn new(uid: u32, gid: u32, project_id: u32, umask: u16) -> Self {
         Self {
             uid,
@@ -33,6 +39,10 @@ pub struct FilePermissions(u16);
 impl FilePermissions {
     const VALID_BITS: u16 = 0o7777;
 
+    /// Creates a validated permission mask from the low 12 mode bits.
+    ///
+    /// Returns an invalid-input error when `bits` contains any bit above
+    /// `0o7777`.
     pub fn new(bits: u16) -> Ext4Result<Self> {
         if bits & !Self::VALID_BITS != 0 {
             return Err(Ext4Error::invalid_input().with_operation("inode:permissions"));
@@ -40,6 +50,7 @@ impl FilePermissions {
         Ok(Self(bits))
     }
 
+    /// Returns the raw permission, set-ID, and sticky bit mask.
     pub const fn bits(self) -> u16 {
         self.0
     }
@@ -56,23 +67,41 @@ bitflags! {
     /// never cross this boundary and cannot be changed by callers.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct InodeFlags: u32 {
+        /// Synchronous updates for the inode.
         const SYNC = Ext4Inode::EXT4_SYNC_FL;
+        /// Immutable inode that cannot be modified, renamed, or removed.
         const IMMUTABLE = Ext4Inode::EXT4_IMMUTABLE_FL;
+        /// Append-only inode.
         const APPEND = Ext4Inode::EXT4_APPEND_FL;
+        /// Exclude the inode from dump backups.
         const NO_DUMP = Ext4Inode::EXT4_NODUMP_FL;
+        /// Suppress access-time updates.
         const NO_ATIME = Ext4Inode::EXT4_NOATIME_FL;
+        /// Require synchronous directory updates.
         const DIRECTORY_SYNC = Ext4Inode::EXT4_DIRSYNC_FL;
+        /// Mark the directory as a top-level directory.
         const TOP_DIRECTORY = Ext4Inode::EXT4_TOPDIR_FL;
+        /// Inherit the project ID in newly created children.
         const PROJECT_INHERIT = Ext4Inode::EXT4_PROJINHERIT_FL;
+        /// Compressed-file dirty state.
         const DIRTY = Ext4Inode::EXT4_DIRTY_FL;
+        /// One or more compressed blocks are allocated.
         const COMPRESSED_BLOCKS = Ext4Inode::EXT4_COMPRBLK_FL;
+        /// Compression is disabled for the inode.
         const NO_COMPRESSION = Ext4Inode::EXT4_NOCOMPR_FL;
+        /// File data is encrypted.
         const ENCRYPTED = Ext4Inode::EXT4_ENCRYPT_FL;
+        /// Directory uses an htree hash index.
         const DIRECTORY_INDEX = Ext4Inode::EXT4_INDEX_FL;
+        /// Inode uses huge-file block accounting.
         const HUGE_FILE = Ext4Inode::EXT4_HUGE_FILE_FL;
+        /// `i_block` stores an extent tree.
         const EXTENTS = Ext4Inode::EXT4_EXTENTS_FL;
+        /// Inode stores an extended-attribute value.
         const EA_INODE = Ext4Inode::EXT4_EA_INODE_FL;
+        /// Blocks are allocated beyond the logical end of file.
         const EOF_BLOCKS = Ext4Inode::EXT4_EOFBLOCKS_FL;
+        /// File data is stored inline in the inode.
         const INLINE_DATA = Ext4Inode::EXT4_INLINE_DATA_FL;
     }
 }
@@ -80,12 +109,19 @@ bitflags! {
 /// Stable inode inspection data returned across the portable core boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InodeInfo {
+    /// Filesystem-wide inode number.
     pub number: InodeNumber,
+    /// Raw on-disk `i_mode` value containing file type and permission bits.
     pub mode: u16,
+    /// Effective owner user ID.
     pub uid: u32,
+    /// Effective owner group ID.
     pub gid: u32,
+    /// Hard-link count.
     pub links: u16,
+    /// Logical file size in bytes.
     pub size: u64,
+    /// Allocated storage in 512-byte sectors.
     pub blocks: u64,
     /// Access time, with its nanoseconds and the epoch bits of the extra
     /// field when the inode has room for them.
@@ -98,8 +134,11 @@ pub struct InodeInfo {
     pub btime: Option<Ext4Timestamp>,
     /// Persistent ext4 change attribute used to invalidate directory state.
     pub change_attribute: u64,
+    /// Project identifier used for project-quota accounting.
     pub project_id: u32,
+    /// User-visible inode flags decoded from the on-disk flag bitset.
     pub flags: InodeFlags,
+    /// Device number for character or block devices, or `None` otherwise.
     pub device_number: Option<DeviceNumber>,
 }
 
@@ -118,6 +157,7 @@ impl InodeInfo {
         }
     }
 
+    /// Returns whether this inode represents a directory.
     pub const fn is_directory(&self) -> bool {
         matches!(self.file_type(), DirectoryEntryType::Directory)
     }
@@ -126,12 +166,21 @@ impl InodeInfo {
 /// Metadata changes already authorized and normalized by the embedding VFS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InodeMetadataUpdate {
+    /// Replacement permission and set-ID bits, already checked by the VFS.
     pub permissions: Option<FilePermissions>,
+    /// Replacement `(uid, gid)` ownership pair; changing it clears set-ID bits.
     pub owner: Option<(u32, u32)>,
+    /// Replacement device number for a character or block device inode;
+    /// rejected for other inode types.
     pub device_number: Option<DeviceNumber>,
+    /// Replacement access timestamp.
     pub atime: Option<Ext4Timestamp>,
+    /// Replacement modification timestamp.
     pub mtime: Option<Ext4Timestamp>,
+    /// Replacement project identifier when supported by the filesystem.
     pub project_id: Option<u32>,
+    /// Replacement user-modifiable inode flags; non-modifiable bits are
+    /// ignored.
     pub flags: Option<InodeFlags>,
 }
 
@@ -142,6 +191,10 @@ where
     O: Observer,
     W: crate::runtime::Delay,
 {
+    /// Returns metadata for the allocated inode `number`.
+    ///
+    /// Returns `NotFound` when the inode is not allocated, and propagates I/O,
+    /// decoding, or corruption errors from loading it.
     pub fn inode(&mut self, number: InodeNumber) -> Ext4Result<InodeInfo> {
         if !self
             .filesystem
@@ -304,6 +357,10 @@ where
         super::metadata::InodeLayout::from_filesystem(&self.filesystem).decode(number, inode)
     }
 
+    /// Reads up to `output.len()` bytes from inode `number` at byte `offset`.
+    ///
+    /// Returns the number of bytes copied, which may be zero at end of file.
+    /// A non-empty read on a writable mount may update the access timestamp.
     pub fn read_inode(
         &mut self,
         number: InodeNumber,
@@ -326,6 +383,10 @@ where
         Ok(copied)
     }
 
+    /// Writes `input` to inode `number` starting at byte `offset`.
+    ///
+    /// Allocates blocks and extends the inode as needed. Requires a writable
+    /// mount and rejects writes while another operation owns this inode.
     pub fn write_inode(
         &mut self,
         number: InodeNumber,
@@ -343,6 +404,10 @@ where
         )
     }
 
+    /// Resizes inode `number` to exactly `size` bytes.
+    ///
+    /// Extends the inode when growing and releases blocks made unreachable when
+    /// shrinking. Requires a writable mount and exclusive write ownership.
     pub fn truncate_inode(&mut self, number: InodeNumber, size: u64) -> Ext4Result<()> {
         self.ensure_writable("inode:truncate")?;
         self.writes.ensure_inode_idle(number)?;
@@ -367,6 +432,11 @@ where
             .uses_extents())
     }
 
+    /// Preallocates `len` bytes starting at byte `offset` in inode `number`.
+    ///
+    /// Allocates unwritten extents without exposing stale disk data. The
+    /// supplied options control whether the visible file size is preserved or
+    /// extended to cover the reserved range.
     pub fn preallocate_inode(
         &mut self,
         number: InodeNumber,

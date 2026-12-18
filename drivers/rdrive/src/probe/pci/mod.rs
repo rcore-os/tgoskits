@@ -38,8 +38,20 @@ pub fn bound_iommu_domain(address: PciAddress) -> Option<Arc<dyn IommuDomain>> {
     bound_domains().lock().get(&address).cloned()
 }
 
+/// Callback invoked for each enumerated PCI endpoint.
+///
+/// The callback receives a [`ProbePci`] context that exposes endpoint metadata
+/// and allows the driver to take ownership of the endpoint.
 pub type FnOnProbe = fn(ProbePci<'_>) -> Result<(), OnProbeError>;
 
+/// Creates a generic PCIe controller over an MMIO configuration window.
+///
+/// `mmio_base` and `mmio_size` identify the configuration space window, and
+/// `mmio_op` supplies the architecture-specific MMIO access operations.
+///
+/// # Errors
+///
+/// Returns [`MapError`] if the configuration window cannot be mapped.
 pub fn new_driver_generic(
     mmio_base: usize,
     mmio_size: usize,
@@ -74,6 +86,10 @@ pub(crate) fn probe_with(
     Ok(())
 }
 
+/// Optionally owned PCI endpoint passed to a probe callback.
+///
+/// The wrapper allows a probe to keep borrowing the endpoint while matching,
+/// or transfer ownership to the driver with [`EndpointRc::take`].
 pub struct EndpointRc(Option<Endpoint>);
 
 impl EndpointRc {
@@ -81,24 +97,39 @@ impl EndpointRc {
         Self(Some(ep))
     }
 
+    /// Takes ownership of the endpoint.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the endpoint was already taken.
     pub fn take(&mut self) -> Endpoint {
         self.0.take().unwrap()
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// IOMMU route discovered for a PCI endpoint.
 pub struct PciIommuRoute {
+    /// Device ID of the registered IOMMU provider.
     pub provider: crate::DeviceId,
+    /// IOMMU stream ID associated with the endpoint's requester ID.
     pub stream_id: StreamId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Firmware and routing metadata for one enumerated PCI endpoint.
 pub struct PciInfo {
+    /// Segment, bus, device, and function address of the endpoint.
     pub address: PciAddress,
+    /// PCI interrupt pin encoded by the endpoint (INTA through INTD).
     pub interrupt_pin: u8,
+    /// Legacy interrupt line value programmed by firmware.
     pub interrupt_line: u8,
+    /// Firmware-provided INTx route to the root controller, when available.
     pub intx_route: Option<PciIntxRoute>,
+    /// Whether the PCI controller advertises coherent DMA.
     pub dma_coherent: bool,
+    /// IOMMU provider and stream ID assigned to this endpoint, when routed.
     pub iommu: Option<PciIommuRoute>,
 }
 
@@ -120,6 +151,7 @@ impl PciInfo {
     }
 }
 
+/// Context for probing one enumerated PCI endpoint.
 pub struct ProbePci<'a> {
     info: PciInfo,
     endpoint: &'a mut EndpointRc,
@@ -139,26 +171,37 @@ impl<'a> ProbePci<'a> {
         }
     }
 
+    /// Returns a copy of the endpoint's discovery metadata.
     pub const fn info(&self) -> PciInfo {
         self.info
     }
 
+    /// Borrows the endpoint for inspection without taking ownership.
     pub fn endpoint(&self) -> &Endpoint {
         self.endpoint
     }
 
+    /// Mutably borrows the endpoint wrapper for configuration changes.
     pub fn endpoint_mut(&mut self) -> &mut EndpointRc {
         self.endpoint
     }
 
+    /// Transfers ownership of the endpoint to the driver.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the endpoint was already taken.
     pub fn take_endpoint(&mut self) -> Endpoint {
         self.endpoint.take()
     }
 
+    /// Consumes the probe context and returns the platform device.
     pub fn into_platform_device(self) -> PlatformDevice {
         self.platform
     }
 
+    /// Consumes the probe context and returns its discovery info, endpoint
+    /// wrapper, and platform device.
     pub fn into_parts(self) -> (PciInfo, &'a mut EndpointRc, PlatformDevice) {
         (self.info, self.endpoint, self.platform)
     }

@@ -611,6 +611,8 @@ static COLOR_RANGE_NAME_BY_ENUM: [&[u8]; 2] = [
 ];
 
 // upstream: drm_color_mgmt.c drm_get_color_encoding_name()
+/// Returns a static NUL-terminated name for a color encoding, or `"unknown"` after
+/// warning when the encoding is out of range.
 pub fn drm_get_color_encoding_name(encoding: DrmColorEncoding) -> *const c_char {
     if warn_on(encoding as usize >= COLOR_ENCODING_NAME.len()) {
         return c"unknown".as_ptr();
@@ -621,6 +623,8 @@ pub fn drm_get_color_encoding_name(encoding: DrmColorEncoding) -> *const c_char 
 }
 
 // upstream: drm_color_mgmt.c drm_get_color_range_name()
+/// Returns a static NUL-terminated name for a color range, or `"unknown"` after
+/// warning when the range is out of range.
 pub fn drm_get_color_range_name(range: DrmColorRange) -> *const c_char {
     if warn_on(range as usize >= COLOR_RANGE_NAME_BY_ENUM.len()) {
         return c"unknown".as_ptr();

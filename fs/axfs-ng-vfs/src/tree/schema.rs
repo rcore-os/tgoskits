@@ -162,6 +162,7 @@ impl<O: SimpleDirOps> SimpleDir<O> {
         }
     }
 
+    /// Returns the backend operations object owned by this directory.
     pub fn operations(&self) -> &O {
         &self.ops
     }

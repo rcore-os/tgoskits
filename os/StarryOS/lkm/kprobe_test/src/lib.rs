@@ -1,3 +1,5 @@
+//! Loadable kernel module that exercises kprobe and kretprobe registration.
+
 #![no_std]
 
 #[macro_use]
@@ -46,6 +48,11 @@ fn kret_post_handler(_data: &dyn ProbeData, pt_regs: &mut PtRegs) {
     );
 }
 
+/// Registers kprobe and kretprobe handlers on the private test function,
+/// triggers calls, and then removes the probes.
+///
+/// If a probe registration is rejected, the routine cleans up any previously
+/// installed probes and returns early.
 pub fn kprobe_test() {
     ax_println!(
         "[kprobe] kprobe test for [detect_func]: {:#x}",
@@ -119,6 +126,9 @@ pub fn kprobe_test() {
     ax_println!("[kprobe] [kretprobe] test passed");
 }
 
+/// Initializes the module and runs the kprobe verification routine.
+///
+/// Returns `0` to indicate successful initialization.
 #[init_fn]
 pub fn kprobe_test_init() -> i32 {
     ax_println!("[kprobe] kprobe test module init");

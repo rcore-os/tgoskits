@@ -2,9 +2,12 @@ use hashbrown::HashSet;
 
 use super::*;
 
+/// Policy selected for detaching a mount tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnmountKind {
+    /// Detach only when the mount and its propagation set are idle.
     Normal,
+    /// Detach the mount and its subtree even while busy.
     Detach,
 }
 
@@ -32,6 +35,7 @@ struct UnmountTarget {
     anchor: Arc<MountAnchor>,
 }
 
+/// Validated snapshot of the mount attachments selected for removal.
 #[derive(Debug)]
 pub struct UnmountPlan {
     domain: Arc<VfsDomain>,
@@ -47,6 +51,7 @@ impl UnmountPlan {
         self.revalidate_for_flush_locked(&mut topology)
     }
 
+    /// Returns the mountpoints included in this plan.
     pub fn targets(&self) -> impl Iterator<Item = &Arc<Mountpoint>> {
         self.targets.iter().map(|target| &target.mountpoint)
     }
@@ -55,6 +60,7 @@ impl UnmountPlan {
         self.kind == UnmountKind::Normal
     }
 
+    /// Returns whether any planned mountpoint currently has child mounts.
     pub fn has_children(&self) -> bool {
         self.targets
             .iter()
@@ -163,6 +169,11 @@ impl UnmountPlan {
         self.domain.topology_changed();
     }
 
+    /// Commits the removal after revalidating the plan against the topology.
+    ///
+    /// Returns [`UnmountCommitError::TopologyChanged`] if an attachment moved,
+    /// or [`UnmountCommitError::ResourceBusy`] if a normal unmount gained a
+    /// child mount or active use.
     pub fn commit(self) -> Result<(), UnmountCommitError> {
         let mut topology = TopologyUpdate::publication(&self.domain);
         self.commit_locked(&mut topology)
@@ -189,6 +200,11 @@ impl Mountpoint {
     }
 
     /// Plans a single unmount, including its propagation targets.
+    ///
+    /// Normal unmounts reject mounts with child mounts or active uses with
+    /// [`VfsError::ResourceBusy`]. Detach plans include the whole descendant
+    /// subtree in child-first order. A mount that is the domain root cannot be
+    /// unmounted and returns [`VfsError::InvalidInput`].
     pub fn plan_unmount(self: &Arc<Self>, kind: UnmountKind) -> VfsResult<UnmountPlan> {
         let mut topology = TopologyUpdate::new(self.domain());
         self.plan_unmount_locked(kind, &mut topology)

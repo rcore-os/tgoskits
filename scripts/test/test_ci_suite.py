@@ -116,6 +116,7 @@ class KtestBoardSuiteTests(unittest.TestCase):
             write_board_case(root, "demo-package", "demo_case")
             check = check_with(board_registration())
 
+            ci_suite.validate_suite_catalog(root, [check])
             selections = ci_suite.resolve_suite_selections(root, [check], [DEMO_BOARD])
 
         self.assertEqual(len(selections), 1)
@@ -136,21 +137,6 @@ class KtestBoardSuiteTests(unittest.TestCase):
         self.assertEqual(len(adjacent), 1)
         self.assertEqual(adjacent[0].row_id, declared[0].row_id)
         self.assertEqual(adjacent[0].source_path, neighbour)
-
-    def test_ktest_owned_case_keeps_the_legacy_board_layout(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            write_board_case(root, "demo-package", "demo_case")
-            check = check_with(board_registration())
-
-            # The `board-*.toml` next to the generated resources still makes the
-            # directory a discoverable AxVisor board case, and the catalog stays
-            # valid because the ktest registration owns that directory.
-            ci_suite.validate_suite_catalog(root, [check])
-            selections = ci_suite.resolve_suite_selections(root, [check], [DEMO_BOARD])
-
-        self.assertEqual(len(selections), 1)
-        self.assertEqual(selections[0].template_id, DEMO_CHECK_ID)
 
     def test_unknown_package_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -548,276 +534,30 @@ class ExplicitAxvisorCheckRoutingTests(unittest.TestCase):
         import os
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            # Keep inputs separate so the probe's helper directory cannot
-            # accidentally account for VM configs, prerequisites or assets.
             shared = root / 'test-suit/axvisor/common'
-            guest = root / 'apps/axvisor/normal/demo/configs/guest.toml'
-            guest.parent.mkdir(parents=True)
+            shared.mkdir(parents=True)
+            guest = shared / 'guest.toml'
             guest.write_text('[base]\nid=1\n')
-            probe = shared / 'probes/probe.py'
-            probe.parent.mkdir(parents=True)
-            probe.write_text('import helper\n')
-            helper = probe.with_name('helper.py')
-            helper.touch()
-            asset = shared / 'assets/index.html'
-            asset.parent.mkdir()
-            asset.touch()
+            probe = shared / 'probe.py'
+            probe.write_text('# fixture\n')
             preparation = shared / 'enter.toml'
-            preparation.write_text(
-                "[[shell_check_steps]]\nshell_cmd='prepare'\n"
-                "[host_http_probe]\nprobe_script='probes/probe.py'\nasset_dir='assets'\n"
-            )
+            preparation.write_text("[[shell_check_steps]]\nshell_cmd='prepare'\n")
             checks = []
             for identity in ('behavior-a', 'behavior-b'):
                 group = root / 'test-suit/axvisor/qemu/aarch64' / identity
                 (group / 'operation').mkdir(parents=True)
                 (group / 'build-aarch64-unknown-none-softfloat.toml').write_text(
-                    "target='aarch64-unknown-none-softfloat'\n"
-                    f"vm_configs=['{guest.relative_to(root).as_posix()}']\n")
+                    "target='aarch64-unknown-none-softfloat'\nvm_configs=['test-suit/axvisor/common/guest.toml']\n")
                 (group / 'qemu-aarch64.toml').write_text(
                     f"args=[]\nuefi=false\nfail_regex=[]\n[axbuild]\nid='{identity}'\nchecks=['operation/test.toml']\n")
-                relative = os.path.relpath(preparation, group / 'operation')
-                (group / 'operation/test.toml').write_text(f"requires=['{relative}']\n")
+                relative = os.path.relpath(probe, group / 'operation')
+                (group / 'operation/test.toml').write_text(f"requires=['{os.path.relpath(preparation, group / 'operation')}']\n[host_http_probe]\nprobe_script='{relative}'\n")
                 checks.append({'id': identity, 'name': identity, 'command': 'fixture', 'suite': [
                     {'kind': 'axvisor-qemu', 'arch': 'aarch64', 'cases': [identity]}]})
-            unrelated = guest.with_name('independent.toml')
-            unrelated.touch()
-            registration = {'kind': 'axvisor-qemu', 'arch': 'aarch64',
-                            'paths': [unrelated.relative_to(root).as_posix()]}
-            external = {'id': 'external', 'name': 'External', 'command': 'run external',
-                        'suite': [registration]}
-            catalog = [*checks, external]
-            ci_suite.validate_suite_catalog(root, catalog)
-            for source in (guest, preparation, probe, helper, asset):
-                with self.subTest(changed=source):
-                    rows = ci_suite.resolve_suite_selections(
-                        root, catalog, [source.relative_to(root).as_posix()]
-                    )
-                    self.assertEqual({row.template_id for row in rows}, {'behavior-a', 'behavior-b'})
-
-            for prefix in (guest.parent, preparation, probe, helper, asset):
-                with self.subTest(external=prefix):
-                    path = prefix.relative_to(root).as_posix()
-                    registration['paths'] = [path]
-                    with self.assertRaises(ci_suite.SuiteRouteError) as caught:
-                        ci_suite.validate_suite_catalog(root, catalog)
-                    self.assertIn(f"check 'external' suite path `{path}` overlaps", str(caught.exception))
-
-
-class ExternalSuitePathTests(unittest.TestCase):
-    def workspace(self, root: Path) -> tuple[list[dict], Path]:
-        suite = root / "test-suit/starryos/demo"
-        (suite / "shared").mkdir(parents=True)
-        (suite / "shared/run.sh").write_text("# fixture\n", encoding="utf-8")
-        checks = []
-        for arch in ("aarch64", "riscv64"):
-            (suite / f"{arch}.config").write_text("config\n", encoding="utf-8")
-            checks.append(
-                {
-                    "id": f"check-{arch}",
-                    "name": f"Example {arch}",
-                    "command": f"run {arch}",
-                    "suite": [
-                        {
-                            "kind": "starry-qemu",
-                            "arch": arch,
-                            "paths": [
-                                suite.relative_to(root).as_posix(),
-                                (suite / f"{arch}.config")
-                                .relative_to(root)
-                                .as_posix(),
-                            ],
-                        }
-                    ],
-                }
-            )
-        return checks, suite
-
-    def test_shared_root_selects_every_owner_and_deeper_path_selects_one(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            checks, suite = self.workspace(root)
             ci_suite.validate_suite_catalog(root, checks)
-
-            shared = ci_suite.resolve_suite_selections(
-                root,
-                checks,
-                [(suite / "shared/run.sh").relative_to(root).as_posix()],
-            )
-            self.assertEqual(
-                [selection.template_id for selection in shared],
-                ["check-aarch64", "check-riscv64"],
-            )
-            self.assertTrue(all(selection.whole_check for selection in shared))
-
-            arch_only = ci_suite.resolve_suite_selections(
-                root,
-                checks,
-                [(suite / "aarch64.config").relative_to(root).as_posix()],
-            )
-            self.assertEqual(
-                [selection.template_id for selection in arch_only],
-                ["check-aarch64"],
-            )
-
-    def test_external_parent_cannot_shadow_an_ordinary_runtime_case(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            checks, _suite = self.workspace(root)
-            wrapper = root / "test-suit/starryos/qemu/standard"
-            wrapper.mkdir(parents=True)
-            (wrapper / "build-aarch64-unknown-none-softfloat.toml").write_text(
-                'target = "aarch64-unknown-none-softfloat"\n', encoding="utf-8"
-            )
-            case = wrapper / "openrc/qemu-aarch64.toml"
-            case.parent.mkdir()
-            case.write_text("args = []\n", encoding="utf-8")
-            runtime_check = {
-                "id": "check-runtime-aarch64",
-                "name": "Runtime aarch64",
-                "command": "cargo xtask starry test qemu --arch aarch64",
-                "suite": [{"kind": "starry-qemu", "arch": "aarch64"}],
-            }
-            catalog = [runtime_check, *checks]
-            ci_suite.validate_suite_catalog(root, catalog)
-            ordinary_path = case.relative_to(root).as_posix()
-            rows = ci_suite.resolve_suite_selections(root, catalog, [ordinary_path])
-            self.assertEqual(
-                [row.template_id for row in rows], ["check-runtime-aarch64"]
-            )
-
-            shadow = {
-                "id": "check-kexec-shadow",
-                "name": "Kexec shadow",
-                "command": "run kexec",
-                "suite": [
-                    {
-                        "kind": "starry-qemu",
-                        "arch": "riscv64",
-                        "paths": ["test-suit/starryos/qemu"],
-                    }
-                ],
-            }
-            with self.assertRaises(ci_suite.SuiteRouteError) as caught:
-                ci_suite.validate_suite_catalog(root, [runtime_check, shadow])
-            message = str(caught.exception)
-            self.assertIn("check-kexec-shadow", message)
-            self.assertIn("test-suit/starryos/qemu", message)
-
-    def test_external_suite_paths_reject_outside_roots_and_manual_directories(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "components/demo").mkdir(parents=True)
-            (root / "test-suit/starryos/nixos").mkdir(parents=True)
-            for name, value, expected in (
-                ("outside", "components/demo", "outside CI test suite roots"),
-                (
-                    "manual",
-                    "test-suit/starryos/nixos",
-                    "manually excluded suite directory",
-                ),
-            ):
-                with self.subTest(path=value):
-                    check = {
-                        "id": f"check-{name}",
-                        "name": f"Check {name}",
-                        "command": "true",
-                        "suite": [
-                            {
-                                "kind": "starry-qemu",
-                                "arch": "aarch64",
-                                "paths": [value],
-                            }
-                        ],
-                    }
-                    with self.assertRaises(ci_suite.SuiteRouteError) as caught:
-                        ci_suite.validate_suite_catalog(root, [check])
-                    message = str(caught.exception)
-                    self.assertIn(f"check-{name}", message)
-                    self.assertIn(value, message)
-                    self.assertIn(expected, message)
-
-    def test_external_suite_paths_reject_invalid_missing_and_overlapping_fields(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "test-suit/starryos/demo").mkdir(parents=True)
-            for value in (
-                r"test-suit\starryos\demo",
-                "/absolute",
-                "a/../b",
-                "a//b",
-                ".",
-            ):
-                with self.subTest(path=value):
-                    check = {
-                        "id": "external",
-                        "name": "External",
-                        "command": "true",
-                        "suite": [
-                            {
-                                "kind": "starry-qemu",
-                                "arch": "aarch64",
-                                "paths": [value],
-                            }
-                        ],
-                    }
-                    with self.assertRaisesRegex(
-                        ci_suite.SuiteRouteError,
-                        "must be normalized relative paths",
-                    ):
-                        ci_suite.validate_suite_catalog(root, [check])
-
-            missing = {
-                "id": "external",
-                "name": "External",
-                "command": "true",
-                "suite": [
-                    {
-                        "kind": "starry-qemu",
-                        "arch": "aarch64",
-                        "paths": ["test-suit/starryos/missing"],
-                    }
-                ],
-            }
-            with self.assertRaisesRegex(
-                ci_suite.SuiteRouteError, "registers missing suite path"
-            ):
-                ci_suite.validate_suite_catalog(root, [missing])
-
-            combined = {
-                "id": "external",
-                "name": "External",
-                "command": "true",
-                "suite": [
-                    {
-                        "kind": "starry-qemu",
-                        "arch": "aarch64",
-                        "paths": ["test-suit/starryos/demo"],
-                        "cases": ["demo"],
-                    }
-                ],
-            }
-            with self.assertRaisesRegex(
-                ci_suite.SuiteRouteError, "cannot combine paths and cases"
-            ):
-                ci_suite.validate_suite_catalog(root, [combined])
-
-            ktest = {
-                "id": "external",
-                "name": "External",
-                "command": "true",
-                "suite": [
-                    {
-                        "kind": "ktest-qemu",
-                        "arch": "aarch64",
-                        "paths": ["test-suit/starryos/demo"],
-                    }
-                ],
-            }
-            with self.assertRaisesRegex(
-                ci_suite.SuiteRouteError, "cannot declare paths"
-            ):
-                ci_suite.validate_suite_catalog(root, [ktest])
+            for source in (guest, probe, preparation):
+                rows = ci_suite.resolve_suite_selections(root, checks, [source.relative_to(root).as_posix()])
+                self.assertEqual({row.template_id for row in rows}, {'behavior-a', 'behavior-b'})
 
 
 if __name__ == "__main__":

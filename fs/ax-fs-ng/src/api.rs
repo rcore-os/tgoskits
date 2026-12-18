@@ -1,3 +1,5 @@
+//! High-level filesystem operations relative to the current directory.
+
 use alloc::string::{String, ToString};
 
 use axfs_ng_vfs::{AllowAllPolicy, NodePermission, RenameOptions, VfsError, VfsResult, path::Path};
@@ -38,6 +40,9 @@ pub fn create_dir_at(dir: Option<&DirHandle>, path: &str) -> VfsResult {
     })
 }
 
+/// Creates an empty directory at `path` relative to the current directory.
+///
+/// Parent directories are not created implicitly.
 pub fn create_dir(path: &str) -> VfsResult {
     create_dir_at(None, path)
 }
@@ -47,6 +52,7 @@ pub fn remove_dir_at(dir: Option<&DirHandle>, path: &str) -> VfsResult {
     with_at_context(dir, path, |ctx| ctx.remove_dir(path, &AllowAllPolicy))
 }
 
+/// Removes the empty directory at `path` relative to the current directory.
 pub fn remove_dir(path: &str) -> VfsResult {
     remove_dir_at(None, path)
 }
@@ -56,6 +62,7 @@ pub fn remove_file_at(dir: Option<&DirHandle>, path: &str) -> VfsResult {
     with_at_context(dir, path, |ctx| ctx.remove_file(path, &AllowAllPolicy))
 }
 
+/// Removes the file at `path` relative to the current directory.
 pub fn remove_file(path: &str) -> VfsResult {
     remove_file_at(None, path)
 }
@@ -81,10 +88,15 @@ pub fn rename_at(
         .status
 }
 
+/// Renames `old` to `new` within the current filesystem context.
+///
+/// Both paths are resolved relative to the current directory, and an existing
+/// destination is replaced when the filesystem permits it.
 pub fn rename(old: &str, new: &str) -> VfsResult {
     rename_at(None, old, None, new)
 }
 
+/// Returns the absolute path of the current working directory.
 pub fn current_dir() -> VfsResult<String> {
     current_fs_context()
         .lock()
@@ -93,6 +105,9 @@ pub fn current_dir() -> VfsResult<String> {
         .map(|path| path.to_string())
 }
 
+/// Changes the current working directory to the resolved directory `path`.
+///
+/// Relative paths are resolved against the previous current directory.
 pub fn set_current_dir(path: &str) -> VfsResult {
     let fs_context = current_fs_context();
     let mut ctx = fs_context.lock();
