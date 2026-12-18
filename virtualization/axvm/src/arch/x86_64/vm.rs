@@ -23,10 +23,11 @@ const ARCH_OWNED_REGIONS: [GuestOwnedRegion; 1] = [GuestOwnedRegion::new(
     crate::layout::VmRegionKind::Reserved,
 )];
 
-/// PC firmware probes the five 4 KiB TIS localities even without a TPM.
-/// Trap these accesses without publishing a TPM or mapping host registers.
+/// PC firmware probes the TPM TIS registers even without a TPM.
+/// Trap the whole firmware TPM window without publishing a TPM or mapping host
+/// registers.
 const TPM_TIS_MMIO_BASE: usize = 0xfed4_0000;
-const TPM_TIS_MMIO_SIZE: usize = 0x5000;
+const TPM_TIS_MMIO_SIZE: usize = 0x1_0000;
 
 /// AMD FCH fixed system-management register aperture.
 const AMD_FCH_MMIO_BASE: usize = 0xfed8_0000;
@@ -189,19 +190,6 @@ fn plan_devices(
         )
         .with_dependency(controller_id.clone()),
     ];
-    let ovmf = matches!(
-        config.boot_policy(),
-        GuestBootPolicy::AdjustKernelForBootProtocol {
-            protocol: axvmconfig::VMBootProtocol::Uefi,
-        }
-    );
-    if ovmf {
-        // Q35 has no virtual TPM. Keep firmware discovery off the host TPM.
-        nodes.push(DeviceNodeSpec::virtual_device(
-            DeviceNodeId::new("unassigned-tpm")?,
-            super::unassigned_mmio_model(0xfed4_0000, 0x1_0000),
-        ));
-    }
     for port in config.pass_through_ports() {
         let id = DeviceNodeId::new(std::format!("host-port-{:x}", port.base))?;
         nodes.push(DeviceNodeSpec::forwarded_host_device(
@@ -364,7 +352,7 @@ mod tests {
         let graph = emulated.devices().graph();
         for (name, base, size) in [
             ("amd-fch-mmio", 0xfed8_0000, 0x1_0000),
-            ("tpm-tis-mmio", 0xfed4_0000, 0x5000),
+            ("tpm-tis-mmio", 0xfed4_0000, 0x1_0000),
         ] {
             let resources = graph
                 .resources_for(&DeviceNodeId::new(name).unwrap())

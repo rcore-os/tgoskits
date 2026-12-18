@@ -83,7 +83,7 @@ x86 直接启动 Linux 时，修改内核命令行策略前核验：
 
 Q35 的 PCI ECAM 地址和几何必须由同一个已解析设备图同时驱动运行时映射、PCIEXBAR、MCFG 与资源保留。MCFG 和根级 `PNP0C02` `_CRS` 描述 ECAM；不要把 ECAM 加入 `PCI0._CRS` 的转发窗口。直接 Linux 启动还需在 E820 保留同一区间。验证时让 direct、fw_cfg/OVMF 与 PCI 枚举断言确认 MCFG 可读且 Linux `/proc/iomem` 登记相同的 `PCI MMCONFIG` 范围。细节见 [x86 Q35 ECAM 设计](../../../../docs/design/axvisor-x86-q35-ecam.md)。
 
-x86 Q35 上，OVMF 使用[固件内置的 ECAM 基址](https://github.com/tianocore/edk2/blob/master/OvmfPkg/OvmfPkgX64.dsc) `0xe0000000`。UEFI 客户机在这里使用同一虚拟 PCI 根的别名窗口，MCFG 与 PCIEXBAR 仍指向 `0xb0000000`。[固件探测的 TPM 窗口](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/PlatformInitLib/Platform.c) `0xfed40000..0xfed50000` 按未安装设备处理。两者均由客户机设备图占用。验证时确认固件探测没有触发宿主直通映射，另用实际读写隐式窗口的客户机确认缺少 DMA 停稳证明时删除被拒绝。
+x86 Q35 上，虚拟 PCI 根的 ECAM 窗口放在 OVMF [固件内置的 ECAM 基址](https://github.com/tianocore/edk2/blob/master/OvmfPkg/OvmfPkgX64.dsc) `0xe0000000`，MCFG 与 PCIEXBAR 指向同一地址，各启动模式共用一个 ECAM 前端。[固件探测的 TPM 窗口](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/PlatformInitLib/Platform.c) `0xfed40000..0xfed50000` 按未安装设备处理。两者均由客户机设备图占用。验证时确认固件探测没有触发宿主直通映射，另用实际读写隐式窗口的客户机确认缺少 DMA 停稳证明时删除被拒绝。
 
 x86 OVMF 或基本输入输出系统启动时，核验设备图固定的端口窗口 `0x510..0x512` 与 `0x514..0x51c` 已陷入，并确认 fw_cfg 发布 `etc/acpi/tables`、`etc/acpi/rsdp` 和 `etc/table-loader`。选择器读取成功不能证明表已安装；检查表加载器的直接内存访问操作，并确认 Linux 通过扩展系统描述表发现 `DSDT`、`APIC`、`FACP`、`SPCR`。Linux 的 `/sys/firmware/acpi/tables` 不导出根扩展系统描述表。
 
