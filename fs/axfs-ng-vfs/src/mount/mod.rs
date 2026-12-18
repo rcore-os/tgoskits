@@ -213,6 +213,9 @@ impl PinnedLocation {
         Self::with_mount_use(location, self._mount_use.clone())
     }
 
+    /// Returns the pinned location.
+    ///
+    /// The mount stays protected from normal unmount while the pinned handle is alive.
     pub fn location(&self) -> &Location {
         &self.location
     }
@@ -247,6 +250,10 @@ pub struct DetachedMount {
 }
 
 impl DetachedMount {
+    /// Creates an unattached mount tree for `filesystem` with `source` and `options`.
+    ///
+    /// The tree is not visible in any namespace and is released on drop unless
+    /// it is attached to a target location.
     pub fn new(filesystem: &Filesystem, source: &str, options: MountOptions) -> Self {
         let root = Mountpoint::new_with_source(filesystem, source, options);
         Self::from_root(root)
@@ -259,10 +266,16 @@ impl DetachedMount {
         }
     }
 
+    /// Returns the root location of this detached mount tree.
     pub fn root_location(&self) -> Location {
         self.root.root_location()
     }
 
+    /// Attaches this detached tree at the directory `target`.
+    ///
+    /// Fails if the tree was already attached or normally unmounted, if
+    /// `target` belongs to another VFS domain or is already a mountpoint, if
+    /// node types differ, or if attaching would create a mount loop.
     pub fn attach(&self, target: &Location) -> VfsResult<()> {
         self.root.attach_detached(target)?;
         // Only the handle disarms its destructor. A raw Mountpoint attach
@@ -300,6 +313,10 @@ impl Drop for DetachedMount {
 
 type MountCopies = Vec<(Arc<Mountpoint>, Arc<Mountpoint>)>;
 
+/// One mounted filesystem attachment in a namespace-local mount tree.
+///
+/// A mountpoint owns its root entry, child mountpoints, mount-local options,
+/// active-use accounting, and propagation relationships.
 #[derive(Debug)]
 pub struct Mountpoint {
     /// Root dir entry in the mountpoint.
@@ -466,6 +483,7 @@ impl Mountpoint {
         )
     }
 
+    /// Creates a root mountpoint for `fs` with the default source name `"none"`.
     pub fn new_root(fs: &Filesystem) -> Arc<Self> {
         Self::new_root_with_source(fs, "none")
     }
@@ -583,6 +601,7 @@ impl Mountpoint {
         result
     }
 
+    /// Returns the root directory location of this mountpoint.
     pub fn root_location(self: &Arc<Self>) -> Location {
         Location::new(self.clone(), self.root.clone())
     }
@@ -612,6 +631,7 @@ impl Mountpoint {
         Some(anchor.location(parent))
     }
 
+    /// Returns whether this mountpoint has no parent attachment.
     pub fn is_root(&self) -> bool {
         self.anchor
             .lock()
@@ -715,6 +735,7 @@ impl Mountpoint {
         mountpoint
     }
 
+    /// Returns the filesystem device number exposed in metadata and mountinfo.
     pub fn device(self: &Arc<Self>) -> u64 {
         self.device
     }
@@ -724,10 +745,12 @@ impl Mountpoint {
         &self.source
     }
 
+    /// Returns this mount's domain-unique mount identifier.
     pub fn mount_id(&self) -> u64 {
         self.mount_id
     }
 
+    /// Returns the shared peer-group identifier, or zero when the mount is not shared.
     pub fn peer_group_id(&self) -> u64 {
         self.peer_group_id.load(Ordering::Acquire)
     }
@@ -775,10 +798,12 @@ impl Mountpoint {
         }
     }
 
+    /// Sets the expiration mark used by `MNT_EXPIRE` and returns its previous value.
     pub fn mark_expired(&self) -> bool {
         self.expired.swap(true, Ordering::AcqRel)
     }
 
+    /// Clears the expiration mark set by [`Self::mark_expired`].
     pub fn clear_expired(&self) {
         self.expired.store(false, Ordering::Release);
     }
@@ -787,6 +812,11 @@ impl Mountpoint {
         *self.propagation.lock()
     }
 
+    /// Moves this attached mount to the directory `new_location`.
+    ///
+    /// The mount must not be a root mount, and `new_location` must be a
+    /// directory in the same domain, must not already be a mountpoint, and
+    /// must not lie inside this mount.
     pub fn move_to(self: &Arc<Self>, new_location: &Location) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
         let _publication = self.domain().admit_mount(None)?;
@@ -840,6 +870,10 @@ impl Mountpoint {
     }
 }
 
+/// A resolved location pairing a directory entry with the mountpoint used to reach it.
+///
+/// Cloning a location does not pin its mount; use [`PinnedLocation`] when the
+/// mount must remain normally mounted for the lifetime of the reference.
 #[derive(Debug, Clone)]
 pub struct Location {
     mountpoint: Arc<Mountpoint>,
@@ -848,33 +882,48 @@ pub struct Location {
 
 #[inherit_methods(from = "self.entry")]
 impl Location {
+    /// Returns the entry's inode number.
     pub fn inode(&self) -> u64;
 
+    /// Returns the filesystem that owns the entry.
     pub fn filesystem(&self) -> &dyn FilesystemOps;
 
+    /// Returns the entry's size in bytes.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> VfsResult<u64>;
 
+    /// Flushes entry data, and metadata when `data_only` is false, to storage.
     pub fn sync(&self, data_only: bool) -> VfsResult<()>;
 
+    /// Returns whether the entry is a regular or special file.
     pub fn is_file(&self) -> bool;
 
+    /// Returns whether the entry is a directory.
     pub fn is_dir(&self) -> bool;
 
+    /// Returns the entry's node type.
     pub fn node_type(&self) -> NodeType;
 
+    /// Returns the target of a symbolic-link entry.
     pub fn read_link(&self) -> VfsResult<String>;
 
+    /// Returns the node behavior flags for the entry.
     pub fn flags(&self) -> NodeFlags;
 
+    /// Locks and returns the inode-owned typed user data map.
     pub fn user_data(&self) -> RawSpinLockGuard<'_, TypeMap>;
 
+    /// Reads extended attribute `name` from the entry.
     pub fn get_xattr(&self, name: &[u8]) -> VfsResult<Vec<u8>>;
 
+    /// Lists the names of all extended attributes on the entry.
     pub fn list_xattrs(&self) -> VfsResult<Vec<Vec<u8>>>;
 }
 
 impl Location {
+    /// Creates a location from a mountpoint and a directory entry in that mount.
+    ///
+    /// Callers are responsible for resolving `entry` under `mountpoint`.
     pub fn new(mountpoint: Arc<Mountpoint>, entry: DirEntry) -> Self {
         Self { mountpoint, entry }
     }
@@ -883,22 +932,28 @@ impl Location {
         Self::new(self.mountpoint.clone(), entry)
     }
 
+    /// Returns the mountpoint that contains this location.
     pub fn mountpoint(&self) -> &Arc<Mountpoint> {
         &self.mountpoint
     }
 
+    /// Returns whether this location is read-only through either its mount or
+    /// its filesystem superblock.
     pub fn is_readonly(&self) -> bool {
         self.mountpoint.is_effectively_readonly()
     }
 
+    /// Returns the underlying directory entry.
     pub fn entry(&self) -> &DirEntry {
         &self.entry
     }
 
+    /// Returns whether this location is the root entry of its mountpoint.
     pub fn is_root_of_mount(&self) -> bool {
         self.entry.ptr_eq(&self.mountpoint.root)
     }
 
+    /// Updates the entry's metadata unless the mount or filesystem is read-only.
     pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         if self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
@@ -906,6 +961,7 @@ impl Location {
         self.entry.update_metadata(update)
     }
 
+    /// Sets an extended attribute unless the mount or filesystem is read-only.
     pub fn set_xattr(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> VfsResult<()> {
         if self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
@@ -913,6 +969,7 @@ impl Location {
         self.entry.set_xattr(name, value, mode)
     }
 
+    /// Removes an extended attribute unless the mount or filesystem is read-only.
     pub fn remove_xattr(&self, name: &[u8]) -> VfsResult<()> {
         if self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
@@ -935,6 +992,8 @@ impl Location {
         Cow::Borrowed("")
     }
 
+    /// Returns the parent location, crossing mount roots to their attachment
+    /// location, or `None` for a mount root with no parent attachment.
     pub fn parent(&self) -> Option<Self> {
         self.parent_with(|_, _, _| {})
     }
@@ -959,28 +1018,37 @@ impl Location {
         None
     }
 
+    /// Returns whether this location is the root entry of a root mountpoint.
     pub fn is_root(&self) -> bool {
         self.mountpoint.is_root() && self.is_root_of_mount()
     }
 
+    /// Verifies that this location refers to a directory.
     pub fn check_is_dir(&self) -> VfsResult<()> {
         self.entry.as_dir().map(|_| ())
     }
 
+    /// Verifies that this location refers to a regular file.
     pub fn check_is_file(&self) -> VfsResult<()> {
         self.entry.as_file().map(|_| ())
     }
 
+    /// Returns the entry metadata with `device` replaced by this mount's device number.
     pub fn metadata(&self) -> VfsResult<Metadata> {
         let mut metadata = self.entry.metadata()?;
         metadata.device = self.mountpoint.device();
         Ok(metadata)
     }
 
+    /// Builds the absolute path of this location by walking parents across mounts.
+    ///
+    /// Returns [`VfsError::InvalidInput`] if an entry's parent link is missing
+    /// before its mount root is reached.
     pub fn absolute_path(&self) -> VfsResult<PathBuf> {
         self.path_with_root(None)
     }
 
+    /// Returns whether both locations refer to the same mountpoint and entry.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.mountpoint, &other.mountpoint) && self.entry.ptr_eq(&other.entry)
     }
@@ -1080,6 +1148,7 @@ impl Location {
         }
     }
 
+    /// Returns whether a child mount is directly attached at this location.
     pub fn is_mountpoint(&self) -> bool {
         let key = self.mount_key();
         self.mountpoint.children.lock().contains_key(&key)
@@ -1109,6 +1178,10 @@ impl Location {
         Self::new(mountpoint, entry)
     }
 
+    /// Looks up one name in this directory without following a final symlink.
+    ///
+    /// `.` returns this location, `..` returns the parent or stays at a root
+    /// with no parent, and a normal name resolves any mount stacked over the child.
     pub fn lookup_no_follow(&self, name: &str) -> VfsResult<Self> {
         self.prepare_namespace_lookup(name)?;
         let read = self.mountpoint.domain().read_namespace();
@@ -1116,6 +1189,9 @@ impl Location {
         self.lookup_no_follow_in(read.access(), name)
     }
 
+    /// Creates one child entry in this directory with `spec` and `attr`.
+    ///
+    /// Returns [`VfsError::ReadOnlyFilesystem`] when the location is read-only.
     pub fn create(&self, name: &str, spec: CreateSpec<'_>, attr: CreateAttr) -> VfsResult<Self> {
         self.prepare_namespace_lookup(name)?;
         self.create_in(
@@ -1174,6 +1250,11 @@ impl Location {
         Ok(self.wrap(entry))
     }
 
+    /// Creates a hard link named `name` in this directory for `node`.
+    ///
+    /// Both locations must belong to the same mountpoint and writable
+    /// filesystem; otherwise [`VfsError::CrossesDevices`] or
+    /// [`VfsError::ReadOnlyFilesystem`] is returned.
     pub fn link(&self, name: &str, node: &Self) -> VfsResult<Self> {
         self.prepare_namespace_lookup(name)?;
         self.link_in(&mut self.mountpoint.domain().write_namespace(), name, node)
@@ -1181,10 +1262,15 @@ impl Location {
             .map(|entry| self.wrap(entry))
     }
 
+    /// Renames `src_name` to `dst_name`, replacing an existing destination.
     pub fn rename(&self, src_name: &str, dst_dir: &Self, dst_name: &str) -> VfsResult<()> {
         self.rename_with_options(src_name, dst_dir, dst_name, RenameOptions::REPLACE)
     }
 
+    /// Renames an entry using the supplied [`RenameOptions`] semantics.
+    ///
+    /// Source and destination must be in the same mountpoint. Moving a
+    /// directory into one of its own descendants is rejected.
     pub fn rename_with_options(
         &self,
         src_name: &str,
@@ -1204,6 +1290,11 @@ impl Location {
         .status
     }
 
+    /// Removes `name` from this directory.
+    ///
+    /// `is_dir` must match whether the target is a directory; mismatches return
+    /// [`VfsError::IsADirectory`] or [`VfsError::NotADirectory`]. Removing a
+    /// non-empty directory fails with [`VfsError::DirectoryNotEmpty`].
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
         self.prepare_namespace_lookup(name)?;
         self.unlink_in(
@@ -1214,6 +1305,9 @@ impl Location {
         .status
     }
 
+    /// Reads directory entries starting at `cursor` into `sink`.
+    ///
+    /// Returns the number of entries accepted by the sink.
     pub fn read_dir(
         &self,
         cursor: DirectoryCursor,
@@ -1239,10 +1333,15 @@ impl Location {
             .read_dir_with_state(state, cursor, sink)
     }
 
+    /// Returns the filesystem's terminal cursor for this directory.
     pub fn directory_end_cursor(&self) -> VfsResult<DirectoryCursor> {
         self.entry.as_dir()?.inner().directory_end_cursor()
     }
 
+    /// Mounts `fs` at this directory with the default source name `"none"`.
+    ///
+    /// The target must be a directory in the same VFS domain and must not
+    /// already have a child mount attached.
     pub fn mount(&self, fs: &Filesystem) -> VfsResult<Arc<Mountpoint>> {
         self.mount_with_source(fs, "none")
     }
@@ -1305,6 +1404,11 @@ impl Location {
         Ok(DetachedMount::from_root(root))
     }
 
+    /// Attaches a bind mount of `source` at this directory.
+    ///
+    /// When `recursive` is true, descendant mounts of `source` are cloned too.
+    /// Returns an error for an unbindable source, a domain mismatch, a
+    /// directory/file type mismatch, or an already occupied target.
     pub fn bind_mount(&self, source: &Self, recursive: bool) -> VfsResult<Arc<Mountpoint>> {
         self.mountpoint.check_domain(source.mountpoint())?;
         let _publication = self.mountpoint.domain().admit_mount(None)?;
@@ -1340,6 +1444,7 @@ impl Location {
         Ok(result)
     }
 
+    /// Moves this mount to the directory `target` in the same VFS domain.
     pub fn move_mount(&self, target: &Self) -> VfsResult<()> {
         if !self.is_root_of_mount() {
             return Err(VfsError::InvalidInput);
@@ -1347,6 +1452,10 @@ impl Location {
         self.mountpoint.move_to(target)
     }
 
+    /// Flushes the filesystem and performs a normal unmount of this mount.
+    ///
+    /// Fails when this location is not a mount root, the mount has active uses
+    /// or child mounts, or the filesystem flush fails.
     pub fn unmount(&self) -> VfsResult<()> {
         if !self.is_root_of_mount() {
             return Err(VfsError::InvalidInput);
@@ -1384,6 +1493,9 @@ impl Location {
         }
     }
 
+    /// Lazily detaches this mount and its subtree even while busy.
+    ///
+    /// This location must be the root of its mount.
     pub fn detach_mount(&self) -> VfsResult<()> {
         if !self.is_root_of_mount() {
             return Err(VfsError::InvalidInput);
@@ -1391,6 +1503,9 @@ impl Location {
         self.mountpoint.detach()
     }
 
+    /// Recursively unmounts all child mounts and then this mount.
+    ///
+    /// Child mounts are attempted first; the first failure stops the operation.
     pub fn unmount_all(&self) -> VfsResult<()> {
         if !self.is_root_of_mount() {
             return Err(VfsError::InvalidInput);
@@ -1406,8 +1521,17 @@ impl Location {
 /// Display information for a held location, independent of current name lookup.
 #[derive(Debug)]
 pub struct LocationPath {
+    /// Path spelling built from stored parent and mount links without resolving names.
+    ///
+    /// Without a root this is the absolute path. With a root it is the visible
+    /// absolute path within that root, or the absolute fallback when `unreachable`
+    /// is true.
     pub path: PathBuf,
+    /// Whether the held entry has been disconnected from its directory binding.
     pub deleted: bool,
+    /// Whether the location could not be expressed within the supplied root.
+    ///
+    /// When true, `path` is the absolute fallback spelling. Always false without a root.
     pub unreachable: bool,
 }
 

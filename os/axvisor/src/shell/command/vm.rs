@@ -27,7 +27,7 @@ use std::{
 };
 
 use anyhow::Context;
-use axvm::{VmStatus, VmVcpuState};
+use axvm::{RunRetirement, VmSnapshot, VmStatus, VmVcpuState};
 use std::fs::read_to_string;
 
 use crate::shell::command::{CommandNode, FlagDef, OptionDef, ParsedCommand};
@@ -793,6 +793,21 @@ fn vm_show(cmd: &ParsedCommand) {
     }
 }
 
+fn show_run_retirement(snapshot: &VmSnapshot) {
+    match snapshot.run_retirement {
+        Some(RunRetirement::Retained { blocker }) => {
+            println!("  Host resources retained until host reset: {blocker}");
+        }
+        _ if snapshot.state == VmStatus::Stopped => {
+            println!(
+                "  ℹ VM is stopped. Use 'vm delete {}' to clean up.",
+                snapshot.vm_id
+            );
+        }
+        _ => {}
+    }
+}
+
 /// Show basic VM information (default view)
 fn show_vm_basic_details(vm_id: usize, show_config: bool, show_stats: bool) {
     let Some(vm) = crate::manager::manager().get(vm_id) else {
@@ -817,15 +832,12 @@ fn show_vm_basic_details(vm_id: usize, show_config: bool, show_stats: bool) {
         println!("  Last failure: {error}");
     }
 
+    show_run_retirement(&snapshot);
     // Add state-specific information
     match status {
         VmStatus::Paused => {
             println!();
             println!("  ℹ VM is paused. Use 'vm resume {}' to continue.", vm_id);
-        }
-        VmStatus::Stopped => {
-            println!();
-            println!("  ℹ VM is stopped. Use 'vm delete {}' to clean up.", vm_id);
         }
         VmStatus::Ready => {
             println!();
@@ -914,6 +926,7 @@ fn show_vm_full_details(vm_id: usize) {
         None => println!("  NPT Root:  unavailable (no backing address space)"),
     }
 
+    show_run_retirement(&snapshot);
     // Add state-specific information
     match status {
         VmStatus::Paused => {
@@ -924,12 +937,6 @@ fn show_vm_full_details(vm_id: usize) {
         }
         VmStatus::Stopping => {
             println!("    ℹ VM is shutting down, VCpu tasks are exiting.");
-        }
-        VmStatus::Stopped => {
-            println!(
-                "    ℹ VM is stopped, all VCpu tasks have exited. Use 'vm delete {}' to clean up.",
-                vm_id
-            );
         }
         VmStatus::Ready => {
             println!(

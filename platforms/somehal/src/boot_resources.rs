@@ -64,7 +64,9 @@ pub fn allocate(id: ResourceId, bytes: u64, alignment: u64) -> Result<Allocation
 
 /// Resource reservations and live allocations captured under the same lock.
 pub struct ResourcePoolSnapshot {
+    /// Declared resource reservations; unused entries have a zero identity.
     pub resources: [ResourceSnapshot; MAX_RESOURCES],
+    /// Currently live allocations; unused entries have a zero identity.
     pub allocations: [AllocationSnapshot; MAX_ALLOCATIONS],
 }
 

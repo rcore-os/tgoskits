@@ -384,11 +384,15 @@ pub unsafe fn drm_print_bits(p: *mut DrmPrinter, value: u64, bits: &[*const c_ch
 }
 
 // upstream: drm_print.c drm_dev_printk(); `text` is the formatted message.
+/// Emits an already-formatted message at the requested DRM log level; the device
+/// pointer is unused in this port.
 pub fn drm_dev_printk(_dev: *const c_void, level: DrmLogLevel, text: &str) {
     drm_dev_vprintk(level, core::ptr::null(), None, text);
 }
 
 // upstream: drm_print.c __drm_dev_dbg(); `text` is the formatted message.
+/// Emits an already-formatted debug message when `category` is enabled; otherwise
+/// returns without logging.
 pub fn __drm_dev_dbg(_dev: *const c_void, category: DrmDebugCategory, text: &str) {
     if !drm_debug_category_enabled(category) {
         return;
@@ -397,6 +401,7 @@ pub fn __drm_dev_dbg(_dev: *const c_void, category: DrmDebugCategory, text: &str
 }
 
 // upstream: drm_print.c __drm_err(); `text` is the formatted message.
+/// Emits an already-formatted DRM error message with the `*ERROR*` prefix.
 pub fn __drm_err(text: &str) {
     drm_dev_vprintk(DrmLogLevel::Error, core::ptr::null(), Some("*ERROR*"), text);
 }

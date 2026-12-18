@@ -2,41 +2,64 @@
 
 use core::fmt;
 
+/// Structured details explaining where an ext4 operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorContext {
+    /// A block index was outside the supported filesystem block range.
     BlockRange {
+        /// Block index that was rejected.
         block_id: u32,
+        /// Exclusive upper bound on valid block indices.
         max_blocks: u64,
     },
+    /// A block size did not match a required size.
     BlockSize {
+        /// Block size supplied by the caller.
         size: usize,
+        /// Block size required by the operation.
         expected: usize,
     },
+    /// A caller-provided buffer was too small for an operation.
     BufferSize {
+        /// Number of bytes available in the buffer.
         provided: usize,
+        /// Minimum number of bytes required.
         required: usize,
     },
+    /// An offset did not satisfy an alignment requirement.
     Alignment {
+        /// Byte offset that failed validation.
         offset: u64,
+        /// Required alignment in bytes.
         alignment: u32,
     },
+    /// Identifies the operation that reported the error.
     Operation {
+        /// Stable operation name used in diagnostics.
         op: &'static str,
     },
+    /// An unsupported or incompatible on-disk feature bit was encountered.
     Feature {
+        /// Feature category containing the offending bits.
         set: FeatureSet,
+        /// Raw feature bits that are unsupported.
         bits: u32,
     },
+    /// A required runtime capability was not provided by the host.
     Capability {
+        /// Name of the missing capability.
         name: &'static str,
     },
     /// A completed transaction boundary requires lock-external progress.
     JournalProgress,
 }
 
+/// Identifies which ext4 superblock feature word contains unsupported bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeatureSet {
+    /// Incompatible feature bits that prevent safe access.
     Incompatible,
+    /// Read-only-compatible feature bits that prevent read-write mounting.
     ReadOnlyCompatible,
 }
 

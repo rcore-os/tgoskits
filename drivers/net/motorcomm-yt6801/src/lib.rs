@@ -34,18 +34,35 @@ const BUS_ERROR: u32 = 1 << 12;
 /// Initialization failures leave all driver-owned DMA engines stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The controller register window could not be mapped.
     #[error("MMIO mapping failed: {0}")]
-    Mmio(#[from] mmio_api::MapError),
+    Mmio(
+        /// Failure reported by the MMIO mapping layer.
+        #[from]
+        mmio_api::MapError,
+    ),
+    /// The BAR range is too small, misaligned, or overflows the address space.
     #[error("BAR0 does not contain the complete YT6801 register window")]
     InvalidBar,
+    /// Hardware did not complete an operation within its bounded wait.
     #[error("hardware timeout during {operation}")]
-    Timeout { operation: &'static str },
+    Timeout {
+        /// Short description of the timed-out hardware operation.
+        operation: &'static str,
+    },
+    /// The eFuse did not contain a valid unicast MAC address.
     #[error("eFuse contains no valid MAC address")]
     InvalidMac,
+    /// The integrated PHY identity does not match the supported YT8531S.
     #[error("unsupported integrated PHY {0:#010x}")]
-    UnsupportedPhy(u32),
+    UnsupportedPhy(
+        /// 32-bit PHY identifier read from the MDIO registers.
+        u32,
+    ),
+    /// HW_FEATURE1 advertises a DMA width other than 32, 40, or 48 bits.
     #[error("unsupported DMA address width")]
     InvalidDmaWidth,
+    /// The integrated PHY did not report link up during startup.
     #[error("initial Ethernet link did not become ready")]
     LinkTimeout,
 }

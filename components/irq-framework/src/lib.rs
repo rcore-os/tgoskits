@@ -1,3 +1,5 @@
+//! Interrupt domain registry, action management, and typed dispatch framework.
+
 #![no_std]
 
 extern crate alloc;

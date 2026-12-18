@@ -207,14 +207,17 @@ impl Mountpoint {
         }
     }
 
+    /// Returns whether this mount has shared propagation semantics.
     pub fn is_shared(&self) -> bool {
         self.propagation() == PropagationType::Shared
     }
 
+    /// Returns whether this mount is a slave of another mount.
     pub fn is_slave(&self) -> bool {
         self.propagation() == PropagationType::Slave
     }
 
+    /// Returns whether this mount is unbindable.
     pub fn is_unbindable(&self) -> bool {
         self.propagation() == PropagationType::Unbindable
     }
@@ -356,6 +359,7 @@ impl Mountpoint {
         topology.changed_at(self);
     }
 
+    /// Marks this mount as shared without changing its descendant mounts.
     pub fn set_shared(self: &Arc<Self>) {
         self.set_propagation(PropagationType::Shared, false);
     }
@@ -365,6 +369,7 @@ impl Mountpoint {
         self.set_propagation(PropagationType::Shared, true);
     }
 
+    /// Marks this mount as private without changing its descendant mounts.
     pub fn set_private(self: &Arc<Self>) {
         self.set_propagation(PropagationType::Private, false);
     }
@@ -374,6 +379,7 @@ impl Mountpoint {
         self.set_propagation(PropagationType::Private, true);
     }
 
+    /// Marks this mount as a slave without changing its descendant mounts.
     pub fn set_slave(self: &Arc<Self>) {
         self.set_propagation(PropagationType::Slave, false);
     }
@@ -383,6 +389,7 @@ impl Mountpoint {
         self.set_propagation(PropagationType::Slave, true);
     }
 
+    /// Marks this mount as unbindable without changing its descendant mounts.
     pub fn set_unbindable(self: &Arc<Self>) {
         self.set_propagation(PropagationType::Unbindable, false);
     }
@@ -414,6 +421,10 @@ impl Mountpoint {
         }
     }
 
+    /// Joins this mount into `source`'s shared propagation peer group.
+    ///
+    /// Returns [`VfsError::CrossesDevices`] when the mounts belong to different
+    /// VFS domains.
     pub fn join_shared_group(self: &Arc<Self>, source: &Arc<Self>) -> VfsResult<()> {
         self.check_domain(source)?;
         let mut topology = TopologyUpdate::publication(self.domain());

@@ -5,6 +5,12 @@ use crate::{
     common::{AllocationKind, DmaAllocation},
 };
 
+/// Zero-initialized coherent DMA array that the CPU and device observe through
+/// the same cacheable mapping.
+///
+/// Coherent arrays are intended for descriptor rings and other shared control
+/// structures. Coherency does not provide ordering; drivers still issue the
+/// required barriers before device submission and after completion.
 pub struct CoherentArray<T: DmaPod> {
     data: DmaAllocation,
     _phantom: PhantomData<T>,
@@ -30,34 +36,52 @@ impl<T: DmaPod> CoherentArray<T> {
         Self::new_zero_with_align(os, len, core::mem::align_of::<T>())
     }
 
+    /// Returns the device-visible base address of the array.
     pub fn dma_addr(&self) -> DmaAddr {
         self.data.handle().dma_addr()
     }
 
+    /// Returns the number of `T` elements in the array.
+    ///
+    /// Zero-sized element types produce an empty array.
     pub fn len(&self) -> usize {
         len_from_bytes::<T>(self.data.handle().size())
     }
 
+    /// Returns `true` when the array contains no elements.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Returns the allocation size in bytes.
     pub fn bytes_len(&self) -> usize {
         self.data.handle().size()
     }
 
+    /// Copies and returns the element at `index`, or `None` when out of bounds.
     pub fn read_cpu(&self, index: usize) -> Option<T> {
         read_at(self.as_ptr(), self.len(), index)
     }
 
+    /// Replaces the element at `index` from the CPU.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `index` is out of bounds.
     pub fn set_cpu(&mut self, index: usize, value: T) {
         write_at(self.as_ptr(), self.len(), index, value);
     }
 
+    /// Copies `src` into the leading elements of the array.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `src` is longer than the array.
     pub fn copy_from_slice_cpu(&mut self, src: &[T]) {
         copy_from_slice(self.as_ptr(), self.len(), src);
     }
 
+    /// Returns an iterator that copies successive elements for CPU access.
     pub fn iter_cpu(&self) -> ArrayCpuIter<'_, T, Self> {
         ArrayCpuIter {
             array: self,
@@ -66,26 +90,40 @@ impl<T: DmaPod> CoherentArray<T> {
         }
     }
 
+    /// Grants mutable CPU access to the first `len` elements.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `len` exceeds the array length.
     pub fn write_with_cpu<R>(&mut self, len: usize, f: impl FnOnce(&mut [T]) -> R) -> R {
         assert!(len <= self.len(), "range out of bounds");
         let data = unsafe { self.as_mut_slice_cpu() };
         f(&mut data[..len])
     }
 
+    /// Grants shared CPU access to the first `len` elements.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `len` exceeds the array length.
     pub fn read_with_cpu<R>(&self, len: usize, f: impl FnOnce(&[T]) -> R) -> R {
         assert!(len <= self.len(), "range out of bounds");
         let data = unsafe { core::slice::from_raw_parts(self.as_ptr().as_ptr(), len) };
         f(data)
     }
 
+    /// Returns a non-null pointer to the first element.
     pub fn as_ptr(&self) -> NonNull<T> {
         self.data.handle().as_ptr().cast::<T>()
     }
 
+    /// Borrows the entire array as a CPU-visible slice.
     pub fn as_slice_cpu(&self) -> &[T] {
         unsafe { core::slice::from_raw_parts(self.as_ptr().as_ptr(), self.len()) }
     }
 
+    /// Borrows the entire array as a mutable CPU-visible slice.
+    ///
     /// # Safety
     ///
     /// The caller must ensure the device is not concurrently accessing this
@@ -94,11 +132,19 @@ impl<T: DmaPod> CoherentArray<T> {
         unsafe { core::slice::from_raw_parts_mut(self.as_ptr().as_ptr(), self.len()) }
     }
 
+    /// Releases the underlying DMA allocation and reports a backend release
+    /// failure.
     pub fn try_release(mut self) -> Result<(), DmaError> {
         self.data.try_release()
     }
 }
 
+/// Zero-initialized device-address-contiguous DMA array backed by normal CPU
+/// memory.
+///
+/// CPU and device ownership transfers are explicit through
+/// [`Self::prepare_for_device`] and [`Self::complete_for_cpu`], or through the
+/// higher-level `*_for_device` and `*_from_device` helpers.
 pub struct ContiguousArray<T: DmaPod> {
     data: DmaAllocation,
     _phantom: PhantomData<T>,
@@ -129,30 +175,39 @@ impl<T: DmaPod> ContiguousArray<T> {
         Self::new_zero_with_align(os, len, core::mem::align_of::<T>(), direction)
     }
 
+    /// Returns the device-visible base address of the array.
     pub fn dma_addr(&self) -> DmaAddr {
         self.data.handle().dma_addr()
     }
 
+    /// Returns the number of `T` elements in the array.
+    ///
+    /// Zero-sized element types produce an empty array.
     pub fn len(&self) -> usize {
         len_from_bytes::<T>(self.data.handle().size())
     }
 
+    /// Returns `true` when the array contains no elements.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Returns the allocation size in bytes.
     pub fn bytes_len(&self) -> usize {
         self.data.handle().size()
     }
 
+    /// Returns the address domain of the device that owns this array.
     pub fn domain_id(&self) -> DmaDomainId {
         self.data.device.info().domain()
     }
 
+    /// Returns the device's cache-coherency property.
     pub fn coherency(&self) -> DmaCoherency {
         self.data.device.info().coherency()
     }
 
+    /// Returns the transfer direction fixed when the array was allocated.
     pub fn direction(&self) -> DmaDirection {
         match self.data.kind {
             AllocationKind::Contiguous { direction } => direction,
@@ -160,18 +215,34 @@ impl<T: DmaPod> ContiguousArray<T> {
         }
     }
 
+    /// Copies and returns the element at `index`, or `None` when out of bounds.
     pub fn read_cpu(&self, index: usize) -> Option<T> {
         read_at(self.as_ptr(), self.len(), index)
     }
 
+    /// Replaces the element at `index` from the CPU.
+    ///
+    /// This updates only the CPU mapping; call [`Self::prepare_for_device`] or
+    /// a `*_for_device` helper before the device reads the change.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `index` is out of bounds.
     pub fn set_cpu(&mut self, index: usize, value: T) {
         write_at(self.as_ptr(), self.len(), index, value);
     }
 
+    /// Copies `src` into the leading elements of the array without performing
+    /// device synchronization.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `src` is longer than the array.
     pub fn copy_from_slice_cpu(&mut self, src: &[T]) {
         copy_from_slice(self.as_ptr(), self.len(), src);
     }
 
+    /// Returns an iterator that copies successive elements for CPU access.
     pub fn iter_cpu(&self) -> ArrayCpuIter<'_, T, Self> {
         ArrayCpuIter {
             array: self,
@@ -180,37 +251,81 @@ impl<T: DmaPod> ContiguousArray<T> {
         }
     }
 
+    /// Transfers ownership of the byte `range` from the CPU to the device.
+    ///
+    /// The range is expressed in bytes and must lie within `bytes_len()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the range is reversed or exceeds the allocation.
     pub fn prepare_for_device(&self, range: Range<usize>) {
         self.check_range(&range);
         self.data.sync_for_device(range.start, range.len());
     }
 
+    /// Transfers ownership of the byte `range` from the device back to the
+    /// CPU and makes device writes visible.
+    ///
+    /// The range is expressed in bytes and must lie within `bytes_len()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the range is reversed or exceeds the allocation.
     pub fn complete_for_cpu(&self, range: Range<usize>) {
         self.check_range(&range);
         self.data.sync_for_cpu(range.start, range.len());
     }
 
+    /// Updates the first `len` elements from the CPU and prepares those bytes
+    /// for device access.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `len` exceeds the array length.
     pub fn write_for_device<R>(&mut self, len: usize, f: impl FnOnce(&mut [T]) -> R) -> R {
         let ret = self.write_with_cpu(len, f);
         self.prepare_for_device(0..len * core::mem::size_of::<T>());
         ret
     }
 
+    /// Completes the first `len` elements for CPU access before invoking `f`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `len` exceeds the array length.
     pub fn read_from_device<R>(&self, len: usize, f: impl FnOnce(&[T]) -> R) -> R {
         let size = len * core::mem::size_of::<T>();
         self.complete_for_cpu(0..size);
         self.read_with_cpu(len, f)
     }
 
+    /// Copies `src` into the array and prepares the copied bytes for the
+    /// device.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `src` is longer than the array.
     pub fn copy_to_device_from_slice(&mut self, src: &[T]) {
         self.copy_from_slice_cpu(src);
         self.prepare_for_device(0..core::mem::size_of_val(src));
     }
 
+    /// Completes the leading array elements for the CPU and copies them into
+    /// `dst`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `dst` is longer than the array.
     pub fn copy_from_device_to_slice(&self, dst: &mut [T]) {
         self.read_from_device(dst.len(), |src| dst.copy_from_slice(src));
     }
 
+    /// Grants mutable CPU access to the first `len` elements without
+    /// synchronizing them for the device.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `len` exceeds the array length.
     pub fn write_with_cpu<R>(&mut self, len: usize, f: impl FnOnce(&mut [T]) -> R) -> R {
         assert!(len <= self.len(), "range out of bounds");
         {
@@ -219,20 +334,29 @@ impl<T: DmaPod> ContiguousArray<T> {
         }
     }
 
+    /// Grants shared CPU access to the first `len` elements.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `len` exceeds the array length.
     pub fn read_with_cpu<R>(&self, len: usize, f: impl FnOnce(&[T]) -> R) -> R {
         assert!(len <= self.len(), "range out of bounds");
         let data = unsafe { core::slice::from_raw_parts(self.as_ptr().as_ptr(), len) };
         f(data)
     }
 
+    /// Returns a non-null pointer to the first element.
     pub fn as_ptr(&self) -> NonNull<T> {
         self.data.handle().as_ptr().cast::<T>()
     }
 
+    /// Borrows the entire array as a CPU-visible slice.
     pub fn as_slice_cpu(&self) -> &[T] {
         unsafe { core::slice::from_raw_parts(self.as_ptr().as_ptr(), self.len()) }
     }
 
+    /// Borrows the entire array as a mutable CPU-visible slice.
+    ///
     /// # Safety
     ///
     /// The caller must ensure the device is not concurrently accessing this
@@ -251,9 +375,13 @@ impl<T: DmaPod> ContiguousArray<T> {
     }
 }
 
+/// Read-only CPU view shared by [`CoherentArray`] and [`ContiguousArray`].
 pub trait DmaArrayCpuRead<T: DmaPod> {
+    /// Returns the number of elements in the array.
     fn len(&self) -> usize;
+    /// Returns `true` when the array contains no elements.
     fn is_empty(&self) -> bool;
+    /// Copies and returns the element at `index`, or `None` when out of bounds.
     fn read_cpu(&self, index: usize) -> Option<T>;
 }
 
@@ -285,6 +413,7 @@ impl<T: DmaPod> DmaArrayCpuRead<T> for ContiguousArray<T> {
     }
 }
 
+/// Iterator that yields copies of elements from a CPU-readable DMA array.
 pub struct ArrayCpuIter<'a, T: DmaPod, A: DmaArrayCpuRead<T>> {
     array: &'a A,
     index: usize,

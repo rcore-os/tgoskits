@@ -8,6 +8,12 @@ use crate::{
 const MAX_DEVICE: u8 = 31;
 const MAX_FUNCTION: u8 = 7;
 
+/// Enumerates endpoints on the requested bus range.
+///
+/// When `range` is `None`, buses `0..0x100` are scanned. Bridge secondary and
+/// subordinate numbers may be reprogrammed and BARs may be allocated through
+/// the controller allocator. The returned iterator mutably borrows `controller`
+/// until it is dropped.
 pub fn enumerate_by_controller<'a>(
     controller: &'a mut PcieController,
     range: Option<core::ops::Range<usize>>,
@@ -15,6 +21,10 @@ pub fn enumerate_by_controller<'a>(
     enumerate_by_controller_with_info(controller, range).map(|item| item.endpoint)
 }
 
+/// Enumerates endpoints and returns each endpoint's swizzled legacy INTx route.
+///
+/// Uses the same range, bridge reprogramming, BAR allocation, and borrow
+/// semantics as [`enumerate_by_controller`].
 pub fn enumerate_by_controller_with_info<'a>(
     controller: &'a mut PcieController,
     range: Option<core::ops::Range<usize>>,
@@ -44,16 +54,23 @@ pub fn enumerate_by_controller_skipping<'a>(
     }
 }
 
+/// One enumerated endpoint and its optional root-bus legacy INTx route.
 #[derive(Debug)]
 pub struct EnumeratedEndpoint {
+    /// Decoded endpoint configuration space and BAR resources.
     pub endpoint: Endpoint,
+    /// Legacy INTx route at the root bus, or `None` when no valid pin exists.
     pub intx_route: Option<PciIntxRoute>,
 }
 
+/// Legacy INTx interrupt route after PCI bridge pin swizzling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PciIntxRoute {
+    /// Device number of the top-level function on the root bus.
     pub root_device: u8,
+    /// Function number of the top-level function on the root bus.
     pub root_function: u8,
+    /// Swizzled interrupt pin in `1..=4` (`INTA` through `INTD`).
     pub root_pin: u8,
 }
 

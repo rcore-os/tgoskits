@@ -13,7 +13,9 @@ pub struct PreallocationOptions {
 }
 
 impl PreallocationOptions {
+    /// Extends the visible file size when the preallocated range lies past it.
     pub const EXTEND_SIZE: Self = Self { keep_size: false };
+    /// Preserves the visible file size while reserving blocks.
     pub const KEEP_SIZE: Self = Self { keep_size: true };
 }
 

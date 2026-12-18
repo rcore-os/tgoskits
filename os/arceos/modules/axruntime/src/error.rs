@@ -62,7 +62,10 @@ pub enum RuntimeError {
     OperationNotSupported,
     /// A CPU index is outside the runtime's online CPU set.
     #[error("invalid runtime CPU index {cpu}")]
-    InvalidCpu { cpu: usize },
+    InvalidCpu {
+        /// CPU index that failed validation against the runtime's online set.
+        cpu: usize,
+    },
 }
 
 /// A result returned by an ArceOS runtime-owned operation.

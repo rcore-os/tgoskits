@@ -2,6 +2,7 @@
 
 use core::fmt::Display;
 
+/// Errors reported by RKNPU configuration, memory, and submission operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RknpuError {
     /// Invalid parameter or argument

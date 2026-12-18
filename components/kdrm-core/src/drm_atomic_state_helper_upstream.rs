@@ -23,7 +23,9 @@ use crate::{
     uapi_drm_consts::DRM_MODE_ROTATE_0,
 };
 
+/// Fully opaque 16-bit plane alpha value (`0xffff`).
 pub const DRM_BLEND_ALPHA_OPAQUE: u16 = 0xffff;
+/// Blend-mode value selecting premultiplied-alpha compositing.
 pub const DRM_MODE_BLEND_PREMULTI: u16 = 0;
 
 unsafe extern "C" {

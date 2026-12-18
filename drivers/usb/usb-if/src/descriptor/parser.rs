@@ -725,6 +725,16 @@ pub(crate) fn validate_string_descriptor(data: &[u8]) -> Result<(), &'static str
     Ok(())
 }
 
+/// Decodes a USB string descriptor into a Rust [`String`].
+///
+/// The input starts with the two-byte string-descriptor header (`bLength`,
+/// `bDescriptorType`) followed by UTF-16LE code units. Invalid surrogate pairs
+/// are replaced with `U+FFFD`, a trailing odd byte is ignored, and trailing
+/// NUL characters are removed from the result.
+///
+/// Returns a static error message when the input is shorter than two bytes,
+/// `bLength` exceeds the supplied buffer, or the descriptor type is not
+/// `0x03` (string).
 pub fn decode_string_descriptor(data: &[u8]) -> Result<String, &'static str> {
     validate_string_descriptor(data)?;
 

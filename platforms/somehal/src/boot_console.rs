@@ -1,3 +1,5 @@
+//! Boot console device resolution from command line and firmware metadata.
+
 use rdrive::{DeviceId, Fdt, probe::acpi::AcpiResourceAddress};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,12 +11,20 @@ enum ConsoleSpec {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Failure to identify a hardware console device for the boot console.
 pub enum ConsoleDeviceIdError {
+    /// No console specification was provided by the command line or firmware.
     NotSpecified,
+    /// The console specification selected only a virtual terminal.
     NoHardwareDevice,
+    /// The requested hardware console does not match a registered device.
     DeviceNotFound,
 }
 
+/// Resolves the boot console device from kernel arguments, ACPI SPCR, or FDT
+/// stdout configuration.
+///
+/// Returns [`ConsoleDeviceIdError`] when no usable hardware device is found.
 pub fn device_id() -> Result<DeviceId, ConsoleDeviceIdError> {
     match device_id_from_bootargs(someboot::cmdline()) {
         Ok(device_id) => Ok(device_id),

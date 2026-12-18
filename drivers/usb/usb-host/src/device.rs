@@ -16,25 +16,34 @@ use usb_if::{
 
 use crate::backend::ty::{DeviceInfoOp, DeviceOp, ep::EndpointHandle};
 
+/// Metadata for a discovered non-hub USB device.
 pub struct DeviceInfo {
     pub(crate) inner: Box<dyn DeviceInfoOp>,
 }
 
+/// Metadata for a discovered USB hub.
 pub struct HubDeviceInfo {
     pub(crate) inner: Box<dyn DeviceInfoOp>,
 }
 
+/// Device reported by a host-controller scan, classified as a regular device or a hub.
 pub enum ProbedDevice {
-    Device(DeviceInfo),
-    Hub(HubDeviceInfo),
+    /// A non-hub USB device.
+    Device(#[doc = "Metadata for the discovered device."] DeviceInfo),
+    /// A USB hub that may expose additional downstream devices.
+    Hub(#[doc = "Metadata for the discovered hub."] HubDeviceInfo),
 }
 
+/// Topology changes observed during a host probe operation.
 pub struct ProbeChanges {
+    /// Devices and hubs newly connected during the scan.
     pub connected: Vec<ProbedDevice>,
+    /// Backend-assigned identifiers of devices removed since the previous scan.
     pub disconnected: Vec<usize>,
 }
 
 impl ProbedDevice {
+    /// Returns the backend-assigned identifier for this device or hub.
     pub fn id(&self) -> usize {
         match self {
             Self::Device(info) => info.id(),
@@ -42,6 +51,7 @@ impl ProbedDevice {
         }
     }
 
+    /// Returns the parsed USB device descriptor.
     pub fn descriptor(&self) -> &DeviceDescriptor {
         match self {
             Self::Device(info) => info.descriptor(),
@@ -49,6 +59,7 @@ impl ProbedDevice {
         }
     }
 
+    /// Returns all configuration descriptors reported for the device or hub.
     pub fn configurations(&self) -> &[ConfigurationDescriptor] {
         match self {
             Self::Device(info) => info.configurations(),
@@ -56,14 +67,17 @@ impl ProbedDevice {
         }
     }
 
+    /// Returns the USB product identifier (`idProduct`).
     pub fn product_id(&self) -> u16 {
         self.descriptor().product_id
     }
 
+    /// Returns the USB vendor identifier (`idVendor`).
     pub fn vendor_id(&self) -> u16 {
         self.descriptor().vendor_id
     }
 
+    /// Returns the device metadata when this entry is not a hub.
     pub fn as_device_info(&self) -> Option<&DeviceInfo> {
         match self {
             Self::Device(info) => Some(info),
@@ -71,6 +85,7 @@ impl ProbedDevice {
         }
     }
 
+    /// Consumes the entry and returns device metadata when it is not a hub.
     pub fn into_device_info(self) -> Option<DeviceInfo> {
         match self {
             Self::Device(info) => Some(info),
@@ -98,18 +113,23 @@ impl Display for ProbedDevice {
 }
 
 impl DeviceInfo {
+    /// Returns the backend-assigned unique identifier for this device.
     pub fn id(&self) -> usize {
         self.inner.id()
     }
 
+    /// Returns the parsed USB device descriptor.
     pub fn descriptor(&self) -> &DeviceDescriptor {
         self.inner.descriptor()
     }
 
+    /// Returns all configuration descriptors reported for this device.
     pub fn configurations(&self) -> &[ConfigurationDescriptor] {
         self.inner.configuration_descriptors()
     }
 
+    /// Iterates over the first alternate-setting descriptor of each interface
+    /// across all configurations.
     pub fn interface_descriptors<'a>(
         &'a self,
     ) -> impl Iterator<Item = &'a InterfaceDescriptor> + 'a {
@@ -121,32 +141,39 @@ impl DeviceInfo {
         })
     }
 
+    /// Returns the USB product identifier (`idProduct`).
     pub fn product_id(&self) -> u16 {
         self.descriptor().product_id
     }
 
+    /// Returns the USB vendor identifier (`idVendor`).
     pub fn vendor_id(&self) -> u16 {
         self.descriptor().vendor_id
     }
 }
 
 impl HubDeviceInfo {
+    /// Returns the backend-assigned unique identifier for this hub.
     pub fn id(&self) -> usize {
         self.inner.id()
     }
 
+    /// Returns the parsed USB device descriptor for the hub.
     pub fn descriptor(&self) -> &DeviceDescriptor {
         self.inner.descriptor()
     }
 
+    /// Returns all configuration descriptors reported for the hub.
     pub fn configurations(&self) -> &[ConfigurationDescriptor] {
         self.inner.configuration_descriptors()
     }
 
+    /// Returns the USB product identifier (`idProduct`).
     pub fn product_id(&self) -> u16 {
         self.descriptor().product_id
     }
 
+    /// Returns the USB vendor identifier (`idVendor`).
     pub fn vendor_id(&self) -> u16 {
         self.descriptor().vendor_id
     }
@@ -194,6 +221,7 @@ impl Display for HubDeviceInfo {
     }
 }
 
+/// Open USB device handle and owner of its backend, endpoint, and interface state.
 pub struct Device {
     pub(crate) inner: Box<dyn DeviceOp>,
     lang_id: LanguageId,
@@ -232,10 +260,12 @@ pub struct InterfaceSession {
 }
 
 impl InterfaceSession {
+    /// Returns the interface number owned by this session.
     pub fn interface_number(&self) -> u8 {
         self.interface
     }
 
+    /// Returns the currently selected alternate setting for the interface.
     pub fn alternate_setting(&self) -> u8 {
         self.alternate
     }
@@ -426,18 +456,28 @@ impl Device {
         Ok(())
     }
 
+    /// Returns the USB product identifier (`idProduct`).
     pub fn product_id(&self) -> u16 {
         self.descriptor().product_id
     }
 
+    /// Returns the USB vendor identifier (`idVendor`).
     pub fn vendor_id(&self) -> u16 {
         self.descriptor().vendor_id
     }
 
+    /// Returns the backend-assigned slot or device identifier truncated to eight bits.
     pub fn slot_id(&self) -> u8 {
         self.inner.id() as _
     }
 
+    /// Claims an interface at the requested alternate setting.
+    ///
+    /// Returns an [`InterfaceSession`] that owns the interface's endpoint
+    /// handles. Returns [`USBError::InvalidParameter`] if the interface is
+    /// already claimed, or another [`USBError`] if the backend rejects the
+    /// claim. Backend `InterfaceBroken` or disconnect errors transition the
+    /// device into its corresponding terminal state.
     pub async fn claim_interface(
         &mut self,
         interface: u8,
@@ -478,18 +518,30 @@ impl Device {
         })
     }
 
+    /// Returns the parsed USB device descriptor.
     pub fn descriptor(&self) -> &DeviceDescriptor {
         self.inner.descriptor()
     }
 
+    /// Returns all configuration descriptors reported for this device.
     pub fn configurations(&self) -> &[ConfigurationDescriptor] {
         self.inner.configuration_descriptors()
     }
 
+    /// Returns the manufacturer string cached when the device was opened.
+    ///
+    /// Returns `None` when the descriptor has no manufacturer index or the
+    /// string could not be read during initialization.
     pub fn manufacturer(&self) -> Option<&str> {
         self.manufacturer.as_deref()
     }
 
+    /// Selects a device configuration and invalidates existing interface sessions.
+    ///
+    /// Active endpoints are revoked before the request is sent. On success,
+    /// claimed sessions are marked released and removed from the device. A
+    /// broken-interface or disconnect result marks matching sessions and the
+    /// device accordingly; other failures reactivate the prior endpoints.
     pub async fn set_configuration(&mut self, configuration_value: u8) -> crate::err::Result {
         self.ensure_active()?;
         let registrations = self
@@ -580,10 +632,12 @@ impl Device {
         }
     }
 
+    /// Returns the device's default control endpoint.
     pub fn ctrl_ep_ref(&self) -> &EndpointHandle {
         self.inner.ctrl_ep_ref()
     }
 
+    /// Returns a mutable reference to the device's default control endpoint.
     pub fn ctrl_ep_mut(&mut self) -> &mut EndpointHandle {
         self.inner.ctrl_ep_mut()
     }
@@ -601,14 +655,21 @@ impl Device {
         self.string_descriptor(idx.get()).await.ok()
     }
 
+    /// Returns the language identifier used for string descriptor requests.
     pub fn lang_id(&self) -> LanguageId {
         self.lang_id
     }
 
+    /// Sets the language identifier used by subsequent string descriptor requests.
     pub fn set_lang_id(&mut self, lang_id: LanguageId) {
         self.lang_id = lang_id;
     }
 
+    /// Reads and decodes the string descriptor at `index` using [`Self::lang_id`].
+    ///
+    /// The transfer uses a 256-byte buffer and decodes at most the length
+    /// reported by the descriptor. Returns [`USBError`] when the control
+    /// transfer or descriptor decoding fails.
     pub async fn string_descriptor(&mut self, index: u8) -> Result<String, USBError> {
         let mut data = alloc::vec![0u8; 256];
         let lang_id = self.lang_id();
@@ -626,6 +687,9 @@ impl Device {
         decode_string_descriptor(&data[..descriptor_len]).map_err(USBError::from)
     }
 
+    /// Performs a control IN transfer on the default control endpoint.
+    ///
+    /// Returns the number of bytes written to `buff`, or a transfer error.
     pub async fn control_in(
         &mut self,
         param: ControlSetup,
@@ -634,6 +698,9 @@ impl Device {
         self.ctrl_ep_mut().control_in(param, buff).await
     }
 
+    /// Performs a control OUT transfer on the default control endpoint.
+    ///
+    /// Returns the number of bytes transferred from `buff`, or a transfer error.
     pub async fn control_out(
         &mut self,
         param: ControlSetup,
@@ -642,6 +709,9 @@ impl Device {
         self.ctrl_ep_mut().control_out(param, buff).await
     }
 
+    /// Updates the backend's hub metadata using the supplied port and TT parameters.
+    ///
+    /// Returns an error if the backend rejects the update.
     pub async fn update_hub(
         &mut self,
         params: crate::backend::ty::HubParams,
@@ -649,6 +719,11 @@ impl Device {
         self.inner.update_hub(params).await
     }
 
+    /// Returns the parsed descriptor matching the device's active configuration.
+    ///
+    /// Reads `bConfigurationValue` over the default control endpoint. Returns
+    /// [`USBError::NotFound`] when no configuration is selected (`0`) or the
+    /// value does not match any parsed configuration descriptor.
     pub async fn current_configuration_descriptor(
         &mut self,
     ) -> Result<ConfigurationDescriptor, USBError> {

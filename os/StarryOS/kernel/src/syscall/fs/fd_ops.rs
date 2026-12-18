@@ -19,8 +19,9 @@ use crate::{
         get_file_like, memfd::Memfd, with_fs_snapshot,
     },
     mm::{VmMutPtr, VmPtr, vm_load, vm_load_path_string},
-    pseudofs::{ProcTerminal, StarryLinkResolver, dev::tty},
+    pseudofs::{ProcTerminal, StarryLinkResolver, cgroup::bind_opened_control, dev::tty},
     sync::RawSpinRwLock,
+    task::Cred,
 };
 
 /// Convert open flags to [`OpenOptions`].
@@ -79,6 +80,7 @@ fn add_to_fd(
     current: &crate::task::UserTaskRef,
     result: OpenResult,
     flags: u32,
+    cred: &Arc<Cred>,
 ) -> StarryResult<i32> {
     let mut controlling_terminal = None;
     let f: Arc<dyn FileLike> = match result {
@@ -124,7 +126,7 @@ fn add_to_fd(
                 }
                 Arc::new(File::new_device(file, flags, device)?)
             } else {
-                Arc::new(File::new(file, flags)?)
+                Arc::new(File::new(bind_opened_control(current, file, cred), flags)?)
             }
         }
         OpenResult::Dir(dir) => Arc::new(Directory::from_admitted(dir, flags)?),
@@ -474,7 +476,9 @@ fn open_path(
         )?)
     })?;
     let (fd, created) = match result {
-        ControlFlow::Continue((opened, created)) => (add_to_fd(current, opened, uflags)?, created),
+        ControlFlow::Continue((opened, created)) => {
+            (add_to_fd(current, opened, uflags, &cred)?, created)
+        }
         ControlFlow::Break(target) => (open_proc_target(current, target, uflags)?, false),
     };
     if created {

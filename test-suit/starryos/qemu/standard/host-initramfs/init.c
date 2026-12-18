@@ -1,3 +1,4 @@
+#if defined(__aarch64__)
 static long syscall3(long number, long a0, long a1, long a2)
 {
     register long x0 __asm__("x0") = a0;
@@ -18,6 +19,42 @@ static long syscall4(long number, long a0, long a1, long a2, long a3)
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
     return x0;
 }
+
+static void halt_forever(void)
+{
+    for (;;)
+        __asm__ volatile("wfe");
+}
+#elif defined(__riscv)
+static long syscall3(long number, long arg0, long arg1, long arg2)
+{
+    register long a0 __asm__("a0") = arg0;
+    register long a1 __asm__("a1") = arg1;
+    register long a2 __asm__("a2") = arg2;
+    register long a7 __asm__("a7") = number;
+    __asm__ volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a7) : "memory");
+    return a0;
+}
+
+static long syscall4(long number, long arg0, long arg1, long arg2, long arg3)
+{
+    register long a0 __asm__("a0") = arg0;
+    register long a1 __asm__("a1") = arg1;
+    register long a2 __asm__("a2") = arg2;
+    register long a3 __asm__("a3") = arg3;
+    register long a7 __asm__("a7") = number;
+    __asm__ volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3), "r"(a7) : "memory");
+    return a0;
+}
+
+static void halt_forever(void)
+{
+    for (;;)
+        __asm__ volatile("");
+}
+#else
+#error "unsupported architecture for host-initramfs test init"
+#endif
 
 static int same_text(const char *left, const char *right)
 {
@@ -60,5 +97,6 @@ long init_main(unsigned long *stack)
     syscall3(64, 1, (long)message, size);
     syscall3(81, 0, 0, 0);
     syscall4(142, 0xfee1dead, 672274793, 0x4321fedc, 0);
-    for (;;) __asm__ volatile("wfe");
+    halt_forever();
+    return 0;
 }

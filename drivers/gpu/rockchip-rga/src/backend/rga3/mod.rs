@@ -24,6 +24,11 @@ pub struct Rga3Backend {
 unsafe impl Send for Rga3Backend {}
 
 impl Rga3Backend {
+    /// Constructs the skeleton RGA3 backend over the supplied MMIO base and DMA context.
+    ///
+    /// The mapping must remain valid for the backend's lifetime. Version probing performs a
+    /// best-effort read at offset `0x0028`; submissions remain unsupported until the RGA3 path
+    /// is implemented.
     pub fn new(base: NonNull<u8>, dma: DeviceDma) -> Self {
         Self { base, _dma: dma }
     }

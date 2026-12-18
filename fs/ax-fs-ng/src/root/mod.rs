@@ -74,10 +74,13 @@ static AXTEST_DISK_PROTECTED_REGIONS: OnceLock<Vec<(usize, Option<Vec<BlockRegio
 /// Root selected before publishing the first task's filesystem context.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RootKind {
+    /// Root is served by an in-memory filesystem.
     Memory,
+    /// Root is mounted from a physical block device.
     Block,
 }
 
+/// Returns the currently published root kind, or `None` before publication.
 pub fn root_kind() -> Option<RootKind> {
     match &*ROOT_STAGE.lock_irqsave() {
         RootStage::Uninitialized => None,
@@ -313,8 +316,13 @@ impl PreparedRoot {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AutomaticFilesystems {
     #[default]
+    /// Allow every registered block filesystem backend.
     All,
-    Only(BlockFilesystemType),
+    /// Restrict automatic selection to one filesystem backend.
+    Only(
+        /// The only block filesystem type eligible for automatic selection.
+        BlockFilesystemType,
+    ),
 }
 
 impl AutomaticFilesystems {
@@ -329,7 +337,9 @@ impl AutomaticFilesystems {
 /// Boot assembly policy supplied by the embedding OS.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RootInitPolicy {
+    /// Keep the memory root initially and prepare the block root later.
     pub defer: bool,
+    /// Filesystem backends eligible for implicit selection and automounting.
     pub automatic_filesystems: AutomaticFilesystems,
 }
 
@@ -345,10 +355,15 @@ pub fn prepare_block_root(bootargs: Option<&str>) -> axfs_ng_vfs::VfsResult<Prep
 
 /// A physical disk or partition that can be exposed by an OS device filesystem.
 pub struct BlockDeviceNode {
+    /// Path at which the OS should expose this device node.
     pub path: String,
+    /// Virtual filesystem device identifier for the node.
     pub device: axfs_ng_vfs::DeviceId,
+    /// Live handle to the underlying installed block device.
     pub handle: Arc<DeviceRef>,
+    /// Logical block range represented by this node.
     pub region: BlockRegion,
+    /// Validated volume descriptor for opening or mounting the region.
     pub descriptor: ax_block::VolumeDescriptor,
 }
 
@@ -522,8 +537,16 @@ fn prepare_root(
 
 /// A RAM root prepared by the embedding runtime before disk discovery.
 pub enum BootMemory {
-    Empty(axfs_ng_vfs::Filesystem),
-    Archive(axfs_ng_vfs::Filesystem),
+    /// An empty in-memory root filesystem without unpacked initramfs content.
+    Empty(
+        /// The empty memory-backed filesystem.
+        axfs_ng_vfs::Filesystem,
+    ),
+    /// An in-memory root filesystem populated from initramfs archives.
+    Archive(
+        /// The populated memory-backed filesystem.
+        axfs_ng_vfs::Filesystem,
+    ),
 }
 
 impl BootMemory {

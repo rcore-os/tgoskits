@@ -12,9 +12,13 @@ use core::mem::{align_of, size_of};
 use drm_kapi::types::{Mutex, RbRoot};
 
 #[repr(C, align(8))]
+/// Per-file state tracking GEM handles and DMA-BUF objects for PRIME sharing.
 pub struct DrmPrimeFilePrivate {
+    /// Mutex protecting both lookup trees for the lifetime of the file.
     pub lock: Mutex,
+    /// Red-black tree indexing DMA-BUF objects associated with this file.
     pub dmabufs: RbRoot,
+    /// Red-black tree indexing imported or exported entries by GEM handle.
     pub handles: RbRoot,
 }
 

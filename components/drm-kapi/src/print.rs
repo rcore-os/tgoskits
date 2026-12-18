@@ -23,9 +23,13 @@ use crate::fields::{DrmPrinterLine, VaFormat, VaList};
 
 /// DRM debug categories used by the GT translations.
 pub const DRM_UT_CORE: u32 = 0x01;
+/// Debug bit for driver and GPU-engine diagnostics.
 pub const DRM_UT_DRIVER: u32 = 0x08;
+/// Debug bit for mode-setting and display diagnostics.
 pub const DRM_UT_KMS: u32 = 0x02;
+/// Debug bit for PRIME buffer-sharing diagnostics.
 pub const DRM_UT_PRIME: u32 = 0x04;
+/// Debug bit for atomic modeset diagnostics.
 pub const DRM_UT_ATOMIC: u32 = 0x10;
 
 static DRM_DEBUG_MASK: AtomicU32 = AtomicU32::new(0);
@@ -36,6 +40,7 @@ static DRM_DEBUG_MASK: AtomicU32 = AtomicU32::new(0);
 pub fn drm_debug_set(mask: u32) {
     DRM_DEBUG_MASK.store(mask, Ordering::Release);
 }
+/// Returns whether any bit in `category` is enabled in the global debug mask.
 pub fn drm_debug_enabled(category: u32) -> bool {
     DRM_DEBUG_MASK.load(Ordering::Acquire) & category != 0
 }
@@ -43,18 +48,39 @@ pub fn drm_debug_enabled(category: u32) -> bool {
 /// Destination severity for the built-in printer sink.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DrmLogLevel {
+    /// Diagnostic-level output used for detailed tracing.
     Debug,
+    /// Informational output describing normal operation.
     Info,
+    /// Warning output for recoverable or unexpected conditions.
     Warn,
+    /// Error output for failed operations.
     Error,
 }
 
 #[derive(Clone, Debug)]
+/// Typed value produced by a [`CFormatArg`] implementation for C formatting.
 pub enum FormatValue {
-    Signed(i128),
-    Unsigned(u128),
-    Pointer(usize),
-    Text(String),
+    /// Signed integer value formatted for a signed conversion specifier.
+    Signed(
+        /// The signed value before width and precision formatting.
+        i128,
+    ),
+    /// Unsigned integer value formatted for an unsigned specifier.
+    Unsigned(
+        /// The unsigned value before width and precision formatting.
+        u128,
+    ),
+    /// Address formatted for pointer conversion specifiers.
+    Pointer(
+        /// Numeric address of the pointer argument.
+        usize,
+    ),
+    /// Owned text formatted for string conversion specifiers.
+    Text(
+        /// Text value before width and precision truncation.
+        String,
+    ),
 }
 
 /// Values accepted by the C-style formatter. Keep this trait narrow and
@@ -66,6 +92,10 @@ pub trait CFormatArg {
 }
 
 #[macro_export]
+/// Implements [`CFormatArg`] for the listed signed integer types.
+///
+/// Each value is collected through `FormatValue::Signed` without changing its
+/// numeric value.
 macro_rules! signed_format_args {
     ($($ty:ty),+ $(,)?) => {$ (
         impl CFormatArg for $ty {
@@ -77,6 +107,10 @@ macro_rules! signed_format_args {
 }
 
 #[macro_export]
+/// Implements [`CFormatArg`] for the listed unsigned integer types.
+///
+/// Each value is collected through `FormatValue::Unsigned` without changing
+/// its numeric value.
 macro_rules! unsigned_format_args {
     ($($ty:ty),+ $(,)?) => {$ (
         impl CFormatArg for $ty {
@@ -598,6 +632,14 @@ pub unsafe fn c_scnprintf(buffer: *mut c_char, size: usize, text: &str) -> i32 {
 // function-shaped callsites still need the mechanical `!` adaptation rather
 // than an unfaithful stub.
 #[macro_export]
+/// Formats a C-style message into a bounded caller buffer like `snprintf`.
+///
+/// Returns the number of bytes that would have been written, excluding the
+/// trailing NUL, and saturates at `i32::MAX`. When `$size` is nonzero, the
+/// destination is NUL-terminated and the result is truncated to fit.
+///
+/// The caller must ensure that, when `$size` is nonzero, `$buffer` points to
+/// `$size` writable bytes for the duration of the call.
 macro_rules! snprintf {
     ($buffer:expr, $size:expr, $format:expr $(, $argument:expr)* $(,)?) => {{
         let __buffer = $buffer as *mut core::ffi::c_char;
@@ -612,6 +654,14 @@ macro_rules! snprintf {
 }
 
 #[macro_export]
+/// Formats a C-style message into a bounded caller buffer like `scnprintf`.
+///
+/// Returns the number of bytes actually written, excluding the trailing NUL,
+/// rather than the untruncated length. When `$size` is nonzero, the
+/// destination is NUL-terminated.
+///
+/// The caller must ensure that, when `$size` is nonzero, `$buffer` points to
+/// `$size` writable bytes for the duration of the call.
 macro_rules! scnprintf {
     ($buffer:expr, $size:expr, $format:expr $(, $argument:expr)* $(,)?) => {{
         let __buffer = $buffer as *mut core::ffi::c_char;
@@ -759,6 +809,10 @@ pub fn drm_log_at(level: DrmLogLevel, prefix: &str, file: &str, line: u32, messa
 }
 
 #[macro_export]
+/// Formats a C-style message and sends it to a Linux `drm_printer`.
+///
+/// `$printer` must point to a live, initialized `drm_printer` whose callback
+/// state remains valid for the duration of the call.
 macro_rules! drm_printf {
     ($printer:expr, $format:expr $(, $argument:expr)* $(,)?) => {{
         let __args: &[&dyn $crate::print::CFormatArg] = &[
@@ -772,6 +826,11 @@ macro_rules! drm_printf {
 }
 
 #[macro_export]
+/// Logs an error message associated with a DRM device.
+///
+/// The device expression is evaluated once and currently discarded; the
+/// formatted message is logged at error level with the caller's source
+/// location. Arguments are evaluated once.
 macro_rules! drm_err {
     ($device:expr, $format:expr $(, $argument:expr)* $(,)?) => {{
         let __device = $device;
@@ -791,6 +850,10 @@ macro_rules! drm_err {
 }
 
 #[macro_export]
+/// Logs the first error encountered at this expansion site.
+///
+/// The device, format, and arguments are evaluated only on the first call
+/// through this macro site; later calls do nothing.
 macro_rules! drm_err_once {
     ($device:expr, $format:expr $(, $argument:expr)* $(,)?) => {{
         static __WARNED: core::sync::atomic::AtomicBool =
@@ -802,6 +865,10 @@ macro_rules! drm_err_once {
 }
 
 #[macro_export]
+/// Logs a debug message when [`DRM_UT_DRIVER`] debugging is enabled.
+///
+/// The device expression is always evaluated and discarded. Formatting and
+/// argument evaluation occur only when the driver debug bit is enabled.
 macro_rules! drm_dbg {
     ($device:expr, $format:expr $(, $argument:expr)* $(,)?) => {{
         let __device = $device;
@@ -823,6 +890,9 @@ macro_rules! drm_dbg {
 }
 
 #[macro_export]
+/// Logs an informational DRM notice with the caller's source location.
+///
+/// The device expression is evaluated once and currently discarded.
 macro_rules! drm_notice {
     ($device:expr, $format:expr $(, $argument:expr)* $(,)?) => {{
         let __device = $device;
@@ -842,6 +912,9 @@ macro_rules! drm_notice {
 }
 
 #[macro_export]
+/// Logs a DRM warning with the caller's source location.
+///
+/// The device expression is evaluated once and currently discarded.
 macro_rules! drm_warn {
     ($device:expr, $format:expr $(, $argument:expr)* $(,)?) => {{
         let __device = $device;
@@ -861,6 +934,7 @@ macro_rules! drm_warn {
 }
 
 #[macro_export]
+/// Logs an unassociated error message with the caller's source location.
 macro_rules! pr_err {
     ($format:expr $(, $argument:expr)* $(,)?) => {{
         let __args: &[&dyn $crate::print::CFormatArg] = &[
@@ -878,6 +952,7 @@ macro_rules! pr_err {
 }
 
 #[macro_export]
+/// Logs an informational kernel message with the caller's source location.
 macro_rules! pr_info {
     ($format:expr $(, $argument:expr)* $(,)?) => {{
         let __args: &[&dyn $crate::print::CFormatArg] = &[

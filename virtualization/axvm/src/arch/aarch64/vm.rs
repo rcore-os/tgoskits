@@ -15,6 +15,7 @@ use crate::{
         AxVM, AxVMResources,
         prepare::{
             PreparedVm,
+            address_space::HostMappingInstall,
             devices::PreparedDevices,
             vcpus::{PreparedVcpus, VcpuPlacement},
         },
@@ -36,7 +37,8 @@ impl Aarch64Arch {
     }
 
     pub(crate) fn init_vm(vm: &mut AxVM) -> AxVmResult {
-        let vm_id = vm.id();
+        let key = vm.key();
+        let vm_id = key.vm_id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
             let placements = &resources.vcpu_placements;
@@ -72,15 +74,11 @@ impl Aarch64Arch {
             }
 
             resources.prepare_guest_address_space(
-                vm_id,
+                key,
                 config,
                 &[],
-                &devices
-                    .devices()
-                    .direct_mappings()
-                    .iter()
-                    .map(|(_, mapping)| *mapping)
-                    .collect::<std::vec::Vec<_>>(),
+                devices.devices(),
+                HostMappingInstall::Immediate,
             )?;
             vcpus.setup(resources, config, move |_config, _memory_regions| {
                 Ok(ArmVcpuSetupConfig::new(timer_config, host_irq_config))

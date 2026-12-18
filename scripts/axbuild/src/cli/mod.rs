@@ -32,6 +32,9 @@ pub(crate) struct ClippyArgs {
     /// Run clippy for workspace packages affected since the git ref
     #[arg(long, value_name = "REF")]
     pub(crate) since: Option<String>,
+    /// Fall back to full workspace clippy when `--since` is empty or unavailable
+    #[arg(long)]
+    pub(crate) fallback_full: bool,
     /// Number of independent Cargo workers (default: serial execution)
     #[arg(long, default_value_t = 1)]
     pub(crate) jobs: usize,
