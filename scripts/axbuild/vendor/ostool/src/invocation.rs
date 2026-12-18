@@ -121,8 +121,13 @@ impl Invocation {
     }
 
     /// Sets the runtime architecture when the boot image is supplied externally.
-    pub fn set_runtime_arch(&mut self, arch: Architecture) {
-        self.state.arch = Some(arch);
+    pub fn set_runtime_arch(&mut self, arch: &str) -> anyhow::Result<()> {
+        self.state.arch = Some(match arch {
+            "riscv64" => Architecture::Riscv64,
+            "aarch64" => Architecture::Aarch64,
+            other => anyhow::bail!("unsupported runtime architecture: {other}"),
+        });
+        Ok(())
     }
 
     pub(crate) fn build_dir(&self) -> PathBuf {
