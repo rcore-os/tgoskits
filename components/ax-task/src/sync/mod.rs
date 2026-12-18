@@ -40,10 +40,13 @@ pub use self::mutex::{
     TimedMutexExt,
 };
 #[cfg(not(feature = "lockdep"))]
+/// Lockdep subclass identifier retained when lockdep support is disabled.
 pub type LockSubclass = u32;
 #[cfg(not(feature = "lockdep"))]
+/// No-op when lockdep support is disabled; enabled builds toggle trace recording.
 pub const fn set_lockdep_trace_enabled(_enabled: bool) {}
 #[cfg(not(feature = "lockdep"))]
+/// No-op when lockdep support is disabled; enabled builds dump the trace buffer.
 pub const fn dump_lockdep_trace() {}
 
 pub use self::context::{

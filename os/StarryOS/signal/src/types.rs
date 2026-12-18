@@ -37,77 +37,143 @@ use crate::DefaultSignalAction;
 #[repr(u8)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, FromRepr, EnumIter)]
 pub enum Signo {
+    /// Hangup detected on a controlling terminal or controlling process exit.
     SIGHUP    = 1,
+    /// Keyboard interrupt request.
     SIGINT    = 2,
+    /// Keyboard quit request that requests a core dump.
     SIGQUIT   = 3,
+    /// Illegal instruction.
     SIGILL    = 4,
+    /// Trace or breakpoint trap.
     SIGTRAP   = 5,
+    /// Process abort request.
     SIGABRT   = 6,
+    /// Bus error.
     SIGBUS    = 7,
+    /// Arithmetic exception such as division by zero.
     SIGFPE    = 8,
+    /// Forced process termination; cannot be caught or blocked.
     SIGKILL   = 9,
+    /// User-defined signal 1.
     SIGUSR1   = 10,
+    /// Invalid memory access or segment violation.
     SIGSEGV   = 11,
+    /// User-defined signal 2.
     SIGUSR2   = 12,
+    /// Write to a pipe with no reading process.
     SIGPIPE   = 13,
+    /// Timer expired.
     SIGALRM   = 14,
+    /// Process termination request.
     SIGTERM   = 15,
+    /// Coprocessor stack fault.
     SIGSTKFLT = 16,
+    /// Child process state changed.
     SIGCHLD   = 17,
+    /// Continue execution if the process is stopped.
     SIGCONT   = 18,
+    /// Forced process stop; cannot be caught or blocked.
     SIGSTOP   = 19,
+    /// Interactive stop request from a terminal.
     SIGTSTP   = 20,
+    /// Background process attempted to read from its controlling terminal.
     SIGTTIN   = 21,
+    /// Background process attempted to write to its controlling terminal.
     SIGTTOU   = 22,
+    /// Urgent data arrived on a socket.
     SIGURG    = 23,
+    /// CPU time limit exceeded.
     SIGXCPU   = 24,
+    /// File size limit exceeded.
     SIGXFSZ   = 25,
+    /// Virtual timer expired.
     SIGVTALRM = 26,
+    /// Profiling timer expired.
     SIGPROF   = 27,
+    /// Terminal window size changed.
     SIGWINCH  = 28,
+    /// Asynchronous I/O event is available.
     SIGIO     = 29,
+    /// Power failure or restart notification.
     SIGPWR    = 30,
+    /// Invalid system call.
     SIGSYS    = 31,
+    /// First real-time signal (`SIGRTMIN`).
     SIGRTMIN  = 32,
+    /// Real-time signal 1.
     SIGRT1    = 33,
+    /// Real-time signal 2.
     SIGRT2    = 34,
+    /// Real-time signal 3.
     SIGRT3    = 35,
+    /// Real-time signal 4.
     SIGRT4    = 36,
+    /// Real-time signal 5.
     SIGRT5    = 37,
+    /// Real-time signal 6.
     SIGRT6    = 38,
+    /// Real-time signal 7.
     SIGRT7    = 39,
+    /// Real-time signal 8.
     SIGRT8    = 40,
+    /// Real-time signal 9.
     SIGRT9    = 41,
+    /// Real-time signal 10.
     SIGRT10   = 42,
+    /// Real-time signal 11.
     SIGRT11   = 43,
+    /// Real-time signal 12.
     SIGRT12   = 44,
+    /// Real-time signal 13.
     SIGRT13   = 45,
+    /// Real-time signal 14.
     SIGRT14   = 46,
+    /// Real-time signal 15.
     SIGRT15   = 47,
+    /// Real-time signal 16.
     SIGRT16   = 48,
+    /// Real-time signal 17.
     SIGRT17   = 49,
+    /// Real-time signal 18.
     SIGRT18   = 50,
+    /// Real-time signal 19.
     SIGRT19   = 51,
+    /// Real-time signal 20.
     SIGRT20   = 52,
+    /// Real-time signal 21.
     SIGRT21   = 53,
+    /// Real-time signal 22.
     SIGRT22   = 54,
+    /// Real-time signal 23.
     SIGRT23   = 55,
+    /// Real-time signal 24.
     SIGRT24   = 56,
+    /// Real-time signal 25.
     SIGRT25   = 57,
+    /// Real-time signal 26.
     SIGRT26   = 58,
+    /// Real-time signal 27.
     SIGRT27   = 59,
+    /// Real-time signal 28.
     SIGRT28   = 60,
+    /// Real-time signal 29.
     SIGRT29   = 61,
+    /// Real-time signal 30.
     SIGRT30   = 62,
+    /// Real-time signal 31.
     SIGRT31   = 63,
+    /// Real-time signal 32.
     SIGRT32   = 64,
 }
 
 impl Signo {
+    /// Returns `true` for `SIGRTMIN` and every higher-numbered signal.
     pub fn is_realtime(&self) -> bool {
         *self >= Signo::SIGRTMIN
     }
 
+    /// Returns the Linux default disposition for this signal.
     pub fn default_action(&self) -> DefaultSignalAction {
         match self {
             Signo::SIGHUP => DefaultSignalAction::Terminate,
@@ -276,6 +342,8 @@ impl SignalInfo {
         unsafe { mem::zeroed() }
     }
 
+    /// Constructs a kernel-originated signal record with `SI_KERNEL` as its
+    /// `si_code` and zeroed payload data.
     pub fn new_kernel(signo: Signo) -> Self {
         let mut result = Self::zeroed();
         result.set_signo(signo);
@@ -315,6 +383,10 @@ impl SignalInfo {
         result
     }
 
+    /// Constructs a user-originated signal record carrying `signo`, `code`,
+    /// sender PID `pid`, and sender UID `uid`.
+    ///
+    /// `code` is typically `SI_USER`, `SI_TKILL`, or `SI_QUEUE`.
     pub fn new_user(signo: Signo, code: i32, pid: u32, uid: u32) -> Self {
         let mut result = Self::zeroed();
         result.set_signo(signo);
@@ -336,6 +408,10 @@ impl SignalInfo {
         result
     }
 
+    /// Returns the PID stored in the common `siginfo_t` union field.
+    ///
+    /// The value is meaningful when the record's signal and code populate a
+    /// sender or child PID.
     pub fn pid(&self) -> u32 {
         // SAFETY: _sigchld._pid and _kill._pid share the same offset in
         // the sifields union.
@@ -349,6 +425,10 @@ impl SignalInfo {
         }
     }
 
+    /// Returns the UID stored in the common `siginfo_t` union field.
+    ///
+    /// The value is meaningful when the record's signal and code populate a
+    /// sender or child UID.
     pub fn uid(&self) -> u32 {
         // SAFETY: _sigchld._uid and _kill._uid share the same offset in
         // the sifields union.
@@ -482,6 +562,9 @@ impl SignalInfo {
         result
     }
 
+    /// Returns the validated signal number stored in this record.
+    ///
+    /// Panics if the underlying `si_signo` value is not a supported [`Signo`].
     pub fn signo(&self) -> Signo {
         Signo::from_repr(self.raw_signo() as u8).unwrap()
     }
@@ -491,18 +574,25 @@ impl SignalInfo {
         unsafe { self.0.__bindgen_anon_1.__bindgen_anon_1.si_signo }
     }
 
+    /// Stores `signo` in the record's `si_signo` field.
     pub fn set_signo(&mut self, signo: Signo) {
         self.0.__bindgen_anon_1.__bindgen_anon_1.si_signo = signo as _;
     }
 
+    /// Returns the raw `si_code` value describing how the signal originated.
     pub fn code(&self) -> i32 {
         unsafe { self.0.__bindgen_anon_1.__bindgen_anon_1.si_code }
     }
 
+    /// Stores `code` in the record's `si_code` field.
     pub fn set_code(&mut self, code: i32) {
         self.0.__bindgen_anon_1.__bindgen_anon_1.si_code = code;
     }
 
+    /// Returns the associated `si_errno` value.
+    ///
+    /// Linux normally stores zero here unless the signal detail requires an
+    /// auxiliary error code.
     pub fn errno(&self) -> i32 {
         // SAFETY: The union layout matches Linux's siginfo_t definition. bindgen keeps
         // this layout, so it is safe to read the errno field through the
@@ -540,11 +630,14 @@ impl fmt::Debug for SignalInfo {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SignalStack {
+    /// Base virtual address of the alternate signal stack.
     pub sp: usize,
+    /// `sigaltstack` flag bits such as `SS_DISABLE` and `SS_ONSTACK`.
     pub flags: u32,
     /// Explicit C ABI padding between `ss_flags` and `ss_size`.
     #[doc(hidden)]
     pub __padding: u32,
+    /// Size of the alternate signal stack in bytes.
     pub size: usize,
 }
 

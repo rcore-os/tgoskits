@@ -51,6 +51,7 @@ impl FirmwareTable {
     }
 }
 
+/// Offline backend backed by owned firmware tables and simulated MMIO regions.
 pub struct OfflineBackend {
     root: u64,
     tables: Vec<FirmwareTable>,
@@ -69,6 +70,12 @@ fn table(signature: &[u8; 4], mut bytes: Vec<u8>) -> Box<[u8]> {
     bytes.into_boxed_slice()
 }
 impl OfflineBackend {
+    /// Builds an offline firmware image from caller-supplied ACPI tables.
+    ///
+    /// Each table must include at least a 36-byte SDT header and one table must
+    /// be a DSDT. A FACP, XSDT, and RSDP are synthesized around the DSDT and
+    /// any SSDTs. Returns an `InvalidData` error for a short table or
+    /// `NotFound` when no DSDT is present.
     pub fn from_tables(aml: Vec<Box<[u8]>>) -> Result<Self, std::io::Error> {
         if aml.iter().any(|table| table.len() < 36) {
             return Err(std::io::Error::new(
@@ -115,6 +122,10 @@ impl OfflineBackend {
             active: Arc::new(AtomicUsize::new(0)),
         })
     }
+    /// Leaks this backend and its registration into static storage.
+    ///
+    /// The returned registration lives for the process lifetime and can be
+    /// passed to [`crate::Engine::initialize`] in offline mode.
     pub fn register(self) -> &'static BackendRegistration {
         Box::leak(Box::new(BackendRegistration(Box::leak(Box::new(self)))))
     }

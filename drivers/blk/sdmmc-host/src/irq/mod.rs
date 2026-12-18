@@ -8,8 +8,11 @@
 /// protocol never enables an SDIO Function; IO-card consumers must transfer it
 /// to the same owner domain as `bus`.
 pub struct HostParts<B, I, C> {
+    /// Task-owned host endpoint used to submit and advance operations.
     pub bus: B,
+    /// Move-only hard-IRQ acknowledgement endpoint.
     pub irq: I,
+    /// Optional task-context endpoint for the nested SDIO `CARD_INT` source.
     pub card_irq: Option<C>,
 }
 

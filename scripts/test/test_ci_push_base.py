@@ -11,7 +11,18 @@ import unittest
 
 from scripts.test.ci_push_base import select_base
 from scripts.test import ci_impact
-from scripts.test.test_ci_routing import workflow_step_script
+
+WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
+RESOLVE_SINCE_SCRIPT = WORKSPACE_ROOT / "scripts/test/ci_resolve_since.sh"
+
+
+def parse_github_outputs(path: Path) -> dict[str, str]:
+    outputs: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            outputs[key] = value
+    return outputs
 
 
 class PushBaseTests(unittest.TestCase):
@@ -23,11 +34,23 @@ class PushBaseTests(unittest.TestCase):
             "head": {"ref": "topic", "sha": head, "repo": {"full_name": repository}},
             "base": {"sha": base, "repo": {"full_name": repository}},
         }
-        self.assertEqual(select_base([[request], [copy.deepcopy(request)]], repository,
-                                     "refs/heads/topic", head), base)
-        for field, value in [("state", "closed"), ("head.sha", "c" * 40),
-                             ("head.ref", "other"), ("head.repo.full_name", "other/project"),
-                             ("base.repo.full_name", "other/project"), ("base.sha", "invalid")]:
+        self.assertEqual(
+            select_base(
+                [[request], [copy.deepcopy(request)]],
+                repository,
+                "refs/heads/topic",
+                head,
+            ),
+            base,
+        )
+        for field, value in [
+            ("state", "closed"),
+            ("head.sha", "c" * 40),
+            ("head.ref", "other"),
+            ("head.repo.full_name", "other/project"),
+            ("base.repo.full_name", "other/project"),
+            ("base.sha", "invalid"),
+        ]:
             with self.subTest(field=field):
                 invalid = copy.deepcopy(request)
                 target = invalid
@@ -35,60 +58,100 @@ class PushBaseTests(unittest.TestCase):
                 for part in parts[:-1]:
                     target = target[part]
                 target[parts[-1]] = value
-                self.assertIsNone(select_base([[invalid]], repository, "refs/heads/topic", head))
+                self.assertIsNone(
+                    select_base([[invalid]], repository, "refs/heads/topic", head)
+                )
         other = copy.deepcopy(request)
         other["base"]["sha"] = "d" * 40
-        self.assertIsNone(select_base([[request, other]], repository, "refs/heads/topic", head))
+        self.assertIsNone(
+            select_base([[request, other]], repository, "refs/heads/topic", head)
+        )
         for git_ref in ["refs/heads/main", "refs/heads/dev", "refs/tags/v1", ""]:
             self.assertIsNone(select_base([[request]], repository, git_ref, head))
 
-    def test_topic_push_uses_the_current_pr_base_instead_of_the_previous_push(self):
-        script = workflow_step_script("Resolve incremental base revision")
+    def test_event_base_selection_and_save_cache_without_fetching_history(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            fixture = root / "pulls.json"
-            base = "b" * 40
-            fixture.write_text(json.dumps([[{
-                "state": "open", "head": {"ref": "topic", "sha": "a" * 40,
-                    "repo": {"full_name": "owner/project"}},
-                "base": {"sha": base, "repo": {"full_name": "owner/project"}},
-            }]]))
-            for name, text in {
-                "gh": '#!/bin/sh\ncat "$PR_FIXTURE"\n',
-                "git": '#!/bin/sh\nexit 0\n',
-            }.items():
-                path = root / name
-                path.write_text(text)
-                path.chmod(0o755)
-            env = os.environ.copy()
-            env.update(PATH=str(root) + os.pathsep + env["PATH"], PR_FIXTURE=str(fixture),
-                       EVENT_NAME="push", GIT_REF="refs/heads/topic", HEAD_SHA="a" * 40,
-                       GITHUB_REPOSITORY="owner/project", GITHUB_REPOSITORY_OWNER="owner",
-                       PUSH_BEFORE_SHA="c" * 40, PR_BASE_SHA="", SINCE_SHA="",
-                       GITHUB_OUTPUT=str(root / "output"))
-            result = subprocess.run(["bash", "-c", script], env=env, text=True,
-                                    capture_output=True, cwd=Path(__file__).resolve().parents[2])
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual((root / "output").read_text(), "since_ref=" + base + "\n")
+            git_log = root / "git.log"
+            fake_git = root / "git"
+            fake_git.write_text(
+                "#!/bin/sh\n"
+                'printf "%s\\n" "$*" >> "$GIT_LOG"\n'
+                'if [ "$1" = "rev-parse" ]; then printf "parent-sha\\n"; exit 0; fi\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake_git.chmod(0o755)
 
+            cases = [
+                ("pull_request", "refs/pull/1/merge", "base-sha", "", "", "base-sha", "false"),
+                ("push", "refs/heads/dev", "", "before-sha", "", "before-sha", "true"),
+                ("push", "refs/heads/main", "", "0" * 40, "", "parent-sha", "true"),
+                ("workflow_dispatch", "refs/heads/dev", "", "", "manual-sha", "manual-sha", "false"),
+                ("workflow_dispatch", "refs/heads/dev", "", "", "", "parent-sha", "false"),
+            ]
+            for (
+                event_name,
+                git_ref,
+                pr_base,
+                push_before,
+                since_sha,
+                expected_since,
+                expected_cache,
+            ) in cases:
+                with self.subTest(event_name=event_name, git_ref=git_ref, since_sha=since_sha):
+                    output = root / "output"
+                    output.unlink(missing_ok=True)
+                    git_log.unlink(missing_ok=True)
+                    env = dict(
+                        os.environ,
+                        PATH=str(root) + os.pathsep + os.environ["PATH"],
+                        GIT_LOG=str(git_log),
+                        EVENT_NAME=event_name,
+                        GIT_REF=git_ref,
+                        HEAD_SHA="a" * 40,
+                        DEFAULT_BRANCH="dev",
+                        GITHUB_REPOSITORY="owner/project",
+                        GITHUB_REPOSITORY_OWNER="owner",
+                        PR_BASE_SHA=pr_base,
+                        PUSH_BEFORE_SHA=push_before,
+                        SINCE_SHA=since_sha,
+                        GITHUB_OUTPUT=str(output),
+                    )
+                    result = subprocess.run(
+                        ["bash", str(RESOLVE_SINCE_SCRIPT)],
+                        cwd=WORKSPACE_ROOT,
+                        env=env,
+                        text=True,
+                        capture_output=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    outputs = parse_github_outputs(output)
+                    self.assertEqual(outputs["since_ref"], expected_since)
+                    self.assertEqual(outputs["save_cache"], expected_cache)
+                    if git_log.exists():
+                        self.assertNotIn("fetch", git_log.read_text(encoding="utf-8"))
 
     def test_topic_history_covers_all_commits_or_conservatively_keeps_full(self):
-        script = workflow_step_script("Resolve incremental base revision")
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            upstream, checkout, binaries = [root / name for name in ("upstream", "checkout", "bin")]
+            upstream, checkout, binaries = [
+                root / name for name in ("upstream", "checkout", "bin")
+            ]
             binaries.mkdir()
             (binaries / "gh").write_text(
                 '#!/bin/sh\ncase "$*" in\n'
                 '  *"/pulls"*) cat "$PR_FIXTURE" ;;\n'
                 '  *"/compare/"*) [ "$COMPARE_OK" = 1 ] || exit 1; printf "%s\\n" "$COMPARE_BASE" ;;\n'
-                '  *) exit 1 ;;\nesac\n'
+                "  *) exit 1 ;;\nesac\n",
+                encoding="utf-8",
             )
             (binaries / "gh").chmod(0o755)
 
             def git(*args, cwd=upstream):
-                return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE,
-                                               text=True).strip()
+                return subprocess.check_output(
+                    ["git", *args], cwd=cwd, stderr=subprocess.PIPE, text=True
+                ).strip()
 
             upstream.mkdir()
             git("init", "-b", "dev")
@@ -108,9 +171,15 @@ class PushBaseTests(unittest.TestCase):
                 if name == "early":
                     previous_push = git("rev-parse", "HEAD")
             head = git("rev-parse", "HEAD")
-            request = {"state": "open", "head": {"ref": "topic", "sha": head,
-                       "repo": {"full_name": "owner/project"}},
-                       "base": {"sha": base, "repo": {"full_name": "owner/project"}}}
+            request = {
+                "state": "open",
+                "head": {
+                    "ref": "topic",
+                    "sha": head,
+                    "repo": {"full_name": "owner/project"},
+                },
+                "base": {"sha": base, "repo": {"full_name": "owner/project"}},
+            }
             fixture = root / "pulls.json"
             for depth, request_state, compare_ok, before in (
                 (3, "current", True, previous_push),
@@ -119,11 +188,19 @@ class PushBaseTests(unittest.TestCase):
                 (3, "none", False, previous_push),
                 (3, "stale", True, previous_push),
             ):
-                with self.subTest(depth=depth, request_state=request_state, compare_ok=compare_ok):
+                with self.subTest(
+                    depth=depth, request_state=request_state, compare_ok=compare_ok
+                ):
                     if checkout.exists():
                         shutil.rmtree(checkout)
-                    git("clone", f"--depth={depth}", "--branch=topic", upstream.as_uri(),
-                        str(checkout), cwd=root)
+                    git(
+                        "clone",
+                        f"--depth={depth}",
+                        "--branch=topic",
+                        upstream.as_uri(),
+                        str(checkout),
+                        cwd=root,
+                    )
                     shallow = (checkout / ".git/shallow").read_bytes()
                     helper = checkout / "scripts/test/ci_push_base.py"
                     helper.parent.mkdir(parents=True)
@@ -131,29 +208,53 @@ class PushBaseTests(unittest.TestCase):
                     record = copy.deepcopy(request)
                     if request_state == "stale":
                         record["head"]["sha"] = previous_push
-                    fixture.write_text(json.dumps([[]] if request_state == "none" else [[record]]))
+                    fixture.write_text(
+                        json.dumps([[]] if request_state == "none" else [[record]])
+                    )
                     output = root / "output"
                     output.unlink(missing_ok=True)
-                    env = dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"],
-                               EVENT_NAME="push", GIT_REF="refs/heads/topic", HEAD_SHA=head,
-                               DEFAULT_BRANCH="dev", GITHUB_REPOSITORY="owner/project",
-                               GITHUB_REPOSITORY_OWNER="owner", PUSH_BEFORE_SHA=before,
-                               PR_BASE_SHA="", SINCE_SHA="", PR_FIXTURE=str(fixture),
-                               COMPARE_OK="1" if compare_ok else "0", COMPARE_BASE=base,
-                               GITHUB_OUTPUT=str(output))
-                    result = subprocess.run(["bash", "-c", script], cwd=checkout, env=env,
-                                            text=True, capture_output=True)
+                    env = dict(
+                        os.environ,
+                        PATH=str(binaries) + os.pathsep + os.environ["PATH"],
+                        EVENT_NAME="push",
+                        GIT_REF="refs/heads/topic",
+                        HEAD_SHA=head,
+                        DEFAULT_BRANCH="dev",
+                        GITHUB_REPOSITORY="owner/project",
+                        GITHUB_REPOSITORY_OWNER="owner",
+                        PUSH_BEFORE_SHA=before,
+                        PR_BASE_SHA="",
+                        SINCE_SHA="",
+                        PR_FIXTURE=str(fixture),
+                        COMPARE_OK="1" if compare_ok else "0",
+                        COMPARE_BASE=base,
+                        GITHUB_OUTPUT=str(output),
+                    )
+                    result = subprocess.run(
+                        ["bash", str(RESOLVE_SINCE_SCRIPT)],
+                        cwd=checkout,
+                        env=env,
+                        text=True,
+                        capture_output=True,
+                    )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual((checkout / ".git/shallow").read_bytes(), shallow)
-                    since = output.read_text().removeprefix("since_ref=").strip()
-                    if request_state == "stale" or (request_state == "none" and (depth < 3 or not compare_ok)):
+                    outputs = parse_github_outputs(output)
+                    self.assertEqual(outputs["save_cache"], "false")
+                    since = outputs["since_ref"]
+                    if request_state == "stale" or (
+                        request_state == "none" and (depth < 3 or not compare_ok)
+                    ):
                         self.assertEqual(since, "")
                         impact = ci_impact.analyze_pull_request(checkout, since)
                         self.assertTrue(impact.full, impact.reason)
                     else:
                         self.assertEqual(since, base)
                         self.assertEqual(
-                            {str(path) for path in ci_impact.changed_paths_since(checkout, since)},
+                            {
+                                str(path)
+                                for path in ci_impact.changed_paths_since(checkout, since)
+                            },
                             {"components/early/src/lib.rs", "components/late/src/lib.rs"},
                         )
 

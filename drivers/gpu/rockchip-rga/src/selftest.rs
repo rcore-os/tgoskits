@@ -27,9 +27,13 @@ pub const SMOKE_FILL_COLOR: u32 = 0x1122_33ff;
 /// "engine wrote nothing" (readback == this) apart from "wrote zeros" / "wrote the wrong color".
 pub const SMOKE_FILL_POISON: u32 = 0xDEAD_BEEF;
 
+/// Outcome and diagnostic state captured by [`run_rga2_smoke`].
 pub struct SelftestReport {
+    /// Whether every destination pixel equals [`SMOKE_FILL_COLOR`] after the fill.
     pub fill_ok: bool,
+    /// Whether the copied destination matched the CPU-filled source.
     pub copy_ok: bool,
+    /// CRC-32 of the destination after the copy, computed with [`crc32`].
     pub crc: u32,
     /// Engine state captured the instant the fill op reported Done, BEFORE finish() W1C-cleared
     /// INT. Lets the OS glue print whether af (INT bit2) actually latched on a wrong-output fill.

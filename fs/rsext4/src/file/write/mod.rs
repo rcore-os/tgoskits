@@ -55,6 +55,12 @@ impl WriteTimestampPolicy {
     }
 }
 
+/// Writes `data` into inode `inode_num` starting at byte `offset`.
+///
+/// Empty input is a no-op. Non-empty writes allocate mappings and grow the
+/// inode when necessary, zero any uninitialized gap, and record the updated
+/// size and timestamps through the journal. Returns overflow, file-too-large,
+/// mapping, allocation, and I/O errors.
 pub fn write_inode_data<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,

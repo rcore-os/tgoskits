@@ -8,17 +8,27 @@ use inherit_methods_macro::inherit_methods;
 
 use crate::{CachedWriteAdmission, DirEntry, RawSpinLock, VfsError, VfsResult};
 
+/// Filesystem-wide statistics returned by [`FilesystemOps::stat`].
 pub struct StatFs {
+    /// Filesystem type magic number.
     pub fs_type: u32,
+    /// Fundamental allocation block size in bytes.
     pub block_size: u32,
+    /// Total number of data blocks in the filesystem.
     pub blocks: u64,
+    /// Number of free data blocks.
     pub blocks_free: u64,
+    /// Number of free blocks available to unprivileged callers.
     pub blocks_available: u64,
 
+    /// Total number of inodes in the filesystem.
     pub file_count: u64,
+    /// Number of unused inodes.
     pub free_file_count: u64,
 
+    /// Maximum filename component length in bytes.
     pub name_length: u32,
+    /// Optimal transfer block or fragment size in bytes.
     pub fragment_size: u32,
 }
 
@@ -156,8 +166,10 @@ pub enum CacheWriteback {
 
 /// Runtime page-cache operations available to filesystem backends.
 pub trait CacheHost: Send + Sync {
+    /// Writes back cached files belonging to `id` using the requested `mode`.
     fn writeback_filesystem(&self, id: FilesystemId, mode: CacheWriteback) -> VfsResult<()>;
 
+    /// Retires page-cache ownership for filesystem `id` after its last user leaves.
     fn retire_filesystem(&self, id: FilesystemId) -> VfsResult<()>;
 
     /// Notifies the page cache that `inode` reached zero directory links with no
@@ -170,8 +182,10 @@ pub trait CacheHost: Send + Sync {
         let _ = (id, inode);
     }
 
+    /// Forgets cached state for an inode removed from the filesystem.
     fn forget_inode(&self, id: FilesystemId, inode: InodeId);
 
+    /// Prunes cache entries with no live external owners and no dirty pages.
     fn prune_unused(&self);
 }
 
@@ -247,6 +261,9 @@ impl FilesystemMountState {
     }
 }
 
+/// A shared handle to a mounted filesystem instance within one VFS domain.
+///
+/// Clones share the filesystem identity, mount state, and lifecycle lease.
 #[derive(Clone)]
 pub struct Filesystem {
     ops: Arc<dyn FilesystemOps>,
@@ -289,12 +306,16 @@ impl Filesystem {
             mount_state: Arc::downgrade(&self.mount_state),
         }
     }
+    /// Returns the filesystem's registered name.
     pub fn name(&self) -> &str;
 
+    /// Returns the root directory entry of the filesystem.
     pub fn root_dir(&self) -> DirEntry;
 
+    /// Returns filesystem-wide usage statistics.
     pub fn stat(&self) -> VfsResult<StatFs>;
 
+    /// Flushes and shuts down the filesystem before its backing store is released.
     pub fn shutdown(&self) -> VfsResult<()>;
 }
 

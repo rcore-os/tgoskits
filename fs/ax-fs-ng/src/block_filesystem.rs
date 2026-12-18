@@ -12,10 +12,14 @@ use crate::os::sync::Mutex;
 pub struct BlockFilesystemType(&'static str);
 
 impl BlockFilesystemType {
+    /// Creates a filesystem-type key from its static adapter name.
+    ///
+    /// The name must be non-empty for registration to succeed.
     pub const fn new(name: &'static str) -> Self {
         Self(name)
     }
 
+    /// Returns the adapter name used as the registry key.
     pub const fn name(self) -> &'static str {
         self.0
     }
@@ -52,6 +56,10 @@ pub trait BlockFilesystemBackend: Send + Sync {
 
 /// Prepares a writable filesystem on its final volume after partition growth.
 pub trait BlockFilesystemGrower: Send + Sync {
+    /// Recovers a filesystem on the resized `region` and returns it unpublished.
+    ///
+    /// The returned value owns the recovered filesystem until
+    /// [`PreparedBlockFilesystem::into_filesystem`] publishes it.
     fn prepare(
         &self,
         device: Box<dyn BlockDevice>,
@@ -61,6 +69,10 @@ pub trait BlockFilesystemGrower: Send + Sync {
 
 /// Owns the recovered filesystem before the runtime publishes its block lease.
 pub trait PreparedBlockFilesystem {
+    /// Publishes the prepared filesystem into `domain` using `cache`.
+    ///
+    /// This consumes the prepared owner; on error, the filesystem is not
+    /// published and the error is returned to the caller.
     fn into_filesystem(
         self: Box<Self>,
         domain: &Arc<VfsDomain>,

@@ -1,3 +1,5 @@
+//! Open-file handles, positioned I/O, and page-cache integration.
+
 mod access;
 mod cache;
 mod handle;

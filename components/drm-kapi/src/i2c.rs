@@ -14,46 +14,81 @@ use crate::{
 };
 
 // Per-message flags.
+/// Marks a message as a read from the target into its buffer.
 pub const I2C_M_RD: u16 = 0x0001;
+/// Indicates that the message uses a 10-bit I2C address.
 pub const I2C_M_TEN: u16 = 0x0010;
+/// Declares that the message buffer is safe for direct DMA access.
 pub const I2C_M_DMA_SAFE: u16 = 0x0200;
+/// Treats the first received byte as the number of following payload bytes.
 pub const I2C_M_RECV_LEN: u16 = 0x0400;
+/// Suppresses the master ACK after read bytes.
 pub const I2C_M_NO_RD_ACK: u16 = 0x0800;
+/// Allows a transfer to continue when a target does not acknowledge.
 pub const I2C_M_IGNORE_NAK: u16 = 0x1000;
+/// Reverses the address direction bit for targets requiring it.
 pub const I2C_M_REV_DIR_ADDR: u16 = 0x2000;
+/// Omits a repeated START before this message.
 pub const I2C_M_NOSTART: u16 = 0x4000;
+/// Requests a STOP condition after this message.
 pub const I2C_M_STOP: u16 = 0x8000;
 
 // Adapter capability bits reported by `I2cAlgorithm::functionality`.
+/// Adapter supports plain I2C-level master transfers.
 pub const I2C_FUNC_I2C: u32 = 0x0000_0001;
+/// Adapter supports 10-bit target addresses.
 pub const I2C_FUNC_10BIT_ADDR: u32 = 0x0000_0002;
+/// Adapter supports protocol-mangling flags such as ignored NAKs.
 pub const I2C_FUNC_PROTOCOL_MANGLING: u32 = 0x0000_0004;
+/// Adapter supports SMBus packet error checking.
 pub const I2C_FUNC_SMBUS_PEC: u32 = 0x0000_0008;
+/// Adapter supports messages without a repeated START.
 pub const I2C_FUNC_NOSTART: u32 = 0x0000_0010;
+/// Adapter can operate as an I2C target.
 pub const I2C_FUNC_SLAVE: u32 = 0x0000_0020;
+/// Adapter supports SMBus block process call transactions.
 pub const I2C_FUNC_SMBUS_BLOCK_PROC_CALL: u32 = 0x0000_8000;
+/// Adapter supports SMBus quick commands.
 pub const I2C_FUNC_SMBUS_QUICK: u32 = 0x0001_0000;
+/// Adapter supports SMBus read-byte transactions.
 pub const I2C_FUNC_SMBUS_READ_BYTE: u32 = 0x0002_0000;
+/// Adapter supports SMBus write-byte transactions.
 pub const I2C_FUNC_SMBUS_WRITE_BYTE: u32 = 0x0004_0000;
+/// Adapter supports SMBus read-byte-data transactions.
 pub const I2C_FUNC_SMBUS_READ_BYTE_DATA: u32 = 0x0008_0000;
+/// Adapter supports SMBus write-byte-data transactions.
 pub const I2C_FUNC_SMBUS_WRITE_BYTE_DATA: u32 = 0x0010_0000;
+/// Adapter supports SMBus read-word-data transactions.
 pub const I2C_FUNC_SMBUS_READ_WORD_DATA: u32 = 0x0020_0000;
+/// Adapter supports SMBus write-word-data transactions.
 pub const I2C_FUNC_SMBUS_WRITE_WORD_DATA: u32 = 0x0040_0000;
+/// Adapter supports SMBus process-call transactions.
 pub const I2C_FUNC_SMBUS_PROC_CALL: u32 = 0x0080_0000;
+/// Adapter supports SMBus read-block data transactions.
 pub const I2C_FUNC_SMBUS_READ_BLOCK_DATA: u32 = 0x0100_0000;
+/// Adapter supports SMBus write-block data transactions.
 pub const I2C_FUNC_SMBUS_WRITE_BLOCK_DATA: u32 = 0x0200_0000;
+/// Adapter supports SMBus I2C-block reads.
 pub const I2C_FUNC_SMBUS_READ_I2C_BLOCK: u32 = 0x0400_0000;
+/// Adapter supports SMBus I2C-block writes.
 pub const I2C_FUNC_SMBUS_WRITE_I2C_BLOCK: u32 = 0x0800_0000;
+/// Adapter supports SMBus host-notify transactions.
 pub const I2C_FUNC_SMBUS_HOST_NOTIFY: u32 = 0x1000_0000;
+/// Combined capability for SMBus byte read and write transactions.
 pub const I2C_FUNC_SMBUS_BYTE: u32 = I2C_FUNC_SMBUS_READ_BYTE | I2C_FUNC_SMBUS_WRITE_BYTE;
+/// Combined capability for SMBus byte-data read and write transactions.
 pub const I2C_FUNC_SMBUS_BYTE_DATA: u32 =
     I2C_FUNC_SMBUS_READ_BYTE_DATA | I2C_FUNC_SMBUS_WRITE_BYTE_DATA;
+/// Combined capability for SMBus word-data read and write transactions.
 pub const I2C_FUNC_SMBUS_WORD_DATA: u32 =
     I2C_FUNC_SMBUS_READ_WORD_DATA | I2C_FUNC_SMBUS_WRITE_WORD_DATA;
+/// Combined capability for SMBus block-data read and write transactions.
 pub const I2C_FUNC_SMBUS_BLOCK_DATA: u32 =
     I2C_FUNC_SMBUS_READ_BLOCK_DATA | I2C_FUNC_SMBUS_WRITE_BLOCK_DATA;
+/// Combined capability for SMBus I2C-block read and write transactions.
 pub const I2C_FUNC_SMBUS_I2C_BLOCK: u32 =
     I2C_FUNC_SMBUS_READ_I2C_BLOCK | I2C_FUNC_SMBUS_WRITE_I2C_BLOCK;
+/// Capability mask for SMBus operations emulated using I2C transfers.
 pub const I2C_FUNC_SMBUS_EMUL: u32 = I2C_FUNC_SMBUS_QUICK
     | I2C_FUNC_SMBUS_BYTE
     | I2C_FUNC_SMBUS_BYTE_DATA
@@ -62,6 +97,7 @@ pub const I2C_FUNC_SMBUS_EMUL: u32 = I2C_FUNC_SMBUS_QUICK
     | I2C_FUNC_SMBUS_WRITE_BLOCK_DATA
     | I2C_FUNC_SMBUS_I2C_BLOCK
     | I2C_FUNC_SMBUS_PEC;
+/// [`I2C_FUNC_SMBUS_EMUL`] plus read-block and block-process-call support.
 pub const I2C_FUNC_SMBUS_EMUL_ALL: u32 =
     I2C_FUNC_SMBUS_EMUL | I2C_FUNC_SMBUS_READ_BLOCK_DATA | I2C_FUNC_SMBUS_BLOCK_PROC_CALL;
 
@@ -69,24 +105,38 @@ pub const I2C_FUNC_SMBUS_EMUL_ALL: u32 =
 pub const I2C_SMBUS_BLOCK_MAX: usize = 32;
 
 // Adapter quirk bits carried in `I2cAdapterQuirks::flags`.
+/// Adapter can combine a write-then-read exchange in one transfer.
 pub const I2C_AQ_COMB: u64 = 1 << 0;
+/// A combined exchange must start with a write message.
 pub const I2C_AQ_COMB_WRITE_FIRST: u64 = 1 << 1;
+/// A combined exchange must end with a read message.
 pub const I2C_AQ_COMB_READ_SECOND: u64 = 1 << 2;
+/// Both messages of a combined exchange must use the same address.
 pub const I2C_AQ_COMB_SAME_ADDR: u64 = 1 << 3;
+/// Full constraint mask for a same-address write-then-read exchange.
 pub const I2C_AQ_COMB_WRITE_THEN_READ: u64 =
     I2C_AQ_COMB | I2C_AQ_COMB_WRITE_FIRST | I2C_AQ_COMB_READ_SECOND | I2C_AQ_COMB_SAME_ADDR;
+/// Adapter does not support clock stretching by the target.
 pub const I2C_AQ_NO_CLK_STRETCH: u64 = 1 << 4;
+/// Adapter rejects zero-length read messages.
 pub const I2C_AQ_NO_ZERO_LEN_READ: u64 = 1 << 5;
+/// Adapter rejects zero-length write messages.
 pub const I2C_AQ_NO_ZERO_LEN_WRITE: u64 = 1 << 6;
+/// Combined quirk mask rejecting zero-length reads and writes.
 pub const I2C_AQ_NO_ZERO_LEN: u64 = I2C_AQ_NO_ZERO_LEN_READ | I2C_AQ_NO_ZERO_LEN_WRITE;
+/// Adapter cannot issue a repeated START between messages.
 pub const I2C_AQ_NO_REP_START: u64 = 1 << 7;
 
 /// One message of a transfer. `len` is the byte count used on the bus and
 /// never exceeds `buf.len()`.
 pub struct I2cMsg<'a> {
+    /// Target address, interpreted as 10-bit when [`I2C_M_TEN`] is set.
     pub addr: u16,
+    /// Bitmask of `I2C_M_*` message flags.
     pub flags: u16,
+    /// Number of valid bytes transferred from or to `buf`.
     pub len: usize,
+    /// Data buffer for the transfer; read messages fill it and writes read it.
     pub buf: &'a mut [u8],
 }
 
@@ -106,11 +156,17 @@ impl<'a> I2cMsg<'a> {
 /// "unlimited".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct I2cAdapterQuirks {
+    /// Bitmask of `I2C_AQ_*` constraints enforced before dispatch.
     pub flags: u64,
+    /// Maximum messages per transfer, or zero when unlimited.
     pub max_num_msgs: i32,
+    /// Maximum write length in bytes, or zero when unlimited.
     pub max_write_len: u16,
+    /// Maximum read length in bytes, or zero when unlimited.
     pub max_read_len: u16,
+    /// Maximum first-message length for combined exchanges, or zero.
     pub max_comb_1st_msg_len: u16,
+    /// Maximum second-message length for combined exchanges, or zero.
     pub max_comb_2nd_msg_len: u16,
 }
 
@@ -126,10 +182,13 @@ pub trait I2cAlgorithm: Sync {
 
 /// A bus adapter. Whole transfers are serialised by an internal lock.
 pub struct I2cAdapter<'a> {
+    /// Human-readable adapter name; registration rejects an empty name.
     pub name: &'a str,
     /// Bus number. `-1` asks for a dynamically chosen number.
     pub nr: i32,
+    /// Optional controller operations used to execute transfers.
     pub algo: Option<&'a dyn I2cAlgorithm>,
+    /// Optional transfer limits and protocol constraints for this adapter.
     pub quirks: Option<&'a I2cAdapterQuirks>,
     /// Additional attempts after an `-EAGAIN` result, bounded by `timeout`.
     pub retries: u32,
@@ -139,6 +198,11 @@ pub struct I2cAdapter<'a> {
 }
 
 impl<'a> I2cAdapter<'a> {
+    /// Creates an unregistered adapter with a dynamic bus number and no limits.
+    ///
+    /// The callback reference is optional so an adapter can be constructed
+    /// before its controller is available; transfers without one return
+    /// `-EOPNOTSUPP`.
     pub fn new(name: &'a str, algo: Option<&'a dyn I2cAlgorithm>) -> Self {
         Self {
             name,
@@ -272,6 +336,7 @@ pub struct I2cAdapterIdr {
 }
 
 impl I2cAdapterIdr {
+    /// Creates an empty registry ready to track dynamically assigned numbers.
     pub const fn new() -> Self {
         Self {
             numbers: spin::Mutex::new(Vec::new()),
@@ -302,6 +367,7 @@ impl I2cAdapterIdr {
         self.numbers.lock().retain(|&claimed| claimed != nr);
     }
 
+    /// Returns whether `nr` is currently claimed in this registry.
     pub fn contains(&self, nr: i32) -> bool {
         self.numbers.lock().contains(&nr)
     }

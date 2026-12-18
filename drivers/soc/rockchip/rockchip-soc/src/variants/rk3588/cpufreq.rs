@@ -8,7 +8,9 @@ use alloc::vec::Vec;
 /// An invalid SCMI CPU clock or conflicting kernel logical CPU mapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CpuDomainError {
+    /// The FDT references a CPU clock domain other than the supported 0, 2, or 3.
     UnknownClock,
+    /// The same logical CPU was assigned to more than one frequency domain.
     ConflictingCpu,
 }
 
@@ -55,12 +57,16 @@ pub const fn dsu_minimum_hz(big_frequency_hz: u64) -> u64 {
 /// Thermal state of one CPU frequency domain.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ThermalState {
+    /// Whether temperature-derived state is based on a trusted sensor reading.
     pub valid: bool,
+    /// Whether the low-temperature hysteresis rule is active.
     pub low: bool,
+    /// Whether the high-temperature hysteresis rule is active.
     pub high: bool,
 }
 
 impl ThermalState {
+    /// Decodes the packed state (`bit 0` low, `bit 1` high, `bit 2` valid).
     pub const fn from_bits(bits: u8) -> Self {
         Self {
             valid: bits & 4 != 0,
@@ -69,6 +75,7 @@ impl ThermalState {
         }
     }
 
+    /// Encodes the state as `low | (high << 1) | (valid << 2)`.
     pub const fn bits(self) -> u8 {
         (self.low as u8) | ((self.high as u8) << 1) | ((self.valid as u8) << 2)
     }

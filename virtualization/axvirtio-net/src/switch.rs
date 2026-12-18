@@ -16,12 +16,16 @@ use ax_sync::Mutex;
 /// per VM later. Ports are never referred to by a bare `usize` (design §3.1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SwitchPortId {
+    /// Numeric identifier of the VM that owns the port.
     pub vm_id: usize,
+    /// Device generation that distinguishes port lifetimes across resets.
     pub generation: usize,
+    /// Zero-based NIC index within the owning VM.
     pub device_index: u16,
 }
 
 impl SwitchPortId {
+    /// Creates a typed port identity from its VM, generation, and NIC index.
     pub const fn new(vm_id: usize, generation: usize, device_index: u16) -> Self {
         Self {
             vm_id,
@@ -77,15 +81,25 @@ pub enum SwitchDropReason {
 /// gate a forwarding decision (design §9.2).
 #[derive(Debug, Default)]
 pub struct SwitchStats {
+    /// Host-uplink frames received, including frames later dropped.
     pub host_rx_packets: AtomicU64,
+    /// Guest frames whose forwarding decision requested host uplink handling.
     pub host_tx_requested: AtomicU64,
+    /// Host-originated unknown-unicast frames dropped without local delivery.
     pub unknown_unicast_drop: AtomicU64,
+    /// Successful local ingress copies of broadcast frames.
     pub broadcast_copies: AtomicU64,
+    /// Successful local ingress copies of multicast frames.
     pub multicast_copies: AtomicU64,
+    /// Successfully delivered local unicast frames.
     pub local_unicast_forwarded: AtomicU64,
+    /// Guest frames dropped for a source-MAC mismatch.
     pub source_mac_violation: AtomicU64,
+    /// Frames dropped for being shorter than an Ethernet header.
     pub undersize_drop: AtomicU64,
+    /// Guest frames dropped because their source port was unregistered or inactive.
     pub inactive_generation_drop: AtomicU64,
+    /// Port registrations rejected because their ID or guest MAC was already in use.
     pub duplicate_mac_rejected: AtomicU64,
 }
 
@@ -388,9 +402,15 @@ fn classify_destination(
 pub enum EgressOutcome {
     /// Local delivery completed; `uplink` says whether the caller must also
     /// transmit the frame on the host uplink.
-    Forwarded { uplink: bool },
+    Forwarded {
+        /// Whether the caller must also send the frame through the host uplink.
+        uplink: bool,
+    },
     /// The frame was dropped for the given reason.
-    Dropped(SwitchDropReason),
+    Dropped(
+        /// Classification explaining why forwarding stopped.
+        SwitchDropReason,
+    ),
 }
 
 impl EgressOutcome {
@@ -402,8 +422,16 @@ impl EgressOutcome {
 /// Structured registration / configuration error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchError {
-    DuplicatePortId(SwitchPortId),
-    DuplicateMac([u8; 6]),
+    /// A port with this typed identity is already registered.
+    DuplicatePortId(
+        /// Identity that collided with an existing registration.
+        SwitchPortId,
+    ),
+    /// A port already owns the requested guest MAC address.
+    DuplicateMac(
+        /// Six-byte Ethernet MAC address that is already registered.
+        [u8; 6],
+    ),
 }
 
 /// RAII capability for a registered port.

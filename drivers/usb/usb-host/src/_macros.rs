@@ -1,10 +1,12 @@
 macro_rules! define_int_type {
     ($name:ident, $id:ty) => {
+        /// Transparent wrapper around a raw integer identifier used by the USB host stack.
         #[repr(transparent)]
         #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(pub $id);
 
         impl $name {
+            /// Returns the underlying raw integer value.
             pub fn raw(&self) -> $id {
                 self.0
             }

@@ -28,12 +28,19 @@ const CTRL_NEXT_COMPOUND: u32 = 0x4000_0000;
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CtrlType {
+    /// Signed 32-bit integer control.
     Integer   = 1,
+    /// Boolean control represented as 0 or 1.
     Boolean   = 2,
+    /// Indexed menu control whose labels come from `CtrlConfig::qmenu`.
     Menu      = 3,
+    /// Write-only action control that returns no persistent value.
     Button    = 4,
+    /// Signed 64-bit integer control carried in `ExtControl::value64`.
     Integer64 = 5,
+    /// Read-only marker identifying a V4L2 control class.
     CtrlClass = 6,
+    /// Bitmask control whose valid bits are bounded by its maximum value.
     Bitmask   = 8,
 }
 
@@ -52,14 +59,25 @@ impl CtrlType {
         })
     }
 
+    /// Returns whether this control fits the legacy 32-bit `G_CTRL`/`S_CTRL`
+    /// interface. All types except `Integer64` are considered compatible.
     pub fn is_int(&self) -> bool {
         *self != CtrlType::Integer64
     }
 
+    /// Returns the element size in bytes used by `v4l2_ext_control`:
+    /// 8 bytes for `Integer64` and 4 bytes for every other type.
     pub fn size(&self) -> u32 {
         if *self == CtrlType::Integer64 { 8 } else { 4 }
     }
 
+    /// Validates registration bounds and semantics for this control type.
+    ///
+    /// `minimum`, `maximum`, and `def` are inclusive control values.
+    /// `step` is the integer quantization step, or a skipped-menu bitmask
+    /// when the control type is `Menu`. Returns `V4l2Error::OutOfRange`
+    /// when bounds or defaults are invalid, or `V4l2Error::InvalidArgument`
+    /// when the default menu entry is marked as skipped.
     pub fn check_range(&self, min: i64, max: i64, step: u64, def: i64) -> Result<()> {
         match self {
             CtrlType::Boolean => {
@@ -99,14 +117,26 @@ impl CtrlType {
 
 // ── 控件回调 ─────────────────────
 
+/// Callback that reads the current value from volatile hardware.
+///
+/// Returning an error propagates that error to the control ioctl caller.
 pub type CtrlGetFn = Box<dyn Fn() -> Result<i64> + Send + Sync>;
+/// Callback that validates or adjusts a requested value without side effects.
+///
+/// The returned value is passed to the set callback, or written back by
+/// `TRY_EXT_CTRLS` when no set operation is requested.
 pub type CtrlTryFn = Box<dyn Fn(i64) -> Result<i64> + Send + Sync>;
+/// Callback that applies a validated value to hardware and returns the value
+/// actually stored by the device.
 pub type CtrlSetFn = Box<dyn Fn(i64) -> Result<i64> + Send + Sync>;
 
 /// 控件硬件回调集合。
 pub struct CtrlOps {
+    /// Optional hardware read callback, used for volatile controls.
     pub get: Option<CtrlGetFn>,
+    /// Optional validation callback invoked before a value is applied.
     pub try_ctrl: Option<CtrlTryFn>,
+    /// Required write callback for hardware-backed controls.
     pub set: CtrlSetFn,
 }
 
@@ -114,15 +144,25 @@ pub struct CtrlOps {
 
 /// 注册控件所需的完整配置。
 pub struct CtrlConfig {
+    /// Full V4L2 control ID, including its class bits.
     pub id: u32,
+    /// Static display name exposed by control-query ioctls.
     pub name: &'static str,
+    /// Value representation and validation semantics.
     pub ctrl_type: CtrlType,
+    /// Inclusive minimum control value.
     pub minimum: i64,
+    /// Inclusive maximum control value.
     pub maximum: i64,
+    /// Integer rounding step, or skipped-entry bitmask for menu controls.
     pub step: u64,
+    /// Value returned when the control is reset to its default.
     pub default_value: i64,
+    /// V4L2 access, volatility, and execution flags.
     pub flags: CtrlFlags,
+    /// Optional menu labels indexed by raw control value.
     pub qmenu: Option<&'static [&'static str]>,
+    /// Optional hardware callbacks; `None` creates an in-memory control.
     pub ops: Option<CtrlOps>,
 }
 
@@ -130,14 +170,23 @@ pub struct CtrlConfig {
 
 /// 已注册的控件，包含元数据与当前值。
 pub struct Ctrl {
+    /// Full V4L2 control ID, including its class bits.
     pub id: u32,
+    /// Static display name exposed by control-query ioctls.
     pub name: &'static str,
+    /// Value representation and validation semantics.
     pub ctrl_type: CtrlType,
+    /// Inclusive minimum control value.
     pub minimum: i64,
+    /// Inclusive maximum control value.
     pub maximum: i64,
+    /// Integer rounding step, or skipped-entry bitmask for menu controls.
     pub step: u64,
+    /// Value returned when the control is reset to its default.
     pub default_value: i64,
+    /// V4L2 access, volatility, and execution flags.
     pub flags: CtrlFlags,
+    /// Optional menu labels indexed by raw control value.
     pub qmenu: Option<&'static [&'static str]>,
     pub(crate) ops: Option<CtrlOps>,
     cur: AtomicI64,
@@ -379,6 +428,12 @@ impl CtrlHandler {
 }
 
 impl CtrlHandler {
+    /// Implements `VIDIOC_QUERY_EXT_CTRL`.
+    ///
+    /// Resolves a single control or enumerates the next control when `q.id`
+    /// carries the V4L2 `NEXT_CTRL` or `NEXT_COMPOUND` flags. On success, fills
+    /// the queried type, name, flags, range, default, step, and layout fields.
+    /// Returns `V4l2Error::InvalidArgument` for an unknown or exhausted ID.
     pub fn query_ext_ctrl(&self, q: &mut QueryExtCtrl) -> Result<()> {
         let next_flags = CTRL_NEXT_CTRL | CTRL_NEXT_COMPOUND;
         let id = q.id & CTRL_ID_MASK;
@@ -416,6 +471,12 @@ impl CtrlHandler {
         Ok(())
     }
 
+    /// Implements `VIDIOC_QUERYCTRL` using the extended query path.
+    ///
+    /// Copies the ID, type, name, and flags unconditionally. Range, step, and
+    /// default fields are populated only for scalar 32-bit-compatible types
+    /// (`Integer`, `Boolean`, `Menu`, and `Bitmask`); they are zeroed otherwise.
+    /// Returns `V4l2Error::InvalidArgument` if the control cannot be queried.
     pub fn queryctrl(&self, q: &mut QueryCtrl) -> Result<()> {
         let mut qec = QueryExtCtrl {
             id: q.id,
@@ -457,6 +518,12 @@ impl CtrlHandler {
         Ok(())
     }
 
+    /// Implements `VIDIOC_QUERYMENU` for a registered menu control.
+    ///
+    /// Validates that the control is a `Menu`, that `q.index` is in range, and
+    /// that the entry is not marked skipped. Copies the NUL-terminated label
+    /// into `q.name` and clears `q.reserved`. Returns
+    /// `V4l2Error::InvalidArgument` when the control, index, or label is invalid.
     pub fn querymenu(&self, q: &mut Querymenu) -> Result<()> {
         let ctrl = self.find(q.id).ok_or(V4l2Error::InvalidArgument)?;
         if ctrl.ctrl_type != CtrlType::Menu {
@@ -483,6 +550,13 @@ impl CtrlHandler {
         Ok(())
     }
 
+    /// Implements `VIDIOC_G_EXT_CTRLS`.
+    ///
+    /// Reads each requested control into `cs`. The `which` selector may request
+    /// current values, defaults, minimums, or maximums; request-based access is
+    /// not supported. Write-only controls return `V4l2Error::AccessDenied`.
+    /// Updates `h.error_idx` to the failing index where available and to
+    /// `h.count` on success.
     pub fn g_ext_ctrls(&self, h: &mut ExtControls, cs: &mut [ExtControl]) -> Result<()> {
         let is_default = h.which == CTRL_WHICH_DEF_VAL;
         let is_request = h.which == CTRL_WHICH_REQUEST_VAL;
@@ -538,10 +612,24 @@ impl CtrlHandler {
         Ok(())
     }
 
+    /// Implements `VIDIOC_TRY_EXT_CTRLS`.
+    ///
+    /// Validates and normalizes every requested value and writes the normalized
+    /// values back into `cs`, but does not invoke set callbacks or change the
+    /// handler's current values. On validation failure, `h.error_idx` identifies
+    /// the failing control. Read-only controls return `V4l2Error::AccessDenied`.
     pub fn try_ext_ctrls(&self, h: &mut ExtControls, cs: &mut [ExtControl]) -> Result<()> {
         self.try_set_ext_ctrls(h, cs, false)
     }
 
+    /// Implements `VIDIOC_S_EXT_CTRLS`.
+    ///
+    /// Validates all controls before applying any of them, then invokes hardware
+    /// callbacks and emits change notifications for controls whose value changes.
+    /// Validation failures leave the controls unchanged and set `h.error_idx` to
+    /// `h.count`; a hardware failure names the failing index and leaves earlier
+    /// controls applied in sequence. Read-only controls return
+    /// `V4l2Error::AccessDenied`, and grabbed controls return `V4l2Error::Busy`.
     pub fn s_ext_ctrls(&self, h: &mut ExtControls, cs: &mut [ExtControl]) -> Result<()> {
         self.try_set_ext_ctrls(h, cs, true)
     }
@@ -625,6 +713,11 @@ impl CtrlHandler {
 
     // ── 兼容 G/S_CTRL ─────────
 
+    /// Implements the legacy `VIDIOC_G_CTRL` ioctl for 32-bit controls.
+    ///
+    /// Rejects 64-bit controls with `V4l2Error::InvalidArgument`, rejects
+    /// write-only controls with `V4l2Error::AccessDenied`, and reads volatile
+    /// hardware through the configured getter. Stores the result in `c.value`.
     pub fn g_ctrl(&self, c: &mut Control) -> Result<()> {
         let ctrl = self.find(c.id).ok_or(V4l2Error::InvalidArgument)?;
         if !ctrl.ctrl_type.is_int() {
@@ -642,6 +735,12 @@ impl CtrlHandler {
         Ok(())
     }
 
+    /// Implements the legacy `VIDIOC_S_CTRL` ioctl for 32-bit controls.
+    ///
+    /// Validates and rounds the requested value, applies it (including hardware
+    /// callbacks and change notification), and writes the effective value back
+    /// to `c.value`. Returns `V4l2Error::InvalidArgument` for 64-bit controls,
+    /// `V4l2Error::AccessDenied` for read-only controls, or the validation error.
     pub fn s_ctrl(&self, c: &mut Control) -> Result<()> {
         let ctrl = self.find(c.id).ok_or(V4l2Error::InvalidArgument)?;
         if !ctrl.ctrl_type.is_int() {
@@ -656,6 +755,14 @@ impl CtrlHandler {
         Ok(())
     }
 
+    /// Implements `VIDIOC_SUBSCRIBE_EVENT` for the `CTRL` event type.
+    ///
+    /// Subscribes `fh` to changes of the control named by `sub.id`. Repeating
+    /// the same subscription is idempotent. With `SEND_INITIAL`, queues one
+    /// initial event carrying the current value and flags; class controls do
+    /// not emit initial events, and write-only controls report only flag changes.
+    /// Returns `V4l2Error::InvalidArgument` for a non-Ctrl event type or an
+    /// unknown control ID.
     pub fn subscribe_event(&self, fh: &mut V4l2Fh, sub: &EventSubscription) -> Result<()> {
         if sub.ty != EventType::CTRL {
             return Err(V4l2Error::InvalidArgument);

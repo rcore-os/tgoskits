@@ -80,14 +80,32 @@ impl Borrow<str> for FileName {
 
 /// Bytes and range operations owned by one regular inode.
 pub trait FileStorage: Any + Send + Sync {
+    /// Returns the current byte length of the file.
     fn len(&self) -> u64;
+    /// Returns whether the current byte length is zero.
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// Reads up to `dst.len()` bytes starting at byte `offset`.
+    ///
+    /// Returns the number of bytes read. `file` identifies the open inode
+    /// context used by the storage implementation.
     fn read(&self, file: FileNode, dst: &mut [u8], offset: u64) -> VfsResult<usize>;
+    /// Writes up to `src.len()` bytes starting at byte `offset`.
+    ///
+    /// Returns the number of bytes written. Extending the file must update the
+    /// associated quota and may fail with [`VfsError::StorageFull`].
     fn write(&self, file: FileNode, src: &[u8], offset: u64) -> VfsResult<usize>;
+    /// Appends `src` at the current end of file.
+    ///
+    /// Returns the number of bytes written and the resulting file length.
     fn append(&self, file: FileNode, src: &[u8]) -> VfsResult<(usize, u64)>;
+    /// Truncates or extends the file to `len` bytes.
+    ///
+    /// The storage implementation must keep quota usage synchronized and may
+    /// fail with [`VfsError::StorageFull`] when growth exceeds the limit.
     fn resize(&self, file: FileNode, len: u64) -> VfsResult<()>;
+    /// Applies a storage or mapping operation to the byte range at `offset`.
     fn operate_range(
         &self,
         file: FileNode,
@@ -101,6 +119,11 @@ pub trait FileStorage: Any + Send + Sync {
 pub struct QuotaCharge(Weak<MemoryFs>);
 
 impl QuotaCharge {
+    /// Changes this inode's charged byte usage from `old_len` to `new_len`.
+    ///
+    /// Returns [`VfsError::StorageFull`] when growth would exceed the mounted
+    /// filesystem's byte limit, or [`VfsError::BadState`] after the filesystem
+    /// instance has been released.
     pub fn resize(&self, old_len: u64, new_len: u64) -> VfsResult<()> {
         self.0
             .upgrade()
@@ -114,9 +137,13 @@ pub type StorageFactory = fn(QuotaCharge, &mut TypeMap) -> Box<dyn FileStorage>;
 
 /// The supported RAM filesystem configurations.
 pub enum MemoryKind {
+    /// An in-memory filesystem with no byte or inode limits.
     Ramfs,
+    /// A tmpfs instance with optional byte and inode limits.
     Tmpfs {
+        /// Maximum total stored bytes; `None` disables the hard byte limit.
         bytes: Option<u64>,
+        /// Maximum number of inodes; `None` disables the inode limit.
         inodes: Option<NonZeroU64>,
     },
 }

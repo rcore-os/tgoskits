@@ -50,6 +50,10 @@ pub struct Rga2Backend {
 unsafe impl Send for Rga2Backend {}
 
 impl Rga2Backend {
+    /// Constructs an RGA2 backend over the supplied MMIO base and DMA context.
+    ///
+    /// The mapping must cover the registers in [`registers`] and remain valid for the backend's
+    /// lifetime. The command buffer is allocated lazily on the first submit.
     pub fn new(base: NonNull<u8>, dma: DeviceDma) -> Self {
         Self {
             base,

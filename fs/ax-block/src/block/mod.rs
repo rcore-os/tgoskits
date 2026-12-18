@@ -1,3 +1,5 @@
+//! Logical block devices and region-aware block-device wrappers.
+
 #[cfg(feature = "cache")]
 use alloc::sync::Weak;
 use alloc::{boxed::Box, sync::Arc};
@@ -20,13 +22,19 @@ use cache::BufferedBlockDevice;
 pub use cache::sync_all_block_caches;
 use runtime::DeviceRef;
 
+/// A half-open range of logical block addresses.
+///
+/// The range covers `[start_lba, end_lba)`; an empty range has equal bounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlockRegion {
+    /// First logical block address included in the range.
     pub start_lba: u64,
+    /// Logical block address immediately after the range.
     pub end_lba: u64,
 }
 
 impl BlockRegion {
+    /// Creates a region covering `num_blocks` logical blocks from LBA zero.
     pub const fn from_num_blocks(num_blocks: u64) -> Self {
         Self {
             start_lba: 0,
@@ -34,6 +42,9 @@ impl BlockRegion {
         }
     }
 
+    /// Creates a region starting at `start_lba` and spanning `num_blocks`.
+    ///
+    /// The end address saturates at [`u64::MAX`] if the sum overflows.
     pub const fn new(start_lba: u64, num_blocks: u64) -> Self {
         Self {
             start_lba,
@@ -41,6 +52,7 @@ impl BlockRegion {
         }
     }
 
+    /// Returns the number of logical blocks covered by this range.
     pub const fn num_blocks(self) -> u64 {
         self.end_lba.saturating_sub(self.start_lba)
     }
@@ -72,10 +84,22 @@ pub fn zero_range_bounds(
     Ok(bounds)
 }
 
+/// A synchronous logical block device backed by a byte-addressed medium.
+///
+/// Implementations translate logical block addresses and buffer lengths into
+/// the underlying device geometry and report invalid requests or unsupported
+/// operations through `BlockResult`.
 pub trait BlockDevice: Send {
+    /// Returns the stable human-readable name of this device.
     fn name(&self) -> &str;
+    /// Returns the number of logical blocks accessible through this device.
     fn num_blocks(&self) -> u64;
+    /// Returns the logical block size in bytes.
     fn block_size(&self) -> usize;
+    /// Returns the preferred physical block size in bytes.
+    ///
+    /// This defaults to the logical block size when no stricter geometry is
+    /// reported.
     #[cfg(feature = "write-zeroes")]
     fn physical_block_size(&self) -> usize {
         self.block_size()
@@ -84,20 +108,28 @@ pub trait BlockDevice: Send {
     fn is_read_only(&self) -> bool {
         false
     }
+    /// Reports whether this device implements durable flush barriers.
     #[cfg(feature = "write-zeroes")]
     fn supports_flush(&self) -> bool {
         true
     }
+    /// Reports whether this device implements forced-unit-access writes.
     #[cfg(feature = "write-zeroes")]
     fn supports_fua(&self) -> bool {
         false
     }
+    /// Reads one or more contiguous logical blocks starting at `block_id`.
+    ///
+    /// The buffer length must be a multiple of the logical block size.
     fn read_block(&mut self, block_id: u64, buf: &mut [u8]) -> BlockResult;
     /// Independent endpoint for the same device and coherent cache domain.
     #[cfg(feature = "write-zeroes")]
     fn fork_io(&self) -> BlockResult<Box<dyn BlockDevice>> {
         Err(BlockError::Unsupported)
     }
+    /// Writes one or more contiguous logical blocks starting at `block_id`.
+    ///
+    /// The buffer length must be a multiple of the logical block size.
     #[cfg(feature = "cache")]
     fn write_block(&mut self, block_id: u64, buf: &[u8]) -> BlockResult;
     /// Initializes all validated logical-block ranges to zero.
@@ -141,10 +173,16 @@ pub trait BlockDevice: Send {
         }
         Ok(())
     }
+    /// Writes contiguous logical blocks with forced-unit access.
+    ///
+    /// Implementations that do not support FUA return
+    /// [`BlockError::Unsupported`](crate::BlockError::Unsupported). On success,
+    /// the data is durable without a separate [`flush`](Self::flush).
     #[cfg(feature = "write-zeroes")]
     fn write_block_fua(&mut self, _block_id: u64, _buf: &[u8]) -> BlockResult {
         Err(BlockError::Unsupported)
     }
+    /// Flushes previously written data to durable storage.
     #[cfg(feature = "cache")]
     fn flush(&mut self) -> BlockResult;
 }
@@ -209,6 +247,10 @@ impl<T: BlockDevice + ?Sized> BlockDevice for Box<T> {
     }
 }
 
+/// A block device view restricted to one [`BlockRegion`] of an inner device.
+///
+/// Logical block IDs are translated to absolute IDs in the inner device, and
+/// I/O extending outside the configured region is rejected.
 #[cfg(feature = "cache")]
 pub struct RegionBlockDevice<T> {
     inner: T,
@@ -285,10 +327,19 @@ fn cache_writeback_owner(
 
 #[cfg(feature = "cache")]
 impl<T: BlockDevice> RegionBlockDevice<T> {
+    /// Wraps `inner` so that this device exposes only `region`.
+    ///
+    /// No I/O is performed during construction; bounds are checked when an I/O
+    /// method is called.
     pub const fn new(inner: T, region: BlockRegion) -> Self {
         Self { inner, region }
     }
 
+    /// Creates an independent view of the same region on a forked endpoint.
+    ///
+    /// Returns the error reported by [`BlockDevice::fork_io`], including
+    /// [`BlockError::Unsupported`](crate::BlockError::Unsupported) when the
+    /// inner device cannot provide an independent endpoint.
     #[cfg(feature = "write-zeroes")]
     pub fn fork_region(&self) -> BlockResult<RegionBlockDevice<Box<dyn BlockDevice>>> {
         Ok(RegionBlockDevice::new(self.inner.fork_io()?, self.region))

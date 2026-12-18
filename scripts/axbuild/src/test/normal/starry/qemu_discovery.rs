@@ -25,6 +25,12 @@ pub(crate) fn parse_test_target(
     Ok((arch, target))
 }
 
+struct QemuSelectionOptions<'a> {
+    selected_case: Option<&'a str>,
+    grouped_subcase_filter: Option<BTreeSet<String>>,
+    ltp_case_id: Option<&'a str>,
+}
+
 pub(crate) fn discover_qemu_cases(
     workspace_root: &Path,
     arch: &str,
@@ -43,9 +49,11 @@ pub(crate) fn discover_qemu_cases(
                 &test_suite_dir,
                 arch,
                 target,
-                Some("qemu/openrc"),
-                None,
-                None,
+                QemuSelectionOptions {
+                    selected_case: Some("qemu/openrc"),
+                    grouped_subcase_filter: None,
+                    ltp_case_id: None,
+                },
             );
         }
     }
@@ -58,9 +66,11 @@ pub(crate) fn discover_qemu_cases(
             &test_suite_dir,
             arch,
             target,
-            Some(direct_case),
-            None,
-            None,
+            QemuSelectionOptions {
+                selected_case: Some(direct_case),
+                grouped_subcase_filter: None,
+                ltp_case_id: None,
+            },
         );
     }
 
@@ -69,9 +79,11 @@ pub(crate) fn discover_qemu_cases(
         &test_suite_dir,
         arch,
         target,
-        selection.parent_case.as_deref(),
-        selection.grouped_subcase_filter,
-        selection.ltp_case_id.as_deref(),
+        QemuSelectionOptions {
+            selected_case: selection.parent_case.as_deref(),
+            grouped_subcase_filter: selection.grouped_subcase_filter,
+            ltp_case_id: selection.ltp_case_id.as_deref(),
+        },
     )
 }
 
@@ -80,10 +92,13 @@ fn load_qemu_cases_for_selection(
     test_suite_dir: &Path,
     arch: &str,
     target: &str,
-    selected_case: Option<&str>,
-    grouped_subcase_filter: Option<BTreeSet<String>>,
-    ltp_case_id: Option<&str>,
+    options: QemuSelectionOptions<'_>,
 ) -> anyhow::Result<Vec<StarryQemuCase>> {
+    let QemuSelectionOptions {
+        selected_case,
+        grouped_subcase_filter,
+        ltp_case_id,
+    } = options;
     let cases =
         qemu_test::discover_qemu_cases(test_suite_dir, arch, target, None, "Starry", "qemu")
             .or_else(|error| {

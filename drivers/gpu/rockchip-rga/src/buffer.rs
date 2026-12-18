@@ -5,12 +5,17 @@ use dma_api::{ContiguousArray, DeviceDma, DmaDirection};
 
 use crate::error::{Result, RgaError};
 
+/// Physically contiguous, device-visible byte buffer for RGA image or command data.
 pub struct RgaDmaBuffer {
     inner: ContiguousArray<u8>,
     len: usize,
 }
 
 impl RgaDmaBuffer {
+    /// Allocates a zero-filled contiguous DMA region of `len` bytes.
+    ///
+    /// `direction` describes how the CPU and device access the region. Returns
+    /// [`RgaError::Dma`] when the DMA allocator cannot satisfy the request.
     pub fn alloc(dma: &DeviceDma, len: usize, direction: DmaDirection) -> Result<Self> {
         let inner = dma
             .contiguous_array_zero::<u8>(len, direction)
@@ -18,18 +23,24 @@ impl RgaDmaBuffer {
         Ok(Self { inner, len })
     }
 
+    /// Returns the device (bus) physical base address of the allocation.
     pub fn phys_addr(&self) -> u64 {
         self.inner.dma_addr().as_u64()
     }
 
+    /// Returns the requested allocation length in bytes.
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Returns `true` when the allocation length is zero.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// Borrows CPU-visible bytes for initialization or readback.
+    ///
+    /// Call [`Self::complete_for_cpu`] before reading data written by the device.
     pub fn cpu_bytes(&self) -> &[u8] {
         self.inner.as_slice_cpu()
     }
@@ -59,10 +70,18 @@ impl RgaDmaBuffer {
 /// fd). It carries no fd or OS types — the OS glue resolves an fd to `Imported { phys_addr, len }`.
 pub enum RgaBufferBacking {
     /// Driver-owned contiguous DMA allocation (e.g. the selftest's scratch buffers).
-    Owned(RgaDmaBuffer),
+    Owned(
+        /// Driver-owned contiguous allocation retained for the backing's lifetime.
+        RgaDmaBuffer,
+    ),
     /// Externally-owned buffer referenced by physical address. The caller guarantees the memory
     /// stays alive and cache-coherent (via the dma-buf sync ABI) for the operation's duration.
-    Imported { phys_addr: u64, len: usize },
+    Imported {
+        /// Device (bus) physical address of the external pixel storage.
+        phys_addr: u64,
+        /// Byte length of the external backing, used for plane bounds checks.
+        len: usize,
+    },
 }
 
 impl RgaBufferBacking {
