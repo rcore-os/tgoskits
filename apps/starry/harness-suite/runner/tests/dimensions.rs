@@ -280,6 +280,71 @@ fn d1_script_failure_on_tool_error_fails() {
     );
 }
 
+/// Abort text alongside the success marker and correct side effects must
+/// FAIL: the marker alone cannot prove the tool protocol stayed healthy.
+#[test]
+fn d1_abort_text_with_done_marker_and_side_effects_fails() {
+    let temp = TempRoot::new();
+    let mut manifest = fake_manifest();
+    manifest.launch.cmd = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "echo 'd1 script failure: injected'; exec \"{suite_bin_dir}/fake-agent\" --prompt \
+         \"{prompt}\" --base-url \"{mock_url}\""
+            .into(),
+    ];
+
+    let results = run_agent(
+        &manifest,
+        &RunOptions {
+            adapter_dir: &fake_adapter_dir(),
+            suite_bin_dir: &suite_bin_dir(),
+            base_workdir: &temp.path().join("base"),
+            only_dim: Some("D1_FS"),
+        },
+    );
+    assert_eq!(results.len(), 1);
+    let result = &results[0];
+    assert_eq!(result.status, Status::Fail, "detail: {}", result.detail);
+    assert!(
+        result.detail.contains("d1 script failure"),
+        "detail should carry the abort text: {}",
+        result.detail
+    );
+}
+
+/// D2 twin of [`d1_abort_text_with_done_marker_and_side_effects_fails`].
+#[test]
+fn d2_abort_text_with_done_marker_and_side_effects_fails() {
+    let temp = TempRoot::new();
+    let mut manifest = fake_manifest();
+    manifest.launch.cmd = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "echo 'd2 script failure: injected'; exec \"{suite_bin_dir}/fake-agent\" --prompt \
+         \"{prompt}\" --base-url \"{mock_url}\""
+            .into(),
+    ];
+
+    let results = run_agent(
+        &manifest,
+        &RunOptions {
+            adapter_dir: &fake_adapter_dir(),
+            suite_bin_dir: &suite_bin_dir(),
+            base_workdir: &temp.path().join("base"),
+            only_dim: Some("D2_SHELL"),
+        },
+    );
+    assert_eq!(results.len(), 1);
+    let result = &results[0];
+    assert_eq!(result.status, Status::Fail, "detail: {}", result.detail);
+    assert!(
+        result.detail.contains("d2 script failure"),
+        "detail should carry the abort text: {}",
+        result.detail
+    );
+}
+
 #[test]
 fn unknown_dimension_exits_with_usage_error() {
     let registry = suite_registry();
