@@ -225,7 +225,7 @@ fn plan_devices(
         nodes,
         &[],
         super::resource_pools::create(config)?,
-        super::pci_config::provider(ovmf)?,
+        super::pci_config::provider()?,
     )?))
 }
 
