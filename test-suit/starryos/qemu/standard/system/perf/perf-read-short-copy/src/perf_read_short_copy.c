@@ -9,7 +9,6 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
-#include <linux/perf_event.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +22,44 @@
 #ifndef SYS_perf_event_open
 #define SYS_perf_event_open 241
 #endif
+
+/* The musl cross sysroot has no linux/perf_event.h; mirror the uapi layout
+ * the sibling perf suites use. */
+#define PERF_TYPE_SOFTWARE 1u
+#define PERF_COUNT_SW_TASK_CLOCK 1u
+#define PERF_ATTR_SIZE_VER9 144u
+#define PERF_EVENT_IOC_ENABLE 0x2400u
+#define PERF_EVENT_IOC_DISABLE 0x2401u
+
+struct perf_event_attr_v9 {
+    uint32_t type;
+    uint32_t size;
+    uint64_t config;
+    uint64_t sample_period;
+    uint64_t sample_type;
+    uint64_t read_format;
+    uint64_t flags;
+    uint32_t wakeup_events;
+    uint32_t bp_type;
+    uint64_t config1;
+    uint64_t config2;
+    uint64_t branch_sample_type;
+    uint64_t sample_regs_user;
+    uint32_t sample_stack_user;
+    int32_t clockid;
+    uint64_t sample_regs_intr;
+    uint32_t aux_watermark;
+    uint16_t sample_max_stack;
+    uint16_t reserved_2;
+    uint32_t aux_sample_size;
+    uint32_t aux_action;
+    uint64_t sig_data;
+    uint64_t config3;
+    uint64_t config4;
+};
+
+_Static_assert(sizeof(struct perf_event_attr_v9) == PERF_ATTR_SIZE_VER9,
+               "perf_event_attr v9 layout mismatch");
 
 static int fail(const char *what, long got, int err)
 {
@@ -46,12 +83,12 @@ int main(void)
     if (mprotect(area + page, (size_t)page, PROT_NONE) != 0)
         return fail("mprotect", -1, errno);
 
-    struct perf_event_attr attr;
+    struct perf_event_attr_v9 attr;
     memset(&attr, 0, sizeof attr);
     attr.type = PERF_TYPE_SOFTWARE;
-    attr.size = sizeof attr;
+    attr.size = PERF_ATTR_SIZE_VER9;
     attr.config = PERF_COUNT_SW_TASK_CLOCK;
-    attr.disabled = 1;
+    attr.flags = 1; /* disabled */
     long pfd = perf_open(&attr, 0, -1, -1, 0);
     if (pfd < 0 && (errno == EACCES || errno == EPERM || errno == ENOENT)) {
         printf("SKIP: perf_event_open unavailable (errno=%d)\n", errno);
