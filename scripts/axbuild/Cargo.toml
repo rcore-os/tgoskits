@@ -32,7 +32,7 @@ indicatif = "0.18"
 jkconfig.workspace = true
 log.workspace = true
 object.workspace = true
-ostool = { path = "vendor/ostool" }
+ostool = { version = "0.33.1", path = "vendor/ostool" }
 regex.workspace = true
 regex-automata = "0.4.16"
 reqwest = { version = "0.13", features = ["stream"] }
