@@ -163,9 +163,9 @@ cd /componentized-kernel/guest-tests/lmbench
 python3 compare.py results/run-09/native.tsv results/run-09/guest.tsv
 ```
 
-默认使用中位数。文件系统可写时，结果写入 `guest.tsv` 所在目录的 `comparison-median.tsv`。文件系统只读时，终端仍会打印完整结果和判定，并提示 `Report: not saved (read-only file system)`。已有报告保持不变，无需重新挂载根分区。
+默认使用中位数。比较器还会校验两侧的 LMBench `timing_o`、`loop_o` 校准值，以及固定的 24 个测项。缺少测项、出现额外测项或校准值不一致时输出 `INVALID`，不会生成有效对比报告。文件系统可写时，结果写入 `guest.tsv` 所在目录的 `comparison-median.tsv`。文件系统只读时，终端仍会打印完整结果和判定，并提示 `Report: not saved (read-only file system)`。已有报告保持不变，无需重新挂载根分区。
 
-历史批次中的 `comparison.tsv` 保存均值报告。如需复现旧的均值计算，可显式传入 `--mean`。同一组内两侧的采样次数和计时窗口必须一致。
+历史批次中的 `comparison.tsv` 保存均值报告。如需复现旧的均值计算，可显式传入 `--mean`。旧批次是在加入校准值和固定测项校验前生成的，保留用于历史参考。重新执行当前比较器时，如果两侧校准值不一致，会按当前规则输出 `INVALID`，需要重新采样后才能形成新的有效报告。同一组内两侧的采样次数和计时窗口必须一致。
 
 ## 5. 性能测试结果
 

@@ -17,7 +17,23 @@ SAMPLE_FIELDS = ["round", "metric", "unit", "value", "elapsed_ms"]
 IDENTITY_FIELDS = (
     "run_id", "rounds", "enough_us", "cpu_online", "root_partuuid",
     "kernel", "libc", "tools_sha256", "suite_sha256",
+    "timing_overhead_us", "loop_overhead_us",
 )
+EXPECTED_SAMPLES = frozenset({
+    ("syscall-null", "us"), ("syscall-read", "us"),
+    ("syscall-write", "us"), ("syscall-open", "us"),
+    ("syscall-stat", "us"), ("syscall-fstat", "us"),
+    ("process-fork", "us"), ("context-switch", "us"),
+    ("context-switch-8", "us"), ("memory-cp", "MB/s"),
+    ("memory-latency-32k", "ns"), ("memory-latency-256k", "ns"),
+    ("memory-latency-2m", "ns"), ("memory-latency-16m", "ns"),
+    ("pipe-latency", "us"), ("pipe-bandwidth", "MB/s"),
+    ("unix-latency", "us"), ("unix-bandwidth", "MB/s"),
+    ("semaphore", "us"), ("signal-install", "us"),
+    ("signal-catch", "us"), ("page-fault", "us"),
+    ("file-read-cached", "MB/s"), ("mmap-read-cached", "MB/s"),
+})
+
 
 
 def read_samples(path, mode):
@@ -59,6 +75,15 @@ def read_samples(path, mode):
         values[round_number] = value
     if not samples or any(set(values) != expected for values in samples.values()):
         raise ValueError(f"{path}: expected {rounds} samples per metric")
+    missing = EXPECTED_SAMPLES - samples.keys()
+    extra = samples.keys() - EXPECTED_SAMPLES
+    if missing or extra:
+        details = []
+        if missing:
+            details.append(f"missing={sorted(missing)}")
+        if extra:
+            details.append(f"extra={sorted(extra)}")
+        raise ValueError(f"{path}: unexpected benchmark set ({'; '.join(details)})")
     return metadata, samples
 
 
