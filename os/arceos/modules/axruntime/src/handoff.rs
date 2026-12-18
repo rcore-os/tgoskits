@@ -6,14 +6,11 @@
 /// Call while the old system can still reject the transition. The actual
 /// shutdown must still drain requests and confirm device quiescence.
 pub fn supported() -> bool {
-    if crate::hal::cpu_num() != 1 || !crate::devices::supports_shutdown() {
-        return false;
-    }
     #[cfg(feature = "fs")]
     if !ax_block::block::runtime::BlockRuntime::handoff_supported() {
         return false;
     }
-    true
+    crate::hal::cpu_num() == 1 && crate::devices::supports_shutdown()
 }
 
 /// Stops runtime services and invokes `enter` with this CPU's IRQs and
