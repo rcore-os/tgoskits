@@ -1149,16 +1149,20 @@ impl<'task> VmBytesMut<'task> {
 }
 
 impl Write for VmBytesMut<'_> {
-    /// Writes bytes from the provided buffer into the VM's memory.
-    ///
-    /// A copy fault stops the transfer at the fault point and the copied
-    /// prefix is returned as a short write, so callers keep the count of the
-    /// bytes already visible in user memory. A fault before the first byte is
-    /// `BadAddress`.
+    /// Writes bytes from the provided buffer into the VM's memory with
+    /// Linux's all-or-error copy discipline: the whole
+    /// `min(remaining_mut(), buf.len())` range reaches user memory or the
+    /// call fails with `BadAddress`. A fault leaves any copied prefix visible
+    /// in user memory (like `copy_to_user`) but advances nothing here.
+    /// Stream-like readers that must commit the delivered prefix use
+    /// [`crate::file::WriteBuf::write_partial`].
     fn write(&mut self, buf: &[u8]) -> ax_io::Result<usize> {
         let len = self.len.min(buf.len());
         let copied = vm_write_slice_partial(self.task, self.ptr, &buf[..len])
             .map_err(vm_error_to_io_error)?;
+        if copied < len {
+            return Err(ax_io::IoError::BadAddress);
+        }
         self.ptr = self.ptr.wrapping_add(copied);
         self.len -= copied;
         Ok(copied)
@@ -1167,6 +1171,21 @@ impl Write for VmBytesMut<'_> {
     /// Flushes the buffer. This is a no-op for `VmBytesMut`.
     fn flush(&mut self) -> ax_io::Result {
         Ok(())
+    }
+}
+
+impl crate::file::WriteBuf for VmBytesMut<'_> {
+    /// Writes bytes stopping at the first user-copy fault and reports the
+    /// prefix that reached user memory as a short write, so callers keep the
+    /// count of the bytes already visible there. A fault before the first
+    /// byte is `BadAddress`.
+    fn write_partial(&mut self, buf: &[u8]) -> ax_io::Result<usize> {
+        let len = self.len.min(buf.len());
+        let copied = vm_write_slice_partial(self.task, self.ptr, &buf[..len])
+            .map_err(vm_error_to_io_error)?;
+        self.ptr = self.ptr.wrapping_add(copied);
+        self.len -= copied;
+        Ok(copied)
     }
 }
 

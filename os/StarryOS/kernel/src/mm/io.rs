@@ -160,14 +160,54 @@ impl Read for IoVectorBufIo<'_> {
 }
 
 impl Write for IoVectorBufIo<'_> {
+    /// Writes bytes into the iovec segments with Linux's all-or-error copy
+    /// discipline: the whole `min(remaining_mut(), buf.len())` range reaches
+    /// user memory or the call fails with [`IoError::BadAddress`].  A fault
+    /// leaves any copied prefix visible in user memory (like `copy_to_user`)
+    /// but advances nothing here.  Stream-like readers that must commit the
+    /// delivered prefix use [`crate::file::WriteBuf::write_partial`].
+    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+        let mut count = 0;
+        loop {
+            self.skip_empty()?;
+            if self.start >= self.inner.iovs.len() {
+                break;
+            }
+            let iov = self.inner.iovs[self.start];
+            let len = (iov.iov_len as usize - self.offset).min(buf.len() - count);
+            if len == 0 {
+                break;
+            }
+            let copied = vm_write_slice_partial(
+                self.inner.task,
+                iov.iov_base.wrapping_add(self.offset),
+                &buf[count..count + len],
+            )
+            .map_err(vm_error_to_io_error)?;
+            if copied < len {
+                return Err(IoError::BadAddress);
+            }
+            self.offset += len;
+            self.inner.len -= len;
+            count += len;
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> IoResult {
+        Ok(())
+    }
+}
+
+impl crate::file::WriteBuf for IoVectorBufIo<'_> {
     /// Writes bytes into the iovec segments, stopping at the first
     /// unresolvable user-copy fault.
     ///
-    /// A partial segment copy stops at the fault point and its copied prefix is
-    /// returned as a short write, advancing the cursor only past the bytes that
-    /// reached user memory. A fault before the first byte of the whole buffer
-    /// is [`IoError::BadAddress`].
-    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+    /// A partial segment copy stops at the fault point and its copied prefix
+    /// is returned as a short write, advancing the cursor only past the bytes
+    /// that reached user memory.  A fault before the first byte of the whole
+    /// buffer is [`IoError::BadAddress`].
+    fn write_partial(&mut self, buf: &[u8]) -> IoResult<usize> {
         let mut count = 0;
         loop {
             self.skip_empty()?;
@@ -199,10 +239,6 @@ impl Write for IoVectorBufIo<'_> {
             }
         }
         Ok(count)
-    }
-
-    fn flush(&mut self) -> IoResult {
-        Ok(())
     }
 }
 

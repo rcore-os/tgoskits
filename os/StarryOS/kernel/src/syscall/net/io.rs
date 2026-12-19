@@ -228,7 +228,7 @@ struct RecvOutcome {
 fn recv_impl(
     current: &UserTaskRef,
     fd: i32,
-    mut dst: impl Write + IoBufMut,
+    mut dst: impl crate::file::WriteBuf,
     flags: u32,
     name: Option<RecvName>,
     mut cmsg_builder: Option<CMsgBuilder<'_, '_>>,
