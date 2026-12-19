@@ -79,6 +79,57 @@ impl AllocAuditScope {
     }
 }
 
+/// Counts this CPU's heap allocations across an interval that may block.
+///
+/// Unlike [`AllocAuditScope`], an open window does not hold preemption or IRQ
+/// exclusion, so it can span a task wait or park. Sampling and activation use
+/// short IRQ-save guards, and the window always reads the per-CPU cell it
+/// entered on; a measured task must stay pinned to that CPU and the CPU must
+/// not run unrelated allocation work while the window is open.
+pub struct AllocAuditWindow {
+    cell: Option<&'static AuditCell>,
+    start: u64,
+}
+
+impl AllocAuditWindow {
+    /// Starts counting allocations on the current CPU until [`Self::finish`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if this CPU has not installed its runtime area, so tests call
+    /// it only after boot.
+    pub fn enter() -> Self {
+        let _irqs = PreemptIrqSaveGuard::new();
+        ACTIVE_SCOPES.fetch_add(1, Ordering::SeqCst);
+        let cell = audit_cell().expect("allocation audit requires an installed CPU area");
+        let start = cell.allocations.load(Ordering::Relaxed);
+        Self {
+            cell: Some(cell),
+            start,
+        }
+    }
+
+    /// Stops counting and returns this CPU's allocations observed meanwhile.
+    pub fn finish(mut self) -> usize {
+        let _irqs = PreemptIrqSaveGuard::new();
+        let cell = self
+            .cell
+            .take()
+            .expect("allocation audit window was already finished");
+        let count = cell.allocations.load(Ordering::Relaxed) - self.start;
+        ACTIVE_SCOPES.fetch_sub(1, Ordering::SeqCst);
+        usize::try_from(count).expect("allocation count fits in a usize")
+    }
+}
+
+impl Drop for AllocAuditWindow {
+    fn drop(&mut self) {
+        if self.cell.take().is_some() {
+            ACTIVE_SCOPES.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Records one allocation against the current CPU's audit cell.
 fn record_allocation() {
     if ACTIVE_SCOPES.load(Ordering::Relaxed) == 0 {

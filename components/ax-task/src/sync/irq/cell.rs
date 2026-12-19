@@ -12,6 +12,8 @@
 //! again, exactly like `irq_work_sync()` observing a cleared BUSY bit.
 
 use alloc::sync::Arc;
+#[cfg(feature = "fault-injection")]
+use core::sync::atomic::AtomicBool;
 use core::{
     hint::spin_loop,
     ptr,
@@ -221,6 +223,49 @@ impl IrqWaitRegistration {
             node: Arc::new(IrqWaitNode::new(IrqWaitWake::Thread(wake))),
         }
     }
+
+    /// Returns whether a notifier still owns its cell-claimed reference.
+    ///
+    /// Only meaningful once the registration is detached and quiesced: a
+    /// published registration also counts the token and cell references, so
+    /// this is not a general "notification in flight" query. For a retired
+    /// registration it is true exactly while a notifier is between its claim
+    /// and its own reference release, which is what a teardown must await.
+    pub(crate) fn has_outstanding_notifier(&self) -> bool {
+        Arc::strong_count(&self.node) > 1
+    }
+
+    /// Releases this registration in task context after every in-flight
+    /// notifier has released its cell-owned reference.
+    ///
+    /// A notifier claims one owning reference to the published node and only
+    /// releases it after publishing `Detached`, so a task-context owner that
+    /// destroys the registration must keep it alive until that release.
+    /// Dropping earlier could let the notifier's decrement become the node's
+    /// final free in hard IRQ. The registration must be detached (every wait
+    /// consumed by [`crate::runtime::service::reclaim::quiesce_irq_wait`])
+    /// before retiring, so the only reference that can still be outstanding is
+    /// an in-flight notifier's, which its bounded notify critical section
+    /// releases.
+    pub fn retire(self) {
+        self.retire_with_observer(|| {});
+    }
+
+    /// Retires the registration like [`Self::retire`], invoking `on_wait`
+    /// exactly once if an in-flight notifier reference had to be awaited.
+    ///
+    /// The observer runs inside the wait loop, so it reports what the teardown
+    /// actually observed rather than what it expected.
+    pub(crate) fn retire_with_observer(self, mut on_wait: impl FnMut()) {
+        let mut observed = false;
+        while self.has_outstanding_notifier() {
+            if !observed {
+                observed = true;
+                on_wait();
+            }
+            spin_loop();
+        }
+    }
 }
 
 /// Published identity for one IRQ waiter registration generation.
@@ -355,6 +400,38 @@ pub enum IrqNotifyResult {
 #[derive(Debug)]
 pub struct IrqWaitCell {
     waiter: AtomicPtr<IrqWaitNode>,
+    #[cfg(feature = "fault-injection")]
+    release_gate: NotifyReleaseGate,
+}
+
+/// Test-only freeze point between a notifier's final release publication and
+/// its own reference release.
+#[cfg(feature = "fault-injection")]
+#[derive(Debug)]
+struct NotifyReleaseGate {
+    armed: AtomicBool,
+    reached: AtomicBool,
+    released: AtomicBool,
+}
+
+#[cfg(feature = "fault-injection")]
+impl NotifyReleaseGate {
+    const fn new() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            reached: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+        }
+    }
+
+    fn wait(&self) {
+        if self.armed.swap(false, Ordering::AcqRel) {
+            self.reached.store(true, Ordering::Release);
+            while !self.released.load(Ordering::Acquire) {
+                spin_loop();
+            }
+        }
+    }
 }
 
 impl IrqWaitCell {
@@ -362,6 +439,8 @@ impl IrqWaitCell {
     pub const fn new() -> Self {
         Self {
             waiter: AtomicPtr::new(ptr::null_mut()),
+            #[cfg(feature = "fault-injection")]
+            release_gate: NotifyReleaseGate::new(),
         }
     }
 
@@ -545,6 +624,8 @@ impl IrqWaitCell {
                     let (generation, result) = Self::wake_registration(&registration);
                     self.finish_notification(result);
                     registration.finish_notification(generation);
+                    #[cfg(feature = "fault-injection")]
+                    self.release_gate.wait();
                     return Self::notification_result(result);
                 }
                 Err(current) => observed = current,
@@ -563,7 +644,32 @@ impl IrqWaitCell {
         let registration = unsafe { take_cell_owner(waiter) };
         let (generation, result) = Self::wake_registration(&registration);
         registration.finish_notification(generation);
+        #[cfg(feature = "fault-injection")]
+        self.release_gate.wait();
         Self::notification_result(result)
+    }
+
+    /// Test-only: arms a one-shot freeze between a notifier's final release
+    /// publication and its own reference release.
+    ///
+    /// While frozen, the notifier still owns its cell-claimed reference, so a
+    /// retiring task-context owner must keep the registration alive; tests use
+    /// this to witness that teardown waits for the in-flight notifier.
+    #[cfg(feature = "fault-injection")]
+    pub fn arm_notify_release_gate_for_test(&self) {
+        self.release_gate.armed.store(true, Ordering::Release);
+    }
+
+    /// Test-only: reports whether a notifier reached the armed gate.
+    #[cfg(feature = "fault-injection")]
+    pub fn notify_release_gate_reached_for_test(&self) -> bool {
+        self.release_gate.reached.load(Ordering::Acquire)
+    }
+
+    /// Test-only: releases the armed gate so the notifier may finish.
+    #[cfg(feature = "fault-injection")]
+    pub fn release_notify_gate_for_test(&self) {
+        self.release_gate.released.store(true, Ordering::Release);
     }
 
     /// Reports whether an IRQ is coalesced for the next registration.
