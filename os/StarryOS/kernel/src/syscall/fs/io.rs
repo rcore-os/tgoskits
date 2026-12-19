@@ -247,6 +247,7 @@ pub fn sys_truncate(
         .open_loc(location)?
         .into_file()?;
     file.set_len(length as _)?;
+    crate::file::inotify::notify_modify_location(file.location());
     Ok(0)
 }
 
@@ -279,6 +280,7 @@ pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> StarryResult<isize> {
         return Err(StarryError::from(Errno::EFBIG));
     }
     f.inner().access(FileFlags::WRITE)?.set_len(length as _)?;
+    crate::file::inotify::notify_modify_location(f.inner().location());
     Ok(0)
 }
 

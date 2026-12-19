@@ -13,6 +13,24 @@ use super::{
     walk::{WalkError, retry_walk},
 };
 
+/// Selected directory entries and names observed just before a rename runs.
+pub struct RenameObservation<'a> {
+    /// Parent directory of the source entry.
+    pub old_parent: &'a Location,
+    /// Final component name in `old_parent`.
+    pub old_name: &'a str,
+    /// Parent directory of the destination slot.
+    pub new_parent: &'a Location,
+    /// Final component name in `new_parent`.
+    pub new_name: &'a str,
+    /// Source entry being moved.
+    pub source: &'a Location,
+    /// Existing destination entry being replaced or exchanged, if any.
+    pub target: Option<&'a Location>,
+    /// Whether POSIX treats the rename as a no-op (same slot or same inode).
+    pub no_op: bool,
+}
+
 /// Retry only a rejected epoch. A policy, resolver or backend can return its
 /// own WouldBlock even when an unrelated publication happened concurrently.
 fn with_writer<S, T>(
@@ -56,6 +74,18 @@ impl FsContext {
             spelling = entry.absolute_path().ok();
         })?;
         Ok((outcome, spelling))
+    }
+
+    /// Reports the native removal after observing the selected entry before
+    /// mutation, even when persistence of that removal reports an error.
+    pub fn remove_path_with_observer(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        policy: &dyn AccessPolicy,
+        observe: impl FnOnce(&Location),
+    ) -> VfsResult<NamespaceOutcome<RemoveEffect>> {
+        self.remove_path(path, is_dir, policy, observe)
     }
 
     fn remove_path(
@@ -123,6 +153,21 @@ impl FsContext {
         options: RenameOptions,
         policy: &dyn AccessPolicy,
     ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
+        self.rename_paths_with_observer(from, destination, options, policy, |_| {})
+    }
+
+    /// Resolves both rename slots like [`Self::rename_paths_with_effect`] and
+    /// invokes `observe` immediately before the backend mutation runs.
+    ///
+    /// `observe` must not reenter the namespace.
+    pub fn rename_paths_with_observer(
+        &self,
+        from: &Path,
+        destination: (&Self, &Path),
+        options: RenameOptions,
+        policy: &dyn AccessPolicy,
+        observe: impl FnOnce(RenameObservation<'_>),
+    ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
         let (target_context, to) = destination;
         let source_start = self.path_start(from);
         let domain = source_start.mountpoint().domain();
@@ -153,7 +198,24 @@ impl FsContext {
                 origin.validate_namespace_origin_in(write.access())?;
             }
         }
-        source.rename_checked_in(&mut write, &name, (&target, &new_name), options, policy)
+        source.rename_checked_with_observer(
+            &mut write,
+            &name,
+            (&target, &new_name),
+            options,
+            policy,
+            |from_loc, to_loc, no_op| {
+                observe(RenameObservation {
+                    old_parent: &source,
+                    old_name: &name,
+                    new_parent: &target,
+                    new_name: &new_name,
+                    source: from_loc,
+                    target: to_loc,
+                    no_op,
+                });
+            },
+        )
     }
 
     /// Creates a new, empty directory at the provided path.

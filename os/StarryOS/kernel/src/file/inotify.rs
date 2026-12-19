@@ -7,23 +7,25 @@ use alloc::{
 };
 use core::{
     mem::size_of,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
+use ax_fs_ng::vfs::RenameObservation;
 use ax_lazyinit::LazyLock;
+use axfs_ng_vfs::Location;
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
     general::{
-        IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_IGNORED, IN_ISDIR,
-        IN_MODIFY,
+        IN_ACCESS, IN_ALL_EVENTS, IN_ATTRIB, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF,
+        IN_IGNORED, IN_ISDIR, IN_MODIFY, IN_MOVE_SELF, IN_MOVED_FROM, IN_MOVED_TO,
     },
     ioctl::FIONREAD,
 };
 
 use crate::{
     StarryError, StarryResult,
-    file::{FileLike, IoDst, IoSrc, StatfsIdentity},
+    file::{FileLike, InodeKey, IoDst, IoSrc, StatfsIdentity},
     mm::VmMutPtr,
     sync::Mutex,
     task::{
@@ -37,8 +39,76 @@ const MAX_QUEUED_EVENTS: usize = 1024;
 
 #[derive(Clone)]
 struct Watch {
-    path: String,
+    inode: InodeKey,
     mask: u32,
+}
+
+/// Snapshot of a removed directory entry captured before namespace unlink.
+pub struct RemovedInotifyTarget {
+    inode: InodeKey,
+    parent: Option<(InodeKey, String)>,
+    is_dir: bool,
+    last_link: bool,
+}
+
+impl RemovedInotifyTarget {
+    /// Captures the inode identity, parent directory entry, and final-link
+    /// status of `loc` prior to unlink.
+    pub fn from_location(loc: &Location, is_dir: bool) -> Self {
+        let last_link = is_dir || loc.metadata().map_or(true, |meta| meta.nlink <= 1);
+        Self {
+            inode: InodeKey::for_location(loc),
+            parent: location_parent_and_name(loc),
+            is_dir,
+            last_link,
+        }
+    }
+}
+
+struct ReplacedInotifyTarget {
+    inode: InodeKey,
+    is_dir: bool,
+    last_link: bool,
+}
+
+/// Snapshot of a rename operation captured before namespace mutation.
+pub struct RenamedInotifyTarget {
+    old_parent: InodeKey,
+    old_name: String,
+    new_parent: InodeKey,
+    new_name: String,
+    source_inode: InodeKey,
+    source_is_dir: bool,
+    target: Option<ReplacedInotifyTarget>,
+    no_op: bool,
+    exchange: bool,
+}
+
+impl RenamedInotifyTarget {
+    /// Captures the inode identities, parent directories, names, and link
+    /// states involved in a rename prior to execution.
+    pub fn from_observation(obs: RenameObservation<'_>, exchange: bool) -> Self {
+        let target = obs.target.map(|loc| {
+            let is_dir = loc.is_dir();
+            let last_link = is_dir || loc.metadata().map_or(true, |meta| meta.nlink <= 1);
+            ReplacedInotifyTarget {
+                inode: InodeKey::for_location(loc),
+                is_dir,
+                last_link,
+            }
+        });
+        Self {
+            old_parent: InodeKey::for_location(obs.old_parent),
+            old_name: String::from(obs.old_name),
+            new_parent: InodeKey::for_location(obs.new_parent),
+            new_name: String::from(obs.new_name),
+            source_inode: InodeKey::for_location(obs.source),
+            source_is_dir: obs.source.is_dir(),
+            target,
+            no_op: obs.no_op,
+            exchange,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -56,6 +126,16 @@ pub struct Inotify {
 
 static INOTIFY_INSTANCES: LazyLock<Mutex<Vec<Weak<Inotify>>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
+static NEXT_RENAME_COOKIE: AtomicU32 = AtomicU32::new(1);
+
+fn next_rename_cookie() -> u32 {
+    loop {
+        let cookie = NEXT_RENAME_COOKIE.fetch_add(1, Ordering::Relaxed);
+        if cookie != 0 {
+            return cookie;
+        }
+    }
+}
 
 impl Inotify {
     pub fn new() -> Arc<Self> {
@@ -71,7 +151,7 @@ impl Inotify {
         inotify
     }
 
-    pub fn add_watch(&self, path: String, mask: u32) -> StarryResult<i32> {
+    pub fn add_watch(&self, inode: InodeKey, mask: u32) -> StarryResult<i32> {
         if mask == 0 {
             return Err(StarryError::InvalidInput);
         }
@@ -80,7 +160,7 @@ impl Inotify {
         if let Some((wd, watch)) = state
             .watches
             .iter_mut()
-            .find(|(_, watch)| watch.path == path)
+            .find(|(_, watch)| watch.inode == inode)
         {
             watch.mask = mask;
             return Ok(*wd);
@@ -88,7 +168,7 @@ impl Inotify {
 
         let wd = state.next_wd;
         state.next_wd = state.next_wd.checked_add(1).ok_or(StarryError::NoMemory)?;
-        state.watches.insert(wd, Watch { path, mask });
+        state.watches.insert(wd, Watch { inode, mask });
         Ok(wd)
     }
 
@@ -97,34 +177,39 @@ impl Inotify {
         if state.watches.remove(&wd).is_none() {
             return Err(StarryError::InvalidInput);
         }
-        Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+        Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
         drop(state);
         // Inotify event is queued before waking readers.
         unsafe { self.poll_rx.wake(IoEvents::IN) };
         Ok(())
     }
 
-    fn notify_path(&self, path: &str, exact_mask: u32, parent_mask: u32) {
+    fn notify_inode(
+        &self,
+        target: Option<InodeKey>,
+        parent: Option<(InodeKey, &str)>,
+        exact_mask: u32,
+        parent_mask: u32,
+    ) {
         let mut state = self.state.lock();
-        let parent = parent_and_name(path);
         let events = state
             .watches
             .iter()
-            .filter_map(|(wd, watch)| match parent {
-                _ if exact_mask != 0
-                    && watch.path == path
-                    && watch.mask & (exact_mask & IN_ALL_EVENTS) != 0 =>
+            .filter_map(|(wd, watch)| {
+                if exact_mask != 0
+                    && target == Some(watch.inode)
+                    && watch.mask & (exact_mask & IN_ALL_EVENTS) != 0
                 {
                     Some((*wd, exact_mask, None))
-                }
-                Some((parent, name))
-                    if parent_mask != 0
-                        && watch.path == parent
-                        && watch.mask & (parent_mask & IN_ALL_EVENTS) != 0 =>
+                } else if let Some((parent_inode, name)) = parent
+                    && parent_mask != 0
+                    && watch.inode == parent_inode
+                    && watch.mask & (parent_mask & IN_ALL_EVENTS) != 0
                 {
                     Some((*wd, parent_mask, Some(String::from(name))))
+                } else {
+                    None
                 }
-                _ => None,
             })
             .collect::<Vec<_>>();
 
@@ -132,44 +217,180 @@ impl Inotify {
             return;
         }
         for (wd, mask, name) in events {
-            Self::push_event(&mut state.queue, wd, mask, name.as_deref());
+            Self::push_event(&mut state.queue, wd, mask, 0, name.as_deref());
         }
         drop(state);
         // Inotify events are queued before waking readers.
         unsafe { self.poll_rx.wake(IoEvents::IN) };
     }
 
-    fn notify_delete(&self, path: &str, is_dir: bool) {
-        let dir_mask = if is_dir { IN_ISDIR } else { 0 };
+    fn notify_delete(&self, removed: &RemovedInotifyTarget) {
+        let dir_mask = if removed.is_dir { IN_ISDIR } else { 0 };
+        let parent = removed
+            .parent
+            .as_ref()
+            .map(|(inode, name)| (*inode, name.as_str()));
         let mut state = self.state.lock();
-        let parent = parent_and_name(path);
         let events = state
             .watches
             .iter()
-            .filter_map(|(wd, watch)| match parent {
-                _ if watch.path == path && watch.mask & IN_DELETE_SELF != 0 => {
+            .filter_map(|(wd, watch)| {
+                if removed.last_link
+                    && watch.inode == removed.inode
+                    && watch.mask & IN_DELETE_SELF != 0
+                {
                     Some((*wd, IN_DELETE_SELF | dir_mask, None))
-                }
-                Some((parent, name)) if watch.path == parent && watch.mask & IN_DELETE != 0 => {
+                } else if let Some((parent_inode, name)) = parent
+                    && watch.inode == parent_inode
+                    && watch.mask & IN_DELETE != 0
+                {
                     Some((*wd, IN_DELETE | dir_mask, Some(String::from(name))))
+                } else {
+                    None
                 }
-                _ => None,
             })
             .collect::<Vec<_>>();
 
-        if events.is_empty() {
+        let mut removed_self_wds = Vec::new();
+        if removed.last_link {
+            for (wd, watch) in &state.watches {
+                if watch.inode == removed.inode {
+                    removed_self_wds.push(*wd);
+                }
+            }
+        }
+
+        if events.is_empty() && removed_self_wds.is_empty() {
             return;
         }
         for (wd, mask, name) in events {
-            Self::push_event(&mut state.queue, wd, mask, name.as_deref());
+            Self::push_event(&mut state.queue, wd, mask, 0, name.as_deref());
         }
-        state.watches.retain(|_, watch| watch.path != path);
+        for wd in removed_self_wds {
+            if state.watches.remove(&wd).is_some() {
+                Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
+            }
+        }
         drop(state);
         // Delete events are queued before waking readers.
         unsafe { self.poll_rx.wake(IoEvents::IN) };
     }
 
-    fn push_event(queue: &mut VecDeque<Vec<u8>>, wd: i32, mask: u32, name: Option<&str>) {
+    fn notify_rename(&self, renamed: &RenamedInotifyTarget, cookie1: u32, cookie2: u32) {
+        let source_dir_mask = if renamed.source_is_dir { IN_ISDIR } else { 0 };
+        let mut state = self.state.lock();
+        let mut events: Vec<(i32, u32, u32, Option<String>)> = Vec::new();
+        let mut removed_wds = Vec::new();
+
+        if renamed.exchange {
+            let Some(target) = &renamed.target else {
+                return;
+            };
+            let target_dir_mask = if target.is_dir { IN_ISDIR } else { 0 };
+
+            for (wd, watch) in &state.watches {
+                if watch.inode == renamed.old_parent && watch.mask & IN_MOVED_FROM != 0 {
+                    events.push((
+                        *wd,
+                        IN_MOVED_FROM | source_dir_mask,
+                        cookie1,
+                        Some(renamed.old_name.clone()),
+                    ));
+                }
+                if watch.inode == renamed.new_parent && watch.mask & IN_MOVED_TO != 0 {
+                    events.push((
+                        *wd,
+                        IN_MOVED_TO | source_dir_mask,
+                        cookie1,
+                        Some(renamed.new_name.clone()),
+                    ));
+                }
+                if watch.inode == renamed.new_parent && watch.mask & IN_MOVED_FROM != 0 {
+                    events.push((
+                        *wd,
+                        IN_MOVED_FROM | target_dir_mask,
+                        cookie2,
+                        Some(renamed.new_name.clone()),
+                    ));
+                }
+                if watch.inode == renamed.old_parent && watch.mask & IN_MOVED_TO != 0 {
+                    events.push((
+                        *wd,
+                        IN_MOVED_TO | target_dir_mask,
+                        cookie2,
+                        Some(renamed.old_name.clone()),
+                    ));
+                }
+                if watch.inode == renamed.source_inode && watch.mask & IN_MOVE_SELF != 0 {
+                    // Linux fsnotify_move emits IN_MOVE_SELF without IN_ISDIR.
+                    events.push((*wd, IN_MOVE_SELF, 0, None));
+                }
+                if watch.inode == target.inode && watch.mask & IN_MOVE_SELF != 0 {
+                    events.push((*wd, IN_MOVE_SELF, 0, None));
+                }
+            }
+        } else {
+            for (wd, watch) in &state.watches {
+                if watch.inode == renamed.old_parent && watch.mask & IN_MOVED_FROM != 0 {
+                    events.push((
+                        *wd,
+                        IN_MOVED_FROM | source_dir_mask,
+                        cookie1,
+                        Some(renamed.old_name.clone()),
+                    ));
+                }
+                if watch.inode == renamed.new_parent && watch.mask & IN_MOVED_TO != 0 {
+                    events.push((
+                        *wd,
+                        IN_MOVED_TO | source_dir_mask,
+                        cookie1,
+                        Some(renamed.new_name.clone()),
+                    ));
+                }
+                if let Some(target) = &renamed.target
+                    && watch.inode == target.inode
+                {
+                    if !target.is_dir && watch.mask & IN_ATTRIB != 0 {
+                        events.push((*wd, IN_ATTRIB, 0, None));
+                    }
+                    if target.last_link {
+                        let target_dir_mask = if target.is_dir { IN_ISDIR } else { 0 };
+                        if watch.mask & IN_DELETE_SELF != 0 {
+                            events.push((*wd, IN_DELETE_SELF | target_dir_mask, 0, None));
+                        }
+                        removed_wds.push(*wd);
+                    }
+                }
+                if watch.inode == renamed.source_inode && watch.mask & IN_MOVE_SELF != 0 {
+                    // Linux fsnotify_move emits IN_MOVE_SELF without IN_ISDIR.
+                    events.push((*wd, IN_MOVE_SELF, 0, None));
+                }
+            }
+        }
+
+        if events.is_empty() && removed_wds.is_empty() {
+            return;
+        }
+        for (wd, mask, cookie, name) in events {
+            Self::push_event(&mut state.queue, wd, mask, cookie, name.as_deref());
+        }
+        for wd in removed_wds {
+            if state.watches.remove(&wd).is_some() {
+                Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
+            }
+        }
+        drop(state);
+        // Rename events are queued before waking readers.
+        unsafe { self.poll_rx.wake(IoEvents::IN) };
+    }
+
+    fn push_event(
+        queue: &mut VecDeque<Vec<u8>>,
+        wd: i32,
+        mask: u32,
+        cookie: u32,
+        name: Option<&str>,
+    ) {
         if queue.len() >= MAX_QUEUED_EVENTS {
             queue.pop_front();
         }
@@ -182,7 +403,7 @@ impl Inotify {
         let mut event = Vec::with_capacity(INOTIFY_EVENT_SIZE + name_len);
         event.extend_from_slice(&wd.to_ne_bytes());
         event.extend_from_slice(&mask.to_ne_bytes());
-        event.extend_from_slice(&0u32.to_ne_bytes());
+        event.extend_from_slice(&cookie.to_ne_bytes());
         event.extend_from_slice(&(name_len as u32).to_ne_bytes());
         if let Some(name) = name {
             event.extend_from_slice(name);
@@ -303,15 +524,16 @@ impl Pollable for Inotify {
     }
 }
 
-fn parent_and_name(path: &str) -> Option<(&str, &str)> {
-    let (parent, name) = path.rsplit_once('/')?;
-    if name.is_empty() {
-        None
-    } else if parent.is_empty() {
-        Some(("/", name))
-    } else {
-        Some((parent, name))
+fn location_parent_and_name(loc: &Location) -> Option<(InodeKey, String)> {
+    if loc.is_root() {
+        return None;
     }
+    let parent = loc.parent()?;
+    let name = loc.name();
+    if name.is_empty() {
+        return None;
+    }
+    Some((InodeKey::for_location(&parent), name.into_owned()))
 }
 
 fn align_event_name_len(len: usize) -> usize {
@@ -332,42 +554,97 @@ fn snapshot_live_instances<T>(instances: &mut Vec<Weak<T>>) -> Vec<Arc<T>> {
     live
 }
 
-fn notify_instances(path: &str, notify: impl Fn(&Inotify, &str)) {
-    if path == "<error>" {
-        return;
-    }
-
+fn notify_instances(notify: impl Fn(&Inotify)) {
     let instances = {
         let mut registry = INOTIFY_INSTANCES.lock();
         snapshot_live_instances(&mut registry)
     };
     for inotify in instances {
-        notify(&inotify, path);
+        notify(&inotify);
     }
 }
 
-pub fn notify_modify_path(path: &str) {
-    notify_instances(path, |inotify, path| {
-        inotify.notify_path(path, IN_MODIFY, IN_MODIFY);
+fn notify_location_mask(loc: &Location, base_mask: u32, include_is_dir: bool) {
+    let dir_mask = if include_is_dir && loc.is_dir() {
+        IN_ISDIR
+    } else {
+        0
+    };
+    let mask = base_mask | dir_mask;
+    let target = InodeKey::for_location(loc);
+    let parent = location_parent_and_name(loc);
+    notify_instances(|inotify| {
+        inotify.notify_inode(
+            Some(target),
+            parent
+                .as_ref()
+                .map(|(inode, name)| (*inode, name.as_str())),
+            mask,
+            mask,
+        );
     });
 }
 
-pub fn notify_close_write_path(path: &str) {
-    notify_instances(path, |inotify, path| {
-        inotify.notify_path(path, IN_CLOSE_WRITE, IN_CLOSE_WRITE);
-    });
+/// Dispatches an `IN_MODIFY` notification for a file write or truncation.
+pub fn notify_modify_location(loc: &Location) {
+    notify_location_mask(loc, IN_MODIFY, false);
 }
 
-pub fn notify_create_path(path: &str, is_dir: bool) {
+/// Dispatches an `IN_MODIFY` notification preserving `IN_ISDIR` for directory
+/// mtime updates.
+pub fn notify_modify_kind_location(loc: &Location) {
+    notify_location_mask(loc, IN_MODIFY, true);
+}
+
+/// Dispatches an `IN_ATTRIB` notification for metadata changes (`chmod`,
+/// `chown`, or `utimensat`).
+pub fn notify_attrib_location(loc: &Location) {
+    notify_location_mask(loc, IN_ATTRIB, true);
+}
+
+/// Dispatches an `IN_ACCESS` notification for atime-only updates.
+pub fn notify_access_location(loc: &Location) {
+    notify_location_mask(loc, IN_ACCESS, true);
+}
+
+/// Dispatches an `IN_CLOSE_WRITE` notification when a writable file closes.
+pub fn notify_close_write_location(loc: &Location) {
+    notify_location_mask(loc, IN_CLOSE_WRITE, false);
+}
+
+/// Dispatches an `IN_CREATE` notification to watches on `loc`'s parent directory.
+pub fn notify_create_location(loc: &Location, is_dir: bool) {
+    let Some((parent_inode, name)) = location_parent_and_name(loc) else {
+        return;
+    };
     let mask = IN_CREATE | if is_dir { IN_ISDIR } else { 0 };
-    notify_instances(path, |inotify, path| {
-        inotify.notify_path(path, 0, mask);
+    notify_instances(|inotify| {
+        inotify.notify_inode(None, Some((parent_inode, name.as_str())), 0, mask);
     });
 }
 
-pub fn notify_delete_path(path: &str, is_dir: bool) {
-    notify_instances(path, |inotify, path| {
-        inotify.notify_delete(path, is_dir);
+/// Dispatches `IN_DELETE`, `IN_DELETE_SELF`, and `IN_IGNORED` notifications for
+/// a removed entry.
+pub fn notify_delete_target(removed: &RemovedInotifyTarget) {
+    notify_instances(|inotify| {
+        inotify.notify_delete(removed);
+    });
+}
+
+/// Dispatches `IN_MOVED_FROM`, `IN_MOVED_TO`, `IN_MOVE_SELF`, and replacement
+/// notifications for a completed rename or exchange.
+pub fn notify_rename_target(renamed: &RenamedInotifyTarget) {
+    if renamed.no_op {
+        return;
+    }
+    let cookie1 = next_rename_cookie();
+    let cookie2 = if renamed.exchange {
+        next_rename_cookie()
+    } else {
+        0
+    };
+    notify_instances(|inotify| {
+        inotify.notify_rename(renamed, cookie1, cookie2);
     });
 }
 
