@@ -315,3 +315,19 @@ pub struct AllocationSnapshot {
     /// Page-aligned physical extent of the live allocation.
     pub range: PhysicalRange,
 }
+
+impl AllocationSnapshot {
+    /// The resources have already been validated. A detached allocation may
+    /// outlive its arena but must not alias another arena or immutable prefix.
+    pub(crate) fn valid_for(self, resources: &[ResourceSnapshot]) -> bool {
+        self.resource_id != 0
+            && self.range.valid()
+            && self.range.start.is_multiple_of(PAGE_SIZE)
+            && self.range.len.is_multiple_of(PAGE_SIZE)
+            && resources.iter().all(|resource| {
+                !resource.range.overlaps(self.range)
+                    || (resource.id == self.resource_id
+                        && self.range.start >= resource.range.start + resource.initialized)
+            })
+    }
+}

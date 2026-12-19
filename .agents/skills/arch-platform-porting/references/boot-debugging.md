@@ -310,6 +310,8 @@ RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇
 
 启动主核直接从固件枚举 CPU，将每核区域的物理区间和数量保存在 `BootCell` 中。命令行、内存图、启动页表和固件载荷同样由启动主核写入，读取方开始并发访问后保持只读。平台入口取得同步前的资源池和早期控制台，运行时的分配和控制台访问由 `somehal` 持有同步状态。
 
+排查外部初始内存文件系统归还时，先区分 `mem::complete_boot_takeover()` 在分配器初始化前释放的旧阶段内存和解包后的归档页。归档页由 `InitramfsReclaim` 持有，分配器返回非零管理量后才提交归还凭据。若日志显示 `host initramfs pages retained`，检查保留容量、分配记录和分配器错误，不要把这些页再次加入堆。`host initramfs reclaimed` 记录管理量与转移区间大小；要证明页面已经重新分配并可写，检查独立交接用例的 `HANDOFF_INITRAMFS_RECLAIM_PASSED`。
+
 主核跳转到 `__someboot_main` 后，`somehal` 使用预留区域直接调用 `ax_percpu::initialize_layout()`，随后 someboot 冻结逐处理器数量和启动记录。在启动任何次核前，主核补齐 `PerCpuMeta` 的页表根并清理对应记录的缓存。次核读取物理启动记录并开启分页，从 `__someboot_secondary` 进入 somehal 的握手，再绑定逐处理器区域和内核页表。
 
 ### 早期串口的资源登记与重定位
@@ -1046,7 +1048,9 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
 - `handoff::protocol::HandoffRecord` v4 沿用 GUID
   `7b9fa931-a25b-d043-b13c-63435428c473`，不包含固定池或 OTA 槽字段。固件活动模式
   不替换内存图；继承模式要求资源由保留的启动内存覆盖，目标及
-  initramfs 位于显式存活分配内且不覆盖不可变前缀。v3 通过版本和大小拒绝，v2 旧 GUID
+  initramfs 位于显式存活分配内且不覆盖不可变前缀。调用方镜像可以占用资源池的空余容量；
+  `HandoffRecord::validate()` 要求整个存活分配（含归档填充页）由原图的 `BootData` 覆盖，
+  且不能与 `caller_image` 重叠。v3 通过版本和大小拒绝，v2 旧 GUID
   继续明确拒绝。生产者、
   目标与 A/B 槽必须一起重建。`handoff/received/loongarch64.rs` 将完整记录复制，
   并由 `handoff/received` 保存元数据；内存图恢复属于交接消费，`boot_payload` 仅管理 initramfs。
@@ -1091,7 +1095,7 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   固件 Runtime、系统表及仍可达配置表、ACPI、MMIO、当前镜像及未消费载荷继续保留。
   EFI 配置表仍指向共享记录，不能因接收方已经复制就释放它。
 - `take_initramfs_range` 返回不可复制的 `Initramfs`，`bytes()` 借用结束后才能 `finish`。
-  消费后退役资源池内区间，普通完整页通过 `global_add_memory_compact` 返回，成功后一次性提交。
+  分配完全留在资源池时可直接退役。否则通过 `add_boot_memory()` 归还池外完整页，分配器接纳后才退役原分配并提交凭据。
   平台 map 冻结后不变；下一次交接只接受启动时归档范围内已归还给普通分配器的完整页。
   验收必须实际从旧镜像、
   资源池和已消费归档取得普通页并写读；分别记录原始回收字节和扣除 allocator 元数据后的管理量。

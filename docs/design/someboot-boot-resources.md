@@ -167,9 +167,11 @@ sequenceDiagram
 
 ### 4.3 后期归还与验证
 
-[`boot_payload::Initramfs`](../../platforms/someboot/src/boot_payload/mod.rs) 是不可复制的归档句柄，`bytes()` 的借用受其寿命约束。主核入口把句柄移交给 [somehal 的归档模块](../../platforms/somehal/src/host_initramfs.rs)，由其管理唯一领取与回收凭据。解包及符号表复制完成后，`finish(self)` 才能生成一次性 `InitramfsReclaim`；仅完整、独占的页可以归还。仍被目标继承的资源池先退役归档区间，超出保留容量的完整尾页可交给普通分配器；其余普通归档页通过 `global_add_memory_compact()` 加入分配器。只有实际成功转移后才提交完成状态，失败或丢弃句柄保留页面。
+[`boot_payload::Initramfs`](../../platforms/someboot/src/boot_payload/mod.rs) 是不可复制的归档句柄，`bytes()` 的借用受其寿命约束。主核入口把句柄移交给 [somehal 的归档模块](../../platforms/somehal/src/host_initramfs.rs)。解包及符号表复制完成后，`finish(self)` 消耗句柄。设备树只提供字节范围，只有原先空闲且完全落在归档内的整页可以归还；已有保留区和不完整的边界页保持保留。
 
-平台启动内存列表完成后保持不可变。somehal 记录后期归还，axloader 把已完成的归还凭据交给 someboot 的 `project_memory_map()`，用于从冻结列表生成下一次交接所需的内存图。紧凑插入会扣除 buddy 元数据，不足以形成可管理区间时返回零字节。日志分别报告原始回收量和 allocator 管理量。
+对继承的归档，`BootResourceArena::transferable_tail()` 在不释放原分配记录的前提下，找出超出接收方保留容量的尾页。若整个分配仍在资源池内，可直接退还给资源池。否则，运行时持有一次性 `InitramfsReclaim`，在资源池锁外通过 `add_boot_memory()` 交给普通分配器。只有分配器返回非零管理量，`complete()` 才退役原分配并记录归还。分配器报错、空间不足以容纳元数据或句柄被丢弃时，原分配仍然有效。
+
+平台启动内存列表完成后保持不可变。`plan_archive()` 标记的 `ReclaimableInitramfs` 页在 LoongArch 交接记录中编码为 `BOOT_DATA`。axloader 把归还凭据中的完整物理区间交给 `project_memory_map()`，由 `BootMap` 检查原归档范围和 `BOOT_DATA` 归属，再将已归还的页标为 `FREE`。凭据另记扣除元数据和对齐填充后的分配器管理量。该数值只证明分配器接纳了容量，不能代替重新分配和读写验证。
 
 现有 LoongArch smoke 从运行时 `axloader_memory` 记录取得两级 loader 的 EFI 实际镜像范围，以最后一次冷启动记录划分生命周期，不依赖早期内存图打印。它临时生成 1 MiB 归档夹具，独立 helloworld 目标使用普通 `alloc_pages` 从回收的旧镜像、资源池和消费完成的归档中取得页面，写满一页并读回，输出 `HANDOFF_MEMORY_RECLAIM_PASSED` 与 `HANDOFF_INITRAMFS_RECLAIM_PASSED`。组件验证覆盖任意顺序释放、容量失败、代际拒绝、版本拒绝、页边界与区间裁剪；页表验证包含四帧根表和巨大叶映射。A/B 文件与目标必须一起重建至 v4，持久 OTA 状态格式不变。
 

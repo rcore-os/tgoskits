@@ -102,9 +102,22 @@ pub fn initial_contents(id: ResourceId) -> Option<&'static [u8]> {
     Some(unsafe { core::slice::from_raw_parts(pointer.cast_const(), len) })
 }
 
+/// Without a platform pool no capacity was retained. An installed pool,
+/// however, must account for the inherited allocation in its live slots.
+pub(crate) fn archive_tail(range: PhysicalRange) -> Result<Option<PhysicalRange>, ResourceError> {
+    match ARENA.lock_irqsave().as_ref() {
+        Some(arena) => arena.transferable_tail(range),
+        None => Ok(Some(range)),
+    }
+}
+
 /// # Safety
-/// All owners and byte borrows of the inherited archive must have ended.
-pub(crate) unsafe fn retire_archive(range: PhysicalRange) -> Option<PhysicalRange> {
-    // SAFETY: the caller consumed the unique archive owner before retirement.
-    unsafe { ARENA.lock_irqsave().as_mut()?.retire_transferred(range) }
+/// The unique archive owner must have ended its borrows and transferred any
+/// tail returned by `archive_tail` before releasing the retained prefix.
+pub(crate) unsafe fn retire_archive(range: PhysicalRange) {
+    if let Some(arena) = ARENA.lock_irqsave().as_mut() {
+        // SAFETY: only the unique archive owner can retire this inherited slot.
+        // The installed pool and its capacities never change after boot.
+        unsafe { arena.retire_transferred(range) }.expect("live inherited archive slot");
+    }
 }

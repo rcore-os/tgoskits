@@ -113,13 +113,17 @@ impl InitramfsReclaim {
         }
     }
     /// # Safety
-    /// The complete range must have been successfully transferred to the allocator.
-    pub unsafe fn complete(self) {
+    /// The allocator must have accepted the entire range and returned `managed`
+    /// bytes of capacity for it, excluding any in-range metadata and padding.
+    pub unsafe fn complete(self, managed: core::num::NonZeroUsize) {
         cfg_select! {
-            any(test, feature = "host-test") => match self.unavailable {},
+            any(test, feature = "host-test") => {
+                let _ = managed;
+                match self.unavailable {}
+            }
             _ => {
                 // SAFETY: forwarded from the caller's successful transfer proof.
-                unsafe { self.inner.complete() };
+                unsafe { self.inner.complete(managed) };
             }
         }
     }

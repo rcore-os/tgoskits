@@ -1,11 +1,19 @@
 //! Ownership of the host archive after the primary boot handoff.
 
+use core::num::NonZeroUsize;
+
 use ax_sync::RawSpinLock;
 
 use crate::PhysicalRange;
 
 static ARCHIVE: RawSpinLock<Option<someboot::Initramfs>> = RawSpinLock::new(None);
-static RECLAIMED: RawSpinLock<Option<PhysicalRange>> = RawSpinLock::new(None);
+static RECLAIMED: RawSpinLock<Option<Reclaimed>> = RawSpinLock::new(None);
+
+#[derive(Clone, Copy)]
+struct Reclaimed {
+    range: PhysicalRange,
+    managed: NonZeroUsize,
+}
 
 /// # Safety
 /// The bound primary CPU calls once before enabling interrupts or starting any secondary.
@@ -35,7 +43,10 @@ pub fn take_initramfs_range() -> Option<Initramfs> {
 /// Returns the physical range of initramfs pages already transferred to the
 /// general allocator, if the transfer has been confirmed.
 pub fn reclaimed_initramfs() -> Option<PhysicalRange> {
-    *RECLAIMED.lock_irqsave()
+    RECLAIMED
+        .lock_irqsave()
+        .as_ref()
+        .map(|receipt| receipt.range)
 }
 
 #[derive(Debug)]
@@ -60,37 +71,55 @@ impl Initramfs {
 
 /// One-shot confirmation of a transfer into the general allocator.
 #[derive(Debug)]
-pub struct InitramfsReclaim(PhysicalRange);
+pub struct InitramfsReclaim(someboot::InitramfsPages);
 
 impl InitramfsReclaim {
-    fn from_pages(pages: someboot::InitramfsPages) -> Option<Self> {
-        let range = pages.range;
-        let range = if let Some(resource) = pages.inherited_allocation.and_then(|allocation| {
-            // SAFETY: finishing consumed the unique archive owner and ended its byte borrows.
-            unsafe { super::boot_resources::retire_archive(allocation) }
-        }) {
-            log::info!("host initramfs returned to resource arena");
-            let end = range.end()?;
-            let start = range.start.max(resource.end()?);
-            if start >= end {
-                return None;
+    fn from_pages(mut pages: someboot::InitramfsPages) -> Option<Self> {
+        if let Some(allocation) = pages.inherited_allocation {
+            match super::boot_resources::archive_tail(allocation) {
+                Ok(Some(tail)) => pages.range = tail,
+                Ok(None) => {
+                    // SAFETY: finish consumed the sole owner and there is no
+                    // allocator transfer to wait for. All pages stay in the pool.
+                    unsafe { super::boot_resources::retire_archive(allocation) };
+                    log::info!("host initramfs returned to resource arena");
+                    return None;
+                }
+                Err(error) => {
+                    log::warn!("host initramfs retained: {error}");
+                    return None;
+                }
             }
-            PhysicalRange::new(start, end - start)
-        } else {
-            range
-        };
-        Some(Self(range))
+        }
+        Some(Self(pages))
     }
 
     /// Returns the page-aligned physical range eligible for allocator reuse.
     pub fn range(&self) -> PhysicalRange {
-        self.0
+        self.0.range
     }
 
+    /// Commits the transfer, including the allocator's metadata and padding.
+    ///
     /// # Safety
-    /// The caller must have transferred this entire range to the allocator.
-    pub unsafe fn complete(self) {
-        *RECLAIMED.lock_irqsave() = Some(self.0);
+    /// The caller must have transferred this entire range to the allocator
+    /// and pass the managed byte count returned by that insertion.
+    pub unsafe fn complete(self, managed: NonZeroUsize) {
+        if let Some(allocation) = self.0.inherited_allocation {
+            // SAFETY: the one-shot token pins the original slot until the
+            // caller has transferred all pages outside retained capacity.
+            unsafe { super::boot_resources::retire_archive(allocation) };
+        }
+        let receipt = Reclaimed {
+            range: self.0.range,
+            managed,
+        };
+        *RECLAIMED.lock_irqsave() = Some(receipt);
+        log::info!(
+            "host initramfs reclaimed {} of {} complete archive bytes",
+            receipt.managed,
+            receipt.range.len
+        );
     }
 }
 
