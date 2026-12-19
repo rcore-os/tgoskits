@@ -38,6 +38,8 @@ docker build -t tgoskits-ci:axvisor-lvz -f container/Dockerfile.axvisor-lvz \
 
 `check-env.sh` 在构建末尾执行工具检查和四架构 C/Rust 编译运行探针。可以断网重跑，确认固定环境完整。
 
+镜像构建时校验 QEMU 的 `hw/nvram/fw_cfg.c`，并记录安装后的 AArch64 和 RISC-V64 模拟器摘要。`check-env.sh` 调用 `check-qemu.sh`，检查 `PATH` 实际选择的文件、版本、安装摘要和 RISC-V OpenSBI 固件。可以在容器内单独运行 `bash /usr/local/lib/tgoskits/check-qemu.sh`。升级 QEMU 时须重新核对 [fw_cfg 的同步 DMA 实现](https://github.com/qemu/qemu/blob/v11.1.1/hw/nvram/fw_cfg.c#L334-L465)和配套固件。检查以基础镜像为信任边界，不检查用例的启动参数。
+
 ```bash
 docker run --rm --network none tgoskits-ci:base \
   bash /usr/local/lib/tgoskits/check-env.sh
