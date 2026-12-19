@@ -248,6 +248,15 @@ pub trait FileLike: Pollable + DowncastSync {
     /// operation-specific checks such as memfd seals.
     fn validate_write_access(&self) -> StarryResult;
 
+    /// Validate read access before importing a user buffer.
+    ///
+    /// Mirrors [`Self::validate_write_access`] for the read side. File types
+    /// without a meaningful read-mode distinction accept by default and keep
+    /// reporting their object-level error from the read operation itself.
+    fn validate_read_access(&self) -> StarryResult {
+        Ok(())
+    }
+
     /// Validate a scalar write length before importing the user buffer.
     ///
     /// File types with count errors that take precedence over `EFAULT` can
@@ -263,6 +272,14 @@ pub trait FileLike: Pollable + DowncastSync {
 
     fn write(&self, _src: &mut IoSrc) -> StarryResult<usize> {
         Err(StarryError::InvalidInput)
+    }
+
+    /// Writes at the current position, optionally overriding the
+    /// description's O_APPEND for this single call (`RWF_APPEND` /
+    /// `RWF_NOAPPEND`). Types without an addressable position ignore the
+    /// override and keep their ordinary write behavior.
+    fn write_with_append(&self, src: &mut IoSrc, _append: Option<bool>) -> StarryResult<usize> {
+        self.write(src)
     }
 
     /// Rejects vectored I/O for devices with a different vector wire format.

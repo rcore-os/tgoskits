@@ -1342,6 +1342,14 @@ impl FileLike for Pipe {
         }
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        if self.is_read() {
+            Ok(())
+        } else {
+            Err(StarryError::BadFileDescriptor)
+        }
+    }
+
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         if !self.is_read() {
             return Err(StarryError::BadFileDescriptor);

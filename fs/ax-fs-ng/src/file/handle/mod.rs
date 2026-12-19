@@ -52,11 +52,27 @@ impl FileCursor<'_> {
 
     /// Writes with the same access, append and accounting rules as [File::write].
     pub fn write(&mut self, src: impl Read + IoBuf) -> ax_io::Result<usize> {
+        self.write_with_append(src, None)
+    }
+
+    /// Like [Self::write], with `append` overriding the description's
+    /// O_APPEND for this single write: `Some(true)` forces an append,
+    /// `Some(false)` forces a write at the cursor, and `None` uses the flag.
+    pub fn write_with_append(
+        &mut self,
+        src: impl Read + IoBuf,
+        append: Option<bool>,
+    ) -> ax_io::Result<usize> {
         self.file.check_write()?;
-        if !self.file.location().node_type().is_device()
-            && let Ok(f) = self.file.access(FileFlags::APPEND)
-        {
-            let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
+        let effective = match append {
+            Some(force) => force,
+            None => self.file.flags().contains(FileFlags::APPEND),
+        };
+        if effective && !self.file.location().node_type().is_device() {
+            let (written, new_size) = self
+                .file
+                .append_at_eof(src)
+                .map_err(vfs_error_to_io_error)?;
             if written != 0 {
                 *self.position = new_size;
             }
@@ -280,9 +296,36 @@ impl File {
         self.access(FileFlags::READ)?.read_at(dst, offset)
     }
 
-    /// Writes a number of bytes starting from a given offset.
+    /// Writes a number of bytes starting from a given offset, ignoring append.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         self.access(FileFlags::WRITE)?.write_at(src, offset)
+    }
+
+    /// Positioned write for `pwrite`-style calls: appends at EOF when the
+    /// description's O_APPEND or the explicit override selects it, otherwise
+    /// writes at `offset`. The cursor is never moved.
+    pub fn write_at_with_append(
+        &self,
+        src: impl Read + IoBuf,
+        offset: u64,
+        append: Option<bool>,
+    ) -> VfsResult<usize> {
+        let effective = match append {
+            Some(force) => force,
+            None => self.flags().contains(FileFlags::APPEND),
+        };
+        if effective && !self.location().node_type().is_device() {
+            let (written, _) = self.append_at_eof(src)?;
+            Ok(written)
+        } else {
+            self.write_at(src, offset)
+        }
+    }
+
+    /// Appends at the current end of the file, returning
+    /// `(bytes written, new end offset)`. The cursor is not consulted.
+    pub fn append_at_eof(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
+        self.access(FileFlags::WRITE)?.append(src)
     }
 
     /// Truncates or extends the file to `len` bytes.

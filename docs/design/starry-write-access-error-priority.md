@@ -123,8 +123,15 @@ The syscall order is:
 | --- | --- |
 | `write` | fd → write access → object length rule → user buffer → Memfd seal → write |
 | `writev` | fd → write access → aggregate/object length rule → user segments → Memfd seal → write |
-| `pwritev` / positioned `pwritev2` | flags/offset → fd and positioned capability → write access → user segments → Memfd seal → write-at |
-| `pwritev2(offset=-1)` | flags/offset → fd → write access → object length rule → user segments → Memfd seal → stream write |
+| `pwritev` / positioned `pwritev2` | offset → fd and positioned capability → write access → user segments → RWF flags → Memfd seal → write-at |
+| `pwritev2(offset=-1)` | offset → fd → write access → object length rule → user segments → RWF flags → Memfd seal → stream write |
+
+The later RWF-flag work moved flag validation after the `iovec` import to match
+Linux `kiocb_set_rw_flags` (unknown bits and `RWF_NOWAIT` report `EOPNOTSUPP`,
+and the contradictory `RWF_APPEND | RWF_NOAPPEND` pair reports `EINVAL`, only
+after descriptor, offset, and vector errors have been decided), and added
+`RWF_APPEND` / `RWF_NOAPPEND` support, including O_APPEND handling for
+positioned `pwrite64` / `pwritev2` writes.
 
 This preserves the following established behavior:
 
@@ -134,8 +141,18 @@ This preserves the following established behavior:
 - A sealed Memfd with an invalid user address returns `EFAULT` before `EPERM`.
   The access hook checks only open mode; seal checks remain after user-region
   validation.
-- Unsupported `pwritev2` flags and invalid negative offsets retain their
-  existing priority.
+- A `pwritev2` offset below `-1` is rejected with `EINVAL` before the
+  descriptor is resolved, while unsupported `RWF_*` flags are rejected with
+  `EOPNOTSUPP` after the `iovec` import, matching Linux `do_pwritev` and
+  `kiocb_set_rw_flags`.
+- A zero-length vectored read/write returns `0` once the descriptor mode and
+  the `iovec` import (and the stream `validate_vectored_io`) have passed, but
+  before `RWF_*` flag validation and any seal check; descriptor mode
+  (`EBADF`) and nonseekable (`ESPIPE`) errors still take precedence.
+- A positioned read/write whose signed `offset + len` exceeds `i64::MAX`
+  reports `EINVAL` after the user-buffer/`iovec` validation but before
+  `RWF_*` flag validation, Memfd seal checks, and any `O_APPEND`/`RWF_APPEND`
+  relocation to EOF.
 - Zero-length operations retain their existing object-specific result; in
   particular, a zero-length write does not synthesize a Memfd seal failure.
 

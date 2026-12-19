@@ -343,10 +343,12 @@ impl File {
     }
 
     /// Use the borrowed writer for an ordered transfer, including poll retries.
+    /// `append` overrides the description's O_APPEND for the write itself.
     pub(crate) fn write_with_cursor(
         &self,
         src: &mut IoSrc,
         mut cursor: Option<&mut FileCursor<'_>>,
+        append: Option<bool>,
     ) -> StarryResult<usize> {
         let inner = self.inner();
         let packet_record = if !self.is_blocking() && self.node_flags().contains(NodeFlags::PACKET)
@@ -357,7 +359,7 @@ impl File {
             None
         };
         let mut write = |src: &mut IoSrc| match cursor.as_deref_mut() {
-            Some(writer) => writer.write(src),
+            Some(writer) => writer.write_with_append(src, append),
             None => inner.write(src),
         };
         let result: StarryResult<usize> = if likely(self.is_blocking()) {
@@ -418,6 +420,14 @@ impl FileLike for File {
         }
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        if self.inner().flags().contains(FileFlags::READ) && !self.inner().is_path() {
+            Ok(())
+        } else {
+            Err(StarryError::BadFileDescriptor)
+        }
+    }
+
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         let inner = self.inner();
         if likely(self.is_blocking()) {
@@ -435,7 +445,14 @@ impl FileLike for File {
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
-        self.write_with_cursor(src, None)
+        self.write_with_cursor(src, None, None)
+    }
+
+    fn write_with_append(&self, src: &mut IoSrc, append: Option<bool>) -> StarryResult<usize> {
+        // Lock the cursor so the per-call append override reaches
+        // `FileCursor::write_with_append`. Streams without a cursor ignore it.
+        let mut cursor = self.inner().lock_cursor();
+        self.write_with_cursor(src, cursor.as_mut(), append)
     }
 
     fn stat(&self) -> StarryResult<Kstat> {

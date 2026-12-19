@@ -14,7 +14,6 @@ use linux_raw_sys::general::{
 
 use super::memfd::{
     memfd_check_resize_seals, memfd_check_write_seal, memfd_checks_before_stream_write,
-    memfd_checks_before_write_at,
 };
 use crate::{
     Errno, StarryError, StarryResult,
@@ -502,6 +501,14 @@ pub fn sys_pread64(
         return Err(StarryError::InvalidInput);
     }
     let f = file_or_espipe(fd)?;
+    // Read mode precedes the user buffer so a write-only or O_PATH
+    // descriptor reports EBADF even for a zero-length read.
+    f.validate_read_access()?;
+    if len == 0 {
+        return Ok(0);
+    }
+    check_access(buf as usize, len)?;
+    check_positioned_range(offset as u64, len)?;
     let read = f
         .inner()
         .read_at(VmBytesMut::new(current, buf, len), offset as _)?;
@@ -515,34 +522,36 @@ pub fn sys_pwrite64(
     len: usize,
     offset: __kernel_off_t,
 ) -> StarryResult<isize> {
+    // Linux validates the signed offset before resolving the descriptor
+    // (pwrite64 returns EINVAL for a negative offset even on a bad,
+    // read-only, or nonseekable descriptor).
     if offset < 0 {
         return Err(StarryError::InvalidInput);
     }
-    // Route memfd fds through the seal-aware `Memfd::write_at` so
-    // `F_SEAL_WRITE`/`F_SEAL_GROW` apply to offset writes the same
-    // as they do to seq writes; otherwise `pwrite64` would silently
-    // bypass the seal by writing straight to the inner file.
-    if let Ok(memfd) = Memfd::from_fd(fd) {
-        if len == 0 {
-            return Ok(0);
-        }
-        check_access(buf as usize, len)?;
-        memfd.check_write_seal()?;
-        let data = copy_user_read_buf(current, buf, len)?;
-        let write = memfd.write_at(data.as_slice(), offset as u64)?;
-        return Ok(write as _);
-    }
-    let f = file_or_espipe_write(fd)?;
+    // Resolve the descriptor once. `positioned_write_file` distinguishes a
+    // nonseekable object (ESPIPE) from a directory / O_PATH / read-only
+    // description (EBADF) before any user-buffer access.
+    let file_like = get_file_like(fd)?;
+    let file = positioned_write_file(&file_like)?;
     if len == 0 {
         // Linux: 0-byte pwrite is a no-op and must not fail with F_SEAL_WRITE.
         return Ok(0);
     }
-    let file_like = get_file_like(fd)?;
     check_access(buf as usize, len)?;
-    memfd_checks_before_write_at(&file_like, offset as u64, len as u64)?;
+    check_positioned_range(offset as u64, len)?;
+    if let Ok(memfd) = Memfd::from_file_like(&file_like) {
+        // F_SEAL_WRITE/F_SEAL_FUTURE_WRITE reject before importing user data,
+        // matching sys_pwritev2 and Linux's EPERM-after-address-check order.
+        memfd.check_write_seal()?;
+        let data = copy_user_read_buf(current, buf, len)?;
+        return Ok(
+            memfd.write_at_with_append(file.inner(), data.as_slice(), offset as u64, None)? as _,
+        );
+    }
     let data = copy_user_read_buf(current, buf, len)?;
-    let write = f.inner().write_at(data.as_slice(), offset as _)?;
-    Ok(write as _)
+    Ok(file
+        .inner()
+        .write_at_with_append(data.as_slice(), offset as _, None)? as _)
 }
 
 pub fn sys_preadv(
@@ -577,11 +586,56 @@ pub fn sys_pwritev(
     sys_pwritev2(current, fd, iov, iovcnt, offset, 0, 0)
 }
 
+// RWF_* flags shared by preadv2/pwritev2 (uapi/linux/fs.h).
+const RWF_HIPRI: u32 = 0x01;
+const RWF_DSYNC: u32 = 0x02;
+const RWF_SYNC: u32 = 0x04;
+const RWF_NOWAIT: u32 = 0x08;
+const RWF_APPEND: u32 = 0x10;
+const RWF_NOAPPEND: u32 = 0x20;
+
 /// Validate preadv2/pwritev2 flags.
-/// Currently no RWF_* flags are supported; any non-zero value is rejected.
+///
+/// Linux accepts HIPRI, DSYNC, SYNC, APPEND and NOAPPEND from the generic
+/// read/write paths (APPEND and NOAPPEND affect only writes; the rest are
+/// tolerated no-ops here). NOWAIT requires per-file O_NONBLOCK support that
+/// Starry does not implement, so it is rejected with EOPNOTSUPP together
+/// with unknown bits; the contradictory APPEND|NOAPPEND pair is EINVAL,
+/// matching kiocb_set_rw_flags.
 fn validate_rwf_flags(flags: u32) -> StarryResult<()> {
-    if flags != 0 {
+    let supported = RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND;
+    if flags & !supported != 0 || flags & RWF_NOWAIT != 0 {
         return Err(StarryError::OperationNotSupported);
+    }
+    if flags & RWF_APPEND != 0 && flags & RWF_NOAPPEND != 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    Ok(())
+}
+
+/// Resolves the append state for one pwritev2 call from its RWF flags.
+/// `None` means no explicit override: the writer reads the description's live
+/// O_APPEND at execution time. The APPEND|NOAPPEND pair is rejected by
+/// `validate_rwf_flags` first.
+fn append_override(flags: u32) -> Option<bool> {
+    if flags & RWF_APPEND != 0 {
+        Some(true)
+    } else if flags & RWF_NOAPPEND != 0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Rejects a positioned read/write whose end exceeds the signed file offset
+/// range, matching Linux's `offset + len` overflow check before any append
+/// relocation or seal decision.
+fn check_positioned_range(offset: u64, len: usize) -> StarryResult<()> {
+    let end = offset
+        .checked_add(len as u64)
+        .ok_or(StarryError::InvalidInput)?;
+    if end > i64::MAX as u64 {
+        return Err(StarryError::InvalidInput);
     }
     Ok(())
 }
@@ -597,18 +651,31 @@ pub fn sys_preadv2(
 ) -> StarryResult<isize> {
     let offset = offset_from_hilo(pos_l, pos_h);
     debug!("sys_preadv2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {flags}");
-    validate_rwf_flags(flags)?;
+    // Linux do_preadv rejects offsets below -1 before resolving the
+    // descriptor; offset -1 routes through stream readv.
     if offset < -1 {
         return Err(StarryError::InvalidInput);
     }
-    let destination = IoVectorBuf::new(current, iov, iovcnt)?;
     if offset == -1 {
         // offset == -1: use current file position (like readv)
         let f = get_file_like(fd)?;
+        f.validate_read_access()?;
+        let destination = IoVectorBuf::new(current, iov, iovcnt)?;
         f.validate_vectored_io(destination.byte_len())?;
+        if destination.byte_len() == 0 {
+            return Ok(0);
+        }
+        validate_rwf_flags(flags)?;
         f.read(&mut destination.into_io()).map(|n| n as _)
     } else {
         let f = file_or_espipe(fd)?;
+        f.validate_read_access()?;
+        let destination = IoVectorBuf::new(current, iov, iovcnt)?;
+        if destination.byte_len() == 0 {
+            return Ok(0);
+        }
+        check_positioned_range(offset as u64, destination.byte_len())?;
+        validate_rwf_flags(flags)?;
         Ok(f.inner()
             .read_at(destination.into_io(), offset as _)
             .map(|n| n as _)?)
@@ -626,37 +693,68 @@ pub fn sys_pwritev2(
 ) -> StarryResult<isize> {
     let offset = offset_from_hilo(pos_l, pos_h);
     debug!("sys_pwritev2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {flags}");
-    validate_rwf_flags(flags)?;
+    // Linux do_pwritev rejects offsets below -1 before resolving the
+    // descriptor; offset -1 routes through stream writev.
     if offset < -1 {
         return Err(StarryError::InvalidInput);
     }
+    let file_like = get_file_like(fd)?;
+    let append = append_override(flags);
     if offset == -1 {
         // offset == -1: use current file position (like writev)
-        let file_like = get_file_like(fd)?;
         file_like.validate_write_access()?;
         let source = IoVectorBuf::new_with_len_validator(current, iov, iovcnt, |len| {
             file_like.validate_write_len(len)
         })?;
         file_like.validate_vectored_io(source.byte_len())?;
+        if source.byte_len() == 0 {
+            // A zero-length vectored write is a no-op that skips RWF flag and
+            // seal validation, matching Linux.
+            return Ok(0);
+        }
+        validate_rwf_flags(flags)?;
         memfd_checks_before_stream_write(&file_like, source.byte_len() as u64)?;
+        if let Ok(memfd) = Memfd::from_file_like(&file_like) {
+            // Route the stream write through the seal-aware memfd path using
+            // the live description's file, cursor, and append state. A
+            // procfs-reopened memfd fd is a plain File here, so recover the
+            // shared Memfd without letting F_SEAL_GROW be bypassed.
+            let desc = File::from_file_like(&file_like)?;
+            let data = copy_user_iov_read_buf(source)?;
+            let mut writer = desc
+                .inner()
+                .lock_cursor()
+                .ok_or(StarryError::InvalidInput)?;
+            return memfd
+                .write_with_cursor(desc.as_ref(), &mut data.as_slice(), &mut writer, append)
+                .map(|n| n as _);
+        }
         let data = copy_user_iov_read_buf(source)?;
-        file_like.write(&mut data.as_slice()).map(|n| n as _)
+        file_like
+            .write_with_append(&mut data.as_slice(), append)
+            .map(|n| n as _)
     } else {
-        let file_like = get_file_like(fd)?;
         let file = positioned_write_file(&file_like)?;
         let source = IoVectorBuf::new(current, iov, iovcnt)?;
-        if let Some(memfd) = file_like.downcast_ref::<Memfd>() {
-            // Route memfd offset writes through the seal-aware path.
-            if source.byte_len() != 0 {
-                memfd.check_write_seal()?;
-            }
-            let data = copy_user_iov_read_buf(source)?;
-            Ok(memfd.write_at(data.as_slice(), offset as u64)? as _)
-        } else {
-            memfd_checks_before_write_at(&file_like, offset as u64, source.byte_len() as u64)?;
-            let data = copy_user_iov_read_buf(source)?;
-            Ok(file.inner().write_at(data.as_slice(), offset as _)? as _)
+        if source.byte_len() == 0 {
+            return Ok(0);
         }
+        check_positioned_range(offset as u64, source.byte_len())?;
+        validate_rwf_flags(flags)?;
+        if let Ok(memfd) = Memfd::from_file_like(&file_like) {
+            // Route memfd offset writes through the seal-aware path, using the
+            // live description's file for write access and append state.
+            memfd.check_write_seal()?;
+            let data = copy_user_iov_read_buf(source)?;
+            return Ok(
+                memfd.write_at_with_append(file.inner(), data.as_slice(), offset as u64, append)?
+                    as _,
+            );
+        }
+        let data = copy_user_iov_read_buf(source)?;
+        Ok(file
+            .inner()
+            .write_at_with_append(data.as_slice(), offset as _, append)? as _)
     }
 }
 
@@ -760,9 +858,9 @@ impl SendFileSource<'_> {
                         match (writer, target.as_deref()) {
                             (Some(writer), Some(file)) => {
                                 if let Some(memfd) = output.downcast_ref::<Memfd>() {
-                                    memfd.write_with_cursor(&mut data, writer)
+                                    memfd.write_with_cursor(file, &mut data, writer, None)
                                 } else {
-                                    file.write_with_cursor(&mut data, Some(writer))
+                                    file.write_with_cursor(&mut data, Some(writer), None)
                                 }
                             }
                             (None, _) => output.write(&mut data),
@@ -1212,10 +1310,21 @@ pub fn sys_splice(
 
 #[cfg(all(test, not(axtest)))]
 fn io_rwf_flags_validation_rules_hold_for_test() -> bool {
-    // validate_rwf_flags: only flags==0 is accepted.
+    // NOWAIT and unknown bits are EOPNOTSUPP; APPEND|NOAPPEND together is
+    // EINVAL; the remaining flags are accepted.
+    let noop = RWF_HIPRI | RWF_DSYNC | RWF_SYNC;
     validate_rwf_flags(0).is_ok()
-        && validate_rwf_flags(1).is_err()
+        && validate_rwf_flags(noop).is_ok()
+        && validate_rwf_flags(noop | RWF_APPEND).is_ok()
+        && validate_rwf_flags(noop | RWF_NOAPPEND).is_ok()
+        && validate_rwf_flags(RWF_APPEND | RWF_NOAPPEND).is_err()
+        && validate_rwf_flags(RWF_NOWAIT).is_err()
+        && validate_rwf_flags(noop | RWF_NOWAIT).is_err()
         && validate_rwf_flags(u32::MAX).is_err()
+        // No explicit RWF flag leaves the O_APPEND decision to the writer.
+        && append_override(0) == None
+        && append_override(RWF_APPEND) == Some(true)
+        && append_override(RWF_NOAPPEND) == Some(false)
 }
 
 #[cfg(all(test, not(axtest)))]

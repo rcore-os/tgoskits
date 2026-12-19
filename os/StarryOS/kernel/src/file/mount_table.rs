@@ -180,6 +180,10 @@ impl FileLike for MountTableFile {
         self.file.validate_write_access()
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        self.file.validate_read_access()
+    }
+
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         self.file.read(dst)
     }
