@@ -25,7 +25,7 @@ mod types;
 mod write_admission;
 mod writeback_policy;
 
-pub use domain::VfsDomain;
+pub use domain::{MountAdmission, VfsDomain};
 pub use fs::*;
 pub use mount::*;
 pub use namespace::{NamespaceAccess, NamespaceRead, NamespaceWrite};
