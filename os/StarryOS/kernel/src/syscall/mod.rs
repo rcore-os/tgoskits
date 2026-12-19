@@ -1126,6 +1126,7 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
+            uctx.arg3() as _,
         ),
         Sysno::waitid => sys_waitid(
             current,
@@ -1133,6 +1134,7 @@ pub fn handle_syscall(
             uctx.arg1() as _,
             uctx.arg2() as _,
             uctx.arg3() as _,
+            uctx.arg4() as _,
         ),
         Sysno::ptrace => sys_ptrace(
             current,
