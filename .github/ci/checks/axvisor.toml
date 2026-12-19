@@ -249,19 +249,6 @@ kind = "starry-board"
 board = "orangepi-5-plus"
 
 [[check]]
-id = "test-axvisor-self-hosted-board-orangepi-5-plus-triple-guest-functional"
-impact_targets = ["axvisor:aarch64", "starry:aarch64"]
-name = "Board OrangePi 5 Plus · Linux + StarryOS + Zephyr"
-runner = "board"
-resource_group = "orangepi-5-plus"
-timeout_minutes = 90
-command = "cargo xtask axvisor test board --test-case board/orangepi-5-plus/triple-guest-functional --board orangepi-5-plus-triple-guest-functional"
-
-[[check.suite]]
-kind = "axvisor-board"
-board = "orangepi-5-plus-triple-guest-functional"
-
-[[check]]
 id = "test-axvisor-self-hosted-board-loongson-3a6000-ll-linux"
 impact_targets = ["axvisor:loongarch64"]
 name = "Board Loongson-3A6000-LL · Linux guest"

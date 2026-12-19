@@ -528,6 +528,19 @@ impl FilePageDomain {
     }
 
     fn protect_dirty_page(&self, identity: CachePageIdentity) -> CacheMappingResult {
+        const MAX_TRANSIENT_RETRIES: usize = 64;
+        for attempt in 0..=MAX_TRANSIENT_RETRIES {
+            match self.try_protect_dirty_page_once(identity) {
+                CacheMappingResult::Busy if attempt < MAX_TRANSIENT_RETRIES => {
+                    crate::task::yield_now();
+                }
+                result => return result,
+            }
+        }
+        CacheMappingResult::Busy
+    }
+
+    fn try_protect_dirty_page_once(&self, identity: CachePageIdentity) -> CacheMappingResult {
         let page = match self.page_for_event(identity) {
             Ok(Some(page)) => page,
             Ok(None) => return CacheMappingResult::Protected,
@@ -561,10 +574,12 @@ impl FilePageDomain {
                     return CacheMappingResult::Busy;
                 }
             };
-            let Some(mut aspace) = pin.try_lock() else {
-                let _ = lease.cancel();
-                return CacheMappingResult::Busy;
-            };
+            // Match Linux v7.1 folio_mkclean() (mm/rmap.c: PVMW_SYNC, rwc.try_lock = false):
+            // writeback protection runs with io_lock, page_cache, and endpoint_lock
+            // unlocked, so blocking on the peer AddrSpace follows the strict order
+            // writeback_lock -> AddrSpace -> io_lock -> page_cache without leaking
+            // transient lock-contention EBUSY to fsync/fdatasync callers.
+            let mut aspace = pin.lock();
             if let Err(error) = aspace.protect_mapping_slot(key, &page) {
                 let _ = lease.cancel();
                 return if matches!(
