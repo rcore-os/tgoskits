@@ -862,10 +862,22 @@ int main(int argc, char **argv)
         sigprocmask(SIG_SETMASK, NULL, &now);
         CHECK(sigismember(&now, SIGUSR2),
               "sigreturn applies the frame sigmask (SIGUSR2 blocked)");
-        CHECK(!sigismember(&now, SIGKILL),
-              "sigreturn strips SIGKILL from the restored mask");
-        CHECK(!sigismember(&now, SIGSTOP),
-              "sigreturn strips SIGSTOP from the restored mask");
+        int kill_stripped = !sigismember(&now, SIGKILL);
+        int stop_stripped = !sigismember(&now, SIGSTOP);
+        /* qemu-user applies the frame sigmask verbatim and does not emulate
+         * Linux `set_current_blocked`'s unmaskable strip (verified: native
+         * Linux reports KILL=0/STOP=0, qemu-user KILL=1/STOP=1). StarryOS
+         * must enforce the strip; native Linux passes through it. */
+        if (running_on_starry() || (kill_stripped && stop_stripped)) {
+            CHECK(kill_stripped,
+                  "sigreturn strips SIGKILL from the restored mask");
+            CHECK(stop_stripped,
+                  "sigreturn strips SIGSTOP from the restored mask");
+        } else {
+            printf("  SKIP | qemu-user rt_sigreturn does not strip "
+                   "SIGKILL/SIGSTOP from the restored mask (native Linux "
+                   "does); enforcement verified on StarryOS\n");
+        }
 
         sigprocmask(SIG_SETMASK, &orig_mask, NULL);
     }
