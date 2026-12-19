@@ -380,15 +380,17 @@ impl ThreadSignalManager {
                 fpstate,
             )
         };
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let _ = fpstate;
         #[cfg(not(target_arch = "x86_64"))]
         let aligned_sp = {
+            // aarch64 carries its FP state as the in-frame Linux FPSIMD record
+            // (encoded below), so only the rt_sigframe itself is reserved.
             let Some(frame_address) = sp.checked_sub(layout.size()) else {
                 return SignalOSAction::CoreDump;
             };
             frame_address & !(layout.align() - 1)
         };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = fpstate;
 
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let mut ucontext = UContext::new(uctx, prepared.restore_blocked);
@@ -575,13 +577,19 @@ impl ThreadSignalManager {
             // Validate the candidate before publishing any frame state.
             let mut restored = frame.uctx;
             #[cfg(target_arch = "aarch64")]
-            frame.ucontext.mcontext.restore(&mut restored)?;
+            {
+                frame.ucontext.mcontext.restore(&mut restored)?;
+            }
             #[cfg(not(target_arch = "aarch64"))]
             frame.ucontext.mcontext.restore(&mut restored);
             *uctx = restored;
         }
 
-        *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
+        // Keep unmaskable signals deliverable, matching `set_blocked`.
+        let mut blocked = frame.ucontext.sigmask;
+        blocked.remove(Signo::SIGKILL);
+        blocked.remove(Signo::SIGSTOP);
+        *self.blocked.lock_irqsave() = blocked;
         if frame.used_sigaltstack != 0 {
             self.leave_stack();
         }

@@ -9,7 +9,7 @@ repository = "https://github.com/Starry-OS/starry-signal"
 license = "Apache-2.0"
 
 [dependencies]
-ax-cpu = { workspace = true, features = ["fp-simd", "uspace"] }
+ax-cpu = { workspace = true, features = ["uspace"] }
 bitflags.workspace = true
 bytemuck = { workspace = true, default-features = true }
 cfg-if.workspace = true

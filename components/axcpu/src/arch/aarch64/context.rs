@@ -304,6 +304,17 @@ impl TaskContext {
         self.fp_state.restore();
     }
 
+    /// Replaces this task's user FP/SIMD state with the architecture initial image.
+    #[cfg(all(feature = "fp-simd", feature = "uspace"))]
+    pub fn reset_user_fp_state(&mut self) {
+        assert!(
+            self.task_anchor().is_some(),
+            "a userspace FP reset requires a bound execution context"
+        );
+        self.fp_state = FpState::default();
+        self.fp_state.restore();
+    }
+
     /// Completes FP/SIMD work before current-context publication.
     pub fn prepare_switch_to(&mut self, _next_ctx: &Self) {
         #[cfg(feature = "fp-simd")]

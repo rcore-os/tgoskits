@@ -7,6 +7,9 @@ pub type GeneralRegisters = [u64; 31];
 pub use super::asm::{read_thread_pointer, write_thread_pointer};
 pub use super::{asm::enable_fp, fp::FpState};
 
+/// Owned user FP/SIMD state image used by the runtime capture/replace/reset paths.
+pub type UserFpState = FpState;
+
 /// Reads the current exception level as an architectural value from 0 to 3.
 #[inline]
 pub fn current_exception_level() -> usize {
