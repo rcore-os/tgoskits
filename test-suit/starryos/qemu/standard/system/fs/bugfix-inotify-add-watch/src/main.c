@@ -387,6 +387,146 @@ static void test_may_read_permission(const char *dir)
     require(rmdir(perm_dir) == 0, "rmdir perm_dir");
 }
 
+static void test_hardlink_inode_identity(const char *dir)
+{
+    char hl_dir[256];
+    char link_a[272];
+    char link_b[272];
+    snprintf(hl_dir, sizeof(hl_dir), "%s/hardlink", dir);
+    snprintf(link_a, sizeof(link_a), "%s/hardlink/a.txt", dir);
+    snprintf(link_b, sizeof(link_b), "%s/hardlink/b.txt", dir);
+
+    require(mkdir(hl_dir, 0755) == 0, "mkdir hardlink dir");
+    int create_fd = open(link_a, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(create_fd >= 0, "create hardlink source file");
+    require(close(create_fd) == 0, "close hardlink source file");
+    require(link(link_a, link_b) == 0, "create hardlink alias");
+
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(fd >= 0, "inotify_init1 for hardlink test");
+
+    long wd_a = raw_inotify_add_watch(fd, link_a, IN_MODIFY);
+    require(wd_a >= 0, "watch first hardlink path");
+
+    /* Hardlink alias refers to the same inode: IN_MASK_CREATE must fail with EEXIST. */
+    errno = 0;
+    require(raw_inotify_add_watch(fd, link_b, IN_CLOSE_WRITE | IN_MASK_CREATE) == -1 &&
+                errno == EEXIST,
+            "IN_MASK_CREATE via hardlink alias returns EEXIST");
+
+    /* IN_MASK_ADD via hardlink alias updates the existing watch descriptor. */
+    long wd_added = raw_inotify_add_watch(fd, link_b, IN_CLOSE_WRITE | IN_MASK_ADD);
+    require(wd_added == wd_a, "IN_MASK_ADD via hardlink alias returns same wd");
+
+    int b_fd = open(link_b, O_WRONLY | O_CLOEXEC);
+    require(b_fd >= 0, "open hardlink alias for write");
+    require(write(b_fd, "alias", 5) == 5, "write via hardlink alias");
+    require(close(b_fd) == 0, "close hardlink alias");
+
+    alignas(struct inotify_event) char buf[512];
+    int saw_modify = 0;
+    int saw_close_write = 0;
+    for (;;) {
+        errno = 0;
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n == -1 && errno == EAGAIN) {
+            break;
+        }
+        require(n >= (ssize_t)sizeof(struct inotify_event), "read hardlink alias events");
+        ssize_t off = 0;
+        while (off < n) {
+            struct inotify_event *ev = (struct inotify_event *)(buf + off);
+            require(ev->wd == (int)wd_a, "hardlink alias event uses original wd");
+            require(ev->len == 0, "file watch event has no filename");
+            if (ev->mask & IN_MODIFY) {
+                saw_modify = 1;
+            }
+            if (ev->mask & IN_CLOSE_WRITE) {
+                saw_close_write = 1;
+            }
+            off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
+        }
+    }
+    require(saw_modify && saw_close_write,
+            "watch receives both IN_MODIFY and IN_CLOSE_WRITE via hardlink alias");
+
+    /* Updating without IN_MASK_ADD via hardlink alias replaces the existing watch mask. */
+    long wd_replaced = raw_inotify_add_watch(fd, link_b, IN_CLOSE_WRITE | IN_DELETE_SELF);
+    require(wd_replaced == wd_a, "replace via hardlink alias returns same wd");
+
+    int a_fd = open(link_a, O_WRONLY | O_CLOEXEC);
+    require(a_fd >= 0, "open original hardlink after replace");
+    require(write(a_fd, "replace", 7) == 7, "write original hardlink after replace");
+    require(close(a_fd) == 0, "close original hardlink after replace");
+
+    read_expected_event(fd, (int)wd_a, IN_CLOSE_WRITE, NULL,
+                        "replace via hardlink alias keeps IN_CLOSE_WRITE and drops IN_MODIFY");
+    errno = 0;
+    require(read(fd, buf, sizeof(buf)) == -1 && errno == EAGAIN,
+            "no unexpected IN_MODIFY after hardlink replace");
+
+    int dir_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(dir_fd >= 0, "inotify_init1 for hardlink parent dir");
+    long wd_dir = raw_inotify_add_watch(dir_fd, hl_dir, IN_DELETE);
+    require(wd_dir >= 0, "watch hardlink parent dir for IN_DELETE");
+
+    /* Unlinking the original name while another hardlink remains keeps the inode watch alive. */
+    require(unlink(link_a) == 0, "unlink first hardlink name");
+    read_expected_event(dir_fd, (int)wd_dir, IN_DELETE, "a.txt",
+                        "parent dir watch observes IN_DELETE on first hardlink unlink");
+    errno = 0;
+    require(read(fd, buf, sizeof(buf)) == -1 && errno == EAGAIN,
+            "unlinking first hardlink emits neither IN_DELETE_SELF nor IN_IGNORED");
+
+    b_fd = open(link_b, O_WRONLY | O_CLOEXEC);
+    require(b_fd >= 0, "open remaining hardlink after unlink");
+    require(write(b_fd, "alive", 5) == 5, "write remaining hardlink after unlink");
+    require(close(b_fd) == 0, "close remaining hardlink after unlink");
+    read_expected_event(fd, (int)wd_a, IN_CLOSE_WRITE, NULL,
+                        "inode watch survives unlink while another hardlink remains");
+
+    /* Unlinking the final hardlink removes the inode watch and emits IN_DELETE_SELF + IN_IGNORED. */
+    require(unlink(link_b) == 0, "unlink final hardlink name");
+    read_expected_event(dir_fd, (int)wd_dir, IN_DELETE, "b.txt",
+                        "parent dir watch observes IN_DELETE on final hardlink unlink");
+
+    int saw_delete_self = 0;
+    int saw_ignored = 0;
+    for (;;) {
+        errno = 0;
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n == -1 && errno == EAGAIN) {
+            break;
+        }
+        require(n >= (ssize_t)sizeof(struct inotify_event), "read final hardlink delete events");
+        ssize_t off = 0;
+        while (off < n) {
+            struct inotify_event *ev = (struct inotify_event *)(buf + off);
+            require(ev->wd == (int)wd_a, "final delete event uses original wd");
+            require(ev->len == 0, "final delete event has no filename");
+            if (ev->mask & IN_DELETE_SELF) {
+                require(!saw_ignored, "IN_DELETE_SELF precedes IN_IGNORED");
+                saw_delete_self = 1;
+            } else if (ev->mask & IN_IGNORED) {
+                require(saw_delete_self, "IN_IGNORED follows IN_DELETE_SELF");
+                saw_ignored = 1;
+            } else {
+                require(0, "unexpected event mask on final hardlink unlink");
+            }
+            off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
+        }
+    }
+    require(saw_delete_self && saw_ignored,
+            "final hardlink unlink emits IN_DELETE_SELF followed by IN_IGNORED");
+    errno = 0;
+    require(inotify_rm_watch(fd, (int)wd_a) == -1 && errno == EINVAL,
+            "removed hardlink inode watch is no longer valid");
+
+    require(close(dir_fd) == 0, "close hardlink dir inotify fd");
+    require(close(fd) == 0, "close hardlink inotify fd");
+    require(rmdir(hl_dir) == 0, "rmdir hardlink dir");
+}
+
 int main(void)
 {
     const char *dir = "/tmp/starry_bugfix_inotify_add_watch";
@@ -396,6 +536,7 @@ int main(void)
     test_add_watch_flags_and_order(dir);
     test_excl_unlink(dir);
     test_may_read_permission(dir);
+    test_hardlink_inode_identity(dir);
 
     require(rmdir(dir) == 0, "rmdir /tmp/starry_bugfix_inotify_add_watch");
     printf("PASS: bugfix-inotify-add-watch\n");
