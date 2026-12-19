@@ -249,6 +249,44 @@ impl AppContext {
         result
     }
 
+    /// Runs a QEMU configuration that supplies its own `-kernel` argument
+    /// (for example a Linux image that kexecs into a built guest) while still
+    /// using the managed QEMU service for timeouts and serial checks.
+    pub(crate) async fn run_qemu_external_kernel(
+        &mut self,
+        cargo: &Cargo,
+        arch: &str,
+        qemu: QemuConfig,
+    ) -> anyhow::Result<()> {
+        let success_regex = crate::support::qemu_success::configured_success_regex(&qemu);
+        let success_output =
+            crate::support::qemu_success::capture_required_success_output(&success_regex);
+        let stage = StageLog::start(format!(
+            "qemu run external-kernel package={} target={}",
+            cargo.package, cargo.target
+        ));
+        let _path_guard = self.scoped_qemu_path(cargo)?;
+        let output_capture = success_output
+            .as_ref()
+            .map(|output| {
+                crate::support::qemu_output_capture::QemuOutputCaptureGuard::install(Some(
+                    output.clone(),
+                ))
+            })
+            .transpose()
+            .context("failed to install QEMU output capture")?;
+        let result = external_qemu::run(self.workspace_root(), arch, qemu).await;
+        drop(output_capture);
+        let result = crate::support::qemu_success::verify_qemu_success_contract(
+            result,
+            success_output.as_ref(),
+        );
+        if result.is_ok() {
+            stage.done();
+        }
+        result
+    }
+
     async fn run_qemu_captured(
         &mut self,
         cargo: &Cargo,
@@ -775,3 +813,5 @@ fn prepend_dir_to_path(dir: &Path) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+mod external_qemu;

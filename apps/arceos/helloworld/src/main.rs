@@ -37,5 +37,11 @@ fn main() {
     }
     #[cfg(all(feature = "loong-efi-smoke", target_arch = "loongarch64"))]
     reclaimed::exercise();
+    #[cfg(all(feature = "debugcon-smoke", target_arch = "x86_64"))]
+    // SAFETY: The debugcon smoke profile runs privileged on one QEMU CPU
+    // with port 0xe9 reserved for this sole ISA debug console writer.
+    unsafe {
+        some_serial::debugcon::write(b"ArceOS debugcon\n")
+    };
     println!("Hello, world!");
 }

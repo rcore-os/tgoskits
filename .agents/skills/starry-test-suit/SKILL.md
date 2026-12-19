@@ -24,10 +24,10 @@ QEMU 用例构建 `starryos` 软件包，并运行对应体系结构的 `qemu-<a
 - 同一 crate 可以同时有 std 模型测试和 QEMU/axtest 集成测试；按独立行为与故障种类去重，上层只补充低层无法证明的真实装配或运行时行为。不能用 host 编译、fake runtime 或 shell prompt 替代目标运行时证据。
 
 用例的目标风险、必要性、缺陷敏感度与跨层去重先按
-[`test-quality`](../test-quality/SKILL.md) 判断；输入拒绝、错误传播和无副作用要求并入所属完整功能，不按每个参数或 errno 拆测。本技能只补充 Starry 测试套件的目录、发现、文件流水线和运行器契约，case 选择与 LTP 完成判定不因测试去重而削弱。
+`test-quality` 判断；输入拒绝、错误传播和无副作用要求并入所属完整功能，不按每个参数或 errno 拆测。本技能只补充 Starry 测试套件的目录、发现、文件流水线和运行器契约，case 选择与 LTP 完成判定不因测试去重而削弱。
 
-宿主 `std` 允许列表和 profile 规则见 [`update-std-tests`](../update-std-tests/SKILL.md)，
-ArceOS Rust QEMU 的发现与 runner 契约见 [`arceos-test-adapter`](../arceos-test-adapter/SKILL.md)。
+宿主 `std` 允许列表和 profile 规则见 `update-std-tests`，
+ArceOS Rust QEMU 的发现与 runner 契约见 `arceos-test-adapter`。
 
 ## 工作流程
 
