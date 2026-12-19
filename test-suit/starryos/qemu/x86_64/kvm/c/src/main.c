@@ -1,0 +1,197 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#if __has_include(<linux/kvm.h>)
+#include <linux/kvm.h>
+#else
+#include "kvm-abi.h"
+#endif
+
+#define CHECK(test) do {                                                   \
+    if (!(test)) {                                                         \
+        fprintf(stderr, "line %d: %s (errno=%d)\n", __LINE__, #test, errno); \
+        exit(EXIT_FAILURE);                                                \
+    }                                                                      \
+} while (0)
+
+static void run_vcpu(int cpu)
+{
+    int rc;
+    do {
+        rc = ioctl(cpu, KVM_RUN, 0);
+    } while (rc < 0 && errno == EINTR);
+    CHECK(rc == 0);
+}
+
+/* Compare the configured model with both ioctl readback and guest CPUID. */
+static uint32_t configure_cpuid(int kvm, int cpu)
+{
+    enum { capacity = 256 };
+    struct kvm_cpuid2 *table = calloc(1, sizeof(*table) + capacity * sizeof(table->entries[0]));
+    CHECK(table);
+    table->nent = capacity;
+    CHECK(ioctl(kvm, KVM_GET_SUPPORTED_CPUID, table) == 0);
+    CHECK(table->nent > 0 && table->nent <= capacity && !table->entries[0].function);
+    uint32_t max_leaf = table->entries[0].eax;
+    CHECK(max_leaf > 0);
+    CHECK(ioctl(cpu, KVM_SET_CPUID2, table) == 0);
+    table->entries[0].eax = 0;
+    table->nent = capacity;
+    CHECK(ioctl(cpu, KVM_GET_CPUID2, table) == 0);
+    CHECK(table->nent > 0 && table->entries[0].eax == max_leaf);
+    free(table);
+    return max_leaf;
+}
+
+static void check_guest(int kvm, size_t run_size, unsigned char input, int msi)
+{
+    int vm = ioctl(kvm, KVM_CREATE_VM, 0);
+    CHECK(vm >= 0);
+    CHECK(fcntl(vm, F_GETFD) == FD_CLOEXEC);
+    uint8_t *mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(mem != MAP_FAILED);
+    struct kvm_userspace_memory_region slot = {
+        .guest_phys_addr = 0x1000, .memory_size = 4096,
+        .userspace_addr = (uintptr_t)mem,
+    };
+    CHECK(ioctl(vm, KVM_SET_USER_MEMORY_REGION, &slot) == 0);
+    slot.slot = 1;
+    CHECK(ioctl(vm, KVM_SET_USER_MEMORY_REGION, &slot) == -1 && errno == EEXIST);
+    slot.guest_phys_addr += 4096;
+    CHECK(ioctl(vm, KVM_SET_USER_MEMORY_REGION, &slot) == 0);
+    slot.memory_size = 0;
+    CHECK(ioctl(vm, KVM_SET_USER_MEMORY_REGION, &slot) == 0);
+    slot.memory_size = 4096;
+    slot.guest_phys_addr++;
+    CHECK(ioctl(vm, KVM_SET_USER_MEMORY_REGION, &slot) == -1 && errno == EINVAL);
+    int cpu = ioctl(vm, KVM_CREATE_VCPU, 0);
+    CHECK(cpu >= 0);
+    CHECK(fcntl(cpu, F_GETFD) == FD_CLOEXEC);
+    CHECK(ioctl(vm, KVM_CREATE_VCPU, 0) == -1 && errno == EEXIST);
+    uint32_t max_leaf = configure_cpuid(kvm, cpu);
+    struct kvm_run *run = mmap(NULL, run_size, PROT_READ | PROT_WRITE,
+                               MAP_SHARED, cpu, 0);
+    CHECK(run != MAP_FAILED);
+    struct kvm_sregs sregs;
+    CHECK(ioctl(cpu, KVM_GET_SREGS, &sregs) == 0);
+    sregs.cs.base = 0;
+    sregs.cs.selector = 0;
+    sregs.idt.base = 0x1000;
+    CHECK(ioctl(cpu, KVM_SET_SREGS, &sregs) == 0);
+    struct kvm_regs regs = {.rax = input, .rip = 0x1000, .rsp = 0x2000, .rflags = 2};
+    CHECK(ioctl(cpu, KVM_SET_REGS, &regs) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        int rc = ioctl(cpu, KVM_GET_REGS, &regs);
+        _exit(rc == -1 && errno == EIO ? 0 : 1);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    /* Change guest code after registration. The first exit must precede HLT. */
+    const uint8_t code[] = {
+        0x04, 0x01,       /* add al, 1 */
+        0xa2, 0x80, 0x10, /* mov [0x1080], al */
+        0xe6, 0xe9,       /* out 0xe9, al */
+        0x66, 0x31, 0xc0, /* xor eax, eax */
+        0x0f, 0xa2,       /* cpuid */
+        0x66, 0x89, 0xc6, /* mov esi, eax */
+        0x66, 0x31, 0xc0, /* xor eax, eax */
+        0x66, 0x31, 0xdb, /* xor ebx, ebx */
+        0xfb, 0x90,       /* sti; nop: open the interrupt window */
+        0xe4, 0xe9,       /* in al, 0xe9 */
+        0xf4,             /* hlt */
+    };
+    memcpy(mem, code, sizeof(code));
+    /* IVT vector 0x40 -> 0000:1104, inc bx; iret. */
+    const uint8_t handler[] = {0x04, 0x11, 0, 0, 0x43, 0xcf};
+    memcpy(mem + 0x100, handler, sizeof(handler));
+    run->immediate_exit = 1;
+    CHECK(ioctl(cpu, KVM_RUN, 0) == -1 && errno == EINTR);
+    run->immediate_exit = 0;
+    run_vcpu(cpu);
+    CHECK(run->exit_reason == KVM_EXIT_IO && run->io.direction == KVM_EXIT_IO_OUT);
+    CHECK(run->io.size == 1 && run->io.count == 1 && run->io.port == 0xe9);
+    CHECK(run->io.data_offset < run_size);
+    uint8_t output = *((uint8_t *)run + run->io.data_offset);
+    CHECK(output == input + 1 && mem[0x80] == output);
+    printf("KVM guest output: %c\n", output);
+    run_vcpu(cpu);
+    CHECK(run->exit_reason == KVM_EXIT_IO && run->io.direction == KVM_EXIT_IO_IN);
+    CHECK(run->io.size == 1 && run->io.count == 1 && run->io.port == 0xe9);
+    CHECK(run->io.data_offset < run_size);
+    CHECK(run->ready_for_interrupt_injection);
+    if (msi) {
+        struct kvm_irq_routing *routes = calloc(1, sizeof(*routes) + sizeof(routes->entries[0]));
+        CHECK(routes);
+        routes->nr = 1;
+        routes->entries[0].type = KVM_IRQ_ROUTING_MSI;
+        routes->entries[0].gsi = 1;
+        routes->entries[0].u.msi.address_lo = 0xfee00000;
+        routes->entries[0].u.msi.data = 0x40;
+        CHECK(ioctl(vm, KVM_SET_GSI_ROUTING, routes) == 0);
+        routes->entries[0].u.msi.data = 0;
+        CHECK(ioctl(vm, KVM_SET_GSI_ROUTING, routes) == -1 && errno == EINVAL);
+        free(routes);
+        struct kvm_irq_level line = {.irq = 1, .level = 1};
+        CHECK(ioctl(vm, KVM_IRQ_LINE, &line) == 0);
+    } else {
+        struct kvm_interrupt interrupt = {.irq = 0x40};
+        CHECK(ioctl(cpu, KVM_INTERRUPT, &interrupt) == 0);
+    }
+    CHECK(close(vm) == 0);
+    *((uint8_t *)run + run->io.data_offset) = input;
+    run_vcpu(cpu);
+    CHECK(run->exit_reason == KVM_EXIT_HLT);
+    CHECK(ioctl(cpu, KVM_GET_REGS, &regs) == 0);
+    CHECK(regs.rip == 0x1000 + sizeof(code) && regs.rax == input);
+    CHECK(regs.rbx == 1 && regs.rsp == 0x2000 && regs.rsi == max_leaf);
+    CHECK(close(cpu) == 0);
+    CHECK(run->exit_reason == KVM_EXIT_HLT);
+    CHECK(munmap(run, run_size) == 0 && munmap(mem, 4096) == 0);
+}
+
+int main(int argc, char **argv)
+{
+    int kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
+    if (argc == 2 && !strcmp(argv[1], "--no-vmx")) {
+        CHECK(kvm == -1 && errno == ENOENT);
+        puts("KVM_NO_VMX_PASSED");
+        return 0;
+    }
+    CHECK(kvm >= 0);
+    struct stat st;
+    CHECK(fstat(kvm, &st) == 0 && S_ISCHR(st.st_mode));
+    int other = openat(AT_FDCWD, "/dev/kvm", O_RDWR | O_CLOEXEC);
+    CHECK(other >= 0 && fcntl(other, F_GETFD) == FD_CLOEXEC);
+    CHECK(ioctl(other, KVM_GET_API_VERSION, 1) == -1 && errno == EINVAL);
+    CHECK(close(other) == 0);
+    CHECK(ioctl(kvm, KVM_GET_API_VERSION, 0) == KVM_API_VERSION);
+    CHECK(ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_USER_MEMORY) > 0);
+    struct kvm_msr_list probe = {0};
+    CHECK(ioctl(kvm, KVM_GET_MSR_INDEX_LIST, &probe) == -1 && errno == E2BIG);
+    CHECK(probe.nmsrs && probe.nmsrs <= 65536);
+    struct kvm_msr_list *msrs = calloc(1, sizeof(*msrs) + probe.nmsrs * sizeof(uint32_t));
+    CHECK(msrs);
+    msrs->nmsrs = probe.nmsrs;
+    CHECK(ioctl(kvm, KVM_GET_MSR_INDEX_LIST, msrs) == 0 && msrs->nmsrs == probe.nmsrs);
+    free(msrs);
+    int size = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
+    CHECK(size >= (int)sizeof(struct kvm_run));
+    check_guest(kvm, size, 'J', 0);
+    check_guest(kvm, size, 'U', argc == 2 && !strcmp(argv[1], "--msi"));
+    CHECK(close(kvm) == 0);
+    puts("KVM_VMX_PASSED");
+    return 0;
+}
