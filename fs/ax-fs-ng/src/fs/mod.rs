@@ -55,16 +55,19 @@ pub fn new_from_file(
     kind: BlockFilesystemType,
     read_only: bool,
 ) -> VfsResult<Filesystem> {
+    let publication = crate::mounts::registry().begin()?;
     let device = crate::block::file_image::FileImageDevice::new(data, source_name, read_only)?;
     let region = BlockRegion::from_num_blocks(device.num_blocks());
-    block_backend(kind)?.mount(
+    let filesystem = block_backend(kind)?.mount(
         crate::filesystem_domain(),
         Box::new(device),
         region,
         read_only,
         crate::block_filesystem::page_cache_host(),
         None,
-    )
+    )?;
+    publication.track(&filesystem);
+    Ok(filesystem)
 }
 
 #[cfg(feature = "native-block")]
@@ -83,6 +86,7 @@ pub(crate) fn new_from_handle_with_kind_readonly(
     kind: BlockFilesystemType,
     readonly: bool,
 ) -> VfsResult<Filesystem> {
+    let publication = crate::mounts::registry().begin()?;
     let region = descriptor.region();
     dev.validate_volume_descriptor(descriptor)
         .map_err(block_error_to_vfs_error)?;
@@ -131,6 +135,7 @@ pub(crate) fn new_from_handle_with_kind_readonly(
         Some(permissions),
     )?;
     filesystem.set_readonly(readonly || filesystem.is_readonly())?;
+    publication.track(&filesystem);
     let mut registry = NATIVE_FILESYSTEMS.lock();
     registry.push(NativeFilesystem {
         device,

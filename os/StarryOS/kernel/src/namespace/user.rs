@@ -92,4 +92,77 @@ impl UserNamespace {
     pub(crate) const fn owner_uid(&self) -> u32 {
         self.owner_uid
     }
+
+}
+
+/// Linux `ns_capable()` for the subset of namespace-scoped checks this kernel
+/// implements.
+///
+/// Capability sets are still tracked globally, so the effective bit must be
+/// present. The capability scope follows the target namespace upward, matching
+/// Linux `cap_capable`: a caller in a descendant user namespace cannot borrow
+/// capabilities for an ancestor namespace, while the target's owner namespace
+/// or an owning child relationship can grant them.
+pub(crate) fn ns_capable(
+    target: &Arc<RawSpinLock<UserNamespace>>,
+    caller: &Arc<RawSpinLock<UserNamespace>>,
+    cred: &crate::task::Cred,
+    cap: u32,
+) -> bool {
+    if !cred.has_cap(cap) {
+        return false;
+    }
+    let mut current = Some(target.clone());
+    while let Some(namespace) = current {
+        if Arc::ptr_eq(&namespace, caller) {
+            return true;
+        }
+        let guard = namespace.lock_irqsave();
+        if guard.level == 0 {
+            return false;
+        }
+        let parent = guard.parent();
+        if let Some(parent) = &parent
+            && Arc::ptr_eq(parent, caller)
+        {
+            return guard.owner_uid() == cred.euid;
+        }
+        current = parent;
+    }
+    false
+}
+
+#[cfg(all(test, not(axtest)))]
+mod tests {
+    use super::*;
+    use crate::task::Cred;
+
+    fn child(parent: &Arc<RawSpinLock<UserNamespace>>, owner_uid: u32) -> Arc<RawSpinLock<UserNamespace>> {
+        Arc::new(RawSpinLock::new(
+            UserNamespace::new_child(parent.clone(), owner_uid).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn capability_scope_follows_the_target_namespace() {
+        let root = Arc::new(RawSpinLock::new(UserNamespace::new_root()));
+        let owner = child(&root, 0);
+        let descendant = child(&owner, 0);
+        let cred = Cred::root();
+        let cap = linux_raw_sys::general::CAP_SYS_BOOT;
+
+        assert!(ns_capable(&owner, &owner, &cred, cap));
+        assert!(ns_capable(&owner, &root, &cred, cap));
+        assert!(!ns_capable(&owner, &descendant, &cred, cap));
+        assert!(ns_capable(&descendant, &owner, &cred, cap));
+        assert!(ns_capable(&descendant, &root, &cred, cap));
+
+        let mut unprivileged = Cred::root();
+        unprivileged.cap_effective = 0;
+        assert!(!ns_capable(&owner, &owner, &unprivileged, cap));
+
+        let mut different_owner = Cred::root();
+        different_owner.euid = 1000;
+        assert!(!ns_capable(&owner, &root, &different_owner, cap));
+    }
 }

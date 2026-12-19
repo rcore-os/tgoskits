@@ -9,6 +9,7 @@ features = [
   "ax-driver/virtio-socket",
   "ax-driver/xhci-pci",
   "ax-runtime/tls",
+  "kexec",
 ]
 max_cpu_num = 4
 log = "Warn"

@@ -12,6 +12,7 @@ use crate::{
     StarryError, StarryResult,
     file::{FD_TABLE, PidFd, PreparedFileDescriptor, prepare_file_like},
     mm::{MmHandle, VmMutPtr, copy_from_kernel},
+    namespace::UserNamespace,
     sync::RawSpinLock,
     task::{
         PidIdentity, PidReservation, PidReservationKind, ProcessData, ProcessDataInit,
@@ -292,10 +293,25 @@ impl CloneArgs {
         };
 
         let parent_pid_ns = curr_thread.active_pid_namespace();
+        // Prepare the user namespace before the PID namespace so
+        // `NEWUSER|NEWPID` binds the new PID namespace to the namespace that
+        // owns it, not to the caller's previous user namespace.
+        let caller_user_ns = old_proc_data.nsproxy.lock_irqsave().user_ns.clone();
+        let new_user_ns = if flags.contains(CloneFlags::NEWUSER) {
+            Some(Arc::new(RawSpinLock::new(UserNamespace::new_child(
+                caller_user_ns.clone(),
+                curr_thread.cred().euid,
+            )?)))
+        } else {
+            None
+        };
         let target_pid_ns = if flags.contains(CloneFlags::THREAD) {
             parent_pid_ns.clone()
         } else if flags.contains(CloneFlags::NEWPID) {
-            crate::namespace::PidNamespace::new_child(parent_pid_ns.clone())
+            let owner = new_user_ns
+                .clone()
+                .unwrap_or_else(|| caller_user_ns.clone());
+            crate::namespace::PidNamespace::new_child_with_owner(parent_pid_ns.clone(), owner)
         } else {
             old_proc_data
                 .nsproxy
@@ -360,8 +376,8 @@ impl CloneArgs {
             if flags.contains(CloneFlags::NEWNET) {
                 nsproxy.unshare_net();
             }
-            if flags.contains(CloneFlags::NEWUSER) {
-                nsproxy.unshare_user(curr_thread.cred().euid)?;
+            if let Some(owner) = new_user_ns.clone() {
+                nsproxy.set_ns_user(owner);
             }
             if flags.contains(CloneFlags::NEWCGROUP) {
                 nsproxy.unshare_cgroup(child_cgroup.clone());

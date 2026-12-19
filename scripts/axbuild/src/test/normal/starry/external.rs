@@ -110,7 +110,10 @@ impl Starry {
             println!("  fixed elf: {}", fixed.path.display());
         }
 
-        let run_result = self.app.run_qemu_with_axtest_coverage(&cargo, qemu).await;
+        let run_result = self
+            .app
+            .run_qemu_with_axtest_coverage(&cargo, qemu, Some(&external.qemu_config))
+            .await;
         drop(staging);
 
         let immutable_result = fixed_elf

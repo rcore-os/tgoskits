@@ -6,7 +6,7 @@ use std::{
 use anyhow::Context;
 
 use super::{
-    hash::case_asset_cache_key,
+    hash::{case_asset_cache_key, with_host_assets},
     layout::next_case_run_id,
     types::{CaseAssetConfig, CaseAssetLayout, CasePipeline, TestQemuCase},
 };
@@ -21,6 +21,11 @@ pub(super) fn rootfs_cache_image_path(
     config: &CaseAssetConfig,
 ) -> anyhow::Result<PathBuf> {
     let key = case_asset_cache_key(arch, target, pipeline, case, shared_rootfs, config)?;
+    let key = if pipeline == CasePipeline::C && layout.host_assets_dir().try_exists()? {
+        with_host_assets(&key, &layout.host_assets_dir())?
+    } else {
+        key
+    };
     Ok(layout.rootfs_cache_dir.join(format!("{key}.img")))
 }
 

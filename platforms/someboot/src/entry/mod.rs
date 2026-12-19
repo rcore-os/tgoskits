@@ -60,6 +60,12 @@ pub(crate) fn prepare_primary(params: PrimaryCpuInitInfo, uefi_seed: Option<[u8;
 }
 
 pub(crate) fn direct_plan() -> PrimaryBootPlan {
+    if let Some(record) = crate::kexec::record() {
+        // The inherited map already owns the RAM and archive. Passing no FDT
+        // inventory skips stale /chosen data but still enforces DTB no-map pages.
+        crate::kexec::init_memory_map(record);
+        return plan_from_inventory(crate::source::BootSource::Direct, None);
+    }
     crate::fdt::append_fdt_ram();
     plan_from_inventory(crate::source::BootSource::Direct, crate::fdt::fdt_base())
 }
