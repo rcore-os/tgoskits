@@ -557,6 +557,17 @@ pub(super) struct EpollInner {
     notify_next: AtomicPtr<EpollInner>,
 }
 
+/// Outcome of appending an interest to the ready queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadyEnqueue {
+    /// The interest was appended to the ready queue.
+    Enqueued,
+    /// The interest was already queued, so nothing changed.
+    AlreadyQueued,
+    /// The queue had no capacity left, so `overflow_ready` was set instead.
+    Overflow,
+}
+
 impl Default for EpollInner {
     fn default() -> Self {
         Self {
@@ -589,8 +600,9 @@ impl EpollInner {
     /// stays in the ready queue. An entry that is no longer ready (or whose
     /// target is gone or disabled) is dropped from the queue here, matching
     /// Linux' `__ep_eventpoll_poll()` recheck: keeping its `in_ready_queue`
-    /// set would suppress the next legitimate wakeup. The waker is re-armed
-    /// and rechecked so readiness that arrives concurrently is not lost.
+    /// set would suppress the next legitimate wakeup. The recheck re-arms
+    /// context-independent sources and leaves signalfd registrations to the
+    /// waiting thread that owns them.
     pub(super) fn has_ready_events(self: &Arc<Self>) -> bool {
         if self.overflow_ready.load(Ordering::Acquire) {
             return true;
@@ -633,10 +645,32 @@ impl EpollInner {
             // `in_ready_queue` happen in one `ready_queue` critical section, and
             // the flag is only cleared when a live entry was actually removed;
             // a concurrent cleaner or publisher therefore cannot leave the
-            // membership and the flag disagreeing. Then re-arm the waker and
-            // recheck so readiness arriving concurrently is published.
+            // membership and the flag disagreeing.
             self.remove_ready_entry_and_clear(&interest);
-            self.register_waker(&interest, true);
+            // The notification that queued this entry consumed its source
+            // registration, so a stale entry must be re-armed for the next
+            // readiness to be published. A signalfd interest binds its waker to
+            // the thread that waits on it, so poll(), select() and nested
+            // epoll_wait() must not rebuild it: another thread or a forked child
+            // would steal the owner's binding and lose its wakeups. The owning
+            // waiter refreshes it on its next wait, and this recheck only
+            // publishes the readiness visible in the current context, covering
+            // readiness that arrived while the entry was still linked.
+            if interest.signalfd_registration_owner.is_none() {
+                self.register_waker(&interest, true);
+            } else if interest.is_enabled()
+                && interest.key.get_file().is_some_and(|file| {
+                    !match_ready_events(file.poll(), interest.event.events).is_empty()
+                })
+            {
+                if interest.requires_owner_repoll() {
+                    if interest.request_owner_repoll() {
+                        self.defer_ready_waiters(1);
+                    }
+                } else {
+                    self.publish_ready_interest(&interest);
+                }
+            }
             if interest.is_in_queue() {
                 any_ready = true;
             }
@@ -758,20 +792,19 @@ impl EpollInner {
 
     /// Marks `interest` ready and appends it to the ready queue in one
     /// `ready_queue` critical section, so queue membership and `in_ready_queue`
-    /// can never disagree with a concurrent cleanup. Returns true only when
-    /// this call actually enqueued it.
-    fn try_enqueue_ready(&self, interest: &Arc<EpollInterest>) -> bool {
+    /// can never disagree with a concurrent cleanup.
+    fn try_enqueue_ready(&self, interest: &Arc<EpollInterest>) -> ReadyEnqueue {
         let mut queue = self.ready_queue.lock_irqsave();
         if !interest.try_mark_in_queue() {
-            return false;
+            return ReadyEnqueue::AlreadyQueued;
         }
         if queue.len() < queue.capacity() {
             queue.push_back(Arc::downgrade(interest));
-            true
+            ReadyEnqueue::Enqueued
         } else {
             interest.mark_not_in_queue();
             self.overflow_ready.store(true, Ordering::Release);
-            false
+            ReadyEnqueue::Overflow
         }
     }
 
@@ -906,7 +939,10 @@ impl EpollInner {
             let is_current = interests
                 .get(&interest.key)
                 .is_some_and(|current| Arc::ptr_eq(current, interest));
-            if !is_current || !interest.is_enabled() || !self.try_enqueue_ready(interest) {
+            if !is_current
+                || !interest.is_enabled()
+                || self.try_enqueue_ready(interest) == ReadyEnqueue::AlreadyQueued
+            {
                 0
             } else {
                 1
@@ -936,7 +972,7 @@ impl EpollInner {
             // once in context.
             if interest.requires_owner_repoll() {
                 usize::from(interest.request_owner_repoll())
-            } else if self.try_enqueue_ready(interest) {
+            } else if self.try_enqueue_ready(interest) != ReadyEnqueue::AlreadyQueued {
                 1
             } else {
                 0
@@ -1004,7 +1040,7 @@ impl EpollInner {
                     continue;
                 };
                 if !match_ready_events(file.poll(), interest.event.events).is_empty()
-                    && self.try_enqueue_ready(&interest)
+                    && self.try_enqueue_ready(&interest) != ReadyEnqueue::AlreadyQueued
                 {
                     self.wake_ready_waiters(1);
                 }
@@ -1224,6 +1260,29 @@ impl Epoll {
     #[cfg(all(test, not(axtest)))]
     pub(super) fn flush_ready_waiters_for_test(&self) {
         self.inner.flush_ready_waiters();
+    }
+
+    /// Reports how many ready-queue entries name `fd` and whether its interest
+    /// is marked as queued. The two values must always agree.
+    #[cfg(all(test, not(axtest)))]
+    pub(super) fn ready_queue_probe_for_test(&self, fd: i32) -> (usize, bool) {
+        let interest = {
+            let interests = self.inner.interests.lock_irqsave();
+            interests
+                .values()
+                .find(|interest| interest.key.fd == fd)
+                .cloned()
+        };
+        let Some(interest) = interest else {
+            return (0, false);
+        };
+        let target = Arc::downgrade(&interest);
+        let queue = self.inner.ready_queue.lock_irqsave();
+        let entries = queue
+            .iter()
+            .filter(|entry| Weak::ptr_eq(entry, &target))
+            .count();
+        (entries, interest.is_in_queue())
     }
 
     /// Removes an interest by its synthetic key, mirroring EPOLL_CTL_DEL.

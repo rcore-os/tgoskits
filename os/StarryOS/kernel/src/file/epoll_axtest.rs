@@ -1539,6 +1539,226 @@ fn closed_file_releases_its_armed_lease_for_test() -> bool {
     armed && epoll.register_waiter_wakers().is_ok() && source.live() == 0
 }
 
+/// A file whose readiness can be flipped between stale and ready while a test
+/// rechecks it, and which counts the wakers registered with it.
+#[cfg(all(test, not(axtest)))]
+struct FlappingReadyFile {
+    ready: AtomicBool,
+    stale_polls: AtomicUsize,
+    registrations: AtomicUsize,
+    poll_waiters: PollSet,
+}
+
+#[cfg(all(test, not(axtest)))]
+impl FlappingReadyFile {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ready: AtomicBool::new(false),
+            stale_polls: AtomicUsize::new(0),
+            registrations: AtomicUsize::new(0),
+            poll_waiters: PollSet::new(),
+        })
+    }
+
+    fn make_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+        unsafe { self.poll_waiters.wake(IoEvents::IN) };
+    }
+
+    fn make_stale(&self) {
+        self.ready.store(false, Ordering::Release);
+    }
+
+    /// Makes the next `count` readiness checks report the file as stale.
+    fn arm_stale_polls(&self, count: usize) {
+        self.stale_polls.store(count, Ordering::Release);
+    }
+
+    fn registration_count(&self) -> usize {
+        self.registrations.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+impl FileLike for FlappingReadyFile {
+    fn validate_write_access(&self) -> crate::StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
+    fn path(&self) -> Cow<'_, str> {
+        "axtest:[epoll-flapping-ready-file]".into()
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+impl Pollable for FlappingReadyFile {
+    fn poll(&self) -> IoEvents {
+        loop {
+            let remaining = self.stale_polls.load(Ordering::Acquire);
+            if remaining == 0 {
+                break;
+            }
+            if self
+                .stale_polls
+                .compare_exchange_weak(
+                    remaining,
+                    remaining - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return IoEvents::empty();
+            }
+        }
+        if self.ready.load(Ordering::Acquire) {
+            IoEvents::IN
+        } else {
+            IoEvents::empty()
+        }
+    }
+
+    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
+        self.registrations.fetch_add(1, Ordering::AcqRel);
+        unsafe { sink.register_shared(&self.poll_waiters, events) };
+    }
+
+    unsafe fn register_exclusive(
+        &self,
+        sink: &mut dyn ExclusiveRegistrationSink,
+        events: IoEvents,
+    ) {
+        self.registrations.fetch_add(1, Ordering::AcqRel);
+        unsafe { sink.register_exclusive(&self.poll_waiters, events) };
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+fn stale_recheck_rearms_and_republishes_for_context_free_source_for_test() -> bool {
+    let epoll = Arc::new(Epoll::new());
+    let target = FlappingReadyFile::new();
+    target.make_ready();
+    let target_file: Arc<dyn FileLike> = target.clone();
+    if epoll
+        .add_file_for_test(1, target_file, 0x61, EpollFlags::empty())
+        .is_err()
+    {
+        return false;
+    }
+    // Adding the interest registered one waker and queued it.
+    if target.registration_count() != 1 || epoll.ready_queue_probe_for_test(1) != (1, true) {
+        return false;
+    }
+
+    // The first recheck sees the stale file and the recheck after the queue
+    // removal sees it ready again, as when a writer lands in between.
+    target.arm_stale_polls(1);
+    if !epoll.inner.has_ready_events() {
+        return false;
+    }
+    // The notification that queued the entry consumed the registration, so a
+    // context-free source must be armed again for the next readiness to wake
+    // the waiter. Only signalfd, which binds its waker to the waiting thread,
+    // is excluded from this refresh and covered by the QEMU system test.
+    if target.registration_count() != 2 {
+        return false;
+    }
+    if epoll.ready_queue_probe_for_test(1) != (1, true) {
+        return false;
+    }
+    if !matches!(collect_one_event(&epoll), Ok((1, Some(0x61)))) {
+        return false;
+    }
+    // Level-triggered readiness is delivered again without a new callback.
+    if !matches!(collect_one_event(&epoll), Ok((1, Some(0x61)))) {
+        return false;
+    }
+
+    // Draining the file makes the queued entry stale; cleaning it must drop
+    // both the entry and its flag so a later wakeup can queue it again.
+    target.make_stale();
+    if epoll.inner.has_ready_events() {
+        return false;
+    }
+    if epoll.ready_queue_probe_for_test(1) != (0, false) {
+        return false;
+    }
+    target.make_ready();
+    if epoll.ready_queue_probe_for_test(1) != (1, true) {
+        return false;
+    }
+    matches!(collect_one_event(&epoll), Ok((1, Some(0x61))))
+}
+
+#[cfg(all(test, not(axtest)))]
+fn concurrent_stale_cleaners_keep_ready_queue_invariants_for_test() -> bool {
+    const ROUNDS: usize = 64;
+
+    let epoll = Arc::new(Epoll::new());
+    let target = FlappingReadyFile::new();
+    target.make_ready();
+    let target_file: Arc<dyn FileLike> = target.clone();
+    if epoll
+        .add_file_for_test(1, target_file, 0x62, EpollFlags::empty())
+        .is_err()
+    {
+        return false;
+    }
+
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let invariant_broken = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let epoll = Arc::clone(&epoll);
+        let barrier = Arc::clone(&barrier);
+        workers.push(std::thread::spawn(move || {
+            for _ in 0..ROUNDS {
+                barrier.wait();
+                let _ = epoll.inner.has_ready_events();
+                barrier.wait();
+            }
+        }));
+    }
+    {
+        let target = Arc::clone(&target);
+        let barrier = Arc::clone(&barrier);
+        workers.push(std::thread::spawn(move || {
+            for _ in 0..ROUNDS {
+                barrier.wait();
+                target.make_stale();
+                std::thread::yield_now();
+                target.make_ready();
+                barrier.wait();
+            }
+        }));
+    }
+    for _ in 0..ROUNDS {
+        barrier.wait();
+        barrier.wait();
+        let (entries, flagged) = epoll.ready_queue_probe_for_test(1);
+        if entries > 1 || (entries > 0) != flagged {
+            invariant_broken.store(true, Ordering::Release);
+        }
+    }
+    for worker in workers {
+        if worker.join().is_err() {
+            return false;
+        }
+    }
+    if invariant_broken.load(Ordering::Acquire) {
+        return false;
+    }
+
+    // Readiness survives the racing cleanups: the interest is queued, delivers
+    // exactly one event, and level-triggered delivery repeats.
+    target.make_ready();
+    if epoll.ready_queue_probe_for_test(1) != (1, true) {
+        return false;
+    }
+    matches!(collect_one_event(&epoll), Ok((1, Some(0x62))))
+        && matches!(collect_one_event(&epoll), Ok((1, Some(0x62))))
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(all(test, axtest))]
@@ -1658,5 +1878,17 @@ mod tests {
     #[test]
     fn closed_file_releases_its_armed_lease() {
         assert!(super::closed_file_releases_its_armed_lease_for_test());
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    #[test]
+    fn stale_recheck_rearms_and_republishes_for_context_free_source() {
+        assert!(super::stale_recheck_rearms_and_republishes_for_context_free_source_for_test());
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    #[test]
+    fn concurrent_stale_cleaners_keep_ready_queue_invariants() {
+        assert!(super::concurrent_stale_cleaners_keep_ready_queue_invariants_for_test());
     }
 }
