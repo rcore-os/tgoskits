@@ -17,6 +17,48 @@ pub(super) fn grouped_c_subcase_source_dir(subcase: &TestQemuSubcase) -> PathBuf
     }
 }
 
+/// Run the optional host hook once per top-level CMake project, including on cache hits.
+pub(crate) fn prepare_host_assets(
+    pipeline: case_assets::CasePipeline,
+    case: &TestQemuCase,
+    arch: &str,
+    target: &str,
+    run_dir: &Path,
+) -> anyhow::Result<Option<PathBuf>> {
+    use case_assets::CasePipeline;
+
+    let source = match pipeline {
+        CasePipeline::C => case_c_source_dir(case),
+        CasePipeline::Grouped if grouped_c_root_project_path(case).is_file() => {
+            case.case_dir.clone()
+        }
+        _ => return Ok(None),
+    };
+    let script = source.join("prepare-host.sh");
+    match fs::symlink_metadata(&script) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => ensure!(
+            result
+                .with_context(|| format!("failed to inspect {}", script.display()))?
+                .is_file(),
+            "expected a regular host script: {}",
+            script.display()
+        ),
+    }
+
+    let assets = std::path::absolute(run_dir.join("host-assets"))?;
+    fs::create_dir(&assets).with_context(|| format!("failed to create {}", assets.display()))?;
+    Command::new("sh")
+        .arg("./prepare-host.sh")
+        .current_dir(source)
+        .env("AX_ARCH", arch)
+        .env("AX_TARGET", target)
+        .env("AXBUILD_HOST_ASSETS", &assets)
+        .exec()
+        .with_context(|| format!("failed to run {} for {target}", script.display()))?;
+    Ok(Some(assets))
+}
+
 /// Returns the optional prebuild script path for a C-based QEMU case.
 pub(crate) fn case_prebuild_script_path(case: &TestQemuCase) -> PathBuf {
     case_c_source_dir(case).join(CASE_PREBUILD_SCRIPT_NAME)

@@ -110,6 +110,46 @@ fn case_asset_cache_key_with_lookup(
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Hash exactly the staged inputs, not the unique run path or modification times.
+pub(super) fn with_host_assets(base_key: &str, root: &Path) -> anyhow::Result<String> {
+    let mut hasher = Sha256::new();
+    hash_token(&mut hasher, "host-assets-v1");
+    hash_token(&mut hasher, base_key);
+    let mut populated = false;
+    for entry in WalkDir::new(root)
+        .follow_root_links(false)
+        .sort_by_file_name()
+    {
+        let entry = entry.with_context(|| format!("failed to walk {}", root.display()))?;
+        let path = entry.path();
+        let relative = path.strip_prefix(root)?.as_os_str().as_encoded_bytes();
+        hasher.update(relative.len().to_le_bytes());
+        hasher.update(relative);
+        if entry.file_type().is_dir() {
+            hash_token(&mut hasher, "dir");
+            continue;
+        }
+        anyhow::ensure!(
+            entry.depth() > 0 && entry.file_type().is_file(),
+            "expected a regular host asset inside {}: {}",
+            root.display(),
+            path.display()
+        );
+        hash_token(&mut hasher, "file");
+        let metadata = entry.metadata()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            hasher.update((metadata.permissions().mode() & 0o777).to_le_bytes());
+        }
+        hasher.update(metadata.len().to_le_bytes());
+        hash_file(&mut hasher, path)?;
+        populated = true;
+    }
+    anyhow::ensure!(populated, "no host assets prepared in {}", root.display());
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 fn hash_grouped_execution(hasher: &mut Sha256, execution: &GroupedCaseExecution) {
     match execution {
         GroupedCaseExecution::GuestInit(config) => {
