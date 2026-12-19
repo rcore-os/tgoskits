@@ -280,9 +280,8 @@ fn handle_smc64_exception(ctx: &mut TrapFrame) -> ArmVcpuResult<ArmVmExit> {
     }
 
     // SCMI remains available for guest-owned peripheral clocks and regulators.
-    // CPU clock and OPP bindings are removed from the derived guest FDT, so a
-    // normal guest cpufreq driver has no host CPU control surface while device
-    // drivers can still use the shared firmware service they require.
+    // Only the native DVFS owner keeps CPU clock and OPP bindings in the
+    // derived guest FDT. Peripheral drivers still need the shared service.
     // The args are from lower EL, so it is safe to call the ATF.
     (ctx.gpr[0], ctx.gpr[1], ctx.gpr[2], ctx.gpr[3]) =
         unsafe { super::smc::smc_call(ctx.gpr[0], ctx.gpr[1], ctx.gpr[2], ctx.gpr[3]) };

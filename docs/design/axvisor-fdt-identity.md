@@ -30,7 +30,14 @@ ITS 允许多实例。`its::install_registers()` 先按 profile 路径绑定；�
 
 宿主 CPU 的硬件身份以 `reg` 为准，节点名称只用于定位。`tree::cpu_reg_address()` 为默认亲和解析、`need_cpu_node()` 过滤及 `ensure_guest_cpu_nodes()` 补齐提供同一解释，避免把固件的 `cpu@10` 标签误当成硬件编号 `0x10`，或者为已有的硬件线程重复生成 CPU 节点。若补齐的虚拟 CPU 与已保留的 CPU 节点路径同名，生成器会拒绝该配置并报告冲突路径。配置仍使用硬件线程标识，再由运行时拓扑转换为宿主逻辑 CPU；显式 `phys_cpu_sets` 的客户机身份与宿主亲和分离规则保持不变。
 
-这一限制作用于显式 DTB 的 CPU 替换路径。宿主完整派生设备树的 `create_guest_fdt()` 也会删除选中 CPU 上的 OPP、时钟、供电、PVTM、NVMEM 和 thermal cooling 绑定；Axvisor 继续转发 SCMI mailbox，以便客户机使用分配设备所需的时钟和供电服务。由于客户机 CPU 节点不再引用宿主 CPU 的 SCMI clock、OPP 和 regulator，标准 cpufreq 驱动没有宿主 CPU 调频入口，不会成为 CPU 电源轨的第二个所有者。本次不新增独立客户机直通设备的任意路径或 GPA 重定位配置；既有直通资源映射仍需遵循已有配置契约，不能把本次身份修复解释为该能力已经可用。
+上述规则适用于显式 DTB 的 CPU 替换路径。AxVisor 继续转发 SCMI mailbox，供客户机使用已分配外设所需的时钟和供电服务。
+
+#### 客户机原生 CPU DVFS
+
+由宿主派生 DTB 时，只有宿主未启用调频且直通客户机通过原生物理 CPU 标识选中了带 OPP 的 CPU，
+才保留 CPU 时钟、OPP、供电、PVTM、NVMEM 和温控绑定。其他情况移除这些属性。
+CPU idle-state 和缓存引用始终移除。实例注册时检查原生调频权限互斥，销毁实例后释放。
+详见[客户机配置中的 CPU 调频](../docs/architecture/axvisor/guest-configuration.md#cpu-调频)。
 
 ### 2.2 失败与验证
 

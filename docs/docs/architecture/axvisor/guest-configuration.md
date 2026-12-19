@@ -92,6 +92,20 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 
 默认 `console0` 模拟宿主调试串口的型号、地址、中断和固件身份：AArch64/RISC-V 从宿主 FDT 中选定的控制台读取，x86/LoongArch 从 ACPI SPCR 读取。没有选定串口时使用 machine profile 的固定资源；已经选定但描述无效时直接报错。镜像需要固定串口地址时，可在 `[[devices.virtual]]` 的串口 model 下指定 `address`。例如 Orange Pi 5 Plus 上使用 QEMU PL011 地址的 Linux 客户机配置 `model = "pl011-mmio"` 和 `address = 0x09000000`；此时串口地址优先于宿主，中断自动分配，固件描述使用最终资源。
 
+#### CPU 调频
+
+AxVisor 自动决定是否向客户机提供原生 CPU 调频能力，无需在 TOML 中指定归属。
+宿主编入调频驱动或已注册调频设备时，派生设备树会移除 CPU 调频绑定，客户机仍可正常启动。
+宿主驱动初始化失败时也不会自动交出控制权。
+
+宿主未启用调频时，`guest_type = "passthrough"` 的客户机使用宿主派生的 DTB、
+通过 `phys_cpu_ids` 直接绑定物理 CPU，且所选 CPU 有原生 OPP 绑定时，自动保留调频能力。
+显式指定 `phys_cpu_sets` 或提供独立 DTB 的客户机不参与此分配。
+
+同一时间只允许一个实例占用原生调频权限。若第二个实例也符合条件，创建时会报告资源冲突。
+停止实例不会释放权限，销毁实例后才能重新分配。调频会影响同一物理频域的宿主和其他客户机，
+应仅将相关硬件直通给可信客户机。
+
 ### 3.2 `kernel`
 
 `VMKernelConfig` 覆盖入口地址、镜像来源、固件输入和内存描述，是三个表中字段最多的一段。其中多数地址字段在 boot prepare 阶段还会按架构和镜像格式调整，因此配置值是初始输入，不等于最终的加载布局。
@@ -112,6 +126,8 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 | `ramdisk_load_addr` | 非负整数或省略 | `None` | ramdisk 加载 GPA |
 | `cmdline` | 字符串或省略 | `None` | 客户机内核命令行；x86 Linux direct boot 要求提供，不承载宿主 `axvisor.vm_start` 选择器 |
 | `memory_regions` | 四元数组列表 | 空列表 | 客户机内存描述，格式为 `[gpa, size, flags, map_type]` |
+
+生成客户机设备树时，AxVisor 保留 `[kernel].cmdline` 中显式指定的根分区挂载模式（`ro` 或 `rw`）。省略 `cmdline` 并沿用设备树中已有的 `/chosen/bootargs` 时，仍按原有规则将 `ro` 改为 `rw`。
 
 `configured_memory_region_count` 是 `VMKernelConfig` 的运行时辅助字段，带有 `#[serde(skip)]`，不属于 TOML schema。至少一段可用内存、2 MiB 布局对齐、镜像落点等检查发生在 memory/boot prepare；因此 TOML 能解析不代表镜像和内存布局一定可执行。
 
