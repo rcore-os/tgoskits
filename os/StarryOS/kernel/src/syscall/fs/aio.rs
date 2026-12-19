@@ -795,11 +795,13 @@ fn wait_tty_read<T>(
 /// segments (the AIO worker runs on a kernel thread without the submitter's
 /// `UserTaskRef`).
 ///
-/// Copies are probed one page at a time under one address-space lock, so a
-/// copy fault stops the transfer at the fault point and the copied prefix is
-/// reported as a short write — the tty read path then commits only the
-/// delivered prefix, exactly like the synchronous `copy_to_iter` flow. A
-/// fault before the first byte of a write is `BadAddress`.
+/// Copies are probed one page at a time under one address-space lock.
+/// [`ax_io::Write::write`] follows the all-or-error discipline (the
+/// accepted range copies in full or fails with `BadAddress`), while
+/// [`crate::file::WriteBuf::write_partial`] reports the delivered prefix —
+/// the tty read path commits only those bytes, exactly like the
+/// synchronous `copy_to_iter` flow.  A fault before the first byte is
+/// `BadAddress` either way.
 struct AioUserDst<'a> {
     aspace: &'a MmPin,
     segments: &'a [UserSegment],
