@@ -720,6 +720,30 @@ int main(void)
         }
     }
 
+    // 8b. The pty master's zero-length read must return 0 immediately, like
+    //     Linux's n_tty_read: with nr == 0 the wait loop never starts.  The
+    //     master reads through the raw take/commit path, which used to reject
+    //     an empty destination with EINVAL instead of completing with 0.
+    drain();
+    {
+        char dummy[1];
+        struct iovec iov = { .iov_base = dummy, .iov_len = 0 };
+        ssize_t ret = read(master_fd, dummy, 0);
+        check("master_zero_length_read_returns_zero", ret == 0,
+              "read(master, buf, 0) must return 0");
+        ret = readv(master_fd, &iov, 1);
+        check("master_zero_length_readv_returns_zero", ret == 0,
+              "readv with an empty iovec must return 0");
+        int saved = fcntl(master_fd, F_GETFL);
+        if (saved >= 0)
+            fcntl(master_fd, F_SETFL, saved | O_NONBLOCK);
+        ret = read(master_fd, dummy, 0);
+        check("master_nonblocking_zero_length_returns_zero", ret == 0,
+              "non-blocking read(master, buf, 0) must return 0");
+        if (saved >= 0)
+            fcntl(master_fd, F_SETFL, saved);
+    }
+
     // 9. VMIN=3 VTIME=9 (900ms): VTIME is an inter-byte timer, so every new
     //    byte restarts the window.  The third byte arrives more than one
     //    VTIME after the first, but only 500ms after the second, so a correct
