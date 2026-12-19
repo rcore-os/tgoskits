@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.3](https://github.com/rcore-os/tgoskits/compare/nvme-driver-v0.8.2...nvme-driver-v0.8.3) - 2026-12-19
+
+### Added
+
+- *(ax-fs-ng)* support boot-time root growth with exclusive block access ([#2706](https://github.com/rcore-os/tgoskits/pull/2706))
+
+### Fixed
+
+- *(nvme-driver)* decode namespace formats and enforce transfer limits ([#2565](https://github.com/rcore-os/tgoskits/pull/2565))
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+
 ## [0.8.2](https://github.com/rcore-os/tgoskits/compare/nvme-driver-v0.8.1...nvme-driver-v0.8.2) - 2026-09-09
 
 ### Other
