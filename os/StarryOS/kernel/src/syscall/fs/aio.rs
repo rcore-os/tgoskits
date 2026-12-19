@@ -814,7 +814,34 @@ impl AioUserDst<'_> {
 }
 
 impl ax_io::Write for AioUserDst<'_> {
+    /// Writes bytes into the submitted segments with Linux's all-or-error
+    /// copy discipline: the whole `min(remaining_mut(), buf.len())` range
+    /// reaches user memory or the call fails with `BadAddress`.  Stream-like
+    /// readers that must commit the delivered prefix use
+    /// [`crate::file::WriteBuf::write_partial`].
     fn write(&mut self, buf: &[u8]) -> ax_io::Result<usize> {
+        self.write_impl(buf, false)
+    }
+
+    fn flush(&mut self) -> ax_io::Result {
+        Ok(())
+    }
+}
+
+impl crate::file::WriteBuf for AioUserDst<'_> {
+    /// Writes bytes stopping at the first page-granular access fault and
+    /// reports the prefix that reached user memory as a short write.  A
+    /// fault before the first byte is `BadAddress`.
+    fn write_partial(&mut self, buf: &[u8]) -> ax_io::Result<usize> {
+        self.write_impl(buf, true)
+    }
+}
+
+impl AioUserDst<'_> {
+    /// Shared copy loop.  `partial` selects the fault policy: `true` returns
+    /// the copied prefix as a short write, `false` fails the whole copy with
+    /// `BadAddress`.
+    fn write_impl(&mut self, buf: &[u8], partial: bool) -> ax_io::Result<usize> {
         let mut guard = self.aspace.lock();
         let mut count = 0usize;
         let mut seg_start = 0usize;
@@ -833,10 +860,10 @@ impl ax_io::Write for AioUserDst<'_> {
                 let page_room = PAGE_SIZE_4K - (addr.as_usize() & (PAGE_SIZE_4K - 1));
                 let len = page_room.min(segment.len - pos).min(buf.len() - count);
                 if !guard.can_access_range(addr, len, MappingFlags::WRITE) {
-                    return if count == 0 {
-                        Err(ax_io::IoError::BadAddress)
-                    } else {
+                    return if partial && count > 0 {
                         Ok(count)
+                    } else {
+                        Err(ax_io::IoError::BadAddress)
                     };
                 }
                 guard
@@ -852,10 +879,6 @@ impl ax_io::Write for AioUserDst<'_> {
         }
         self.offset += count;
         Ok(count)
-    }
-
-    fn flush(&mut self) -> ax_io::Result {
-        Ok(())
     }
 }
 

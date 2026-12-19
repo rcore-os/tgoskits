@@ -11,7 +11,7 @@ use ax_fs_ng::{
     file::FileCursor,
     vfs::{FileBackend, FileFlags, FsContext, ResolveFlags},
 };
-use ax_io::{IoBufMut, Write};
+use ax_io::IoBufMut;
 use axfs_ng_vfs::{
     DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, NodeFlags, NodeType,
     PinnedLocation, VfsResult,
@@ -413,7 +413,7 @@ impl File {
     /// read follows the line-discipline `VMIN`/`VTIME` rules. Synchronous
     /// `pread64`/`preadv` apply the `FMODE_PREAD` capability gate separately
     /// through [`File::check_positional_read`] before importing user buffers.
-    pub fn read_at<W: Write + IoBufMut>(&self, mut dst: W, offset: u64) -> StarryResult<usize> {
+    pub fn read_at<W: crate::file::WriteBuf>(&self, mut dst: W, offset: u64) -> StarryResult<usize> {
         if self.is_tty() {
             FileLike::read(self, &mut dst)
         } else {
@@ -479,7 +479,7 @@ impl File {
                 // again at its stream position: Linux's do_tty_read advances
                 // the read buffer only past the bytes copy_to_iter actually
                 // copied.
-                match dst.write(&buf[..taken]) {
+                match dst.write_partial(&buf[..taken]) {
                     Ok(copied) => {
                         device.driver.commit_tty_bytes(take_id, copied);
                         Ok(TtyChunk {
@@ -522,7 +522,7 @@ impl File {
             return Ok(None);
         };
         let (taken, take_id) = read.map_err(StarryError::from)?;
-        match dst.write(&buf[..taken]) {
+        match dst.write_partial(&buf[..taken]) {
             Ok(copied) => {
                 device.driver.commit_tty_bytes(take_id, copied);
                 Ok(Some(TtyChunk {

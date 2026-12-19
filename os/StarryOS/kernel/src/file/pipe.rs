@@ -1362,7 +1362,18 @@ impl FileLike for Pipe {
                         let (left, right) = state.buffer.as_slices();
                         let mut count = dst.write(left)?;
                         if count >= left.len() {
-                            count += dst.write(right)?;
+                            match dst.write(right) {
+                                Ok(more) => count += more,
+                                // Linux's pipe_read (fs/pipe.c) breaks out of
+                                // its copy loop when a segment faults after an
+                                // earlier segment was delivered, returning the
+                                // delivered prefix as a short read while the
+                                // faulting segment stays in the stream. Only a
+                                // zero-progress fault reports EFAULT (already
+                                // propagated by the `?` above).
+                                Err(error) if count == 0 => return Err(error.into()),
+                                Err(_) => {}
+                            }
                         }
                         unsafe { state.buffer.advance_read_index(count) };
                         state.consume(count);

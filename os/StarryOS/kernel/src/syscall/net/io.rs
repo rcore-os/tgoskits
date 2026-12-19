@@ -315,7 +315,7 @@ fn resolve_recv_target(fd: i32) -> StarryResult<RecvTarget> {
 fn recv_impl(
     current: &UserTaskRef,
     target: &RecvTarget,
-    mut dst: impl Write + IoBufMut,
+    mut dst: impl crate::file::WriteBuf,
     flags: u32,
     name: Option<RecvName>,
     mut cmsg_builder: Option<CMsgBuilder<'_, '_>>,
