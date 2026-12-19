@@ -203,9 +203,6 @@ impl StarryError {
             #[cfg(target_arch = "aarch64")]
             Self::Signal(SignalError::InvalidFrame { .. }) => Errno::EFAULT,
             Self::Signal(SignalError::NoMemory) => Errno::ENOMEM,
-            // A bad frame is force-delivered as a synchronous SIGSEGV before
-            // it can reach this mapping; EFAULT is the defensive fallback.
-            Self::Signal(SignalError::BadFrame) => Errno::EFAULT,
             Self::Mm(error) => mm_errno(*error),
             Self::Vfs(error) => vfs_errno(*error),
             Self::Mapping(error) => mapping_errno(error),

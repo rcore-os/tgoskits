@@ -578,9 +578,6 @@ impl ThreadSignalManager {
             let mut restored = frame.uctx;
             #[cfg(target_arch = "aarch64")]
             {
-                // Linux `valid_native_regs` clears the architecturally
-                // reserved SPSR bits before the candidate is validated.
-                restored.sanitize_user_return_state();
                 frame.ucontext.mcontext.restore(&mut restored)?;
             }
             #[cfg(not(target_arch = "aarch64"))]
@@ -589,17 +586,10 @@ impl ThreadSignalManager {
         }
 
         // Keep unmaskable signals deliverable, matching `set_blocked`.
-        #[cfg(target_arch = "aarch64")]
-        {
-            let mut blocked = frame.ucontext.sigmask;
-            blocked.remove(Signo::SIGKILL);
-            blocked.remove(Signo::SIGSTOP);
-            *self.blocked.lock_irqsave() = blocked;
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
-        }
+        let mut blocked = frame.ucontext.sigmask;
+        blocked.remove(Signo::SIGKILL);
+        blocked.remove(Signo::SIGSTOP);
+        *self.blocked.lock_irqsave() = blocked;
         if frame.used_sigaltstack != 0 {
             self.leave_stack();
         }

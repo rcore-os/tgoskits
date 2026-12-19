@@ -393,6 +393,22 @@ static void onstack_handler(int sig)
     clobber_with(pattern_e, 0x01000000u, 0x0u);
 }
 
+/* Writes the unmaskable SIGKILL/SIGSTOP straight into the frame's sigmask
+ * (sigprocmask can never set them), so only the sigreturn commit path can
+ * drop them again. */
+static void mask_tamper_handler(int sig, siginfo_t *info, void *uctx)
+{
+    (void)sig;
+    (void)info;
+    struct t_ucontext *uc = (struct t_ucontext *)uctx;
+    if (sigemptyset(&uc->uc_sigmask) != 0 ||
+        sigaddset(&uc->uc_sigmask, SIGUSR2) != 0 ||
+        sigaddset(&uc->uc_sigmask, SIGKILL) != 0 ||
+        sigaddset(&uc->uc_sigmask, SIGSTOP) != 0)
+        _exit(93);
+    handler_ran = 1;
+}
+
 /* ---- malformed-record children ---- */
 
 enum corrupt_mode {
@@ -820,6 +836,38 @@ int main(int argc, char **argv)
                    "(child status=0x%x); enforcement verified on StarryOS\n",
                    (unsigned)res0);
         }
+    }
+
+    /* 9. sigreturn commits the frame's sigmask but strips SIGKILL/SIGSTOP,
+     *    matching `set_blocked` and Linux `set_current_blocked` on every
+     *    architecture. The handler planted the unmaskable bits directly in
+     *    the frame, so the restore path is what must drop them. */
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = mask_tamper_handler;
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        CHECK_RET(sigaction(SIGUSR1, &sa, NULL), 0,
+                  "mask-tamper handler installed");
+
+        sigset_t orig_mask;
+        sigprocmask(SIG_SETMASK, NULL, &orig_mask);
+
+        handler_ran = 0;
+        raise(SIGUSR1);
+        CHECK(handler_ran == 1, "mask-tamper handler ran");
+
+        sigset_t now;
+        sigprocmask(SIG_SETMASK, NULL, &now);
+        CHECK(sigismember(&now, SIGUSR2),
+              "sigreturn applies the frame sigmask (SIGUSR2 blocked)");
+        CHECK(!sigismember(&now, SIGKILL),
+              "sigreturn strips SIGKILL from the restored mask");
+        CHECK(!sigismember(&now, SIGSTOP),
+              "sigreturn strips SIGSTOP from the restored mask");
+
+        sigprocmask(SIG_SETMASK, &orig_mask, NULL);
     }
 
     TEST_DONE();
