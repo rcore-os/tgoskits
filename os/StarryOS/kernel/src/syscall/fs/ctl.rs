@@ -355,9 +355,7 @@ pub fn sys_mkdirat(
         dirfd
     };
     let created = fs_snapshot(resolve_dirfd)?.create_dir(&path, mode, uid, gid, cred.as_ref())?;
-    if let Ok(path) = created.absolute_path() {
-        crate::file::inotify::notify_create_path(path.as_str(), true);
-    }
+    crate::file::inotify::notify_create_location(&created, true);
     Ok(0)
 }
 
@@ -620,15 +618,21 @@ pub fn sys_unlinkat(
         dirfd
     };
     let is_dir = flags & AT_REMOVEDIR as i32 != 0;
-    let (outcome, spelling) = fs_snapshot(resolve_dirfd)?.remove_path_with_effect(
+    let mut removed = None;
+    let outcome = fs_snapshot(resolve_dirfd)?.remove_path_with_observer(
         Path::new(&path),
         is_dir,
         cred.as_ref(),
+        |entry| {
+            removed = Some(crate::file::inotify::RemovedInotifyTarget::from_location(
+                entry, is_dir,
+            ));
+        },
     )?;
     if matches!(outcome.effect, RemoveEffect::Removed)
-        && let Some(path) = spelling
+        && let Some(removed) = removed
     {
-        crate::file::inotify::notify_delete_path(path.as_str(), is_dir);
+        crate::file::inotify::notify_delete_target(&removed);
     }
     outcome.status?;
     Ok(0)
