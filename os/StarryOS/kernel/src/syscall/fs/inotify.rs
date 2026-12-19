@@ -1,4 +1,3 @@
-use alloc::string::ToString;
 use core::ffi::{c_char, c_int};
 
 use axfs_ng_vfs::{AccessPolicy, NodePermission};
@@ -10,7 +9,7 @@ use linux_raw_sys::general::{
 use crate::{
     StarryError, StarryResult,
     file::{
-        FileLike, add_file_like, get_file_like,
+        FileLike, InodeKey, add_file_like, get_file_like,
         inotify::{ALL_INOTIFY_BITS, Inotify},
         resolve_at,
     },
@@ -69,12 +68,8 @@ pub fn sys_inotify_add_watch(
     // Match Linux inotify_find_inode(): caller must have MAY_READ on the target.
     cred.check_access(&location, NodePermission::OTHER_READ)?;
 
-    let resolved_path = location
-        .absolute_path()
-        .map(|path| path.to_string())
-        .map_err(|_| StarryError::InvalidInput)?;
-
-    inotify.add_watch(resolved_path, mask).map(|wd| wd as isize)
+    let inode = InodeKey::for_location(&location);
+    inotify.add_watch(inode, mask).map(|wd| wd as isize)
 }
 
 pub fn sys_inotify_rm_watch(fd: c_int, wd: c_int) -> StarryResult<isize> {

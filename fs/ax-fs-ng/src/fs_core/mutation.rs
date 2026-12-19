@@ -58,6 +58,18 @@ impl FsContext {
         Ok((outcome, spelling))
     }
 
+    /// Reports the native removal after observing the selected entry before
+    /// mutation, even when persistence of that removal reports an error.
+    pub fn remove_path_with_observer(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        policy: &dyn AccessPolicy,
+        observe: impl FnOnce(&Location),
+    ) -> VfsResult<NamespaceOutcome<RemoveEffect>> {
+        self.remove_path(path, is_dir, policy, observe)
+    }
+
     fn remove_path(
         &self,
         path: &Path,
