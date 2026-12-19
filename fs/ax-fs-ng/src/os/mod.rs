@@ -12,7 +12,8 @@ pub use memory::{
 pub(crate) use task::{BlockNotification, BlockRuntimeOps, BlockThread, runtime_ops};
 #[cfg(feature = "vfs")]
 pub(crate) use time::monotonic_time;
-pub(crate) use time::wall_time;
+/// Returns the filesystem runtime's wall time since the Unix epoch.
+pub use time::wall_time;
 
 static SETID_EXEMPTION_CHECKER: ax_lazyinit::OnceLock<fn() -> bool> = ax_lazyinit::OnceLock::new();
 

@@ -333,7 +333,7 @@ impl File {
 impl File {
     fn node_flags(&self) -> NodeFlags {
         self.device.as_ref().map_or_else(
-            || self.inner.location().flags(),
+            || self.inner.io_flags(),
             |device| device.driver.flags(),
         )
     }

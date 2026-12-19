@@ -3,8 +3,8 @@ use core::ops::ControlFlow;
 
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, InstallEffect, Location, MountFlags,
-    NodeFlags, NodePermission, NodeType, OpenCreateKind, PinnedLocation, VfsError, VfsResult,
-    path::Path,
+    NodeFlags, NodePermission, NodeType, OpenAccess, OpenCreateKind, PinnedLocation, VfsError,
+    VfsResult, path::Path,
 };
 
 use super::{
@@ -283,17 +283,10 @@ impl OpenOptions {
             } else {
                 None
             };
-            // TODO(mivik): is this correct?
-            let regular = node_type == NodeType::RegularFile;
-            let node_flags = loc.flags();
-            let cache = regular
-                && !self.path
-                && (node_flags.contains(NodeFlags::ALWAYS_CACHE)
-                    || (!self.direct && !node_flags.contains(NodeFlags::NON_CACHEABLE)));
-            let backend = if cache {
-                FileBackend::new_cached(loc)?
-            } else {
+            let backend = if self.path || node_type != NodeType::RegularFile {
                 FileBackend::new_direct(loc)
+            } else {
+                self.regular_backend(loc, flags)?
             };
             if self.truncate && !self.path && node_type == NodeType::RegularFile {
                 let preserve_privs = crate::os::current_has_setid_exemption();
@@ -313,6 +306,31 @@ impl OpenOptions {
             }
             OpenResult::File(file)
         })
+    }
+
+    // The caller has admitted this exact object and acquired any writer
+    // lease. Run the factory before truncation, outside namespace guards.
+    fn regular_backend(&self, loc: Location, flags: FileFlags) -> VfsResult<FileBackend> {
+        let mut access = OpenAccess::empty();
+        access.set(OpenAccess::READ, flags.contains(FileFlags::READ));
+        access.set(OpenAccess::WRITE, flags.contains(FileFlags::WRITE));
+        let node_flags = loc.flags();
+        let always_cache = node_flags.contains(NodeFlags::ALWAYS_CACHE);
+        if let Some(operations) = loc.entry().as_file()?.open(access)? {
+            // A shared page cache cannot represent per-description data.
+            if always_cache || operations.inner().flags().contains(NodeFlags::ALWAYS_CACHE) {
+                return Err(VfsError::OperationNotSupported);
+            }
+            return Ok(FileBackend::OpenedRegular {
+                location: loc,
+                operations,
+            });
+        }
+        if always_cache || (!self.direct && !node_flags.contains(NodeFlags::NON_CACHEABLE)) {
+            FileBackend::new_cached(loc)
+        } else {
+            Ok(FileBackend::new_direct(loc))
+        }
     }
 
     /// Opens a file at the given [`Location`] using these options.
