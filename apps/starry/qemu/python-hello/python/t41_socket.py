@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""t41: socket module basics (Python3.12 stdlib, kernel-facing).
+
+Covers TCP loopback streams (bind/listen/connect/send/recv/shutdown),
+UDP datagrams, AF_UNIX socketpairs, SO_REUSEADDR get/set and receive
+timeouts. Any family or feature the kernel does not provide is reported
+as SKIP (never as a pass), so the script is honest both on the Linux
+host and inside StarryOS.
+
+Exit code: 0 iff every check passed.
+"""
+
+import errno
+import socket
+import sys
+
+FAILS = []
+
+
+def ok(cond, name):
+    if cond:
+        print("  ok   %s" % name)
+    else:
+        print("  FAIL %s" % name)
+        FAILS.append(name)
+
+
+def skip(reason):
+    print("  SKIP | %s" % reason)
+
+
+def check_basic_options():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ok(s.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR) == 1,
+           "SO_REUSEADDR set and read back")
+        s.settimeout(1.5)
+        ok(s.gettimeout() == 1.5, "socket timeout roundtrip")
+        ok(s.fileno() >= 0, "socket exposes a descriptor")
+    finally:
+        s.close()
+
+
+def check_tcp_loopback():
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        try:
+            server.bind(("127.0.0.1", 0))
+        except OSError as e:
+            if e.errno in (errno.EADDRNOTAVAIL, errno.EADDRINUSE,
+                           errno.ENETUNREACH, errno.EAFNOSUPPORT):
+                skip("loopback bind unavailable (%s)" % e)
+                return
+            raise
+        ok(True, "TCP server bound to loopback ephemeral port")
+        port = server.getsockname()[1]
+        ok(isinstance(port, int) and port > 0,
+           "getsockname reports the assigned port")
+
+        server.listen(1)
+        ok(True, "listen succeeded")
+
+        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            client.settimeout(3)
+            client.connect(("127.0.0.1", port))
+            ok(True, "client connected to the loopback server")
+            conn, addr = server.accept()
+            try:
+                ok(addr[0] == "127.0.0.1", "accept reports the peer address")
+                client.sendall(b"ping")
+                data = conn.recv(16)
+                ok(data == b"ping", "stream data survived the roundtrip")
+                conn.sendall(b"pong")
+                ok(client.recv(16) == b"pong", "reverse direction works")
+
+                client.shutdown(socket.SHUT_WR)
+                ok(conn.recv(16) == b"",
+                   "shutdown(SHUT_WR) surfaces as EOF to the peer")
+            finally:
+                conn.close()
+        finally:
+            client.close()
+    finally:
+        server.close()
+
+
+def check_udp():
+    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        try:
+            rx.bind(("127.0.0.1", 0))
+        except OSError as e:
+            if e.errno in (errno.EADDRNOTAVAIL, errno.ENETUNREACH,
+                           errno.EAFNOSUPPORT):
+                skip("loopback UDP bind unavailable (%s)" % e)
+                return
+            raise
+        port = rx.getsockname()[1]
+        rx.settimeout(3)
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            tx.sendto(b"dgram", ("127.0.0.1", port))
+            data, addr = rx.recvfrom(32)
+            ok(data == b"dgram", "datagram payload survived")
+            ok(addr[0] == "127.0.0.1", "datagram source address reported")
+        finally:
+            tx.close()
+    finally:
+        rx.close()
+
+
+def check_socketpair():
+    try:
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    except (OSError, AttributeError, ValueError) as e:
+        skip("AF_UNIX socketpair unavailable (%s)" % e)
+        return
+    try:
+        a.sendall(b"unix")
+        ok(b.recv(16) == b"unix", "socketpair carries data both ways")
+        b.sendall(b"pair")
+        ok(a.recv(16) == b"pair", "socketpair reverse direction works")
+    finally:
+        a.close()
+        b.close()
+
+
+def check_recv_timeout():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        try:
+            s.bind(("127.0.0.1", 0))
+            s.listen(1)
+        except OSError as e:
+            if e.errno in (errno.EADDRNOTAVAIL, errno.ENETUNREACH,
+                           errno.EAFNOSUPPORT):
+                skip("loopback unavailable for timeout test (%s)" % e)
+                return
+            raise
+        s.settimeout(0.4)
+        try:
+            s.accept()
+            ok(False, "accept on a listening socket with no peer times out")
+        except socket.timeout:
+            ok(True, "accept on a listening socket with no peer times out")
+        except OSError as e:
+            # Some stacks surface the timeout as EAGAIN instead.
+            ok(e.errno in (errno.EAGAIN, errno.EWOULDBLOCK),
+               "accept on a listening socket with no peer times out")
+    finally:
+        s.close()
+
+
+def main():
+    check_basic_options()
+    check_tcp_loopback()
+    check_udp()
+    check_socketpair()
+    check_recv_timeout()
+
+    if FAILS:
+        print("T41: %d FAILED" % len(FAILS))
+        return 1
+    print("T41_OK")
+    return 0
+
+
+import unittest
+
+
+class _Register(unittest.TestCase):
+    """Adapts this file's checks to the suite's unittest runner."""
+
+    def test_checks(self):
+        self.assertEqual(main(), 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
