@@ -7,6 +7,7 @@ use core::{
 };
 
 use ax_runtime::hal::{cpu::user::UserContext, percpu::CpuPin, time::TimeValue};
+use ax_std::os::arceos::task::thread::ThreadState;
 use axpoll_set::PollSet;
 use scope_local::{ActiveScope, LocalItem, Scope};
 use starry_signal::{SignalSet, Signo, api::ThreadSignalManager};
@@ -255,8 +256,17 @@ impl ThreadSecurity {
     }
 }
 
+/// User registers retained while a thread handles its last userspace trap.
+#[derive(Clone, Copy)]
+pub(crate) struct UserTrapSnapshot {
+    pub(crate) syscall: Option<(i32, [usize; 6])>,
+    pub(crate) sp: usize,
+    pub(crate) pc: usize,
+}
+
 /// Probe, crash-dump, and PMU state observed from trap or scheduler context.
 struct ThreadTrace {
+    user_trap: RawSpinLock<Option<UserTrapSnapshot>>,
     fault_dump_signo: AtomicU8,
     kretprobe_stack:
         RawSpinLock<BoundedStack<kprobe::retprobe::RetprobeInstance, KRETPROBE_STACK_CAPACITY>>,
@@ -267,10 +277,28 @@ struct ThreadTrace {
 impl ThreadTrace {
     fn new() -> Self {
         Self {
+            user_trap: RawSpinLock::new(None),
             fault_dump_signo: AtomicU8::new(0),
             kretprobe_stack: RawSpinLock::new(BoundedStack::new()),
             #[cfg(target_arch = "aarch64")]
             perf: crate::perf::task_context::ThreadPerfContext::new(),
+        }
+    }
+}
+
+impl UserTaskRef {
+    pub(crate) fn sample_user_trap(&self, reader: &Self) -> Option<UserTrapSnapshot> {
+        let own_trap = self.id() == reader.id();
+        if !own_trap && self.state() != ThreadState::Blocked {
+            return None;
+        }
+        let snapshot = self.as_thread().trace.user_trap.lock_irqsave();
+        // Recheck after locking so the trap and blocked state describe the
+        // same kernel entry rather than two different exits from userspace.
+        if own_trap || self.state() == ThreadState::Blocked {
+            *snapshot
+        } else {
+            None
         }
     }
 }
@@ -354,6 +382,28 @@ pub struct Thread {
 }
 
 impl Thread {
+    pub(crate) fn publish_user_trap(&self, context: &UserContext, in_syscall: bool) {
+        let nr = context.sysno() as i32;
+        let syscall = (in_syscall && nr >= 0).then(|| {
+            (
+                nr,
+                [
+                    context.arg0(),
+                    context.arg1(),
+                    context.arg2(),
+                    context.arg3(),
+                    context.arg4(),
+                    context.arg5(),
+                ],
+            )
+        });
+        *self.trace.user_trap.lock_irqsave() = Some(UserTrapSnapshot {
+            syscall,
+            sp: context.sp(),
+            pc: context.ip(),
+        });
+    }
+
     /// Prepares this unpublished child's MM-release completion.
     pub(crate) fn prepare_vfork_done(&self) -> crate::StarryResult<()> {
         let poll = super::allocation::try_arc(PollSet::new())?;

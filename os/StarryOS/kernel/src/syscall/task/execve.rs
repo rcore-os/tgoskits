@@ -429,6 +429,7 @@ fn do_execve(
     ax_runtime::thread::reset_current_user_fp_state()
         .unwrap_or_else(|error| panic!("exec committed without a resettable FPU owner: {error}"));
     *uctx = UserContext::new(entry_point.as_usize(), user_stack_base, 0);
+    thr.publish_user_trap(uctx, false);
 
     debug!(
         "execve: path={} entry={:#x} sp={:#x} tp={} auxv_count={} auxv_has_ldso={}",
