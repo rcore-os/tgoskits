@@ -502,12 +502,20 @@ impl File {
     /// One raw (pty master) chunk with the same take/commit discipline as
     /// [`Self::read_tty_chunk`]: only the bytes that reached user memory are
     /// consumed and the un-delivered suffix becomes readable again at its
-    /// stream position. `taken == 0` in the result is EOF.
+    /// stream position. `taken == 0` in the result is EOF (or a zero-length
+    /// destination, which completes with 0 like Linux's `n_tty_read`).
     fn read_tty_raw_chunk(&self, dst: &mut IoDst) -> StarryResult<Option<TtyChunk>> {
         let device = self.device.as_ref().ok_or(StarryError::NotATty)?;
         let len = dst.remaining_mut().min(4096);
         if len == 0 {
-            return Err(StarryError::InvalidInput);
+            // Callers short-circuit zero-length reads first (like
+            // `read_tty_with_policy` and `read_raw_tty_aio`); an empty
+            // destination reaching the chunk is a no-op, never `InvalidInput`.
+            return Ok(Some(TtyChunk {
+                taken: 0,
+                copied: 0,
+                canonical: false,
+            }));
         }
         let mut buf = [0u8; 4096];
         let Some(read) = device.driver.read_tty_raw_at(&mut buf[..len]) else {
@@ -553,6 +561,9 @@ impl File {
 /// the pty master's twin of the `read_tty_with_policy` loop — Linux runs
 /// master and slave through the same `tty_read` read_iter copy discipline.
 pub(crate) fn read_tty_raw_stream(file: &File, dst: &mut IoDst) -> StarryResult<usize> {
+    if dst.remaining_mut() == 0 {
+        return Ok(0);
+    }
     let mut total = 0;
     loop {
         match file.read_tty_raw_chunk(dst) {
@@ -789,6 +800,15 @@ impl FileLike for File {
             return read_tty_with_policy_user(self, dst);
         }
         let raw_tty = self.is_tty() && self.tty_read_policy().is_none();
+        if raw_tty && dst.remaining_mut() == 0 {
+            // Linux completes a zero-length read with 0 without entering any
+            // wait loop (`n_tty_read`'s `while (nr)` never starts), so the
+            // raw (pty master) path must neither reject it nor wait for input
+            // readiness first. This mirrors the `count == 0` short-circuit in
+            // `read_tty_with_policy` and the `remaining_mut() == 0` one in
+            // `read_raw_tty_aio`.
+            return Ok(0);
+        }
         if likely(self.is_blocking()) && !raw_tty {
             Ok(inner.read(dst)?)
         } else {
