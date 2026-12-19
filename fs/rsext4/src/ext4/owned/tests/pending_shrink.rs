@@ -493,7 +493,7 @@ fn assert_power_loss_keeps(mount: &mut TestMount, number: InodeNumber, original:
 
 /// Mounts a copy of what has reached the device, as after a power loss: the
 /// journal replays what was committed, and nothing else survives.
-fn power_loss(mount: &mut TestMount) -> TestMount {
+pub(super) fn power_loss(mount: &mut TestMount) -> TestMount {
     let blocks = 64 * 1024 * 1024 / BLOCK;
     let mut bytes = alloc::vec![0; (blocks * BLOCK) as usize];
     mount

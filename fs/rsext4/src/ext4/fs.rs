@@ -1,7 +1,7 @@
 use ::alloc::collections::BTreeSet;
 
 use super::*;
-use crate::blockdev::TransactionCredits;
+use crate::blockdev::{ReservedJournalHandle, TransactionCredits};
 
 /// Mounted ext4 filesystem state.
 ///
@@ -95,9 +95,12 @@ impl MetadataTransactionSnapshot {
 
 #[derive(Clone, Copy)]
 pub(crate) struct GroupCounters {
-    free_blocks: u32,
     free_inodes: u32,
     used_dirs: u32,
+    /// A transaction that allocates and frees the same number of blocks
+    /// leaves the free-block count as it was, so the bitmap's own count of
+    /// changes says whether it changed.
+    block_bitmap_changes: u64,
 }
 
 impl Ext4FileSystem {
@@ -148,13 +151,38 @@ impl Ext4FileSystem {
         result
     }
 
+    /// Runs one metadata state transition and reserves credits for a later
+    /// one, under the same rules as [`Self::with_metadata_transaction`].
+    pub(crate) fn with_metadata_transaction_reservation<B: BlockIo, T>(
+        &mut self,
+        block_dev: &mut Jbd2Dev<B>,
+        credits: impl Into<TransactionCredits>,
+        reserved_credits: impl Into<TransactionCredits>,
+        operation: impl FnOnce(&mut Self, &mut Jbd2Dev<B>) -> Ext4Result<T>,
+    ) -> Ext4Result<(T, ReservedJournalHandle)> {
+        let _read_visibility = self.inodetable_cache.pause_readers();
+        let snapshot = MetadataTransactionSnapshot::capture(self);
+        let result = block_dev.with_transaction_reservation(
+            credits.into(),
+            reserved_credits.into(),
+            |block_dev| operation(self, block_dev),
+        );
+        if result.is_err() {
+            snapshot.restore(self);
+        }
+        result
+    }
+
     pub(crate) fn group_counter_snapshot(&self) -> Vec<GroupCounters> {
         self.group_descs
             .iter()
-            .map(|descriptor| GroupCounters {
-                free_blocks: descriptor.free_blocks_count(),
+            .zip(0u32..)
+            .map(|(descriptor, group)| GroupCounters {
                 free_inodes: descriptor.free_inodes_count(),
                 used_dirs: descriptor.used_dirs_count(),
+                block_bitmap_changes: self
+                    .bitmap_cache
+                    .change_count(&CacheKey::new_block(BGIndex::new(group))),
             })
             .collect()
     }
@@ -173,11 +201,12 @@ impl Ext4FileSystem {
             let descriptor = self
                 .get_group_desc(group)
                 .ok_or_else(Ext4Error::corrupted)?;
-            let free_blocks_changed = descriptor.free_blocks_count() != previous.free_blocks;
             let free_inodes_changed = descriptor.free_inodes_count() != previous.free_inodes;
             let used_dirs_changed = descriptor.used_dirs_count() != previous.used_dirs;
+            let blocks_changed = self.bitmap_cache.change_count(&CacheKey::new_block(group))
+                != previous.block_bitmap_changes;
 
-            if free_blocks_changed {
+            if blocks_changed {
                 self.bitmap_cache
                     .flush(block_dev, &CacheKey::new_block(group))?;
             }
@@ -185,11 +214,24 @@ impl Ext4FileSystem {
                 self.bitmap_cache
                     .flush(block_dev, &CacheKey::new_inode(group))?;
             }
-            if free_blocks_changed || free_inodes_changed || used_dirs_changed {
+            if blocks_changed || free_inodes_changed || used_dirs_changed {
                 self.sync_group_descriptor(block_dev, group)?;
             }
         }
         Ok(())
+    }
+
+    /// Publishes what an extent split changed besides the extent nodes: the
+    /// inode that holds the tree's root, and the allocation of the new nodes.
+    pub(crate) fn flush_split_metadata<B: BlockIo>(
+        &mut self,
+        block_dev: &mut Jbd2Dev<B>,
+        inode_num: InodeNumber,
+        before: &[GroupCounters],
+    ) -> Ext4Result<()> {
+        self.inodetable_cache.flush(block_dev, inode_num)?;
+        self.flush_changed_group_metadata(block_dev, before)?;
+        self.sync_superblock_if_dirty(block_dev)
     }
 
     /// Publishes allocation metadata for an explicit set of block groups.
