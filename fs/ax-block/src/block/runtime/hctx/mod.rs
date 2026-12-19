@@ -28,9 +28,9 @@ use super::{
 use crate::os::{BlockNotification, BlockThread, runtime_ops, sync::RawSpinLock, wall_time};
 
 #[cfg(not(test))]
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
-const REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
 const QUEUE_REGISTER_TRANSITION_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) trait HctxObserver: Send + Sync {
@@ -691,8 +691,14 @@ fn run_hctx(
     } else {
         Err(BlkError::Io)
     };
-    let queue_shutdown_error = shutdown_result.err();
-    let teardown_error = queue_shutdown_error.or(unexpected_completion.then_some(BlkError::Io));
+    // Waking a waiter with a synthetic error below does not recover DMA.
+    // A queue that omitted accepted IDs must stay alive even if it claimed
+    // success, just like a queue that explicitly failed shutdown.
+    let queue_shutdown_error = shutdown_result
+        .err()
+        .or((!pending.is_empty()).then_some(BlkError::Io));
+    let teardown_error = queue_shutdown_error
+        .or((unexpected_completion || !protocol_failed.is_empty()).then_some(BlkError::Io));
     if fatal_error.is_none() {
         fatal_error = teardown_error;
     }

@@ -107,6 +107,46 @@ impl BlockController for LateRollbackController {
     }
 }
 
+struct UnsupportedStartController {
+    fail_shutdown: bool,
+}
+
+impl DriverGeneric for UnsupportedStartController {
+    fn name(&self) -> &str {
+        "unsupported-start-controller"
+    }
+}
+
+impl BlockController for UnsupportedStartController {
+    fn device_info(&self) -> DeviceInfo {
+        test_queue_info().device
+    }
+
+    fn max_io_queues(&self) -> usize {
+        1
+    }
+
+    fn advance(&mut self, event: ControllerEvent) -> Result<ControllerUpdate, BlkError> {
+        if self.fail_shutdown
+            && matches!(
+                event,
+                ControllerEvent::QuiesceIrqs
+                    | ControllerEvent::Shutdown
+                    | ControllerEvent::Watchdog { .. }
+            )
+        {
+            return Err(BlkError::Io);
+        }
+        match event {
+            ControllerEvent::Start { .. } => Err(BlkError::NotSupported),
+            ControllerEvent::Shutdown | ControllerEvent::Watchdog { .. } => {
+                Ok(ControllerUpdate::state(ControllerState::Shutdown))
+            }
+            _ => Ok(ControllerUpdate::state(ControllerState::Ready)),
+        }
+    }
+}
+
 struct QueueTeardownController {
     start_queue: Option<Box<dyn HardwareQueue>>,
     shutdown_queue: Option<Box<dyn HardwareQueue>>,
@@ -435,6 +475,37 @@ fn teardown_shutdowns_queue_rolled_back_while_shutdown_is_queued() {
     assert!(!late_irq_registered);
     assert!(!late_queue_dropped);
     assert!(!log.lock().unwrap().contains(&"late_queue_drop"));
+}
+
+#[test]
+fn clean_device_start_failure_does_not_block_passthrough() {
+    crate::os::task::install_test_runtime_ops();
+    let runtime = BlockRuntime::from_rdif_devices([RdifBlockDevice::new_with_irqs(
+        "unsupported-start",
+        [],
+        Box::new(UnsupportedStartController {
+            fail_shutdown: false,
+        }),
+    )]);
+    assert!(runtime.can_drain());
+    assert_eq!(runtime.release_irqs_for_passthrough(), Ok(0));
+}
+
+#[test]
+fn retained_device_start_failure_blocks_passthrough() {
+    crate::os::task::install_test_runtime_ops();
+    let runtime = BlockRuntime::from_rdif_devices([RdifBlockDevice::new_with_irqs(
+        "retained-start-failure",
+        [],
+        Box::new(UnsupportedStartController {
+            fail_shutdown: true,
+        }),
+    )]);
+    assert!(!runtime.can_drain());
+    assert_eq!(
+        runtime.release_irqs_for_passthrough(),
+        Err(BlockError::Unsupported)
+    );
 }
 
 #[test]
@@ -853,6 +924,10 @@ fn partial_group_irq_enable_with_failed_synchronize_quarantines_all_owners() {
         .store(usize::MAX, Ordering::Release);
 
     assert!(runtime.devices().is_empty());
+    assert_eq!(
+        runtime.release_irqs_for_passthrough(),
+        Err(BlockError::Unsupported)
+    );
     let log = log.lock().unwrap();
     assert!(log.contains(&"irq_enable_failed"));
     assert!(!log.contains(&"irq_free"));
@@ -1061,6 +1136,14 @@ fn controller_group_enables_shared_irq_before_unmasking_sources_and_tears_down_o
     );
     assert!(log_position(&log, "irq_disable_sync") < log_position(&log, "member_shutdown"));
     assert!(log_position(&log, "member_shutdown") < log_position(&log, "group_shutdown"));
+    let controller_drop = log_position(&log, "group_controller_drop");
+    assert_eq!(
+        log[..controller_drop]
+            .iter()
+            .filter(|entry| **entry == "queue_shutdown")
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -1307,6 +1390,49 @@ fn late_hctx_failure_cannot_resurrect_a_stopped_device() {
 }
 
 #[test]
+fn terminal_controller_outlives_failed_irq_synchronization() {
+    let _registrar_guard = lock_test_irq_registrar();
+    crate::os::task::install_test_runtime_ops();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    configure_test_irq_registrar(Arc::clone(&log));
+    let handle = DeviceRef::start(RdifBlockDevice::new_with_irqs(
+        "terminal-on-quiesce",
+        [BlockIrqSource {
+            source_id: 0,
+            irq: IrqId::new(IrqDomainId(1), HwIrq(13)),
+        }],
+        Box::new(TerminalBeforeShutdownController {
+            log: Arc::clone(&log),
+            terminal: true,
+        }),
+    ))
+    .unwrap();
+
+    TEST_IRQ_FAIL_SYNCHRONIZE.store(true, Ordering::Release);
+    let first = handle.inner.shutdown_result();
+    TEST_IRQ_FAIL_SYNCHRONIZE.store(false, Ordering::Release);
+    assert_eq!(first, Err(BlockError::Io));
+    // Force the controller worker to have exited before examining ownership.
+    // The still-registered handler may continue to use the controller's BAR.
+    let worker = handle
+        .inner
+        .controller_thread
+        .lock_irqsave()
+        .take()
+        .unwrap();
+    worker.join();
+    let retained = !log.lock().unwrap().contains(&"controller_drop");
+    assert_eq!(handle.inner.shutdown_result(), Ok(1));
+    assert!(
+        retained,
+        "the IRQ owner lost its controller during a failed teardown"
+    );
+    let events = log.lock().unwrap();
+    assert!(log_position(&events, "irq_free") < log_position(&events, "queue_shutdown"));
+    assert!(log_position(&events, "queue_shutdown") < log_position(&events, "controller_drop"));
+}
+
+#[test]
 fn teardown_releases_queue_when_quiesce_confirms_prior_watchdog_shutdown() {
     let _registrar_guard = lock_test_irq_registrar();
     crate::os::task::install_test_runtime_ops();
@@ -1318,9 +1444,7 @@ fn teardown_releases_queue_when_quiesce_confirms_prior_watchdog_shutdown() {
     set_irq_registrar(&TEST_IRQ_REGISTRAR);
 
     let controller = TerminalBeforeShutdownController {
-        queue: Some(LifecycleQueue {
-            log: Arc::clone(&log),
-        }),
+        log: Arc::clone(&log),
         terminal: false,
     };
     let irq = IrqId::new(IrqDomainId(1), HwIrq(13));
