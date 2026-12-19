@@ -14,8 +14,6 @@
 
 use std::{string::String, vec::Vec};
 
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-use ax_memory_addr::MemoryAddr;
 use axdevice_base::InterruptTrigger;
 use axvmconfig::GuestConfig;
 use fdt_edit::{Fdt, Node, NodeId, Property};
@@ -270,42 +268,6 @@ pub(crate) fn need_cpu_node(
         .is_some_and(|hardware_cpu_id| phys_cpu_ids.contains(&hardware_cpu_id))
 }
 
-fn guest_memory_specs(
-    new_memory: &[VMMemoryRegion],
-    crate_config: &GuestConfig,
-) -> Vec<GuestMemorySpec> {
-    let configured_region_count = if crate_config.kernel.configured_memory_region_count == 0 {
-        crate_config.kernel.memory_regions.len()
-    } else {
-        crate_config
-            .kernel
-            .configured_memory_region_count
-            .min(crate_config.kernel.memory_regions.len())
-    };
-
-    if new_memory.len() != crate_config.kernel.memory_regions.len() {
-        warn!(
-            "VM memory region count {} does not match config region count {}; filtering /memory \
-             by zipped order",
-            new_memory.len(),
-            crate_config.kernel.memory_regions.len()
-        );
-    }
-
-    new_memory
-        .iter()
-        .take(configured_region_count)
-        .zip(
-            crate_config
-                .kernel
-                .memory_regions
-                .iter()
-                .take(configured_region_count),
-        )
-        .map(|(mem, _cfg)| GuestMemorySpec::new(mem.gpa.as_usize() as u64, mem.size() as u64))
-        .collect()
-}
-
 #[cfg(test)]
 fn initrd_range_from_image_config(
     ramdisk: Option<&crate::config::RamdiskInfo>,
@@ -363,7 +325,10 @@ pub(crate) fn patch_guest_fdt_for_runtime(patch: GuestFdtRuntimePatch<'_>) -> Ax
         create_chosen,
     } = patch;
     let mut tree = FdtTree::from_bytes(fdt_bytes)?;
-    let memory_specs = guest_memory_specs(memory_regions, crate_config);
+    let memory_specs: Vec<_> = memory_regions
+        .iter()
+        .map(|mem| GuestMemorySpec::new(mem.gpa.as_usize() as u64, mem.size() as u64))
+        .collect();
     tree.rebuild_memory_nodes(&memory_specs)?;
     if create_chosen
         || initrd_start_size.is_some()
@@ -398,7 +363,7 @@ pub(crate) fn patch_guest_fdt_for_runtime(patch: GuestFdtRuntimePatch<'_>) -> Ax
     #[cfg(any(target_arch = "aarch64", test))]
     super::pci::install_pci_host(&mut tree, pci_host)?;
     super::disabled::validate_runtime(tree.inner(), crate_config)?;
-    super::reserved::validate_allocated(tree.inner(), memory_regions)?;
+    super::reserved::retain_backed(&mut tree, memory_regions)?;
     tree.validate_phandles()?;
     let bytes = tree.finish();
     Fdt::from_bytes(&bytes).map_err(|error| {
@@ -580,7 +545,6 @@ fn fdt_interrupt_binding(
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn calculate_dtb_load_addr(vm: &AxVM, fdt_size: usize) -> AxVmResult<GuestPhysAddr> {
-    const MB: usize = 1024 * 1024;
     let main =
         vm.resources.memory_regions.first().ok_or_else(|| {
             ax_err_type!(InvalidInput, "VM has no memory region for DTB placement")
@@ -590,14 +554,26 @@ fn calculate_dtb_load_addr(vm: &AxVM, fdt_size: usize) -> AxVmResult<GuestPhysAd
     {
         return Ok(address);
     }
-    let offset = main
-        .size()
-        .min(512 * MB)
-        .checked_sub(fdt_size)
-        .ok_or_else(|| {
-            crate::AxVmError::invalid_config("DTB exceeds the primary RAM placement window")
-        })?;
-    Ok((main.gpa + offset).align_down(2 * MB))
+    Ok(GuestPhysAddr::from(auto_dtb_address(
+        main.gpa.as_usize(),
+        main.size(),
+        fdt_size,
+    )?))
+}
+
+#[cfg(any(test, target_arch = "aarch64", target_arch = "riscv64"))]
+fn auto_dtb_address(base: usize, size: usize, fdt_size: usize) -> AxVmResult<usize> {
+    const MB: usize = 1024 * 1024;
+    let end = base.checked_add(size.min(512 * MB)).ok_or_else(|| {
+        ax_err_type!(
+            InvalidInput,
+            "DTB boot window wraps the guest address space"
+        )
+    })?;
+    end.checked_sub(fdt_size)
+        .map(|last| last & !(2 * MB - 1))
+        .filter(|&address| address >= base)
+        .ok_or_else(|| crate::AxVmError::invalid_config("no aligned DTB placement in guest RAM"))
 }
 
 #[cfg(test)]
@@ -624,6 +600,14 @@ mod tests {
         config::{AxVMConfig, AxVMConfigParams, HostDeviceAssignment, PhysCpuList, RamdiskInfo},
         machine::{GuestGicCpuRegion, GuestGicProfile, GuestMmioRegion, GuestPlicProfile},
     };
+
+    #[test]
+    fn automatic_dtb_placement_stays_inside_the_boot_window_after_alignment() {
+        let place = super::auto_dtb_address;
+        assert_eq!(place(0x4000_0000, 0x4000_0000, 4096).unwrap(), 0x5fe0_0000);
+        assert!(place(0x4000_1000, 0x10_0000, 4096).is_err());
+        assert!(place(0x4000_0000, 4096, 8192).is_err());
+    }
 
     fn prop_u32(name: &str, value: u32) -> Property {
         let mut prop = Property::new(name, std::vec![]);

@@ -7,11 +7,13 @@
 extern crate alloc;
 
 mod addr;
+mod boundary;
 mod iter;
 mod range;
 
 pub use self::{
     addr::{MemoryAddr, PhysAddr, VirtAddr},
+    boundary::PhysicalBoundary,
     iter::{DynPageIter, PageIter},
     range::{AddrRange, PhysAddrRange, VirtAddrRange},
 };

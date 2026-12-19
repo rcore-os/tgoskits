@@ -13,7 +13,7 @@ use crate::{
     AxVmError, AxVmResult, OperationId, RunId, RunRetirement, VmStatus,
     arch::current::{self, CurrentArch},
     architecture::ArchOps,
-    guest_memory::{DecodeMemory, GuestMemoryPort, MemoryRevision},
+    guest_memory::{CommittedRam, DecodeMemory, GuestMemoryPort, MemoryRevision},
     identity::next_generation,
     runtime::vcpus::{VcpuCommand, VcpuEvent},
     services::{DevicePorts, RunServices, RunSignalWorker, RunSignals},
@@ -38,6 +38,13 @@ impl Owner {
         let memory = self
             .vm
             .prepare_memory_layout(&self.boot.config().kernel, self.boot.initial_ramdisk_len())?;
+        let revision = MemoryRevision {
+            run: id,
+            sequence: 1,
+        };
+        // Only fully owned RAM can be replayed. Static device windows and
+        // active shared BAR plans are retained separately by this run.
+        let committed = CommittedRam::from_leases(revision, &self.vm.resources.boot_leases)?;
         self.boot
             .clone()
             .load_images(&memory, &mut self.vm, &*self.images)?;
@@ -46,27 +53,33 @@ impl Owner {
         // including BSS and early stacks. Retire those aliases before the next
         // guest writes with caches off. The old run and all RAM access ports
         // are retired; reserved/shared RAM is outside this ownership boundary.
-        for region in memory
-            .regions()
-            .iter()
-            .filter(|region| region.needs_dealloc)
-        {
-            current::make_guest_memory_visible(region.hva, region.size());
+        for lease in &self.vm.resources.boot_leases {
+            // Exclusive pages are cleaned by the direct-map transaction.
+            if !lease.exclusive() {
+                let region = lease.region();
+                current::make_guest_memory_visible(region.hva, region.size());
+            }
         }
-        let revision = MemoryRevision {
-            run: id,
-            sequence: 1,
-        };
+        let devices = self.vm.get_devices()?;
+        if committed.has_exclusive_ram()
+            && (devices.requires_guest_ram()
+                || self
+                    .vm
+                    .config()
+                    .gic_profile()
+                    .is_some_and(|gic| !gic.its.is_empty()))
+        {
+            return Err(AxVmError::unsupported(
+                "prepare exclusive guest RAM",
+                "software DMA or a virtual ITS requires access to arbitrary guest RAM",
+            ));
+        }
         let weak = Arc::downgrade(&self.shared);
-        let memory = GuestMemoryPort::new(
-            revision,
-            self.vm.resources.memory_leases.clone(),
-            move || {
-                if let Some(shared) = weak.upgrade() {
-                    shared.post_event(VcpuEvent::MemoryIdle { run: id });
-                }
-            },
-        );
+        let memory = GuestMemoryPort::new(&committed, move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.post_event(VcpuEvent::MemoryIdle { run: id });
+            }
+        });
         crate::arch::current::prepare_task_services(&self.vm.resources, memory.clone())?;
         let architecture = Arc::new(CurrentArch::prepare_entry(
             &self.vm.resources,
@@ -74,12 +87,12 @@ impl Owner {
         )?);
         let topology = self.vm.get_vcpu_guest_mpidrs();
         let count = self.vm.config().phys_cpu_ls.cpu_num();
-        let services = Arc::new(RunServices::new(
-            id,
-            self.vm.get_devices()?,
-            memory,
-            signals.clone(),
-        ));
+        let services = Arc::new(RunServices::new(id, devices, memory, signals.clone()));
+        let decode = Arc::new(DecodeMemory::new(committed.host_leases()));
+        // SAFETY: the sole lifecycle owner finished all image copies. The new
+        // root is inactive, no vCPU has started, and every host port excludes
+        // exclusive allocations. Each boot request has a distinct owner.
+        unsafe { committed.withdraw_boot_ram()? };
         self.run = Some(RunState {
             id,
             signals,
@@ -88,8 +101,8 @@ impl Owner {
             services,
             architecture,
             admission: Arc::new(AtomicBool::new(false)),
-            revision,
-            decode: Arc::new(DecodeMemory::new(self.vm.resources.memory_leases.clone())),
+            committed,
+            decode,
             participants: BTreeMap::new(),
             exclusive_cpus: (0..count).map(|_| None).collect(),
             cancelled_startups: Vec::new(),
@@ -168,7 +181,7 @@ impl Owner {
             #[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
             tests::after_start(self)?;
             self.resume_participants(operation)?;
-            let run = self.run.as_ref().expect("started run");
+            let run = self.run.as_mut().expect("started run");
             run.signals
                 .set_poll_owner(instances.first().map(|instance| instance.vcpu_id))?;
             run.admission.store(true, Ordering::Release);
@@ -382,6 +395,7 @@ impl Owner {
                     .stop_lifecycle_devices()
                     .map_err(|error| AxVmError::device("stop prepared devices", error))?;
             }
+            self.vm.resources.stage2_remap.retire_stopped_bars()?;
             self.state = VmStatus::Stopped;
             return Ok(RunRetirement::Released);
         }
@@ -389,12 +403,26 @@ impl Owner {
         if blocker.is_none() {
             self.retire_failed_memory_update()?;
             self.invalidate_root(self.vm.resources.nested_paging)?;
+            self.vm.resources.stage2_remap.retire_stopped_bars()?;
             self.run
                 .as_ref()
                 .expect("retire stopped memory")
                 .services
                 .memory()
                 .retire()?;
+            // Dynamic grants belong to this run. Clear their translations
+            // while the run still retains every backing, before dropping it.
+            self.vm.resources.stage2_remap.clear_stopped()?;
+            let resources = &self.vm.resources;
+            if resources.boot_leases.iter().any(|lease| lease.exclusive()) {
+                for lease in &resources.boot_leases {
+                    // SAFETY: no physical device was exposed to the guest. All
+                    // vCPUs and software devices retired, the old root was
+                    // invalidated on every execution CPU and is now empty.
+                    // The host owner drains coherent lines before reopening WB.
+                    unsafe { lease.restore_host_access()? };
+                }
+            }
         }
         let run = self.run.as_mut().expect("close stopped run");
         run.ports.close();

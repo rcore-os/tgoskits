@@ -187,7 +187,7 @@ fn read_request(lba: u64, info: QueueInfo) -> OwnedRequest {
         op: RequestOp::Read,
         lba,
         block_count: 1,
-        data: Some(crate::block::runtime::dma::prepare_read(info.limits, 512).unwrap()),
+        data: Some(crate::block::runtime::dma::prepare_read(test_dma(), info.limits, 512).unwrap()),
         flags: RequestFlags::NONE,
     }
 }
@@ -757,7 +757,6 @@ fn async_admission_returns_io_after_teardown_begins() {
 #[test]
 fn async_data_submit_waiting_on_flush_gate_returns_dma_when_device_fails() {
     crate::os::task::install_test_runtime_ops();
-    install_dma_op(&TEST_DMA_OP);
     let handle = async_submission_handle();
     let mut owner_future = Box::pin(handle.inner.acquire_flush_async(false));
     let owner = match poll_once(owner_future.as_mut()) {
@@ -875,7 +874,6 @@ fn async_submit_waits_for_full_channel_and_rolls_back_on_cancel() {
 #[test]
 fn async_data_submit_waits_for_full_channel_and_rolls_back_on_cancel() {
     crate::os::task::install_test_runtime_ops();
-    install_dma_op(&TEST_DMA_OP);
     let handle = async_submission_handle();
     let original = handle.inner.cpu_channels.lock_irqsave()[0].clone();
     let replacement = original.hctx.new_submission_channel().unwrap();
@@ -969,7 +967,6 @@ fn async_submit_waiting_on_full_channel_returns_io_when_device_fails() {
 #[test]
 fn async_data_submit_waiting_on_full_channel_returns_dma_when_device_fails() {
     crate::os::task::install_test_runtime_ops();
-    install_dma_op(&TEST_DMA_OP);
     let handle = async_submission_handle();
     let original = handle.inner.cpu_channels.lock_irqsave()[0].clone();
     let replacement = original.hctx.new_submission_channel().unwrap();
@@ -1166,7 +1163,6 @@ fn async_submit_keeps_sticky_channel_after_mapping_replacement() {
 #[test]
 fn async_validation_error_returns_prepared_dma_to_the_caller() {
     crate::os::task::install_test_runtime_ops();
-    install_dma_op(&TEST_DMA_OP);
     let handle = async_submission_handle();
     let info = test_queue_info();
     let request = read_request(info.device.num_blocks, info);
@@ -1194,7 +1190,6 @@ fn async_validation_error_returns_prepared_dma_to_the_caller() {
 fn async_reads_respect_single_hardware_inflight_slot_and_return_dma() {
     let _registrar_guard = lock_test_irq_registrar();
     crate::os::task::install_test_runtime_ops();
-    install_dma_op(&TEST_DMA_OP);
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     configure_test_irq_registrar(log);
 

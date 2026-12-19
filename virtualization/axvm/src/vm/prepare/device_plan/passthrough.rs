@@ -309,25 +309,8 @@ mod tests {
             let mut pools = ResourcePools::new();
             super::super::pools::allow_fixed_requirements(&requests, &mut pools).unwrap();
             let graph = declared.resolve(pools).unwrap();
-            let mappings = graph
-                .host_mappings()
-                .map(|mapping| HostDeviceAssignment {
-                    base_gpa: mapping.guest_base() as usize,
-                    base_hpa: mapping.host_base() as usize,
-                    length: mapping.length() as usize,
-                    ..Default::default()
-                })
-                .collect::<Vec<_>>();
-            let layout = build_address_layout(
-                config.address_space_policy(),
-                0,
-                0x1_0000_0000,
-                &mappings,
-                &[],
-                &[],
-                &[],
-            )
-            .unwrap();
+            let layout =
+                build_address_layout(0, 0x1_0000_0000, graph.host_mappings(), &[], &[]).unwrap();
             let mut reserved =
                 HostAccess::reserve_mappings(VmKey::new(11, 1), &layout, &[]).unwrap();
             assert_eq!(reserved.activate(), layout.mappings());

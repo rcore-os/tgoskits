@@ -155,7 +155,7 @@ impl DeviceRef {
             return Err(SubmitError::new(BlkError::Io, request));
         };
         let info = self.inner.effective_queue_info(&cpu_channel);
-        if let Err(error) = validate_owned_request(info, &request) {
+        if let Err(error) = validate_owned_request(info, cpu_channel.hctx.dma(), &request) {
             return Err(SubmitError::new(error, request));
         }
 

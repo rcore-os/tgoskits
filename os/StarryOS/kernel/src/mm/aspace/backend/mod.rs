@@ -4,13 +4,14 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
+use core::num::NonZeroUsize;
 
-use ax_alloc::{UsageKind, global_allocator};
+use ax_alloc::{PageRequest, PageSegment, UsageKind, global_allocator};
 use ax_fs_ng::{file::CachedFileIdentity, vfs::CachedFile};
 use ax_memory_addr::{DynPageIter, MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
 use ax_memory_set::MappingBackend;
 use ax_runtime::hal::{
-    mem::{phys_to_virt, virt_to_phys},
+    mem::phys_to_virt,
     paging::{DeferredPageTableFrames, MappingFlags, PageTable, PageTableEntry},
 };
 
@@ -260,25 +261,60 @@ fn divide_page(size: usize, page_size: usize) -> usize {
 
 pub(crate) fn alloc_frame(zeroed: bool, size: usize) -> StarryResult<PhysAddr> {
     let num_pages = size / PAGE_SIZE_4K;
-    let vaddr = VirtAddr::from(
-        global_allocator()
-            .alloc_pages(num_pages, size, UsageKind::VirtMem)
-            .map_err(|_| StarryError::NoMemory)?,
-    );
+    let page_count = NonZeroUsize::new(num_pages).ok_or(StarryError::NoMemory)?;
+    // The frame allocator keeps its original request shape: `size` is both the
+    // physical and the virtual alignment, and the whole range must be one
+    // physically contiguous block.
+    let pages = global_allocator()
+        .allocate_pages(PageRequest {
+            physical_alignment: size,
+            virtual_alignment: size,
+            ..PageRequest::contiguous(page_count, UsageKind::VirtMem)
+        })
+        .map_err(|_| StarryError::NoMemory)?;
+    // A contiguous request is served by one block, so this segment describes the
+    // whole frame while `pages` still owns it.
+    let segment = pages.contiguous_segment().ok_or(StarryError::BadState)?;
     if zeroed {
-        // SAFETY: the allocator returned exclusive, aligned Normal RAM and
-        // no PTE or other owner has been published for this allocation.
-        unsafe { frame_zero::clear_owned(vaddr.as_mut_ptr(), size) };
+        // SAFETY: `pages` is still the owner and the only writer of this
+        // allocation, and nothing has been published for it yet — no PTE, lease
+        // or provider index names the range. The pages are Normal RAM from the
+        // frame allocator, never MMIO or DMA memory.
+        unsafe { frame_zero::clear_owned(segment.virtual_start.as_mut_ptr(), size) };
     }
-    let paddr = virt_to_phys(vaddr);
+    // This is the narrow hand-off for the raw frame interface, done only after
+    // initialization: the page-table and lease owners below keep only bare
+    // addresses, so the release duty moves into the returned segment and
+    // `dealloc_frame` carries it back.
+    let segment = pages
+        .into_raw_contiguous()
+        .map_err(|_| StarryError::BadState)?;
 
-    Ok(paddr)
+    Ok(segment.physical_start)
 }
 
 pub(crate) fn dealloc_frame(frame: PhysAddr, align: usize) {
-    let vaddr = phys_to_virt(frame);
     let num_pages = align / PAGE_SIZE_4K;
-    global_allocator().dealloc_pages(vaddr.as_usize(), num_pages, UsageKind::VirtMem);
+    let Some(page_count) = NonZeroUsize::new(num_pages) else {
+        // `alloc_frame` always requests at least one base page, so a zero-sized
+        // release cannot come from it.
+        return;
+    };
+    // Rebuild the segment `alloc_frame` handed out: the frame's direct-map
+    // address and its original page count are exactly what the raw release
+    // needs, and the lease layer releases the base range once, after the last
+    // subpage, so this never sees a split subrange.
+    let segment = PageSegment {
+        physical_start: frame,
+        virtual_start: phys_to_virt(frame),
+        page_count,
+    };
+    // SAFETY: `segment` names the allocation that `alloc_frame` transferred to
+    // the raw owner with this same page count, and this call is that owner's
+    // single release. No reference into the pages is live: every `FrameLease`
+    // that reached them has been dropped, in IRQ-save context, and the original
+    // `UsageKind::VirtMem` accounting is the one the allocation took.
+    unsafe { global_allocator().release_raw_contiguous(segment, UsageKind::VirtMem) };
 }
 
 fn pages_in(range: VirtAddrRange, align: usize) -> StarryResult<DynPageIter<VirtAddr>> {

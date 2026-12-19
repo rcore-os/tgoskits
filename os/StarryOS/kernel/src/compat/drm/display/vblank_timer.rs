@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MIT
+// Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
+//! Frame deadlines and delayed display shutdown share one monotonic queue.
+//! Arming is allocation-free, including from the vblank interrupt path.
+
+use alloc::{boxed::Box, string::String};
+use core::{
+    ptr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use spin::{Mutex, Once};
+
+use crate::compat::drm::runtime::{
+    clock,
+    config::{EAGAIN, ENOMEM},
+    locks::{NoPreempt, NoPreemptIrqSave},
+    wait, worker,
+};
+
+type Callback = unsafe fn(*mut Timer) -> bool;
+
+/// Embedded in a CRTC. Zeroed storage is an inactive timer. Queue access
+/// serializes all fields, including the timestamp read by the display driver.
+#[derive(Default)]
+pub(crate) struct Timer {
+    next: *mut Timer,
+    deadline: u64,
+    interval: u64,
+    callback: Option<Callback>,
+}
+
+struct Queue {
+    first: *mut Timer,
+    running: *mut Timer,
+    restart: bool,
+    draining: bool,
+}
+
+// SAFETY: Only the queue lock accesses the links. The owner keeps each timer
+// at a stable address through synchronous teardown, including during callbacks.
+unsafe impl Send for Queue {}
+
+impl Queue {
+    const fn new() -> Self {
+        Self {
+            first: ptr::null_mut(),
+            running: ptr::null_mut(),
+            restart: false,
+            draining: false,
+        }
+    }
+
+    fn remove(&mut self, timer: *mut Timer) {
+        if self.running == timer {
+            self.restart = false;
+        }
+        let mut link = &raw mut self.first;
+        // SAFETY: The lock protects every link up to the null terminator.
+        unsafe {
+            while !(*link).is_null() {
+                let current = *link;
+                if current == timer {
+                    *link = (*current).next;
+                    (*current).next = ptr::null_mut();
+                    return;
+                }
+                link = &raw mut (*current).next;
+            }
+        }
+    }
+
+    /// # Safety
+    /// The timer is live, initialized and not currently linked.
+    unsafe fn insert(&mut self, timer: *mut Timer) {
+        let mut link = &raw mut self.first;
+        // SAFETY: All reached timers are retained and links are exclusive.
+        unsafe {
+            while !(*link).is_null() && (**link).deadline <= (*timer).deadline {
+                link = &raw mut (**link).next;
+            }
+            (*timer).next = *link;
+            *link = timer;
+        }
+    }
+
+    fn next(&mut self, now: u64) -> Dispatch {
+        let timer = self.first;
+        if timer.is_null() {
+            return Dispatch::Sleep(None);
+        }
+        // SAFETY: The owner retains the head until removal and completion.
+        unsafe {
+            let deadline = (*timer).deadline;
+            if deadline > now {
+                return Dispatch::Sleep(Some(deadline));
+            }
+            self.remove(timer);
+            self.running = timer;
+            let interval = (*timer).interval;
+            self.restart = interval != 0;
+            if self.restart {
+                // Advance from the previous edge, skipping missed frames
+                // without adding callback latency to every subsequent frame.
+                (*timer).deadline = now.saturating_add(interval - (now - deadline) % interval);
+            }
+            Dispatch::Run(
+                timer,
+                (*timer).callback.expect("armed timer requires a callback"),
+            )
+        }
+    }
+
+    fn finish(&mut self, repeat: bool) -> bool {
+        let timer = core::mem::take(&mut self.running);
+        if core::mem::take(&mut self.restart) && repeat {
+            // SAFETY: No concurrent arm or cancellation superseded this
+            // callback. The detached timer is retained until we unlock.
+            unsafe { self.insert(timer) };
+        }
+        core::mem::take(&mut self.draining)
+    }
+}
+
+enum Dispatch {
+    Sleep(Option<u64>),
+    Run(*mut Timer, Callback),
+}
+
+static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+static GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+fn locked<T>(f: impl FnOnce(&mut Queue) -> T) -> T {
+    let _irq = NoPreemptIrqSave::new();
+    let mut queue = QUEUE.lock();
+    f(&mut queue)
+}
+
+/// # Safety
+/// The timer must be embedded in a live display controller. Retain the
+/// controller and callback target until drain returns during teardown.
+pub(crate) unsafe fn arm(timer: *mut Timer, deadline: u64, interval: u64, callback: Callback) {
+    locked(|queue| {
+        queue.remove(timer);
+        // SAFETY: The lock protects the detached timer. A new arm also
+        // overrides any pending restart by a running callback.
+        unsafe {
+            (*timer).deadline = deadline;
+            (*timer).interval = interval;
+            (*timer).callback = Some(callback);
+            queue.insert(timer);
+        }
+    });
+    GENERATION.fetch_add(1, Ordering::Release);
+    wait::wake_all();
+}
+
+/// The callback may be waiting on a display lock held by the caller.
+/// Invalidate its restart without waiting for it to finish.
+pub(crate) fn cancel(timer: *mut Timer) {
+    locked(|queue| queue.remove(timer));
+}
+
+/// Called after external producers have stopped, outside the display locks.
+pub(crate) fn drain(timer: *mut Timer) {
+    let running = locked(|queue| {
+        queue.remove(timer);
+        if queue.running == timer {
+            queue.draining = true;
+            true
+        } else {
+            false
+        }
+    });
+    if running {
+        wait::wait_until_ready(None, &|| locked(|queue| queue.running != timer));
+    }
+}
+
+/// # Safety
+/// The caller retains the controller containing this timer.
+pub(crate) unsafe fn timing(timer: *const Timer) -> (i64, i64) {
+    // SAFETY: The lock serializes the deadline and interval with rearming.
+    locked(|_| unsafe { ((*timer).deadline as i64, (*timer).interval as i64) })
+}
+
+/// Start once before registering any display controller.
+pub fn init() -> Result<(), i32> {
+    static STARTED: Once<()> = Once::new();
+    STARTED
+        .try_call_once(|| {
+            if !worker::can_block_current() {
+                return Err(-EAGAIN);
+            }
+            let mut name = String::new();
+            name.try_reserve_exact(10).map_err(|_| -ENOMEM)?;
+            name.push_str("drm-vblank");
+            worker::spawn(name, Box::new(worker))
+        })
+        .map(|_| ())
+}
+
+fn worker() {
+    loop {
+        let generation = GENERATION.load(Ordering::Acquire);
+        match locked(|queue| queue.next(clock::now_ns())) {
+            Dispatch::Sleep(deadline) => {
+                let timeout = deadline.map(|edge| edge.saturating_sub(clock::now_ns()));
+                wait::wait_timeout_until(timeout, &|| {
+                    GENERATION.load(Ordering::Acquire) != generation
+                });
+            }
+            Dispatch::Run(timer, callback) => {
+                let repeat = {
+                    let _guard = NoPreempt::new();
+                    // SAFETY: Dispatch recorded the active timer before unlocking.
+                    // Teardown waits for finish and callbacks run without the queue lock.
+                    unsafe { callback(timer) }
+                };
+                if locked(|queue| queue.finish(repeat)) {
+                    wait::wake_all();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_frame_keeps_phase_and_cancellation_wins_over_restart() {
+        let mut queue = Queue::new();
+        let mut timer = Timer {
+            deadline: 100,
+            interval: 50,
+            callback: Some(|_| true),
+            ..Default::default()
+        };
+        let node = &raw mut timer;
+        // SAFETY: This fixture keeps the inactive timer alive through dispatch.
+        unsafe { queue.insert(node) };
+        assert!(matches!(queue.next(265), Dispatch::Run(p, _) if p == node));
+        queue.finish(true);
+        assert!(matches!(queue.next(299), Dispatch::Sleep(Some(300))));
+        assert!(matches!(queue.next(300), Dispatch::Run(p, _) if p == node));
+        queue.remove(node);
+        queue.finish(true);
+        assert!(matches!(queue.next(350), Dispatch::Sleep(None)));
+    }
+}

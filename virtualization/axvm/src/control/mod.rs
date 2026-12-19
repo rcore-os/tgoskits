@@ -13,12 +13,12 @@ use crate::{
     arch::current::CurrentArch,
     architecture::ArchOps,
     boot::{BootImageProvider, PreparedGuestBoot},
-    guest_memory::{DecodeMemory, MemoryRevision},
+    guest_memory::{CommittedRam, DecodeMemory},
     identity::VcpuInstance,
     manager::{Command, ControlExit, ControlMessage, ControlShared, VmCreatePlan, VmHandle},
     operation::OperationCompletion,
     runtime::{
-        hvc::HyperCallAbi,
+        hvc::{GuestReply, HyperCallAbi},
         vcpus::{CpuOnArgs, VcpuPort},
     },
     services::{DevicePorts, RunServices, RunSignalWorker, RunSignals},
@@ -50,7 +50,7 @@ struct Participant {
 
 struct StartupReply {
     operation: OperationId,
-    completion: OperationCompletion<usize>,
+    completion: OperationCompletion<GuestReply>,
     abi: HyperCallAbi,
     args: CpuOnArgs,
 }
@@ -64,7 +64,8 @@ struct RunState {
     services: Arc<RunServices>,
     architecture: Arc<<CurrentArch as ArchOps>::Entry>,
     admission: Arc<AtomicBool>,
-    revision: MemoryRevision,
+    /// Sole source of RAM grants and the published translation revision.
+    committed: CommittedRam,
     decode: Arc<DecodeMemory>,
     participants: BTreeMap<usize, Participant>,
     exclusive_cpus: Vec<Option<crate::host::task::ExclusiveCpuLease>>,
@@ -156,7 +157,7 @@ struct Owner {
     last_failure: Option<AxVmError>,
     last_stop_reason: Option<crate::StopReason>,
     run_retirement: Option<crate::RunRetirement>,
-    deferred: VecDeque<Command>,
+    deferred: VecDeque<ControlMessage>,
     guest_stop: Option<RunId>,
     preparing_ports: Option<Arc<DevicePorts>>,
     cpu_freq_backend: Option<Arc<dyn crate::GuestCpuFreqBackend>>,
@@ -254,11 +255,7 @@ pub(crate) fn run(
                 }
             }
         }
-        let message = owner
-            .deferred
-            .pop_front()
-            .map(ControlMessage::Command)
-            .or_else(|| shared.next_message());
+        let message = owner.deferred.pop_front().or_else(|| shared.next_message());
         match message {
             Some(ControlMessage::Command(command)) => {
                 if owner.command(command, &exit) {
@@ -344,7 +341,7 @@ impl Owner {
                     // A reset guest must leave before stop can join it. Reply
                     // only after this FIFO command validates the original run.
                     self.last_stop_reason = Some(crate::StopReason::GuestReset);
-                    completion.finish(Ok(0));
+                    completion.finish(Ok(GuestReply::Stopped));
                     let result =
                         self.shutdown_run(operation)
                             .and_then(|retirement| match retirement {
@@ -357,20 +354,22 @@ impl Owner {
                 }
                 false
             }
-            Command::UpdateMemory {
-                expected_run,
-                update,
-                completion,
-            } => {
-                if self.run.as_ref().is_none_or(|run| run.id != expected_run) {
-                    completion.reject(AxVmError::StaleRun {
-                        expected: expected_run,
+            Command::UpdateOwnedRam { update, completion } => {
+                let expected = update.expected();
+                match self.run.as_ref() {
+                    Some(run) if run.id == expected.run && run.committed.revision() == expected => {
+                        completion.accept();
+                        let result = self.update_owned_ram(operation, update);
+                        self.finish(result, completion);
+                    }
+                    Some(run) => completion.reject(AxVmError::StaleRevision {
+                        expected,
+                        current: run.committed.revision(),
+                    }),
+                    None => completion.reject(AxVmError::StaleRun {
+                        expected: expected.run,
                         current: self.last_run,
-                    });
-                } else {
-                    completion.accept();
-                    let result = self.update_memory(operation, update);
-                    self.finish(result, completion);
+                    }),
                 }
                 false
             }
@@ -382,12 +381,21 @@ impl Owner {
                         self.current_operation = None;
                         self.publish();
                         exit.handoff(completion);
-                        for command in self.deferred.drain(..) {
-                            match command {
-                                Command::Destroy(completion) => exit.handoff(completion),
-                                command => command.reject(AxVmError::EntryClosed {
-                                    vm: self.shared.key(),
-                                }),
+                        for message in self.deferred.drain(..) {
+                            let closed = AxVmError::EntryClosed {
+                                vm: self.shared.key(),
+                            };
+                            match message {
+                                ControlMessage::Command(Command::Destroy(completion)) => {
+                                    exit.handoff(completion)
+                                }
+                                ControlMessage::Command(command) => command.reject(closed),
+                                ControlMessage::Guest { completion, .. } => {
+                                    completion.reject(closed)
+                                }
+                                _ => unreachable!(
+                                    "only commands and configuration writes are deferred"
+                                ),
                             }
                         }
                         self.shared.close_for_destroy(exit);

@@ -113,8 +113,8 @@ fn create(id: usize, cpus: usize, mmio_page: usize) -> (VmManager, VmHandle) {
     let guest = axvmconfig::GuestConfig::from_toml(&format!(
         "[base]\nid = {id}\nname = 'lifecycle-dma'\nguest_type = 'virtualized'\ncpu_num = \
          {cpus}\nphys_cpu_ids = {cpu_ids:?}\n[kernel]\nkernel_path = 'loop.bin'\nentry_point = \
-         {ENTRY}\nkernel_load_addr = {ENTRY}\ndtb_load_addr = 0x40e00000\nmemory_regions = \
-         [[{ENTRY}, 0x01000000, 7, 0]]\n"
+         {ENTRY}\nkernel_load_addr = {ENTRY}\ndtb_load_addr = 0x40e00000\nmemory_regions = [{{ \
+         gpa = {ENTRY}, size = 0x01000000 }}]\n"
     ))
     .unwrap();
     let mut catalog = crate::ConfiguredDeviceCatalog::new();

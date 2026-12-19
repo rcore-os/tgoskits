@@ -110,6 +110,9 @@ struct dma_heap_allocation_data {
 };
 
 #define DMA_HEAP_IOCTL_ALLOC            _IOWR('H', 0, struct dma_heap_allocation_data)
+#define DMA_BUF_IOCTL_SYNC              _IOW('b', 0, uint64_t)
+#define DMA_BUF_SYNC_RW                 3u
+#define DMA_BUF_SYNC_END                4u
 #define DRM_IOCTL_MODE_GETRESOURCES      _IOWR('d', 0xA0, struct drm_mode_card_res)
 #define DRM_IOCTL_MODE_GETPLANERESOURCES _IOWR('d', 0xB5, struct drm_mode_get_plane_res)
 #define DRM_IOCTL_MODE_GETPLANE          _IOWR('d', 0xB6, struct drm_mode_get_plane)
@@ -427,8 +430,19 @@ int main(void) {
                                      MAP_SHARED, (int)heap.fd, 0);
             CHECK(heap_map != MAP_FAILED, "mmap external dma-heap fd");
             if (heap_map != MAP_FAILED) {
+                /* Bracket CPU access as in Linux dmabuf-heaps selftests. */
+                uint64_t sync = DMA_BUF_SYNC_RW;
+                CHECK_RET(ioctl(heap.fd, DMA_BUF_IOCTL_SYNC, &sync), 0,
+                          "begin CPU access to PRIME-imported dma-buf");
                 heap_map[0] = 0x5a;
                 CHECK(heap_map[0] == 0x5a, "external dma-heap mapping is writable");
+                sync |= DMA_BUF_SYNC_END;
+                CHECK_RET(ioctl(heap.fd, DMA_BUF_IOCTL_SYNC, &sync), 0,
+                          "end CPU access to PRIME-imported dma-buf");
+                sync = 0;
+                errno = 0;
+                CHECK(ioctl(heap.fd, DMA_BUF_IOCTL_SYNC, &sync) == -1 && errno == EINVAL,
+                      "DMA_BUF_IOCTL_SYNC requires an access direction");
             }
             if (import_ret == 0) {
                 struct drm_mode_map_dumb mapped = { .handle = imported.handle };

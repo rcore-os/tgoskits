@@ -62,16 +62,17 @@ const MSIX_MESSAGE_CONTROL_OFFSET: u8 = 2;
 const REGISTER_ACCESS_WIDTH_DETAIL: &str =
     "ivshmem BAR0 registers only accept aligned 32-bit accesses";
 
-/// Returns the capability protocol value of the profile's cache policy.
-const fn transport_protocol(profile: LinkProfile) -> u16 {
-    match profile.bar2_cache_policy() {
-        Bar2CachePolicy::NonCacheable => AXVISOR_TRANSPORT_PROTOCOL_NC,
-        Bar2CachePolicy::WriteBack => AXVISOR_TRANSPORT_PROTOCOL_WB,
+/// Returns the capability protocol value of the confirmed memory type.
+const fn transport_protocol(memory_type: SharedMemoryType) -> u16 {
+    match memory_type {
+        SharedMemoryType::NonCacheable => AXVISOR_TRANSPORT_PROTOCOL_NC,
+        SharedMemoryType::WriteBack => AXVISOR_TRANSPORT_PROTOCOL_WB,
     }
 }
 
 fn axvisor_transport_capability(
     profile: LinkProfile,
+    memory_type: SharedMemoryType,
     epoch_base_offset: u64,
     epoch_stride: u64,
 ) -> PciResult<PciCapabilitySpec> {
@@ -82,7 +83,7 @@ fn axvisor_transport_capability(
     let epoch_stride = u32::try_from(epoch_stride).map_err(|_| invalid("epoch stride"))?;
     let common_size = u32::try_from(profile.common_size()).map_err(|_| invalid("common size"))?;
     let output_size = u32::try_from(profile.output_size()).map_err(|_| invalid("output size"))?;
-    let protocol = transport_protocol(profile);
+    let protocol = transport_protocol(memory_type);
     let features = AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH
         | AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP
         | if profile.message_lanes() {
@@ -276,6 +277,18 @@ struct IvshmemPciModel {
 impl DeviceModel for IvshmemPciModel {
     fn requirements(&self) -> DeviceManagerResult<DeviceRequirements> {
         let profile = self.reservation.link().profile();
+        // Publish the memory type the backing really carries, so a peer never
+        // negotiates a transport protocol the mapped bytes do not follow. The
+        // link stays active while this reservation holds a slot.
+        let memory_type = self
+            .reservation
+            .link()
+            .backing()
+            .map_err(|error| DeviceManagerError::InvalidState {
+                operation: "declare ivshmem requirements",
+                detail: error.to_string(),
+            })?
+            .memory_type();
         let register_bar =
             PciMemoryBar::new(PciBarIndex::new(REGISTER_BAR_INDEX)?, REGISTER_PAGE_SIZE)?;
         let msix_bar = PciMemoryBar::new(PciBarIndex::new(MSIX_BAR_INDEX)?, MSIX_BAR_SIZE)?;
@@ -295,6 +308,7 @@ impl DeviceModel for IvshmemPciModel {
         .with_capability(msix_capability_spec(1, MSIX_MESSAGE_CONTROL_EFFECT)?)
         .with_capability(axvisor_transport_capability(
             profile,
+            memory_type,
             self.reservation.link().layout().peer_epoch_base_offset(),
             self.reservation.link().layout().peer_epoch_stride(),
         )?);
@@ -419,7 +433,7 @@ struct DirectPlanManager {
 /// is installed, so the VM address-space build can reserve the range before the
 /// guest enables decoding.
 struct DirectPlanState {
-    plan: Option<IvshmemDirectPlan>,
+    plan: Option<Arc<IvshmemDirectPlan>>,
     /// Whether `plan` is currently installed in the guest stage-2.
     installed: bool,
     /// Newest accepted BAR relocation; older callbacks are ignored.
@@ -464,7 +478,7 @@ impl DirectPlanManager {
         let bound_gpa = new_plan.bar2_gpa();
         let _transition = self.transition.lock_irqsave();
         self.ensure_online()?;
-        self.reconcile(Some(new_plan))?;
+        self.reconcile(Some(new_plan), None)?;
         let mut state = self.state.lock_irqsave();
         state.latest_revision = Some(PciBarRevision::initial());
         state.bound_gpa = Some(bound_gpa);
@@ -487,7 +501,7 @@ impl DirectPlanManager {
         {
             return Ok(());
         }
-        self.reconcile(Some(new_plan))?;
+        self.reconcile(Some(new_plan), None)?;
         self.state.lock_irqsave().latest_revision = Some(revision);
         Ok(())
     }
@@ -502,16 +516,7 @@ impl DirectPlanManager {
     fn reset(&self, new_plan: IvshmemDirectPlan, command: PciCommandState) -> DeviceResult {
         let _transition = self.transition.lock_irqsave();
         self.ensure_online()?;
-        let previous_gate = {
-            let mut state = self.state.lock_irqsave();
-            let previous = state.memory_space_enabled;
-            state.memory_space_enabled = command.memory_space_enable();
-            previous
-        };
-        if let Err(error) = self.reconcile(Some(new_plan)) {
-            self.state.lock_irqsave().memory_space_enabled = previous_gate;
-            return Err(error);
-        }
+        self.reconcile(Some(new_plan), Some(command.memory_space_enable()))?;
         self.state.lock_irqsave().latest_command_revision = Some(command.revision());
         Ok(())
     }
@@ -524,30 +529,17 @@ impl DirectPlanManager {
     ) -> DeviceResult {
         let _transition = self.transition.lock_irqsave();
         self.ensure_online()?;
-        let previous_gate = {
-            let mut state = self.state.lock_irqsave();
-            if state
-                .latest_command_revision
-                .is_some_and(|latest| revision <= latest)
-            {
-                return Ok(());
-            }
-            let previous = state.memory_space_enabled;
-            state.memory_space_enabled = memory_space_enabled;
-            previous
-        };
-        match self.reconcile(None) {
-            Ok(()) => {
-                self.state.lock_irqsave().latest_command_revision = Some(revision);
-                Ok(())
-            }
-            Err(error) => {
-                // A rejected stage-2 update must not leave the gate claiming a
-                // state the guest stage-2 does not implement.
-                self.state.lock_irqsave().memory_space_enabled = previous_gate;
-                Err(error)
-            }
+        if self
+            .state
+            .lock_irqsave()
+            .latest_command_revision
+            .is_some_and(|latest| revision <= latest)
+        {
+            return Ok(());
         }
+        self.reconcile(None, Some(memory_space_enabled))?;
+        self.state.lock_irqsave().latest_command_revision = Some(revision);
+        Ok(())
     }
 
     /// Reconciles the guest stage-2 with the recorded plan and gate.
@@ -555,52 +547,36 @@ impl DirectPlanManager {
     /// Runs with `transition` held. `next_plan` replaces the recorded plan; the
     /// ranges of the previously installed plan are revoked in the same update,
     /// so a relocation never exposes a window with no mapping.
-    fn reconcile(&self, next_plan: Option<IvshmemDirectPlan>) -> DeviceResult {
-        let (revoke, commit, installed) = {
+    fn reconcile(
+        &self,
+        next_plan: Option<IvshmemDirectPlan>,
+        next_gate: Option<bool>,
+    ) -> DeviceResult {
+        let next_plan = next_plan.map(Arc::new);
+        let (enabled, installed, update) = {
             let state = self.state.lock_irqsave();
-            let effective = next_plan.as_ref().or(state.plan.as_ref());
-            let desired = state.memory_space_enabled && effective.is_some();
-            let replacing = state.installed
-                && next_plan.as_ref().is_some_and(|next| {
-                    state
-                        .plan
-                        .as_ref()
-                        .is_none_or(|current| current.bar2_gpa() != next.bar2_gpa())
-                });
-            let revoke = if state.installed && (!desired || replacing) {
-                state
-                    .plan
-                    .as_ref()
-                    .map(|plan| std::vec![plan.revocation_range()])
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let commit = if desired && (!state.installed || replacing) {
-                effective
-                    .map(|plan| plan.mappings().to_vec())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            (revoke, commit, desired)
+            let enabled = next_gate.unwrap_or(state.memory_space_enabled);
+            let desired = next_plan
+                .as_ref()
+                .or(state.plan.as_ref())
+                .filter(|_| enabled);
+            let current = state.plan.as_ref().filter(|_| state.installed);
+            let changed = current.map(|p| p.bar2_gpa()) != desired.map(|p| p.bar2_gpa());
+            (
+                enabled,
+                desired.is_some(),
+                changed.then(|| desired.cloned()),
+            )
         };
-        if revoke.is_empty() && commit.is_empty() {
-            let mut state = self.state.lock_irqsave();
-            if let Some(plan) = next_plan {
-                state.plan = Some(plan);
+        if let Some(plan) = update {
+            if plan.is_some() {
+                self.ensure_online()?;
             }
-            state.installed = installed;
-            return Ok(());
+            self.stage2_remap.replace_ivshmem(&self.owner, plan)?;
         }
-        self.ensure_online()?;
-        self.stage2_remap
-            .update(&self.owner, &revoke, &commit)
-            .map_err(|error| DeviceError::Backend {
-                operation: "commit ivshmem direct mappings",
-                detail: error.to_string(),
-            })?;
+        // Publish the gate and plan together only after stage-2 accepted both.
         let mut state = self.state.lock_irqsave();
+        state.memory_space_enabled = enabled;
         if let Some(plan) = next_plan {
             state.plan = Some(plan);
         }
@@ -615,35 +591,9 @@ impl DirectPlanManager {
     /// keeps the plan recorded for lifecycle teardown to retry.
     fn close(&self) -> DeviceResult {
         let _transition = self.transition.lock_irqsave();
-        // Closing is final: the gate stays shut so no later callback can
-        // reinstall the mapping.
-        let revoke = {
-            let mut state = self.state.lock_irqsave();
-            state.memory_space_enabled = false;
-            if state.installed {
-                state
-                    .plan
-                    .as_ref()
-                    .map(|plan| std::vec![plan.revocation_range()])
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            }
-        };
-        if !revoke.is_empty() {
-            self.stage2_remap
-                .update(&self.owner, &revoke, &[])
-                .map_err(|error| DeviceError::Backend {
-                    operation: "revoke ivshmem direct mappings",
-                    detail: error.to_string(),
-                })?;
-        }
-        {
-            let mut state = self.state.lock_irqsave();
-            state.installed = false;
-            state.plan = None;
-        }
         self.online.store(false, Ordering::Release);
+        self.reconcile(None, Some(false))?;
+        self.state.lock_irqsave().plan = None;
         Ok(())
     }
 
@@ -677,7 +627,7 @@ impl DirectPlanManager {
             .lock_irqsave()
             .plan
             .as_ref()
-            .map(IvshmemDirectPlan::bar2_gpa)
+            .map(|plan| plan.bar2_gpa())
     }
 
     fn bound_gpa(&self) -> Option<u64> {
@@ -925,7 +875,6 @@ impl IvshmemPciFunction {
             bar2_gpa,
             backing,
             self.attachment.peer_id(),
-            self.attachment.link().profile().bar2_cache_policy(),
         )
         .map_err(|error| DeviceError::InvalidState {
             operation: "derive ivshmem direct-mapping plan",
@@ -1007,6 +956,55 @@ impl Device for IvshmemPciFunction {
 }
 
 impl PciFunction for IvshmemPciFunction {
+    fn prepare_direct_change(
+        self: Arc<Self>,
+        change: PciConfigWriteChange,
+    ) -> DeviceResult<PciDirectChange> {
+        self.ensure_online("prepare shared BAR change")?;
+        let manager = &self.direct_plans;
+        let (mut plan, mut enabled) = {
+            let state = manager.state.lock_irqsave();
+            (state.plan.clone(), state.memory_space_enabled)
+        };
+        match change {
+            PciConfigWriteChange::Command { candidate, .. } => {
+                enabled = candidate.memory_space_enable()
+            }
+            PciConfigWriteChange::Bar { bar, candidate, .. }
+                if bar.value() == SHARED_MEMORY_BAR_INDEX =>
+            {
+                plan = Some(Arc::new(self.derive_plan(candidate)?));
+            }
+            PciConfigWriteChange::Bar { .. } => {}
+        }
+        let installed = enabled && plan.is_some();
+        Ok(PciDirectChange {
+            owner: manager.owner.clone(),
+            plan: plan.clone().filter(|_| enabled),
+            publish: Box::new(move || {
+                let mut state = self.direct_plans.state.lock_irqsave();
+                state.plan = plan;
+                state.installed = installed;
+                state.memory_space_enabled = enabled;
+                match change {
+                    PciConfigWriteChange::Command { candidate, .. } => {
+                        state.latest_command_revision = Some(candidate.revision())
+                    }
+                    PciConfigWriteChange::Bar { revision, bar, .. }
+                        if bar.value() == SHARED_MEMORY_BAR_INDEX =>
+                    {
+                        state.latest_revision = Some(revision)
+                    }
+                    PciConfigWriteChange::Bar { .. } => {}
+                }
+            }),
+        })
+    }
+
+    fn defers_config_commit_to_control(&self) -> bool {
+        true
+    }
+
     fn requires_delayed_config_commit(&self) -> bool {
         true
     }
@@ -1299,7 +1297,6 @@ impl PciFunction for IvshmemPciFunction {
 mod tests {
     use std::{alloc::Layout, collections::BTreeMap, vec::Vec};
 
-    use axdevice::{BackingAllocation, SharedBackingAllocator};
     use axdevice_base::{
         ControllerInputId, InterruptTrigger, IrqResult, LpiId, MessageInterruptController,
         MessageInterruptSink, MsiDeviceId, MsiEventId, MsiMessage, VirtualInterruptController,
@@ -1328,48 +1325,107 @@ mod tests {
         /// plan-manager unit test drives the gate directly.
         fn open_memory_space_for_test(&self) {
             let _transition = self.transition.lock_irqsave();
-            self.state.lock_irqsave().memory_space_enabled = true;
-            self.reconcile(None).unwrap();
+            self.reconcile(None, Some(true)).unwrap();
         }
     }
 
-    /// Page-aligned heap allocator for adapter tests: the returned HPA is
-    /// the virtual address, which pure derivation paths never dereference.
+    /// Provider for adapter tests: every request owns real page-aligned heap
+    /// memory.
+    ///
+    /// The reported memory type is model evidence only: it lets the adapter be
+    /// driven for both kinds of storage without a platform, and the grant, the
+    /// stage-2 plans and the transport capability all publish what the owner
+    /// states.
     #[derive(Default)]
-    struct TestBackingAllocator;
+    struct TestBackingProvider {
+        live: Arc<Mutex<Vec<usize>>>,
+    }
 
-    unsafe impl SharedBackingAllocator for TestBackingAllocator {
-        fn allocate(&self, size: u64) -> Result<BackingAllocation, IvshmemError> {
-            let layout = Layout::from_size_align(size as usize, 0x1000).map_err(|_| {
-                IvshmemError::AllocationFailed {
-                    operation: "test backing layout",
+    /// One heap allocation owned by the adapter test provider.
+    struct TestBackingOwner {
+        base: usize,
+        size: u64,
+        memory_type: SharedMemoryType,
+        live: Arc<Mutex<Vec<usize>>>,
+    }
+
+    // SAFETY: `base` is the start of one page-aligned `alloc_zeroed` block of
+    // exactly `size` bytes, both reported bases are that block because the test
+    // host is an identity address domain, the bytes are zeroed before the owner
+    // leaves the provider, and no Rust reference is formed over them. The
+    // reported memory type is the model evidence of this test provider.
+    unsafe impl SharedMemory for TestBackingOwner {
+        fn hpa_base(&self) -> u64 {
+            self.base as u64
+        }
+
+        fn cpu_virtual_base(&self) -> *mut u8 {
+            self.base as *mut u8
+        }
+
+        fn size(&self) -> u64 {
+            self.size
+        }
+
+        fn memory_type(&self) -> SharedMemoryType {
+            self.memory_type
+        }
+
+        unsafe fn retire(self: Box<Self>) -> Result<(), IvshmemError> {
+            let layout = Layout::from_size_align(self.size as usize, 0x1000).map_err(|_| {
+                IvshmemError::InvalidBacking {
+                    detail: "test backing layout".into(),
                 }
             })?;
+            {
+                let mut live = self.live.lock().unwrap();
+                if !live.contains(&self.base) {
+                    return Ok(());
+                }
+                live.retain(|base| *base != self.base);
+            }
+            // SAFETY: the block came from `alloc_zeroed` with this exact layout
+            // and the ledger proved this owner still holds it.
+            unsafe { std::alloc::dealloc(self.base as *mut u8, layout) };
+            Ok(())
+        }
+    }
+
+    // SAFETY: every owner is the unique handle to one page-aligned heap block of
+    // exactly the requested size, zeroed before it leaves this provider, and the
+    // reported type is this model's stated evidence.
+    unsafe impl SharedMemoryProvider for TestBackingProvider {
+        fn acquire(
+            &self,
+            request: SharedMemoryRequest,
+        ) -> Result<Box<dyn SharedMemory>, IvshmemError> {
+            let layout =
+                Layout::from_size_align(request.size() as usize, request.alignment() as usize)
+                    .map_err(|_| IvshmemError::InvalidBacking {
+                        detail: "test backing layout".into(),
+                    })?;
+            // SAFETY: `alloc_zeroed` is called with the checked layout and its
+            // result is tested for null before it becomes an owner.
             let pointer = unsafe { std::alloc::alloc_zeroed(layout) };
             if pointer.is_null() {
                 return Err(IvshmemError::AllocationFailed {
                     operation: "test backing alloc",
                 });
             }
-            // SAFETY: `alloc_zeroed` returned the unique page-aligned
-            // allocation represented by this token.
-            Ok(
-                unsafe {
-                    BackingAllocation::from_raw_parts(pointer as usize as u64, size, pointer)
-                },
-            )
-        }
-
-        unsafe fn release(&self, allocation: BackingAllocation) {
-            let layout = Layout::from_size_align(allocation.size() as usize, 0x1000).unwrap();
-            // SAFETY: the pointer came from alloc_zeroed with the same
-            // layout and the move-only token is released exactly once.
-            unsafe { std::alloc::dealloc(allocation.virtual_base(), layout) };
+            self.live.lock().unwrap().push(pointer as usize);
+            Ok(Box::new(TestBackingOwner {
+                base: pointer as usize,
+                size: request.size(),
+                memory_type: request.memory_type(),
+                live: Arc::clone(&self.live),
+            }))
         }
     }
 
     fn test_registry() -> Arc<IvshmemLinkRegistry> {
-        Arc::new(IvshmemLinkRegistry::new(Arc::new(TestBackingAllocator)))
+        Arc::new(IvshmemLinkRegistry::new(Arc::new(
+            TestBackingProvider::default(),
+        )))
     }
 
     /// In-memory stage-2 port for adapter tests: mappings are recorded, and
@@ -1383,7 +1439,6 @@ mod tests {
 
     #[derive(Clone, Debug, Eq, PartialEq)]
     struct TestStage2Update {
-        revoke: Vec<GpaRange>,
         commit: Vec<DirectMapping>,
     }
 
@@ -1398,14 +1453,13 @@ mod tests {
     }
 
     impl Stage2Remap for TestStage2Remap {
-        fn update(
+        fn replace_ivshmem(
             &self,
             owner: &DeviceNodeId,
-            revoke: &[GpaRange],
-            commit: &[DirectMapping],
+            plan: Option<Arc<IvshmemDirectPlan>>,
         ) -> Result<(), DeviceError> {
+            let commit = plan.as_ref().map_or(&[][..], |plan| plan.mappings());
             self.updates.lock().unwrap().push(TestStage2Update {
-                revoke: revoke.to_vec(),
                 commit: commit.to_vec(),
             });
             if self.fail_next_update.swap(false, Ordering::AcqRel) {
@@ -1415,16 +1469,11 @@ mod tests {
                 });
             }
             let mut committed = self.committed.lock().unwrap();
-            let mut next = committed.remove(owner).unwrap_or_default();
-            next.extend_from_slice(commit);
-            next.retain(|mapping| {
-                let start = mapping.gpa_base();
-                let end = start + mapping.size();
-                !revoke
-                    .iter()
-                    .any(|range| start >= range.base() && end <= range.base() + range.size())
-            });
-            committed.insert(owner.clone(), next);
+            if plan.is_some() {
+                committed.insert(owner.clone(), commit.to_vec());
+            } else {
+                committed.remove(owner);
+            }
             Ok(())
         }
 
@@ -1614,6 +1663,7 @@ mod tests {
         .with_capability(
             axvisor_transport_capability(
                 profile,
+                profile.shared_memory_request().memory_type(),
                 layout.peer_epoch_base_offset(),
                 layout.peer_epoch_stride(),
             )
@@ -1643,6 +1693,7 @@ mod tests {
         let capability = |profile| {
             axvisor_transport_capability(
                 profile,
+                profile.shared_memory_request().memory_type(),
                 layout.peer_epoch_base_offset(),
                 layout.peer_epoch_stride(),
             )
@@ -1695,13 +1746,14 @@ mod tests {
             Bar2CachePolicy::WriteBack
         );
         assert_eq!(
-            transport_protocol(enabled_profile),
+            transport_protocol(enabled_profile.shared_memory_request().memory_type()),
             AXVISOR_TRANSPORT_PROTOCOL_WB
         );
         let layout =
             IvshmemMemoryLayout::derive(enabled_profile.bar2_size(), enabled_profile).unwrap();
         let enabled_capability = axvisor_transport_capability(
             enabled_profile,
+            enabled_profile.shared_memory_request().memory_type(),
             layout.peer_epoch_base_offset(),
             layout.peer_epoch_stride(),
         )
@@ -1736,13 +1788,14 @@ mod tests {
             Bar2CachePolicy::NonCacheable
         );
         assert_eq!(
-            transport_protocol(benchmark_profile),
+            transport_protocol(benchmark_profile.shared_memory_request().memory_type()),
             AXVISOR_TRANSPORT_PROTOCOL_NC
         );
         let benchmark_layout =
             IvshmemMemoryLayout::derive(benchmark_profile.bar2_size(), benchmark_profile).unwrap();
         let benchmark_capability = axvisor_transport_capability(
             benchmark_profile,
+            benchmark_profile.shared_memory_request().memory_type(),
             benchmark_layout.peer_epoch_base_offset(),
             benchmark_layout.peer_epoch_stride(),
         )
@@ -1764,6 +1817,7 @@ mod tests {
         let raw_layout = IvshmemMemoryLayout::derive(raw_profile.bar2_size(), raw_profile).unwrap();
         let raw_capability = axvisor_transport_capability(
             raw_profile,
+            raw_profile.shared_memory_request().memory_type(),
             raw_layout.peer_epoch_base_offset(),
             raw_layout.peer_epoch_stride(),
         )
@@ -2077,6 +2131,7 @@ mod tests {
         }
     }
 
+    const TEST_ECAM: u64 = 0x1000_0000_0000;
     struct HostModel {
         root: Arc<Mutex<Option<Arc<PciRootState>>>>,
         aperture_size: u64,
@@ -2110,7 +2165,14 @@ mod tests {
             let root = Arc::new(PciRootState::new(topology));
             *self.root.lock().unwrap() = Some(root.clone());
             let binding = Arc::new(PciRootBinding::new(id("pci-host"), root));
-            DeviceBundle::new().with_service::<PciRootBindingKey>(binding)
+            let mut bundle = DeviceBundle::new();
+            bundle.add_pci_ecam_config(Arc::new(PciEcamConfigFrontend::try_new(
+                TEST_ECAM,
+                0x10_0000,
+                binding.clone(),
+            )?))?;
+            bundle.add_lifecycle(Arc::new(PciRootLifecycle::new(binding.clone())));
+            bundle.with_service::<PciRootBindingKey>(binding)
         }
     }
 
@@ -2119,7 +2181,7 @@ mod tests {
         // reservations inside the endpoint models) for its whole lifetime;
         // holding the graph here mirrors that ownership.
         _graph: ResolvedDeviceGraph,
-        _runtime: DeviceRuntime,
+        runtime: DeviceRuntime,
         stage2: Arc<TestStage2Remap>,
         msi_sink: Arc<TestMessageSink>,
         binding: Arc<PciRootBinding>,
@@ -2140,14 +2202,26 @@ mod tests {
         }
 
         fn set_memory_space(&self, enabled: bool) {
-            self.binding
-                .write_config(
-                    self.bdf,
-                    ConfigOffset::new(4).unwrap(),
-                    AccessWidth::Word,
-                    u64::from(enabled) << 1,
-                )
-                .unwrap();
+            self.write_controlled(4, AccessWidth::Word, u64::from(enabled) << 1);
+        }
+
+        fn write_controlled(&self, offset: u64, width: AccessWidth, value: u64) {
+            use axdevice_base::{BusKind, DeviceVcpuId};
+            let address = TEST_ECAM
+                + (u64::from(self.bdf.device()) << 15)
+                + (u64::from(self.bdf.function()) << 12)
+                + offset;
+            let access = DeviceAccess::new(DeviceVcpuId::new(0), BusKind::Mmio, address, width);
+            let outcome = self.runtime.try_write(&access, value, None).unwrap();
+            let DeviceWriteOutcome::OwnedConfig(write) = outcome else {
+                panic!("expected a pending BAR or command transition");
+            };
+            self.runtime.suspend_lifecycle_devices().unwrap();
+            let pending = self.runtime.prepare_pci_write(write).unwrap();
+            let (owner, plan) = pending.mapping();
+            self.stage2.replace_ivshmem(owner, plan.cloned()).unwrap();
+            pending.commit().unwrap();
+            self.runtime.resume_lifecycle_devices().unwrap();
         }
 
         fn read_register(&self, offset: u64, width: AccessWidth) -> DeviceResult<u64> {
@@ -2306,7 +2380,7 @@ mod tests {
         );
         TestEndpoint {
             _graph: graph,
-            _runtime: runtime,
+            runtime,
             binding,
             root,
             bdf,
@@ -2427,15 +2501,7 @@ mod tests {
         // route, while the peer keeps its own route to the same bytes.
         const RELOCATED_BAR2: u64 = 0x0ffe_0000;
         const PREFETCHABLE_BAR_FLAG: u64 = 1 << 3;
-        peer0
-            .binding
-            .write_config(
-                peer0.bdf,
-                ConfigOffset::new(0x18).unwrap(),
-                AccessWidth::Dword,
-                RELOCATED_BAR2,
-            )
-            .unwrap();
+        peer0.write_controlled(0x18, AccessWidth::Dword, RELOCATED_BAR2);
         assert_eq!(
             peer0
                 .root
@@ -3196,7 +3262,6 @@ mod tests {
         peer.enable_memory();
         let updates = stage2.updates();
         assert_eq!(updates.len(), 1);
-        assert!(updates[0].revoke.is_empty());
         assert_eq!(updates[0].commit.len(), 3);
         assert_eq!(updates[0].commit[0].gpa_base(), peer.shared_bar);
 
@@ -3205,11 +3270,8 @@ mod tests {
         peer.set_memory_space(false);
         let updates = stage2.updates();
         assert_eq!(updates.len(), 2);
-        assert_eq!(
-            updates[1].revoke,
-            vec![GpaRange::new(peer.shared_bar, SHARED_MEMORY_SIZE)]
-        );
         assert!(updates[1].commit.is_empty());
+        assert!(stage2.diagnose(peer.shared_bar).is_none());
         // The BAR route is gone with decoding: BAR2 accesses no longer resolve.
         assert!(matches!(
             peer.binding
@@ -3221,7 +3283,6 @@ mod tests {
         peer.enable_memory();
         let updates = stage2.updates();
         assert_eq!(updates.len(), 3);
-        assert!(updates[2].revoke.is_empty());
         assert_eq!(updates[2].commit[0].gpa_base(), peer.shared_bar);
         assert_eq!(
             peer.binding
@@ -3329,7 +3390,11 @@ mod tests {
         let profile = LinkProfile::baseline();
         let layout = IvshmemMemoryLayout::derive(profile.bar2_size(), profile).unwrap();
         let backing = Arc::new(
-            SharedBarBacking::try_new(SHARED_MEMORY_SIZE, Arc::new(TestBackingAllocator)).unwrap(),
+            SharedBarBacking::try_new(
+                profile.shared_memory_request(),
+                &TestBackingProvider::default(),
+            )
+            .unwrap(),
         );
         let stage2 = Arc::new(TestStage2Remap::default());
         let online = Arc::new(AtomicBool::new(true));
@@ -3339,14 +3404,7 @@ mod tests {
             Arc::clone(&online),
         );
         let plan = |gpa| {
-            IvshmemDirectPlan::derive(
-                &layout,
-                gpa,
-                Arc::clone(&backing),
-                PeerId::new(0),
-                Bar2CachePolicy::NonCacheable,
-            )
-            .unwrap()
+            IvshmemDirectPlan::derive(&layout, gpa, Arc::clone(&backing), PeerId::new(0)).unwrap()
         };
 
         // Bind happens with decoding disabled, as real PCI firmware enumerates
@@ -3359,7 +3417,6 @@ mod tests {
         direct_plans.open_memory_space_for_test();
         let updates = stage2.updates();
         assert_eq!(updates.len(), 1);
-        assert!(updates[0].revoke.is_empty());
         assert_eq!(updates[0].commit[0].gpa_base(), INITIAL);
 
         let failed_revision = PciBarRevision::initial().next().unwrap();
@@ -3371,6 +3428,8 @@ mod tests {
                 .is_err()
         );
         assert_eq!(direct_plans.bar2_gpa(), Some(INITIAL));
+        assert!(stage2.diagnose(INITIAL).is_some());
+        assert!(stage2.diagnose(FAILED).is_none());
 
         direct_plans
             .replace_ordered(replacement_revision, plan(REPLACEMENT))
@@ -3380,34 +3439,35 @@ mod tests {
         let updates = stage2.updates();
         assert_eq!(updates.len(), 3);
         assert_eq!(updates[1].commit[0].gpa_base(), FAILED);
-        assert_eq!(
-            updates[2].revoke,
-            vec![GpaRange::new(INITIAL, SHARED_MEMORY_SIZE)]
-        );
         assert_eq!(updates[2].commit[0].gpa_base(), REPLACEMENT);
+        assert!(stage2.diagnose(INITIAL).is_none());
+        assert!(stage2.diagnose(REPLACEMENT).is_some());
         direct_plans
             .replace_ordered(failed_revision, plan(FAILED))
             .unwrap();
         assert_eq!(direct_plans.bar2_gpa(), Some(REPLACEMENT));
         assert_eq!(stage2.updates().len(), 3);
 
-        // Closing revokes the installed range and forgets the plan.
-        direct_plans.close().unwrap();
+        // A failed revoke leaves the owner available for retry, but the
+        // endpoint must not admit another mapping while stop is pending.
+        stage2.fail_next_update();
+        assert!(direct_plans.close().is_err());
         assert!(!online.load(Ordering::Acquire));
+        assert_eq!(direct_plans.bar2_gpa(), Some(REPLACEMENT));
+        assert!(direct_plans.bind(plan(INITIAL)).is_err());
+        assert_eq!(stage2.updates().len(), 4);
+
+        direct_plans.close().unwrap();
         assert_eq!(direct_plans.bar2_gpa(), None);
         assert!(direct_plans.mappings().is_empty());
         let updates = stage2.updates();
-        assert_eq!(updates.len(), 4);
-        assert_eq!(
-            updates[3].revoke,
-            vec![GpaRange::new(REPLACEMENT, SHARED_MEMORY_SIZE)]
-        );
-        assert!(updates[3].commit.is_empty());
+        assert_eq!(updates.len(), 5);
+        for update in &updates[3..] {
+            assert!(update.commit.is_empty());
+        }
 
-        // Repeating close with no installed plan must not issue a stage-2
-        // update, and a stopped endpoint must reject a later bind.
         direct_plans.close().unwrap();
-        assert_eq!(stage2.updates().len(), 4);
+        assert_eq!(stage2.updates().len(), 5);
         assert!(direct_plans.bind(plan(INITIAL)).is_err());
     }
 
@@ -3764,6 +3824,7 @@ mod tests {
         let layout = IvshmemMemoryLayout::derive(profile.bar2_size(), profile).unwrap();
         let capability = axvisor_transport_capability(
             profile,
+            profile.shared_memory_request().memory_type(),
             layout.peer_epoch_base_offset(),
             layout.peer_epoch_stride(),
         )

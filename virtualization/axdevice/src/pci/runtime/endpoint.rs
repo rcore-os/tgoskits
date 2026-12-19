@@ -465,6 +465,35 @@ pub trait PciFunction: Device {
         false
     }
 
+    /// Returns whether the VM control owner publishes this endpoint's delayed
+    /// config transitions.
+    ///
+    /// Opting in states that the endpoint hands the exact transition it
+    /// prepared to the control owner instead of publishing it from the guest
+    /// write. The control owner then owns the whole effect: taking the scoped
+    /// endpoint lease, draining access and DMA, invalidating the root route and
+    /// publishing the transition before the vCPU resumes. Only a transition
+    /// this endpoint delayed through
+    /// [`Self::requires_delayed_config_commit`] can be handed over, because a
+    /// committed-then-notified shape cannot be refused after the root already
+    /// mutated it. The default keeps the synchronous consumer: the guest write
+    /// publishes the transition itself and no owned value ever leaves it.
+    fn defers_config_commit_to_control(&self) -> bool {
+        false
+    }
+
+    /// Prepares direct mappings while the VM owner holds the paused route.
+    /// No endpoint or configuration state may change before publication.
+    fn prepare_direct_change(
+        self: Arc<Self>,
+        _change: crate::PciConfigWriteChange,
+    ) -> DeviceResult<crate::PciDirectChange> {
+        Err(DeviceError::Unsupported {
+            operation: "prepare direct PCI mapping",
+            detail: "endpoint has no direct mapping provider".into(),
+        })
+    }
+
     /// Returns whether endpoint-owned interrupt state is pending.
     fn intx_pending(&self) -> bool {
         false

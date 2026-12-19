@@ -384,3 +384,138 @@ impl DmaOp for TrackingDmaOp {
         }
     }
 }
+
+/// Cache-maintenance hook a shared provider observed for its real storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedCacheOp {
+    ForDevice(DmaDirection),
+    ForCpu(DmaDirection),
+}
+
+/// Real byte storage that independently mapped device views share.
+pub struct RecordingSharedStorage {
+    bytes: Vec<u8>,
+    gate: Arc<DmaMemoryAccess>,
+    cpu_memory_type: CpuMemoryType,
+    cache_ops: Mutex<Vec<SharedCacheOp>>,
+}
+
+impl RecordingSharedStorage {
+    pub fn new(len: usize, cpu_memory_type: CpuMemoryType) -> Arc<Self> {
+        Arc::new(Self {
+            bytes: vec![0; len],
+            gate: Arc::new(DmaMemoryAccess::default()),
+            cpu_memory_type,
+            cache_ops: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Device segment covering exactly the retained bytes.
+    pub fn segment(&self) -> DmaSegment {
+        DmaSegment::new(
+            DmaAddr::from(self.bytes.as_ptr() as u64),
+            NonZeroUsize::new(self.bytes.len()).expect("shared test storage must not be empty"),
+        )
+    }
+
+    /// Device segments splitting the retained bytes into two adjacent ranges.
+    pub fn split_segments(&self) -> Vec<DmaSegment> {
+        let mid = self.bytes.len() / 2;
+        let base = self.bytes.as_ptr() as u64;
+        vec![
+            DmaSegment::new(
+                DmaAddr::from(base),
+                NonZeroUsize::new(mid).expect("shared test storage must hold two segments"),
+            ),
+            DmaSegment::new(
+                DmaAddr::from(base + mid as u64),
+                NonZeroUsize::new(self.bytes.len() - mid)
+                    .expect("shared test storage must hold two segments"),
+            ),
+        ]
+    }
+
+    /// Cache-maintenance hooks recorded so far, in call order.
+    pub fn cache_ops(&self) -> Vec<SharedCacheOp> {
+        self.cache_ops.lock().unwrap().clone()
+    }
+}
+
+/// Zero-copy shared mapping over [`RecordingSharedStorage`].
+///
+/// It records the cache-maintenance hooks instead of running hardware cache
+/// operations, so the DMA API can be exercised without a cache controller.
+///
+/// The fixture reports the capability that created the importing pool, which is
+/// what a real provider does: it was handed the device by the same owner.
+pub struct RecordingSharedBacking {
+    device: DeviceDma,
+    storage: Arc<RecordingSharedStorage>,
+    segments: Vec<DmaSegment>,
+    direction: DmaDirection,
+}
+
+/// Creates one device view of `storage` for `device` in the given direction.
+pub fn shared_backing(
+    device: &DeviceDma,
+    storage: &Arc<RecordingSharedStorage>,
+    direction: DmaDirection,
+) -> Box<dyn DmaSharedMappingBacking> {
+    shared_backing_segments(device, storage, direction, vec![storage.segment()])
+}
+
+/// Creates one device view over the given real segments of `storage`.
+pub fn shared_backing_segments(
+    device: &DeviceDma,
+    storage: &Arc<RecordingSharedStorage>,
+    direction: DmaDirection,
+    segments: Vec<DmaSegment>,
+) -> Box<dyn DmaSharedMappingBacking> {
+    Box::new(RecordingSharedBacking {
+        device: device.clone(),
+        storage: Arc::clone(storage),
+        segments,
+        direction,
+    })
+}
+
+// SAFETY: the backing retains the real byte storage together with the shared
+// gate, reports the attributes of its single segment at a stable address, and
+// never hands those bytes out as a Rust reference or slice.
+unsafe impl DmaSharedMappingBacking for RecordingSharedBacking {
+    fn device(&self) -> &DeviceDma {
+        &self.device
+    }
+
+    fn cpu_memory_type(&self) -> CpuMemoryType {
+        self.storage.cpu_memory_type
+    }
+
+    fn direction(&self) -> DmaDirection {
+        self.direction
+    }
+
+    fn segments(&self) -> &[DmaSegment] {
+        &self.segments
+    }
+
+    fn access_gate(&self) -> &Arc<DmaMemoryAccess> {
+        &self.storage.gate
+    }
+
+    unsafe fn sync_for_device(&self, direction: DmaDirection) {
+        self.storage
+            .cache_ops
+            .lock()
+            .unwrap()
+            .push(SharedCacheOp::ForDevice(direction));
+    }
+
+    unsafe fn sync_for_cpu(&self, direction: DmaDirection) {
+        self.storage
+            .cache_ops
+            .lock()
+            .unwrap()
+            .push(SharedCacheOp::ForCpu(direction));
+    }
+}

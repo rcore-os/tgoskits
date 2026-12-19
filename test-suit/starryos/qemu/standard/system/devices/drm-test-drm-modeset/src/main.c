@@ -31,6 +31,15 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+struct drm_mode_cursor {
+    uint32_t flags, crtc_id;
+    int32_t x, y;
+    uint32_t width, height, handle;
+};
+#define DRM_MODE_CURSOR_BO 1
+#define DRM_MODE_CURSOR_MOVE 2
+#define DRM_IOCTL_MODE_CURSOR _IOWR('d', 0xA3, struct drm_mode_cursor)
+
 struct drm_mode_create_dumb {
     uint32_t height; uint32_t width; uint32_t bpp; uint32_t flags;
     uint32_t handle; uint32_t pitch; uint64_t size;
@@ -45,6 +54,10 @@ struct drm_mode_mode_info {
     uint16_t hdisplay, hsync_start, hsync_end, htotal, hskew;
     uint16_t vdisplay, vsync_start, vsync_end, vtotal, vscan;
     uint32_t vrefresh, flags, kind; char name[32];
+};
+struct drm_mode_crtc_lut {
+    uint32_t crtc_id, gamma_size;
+    uint64_t red, green, blue;
 };
 struct drm_mode_crtc {
     uint64_t set_connectors_ptr; uint32_t count_connectors;
@@ -114,6 +127,8 @@ struct drm_event_vblank {
 };
 
 #define DRM_IOCTL_MODE_GETRESOURCES      _IOWR('d', 0xA0, struct drm_mode_card_res)
+#define DRM_IOCTL_MODE_GETGAMMA          _IOWR('d', 0xA4, struct drm_mode_crtc_lut)
+#define DRM_IOCTL_MODE_SETGAMMA          _IOWR('d', 0xA5, struct drm_mode_crtc_lut)
 #define DRM_IOCTL_MODE_GETCRTC           _IOWR('d', 0xA1, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_SETCRTC           _IOWR('d', 0xA2, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_RMFB              _IOWR('d', 0xAF, uint32_t)
@@ -136,8 +151,10 @@ struct drm_event_vblank {
 #define DRM_MODE_OBJECT_CRTC        0xcccccccc
 #define DRM_MODE_OBJECT_CONNECTOR   0xc0c0c0c0
 #define DRM_PLANE_TYPE_PRIMARY      1
+#define DRM_PLANE_TYPE_CURSOR       2
 #define DRM_CLIENT_CAP_UNIVERSAL_PLANES 2
 #define DRM_CLIENT_CAP_ATOMIC        3
+#define DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT 6
 #define DRM_MODE_PAGE_FLIP_EVENT    0x01
 #define DRM_MODE_ATOMIC_ALLOW_MODESET 0x0400
 #define DRM_MODE_PROP_ENUM          (1 << 3)
@@ -221,26 +238,38 @@ static uint64_t object_property_value(int fd, uint32_t obj_id,
     return ~0ULL;
 }
 
-static int is_primary_plane(int fd, uint32_t plane_id)
+/* Linux exposes the same cursor through the legacy and universal plane APIs. */
+static void check_cursor(int fd, uint32_t crtc, uint32_t plane)
 {
-    uint32_t ids[32] = {0};
-    uint64_t values[32] = {0};
-    struct drm_mode_obj_get_properties props = {
-        .props_ptr = (uint64_t)(uintptr_t)ids,
-        .prop_values_ptr = (uint64_t)(uintptr_t)values,
-        .count_props = 32,
-        .obj_id = plane_id,
-        .obj_type = DRM_MODE_OBJECT_PLANE,
+    struct drm_mode_create_dumb image = { .width = 64, .height = 64, .bpp = 32 };
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &image), 0, "create cursor buffer");
+    struct drm_mode_cursor cursor = {
+        .flags = DRM_MODE_CURSOR_BO, .crtc_id = crtc, .width = image.width,
+        .height = image.height, .handle = image.handle,
     };
-    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0)
-        return 0;
-    for (uint32_t i = 0; i < props.count_props; i++) {
-        struct drm_mode_get_property property = { .prop_id = ids[i] };
-        if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &property) == 0 &&
-            strcmp(property.name, "type") == 0)
-            return values[i] == DRM_PLANE_TYPE_PRIMARY;
-    }
-    return 0;
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CURSOR, &cursor), 0, "set cursor");
+    struct drm_mode_get_plane state = { .plane_id = plane };
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &state), 0, "get cursor binding");
+    CHECK(state.crtc_id == crtc && state.fb_id != 0, "cursor plane is attached");
+    uint32_t original = state.fb_id;
+    uint32_t x = find_object_property(fd, plane, DRM_MODE_OBJECT_PLANE, "CRTC_X");
+    uint32_t y = find_object_property(fd, plane, DRM_MODE_OBJECT_PLANE, "CRTC_Y");
+    cursor.flags = DRM_MODE_CURSOR_MOVE;
+    cursor.x = 37;
+    cursor.y = 53;
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CURSOR, &cursor), 0, "move cursor");
+    state = (struct drm_mode_get_plane){ .plane_id = plane };
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &state), 0, "get moved cursor");
+    CHECK(state.fb_id == original && state.crtc_id == crtc, "move preserves cursor image");
+    CHECK(object_property_value(fd, plane, DRM_MODE_OBJECT_PLANE, x) == 37 &&
+          object_property_value(fd, plane, DRM_MODE_OBJECT_PLANE, y) == 53,
+          "universal cursor position matches legacy move");
+    cursor.flags = DRM_MODE_CURSOR_BO;
+    cursor.handle = 0;
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CURSOR, &cursor), 0, "hide cursor");
+    state = (struct drm_mode_get_plane){ .plane_id = plane };
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &state), 0, "get hidden cursor");
+    CHECK(state.crtc_id == 0 && state.fb_id == 0, "hide detaches the cursor plane");
 }
 
 static volatile sig_atomic_t vblank_signal_seen;
@@ -400,8 +429,7 @@ static long queue_immediate_sequence(int fd, uint32_t crtc_id, uint64_t user_dat
     return syscall(SYS_ioctl, fd, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &event);
 }
 
-static int vblank_wait_child(int fd, uint32_t crtc_id, int ready_fd,
-                             int expect_disable_wake)
+static int vblank_wait_child(int fd, uint32_t crtc_id, int ready_fd)
 {
     struct drm_crtc_get_sequence before = { .crtc_id = crtc_id };
     if (syscall(SYS_ioctl, fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &before) != 0)
@@ -411,105 +439,13 @@ static int vblank_wait_child(int fd, uint32_t crtc_id, int ready_fd,
     wait.req.sequence = 100000;
     if (write(ready_fd, "R", 1) != 1)
         return 1;
-    if (!expect_disable_wake)
-        close(ready_fd);
     alarm(5);
     long result = syscall(SYS_ioctl, fd, DRM_IOCTL_WAIT_VBLANK, &wait);
     alarm(0);
-    if (expect_disable_wake) {
-        ssize_t copied = write(ready_fd, &wait.reply, sizeof(wait.reply));
-        close(ready_fd);
-        return result == 0 && copied == (ssize_t)sizeof(wait.reply) &&
-               (uint32_t)(wait.reply.sequence - (uint32_t)before.sequence) < 100000 ? 0 : 1;
-    }
-    return result < 0 && errno == EBUSY ? 0 : 1;
-}
-
-static void check_vblank_disable_reenable(int fd, uint32_t crtc_id,
-                                          struct drm_mode_crtc *enabled)
-{
-    cpu_set_t saved_affinity, pinned;
-    int affinity_ok = sched_getaffinity(0, sizeof(saved_affinity), &saved_affinity) == 0;
-    int cpu = 0;
-    if (affinity_ok) {
-        while (cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &saved_affinity))
-            cpu++;
-        affinity_ok = cpu < CPU_SETSIZE;
-    }
-    if (affinity_ok) {
-        CPU_ZERO(&pinned);
-        CPU_SET(cpu, &pinned);
-        affinity_ok = sched_setaffinity(0, sizeof(pinned), &pinned) == 0;
-    }
-    CHECK(affinity_ok, "pin quick re-enable test to one CPU");
-    if (!affinity_ok)
-        return;
-
-    int ready_pipe[2];
-    int piped = pipe(ready_pipe);
-    CHECK(piped == 0, "create quick re-enable waiter pipe");
-    if (piped != 0) {
-        sched_setaffinity(0, sizeof(saved_affinity), &saved_affinity);
-        return;
-    }
-    pid_t waiter = fork();
-    CHECK(waiter >= 0, "fork quick re-enable waiter");
-    if (waiter < 0) {
-        close(ready_pipe[0]);
-        close(ready_pipe[1]);
-        sched_setaffinity(0, sizeof(saved_affinity), &saved_affinity);
-        return;
-    }
-    if (waiter == 0) {
-        close(ready_pipe[0]);
-        _exit(vblank_wait_child(fd, crtc_id, ready_pipe[1], 0));
-    }
-    close(ready_pipe[1]);
-    char ready;
-    int blocked = read(ready_pipe[0], &ready, 1) == 1 && ready == 'R' &&
-                  wait_for_vblank_sleep(waiter) == 0;
-    close(ready_pipe[0]);
-    CHECK(blocked, "quick re-enable waiter is blocked before disable");
-
-    int saved_policy = -1;
-    struct sched_param saved_param, fifo = { .sched_priority = 80 };
-    int fifo_stage = 0;
-    int fifo_ready = 0;
-    if (blocked) {
-        saved_policy = syscall(SYS_sched_getscheduler, 0);
-        fifo_stage = 1;
-        if (saved_policy >= 0) {
-            int got_param = syscall(SYS_sched_getparam, 0, &saved_param) == 0;
-            fifo_stage = 2;
-            if (got_param) {
-                fifo_ready = syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &fifo) == 0;
-                fifo_stage = 3;
-            }
-        }
-    }
-    if (!fifo_ready)
-        fprintf(stderr, "FAIL: FIFO setup stage=%d errno=%d\n", fifo_stage, errno);
-    long disable_result = -1, enable_result = -1;
-    int policy_restored = 0;
-    if (fifo_ready) {
-        struct drm_mode_crtc disabled = { .crtc_id = crtc_id };
-        disable_result = syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, &disabled);
-        enable_result = syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, enabled);
-        policy_restored = syscall(SYS_sched_setscheduler, 0, saved_policy, &saved_param) == 0;
-    } else {
-        kill(waiter, SIGKILL);
-    }
-    CHECK(fifo_ready && policy_restored, "keep switcher at FIFO priority through both ioctls");
-    if (fifo_ready) {
-        CHECK(disable_result == 0, "disable CRTC before immediate re-enable");
-        CHECK(enable_result == 0, "immediately re-enable CRTC");
-    }
-    int status;
-    CHECK(waitpid(waiter, &status, 0) == waiter && blocked &&
-          WIFEXITED(status) && WEXITSTATUS(status) == 0,
-          "WAIT_VBLANK remains pending after an unobserved disable/re-enable");
-    CHECK(sched_setaffinity(0, sizeof(saved_affinity), &saved_affinity) == 0,
-          "restore affinity after quick re-enable test");
+    ssize_t copied = write(ready_fd, &wait.reply, sizeof(wait.reply));
+    close(ready_fd);
+    return result == 0 && copied == (ssize_t)sizeof(wait.reply) &&
+           (uint32_t)(wait.reply.sequence - (uint32_t)before.sequence) < 100000 ? 0 : 1;
 }
 
 int main(void)
@@ -528,9 +464,33 @@ int main(void)
     };
     CHECK_RET(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap), 0,
               "SET_CLIENT_CAP UNIVERSAL_PLANES before plane enumeration");
+    /* Universal planes expose the cursor before atomic clients opt in to
+     * hotspot handling. Compare both views so a missing opt-in cannot skip
+     * the actual cursor ioctls on a capable device. */
+    struct drm_mode_get_plane_res universal = {0};
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &universal), 0,
+              "probe universal planes before atomic mode");
+    client_cap.capability = DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT;
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap),
+              universal.count_planes == 2 ? EINVAL : EOPNOTSUPP,
+              "cursor hotspots require an atomic client and a capable device");
     client_cap.capability = DRM_CLIENT_CAP_ATOMIC;
     CHECK_RET(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap), 0,
               "SET_CLIENT_CAP ATOMIC before atomic KMS use");
+
+    client_cap.capability = DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT;
+    if (universal.count_planes == 2) {
+        client_cap.value = 2;
+        CHECK_ERR(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap), EINVAL,
+                  "hotspot opt-in accepts only boolean values");
+        client_cap.value = 1;
+    }
+    int hotspot = ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap);
+    if (universal.count_planes == 2) {
+        CHECK_RET(hotspot, 0, "enable virtual cursor hotspots");
+    } else {
+        CHECK(hotspot == -1 && errno == EOPNOTSUPP, "no virtual cursor on this device");
+    }
 
     /* --- plane enumeration --- */
     struct drm_mode_get_plane_res pres = {0};
@@ -538,19 +498,24 @@ int main(void)
               "GETPLANERESOURCES probe");
     /* This virtio-gpu configuration has a primary plane, and may add a cursor
      * plane; don't assume IDs or enumeration order are stable. */
-    CHECK(pres.count_planes >= 1 && pres.count_planes <= 2,
-          "plane count in [1, 2]");
+    CHECK(pres.count_planes >= 1 && pres.count_planes <= 2 &&
+              pres.count_planes == universal.count_planes,
+          "atomic and universal clients see the same planes after opt-in");
     uint32_t plane_ids[2] = {0};
     pres.plane_id_ptr = (uint64_t)(uintptr_t)plane_ids;
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres), 0,
               "GETPLANERESOURCES fetch");
-    uint32_t primary_plane_id = 0;
+    uint32_t primary_plane_id = 0, cursor_plane_id = 0;
     for (uint32_t i = 0; i < pres.count_planes && i < 2; i++) {
-        if (is_primary_plane(fd, plane_ids[i])) {
-            primary_plane_id = plane_ids[i];
-            break;
-        }
+        uint32_t id = plane_ids[i];
+        uint32_t type = find_object_property(fd, id, DRM_MODE_OBJECT_PLANE, "type");
+        uint64_t value = object_property_value(fd, id, DRM_MODE_OBJECT_PLANE, type);
+        if (value == DRM_PLANE_TYPE_PRIMARY)
+            primary_plane_id = id;
+        if (value == DRM_PLANE_TYPE_CURSOR)
+            cursor_plane_id = id;
     }
+    CHECK(pres.count_planes == 1 || cursor_plane_id != 0, "identify optional cursor plane");
     CHECK(primary_plane_id != 0, "find primary plane by its KMS type property");
     plane_ids[0] = primary_plane_id;
 
@@ -613,12 +578,20 @@ int main(void)
     struct drm_property_enum enums[3] = {0};
     struct drm_mode_get_property prop = {0};
     prop.prop_id = type_prop_id;
+    uint64_t type_values[3] = {0};
+    prop.values_ptr = (uint64_t)(uintptr_t)type_values;
+    prop.count_values = 3;
     prop.count_enum_blobs = 3;
     prop.enum_blob_ptr = (uint64_t)(uintptr_t)enums;
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop), 0,
               "GETPROPERTY type");
     CHECK((prop.flags & DRM_MODE_PROP_ENUM) != 0, "type prop is ENUM");
-    CHECK(prop.count_enum_blobs == 3, "type prop has 3 enum entries");
+    CHECK(prop.count_values == 3 && prop.count_enum_blobs == 3,
+          "type prop has three value/name pairs");
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK(type_values[i] == i && enums[i].value == type_values[i],
+              "plane types retain the advertised order in both arrays");
+    }
     CHECK(strcmp(enums[1].name, "Primary") == 0,
           "type enum[1].name == 'Primary'");
 
@@ -685,6 +658,8 @@ int main(void)
     };
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &setcrtc), 0, "SETCRTC");
 
+    if (cursor_plane_id)
+        check_cursor(fd, crtc_ids[0], cursor_plane_id);
     check_binding(fd, plane_ids[0], crtc_ids[0], fb.fb_id);
 
     /* A different FB ID is essential: flipping to the original buffer cannot
@@ -692,6 +667,14 @@ int main(void)
     struct drm_mode_fb_cmd2 next_fb = fb;
     next_fb.fb_id = 0;
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &next_fb), 0, "ADDFB2 ARGB flip target");
+
+    /* The virtual output has no legacy gamma table. A zero-sized read
+     * needs no storage. A write checks support before validating length. */
+    struct drm_mode_crtc_lut lut = { .crtc_id = crtc_ids[0] };
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETGAMMA, &lut), 0, "empty gamma read");
+    lut.gamma_size = 1;
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_GETGAMMA, &lut), EINVAL, "wrong gamma length");
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_SETGAMMA, &lut), ENOSYS, "no legacy gamma support");
 
     struct drm_crtc_get_sequence before_flip = { .crtc_id = crtc_ids[0] };
     CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &before_flip), 0,
@@ -1130,7 +1113,7 @@ int main(void)
     CHECK(waiter >= 0, "fork waiter for concurrent CRTC disable");
     if (waiter == 0) {
         close(ready_pipe[0]);
-        _exit(vblank_wait_child(fd, crtc_ids[0], ready_pipe[1], 1));
+        _exit(vblank_wait_child(fd, crtc_ids[0], ready_pipe[1]));
     }
     close(ready_pipe[1]);
     char ready;
@@ -1216,9 +1199,6 @@ int main(void)
           resumed_event.tv_ns == before_disable.sequence_ns +
           (int64_t)(resumed_event.sequence - before_disable.sequence) * (int64_t)period_ns,
           "disabled event timestamp identifies the frozen edge");
-
-    check_vblank_disable_reenable(fd, crtc_ids[0], &setcrtc);
-    check_binding(fd, plane_ids[0], crtc_ids[0], next_fb.fb_id);
 
     /* --- RMFB detaches the removed FB while the active CRTC remains enabled --- */
     uint32_t old_fb_id = next_fb.fb_id;

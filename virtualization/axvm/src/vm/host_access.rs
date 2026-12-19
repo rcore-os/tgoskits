@@ -13,6 +13,7 @@ use crate::{
 /// The lease covers all direct host access, including ports without a mapping.
 pub(crate) struct HostAccess {
     pending: Vec<VmStage2Mapping>,
+    installed: Vec<VmStage2Mapping>,
     dma_blocker: Option<HostDmaBlocker>,
     _lease: Option<HostIoLease>,
 }
@@ -25,12 +26,17 @@ impl HostAccess {
     ) -> AxVmResult<Self> {
         Ok(Self {
             pending: layout.mappings().to_vec(),
+            installed: Vec::new(),
             dma_blocker: ports.first().map(|port| HostDmaBlocker::Port {
                 base: port.base,
                 length: port.length,
             }),
             _lease: HostIoLease::reserve(owner, layout.mappings(), ports)?,
         })
+    }
+
+    pub(crate) fn installed_mappings(&self) -> &[VmStage2Mapping] {
+        &self.installed
     }
 
     pub(crate) fn overlaps_pending(&self, start: GuestPhysAddr, length: usize) -> bool {
@@ -58,7 +64,9 @@ impl HostAccess {
                 length: mapping.size,
             });
         }
-        std::mem::take(&mut self.pending)
+        let batch = std::mem::take(&mut self.pending);
+        self.installed.extend_from_slice(&batch);
+        batch
     }
 
     pub(super) const fn dma_blocker(&self) -> Option<HostDmaBlocker> {
@@ -204,7 +212,7 @@ impl fmt::Display for HostDmaBlocker {
 
 #[cfg(all(test, feature = "host-test"))]
 mod tests {
-    use axvm_types::{AddressSpacePolicy, HostDeviceAssignment};
+    use axdevice::HostPassthroughMapping;
 
     use super::*;
     use crate::layout::build_address_layout;
@@ -212,11 +220,9 @@ mod tests {
     #[test]
     fn implicit_windows_exclude_other_owners_before_the_first_access() {
         let layout = build_address_layout(
-            AddressSpacePolicy::Passthrough,
             0x4000_0000,
             0x2000,
-            &[],
-            &[],
+            [HostPassthroughMapping::new(0x4000_0000, 0x4000_0000, 0x2000).unwrap()],
             &[],
             &[],
         )
@@ -248,11 +254,9 @@ mod tests {
     fn host_ports_and_mmio_are_reserved_together_in_separate_address_spaces() {
         let empty = VmAddressLayout::default();
         let page = build_address_layout(
-            AddressSpacePolicy::Passthrough,
             0xf000,
             0x1000,
-            &[],
-            &[],
+            [HostPassthroughMapping::new(0xf000, 0xf000, 0x1000).unwrap()],
             &[],
             &[],
         )
@@ -318,23 +322,11 @@ mod tests {
         let layout = |ranges: &[(usize, usize)]| {
             let devices = ranges
                 .iter()
-                .map(|&(gpa, hpa)| HostDeviceAssignment {
-                    base_gpa: gpa,
-                    base_hpa: hpa,
-                    length: 0x100,
-                    ..Default::default()
+                .map(|&(gpa, hpa)| {
+                    HostPassthroughMapping::new(gpa as u64, hpa as u64, 0x100).unwrap()
                 })
                 .collect::<Vec<_>>();
-            build_address_layout(
-                AddressSpacePolicy::Virtualized,
-                0,
-                0x1_0000,
-                &devices,
-                &[],
-                &[],
-                &[],
-            )
-            .unwrap()
+            build_address_layout(0, 0x1_0000, devices, &[], &[]).unwrap()
         };
         let first = layout(&[(0x1000, 0x1000_0000)]);
         // Different GPAs and disjoint byte ranges still expose the same HPA page.

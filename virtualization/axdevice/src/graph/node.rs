@@ -43,7 +43,7 @@ impl fmt::Display for DeviceNodeId {
 pub enum DeviceNodeKind {
     /// A device built entirely by the VMM.
     Virtual,
-    /// A host device whose firmware identity and resources are preserved.
+    /// A physical device exposed by direct mapping or forwarded register access.
     HostPassthrough,
     /// A virtual implementation replacing a host firmware device.
     HostReplacement,
@@ -146,6 +146,11 @@ impl DeviceNodeSpec {
     /// Creates a virtual replacement for one host-described device.
     pub fn host_replacement(id: DeviceNodeId, model: Arc<dyn DeviceModel>) -> Self {
         Self::runtime(id, DeviceNodeKind::HostReplacement, model)
+    }
+
+    /// Creates a passthrough node whose model forwards accesses to host hardware.
+    pub fn forwarded_host_device(id: DeviceNodeId, model: Arc<dyn DeviceModel>) -> Self {
+        Self::runtime(id, DeviceNodeKind::HostPassthrough, model)
     }
 
     /// Creates a host passthrough node with fixed resource reservations.
