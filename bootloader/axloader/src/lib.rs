@@ -14,6 +14,8 @@ pub mod elf_image;
 pub mod boot_job;
 pub mod efi_image;
 pub mod elf;
+#[cfg(any(test, all(target_arch = "riscv64", target_os = "uefi")))]
+pub mod fdt_image;
 pub mod http_control;
 pub mod integrity;
 pub mod ota;

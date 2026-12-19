@@ -18,7 +18,7 @@ pub(crate) const LAUNCHER_BIN: &str = "axloader-launcher";
 pub(crate) const DEFAULT_UEFI_TARGET: &str = "x86_64-unknown-uefi";
 pub(crate) const LOONGARCH64_UEFI_TARGET: &str = "loongarch64-unknown-uefi";
 const LOONGARCH64_ARCEOS_EFI_TARGET: &str = "loongarch64-unknown-none-softfloat";
-const RISCV64_UEFI_TARGET: &str = "riscv64-unknown-uefi";
+pub(crate) const RISCV64_UEFI_TARGET: &str = "riscv64-unknown-uefi";
 const PE_MACHINE_RISCV64: u16 = 0x5064;
 const ELF_MACHINE_RISCV64: u16 = 243;
 const PE_MACHINE_X86_64: u16 = 0x8664;
@@ -69,7 +69,7 @@ pub struct ArgsTestQemu {
     #[arg(long, default_value = DEFAULT_UEFI_TARGET)]
     pub target: String,
 
-    /// Start directly with an assigned v6 OTA on the persistent FAT disk.
+    /// Start directly with an assigned v7 OTA on the persistent FAT disk.
     #[arg(long)]
     pub server_only: bool,
 
@@ -147,11 +147,6 @@ async fn test_with_context(
         );
         return run_loongarch_arceos_efi_smoke(workspace);
     }
-    let local = args.target == RISCV64_UEFI_TARGET;
-    ensure!(
-        !local || !args.server_only,
-        "--server-only requires an OTA target"
-    );
     let firmware = match (args.firmware_code, args.firmware_vars) {
         (Some(code), Some(vars)) => Some(OvmfFirmware::from_paths(code, vars)?),
         (None, None) => None,
@@ -163,18 +158,14 @@ async fn test_with_context(
         ["test", "-p", AXLOADER_PACKAGE, "--all-targets"],
     )?;
     run_loader_check(workspace.root(), workspace.target_dir(), &args.target)?;
-    let loader = run_loader_build(
-        workspace.root(),
-        workspace.target_dir(),
-        &args.target,
-        true,
-        !local,
-    )?;
-    if local {
-        esp_qemu::test(workspace, &loader, firmware).await
-    } else {
-        crate::test::ota::test_direct_ota(workspace, &args.target, args.server_only, firmware).await
+    // Keep fault injection out of the production EFI artifacts.
+    let target_dir = workspace.axbuild_artifact_dir().join("axloader/qemu-build");
+    let loader = run_loader_build(workspace.root(), &target_dir, &args.target, true, true)?;
+    if args.target == RISCV64_UEFI_TARGET && !args.server_only {
+        esp_qemu::test(workspace, &loader, firmware.clone()).await?;
     }
+    crate::test::ota::test_direct_ota(workspace, &loader, &args.target, args.server_only, firmware)
+        .await
 }
 
 fn run_loongarch_arceos_efi_smoke(
@@ -225,7 +216,7 @@ fn run_loader_build(
     target_dir: &Path,
     target: &str,
     release: bool,
-    inject_202_write_failure: bool,
+    inject_qemu_faults: bool,
 ) -> anyhow::Result<PathBuf> {
     let plan = LoaderBuildPlan::for_target(target)?;
     let mut args = vec![
@@ -237,19 +228,16 @@ fn run_loader_build(
         "--bin".to_string(),
         AXLOADER_BIN.to_string(),
     ];
-    if target != RISCV64_UEFI_TARGET {
-        args.extend([
-            "--bin".into(),
-            LAUNCHER_BIN.into(),
-            "--features".into(),
-            if inject_202_write_failure {
-                "uefi-launcher,qemu-fail-202-write"
-            } else {
-                "uefi-launcher"
-            }
-            .into(),
-        ]);
-    }
+    args.extend(["--bin".into(), LAUNCHER_BIN.into()]);
+    args.extend([
+        "--features".into(),
+        if inject_qemu_faults {
+            "uefi-launcher,qemu-fail-202-write,qemu-snp-receive-error"
+        } else {
+            "uefi-launcher"
+        }
+        .into(),
+    ]);
     args.extend(plan.cargo_args.iter().cloned());
     append_target_rustflags(&mut args, &plan);
     if release {
@@ -267,9 +255,6 @@ fn run_loader_build(
     let profile = if release { "release" } else { "debug" };
     let output_dir = target_dir.join(target).join(profile);
     for binary in [AXLOADER_BIN, LAUNCHER_BIN] {
-        if binary == LAUNCHER_BIN && target == RISCV64_UEFI_TARGET {
-            continue;
-        }
         let relocations = plan
             .elf_machine
             .map(|machine| convert_elf_to_efi(&output_dir, binary, machine))
@@ -743,7 +728,7 @@ fn read_u16(image: &[u8], offset: usize) -> anyhow::Result<u16> {
     Ok(u16::from_le_bytes(bytes.try_into().unwrap()))
 }
 
-fn read_u32(image: &[u8], offset: usize) -> anyhow::Result<u32> {
+pub(crate) fn read_u32(image: &[u8], offset: usize) -> anyhow::Result<u32> {
     let bytes = image
         .get(offset..offset + 4)
         .context("truncated EFI u32 field")?;

@@ -17,11 +17,11 @@ use uefi::{
 };
 
 use super::{Slot, State, state};
-use crate::target::CURRENT;
+use crate::target::{CURRENT, LOONGARCH64_UEFI, RISCV64_EFI};
 
 pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
-fn slot_path(slot: Slot) -> &'static uefi::CStr16 {
+pub(super) fn slot_path(slot: Slot) -> &'static uefi::CStr16 {
     match slot {
         Slot::A => uefi::cstr16!("\\EFI\\AXLOADER\\A.EFI"),
         Slot::B => uefi::cstr16!("\\EFI\\AXLOADER\\B.EFI"),
@@ -206,13 +206,15 @@ impl OtaDisk {
         if optional_size < 112 {
             return Err(Status::LOAD_ERROR.into());
         }
-        if CURRENT.machine == crate::target::LOONGARCH64_UEFI.machine {
+        // These native loaders relocate themselves. Match the build-time PE
+        // checks before LoadImage can accept a different relocation policy.
+        if matches!(CURRENT, LOONGARCH64_UEFI | RISCV64_EFI) {
             let image_base = u64::from_le_bytes(pe[48..56].try_into().unwrap());
             let directory_count = u32::from_le_bytes(pe[132..136].try_into().unwrap());
             if image_base != 0 {
                 return Err(Status::LOAD_ERROR.into());
             }
-            if directory_count > 5 && (pe[176..180] != [0; 4] || pe[180..184] != [0; 4]) {
+            if directory_count > 5 && (optional_size < 160 || pe[176..184] != [0; 8]) {
                 return Err(Status::LOAD_ERROR.into());
             }
         }
