@@ -629,14 +629,13 @@ impl EpollInner {
                 continue;
             }
             // Expired entry: drop its queue membership so a later readiness can
-            // enqueue and wake waiters again, then re-arm the waker and recheck
-            // so readiness arriving concurrently is published. Remove the queue
-            // entry BEFORE clearing `in_ready_queue`: a concurrent publish that
-            // wins `try_mark_in_queue()` is then either ordered before this
-            // removal (suppressed and recovered by the recheck below) or after
-            // the clear (enqueued and never removed here).
-            self.remove_ready_entries_for(&weak);
-            interest.mark_not_in_queue();
+            // enqueue and wake waiters again. Removing the entry and clearing
+            // `in_ready_queue` happen in one `ready_queue` critical section, and
+            // the flag is only cleared when a live entry was actually removed;
+            // a concurrent cleaner or publisher therefore cannot leave the
+            // membership and the flag disagreeing. Then re-arm the waker and
+            // recheck so readiness arriving concurrently is published.
+            self.remove_ready_entry_and_clear(&interest);
             self.register_waker(&interest, true);
             if interest.is_in_queue() {
                 any_ready = true;
@@ -757,6 +756,49 @@ impl EpollInner {
         }
     }
 
+    /// Marks `interest` ready and appends it to the ready queue in one
+    /// `ready_queue` critical section, so queue membership and `in_ready_queue`
+    /// can never disagree with a concurrent cleanup. Returns true only when
+    /// this call actually enqueued it.
+    fn try_enqueue_ready(&self, interest: &Arc<EpollInterest>) -> bool {
+        let mut queue = self.ready_queue.lock_irqsave();
+        if !interest.try_mark_in_queue() {
+            return false;
+        }
+        if queue.len() < queue.capacity() {
+            queue.push_back(Arc::downgrade(interest));
+            true
+        } else {
+            interest.mark_not_in_queue();
+            self.overflow_ready.store(true, Ordering::Release);
+            false
+        }
+    }
+
+    /// Removes ready-queue entries for `interest` and clears its
+    /// `in_ready_queue` flag inside the same `ready_queue` critical section,
+    /// but only when a live entry was actually removed. Returns whether one
+    /// was removed.
+    fn remove_ready_entry_and_clear(&self, interest: &Arc<EpollInterest>) -> bool {
+        let target = Arc::downgrade(interest);
+        let mut queue = self.ready_queue.lock_irqsave();
+        let mut removed = false;
+        queue.retain(|entry| {
+            if entry.strong_count() == 0 {
+                return false;
+            }
+            if Weak::ptr_eq(entry, &target) {
+                removed = true;
+                return false;
+            }
+            true
+        });
+        if removed {
+            interest.mark_not_in_queue();
+        }
+        removed
+    }
+
     fn enqueue_marked_ready_without_wake(&self, interest: &Arc<EpollInterest>) {
         let queued = {
             let mut queue = self.ready_queue.lock_irqsave();
@@ -864,10 +906,9 @@ impl EpollInner {
             let is_current = interests
                 .get(&interest.key)
                 .is_some_and(|current| Arc::ptr_eq(current, interest));
-            if !is_current || !interest.is_enabled() || !interest.try_mark_in_queue() {
+            if !is_current || !interest.is_enabled() || !self.try_enqueue_ready(interest) {
                 0
             } else {
-                self.enqueue_marked_ready_without_wake(interest);
                 1
             }
         };
@@ -895,8 +936,7 @@ impl EpollInner {
             // once in context.
             if interest.requires_owner_repoll() {
                 usize::from(interest.request_owner_repoll())
-            } else if interest.try_mark_in_queue() {
-                self.enqueue_marked_ready_without_wake(interest);
+            } else if self.try_enqueue_ready(interest) {
                 1
             } else {
                 0
@@ -964,9 +1004,9 @@ impl EpollInner {
                     continue;
                 };
                 if !match_ready_events(file.poll(), interest.event.events).is_empty()
-                    && interest.try_mark_in_queue()
+                    && self.try_enqueue_ready(&interest)
                 {
-                    self.enqueue_marked_ready(&interest);
+                    self.wake_ready_waiters(1);
                 }
             }
             Ok(())
