@@ -100,33 +100,35 @@ impl Memfd {
     }
 
     /// Shared seal checks for ordinary writes and a transfer's locked output.
+    /// `file` is the live open description whose cursor `writer` locks and
+    /// whose write access and O_APPEND decide the write; `append` overrides
+    /// the description's O_APPEND for the write itself.
     pub(crate) fn write_with_cursor(
         &self,
+        file: &File,
         src: &mut IoSrc,
         writer: &mut FileCursor<'_>,
+        append: Option<bool>,
     ) -> StarryResult<usize> {
-        // Hold `truncate_mtx` across the seal read and the write so a
-        // concurrent `add_seals(F_SEAL_GROW)` cannot publish in between
-        // and let an unsealed write grow the file after the seal was
-        // supposed to land. `add_seals` also takes this lock when
-        // publishing.
+        // The caller must lock the cursor before this seal lock.
         let _guard = self.truncate_mtx.lock();
         let seals = self.get_seals();
         if seals & F_SEAL_ANY_WRITE != 0 {
             return Err(StarryError::OperationNotPermitted);
         }
         if seals & F_SEAL_GROW == 0 {
-            return self.inner.write_with_cursor(src, Some(writer));
+            return file.write_with_cursor(src, Some(writer), append);
         }
         // A nonempty append would grow the file. Otherwise the bounded
         // write_at below uses the cursor regardless of later flag changes.
-        if self.append() {
+        let effective = append.unwrap_or_else(|| file.append());
+        if effective {
             return Err(StarryError::OperationNotPermitted);
         }
         // Linux shmem_write_begin rejects the first page write that would
         // extend the inode. Earlier pages remain committed. A request fitting
         // entirely within the last partial page is still valid.
-        let len = self.inner.inner().backend()?.location().len()? as usize;
+        let len = file.inner().backend()?.location().len()? as usize;
         let pos = writer.position() as usize;
         let want = if src.remaining() <= len.saturating_sub(pos) {
             src.remaining()
@@ -136,7 +138,7 @@ impl Memfd {
         if want == 0 {
             return Err(StarryError::OperationNotPermitted);
         }
-        self.inner.inner().access(FileFlags::WRITE)?;
+        file.inner().access(FileFlags::WRITE)?;
         let mut buf = alloc::vec![0u8; want];
         let n = src.read(&mut buf)?;
         if n == 0 {
@@ -147,6 +149,26 @@ impl Memfd {
 
     pub fn inner(&self) -> &Arc<File> {
         &self.inner
+    }
+
+    /// Recovers the shared [`Memfd`] for a file-like object, whether it is
+    /// the Memfd wrapper itself or a plain `File` opened on the same
+    /// anonymous inode. Callers that already resolved the descriptor use this
+    /// to avoid a second fd-table lookup.
+    pub fn from_file_like(any: &Arc<dyn FileLike>) -> StarryResult<Arc<Self>> {
+        if let Ok(memfd) = any.clone().downcast_arc::<Memfd>() {
+            return Ok(memfd);
+        }
+        let Some(file) = any.downcast_ref::<File>() else {
+            return Err(StarryError::InvalidInput);
+        };
+        file.inner()
+            .backend()?
+            .location()
+            .user_data()
+            .get::<MemfdRef>()
+            .map(|memfd| memfd.0.clone())
+            .ok_or(StarryError::InvalidInput)
     }
 
     pub fn name(&self) -> &str {
@@ -251,6 +273,22 @@ impl Memfd {
     /// the unsealed fast path could escape into a write that grows
     /// the file after the seal landed.
     pub fn write_at(&self, data: &[u8], offset: u64) -> StarryResult<usize> {
+        self.write_at_with_append(self.inner.inner(), data, offset, Some(false))
+    }
+
+    /// Like [`Self::write_at`], with `append` overriding the description's
+    /// O_APPEND for this call: a selected append writes at EOF (and is
+    /// rejected by `F_SEAL_GROW` since it always grows the file), while a
+    /// rejected append keeps the given `offset`. `file` is the live open
+    /// description (for a procfs-reopened memfd this differs from the
+    /// Memfd's original backing file) and supplies write access and flags.
+    pub fn write_at_with_append(
+        &self,
+        file: &ax_fs_ng::File,
+        data: &[u8],
+        offset: u64,
+        append: Option<bool>,
+    ) -> StarryResult<usize> {
         // Zero-length pwrite/pwritev succeeds unconditionally on Linux,
         // even on a sealed memfd, and does not advance the file size.
         // Short-circuit before any seal check (verified against
@@ -259,11 +297,23 @@ impl Memfd {
         if data.is_empty() {
             return Ok(0);
         }
-        let f = self.inner.inner().access(FileFlags::WRITE)?;
+        let f = file.access(FileFlags::WRITE)?;
+        let effective = match append {
+            Some(force) => force,
+            None => file.flags().contains(FileFlags::APPEND),
+        };
         let _guard = self.truncate_mtx.lock();
         let seals = self.get_seals();
         if seals & F_SEAL_ANY_WRITE != 0 {
             return Err(StarryError::OperationNotPermitted);
+        }
+        if effective {
+            // A nonempty append always extends EOF.
+            if seals & F_SEAL_GROW != 0 {
+                return Err(StarryError::OperationNotPermitted);
+            }
+            let (written, _) = f.append(data)?;
+            return Ok(written);
         }
         if seals & F_SEAL_GROW == 0 {
             return Ok(f.write_at(data, offset)?);
@@ -274,7 +324,7 @@ impl Memfd {
         //   - at-EOF or past-EOF write: -1 EPERM.
         // EPERM here is distinct from the F_SEAL_WRITE path above which
         // rejects every write; F_SEAL_GROW only rejects growth.
-        let cur_len = self.inner.inner().backend()?.location().len()?;
+        let cur_len = file.backend()?.location().len()?;
         if offset >= cur_len {
             return Err(StarryError::OperationNotPermitted);
         }
@@ -554,11 +604,19 @@ impl FileLike for Memfd {
         self.inner.validate_write_access()
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        self.inner.validate_read_access()
+    }
+
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         self.inner.read(dst)
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
+        self.write_with_append(src, None)
+    }
+
+    fn write_with_append(&self, src: &mut IoSrc, append: Option<bool>) -> StarryResult<usize> {
         // Zero-length write(2)/writev(2) (including pwritev2 with an
         // empty iov, sys_splice's zero-byte output probe, and similar)
         // succeeds unconditionally on Linux even against a sealed memfd
@@ -571,12 +629,12 @@ impl FileLike for Memfd {
         }
         // Position(s) always precede truncate_mtx. Neither sealing nor
         // truncation may take the cursor in the reverse order.
-        let mut writer = self
-            .inner
+        let file = self.inner();
+        let mut writer = file
             .inner()
             .lock_cursor()
             .ok_or(StarryError::InvalidInput)?;
-        self.write_with_cursor(src, &mut writer)
+        self.write_with_cursor(file, src, &mut writer, append)
     }
 
     fn stat(&self) -> StarryResult<Kstat> {
@@ -640,20 +698,7 @@ impl FileLike for Memfd {
     where
         Self: Sized + 'static,
     {
-        let any = get_file_like(fd)?;
-        if let Ok(memfd) = any.clone().downcast_arc::<Memfd>() {
-            return Ok(memfd);
-        }
-        let Some(file) = any.downcast_ref::<File>() else {
-            return Err(StarryError::InvalidInput);
-        };
-        file.inner()
-            .backend()?
-            .location()
-            .user_data()
-            .get::<MemfdRef>()
-            .map(|memfd| memfd.0.clone())
-            .ok_or(StarryError::InvalidInput)
+        Memfd::from_file_like(&get_file_like(fd)?)
     }
 }
 
