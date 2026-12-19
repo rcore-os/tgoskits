@@ -207,7 +207,7 @@ where
             &mut Jbd2Dev<D>,
         ) -> NamespaceOutcome<CreateEffect<'a>, Ext4Inode>,
     ) -> CreateOutcome<'a> {
-        if let Err(error) = self.ensure_writable(operation) {
+        if let Err(error) = self.admit_change(operation) {
             return CreateOutcome {
                 effect: CreateEffect::NotInstalled,
                 completion: Err(error),
@@ -276,7 +276,7 @@ where
             FileName<'_>,
         ) -> NamespaceOutcome<RemoveEffect>,
     ) -> NamespaceOutcome<RemoveEffect> {
-        if let Err(error) = self.ensure_writable(operation) {
+        if let Err(error) = self.admit_change(operation) {
             return NamespaceOutcome {
                 effect: RemoveEffect::Unchanged,
                 completion: Err(error),
@@ -310,7 +310,7 @@ where
         new_name: FileName<'_>,
         options: RenameOptions,
     ) -> NamespaceOutcome<RenameMutationEffect> {
-        if let Err(error) = self.ensure_writable("inode:rename") {
+        if let Err(error) = self.admit_change("inode:rename") {
             return NamespaceOutcome {
                 effect: RenameMutationEffect::Known(RenameOutcome::default()),
                 completion: Err(error),
@@ -332,7 +332,7 @@ where
     /// Reclaims an orphaned zero-link inode after the VFS releases its final
     /// live reference.
     pub fn reap_unlinked_inode(&mut self, inode: InodeNumber) -> Ext4Result<()> {
-        self.ensure_writable("inode:reap_unlinked")?;
+        self.admit_change("inode:reap_unlinked")?;
         self.writes.ensure_inode_idle(inode)?;
         reap_unlinked_inode(&mut self.filesystem, &mut self.device, inode)
     }

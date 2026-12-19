@@ -256,7 +256,7 @@ where
         value: &[u8],
         mode: XattrSetMode,
     ) -> Ext4Result<()> {
-        self.ensure_writable("xattr:set")?;
+        self.admit_change("xattr:set")?;
         set_inode_xattr(
             &mut self.device,
             &mut self.filesystem,
@@ -275,7 +275,7 @@ where
         namespace: XattrNamespace,
         name: &[u8],
     ) -> Ext4Result<()> {
-        self.ensure_writable("xattr:remove")?;
+        self.admit_change("xattr:remove")?;
         remove_inode_xattr(
             &mut self.device,
             &mut self.filesystem,
@@ -302,7 +302,7 @@ where
         if update == InodeMetadataUpdate::default() {
             return Ok(current);
         }
-        self.ensure_writable("inode:update_metadata")?;
+        self.admit_change("inode:update_metadata")?;
         let mut inode = self.filesystem.get_inode_by_num(&mut self.device, number)?;
         if let Some(project_id) = update.project_id {
             if !has_project_feature && project_id != 0 {
@@ -376,7 +376,9 @@ where
             offset,
             output,
         )?;
-        if copied != 0 && !self.options.readonly {
+        // A frozen volume keeps its access times, as Linux skips them while a
+        // volume is frozen, so a read never undoes a freeze.
+        if copied != 0 && !self.options.readonly && !self.device.recovery_withdrawn() {
             self.filesystem
                 .touch_inode_atime_if_needed(&mut self.device, number)?;
         }
@@ -393,7 +395,7 @@ where
         offset: u64,
         input: &[u8],
     ) -> Ext4Result<()> {
-        self.ensure_writable("inode:write")?;
+        self.admit_change("inode:write")?;
         self.writes.ensure_inode_idle(number)?;
         write_inode_data(
             &mut self.device,
@@ -409,14 +411,14 @@ where
     /// Extends the inode when growing and releases blocks made unreachable when
     /// shrinking. Requires a writable mount and exclusive write ownership.
     pub fn truncate_inode(&mut self, number: InodeNumber, size: u64) -> Ext4Result<()> {
-        self.ensure_writable("inode:truncate")?;
+        self.admit_change("inode:truncate")?;
         self.writes.ensure_inode_idle(number)?;
         truncate_inode(&mut self.device, &mut self.filesystem, number, size)
     }
 
     /// Advances a resize intent after lock-external journal progress.
     pub fn resize_inode(&mut self, resize: &mut crate::InodeResize) -> Ext4Result<()> {
-        self.ensure_writable("inode:resize")?;
+        self.admit_change("inode:resize")?;
         self.writes.ensure_inode_idle(resize.inode_number())?;
         resize.resume(&mut self.device, &mut self.filesystem)
     }
@@ -455,7 +457,7 @@ where
         len: u64,
         operation: RangeOperation,
     ) -> Ext4Result<()> {
-        self.ensure_writable("inode:operate_range")?;
+        self.admit_change("inode:operate_range")?;
         self.writes.ensure_inode_idle(number)?;
         operate_inode_range(
             &mut self.device,

@@ -114,7 +114,7 @@ where
     where
         D: ForkBlockIo,
     {
-        self.ensure_writable("inode:prepare_write")?;
+        self.admit_change("inode:prepare_write")?;
         self.writes.ensure_inode_idle(number)?;
         if input.is_empty() || !self.filesystem.datablock_cache.uses_shared_device_cache() {
             return Ok(None);
@@ -164,7 +164,7 @@ where
             Ext4Error::invalid_input().with_operation("inode:consumed_write_receipt")
         })?;
         let result = completed.io_result().and_then(|()| {
-            self.ensure_writable("inode:finish_write")?;
+            self.admit_change("inode:finish_write")?;
             completed.finish(&mut self.device, &mut self.filesystem)
         });
         if !result
