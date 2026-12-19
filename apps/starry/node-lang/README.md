@@ -44,8 +44,9 @@ apps/starry/node-lang/
   build-<target>.toml          # StarryOS build config (4 targets)
   qemu-<arch>.toml             # QEMU run config (4 arches)
   node/
-    run_node_carpet.sh         # on-target gate: runs node-carpet.js, prints TEST PASSED iff it printed NODE_CARPET_OK
-    node-carpet.js             # language + stdlib carpet (the on-target gate; 367 checks on node v24.22.3 — a few are version-gated for newer majors; prints NODE_CARPET_OK)
+    run_node_carpet.sh         # on-target gate: runs node-carpet.js and node-process-watch.js, prints TEST PASSED iff both succeed
+    node-carpet.js             # language + stdlib carpet (367 checks; prints NODE_CARPET_OK)
+    node-process-watch.js      # child_process (spawn/exec/fork/IPC/concurrent/SIGTERM), worker_threads, cluster, fs.watch/inotify & --watch/--watch-path/--test/--run suite (16 checks; prints NODE_PROCESS_WATCH_OK)
     node-cli-carpet.sh         # 184-check `node` CLI option-surface carpet — host-validated auxiliary, staged for inspection (NOT part of the on-target gate)
 ```
 

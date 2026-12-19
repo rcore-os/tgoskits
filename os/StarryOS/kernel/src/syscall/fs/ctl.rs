@@ -8,8 +8,9 @@ use core::{
 use ax_fs_ng::vfs::{current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate,
-    NodePermission, NodeType, PinnedLocation, RemoveEffect, RenameOptions, VfsError, path::Path,
+    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, Location, MetadataUpdate,
+    NodePermission, NodeType, PinnedLocation, RemoveEffect, RenameEffect, RenameOptions, SlotAfter,
+    VfsError, path::Path,
 };
 use linux_raw_sys::{
     general::*,
@@ -355,9 +356,7 @@ pub fn sys_mkdirat(
         dirfd
     };
     let created = fs_snapshot(resolve_dirfd)?.create_dir(&path, mode, uid, gid, cred.as_ref())?;
-    if let Ok(path) = created.absolute_path() {
-        crate::file::inotify::notify_create_path(path.as_str(), true);
-    }
+    crate::file::inotify::notify_create_location(&created, true);
     Ok(0)
 }
 
@@ -620,15 +619,21 @@ pub fn sys_unlinkat(
         dirfd
     };
     let is_dir = flags & AT_REMOVEDIR as i32 != 0;
-    let (outcome, spelling) = fs_snapshot(resolve_dirfd)?.remove_path_with_effect(
+    let mut removed = None;
+    let outcome = fs_snapshot(resolve_dirfd)?.remove_path_with_observer(
         Path::new(&path),
         is_dir,
         cred.as_ref(),
+        |entry| {
+            removed = Some(crate::file::inotify::RemovedInotifyTarget::from_location(
+                entry, is_dir,
+            ));
+        },
     )?;
     if matches!(outcome.effect, RemoveEffect::Removed)
-        && let Some(path) = spelling
+        && let Some(removed) = removed
     {
-        crate::file::inotify::notify_delete_path(path.as_str(), is_dir);
+        crate::file::inotify::notify_delete_target(&removed);
     }
     outcome.status?;
     Ok(0)
@@ -846,6 +851,7 @@ pub fn sys_fchownat(
         }
     }
 
+    let notify_attrib = uid != -1 || gid != -1 || mode.bits() != meta.mode.bits();
     let uid = if uid == -1 { meta.uid } else { uid as _ };
     let gid = if gid == -1 { meta.gid } else { gid as _ };
     loc.update_metadata(MetadataUpdate {
@@ -853,6 +859,9 @@ pub fn sys_fchownat(
         mode: Some(mode),
         ..Default::default()
     })?;
+    if notify_attrib {
+        crate::file::inotify::notify_attrib_location(&loc);
+    }
     Ok(0)
 }
 
@@ -926,7 +935,17 @@ pub fn sys_fchmodat(
         mode: Some(NodePermission::from_bits_truncate(mode as u16)),
         ..Default::default()
     })?;
+    crate::file::inotify::notify_attrib_location(&loc);
     Ok(0)
+}
+
+fn notify_times_changed(loc: &Location, has_atime: bool, has_mtime: bool) {
+    match (has_atime, has_mtime) {
+        (true, true) => crate::file::inotify::notify_attrib_location(loc),
+        (true, false) => crate::file::inotify::notify_access_location(loc),
+        (false, true) => crate::file::inotify::notify_modify_kind_location(loc),
+        (false, false) => {}
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -942,14 +961,15 @@ fn update_times(
         .nullable()
         .map(|path| vm_load_string(current, path))
         .transpose()?;
-    resolve_at(dirfd, path.as_deref(), flags, &current.as_thread().cred())?
+    let loc = resolve_at(dirfd, path.as_deref(), flags, &current.as_thread().cred())?
         .into_file()
-        .ok_or(StarryError::BadFileDescriptor)?
-        .update_metadata(MetadataUpdate {
-            atime,
-            mtime,
-            ..Default::default()
-        })?;
+        .ok_or(StarryError::BadFileDescriptor)?;
+    loc.update_metadata(MetadataUpdate {
+        atime,
+        mtime,
+        ..Default::default()
+    })?;
+    notify_times_changed(&loc, atime.is_some(), mtime.is_some());
     Ok(())
 }
 
@@ -1082,6 +1102,7 @@ pub fn sys_utimensat(
         mtime,
         ..Default::default()
     })?;
+    notify_times_changed(&loc, atime.is_some(), mtime.is_some());
     Ok(0)
 }
 
@@ -1153,14 +1174,38 @@ pub fn sys_renameat2(
     } else {
         fs_snapshot(new_dirfd)?
     };
-    source
-        .rename_paths_with_effect(
-            Path::new(&old_path),
-            (&destination, Path::new(&new_path)),
-            options,
-            cred.as_ref(),
-        )?
-        .status?;
+    let exchange = flags & RENAME_EXCHANGE != 0;
+    let mut renamed = None;
+    let outcome = source.rename_paths_with_observer(
+        Path::new(&old_path),
+        (&destination, Path::new(&new_path)),
+        options,
+        cred.as_ref(),
+        |obs| {
+            renamed = Some(crate::file::inotify::RenamedInotifyTarget::from_observation(
+                obs, exchange,
+            ));
+        },
+    )?;
+    let moved = if exchange {
+        matches!(
+            outcome.effect,
+            RenameEffect {
+                source: SlotAfter::Target,
+                target: SlotAfter::Source,
+            }
+        )
+    } else {
+        matches!(outcome.effect.target, SlotAfter::Source)
+            && !matches!(
+                outcome.effect.source,
+                SlotAfter::Source | SlotAfter::Indeterminate
+            )
+    };
+    if moved && let Some(renamed) = renamed {
+        crate::file::inotify::notify_rename_target(&renamed);
+    }
+    outcome.status?;
     Ok(0)
 }
 

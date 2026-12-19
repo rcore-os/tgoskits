@@ -274,6 +274,23 @@ impl Location {
         options: RenameOptions,
         policy: &dyn AccessPolicy,
     ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
+        self.rename_checked_with_observer(txn, source, destination, options, policy, |_, _, _| {})
+    }
+
+    /// Authorizes rename on the exact slots selected by the current writer and
+    /// calls `observe` with the selected source entry, optional target entry,
+    /// and POSIX no-op flag immediately before the backend mutation runs.
+    ///
+    /// `observe` must not reenter the namespace.
+    pub fn rename_checked_with_observer(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        source: &str,
+        destination: (&Self, &str),
+        options: RenameOptions,
+        policy: &dyn AccessPolicy,
+        observe: impl FnOnce(&Self, Option<&Self>, bool),
+    ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
         let (target_dir, target) = destination;
         txn.access().check_domain(self.mountpoint.domain())?;
         if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &target_dir.mountpoint) {
@@ -291,15 +308,19 @@ impl Location {
             (target_dir.entry.as_dir()?, target),
             options,
             |from, to, no_op| {
+                let from_loc = self.wrap(from.clone());
+                let to_loc = to.map(|entry| target_dir.wrap(entry.clone()));
                 policy.check_access(self, NodePermission::OTHER_WRITE)?;
                 policy.check_access(target_dir, NodePermission::OTHER_WRITE)?;
                 if !no_op {
-                    policy.check_sticky_delete(self, &self.wrap(from.clone()))?;
-                    if let Some(to) = to {
-                        policy.check_sticky_delete(target_dir, &target_dir.wrap(to.clone()))?;
+                    policy.check_sticky_delete(self, &from_loc)?;
+                    if let Some(to_loc) = &to_loc {
+                        policy.check_sticky_delete(target_dir, to_loc)?;
                     }
                 }
-                self.mountpoint.reserve_namespace_write()
+                let reservation = self.mountpoint.reserve_namespace_write()?;
+                observe(&from_loc, to_loc.as_ref(), no_op);
+                Ok(reservation)
             },
         )
     }

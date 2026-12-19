@@ -39,15 +39,27 @@ export NODE_CARPET_WATCHDOG_MS
 NODE_CARPET_NET_TIMEOUT_MS="${NODE_CARPET_NET_TIMEOUT_MS:-30000}"
 export NODE_CARPET_NET_TIMEOUT_MS
 
+NODE_PROCESS_WATCH_TIMEOUT_MS="${NODE_PROCESS_WATCH_TIMEOUT_MS:-30000}"
+export NODE_PROCESS_WATCH_TIMEOUT_MS
+
 echo "NODELANG node $("$NODE" -p 'process.versions.node' 2>/dev/null) v8 $("$NODE" -p 'process.versions.v8' 2>/dev/null)"
 
 "$NODE" /usr/bin/node-carpet.js
 js_rc=$?
 
-if [ "$js_rc" -eq 0 ]; then
+if [ "$js_rc" -ne 0 ]; then
+  echo "NODELANG: node-carpet.js failed (rc=$js_rc)"
+  echo "TEST FAILED"
+  exit 1
+fi
+
+"$NODE" /usr/bin/node-process-watch.js
+pw_rc=$?
+
+if [ "$pw_rc" -eq 0 ]; then
   echo "TEST PASSED"
   exit 0
 fi
-echo "NODELANG: node-carpet.js failed (rc=$js_rc)"
+echo "NODELANG: node-process-watch.js failed (rc=$pw_rc)"
 echo "TEST FAILED"
 exit 1
