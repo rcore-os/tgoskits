@@ -10,8 +10,8 @@ use core::{
 };
 
 use axfs_ng_vfs::{
-    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType, RegularFileOps,
-    VfsError, VfsResult,
+    FileNode, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType, OpenAccess,
+    RegularFileOps, VfsError, VfsResult,
 };
 use inherit_methods_macro::inherit_methods;
 
@@ -267,6 +267,7 @@ impl NodeOps for ProcFileNode {
 
 #[inherit_methods(from = "self.inner")]
 impl RegularFileOps for ProcFileNode {
+    fn open(&self, access: OpenAccess) -> VfsResult<Option<FileNode>>;
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;

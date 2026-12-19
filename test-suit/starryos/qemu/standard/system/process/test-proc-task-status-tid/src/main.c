@@ -1,11 +1,13 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 struct thread_sync {
@@ -79,6 +81,109 @@ static void stop_worker(struct thread_sync *sync, pthread_t worker)
     pthread_join(worker, NULL);
 }
 
+static int check_syscall_snapshot(void)
+{
+    char line[256];
+    int self = open("/proc/self/syscall", O_RDONLY);
+    if (self < 0) {
+        return fail("open /proc/self/syscall");
+    }
+    long nr;
+    unsigned long args[6], sp, pc;
+    ssize_t n = syscall(SYS_read, self, line, sizeof(line) - 1, 0UL, 0UL, 0UL);
+    close(self);
+    if (n <= 0) {
+        return fail("read /proc/self/syscall");
+    }
+    line[n] = '\0';
+    if (sscanf(line, "%ld %lx %lx %lx %lx %lx %lx %lx %lx", &nr, &args[0],
+               &args[1], &args[2], &args[3], &args[4], &args[5], &sp, &pc) != 9 ||
+        nr != SYS_read || args[0] != (unsigned long)self ||
+        args[1] != (unsigned long)line || args[2] != sizeof(line) - 1 || !sp || !pc) {
+        printf("FAIL: unexpected self syscall snapshot: %s\n", line);
+        return 1;
+    }
+
+    int data[2];
+    unsigned char byte;
+    if (pipe(data) < 0) {
+        return fail("create snapshot test pipe");
+    }
+    pid_t child = fork();
+    if (child == 0) {
+        close(data[1]);
+        _exit(syscall(SYS_read, data[0], &byte, 1UL, 4UL, 5UL, 6UL) != 1);
+    }
+    close(data[0]);
+    if (child < 0) {
+        close(data[1]);
+        return fail("fork snapshot target");
+    }
+
+    int result = 1;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%ld/syscall", (long)child);
+    int file = open(path, O_RDONLY);
+    if (file < 0) {
+        fail("open child syscall snapshot");
+        goto release_child;
+    }
+    for (int attempt = 0; attempt < 3000; ++attempt) {
+        if (lseek(file, 0, SEEK_SET) < 0 || (n = read(file, line, sizeof(line) - 1)) <= 0) {
+            fail("read child syscall snapshot");
+            goto close_snapshot;
+        }
+        line[n] = '\0';
+        if (strcmp(line, "running\n") == 0) {
+            usleep(1000);
+            continue;
+        }
+        if (sscanf(line, "%ld %lx %lx %lx %lx %lx %lx %lx %lx", &nr, &args[0],
+                   &args[1], &args[2], &args[3], &args[4], &args[5], &sp, &pc) == 9 &&
+            nr == SYS_read && args[0] == (unsigned long)data[0] &&
+            args[1] == (unsigned long)&byte && args[2] == 1 &&
+            args[3] == 4 && args[4] == 5 && args[5] == 6 && sp && pc) {
+            result = 0;
+        } else {
+            printf("FAIL: unexpected blocked child snapshot: %s\n", line);
+        }
+        break;
+    }
+    if (strcmp(line, "running\n") == 0) {
+        puts("FAIL: child never entered its blocking read");
+    }
+    if (result == 0 && geteuid() == 0) {
+        pid_t reader = fork();
+        if (reader == 0) {
+            if (setgid(65534) < 0 || setuid(65534) < 0 || lseek(file, 0, SEEK_SET) < 0) {
+                _exit(1);
+            }
+            _exit(!(read(file, line, sizeof(line)) == -1 && errno == EPERM));
+        }
+        int status;
+        if (reader < 0 || waitpid(reader, &status, 0) != reader ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            puts("FAIL: inherited syscall fd exposed registers to an unauthorized reader");
+            result = 1;
+        }
+    }
+close_snapshot:
+    close(file);
+release_child:
+    if (write(data[1], "x", 1) != 1) {
+        result = fail("release snapshot target");
+    }
+    close(data[1]);
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        result = fail("wait for snapshot target");
+    }
+    if (result == 0) {
+        puts("PASS: proc syscall snapshots and read permissions");
+    }
+    return result;
+}
+
 int main(void)
 {
     struct thread_sync sync = {
@@ -123,7 +228,10 @@ int main(void)
     }
 
     stop_worker(&sync, worker);
+    if (check_syscall_snapshot() != 0) {
+        return 1;
+    }
 
-    printf("DONE: 1 pass, 0 fail\n");
+    printf("DONE: 2 pass, 0 fail\n");
     return 0;
 }

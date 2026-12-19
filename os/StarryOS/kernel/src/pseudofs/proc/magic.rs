@@ -167,8 +167,8 @@ impl NodeOps for ProcMagicLink {
     }
 }
 
-/// Procfs links use the read-only ptrace policy with filesystem credentials.
-fn check_access(current: &UserTaskRef, target: &UserTaskRef) -> VfsResult<()> {
+/// Common ptrace credential checks for procfs reads and attach-mode inspection.
+pub(super) fn check_ptrace_fscreds(current: &UserTaskRef, target: &UserTaskRef) -> VfsResult<()> {
     let caller = current.as_thread();
     let target = target.as_thread();
     if Arc::ptr_eq(&caller.proc_data, &target.proc_data) {
@@ -242,7 +242,7 @@ impl ProcMagicLink {
         let current = try_current_user_task()
             .map_err(|_| VfsError::BadState)?
             .ok_or(VfsError::PermissionDenied)?;
-        check_access(&current, &target)?;
+        check_ptrace_fscreds(&current, &target)?;
 
         let thread = target.as_thread();
         let location = match &self.kind {

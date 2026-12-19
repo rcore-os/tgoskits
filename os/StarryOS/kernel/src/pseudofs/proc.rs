@@ -51,6 +51,7 @@ mod memory;
 mod schema;
 mod status;
 mod symbols;
+mod syscall;
 mod sysctl;
 mod system;
 mod task;

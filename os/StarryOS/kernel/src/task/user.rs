@@ -12,8 +12,8 @@ use syscalls::Sysno;
 #[cfg(target_arch = "loongarch64")]
 use super::unaligned::{UnalignedEmulationResult, emulate_user_unaligned};
 use super::{
-    FutexContext, SignalCheckOutcome, SyscallRestartInfo, SyscallTraceState, Thread, TidNumber, check_signals,
-    check_signals_with_outcome, current_user_task, ptrace_stop_current,
+    FutexContext, SignalCheckOutcome, SyscallRestartInfo, SyscallTraceState, Thread, TidNumber,
+    check_signals, check_signals_with_outcome, current_user_task, ptrace_stop_current,
     ptrace_syscall_stop_current, raise_signal_fatal, wait_existing_ptrace_stop_current,
 };
 use crate::{
@@ -74,6 +74,8 @@ pub fn new_user_task(
         let curr = current_user_task();
         let mut uctx = UserExecutionContext::bind(uctx)
             .expect("user register image must bind to its current runtime context");
+        let thr = curr.as_thread();
+        thr.publish_user_trap(&uctx, false);
         let mut futex_context = FutexContext::new(&curr);
 
         if let Some(tid) = (set_child_tid as *mut u32).nullable() {
@@ -82,7 +84,6 @@ pub fn new_user_task(
 
         info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
-        let thr = curr.as_thread();
         let resumed_from_initial_ptrace_stop =
             if thr.proc_data.ptrace_stop_signo_for(thr.tid()).is_some() {
                 wait_existing_ptrace_stop_current(thr, &mut uctx);
@@ -139,6 +140,7 @@ pub fn new_user_task(
             let saved_sysno = uctx.sysno();
             let continuation_ip = uctx.ip();
             let is_syscall = matches!(reason, ReturnReason::Syscall);
+            thr.publish_user_trap(&uctx, is_syscall);
             let mut syscall_restart = SyscallRestart::Allowed;
 
             if stop_for_pending_ptrace_event(thr, &mut uctx) {
@@ -152,6 +154,7 @@ pub fn new_user_task(
                         && let Some(resume_signo) =
                             ptrace_syscall_stop_current(thr, Signo::SIGTRAP, &mut uctx, saved_sysno)
                     {
+                        thr.publish_user_trap(&uctx, true);
                         enqueue_ptrace_syscall_resume_signal(thr, resume_signo);
                     }
 
