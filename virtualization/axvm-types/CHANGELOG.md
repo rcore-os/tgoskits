@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.7](https://github.com/rcore-os/tgoskits/compare/axvm-types-v0.7.6...axvm-types-v0.7.7) - 2026-12-19
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(axvisor)* isolate real-time vCPU and interrupt execution ([#3285](https://github.com/rcore-os/tgoskits/pull/3285))
+
 ## [0.7.6](https://github.com/rcore-os/tgoskits/compare/axvm-types-v0.7.5...axvm-types-v0.7.6) - 2026-09-18
 
 ### Fixed

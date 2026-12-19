@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.6](https://github.com/rcore-os/tgoskits/compare/starry-signal-v0.10.5...starry-signal-v0.10.6) - 2026-12-19
+
+### Added
+
+- Refactor cgroup migration authorization and enhance signal handling
+- *(signal)* add AArch64 signal PSTATE round-trip test and validation
+- *(cgroup)* enhance cgroup management with namespace delegation and mount options
+- Implement AArch64 FPSIMD state handling and add tests
+- *(starry)* enable OpenRC as the default Alpine init ([#2446](https://github.com/rcore-os/tgoskits/pull/2446))
+
+### Fixed
+
+- *(starry)* preserve RV64 user return state across clone and signal return ([#3380](https://github.com/rcore-os/tgoskits/pull/3380))
+- *(starry-kernel)* validate signal numbers and align error precedence ([#3125](https://github.com/rcore-os/tgoskits/pull/3125))
+- *(starryos)* deliver seccomp TRAP through synchronous SIGSYS ([#3148](https://github.com/rcore-os/tgoskits/pull/3148))
+
+### Other
+
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+- *(toolchain)* bump Rust nightly to nightly-2026-11-13 ([#2807](https://github.com/rcore-os/tgoskits/pull/2807))
+
 ## [0.10.5](https://github.com/rcore-os/tgoskits/compare/starry-signal-v0.10.4...starry-signal-v0.10.5) - 2026-09-22
 
 ### Other
