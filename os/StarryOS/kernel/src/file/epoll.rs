@@ -630,9 +630,13 @@ impl EpollInner {
             }
             // Expired entry: drop its queue membership so a later readiness can
             // enqueue and wake waiters again, then re-arm the waker and recheck
-            // so readiness arriving concurrently is published.
-            interest.mark_not_in_queue();
+            // so readiness arriving concurrently is published. Remove the queue
+            // entry BEFORE clearing `in_ready_queue`: a concurrent publish that
+            // wins `try_mark_in_queue()` is then either ordered before this
+            // removal (suppressed and recovered by the recheck below) or after
+            // the clear (enqueued and never removed here).
             self.remove_ready_entries_for(&weak);
+            interest.mark_not_in_queue();
             self.register_waker(&interest, true);
             if interest.is_in_queue() {
                 any_ready = true;
