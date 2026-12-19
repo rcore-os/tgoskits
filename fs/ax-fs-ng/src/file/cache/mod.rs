@@ -386,6 +386,10 @@ struct CachedFileShared {
     /// collapse/insert).  File-backed VMAs snapshot this value so stale page
     /// objects cannot be mistaken for the current file view.
     mapping_epoch: AtomicU64,
+    /// Generation of explicit timestamp write-protection rounds.  Write faults
+    /// sample this before touching `mtime` and revalidate it under `page_cache`
+    /// before upgrading a PTE to writable.
+    mtime_protect_epoch: AtomicU64,
     mapping_update_in_progress: AtomicBool,
     /// Directory link count reached zero; writeback remains allowed while open
     /// handles exist, and dirty pages are discarded once the last owner leaves.
@@ -431,6 +435,7 @@ impl CachedFileShared {
             inode_key,
             len: AtomicU64::new(len),
             mapping_epoch: AtomicU64::new(0),
+            mtime_protect_epoch: AtomicU64::new(0),
             mapping_update_in_progress: AtomicBool::new(false),
             #[cfg(feature = "vfs")]
             zero_link: AtomicBool::new(false),
@@ -465,6 +470,7 @@ impl CachedFileShared {
             inode_key: None,
             len: AtomicU64::new(len),
             mapping_epoch: AtomicU64::new(0),
+            mtime_protect_epoch: AtomicU64::new(0),
             mapping_update_in_progress: AtomicBool::new(false),
             #[cfg(feature = "vfs")]
             zero_link: AtomicBool::new(false),
@@ -523,6 +529,10 @@ impl CachedFileShared {
 
     fn prepared_mapping_epoch_is_current(&self, epoch: u64) -> bool {
         self.mapping_epoch.load(Ordering::Acquire) == epoch - 1
+    }
+
+    fn bump_mtime_protect_epoch_locked(&self, _cache: &CachedPages) {
+        self.mtime_protect_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     fn set_len(&self, len: u64) {
@@ -846,6 +856,29 @@ impl CachedFile {
     /// `mtime`.
     pub fn writeback_location(location: &Location) -> VfsResult<()> {
         const MAX_CACHE_BACKING_DEPTH: usize = 8;
+        const MAX_WRITEBACK_PROTECT_RETRIES: usize = 64;
+
+        fn yield_for_writeback_retry(attempt: usize) {
+            if attempt < 8 {
+                core::hint::spin_loop();
+                return;
+            }
+            #[cfg(test)]
+            {
+                std::thread::yield_now();
+            }
+            #[cfg(not(test))]
+            {
+                if let Ok(ops) = crate::os::runtime_ops()
+                    && ops.can_block()
+                {
+                    ops.notification()
+                        .wait_timeout(core::time::Duration::from_millis(1));
+                } else {
+                    core::hint::spin_loop();
+                }
+            }
+        }
 
         if location.is_readonly() {
             return Ok(());
@@ -865,22 +898,38 @@ impl CachedFile {
         let resident = { target.user_data().get::<ResidentPages>() };
         if let Some(pages) = resident {
             if !pages.shared.has_mapping_endpoint() {
+                let cache = pages.shared.page_cache.lock();
+                pages.shared.bump_mtime_protect_epoch_locked(&cache);
                 return Ok(());
             }
-            let pns = {
-                let cache = pages.shared.page_cache.lock();
-                let mut pns = Vec::new();
-                pns.try_reserve_exact(cache.len())
-                    .map_err(|_| VfsError::NoMemory)?;
-                for (&pn, _) in cache.iter() {
-                    pns.push(pn);
+            for attempt in 0..MAX_WRITEBACK_PROTECT_RETRIES {
+                let pns = {
+                    let cache = pages.shared.page_cache.lock();
+                    pages.shared.bump_mtime_protect_epoch_locked(&cache);
+                    let mut pns = Vec::new();
+                    pns.try_reserve_exact(cache.len())
+                        .map_err(|_| VfsError::NoMemory)?;
+                    for (&pn, _) in cache.iter() {
+                        pns.push(pn);
+                    }
+                    pns
+                };
+                if pns.is_empty() {
+                    return Ok(());
                 }
-                pns
-            };
-            if !pns.is_empty() {
-                pages.shared.protect_dirty_pages_before_writeback(&pns)?;
+                match pages.shared.protect_dirty_pages_before_writeback(&pns) {
+                    Ok(()) => {
+                        let cache = pages.shared.page_cache.lock();
+                        pages.shared.bump_mtime_protect_epoch_locked(&cache);
+                        return Ok(());
+                    }
+                    Err(VfsError::ResourceBusy) if attempt + 1 < MAX_WRITEBACK_PROTECT_RETRIES => {
+                        yield_for_writeback_retry(attempt);
+                    }
+                    Err(err) => return Err(err),
+                }
             }
-            return Ok(());
+            return Err(VfsError::ResourceBusy);
         }
         let existing: Option<Arc<CachedFileShared>> = {
             let guard = target.user_data();
@@ -909,7 +958,24 @@ impl CachedFile {
         if let Some(shared) = existing
             && shared.backing.is_some()
         {
-            shared.writeback_pages_only()?;
+            for attempt in 0..MAX_WRITEBACK_PROTECT_RETRIES {
+                {
+                    let cache = shared.page_cache.lock();
+                    shared.bump_mtime_protect_epoch_locked(&cache);
+                }
+                match shared.writeback_pages_only() {
+                    Ok(()) => {
+                        let cache = shared.page_cache.lock();
+                        shared.bump_mtime_protect_epoch_locked(&cache);
+                        return Ok(());
+                    }
+                    Err(VfsError::ResourceBusy) if attempt + 1 < MAX_WRITEBACK_PROTECT_RETRIES => {
+                        yield_for_writeback_retry(attempt);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            return Err(VfsError::ResourceBusy);
         }
         Ok(())
     }
@@ -1069,7 +1135,12 @@ impl CachedFile {
     }
 
     /// Marks one cached mmap page dirty through the shared cached-I/O protocol.
-    pub fn mark_mmap_dirty_page(&self, pn: u32) -> VfsResult<()> {
+    ///
+    /// Returns the `mtime_protect_epoch` sampled before touching `mtime`; the
+    /// caller must pass it to [`CacheIo::with_current_writable_backing`] so a
+    /// concurrent explicit timestamp update forces a fault retry instead of
+    /// publishing a writable PTE.
+    pub fn mark_mmap_dirty_page(&self, pn: u32) -> VfsResult<u64> {
         {
             let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.io.file.filesystem())?;
             if !self.io.in_memory() {
@@ -1096,6 +1167,7 @@ impl CachedFile {
                 }
             }
         }
+        let protect_epoch = self.io.shared.mtime_protect_epoch.load(Ordering::Acquire);
         // Commit mtime/ctime before setting `page.dirty` so concurrent writeback
         // cannot clean the page during metadata I/O before PTE publication.
         // This must stay unlocked (no `InodeLock`) because mmap write faults
@@ -1125,7 +1197,7 @@ impl CachedFile {
             let mut guard = self.io.shared.page_cache.lock();
             guard.get_mut(&pn).ok_or(VfsError::BadState)?.mark_dirty();
         }
-        Ok(())
+        Ok(protect_epoch)
     }
 }
 
@@ -1207,6 +1279,11 @@ impl CacheIo {
     /// Current generation of the file's page-to-offset mapping.
     pub fn mapping_epoch(&self) -> u64 {
         self.shared.mapping_epoch.load(Ordering::Acquire)
+    }
+
+    /// Current generation of explicit timestamp write-protection rounds.
+    pub fn mtime_protect_epoch(&self) -> u64 {
+        self.shared.mtime_protect_epoch.load(Ordering::Acquire)
     }
 
     fn cache_page_identity(&self, page_number: u32, paddr: usize) -> CachePageIdentity {

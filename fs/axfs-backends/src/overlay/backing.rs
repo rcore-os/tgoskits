@@ -373,6 +373,19 @@ impl RegularFileOps for OverlayFile {
         open_write(self.ensure_upper()?)?.append_at_end_preserving_privs(buf)
     }
 
+    fn validate_set_len(&self, len: u64) -> VfsResult<()> {
+        if let Some(upper) = self.owner.upper() {
+            return upper.entry().as_file()?.validate_set_len(len);
+        }
+        if self.current().node_type() != NodeType::RegularFile {
+            return Err(VfsError::InvalidInput);
+        }
+        if self.fs.work_dir.is_none() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        Ok(())
+    }
+
     fn set_len(&self, len: u64) -> VfsResult<()> {
         open_write(self.ensure_upper()?)?.set_len(len)
     }

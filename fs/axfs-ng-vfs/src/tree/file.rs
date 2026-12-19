@@ -408,6 +408,14 @@ impl<T: DirectRwFsFileOps> RegularFileOps for SpecialFsFile<T> {
         Ok((w, 0))
     }
 
+    fn validate_set_len(&self, len: u64) -> VfsResult<()> {
+        if len == 0 {
+            Ok(())
+        } else {
+            Err(VfsError::InvalidInput)
+        }
+    }
+
     fn set_len(&self, len: u64) -> VfsResult<()> {
         if len == 0 {
             // Shell redirection usually opens these files with O_TRUNC.

@@ -680,6 +680,9 @@ impl CacheIo {
         prepare: impl FnOnce() -> VfsResult<()>,
     ) -> VfsResult<()> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
+        if self.resident_resize.is_none() {
+            self.file.validate_set_len(len)?;
+        }
         prepare()?;
         let file = &self.file;
         loop {

@@ -966,26 +966,56 @@ fn check_utime_permissions(
     Ok(())
 }
 
-fn update_location_times_with<W>(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UtimeValue {
+    Omit,
+    Now,
+    Set(Duration),
+}
+
+impl UtimeValue {
+    const fn is_omit(self) -> bool {
+        matches!(self, Self::Omit)
+    }
+
+    fn resolve(
+        self,
+        sampled_now: &mut Option<Duration>,
+        clock: &mut impl FnMut() -> Duration,
+    ) -> Option<Duration> {
+        match self {
+            Self::Omit => None,
+            Self::Now => Some(*sampled_now.get_or_insert_with(clock)),
+            Self::Set(time) => Some(time),
+        }
+    }
+}
+
+fn update_location_times_with<W, C>(
     cred: &Cred,
     loc: &Location,
-    atime: Option<Duration>,
-    mtime: Option<Duration>,
+    atime: UtimeValue,
+    mtime: UtimeValue,
     write_permission_suffices: bool,
     writeback: W,
+    mut clock: C,
 ) -> StarryResult<()>
 where
     W: FnOnce(&Location) -> StarryResult<()>,
+    C: FnMut() -> Duration,
 {
     loc.with_inode_lock(|guard| {
-        let meta = loc.metadata()?;
-        check_utime_permissions(cred, &meta, write_permission_suffices)?;
         if loc.is_readonly() {
             return Err(StarryError::ReadOnlyFilesystem);
         }
-        if mtime.is_some() {
+        let meta = loc.metadata()?;
+        check_utime_permissions(cred, &meta, write_permission_suffices)?;
+        if !mtime.is_omit() {
             writeback(loc)?;
         }
+        let mut sampled_now = None;
+        let atime = atime.resolve(&mut sampled_now, &mut clock);
+        let mtime = mtime.resolve(&mut sampled_now, &mut clock);
         loc.update_metadata_locked(
             guard,
             MetadataUpdate {
@@ -1001,8 +1031,8 @@ where
 fn update_location_times(
     current: &UserTaskRef,
     loc: &Location,
-    atime: Option<Duration>,
-    mtime: Option<Duration>,
+    atime: UtimeValue,
+    mtime: UtimeValue,
     write_permission_suffices: bool,
 ) -> StarryResult<()> {
     let cred = current.as_thread().cred();
@@ -1016,6 +1046,7 @@ fn update_location_times(
             ax_fs_ng::file::CachedFile::writeback_location(target)?;
             Ok(())
         },
+        wall_time,
     )
 }
 
@@ -1024,8 +1055,8 @@ fn update_times(
     current: &UserTaskRef,
     dirfd: i32,
     path: *const c_char,
-    atime: Option<Duration>,
-    mtime: Option<Duration>,
+    atime: UtimeValue,
+    mtime: UtimeValue,
     flags: u32,
     write_permission_suffices: bool,
 ) -> StarryResult<()> {
@@ -1064,17 +1095,19 @@ pub fn sys_utime(
         }
         let actime = u64::try_from(times.actime).map_err(|_| StarryError::InvalidInput)?;
         let modtime = u64::try_from(times.modtime).map_err(|_| StarryError::InvalidInput)?;
-        (Duration::from_secs(actime), Duration::from_secs(modtime))
+        (
+            UtimeValue::Set(Duration::from_secs(actime)),
+            UtimeValue::Set(Duration::from_secs(modtime)),
+        )
     } else {
-        let time = wall_time();
-        (time, time)
+        (UtimeValue::Now, UtimeValue::Now)
     };
     update_times(
         current,
         AT_FDCWD,
         path,
-        Some(atime),
-        Some(mtime),
+        atime,
+        mtime,
         0,
         write_permission_suffices,
     )?;
@@ -1092,17 +1125,19 @@ pub fn sys_utimes(
         // SAFETY: `timeval` is #[repr(C)] with only integer fields;
         // any bit pattern is a valid value.
         let [atime, mtime] = unsafe { times.vm_read_uninit(current)?.assume_init() };
-        (atime.try_into_time_value()?, mtime.try_into_time_value()?)
+        (
+            UtimeValue::Set(atime.try_into_time_value()?),
+            UtimeValue::Set(mtime.try_into_time_value()?),
+        )
     } else {
-        let time = wall_time();
-        (time, time)
+        (UtimeValue::Now, UtimeValue::Now)
     };
     update_times(
         current,
         AT_FDCWD,
         path,
-        Some(atime),
-        Some(mtime),
+        atime,
+        mtime,
         0,
         write_permission_suffices,
     )?;
@@ -1117,14 +1152,15 @@ pub fn sys_utimensat(
     mut flags: u32,
 ) -> StarryResult<isize> {
     const UTIMENSAT_VALID_FLAGS: u32 = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW;
-    if path.is_null() && dirfd != AT_FDCWD {
+    let is_futimens = path.is_null() && dirfd != AT_FDCWD;
+    if is_futimens {
         flags |= AT_EMPTY_PATH;
     }
-    fn utime_to_duration(time: &timespec) -> Option<StarryResult<Duration>> {
+    fn utime_to_value(time: &timespec) -> StarryResult<UtimeValue> {
         match time.tv_nsec {
-            val if val == UTIME_OMIT as _ => None,
-            val if val == UTIME_NOW as _ => Some(Ok(wall_time())),
-            _ => Some(time.try_into_time_value()),
+            val if val == UTIME_OMIT as _ => Ok(UtimeValue::Omit),
+            val if val == UTIME_NOW as _ => Ok(UtimeValue::Now),
+            _ => Ok(UtimeValue::Set(time.try_into_time_value()?)),
         }
     }
 
@@ -1135,15 +1171,14 @@ pub fn sys_utimensat(
         let write_permission_suffices =
             atime.tv_nsec == UTIME_NOW as _ && mtime.tv_nsec == UTIME_NOW as _;
         (
-            utime_to_duration(&atime).transpose()?,
-            utime_to_duration(&mtime).transpose()?,
+            utime_to_value(&atime)?,
+            utime_to_value(&mtime)?,
             write_permission_suffices,
         )
     } else {
-        let time = wall_time();
-        (Some(time), Some(time), true)
+        (UtimeValue::Now, UtimeValue::Now, true)
     };
-    if atime.is_none() && mtime.is_none() {
+    if atime.is_omit() && mtime.is_omit() {
         // Linux returns this no-op before validating flags.
         return Ok(0);
     }
@@ -1154,6 +1189,9 @@ pub fn sys_utimensat(
     // Resolve file and check permissions.
     if path.is_null() && dirfd == AT_FDCWD && flags & AT_EMPTY_PATH == 0 {
         return Err(StarryError::BadAddress);
+    }
+    if is_futimens && fd_is_path(dirfd) {
+        return Err(StarryError::BadFileDescriptor);
     }
     let path = path
         .nullable()
@@ -1389,13 +1427,14 @@ mod tests {
         let err = update_location_times_with(
             &cred,
             &loc,
-            Some(Duration::from_secs(300)),
-            Some(Duration::from_secs(400)),
+            UtimeValue::Set(Duration::from_secs(300)),
+            UtimeValue::Set(Duration::from_secs(400)),
             false,
             |_| {
                 calls.set(calls.get() + 1);
                 Err(StarryError::Io)
             },
+            || Duration::from_secs(999),
         )
         .unwrap_err();
 
@@ -1415,13 +1454,14 @@ mod tests {
         let err = update_location_times_with(
             &cred,
             &loc,
-            Some(Duration::from_secs(300)),
-            Some(Duration::from_secs(400)),
+            UtimeValue::Now,
+            UtimeValue::Now,
             true,
             |_| {
                 calls.set(calls.get() + 1);
                 Err(StarryError::Io)
             },
+            || Duration::from_secs(999),
         )
         .unwrap_err();
 
@@ -1434,20 +1474,21 @@ mod tests {
 
     #[test]
     fn authorized_utime_runs_writeback_only_for_mtime_and_propagates_errors() {
-        // Owner with mtime: None skips writeback and updates atime.
+        // Owner with mtime: Omit skips writeback and updates atime.
         let loc = make_test_file(0o644, 1000, 1000);
         let owner = unprivileged_cred(1000, 1000);
         let calls = Cell::new(0usize);
         update_location_times_with(
             &owner,
             &loc,
-            Some(Duration::from_secs(300)),
-            None,
+            UtimeValue::Set(Duration::from_secs(300)),
+            UtimeValue::Omit,
             false,
             |_| {
                 calls.set(calls.get() + 1);
                 Ok(())
             },
+            || Duration::from_secs(999),
         )
         .unwrap();
         assert_eq!(calls.get(), 0);
@@ -1455,17 +1496,18 @@ mod tests {
         assert_eq!(meta.atime, Duration::from_secs(300));
         assert_eq!(meta.mtime, Duration::from_secs(200));
 
-        // Owner with mtime: Some invokes writeback once and updates metadata.
+        // Owner with mtime: Set invokes writeback once and updates metadata.
         update_location_times_with(
             &owner,
             &loc,
-            Some(Duration::from_secs(350)),
-            Some(Duration::from_secs(450)),
+            UtimeValue::Set(Duration::from_secs(350)),
+            UtimeValue::Set(Duration::from_secs(450)),
             false,
             |_| {
                 calls.set(calls.get() + 1);
                 Ok(())
             },
+            || Duration::from_secs(999),
         )
         .unwrap();
         assert_eq!(calls.get(), 1);
@@ -1480,13 +1522,14 @@ mod tests {
         update_location_times_with(
             &other,
             &writable,
-            Some(Duration::from_secs(500)),
-            Some(Duration::from_secs(600)),
+            UtimeValue::Set(Duration::from_secs(500)),
+            UtimeValue::Set(Duration::from_secs(600)),
             true,
             |_| {
                 writable_calls.set(writable_calls.get() + 1);
                 Ok(())
             },
+            || Duration::from_secs(999),
         )
         .unwrap();
         assert_eq!(writable_calls.get(), 1);
@@ -1500,13 +1543,14 @@ mod tests {
         let err = update_location_times_with(
             &root,
             &loc,
-            Some(Duration::from_secs(700)),
-            Some(Duration::from_secs(800)),
+            UtimeValue::Set(Duration::from_secs(700)),
+            UtimeValue::Set(Duration::from_secs(800)),
             false,
             |_| {
                 fail_calls.set(fail_calls.get() + 1);
                 Err(StarryError::Io)
             },
+            || Duration::from_secs(999),
         )
         .unwrap_err();
         assert!(matches!(err, StarryError::Io));
@@ -1527,48 +1571,88 @@ mod tests {
         let err = update_location_times_with(
             &root,
             &loc,
-            Some(Duration::from_secs(300)),
-            Some(Duration::from_secs(400)),
+            UtimeValue::Set(Duration::from_secs(300)),
+            UtimeValue::Set(Duration::from_secs(400)),
             false,
             |_| {
                 calls.set(calls.get() + 1);
                 Ok(())
             },
+            || Duration::from_secs(999),
         )
         .unwrap_err();
         assert!(matches!(err, StarryError::ReadOnlyFilesystem));
         assert_eq!(calls.get(), 0);
 
-        // Unauthorized callers still get EPERM / EACCES without calling writeback.
+        // Read-only mount check precedes permission checks (Linux mnt_want_write),
+        // returning EROFS and skipping writeback for unauthorized callers too.
         let cred = unprivileged_cred(1000, 1000);
         let err = update_location_times_with(
             &cred,
             &loc,
-            Some(Duration::from_secs(300)),
-            Some(Duration::from_secs(400)),
+            UtimeValue::Set(Duration::from_secs(300)),
+            UtimeValue::Set(Duration::from_secs(400)),
             false,
             |_| {
                 calls.set(calls.get() + 1);
                 Ok(())
             },
+            || Duration::from_secs(999),
         )
         .unwrap_err();
-        assert!(matches!(err, StarryError::OperationNotPermitted));
+        assert!(matches!(err, StarryError::ReadOnlyFilesystem));
         assert_eq!(calls.get(), 0);
 
         let err = update_location_times_with(
             &cred,
             &loc,
-            Some(Duration::from_secs(300)),
-            Some(Duration::from_secs(400)),
+            UtimeValue::Now,
+            UtimeValue::Now,
             true,
             |_| {
                 calls.set(calls.get() + 1);
                 Ok(())
             },
+            || Duration::from_secs(999),
         )
         .unwrap_err();
-        assert!(matches!(err, StarryError::PermissionDenied));
+        assert!(matches!(err, StarryError::ReadOnlyFilesystem));
         assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn utime_now_samples_clock_once_after_writeback() {
+        let loc = make_test_file(0o644, 1000, 1000);
+        let owner = unprivileged_cred(1000, 1000);
+        let writeback_done = Cell::new(false);
+        let clock_calls = Cell::new(0usize);
+        let sampled_after_writeback = Cell::new(false);
+
+        update_location_times_with(
+            &owner,
+            &loc,
+            UtimeValue::Now,
+            UtimeValue::Now,
+            true,
+            |_| {
+                assert_eq!(clock_calls.get(), 0);
+                writeback_done.set(true);
+                Ok(())
+            },
+            || {
+                sampled_after_writeback.set(writeback_done.get());
+                let call = clock_calls.get() + 1;
+                clock_calls.set(call);
+                Duration::from_secs(1000 + call as u64)
+            },
+        )
+        .unwrap();
+
+        assert!(writeback_done.get());
+        assert!(sampled_after_writeback.get());
+        assert_eq!(clock_calls.get(), 1);
+        let meta = loc.metadata().unwrap();
+        assert_eq!(meta.atime, Duration::from_secs(1001));
+        assert_eq!(meta.mtime, Duration::from_secs(1001));
     }
 }

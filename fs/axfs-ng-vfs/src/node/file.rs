@@ -159,6 +159,16 @@ pub trait RegularFileOps: NodeOps {
         self.append(buf)
     }
 
+    /// Validates whether this backend allows changing the file size to `len`
+    /// without mutating state.
+    ///
+    /// Callers run this read-only preflight before clearing set-id bits or
+    /// updating timestamps so unsupported or invalid truncations fail without
+    /// metadata side effects.
+    fn validate_set_len(&self, _len: u64) -> VfsResult<()> {
+        Ok(())
+    }
+
     /// Sets the size of the file.
     fn set_len(&self, len: u64) -> VfsResult<()>;
 

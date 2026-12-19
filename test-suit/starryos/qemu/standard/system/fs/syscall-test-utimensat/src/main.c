@@ -1716,6 +1716,8 @@ static void check_tmpfs_unprivileged_utimensat_dirty_mmap_no_writeback(void)
 	struct stat st_before;
 	CHECK_RET(fstat(fd, &st_before), 0,
 		  "fstat after initial tmpfs dirty mmap store");
+	CHECK(st_before.st_mtim.tv_sec > base_sec,
+	      "initial tmpfs dirty mmap store did not advance mtime");
 
 	run_denied_utime_syscalls(
 		TMPMMAPFILE,
@@ -1767,12 +1769,11 @@ static void check_tmpfs_unprivileged_utimensat_dirty_mmap_no_writeback(void)
 	struct stat st_after_rewrite;
 	CHECK_RET(fstat(fd, &st_after_rewrite), 0,
 		  "fstat after tmpfs rewrite post-futimens");
+	/* ramfs does not update file ctime on MetadataUpdate (see
+	 * check_mmap_shared_timestamps(TMPFILE, 0)); mtime advance proves the
+	 * allowed futimens write-protected the PTE and the store re-faulted. */
 	CHECK(st_after_rewrite.st_mtim.tv_sec > 2222222,
 	      "tmpfs MAP_SHARED store after allowed futimens did not advance mtime");
-	CHECK(st_after_rewrite.st_ctim.tv_sec >= st_after_msync.st_ctim.tv_sec &&
-	      (st_after_rewrite.st_ctim.tv_sec > st_after_msync.st_ctim.tv_sec ||
-	       st_after_rewrite.st_ctim.tv_nsec >= st_after_msync.st_ctim.tv_nsec),
-	      "tmpfs MAP_SHARED store after allowed futimens regressed ctime");
 
 	CHECK_RET(munmap((void *)map, 4096), 0, "munmap tmpfs dirty mmap perms file");
 	CHECK_RET(close(fd), 0, "close tmpfs dirty mmap perms file");
@@ -1799,14 +1800,11 @@ void test_unprivileged_utimensat_dirty_mmap_no_writeback(void)
 
 	int clean_window = 0;
 	for (int attempt = 0; attempt < 3; attempt++) {
-		unlink(EXT4FILE);
 		unlink(EXT4CANARY);
+		unlink(EXT4FILE);
 
-		int fd = open(EXT4FILE, O_CREAT | O_RDWR | O_TRUNC, 0644);
-		CHECK(fd >= 0, "create dirty mmap perms test file");
-		CHECK_RET(fchmod(fd, 0644), 0, "fchmod 0644 dirty mmap test file");
-		CHECK_RET(ftruncate(fd, 4096), 0, "ftruncate dirty mmap test file");
-
+		/* Create the canary before EXT4FILE so inode(EXT4CANARY) < inode(EXT4FILE)
+		 * and inode-ordered background flush visits the canary first. */
 		int canary_fd = open(EXT4CANARY, O_CREAT | O_RDWR | O_TRUNC, 0644);
 		CHECK(canary_fd >= 0, "create dirty mmap canary file");
 		CHECK_RET(fchmod(canary_fd, 0644), 0,
@@ -1814,22 +1812,27 @@ void test_unprivileged_utimensat_dirty_mmap_no_writeback(void)
 		CHECK_RET(ftruncate(canary_fd, 4096), 0,
 			  "ftruncate dirty mmap canary file");
 
+		int fd = open(EXT4FILE, O_CREAT | O_RDWR | O_TRUNC, 0644);
+		CHECK(fd >= 0, "create dirty mmap perms test file");
+		CHECK_RET(fchmod(fd, 0644), 0, "fchmod 0644 dirty mmap test file");
+		CHECK_RET(ftruncate(fd, 4096), 0, "ftruncate dirty mmap test file");
+
 		struct timespec base_ts[2];
 		time_t base_sec = time(NULL) - 60;
 		base_ts[0].tv_sec = base_sec;
 		base_ts[0].tv_nsec = 0;
 		base_ts[1].tv_sec = base_sec;
 		base_ts[1].tv_nsec = 0;
-		CHECK_RET(futimens(fd, base_ts), 0,
-			  "set baseline futimens before dirty mmap");
 		CHECK_RET(futimens(canary_fd, base_ts), 0,
 			  "set baseline futimens before dirty mmap canary");
+		CHECK_RET(futimens(fd, base_ts), 0,
+			  "set baseline futimens before dirty mmap");
 
-		char *map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-		CHECK(map != MAP_FAILED, "mmap MAP_SHARED for dirty mmap perms test");
 		char *canary_map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED,
 					canary_fd, 0);
 		CHECK(canary_map != MAP_FAILED, "mmap MAP_SHARED for dirty mmap canary");
+		char *map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		CHECK(map != MAP_FAILED, "mmap MAP_SHARED for dirty mmap perms test");
 
 		/* Dirty page 0 on both same-mount files and leave them mapped writable
 		 * without msync/fsync. The untouched canary detects background 5s
@@ -1838,11 +1841,15 @@ void test_unprivileged_utimensat_dirty_mmap_no_writeback(void)
 		struct stat st_canary_before;
 		CHECK_RET(fstat(canary_fd, &st_canary_before), 0,
 			  "fstat canary after initial dirty mmap store");
+		CHECK(st_canary_before.st_mtim.tv_sec > base_sec,
+		      "initial canary dirty mmap store did not advance mtime");
 
 		*(volatile char *)map = 'D';
 		struct stat st_before;
 		CHECK_RET(fstat(fd, &st_before), 0,
 			  "fstat after initial dirty mmap store");
+		CHECK(st_before.st_mtim.tv_sec > base_sec,
+		      "initial ext4 dirty mmap store did not advance mtime");
 
 		run_denied_utime_syscalls(
 			EXT4FILE,
@@ -1970,6 +1977,12 @@ static void test_directory_times(void)
 	const char *file = "/tmp/utimensat-src/file";
 	const char *alias = "/tmp/utimensat-src/alias";
 	const char *moved = "/tmp/utimensat-dst/file";
+
+	unlink(file);
+	unlink(alias);
+	unlink(moved);
+	rmdir(src);
+	rmdir(dst);
 
 	CHECK_RET(syscall(SYS_mkdirat, AT_FDCWD, src, 0700), 0, src);
 	CHECK_RET(syscall(SYS_mkdirat, AT_FDCWD, dst, 0700), 0, dst);

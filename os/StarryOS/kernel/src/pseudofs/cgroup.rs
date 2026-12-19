@@ -275,6 +275,7 @@ impl RegularFileOps for CgroupProcsInode {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;
+    fn validate_set_len(&self, len: u64) -> VfsResult<()>;
     fn set_len(&self, len: u64) -> VfsResult<()>;
 }
 
@@ -345,6 +346,10 @@ impl OpenedFileIo for OpenedCgroupControl {
 
     fn supports_set_len(&self) -> bool {
         true
+    }
+
+    fn validate_set_len(&self, len: u64) -> VfsResult<()> {
+        self.location.entry().as_file()?.validate_set_len(len)
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {

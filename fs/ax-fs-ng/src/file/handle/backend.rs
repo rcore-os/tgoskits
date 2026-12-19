@@ -58,6 +58,11 @@ pub trait OpenedFileIo: Send + Sync {
     fn supports_set_len(&self) -> bool {
         false
     }
+    /// Validates whether this opened handle allows changing the file size to
+    /// `len` without mutating state.
+    fn validate_set_len(&self, _len: u64) -> VfsResult<()> {
+        Ok(())
+    }
     /// Truncates or extends the file to `len` bytes.
     fn set_len(&self, _len: u64) -> VfsResult<()> {
         Err(VfsError::InvalidInput)
@@ -115,6 +120,10 @@ impl OpenedFileIo for FileNode {
 
     fn supports_set_len(&self) -> bool {
         true
+    }
+
+    fn validate_set_len(&self, len: u64) -> VfsResult<()> {
+        self.inner().validate_set_len(len)
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
@@ -283,12 +292,17 @@ impl FileBackend {
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 let operations = self.regular_operations()?;
                 let ops = operations.inner().as_ref();
-                let packet = ops.flags().contains(NodeFlags::PACKET);
-                if packet && src.remaining() > MAX_PACKET_RECORD {
-                    return Err(VfsError::InvalidInput);
+                if ops.flags().contains(NodeFlags::PACKET) {
+                    let record = Self::stage_record(src)?;
+                    prepare()?;
+                    return if preserve_privs {
+                        RegularFileOps::write_at_preserving_privs(ops, &record, offset)
+                    } else {
+                        RegularFileOps::write_at(ops, &record, offset)
+                    };
                 }
                 prepare()?;
-                Self::write_direct_with(packet, src, offset, |buf, pos| {
+                Self::write_direct_with(src, offset, |buf, pos| {
                     if preserve_privs {
                         RegularFileOps::write_at_preserving_privs(ops, buf, pos)
                     } else {
@@ -297,26 +311,22 @@ impl FileBackend {
                 })
             }
             Self::Opened { io, .. } => {
-                let packet = io.flags().contains(NodeFlags::PACKET);
-                if packet && src.remaining() > MAX_PACKET_RECORD {
-                    return Err(VfsError::InvalidInput);
+                if io.flags().contains(NodeFlags::PACKET) {
+                    let record = Self::stage_record(src)?;
+                    prepare()?;
+                    return io.write_at(&record, offset);
                 }
                 prepare()?;
-                Self::write_direct_with(packet, src, offset, |buf, pos| io.write_at(buf, pos))
+                Self::write_direct_with(src, offset, |buf, pos| io.write_at(buf, pos))
             }
         }
     }
 
     fn write_direct_with(
-        packet: bool,
         mut src: impl Read + IoBuf,
         mut offset: u64,
         mut write_at: impl FnMut(&[u8], u64) -> VfsResult<usize>,
     ) -> VfsResult<usize> {
-        if packet {
-            let record = Self::stage_record(src)?;
-            return write_at(&record, offset);
-        }
         let mut total = 0;
         let mut buf = [0; ax_io::DEFAULT_BUF_SIZE];
         while !src.is_empty() {
@@ -382,8 +392,10 @@ impl FileBackend {
                 if !io.supports_append() {
                     return Err(VfsError::InvalidInput);
                 }
-                if io.flags().contains(NodeFlags::PACKET) && src.remaining() > MAX_PACKET_RECORD {
-                    return Err(VfsError::InvalidInput);
+                if io.flags().contains(NodeFlags::PACKET) {
+                    let record = Self::stage_record(src)?;
+                    prepare()?;
+                    return io.append(&record);
                 }
                 prepare()?;
                 Self::append_direct(io.as_ref(), src, |buf| io.append(buf))
@@ -391,14 +403,18 @@ impl FileBackend {
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 let operations = self.regular_operations()?;
                 let ops = operations.inner().as_ref();
-                let packet = ops.flags().contains(NodeFlags::PACKET);
-                if packet && src.remaining() > MAX_PACKET_RECORD {
-                    return Err(VfsError::InvalidInput);
+                if ops.flags().contains(NodeFlags::PACKET) {
+                    let record = Self::stage_record(src)?;
+                    prepare()?;
+                    return if preserve_privs {
+                        RegularFileOps::append_preserving_privs(ops, &record)
+                    } else {
+                        RegularFileOps::append(ops, &record)
+                    };
                 }
                 prepare()?;
                 Self::append_staged(
                     src,
-                    packet,
                     || ops.len(),
                     |buf| {
                         if preserve_privs {
@@ -418,34 +434,26 @@ impl FileBackend {
         src: impl Read + IoBuf,
         append: impl FnMut(&[u8]) -> VfsResult<(usize, u64)>,
     ) -> VfsResult<(usize, u64)> {
-        Self::append_staged(
-            src,
-            io.flags().contains(NodeFlags::PACKET),
-            || io.len(),
-            append,
-        )
+        Self::append_staged(src, || io.len(), append)
     }
 
-    /// Appends `src` through `append`, staging whole records for packet files.
+    /// Appends `src` through `append`.
     ///
-    /// `packet` selects the record-staging rule, `end` reports the file length
-    /// before the first append, and `append` performs one append step. The
-    /// returned end offset is the one reported by the last successful append.
+    /// `end` reports the file length before the first append, and `append`
+    /// performs one append step. The returned end offset is the one reported
+    /// by the last successful append.
     fn append_staged(
         mut src: impl Read + IoBuf,
-        packet: bool,
         end: impl FnOnce() -> VfsResult<u64>,
         mut append: impl FnMut(&[u8]) -> VfsResult<(usize, u64)>,
     ) -> VfsResult<(usize, u64)> {
-        if packet {
-            return append(&Self::stage_record(src)?);
-        }
         let mut total = 0;
         let mut end = end()?;
         while src.remaining() > 0 {
-            let chunk = src.remaining().min(ax_io::DEFAULT_BUF_SIZE);
+            let mut offered = 0;
             let written = match src
                 .write_to(&mut ax_io::write_fn(|buf| {
+                    offered = buf.len();
                     append(buf)
                         .map_err(vfs_error_to_io_error)
                         .map(|(n, offset)| {
@@ -460,7 +468,7 @@ impl FileBackend {
                 Err(err) => return Err(err),
             };
             total += written;
-            if written == 0 || written < chunk {
+            if written == 0 || written < offered {
                 break;
             }
         }
@@ -532,6 +540,7 @@ impl FileBackend {
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 let operations = self.regular_operations()?;
                 let ops = operations.inner().as_ref();
+                ops.validate_set_len(len)?;
                 prepare()?;
                 if preserve_privs {
                     RegularFileOps::set_len_preserving_privs(ops, len)
@@ -543,6 +552,7 @@ impl FileBackend {
                 if !io.supports_set_len() {
                     return Err(VfsError::InvalidInput);
                 }
+                io.validate_set_len(len)?;
                 prepare()?;
                 io.set_len(len)
             }
