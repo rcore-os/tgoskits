@@ -7,8 +7,8 @@ use ax_cpu::{
         Backend, EptPointer, Exit, GuestXstate, PerCpu, Vcpu, VcpuControlMemory,
         VirtualizationError, VmcsControl32, VmcsControl64, VmcsControlNW, VmcsGuest16 as S,
         VmcsGuest32 as D, VmcsGuest64 as Q, VmcsGuestNW as N, VmcsReadOnly32, VmcsReadOnly64,
-        VmcsReadOnlyNW, VmxControl, VmxControlMemory, VmxControls, VmxExitReason, VmxIoExitInfo,
-        XstateLayout,
+        VmcsReadOnlyNW, VmxControl, VmxControlMemory, VmxControls, VmxExitReason, VmxInterruptInfo,
+        VmxIoExitInfo, XstateLayout,
     },
 };
 
@@ -43,6 +43,7 @@ pub(super) enum Stop {
     Io(VmxIoExitInfo),
     Fault { address: usize, write: bool },
     Interrupt,
+    Resume,
     Window,
     Shutdown,
     Unsupported(u32),
@@ -53,6 +54,7 @@ pub(super) struct IntelCpu {
     cpu: Vcpu<Pages>,
     local: PerCpu<Pages>,
     configured: bool,
+    pending_gp: bool,
     pub delivered: bool,
     pub ready: bool,
     pub model: super::model::Model,
@@ -98,6 +100,7 @@ impl IntelCpu {
             local: PerCpu::new(Pages::new(1)?).map_err(device_error)?,
             model: super::model::Model::reset(),
             configured: false,
+            pending_gp: false,
             delivered: false,
             ready: false,
             regs: Regs {
@@ -215,18 +218,28 @@ impl IntelCpu {
         const WINDOW: u32 = 1 << 2;
         let ready = self.regs.rflags & 0x200 != 0
             && c.read(D::INTERRUPTIBILITY_STATE).map_err(device_error)? & 3 == 0;
-        let inject = pending.filter(|_| ready);
+        // A fault belongs to the instruction at RIP and takes priority over a
+        // queued IRQ. Do not consume the IRQ while delivering the exception.
+        let inject = pending.filter(|_| ready && !self.pending_gp);
         let field = VmcsControl32::PRIMARY_PROCBASED_EXEC_CONTROLS;
         let mut control = c.read(field).map_err(device_error)? & !WINDOW;
-        if inject.is_none() && (pending.is_some() || window) {
+        if !self.pending_gp && inject.is_none() && (pending.is_some() || window) {
             control |= WINDOW;
         }
         c.write(field, control).map_err(device_error)?;
-        c.write(
-            VmcsControl32::VMENTRY_INTERRUPTION_INFO_FIELD,
-            inject.map_or(0, |v| VALID | u32::from(v)),
-        )
-        .map_err(device_error)?;
+        if self.pending_gp {
+            // Unrestricted guests in real mode take #GP via the IVT with
+            // no error code. CR0.PE may have changed since SET_SREGS.
+            let protected = c.read(N::CR0).map_err(device_error)? & 1 != 0;
+            c.inject_interrupt(VmxInterruptInfo::from(13, protected.then_some(0)), 0)
+                .map_err(device_error)?;
+        } else {
+            c.write(
+                VmcsControl32::VMENTRY_INTERRUPTION_INFO_FIELD,
+                inject.map_or(0, |v| VALID | u32::from(v)),
+            )
+            .map_err(device_error)?;
+        }
         let r = &self.regs;
         let g = self.cpu.registers_mut();
         g.rax = r.rax;
@@ -282,11 +295,13 @@ impl IntelCpu {
         r.rflags = c.read(N::RFLAGS).map_err(device_error)? as u64;
         // EPT faults while fetching the IDT or writing the stack leave
         // delivery unfinished. Keep the vector pending until it completes.
-        self.delivered = inject.is_some()
+        let interrupted = (inject.is_some() || self.pending_gp)
             && c.read(VmcsReadOnly32::IDT_VECTORING_INFO)
                 .map_err(device_error)?
                 & VALID
-                == 0;
+                != 0;
+        self.delivered = inject.is_some() && !interrupted;
+        self.pending_gp &= interrupted;
         self.ready = r.rflags & 0x200 != 0
             && c.read(D::INTERRUPTIBILITY_STATE).map_err(device_error)? & 3 == 0;
         let next = r.rip.wrapping_add(u64::from(exit.exit_instruction_length));
@@ -294,6 +309,14 @@ impl IntelCpu {
             Ok(VmxExitReason::Cpuid) => {
                 r.rip = next;
                 Stop::Cpuid
+            }
+            Ok(reason @ (VmxExitReason::MsrRead | VmxExitReason::MsrWrite)) => {
+                if self.model.emulate_msr(r, reason == VmxExitReason::MsrWrite) {
+                    r.rip = next;
+                } else {
+                    self.pending_gp = true;
+                }
+                Stop::Resume
             }
             Ok(VmxExitReason::Hlt) => {
                 r.rip = next;
@@ -335,13 +358,30 @@ fn configure(c: &mut VmxControls<Pages>, s: &mut Sregs) -> StarryResult {
     // Some nested hosts expose WBINVD only through their own cache
     // emulation. Request the additional trap when the CPU implements it.
     // SAFETY: a VMX-enabled CPU remains pinned throughout configuration.
+    let primary = unsafe { VmxControl::Primary.capabilities() }.map_err(device_error)?;
+    // SAFETY: the same bound CPU supports secondary execution controls.
     let secondary = unsafe { VmxControl::Secondary.capabilities() }.map_err(device_error)?;
     let cache_exit = if secondary.allows(1 << 6) { 1 << 6 } else { 0 };
+    // ax-cpu initializes the entire MSR bitmap to ones. If bit 28 is
+    // unavailable, Intel VMX unconditionally exits on RDMSR and WRMSR.
+    const USE_MSR_BITMAPS: u32 = 1 << 28;
+    let msr_control = if primary.allows(USE_MSR_BITMAPS) {
+        c.write(
+            VmcsControl64::MSR_BITMAPS_ADDR,
+            c.msr_address().as_usize() as u64,
+        )
+        .map_err(device_error)?;
+        USE_MSR_BITMAPS
+    } else {
+        0
+    };
     for (control, bits) in [
+        // External-interrupt exiting (bit 0) applies even with guest IF=0.
+        // We rely on host timer IRQs and drop the pin after every VM exit.
         (VmxControl::PinBased, 1 | 1 << 3),
         (
             VmxControl::Primary,
-            1 << 31 | 1 << 24 | 1 << 23 | 1 << 11 | 1 << 7 | 1 << 3,
+            1 << 31 | msr_control | 1 << 24 | 1 << 23 | 1 << 11 | 1 << 7 | 1 << 3,
         ),
         (VmxControl::Secondary, 1 << 1 | cache_exit | 1 << 7),
         (VmxControl::Exit, 1 << 9 | 15 << 18),

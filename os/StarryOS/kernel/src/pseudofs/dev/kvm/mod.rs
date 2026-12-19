@@ -343,13 +343,6 @@ impl Cpu {
         if run.byte(1) != 0 {
             return Err(Errno::EINTR.into());
         }
-        if self.intel.model.halted {
-            if interrupts.lock().pending.is_none() {
-                run.exit(5);
-                return Ok(());
-            }
-            self.intel.model.halted = false;
-        }
         loop {
             if task.interrupted() || task.as_thread().pending_exit() {
                 return Err(Errno::EINTR.into());
@@ -367,7 +360,7 @@ impl Cpu {
                         .inspect_err(|e| warn!("EPT {address:x} write={write}: {e:?}"))?;
                     continue;
                 }
-                Stop::Interrupt => continue,
+                Stop::Interrupt | Stop::Resume => continue,
                 Stop::Cpuid => {
                     let r = &mut self.intel.regs;
                     let [a, b, c, d] = self.intel.model.cpuid(r.rax as u32, r.rcx as u32);
@@ -377,6 +370,7 @@ impl Cpu {
                     r.rdx = d.into();
                     continue;
                 }
+                // Userspace owns the LAPIC and decides when to resume after HLT.
                 Stop::Halt => run.exit(5),
                 Stop::Shutdown => run.exit(8),
                 Stop::Unsupported(reason) => {

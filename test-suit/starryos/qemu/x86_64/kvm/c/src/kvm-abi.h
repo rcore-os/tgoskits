@@ -72,6 +72,16 @@ struct kvm_cpuid2 {
 
 struct kvm_msr_list { uint32_t nmsrs, indices[]; };
 #define KVM_GET_MSR_INDEX_LIST _IOWR(0xae, 0x02, struct kvm_msr_list)
+struct kvm_msr_entry { uint32_t index, reserved; uint64_t data; };
+struct kvm_msrs { uint32_t nmsrs, pad; struct kvm_msr_entry entries[]; };
+#define KVM_GET_MSRS _IOWR(0xae, 0x88, struct kvm_msrs)
+#define KVM_SET_MSRS _IOW(0xae, 0x89, struct kvm_msrs)
+
+struct kvm_mp_state { uint32_t mp_state; };
+#define KVM_MP_STATE_RUNNABLE 0
+#define KVM_MP_STATE_HALTED 3
+#define KVM_GET_MP_STATE _IOR(0xae, 0x98, struct kvm_mp_state)
+#define KVM_SET_MP_STATE _IOW(0xae, 0x99, struct kvm_mp_state)
 
 struct kvm_interrupt { uint32_t irq; };
 struct kvm_irq_level { uint32_t irq, level; };

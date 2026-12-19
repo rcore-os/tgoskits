@@ -243,3 +243,53 @@ impl Memory {
         Ok(())
     }
 }
+
+#[cfg(all(test, axtest))]
+mod tests {
+    use super::{Memory, PAGE, Region};
+    use crate::{Errno, config::USER_SPACE_BASE};
+
+    #[axtest::axtest]
+    fn rejected_slot_move_keeps_its_guest_range_until_deleted() {
+        let mut memory = Memory::new().unwrap();
+        let first = Region {
+            slot: 0,
+            flags: 0,
+            guest: 0,
+            len: 2 * PAGE as u64,
+            user: USER_SPACE_BASE as u64,
+        };
+        let second = Region {
+            slot: 1,
+            guest: first.len,
+            len: PAGE as u64,
+            user: first.user + first.len,
+            ..first
+        };
+        memory.update(first).unwrap();
+        memory.update(second).unwrap();
+
+        // Move the second slot onto the last page of the first. Its old
+        // address must still block relocation of the first slot.
+        let left = Region {
+            guest: PAGE as u64,
+            ..second
+        };
+        let right = Region {
+            guest: second.guest,
+            ..first
+        };
+        assert_eq!(
+            memory.update(left).unwrap_err().linux_errno(),
+            Errno::EEXIST
+        );
+        assert_eq!(
+            memory.update(right).unwrap_err().linux_errno(),
+            Errno::EEXIST
+        );
+
+        memory.update(Region { len: 0, ..second }).unwrap();
+        memory.update(right).unwrap();
+        memory.update(left).unwrap();
+    }
+}

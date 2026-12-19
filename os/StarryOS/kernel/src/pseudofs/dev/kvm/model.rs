@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use bytemuck::Zeroable;
 
-use super::abi::{self, Cpuid, Fpu, Msr};
+use super::abi::{self, Cpuid, Fpu, Msr, Regs};
 use crate::{
     Errno, StarryError, StarryResult,
     mm::{VmMutPtr, VmPtr, vm_load, vm_write_slice},
@@ -75,7 +75,6 @@ pub(super) struct Model {
     pub sysenter: [u64; 3],
     pub pat: u64,
     pub tsc_offset: u64,
-    pub halted: bool,
     pub started: bool,
 }
 
@@ -94,6 +93,24 @@ impl Model {
             .map_or([0; 4], |entry| entry.result)
     }
 
+    // Guest instructions may access only the advertised model. In particular,
+    // the zero-only state accepted for VMM restore below is not a guest MSR.
+    pub fn emulate_msr(&mut self, regs: &mut Regs, write: bool) -> bool {
+        let index = regs.rcx as u32;
+        if !INDICES.contains(&index) {
+            return false;
+        }
+        let input = write.then_some((regs.rdx << 32) | u64::from(regs.rax as u32));
+        let Some(value) = self.msr(index, input) else {
+            return false;
+        };
+        if !write {
+            regs.rax = u64::from(value as u32);
+            regs.rdx = value >> 32;
+        }
+        true
+    }
+
     fn msr(&mut self, index: u32, set: Option<u64>) -> Option<u64> {
         match index {
             TSC => {
@@ -107,7 +124,9 @@ impl Model {
             SYSENTER_CS..=SYSENTER_EIP => {
                 let value = &mut self.sysenter[(index - SYSENTER_CS) as usize];
                 if let Some(new) = set {
-                    if index == SYSENTER_CS && new > u32::MAX as u64 {
+                    // The guest is 32-bit. Do not install a noncanonical
+                    // SYSENTER target into the VMCS on the next entry.
+                    if new > u32::MAX as u64 {
                         return None;
                     }
                     *value = new;
@@ -153,15 +172,13 @@ impl Model {
                 self.cpuid = entries;
             }
             abi::GET_CPUID2 => return write_cpuid(task, arg, &self.cpuid),
-            abi::GET_MP_STATE => {
-                (arg as *mut u32).vm_write(task, if self.halted { 3 } else { 0 })?
-            }
+            // With a userspace LAPIC, HLT exits to the VMM. Only RUNNABLE
+            // is valid for GET/SET_MP_STATE (Linux kvm_arch_vcpu_ioctl_set_mpstate).
+            abi::GET_MP_STATE => (arg as *mut u32).vm_write(task, 0)?,
             abi::SET_MP_STATE => {
-                self.halted = match (arg as *const u32).vm_read(task)? {
-                    0 => false,
-                    3 => true,
-                    _ => return Err(StarryError::InvalidInput),
-                };
+                if (arg as *const u32).vm_read(task)? != 0 {
+                    return Err(StarryError::InvalidInput);
+                }
             }
             abi::SET_FPU | abi::GET_FPU => {
                 // Only the reset FPU image can be imported or exported before
@@ -204,5 +221,32 @@ impl Model {
             _ => return Err(StarryError::NotATty),
         }
         Ok(0)
+    }
+}
+
+#[cfg(all(test, axtest))]
+mod tests {
+    use super::{Model, PAT, Regs};
+
+    #[axtest::axtest]
+    fn guest_msr_fault_preserves_the_vcpu_pat() {
+        let mut model = Model::reset();
+        let mut regs = Regs {
+            rcx: PAT.into(),
+            rdx: 0x0007_0406,
+            rax: 0x0604_0700,
+            ..Regs::default()
+        };
+        assert!(model.emulate_msr(&mut regs, true));
+        // Reserved memory type in the top byte must reject the entire write.
+        regs.rdx = 0x0200_0000;
+        regs.rax = 0;
+        assert!(!model.emulate_msr(&mut regs, true));
+        assert!(model.emulate_msr(&mut regs, false));
+        assert_eq!((regs.rdx, regs.rax), (0x0007_0406, 0x0604_0700));
+
+        // A zero-only placeholder accepted on VMM restore is not guest-visible.
+        regs.rcx = 0xc000_0082;
+        assert!(!model.emulate_msr(&mut regs, false));
     }
 }

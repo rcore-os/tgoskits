@@ -61,7 +61,7 @@ name = "QEMU x86_64 · Suites"
 cache_key = "test-starry-x86_64"
 command = '''
 cargo xtask starry test qemu --arch x86_64
-cargo xtask ktest qemu -p starry-kernel --arch x86_64
+cargo xtask ktest qemu -p starry-kernel --arch x86_64 --features kvm
 '''
 
 [[check.suite]]

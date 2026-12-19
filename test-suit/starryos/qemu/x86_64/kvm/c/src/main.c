@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,6 +9,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -31,6 +33,70 @@ static void run_vcpu(int cpu)
         rc = ioctl(cpu, KVM_RUN, 0);
     } while (rc < 0 && errno == EINTR);
     CHECK(rc == 0);
+}
+
+static volatile sig_atomic_t alarm_seen;
+
+static void on_alarm(int signo)
+{
+    alarm_seen = signo;
+}
+
+static void check_msr_state(int cpu)
+{
+    struct kvm_msrs *msrs = calloc(1, sizeof(*msrs) + 2 * sizeof(msrs->entries[0]));
+    CHECK(msrs);
+    msrs->nmsrs = 2;
+    msrs->entries[0].index = 0x174; /* IA32_SYSENTER_CS written by the guest */
+    msrs->entries[1].index = 0x277; /* IA32_PAT */
+    CHECK(ioctl(cpu, KVM_GET_MSRS, msrs) == 2 && msrs->entries[0].data == 0x20);
+    uint64_t pat = msrs->entries[1].data;
+
+    /* An invalid PAT stops the batch without rolling back earlier entries. */
+    msrs->entries[0].data = 0x28;
+    msrs->entries[1].data = 2; /* reserved memory type */
+    CHECK(ioctl(cpu, KVM_SET_MSRS, msrs) == 1);
+    msrs->entries[0].data = 0;
+    CHECK(ioctl(cpu, KVM_GET_MSRS, msrs) == 2);
+    CHECK(msrs->entries[0].data == 0x28 && msrs->entries[1].data == pat);
+    free(msrs);
+}
+
+/* No in-kernel LAPIC. The VMM receives HLT and can resume at the next IP. */
+static void check_resume(int cpu, struct kvm_run *run, uint64_t fault_ip)
+{
+    struct kvm_mp_state mp = {.mp_state = KVM_MP_STATE_HALTED};
+    CHECK(ioctl(cpu, KVM_GET_MP_STATE, &mp) == 0 && mp.mp_state == KVM_MP_STATE_RUNNABLE);
+    mp.mp_state = KVM_MP_STATE_HALTED;
+    CHECK(ioctl(cpu, KVM_SET_MP_STATE, &mp) == -1 && errno == EINVAL);
+    mp.mp_state = KVM_MP_STATE_RUNNABLE;
+    CHECK(ioctl(cpu, KVM_SET_MP_STATE, &mp) == 0);
+
+    run_vcpu(cpu);
+    CHECK(run->exit_reason == KVM_EXIT_HLT);
+    struct kvm_regs regs;
+    CHECK(ioctl(cpu, KVM_GET_REGS, &regs) == 0);
+    CHECK(regs.rax == 0x20 && regs.rdx == 0 && regs.rdi == fault_ip);
+    CHECK(regs.rip == 0x1202);
+    check_msr_state(cpu);
+
+    /* SIGALRM must interrupt KVM_RUN even though the guest has IF clear.
+     * Do not use run_vcpu here: it retries EINTR. */
+    struct sigaction action = {.sa_handler = on_alarm}, old;
+    CHECK(sigemptyset(&action.sa_mask) == 0);
+    CHECK(sigaction(SIGALRM, &action, &old) == 0);
+    alarm_seen = 0;
+    struct itimerval timer = {.it_value.tv_usec = 100000};
+    CHECK(setitimer(ITIMER_REAL, &timer, NULL) == 0);
+    CHECK(ioctl(cpu, KVM_RUN, 0) == -1 && errno == EINTR);
+    CHECK(alarm_seen == SIGALRM);
+    CHECK(sigaction(SIGALRM, &old, NULL) == 0);
+    CHECK(ioctl(cpu, KVM_GET_REGS, &regs) == 0);
+    CHECK(regs.rip == 0x1209 && !(regs.rflags & 0x200));
+    regs.rcx = 1; /* Finish the loop on the next entry. */
+    CHECK(ioctl(cpu, KVM_SET_REGS, &regs) == 0);
+    run_vcpu(cpu);
+    CHECK(run->exit_reason == KVM_EXIT_HLT);
 }
 
 /* Compare the configured model with both ioctl readback and guest CPUID. */
@@ -87,7 +153,7 @@ static void check_guest(int kvm, size_t run_size, unsigned char input, int msi)
     CHECK(ioctl(cpu, KVM_GET_SREGS, &sregs) == 0);
     sregs.cs.base = 0;
     sregs.cs.selector = 0;
-    sregs.idt.base = 0x1000;
+    sregs.idt.base = 0x1400;
     CHECK(ioctl(cpu, KVM_SET_SREGS, &sregs) == 0);
     struct kvm_regs regs = {.rax = input, .rip = 0x1000, .rsp = 0x2000, .rflags = 2};
     CHECK(ioctl(cpu, KVM_SET_REGS, &regs) == 0);
@@ -114,9 +180,29 @@ static void check_guest(int kvm, size_t run_size, unsigned char input, int msi)
         0xf4,             /* hlt */
     };
     memcpy(mem, code, sizeof(code));
-    /* IVT vector 0x40 -> 0000:1104, inc bx; iret. */
-    const uint8_t handler[] = {0x04, 0x11, 0, 0, 0x43, 0xcf};
-    memcpy(mem + 0x100, handler, sizeof(handler));
+    const uint8_t msr_code[] = {
+        0x66, 0xb9, 0x74, 1, 0, 0, /* mov ecx, IA32_SYSENTER_CS */
+        0x66, 0xb8, 0x20, 0, 0, 0, /* mov eax, 0x20 */
+        0x66, 0x31, 0xd2,          /* xor edx, edx */
+        0x0f, 0x30,                /* wrmsr */
+        0x66, 0x31, 0xc0,          /* xor eax, eax */
+        0x0f, 0x32,                /* rdmsr */
+        0x66, 0xb9, 0xff, 0xff, 0xff, 0xff,
+        0x0f, 0x32,                /* reserved index must fault at this IP */
+    };
+    memcpy(mem + sizeof(code), msr_code, sizeof(msr_code));
+    /* IVT vector 0x40 -> 0000:1504, inc bx; iret. */
+    const uint8_t handler[] = {0x04, 0x15, 0, 0, 0x43, 0xcf};
+    memcpy(mem + 0x500, handler, sizeof(handler));
+    /* #GP -> 0000:1200. After the second HLT run a bounded loop with IF=0. */
+    const uint8_t gp_vector[] = {0, 0x12, 0, 0};
+    const uint8_t gp_handler[] = {
+        0x5f, 0xf4,                            /* pop di (faulting IP); hlt */
+        0xfa, 0x66, 0xb9, 0xff, 0xff, 0xff, 0xff, /* cli; mov ecx, -1 */
+        0x67, 0xe2, 0xfd, 0xf4,                /* addr32 loop $; hlt */
+    };
+    memcpy(mem + 0x400 + 13 * 4, gp_vector, sizeof(gp_vector));
+    memcpy(mem + 0x200, gp_handler, sizeof(gp_handler));
     run->immediate_exit = 1;
     CHECK(ioctl(cpu, KVM_RUN, 0) == -1 && errno == EINTR);
     run->immediate_exit = 0;
@@ -157,6 +243,7 @@ static void check_guest(int kvm, size_t run_size, unsigned char input, int msi)
     CHECK(ioctl(cpu, KVM_GET_REGS, &regs) == 0);
     CHECK(regs.rip == 0x1000 + sizeof(code) && regs.rax == input);
     CHECK(regs.rbx == 1 && regs.rsp == 0x2000 && regs.rsi == max_leaf);
+    check_resume(cpu, run, regs.rip + sizeof(msr_code) - 2);
     CHECK(close(cpu) == 0);
     CHECK(run->exit_reason == KVM_EXIT_HLT);
     CHECK(munmap(run, run_size) == 0 && munmap(mem, 4096) == 0);
