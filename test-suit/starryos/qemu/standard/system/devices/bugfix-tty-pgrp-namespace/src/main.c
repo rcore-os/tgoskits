@@ -7,6 +7,7 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sched.h>
 #include <signal.h>
 #include <string.h>
@@ -93,6 +94,35 @@ static void group_outside_the_namespace_reads_as_zero(int slave)
           "the terminal reports 0 to a namespace that cannot name the group");
 }
 
+static void check_resize_notifications(int slave)
+{
+    sigset_t mask, saved;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGWINCH);
+    CHECK_RET(sigprocmask(SIG_BLOCK, &mask, &saved), 0, "block resize signals for synchronous checks");
+
+    struct winsize size = {0};
+    CHECK_RET(syscall(SYS_ioctl, slave, TIOCGWINSZ, &size), 0, "query the initial terminal size");
+    const struct timespec immediate = {0};
+    size.ws_col ^= 1;
+    CHECK_RET(syscall(SYS_ioctl, slave, TIOCSWINSZ, &size), 0, "change the column count");
+    CHECK_RET(sigtimedwait(&mask, NULL, &immediate), SIGWINCH, "notify the foreground group of a column change");
+
+    size.ws_xpixel ^= 1;
+    CHECK_RET(syscall(SYS_ioctl, slave, TIOCSWINSZ, &size), 0, "change only the pixel width");
+    CHECK_RET(sigtimedwait(&mask, NULL, &immediate), SIGWINCH, "notify on a pixel width change");
+    size.ws_ypixel ^= 1;
+    CHECK_RET(syscall(SYS_ioctl, slave, TIOCSWINSZ, &size), 0, "change only the pixel height");
+    CHECK_RET(sigtimedwait(&mask, NULL, &immediate), SIGWINCH, "notify on a pixel height change");
+
+    struct winsize actual = {0};
+    CHECK_RET(syscall(SYS_ioctl, slave, TIOCGWINSZ, &actual), 0, "read back the terminal size");
+    CHECK(memcmp(&actual, &size, sizeof(size)) == 0, "all four dimensions were saved");
+    CHECK_RET(syscall(SYS_ioctl, slave, TIOCSWINSZ, &size), 0, "repeat the same size");
+    CHECK_ERR(sigtimedwait(&mask, NULL, &immediate), EAGAIN, "identical dimensions do not notify");
+    CHECK_RET(sigprocmask(SIG_SETMASK, &saved, NULL), 0, "restore the signal mask");
+}
+
 static void session_with_the_terminal(void)
 {
     /* A session leader's own group is orphaned, so writing the terminal from
@@ -105,6 +135,7 @@ static void session_with_the_terminal(void)
     CHECK_RET(tcgetpgrp(slave), getpgrp(), "the session leader's group is in the foreground");
     CHECK_RET(tcsetpgrp(slave, getpgrp()), 0, "set the foreground group to this one");
     CHECK_RET(tcgetpgrp(slave), getpgrp(), "reading it back gives the same number");
+    check_resize_notifications(slave);
 
     int ready[2];
     CHECK_RET(pipe(ready), 0, "pipe for the child");
