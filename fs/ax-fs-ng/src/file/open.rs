@@ -13,7 +13,7 @@ use super::{
 };
 use crate::fs_core::{
     FsContext, LinkResolver, PreparedPath, ResolveFlags, WalkIntent, WalkTarget,
-    walk::{WalkError, WalkResult, retry_walk},
+    walk::{WalkError, WalkMode, WalkResult, retry_walk},
 };
 
 bitflags::bitflags! {
@@ -379,8 +379,9 @@ impl OpenOptions {
             return Err(VfsError::InvalidInput);
         }
         let path = path.as_ref();
-        let admitted = retry_walk(flags, || {
-            let prepared = self.prepare_open(context, path, credentials, flags, resolver)?;
+        let admitted = retry_walk(flags, |mode| {
+            let prepared =
+                self.prepare_open_in_mode(context, path, credentials, flags, resolver, mode)?;
             self.admit(prepared, credentials)
         })?;
         match admitted {
@@ -398,6 +399,7 @@ impl OpenOptions {
         CreateAttr::new(NodePermission::from_bits_truncate(self.mode as _), uid, gid)
     }
 
+    #[cfg(test)]
     fn prepare_open<T>(
         &self,
         context: &FsContext,
@@ -406,6 +408,25 @@ impl OpenOptions {
         flags: ResolveFlags,
         resolver: &mut dyn LinkResolver<T>,
     ) -> WalkResult<PreparedPath<T>> {
+        self.prepare_open_in_mode(
+            context,
+            path,
+            credentials,
+            flags,
+            resolver,
+            WalkMode::Optimistic,
+        )
+    }
+
+    fn prepare_open_in_mode<T>(
+        &self,
+        context: &FsContext,
+        path: &Path,
+        credentials: &dyn AccessPolicy,
+        flags: ResolveFlags,
+        resolver: &mut dyn LinkResolver<T>,
+        mode: WalkMode,
+    ) -> WalkResult<PreparedPath<T>> {
         let intent = WalkIntent {
             follow_final: !self.no_follow,
             allow_missing: (self.create || self.create_new) && !self.path,
@@ -413,7 +434,7 @@ impl OpenOptions {
             exclusive: self.create_new && !self.path,
             allow_terminal: (!self.create_new || self.path) && !self.directory,
         };
-        context.prepare_path(path, flags, intent, resolver, |directory| {
+        context.prepare_path(path, flags, intent, mode, resolver, |directory| {
             credentials.check_access(directory, NodePermission::OTHER_EXEC)
         })
     }
@@ -432,12 +453,33 @@ impl OpenOptions {
                 if self.no_follow && !self.path && location.node_type() == NodeType::Symlink {
                     return Err(VfsError::FilesystemLoop.into());
                 }
+                if prepared.epoch.is_none() && self.create && !self.path && location.is_dir() {
+                    let read = domain.read_namespace();
+                    prepared.start.validate_namespace_origin_in(read.access())?;
+                    if !prepared.start.ptr_eq(&prepared.effective_root) {
+                        prepared
+                            .effective_root
+                            .validate_namespace_origin_in(read.access())?;
+                    }
+                    // If the directory still exists, O_CREAT must fail with
+                    // EISDIR (even before write-permission checks). If it was
+                    // concurrently removed, retry so O_CREAT can create the
+                    // file instead of returning a spurious ENOENT.
+                    return match location.validate_namespace_origin_in(read.access()) {
+                        Ok(()) => Err(VfsError::IsADirectory.into()),
+                        Err(VfsError::NotFound) => Err(WalkError::Changed),
+                        Err(error) => Err(error.into()),
+                    };
+                }
                 // OS policy can reenter pathname services. Authorize this held
-                // object outside the gate, then reject a changed namespace.
+                // object outside the gate, then reject a changed namespace in
+                // optimistic mode or revalidate under the namespace lock in
+                // guarded mode.
                 self.check_open_access(location, &self.to_flags()?, credentials)?;
-                let read = domain
-                    .read_if_epoch(prepared.epoch)
-                    .map_err(WalkError::epoch)?;
+                let read = match prepared.epoch {
+                    Some(epoch) => domain.read_if_epoch(epoch).map_err(WalkError::epoch)?,
+                    None => domain.read_namespace(),
+                };
                 prepared.validate_in(read.access())?;
                 let pin = PinnedLocation::new(location.clone())?;
                 Ok(ControlFlow::Continue(AdmittedPath {
@@ -450,26 +492,43 @@ impl OpenOptions {
                 // Check the actual held parent, never its untraversed ancestors.
                 credentials.check_access(parent, NodePermission::OTHER_EXEC)?;
                 credentials.check_access(parent, NodePermission::OTHER_WRITE)?;
-                let mut write = domain
-                    .write_if_epoch(prepared.epoch)
-                    .map_err(WalkError::epoch)?;
+                if prepared.epoch.is_none() {
+                    parent.prepare_namespace_lookup(name)?;
+                }
+                let mut write = match prepared.epoch {
+                    Some(epoch) => domain.write_if_epoch(epoch).map_err(WalkError::epoch)?,
+                    None => domain.write_namespace(),
+                };
                 prepared.validate_in(write.access())?;
                 if parent.is_readonly() {
                     return Err(VfsError::ReadOnlyFilesystem.into());
                 }
                 let selected = parent.lookup_no_follow_in(write.access(), name);
-                match &selected {
-                    Ok(_) => {
+                match selected {
+                    Ok(existing) => {
                         drop(write);
-                        drop(selected);
-                        return if self.create_new {
-                            Err(VfsError::AlreadyExists.into())
-                        } else {
-                            Err(WalkError::Changed)
-                        };
+                        if self.create_new {
+                            return Err(VfsError::AlreadyExists.into());
+                        }
+                        if prepared.epoch.is_none() {
+                            if existing.is_dir() {
+                                return Err(VfsError::IsADirectory.into());
+                            }
+                            if existing.node_type() != NodeType::Symlink || self.no_follow {
+                                let existing_prepared = PreparedPath {
+                                    start: prepared.start.clone(),
+                                    effective_root: prepared.effective_root.clone(),
+                                    flags: prepared.flags,
+                                    epoch: None,
+                                    target: WalkTarget::Existing(existing),
+                                };
+                                return self.admit(existing_prepared, credentials);
+                            }
+                        }
+                        return Err(WalkError::Changed);
                     }
                     Err(VfsError::NotFound) => {}
-                    Err(error) => return Err((*error).into()),
+                    Err(error) => return Err(error.into()),
                 }
                 // Acquire a mount use before mutation. A successful installation
                 // uses exactly this mount, never a covering mount or fresh lookup.
@@ -499,9 +558,10 @@ impl OpenOptions {
                 Ok(ControlFlow::Continue(admitted?))
             }
             WalkTarget::Terminal(_) => {
-                let read = domain
-                    .read_if_epoch(prepared.epoch)
-                    .map_err(WalkError::epoch)?;
+                let read = match prepared.epoch {
+                    Some(epoch) => domain.read_if_epoch(epoch).map_err(WalkError::epoch)?,
+                    None => domain.read_namespace(),
+                };
                 prepared.validate_in(read.access())?;
                 drop(read);
                 let WalkTarget::Terminal(target) = prepared.target else {

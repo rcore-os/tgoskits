@@ -482,10 +482,11 @@ impl FsContext {
         path: impl AsRef<Path>,
         flags: ResolveFlags,
         intent: WalkIntent,
+        mode: super::walk::WalkMode,
         resolver: &mut dyn LinkResolver<T>,
         check_search: impl Fn(&Location) -> VfsResult<()>,
     ) -> super::walk::WalkResult<PreparedPath<T>> {
-        PathWalk::new(self, flags, resolver, &check_search)?.prepare(path.as_ref(), intent)
+        PathWalk::new(self, flags, resolver, &check_search)?.prepare(path.as_ref(), intent, mode)
     }
 
     /// Resolves a path while checking each searched directory before traversal.
@@ -543,11 +544,47 @@ impl FsContext {
         if scoped && Self::at_lookup_root(&dir, self.current_dir()) {
             return Ok((dir, Cow::Borrowed(".")));
         }
+        let read = dir.mountpoint().domain().read_namespace();
+        dir.validate_namespace_origin_in(read.access())?;
         if !scoped && Self::at_lookup_root(&dir, self.root_dir()) {
             return Err(VfsError::InvalidInput);
         }
         let parent = dir.parent().ok_or(VfsError::InvalidInput)?;
-        Ok((parent, dir.name().into_owned().into()))
+        let derived = dir.name().into_owned();
+        drop(read);
+        Ok((parent, Cow::Owned(derived)))
+    }
+
+    /// Resolves a mutation target's `(parent, name)`. When `path` ends in a
+    /// special component (`.` or `..`), reads `(parent, name)` atomically
+    /// under `read_namespace()` and also returns the derived directory so the
+    /// caller can verify it still occupies `(parent, name)` under its writer.
+    pub(super) fn resolve_mutation_target<'a>(
+        &self,
+        path: &'a Path,
+        check_search: impl Fn(&Location) -> VfsResult<()>,
+    ) -> VfsResult<(Location, Cow<'a, str>, Option<Location>)> {
+        if path.as_str().is_empty() {
+            return Err(VfsError::NotFound);
+        }
+        let mut custom = self.link_resolver.map(|make| make());
+        let mut default = DefaultLinkResolver;
+        let resolver = custom.as_deref_mut().unwrap_or(&mut default);
+        let mut walk = PathWalk::new(self, ResolveFlags::empty(), resolver, &check_search)?;
+        let (dir, name) = Self::walk_parent(path, &mut walk)?;
+        if let Some(name) = name {
+            walk.search(&dir)?;
+            return Ok((dir, Cow::Borrowed(name), None));
+        }
+        let read = dir.mountpoint().domain().read_namespace();
+        dir.validate_namespace_origin_in(read.access())?;
+        if Self::at_lookup_root(&dir, self.root_dir()) {
+            return Err(VfsError::InvalidInput);
+        }
+        let parent = dir.parent().ok_or(VfsError::InvalidInput)?;
+        let derived = dir.name().into_owned();
+        drop(read);
+        Ok((parent, Cow::Owned(derived), Some(dir)))
     }
 
     /// Resolves a path starting from the current directory and returns its
