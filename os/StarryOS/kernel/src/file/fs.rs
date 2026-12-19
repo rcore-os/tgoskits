@@ -342,6 +342,15 @@ impl File {
         self.node_flags().contains(NodeFlags::BLOCKING)
     }
 
+    fn stream_write_lock(&self) -> Option<&crate::device::StreamWriteLock> {
+        if self.is_blocking() || self.node_flags().contains(NodeFlags::PACKET) {
+            return None;
+        }
+        self.device
+            .as_ref()
+            .and_then(|device| device.driver.stream_write_lock())
+    }
+
     /// Use the borrowed writer for an ordered transfer, including poll retries.
     pub(crate) fn write_with_cursor(
         &self,
@@ -362,16 +371,42 @@ impl File {
         };
         let result: StarryResult<usize> = if likely(self.is_blocking()) {
             Ok(write(src)?)
+        } else if let Some(record) = &packet_record {
+            let task = current_user_task();
+            block_on_user(
+                &task,
+                poll_io(self, IoEvents::OUT, self.nonblocking(), || {
+                    Ok(write(&mut record.as_slice())?)
+                }),
+            )
+            .into_result()?
+        } else if let Some(write_lock) = self.stream_write_lock() {
+            inner.access(FileFlags::WRITE)?;
+            let task = current_user_task();
+            let nonblocking = self.nonblocking();
+            let _write_guard = write_lock.lock_user(&task, nonblocking)?;
+            let device = self
+                .device
+                .as_ref()
+                .expect("stream write retry requires an open device");
+            write_stream_staged(src, nonblocking, ax_io::DEFAULT_BUF_SIZE, |slice| {
+                if slice.is_empty() {
+                    return Ok(device.driver.write_at(&[], 0)?);
+                }
+                block_on_user(
+                    &task,
+                    poll_io(self, IoEvents::OUT, nonblocking, || {
+                        Ok(device.driver.write_at(slice, 0)?)
+                    }),
+                )
+                .into_result()?
+            })
         } else {
             let task = current_user_task();
             block_on_user(
                 &task,
                 poll_io(self, IoEvents::OUT, self.nonblocking(), || {
-                    if let Some(record) = &packet_record {
-                        Ok(write(&mut record.as_slice())?)
-                    } else {
-                        Ok(write(&mut *src)?)
-                    }
+                    Ok(write(&mut *src)?)
                 }),
             )
             .into_result()?
@@ -398,6 +433,68 @@ impl File {
         src.read_exact(&mut record)?;
         Ok(record)
     }
+}
+
+/// Stages a user byte-stream source in bounded heap chunks (`<= chunk_limit`)
+/// and drives readiness-based retries without re-reading `src`.
+///
+/// Contract:
+/// - `write_chunk` receives an immutable slice of staged input bytes and
+///   returns the number of **input bytes consumed** (`0..=slice.len()`).
+/// - Zero-length writes invoke `write_chunk(&[])` directly without allocating.
+/// - Blocking writes loop until all staged bytes are consumed or `write_chunk`
+///   returns `Ok(0)` / an error.
+/// - Once `total > 0` input bytes have been consumed, a subsequent error
+///   (interruption, `EAGAIN` on a later chunk, peer `EIO`, or source fault)
+///   returns `Ok(total)` so committed progress is never lost.
+fn write_stream_staged<S, F>(
+    src: &mut S,
+    nonblocking: bool,
+    chunk_limit: usize,
+    mut write_chunk: F,
+) -> StarryResult<usize>
+where
+    S: ax_io::Read + ax_io::IoBuf + ?Sized,
+    F: FnMut(&[u8]) -> StarryResult<usize>,
+{
+    let remaining = src.remaining();
+    if remaining == 0 {
+        return write_chunk(&[]);
+    }
+    let cap = remaining.min(chunk_limit.max(1));
+    let mut chunk = Vec::new();
+    chunk
+        .try_reserve_exact(cap)
+        .map_err(|_| StarryError::NoMemory)?;
+    chunk.resize(cap, 0);
+
+    let mut total = 0usize;
+    while src.remaining() > 0 {
+        let limit = src.remaining().min(chunk.len());
+        let read = match src.read(&mut chunk[..limit]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) if total > 0 => break,
+            Err(err) => return Err(err.into()),
+        };
+        let mut offset = 0usize;
+        while offset < read {
+            match write_chunk(&chunk[offset..read]) {
+                Ok(0) => return Ok(total),
+                Ok(written) => {
+                    let consumed = written.min(read - offset);
+                    offset += consumed;
+                    total += consumed;
+                    if nonblocking && offset < read {
+                        return Ok(total);
+                    }
+                }
+                Err(_) if total > 0 => return Ok(total),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(total)
 }
 
 fn path_for(loc: &Location) -> Cow<'static, str> {
@@ -775,8 +872,143 @@ fn metadata_to_kstat_conversion_rules_hold_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
+    use alloc::vec::Vec;
+
+    use ax_io::{IoBuf, Read};
+
+    use super::{StarryError, write_stream_staged};
+
+    struct CountingSrc {
+        data: Vec<u8>,
+        pos: usize,
+        read_calls: usize,
+    }
+
+    impl CountingSrc {
+        fn new(data: &[u8]) -> Self {
+            Self {
+                data: data.to_vec(),
+                pos: 0,
+                read_calls: 0,
+            }
+        }
+    }
+
+    impl IoBuf for CountingSrc {
+        fn remaining(&self) -> usize {
+            self.data.len() - self.pos
+        }
+    }
+
+    impl Read for CountingSrc {
+        fn read(&mut self, buf: &mut [u8]) -> ax_io::Result<usize> {
+            self.read_calls += 1;
+            let n = buf.len().min(self.remaining());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
     #[test]
     fn metadata_to_kstat_conversion_rules_hold() {
         assert!(super::metadata_to_kstat_conversion_rules_hold_for_test());
+    }
+
+    #[test]
+    fn write_stream_staged_reads_once_per_chunk_and_retries_without_loss() {
+        let input: Vec<u8> = (0u8..20).collect();
+        let mut src = CountingSrc::new(&input);
+        let mut sink = Vec::new();
+        let mut attempts = 0usize;
+
+        let written = write_stream_staged(&mut src, false, 8, |slice| {
+            // Simulate poll_io retrying the exact same staged slice after
+            // WouldBlock before making partial progress (3 bytes at a time).
+            let mut inner_tries = 0usize;
+            loop {
+                attempts += 1;
+                inner_tries += 1;
+                if inner_tries < 3 {
+                    continue;
+                }
+                let take = slice.len().min(3);
+                sink.extend_from_slice(&slice[..take]);
+                return Ok(take);
+            }
+        })
+        .expect("blocking staged write must succeed");
+
+        assert_eq!(written, input.len());
+        assert_eq!(sink, input);
+        // 20 bytes / 8-byte chunks = 3 source reads regardless of retry count.
+        assert_eq!(src.read_calls, 3);
+        assert!(attempts > 3);
+    }
+
+    #[test]
+    fn write_stream_staged_preserves_partial_progress_on_interrupt_or_error() {
+        let mut src = CountingSrc::new(b"abcdefghij");
+        let mut sink = Vec::new();
+        let mut calls = 0usize;
+
+        let res = write_stream_staged(&mut src, false, 6, |slice| {
+            calls += 1;
+            if calls == 1 {
+                sink.extend_from_slice(&slice[..4]);
+                Ok(4)
+            } else {
+                Err(StarryError::Interrupted)
+            }
+        });
+        assert!(matches!(res, Ok(4)));
+        assert_eq!(sink, b"abcd");
+
+        // Zero progress propagates the error directly.
+        let mut src2 = CountingSrc::new(b"xy");
+        let err = write_stream_staged(&mut src2, true, 8, |_| Err(StarryError::WouldBlock));
+        assert!(matches!(err, Err(StarryError::WouldBlock)));
+    }
+
+    #[test]
+    fn write_stream_staged_handles_nonblocking_partial_zero_len_and_eof() {
+        // Non-blocking partial write returns immediately.
+        let mut src = CountingSrc::new(b"0123456789");
+        let mut calls = 0usize;
+        let n = write_stream_staged(&mut src, true, 6, |slice| {
+            calls += 1;
+            Ok(slice.len().min(3))
+        })
+        .expect("non-blocking partial write");
+        assert_eq!(n, 3);
+        assert_eq!(calls, 1);
+        assert_eq!(src.read_calls, 1);
+
+        // Zero-length write calls backend once with empty slice and never reads src.
+        let mut empty = CountingSrc::new(b"");
+        let mut saw_empty = false;
+        let z = write_stream_staged(&mut empty, false, 8, |slice| {
+            saw_empty = slice.is_empty();
+            Ok(0)
+        })
+        .expect("zero-length write");
+        assert_eq!(z, 0);
+        assert!(saw_empty);
+        assert_eq!(empty.read_calls, 0);
+
+        // Zero-length write propagates terminal EIO.
+        let mut empty_err = CountingSrc::new(b"");
+        let err = write_stream_staged(&mut empty_err, false, 8, |_| Err(StarryError::Io));
+        assert!(matches!(err, Err(StarryError::Io)));
+
+        // Backend returning Ok(0) terminates cleanly with committed progress.
+        let mut src_eof = CountingSrc::new(b"abcdef");
+        let mut step = 0usize;
+        let done = write_stream_staged(&mut src_eof, false, 6, |_| {
+            step += 1;
+            if step == 1 { Ok(2) } else { Ok(0) }
+        })
+        .expect("Ok(0) stops loop");
+        assert_eq!(done, 2);
     }
 }

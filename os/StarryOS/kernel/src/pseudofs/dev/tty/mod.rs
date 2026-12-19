@@ -23,7 +23,7 @@ use starry_signal::{SignalInfo, Signo};
 pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
 use self::terminal::{
     Terminal, WindowSize,
-    ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, write_output_bytes},
+    ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite},
     termios::{Termios, Termios2},
 };
 pub use self::{
@@ -34,7 +34,7 @@ pub use self::{
 };
 use crate::{
     StarryError, StarryResult,
-    device::DeviceDriver,
+    device::{DeviceDriver, StreamWriteLock},
     mm::{VmMutPtr, VmPtr},
     sync::{Mutex, RawSpinLock},
     task::{
@@ -93,6 +93,7 @@ pub struct Tty<R, W> {
     terminal: Arc<Terminal>,
     ldisc: Mutex<LineDiscipline<R, W>>,
     writer: W,
+    write_lock: StreamWriteLock,
     is_ptm: bool,
     origin: TtyOrigin,
     open_count: AtomicUsize,
@@ -109,6 +110,7 @@ impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
             terminal,
             ldisc,
             writer,
+            write_lock: StreamWriteLock::new(),
             is_ptm,
             origin,
             open_count: AtomicUsize::new(0),
@@ -257,13 +259,10 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        if self.is_ptm {
-            self.writer.write(buf);
-        } else {
-            let term = self.terminal.load_termios();
-            write_output_bytes(&self.writer, term.as_ref(), buf);
-        }
-        Ok(buf.len())
+        let term = (!self.is_ptm).then(|| self.terminal.load_termios());
+        self.writer
+            .write_user(term.as_deref(), buf)
+            .map_err(VfsError::from)
     }
 
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
@@ -365,16 +364,31 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     self.writer.drain()?;
                     return Err(StarryError::Unsupported);
                 }
-                TCFLSH => match arg {
-                    TCIFLUSH => self.ldisc.lock().drain_input()?,
-                    TCOFLUSH => self.ldisc.lock().discard_output(&self.writer)?,
-                    TCIOFLUSH => {
-                        let mut ldisc = self.ldisc.lock();
-                        ldisc.discard_output(&self.writer)?;
-                        ldisc.drain_input()?;
+                TCFLSH => {
+                    let wake_tx = match arg {
+                        TCIFLUSH => {
+                            self.ldisc.lock().drain_input()?;
+                            false
+                        }
+                        TCOFLUSH => {
+                            self.ldisc.lock().discard_output(&self.writer)?;
+                            true
+                        }
+                        TCIOFLUSH => {
+                            let mut ldisc = self.ldisc.lock();
+                            ldisc.discard_output(&self.writer)?;
+                            ldisc.drain_input()?;
+                            true
+                        }
+                        _ => return Err(StarryError::InvalidInput),
+                    };
+                    if wake_tx && let Some(source) = self.writer.tx_poll_source() {
+                        // Both `ldisc` and backend output locks have been
+                        // released, satisfying `PollSet::wake`'s re-entrancy
+                        // safety contract.
+                        unsafe { source.wake(IoEvents::OUT) };
                     }
-                    _ => return Err(StarryError::InvalidInput),
-                },
+                }
                 TIOCSPTLCK => {}
                 TIOCGPTN => {
                     (arg as *mut u32).vm_write(current, self.pty_number())?;
@@ -446,6 +460,13 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
     }
+
+    fn stream_write_lock(&self) -> Option<&StreamWriteLock> {
+        self.writer
+            .tx_poll_source()
+            .is_some()
+            .then_some(&self.write_lock)
+    }
 }
 
 fn apply_termios_update<W: TtyWrite>(
@@ -463,9 +484,13 @@ fn apply_termios_update<W: TtyWrite>(
 impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
     fn poll(&self) -> IoEvents {
         let _ = self.writer.open();
-        let mut events = IoEvents::OUT | self.terminal.job_control.poll();
+        let mut events = self.terminal.job_control.poll();
+        events.set(IoEvents::OUT, self.writer.poll_write());
         if self.is_ptm || events.contains(IoEvents::IN) {
             events.set(IoEvents::IN, self.ldisc.lock().poll_read());
+        }
+        if self.writer.peer_closed() {
+            events.insert(IoEvents::HUP);
         }
         events
     }
@@ -479,9 +504,16 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
         if !self.is_ptm {
             unsafe { self.terminal.job_control.register_shared(sink, events) };
         }
-        if events.contains(IoEvents::IN) {
+        let rx_events = events & (IoEvents::IN | IoEvents::HUP);
+        if !rx_events.is_empty() {
             let source = self.ldisc.lock().rx_poll_source();
-            unsafe { sink.register_shared(&source, IoEvents::IN) };
+            unsafe { sink.register_shared(&source, rx_events) };
+        }
+        let tx_events = events & (IoEvents::OUT | IoEvents::HUP);
+        if !tx_events.is_empty()
+            && let Some(source) = self.writer.tx_poll_source()
+        {
+            unsafe { sink.register_shared(&source, tx_events) };
         }
     }
 
@@ -498,9 +530,16 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
                     .register_shared(sink.as_shared(), events)
             };
         }
-        if events.contains(IoEvents::IN) {
+        let rx_events = events & (IoEvents::IN | IoEvents::HUP);
+        if !rx_events.is_empty() {
             let source = self.ldisc.lock().rx_poll_source();
-            unsafe { sink.register_exclusive(&source, IoEvents::IN) };
+            unsafe { sink.register_exclusive(&source, rx_events) };
+        }
+        let tx_events = events & (IoEvents::OUT | IoEvents::HUP);
+        if !tx_events.is_empty()
+            && let Some(source) = self.writer.tx_poll_source()
+        {
+            unsafe { sink.register_exclusive(&source, tx_events) };
         }
     }
 }
@@ -563,7 +602,13 @@ mod tests {
     }
 
     impl TtyWrite for TermiosOrderWriter {
-        fn write(&self, _buf: &[u8]) {}
+        fn try_write(&self, buf: &[u8]) -> usize {
+            buf.len()
+        }
+
+        fn write_user(&self, _term: Option<&Termios2>, buf: &[u8]) -> StarryResult<usize> {
+            Ok(buf.len())
+        }
 
         fn drain(&self) -> StarryResult<()> {
             self.events

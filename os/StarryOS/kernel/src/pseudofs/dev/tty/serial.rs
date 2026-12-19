@@ -15,7 +15,7 @@ use super::{
     Tty,
     terminal::{
         Terminal,
-        ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite},
+        ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite, with_translated_output},
         termios::{Termios2, TermiosParity},
     },
 };
@@ -368,16 +368,6 @@ impl TtyWrite for SerialWriter {
         self.backend.ensure_started()
     }
 
-    fn write(&self, buf: &[u8]) {
-        if buf.is_empty() {
-            return;
-        }
-        if self.backend.ensure_started().is_err() {
-            return;
-        }
-        let _ = self.backend.output.write_all(buf);
-    }
-
     fn try_write(&self, buf: &[u8]) -> usize {
         if buf.is_empty() {
             return 0;
@@ -386,6 +376,15 @@ impl TtyWrite for SerialWriter {
             return 0;
         }
         self.backend.output.try_write(buf).unwrap_or(0)
+    }
+
+    fn write_user(&self, term: Option<&Termios2>, buf: &[u8]) -> StarryResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.backend.ensure_started()?;
+        with_translated_output(term, buf, |out| self.backend.output.write_all(out))?;
+        Ok(buf.len())
     }
 
     fn flush_echo_before_input(&self) -> bool {
