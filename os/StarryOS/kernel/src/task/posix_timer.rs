@@ -967,6 +967,73 @@ mod axtests {
     }
 
     #[axtest::axtest]
+    fn periodic_timer_rejects_a_target_exiting_before_pid_retirement() {
+        use super::*;
+        use crate::task::{
+            PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Thread, Tid,
+            UserThreadOptions, prepare_user_thread,
+        };
+
+        let reservation =
+            PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
+        let identity = reservation.identity();
+        let tid = identity.acquire_role::<Tid>().unwrap();
+        let tgid = identity.acquire_role::<Tgid>().unwrap();
+        let process = crate::task::new_test_process_data(identity.clone(), tgid);
+        crate::mm::copy_from_kernel(&mut process.pin_aspace().unwrap().lock()).unwrap();
+        let mut blocked = starry_signal::SignalSet::default();
+        blocked.add(Signo::SIGCONT);
+        let thread = Thread::new(
+            identity.clone(), tid, process.clone(), None, blocked, scope_local::Scope::new(),
+        ).unwrap();
+        let staged = prepare_user_thread(
+            || panic!("staged timer target must not execute"),
+            thread,
+            UserThreadOptions::new("timer-exit-window").unwrap(),
+        ).unwrap().stage().unwrap();
+        reservation.publish().unwrap();
+        staged.with_task(|task| {
+            identity.attach_task(task);
+            let thread = task.as_thread();
+            {
+                let _update = process.thread_group_update();
+                assert!(thread.begin_exit());
+            }
+            assert!(identity.live_task().is_some(), "exercise the pre-retirement window");
+            let table = PosixTimerTable::default();
+            let id = table.create(CLOCK_MONOTONIC, TimerEvent {
+                notify: SIGEV_THREAD_ID,
+                signo: Signo::SIGCONT as i32,
+                value: 1,
+                thread_target: Some(identity.clone()),
+            }).unwrap();
+            table.settime(test_alarm_target(), id, 0, TimerSpec {
+                value_sec: 3600,
+                value_nsec: 0,
+                interval_sec: 3600,
+                interval_nsec: 0,
+            }).unwrap();
+            let (slot, deadline) = {
+                let timers = table.timers.lock();
+                let timer = &timers[&id];
+                (timer.alarm_slot.clone(), timer.deadline_ns)
+            };
+            let generation = process.continue_generation();
+            table.poll_expired_at(test_alarm_target(), None, |_| deadline,
+                |_| panic!("thread timer became process directed"));
+            assert!(!thread.signal().pending().has(Signo::SIGCONT),
+                "timer signal was queued after begin_exit");
+            assert_eq!(process.continue_generation(), generation,
+                "rejected timer signal resumed the process");
+            assert!(!slot.is_queued_for_test(), "exiting target retained its periodic alarm");
+            assert!(!table.has_armed_timers());
+            assert!(table.delete(id));
+            identity.mark_task_exited().complete();
+        });
+        drop(staged);
+    }
+
+    #[axtest::axtest]
     fn posix_timer_stale_expiry_signal_is_suppressed() {
         assert!(super::posix_timer_stale_expiry_signal_is_suppressed_for_test());
     }
