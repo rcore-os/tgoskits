@@ -6,6 +6,7 @@ pub(super) fn prepare_unwritten_write<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
     target: WriteTarget,
+    timestamps: WriteTimestampPolicy,
 ) -> Ext4Result<PreparedUnwrittenWrite> {
     let inode_num = target.number;
     let start_lbn = *target.logical.start();
@@ -26,13 +27,14 @@ pub(super) fn prepare_unwritten_write<B: BlockIo>(
     // Fill every hole with an unwritten mapping first. A later data error can
     // therefore leave a reachable reservation, but can never expose stale
     // disk contents as initialized file data.
-    preallocate_inode(
+    crate::file::io::preallocate_inode_with_policy(
         device,
         fs,
         inode_num,
         aligned_offset,
         aligned_len,
         PreallocationOptions::KEEP_SIZE,
+        timestamps,
     )?;
     let mut inode = fs.get_inode_by_num(device, inode_num)?;
     let mut planned = Vec::new();

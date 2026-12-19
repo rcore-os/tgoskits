@@ -1,4 +1,7 @@
-use alloc::sync::Arc;
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
 use core::sync::atomic::Ordering;
 
 use inherit_methods_macro::inherit_methods;
@@ -194,6 +197,7 @@ pub(crate) struct FilesystemMountState {
     anonymous_device: u64,
     /// Orders VFS read-only publication and namespace write admission across aliases.
     pub(crate) write_policy: RawSpinLock<FilesystemWritePolicy>,
+    pub(crate) inode_locks: ax_sync::RawSpinLock<BTreeMap<InodeId, Weak<ax_sync::Mutex<()>>>>,
     _instance_lease: Option<Arc<dyn FilesystemMountLease>>,
 }
 
@@ -228,8 +232,24 @@ impl FilesystemMountState {
                 readonly,
                 namespace_writers: 0,
             }),
+            inode_locks: ax_sync::RawSpinLock::new(BTreeMap::new()),
             _instance_lease: lease,
         }
+    }
+
+    /// Returns the inode-scoped sleeping mutex serializing metadata and content
+    /// changes of `inode`, creating it on first use. Stale entries whose last
+    /// handle is gone are pruned when a new lock is inserted. The registry
+    /// spinlock is released before returning.
+    pub(crate) fn get_or_create_inode_lock(&self, inode: InodeId) -> Arc<ax_sync::Mutex<()>> {
+        let mut locks = self.inode_locks.lock();
+        if let Some(existing) = locks.get(&inode).and_then(Weak::upgrade) {
+            return existing;
+        }
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let lock = Arc::new(ax_sync::Mutex::new(()));
+        locks.insert(inode, Arc::downgrade(&lock));
+        lock
     }
 
     pub(crate) fn is_readonly(&self) -> bool {

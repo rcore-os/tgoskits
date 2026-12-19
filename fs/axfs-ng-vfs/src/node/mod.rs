@@ -22,8 +22,9 @@ use inherit_methods_macro::inherit_methods;
 use smallvec::SmallVec;
 
 use crate::{
-    FilesystemOps, Metadata, MetadataUpdate, NamespaceAccess, NodeType, RawSpinLock,
-    RawSpinLockGuard, VfsError, VfsResult, WritebackPolicy, namespace::BindingCheck, path::PathBuf,
+    FilesystemOps, InodeLock, Location, Metadata, MetadataUpdate, NamespaceAccess, NodeType,
+    RawSpinLock, RawSpinLockGuard, VfsError, VfsResult, WritebackPolicy, namespace::BindingCheck,
+    path::PathBuf,
 };
 
 bitflags! {
@@ -75,6 +76,14 @@ pub trait NodeOps: Send + Sync + 'static {
     /// Updates the metadata of the node.
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
 
+    /// Updates only `atime` for an implicit read without changing `ctime`.
+    fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()> {
+        self.update_metadata(MetadataUpdate {
+            atime: Some(atime),
+            ..Default::default()
+        })
+    }
+
     /// Gets the filesystem
     fn filesystem(&self) -> &dyn FilesystemOps;
 
@@ -109,6 +118,34 @@ pub trait NodeOps: Send + Sync + 'static {
     /// Returns inode-owned state that survives eviction of directory entries.
     /// Memory filesystems use this for file contents shared by hard links.
     fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
+        None
+    }
+
+    /// Returns `Ok(true)` when the backend's inner write path clears set-id
+    /// privilege bits under its own inode lock so outer VFS wrappers skip
+    /// performing a separate read-modify-write privilege clear on this node.
+    fn clear_privs_override(&self) -> VfsResult<bool> {
+        Ok(false)
+    }
+
+    /// Returns `true` when the backend's inner write path handles `mtime`
+    /// updates under its own backing inode lock so outer VFS wrappers skip
+    /// outer `touch_file_modified_time_locked` calls before/after mutation.
+    fn write_timestamps_override(&self) -> bool {
+        false
+    }
+
+    /// Returns a backend-managed inode lock shared across independent lookups
+    /// of the same logical node (for example, overlayfs nodes whose backing
+    /// identity can change across copy-up).
+    fn shared_inode_lock(&self) -> Option<InodeLock> {
+        None
+    }
+
+    /// Returns the underlying location that owns page-cache state for this
+    /// node without mutating filesystem state (for example, an existing
+    /// overlayfs upper file without triggering copy-up).
+    fn cache_backing_location(&self) -> Option<Location> {
         None
     }
 }
@@ -529,6 +566,20 @@ impl DirEntry {
 
     /// Applies `update` to the node's metadata.
     pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
+
+    /// Updates `atime` on the node.
+    pub fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()>;
+
+    /// Clears set-id privilege bits when required by the backend.
+    pub fn clear_privs_override(&self) -> VfsResult<bool>;
+
+    /// Returns whether the backend manages write timestamps directly.
+    pub fn write_timestamps_override(&self) -> bool;
+
+    pub(crate) fn shared_inode_lock(&self) -> Option<InodeLock>;
+
+    /// Returns the backing location used by the page cache, if any.
+    pub fn cache_backing_location(&self) -> Option<Location>;
 
     /// Returns the node's size in bytes.
     #[allow(clippy::len_without_is_empty)]

@@ -123,8 +123,29 @@ pub trait RegularFileOps: NodeOps {
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
 
+    /// Reads backing storage for page-cache population without updating `atime`.
+    fn read_without_atime(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.read_at(buf, offset)
+    }
+
     /// Writes a number of bytes starting from a given offset.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
+
+    /// Writes a number of bytes starting from a given offset while preserving
+    /// set-id (`S_ISUID` / executable `S_ISGID`) bits (used for `CAP_FSETID`).
+    fn write_at_preserving_privs(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.write_at(buf, offset)
+    }
+
+    /// Writes dirty page-cache contents to backing storage without updating
+    /// logical write timestamps (`mtime`/`ctime`).
+    ///
+    /// Every cacheable non-resident backend must override this method so
+    /// page-cache writeback cannot clobber explicit timestamps (for example
+    /// those set by `futimens`).
+    fn write_without_timestamps(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        Err(VfsError::OperationNotSupported)
+    }
 
     /// Appends data to the file.
     ///
@@ -132,8 +153,45 @@ pub trait RegularFileOps: NodeOps {
     /// written and `offset` is the new file size.
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;
 
+    /// Appends data to the file while preserving set-id (`S_ISUID` / executable
+    /// `S_ISGID`) bits (used for `CAP_FSETID`).
+    fn append_preserving_privs(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        self.append(buf)
+    }
+
+    /// Validates whether this backend allows changing the file size to `len`
+    /// without mutating state.
+    ///
+    /// Callers run this read-only preflight before clearing set-id bits or
+    /// updating timestamps so unsupported or invalid truncations fail without
+    /// metadata side effects.
+    fn validate_set_len(&self, _len: u64) -> VfsResult<()> {
+        Ok(())
+    }
+
     /// Sets the size of the file.
     fn set_len(&self, len: u64) -> VfsResult<()>;
+
+    /// Sets the size of the file while preserving set-id (`S_ISUID` / executable
+    /// `S_ISGID`) bits (used for `CAP_FSETID`).
+    fn set_len_preserving_privs(&self, len: u64) -> VfsResult<()> {
+        self.set_len(len)
+    }
+
+    /// Validates whether this backend supports `operation` on
+    /// `[offset, offset + len)` without mutating state.
+    ///
+    /// Callers run this read-only preflight before clearing set-id bits or
+    /// updating timestamps so unsupported or invalid range operations fail
+    /// without metadata side effects.
+    fn validate_range_operation(
+        &self,
+        _offset: u64,
+        _len: u64,
+        _operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        Err(VfsError::OperationNotSupported)
+    }
 
     /// Applies one storage or mapping operation to a byte range.
     fn operate_range(
@@ -143,6 +201,18 @@ pub trait RegularFileOps: NodeOps {
         _operation: FileRangeOperation,
     ) -> VfsResult<()> {
         Err(VfsError::OperationNotSupported)
+    }
+
+    /// Applies one storage or mapping operation to a byte range while
+    /// preserving set-id (`S_ISUID` / executable `S_ISGID`) bits (used for
+    /// `CAP_FSETID`).
+    fn operate_range_preserving_privs(
+        &self,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> VfsResult<()> {
+        self.operate_range(offset, len, operation)
     }
 
     /// Reserves backing storage for a byte range.

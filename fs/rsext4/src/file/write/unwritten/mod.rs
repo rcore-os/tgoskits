@@ -26,8 +26,9 @@ impl PreparedUnwrittenWrite {
         device: &mut Jbd2Dev<B>,
         fs: &mut Ext4FileSystem,
         target: WriteTarget,
+        timestamps: WriteTimestampPolicy,
     ) -> Ext4Result<Self> {
-        let mut prepared = prepare::prepare_unwritten_write(device, fs, target)?;
+        let mut prepared = prepare::prepare_unwritten_write(device, fs, target, timestamps)?;
         // A completion which needs journal progress must not retain credits
         // that prevent the worker from sealing that very transaction.
         free_unwritten_finish_reservation(device, &mut prepared.finish_reservation)?;
@@ -58,9 +59,10 @@ pub(super) fn write_inode_data_through_unwritten<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     target: WriteTarget,
     write: &WriteSlice<'_>,
+    timestamps: WriteTimestampPolicy,
 ) -> Ext4Result<()> {
-    let prepared = prepare::prepare_unwritten_write(device, fs, target)?;
+    let prepared = prepare::prepare_unwritten_write(device, fs, target, timestamps)?;
     prepared
         .execute_serialized(device, fs, write)
-        .finish(device, fs, write.end)
+        .finish(device, fs, write.end, timestamps)
 }

@@ -100,6 +100,13 @@ impl Ext4InodeMetadataUpdate {
         }
     }
 
+    pub(crate) fn preserve_timestamps() -> Self {
+        Self {
+            reason: Ext4MetadataReason::Write,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn truncate_access() -> Self {
         Self {
             reason: Ext4MetadataReason::Truncate,
@@ -108,6 +115,11 @@ impl Ext4InodeMetadataUpdate {
             clear_suid_sgid_on_write: true,
             ..Default::default()
         }
+    }
+
+    pub(crate) fn with_clear_privs(mut self, clear: bool) -> Self {
+        self.clear_suid_sgid_on_write = clear;
+        self
     }
 
     pub(crate) fn chmod(mode: u16) -> Self {

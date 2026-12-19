@@ -82,15 +82,27 @@ pub fn file_metadata(
     }
 }
 
+pub fn restore_file_timestamps(
+    file: &mut ff::File,
+    accessed: Option<fatfs::Date>,
+    modified: Option<fatfs::DateTime>,
+) {
+    if let Some(accessed) = accessed {
+        #[allow(deprecated)]
+        file.set_accessed(accessed);
+    }
+    if let Some(modified) = modified {
+        #[allow(deprecated)]
+        file.set_modified(modified);
+    }
+}
+
 pub fn update_file_metadata(file: &mut ff::File, update: MetadataUpdate) {
-    if let Some(atime) = update.atime {
-        #[allow(deprecated)]
-        file.set_accessed(unix_to_dos(atime).date);
-    }
-    if let Some(mtime) = update.mtime {
-        #[allow(deprecated)]
-        file.set_modified(unix_to_dos(mtime));
-    }
+    restore_file_timestamps(
+        file,
+        update.atime.map(|atime| unix_to_dos(atime).date),
+        update.mtime.map(unix_to_dos),
+    );
 }
 
 pub fn into_vfs_err<E>(err: fatfs::Error<E>) -> VfsError {

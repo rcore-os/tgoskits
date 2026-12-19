@@ -399,7 +399,7 @@ impl Ext4Inode {
     /// only when the inode has at least one execute bit set.
     pub fn clear_setid_bits_for_content_change(&mut self) {
         self.i_mode &= !Self::S_ISUID;
-        if self.is_executable() {
+        if self.i_mode & Self::S_IXGRP != 0 {
             self.i_mode &= !Self::S_ISGID;
         }
     }

@@ -289,7 +289,16 @@ impl OpenOptions {
                 self.regular_backend(loc, flags)?
             };
             if self.truncate && !self.path && node_type == NodeType::RegularFile {
-                backend.set_len(0)?;
+                let preserve_privs = crate::os::current_has_setid_exemption();
+                backend.location().with_inode_lock(|guard| {
+                    backend.set_len_with_prepare_and_privs(0, preserve_privs, || {
+                        super::handle::prepare_file_write_locked(
+                            backend.location(),
+                            guard,
+                            preserve_privs,
+                        )
+                    })
+                })?;
             }
             let mut file = File::from_admitted(backend, flags, pin);
             if flags.contains(FileFlags::WRITE) {
@@ -688,6 +697,10 @@ mod tests {
 
         fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
             Ok(0)
+        }
+
+        fn write_without_timestamps(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+            self.write_at(buf, offset)
         }
 
         fn append(&self, _buf: &[u8]) -> VfsResult<(usize, u64)> {

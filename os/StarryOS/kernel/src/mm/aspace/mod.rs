@@ -4458,18 +4458,26 @@ impl AddrSpace {
                 )
                 .map(|()| AddressSpaceMutationOutcome::Complete);
         }
-        if populate
-            && let Err(populate_error) =
-                self.apply_populate_area(start, size, permissions.current, None)
-        {
-            return self
-                .abort_unpublished_parked_mapping_mutation(
-                    range,
-                    mapping_preimage,
-                    replace.then_some(retire_epoch),
-                    populate_error,
-                )
-                .map(|()| AddressSpaceMutationOutcome::Complete);
+        if populate {
+            // Linux populate_vma_page_range does not set FOLL_WRITE on VM_SHARED
+            // mappings so MAP_POPULATE does not prematurely dirty pages or advance mtime.
+            let populate_access = if backend.is_shared_file_mapping() {
+                permissions.current - MappingFlags::WRITE
+            } else {
+                permissions.current
+            };
+            if let Err(populate_error) =
+                self.apply_populate_area(start, size, populate_access, None)
+            {
+                return self
+                    .abort_unpublished_parked_mapping_mutation(
+                        range,
+                        mapping_preimage,
+                        replace.then_some(retire_epoch),
+                        populate_error,
+                    )
+                    .map(|()| AddressSpaceMutationOutcome::Complete);
+            }
         }
         mutation.set_vma_delta(VmaDelta {
             inserted: 1,
@@ -4555,10 +4563,31 @@ impl AddrSpace {
                 } else {
                     PopulateRequest::area(range, backend.page_size())?
                 };
-                let materialization =
-                    backend.populate(self.id, request, flags, access_flags, &mut self.pt)?;
-                let publication =
-                    self.publish_prepared_pte_owners(&backend, range, &materialization)?;
+                let publication = if backend.is_shared_file_mapping()
+                    && access_flags.contains(MappingFlags::WRITE)
+                    && flags.contains(MappingFlags::WRITE)
+                {
+                    // Publish any unmapped shared file leaves into rmap as
+                    // read-only before upgrading PTEs to writable. That ensures
+                    // concurrent writeback sees this address space in rmap and
+                    // cannot clean a page after `with_current_writable_backing`
+                    // releases the cache lock.
+                    let read_materialization = backend.populate(
+                        self.id,
+                        request,
+                        flags,
+                        access_flags - MappingFlags::WRITE,
+                        &mut self.pt,
+                    )?;
+                    self.publish_prepared_pte_owners(&backend, range, &read_materialization)?;
+                    let write_materialization =
+                        backend.populate(self.id, request, flags, access_flags, &mut self.pt)?;
+                    self.publish_prepared_pte_owners(&backend, range, &write_materialization)?
+                } else {
+                    let materialization =
+                        backend.populate(self.id, request, flags, access_flags, &mut self.pt)?;
+                    self.publish_prepared_pte_owners(&backend, range, &materialization)?
+                };
                 populated = populated
                     .checked_add(publication.satisfied_pages)
                     .ok_or(StarryError::NoMemory)?;
@@ -6074,7 +6103,8 @@ impl AddrSpace {
                 .vma_root
                 .lookup_entry(address)
                 .ok_or(StarryError::BadAddress)?;
-            if entry.operation_clone().requires_fork_write_protect()
+            let operation = entry.operation_clone();
+            if (operation.requires_fork_write_protect() || operation.is_shared_file_mapping())
                 && !flags.contains(MappingFlags::WRITE)
             {
                 self.populate_area_for_access(
@@ -6952,7 +6982,15 @@ impl AddrSpace {
         if attempt.prepared().materialization.owner().is_none() {
             return PageFaultApplyOutcome::Cancel(FaultResult::Handled);
         }
-        let (owner_va, owner_paddr, owner_page_size, owner_transition, desired_flags, owner_page) = {
+        let (
+            owner_va,
+            owner_paddr,
+            owner_page_size,
+            owner_transition,
+            desired_flags,
+            protect_epoch,
+            owner_page,
+        ) = {
             let prepared = attempt.prepared();
             let owner = prepared
                 .materialization
@@ -6967,6 +7005,7 @@ impl AddrSpace {
                 owner.page_size,
                 owner.transition,
                 desired_flags,
+                prepared.materialization.protect_epoch(),
                 owner.page.clone(),
             )
         };
@@ -7060,81 +7099,92 @@ impl AddrSpace {
             .prepared()
             .plan
             .operation
-            .with_current_page_backing(&owner_page, || {
-                let _structure = (owner_transition == PteOwnerTransition::Installed)
-                    .then(|| self.pte_domain.lock_structure());
-                let _stripe = self.pte_domain.lock_range(range);
-                let pt = &mut self.pt;
-                let publish = slot_publication
-                    .replacement
-                    .as_deref()
-                    .zip(rmap_reservation.as_mut())
-                    .map(|(slot, reservation)| FaultSlotPublication { slot, reservation });
-                match owner_page.with_fault_pte_graph(
-                    write_access,
-                    publish,
-                    pt,
-                    |pt| fault_preimage.matches(range.start, pt),
-                    |pt| {
-                        // Linux set_ptes synchronizes executable folios before making
-                        // the PTE visible, including read faults on executable VMAs.
-                        owner_page.prepare_executable_mapping(
-                            owner_paddr,
-                            owner_page_size,
-                            desired_flags,
-                        );
-                        let result = match owner_transition {
-                            PteOwnerTransition::Installed => {
-                                let deposit = map_deposit
-                                    .take()
-                                    .expect("fresh page fault must retain its map deposit");
-                                match pt.try_map_page_with(deposit) {
-                                    Ok(()) => Ok(owner_page_size),
-                                    Err(failure) => {
-                                        let (error, deposit) = failure.into_parts();
-                                        map_deposit = Some(deposit);
-                                        Err(error)
+            .with_current_page_backing(
+                owner_va,
+                desired_flags,
+                protect_epoch,
+                &owner_page,
+                || {
+                    let _structure = (owner_transition == PteOwnerTransition::Installed)
+                        .then(|| self.pte_domain.lock_structure());
+                    let _stripe = self.pte_domain.lock_range(range);
+                    let pt = &mut self.pt;
+                    let publish = slot_publication
+                        .replacement
+                        .as_deref()
+                        .zip(rmap_reservation.as_mut())
+                        .map(|(slot, reservation)| FaultSlotPublication { slot, reservation });
+                    match owner_page.with_fault_pte_graph(
+                        write_access,
+                        publish,
+                        pt,
+                        |pt| fault_preimage.matches(range.start, pt),
+                        |pt| {
+                            // Linux set_ptes synchronizes executable folios before making
+                            // the PTE visible, including read faults on executable VMAs.
+                            owner_page.prepare_executable_mapping(
+                                owner_paddr,
+                                owner_page_size,
+                                desired_flags,
+                            );
+                            let result = match owner_transition {
+                                PteOwnerTransition::Installed => {
+                                    let deposit = map_deposit
+                                        .take()
+                                        .expect("fresh page fault must retain its map deposit");
+                                    match pt.try_map_page_with(deposit) {
+                                        Ok(()) => Ok(owner_page_size),
+                                        Err(failure) => {
+                                            let (error, deposit) = failure.into_parts();
+                                            map_deposit = Some(deposit);
+                                            Err(error)
+                                        }
                                     }
                                 }
-                            }
-                            PteOwnerTransition::Replaced | PteOwnerTransition::Updated => {
-                                pt.remap_page(owner_va, owner_paddr, desired_flags)
-                            }
-                        };
-                        result.and_then(|installed_size| {
-                            (installed_size == owner_page_size)
-                                .then_some(installed_size)
-                                .ok_or(PagingError::NotMapped)
-                        })
-                    },
-                ) {
-                    Ok((installed_size, cleared)) => {
-                        cleared_lazy_free = cleared;
-                        slot_published = slot_publication.replacement.is_some();
-                        Ok(installed_size)
+                                PteOwnerTransition::Replaced | PteOwnerTransition::Updated => {
+                                    pt.remap_page(owner_va, owner_paddr, desired_flags)
+                                }
+                            };
+                            result.and_then(|installed_size| {
+                                (installed_size == owner_page_size)
+                                    .then_some(installed_size)
+                                    .ok_or(PagingError::NotMapped)
+                            })
+                        },
+                    ) {
+                        Ok((installed_size, cleared)) => {
+                            cleared_lazy_free = cleared;
+                            slot_published = slot_publication.replacement.is_some();
+                            Ok(installed_size)
+                        }
+                        Err(
+                            FaultPteGuardError::PageUnavailable | FaultPteGuardError::StalePreimage,
+                        ) => {
+                            transient_retry = true;
+                            Err(PagingError::stale_map_deposit(owner_va))
+                        }
+                        Err(FaultPteGuardError::SlotPublishFailed(error)) => {
+                            slot_publish_error = Some(error);
+                            Err(PagingError::stale_map_deposit(owner_va))
+                        }
+                        Err(FaultPteGuardError::PteFailed {
+                            error,
+                            cleared_lazy_free: cleared,
+                            slot_published: published,
+                        }) => {
+                            cleared_lazy_free = cleared;
+                            slot_published = published;
+                            Err(error)
+                        }
                     }
-                    Err(
-                        FaultPteGuardError::PageUnavailable | FaultPteGuardError::StalePreimage,
-                    ) => {
-                        transient_retry = true;
-                        Err(PagingError::stale_map_deposit(owner_va))
-                    }
-                    Err(FaultPteGuardError::SlotPublishFailed(error)) => {
-                        slot_publish_error = Some(error);
-                        Err(PagingError::stale_map_deposit(owner_va))
-                    }
-                    Err(FaultPteGuardError::PteFailed {
-                        error,
-                        cleared_lazy_free: cleared,
-                        slot_published: published,
-                    }) => {
-                        cleared_lazy_free = cleared;
-                        slot_published = published;
-                        Err(error)
-                    }
-                }
-            })
-            .and_then(|result| result.ok_or(PagingError::stale_map_deposit(owner_va)));
+                },
+            )
+            .and_then(|result| {
+                result.ok_or_else(|| {
+                    transient_retry = true;
+                    PagingError::stale_map_deposit(owner_va)
+                })
+            });
         // Release any displaced rmap storage only after all IRQ-saving locks
         // (backing, PTE domain, and `mapping_graph`) have been dropped.
         drop(rmap_reservation);

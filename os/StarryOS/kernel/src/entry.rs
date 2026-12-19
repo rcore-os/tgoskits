@@ -44,6 +44,13 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     // regardless of which GPU backend owns the device.
     crate::pseudofs::dev::init_drm_kapi();
 
+    ax_fs_ng::os::set_setid_exemption_checker(|| {
+        crate::task::try_current_user_task()
+            .ok()
+            .flatten()
+            .is_some_and(|task| task.as_thread().cred().has_cap_fsetid())
+    });
+
     ax_runtime::configure_unix_pathnames(|| {
         use ax_runtime::UnixPathContext;
         use axfs_ng_vfs::{CreateAttr, NodePermission, VfsError};

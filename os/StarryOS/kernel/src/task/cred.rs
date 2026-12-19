@@ -10,10 +10,10 @@ use alloc::sync::Arc;
 #[cfg(any(feature = "rga", feature = "rknpu"))]
 use linux_raw_sys::general::CAP_SYS_RAWIO;
 use linux_raw_sys::general::{
-    CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_IPC_LOCK, CAP_KILL,
-    CAP_LAST_CAP, CAP_MKNOD, CAP_NET_RAW, CAP_PERFMON, CAP_SETGID, CAP_SETPCAP, CAP_SETUID,
-    CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_CHROOT, CAP_SYS_MODULE, CAP_SYS_NICE, CAP_SYS_PTRACE, CAP_SYS_RESOURCE,
-    CAP_SYS_TIME,
+    CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_FSETID, CAP_IPC_LOCK,
+    CAP_KILL, CAP_LAST_CAP, CAP_MKNOD, CAP_NET_RAW, CAP_PERFMON, CAP_SETGID, CAP_SETPCAP,
+    CAP_SETUID, CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_CHROOT, CAP_SYS_MODULE, CAP_SYS_NICE,
+    CAP_SYS_PTRACE, CAP_SYS_RESOURCE, CAP_SYS_TIME,
 };
 
 const CAP_MASK: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
@@ -221,6 +221,13 @@ impl Cred {
     /// Check whether this credential may bypass `RLIMIT_MEMLOCK`.
     pub fn has_cap_ipc_lock(&self) -> bool {
         self.has_cap(CAP_IPC_LOCK)
+    }
+
+    /// Check whether this credential is exempt from clearing `S_ISUID` and
+    /// executable `S_ISGID` bits on file content modification (equivalent to
+    /// `CAP_FSETID`).
+    pub fn has_cap_fsetid(&self) -> bool {
+        self.has_cap(CAP_FSETID)
     }
 
     /// Check whether this credential may bypass file read/write/execute

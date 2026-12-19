@@ -69,7 +69,9 @@ impl<T> LinkResolver<T> for DefaultLinkResolver {
     }
 
     fn resolve_link(&mut self, link: &Location) -> VfsResult<FollowTarget<T>> {
-        link.read_link().map(FollowTarget::Path)
+        let target = link.read_link()?;
+        crate::file::touch_location_atime(link);
+        Ok(FollowTarget::Path(target))
     }
 }
 
@@ -568,7 +570,9 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
     ) -> VfsResult<FollowTarget<T>> {
         self.begin_follow_link(link)?;
         let target = if self.resolver.uses_vfs_symlink_text(link) {
-            FollowTarget::Path(link.read_link()?)
+            let target = link.read_link()?;
+            crate::file::touch_location_atime(link);
+            FollowTarget::Path(target)
         } else {
             self.resolver.resolve_link(link)?
         };
