@@ -10,20 +10,24 @@ use core::{
     mem::{MaybeUninit, offset_of, size_of},
     slice,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use ax_fs_ng::vfs::FileFlags;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange, align_up_4k};
 use ax_runtime::hal::{paging::MappingFlags, time::monotonic_time};
 use ax_std::os::arceos::task::sync::WaitQueue;
-use axpoll::IoEvents;
+use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::general::timespec;
 use starry_signal::SignalSet;
 
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{Directory, File, FileLike, event::EventFd, get_file_like, memfd::Memfd},
+    file::{
+        Directory, File, FileLike, TtyWait, event::EventFd, get_file_like, memfd::Memfd,
+        read_tty_raw_stream, read_tty_with_policy,
+    },
     mm::{AddrSpace, IoVec, MappingOperation, MmPin, VmMutPtr, VmPtr},
     sync::{Mutex, RawSpinRwLock},
     syscall::signal::check_sigset_size,
@@ -31,7 +35,7 @@ use crate::{
         PidIdentityId,
         future::{
             UserWaitOutcome, block_on, block_on_user_until, monotonic_deadline_from_time,
-            poll_shared,
+            poll_shared, timeout_at,
         },
         with_blocked_signals,
     },
@@ -749,6 +753,147 @@ fn notify_resfd(resfd: &EventFd) -> crate::StarryResult<()> {
     resfd.signal_kernel(1)
 }
 
+/// Waits for tty input on an AIO worker thread.
+///
+/// `operation` retries the non-blocking read until it makes progress. The wait
+/// ends at the optional inter-byte deadline or when the AIO context starts
+/// tearing down. Linux runs a tty request through `read_iter` in the submitting
+/// context, so `io_destroy` never leaves it blocked behind a dead ring.
+fn wait_tty_read<T>(
+    context: &AioContext,
+    file: &File,
+    deadline: Option<Duration>,
+    mut operation: impl FnMut() -> StarryResult<T>,
+) -> TtyWait<StarryResult<T>> {
+    let future = poll_shared(
+        || {
+            if context.destroying.load(Ordering::Acquire) {
+                return core::task::Poll::Ready(Err(StarryError::Interrupted));
+            }
+            match operation() {
+                Ok(value) => core::task::Poll::Ready(Ok(value)),
+                Err(error) if error.is_would_block() => core::task::Poll::Pending,
+                Err(error) => core::task::Poll::Ready(Err(error)),
+            }
+        },
+        |registrar| unsafe {
+            file.register_shared(registrar, IoEvents::IN);
+            registrar.register(
+                &context.completion_wakers,
+                IoEvents::IN | IoEvents::ERR | IoEvents::HUP,
+            );
+        },
+    );
+    let deadline = deadline.map(|duration| monotonic_time().saturating_add(duration));
+    match block_on(timeout_at(deadline, future)) {
+        Ok(result) => TtyWait::Ready(result),
+        Err(_) => TtyWait::TimedOut,
+    }
+}
+
+/// A write sink over the submitting process's captured address space and user
+/// segments (the AIO worker runs on a kernel thread without the submitter's
+/// `UserTaskRef`).
+///
+/// Copies are probed one page at a time under one address-space lock, so a
+/// copy fault stops the transfer at the fault point and the copied prefix is
+/// reported as a short write — the tty read path then commits only the
+/// delivered prefix, exactly like the synchronous `copy_to_iter` flow. A
+/// fault before the first byte of a write is `BadAddress`.
+struct AioUserDst<'a> {
+    aspace: &'a MmPin,
+    segments: &'a [UserSegment],
+    /// Bytes already consumed across the segments.
+    offset: usize,
+}
+
+impl AioUserDst<'_> {
+    fn total(&self) -> usize {
+        self.segments.iter().map(|segment| segment.len).sum()
+    }
+}
+
+impl ax_io::Write for AioUserDst<'_> {
+    /// Writes bytes into the submitted segments with Linux's all-or-error
+    /// copy discipline: the whole `min(remaining_mut(), buf.len())` range
+    /// reaches user memory or the call fails with `BadAddress`.  Stream-like
+    /// readers that must commit the delivered prefix use
+    /// [`crate::file::WriteBuf::write_partial`].
+    fn write(&mut self, buf: &[u8]) -> ax_io::Result<usize> {
+        self.write_impl(buf, false)
+    }
+
+    fn flush(&mut self) -> ax_io::Result {
+        Ok(())
+    }
+}
+
+impl crate::file::WriteBuf for AioUserDst<'_> {
+    /// Writes bytes stopping at the first page-granular access fault and
+    /// reports the prefix that reached user memory as a short write.  A
+    /// fault before the first byte is `BadAddress`.
+    fn write_partial(&mut self, buf: &[u8]) -> ax_io::Result<usize> {
+        self.write_impl(buf, true)
+    }
+}
+
+impl AioUserDst<'_> {
+    /// Shared copy loop.  `partial` selects the fault policy: `true` returns
+    /// the copied prefix as a short write, `false` fails the whole copy with
+    /// `BadAddress`.
+    fn write_impl(&mut self, buf: &[u8], partial: bool) -> ax_io::Result<usize> {
+        let mut guard = self.aspace.lock();
+        let mut count = 0usize;
+        let mut seg_start = 0usize;
+        for segment in self.segments {
+            let seg_end = seg_start + segment.len;
+            let cursor = self.offset + count;
+            if cursor >= seg_end {
+                seg_start = seg_end;
+                continue;
+            }
+            let mut pos = cursor.max(seg_start) - seg_start;
+            while pos < segment.len && count < buf.len() {
+                let addr = VirtAddr::from(segment.start.as_usize() + pos);
+                // mprotect-level faults are page-granular; probing per page
+                // keeps the partial-write boundary at the faulting page.
+                let page_room = PAGE_SIZE_4K - (addr.as_usize() & (PAGE_SIZE_4K - 1));
+                let len = page_room.min(segment.len - pos).min(buf.len() - count);
+                if !guard.can_access_range(addr, len, MappingFlags::WRITE) {
+                    return if partial && count > 0 {
+                        Ok(count)
+                    } else {
+                        Err(ax_io::IoError::BadAddress)
+                    };
+                }
+                guard
+                    .write(addr, &buf[count..count + len])
+                    .map_err(|_| ax_io::IoError::BadAddress)?;
+                pos += len;
+                count += len;
+            }
+            seg_start = seg_end;
+            if count == buf.len() {
+                break;
+            }
+        }
+        self.offset += count;
+        Ok(count)
+    }
+}
+
+impl ax_io::IoBuf for AioUserDst<'_> {
+    fn remaining(&self) -> usize {
+        self.total() - self.offset
+    }
+}
+
+impl ax_io::IoBufMut for AioUserDst<'_> {
+    fn remaining_mut(&self) -> usize {
+        self.total() - self.offset
+    }
+}
+
 // Execute a positioned read and copy the bytes into the original user buffer.
 fn execute_read(
     context: &AioContext,
@@ -756,10 +901,83 @@ fn execute_read(
     offset: u64,
     dst: &UserBuffer,
 ) -> StarryResult<isize> {
+    if file.tty_read_policy().is_some() {
+        // A tty has no file position; Linux AIO reaches the line discipline
+        // through `read_iter`, so honor the same blocking and VMIN/VTIME
+        // semantics as a synchronous read instead of issuing one non-blocking
+        // pop that reports EAGAIN or a premature short read.
+        //
+        // The copy target is the submitter's captured segments, not a kernel
+        // staging Vec: a user-copy fault stops the transfer at the fault point
+        // and the tty read path commits only the delivered prefix, leaving
+        // the rest of the input readable (Linux's `copy_to_iter` advances only
+        // past the copied bytes). The old staging flow consumed the input and
+        // dropped it when `write_user_segments` failed.
+        let mut user_dst = AioUserDst {
+            aspace: &context.aspace,
+            segments: &dst.segments,
+            offset: 0,
+        };
+        let read = if file.nonblocking() {
+            read_tty_with_policy(file, &mut user_dst, |_, operation| {
+                TtyWait::Ready(operation())
+            })?
+        } else {
+            read_tty_with_policy(file, &mut user_dst, |deadline, operation| {
+                wait_tty_read(context, file, deadline, operation)
+            })?
+        };
+        return Ok(read as isize);
+    }
+    if file.is_tty() {
+        // The pty master (and any tty without a line-discipline policy) is
+        // still a tty read in Linux: `aio_read` runs the same `read_iter` for
+        // master and slave (tty_fops are shared), so a blocking request must
+        // wait for input or close instead of completing early from one
+        // non-blocking attempt that reports EAGAIN.
+        return read_raw_tty_aio(context, file, offset, dst);
+    }
     let mut data = vec![0; dst.len];
     let read = file.inner().read_at(&mut data[..], offset)?;
     write_user_segments(&context.aspace, dst, &data[..read])?;
     Ok(read as isize)
+}
+
+// Execute a blocking read on a raw tty (pty master): sleep on the device's
+// input readiness until the passive queue yields bytes or the peer closes.
+//
+// The destination is the submitter's captured segments (see `execute_read`);
+// `read_at` drains whatever is readable into them in one pass and reports
+// `WouldBlock` only when the queue is empty, which is the signal to wait
+// again. A raw stream has no VTIME, so the request carries no deadline;
+// `wait_tty_read` still aborts when the AIO context is destroyed. This is
+// the master half of Linux's shared `tty_read` read_iter.
+fn read_raw_tty_aio(
+    context: &AioContext,
+    file: &Arc<File>,
+    _offset: u64,
+    dst: &UserBuffer,
+) -> StarryResult<isize> {
+    let mut user_dst = AioUserDst {
+        aspace: &context.aspace,
+        segments: &dst.segments,
+        offset: 0,
+    };
+    if ax_io::IoBufMut::remaining_mut(&user_dst) == 0 {
+        return Ok(0);
+    }
+    if file.nonblocking() {
+        return Ok(read_tty_raw_stream(file, &mut user_dst)? as isize);
+    }
+    match wait_tty_read(context, file, None, || {
+        read_tty_raw_stream(file, &mut user_dst)
+    }) {
+        TtyWait::Ready(result) => Ok(result? as isize),
+        // A request without a deadline cannot time out; never panic if that
+        // ever changes.
+        TtyWait::TimedOut => Err(StarryError::WouldBlock),
+        TtyWait::Interrupted => Err(StarryError::Interrupted),
+    }
 }
 
 // Execute a positioned write to a regular file or memfd.

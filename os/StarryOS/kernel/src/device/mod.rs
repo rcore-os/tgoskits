@@ -9,7 +9,7 @@ mod driver;
 mod node;
 mod registry;
 
-pub use self::driver::{DeviceDriver, DeviceOpenAction};
+pub use self::driver::{DeviceDriver, DeviceOpenAction, TtyReadPolicy};
 #[cfg(any(feature = "ext4", feature = "fat"))]
 pub(crate) use self::registry::lookup_block;
 pub(crate) use self::{

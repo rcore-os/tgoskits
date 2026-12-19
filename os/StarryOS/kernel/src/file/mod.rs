@@ -59,7 +59,10 @@ pub use self::{
     pipe::Pipe,
 };
 pub(crate) use self::{
-    fs::{current_fs_snapshot, fs_snapshot, resolve_at, resolve_at_metadata, with_fs_snapshot},
+    fs::{
+        TtyWait, current_fs_snapshot, fs_snapshot, read_tty_raw_stream, read_tty_with_policy,
+        resolve_at, resolve_at_metadata, with_fs_snapshot,
+    },
     mount_table::{MountTableFile, MountTableFormat, MountTableSource},
     pipe::AnonymousPipePath,
 };
@@ -191,8 +194,26 @@ impl From<Kstat> for statx {
     }
 }
 
-pub trait WriteBuf: Write + IoBufMut {}
-impl<T: Write + IoBufMut> WriteBuf for T {}
+/// A destination buffer for read-like file operations.
+///
+/// [`Write::write`] keeps Linux's all-or-error copy discipline for the range
+/// it accepts: the whole `min(remaining_mut(), buf.len())` prefix reaches the
+/// destination or the call fails with `BadAddress`, so record readers
+/// (eventfd, signalfd, inotify, datagrams, pipes) can treat a user-copy fault
+/// as `-EFAULT` without special-casing torn prefixes.  Stream-like readers
+/// that must commit a delivered prefix (TTY take/commit, timerfd short
+/// copies) use [`Self::write_partial`] instead.
+pub trait WriteBuf: Write + IoBufMut {
+    /// Copy `buf` stopping at the first user-copy fault and report the prefix
+    /// that reached the destination.  A fault before the first byte is
+    /// `BadAddress`; a later fault returns the copied prefix as a short
+    /// write.  In-memory destinations copy up to capacity and never fault,
+    /// so the default implementation forwards to [`Write::write`].
+    fn write_partial(&mut self, buf: &[u8]) -> ax_io::Result<usize> {
+        self.write(buf)
+    }
+}
+impl WriteBuf for &mut [u8] {}
 pub type IoDst<'a> = dyn WriteBuf + 'a;
 
 pub trait ReadBuf: Read + IoBuf {}

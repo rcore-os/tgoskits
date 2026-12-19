@@ -521,6 +521,17 @@ impl TtyWrite for UsbSerialWriter {
         Ok(())
     }
 
+    fn drain(&self) -> StarryResult<()> {
+        // TCSETSW/TCSETSF now drain through TtyWrite::drain() before the
+        // termios locks are taken, so the queue flush that used to hide in
+        // update_termios(drain=true) needs this override. Mirror that arm:
+        // ensure_started, then drain under this backend's own output_lock
+        // only — never termios_serial/ldisc/termios_update.
+        self.backend.ensure_started()?;
+        let _guard = self.backend.output_lock.lock();
+        self.backend.drain_tx_queue_locked()
+    }
+
     fn termios_changed(&self, old: &Termios2, new: &Termios2) -> StarryResult<()> {
         let Some(new_baud) = new.baudrate() else {
             return Ok(());
@@ -531,21 +542,15 @@ impl TtyWrite for UsbSerialWriter {
         self.backend.set_baudrate(new_baud)
     }
 
-    fn update_termios(
-        &self,
-        old: &Termios2,
-        new: &Termios2,
-        drain: bool,
-        publish: &mut dyn FnMut(),
-    ) -> StarryResult<()> {
+    fn configure_termios(&self, old: &Termios2, new: &Termios2) -> StarryResult<()> {
+        // `set_baud` sleeps on a USB control transfer. It runs under this
+        // backend's own output_lock only — never under termios_serial/ldisc
+        // (the tty shared state locks), which the USB RX completion path
+        // contends for. TX draining goes through `TtyWrite::drain` before
+        // this is called, and publication is the caller's tail.
         self.backend.ensure_started()?;
         let _guard = self.backend.output_lock.lock();
-        if drain {
-            self.backend.drain_tx_queue_locked()?;
-        }
-        self.termios_changed(old, new)?;
-        publish();
-        Ok(())
+        self.termios_changed(old, new)
     }
 }
 

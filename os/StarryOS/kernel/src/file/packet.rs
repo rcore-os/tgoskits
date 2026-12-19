@@ -21,7 +21,7 @@ use super::{
 use crate::{
     Errno, StarryError, StarryResult,
     file::{IoDst, IoSrc, get_file_like},
-    mm::{vm_read_slice, vm_write_slice},
+    mm::{vm_read_slice, vm_write_slice, write_record},
     sync::Mutex,
     task::{
         current_user_task,
@@ -188,7 +188,11 @@ impl PacketSocket {
         Ok(read)
     }
 
-    pub fn recv_packet(&self, dst: &mut IoDst) -> crate::StarryResult<(usize, SockAddrLl)> {
+    /// Receives one packet, reporting `(written, from, truncated)`. `truncated`
+    /// is true when the packet did not fit the declared destination capacity
+    /// (the caller raises `MSG_TRUNC`, as Linux `packet_recvmsg` does); a
+    /// user-copy fault is `EFAULT` from [`write_record`] instead.
+    pub fn recv_packet(&self, dst: &mut IoDst) -> crate::StarryResult<(usize, SockAddrLl, bool)> {
         let task = current_user_task();
         block_on_user(
             &task,
@@ -197,8 +201,12 @@ impl PacketSocket {
                     let mut state = self.state.lock();
                     state.pending.take().ok_or(crate::StarryError::WouldBlock)?
                 };
-                let written = dst.write(&data)?;
-                Ok((written, from))
+                // Record semantics: a user-copy fault is EFAULT (Linux
+                // `skb_copy_datagram_msg`); a short return is a capacity
+                // truncation only.
+                let full = data.len();
+                let written = write_record(dst, &data)?;
+                Ok((written, from, written < full))
             }),
         )
         .into_result()?

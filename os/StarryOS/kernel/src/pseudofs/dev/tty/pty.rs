@@ -13,7 +13,6 @@ use super::{
     terminal::{
         Terminal,
         ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite},
-        termios::Termios2,
     },
 };
 use crate::sync::RawSpinLock;
@@ -300,25 +299,13 @@ impl TtyWrite for PtyWriter {
         unsafe { self.2.wake(IoEvents::IN) };
     }
 
-    fn update_termios(
-        &self,
-        old: &Termios2,
-        new: &Termios2,
-        drain: bool,
-        publish: &mut dyn FnMut(),
-    ) -> crate::StarryResult<()> {
-        if drain {
-            self.drain()?;
-        }
-        self.termios_changed(old, new)?;
-        publish();
+    fn termios_published(&self) {
         if self.4 {
             // The master shares `Terminal::termios` with the slave's
             // interrupt-driven line discipline; wake its input pump so a
             // canonical -> non-canonical update flushes any buffered line.
             unsafe { self.2.wake(IoEvents::IN) };
         }
-        Ok(())
     }
 }
 

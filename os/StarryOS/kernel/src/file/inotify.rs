@@ -221,8 +221,19 @@ impl FileLike for Inotify {
                         }
                         break;
                     }
-                    written += dst.write(event)?;
+                    // The event is consumed the moment it is taken: Linux's
+                    // inotify_read destroys it unconditionally right after
+                    // copy_event_to_user (inotify_user.c:273-275), copy
+                    // failure included. The return rule at :296-297 lets
+                    // -EFAULT override a copied prefix, so a faulting copy
+                    // loses the event, reports EFAULT, and never replays it.
+                    let event_len = event.len();
+                    let copied = dst.write(event);
                     state.queue.pop_front();
+                    match copied {
+                        Ok(copied) if copied == event_len => written += copied,
+                        _ => return Err(StarryError::BadAddress),
+                    }
                 }
                 if written == 0 {
                     Err(crate::StarryError::WouldBlock)

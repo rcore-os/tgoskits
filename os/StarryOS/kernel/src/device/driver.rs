@@ -13,6 +13,17 @@ pub enum DeviceOpenAction {
     Session(Arc<dyn crate::file::FileLike>),
 }
 
+/// Terminal read policy reported by a tty driver.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TtyReadPolicy {
+    /// Whether the terminal is in canonical mode.
+    pub canonical: bool,
+    /// Minimum bytes for a non-canonical read (`VMIN`).
+    pub vmin: usize,
+    /// Inter-byte timeout in deciseconds (`VTIME`).
+    pub vtime: u64,
+}
+
 /// Trait for device operations.
 pub trait DeviceDriver: Send + Sync {
     /// Captures an already ACTIVE immutable backing, never a future binding.
@@ -71,6 +82,52 @@ pub trait DeviceDriver: Send + Sync {
     fn flags(&self) -> NodeFlags {
         NodeFlags::empty()
     }
+
+    /// Whether this device implements tty semantics.
+    fn is_tty(&self) -> bool {
+        false
+    }
+
+    /// Returns the terminal read policy when this device implements tty semantics.
+    fn tty_read_policy(&self) -> Option<TtyReadPolicy> {
+        None
+    }
+
+    /// Reads from a tty and reports the policy sampled under the terminal's
+    /// serialization.
+    ///
+    /// `snapshot` is the VMIN/VTIME snapshot of an in-progress read; `None`
+    /// asks for the first attempt, whose returned policy becomes that
+    /// snapshot. Linux keeps these locals across sleeps and releases
+    /// `termios_rwsem` while waiting, so a concurrent `TCSETS` completes but
+    /// cannot change this read's decisions. Non-tty devices return `None`.
+    fn read_tty_policy_at(
+        &self,
+        _buf: &mut [u8],
+        _snapshot: Option<TtyReadPolicy>,
+    ) -> Option<(TtyReadPolicy, VfsResult<(usize, u64)>)> {
+        None
+    }
+
+    /// Reads one RAW tty chunk (the pty master stream) and reports the take
+    /// id WITHOUT committing it: the caller commits only the bytes delivered
+    /// to user memory via [`Self::commit_tty_bytes`], exactly like the chunks
+    /// from `read_tty_policy_at`. `Ok((0, 0))` is EOF (the peer is closed and
+    /// the queue is drained). Devices without a raw stream return `None`.
+    fn read_tty_raw_at(&self, _buf: &mut [u8]) -> Option<VfsResult<(usize, u64)>> {
+        None
+    }
+
+    /// Commits a tty chunk take after its user copy. `delivered` is the
+    /// number of bytes that reached user memory; only that prefix is
+    /// consumed and the un-delivered suffix of the chunk taken by
+    /// `read_tty_policy_at` becomes readable again at its original stream
+    /// position (Linux advances the tty read buffer only past the bytes
+    /// `copy_to_iter` actually copied). A take id whose chunk was discarded
+    /// by a concurrent `TCIFLUSH`/`TCSETSF` finds nothing to restore: the
+    /// flush wins, as in Linux where consumption runs under `termios_rwsem`.
+    /// Non-tty devices never short-copy this way and keep the no-op.
+    fn commit_tty_bytes(&self, _take_id: u64, _delivered: usize) {}
 
     /// Selects the open file implementation after VFS authorization.
     fn open_file(

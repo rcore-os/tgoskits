@@ -228,7 +228,7 @@ struct RecvOutcome {
 fn recv_impl(
     current: &UserTaskRef,
     fd: i32,
-    mut dst: impl Write + IoBufMut,
+    mut dst: impl crate::file::WriteBuf,
     flags: u32,
     name: Option<RecvName>,
     mut cmsg_builder: Option<CMsgBuilder<'_, '_>>,
@@ -238,7 +238,10 @@ fn recv_impl(
     debug!("sys_recv <= fd: {fd}, flags: {flags}");
 
     if let Ok(packet) = PacketSocket::from_fd(fd) {
-        let (recv, from) = packet.recv_packet(&mut dst)?;
+        let (recv, from, truncated) = packet.recv_packet(&mut dst)?;
+        // Capacity truncation raises MSG_TRUNC in `msg_flags`, matching the
+        // netlink branch below and Linux `packet_recvmsg`.
+        *truncated_out = truncated;
         let name_len = if let Some(name) = name {
             let mut len = name.capacity.read(current)?;
             from.write_to_user(current, name.addr, &mut len)?;
@@ -643,7 +646,11 @@ pub fn sys_recvmmsg(
     // deadline cannot interrupt it. Needs a non-blocking recv path or
     // SO_RCVTIMEO support at the socket layer to fix.
     let deadline = timeout.map(|t| monotonic_time().saturating_add(t));
-    let _socket = Socket::from_fd(fd)?;
+    // Deliberately no `Socket::from_fd` guard: `recv_impl` dispatches every
+    // socket kind, and netlink/packet have their own FileLike types that
+    // fail a downcast to `Socket` — the old guard reported ENOTSOCK on a
+    // live socket fd and made the recvmmsg entry point reject what recvmsg
+    // accepts.
     let mut received = 0;
     let mut remaining = None;
     let mut flags = flags;
