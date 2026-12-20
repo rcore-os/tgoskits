@@ -197,7 +197,7 @@ struct StartFailure {
     error: BlkError,
     // A failed startup may have left quarantined DMA or unsynchronized IRQ
     // owners that the runtime must keep alive.
-    retained: Option<RetainedStartupResources>,
+    retained: Option<Box<RetainedStartupResources>>,
 }
 
 impl core::fmt::Debug for StartFailure {
@@ -240,7 +240,7 @@ impl BlockRuntime {
                     if let Some(retained) = failure.retained
                         && !retained.is_empty()
                     {
-                        startup_retained.push(retained);
+                        startup_retained.push(*retained);
                     }
                     warn!(
                         "failed to start IRQ-driven block controller {name}: {:?}",
@@ -271,7 +271,7 @@ impl BlockRuntime {
                     if let Some(retained) = failure.retained
                         && !retained.is_empty()
                     {
-                        runtime.startup_retained.lock_irqsave().push(retained);
+                        runtime.startup_retained.lock_irqsave().push(*retained);
                     }
                     warn!(
                         "failed to start IRQ-shared block controller group: {:?}",
@@ -503,7 +503,7 @@ impl BlockGroupHandle {
     fn quarantine_remaining_resources(&self) {
         let controller = self.controller.lock_irqsave().take();
         let registrations = core::mem::take(&mut *self.registrations.lock_irqsave());
-        let members = self.members.iter().cloned().collect();
+        let members = self.members.to_vec();
         let mut retained = RetainedGroupResources::new();
         if let Some(controller) = controller {
             retained.retain_controller(controller);
@@ -534,11 +534,13 @@ impl BlockGroupHandle {
                         ),
                         Ok(ControllerState::Shutdown)
                     );
-                    let retained = (!shutdown).then(|| {
-                        let mut resources = RetainedGroupResources::new();
-                        resources.retain_controller(controller);
-                        RetainedStartupResources::Group(resources)
-                    });
+                    let retained = (!shutdown)
+                        .then(|| {
+                            let mut resources = RetainedGroupResources::new();
+                            resources.retain_controller(controller);
+                            RetainedStartupResources::Group(resources)
+                        })
+                        .map(Box::new);
                     return Err(StartFailure { error, retained });
                 }
             };
@@ -558,7 +560,7 @@ impl BlockGroupHandle {
                 Err(failure) => {
                     if let Some(retained) = failure.retained {
                         retained_member_error.get_or_insert(failure.error);
-                        retained_member_devices.push(retained);
+                        retained_member_devices.push(*retained);
                     }
                     warn!(
                         "{name}: failed to bootstrap block member {member_id}: {:?}",
@@ -586,8 +588,9 @@ impl BlockGroupHandle {
             {
                 retained.absorb(&mut abort);
             }
-            let retained =
-                (!retained.is_empty()).then(|| RetainedStartupResources::Group(retained));
+            let retained = (!retained.is_empty())
+                .then_some(RetainedStartupResources::Group(retained))
+                .map(Box::new);
             return Err(StartFailure { error, retained });
         }
         if bootstrapped.is_empty() {
@@ -599,11 +602,13 @@ impl BlockGroupHandle {
                 ),
                 Ok(ControllerState::Shutdown)
             );
-            let retained = (!shutdown).then(|| {
-                let mut resources = RetainedGroupResources::new();
-                resources.retain_controller(controller);
-                RetainedStartupResources::Group(resources)
-            });
+            let retained = (!shutdown)
+                .then(|| {
+                    let mut resources = RetainedGroupResources::new();
+                    resources.retain_controller(controller);
+                    RetainedStartupResources::Group(resources)
+                })
+                .map(Box::new);
             return Err(StartFailure {
                 error: BlkError::NotSupported,
                 retained,
@@ -611,7 +616,8 @@ impl BlockGroupHandle {
         }
         if group_owner.provisional_terminal_seen() {
             let retained = abort_group_start(controller, bootstrapped, Vec::new())
-                .map(RetainedStartupResources::Group);
+                .map(RetainedStartupResources::Group)
+                .map(Box::new);
             return Err(StartFailure {
                 error: BlkError::Io,
                 retained,
@@ -714,7 +720,8 @@ impl BlockGroupHandle {
         })();
         if let Err(error) = setup_result {
             let retained = abort_group_start(controller, bootstrapped, registrations)
-                .map(RetainedStartupResources::Group);
+                .map(RetainedStartupResources::Group)
+                .map(Box::new);
             return Err(StartFailure { error, retained });
         }
 
@@ -727,7 +734,8 @@ impl BlockGroupHandle {
         if let Some((member_id, error)) = ready_error {
             warn!("{name}: block member {member_id} failed to become ready: {error:?}");
             let retained = abort_group_start(controller, bootstrapped, registrations)
-                .map(RetainedStartupResources::Group);
+                .map(RetainedStartupResources::Group)
+                .map(Box::new);
             return Err(StartFailure { error, retained });
         }
         let ready = bootstrapped.into_iter().map(|(_, member)| member).collect();
@@ -755,7 +763,7 @@ impl BlockGroupHandle {
             drop(handle);
             return Err(StartFailure {
                 error: BlkError::Io,
-                retained: retained.map(RetainedStartupResources::Group),
+                retained: retained.map(RetainedStartupResources::Group).map(Box::new),
             });
         }
         Ok(handle)
@@ -1382,7 +1390,8 @@ impl DeviceRef {
                 error,
                 retained: inner
                     .take_retained_resources()
-                    .map(RetainedStartupResources::Device),
+                    .map(RetainedStartupResources::Device)
+                    .map(Box::new),
             });
         }
         Ok(handle)
@@ -1393,7 +1402,8 @@ impl DeviceRef {
             error,
             retained: inner
                 .take_retained_resources()
-                .map(RetainedStartupResources::Device),
+                .map(RetainedStartupResources::Device)
+                .map(Box::new),
         }
     }
 
