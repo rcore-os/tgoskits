@@ -7,7 +7,7 @@ set(CMAKE_C_EXTENSIONS OFF)
 set(TEST_CLONE_FILES_RACE_SRC
     "${CMAKE_CURRENT_LIST_DIR}/../test-clone-files-race/src/main.c")
 
-include("${CMAKE_CURRENT_LIST_DIR}/../../../../../common/cmake/starry_arch_filter.cmake")
+include("${AXBUILD_HOST_ASSETS}/cmake/starry_arch_filter.cmake")
 starry_arch_filtered_executable(
     test-clone-files-race-buddy-slab
     "aarch64"

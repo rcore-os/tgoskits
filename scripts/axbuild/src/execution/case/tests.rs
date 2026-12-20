@@ -193,13 +193,18 @@ fn host_assets_control_cache_reuse_across_isolated_runs() {
     let config = fake_config();
     let source = case.case_dir.join("c");
     fs::create_dir(&source).unwrap();
+    // Shared build inputs live outside the case directory, like common/cmake.
     let external = case.case_dir.parent().unwrap();
-    fs::write(external.join("input"), "one").unwrap();
+    let shared_cmake = external.join("common/cmake/starry_arch_filter.cmake");
+    fs::create_dir_all(shared_cmake.parent().unwrap()).unwrap();
+    fs::write(&shared_cmake, "one").unwrap();
     fs::write(
         source.join("prepare-host.sh"),
         r#"set -eu
+mkdir "$AXBUILD_HOST_ASSETS/cmake"
 printf '%s:%s:' "$AX_ARCH" "$AX_TARGET" > "$AXBUILD_HOST_ASSETS/blob"
-cat ../../input >> "$AXBUILD_HOST_ASSETS/blob"
+cat ../../common/cmake/starry_arch_filter.cmake >> "$AXBUILD_HOST_ASSETS/blob"
+cp ../../common/cmake/starry_arch_filter.cmake "$AXBUILD_HOST_ASSETS/cmake/starry_arch_filter.cmake"
 test ! -e ../../fail
 "#,
     )
@@ -210,8 +215,10 @@ test ! -e ../../fail
     let mut layout = case_asset_layout(&target_dir, target, &case.display_name).unwrap();
     let seed = root.path().join("seed");
     fs::create_dir(&seed).unwrap();
+    fs::create_dir(seed.join("cmake")).unwrap();
     let expected = "x86_64:test-target:one";
     fs::write(seed.join("blob"), expected).unwrap();
+    fs::write(seed.join("cmake/starry_arch_filter.cmake"), "one").unwrap();
     layout.host_assets_dir = Some(seed);
     let image = cache::rootfs_cache_image_path(
         &layout,
@@ -248,9 +255,11 @@ test ! -e ../../fail
         );
     };
     miss("aarch64");
-    fs::write(external.join("input"), "two").unwrap();
+    // Only the shared CMake input changes; the case directory stays identical.
+    fs::write(&shared_cmake, "two").unwrap();
     miss("x86_64");
-    fs::write(external.join("input"), "one").unwrap();
+    fs::write(&shared_cmake, "one").unwrap();
+    fs::remove_file(&image).unwrap();
     fs::write(external.join("fail"), "").unwrap();
     let error = prepare("x86_64").unwrap_err();
     assert!(error.to_string().contains("prepare-host.sh"), "{error:#}");
@@ -258,7 +267,12 @@ test ! -e ../../fail
         fs::read_to_string(run.join("host-assets/blob")).unwrap(),
         expected
     );
-    assert_eq!(fs::read_dir(&layout.rootfs_cache_dir).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_to_string(run.join("host-assets/cmake/starry_arch_filter.cmake")).unwrap(),
+        "one"
+    );
+    // Preparation failure must not publish a new cached image.
+    assert_eq!(fs::read_dir(&layout.rootfs_cache_dir).unwrap().count(), 0);
     drop(first);
     assert_eq!(
         fs::read_dir(layout.run_dir.parent().unwrap())
