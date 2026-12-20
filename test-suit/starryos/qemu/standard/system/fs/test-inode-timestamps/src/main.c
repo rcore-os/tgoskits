@@ -9,8 +9,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "realtime_clock.h"
-
 #define TMPFILE  "/tmp/test-inode-ts-file"
 #define TMPFILE2 "/tmp/test-inode-ts-file2"
 
@@ -67,6 +65,24 @@ static int timespec_gt(struct timespec a, struct timespec b)
 	       (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec);
 }
 
+/* Wait one full tick even on filesystems with whole-second timestamps. */
+static void wait_timestamp_tick(void)
+{
+	struct timespec deadline;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+		perror("clock_gettime");
+		exit(1);
+	}
+	deadline.tv_sec++;
+	int err = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL);
+	if (err != 0) {
+		fprintf(stderr, "FAIL:%s: clock_nanosleep: %s\n",
+			current_test, strerror(err));
+		exit(1);
+	}
+}
+
 static int sys_open_at(const char *path, int flags, mode_t mode)
 {
 	int fd = (int)syscall(SYS_openat, AT_FDCWD, path, flags, mode);
@@ -116,7 +132,7 @@ static void test_chmod_chown_ctime(void)
 	int fd = sys_open_at(TMPFILE, O_CREAT | O_EXCL | O_RDONLY, 0644);
 	struct stat initial = fd_status(fd);
 
-	advance_realtime_clock(2);
+	wait_timestamp_tick();
 	CHECK_RET(syscall(SYS_fchmod, fd, 0640), 0, "fchmod");
 	struct stat changed = fd_status(fd);
 	CHECK((changed.st_mode & 07777) == 0640, "fchmod did not change mode");
@@ -127,7 +143,7 @@ static void test_chmod_chown_ctime(void)
 	CHECK(timespec_eq(changed.st_mtim, initial.st_mtim),
 	      "fchmod altered mtime");
 
-	advance_realtime_clock(2);
+	wait_timestamp_tick();
 	uid_t owner = changed.st_uid == 0 ? 1 : 0;
 	CHECK_RET(syscall(SYS_fchown, fd, owner, (gid_t)-1), 0, "fchown");
 	struct stat owned = fd_status(fd);
@@ -153,7 +169,7 @@ static void test_link_and_unlink_ctime(void)
 	int fd = sys_open_at(TMPFILE, O_CREAT | O_EXCL | O_RDONLY, 0644);
 	struct stat base = fd_status(fd);
 
-	advance_realtime_clock(2);
+	wait_timestamp_tick();
 	CHECK_RET(syscall(SYS_linkat, AT_FDCWD, TMPFILE, AT_FDCWD, TMPFILE2, 0),
 		  0, "linkat");
 	struct stat linked = fd_status(fd);
@@ -161,7 +177,7 @@ static void test_link_and_unlink_ctime(void)
 	CHECK(timespec_gt(linked.st_ctim, base.st_ctim),
 	      "linkat did not advance ctime");
 
-	advance_realtime_clock(2);
+	wait_timestamp_tick();
 	CHECK_RET(syscall(SYS_linkat, AT_FDCWD, TMPFILE, AT_FDCWD, TMPFILE2, 0),
 		  -1, "duplicate linkat");
 	CHECK(errno == EEXIST, "duplicate linkat did not return EEXIST");
@@ -170,7 +186,7 @@ static void test_link_and_unlink_ctime(void)
 	CHECK(timespec_eq(rejected.st_ctim, linked.st_ctim),
 	      "duplicate linkat changed ctime");
 
-	advance_realtime_clock(2);
+	wait_timestamp_tick();
 	CHECK_RET(syscall(SYS_unlinkat, AT_FDCWD, TMPFILE2, 0), 0,
 		  "unlinkat hard link");
 	struct stat unlinked = fd_status(fd);
