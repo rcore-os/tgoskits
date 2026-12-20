@@ -6,7 +6,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 add_executable(futex-requeue src/main.c)
-target_include_directories(futex-requeue PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../common/include)
+target_include_directories(futex-requeue PRIVATE ${AXBUILD_HOST_ASSETS}/include)
 target_compile_options(futex-requeue PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(futex-requeue PRIVATE pthread)
 
