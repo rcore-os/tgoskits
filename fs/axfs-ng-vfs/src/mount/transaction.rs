@@ -7,6 +7,27 @@ use crate::{
     VfsError, VfsResult, namespace::BindingCheck,
 };
 
+/// Selected rename operands observed inside the namespace write transaction
+/// after authorization and immediately before native mutation.
+pub struct RenameObservation<'a> {
+    /// Parent directory containing the source entry.
+    pub source_dir: &'a Location,
+    /// Source entry name within `source_dir`.
+    pub source_name: &'a str,
+    /// Selected source entry.
+    pub source: &'a Location,
+    /// Parent directory containing the destination slot.
+    pub target_dir: &'a Location,
+    /// Destination entry name within `target_dir`.
+    pub target_name: &'a str,
+    /// Existing destination entry, if any.
+    pub target: Option<&'a Location>,
+    /// Whether the rename is a POSIX/Linux same-object no-op.
+    pub no_op: bool,
+    /// Requested rename options.
+    pub options: RenameOptions,
+}
+
 impl Location {
     /// Checks a selected final object. A typed jump may select an open file
     /// whose name has been removed; its data owner remains valid, but it
@@ -274,6 +295,23 @@ impl Location {
         options: RenameOptions,
         policy: &dyn AccessPolicy,
     ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
+        self.rename_checked_with_observer_in(txn, source, destination, options, policy, |_| {})
+    }
+
+    /// Authorizes rename on the exact slots selected by the current writer and
+    /// lets `observe` inspect the authorized operands before native mutation.
+    ///
+    /// `observe` runs while the namespace write lock is held and must not
+    /// reenter the VFS domain.
+    pub fn rename_checked_with_observer_in(
+        &self,
+        txn: &mut NamespaceWrite<'_>,
+        source: &str,
+        destination: (&Self, &str),
+        options: RenameOptions,
+        policy: &dyn AccessPolicy,
+        observe: impl FnOnce(RenameObservation<'_>),
+    ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
         let (target_dir, target) = destination;
         txn.access().check_domain(self.mountpoint.domain())?;
         if !alloc::sync::Arc::ptr_eq(&self.mountpoint, &target_dir.mountpoint) {
@@ -293,13 +331,26 @@ impl Location {
             |from, to, no_op| {
                 policy.check_access(self, NodePermission::OTHER_WRITE)?;
                 policy.check_access(target_dir, NodePermission::OTHER_WRITE)?;
+                let source_loc = self.wrap(from.clone());
+                let target_loc = to.map(|entry| target_dir.wrap(entry.clone()));
                 if !no_op {
-                    policy.check_sticky_delete(self, &self.wrap(from.clone()))?;
-                    if let Some(to) = to {
-                        policy.check_sticky_delete(target_dir, &target_dir.wrap(to.clone()))?;
+                    policy.check_sticky_delete(self, &source_loc)?;
+                    if let Some(target_loc) = target_loc.as_ref() {
+                        policy.check_sticky_delete(target_dir, target_loc)?;
                     }
                 }
-                self.mountpoint.reserve_namespace_write()
+                let reservation = self.mountpoint.reserve_namespace_write()?;
+                observe(RenameObservation {
+                    source_dir: self,
+                    source_name: source,
+                    source: &source_loc,
+                    target_dir,
+                    target_name: target,
+                    target: target_loc.as_ref(),
+                    no_op,
+                    options,
+                });
+                Ok(reservation)
             },
         )
     }
