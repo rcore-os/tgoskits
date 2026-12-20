@@ -96,6 +96,10 @@ pub mod task {
         pub type SchedulePolicy;
         pub type AxCpuMask;
         pub type MutexBackend;
+        pub type AxSchedulePolicy;
+        pub type AxFairMode;
+        pub type AxNice;
+        pub type AxRtPriority;
     }
 
     define_api! {
@@ -123,6 +127,13 @@ pub mod task {
             name: alloc::string::String,
             stack_size: usize
         ) -> AxTaskHandle;
+        /// Spawns a new task with an explicit scheduling policy.
+        pub fn ax_spawn_with_policy(
+            f: impl FnOnce() + Send + 'static,
+            name: alloc::string::String,
+            stack_size: usize,
+            policy: AxSchedulePolicy
+        ) -> crate::ApiResult<AxTaskHandle>;
         /// Waits for the given task to exit, and returns its exit code (the
         /// argument of [`ax_exit`]).
         #[track_caller]
