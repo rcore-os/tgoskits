@@ -24,7 +24,7 @@ pub fn ax_exit(exit_code: i32) -> ! {
 cfg_task! {
     use core::time::Duration;
     pub use ax_runtime::task::sched::SchedulePolicy;
-    use ax_runtime::task::sched::{CpuId, CpuSet};
+    use ax_runtime::task::sched::{CpuId, CpuSet, FairMode, Nice, RtPriority};
 
     /// A handle to a task.
     pub struct AxTaskHandle {
@@ -41,6 +41,18 @@ cfg_task! {
 
     /// A mask to specify the CPU affinity.
     pub type AxCpuMask = ax_cpumask::CpuMask<{ ax_runtime::CPU_CAPACITY }>;
+
+    /// A scheduling policy accepted by the public task API.
+    pub type AxSchedulePolicy = SchedulePolicy;
+
+    /// Fair-class scheduling behavior.
+    pub type AxFairMode = FairMode;
+
+    /// A Linux-compatible fair-class nice value.
+    pub type AxNice = Nice;
+
+    /// A POSIX real-time priority.
+    pub type AxRtPriority = RtPriority;
 
     pub use {ax_runtime::task::sync::MutexBackend};
 
@@ -79,6 +91,44 @@ cfg_task! {
             id: inner.id().as_u64(),
             inner,
         }
+    }
+
+    fn validate_spawn_policy(policy: SchedulePolicy) -> crate::ApiResult<SchedulePolicy> {
+        match policy {
+            SchedulePolicy::KernelStop | SchedulePolicy::Deadline(_) => {
+                Err(crate::ApiError::OperationNotSupported)
+            }
+            _ => {
+                policy
+                    .validate()
+                    .map_err(|_| crate::ApiError::InvalidInput)?;
+                Ok(policy)
+            }
+        }
+    }
+
+    /// Spawns a new task with an explicit scheduling policy.
+    pub fn ax_spawn_with_policy<F>(
+        f: F,
+        name: alloc::string::String,
+        stack_size: usize,
+        policy: AxSchedulePolicy,
+    ) -> crate::ApiResult<AxTaskHandle>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let policy = validate_spawn_policy(policy)?;
+        let inner = task_result(
+            ax_runtime::thread::builder(name)
+                .stack_size(stack_size)
+                .policy(policy)
+                .spawn(f),
+            "spawn task with policy",
+        )?;
+        Ok(AxTaskHandle {
+            id: inner.id().as_u64(),
+            inner,
+        })
     }
 
     #[track_caller]
@@ -261,6 +311,61 @@ cfg_task! {
                     ax_runtime::task::thread::TaskError::ThreadCapacity
                 )),
                 ax_io::IoError::WouldBlock
+            );
+        }
+
+        #[test]
+        fn validate_spawn_policy_accepts_fair_fifo_and_round_robin() {
+            let policies = [
+                SchedulePolicy::fair(Nice::ZERO, FairMode::Normal),
+                SchedulePolicy::fifo(RtPriority::new(10).unwrap()),
+                SchedulePolicy::round_robin_with_quantum(
+                    RtPriority::new(50).unwrap(),
+                    100_000_000,
+                )
+                .unwrap(),
+            ];
+
+            for policy in policies {
+                assert_eq!(validate_spawn_policy(policy), Ok(policy));
+            }
+        }
+
+        #[test]
+        fn validate_spawn_policy_rejects_kernel_stop() {
+            assert_eq!(
+                validate_spawn_policy(SchedulePolicy::KernelStop),
+                Err(crate::ApiError::OperationNotSupported)
+            );
+        }
+
+        #[test]
+        fn validate_spawn_policy_rejects_zero_round_robin_quantum() {
+            let policy = SchedulePolicy::RoundRobin {
+                priority: RtPriority::new(10).unwrap(),
+                quantum_ns: 0,
+            };
+
+            assert_eq!(
+                validate_spawn_policy(policy),
+                Err(crate::ApiError::InvalidInput)
+            );
+        }
+
+        #[test]
+        fn validate_spawn_policy_rejects_deadline() {
+            let deadline = ax_runtime::task::sched::DeadlinePolicy::new(
+                1_000_000,
+                2_000_000,
+                4_000_000,
+                ax_runtime::task::sched::DeadlineFlags::NONE,
+            )
+            .unwrap();
+            let policy = SchedulePolicy::deadline(deadline);
+
+            assert_eq!(
+                validate_spawn_policy(policy),
+                Err(crate::ApiError::OperationNotSupported)
             );
         }
     }
