@@ -139,7 +139,7 @@ pub(super) fn with_host_assets(base_key: &str, root: &Path) -> anyhow::Result<St
         let metadata = entry.metadata()?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use walkdir::os::unix::PermissionsExt;
             hasher.update((metadata.permissions().mode() & 0o777).to_le_bytes());
         }
         hasher.update(metadata.len().to_le_bytes());
