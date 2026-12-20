@@ -1,3 +1,5 @@
+mod event_group;
+
 use std::{
     sync::{
         Arc,
@@ -295,6 +297,7 @@ pub fn run() -> crate::TestResult {
     test_first_thread_entry();
     test_irq_wait_cell();
     test_irq_completion_handoff();
+    event_group::run();
     test_yielding();
     test_sleep();
     test_wait_queue();
