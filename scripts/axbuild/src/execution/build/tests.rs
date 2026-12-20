@@ -50,6 +50,27 @@ fn fake_c_subcase(
 }
 
 #[test]
+fn cmake_build_limits_parallel_jobs() {
+    let root = tempdir().unwrap();
+    let layout =
+        case_assets::case_asset_layout(root.path(), "x86_64-unknown-linux-gnu", "system").unwrap();
+    let build_env = HostCrossBuildEnv {
+        cmake: "cmake".into(),
+        pkg_config: "pkg-config".into(),
+        make_program: "make".into(),
+        cmake_toolchain_file: layout.cmake_toolchain_file.clone(),
+        command_envs: Vec::new(),
+    };
+
+    let command = build_cmake_build_command(&layout, &build_env);
+    let mut args = command.get_args();
+    assert!(args.any(|arg| arg == "--parallel"));
+    let jobs = args.next().expect("--parallel requires an explicit limit");
+    let expected = std::thread::available_parallelism().map_or(1, usize::from);
+    assert_eq!(jobs, std::ffi::OsStr::new(&expected.to_string()));
+}
+
+#[test]
 fn write_musl_loader_search_path_only_when_guest_loader_exists() {
     let root = tempdir().unwrap();
     let staging_root = root.path().join("staging-root");

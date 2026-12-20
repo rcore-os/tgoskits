@@ -102,11 +102,14 @@ pub(super) fn build_cmake_build_command(
     layout: &case_assets::CaseAssetLayout,
     build_env: &HostCrossBuildEnv,
 ) -> Command {
+    // Bare --parallel can translate to unbounded -j with GNU Make.
+    let jobs = std::thread::available_parallelism().map_or(1, usize::from);
     let mut command = Command::new(&build_env.cmake);
     command
         .arg("--build")
         .arg(&layout.build_dir)
-        .arg("--parallel");
+        .arg("--parallel")
+        .arg(jobs.to_string());
 
     for (key, value) in &build_env.command_envs {
         command.env(key, value);
