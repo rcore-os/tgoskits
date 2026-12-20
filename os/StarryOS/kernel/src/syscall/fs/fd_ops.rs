@@ -492,15 +492,18 @@ fn open_path(
             &mut StarryLinkResolver,
         )?)
     })?;
-    let (fd, created) = match result {
+    let (fd, created_loc) = match result {
         ControlFlow::Continue((opened, created)) => {
-            (add_to_fd(current, opened, uflags, &cred)?, created)
+            let created_loc = created.then(|| match &opened {
+                OpenResult::File(file) => file.location().clone(),
+                OpenResult::Dir(dir) => dir.location().clone(),
+            });
+            (add_to_fd(current, opened, uflags, &cred)?, created_loc)
         }
-        ControlFlow::Break(target) => (open_proc_target(current, target, uflags)?, false),
+        ControlFlow::Break(target) => (open_proc_target(current, target, uflags)?, None),
     };
-    if created {
-        let file = get_file_like(fd)?;
-        crate::file::inotify::notify_create_path(file.path().as_ref(), false);
+    if let Some(loc) = created_loc {
+        crate::file::inotify::notify_create_location(&loc, false);
     }
     Ok(fd as isize)
 }
