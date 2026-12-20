@@ -1,4 +1,5 @@
 // Shared contiguous dma-buf primitive for GPUs and other DMA devices.
+#[cfg(any(feature = "drm", feature = "jpeg", feature = "rknpu", feature = "rga"))]
 pub mod dmabuf;
 pub mod epoll;
 #[cfg(test)]

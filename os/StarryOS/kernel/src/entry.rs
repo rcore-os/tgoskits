@@ -48,6 +48,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
 
     // DRM uses the same Starry task, fd, user-memory and eventfd services
     // regardless of which GPU backend owns the device.
+    #[cfg(feature = "drm")]
     crate::pseudofs::dev::init_drm_kapi();
 
     ax_runtime::configure_unix_pathnames(|| {
@@ -74,6 +75,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     crate::file::epoll::start_epoll_notify_worker();
     spawn_alarm_task();
     crate::mm::spawn_reclaimer_task();
+    #[cfg(feature = "usb")]
     pseudofs::usbfs::start_event_pump();
 
     ax_alloc::register_page_reclaim_fn(ax_fs_ng::vfs::page_cache_reclaim);

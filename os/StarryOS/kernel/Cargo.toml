@@ -23,7 +23,16 @@ targets = [
 
 [features]
 default = ["full"]
-full = ["fp-simd", "kmod", "dynamic_debug", "tracing"]
+full = [
+    "fp-simd",
+    "kmod",
+    "dynamic_debug",
+    "tracing",
+    "drm",
+    "usb",
+    "input",
+    "pwm",
+]
 fp-simd = [
     "ax-cpu/fp-simd",
     "ax-hal/fp-simd",
@@ -40,6 +49,17 @@ tracing = [
     "dep:rbpf",
     "ax-std/tracepoint-hooks",
 ]
+drm = [
+    "dep:ax-display",
+    "dep:ax-gpu",
+    "dep:ax-drm",
+    "dep:kdrm-core",
+    "dep:drm-kapi",
+    "dep:rdif-gpu",
+]
+usb = ["ax-driver/usb", "dep:crab-usb", "dep:usb-serial"]
+input = ["dep:ax-input", "ax-runtime/input"]
+pwm = ["ax-driver/pwm", "dep:rdif-pwm"]
 dev-log = []
 ext4 = ["ax-runtime/ext4fs"]
 fat = ["ax-runtime/fatfs"]
@@ -56,7 +76,7 @@ rga = ["ax-driver/rga", "dep:rockchip-rga"]
 ivshmem = ["ax-driver/ivshmem-pci", "dep:axivshmem"]
 k230-kpu = ["ax-hal/riscv-thead-mae", "dep:k230-kpu"]
 sg2002 = [
-    "ax-driver/usb",
+    "usb",
     "dep:sg2002-tpu",
     "dep:some-serial",
     "dep:sg200x-bsp",
@@ -67,7 +87,7 @@ sg2002-cvi-usb-camera = [
     "dep:cvi-vdec-uapi",
     "dep:sg200x-jpu",
 ]
-uvc = ["dep:ax-media", "dep:media-uvc"]
+uvc = ["usb", "dep:ax-media", "dep:media-uvc"]
 axtest = ["ax-runtime/fault-injection", "ax-alloc/alloc-audit", "dep:axtest"]
 axtest-coverage = ["ax-alloc/alloc-audit", "dep:axtest", "axtest/coverage"]
 
@@ -80,21 +100,21 @@ rdif-audio = { workspace = true, optional = true }
 ax-block = { workspace = true, features = ["cache"] }
 axtest = { workspace = true, optional = true }
 ax-alloc = { workspace = true }
-ax-display.workspace = true
-ax-gpu.workspace = true
-ax-drm.workspace = true
-kdrm-core.workspace = true
-drm-kapi.workspace = true
+ax-display = { workspace = true, optional = true }
+ax-gpu = { workspace = true, optional = true }
+ax-drm = { workspace = true, optional = true }
+kdrm-core = { workspace = true, optional = true }
+drm-kapi = { workspace = true, optional = true }
 axfs-backends = { workspace = true, features = ["overlay", "memory"] }
 ax-fs-ng = { workspace = true, features = ["vfs"] }
 ax-cpu = { workspace = true, features = ["exception-table"] }
 ax-hal = { workspace = true, features = ["uspace"] }
-ax-input.workspace = true
+ax-input = { workspace = true, optional = true }
 ax-lazyinit.workspace = true
 ax-log.workspace = true
 ax-mm = { workspace = true, features = ["copy"] }
 ax-net = { workspace = true }
-ax-driver = { workspace = true, features = ["usb", "pwm"] }
+ax-driver = { workspace = true }
 axklib.workspace = true
 axplat-dyn.workspace = true
 ax-runtime = { workspace = true, features = [
@@ -104,7 +124,6 @@ ax-runtime = { workspace = true, features = [
     "net",
     "paging",
     "vmap-task-stack",
-    "input",
     "ipi",
     "vsock",
 ] }
@@ -118,8 +137,8 @@ ax-std = { workspace = true, default-features = false, features = [
 rockchip-rga = { workspace = true, optional = true }
 sg2002-tpu = { workspace = true, optional = true }
 k230-kpu = { workspace = true, optional = true }
-crab-usb.workspace = true
-usb-serial.workspace = true
+crab-usb = { workspace = true, optional = true }
+usb-serial = { workspace = true, optional = true }
 rdrive.workspace = true
 ax-media = { workspace = true, optional = true }
 media-uvc = { workspace = true, optional = true }
@@ -130,9 +149,9 @@ axbacktrace = { workspace = true, features = ["alloc"] }
 ax-cgroup = { workspace = true }
 axfs-ng-vfs = { workspace = true }
 rdif-block = { workspace = true }
-rdif-gpu.workspace = true
+rdif-gpu = { workspace = true, optional = true }
 rdif-pinctrl = { workspace = true, optional = true }
-rdif-pwm.workspace = true
+rdif-pwm = { workspace = true, optional = true }
 ax-io = { workspace = true }
 axivshmem = { workspace = true, optional = true }
 axpoll = { workspace = true }

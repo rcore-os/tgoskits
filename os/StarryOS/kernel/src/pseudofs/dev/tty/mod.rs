@@ -3,6 +3,7 @@ mod pts;
 mod pty;
 mod serial;
 mod terminal;
+#[cfg(feature = "usb")]
 mod usb_serial;
 
 use alloc::{
@@ -26,11 +27,12 @@ use self::terminal::{
     ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, write_output_bytes},
     termios::{Termios, Termios2},
 };
+#[cfg(feature = "usb")]
+pub use self::usb_serial::usb_serial_tty;
 pub use self::{
     ptm::Ptmx,
     pts::PtsDir,
     serial::{arm_console_irq, console_device, serial_tty_entries},
-    usb_serial::usb_serial_tty,
 };
 use crate::{
     StarryError, StarryResult,
@@ -59,7 +61,7 @@ struct BoundTty<R, W> {
 
 pub(crate) fn terminal_device(term: &(dyn Any + Send + Sync)) -> Option<TerminalDevice> {
     if let Some(bound) = term.downcast_ref::<BoundTty<pty::PtyReader, pty::PtyWriter>>() {
-        bound.location.clone().map_or_else(
+        return bound.location.clone().map_or_else(
             || {
                 Some(TerminalDevice::Path(format!(
                     "/dev/pts/{}",
@@ -67,18 +69,19 @@ pub(crate) fn terminal_device(term: &(dyn Any + Send + Sync)) -> Option<Terminal
                 )))
             },
             |location| Some(TerminalDevice::Location(location)),
-        )
-    } else if let Some(bound) =
+        );
+    }
+    #[cfg(feature = "usb")]
+    if let Some(bound) =
         term.downcast_ref::<BoundTty<usb_serial::UsbSerialReader, usb_serial::UsbSerialWriter>>()
     {
-        Some(TerminalDevice::Path(format!(
+        return Some(TerminalDevice::Path(format!(
             "/dev/ttyUSB{}",
             bound.tty.usb_serial_number()
-        )))
-    } else {
-        term.downcast_ref::<BoundTty<serial::SerialReader, serial::SerialWriter>>()
-            .map(|bound| TerminalDevice::Path(format!("/dev/ttyS{}", bound.tty.serial_number())))
+        )));
     }
+    term.downcast_ref::<BoundTty<serial::SerialReader, serial::SerialWriter>>()
+        .map(|bound| TerminalDevice::Path(format!("/dev/ttyS{}", bound.tty.serial_number())))
 }
 
 #[derive(Clone, Copy)]

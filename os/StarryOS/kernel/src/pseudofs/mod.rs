@@ -12,6 +12,7 @@ pub(crate) use proc::{ProcTerminal, StarryLinkResolver, starry_link_resolver};
 pub(crate) mod proc_mountinfo;
 mod static_dir;
 mod sysfs;
+#[cfg(feature = "usb")]
 pub(crate) mod usbfs;
 
 use alloc::sync::Arc;
@@ -53,6 +54,7 @@ pub fn mount_all() -> StarryResult<()> {
     info!("Initialize pseudofs...");
 
     let fs = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)?;
+    #[cfg(feature = "usb")]
     usbfs::init();
     let root_mount_device = fs.root_dir().mountpoint().device();
     let devtmpfs = dev::new_devfs(root_mount_device)?;
