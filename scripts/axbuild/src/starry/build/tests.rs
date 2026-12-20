@@ -284,6 +284,70 @@ fn riscv_image_header_rejects_legacy_sixteen_byte_entry() {
     assert!(error.to_string().contains("code1"), "{error:#}");
 }
 
+#[test]
+fn aarch64_image_header_requires_image_size_to_cover_bss_and_boot_stack() {
+    let head_addr = 0xffff_ffff_8000_0000_u64;
+    let load_end_addr = head_addr + 0x40_0000;
+    let code_end_addr = head_addr + 0x48_0000;
+    let valid = aarch64_image_fixture(code_end_addr - head_addr);
+
+    validate_aarch64_image_header(
+        &valid,
+        head_addr,
+        load_end_addr,
+        code_end_addr,
+        Some(0x40_0000),
+    )
+    .unwrap();
+
+    let load_only = aarch64_image_fixture(load_end_addr - head_addr);
+    let err = validate_aarch64_image_header(
+        &load_only,
+        head_addr,
+        load_end_addr,
+        code_end_addr,
+        Some(0x40_0000),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("__kernel_code_end - _head"),
+        "{err:#}"
+    );
+
+    let mut bad_magic = valid.clone();
+    bad_magic[0x38..0x3c].copy_from_slice(b"NOPE");
+    let err = validate_aarch64_image_header(
+        &bad_magic,
+        head_addr,
+        load_end_addr,
+        code_end_addr,
+        Some(0x40_0000),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("ARM\\x64"), "{err:#}");
+
+    let err = validate_aarch64_image_header(
+        &valid,
+        head_addr,
+        load_end_addr,
+        code_end_addr,
+        Some(code_end_addr - head_addr),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("must exceed"), "{err:#}");
+}
+
+fn aarch64_image_fixture(image_size: u64) -> Vec<u8> {
+    let mut head = vec![0_u8; 0x40];
+    put_u32(&mut head, 0x00, 0xd503_201f); // nop
+    put_u32(&mut head, 0x04, 0x9400_0000); // bl kernel_entry
+    put_u64(&mut head, 0x08, 0); // text_offset
+    put_u64(&mut head, 0x10, image_size);
+    put_u64(&mut head, 0x18, 0x0a); // flags
+    head[0x38..0x3c].copy_from_slice(b"ARM\x64");
+    head
+}
+
 fn riscv_image_fixture(code0: u32, code1: u32) -> Vec<u8> {
     let mut image = vec![0_u8; 0x80];
     let image_size = image.len() as u64;

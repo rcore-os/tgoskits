@@ -24,7 +24,9 @@ pub(super) fn native_io(backend: &FileBackend) -> Option<CacheIo> {
         FileBackend::Cached(cached) => cached,
         // Native regular opens are ALWAYS_CACHE. Do not silently change the
         // chunk/partial-completion behavior of an explicitly direct handle.
-        FileBackend::Direct(_) | FileBackend::Opened { .. } => return None,
+        FileBackend::Direct(_) | FileBackend::OpenedRegular { .. } | FileBackend::Opened { .. } => {
+            return None;
+        }
     };
     let file = cached.location().entry().as_file().ok()?;
     let io = native_file_io(file)?;

@@ -544,19 +544,21 @@ fn close_process_relations_for_exit(
 pub fn do_exit(exit_code: i32, group_exit: bool) {
     let curr = current_user_task();
     let thr = curr.as_thread();
-    // Linux do_group_exit commits the group decision before do_exit claims
-    // PF_EXITING. All subsequent teardown observes the first group's status.
-    let exit_code = if group_exit {
-        let status = {
-            let _update = thr.proc_data.thread_group_update();
+    // Serialize the group decision, PF_EXITING publication and thread-directed
+    // signal enqueue under the same thread-group gate.
+    let (exit_code, began_exit) = {
+        let _update = thr.proc_data.thread_group_update();
+        let exit_code = if group_exit {
             thr.signal().begin_group_exit(exit_code)
+        } else {
+            exit_code
         };
-        super::signal::wake_exiting_signal_group(&thr.proc_data);
-        status
-    } else {
-        exit_code
+        (exit_code, thr.begin_exit())
     };
-    if !thr.begin_exit() {
+    if group_exit {
+        super::signal::wake_exiting_signal_group(&thr.proc_data);
+    }
+    if !began_exit {
         return;
     }
 

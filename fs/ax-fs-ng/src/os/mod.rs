@@ -12,7 +12,8 @@ pub use memory::{
 pub(crate) use task::{BlockNotification, BlockRuntimeOps, BlockThread, runtime_ops};
 #[cfg(feature = "vfs")]
 pub(crate) use time::monotonic_time;
-pub(crate) use time::wall_time;
+/// Returns the filesystem runtime's wall time since the Unix epoch.
+pub use time::wall_time;
 
 /// Installs all OS capabilities used by ax-fs-ng.
 pub fn install(

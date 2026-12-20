@@ -6,7 +6,9 @@ use alloc::{
 };
 use core::ops::Bound::{Excluded, Unbounded};
 
-use linux_raw_sys::general::{O_ACCMODE, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY};
+use linux_raw_sys::general::{
+    O_ACCMODE, O_APPEND, O_DIRECT, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
+};
 
 use super::{Pipe, PipeAccess, PipeState, Shared};
 use crate::{
@@ -80,30 +82,41 @@ impl Pipe {
                 shared
             }
         };
-        Self::open_channel(task, shared, Some(file), flags)
+        Self::open_channel(Some(task), shared, Some(file), flags)
     }
 
     pub(super) fn open_channel(
-        task: &UserTaskRef,
+        task: Option<&UserTaskRef>,
         shared: Arc<Shared>,
         named: Option<Arc<File>>,
         flags: u32,
     ) -> StarryResult<Self> {
         let access = pipe_access(flags)?;
         let nonblocking = flags & O_NONBLOCK != 0;
+        let is_pipe = named.is_none();
+        debug_assert_eq!(is_pipe, shared.anonymous_inode.is_some());
+        debug_assert!(is_pipe || task.is_some());
+        // Mirror Linux fs/pipe.c fifo_open(): reopening an anonymous pipe via
+        // /proc/self/fd/N or /dev/fd/N skips FIFO partner rendezvous,
+        // nonblocking O_WRONLY ENXIO, and nonblocking O_RDONLY POLLHUP
+        // suppression.
         let (wait_generation, initial_writer_generation) = shared.update_state(|state| {
-            if access == PipeAccess::Write && nonblocking && state.readers == 0 {
+            if !is_pipe && access == PipeAccess::Write && nonblocking && state.readers == 0 {
                 return Err(StarryError::NoSuchDeviceOrAddress);
             }
-            let wait_generation = match access {
-                PipeAccess::Read if !nonblocking && state.writers == 0 => {
-                    Some(state.writer_generation)
+            let wait_generation = if is_pipe {
+                None
+            } else {
+                match access {
+                    PipeAccess::Read if !nonblocking && state.writers == 0 => {
+                        Some(state.writer_generation)
+                    }
+                    PipeAccess::Write if state.readers == 0 => Some(state.reader_generation),
+                    _ => None,
                 }
-                PipeAccess::Write if state.readers == 0 => Some(state.reader_generation),
-                _ => None,
             };
             let initial_writer_generation =
-                (access == PipeAccess::Read && nonblocking && state.writers == 0)
+                (!is_pipe && access == PipeAccess::Read && nonblocking && state.writers == 0)
                     .then_some(state.writer_generation);
             state.add_endpoint(access);
             Ok((wait_generation, initial_writer_generation))
@@ -114,12 +127,21 @@ impl Pipe {
             access,
             shared,
             non_blocking: core::sync::atomic::AtomicBool::new(nonblocking),
+            append: core::sync::atomic::AtomicBool::new(flags & O_APPEND != 0),
             named,
             initial_writer_generation,
         };
-        endpoint.shared.open_wait.notify_all();
+        if !is_pipe {
+            endpoint.shared.open_wait.notify_all();
+        }
         if let Some(generation) = wait_generation {
+            let task = task.expect("named FIFO partner rendezvous requires a user task");
             endpoint.wait_for_partner(task, generation)?;
+        }
+        // Mirror Linux fs/open.c do_dentry_open(): reject O_DIRECT after
+        // fifo_open completes, letting endpoint Drop roll back counts.
+        if flags & O_DIRECT != 0 {
+            return Err(StarryError::InvalidInput);
         }
         Ok(endpoint)
     }

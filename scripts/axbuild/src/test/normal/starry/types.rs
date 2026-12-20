@@ -51,8 +51,6 @@ pub(crate) struct StarryQemuCase {
     pub(crate) build_group: String,
     pub(crate) build_config_path: PathBuf,
     pub(crate) build_input: crate::build::ConfigInput<crate::starry::config::StarryConfig>,
-    pub(crate) standalone: bool,
-    pub(crate) external_kernel: Option<String>,
 }
 
 impl qemu_test::BuildConfigRef for StarryQemuCase {
@@ -75,7 +73,6 @@ pub(crate) struct PreparedStarryQemuCase {
     pub(crate) rootfs_path: PathBuf,
     pub(crate) requirements: StarryQemuCaseRequirements,
     pub(crate) diskless_host_initramfs: bool,
-    pub(crate) external_kernel: Option<String>,
 }
 
 impl qemu_test::BuildConfigRef for PreparedStarryQemuCase {
