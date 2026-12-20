@@ -527,6 +527,66 @@ static void test_hardlink_inode_identity(const char *dir)
     require(rmdir(hl_dir) == 0, "rmdir hardlink dir");
 }
 
+static void test_rmdir_delete_self_clears_isdir(const char *dir)
+{
+    char target_dir[256];
+    snprintf(target_dir, sizeof(target_dir), "%s/rmdir_self", dir);
+
+    require(mkdir(target_dir, 0755) == 0, "mkdir rmdir_self");
+
+    int parent_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int self_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(parent_fd >= 0 && self_fd >= 0, "inotify_init1 for rmdir IN_DELETE_SELF test");
+
+    long wd_parent = raw_inotify_add_watch(parent_fd, dir, IN_DELETE);
+    long wd_self = raw_inotify_add_watch(self_fd, target_dir, IN_DELETE_SELF);
+    require(wd_parent >= 0 && wd_self >= 0, "add parent and self directory watches");
+
+    require(rmdir(target_dir) == 0, "rmdir rmdir_self");
+
+    /* Parent directory watch keeps IN_ISDIR on IN_DELETE. */
+    read_expected_event(parent_fd, (int)wd_parent, IN_DELETE | IN_ISDIR, "rmdir_self",
+                        "parent dir watch receives IN_DELETE | IN_ISDIR on rmdir");
+
+    /* Self directory watch must NOT include IN_ISDIR on IN_DELETE_SELF, followed by IN_IGNORED. */
+    alignas(struct inotify_event) char buf[512];
+    int step = 0;
+    for (;;) {
+        errno = 0;
+        ssize_t n = read(self_fd, buf, sizeof(buf));
+        if (n == -1 && errno == EAGAIN) {
+            break;
+        }
+        require(n >= (ssize_t)sizeof(struct inotify_event), "read rmdir self events");
+        ssize_t off = 0;
+        while (off < n) {
+            struct inotify_event *ev = (struct inotify_event *)(buf + off);
+            require(ev->wd == (int)wd_self, "rmdir self event wd matches");
+            require(ev->len == 0, "rmdir self event has no filename");
+            if (step == 0) {
+                require((ev->mask & (IN_DELETE_SELF | IN_ISDIR)) == IN_DELETE_SELF,
+                        "rmdir IN_DELETE_SELF must not include IN_ISDIR");
+                require(ev->mask == IN_DELETE_SELF, "rmdir first event is exact IN_DELETE_SELF");
+                step = 1;
+            } else if (step == 1) {
+                require(ev->mask == IN_IGNORED, "rmdir second event is IN_IGNORED");
+                step = 2;
+            } else {
+                require(0, "unexpected extra event on rmdir self watch");
+            }
+            off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
+        }
+    }
+    require(step == 2, "rmdir self watch emitted IN_DELETE_SELF followed by IN_IGNORED");
+
+    errno = 0;
+    require(inotify_rm_watch(self_fd, (int)wd_self) == -1 && errno == EINVAL,
+            "removed rmdir self watch returns EINVAL");
+
+    require(close(parent_fd) == 0, "close rmdir parent inotify fd");
+    require(close(self_fd) == 0, "close rmdir self inotify fd");
+}
+
 int main(void)
 {
     const char *dir = "/tmp/starry_bugfix_inotify_add_watch";
@@ -537,6 +597,7 @@ int main(void)
     test_excl_unlink(dir);
     test_may_read_permission(dir);
     test_hardlink_inode_identity(dir);
+    test_rmdir_delete_self_clears_isdir(dir);
 
     require(rmdir(dir) == 0, "rmdir /tmp/starry_bugfix_inotify_add_watch");
     printf("PASS: bugfix-inotify-add-watch\n");

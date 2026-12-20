@@ -233,7 +233,8 @@ impl Inotify {
                     && watch.inode == removed.inode
                     && watch.mask & IN_DELETE_SELF != 0
                 {
-                    Some((*wd, IN_DELETE_SELF | dir_mask, None, watch.oneshot))
+                    // Linux inotify_handle_inode_event() clears IN_ISDIR on IN_DELETE_SELF.
+                    Some((*wd, IN_DELETE_SELF, None, watch.oneshot))
                 } else if let Some((parent_inode, name)) = parent
                     && watch.inode == parent_inode
                     && watch.mask & IN_DELETE != 0
