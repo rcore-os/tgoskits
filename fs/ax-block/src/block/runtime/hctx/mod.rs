@@ -108,6 +108,7 @@ struct HctxState {
     activation: AtomicU8,
     activation_notification: Arc<dyn BlockNotification>,
     prepared_queue: RawSpinLock<Option<Box<dyn HardwareQueue>>>,
+    retained_queue: RawSpinLock<Option<Box<dyn HardwareQueue>>>,
 }
 
 #[cfg(test)]
@@ -132,6 +133,7 @@ impl HctxState {
             activation: AtomicU8::new(HCTX_ACTIVE),
             activation_notification: ops.notification(),
             prepared_queue: RawSpinLock::new(None),
+            retained_queue: RawSpinLock::new(None),
         }
     }
 }
@@ -187,6 +189,7 @@ impl Hctx {
             activation: AtomicU8::new(HCTX_PREPARED),
             activation_notification,
             prepared_queue: RawSpinLock::new(None),
+            retained_queue: RawSpinLock::new(None),
         });
         let hctx = Arc::new(Self {
             id: info.id,
@@ -741,7 +744,7 @@ fn run_hctx(
             "quarantining block queue {} after shutdown failed: {error:?}",
             queue.id(),
         );
-        core::mem::forget(queue);
+        *state.retained_queue.lock_irqsave() = Some(queue);
     } else {
         drop(queue);
     }

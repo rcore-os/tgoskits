@@ -152,6 +152,102 @@ struct QueueTeardownController {
     shutdown_queue: Option<Box<dyn HardwareQueue>>,
 }
 
+struct RetryShutdownController {
+    queue: Option<Box<dyn HardwareQueue>>,
+    log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    attempts: usize,
+}
+
+struct TerminalShutdownFailureController {
+    queue: Option<Box<dyn HardwareQueue>>,
+    log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl Drop for RetryShutdownController {
+    fn drop(&mut self) {
+        self.log.lock().unwrap().push("controller_drop");
+    }
+}
+
+impl DriverGeneric for RetryShutdownController {
+    fn name(&self) -> &str {
+        "retry-shutdown-controller"
+    }
+}
+
+impl BlockController for RetryShutdownController {
+    fn device_info(&self) -> DeviceInfo {
+        test_queue_info().device
+    }
+
+    fn max_io_queues(&self) -> usize {
+        1
+    }
+
+    fn advance(&mut self, event: ControllerEvent) -> Result<ControllerUpdate, BlkError> {
+        match event {
+            ControllerEvent::Start { .. } => Ok(ControllerUpdate::with_resources(
+                ControllerState::Ready,
+                vec![self.queue.take().ok_or(BlkError::Io)?],
+                Vec::new(),
+            )),
+            ControllerEvent::QuiesceIrqs => {
+                self.log.lock().unwrap().push("controller_quiesce");
+                Ok(ControllerUpdate::state(ControllerState::Ready))
+            }
+            ControllerEvent::Shutdown => {
+                self.attempts += 1;
+                if self.attempts == 1 {
+                    self.log
+                        .lock()
+                        .unwrap()
+                        .push("controller_shutdown_unconfirmed");
+                    Ok(ControllerUpdate::state(ControllerState::Ready))
+                } else {
+                    self.log.lock().unwrap().push("controller_shutdown");
+                    Ok(ControllerUpdate::state(ControllerState::Shutdown))
+                }
+            }
+            _ => Ok(ControllerUpdate::state(ControllerState::Ready)),
+        }
+    }
+}
+
+impl Drop for TerminalShutdownFailureController {
+    fn drop(&mut self) {
+        self.log.lock().unwrap().push("controller_drop");
+    }
+}
+
+impl DriverGeneric for TerminalShutdownFailureController {
+    fn name(&self) -> &str {
+        "terminal-shutdown-failure-controller"
+    }
+}
+
+impl BlockController for TerminalShutdownFailureController {
+    fn device_info(&self) -> DeviceInfo {
+        test_queue_info().device
+    }
+
+    fn max_io_queues(&self) -> usize {
+        1
+    }
+
+    fn advance(&mut self, event: ControllerEvent) -> Result<ControllerUpdate, BlkError> {
+        match event {
+            ControllerEvent::Start { .. } => Ok(ControllerUpdate::with_resources(
+                ControllerState::Ready,
+                vec![self.queue.take().ok_or(BlkError::Io)?],
+                Vec::new(),
+            )),
+            ControllerEvent::QuiesceIrqs => Ok(ControllerUpdate::state(ControllerState::Ready)),
+            ControllerEvent::Shutdown => Err(BlkError::Io),
+            _ => Ok(ControllerUpdate::state(ControllerState::Ready)),
+        }
+    }
+}
+
 impl DriverGeneric for QueueTeardownController {
     fn name(&self) -> &str {
         "queue-teardown-controller"
@@ -211,6 +307,8 @@ fn group_teardown_wakes_every_concurrent_waiter() {
         members: Vec::new(),
         teardown_state: AtomicU8::new(GROUP_STOPPING),
         teardown_waiters: TaskWaiters::new(),
+        retained: RawSpinLock::new(None),
+        drop_shutdown_skipped: AtomicBool::new(false),
     });
     let (completed_tx, completed_rx) = mpsc::channel();
     let waiters = (0..2)
@@ -681,12 +779,93 @@ fn group_queue_shutdown_failure_is_reported_and_quarantined() {
         !failed_dropped,
         "one failed member must not prevent the group from quarantining its queue"
     );
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| **entry == "group_controller_drop")
+            .count(),
+        1,
+        "only the trailing healthy group may release its controller; the failed group must stay \
+         retained"
+    );
     assert!(!log.lock().unwrap().contains(&"failed_group_queue_drop"));
     assert!(
         successful_member.upgrade().is_none(),
         "one failed queue must not leak successful group members"
     );
     assert!(trailing_member.upgrade().is_none());
+}
+
+#[test]
+fn unconfirmed_controller_shutdown_keeps_owners_for_retry() {
+    crate::os::task::install_test_runtime_ops();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let handle = DeviceRef::start(RdifBlockDevice::new_with_irqs(
+        "retry-shutdown",
+        [],
+        Box::new(RetryShutdownController {
+            queue: Some(Box::new(DropTrackedQueue::startable(
+                0,
+                "queue_drop",
+                Arc::clone(&log),
+            ))),
+            log: Arc::clone(&log),
+            attempts: 0,
+        }),
+    ))
+    .unwrap();
+
+    assert_eq!(handle.inner.shutdown_result(), Err(BlockError::Io));
+    {
+        let events = log.lock().unwrap();
+        assert!(events.contains(&"controller_shutdown_unconfirmed"));
+        assert!(!events.contains(&"queue_drop"));
+        assert!(!events.contains(&"controller_drop"));
+    }
+    assert_eq!(handle.inner.shutdown_result(), Ok(0));
+    let events = log.lock().unwrap();
+    let unconfirmed = log_position(&events, "controller_shutdown_unconfirmed");
+    let confirmed = log_position(&events, "controller_shutdown");
+    let queue = log_position(&events, "queue_drop");
+    let controller = log_position(&events, "controller_drop");
+    assert!(unconfirmed < confirmed);
+    assert!(confirmed < queue);
+    assert!(queue < controller);
+    assert!(!handle.inner.has_retained_resources());
+}
+
+#[test]
+fn terminal_controller_shutdown_failure_retains_controller_and_queue() {
+    crate::os::task::install_test_runtime_ops();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let handle = DeviceRef::start(RdifBlockDevice::new_with_irqs(
+        "terminal-shutdown-failure",
+        [],
+        Box::new(TerminalShutdownFailureController {
+            queue: Some(Box::new(DropTrackedQueue::startable(
+                0,
+                "terminal_queue_drop",
+                Arc::clone(&log),
+            ))),
+            log: Arc::clone(&log),
+        }),
+    ))
+    .unwrap();
+
+    assert_eq!(handle.inner.shutdown_result(), Err(BlockError::Io));
+    assert_eq!(handle.inner.shutdown_result(), Err(BlockError::Io));
+    assert!(handle.inner.has_retained_resources());
+    drop(handle);
+    let events = log.lock().unwrap();
+    assert!(
+        !events.contains(&"terminal_queue_drop"),
+        "a queue behind an unconfirmed controller stop must stay retained"
+    );
+    assert!(
+        !events.contains(&"controller_drop"),
+        "an unconfirmed controller must stay retained"
+    );
 }
 
 #[test]
@@ -773,11 +952,14 @@ fn rejected_shutdown_update_keeps_emitted_queue_quarantined() {
     .unwrap();
 
     let result = handle.inner.shutdown_result();
-    let detached_count = handle.inner.detached_queues.lock_irqsave().len();
+    let retained = handle.inner.has_retained_resources();
     let queue_dropped = log.lock().unwrap().contains(&"shutdown_update_queue_drop");
     drop(handle);
     assert_eq!(result, Err(BlockError::Io));
-    assert_eq!(detached_count, 1);
+    assert!(
+        retained,
+        "the rejected queue must move into retained ownership"
+    );
     assert!(
         !queue_dropped,
         "a queue rejected during shutdown installation must remain quarantined"
@@ -861,6 +1043,8 @@ fn failed_terminal_teardown_quarantines_group_controller() {
         members: Vec::new(),
         teardown_state: AtomicU8::new(GROUP_RUNNING),
         teardown_waiters: TaskWaiters::new(),
+        retained: RawSpinLock::new(None),
+        drop_shutdown_skipped: AtomicBool::new(false),
     };
 
     drop(group);

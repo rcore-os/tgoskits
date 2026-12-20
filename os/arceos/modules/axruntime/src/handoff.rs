@@ -2,10 +2,16 @@
 //!
 //! Firmware context and target entry validation remain owned by someboot.
 
-/// Checks whether this CPU and the bound devices support terminal handoff.
-/// Call while the old system can still reject the transition. The actual
-/// shutdown must still drain requests and confirm device quiescence.
+/// Checks the static prerequisites for terminal handoff: one runtime CPU, no
+/// bound device that cannot shut down, supported block runtime, and no user
+/// address-space feature. Call while the old system can still reject the
+/// transition. This precheck does not replace the final drain, IRQ
+/// synchronization, controller stop or queue termination performed by
+/// `enter()`.
 pub fn supported() -> bool {
+    if cfg!(feature = "uspace") {
+        return false;
+    }
     #[cfg(feature = "fs")]
     if !ax_block::block::runtime::BlockRuntime::handoff_supported() {
         return false;
@@ -31,7 +37,7 @@ pub fn supported() -> bool {
 /// state and interrupt mask, as required by its calling convention. A kernel
 /// that has replaced that execution context must not return to this caller.
 pub unsafe fn enter(enter: impl FnOnce(ax_hal::boot::ExecutionSnapshot)) -> ! {
-    if cfg!(feature = "uspace") || !supported() {
+    if !supported() {
         reset_with_error("unsupported runtime handoff configuration");
     }
 
