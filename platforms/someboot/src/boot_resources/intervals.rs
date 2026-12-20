@@ -187,6 +187,9 @@ impl BootResourceArena {
 
     /// Retires the original reservation, including any retained prefix.
     ///
+    /// Retiring consumes the live slot. Repeated calls, or calls for a range
+    /// that is no longer a live allocation, return `InvalidSnapshot`.
+    ///
     /// # Safety
     /// The caller must be the unique owner of this inherited allocation, with
     /// no remaining archive borrows. Any pages outside the arena must already
@@ -241,6 +244,10 @@ mod tests {
         // SAFETY: the test has no mappings or byte borrows of the inherited range.
         unsafe { arenas.retire_transferred(b) }.unwrap();
         assert_eq!(
+            unsafe { arenas.retire_transferred(b) },
+            Err(ResourceError::InvalidSnapshot)
+        );
+        assert_eq!(
             arenas.transferable_tail(b),
             Err(ResourceError::InvalidSnapshot)
         );
@@ -294,9 +301,16 @@ mod tests {
         // SAFETY: this metadata-only transfer has no active byte borrows.
         unsafe { arenas.retire_transferred(crossing.range) }.unwrap();
         assert_eq!(
+            unsafe { arenas.retire_transferred(crossing.range) },
+            Err(ResourceError::InvalidSnapshot)
+        );
+        assert_eq!(
+            arenas.transferable_tail(crossing.range),
+            Err(ResourceError::InvalidSnapshot)
+        );
+        assert_eq!(
             arenas.allocate(ResourceId(1), 1, 1).unwrap().0,
             smaller.range
         );
-        assert!(arenas.transferable_tail(crossing.range).is_err());
     }
 }

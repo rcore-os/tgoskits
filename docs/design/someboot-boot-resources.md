@@ -169,11 +169,15 @@ sequenceDiagram
 
 [`boot_payload::Initramfs`](../../platforms/someboot/src/boot_payload/mod.rs) 是不可复制的归档句柄，`bytes()` 的借用受其寿命约束。主核入口把句柄移交给 [somehal 的归档模块](../../platforms/somehal/src/host_initramfs.rs)。解包及符号表复制完成后，`finish(self)` 消耗句柄。设备树只提供字节范围，只有原先空闲且完全落在归档内的整页可以归还；已有保留区和不完整的边界页保持保留。
 
-对继承的归档，`BootResourceArena::transferable_tail()` 在不释放原分配记录的前提下，找出超出接收方保留容量的尾页。若整个分配仍在资源池内，可直接退还给资源池。否则，运行时持有一次性 `InitramfsReclaim`，在资源池锁外通过 `add_boot_memory()` 交给普通分配器。只有分配器返回非零管理量，`complete()` 才退役原分配并记录归还。分配器报错、空间不足以容纳元数据或句柄被丢弃时，原分配仍然有效。
+对继承的归档，`BootResourceArena::transferable_tail()` 在不释放原分配记录的前提下，找出超出接收方保留容量的尾页。归档页移交明确区分三种状态：待移交只由唯一的 `InitramfsReclaim` 凭证表示，凭证尚未提交时不算已移交且 `reclaimed_initramfs()` 返回 `None`；分配器返回非零管理量后，`complete(self, managed)` 一次性消费凭证、退役原资源池分配并记录包含区间与管理量的已移交回执；分配器返回 `Ok(None)` 或错误时，`retain(self)` 一次性消费凭证并记录独立的拒收保留终态，原资源池分配保持存活且不退役，公开回执仍为 `None`。`from_pages` 的 `archive_tail` 错误路径记录保留终态并保持原分配存活；整段分配留在资源池的 `Ok(None)` 路径退役原槽位并记录保留终态，退役失败改为记录诊断日志和保留终态而不 panic。丢弃未提交凭证也会记录保留终态，类型上的 `#[must_use]` 提示调用方显式提交或保留。
+
+该启动路径 `release_archive_pages()` 只尝试一次，拒收后本阶段不再重试，也不从存活资源池记录重建待移交凭证。保留原资源池记录用于追踪当前阶段尚未转移的归属、阻止区间被复用，并在后续作为存活分配进入下一次交接；它不是本阶段的重试凭证。分配器拒绝、空间不足以容纳元数据或归档尾页查询失败时，日志继续给出 `host initramfs pages retained` 的具体原因。
 
 平台启动内存列表完成后保持不可变。`plan_archive()` 标记的 `ReclaimableInitramfs` 页在 LoongArch 交接记录中编码为 `BOOT_DATA`。axloader 把归还凭据中的完整物理区间交给 `project_memory_map()`，由 `BootMap` 检查原归档范围和 `BOOT_DATA` 归属，再将已归还的页标为 `FREE`。凭据另记扣除元数据和对齐填充后的分配器管理量。该数值只证明分配器接纳了容量，不能代替重新分配和读写验证。
 
 现有 LoongArch smoke 从运行时 `axloader_memory` 记录取得两级 loader 的 EFI 实际镜像范围，以最后一次冷启动记录划分生命周期，不依赖早期内存图打印。它临时生成 1 MiB 归档夹具，独立 helloworld 目标使用普通 `alloc_pages` 从回收的旧镜像、资源池和消费完成的归档中取得页面，写满一页并读回，输出 `HANDOFF_MEMORY_RECLAIM_PASSED` 与 `HANDOFF_INITRAMFS_RECLAIM_PASSED`。组件验证覆盖任意顺序释放、容量失败、代际拒绝、版本拒绝、页边界与区间裁剪；页表验证包含四帧根表和巨大叶映射。A/B 文件与目标必须一起重建至 v4，持久 OTA 状态格式不变。
+
+验证边界需要分开记录：隔离的 buddy-slab 分配器测试只证明 `add_compact_region` 接纳区间后能重新分配和复用，不证明真实启动交接；QEMU axloader 交接用例证明该虚拟平台上的真实接管、资源池与归档回收及页面写读路径；EFI 固件路径目前尚未通过，隔离分配器结果和 QEMU 交接结果都不能标为 EFI 固件验证。
 
 ### 4.4 交接前后的内存分布
 

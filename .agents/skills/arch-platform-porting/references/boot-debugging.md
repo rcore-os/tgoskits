@@ -306,7 +306,7 @@ RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇
 
 启动主核直接从固件枚举 CPU，将每核区域的物理区间和数量保存在 `BootCell` 中。命令行、内存图、启动页表和固件载荷同样由启动主核写入，读取方开始并发访问后保持只读。平台入口取得同步前的资源池和早期控制台，运行时的分配和控制台访问由 `somehal` 持有同步状态。
 
-排查外部初始内存文件系统归还时，先区分 `mem::complete_boot_takeover()` 在分配器初始化前释放的旧阶段内存和解包后的归档页。归档页由 `InitramfsReclaim` 持有，分配器返回非零管理量后才提交归还凭据。若日志显示 `host initramfs pages retained`，检查保留容量、分配记录和分配器错误，不要把这些页再次加入堆。`host initramfs reclaimed` 记录管理量与转移区间大小；要证明页面已经重新分配并可写，检查独立交接用例的 `HANDOFF_INITRAMFS_RECLAIM_PASSED`。
+排查外部初始内存文件系统归还时，先区分 `mem::complete_boot_takeover()` 在分配器初始化前释放的旧阶段内存和解包后的归档页。归档页移交有三种明确状态：待移交只由唯一的 `InitramfsReclaim` 凭证持有，尚未提交时 `reclaimed_initramfs()` 返回 `None`；分配器返回非零管理量后，`complete()` 一次性消费凭证、退役原资源池分配并记录区间与管理量回执；分配器返回 `Ok(None)` 或错误时，`retain()` 或丢弃凭证记录独立的保留终态，原资源池分配保持存活且不退役，公开回执仍为 `None`。该启动阶段只尝试一次，不重试，也没有从存活资源池记录重建凭证的入口；保留记录用于追踪归属、阻止复用并作为存活分配进入下一次交接，不是重试凭证。`from_pages` 的 `archive_tail` 失败和整段留在资源池的路径也记录保留终态。若日志显示 `host initramfs pages retained`，检查保留容量、分配记录和分配器错误，不要把这些页再次加入堆。`host initramfs reclaimed` 记录管理量与转移区间大小。验证边界必须区分：隔离的 buddy-slab 分配器测试只证明分配器接纳后能重新分配和复用；QEMU axloader 交接用例的 `HANDOFF_INITRAMFS_RECLAIM_PASSED` 证明该 QEMU 路径的真实接管和写读；EFI 固件路径尚未通过，这两类结果都不能标为 EFI 固件验证。
 
 主核跳转到 `__someboot_main` 后，`somehal` 使用预留区域直接调用 `ax_percpu::initialize_layout()`，随后 someboot 冻结逐处理器数量和启动记录。在启动任何次核前，主核补齐 `PerCpuMeta` 的页表根并清理对应记录的缓存。次核读取物理启动记录并开启分页，从 `__someboot_secondary` 进入 somehal 的握手，再绑定逐处理器区域和内核页表。
 
@@ -1075,10 +1075,16 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   固件 Runtime、系统表及仍可达配置表、ACPI、MMIO、当前镜像及未消费载荷继续保留。
   EFI 配置表仍指向共享记录，不能因接收方已经复制就释放它。
 - `take_initramfs_range` 返回不可复制的 `Initramfs`，`bytes()` 借用结束后才能 `finish`。
-  分配完全留在资源池时可直接退役。否则通过 `add_boot_memory()` 归还池外完整页，分配器接纳后才退役原分配并提交凭据。
+  `finish()` 产生唯一待移交凭证 `InitramfsReclaim`。整段分配完全留在资源池时退役槽位并记录保留终态；
+  否则通过 `add_boot_memory()` 归还池外完整页。分配器返回非零管理量时 `complete()` 退役原分配并
+  记录已移交回执；返回 `Ok(None)` 或错误时调用 `retain()` 消费凭证并记录拒收保留终态，原分配
+  保持存活且本阶段不再重试。丢弃凭证也记录保留终态。保留的资源池记录用于追踪和阻止复用，
+  作为存活分配进入下一次交接，不是重试凭证。
   平台 map 冻结后不变；下一次交接只接受启动时归档范围内已归还给普通分配器的完整页。
   验收必须实际从旧镜像、
   资源池和已消费归档取得普通页并写读；分别记录原始回收字节和扣除 allocator 元数据后的管理量。
+  隔离的 buddy-slab 分配器测试只证明分配器复用；QEMU axloader 交接用例证明该虚拟平台的真实接管路径；
+  EFI 固件路径尚未通过，不能把前两类结果当作 EFI 固件验证。
 - x86 ELF 使用共同的 `HandoffSpec`。axloader 通过 `someboot::boot_resources::reserve`
   取得目标镜像的固件页，并把独占守卫交给 someboot 的 `PreparedHandoff`。
   someboot 发布 LoadOptions 和 Linux LoadFile2，axloader

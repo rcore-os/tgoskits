@@ -71,6 +71,11 @@ impl Initramfs {
     }
 }
 /// One-shot transfer of complete archive pages to the general allocator.
+///
+/// The value is the unique pending credential. Call [`Self::complete`] once
+/// the allocator accepts the range, or [`Self::retain`] when the allocator
+/// declines it. The boot stage does not retry a retained transfer.
+#[must_use = "call complete() after allocator acceptance or retain() to record terminal retention"]
 #[derive(Debug)]
 pub struct InitramfsReclaim {
     #[cfg(not(any(test, feature = "host-test")))]
@@ -104,6 +109,18 @@ impl InitramfsReclaim {
                 // SAFETY: forwarded from the caller's successful transfer proof.
                 unsafe { self.inner.complete(managed) };
             }
+        }
+    }
+    /// Consumes the pending credential after the allocator declined the range.
+    ///
+    /// Any inherited resource-pool allocation stays live as an ownership
+    /// record rather than a retry credential, and this boot stage does not
+    /// retry the transfer. The terminal retained state is recorded with no
+    /// public reclaimed receipt.
+    pub fn retain(self) {
+        cfg_select! {
+            any(test, feature = "host-test") => match self.unavailable {},
+            _ => self.inner.retain(),
         }
     }
 }

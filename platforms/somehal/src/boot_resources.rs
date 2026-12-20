@@ -109,13 +109,24 @@ pub(crate) fn archive_tail(range: PhysicalRange) -> Result<Option<PhysicalRange>
     }
 }
 
+/// Retires the inherited archive allocation after an accepted transfer or
+/// when the whole allocation stays in the resource arena.
+///
+/// A missing archive slot is returned as an error instead of panicking. Once
+/// retired, the slot is gone, so a repeated call returns `Err` and cannot
+/// release the same inherited range twice.
+///
 /// # Safety
 /// The unique archive owner must have ended its borrows and transferred any
 /// tail returned by `archive_tail` before releasing the retained prefix.
-pub(crate) unsafe fn retire_archive(range: PhysicalRange) {
-    if let Some(arena) = ARENA.lock_irqsave().as_mut() {
-        // SAFETY: only the unique archive owner can retire this inherited slot.
-        // The installed pool and its capacities never change after boot.
-        unsafe { arena.retire_transferred(range) }.expect("live inherited archive slot");
+pub(crate) unsafe fn retire_archive(range: PhysicalRange) -> Result<(), ResourceError> {
+    let mut pool = ARENA.lock_irqsave();
+    match pool.as_mut() {
+        Some(arena) => {
+            // SAFETY: only the unique archive owner can retire this inherited slot.
+            // The installed pool and its capacities never change after boot.
+            unsafe { arena.retire_transferred(range) }
+        }
+        None => Ok(()),
     }
 }

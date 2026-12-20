@@ -403,6 +403,12 @@ pub(super) fn init(bootargs: Option<&str>) {
     info!("host root selected: {kind:?}");
 }
 
+/// Attempts archive page reclamation once during boot.
+///
+/// Allocator acceptance commits the transfer by consuming the pending
+/// credential. Rejection records a terminal retained state instead of
+/// retrying; the inherited resource-pool record stays live as ownership
+/// traceability and is not a retry credential for this stage.
 fn release_archive_pages(archive: ax_hal::boot::Initramfs) {
     let Some(reclaim) = archive.finish() else {
         return;
@@ -415,8 +421,14 @@ fn release_archive_pages(archive: ax_hal::boot::Initramfs) {
             // SAFETY: compact insertion accepted this exact section above.
             unsafe { reclaim.complete(managed) };
         }
-        Ok(None) => warn!("host initramfs pages retained: compact allocator metadata does not fit"),
-        Err(error) => warn!("host initramfs pages retained: {error}"),
+        Ok(None) => {
+            warn!("host initramfs pages retained: compact allocator metadata does not fit");
+            reclaim.retain();
+        }
+        Err(error) => {
+            warn!("host initramfs pages retained: {error}");
+            reclaim.retain();
+        }
     }
 }
 
