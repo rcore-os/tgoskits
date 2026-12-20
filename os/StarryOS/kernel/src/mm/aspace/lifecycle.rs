@@ -23,7 +23,8 @@ use ax_memory_addr::{PhysAddr, VirtAddr};
 use ax_runtime::{hal::trap::PageFaultFlags, task::sync::WaitQueue};
 
 use super::{
-    AddrSpace, FaultResult, PageFaultApplyOutcome, PageFaultPlan, TransparentHugePageMode,
+    AddrSpace, FaultPteSnapshot, FaultResult, PageFaultApplyOutcome, PageFaultPlan,
+    TransparentHugePageMode,
 };
 use crate::sync::{Mutex, RawSpinLock};
 
@@ -1079,34 +1080,55 @@ impl MmPin {
         self.resolve_page_fault_plan(plan, vaddr)
     }
 
-    fn resolve_page_fault_plan(&self, plan: PageFaultPlan, vaddr: VirtAddr) -> FaultResult {
+    fn finish_page_fault_prepare_error_with(
+        &self,
+        plan: &PageFaultPlan,
+        base_epoch: VmEpoch,
+        range_start: VirtAddr,
+        preimage: FaultPteSnapshot,
+        error: super::FaultPrepareError,
+        report: impl FnOnce(&PageFaultPlan, &crate::StarryError),
+    ) -> FaultResult {
+        let stale = {
+            let aspace = self.0.aspace.lock();
+            aspace.vm_epoch() != base_epoch || !preimage.matches(range_start, &aspace.pt)
+        };
+        if stale {
+            trace!(
+                "retrying stale page fault preparation for {:?} (epoch={base_epoch:?})",
+                plan.vaddr,
+            );
+            return FaultResult::Retry;
+        }
+        AddrSpace::finish_fault_prepare_error_with(plan, error, report)
+    }
+
+    fn resolve_page_fault_plan(&self, mut plan: PageFaultPlan, vaddr: VirtAddr) -> FaultResult {
         // Allocation, file I/O and page-cache reservation happen with no
         // address-space metadata lock held. The apply phase below rechecks the
         // exact VMA epoch and PTE preimage before publishing anything.
         let base_epoch = plan.base_epoch;
         let range_start = plan.range.start;
         let preimage = plan.preimage;
-        let prepared = match AddrSpace::prepare_page_fault_with_pin(plan, Some(self)) {
-            Ok(prepared) => prepared,
+        let prepared = match AddrSpace::prepare_page_fault_resources(&mut plan, Some(self)) {
+            Ok((materialization, map_deposit)) => super::PreparedPageFault {
+                plan,
+                materialization,
+                map_deposit,
+            },
             Err(error) => {
                 // A competing fault can retire the old COW owner before
                 // preparation looks it up. An error from that obsolete view
                 // must not become a signal against the replacement mapping or
                 // emit a spurious fault-preparation warning.
-                let stale = {
-                    let aspace = self.0.aspace.lock();
-                    aspace.vm_epoch() != base_epoch
-                        || !preimage.matches(range_start, &aspace.pt)
-                };
-                if stale {
-                    trace!(
-                        "retrying stale page fault preparation for {vaddr:?} (epoch={base_epoch:?}): {:?}",
-                        error.result,
-                    );
-                    return FaultResult::Retry;
-                }
-                error.emit_warning();
-                return error.into_fault_result();
+                return self.finish_page_fault_prepare_error_with(
+                    &plan,
+                    base_epoch,
+                    range_start,
+                    preimage,
+                    error,
+                    AddrSpace::report_fault_prepare_warning,
+                );
             }
         };
         let mut attempt = prepared.into_apply_attempt();
@@ -1919,31 +1941,38 @@ mod tests {
             .plan_page_fault(start, write, pin.0.transparent_huge_page_mode())
             .ok()
             .unwrap();
+        let stale_for_error_check = pin
+            .lock()
+            .plan_page_fault(start, write, pin.0.transparent_huge_page_mode())
+            .ok()
+            .unwrap();
         assert!(matches!(
             pin.handle_page_fault_result(start, write),
             FaultResult::Handled
         ));
         let current = pin.lock().pt.query(start).unwrap();
         assert!(current.1.contains(MappingFlags::WRITE));
-        let warnings_before = super::super::page_fault_prepare_warning_count_for_test();
         let result = pin.resolve_page_fault_plan(stale, start);
         assert!(
             matches!(result, FaultResult::Retry),
             "stale COW result: {result:?}"
         );
-        assert_eq!(
-            super::super::page_fault_prepare_warning_count_for_test(),
-            warnings_before
-        );
         assert_eq!(pin.lock().pt.query(start).unwrap(), current);
+        let report_count = core::cell::Cell::new(0);
+        let error_result = pin.finish_page_fault_prepare_error_with(
+            &stale_for_error_check,
+            stale_for_error_check.base_epoch,
+            stale_for_error_check.range.start,
+            stale_for_error_check.preimage,
+            super::super::FaultPrepareError::Materialization(crate::StarryError::NoMemory),
+            |_, _| report_count.set(report_count.get() + 1),
+        );
+        assert_eq!(error_result, FaultResult::Retry);
+        assert_eq!(report_count.get(), 0);
         assert!(matches!(
             AddrSpace::prepare_page_fault(stale_for_sync),
             Err(FaultResult::Unmapped)
         ));
-        assert_eq!(
-            super::super::page_fault_prepare_warning_count_for_test(),
-            warnings_before + 1
-        );
 
         {
             let mut space = pin.lock();
@@ -1958,6 +1987,29 @@ mod tests {
                 )
                 .unwrap();
         }
+        let current_plan = pin
+            .lock()
+            .plan_page_fault(
+                start + 4096,
+                write,
+                pin.0.transparent_huge_page_mode(),
+            )
+            .ok()
+            .unwrap();
+        let report_count = core::cell::Cell::new(0);
+        let error_result = pin.finish_page_fault_prepare_error_with(
+            &current_plan,
+            current_plan.base_epoch,
+            current_plan.range.start,
+            current_plan.preimage,
+            super::super::FaultPrepareError::Materialization(crate::StarryError::NoMemory),
+            |_, cause| {
+                assert!(matches!(cause, crate::StarryError::NoMemory));
+                report_count.set(report_count.get() + 1);
+            },
+        );
+        assert_eq!(error_result, FaultResult::NoMemory);
+        assert_eq!(report_count.get(), 1);
         assert_eq!(
             pin.handle_page_fault_with_available_memory(start + 4096, write, 0),
             FaultResult::Handled
