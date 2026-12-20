@@ -12,26 +12,45 @@ use core::mem::size_of;
 use drm_kapi::types::DrmMm;
 
 #[repr(C)]
+/// Parameters and result state for scanning a DRM memory manager for free space.
 pub struct DrmMmScan {
+    /// Memory manager whose address space is being scanned.
     pub mm: *mut DrmMm,
+    /// Requested allocation size in bytes.
     pub size: u64,
+    /// Required power-of-two alignment in bytes.
     pub alignment: u64,
+    /// Mask used to align candidate starts, or zero when alignment is unrestricted.
     pub remainder_mask: u64,
+    /// Inclusive lower bound of the scan range in bytes.
     pub range_start: u64,
+    /// Exclusive upper bound of the scan range in bytes.
     pub range_end: u64,
+    /// Start address in bytes of the free range found by the scan.
     pub hit_start: u64,
+    /// End address in bytes of the free range found by the scan.
     pub hit_end: u64,
+    /// Color key that candidate nodes must match, or zero to ignore color.
     pub color: u64,
+    /// Placement policy applied to the scan.
     pub mode: DrmMmInsertMode,
 }
 
+/// Placement policy bitmask for DRM memory-manager allocations.
 pub type DrmMmInsertMode = u32;
+/// Choose the smallest hole that satisfies the allocation.
 pub const DRM_MM_INSERT_BEST: DrmMmInsertMode = 0;
+/// Prefer the lowest address in the selected range.
 pub const DRM_MM_INSERT_LOW: DrmMmInsertMode = 1;
+/// Prefer the highest address in the selected range.
 pub const DRM_MM_INSERT_HIGH: DrmMmInsertMode = 2;
+/// Allow evicting compatible nodes when no hole is available.
 pub const DRM_MM_INSERT_EVICT: DrmMmInsertMode = 3;
+/// Perform a single scanning pass instead of retrying after eviction.
 pub const DRM_MM_INSERT_ONCE: DrmMmInsertMode = 2147483648;
+/// Scan once from the highest address downward.
 pub const DRM_MM_INSERT_HIGHEST: DrmMmInsertMode = 2147483650;
+/// Scan once from the lowest address upward.
 pub const DRM_MM_INSERT_LOWEST: DrmMmInsertMode = 2147483649;
 
 const _: () = assert!(size_of::<DrmMmScan>() == 80);

@@ -198,7 +198,10 @@ impl TaskDeadlineNode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TaskDeadlineKind {
     /// Timeout for one generation of the thread park handshake.
-    ParkTimeout { park_generation: u64 },
+    ParkTimeout {
+        /// Generation of the thread park handshake guarded by this deadline.
+        park_generation: u64,
+    },
     /// CBS deadline miss or replenishment boundary.
     DeadlineCbs,
     /// GRUB inactive-bandwidth transition at zero lag.

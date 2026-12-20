@@ -74,10 +74,13 @@ static AXTEST_DISK_PROTECTED_REGIONS: OnceLock<Vec<(usize, Option<Vec<BlockRegio
 /// Root selected before publishing the first task's filesystem context.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RootKind {
+    /// Root is served by an in-memory filesystem.
     Memory,
+    /// Root is mounted from a physical block device.
     Block,
 }
 
+/// Returns the currently published root kind, or `None` before publication.
 pub fn root_kind() -> Option<RootKind> {
     match &*ROOT_STAGE.lock_irqsave() {
         RootStage::Uninitialized => None,
@@ -301,8 +304,13 @@ impl PreparedRoot {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AutomaticFilesystems {
     #[default]
+    /// Allow every registered block filesystem backend.
     All,
-    Only(BlockFilesystemType),
+    /// Restrict automatic selection to one filesystem backend.
+    Only(
+        /// The only block filesystem type eligible for automatic selection.
+        BlockFilesystemType,
+    ),
 }
 
 impl AutomaticFilesystems {
@@ -317,7 +325,9 @@ impl AutomaticFilesystems {
 /// Boot assembly policy supplied by the embedding OS.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RootInitPolicy {
+    /// Keep the memory root initially and prepare the block root later.
     pub defer: bool,
+    /// Filesystem backends eligible for implicit selection and automounting.
     pub automatic_filesystems: AutomaticFilesystems,
 }
 
@@ -333,10 +343,15 @@ pub fn prepare_block_root(bootargs: Option<&str>) -> axfs_ng_vfs::VfsResult<Prep
 
 /// A physical disk or partition that can be exposed by an OS device filesystem.
 pub struct BlockDeviceNode {
+    /// Path at which the OS should expose this device node.
     pub path: String,
+    /// Virtual filesystem device identifier for the node.
     pub device: axfs_ng_vfs::DeviceId,
+    /// Live handle to the underlying installed block device.
     pub handle: Arc<DeviceRef>,
+    /// Logical block range represented by this node.
     pub region: BlockRegion,
+    /// Validated volume descriptor for opening or mounting the region.
     pub descriptor: ax_block::VolumeDescriptor,
 }
 
@@ -480,7 +495,7 @@ fn prepare_root(
             .root_location(),
     )?;
     if action == RootAction::MountReadOnly {
-        context.root_dir().mountpoint().set_readonly(true);
+        context.root_dir().mountpoint().set_readonly(true)?;
     }
     mount_additional_partitions(context.root_dir(), &selected, selected_partition, automatic);
     for disk in &disks {
@@ -498,8 +513,16 @@ fn prepare_root(
 
 /// A RAM root prepared by the embedding runtime before disk discovery.
 pub enum BootMemory {
-    Empty(axfs_ng_vfs::Filesystem),
-    Archive(axfs_ng_vfs::Filesystem),
+    /// An empty in-memory root filesystem without unpacked initramfs content.
+    Empty(
+        /// The empty memory-backed filesystem.
+        axfs_ng_vfs::Filesystem,
+    ),
+    /// An in-memory root filesystem populated from initramfs archives.
+    Archive(
+        /// The populated memory-backed filesystem.
+        axfs_ng_vfs::Filesystem,
+    ),
 }
 
 impl BootMemory {
@@ -894,9 +917,9 @@ mod tests {
     use core::{any::Any, time::Duration};
 
     use axfs_ng_vfs::{
-        DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps, FileNode, Filesystem,
-        FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, Reference, RegularFileOps,
-        StatFs, VfsResult, WeakDirEntry,
+        DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, Filesystem, FilesystemOps,
+        Metadata, MetadataUpdate, NodeFlags, NodeOps, Reference, RegularFileOps, StatFs, VfsResult,
+        WeakDirEntry,
     };
     use rdif_block::DeviceInfo;
 
@@ -984,6 +1007,7 @@ mod tests {
     }
 
     struct ReadonlyFs {
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
         root: std::sync::OnceLock<DirEntry>,
         userdata_kind: Option<NodeType>,
         shutdown_name: Option<&'static str>,
@@ -1013,6 +1037,7 @@ mod tests {
             shutdown_log: Option<Arc<std::sync::Mutex<Vec<&'static str>>>>,
         ) -> Arc<Self> {
             let fs = Arc::new(Self {
+                domain: crate::filesystem_domain().clone(),
                 root: std::sync::OnceLock::new(),
                 userdata_kind,
                 shutdown_name,
@@ -1040,6 +1065,10 @@ mod tests {
     }
 
     impl FilesystemOps for ReadonlyFs {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
+
         fn name(&self) -> &str {
             "readonly-test"
         }
@@ -1128,7 +1157,11 @@ mod tests {
             Ok(0)
         }
 
-        fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        fn lookup_in(
+            &self,
+            _: axfs_ng_vfs::NamespaceAccess<'_>,
+            name: &axfs_ng_vfs::NameKey,
+        ) -> VfsResult<DirEntry> {
             let name = name.as_str();
             match name {
                 "." => self.this.upgrade().ok_or(VfsError::NotFound),
@@ -1166,7 +1199,7 @@ mod tests {
             }
         }
 
-        fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        fn namespace_mut_ops(&self) -> VfsResult<&dyn axfs_ng_vfs::NamespaceDirMutOps> {
             Err(VfsError::ReadOnlyFilesystem)
         }
     }

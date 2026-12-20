@@ -102,9 +102,15 @@ pub enum Event {
     /// A data transfer has completed.
     TransferComplete,
     /// One or more controller error bits are pending.
-    Error { raw_status: u32 },
+    Error {
+        /// Raw DW_mshc interrupt-status bits that reported the error.
+        raw_status: u32,
+    },
     /// Status bits are pending but do not map to a high-level event yet.
-    Other { raw_status: u32 },
+    Other {
+        /// Raw DW_mshc interrupt-status bits not mapped to a high-level event.
+        raw_status: u32,
+    },
 }
 
 mod host2;

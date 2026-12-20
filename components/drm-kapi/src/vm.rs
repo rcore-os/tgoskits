@@ -24,7 +24,9 @@ use crate::{
 /// are not architecture PTE encodings; the host maps them to its own policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VmapCacheMode {
+    /// Normal write-back cached mappings.
     WriteBack,
+    /// Uncached write-combining mappings for device memory.
     WriteCombine,
 }
 
@@ -65,6 +67,10 @@ pub const VM_MAP_PUT_PAGES: c_ulong = 0x0000_0200;
 /// Internal sentinel values used only to request generic vmap cache modes.
 /// They are not PTE values and must not be installed directly by a host.
 pub const PAGE_KERNEL: PgProt = PgProt { pgprot: 0 };
+/// Internal [`PgProt`] sentinel requesting [`VmapCacheMode::WriteCombine`].
+///
+/// The value is a KAPI cache-mode selector, not an architecture PTE encoding,
+/// and must not be installed directly into hardware page tables.
 pub const PAGE_KERNEL_WC: PgProt = PgProt { pgprot: 1 };
 
 #[derive(Clone, Copy)]

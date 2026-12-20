@@ -1,3 +1,5 @@
+//! Input device driver interface and evdev-compatible event descriptors.
+
 #![no_std]
 
 extern crate alloc;

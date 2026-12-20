@@ -13,6 +13,7 @@ on:
     paths:
       - ".cargo/**"
       - "container/**"
+      - ".github/actions/build-docs/**"
       - ".github/actions/publish-container/action.yml"
       - ".github/actions/ci-plan/**"
       - ".github/actions/ci-result/**"
@@ -24,6 +25,7 @@ on:
       - ".github/workflows/axvisor-nightly.yml"
       - ".github/workflows/benchmarks.yml"
       - ".github/workflows/docs.yml"
+      - ".github/workflows/docs-pr.yml"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -84,6 +86,7 @@ jobs:
     outputs:
       should_run: ${{ steps.route.outputs.should_run }}
       since_ref: ${{ steps.since.outputs.since_ref }}
+      save_cache: ${{ steps.since.outputs.save_cache }}
       static_matrix: ${{ steps.matrix.outputs.static_matrix }}
       static_required: ${{ steps.matrix.outputs.static_required }}
       workspace_matrix: ${{ steps.matrix.outputs.workspace_matrix }}
@@ -309,23 +312,6 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Validate CI configuration
-        if: steps.route.outputs.should_run == 'true'
-        run: |
-          set -euo pipefail
-          uv run --python 3.13 --no-project python3 scripts/test/check_ci_routing.py
-          test_log="$RUNNER_TEMP/ci-tests.log"
-          if ! uv run --python 3.13 --no-project python3 -m unittest discover \
-            -s scripts/test -p 'test_ci_*.py' >"$test_log" 2>&1; then
-            cat "$test_log"
-            exit 1
-          fi
-          cat "$test_log"
-          grep -Eq '^Ran [1-9][0-9]* tests? in ' "$test_log" || {
-            echo "CI test discovery found no tests" >&2
-            exit 1
-          }
-
       - name: Resolve incremental base revision
         id: since
         if: steps.route.outputs.should_run == 'true'
@@ -338,89 +324,44 @@ jobs:
           SINCE_SHA: ${{ inputs.since_sha || '' }}
           PUSH_BEFORE_SHA: ${{ github.event.before || '' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
-        run: |
-          set -euo pipefail
+        run: bash scripts/test/ci_resolve_since.sh
 
-          is_empty_or_zero_sha() {
-            local value="$1"
-            [ -z "$value" ] || [ "$value" = "0000000000000000000000000000000000000000" ]
-          }
-
-          if [ "$EVENT_NAME" = "push" ] \
-            && [[ "${GIT_REF:-}" == refs/heads/* ]] \
-            && [ "$GIT_REF" != "refs/heads/dev" ] \
-            && [ "$GIT_REF" != "refs/heads/main" ]; then
-            since_ref=""
-            no_open_pr=false
-            if pull_requests="$(gh api --method GET --paginate --slurp \
-              "repos/${GITHUB_REPOSITORY}/pulls" \
-              -f state=open \
-              -f head="${GITHUB_REPOSITORY_OWNER}:${GIT_REF#refs/heads/}" \
-              -f per_page=100)"; then
-              if ! since_ref="$(printf '%s\n' "$pull_requests" | python3 scripts/test/ci_push_base.py \
-                --repository "$GITHUB_REPOSITORY" --git-ref "$GIT_REF" --head-sha "$HEAD_SHA")"; then
-                echo "::warning::Cannot parse the topic PR metadata; using full CI"
-                since_ref=""
-              elif printf '%s\n' "$pull_requests" | jq -e 'all(.[]; type == "array" and length == 0)' >/dev/null; then
-                no_open_pr=true
-              fi
-            fi
-            # A new topic must cover its entire branch, not just its last push.
-            # Keep the bounded checkout: unavailable ancestry means full CI.
-            # Stale or ambiguous PR metadata is not evidence of a default-branch
-            # target. Only a confirmed empty query may use that fork point.
-            if [ "$no_open_pr" = true ] && [ -n "${DEFAULT_BRANCH:-}" ]; then
-              if candidate="$(gh api --method GET \
-                "repos/${GITHUB_REPOSITORY}/compare/${DEFAULT_BRANCH}...${HEAD_SHA}" \
-                --jq '.merge_base_commit.sha')" \
-                && [[ "$candidate" =~ ^[0-9a-fA-F]{40}$ ]] \
-                && verified="$(git merge-base HEAD "$candidate" 2>/dev/null)" \
-                && [ "$verified" = "$candidate" ]; then
-                since_ref="$candidate"
-              fi
-            fi
-            if [ -z "$since_ref" ]; then
-              echo "::warning::Cannot verify the complete topic range; using full CI"
-            fi
-          elif [ "$EVENT_NAME" = "pull_request" ]; then
-            since_ref="$PR_BASE_SHA"
-          elif [ "$EVENT_NAME" = "push" ] && ! is_empty_or_zero_sha "$PUSH_BEFORE_SHA"; then
-            since_ref="$PUSH_BEFORE_SHA"
-          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && ! is_empty_or_zero_sha "$SINCE_SHA"; then
-            since_ref="$SINCE_SHA"
-          else
-            since_ref="$(git rev-parse --verify HEAD^ 2>/dev/null)" || since_ref=""
-          fi
-
-          echo "since_ref=${since_ref}" >> "$GITHUB_OUTPUT"
-
-      - name: Record runner trust
+      - name: Validate CI configuration
         if: steps.route.outputs.should_run == 'true'
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
-          ACTOR: ${{ github.actor }}
-          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || '' }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          GIT_REF: ${{ github.ref }}
           SINCE_REF: ${{ steps.since.outputs.since_ref }}
         run: |
           set -euo pipefail
-          checkout_sha="$(git rev-parse HEAD)"
-          {
-            echo "## Runner trust"
-            echo ""
-            echo "- Event: \`${EVENT_NAME}\`"
-            echo "- Actor: \`${ACTOR}\`"
-            echo "- Workflow repository: \`${GITHUB_REPOSITORY}\`"
-            echo "- Workflow repository owner: \`${REPOSITORY_OWNER}\`"
-            echo "- Base reference: \`${BASE_REF}\`"
-            echo "- Head repository: \`${HEAD_REPOSITORY:-$GITHUB_REPOSITORY}\`"
-            echo "- Head revision: \`${HEAD_SHA}\`"
-            echo "- Checkout revision: \`${checkout_sha}\`"
-            echo "- Runner allocation and exclusions are recorded by the CI planner below."
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
+          uv run --python 3.13 --no-project python3 scripts/test/check_ci_routing.py
+          run_ci_tests=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] \
+            || [ "$GIT_REF" = "refs/heads/dev" ] \
+            || [ "$GIT_REF" = "refs/heads/main" ] \
+            || [ -z "$SINCE_REF" ]; then
+            run_ci_tests=true
+          elif ! merge_base="$(git merge-base "$SINCE_REF" HEAD 2>/dev/null)"; then
+            run_ci_tests=true
+          elif git diff --name-only "$merge_base" HEAD -- \
+            .github scripts apps test-suit virtualization/axvm/tests/guests/virq \
+            | grep -q .; then
+            run_ci_tests=true
+          fi
+          if [ "$run_ci_tests" = "true" ]; then
+            test_log="$RUNNER_TEMP/ci-tests.log"
+            if ! uv run --python 3.13 --no-project python3 -m unittest discover \
+              -s scripts/test -p 'test_ci_*.py' >"$test_log" 2>&1; then
+              cat "$test_log"
+              exit 1
+            fi
+            cat "$test_log"
+            grep -Eq '^Ran [1-9][0-9]* tests? in ' "$test_log" || {
+              echo "CI test discovery found no tests" >&2
+              exit 1
+            }
+          fi
+
       - name: Plan check matrices
         id: matrix
         if: steps.route.outputs.should_run == 'true'
@@ -445,12 +386,8 @@ jobs:
     with:
       matrix_json: ${{ needs.plan_ci.outputs.static_matrix }}
       fail_fast: true
-      save_cache: >-
-        ${{ github.event_name == 'push' &&
-            (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+      save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
-    secrets:
-      CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}
 
   workspace_checks:
     name: Workspace
@@ -468,12 +405,8 @@ jobs:
     with:
       matrix_json: ${{ needs.plan_ci.outputs.workspace_matrix }}
       fail_fast: true
-      save_cache: >-
-        ${{ github.event_name == 'push' &&
-            (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+      save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
-    secrets:
-      CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}
 
   arceos_checks:
     name: ArceOS
@@ -491,12 +424,8 @@ jobs:
     with:
       matrix_json: ${{ needs.plan_ci.outputs.arceos_matrix }}
       fail_fast: true
-      save_cache: >-
-        ${{ github.event_name == 'push' &&
-            (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+      save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
-    secrets:
-      CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}
 
   starry_checks:
     name: Starry
@@ -515,12 +444,9 @@ jobs:
       matrix_json: ${{ needs.plan_ci.outputs.starry_matrix }}
       # Keep independent QEMU and board evidence when one hardware case fails.
       fail_fast: false
-      save_cache: >-
-        ${{ github.event_name == 'push' &&
-            (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+      save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
     secrets:
-      CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}
       STARRY_WIFI_SSID: ${{ secrets.STARRY_WIFI_SSID }}
       STARRY_WIFI_PASSWORD: ${{ secrets.STARRY_WIFI_PASSWORD }}
 
@@ -541,9 +467,5 @@ jobs:
       matrix_json: ${{ needs.plan_ci.outputs.axvisor_matrix }}
       # Independent board and QEMU targets must retain their own failure evidence.
       fail_fast: false
-      save_cache: >-
-        ${{ github.event_name == 'push' &&
-            (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+      save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
-    secrets:
-      CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}

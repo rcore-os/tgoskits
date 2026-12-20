@@ -5,12 +5,15 @@ use crate::{
     device_id_from_descriptor_blob,
 };
 
+/// Silicon Labs USB vendor identifier (`0x10c4`).
 pub const VENDOR_ID: u16 = 0x10c4;
+/// CP210x UART bridge product identifier (`0xea60`).
 pub const PRODUCT_ID_EA60: u16 = 0xea60;
 
 const USB_TYPE_VENDOR: u8 = 0x40;
 const USB_RECIP_INTERFACE: u8 = 0x01;
 const USB_DIR_OUT: u8 = 0x00;
+/// `bmRequestType` value for vendor-specific host-to-device interface requests.
 pub const VENDOR_INTERFACE_OUT: u8 = USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_INTERFACE;
 
 const CP210X_IFC_ENABLE: u8 = 0x00;
@@ -26,6 +29,11 @@ const CP210X_CONTROL_WRITE_DTR: u16 = 0x0100;
 const CP210X_CONTROL_WRITE_RTS: u16 = 0x0200;
 const USB_CLASS_VENDOR_SPECIFIC: u8 = 0xff;
 
+/// Probes a descriptor blob for a CP210x bridge and returns its bulk serial port.
+///
+/// Matches vendor ID [`VENDOR_ID`], product ID [`PRODUCT_ID_EA60`], and a
+/// vendor-specific interface (alternate setting 0, class `0xff`, subclass 0,
+/// protocol 0) containing both bulk IN and bulk OUT endpoints.
 pub fn probe(descriptor_blob: &[u8]) -> Option<UsbSerialPort> {
     let UsbDeviceId {
         vendor_id,
@@ -38,6 +46,11 @@ pub fn probe(descriptor_blob: &[u8]) -> Option<UsbSerialPort> {
     bulk_pair_for_interface(descriptor_blob, is_data_interface)
 }
 
+/// Brings a CP210x UART up in 8N1 mode at `baud` bits per second.
+///
+/// The sequence enables the UART, programs the baud rate and line control,
+/// asserts DTR and RTS, and disables hardware flow control. Returns the first
+/// error reported by `control`.
 pub fn init<T: ControlTransfer>(
     control: &T,
     port: &UsbSerialPort,
@@ -76,6 +89,10 @@ pub fn init<T: ControlTransfer>(
     Ok(())
 }
 
+/// Sets the CP210x UART baud rate to `baud` bits per second.
+///
+/// Sends the baud value as a little-endian 32-bit payload and returns any
+/// control-transfer error from `control`.
 pub fn set_baud<T: ControlTransfer>(
     control: &T,
     port: &UsbSerialPort,

@@ -1217,6 +1217,8 @@ fn enum_name_fn<const N: usize>(table: &[EnumEntry; N], val: i32) -> *const c_ch
 
 // upstream: drm_connector.c drm_get_connector_status_name()
 #[unsafe(no_mangle)]
+/// Returns the static name `"connected"`, `"disconnected"`, or `"unknown"` for a
+/// connector status.
 pub extern "C" fn drm_get_connector_status_name(status: DrmConnectorStatus) -> *const c_char {
     if status == CONNECTOR_STATUS_CONNECTED {
         c"connected".as_ptr().cast()
@@ -1229,6 +1231,8 @@ pub extern "C" fn drm_get_connector_status_name(status: DrmConnectorStatus) -> *
 
 // upstream: drm_connector.c drm_get_connector_force_name()
 #[unsafe(no_mangle)]
+/// Returns the static name for a connector force mode, or `"unknown"` for an
+/// unrecognized value.
 pub extern "C" fn drm_get_connector_force_name(force: DrmConnectorForce) -> *const c_char {
     match force {
         DRM_FORCE_UNSPECIFIED => c"unspecified".as_ptr().cast(),
@@ -1355,6 +1359,7 @@ static DRM_SUBPIXEL_ENUM_LIST: [EnumEntry; 6] = [
 ];
 
 #[unsafe(no_mangle)]
+/// Returns the static display name for a valid subpixel-order enum value.
 pub extern "C" fn drm_get_subpixel_order_name(order: SubpixelOrder) -> *const c_char {
     DRM_SUBPIXEL_ENUM_LIST[order as usize].1.as_ptr().cast()
 }
@@ -1368,6 +1373,7 @@ static DRM_DPMS_ENUM_LIST: [EnumEntry; 4] = [
 ];
 
 #[unsafe(no_mangle)]
+/// Returns the static DPMS state name, or `"(null)"` when `val` is not a DPMS state.
 pub extern "C" fn drm_get_dpms_name(val: i32) -> *const c_char {
     enum_name_fn(&DRM_DPMS_ENUM_LIST, val)
 }
@@ -1474,6 +1480,8 @@ static DRM_TV_MODE_ENUM_LIST: [EnumEntry; 8] = [
 ];
 
 #[unsafe(no_mangle)]
+/// Returns the static TV-standard name for a `DRM_MODE_TV_MODE_*` value, or
+/// `"(null)"` when unknown.
 pub extern "C" fn drm_get_tv_mode_name(val: i32) -> *const c_char {
     enum_name_fn(&DRM_TV_MODE_ENUM_LIST, val)
 }
@@ -1548,6 +1556,8 @@ const COLORSPACE_NAMES: [&[u8]; DRM_MODE_COLORIMETRY_COUNT as usize] = [
 
 // upstream: drm_connector.c drm_get_colorspace_name()
 #[unsafe(no_mangle)]
+/// Returns the static name for a colorimetry/colorspace value, or `"(null)"` when
+/// out of range.
 pub extern "C" fn drm_get_colorspace_name(colorspace: DrmColorspace) -> *const c_char {
     if (colorspace as usize) < COLORSPACE_NAMES.len() {
         return COLORSPACE_NAMES[colorspace as usize].as_ptr().cast();
@@ -1593,6 +1603,8 @@ static BROADCAST_RGB_NAMES: [EnumEntry; 3] = [
 
 // upstream: drm_connector.c drm_hdmi_connector_get_broadcast_rgb_name()
 #[unsafe(no_mangle)]
+/// Returns the static name for an HDMI broadcast-RGB range, or null for an invalid
+/// value.
 pub extern "C" fn drm_hdmi_connector_get_broadcast_rgb_name(
     broadcast_rgb: DrmHdmiBroadcastRgb,
 ) -> *const c_char {
@@ -1615,6 +1627,8 @@ const OUTPUT_FORMAT_STR: [Option<&[u8]>; 4] = [
 
 // upstream: drm_connector.c drm_hdmi_connector_get_output_format_name()
 #[unsafe(no_mangle)]
+/// Returns the static name for an HDMI output color format, or null for an invalid
+/// value.
 pub extern "C" fn drm_hdmi_connector_get_output_format_name(
     fmt: DrmOutputColorFormat,
 ) -> *const c_char {
@@ -3526,26 +3540,36 @@ pub unsafe extern "C" fn drm_connector_attach_panel_type_property(connector: *mu
 
 // upstream: drm_connector.c drm_get_dvi_i_select_name() and siblings (DRM_ENUM_NAME_FN)
 #[unsafe(no_mangle)]
+/// Returns the static select-property name for a DVI-I connector, or `"(null)"` if
+/// unrecognized.
 pub extern "C" fn drm_get_dvi_i_select_name(val: i32) -> *const c_char {
     enum_name_fn(&DRM_DVI_I_SELECT_ENUM_LIST, val)
 }
 
 #[unsafe(no_mangle)]
+/// Returns the static subconnector name for a DVI-I connector, or `"(null)"` if
+/// unrecognized.
 pub extern "C" fn drm_get_dvi_i_subconnector_name(val: i32) -> *const c_char {
     enum_name_fn(&DRM_DVI_I_SUBCONNECTOR_ENUM_LIST, val)
 }
 
 #[unsafe(no_mangle)]
+/// Returns the static select-property name for a TV connector, or `"(null)"` if
+/// unrecognized.
 pub extern "C" fn drm_get_tv_select_name(val: i32) -> *const c_char {
     enum_name_fn(&DRM_TV_SELECT_ENUM_LIST, val)
 }
 
 #[unsafe(no_mangle)]
+/// Returns the static subconnector name for a TV connector, or `"(null)"` if
+/// unrecognized.
 pub extern "C" fn drm_get_tv_subconnector_name(val: i32) -> *const c_char {
     enum_name_fn(&DRM_TV_SUBCONNECTOR_ENUM_LIST, val)
 }
 
 #[unsafe(no_mangle)]
+/// Returns the static subconnector name for a DisplayPort connector, or
+/// `"(null)"` if unrecognized.
 pub extern "C" fn drm_get_dp_subconnector_name(val: i32) -> *const c_char {
     enum_name_fn(&DRM_DP_SUBCONNECTOR_ENUM_LIST, val)
 }

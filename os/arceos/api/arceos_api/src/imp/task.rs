@@ -1,11 +1,12 @@
 #[track_caller]
-pub fn ax_sleep_until(deadline: crate::time::AxTimeValue) {
-    ax_runtime::task::thread::current::sleep_until(
-        u64::try_from(deadline.as_nanos())
-            .ok()
-            .and_then(ax_runtime::task::time::MonotonicDeadline::from_nanos)
-            .expect("absolute sleep deadline exceeds the kernel monotonic time domain"),
-    );
+pub fn ax_sleep_until(deadline: crate::time::AxTimeValue) -> crate::ApiResult<bool> {
+    let deadline = u64::try_from(deadline.as_nanos())
+        .ok()
+        .and_then(ax_runtime::task::time::MonotonicDeadline::from_nanos)
+        .ok_or(crate::ApiError::InvalidInput)?;
+    Ok(ax_runtime::task::thread::current::try_sleep_until(
+        deadline,
+    )?)
 }
 
 #[track_caller]
@@ -22,7 +23,8 @@ pub fn ax_exit(exit_code: i32) -> ! {
 
 cfg_task! {
     use core::time::Duration;
-    use {ax_runtime::task::sched::CpuId, ax_runtime::task::sched::CpuSet};
+    pub use ax_runtime::task::sched::SchedulePolicy;
+    use ax_runtime::task::sched::{CpuId, CpuSet};
 
     /// A handle to a task.
     pub struct AxTaskHandle {
@@ -86,7 +88,7 @@ cfg_task! {
     }
 
     pub fn ax_set_current_priority(prio: isize) -> crate::ApiResult {
-        use {ax_runtime::task::sched::Nice, ax_runtime::task::sched::SchedulePolicy};
+        use ax_runtime::task::sched::Nice;
 
         let nice = i8::try_from(prio)
             .ok()
@@ -104,6 +106,17 @@ cfg_task! {
             thread.set_policy(SchedulePolicy::fair(nice, mode)),
             "set current task priority",
         )
+    }
+
+    pub fn ax_set_current_policy(policy: SchedulePolicy) -> crate::ApiResult {
+        if policy == SchedulePolicy::KernelStop {
+            return Err(crate::ApiError::OperationNotSupported);
+        }
+        let thread = task_result(
+            ax_runtime::task::thread::current::current_thread_handle(),
+            "read current task handle",
+        )?;
+        task_result(thread.set_policy(policy), "set current task policy")
     }
 
     #[track_caller]

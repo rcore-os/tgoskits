@@ -26,20 +26,29 @@ const RK3588_NPU_SUPPLY: &str = "rknpu-supply";
 const RK3588_NPU_MEM_SUPPLY: &str = "mem-supply";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// Errors returned by the registered Rockchip NPU interface.
 pub enum Error {
     #[error("Rockchip NPU is unavailable or the requested object was not found")]
+    /// No NPU is registered or the requested GEM handle does not exist.
     NotFound,
     #[error("Rockchip NPU is busy")]
+    /// The NPU device is currently borrowed by another caller.
     Busy,
     #[error("Rockchip NPU request timed out")]
+    /// A submitted task did not complete before the driver deadline.
     TimedOut,
     #[error("Rockchip NPU reset failed after a timed-out submission; the device is quarantined")]
+    /// Timeout recovery failed to reset the hardware, so the device was
+    /// quarantined and remains unavailable.
     Quarantined,
     #[error("Rockchip NPU request contains invalid data")]
+    /// The request failed validation or the hardware rejected its parameters.
     InvalidData,
     #[error("Rockchip NPU allocation or quota exhausted")]
+    /// The allocation failed or exceeded the device or owner resource quota.
     NoMemory,
     #[error("Rockchip NPU user task submission is not supported by this DMA setup")]
+    /// The current DMA domain does not support user task submission.
     NotSupported,
 }
 
@@ -215,14 +224,30 @@ fn configure_fixed_clock(info: &FdtInfo<'_>) -> Result<(), OnProbeError> {
     Ok(())
 }
 
+/// Returns whether a Rockchip NPU device is currently registered.
 pub fn is_available() -> bool {
     rdrive::get_one::<RknpuDevice>().is_some()
 }
 
+/// Returns the CPU-visible address and byte size of a GEM object.
+///
+/// # Errors
+///
+/// Returns [`Error::NotFound`] when no NPU or handle exists, [`Error::Busy`]
+/// when the device is locked, or [`Error::Quarantined`] after failed timeout
+/// recovery.
 pub fn obj_addr_and_size(handle: u32) -> Result<(usize, usize), Error> {
     with_npu(|npu| npu.get_obj_addr_and_size(handle).ok_or(Error::NotFound))
 }
 
+/// Returns the DMA address, CPU address, size, flags, and cache policy of a GEM
+/// object.
+///
+/// # Errors
+///
+/// Returns [`Error::NotFound`] when no NPU or handle exists, [`Error::Busy`]
+/// when the device is locked, or [`Error::Quarantined`] after failed timeout
+/// recovery.
 pub fn buffer_info(handle: u32) -> Result<GemBufferInfo, Error> {
     with_npu(|npu| npu.get_buffer_info(handle).ok_or(Error::NotFound))
 }
@@ -234,6 +259,17 @@ pub fn buffer_retainer(handle: u32) -> Result<Arc<dyn Any + Send + Sync>, Error>
     with_npu(|npu| npu.buffer_retainer(handle).ok_or(Error::NotFound))
 }
 
+/// Submits a batch of user tasks to the Rockchip NPU.
+///
+/// The whole submission is serialized against other NPU operations. A hardware
+/// timeout resets all NPU cores and returns [`Error::TimedOut`], or quarantines
+/// the device and returns [`Error::Quarantined`] when reset recovery fails.
+///
+/// # Errors
+///
+/// Returns [`Error::NotSupported`] when the DMA domain cannot run user tasks,
+/// and may return [`Error::NotFound`], [`Error::Busy`], [`Error::Quarantined`],
+/// or [`Error::InvalidData`] for driver and request failures.
 pub fn submit(args: &mut RknpuSubmit, tasks: &mut [RknpuTask]) -> Result<(), Error> {
     let mut npu = rdrive::get_one::<RknpuDevice>()
         .ok_or(Error::NotFound)?
@@ -300,6 +336,14 @@ pub fn normalize_core_mask(requested_mask: u32) -> Result<u32, Error> {
     })
 }
 
+/// Creates a GEM object for `owner` and fills in the resulting handle and
+/// addresses in `args`.
+///
+/// # Errors
+///
+/// Returns [`Error::NoMemory`] when allocation or the owner/device quota is
+/// exhausted, and [`Error::InvalidData`] for invalid parameters or driver
+/// failures. Device lookup, locking, and quarantine errors are also returned.
 pub fn mem_create(owner: &GemOwner, args: &mut RknpuMemCreate) -> Result<(), Error> {
     with_npu(|npu| {
         npu.create(owner, args).map_err(|error| match error {
@@ -323,6 +367,15 @@ pub fn mem_import(
     with_npu(|npu| Ok(npu.import(dma_addr, obj_addr, size, flags, retainer)))
 }
 
+/// Synchronizes a GEM buffer range between CPU and NPU caches.
+///
+/// The range is described by `args.obj_addr`, `args.offset`, `args.size`, and
+/// the direction flags in `args.flags`.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidData`] when the range is invalid or the driver
+/// rejects the synchronization request; device access errors are propagated.
 pub fn mem_sync(args: &mut RknpuMemSync) -> Result<(), Error> {
     with_npu(|npu| npu.mem_sync(args).map_err(|_| Error::InvalidData))
 }
@@ -339,6 +392,14 @@ pub fn mem_destroy(handle: u32) -> Result<(), Error> {
     npu.destroy_gem(handle)
 }
 
+/// Returns the 4 KiB-aligned mmap byte offset for a GEM handle.
+///
+/// The handle is validated before the offset is derived.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidData`] when the handle does not exist; device
+/// lookup, locking, and quarantine errors are also returned.
 pub fn mem_map_offset(handle: u32) -> Result<u64, Error> {
     with_npu(|npu| {
         npu.get_phys_addr_and_size(handle)
@@ -347,6 +408,15 @@ pub fn mem_map_offset(handle: u32) -> Result<u64, Error> {
     })
 }
 
+/// Executes a general RKNPU control action.
+///
+/// `flags` selects the action, such as querying hardware or driver version,
+/// frequency, voltage, or reset state. The action's numeric result is returned.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidData`] when the action is rejected or unsupported,
+/// and propagates device lookup, locking, and quarantine errors.
 pub fn action(flags: RknpuAction) -> Result<u32, Error> {
     with_npu(|npu| npu.action(flags).map_err(|_| Error::InvalidData))
 }

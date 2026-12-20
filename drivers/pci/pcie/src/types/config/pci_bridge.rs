@@ -6,6 +6,7 @@ use rdif_pcie::ConfigAccess;
 
 use super::PciHeaderBase;
 
+/// Configuration-space view of a PCI-to-PCI bridge.
 pub struct PciPciBridge {
     base: Option<PciHeaderBase>,
     header: Option<PciPciBridgeHeader>,
@@ -40,6 +41,7 @@ impl PciPciBridge {
         &self.base.as_ref().expect("Not a root bridge").root
     }
 
+    /// Returns the primary bus number, or `0` for the synthetic root bridge.
     pub fn primary_bus_number(&self) -> u8 {
         if self.is_root {
             return 0;
@@ -47,6 +49,7 @@ impl PciPciBridge {
         self.header().primary_bus_number(self.access())
     }
 
+    /// Returns the secondary bus number, or `0` for the synthetic root bridge.
     pub fn secondary_bus_number(&self) -> u8 {
         if self.is_root {
             return 0;
@@ -54,6 +57,7 @@ impl PciPciBridge {
         self.header().secondary_bus_number(self.access())
     }
 
+    /// Returns the subordinate bus number, or `0` for the synthetic root bridge.
     pub fn subordinate_bus_number(&self) -> u8 {
         if self.is_root {
             return 0;
@@ -61,6 +65,10 @@ impl PciPciBridge {
         self.header().subordinate_bus_number(self.access())
     }
 
+    /// Updates the bridge's three bus-number registers using `f`.
+    ///
+    /// The synthetic root bridge has no configuration registers, so this is a
+    /// no-op for it.
     pub fn update_bus_number<F>(&mut self, f: F)
     where
         F: FnOnce(BusNumber) -> BusNumber,

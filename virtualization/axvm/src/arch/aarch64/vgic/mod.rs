@@ -35,7 +35,7 @@ use crate::{
 
 /// vCPU-local VGIC resources derived from the machine timer profile.
 pub(crate) struct Aarch64VcpuIrqBinding {
-    pub(crate) gic: GicV3VcpuBinding,
+    pub(crate) gic: VcpuInterruptBinding,
     pub(crate) backend: Arc<gic::AxvmVgicBackend>,
     pub(crate) virtual_timer_ppi: PpiId,
     pub(crate) physical_timer_ppi: PpiId,

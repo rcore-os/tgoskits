@@ -12,6 +12,7 @@ use rdif_pcie::{ConfigAccess, SimpleBarAllocator};
 
 use crate::{MsixError, MsixTableInfo};
 
+/// PCI endpoint configuration-space view with BAR and capability access.
 pub struct Endpoint {
     base: super::PciHeaderBase,
     header: EndpointHeader,
@@ -31,17 +32,24 @@ impl Endpoint {
         s
     }
 
+    /// Classifies the endpoint from its PCI base and subclass codes.
     pub fn device_type(&self) -> DeviceType {
         let class_info = self.base.revision_and_class();
         DeviceType::from((class_info.base_class, class_info.sub_class))
     }
 
+    /// Returns the decoded BAR in `slot`, if that slot is populated.
+    ///
+    /// Panics if `slot >= 6`.
     pub fn bar(&self, slot: u8) -> Option<Bar> {
         let bars = self.bars();
         assert!(slot < 6, "BAR index out of range");
         bars[slot as usize]
     }
 
+    /// Returns the memory-mapped address range of BAR `slot`.
+    ///
+    /// Returns `None` when the slot is absent or holds an I/O BAR.
     pub fn bar_mmio(&self, slot: u8) -> Option<Range<usize>> {
         let bar = self.bar(slot)?;
         match bar {
@@ -56,11 +64,15 @@ impl Endpoint {
         self.header.bar(slot, self.access())
     }
 
+    /// Writes `value` to BAR `slot`.
+    ///
+    /// Panics if `slot >= 6`; otherwise returns any BAR write error.
     pub fn set_bar(&mut self, slot: u8, value: usize) -> Result<(), BarWriteError> {
         assert!(slot < 6, "BAR index out of range");
         unsafe { self.header.write_bar(slot, &self.base.root, value) }
     }
 
+    /// Decodes all six BAR slots, accounting for the upper half of 64-bit BARs.
     pub fn bars(&self) -> [Option<Bar>; 6] {
         let mut bars = [None; 6];
         let mut i = 0;
@@ -74,10 +86,12 @@ impl Endpoint {
         bars
     }
 
+    /// Returns the capability-list pointer register value.
     pub fn capabilities_pointer(&self) -> u16 {
         self.header.capability_pointer(self.access())
     }
 
+    /// Walks and returns every PCI capability in the function's capability list.
     pub fn capabilities(&self) -> Vec<PciCapability> {
         self.header.capabilities(self.access()).collect()
     }
@@ -102,6 +116,7 @@ impl Endpoint {
         was_enabled
     }
 
+    /// Returns the endpoint's MSI-X capability, if present.
     pub fn msix_capability(&self) -> Option<pci_types::capability::MsixCapability> {
         self.capabilities().into_iter().find_map(|capability| {
             if let PciCapability::MsiX(msix) = capability {
@@ -112,6 +127,11 @@ impl Endpoint {
         })
     }
 
+    /// Decodes and validates the MSI-X table location within its BAR.
+    ///
+    /// Returns [`MsixError::MissingCapability`] when MSI-X is absent,
+    /// [`MsixError::InvalidTableBar`] when the table BAR is not memory-mapped,
+    /// or [`MsixError::TableOutsideBar`] when the table does not fit.
     pub fn msix_table_info(&self) -> Result<MsixTableInfo, MsixError> {
         let capability = self.msix_capability().ok_or(MsixError::MissingCapability)?;
         let info = MsixTableInfo::from_capability(&capability);
@@ -120,6 +140,9 @@ impl Endpoint {
         Ok(info)
     }
 
+    /// Returns the absolute address range occupied by the MSI-X table.
+    ///
+    /// Fails with the same conditions as [`Endpoint::msix_table_info`].
     pub fn msix_table_range(&self) -> Result<Range<usize>, MsixError> {
         let capability = self.msix_capability().ok_or(MsixError::MissingCapability)?;
         let info = MsixTableInfo::from_capability(&capability);
@@ -127,39 +150,47 @@ impl Endpoint {
         info.table_range(bar)
     }
 
+    /// Enables or disables MSI-X delivery in the endpoint capability.
     pub fn set_msix_enabled(&mut self, enabled: bool) -> Result<(), MsixError> {
         let mut capability = self.msix_capability().ok_or(MsixError::MissingCapability)?;
         capability.set_enabled(enabled, self.access());
         Ok(())
     }
 
+    /// Sets or clears the MSI-X function mask.
     pub fn set_msix_function_mask(&mut self, mask: bool) -> Result<(), MsixError> {
         let mut capability = self.msix_capability().ok_or(MsixError::MissingCapability)?;
         capability.set_function_mask(mask, self.access());
         Ok(())
     }
 
+    /// Returns the legacy interrupt pin field (`0` or `1..=4` for INTA-D).
     pub fn interrupt_pin(&self) -> u8 {
         self.header.interrupt(self.access()).0
     }
 
+    /// Returns the legacy interrupt line field.
     pub fn interrupt_line(&self) -> u8 {
         self.header.interrupt(self.access()).1
     }
 
+    /// Returns the subsystem device identifier.
     pub fn subsystem_id(&self) -> u16 {
         self.header.subsystem(self.access()).0
     }
 
+    /// Returns the subsystem vendor identifier.
     pub fn subsystem_vendor_id(&self) -> u16 {
         self.header.subsystem(self.access()).1
     }
 
+    /// Updates the interrupt pin field while preserving the interrupt line.
     pub fn set_interrupt_pin(&mut self, pin: u8) {
         self.header
             .update_interrupt(&self.base.root, |(_, line)| (pin, line));
     }
 
+    /// Updates the interrupt line field while preserving the interrupt pin.
     pub fn set_interrupt_line(&mut self, line: u8) {
         self.header
             .update_interrupt(&self.base.root, |(pin, _)| (pin, line));

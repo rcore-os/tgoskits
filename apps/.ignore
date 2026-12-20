@@ -2,7 +2,6 @@
 # under `benchmarks/starry` and carry their own ignore list in
 # `benchmarks/.ignore`.
 apps/starry/llama-cpp
-apps/starry/deepseek-tui
 apps/starry/doom
 apps/starry/gdb-smoke
 apps/starry/qemu/ltp-hackbench
@@ -18,7 +17,6 @@ apps/starry/k230-qemu
 apps/starry/visual
 apps/starry/wayland
 apps/starry/resource-monitor
-apps/starry/claw-code-regression
 apps/starry/aka00-tennis-yolo
 apps/starry/sg2002-voice-commands
 apps/starry/ebpf/kret
@@ -27,7 +25,6 @@ apps/starry/ebpf/rawtp
 apps/starry/ebpf/upb
 apps/starry/ebpf/upb2
 apps/starry/mysql
-apps/starry/picoclaw-cli
 apps/starry/hdl-lang
 apps/starry/java-jse
 apps/starry/java-lang
@@ -41,6 +38,8 @@ apps/starry/k230-kpu-nncase
 apps/starry/ffplay
 apps/starry/glibc-dynamic-smoke
 apps/starry/macos-selfbuild
+apps/starry/linux-kexec
+apps/starry/nested-qemu
 apps/starry/selfhost
 apps/starry/pip
 apps/starry/pip-uv

@@ -1,3 +1,6 @@
+//! Pin-control and GPIO driver interfaces for muxing, electrical
+//! configuration, line ownership, and GPIO interrupt reporting.
+
 #![no_std]
 
 extern crate alloc;

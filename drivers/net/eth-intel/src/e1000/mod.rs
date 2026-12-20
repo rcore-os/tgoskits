@@ -26,6 +26,10 @@ const GROUP_ID0: NetPollGroupId = NetPollGroupId::new(0);
 const IRQ_SOURCE0: NetIrqSourceId = NetIrqSourceId::new(0);
 const MAX_PACKET: usize = 2048;
 
+/// An initialized Intel E1000 Ethernet controller.
+///
+/// The value owns the mapped register aperture and DMA capability until
+/// `NetDevice::into_parts` consumes it to create one TX/RX queue pair.
 pub struct E1000 {
     regs: Regs,
     _mmio: Mmio,
@@ -34,10 +38,26 @@ pub struct E1000 {
 }
 
 impl E1000 {
+    /// Returns whether `(vid, did)` identifies an E1000 controller supported
+    /// by this driver.
+    ///
+    /// Supported devices use Intel vendor ID `0x8086` with device ID `0x100e`
+    /// or `0x100f`.
     pub fn check_vid_did(vid: u16, did: u16) -> bool {
         vid == 0x8086 && [0x100e, 0x100f].contains(&did)
     }
 
+    /// Maps and initializes an E1000 controller.
+    ///
+    /// `bar_addr` and `bar_size` describe the controller's MMIO aperture in
+    /// bytes. The function maps the aperture with `mmio_op`, resets the MAC,
+    /// masks interrupts, sets `CTRL.SLU`, and reads the hardware MAC address.
+    /// The DMA capability is retained for later queue allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Mmio`] when the BAR cannot be mapped and
+    /// [`Error::Timeout`] when the controller does not finish resetting.
     pub fn new(
         bar_addr: impl Into<MmioAddr>,
         bar_size: usize,

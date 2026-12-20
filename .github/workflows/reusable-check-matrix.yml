@@ -33,8 +33,6 @@ on:
         type: string
         default: ""
     secrets:
-      CLAW_API_KEY:
-        required: false
       STARRY_WIFI_SSID:
         required: false
       STARRY_WIFI_PASSWORD:
@@ -52,11 +50,10 @@ jobs:
       fail-fast: ${{ inputs.fail_fast }}
       max-parallel: ${{ inputs.max_parallel }}
       matrix: ${{ fromJSON(inputs.matrix_json) }}
-    # Give every matrix entry its own concurrency group. The board runner pool
-    # can therefore dispatch entries with the same resource_group to different
-    # idle physical boards.
+    # The UART6 robot is a single fixture shared by CI and nightly.
+    # Other matrix entries can still be dispatched to different physical boards.
     concurrency:
-      group: ci-resource-${{ format('run-{0}-{1}', github.run_id, matrix.id) }}
+      group: ci-resource-${{ matrix.resource_group == 'orangepi-5-plus-robot-uart6' && matrix.resource_group || format('run-{0}-{1}', github.run_id, matrix.id) }}
       queue: max
       cancel-in-progress: false
     runs-on: >-
@@ -87,21 +84,11 @@ jobs:
           ref: ${{ inputs.checkout_ref || github.sha }}
           fetch-depth: ${{ matrix.fetch_depth }}
 
-      - name: Preflight self-hosted host runner
-        if: contains(toJSON(matrix.runs_on), 'self-hosted')
-        env:
-          REQUIRE_KVM: ${{ matrix.require_kvm }}
-        run: |
-          set -euo pipefail
-          command -v rustc
-          command -v cargo
-          rustc -vV
-          cargo -V
-          if [ "${REQUIRE_KVM}" = "true" ]; then
-            test -r /dev/kvm && test -w /dev/kvm
-          fi
+      - name: Check KVM access
+        if: contains(toJSON(matrix.runs_on), 'self-hosted') && matrix.require_kvm
+        run: test -r /dev/kvm && test -w /dev/kvm
 
-      - name: Validate prepared container
+      - name: Prepare container workspace
         if: matrix.container_image != ''
         run: |
           set -euo pipefail
@@ -109,79 +96,10 @@ jobs:
             echo "::error::This check requires the prepared CI image; rebuild and publish the container prerequisites first" >&2
             exit 1
           fi
-
-      # Some Starry board builds pack a uImage from a companion `.its` file.
-      # Those checks set `requires_mkimage`; FIT conversion also needs `dtc`.
-      # Check both tools here so a missing host dependency fails before the
-      # board build with an actionable message.
-      - name: Preflight mkimage
-        if: matrix.requires_mkimage
-        run: |
-          set -euo pipefail
-          if command -v mkimage >/dev/null 2>&1 && command -v dtc >/dev/null 2>&1; then
-            echo "mkimage: $(command -v mkimage)"
-            echo "dtc: $(command -v dtc)"
-            exit 0
-          fi
-
-          if [ "${TGOSKITS_PREBUILT_CONTAINER:-}" = 1 ]; then
-            echo "::error::Prepared container is missing mkimage or dtc; rebuild the CI image" >&2
-            exit 1
-          fi
-
-          distro_ids=""
-          if [ -r /etc/os-release ]; then
-            distro_ids="$(. /etc/os-release && printf '%s %s' "${ID:-}" "${ID_LIKE:-}")"
-          fi
-          if ! command -v apt-get >/dev/null 2>&1 ||
-            ! printf '%s' "${distro_ids}" | grep -Eqi '(^| )(debian|ubuntu)( |$)'; then
-            echo "::error::mkimage (u-boot-tools) and dtc (device-tree-compiler) are required by this check, but this runner does not look like a Debian or Ubuntu host" >&2
-            echo "install u-boot-tools and device-tree-compiler on the runner or move this check to a runner that provides both tools" >&2
-            exit 1
-          fi
-
-          apt_get=(apt-get)
-          if [ "$(id -u)" != "0" ]; then
-            if ! command -v sudo >/dev/null 2>&1; then
-              echo "::error::mkimage or dtc is missing and sudo is unavailable to install u-boot-tools and device-tree-compiler" >&2
-              exit 1
-            fi
-            apt_get=(sudo apt-get)
-          fi
-          "${apt_get[@]}" update
-          DEBIAN_FRONTEND=noninteractive "${apt_get[@]}" install -y --no-install-recommends u-boot-tools device-tree-compiler
-          command -v mkimage
-          command -v dtc
-
-      - name: Preflight container
-        if: matrix.container_preflight != 'none'
-        env:
-          CONTAINER_PREFLIGHT: ${{ matrix.container_preflight }}
-        run: |
-          set -euo pipefail
-          command -v git
           # actions/checkout writes its safe.directory entry under a temporary
           # HOME for container jobs. Persist the exact checkout path in this
           # container's HOME so later steps and their Git subprocesses see it.
           git config --global --add safe.directory "${GITHUB_WORKSPACE}"
-          git rev-parse --is-inside-work-tree
-          for emulator in \
-            qemu-aarch64-static \
-            qemu-riscv64-static \
-            qemu-loongarch64-static \
-            qemu-x86_64-static
-          do
-            command -v "${emulator}"
-          done
-          if [ "${CONTAINER_PREFLIGHT}" = "full" ]; then
-            for arch in aarch64 riscv64 x86_64 loongarch64; do
-              command -v "${arch}-linux-musl-cc"
-            done
-          fi
-
-      - name: Measure disk before cache restore
-        if: runner.environment == 'github-hosted' && matrix.group == 'Starry'
-        run: bash scripts/test/ci_disk_usage.sh before-cache
 
       - name: Restore Rust cache
         if: matrix.cache_key != ''
@@ -189,10 +107,6 @@ jobs:
         with:
           shared-key: ${{ matrix.cache_key }}
           save-if: ${{ inputs.save_cache }}
-
-      - name: Measure disk after cache restore
-        if: runner.environment == 'github-hosted' && matrix.group == 'Starry'
-        run: bash scripts/test/ci_disk_usage.sh after-cache
 
       - name: Download tg-xtask binary artifact
         if: matrix.download_xtask_bin_artifact
@@ -218,27 +132,11 @@ jobs:
         with:
           node-version: ${{ matrix.node_version }}
 
-      - name: Preflight Node
-        if: matrix.node_version != ''
-        env:
-          REQUIRED_NODE_VERSION: ${{ matrix.node_version }}
-        run: |
-          set -euo pipefail
-          node --version
-          npm --version
-          required_major="${REQUIRED_NODE_VERSION%%.*}"
-          node -e 'if (Number(process.versions.node.split(".")[0]) < Number(process.argv[1])) process.exit(1)' "$required_major"
-          test "$(npm --version | cut -d. -f1)" -ge 11
-
-      - name: Show Rust version
-        run: rustc --version
-
       - name: Run command
         env:
           MATRIX_APK_REGION: ${{ matrix.apk_region }}
           MATRIX_APK_MIRROR: ${{ matrix.apk_mirror }}
           SINCE_REF: ${{ inputs.since_ref }}
-          CLAW_API_KEY: ${{ secrets.CLAW_API_KEY }}
           STARRY_WIFI_SSID: ${{ matrix.wifi_secrets && secrets.STARRY_WIFI_SSID || '' }}
           STARRY_WIFI_PASSWORD: ${{ matrix.wifi_secrets && secrets.STARRY_WIFI_PASSWORD || '' }}
           WIFI_SECRETS: ${{ matrix.wifi_secrets }}
@@ -261,15 +159,29 @@ jobs:
             unset STARRY_WIFI_SSID STARRY_WIFI_PASSWORD
           fi
 
-          command_text="${REUSABLE_COMMAND}"
-          if [ "${USE_XTASK_BIN}" = "true" ] && [[ "${command_text}" != *$'\n'* ]]; then
-            if [[ "${command_text}" == "cargo xtask" || "${command_text}" == cargo\ xtask\ * ]]; then
-              command_text="target/debug/tg-xtask${command_text#cargo xtask}"
-            fi
+          if [ "${USE_XTASK_BIN}" = "true" ]; then
+            export XTASK_BIN="${GITHUB_WORKSPACE:-$PWD}/target/debug/tg-xtask"
+            shim_dir="${RUNNER_TEMP}/xtask-shim"
+            mkdir -p "${shim_dir}"
+            real_cargo="$(command -v cargo || true)"
+            cat > "${shim_dir}/cargo" <<EOF
+          #!/usr/bin/env bash
+          if [ "\${1:-}" = "xtask" ]; then
+            shift
+            exec "${XTASK_BIN}" "\$@"
+          fi
+          if [ -n "${real_cargo}" ]; then
+            exec "${real_cargo}" "\$@"
+          fi
+          echo "cargo not found in PATH" >&2
+          exit 127
+          EOF
+            chmod +x "${shim_dir}/cargo"
+            export PATH="${shim_dir}:${PATH}"
           fi
 
           command_file="${RUNNER_TEMP}/reusable-command.sh"
-          printf '%s\n' "${command_text}" > "${command_file}"
+          printf '%s\n' "${REUSABLE_COMMAND}" > "${command_file}"
           if [ "${PERFORMANCE_REPORT}" = "true" ]; then
             command_log="${RUNNER_TEMP}/reusable-command.log"
             log_command=(tee "${command_log}")
@@ -280,17 +192,11 @@ jobs:
           bash -e -o pipefail "${command_file}" 2>&1 | "${log_command[@]}"
           status=${PIPESTATUS[0]}
           set -e
-          if [ "${status}" = 0 ]; then
-            :
-          else
+          if [ "${status}" != 0 ]; then
             echo "Command failed; resolved command:"
             sed 's/^/+ /' "${command_file}"
             exit "${status}"
           fi
-
-      - name: Measure disk after command
-        if: always() && runner.environment == 'github-hosted' && matrix.group == 'Starry'
-        run: bash scripts/test/ci_disk_usage.sh after-command
 
       - name: Render performance report
         if: success() && matrix.performance_report

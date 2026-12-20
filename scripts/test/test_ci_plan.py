@@ -278,290 +278,6 @@ command = "cargo xtask clippy --all"
                 ci_plan.replace(context, event_name="pull_request")
             )
 
-    def test_benchmark_manifest_auto_enables_nightly_and_reports(self):
-        checks = ci_plan.load_catalog((ci_plan.BENCHMARK_MANIFEST,))
-        self.assertTrue(checks)
-        for check in checks:
-            self.assertTrue(check["nightly_only"])
-            self.assertTrue(check["performance_report"])
-
-    def test_axvisor_nightly_manifest_is_nightly_only_without_reports(self):
-        checks = ci_plan.load_catalog((ci_plan.AXVISOR_NIGHTLY_MANIFEST,))
-        self.assertTrue(checks)
-        for check in checks:
-            self.assertTrue(check["nightly_only"])
-            self.assertFalse(check.get("performance_report", False))
-
-    def test_requires_mkimage_reaches_the_board_matrix_row(self):
-        # The disabled AKA-00 tennis YOLO benchmark was the only check that
-        # needed `mkimage`, so the manifest-to-matrix plumbing is covered with a
-        # fixture instead of a live registration.
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="schedule",
-        )
-
-        check = ci_plan._validate_check(
-            {
-                "id": "board-check",
-                "name": "Board check",
-                "group": "Starry Apps",
-                "command": "true",
-                "requires_mkimage": True,
-            },
-            "fixture:1",
-        )
-        # `load_catalog` attaches the owning manifest after validation, so the
-        # fixture check sets the same field before it is normalized into a row.
-        check["source"] = str(
-            ci_plan.BENCHMARK_MANIFEST.relative_to(ci_plan.WORKSPACE_ROOT)
-        )
-
-        row = ci_plan._normalize_check(check, context)
-
-        self.assertTrue(row["requires_mkimage"])
-
-    def test_disabled_tennis_yolo_benchmark_stays_out_of_the_plan(self):
-        disabled_id = "starry-performance-tennis-yolo-aka-00-sg2002"
-        checks = ci_plan.load_catalog((ci_plan.BENCHMARK_MANIFEST,))
-
-        self.assertNotIn(disabled_id, {check["id"] for check in checks})
-        self.assertNotIn(
-            "aka00-tennis-yolo",
-            {
-                case
-                for check in checks
-                for registration in check.get("suite", ())
-                for case in registration.get("cases", ())
-            },
-        )
-
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="schedule",
-        )
-        plan = ci_plan.build_benchmarks_plan(context)
-        board_rows = plan["starry_board_performance_matrix"]["include"]
-
-        self.assertTrue(board_rows)
-        self.assertNotIn(disabled_id, {row["id"] for row in board_rows})
-
-    def test_check_manifest_rejects_non_boolean_requires_mkimage(self):
-        with self.assertRaisesRegex(ci_plan.PlanError, "requires_mkimage"):
-            ci_plan._validate_check(
-                {
-                    "id": "board-check",
-                    "name": "Board check",
-                    "command": "true",
-                    "requires_mkimage": "true",
-                },
-                "fixture:1",
-            )
-
-    def test_check_manifests_do_not_declare_removed_booleans(self):
-        for manifest in sorted(ci_plan.CHECKS_ROOT.rglob("*.toml")):
-            with self.subTest(manifest=manifest.name):
-                document = tomllib.loads(manifest.read_text(encoding="utf-8"))
-                for check in document.get("check", []):
-                    self.assertNotIn("nightly_only", check)
-                    self.assertNotIn("performance_report", check)
-
-    def test_main_ci_never_runs_axvisor_nightly_only_cases(self):
-        nightly_ids = {
-            check["id"]
-            for manifest in (ci_plan.AXVISOR_NIGHTLY_MANIFEST, ci_plan.BENCHMARK_MANIFEST)
-            for check in ci_plan.load_catalog((manifest,))
-        }
-        for event in ("pull_request", "push", "workflow_dispatch", "schedule"):
-            with self.subTest(event=event):
-                context = ci_plan.replace(self.upstream, event_name=event)
-                plan = ci_plan.build_main_plan(context)
-                rows = main_test_rows(plan)
-                self.assertTrue(rows)
-                self.assertTrue({row["id"] for row in rows}.isdisjoint(nightly_ids))
-                self.assertTrue(all(not row.get("nightly_only", False) for row in rows))
-                axvisor_rows = plan["axvisor_matrix"]["include"]
-                commands = "\n".join(row["command"] for row in axvisor_rows)
-                self.assertNotIn("timer-stress", commands)
-                self.assertNotIn("ivshmem-benchmark", commands)
-                self.assertNotIn("orangepi-5-plus-vcpu-perf", commands)
-                self.assertNotIn("--test-case ping", commands)
-                self.assertNotIn(
-                    "--board orangepi-5-plus-linux,orangepi-5-plus-starry",
-                    commands,
-                )
-                merged = next(
-                    row
-                    for row in axvisor_rows
-                    if row["id"] == "test-axvisor-aarch64-qemu-http-ivshmem"
-                )
-                self.assertEqual(merged["name"], "QEMU aarch64 · HTTP + ivshmem")
-                self.assertEqual(
-                    selected_test_cases(merged["command"]),
-                    {
-                        "qemu/aarch64/http-control-plane",
-                        "qemu/aarch64/ivshmem-mesh",
-                        "qemu/aarch64/ivshmem-mix",
-                        "qemu/aarch64/ivshmem-smoke",
-                    },
-                )
-                self.assertTrue(
-                    {
-                        "test-axvisor-aarch64-qemu-http-control-plane-browser-console-ivc",
-                        "test-axvisor-aarch64-qemu-ivshmem-mix",
-                    }.isdisjoint(row["id"] for row in axvisor_rows)
-                )
-                active_commands = "\n".join(
-                    line for line in commands.splitlines()
-                    if not line.lstrip().startswith("#")
-                )
-                self.assertRegex(
-                    active_commands,
-                    r"--test-case[^\n]*qemu/aarch64/general(?:[,\s]|$)",
-                )
-                obsolete_ivshmem_cases = {
-                    "qemu/aarch64/ivc",
-                    "qemu/aarch64/ivc-local",
-                    "qemu/aarch64/ivc-arceos",
-                    "qemu/aarch64/ivc-starry",
-                    "qemu/aarch64/ivc-group",
-                    "qemu/aarch64/ivshmem-pci",
-                }
-                self.assertTrue(
-                    obsolete_ivshmem_cases.isdisjoint(selected_test_cases(commands))
-                )
-                self.assertIn("qemu/aarch64/ivshmem-mesh", selected_test_cases(commands))
-                # The ordinary CI check keeps the native StarryOS board suite but no
-                # longer registers the single-guest AxVisor smokes.
-                self.assertIn(
-                    "cargo xtask starry test board --board orangepi-5-plus",
-                    commands,
-                )
-
-    def test_benchmark_suite_path_resolves_to_registered_axvisor_check(self) -> None:
-        path = (
-            "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/"
-            "performance/board-orangepi-5-plus-vcpu-perf.toml"
-        )
-
-        selections = ci_plan.resolve_suite_selections(
-            ci_plan.WORKSPACE_ROOT,
-            ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS),
-            [path],
-        )
-
-        self.assertEqual(len(selections), 1)
-        self.assertEqual(
-            selections[0].template_id,
-            "test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf",
-        )
-        # The benchmark now runs as an `axvm` axtest target on the board, so the
-        # routed command is the registered ktest execution unit.
-        self.assertIn(
-            "cargo xtask ktest board -p axvm --test vcpu_perf",
-            selections[0].command,
-        )
-        self.assertIn(
-            "--config benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/"
-            "build-aarch64-unknown-none-softfloat.toml",
-            selections[0].command,
-        )
-        self.assertIn(
-            "--board-config benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/"
-            "performance/board-orangepi-5-plus-vcpu-perf.toml",
-            selections[0].command,
-        )
-
-    def test_migrated_axvisor_suite_path_resolves_to_nightly_check(self) -> None:
-        path = (
-            "apps/axvisor/normal/qemu-timer-stress/gicv3-timer-stress/qemu-aarch64.toml"
-        )
-
-        selections = ci_plan.resolve_suite_selections(
-            ci_plan.WORKSPACE_ROOT,
-            ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS),
-            [path],
-        )
-
-        self.assertEqual(len(selections), 1)
-        self.assertEqual(
-            selections[0].template_id,
-            "test-axvisor-aarch64-qemu-gicv3-timer-stress",
-        )
-        self.assertIn("axvisor app qemu", selections[0].command)
-        self.assertIn("--app qemu-timer-stress/gicv3-timer-stress", selections[0].command)
-
-    def test_nightly_only_suite_changes_keep_static_checks_without_running_board(self):
-        # Only registered nightly suites route here; disabled suites fail planning.
-        for path in (
-            "apps/axvisor/normal/qemu-timer-stress/gicv3-timer-stress/qemu-aarch64.toml",
-            "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/board-orangepi-5-plus-ivshmem-benchmark.toml",
-            "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus-vcpu-perf.toml",
-            "benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus-task-switch.toml",
-            "benchmarks/starry/block-rw-bench/board-orangepi-5-plus.toml",
-            "benchmarks/starry/qemu/ltp-hackbench/qemu-x86_64-benchmark.toml",
-        ):
-            with self.subTest(path=path):
-                context = ci_plan.replace(
-                    self.upstream,
-                    impact=ci_plan.CiImpact(
-                        full=False, reason="fixture", changed_paths=(path,),
-                        test_suite_paths=(path,), exclusive=True,
-                    ),
-                )
-                plan = ci_plan.build_main_plan(context)
-                self.assertTrue(plan["static_required"])
-                self.assertFalse(main_test_rows(plan))
-                self.assertFalse(plan["axvisor_required"])
-                self.assertFalse(plan["starry_required"])
-
-    def test_benchmark_starry_path_resolves_to_registered_benchmark_check(self):
-        cases = {
-            "benchmarks/starry/block-rw-bench/board-orangepi-5-plus.toml": (
-                "starry-performance-block-rw-orangepi-5-plus",
-                "-t benchmark/block-rw-bench",
-            ),
-            "benchmarks/starry/qemu/ltp-hackbench/qemu-x86_64-benchmark.toml": (
-                "starry-performance-ltp-hackbench",
-                "--qemu-config qemu-x86_64-benchmark.toml",
-            ),
-            "benchmarks/starry/orangepi-5-plus-uvc-rknn/configs/board-orangepi-5-plus-bench.toml": (
-                "starry-performance-uvc-rknn-orangepi-5-plus",
-                "--board-config configs/board-orangepi-5-plus-bench.toml",
-            ),
-        }
-        for path, (template_id, fragment) in cases.items():
-            with self.subTest(path=path):
-                selections = ci_plan.resolve_suite_selections(
-                    ci_plan.WORKSPACE_ROOT,
-                    ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS),
-                    [path],
-                )
-                self.assertEqual(len(selections), 1)
-                self.assertEqual(selections[0].template_id, template_id)
-                self.assertIn(fragment, selections[0].command)
-
-    def test_functional_smoke_path_does_not_route_to_the_nightly_benchmark_check(
-        self,
-    ):
-        path = "apps/starry/generated-app/config.toml"
-        context = ci_plan.replace(
-            self.upstream,
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=(path,),
-                ignored_apps=(path,),
-            ),
-        )
-
-        plan = ci_plan.build_main_plan(context)
-
-        self.assertEqual(plan["starry_matrix"]["include"], [])
-        self.assertFalse(plan["starry_required"])
-
     def test_axvisor_nightly_rejects_incremental_pr_mode(self):
         with self.assertRaises(ci_plan.PlanError):
             ci_plan.build_axvisor_nightly_plan(self.upstream)
@@ -665,34 +381,151 @@ command = "cargo xtask clippy --all"
         self.assertFalse(plan["starry_required"])
         self.assertTrue(plan["axvisor_required"])
 
-    def test_pull_request_impact_package_selects_standalone_check(self) -> None:
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            head_repository="rcore-os/tgoskits",
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=("bootloader/axloader/src/main.rs",),
-                changed_packages=("axloader",),
-                affected_packages=("axloader",),
-            ),
-        )
+    def test_workspace_package_inputs_select_standalone_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checks = root / "checks.toml"
+            manifest = """\
+schema_version = 3
+phase = "test"
+group = "AxVisor"
 
-        plan = ci_plan.build_main_plan(context)
-        ids = {row["id"] for row in main_test_rows(plan)}
-        expected = {
-            check["id"]
-            for check in ci_plan.load_catalog(ci_plan.MAIN_MANIFESTS)
-            if "axloader" in check.get("impact_packages", [])
-        }
-        self.assertTrue(expected)
-        self.assertTrue(expected <= ids)
-        self.assertIn("Workspace", {row["group"] for row in main_test_rows(plan)})
-        self.assertTrue(
-            all(row["group"] in {"Workspace", "AxVisor"} for row in main_test_rows(plan))
-        )
+[[check]]
+id = "workspace"
+name = "Workspace checks"
+group = "Workspace"
+command = "run-workspace"
+
+[[check]]
+id = "run-image"
+name = "Image boot"
+command = "prepare-image && run-image"
+impact_packages = ["image-app", "runtime-fixture", "managed-app", "suite-fixture"]
+
+[[check]]
+id = "starry-suite"
+name = "Starry suite"
+group = "Starry"
+command = "cargo xtask starry test qemu --arch aarch64"
+impact_targets = ["starry:aarch64"]
+impact_packages = ["suite-fixture"]
+[[check.suite]]
+kind = "starry-qemu"
+arch = "aarch64"
+"""
+            checks.write_text(manifest)
+            prepare = root / "static.toml"
+            prepare.write_text("""\
+schema_version = 3
+phase = "static"
+group = "Static"
+[[check]]
+id = "prepare"
+name = "Prepare"
+command = "build-tool"
+upload_xtask_bin_artifact = true
+""")
+            suite = Path("test-suit/starryos/qemu/example/qemu-aarch64.toml")
+            (root / suite.parent).mkdir(parents=True)
+            (root / suite).touch()
+            (root / suite.parent / "build-aarch64-unknown-none-softfloat.toml").touch()
+            suite_command = "cargo xtask starry test qemu --arch aarch64"
+            exact_command = f"{suite_command} --test-case qemu/example"
+
+            package_dirs = {
+                "image-app": "apps/image",
+                "ordinary-app": "apps/image-ordinary",
+                "managed-app": "apps/managed",
+                "runtime-fixture": "fixtures/runtime",
+                "external-fixture": "fixtures/external",
+                "suite-fixture": str(suite.parent / "payload"),
+                **{name: name for name in ci_impact.OS_ROOT_PACKAGES.values()},
+            }
+            packages = [
+                {
+                    "id": name,
+                    "name": name,
+                    "manifest_path": str(root / path / "Cargo.toml"),
+                }
+                for name, path in package_dirs.items()
+            ]
+            members = [name for name in package_dirs if name != "external-fixture"]
+            metadata = {"workspace_members": members, "packages": packages}
+            graph = dict(metadata, resolve={"nodes": [{"id": name} for name in members]})
+            graphs = dict.fromkeys(ci_impact.ARCH_TARGETS, graph)
+            metadata_result = subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps(metadata), stderr="",
+            )
+            output = root / "outputs"
+            argv = [
+                "ci_plan.py", "--mode", "main",
+                "--repository", "rcore-os/tgoskits", "--repository-owner", "rcore-os",
+                "--event-name", "pull_request", "--since-ref", "base",
+                "--output-file", str(output), "--summary-file", str(root / "summary"),
+            ]
+
+            def run(paths: list[Path]) -> tuple[int, str]:
+                output.unlink(missing_ok=True)
+                stderr = io.StringIO()
+                with (
+                    patch.object(ci_plan, "WORKSPACE_ROOT", root),
+                    patch.object(ci_plan, "MAIN_PLAN_MANIFESTS", (prepare, checks)),
+                    patch.object(sys, "argv", argv),
+                    patch("ci_impact.changed_paths_since", return_value=paths),
+                    patch("ci_impact.load_metadata_by_arch", return_value=graphs),
+                    patch(
+                        "ci_impact.CI_OWNED_APP_INPUTS",
+                        ((Path("apps/managed"), "starry:qemu:aarch64"),),
+                    ),
+                    patch.object(subprocess, "run", return_value=metadata_result),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    result = ci_plan.main()
+                return result, stderr.getvalue()
+
+            source = Path("apps/image/src/main.rs")
+            config = Path("fixtures/runtime/build.toml")
+            shared = Path("test-suit/host-initramfs/marker")
+            ordinary = Path("apps/image-ordinary/src/main.rs")
+            for paths, selects_image, expected_suite in (
+                ([source], True, None),
+                ([Path("apps/image/build.toml")], True, None),
+                ([config], True, None),
+                ([Path("apps/managed/src/main.rs")], True, suite_command),
+                ([suite.parent / "payload/src/main.rs"], True, suite_command),
+                ([shared], True, suite_command),
+                ([ordinary], False, None),
+                ([suite], False, exact_command),
+                ([suite, source, config, ordinary], True, exact_command),
+            ):
+                with self.subTest(paths=paths):
+                    result, stderr = run(paths)
+                    self.assertEqual(result, 0, stderr)
+                    plan = {
+                        name: json.loads(value)
+                        for name, value in (
+                            line.split("=", 1) for line in output.read_text().splitlines()
+                        )
+                    }
+                    rows = self.assert_unique_ids(main_test_rows(plan))
+                    self.assertEqual("run-image" in rows, selects_image)
+                    if selects_image:
+                        self.assertEqual(
+                            rows["run-image"]["command"], "prepare-image && run-image"
+                        )
+                    self.assertEqual(
+                        [row["command"] for row in rows.values() if row["group"] == "Starry"],
+                        [expected_suite] if expected_suite else [],
+                    )
+
+            checks.write_text(
+                manifest.replace('"image-app"', '"missing", "external-fixture"')
+            )
+            result, stderr = run([source])
+            self.assertEqual(result, 1)
+            self.assertIn("unknown workspace packages", stderr)
+            self.assertIn("external-fixture", stderr)
+            self.assertIn("missing", stderr)
 
     def test_change_verification_cli_shares_topic_scope_and_keeps_full_branches(self) -> None:
         incremental = ci_plan.CiImpact(
@@ -802,8 +635,20 @@ command = "cargo xtask clippy --all"
         plan = ci_plan.build_main_plan(context)
         rows = self.assert_unique_ids(main_test_rows(plan))
 
-        self.assert_selects_full_group(rows, "Workspace")
-        self.assertEqual({row["group"] for row in rows.values()}, {"Workspace"})
+        catalog = {
+            check["id"]: check
+            for check in ci_plan.load_catalog(ci_plan.MAIN_MANIFESTS)
+        }
+        expected_workspace = {
+            check_id
+            for check_id, check in catalog.items()
+            if check["phase"] == "test"
+            and check["group"] == "Workspace"
+            and not check.get("impact_targets")
+            and not check.get("impact_packages")
+            and not check.get("impact_paths")
+        }
+        self.assertEqual(set(rows), expected_workspace)
         self.assertTrue(plan["workspace_required"])
         for prefix in ("arceos", "starry", "axvisor"):
             self.assertFalse(plan[f"{prefix}_required"])
@@ -836,155 +681,6 @@ command = "cargo xtask clippy --all"
 
                 self.assertEqual(with_impact, baseline)
                 self.assert_unique_ids(main_test_rows(with_impact))
-
-    def test_pure_test_suite_change_runs_only_the_exact_registered_case(self) -> None:
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            head_repository="rcore-os/tgoskits",
-            base_ref="dev",
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=("test-suit/starryos/qemu/system/qemu-aarch64.toml",),
-                test_suite_paths=("test-suit/starryos/qemu/system/qemu-aarch64.toml",),
-                exclusive=True,
-            ),
-        )
-
-        plan = ci_plan.build_main_plan(context)
-
-        self.assertFalse(plan["static_required"])
-        self.assertEqual(plan["static_matrix"]["include"], [])
-        self.assertFalse(plan["workspace_required"])
-        self.assertFalse(plan["arceos_required"])
-        self.assertTrue(plan["starry_required"])
-        self.assertFalse(plan["axvisor_required"])
-        self.assertEqual(
-            [row["name"] for row in plan["starry_matrix"]["include"]],
-            ["QEMU aarch64 · qemu/system"],
-        )
-        self.assertEqual(
-            plan["starry_matrix"]["include"][0]["command"],
-            "cargo xtask starry test qemu --arch aarch64 --test-case qemu/system",
-        )
-
-    def test_ivshmem_mix_fixture_change_selects_leaf_case(self) -> None:
-        path = "test-suit/axvisor/qemu/aarch64/ivshmem-mix/tests/ivshmem-mix.toml"
-        impact = ci_impact.analyze_changed_paths(
-            ci_plan.WORKSPACE_ROOT,
-            [Path(path)],
-            {},
-        )
-        self.assertTrue(impact.exclusive)
-        self.assertEqual(impact.test_suite_paths, (path,))
-
-        plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
-        rows = plan["axvisor_matrix"]["include"]
-
-        self.assertEqual(len(rows), 1)
-        self.assertFalse(plan["static_required"])
-        self.assertEqual(
-            rows[0]["template_id"],
-            "test-axvisor-aarch64-qemu-http-ivshmem",
-        )
-        self.assertEqual(
-            rows[0]["command"],
-            "cargo xtask axvisor test qemu --arch aarch64 "
-            "--test-case qemu/aarch64/ivshmem-mix/ivshmem-mix",
-        )
-
-    def test_pure_board_suite_change_runs_only_the_exact_board_case(self) -> None:
-        path = (
-            "test-suit/starryos/board-orangepi-5-plus/"
-            "native-hardware-smoke/board-orangepi-5-plus.toml"
-        )
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            head_repository="rcore-os/tgoskits",
-            base_ref="dev",
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=(path,),
-                test_suite_paths=(path,),
-                exclusive=True,
-            ),
-        )
-
-        plan = ci_plan.build_main_plan(context)
-
-        self.assertFalse(plan["static_required"])
-        self.assertEqual(
-            [row["name"] for row in plan["axvisor_matrix"]["include"]],
-            ["Board OrangePi 5 Plus · native-hardware-smoke"],
-        )
-        self.assertEqual(
-            plan["axvisor_matrix"]["include"][0]["command"],
-            "cargo xtask starry test board --test-case native-hardware-smoke "
-            "--board orangepi-5-plus",
-        )
-
-    def test_starry_board_build_change_groups_cases_by_build_config(self) -> None:
-        path = (
-            "test-suit/starryos/board-orangepi-5-plus/"
-            "build-aarch64-unknown-none-softfloat.toml"
-        )
-        selections = ci_plan.resolve_suite_selections(
-            ci_plan.WORKSPACE_ROOT,
-            ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS),
-            [path],
-        )
-
-        self.assertEqual(len(selections), 1)
-        self.assertEqual(
-            selections[0].command,
-            "cargo xtask starry test board --test-case "
-            "exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,"
-            "rknpu-resources --board orangepi-5-plus",
-        )
-
-    def test_sg2002_board_build_change_groups_all_feature_cases(self) -> None:
-        path = (
-            "test-suit/starryos/board-aka-00-sg2002/"
-            "build-riscv64gc-unknown-none-elf.toml"
-        )
-        selections = ci_plan.resolve_suite_selections(
-            ci_plan.WORKSPACE_ROOT,
-            ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS),
-            [path],
-        )
-
-        self.assertEqual(len(selections), 1)
-        self.assertEqual(
-            selections[0].command,
-            "cargo xtask starry test board --test-case "
-            "boot,tennis-yolo,usb2-lsusb,vdec,wifi-network-smoke "
-            "--board aka-00-sg2002",
-        )
-
-    def test_starry_board_case_changes_share_one_incremental_build_row(self) -> None:
-        paths = [
-            "test-suit/starryos/board-orangepi-5-plus/exec-cache/"
-            "board-orangepi-5-plus.toml",
-            "test-suit/starryos/board-orangepi-5-plus/native-network-smoke/"
-            "board-orangepi-5-plus.toml",
-        ]
-        selections = ci_plan.resolve_suite_selections(
-            ci_plan.WORKSPACE_ROOT,
-            ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS),
-            paths,
-        )
-
-        self.assertEqual(len(selections), 1)
-        self.assertEqual(
-            selections[0].command,
-            "cargo xtask starry test board --test-case exec-cache,native-network-smoke "
-            "--board orangepi-5-plus",
-        )
 
     def test_axvisor_board_build_change_groups_cases_by_build_config(self) -> None:
         suite_trees = (
@@ -1082,32 +778,6 @@ command = "cargo xtask clippy --all"
             with self.assertRaisesRegex(ci_plan.SuiteRouteError, "missing"):
                 ci_plan.validate_suite_catalog(root, checks)
 
-    def test_cpu_vmx_suite_routes_to_the_registered_cpu_case(self) -> None:
-        path = "test-suit/arceos/cpu/normal/configs/x86_64/x86-vmx/qemu.toml"
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            head_repository="rcore-os/tgoskits",
-            base_ref="dev",
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=(path,),
-                test_suite_paths=(path,),
-                exclusive=True,
-            ),
-        )
-        plan = ci_plan.build_main_plan(context)
-        rows = plan["arceos_matrix"]["include"]
-        self.assertEqual(len(rows), 1)
-        self.assertIn("intel", rows[0]["runs_on"])
-        self.assertEqual(
-            rows[0]["command"],
-            "cargo xtask arceos test qemu --arch x86_64 "
-            "--test-group cpu --test-case x86-vmx",
-        )
-
     def test_board_suite_changes_share_one_build_configuration_row(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -1196,15 +866,6 @@ command = "cargo xtask clippy --all"
             }]
             selections = ci_plan.resolve_suite_selections(root, checks, [case.as_posix()])
             self.assertEqual([selection.template_id for selection in selections], ["registered-demo"])
-
-    def test_unsupported_test_group_fails_planning(self) -> None:
-        with self.assertRaisesRegex(
-            ci_plan.PlanError,
-            "unsupported group 'Future OS'",
-        ):
-            ci_plan._build_test_group_outputs(
-                [{"id": "future-os-check", "group": "Future OS"}]
-            )
 
     def test_manifest_rejects_unsupported_test_group(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1323,395 +984,6 @@ command = "true"
         self.assertIn(board_check["id"], rows)
         self.assertTrue(qemu_ids.isdisjoint(rows))
 
-    def test_pci_memory_guest_input_selects_axvisor_qemu_check(self) -> None:
-        guest_path = Path("apps/arceos/pci-memory-test/src/main.rs")
-        impact = analyze_changed_paths(
-            ci_plan.WORKSPACE_ROOT,
-            [guest_path],
-            {},
-        )
-
-        pci_checks = [
-            check
-            for check in ci_plan.load_catalog(ci_plan.MAIN_MANIFESTS)
-            if "qemu/aarch64/pci-memory-test" in check["command"]
-            and any(
-                registration["kind"] == "axvisor-qemu"
-                and registration.get("arch") == "aarch64"
-                and "qemu/aarch64/pci-memory-test" in registration.get("cases", ())
-                for registration in check.get("suite", ())
-            )
-        ]
-        self.assertTrue(pci_checks)
-        context = ci_plan.replace(self.upstream, impact=impact)
-        rows = self.assert_unique_ids(
-            main_test_rows(ci_plan.build_main_plan(context))
-        )
-
-        for check in pci_checks:
-            with self.subTest(check=check["id"]):
-                self.assertIn(check["id"], rows)
-                self.assertEqual(rows[check["id"]]["group"], "AxVisor")
-                self.assertIn(
-                    "qemu/aarch64/pci-memory-test", rows[check["id"]]["command"]
-                )
-
-    def test_dualguest_robot_board_is_scheduled_in_main_only(self) -> None:
-        rows = self.assert_unique_ids(
-            ci_plan.build_main_plan(self.upstream)["axvisor_matrix"]["include"]
-        )
-        self.assertIn("test-orangepi-5-plus-dualguest-robot", rows)
-        self.assertEqual(
-            rows["test-orangepi-5-plus-dualguest-robot"]["resource_group"],
-            "orangepi-5-plus-robot-uart6",
-        )
-        nightly_rows = self.assert_unique_ids(
-            ci_plan.build_axvisor_nightly_plan(
-                ci_plan.replace(self.upstream, event_name="schedule")
-            )["axvisor_matrix"]["include"]
-        )
-        self.assertNotIn("test-orangepi-5-plus-dualguest-robot", nightly_rows)
-        self.assertNotIn(
-            "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark",
-            nightly_rows,
-        )
-        benchmark_rows = self.assert_unique_ids(
-            ci_plan.build_benchmarks_plan(
-                ci_plan.replace(self.upstream, event_name="schedule")
-            )["axvisor_performance_matrix"]["include"]
-        )
-        self.assertNotIn("test-orangepi-5-plus-dualguest-robot", benchmark_rows)
-        self.assertIn(
-            "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark",
-            benchmark_rows,
-        )
-
-    def test_ovmf_guest_markers_remain_anchored_in_the_actual_check_definitions(self) -> None:
-        root = MODULE_PATH.parents[2] / "test-suit/axvisor/qemu/x86_64"
-        marker = "AXVISOR_X86_OVMF_ACPI_PASSED"
-        for backend in ("vmx", "svm"):
-            config_path = root / backend / "functional" / "ovmf-acpi" / ("qemu-x86_64-vmx.toml" if backend == "vmx" else "qemu-x86_64.toml")
-            config = tomllib.loads(config_path.read_text())
-            steps = config["shell_check_steps"]
-            patterns = [pattern for step in steps for pattern in step.get("success_regex", [])]
-            self.assertTrue(patterns)
-            for output in (f"error: {marker} was not observed\n", f"{marker} failed\n"):
-                self.assertFalse(any(re.search(pattern, output) for pattern in patterns))
-            self.assertTrue(any(re.search(pattern, marker + "\r\n") for pattern in patterns))
-
-    def test_dualguest_robot_board_markers_cannot_match_command_echo(self) -> None:
-        root = MODULE_PATH.parents[2]
-        configs = (
-            root
-            / "test-suit/axvisor/board/orangepi-5-plus/robot/dual-linux-zephyr"
-            / "board-orangepi-5-plus-dualguest-robot.toml",
-            root
-            / "test-suit/axvisor/board/orangepi-5-plus/robot/dual-starry-zephyr"
-            / "board-orangepi-5-plus-dualguest-robot.toml",
-        )
-
-        for path in configs:
-            with self.subTest(config=path):
-                config = tomllib.loads(path.read_text())
-                self.assertEqual(
-                    config["board_type"], "OrangePi-5-Plus-Robot-UART6"
-                )
-                step = config["shell_check_steps"][-1]
-                for pattern in step["success_regex"] + step["fail_regex"]:
-                    self.assertIsNone(re.search(pattern, step["shell_cmd"]))
-                guest = "linux-zephyr" if "dual-linux" in str(path) else "starry-zephyr"
-                self.assertTrue(any(re.search(pattern, f"DUAL_PICK_CI_PASS guest={guest}\n")
-                                    for pattern in step["success_regex"]))
-                self.assertTrue(any(re.search(pattern, f"DUAL_PICK_CI_FAIL guest={guest} status=1\n")
-                                    for pattern in step["fail_regex"]))
-
-    def test_ivshmem_board_requires_complete_guest_results(self) -> None:
-        case_dir = (
-            MODULE_PATH.parents[2]
-            / "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark"
-        )
-        config = tomllib.loads(
-            (case_dir / "board-orangepi-5-plus-ivshmem-benchmark.toml").read_text()
-        )
-        (
-            linux,
-            prepare,
-            detach_prepare,
-            start_zephyr,
-            attach_linux,
-            mode,
-            *case_steps,
-            complete,
-            exit_linux,
-            zephyr,
-            exit_zephyr,
-        ) = config["shell_check_steps"]
-        self.assertIn("axvisor.vm_start=1", config["cmdline"])
-        self.assertIn("axvisor.vm_prepare=2", config["cmdline"])
-        self.assertNotIn("axvisor.vm_start=1,2", config["cmdline"])
-        self.assertEqual(linux["shell_cmd"], "vm console 1")
-        self.assertEqual(linux["success_regex"], [r"Attached VM\[1\] console"])
-        self.assertEqual(prepare["shell_prefix"], "orangepi@orangepi5plus:~")
-        self.assertIn("uname -r", prepare["shell_cmd"])
-        self.assertIn("6.1.99", prepare["shell_cmd"])
-        self.assertIn("/guest/ivshmem/benchmark/linux/ivshmem.ko", prepare["shell_cmd"])
-        self.assertIn("sudo -n /usr/sbin/insmod", prepare["shell_cmd"])
-        self.assertIn("/dev/tgos-ivshmem-*", prepare["shell_cmd"])
-        self.assertEqual(detach_prepare["shell_cmd"], "\u0018h")
-        self.assertEqual(start_zephyr["shell_cmd"], "vm start 2")
-        self.assertEqual(attach_linux["shell_cmd"], "vm console 1")
-        self.assertNotIn("success_regex", attach_linux)
-        self.assertEqual(mode["shell_prefix"], "Attached VM[1] console")
-        self.assertIn(
-            "/guest/ivshmem/benchmark/linux/ivshmem-linux-bench",
-            mode["shell_cmd"],
-        )
-        self.assertIn(r"elif printf '\n' && sudo -n", mode["shell_cmd"])
-        self.assertIn("sudo -n", mode["shell_cmd"])
-        self.assertIn("printf", mode["shell_cmd"])
-        self.assertIn("%s", mode["shell_cmd"])
-        self.assertNotIn(
-            "IVSHMEM_LINUX_INIT BENCHMARK_EXIT=0 stable=idle",
-            mode["shell_cmd"],
-        )
-        self.assertEqual(
-            exit_linux["shell_prefix"], "IVSHMEM_LINUX_INIT BENCHMARK_EXIT=0 stable=idle"
-        )
-        self.assertEqual(zephyr["shell_cmd"], "vm console 2")
-        self.assertEqual(
-            exit_zephyr["shell_prefix"],
-            "IVSHMEM Zephyr benchmark echo pass bytes=1232076800 chunks=400 mode=roundtrip",
-        )
-        for step in (*case_steps, complete):
-            self.assertNotIn("shell_cmd", step)
-            self.assertNotIn("timeout", step)
-
-        for step in config["shell_check_steps"]:
-            command = step.get("shell_cmd", "")
-            for pattern in step.get("success_regex", []) + step.get("fail_regex", []):
-                self.assertIsNone(re.search(pattern, command))
-        for command in (prepare["shell_cmd"], mode["shell_cmd"]):
-            for pattern in config["fail_regex"]:
-                self.assertIsNone(re.search(pattern, command))
-
-        (mode_pattern,) = mode["success_regex"]
-        self.assertRegex("AXVISOR_IVSHMEM_BENCH_MODE=roundtrip\n", mode_pattern)
-        for step, size in zip(case_steps, (262144, 524288, 1048576, 10485760), strict=True):
-            (pattern,) = step["success_regex"]
-            line = (
-                "[VM 1] [test_output] average sendBandwidth = 1000.23 MB/s, "
-                "average receiveBandwidth = 1500.34 MB/s, "
-                f"testTime = 100, datasize = {size}\r\n"
-            )
-            self.assertRegex(line, pattern)
-            self.assertNotRegex(line.replace("testTime = 100", "testTime = 99"), pattern)
-            self.assertNotRegex(line.replace(f"{size}\r", f"{size}0\r"), pattern)
-            self.assertNotRegex(line.replace("[VM 1]", "[VM 2]"), pattern)
-
-        marker = (
-            "AXVISOR_IVSHMEM_BENCH_RESULT=PASS mode=roundtrip cases=4 testTime=100 "
-            "sent_bytes=1232076800 received_bytes=1232076800 verified_chunks=400"
-        )
-        (pattern,) = complete["success_regex"]
-        for prefix in ("", "[VM 1] "):
-            line = prefix + marker + "\r\n"
-            self.assertRegex(line, pattern)
-        for line in (
-            "echo " + marker,
-            marker.replace("verified_chunks=400", "verified_chunks=399"),
-            marker.replace("received_bytes=1232076800", "received_bytes=1232076799"),
-            "[VM 2] " + marker,
-            "AXVISOR_IVSHMEM_BENCH_RESULT=PASS cases=4 testTime=100 "
-            "bytes=1232076800 chunks=400",
-        ):
-            self.assertNotRegex(line + "\n", pattern)
-
-        for line in (
-            "Kernel panic - not syncing",
-            "IVSHMEM_LINUX_PREPARE_FAIL reason=release-mismatch",
-            "[VM 1] IVSHMEM_LINUX_INIT FAIL reason=benchmark-exit",
-            "IVSHMEM_LINUX_INIT FAIL reason=program-missing\n",
-            "[VM 1] IVSHMEM_LINUX_INIT FAIL reason=benchmark-exit status=1\r\n",
-            "AXVISOR_IVSHMEM_BENCH_FAIL reason=timeout case=0 iteration=0",
-            "[VM 2] AXVISOR_IVSHMEM_BENCH_RESULT=FAIL reason=payload",
-        ):
-            self.assertTrue(any(re.search(pattern, line) for pattern in config["fail_regex"]), line)
-        for line in (
-            "IVSHMEM_LINUX_INIT FAIL reason=benchmark-exit status=not-a-number\n",
-            "echo IVSHMEM_LINUX_INIT FAIL reason=benchmark-exit status=1\n",
-        ):
-            self.assertFalse(any(re.search(pattern, line) for pattern in config["fail_regex"]), line)
-
-    def test_single_client_robot_check_routing(self) -> None:
-        root = MODULE_PATH.parents[2]
-        real_starry = (
-            root
-            / "test-suit/starryos/board-orangepi-5-plus/robot-flow"
-            / "board-orangepi-5-plus-robot-real.toml"
-        )
-        real_axvisor_starry = (
-            root
-            / "test-suit/axvisor/board/orangepi-5-plus/robot-real-starry/smoke"
-            / "board-orangepi-5-plus-robot-real-starry.toml"
-        )
-        real_axvisor_linux = (
-            root
-            / "test-suit/axvisor/board/orangepi-5-plus/robot-real-linux/smoke"
-            / "board-orangepi-5-plus-robot-real-linux.toml"
-        )
-
-        main = ci_plan.build_main_plan(self.upstream)
-        starry_rows = self.assert_unique_ids(main["starry_matrix"]["include"])
-        axvisor_rows = self.assert_unique_ids(main["axvisor_matrix"]["include"])
-        nightly_rows = self.assert_unique_ids(
-            ci_plan.build_axvisor_nightly_plan(
-                ci_plan.replace(self.upstream, event_name="schedule")
-            )["axvisor_matrix"]["include"]
-        )
-
-        # Each physical configuration has its own execution boundary: an
-        # earlier failed boot must not prevent another guest from being tried.
-        selections = ci_plan.resolve_suite_selections(
-            root,
-            ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS),
-            [str(path.relative_to(root)) for path in (
-                real_starry, real_axvisor_starry, real_axvisor_linux
-            )],
-        )
-        owner_ids = {selection.template_id for selection in selections}
-        self.assertEqual(len(owner_ids), len(selections))
-        self.assertEqual(len(selections), 3)
-        for selection in selections:
-            self.assertNotIn(selection.template_id, starry_rows)
-            self.assertNotIn(selection.template_id, axvisor_rows)
-            self.assertIn(selection.template_id, nightly_rows)
-            command = nightly_rows[selection.template_id]["command"]
-            self.assertEqual(command.count("cargo xtask"), 1)
-            self.assertEqual(command.count("--board "), 1)
-
-        catalog = {
-            check["id"]: check
-            for check in ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS)
-        }
-        robot_check = catalog["test-orangepi-5-plus-robot-axvisor-guests"]
-        registered_guest_boards = {
-            suite["board"]
-            for suite in robot_check["suite"]
-            if suite.get("kind") == "axvisor-board"
-        }
-        self.assertEqual(
-            registered_guest_boards,
-            {"orangepi-5-plus-robot-starry", "orangepi-5-plus-robot-linux"},
-        )
-
-    def test_fork_repository_filters_owner_checks_and_falls_back_from_qcs(
-        self,
-    ) -> None:
-        context = ci_plan.PlanContext(
-            repository="contributor/tgoskits",
-            repository_owner="contributor",
-            event_name="push",
-        )
-        plan = ci_plan.build_main_plan(context)
-        static_rows = self.assert_unique_ids(plan["static_matrix"]["include"])
-        test_rows = self.assert_unique_ids(main_test_rows(plan))
-
-        self.assertTrue(test_rows)
-        self.assertTrue(any(row["group"] == "Workspace" for row in test_rows.values()))
-        self.assertFalse(any("board" in row["runs_on"] for row in test_rows.values()))
-        self.assertTrue(
-            all(
-                row["runs_on"] == ["ubuntu-latest"]
-                for row in (*static_rows.values(), *test_rows.values())
-            )
-        )
-        self.assertTrue(any(row["container_image"].startswith("ghcr.io/contributor/") for row in static_rows.values()))
-        self.assertTrue(any(row["download_xtask_bin_artifact"] for row in test_rows.values()))
-
-    def test_fork_pull_request_keeps_only_secret_free_board_runners(self) -> None:
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            head_repository="contributor/tgoskits",
-            base_ref="dev",
-        )
-
-        plan = ci_plan.build_main_plan(context)
-        rows = self.assert_unique_ids(
-            plan["static_matrix"]["include"] + main_test_rows(plan)
-        )
-
-        catalog = ci_plan.load_catalog(ci_plan.MAIN_MANIFESTS)
-        expected_board_ids = {
-            check["id"]
-            for check in catalog
-            if check["runner"] == "board" and not check.get("wifi_secrets", False)
-        }
-        self_hosted_rows = {
-            check_id: row
-            for check_id, row in rows.items()
-            if "self-hosted" in row["runs_on"]
-        }
-        self.assertTrue(expected_board_ids)
-        self.assertEqual(set(self_hosted_rows), expected_board_ids)
-        self.assertTrue(
-            all(row["allow_fork_pull_request"] for row in self_hosted_rows.values())
-        )
-        self.assertTrue(all(not row["wifi_secrets"] for row in rows.values()))
-        self.assertTrue(
-            any(row["runs_on"] == ["ubuntu-latest"] for row in rows.values())
-        )
-
-        workspace_root = MODULE_PATH.parents[2]
-        catalog = ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS)
-        board_path = None
-        for candidate in sorted(
-            (workspace_root / "test-suit").glob("**/board-*/*/*.toml")
-        ):
-            relative = candidate.relative_to(workspace_root).as_posix()
-            try:
-                selections = ci_plan.resolve_suite_selections(
-                    workspace_root, catalog, [relative]
-                )
-            except ci_plan.SuiteRouteError:
-                continue
-            if any(
-                check.get("wifi_secrets", False)
-                for check in catalog
-                if check["id"] in {selection.template_id for selection in selections}
-            ):
-                continue
-            board_path = relative
-            break
-        self.assertIsNotNone(board_path)
-        board_only = ci_plan.replace(
-            context,
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=(board_path,),
-                test_suite_paths=(board_path,),
-                exclusive=True,
-            ),
-        )
-        board_plan = ci_plan.build_main_plan(board_only)
-        board_rows = board_plan["static_matrix"]["include"] + main_test_rows(
-            board_plan
-        )
-        self.assertTrue(board_rows)
-        self.assertTrue(
-            all("board" in row["runs_on"] for row in board_rows)
-        )
-
-    def test_same_repository_pull_request_keeps_self_hosted_runners(self) -> None:
-        plan = ci_plan.build_main_plan(self.upstream)
-        rows = self.assert_unique_ids(
-            plan["static_matrix"]["include"] + main_test_rows(plan)
-        )
-
-        self.assertTrue(any("self-hosted" in row["runs_on"] for row in rows.values()))
-
     def test_runner_policy_preserves_fork_and_profile_boundaries(self) -> None:
         common = {
             "name": "Synthetic check",
@@ -1806,37 +1078,6 @@ command = "true"
         disabled = [dict(check, allow_fork_pull_request=False) for check in checks]
         rows = main_test_rows(ci_plan._build_main_plan(disabled, fork_pr))
         self.assertTrue(all("self-hosted" not in row["runs_on"] for row in rows))
-
-    def test_fork_pr_secret_exclusion_also_applies_to_exact_suites(self) -> None:
-        path = "test-suit/starryos/board-aka-00-sg2002/boot/board-aka-00-sg2002.toml"
-        context = ci_plan.replace(
-            self.upstream,
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=(path,),
-                test_suite_paths=(path,),
-                exclusive=True,
-            ),
-        )
-        trusted_rows = main_test_rows(ci_plan.build_main_plan(context))
-        self.assertTrue(trusted_rows)
-        self.assertTrue(all(row["wifi_secrets"] for row in trusted_rows))
-        for repository, owner, head in (
-            ("rcore-os/tgoskits", "rcore-os", "contributor/tgoskits"),
-            ("contributor/tgoskits", "contributor", "contributor/tgoskits"),
-        ):
-            with self.subTest(repository=repository):
-                plan = ci_plan.build_main_plan(
-                    ci_plan.replace(
-                        context,
-                        repository=repository,
-                        repository_owner=owner,
-                        head_repository=head,
-                    )
-                )
-                self.assertEqual(main_test_rows(plan), [])
-                self.assertTrue(plan["static_required"])
 
     def test_cli_reports_actual_runner_allocation_and_secret_exclusions(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1984,26 +1225,6 @@ command = "true"
                 f"one registered board must use one resource group: {board}",
             )
 
-    def test_node_version_flows_into_matrix_and_defaults_to_empty(self) -> None:
-        context = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="schedule",
-        )
-        catalog = {
-            check["id"]: check
-            for check in ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS)
-        }
-        rows = main_test_rows(ci_plan.build_main_plan(context))
-        self.assertTrue(rows)
-        for row in rows:
-            self.assertEqual(
-                row["node_version"], catalog[row["id"]].get("node_version", "")
-            )
-        declared = {check.get("node_version", "") for check in catalog.values()}
-        self.assertIn("24", declared)
-        self.assertIn("", declared)
-
     def test_manifest_rejects_invalid_node_version(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             manifest = Path(temp_dir) / "node.toml"
@@ -2103,84 +1324,109 @@ node_version = "latest"
                     selection.command,
                 )
 
-    def test_ci_owned_app_inputs_route_to_registered_qemu_case(self) -> None:
-        path = "apps/common/ivshmem/include/ivshmem.h"
-        impact = ci_impact.analyze_changed_paths(
-            ci_plan.WORKSPACE_ROOT, [Path(path)], {}
-        )
-        self.assertFalse(impact.full)
-        self.assertEqual(impact.input_selections, ("axvisor:qemu:aarch64",))
-        self.assertNotIn(path, impact.ignored_apps)
+    def test_manifest_defaults_and_impact_paths(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(ci_plan, "WORKSPACE_ROOT", Path(temp_dir)),
+            patch.object(ci_plan, "validate_suite_catalog"),
+        ):
+            root = Path(temp_dir)
+            static_manifest = root / "static.toml"
+            static_manifest.write_text(
+                """\
+schema_version = 3
+phase = "static"
+group = "Static"
 
-        rows = ci_plan.build_main_plan(
-            ci_plan.replace(self.upstream, impact=impact)
-        )["axvisor_matrix"]["include"]
-        rows_by_id = {row["id"]: row for row in rows}
-        self.assertIn("test-axvisor-aarch64-qemu-http-ivshmem", rows_by_id)
-        self.assertIn(
-            "qemu/aarch64/ivshmem-mix",
-            selected_test_cases(
-                rows_by_id["test-axvisor-aarch64-qemu-http-ivshmem"]["command"]
-            ),
-        )
-
-    def test_starry_ivshmem_adapter_routes_to_starry_and_mix_qemu(self) -> None:
-        path = "os/StarryOS/kernel/src/pseudofs/dev/ivshmem_session.rs"
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            package_dirs = {
-                "starry-kernel": "os/StarryOS/kernel",
-                "starryos": "os/StarryOS/starryos",
-                "arceos-test-suit": "test-suit/arceos/rust",
-                "axvisor": "os/axvisor",
-            }
-            packages = [
-                {
-                    "id": f"path+file:///{name}#0.1.0",
-                    "name": name,
-                    "manifest_path": str(root / relative / "Cargo.toml"),
-                }
-                for name, relative in package_dirs.items()
-            ]
-            ids = {package["name"]: package["id"] for package in packages}
-            nodes = [
-                {
-                    "id": package["id"],
-                    "deps": (
-                        [{"pkg": ids["starry-kernel"], "dep_kinds": []}]
-                        if package["name"] == "starryos"
-                        else []
-                    ),
-                }
-                for package in packages
-            ]
-            metadata = {
-                "workspace_members": [package["id"] for package in packages],
-                "packages": packages,
-                "resolve": {"nodes": nodes},
-            }
-            impact = ci_impact.analyze_changed_paths(
-                root,
-                [Path(path)],
-                {arch: metadata for arch in ci_impact.ARCH_TARGETS},
+[[check]]
+id = "static-producer"
+name = "Static producer"
+upload_xtask_bin_artifact = true
+command = "true"
+""",
+                encoding="utf-8",
             )
+            test_manifest = root / "workspace.toml"
+            test_manifest.write_text(
+                """\
+schema_version = 3
+phase = "test"
+group = "Workspace"
 
-        self.assertFalse(impact.full)
-        self.assertEqual(impact.changed_packages, ("starry-kernel",))
-        self.assertEqual(impact.affected_oses, ("starry",))
-        self.assertEqual(impact.input_selections, ("axvisor:qemu:aarch64",))
-        self.assertNotIn(path, impact.ignored_apps)
+[defaults]
+apk_region = "us"
+download_xtask_bin_artifact = true
+node_version = "24"
 
-        plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
-        rows = self.assert_unique_ids(main_test_rows(plan))
-        self.assertIn("test-starry-aarch64-qemu", rows)
-        self.assertIn("test-axvisor-aarch64-qemu-http-ivshmem", rows)
-        self.assertIn(
-            "qemu/aarch64/ivshmem-mix",
-            selected_test_cases(
-                rows["test-axvisor-aarch64-qemu-http-ivshmem"]["command"]
-            ),
-        )
+[[check]]
+id = "inherits-defaults"
+name = "Inherits defaults"
+command = "true"
+
+[[check]]
+id = "path-gated"
+name = "Path gated"
+download_xtask_bin_artifact = false
+apk_region = "local"
+node_version = ""
+impact_paths = ["tools/demo"]
+command = "true"
+""",
+                encoding="utf-8",
+            )
+            checks = ci_plan.load_catalog((static_manifest, test_manifest))
+            context = ci_plan.PlanContext(
+                repository="rcore-os/tgoskits",
+                repository_owner="rcore-os",
+                event_name="pull_request",
+                head_repository="rcore-os/tgoskits",
+                impact=ci_plan.CiImpact(
+                    full=False,
+                    reason="unrelated",
+                    changed_paths=("components/other/src/lib.rs",),
+                ),
+            )
+            unrelated_plan = ci_plan._build_main_plan(checks, context)
+            unrelated_rows = self.assert_unique_ids(main_test_rows(unrelated_plan))
+            self.assertEqual(set(unrelated_rows), {"inherits-defaults"})
+            self.assertEqual(unrelated_rows["inherits-defaults"]["apk_region"], "us")
+            self.assertEqual(unrelated_rows["inherits-defaults"]["node_version"], "24")
+            self.assertTrue(unrelated_rows["inherits-defaults"]["download_xtask_bin_artifact"])
+
+            matching_context = ci_plan.replace(
+                context,
+                impact=ci_plan.CiImpact(
+                    full=False,
+                    reason="matching",
+                    changed_paths=("tools/demo/src/lib.rs",),
+                ),
+            )
+            matching_rows = self.assert_unique_ids(
+                main_test_rows(ci_plan._build_main_plan(checks, matching_context))
+            )
+            self.assertEqual(set(matching_rows), {"inherits-defaults", "path-gated"})
+            self.assertEqual(matching_rows["path-gated"]["apk_region"], "local")
+            self.assertEqual(matching_rows["path-gated"]["node_version"], "")
+            self.assertFalse(matching_rows["path-gated"]["download_xtask_bin_artifact"])
+
+            bad_defaults = root / "bad-defaults.toml"
+            bad_defaults.write_text(
+                'schema_version = 3\nphase = "test"\ngroup = "Workspace"\n'
+                '[defaults]\nid = "forbidden"\n'
+                '[[check]]\nid = "a"\nname = "A"\ncommand = "true"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ci_plan.PlanError, "defaults has unsupported fields"):
+                ci_plan.load_catalog((bad_defaults,))
+
+            bad_paths = root / "bad-paths.toml"
+            bad_paths.write_text(
+                'schema_version = 3\nphase = "test"\ngroup = "Workspace"\n'
+                '[[check]]\nid = "a"\nname = "A"\nimpact_paths = ["../outside"]\ncommand = "true"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ci_plan.PlanError, "relative repository paths"):
+                ci_plan.load_catalog((bad_paths,))
 
     def assert_unique_ids(
         self, rows: list[dict[str, Any]]

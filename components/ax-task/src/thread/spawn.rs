@@ -31,6 +31,7 @@ pub struct ThreadBuilder {
     guard_size: usize,
     policy: SchedulePolicy,
     affinity: Option<CpuSet>,
+    placement: super::spec::ThreadPlacement,
     os_extension: Option<ThreadExtension>,
 }
 
@@ -44,6 +45,7 @@ impl ThreadBuilder {
             guard_size: 0,
             policy: SchedulePolicy::default(),
             affinity: None,
+            placement: super::spec::ThreadPlacement::Shared,
             os_extension: None,
         }
     }
@@ -72,6 +74,17 @@ impl ThreadBuilder {
         self.affinity = Some(affinity);
         self
     }
+    /// Places the new thread on the CPU identified by the exclusive permit.
+    pub fn exclusive_permit(mut self, permit: crate::runtime::ExclusiveThreadPermit) -> Self {
+        self.placement = super::spec::ThreadPlacement::Exclusive(permit);
+        self
+    }
+
+    pub(crate) fn local_service(mut self) -> Self {
+        self.placement = super::spec::ThreadPlacement::LocalService;
+        self
+    }
+
     /// Transfers an OS extension directly to the scheduler record.
     pub fn extension(mut self, extension: ThreadExtension) -> Self {
         self.os_extension = Some(extension);
@@ -121,6 +134,7 @@ impl ThreadBuilder {
         // SAFETY: the integration constructor transfers the owning resource bundle.
         let mut spec = unsafe { ThreadSpec::new(self.policy).with_resources(resources) };
         spec.execution = Some(execution);
+        spec.placement = self.placement;
         if let Some(extension) = self.os_extension.take() {
             spec = spec.with_extension(extension);
         }

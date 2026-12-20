@@ -1,5 +1,6 @@
 use core::ops::RangeBounds;
 
+/// Reset-line identifier for a Rockchip CRU reset controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RstId(u64);
 
@@ -39,6 +40,7 @@ impl RstId {
         self.0
     }
 
+    /// Creates a reset identifier from its raw CRU reset number.
     pub const fn new(value: u64) -> Self {
         RstId(value)
     }
@@ -54,6 +56,7 @@ impl RangeBounds<RstId> for RstId {
     }
 }
 
+/// MMIO-backed Rockchip reset controller; each 32-bit bank covers 16 reset lines.
 #[derive(Clone)]
 pub struct ResetRockchip {
     base: usize,
@@ -68,6 +71,7 @@ impl ResetRockchip {
         }
     }
 
+    /// Asserts reset `id` by writing its bit and corresponding high-halfword mask.
     pub fn reset_assert(&self, id: RstId) {
         let bank = id.value() / 16;
         let offset = id.value() % 16;
@@ -80,6 +84,7 @@ impl ResetRockchip {
         }
     }
 
+    /// Deasserts reset `id` by clearing its bank bit through the high-halfword mask.
     pub fn reset_deassert(&self, id: RstId) {
         let bank = id.value() / 16;
         let offset = id.value() % 16;

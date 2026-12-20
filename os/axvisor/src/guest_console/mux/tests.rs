@@ -6,15 +6,18 @@ fn deferred_output_survives_stop_but_rejects_a_replaced_backend_generation() {
     let mux = GuestConsoleMux::new();
     let old = mux.core.create_serial_backend(1);
     let current = mux.core.create_serial_backend(1);
-    assert!(!mux.core.replay_guest_output(1, old.generation, b"stale\n"));
+    assert!(
+        !mux.core
+            .format_output(1, old.generation, b"stale\n", &mut Vec::new())
+    );
     assert!(
         mux.core
-            .replay_guest_output(1, current.generation, b"current\n")
+            .format_output(1, current.generation, b"current\n", &mut Vec::new())
     );
     mux.mark_stopped(1);
     assert!(
         mux.core
-            .replay_guest_output(1, current.generation, b"stopped\n")
+            .format_output(1, current.generation, b"stopped\n", &mut Vec::new())
     );
 }
 
@@ -28,15 +31,17 @@ fn lifecycle_reconciliation_replays_output_accepted_before_stop() {
     mux.set_vm_states([], [(1, backend.generation)], []);
     assert!(
         mux.core
-            .replay_guest_output(1, backend.generation, b"trailing\n")
+            .format_output(1, backend.generation, b"trailing\n", &mut Vec::new())
     );
 
     mux.set_running([]);
 
-    assert!(
-        mux.core
-            .replay_guest_output(1, backend.generation, b"accepted before stop\n")
-    );
+    assert!(mux.core.format_output(
+        1,
+        backend.generation,
+        b"accepted before stop\n",
+        &mut Vec::new()
+    ));
 }
 
 #[cfg_attr(axtest, axtest::axtest)]
@@ -66,7 +71,7 @@ fn stale_lifecycle_snapshot_does_not_invalidate_a_recreated_backend() {
 
     assert!(
         mux.core
-            .replay_guest_output(1, current.generation, b"current\n")
+            .format_output(1, current.generation, b"current\n", &mut Vec::new())
     );
 }
 
@@ -81,14 +86,14 @@ fn stale_backend_removal_does_not_remove_a_recreated_backend() {
     assert!(!mux.remove_if_backend(stale));
     assert!(
         mux.core
-            .replay_guest_output(1, current.generation, b"current\n")
+            .format_output(1, current.generation, b"current\n", &mut Vec::new())
     );
 
     let current_identity = mux.backend_identity(1).unwrap();
     assert!(mux.remove_if_backend(current_identity));
     assert!(
         !mux.core
-            .replay_guest_output(1, current.generation, b"removed\n")
+            .format_output(1, current.generation, b"removed\n", &mut Vec::new())
     );
 }
 
@@ -115,7 +120,7 @@ fn deferred_output_restores_pruned_startup_formatting_state() {
 
     assert!(
         mux.core
-            .replay_guest_output(1, backend.generation, b"startup\n")
+            .format_output(1, backend.generation, b"startup\n", &mut Vec::new())
     );
 }
 
@@ -259,8 +264,8 @@ fn network_input_reaches_its_guest_without_changing_physical_foreground() {
     assert_eq!(mux.attached_vm(), Some(1));
 
     let mut input = [0u8; 16];
-    assert_eq!(backend_1.read(&mut input), 0);
-    let read = backend_2.read(&mut input);
+    assert_eq!(backend_1.try_read(&mut input), 0);
+    let read = backend_2.try_read(&mut input);
     assert_eq!(&input[..read], b"uptime\r");
 }
 
@@ -300,7 +305,7 @@ fn guest_input_overflow_is_reported_once_until_the_guest_drains_input() {
     );
     drop(state);
 
-    assert_eq!(backend.read(&mut [0]), 1);
+    assert_eq!(backend.try_read(&mut [0]), 1);
     let mut state = mux.core.lock_state();
     assert!(!enqueue_guest_input(&mut state, 1, b"w"));
     assert!(enqueue_guest_input(&mut state, 1, b"q"));
@@ -332,7 +337,7 @@ fn non_shortcut_ctrl_x_sequences_reach_the_current_console() {
 
     assert_eq!(route_shortcut(&mux, b'z'), ConsoleInputEvent::Consumed);
     let mut input = [0u8; 2];
-    assert_eq!(backend.read(&mut input), 2);
+    assert_eq!(backend.try_read(&mut input), 2);
     assert_eq!(input, [CTRL_X, b'z']);
 
     assert_eq!(route_shortcut(&mux, b'h'), ConsoleInputEvent::Detached(7));
@@ -351,7 +356,7 @@ fn doubled_ctrl_x_reaches_the_current_console_as_one_byte() {
 
     assert_eq!(route_shortcut(&mux, CTRL_X), ConsoleInputEvent::Consumed);
     let mut input = [0u8; 2];
-    assert_eq!(backend.read(&mut input), 1);
+    assert_eq!(backend.try_read(&mut input), 1);
     assert_eq!(input[0], CTRL_X);
 }
 
@@ -377,7 +382,7 @@ fn stopped_or_removed_guest_invalidates_its_serial_backend_generation() {
     assert!(mux.mark_stopped(4));
 
     let mut input = [0u8; 1];
-    assert_eq!(backend.read(&mut input), 0);
+    assert_eq!(backend.try_read(&mut input), 0);
     assert_eq!(
         mux.core
             .format_guest_output(4, backend.generation, b"late output"),
@@ -386,7 +391,7 @@ fn stopped_or_removed_guest_invalidates_its_serial_backend_generation() {
 
     let removed_backend = mux.core.create_serial_backend(3);
     mux.remove(3);
-    removed_backend.write(b"late output");
+    assert_eq!(removed_backend.try_write(b"late output"), 0);
     assert!(!mux.core.lock_state().guests.contains_key(&3));
 }
 
@@ -674,8 +679,8 @@ fn replacement_backend_invalidates_the_previous_vm_generation() {
     mux.route_host_byte(b'x');
 
     let mut input = [0u8; 1];
-    assert_eq!(stale_backend.read(&mut input), 0);
-    assert_eq!(current_backend.read(&mut input), 1);
+    assert_eq!(stale_backend.try_read(&mut input), 0);
+    assert_eq!(current_backend.try_read(&mut input), 1);
     assert_eq!(input, [b'x']);
     assert_eq!(
         mux.core
@@ -693,20 +698,63 @@ fn stale_backends_leave_output_arbitration_unchanged() {
     mux.set_running([1]);
     mux.mark_stopped(1);
     let stopped_snapshot = mux.core.lock_state().output.snapshot();
-    stopped.write(b"late stopped output");
+    assert_eq!(stopped.try_write(b"late stopped output"), 0);
     assert_eq!(mux.core.lock_state().output.snapshot(), stopped_snapshot);
 
     let removed = mux.core.create_serial_backend(2);
     mux.set_running([2]);
     mux.remove(2);
     let removed_snapshot = mux.core.lock_state().output.snapshot();
-    removed.write(b"late removed output");
+    assert_eq!(removed.try_write(b"late removed output"), 0);
     assert_eq!(mux.core.lock_state().output.snapshot(), removed_snapshot);
 
     let replaced = mux.core.create_serial_backend(3);
     mux.set_running([3]);
     let _current = mux.core.create_serial_backend(3);
     let replaced_snapshot = mux.core.lock_state().output.snapshot();
-    replaced.write(b"late replaced output");
+    assert_eq!(replaced.try_write(b"late replaced output"), 0);
     assert_eq!(mux.core.lock_state().output.snapshot(), replaced_snapshot);
+}
+
+#[cfg_attr(axtest, axtest::axtest)]
+#[cfg_attr(not(axtest), test)]
+fn live_output_follows_the_unwritten_replay_suffix() {
+    let mux = &GUEST_CONSOLE_MUX;
+    let id = 73;
+    let backend = mux.core.create_serial_backend(id);
+    mux.mark_running(id);
+    let mut worker = SerialOutputWorker::default();
+    let mut replay = Vec::new();
+    for _ in 0..5 {
+        let bytes = [b'r'; SERIAL_BATCH];
+        assert_eq!(backend.try_write(&bytes), bytes.len());
+        replay.extend_from_slice(&bytes);
+        worker
+            .service(
+                || 0,
+                |_, bytes| {
+                    assert!(bytes.is_empty());
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+    assert!(mux.attach(id));
+    let queued = mux.activate(id).unwrap();
+    assert_eq!(queued, replay);
+    let mut output = queued[..512].to_vec();
+    assert_eq!(backend.try_write(b"live"), 4);
+    worker
+        .service(
+            || queued.len() - 512,
+            |prior, bytes| {
+                output.extend_from_slice(&queued[512..512 + prior]);
+                output.extend_from_slice(bytes);
+                Ok(())
+            },
+        )
+        .unwrap();
+    mux.remove(id);
+    replay.extend_from_slice(b"live");
+    assert!(output == replay, "live bytes overtook queued replay");
 }

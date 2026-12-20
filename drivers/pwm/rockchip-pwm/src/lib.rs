@@ -33,6 +33,7 @@ register_bitfields![u32,
         ONESHOT_COUNT OFFSET(24) NUMBITS(8) []
     ]
 ];
+/// Size in bytes of the RK3328-compatible PWM v3 register window.
 pub const RK_PWM_MMIO_SIZE: usize = 0x10;
 
 /// Exclusive owner of a PWM v3 register window; synchronization belongs to the caller.

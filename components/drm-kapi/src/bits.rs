@@ -7,16 +7,40 @@ use core::{
     sync::atomic::{AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
+/// A primitive integer word that supports atomic bit operations.
 pub trait BitWord: Copy {
+    /// Converts this word to a `u64`, sign-extending signed types and
+    /// zero-extending unsigned types.
     fn to_u64(self) -> u64;
+    /// Constructs a word from the low bits of `value`, truncating as needed.
     fn from_u64(value: u64) -> Self;
+    /// Atomically loads the word at `ptr` with acquire ordering.
+    ///
+    /// `ptr` must point to a live, properly aligned `Self` that is not being
+    /// accessed non-atomically.
     fn load(ptr: *const Self) -> u64;
+    /// Atomically ORs `mask` into the word at `ptr`, returning its old value.
+    ///
+    /// `ptr` must point to a live, properly aligned `Self` used only for
+    /// atomic accesses during the operation.
     fn fetch_or(ptr: *mut Self, mask: u64) -> u64;
+    /// Atomically ANDs `mask` with the word at `ptr`, returning its old value.
+    ///
+    /// `ptr` must point to a live, properly aligned `Self` used only for
+    /// atomic accesses during the operation.
     fn fetch_and(ptr: *mut Self, mask: u64) -> u64;
+    /// Atomically stores `value` at `ptr` with release ordering.
+    ///
+    /// `ptr` must point to a live, properly aligned `Self` used only for
+    /// atomic accesses during the operation.
     fn store(ptr: *mut Self, value: u64);
 }
 
 #[macro_export]
+/// Implements [`BitWord`] for a primitive integer using an equal-width atomic.
+///
+/// The macro expects `$ty` and `$atomic` to have identical size and alignment,
+/// and `$bits` to be the unsigned integer type used for atomic bit operations.
 macro_rules! impl_word {
     ($ty:ty, $atomic:ty, $bits:ty) => {
         impl BitWord for $ty {
@@ -52,7 +76,9 @@ impl_word!(u64, AtomicU64, u64);
 impl_word!(i64, AtomicU64, u64);
 impl_word!(usize, AtomicU64, u64);
 
+/// A bit index type that can be converted to the unsigned index used by bitops.
 pub trait BitIndex: Copy {
+    /// Returns this index as a `u32` bit position.
     fn index(self) -> u32;
 }
 impl BitIndex for u32 {
@@ -72,17 +98,29 @@ impl BitIndex for usize {
 }
 
 #[inline]
+/// Tests whether `bit` is set in `word`.
+///
+/// The bit index is reduced modulo the width of `W`, matching Linux word-sized
+/// bit operations.
 pub fn test_bit<I: BitIndex, W: BitWord>(bit: I, word: &W) -> bool {
     W::load(word) & (1u64 << (bit.index() % (core::mem::size_of::<W>() as u32 * 8))) != 0
 }
 
 #[inline]
+/// Atomically sets `bit` in `word`.
+///
+/// The index is reduced modulo the width of `W`; the operation uses the word's
+/// atomic fetch-or primitive and discards the previous value.
 pub fn set_bit<I: BitIndex, W: BitWord>(bit: I, word: &mut W) {
     let bit = bit.index() % (core::mem::size_of::<W>() as u32 * 8);
     let _ = W::fetch_or(word, 1u64 << bit);
 }
 
 #[inline]
+/// Atomically clears `bit` in `word`.
+///
+/// The index is reduced modulo the width of `W`; the operation uses the word's
+/// atomic fetch-and primitive and discards the previous value.
 pub fn clear_bit<I: BitIndex, W: BitWord>(bit: I, word: &mut W) {
     let bit = bit.index() % (core::mem::size_of::<W>() as u32 * 8);
     let _ = W::fetch_and(word, !(1u64 << bit));
@@ -149,18 +187,28 @@ pub unsafe extern "C" fn wait_on_bit(word: *mut c_ulong, bit: i32, state: i32) -
 }
 
 #[inline]
+/// Atomically sets `bit` and returns whether it was previously set.
+///
+/// The index is reduced modulo the width of `W`.
 pub fn test_and_set_bit<I: BitIndex, W: BitWord>(bit: I, word: &mut W) -> bool {
     let bit = bit.index() % (core::mem::size_of::<W>() as u32 * 8);
     W::fetch_or(word, 1u64 << bit) & (1u64 << bit) != 0
 }
 
 #[inline]
+/// Atomically clears `bit` and returns whether it was previously set.
+///
+/// The index is reduced modulo the width of `W`.
 pub fn test_and_clear_bit<I: BitIndex, W: BitWord>(bit: I, word: &mut W) -> bool {
     let bit = bit.index() % (core::mem::size_of::<W>() as u32 * 8);
     W::fetch_and(word, !(1u64 << bit)) & (1u64 << bit) != 0
 }
 
 #[inline]
+/// Sets `bit` with a non-atomic read-modify-write and returns its old value.
+///
+/// Callers must serialize this operation with other modifications to `word`;
+/// unlike [`test_and_set_bit`], it is not an atomic read-modify-write cycle.
 pub fn __test_and_set_bit<I: BitIndex, W: BitWord>(bit: I, word: &mut W) -> bool {
     let bit = bit.index() % (core::mem::size_of::<W>() as u32 * 8);
     let old = W::load(word);
@@ -169,6 +217,10 @@ pub fn __test_and_set_bit<I: BitIndex, W: BitWord>(bit: I, word: &mut W) -> bool
 }
 
 #[inline]
+/// Sets `bit` with a non-atomic read-modify-write.
+///
+/// Callers must serialize this operation with other modifications to `word`;
+/// unlike [`set_bit`], it is not an atomic read-modify-write cycle.
 pub fn __set_bit<I: BitIndex, W: BitWord>(bit: I, word: &mut W) {
     let bit = bit.index() % (core::mem::size_of::<W>() as u32 * 8);
     let old = W::load(word);
@@ -176,6 +228,10 @@ pub fn __set_bit<I: BitIndex, W: BitWord>(bit: I, word: &mut W) {
 }
 
 #[inline]
+/// Clears `bit` with a non-atomic read-modify-write.
+///
+/// Callers must serialize this operation with other modifications to `word`;
+/// unlike [`clear_bit`], it is not an atomic read-modify-write cycle.
 pub fn __clear_bit<I: BitIndex, W: BitWord>(bit: I, word: &mut W) {
     let bit = bit.index() % (core::mem::size_of::<W>() as u32 * 8);
     let old = W::load(word);
@@ -183,16 +239,21 @@ pub fn __clear_bit<I: BitIndex, W: BitWord>(bit: I, word: &mut W) {
 }
 
 #[inline]
+/// Returns the low 32 bits of `value`.
 pub fn lower_32_bits<W: BitWord>(value: W) -> u32 {
     value.to_u64() as u32
 }
 
 #[inline]
+/// Returns the high 32 bits of `value` as a `u32`.
 pub fn upper_32_bits<W: BitWord>(value: W) -> u32 {
     (value.to_u64() >> 32) as u32
 }
 
 #[inline]
+/// Shifts `value` to the position selected by the lowest set bit of `mask`.
+///
+/// `mask` is expected to be a contiguous field mask. A zero mask produces zero.
 pub fn field_prep(mask: u32, value: u32) -> u32 {
     if mask == 0 {
         0
@@ -202,11 +263,19 @@ pub fn field_prep(mask: u32, value: u32) -> u32 {
 }
 
 #[inline]
+/// Returns whether `value` fits in the contiguous field described by `mask`.
+///
+/// `mask` must be a nonzero contiguous field mask. The comparison uses the
+/// maximum value that fits under the mask.
 pub const fn field_fit(mask: u32, value: u32) -> bool {
     value <= (mask >> mask.trailing_zeros())
 }
 
 #[inline]
+/// Returns the base-2 logarithm rounded up to the next integer.
+///
+/// Values zero and one return zero; every other value returns the number of
+/// bits required to represent `n - 1`.
 pub const fn order_base_2(n: u32) -> u32 {
     if n <= 1 {
         0
@@ -216,6 +285,10 @@ pub const fn order_base_2(n: u32) -> u32 {
 }
 
 #[inline]
+/// Returns the single-bit mask at bit position `n`.
+///
+/// The shift uses wrapping semantics, so positions at or above 32 wrap modulo
+/// the width of `u32`.
 pub const fn bit(n: u32) -> u32 {
     1u32.wrapping_shl(n)
 }
@@ -227,11 +300,17 @@ pub const fn circ_space(head: u32, tail: u32, size: u32) -> u32 {
 }
 
 #[inline]
+/// Iterates over set bit positions below `limit` in ascending order.
+///
+/// `limit` must not exceed 64, the width of `word`.
 pub fn for_each_set_bit(word: u64, limit: u32) -> impl Iterator<Item = u32> {
     (0..limit).filter(move |bit| word & (1u64 << bit) != 0)
 }
 
 #[inline]
+/// Returns whether `value` is aligned to `alignment`.
+///
+/// `alignment` must be a power of two. A zero alignment always returns `false`.
 pub fn is_aligned<V: BitWord, A: BitWord>(value: V, alignment: A) -> bool {
     let alignment = alignment.to_u64();
     alignment != 0 && value.to_u64() & (alignment - 1) == 0

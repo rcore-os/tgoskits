@@ -1,3 +1,5 @@
+//! IRQ-driven block runtime, completion tracking, and device statistics.
+
 mod channel;
 mod completion;
 mod dma;

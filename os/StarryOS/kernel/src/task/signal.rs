@@ -397,14 +397,14 @@ pub(crate) fn check_signals_with_outcome(
             }
         },
         || {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 let state = ax_runtime::thread::capture_current_user_fp_state().expect(
                     "signal delivery must capture FPU state from ordinary current task context",
                 );
                 starry_signal::arch::SignalFpState::new(state)
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
                 starry_signal::arch::SignalFpState
             }
@@ -663,18 +663,37 @@ pub fn send_signal_to_thread(
         .map(get_process_data_by_number)
         .transpose()?
         .map(|process| process.identity());
-    send_signal_to_task(&task, expected_process, sig)
+    send_signal_to_task(&task, expected_process, sig).map(|_| ())
 }
 
 /// Queues a thread signal under the common clone/exit publication gate.
 /// All scheduler notifications happen after the gate and disposition lock.
 pub(crate) fn queue_thread_signal(thread: &Thread, sig: SignalInfo) -> bool {
+    let signo = sig.signo();
+    let Some(deliverable) = queue_thread_signal_status(thread, sig) else {
+        return false;
+    };
+    wake_queued_thread_signal(thread, signo, deliverable);
+    deliverable
+}
+
+/// Returns `None` when thread exit won the publication gate.
+fn queue_thread_signal_status(thread: &Thread, sig: SignalInfo) -> Option<bool> {
     let process = &thread.proc_data;
     let deliverable = {
         let _update = process.thread_group_update();
+        if thread.signal().is_exiting() {
+            return None;
+        }
         let defer_fatal = process.ptrace_tracer_identity().is_some() || process.is_job_stopped();
-        thread.signal().send_signal(sig, defer_fatal)
+        thread.signal().try_send_signal(sig, defer_fatal)?
     };
+    Some(deliverable)
+}
+
+fn wake_queued_thread_signal(thread: &Thread, signo: Signo, deliverable: bool) {
+    let process = &thread.proc_data;
+    thread.signal().wake_sigwait(signo);
     if !wake_exiting_signal_group(process)
         && deliverable
         && let Some(id) = thread.scheduler_id()
@@ -683,7 +702,6 @@ pub(crate) fn queue_thread_signal(thread: &Thread, sig: SignalInfo) -> bool {
     {
         task.interrupt();
     }
-    deliverable
 }
 
 /// A group decision precedes every stop release and task wake. The per-thread
@@ -709,7 +727,7 @@ pub(crate) fn send_signal_to_task(
     task: &UserTaskRef,
     expected_process: Option<Arc<PidIdentity>>,
     sig: Option<SignalInfo>,
-) -> StarryResult<()> {
+) -> StarryResult<bool> {
     let thread = task.as_thread();
     if expected_process
         .is_some_and(|expected| !Arc::ptr_eq(&expected, &thread.proc_data.identity()))
@@ -720,18 +738,21 @@ pub(crate) fn send_signal_to_task(
     if let Some(sig) = sig {
         let signo = sig.signo();
         info!("Send signal {signo:?} to thread {}", thread.tid());
+        let Some(deliverable) = queue_thread_signal_status(thread, sig) else {
+            return Ok(false);
+        };
         continue_process_for_signal(&thread.proc_data, signo);
         // Only wake the target thread when the signal is deliverable
         // (not blocked/not ignored).  Sending a blocked signal via
         // tkill/tgkill must NOT interrupt the target per POSIX; the signal
         // is queued as pending and stays invisible until unblocked.
-        queue_thread_signal(thread, sig);
         // Always wake signalfd waiters — even blocked signals should be
         // visible via signalfd in an epoll event loop.
         thread.wake_signalfd();
+        wake_queued_thread_signal(thread, signo, deliverable);
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// Sends a signal to a process.

@@ -22,6 +22,7 @@ use rdrive::{DriverGeneric, probe::fdt::ResourcePrepareConfig};
 
 use crate::{binding_info_from_fdt, net::PlatformDeviceNet};
 
+/// Stable name used for FXMAC registrations and diagnostics.
 pub const DEVICE_NAME: &str = "fxmac";
 
 const DRIVER_NAME: &str = "cdns,phytium-gem-1.0";

@@ -66,6 +66,27 @@ yarn build
 yarn serve
 ```
 
+### 本地验证文档与性能看板
+
+从仓库根目录执行：
+
+```bash
+corepack enable
+yarn --cwd docs install --frozen-lockfile
+yarn --cwd docs test
+yarn --cwd docs build
+```
+
+如需验证性能历史数据发布脚本，直接运行标准库单元测试即可：
+
+```bash
+python3 -m unittest scripts/test/test_ci_perf_dashboard.py scripts/test/test_ci_perf_pages.py
+```
+
+### PR 自动验证
+
+文档站点与目录/性能清单相关改动会触发 **Docs PR / Verify Docs**，复用 `.github/actions/build-docs` 执行 `yarn test` 与 `yarn build`（含 `onBrokenLinks` / `onBrokenMarkdownLinks` 校验）。性能历史发布脚本的 Python 单元测试由主 CI（`.github/workflows/ci.yml`）统一运行；此工作流不发布 Pages，也不运行 benchmark 配方。
+
 ## 目录结构
 
 常用目录和文件如下：
@@ -74,9 +95,13 @@ yarn serve
 - `docs/blog/`：Blog 内容
 - `docs/community/`：社区文档
 - `docs/src/pages/`：由 Docusaurus 自动注册的首页、OSs、Components、应用案例页面
+- `docs/src/pages/benchmark/`：性能基准页面
 - `docs/src/components/catalog/`：目录页面共用的架构图、依赖图、图标和样式
+- `docs/src/components/benchmark/`：性能基准页面共用的控制栏、概览、筛选、趋势图和表格
+- `docs/src/lib/benchmark/`：性能基准页面的纯函数数据层与单元测试
 - `docs/src/templates/CatalogDetail.js`：插件注册的组件与应用详情模板
 - `docs/plugins/catalog/`：构建时扫描目录、生成数据与注册路由
+- `docs/plugins/benchmark/`：构建时读取性能清单，提供用例的 check 与运行环境
 - `docs/src/css/`：站点主题和公共尺寸变量
 - `docs/src/components/layout/page.module.css`：页面共用的布局与交互样式
 - `docs/static/`：静态资源
@@ -101,6 +126,12 @@ OSs 菜单进入 `/oss`，由 `src/pages/oss.js` 按 ArceOS、AxVisor、Starry �
 新增条目无需维护页面清单。更新对应软件包的 Cargo.toml、README 或应用目录后，执行 `yarn build` 即可更新列表和详情页；缺少 README 时仍保留源码入口。`src/pages/components.js` 与 `src/pages/apps.js` 通过 `usePluginData()` 读取目录插件用 `setGlobalData()` 提供的数据，列表路由由 Docusaurus 自动注册。插件只用 `addRoute()` 为每个条目注册详情路由，统一使用 `src/templates/CatalogDetail.js`。共享图标和标题位于 `src/components/catalog/Emblem.js`、`titles.js`，详情模板不依赖列表页。运行网站需要完整仓库，以便插件读取这些目录。
 
 目录依赖从普通依赖及目标条件依赖的本地路径解析，支持 workspace 继承与依赖重命名；可选项一并收录，同一目标软件包去重。它不包含开发、构建、外部或传递依赖，也不等价于指定 feature 与 target 后的实际构建图。依赖发现规则可通过 `yarn test` 在 `docs/` 目录验证。
+
+## 性能基准页面
+
+导航中的 Benchmarks 进入 `/benchmark`。页面默认显示跨来源的性能总览；左侧是层级树导航，第一级是总览、告警和各数据源，点击数据源切换到它并紧接着展开它的分类（URL 参数 `cat`），点击分类把页面筛选到该分类并紧接着展开它的用例（URL 参数 `cases`），点击用例选中它并滚动到该用例区块，再点一次取消选中。侧栏高度固定为视口高度减去导航栏高度并在内部滚动，右边框因此通到窗口底部。顶部控制条只保留当前构建、趋势范围和视图。告警页（URL 参数 `page=alerts`）与总览、数据源并列，列出 AxVisor 与 StarryOS 中相对基线变化超过 5% 的指标，默认显示最新一次构建当天的告警，可按时间范围或指定日期查看历史，并可从任一条告警跳到对应图表。页面在浏览器里读取 `benchmark/history.json`，该文件由 `scripts/test/ci_perf_pages.py` 在 Pages 构建时维护；`plugins/benchmark` 在构建后把页面同时发布到 `benchmark/index.html`，所以旧的目录地址 `/benchmark/` 也是同一份页面。
+
+`src/lib/benchmark/` 是不依赖 React 的纯函数数据层：归一化历史数据、用例目录、基线对比、格式化、视图状态、跨来源总览、告警和 CSV 导出，测试用 `node --test` 运行。`src/components/benchmark/` 提供层级树导航、控制栏、跨来源总览、告警看板、概览、筛选、SVG 趋势图和表格；趋势图不引入图表库。`plugins/benchmark` 读取 `.github/ci/checks/benchmarks.toml`，把用例和 check、架构或板卡对应起来；`yarn test` 同时校验用例目录、清单和仓库目录一致。新增性能用例时，在 `src/lib/benchmark/catalog.js` 补一条目录项即可获得标题、分类和源码入口，不补也能显示；折线默认一个指标一张图，同一路径与单位下有多条折线就逐条拆开，只有目录项带 `aggregate` 的用例（重复采样轮次）才聚合成均值带，带 `disabled` 的用例不进入归一化后的数据。
 
 ## 部署
 

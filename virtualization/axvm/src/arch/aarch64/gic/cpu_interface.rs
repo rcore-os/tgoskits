@@ -209,6 +209,30 @@ fn checked_host_cpu_interface(
     Ok(host)
 }
 
+pub(super) fn reset(
+    capabilities: VgicBackendCapabilities,
+    vcpu: GicVcpuId,
+) -> Result<(), GicV3BackendError> {
+    require_current_vcpu(vcpu, "reset virtual CPU interface")?;
+    let host = checked_host_cpu_interface(capabilities, "reset virtual CPU interface")?;
+    match host {
+        HostCpuInterface::V2 { hypervisor, .. } => {
+            let interface = hypervisor.lock_irqsave();
+            interface.set_hcr_raw(0);
+            for index in 0..capabilities.list_register_count() {
+                interface
+                    .set_list_register_raw(index, 0)
+                    .map_err(|reason| {
+                        GicV3BackendError::new("reset GICv2 list register", reason)
+                    })?;
+            }
+            instruction_sync_barrier();
+        }
+        HostCpuInterface::V3 { .. } => clear_v3_cpu_interface(capabilities.list_register_count()),
+    }
+    Ok(())
+}
+
 fn load_v2(
     hypervisor: &RawSpinLock<arm_gic_driver::v2::HypervisorInterface>,
     state: &CpuInterfaceState,
@@ -334,10 +358,10 @@ pub(super) fn deactivate_host_irq(token: usize) -> Result<(), GicV3BackendError>
             trap.dir(ack);
         }
         HostCpuInterface::V3 { .. } => {
-            // ICC_IAR1_EL1 and ICC_DIR_EL1 carry a 24-bit INTID. Unlike the
-            // Distributor-backed SPI limit, this path must retain host LPIs
-            // so MSI/MSI-X actions dispatched while a vCPU is running can be
-            // deactivated after their leaf handler completes.
+            // LPIs drop priority without retaining a GIC active state.
+            if raw >= 8192 {
+                return Ok(());
+            }
             let intid = arm_gic_driver::checked_intid(raw, 1 << 24).map_err(|_| {
                 GicV3BackendError::value(
                     "deactivate acknowledged host IRQ",
@@ -564,6 +588,13 @@ fn clear_v3_cpu_interface(lr_count: usize) {
         ich_lr_el2_set(index, LocalRegisterCopy::new(0));
     }
     instruction_sync_barrier();
+}
+
+/// Observes the mapped PPI before the host saves and clears the live LRs.
+pub(super) fn local_ppi_is_live(index: usize) -> bool {
+    data_sync_barrier();
+    instruction_sync_barrier();
+    ICH_ELRSR_EL2.read(ICH_ELRSR_EL2::STATUS) & (1 << index) == 0
 }
 
 fn live_v3_list_registers(count: usize) -> u16 {

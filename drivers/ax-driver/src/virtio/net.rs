@@ -424,6 +424,11 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     register_pci_transport(probe, transport)
 }
 
+/// Rejects static VirtIO net registration because networking requires an IRQ.
+///
+/// # Errors
+///
+/// Always returns [`OnProbeError`] stating that no IRQ binding was provided.
 pub fn register_transport<T: Transport + 'static>(
     _plat_dev: PlatformDevice,
     _transport: T,
@@ -433,6 +438,16 @@ pub fn register_transport<T: Transport + 'static>(
     ))
 }
 
+/// Registers a VirtIO network transport discovered from an FDT node.
+///
+/// The FDT node supplies the interrupt binding and DMA coherency; DMA uses the
+/// Direct domain with a 64-bit address mask. At least one IRQ binding is
+/// required.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if the network device cannot be initialized, the
+/// FDT interrupt binding cannot be resolved, or registration fails.
 pub fn register_fdt_transport<T: Transport + 'static>(
     info: &rdrive::register::FdtInfo<'_>,
     plat_dev: PlatformDevice,

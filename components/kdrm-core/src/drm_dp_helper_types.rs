@@ -22,101 +22,174 @@ use crate::{
     kernel_placeholder_types::I2cAdapter,
 };
 
+/// DisplayPort Video Stream Compatibility Secondary Data Packet payload.
 #[repr(C)]
 pub struct DrmDpVscSdp {
+    /// Secondary data packet type byte, normally `DP_SDP_VSC`.
     pub sdp_type: u8,
+    /// Secondary data packet header revision number.
     pub revision: u8,
+    /// Number of valid payload bytes following the SDP header.
     pub length: u8,
+    /// Pixel encoding format advertised in the VSC payload.
     pub pixelformat: DpPixelformat,
+    /// Colorimetry format advertised in the VSC payload.
     pub colorimetry: DpColorimetry,
+    /// Bits per color component for the stream.
     pub bpc: i32,
+    /// Dynamic-range encoding used by the stream.
     pub dynamic_range: DpDynamicRange,
+    /// Content-type classification used by the sink.
     pub content_type: DpContentType,
 }
 
+/// DisplayPort Adaptive-Sync Secondary Data Packet describing variable timing.
 #[repr(C)]
 pub struct DrmDpAsSdp {
+    /// Secondary data packet type, using `DP_SDP_ADAPTIVE_SYNC`.
     pub sdp_type: u8,
+    /// Secondary data packet header revision number.
     pub revision: u8,
+    /// Number of valid payload bytes following the SDP header.
     pub length: u8,
+    /// Minimum vertical total, in lines.
     pub vtotal: i32,
+    /// Target refresh rate, in Hz.
     pub target_rr: i32,
+    /// Successive frame duration increase, in milliseconds.
     pub duration_incr_ms: i32,
+    /// Successive frame duration decrease, in milliseconds.
     pub duration_decr_ms: i32,
+    /// Whether the target refresh rate uses the 1.001 divider (`true`) or 1.000 (`false`).
     pub target_rr_divider: bool,
+    /// Adaptive-Sync operation mode selecting AVT or fixed-AVT behavior.
     pub mode: OperationMode,
+    /// Vertical total used while coasting between refresh transitions, in lines.
     pub coasting_vtotal: i32,
 }
 
+/// One DisplayPort AUX channel transaction.
 #[repr(C)]
 pub struct DrmDpAuxMsg {
+    /// Address of the first native DPCD or I2C register to access.
     pub address: u32,
+    /// Transaction type and flags encoded with `DP_AUX_*` bits.
     pub request: u8,
+    /// Reply type filled in by the AUX transfer callback.
     pub reply: u8,
+    /// Pointer to the transaction payload buffer.
     pub buffer: *mut c_void,
+    /// Payload buffer length, in bytes.
     pub size: usize,
 }
 
+/// CEC-Tunneling-over-AUX state for a DisplayPort AUX channel.
 #[repr(C, align(8))]
 pub struct DrmDpAuxCec {
+    /// Mutex protecting CEC adapter state and physical-address updates.
     pub lock: Mutex,
+    /// Opaque CEC adapter allocated for this AUX channel, or null.
     pub adap: *mut c_void,
+    /// DRM connector associated with the CEC adapter, or null.
     pub connector: *mut DrmConnector,
+    /// Delayed work item that unregisters the CEC adapter.
     pub unregister_work: DelayedWork,
 }
 
+/// DisplayPort AUX channel state and transport callbacks.
 #[repr(C, align(8))]
 pub struct DrmDpAux {
+    /// User-visible AUX and I2C-over-AUX adapter name, or null to use the device name.
     pub name: *mut c_char,
+    /// Embedded I2C adapter used for I2C-over-AUX transfers.
     pub ddc: I2cAdapter,
+    /// Opaque parent device for the AUX channel.
     pub dev: *mut c_void,
+    /// DRM device owning the AUX channel, or null before registration.
     pub drm_dev: *mut DrmDevice,
+    /// CRTC currently using the AUX channel, or null.
     pub crtc: *mut DrmCrtc,
+    /// Mutex serializing hardware AUX transfers.
     pub hw_mutex: Mutex,
+    /// Work item used to capture frame CRCs.
     pub crc_work: WorkStruct,
+    /// Number of captured frame CRCs.
     pub crc_count: u8,
+    /// Driver callback executing one AUX message.
+    /// Returns transferred bytes or a negative error code and updates only `msg.reply`.
     pub transfer: Option<unsafe extern "C" fn(*mut DrmDpAux, *mut DrmDpAuxMsg) -> isize>,
+    /// Optional callback waiting for HPD assertion; `timeout_us == 0` waits forever.
+    /// Returns 0 when asserted or `-ETIMEDOUT` when the timeout expires.
     pub wait_hpd_asserted: Option<unsafe extern "C" fn(*mut DrmDpAux, u64) -> i32>,
+    /// Count of I2C NACK replies observed, used for DisplayPort validation.
     pub i2c_nack_count: u32,
+    /// Count of I2C DEFER replies observed, used for DisplayPort validation.
     pub i2c_defer_count: u32,
+    /// CEC-Tunneling-over-AUX integration state.
     pub cec: DrmDpAuxCec,
+    /// Whether AUX uses sideband messaging for a remote sink; native DPCD access is rejected.
     pub is_remote: bool,
+    /// Whether the sink AUX channel is powered down; accesses fail with `-EBUSY`.
     pub powered_down: bool,
+    /// Whether zero-length I2C-over-AUX stop transactions must be omitted for this sink.
     pub no_zero_sized: bool,
+    /// Whether DPCD access probing before transactions is disabled.
     pub dpcd_probe_disabled: bool,
 }
 
+/// DisplayPort DPCD receiver or branch identification fields from offset 0x400 or 0x500.
 #[repr(C)]
 pub struct DrmDpDpcdIdent {
+    /// Three-byte IEEE OUI of the DisplayPort device manufacturer.
     pub oui: [u8; 3],
+    /// Six-byte device identification value.
     pub device_id: [u8; 6],
+    /// Hardware revision byte.
     pub hw_rev: u8,
+    /// Firmware major revision byte.
     pub sw_major_rev: u8,
+    /// Firmware minor revision byte.
     pub sw_minor_rev: u8,
 }
 
+/// DisplayPort sink or branch descriptor combining DPCD identity and matched quirks.
 #[repr(C)]
 pub struct DrmDpDesc {
+    /// Device identification read from DPCD.
     pub ident: DrmDpDpcdIdent,
+    /// Bitmask of DP device quirks queried with `drm_dp_has_quirk`.
     pub quirks: u32,
 }
 
+/// Probed eDP backlight capabilities and selected PWM configuration.
 #[repr(C)]
 pub struct DrmEdpBacklightInfo {
+    /// Number of bits used by the panel PWM generator.
     pub pwmgen_bit_count: u8,
+    /// PWM frequency pre-divider selected for the driver backlight frequency, or zero when unused.
     pub pwm_freq_pre_divider: u8,
+    /// Maximum backlight brightness level that may be set.
     pub max: u32,
-    /// bit-fields lsb_reg_used:1, aux_enable:1, aux_set:1, luminance_set:1
+    /// Packed capability bits: bit 0 writes the brightness LSB register,
+    /// bit 1 supports AUX enable, bit 2 supports AUX brightness setting,
+    /// and bit 3 supports setting brightness via AUX luminance values.
     pub _bitfields_8: [u8; 1],
 }
 
+/// DisplayPort PHY compliance test pattern parameters.
 #[repr(C)]
 pub struct DrmDpPhyTestParams {
+    /// Link rate decoded from DPCD 0x219, in kHz.
     pub link_rate: i32,
+    /// Lane count from DPCD 0x220, masked to the valid lane bits.
     pub num_lanes: u8,
+    /// PHY test pattern selector from DPCD 0x248.
     pub phy_pattern: u8,
+    /// Two-byte HBR2 scrambler reset seed from DPCD 0x24A-0x24B.
     pub hbr2_reset: [u8; 2],
+    /// Ten-byte custom 80-bit test pattern from DPCD 0x250-0x259.
     pub custom80: [u8; 10],
+    /// Whether the link advertises enhanced framing support.
     pub enhanced_frame_cap: bool,
 }
 

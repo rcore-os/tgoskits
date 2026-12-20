@@ -72,15 +72,25 @@ const DEVICE_RX_WORKER_BATCH: usize = 16;
 /// semantics.
 #[derive(Debug, Clone)]
 pub struct NetDevStats {
+    /// Stable interface identifier for these counters.
     pub interface_id: InterfaceId,
+    /// Public interface name used by logs and `/proc/net/dev`.
     pub name: String,
+    /// Cumulative received L2 frame bytes, excluding trailing FCS.
     pub rx_bytes: u64,
+    /// Cumulative received IP packets, including loopback deliveries.
     pub rx_packets: u64,
+    /// Cumulative receive operations that reported a device or frame error.
     pub rx_errors: u64,
+    /// Cumulative received frames discarded before protocol delivery.
     pub rx_dropped: u64,
+    /// Cumulative transmitted L2 frame bytes, excluding trailing FCS.
     pub tx_bytes: u64,
+    /// Cumulative transmitted IP packets.
     pub tx_packets: u64,
+    /// Cumulative transmissions that reported a device or protocol error.
     pub tx_errors: u64,
+    /// Cumulative transmitted frames discarded due to resource limits.
     pub tx_dropped: u64,
 }
 
