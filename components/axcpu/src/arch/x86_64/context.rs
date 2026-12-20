@@ -656,9 +656,22 @@ impl TaskContext {
         }
     }
 
-    /// Initializes the context for a new task, with the given entry point and
-    /// kernel stack.
-    pub fn init(&mut self, entry: usize, kstack_top: VirtAddr, kernel_tls: KernelTlsBase) {
+    /// Bytes reserved at the top of the stack before the task first runs.
+    pub const INITIAL_STACK_SIZE: usize = size_of::<ContextSwitchFrame>() + size_of::<u64>();
+
+    /// Initializes a new task with its entry point, stack and kernel TLS base.
+    ///
+    /// # Safety
+    ///
+    /// `kstack_top` must be the 16-byte-aligned end of a writable kernel
+    /// stack allocation with at least [`Self::INITIAL_STACK_SIZE`] bytes
+    /// available immediately below it. Keep the stack live and exclusively
+    /// reserved for this task until its context can no longer run.
+    pub unsafe fn init(&mut self, entry: usize, kstack_top: VirtAddr, kernel_tls: KernelTlsBase) {
+        // SAFETY: the stack contract covers both the unused return slot and
+        // the frame below it in one allocation. Subtracting a word from the
+        // aligned top preserves the frame's u64 alignment. The stack is
+        // exclusive and ptr::write initializes the frame without reading it.
         unsafe {
             // x86_64 calling convention: the stack must be 16-byte aligned before
             // calling a function. That means when entering a new task (`ret` in `context_switch`
