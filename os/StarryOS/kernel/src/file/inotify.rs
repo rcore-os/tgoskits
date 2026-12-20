@@ -231,25 +231,23 @@ impl Inotify {
             .as_ref()
             .map(|(inode, name)| (*inode, name.as_str()));
         let mut state = self.state.lock();
-        let events = state
-            .watches
-            .iter()
-            .filter_map(|(wd, watch)| {
-                if removed.last_link
-                    && watch.inode == removed.inode
-                    && watch.mask & IN_DELETE_SELF != 0
-                {
-                    Some((*wd, IN_DELETE_SELF | dir_mask, None))
-                } else if let Some((parent_inode, name)) = parent
-                    && watch.inode == parent_inode
-                    && watch.mask & IN_DELETE != 0
-                {
-                    Some((*wd, IN_DELETE | dir_mask, Some(String::from(name))))
-                } else {
-                    None
+        let mut events: Vec<(i32, u32, Option<String>)> = Vec::new();
+        for (wd, watch) in &state.watches {
+            if watch.inode == removed.inode {
+                if !removed.is_dir && watch.mask & IN_ATTRIB != 0 {
+                    events.push((*wd, IN_ATTRIB, None));
                 }
-            })
-            .collect::<Vec<_>>();
+                if removed.last_link && watch.mask & IN_DELETE_SELF != 0 {
+                    // Linux inotify_handle_inode_event() clears IN_ISDIR on IN_DELETE_SELF.
+                    events.push((*wd, IN_DELETE_SELF, None));
+                }
+            } else if let Some((parent_inode, name)) = parent
+                && watch.inode == parent_inode
+                && watch.mask & IN_DELETE != 0
+            {
+                events.push((*wd, IN_DELETE | dir_mask, Some(String::from(name))));
+            }
+        }
 
         let mut removed_self_wds = Vec::new();
         if removed.last_link {
@@ -350,13 +348,14 @@ impl Inotify {
                 if let Some(target) = &renamed.target
                     && watch.inode == target.inode
                 {
-                    if !target.is_dir && watch.mask & IN_ATTRIB != 0 {
-                        events.push((*wd, IN_ATTRIB, 0, None));
+                    let target_dir_mask = if target.is_dir { IN_ISDIR } else { 0 };
+                    if watch.mask & IN_ATTRIB != 0 {
+                        events.push((*wd, IN_ATTRIB | target_dir_mask, 0, None));
                     }
                     if target.last_link {
-                        let target_dir_mask = if target.is_dir { IN_ISDIR } else { 0 };
                         if watch.mask & IN_DELETE_SELF != 0 {
-                            events.push((*wd, IN_DELETE_SELF | target_dir_mask, 0, None));
+                            // Linux inotify_handle_inode_event() clears IN_ISDIR on IN_DELETE_SELF.
+                            events.push((*wd, IN_DELETE_SELF, 0, None));
                         }
                         removed_wds.push(*wd);
                     }

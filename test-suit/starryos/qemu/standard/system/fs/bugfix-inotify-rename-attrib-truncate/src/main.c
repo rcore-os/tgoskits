@@ -386,7 +386,93 @@ static void test_rename_and_exchange_events(const char *dir)
     require(unlink(file_a) == 0, "unlink orig.txt");
     require(unlink(file_c) == 0, "unlink other.txt");
     require(unlink(nested_b) == 0, "unlink dir_b/child.txt");
+
+    /* 5. Overwriting an empty directory emits IN_ATTRIB|IN_ISDIR, IN_DELETE_SELF (no IN_ISDIR), IN_IGNORED. */
+    char dir_src[256];
+    char dir_dst[256];
+    snprintf(dir_src, sizeof(dir_src), "%s/dir_src", dir);
+    snprintf(dir_dst, sizeof(dir_dst), "%s/dir_dst", dir);
+    require(mkdir(dir_src, 0755) == 0, "mkdir dir_src for dir overwrite rename");
+    require(mkdir(dir_dst, 0755) == 0, "mkdir dir_dst for dir overwrite rename");
+    int wd_dst_dir = inotify_add_watch(fd, dir_dst, IN_ATTRIB | IN_DELETE_SELF);
+    require(wd_dst_dir >= 0, "watch empty dir_dst");
+    drain_events(fd, evs, 32);
+
+    require(rename(dir_src, dir_dst) == 0, "overwrite rename dir_src -> empty dir_dst");
+    n = drain_events(fd, evs, 32);
+    int dst_step = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (evs[i].wd != wd_dst_dir) {
+            continue;
+        }
+        require(evs[i].name[0] == '\0', "replaced dir event has no filename");
+        if (dst_step == 0) {
+            require(evs[i].mask == (IN_ATTRIB | IN_ISDIR),
+                    "replaced empty dir first emits IN_ATTRIB | IN_ISDIR");
+            dst_step = 1;
+        } else if (dst_step == 1) {
+            require(evs[i].mask == IN_DELETE_SELF,
+                    "replaced empty dir next emits IN_DELETE_SELF without IN_ISDIR");
+            dst_step = 2;
+        } else if (dst_step == 2) {
+            require(evs[i].mask == IN_IGNORED, "replaced empty dir finally emits IN_IGNORED");
+            dst_step = 3;
+        } else {
+            require(0, "unexpected extra event on replaced empty dir");
+        }
+    }
+    require(dst_step == 3, "replaced empty dir emitted IN_ATTRIB|IN_ISDIR -> IN_DELETE_SELF -> IN_IGNORED");
+
+    /* 6. rmdir on a watched directory emits IN_DELETE_SELF without IN_ISDIR followed by IN_IGNORED. */
+    int wd_sub_del = inotify_add_watch(fd, sub_b, IN_DELETE_SELF);
+    require(wd_sub_del >= 0, "watch dir_b for IN_DELETE_SELF");
+    drain_events(fd, evs, 32);
     require(rmdir(sub_b) == 0, "rmdir dir_b");
+    n = drain_events(fd, evs, 32);
+    int del_step = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (evs[i].wd != wd_sub_del) {
+            continue;
+        }
+        if (del_step == 0) {
+            require(evs[i].mask == IN_DELETE_SELF,
+                    "rmdir emits IN_DELETE_SELF without IN_ISDIR");
+            del_step = 1;
+        } else if (del_step == 1) {
+            require(evs[i].mask == IN_IGNORED, "rmdir emits IN_IGNORED after IN_DELETE_SELF");
+            del_step = 2;
+        } else {
+            require(0, "unexpected extra event on rmdir");
+        }
+    }
+    require(del_step == 2, "rmdir emitted IN_DELETE_SELF -> IN_IGNORED");
+
+    /* 7. Unlinking one hardlink while another remains emits IN_ATTRIB without removing watch. */
+    char hl_a[256];
+    char hl_b[256];
+    snprintf(hl_a, sizeof(hl_a), "%s/hl_a.txt", dir);
+    snprintf(hl_b, sizeof(hl_b), "%s/hl_b.txt", dir);
+    int hfd = open(hl_a, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(hfd >= 0, "create hl_a.txt");
+    require(close(hfd) == 0, "close hl_a.txt");
+    require(link(hl_a, hl_b) == 0, "link hl_a.txt -> hl_b.txt");
+    int wd_hl = inotify_add_watch(fd, hl_a, IN_ATTRIB | IN_DELETE_SELF);
+    require(wd_hl >= 0, "watch hl_a.txt");
+    drain_events(fd, evs, 32);
+
+    require(unlink(hl_a) == 0, "unlink first hardlink hl_a.txt");
+    n = drain_events(fd, evs, 32);
+    int saw_hl_attrib = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (evs[i].wd == wd_hl) {
+            require(evs[i].mask == IN_ATTRIB,
+                    "non-final hardlink unlink emits IN_ATTRIB only");
+            saw_hl_attrib = 1;
+        }
+    }
+    require(saw_hl_attrib, "non-final hardlink unlink emitted IN_ATTRIB");
+    require(unlink(hl_b) == 0, "unlink final hardlink hl_b.txt");
+    require(rmdir(dir_dst) == 0, "rmdir dir_dst");
     require(close(fd) == 0, "close rename inotify fd");
 }
 
