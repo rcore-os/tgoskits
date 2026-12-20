@@ -3,8 +3,8 @@ use core::ops::ControlFlow;
 
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, InstallEffect, Location, MountFlags,
-    NodeFlags, NodePermission, NodeType, OpenCreateKind, PinnedLocation, VfsError, VfsResult,
-    path::Path,
+    NamespaceRead, NamespaceWrite, NodeFlags, NodePermission, NodeType, OpenCreateKind,
+    PinnedLocation, VfsDomain, VfsError, VfsResult, path::Path,
 };
 
 use super::{
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::fs_core::{
     FsContext, LinkResolver, PreparedPath, ResolveFlags, WalkIntent, WalkTarget,
-    walk::{WalkError, WalkMode, WalkResult, retry_walk},
+    walk::{ChangeReason, WalkError, WalkMode, WalkResult, retry_walk},
 };
 
 bitflags::bitflags! {
@@ -439,137 +439,215 @@ impl OpenOptions {
         })
     }
 
+    fn acquire_read<'d>(
+        domain: &'d VfsDomain,
+        epoch: Option<u64>,
+    ) -> WalkResult<NamespaceRead<'d>> {
+        match epoch {
+            Some(epoch) => domain.read_if_epoch(epoch).map_err(WalkError::epoch),
+            None => Ok(domain.read_namespace()),
+        }
+    }
+
+    fn acquire_write<'d>(
+        domain: &'d VfsDomain,
+        epoch: Option<u64>,
+    ) -> WalkResult<NamespaceWrite<'d>> {
+        match epoch {
+            Some(epoch) => domain.write_if_epoch(epoch).map_err(WalkError::epoch),
+            None => Ok(domain.write_namespace()),
+        }
+    }
+
     fn admit<T>(
         &self,
         prepared: PreparedPath<T>,
         credentials: &dyn AccessPolicy,
     ) -> WalkResult<ControlFlow<T, AdmittedPath>> {
-        let domain = prepared.start.mountpoint().domain().clone();
         match &prepared.target {
-            WalkTarget::Existing(location) => {
-                if self.create_new && !self.path {
-                    return Err(VfsError::AlreadyExists.into());
+            WalkTarget::Existing(_) => self.admit_existing(&prepared, credentials),
+            WalkTarget::Missing { .. } => self.admit_missing(&prepared, credentials),
+            WalkTarget::Terminal(_) => self.admit_terminal(prepared),
+        }
+    }
+
+    fn admit_existing<T>(
+        &self,
+        prepared: &PreparedPath<T>,
+        credentials: &dyn AccessPolicy,
+    ) -> WalkResult<ControlFlow<T, AdmittedPath>> {
+        let WalkTarget::Existing(location) = &prepared.target else {
+            unreachable!()
+        };
+        if self.create_new && !self.path {
+            return Err(VfsError::AlreadyExists.into());
+        }
+        if self.no_follow && !self.path && location.node_type() == NodeType::Symlink {
+            return Err(VfsError::FilesystemLoop.into());
+        }
+        let flags = self.to_flags()?;
+        let domain = prepared.start.mountpoint().domain();
+        let type_error = if !self.path
+            && location.is_dir()
+            && (self.create || self.truncate || flags.contains(FileFlags::WRITE))
+        {
+            Some(VfsError::IsADirectory)
+        } else if self.directory && !location.is_dir() {
+            Some(VfsError::NotADirectory)
+        } else {
+            None
+        };
+        if let Some(error) = type_error {
+            let read = Self::acquire_read(domain, prepared.epoch)?;
+            prepared.validate_origins_in(read.access())?;
+            let status = prepared.validate_target_in(read.access());
+            drop(read);
+            return match status {
+                Ok(()) => Err(error.into()),
+                // If an existing directory was concurrently removed before
+                // O_CREAT admission, re-walk so O_CREAT can create the file
+                // instead of reporting a spurious ENOENT.
+                Err(VfsError::NotFound) if self.create && !self.path && location.is_dir() => {
+                    Err(WalkError::Changed(ChangeReason::SlotRace))
                 }
-                if self.no_follow && !self.path && location.node_type() == NodeType::Symlink {
-                    return Err(VfsError::FilesystemLoop.into());
+                Err(other) => Err(other.into()),
+            };
+        }
+        // OS policy can reenter pathname services. Authorize this held object
+        // outside the gate, then validate under the mode's read transaction.
+        self.check_open_access(location, &flags, credentials)?;
+        let read = Self::acquire_read(domain, prepared.epoch)?;
+        prepared.validate_in(read.access())?;
+        let pin = PinnedLocation::new(location.clone())?;
+        drop(read);
+        Ok(ControlFlow::Continue(AdmittedPath {
+            pin,
+            newly_created: false,
+        }))
+    }
+
+    fn admit_missing<T>(
+        &self,
+        prepared: &PreparedPath<T>,
+        credentials: &dyn AccessPolicy,
+    ) -> WalkResult<ControlFlow<T, AdmittedPath>> {
+        let WalkTarget::Missing { parent, name } = &prepared.target else {
+            unreachable!()
+        };
+        let domain = prepared.start.mountpoint().domain();
+
+        // Confirm the final slot is still vacant before charging parent write
+        // permission or read-only checks; an already-installed entry must go
+        // through the unified Existing admission path.
+        parent.prepare_namespace_lookup(name)?;
+        {
+            let read = Self::acquire_read(domain, prepared.epoch)?;
+            prepared.validate_in(read.access())?;
+            let probe = parent.lookup_no_follow_in(read.access(), name);
+            drop(read);
+            match probe {
+                Ok(existing) => {
+                    return self.admit_raced_existing(prepared, parent, existing, credentials);
                 }
-                if prepared.epoch.is_none() && self.create && !self.path && location.is_dir() {
-                    let read = domain.read_namespace();
-                    prepared.start.validate_namespace_origin_in(read.access())?;
-                    if !prepared.start.ptr_eq(&prepared.effective_root) {
-                        prepared
-                            .effective_root
-                            .validate_namespace_origin_in(read.access())?;
-                    }
-                    // If the directory still exists, O_CREAT must fail with
-                    // EISDIR (even before write-permission checks). If it was
-                    // concurrently removed, retry so O_CREAT can create the
-                    // file instead of returning a spurious ENOENT.
-                    return match location.validate_namespace_origin_in(read.access()) {
-                        Ok(()) => Err(VfsError::IsADirectory.into()),
-                        Err(VfsError::NotFound) => Err(WalkError::Changed),
-                        Err(error) => Err(error.into()),
-                    };
-                }
-                // OS policy can reenter pathname services. Authorize this held
-                // object outside the gate, then reject a changed namespace in
-                // optimistic mode or revalidate under the namespace lock in
-                // guarded mode.
-                self.check_open_access(location, &self.to_flags()?, credentials)?;
-                let read = match prepared.epoch {
-                    Some(epoch) => domain.read_if_epoch(epoch).map_err(WalkError::epoch)?,
-                    None => domain.read_namespace(),
-                };
-                prepared.validate_in(read.access())?;
-                let pin = PinnedLocation::new(location.clone())?;
-                Ok(ControlFlow::Continue(AdmittedPath {
-                    pin,
-                    newly_created: false,
-                }))
-            }
-            WalkTarget::Missing { parent, name } => {
-                // Search was checked at each real component during prepare.
-                // Check the actual held parent, never its untraversed ancestors.
-                credentials.check_access(parent, NodePermission::OTHER_EXEC)?;
-                credentials.check_access(parent, NodePermission::OTHER_WRITE)?;
-                if prepared.epoch.is_none() {
-                    parent.prepare_namespace_lookup(name)?;
-                }
-                let mut write = match prepared.epoch {
-                    Some(epoch) => domain.write_if_epoch(epoch).map_err(WalkError::epoch)?,
-                    None => domain.write_namespace(),
-                };
-                prepared.validate_in(write.access())?;
-                if parent.is_readonly() {
-                    return Err(VfsError::ReadOnlyFilesystem.into());
-                }
-                let selected = parent.lookup_no_follow_in(write.access(), name);
-                match selected {
-                    Ok(existing) => {
-                        drop(write);
-                        if self.create_new {
-                            return Err(VfsError::AlreadyExists.into());
-                        }
-                        if prepared.epoch.is_none() {
-                            if existing.is_dir() {
-                                return Err(VfsError::IsADirectory.into());
-                            }
-                            if existing.node_type() != NodeType::Symlink || self.no_follow {
-                                let existing_prepared = PreparedPath {
-                                    start: prepared.start.clone(),
-                                    effective_root: prepared.effective_root.clone(),
-                                    flags: prepared.flags,
-                                    epoch: None,
-                                    target: WalkTarget::Existing(existing),
-                                };
-                                return self.admit(existing_prepared, credentials);
-                            }
-                        }
-                        return Err(WalkError::Changed);
-                    }
-                    Err(VfsError::NotFound) => {}
-                    Err(error) => return Err(error.into()),
-                }
-                // Acquire a mount use before mutation. A successful installation
-                // uses exactly this mount, never a covering mount or fresh lookup.
-                let parent_pin = PinnedLocation::new(parent.clone())?;
-                let spec = match self.create_kind {
-                    OpenCreateKind::Regular => CreateSpec::Regular,
-                    OpenCreateKind::Socket => CreateSpec::Socket,
-                };
-                let outcome = parent.create_in(&mut write, name, spec, self.create_attributes());
-                // Publication has already happened. Preserve the original
-                // status, and retain the effect until the writer is released.
-                let admitted = match (&outcome.status, &outcome.effect) {
-                    (Err(error), _) => Err(*error),
-                    (Ok(()), InstallEffect::Installed(entry)) => parent_pin
-                        .with_same_mount(Location::new(parent.mountpoint().clone(), entry.clone()))
-                        .map(|pin| AdmittedPath {
-                            pin,
-                            newly_created: true,
-                        }),
-                    (Ok(()), InstallEffect::Unchanged | InstallEffect::Indeterminate) => {
-                        Err(VfsError::Io)
-                    }
-                };
-                drop(write);
-                drop(outcome);
-                drop(parent_pin);
-                Ok(ControlFlow::Continue(admitted?))
-            }
-            WalkTarget::Terminal(_) => {
-                let read = match prepared.epoch {
-                    Some(epoch) => domain.read_if_epoch(epoch).map_err(WalkError::epoch)?,
-                    None => domain.read_namespace(),
-                };
-                prepared.validate_in(read.access())?;
-                drop(read);
-                let WalkTarget::Terminal(target) = prepared.target else {
-                    unreachable!()
-                };
-                Ok(ControlFlow::Break(target))
+                Err(VfsError::NotFound) => {}
+                Err(error) => return Err(error.into()),
             }
         }
+
+        // Search was checked at each real component during prepare.
+        // Check the actual held parent outside the namespace gate, never its
+        // untraversed ancestors.
+        credentials.check_access(parent, NodePermission::OTHER_EXEC)?;
+        credentials.check_access(parent, NodePermission::OTHER_WRITE)?;
+        parent.prepare_namespace_lookup(name)?;
+
+        let mut write = Self::acquire_write(domain, prepared.epoch)?;
+        prepared.validate_in(write.access())?;
+        match parent.lookup_no_follow_in(write.access(), name) {
+            Ok(existing) => {
+                drop(write);
+                return self.admit_raced_existing(prepared, parent, existing, credentials);
+            }
+            Err(VfsError::NotFound) => {}
+            Err(error) => {
+                drop(write);
+                return Err(error.into());
+            }
+        }
+        if parent.is_readonly() {
+            return Err(VfsError::ReadOnlyFilesystem.into());
+        }
+        // Acquire a mount use before mutation. A successful installation
+        // uses exactly this mount, never a covering mount or fresh lookup.
+        let parent_pin = PinnedLocation::new(parent.clone())?;
+        let spec = match self.create_kind {
+            OpenCreateKind::Regular => CreateSpec::Regular,
+            OpenCreateKind::Socket => CreateSpec::Socket,
+        };
+        let outcome = parent.create_in(&mut write, name, spec, self.create_attributes());
+        // Publication has already happened. Preserve the original
+        // status, and retain the effect until the writer is released.
+        let admitted = match (&outcome.status, &outcome.effect) {
+            (Err(error), _) => Err(*error),
+            (Ok(()), InstallEffect::Installed(entry)) => parent_pin
+                .with_same_mount(Location::new(parent.mountpoint().clone(), entry.clone()))
+                .map(|pin| AdmittedPath {
+                    pin,
+                    newly_created: true,
+                }),
+            (Ok(()), InstallEffect::Unchanged | InstallEffect::Indeterminate) => Err(VfsError::Io),
+        };
+        drop(write);
+        drop(outcome);
+        drop(parent_pin);
+        Ok(ControlFlow::Continue(admitted?))
+    }
+
+    fn admit_raced_existing<T>(
+        &self,
+        prepared: &PreparedPath<T>,
+        parent: &Location,
+        existing: Location,
+        credentials: &dyn AccessPolicy,
+    ) -> WalkResult<ControlFlow<T, AdmittedPath>> {
+        if prepared.flags.contains(ResolveFlags::NO_XDEV)
+            && !Arc::ptr_eq(parent.mountpoint(), existing.mountpoint())
+        {
+            return Err(VfsError::CrossesDevices.into());
+        }
+        if self.create_new {
+            return Err(VfsError::AlreadyExists.into());
+        }
+        if existing.node_type() == NodeType::Symlink && !self.no_follow {
+            if prepared.flags.contains(ResolveFlags::NO_SYMLINKS) {
+                return Err(VfsError::FilesystemLoop.into());
+            }
+            // Re-walk so symlink expansion, loop budget, and ResolveFlags are
+            // enforced uniformly by the path walker.
+            return Err(WalkError::Changed(ChangeReason::SlotRace));
+        }
+        let existing_prepared = PreparedPath {
+            start: prepared.start.clone(),
+            effective_root: prepared.effective_root.clone(),
+            flags: prepared.flags,
+            epoch: prepared.epoch,
+            target: WalkTarget::Existing(existing),
+        };
+        self.admit_existing(&existing_prepared, credentials)
+    }
+
+    fn admit_terminal<T>(
+        &self,
+        prepared: PreparedPath<T>,
+    ) -> WalkResult<ControlFlow<T, AdmittedPath>> {
+        let domain = prepared.start.mountpoint().domain();
+        let read = Self::acquire_read(domain, prepared.epoch)?;
+        prepared.validate_in(read.access())?;
+        drop(read);
+        let WalkTarget::Terminal(target) = prepared.target else {
+            unreachable!()
+        };
+        Ok(ControlFlow::Break(target))
     }
 
     fn open_admitted(&self, admitted: AdmittedPath) -> VfsResult<OpenResult> {

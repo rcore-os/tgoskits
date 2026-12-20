@@ -95,11 +95,21 @@ impl WalkIntent {
     }
 }
 
+/// Why an in-flight path observation could not be admitted without retrying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChangeReason {
+    /// Global namespace epoch advanced during optimistic resolution or admission.
+    EpochChanged,
+    /// A concurrent same-slot race (e.g., a symlink installed or directory
+    /// removed in a racing `O_CREAT` slot) requires a fresh lookup.
+    SlotRace,
+}
+
 /// Only an invalidated observation can restart a walk. A filesystem, policy
 /// or resolver returning WouldBlock must propagate its own error unchanged.
 #[derive(Debug)]
 pub(crate) enum WalkError {
-    Changed,
+    Changed(ChangeReason),
     Failure(VfsError),
 }
 
@@ -108,7 +118,7 @@ pub(crate) type WalkResult<T> = Result<T, WalkError>;
 impl WalkError {
     pub(crate) fn epoch(error: VfsError) -> Self {
         match error {
-            VfsError::WouldBlock => Self::Changed,
+            VfsError::WouldBlock => Self::Changed(ChangeReason::EpochChanged),
             other => Self::Failure(other),
         }
     }
@@ -123,15 +133,19 @@ impl From<VfsError> for WalkError {
 impl From<WalkError> for VfsError {
     fn from(error: WalkError) -> Self {
         match error {
-            WalkError::Changed => Self::WouldBlock,
+            WalkError::Changed(_) => Self::WouldBlock,
             WalkError::Failure(error) => error,
         }
     }
 }
 
-/// Number of optimistic epoch-checked attempts for unrestricted walks before
-/// switching to namespace-locked resolution.
+/// Number of optimistic epoch-checked attempts before switching to
+/// namespace-locked resolution for non-scoped walks.
 const OPTIMISTIC_WALK_ATTEMPTS: usize = 2;
+
+/// Bounded retry cap for guarded re-walks triggered by a concurrent same-slot
+/// race, preventing starvation or unbounded spinning.
+const MAX_GUARDED_RETRIES: usize = 8;
 
 /// Controls whether path resolution requires one unchanged global namespace
 /// epoch (`Optimistic`) or validates each step under blocking namespace locks
@@ -142,25 +156,37 @@ pub(crate) enum WalkMode {
     Guarded,
 }
 
+impl ResolveFlags {
+    /// Whether these flags require a single unchanged namespace epoch to prove
+    /// containment under the starting directory (`BENEATH` / `IN_ROOT`).
+    ///
+    /// Non-scoped restrictions (`NO_XDEV`, `NO_SYMLINKS`, `NO_MAGICLINKS`) are
+    /// enforced per component in both optimistic and guarded modes.
+    pub(crate) const fn requires_single_epoch(self) -> bool {
+        self.intersects(Self::BENEATH.union(Self::IN_ROOT))
+    }
+}
+
 pub(crate) fn retry_walk<R>(
     flags: ResolveFlags,
     mut attempt: impl FnMut(WalkMode) -> WalkResult<R>,
 ) -> VfsResult<R> {
-    if !flags.is_empty() {
+    if flags.requires_single_epoch() {
         return attempt(WalkMode::Optimistic).map_err(Into::into);
     }
     for _ in 0..OPTIMISTIC_WALK_ATTEMPTS {
         match attempt(WalkMode::Optimistic) {
-            Err(WalkError::Changed) => continue,
+            Err(WalkError::Changed(_)) => continue,
             result => return result.map_err(Into::into),
         }
     }
-    loop {
+    for _ in 0..MAX_GUARDED_RETRIES {
         match attempt(WalkMode::Guarded) {
-            Err(WalkError::Changed) => continue,
+            Err(WalkError::Changed(ChangeReason::SlotRace)) => continue,
             result => return result.map_err(Into::into),
         }
     }
+    Err(VfsError::WouldBlock)
 }
 
 /// A selected object or vacant final slot, never an admitted operation.
@@ -185,18 +211,18 @@ pub(crate) struct PreparedPath<T = Infallible> {
 }
 
 impl<T> PreparedPath<T> {
-    /// Validates held bindings and scope with the caller's namespace access.
-    /// The caller must first acquire `read_if_epoch`/`write_if_epoch(epoch)`
-    /// when `self.epoch` is `Some(epoch)`, or `read_namespace`/`write_namespace`
-    /// when `self.epoch` is `None`.
-    pub(crate) fn validate_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
+    /// Validates the held walk origin and effective root under `access`.
+    pub(crate) fn validate_origins_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
         self.start.validate_namespace_origin_in(access)?;
         if !self.start.ptr_eq(&self.effective_root) {
             self.effective_root.validate_namespace_origin_in(access)?;
         }
-        let scoped = self
-            .flags
-            .intersects(ResolveFlags::BENEATH | ResolveFlags::IN_ROOT);
+        Ok(())
+    }
+
+    /// Validates the selected target binding and scoped containment under `access`.
+    pub(crate) fn validate_target_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
+        let scoped = self.flags.requires_single_epoch();
         let target = match &self.target {
             WalkTarget::Existing(location) => {
                 if scoped {
@@ -216,6 +242,15 @@ impl<T> PreparedPath<T> {
             return Err(VfsError::CrossesDevices);
         }
         Ok(())
+    }
+
+    /// Validates held bindings and scope with the caller's namespace access.
+    /// The caller must first acquire `read_if_epoch`/`write_if_epoch(epoch)`
+    /// when `self.epoch` is `Some(epoch)`, or `read_namespace`/`write_namespace`
+    /// when `self.epoch` is `None`.
+    pub(crate) fn validate_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
+        self.validate_origins_in(access)?;
+        self.validate_target_in(access)
     }
 }
 
@@ -418,7 +453,7 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
                 Some(epoch)
             }
             WalkMode::Guarded => {
-                debug_assert!(self.flags.is_empty());
+                debug_assert!(!self.scoped());
                 self.stable_prefix = false;
                 let read = domain.read_namespace();
                 start.validate_namespace_origin_in(read.access())?;
@@ -444,7 +479,7 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
             Err(WalkError::Failure(
                 VfsError::NotFound | VfsError::NotADirectory | VfsError::CrossesDevices,
             )) if self.scoped() && epoch.is_some_and(|e| domain.namespace_epoch() != e) => {
-                return Err(WalkError::Changed);
+                return Err(WalkError::Changed(ChangeReason::EpochChanged));
             }
             other => other?,
         };
@@ -503,9 +538,11 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
                         } else {
                             location.lookup_no_follow_in(read.access(), "..")?
                         };
-                        self.check_mount(&location, &parent)?;
-                        self.check_containment(&parent)?;
+                        let check = self
+                            .check_mount(&location, &parent)
+                            .and_then(|()| self.check_containment(&parent));
                         drop(read);
+                        check?;
                         location = parent;
                     }
                     Component::Normal(name) => {
