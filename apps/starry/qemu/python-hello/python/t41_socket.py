@@ -4,7 +4,7 @@
 Covers TCP loopback streams (bind/listen/connect/send/recv/shutdown),
 UDP datagrams, AF_UNIX socketpairs, SO_REUSEADDR get/set and receive
 timeouts. Any family or feature the kernel does not provide is reported
-as SKIP (never as a pass), so the script is honest both on the Linux
+as FAIL (never as a pass), so the script is honest both on the Linux
 host and inside StarryOS.
 
 Exit code: 0 iff every check passed.
@@ -25,8 +25,9 @@ def ok(cond, name):
         FAILS.append(name)
 
 
-def skip(reason):
-    print("  SKIP | %s" % reason)
+def missing(reason):
+    print("  FAIL %s (capability missing)"% reason)
+    FAILS.append("%s (capability missing)"% reason)
 
 
 def check_basic_options():
@@ -50,7 +51,7 @@ def check_tcp_loopback():
         except OSError as e:
             if e.errno in (errno.EADDRNOTAVAIL, errno.EADDRINUSE,
                            errno.ENETUNREACH, errno.EAFNOSUPPORT):
-                skip("loopback bind unavailable (%s)" % e)
+                missing("loopback bind unavailable (%s)" % e)
                 return
             raise
         ok(True, "TCP server bound to loopback ephemeral port")
@@ -94,7 +95,7 @@ def check_udp():
         except OSError as e:
             if e.errno in (errno.EADDRNOTAVAIL, errno.ENETUNREACH,
                            errno.EAFNOSUPPORT):
-                skip("loopback UDP bind unavailable (%s)" % e)
+                missing("loopback UDP bind unavailable (%s)" % e)
                 return
             raise
         port = rx.getsockname()[1]
@@ -115,7 +116,7 @@ def check_socketpair():
     try:
         a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     except (OSError, AttributeError, ValueError) as e:
-        skip("AF_UNIX socketpair unavailable (%s)" % e)
+        missing("AF_UNIX socketpair unavailable (%s)" % e)
         return
     try:
         a.sendall(b"unix")
@@ -136,7 +137,7 @@ def check_recv_timeout():
         except OSError as e:
             if e.errno in (errno.EADDRNOTAVAIL, errno.ENETUNREACH,
                            errno.EAFNOSUPPORT):
-                skip("loopback unavailable for timeout test (%s)" % e)
+                missing("loopback unavailable for timeout test (%s)" % e)
                 return
             raise
         s.settimeout(0.4)

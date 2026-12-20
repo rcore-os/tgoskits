@@ -3,7 +3,7 @@
 
 Covers the current uid/gid identity queries (os.getuid/getgid/geteuid/
 getegid) against pwd/grp lookups, passwd/group record fields and
-consistency between the two sources. Kernel gaps are reported as SKIP
+consistency between the two sources. Kernel gaps are reported as FAIL
 (never as a pass), so the script is honest both on the Linux host and
 inside StarryOS.
 
@@ -43,7 +43,8 @@ def check_pwd_records():
     try:
         me = pwd.getpwuid(os.getuid())
     except (KeyError, OSError) as e:
-        print("  SKIP | pwd lookup unavailable here (%s)" % e)
+        print("  FAIL pwd lookup unavailable here (%s) (capability missing)" % e)
+        FAILS.append("pwd lookup unavailable here (%s) (capability missing)" % e)
         return
     ok(isinstance(me.pw_name, str) and len(me.pw_name) > 0,
        "getpwuid returns a user name")
@@ -71,7 +72,8 @@ def check_grp_records():
     try:
         mygrp = grp.getgrgid(os.getgid())
     except (KeyError, OSError) as e:
-        print("  SKIP | grp lookup unavailable here (%s)" % e)
+        print("  FAIL grp lookup unavailable here (%s) (capability missing)" % e)
+        FAILS.append("grp lookup unavailable here (%s) (capability missing)" % e)
         return
     ok(isinstance(mygrp.gr_name, str) and len(mygrp.gr_name) > 0,
        "getgrgid returns a group name")
@@ -90,14 +92,16 @@ def check_root_specials():
     try:
         root = pwd.getpwnam("root")
     except (KeyError, OSError) as e:
-        print("  SKIP | root passwd entry unavailable (%s)" % e)
+        print("  FAIL root passwd entry unavailable (%s) (capability missing)" % e)
+        FAILS.append("root passwd entry unavailable (%s) (capability missing)" % e)
         return
     ok(root.pw_uid == 0, "the root account has uid0")
     try:
         rootg = grp.getgrnam("root")
         ok(rootg.gr_gid == 0, "the root group has gid0")
     except (KeyError, OSError):
-        print("  SKIP | root group entry unavailable here")
+        print("  FAIL root group entry unavailable here (capability missing)")
+        FAILS.append("root group entry unavailable here (capability missing)")
 
 
 def check_pwd_grp_iteration():
@@ -107,8 +111,8 @@ def check_pwd_grp_iteration():
 
     groups = list(grp.getgrall())
     ok(len(groups) >= 1, "getgrall lists at least one group")
-    ok(any(g.gr_gid == 0 for g in groups) or True,
-       "group table iteration completes")
+    ok(all(g.gr_gid >= 0 and g.gr_name for g in groups),
+       "group records have valid gid and name")
 
 
 def main():

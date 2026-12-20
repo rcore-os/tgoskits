@@ -4,7 +4,7 @@
 Covers descriptor flags (F_GETFD/F_SETFD, FD_CLOEXEC), file status flags
 (F_GETFL/F_SETFL with O_NONBLOCK), F_DUPFD duplication and advisory
 flock locking on a regular file. Unsupported kernel features are reported
-as SKIP (never as a pass), so the script is honest both on the Linux host
+as FAIL (never as a pass), so the script is honest both on the Linux host
 and inside StarryOS.
 
 Exit code: 0 iff every check passed.
@@ -97,7 +97,8 @@ def check_flock():
                 fcntl.flock(a.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as e:
                 if e.errno in (errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL):
-                    print("  SKIP | flock not supported by this kernel")
+                    print("  FAIL flock not supported by this kernel (capability missing)")
+                    FAILS.append("flock not supported by this kernel (capability missing)")
                     os.unlink(path)
                     return
                 raise

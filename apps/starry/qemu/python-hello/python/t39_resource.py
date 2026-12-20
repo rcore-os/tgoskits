@@ -3,7 +3,7 @@
 
 Covers getrlimit queries, soft-limit adjustment within the hard limit,
 getrusage for self and reaped children, and the rlimit constants. Kernel
-gaps are reported as SKIP (never as a pass), so the script is honest both
+gaps are reported as FAIL (never as a pass), so the script is honest both
 on the Linux host and inside StarryOS.
 
 Exit code: 0 iff every check passed.
@@ -36,7 +36,8 @@ def check_getrlimit():
     try:
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     except (OSError, ValueError) as e:
-        print("  SKIP | getrlimit unavailable here (%s)" % e)
+        print("  FAIL getrlimit unavailable here (%s) (capability missing)" % e)
+        FAILS.append("getrlimit unavailable here (%s) (capability missing)" % e)
         return
     ok(0 < soft <= hard or hard == resource.RLIM_INFINITY,
        "getrlimit returns ordered (soft, hard) pair")
@@ -46,10 +47,12 @@ def check_setrlimit_roundtrip():
     try:
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     except (OSError, ValueError) as e:
-        print("  SKIP | getrlimit unavailable here (%s)" % e)
+        print("  FAIL getrlimit unavailable here (%s) (capability missing)" % e)
+        FAILS.append("getrlimit unavailable here (%s) (capability missing)" % e)
         return
     if soft <= 16 or hard <= 16:
-        print("  SKIP | NOFILE limits too tight to lower safely")
+        print("  FAIL NOFILE limits too tight to lower safely (capability missing)")
+        FAILS.append("NOFILE limits too tight to lower safely (capability missing)")
         return
     target = max(16, soft - 16)
     try:
@@ -74,7 +77,8 @@ def check_setrlimit_roundtrip():
         ok(resource.getrlimit(resource.RLIMIT_NOFILE)[0] == soft,
            "soft limit restored to the original value")
     except OSError as e:
-        print("  SKIP | setrlimit rejected here (%s)" % e)
+        print("  FAIL setrlimit rejected here (%s) (capability missing)" % e)
+        FAILS.append("setrlimit rejected here (%s) (capability missing)" % e)
         try:
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
         except OSError:
@@ -85,7 +89,8 @@ def check_getrusage():
     try:
         usage = resource.getrusage(resource.RUSAGE_SELF)
     except (OSError, ValueError) as e:
-        print("  SKIP | getrusage unavailable here (%s)" % e)
+        print("  FAIL getrusage unavailable here (%s) (capability missing)" % e)
+        FAILS.append("getrusage unavailable here (%s) (capability missing)" % e)
         return
     ok(usage.ru_utime >= 0.0 and usage.ru_stime >= 0.0,
        "getrusage self reports non-negative cpu times")
@@ -96,12 +101,14 @@ def check_getrusage():
 
 def check_children_rusage():
     if not hasattr(os, "fork"):
-        print("  SKIP | fork unavailable, cannot accrue child rusage")
+        print("  FAIL fork unavailable, cannot accrue child rusage (capability missing)")
+        FAILS.append("fork unavailable, cannot accrue child rusage (capability missing)")
         return
     try:
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
     except (OSError, ValueError) as e:
-        print("  SKIP | children rusage unavailable here (%s)" % e)
+        print("  FAIL children rusage unavailable here (%s) (capability missing)" % e)
+        FAILS.append("children rusage unavailable here (%s) (capability missing)" % e)
         return
     pid = os.fork()
     if pid == 0:
@@ -110,7 +117,8 @@ def check_children_rusage():
     try:
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
     except (OSError, ValueError) as e:
-        print("  SKIP | children rusage unavailable here (%s)" % e)
+        print("  FAIL children rusage unavailable here (%s) (capability missing)" % e)
+        FAILS.append("children rusage unavailable here (%s) (capability missing)" % e)
         return
     ok(after.ru_utime + after.ru_stime >= before.ru_utime + before.ru_stime,
        "children rusage accumulates after waitpid")
