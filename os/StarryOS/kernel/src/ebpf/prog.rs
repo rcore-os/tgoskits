@@ -11,7 +11,7 @@ use kbpf_basic::{preprocessor::EbpfPreProcessor, prog::BpfProgMeta};
 use crate::{
     StarryError, StarryResult,
     ebpf::{map::BpfMap, transform::EbpfKernelAuxiliary},
-    file::FileLike,
+    file::{FileLike, StatfsIdentity},
     sync::RawSpinLockIrqSaveBackend,
 };
 
@@ -75,6 +75,12 @@ impl Pollable for BpfProg {
 }
 
 impl FileLike for BpfProg {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(
+            linux_raw_sys::general::ANON_INODE_FS_MAGIC,
+        ))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::Unsupported)
     }

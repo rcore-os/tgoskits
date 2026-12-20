@@ -4,6 +4,7 @@
 //! TOML overlays never read files or modify process environment variables.
 
 pub mod boards;
+mod cpu_list;
 mod error;
 #[cfg(feature = "toml")]
 mod overlay;
@@ -11,6 +12,7 @@ mod preset;
 mod runtime;
 mod schema;
 
+pub use cpu_list::LogicalCpuList;
 pub use error::ConfigError;
 #[cfg(feature = "toml")]
 pub use overlay::{Overlay, OverlayControls, apply_overlay, parse_overlay};

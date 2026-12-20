@@ -30,6 +30,9 @@ pub(crate) use run_queue::{
 };
 pub(crate) use scheduler::{RescheduleKind, SchedulerRequestClaim, SchedulerRequestScope};
 
+const ACTIVE_TICK_ELIGIBLE: u8 = 1;
+const ACTIVE_TICK_UPDATE: u8 = 2;
+
 /// Stable cross-CPU publication endpoint for one scheduler owner.
 ///
 /// This object owns the IRQ-safe target runqueue, atomic delivery state, and
@@ -48,6 +51,8 @@ pub struct CpuRemote {
     owner_state: owner::OwnerState,
     publication: lifecycle::CpuPublicationState,
     scheduler_request: scheduler::SchedulerRequestState,
+    nohz_full_enabled: bool,
+    active_tick_dependency: AtomicU8,
     ktimer: ktimer::KtimerWorkerState,
     load: load_summary::RemoteLoadState,
     idle_pull: idle_pull::IdlePullState,
@@ -76,11 +81,61 @@ impl CpuRemote {
             owner_state: owner::OwnerState::new(),
             publication: lifecycle::CpuPublicationState::new(),
             scheduler_request: scheduler::SchedulerRequestState::new(),
+            nohz_full_enabled: owner.as_u32() < u128::BITS
+                && config.nohz_full_mask() & (1_u128 << owner.as_u32()) != 0
+                && config.rt_runtime_ns() == config.rt_period_ns(),
+            active_tick_dependency: AtomicU8::new(0),
             ktimer: ktimer::KtimerWorkerState::new(),
             load: load_summary::RemoteLoadState::new(),
             idle_pull: idle_pull::IdlePullState::new(),
             delivery: delivery::RemoteDeliveryState::new(),
         })
+    }
+
+    /// Claims a change to this CPU's adaptive-tick eligibility.
+    ///
+    /// A concurrent transition back to requiring ticks publishes a new update
+    /// and kicks the CPU.
+    ///
+    /// # Safety
+    ///
+    /// The caller must own this CPU's clockevent and exclude local interrupt
+    /// reentry from claiming the update through applying it.
+    #[doc(hidden)]
+    pub unsafe fn take_active_tick_update(&self) -> Option<bool> {
+        if self.active_tick_dependency.load(Ordering::Acquire) & ACTIVE_TICK_UPDATE == 0 {
+            return None;
+        }
+        let update = self
+            .active_tick_dependency
+            .fetch_and(!ACTIVE_TICK_UPDATE, Ordering::AcqRel);
+        Some(update & ACTIVE_TICK_ELIGIBLE != 0)
+    }
+
+    #[inline]
+    pub(crate) fn publish_tick_dependency(
+        &self,
+        run_queue: &CpuRunQueueState,
+        online: bool,
+        has_multiple_cpus: bool,
+    ) {
+        if !self.nohz_full_enabled {
+            return;
+        }
+        let eligible = online
+            && run_queue.can_stop_active_tick(has_multiple_cpus)
+            && !self.lazy_preemption_requested();
+        // Writers are serialized by rq. Only changing eligibility publishes
+        // a new value; rotating FIFO peers never writes the shared cacheline.
+        let bit = if eligible { ACTIVE_TICK_ELIGIBLE } else { 0 };
+        let previous = self.active_tick_dependency.load(Ordering::Relaxed);
+        if previous & ACTIVE_TICK_ELIGIBLE != bit {
+            self.active_tick_dependency
+                .store(bit | ACTIVE_TICK_UPDATE, Ordering::Release);
+            if !eligible && online {
+                self.kick_tick_dependency();
+            }
+        }
     }
 
     /// Acquires the target CPU runqueue with local IRQs disabled.

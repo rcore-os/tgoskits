@@ -21,21 +21,21 @@ description: 使用 QEMU gdbstub 和 GDB/codelldb 调试 TGOSKits、ArceOS、Sta
 1. **确认符号和地址模型**：用 `file`、`readelf -hW/-lW/-SW`、`nm -C` 检查 ELF 类型、`PT_LOAD`、可执行段和目标符号。高地址 PIE、物理别名和最终虚拟地址必须分别记录，不能靠截断或掩码推断。
 2. **启动 gdbstub**：在保持原有机器、SMP、UEFI、ESP、rootfs 和串口参数的 QEMU 命令末尾加入 `-s`（等价于 `-gdb tcp::1234`）。需要从复位向量停住时加入 `-S -s`。
 3. **连接和映射源码**：`gdb -q <ELF>` 后执行 `set pagination off`、`set architecture ...`、`target remote :1234`。源码不在编译目录时用 `directory` 或 `set substitute-path`；用 `info line *ADDR`、`disassemble /m`、`bt`、`info symbol` 交叉确认 DWARF 行号。Rust 宏、泛型和内联函数可能使当前行只是展开点，必须结合调用栈和反汇编判断。
-4. **处理动态装载**：若运行时 PC 与链接地址有偏移，先在一个已知符号或可执行 `PT_LOAD` 上测出 `load_bias = runtime_pc - link_pc`，再用 `add-symbol-file` 加载对应节地址。`python3 scripts/locate_kernel.py` 可解析 ELF、计算偏移并生成 GDB 命令；脚本只读 ELF，不修改目标。
+4. **处理动态装载**：若运行时 PC 与链接地址有偏移，先在一个已知符号或可执行 `PT_LOAD` 上测出 `load_bias = runtime_pc - link_pc`，再用 `add-symbol-file` 加载对应节地址。`python3 .agents/skills/qemu-gdb-debugging/scripts/locate_kernel.py` 可解析 ELF、计算偏移并生成 GDB 命令；脚本只读 ELF，不修改目标。
 5. **布置断点**：优先符号断点（`break 'Rust::path'`）或源码行断点（`break file.rs:line`）；地址已确认且符号被内联时用 `break *0x...`。一次性观察用 `tbreak`；条件断点只引用该帧中确实存在的局部变量。断点动作使用 `commands`/`silent`/`bt`/`continue`，复杂流程写入 `-x` 脚本，避免手工输入丢失。
 6. **单步和多核**：`si`/`ni` 用于指令级边界，`step`/`next` 用于源码级边界，`finish` 返回调用者，`until file.rs:line` 跳到同一函数的目标行。`info threads`、`thread apply all bt 12` 观察所有 vCPU；仅在需要隔离一次切换时临时使用 `set scheduler-locking step`，结束后恢复 `off`。
-7. **定位慢路径**：在快速门和慢路径入口成对设点，记录 CPU、目标 CPU、任务状态、调度策略、pending/need-resched 标志、锁或 guard token、参数和调用栈。对 futex/调度可从 `sys_futex`、`collect_futex_wakes`、`wake_thread_from_current_cpu`、`activate_waking_thread_locked`、`execute_switch_plan` 逐段设点；对用户返回可从 `handle_syscall`、`prepare_user_return`、`validate_prepared_entry` 设点。将工作分为“Linux 语义必须做”和“当前抽象额外做”，不要因看到 context switch 就把必要成本删掉。
+7. **定位慢路径**：在快速门和慢路径入口成对设点，记录 CPU、目标 CPU、任务状态、调度策略、pending/need-resched 标志、锁或 guard token、参数和调用栈。futex 普通唤醒从 `sys_futex` 沿批次提交，经 `ax_task::runtime::context` 到达 `ax_task::sched::system::task_system` 的唤醒事务；切换执行位于 `ax_task::runtime::switch::dispatch`。用户返回核对 `handle_syscall`、`UserExecutionContext::enter` 和 `prepare_user_return`。完整名称与定义文件见[慢路径对照记录](references/qemu-gdb-workflow.md#6-慢路径对照记录)；先确认本轮 ELF 中实际存在的符号，内联包装不一定有独立断点。将工作分为“Linux 语义必须做”和“当前抽象额外做”，不要因看到 context switch 就把必要成本删掉。
 8. **形成证据**：保存 QEMU 命令、GDB 命令、第一次命中时的 PC/线程/CPU/参数/栈、分支决定和源码行。一次命中后 `disable` 或退出，避免重复日志改变时序。比较性能时保持 workload、SMP、时钟源和采样窗口一致。
 
 ## 动态地址和 Python
 
-`scripts/locate_kernel.py` 接受运行时 PC 与符号（或链接地址），从 `readelf`/`nm` 读取链接地址，计算 `load_bias`，并输出 `add-symbol-file`、`break *ADDR` 等可粘贴命令。始终使用 `python3`，例如：
+`scripts/locate_kernel.py` 接受运行时 PC 与符号（或链接地址），从 `readelf`/`nm` 读取链接地址，计算 `load_bias`，并输出 `add-symbol-file`、`break *ADDR` 等可粘贴命令。下面的 `RUNTIME_PC` 必须是本轮实际观测到的该符号入口；若停在函数内部，改用该指令的 `--link-pc`，不能拿内部 PC 减去函数起点。始终使用 `python3`，例如：
 
 ```bash
 python3 .agents/skills/qemu-gdb-debugging/scripts/locate_kernel.py \
   --elf target/x86_64-unknown-none/release/starryos \
   --symbol 'starry_kernel::syscall::time::sys_clock_gettime' \
-  --runtime-pc 0xffffffff801ea530
+  --runtime-pc "$RUNTIME_PC"
 ```
 
 脚本无法证明重定位正确性：运行时 PC 必须来自当前 GDB 停点，且符号必须是同一构建的非 stripped ELF。若找不到符号，先检查是否加载了错误架构、剥离版 ELF、分离 DWARF，或该函数已内联/被 LLVM 改名。

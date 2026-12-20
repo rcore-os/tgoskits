@@ -2,6 +2,8 @@
 
 use trait_ffi::def_extern_trait;
 
+#[cfg(feature = "current-thread-exit-hook")]
+use crate::thread::ThreadId;
 use crate::{
     runtime::{
         RuntimeHandleResult, RuntimeStatus, TaskSystemHandle,
@@ -509,6 +511,13 @@ pub trait TaskRuntime {
     /// then consume the plan exactly once.
     unsafe fn switch_context(plan: RuntimeSwitchPlan);
 
+    /// Releases runtime resources owned by a thread whose exit just committed.
+    ///
+    /// The outgoing context is still installed and local IRQs are disabled.
+    /// The hook must not block or enter the scheduler.
+    #[cfg(feature = "current-thread-exit-hook")]
+    fn on_current_thread_exit(_thread: ThreadId) {}
+
     /// Flushes the current address space's local translation cache.
     fn flush_tlb_local(start: usize, size: usize);
 
@@ -526,3 +535,6 @@ pub trait TaskRuntime {
     /// Reports an unrecoverable scheduler invariant and terminates execution.
     fn fatal_invariant(code: u32, argument: usize) -> !;
 }
+
+#[cfg(test)]
+mod host;

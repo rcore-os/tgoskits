@@ -1,6 +1,6 @@
 //! Typed results published across the scheduler/runtime boundary.
 
-use super::super::thread_sched::DeadlineActivity;
+use super::super::{cpu::SchedulerPolicyRef, thread_sched::DeadlineActivity};
 use crate::{
     runtime::switch::{RuntimeSwitchPlan, ThreadRuntimeBinding},
     sched::{CpuId, SchedulePolicy},
@@ -41,57 +41,58 @@ impl YieldOutcome {
 /// CPU-local borrow, while retaining the scheduler's local IRQ exclusion.
 #[doc(hidden)]
 pub struct SwitchInCompletion {
-    thread: Option<ThreadId>,
-    policy: Option<SchedulePolicy>,
-    extension: Option<ThreadExtensionView>,
-    charged_runtime_ns: u64,
+    hook: Option<SwitchInHook>,
     trace_wake: Option<fn()>,
+}
+
+struct SwitchInHook {
+    thread: ThreadId,
+    policy: SchedulePolicy,
+    extension: ThreadExtensionView,
+    charged_runtime_ns: u64,
 }
 
 impl SwitchInCompletion {
     pub(crate) const NONE: Self = Self {
-        thread: None,
-        policy: None,
-        extension: None,
-        charged_runtime_ns: 0,
+        hook: None,
         trace_wake: None,
     };
 
-    pub(crate) fn for_core(
+    #[inline(always)]
+    pub(crate) fn capture(
+        &mut self,
         core: &ThreadCore,
-        policy: SchedulePolicy,
+        policy: SchedulerPolicyRef,
         charged_runtime_ns: u64,
-    ) -> Self {
-        Self {
-            thread: Some(core.id()),
-            policy: Some(policy),
-            extension: core.extension_view(),
-            charged_runtime_ns,
-            trace_wake: None,
+        trace_wake: Option<fn()>,
+    ) {
+        debug_assert!(self.hook.is_none() && self.trace_wake.is_none());
+        if let Some(extension) = core.extension_view() {
+            self.hook = Some(SwitchInHook {
+                thread: core.id(),
+                policy: policy.get(),
+                extension,
+                charged_runtime_ns,
+            });
         }
-    }
-
-    pub(crate) fn with_trace_wake(mut self, wake: Option<fn()>) -> Self {
-        self.trace_wake = wake;
-        self
+        self.trace_wake = trace_wake;
     }
 
     #[doc(hidden)]
     pub fn finish(self) {
-        if let (Some(thread), Some(policy), Some(extension)) =
-            (self.thread, self.policy, self.extension)
+        if let Some(SwitchInHook {
+            thread,
+            policy,
+            extension,
+            charged_runtime_ns,
+        }) = self.hook
         {
             // SAFETY: TaskSystem creates this token after current publication,
             // previous-binding withdrawal and handoff consumption. The facade
             // drops its CpuLocal borrow before finishing this token, while
             // retaining the scheduler IRQ baton.
             unsafe {
-                (extension.ops().on_switch_in)(
-                    extension.data(),
-                    thread,
-                    policy,
-                    self.charged_runtime_ns,
-                )
+                (extension.ops().on_switch_in)(extension.data(), thread, policy, charged_runtime_ns)
             };
         }
         // Kernel-only incoming threads must also complete the notification.

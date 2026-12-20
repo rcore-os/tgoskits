@@ -630,6 +630,7 @@ pub unsafe extern "C" fn drm_mode_addfb2_ioctl(
 
 // upstream: drm_framebuffer.c struct drm_mode_rmfb_work
 #[repr(C)]
+/// Work payload listing framebuffers pending removal by RMFB or file cleanup.
 pub struct DrmModeRmfbWork {
     fbs: ListHead,
 }

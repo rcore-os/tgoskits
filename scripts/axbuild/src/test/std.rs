@@ -12,6 +12,9 @@ pub(crate) struct StdTestArgs {
     /// Run std tests only for workspace packages affected since the git ref
     #[arg(long, value_name = "REF")]
     pub(crate) since: Option<String>,
+    /// Fall back to the full std test whitelist when `--since` is empty or unavailable
+    #[arg(long)]
+    pub(crate) fallback_full: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -29,9 +32,9 @@ const AX_HAL_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeatureProfil
 
 const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
     PackageFeatureProfile {
-        name: "host-test+rtc+starfive-jh7110-dwmmc",
+        name: "host-test+rtc+serial+starfive-jh7110-dwmmc",
         no_default_features: false,
-        features: &["host-test", "rtc", "starfive-jh7110-dwmmc"],
+        features: &["host-test", "rtc", "serial", "starfive-jh7110-dwmmc"],
     },
     PackageFeatureProfile {
         name: "pci-fdt-irq-capability",
@@ -68,6 +71,17 @@ const HOST_TEST_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeaturePro
     no_default_features: false,
     features: &["host-test"],
 }];
+
+// Without the default USE_MULTILEVEL_CACHE feature the data block cache writes
+// through, and the tests of that mode compile only in this second profile.
+const RSEXT4_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
+    HOST_TEST_FEATURE_PROFILES[0],
+    PackageFeatureProfile {
+        name: "host-test+no-default-features",
+        no_default_features: true,
+        features: &["host-test"],
+    },
+];
 
 const AXVM_FEATURE_PROFILES: &[PackageFeatureProfile] = &[HOST_TEST_FEATURE_PROFILES[0]];
 
@@ -231,16 +245,23 @@ pub(crate) fn run_std_test_command(args: &StdTestArgs) -> anyhow::Result<()> {
     let packages = match args.since.as_deref() {
         None => all_packages,
         Some(since) => {
-            let workspace_packages = workspace_packages(&metadata);
-            let selection = crate::support::git::select_incremental_packages(
-                &workspace_root,
-                &metadata,
-                &workspace_packages,
-                since,
-            )
-            .unwrap_or_else(|error| IncrementalPackageSelection::Full {
-                reason: format!("incremental std test selection failed: {error:#}"),
-            });
+            let since = since.trim();
+            let selection = if since.is_empty() && args.fallback_full {
+                IncrementalPackageSelection::Full {
+                    reason: "incremental base ref is empty".to_string(),
+                }
+            } else {
+                let workspace_packages = workspace_packages(&metadata);
+                crate::support::git::select_incremental_packages(
+                    &workspace_root,
+                    &metadata,
+                    &workspace_packages,
+                    since,
+                )
+                .unwrap_or_else(|error| IncrementalPackageSelection::Full {
+                    reason: format!("incremental std test selection failed: {error:#}"),
+                })
+            };
             match &selection {
                 IncrementalPackageSelection::Packages { changed, affected } => println!(
                     "incremental std tests since {since}: changed [{}], affected [{}]",
@@ -406,7 +427,6 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "x86_vlapic"
         | "axdevice"
         | "axfs-ng-vfs"
-        | "rsext4"
         | "scope-local"
         | "ax-sync"
         | "ax-display"
@@ -414,6 +434,7 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "ax-input"
         | "ax-ipi"
         | "ax-log"
+        | "ax-task"
         | "ax-runtime"
         | "ax-api"
         | "ax-posix-api"
@@ -422,6 +443,7 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "dma-api"
         | "buddy-slab-allocator" => Some(HOST_TEST_FEATURE_PROFILES),
         "axvm" => Some(AXVM_FEATURE_PROFILES),
+        "rsext4" => Some(RSEXT4_FEATURE_PROFILES),
         "ax-fs-ng" => Some(AX_FS_NG_FEATURE_PROFILES),
         "axfs-backends" => Some(AXFS_BACKEND_FEATURE_PROFILES),
         "ax-block" => Some(AX_BLOCK_FEATURE_PROFILES),
@@ -501,7 +523,7 @@ impl CargoRunner for ProcessCargoRunner {
     }
 }
 
-fn count_test_cases(output: &[u8]) -> usize {
+pub(crate) fn count_test_cases(output: &[u8]) -> usize {
     String::from_utf8_lossy(output)
         .lines()
         .filter_map(|line| {

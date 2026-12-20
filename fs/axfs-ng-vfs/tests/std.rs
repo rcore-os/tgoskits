@@ -11,7 +11,10 @@ use core::{
     time::Duration,
 };
 
-use axfs_ng_vfs::{CreateAttr, CreateSpec, DirMutOps, DirNodeOps};
+use axfs_ng_vfs::{
+    CanonicalSlot, CreateAttr, CreateSpec, InstallEffect, NameKey, NamespaceAccess,
+    NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite, RemoveEffect, RenameEffect, SlotAfter,
+};
 
 #[path = "support/host_sync.rs"]
 mod host_sync;
@@ -150,9 +153,14 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
     };
 
     #[derive(Debug)]
-    struct TestFilesystem;
+    struct TestFilesystem {
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
+    }
 
     impl FilesystemOps for TestFilesystem {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
         fn name(&self) -> &str {
             "coveragefs"
         }
@@ -178,6 +186,7 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
 
     #[derive(Debug)]
     struct TestFile {
+        filesystem: Arc<TestFilesystem>,
         inode: u64,
         data: &'static [u8],
     }
@@ -212,7 +221,7 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &TestFilesystem
+            &*self.filesystem
         }
 
         fn sync(&self, data_only: bool) -> VfsResult<()> {
@@ -260,7 +269,12 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
         }
     }
 
+    let domain = axfs_ng_vfs::VfsDomain::new();
+    let fs_ops = Arc::new(TestFilesystem {
+        domain: domain.clone(),
+    });
     let ops = Arc::new(TestFile {
+        filesystem: fs_ops.clone(),
         inode: 99,
         data: b"target-path",
     });
@@ -277,8 +291,11 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
     assert!(!entry.is_file());
     assert!(!entry.is_dir());
     assert_eq!(entry.node_type(), NodeType::Symlink);
-    assert_eq!(entry.name(), "link");
-    assert_eq!(entry.key().1, "link");
+    assert_eq!(entry.name().as_ref(), "link");
+    assert!(matches!(
+        entry.position(),
+        axfs_ng_vfs::DentryPosition::Anonymous { .. }
+    ));
     assert_eq!(entry.metadata().unwrap().node_type, NodeType::Symlink);
     assert_eq!(entry.read_link().unwrap(), "target-path");
     assert!(matches!(entry.as_dir(), Err(VfsError::NotADirectory)));
@@ -292,8 +309,7 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
     user_data.insert(vec![1_u8, 2, 3]);
     assert_eq!(user_data.get::<Vec<u8>>().unwrap().as_slice(), [1, 2, 3]);
 
-    let fs_ops = Arc::new(TestFilesystem);
-    let filesystem = Filesystem::new(&axfs_ng_vfs::VfsDomain::new(), fs_ops.clone());
+    let filesystem = Filesystem::new(&domain, fs_ops.clone());
     assert_eq!(filesystem.name(), "coveragefs");
     assert!(!filesystem.is_readonly());
     assert_eq!(filesystem.stat().unwrap().fs_type, 0xCAFE);
@@ -305,14 +321,18 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
     use axfs_ng_vfs::{
         DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,
         FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-        OpenOptions, RawSpinLock, Reference, RegularFileOps, RenameOptions, VfsError, VfsResult,
-        WeakDirEntry,
+        RawSpinLock, Reference, RegularFileOps, VfsError, VfsResult, WeakDirEntry,
     };
 
     #[derive(Debug)]
-    struct DirTestFilesystem;
+    struct DirTestFilesystem {
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
+    }
 
     impl FilesystemOps for DirTestFilesystem {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
         fn name(&self) -> &str {
             "dir-coveragefs"
         }
@@ -328,6 +348,7 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
 
     #[derive(Debug)]
     struct DirTestFile {
+        filesystem: Arc<DirTestFilesystem>,
         inode: u64,
     }
 
@@ -360,7 +381,7 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &DirTestFilesystem
+            &*self.filesystem
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -391,6 +412,7 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
     }
 
     struct DirTestDir {
+        filesystem: Arc<DirTestFilesystem>,
         inode: u64,
         self_ref: WeakDirEntry,
         children: RawSpinLock<Vec<(String, DirEntry)>>,
@@ -405,7 +427,10 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
 
         fn make_file_entry(&self, name: &str, node_type: NodeType) -> DirEntry {
             let inode = self.next_inode.fetch_add(1, Ordering::AcqRel);
-            let file = FileNode::new(Arc::new(DirTestFile { inode }));
+            let file = FileNode::new(Arc::new(DirTestFile {
+                filesystem: self.filesystem.clone(),
+                inode,
+            }));
             leaf_entry(file, node_type, Reference::new(self.parent(), name.into()))
         }
     }
@@ -439,7 +464,7 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &DirTestFilesystem
+            &*self.filesystem
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -486,7 +511,7 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
             Ok(emitted)
         }
 
-        fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        fn lookup_in(&self, _: NamespaceAccess<'_>, name: &NameKey) -> VfsResult<DirEntry> {
             let name = name.as_str();
             self.lookup_count.fetch_add(1, Ordering::AcqRel);
             self.children
@@ -496,73 +521,65 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
                 .ok_or(VfsError::NotFound)
         }
 
-        fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        fn namespace_mut_ops(&self) -> VfsResult<&dyn NamespaceDirMutOps> {
             Ok(self)
         }
     }
 
-    impl DirMutOps for DirTestDir {
-        fn create(
+    impl NamespaceDirMutOps for DirTestDir {
+        fn create_in(
             &self,
-            name: axfs_ng_vfs::path::ValidatedName<'_>,
+            _: &mut NamespaceWrite<'_>,
+            slot: &CanonicalSlot<'_>,
             spec: CreateSpec<'_>,
-            _attr: CreateAttr,
-        ) -> VfsResult<DirEntry> {
+            _: CreateAttr,
+        ) -> NamespaceOutcome<InstallEffect> {
+            let name = slot.key().as_str();
             if matches!(spec, CreateSpec::Symlink { .. }) {
-                return Err(VfsError::Unsupported);
+                return NamespaceOutcome::rejected(InstallEffect::Unchanged, VfsError::Unsupported);
             }
-            if self.lookup(name).is_ok() {
-                return Err(VfsError::AlreadyExists);
-            }
-            let name = name.as_str();
             let entry = self.make_file_entry(name, spec.node_type());
             self.children.lock().push((name.into(), entry.clone()));
-            Ok(entry)
+            NamespaceOutcome::committed(InstallEffect::Installed(entry))
         }
-
-        fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
-            if self
-                .lookup(axfs_ng_vfs::path::ValidatedName::parse(name)?)
-                .is_ok()
-            {
-                return Err(VfsError::AlreadyExists);
-            }
-            let file = node.as_file()?.clone();
+        fn link_in(
+            &self,
+            _: &mut NamespaceWrite<'_>,
+            slot: &CanonicalSlot<'_>,
+            node: &axfs_ng_vfs::DirEntry,
+        ) -> NamespaceOutcome<InstallEffect> {
+            let name = slot.key().as_str();
+            let file = node.as_file().unwrap().clone();
             let entry = leaf_entry(
                 file,
                 node.node_type(),
                 Reference::new(self.parent(), name.into()),
             );
             self.children.lock().push((name.into(), entry.clone()));
-            Ok(entry)
+            NamespaceOutcome::committed(InstallEffect::Installed(entry))
         }
-
-        fn unlink(&self, name: &str, _is_dir: bool) -> VfsResult<()> {
-            let mut children = self.children.lock();
-            let Some(index) = children
-                .iter()
-                .position(|(child_name, _)| child_name == name)
-            else {
-                return Err(VfsError::NotFound);
-            };
-            children.remove(index);
-            Ok(())
-        }
-
-        fn rename(
+        fn unlink_in(
             &self,
-            _src_name: &str,
-            _dst_dir: &DirNode,
-            _dst_name: &str,
-            _options: RenameOptions,
-        ) -> VfsResult<()> {
-            Err(VfsError::Unsupported)
+            _: &mut NamespaceWrite<'_>,
+            slot: &CanonicalSlot<'_>,
+        ) -> NamespaceOutcome<RemoveEffect> {
+            let mut children = self.children.lock();
+            let index = children
+                .iter()
+                .position(|(name, _)| name == slot.key().as_str())
+                .unwrap();
+            children.remove(index);
+            NamespaceOutcome::committed(RemoveEffect::Removed)
         }
     }
 
+    let test_filesystem = Arc::new(DirTestFilesystem {
+        domain: axfs_ng_vfs::VfsDomain::new(),
+    });
     let root = DirEntry::new_dir(
         |weak| {
             DirNode::new(Arc::new(DirTestDir {
+                filesystem: test_filesystem.clone(),
                 inode: 10,
                 self_ref: weak,
                 children: RawSpinLock::new(Vec::new()),
@@ -625,19 +642,12 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
     assert_eq!(*hard_link.user_data().get::<u32>().unwrap(), 123);
     assert!(dir.lookup_cache("hard").is_some());
 
-    let options = OpenOptions {
-        create: true,
-        user: Some((11, 12)),
-        ..Default::default()
-    };
-    let opened = dir.open_file("created-by-open", &options).unwrap();
-    assert_eq!(opened.name(), "created-by-open");
-    let create_new_existing = OpenOptions {
-        create_new: true,
-        ..Default::default()
-    };
     assert!(matches!(
-        dir.open_file("created-by-open", &create_new_existing),
+        dir.create(
+            "child",
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 11, 12)
+        ),
         Err(VfsError::AlreadyExists)
     ));
 
@@ -652,16 +662,18 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
     use axfs_ng_vfs::{
         DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,
         Filesystem, FilesystemOps, Metadata, MetadataUpdate, Mountpoint, NodeOps, NodePermission,
-        NodeType, RawSpinLock, Reference, RegularFileOps, RenameOptions, StatFs, VfsError,
-        VfsResult,
+        NodeType, RawSpinLock, Reference, RegularFileOps, StatFs, VfsError, VfsResult,
     };
 
     #[derive(Debug)]
-    struct MountNodeFilesystem;
-
-    static MOUNT_NODE_FILESYSTEM: MountNodeFilesystem = MountNodeFilesystem;
+    struct MountNodeFilesystem {
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
+    }
 
     impl FilesystemOps for MountNodeFilesystem {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
         fn name(&self) -> &str {
             "mount-nodefs"
         }
@@ -677,12 +689,16 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
 
     #[derive(Debug)]
     struct MountTestFs {
+        domain: Arc<axfs_ng_vfs::VfsDomain>,
         name: &'static str,
         root: DirEntry,
         readonly: bool,
     }
 
     impl FilesystemOps for MountTestFs {
+        fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+            &self.domain
+        }
         fn name(&self) -> &str {
             self.name
         }
@@ -712,6 +728,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
 
     #[derive(Debug)]
     struct MountTestFile {
+        filesystem: Arc<MountNodeFilesystem>,
         inode: u64,
     }
 
@@ -729,7 +746,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &MOUNT_NODE_FILESYSTEM
+            &*self.filesystem
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -760,6 +777,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
     }
 
     struct MountTestDir {
+        filesystem: Arc<MountNodeFilesystem>,
         inode: u64,
         self_ref: axfs_ng_vfs::WeakDirEntry,
         children: RawSpinLock<Vec<(String, DirEntry)>>,
@@ -777,6 +795,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
                 NodeType::Directory => DirEntry::new_dir(
                     |weak| {
                         DirNode::new(Arc::new(MountTestDir {
+                            filesystem: self.filesystem.clone(),
                             inode,
                             self_ref: weak,
                             children: RawSpinLock::new(Vec::new()),
@@ -786,7 +805,10 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
                     Reference::new(self.parent(), name.into()),
                 ),
                 _ => {
-                    let file = FileNode::new(Arc::new(MountTestFile { inode }));
+                    let file = FileNode::new(Arc::new(MountTestFile {
+                        filesystem: self.filesystem.clone(),
+                        inode,
+                    }));
                     leaf_entry(file, node_type, Reference::new(self.parent(), name.into()))
                 }
             }
@@ -807,7 +829,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         }
 
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &MOUNT_NODE_FILESYSTEM
+            &*self.filesystem
         }
 
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -851,7 +873,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
             Ok(emitted)
         }
 
-        fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        fn lookup_in(&self, _: NamespaceAccess<'_>, name: &NameKey) -> VfsResult<DirEntry> {
             let name = name.as_str();
             self.children
                 .lock()
@@ -860,54 +882,39 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
                 .ok_or(VfsError::NotFound)
         }
 
-        fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        fn namespace_mut_ops(&self) -> VfsResult<&dyn NamespaceDirMutOps> {
             Ok(self)
         }
     }
 
-    impl DirMutOps for MountTestDir {
-        fn create(
+    impl NamespaceDirMutOps for MountTestDir {
+        fn create_in(
             &self,
-            name: axfs_ng_vfs::path::ValidatedName<'_>,
+            _: &mut NamespaceWrite<'_>,
+            slot: &CanonicalSlot<'_>,
             spec: CreateSpec<'_>,
-            _attr: CreateAttr,
-        ) -> VfsResult<DirEntry> {
+            _: CreateAttr,
+        ) -> NamespaceOutcome<InstallEffect> {
+            let name = slot.key().as_str();
             if matches!(spec, CreateSpec::Symlink { .. }) {
-                return Err(VfsError::Unsupported);
+                return NamespaceOutcome::rejected(InstallEffect::Unchanged, VfsError::Unsupported);
             }
-            if self.lookup(name).is_ok() {
-                return Err(VfsError::AlreadyExists);
-            }
-            let name = name.as_str();
             let entry = self.make_entry(name, spec.node_type());
             self.children.lock().push((name.into(), entry.clone()));
-            Ok(entry)
+            NamespaceOutcome::committed(InstallEffect::Installed(entry))
         }
-
-        fn link(&self, _name: &str, _node: &DirEntry) -> VfsResult<DirEntry> {
-            Err(VfsError::Unsupported)
-        }
-
-        fn unlink(&self, name: &str, _is_dir: bool) -> VfsResult<()> {
-            let mut children = self.children.lock();
-            let Some(index) = children
-                .iter()
-                .position(|(child_name, _)| child_name == name)
-            else {
-                return Err(VfsError::NotFound);
-            };
-            children.remove(index);
-            Ok(())
-        }
-
-        fn rename(
+        fn unlink_in(
             &self,
-            _src_name: &str,
-            _dst_dir: &DirNode,
-            _dst_name: &str,
-            _options: RenameOptions,
-        ) -> VfsResult<()> {
-            Err(VfsError::Unsupported)
+            _: &mut NamespaceWrite<'_>,
+            slot: &CanonicalSlot<'_>,
+        ) -> NamespaceOutcome<RemoveEffect> {
+            let mut children = self.children.lock();
+            let index = children
+                .iter()
+                .position(|(name, _)| name == slot.key().as_str())
+                .unwrap();
+            children.remove(index);
+            NamespaceOutcome::committed(RemoveEffect::Removed)
         }
     }
 
@@ -930,10 +937,18 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         }
     }
 
-    fn new_root_entry(inode: u64, child_dirs: &[&str]) -> DirEntry {
+    fn new_root_entry(
+        domain: &Arc<axfs_ng_vfs::VfsDomain>,
+        inode: u64,
+        child_dirs: &[&str],
+    ) -> DirEntry {
+        let filesystem = Arc::new(MountNodeFilesystem {
+            domain: domain.clone(),
+        });
         let root = DirEntry::new_dir(
             |weak| {
                 DirNode::new(Arc::new(MountTestDir {
+                    filesystem: filesystem.clone(),
                     inode,
                     self_ref: weak,
                     children: RawSpinLock::new(Vec::new()),
@@ -966,7 +981,8 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
             domain,
             Arc::new(MountTestFs {
                 name,
-                root: new_root_entry(inode, child_dirs),
+                domain: domain.clone(),
+                root: new_root_entry(domain, inode, child_dirs),
                 readonly,
             }),
         )
@@ -1002,7 +1018,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         Err(VfsError::InvalidInput)
     ));
 
-    root_mount.set_readonly(true);
+    root_mount.set_readonly(true).unwrap();
     assert!(matches!(
         root.create(
             "blocked",
@@ -1020,11 +1036,34 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         root.lookup_no_follow("transient").unwrap().inode(),
         transient.inode()
     );
-    root_mount.set_readonly(false);
+    root_mount.set_readonly(false).unwrap();
 
     let child_fs = new_fs(&domain, "childfs", false, 20, &["put-old", "inside"]);
     let mnt = root.lookup_no_follow("mnt").unwrap();
+    let before_mount = domain.namespace_epoch();
+    assert!(
+        root.lookup_cached_at("mnt", before_mount)
+            .unwrap()
+            .entry()
+            .ptr_eq(mnt.entry())
+    );
     let child_mount = mnt.mount(&child_fs).unwrap();
+    assert!(root.lookup_cached_at("created", before_mount).is_none());
+    assert!(
+        root.lookup_cached_at("created", domain.namespace_epoch())
+            .is_some()
+    );
+    let covered = root
+        .lookup_cached_at("mnt", domain.namespace_epoch())
+        .unwrap();
+    assert!(covered.ptr_eq(&child_mount.root_location()));
+    assert!(covered.has_stable_origin(&domain, domain.namespace_epoch()));
+    assert!(!covered.has_stable_origin(&domain, before_mount));
+    assert!(!covered.has_stable_origin(&axfs_ng_vfs::VfsDomain::new(), domain.namespace_epoch()));
+    assert!(
+        root.lookup_cached_at("transient", domain.namespace_epoch())
+            .is_none()
+    );
     assert!(mnt.is_mountpoint());
     assert_eq!(root_mount.children().len(), 1);
     assert!(matches!(mnt.mount(&child_fs), Err(VfsError::ResourceBusy)));
@@ -1075,11 +1114,14 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
 }
 
 #[derive(Debug)]
-struct MoreNodeFilesystem;
-
-static MORE_NODE_FILESYSTEM: MoreNodeFilesystem = MoreNodeFilesystem;
+struct MoreNodeFilesystem {
+    domain: Arc<axfs_ng_vfs::VfsDomain>,
+}
 
 impl axfs_ng_vfs::FilesystemOps for MoreNodeFilesystem {
+    fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+        &self.domain
+    }
     fn name(&self) -> &str {
         "more-nodefs"
     }
@@ -1095,12 +1137,16 @@ impl axfs_ng_vfs::FilesystemOps for MoreNodeFilesystem {
 
 #[derive(Debug)]
 struct MoreTestFs {
+    domain: Arc<axfs_ng_vfs::VfsDomain>,
     name: &'static str,
     root: axfs_ng_vfs::DirEntry,
     readonly: bool,
 }
 
 impl axfs_ng_vfs::FilesystemOps for MoreTestFs {
+    fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
+        &self.domain
+    }
     fn name(&self) -> &str {
         self.name
     }
@@ -1130,6 +1176,7 @@ impl axfs_ng_vfs::FilesystemOps for MoreTestFs {
 
 #[derive(Debug)]
 struct MoreTestFile {
+    filesystem: Arc<MoreNodeFilesystem>,
     inode: u64,
     symlink: Option<String>,
 }
@@ -1160,7 +1207,7 @@ impl axfs_ng_vfs::NodeOps for MoreTestFile {
     }
 
     fn filesystem(&self) -> &dyn axfs_ng_vfs::FilesystemOps {
-        &MORE_NODE_FILESYSTEM
+        &*self.filesystem
     }
 
     fn sync(&self, _data_only: bool) -> axfs_ng_vfs::VfsResult<()> {
@@ -1209,6 +1256,7 @@ impl axfs_ng_vfs::RegularFileOps for MoreTestFile {
 }
 
 struct MoreTestDir {
+    filesystem: Arc<MoreNodeFilesystem>,
     inode: u64,
     self_ref: axfs_ng_vfs::WeakDirEntry,
     children: axfs_ng_vfs::RawSpinLock<Vec<(String, axfs_ng_vfs::DirEntry)>>,
@@ -1226,6 +1274,7 @@ impl MoreTestDir {
             axfs_ng_vfs::NodeType::Directory => axfs_ng_vfs::DirEntry::new_dir(
                 |weak| {
                     axfs_ng_vfs::DirNode::new(Arc::new(MoreTestDir {
+                        filesystem: self.filesystem.clone(),
                         inode,
                         self_ref: weak,
                         children: axfs_ng_vfs::RawSpinLock::new(Vec::new()),
@@ -1236,6 +1285,7 @@ impl MoreTestDir {
             ),
             axfs_ng_vfs::NodeType::Symlink => axfs_ng_vfs::DirEntry::new_symlink(
                 Arc::new(MoreTestFile {
+                    filesystem: self.filesystem.clone(),
                     inode,
                     symlink: Some("/target".into()),
                 }),
@@ -1243,6 +1293,7 @@ impl MoreTestDir {
             ),
             _ => {
                 let file = axfs_ng_vfs::FileNode::new(Arc::new(MoreTestFile {
+                    filesystem: self.filesystem.clone(),
                     inode,
                     symlink: None,
                 }));
@@ -1281,7 +1332,7 @@ impl axfs_ng_vfs::NodeOps for MoreTestDir {
     }
 
     fn filesystem(&self) -> &dyn axfs_ng_vfs::FilesystemOps {
-        &MORE_NODE_FILESYSTEM
+        &*self.filesystem
     }
 
     fn sync(&self, _data_only: bool) -> axfs_ng_vfs::VfsResult<()> {
@@ -1325,9 +1376,10 @@ impl axfs_ng_vfs::DirNodeOps for MoreTestDir {
         Ok(emitted)
     }
 
-    fn lookup(
+    fn lookup_in(
         &self,
-        name: axfs_ng_vfs::path::ValidatedName<'_>,
+        _: NamespaceAccess<'_>,
+        name: &NameKey,
     ) -> axfs_ng_vfs::VfsResult<axfs_ng_vfs::DirEntry> {
         let name = name.as_str();
         self.children
@@ -1337,26 +1389,25 @@ impl axfs_ng_vfs::DirNodeOps for MoreTestDir {
             .ok_or(axfs_ng_vfs::VfsError::NotFound)
     }
 
-    fn mut_ops(&self) -> axfs_ng_vfs::VfsResult<&dyn DirMutOps> {
+    fn namespace_mut_ops(&self) -> axfs_ng_vfs::VfsResult<&dyn NamespaceDirMutOps> {
         Ok(self)
     }
 }
 
-impl DirMutOps for MoreTestDir {
-    fn create(
+impl NamespaceDirMutOps for MoreTestDir {
+    fn create_in(
         &self,
-        name: axfs_ng_vfs::path::ValidatedName<'_>,
+        _: &mut NamespaceWrite<'_>,
+        slot: &CanonicalSlot<'_>,
         spec: CreateSpec<'_>,
-        _attr: CreateAttr,
-    ) -> axfs_ng_vfs::VfsResult<axfs_ng_vfs::DirEntry> {
-        if self.lookup(name).is_ok() {
-            return Err(axfs_ng_vfs::VfsError::AlreadyExists);
-        }
-        let name = name.as_str();
+        _: CreateAttr,
+    ) -> NamespaceOutcome<InstallEffect> {
+        let name = slot.key().as_str();
         let entry = if let CreateSpec::Symlink { target } = spec {
             let inode = self.next_inode.fetch_add(1, Ordering::AcqRel);
             axfs_ng_vfs::DirEntry::new_symlink(
                 Arc::new(MoreTestFile {
+                    filesystem: self.filesystem.clone(),
                     inode,
                     symlink: Some(target.into()),
                 }),
@@ -1366,51 +1417,57 @@ impl DirMutOps for MoreTestDir {
             self.make_entry(name, spec.node_type())
         };
         self.children.lock().push((name.into(), entry.clone()));
-        Ok(entry)
+        NamespaceOutcome::committed(InstallEffect::Installed(entry))
     }
-
-    fn link(
+    fn link_in(
         &self,
-        name: &str,
+        _: &mut NamespaceWrite<'_>,
+        slot: &CanonicalSlot<'_>,
         node: &axfs_ng_vfs::DirEntry,
-    ) -> axfs_ng_vfs::VfsResult<axfs_ng_vfs::DirEntry> {
-        if self
-            .lookup(axfs_ng_vfs::path::ValidatedName::parse(name)?)
-            .is_ok()
-        {
-            return Err(axfs_ng_vfs::VfsError::AlreadyExists);
-        }
+    ) -> NamespaceOutcome<InstallEffect> {
+        let name = slot.key().as_str();
         let reference = axfs_ng_vfs::Reference::new(self.parent(), name.into());
         let entry = if node.node_type() == axfs_ng_vfs::NodeType::Symlink {
-            axfs_ng_vfs::DirEntry::new_symlink(node.as_symlink()?.clone(), reference)
+            axfs_ng_vfs::DirEntry::new_symlink(node.as_symlink().unwrap().clone(), reference)
         } else {
-            leaf_entry(node.as_file()?.clone(), node.node_type(), reference)
+            leaf_entry(node.as_file().unwrap().clone(), node.node_type(), reference)
         };
         self.children.lock().push((name.into(), entry.clone()));
-        Ok(entry)
+        NamespaceOutcome::committed(InstallEffect::Installed(entry))
     }
-
-    fn unlink(&self, name: &str, _is_dir: bool) -> axfs_ng_vfs::VfsResult<()> {
-        self.remove_child(name)?;
-        Ok(())
-    }
-
-    fn rename(
+    fn unlink_in(
         &self,
-        src_name: &str,
-        dst_dir: &axfs_ng_vfs::DirNode,
-        dst_name: &str,
-        _options: axfs_ng_vfs::RenameOptions,
-    ) -> axfs_ng_vfs::VfsResult<()> {
-        let entry = self.remove_child(src_name)?;
-        if let Ok(existing) = dst_dir.lookup(dst_name) {
-            if existing.node_type() == axfs_ng_vfs::NodeType::Directory {
-                return Err(axfs_ng_vfs::VfsError::IsADirectory);
-            }
-            dst_dir.unlink(dst_name, false)?;
+        _: &mut NamespaceWrite<'_>,
+        slot: &CanonicalSlot<'_>,
+    ) -> NamespaceOutcome<RemoveEffect> {
+        let mut children = self.children.lock();
+        let index = children
+            .iter()
+            .position(|(name, _)| name == slot.key().as_str())
+            .unwrap();
+        children.remove(index);
+        NamespaceOutcome::committed(RemoveEffect::Removed)
+    }
+    fn rename_in(
+        &self,
+        _: &mut NamespaceWrite<'_>,
+        source: &CanonicalSlot<'_>,
+        target: &CanonicalSlot<'_>,
+        options: axfs_ng_vfs::RenameOptions,
+    ) -> NamespaceOutcome<RenameEffect> {
+        assert_eq!(options, axfs_ng_vfs::RenameOptions::REPLACE);
+        let dst = target.directory().downcast::<Self>().unwrap();
+        let entry = self.remove_child(source.key().as_str()).unwrap();
+        if target.entry().is_some() {
+            dst.remove_child(target.key().as_str()).unwrap();
         }
-        dst_dir.link(dst_name, &entry)?;
-        Ok(())
+        dst.children
+            .lock()
+            .push((target.key().as_str().into(), entry));
+        NamespaceOutcome::committed(RenameEffect {
+            source: SlotAfter::Absent,
+            target: SlotAfter::Source,
+        })
     }
 }
 
@@ -1433,10 +1490,19 @@ fn more_metadata(inode: u64, node_type: axfs_ng_vfs::NodeType) -> axfs_ng_vfs::M
     }
 }
 
-fn new_more_root(inode: u64, child_dirs: &[&str], child_files: &[&str]) -> axfs_ng_vfs::DirEntry {
+fn new_more_root(
+    domain: &Arc<axfs_ng_vfs::VfsDomain>,
+    inode: u64,
+    child_dirs: &[&str],
+    child_files: &[&str],
+) -> axfs_ng_vfs::DirEntry {
+    let filesystem = Arc::new(MoreNodeFilesystem {
+        domain: domain.clone(),
+    });
     let root = axfs_ng_vfs::DirEntry::new_dir(
         |weak| {
             axfs_ng_vfs::DirNode::new(Arc::new(MoreTestDir {
+                filesystem: filesystem.clone(),
                 inode,
                 self_ref: weak,
                 children: axfs_ng_vfs::RawSpinLock::new(Vec::new()),
@@ -1479,7 +1545,8 @@ fn new_more_fs(
         domain,
         Arc::new(MoreTestFs {
             name,
-            root: new_more_root(inode, child_dirs, child_files),
+            domain: domain.clone(),
+            root: new_more_root(domain, inode, child_dirs, child_files),
             readonly,
         }),
     )
@@ -1611,6 +1678,73 @@ fn axfs_ng_vfs_shared_mount_propagation_rules_hold() {
         ),
         Err(VfsError::ReadOnlyFilesystem) | Ok(_)
     ));
+}
+
+#[test]
+fn file_bind_anchor_does_not_keep_its_containing_mount_alive() {
+    use axfs_ng_vfs::Mountpoint;
+
+    let domain = axfs_ng_vfs::VfsDomain::new();
+    let fs = new_more_fs(&domain, "files", false, 100, &[], &["source", "target"]);
+    let parent = Mountpoint::new_root(&fs);
+    let root = parent.root_location();
+    let source = root.lookup_no_follow("source").unwrap();
+    let target = root.lookup_no_follow("target").unwrap();
+    let bound = target.bind_mount(&source, false).unwrap();
+    let visible = root.lookup_no_follow("target").unwrap();
+    assert!(visible.ptr_eq(&bound.root_location()));
+    assert!(visible.entry().ptr_eq(source.entry()));
+    assert_eq!(visible.name(), "target");
+    assert!(visible.parent().unwrap().ptr_eq(&root));
+    assert_eq!(visible.absolute_path().unwrap().as_str(), "/target");
+
+    // A bind root has its own stack slot, even when its backing dentry is
+    // not a filesystem root. A tree copy must rebase both attachments.
+    let stacked = visible.bind_mount(&target, false).unwrap();
+    assert!(
+        root.lookup_no_follow("target")
+            .unwrap()
+            .ptr_eq(&stacked.root_location())
+    );
+    let copy = parent.clone_tree();
+    let copy_root = copy.root_location();
+    let copied_stack = copy_root.lookup_no_follow("target").unwrap();
+    assert!(copied_stack.entry().ptr_eq(target.entry()));
+    assert_eq!(
+        copied_stack.path_from(&copy_root).unwrap().as_str(),
+        "/target"
+    );
+    assert!(copied_stack.parent().unwrap().ptr_eq(&copy_root));
+    copied_stack.unmount().unwrap();
+    assert!(
+        copy_root
+            .lookup_no_follow("target")
+            .unwrap()
+            .entry()
+            .ptr_eq(source.entry())
+    );
+    assert!(
+        root.lookup_no_follow("target")
+            .unwrap()
+            .ptr_eq(&stacked.root_location())
+    );
+    stacked.root_location().unmount().unwrap();
+
+    // A reference to the bound file is independent of ownership of the
+    // containing mount tree; the file survives loss of the root.
+    let retired = Arc::downgrade(&parent);
+    drop((parent, root, source, target));
+    let leaked = retired.upgrade();
+    if leaked.is_some() {
+        visible.detach_mount().unwrap();
+    }
+    assert!(
+        leaked.is_none(),
+        "the file bind retained its containing mount"
+    );
+    assert!(bound.location().is_none());
+    assert!(visible.parent().is_none());
+    assert!(visible.check_is_file().is_ok());
 }
 
 #[test]
@@ -1843,7 +1977,7 @@ fn axfs_ng_vfs_mount_move_detach_and_error_rules_hold() {
 
 #[test]
 fn axfs_ng_vfs_location_link_rename_and_transient_rules_hold() {
-    use axfs_ng_vfs::{Mountpoint, NodePermission, OpenOptions, VfsError};
+    use axfs_ng_vfs::{Mountpoint, NodePermission, VfsError};
 
     let domain = axfs_ng_vfs::VfsDomain::new();
     let left_fs = new_more_fs(
@@ -1871,6 +2005,12 @@ fn axfs_ng_vfs_location_link_rename_and_transient_rules_hold() {
     ));
 
     left_root.rename("linked", &left_root, "renamed").unwrap();
+    assert!(
+        left_root
+            .lookup_no_follow("renamed")
+            .unwrap()
+            .ptr_eq(&linked)
+    );
     assert!(matches!(
         left_root.lookup_no_follow("linked"),
         Err(VfsError::NotFound)
@@ -1900,11 +2040,6 @@ fn axfs_ng_vfs_location_link_rename_and_transient_rules_hold() {
         Err(VfsError::InvalidInput)
     ));
 
-    let options = OpenOptions {
-        create: false,
-        ..Default::default()
-    };
-    assert!(left_root.open_file("dir", &options).unwrap().is_dir());
     let link = left_root
         .create(
             "new-link",
@@ -1965,7 +2100,7 @@ fn axfs_ng_vfs_location_link_rename_and_transient_rules_hold() {
 #[test]
 fn declared_tree_agrees_on_lookup_and_directory_entries() {
     use axfs_ng_vfs::{
-        DirectoryCursor, NodeType, VfsDomain,
+        DirectoryCursor, NodeType, VfsDomain, VfsError,
         tree::{DirSchema, SimpleDir, SimpleFile, SimpleFs, SimpleSymlink},
     };
 
@@ -1981,6 +2116,21 @@ fn declared_tree_agrees_on_lookup_and_directory_entries() {
     });
     let entry = filesystem.root_dir();
     let root = entry.as_dir().unwrap();
+    let read = domain.read_namespace();
+    let first = root.lookup_in(read.access(), "value").unwrap();
+    assert!(
+        root.lookup_in(read.access(), "value")
+            .unwrap()
+            .ptr_eq(&first)
+    );
+    assert!(matches!(
+        root.lookup_in(read.access(), "absent"),
+        Err(VfsError::NotFound)
+    ));
+    drop(read);
+    root.clear_cached_entries();
+    assert!(root.lookup("value").unwrap().ptr_eq(&first));
+    drop(first);
     let mut seen = Vec::new();
     root.read_dir(
         DirectoryCursor::START,
@@ -2012,4 +2162,151 @@ fn declared_tree_agrees_on_lookup_and_directory_entries() {
     drop(filesystem);
     assert!(weak_root.upgrade().is_none());
     assert!(weak_link.upgrade().is_none());
+}
+
+#[test]
+fn namespace_lookup_prepares_outside_the_guard_and_checks_the_held_owner() {
+    use std::{
+        borrow::Cow,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    use axfs_ng_vfs::{
+        DirEntry, Mountpoint, NamespaceAccess, VfsDomain, VfsError, VfsResult,
+        tree::{NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs},
+    };
+
+    struct StagedDir {
+        domain: Arc<VfsDomain>,
+        live: Arc<AtomicUsize>,
+        owners: [Arc<SimpleFile>; 2],
+        prepared: Mutex<Option<usize>>,
+    }
+
+    impl SimpleDirOps for StagedDir {
+        fn child_names(&self) -> Box<dyn Iterator<Item = Cow<'_, str>> + '_> {
+            Box::new(core::iter::once(Cow::Borrowed("staged")))
+        }
+
+        fn is_cacheable(&self) -> bool {
+            false
+        }
+
+        fn prepare_namespace_lookup(&self, name: &str) -> VfsResult<()> {
+            if name == "staged" {
+                let _write = self.domain.write_namespace();
+                *self.prepared.lock().unwrap() = Some(self.live.load(Ordering::Relaxed));
+            }
+            Ok(())
+        }
+
+        fn lookup_child(&self, _name: &str) -> VfsResult<NodeOpsMux> {
+            Err(VfsError::OperationNotSupported)
+        }
+
+        fn lookup_child_in(
+            &self,
+            _access: NamespaceAccess<'_>,
+            name: &str,
+        ) -> VfsResult<NodeOpsMux> {
+            if name != "staged" {
+                return Err(VfsError::NotFound);
+            }
+            let live = self.live.load(Ordering::Relaxed);
+            if *self.prepared.lock().unwrap() != Some(live) {
+                return Err(VfsError::WouldBlock);
+            }
+            Ok(NodeOpsMux::File(self.owners[live].clone()))
+        }
+
+        fn revalidate_child_in(
+            &self,
+            _access: NamespaceAccess<'_>,
+            _name: &str,
+            expected: &DirEntry,
+        ) -> VfsResult<bool> {
+            let live = self.live.load(Ordering::Relaxed);
+            Ok(*self.prepared.lock().unwrap() == Some(live)
+                && Arc::ptr_eq(&expected.downcast::<SimpleFile>()?, &self.owners[live]))
+        }
+    }
+
+    // The bounded receive diagnoses a guard re-entry without hanging the suite.
+    let (done, result) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let domain = VfsDomain::new();
+        let live = Arc::new(AtomicUsize::new(0));
+        let fs = SimpleFs::new_with(&domain, "staged".into(), 1, |fs| {
+            SimpleDir::new_maker(
+                fs.clone(),
+                Arc::new(StagedDir {
+                    domain: domain.clone(),
+                    live: live.clone(),
+                    owners: [
+                        SimpleFile::new_regular(fs.clone(), || Ok("first")),
+                        SimpleFile::new_regular(fs, || Ok("second")),
+                    ],
+                    prepared: Mutex::new(None),
+                }),
+            )
+        });
+        let root = Mountpoint::new_root(&fs).root_location();
+        let read = domain.read_namespace();
+        assert!(matches!(
+            root.lookup_no_follow_in(read.access(), "staged"),
+            Err(VfsError::WouldBlock)
+        ));
+        drop(read);
+
+        let dir = root.entry().as_dir().unwrap();
+        let first = dir.lookup("staged").unwrap();
+        let first = first.downcast::<SimpleFile>().unwrap();
+        let held = root.lookup_no_follow("staged").unwrap();
+        assert!(Arc::ptr_eq(
+            &held.entry().downcast::<SimpleFile>().unwrap(),
+            &first
+        ));
+
+        live.store(1, Ordering::Relaxed);
+        {
+            let read = domain.read_namespace();
+            assert!(matches!(
+                root.lookup_no_follow_in(read.access(), "staged"),
+                Err(VfsError::WouldBlock)
+            ));
+            assert_eq!(
+                held.validate_namespace_origin_in(read.access()),
+                Err(VfsError::NotFound)
+            );
+        }
+        assert!(matches!(
+            root.unlink("staged", false),
+            Err(VfsError::OperationNotPermitted)
+        ));
+
+        root.prepare_namespace_lookup("staged").unwrap();
+        let read = domain.read_namespace();
+        let second = root.lookup_no_follow_in(read.access(), "staged").unwrap();
+        assert!(!Arc::ptr_eq(
+            &second.entry().downcast::<SimpleFile>().unwrap(),
+            &first
+        ));
+        second.validate_namespace_origin_in(read.access()).unwrap();
+        assert_eq!(
+            held.validate_namespace_origin_in(read.access()),
+            Err(VfsError::NotFound)
+        );
+        done.send(()).unwrap();
+    });
+    assert!(
+        result.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "staged lookup failed or its preparation re-entered the namespace guard"
+    );
+    worker.join().unwrap();
 }

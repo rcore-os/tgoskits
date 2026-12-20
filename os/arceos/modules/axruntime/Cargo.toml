@@ -23,6 +23,8 @@ host-test = [
 ]
 fault-injection = ["ax-task/fault-injection"]
 irq-time-accounting = []
+rt-trace = []
+scheduler-tick-pause = ["ax-task/current-thread-exit-hook"]
 ipi = ["dep:ax-ipi", "ax-hal/ipi"]
 # Scheduler-only users still share ax-ipi's typed, coalescible physical edge;
 # logical pending state remains in ax-task.
@@ -99,7 +101,7 @@ axpoll-set.workspace = true
 axklib.workspace = true
 axpanic = {workspace = true}
 cfg-if = {workspace = true}
-chrono = {version = "0.4", default-features = false}
+chrono.workspace = true
 dma-api.workspace = true
 indoc = "2"
 irq-framework = { workspace = true }

@@ -5,7 +5,7 @@ use crate::{
     SyncTicket,
     ext4::{
         mmp::MmpState,
-        sync::{clean_superblock, write_clean_superblock},
+        sync::{clean_superblock, write_superblock_home},
     },
     runtime::{Event, JournalEvent, MountEvent},
     superblock::Ext4Superblock,
@@ -43,7 +43,7 @@ impl<D: BlockIo> PreparedUnmount<D> {
     /// Writes clean state only after the already-completed checkpoint tail,
     /// then releases MMP ownership. An uncertain release is never retried.
     pub fn execute(mut self) -> UnmountReceipt {
-        let result = write_clean_superblock(&mut self.device, &self.superblock)
+        let result = write_superblock_home(&mut self.device, &self.superblock)
             .and_then(|()| self.mmp.release_clean(&mut self.device, &self.superblock));
         UnmountReceipt {
             ticket: self.ticket,

@@ -14,7 +14,7 @@ use ax_std::os::arceos::{
     sync::Mutex,
     task::{
         runtime::service::{SchedulerTickCpuTime, SchedulerTickGate},
-        sched::{CpuId, CpuSet, FairMode, Nice, RtPriority, SchedulePolicy},
+        sched::{FairMode, Nice, RtPriority, SchedulePolicy},
         thread::{
             SwitchReason, ThreadExtension, ThreadExtensionOps, ThreadHandle, ThreadId,
             current::{current_thread_id, set_current_thread_affinity},
@@ -39,7 +39,7 @@ pub(super) fn run(cpu_count: usize) {
     let worker = ax_std::os::arceos::thread::builder("rt-tick-accounting".into())
         .stack_size(256 * 1024)
         .extension(extension)
-        .affinity(single_cpu(cpu_count, 0))
+        .affinity(super::single_cpu(cpu_count, 0))
         .spawn(move || {
             ThreadHandle::lookup(current_thread_id().unwrap())
                 .unwrap()
@@ -94,7 +94,7 @@ pub(super) fn run(cpu_count: usize) {
                 "yield reset RT ticks"
             );
             for cpu in [1, 0] {
-                set_current_thread_affinity(single_cpu(cpu_count, cpu)).unwrap();
+                set_current_thread_affinity(super::single_cpu(cpu_count, cpu)).unwrap();
                 assert_eq!(this_cpu_id(), cpu);
                 assert_eq!(
                     accounting.realtime_ticks().unwrap(),
@@ -147,7 +147,7 @@ fn pi_boost_is_counted(cpu_count: usize) {
     let owner = ax_std::os::arceos::thread::builder("pi-tick-owner".into())
         .stack_size(256 * 1024)
         .extension(accounting_extension(accounting.clone()))
-        .affinity(single_cpu(cpu_count, 1))
+        .affinity(super::single_cpu(cpu_count, 1))
         .spawn(move || {
             let current = ThreadHandle::lookup(current_thread_id().unwrap()).unwrap();
             assert_eq!(current.base_policy(), fair);
@@ -180,7 +180,7 @@ fn pi_boost_is_counted(cpu_count: usize) {
         "PI accounting owner did not lock",
     );
     let waiter = thread::spawn(move || {
-        set_current_thread_affinity(single_cpu(cpu_count, 2)).unwrap();
+        set_current_thread_affinity(super::single_cpu(cpu_count, 2)).unwrap();
         ThreadHandle::lookup(current_thread_id().unwrap())
             .unwrap()
             .set_policy(donated)
@@ -201,12 +201,6 @@ fn accounting_extension(accounting: Arc<SchedulerTickCpuTime>) -> ThreadExtensio
     // switch-out callback only publishes an atomic flag; it cannot block or
     // re-enter the scheduler. The capability retains its own Arc lifetime.
     unsafe { ThreadExtension::new(0, &OPS) }.with_scheduler_tick_cpu_time(accounting)
-}
-
-fn single_cpu(cpu_count: usize, cpu: usize) -> CpuSet {
-    let mut affinity = CpuSet::empty(cpu_count);
-    assert!(affinity.insert(CpuId::new(cpu as u32)));
-    affinity
 }
 
 /// # Safety

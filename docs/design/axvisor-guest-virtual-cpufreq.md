@@ -59,7 +59,7 @@ MMIO 读错误会经设备模型变成 vCPU Fault 并停止整个 VM run，因�
 
 双客户机机器人入口也固定 Linux 到 CPU4、Zephyr 到 A55 CPU2（分别为
 `0x400/0x10` 与 `0x200/0x4`），继续保留 `/usbdrd3_0`、USB PHY 和 PCIe PHY
-排除项；Linux 独占摄像头/RKNPU，Zephyr 独占 UART6/IVC。该入口仍保持自己的
+排除项；Linux 独占摄像头/RKNPU，Zephyr 独占 UART6。该入口仍保持自己的
 宿主 bootargs 配置；普通单客户机机器人验证 继续保持原来的 CPU0/默认 governor 基线。
 
 ### 2.1 virtual-cpufreq 请求

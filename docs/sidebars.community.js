@@ -4,6 +4,7 @@ const sidebars = {
     'introduction',
     'team',
     'contributing',
+    'planning',
     'support',
   ],
 };

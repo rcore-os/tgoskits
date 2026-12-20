@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// A completed timer's receiver and original park generation.
+pub(crate) struct SoftParkWake<'thread> {
+    pub(crate) receiver: &'thread ThreadHandle,
+    pub(crate) generation: u64,
+}
+
 impl TaskSystem {
     /// Selects one PREEMPT_RT `ktimers/%u` task-context callback.
     ///
@@ -62,12 +68,18 @@ impl TaskSystem {
         })
     }
 
-    pub(crate) fn complete_task_timer_execution(
+    pub(crate) fn complete_task_timer_execution<'thread>(
         &self,
         cpu: Pin<&mut CpuLocal>,
         event: ExpiredTaskDeadline,
-        handle: Option<&ThreadHandle>,
-    ) -> Result<(Option<ThreadWakeHandle>, Option<SchedulerDeadlineUpdate>), TaskError> {
+        handle: Option<&'thread ThreadHandle>,
+    ) -> Result<
+        (
+            Option<SoftParkWake<'thread>>,
+            Option<SchedulerDeadlineUpdate>,
+        ),
+        TaskError,
+    > {
         let mut deadline_base = cpu
             .remote()
             .lock_deadline_activity(DeadlineBaseGuardSource::SoftExpiry);
@@ -77,21 +89,21 @@ impl TaskSystem {
             .unwrap_or_else(|| {
                 task_runtime::fatal_invariant(0x5444_0007, event.token().generation() as usize)
             });
-        let completed = !cancel_requested
-            && handle
-                .is_some_and(|handle| handle.core.complete_sleep_timer(event.token().generation()));
+        let completed = handle.filter(|handle| {
+            !cancel_requested && handle.core.complete_sleep_timer(event.token().generation())
+        });
         let update = CpuLocal::update_scheduler_deadline_registration_publication_if_changed(
             &mut deadline_base,
             non_timer,
         )?;
+        // Clearing the timer may let the receiver repark on another CPU.
+        // Keep the original generation until the scheduler publishes the wake.
         let wake = completed
-            .then(|| handle.expect("a completed task timer retains its handle"))
-            .filter(|handle| {
-                event.kind().is_some_and(|kind| {
-                    kind.park_generation() == Some(handle.core.ordinary_park_generation())
-                })
-            })
-            .map(ThreadHandle::wake_handle);
+            .zip(event.kind().and_then(|kind| kind.park_generation()))
+            .map(|(receiver, generation)| SoftParkWake {
+                receiver,
+                generation,
+            });
         Ok((wake, update))
     }
 

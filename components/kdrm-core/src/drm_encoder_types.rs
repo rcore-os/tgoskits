@@ -20,29 +20,50 @@ use crate::{
 };
 
 #[repr(C)]
+/// Driver callbacks for a DRM encoder.
 pub struct DrmEncoderFuncs {
+    /// Reset driver-owned encoder state during initialization.
     pub reset: Option<unsafe extern "C" fn(*mut DrmEncoder)>,
+    /// Release driver resources when the encoder is destroyed.
     pub destroy: Option<unsafe extern "C" fn(*mut DrmEncoder)>,
+    /// Register the encoder late; returns zero on success or a negative errno.
     pub late_register: Option<unsafe extern "C" fn(*mut DrmEncoder) -> i32>,
+    /// Unregister the encoder before device teardown.
     pub early_unregister: Option<unsafe extern "C" fn(*mut DrmEncoder)>,
+    /// Create driver-specific debugfs entries under the supplied debugfs root.
     pub debugfs_init: Option<unsafe extern "C" fn(*mut DrmEncoder, *mut c_void)>,
 }
 
 #[repr(C, align(8))]
+/// A DRM encoder that translates a CRTC signal for one or more connectors.
 pub struct DrmEncoder {
+    /// DRM device that owns this encoder.
     pub dev: *mut DrmDevice,
+    /// List node linking this encoder into `mode_config.encoder_list`.
     pub head: ListHead,
+    /// Base mode object carrying the userspace ID, properties and refcount.
     pub base: DrmModeObject,
+    /// NUL-terminated encoder name used in diagnostics.
     pub name: *mut c_char,
+    /// Connector/encoder type (`DRM_MODE_ENCODER_*`).
     pub encoder_type: i32,
+    /// Zero-based index of this encoder on the DRM device.
     pub index: u32,
+    /// Bitmask of CRTC indices that this encoder can drive.
     pub possible_crtcs: u32,
+    /// Bitmask of encoder indices that can share a CRTC in clone mode.
     pub possible_clones: u32,
+    /// CRTC currently bound to this encoder, or null when unbound.
     pub crtc: *mut DrmCrtc,
+    /// List of bridges attached to this encoder.
     pub bridge_chain: ListHead,
+    /// Mutex protecting concurrent updates to `bridge_chain`.
     pub bridge_chain_mutex: Mutex,
+    /// Driver callback table for this encoder.
     pub funcs: *mut DrmEncoderFuncs,
+    /// Modeset helper callback table selected by the driver.
     pub helper_private: *mut DrmEncoderHelperFuncs,
+    /// Debugfs directory entry for this encoder, or null.
     pub debugfs_entry: *mut c_void,
 }
 

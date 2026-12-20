@@ -153,6 +153,7 @@ impl CpuRunQueueState {
         self.queue.install_current(current);
     }
 
+    #[inline(always)]
     pub(crate) fn replace_linked_current(&mut self, linked: LinkedRqTaskRef, now: RqTaskTime) {
         let current = linked.thread();
         let task_membarrier_state = self.state_for_task(

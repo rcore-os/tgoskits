@@ -37,7 +37,7 @@ uefi = false
 to_bin = true
 test_commands = ["exec /usr/bin/starry-run-system-tests"]
 grouped_command_selection = "preserve_all"
-fail_regex = ['(?i)\bpanic(?:ked)?\b', "(?m)^lockdep fatal violation\\s*$", '(?m)^STARRY_GROUPED_TEST_FAILED:']
+fail_regex = ['(?i)\bpanic(?:ked)?\b', "(?m)^lockdep fatal violation\\s*$", '(?m)^STARRY_GROUPED_TEST_FAILED:', 'simple-KMS (?:plane update had no staged pre-swap RDIF completion|disable ran without a successful pre-swap RDIF commit)']
 timeout = 1800
 
 [[grouped_qemu_profiles]]

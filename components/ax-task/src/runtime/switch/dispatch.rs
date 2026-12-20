@@ -8,7 +8,7 @@ use crate::{
         },
         switch::{
             RuntimeScheduleOrigin, RuntimeSchedulerEntry, SchedSwitchRecord, ScheduleDecision,
-            SchedulerOutcome,
+            SchedulerOutcome, SwitchInCompletion,
         },
         task_runtime,
     },
@@ -247,6 +247,8 @@ pub fn commit_current_exit(permit: ExitPermit) -> ! {
         // SAFETY: `scheduler_frame` owns the IRQ-off scheduler baton.
         unsafe { system.commit_prepared_current_exit(cpu.as_mut(), permit.system) }
     };
+    #[cfg(feature = "current-thread-exit-hook")]
+    task_runtime::on_current_thread_exit(thread);
     execute_switch_plan(&mut scheduler_frame, &mut decision);
     // An exited context is never re-enqueued, so returning here indicates a
     // broken architecture switch contract.
@@ -395,11 +397,12 @@ unsafe fn finish_switch_tail(
     system: &crate::runtime::TaskSystem,
     pin: &mut impl RuntimeCpuPin,
 ) -> Result<(), TaskError> {
-    let completion = {
+    let mut completion = SwitchInCompletion::NONE;
+    {
         let mut cpu = runtime_current_cpu_mut(pin)?;
         // SAFETY: forwarded from this helper's transferred-baton contract.
-        unsafe { system.complete_context_switch_in_scheduler_frame(cpu.as_mut())? }
-    };
+        unsafe { system.complete_context_switch_in_scheduler_frame(cpu.as_mut(), &mut completion)? }
+    }
     completion.finish();
     Ok(())
 }

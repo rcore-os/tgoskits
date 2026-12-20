@@ -78,6 +78,7 @@ fn qemu_build_groups_preserve_distinct_executable_artifacts() {
         smp: Some("3".into()),
         task_stack_size: Some("0x50000".into()),
         scheduler_tick_ms: Some("7".into()),
+        ..Default::default()
     };
     request.environment_features = vec!["ax-driver/virtio-blk".into()];
     request.vmconfigs = vec![root.path().join("stale.toml")];

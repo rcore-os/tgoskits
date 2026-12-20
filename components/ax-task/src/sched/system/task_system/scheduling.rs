@@ -10,6 +10,7 @@ use crate::sched::{
     system::cpu::{PreviousSwitchDisposition, PreviousSwitchOwnership, SchedulerRequestClaim},
 };
 
+#[inline]
 fn realtime_current_remains_selected(
     transaction: &mut OwnerRqTxn<'_>,
     current_policy: SchedulePolicy,
@@ -42,6 +43,7 @@ fn realtime_current_remains_selected(
     !transaction.has_selectable_higher_class(SchedulerClass::Realtime, RtEligibility::Runnable)
 }
 
+#[inline]
 fn owner_yield_kept_class(
     transaction: &mut OwnerRqTxn<'_>,
     current_policy: SchedulePolicy,

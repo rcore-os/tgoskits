@@ -1,0 +1,5 @@
+log = "Info"
+max_cpu_num = 1
+
+[runtime]
+scheduler_tick_ms = 5

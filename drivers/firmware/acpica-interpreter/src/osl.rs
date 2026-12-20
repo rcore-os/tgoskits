@@ -433,6 +433,10 @@ extern "C" fn AcpiOsRedirectOutput(_destination: *mut c_void) {}
 static LOG_WINDOW: AtomicU64 = AtomicU64::new(u64::MAX);
 static LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 static AML_ERRORS: AtomicU64 = AtomicU64::new(0);
+/// Returns the cumulative number of ACPICA messages containing `ACPI Error`.
+///
+/// Counting occurs before log rate limiting, so messages suppressed from the
+/// platform logger are still included.
 pub fn aml_error_count() -> u64 {
     AML_ERRORS.load(Ordering::Relaxed)
 }

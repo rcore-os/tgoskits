@@ -456,7 +456,8 @@ pub(crate) fn enter_scheduler_frame_guard(
         if !enter_irq_return_continuation_scheduler() {
             return RuntimeSchedulerFrameEnterResult::failure();
         }
-        return with_current_cpu_pin(crate::thread::scheduler_frame_capabilities);
+        // SAFETY: the continuation reacquired its baton with local IRQs masked.
+        return unsafe { with_irq_disabled_cpu_pin(crate::thread::scheduler_frame_capabilities) };
     }
     let raw_state_valid = match entry {
         RuntimeSchedulerEntry::Task => irqs_enabled,
@@ -470,7 +471,9 @@ pub(crate) fn enter_scheduler_frame_guard(
     }
 
     ax_cpu::interrupt::disable_irqs();
-    let capabilities = claim_scheduler_cpu_state(entry);
+    // SAFETY: local IRQ exclusion pins this CPU until the callback returns.
+    let capabilities =
+        unsafe { with_irq_disabled_cpu_pin(|pin| claim_scheduler_cpu_state(pin, entry)) };
     let Some(capabilities) = capabilities else {
         if irqs_enabled {
             ax_cpu::interrupt::enable_irqs();
@@ -513,25 +516,24 @@ fn enter_irq_return_continuation_scheduler() -> bool {
 }
 
 fn claim_scheduler_cpu_state(
+    pin: &cpu_local::CpuPin<'_>,
     entry: ax_task::runtime::switch::RuntimeSchedulerEntry,
 ) -> Option<ax_task::runtime::switch::RuntimeSchedulerFrameEnterResult> {
     use ax_task::runtime::switch::RuntimeSchedulerEntry;
 
-    with_current_cpu_pin(|pin| {
-        if in_hard_irq_on(pin) {
-            return None;
+    if in_hard_irq_on(pin) {
+        return None;
+    }
+    let preempt_depth = current_preempt_depth_pinned(pin);
+    let claimed = with_guard_state_mut_pinned(pin, |state| match entry {
+        RuntimeSchedulerEntry::Task => state.claim_task_scheduler(preempt_depth),
+        RuntimeSchedulerEntry::PreemptExit | RuntimeSchedulerEntry::IrqReturn => {
+            state.enter_preclaimed_scheduler(preempt_depth)
         }
-        let preempt_depth = current_preempt_depth_pinned(pin);
-        let claimed = with_guard_state_mut_pinned(pin, |state| match entry {
-            RuntimeSchedulerEntry::Task => state.claim_task_scheduler(preempt_depth),
-            RuntimeSchedulerEntry::PreemptExit | RuntimeSchedulerEntry::IrqReturn => {
-                state.enter_preclaimed_scheduler(preempt_depth)
-            }
-            RuntimeSchedulerEntry::IrqReturnContinuation => unreachable!(),
-            RuntimeSchedulerEntry::IrqGuardExit => state.claim_irq_exit_scheduler(preempt_depth),
-        });
-        claimed.then(|| crate::thread::scheduler_frame_capabilities(pin))
-    })
+        RuntimeSchedulerEntry::IrqReturnContinuation => unreachable!(),
+        RuntimeSchedulerEntry::IrqGuardExit => state.claim_irq_exit_scheduler(preempt_depth),
+    });
+    claimed.then(|| crate::thread::scheduler_frame_capabilities(pin))
 }
 pub(crate) fn exit_scheduler_frame_guard(
     return_to: ax_task::runtime::switch::RuntimeSchedulerReturn,
@@ -550,7 +552,14 @@ fn exit_scheduler_frame_guard_inner(
         !ax_cpu::interrupt::irqs_enabled(),
         "scheduler baton must keep hardware IRQs disabled until switch tail"
     );
-    finish_scheduler_cpu_transaction(needs_reschedule, owner);
+    // SAFETY: the checked IRQ mask prevents migration until the callback returns.
+    unsafe {
+        with_irq_disabled_cpu_pin(|pin| {
+            publish_preemption_pending_pinned(pin, needs_reschedule);
+            with_guard_state_mut_pinned(pin, |state| state.exit_scheduler_preempt(owner));
+            crate::clock_event_runtime::finish_deferred_rearm_pinned(pin);
+        });
+    }
     match return_to {
         RuntimeSchedulerReturn::Task => {
             ax_cpu::interrupt::enable_irqs();
@@ -558,14 +567,6 @@ fn exit_scheduler_frame_guard_inner(
         }
         RuntimeSchedulerReturn::IrqReturn => false,
     }
-}
-
-fn finish_scheduler_cpu_transaction(needs_reschedule: bool, owner: &'static str) {
-    with_current_cpu_pin(|pin| {
-        publish_preemption_pending_pinned(pin, needs_reschedule);
-        with_guard_state_mut_pinned(pin, |state| state.exit_scheduler_preempt(owner));
-        crate::clock_event_runtime::finish_deferred_rearm_pinned(pin);
-    });
 }
 
 /// Linear proof that one fixed CPU owns the scheduler baton for a raw switch.
@@ -659,12 +660,22 @@ fn with_current_cpu_pin<R>(
     }
     // SAFETY: local IRQ exclusion prevents migration for the complete
     // non-escaping CPU-local operation.
-    let result = unsafe { cpu_local::with_cpu_pin(operation) }
-        .unwrap_or_else(|error| panic!("runtime CPU-local state is invalid: {error}"));
+    let result = unsafe { with_irq_disabled_cpu_pin(operation) };
     if restore_irqs {
         ax_cpu::interrupt::enable_irqs();
     }
     result
+}
+
+/// # Safety
+/// Local interrupts must be disabled throughout the non-escaping operation.
+unsafe fn with_irq_disabled_cpu_pin<R>(
+    operation: impl for<'scope> FnOnce(&cpu_local::CpuPin<'scope>) -> R,
+) -> R {
+    // SAFETY: the caller's local IRQ exclusion prevents migration until the
+    // callback returns and the scoped pin is no longer accessible.
+    unsafe { cpu_local::with_cpu_pin(operation) }
+        .unwrap_or_else(|error| panic!("runtime CPU-local state is invalid: {error}"))
 }
 
 fn with_guard_state<R>(operation: impl for<'value> FnOnce(&'value RuntimeGuardState) -> R) -> R {

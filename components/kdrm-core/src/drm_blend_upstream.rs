@@ -26,9 +26,13 @@ use crate::{
 };
 
 // upstream: include/drm/drm_blend.h
+/// Fully opaque 16-bit plane alpha value (`0xffff`).
 pub const DRM_BLEND_ALPHA_OPAQUE: u32 = 0xffff;
+/// Pixel blend mode for premultiplied-alpha source colors.
 pub const DRM_MODE_BLEND_PREMULTI: u32 = 0;
+/// Pixel blend mode treating source alpha as coverage without premultiplication.
 pub const DRM_MODE_BLEND_COVERAGE: u32 = 1;
+/// Pixel blend mode that ignores plane alpha and copies pixels directly.
 pub const DRM_MODE_BLEND_PIXEL_NONE: u32 = 2;
 
 // Property and atomic helpers are implemented by sibling DRM modules.
@@ -212,6 +216,8 @@ pub unsafe extern "C" fn drm_plane_create_rotation_property(
 
 // upstream: drm_blend.c drm_rotation_simplify()
 #[unsafe(no_mangle)]
+/// Returns `rotation` unchanged if supported, otherwise toggles both reflection bits and
+/// rotates by 90 degrees to produce an equivalent supported rotation mask.
 pub extern "C" fn drm_rotation_simplify(mut rotation: u32, supported_rotations: u32) -> u32 {
     if rotation & !supported_rotations != 0 {
         rotation ^= DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y;

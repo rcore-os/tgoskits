@@ -83,33 +83,57 @@ const LEVEL_GTF2: i32 = 2;
 const LEVEL_CVT: i32 = 3;
 
 // upstream: include/drm/drm_edid.h enum drm_edid_quirk (the public prefix)
+/// Public quirk bit index requesting a DPCD probe for the matched panel.
 pub const DRM_EDID_QUIRK_DP_DPCD_PROBE: u32 = 0;
+/// Number of public EDID quirks; internal quirk indices start here.
 pub const DRM_EDID_QUIRK_NUM: u32 = 1;
 
 // upstream: drm_edid.c enum drm_edid_internal_quirk (continues after the public quirks)
+/// Selects the preferred timing by favoring the largest mode, breaking ties toward 60 Hz.
 pub const EDID_QUIRK_PREFER_LARGE_60: u32 = DRM_EDID_QUIRK_NUM;
+/// Replaces an excessively high detailed-timing clock with a fixed fallback value.
 pub const EDID_QUIRK_135_CLOCK_TOO_HIGH: u32 = EDID_QUIRK_PREFER_LARGE_60 + 1;
+/// Selects the preferred timing by favoring the largest mode, breaking ties toward 75 Hz.
 pub const EDID_QUIRK_PREFER_LARGE_75: u32 = EDID_QUIRK_135_CLOCK_TOO_HIGH + 1;
+/// Interprets detailed-timing physical dimensions as centimeters and scales them to millimeters.
 pub const EDID_QUIRK_DETAILED_IN_CM: u32 = EDID_QUIRK_PREFER_LARGE_75 + 1;
+/// Replaces detailed-timing physical size with the EDID's maximum display size.
 pub const EDID_QUIRK_DETAILED_USE_MAXIMUM_SIZE: u32 = EDID_QUIRK_DETAILED_IN_CM + 1;
+/// Forces positive horizontal and vertical sync polarity for detailed timings.
 pub const EDID_QUIRK_DETAILED_SYNC_PP: u32 = EDID_QUIRK_DETAILED_USE_MAXIMUM_SIZE + 1;
+/// Generates a 60 Hz reduced-blanking CVT mode instead of the detailed timing.
 pub const EDID_QUIRK_FORCE_REDUCED_BLANKING: u32 = EDID_QUIRK_DETAILED_SYNC_PP + 1;
+/// Forces the connector's reported color depth to 8 bits per component.
 pub const EDID_QUIRK_FORCE_8BPC: u32 = EDID_QUIRK_FORCE_REDUCED_BLANKING + 1;
+/// Forces the connector's reported color depth to 12 bits per component.
 pub const EDID_QUIRK_FORCE_12BPC: u32 = EDID_QUIRK_FORCE_8BPC + 1;
+/// Forces the connector's reported color depth to 6 bits per component.
 pub const EDID_QUIRK_FORCE_6BPC: u32 = EDID_QUIRK_FORCE_12BPC + 1;
+/// Forces the connector's reported color depth to 10 bits per component.
 pub const EDID_QUIRK_FORCE_10BPC: u32 = EDID_QUIRK_FORCE_6BPC + 1;
+/// Marks the connector as a non-desktop display.
 pub const EDID_QUIRK_NON_DESKTOP: u32 = EDID_QUIRK_FORCE_10BPC + 1;
+/// Caps the connector's maximum DSC bits per pixel at 15.
 pub const EDID_QUIRK_CAP_DSC_15BPP: u32 = EDID_QUIRK_NON_DESKTOP + 1;
 
 // upstream: include/drm/drm_edid.h
+/// Size in bytes of one EDID block.
 pub const EDID_LENGTH: usize = 128;
+/// Primary DDC I2C slave address used to read EDID data.
 pub const DDC_ADDR: u16 = 0x50;
+/// Secondary DDC I2C slave address used by E-DDC and DisplayID reads.
 pub const DDC_ADDR2: u16 = 0x52;
+/// EDID extension tag for a CEA-861 extension block.
 pub const CEA_EXT: u8 = 0x02;
+/// EDID extension tag for a Video Timing Block extension.
 pub const VTB_EXT: u8 = 0x10;
+/// EDID extension tag for a Display Information extension.
 pub const DI_EXT: u8 = 0x40;
+/// EDID extension tag for a Localized String extension.
 pub const LS_EXT: u8 = 0x50;
+/// EDID extension tag for a Microdisplay Interface extension.
 pub const MI_EXT: u8 = 0x60;
+/// EDID extension tag for a DisplayID extension.
 pub const DISPLAYID_EXT: u8 = 0x70;
 
 // upstream: drm_edid.c DDC_SEGMENT_ADDR
@@ -152,63 +176,91 @@ const fn encode_panel_id(c0: char, c1: char, c2: char, product_id: u32) -> u32 {
 
 // upstream: drm_edid.c struct edid_quirk
 #[derive(Clone, Copy)]
+/// EDID quirk-table entry pairing an encoded panel ID with quirk bits.
 pub struct EdidQuirk {
+    /// Encoded manufacturer and product panel identifier.
     pub panel_id: u32,
+    /// Bitmask of EDID quirk indices to apply to the panel.
     pub quirks: u32,
 }
 
 // upstream: drm_edid.c struct minimode
 #[derive(Clone, Copy)]
+/// Compact timing descriptor used by the established-timing tables.
 pub struct Minimode {
+    /// Horizontal active pixels.
     pub w: i16,
+    /// Vertical active lines.
     pub h: i16,
+    /// Refresh rate in Hz.
     pub r: i16,
+    /// Nonzero when the mode uses reduced blanking.
     pub rb: i16,
 }
 
 // upstream: drm_edid.c struct stereo_mandatory_mode
 #[derive(Clone, Copy)]
+/// Mandatory 3D stereo mode descriptor.
 pub struct StereoMandatoryMode {
+    /// Horizontal active pixels.
     pub width: i32,
+    /// Vertical active lines.
     pub height: i32,
+    /// Refresh rate in Hz.
     pub vrefresh: i32,
+    /// DRM mode flags including interlace and 3D layout.
     pub flags: u32,
 }
 
 // upstream: drm_edid.c struct drm_edid (private to the C file)
 #[repr(C)]
+/// EDID image holding its allocation size and first block pointer.
 pub struct DrmEdid {
     /// Size allocated for edid.
     pub size: usize,
+    /// Pointer to the first block of the raw EDID image.
     pub edid: *const Edid,
 }
 
 // upstream: drm_edid.c struct drm_edid_match_closure
 #[repr(C)]
+/// Callback context used when matching an identifier against an EDID image.
 pub struct DrmEdidMatchClosure {
+    /// Identifier being matched.
     pub ident: *const DrmEdidIdent,
+    /// Set to `true` once a matching identifier is found.
     pub matched: bool,
 }
 
 // upstream: drm_edid.c struct detailed_mode_closure
 #[repr(C)]
+/// Callback context used while extracting detailed timing modes from EDID blocks.
 pub struct DetailedModeClosure {
+    /// Connector receiving modes and display information.
     pub connector: *mut DrmConnector,
+    /// EDID image whose descriptors are being parsed.
     pub drm_edid: *const DrmEdid,
+    /// Whether the next mode added should be marked preferred.
     pub preferred: bool,
+    /// Number of modes added during descriptor traversal.
     pub modes: i32,
 }
 
 // upstream: drm_edid.c struct cea_db (variable-length tag/length block)
 #[repr(C)]
+/// Variable-length CTA-861 data block with a tag/length byte and payload.
 pub struct CeaDb {
+    /// Header byte with the tag in bits 7:5 and payload length in bits 4:0.
     pub tag_length: u8,
+    /// Start of the variable-length data block payload.
     pub data: [u8; 0],
 }
 
 // upstream: drm_edid.c struct drm_edid_iter
 #[repr(C)]
+/// Block iterator over an EDID image.
 pub struct DrmEdidIter {
+    /// EDID image being iterated.
     pub drm_edid: *const DrmEdid,
     /// Current block index.
     pub index: i32,
@@ -216,17 +268,29 @@ pub struct DrmEdidIter {
 
 // upstream: drm_edid.c struct amd_vsdb_v3_payload (packed)
 #[repr(C, packed)]
+/// Packed AMD vendor-specific data-block version 3 payload.
 pub struct AmdVsdbV3Payload {
+    /// AMD IEEE OUI bytes in little-endian order.
     pub oui: [u8; 3],
+    /// AMD VSDB payload version (expected value 3).
     pub version: u8,
+    /// Feature capability bits; bit 6 advertises FreeSync replay mode.
     pub feature_caps: u8,
+    /// Reserved payload bytes.
     pub rsvd0: [u8; 3],
+    /// Color-space and EOTF bits; bits 7:6 encode panel type.
     pub cs_eotf_support: u8,
+    /// Raw maximum luminance value for luminance range 1.
     pub lum1_max: u8,
+    /// Raw minimum luminance value for luminance range 1.
     pub lum1_min: u8,
+    /// Raw maximum luminance value for luminance range 2.
     pub lum2_max: u8,
+    /// Raw minimum luminance value for luminance range 2.
     pub lum2_min: u8,
+    /// Reserved payload bytes after the luminance fields.
     pub rsvd1: [u8; 2],
+    /// Optional trailing bytes beyond the minimum version 3 payload.
     pub extra: [u8; AMD_VSDB_V3_PAYLOAD_MAX_LEN - AMD_VSDB_V3_PAYLOAD_MIN_LEN],
 }
 
@@ -235,20 +299,35 @@ pub struct AmdVsdbV3Payload {
 // upstream: include/drm/drm_modes.h DRM_MODE()
 #[derive(Clone, Copy)]
 pub struct ModeTpl {
+    /// Human-readable mode name.
     pub name: &'static str,
+    /// Mode-type bitmask such as `DRM_MODE_TYPE_DRIVER`.
     pub r#type: u32,
+    /// Pixel clock in kHz.
     pub clock: i32,
+    /// Horizontal visible pixels.
     pub hdisplay: u16,
+    /// Horizontal sync start position in pixels.
     pub hsync_start: u16,
+    /// Horizontal sync end position in pixels.
     pub hsync_end: u16,
+    /// Total horizontal pixels per scan line.
     pub htotal: u16,
+    /// Horizontal skew in pixels.
     pub hskew: u16,
+    /// Vertical visible scan lines.
     pub vdisplay: u16,
+    /// Vertical sync start line.
     pub vsync_start: u16,
+    /// Vertical sync end line.
     pub vsync_end: u16,
+    /// Total vertical lines per frame.
     pub vtotal: u16,
+    /// Vertical scan-doubling factor.
     pub vscan: u16,
+    /// DRM mode flags describing sync polarity, interlace, and stereo layout.
     pub flags: u32,
+    /// Optional HDMI picture aspect-ratio value.
     pub picture_aspect_ratio: HdmiPictureAspect,
 }
 
@@ -745,6 +824,7 @@ static EDID_QUIRK_LIST: [EdidQuirk; QUIRK_COUNT] = [
     EdidQuirk { panel_id: encode_panel_id('H', 'W', 'P', 0x2869), quirks: bit(DRM_EDID_QUIRK_DP_DPCD_PROBE) },
 ];
 
+/// Number of entries in the static EDID quirk table.
 pub const QUIRK_COUNT: usize = 62;
 
 // upstream: drm_edid.c stereo_mandatory_modes[]
@@ -1196,15 +1276,25 @@ unsafe fn drm_edid_eq(
 }
 
 // upstream: drm_edid.c enum edid_block_status
+/// Status code returned when validating an EDID block.
 pub type EdidBlockStatus = i32;
+/// Block passed header, checksum, and version validation.
 pub const EDID_BLOCK_OK: EdidBlockStatus = 0;
+/// Reading the block over DDC failed.
 pub const EDID_BLOCK_READ_FAIL: EdidBlockStatus = 1;
+/// The block pointer was null.
 pub const EDID_BLOCK_NULL: EdidBlockStatus = 2;
+/// The block contents were all zero.
 pub const EDID_BLOCK_ZERO: EdidBlockStatus = 3;
+/// The block's fixed EDID header was invalid.
 pub const EDID_BLOCK_HEADER_CORRUPT: EdidBlockStatus = 4;
+/// The header can be repaired before the block is used.
 pub const EDID_BLOCK_HEADER_REPAIR: EdidBlockStatus = 5;
+/// A corrupt EDID header was repaired during validation.
 pub const EDID_BLOCK_HEADER_FIXED: EdidBlockStatus = 6;
+/// The block checksum was invalid.
 pub const EDID_BLOCK_CHECKSUM: EdidBlockStatus = 7;
+/// The base EDID version was unsupported or invalid.
 pub const EDID_BLOCK_VERSION: EdidBlockStatus = 8;
 
 /// Check the structural status and checksum of an EDID block.
@@ -4686,27 +4776,44 @@ unsafe fn add_detailed_modes(connector: *mut DrmConnector, drm_edid: *const DrmE
 }
 
 // CTA-861-H Table 60 - CTA Tag Codes
+/// CTA data-block tag for audio data blocks.
 pub const CTA_DB_AUDIO: u8 = 1;
+/// CTA data-block tag for video data blocks.
 pub const CTA_DB_VIDEO: u8 = 2;
+/// CTA data-block tag for vendor-specific data blocks.
 pub const CTA_DB_VENDOR: u8 = 3;
+/// CTA data-block tag for speaker-allocation data blocks.
 pub const CTA_DB_SPEAKER: u8 = 4;
+/// CTA data-block tag for extended-tag data blocks.
 pub const CTA_DB_EXTENDED_TAG: u8 = 7;
 
 // CTA-861-H Table 62 - CTA Extended Tag Codes
+/// Extended CTA tag for the Video Capability Data Block.
 pub const CTA_EXT_DB_VIDEO_CAP: u8 = 0;
+/// Extended CTA tag for vendor-specific video data.
 pub const CTA_EXT_DB_VENDOR: u8 = 1;
+/// Extended CTA tag for HDR static metadata.
 pub const CTA_EXT_DB_HDR_STATIC_METADATA: u8 = 6;
+/// Extended CTA tag for YCbCr 4:2:0 video data.
 pub const CTA_EXT_DB_420_VIDEO_DATA: u8 = 14;
+/// Extended CTA tag for the YCbCr 4:2:0 capability map.
 pub const CTA_EXT_DB_420_VIDEO_CAP_MAP: u8 = 15;
+/// Extended CTA tag for the HDMI Forum EDID Extension Override Data Block.
 pub const CTA_EXT_DB_HF_EEODB: u8 = 0x78;
+/// Extended CTA tag for the HDMI Forum source capability data block.
 pub const CTA_EXT_DB_HF_SCDB: u8 = 0x79;
 
+/// CEA extension flag bit advertising basic audio support.
 pub const EDID_BASIC_AUDIO: u8 = 1 << 6;
+/// CEA extension flag bit advertising YCbCr 4:4:4 support.
 pub const EDID_CEA_YCRCB444: u8 = 1 << 5;
+/// CEA extension flag bit advertising YCbCr 4:2:2 support.
 pub const EDID_CEA_YCRCB422: u8 = 1 << 4;
+/// VCDB flag bit advertising selectable quantization ranges.
 pub const EDID_CEA_VCDB_QS: u8 = 1 << 6;
 
 // upstream: drm_displayid_internal.h DATA_BLOCK_CTA
+/// DisplayID data-block tag containing a CTA data block.
 pub const DATA_BLOCK_CTA: u8 = 0x81;
 
 // upstream: include/uapi/linux/fb.h KHZ2PICOS()
@@ -5776,7 +5883,9 @@ unsafe fn do_hdmi_vsdb_modes(connector: *mut DrmConnector, db: *const u8, len: u
 }
 
 // upstream: include/linux/hdmi.h
+/// 24-bit HDMI Licensing IEEE organizationally unique identifier.
 pub const HDMI_IEEE_OUI: i32 = 0x000c03;
+/// 24-bit HDMI Forum IEEE organizationally unique identifier.
 pub const HDMI_FORUM_IEEE_OUI: i32 = 0xc45dd8;
 
 /// Get the revision byte of a CEA extension block.
@@ -5793,8 +5902,11 @@ unsafe fn cea_revision(cea: *const u8) -> u8 {
 
 // upstream: drm_edid.c struct cea_db_iter (the CTA Data Block iterator state).
 #[repr(C)]
+/// Iterator state over CTA data blocks in EDID and DisplayID blocks.
 pub struct CeaDbIter {
+    /// EDID block iterator supplying CEA extension blocks.
     pub edid_iter: DrmEdidIter,
+    /// DisplayID block iterator supplying CTA data blocks.
     pub displayid_iter: DisplayidIter,
     /// Current Data Block Collection.
     pub collection: *const u8,
@@ -6319,10 +6431,15 @@ unsafe fn parse_cta_y420cmdb(connector: *mut DrmConnector, db: *const u8, y420cm
 }
 
 // upstream: include/drm/drm_eld.h
+/// Byte index in the ELD header holding SAD count and connection type.
 pub const DRM_ELD_SAD_COUNT_CONN_TYPE: usize = 5;
+/// ELD flag bit advertising audio-info SAD support.
 pub const DRM_ELD_SUPPORTS_AI: u8 = 1 << 1;
+/// ELD flag bit advertising HDCP support.
 pub const DRM_ELD_SUPPORTS_HDCP: u8 = 1 << 0;
+/// ELD connection-type field value for HDMI.
 pub const DRM_ELD_CONN_TYPE_HDMI: u8 = 0 << 2;
+/// ELD connection-type field value for DisplayPort.
 pub const DRM_ELD_CONN_TYPE_DP: u8 = 1 << 2;
 
 /// Add modes from CTA/CEA extension blocks to the connector probed modes list.
@@ -7701,24 +7818,42 @@ pub unsafe extern "C" fn drm_get_max_frl_rate(
 }
 
 // upstream: include/drm/drm_edid.h HDMI / YCbCr 4:2:0 deep colour and DSC bits
+/// HF-VSDB bit advertising 48-bit HDMI deep color.
 pub const DRM_EDID_HDMI_DC_48: u8 = 1 << 6;
+/// HF-VSDB bit advertising 36-bit HDMI deep color.
 pub const DRM_EDID_HDMI_DC_36: u8 = 1 << 5;
+/// HF-VSDB bit advertising 30-bit HDMI deep color.
 pub const DRM_EDID_HDMI_DC_30: u8 = 1 << 4;
+/// HF-VSDB bit advertising deep color on YCbCr 4:4:4.
 pub const DRM_EDID_HDMI_DC_Y444: u8 = 1 << 3;
+/// HF-VSDB bit advertising 48-bit YCbCr 4:2:0 deep color.
 pub const DRM_EDID_YCBCR420_DC_48: u8 = 1 << 2;
+/// HF-VSDB bit advertising 36-bit YCbCr 4:2:0 deep color.
 pub const DRM_EDID_YCBCR420_DC_36: u8 = 1 << 1;
+/// HF-VSDB bit advertising 30-bit YCbCr 4:2:0 deep color.
 pub const DRM_EDID_YCBCR420_DC_30: u8 = 1 << 0;
+/// Mask covering the YCbCr 4:2:0 deep-color capability bits.
 pub const DRM_EDID_YCBCR420_DC_MASK: u8 =
     DRM_EDID_YCBCR420_DC_48 | DRM_EDID_YCBCR420_DC_36 | DRM_EDID_YCBCR420_DC_30;
+/// HF-SCDB bit advertising 10-bit-per-component DSC input.
 pub const DRM_EDID_DSC_10BPC: u8 = 1 << 0;
+/// HF-SCDB bit advertising 12-bit-per-component DSC input.
 pub const DRM_EDID_DSC_12BPC: u8 = 1 << 1;
+/// HF-SCDB bit advertising 16-bit-per-component DSC input.
 pub const DRM_EDID_DSC_16BPC: u8 = 1 << 2;
+/// HF-SCDB bit advertising support for all DSC bits-per-pixel values.
 pub const DRM_EDID_DSC_ALL_BPP: u8 = 1 << 3;
+/// HF-SCDB bit advertising native YCbCr 4:2:0 DSC input.
 pub const DRM_EDID_DSC_NATIVE_420: u8 = 1 << 6;
+/// HF-SCDB bit advertising Display Stream Compression version 1.2.
 pub const DRM_EDID_DSC_1P2: u8 = 1 << 7;
+/// Mask selecting the maximum DSC FRL rate.
 pub const DRM_EDID_DSC_MAX_FRL_RATE_MASK: u8 = 0xf0;
+/// Mask selecting the maximum number of DSC slices.
 pub const DRM_EDID_DSC_MAX_SLICES: u8 = 0xf;
+/// Mask selecting the total DSC chunk size in kilobytes.
 pub const DRM_EDID_DSC_TOTAL_CHUNK_KBYTES: u8 = 0x3f;
+/// Mask selecting the maximum HDMI FRL rate.
 pub const DRM_EDID_MAX_FRL_RATE_MASK: u8 = 0xf0;
 
 // upstream: include/linux/string_choices.h str_yes_no()
@@ -8305,7 +8440,9 @@ unsafe fn drm_parse_cea_ext(connector: *mut DrmConnector, drm_edid: *const DrmEd
 }
 
 // upstream: drm_displayid_internal.h
+/// 24-bit VESA DisplayID IEEE organizationally unique identifier.
 pub const VESA_IEEE_OUI: i32 = 0x3a0292;
+/// DisplayID data-block tag for vendor-specific type 2 blocks.
 pub const DATA_BLOCK_2_VENDOR_SPECIFIC: u8 = 0x7e;
 const DISPLAYID_VESA_MSO_OVERLAP: u8 = 0x0f;
 const DISPLAYID_VESA_MSO_MODE: u8 = 0x60;
@@ -8522,25 +8659,45 @@ unsafe fn drm_update_mso(connector: *mut DrmConnector, drm_edid: *const DrmEdid)
 }
 
 // upstream: include/drm/drm_edid.h EDID input / feature bits used by update_display_info()
+/// Digital-input bit indicating DFP 1.x compatibility.
 pub const DRM_EDID_DIGITAL_DFP_1_X: u8 = 1 << 0;
+/// Mask selecting the digital display color depth.
 pub const DRM_EDID_DIGITAL_DEPTH_MASK: u8 = 7 << 4;
+/// Digital color-depth field value for an undefined depth.
 pub const DRM_EDID_DIGITAL_DEPTH_UNDEF: u8 = 0 << 4;
+/// Digital color-depth field value for 6 bits per component.
 pub const DRM_EDID_DIGITAL_DEPTH_6: u8 = 1 << 4;
+/// Digital color-depth field value for 8 bits per component.
 pub const DRM_EDID_DIGITAL_DEPTH_8: u8 = 2 << 4;
+/// Digital color-depth field value for 10 bits per component.
 pub const DRM_EDID_DIGITAL_DEPTH_10: u8 = 3 << 4;
+/// Digital color-depth field value for 12 bits per component.
 pub const DRM_EDID_DIGITAL_DEPTH_12: u8 = 4 << 4;
+/// Digital color-depth field value for 14 bits per component.
 pub const DRM_EDID_DIGITAL_DEPTH_14: u8 = 5 << 4;
+/// Digital color-depth field value for 16 bits per component.
 pub const DRM_EDID_DIGITAL_DEPTH_16: u8 = 6 << 4;
+/// Feature bit advertising continuous-frequency timings.
 pub const DRM_EDID_FEATURE_CONTINUOUS_FREQ: u8 = 1 << 0;
+/// Feature bit advertising a preferred timing mode.
 pub const DRM_EDID_FEATURE_PREFERRED_TIMING: u8 = 1 << 1;
+/// Feature bit advertising RGB and YCbCr 4:4:4 support.
 pub const DRM_EDID_FEATURE_RGB_YCRCB444: u8 = 1 << 3;
+/// Feature bit advertising RGB and YCbCr 4:2:2 support.
 pub const DRM_EDID_FEATURE_RGB_YCRCB422: u8 = 2 << 3;
+/// Range-descriptor bit adding 255 Hz to the minimum vertical frequency.
 pub const DRM_EDID_RANGE_OFFSET_MIN_VFREQ: u8 = 1 << 0;
+/// Range-descriptor bit adding 255 Hz to the maximum vertical frequency.
 pub const DRM_EDID_RANGE_OFFSET_MAX_VFREQ: u8 = 1 << 1;
+/// Monitor-range flag selecting default GTF timings.
 pub const DRM_EDID_DEFAULT_GTF_SUPPORT_FLAG: u8 = 0x00;
+/// Monitor-range flag selecting range-limits-only operation.
 pub const DRM_EDID_RANGE_LIMITS_ONLY_FLAG: u8 = 0x01;
+/// Monitor-range flag selecting secondary GTF support.
 pub const DRM_EDID_SECONDARY_GTF_SUPPORT_FLAG: u8 = 0x02;
+/// Monitor-range flag selecting CVT support.
 pub const DRM_EDID_CVT_SUPPORT_FLAG: u8 = 0x04;
+/// CVT support bit advertising reduced-blanking timings.
 pub const DRM_EDID_CVT_FLAGS_REDUCED_BLANKING: u8 = 1 << 4;
 
 // upstream: include/uapi/linux/cec.h CEC_PHYS_ADDR_INVALID
@@ -10041,24 +10198,43 @@ pub unsafe extern "C" fn drm_edid_valid(drm_edid: *const DrmEdid) -> bool {
 }
 
 // upstream: include/drm/drm_edid.h detailed-timing / EDID descriptor tags
+/// Descriptor tag for established timings III.
 pub const EDID_DETAIL_EST_TIMINGS: u8 = 0xf7;
+/// Descriptor tag for CVT 3-byte timing codes.
 pub const EDID_DETAIL_CVT_3BYTE: u8 = 0xf8;
+/// Descriptor tag for color management data.
 pub const EDID_DETAIL_COLOR_MGMT_DATA: u8 = 0xf9;
+/// Descriptor tag for standard timing identifiers.
 pub const EDID_DETAIL_STD_MODES: u8 = 0xfa;
+/// Descriptor tag for color point data.
 pub const EDID_DETAIL_MONITOR_CPDATA: u8 = 0xfb;
+/// Descriptor tag for the monitor name string.
 pub const EDID_DETAIL_MONITOR_NAME: u8 = 0xfc;
+/// Descriptor tag for monitor range limits.
 pub const EDID_DETAIL_MONITOR_RANGE: u8 = 0xfd;
+/// Descriptor tag for an ASCII monitor string.
 pub const EDID_DETAIL_MONITOR_STRING: u8 = 0xfe;
+/// Descriptor tag for the monitor serial number string.
 pub const EDID_DETAIL_MONITOR_SERIAL: u8 = 0xff;
+/// Detailed-timing flag bit indicating positive horizontal sync.
 pub const DRM_EDID_PT_HSYNC_POSITIVE: u8 = 1 << 1;
+/// Detailed-timing flag bit indicating positive vertical sync.
 pub const DRM_EDID_PT_VSYNC_POSITIVE: u8 = 1 << 2;
+/// Detailed-timing flag bits indicating separate sync.
 pub const DRM_EDID_PT_SEPARATE_SYNC: u8 = 3 << 3;
+/// Detailed-timing flag bit indicating stereo mode.
 pub const DRM_EDID_PT_STEREO: u8 = 1 << 5;
+/// Detailed-timing flag bit indicating an interlaced mode.
 pub const DRM_EDID_PT_INTERLACED: u8 = 1 << 7;
+/// Bit shift of the standard-timing aspect-ratio field.
 pub const EDID_TIMING_ASPECT_SHIFT: u32 = 6;
+/// Mask selecting the standard-timing aspect-ratio field.
 pub const EDID_TIMING_ASPECT_MASK: u32 = 0x3 << 6;
+/// Bit shift of the standard-timing vertical-refresh field.
 pub const EDID_TIMING_VFREQ_SHIFT: u32 = 0;
+/// Mask selecting the standard-timing vertical-refresh field.
 pub const EDID_TIMING_VFREQ_MASK: u32 = 0x3f;
+/// EDID input-byte bit indicating a digital display input.
 pub const DRM_EDID_INPUT_DIGITAL: u8 = 1 << 7;
 
 // ---------------------------------------------------------------------------

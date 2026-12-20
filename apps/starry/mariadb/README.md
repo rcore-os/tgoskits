@@ -3,10 +3,10 @@
 This case runs a MariaDB smoke test in StarryOS through the app runner.
 
 ```bash
-cargo xtask starry app run -t mariadb --arch x86_64
-cargo xtask starry app run -t mariadb --arch aarch64
-cargo xtask starry app run -t mariadb --arch riscv64
-cargo xtask starry app run -t mariadb --arch loongarch64
+cargo xtask starry app qemu -t mariadb --arch x86_64
+cargo xtask starry app qemu -t mariadb --arch aarch64
+cargo xtask starry app qemu -t mariadb --arch riscv64
+cargo xtask starry app qemu -t mariadb --arch loongarch64
 ```
 
 The guest test installs `mariadb` and `mariadb-client`, initializes a fresh data

@@ -12,11 +12,11 @@ sidebar_label: "获取帮助"
 
 ### 1.1 查阅文档
 
-先根据[文档入口](/community/introduction#41-文档入口)查找快速开始、构建、架构或调试章节。遇到与预期不符的行为时，对照所用版本、配置与文档步骤检查，再决定是否需要提交问题。
+首次构建和运行见[快速开始](/docs/quickstart/overview)。遇到与预期不符的行为时，先对照所用版本、配置与文档步骤检查，定位方法见[调试指南](/docs/debug/overview)。
 
 ### 1.2 提交议题
 
-缺陷和功能建议提交到 [GitHub Issues](https://github.com/rcore-os/tgoskits/issues)，已纳入计划的任务通过 [Pull Requests](https://github.com/rcore-os/tgoskits/pulls)提交实现并接受审查。登记问题或提出建议不代表已经纳入开发计划，季度范围和特殊变更规则见[季度规划](/community/contributing#2-季度规划)。
+暂不修复的 Bug 和功能建议通过 [GitHub Issues](https://github.com/rcore-os/tgoskits/issues)反馈。已经准备好范围明确的小修复时，可以直接提交 PR。不同改动的提交方式见[开始贡献](/community/contributing#1-开始贡献)。
 
 ### 1.3 即时交流
 
@@ -42,9 +42,9 @@ sidebar_label: "获取帮助"
 
 ### 2.2 使用统一模板
 
-提交缺陷报告或功能建议时，使用[开发任务模板](https://github.com/rcore-os/tgoskits/blob/dev/.github/ISSUE_TEMPLATE/development.md)，将复现材料填入“当前问题”部分。所需字段和其他主体部分的填写要求统一见[Issue 填写要求](/community/contributing#31-填写要求)。
+报告 Bug 时，在「当前问题」中提供复现材料。提出功能建议时，先写清使用场景和预期行为。两类 Issue 的正文要求见[Issue 填写说明](/community/contributing#21-填写内容)。
 
-候选阶段尚未确定的方案和验证方法可以标注待讨论；在任务纳入季度计划并开始开发前，再按贡献指南补齐。即时交流时也可引用已有 Issue，让讨论围绕同一份材料进行。
+尚未确定的方案和验证方法可以标注为待讨论。即时交流时可引用已有 Issue，让讨论围绕同一份材料进行。
 
 ## 3. 支持范围
 
@@ -54,7 +54,7 @@ sidebar_label: "获取帮助"
 
 构建、运行、测试与开发问题主要通过文档、成员互助和 Issue 回复处理。第三方依赖自身的问题需要向对应项目反馈，社区可以协助判断问题所在层次，无法代替上游安排修复或承诺修复时间。
 
-维护者通常在工作日内回复更及时。需要代码、文档或测试改动的处理任务，按贡献指南进入季度计划；计划外事项先登记为候选，特殊情况通过再次讨论决定。
+维护者通常在工作日内回复更及时。需要安排开发任务时，由维护者跟进 Issue，具体规则见[开发规划](/community/planning)。
 
 ### 3.2 合作与定制
 

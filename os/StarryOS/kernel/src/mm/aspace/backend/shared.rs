@@ -2,7 +2,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::any::Any;
 
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
-use ax_runtime::hal::paging::{MappingFlags, PageTable, PagingError};
+use ax_runtime::hal::paging::{MappingFlags, PageTable, PageTableEntry, PagingError};
 
 use super::{
     super::{
@@ -386,9 +386,13 @@ impl SharedBackend {
         }
         occupied_leaf_ranges(range, pt).is_ok_and(|leaves| {
             leaves.into_iter().all(|(va, page_size)| {
-                pt.query(va).is_ok_and(|(paddr, _, installed_size)| {
-                    installed_size == page_size
-                        && self.mapped_paddr_at(va, page_size) == Some(paddr)
+                // Occupancy view: a retained non-present leaf (PROT_NONE)
+                // still owns its frame. `query` only reports hardware-valid
+                // translations and would reject such a leaf, failing
+                // munmap/mprotect on ranges that contain it.
+                pt.query_occupied(va).is_ok_and(|(pte, level)| {
+                    pt.mapping_size_for_level(level) == Some(page_size)
+                        && self.mapped_paddr_at(va, page_size) == Some(pte.paddr(level > 1))
                 })
             })
         })
@@ -479,6 +483,7 @@ impl MappingExecution for SharedBackend {
     fn prepare_fault(
         &self,
         _space_id: super::super::AddressSpaceId,
+        _mm_pin: Option<&super::super::MmPin>,
         request: super::PopulateRequest,
         flags: MappingFlags,
         access_flags: MappingFlags,
@@ -651,7 +656,18 @@ impl MappingExecution for SharedBackend {
             .try_reserve(capacity)
             .map_err(|_| crate::StarryError::NoMemory)?;
         for (va, leaf_size) in leaves {
-            let (paddr, pte_flags, installed_size) = old_pt.query(va)?;
+            // Fork must copy the retained leaf image even when PROT_NONE (or
+            // any other software non-present descriptor) disables translation.
+            // `query` only reports hardware-valid mappings and would reject
+            // such a leaf with `NotMapped`, while `query_occupied` reads the
+            // descriptor that still owns the frame — the same ownership view
+            // `walk_occupied_range` used to select this leaf.
+            let (pte, level) = old_pt.query_occupied(va)?;
+            let paddr = pte.paddr(level > 1);
+            let pte_flags = pte.config(level > 1);
+            let installed_size = old_pt
+                .mapping_size_for_level(level)
+                .ok_or(crate::StarryError::BadState)?;
             if installed_size != leaf_size || self.mapped_paddr_at(va, leaf_size) != Some(paddr) {
                 return Err(crate::StarryError::BadState);
             }
@@ -1017,6 +1033,78 @@ fn shared_prot_none_mapping_materializes_only_after_access_for_test() -> bool {
     logical_only && materialized && cleared
 }
 
+/// Fork must clone a shared VMA whose leaf is retained but non-present.
+///
+/// `mprotect(PROT_NONE)` disables translation while the descriptor keeps
+/// owning the frame. `walk_occupied_range` still reports such a leaf, so the
+/// child copy has to read it through the ownership view (`query_occupied`);
+/// requiring hardware translation (`query`) rejected the leaf with
+/// `NotMapped` and failed the whole fork with `EINVAL`.
+#[cfg(all(test, axtest))]
+fn shared_fork_clones_prot_none_retained_leaf_for_test() -> bool {
+    let start = VirtAddr::from_usize(0x7400_0000);
+    let size = ax_memory_addr::PAGE_SIZE_4K;
+    let Ok(object) = SharedMemoryObject::allocate(size, size) else {
+        return false;
+    };
+    let Ok(mut parent) = super::super::AddrSpace::new_empty(start, size) else {
+        return false;
+    };
+    let access = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+    if parent
+        .map(
+            start,
+            size,
+            access,
+            false,
+            MappingOperation::new_shared(start, Arc::new(object)),
+        )
+        .is_err()
+        || parent.populate_area(start, size, access).is_err()
+    {
+        let _ = parent.reset_uninstalled_for_loader();
+        return false;
+    }
+    // mprotect(PROT_NONE): translation off, frame ownership retained.
+    if parent.protect(start, size, MappingFlags::empty()).is_err() {
+        let _ = parent.reset_uninstalled_for_loader();
+        return false;
+    }
+    let parent_occupied = parent
+        .pt
+        .query_occupied(start)
+        .ok()
+        .map(|(pte, level)| (pte.paddr(level > 1), level));
+    let child = match parent.try_clone() {
+        Ok(child) => child,
+        Err(_) => {
+            let _ = parent.reset_uninstalled_for_loader();
+            return false;
+        }
+    };
+    let mut child = child.lock();
+    let child_occupied = child
+        .pt
+        .query_occupied(start)
+        .ok()
+        .map(|(pte, level)| (pte.paddr(level > 1), level));
+    let ownership_kept = parent_occupied.is_some() && parent_occupied == child_occupied;
+    let translation_stays_off = matches!(child.pt.query(start), Err(PagingError::NotMapped));
+    let child_has_slot = child.mapping_slots.values().next().is_some();
+    let child_cleared = child.reset_uninstalled_for_loader().is_ok();
+    drop(child);
+    // munmap must accept the same retained non-present leaf: rejecting it
+    // poisoned the mutation gate and turned the next fault into SIGBUS.
+    let parent_unmapped = parent.unmap(start, size).is_ok();
+    let parent_cleared = parent.reset_uninstalled_for_loader().is_ok();
+    ownership_kept
+        && translation_stays_off
+        && child_has_slot
+        && child_cleared
+        && parent_unmapped
+        && parent_cleared
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(axtest)]
@@ -1068,5 +1156,11 @@ mod tests {
     #[axtest::axtest]
     fn shared_fault_releases_the_racing_candidate_after_publication() {
         assert!(super::shared_fault_defers_loser_drop_for_test());
+    }
+
+    #[cfg(all(test, axtest))]
+    #[axtest::axtest]
+    fn shared_fork_clones_prot_none_retained_leaf() {
+        assert!(super::shared_fork_clones_prot_none_retained_leaf_for_test());
     }
 }

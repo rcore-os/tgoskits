@@ -84,6 +84,10 @@ fn reported_mapping_flags_from_prot(value: MmapProt) -> MappingFlags {
     flags
 }
 
+fn mapping_attributes(flags: MappingFlags) -> MappingFlags {
+    flags & (MappingFlags::DEVICE | MappingFlags::UNCACHED)
+}
+
 /// Derive the immutable permission envelope from the mapping source rather
 /// than from its initial `PROT_*` value.
 ///
@@ -92,8 +96,9 @@ fn reported_mapping_flags_from_prot(value: MmapProt) -> MappingFlags {
 /// initial empty PTE flags as `VM_MAY* == 0` makes that valid transition fail
 /// with `EACCES`.  Anonymous and private COW mappings may acquire any ordinary
 /// user permission later; shared file mappings may acquire write permission
-/// only when the file was opened writable.  Linear device mappings keep their
-/// driver-selected envelope unchanged.
+/// only when the file was opened writable. Unrestricted linear device
+/// mappings keep their driver-selected envelope; data-only device mappings
+/// retain their explicit read/write and no-execute ceiling.
 fn maximum_mapping_flags_for_backend(
     backend: &MappingOperation,
     current: MappingFlags,
@@ -563,13 +568,18 @@ pub fn sys_mprotect(
         }
         let fragment_start = fragment.range.start;
         let fragment_size = fragment.range.size();
+        let retained_attributes = aspace
+            .find_area_snapshot(fragment_start)
+            .ok_or(StarryError::BadState)?
+            .flags();
+        let fragment_flags = new_flags | mapping_attributes(retained_attributes);
         if permission_flags.contains(MmapProt::WRITE) {
             // Capability and seal checks precede this fragment's receipt, but
             // do not roll back already committed Linux-visible prefixes.
             for file in aspace.validate_mprotect_mapping_capabilities(
                 fragment_start,
                 fragment_size,
-                new_flags,
+                fragment_flags,
             )? {
                 memfd_check_write_seal_for_shared_file_backend(&file)?;
             }
@@ -577,7 +587,7 @@ pub fn sys_mprotect(
         aspace.protect_with_reported_flags(
             fragment_start,
             fragment_size,
-            new_flags,
+            fragment_flags,
             reported_flags,
         )?;
         cursor = fragment.range.end;
@@ -1180,20 +1190,42 @@ pub fn sys_madvise(
             cursor = fragment_end;
         }
     } else if advice as u32 == MADV_WILLNEED {
-        // Compressed anonymous entries can be prefetched without disk I/O.
-        // An untouched zero-fill page need not be materialized by this hint.
-        let mut aspace = aspace_arc.lock();
+        // Compressed anonymous entries restore under the MM lock without disk
+        // I/O. File-backed readahead drops the VMA publication lock before
+        // entering the page cache so backing I/O and rmap trimming never nest
+        // under it.
         while cursor < end {
-            let Some(fragment) = aspace.next_advice_fragment(cursor, end) else {
-                saw_gap = true;
+            if current
+                .as_thread()
+                .signal()
+                .pending()
+                .has(starry_signal::Signo::SIGKILL)
+            {
                 break;
-            };
-            saw_gap |= fragment.gap_before;
-            if !fragment.is_private_anonymous() {
-                return Err(StarryError::OperationNotSupported);
             }
-            aspace.restore_swapped_range(fragment.range)?;
-            cursor = fragment.range.end;
+            let fragment = {
+                let mut aspace = aspace_arc.lock();
+                let Some(fragment) = aspace.next_advice_fragment(cursor, end) else {
+                    saw_gap = true;
+                    break;
+                };
+                saw_gap |= fragment.gap_before;
+                if fragment.is_private_anonymous() {
+                    aspace.restore_swapped_range(fragment.range)?;
+                    cursor = fragment.range.end;
+                    continue;
+                }
+                fragment
+            };
+            let fragment_end = fragment.range.end;
+            fragment.willneed(|| {
+                current
+                    .as_thread()
+                    .signal()
+                    .pending()
+                    .has(starry_signal::Signo::SIGKILL)
+            })?;
+            cursor = fragment_end;
         }
     } else if matches!(
         advice as u32,

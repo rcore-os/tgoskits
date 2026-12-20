@@ -15,10 +15,15 @@ use crate::{
 };
 
 #[repr(C)]
+/// Shadow-buffer plane state used by GEM atomic helpers for CPU rendering.
 pub struct DrmShadowPlaneState {
+    /// Common DRM plane state embedded as the first member.
     pub base: DrmPlaneState,
+    /// Scratch conversion state used while converting shadow pixels.
     pub fmtcnv_state: DrmFormatConvState,
+    /// Mapping for each plane of the source format.
     pub map: [IosysMap; 4],
+    /// Mapping for each plane of the shadow data buffer.
     pub data: [IosysMap; 4],
 }
 
@@ -38,11 +43,17 @@ use crate::{
 };
 
 #[repr(C)]
+/// Fully embedded CRTC, plane, encoder and connector state for a simple display pipe.
 pub struct DrmSimpleDisplayPipe {
+    /// CRTC driving the simple display pipeline.
     pub crtc: DrmCrtc,
+    /// Primary plane feeding the CRTC.
     pub plane: DrmPlane,
+    /// Encoder converting the CRTC output for the connector.
     pub encoder: DrmEncoder,
+    /// Connector attached to the encoder, or null until initialized.
     pub connector: *mut DrmConnector,
+    /// Opaque pointer to simple display pipe helper callbacks.
     pub funcs: *const c_void,
 }
 

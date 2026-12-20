@@ -26,7 +26,7 @@ mod zero;
 pub use self::shared::SharedMemoryObject;
 pub use super::accounting::RssKind;
 use super::{
-    AddressSpaceId,
+    AddressSpaceId, MmPin,
     vma::{MappingId, VmaDescriptor},
 };
 
@@ -794,6 +794,7 @@ pub(super) trait MappingExecution {
     fn prepare_fault(
         &self,
         _space_id: AddressSpaceId,
+        _mm_pin: Option<&MmPin>,
         _request: PopulateRequest,
         _flags: MappingFlags,
         _access_flags: MappingFlags,
@@ -948,6 +949,32 @@ impl SharedFileMappingLease {
         end: VirtAddr,
     ) -> StarryResult<ax_fs_ng::file::CachePageoutResult> {
         self.backend.pageout_range(start, end)
+    }
+}
+
+/// Narrow, owned page-cache prefetch capability that may cross the VMA
+/// publication lock for `madvise(MADV_WILLNEED)` without retaining a general
+/// mapping executor.
+#[derive(Clone)]
+pub(crate) struct CachedFilePrefetchLease {
+    cache: CachedFile,
+    start_pn: u32,
+    end_pn: u32,
+}
+
+impl CachedFilePrefetchLease {
+    pub(crate) fn new(cache: CachedFile, start_pn: u32, end_pn: u32) -> Option<Self> {
+        (start_pn < end_pn).then_some(Self {
+            cache,
+            start_pn,
+            end_pn,
+        })
+    }
+
+    pub(crate) fn prefetch(&self, should_stop: impl FnMut() -> bool) -> StarryResult<usize> {
+        self.cache
+            .prefetch_pages(self.start_pn, self.end_pn, should_stop)
+            .map_err(StarryError::from)
     }
 }
 
@@ -1122,6 +1149,20 @@ impl MappingOperation {
         }
     }
 
+    /// Returns a page-cache prefetch lease for cached private or shared file
+    /// mappings over `range`. Non-file mappings and uncached file handles
+    /// return `None`.
+    pub(crate) fn willneed_prefetch_lease(
+        &self,
+        range: VirtAddrRange,
+    ) -> Option<CachedFilePrefetchLease> {
+        match &self.kind {
+            MappingOperationKind::Cow(cow) => cow.willneed_prefetch_lease(range),
+            MappingOperationKind::File(file) => file.willneed_prefetch_lease(range),
+            MappingOperationKind::Shared(_) | MappingOperationKind::Linear(_) => None,
+        }
+    }
+
     pub(crate) fn shared_memory_object(&self) -> Option<Arc<SharedMemoryObject>> {
         match &self.kind {
             MappingOperationKind::Shared(backend) => Some(backend.object().clone()),
@@ -1181,13 +1222,14 @@ impl MappingOperation {
                 }
                 maximum
             }
-            MappingOperationKind::Linear(_) => current,
+            MappingOperationKind::Linear(linear) => linear.maximum_mapping_flags(current),
         }
     }
 
     pub(crate) fn check_mprotect_flags(&self, flags: MappingFlags) -> StarryResult {
         match &self.kind {
             MappingOperationKind::File(file) => file.check_flags(flags),
+            MappingOperationKind::Linear(linear) => linear.check_mprotect_flags(flags),
             _ => Ok(()),
         }
     }
@@ -1248,12 +1290,21 @@ impl MappingOperation {
     pub(super) fn prepare_fault(
         &self,
         space_id: AddressSpaceId,
+        mm_pin: Option<&MmPin>,
         request: PopulateRequest,
         flags: MappingFlags,
         access_flags: MappingFlags,
         preimage: FaultPteSnapshot,
     ) -> StarryResult<FaultMaterialization> {
-        MappingExecution::prepare_fault(self, space_id, request, flags, access_flags, preimage)
+        MappingExecution::prepare_fault(
+            self,
+            space_id,
+            mm_pin,
+            request,
+            flags,
+            access_flags,
+            preimage,
+        )
     }
 
     /// Revalidates private cache backing before the caller takes PTE locks.
@@ -1454,6 +1505,9 @@ impl MappingOperation {
         let mut operation = match &self.kind {
             MappingOperationKind::Cow(cb) => Self::from_cow(cb.with_start(adjusted)?),
             MappingOperationKind::Shared(sb) => Self::from_shared(sb.with_start(adjusted)),
+            // Linear device mappings are eager and may carry a persistent
+            // access policy. Moving them is unsupported so mremap cannot drop
+            // that policy by constructing an unrestricted backend.
             MappingOperationKind::Linear(_) => return Err(StarryError::OperationNotSupported),
             MappingOperationKind::File(fb) => Self::from_file(fb.with_start(adjusted)?),
         };
@@ -1647,6 +1701,7 @@ impl MappingExecution for MappingOperation {
     fn prepare_fault(
         &self,
         space_id: AddressSpaceId,
+        mm_pin: Option<&MmPin>,
         request: PopulateRequest,
         flags: MappingFlags,
         access_flags: MappingFlags,
@@ -1656,6 +1711,7 @@ impl MappingExecution for MappingOperation {
             MappingOperationKind::Linear(backend) => MappingExecution::prepare_fault(
                 backend,
                 space_id,
+                mm_pin,
                 request,
                 flags,
                 access_flags,
@@ -1664,6 +1720,7 @@ impl MappingExecution for MappingOperation {
             MappingOperationKind::Cow(backend) => MappingExecution::prepare_fault(
                 backend,
                 space_id,
+                mm_pin,
                 request,
                 flags,
                 access_flags,
@@ -1672,6 +1729,7 @@ impl MappingExecution for MappingOperation {
             MappingOperationKind::Shared(backend) => MappingExecution::prepare_fault(
                 backend,
                 space_id,
+                mm_pin,
                 request,
                 flags,
                 access_flags,
@@ -1680,6 +1738,7 @@ impl MappingExecution for MappingOperation {
             MappingOperationKind::File(backend) => MappingExecution::prepare_fault(
                 backend,
                 space_id,
+                mm_pin,
                 request,
                 flags,
                 access_flags,

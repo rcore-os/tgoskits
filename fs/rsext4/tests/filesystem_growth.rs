@@ -3,10 +3,12 @@
 //! through a fresh device wrapper. Large sparse targets test preflight capacity,
 //! rather than claiming a completed full-size growth or a physical power-cut test.
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -117,6 +119,19 @@ fn command(program: &str, args: &[&str]) {
     }
 }
 
+/// Clones a disk fixture without allocating its unused capacity on the host.
+fn copy_sparse_image(source: &Path, destination: &Path) {
+    command(
+        "cp",
+        &[
+            "--sparse=always",
+            "--",
+            source.to_str().unwrap(),
+            destination.to_str().unwrap(),
+        ],
+    );
+}
+
 /// Opens `path` with an independent cursor and a fresh journal-enabled wrapper,
 /// ensuring no cache or journal state survives an earlier simulated failure.
 fn open(path: &PathBuf) -> Jbd2Dev<Image> {
@@ -137,11 +152,15 @@ fn open(path: &PathBuf) -> Jbd2Dev<Image> {
 /// same file-preservation, new-space allocation and Linux consistency contract.
 #[test]
 fn growth_preserves_files_and_exposes_new_groups_to_linux() {
+    // The orphan file is named in every layout, because the mkfs.ext4 default
+    // differs between hosts.
     for (block_size, features) in [
-        ("1024", "metadata_csum,64bit"),
-        ("4096", "metadata_csum,64bit"),
-        ("1024", "^metadata_csum,^64bit,uninit_bg"),
-        ("4096", "^metadata_csum,^64bit,^uninit_bg"),
+        ("1024", "metadata_csum,64bit,^orphan_file"),
+        ("4096", "metadata_csum,64bit,^orphan_file"),
+        ("1024", "^metadata_csum,^64bit,uninit_bg,^orphan_file"),
+        ("4096", "^metadata_csum,^64bit,^uninit_bg,^orphan_file"),
+        ("1024", "metadata_csum,64bit,orphan_file"),
+        ("4096", "^metadata_csum,^64bit,^uninit_bg,orphan_file"),
     ] {
         growth_round_trip(block_size, features);
     }
@@ -492,10 +511,14 @@ fn fault_device(
 /// e2fsck. Also compares already-grown I/O with an ordinary mount.
 #[test]
 fn growth_recovers_commit_checkpoint_and_flush_interruptions() {
-    for features in ["metadata_csum,64bit", "^metadata_csum,^64bit,^uninit_bg"] {
+    for features in [
+        "metadata_csum,64bit,^orphan_file",
+        "^metadata_csum,^64bit,^uninit_bg,^orphan_file",
+        "metadata_csum,64bit,orphan_file",
+    ] {
         interrupted_growth_round_trip(features, false);
     }
-    interrupted_growth_round_trip("metadata_csum,64bit", true);
+    interrupted_growth_round_trip("metadata_csum,64bit,^orphan_file", true);
 }
 
 /// Exercises the same durable growth/recovery contract with `features` selecting
@@ -561,7 +584,18 @@ fn interrupted_growth_round_trip(features: &str, journal_pressure: bool) {
         remaining -= count as u64;
     }
     drop(expanded);
-    std::fs::copy(&original, &baseline).unwrap();
+    copy_sparse_image(&original, &baseline);
+    #[cfg(unix)]
+    if journal_pressure && original.metadata().unwrap().blocks() * 512 < target_bytes / 2 {
+        // Replay each cut against sparse capacity rather than copying the
+        // pressure fixture's unused tail onto the host disk each time.
+        let allocated = baseline.metadata().unwrap().blocks() * 512;
+        assert!(
+            allocated < target_bytes / 2,
+            "copying the sparse pressure fixture must retain its holes: allocated={allocated}, \
+             logical={target_bytes}"
+        );
+    }
     let (mut device, trace) = fault_device(&baseline, None);
     let filesystem = Ext4FileSystem::mount_growing(&mut device).unwrap();
     let expected_blocks = filesystem.superblock.blocks_count();
@@ -764,7 +798,7 @@ fn interrupted_growth_round_trip(features: &str, journal_pressure: bool) {
     );
     drop(operations);
     for cut in cuts {
-        std::fs::copy(&original, &attempt).unwrap();
+        copy_sparse_image(&original, &attempt);
         let (mut device, _) = fault_device(&attempt, Some(cut));
         if let Ok(filesystem) = Ext4FileSystem::mount_growing(&mut device) {
             assert!(
@@ -791,12 +825,12 @@ fn interrupted_growth_round_trip(features: &str, journal_pressure: bool) {
     }
     // Normal mount maintenance is allowed; an already grown constructor must
     // add no writes compared with the same plain mount on an identical image.
-    std::fs::copy(&baseline, &attempt).unwrap();
+    copy_sparse_image(&baseline, &attempt);
     let (mut device, normal) = fault_device(&attempt, None);
     let filesystem = Ext4FileSystem::mount(&mut device).unwrap();
     umount(filesystem, &mut device).unwrap();
     drop(device);
-    std::fs::copy(&baseline, &attempt).unwrap();
+    copy_sparse_image(&baseline, &attempt);
     let (mut device, grown) = fault_device(&attempt, None);
     let filesystem = Ext4FileSystem::mount_growing(&mut device).unwrap();
     umount(filesystem, &mut device).unwrap();

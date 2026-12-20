@@ -10,10 +10,15 @@
 use core::mem::size_of;
 
 #[repr(C)]
+/// Half-open integer rectangle with an inclusive top-left and exclusive bottom-right.
 pub struct DrmRect {
+    /// Left edge coordinate in pixels, inclusive.
     pub x1: i32,
+    /// Top edge coordinate in pixels, inclusive.
     pub y1: i32,
+    /// Right edge coordinate in pixels, exclusive.
     pub x2: i32,
+    /// Bottom edge coordinate in pixels, exclusive.
     pub y2: i32,
 }
 

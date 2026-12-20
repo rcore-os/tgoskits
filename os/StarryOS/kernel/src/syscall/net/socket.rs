@@ -1,15 +1,13 @@
 use alloc::boxed::Box;
 
-use ax_fs_ng::vfs::current_fs_context;
 use ax_net::{
     Shutdown, Socket as SocketInner, SocketAddrEx, SocketOps,
     raw::{IpProtocol, IpVersion, RawSocket},
     tcp::TcpSocket,
     udp::UdpSocket,
-    unix::{DgramTransport, StreamTransport, UnixSocket, UnixSocketAddr},
+    unix::{DgramTransport, StreamTransport, UnixSocket},
     vsock::VsockSocket,
 };
-use axfs_ng_vfs::{MetadataUpdate, NodeType};
 use linux_raw_sys::{
     general::{O_CLOEXEC, O_NONBLOCK},
     net::{
@@ -61,6 +59,10 @@ pub fn sys_socket(
         }
         let cloexec = raw_ty & O_CLOEXEC != 0;
         return socket.add_to_fd_table(cloexec).map(|fd| fd as isize);
+    }
+
+    if domain == AF_UNIX {
+        validate_unix_protocol(proto)?;
     }
 
     let unix_credentials = Socket::current_unix_credentials();
@@ -173,30 +175,7 @@ pub fn sys_bind(
     }
     debug!("sys_bind <= fd: {fd}, addr: {addr:?}");
 
-    let unix_path = match &addr {
-        SocketAddrEx::Unix(UnixSocketAddr::Path(path)) => Some(path.clone()),
-        _ => None,
-    };
-    let cred = current.as_thread().cred();
-
     socket.bind(addr)?;
-
-    if let Some(path) = unix_path
-        && let Err(err) = current_fs_context()
-            .lock()
-            .resolve_no_follow(path.as_ref())
-            .and_then(|loc| {
-                if loc.metadata()?.node_type == NodeType::Socket {
-                    loc.update_metadata(MetadataUpdate {
-                        owner: Some((cred.fsuid, cred.fsgid)),
-                        ..Default::default()
-                    })?;
-                }
-                Ok(())
-            })
-    {
-        warn!("failed to update AF_UNIX socket owner for {path}: {err:?}");
-    }
 
     Ok(0)
 }
@@ -315,6 +294,10 @@ pub fn sys_socketpair(
             if domain != AF_UNIX {
                 return Err(StarryError::from(Errno::EAFNOSUPPORT));
             }
+            if ty >= SOCK_MAX {
+                return Err(StarryError::InvalidInput);
+            }
+            validate_unix_protocol(proto)?;
 
             let credentials = Socket::current_unix_credentials();
             let (sock1, sock2) = match ty {
@@ -361,4 +344,12 @@ pub fn sys_socketpair(
     first.install();
     second.install();
     Ok(0)
+}
+
+fn validate_unix_protocol(protocol: u32) -> StarryResult<()> {
+    // Linux accepts PF_UNIX as a legacy protocol number in addition to zero.
+    if protocol != 0 && protocol != AF_UNIX {
+        return Err(StarryError::from(Errno::EPROTONOSUPPORT));
+    }
+    Ok(())
 }

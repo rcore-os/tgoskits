@@ -12,13 +12,11 @@ use ax_gpu::{
 };
 use drm_kapi::config::err_ptr;
 use kdrm_core::{
-    drm_atomic_helper_upstream::{
-        drm_atomic_helper_check, drm_atomic_helper_commit_error, drm_atomic_helper_commit_tail,
-    },
+    drm_atomic_helper_upstream::{drm_atomic_helper_commit_error, drm_atomic_helper_commit_tail},
     drm_atomic_types::DrmAtomicCommit,
     drm_atomic_upstream::{
         drm_atomic_add_affected_planes, drm_atomic_get_new_crtc_state,
-        drm_atomic_get_new_plane_state, drm_atomic_get_old_plane_state,
+        drm_atomic_get_new_plane_state,
     },
     drm_connector_types::{
         CONNECTOR_STATUS_CONNECTED, CONNECTOR_STATUS_DISCONNECTED, DrmConnector,
@@ -43,7 +41,7 @@ use kdrm_core::{
 };
 
 use crate::{
-    backend::{fence, gem},
+    backend::{atomic, fence, gem},
     device::private_from_device,
 };
 
@@ -396,19 +394,27 @@ pub(crate) unsafe extern "C" fn pipe_update(
         return;
     }
 
-    // A modeset's CRTC-disable callback can consume a precommitted active
-    // state before simple-KMS visits the primary plane. Do not replay that
-    // already-swapped framebuffer after the completion was attached.
-    // SAFETY: `pipe` is a live simple-display-pipe pointer provided by the core callback.
-    let (new_object, new_framebuffer) = unsafe {
-        let plane_state = (*pipe).plane.state;
-        let framebuffer = plane_state
+    // The disable callback may already have consumed this transaction's
+    // completion. Compare its effective scanout, not a logical framebuffer
+    // retained while the CRTC is off. Missing live state is still an error.
+    // SAFETY: Core commit serialization retains the swapped live states and
+    // their framebuffer references throughout this callback.
+    let expected_scanout = unsafe {
+        (*pipe)
+            .crtc
+            .state
             .as_ref()
-            .map_or(ptr::null_mut(), |state| state.fb);
-        let object = framebuffer.as_ref().map_or(ptr::null_mut(), |fb| fb.obj[0]);
-        (object, framebuffer)
+            .zip((*pipe).plane.state.as_ref())
+            .map(|(crtc, plane)| {
+                let framebuffer = effective_framebuffer(crtc, plane);
+                let object = framebuffer.as_ref().map_or(ptr::null_mut(), |fb| fb.obj[0]);
+                (object, framebuffer)
+            })
     };
-    if *private.last_scanout.lock() == new_object
+    // The two applied identities are stable together under the existing KMS
+    // commit serialization; their separate locks do not provide that ordering.
+    if let Some((new_object, new_framebuffer)) = expected_scanout
+        && *private.last_scanout.lock() == new_object
         && *private.last_scanout_fb.lock() == new_framebuffer
     {
         return;
@@ -464,15 +470,16 @@ pub(crate) unsafe extern "C" fn atomic_check(
     dev: *mut DrmDevice,
     state: *mut DrmAtomicCommit,
 ) -> i32 {
-    // SAFETY: This callback follows the drm_mode_config atomic-check contract.
-    let ret = unsafe { drm_atomic_helper_check(dev, state) };
-    if ret != 0 {
-        return ret;
-    }
-    // SAFETY: dev is live, and mode_config's embedded pipe stays stable.
+    // SAFETY: The core retains this device and its pinned private pipe.
     let Some(private) = (unsafe { private_from_device(dev) }) else {
         return NEG_ENODEV;
     };
+    // SAFETY: Capture/check occurs under the core's modeset locks before
+    // helper expansion can add an unchanged primary plane to the transaction.
+    let ret = unsafe { atomic::check(dev, state, ptr::addr_of_mut!((*private.pipe.get()).plane)) };
+    if ret != 0 {
+        return ret;
+    }
     let output = output_info(private.output).filter(|info| info.connected);
     let modes = output.as_ref().map(|info| info.modes.as_slice());
     // SAFETY: the core passed a live atomic state whose new CRTC/plane records
@@ -558,34 +565,27 @@ unsafe fn stage_display_commit(atomic: *mut DrmAtomicCommit) -> Result<(), i32> 
     // SAFETY: querying new plane state for (*pipe).plane from active commit `atomic`.
     let plane_state =
         unsafe { drm_atomic_get_new_plane_state(atomic, ptr::addr_of_mut!((*pipe).plane)) };
-    if crtc_state.is_null() && plane_state.is_null() {
-        return Ok(());
-    }
-    // SAFETY: querying old plane state for (*pipe).plane from active commit `atomic`.
-    let old_plane_state =
-        unsafe { drm_atomic_get_old_plane_state(atomic, ptr::addr_of_mut!((*pipe).plane)) };
-    // SAFETY: borrowing mutable pointer to (*pipe).crtc to test CRTC association.
-    let crtc = unsafe { ptr::addr_of_mut!((*pipe).crtc) };
-    if !atomic_change_affects_pipe(crtc_state, old_plane_state, plane_state, crtc) {
+    if !atomic_affects_pipe(atomic, private) {
         return Ok(());
     }
     let output = output_info(private.output).filter(|info| info.connected);
     let modes = output.as_ref().map(|info| info.modes.as_slice());
     // SAFETY: `pipe` and `atomic` are live structures for the duration of this commit.
     let display_state = unsafe { display_state_from_atomic(private.output, pipe, atomic, modes) }?;
-    let (object, framebuffer) = if display_state.mode.is_some() {
-        // SAFETY: `plane_state` is obtained from the atomic state or the live pipe.
-        let plane_state = unsafe {
-            plane_state
-                .as_ref()
-                .or_else(|| (*pipe).plane.state.as_ref())
-        };
-        let fb = plane_state.map_or(ptr::null_mut(), |plane| plane.fb);
-        // SAFETY: `fb` is validated by DRM atomic state or checked for null.
-        let object = unsafe { fb.as_ref().map_or(ptr::null_mut(), |fb| fb.obj[0]) };
+    // SAFETY: The checked atomic transaction retains its replacement states,
+    // or the committed fallback states, and their framebuffer references.
+    let (object, framebuffer) = unsafe {
+        let crtc = crtc_state
+            .as_ref()
+            .or_else(|| (*pipe).crtc.state.as_ref())
+            .ok_or(NEG_ENODEV)?;
+        let plane = plane_state
+            .as_ref()
+            .or_else(|| (*pipe).plane.state.as_ref())
+            .ok_or(NEG_ENODEV)?;
+        let fb = effective_framebuffer(crtc, plane);
+        let object = fb.as_ref().map_or(ptr::null_mut(), |fb| fb.obj[0]);
         (object, fb)
-    } else {
-        (ptr::null_mut(), ptr::null_mut())
     };
 
     // Reserve the one staging slot before touching RDIF. Core serializes this
@@ -745,19 +745,14 @@ fn atomic_affects_pipe(
     private: &crate::device::DriverPrivate,
 ) -> bool {
     let pipe = private.pipe.get();
-    // SAFETY: querying new CRTC state for (*pipe).crtc from atomic commit to check affected pipe.
-    let crtc_state =
-        unsafe { drm_atomic_get_new_crtc_state(atomic, ptr::addr_of_mut!((*pipe).crtc)) };
-    // SAFETY: querying old plane state for (*pipe).plane from atomic commit to check affected pipe.
-    let old_plane_state =
-        unsafe { drm_atomic_get_old_plane_state(atomic, ptr::addr_of_mut!((*pipe).plane)) };
-    // SAFETY: querying new plane state for (*pipe).plane from atomic commit to check affected pipe.
-    let new_plane_state =
-        unsafe { drm_atomic_get_new_plane_state(atomic, ptr::addr_of_mut!((*pipe).plane)) };
-    // SAFETY: borrowing mutable pointer to (*pipe).crtc for pipe change check.
-    atomic_change_affects_pipe(crtc_state, old_plane_state, new_plane_state, unsafe {
-        ptr::addr_of_mut!((*pipe).crtc)
-    })
+    // SAFETY: Core retains this transaction and the pinned pipe through staging.
+    unsafe {
+        atomic::needs_primary_commit(
+            atomic,
+            ptr::addr_of_mut!((*pipe).crtc),
+            ptr::addr_of_mut!((*pipe).plane),
+        )
+    }
 }
 
 fn fail_async_commit(atomic: *mut DrmAtomicCommit, errno: i32) {
@@ -793,29 +788,6 @@ fn take_ready_precommitted(
         .as_ref()
         .is_some_and(|entry| entry.ready && (atomic.is_null() || entry.atomic == atomic));
     ready.then(|| staged.take()).flatten()
-}
-
-fn atomic_change_affects_pipe(
-    crtc_state: *mut DrmCrtcState,
-    old_plane_state: *mut DrmPlaneState,
-    new_plane_state: *mut DrmPlaneState,
-    crtc: *mut DrmCrtc,
-) -> bool {
-    if !crtc_state.is_null() {
-        return true;
-    }
-    if crtc.is_null() {
-        return false;
-    }
-    // SAFETY: `old_plane_state` and `new_plane_state` are valid pointers or null from DRM core.
-    unsafe {
-        old_plane_state
-            .as_ref()
-            .is_some_and(|state| state.crtc == crtc)
-            || new_plane_state
-                .as_ref()
-                .is_some_and(|state| state.crtc == crtc)
-    }
 }
 
 fn apply_precommitted(private: &crate::device::DriverPrivate, staged: PrecommittedDisplay) {
@@ -869,13 +841,24 @@ unsafe fn display_state_from_atomic(
     display_state_from_fields(output, crtc, plane, modes)
 }
 
+// A logical framebuffer binding survives power saving. Only an enabled,
+// active CRTC with a bound primary plane contributes to the applied scanout.
+fn effective_framebuffer(crtc: &DrmCrtcState, plane: &DrmPlaneState) -> *mut DrmFramebuffer {
+    if !crtc.enable || !crtc.active || plane.crtc.is_null() {
+        ptr::null_mut()
+    } else {
+        plane.fb
+    }
+}
+
 fn display_state_from_fields(
     output: OutputId,
     crtc: &DrmCrtcState,
     plane: &DrmPlaneState,
     modes: Option<&[Mode]>,
 ) -> Result<DisplayState, i32> {
-    if !crtc.enable || !crtc.active || plane.crtc.is_null() || plane.fb.is_null() {
+    let framebuffer = effective_framebuffer(crtc, plane);
+    if framebuffer.is_null() {
         return Ok(DisplayState {
             output,
             mode: None,
@@ -884,7 +867,7 @@ fn display_state_from_fields(
         });
     }
     // SAFETY: plane and CRTC state are part of a live DRM atomic transaction.
-    let fb = unsafe { plane.fb.as_ref() }.ok_or(NEG_EINVAL)?;
+    let fb = unsafe { framebuffer.as_ref() }.ok_or(NEG_EINVAL)?;
     // SAFETY: `fb` is non-null and references the active DRM framebuffer validated above.
     let (format, buffer) = unsafe { framebuffer_resource(fb)? };
     let width = u32::from(crtc.adjusted_mode.hdisplay);
@@ -1123,44 +1106,5 @@ mod tests {
         assert_eq!(staged.framebuffer, framebuffer);
         assert_eq!(staged.event, event);
         assert!(take_ready_precommitted(&mut slot, atomic).is_none());
-    }
-
-    #[test]
-    fn pre_swap_skips_unbound_plane_changes_but_tracks_pipe_detach() {
-        let crtc = ptr::dangling_mut::<DrmCrtc>();
-        // SAFETY: Initializing zeroed C-layout storage with null crtc pointer for old plane state.
-        let mut old_plane = unsafe { core::mem::zeroed::<DrmPlaneState>() };
-        // SAFETY: Initializing zeroed C-layout storage with null crtc pointer for new plane state.
-        let mut new_plane = unsafe { core::mem::zeroed::<DrmPlaneState>() };
-
-        assert!(!atomic_change_affects_pipe(
-            ptr::null_mut(),
-            &mut old_plane,
-            &mut new_plane,
-            crtc,
-        ));
-
-        old_plane.crtc = crtc;
-        assert!(atomic_change_affects_pipe(
-            ptr::null_mut(),
-            &mut old_plane,
-            &mut new_plane,
-            crtc,
-        ));
-        old_plane.crtc = ptr::null_mut();
-        new_plane.crtc = crtc;
-        assert!(atomic_change_affects_pipe(
-            ptr::null_mut(),
-            &mut old_plane,
-            &mut new_plane,
-            crtc,
-        ));
-
-        assert!(atomic_change_affects_pipe(
-            ptr::dangling_mut::<DrmCrtcState>(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            crtc,
-        ));
     }
 }

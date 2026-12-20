@@ -35,11 +35,14 @@ feature，等待客户机写入测试专用 `/proc/starry-test-coverage`，由�
 `coverage/starryos-<target>.profraw` 后再结束 QEMU。这个入口不参与
 `test-suit/starryos` 的用例发现或 CI case 路由。
 
+手工排查 Linux → StarryOS kexec 接收流程时，使用 [apps/starry/linux-kexec](../../apps/starry/linux-kexec/README.md)（列入 `apps/.ignore`，不参与主 CI 与夜间任务）。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs`、`scripts/axbuild/src/starry/build.rs` 的 AArch64 `Image` 头校验以及 `qemu/standard/host-initramfs`（AArch64 与 RISC-V）等效覆盖对应交接不变量。
+
 ## 发现规则与当前目录
 
 当前目录职责、命令、CI范围和增删改约束见[README](README.md)。实体目录按QEMU/板端和功能分类，公开测试ID保持稳定：`qemu/system`对应`qemu/standard/system`，`qemu/<subcase>`对应分类内的同名项目；原AHCI、timer、E1000选择保持。旧TTY选择进入OpenRC/TTY复合case。
 
 - QEMU先发现匹配目标的`build-<target>.toml`构建包装，再发现`qemu-<arch>.toml`运行case；`qemu/`总容器不含build。
+- `nixos/` 使用独立的测试 flake。运行 `cargo xtask starry test nixos --list` 查看用例，在 x86_64 Linux 上用 `cargo xtask starry test nixos --arch x86_64 -c boot` 手动验证启动。环境要求见 [NixOS 用例说明](nixos/README.md)。
 - 构建包装可多层嵌套，例如`qemu/standard`和`qemu/x86_64/e1000`，不能让上层build遮蔽下层独立配置。
 - 板测通过`board-<selector>.toml`发现，解析最近的build配置；selector不等于真实board_type。
 - system根CMake跨功能分类收集项目，项目ID由叶目录名确定，必须唯一；CMakeLists和src一起放，不把功能分类当成独立启动。
@@ -220,6 +223,10 @@ scripts/test/ltp-syscalls/generate-common.sh \
 逻辑；wait 重启与信号通知确认修复的范围、源码依据和红绿证据分别记录在
 `MIGRATION.md` 第 7、8 节。
 
+最新续迁以同一 syscall 的正式 LTP 覆盖为接管条件。原生程序退出门禁时，
+LTP 未覆盖的输入和后置条件也随之移除，逐程序记录在 `migration.csv`。
+本轮范围与验证结果见 [续迁记录](../../scripts/test/ltp-syscalls/NEXT.md#描述符内存与命名空间)。
+
 定向运行累计 LTP 集合使用 `cargo xtask starry test qemu --arch <arch> -c qemu/system/ltp-syscalls`；
 只运行一个 LTP testcase 使用
 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/execve03`。
@@ -237,8 +244,9 @@ install(TARGETS mytest RUNTIME DESTINATION usr/bin/starry-test-suit)
 ```
 
 串口/TTY 事务回归由 `qemu/system/test-tty-termios-transaction` 覆盖。它在真实
-`/dev/ttyS0` 上验证配置错误不会发布新 termios，并让普通输出与
-`TCSETSW2`/`TCSETSF2` 并发；同时通过 PTY 验证 `TCSETSF2` 在配置事务完成后清理旧输入。
+`/dev/ttyS0` 上验证配置错误不会发布新 termios，旧式 `TCSETS`、`TCSETSW` 和
+`TCSETSF` 修改回显时保留自定义波特率，并让普通输出与 `TCSETSW2`、`TCSETSF2` 并发。
+测试还通过 PTY 验证 `TCSETSF2` 在配置事务完成后清理旧输入。
 该子目录不放自己的 `qemu-*.toml`，而是由 `qemu/system/qemu-*.toml` 的统一 SMP4 guest
 承载。单独运行四个架构时使用：
 
@@ -253,6 +261,17 @@ cargo xtask starry test qemu --arch loongarch64 -c qemu/system/test-tty-termios-
 `tty-bugfix-bug-raw-terminal-polling`。前者保持 `TCIFLUSH`、`TCOFLUSH`、`TCIOFLUSH`
 以及串口 output flush 的断言，后者保持 raw mode 下 `poll()` 超时的原有成功/失败条件。
 `tty-console-input-burst` 继续作为独立 shell-injection case，不迁入 grouped runner。
+
+`qemu/riscv64-serial-irq` 包含两个独立的 SMP4 场景，分别使用
+`virt,aia=aplic-imsic` 和 `virt,aia=none`。在实际运行时串口上等待用户进程阻塞后，
+宿主逐轮发送短输入和一段超过 FIFO 容量的连续输入。客户机核对收到的字节和
+`/sys/kernel/debug/serial_irq` 的 UART RX 回调计数（串口行的第三列），并通过
+`/proc/interrupts` 确认定时器中断继续推进。
+现有 RISC-V CI 命令自动发现两种场景。可以定向运行：
+
+```bash
+cargo xtask starry test qemu --arch riscv64 -c qemu/riscv64-serial-irq
+```
 
 如果某个 C 子测例只支持部分架构，优先使用 `system/common/starry_arch_filter.cmake`
 生成 skip 二进制。skip 输出要清楚说明目标和原因，并返回 0。
@@ -441,8 +460,8 @@ configure 入口，自动 `add_subdirectory()` 各个 subcase；每个 subcase �
 调试单个 system subcase 时，不需要新增 CLI 参数，直接复用 `-c/--test-case`：
 
 ```bash
-cargo xtask starry test qemu --arch x86_64 -c qemu/syscall-test-prlimit64
-cargo xtask starry test qemu --arch x86_64 -c qemu/test-futex-race
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/rt_sigprocmask01
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/futex_wake02
 ```
 
 这会继续使用 `qemu/system/qemu-<arch>.toml`，但只配置、编译和注入指定 subcase
@@ -610,7 +629,7 @@ nightly 性能用例在 `benchmarks/starry/network-throughput` 提供完整 HTTP
 app 的 `init.sh` 追加到该步骤中，下载 bootstrap、测试脚本和辅助程序后运行，
 不依赖固定网卡、固定 IP、固定网段或额外的板测启动脚本。
 
-`board-common/network-test` 的 `upload-source.c` 以 128 KiB 固定块生成零数据，
+`common/network` 的 `upload-source.c` 以 128 KiB 固定块生成零数据，
 按单调时钟运行指定时长，不落盘；CMake 将其编译并把脚本安装到每次运行的 session
 upload root。AKA 板测的 CMake 同时从 staging root 打包 curl 的目标 ELF 依赖。
 板端从 `${sessionFile:bin/...}` 和 `${sessionFile:share/curl-bundle.tar.gz}` 下载资产，使用 `${boardServerIp}:3000`
@@ -680,7 +699,7 @@ discovery 或 CI 启用。后续网络可用时移除 `.disabled` 后缀；其
 cargo xtask starry test qemu --arch riscv64
 cargo xtask starry test qemu --target riscv64gc-unknown-none-elf
 cargo xtask starry test qemu --arch x86_64 -c qemu/system
-cargo xtask starry test qemu --arch x86_64 -c qemu/syscall-test-prlimit64
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/rt_sigprocmask01
 
 # 列出发现的用例
 cargo xtask starry test qemu -l

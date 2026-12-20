@@ -62,6 +62,23 @@ fn zero_mapped_inode_block_slice<B: BlockIo>(
         .modify(device, physical, |block| block[start..end].fill(0))
 }
 
+/// Zeroes the retained EOF block's tail for good.
+///
+/// The callers zero bytes that the file has already lost or never shows: a
+/// shrink whose new size is already on disk, or an extension that publishes
+/// its larger size only after this succeeds. Nothing puts the bytes back.
+/// A failed write-through can still leave the old bytes on the device; a
+/// shrink then stays pending, and `finish_pending_truncate` zeroes them again
+/// before any later write or preallocation can grow the file over them. A
+/// pending shrink is zeroed only after a commit that holds its new size.
+///
+/// The zeroed block is written back before this returns. Every caller then
+/// changes metadata that relies on the zeros, such as removing a shrink's
+/// orphan record or publishing a larger size, in the running transaction.
+/// Any commit can make that transaction durable, also one that runs out of
+/// credits for the next handle and so writes back no cached data first; the
+/// preflush of that commit then holds the zeros, as Linux orders the data of
+/// an ordered-mode inode before its commit.
 pub(super) fn zero_mapped_inode_tail<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
@@ -82,5 +99,6 @@ pub(super) fn zero_mapped_inode_tail<B: BlockIo>(
     };
     let tail_offset = usize::try_from(tail_offset).map_err(|_| Ext4Error::overflow())?;
     fs.datablock_cache
-        .modify(device, physical, |block| block[tail_offset..].fill(0))
+        .modify(device, physical, |block| block[tail_offset..].fill(0))?;
+    fs.datablock_cache.flush(device, physical)
 }

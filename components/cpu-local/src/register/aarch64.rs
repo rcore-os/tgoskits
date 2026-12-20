@@ -34,11 +34,11 @@ pub(super) unsafe fn install_cpu_base(area_base: usize, boot_context: usize) {
 }
 
 pub(super) unsafe fn read_cpu_base() -> Result<usize, CpuLocalError> {
-    Ok(match current_el()? {
-        1 => registers::read_tpidr_el1(),
-        2 => registers::read_tpidr_el2(),
-        _ => unreachable!(),
-    })
+    match registers::current_exception_level() {
+        1 => Ok(registers::read_tpidr_el1()),
+        2 => Ok(registers::read_tpidr_el2()),
+        level => Err(CpuLocalError::UnsupportedHostLevel { level }),
+    }
 }
 
 pub(super) unsafe fn read_current_context(_area_base: usize) -> usize {

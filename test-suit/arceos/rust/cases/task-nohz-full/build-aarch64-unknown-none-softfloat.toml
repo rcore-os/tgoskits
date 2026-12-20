@@ -1,0 +1,6 @@
+log = "Info"
+max_cpu_num = 2
+
+[runtime]
+scheduler_tick_ms = 5
+nohz_full = "1"

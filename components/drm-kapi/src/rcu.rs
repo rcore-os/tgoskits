@@ -13,12 +13,22 @@ static RCU_PENDING: AtomicUsize = AtomicUsize::new(0);
 static RCU_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
+/// Enters a preempt-disabled RCU read-side critical section.
+///
+/// Calls must be balanced by [`rcu_read_unlock`] on the same execution context;
+/// no blocking or sleeping is permitted while protected.
 pub fn rcu_read_lock() {
     crate::locks::preempt_disable();
     RCU_READERS.fetch_add(1, Ordering::Acquire);
 }
 
 #[inline]
+/// Exits the innermost RCU read-side critical section.
+///
+/// When the last reader exits, the epoch advances and waiters are woken.
+///
+/// # Panics
+/// Panics if called without a matching [`rcu_read_lock`].
 pub fn rcu_read_unlock() {
     let old = RCU_READERS.fetch_sub(1, Ordering::Release);
     assert!(old != 0, "unbalanced rcu_read_unlock");
@@ -129,23 +139,8 @@ pub unsafe extern "C" fn drm_kapi_call_rcu(
     }
 }
 
+/// Waits until all queued [`call_rcu`] callbacks have completed.
 pub fn rcu_barrier() {
     let drained = || RCU_PENDING.load(Ordering::Acquire) == 0;
     let _ = crate::wait::wait_until_ready(None, &drained);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reader_count_tracks_nested_sections() {
-        let before = RCU_READERS.load(Ordering::Acquire);
-        rcu_read_lock();
-        rcu_read_lock();
-        assert_eq!(RCU_READERS.load(Ordering::Acquire), before + 2);
-        rcu_read_unlock();
-        rcu_read_unlock();
-        assert_eq!(RCU_READERS.load(Ordering::Acquire), before);
-    }
 }

@@ -21,7 +21,7 @@ cargo xtask axvisor test board --board <type> --server <h> --port <p> [--test-ca
 
 ## 2. 用例发现
 
-Axvisor 测试资产位于：
+Axvisor 的主要测试资产位于套件根下的 `qemu/` 和 `board/`。下图展示常见的启动组布局：
 
 ```text
 test-suit/axvisor/
@@ -36,7 +36,7 @@ test-suit/axvisor/
     └── board-*.toml                # 启动和检查放在一起
 ```
 
-AxVisor直接按QEMU架构和板型组织启动组，不再增加normal物理目录。发现算法统一通过 `build-{target}.toml` 定位构建组、`qemu-{arch}.toml` 定位用例。
+仓库测试默认以 `test-suit/axvisor/` 为扫描根。以板测为例，`board/` 中的场景和 `normal/board-loongson-3a6000-ll/` 中的启动用例都在这一范围。运行配置由 `qemu-<arch>.toml` 或 `board-*.toml` 指定，构建参数来自用例目录或上层最近的构建配置。
 
 普通功能用例位于 `test-suit/axvisor/`，应用及部分 Nightly 场景位于 `apps/axvisor/`。`scripts/axbuild/src/test/normal/axvisor/discovery.rs::CaseSource` 将两者分开：`test qemu` 和 `test board` 使用 `Tests`，`app qemu` 和 `app board` 使用 `Apps`，不会跨命名空间扫描。板卡默认测试入口另保留 `benchmarks/axvisor/` 的兼容入口。应用入口与选择规则见第 8 节。
 
@@ -112,13 +112,13 @@ flowchart TD
 
 | 参数 | 说明 |
 |------|------|
-| `--board <TYPE>`（必需） | ostool-server 上的板卡类型 |
-| `--guest <IMAGE>` | 指定 guest 镜像（默认 `linux`） |
+| `--board <BOARD>`（必需） | 用例配置名中的板卡部分，如 `orangepi-5-plus` |
+| `--guest <GUEST>` | 用例配置名中的客户机部分，默认为 `linux` |
 | `--uboot-config <CFG>` | U-Boot 配置文件，省略时自动发现 |
 
 关键步骤：
 
-- **用例定位**：`discover_uboot_test_group()` 按 board 名和 guest 名定位唯一的 board test group。
+- **用例定位**：`discover_uboot_test_group()` 组合板卡名和客户机名，在默认板测范围内匹配唯一的 `board-<板卡>-<客户机>.toml`。
 - **U-Boot config 合并**：`merge_board_test_uboot_config()` 把 base config（来自 `--uboot-config` 或自动发现）与 board test config（来自 `board-<name>.toml`）合并。合并策略：board test 的 `fail_regex`、`uboot_cmd` 以及有序 `shell_check_steps` **整体覆盖** base；步骤内使用可选的 `shell_prefix`、`shell_cmd` 和成功/失败判定，无命令步骤可只检查自行产生的输出。地址类字段（`kernel_load_addr`、`fit_load_addr`、`bootm_addr`）仅在 board test 提供时覆盖；base 的 `local`（串口、波特率）和 `dtb_file` **保留**。`cmdline` 同样整体覆盖：board test 的 `cmdline`（或 `uboot_cmd` 中的 `setenv bootargs`）是宿主 bootargs 的**唯一来源**，用例必须写入该板卡所需的全部宿主启动参数和 `axvisor.vm_start`（接磁盘根的板卡含 `root=`、`console=`、`earlycon` 等；纯 initramfs、无磁盘根切换的板卡（如 ASUS NUC15CRH 的 x86_64 httpboot 用例）可以只含 selector），不存在向板卡环境 `${bootargs}` 或 base preset 的隐式追加；远端 `test board` 路径不经合并，行为与此一致。
 - **编译与运行**：`app.uboot()` 一次性完成编译和 U-Boot 运行，由合并后的 U-Boot config 判定结果。
 

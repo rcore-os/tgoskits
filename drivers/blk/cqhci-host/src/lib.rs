@@ -41,7 +41,9 @@ pub trait CqhciPlatform: Send + 'static {
 
 /// Failed construction with the untouched legacy IRQ endpoint returned.
 pub struct SetupError<L> {
+    /// Reason CQHCI setup failed.
     pub error: BlkError,
+    /// Caller-supplied legacy IRQ endpoint, returned unchanged for continued use.
     pub legacy_irq: L,
 }
 

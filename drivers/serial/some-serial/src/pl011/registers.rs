@@ -105,6 +105,7 @@ register_bitfields! [
 ];
 
 register_structs! {
+    /// PL011 memory-mapped register block.
     pub Pl011Registers {
         (0x000 => pub(super) uartdr: ReadWrite<u32, UARTDR::Register>),        // 数据寄存器（收发数据/错误标志）
         (0x004 => pub(super) uartrsr_ecr: ReadWrite<u32, UARTRSR_ECR::Register>), // 接收状态/错误清除寄存器
@@ -122,8 +123,7 @@ register_structs! {
         (0x040 => pub(super) uartmis: ReadOnly<u32, UARTIS::Register>),        // 屏蔽后的中断状态寄存器
         (0x044 => pub(super) uarticr: WriteOnly<u32, UARTIS::Register>),       // 中断清除寄存器
         (0x048 => pub(super) uartdmacr: ReadWrite<u32, UARTDMACR::Register>),  // DMA控制寄存器
-        (0x04c => _reserved3),                                      // 保留
-        (0x1000 => @END),
+        (0x04c => @END),
     }
 }
 

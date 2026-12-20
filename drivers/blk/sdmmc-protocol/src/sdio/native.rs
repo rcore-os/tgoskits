@@ -21,6 +21,7 @@ use crate::{
     response::{CardState, CidResponse, Response},
 };
 
+/// Card-facing SD/MMC protocol state machine attached to one host controller.
 pub struct SdMmcCard<H: SdMmcIrqHost + 'static> {
     pub(super) host: ProtocolHost<H>,
     pub(super) rca: u16,
@@ -32,6 +33,7 @@ pub struct SdMmcCard<H: SdMmcIrqHost + 'static> {
     pub(super) diagnostic_identity: Option<String>,
 }
 
+/// In-flight borrowed-buffer block request tied to the caller's slice lifetime.
 pub struct SdMmcDataRequest<'a, H: SdMmcIrqHost + 'static> {
     pub(super) inner: ProtocolDataRequest<'a, H>,
 }
@@ -61,6 +63,10 @@ pub struct SwitchFunctionRequest<'a, H: SdMmcIrqHost + 'static> {
 }
 
 impl<H: SdMmcIrqHost + 'static> SdMmcCard<H> {
+    /// Creates an uninitialized card endpoint around the supplied host.
+    ///
+    /// Initialization starts with SD defaults: 1-bit bus, no assigned RCA, and
+    /// standard-capacity addressing.
     pub fn new(host: H) -> Self {
         Self {
             host: ProtocolHost::new(host),
@@ -157,6 +163,12 @@ impl<H: SdMmcIrqHost + 'static> SdMmcCard<H> {
         self.rca
     }
 
+    /// Submits a block read into a borrowed buffer.
+    ///
+    /// `addr` is a logical 512-byte block index. `buf.len()` must be a nonzero
+    /// multiple of 512 bytes; the driver selects CMD17 for one block or CMD18
+    /// for multiple blocks. The returned request borrows `buf` until completion
+    /// or abort.
     pub fn submit_read_blocks_into<'a>(
         &mut self,
         addr: u32,
@@ -176,6 +188,12 @@ impl<H: SdMmcIrqHost + 'static> SdMmcCard<H> {
         Ok(SdMmcDataRequest { inner })
     }
 
+    /// Submits a block write from a borrowed buffer.
+    ///
+    /// `addr` is a logical 512-byte block index. `buf.len()` must be a nonzero
+    /// multiple of 512 bytes; the driver selects CMD24 for one block or CMD25
+    /// for multiple blocks. The returned request borrows `buf` until completion
+    /// or abort.
     pub fn submit_write_blocks_from<'a>(
         &mut self,
         addr: u32,
@@ -195,6 +213,11 @@ impl<H: SdMmcIrqHost + 'static> SdMmcCard<H> {
         Ok(SdMmcDataRequest { inner })
     }
 
+    /// Advances a borrowed-buffer data request for an explicit progress cause.
+    ///
+    /// Returns [`DataCommandProgress::Pending`] until the data phase reaches a
+    /// terminal state, and an error if the request fails. The caller must
+    /// continue advancing or abort the request before dropping it.
     pub fn advance_data_request<'a>(
         &mut self,
         request: &mut SdMmcDataRequest<'a, H>,
@@ -220,11 +243,13 @@ impl<H: SdMmcIrqHost + 'static> SdMmcCard<H> {
         self.host.abort_command_request()
     }
 
+    /// Submits a data-less command and returns its progress handle.
     pub fn submit_command_request(&mut self, cmd: &Command) -> Result<SdMmcCommandRequest, Error> {
         self.host.submit_command(cmd)?;
         Ok(SdMmcCommandRequest)
     }
 
+    /// Advances a submitted data-less command and harvests its response once ready.
     pub fn advance_command_request(
         &mut self,
         _request: &mut SdMmcCommandRequest,
@@ -233,12 +258,17 @@ impl<H: SdMmcIrqHost + 'static> SdMmcCard<H> {
         self.host.advance_command_response(cause)
     }
 
+    /// Submits CMD13 `SEND_STATUS` for the card's current relative address.
     pub fn submit_status(&mut self) -> Result<SdMmcStatusRequest, Error> {
         let cmd = crate::cmd::cmd13(self.rca);
         let inner = self.submit_command_request(&cmd)?;
         Ok(SdMmcStatusRequest { inner })
     }
 
+    /// Advances a CMD13 status request and returns the decoded card state.
+    ///
+    /// Returns [`Error::BadResponse`] if the command completes without an R1
+    /// response.
     pub fn advance_status_request(
         &mut self,
         request: &mut SdMmcStatusRequest,
@@ -264,6 +294,11 @@ impl<H: SdMmcIrqHost + 'static> SdMmcCard<H> {
         self.host.abort_command_request()
     }
 
+    /// Submits a generic command with a caller-borrowed read data phase.
+    ///
+    /// The host validates that `buf` has length `block_size * block_count` and
+    /// matches the command's data direction. The returned request borrows
+    /// `buf` until completion or abort.
     pub fn submit_read_data_command<'a>(
         &mut self,
         cmd: &Command,
@@ -280,6 +315,7 @@ impl<H: SdMmcIrqHost + 'static> SdMmcCard<H> {
         Ok(SdMmcDataRequest { inner })
     }
 
+    /// Submits MMC CMD8 `SEND_EXT_CSD` into a 512-byte caller buffer.
     pub fn submit_read_ext_csd<'a>(
         &mut self,
         buf: &'a mut [u8; 512],
@@ -307,6 +343,7 @@ impl<H: SdMmcIrqHost + 'static> SdMmcCard<H> {
         })
     }
 
+    /// Advances a `SEND_EXT_CSD` request until its data phase is complete.
     pub fn advance_ext_csd_request<'a>(
         &mut self,
         request: &mut ExtCsdRequest<'a, H>,
@@ -321,6 +358,7 @@ impl<H: SdMmcIrqHost + 'static> SdMmcCard<H> {
         }
     }
 
+    /// Submits SD CMD6 `SWITCH_FUNC` and receives its 64-byte status block.
     pub fn submit_switch_function<'a>(
         &mut self,
         cmd: &Command,
@@ -350,6 +388,7 @@ impl<H: SdMmcIrqHost + 'static> SdMmcCard<H> {
         })
     }
 
+    /// Advances an SD CMD6 switch-status request until the data phase completes.
     pub fn advance_switch_function_request<'a>(
         &mut self,
         request: &mut SwitchFunctionRequest<'a, H>,
@@ -364,6 +403,11 @@ impl<H: SdMmcIrqHost + 'static> SdMmcCard<H> {
         }
     }
 
+    /// Submits an MMC CMD6 switch using the default busy timeout.
+    ///
+    /// `access` selects write/set/clear semantics, `index` is the EXT_CSD byte
+    /// offset, and `value` is the byte to apply. Polling is performed only
+    /// through [`Self::advance_mmc_switch_request`].
     pub fn submit_mmc_switch(
         &mut self,
         access: u8,
@@ -403,6 +447,12 @@ impl<H: SdMmcIrqHost + 'static> SdMmcCard<H> {
         })
     }
 
+    /// Advances an MMC CMD6 switch through CMD13 busy/status polling.
+    ///
+    /// Returns [`OperationProgress::Pending`] while the card is busy,
+    /// [`OperationProgress::Complete`] once the card is ready and back in the
+    /// transfer state, or an error on rejection, malformed response, or timeout.
+    /// An error leaves the request terminal.
     pub fn advance_mmc_switch_request(
         &mut self,
         request: &mut MmcSwitchRequest,
@@ -494,6 +544,7 @@ impl<H: SdMmcIrqHost + 'static> SdMmcCard<H> {
     }
 }
 
+/// Card identity, capacity, and capability data captured during initialization.
 #[derive(Debug, Clone)]
 pub struct CardInfo {
     /// Which physical-layer protocol the card speaks. SD vs eMMC matters
@@ -503,8 +554,11 @@ pub struct CardInfo {
     /// True when the card responded to CMD8 with a valid R7 echo
     /// (SD physical layer 2.0+). Always `false` for eMMC.
     pub sd_v2: bool,
+    /// True when the card uses block addressing rather than byte addresses.
     pub high_capacity: bool,
+    /// Raw OCR response bits captured during initialization.
     pub ocr: u32,
+    /// Published relative card address, or zero before assignment.
     pub rca: u16,
     /// User-data capacity in 512-byte blocks, parsed from the CSD.
     /// `None` if the CSD reports a structure version we do not yet support.

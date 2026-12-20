@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+/// UVC descriptor types, control selectors, constants, and parsers.
 pub mod descriptors;
 pub mod payload;
 pub mod stream_control;

@@ -17,8 +17,11 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+#[cfg(feature = "vfs")]
+use core::sync::atomic::AtomicUsize;
 use core::{
     num::NonZeroUsize,
+    ops::Deref,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -96,6 +99,7 @@ impl CachedFrameIdentity {
         Self(paddr)
     }
 
+    /// Returns the physical address of the cached frame.
     pub const fn paddr(self) -> usize {
         self.0
     }
@@ -125,18 +129,22 @@ impl CachePageIdentity {
         }
     }
 
+    /// Returns the stable identity of the cached file.
     pub const fn file(self) -> CachedFileIdentity {
         self.file
     }
 
+    /// Returns the file mapping generation at which this page was identified.
     pub const fn file_epoch(self) -> u64 {
         self.file_epoch
     }
 
+    /// Returns the page index within the file.
     pub const fn page_number(self) -> u32 {
         self.page_number
     }
 
+    /// Returns the physical frame identity observed for this page.
     pub const fn frame(self) -> CachedFrameIdentity {
         self.frame
     }
@@ -145,11 +153,20 @@ impl CachePageIdentity {
 /// Mapping operation published after releasing page-cache and cached-I/O locks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheMappingEvent {
-    Evict(CachePageIdentity),
-    WritebackProtect(CachePageIdentity),
+    /// Requests retirement of all mappings for the identified cache page.
+    Evict(
+        /// File, epoch, page, and frame identity to retire.
+        CachePageIdentity,
+    ),
+    /// Requests write protection before the identified page is written back.
+    WritebackProtect(
+        /// File, epoch, page, and frame identity to protect.
+        CachePageIdentity,
+    ),
 }
 
 impl CacheMappingEvent {
+    /// Returns the cached page identity associated with this event.
     pub const fn page(self) -> CachePageIdentity {
         match self {
             Self::Evict(page) | Self::WritebackProtect(page) => page,
@@ -167,8 +184,11 @@ impl CacheMappingEvent {
 /// Completion state returned by the sole mapping owner for a cached file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheMappingResult {
+    /// All mappings were removed and their TLB obligations were completed.
     Retired,
+    /// Writable mappings were protected for a subsequent writeback.
     Protected,
+    /// The mapping owner could not complete the operation immediately.
     Busy,
     /// The PTE was unpublished but its TLB obligation is not acknowledged yet.
     Quarantined,
@@ -184,8 +204,16 @@ pub enum CacheMappingResult {
 /// for metrics, retry policy, and invariant auditing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachePageoutDeferred {
-    Writeback(VfsError),
-    Eviction(VfsError),
+    /// Writing back a dirty candidate failed, so reclamation was deferred.
+    Writeback(
+        /// Underlying writeback error.
+        VfsError,
+    ),
+    /// Mapping eviction of a clean candidate was deferred.
+    Eviction(
+        /// Underlying eviction error.
+        VfsError,
+    ),
 }
 
 /// Result of one bounded, best-effort pageout request.
@@ -210,10 +238,12 @@ impl CachePageoutResult {
         }
     }
 
+    /// Returns the number of pages successfully reclaimed by this request.
     pub const fn reclaimed(self) -> usize {
         self.reclaimed
     }
 
+    /// Returns the reason reclamation stopped early, if any candidate was deferred.
     pub const fn deferred_reason(self) -> Option<CachePageoutDeferred> {
         self.deferred
     }
@@ -233,6 +263,10 @@ struct InvalidateCleanOutcome {
 /// serialization guard may remain held so buffered I/O cannot republish stale
 /// cache contents before the event either commits or rolls back.
 pub trait CacheMappingEndpoint: Send + Sync {
+    /// Applies `event` to the reverse mappings owned by this endpoint.
+    ///
+    /// The cache invokes this method without holding page-cache, cached-I/O, or
+    /// endpoint-publication locks. Implementations must not perform cached I/O.
     fn publish(&self, event: CacheMappingEvent) -> CacheMappingResult;
 }
 
@@ -249,10 +283,28 @@ pub struct CachedPagePin {
 }
 
 impl CachedPagePin {
+    fn new(
+        shared: Arc<CachedFileShared>,
+        page_number: u32,
+        paddr: usize,
+        backing: CachedPageBacking,
+    ) -> Self {
+        #[cfg(feature = "vfs")]
+        shared.active_pins.fetch_add(1, Ordering::SeqCst);
+        Self {
+            shared,
+            page_number,
+            paddr,
+            backing,
+        }
+    }
+
+    /// Returns the physical address of the pinned frame.
     pub const fn paddr(&self) -> usize {
         self.paddr
     }
 
+    /// Returns an independently retained backing handle for this page's bytes.
     pub fn backing(&self) -> CachedPageBacking {
         self.backing.clone()
     }
@@ -260,29 +312,34 @@ impl CachedPagePin {
 
 impl Drop for CachedPagePin {
     fn drop(&mut self) {
-        let mut cache = self.shared.page_cache.lock();
-        let Some(mut page) = cache.get_mut(&self.page_number) else {
-            // Reclaim/truncate must reject pinned entries, so disappearance is
-            // an ownership protocol violation.  The underlying frame cannot be
-            // repaired here because its cache owner is already unknown.
-            warn!(
-                "pinned cached page {} disappeared before pin release",
-                self.page_number
-            );
-            return;
-        };
-        if !page.matches_backing(&self.backing) {
-            warn!(
-                "cached page identity changed before pin release for page {}",
-                self.page_number
-            );
-            return;
+        {
+            let mut cache = self.shared.page_cache.lock();
+            if let Some(mut page) = cache.get_mut(&self.page_number) {
+                if !page.matches_backing(&self.backing) {
+                    warn!(
+                        "cached page identity changed before pin release for page {}",
+                        self.page_number
+                    );
+                } else if page.pins == 0 {
+                    warn!("cached page pin underflow for page {}", self.page_number);
+                } else {
+                    page.pins -= 1;
+                }
+            } else {
+                // Reclaim/truncate must reject pinned entries, so disappearance is
+                // an ownership protocol violation.  The underlying frame cannot be
+                // repaired here because its cache owner is already unknown.
+                warn!(
+                    "pinned cached page {} disappeared before pin release",
+                    self.page_number
+                );
+            }
         }
-        if page.pins == 0 {
-            warn!("cached page pin underflow for page {}", self.page_number);
-            return;
+        #[cfg(feature = "vfs")]
+        {
+            let prev = self.shared.active_pins.fetch_sub(1, Ordering::SeqCst);
+            debug_assert!(prev > 0);
         }
-        page.pins -= 1;
     }
 }
 
@@ -322,12 +379,26 @@ struct CachedFileShared {
     backing: Option<FileNode>,
     #[cfg(feature = "vfs")]
     filesystem_id: Option<FilesystemId>,
+    #[cfg(feature = "vfs")]
+    inode_key: Option<CachedFileKey>,
     len: AtomicU64,
     /// Generation of mapping-changing file operations (truncate, hole punch,
     /// collapse/insert).  File-backed VMAs snapshot this value so stale page
     /// objects cannot be mistaken for the current file view.
     mapping_epoch: AtomicU64,
     mapping_update_in_progress: AtomicBool,
+    /// Directory link count reached zero; writeback remains allowed while open
+    /// handles exist, and dirty pages are discarded once the last owner leaves.
+    #[cfg(feature = "vfs")]
+    zero_link: AtomicBool,
+    /// Number of external cache owners (cached dentries and open/mapped handles),
+    /// excluding `GLOBAL_CACHED_FILES` and transient writeback snapshots.
+    #[cfg(feature = "vfs")]
+    active_owners: AtomicUsize,
+    /// Number of live `CachedPagePin` guards so immediate zero-link retirement
+    /// never turns `CachedPagePin::drop` into the final backing-inode drop.
+    #[cfg(feature = "vfs")]
+    active_pins: AtomicUsize,
     unlinked: AtomicBool,
     #[cfg(feature = "vfs")]
     retired: AtomicBool,
@@ -342,6 +413,7 @@ impl CachedFileShared {
         len: u64,
         backing: FileNode,
         #[cfg(feature = "vfs")] filesystem_id: FilesystemId,
+        #[cfg(feature = "vfs")] inode_key: Option<CachedFileKey>,
     ) -> Self {
         Self {
             identity: CachedFileIdentity::allocate(),
@@ -355,9 +427,17 @@ impl CachedFileShared {
             backing: Some(backing),
             #[cfg(feature = "vfs")]
             filesystem_id: Some(filesystem_id),
+            #[cfg(feature = "vfs")]
+            inode_key,
             len: AtomicU64::new(len),
             mapping_epoch: AtomicU64::new(0),
             mapping_update_in_progress: AtomicBool::new(false),
+            #[cfg(feature = "vfs")]
+            zero_link: AtomicBool::new(false),
+            #[cfg(feature = "vfs")]
+            active_owners: AtomicUsize::new(0),
+            #[cfg(feature = "vfs")]
+            active_pins: AtomicUsize::new(0),
             unlinked: AtomicBool::new(false),
             #[cfg(feature = "vfs")]
             retired: AtomicBool::new(false),
@@ -381,9 +461,17 @@ impl CachedFileShared {
             backing: None,
             #[cfg(feature = "vfs")]
             filesystem_id: None,
+            #[cfg(feature = "vfs")]
+            inode_key: None,
             len: AtomicU64::new(len),
             mapping_epoch: AtomicU64::new(0),
             mapping_update_in_progress: AtomicBool::new(false),
+            #[cfg(feature = "vfs")]
+            zero_link: AtomicBool::new(false),
+            #[cfg(feature = "vfs")]
+            active_owners: AtomicUsize::new(0),
+            #[cfg(feature = "vfs")]
+            active_pins: AtomicUsize::new(0),
             unlinked: AtomicBool::new(false),
             #[cfg(feature = "vfs")]
             retired: AtomicBool::new(false),
@@ -529,8 +617,33 @@ impl CachedFileShared {
         )
     }
 
-    #[cfg(all(feature = "native-block", feature = "vfs"))]
-    fn mark_unlinked(&self) {
+    #[cfg(feature = "vfs")]
+    pub(super) fn mark_zero_link(&self) {
+        self.zero_link.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns whether no external owner, page pin, or raw backing-node clone
+    /// remains on an unlinked inode. If a raw `FileNode` clone or `CachedPagePin`
+    /// outlives the final `CachedFileOwner`, reclamation defers until the next
+    /// `prune_cached_files()` pass or mount retirement.
+    #[cfg(feature = "vfs")]
+    pub(super) fn is_closed_zero_link(&self) -> bool {
+        self.zero_link.load(Ordering::SeqCst)
+            && self.active_owners.load(Ordering::SeqCst) == 0
+            && self.active_pins.load(Ordering::SeqCst) == 0
+            && self
+                .backing
+                .as_ref()
+                .is_none_or(|file| Arc::strong_count(file.inner()) == 1)
+    }
+
+    #[cfg(feature = "vfs")]
+    fn is_unlinked(&self) -> bool {
+        self.unlinked.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "vfs")]
+    pub(super) fn mark_unlinked(&self) {
         // Serialize publication with the worker's final lifecycle check and
         // backing I/O. Once this returns, no writeback that observed the old
         // inode registration can still begin or remain in flight.
@@ -603,11 +716,55 @@ impl core::ops::Deref for CachedFile {
     }
 }
 
+/// RAII external owner lease for [`CachedFileShared`] (dentries and open/mapped handles).
+///
+/// Releasing the final external owner on a zero-link file retires it from
+/// `GLOBAL_CACHED_FILES` immediately so dirty pages are discarded and backing
+/// ext4 blocks are reaped without waiting for background writeback.
+struct CachedFileOwner(Arc<CachedFileShared>);
+
+impl CachedFileOwner {
+    fn acquire(shared: Arc<CachedFileShared>) -> Self {
+        #[cfg(feature = "vfs")]
+        shared.active_owners.fetch_add(1, Ordering::SeqCst);
+        Self(shared)
+    }
+}
+
+impl Clone for CachedFileOwner {
+    fn clone(&self) -> Self {
+        #[cfg(feature = "vfs")]
+        self.0.active_owners.fetch_add(1, Ordering::SeqCst);
+        Self(self.0.clone())
+    }
+}
+
+impl Deref for CachedFileOwner {
+    type Target = Arc<CachedFileShared>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for CachedFileOwner {
+    fn drop(&mut self) {
+        #[cfg(feature = "vfs")]
+        {
+            let prev = self.0.active_owners.fetch_sub(1, Ordering::SeqCst);
+            debug_assert!(prev > 0);
+            if prev == 1 && self.0.is_closed_zero_link() {
+                reclaim::reclaim_closed_zero_link(&self.0);
+            }
+        }
+    }
+}
+
 /// Buffered I/O and mapping state associated with a regular inode.
 #[derive(Clone)]
 pub struct CacheIo {
     file: FileNode,
-    shared: Arc<CachedFileShared>,
+    shared: CachedFileOwner,
     readahead: Arc<Mutex<ReadAheadState>>,
     resident_resize: Option<Arc<ResidentResize>>,
 }
@@ -660,19 +817,20 @@ impl ResidentPages {
     pub fn bind(&self, file: FileNode) -> CacheIo {
         CacheIo {
             file,
-            shared: self.shared.clone(),
+            shared: CachedFileOwner::acquire(self.shared.clone()),
             readahead: Arc::new(Mutex::new(ReadAheadState::new())),
             resident_resize: Some(self.resize.clone()),
         }
     }
 }
 
+#[derive(Clone)]
 enum FileUserData {
-    Strong(Arc<CachedFileShared>),
+    Strong(CachedFileOwner),
 }
 
 impl FileUserData {
-    pub fn get(&self) -> Arc<CachedFileShared> {
+    pub fn get(&self) -> CachedFileOwner {
         match self {
             FileUserData::Strong(strong) => strong.clone(),
         }
@@ -699,8 +857,11 @@ impl CachedFile {
         };
         if let Some(shared) = existing {
             #[cfg(feature = "vfs")]
-            if shared.retired.swap(false, Ordering::AcqRel) {
-                reclaim::register_cached_file(&shared);
+            {
+                debug_assert!(!shared.is_unlinked());
+                if shared.retired.swap(false, Ordering::AcqRel) {
+                    reclaim::register_cached_file(&shared);
+                }
             }
             return Ok(Self::disk(location, file, shared));
         }
@@ -715,13 +876,15 @@ impl CachedFile {
             file.clone(),
             #[cfg(feature = "vfs")]
             filesystem_id,
+            #[cfg(feature = "vfs")]
+            inode_key,
         ));
         let (created, owner_created) = if let Some(key) = inode_key {
             publish_inode_cached_file(key, candidate)
         } else {
-            (candidate, true)
+            (CachedFileOwner::acquire(candidate), true)
         };
-        let user_data = FileUserData::Strong(created.clone());
+        let mut pending_user_data = Some(FileUserData::Strong(created.clone()));
 
         let shared = {
             let mut guard = location.user_data();
@@ -732,14 +895,31 @@ impl CachedFile {
             {
                 shared
             } else {
-                guard.insert(user_data);
-                created
+                guard.insert(pending_user_data.take().unwrap());
+                created.clone()
             }
         };
+        // Drop any unused owner handles strictly outside the user_data spinlock.
+        drop(pending_user_data);
+        drop(created);
+
+        // If the inode already reached zero links with no other backend inode
+        // references before publication into CACHED_FILE_BY_INODE, mark it
+        // after publication so closing the final owner reclaims it immediately.
+        #[cfg(feature = "vfs")]
+        if owner_created
+            && let Some((_, inode)) = inode_key
+            && location.filesystem().is_sole_unlinked_inode(inode)
+        {
+            shared.mark_zero_link();
+        }
 
         #[cfg(feature = "vfs")]
-        if owner_created || shared.retired.swap(false, Ordering::AcqRel) {
-            reclaim::register_cached_file(&shared);
+        {
+            debug_assert!(!shared.is_unlinked());
+            if owner_created || shared.retired.swap(false, Ordering::AcqRel) {
+                reclaim::register_cached_file(&shared);
+            }
         }
         #[cfg(not(feature = "vfs"))]
         let _ = owner_created;
@@ -747,7 +927,7 @@ impl CachedFile {
         Ok(Self::disk(location, file, shared))
     }
 
-    fn disk(location: Location, file: FileNode, shared: Arc<CachedFileShared>) -> Self {
+    fn disk(location: Location, file: FileNode, shared: CachedFileOwner) -> Self {
         Self {
             location,
             io: CacheIo {
@@ -972,6 +1152,13 @@ impl CacheIo {
         first_error.map_or(Ok(InvalidateCleanOutcome { invalidated, busy }), Err)
     }
 
+    /// Invalidates clean, unpinned pages in the half-open range `[start_pn, end_pn)`.
+    ///
+    /// In-memory files keep their pages because the page cache is their backing
+    /// store. Returns the number of pages retired. Candidates already retired
+    /// remain invalidated if a later candidate is dirty, pinned, or refused by
+    /// the mapping endpoint; the encountered conflict is reported as
+    /// [`VfsError::ResourceBusy`] or [`VfsError::BadState`].
     pub fn invalidate_clean_pages(&self, start_pn: u32, end_pn: u32) -> VfsResult<usize> {
         let outcome = self.invalidate_clean_pages_inner(start_pn, end_pn)?;
         if outcome.busy {
@@ -1212,12 +1399,12 @@ impl CacheIo {
         let mut page = cache.get_mut(&pn).ok_or(VfsError::BadState)?;
         let paddr = page.paddr()?;
         page.pins = page.pins.checked_add(1).ok_or(VfsError::ValueOverflow)?;
-        Ok(CachedPagePin {
-            shared: self.shared.clone(),
-            page_number: pn,
+        Ok(CachedPagePin::new(
+            Arc::clone(&self.shared),
+            pn,
             paddr,
-            backing: page.backing(),
-        })
+            page.backing(),
+        ))
     }
 
     fn pin_cached_page_if_present(&self, pn: u32) -> VfsResult<Option<CachedPagePin>> {
@@ -1227,12 +1414,12 @@ impl CacheIo {
         };
         let paddr = page.paddr()?;
         page.pins = page.pins.checked_add(1).ok_or(VfsError::ValueOverflow)?;
-        Ok(Some(CachedPagePin {
-            shared: self.shared.clone(),
-            page_number: pn,
+        Ok(Some(CachedPagePin::new(
+            Arc::clone(&self.shared),
+            pn,
             paddr,
-            backing: page.backing(),
-        }))
+            page.backing(),
+        )))
     }
 
     fn write_at_locked(
@@ -1351,6 +1538,10 @@ impl CacheIo {
         Ok((written, end))
     }
 
+    /// Writes back all dirty pages and flushes the backing file.
+    ///
+    /// Returns the page numbers included in the writeback round. In-memory files
+    /// perform no I/O and return an empty vector.
     pub fn writeback(&self) -> VfsResult<alloc::vec::Vec<u32>> {
         if self.in_memory() {
             return Ok(alloc::vec::Vec::new());
@@ -1358,6 +1549,9 @@ impl CacheIo {
         self.shared.writeback()
     }
 
+    /// Writes back the dirty pages named by `pns` and flushes the backing file.
+    ///
+    /// In-memory files perform no I/O and return `Ok(())`.
     pub fn writeback_pages(&self, pns: &[u32]) -> VfsResult<()> {
         if self.in_memory() {
             return Ok(());
@@ -1365,6 +1559,7 @@ impl CacheIo {
         self.shared.writeback_pages(pns)
     }
 
+    /// Returns the cached pages in `[start_pn, end_pn)` that are currently dirty.
     pub fn dirty_pages_in_range(
         &self,
         start_pn: u32,
@@ -1377,6 +1572,7 @@ impl CacheIo {
         Ok(pages)
     }
 
+    /// Marks the named pages clean and advances their dirty generations.
     pub fn clear_dirty_pages(&self, pns: &[u32]) {
         let _io = self.shared.io_lock.lock();
         let mut guard = self.shared.page_cache.lock();
@@ -1400,15 +1596,23 @@ impl CacheIo {
 fn publish_inode_cached_file(
     key: CachedFileKey,
     candidate: Arc<CachedFileShared>,
-) -> (Arc<CachedFileShared>, bool) {
-    let mut cache = CACHED_FILE_BY_INODE.lock();
-    match cache.get(&key).and_then(Weak::upgrade) {
-        Some(shared) => (shared, false),
-        None => {
-            cache.insert(key, Arc::downgrade(&candidate));
-            (candidate, true)
+) -> (CachedFileOwner, bool) {
+    let mut candidate = Some(candidate);
+    let result = {
+        let mut cache = CACHED_FILE_BY_INODE.lock();
+        match cache.get(&key).and_then(Weak::upgrade) {
+            Some(shared) => (CachedFileOwner::acquire(shared), false),
+            None => {
+                let inserted = candidate.take().unwrap();
+                cache.insert(key, Arc::downgrade(&inserted));
+                (CachedFileOwner::acquire(inserted), true)
+            }
         }
-    }
+    };
+    // Drop any losing candidate strictly outside CACHED_FILE_BY_INODE so its
+    // backing FileNode drop cannot invert Ext4State -> CACHED_FILE_BY_INODE.
+    drop(candidate);
+    result
 }
 
 /// Retires the reclaim ownership after the last mount and open file leave.
@@ -1431,6 +1635,27 @@ pub(crate) fn retire_filesystem_cache(id: FilesystemId) -> VfsResult<()> {
         }
     }
     first_error.map_or(Ok(()), Err)
+}
+
+#[cfg(feature = "native-block")]
+pub(crate) fn mark_cached_file_unlinked(id: FilesystemId, inode: InodeId) {
+    #[cfg(not(feature = "vfs"))]
+    {
+        let _ = (id, inode);
+    }
+    #[cfg(feature = "vfs")]
+    {
+        let cached = CACHED_FILE_BY_INODE
+            .lock()
+            .get(&(id, inode))
+            .and_then(Weak::upgrade);
+        if let Some(cached) = cached {
+            cached.mark_zero_link();
+            if cached.is_closed_zero_link() {
+                reclaim::reclaim_closed_zero_link(&cached);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "native-block")]
@@ -1487,6 +1712,10 @@ impl CacheHost for PageCacheHost {
 
     fn retire_filesystem(&self, id: FilesystemId) -> VfsResult<()> {
         retire_filesystem_cache(id)
+    }
+
+    fn mark_inode_unlinked(&self, id: FilesystemId, inode: InodeId) {
+        mark_cached_file_unlinked(id, inode);
     }
 
     fn forget_inode(&self, id: FilesystemId, inode: InodeId) {

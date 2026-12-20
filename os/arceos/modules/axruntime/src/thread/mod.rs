@@ -59,14 +59,12 @@ use address_space::{
     release_current_active_address_space, runtime_address_space_membarrier_state,
     update_runtime_address_space_membarrier_state,
 };
-#[cfg(feature = "uspace")]
-use bootstrap::current_cpu_remote;
 #[cfg(kernel_tls)]
 pub(crate) use bootstrap::initialize_early_bootstrap_tls;
 #[cfg(test)]
 use bootstrap::{IdleEntryAction, idle_entry_action};
 pub(crate) use bootstrap::{
-    PublishedCpuOnline, initialize_primary, publish_current_cpu_online,
+    PublishedCpuOnline, current_cpu_remote, initialize_primary, publish_current_cpu_online,
     start_current_ktimer_service, start_deferred_task_work_service,
 };
 use bootstrap::{
@@ -159,6 +157,21 @@ pub fn replace_current_user_fp_state(
 ) -> Result<(), TaskError> {
     context::replace_current_user_fp_state(state)
 }
+
+/// Captures the current AArch64 task's live user FPSIMD image.
+#[cfg(all(target_arch = "aarch64", feature = "fp-simd", feature = "uspace"))]
+pub fn capture_current_user_fp_state() -> Result<ax_hal::cpu::registers::FpState, TaskError> {
+    context::capture_current_user_fp_state()
+}
+
+/// Replaces the current AArch64 task's user FPSIMD image and hardware registers.
+#[cfg(all(target_arch = "aarch64", feature = "fp-simd", feature = "uspace"))]
+pub fn replace_current_user_fp_state(
+    state: ax_hal::cpu::registers::FpState,
+) -> Result<(), TaskError> {
+    context::replace_current_user_fp_state(state)
+}
+
 #[cfg(all(feature = "qperf-metrics", any(feature = "ipi", feature = "wake-ipi")))]
 pub(crate) use scheduler_events::{record_scheduler_ipi_consume, record_scheduler_ipi_send};
 pub use spawn::{UserContextOptions, builder, exit_current, prepare_user_thread};

@@ -8,7 +8,7 @@ use super::{
 };
 
 fn write_case(root: &Path, name: &str) {
-    let cases = root.join("nixos-tests/starryos/cases");
+    let cases = root.join("test-suit/starryos/nixos/cases");
     fs::create_dir_all(&cases).unwrap();
     fs::write(cases.join(format!("{name}.nix")), "{ kind = \"boot\"; }\n").unwrap();
 }
@@ -67,7 +67,8 @@ fn listing_rejects_illegal_stems() {
     let root = tempdir().unwrap();
     write_case(root.path(), "boot");
     fs::write(
-        root.path().join("nixos-tests/starryos/cases/Default.nix"),
+        root.path()
+            .join("test-suit/starryos/nixos/cases/Default.nix"),
         "{ kind = \"boot\"; }\n",
     )
     .unwrap();

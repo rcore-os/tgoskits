@@ -21,17 +21,16 @@ manifest 使用 `schema_version = 3`，声明 `phase`、`group` 和非空 `check
 | --- | --- |
 | `id`、`name`、`command` | 必填且非空；`id` 在整个目录载入结果中唯一，`name` 用于显示 |
 | `default_runner`、`runner` | 文件默认 profile 和单项覆盖；省略时使用 `ubuntu-base` |
+| `[defaults]` | 可选的清单级默认字段表，自动合入每条 `[[check]]` 并允许单项覆盖 |
 | `group` | 可选的单项覆盖，覆盖清单级分组；共享 `benchmarks.toml` 用它区分 `AxVisor` 与 `Starry Apps` 的 bench case 和结果矩阵 |
-| `impact_targets`、`impact_packages` | 声明平台或软件包影响；非 Workspace 的 OS 测试必须至少声明一类 |
-| `pull_request_command` | 非全量 PR 选择时替换普通命令，不影响 push 的命令 |
-| `fetch_depth` | 非负深度或 `full`；默认 `1` |
+| `impact_targets`、`impact_packages`、`impact_paths` | 声明平台、软件包或仓库相对路径影响；非 Workspace 的 OS 测试必须至少声明一类 |
+| `pull_request_command` | PR 或同仓普通分支 push 的影响分析为非全量时，完整替换普通命令；`dev`、`main`、tag、手动运行及全量回退不使用此覆盖 |
+| `fetch_depth` | 默认 `1`，可用非负深度、`full` 或 `incremental`。`incremental` 使用主 CI 的 `CI_INCREMENTAL_FETCH_DEPTH` |
 | `timeout_minutes` | 整个 job 的正整数超时；默认 `360` |
 | `cache_key` | 默认空；自托管行不允许非空值 |
-| `upload_xtask_bin_artifact`、`download_xtask_bin_artifact` | 任务工具 producer/consumer，单项不能同时启用两者 |
+| `upload_xtask_bin_artifact`、`download_xtask_bin_artifact` | 任务工具 producer/consumer，单项不能同时启用两者；消费行通过 `cargo` shim 与 `XTASK_BIN` 自动复用预构建二进制 |
 | `xtask_bin_artifact_name` | 默认 `tg-xtask-bin`，消费者必须匹配 producer |
-| `container_preflight` | `none`、`qemu-user` 或 `full`，省略时按环境推导 |
-| `node_version` | 默认空；非空时（如 `24`）矩阵在执行命令前用官方 `actions/setup-node` 安装该 Node 版本，供命令内 npm 使用 |
-| `requires_mkimage` | 布尔值，默认 `false`；为 `true` 时预检必须让 `mkimage` 和 `dtc` 可用（分别由 `u-boot-tools` 与 `device-tree-compiler` 提供） |
+| `node_version` | 默认空；非空时（如 `24`）在非容器宿主上用 `actions/setup-node` 安装该 Node 版本，供命令内 npm 使用 |
 | `events`、`enable_boolean_input` | 满足声明事件或启用布尔输入时选中，用于定时/手动检查 |
 | `required_base_branch` | 仅匹配指向指定 base 的 PR |
 | `wifi_secrets`、`apk_region` | Wi-Fi 凭据开关和 APK 区域环境值 |
@@ -55,6 +54,8 @@ arch = "x86_64"
 ```
 
 `kind` 必须属于 `ci_suite.py` 的 `SUPPORTED_SUITE_KINDS`。QEMU 注册要求 `arch`，board 注册要求 `board`；`cases` 可以限制覆盖的 case。注册用于把套件路径映射到已有运行能力，不只是给 Actions 增加一个标签。
+
+位于 `apps/axvisor/<组>/` 下、仅由人工发起的用例，可以在用例目录放置 `ci.toml`，内容为 `mode = "manual"`。该声明覆盖目录内的配置和用例文件。CI 优先按已有登记选择任务，只有未命中任何登记的路径才使用这项声明。手工运行仍使用原来的 AxVisor app 入口。
 
 Starry 的性能应用通过 `cargo xtask starry app ...` 运行，使用单独的 `starry-app-qemu` 和 `starry-app-board` 注册。此时 `cases` 填写相对 `benchmarks/starry` 的用例目录（例如 `block-rw-bench`、`qemu/ltp-hackbench`），命中该目录的 PR 改动会路由到注册它的性能 check；这些 check 只由基准工作流的定时或手动入口运行，PR 上解析为仅静态检查。
 

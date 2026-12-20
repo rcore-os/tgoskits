@@ -11,6 +11,11 @@ impl Ext4FileSystem {
         self.sync_filesystem_with_observer(block_dev, &mut observer)
     }
 
+    /// Flushes metadata caches, commits any pending journal transaction, and
+    /// flushes the device when no transaction is pending.
+    ///
+    /// The supplied observer is reserved for sync progress reporting; the
+    /// current implementation does not emit sync events.
     pub fn sync_filesystem_with_observer<B: BlockIo, O: crate::runtime::Observer>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
@@ -41,6 +46,13 @@ impl Ext4FileSystem {
         self.umount_with_observer(block_dev, &mut observer)
     }
 
+    /// Flushes metadata, commits pending journal work, and unmounts the
+    /// filesystem while emitting lifecycle events.
+    ///
+    /// Returns immediately without events when already unmounted, and returns a
+    /// busy error when the legacy orphan list is non-empty. Once clean
+    /// superblock publication begins, the mount is terminal even if that write
+    /// reports an error.
     pub fn umount_with_observer<B: BlockIo, O: crate::runtime::Observer>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
@@ -68,7 +80,7 @@ impl Ext4FileSystem {
         // terminal, even if the device reports an uncertain write failure.
         self.mounted = false;
         let clean = clean_superblock(self.superblock);
-        if let Err(error) = write_clean_superblock(block_dev, &clean) {
+        if let Err(error) = write_superblock_home(block_dev, &clean) {
             self.mmp.mark_failed(error);
             return Err(error);
         }
@@ -92,6 +104,11 @@ impl Ext4FileSystem {
         observer.event(Event::Mount(MountEvent::Unmounted));
     }
 
+    /// Writes all dirty block-group descriptors back to the group descriptor
+    /// table with updated checksums.
+    ///
+    /// Returns a corrupted-metadata error if the dirty bitmap does not match
+    /// the loaded descriptor count; I/O and checksum failures propagate.
     pub fn sync_group_descriptors<B: BlockIo>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
@@ -181,6 +198,11 @@ impl Ext4FileSystem {
         Ok(())
     }
 
+    /// Recomputes aggregate free counts, updates the checksum, and writes the
+    /// superblock to the device.
+    ///
+    /// Errors from checksum calculation or device writes are returned, and a
+    /// failed write leaves the superblock marked dirty.
     pub fn sync_superblock<B: BlockIo>(&mut self, block_dev: &mut Jbd2Dev<B>) -> Ext4Result<()> {
         // Recompute free-space counters from group descriptors before writing
         // the superblock so the persisted totals match the flushed metadata.
@@ -228,13 +250,17 @@ pub(crate) fn clean_superblock(mut superblock: Ext4Superblock) -> Ext4Superblock
     superblock
 }
 
-/// Publishes only after every journal transaction has checkpointed. Preserve
-/// the rest of the filesystem block around the 1024-byte primary superblock.
-pub(crate) fn write_clean_superblock<B: BlockIo>(
+/// Writes `superblock` directly to its home location with FUA, bypassing the
+/// journal. It refuses while the journal still owns any transaction, edit or
+/// reservation, so it serves both state changes that must bracket the log:
+/// setting `RECOVER` before the journal holds anything to replay, and clearing
+/// it after every transaction has checkpointed. Preserve the rest of the
+/// filesystem block around the 1024-byte primary superblock.
+pub(crate) fn write_superblock_home<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     superblock: &Ext4Superblock,
 ) -> Ext4Result<()> {
-    device.ensure_clean_publication_ready()?;
+    device.ensure_superblock_home_ready()?;
     let block_size = device.block_size() as usize;
     let offset = Ext4Superblock::SUPERBLOCK_OFFSET as usize;
     let block = AbsoluteBN::new((offset / block_size) as u64);
@@ -243,7 +269,7 @@ pub(crate) fn write_clean_superblock<B: BlockIo>(
         .checked_add(Ext4Superblock::SUPERBLOCK_SIZE)
         .ok_or_else(Ext4Error::overflow)?;
     if end > block_size {
-        return Err(Ext4Error::bad_superblock().with_operation("unmount:superblock_geometry"));
+        return Err(Ext4Error::bad_superblock().with_operation("superblock:home_geometry"));
     }
     let mut bytes = Vec::new();
     bytes
@@ -255,6 +281,10 @@ pub(crate) fn write_clean_superblock<B: BlockIo>(
     device.write_blocks_durable(&bytes, block, 1)
 }
 
+/// Unmounts a filesystem, consuming it regardless of whether cleanup succeeds.
+///
+/// Returns the first error encountered while checking orphans, synchronizing,
+/// committing the journal, or publishing the clean superblock.
 pub fn umount<B: BlockIo>(fs: Ext4FileSystem, block_dev: &mut Jbd2Dev<B>) -> Ext4Result<()> {
     let mut f = fs;
     f.umount(block_dev)?;

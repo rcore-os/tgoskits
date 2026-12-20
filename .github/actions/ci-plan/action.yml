@@ -22,6 +22,10 @@ inputs:
     description: Pull request base branch, when applicable.
     required: false
     default: ''
+  git-ref:
+    description: Full Git ref used to distinguish topic pushes from mainline and tags.
+    required: false
+    default: ''
   since-ref:
     description: Revision used for incremental impact analysis.
     required: false
@@ -104,6 +108,7 @@ runs:
         EVENT_NAME: ${{ inputs.event-name }}
         HEAD_REPOSITORY: ${{ inputs.head-repository }}
         BASE_REF: ${{ inputs.base-ref }}
+        GIT_REF: ${{ inputs.git-ref }}
         SINCE_REF: ${{ inputs.since-ref }}
         BOOLEAN_INPUTS: ${{ inputs.boolean-inputs }}
         STARRY_APPS: ${{ inputs.starry-apps }}
@@ -122,6 +127,9 @@ runs:
         fi
         if [[ -n "$BASE_REF" ]]; then
           args+=(--base-ref "$BASE_REF")
+        fi
+        if [[ -n "$GIT_REF" ]]; then
+          args+=(--git-ref "$GIT_REF")
         fi
         if [[ -n "$SINCE_REF" ]]; then
           args+=(--since-ref "$SINCE_REF")

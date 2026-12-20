@@ -35,13 +35,15 @@ use drm_kapi::{
     types::{WaitQueueEntry, WaitQueueHead},
     wait::{PollTable, add_wait_queue, remove_wait_queue},
 };
-use linux_raw_sys::general::{CAP_PERFMON, CAP_SYS_ADMIN, O_CLOEXEC, O_NONBLOCK};
+use linux_raw_sys::general::{
+    ANON_INODE_FS_MAGIC, CAP_PERFMON, CAP_SYS_ADMIN, DMA_BUF_MAGIC, O_CLOEXEC, O_NONBLOCK,
+};
 
 use crate::{
     StarryError, StarryResult,
     file::{
-        FileDescriptor, FileDescriptorReservation, FileLike, IoDst, IoSrc, Kstat, current_fd_table,
-        dma_buf_seek, get_file_like,
+        FileDescriptor, FileDescriptorReservation, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity,
+        current_fd_table, dma_buf_seek, get_file_like,
     },
     mm::SharedMapping,
     sync::Mutex,
@@ -419,6 +421,21 @@ impl WaitEntryOwner {
 }
 
 impl FileLike for KapiFile {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        let raw = self.raw();
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: KapiFile owns the installed LinuxKpiFile reference until drop.
+        let is_dma_buf =
+            unsafe { kdrm_core::drm_dma_buf_upstream::drm_dma_buf_from_file(raw) }.is_some();
+        Some(StatfsIdentity::Pseudo(if is_dma_buf {
+            DMA_BUF_MAGIC
+        } else {
+            ANON_INODE_FS_MAGIC
+        }))
+    }
+
     fn seek(&self, pos: ax_io::SeekFrom) -> StarryResult<u64> {
         let raw = self.raw();
         if raw.is_null() {

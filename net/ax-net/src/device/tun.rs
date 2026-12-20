@@ -117,6 +117,7 @@ impl TunShared {
         Self::new(name, 0)
     }
 
+    /// Returns the interface name shared by the router device and TUN file.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -149,18 +150,23 @@ impl TunShared {
         *self.attach.lock_irqsave() = AttachState::Dying;
     }
 
+    /// Returns whether a TUN file currently owns this interface's queue.
     pub fn is_attached(&self) -> bool {
         *self.attach.lock_irqsave() == AttachState::Attached
     }
 
+    /// Returns whether the interface has entered the terminal dying state.
     pub fn is_dying(&self) -> bool {
         *self.attach.lock_irqsave() == AttachState::Dying
     }
 
+    /// Returns whether the interface remains registered after its last close
+    /// (`IFF_PERSIST`).
     pub fn is_persistent(&self) -> bool {
         self.persist.load(Ordering::Acquire)
     }
 
+    /// Updates whether the interface remains registered after its last close.
     pub fn set_persist(&self, persist: bool) {
         self.persist.store(persist, Ordering::Release);
     }
@@ -201,6 +207,7 @@ impl TunShared {
         self.tx.pop_front()
     }
 
+    /// Returns whether at least one routed frame is queued for `read(2)`.
     pub fn has_tx(&self) -> bool {
         !self.tx.is_empty()
     }

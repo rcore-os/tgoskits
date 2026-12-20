@@ -8,7 +8,7 @@ use super::clone::{CloneArgs, CloneFlags};
 use crate::{
     StarryError, StarryResult,
     file::{ResolveAtResult, resolve_fd},
-    mm::{vm_load, vm_read_slice},
+    mm::{check_access, vm_load, vm_read_slice},
 };
 
 /// Structure passed to clone3() system call.
@@ -63,14 +63,13 @@ impl TryFrom<Clone3Args> for CloneArgs {
             return Err(StarryError::InvalidInput);
         }
 
-        let stack = if args.stack > 0 {
-            if args.stack_size > 0 {
-                (args.stack + args.stack_size) as usize
-            } else {
-                args.stack as usize
+        let stack = match (args.stack as usize, args.stack_size as usize) {
+            (0, 0) => 0,
+            (0, _) | (_, 0) => return Err(StarryError::InvalidInput),
+            (base, size) => {
+                check_access(base, size).map_err(|_| StarryError::InvalidInput)?;
+                base + size
             }
-        } else {
-            0
         };
 
         Ok(CloneArgs {

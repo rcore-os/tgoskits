@@ -1,13 +1,22 @@
+use ::alloc::collections::BTreeSet;
+
 use super::{mkfs::read_superblock, *};
 
+/// Options controlling how an ext4 filesystem is mounted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MountOptions {
+    /// Disallow ordinary filesystem mutations and MMP ownership acquisition.
+    /// Explicitly enabled journal replay may still write recovery data.
     pub readonly: bool,
+    /// Replay a pending journal before exposing filesystem metadata.
     pub replay_journal: bool,
+    /// Track metadata system zones and reject mappings into them.
     pub block_validity: bool,
 }
 
 impl MountOptions {
+    /// Returns default read-write options with journal replay and block
+    /// validity enabled.
     pub const fn read_write() -> Self {
         Self {
             readonly: false,
@@ -16,6 +25,8 @@ impl MountOptions {
         }
     }
 
+    /// Returns read-only options that skip journal replay while retaining block
+    /// validity checks.
     pub const fn read_only_no_journal_replay() -> Self {
         Self {
             readonly: true,
@@ -24,6 +35,8 @@ impl MountOptions {
         }
     }
 
+    /// Returns a copy of these options with block-validity tracking enabled or
+    /// disabled.
     pub const fn with_block_validity(mut self, enabled: bool) -> Self {
         self.block_validity = enabled;
         self
@@ -49,6 +62,11 @@ enum JournalBootstrap {
 }
 
 impl Ext4FileSystem {
+    /// Returns whether the on-disk superblock has the filesystem-error state bit
+    /// set.
+    ///
+    /// The superblock checksum and geometry are validated before the state bit
+    /// is inspected; read, checksum, and geometry errors are returned.
     pub fn device_has_error_state<B: BlockIo>(block_dev: &mut Jbd2Dev<B>) -> Ext4Result<bool> {
         let superblock = read_superblock(block_dev)?;
         superblock
@@ -195,9 +213,18 @@ impl Ext4FileSystem {
         self.mark_superblock_dirty();
     }
 
-    fn set_recovery_state(&mut self) {
+    /// Sets `RECOVER` and publishes it at the superblock's home location with
+    /// a Force Unit Access (FUA) write before the journal holds anything to
+    /// replay. Sent through the journal instead, the flag would reach the
+    /// home location only at the checkpoint, after the journal start and the
+    /// commit block, and a power cut between them would leave a log that
+    /// Linux wipes instead of replaying.
+    fn set_recovery_state<B: BlockIo>(&mut self, block_dev: &mut Jbd2Dev<B>) -> Ext4Result<()> {
         self.superblock.s_feature_incompat |= Ext4Superblock::EXT4_FEATURE_INCOMPAT_RECOVER;
         self.mark_superblock_dirty();
+        let mut published = self.superblock;
+        published.update_checksum();
+        super::sync::write_superblock_home(block_dev, &published)
     }
 
     fn transfer_recorded_journal_error<B: BlockIo, O: crate::runtime::Observer>(
@@ -320,17 +347,37 @@ impl Ext4FileSystem {
             return Err(Ext4Error::busy().with_operation("remount:live_orphans"));
         }
 
+        // As at unmount, RECOVER stays set until every transaction has
+        // checkpointed and the journal start is zero; only then is the clean
+        // superblock written directly. A later read-write remount can then
+        // publish RECOVER again before its first journal write.
         let previous_superblock = self.superblock;
         let previous_superblock_dirty = self.superblock_dirty;
-        self.superblock.s_state = (self.superblock.s_state & Ext4Superblock::EXT4_ERROR_FS)
-            | Ext4Superblock::EXT4_VALID_FS;
-        self.mark_superblock_dirty();
-        self.clear_recovery_state();
-        if let Err(error) = self.sync_filesystem(block_dev) {
+        let drained = self
+            .sync_filesystem(block_dev)
+            .and_then(|()| block_dev.umount_commit());
+        if let Err(error) = drained {
             self.superblock = previous_superblock;
             self.superblock_dirty = previous_superblock_dirty;
             return Err(error);
         }
+
+        // From the first attempt to write the clean superblock, this mount is
+        // terminal, as at unmount. A failed write may still have reached the
+        // medium, and a later transaction would then sit in a journal under a
+        // superblock without RECOVER. Linux does not end the mount: it
+        // finishes the remount, and the mount is read-only even though the
+        // volume was not marked clean. Here a failed remount keeps its
+        // previous options, so the mount would stay writable; ending it stops
+        // every later write instead.
+        let clean = super::sync::clean_superblock(self.superblock);
+        if let Err(error) = super::sync::write_superblock_home(block_dev, &clean) {
+            self.mounted = false;
+            self.mmp.mark_failed(error);
+            return Err(error);
+        }
+        self.superblock = clean;
+        self.superblock_dirty = false;
         Ok(())
     }
 
@@ -360,10 +407,12 @@ impl Ext4FileSystem {
         let previous_superblock_dirty = self.superblock_dirty;
         Self::dirty_for_mount(&mut self.superblock);
         self.mark_superblock_dirty();
-        if self.superblock.has_journal() {
-            self.set_recovery_state();
-        }
-        if let Err(error) = self.sync_filesystem(block_dev) {
+        let result = if self.superblock.has_journal() {
+            self.set_recovery_state(block_dev)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result.and_then(|()| self.sync_filesystem(block_dev)) {
             self.superblock = previous_superblock;
             self.superblock_dirty = previous_superblock_dirty;
             return Err(error);
@@ -388,6 +437,7 @@ impl Ext4FileSystem {
         Self::mount_with_options(block_dev, MountOptions::read_write())
     }
 
+    /// Mounts with explicit [`MountOptions`] and a no-op event observer.
     pub fn mount_with_options<B: BlockIo>(
         block_dev: &mut Jbd2Dev<B>,
         options: MountOptions,
@@ -396,6 +446,8 @@ impl Ext4FileSystem {
         Self::mount_with_options_and_observer(block_dev, options, &mut observer)
     }
 
+    /// Mounts with explicit [`MountOptions`] and an observer for mount,
+    /// feature, journal, recovery, integrity, and repair events.
     pub fn mount_with_options_and_observer<B: BlockIo, O: crate::runtime::Observer>(
         block_dev: &mut Jbd2Dev<B>,
         options: MountOptions,
@@ -582,6 +634,7 @@ impl Ext4FileSystem {
             mmp: super::mmp::MmpState::Disabled,
             journal_sb_block_start: None,
             system_zones,
+            pending_shrinks: BTreeSet::new(),
         };
 
         if !options.readonly {
@@ -766,7 +819,7 @@ impl Ext4FileSystem {
                     // journal owner must advertise recovery again before it can
                     // commit new transactions, including on this replay path.
                     if !options.readonly && block_dev.is_use_journal() {
-                        fs.set_recovery_state();
+                        fs.set_recovery_state(block_dev)?;
                     }
                 }
                 // If the filesystem was created without a journal (e.g. small images

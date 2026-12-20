@@ -81,13 +81,14 @@ impl SwitchHandoff {
         previous_disposition: PreviousSwitchDisposition,
         migration: Option<PreparedMigrationDelivery>,
     ) -> Self {
-        // The caller still owns rq after selecting the new dispatch. Capture
-        // its charged total before releasing that transaction, so later
-        // remote accounting cannot move the OS's execution-interval boundary.
-        let incoming_runtime_ns = incoming
-            .as_ref()
-            .runtime_snapshot(None)
-            .charged_runtime_ns();
+        // Only the extension consumes this timestamp. Capture it while the
+        // caller still owns rq so later accounting cannot move its boundary.
+        let core = incoming.as_ref();
+        let incoming_runtime_ns = if core.extension_view().is_some() {
+            core.runtime_snapshot(None).charged_runtime_ns()
+        } else {
+            0
+        };
         Self {
             previous,
             incoming,
@@ -152,12 +153,8 @@ impl SwitchHandoff {
         self.incoming.as_ref()
     }
 
-    pub(crate) const fn incoming_ref(&self) -> SchedulerThreadRef {
-        self.incoming
-    }
-
-    pub(crate) fn incoming_policy(&self) -> SchedulePolicy {
-        self.incoming_policy.get()
+    pub(crate) const fn incoming_policy(&self) -> SchedulerPolicyRef {
+        self.incoming_policy
     }
 
     pub(crate) const fn incoming_runtime_ns(&self) -> u64 {

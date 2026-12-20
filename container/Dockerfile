@@ -15,6 +15,7 @@ ENV TZ=Etc/UTC \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         autoconf \
+        bc \
         binutils \
         bison \
         build-essential \

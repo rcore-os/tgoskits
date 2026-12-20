@@ -49,17 +49,7 @@ impl BootImagePlatform for X86_64Arch {
             }
         }
 
-        crate::boot::images::fs::load_vm_image(
-            &loader.config.kernel.kernel_path,
-            loader.kernel_load_gpa,
-            &mut *loader.vm,
-            loader.provider,
-        )?;
-        load_boot_image_from_filesystem(loader)?;
-        if let Some(ramdisk_path) = loader.config.kernel.ramdisk_path.clone() {
-            loader.load_ramdisk_from_filesystem(&ramdisk_path)?;
-        }
-        Ok(())
+        loader.load_raw_images(prepare_boot_firmware, |_| Ok(None))
     }
 
     fn guest_boot_policy(
@@ -119,28 +109,33 @@ fn load_linux_from_filesystem(
     Ok(())
 }
 
-fn load_boot_image_from_filesystem(loader: &mut ImageLoaderCore<'_>) -> AxVmResult {
+fn prepare_boot_firmware(loader: &ImageLoaderCore<'_>) -> AxVmResult<std::vec::Vec<BootImage>> {
     if !loader.config.kernel.enable_bios {
-        return Ok(());
+        return Ok(std::vec::Vec::new());
     }
-    if let Some(path) = loader.config.kernel.boot_firmware_path() {
-        let load_gpa = loader
+    let (address, bytes) = if let Some(path) = loader.config.kernel.boot_firmware_path() {
+        let address = loader
             .bios_load_gpa
             .ok_or_else(|| ax_err_type!(NotFound, "boot firmware load address is missing"))?;
-        if should_patch_multiboot_info(&loader.config) {
-            let bios = crate::boot::images::fs::read_full_image(path, loader.provider)?;
-            validate_bios_patch_region(&bios)?;
-            load_vm_image_from_memory(&bios, load_gpa, &mut *loader.vm)?;
-            load_multiboot_info(loader, &bios, load_gpa)
-        } else {
-            crate::boot::images::fs::load_vm_image(path, load_gpa, &mut *loader.vm, loader.provider)
-        }
+        (address, loader.provider.read_file(path)?)
     } else if should_load_default_boot_image(loader) {
-        let load_gpa = builtin_bios_load_gpa(loader.bios_load_gpa)?;
-        load_vm_image_from_memory(multiboot::DEFAULT_BIOS_IMAGE, load_gpa, &mut *loader.vm)?;
-        load_multiboot_info(loader, multiboot::DEFAULT_BIOS_IMAGE, load_gpa)
+        (
+            builtin_bios_load_gpa(loader.bios_load_gpa)?,
+            multiboot::DEFAULT_BIOS_IMAGE.to_vec(),
+        )
     } else {
-        Ok(())
+        return Ok(std::vec::Vec::new());
+    };
+    let mut firmware = BootImage {
+        name: "boot firmware",
+        address,
+        bytes,
+    };
+    if should_patch_multiboot_info(&loader.config) {
+        let [info, mmap] = prepare_multiboot_info(loader, &mut firmware.bytes)?;
+        Ok(std::vec![firmware, info, mmap])
+    } else {
+        Ok(std::vec![firmware])
     }
 }
 
@@ -426,11 +421,10 @@ fn build_boot_params(
     })
 }
 
-fn load_multiboot_info(
-    loader: &mut ImageLoaderCore<'_>,
-    bios_image: &[u8],
-    bios_load_gpa: GuestPhysAddr,
-) -> AxVmResult {
+fn prepare_multiboot_info(
+    loader: &ImageLoaderCore<'_>,
+    bios_image: &mut [u8],
+) -> AxVmResult<[BootImage; 2]> {
     const INFO_GPA: usize = 0x6000;
     const MMAP_GPA: usize = 0x6040;
     let mem_base = loader.main_memory.gpa.as_usize() as u64;
@@ -451,13 +445,20 @@ fn load_multiboot_info(
     write_u64(&mut mmap, 12, mem_size);
     write_u32(&mut mmap, 20, 1);
     validate_bios_patch_region(bios_image)?;
-    load_vm_image_from_memory(&info, INFO_GPA.into(), &mut *loader.vm)?;
-    load_vm_image_from_memory(&mmap, MMAP_GPA.into(), &mut *loader.vm)?;
-    load_vm_image_from_memory(
-        &(INFO_GPA as u32).to_le_bytes(),
-        (bios_load_gpa.as_usize() + multiboot::AXVM_BIOS_EBX_IMM_OFFSET).into(),
-        &mut *loader.vm,
-    )
+    let patch = multiboot::AXVM_BIOS_EBX_IMM_OFFSET;
+    bios_image[patch..patch + size_of::<u32>()].copy_from_slice(&(INFO_GPA as u32).to_le_bytes());
+    Ok([
+        BootImage {
+            name: "multiboot information",
+            address: INFO_GPA.into(),
+            bytes: info.to_vec(),
+        },
+        BootImage {
+            name: "multiboot memory map",
+            address: MMAP_GPA.into(),
+            bytes: mmap.to_vec(),
+        },
+    ])
 }
 
 fn should_direct_boot_linux(config: &axvmconfig::GuestConfig) -> bool {

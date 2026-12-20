@@ -4,7 +4,7 @@
 
 ## 1. 架构与所有权
 
-`VmManager` 拥有注册表和跨 VM 通道。每个 VM 的控制任务由 `control::Owner` 实现，独占生命周期、资源转换和当前操作。每个 `VcpuTask` 独占可变硬件后端；设备只取得一个运行期的窄端口。
+`VmManager` 拥有 VM 注册表。每个 VM 的控制任务由 `control::Owner` 实现，独占生命周期、资源转换和当前操作。每个 `VcpuTask` 独占可变硬件后端；设备只取得一个运行期的窄端口。
 
 ### 1.1 执行上下文
 
@@ -160,15 +160,27 @@ AArch64 也执行静默协议，保留架构广播/本地 TLBI。准备失败保
 
 x86 EPT 使用真实 INVEPT。SVM 的失效采用逻辑退休：静默期间没有 owner 使用旧翻译，`axcpu` 的每次 VMRUN 在客户机执行之前都无条件设置 `FlushAll` 并清零 clean bits，因此旧缓存不能被新运行使用。完成时不声称 SVM 已立即执行物理缓存刷新；这个契约依赖现有 VMRUN 的必经刷新，后续优化不得移除该边界。RISC-V 使用 HFENCE.GVMA，LoongArch 使用对应 GID 的 INVTLB，AArch64 保留广播 TLBI 与完成屏障。
 
-### 4.2 停机与跨 VM 通道
+### 4.2 停机
 
 stop 先关闭 guest-entry 与 IRQ 准入，再发布停止并 kick/wake，随后屏蔽注销 producer，确认 vCPU、回调、worker/DMA 静默，join 并退休，最后发布 `Stopped`。kick 必须先于远端退出或注销的等待。
 
-IVC 通道表归 manager，内部发布者键使用 `VmKey`，通知绑定目标 `RunId`，guest ABI 仍使用 VM ID/channel key。通道锁外通知。回收遵循关闭端点、撤销自身 GPA 并确认翻译退休、释放 aperture、提交通道移除、最后 backing owner 释放共享页。一个 VM 退出不能释放另一个 VM 仍持有的页。
+ivshmem 端点的 BAR2 映射由 `IvshmemPciFunction` 管理。同组槽位的预留、释放及代际更新见[共享内存设备的生命周期](./ivshmem.md#14-槽位生命周期)。
+
+AxVM 在准备地址空间时，从最终二阶段布局提取宿主物理页。所有架构都由 `HostAccess` 按 `VmKey` 一次性登记独占区间，包含隐式恒等窗口，排除客户机 RAM、虚拟设备、已替换范围和保留区。不同 VM 即使用不同 GPA 也不能取得重叠的 HPA。尚未映射的窗口同样占用地址范围，动态添加内存不能覆盖它们。
+
+显式直通的宿主 I/O 端口（PIO）和物理页（MMIO）共用同一个 `HostIoLease`。两类区间在各自的地址空间内检查，任一冲突都会拒绝整批申请。相邻端口可以分别分配，端口号与物理地址数值相同也不会冲突。虚拟设备模拟的端口不占用宿主端口。
+
+DMA 回收限制对宿主端口从准备时生效，对物理映射从写入第一条页表项前生效。映射部分失败时保持限制。准备失败且从未向客户机开放访问时可以撤销登记。客户机停止后仍需保留 DMA 资源时，原 VM 实例继续持有两类区间。K3 的直通时钟与 syscon 使用实际寄存器映射，随同使用它们的设备独占。
+
+x86 没有显式分配物理设备、地址或端口时，隐式窗口在 EPT/NPT 中保持未映射。首次读写命中预留窗口时，控制任务先登记 DMA 回收限制，再安装整组映射并重试原指令。取指、越界访问和既有映射权限错误都不能触发授权。暂停、切换页表或停止期间禁止新授权。若客户机始终只访问虚拟设备，删除时能释放未启用的预留。其他架构及显式直通在启动前安装映射。该策略面向可信客户机，没有提供 IOMMU 隔离或设备停稳能力。
+
+`Owner::require_host_dma_quiescence` 在已启动的运行代次上检查回收条件。管理端请求暂停、停止、重置、销毁或重新启动时，如果条件不满足，控制任务在改变状态之前拒绝请求。
+
+各架构共用 `Owner::retire_run`。客户机自主关机、重置和启动失败回滚都必须停止 vCPU 和中断转发。`RunRetirement::Released` 表示本次运行的资源已完成回收，可以开始下一次运行。`RunRetirement::Retained` 表示执行已经停止，原运行仍持有页表、内存和设备资源，客户机重置也不会触发重新启动。内存撤销和 IVC 回收使用同一资源判断。关闭中断和客户机退出都不能证明设备已经停止 DMA。当前缺少设备停稳或隔离证明的直通资源需要宿主复位后才能重用。
 
 ### 4.3 受控内存入口
 
-`VmHandle::update_memory` 消费新的映射所有权或校验过的撤销范围；`expected_run` 防止旧端口变更新运行。`MappingLease::allocate` 在任务上下文分配 page-aligned RAM，并校验权限和地址翻译；不能用它把 MMIO 当普通 RAM。设备授权和 IVC 使用各自既有规划入口建立 lease。
+`VmHandle::update_memory` 消费新的映射所有权或校验过的撤销范围；`expected_run` 防止旧端口变更新运行。`MappingLease::allocate` 在任务上下文分配 page-aligned RAM，并校验权限和地址翻译；不能用它把 MMIO 当普通 RAM。
 
 ```rust
 pub enum MemoryUpdate {
@@ -182,7 +194,7 @@ impl VmHandle {
 }
 ```
 
-`GuestMemoryPort` 的复制固定 revision，并在关闭准入之后等待所有在途访问结束。`GuestRange` 和 `MemoryRevision` 的表示私有，只暴露校验构造或观察方法；不返回可以绕过退休协议的普通 Rust 引用。IVC 撤销必须提交严格晚于已安装 revision 的退休确认。
+`GuestMemoryPort` 的复制固定 revision，并在关闭准入之后等待所有在途访问结束。`GuestRange` 和 `MemoryRevision` 的表示私有，只暴露校验构造或观察方法；不返回可以绕过退休协议的普通 Rust 引用。
 
 ## 5. 迁移与证据
 
@@ -190,7 +202,7 @@ impl VmHandle {
 
 ### 5.1 验证
 
-使用项目 `cargo xtask` 入口验证 native/bridge 锁、真实 owner 完成与取消、CPU_ON 竞争、IRQ 进入竞态、文件 worker、内存退休和 IVC 多 VM 回收。四架构构建和 smoke 分开记录，x86 分别覆盖 VMX/SVM。运行受影响 timer/IRQ/块设备/IVC 用例及控制台/HTTP。缺少硬件的目标列为未验证，构建和其他架构结果不能替代。
+使用项目 `cargo xtask` 入口验证 native/bridge 锁、真实 owner 完成与取消、CPU_ON 竞争、IRQ 进入竞态、文件 worker 和内存退休。四架构构建和 smoke 分开记录，x86 分别覆盖 VMX/SVM。运行受影响的 timer、IRQ、块设备用例及控制台和 HTTP 检查。缺少硬件的目标列为未验证，构建和其他架构结果不能替代。
 
 Rust 修改执行 `cargo fmt` 和定向 Clippy；全仓名称迁移后执行全工作区 Clippy。提交后 `cargo xtask test --since` 核对真实软件包和功能选择。高风险所有权与 unsafe 协议在合入前需要独立领域审查；测试不能替代安全证明。
 

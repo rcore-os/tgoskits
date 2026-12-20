@@ -234,8 +234,12 @@ pub(crate) fn show_config<T: serde::Serialize>(
 ) -> anyhow::Result<()> {
     let contents = toml::to_string_pretty(config)?;
     eprintln!(
-        "source={source:?}; effective CPU capacity={}, task stack={} bytes, scheduler tick={} ms",
-        runtime.cpu_capacity, runtime.task_stack_size, runtime.scheduler_tick_ms
+        "source={source:?}; effective CPU capacity={}, task stack={} bytes, scheduler tick={} ms, \
+         nohz_full={:?}",
+        runtime.cpu_capacity,
+        runtime.task_stack_size,
+        runtime.scheduler_tick_ms,
+        runtime.nohz_full.to_string()
     );
     if !environment_features.is_empty() {
         eprintln!("environment FEATURES={}", environment_features.join(","));

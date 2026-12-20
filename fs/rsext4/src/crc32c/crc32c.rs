@@ -1,4 +1,5 @@
-// crc32c.rs
+//! CRC32C checksum computation and ext4 metadata checksum helpers.
+
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_arch = "aarch64")]
@@ -44,6 +45,10 @@ const fn generate_tables() -> [[u32; 256]; 8] {
 static CRC32C_TABLES: [[u32; 256]; 8] = generate_tables();
 
 // Metadata checksum verification is feature-gated by the superblock.
+/// Returns whether `sb` enables the ext4 metadata checksum feature.
+///
+/// This checks the read-only-compatible `METADATA_CSUM` feature bit and does
+/// not itself validate any checksum.
 #[inline]
 pub fn ext4_superblock_has_metadata_csum(sb: &Ext4Superblock) -> bool {
     sb.has_feature_ro_compat(Ext4Superblock::EXT4_FEATURE_RO_COMPAT_METADATA_CSUM)
@@ -84,6 +89,10 @@ pub fn crc32c_init() -> u32 {
     0xFFFF_FFFF
 }
 
+/// Applies the standard CRC32C inversion to a running accumulator.
+///
+/// Pass the accumulator returned by [`crc32c_append`] to obtain the finalized
+/// CRC32C value.
 #[inline]
 pub fn crc32c_finalize(crc: u32) -> u32 {
     crc ^ 0xFFFF_FFFF
@@ -135,6 +144,11 @@ pub fn hardware_crc32c_enabled() -> bool {
     HARDWARE_CRC32C.load(Ordering::Relaxed)
 }
 
+/// Extends a running CRC32C accumulator with `data`.
+///
+/// The returned value remains unfinalized so callers can process data in
+/// chunks. Use [`crc32c_init`] to start a new checksum and
+/// [`crc32c_finalize`] after the final chunk.
 #[inline]
 pub fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -155,6 +169,10 @@ pub fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
     crc32c_update(crc, data)
 }
 
+/// Computes the finalized CRC32C checksum of `data`.
+///
+/// This is a convenience wrapper around [`crc32c_init`],
+/// [`crc32c_append`], and [`crc32c_finalize`].
 #[inline]
 pub fn crc32c(data: &[u8]) -> u32 {
     crc32c_finalize(crc32c_append(crc32c_init(), data))
@@ -257,7 +275,13 @@ mod tests {
         assert!(!hardware_crc32c_enabled());
     }
 
-    #[cfg(target_arch = "aarch64")]
+    // The safety argument below holds where std's `crc` detection describes
+    // every CPU, which this test can show only for Linux, Android and macOS,
+    // so other aarch64 hosts do not build it.
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android", target_os = "macos")
+    ))]
     #[test]
     fn aarch64_hardware_crc_matches_software_for_unaligned_slices() {
         if !std::arch::is_aarch64_feature_detected!("crc") {
@@ -275,10 +299,10 @@ mod tests {
                     assert_eq!(
                         unsafe {
                             // SAFETY: the test returned early above unless std
-                            // reported `crc`. On Linux that is `HWCAP_CRC32`,
-                            // which holds for every CPU; on macOS every CPU is
-                            // ARMv8.1 or later, where the extension is
-                            // mandatory.
+                            // reported `crc`. On Linux and Android that is
+                            // `HWCAP_CRC32`, which holds for every CPU; on macOS
+                            // every CPU is ARMv8.1 or later, where the extension
+                            // is mandatory.
                             crate::crc32c::arm64::crc32c_hardware(seed, data)
                         },
                         crc32c_update(seed, data),
@@ -309,8 +333,12 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     fn x86_64_hardware_crc_on_one_cpu() {
-        // `sched_getcpu` takes no arguments and only reads state, so any call
-        // is sound and it is declared `safe`.
+        // SAFETY: these match the C declarations in glibc's and musl's
+        // `<sched.h>`: `int sched_getcpu(void)` and `int sched_setaffinity(pid_t,
+        // size_t, const cpu_set_t *)`, where `int` and `pid_t` are 32-bit signed
+        // integers and `size_t` is `usize` on x86_64 Linux. `sched_getcpu`
+        // takes no arguments and only reads state, so any call is sound and it
+        // is declared `safe`.
         unsafe extern "C" {
             safe fn sched_getcpu() -> i32;
             fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const CpuSet) -> i32;

@@ -170,9 +170,13 @@ impl SchedulerRequestState {
     }
 
     fn claim(&self, scope: SchedulerRequestScope) -> SchedulerRequestClaim {
-        let request = self
-            .request
-            .fetch_and(!scope.claim_mask(), Ordering::AcqRel);
+        let mask = scope.claim_mask();
+        // An empty claim changes no bits. A later publisher keeps its
+        // request pending for the next scheduler pass.
+        if self.request.load(Ordering::Acquire) & mask == 0 {
+            return SchedulerRequestClaim::default();
+        }
+        let request = self.request.fetch_and(!mask, Ordering::AcqRel);
         SchedulerRequestClaim {
             immediate_preempt: request & REQUEST_PREEMPT != 0,
             lazy_preempt: request & REQUEST_PREEMPT_LAZY != 0
@@ -355,6 +359,26 @@ impl CpuRemote {
 
     pub(crate) fn request_scheduler_work(&self) {
         let _delivered = self.request_scheduler_work_delivery();
+    }
+
+    pub(super) fn kick_tick_dependency(&self) {
+        let Some(_publication) = self.begin_owner_delivery() else {
+            return;
+        };
+        let _irq = IrqScope::enter();
+        // SAFETY: the IRQ scope pins the publisher through this decision.
+        if unsafe { task_runtime::current_cpu_id() }.as_u32() == self.owner.as_u32() {
+            let _ = self.request_scheduler_work_owned();
+            let _ = task_runtime::publish_local_scheduler_work();
+            return;
+        }
+        // Try delivery even if the owner-work bit was already set. The old
+        // doorbell may have been claimed before the tick dependency changed.
+        self.publish_scheduler_reasons_owned(None, true);
+    }
+
+    pub(super) fn lazy_preemption_requested(&self) -> bool {
+        self.scheduler_request.request.load(Ordering::Acquire) & REQUEST_PREEMPT_LAZY != 0
     }
 
     fn request_scheduler_work_delivery(&self) -> bool {

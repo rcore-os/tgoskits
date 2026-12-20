@@ -203,13 +203,17 @@ fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp: usi
             push(env.as_bytes())
         })
         .collect();
-    let argv_slice: Vec<_> = args
+    // The stack grows down. Place argument strings in reverse so argv[0]
+    // starts the contiguous range expected by Linux process-title callers.
+    let mut argv_slice: Vec<_> = args
         .iter()
+        .rev()
         .map(|arg| {
             push(b"\0");
             push(arg.as_bytes())
         })
         .collect();
+    argv_slice.reverse();
     let padding_null = "\0".repeat(size_of::<usize>());
     let sp = push(padding_null.as_bytes());
 
@@ -747,7 +751,7 @@ impl ElfLoader {
         // PT_INTERP is protected while loading, but is not mm->exe_file.
         let _interpreter_access;
         let (elf, ldso) = if let Some(ldso) = ldso {
-            let loc = ax_fs_ng::vfs::current_fs_context().lock().resolve(ldso)?;
+            let loc = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)?.resolve(ldso)?;
             check_executable_access(&loc, cred)?;
             _interpreter_access = ax_fs_ng::file::ExecutableFile::acquire(loc.clone())?;
             if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(&loc)) {
@@ -944,8 +948,7 @@ fn load_user_app_with_depth(
                     .collect();
                 // Open the interpreter by path (Linux's `open_exec` on the
                 // shebang interpreter) and load it as the new executable.
-                let interp = ax_fs_ng::vfs::current_fs_context()
-                    .lock()
+                let interp = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)?
                     .resolve(&new_args[0])?;
                 // A script stops being the executable when its interpreter takes over.
                 drop(executable_file);

@@ -87,7 +87,7 @@ StarryOS system 分组从用户态调用 Linux syscall，覆盖公共 VFS 无法
 
 | 测试类别 | 代表位置/名称 | 主要契约 |
 | --- | --- | --- |
-| mount namespace | `test-unshare-fs` | clone/unshare 后 topology visibility |
+| namespace | `ltp-syscalls-unshare01`、`ltp-syscalls-unshare02`、`ltp-syscalls-setns02` | 创建命名空间的参数及权限，以及加入 UTS、IPC 命名空间 |
 | sync | `syscall-test-syncfs` | `SYS_sync` 返回 0；`syncfs` 对普通文件、目录和 pipe fd 返回 0，对无效或关闭 fd 返回 `EBADF` |
 | mount/umount | system mount cases | busy、flags、bind/move/lazy detach、mountinfo |
 | path/open | openat2、symlink、chroot/pivot cases | no-follow/beneath/root boundary |

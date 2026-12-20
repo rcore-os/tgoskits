@@ -6,7 +6,7 @@
 # Portable model (mirrors the merged python-lang app): extract the base Alpine rootfs to a
 # staging tree, `apk add python3 + the framework apks` INTO it via qemu-user-static (so it
 # works for every target arch on an x86 build host — apk resolves each package, incl. the
-# native pydantic-core, for the TARGET arch), unzip the strawberry-graphql py3-none-any wheel
+# native pydantic-core, for the TARGET arch), unzip the bundled GraphQL-core and Strawberry wheels
 # into site-packages, then copy the python3 binary, its runtime shared-library closure, the
 # full standard library + site-packages, and the carpet modules into the app overlay. No
 # host-absolute paths, no prebuilt images — the only inputs are the registered base rootfs,
@@ -76,6 +76,8 @@ install_python() {
     normalize_symlinks
     # apk can resolve hostnames inside qemu-user with the host's DNS config.
     [[ -f /etc/resolv.conf ]] && cp -f /etc/resolv.conf "$staging_root/etc/resolv.conf" || true
+    # GraphQL-core is installed from the bundled 3.2.6 wheel below: the rolling
+    # edge package can remove exports required by the bundled Strawberry.
     # CPython 3.14 lives on Alpine edge; the stable base repos only carry 3.12.
     # Point apk at edge (main+community) so `apk add python3` resolves 3.14.x and
     # pulls its matching musl/openssl/... closure (copied into the overlay below).
@@ -90,7 +92,7 @@ install_python() {
             --repositories-file "$staging_root/etc/apk/repositories" \
             --keys-dir "$staging_root/etc/apk/keys" \
             --update-cache --no-progress --no-scripts \
-            add python3 py3-django py3-fastapi uvicorn py3-pydantic py3-graphql-core py3-asgiref py3-dateutil py3-packaging
+            add python3 py3-django py3-fastapi uvicorn py3-pydantic py3-asgiref py3-dateutil py3-packaging
     # Hard version gate: the carpet must run on a real 3.14 interpreter, not an
     # older python that would merely skip the 3.14-gated checks.
     local pyver
@@ -139,11 +141,12 @@ populate_overlay() {
         done
     fi
     # The framework apks (py3-django / py3-fastapi / uvicorn / py3-pydantic + pydantic-core
-    # native / py3-starlette / py3-graphql-core / py3-asgiref + deps) landed in site-packages
+    # native / py3-starlette / py3-asgiref + deps) landed in site-packages
     # of the staging tree; the cp -a below carries them into the overlay. strawberry-graphql has
     # no apk — unzip its arch-independent py3-none-any wheel straight into site-packages.
-    # strawberry-graphql + its PyPI-only deps (cross-web) have no apk — unzip the bundled
-    # arch-independent py3-none-any wheels straight into site-packages.
+    # Install the bundled, architecture-independent wheels into site-packages.
+    # GraphQL-core is pinned alongside Strawberry so rolling edge updates cannot
+    # change its public API or violate the existing carpet's version contract.
     local sp="$staging_root/usr/lib/$pyver/site-packages" whl
     for whl in "$ASSETS"/*.whl; do
         [[ -f "$whl" ]] || continue

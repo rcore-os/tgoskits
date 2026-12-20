@@ -19,7 +19,9 @@ every enabled check in that manifest without changed-file filtering. The
 currently enabled checks cover:
 
 - AArch64 GICv2/GICv3 timer stress.
-- Robot USB tests on native StarryOS and AxVisor StarryOS and Linux guests.
+- Robot USB tests on native StarryOS and the AxVisor
+  [StarryOS](board/orangepi-5-plus/robot-real-starry/README.md) and
+  [Linux](board/orangepi-5-plus/robot-real-linux/README.md) guest board suites.
 
 The Linux PCI network ping and the 64 ArceOS peers with a Linux observer
 checks, including their `[[check.suite]]` registrations, are temporarily
@@ -37,12 +39,10 @@ workflow. Performance checks live in `.github/ci/checks/benchmarks.toml` and
 run through `.github/workflows/benchmarks.yml`. This is not a claim that every
 AxVisor feature or every test-suit directory has a corresponding nightly test.
 
-Nightly applications live under `apps/axvisor/<group>/...` and run through
-`cargo xtask axvisor app`. Use `app list` to list board and QEMU applications.
-`app board -t board-ballpick-robot/ivc` selects a directory relative to
-`apps/axvisor/normal`; a parent directory selects all descendant configurations.
-`app qemu --arch aarch64 -t qemu-timer-stress/gicv3-timer-stress` uses the same
-selection rules.
+Nightly board suites under `test-suit/axvisor` run through
+`cargo xtask axvisor test board`. Nightly applications under
+`apps/axvisor/<group>/...` run through `cargo xtask axvisor app`.
+Use `app list` to list board and QEMU applications.
 
 Application and test discovery are separate. `axvisor test` scans
 `test-suit/axvisor`; board discovery for the default `.` group also retains
@@ -51,10 +51,8 @@ runners. Applications that build guests or generate resources declare their
 preparation steps in `guest-builds.toml` alongside the run configuration.
 Preparation completes before the host build configuration is loaded.
 
-Add a nightly application under `apps/axvisor/<group>/...` and register its
-command and directory selector in `axvisor-nightly.toml`. Keep ordinary
-functional tests under `test-suit/axvisor`. Do not duplicate an application's
-shell commands in the nightly workflow.
+Register the command and suite selection in `axvisor-nightly.toml`. Keep the
+shell commands in the board suite or application configuration.
 
 ## Default CI Versus Nightly
 
@@ -78,9 +76,8 @@ ordinary CI excludes the nightly manifest, a change confined to nightly case
 files schedules no nightly check, and the nightly workflow remains the only
 place `axvisor-nightly.toml` runs.
 
-To add another nightly scenario, place its case directory under
-`apps/axvisor/<group>/...` and register its own `[[check]]` in
-`axvisor-nightly.toml` with its command and suite registration. Do not mix
+Register each nightly scenario with its own `[[check]]` in
+`axvisor-nightly.toml`, including its command and suite registration. Do not mix
 nightly or performance commands into a default functional check. Performance
 measurements belong to the `group = "AxVisor"` checks in `benchmarks.toml` and
 are executed by the separate benchmarks workflow. The nightly workflow's manual

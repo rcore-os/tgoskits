@@ -89,6 +89,8 @@ bin="$app_dir/target/$musl_target/release/kret"
 install -Dm0755 "$bin" "$overlay_dir/usr/bin/kret"
 echo "kret prebuild: installed $(basename "$bin") -> /usr/bin/kret"
 
+install -Dm0755 "$app_dir/check-pid.sh" "$overlay_dir/usr/bin/kret-check-pid"
+
 if [[ "$arch" == "loongarch64" ]]; then
     install_loongarch_loader_link
 fi

@@ -9,13 +9,20 @@ use crate::{
     register::{DriverRegister, RegisterContainer},
 };
 
+/// Owns registered driver metadata and the platform devices they publish.
 pub struct Manager {
+    /// Driver registrations waiting to be probed.
     pub registers: RegisterContainer,
     pub(crate) dev_container: DeviceContainer,
     // pub(crate) enum_system: EnumSystem,
 }
 
 impl Manager {
+    /// Creates an empty driver manager.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriverError`] if manager initialization fails.
     pub fn new() -> Result<Self, DriverError> {
         Ok(Self {
             // enum_system: EnumSystem::new(platform)?,
@@ -24,6 +31,12 @@ impl Manager {
         })
     }
 
+    /// Returns registered drivers sorted by probe level and priority.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProbeError`] if the registration metadata cannot be prepared
+    /// for probing.
     pub fn unregistered(&mut self) -> Result<Vec<DriverRegister>, ProbeError> {
         let mut out = self.registers.unregistered();
         out.sort_by_key(|a| (a.level, a.priority));

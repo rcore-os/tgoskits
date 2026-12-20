@@ -308,6 +308,7 @@ impl CpuRunQueueState {
     }
 
     /// Updates and snapshots Linux-style `rq->clock` under this runqueue lock.
+    #[inline]
     pub(crate) fn update_clock(&mut self) -> RunQueueClockSnapshot {
         let sample = task_runtime::rq_clock_sample();
         self.clock.update(sample)

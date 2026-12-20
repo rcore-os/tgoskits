@@ -13,7 +13,7 @@ mod task;
 mod time;
 
 use ax_runtime::hal::cpu::user::UserContext;
-use starry_signal::Signo;
+use starry_signal::{SeccompSignal, SignalInfo, Signo};
 use syscalls::Sysno;
 
 pub use self::{
@@ -22,7 +22,10 @@ pub use self::{
 };
 use crate::{
     Errno, StarryError,
-    task::{FutexContext, SeccompDecision, UserTaskRef, do_exit, seccomp_errno},
+    task::{
+        FutexContext, SECCOMP_AUDIT_ARCH, SeccompDecision, UserTaskRef, do_exit,
+        force_current_signal, seccomp_errno,
+    },
 };
 
 /// Whether an interrupted syscall result may be restarted by SA_RESTART.
@@ -135,6 +138,20 @@ pub fn handle_syscall(
                 uctx.set_retval(seccomp_errno(errno));
                 // The filter supplies the final errno; even EINTR does not
                 // represent a restartable interruption of a blocking syscall.
+                return SyscallRestart::Suppressed;
+            }
+            SeccompDecision::Trap(data) => {
+                // The entry image still contains the original registers,
+                // matching Linux syscall_rollback before signal delivery.
+                force_current_signal(
+                    current,
+                    SignalInfo::new_seccomp(SeccompSignal {
+                        instruction_pointer: uctx.ip(),
+                        number: raw_sysno as i32,
+                        audit_arch: SECCOMP_AUDIT_ARCH,
+                        data,
+                    }),
+                );
                 return SyscallRestart::Suppressed;
             }
             SeccompDecision::KillProcess => {
@@ -912,7 +929,7 @@ pub fn handle_syscall(
         Sysno::munlock => sys_munlock(current, uctx.arg0(), uctx.arg1() as _),
 
         // task info
-        Sysno::getpid => sys_getpid(current),
+        Sysno::getpid => Ok(sys_getpid(current)),
         Sysno::getppid => sys_getppid(current),
         Sysno::gettid => sys_gettid(current),
         Sysno::getrusage => sys_getrusage(current, uctx.arg0() as _, uctx.arg1() as _),
@@ -1499,8 +1516,8 @@ pub fn handle_syscall(
 
         Sysno::fspick => Err(StarryError::Unsupported),
 
-        // dummy fds
-        Sysno::userfaultfd | Sysno::memfd_secret => sys_dummy_fd(current, sysno),
+        // Neither operation is implemented; do not publish a placeholder fd.
+        Sysno::userfaultfd | Sysno::memfd_secret => Err(StarryError::Unsupported),
 
         Sysno::bpf => {
             crate::ebpf::sys_bpf(current, uctx.arg0() as _, uctx.arg1(), uctx.arg2() as _)

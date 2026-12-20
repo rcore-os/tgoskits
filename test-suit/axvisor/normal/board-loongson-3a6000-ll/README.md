@@ -5,7 +5,7 @@
 本用例通过板卡服务的 `LoongSon-PC` 和原生 UEFI axloader 启动 Axvisor，
 再运行一个 Linux 7.1 客户机。宿主使用单核，客户机使用一个 vCPU、独立 RAM、
 BusyBox initramfs、虚拟串口与独立的只读 VirtIO Block 镜像，不使用板卡原系统
-分区。启动和资源所有权见[设计文档](../../../../design/axvisor-loongson-3a6000-linux.md)。
+分区。启动和资源所有权见[设计文档](../../../../docs/design/axvisor-loongson-3a6000-linux.md)。
 
 ### 1.1 宿主控制台
 
@@ -91,7 +91,7 @@ LoongArch 架构、确定性计算、RAM 文件写读和定时等待，以及 `/
 
 ### 2.4 虚拟化入口回归
 
-客户机启动依赖[LVZ 世界切换与缺页契约](../../../../design/loongarch-lvz-refill-exit.md)：
+客户机启动依赖[LVZ 世界切换与缺页契约](../../../../docs/design/loongarch-lvz-refill-exit.md)：
 只在直映入口切换 `GTLBC.TGID`，以独立输入写入两侧根，目录只保存物理基址。
 缺目录先填入无效条目，再由普通 page-invalid 异常报告真实指令，供虚拟串口
 和其他 MMIO 解码使用。可信 `cpu/guest-entry` 验证这些入口行为，Linux 用例

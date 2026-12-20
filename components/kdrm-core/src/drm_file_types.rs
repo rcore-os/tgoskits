@@ -25,23 +25,38 @@ use crate::{
 };
 
 #[repr(C)]
+/// One minor character-device node exposing a DRM device to userspace.
 pub struct DrmMinor {
+    /// Minor index within the node type's minor range.
     pub index: i32,
+    /// Node type (`DRM_MINOR_PRIMARY`, `DRM_MINOR_RENDER` or `DRM_MINOR_ACCEL`).
     pub r#type: i32,
+    /// Kernel device object backing this minor node, or null.
     pub kdev: *mut c_void,
+    /// DRM device exposed by this minor node.
     pub dev: *mut DrmDevice,
+    /// Debugfs symlink pointing at `debugfs_root`, or null.
     pub debugfs_symlink: *mut c_void,
+    /// Debugfs root directory for this minor, or null.
     pub debugfs_root: *mut c_void,
 }
 
 #[repr(C)]
+/// A DRM event pending completion or delivery to a userspace file.
 pub struct DrmPendingEvent {
+    /// Optional completion signaled when the event is sent.
     pub completion: *mut Completion,
+    /// Optional release callback invoked after `completion` is signaled.
     pub completion_release: Option<unsafe extern "C" fn(*mut Completion)>,
+    /// Userspace event payload copied into the file's event stream.
     pub event: *mut DrmEvent,
+    /// Fence that must signal before the event becomes readable, or null.
     pub fence: *mut DmaFence,
+    /// DRM file that owns and receives this event, or null after cancellation.
     pub file_priv: *mut DrmFile,
+    /// List node linking a ready event into `DrmFile::event_list`.
     pub link: ListHead,
+    /// List node linking a reserved event into `DrmFile::pending_event_list`.
     pub pending_link: ListHead,
 }
 
@@ -49,49 +64,90 @@ pub struct DrmPendingEvent {
 // Per-open flags may be observed or changed by concurrent ioctls on shared fds.
 // Each scalar is atomic; none publishes unrelated object storage. Master pointers
 // retain their separate device/master lookup lock protocol.
+/// Per-open DRM file state shared by ioctl, GEM, event and client operations.
 pub struct DrmFile {
+    /// Whether this file completed DRM authentication.
     pub authenticated: AtomicBool,
+    /// Whether stereo mode flags are permitted for this client.
     pub stereo_allowed: AtomicBool,
+    /// Whether the universal-planes client capability is enabled.
     pub universal_planes: AtomicBool,
+    /// Whether the atomic KMS client capability is enabled.
     pub atomic: AtomicBool,
+    /// Whether aspect-ratio mode flags are permitted for this client.
     pub aspect_ratio_allowed: AtomicBool,
+    /// Whether writeback connector support is enabled for this client.
     pub writeback_connectors: AtomicBool,
+    /// Whether plane color pipeline support is enabled for this client.
     pub plane_color_pipeline: AtomicBool,
+    /// Whether this file has ever held DRM master status.
     pub was_master: AtomicBool,
+    /// Whether this file currently holds DRM master status.
     pub is_master: AtomicBool,
+    /// Whether virtualized cursor plane support is enabled for this client.
     pub supports_virtualized_cursor_plane: AtomicBool,
+    /// Master object authentication for this file, or null.
     pub master: *mut DrmMaster,
+    /// Spinlock guarding `master` pointer updates and lookups.
     pub master_lookup_lock: Spinlock,
+    /// Opaque process identity of the file opener.
     pub pid: *mut c_void,
+    /// Globally unique identifier assigned to this DRM client.
     pub client_id: u64,
+    /// Authentication magic number associated with this file.
     pub magic: u32,
+    /// List node linking this file into a device file or client list.
     pub lhead: ListHead,
+    /// Minor through which this file was opened.
     pub minor: *mut DrmMinor,
+    /// IDR mapping file-local GEM handles to GEM objects.
     pub object_idr: Idr,
+    /// Spinlock protecting `object_idr`.
     pub table_lock: Spinlock,
+    /// XArray mapping file-local syncobj handles to sync objects.
     pub syncobj_xa: XArray,
+    /// Underlying VFS file backing this DRM file, or null for internal files.
     pub filp: *mut File,
+    /// Opaque driver-owned per-file state.
     pub driver_priv: *mut c_void,
+    /// List of framebuffers created by this file.
     pub fbs: ListHead,
+    /// Mutex protecting `fbs`.
     pub fbs_lock: Mutex,
+    /// List of property blobs created by this file.
     pub blobs: ListHead,
+    /// Wait queue woken when queued events or event space become available.
     pub event_wait: WaitQueueHead,
+    /// List of reserved events that have not yet been sent or cancelled.
     pub pending_event_list: ListHead,
+    /// List of ready events waiting to be read by userspace.
     pub event_list: ListHead,
+    /// Remaining event queue capacity in bytes.
     pub event_space: i32,
+    /// Mutex serializing event reads with event-list teardown.
     pub event_read_lock: Mutex,
+    /// Per-file GEM handle and DMA-BUF tracking for PRIME.
     pub prime: DrmPrimeFilePrivate,
+    /// NUL-terminated debugfs client name, or null.
     pub client_name: *mut c_char,
+    /// Mutex protecting updates to `client_name`.
     pub client_name_lock: Mutex,
+    /// Debugfs directory entry for this client, or null.
     pub debugfs_client: *mut c_void,
 }
 
 #[repr(C)]
+/// Driver-reported GEM memory usage for a file, in bytes.
 pub struct DrmMemoryStats {
+    /// Bytes in GEM objects shared with another handle or dma-buf.
     pub shared: u64,
+    /// Bytes in GEM objects privately owned by this file.
     pub private: u64,
+    /// Bytes in GEM objects currently resident in memory.
     pub resident: u64,
+    /// Bytes in GEM objects that may be purged under memory pressure.
     pub purgeable: u64,
+    /// Bytes in GEM objects reported as actively used when the driver supports it.
     pub active: u64,
 }
 

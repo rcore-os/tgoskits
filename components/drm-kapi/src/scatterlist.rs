@@ -347,10 +347,13 @@ mod tests {
         }
     }
 }
+/// Low-bit marker in `Scatterlist::page_link` indicating a chain link.
 pub const SG_CHAIN: usize = 1;
 
+/// Low-bit marker in `Scatterlist::page_link` marking the final entry.
 pub const SG_END: usize = 2;
 
+/// Mask of all markers stored in `Scatterlist::page_link`.
 pub const SG_PAGE_LINK_MASK: usize = SG_CHAIN | SG_END;
 
 /// # Safety

@@ -68,25 +68,38 @@ macro_rules! define_readonly_register {
     (
         $(#[$attr:meta])*
         $register:ident {
-            $($field:ident OFFSET($offset:expr) NUMBITS($bits:expr) $values:tt,)*
+            $(
+                $(#[$field_attr:meta])*
+                $field:ident OFFSET($offset:expr) NUMBITS($bits:expr) $values:tt,
+            )*
         }
 
     ) => {
         paste::paste! {
         $(#[$attr])*
         pub mod [<$register:lower>] {
-            use tock_registers::{interfaces::*, register_bitfields};
+            use tock_registers::interfaces::*;
 
-            register_bitfields! {u64,
+            $crate::documented_bitfields! {u64,
+                $(#[$attr])*
                 pub $register [
-                    $($field OFFSET($offset) NUMBITS($bits) $values,)*
+                    $(
+                        $(#[$field_attr])*
+                        $field OFFSET($offset) NUMBITS($bits) $values,
+                    )*
                 ]
             }
 
+            #[doc = concat!(
+                "Zero-sized access handle for `",
+                stringify!($register),
+                "` system-register operations."
+            )]
             pub struct Reg;
 
             __readable!($register);
 
+            $(#[$attr])*
             pub const $register: Reg = Reg{};
         }
         pub use  [<$register:lower>] ::$register;
@@ -99,25 +112,38 @@ macro_rules! define_readwrite_register {
     (
         $(#[$attr:meta])*
         $register:ident {
-            $($field:ident OFFSET($offset:expr) NUMBITS($bits:expr) $values:tt,)*
+            $(
+                $(#[$field_attr:meta])*
+                $field:ident OFFSET($offset:expr) NUMBITS($bits:expr) $values:tt,
+            )*
         }
     ) => {
         paste::paste! {
         $(#[$attr])*
         pub mod [<$register:lower>] {
-            use tock_registers::{interfaces::*, register_bitfields};
+            use tock_registers::interfaces::*;
 
-            register_bitfields! {u64,
+            $crate::documented_bitfields! {u64,
+                $(#[$attr])*
                 pub $register [
-                    $($field OFFSET($offset) NUMBITS($bits) $values,)*
+                    $(
+                        $(#[$field_attr])*
+                        $field OFFSET($offset) NUMBITS($bits) $values,
+                    )*
                 ]
             }
 
+            #[doc = concat!(
+                "Zero-sized access handle for `",
+                stringify!($register),
+                "` system-register operations."
+            )]
             pub struct Reg;
 
             __readable!($register);
             __writeable!($register);
 
+            $(#[$attr])*
             pub const $register: Reg = Reg{};
         }
         pub use  [<$register:lower>] ::$register;
@@ -130,24 +156,37 @@ macro_rules! define_writeonly_register {
     (
         $(#[$attr:meta])*
         $register:ident {
-            $($field:ident OFFSET($offset:expr) NUMBITS($bits:expr) $values:tt,)*
+            $(
+                $(#[$field_attr:meta])*
+                $field:ident OFFSET($offset:expr) NUMBITS($bits:expr) $values:tt,
+            )*
         }
     ) => {
         paste::paste! {
         $(#[$attr])*
         pub mod [<$register:lower>] {
-            use tock_registers::{interfaces::*, register_bitfields};
+            use tock_registers::interfaces::*;
 
-            register_bitfields! {u64,
+            $crate::documented_bitfields! {u64,
+                $(#[$attr])*
                 pub $register [
-                    $($field OFFSET($offset) NUMBITS($bits) $values,)*
+                    $(
+                        $(#[$field_attr])*
+                        $field OFFSET($offset) NUMBITS($bits) $values,
+                    )*
                 ]
             }
 
+            #[doc = concat!(
+                "Zero-sized access handle for `",
+                stringify!($register),
+                "` system-register operations."
+            )]
             pub struct Reg;
 
             __writeable!($register);
 
+            $(#[$attr])*
             pub const $register: Reg = Reg{};
         }
         pub use  [<$register:lower>] ::$register;

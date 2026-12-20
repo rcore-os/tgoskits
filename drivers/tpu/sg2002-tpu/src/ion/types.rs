@@ -35,7 +35,10 @@ impl TryFrom<u32> for IonHeapType {
 /// Ion 缓冲区句柄
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
-pub struct IonHandle(pub u32);
+pub struct IonHandle(
+    /// Raw 32-bit handle value exposed for Ion ABI encoding and lookup.
+    pub u32,
+);
 
 impl Default for IonHandle {
     fn default() -> Self {
@@ -44,11 +47,13 @@ impl Default for IonHandle {
 }
 
 impl IonHandle {
+    /// Allocates the next nonzero process-wide handle using a wrapping counter.
     pub fn new() -> Self {
         static COUNTER: AtomicU32 = AtomicU32::new(1);
         Self(COUNTER.fetch_add(1, Ordering::SeqCst))
     }
 
+    /// Returns the raw 32-bit handle value used by the Ion ABI.
     pub fn as_u32(self) -> u32 {
         self.0
     }
@@ -65,6 +70,10 @@ pub struct IonBuffer {
 }
 
 impl IonBuffer {
+    /// Wraps owned DMA-coherent storage and its logical byte length in a buffer.
+    ///
+    /// The buffer receives a fresh [`IonHandle`]. `size` is stored as supplied;
+    /// callers must keep it consistent with the storage they pass in.
     pub fn new(dma: CoherentArray<u8>, size: usize) -> Self {
         Self {
             handle: IonHandle::new(),
@@ -73,10 +82,16 @@ impl IonBuffer {
         }
     }
 
+    /// Returns the device-visible DMA address of the buffer's first byte.
+    ///
+    /// The address remains valid while this buffer owns the storage.
     pub fn dma_addr(&self) -> DmaAddr {
         self.dma.dma_addr()
     }
 
+    /// Returns a non-null CPU pointer to the buffer's first byte.
+    ///
+    /// The pointer remains valid while this buffer owns the storage.
     pub fn cpu_ptr(&self) -> NonNull<u8> {
         self.dma.as_ptr()
     }
@@ -120,17 +135,26 @@ pub struct IonHandleData {
     pub handle: u32,
 }
 
+/// Byte capacity of the NUL-terminated name in an [`IonHeapData`] record.
 pub const MAX_HEAP_NAME: usize = 32;
+/// Byte capacity of the name in an [`IonAllocData`] allocation request.
 pub const MAX_ION_BUFFER_NAME: usize = 32;
 
+/// C ABI descriptor for one Ion heap returned by a heap query.
 #[repr(C)]
 #[derive(Debug, Copy, Clone, bytemuck::NoUninit)]
 pub struct IonHeapData {
+    /// NUL-terminated heap name padded with zero bytes to [`MAX_HEAP_NAME`].
     pub name: [u8; MAX_HEAP_NAME],
+    /// Heap kind encoded as an [`IonHeapType`] discriminant.
     pub type_: u32,
+    /// Stable identifier of this heap within the Ion device.
     pub heap_id: u32,
+    /// Reserved ABI word; currently zero.
     pub reserved0: u32,
+    /// Reserved ABI word; currently zero.
     pub reserved1: u32,
+    /// Reserved ABI word; currently zero.
     pub reserved2: u32,
 }
 

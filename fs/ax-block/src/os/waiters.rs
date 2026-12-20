@@ -1,3 +1,5 @@
+//! Task-context wait and notification helpers for the block runtime.
+
 use alloc::{sync::Arc, vec::Vec};
 
 use crate::{
@@ -19,6 +21,7 @@ pub struct TaskWaiters {
 }
 
 impl TaskWaiters {
+    /// Creates an empty waiter set.
     pub const fn new() -> Self {
         Self {
             notifications: RawSpinLock::new(Vec::new()),
@@ -136,6 +139,10 @@ impl TaskWaiters {
     }
 
     #[cfg(any(test, feature = "host-test"))]
+    /// Installs a one-shot hook that runs after the current task registers.
+    ///
+    /// The hook runs before the wait predicate is rechecked. This method is
+    /// available only for host tests and panics if a hook is already installed.
     pub fn set_registration_hook(&self, hook: impl FnOnce() + Send + 'static) {
         let previous = self
             .registration_hook
@@ -148,6 +155,10 @@ impl TaskWaiters {
     }
 
     #[cfg(any(test, feature = "host-test"))]
+    /// Installs a one-shot hook that runs immediately before sleeping.
+    ///
+    /// This method is available only for host tests and panics if a hook is
+    /// already installed.
     pub fn set_waiting_hook(&self, hook: impl FnOnce() + Send + 'static) {
         let previous = self
             .waiting_hook
@@ -157,10 +168,12 @@ impl TaskWaiters {
     }
 
     #[cfg(any(test, feature = "host-test"))]
+    /// Returns the number of tasks currently registered to wait.
     pub fn len(&self) -> usize {
         self.notifications.lock_irqsave().len()
     }
     #[cfg(any(test, feature = "host-test"))]
+    /// Returns whether no task is currently registered to wait.
     pub fn is_empty(&self) -> bool {
         self.notifications.lock_irqsave().is_empty()
     }

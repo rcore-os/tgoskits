@@ -59,6 +59,7 @@ impl InodeResize {
             // Size publication starts a bounded shrink; it is not evidence
             // that all mappings have been detached. Do not infer intent from
             // the current link count, which can change while awaiting I/O.
+            commit_published_shrink(device)?;
             truncate_inode_mapping(
                 device,
                 fs,
@@ -66,7 +67,7 @@ impl InodeResize {
                 self.target_size,
                 TruncatePurpose::OrphanRecovery,
             )?;
-            if inode.i_links_count != 0 && fs.orphan_contains(device, self.inode)? {
+            if fs.orphan_contains(device, self.inode)? {
                 finish_orphaned_truncate(device, fs, self.inode)?;
             }
         } else {
@@ -77,19 +78,21 @@ impl InodeResize {
     }
 }
 
+/// Resizes inode `inode_num` to exactly `truncate_size` bytes.
+///
+/// Completes any interrupted shrink before interpreting the new request, then
+/// clears the previous EOF tail when growing or releases unreachable mappings
+/// when shrinking. Device, geometry, journal, and corruption failures are
+/// returned.
 pub fn truncate_inode<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
     inode_num: InodeNumber,
     truncate_size: u64,
 ) -> Ext4Result<()> {
-    let inode = fs.get_inode_by_num(device, inode_num)?;
-    if inode.i_links_count != 0 && fs.orphan_contains(device, inode_num)? {
-        // A prior bounded truncate may have published its new size before
-        // yielding for journal space. Finish that exact orphan intent before
-        // interpreting another resize; size equality alone is not completion.
-        recover_linked_truncate_inode(device, fs, inode_num, inode.size())?;
-    }
+    // Size equality alone is not completion: finish an earlier shrink before
+    // interpreting another resize.
+    finish_pending_truncate(device, fs, inode_num)?;
     truncate_inode_mapping(
         device,
         fs,
@@ -97,6 +100,34 @@ pub fn truncate_inode<B: BlockIo>(
         truncate_size,
         TruncatePurpose::UserResize,
     )
+}
+
+/// Finishes a shrink that published its new size and orphan record but whose
+/// zeroing or block removal has not completed.
+///
+/// A shrink can stop there: the commit of its new size may fail, it may
+/// yield for journal space, or zeroing its EOF tail or a later removal step
+/// may fail. The file then has its new size but may still map blocks past
+/// it, and its EOF block may still hold old bytes past it if the zeroing
+/// never reached the device.
+/// The inode stays in `pending_shrinks` until the shrink finishes, whether
+/// it is still linked or only held open. Orphan recovery finishes it at the
+/// next mount. On a mounted filesystem, truncate, writes that grow the file,
+/// preallocation and hole punching call this first, so those bytes are zero
+/// or unmapped before they can become part of the file, and a hole punch
+/// never zeroes them in place before the new size is durable.
+pub(crate) fn finish_pending_truncate<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+) -> Ext4Result<()> {
+    if !fs.pending_shrinks.contains(&inode_num) {
+        return Ok(());
+    }
+    commit_published_shrink(device)?;
+    let size = fs.get_inode_by_num(device, inode_num)?.size();
+    truncate_inode_mapping(device, fs, inode_num, size, TruncatePurpose::OrphanRecovery)?;
+    finish_orphaned_truncate(device, fs, inode_num)
 }
 
 pub(crate) fn recover_linked_truncate_inode<B: BlockIo>(
@@ -212,11 +243,17 @@ fn truncate_inode_mapping<B: BlockIo>(
                 u64::from(u32::MAX) + 1,
                 &removal,
             )?;
+            let published = publish_truncate_before_zeroing(
+                device,
+                fs,
+                inode_num,
+                &mut inode,
+                truncate_size,
+                purpose,
+                restart_limit.is_some(),
+            )?;
             zero_mapped_inode_tail(device, fs, inode_num, &mut inode, truncate_size)?;
             if let Some(credit_limit) = restart_limit {
-                if purpose == TruncatePurpose::UserResize {
-                    begin_restarted_truncate(device, fs, inode_num, &mut inode, truncate_size)?;
-                }
                 remove_extent_mapping_with_restarts(
                     device,
                     fs,
@@ -226,21 +263,19 @@ fn truncate_inode_mapping<B: BlockIo>(
                     u64::from(u32::MAX) + 1,
                     credit_limit,
                 )?;
-                return if purpose == TruncatePurpose::UserResize {
-                    finish_orphaned_truncate(device, fs, inode_num)
-                } else {
+                if !published {
                     inode.i_size_lo = truncate_size as u32;
                     inode.i_size_high = (truncate_size >> 32) as u32;
-                    finalize_restarted_inode_update(
+                    return finalize_restarted_inode_update(
                         device,
                         fs,
                         inode_num,
                         &mut inode,
                         Ext4InodeMetadataUpdate::truncate_access(),
-                    )
-                };
+                    );
+                }
             } else {
-                return commit_extent_mapping_removal(
+                commit_extent_mapping_removal(
                     device,
                     fs,
                     inode_num,
@@ -251,8 +286,12 @@ fn truncate_inode_mapping<B: BlockIo>(
                         start: MetadataTransactionStart::Join,
                         payload: removal,
                     },
-                );
+                )?;
+                if !published {
+                    return Ok(());
+                }
             }
+            return finish_orphaned_truncate(device, fs, inode_num);
         }
 
         inode.i_size_lo = (truncate_size & 0xffff_ffff) as u32;
@@ -280,11 +319,17 @@ fn truncate_inode_mapping<B: BlockIo>(
     // Linux zeros the retained partial EOF block before detaching later
     // mappings. A corrupt hidden branch therefore still fails during the plan
     // preflight before any data or metadata is changed.
+    let published = publish_truncate_before_zeroing(
+        device,
+        fs,
+        inode_num,
+        &mut inode,
+        truncate_size,
+        purpose,
+        restart_limit.is_some(),
+    )?;
     zero_mapped_inode_tail(device, fs, inode_num, &mut inode, truncate_size)?;
     if let Some(credit_limit) = restart_limit {
-        if purpose == TruncatePurpose::UserResize {
-            begin_restarted_truncate(device, fs, inode_num, &mut inode, truncate_size)?;
-        }
         remove_legacy_mapping_with_restarts(
             device,
             fs,
@@ -294,18 +339,16 @@ fn truncate_inode_mapping<B: BlockIo>(
             u64::from(u32::MAX) + 1,
             credit_limit,
         )?;
-        if purpose == TruncatePurpose::UserResize {
-            finish_orphaned_truncate(device, fs, inode_num)
-        } else {
+        if !published {
             inode.i_size_lo = truncate_size as u32;
             inode.i_size_high = (truncate_size >> 32) as u32;
-            finalize_restarted_inode_update(
+            return finalize_restarted_inode_update(
                 device,
                 fs,
                 inode_num,
                 &mut inode,
                 Ext4InodeMetadataUpdate::truncate_access(),
-            )
+            );
         }
     } else {
         commit_legacy_mapping_removal(
@@ -319,10 +362,18 @@ fn truncate_inode_mapping<B: BlockIo>(
                 start: MetadataTransactionStart::Join,
                 payload: transaction,
             },
-        )
+        )?;
+        if !published {
+            return Ok(());
+        }
     }
+    finish_orphaned_truncate(device, fs, inode_num)
 }
 
+/// Resizes the file resolved from `path` to exactly `truncate_size` bytes.
+///
+/// Returns `NotFound` when the path cannot be resolved; all mapping and
+/// durability errors from [`truncate_inode`] propagate unchanged.
 pub fn truncate<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
@@ -340,15 +391,45 @@ pub fn truncate<B: BlockIo>(
     truncate_inode(device, fs, inode_num, truncate_size)
 }
 
-fn begin_restarted_truncate<B: BlockIo>(
+/// Publishes and commits the new size and an orphan record before a user
+/// shrink zeroes its EOF tail or detaches its mappings in more than one
+/// transaction, and returns whether it did.
+///
+/// The tail is zeroed in place, outside any transaction, so a rollback or a
+/// journal recovery cannot bring it back. Committing first orders it: before
+/// this commit, a failure or a crash leaves the old size over an intact tail.
+/// The inode enters `pending_shrinks` with the new size, before this commit,
+/// and stays there until the shrink finishes: a failed commit leaves the
+/// new size in the running transaction, and `commit_published_shrink`
+/// commits it before anything finishes the shrink; a failed zeroing is not
+/// undone, orphan recovery finishes the shrink after a crash, and on a
+/// mounted filesystem a later truncate, growing write, preallocation or hole
+/// punch finishes it first, even after the inode loses its last name. Without
+/// the commit, these updates would stay in the running transaction, and a
+/// failed or interrupted commit of that transaction would bring back the old
+/// size over a zeroed tail. A shrink to a block boundary that fits in one
+/// transaction zeroes nothing and needs neither. Orphan recovery and the final
+/// reap shrink an inode whose size is already on disk.
+fn publish_truncate_before_zeroing<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
     inode_num: InodeNumber,
     inode: &mut Ext4Inode,
     truncate_size: u64,
-) -> Ext4Result<()> {
+    purpose: TruncatePurpose,
+    restarts: bool,
+) -> Ext4Result<bool> {
+    let zeroes_tail = !truncate_size.is_multiple_of(fs.block_size() as u64);
+    if purpose != TruncatePurpose::UserResize || !(restarts || zeroes_tail) {
+        return Ok(false);
+    }
     let original_inode = *inode;
     let updated = fs.with_metadata_transaction(device, 2, |fs, device| {
+        // A failure in this transaction restores the set with the rest of
+        // the in-memory state, so the shrink is pending only once published.
+        // A failed commit after it leaves the shrink pending, since the
+        // new size stays visible in memory.
+        fs.pending_shrinks.insert(inode_num);
         let mut updated = original_inode;
         updated.i_size_lo = truncate_size as u32;
         updated.i_size_high = (truncate_size >> 32) as u32;
@@ -365,7 +446,23 @@ fn begin_restarted_truncate<B: BlockIo>(
         Ok(updated)
     })?;
     *inode = updated;
-    Ok(())
+    device.commit()?;
+    Ok(true)
+}
+
+/// Commits the running transaction before a pending shrink is finished.
+///
+/// A pending shrink has published its new size and orphan record, but the
+/// commit that makes them durable may have failed without aborting the
+/// journal, for example when the clock gives a time that no commit record
+/// can hold. They then stay in the running transaction. Finishing the shrink
+/// zeroes its EOF tail in place, outside any transaction, so doing that
+/// before they are durable would let a crash bring back the old size over a
+/// zeroed tail. Committing first keeps the order of the first attempt. A
+/// failed commit leaves the tail as it is and the shrink pending; once the
+/// new size is durable, the commit carries only whatever else is running.
+fn commit_published_shrink<B: BlockIo>(device: &mut Jbd2Dev<B>) -> Ext4Result<()> {
+    device.commit()
 }
 
 fn finish_orphaned_truncate<B: BlockIo>(
@@ -375,7 +472,9 @@ fn finish_orphaned_truncate<B: BlockIo>(
 ) -> Ext4Result<()> {
     // An unlinked inode still needs the on-disk orphan chain until its final
     // open reference is reaped, even when this resize freed every data block.
+    // Its shrink is done, though, so a later write need not finish it again.
     if fs.get_inode_by_num(device, inode_num)?.i_links_count == 0 {
+        fs.pending_shrinks.remove(&inode_num);
         return Ok(());
     }
     // Removing a non-head orphan can dirty the predecessor inode-table block,

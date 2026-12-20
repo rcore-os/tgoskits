@@ -188,6 +188,7 @@ pub struct PreemptGuard {
 }
 
 impl PreemptGuard {
+    /// Acquires a guard that disables kernel preemption until it is dropped.
     pub fn new() -> Self {
         Self {
             state: PreemptState::acquire(),
@@ -215,6 +216,7 @@ pub struct IrqSaveGuard {
 }
 
 impl IrqSaveGuard {
+    /// Saves local interrupt state, disables interrupts, and restores it on drop.
     pub fn new() -> Self {
         Self {
             state: IrqSaveState::acquire(),
@@ -283,6 +285,7 @@ pub struct PreemptIrqSaveGuard {
 }
 
 impl PreemptIrqSaveGuard {
+    /// Disables preemption and local interrupts until the returned guard is dropped.
     pub fn new() -> Self {
         Self {
             state: PreemptIrqSaveState::acquire(),

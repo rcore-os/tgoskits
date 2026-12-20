@@ -21,7 +21,7 @@ use ax_net::{
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::{
-    general::{CAP_NET_ADMIN, O_RDWR, S_IFSOCK},
+    general::{CAP_NET_ADMIN, O_RDWR, S_IFSOCK, SOCKFS_MAGIC},
     ioctl::{
         FIONREAD, SIOCADDRT, SIOCDELRT, SIOCGIFADDR, SIOCGIFBRDADDR, SIOCGIFCONF, SIOCGIFDSTADDR,
         SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMAP, SIOCGIFMETRIC, SIOCGIFMTU,
@@ -31,7 +31,7 @@ use linux_raw_sys::{
     net::{AF_INET, ifreq},
 };
 
-use super::{FileLike, Kstat};
+use super::{FileLike, Kstat, StatfsIdentity};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{IoDst, IoSrc, get_file_like},
@@ -802,6 +802,10 @@ impl Deref for Socket {
 }
 
 impl FileLike for Socket {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(SOCKFS_MAGIC))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Ok(())
     }

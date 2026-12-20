@@ -320,7 +320,7 @@ impl<B: ForkBlockIo> Jbd2Dev<B> {
     }
 
     pub(crate) fn fork_clean_publication(&self) -> Ext4Result<(Self, SyncTicket)> {
-        self.ensure_clean_publication_ready()?;
+        self.ensure_superblock_home_ready()?;
         let timestamp = (self.clock)(self.inner._device())?;
         let mut device = Self::with_clock_callback(
             0,
@@ -536,8 +536,8 @@ impl<B: BlockIo> Jbd2Dev<B> {
         Arc::ptr_eq(&self.commits.mount, mount)
     }
 
-    pub(crate) fn ensure_clean_publication_ready(&self) -> Ext4Result<()> {
-        self.ensure_not_aborted("unmount:journal_aborted")?;
+    pub(crate) fn ensure_superblock_home_ready(&self) -> Ext4Result<()> {
+        self.ensure_not_aborted("superblock:home_journal_aborted")?;
         self.ensure_journal_state_reinstallable()?;
         self.ensure_no_active_edits()
     }

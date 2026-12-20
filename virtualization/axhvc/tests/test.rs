@@ -20,11 +20,6 @@ fn hypercall_wire_codes_round_trip_and_reject_unknown_values() {
         HyperCallCode::HypervisorDisable,
         HyperCallCode::HyperVisorPrepareDisable,
         HyperCallCode::HyperVisorDebug,
-        HyperCallCode::HIVCPublishChannel,
-        HyperCallCode::HIVCSubscribChannel,
-        HyperCallCode::HIVCUnPublishChannel,
-        HyperCallCode::HIVCUnSubscribChannel,
-        HyperCallCode::HIVCNotify,
     ];
 
     for (wire, code) in codes.into_iter().enumerate() {
@@ -32,6 +27,7 @@ fn hypercall_wire_codes_round_trip_and_reject_unknown_values() {
         assert_eq!(code as u32, wire as u32);
     }
 
-    let unknown = HyperCallCode::try_from(999).unwrap_err();
-    assert_eq!(unknown.0, 999);
+    for wire in [3, 4, 5, 6, 7, 999] {
+        assert_eq!(HyperCallCode::try_from(wire).unwrap_err().0, wire);
+    }
 }

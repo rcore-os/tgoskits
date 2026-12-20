@@ -7,8 +7,8 @@ use core::sync::atomic::Ordering;
 
 use ax_sync::MutexGuard;
 
-use super::{Location, Mountpoint, PinnedLocation};
-use crate::{RawSpinLock, VfsDomain, VfsResult};
+use super::{Location, MountAnchor, Mountpoint, PinnedLocation};
+use crate::{NamespaceWrite, RawSpinLock, VfsDomain, VfsResult};
 
 /// Namespace identifier, unique within its VFS domain.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -23,33 +23,75 @@ impl NamespaceId {
 
 /// Receives mount table changes after the VFS releases its topology lock.
 pub trait MountEventObserver: Send + Sync {
+    /// Notifies the observer that the visible mount table changed.
+    ///
+    /// The VFS invokes this callback after releasing its topology lock.
     fn mount_changed(&self);
 }
 
 /// A topology mutation and the namespaces that can observe its changes.
 pub(super) struct TopologyUpdate<'a> {
     lock: Option<MutexGuard<'a, ()>>,
+    namespace: Option<NamespaceWrite<'a>>,
     changed: Vec<Arc<MountNamespace>>,
+    pinned_mounts: Vec<Arc<Mountpoint>>,
+    retired_anchors: Vec<Arc<MountAnchor>>,
 }
 
 impl<'a> TopologyUpdate<'a> {
     pub(super) fn new(domain: &'a VfsDomain) -> Self {
+        Self::lock(domain, None)
+    }
+
+    pub(super) fn publication(domain: &'a VfsDomain) -> Self {
+        Self::lock(domain, Some(domain.write_namespace()))
+    }
+
+    fn lock(domain: &'a VfsDomain, namespace: Option<NamespaceWrite<'a>>) -> Self {
         Self {
             lock: Some(domain.topology.lock()),
+            namespace,
             changed: Vec::new(),
+            pinned_mounts: Vec::new(),
+            retired_anchors: Vec::new(),
         }
     }
 
-    pub(super) fn changed_at(&mut self, mount: &Mountpoint) {
-        let mut parent = mount.location();
-        let mut anchor = None;
-        while let Some(location) = parent {
-            parent = location.mountpoint().location();
-            anchor = Some(location);
+    /// Keep weak ancestors alive until after unlocking. In particular, a
+    /// concurrent last tree owner must not make an upgraded parent run its
+    /// final filesystem lease destructor within the topology transaction.
+    pub(super) fn pin_lineage(&mut self, mount: &Mountpoint) -> Option<Arc<Mountpoint>> {
+        let mut parent = mount.parent_mount();
+        let mut root = None;
+        while let Some(mount) = parent {
+            self.pinned_mounts.push(mount.clone());
+            parent = mount.parent_mount();
+            root = Some(mount);
         }
-        let root = anchor
-            .as_ref()
-            .map_or(mount, |path| path.mountpoint().as_ref());
+        root
+    }
+
+    pub(super) fn keep_mount(&mut self, mount: &Arc<Mountpoint>) {
+        self.pinned_mounts.push(mount.clone());
+    }
+
+    /// Snapshot weak propagation links without releasing any upgraded
+    /// owner before both the relation lock and the topology lock are gone.
+    pub(super) fn pin_mounts(&mut self, relations: &[Weak<Mountpoint>]) -> Vec<Arc<Mountpoint>> {
+        relations
+            .iter()
+            .filter_map(Weak::upgrade)
+            .inspect(|mount| self.keep_mount(mount))
+            .collect()
+    }
+
+    pub(super) fn retire_anchor(&mut self, anchor: Option<Arc<MountAnchor>>) {
+        self.retired_anchors.extend(anchor);
+    }
+
+    pub(super) fn changed_at(&mut self, mount: &Mountpoint) {
+        let root = self.pin_lineage(mount);
+        let root = root.as_deref().unwrap_or(mount);
         let mut namespaces = root.namespaces.lock();
         namespaces.retain(|weak| {
             let Some(namespace) = weak.upgrade() else {
@@ -70,6 +112,7 @@ impl<'a> TopologyUpdate<'a> {
 impl Drop for TopologyUpdate<'_> {
     fn drop(&mut self) {
         drop(self.lock.take());
+        drop(self.namespace.take());
         for namespace in &self.changed {
             namespace.notify();
         }
@@ -102,18 +145,18 @@ impl MountNamespace {
 
     /// Creates a namespace anchored at the root of the location's mount tree.
     pub fn from_location(location: &Location) -> Arc<Self> {
-        let mut anchor = location.mountpoint().clone();
-        let _topology = location.mountpoint().domain().topology.lock();
-        while let Some(parent) = anchor.location() {
-            anchor = parent.mountpoint().clone();
-        }
-        Self::new(anchor)
+        let mount = location.mountpoint();
+        let mut topology = TopologyUpdate::new(mount.domain());
+        let root = topology.pin_lineage(mount).unwrap_or_else(|| mount.clone());
+        Self::new(root)
     }
 
+    /// Returns the identifier distinguishing this namespace within its domain.
     pub fn id(&self) -> NamespaceId {
         self.id
     }
 
+    /// Returns the current root mountpoint of this namespace.
     pub fn root_mount(&self) -> Arc<Mountpoint> {
         self.root_mount.lock().clone()
     }
@@ -156,8 +199,8 @@ impl MountNamespace {
     /// Gives a new namespace its own mount tree within this VFS domain.
     pub fn clone_namespace(&self) -> Arc<Self> {
         let root = self.root_mount();
-        let _topology = root.domain().topology.lock();
-        let (root, _) = self.root_mount().clone_tree_locked();
+        let mut topology = TopologyUpdate::publication(root.domain());
+        let (root, _) = self.root_mount().clone_tree_locked(&mut topology);
         root.domain().topology_changed();
         Self::new(root)
     }
@@ -170,8 +213,9 @@ impl MountNamespace {
     ) -> VfsResult<Arc<Self>> {
         let domain_root = self.root_mount();
         let domain = domain_root.domain();
-        let _topology = domain.topology.lock();
-        let (root, mounts) = self.root_mount().clone_tree_locked();
+        let (root, mounts);
+        let mut topology = TopologyUpdate::publication(domain);
+        (root, mounts) = self.root_mount().clone_tree_locked(&mut topology);
         for location in locations {
             if let Some((_, copy)) = mounts
                 .iter()

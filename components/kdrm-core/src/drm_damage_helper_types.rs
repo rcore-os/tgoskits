@@ -12,11 +12,17 @@ use core::mem::size_of;
 use crate::drm_rect_types::DrmRect;
 
 #[repr(C)]
+/// Mutable iteration state used while translating plane damage clips.
 pub struct DrmAtomicHelperDamageIter {
+    /// Source rectangle of the plane update in framebuffer coordinates.
     pub plane_src: DrmRect,
+    /// Pointer to the array of damage clip rectangles in framebuffer coordinates.
     pub clips: *mut DrmRect,
+    /// Number of valid entries in `clips`.
     pub num_clips: u32,
+    /// Index of the next clip to process in `clips`.
     pub curr_clip: u32,
+    /// Whether the entire plane is updated instead of only the listed clips.
     pub full_update: bool,
 }
 
