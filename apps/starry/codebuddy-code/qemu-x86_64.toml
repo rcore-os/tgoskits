@@ -1,0 +1,33 @@
+# Offline CodeBuddy CLI smoke test: node --version, codebuddy --version/--help.
+args = [
+    "-machine",
+    "q35",
+    "-nographic",
+    "-m",
+    "2G",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0",
+]
+uefi = true
+to_bin = true
+fail_regex = [
+    '(?i)\bpanic(?:ked)?\b',
+    "(?m)^STARRY_CODEBUDDY_OFFLINE_FAILED\\s*$",
+]
+timeout = 900
+
+# CodeBuddy's node_modules tree is large; reserve space for the injected overlay
+# and the CLI's runtime state under HOME/CODEBUDDY_CONFIG_DIR.
+[rootfs_preparation]
+min_free_mib = 512
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/codebuddy-offline-smoke.sh"
+success_regex = ["(?m)^STARRY_CODEBUDDY_OFFLINE_PASSED\\s*$"]

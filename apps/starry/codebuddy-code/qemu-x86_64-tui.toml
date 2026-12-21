@@ -1,0 +1,36 @@
+# Interactive TUI scenario: two related turns through a PTY, then clean exit.
+# The host-side driver sets CODEBUDDY_TEST_API_BASE and CODEBUDDY_TEST_TUI=1
+# for prebuild and runs the mock server on 127.0.0.1.
+args = [
+    "-machine",
+    "q35",
+    "-nographic",
+    "-m",
+    "2G",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0",
+]
+uefi = true
+to_bin = true
+fail_regex = [
+    "(?m)^CODEBUDDY_TUI_FAILED\\s*$",
+    "(?i)CodeBuddy TUI failed",
+    "(?i)\\bpanic(?:ked)?\\b",
+    "(?i)page fault",
+    "(?i)segmentation fault",
+]
+timeout = 1800
+
+[rootfs_preparation]
+min_free_mib = 512
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "(. /etc/codebuddy-test-env && sh /usr/libexec/codebuddy-code/tui.sh) || printf 'CODEBUDDY_TUI_FAILED\\n'"
+success_regex = ["(?m)^CODEBUDDY_TUI_PASSED\\s*$"]
