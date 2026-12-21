@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 The TGOSKits contributors.
-//! VirtIO GPU private DRM ioctls translated to the active RDIF device.
+//! VirtIO GPU private DRM ioctls translated to the file's owning RDIF device.
 
 use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
 use core::{
@@ -10,9 +10,12 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use ax_graphics::render::{
-    BlobDescriptor, BufferHandle, Completion, ContextHandle, GpuCapabilities, GpuError, Resource3d,
-    Transfer3d, TransferBox, VirtGpuRender,
+use ax_graphics::{
+    RenderSession,
+    render::{
+        BlobDescriptor, BufferHandle, Completion, ContextHandle, GpuError, Resource3d, Transfer3d,
+        TransferBox, VirtGpuRender,
+    },
 };
 use linux_drm_uapi::virtgpu::*;
 
@@ -23,9 +26,8 @@ use super::{
 use crate::{
     compat::drm::{
         buffer::{gem_mapping::GemPin, gem_types::DrmGemObject},
-        runtime::config::{
-            EBUSY, EFAULT, EINVAL, ENODEV, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE,
-        },
+        device::{private_for_open, private_from_device, private_from_file},
+        runtime::config::{EBUSY, EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE},
         session::{descriptor::reserve_fd, device_types::DrmDevice, file_types::DrmFile},
         sync::fence::FenceRef,
     },
@@ -36,15 +38,9 @@ const MAX_COMMAND: usize = 16 * 1024 * 1024;
 const MAX_HANDLES: usize = 4096;
 const MAX_RESOURCE_SIZE: usize = 256 * 1024 * 1024;
 const MAX_CAPSET_ENUM: u32 = 64;
-fn render_session() -> Result<ax_graphics::RenderSession, i32> {
-    let id = ax_graphics::default_render_id().ok_or(NEG_ENODEV)?;
-    ax_graphics::RenderSession::open(id).map_err(gem::gpu_error_to_errno)
-}
-
 const NEG_EFAULT: i32 = -EFAULT;
 const NEG_EINVAL: i32 = -EINVAL;
 const NEG_EBUSY: i32 = -EBUSY;
-const NEG_ENODEV: i32 = -ENODEV;
 const NEG_ENOENT: i32 = -ENOENT;
 const NEG_ENOMEM: i32 = -ENOMEM;
 const NEG_EOPNOTSUPP: i32 = -EOPNOTSUPP;
@@ -125,7 +121,7 @@ pub(crate) unsafe extern "C" fn open(_dev: *mut DrmDevice, file: *mut DrmFile) -
 
 /// # Safety
 /// Final close has exclusive access after all ioctls and GEM callbacks ended.
-pub(crate) unsafe extern "C" fn postclose(_dev: *mut DrmDevice, file: *mut DrmFile) {
+pub(crate) unsafe extern "C" fn postclose(dev: *mut DrmDevice, file: *mut DrmFile) {
     if file.is_null() {
         return;
     }
@@ -137,7 +133,9 @@ pub(crate) unsafe extern "C" fn postclose(_dev: *mut DrmDevice, file: *mut DrmFi
     // SAFETY: The slot has been cleared and all session borrows have ended.
     let mut private = unsafe { Box::from_raw(raw.cast::<FilePrivate>()) };
     if let Some(context) = private.state.get_mut().context.take() {
-        destroy_context_before_drop(context);
+        // SAFETY: The closing file pins its device, including this driver's private owner.
+        let owner = unsafe { private_from_device(dev) }.expect("open context has a DRM owner");
+        destroy_context_before_drop(&owner.render, context);
     }
     // Dropping the table now releases even attachments retained on detach errors.
 }
@@ -216,33 +214,35 @@ pub(crate) unsafe extern "C" fn gem_close(obj: *mut DrmGemObject, file: *mut Drm
     if !close_handle(private, obj) {
         return;
     }
-    let Ok(session) = render_session() else { return; };
-    let retired = session.with_device_for_cleanup(|gpu| {
-        let (resource, context) = {
-            let mut state = private.state.lock();
-            let Some(entry) = state.attachment(obj) else {
-                return Ok(None);
+    // SAFETY: A file with an attached resource pins the acquired DRM minor.
+    let owner = unsafe { private_from_file(file) }.expect("attached GEM has a DRM owner");
+    let retired = owner
+        .render
+        .with_device(|gpu| {
+            let (resource, context) = {
+                let mut state = private.state.lock();
+                let Some(entry) = state.attachment(obj) else {
+                    return Ok(None);
+                };
+                if entry.handles != 0 {
+                    return Ok(None);
+                }
+                entry.in_flight = true;
+                (entry.handle, state.context)
             };
-            if entry.handles != 0 {
-                return Ok(None);
-            }
-            entry.in_flight = true;
-            (entry.handle, state.context)
-        };
-        let result = match resource {
-            Some(resource) => detach_resource(gpu, context, resource),
-            None => Ok(()),
-        };
-        let mut state = private.state.lock();
-        let entry = state.attachment(obj).ok_or(GpuError::InvalidHandle)?;
-        entry.in_flight = false;
-        result?;
-        entry.handle = None;
-        Ok(state.take_unused(obj))
-    })
-    .and_then(|result| result);
+            let result = match resource {
+                Some(resource) => detach_resource(gpu, context, resource),
+                None => Ok(()),
+            };
+            let mut state = private.state.lock();
+            let entry = state.attachment(obj).ok_or(GpuError::InvalidHandle)?;
+            entry.in_flight = false;
+            result?;
+            entry.handle = None;
+            Ok(state.take_unused(obj))
+        })
+        .and_then(|result| result);
     // The returned owner drops outside both locks, even on the last GEM put.
-    fence::on_gpu_completion();
     if let Err(error) = retired {
         log::warn!("retaining VirtGPU attachment after detach failure: {error}");
     }
@@ -275,24 +275,18 @@ unsafe fn file_private<'a>(file: *const DrmFile) -> Result<&'a FilePrivate, i32>
 }
 
 pub(super) fn with_virgl<T>(
+    render: &RenderSession,
     operation: impl FnOnce(&mut dyn VirtGpuRender) -> Result<T, GpuError>,
 ) -> Result<T, i32> {
-    render_session()?.with_device(|device| {
-        device
-            .render()
-            .ok_or(GpuError::Unsupported)
-            .and_then(operation)
-    })
-    .map_err(gem::gpu_error_to_errno)?
-    .map_err(gem::gpu_error_to_errno)
-}
-
-fn capabilities() -> Result<GpuCapabilities, i32> {
-    let identity = render_session()?.identity().map_err(gem::gpu_error_to_errno)?;
-    if identity.driver_name != "virtio_gpu" {
-        return Err(NEG_EOPNOTSUPP);
-    }
-    render_session()?.capabilities().map_err(gem::gpu_error_to_errno)
+    render
+        .with_device(|device| {
+            device
+                .render()
+                .ok_or(GpuError::Unsupported)
+                .and_then(operation)
+        })
+        .map_err(gem::gpu_error_to_errno)?
+        .map_err(gem::gpu_error_to_errno)
 }
 
 fn context(file: *mut DrmFile) -> Result<Option<ContextHandle>, i32> {
@@ -348,12 +342,17 @@ impl ContextConfig {
 
 fn create_context(
     file: *mut DrmFile,
+    render: &RenderSession,
     config: ContextConfig,
     explicit: bool,
 ) -> Result<ContextHandle, i32> {
     // SAFETY: If non-null, `file` points to an active `DrmFile` structure provided by DRM core.
     let private = unsafe { file_private(file) }?;
-    if !capabilities()?.supports_3d {
+    if !render
+        .capabilities()
+        .map_err(gem::gpu_error_to_errno)?
+        .supports_3d
+    {
         return Err(NEG_EOPNOTSUPP);
     }
     {
@@ -374,7 +373,7 @@ fn create_context(
         "starry-ctx-{}",
         NEXT_CONTEXT.fetch_add(1, Ordering::Relaxed)
     );
-    let created = with_virgl(|virgl| {
+    let created = with_virgl(render, |virgl| {
         let result = virgl.create_context(&name, config.capset_id);
         virgl.ctrl_notify();
         result
@@ -392,23 +391,24 @@ fn create_context(
     }
 }
 
-fn ensure_context(file: *mut DrmFile) -> Result<ContextHandle, i32> {
+fn ensure_context(file: *mut DrmFile, render: &RenderSession) -> Result<ContextHandle, i32> {
     if let Some(context) = context(file)? {
         Ok(context)
     } else {
-        create_context(file, ContextConfig::default(), false)
+        create_context(file, render, ContextConfig::default(), false)
     }
 }
 
 fn attach_resource(
     file: *mut DrmFile,
+    render: &RenderSession,
     context: ContextHandle,
     resource: BufferHandle,
     object: *mut DrmGemObject,
 ) -> Result<(), i32> {
     // SAFETY: The ioctl owns the live file and an independent GEM lookup ref.
     let private = unsafe { file_private(file) }?;
-    with_virgl(|virgl| {
+    with_virgl(render, |virgl| {
         {
             let mut state = private.state.lock();
             let entry = state.attachment(object).ok_or(GpuError::InvalidHandle)?;
@@ -437,19 +437,15 @@ fn attach_resource(
 /// Destroy a closing file's context before dropping the GEM references that
 /// keep its attached resources/backing alive. VirtIO RDIF removes each
 /// accepted detach from its table before returning Busy, so retry is safe.
-fn destroy_context_before_drop(context: ContextHandle) {
+fn destroy_context_before_drop(render: &RenderSession, context: ContextHandle) {
     let mut logged = None;
     loop {
-        let result = render_session()
-            .map_err(|_| GpuError::NotAvailable)
-            .and_then(|session| session.with_device_for_cleanup(|device| {
+        let result = render.with_device(|device| {
             let virgl = device.render().ok_or(GpuError::Unsupported)?;
             let result = virgl.destroy_context(context);
             virgl.ctrl_notify();
             result
-        }));
-        // Cleanup may drain completions without leaving another device IRQ.
-        fence::on_gpu_completion();
+        });
         match result {
             Ok(Ok(())) => return,
             Ok(Err(GpuError::Busy)) => {
@@ -492,8 +488,16 @@ pub(in crate::compat::drm) fn handle(
     payload: &mut [u8],
 ) -> Result<(), i32> {
     match cmd {
-        DRM_IOCTL_VIRTGPU_GETPARAM => getparam(current, record(payload)?),
-        DRM_IOCTL_VIRTGPU_GET_CAPS => get_caps(current, record(payload)?),
+        DRM_IOCTL_VIRTGPU_GETPARAM => getparam(
+            current,
+            &private_for_open(&open.core)?.render,
+            record(payload)?,
+        ),
+        DRM_IOCTL_VIRTGPU_GET_CAPS => get_caps(
+            current,
+            &private_for_open(&open.core)?.render,
+            record(payload)?,
+        ),
         DRM_IOCTL_VIRTGPU_CONTEXT_INIT => context_init(current, open, record(payload)?),
         DRM_IOCTL_VIRTGPU_RESOURCE_CREATE => resource_create(open, record(payload)?),
         DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB => blob_create(current, open, record(payload)?),
@@ -566,12 +570,20 @@ fn write_output(current: &UserTaskRef, address: u64, bytes: &[u8]) -> Result<(),
         .ok_or(NEG_EFAULT)
 }
 
-fn supported_capset(id: u32, version: u32) -> Result<ax_graphics::render::CapsetInfo, i32> {
-    if !capabilities()?.supports_3d {
+fn supported_capset(
+    render: &RenderSession,
+    id: u32,
+    version: u32,
+) -> Result<ax_graphics::render::CapsetInfo, i32> {
+    if !render
+        .capabilities()
+        .map_err(gem::gpu_error_to_errno)?
+        .supports_3d
+    {
         return Err(NEG_EOPNOTSUPP);
     }
     for index in 0..MAX_CAPSET_ENUM {
-        match with_virgl(|virgl| virgl.capset_info(index)) {
+        match with_virgl(render, |virgl| virgl.capset_info(index)) {
             Ok(info) if info.id == id && info.max_version >= version => return Ok(info),
             Ok(_) => {}
             Err(_) => break,
@@ -580,8 +592,12 @@ fn supported_capset(id: u32, version: u32) -> Result<ax_graphics::render::Capset
     Err(NEG_EINVAL)
 }
 
-fn getparam(current: &UserTaskRef, request: &DrmVirtgpuGetparam) -> Result<(), i32> {
-    let caps = capabilities()?;
+fn getparam(
+    current: &UserTaskRef,
+    render: &RenderSession,
+    request: &DrmVirtgpuGetparam,
+) -> Result<(), i32> {
+    let caps = render.capabilities().map_err(gem::gpu_error_to_errno)?;
     // Linux `virtgpu_getparam_ioctl()` writes an `int` through this user
     // pointer, even though the pointer itself is carried in a `u64` field.
     // Writing eight bytes here corrupts the adjacent userspace object for
@@ -593,7 +609,8 @@ fn getparam(current: &UserTaskRef, request: &DrmVirtgpuGetparam) -> Result<(), i
         VIRTGPU_PARAM_HOST_VISIBLE => u32::from(
             caps.supports_blob
                 && caps.supports_context_init
-                && with_virgl(|virgl| Ok(virgl.host_memory_region().is_some())).unwrap_or(false),
+                && with_virgl(render, |virgl| Ok(virgl.host_memory_region().is_some()))
+                    .unwrap_or(false),
         ),
         VIRTGPU_PARAM_CROSS_DEVICE => 0,
         VIRTGPU_PARAM_CONTEXT_INIT => u32::from(caps.supports_context_init),
@@ -603,7 +620,7 @@ fn getparam(current: &UserTaskRef, request: &DrmVirtgpuGetparam) -> Result<(), i
             } else {
                 let mut mask = 0u64;
                 for index in 0..MAX_CAPSET_ENUM {
-                    let Ok(info) = with_virgl(|virgl| virgl.capset_info(index)) else {
+                    let Ok(info) = with_virgl(render, |virgl| virgl.capset_info(index)) else {
                         break;
                     };
                     if info.id < u64::BITS {
@@ -620,7 +637,11 @@ fn getparam(current: &UserTaskRef, request: &DrmVirtgpuGetparam) -> Result<(), i
     write_output(current, request.value, bytemuck::bytes_of(&value))
 }
 
-fn get_caps(current: &UserTaskRef, request: &DrmVirtgpuGetCaps) -> Result<(), i32> {
+fn get_caps(
+    current: &UserTaskRef,
+    render: &RenderSession,
+    request: &DrmVirtgpuGetCaps,
+) -> Result<(), i32> {
     if request.size == 0 {
         return Err(NEG_EINVAL);
     }
@@ -628,9 +649,10 @@ fn get_caps(current: &UserTaskRef, request: &DrmVirtgpuGetCaps) -> Result<(), i3
         return Err(NEG_EFAULT);
     }
 
-    let info = supported_capset(request.cap_set_id, request.cap_set_ver)?;
-    let contents =
-        with_virgl(|virgl| virgl.capset(request.cap_set_id, request.cap_set_ver, info.max_size))?;
+    let info = supported_capset(render, request.cap_set_id, request.cap_set_ver)?;
+    let contents = with_virgl(render, |virgl| {
+        virgl.capset(request.cap_set_id, request.cap_set_ver, info.max_size)
+    })?;
     let copy_len = (request.size as usize).min(contents.len());
     write_output(current, request.addr, &contents[..copy_len])
 }
@@ -640,7 +662,8 @@ fn context_init(
     open: &Client,
     request: &DrmVirtgpuContextInit,
 ) -> Result<(), i32> {
-    let caps = capabilities()?;
+    let render = &private_for_open(&open.core)?.render;
+    let caps = render.capabilities().map_err(gem::gpu_error_to_errno)?;
     if !caps.supports_context_init || !caps.supports_3d {
         return Err(NEG_EINVAL);
     }
@@ -654,39 +677,44 @@ fn context_init(
     let config = ContextConfig::parse(&params)?;
     // Venus advertises capset version 0; max_version is not a requirement to
     // support version 1. Probe the version-independent capset ID here.
-    if supported_capset(config.capset_id, 0).is_err() {
+    if supported_capset(render, config.capset_id, 0).is_err() {
         return Err(NEG_EINVAL);
     }
 
-    create_context(open.core.as_ptr(), config, true).map(|_| ())
+    create_context(open.core.as_ptr(), render, config, true).map(|_| ())
 }
 
-fn publish_resource(open: &Client, info: gem::VirglObjectInfo) -> Result<u32, i32> {
+fn publish_resource(
+    open: &Client,
+    render: &RenderSession,
+    info: gem::VirglObjectInfo,
+) -> Result<u32, i32> {
     let file = open.core.as_ptr();
     let context = info.context;
     let resource = info.resource;
-    let pin = gem::create_virgl_object(&open.core, info)?;
+    let pin = gem::create_virgl_object(&open.core, render, info)?;
     open.core.publish_handle(&pin, || {
         if let Some(context) = context {
-            attach_resource(file, context, resource, pin.as_ptr())?;
+            attach_resource(file, render, context, resource, pin.as_ptr())?;
         }
         Ok(())
     })
 }
 
 fn resource_create(open: &Client, request: &mut DrmVirtgpuResourceCreate) -> Result<(), i32> {
-    if !capabilities().is_ok_and(|caps| caps.supports_3d) {
+    let render = &private_for_open(&open.core)?.render;
+    if !render.capabilities().is_ok_and(|caps| caps.supports_3d) {
         return Err(NEG_EOPNOTSUPP);
     }
 
-    let context = ensure_context(open.core.as_ptr())?;
+    let context = ensure_context(open.core.as_ptr(), render)?;
     let size = blob_gem_size(
         VIRTGPU_BLOB_MEM_GUEST,
         u64::from(request.size).max(PAGE_SIZE as u64),
     )?;
-    let mapping =
-        render_session()?.allocate_mappable_backing(NonZeroUsize::new(size).ok_or(NEG_EINVAL)?)
-            .map_err(gem::gpu_error_to_errno)?;
+    let mapping = render
+        .allocate_mappable_backing(NonZeroUsize::new(size).ok_or(NEG_EINVAL)?)
+        .map_err(gem::gpu_error_to_errno)?;
     let backing = mapping.dma_mapping();
     let desc = Resource3d {
         target: request.target,
@@ -700,14 +728,18 @@ fn resource_create(open: &Client, request: &mut DrmVirtgpuResourceCreate) -> Res
         samples: request.nr_samples,
         flags: request.flags,
     };
-    let (resource, id) = with_virgl(|virgl| {
+    let (resource, id) = with_virgl(render, |virgl| {
         let resource = virgl.create_resource_3d(desc, Some(backing.clone()))?;
         virgl.ctrl_notify();
-        let id = virgl.command_resource_id(resource)?;
-        Ok((resource, id))
+        Ok((resource, virgl.command_resource_id(resource)))
+    })?;
+    let id = id.map_err(|error| {
+        gem::retire(render, resource, None);
+        gem::gpu_error_to_errno(error)
     })?;
     let handle = publish_resource(
         open,
+        render,
         gem::VirglObjectInfo {
             size,
             mapping: Some(mapping),
@@ -746,12 +778,13 @@ fn map(open: &Client, request: &mut DrmVirtgpuMap) -> Result<(), i32> {
 }
 
 fn transfer(open: &Client, request: &DrmVirtgpu3dTransferToHost, to_host: bool) -> Result<(), i32> {
+    let render = &private_for_open(&open.core)?.render;
     let file = open.core.as_ptr();
     let pin = GemPin::lookup(&open.core, request.bo_handle).ok_or(NEG_ENOENT)?;
     let obj = pin.as_ptr();
     let (resource, ..) = gem::virgl_resource_info(obj).ok_or(NEG_EINVAL)?;
-    let context = ensure_context(file)?;
-    attach_resource(file, context, resource, obj)?;
+    let context = ensure_context(file, render)?;
+    attach_resource(file, render, context, resource, obj)?;
     let transfer = Transfer3d {
         resource,
         context,
@@ -768,7 +801,7 @@ fn transfer(open: &Client, request: &DrmVirtgpu3dTransferToHost, to_host: bool) 
         stride: request.stride,
         layer_stride: request.layer_stride,
     };
-    let completion = with_virgl(|virgl| {
+    let completion = with_virgl(render, |virgl| {
         let completion = if to_host {
             virgl.transfer_to_host(transfer)?
         } else {
@@ -787,13 +820,14 @@ fn transfer(open: &Client, request: &DrmVirtgpu3dTransferToHost, to_host: bool) 
     if completion == Completion::Complete {
         return Ok(());
     }
-    let fence = fence::new_completion(completion).ok_or(NEG_ENOMEM)?;
+    let fence = fence::new_completion(render, completion).ok_or(NEG_ENOMEM)?;
     // SAFETY: Both the lookup reference and fence live through insertion.
     let status = unsafe { fence::add_to_object_resv(obj, fence.as_ptr(), usage) };
     if status == 0 { Ok(()) } else { Err(status) }
 }
 
 fn wait(open: &Client, request: &DrmVirtgpu3dWait) -> Result<(), i32> {
+    let render = &private_for_open(&open.core)?.render;
     if request.flags & !VIRTGPU_WAIT_NOWAIT != 0 {
         return Err(NEG_EINVAL);
     }
@@ -803,18 +837,18 @@ fn wait(open: &Client, request: &DrmVirtgpu3dWait) -> Result<(), i32> {
         return Ok(());
     };
     if request.flags & VIRTGPU_WAIT_NOWAIT != 0 {
-        match render_session()?.with_device(|device| device.completion_status(completion)) {
+        match render.with_device(|device| device.completion_status(completion)) {
             Ok(Ok(ax_graphics::render::CompletionStatus::Complete)) => Ok(()),
             Ok(Ok(ax_graphics::render::CompletionStatus::Pending)) => Err(NEG_EBUSY),
             Ok(Err(error)) | Err(error) => Err(gem::gpu_error_to_errno(error)),
         }
     } else {
-        render_session()?.wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT).map_err(|error| {
-            match error {
+        render
+            .wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT)
+            .map_err(|error| match error {
                 GpuError::TimedOut => NEG_ETIME,
                 error => gem::gpu_error_to_errno(error),
-            }
-        })
+            })
     }
 }
 
@@ -836,8 +870,10 @@ fn blob_create(
     open: &Client,
     request: &mut DrmVirtgpuResourceCreateBlob,
 ) -> Result<(), i32> {
+    let owner = private_for_open(&open.core)?;
+    let render = &owner.render;
     let file = open.core.as_ptr();
-    if !capabilities().is_ok_and(|caps| caps.supports_blob) {
+    if !render.capabilities().is_ok_and(|caps| caps.supports_blob) {
         return Err(NEG_EOPNOTSUPP);
     }
 
@@ -867,14 +903,18 @@ fn blob_create(
         return Err(NEG_EINVAL);
     }
     let context = if needs_context {
-        Some(ensure_context(file)?)
+        Some(ensure_context(file, render)?)
     } else {
         context(file).ok().flatten()
     };
     let host_layout = if request.blob_mem == VIRTGPU_BLOB_MEM_HOST3D
         && request.blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE != 0
     {
-        Some(super::host_blob::Layout::new(request.size)?)
+        Some(super::host_blob::Layout::new(
+            render,
+            &owner.bar_slots,
+            request.size,
+        )?)
     } else {
         None
     };
@@ -885,8 +925,9 @@ fn blob_create(
             return Err(NEG_EINVAL);
         };
 
-        let mapping =
-            render_session()?.allocate_mappable_backing(nonzero).map_err(gem::gpu_error_to_errno)?;
+        let mapping = render
+            .allocate_mappable_backing(nonzero)
+            .map_err(gem::gpu_error_to_errno)?;
         let backing = mapping.dma_mapping();
         (Some(mapping), Some(backing))
     } else {
@@ -904,11 +945,14 @@ fn blob_create(
         },
         id: request.blob_id,
     };
-    let (resource, resource_id) = with_virgl(|virgl| {
+    let (resource, resource_id) = with_virgl(render, |virgl| {
         let resource = virgl.create_blob(context, descriptor, backing.clone(), &commands)?;
         virgl.ctrl_notify();
-        let resource_id = virgl.command_resource_id(resource)?;
-        Ok((resource, resource_id))
+        Ok((resource, virgl.command_resource_id(resource)))
+    })?;
+    let resource_id = resource_id.map_err(|error| {
+        gem::retire(render, resource, None);
+        gem::gpu_error_to_errno(error)
     })?;
     // Mapping failure consumes the newly created device resource.
     let host_mapping = host_layout
@@ -917,6 +961,7 @@ fn blob_create(
         .transpose()?;
     let handle = publish_resource(
         open,
+        render,
         gem::VirglObjectInfo {
             size,
             mapping,
@@ -941,6 +986,7 @@ fn execbuffer(
     open: &Client,
     request: &mut DrmVirtgpuExecbuffer,
 ) -> Result<(), i32> {
+    let render = &private_for_open(&open.core)?.render;
     let file = open.core.as_ptr();
     if request.flags & !VIRTGPU_EXECBUF_FLAGS != 0
         || request.size as usize > MAX_COMMAND
@@ -951,7 +997,7 @@ fn execbuffer(
     {
         return Err(NEG_EINVAL);
     }
-    if !capabilities().is_ok_and(|caps| caps.supports_3d) {
+    if !render.capabilities().is_ok_and(|caps| caps.supports_3d) {
         return Err(NEG_EOPNOTSUPP);
     }
     if (request.num_in_syncobjs != 0 || request.num_out_syncobjs != 0)
@@ -959,7 +1005,7 @@ fn execbuffer(
     {
         return Err(NEG_EINVAL);
     }
-    let context = ensure_context(file)?;
+    let context = ensure_context(file, render)?;
     let (capset_id, num_rings) = {
         // SAFETY: The ioctl retains the live file and private allocation.
         let private = unsafe { file_private(file) }?;
@@ -1007,9 +1053,9 @@ fn execbuffer(
         .then(|| reserve_fd(linux_raw_sys::general::O_CLOEXEC as i32))
         .transpose()?;
     for (object, resource) in &resources {
-        attach_resource(file, context, *resource, object.as_ptr())?;
+        attach_resource(file, render, context, *resource, object.as_ptr())?;
     }
-    let completion = with_virgl(|virgl| {
+    let completion = with_virgl(render, |virgl| {
         let completion = if let Some(ring) = ring {
             virgl.submit_ring(context, &command, ring)?
         } else {
@@ -1021,7 +1067,7 @@ fn execbuffer(
 
     // Work is in flight. Record it for every consumer even if another
     // reservation or timeline could not be updated.
-    let fence = fence::new_completion(completion).ok_or(NEG_ENOMEM)?;
+    let fence = fence::new_completion(render, completion).ok_or(NEG_ENOMEM)?;
     let mut reservation = Ok(());
     for (object, _) in &resources {
         gem::record_completion(object.as_ptr(), completion);

@@ -5,6 +5,7 @@
 //! waiters after releasing the device lock.
 
 use alloc::{
+    string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -23,9 +24,8 @@ use virtio_gpu::render::{
 };
 
 use super::{
-    DeviceId, GPU_WAIT_QUEUE, GPU_WORK_NOTIFY, GRAPHICS, MappableBacking, RegisteredGpu,
-    native_boot::BootPath, notify_completions, render, service_owner, service_pending_for_access,
-    wait_gpu_condition,
+    DeviceId, GPU_WORK_NOTIFY, GRAPHICS, MappableBacking, RegisteredGpu, native_boot::BootPath,
+    render, service_owner, service_pending_for_access, wait_gpu_condition,
 };
 
 /// A rendering session pinned to one registered GPU owner and generation.
@@ -90,31 +90,30 @@ impl RenderSession {
         MappableBacking::allocate(&dma, len)
     }
 
+    /// Installs the registration's task-context notification callback once.
+    /// It is invoked after completion progress, outside the device lock.
+    pub fn set_completion_notifier(&self, notify: fn()) {
+        self.owner.completion_notify.init_once(notify);
+    }
+
     pub fn with_device<R>(
         &self,
         access: impl FnOnce(&mut dyn RenderDevice) -> R,
     ) -> Result<R, GpuError> {
-        let mut runtime = self.owner.control.lock();
-        runtime.ensure_running()?;
-        service_pending_for_access(&self.owner, &mut runtime);
-        let result = runtime
-            .device
-            .gpu()
-            .map(access)
-            .ok_or(GpuError::NotAvailable);
-        let drive_display = runtime.device.native_display_work_pending();
-        drop(runtime);
-        if drive_display && GPU_WORK_NOTIFY.is_inited() {
-            kick_worker(&self.owner);
-        }
-        notify_completions();
+        let result = self.access(access);
+        self.owner.notify_completions();
         result
     }
 
-    pub fn with_device_for_cleanup<R>(
-        &self,
-        access: impl FnOnce(&mut dyn RenderDevice) -> R,
-    ) -> Result<R, GpuError> {
+    /// Polls a token on this registration without requeuing its completion
+    /// notifier. The completion worker uses this method to check its own work.
+    pub fn completion_status(&self, completion: Completion) -> Result<CompletionStatus, GpuError> {
+        let result = self.access(|device| device.completion_status(completion));
+        self.owner.completion_wait.notify_all();
+        result?
+    }
+
+    fn access<R>(&self, access: impl FnOnce(&mut dyn RenderDevice) -> R) -> Result<R, GpuError> {
         let mut runtime = self.owner.control.lock();
         runtime.ensure_running()?;
         service_pending_for_access(&self.owner, &mut runtime);
@@ -128,7 +127,6 @@ impl RenderSession {
         if drive_display && GPU_WORK_NOTIFY.is_inited() {
             kick_worker(&self.owner);
         }
-        GPU_WAIT_QUEUE.notify_all();
         result
     }
 
@@ -180,7 +178,9 @@ impl RenderSession {
                         kick_worker(&self.owner);
                     } else {
                         while service_owner(&self.owner) {
-                            GPU_WAIT_QUEUE.wait_timeout(Duration::from_millis(1));
+                            self.owner
+                                .completion_wait
+                                .wait_timeout(Duration::from_millis(1));
                         }
                     }
                     return;
@@ -197,7 +197,9 @@ impl RenderSession {
             }
             drop(runtime);
             service_owner(&self.owner);
-            GPU_WAIT_QUEUE.wait_timeout(Duration::from_millis(1));
+            self.owner
+                .completion_wait
+                .wait_timeout(Duration::from_millis(1));
         }
     }
 }
@@ -215,6 +217,7 @@ type ResultCell<T> = OnceLock<Result<T, DisplayError>>;
 #[must_use = "an accepted display operation must be observed by its caller"]
 #[derive(Clone)]
 pub struct DisplayOperation<T> {
+    owner: Arc<RegisteredGpu>,
     result: Arc<ResultCell<T>>,
 }
 
@@ -226,7 +229,9 @@ impl<T: Copy> DisplayOperation<T> {
     /// Returns `None` on timeout without changing the operation or giving
     /// permission to release memory or replay the request.
     pub fn wait(&self, timeout: Duration) -> Option<Result<T, DisplayError>> {
-        GPU_WAIT_QUEUE.wait_timeout_until(timeout, || self.result().is_some());
+        self.owner
+            .completion_wait
+            .wait_timeout_until(timeout, || self.result().is_some());
         self.result()
     }
 }
@@ -234,6 +239,7 @@ impl<T: Copy> DisplayOperation<T> {
 /// Observation of the retirement of one confirmed layer use.
 #[must_use = "retirement, not commit completion, releases a previous use"]
 pub struct DisplayRetirement {
+    owner: Arc<RegisteredGpu>,
     usage: ImageUseId,
     retired: Arc<OnceLock<()>>,
 }
@@ -249,7 +255,9 @@ impl DisplayRetirement {
 
     /// Returns false on timeout; only a matching retirement can return true.
     pub fn wait(&self, timeout: Duration) -> bool {
-        GPU_WAIT_QUEUE.wait_timeout_until(timeout, || self.is_retired());
+        self.owner
+            .completion_wait
+            .wait_timeout_until(timeout, || self.is_retired());
         self.is_retired()
     }
 }
@@ -287,6 +295,7 @@ pub(super) struct SessionEvents {
 impl SessionEvents {
     fn track<T: Copy>(
         &mut self,
+        owner: &Arc<RegisteredGpu>,
         submission: Submission<T>,
         result: Arc<ResultCell<T>>,
         slot: impl FnOnce(Arc<ResultCell<T>>) -> OperationResult,
@@ -297,7 +306,10 @@ impl SessionEvents {
             }
             Submission::Pending(id) => self.accepted.push((id, slot(result.clone()))),
         }
-        DisplayOperation { result }
+        DisplayOperation {
+            owner: owner.clone(),
+            result,
+        }
     }
 
     fn complete<T>(
@@ -320,6 +332,7 @@ impl SessionEvents {
 
     pub(super) fn submit(
         &mut self,
+        owner: &Arc<RegisteredGpu>,
         display: &mut dyn DisplayController,
         request: DisplayTransaction,
         presentation: Option<(PipelineId, Weak<OnceLock<PresentationInfo>>)>,
@@ -351,7 +364,7 @@ impl SessionEvents {
                 observation,
             });
         }
-        Ok(self.track(submission, result, OperationResult::Commit))
+        Ok(self.track(owner, submission, result, OperationResult::Commit))
     }
 
     fn reserve_commit(&mut self, presentation: bool) -> Result<(), DisplayError> {
@@ -450,6 +463,11 @@ impl DisplaySession {
 
     pub fn device_id(&self) -> DeviceId {
         self.id
+    }
+
+    /// Name of the device that owns the native display.
+    pub fn device_name(&self) -> String {
+        self.owner.control.lock().device.name().into()
     }
 
     /// DMA binding of this registration, for importing memory into the
@@ -561,7 +579,11 @@ impl DisplaySession {
             .iter()
             .find_map(|(key, slot)| (*key == usage).then(|| slot.upgrade()).flatten())
         {
-            return Ok(Some(DisplayRetirement { usage, retired }));
+            return Ok(Some(DisplayRetirement {
+                owner: self.owner.clone(),
+                usage,
+                retired,
+            }));
         }
         events
             .retirement
@@ -569,7 +591,11 @@ impl DisplaySession {
             .map_err(|_| DisplayError::OutOfMemory)?;
         let retired = Arc::new(OnceLock::new());
         events.retirement.push((usage, Arc::downgrade(&retired)));
-        Ok(Some(DisplayRetirement { usage, retired }))
+        Ok(Some(DisplayRetirement {
+            owner: self.owner.clone(),
+            usage,
+            retired,
+        }))
     }
 
     pub fn submit(
@@ -614,7 +640,7 @@ impl DisplaySession {
                 error: DisplayError::Unsupported,
             });
         };
-        let tracked = events.submit(display, request, presentation);
+        let tracked = events.submit(&self.owner, display, request, presentation);
         drop(runtime);
         kick_worker(&self.owner);
         tracked
@@ -640,7 +666,7 @@ impl DisplaySession {
             runtime
                 .session_events()
                 .expect("stable under device lock")
-                .track(value, result, OperationResult::Release)
+                .track(&self.owner, value, result, OperationResult::Release)
         });
         drop(runtime);
         kick_worker(&self.owner);

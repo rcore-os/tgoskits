@@ -37,7 +37,7 @@ use crate::compat::drm::{
         gem::{drm_gem_object_get, drm_gem_object_put},
         gem_types::DrmGemObject,
     },
-    device::{DriverPrivate, private_from_device},
+    device::{KmsPrivate, kms_from_device},
     display::{
         atomic::{
             drm_atomic_add_affected_planes, drm_atomic_get_new_crtc_state,
@@ -151,11 +151,11 @@ fn pixel_format_of(fourcc: FourCc) -> Option<PixelFormat> {
 }
 
 /// Advertise only formats understood by both the output and this DRM adapter.
-pub(crate) fn scanout_formats(private: &DriverPrivate) -> Result<Vec<u32>, i32> {
-    let (topology, _) = private.session.snapshot().map_err(session_errno)?;
-    let formats = primary_capabilities(&topology, private.output)?
-        .formats
-        .as_slice();
+pub(crate) fn scanout_formats(
+    topology: &tx::DisplayTopology,
+    output: OutputId,
+) -> Result<Vec<u32>, i32> {
+    let formats = primary_capabilities(topology, output)?.formats.as_slice();
     let fourcc: Vec<u32> = DRM_PIXEL_FORMATS
         .iter()
         .filter_map(|(code, pixel)| {
@@ -196,7 +196,7 @@ fn primary_capabilities(
         .ok_or(NEG_EOPNOTSUPP)
 }
 
-fn output_modes(private: &DriverPrivate) -> Option<(bool, Vec<tx::ModeInfo>)> {
+fn output_modes(private: &KmsPrivate) -> Option<(bool, Vec<tx::ModeInfo>)> {
     let (topology, _) = private.session.snapshot().ok()?;
     let output = topology
         .outputs
@@ -249,7 +249,7 @@ pub(crate) unsafe extern "C" fn connector_detect(
     // SAFETY: connector was checked non-null above; reading its owning dev field.
     let dev = unsafe { (*connector).dev };
     // SAFETY: `dev_private` remains retained by the DRM core release callback.
-    let Some(private) = (unsafe { private_from_device(dev) }) else {
+    let Some(private) = (unsafe { kms_from_device(dev) }) else {
         return CONNECTOR_STATUS_DISCONNECTED;
     };
     let connected = output_modes(private).is_some_and(|(connected, _)| connected);
@@ -272,7 +272,7 @@ pub(crate) unsafe extern "C" fn connector_get_modes(connector: *mut DrmConnector
     // SAFETY: connector was checked non-null above; reading (*connector).dev to look up device private state.
     let dev = unsafe { (*connector).dev };
     // SAFETY: the core-owned device pointer remains valid during callbacks.
-    let Some(private) = (unsafe { private_from_device(dev) }) else {
+    let Some(private) = (unsafe { kms_from_device(dev) }) else {
         return 0;
     };
     let Some((_, modes)) = output_modes(private).filter(|(connected, _)| *connected) else {
@@ -332,7 +332,7 @@ pub(crate) unsafe extern "C" fn best_encoder(
     // SAFETY: connector is live for the callback duration.
     let dev = unsafe { (*connector).dev };
     // SAFETY: the device-private owner keeps the embedded pipe stable.
-    let Some(private) = (unsafe { private_from_device(dev) }) else {
+    let Some(private) = (unsafe { kms_from_device(dev) }) else {
         return ptr::null_mut();
     };
     // SAFETY: pipe is initialized before registration and remains pinned in Arc.
@@ -429,7 +429,7 @@ fn valid_dimensions(width: u32, height: u32) -> bool {
 /// `private` must belong to the device that owns `pipe` and `atomic`; the core
 /// retains the transaction's new state for the duration of the callback.
 unsafe fn resolve(
-    private: &DriverPrivate,
+    private: &KmsPrivate,
     pipe: *mut OutputObjects,
     atomic: *mut DrmAtomicCommit,
 ) -> Result<Resolved, i32> {
@@ -752,7 +752,7 @@ pub(crate) unsafe extern "C" fn atomic_check(
     state: *mut DrmAtomicCommit,
 ) -> i32 {
     // SAFETY: The core retains this device and its pinned private pipe.
-    let Some(private) = (unsafe { private_from_device(dev) }) else {
+    let Some(private) = (unsafe { kms_from_device(dev) }) else {
         return NEG_ENODEV;
     };
     // SAFETY: The core retains the transaction under the modeset locks.
@@ -863,7 +863,7 @@ unsafe fn stage_display_commit(
     // its pre-swap callback, under the modeset commit serialization.
     let dev = unsafe { (*atomic).dev };
     // SAFETY: `dev` is retained by the atomic helper; device private data remains pinned.
-    let Some(private) = (unsafe { private_from_device(dev) }) else {
+    let Some(private) = (unsafe { kms_from_device(dev) }) else {
         return Err(NEG_ENODEV);
     };
     // SAFETY: `dev` is a live DRM device pointer retained for this commit transaction.
@@ -905,7 +905,7 @@ unsafe fn stage_display_commit(
 /// Reserve rollback storage before creating each view. A move has no
 /// replacement, but still needs one completion node for the transaction.
 fn prepare_planes(
-    private: &DriverPrivate,
+    private: &KmsPrivate,
     resolved: &Resolved,
     planes: &mut [Option<PlaneCommit>; 2],
 ) -> Result<DisplayOperation<tx::CommitId>, i32> {
@@ -995,8 +995,7 @@ unsafe fn finish_commit(atomic: *mut DrmAtomicCommit, accepted: Option<AcceptedD
     // The commit reference pins the device until the tail returns.
     unsafe {
         if let Some(staged) = accepted {
-            let private =
-                private_from_device((*atomic).dev).expect("accepted device remains pinned");
+            let private = kms_from_device((*atomic).dev).expect("accepted device remains pinned");
             finish_display_tail(atomic, private, staged);
         } else {
             drm_atomic_helper_commit_tail(atomic);
@@ -1009,7 +1008,7 @@ unsafe fn finish_commit(atomic: *mut DrmAtomicCommit, accepted: Option<AcceptedD
 /// have completed. `staged` must be its uniquely owned accepted submission.
 unsafe fn finish_display_tail(
     atomic: *mut DrmAtomicCommit,
-    private: &DriverPrivate,
+    private: &KmsPrivate,
     staged: AcceptedDisplay,
 ) {
     // SAFETY: The commit worker retains the device, atomic state and helper
@@ -1054,7 +1053,7 @@ unsafe fn primary_requested(atomic: *mut DrmAtomicCommit, pipe: *mut OutputObjec
     }
 }
 
-fn atomic_affects_pipe(atomic: *mut DrmAtomicCommit, private: &DriverPrivate) -> bool {
+fn atomic_affects_pipe(atomic: *mut DrmAtomicCommit, private: &KmsPrivate) -> bool {
     // SAFETY: The commit worker retains the checked state and the registered pipe.
     unsafe {
         let pipe = private.pipe.get();
@@ -1067,7 +1066,7 @@ fn atomic_affects_pipe(atomic: *mut DrmAtomicCommit, private: &DriverPrivate) ->
     }
 }
 
-fn publish_planes(private: &DriverPrivate, staged: AcceptedDisplay) {
+fn publish_planes(private: &KmsPrivate, staged: AcceptedDisplay) {
     let mut event = staged.event;
     for (index, plane) in staged.planes.into_iter().enumerate() {
         let Some(plane) = plane else { continue };

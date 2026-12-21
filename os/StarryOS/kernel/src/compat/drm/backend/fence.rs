@@ -5,6 +5,7 @@
 use alloc::{boxed::Box, string::String};
 use core::{
     ffi::{c_char, c_void},
+    marker::PhantomData,
     mem::{offset_of, size_of},
     ptr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -12,7 +13,7 @@ use core::{
 };
 
 use ax_graphics::{
-    DisplayOperation, DisplaySession,
+    DisplayOperation, DisplaySession, RenderSession,
     rdif_display::transaction::{CommitId, DisplayError as NativeDisplayError, DisplayImageId},
     render::{Completion, CompletionStatus, GpuError},
 };
@@ -53,19 +54,30 @@ struct RdifFence {
 }
 
 #[repr(C)]
-struct PendingFence {
+struct PendingFence<Owner> {
     fence: *mut DmaFence,
-    next: *mut PendingFence,
+    next: *mut Self,
+    owner: Owner,
     keepalive_object: *mut DrmGemObject,
     keepalive_framebuffer: *mut DrmFramebuffer,
     event_crtc: *mut DrmCrtc,
     event: *mut DrmPendingVblankEvent,
 }
 
-#[derive(Default)]
-struct PendingList {
+struct PendingList<Owner> {
     head: usize,
     tail: usize,
+    owner: PhantomData<Owner>,
+}
+
+impl<Owner> Default for PendingList<Owner> {
+    fn default() -> Self {
+        Self {
+            head: 0,
+            tail: 0,
+            owner: PhantomData,
+        }
+    }
 }
 
 /// Queue of native display obligations. Each node owes a terminal result, an
@@ -119,12 +131,12 @@ struct PendingNative {
     release: Option<DisplayOperation<()>>,
 }
 
-impl PendingList {
-    fn push(&mut self, node: *mut PendingFence) {
+impl<Owner> PendingList<Owner> {
+    fn push(&mut self, node: *mut PendingFence<Owner>) {
         debug_assert!(!node.is_null());
         // SAFETY: 'node' is guaranteed non-null, aligned, and pointing to a newly allocated PendingFence node.
         unsafe { (*node).next = ptr::null_mut() };
-        let tail = self.tail as *mut PendingFence;
+        let tail = self.tail as *mut PendingFence<Owner>;
         if tail.is_null() {
             self.head = node as usize;
         } else {
@@ -134,8 +146,8 @@ impl PendingList {
         self.tail = node as usize;
     }
 
-    fn take(&mut self) -> *mut PendingFence {
-        let head = self.head as *mut PendingFence;
+    fn take(&mut self) -> *mut PendingFence<Owner> {
+        let head = self.head as *mut PendingFence<Owner>;
         self.head = 0;
         self.tail = 0;
         head
@@ -144,7 +156,7 @@ impl PendingList {
 
 struct CompletionQueue {
     work: core::cell::UnsafeCell<WorkItem>,
-    pending: spin::Mutex<PendingList>,
+    pending: spin::Mutex<PendingList<RenderSession>>,
     native: spin::Mutex<NativeList>,
     requested: AtomicBool,
 }
@@ -245,8 +257,9 @@ pub(crate) fn on_gpu_completion() {
     schedule_completion_worker();
 }
 
-pub(crate) fn new_completion(completion: Completion) -> Option<FenceRef> {
+pub(crate) fn new_completion(render: &RenderSession, completion: Completion) -> Option<FenceRef> {
     let fence = new_completion_with_owners(
+        render,
         completion,
         ptr::null_mut(),
         ptr::null_mut(),
@@ -261,6 +274,7 @@ pub(crate) fn new_completion(completion: Completion) -> Option<FenceRef> {
 /// and `event` until RDIF has reached a terminal completion state. The caller
 /// transfers one GEM reference for pending completions.
 fn new_completion_with_owners(
+    render: &RenderSession,
     completion: Completion,
     keepalive_object: *mut DrmGemObject,
     keepalive_framebuffer: *mut DrmFramebuffer,
@@ -269,7 +283,7 @@ fn new_completion_with_owners(
 ) -> *mut DmaFence {
     if !COMPLETIONS.is_inited() {
         if let Completion::Pending(_) = completion {
-            let result = wait_for_completion(completion);
+            let result = wait_for_completion(render, completion);
             if result.is_err() {
                 log::debug!("RDIF completion failed while the fence worker was unavailable");
             }
@@ -288,7 +302,7 @@ fn new_completion_with_owners(
         if let Completion::Pending(_) = completion {
             // Do not let an OOM path report a pending operation complete.
             // The caller still owns its original resources while we wait.
-            let result = wait_for_completion(completion);
+            let result = wait_for_completion(render, completion);
             if result.is_err() {
                 log::debug!("RDIF completion failed while allocating a dma-fence");
             }
@@ -309,13 +323,14 @@ fn new_completion_with_owners(
             let queue = COMPLETIONS.get().expect("completion queue initialized");
             // Allocate the queue node before taking the spin lock: DRM's
             // allocator may sleep on memory pressure.
-            let node = kmalloc(size_of::<PendingFence>(), GFP_KERNEL).cast::<PendingFence>();
+            let node = kmalloc(size_of::<PendingFence<RenderSession>>(), GFP_KERNEL)
+                .cast::<PendingFence<RenderSession>>();
             if node.is_null() {
                 // Falling back to an immediate signal here lets both a
                 // userspace fence and object destruction outrun real device
                 // use. Wait synchronously, then publish only the terminal
                 // completion status.
-                let result = wait_for_completion(completion);
+                let result = wait_for_completion(render, completion);
                 // SAFETY: 'fence' is a valid, live DmaFence initialized above. 'keepalive_object', 'keepalive_framebuffer',
                 // 'event_crtc', and 'event' are caller-provided references whose ownership is consumed here following synchronous terminal completion.
                 unsafe {
@@ -342,6 +357,7 @@ fn new_completion_with_owners(
                     PendingFence {
                         fence,
                         next: ptr::null_mut(),
+                        owner: render.clone(),
                         keepalive_object,
                         keepalive_framebuffer,
                         event_crtc,
@@ -622,14 +638,7 @@ fn poll_pending_completions() -> usize {
     let native = poll_native_completions(queue);
     let mut pending = PendingList::default();
     pending.head = queue.pending.lock().take() as usize;
-    let confirmed = poll_completions(&mut pending, |completion| {
-        let session = ax_graphics::default_render_id()
-            .and_then(|id| ax_graphics::RenderSession::open(id).ok())
-            .ok_or(GpuError::NotAvailable)?;
-        session
-            .with_device_for_cleanup(|gpu| gpu.completion_status(completion))
-            .and_then(core::convert::identity)
-    });
+    let confirmed = poll_completions(&mut pending, RenderSession::completion_status);
     // Keep every unconfirmed owner pinned, without blocking unrelated
     // contexts/rings behind it. IRQ service and the pump schedule later passes.
     let mut node = pending.take();
@@ -835,9 +844,9 @@ unsafe fn completion_worker(_work: *mut WorkItem) {
 /// Check each independent RDIF token once; only confirmed completion or DMA-
 /// stopping device loss authorizes dropping the queue's resource owners.
 /// Returns how many tokens the pass confirmed terminal.
-fn poll_completions(
-    pending: &mut PendingList,
-    mut status: impl FnMut(Completion) -> Result<CompletionStatus, GpuError>,
+fn poll_completions<Owner>(
+    pending: &mut PendingList<Owner>,
+    mut status: impl FnMut(&Owner, Completion) -> Result<CompletionStatus, GpuError>,
 ) -> usize {
     let mut confirmed = 0;
     let mut node = pending.take();
@@ -847,7 +856,8 @@ fn poll_completions(
             let fence = (*node).fence;
             ((*node).next, fence, (*fence.cast::<RdifFence>()).completion)
         };
-        let terminal = match status(completion) {
+        // SAFETY: The detached node owns its registration throughout the query.
+        let terminal = match status(unsafe { &(*node).owner }, completion) {
             Ok(CompletionStatus::Complete) => Some(false),
             Err(GpuError::DeviceLost) => Some(true),
             Ok(CompletionStatus::Pending) | Err(_) => None,
@@ -876,16 +886,13 @@ fn poll_completions(
     confirmed
 }
 
-fn wait_for_completion(completion: Completion) -> Result<(), GpuError> {
+fn wait_for_completion(render: &RenderSession, completion: Completion) -> Result<(), GpuError> {
     let Completion::Pending(_) = completion else {
         return Ok(());
     };
     let mut last_retry_error = None;
     loop {
-        let session = ax_graphics::default_render_id()
-            .and_then(|id| ax_graphics::RenderSession::open(id).ok())
-            .ok_or(GpuError::NotAvailable)?;
-        match session.wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT) {
+        match render.wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT) {
             Ok(()) => return Ok(()),
             Err(GpuError::TimedOut) => continue,
             // RDIF explicitly guarantees that DeviceLost stops all device
@@ -962,16 +969,16 @@ mod tests {
             for (index, object) in objects.iter_mut().enumerate() {
                 crate::compat::drm::runtime::memory::kref_init(ptr::addr_of_mut!(object.refcount));
                 drm_gem_object_get(object);
-                let fence = allocate_fence(Completion::Pending(
-                    NonZeroU64::new(index as u64 + 1).unwrap(),
-                ));
+                let fence = allocate_fence(Completion::Pending(NonZeroU64::new(1).unwrap()));
                 assert!(!fence.is_null());
                 fences[index] = dma_fence_get(fence);
-                let node = kmalloc(size_of::<PendingFence>(), GFP_KERNEL).cast::<PendingFence>();
+                let node = kmalloc(size_of::<PendingFence<usize>>(), GFP_KERNEL)
+                    .cast::<PendingFence<usize>>();
                 assert!(!node.is_null());
                 node.write(PendingFence {
                     fence,
                     next: ptr::null_mut(),
+                    owner: index,
                     keepalive_object: object,
                     keepalive_framebuffer: ptr::null_mut(),
                     event_crtc: ptr::null_mut(),
@@ -984,9 +991,9 @@ mod tests {
                 (*fences[1]).context,
                 "independent RDIF tokens must not be deduplicated as one timeline"
             );
-            poll_completions(&mut pending, |completion| match completion {
-                Completion::Pending(id) if id.get() == 1 => Ok(CompletionStatus::Pending),
-                Completion::Pending(id) if id.get() == 2 => Ok(CompletionStatus::Complete),
+            poll_completions(&mut pending, |owner, _| match owner {
+                0 => Ok(CompletionStatus::Pending),
+                1 => Ok(CompletionStatus::Complete),
                 _ => Err(GpuError::Busy),
             });
             assert!(!dma_fence_is_signaled(fences[0]));
@@ -1000,7 +1007,7 @@ mod tests {
             }
             // A transient query failure did not authorize freeing backing.
             // DeviceLost is the RDIF guarantee that all DMA has stopped.
-            poll_completions(&mut pending, |_| Err(GpuError::DeviceLost));
+            poll_completions(&mut pending, |_, _| Err(GpuError::DeviceLost));
             assert_eq!(pending.head, 0);
             for (index, fence) in fences.into_iter().enumerate() {
                 assert!(dma_fence_is_signaled(fence));

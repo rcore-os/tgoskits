@@ -6,7 +6,7 @@ use alloc::{boxed::Box, sync::Arc};
 use core::{ffi::c_void, num::NonZeroUsize, ptr};
 
 use ax_graphics::{
-    MappableBacking,
+    MappableBacking, RenderSession,
     render::{BufferDescriptor, BufferHandle, Completion, GpuError, PixelFormat, Resource3d},
 };
 use dma_api::{DeviceDma, DmaDirection, DmaMapping};
@@ -23,15 +23,11 @@ use crate::compat::drm::{
         gem_types::{DrmGemObject, DrmGemObjectFuncs},
         prime::{DmaBufAttachment, attachment_errno, drm_gem_prime_export, drm_prime_gem_destroy},
     },
+    device::{private_for_open, private_from_device},
     display::plane::drm_any_plane_has_format,
     runtime::config::{PAGE_SIZE, err_ptr},
     session::{device_types::DrmDevice, file::OpenFile, file_types::DrmFile},
 };
-
-fn render_session() -> Result<ax_graphics::RenderSession, i32> {
-    let id = ax_graphics::default_render_id().ok_or(NEG_ENODEV)?;
-    ax_graphics::RenderSession::open(id).map_err(gpu_error_to_errno)
-}
 
 const NEG_EINVAL: i32 = -crate::compat::drm::runtime::config::EINVAL;
 const NEG_ENOENT: i32 = -crate::compat::drm::runtime::config::ENOENT;
@@ -53,6 +49,7 @@ static GEM_FUNCS: DrmGemObjectFuncs = DrmGemObjectFuncs {
 #[repr(C)]
 struct AxFramebuffer {
     base: DrmFramebuffer,
+    render: RenderSession,
     scanout_resource: Option<BufferHandle>,
 }
 
@@ -75,6 +72,20 @@ struct ObjectPrivate {
     state: spin::Mutex<ObjectState>,
 }
 
+struct OwnedResource {
+    render: RenderSession,
+    handle: BufferHandle,
+}
+
+impl OwnedResource {
+    fn new(render: &RenderSession, handle: BufferHandle) -> Self {
+        Self {
+            render: render.clone(),
+            handle,
+        }
+    }
+}
+
 struct ObjectState {
     size: usize,
     width: u32,
@@ -84,7 +95,7 @@ struct ObjectState {
     mapping: Option<Arc<MappableBacking>>,
     host_mapping: Option<super::host_blob::HostMapping>,
     backing: Option<DmaMapping>,
-    resource: Option<BufferHandle>,
+    resource: Option<OwnedResource>,
     resource_3d: Option<Resource3d>,
     context: Option<ax_graphics::render::ContextHandle>,
     last_completion: Option<Completion>,
@@ -124,7 +135,7 @@ impl Drop for ObjectState {
                 .host_mapping
                 .take()
                 .map(|mapping| mapping.into_reservation());
-            retire(resource, guard);
+            retire(&resource.render, resource.handle, guard);
         }
     }
 }
@@ -215,15 +226,15 @@ pub(in crate::compat::drm) fn dumb_create(
         return Err(NEG_EINVAL);
     };
 
-    let mapping =
-        render_session()?.allocate_mappable_backing(nonzero_size).map_err(gpu_error_to_errno)?;
-    let backing = mapping.dma_mapping();
-    let capabilities = render_session()?
-        .capabilities()
+    let render = &private_for_open(open)?.render;
+    let mapping = render
+        .allocate_mappable_backing(nonzero_size)
         .map_err(gpu_error_to_errno)?;
+    let backing = mapping.dma_mapping();
+    let capabilities = render.capabilities().map_err(gpu_error_to_errno)?;
     let resource = match capabilities.supports_image_2d {
         true => {
-            match render_session()?.with_device(|device| {
+            match render.with_device(|device| {
                 device.create_buffer(
                     BufferDescriptor::Image2d {
                         width: request.width,
@@ -248,7 +259,7 @@ pub(in crate::compat::drm) fn dumb_create(
     state.format = Some(format);
     state.mapping = Some(mapping);
     state.backing = Some(backing);
-    state.resource = resource;
+    state.resource = resource.map(|handle| OwnedResource::new(render, handle));
 
     let pin = allocate_for_file(open, state)?;
     request.handle = open.publish_handle(&pin, || Ok(()))?;
@@ -290,8 +301,13 @@ pub(crate) unsafe fn create_framebuffer(
     if dev.is_null() || file.is_null() || format.is_null() || command.is_null() {
         return err_ptr::<DrmFramebuffer>(NEG_EINVAL);
     }
+    // SAFETY: The modeset callback retains the live device.
+    let Some(private) = (unsafe { private_from_device(dev) }) else {
+        return err_ptr(NEG_ENODEV);
+    };
     let Ok(framebuffer) = Box::try_new(AxFramebuffer {
         base: DrmFramebuffer::default(),
+        render: private.render.clone(),
         scanout_resource: None,
     }) else {
         return err_ptr(NEG_ENOMEM);
@@ -334,14 +350,15 @@ pub(crate) unsafe fn create_framebuffer(
                 || state.format != Some(pixel_format))
     };
     if needs_resource {
-        let resource = match create_framebuffer_scanout_resource(base, pixel_format) {
-            Ok(resource) => resource,
-            Err(error) => {
-                // SAFETY: Release framebuffer references on error.
-                unsafe { drm_framebuffer_put(base) };
-                return err_ptr::<DrmFramebuffer>(error);
-            }
-        };
+        let resource =
+            match create_framebuffer_scanout_resource(&private.render, base, pixel_format) {
+                Ok(resource) => resource,
+                Err(error) => {
+                    // SAFETY: Release framebuffer references on error.
+                    unsafe { drm_framebuffer_put(base) };
+                    return err_ptr::<DrmFramebuffer>(error);
+                }
+            };
         // SAFETY: `framebuffer` is exclusively owned during initialization.
         unsafe { (*framebuffer).scanout_resource = Some(resource) };
     }
@@ -361,7 +378,12 @@ pub(crate) fn framebuffer_handle(framebuffer: *const DrmFramebuffer) -> Option<B
     let object = unsafe { (*framebuffer.cast::<AxFramebuffer>()).base.object(0) };
     // SAFETY: the framebuffer retains the GEM object through this lookup.
     let private = unsafe { private_from_object(object) }?;
-    private.state.lock().resource
+    private
+        .state
+        .lock()
+        .resource
+        .as_ref()
+        .map(|owned| owned.handle)
 }
 
 /// Validate host 3D images against resource geometry because their shadow
@@ -406,6 +428,11 @@ unsafe fn ax_gem_fb_init(
         };
         // SAFETY: No other owner will release this lookup reference.
         let pin = unsafe { GemPin::from_owned(object) };
+        // SAFETY: The pin retains the object; PRIME imports have their own
+        // receiver-side GEM, never a foreign device-local resource handle.
+        if unsafe { (*pin.as_ptr()).dev } != dev {
+            return NEG_EINVAL;
+        }
         let Ok(min_pitch) = usize::try_from(info.min_pitch(plane, width)) else {
             return -crate::compat::drm::runtime::config::EOVERFLOW;
         };
@@ -428,12 +455,15 @@ unsafe fn ax_gem_fb_init(
 }
 
 fn create_framebuffer_scanout_resource(
+    render: &RenderSession,
     framebuffer: *mut DrmFramebuffer,
     pixel_format: PixelFormat,
 ) -> Result<BufferHandle, i32> {
     if framebuffer.is_null()
         || !matches!(pixel_format, PixelFormat::Xrgb8888 | PixelFormat::Argb8888)
-        || !render_session().ok().and_then(|session| session.capabilities().ok()).is_some_and(|caps| caps.supports_image_2d)
+        || !render
+            .capabilities()
+            .is_ok_and(|caps| caps.supports_image_2d)
     {
         return Err(NEG_EOPNOTSUPP);
     }
@@ -456,7 +486,7 @@ fn create_framebuffer_scanout_resource(
     if required > private.state.lock().size {
         return Err(NEG_EINVAL);
     }
-    match render_session()?.with_device(|gpu| gpu.create_buffer(descriptor, backing)) {
+    match render.with_device(|gpu| gpu.create_buffer(descriptor, backing)) {
         Ok(Ok(resource)) => Ok(resource),
         Ok(Err(error)) | Err(error) => Err(gpu_error_to_errno(error)),
     }
@@ -483,7 +513,7 @@ unsafe extern "C" fn ax_framebuffer_destroy(framebuffer: *mut DrmFramebuffer) {
     // owns the original box and all the plane references.
     let mut owned = unsafe { Box::from_raw(framebuffer.cast::<AxFramebuffer>()) };
     if let Some(resource) = owned.scanout_resource.take() {
-        release_resource(resource);
+        retire(&owned.render, resource, None);
     }
     // SAFETY: Cleanup releases handle references before the box drops its plane pins.
     unsafe { crate::compat::drm::buffer::framebuffer::drm_framebuffer_cleanup(&mut owned.base) };
@@ -528,12 +558,16 @@ pub(crate) struct VirglObjectInfo {
     pub(crate) is_blob: bool,
 }
 
-pub(super) fn create_virgl_object(open: &OpenFile, info: VirglObjectInfo) -> Result<GemPin, i32> {
+pub(super) fn create_virgl_object(
+    open: &OpenFile,
+    render: &RenderSession,
+    info: VirglObjectInfo,
+) -> Result<GemPin, i32> {
     let mut state = ObjectState::new(info.size);
     state.mapping = info.mapping;
     state.host_mapping = info.host_mapping;
     state.backing = info.backing;
-    state.resource = Some(info.resource);
+    state.resource = Some(OwnedResource::new(render, info.resource));
     state.resource_3d = info.resource_3d;
     state.context = info.context;
     state.resource_id = info.resource_id;
@@ -562,7 +596,7 @@ pub(crate) fn virgl_resource_info(
     let private = unsafe { private_from_object(obj) }?;
     let state = private.state.lock();
     Some((
-        state.resource?,
+        state.resource.as_ref()?.handle,
         state.context,
         state.resource_id,
         state.size,
@@ -648,15 +682,15 @@ unsafe extern "C" fn gem_free(obj: *mut DrmGemObject) {
     }
 }
 
-pub(crate) fn release_resource(resource: BufferHandle) {
-    retire(resource, None);
-}
-
-pub(super) fn retire(resource: BufferHandle, bar_reservation: Option<Box<dyn Send>>) {
+pub(super) fn retire(
+    render: &RenderSession,
+    resource: BufferHandle,
+    bar_reservation: Option<Box<dyn Send>>,
+) {
     // SAFETY: The final GEM/framebuffer reference or creation rollback owns
     // this handle exclusively. A mapped blob transfers its original BAR slot.
     unsafe {
-        render_session().expect("registered render session").retire_buffer(ax_graphics::render::ResourceTeardownRequest {
+        render.retire_buffer(ax_graphics::render::ResourceTeardownRequest {
             resource,
             bar_reservation,
         });
@@ -746,8 +780,33 @@ pub(crate) fn cpu_mapping(obj: *mut DrmGemObject) -> Option<CpuMapping> {
 }
 
 #[cfg(all(test, not(axtest)))]
-mod tests {
+pub(in crate::compat::drm) mod tests {
     use super::*;
+
+    pub(in crate::compat::drm) fn publish_host_resource(
+        open: &OpenFile,
+        resource: BufferHandle,
+    ) -> (u32, GemPin) {
+        let pin = create_virgl_object(
+            open,
+            &private_for_open(open).unwrap().render,
+            VirglObjectInfo {
+                size: PAGE_SIZE,
+                mapping: None,
+                host_mapping: None,
+                backing: None,
+                resource,
+                resource_3d: None,
+                context: None,
+                resource_id: resource.id().get() as u32,
+                blob_mem: linux_drm_uapi::virtgpu::VIRTGPU_BLOB_MEM_HOST3D,
+                blob_flags: 0,
+                is_blob: true,
+            },
+        )
+        .unwrap();
+        (open.publish_handle(&pin, || Ok(())).unwrap(), pin)
+    }
 
     #[test]
     fn host3d_framebuffer_uses_resource_geometry_not_shadow_gem_size() {

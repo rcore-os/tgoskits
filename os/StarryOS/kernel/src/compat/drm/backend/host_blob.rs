@@ -1,9 +1,12 @@
 //! Host-visible blob mappings. The GEM owner pins each BAR slot until UNMAP
 //! and resource release have been accepted, including all surviving VMAs.
 
-use alloc::{boxed::Box, collections::BTreeMap};
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc};
 
-use ax_graphics::render::{BufferHandle, HostMemoryRegion};
+use ax_graphics::{
+    RenderSession,
+    render::{BufferHandle, HostMemoryRegion},
+};
 use ax_memory_addr::{PhysAddr, PhysAddrRange};
 use ax_task::sync::Mutex;
 
@@ -35,7 +38,9 @@ impl Slots {
     }
 }
 
-static SLOTS: Mutex<Slots> = Mutex::new(Slots(BTreeMap::new()));
+/// BAR offsets are only unique inside their owning device's aperture.
+#[derive(Default)]
+pub(in crate::compat::drm) struct BarSlots(Mutex<Slots>);
 
 fn align_up(size: u64, alignment: u64) -> Result<u64, i32> {
     if alignment == 0 {
@@ -47,6 +52,8 @@ fn align_up(size: u64, alignment: u64) -> Result<u64, i32> {
 }
 
 pub(super) struct Layout {
+    render: RenderSession,
+    slots: Arc<BarSlots>,
     region: HostMemoryRegion,
     alignment: u64,
     slot_size: u64,
@@ -54,8 +61,12 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    pub(super) fn new(size: u64) -> Result<Self, i32> {
-        let (region, device_alignment) = super::virtgpu::with_virgl(|virgl| {
+    pub(super) fn new(
+        render: &RenderSession,
+        slots: &Arc<BarSlots>,
+        size: u64,
+    ) -> Result<Self, i32> {
+        let (region, device_alignment) = super::virtgpu::with_virgl(render, |virgl| {
             Ok((virgl.host_memory_region(), virgl.blob_alignment()))
         })?;
         let region = region.ok_or(-EOPNOTSUPP)?;
@@ -77,6 +88,8 @@ impl Layout {
         }
         let gem_size = usize::try_from(align_up(size, PAGE_SIZE as u64)?).map_err(|_| -EINVAL)?;
         Ok(Self {
+            render: render.clone(),
+            slots: slots.clone(),
             region,
             alignment,
             slot_size,
@@ -88,25 +101,28 @@ impl Layout {
     /// Every failure consumes the resource, including local admission failure.
     pub(super) fn map(&self, resource: BufferHandle) -> Result<HostMapping, i32> {
         let reservation = {
-            let mut slots = SLOTS.lock();
+            let mut slots = self.slots.0.lock();
             slots.reserve(self.region.length, self.slot_size, self.alignment)
         };
         let offset = match reservation {
             Ok(offset) => offset,
             Err(error) => {
-                super::gem::release_resource(resource);
+                super::gem::retire(&self.render, resource, None);
                 return Err(error);
             }
         };
-        let slot = Box::new(BarSlot(offset));
+        let slot = Box::new(BarSlot {
+            slots: self.slots.clone(),
+            offset,
+        });
         let base = match usize::try_from(self.region.base + offset) {
             Ok(base) => base,
             Err(_) => {
-                super::gem::release_resource(resource);
+                super::gem::retire(&self.render, resource, None);
                 return Err(-EINVAL);
             }
         };
-        let result = super::virtgpu::with_virgl(|virgl| {
+        let result = super::virtgpu::with_virgl(&self.render, |virgl| {
             let result = virgl.map_blob(resource, offset);
             virgl.ctrl_notify();
             result
@@ -115,7 +131,7 @@ impl Layout {
             Ok(info) => info,
             Err(error) => {
                 // A timeout cannot rule out a completed host mapping.
-                super::gem::retire(resource, Some(slot));
+                super::gem::retire(&self.render, resource, Some(slot));
                 return Err(error);
             }
         };
@@ -127,11 +143,14 @@ impl Layout {
     }
 }
 
-struct BarSlot(u64);
+struct BarSlot {
+    slots: Arc<BarSlots>,
+    offset: u64,
+}
 
 impl Drop for BarSlot {
     fn drop(&mut self) {
-        SLOTS.lock().0.remove(&self.0);
+        self.slots.0.lock().0.remove(&self.offset);
     }
 }
 

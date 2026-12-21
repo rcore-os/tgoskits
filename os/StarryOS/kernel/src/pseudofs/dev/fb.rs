@@ -6,7 +6,7 @@ use core::{
 };
 
 use ax_display::{DisplayError, PixelFormat};
-use ax_graphics::SharedFramebuffer;
+use ax_graphics::{DisplaySession, SharedFramebuffer};
 use ax_mm::SharedBuffer;
 use ax_runtime::hal::cpu::user::user_copy;
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
@@ -139,6 +139,7 @@ impl Drop for FrameBufferMapping {
 }
 
 pub struct FrameBuffer {
+    id: [u8; 16],
     mapping: Arc<SharedFramebuffer>,
     refresh: Arc<Refresh>,
 }
@@ -157,12 +158,25 @@ fn node_flags(memory_type: CpuMemoryType) -> NodeFlags {
 impl FrameBuffer {
     pub fn open() -> Option<Self> {
         let mapping = ax_graphics::shared_boot_framebuffer()?;
+        let mut id = [0; 16];
+        if let Some(session) =
+            ax_graphics::boot_display_id().and_then(|id| DisplaySession::open(id).ok())
+        {
+            let name = session.device_name();
+            let bytes = name.as_bytes();
+            let len = bytes.len().min(id.len() - 1);
+            id[..len].copy_from_slice(&bytes[..len]);
+        }
         let refresh = Arc::new(Refresh::default());
         let worker = refresh.clone();
         crate::task::kernel_thread_builder("fb-refresh".into())
             .spawn(move || worker.run())
             .expect("failed to spawn kernel thread");
-        Some(Self { mapping, refresh })
+        Some(Self {
+            id,
+            mapping,
+            refresh,
+        })
     }
 }
 impl DeviceDriver for FrameBuffer {
@@ -281,24 +295,12 @@ impl DeviceDriver for FrameBuffer {
             // FBIOGET_FSCREENINFO
             0x4602 => {
                 let info = ax_display::framebuffer_info().map_err(|_| VfsError::Io)?;
-                let mut id = [0u8; 16];
-                let render_identity = ax_graphics::default_render_id().and_then(|id| {
-                    ax_graphics::registered_gpu_devices()
-                        .into_iter()
-                        .find(|(device, _)| *device == id)
-                        .map(|(_, identity)| identity)
-                });
-                if let Some(identity) = render_identity {
-                    let name = identity.device_name.as_bytes();
-                    let len = name.len().min(id.len() - 1);
-                    id[..len].copy_from_slice(&name[..len]);
-                }
                 let smem_start = self.mapping.physical().start.as_usize() as u64;
                 (arg as *mut FixScreenInfo)
                     .vm_write(
                         current,
                         FixScreenInfo {
-                            id,
+                            id: self.id,
                             smem_start,
                             smem_len: info.fb_size as u32,
                             type_: 0,

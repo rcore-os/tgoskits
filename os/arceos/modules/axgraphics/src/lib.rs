@@ -112,6 +112,8 @@ pub struct RegisteredGpu {
     irq: Option<IrqId>,
     endpoint: Option<Box<dyn GpuIrqEndpoint>>,
     work_pending: AtomicBool,
+    completion_wait: WaitQueue,
+    completion_notify: LazyInit<fn()>,
 }
 
 static GRAPHICS: LazyInit<RegisteredGraphics> = LazyInit::new();
@@ -126,13 +128,6 @@ pub fn has_graphics_device() -> bool {
     GRAPHICS.is_inited()
 }
 static GPU_WORK_NOTIFY: LazyInit<fn()> = LazyInit::new();
-static GPU_COMPLETION_NOTIFY: LazyInit<fn()> = LazyInit::new();
-
-/// Task-context waiters for GPU completion progress, woken by
-/// [`notify_completions`] after every completion pump. Waiters re-check
-/// their condition under the selected rendering device lock on every wake; see
-/// [`wait_gpu_condition`].
-static GPU_WAIT_QUEUE: WaitQueue = WaitQueue::new();
 
 /// Selects the boot framebuffer consumer for the current kernel.
 #[derive(Clone, Copy)]
@@ -219,6 +214,8 @@ fn register_gpu(
             irq: registration.irq,
             endpoint,
             work_pending: AtomicBool::new(false),
+            completion_wait: WaitQueue::new(),
+            completion_notify: LazyInit::new(),
         })
         .unwrap_or_else(|_| panic!("could not reserve a graphics registry entry"))
 }
@@ -310,7 +307,7 @@ const WAIT_PROBE_ROUNDS: usize = 32768;
 ///   `RenderSession` caller) can always take the selected rendering device lock between two checks:
 ///   progress never depends on the waiter. A woken waiter re-takes the lock
 ///   and re-checks, so there is no lock-order inversion —
-///   [`notify_completions`] runs after releasing the device lock, and the
+///   [`RegisteredGpu::notify_completions`] runs after releasing the device lock, and the
 ///   wait queue detects notifications racing with parking.
 /// * The condition observes device state through the driver's polling
 ///   queries (`fence_completed`), which deliver the accumulated batch and
@@ -341,14 +338,15 @@ pub(crate) fn wait_gpu_condition(
         }
     }
     let cond_failed: Cell<Option<GpuError>> = Cell::new(None);
-    let timed_out =
-        GPU_WAIT_QUEUE.wait_timeout_until(timeout, || match cond(&mut owner.control.lock()) {
+    let timed_out = owner.completion_wait.wait_timeout_until(timeout, || {
+        match cond(&mut owner.control.lock()) {
             Ok(done) => done,
             Err(error) => {
                 cond_failed.set(Some(error));
                 true
             }
-        });
+        }
+    });
     if let Some(error) = cond_failed.take() {
         return Err(error);
     }
@@ -401,20 +399,6 @@ pub fn set_irq_work_notifier(notify: fn()) {
     GPU_WORK_NOTIFY.init_once(notify);
 }
 
-/// Installs the completion notifier (once, after the scheduler is online).
-/// It runs in task context after registered-device completion progress. The
-/// callback does not run under the device control lock.
-pub fn set_completion_notifier(notify: fn()) {
-    GPU_COMPLETION_NOTIFY.init_once(notify);
-}
-
-pub(crate) fn notify_completions() {
-    GPU_WAIT_QUEUE.notify_all();
-    if GPU_COMPLETION_NOTIFY.is_inited() {
-        (*GPU_COMPLETION_NOTIFY)();
-    }
-}
-
 /// Rebind the boot image after a modeset, or refresh only if it is still active.
 pub fn update_boot_scanout(restore: bool) -> Result<(), DisplayError> {
     let owner = default_display().ok_or(DisplayError::NotAvailable)?;
@@ -446,7 +430,7 @@ pub fn update_boot_scanout(restore: bool) -> Result<(), DisplayError> {
                 // under the same lock, so a KMS flip cannot change the image
                 // between the check and the subsequent command.
                 events
-                    .submit(display, request, None)
+                    .submit(&owner, display, request, None)
                     .map_err(native_boot::rejection)
             }
             _ => Err(DisplayError::NotAvailable),
@@ -484,19 +468,21 @@ pub(crate) fn service_owner(owner: &RegisteredGpu) -> bool {
         .device
         .gpu()
         .is_some_and(|gpu| gpu.service_retirements());
+    let mut reclaimed = false;
     while let Some(resource) = runtime
         .device
         .gpu()
         .and_then(|gpu| gpu.take_reclaimed_resource())
     {
+        reclaimed = true;
         // Dropping an imported backing can release another graphics object.
         drop(runtime);
         drop(resource);
         runtime = owner.control.lock();
     }
     drop(runtime);
-    if display.is_some() {
-        notify_completions();
+    if display.is_some() || retiring || reclaimed {
+        owner.notify_completions();
     }
     retiring || display.unwrap_or(false)
 }
@@ -565,7 +551,7 @@ pub fn service_irq_work() -> Result<(), GpuError> {
         return Ok(());
     }
     let mut first_error = None;
-    for (id, owner) in GRAPHICS.devices.iter() {
+    for (_, owner) in GRAPHICS.devices.iter() {
         if !owner.work_pending.load(Ordering::Acquire) {
             continue;
         }
@@ -584,11 +570,9 @@ pub fn service_irq_work() -> Result<(), GpuError> {
             service_pending(&owner, &mut runtime)
         };
         match result {
-            Ok(true) if Some(id) == GRAPHICS.default_render => notify_completions(),
+            Ok(true) => owner.notify_completions(),
             Err(error) => {
-                if Some(id) == GRAPHICS.default_render {
-                    notify_completions();
-                }
+                owner.notify_completions();
                 first_error.get_or_insert(error);
             }
             _ => {}
@@ -615,6 +599,14 @@ pub fn irq_sources() -> Vec<(IrqId, Arc<RegisteredGpu>)> {
 }
 
 impl RegisteredGpu {
+    // Called only after releasing the device lock.
+    fn notify_completions(&self) {
+        self.completion_wait.notify_all();
+        if let Some(notify) = self.completion_notify.get() {
+            notify();
+        }
+    }
+
     /// Called in task context after the platform enabled this device's IRQ action.
     pub fn enable_irq_source(&self) {
         let mut runtime = self.control.lock();
