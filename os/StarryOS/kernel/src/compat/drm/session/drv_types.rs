@@ -14,6 +14,9 @@ use crate::compat::drm::{
     },
 };
 
+/// Resolves the DMA device behind a PRIME attachment for this driver.
+type PrimeDmaDeviceFn = unsafe fn(*mut DrmDevice, *mut c_void) -> Result<DeviceDma, i32>;
+
 #[repr(C)]
 pub struct DrmDriver {
     pub load: Option<unsafe extern "C" fn(*mut DrmDevice, u64) -> i32>,
@@ -24,7 +27,7 @@ pub struct DrmDriver {
     pub debugfs_init: Option<unsafe extern "C" fn(*mut DrmMinor)>,
     pub gem_prime_import:
         Option<unsafe extern "C" fn(*mut DrmDevice, *mut c_void) -> *mut DrmGemObject>,
-    pub prime_dma_device: Option<unsafe fn(*mut DrmDevice, *mut c_void) -> Result<DeviceDma, i32>>,
+    pub prime_dma_device: Option<PrimeDmaDeviceFn>,
     pub gem_prime_import_mapping:
         Option<unsafe fn(*mut DrmDevice, *mut DmaBufAttachment, DmaMapping) -> *mut DrmGemObject>,
     pub major: i32,

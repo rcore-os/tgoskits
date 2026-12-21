@@ -388,7 +388,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
     }
 }
 
-fn retire_stopped_pool<T: Transport>(raw: &VirtIoGpu<T>, pool: &mut DmaAccessPool) {
+pub(super) fn retire_stopped_pool<T: Transport>(raw: &VirtIoGpu<T>, pool: &mut DmaAccessPool) {
     if !raw.is_reset() {
         return;
     }

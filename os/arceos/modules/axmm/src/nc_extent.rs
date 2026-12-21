@@ -16,7 +16,7 @@
 //! pages occupied, so [`NonCacheableExtent::take_idle_pages`] hands the owner back
 //! only when nothing is leased, which is why extents need no generation tag.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::num::NonZeroUsize;
 
 use ax_alloc::{PageLayout, PageRequest, PageSegment, Placement, UsageKind};
@@ -267,10 +267,10 @@ impl NonCacheableExtent {
     /// A refusal returns the owner untouched, so a caller that expected one extent
     /// keeps its real owner: the extent never splits, merges or releases it.
     /// The extent is neutral; each claim carries its own logical usage.
-    pub(crate) fn new(pages: NonCacheablePages) -> Result<Self, (MmError, NonCacheablePages)> {
+    pub(crate) fn new(pages: NonCacheablePages) -> Result<Self, Box<(MmError, NonCacheablePages)>> {
         let state = match ExtentState::new(pages.segment()) {
             Ok(state) => state,
-            Err(error) => return Err((error, pages)),
+            Err(error) => return Err(Box::new((error, pages))),
         };
         Ok(Self {
             pages: Some(pages),

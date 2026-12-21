@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     BLOB_MEM_HOST3D, BlobMemory, ControlToken, Error, Resource2dFormat,
-    render::{BufferDescriptor, BufferHandle, PixelFormat},
+    render::{BufferDescriptor, BufferHandle, PixelFormat, device::retire_stopped_pool},
 };
 
 // These bounds cover both accepted commands and retained mappings on loss.

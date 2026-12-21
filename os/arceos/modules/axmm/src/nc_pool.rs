@@ -329,7 +329,8 @@ fn convert_leaf(
 
     match NonCacheableExtent::new(owner) {
         Ok(extent) => Ok(Some(extent)),
-        Err((error, owner)) => {
+        Err(error) => {
+            let (error, owner) = *error;
             restore_pages(owner)?;
             // A dedicated run needs no bitmap. Unexpected shape errors still
             // propagate, even after a successful write-back restore.
