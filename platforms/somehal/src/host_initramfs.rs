@@ -4,7 +4,7 @@ use core::num::NonZeroUsize;
 
 use ax_sync::RawSpinLock;
 
-use crate::PhysicalRange;
+use crate::{PhysicalRange, boot_resources::ResourceError};
 
 static ARCHIVE: RawSpinLock<Option<someboot::Initramfs>> = RawSpinLock::new(None);
 static TERMINAL: RawSpinLock<Option<TerminalDisposition>> = RawSpinLock::new(None);
@@ -17,14 +17,16 @@ struct Reclaimed {
 
 /// Terminal outcome of the one-shot archive page transfer.
 ///
-/// The pending state exists only as the unique [`InitramfsReclaim`] credential.
-/// After the boot attempt finishes, this records either allocator acceptance as
-/// `Transferred`, or a non-transferred terminal state as `Retained`. A retained
-/// archive is never retried in this boot stage and its inherited resource-pool
-/// record is not a retry credential.
+/// Pending transfer exists only as the unique [`InitramfsReclaim`] credential.
+/// Once consumed, the outcome distinguishes a transfer to the ordinary
+/// allocator (`Transferred`), a return of the whole allocation to the resource
+/// pool (`ReturnedToPool`), and a failed or refused transfer that remains
+/// retained (`Retained`). A retained archive is never retried in this boot
+/// stage and its inherited resource-pool record is not a retry credential.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalDisposition {
     Transferred(Reclaimed),
+    ReturnedToPool(PhysicalRange),
     Retained(PhysicalRange),
 }
 
@@ -56,7 +58,9 @@ pub fn reclaimed_initramfs() -> Option<PhysicalRange> {
     let disposition = *TERMINAL.lock_irqsave();
     match disposition {
         Some(TerminalDisposition::Transferred(receipt)) => Some(receipt.range),
-        _ => None,
+        Some(TerminalDisposition::ReturnedToPool(_) | TerminalDisposition::Retained(_)) | None => {
+            None
+        }
     }
 }
 
@@ -79,6 +83,8 @@ impl Initramfs {
 /// the transfer once: [`Self::complete`] consumes it after the allocator
 /// accepts the range, while [`Self::retain`] or dropping it records a terminal
 /// retained state without retiring any inherited resource-pool allocation.
+/// Archives whose complete allocation stays within pooled capacity record a
+/// `ReturnedToPool` terminal state before creating this credential.
 #[must_use = "call complete() after allocator acceptance or retain() to record terminal retention"]
 #[derive(Debug)]
 pub struct InitramfsReclaim {
@@ -94,21 +100,24 @@ impl InitramfsReclaim {
                 Ok(None) => {
                     // SAFETY: finish consumed the sole owner and there is no
                     // allocator transfer to wait for. All pages stay in the pool.
-                    let result = unsafe { super::boot_resources::retire_archive(allocation) };
-                    if let Err(error) = result {
-                        log::warn!(
-                            "host initramfs retained: failed to retire inherited allocation: \
-                             {error}"
-                        );
-                    } else {
-                        log::info!("host initramfs returned to resource arena");
+                    match unsafe { super::boot_resources::retire_archive(allocation) } {
+                        Ok(()) => {
+                            log::info!("host initramfs returned to resource arena");
+                            record_terminal(TerminalDisposition::ReturnedToPool(allocation));
+                        }
+                        Err(error) => {
+                            log::warn!(
+                                "host initramfs retained: failed to retire inherited allocation: \
+                                 {error}"
+                            );
+                            record_terminal(TerminalDisposition::Retained(allocation));
+                        }
                     }
-                    record_terminal(TerminalDisposition::Retained(allocation));
                     return None;
                 }
                 Err(error) => {
                     log::warn!("host initramfs retained: {error}");
-                    record_terminal(TerminalDisposition::Retained(pages.range));
+                    record_terminal(TerminalDisposition::Retained(allocation));
                     return None;
                 }
             }
@@ -132,22 +141,24 @@ impl InitramfsReclaim {
     /// This retires the inherited resource-pool allocation only after the
     /// caller has obtained an allocator acceptance receipt for every offered
     /// page. Success is recorded as the terminal transferred state with the
-    /// accepted range and managed byte count. The transfer is one-shot.
+    /// accepted range and managed byte count. If retiring the inherited
+    /// allocation fails, a retained terminal state is recorded and no
+    /// transferred receipt is published. The transfer is one-shot.
     ///
     /// # Safety
     /// The caller must have transferred this entire range to the allocator
     /// and pass the managed byte count returned by that insertion.
-    pub unsafe fn complete(mut self, managed: NonZeroUsize) {
+    pub unsafe fn complete(mut self, managed: NonZeroUsize) -> Result<(), ResourceError> {
         self.pending = false;
         let range = self.pages.range;
-        if let Some(allocation) = self.pages.inherited_allocation {
-            // SAFETY: the one-shot token pins the original slot until the
-            // caller has transferred all pages outside retained capacity.
-            if let Err(error) = unsafe { super::boot_resources::retire_archive(allocation) } {
-                log::warn!(
-                    "host initramfs transferred but failed to retire inherited allocation: {error}"
-                );
-            }
+        if let Some(allocation) = self.pages.inherited_allocation
+            && let Err(error) = unsafe { super::boot_resources::retire_archive(allocation) }
+        {
+            record_terminal(TerminalDisposition::Retained(allocation));
+            log::warn!(
+                "host initramfs transferred but failed to retire inherited allocation: {error}"
+            );
+            return Err(error);
         }
         let receipt = Reclaimed { range, managed };
         record_terminal(TerminalDisposition::Transferred(receipt));
@@ -156,6 +167,7 @@ impl InitramfsReclaim {
             receipt.managed,
             receipt.range.len
         );
+        Ok(())
     }
 
     /// Consumes the pending credential after the allocator declined the range.
@@ -187,6 +199,10 @@ impl Drop for InitramfsReclaim {
 mod tests {
     use std::sync::{Mutex, MutexGuard};
 
+    use someboot::boot_resources::{
+        AllocationSnapshot, BootResourceArena, ResourceId, ResourceSnapshot,
+    };
+
     use super::*;
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -201,6 +217,31 @@ mod tests {
 
     fn terminal_state() -> Option<TerminalDisposition> {
         *TERMINAL.lock_irqsave()
+    }
+
+    fn arena_with_inherited(
+        resource: PhysicalRange,
+        inherited: PhysicalRange,
+    ) -> BootResourceArena {
+        BootResourceArena::from_snapshots(
+            &[ResourceSnapshot {
+                id: 1,
+                range: resource,
+                initialized: 0,
+            }],
+            &[AllocationSnapshot {
+                resource_id: 1,
+                range: inherited,
+            }],
+        )
+        .expect("valid resource-pool snapshots")
+    }
+
+    fn has_live_allocation(range: PhysicalRange) -> bool {
+        crate::boot_resources::snapshot()
+            .allocations
+            .iter()
+            .any(|allocation| allocation.resource_id != 0 && allocation.range == range)
     }
 
     #[test]
@@ -222,15 +263,19 @@ mod tests {
     }
 
     #[test]
-    fn retained_archive_reclaim_consumes_token_without_receipt() {
+    fn rejected_archive_reclaim_retains_real_resource_pool_allocation() {
         let _guard = isolated();
-        let allocation = PhysicalRange::new(0x4000, 0x2000);
+        let resource = PhysicalRange::new(0x10000, 0x4000);
+        let allocation = PhysicalRange::new(0x10000, 0x6000);
+        let tail = PhysicalRange::new(0x14000, 0x2000);
+        let arena = arena_with_inherited(resource, allocation);
+        let _arena = crate::boot_resources::InstalledTestArena::install(arena);
         let reclaim = InitramfsReclaim::from_pages(someboot::InitramfsPages {
             range: allocation,
             inherited_allocation: Some(allocation),
         })
-        .expect("inherited complete pages are eligible for transfer");
-        assert_eq!(reclaim.range(), allocation);
+        .expect("inherited allocation has transferable tail pages");
+        assert_eq!(reclaim.range(), tail);
         assert_eq!(terminal_state(), None);
         reclaim.retain();
         assert_eq!(reclaimed_initramfs(), None);
@@ -238,6 +283,69 @@ mod tests {
             terminal_state(),
             Some(TerminalDisposition::Retained(allocation))
         );
+        assert!(has_live_allocation(allocation));
+        assert!(matches!(
+            crate::boot_resources::allocate(ResourceId(1), 4096, 4096),
+            Err(ResourceError::Capacity)
+        ));
+    }
+
+    #[test]
+    fn in_pool_archive_retires_inherited_allocation_without_receipt() {
+        let _guard = isolated();
+        let resource = PhysicalRange::new(0x10000, 0x6000);
+        let allocation = PhysicalRange::new(0x10000, 0x2000);
+        let arena = arena_with_inherited(resource, allocation);
+        let _arena = crate::boot_resources::InstalledTestArena::install(arena);
+        assert!(
+            InitramfsReclaim::from_pages(someboot::InitramfsPages {
+                range: allocation,
+                inherited_allocation: Some(allocation),
+            })
+            .is_none()
+        );
+        assert_eq!(reclaimed_initramfs(), None);
+        assert_eq!(
+            terminal_state(),
+            Some(TerminalDisposition::ReturnedToPool(allocation))
+        );
+        assert!(!has_live_allocation(allocation));
+        let reused = crate::boot_resources::allocate(ResourceId(1), 4096, 4096)
+            .expect("returned pool capacity is allocatable");
+        assert_eq!(reused.range(), PhysicalRange::new(0x10000, 4096));
+        drop(reused);
+    }
+
+    #[test]
+    fn accepted_archive_tail_retires_real_resource_pool_allocation() {
+        let _guard = isolated();
+        let resource = PhysicalRange::new(0x10000, 0x4000);
+        let allocation = PhysicalRange::new(0x10000, 0x6000);
+        let tail = PhysicalRange::new(0x14000, 0x2000);
+        let arena = arena_with_inherited(resource, allocation);
+        let _arena = crate::boot_resources::InstalledTestArena::install(arena);
+        let reclaim = InitramfsReclaim::from_pages(someboot::InitramfsPages {
+            range: allocation,
+            inherited_allocation: Some(allocation),
+        })
+        .expect("inherited allocation has transferable tail pages");
+        assert_eq!(reclaim.range(), tail);
+        let managed = NonZeroUsize::new(0x2000).expect("nonzero managed size");
+        // SAFETY: the test commits that the allocator accepted this exact range.
+        unsafe { reclaim.complete(managed) }.expect("retire inherited resource pool allocation");
+        assert_eq!(reclaimed_initramfs(), Some(tail));
+        assert_eq!(
+            terminal_state(),
+            Some(TerminalDisposition::Transferred(Reclaimed {
+                range: tail,
+                managed
+            }))
+        );
+        assert!(!has_live_allocation(allocation));
+        let reused = crate::boot_resources::allocate(ResourceId(1), 4096, 4096)
+            .expect("retained resource-pool prefix remains allocatable");
+        assert_eq!(reused.range(), PhysicalRange::new(0x10000, 4096));
+        drop(reused);
     }
 
     #[test]
@@ -252,7 +360,7 @@ mod tests {
         assert_eq!(terminal_state(), None);
         let managed = NonZeroUsize::new(0x2000).expect("nonzero managed size");
         // SAFETY: the test commits that the allocator accepted this exact range.
-        unsafe { reclaim.complete(managed) };
+        unsafe { reclaim.complete(managed) }.expect("record transferred receipt");
         assert_eq!(reclaimed_initramfs(), Some(range));
         assert_eq!(
             terminal_state(),

@@ -96,10 +96,18 @@ impl InitramfsReclaim {
             }
         }
     }
+    /// Commits an accepted archive transfer to the ordinary allocator.
+    ///
+    /// Returns an error without publishing a transferred receipt if retiring
+    /// the inherited resource-pool allocation fails.
+    ///
     /// # Safety
     /// The allocator must have accepted the entire range and returned `managed`
     /// bytes of capacity for it, excluding any in-range metadata and padding.
-    pub unsafe fn complete(self, managed: core::num::NonZeroUsize) {
+    pub unsafe fn complete(
+        self,
+        managed: core::num::NonZeroUsize,
+    ) -> Result<(), axplat_dyn::boot_resources::ResourceError> {
         cfg_select! {
             any(test, feature = "host-test") => {
                 let _ = managed;
@@ -107,7 +115,7 @@ impl InitramfsReclaim {
             }
             _ => {
                 // SAFETY: forwarded from the caller's successful transfer proof.
-                unsafe { self.inner.complete(managed) };
+                unsafe { self.inner.complete(managed) }
             }
         }
     }

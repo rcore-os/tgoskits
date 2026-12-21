@@ -130,3 +130,23 @@ pub(crate) unsafe fn retire_archive(range: PhysicalRange) -> Result<(), Resource
         None => Ok(()),
     }
 }
+
+#[cfg(test)]
+pub(crate) struct InstalledTestArena {
+    previous: Option<BootResourceArena>,
+}
+
+#[cfg(test)]
+impl InstalledTestArena {
+    pub(crate) fn install(arena: BootResourceArena) -> Self {
+        let previous = ARENA.lock_irqsave().replace(arena);
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for InstalledTestArena {
+    fn drop(&mut self) {
+        *ARENA.lock_irqsave() = self.previous.take();
+    }
+}

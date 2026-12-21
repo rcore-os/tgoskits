@@ -419,7 +419,12 @@ fn release_archive_pages(archive: ax_hal::boot::Initramfs) {
     match unsafe { crate::boot_memory::add_boot_memory(range.start, range.size()) } {
         Ok(Some(managed)) => {
             // SAFETY: compact insertion accepted this exact section above.
-            unsafe { reclaim.complete(managed) };
+            if let Err(error) = unsafe { reclaim.complete(managed) } {
+                warn!(
+                    "host initramfs transferred to allocator but failed to retire inherited \
+                     allocation: {error}"
+                );
+            }
         }
         Ok(None) => {
             warn!("host initramfs pages retained: compact allocator metadata does not fit");

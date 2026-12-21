@@ -17,7 +17,7 @@ pub struct BootResourceArena {
     generation: u64,
 }
 impl BootResourceArena {
-    #[cfg(any(feature = "boot-resources", test))]
+    #[cfg(any(feature = "boot-resources", test, feature = "test-fixtures"))]
     pub(super) const fn new() -> Self {
         Self {
             resources: [ResourceSnapshot {
@@ -36,7 +36,7 @@ impl BootResourceArena {
         }
     }
 
-    #[cfg(any(test, all(efi, feature = "boot-resources")))]
+    #[cfg(any(test, feature = "test-fixtures", all(efi, feature = "boot-resources")))]
     pub(super) fn restore(
         &mut self,
         resources: &[ResourceSnapshot],
@@ -68,6 +68,20 @@ impl BootResourceArena {
         }
         *self = next;
         Ok(())
+    }
+
+    /// Restores resource and live-allocation snapshots for host tests.
+    ///
+    /// This uses the same validation and bounded slot storage as the boot
+    /// handoff restore path, without requiring firmware.
+    #[cfg(feature = "test-fixtures")]
+    pub fn from_snapshots(
+        resources: &[ResourceSnapshot],
+        live: &[AllocationSnapshot],
+    ) -> Result<Self, ResourceError> {
+        let mut arena = Self::new();
+        arena.restore(resources, live)?;
+        Ok(arena)
     }
 
     fn insert(&mut self, allocation: AllocationSnapshot) -> Result<(usize, u64), ResourceError> {
