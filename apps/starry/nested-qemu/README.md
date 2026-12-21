@@ -52,6 +52,10 @@ bash apps/starry/nested-qemu/run.sh --codex
 
 [boot.sh](boot.sh) 先检查 QEMU 退出值，再核对内层标记。出现 `NESTED_INIT_FAILED` 时，步骤 1、2 对应身份和启动标识，步骤 3 至 5 对应创建子进程、等待和文件回读。
 
+串口判定读取内层 QEMU 的输出。x86_64 内层须在 `NESTED_INIT_STARTED` 之前打印一次 `log_level = info`。此检查依赖内层内核的 Info 日志配置和启动横幅格式。外层内核的启动横幅在内层日志开始采集之前打印。
+
+串口判定失败时，`NESTED_JUDGE` 输出架构以及 Info 横幅、测例开始行和成功行的计数，分别为 `info`、`started` 和 `count`。`bad=1` 表示检测到标记顺序错误、成功行内容不匹配或失败标记。
+
 | 标记 | 含义 |
 | --- | --- |
 | `NESTED_INIT_OK` | 内层 PID 1 已通过测例 |

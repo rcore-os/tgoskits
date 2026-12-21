@@ -41,6 +41,8 @@ esac
 status=$(cat "$dir/status")
 echo "NESTED_QEMU_EXIT $status"
 test "$status" = 0
+# Only the inner QEMU output reaches this log. The x86_64 check expects the
+# inner kernel's Info banner before the init test starts.
 tr -d '\r' < "$log" | awk -v id="$id" -v arch="$inner_arch" '
     /^[[:space:]]*log_level = info[[:space:]]*$/ { info++ }
     /^NESTED_INIT_STARTED$/ {
@@ -53,5 +55,11 @@ tr -d '\r' < "$log" | awk -v id="$id" -v arch="$inner_arch" '
         count++
     }
     /NESTED_INIT_FAILED|panicked at|terminating on signal/ { bad=1 }
-    END { exit (bad || count != 1 || (arch == "x86_64" && (info != 1 || started != 1))) }'
+    END {
+        if (bad || count != 1 || (arch == "x86_64" && (info != 1 || started != 1))) {
+            printf "NESTED_JUDGE arch=%s info=%d started=%d count=%d bad=%d\n",
+                arch, info, started, count, bad > "/dev/stderr"
+            exit 1
+        }
+    }'
 echo "NESTED_RETURNED boot=$id"
