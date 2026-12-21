@@ -141,29 +141,25 @@ impl ContextHandle {
     }
 }
 
-/// Completion of a submitted operation. `Complete` is a synchronous result:
-/// either the device finished the operation, or it covers the operation by
-/// queue ordering so that every later tracked completion subsumes it.
+/// Completion of a submitted operation. `Complete` means the operation
+/// needs no further waiting.
 /// `Pending` carries the fence token for [`VirtGpuRender::wait_fence`] and
 /// [`VirtGpuRender::fence_completed`].
 ///
-/// The token is the completion proof for fenced fire-and-forget submissions
-/// (`submit`, `transfer_from_host`): dropping it without
-/// observing it releases the caller's share of the ordering proof, so the
-/// compiler flags every discard — silence it with `let _ =` only where the
-/// direction is intentionally fire-and-forget.
+/// The token identifies the operation's completion, not a queue high-water
+/// mark. Dropping it does not complete the work or authorize access to its
+/// backing.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Completion {
-    /// The operation completed, or is subsumed by a later observed completion.
+    /// The operation completed or needed no asynchronous work.
     Complete,
     /// The operation has not completed; observe the fence before relying on it.
     ///
     /// The token is accepted by [`VirtGpuRender::wait_fence`] and
     /// [`VirtGpuRender::fence_completed`].
     Pending(
-        /// Fence token that retires when this operation and everything ordered
-        /// before it complete.
+        /// Fence token for this operation.
         NonZeroU64,
     ),
 }
@@ -173,7 +169,7 @@ pub enum Completion {
 pub enum CompletionStatus {
     /// The submitted work has not completed yet.
     Pending,
-    /// The fence retired, so all earlier ordered work is complete as well.
+    /// The queried operation has completed.
     Complete,
 }
 
@@ -491,8 +487,10 @@ pub trait VirtGpuRender {
     fn destroy_context(&mut self, context: ContextHandle) -> Result<(), GpuError>;
     /// Creates a 3D resource with `desc`, optionally attaching guest `backing`.
     ///
-    /// On failure the backend publishes no handle and retains no reference to
-    /// `backing`. On success the returned handle owns the resource until release.
+    /// The resource retains its mapping to keep addresses valid, but only
+    /// outstanding commands reserve access to the bytes. Failed creation
+    /// publishes no handle; backing that might have been registered remains
+    /// owned until cleanup or reset is confirmed.
     fn create_resource_3d(
         &mut self,
         desc: Resource3d,
@@ -502,7 +500,11 @@ pub trait VirtGpuRender {
     ///
     /// When `initial_commands` is nonempty, the backend submits it before
     /// creating the blob. Context, backing, and command requirements depend on
-    /// the memory class in `desc`; on failure no handle or backing is published.
+    /// the memory class in `desc`. Guest-backed blobs remain device-accessible
+    /// between commands, so conflicting sequential use of their backing
+    /// by other devices is not supported while the blob exists. Host-only
+    /// blobs have no guest backing. Failure publishes no handle and does not
+    /// release backing whose retirement is still unconfirmed.
     fn create_blob(
         &mut self,
         context: Option<ContextHandle>,
@@ -529,9 +531,9 @@ pub trait VirtGpuRender {
     ) -> Result<(), GpuError>;
     /// Queues a transfer from guest backing into host-visible storage.
     ///
-    /// The transfer is ordered with later commands on the context and follows
-    /// fire-and-forget semantics; deliver the batch with
-    /// [`VirtGpuRender::ctrl_notify`] at the transaction boundary.
+    /// This does not wait. Deliver the batch with [`VirtGpuRender::ctrl_notify`]
+    /// and observe the returned completion before any conflicting access to
+    /// the guest bytes. A fence from another command is not a substitute.
     fn transfer_to_host(&mut self, transfer: Transfer3d) -> Result<Completion, GpuError>;
     /// Queues a transfer from host-visible storage into guest backing.
     ///
@@ -539,16 +541,18 @@ pub trait VirtGpuRender {
     /// access before reading the transferred bytes.
     fn transfer_from_host(&mut self, transfer: Transfer3d) -> Result<Completion, GpuError>;
     /// Submits a command stream and returns its fence token without waiting
-    /// for the device (Linux `virtio_gpu_cmd_submit`). The submit is ordered
-    /// behind everything submitted before it on the same device.
+    /// for the device. Command streams are opaque, so every attached ordinary
+    /// backing may be reserved until the fence completes. A shared epoch
+    /// excludes conflicting external access; it does not order commands on
+    /// independent rendering timelines.
     fn submit(&mut self, context: ContextHandle, commands: &[u8]) -> Result<Completion, GpuError>;
-    /// Blocks until the fence (and everything ordered before it) completed on
-    /// the device. Task context only. A stalled device returns
+    /// Blocks until this fence completed on the device. Other tickets may
+    /// complete out of order. Task context only. A stalled device returns
     /// [`GpuError::TimedOut`] and stays usable.
     fn wait_fence(&mut self, fence: u64) -> Result<(), GpuError>;
-    /// Whether the fence (and everything ordered before it) already
-    /// completed. Implementations advance their completion view first, so a
-    /// caller that only polls still observes progress.
+    /// Whether this fence already completed. Implementations advance their
+    /// completion view first, so a caller that only polls still observes
+    /// progress.
     fn fence_completed(&mut self, fence: u64) -> Result<bool, GpuError>;
     /// Delivers the fire-and-forget commands accumulated in the current
     /// transaction, mirroring Linux `virtio_gpu_notify()` at the end of a DRM

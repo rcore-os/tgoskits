@@ -595,9 +595,11 @@ impl<T: Transport> VirtIoGpu<T> {
     ///
     /// # Safety
     ///
-    /// All ranges must remain allocated, mapped and free of conflicting
-    /// CPU access until confirmed detach, unref or reset, even if the
-    /// attachment response is lost.
+    /// All ranges must remain allocated and mapped until confirmed detach,
+    /// unref or reset, even if the attachment response is lost. The caller
+    /// must exclude conflicting access for as long as the host can access
+    /// the bytes. For ordinary transfer backing, where ATTACH only registers
+    /// addresses, the caller may coordinate access per fenced command.
     pub unsafe fn resource_attach_backing_segments(
         &mut self,
         resource_id: u32,
@@ -942,40 +944,27 @@ impl<T: Transport> VirtIoGpu<T> {
             .map(|_| ())
     }
 
-    /// Transfers a 3D resource from guest memory to the host. Fire-and-forget
-    /// (Linux `virtio_gpu_cmd_transfer_to_host_3d` doesn't wait): the host
-    /// applies it in ring order, before anything enqueued later.
-    pub fn transfer_to_host_3d(&mut self, params: Transfer3d) -> Result<(), Error> {
-        self.require_virgl()?;
-        self.ctrl
-            .enqueue(
-                &mut self.transport,
-                &CmdTransferHost3D {
-                    header: CtrlHeader::with_type_and_ctx(
-                        Command::TRANSFER_TO_HOST_3D,
-                        params.ctx_id,
-                    ),
-                    box_: params.box_,
-                    offset: params.offset,
-                    resource_id: params.resource_id,
-                    level: params.level,
-                    stride: params.stride,
-                    layer_stride: params.layer_stride,
-                },
-                None,
-                0,
-            )
-            .map(|_| ())
+    /// Enqueues a fenced transfer from guest memory to the host and returns
+    /// its completion ticket without waiting. Use this transfer's own fence
+    /// before permitting conflicting access to the guest backing.
+    pub fn transfer_to_host_3d(&mut self, params: Transfer3d) -> Result<u64, Error> {
+        self.transfer_3d(Command::TRANSFER_TO_HOST_3D, params)
     }
 
     /// Returns a ticket for a fenced host-to-guest transfer. The caller
     /// waits for this ticket and synchronizes the backing before reading it.
     pub fn transfer_from_host_3d(&mut self, params: Transfer3d) -> Result<u64, Error> {
+        let completion = self.transfer_3d(Command::TRANSFER_FROM_HOST_3D, params)?;
+        self.ctrl_notify();
+        Ok(completion)
+    }
+
+    fn transfer_3d(&mut self, command: Command, params: Transfer3d) -> Result<u64, Error> {
         self.require_virgl()?;
         let wire = self.wire_fence()?;
-        let completion = self.enqueue_render(
+        self.enqueue_render(
             &CmdTransferHost3D {
-                header: CtrlHeader::with_fence(Command::TRANSFER_FROM_HOST_3D, params.ctx_id, wire),
+                header: CtrlHeader::with_fence(command, params.ctx_id, wire),
                 box_: params.box_,
                 offset: params.offset,
                 resource_id: params.resource_id,
@@ -985,9 +974,7 @@ impl<T: Transport> VirtIoGpu<T> {
             },
             None,
             wire,
-        )?;
-        self.ctrl_notify();
-        Ok(completion)
+        )
     }
 
     /// Submits a virgl command stream to a rendering context and returns the
@@ -1221,7 +1208,7 @@ impl<T: Transport> VirtIoGpu<T> {
 
     /// Pop and reclaim every used control-queue entry currently available.
     ///
-    /// Recycles the descriptors, advances the fence high-water mark, and logs
+    /// Recycles the descriptors, records individual fence completions, and logs
     /// device-side error responses. This is the counterpart of Linux's
     /// IRQ-driven `virtio_gpu_dequeue_ctrl_func`; call it from the task-context
     /// service path and/or from the polling wait paths. Entries belonging to
@@ -1235,10 +1222,9 @@ impl<T: Transport> VirtIoGpu<T> {
         self.ctrl.pump_completions(&mut self.transport)
     }
 
-    /// Block until the fence identified by `fence_id` (and everything enqueued
-    /// before it) has been popped from the control queue. Implicit ordering:
-    /// any entry completes all ≤ its id. Bounded by the wait timeout — see
-    /// [`VirtIoGpu::new`].
+    /// Block until the response for `fence_id` has been popped from the
+    /// control queue. Other tickets may finish out of order. Bounded by the
+    /// wait timeout — see [`VirtIoGpu::new`].
     ///
     /// Also delivers fire-and-forget commands accumulated since the last kick
     /// before waiting — the fenced entry itself may not have reached the host
@@ -1261,15 +1247,14 @@ impl<T: Transport> VirtIoGpu<T> {
         self.ctrl.wait_idle(&mut self.transport)
     }
 
-    /// Non-blocking fence query: has `fence_id` (and everything enqueued
-    /// before it) already been popped, i.e. has its virgl fence fired?
+    /// Non-blocking fence query: has the response for `fence_id` been popped?
     ///
     /// Only reflects batches that have actually been delivered to the host; a
     /// consumer that only polls must ensure delivery itself (e.g.
     /// [`VirtIoGpu::ctrl_notify`] at the transaction boundary, or a
-    /// [`VirtIoGpu::wait_fence`]). The high-water mark only advances when
-    /// completed entries are popped, so without a service path calling
-    /// [`VirtIoGpu::pump_completions`] the poll loop must call it itself. The
+    /// [`VirtIoGpu::wait_fence`]). Only popped entries count, so without a
+    /// service path calling [`VirtIoGpu::pump_completions`] the poll loop must
+    /// call it itself. The
     /// counterpart of Linux `dma_resv_test_signaled` in the NOWAIT probe of
     /// `virtio_gpu_wait_ioctl` (virtgpu_ioctl.c).
     pub fn fence_completed(&self, fence_id: u64) -> bool {
@@ -1412,8 +1397,8 @@ impl<T: Transport> Drop for VirtIoGpu<T> {
         // and any backing retained by the RDIF owner. The reset also
         // invalidates the control queue, so fire-and-forget commands still in
         // flight are dropped rather than waited for: a caller that hands
-        // device-accessible memory to async commands must wait on the last
-        // fence before releasing it (see [`VirtIoGpu::wait_fence`]).
+        // device-accessible memory to async commands must confirm every
+        // relevant command completed before releasing it without reset.
         self.reset();
     }
 }

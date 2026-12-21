@@ -436,15 +436,36 @@ impl Engine {
     }
 }
 
-/// Retains the exact lease for one attached upload, not the host scanout copy.
+/// Retains the exact lease for one upload, not the host scanout/cursor copy.
 pub(super) struct UploadLease {
     access: DmaAccessId,
-    pub(super) memory: BlobMemory,
+    pub(super) resource: u64,
+    pub(super) memory: Option<BlobMemory>,
 }
 
 impl UploadLease {
-    pub(super) fn begin(
+    pub(super) fn begin_registered(
         pool: &mut DmaAccessPool,
+        resource: u64,
+        mapping: &DmaMapping,
+        byte_len: usize,
+    ) -> Result<Self, DisplayError> {
+        if mapping.len().get() < byte_len {
+            return Err(DisplayError::InvalidImage);
+        }
+        let access = pool
+            .begin_access(mapping, DmaDirection::ToDevice)
+            .map_err(map_access_error)?;
+        Ok(Self {
+            access,
+            resource,
+            memory: None,
+        })
+    }
+
+    pub(super) fn begin_imported(
+        pool: &mut DmaAccessPool,
+        resource: u64,
         mapping: &DmaMapping,
         byte_len: usize,
     ) -> Result<Self, DisplayError> {
@@ -462,10 +483,11 @@ impl UploadLease {
         {
             return Ok(Self {
                 access,
-                memory: BlobMemory {
+                resource,
+                memory: Some(BlobMemory {
                     paddr: segment.addr.as_u64(),
                     length,
-                },
+                }),
             });
         }
         // SAFETY: this new lease has not been published to the device.
@@ -473,10 +495,12 @@ impl UploadLease {
         Err(DisplayError::InvalidImage)
     }
 
-    pub(super) fn retire_after_detach(self, pool: &mut DmaAccessPool) -> Result<(), Error> {
-        // SAFETY: this is called only after the matching fenced DETACH
-        // succeeded, following a completed fenced TRANSFER. Neither the host
-        // 2D scanout copy nor any subsequent command can access this attachment.
+    /// # Safety
+    /// No command was accepted using the lease, or this upload's matching
+    /// fenced TRANSFER (registered) or DETACH (imported) has completed.
+    pub(super) unsafe fn retire(self, pool: &mut DmaAccessPool) -> Result<(), Error> {
+        // SAFETY: The caller proves that this upload cannot use the lease
+        // again. Host scanout/cursor copies don't access the guest bytes.
         unsafe { pool.retire_after_stop(&self.access) }.map_err(|_| Error::InvalidResponse)
     }
 }

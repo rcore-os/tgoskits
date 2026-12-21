@@ -53,7 +53,7 @@ pub enum DmaAccessError {
     /// lend its bytes to the CPU.
     #[error("CPU byte access is not supported for this mapping")]
     CpuAccessUnsupported,
-    /// The pool holds no free record slot for another lease.
+    /// The fixed-capacity pool holds no free record slot for another lease.
     #[error("DMA access slots are exhausted")]
     Full,
     /// The generation no longer accepts new mappings or leases.
@@ -143,18 +143,19 @@ impl DmaAccessRecord {
     }
 }
 
-/// Bounded access and quarantine records for one device owner/generation.
+/// Access and quarantine records for one device owner/generation.
 ///
-/// Create one pool per generation, even for direct devices sharing an address
-/// domain. Own and advance it in task context. Reserve enough slots for all
-/// pending, current and retiring uses before making addresses visible to
-/// hardware. Failure to stop the device requires retaining the closed pool
+/// A pool belongs to one device generation, even for direct devices sharing
+/// an address domain. Own and advance it in task context. Choose fixed capacity for
+/// bounded queues or growing capacity for resources without a fixed limit.
+/// In either case admission ensures the lease has a slot before publishing
+/// work. Failure to stop the device requires retaining the closed pool
 /// (possibly outside the device object) until the leases can be retired.
 /// Recreating a pool does not revoke hardware access or discharge that duty.
 pub struct DmaAccessPool {
     scope: Arc<DeviceDma>,
     entries: Vec<ManuallyDrop<DmaAccessRecord>>,
-    capacity: usize,
+    limit: Option<NonZeroUsize>,
     last_serial: u64,
     closed: bool,
 }
@@ -163,18 +164,25 @@ impl DmaAccessPool {
     /// Preallocates retention slots, so moving active leases to quarantine
     /// never needs more memory or fails because of capacity.
     pub fn new(device: DeviceDma, capacity: NonZeroUsize) -> Result<Self, DmaError> {
-        let capacity = capacity.get();
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(capacity)
+        let mut pool = Self::new_growing(device);
+        pool.entries
+            .try_reserve_exact(capacity.get())
             .map_err(|_| DmaError::NoMemory)?;
-        Ok(Self {
+        pool.limit = Some(capacity);
+        Ok(pool)
+    }
+
+    /// Creates a pool with no fixed lease limit. Admission reserves space as
+    /// needed and returns `DmaError::NoMemory` on allocation failure.
+    /// Retirement and quarantine do not require more slots.
+    pub fn new_growing(device: DeviceDma) -> Self {
+        Self {
             scope: Arc::new(device),
-            entries,
-            capacity,
+            entries: Vec::new(),
+            limit: None,
             last_serial: 0,
             closed: false,
-        })
+        }
     }
 
     /// Device metadata the pool was created for.
@@ -182,9 +190,13 @@ impl DmaAccessPool {
         self.scope.info()
     }
 
-    /// Number of leases the pool can retain at the same time.
+    /// Number of leases the pool can retain without growing its allocation.
+    /// For a fixed pool this is also the admission limit.
     pub const fn capacity(&self) -> usize {
-        self.capacity
+        match self.limit {
+            Some(limit) => limit.get(),
+            None => self.entries.capacity(),
+        }
     }
 
     /// Whether the pool has stopped accepting new mappings and leases.
@@ -246,6 +258,25 @@ impl DmaAccessPool {
         Ok(())
     }
 
+    /// Returns addresses for a retained mapping whose address registration is
+    /// separate from each operation that can access its memory.
+    ///
+    /// # Safety
+    ///
+    /// Before publishing these addresses, the caller must establish that
+    /// registration itself cannot access the mapped bytes. The caller must
+    /// retain the mapping until the device can no longer reach its addresses,
+    /// and hold an appropriate lease for every operation that may access
+    /// them, from before submission through confirmed completion or stop.
+    pub unsafe fn registration_segments<'a>(
+        &self,
+        mapping: &'a DmaMapping,
+        direction: DmaDirection,
+    ) -> Result<&'a [DmaSegment], DmaAccessError> {
+        self.validate_mapping(mapping, direction)?;
+        Ok(mapping.segments())
+    }
+
     /// Takes a lease covering the entire mapping and performs any required
     /// cache-ownership transition before the first lease of an epoch.
     /// Additional reads of this same mapping can coexist. Byte-exclusive
@@ -268,13 +299,19 @@ impl DmaAccessPool {
         direction: DmaDirection,
     ) -> Result<DmaAccessId, DmaAccessError> {
         self.validate_mapping(mapping, direction)?;
-        if self.entries.len() == self.capacity {
+        if self
+            .limit
+            .is_some_and(|limit| self.entries.len() == limit.get())
+        {
             return Err(DmaAccessError::Full);
         }
         let serial = self
             .last_serial
             .checked_add(1)
             .ok_or(DmaAccessError::IdExhausted)?;
+        self.entries
+            .try_reserve(1)
+            .map_err(|_| DmaError::NoMemory)?;
         let reservation = if let Some(entry) =
             self.records().find(|e| e.mapping.same_mapping(mapping))
         {
@@ -297,8 +334,8 @@ impl DmaAccessPool {
             // SAFETY: the new reservation excludes every coordinated device
             // writer and CPU session and admits only compatible device reads.
             // Ungated CPU aliases of shared bytes may still write, which the
-            // provider's contract covers. No address has been issued for this
-            // epoch, and the direction was checked.
+            // provider's contract covers. No device work using this lease has
+            // been published, and the direction was checked.
             unsafe { mapping.sync_for_device(direction) };
             Some(reservation)
         };

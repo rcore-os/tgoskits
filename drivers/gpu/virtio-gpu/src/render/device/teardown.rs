@@ -5,7 +5,7 @@ use core::fmt;
 
 use virtio_drivers::transport::Transport;
 
-use super::{Resource, ResourceKind, VirtIoGpuDevice};
+use super::{GuestAccess, Resource, ResourceKind, VirtIoGpuDevice};
 use crate::{
     ControlToken, Error, ResetUnconfirmed, VirtIoGpu,
     render::{BufferHandle, GpuError},
@@ -58,6 +58,14 @@ impl ReclaimedResource {
     pub fn proof(&self) -> ResourceReclaimProof {
         self.proof
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_backing(&self) -> Option<&dma_api::DmaMapping> {
+        self._resource
+            .backing
+            .as_ref()
+            .map(|backing| &backing.mapping)
+    }
 }
 
 impl fmt::Debug for ReclaimedResource {
@@ -83,7 +91,7 @@ enum Progress {
 
 pub(super) struct Teardown {
     id: BufferHandle,
-    resource: Resource,
+    pub(super) resource: Resource,
     bar_reservation: Option<Box<dyn Send>>,
     deadline: u64,
     progress: Progress,
@@ -165,10 +173,12 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             return None;
         };
         let job = self.teardowns.swap_remove(index);
-        if let Some(backing) = &job.resource.backing {
+        if let Some(backing) = &job.resource.backing
+            && let GuestAccess::Persistent(access) = &backing.access
+        {
             // SAFETY: The job is reclaimable only after fenced retirement or
             // confirmed reset. The mapping itself leaves with the owner below.
-            unsafe { self.retire_render_access(&backing.access) };
+            unsafe { self.retire_render_access(access) };
         }
         Some(ReclaimedResource {
             proof,
@@ -208,6 +218,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
         if !self.lost {
             self.raw.ctrl_notify();
             self.lost = !self.raw.teardown_ready() || self.raw.pump_completions().is_err();
+            self.reap_render_completions();
             advance(&mut self.teardowns, &mut self.raw, &mut self.lost);
         }
         if self.lost {
@@ -279,6 +290,12 @@ impl Teardown {
         self.progress = Progress::Ready(step);
         if raw.ctrl.now_ns() >= self.deadline {
             return Err(Error::TimedOut);
+        }
+        // A conservative render attachment can still be leased after the
+        // caller stopped using this handle. Do not detach it underneath a
+        // command; the normal teardown timeout can still force a reset.
+        if self.resource.render_in_flight() {
+            return Ok(());
         }
         match raw.enqueue_teardown(self.resource.id, step) {
             Ok(token) => self.progress = Progress::Waiting(step, token),

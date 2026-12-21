@@ -34,8 +34,7 @@ mod image;
 mod plan;
 
 const DISPLAY_TIMEOUT_NS: u64 = 5_000_000_000;
-// At most one uploading primary per scanout; keep retention bounded even
-// when a transport reports more outputs than can upload concurrently.
+// Keep the display upload service bounded independently of render resources.
 pub(super) const DISPLAY_LEASE_LIMIT: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 const PRIMARY: u8 = 1;
 const CURSOR: u8 = 2;
@@ -129,7 +128,7 @@ enum Step {
 
 enum Waiting {
     Control(ControlToken),
-    DetachImport(ControlToken),
+    FinishUpload(ControlToken, usize),
     Cursor {
         submission: CursorSubmission,
         consumed: bool,
@@ -140,7 +139,7 @@ struct Pending {
     operation: OperationId,
     plan: Plan,
     waiting: Option<Waiting>,
-    upload: Option<image::UploadLease>,
+    uploads: [Option<image::UploadLease>; 2],
     deadline: u64,
 }
 
@@ -534,8 +533,8 @@ impl<T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<T> {
             };
             *usage = ImageUseId::new(id.get());
         }
-        let upload = match plan.reserve_upload(&self.resources, &mut self.display_dma) {
-            Ok(upload) => upload,
+        let uploads = match plan.reserve_uploads(&self.resources, &mut self.display_dma) {
+            Ok(uploads) => uploads,
             Err(DisplayError::Busy) => return Err(SubmitError::Busy(request)),
             Err(error) => return Err(SubmitError::Rejected { request, error }),
         };
@@ -544,15 +543,10 @@ impl<T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<T> {
             operation,
             plan,
             waiting: None,
-            upload,
+            uploads,
             deadline: self.raw.ctrl.now_ns().saturating_add(DISPLAY_TIMEOUT_NS),
         };
-        if let Err(error) = advance(
-            &mut pending,
-            &self.resources,
-            &mut self.display_dma,
-            &mut self.raw,
-        ) {
+        if let Err(error) = advance(&mut pending, &mut self.display_dma, &mut self.raw) {
             log::warn!("virtio-gpu: starting display commit {operation:?}: {error}");
             self.lost = true;
         }
@@ -561,13 +555,19 @@ impl<T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<T> {
     }
 
     fn service(&mut self, sink: &mut dyn DisplayEventSink) -> Result<(), DisplayError> {
+        if self.transactions.is_none() {
+            return Err(DisplayError::Unsupported);
+        }
+        if !self.lost {
+            self.lost = self.raw.is_reset() || self.raw.pump_completions().is_err();
+            self.reap_render_completions();
+            super::teardown::advance(&mut self.teardowns, &mut self.raw, &mut self.lost);
+        }
         let engine = self
             .transactions
             .as_mut()
-            .ok_or(DisplayError::Unsupported)?;
+            .expect("transaction face is active");
         if !self.lost {
-            self.lost = self.raw.is_reset() || self.raw.pump_completions().is_err();
-            super::teardown::advance(&mut self.teardowns, &mut self.raw, &mut self.lost);
             if !self.lost && self.raw.ack_interrupt().display_changed {
                 // A preferred mode change does not detach the current
                 // scanout. Keep accepted work and its leases until the host
@@ -599,7 +599,7 @@ impl<T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<T> {
             let mut index = 0;
             while !self.lost && index < engine.pending.len() {
                 let job = &mut engine.pending[index];
-                match advance(job, &self.resources, &mut self.display_dma, &mut self.raw) {
+                match advance(job, &mut self.display_dma, &mut self.raw) {
                     Ok(false) => index += 1,
                     Ok(true) => {
                         let job = engine.pending.swap_remove(index);
@@ -662,7 +662,8 @@ impl<T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<T> {
             engine.unconfirmed_stop = stop;
             engine.fail_images(&mut self.raw, sink);
             for job in engine.pending.drain(..) {
-                if let Some(Waiting::Control(token) | Waiting::DetachImport(token)) = job.waiting {
+                if let Some(Waiting::Control(token) | Waiting::FinishUpload(token, _)) = job.waiting
+                {
                     let _ = self.raw.take_display_result(token);
                 }
                 sink.publish(DisplayEvent::CommitCompleted(Completion {
@@ -713,18 +714,19 @@ fn drain_cursor<T: Transport>(jobs: &mut [Pending], raw: &mut VirtIoGpu<T>) -> R
 /// Advances one operation by at most one hardware submission per service pass.
 fn advance<T: Transport>(
     job: &mut Pending,
-    resources: &BTreeMap<u64, Resource>,
     pool: &mut DmaAccessPool,
     raw: &mut VirtIoGpu<T>,
 ) -> Result<bool, Error> {
     let ready = match job.waiting {
         Some(Waiting::Control(token)) => raw.take_display_result(token)?.is_some(),
-        Some(Waiting::DetachImport(token)) => {
+        Some(Waiting::FinishUpload(token, slot)) => {
             if raw.take_display_result(token)?.is_none() {
                 false
             } else {
-                let lease = job.upload.take().ok_or(Error::InvalidParam)?;
-                lease.retire_after_detach(pool)?;
+                let lease = job.uploads[slot].take().ok_or(Error::InvalidParam)?;
+                // SAFETY: The matched fenced TRANSFER (registered backing)
+                // or DETACH (imported backing) ended this exact upload.
+                unsafe { lease.retire(pool) }?;
                 true
             }
         }
@@ -748,7 +750,7 @@ fn advance<T: Transport>(
         .commands
         .front()
         .expect("checked nonempty command list");
-    let token = match step {
+    let (token, finish_upload) = match step {
         Step::Cursor(command) => {
             match raw.cursor_submit(command) {
                 Ok(submission) => {
@@ -764,34 +766,49 @@ fn advance<T: Transport>(
             return Ok(false);
         }
         Step::Upload {
-            resource,
-            byte_len,
-            control,
+            resource, control, ..
         } => {
-            let backing = resources
-                .get(&resource)
-                .and_then(|r| r.backing.as_ref())
+            let slot = job
+                .uploads
+                .iter()
+                .position(|lease| {
+                    lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.resource == resource && lease.memory.is_none())
+                })
                 .ok_or(Error::InvalidParam)?;
-            if backing.mapping.len().get() < byte_len {
-                return Err(Error::InvalidParam);
-            }
-            raw.submit_display_control(control)
+            (raw.submit_display_control(control), Some(slot))
         }
-        Step::Control(control) => raw.submit_display_control(control),
+        Step::Control(control) => (raw.submit_display_control(control), None),
         Step::AttachImport { resource_id, .. } => {
-            let lease = job.upload.as_ref().ok_or(Error::InvalidParam)?;
+            let memory = job
+                .uploads
+                .iter()
+                .flatten()
+                .find_map(|lease| lease.memory)
+                .ok_or(Error::InvalidParam)?;
             // SAFETY: the pool owns this read lease and its CPU exclusion.
             // It retires only after this sequence's detach or device stop.
-            unsafe { raw.enqueue_display_attach(resource_id, lease.memory) }
+            (
+                unsafe { raw.enqueue_display_attach(resource_id, memory) },
+                None,
+            )
         }
-        Step::DetachImport(resource_id) => raw.enqueue_display_detach(resource_id),
+        Step::DetachImport(resource_id) => {
+            let slot = job
+                .uploads
+                .iter()
+                .position(|lease| lease.as_ref().is_some_and(|lease| lease.memory.is_some()))
+                .ok_or(Error::InvalidParam)?;
+            (raw.enqueue_display_detach(resource_id), Some(slot))
+        }
     };
     match token {
         Ok(token) => {
             job.plan.commands.pop_front();
-            job.waiting = Some(match step {
-                Step::DetachImport(_) => Waiting::DetachImport(token),
-                _ => Waiting::Control(token),
+            job.waiting = Some(match finish_upload {
+                Some(slot) => Waiting::FinishUpload(token, slot),
+                None => Waiting::Control(token),
             });
             raw.ctrl_notify();
         }

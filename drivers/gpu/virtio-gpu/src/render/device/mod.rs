@@ -7,7 +7,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    num::{NonZeroU64, NonZeroUsize},
+    num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -23,6 +23,7 @@ use super::{
 use crate::{BlobMemory, Error, Resource2dFormat, VirtIoGpu};
 
 mod commands;
+mod render_access;
 mod teardown;
 mod transaction;
 
@@ -33,24 +34,33 @@ struct Resource {
     id: u32,
     backing: Option<GuestBacking>,
     kind: ResourceKind,
-    // Persistent legacy attachment only. Display2d attachments belong
-    // exclusively to one upload plan and its DMA access lease.
+    // A persistent address registration, not permission to access the bytes.
+    // Display2d attachments belong exclusively to one upload plan.
     attached: bool,
 }
 
 struct GuestBacking {
     mapping: DmaMapping,
-    access: DmaAccessId,
+    access: GuestAccess,
 }
 
-// Persistent attachments must not exhaust the display engine's short-lived
-// upload slots, even when resource retirement is stalled.
-const RENDER_LEASE_LIMIT: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+enum GuestAccess {
+    /// Ordinary 2D/3D transfers and rendering; idle registrations own only the
+    /// mapping. Each epoch spans all pending render tickets using the resource.
+    Commands(Option<render_access::RenderEpoch>),
+    /// Guest-backed blobs may be accessed independently of render tickets.
+    Persistent(DmaAccessId),
+}
 
 enum ResourceKind {
+    // Legacy uploads (including the cursor) read guest bytes only for the
+    // fenced transfer. The scanout/cursor consumes the host resource.
     TwoD(BufferDescriptor),
+    // An imported scanout uploads through a temporary display attachment.
     Display2d(DmaMapping),
     ThreeD(Resource3d),
+    // Host-only blobs have no guest mapping. Guest blobs keep their lease
+    // through UNREF/reset; alternating conflicting uses is not supported.
     Blob(BlobDescriptor),
 }
 
@@ -125,6 +135,7 @@ pub struct VirtIoGpuDevice<T: Transport> {
     transactions: Option<transaction::Engine>,
     display_dma: DmaAccessPool,
     render_dma: DmaAccessPool,
+    render_completions_seen: u64,
     teardowns: Vec<teardown::Teardown>,
 }
 
@@ -149,8 +160,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
     ) -> Result<Self, Error> {
         let display_dma = DmaAccessPool::new(raw.dma().clone(), transaction::DISPLAY_LEASE_LIMIT)
             .map_err(|_| Error::DmaError)?;
-        let render_dma = DmaAccessPool::new(raw.dma().clone(), RENDER_LEASE_LIMIT)
-            .map_err(|_| Error::DmaError)?;
+        let render_dma = DmaAccessPool::new_growing(raw.dma().clone());
         let outputs = read_outputs(&mut raw)?;
         identity.driver_name = "virtio_gpu".to_string();
         if identity.device_name.is_empty() {
@@ -174,6 +184,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             transactions: None,
             display_dma,
             render_dma,
+            render_completions_seen: 0,
             teardowns: Vec::new(),
         })
     }
@@ -234,27 +245,32 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             .ok_or(GpuError::InvalidHandle)
     }
 
-    fn prepare_backing(
-        &mut self,
+    fn prepare_registered_backing(
+        &self,
         mapping: DmaMapping,
         size: usize,
         direction: DmaDirection,
     ) -> Result<(GuestBacking, Vec<BlobMemory>), GpuError> {
-        if size == 0 || size > mapping.len().get() {
-            return Err(GpuError::InvalidArgument);
-        }
-        self.render_dma
-            .validate_mapping(&mapping, direction)
+        Self::validate_backing(&mapping, size)?;
+        // SAFETY: ATTACH only registers addresses for ordinary 2D/3D
+        // resources. The owner survives fenced teardown/reset, and each
+        // command that can use the mapping obtains a coordinated lease.
+        let segments = unsafe { self.render_dma.registration_segments(&mapping, direction) }
             .map_err(map_render_dma_error)?;
-        // The host keeps these addresses across commands. A shared write-back
-        // mapping that needs a cache transition for every request cannot be
-        // represented by this persistent attachment.
-        if mapping.shared_read_requires_clean() {
-            return Err(GpuError::Unsupported);
-        }
+        let entries = Self::backing_entries(segments, size)?;
+        let access = GuestAccess::Commands(None);
+        Ok((GuestBacking { mapping, access }, entries))
+    }
+
+    fn prepare_blob_backing(
+        &mut self,
+        mapping: DmaMapping,
+        size: usize,
+    ) -> Result<(GuestBacking, Vec<BlobMemory>), GpuError> {
+        Self::validate_backing(&mapping, size)?;
         let access = self
             .render_dma
-            .begin_access(&mapping, direction)
+            .begin_access(&mapping, DmaDirection::Bidirectional)
             .map_err(map_render_dma_error)?;
         let entries = self
             .render_dma
@@ -262,13 +278,31 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             .map_err(map_render_dma_error)
             .and_then(|segments| Self::backing_entries(segments, size));
         match entries {
-            Ok(entries) => Ok((GuestBacking { mapping, access }, entries)),
+            Ok(entries) => Ok((
+                GuestBacking {
+                    mapping,
+                    access: GuestAccess::Persistent(access),
+                },
+                entries,
+            )),
             Err(error) => {
                 // SAFETY: preparation hasn't published the addresses.
                 unsafe { self.retire_render_access(&access) };
                 Err(error)
             }
         }
+    }
+
+    fn validate_backing(mapping: &DmaMapping, size: usize) -> Result<(), GpuError> {
+        if size == 0 || size > mapping.len().get() {
+            return Err(GpuError::InvalidArgument);
+        }
+        // This driver cannot clean a shared non-coherent CPU alias for each
+        // overlapping read in a render epoch. Do not admit that mapping.
+        if mapping.shared_read_requires_clean() {
+            return Err(GpuError::Unsupported);
+        }
+        Ok(())
     }
 
     fn backing_entries(segments: &[DmaSegment], size: usize) -> Result<Vec<BlobMemory>, GpuError> {
@@ -344,6 +378,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             self.mark_lost();
             return Err(GpuError::DeviceLost);
         }
+        self.reap_render_completions();
         Ok(())
     }
 

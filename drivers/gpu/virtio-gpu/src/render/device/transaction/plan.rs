@@ -371,28 +371,54 @@ impl Engine {
 }
 
 impl Plan {
-    pub(super) fn reserve_upload(
+    pub(super) fn reserve_uploads(
         &self,
         resources: &BTreeMap<u64, Resource>,
         pool: &mut DmaAccessPool,
-    ) -> Result<Option<UploadLease>, DisplayError> {
-        let Some(image) = self.commands.iter().find_map(|step| match step {
-            Step::AttachImport { image, .. } => Some(image),
-            _ => None,
-        }) else {
-            return Ok(None);
-        };
-        let Some(Resource {
-            kind: ResourceKind::Display2d(mapping),
-            ..
-        }) = resources.get(&image.resource)
-        else {
-            return Err(DisplayError::InvalidImage);
-        };
-        let ImageSource::Imported2d { byte_len } = image.source else {
-            return Err(DisplayError::InvalidImage);
-        };
-        UploadLease::begin(pool, mapping, byte_len).map(Some)
+    ) -> Result<[Option<UploadLease>; 2], DisplayError> {
+        let mut leases = [None, None];
+        for step in &self.commands {
+            let result = match *step {
+                Step::AttachImport { image, .. } => {
+                    match (resources.get(&image.resource), image.source) {
+                        (
+                            Some(Resource {
+                                kind: ResourceKind::Display2d(mapping),
+                                ..
+                            }),
+                            ImageSource::Imported2d { byte_len },
+                        ) => UploadLease::begin_imported(pool, image.resource, mapping, byte_len),
+                        _ => Err(DisplayError::InvalidImage),
+                    }
+                }
+                Step::Upload {
+                    resource, byte_len, ..
+                } => match resources.get(&resource).and_then(|r| r.backing.as_ref()) {
+                    Some(backing) => {
+                        UploadLease::begin_registered(pool, resource, &backing.mapping, byte_len)
+                    }
+                    None => Err(DisplayError::InvalidImage),
+                },
+                _ => continue,
+            };
+            match result {
+                Ok(lease) => {
+                    let slot = leases
+                        .iter_mut()
+                        .find(|slot| slot.is_none())
+                        .expect("one primary and one cursor upload at most");
+                    *slot = Some(lease);
+                }
+                Err(error) => {
+                    for lease in leases.into_iter().flatten() {
+                        // SAFETY: Admission has not yet submitted any work.
+                        unsafe { lease.retire(pool) }.expect("reserved upload lease");
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(leases)
     }
 }
 

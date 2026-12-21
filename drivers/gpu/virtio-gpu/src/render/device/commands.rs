@@ -1,14 +1,13 @@
 //! Managed resource, context, and command queue operations.
 
 use alloc::{boxed::Box, vec::Vec};
-use core::num::NonZeroU64;
 
 use dma_api::{DmaDirection, DmaMapping};
 use virtio_drivers::transport::Transport;
 
 use super::{
-    ReclaimedResource, Resource, ResourceKind, ResourceTeardownRequest, VirtIoGpuDevice, map_error,
-    scanout_format,
+    GuestAccess, ReclaimedResource, Resource, ResourceKind, ResourceTeardownRequest,
+    VirtIoGpuDevice, map_error, scanout_format,
 };
 use crate::{
     Error, GpuBox, ResourceCreate3d, ResourceCreateBlob,
@@ -64,7 +63,8 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
         let size = desc.required_len().ok_or(GpuError::InvalidArgument)?;
         let device_format = scanout_format(format).ok_or(GpuError::Unsupported)?;
         let (id, handle) = self.alloc_resource()?;
-        let (backing, entries) = self.prepare_backing(backing, size, DmaDirection::ToDevice)?;
+        let (backing, entries) =
+            self.prepare_registered_backing(backing, size, DmaDirection::ToDevice)?;
         if let Err(error) = self
             .raw
             .resource_create_2d(id, width, height, device_format)
@@ -72,16 +72,13 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
             if !matches!(error, Error::DeviceRejected(_)) {
                 self.cleanup_failed_create(id);
             }
-            // SAFETY: CREATE_2D does not publish guest backing addresses.
-            unsafe { self.retire_render_access(&backing.access) };
             return Err(map_error(error));
         }
-        // SAFETY: The local owner stays live through confirmed cleanup on
-        // failure and moves into the resource table on success.
+        // SAFETY: The mapping stays live through confirmed cleanup or moves
+        // into the table. ATTACH does not read the bytes; subsequent fenced
+        // uploads hold their own read leases.
         if let Err(error) = unsafe { self.raw.resource_attach_backing_segments(id, &entries) } {
             self.cleanup_failed_create(id);
-            // SAFETY: Fenced UNREF or confirmed reset ended access.
-            unsafe { self.retire_render_access(&backing.access) };
             return Err(map_error(error));
         }
         self.resources.insert(
@@ -138,14 +135,11 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
             Completion::Complete => Ok(CompletionStatus::Complete),
             // A query must make progress on its own: deliver anything still
             // accumulated (a no-op after a well-formed transaction boundary)
-            // and pump — the high-water mark only advances when completed
-            // entries are popped. This is what lets a caller with no service
-            // path at all (a registration-time rollback, before the runtime
-            // publishes the device and the IRQ worker can pump) still
-            // observe its own fenced submissions complete.
+            // and pump. This lets a caller observe fenced completions even
+            // before the runtime publishes the device to the IRQ worker.
             Completion::Pending(fence) => {
                 self.raw.ctrl_notify();
-                self.raw.pump_completions().map_err(map_error)?;
+                self.pump_render_completions()?;
                 Ok(if self.raw.fence_completed(fence.get()) {
                     CompletionStatus::Complete
                 } else {
@@ -162,13 +156,13 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
     fn service_pending(&mut self) -> Result<(), GpuError> {
         // Task-context completion service, per the IRQ endpoint contract: the
         // hard IRQ only acknowledges, so this is what recycles fire-and-forget
-        // commands and moves the fence high-water mark the polling waiters
+        // commands and records the fence completions that polling waiters
         // observe. Delivery is forced first as a safety net: a well-formed
         // consumer has already notified at its transaction boundary, so this
         // is a no-op unless a producer forgot (without it, a poll loop on
         // undelivered commands would never make progress).
         self.raw.ctrl_notify();
-        self.raw.pump_completions().map_err(map_error)?;
+        self.pump_render_completions()?;
         if self.transactions.is_none() {
             // The display service owns configuration interrupts once selected.
             self.raw.ack_interrupt();
@@ -262,7 +256,7 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         let prepared = backing
             .map(|mapping| {
                 let size = mapping.len().get();
-                self.prepare_backing(mapping, size, DmaDirection::Bidirectional)
+                self.prepare_registered_backing(mapping, size, DmaDirection::Bidirectional)
             })
             .transpose()?;
         if let Err(error) = self.raw.resource_create_3d(ResourceCreate3d {
@@ -282,20 +276,15 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
             if !matches!(error, Error::DeviceRejected(_)) {
                 self.cleanup_failed_create(id);
             }
-            if let Some((backing, _)) = prepared {
-                // SAFETY: CREATE_3D does not publish guest backing addresses.
-                unsafe { self.retire_render_access(&backing.access) };
-            }
             return Err(map_error(error));
         }
-        if let Some((backing, entries)) = &prepared
-            // SAFETY: The live lease covers the entries through attach and
-            // any rollback; the resource retains it on success.
+        if let Some((_, entries)) = &prepared
+            // SAFETY: The mapping remains live through attach and rollback
+            // or moves into the table. Commands that access it are leased
+            // before publication.
             && let Err(error) = unsafe { self.raw.resource_attach_backing_segments(id, entries) }
         {
             self.cleanup_failed_create(id);
-            // SAFETY: Fenced UNREF or confirmed reset ended access.
-            unsafe { self.retire_render_access(&backing.access) };
             return Err(map_error(error));
         }
         let attached = prepared.is_some();
@@ -352,20 +341,23 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         let size = usize::try_from(desc.size).map_err(|_| GpuError::InvalidArgument)?;
         let (id, handle) = self.alloc_resource()?;
         let (backing, segments) = if let Some(mapping) = backing {
-            let (backing, entries) =
-                self.prepare_backing(mapping, size, DmaDirection::Bidirectional)?;
+            let (backing, entries) = self.prepare_blob_backing(mapping, size)?;
             (Some(backing), entries)
         } else {
             (None, Vec::new())
         };
         if !initial_commands.is_empty()
-            && let Err(error) = self.raw.submit_3d(ctx_id, initial_commands)
+            && let Err(error) = self.submit_context(
+                context.expect("validated host3d context"),
+                initial_commands,
+                None,
+            )
         {
-            if let Some(backing) = backing {
+            if let Some(GuestAccess::Persistent(access)) = backing.map(|backing| backing.access) {
                 // SAFETY: The guest backing was not sent with SUBMIT_3D.
-                unsafe { self.retire_render_access(&backing.access) };
+                unsafe { self.retire_render_access(&access) };
             }
-            return Err(map_error(error));
+            return Err(error);
         }
         self.resources.insert(
             handle.id().get(),
@@ -390,6 +382,7 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
                 mem_entries: &segments,
             })
         };
+        self.reap_render_completions();
         match result {
             Ok(()) => Ok(handle),
             Err(
@@ -404,9 +397,11 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
                     .resources
                     .remove(&handle.id().get())
                     .expect("just inserted");
-                if let Some(backing) = resource.backing {
+                if let Some(GuestAccess::Persistent(access)) =
+                    resource.backing.map(|backing| backing.access)
+                {
                     // SAFETY: CREATE_BLOB was not published.
-                    unsafe { self.retire_render_access(&backing.access) };
+                    unsafe { self.retire_render_access(&access) };
                 }
                 Err(map_error(error))
             }
@@ -468,13 +463,9 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
     fn transfer_to_host(&mut self, transfer: Transfer3d) -> Result<Completion, GpuError> {
         self.ensure_ready()?;
         let command = self.transfer_command(transfer)?;
-        self.raw.transfer_to_host_3d(command).map_err(map_error)?;
-        // Fire-and-forget, exactly like Linux `virtio_gpu_cmd_transfer_to_host_3d`
-        // (this direction carries no fence): there is no completion token, and
-        // strict ring ordering subsumes the transfer into every later fence on
-        // the same queue. The caller delivers the batch with
-        // [`VirtGpuRender::ctrl_notify`] at its transaction boundary.
-        Ok(Completion::Complete)
+        self.submit_with_render_access(&[transfer.resource.id().get()], |raw| {
+            raw.transfer_to_host_3d(command)
+        })
     }
 
     fn transfer_from_host(&mut self, transfer: Transfer3d) -> Result<Completion, GpuError> {
@@ -491,34 +482,30 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         // returned fence is observed, and only then may the backing be
         // synced for the CPU. Syncing here — before the wait that moved out
         // of the device lock — would race the host write.
-        let fence = self.raw.transfer_from_host_3d(command).map_err(map_error)?;
-        let fence = NonZeroU64::new(fence).expect("fence ids start at 1 and only increase");
-        Ok(Completion::Pending(fence))
+        self.submit_with_render_access(&[transfer.resource.id().get()], |raw| {
+            raw.transfer_from_host_3d(command)
+        })
     }
 
     fn submit(&mut self, context: ContextHandle, commands: &[u8]) -> Result<Completion, GpuError> {
         self.ensure_ready()?;
-        let ctx_id = self.context_id(context)?;
-        let fence = self.raw.submit_3d(ctx_id, commands).map_err(map_error)?;
-        // The fence counter starts at 1 and only increases, so a submit's
-        // token always fits the NonZeroU64 the completion carries.
-        let fence = NonZeroU64::new(fence).expect("fence ids start at 1 and only increase");
-        Ok(Completion::Pending(fence))
+        self.submit_context(context, commands, None)
     }
 
     fn wait_fence(&mut self, fence: u64) -> Result<(), GpuError> {
         self.ensure_ready()?;
-        self.raw.wait_fence(fence).map_err(map_error)
+        let result = self.raw.wait_fence(fence);
+        self.reap_render_completions();
+        result.map_err(map_error)
     }
 
     fn fence_completed(&mut self, fence: u64) -> Result<bool, GpuError> {
         self.ensure_ready()?;
         // A poll must make progress on its own: deliver anything still
         // accumulated (a no-op after a well-formed transaction boundary) and
-        // pump — the high-water mark only advances when completed entries are
-        // popped.
+        // pump — responses only count once popped.
         self.raw.ctrl_notify();
-        self.raw.pump_completions().map_err(map_error)?;
+        self.pump_render_completions()?;
         Ok(self.raw.fence_completed(fence))
     }
 
@@ -548,13 +535,7 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         ring_idx: u8,
     ) -> Result<Completion, GpuError> {
         self.ensure_ready()?;
-        let ctx_id = self.context_id(context)?;
-        let fence = self
-            .raw
-            .submit_3d_ring(ctx_id, commands, ring_idx)
-            .map_err(map_error)?;
-        let fence = NonZeroU64::new(fence).expect("fence ids start at 1 and only increase");
-        Ok(Completion::Pending(fence))
+        self.submit_context(context, commands, Some(ring_idx))
     }
 
     fn map_blob(&mut self, resource: BufferHandle, offset: u64) -> Result<u32, GpuError> {
@@ -576,6 +557,12 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
 }
 
 impl<T: Transport> VirtIoGpuDevice<T> {
+    fn pump_render_completions(&mut self) -> Result<(), GpuError> {
+        let result = self.raw.pump_completions();
+        self.reap_render_completions();
+        result.map_err(map_error)
+    }
+
     fn transfer_command(&self, transfer: Transfer3d) -> Result<crate::Transfer3d, GpuError> {
         let ctx_id = self.context_id(transfer.context)?;
         let resource_id = self.resource_id(transfer.resource)?;

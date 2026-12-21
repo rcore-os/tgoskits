@@ -83,7 +83,7 @@ struct PendingSubmit {
     /// Optional extra device-readable payload (e.g. the virgl command stream).
     /// Heap-allocated (stable address) — Linux `vmemdup_user`s this too.
     data: Option<ContiguousArray<u8>>,
-    /// Monotonic fence id assigned by the upper layer (SUBMIT_3D only).
+    /// Driver-local render ticket, or zero for commands without one.
     fence_id: u64,
     tracked_slot: Option<usize>,
 }
@@ -127,6 +127,8 @@ pub(crate) struct ControlQueue {
     /// so each gap represents at least one still-live command. A stalled
     /// first command retains one long run instead of a record per later pop.
     completed: Vec<(u64, u64)>,
+    #[cfg(feature = "render")]
+    pub(crate) render_completions: u64,
     /// Monotonic nanosecond clock injected at construction; bounds the
     /// blocking waits. See [`WAIT_TIMEOUT_NS`].
     clock: fn() -> u64,
@@ -182,6 +184,8 @@ impl ControlQueue {
             pending_commands: VecDeque::new(),
             ctrl_pending: 0,
             completed: Vec::with_capacity(MAX_INFLIGHT + 1),
+            #[cfg(feature = "render")]
+            render_completions: 0,
             clock,
             sync_token: None,
             broken: false,
@@ -679,8 +683,7 @@ impl ControlQueue {
         Ok(())
     }
 
-    /// Blocks until the fence identified by `fence_id` (and everything
-    /// enqueued before it) has been popped from the ring.
+    /// Blocks until the matching response for `fence_id` has been popped.
     ///
     /// Delivers the fire-and-forget commands accumulated since the last kick
     /// before waiting: the fenced entry itself may still be sitting in the
@@ -737,6 +740,11 @@ impl ControlQueue {
     }
 
     fn record_completion(&mut self, ticket: u64) {
+        #[cfg(feature = "render")]
+        {
+            // Each local ticket is nonzero and has exactly one response.
+            self.render_completions += 1;
+        }
         let next = self.completed.partition_point(|&(first, _)| first < ticket);
         let left = next > 0 && self.completed[next - 1].1 == ticket - 1;
         let right = self

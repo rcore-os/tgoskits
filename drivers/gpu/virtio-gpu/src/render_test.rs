@@ -26,8 +26,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 use crate::{
     VirtIoGpu,
     render::{
-        self, BufferDescriptor, Completion, ContextHandle, GpuError, PixelFormat, RenderDevice,
-        Resource3d, VirtGpuRender, VirtIoGpuDevice,
+        self, BlobDescriptor, BufferDescriptor, Completion, CompletionStatus, ContextHandle,
+        GpuError, PixelFormat, RenderDevice, Resource3d, Transfer3d, TransferBox, VirtGpuRender,
+        VirtIoGpuDevice,
     },
     wire::{Command, RespDisplayInfo},
 };
@@ -90,6 +91,9 @@ struct Host {
     /// While set, the host never processes delivered commands: every drain
     /// times out, which is the async model's ambiguity trigger.
     stall: bool,
+    // A single step leaves the next descriptor pending when testing a
+    // backing shared between more than one in-flight command.
+    response_budget: Option<usize>,
 }
 
 impl Host {
@@ -107,6 +111,13 @@ impl Host {
     fn reply(&mut self, request: &[u8]) -> Vec<u8> {
         let command = word(request, 0);
         self.commands.push(command);
+        if command == Command::TRANSFER_TO_HOST_3D.0 {
+            assert_ne!(
+                word(request, 4) & 1,
+                0,
+                "guest upload requires a wire fence"
+            );
+        }
         if command == Command::RESOURCE_CREATE_2D.0 {
             self.created_formats.push(word(request, 28));
         }
@@ -143,8 +154,13 @@ impl Host {
             loop {
                 let available_index = &*(queue.available.wrapping_add(2) as *const AtomicU16);
                 let used_index = &*(queue.used.wrapping_add(2) as *const AtomicU16);
-                if available_index.load(Ordering::Acquire) == used_index.load(Ordering::Acquire) {
+                if available_index.load(Ordering::Acquire) == used_index.load(Ordering::Acquire)
+                    || self.response_budget == Some(0)
+                {
                     return;
+                }
+                if let Some(budget) = &mut self.response_budget {
+                    *budget -= 1;
                 }
                 let slot = (used_index.load(Ordering::Acquire) as usize) % QUEUE_SIZE;
                 let head = (queue.available.wrapping_add(4 + 2 * slot) as *const u16).read();
@@ -451,6 +467,14 @@ fn unconfirmed_context_destroy_resets_before_releasing_backing() {
     device.attach_resource(context, resource).unwrap();
 
     host.lock().unwrap().stall = true;
+    assert!(matches!(
+        device.submit(context, &[]),
+        Ok(Completion::Pending(_))
+    ));
+    assert!(matches!(
+        backing.with_cpu_bytes(|_| ()),
+        Err(DmaAccessError::Busy)
+    ));
     assert_eq!(device.destroy_context(context), Err(GpuError::DeviceLost));
     assert_eq!(backing.with_cpu_bytes(|bytes| bytes[0]).unwrap(), 0);
     let host = host.lock().unwrap();
@@ -657,6 +681,7 @@ fn stalled_release_keeps_backing_until_detach_and_unref() {
     };
     let backing = test_backing(device.test_dma_scope());
     let buffer = device.create_buffer(descriptor, backing.clone()).unwrap();
+    backing.with_cpu_bytes(|bytes| bytes[0] = 42).unwrap();
 
     host.lock().unwrap().stall = true;
     // SAFETY: The resource has no CPU, context, display or BAR users.
@@ -669,10 +694,8 @@ fn stalled_release_keeps_backing_until_detach_and_unref() {
     .unwrap();
     assert!(device.service_retirements());
     assert!(device.take_reclaimed_resource().is_none());
-    assert!(matches!(
-        backing.with_cpu_bytes(|_| ()),
-        Err(DmaAccessError::Busy)
-    ));
+    // Detaching an idle address registration doesn't need a DMA reservation.
+    assert_eq!(backing.with_cpu_bytes(|bytes| bytes[0]).unwrap(), 42);
     {
         let mut host = host.lock().unwrap();
         host.stall = false;
@@ -680,10 +703,8 @@ fn stalled_release_keeps_backing_until_detach_and_unref() {
         assert!(!host.commands.contains(&Command::RESOURCE_UNREF.0));
     }
     assert!(device.service_retirements());
-    assert!(matches!(
-        backing.with_cpu_bytes(|_| ()),
-        Err(DmaAccessError::Busy)
-    ));
+    assert!(device.take_reclaimed_resource().is_none());
+    drop(backing);
     assert!(!device.service_retirements());
     let owner = device.take_reclaimed_resource().unwrap();
     assert_eq!(
@@ -691,8 +712,257 @@ fn stalled_release_keeps_backing_until_detach_and_unref() {
         render::ResourceReclaimProof::CommandsCompleted
     );
     assert!(device.take_reclaimed_resource().is_none());
-    assert_eq!(backing.with_cpu_bytes(|bytes| bytes[0]).unwrap(), 0);
-    drop(owner);
+    assert_eq!(
+        owner
+            .test_backing()
+            .unwrap()
+            .with_cpu_bytes(|bytes| bytes[0])
+            .unwrap(),
+        42
+    );
+}
+
+#[test]
+fn legacy_scanout_upload_releases_guest_bytes_after_the_transfer() {
+    use rdif_display::transaction::{
+        BlendMode, CommitPolicy, Composition, Crop, Damage, DisplayController, DisplayEvent,
+        DisplayEventSink, DisplayTransaction, LayerChange, OutputChange, PipelineChange, Point,
+        Rect, SurfaceChange, SurfaceGeometry, SurfaceState,
+    };
+
+    struct Commit(bool);
+    impl DisplayEventSink for Commit {
+        fn publish(&mut self, event: DisplayEvent) {
+            let DisplayEvent::CommitCompleted(completion) = event else {
+                panic!("unexpected event {event:?}");
+            };
+            assert!(completion.result.is_ok());
+            self.0 = true;
+        }
+    }
+
+    let host = Arc::new(Mutex::new(Host::default()));
+    let mut device = make_device(&host, frozen_clock);
+    device.enable_transaction_display().unwrap();
+    let backing = test_backing(device.test_dma_scope());
+    let buffer = device
+        .create_buffer(
+            BufferDescriptor::Image2d {
+                width: WIDTH,
+                height: HEIGHT,
+                stride: WIDTH * 4,
+                format: PixelFormat::Xrgb8888,
+            },
+            backing.clone(),
+        )
+        .unwrap();
+    let size = Size {
+        width: WIDTH,
+        height: HEIGHT,
+    };
+    let image = device
+        .display_image_from_resource(
+            buffer,
+            &ImageLayout {
+                size,
+                format: ImageFormat::linear(FourCc::XRGB8888),
+                planes: vec![PlaneLayout {
+                    memory_index: 0,
+                    stride: WIDTH * 4,
+                    offset: 0,
+                }],
+            },
+        )
+        .unwrap();
+    let topology = device.topology();
+    let pipeline = topology.pipelines[0].id;
+    let request = DisplayTransaction {
+        outputs: vec![OutputChange::Bind {
+            output: topology.outputs[0].id,
+            pipeline,
+        }],
+        pipelines: vec![PipelineChange::SetMode {
+            pipeline,
+            mode: topology.pipelines[0].modes[0].mode,
+        }],
+        layers: vec![LayerChange::Surface {
+            layer: topology.layers[0].id,
+            change: SurfaceChange::Set {
+                state: SurfaceState {
+                    pipeline,
+                    image,
+                    geometry: SurfaceGeometry {
+                        source: Crop {
+                            x: 0,
+                            y: 0,
+                            width: WIDTH << 16,
+                            height: HEIGHT << 16,
+                        },
+                        destination: Rect {
+                            origin: Point { x: 0, y: 0 },
+                            size,
+                        },
+                    },
+                    composition: Composition {
+                        z_order: 0,
+                        alpha: u16::MAX,
+                        blend: BlendMode::Opaque,
+                    },
+                },
+                damage: Damage::Full,
+            },
+        }],
+        policy: CommitPolicy::Ordered,
+    };
+    host.lock().unwrap().stall = true;
+    assert!(matches!(
+        DisplayController::submit(&mut device, request),
+        Ok(Submission::Pending(_))
+    ));
+    assert!(matches!(
+        backing.with_cpu_bytes(|_| ()),
+        Err(DmaAccessError::Busy)
+    ));
+    {
+        let mut host = host.lock().unwrap();
+        host.stall = false;
+        host.response_budget = Some(1);
+        host.process_queue();
+    }
+    let mut commit = Commit(false);
+    device.service(&mut commit).unwrap();
+    assert!(!commit.0);
+    assert!(backing.with_cpu_bytes(|_| ()).is_ok());
+    {
+        let mut host = host.lock().unwrap();
+        host.response_budget = None;
+        host.process_queue();
+    }
+    device.service(&mut commit).unwrap();
+    device.service(&mut commit).unwrap();
+    assert!(commit.0);
+}
+
+#[test]
+fn render_backing_excludes_cpu_access_until_every_user_has_completed() {
+    let host = Arc::new(Mutex::new(Host {
+        device_features: crate::wire::Features::VIRGL.bits(),
+        ..Host::default()
+    }));
+    let mut device = make_device(&host, frozen_clock);
+    let backing = test_backing(device.test_dma_scope());
+    let resource = device
+        .create_resource_3d(resource_3d(2), Some(backing.clone()))
+        .unwrap();
+    let context = device.create_context("epoch", 0).unwrap();
+    device.attach_resource(context, resource).unwrap();
+    device.ctrl_notify();
+    assert_eq!(device.submit(context, &[0]), Err(GpuError::InvalidArgument));
+    backing.with_cpu_bytes(|bytes| bytes[0] = 7).unwrap();
+
+    host.lock().unwrap().stall = true;
+    let transfer = Transfer3d {
+        resource,
+        context,
+        box_: TransferBox {
+            x: 0,
+            y: 0,
+            z: 0,
+            width: WIDTH,
+            height: HEIGHT,
+            depth: 1,
+        },
+        offset: 0,
+        level: 0,
+        stride: WIDTH * 4,
+        layer_stride: WIDTH * HEIGHT * 4,
+    };
+    let upload = device.transfer_to_host(transfer).unwrap();
+    assert!(matches!(upload, Completion::Pending(_)));
+    let submit = device.submit_ring(context, &[], 2).unwrap();
+    assert_eq!(
+        device.completion_status(upload).unwrap(),
+        CompletionStatus::Pending
+    );
+    assert!(matches!(
+        backing.with_cpu_bytes(|_| ()),
+        Err(DmaAccessError::Busy)
+    ));
+
+    {
+        let mut host = host.lock().unwrap();
+        host.stall = false;
+        host.response_budget = Some(1);
+        host.process_queue();
+    }
+    assert_eq!(
+        device.completion_status(upload).unwrap(),
+        CompletionStatus::Complete
+    );
+    assert_eq!(
+        device.completion_status(submit).unwrap(),
+        CompletionStatus::Pending
+    );
+    assert!(matches!(
+        backing.with_cpu_bytes(|_| ()),
+        Err(DmaAccessError::Busy)
+    ));
+    {
+        let mut host = host.lock().unwrap();
+        host.response_budget = None;
+        host.process_queue();
+    }
+    device.service_pending().unwrap();
+    assert_eq!(backing.with_cpu_bytes(|bytes| bytes[0]).unwrap(), 7);
+
+    let Completion::Pending(readback) = device.transfer_from_host(transfer).unwrap() else {
+        panic!("readback must carry its own fence");
+    };
+    device.wait_fence(readback.get()).unwrap();
+    assert!(backing.with_cpu_bytes(|_| ()).is_ok());
+    device.detach_resource(context, resource).unwrap();
+    release(&mut device, resource);
+}
+
+#[test]
+fn guest_blob_access_grows_beyond_the_old_resource_limit_and_retires() {
+    let host = Arc::new(Mutex::new(Host {
+        device_features: crate::wire::Features::RESOURCE_BLOB.bits(),
+        ..Host::default()
+    }));
+    let mut device = make_device(&host, frozen_clock);
+    let pool = DmaAccessPool::new(device.test_dma_scope().clone(), NonZeroUsize::MIN).unwrap();
+    let desc = BlobDescriptor {
+        memory: crate::BLOB_MEM_GUEST,
+        flags: 0,
+        size: PAGE_SIZE as u64,
+        id: 0,
+    };
+    let mut blobs = Vec::new();
+    for _ in 0..1025 {
+        let backing = pool
+            .allocate_mapping(
+                NonZeroUsize::new(PAGE_SIZE).unwrap(),
+                PAGE_SIZE,
+                DmaDirection::Bidirectional,
+            )
+            .unwrap();
+        let blob = device
+            .create_blob(None, desc, Some(backing.clone()), &[])
+            .unwrap();
+        blobs.push((blob, backing));
+        // Drain the control queue without retiring the persistent resources:
+        // the resource limit under test must not be confused with queue depth.
+        device.service_pending().unwrap();
+    }
+    for (blob, backing) in blobs.into_iter().rev() {
+        assert!(matches!(
+            backing.with_cpu_bytes(|_| ()),
+            Err(DmaAccessError::Busy)
+        ));
+        release(&mut device, blob);
+        assert!(backing.with_cpu_bytes(|_| ()).is_ok());
+    }
 }
 
 /// Async submit semantics: `submit` returns a pending fence token, and the
