@@ -472,34 +472,32 @@ enum Processor<R, W> {
     Passive(Box<SimpleReader<R>>, Arc<PollSet>),
 }
 
-/// One chunk of tty input taken from the queue by a read, owned by that take
-/// until [`LineDiscipline::commit_take`].
+/// One in-flight read reservation over the RX ring.
 ///
-/// The bytes are removed from the readable queue when taken but kept here so
-/// a short user copy can return its un-delivered suffix to the exact stream
-/// position it came from. A take holding the stream front is a FIFO barrier:
-/// later input is not handed out until the take commits, so a restored suffix
-/// always precedes later bytes — the same ordering Linux gets by serializing
-/// readers with `atomic_read_lock` / read cookies. An input flush drops the
-/// entries, so a stale commit finds nothing to restore (the flush wins, as in
-/// Linux where consumption runs under `termios_rwsem`).
-struct TakenChunk {
-    /// Take id: unique per chunk take, used by `commit_take`.
+/// The ring is the only data source (review ZR233 6434491303): a take peeks
+/// the front without popping, so a short user copy just advances the ring by
+/// the delivered prefix and the un-delivered suffix stays exactly where it
+/// was. `flush_gen` invalidates the reservation if an input flush runs
+/// mid-copy — the flush wins, as in Linux where consumption holds
+/// `termios_rwsem`. A live reservation is the FIFO barrier: later input is
+/// not handed out until it commits.
+struct TakeReservation {
+    /// Take id: unique per take, used by `commit_take`.
     id: u64,
-    /// Undelivered bytes; the committed prefix is drained from the front.
-    data: VecDeque<u8>,
-    /// Whether the remaining bytes are readable. Clear while the take's user
-    /// copy is still in flight: those bytes are owned by the reader.
-    readable: bool,
+    /// Bytes peeked at the ring front for this take.
+    len: usize,
+    /// Flush generation at take time; a mismatch means the flush won.
+    flush_gen: u64,
 }
 
 pub struct LineDiscipline<R, W> {
     terminal: Arc<Terminal>,
     buf_rx: CachingCons<ReadBuf>,
-    /// Taken chunks in stream order (front = earliest bytes). Only the front
-    /// is ever serviceable; `buf_rx` is read only when this list is empty, so
-    /// an uncommitted front take blocks every later byte behind it.
-    taken: Vec<TakenChunk>,
+    /// The one in-flight read reservation, if any. A live reservation owns
+    /// the ring front and blocks later takes (FIFO barrier).
+    reservation: Option<TakeReservation>,
+    /// Bumped by every input flush so a stale commit cannot advance the ring.
+    flush_gen: u64,
     /// Last handed-out take id.
     next_take_id: u64,
     input_ready: Arc<PollSet>,
@@ -607,7 +605,8 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         Self {
             terminal,
             buf_rx,
-            taken: Vec::new(),
+            reservation: None,
+            flush_gen: 0,
             next_take_id: 0,
             input_ready,
             worker_source,
@@ -624,20 +623,14 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         if self.take_blocked() {
             return 0;
         }
-        let leftovers: usize = self
-            .taken
-            .iter()
-            .filter(|chunk| chunk.readable)
-            .map(|chunk| chunk.data.len())
-            .sum();
-        leftovers + self.buf_rx.occupied_len()
+        self.buf_rx.occupied_len()
     }
 
     /// Whether the stream front is owned by an uncommitted take. While this
     /// holds, no later byte may be delivered: the take's short user copy could
     /// still restore an un-delivered suffix that belongs before them.
     fn take_blocked(&self) -> bool {
-        self.taken.first().is_some_and(|chunk| !chunk.readable)
+        self.reservation.is_some()
     }
 
     /// Takes one chunk of queued input for a user copy and returns it with
@@ -649,47 +642,23 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
     /// gate on [`Self::take_blocked`] first and answer `WouldBlock`, so this
     /// is defense in depth only.
     fn take_rx(&mut self, buf: &mut [u8]) -> (usize, u64) {
-        if self
-            .taken
-            .first()
-            .is_some_and(|chunk| chunk.readable && !chunk.data.is_empty())
-        {
-            let n = buf.len().min(self.taken[0].data.len());
-            let popped: Vec<u8> = self.taken[0].data.drain(..n).collect();
-            buf[..n].copy_from_slice(&popped);
-            self.next_take_id += 1;
-            let id = self.next_take_id;
-            // The take owns the popped bytes until its commit; its entry sits
-            // right in front of the rest of the source chunk.
-            self.taken.insert(
-                0,
-                TakenChunk {
-                    id,
-                    data: popped.into(),
-                    readable: false,
-                },
-            );
-            if self.taken[1].data.is_empty() {
-                self.taken.remove(1);
-            }
-            return (n, id);
-        }
-        // FIFO barrier: an uncommitted take owns the stream front, and `buf_rx`
-        // always holds later input. Serving it would reorder the stream once
-        // the earlier take restores its un-delivered suffix.
-        if self.take_blocked() {
+        // FIFO barrier: a live reservation owns the stream front.
+        if self.reservation.is_some() {
             return (0, 0);
         }
         self.next_take_id += 1;
         let id = self.next_take_id;
-        let n = self.buf_rx.pop_slice(buf);
-        if n > 0 {
-            self.taken.push(TakenChunk {
-                id,
-                data: buf[..n].iter().copied().collect(),
-                readable: false,
-            });
+        // Peek, do not pop: the bytes stay in the ring for the whole take so
+        // a short copy just advances by the delivered prefix.
+        let n = self.buf_rx.peek_slice(buf);
+        if n == 0 {
+            return (0, 0);
         }
+        self.reservation = Some(TakeReservation {
+            id,
+            len: n,
+            flush_gen: self.flush_gen,
+        });
         (n, id)
     }
 
@@ -709,17 +678,21 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
     /// the lift wakes with it. The queue state is committed before the
     /// notification.
     pub fn commit_take(&mut self, id: u64, delivered: usize) -> bool {
-        let Some(index) = self.taken.iter().position(|chunk| chunk.id == id) else {
+        let Some(res) = self.reservation.take() else {
+            // Input flush already dropped the reservation (flush wins).
             return false;
         };
-        let chunk = &mut self.taken[index];
-        let delivered = delivered.min(chunk.data.len());
-        chunk.data.drain(..delivered);
-        if chunk.data.is_empty() {
-            self.taken.remove(index);
-        } else {
-            chunk.readable = true;
+        if res.id != id || res.flush_gen != self.flush_gen {
+            // Stale commit after a flush: do not advance the ring.
+            return false;
         }
+        let delivered = delivered.min(res.len);
+        if delivered > 0 {
+            // SAFETY: `delivered <= res.len <= occupied` and no other consumer
+            // runs while this reservation owns the front.
+            unsafe { self.buf_rx.advance_read_index(delivered) };
+        }
+        // Every commit lifts the FIFO barrier and publishes IN.
         let source = self.rx_poll_source();
         unsafe { source.wake(IoEvents::IN) };
         true
@@ -740,7 +713,10 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         // In-flight and leftover chunks hold input that was popped for a user
         // copy; the flush discards them with the rest of the queue. A later
         // commit_take finds no entry and restores nothing.
-        self.taken.clear();
+        // Flush wins over any in-flight take: bump the generation so a stale
+        // commit cannot advance the ring, and drop the reservation.
+        self.reservation = None;
+        self.flush_gen = self.flush_gen.wrapping_add(1);
         self.eof_ready.store(false, Ordering::Release);
         // The flush lifts any FIFO barrier and changes readiness: parked
         // readers must wake and re-check (Linux's `n_tty_flush_buffer` wakes
@@ -1583,7 +1559,8 @@ mod tests {
         let mut ldisc = LineDiscipline {
             terminal: terminal.clone(),
             buf_rx,
-            taken: Vec::new(),
+            reservation: None,
+            flush_gen: 0,
             next_take_id: 0,
             input_ready: input_ready.clone(),
             worker_source,
@@ -1661,7 +1638,8 @@ mod tests {
         let ldisc = LineDiscipline {
             terminal: terminal.clone(),
             buf_rx,
-            taken: Vec::new(),
+            reservation: None,
+            flush_gen: 0,
             next_take_id: 0,
             input_ready,
             worker_source,
