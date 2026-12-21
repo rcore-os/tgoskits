@@ -1,0 +1,17 @@
+# A custom rootfs drive ID keeps axbuild from adding its default user network.
+args = [
+    "-machine", "q35",
+    "-cpu", "Haswell",
+    "-nographic",
+    "-m", "2G",
+    "-nic", "none",
+    "-device", "nvme,drive=qoder-root,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=qoder-root,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+]
+uefi = true
+to_bin = true
+shell_check_steps = [
+    { shell_prefix = "root@starry:", shell_cmd = "/usr/bin/qoder-level1.sh", success_regex = ["(?m)^STARRY_QODER_L1_PASSED\\s*$"] },
+]
+fail_regex = ["(?m)^STARRY_QODER_L1_FAILED\\s*$"]
+timeout = 180
