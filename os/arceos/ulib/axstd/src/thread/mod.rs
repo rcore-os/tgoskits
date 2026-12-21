@@ -4,6 +4,7 @@ mod multi;
 use core::num::NonZero;
 
 use ax_api::task as api;
+pub use ax_api::task::{AxCpuMask, RtPriority, SchedulePolicy};
 pub use multi::*;
 
 /// Sets the scheduling policy and parameters of the current thread.
