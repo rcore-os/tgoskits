@@ -143,25 +143,30 @@ cargo xtask cross-test --arch riscv64 --package axvm --features host-test --lib
 
 ### 3.6 本地 CI 检查
 
-`cargo xtask ci test` 读取 `.github/ci/checks/*.toml` 中的 `command`，按清单与检查项的声明顺序在仓库根目录通过 `bash -e -o pipefail` 执行，首个检查失败后立即停止并返回非零。该入口复用现有 CI 清单，不另行维护命令副本；省略筛选参数时等价于 `--group all`。
+`cargo xtask ci test` 读取 `.github/ci/checks/*.toml`，按清单文件名排序，再按清单内的声明顺序，在仓库根目录用 `bash -e -o pipefail` 逐项执行 `command`。首个检查失败后，命令立即停止并返回非零。
+
+省略筛选参数等价于 `--group all`，只运行 `phase` 为 `static`、`test` 或 `starry_apps` 的常规清单。基准检查需要显式指定 `--group benchmarks` 或 `--manifest benchmarks.toml`；夜间检查只能通过 `--manifest` 指定。
 
 | 参数 | 说明 |
 |------|------|
-| `--group <GROUP>` | 按清单文件名、清单分组或 check 分组筛选，支持 `arceos`、`benchmarks`、`all` 等值 |
-| `--manifest <FILE>`（可重复） | 选择 `.github/ci/checks` 下的清单文件名或 stem；与 `--group` 互斥 |
+| `--group <GROUP>` | 按常规清单名（不含扩展名）、清单分组或检查项分组筛选；也可用 `benchmarks` 单独选择基准清单 |
+| `--manifest <FILE>`（可重复） | 指定 `.github/ci/checks` 下的清单文件名，可省略 `.toml`；与 `--group` 互斥 |
 | `--include-board` | 显式包含 runner profile 中需要实体板卡的检查 |
 
-`--group` 匹配会归一化大小写与分隔符，因此 `Starry Apps` 与 `starry-apps` 等价。默认情况下，入口读取 `.github/ci/runner-profiles.toml`，跳过 `runs_on` 包含 `board` 的 runner profile 对应检查，并在执行前列出被跳过项；需要运行这些检查时必须显式传入 `--include-board`。
+`--group` 匹配时忽略大小写和分隔符。`Starry Apps` 与 `starry-apps` 等价，都不会选中基准清单里的同名分组。即使显式指定清单，命令仍会根据 `.github/ci/runner-profiles.toml` 跳过 `runs_on` 包含 `board` 的检查，并在执行前列出跳过项；运行这些检查需要加上 `--include-board`。
 
 ```bash
 cargo xtask ci test --group arceos      # 运行 ArceOS 分组检查
 cargo xtask ci test --group benchmarks  # 运行 benchmarks.toml 检查
-cargo xtask ci test --group all         # 运行全部清单，仍跳过实体板卡检查
+cargo xtask ci test --group all         # 运行常规检查，仍跳过实体板卡检查
+cargo xtask ci test --manifest axvisor-nightly.toml  # 运行 AxVisor 夜间检查
 cargo xtask ci test --manifest arceos.toml --manifest benchmarks.toml   # 指定清单
 cargo xtask ci test --group arceos --include-board                      # 包含板卡测试
 ```
 
-本地执行只在当前宿主环境运行清单中的 shell 命令，不等同于 GitHub CI 的容器镜像、repository secrets、artifact 下载与上传、runner 预检和性能报告聚合环境；依赖这些能力的检查仍需在对应 CI workflow 中验证。
+本地始终执行 `command`，不切换到 `pull_request_command`，也不自动设置 `SINCE_REF`。如果当前环境没有设置 `SINCE_REF`，`sync-lint` 和 `axbuild` 独立构建检查会按全量执行，可能比 CI 的增量检查耗时更长。
+
+本地只校验选择和执行所需的字段，完整的清单与 runner 配置校验由 `scripts/test/ci_plan.py` 和 `scripts/test/ci_runner_profiles.py` 负责。本地不模拟 GitHub CI 的事件调度、容器环境、密钥注入、产物传输、runner 预检或性能报告聚合；依赖这些能力的检查仍需在对应工作流中验证。
 
 ## 4. 工程工具
 

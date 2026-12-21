@@ -13,6 +13,7 @@ use crate::support::process::ProcessExt;
 
 const CHECKS_DIR: &str = ".github/ci/checks";
 const RUNNER_PROFILES_PATH: &str = ".github/ci/runner-profiles.toml";
+// Keep in sync with scripts/test/ci_plan.py and scripts/test/ci_runner_profiles.py.
 const SCHEMA_VERSION: u32 = 3;
 // Mirrors `GLOBAL_DEFAULT_RUNNER` in scripts/test/ci_runner_profiles.py.
 const DEFAULT_RUNNER: &str = "ubuntu-base";
@@ -25,11 +26,11 @@ pub(crate) enum Command {
 
 #[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TestArgs {
-    /// Select checks by manifest name or CI group, or `all` (default: all)
+    /// Select a regular manifest or group, `all` (default: regular checks), or `benchmarks`
     #[arg(long, value_name = "GROUP", conflicts_with = "manifests")]
     pub(crate) group: Option<String>,
 
-    /// Select checks from a manifest under .github/ci/checks (repeatable)
+    /// Select a manifest under .github/ci/checks, including nightly manifests (repeatable)
     #[arg(long = "manifest", value_name = "FILE")]
     pub(crate) manifests: Vec<String>,
 
@@ -38,8 +39,20 @@ pub(crate) struct TestArgs {
     pub(crate) include_board: bool,
 }
 
+// Mirrors SUPPORTED_PHASES in scripts/test/ci_plan.py.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Static,
+    Test,
+    StarryApps,
+    Benchmark,
+    Nightly,
+}
+
 #[derive(Debug)]
 struct Manifest {
+    phase: Phase,
     path: PathBuf,
     stem: String,
     group: String,
@@ -77,6 +90,7 @@ struct Selection {
 
 #[derive(Debug, Deserialize)]
 struct ManifestDocument {
+    phase: Phase,
     schema_version: u32,
     group: String,
     #[serde(default)]
@@ -121,6 +135,10 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
 
 fn run_test_command(args: &TestArgs) -> anyhow::Result<()> {
     let workspace_root = crate::context::workspace_root_path()?;
+    run_test_in(&workspace_root, args)
+}
+
+fn run_test_in(workspace_root: &Path, args: &TestArgs) -> anyhow::Result<()> {
     let profiles = load_runner_profiles(&workspace_root.join(RUNNER_PROFILES_PATH))?;
     let manifests = load_manifests(&workspace_root.join(CHECKS_DIR))?;
     let selection = select_checks(&manifests, &profiles, args)?;
@@ -151,7 +169,7 @@ fn run_test_command(args: &TestArgs) -> anyhow::Result<()> {
         );
 
         let mut command = ProcessCommand::new("bash");
-        command.current_dir(&workspace_root).args([
+        command.current_dir(workspace_root).args([
             "-e",
             "-o",
             "pipefail",
@@ -307,6 +325,7 @@ fn load_manifest(path: &Path) -> anyhow::Result<Manifest> {
     }
 
     Ok(Manifest {
+        phase: document.phase,
         path: path.to_path_buf(),
         stem,
         group,
@@ -337,26 +356,21 @@ fn select_checks(
         }
         None => None,
     };
-    let select_all = manifest_filter.is_none() && group_filter.is_none();
+    let group = group_filter.as_deref();
     let mut selection = Selection::default();
 
     for manifest in manifests {
         let manifest_key = normalize_name(&manifest.stem);
-        let manifest_selected = manifest_filter
-            .as_ref()
-            .is_some_and(|filters| filters.contains(&manifest_key));
-        let manifest_group_key = normalize_name(&manifest.group);
+        let select_whole = match (&manifest_filter, &manifest.phase, group) {
+            (Some(filters), ..) if filters.contains(&manifest_key) => true,
+            (Some(_), ..) | (_, Phase::Nightly, _) => continue,
+            (_, Phase::Benchmark, Some("benchmarks")) => true,
+            (_, Phase::Benchmark, _) | (_, _, Some("benchmarks")) => continue,
+            (_, _, None) => true,
+            (_, _, Some(key)) => key == manifest_key || key == normalize_name(&manifest.group),
+        };
         for check in &manifest.checks {
-            let check_selected = if select_all || manifest_selected {
-                true
-            } else if let Some(group) = group_filter.as_deref() {
-                manifest_key == group
-                    || manifest_group_key == group
-                    || normalize_name(&check.group) == group
-            } else {
-                false
-            };
-            if !check_selected {
+            if !select_whole && group.is_some_and(|key| normalize_name(&check.group) != key) {
                 continue;
             }
 
@@ -444,6 +458,14 @@ fn resolve_manifest_filter(
 fn available_selectors(manifests: &[Manifest]) -> String {
     let mut selectors = BTreeSet::new();
     for manifest in manifests {
+        match manifest.phase {
+            Phase::Nightly => continue,
+            Phase::Benchmark => {
+                selectors.insert("benchmarks".to_owned());
+                continue;
+            }
+            _ => {}
+        }
         selectors.insert(manifest.stem.clone());
         selectors.insert(manifest.group.clone());
         for check in &manifest.checks {
@@ -542,6 +564,28 @@ command = "echo bench"
         )
         .unwrap();
 
+        for (file, phase, group, id) in [
+            ("arceos-nightly", "nightly", "ArceOS", "stress"),
+            ("starry-apps", "starry_apps", "Starry Apps", "app"),
+        ] {
+            fs::write(
+                checks_dir.join(format!("{file}.toml")),
+                format!(
+                    r#"
+schema_version = 3
+phase = "{phase}"
+group = "{group}"
+
+[[check]]
+id = "{id}"
+name = "{id}"
+command = "echo {id}"
+"#
+                ),
+            )
+            .unwrap();
+        }
+
         let profiles = load_runner_profiles(&ci_dir.join("runner-profiles.toml")).unwrap();
         let manifests = load_manifests(&checks_dir).unwrap();
         (temp, profiles, manifests)
@@ -594,44 +638,65 @@ command = "echo bench"
             vec!["qemu-check", "board-check"]
         );
         assert!(selection.skipped_board.is_empty());
+    }
 
-        let selection = select_checks(
-            &manifests,
-            &profiles,
-            &TestArgs {
-                group: Some("all".to_owned()),
+    #[test]
+    fn selection_keeps_special_phases_opt_in() {
+        let (_temp, profiles, manifests) = write_test_catalog();
+        for (group, expected) in [
+            (None, vec!["qemu-check", "app"]),
+            (Some("all"), vec!["qemu-check", "app"]),
+            (Some("arceos"), vec!["qemu-check"]),
+            (Some("starry-apps"), vec!["app"]),
+            (Some("benchmarks"), vec!["bench-qemu"]),
+        ] {
+            let args = TestArgs {
+                group: group.map(str::to_owned),
                 manifests: Vec::new(),
                 include_board: false,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            selection
+            };
+            let selection = select_checks(&manifests, &profiles, &args).unwrap();
+            let ids: Vec<_> = selection
                 .selected
                 .iter()
                 .map(|check| check.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["qemu-check", "bench-qemu"]
-        );
+                .collect();
+            assert_eq!(ids, expected, "group: {group:?}");
+        }
+    }
 
-        let selection = select_checks(
-            &manifests,
-            &profiles,
-            &TestArgs {
-                group: Some("starry-apps".to_owned()),
-                manifests: Vec::new(),
-                include_board: false,
-            },
+    #[test]
+    fn failed_pipeline_stops_the_script_and_remaining_checks() {
+        let (temp, ..) = write_test_catalog();
+        fs::write(
+            temp.path().join(CHECKS_DIR).join("failure.toml"),
+            r#"
+schema_version = 3
+phase = "test"
+group = "Failure"
+
+[[check]]
+id = "first"
+name = "Failing pipeline"
+command = "echo started > started; false | true; echo continued > continued"
+
+[[check]]
+id = "second"
+name = "Must not run"
+command = "echo second > second"
+"#,
         )
         .unwrap();
-        assert_eq!(
-            selection
-                .selected
-                .iter()
-                .map(|check| check.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["bench-qemu"]
-        );
+        let args = TestArgs {
+            group: None,
+            manifests: vec!["failure.toml".to_owned()],
+            include_board: false,
+        };
+        let error = run_test_in(temp.path(), &args).unwrap_err();
+        assert!(error.to_string().contains("CI check 'first' failed"));
+        assert!(temp.path().join("started").exists());
+        assert!(!temp.path().join("continued").exists());
+        assert!(!temp.path().join("second").exists());
     }
 
     #[test]
@@ -643,13 +708,14 @@ command = "echo bench"
             &profiles,
             &TestArgs {
                 group: None,
-                manifests: vec!["arceos.toml".to_owned()],
+                manifests: vec!["arceos-nightly.toml".to_owned(), "benchmarks".to_owned()],
                 include_board: false,
             },
         )
         .unwrap();
-        assert_eq!(selection.selected.len(), 1);
-        assert_eq!(selection.selected[0].id, "qemu-check");
+        assert_eq!(selection.selected.len(), 2);
+        assert_eq!(selection.selected[0].id, "stress");
+        assert_eq!(selection.selected[1].id, "bench-qemu");
 
         let error = select_checks(
             &manifests,
