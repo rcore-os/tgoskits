@@ -108,6 +108,7 @@ pub(crate) struct PagePlan {
     virtual_alignment: usize,
     physical_range: Option<Range<usize>>,
     physical_boundary: Option<PhysicalBoundary>,
+    base_page_aligned: bool,
 }
 
 impl PagePlan {
@@ -132,16 +133,18 @@ impl PagePlan {
         let block_bytes = block_pages
             .checked_mul(PAGE_SIZE)
             .ok_or(AllocError::InvalidParam)?;
-        if !is_supported_alignment(req.physical_alignment, PAGE_SIZE)
-            || !is_supported_alignment(req.virtual_alignment, PAGE_SIZE)
+        let base_page_aligned = req.physical_alignment == PAGE_SIZE
+            && req.virtual_alignment == PAGE_SIZE
+            && req.physical_alignment_offset == 0;
+        if !base_page_aligned
+            && (!is_supported_alignment(req.physical_alignment, PAGE_SIZE)
+                || !is_supported_alignment(req.virtual_alignment, PAGE_SIZE)
+                || !is_supported_alignment_offset(
+                    req.physical_alignment_offset,
+                    req.physical_alignment,
+                    PAGE_SIZE,
+                ))
         {
-            return Err(AllocError::InvalidParam);
-        }
-        if !is_supported_alignment_offset(
-            req.physical_alignment_offset,
-            req.physical_alignment,
-            PAGE_SIZE,
-        ) {
             return Err(AllocError::InvalidParam);
         }
         if let Some(range) = req.physical_range.as_ref()
@@ -163,67 +166,30 @@ impl PagePlan {
             virtual_alignment: req.virtual_alignment,
             physical_range: req.physical_range,
             physical_boundary: req.physical_boundary,
+            base_page_aligned,
         })
     }
 
-    /// Whether a section covering `physical_base + heap_size` can hold the request.
-    pub(crate) fn intersects_physical_span(&self, physical_base: usize, heap_size: usize) -> bool {
-        let Some(range) = self.physical_range.as_ref() else {
-            return true;
-        };
-        let Some(physical_end) = physical_base.checked_add(heap_size) else {
-            return false;
-        };
-        range.start < physical_end && physical_base < range.end
+    pub(crate) fn physical_range(&self) -> Option<&Range<usize>> {
+        self.physical_range.as_ref()
     }
 
-    /// Whether the whole physical span lies inside the requested range.
-    pub(crate) fn contains_physical_span(&self, physical_base: usize, heap_size: usize) -> bool {
-        let Some(range) = self.physical_range.as_ref() else {
-            return true;
-        };
-        let Some(physical_end) = physical_base.checked_add(heap_size) else {
-            return false;
-        };
-        range.start <= physical_base && physical_end <= range.end
-    }
-
-    /// Whether the free-list head always gives a legal start in this section.
-    pub(crate) fn fits_every_block(
+    /// Whether any block wholly inside the requested range satisfies the
+    /// remaining constraints in this section.
+    pub(crate) fn fits_every_aligned_block(
         &self,
         physical_base: usize,
         virtual_base: usize,
-        heap_size: usize,
     ) -> bool {
-        // Every order-aligned PFN preserves an alignment no larger than the
-        // block. Check that the bases give the required remainders and that no
-        // block can leave the range or straddle a periodic boundary.
-        self.physical_alignment.max(self.virtual_alignment) <= self.block_bytes
-            && physical_base & (self.physical_alignment - 1) == self.physical_alignment_offset
-            && virtual_base & (self.virtual_alignment - 1) == 0
-            && self.physical_boundary.is_none()
-            && self.contains_physical_span(physical_base, heap_size)
-    }
-
-    /// Whether a placement walk has already passed the requested range.
-    ///
-    /// Sections are disjoint and the walk is ordered by physical base, so the
-    /// first section beyond the range ends that walk in the same direction.
-    pub(crate) fn is_beyond_physical_span(
-        &self,
-        physical_base: usize,
-        heap_size: usize,
-        preference: PlacementPreference,
-    ) -> bool {
-        let Some(range) = self.physical_range.as_ref() else {
-            return false;
-        };
-        match preference {
-            PlacementPreference::LowestPhysical => physical_base >= range.end,
-            PlacementPreference::HighestPhysical => physical_base
-                .checked_add(heap_size)
-                .is_some_and(|physical_end| physical_end <= range.start),
-        }
+        // Section registration proves base-page alignment for both bases.
+        // For larger alignments, an order-aligned PFN preserves the base's
+        // remainder only when the alignment is no larger than the block.
+        self.physical_boundary.is_none()
+            && (self.base_page_aligned
+                || (self.physical_alignment.max(self.virtual_alignment) <= self.block_bytes
+                    && physical_base & (self.physical_alignment - 1)
+                        == self.physical_alignment_offset
+                    && virtual_base & (self.virtual_alignment - 1) == 0))
     }
 
     /// The legal sub-block start inside a free block, if the block holds one.

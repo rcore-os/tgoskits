@@ -168,17 +168,23 @@ impl PageRequest {
     /// inside it, and it may not describe more bytes than the request asks for.
     /// It is refused for a [`PageLayout::Scatter`] request, which is spread over
     /// blocks that are planned one by one.
+    #[inline]
     pub(crate) fn validate(&self) -> AllocResult {
         self.count
             .get()
             .checked_mul(PAGE_SIZE)
             .ok_or(AllocError::InvalidParam)?;
-        validate_alignment(self.physical_alignment)?;
-        validate_alignment(self.virtual_alignment)?;
-        validate_physical_alignment_offset(
-            self.physical_alignment_offset,
-            self.physical_alignment,
-        )?;
+        if self.physical_alignment != PAGE_SIZE
+            || self.virtual_alignment != PAGE_SIZE
+            || self.physical_alignment_offset != 0
+        {
+            validate_alignment(self.physical_alignment)?;
+            validate_alignment(self.virtual_alignment)?;
+            validate_physical_alignment_offset(
+                self.physical_alignment_offset,
+                self.physical_alignment,
+            )?;
+        }
         if let Placement::Within(range) = self.placement {
             // Only emptiness is checkable here. A hardware window may begin or
             // end inside a page, so the byte bounds stay as requested and the

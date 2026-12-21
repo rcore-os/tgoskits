@@ -17,7 +17,7 @@ mod request;
 use core::ptr;
 
 pub use page_meta::{PFN_NONE, PageFlags, PageMeta};
-use page_meta::{free_list_push, free_list_remove};
+use page_meta::{free_list_remove, link_free_head};
 pub use request::{AllocatedBlock, PageConstraints, PhysicalBoundary, PlacementPreference};
 use request::{PagePlan, SectionPlan};
 
@@ -277,9 +277,6 @@ impl BuddySection {
                     order -= 1;
                 }
                 let block_pages = 1usize << order;
-                let m = &mut *section.meta.add(pfn);
-                m.flags = PageFlags::Free;
-                m.order = order as u8;
                 section.push_free(pfn, order);
                 section.free_pages += block_pages;
                 pfn += block_pages;
@@ -291,29 +288,35 @@ impl BuddySection {
 
     #[inline]
     fn contains_heap_addr(&self, addr: usize) -> bool {
-        addr >= self.heap_start && addr < self.heap_start + self.heap_size
+        // A registered section cannot wrap around the address space.
+        addr.wrapping_sub(self.heap_start) < self.heap_size
     }
 
     /// Attach a free block to its order list and mark the bucket non-empty.
     ///
     /// # Safety
-    /// `pfn` must index this section's metadata array, must not be linked into
-    /// any free list, and its `order` field must already be set.
+    /// `pfn` must index an initialized entry in this section, with both links
+    /// clear and no free list pointing to it.
     unsafe fn push_free(&mut self, pfn: usize, order: usize) {
-        // SAFETY: the caller guarantees `pfn` is a free, unlinked page of this
-        // section, which is exactly what the intrusive push requires.
-        unsafe { free_list_push(self.meta, &mut self.free_lists, pfn as u32, order) };
+        // SAFETY: the caller supplies an initialized, unlinked entry.
+        unsafe { self.link_free(pfn, order) };
         self.free_order_bitmap |= 1u32 << order;
     }
 
-    /// Detach a free block from its order list, clearing an emptied bucket.
+    /// Publish an unlinked block's metadata and link it in its order bucket.
     ///
     /// # Safety
-    /// `pfn` must currently be linked in `free_lists[order]`.
-    unsafe fn remove_free(&mut self, pfn: usize, order: usize) {
-        // SAFETY: the caller guarantees this PFN is linked at this order.
-        if unsafe { self.unlink_free(pfn, order) } {
-            self.free_order_bitmap &= !(1u32 << order);
+    /// `pfn` must index an initialized, unlinked entry in this section with
+    /// both links cleared. The caller must update the bitmap.
+    #[inline]
+    unsafe fn link_free(&mut self, pfn: usize, order: usize) {
+        // SAFETY: the caller guarantees an initialized, unlinked entry; the
+        // current head, if any, is a valid PFN in this section.
+        unsafe {
+            let entry = &mut *self.meta.add(pfn);
+            entry.flags = PageFlags::Free;
+            entry.order = order as u8;
+            link_free_head(self.meta, &mut self.free_lists[order], pfn as u32);
         }
     }
 
@@ -334,6 +337,29 @@ impl BuddySection {
             // SAFETY: the caller guarantees `pfn` is linked at this order.
             unsafe { free_list_remove(self.meta, &mut self.free_lists, pfn as u32, order) };
             false
+        }
+    }
+
+    /// Pop the known head, returning whether its list became empty.
+    ///
+    /// # Safety
+    /// `pfn` must be the head of the nonempty list at `order`.
+    #[inline]
+    unsafe fn unlink_free_head(&mut self, pfn: usize, order: usize) -> bool {
+        debug_assert_eq!(self.free_lists[order], pfn as u32);
+        // SAFETY: the head and its next link are valid PFNs in this section
+        // (or the next link is the list sentinel).
+        unsafe {
+            let head = &mut *self.meta.add(pfn);
+            let next = head.next;
+            self.free_lists[order] = next;
+            if next == PFN_NONE {
+                true
+            } else {
+                head.next = PFN_NONE;
+                (*self.meta.add(next as usize)).prev = PFN_NONE;
+                false
+            }
         }
     }
 
@@ -734,29 +760,41 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
                 PlacementPreference::HighestPhysical => section.prev,
             };
 
-            if !plan.intersects_physical_span(section.phys_start, section.heap_size) {
-                if plan.is_beyond_physical_span(section.phys_start, section.heap_size, preference) {
-                    break;
+            let whole_section_in_range = if let Some(range) = plan.physical_range() {
+                let start = section.phys_start;
+                // Registration checks the physical end once for this span.
+                let end = start + section.heap_size;
+                if end <= range.start || start >= range.end {
+                    let passed_range = match preference {
+                        PlacementPreference::LowestPhysical => start >= range.end,
+                        PlacementPreference::HighestPhysical => end <= range.start,
+                    };
+                    if passed_range {
+                        break;
+                    }
+                    cursor = next;
+                    continue;
                 }
-                cursor = next;
-                continue;
-            }
+                range.start <= start && end <= range.end
+            } else {
+                true
+            };
 
             let buckets = section.free_buckets(order);
             if buckets == 0 {
                 cursor = next;
                 continue;
             }
-            let candidate =
-                if plan.fits_every_block(section.phys_start, section.heap_start, section.heap_size)
-                {
-                    let free_order = buckets.trailing_zeros() as usize;
-                    let head = section.free_lists[free_order];
-                    debug_assert_ne!(head, PFN_NONE);
-                    Some((free_order, head as usize, head as usize))
-                } else {
-                    Self::search_section(section, &plan, buckets, preference)
-                };
+            let candidate = if whole_section_in_range
+                && plan.fits_every_aligned_block(section.phys_start, section.heap_start)
+            {
+                let free_order = buckets.trailing_zeros() as usize;
+                let head = section.free_lists[free_order];
+                debug_assert_ne!(head, PFN_NONE);
+                Some((free_order, head as usize, head as usize))
+            } else {
+                Self::search_section(section, &plan, buckets, preference)
+            };
             if let Some((free_order, block_pfn, target_pfn)) = candidate {
                 // SAFETY: `block_pfn` names the nonempty list's head or a
                 // linked block found by the search. `target_pfn` is its first
@@ -807,28 +845,30 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
         target_pfn: usize,
     ) -> AllocatedBlock {
         // SAFETY: the caller guarantees the free block is linked at this order.
-        unsafe { section.remove_free(block_pfn, free_order) };
+        let emptied = if section.free_lists[free_order] as usize == block_pfn {
+            unsafe { section.unlink_free_head(block_pfn, free_order) }
+        } else {
+            unsafe { section.unlink_free(block_pfn, free_order) }
+        };
+        if emptied {
+            section.free_order_bitmap &= !(1u32 << free_order);
+        }
 
-        for split_order in (order..free_order).rev() {
-            // Flipping the target ancestor's order bit gives its free sibling.
-            let pages = 1 << split_order;
-            let free_pfn = (target_pfn & !(pages - 1)) ^ pages;
-            // SAFETY: the sibling lies inside the just-unlinked block and is
-            // not itself linked on any free list.
-            unsafe {
-                let free_meta = &mut *section.meta.add(free_pfn);
-                free_meta.flags = PageFlags::Free;
-                free_meta.order = split_order as u8;
-                free_list_push(
-                    section.meta,
-                    &mut section.free_lists,
-                    free_pfn as u32,
-                    split_order,
-                );
-            }
+        let allocated_pages = 1usize << order;
+        let mut pages = allocated_pages;
+        let mut ancestor = target_pfn;
+        // Each split edits a different bucket, so walk up from the target
+        // rather than recalculating its ancestor from scratch at every order.
+        for split_order in order..free_order {
+            let free_pfn = ancestor ^ pages;
+            ancestor &= !pages;
+            pages <<= 1;
+            // SAFETY: the sibling is inside the unlinked block and has no
+            // links: they are clear at initialization and after every unlink.
+            unsafe { section.link_free(free_pfn, split_order) };
         }
         // Every order from `order` (inclusive) to `free_order` received a sibling.
-        section.free_order_bitmap |= (1u32 << free_order) - (1u32 << order);
+        section.free_order_bitmap |= (pages - allocated_pages) as u32;
 
         // SAFETY: the target is inside the section, in the unlinked block;
         // its head is disjoint from the siblings returned above.
@@ -837,7 +877,7 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
             head.flags = PageFlags::Allocated;
             head.order = order as u8;
         }
-        section.free_pages -= 1usize << order;
+        section.free_pages -= allocated_pages;
 
         AllocatedBlock::new(
             section.phys_start + target_pfn * PAGE_SIZE,
@@ -902,13 +942,12 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
             stored.flags == PageFlags::Allocated || stored.flags == PageFlags::Slab,
             "dealloc_block called on non-allocated block"
         );
-        let order = stored.order as usize;
         debug_assert_eq!(
-            order,
+            stored.order as usize,
             block.order(),
             "dealloc_block order disagrees with page metadata"
         );
-        Self::dealloc_in_section(section, pfn, order);
+        Self::dealloc_in_section(section, pfn, block.order());
     }
 
     /// Free pages previously obtained via [`alloc_pages`](Self::alloc_pages).
@@ -971,36 +1010,43 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
 
     fn dealloc_in_section(section: &mut BuddySection, mut pfn: usize, mut order: usize) {
         let freed_pages = 1usize << order;
+        let mut pages = freed_pages;
         let mut emptied_orders = 0;
 
-        while order < MAX_ORDER {
-            let buddy_pfn = pfn ^ (1 << order);
-            if buddy_pfn >= section.max_pages {
-                break;
+        // Coalescing stops at the first empty bucket, regardless of its
+        // neighbors. It cannot continue beyond the maximum order either.
+        let merge_limit =
+            (order + (section.free_order_bitmap >> order).trailing_ones() as usize).min(MAX_ORDER);
+        while order < merge_limit {
+            let buddy_pfn = pfn ^ pages;
+            let emptied = if section.free_lists[order] as usize == buddy_pfn {
+                // SAFETY: the buddy is the head of this nonempty list.
+                unsafe { section.unlink_free_head(buddy_pfn, order) }
+            } else {
+                if buddy_pfn >= section.max_pages {
+                    break;
+                }
+                // SAFETY: this PFN indexes the section's metadata array.
+                let buddy = unsafe { &*section.meta.add(buddy_pfn) };
+                if buddy.flags != PageFlags::Free || buddy.order as usize != order {
+                    break;
+                }
+                // SAFETY: this buddy is free and linked at this order.
+                unsafe { section.unlink_free(buddy_pfn, order) }
+            };
+            if emptied {
+                emptied_orders |= pages as u32;
             }
-            let buddy = unsafe { &*section.meta.add(buddy_pfn) };
-            if buddy.flags != PageFlags::Free || buddy.order as usize != order {
-                break;
-            }
-            // SAFETY: the buddy page is free at this order, so it is linked in
-            // this section's list for that order.
-            if unsafe { section.unlink_free(buddy_pfn, order) } {
-                emptied_orders |= 1u32 << order;
-            }
-            pfn &= !(1 << order);
+            pfn &= !pages;
+            pages <<= 1;
             order += 1;
         }
 
-        // SAFETY: `pfn` heads the merged block, which is not linked in any list
-        // at this point.
-        unsafe {
-            let m = &mut *section.meta.add(pfn);
-            m.flags = PageFlags::Free;
-            m.order = order as u8;
-            free_list_push(section.meta, &mut section.free_lists, pfn as u32, order);
-        }
+        // SAFETY: the merged head is the allocated head or a removed buddy;
+        // both are unlinked with clear links.
+        unsafe { section.link_free(pfn, order) };
         // Publish the final bitmap after all list edits under the same lock.
-        section.free_order_bitmap = (section.free_order_bitmap & !emptied_orders) | (1u32 << order);
+        section.free_order_bitmap = (section.free_order_bitmap & !emptied_orders) | pages as u32;
         section.free_pages += freed_pages;
     }
 

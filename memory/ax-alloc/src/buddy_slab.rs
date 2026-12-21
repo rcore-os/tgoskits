@@ -277,6 +277,7 @@ impl GlobalAllocator {
     }
 
     /// Runs one allocation attempt for a validated request.
+    #[inline]
     fn attempt_pages(&self, request: &PageRequest) -> AllocResult<PagesStorage> {
         match request.layout {
             PageLayout::Contiguous => self.attempt_contiguous(request),
@@ -295,6 +296,7 @@ impl GlobalAllocator {
     /// An order that cannot be served falls back to the next smaller order, so
     /// physical fragmentation costs segments rather than failing the request.
     /// Any other error, and an order zero failure, releases the whole attempt.
+    #[inline(never)]
     fn attempt_scatter(&self, request: &PageRequest) -> AllocResult<PagesStorage> {
         let requested_pages = request.count.get();
         let mut attempt = PartialBlocks::new(self, request.usage);
@@ -388,6 +390,7 @@ impl GlobalAllocator {
     }
 
     /// Returns `block` to the backend and drops its usage accounting.
+    #[inline]
     pub(crate) fn release_block(&self, block: AllocatedBlock, usage: UsageKind) {
         let bytes = block_bytes(&block);
         {
@@ -751,10 +754,9 @@ impl Drop for PartialBlocks<'_> {
 
 /// Order of the single block serving a contiguous request.
 fn contiguous_order(count: usize) -> AllocResult<usize> {
-    let pages = count
-        .checked_next_power_of_two()
-        .ok_or(AllocError::InvalidParam)?;
-    let order = pages.trailing_zeros() as usize;
+    debug_assert!(count > 0);
+    // ceil(log2(count)); a result too large to shift is also above MAX_ORDER.
+    let order = (usize::BITS - (count - 1).leading_zeros()) as usize;
     if order > MAX_ORDER {
         return Err(AllocError::InvalidParam);
     }
