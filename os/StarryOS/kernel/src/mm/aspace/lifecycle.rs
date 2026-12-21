@@ -2172,13 +2172,10 @@ mod tests {
             space.write(p3, &[0x44; PAGE_SIZE_4K]).unwrap();
             assert!(space.pt.query(p2).is_ok());
             assert!(space.pt.query(p3).is_ok());
-            // Background scan must also skip recently faulted working-set pages.
-            assert_eq!(space.swap_out_batch(16).unwrap(), 0);
-            assert!(space.pt.query(p2).is_ok());
-            assert!(space.pt.query(p3).is_ok());
 
             // Write-protect p2 and take a low-memory write fault on p2:
-            // direct reclaim must exclude the faulting page itself and upgrade in place.
+            // direct reclaim must exclude the faulting page itself and keep
+            // recently faulted p3 resident without aging it away.
             let key = super::super::MappingSlotKey {
                 space_id: space.id,
                 va: p2,
@@ -2196,7 +2193,41 @@ mod tests {
             assert!(p2_flags.contains(MappingFlags::WRITE));
             assert!(space.pt.query(p3).is_ok());
 
-            // Explicit MADV_PAGEOUT still evicts pages regardless of recent-fault protection.
+            // First background pass provides finite short-term protection and
+            // ages p2/p3 along the scan cursor instead of pinning them forever.
+            assert_eq!(space.swap_out_batch(16).unwrap(), 0);
+            assert!(space.pt.query(p2).is_ok());
+            assert!(space.pt.query(p3).is_ok());
+
+            // Refreshing p2 extends its short-term grace while cold p3 is
+            // reclaimed on the next background pass.
+            space.record_recent_fault_page(p2);
+            assert_eq!(space.swap_out_batch(16).unwrap(), 1);
+            assert!(space.pt.query(p2).is_ok());
+            assert!(space.pt.query(p3).is_err());
+            assert_eq!(space.swapped_page_count(), 3);
+
+            // Once p2 stops faulting and finishes aging, the next background
+            // pass reclaims it too.
+            assert_eq!(space.swap_out_batch(16).unwrap(), 1);
+            assert!(space.pt.query(p2).is_err());
+            assert_eq!(space.swapped_page_count(), 4);
+        }
+
+        // Fault p2/p3 back in under pressure so both hold fresh recent-fault
+        // protection, then verify explicit MADV_PAGEOUT still evicts them.
+        assert_eq!(
+            pin.handle_page_fault_with_available_memory(p2, write, 0),
+            FaultResult::Handled
+        );
+        assert_eq!(
+            pin.handle_page_fault_with_available_memory(p3, write, 0),
+            FaultResult::Handled
+        );
+        {
+            let mut space = pin.lock();
+            assert!(space.pt.query(p2).is_ok());
+            assert!(space.pt.query(p3).is_ok());
             let hot_range = VirtAddrRange::from_start_size(p2, 2 * PAGE_SIZE_4K);
             assert_eq!(
                 space.pageout_anonymous_batch(hot_range).unwrap(),
@@ -2312,12 +2343,22 @@ mod tests {
                 space.pt.query(a0).is_ok() && space.pt.query(a1).is_ok(),
                 "file-backed faults displaced active anonymous pages under direct reclaim"
             );
+            // First background pass honors the surviving anonymous protection
+            // (proving file-backed faults did not evict a0/a1 from the window)
+            // while aging both pages toward reclaimability.
             assert_eq!(
                 space.swap_out_batch(64).unwrap(),
                 0,
-                "active anonymous working set must stay protected after file-backed faults"
+                "active anonymous working set must stay protected for its grace pass after file-backed faults"
             );
             assert!(space.pt.query(a0).is_ok() && space.pt.query(a1).is_ok());
+            // Subsequent background pass reclaims the now-aged anonymous pages.
+            assert_eq!(
+                space.swap_out_batch(64).unwrap(),
+                2,
+                "cooled anonymous pages must regain automatic reclaim eligibility after aging"
+            );
+            assert!(space.pt.query(a0).is_err() && space.pt.query(a1).is_err());
         }
 
         drop(pin);
