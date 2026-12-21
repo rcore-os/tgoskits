@@ -453,8 +453,8 @@ impl CloneArgs {
             proc_data
         };
 
-        // Keep the uninstalled owner in this syscall frame so every failure
-        // before PID publication rolls it back independently of task reaping.
+        // Keep the uninstalled file-table preparation in this syscall frame
+        // until publication, so rollback does not depend on task reaping.
         let prepared_files = prepare_child_file_table(flags.contains(CloneFlags::FILES))?;
         let mut scope = Scope::new();
 
@@ -662,10 +662,13 @@ fn publish_staged_clone(
     publish_pid: impl FnOnce() -> StarryResult<()>,
     finish: impl FnOnce(&UserTaskRef),
 ) -> StarryResult<()> {
+    // Keep a failed preparation outside the publication closure. Cancelling
+    // its shared lease can close files and must run after the gate unlocks.
+    let mut owner = Some(owner);
     staged.with_task(|task| {
         publish_clone(parent, task.as_thread(), || {
             publish_pid()?;
-            staged.install_file_table(owner);
+            staged.install_file_table(owner.take().expect("clone file table not yet installed"));
             finish(task);
             Ok(())
         })

@@ -24,8 +24,38 @@ use crate::{
         validate_exec_arg_size, vm_load_string, vm_load_until_nul,
     },
     sync::{InterruptibleMutexExt, Mutex},
-    task::{TidNumber, future::block_on, zap_thread},
+    task::{
+        ForcedSignalDisposition, TidNumber, UserTaskRef, force_current_signal, future::block_on,
+        zap_thread,
+    },
 };
+
+#[cfg(all(test, axtest))]
+scope_local::scope_local! {
+    static FAIL_EXEC_FILE_TABLE_SNAPSHOT: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+}
+
+#[cfg(all(test, axtest))]
+pub(crate) fn fail_next_exec_file_table_snapshot_for_test() {
+    FAIL_EXEC_FILE_TABLE_SNAPSHOT.with(|armed| {
+        assert!(!armed.swap(true, core::sync::atomic::Ordering::Relaxed));
+    });
+}
+
+/// Mirrors Linux `do_execveat_common` after `point_of_no_return`. The old
+/// image must not resume, even if it had installed a SIGSEGV handler.
+fn irreversible_exec_failure(current: &UserTaskRef, error: StarryError) -> StarryError {
+    // Linux's fatal_signal_pending() tests the calling thread's SIGKILL.
+    if !current.as_thread().signal().pending().has(Signo::SIGKILL) {
+        force_current_signal(
+            current,
+            SignalInfo::new_kernel(Signo::SIGSEGV),
+            ForcedSignalDisposition::Default,
+        );
+    }
+    error
+}
 
 fn commit_address_space_handoff<OldAddressSpace>(
     publish_new: impl FnOnce() -> OldAddressSpace,
@@ -154,7 +184,7 @@ pub fn sys_execveat(
 /// funnel it plus the raw `argv` / `envp` user pointers here to be loaded once.
 /// `path` is the display name (used for argv0-independent `comm`/`exe_path` and
 /// the loader's shebang handling), not re-resolved against the FS.
-fn do_execve(
+pub(crate) fn do_execve(
     current: &crate::task::UserTaskRef,
     uctx: &mut UserContext,
     loc: Location,
@@ -307,7 +337,8 @@ fn do_execve(
 
     // ----------------------------------------------------------------
     // Phase 2: point of no return — commit all changes.
-    // Nothing below may fail; errors here would leave the process broken.
+    // Any failure from here must use irreversible_exec_failure: the normal
+    // return-to-user path must terminate the task instead of resuming it.
     // ----------------------------------------------------------------
 
     // Linux takes the exec file-table snapshot at this single point: the
@@ -318,23 +349,30 @@ fn do_execve(
     // siblings' last CLOEXEC changes and closes. The retired installed owner is
     // released outside the scope mutation guard through the shared retirement
     // entry.
-    match crate::file::prepare_private_file_table(None) {
-        Ok(Some(replacement)) => {
-            let retired = crate::file::replace_current_file_table(thr, replacement);
-            if let Some(retired) = retired {
-                crate::file::retire_file_table_scope(retired);
-            }
+    let replacement = {
+        // Start the allocation probe here, not before the loader: only the
+        // first allocation of the real file-table snapshot should fail.
+        #[cfg(all(test, axtest))]
+        let probe = FAIL_EXEC_FILE_TABLE_SNAPSHOT
+            .with(|armed| armed.swap(false, core::sync::atomic::Ordering::Relaxed))
+            .then(|| ax_std::os::arceos::task::thread::ThreadAllocationProbe::fail_at(0).unwrap());
+        let result = crate::file::prepare_private_file_table(None);
+        #[cfg(all(test, axtest))]
+        if let Some(probe) = probe {
+            assert_eq!(
+                probe.attempts(),
+                1,
+                "exec snapshot allocation was not reached"
+            );
         }
-        Ok(None) => {}
-        Err(error) => {
-            // The snapshot happens after the sibling teardown, so the old image
-            // must not be resumed as if the exec had succeeded. Publish the
-            // fatal signal through the shared task mechanism and let the normal
-            // return-to-user path terminate this task.
-            warn!("execve: private file table snapshot failed: {error:?}");
-            crate::task::force_current_signal(curr, SignalInfo::new_kernel(Signo::SIGKILL));
-            return Err(error);
-        }
+        result
+    };
+    if let Some(replacement) = replacement.map_err(|error| {
+        warn!("execve: private file table snapshot failed: {error:?}");
+        irreversible_exec_failure(curr, error)
+    })? && let Some(retired) = crate::file::replace_current_file_table(thr, replacement)
+    {
+        crate::file::retire_file_table_scope(retired);
     }
 
     // de_thread leader transfer (non-leader caller only).

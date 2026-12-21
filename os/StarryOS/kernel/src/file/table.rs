@@ -743,39 +743,38 @@ impl FileTable {
 enum Attempt<T> {
     /// The operation finished with this result.
     Done(T),
-    /// The operation rejected the request with this error.
-    Failed(StarryError),
     /// The operation needs this capacity before it can finish.
     NeedCapacity(usize),
 }
 
 /// Runs one table operation, growing the table between attempts.
 ///
-/// `attempt` runs under the raw table write guard and either completes the
-/// operation or reports the capacity it needs. That larger storage is
-/// allocated outside the lock and adopted under it, and the displaced storage
-/// is dropped after unlocking, so no raw table lock allocates or destroys heap
-/// state. A fallible allocation keeps its own error; an attempt that keeps
-/// needing capacity terminates because the growth helper reports it.
+/// `attempt` runs under the write guard and either completes the operation or
+/// requests more capacity. Storage is allocated and discarded outside the lock.
+/// If the allocation fails, the next locked attempt must finalize the operation
+/// with that failure as an input; it may revalidate state before returning it.
 fn with_fd_capacity<T>(
     table: &Arc<RawSpinRwLock<FileTable>>,
-    mut attempt: impl FnMut(&mut FileTable) -> Attempt<T>,
+    mut attempt: impl FnMut(&mut FileTable, StarryResult<()>) -> StarryResult<Attempt<T>>,
 ) -> StarryResult<T> {
+    let mut growth = Ok(());
     loop {
+        let allocation_failed = growth.is_err();
         let step = {
             let mut guard = table.write();
-            attempt(&mut guard)
+            attempt(&mut guard, growth)?
         };
         match step {
             Attempt::Done(value) => return Ok(value),
-            Attempt::Failed(error) => return Err(error),
             Attempt::NeedCapacity(capacity) => {
-                let replacement = FileTableStorage::try_with_capacity(capacity)?;
-                let displaced = {
-                    let mut guard = table.write();
-                    guard.adopt_storage(replacement)
-                };
-                drop(displaced);
+                assert!(
+                    !allocation_failed,
+                    "the failed growth attempt must be final"
+                );
+                growth = FileTableStorage::try_with_capacity(capacity).map(|replacement| {
+                    let displaced = table.write().adopt_storage(replacement);
+                    drop(displaced);
+                });
             }
         }
     }
@@ -792,15 +791,15 @@ pub(crate) fn ensure_fd_capacity(table: &Arc<RawSpinRwLock<FileTable>>, fd: usiz
         .checked_add(1)
         .filter(|&slots| slots <= NR_OPEN)
         .ok_or(StarryError::BadFileDescriptor)?;
-    with_fd_capacity(table, |table| {
+    with_fd_capacity(table, |table, growth| {
+        growth?;
         let capacity = table.capacity();
         if capacity >= required {
-            return Attempt::Done(());
+            return Ok(Attempt::Done(()));
         }
-        match next_capacity(capacity, required) {
-            Some(capacity) => Attempt::NeedCapacity(capacity),
-            None => Attempt::Failed(StarryError::BadFileDescriptor),
-        }
+        next_capacity(capacity, required)
+            .map(Attempt::NeedCapacity)
+            .ok_or(StarryError::BadFileDescriptor)
     })
 }
 
@@ -812,10 +811,13 @@ pub(super) fn reserve_in_range(
     limit: usize,
 ) -> StarryResult<usize> {
     let limit = limit.min(NR_OPEN);
-    with_fd_capacity(table, |table| match table.try_reserve_in_range(min_fd, limit) {
-        SlotAttempt::Acquired(fd) => Attempt::Done(fd),
-        SlotAttempt::Exhausted => Attempt::Failed(StarryError::TooManyOpenFiles),
-        SlotAttempt::NeedCapacity(capacity) => Attempt::NeedCapacity(capacity),
+    with_fd_capacity(table, |table, growth| {
+        growth?;
+        match table.try_reserve_in_range(min_fd, limit) {
+            SlotAttempt::Acquired(fd) => Ok(Attempt::Done(fd)),
+            SlotAttempt::Exhausted => Err(StarryError::TooManyOpenFiles),
+            SlotAttempt::NeedCapacity(capacity) => Ok(Attempt::NeedCapacity(capacity)),
+        }
     })
 }
 
@@ -830,21 +832,24 @@ pub(crate) fn insert_in_range(
     let limit = limit.min(NR_OPEN);
     let mut pending = Some(descriptor);
     let mut rejected = None;
-    let result = with_fd_capacity(table, |table| match table.try_reserve_in_range(min_fd, limit) {
-        SlotAttempt::Acquired(fd) => {
-            let descriptor = pending.take().expect("pending descriptor");
-            match table.install_reserved(fd, descriptor) {
-                Ok(()) => Attempt::Done(fd),
-                Err(descriptor) => {
-                    // Hand the descriptor back out of the raw table guard: its
-                    // destructor may wake waiters.
-                    rejected = Some(descriptor);
-                    Attempt::Failed(StarryError::BadState)
+    let result = with_fd_capacity(table, |table, growth| {
+        growth?;
+        match table.try_reserve_in_range(min_fd, limit) {
+            SlotAttempt::Acquired(fd) => {
+                let descriptor = pending.take().expect("pending descriptor");
+                match table.install_reserved(fd, descriptor) {
+                    Ok(()) => Ok(Attempt::Done(fd)),
+                    Err(descriptor) => {
+                        // Hand the descriptor back out of the raw table guard:
+                        // its destructor may wake waiters.
+                        rejected = Some(descriptor);
+                        Err(StarryError::BadState)
+                    }
                 }
             }
+            SlotAttempt::Exhausted => Err(StarryError::TooManyOpenFiles),
+            SlotAttempt::NeedCapacity(capacity) => Ok(Attempt::NeedCapacity(capacity)),
         }
-        SlotAttempt::Exhausted => Attempt::Failed(StarryError::TooManyOpenFiles),
-        SlotAttempt::NeedCapacity(capacity) => Attempt::NeedCapacity(capacity),
     });
     // Neither the unused nor the rejected descriptor may be destroyed while a
     // raw table guard is held.
@@ -905,10 +910,9 @@ pub(crate) fn clone_file_table_excluding(
 /// Replaces `target_fd` with a duplicate of `source_fd` following Linux
 /// `ksys_dup3` ordering.
 ///
-/// The source descriptor is validated before any table growth, so an invalid
-/// source reports `EBADF` even when growing the table would fail. The larger
-/// storage is allocated outside the lock and adopted under it; the final source
-/// recheck, the `EBUSY` report for a reserved target and the single
+/// Capacity is prepared first, but the source is validated before interpreting
+/// the result: an invalid source reports `EBADF` even when growth failed. The
+/// final validation, the `EBUSY` report for a reserved target and the single
 /// slot/bitmap/count/generation update then happen atomically. The displaced
 /// descriptor is returned for close callbacks outside the lock. A failed
 /// replacement leaves the target slot and its installation identity unchanged.
@@ -918,33 +922,28 @@ pub(crate) fn dup_at(
     target_fd: usize,
     cloexec: bool,
 ) -> StarryResult<DetachedSlot> {
-    if table.read().get(source_fd).is_none() {
-        return Err(StarryError::BadFileDescriptor);
-    }
-    let result = with_fd_capacity(table, |table| {
-        // Linux `ksys_dup3` validates the source descriptor before every target
-        // check, including a target that needs a larger table.
-        if table.get(source_fd).is_none() {
-            return Attempt::Failed(StarryError::BadFileDescriptor);
+    with_fd_capacity(table, |table, mut growth| {
+        if growth.is_ok() && target_fd >= table.capacity() {
+            if let Some(capacity) = next_capacity(table.capacity(), target_fd.saturating_add(1)) {
+                return Ok(Attempt::NeedCapacity(capacity));
+            }
+            growth = Err(StarryError::TooManyOpenFiles);
         }
-        if target_fd >= table.capacity() {
-            return match next_capacity(table.capacity(), target_fd.saturating_add(1)) {
-                Some(capacity) => Attempt::NeedCapacity(capacity),
-                None => Attempt::Failed(StarryError::TooManyOpenFiles),
-            };
+        if let Err(error) = growth {
+            return Err(
+                if table.get(source_fd).is_none() || matches!(error, StarryError::TooManyOpenFiles)
+                {
+                    StarryError::BadFileDescriptor
+                } else {
+                    error
+                },
+            );
         }
-        match table.replace_installed(source_fd, target_fd, cloexec) {
-            Ok(displaced) => Attempt::Done(displaced),
-            Err(error) => Attempt::Failed(error),
-        }
-    });
-    match result {
-        // A descriptor number the table cannot grow to is an invalid
-        // descriptor number for `dup`, while every other growth failure (such
-        // as ENOMEM) keeps its own error.
-        Err(StarryError::TooManyOpenFiles) => Err(StarryError::BadFileDescriptor),
-        result => result,
-    }
+        // replace_installed checks the source before inspecting the target.
+        table
+            .replace_installed(source_fd, target_fd, cloexec)
+            .map(Attempt::Done)
+    })
 }
 
 /// Marks every installed descriptor in the inclusive range `[first, last]`
@@ -1529,26 +1528,19 @@ pub(super) mod tests {
         let identity = Arc::new(());
         assert!(table.write().install_proc_identity(5, &identity).is_some());
 
-        // An invalid source reports EBADF before any target check and before
-        // the table grows for the target number.
+        // An invalid source reports EBADF with or without backing growth.
         let capacity = table.read().capacity();
         assert!(matches!(
             dup_at(&table, 99, 1500, false),
             Err(StarryError::BadFileDescriptor)
         ));
         assert_eq!(table.read().capacity(), capacity);
-        // Growing the table for the target number must not happen before the
-        // source descriptor is validated: an invalid source keeps the table at
-        // its current capacity even when the target needs a larger one.
         assert!(matches!(
             dup_at(&table, 99, 5000, false),
             Err(StarryError::BadFileDescriptor)
         ));
-        assert_eq!(
-            table.read().capacity(),
-            capacity,
-            "an invalid source must not grow the table for the target"
-        );
+        assert!(table.read().capacity() > capacity);
+        assert!(table.read().get(5000).is_none());
         assert!(matches!(
             dup_at(&table, 99, 5, true),
             Err(StarryError::BadFileDescriptor)

@@ -513,27 +513,32 @@ impl FileLookupCache {
 
 /// Shared ownership of one file descriptor table and its generation counter.
 ///
-/// Only task owners hold this group, so its strong count is the number of tasks
-/// owning the table. Temporary handles returned by [`current_fd_table`] and
-/// [`Thread::fd_table`] clone the table handle alone and therefore never take
-/// part in the ownership decision.
+/// Each strong reference represents one installed owner or one counted
+/// preparation: a shared lease on this group or the sole unpublished owner of
+/// a new private group. Temporary handles returned by [`current_fd_table`] and
+/// [`Thread::fd_table`] clone the table handle alone and never count as owners.
 struct FileTableGroup {
     table: Arc<RawSpinRwLock<FileTable>>,
     generation: Arc<AtomicUsize>,
 }
 
-/// An unpublished file descriptor table prepared for one task owner.
+enum PreparedFileTableOwner {
+    SharedLease(Arc<FileTableGroup>),
+    PrivateCopy(Arc<FileTableGroup>),
+}
+
+/// A file descriptor table prepared but not installed for a task.
 ///
-/// Preparing a table never publishes it: [`Self::table`] returns a temporary
-/// handle for applying the operation that prepared it, and only an explicit
-/// installation entry ([`FileTableScope::install`], the staged clone
-/// installation and [`replace_current_file_table`]) turns it into the installed
-/// [`FileTableScope`] a task stores in [`FD_TABLE`]. Dropping a prepared table
-/// only rolls its owner and descriptor references back: the operation that
-/// prepared it never published a close, so no descriptor runs its close
-/// callback.
+/// A shared lease from [`FileTableScope::share`] already counts as an owner
+/// reference on an installed group. Cancelling it is `put_files_struct`: if
+/// it is last, it closes the descriptors just like installed-owner retirement.
+/// Cancel a lease in task context outside locks that close callbacks may take.
+///
+/// An unpublished private copy owns a separate, unshared group. Cancelling it
+/// only drops its references and never runs close callbacks. Installing either
+/// preparation transfers its reference, without releasing it, to a scope.
 pub(crate) struct PreparedFileTable {
-    owner: Arc<FileTableGroup>,
+    owner: Option<PreparedFileTableOwner>,
 }
 
 impl PreparedFileTable {
@@ -543,7 +548,9 @@ impl PreparedFileTable {
         let table = try_thread_arc(RawSpinRwLock::new(table)).map_err(|_| StarryError::NoMemory)?;
         let owner = try_thread_arc(FileTableGroup { table, generation })
             .map_err(|_| StarryError::NoMemory)?;
-        Ok(Self { owner })
+        Ok(Self {
+            owner: Some(PreparedFileTableOwner::PrivateCopy(owner)),
+        })
     }
 
     #[cfg(all(test, axtest))]
@@ -553,7 +560,19 @@ impl PreparedFileTable {
 
     /// Returns a temporary table handle that does not count as a task owner.
     pub(crate) fn table(&self) -> Arc<RawSpinRwLock<FileTable>> {
-        Arc::clone(&self.owner.table)
+        let owner = match self.owner.as_ref().expect("owner not yet installed") {
+            PreparedFileTableOwner::SharedLease(owner)
+            | PreparedFileTableOwner::PrivateCopy(owner) => owner,
+        };
+        Arc::clone(&owner.table)
+    }
+}
+
+impl Drop for PreparedFileTable {
+    fn drop(&mut self) {
+        if let Some(PreparedFileTableOwner::SharedLease(owner)) = self.owner.take() {
+            release_file_table_owner(owner);
+        }
     }
 }
 
@@ -562,7 +581,7 @@ impl PreparedFileTable {
 /// A scope is what a task stores in [`FD_TABLE`]. It is created only by
 /// installing a [`PreparedFileTable`] through an installation entry, and it is
 /// retired only through [`retire_file_table_scope`], which completes the
-/// descriptor lifecycle when it was the last owner of the table.
+/// descriptor lifecycle when it was the last counted reference to the group.
 pub(crate) struct FileTableScope {
     owner: Arc<FileTableGroup>,
     cache: UnsafeCell<FileLookupCache>,
@@ -583,8 +602,11 @@ impl FileTableScope {
     /// The installation entries (initial task setup, staged clone installation
     /// and [`replace_current_file_table`]) store the result in a task's
     /// [`FD_TABLE`] scope entry.
-    pub(crate) fn install(prepared: PreparedFileTable) -> Self {
-        let PreparedFileTable { owner } = prepared;
+    pub(crate) fn install(mut prepared: PreparedFileTable) -> Self {
+        let owner = match prepared.owner.take().expect("owner not yet installed") {
+            PreparedFileTableOwner::SharedLease(owner)
+            | PreparedFileTableOwner::PrivateCopy(owner) => owner,
+        };
         Self {
             owner,
             cache: UnsafeCell::new(FileLookupCache::new()),
@@ -596,10 +618,13 @@ impl FileTableScope {
         Ok(Self::install(PreparedFileTable::try_new()?))
     }
 
-    /// Prepares one more task owner for this table's installation group.
+    /// Takes a counted shared lease for a future owner of this group.
+    ///
+    /// Until installed or cancelled, the lease keeps the table open even if
+    /// all installed owners retire.
     pub(crate) fn share(&self) -> PreparedFileTable {
         PreparedFileTable {
-            owner: Arc::clone(&self.owner),
+            owner: Some(PreparedFileTableOwner::SharedLease(Arc::clone(&self.owner))),
         }
     }
 
@@ -609,17 +634,16 @@ impl FileTableScope {
         Arc::clone(&self.owner.table)
     }
 
+    /// Whether another installed owner or a pending shared lease also holds
+    /// this group. Temporary table handles do not count.
     fn is_shared(&self) -> bool {
         Arc::strong_count(&self.owner) > 1
     }
 
+    /// Takes a temporary table handle only if the group has another counted
+    /// reference at the time of the check. A lease alone can require a copy.
     fn shared_table(&self) -> Option<Arc<RawSpinRwLock<FileTable>>> {
         self.is_shared().then(|| self.table())
-    }
-
-    fn into_last_owner_table(self) -> Option<Arc<RawSpinRwLock<FileTable>>> {
-        let Self { owner, .. } = self;
-        Arc::into_inner(owner).map(|group| group.table)
     }
 
     /// Samples the file and the lifetime of its current installation together.
@@ -724,8 +748,8 @@ pub(crate) fn prepare_child_file_table(share: bool) -> StarryResult<PreparedFile
 
 /// Copies the shared file table into an unpublished private scope.
 ///
-/// Returns `None` when the active task owns its table alone, so a caller that
-/// only needs exclusivity allocates nothing. A prepared scope that is never
+/// Returns `None` when the active task has the only owner reference, so a caller
+/// that only needs exclusivity allocates nothing. A prepared copy that is never
 /// installed rolls its references back when it is dropped: the copy's
 /// descriptors only release their references and no installed descriptor runs
 /// its close callback, because the operation that prepared the copy never
@@ -764,16 +788,20 @@ pub(crate) fn replace_current_file_table(
 /// `close_range(CLOSE_RANGE_UNSHARE)` replacement and an exec replacement all
 /// end here, whether or not the replacement duplicated the descriptors.
 ///
-/// The last owner is recognised through [`Arc::into_inner`] on the owner group,
-/// so temporary table handles never delay the handoff: its storage is detached
-/// under the table write lock, which invalidates the generation and every
-/// task-local lookup cache, and every detached descriptor completes the shared
-/// close callback after the guard is released. An owner that still has sharers
-/// only gives up its own ownership reference: descriptors another owner still
-/// uses stay installed and stay open. A [`PreparedFileTable`] that was never
-/// installed is not an owner and never runs this path.
+/// If another installed owner or a pending shared lease holds the group, the
+/// descriptors stay installed. The last installed owner (or the last lease
+/// cancelled after it) detaches storage and closes those descriptors. An
+/// unpublished private copy does not participate in this retirement.
 pub(crate) fn retire_file_table_scope(scope: FileTableScope) {
-    let Some(table) = scope.into_last_owner_table() else {
+    let FileTableScope { owner, .. } = scope;
+    release_file_table_owner(owner);
+}
+
+/// Releases one counted reference. Only its final release takes the table,
+/// invalidates the generation by detaching storage, and runs callbacks outside
+/// the table lock. Temporary table handles never delay that handoff.
+fn release_file_table_owner(owner: Arc<FileTableGroup>) {
+    let Some(FileTableGroup { table, .. }) = Arc::into_inner(owner) else {
         return;
     };
     let detached = table.write().take_storage();
@@ -782,7 +810,7 @@ pub(crate) fn retire_file_table_scope(scope: FileTableScope) {
     }
 }
 
-/// Whether the active task's file table is owned by more than one task.
+/// Whether the active task's file table has another owner or shared lease.
 #[cfg(all(test, axtest))]
 pub(crate) fn current_file_table_is_shared() -> bool {
     FD_TABLE.with(|scope| {
@@ -1131,13 +1159,13 @@ pub fn release_locks_on_close(fd: FileDescriptor) {
     }
 }
 
-/// Detaches this task's fd-table owner and closes its descriptors when the
-/// task was the last owner of the table.
+/// Detaches this task's fd-table owner and closes its descriptors if it held
+/// the group's last counted reference.
 ///
 /// This must be called whenever a thread exits because `unshare(CLONE_FILES)`
-/// can give one thread a private table. Shared tables are left intact until the
-/// final thread or process using them exits. Tasks that never installed a
-/// table have nothing to release.
+/// can give one thread a private table. Shared tables remain intact while
+/// another installed owner or pending lease exists. Tasks that never
+/// installed a table have nothing to release.
 pub fn close_all_fds() {
     // Detach the owner from the task scope first: an exiting task must expose
     // no attached table, and only the remaining owners decide whether the
@@ -1375,6 +1403,10 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::*;
+    use crate::task::{
+        PidIdentity, PidReservation, PidReservationKind, PidRoleLease, ProcessData, ROOT_PID_NS,
+        StagedUserTask, Tgid, Tid, UserThreadOptions, new_test_process_data, prepare_user_thread,
+    };
 
     #[axtest::axtest]
     fn proc_installation_identity_follows_the_table_not_the_file() {
@@ -1537,36 +1569,40 @@ mod tests {
         }
     }
 
-    /// Runs `body` in a real task that owns a fresh private file table.
-    fn run_with_file_table(name: &str, body: impl FnOnce() + Send + 'static) {
-        use crate::task::{
-            PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Tid, UserThreadOptions,
-            new_test_process_data, prepare_user_thread,
-        };
-
-        let reservation =
-            PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
-        let identity = reservation.identity();
+    fn stage_with_file_table(
+        name: &str,
+        identity: Arc<PidIdentity>,
+        tgid: PidRoleLease<Tgid>,
+        body: impl FnOnce() + Send + 'static,
+    ) -> (StagedUserTask, Arc<ProcessData>) {
         let tid = identity.acquire_role::<Tid>().unwrap();
-        let tgid = identity.acquire_role::<Tgid>().unwrap();
         let process = new_test_process_data(identity.clone(), tgid);
         let mut scope = scope_local::Scope::new();
         *FD_TABLE.scope_mut(&mut scope) = Some(FileTableScope::try_new().unwrap());
         let thread = Thread::new(
             identity,
             tid,
-            process,
+            process.clone(),
             None,
             Default::default(),
             scope,
         )
         .unwrap();
-        let task = prepare_user_thread(body, thread, UserThreadOptions::new(name).unwrap())
+        let staged = prepare_user_thread(body, thread, UserThreadOptions::new(name).unwrap())
             .unwrap()
             .stage()
-            .unwrap()
-            .activate();
-        assert_eq!(task.join(), 0, "task body assertions failed");
+            .unwrap();
+        (staged, process)
+    }
+
+    /// Runs `body` in a real task that owns a fresh private file table.
+    fn run_with_file_table(name: &str, body: impl FnOnce() + Send + 'static) {
+        let reservation =
+            PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
+        let identity = reservation.identity();
+        let tgid = identity.acquire_role::<Tgid>().unwrap();
+        let (staged, _) = stage_with_file_table(name, identity, tgid, body);
+        assert_eq!(staged.activate().join(), 0, "task body assertions failed");
         drop(reservation);
     }
 
@@ -1648,11 +1684,13 @@ mod tests {
             );
             assert_eq!(cloexec.closes(), 1);
 
-            // The sharer's owner handle was never installed: dropping it rolls
-            // the table references back without close callbacks.
+            // The lease is now the last reference to the old group. Its
+            // cancellation closes that table, not the exec snapshot.
             drop(sibling_owner);
-            assert_eq!(kept.closes(), 0);
-            assert_eq!(cloexec.closes(), 1);
+            assert_eq!(kept.closes(), 1);
+            assert_eq!(cloexec.closes(), 2);
+            assert_eq!(closed.closes(), 0);
+            assert_eq!(shared_table.read().count(), 0);
         });
     }
 
@@ -1669,6 +1707,14 @@ mod tests {
             let file = CloseCounter::new();
             assert!(table.write().add(descriptor(&file, false)).is_ok());
 
+            let lease = FD_TABLE.with(|scope| scope.as_ref().unwrap().share());
+            assert!(current_file_table_is_shared());
+            drop(lease);
+            assert!(!current_file_table_is_shared());
+            assert_eq!(file.closes(), 0, "cancellation leaves the owner intact");
+            assert!(Arc::ptr_eq(&current_fd_table(), &table));
+            assert!(table.read().get(0).is_some());
+
             // A second installed owner: retiring one of two owners only gives
             // up that ownership, so the shared descriptor stays open.
             let sharer = FileTableScope::install(
@@ -1679,6 +1725,16 @@ mod tests {
             assert!(!current_file_table_is_shared());
             assert_eq!(file.closes(), 0, "a table with a live owner must not close");
             assert_eq!(table.read().count(), 1);
+
+            // Install a lease and retire the previous owner first. Installation
+            // transfers the lease without an intermediate release.
+            let lease = FD_TABLE.with(|scope| scope.as_ref().unwrap().share());
+            let old = replace_current_file_table(thread, lease).expect("replaced");
+            retire_file_table_scope(old);
+            assert!(!current_file_table_is_shared());
+            assert_eq!(file.closes(), 0);
+            assert!(Arc::ptr_eq(&current_fd_table(), &table));
+            assert!(table.read().get(0).is_some());
 
             // A private replacement duplicates the descriptors, but the old
             // installed owner still completes its lifecycle through the same
@@ -1724,6 +1780,21 @@ mod tests {
             );
             assert_eq!(remaining.closes(), 1);
             assert_eq!(private.read().count(), 0);
+
+            // If the last installed owner retires before the lease is
+            // cancelled, the lease must finish the close without waiting for
+            // a temporary handle to drop.
+            let owner = FileTableScope::try_new().unwrap();
+            let table = owner.table();
+            let file = CloseCounter::new();
+            assert!(table.write().add(descriptor(&file, false)).is_ok());
+            let lease = owner.share();
+            retire_file_table_scope(owner);
+            assert_eq!(file.closes(), 0);
+            assert!(table.read().get(0).is_some());
+            drop(lease);
+            assert_eq!(file.closes(), 1);
+            assert_eq!(table.read().count(), 0);
         });
     }
 
@@ -1777,7 +1848,9 @@ mod tests {
             // The private table needs no further copy for a later unshare.
             assert!(prepare_private_file_table(None).unwrap().is_none());
             drop(sibling_owner);
-            assert_eq!(closed.closes(), 1);
+            assert_eq!(closed.closes(), 2);
+            assert_eq!(kept.closes(), 2);
+            assert_eq!(shared_table.read().count(), 0);
         });
     }
 
@@ -1856,6 +1929,8 @@ mod tests {
             );
             let identity = Arc::new(());
             assert!(table.write().install_proc_identity(5, &identity).is_some());
+            let capacity = table.read().capacity();
+            let generation = table.read().generation().load(Ordering::Acquire);
 
             // Growing the table for a high target is fallible: the injected
             // ENOMEM must leave the target slot, its descriptor and its /proc
@@ -1863,6 +1938,7 @@ mod tests {
             let probe =
                 ax_std::os::arceos::task::thread::ThreadAllocationProbe::fail_at(0).unwrap();
             let result = dup_at(&table, 0, 1500, true);
+            assert_eq!(probe.attempts(), 1);
             drop(probe);
             assert!(matches!(result, Err(StarryError::NoMemory)));
             assert!(table.read().get(1500).is_none());
@@ -1871,15 +1947,22 @@ mod tests {
             assert!(Arc::ptr_eq(&kept.unwrap(), &identity));
             assert!(Arc::ptr_eq(&table.read().get(5).unwrap().inner, &target_dyn));
 
-            // Linux `ksys_dup3` validates the source descriptor before every
-            // target check, so an invalid source still reports EBADF while the
-            // growth the target number needs would fail.
+            // Linux still reports EBADF if the source is invalid when the
+            // locked operation interprets the failed growth result.
             let probe =
                 ax_std::os::arceos::task::thread::ThreadAllocationProbe::fail_at(0).unwrap();
             let invalid_source = dup_at(&table, 99, 1600, true);
+            assert_eq!(probe.attempts(), 1, "growth must actually report ENOMEM");
             drop(probe);
             assert!(matches!(invalid_source, Err(StarryError::BadFileDescriptor)));
             assert_eq!(table.read().count(), 2);
+            assert_eq!(table.read().capacity(), capacity);
+            assert_eq!(
+                table.read().generation().load(Ordering::Acquire),
+                generation
+            );
+            assert_eq!(source.closes(), 0);
+            assert_eq!(target.closes(), 0);
 
             // A target number beyond the unified table limit is an invalid
             // descriptor number, not a file-table limit error.
@@ -2030,51 +2113,121 @@ mod tests {
 
     #[axtest::axtest]
     fn exec_snapshot_failure_is_fatal_instead_of_a_recoverable_success() {
-        use super::*;
-        use starry_signal::{SignalInfo, Signo};
+        use core::ptr::null;
 
-        use crate::task::force_current_signal;
+        use ax_runtime::hal::cpu::user::UserContext;
+        use linux_raw_sys::general::{CLD_DUMPED, CLD_KILLED};
+        use starry_signal::{SignalDisposition, SignalInfo, Signo};
 
-        run_with_file_table("exec-fd-snapshot-failure", || {
-            let task = current_user_task();
-            let thread = task.as_thread();
-            let shared_table = current_fd_table();
-            let kept = CloseCounter::new();
-            assert!(shared_table.write().add(descriptor(&kept, false)).is_ok());
-            let sibling_owner = FD_TABLE.with(|scope| scope.as_ref().unwrap().share());
+        use crate::{
+            syscall::{do_execve, fail_next_exec_file_table_snapshot_for_test},
+            task::{
+                check_signals, decode_wait_status, new_test_pid_namespace,
+                new_test_process_identity, queue_thread_signal, reap_process,
+            },
+        };
 
-            // The snapshot is taken after the sibling teardown, so failing to
-            // allocate it cannot be reported as a successful exec on the old
-            // image: `do_execve` mirrors this handling by publishing a kernel
-            // SIGKILL for the current task and returning the error.
-            let probe =
-                ax_std::os::arceos::task::thread::ThreadAllocationProbe::fail_at(0).unwrap();
-            let snapshot = prepare_private_file_table(None);
-            drop(probe);
-            let error = snapshot
-                .err()
-                .expect("allocating the exec snapshot must fail under injection");
-            assert_eq!(
-                error.linux_errno(),
-                StarryError::NoMemory.linux_errno(),
-                "the snapshot failure keeps its own error"
+        extern "C" fn segv_handler(_: i32) {}
+
+        // A private PID namespace provides an orphan reaper without publishing
+        // the fixture as global init. Only the exec subjects need runtime tasks.
+        let namespace = new_test_pid_namespace();
+        let (init_id, init_tgid) = new_test_process_identity(&namespace);
+        let init = new_test_process_data(init_id.clone(), init_tgid);
+
+        for pending_kill in [false, true] {
+            let (identity, tgid) = new_test_process_identity(&namespace);
+            let (staged, process) = stage_with_file_table(
+                "exec-fd-snapshot-failure",
+                identity.clone(),
+                tgid,
+                move || {
+                    let task = current_user_task();
+                    let thread = task.as_thread();
+                    let table = current_fd_table();
+                    let kept = CloseCounter::new();
+                    assert!(table.write().add(descriptor(&kept, true)).is_ok());
+                    let (_, installation) = sample_proc_descriptor(&table, 0).unwrap();
+                    let sharer = FD_TABLE
+                        .with(|scope| FileTableScope::install(scope.as_ref().unwrap().share()));
+                    assert_eq!(Arc::strong_count(&sharer.owner), 2);
+
+                    // The managed Alpine rootfs supplies the actual ELF and its
+                    // interpreter. The loader and image preparation are not mocked.
+                    let path = "/bin/busybox";
+                    let loc = current_fs_snapshot()
+                        .resolve(path)
+                        .expect("missing exec test ELF");
+                    let actions = thread.proc_data.signal.actions();
+                    actions.lock_irqsave()[Signo::SIGSEGV].disposition =
+                        SignalDisposition::Handler(segv_handler);
+                    if pending_kill {
+                        // Seed only the pre-existing signal for this case.
+                        assert!(queue_thread_signal(
+                            thread,
+                            SignalInfo::new_kernel(Signo::SIGKILL)
+                        ));
+                        assert!(thread.signal().pending().has(Signo::SIGKILL));
+                    }
+
+                    let mut context = UserContext::new(0, 0, 0);
+                    fail_next_exec_file_table_snapshot_for_test();
+                    assert!(matches!(
+                        do_execve(&task, &mut context, loc, path.into(), null(), null()),
+                        Err(StarryError::NoMemory)
+                    ));
+                    let pending = thread.signal().pending();
+                    assert_eq!(pending.has(Signo::SIGKILL), pending_kill);
+                    assert_eq!(pending.has(Signo::SIGSEGV), !pending_kill);
+                    assert_eq!(
+                        matches!(
+                            actions.lock_irqsave()[Signo::SIGSEGV].disposition,
+                            SignalDisposition::Default
+                        ),
+                        !pending_kill,
+                        "only forced SIGSEGV overrides the old image's handler"
+                    );
+                    assert!(Arc::ptr_eq(&current_fd_table(), &table));
+                    assert_eq!(Arc::strong_count(&sharer.owner), 2);
+                    assert_eq!(table.read().count(), 1);
+                    let (_, unchanged) = sample_proc_descriptor(&table, 0).unwrap();
+                    assert!(Arc::ptr_eq(&installation, &unchanged));
+                    assert_eq!(kept.closes(), 0);
+
+                    // Drain the same signal-delivery boundary as user return,
+                    // without actually entering the failed image in user mode.
+                    while check_signals(&task, &mut context, None, None) {}
+                    assert!(thread.pending_exit());
+                    assert!(thread.fd_table().is_none());
+                    assert_eq!(Arc::strong_count(&sharer.owner), 1);
+                    assert_eq!(table.read().count(), 1);
+                    assert_eq!(kept.closes(), 0);
+                    retire_file_table_scope(sharer);
+                    assert_eq!(kept.closes(), 1);
+                    assert_eq!(table.read().count(), 0);
+                },
             );
-            // The failed snapshot leaves the live table, its owner and its
-            // descriptors untouched and still shared.
-            assert!(Arc::ptr_eq(&current_fd_table(), &shared_table));
-            assert!(current_file_table_is_shared());
-            assert_eq!(shared_table.read().count(), 1);
-            assert_eq!(kept.closes(), 0);
-
-            force_current_signal(&task, SignalInfo::new_kernel(Signo::SIGKILL));
+            staged.with_task(|task| {
+                task.as_thread().attach_pid_task(task);
+                process.proc.add_thread(task.as_thread().tid_number());
+            });
+            crate::cgroup::attach_initial_process(&identity).unwrap();
+            assert_eq!(staged.activate().join(), 0);
             assert!(
-                thread.signal().pending().has(Signo::SIGKILL),
-                "a failed exec snapshot must leave the task fatally signalled"
+                identity.is_zombie(),
+                "the exec subject must become waitable"
             );
-            assert_eq!(kept.closes(), 0);
-            drop(sibling_owner);
-            assert_eq!(kept.closes(), 0);
-        });
+            let expected = if pending_kill {
+                (CLD_KILLED as i32, Signo::SIGKILL as i32)
+            } else {
+                (CLD_DUMPED as i32, Signo::SIGSEGV as i32)
+            };
+            assert_eq!(decode_wait_status(process.proc.exit_code()), expected);
+            assert!(reap_process(&process.proc).is_some());
+        }
+
+        init.proc.retire();
+        init_id.abort_failed_task_publication();
     }
 
     #[axtest::axtest]
@@ -2130,7 +2283,8 @@ mod tests {
             drop(shared_guard);
             assert_eq!(file.closes(), 0);
             drop(sibling_owner);
-            assert_eq!(file.closes(), 0);
+            assert_eq!(file.closes(), 2);
+            assert_eq!(shared_table.read().count(), 0);
         });
     }
 }

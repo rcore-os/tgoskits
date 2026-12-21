@@ -741,9 +741,9 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> StarryResult<isiz
         return Err(StarryError::BadFileDescriptor);
     }
 
-    // The table-level operation validates the source, grows the table outside
-    // the lock and swaps the target in one atomic update, so a failed
-    // replacement leaves the target descriptor and its installation identity
+    // The table-level operation prepares capacity outside the lock and then
+    // validates the source, interprets the growth result and swaps the target
+    // under one guard. A failed replacement leaves the target installation
     // untouched.
     let displaced = dup_at(
         &current_fd_table(),
