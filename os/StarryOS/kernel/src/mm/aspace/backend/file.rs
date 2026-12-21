@@ -5,6 +5,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+use core::time::Duration;
 
 use ax_fs_ng::{
     file::{
@@ -22,7 +23,7 @@ use super::{
     super::{
         EvictMappingOutcome,
         lifecycle::{RmapMmLookupError, pin_mm_for_cache_invalidation},
-        objects::{EvictionError, FrameLease, PageId, PageObject, PageState},
+        objects::{EvictionError, FrameLease, PageId, PageObject, PageState, WritebackError},
         vma::{
             FileSource, MappingId, MappingSource, PageOffset, PageSizePolicy, VmaDescriptor,
             allocate_mapping_id,
@@ -528,6 +529,39 @@ impl FilePageDomain {
     }
 
     fn protect_dirty_page(&self, identity: CachePageIdentity) -> CacheMappingResult {
+        // Peer AddrSpace locking inside `try_protect_dirty_page_once` is blocking,
+        // so only short-lived non-mutex states (concurrent eviction lease, a
+        // Retiring MM draining its final kernel_pins, or a lock-external TLB
+        // shootdown receipt completing) return `Busy`. Start with brief yields
+        // for sub-microsecond races, then use bounded sleep backoff so slow SMP
+        // or TCG guests let peers make progress without spinning away slices.
+        // If the bounded budget is still exhausted (e.g., an MM in NeedsRepair
+        // or a stalled peer), return `Busy` so callers do not livelock.
+        const FAST_YIELD_ATTEMPTS: usize = 8;
+        const MAX_TRANSIENT_RETRIES: usize = 64;
+        for attempt in 0..=MAX_TRANSIENT_RETRIES {
+            match self.try_protect_dirty_page_once(identity) {
+                CacheMappingResult::Busy if attempt < MAX_TRANSIENT_RETRIES => {
+                    if attempt < FAST_YIELD_ATTEMPTS {
+                        crate::task::yield_now();
+                    } else {
+                        let delay_ms = if attempt < 24 {
+                            1
+                        } else if attempt < 40 {
+                            2
+                        } else {
+                            5
+                        };
+                        crate::task::sleep(Duration::from_millis(delay_ms));
+                    }
+                }
+                result => return result,
+            }
+        }
+        CacheMappingResult::Busy
+    }
+
+    fn try_protect_dirty_page_once(&self, identity: CachePageIdentity) -> CacheMappingResult {
         let page = match self.page_for_event(identity) {
             Ok(Some(page)) => page,
             Ok(None) => return CacheMappingResult::Protected,
@@ -535,13 +569,14 @@ impl FilePageDomain {
         };
         let lease = match page.writeback_lease() {
             Ok(lease) => lease,
-            Err(_) => return CacheMappingResult::Busy,
+            Err(WritebackError::Busy) => return CacheMappingResult::Busy,
+            Err(WritebackError::GenerationExhausted) => return CacheMappingResult::Failed,
         };
         let mappings = match page.rmap.try_snapshot() {
             Ok(mappings) => mappings,
             Err(_) => {
                 let _ = lease.cancel();
-                return CacheMappingResult::Busy;
+                return CacheMappingResult::Failed;
             }
         };
         for key in mappings {
@@ -561,10 +596,13 @@ impl FilePageDomain {
                     return CacheMappingResult::Busy;
                 }
             };
-            let Some(mut aspace) = pin.try_lock() else {
-                let _ = lease.cancel();
-                return CacheMappingResult::Busy;
-            };
+            // Match Linux v7.1 folio_mkclean() (mm/rmap.c: PVMW_SYNC, rwc.try_lock = false):
+            // writeback protection runs with io_lock, page_cache, and endpoint_lock
+            // unlocked, so blocking on the peer AddrSpace follows the strict order
+            // writeback_lock -> AddrSpace -> io_lock -> page_cache. Peer AddrSpace
+            // mutex contention therefore waits instead of failing with EBUSY; only
+            // non-mutex transient states fall back to the bounded retry loop above.
+            let mut aspace = pin.lock();
             if let Err(error) = aspace.protect_mapping_slot(key, &page) {
                 let _ = lease.cancel();
                 return if matches!(

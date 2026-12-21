@@ -11,7 +11,7 @@ fail_regex = [
     "VFS: Cannot open root device",
     "(?i)segmentation fault",
     "(?i)SIGSEGV",
-    "(?m)^(?:LINUX|STARRY)_(?:MOUNTS|SYNC|CPU|FILE|IFLIST|IFNAME|IP|ROUTE|NET|APTSRC|STATE|INSTALL|HELLO|PURGE|RESTORE)_(?:FAIL|NONE)\\b",
+    "(?m)^(?:LINUX|STARRY)_(?:MOUNTS|SYNC|RO|CPU|FILE|IFLIST|IFNAME|IP|ROUTE|NET|APTSRC|STATE|INSTALL|HELLO|PURGE|RESTORE)_(?:FAIL|NONE)\\b",
     "(?m)^(?:LINUX|STARRY)_LINKUP_(?:FAIL|[1-9][0-9]*)\\b",
     "PROJECT\\s+EXECUTION\\s+SUCCESSFUL",
 ]
@@ -221,6 +221,16 @@ fail_regex = [
 timeout = 120
 
 [[shell_check_steps]]
+shell_cmd = "p=STARRY; mount -o remount,ro / && sync && echo ${p}_RO_PASS ${p}_RO_PASS || echo ${p}_RO_FAIL ${p}_RO_FAIL"
+success_regex = [
+    "STARRY_RO_PASS",
+]
+fail_regex = [
+    "STARRY_RO_FAIL",
+]
+timeout = 60
+
+[[shell_check_steps]]
 shell_cmd = "\u0018hvm console 1"
 success_regex = [
     "VFS: Mounted root",
@@ -425,6 +435,16 @@ fail_regex = [
 timeout = 120
 
 [[shell_check_steps]]
+shell_cmd = "p=LINUX; mount -o remount,ro / && sync && echo ${p}_RO_PASS ${p}_RO_PASS || echo ${p}_RO_FAIL ${p}_RO_FAIL"
+success_regex = [
+    "LINUX_RO_PASS",
+]
+fail_regex = [
+    "LINUX_RO_FAIL",
+]
+timeout = 60
+
+[[shell_check_steps]]
 shell_cmd = "\u0018hvm console 3\n\n\nkernel version\nkernel version"
 success_regex = [
     "(?m)^Zephyr version [0-9]+\\.[0-9]+\\.[0-9]+[^\\r\\n]*\\r?$",
@@ -463,6 +483,19 @@ success_regex = [
     "(?ms)^1[ \\t]+linux[ \\t]+running[^\\r\\n]*\\r?\\n2[ \\t]+starry[ \\t]+running[^\\r\\n]*\\r?\\n3[ \\t]+zephyr-triple-guest-functional[ \\t]+running[^\\r\\n]*\\r?\\n",
 ]
 timeout = 30
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 1 2 3"
+success_regex = [
+    "VM\\[1\\] stopped successfully",
+    "VM\\[2\\] stopped successfully",
+    "VM\\[3\\] stopped successfully",
+]
+fail_regex = [
+    "Failed to stop VM",
+]
+timeout = 60
 
 [axbuild]
 id = "board/orangepi-5-plus/triple-guest-functional"

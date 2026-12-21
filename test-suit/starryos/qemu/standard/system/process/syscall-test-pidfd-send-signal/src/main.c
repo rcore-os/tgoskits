@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/epoll.h>
@@ -349,6 +350,43 @@ struct tgid_thread_scope_sync {
     volatile int nonleader_siginfo_err;
 };
 
+static void wait_for_usr1_count(int target, int timeout_ms)
+{
+    for (int i = 0; i < timeout_ms && g_usr1_count < target; i++) {
+        usleep(1000);
+    }
+}
+
+static int wait_for_thread_exited(pid_t pid, pid_t tid, int timeout_ms)
+{
+    char path[96];
+    snprintf(path, sizeof(path), "/proc/%d/task/%d/status", (int)pid, (int)tid);
+    for (int i = 0; i < timeout_ms; i++) {
+        FILE *fp = fopen(path, "r");
+        if (!fp) {
+            if (errno == ENOENT) {
+                return 0;
+            }
+        } else {
+            char line[128];
+            int exited = 0;
+            while (fgets(line, sizeof(line), fp) != NULL) {
+                if (strncmp(line, "State:\tZ", 8) == 0 ||
+                    strncmp(line, "State:\tX", 8) == 0) {
+                    exited = 1;
+                    break;
+                }
+            }
+            fclose(fp);
+            if (exited) {
+                return 0;
+            }
+        }
+        usleep(1000);
+    }
+    return -1;
+}
+
 static void *tgid_thread_scope_worker(void *arg)
 {
     struct tgid_thread_scope_sync *sync = arg;
@@ -370,6 +408,15 @@ static void *tgid_thread_scope_worker(void *arg)
         return NULL;
     }
     char ch = 0;
+    if (read(sync->done_pipe[0], &ch, 1) != 1) {
+        return NULL;
+    }
+    /* Pass through syscall exit after the signal is queued so any erroneous
+     * cross-thread delivery would run here deterministically. */
+    sched_yield();
+    if (write(sync->ready_pipe[1], "a", 1) != 1) {
+        return NULL;
+    }
     (void)read(sync->done_pipe[0], &ch, 1);
     return NULL;
 }
@@ -425,13 +472,13 @@ static void test_send_signal_tgid_with_thread_flag(void)
 
     CHECK_RET(x_pidfd_send_signal(pfd, SIGUSR1, NULL, PIDFD_SIGNAL_THREAD), 0,
               "tgid pidfd + THREAD flag 返回 0");
-    usleep(50000);
+    CHECK(write(sync.done_pipe[1], "p", 1) == 1 &&
+              read(sync.ready_pipe[0], &ch, 1) == 1 && ch == 'a',
+          "worker 完成信号返回路径握手");
     CHECK(g_usr1_count == 0, "leader 屏蔽期间 worker 未截胡 THREAD 信号");
 
     unblock_usr1();
-    for (int i = 0; i < 100 && g_usr1_count == 0; i++) {
-        usleep(10000);
-    }
+    wait_for_usr1_count(1, 2000);
     CHECK(g_usr1_count == 1, "leader 解除屏蔽后收到 THREAD 信号");
     CHECK(g_usr1_tid == sync.leader_tid, "tgid pidfd + THREAD flag 投递到 leader 线程");
     CHECK(g_last_si.si_code == SI_TKILL, "tgid pidfd + THREAD flag 默认 si_code == SI_TKILL");
@@ -507,7 +554,7 @@ static void test_send_signal_valid_info(void)
     info.si_signo = SIGUSR1;
 
     CHECK_RET(x_pidfd_send_signal(pfd, SIGUSR1, &info, 0), 0, "send_signal 带 info 成功");
-    usleep(100000);
+    wait_for_usr1_count(1, 2000);
     CHECK(g_usr1_count >= 1, "handler 被调用");
     close(pfd);
     block_usr1();
@@ -528,7 +575,7 @@ static void test_send_signal_default_self(void)
     }
 
     CHECK_RET(x_pidfd_send_signal(pfd, SIGUSR1, NULL, 0), 0, "pidfd_send_signal 成功");
-    usleep(100000);
+    wait_for_usr1_count(1, 2000);
     CHECK(g_usr1_count == 1, "SIGUSR1 handler 被调用一次");
     close(pfd);
     block_usr1();
@@ -553,7 +600,7 @@ static void test_send_signal_null_info_fills_pid(void)
     }
 
     CHECK_RET(x_pidfd_send_signal(pfd, SIGUSR1, NULL, 0), 0, "send_signal 成功");
-    usleep(100000);
+    wait_for_usr1_count(1, 2000);
     CHECK(g_usr1_count >= 1, "handler 被调用");
     CHECK((int)g_last_si.si_pid == (int)getpid(), "si_pid == getpid()");
     CHECK(g_last_si.si_code == SI_USER, "si_code == SI_USER");
@@ -1169,8 +1216,8 @@ static void test_send_signal_scope_and_exited_targets(void)
     pid_t dl_worker_tid = -1;
     if (read(dl_tid_pipe[0], &dl_worker_tid, sizeof(dl_worker_tid)) == sizeof(dl_worker_tid) &&
         dl_worker_tid > 0) {
-        /* Give the leader thread a moment to finish pthread_exit(). */
-        usleep(50000);
+        CHECK(wait_for_thread_exited(dl_proc, dl_proc, 2000) == 0,
+              "等待 delayed-leader 线程完成 pthread_exit()");
         pid_t dl_caller = fork();
         CHECK(dl_caller >= 0, "fork delayed-leader 同 UID 调用方成功");
         if (dl_caller == 0) {

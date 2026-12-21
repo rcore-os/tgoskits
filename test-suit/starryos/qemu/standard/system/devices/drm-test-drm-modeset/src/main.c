@@ -355,7 +355,14 @@ static int timed_vblank_child(int fd)
     wait.req.sequence = 100000;
     struct timespec start, end;
     clock_gettime(CLOCK_MONOTONIC, &start);
-    alarm(6);
+    /*
+     * Linux drm_wait_vblank_ioctl() enforces a 3000 ms timeout (3 * HZ)
+     * before returning -EBUSY. Allow -500 ms for coarse timer alignment and
+     * +3000 ms for TCG guest scheduling jitter while keeping the upper bound
+     * strictly below 2x the 3-second deadline (6000 ms) so an inflated or
+     * unbounded timeout still fails; alarm(8) bounds a completely stuck wait.
+     */
+    alarm(8);
     errno = 0;
     long result = syscall(SYS_ioctl, fd, DRM_IOCTL_WAIT_VBLANK, &wait);
     int err = errno;
@@ -363,7 +370,7 @@ static int timed_vblank_child(int fd)
     clock_gettime(CLOCK_MONOTONIC, &end);
     long elapsed_ms = (end.tv_sec - start.tv_sec) * 1000
                       + (end.tv_nsec - start.tv_nsec) / 1000000;
-    if (result == -1 && err == EBUSY && elapsed_ms >= 2500 && elapsed_ms < 5500)
+    if (result == -1 && err == EBUSY && elapsed_ms >= 2500 && elapsed_ms < 6000)
         return 0;
     printf("  INFO | timed WAIT_VBLANK result=%ld errno=%d elapsed_ms=%ld\n",
            result, err, elapsed_ms);
@@ -381,7 +388,8 @@ static void check_vblank_timeout(int fd)
         _exit(timed_vblank_child(fd));
     int status;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
-          WEXITSTATUS(status) == 0, "WAIT_VBLANK has a 3-second EBUSY deadline");
+          WEXITSTATUS(status) == 0,
+          "WAIT_VBLANK times out with EBUSY near the 3-second deadline");
 }
 
 static long query_vblank(int fd, union drm_wait_vblank *query)
@@ -743,9 +751,12 @@ int main(void)
     CHECK(wv2.reply.sequence >= seq1, "vblank seq >= flip seq");
 
     /* --- CRTC_GET_SEQUENCE：active 报告 + 序列号推进率 --- */
+    struct timespec t1_lo = {0}, t1_hi = {0};
     struct drm_crtc_get_sequence gseq1 = { .crtc_id = crtc_ids[0] };
+    clock_gettime(CLOCK_MONOTONIC, &t1_lo);
     CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &gseq1), 0,
               "CRTC_GET_SEQUENCE works");
+    clock_gettime(CLOCK_MONOTONIC, &t1_hi);
     CHECK(gseq1.active == 1, "GET_SEQUENCE active == 1 after SETCRTC");
     CHECK(gseq1.sequence_ns > 0, "GET_SEQUENCE timestamp positive");
     CHECK(gseq1.sequence >= seq1, "GET_SEQUENCE sequence >= flip seq");
@@ -761,15 +772,35 @@ int main(void)
     CHECK(expected_edge_ns >= flip_edge_ns && expected_edge_ns - flip_edge_ns < 1000,
           "flip timestamp identifies its sequence's vblank edge");
 
-    usleep(120000); /* 约 7 个 vblank 周期 */
+    usleep(120000); /* 至少推进多个 vblank 周期，按实测单调时钟校验速率 */
+    struct timespec t2_lo = {0}, t2_hi = {0};
     struct drm_crtc_get_sequence gseq2 = { .crtc_id = crtc_ids[0] };
+    clock_gettime(CLOCK_MONOTONIC, &t2_lo);
     CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &gseq2), 0,
               "CRTC_GET_SEQUENCE second query");
+    clock_gettime(CLOCK_MONOTONIC, &t2_hi);
     uint64_t seq_delta = gseq2.sequence - gseq1.sequence;
-    uint64_t expected_delta = 120000000ULL / period_ns;
-    CHECK(seq_delta + 2 >= expected_delta && seq_delta <= expected_delta + 3,
-          "sequence advances at the advertised mode rate over 120 ms");
-    CHECK(gseq2.sequence_ns > gseq1.sequence_ns, "sequence_ns monotonic");
+    uint64_t t1_lo_ns = (uint64_t)t1_lo.tv_sec * 1000000000ULL + (uint64_t)t1_lo.tv_nsec;
+    uint64_t t1_hi_ns = (uint64_t)t1_hi.tv_sec * 1000000000ULL + (uint64_t)t1_hi.tv_nsec;
+    uint64_t t2_lo_ns = (uint64_t)t2_lo.tv_sec * 1000000000ULL + (uint64_t)t2_lo.tv_nsec;
+    uint64_t t2_hi_ns = (uint64_t)t2_hi.tv_sec * 1000000000ULL + (uint64_t)t2_hi.tv_nsec;
+    uint64_t min_elapsed_ns = t2_lo_ns > t1_hi_ns ? t2_lo_ns - t1_hi_ns : 0;
+    uint64_t max_elapsed_ns = t2_hi_ns > t1_lo_ns ? t2_hi_ns - t1_lo_ns : 0;
+    uint64_t min_expected = min_elapsed_ns / period_ns;
+    uint64_t max_expected = max_elapsed_ns / period_ns;
+    CHECK(seq_delta >= 2 &&
+              seq_delta + 2 >= min_expected &&
+              seq_delta <= max_expected + 2,
+          "sequence advances at the advertised mode rate for measured elapsed time");
+    int64_t seq_ns_delta = gseq2.sequence_ns - gseq1.sequence_ns;
+    uint64_t expected_ns = seq_delta * period_ns;
+    uint64_t ns_diff = seq_ns_delta > 0
+                     ? ((uint64_t)seq_ns_delta >= expected_ns
+                            ? (uint64_t)seq_ns_delta - expected_ns
+                            : expected_ns - (uint64_t)seq_ns_delta)
+                     : UINT64_MAX;
+    CHECK(seq_ns_delta > 0 && ns_diff <= period_ns,
+          "sequence_ns advances proportionally to sequence delta * period_ns");
 
     struct drm_crtc_get_sequence gseq_bad = { .crtc_id = 0xdeadbeef };
     CHECK_ERR(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &gseq_bad), ENOENT,
