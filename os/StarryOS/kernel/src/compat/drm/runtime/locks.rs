@@ -16,7 +16,6 @@ mod irq {
     pub(super) use crate::compat::drm::test_support::{
         host_irq_disable as irq_disable, host_irq_enable as irq_enable,
         host_irq_restore as irq_restore, host_irq_save_disable as irq_save_disable,
-        host_preempt_disable as preempt_disable, host_preempt_enable as preempt_enable,
     };
 }
 

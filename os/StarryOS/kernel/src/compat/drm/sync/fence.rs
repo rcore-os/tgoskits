@@ -681,7 +681,7 @@ mod tests {
             let selected_lock = crate::compat::drm::sync::dma_fence::dma_fence_spinlock(fence);
             assert_eq!(selected_lock, inline_lock);
             assert!(
-                !selected_lock.is_locked(),
+                !(*selected_lock).is_locked(),
                 "inline lock storage must contain the native unlocked value"
             );
         }
