@@ -105,8 +105,9 @@ success_regex = [
 ]
 timeout = 30
 
+# Let the StarryOS kernel finish DHCP before starting a competing client.
 [[shell_check_steps]]
-shell_cmd = "a=$(ip -4 -o addr show dev $n | awk '$4!~/^169\\.254/{print $4; exit}'); [ -n \"$a\" ] || [ -z \"$c\" ] || case $c in dhclient) $c -1 $n;; dhcpcd) $c $n;; *) $c -n -t 10 -i $n;; esac; echo ${p}_DHCP_DONE ${p}_DHCP_DONE"
+shell_cmd = "for attempt in 1 2 3 4 5 6 7 8 9 10; do a=$(ip -4 -o addr show dev $n | awk '$4!~/^169\\.254/{print $4; exit}'); [ -n \"$a\" ] && break; sleep 1; done; [ -n \"$a\" ] || [ -z \"$c\" ] || case $c in dhclient) $c -1 $n;; dhcpcd) $c $n;; *) $c -n -t 10 -i $n;; esac; echo ${p}_DHCP_DONE ${p}_DHCP_DONE"
 success_regex = [
     "STARRY_DHCP_DONE",
 ]
