@@ -101,7 +101,6 @@ impl AllocatedBlock {
 
 /// Validated page request, still independent of any particular section.
 pub(crate) struct PagePlan {
-    order: usize,
     block_pages: usize,
     block_bytes: usize,
     physical_alignment: usize,
@@ -157,7 +156,6 @@ impl PagePlan {
         }
 
         Ok(Self {
-            order,
             block_pages,
             block_bytes,
             physical_alignment: req.physical_alignment,
@@ -166,11 +164,6 @@ impl PagePlan {
             physical_range: req.physical_range,
             physical_boundary: req.physical_boundary,
         })
-    }
-
-    /// Requested buddy order.
-    pub(crate) const fn order(&self) -> usize {
-        self.order
     }
 
     /// Whether a section covering `physical_base + heap_size` can hold the request.
@@ -193,6 +186,23 @@ impl PagePlan {
             return false;
         };
         range.start <= physical_base && physical_end <= range.end
+    }
+
+    /// Whether the free-list head always gives a legal start in this section.
+    pub(crate) fn fits_every_block(
+        &self,
+        physical_base: usize,
+        virtual_base: usize,
+        heap_size: usize,
+    ) -> bool {
+        // Every order-aligned PFN preserves an alignment no larger than the
+        // block. Check that the bases give the required remainders and that no
+        // block can leave the range or straddle a periodic boundary.
+        self.physical_alignment.max(self.virtual_alignment) <= self.block_bytes
+            && physical_base & (self.physical_alignment - 1) == self.physical_alignment_offset
+            && virtual_base & (self.virtual_alignment - 1) == 0
+            && self.physical_boundary.is_none()
+            && self.contains_physical_span(physical_base, heap_size)
     }
 
     /// Whether a placement walk has already passed the requested range.
@@ -402,12 +412,10 @@ pub(crate) struct SectionPlan {
     modulus_pages: usize,
     /// Required `pfn % modulus_pages`.
     residue_pages: usize,
-    /// True when every free block of the requested order satisfies the request.
-    plain: bool,
 }
 
 impl SectionPlan {
-    /// Resolve the request against one section's cached bases and heap size.
+    /// Resolve the request against one section's cached bases.
     ///
     /// Returns `None` when the constraints contradict each other, which means
     /// this section cannot satisfy the request at all.
@@ -415,7 +423,6 @@ impl SectionPlan {
         plan: &PagePlan,
         physical_base: usize,
         virtual_base: usize,
-        heap_size: usize,
     ) -> Option<Self> {
         // Both bases are validated as base-page aligned at registration; a
         // mismatch would make the page arithmetic meaningless.
@@ -442,28 +449,10 @@ impl SectionPlan {
         let virtual_residue = residue_frame(0, virtual_base / PAGE_SIZE, virtual_pages);
         fold_congruence(&mut modulus, &mut residue, virtual_pages, virtual_residue)?;
 
-        // The head fast path needs three conditions: every free block of the
-        // requested order keeps its own size alignment and both bases already
-        // satisfy the requested alignments (`modulus == block_pages`,
-        // `residue == 0`), the whole heap sits inside the requested range so no
-        // block can leave it, and no periodic boundary applies, because a
-        // boundary accepts only some starts of a block and the head of an order
-        // bucket is not necessarily one of them.
-        let plain = modulus == plan.block_pages
-            && residue == 0
-            && plan.contains_physical_span(physical_base, heap_size)
-            && plan.physical_boundary.is_none();
-
         Some(Self {
             modulus_pages: modulus,
             residue_pages: residue,
-            plain,
         })
-    }
-
-    /// Whether every free block of the requested order already satisfies the request.
-    pub(crate) const fn is_plain(&self) -> bool {
-        self.plain
     }
 }
 

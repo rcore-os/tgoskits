@@ -257,6 +257,7 @@ impl GlobalAllocator {
     /// taking the largest block that still fits the remaining pages. A failed
     /// attempt releases the blocks and the accounting it already took before the
     /// bounded reclaim retry runs.
+    #[inline]
     pub fn allocate_pages(&'static self, request: PageRequest) -> AllocResult<OwnedPages> {
         request.validate()?;
         let requested_pages = request.count.get();
@@ -325,6 +326,7 @@ impl GlobalAllocator {
     /// allocates anywhere. An explicit [`Placement::Within`] is passed to the
     /// backend as the requested byte range and is never widened, so a request
     /// that does not fit its range fails.
+    #[inline]
     fn acquire_block(&self, order: usize, request: &PageRequest) -> AllocResult<AllocatedBlock> {
         match request.placement {
             Placement::Within(range) => self.acquire_placed_block(
@@ -684,6 +686,7 @@ impl PagesStorage {
 
     /// Returns every block to `allocator`, which is called once from
     /// [`OwnedPages`]'s destructor.
+    #[inline]
     pub(crate) fn release(self, allocator: &GlobalAllocator, usage: UsageKind) {
         match self {
             Self::Single(block) => allocator.release_block(block, usage),

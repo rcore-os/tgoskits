@@ -392,6 +392,7 @@ impl OwnedPages {
 }
 
 impl Drop for OwnedPages {
+    #[inline]
     fn drop(&mut self) {
         // A build without a page backend cannot own blocks to release.
         #[cfg(buddy_slab)]
