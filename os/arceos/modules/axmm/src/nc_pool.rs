@@ -37,8 +37,8 @@ use ax_sync::RawSpinLock;
 
 use crate::{
     MmError, MmResult, NonCacheablePages,
-    error::map_alloc_error,
     dma_memory::ConversionError,
+    error::map_alloc_error,
     nc_extent::{ExtentClaim, NonCacheableExtent, shape_admits, validate_request},
     nc_provider::{NonCacheableMemoryCapability, non_cacheable_capability},
 };
