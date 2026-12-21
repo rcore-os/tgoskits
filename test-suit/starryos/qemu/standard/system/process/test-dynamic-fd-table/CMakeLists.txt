@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(test-dynamic-fd-table C)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+add_executable(test-dynamic-fd-table src/main.c)
+target_compile_options(test-dynamic-fd-table PRIVATE -Wall -Wextra -Werror)
+install(TARGETS test-dynamic-fd-table RUNTIME DESTINATION usr/bin/starry-test-suit)

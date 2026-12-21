@@ -37,7 +37,10 @@ fn init_services() {
     });
 }
 
-fn spawn_user(entry: impl FnOnce() + Send + 'static) -> (UserTaskRef, PidReservation) {
+fn spawn_user(
+    scope: scope_local::Scope,
+    entry: impl FnOnce() + Send + 'static,
+) -> (UserTaskRef, PidReservation) {
     let reservation =
         PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
     let identity = reservation.identity();
@@ -47,15 +50,7 @@ fn spawn_user(entry: impl FnOnce() + Send + 'static) -> (UserTaskRef, PidReserva
         identity.acquire_role::<Tgid>().unwrap(),
     );
     crate::mm::copy_from_kernel(&mut process.pin_aspace().unwrap().lock()).unwrap();
-    let thread = Thread::new(
-        identity,
-        tid,
-        process,
-        None,
-        Default::default(),
-        scope_local::Scope::new(),
-    )
-    .unwrap();
+    let thread = Thread::new(identity, tid, process, None, Default::default(), scope).unwrap();
     let task = prepare_user_thread(
         entry,
         thread,
@@ -91,7 +86,7 @@ fn pending_input_fence_is_interrupted_by_a_real_starry_signal() {
     let input = fence.clone();
     let phase = Arc::new(AtomicUsize::new(0));
     let progress = phase.clone();
-    let (task, reservation) = spawn_user(move || {
+    let (task, reservation) = spawn_user(scope_local::Scope::new(), move || {
         // A fixture may receive PID 1, whose default signal dispositions are
         // protected. A caught signal remains deliverable in either case; this
         // kernel entry never returns to userspace to execute the handler.
@@ -181,7 +176,10 @@ fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
         let published = device.clone();
         let result = Arc::new(AtomicU32::new(0));
         let observed = result.clone();
-        let (task, reservation) = spawn_user(move || {
+        let mut scope = scope_local::Scope::new();
+        *crate::file::FD_TABLE.scope_mut(&mut scope) =
+            Some(crate::file::FileTableScope::try_new().unwrap());
+        let (task, reservation) = spawn_user(scope, move || {
             // SAFETY: Zeroed driver storage has only nullable pointers and
             // scalar fields. It stays pinned until after device destruction.
             let mut driver = Box::new(unsafe { mem::zeroed::<DrmDriver>() });
@@ -239,6 +237,7 @@ fn unplug_wakes_an_already_sleeping_epoll_error_only_observer() {
                 drm_dev_unregister(dev);
                 drm_dev_put(dev);
             }
+            crate::file::close_all_fds();
         });
         await_blocked(&task, "epoll terminal observer", || {
             device.load(Ordering::Acquire) != 0

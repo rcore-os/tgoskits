@@ -28,14 +28,14 @@ use super::{
     status::render_thread_status,
 };
 use crate::{
-    file::{FD_TABLE, MountTableFormat, PidFd},
+    file::{MountTableFormat, PidFd},
     pseudofs::{
         NodeOpsMux, RwFile, SeqObject, SimpleFile, SimpleFileOperation, SpecialFsFile,
         static_dir::{FIRST_CHILD, make_entry, mode, set_mode},
     },
     task::{
-        AX_FILE_LIMIT, Cred, PidNumber, PidView, Process, ROOT_PID_NS, Thread, Tid, UserTaskRef,
-        WeakUserTaskRef, current_user_task, get_zombie_cred,
+        Cred, PidNumber, PidView, Process, ROOT_PID_NS, Thread, Tid, UserTaskRef, WeakUserTaskRef,
+        current_user_task, get_zombie_cred,
     },
 };
 
@@ -158,26 +158,30 @@ fn fd_name_batch(
         return Vec::new();
     };
     let limit = limit.min(PROC_DIR_BATCH);
-    if first >= AX_FILE_LIMIT || limit == 0 {
+    if limit == 0 {
         return Vec::new();
     }
     let Ok(Some(task)) = upgrade_proc_task(task) else {
         return Vec::new();
     };
+    let Some(table) = task.as_thread().fd_table() else {
+        return Vec::new();
+    };
     let mut copied = [0usize; PROC_DIR_BATCH];
     let mut count = 0;
     {
-        let table = task.as_thread().clone_scope_item(&FD_TABLE);
         let table = table.read();
-        for fd in first..AX_FILE_LIMIT {
-            if table.get(fd).is_none() {
-                continue;
-            }
+        let Some(last) = table.last_id() else {
+            return Vec::new();
+        };
+        let mut cursor = first;
+        while count < limit && cursor <= last {
+            let Some(fd) = table.next_installed_in_range(cursor, last) else {
+                break;
+            };
             copied[count] = fd;
             count += 1;
-            if count == limit {
-                break;
-            }
+            cursor = fd + 1;
         }
     }
     copied[..count]
@@ -190,7 +194,9 @@ fn fd_end_cookie(task: &WeakUserTaskRef) -> u64 {
     let Ok(Some(task)) = upgrade_proc_task(task) else {
         return FIRST_CHILD;
     };
-    let table = task.as_thread().clone_scope_item(&FD_TABLE);
+    let Some(table) = task.as_thread().fd_table() else {
+        return FIRST_CHILD;
+    };
     table
         .read()
         .last_id()
@@ -248,11 +254,12 @@ impl ProcDirOps for ThreadFdInfoDir {
         let fs = self.inodes.fs.clone();
         let task = require_lookup_task(&self.task, access)?;
         let fd = parse_number(name)? as usize;
-        let fd_table = task.as_thread().clone_scope_item(&FD_TABLE);
+        let fd_table = task.as_thread().fd_table().ok_or(VfsError::NotFound)?;
         // Sampling the file and its installation token happens in one short
         // critical section; the token keeps a closed or reused fd from
         // inheriting the previous installation's identity.
-        let (file, slot) = fd_table.proc_descriptor(fd).ok_or(VfsError::NotFound)?;
+        let (file, slot) =
+            crate::file::sample_proc_descriptor(&fd_table, fd).ok_or(VfsError::NotFound)?;
         let pidfd = file.downcast_ref::<PidFd>().map(PidFd::identity);
         access.defer_drop((file, fd_table));
         let identity_kind = ProcInodeKind::FdInfoSlot(self.kind, fd);
