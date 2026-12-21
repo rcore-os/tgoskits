@@ -2,7 +2,7 @@ use alloc::{borrow::Cow, format, string::String, sync::Arc};
 use core::{
     ffi::{c_char, c_int},
     mem::size_of,
-    ops::{ControlFlow, DerefMut},
+    ops::ControlFlow,
 };
 
 use ax_fs_ng::vfs::{OpenOptions, OpenResult, ResolveFlags};
@@ -14,13 +14,13 @@ use crate::{
     StarryError, StarryResult,
     device::{DeviceOpen, DeviceOpenAction, driver_at},
     file::{
-        AnonymousPipePath, Directory, FD_TABLE, File, FileDescriptor, FileLike, Kstat,
-        MountTableFile, MountTableSource, NsFd, Pipe, add_file_like, close_file_like,
-        get_file_like, memfd::Memfd, with_fs_snapshot,
+        AnonymousPipePath, Directory, File, FileDescriptor, FileLike, Kstat, MountTableFile,
+        MountTableSource, NsFd, Pipe, add_file_like, close_file_like, ensure_fd_capacity,
+        get_file_like, insert_in_range, memfd::Memfd, replace_current_file_table,
+        with_fs_snapshot,
     },
     mm::{VmMutPtr, VmPtr, vm_load, vm_load_path_string},
     pseudofs::{ProcTerminal, StarryLinkResolver, cgroup::bind_opened_control, dev::tty},
-    sync::RawSpinRwLock,
     task::Cred,
 };
 
@@ -621,18 +621,17 @@ pub fn sys_close_range(
     let flags = CloseRangeFlags::from_bits(flags).ok_or(StarryError::InvalidInput)?;
     debug!("sys_close_range <= fds: [{first}, {last}], flags: {flags:?}");
     if flags.contains(CloseRangeFlags::UNSHARE) {
-        let curr = current;
-        let new_files = Arc::new(RawSpinRwLock::new(
-            crate::file::current_fd_table().read().clone(),
-        ));
-        let retired = curr.as_thread().with_current_scope_mut(|scope| {
-            core::mem::replace(
-                FD_TABLE.scope_mut(scope).deref_mut(),
-                crate::file::new_file_table_scope(new_files),
-            )
-        });
-        // Releasing the last reference to the old table can close files.
-        drop(retired);
+        let cloexec = flags.contains(CloseRangeFlags::CLOEXEC);
+        let exclude = (!cloexec).then_some((first as usize, last as usize));
+        if let Some(replacement) = crate::file::prepare_private_file_table(exclude)? {
+            let retired = replace_current_file_table(current.as_thread(), replacement);
+            if let Some(retired) = retired {
+                crate::file::release_file_table_scope(retired);
+            }
+            if !cloexec {
+                return Ok(0);
+            }
+        }
     }
 
     let cloexec = flags.contains(CloseRangeFlags::CLOEXEC);
@@ -678,28 +677,24 @@ fn dup_fd_min(
         return Err(StarryError::InvalidInput);
     }
     let f = get_file_like(old_fd)?;
-    let max_nofile = current.as_thread().proc_data.rlimit_current(RLIMIT_NOFILE);
+    let rlimit = current
+        .as_thread()
+        .proc_data
+        .rlimit_current(RLIMIT_NOFILE)
+        .min(crate::task::NR_OPEN as u64);
     // Linux `f_dupfd()` distinguishes a start at or beyond RLIMIT_NOFILE
     // (EINVAL) from a full [start, limit) range (EMFILE).
-    if min_fd as u64 >= max_nofile {
+    if min_fd as u64 >= rlimit {
         return Err(StarryError::InvalidInput);
     }
-    // The table holds at most `AX_FILE_LIMIT` slots, so clamp the iteration
-    // bound instead of letting an unbounded RLIMIT_NOFILE wrap to a negative
-    // `i32` range.
-    let max_nofile = max_nofile.min(crate::task::AX_FILE_LIMIT as u64) as i32;
     let current_fd_table = crate::file::current_fd_table();
-    let mut fd_table = current_fd_table.write();
-    for candidate in min_fd..max_nofile {
-        let entry = FileDescriptor {
-            inner: f.clone(),
-            cloexec,
-        };
-        if fd_table.add_at(candidate as _, entry).is_ok() {
-            return Ok(candidate as isize);
-        }
-    }
-    Err(StarryError::TooManyOpenFiles)
+    let fd = insert_in_range(
+        &current_fd_table,
+        min_fd as usize,
+        rlimit as usize,
+        FileDescriptor { inner: f, cloexec },
+    )?;
+    Ok(fd as isize)
 }
 
 pub fn sys_dup(old_fd: c_int) -> StarryResult<isize> {
@@ -731,9 +726,6 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> StarryResult<isiz
         return Err(StarryError::InvalidInput);
     }
 
-    let current_fd_table = crate::file::current_fd_table();
-    let mut fd_table = current_fd_table.write();
-
     // Linux `ksys_dup3()` rejects a target at or above the soft
     // RLIMIT_NOFILE before installing the file, while `dup2(1, 1)` keeps
     // returning success through the equal-fd branch above.
@@ -741,9 +733,17 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> StarryResult<isiz
         .as_thread()
         .proc_data
         .rlimit_current(RLIMIT_NOFILE);
-    if new_fd as u64 >= max_nofile {
+    if new_fd < 0 || new_fd as u64 >= max_nofile {
         return Err(StarryError::BadFileDescriptor);
     }
+
+    let current_fd_table = crate::file::current_fd_table();
+    // Grow the table before the write guard can discard the descriptor that is
+    // currently installed at `new_fd`: a failed allocation must leave the
+    // displaced descriptor untouched.
+    ensure_fd_capacity(&current_fd_table, new_fd as usize)?;
+    let mut fd_table = current_fd_table.write();
+
     let mut f = fd_table
         .get(old_fd as _)
         .cloned()
@@ -757,16 +757,28 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> StarryResult<isiz
     }
 
     let prev = fd_table.remove(new_fd as _);
-    fd_table
-        .add_at(new_fd as _, f)
-        .map_err(|_| StarryError::BadFileDescriptor)?;
+    let displaced = match fd_table.add_at(new_fd as _, f) {
+        Ok(_) => prev,
+        Err(_) => {
+            // Capacity was ensured and the slot was just vacated, so this is
+            // unreachable; restore the displaced descriptor instead of leaving
+            // it lost if the table invariants ever disagree.
+            if let Some(prev) = prev {
+                assert!(
+                    fd_table.add_at(new_fd as _, prev).is_ok(),
+                    "restoring the displaced descriptor must always fit"
+                );
+            }
+            return Err(StarryError::BadFileDescriptor);
+        }
+    };
     drop(fd_table);
     // `release_locks_on_close()` walks all fd tables via
     // `fd_tables_contain_file()` (acquiring `FD_TABLE`), so it must run AFTER
     // the write lock is released — otherwise every dup2()/dup3() that replaces
     // an open fd self-deadlocks (shell pipeline redirection, etc.).
-    if let Some(prev) = prev {
-        crate::file::release_locks_on_close(prev);
+    if let Some(displaced) = displaced {
+        crate::file::release_locks_on_close(displaced);
     }
 
     Ok(new_fd as _)

@@ -21,6 +21,7 @@ mod pidfd;
 mod pipe;
 pub mod signalfd;
 pub mod timerfd;
+mod table;
 mod wext;
 
 use alloc::{
@@ -41,7 +42,6 @@ use ax_std::os::arceos::task::thread::ThreadState;
 use axfs_ng_vfs::{DeviceId, FilesystemId, Location};
 use axpoll::Pollable;
 use downcast_rs::{DowncastSync, impl_downcast};
-use flatten_objects::FlattenObjects;
 use linux_raw_sys::general::{
     O_ACCMODE, O_PATH, O_RDONLY, O_RDWR, O_WRONLY, RLIMIT_NOFILE, STATX_ATTR_MOUNT_ROOT,
     STATX_BASIC_STATS, stat, statx, statx_timestamp,
@@ -57,18 +57,22 @@ pub use self::{
     packet::{PacketSocket, SockAddrLl},
     pidfd::PidFd,
     pipe::Pipe,
+    table::FileTable,
 };
 pub(crate) use self::{
     fs::{current_fs_snapshot, fs_snapshot, resolve_at, resolve_at_metadata, with_fs_snapshot},
     mount_table::{MountTableFile, MountTableFormat, MountTableSource},
     pipe::AnonymousPipePath,
+    table::{clone_file_table, clone_file_table_excluding, ensure_fd_capacity, insert_in_range},
 };
 use crate::{
     StarryError, StarryResult,
     mm::SharedMapping,
     sync::RawSpinRwLock,
-    task::{AX_FILE_LIMIT, PidIdentityId, current_user_task, tasks},
+    task::{PidIdentityId, Thread, current_user_task, tasks, try_thread_arc},
 };
+#[cfg(all(test, axtest))]
+use crate::task::AX_FILE_LIMIT;
 
 /// Mount-independent identity for inode-scoped state.
 ///
@@ -194,6 +198,12 @@ impl From<Kstat> for statx {
 pub trait WriteBuf: Write + IoBufMut {}
 impl<T: Write + IoBufMut> WriteBuf for T {}
 pub type IoDst<'a> = dyn WriteBuf + 'a;
+
+/// A sampled `/proc` fd slot: the installed file and its identity token.
+pub(crate) type ProcFdInstallation = (Arc<dyn FileLike>, Arc<()>);
+
+/// A sampled `/proc` fd slot before a missing identity token is created.
+pub(crate) type ProcSlotSnapshot = (Arc<dyn FileLike>, Option<Arc<()>>);
 
 pub trait ReadBuf: Read + IoBuf {}
 impl<T: Read + IoBuf> ReadBuf for T {}
@@ -411,157 +421,6 @@ impl FileSlot {
     }
 }
 
-/// Installed descriptors and private reservations in one shared file table.
-pub struct FileTable {
-    entries: FlattenObjects<FileSlot, AX_FILE_LIMIT>,
-    generation: Arc<AtomicUsize>,
-}
-
-impl FileTable {
-    pub fn new() -> Self {
-        Self {
-            entries: FlattenObjects::new(),
-            generation: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    #[inline]
-    fn generation(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.generation)
-    }
-
-    #[inline]
-    fn changed(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
-    }
-
-    pub fn count(&self) -> usize {
-        self.entries.count()
-    }
-
-    pub fn get(&self, fd: usize) -> Option<&FileDescriptor> {
-        match self.entries.get(fd)? {
-            FileSlot::Installed { descriptor, .. } => Some(descriptor),
-            FileSlot::Reserved => None,
-        }
-    }
-
-    pub fn add(&mut self, descriptor: FileDescriptor) -> Result<usize, FileDescriptor> {
-        let result = self
-            .entries
-            .add(FileSlot::installed(descriptor))
-            .map_err(|slot| {
-                slot.into_descriptor()
-                    .expect("inserting an installed descriptor")
-            });
-        if result.is_ok() {
-            self.changed();
-        }
-        result
-    }
-
-    pub fn add_at(
-        &mut self,
-        fd: usize,
-        descriptor: FileDescriptor,
-    ) -> Result<usize, FileDescriptor> {
-        let result = self
-            .entries
-            .add_at(fd, FileSlot::installed(descriptor))
-            .map_err(|slot| {
-                slot.into_descriptor()
-                    .expect("inserting an installed descriptor")
-            });
-        if result.is_ok() {
-            self.changed();
-        }
-        result
-    }
-
-    pub fn remove(&mut self, fd: usize) -> Option<FileDescriptor> {
-        // A concurrent close cannot consume another syscall's reservation.
-        self.get(fd)?;
-        let descriptor = self.entries.remove(fd)?.into_descriptor();
-        self.changed();
-        descriptor
-    }
-
-    pub fn ids(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
-        self.entries.ids().filter(|fd| self.get(*fd).is_some())
-    }
-
-    pub fn last_id(&self) -> Option<usize> {
-        self.ids().next_back()
-    }
-
-    pub(crate) fn is_reserved(&self, fd: usize) -> bool {
-        matches!(self.entries.get(fd), Some(FileSlot::Reserved))
-    }
-
-    pub(crate) fn set_cloexec(&mut self, fd: usize, cloexec: bool) -> StarryResult {
-        let Some(FileSlot::Installed { descriptor, .. }) = self.entries.get_mut(fd) else {
-            return Err(StarryError::BadFileDescriptor);
-        };
-        if descriptor.cloexec != cloexec {
-            descriptor.cloexec = cloexec;
-            self.changed();
-        }
-        Ok(())
-    }
-
-    fn reserve(&mut self) -> Option<usize> {
-        // FlattenObjects uses inline slots and a bitmap: no allocator is called
-        // while the raw table lock protects reservation publication.
-        let fd = self.entries.add(FileSlot::Reserved).ok()?;
-        self.changed();
-        Some(fd)
-    }
-
-    fn install_reserved(
-        &mut self,
-        fd: usize,
-        descriptor: FileDescriptor,
-    ) -> Result<(), FileDescriptor> {
-        let Some(slot @ FileSlot::Reserved) = self.entries.get_mut(fd) else {
-            return Err(descriptor);
-        };
-        *slot = FileSlot::installed(descriptor);
-        self.changed();
-        Ok(())
-    }
-
-    fn release_reserved(&mut self, fd: usize) {
-        assert!(
-            self.is_reserved(fd),
-            "releasing an unreserved file descriptor"
-        );
-        self.entries.remove(fd);
-        self.changed();
-    }
-}
-
-impl Clone for FileTable {
-    fn clone(&self) -> Self {
-        let mut entries = FlattenObjects::new();
-        // Fork and unshare copy open file descriptions, not installations.
-        // The private copy neither inherits reservations nor shares tokens.
-        for fd in self.ids() {
-            let slot = FileSlot::installed(self.get(fd).expect("installed file iterator").clone());
-            assert!(entries.add_at(fd, slot).is_ok());
-        }
-        Self {
-            entries,
-            generation: Arc::new(AtomicUsize::new(self.generation.load(Ordering::Acquire))),
-        }
-    }
-}
-
-impl Default for FileTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 const FILE_LOOKUP_CACHE_SLOTS: usize = 2;
 
 struct FileLookupCacheEntry {
@@ -599,6 +458,7 @@ impl FileLookupCache {
 pub(crate) struct FileTableScope {
     table: Arc<RawSpinRwLock<FileTable>>,
     generation: Arc<AtomicUsize>,
+    task_owners: Arc<()>,
     cache: UnsafeCell<FileLookupCache>,
 }
 
@@ -610,73 +470,63 @@ unsafe impl Sync for FileTableScope {}
 unsafe impl Send for FileTableScope {}
 
 impl FileTableScope {
-    fn new() -> Self {
-        let table = Arc::new(RawSpinRwLock::new(FileTable::new()));
-        let generation = table.read().generation();
+    #[cfg(all(test, axtest))]
+    pub(crate) fn try_new() -> StarryResult<Self> {
+        Self::try_from_table(FileTable::try_new()?)
+    }
+
+    pub(crate) fn try_from_table(table: FileTable) -> StarryResult<Self> {
+        let generation = table.generation();
+        let table = try_thread_arc(RawSpinRwLock::new(table)).map_err(|_| StarryError::NoMemory)?;
+        let task_owners = try_thread_arc(()).map_err(|_| StarryError::NoMemory)?;
+        Ok(Self { table, generation, task_owners, cache: UnsafeCell::new(FileLookupCache::new()) })
+    }
+
+    /// Adds one more task owner to this table's installation group.
+    pub(crate) fn share(&self) -> Self {
         Self {
-            table,
-            generation,
+            table: Arc::clone(&self.table),
+            generation: Arc::clone(&self.generation),
+            task_owners: Arc::clone(&self.task_owners),
             cache: UnsafeCell::new(FileLookupCache::new()),
         }
     }
 
-    fn from_table(table: Arc<RawSpinRwLock<FileTable>>) -> Self {
-        let generation = table.read().generation();
-        Self {
-            table,
-            generation,
-            cache: UnsafeCell::new(FileLookupCache::new()),
-        }
+    /// Returns a temporary table handle that does not count as an installed
+    /// task owner.
+    pub(crate) fn table(&self) -> Arc<RawSpinRwLock<FileTable>> {
+        Arc::clone(&self.table)
+    }
+
+    fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.task_owners) > 1
+    }
+
+    fn shared_table(&self) -> Option<Arc<RawSpinRwLock<FileTable>>> {
+        self.is_shared().then(|| Arc::clone(&self.table))
+    }
+
+    fn into_last_owner_table(self) -> Option<Arc<RawSpinRwLock<FileTable>>> {
+        Arc::into_inner(self.task_owners).map(|()| self.table)
     }
 
     /// Samples the file and the lifetime of its current installation together.
     /// The token owns no file and is discarded on close or replacement.
-    pub(crate) fn proc_descriptor(&self, fd: usize) -> Option<(Arc<dyn FileLike>, Arc<()>)> {
-        {
-            let table = self.table.read();
-            let FileSlot::Installed {
-                descriptor,
-                proc_identity,
-            } = table.entries.get(fd)?
-            else {
-                return None;
-            };
-            if let Some(identity) = proc_identity {
-                return Some((descriptor.inner.clone(), identity.clone()));
-            }
-        }
-        // Allocate before taking the raw table lock, then sample the slot again.
-        let new_identity = Arc::new(());
-        let mut table = self.table.write();
-        let FileSlot::Installed {
-            descriptor,
-            proc_identity,
-        } = table.entries.get_mut(fd)?
-        else {
-            return None;
-        };
-        let identity = proc_identity.get_or_insert_with(|| new_identity.clone());
-        Some((descriptor.inner.clone(), identity.clone()))
+    #[cfg(all(test, axtest))]
+    pub(crate) fn proc_descriptor(&self, fd: usize) -> Option<ProcFdInstallation> {
+        sample_proc_descriptor(&self.table, fd)
     }
 
     /// Pins the file only if `fd` in this table still has the sampled installation.
     /// The comparison and reference acquisition share one read guard; no file
     /// operation or allocation takes place while it is held.
+    #[cfg(all(test, axtest))]
     pub(crate) fn pin_proc_descriptor(
         &self,
         fd: usize,
         installation: &Weak<()>,
     ) -> Option<Arc<dyn FileLike>> {
-        let table = self.table.read();
-        match table.entries.get(fd)? {
-            FileSlot::Installed {
-                descriptor,
-                proc_identity: Some(current),
-            } if core::ptr::eq(installation.as_ptr(), Arc::as_ptr(current)) => {
-                Some(descriptor.inner.clone())
-            }
-            _ => None,
-        }
+        pin_proc_descriptor(&self.table, fd, installation)
     }
 
     fn lookup(&self, fd: c_int) -> StarryResult<Arc<dyn FileLike>> {
@@ -717,23 +567,94 @@ impl FileTableScope {
     }
 }
 
-impl Clone for FileTableScope {
-    fn clone(&self) -> Self {
-        Self {
-            table: Arc::clone(&self.table),
-            generation: Arc::clone(&self.generation),
-            cache: UnsafeCell::new(FileLookupCache::new()),
+/// Samples the installed file and the lifetime of its current installation.
+///
+/// The installation identity is allocated outside the raw table lock and
+/// published only while the sampled slot is still installed. Later samples of
+/// the same installation reuse the recorded identity, while a copied table
+/// starts without identities and creates fresh ones on demand.
+pub(crate) fn sample_proc_descriptor(
+    table: &Arc<RawSpinRwLock<FileTable>>,
+    fd: usize,
+) -> Option<ProcFdInstallation> {
+    {
+        let guard = table.read();
+        let (file, identity) = guard.proc_descriptor_snapshot(fd)?;
+        if let Some(identity) = identity {
+            return Some((file, identity));
         }
+    }
+    let new_identity = try_thread_arc(()).ok()?;
+    let mut guard = table.write();
+    guard.install_proc_identity(fd, &new_identity)
+}
+
+/// Pins the installed file only if `fd` in `table` still has the sampled
+/// installation. The comparison and reference acquisition share one read
+/// guard; no file operation or allocation takes place while it is held.
+pub(crate) fn pin_proc_descriptor(
+    table: &Arc<RawSpinRwLock<FileTable>>,
+    fd: usize,
+    installation: &Weak<()>,
+) -> Option<Arc<dyn FileLike>> {
+    table.read().pin_proc_descriptor(fd, installation)
+}
+
+pub(crate) fn prepare_child_file_table(share: bool) -> StarryResult<FileTableScope> {
+    if share {
+        return FD_TABLE.with(|scope| {
+            Ok(scope
+                .as_ref()
+                .expect("live task has no fd table")
+                .share())
+        });
+    }
+    let source = current_fd_table();
+    FileTableScope::try_from_table(clone_file_table(&source)?)
+}
+
+pub(crate) fn prepare_private_file_table(
+    exclude: Option<(usize, usize)>,
+) -> StarryResult<Option<FileTableScope>> {
+    let shared = FD_TABLE.with(|scope| {
+        scope
+            .as_ref()
+            .expect("live task has no fd table")
+            .shared_table()
+    });
+    let Some(shared) = shared else {
+        return Ok(None);
+    };
+    Ok(Some(FileTableScope::try_from_table(
+        clone_file_table_excluding(&shared, exclude)?,
+    )?))
+}
+
+/// Installs `replacement` as the current task's fd-table owner and returns the
+/// retired owner so the caller can release it outside the scope mutation guard.
+pub(crate) fn replace_current_file_table(
+    thread: &Thread,
+    replacement: FileTableScope,
+) -> Option<FileTableScope> {
+    thread.with_current_scope_mut(|scope| FD_TABLE.scope_mut(scope).replace(replacement))
+}
+
+pub(crate) fn release_file_table_scope(scope: FileTableScope) {
+    let Some(table) = scope.into_last_owner_table() else {
+        return;
+    };
+    let detached = table.write().take_storage();
+    for descriptor in detached.into_installed_descriptors() {
+        release_locks_on_close(descriptor);
     }
 }
 
-pub(crate) fn new_file_table_scope(table: Arc<RawSpinRwLock<FileTable>>) -> FileTableScope {
-    FileTableScope::from_table(table)
-}
-
 /// Copies an fd table into a private scope and binds its cache to the copy.
-pub(crate) fn clone_file_table_scope(table: &Arc<RawSpinRwLock<FileTable>>) -> FileTableScope {
-    FileTableScope::from_table(Arc::new(RawSpinRwLock::new(table.read().clone())))
+#[cfg(all(test, axtest))]
+pub(crate) fn clone_file_table_scope(
+    table: &Arc<RawSpinRwLock<FileTable>>,
+) -> StarryResult<FileTableScope> {
+    FileTableScope::try_from_table(clone_file_table(table)?)
 }
 
 impl Deref for FileTableScope {
@@ -752,7 +673,7 @@ impl DerefMut for FileTableScope {
 
 scope_local::scope_local! {
     /// The current file descriptor table and its task-local lookup cache.
-    pub static FD_TABLE: FileTableScope = FileTableScope::new();
+    pub(crate) static FD_TABLE: Option<FileTableScope> = None;
 }
 
 /// Returns an owned reference to the file table of the active scope.
@@ -760,7 +681,7 @@ scope_local::scope_local! {
 /// The CPU pin is released after cloning the `Arc`, before callers acquire the
 /// table lock or run descriptor destructors.
 pub fn current_fd_table() -> Arc<RawSpinRwLock<FileTable>> {
-    FD_TABLE.clone_current().table
+    FD_TABLE.with(|scope| scope.as_ref().expect("file descriptor table already released").table.clone())
 }
 
 #[cfg(all(test, axtest))]
@@ -780,17 +701,7 @@ impl FileDescriptorReservation {
             .proc_data
             .rlimit_current(RLIMIT_NOFILE);
         let table = current_fd_table();
-        let fd = {
-            let mut slots = table.write();
-            let fd = slots.reserve().ok_or(StarryError::TooManyOpenFiles)?;
-            // The bitmap chooses the lowest free number. Keep FIFO's fd-number
-            // limit without allocating a separate reservation under the raw lock.
-            if fd as u64 >= limit {
-                slots.release_reserved(fd);
-                return Err(StarryError::TooManyOpenFiles);
-            }
-            fd
-        };
+        let fd = table::reserve_in_range(&table, 0, limit as usize)?;
         Ok(Self {
             table,
             fd: Some(fd),
@@ -850,13 +761,7 @@ impl PreparedFileDescriptor {
     }
 
     fn reserve_in(table: Arc<RawSpinRwLock<FileTable>>, max_entries: usize) -> StarryResult<Self> {
-        let fd = {
-            let mut table = table.write();
-            if table.count() >= max_entries {
-                return Err(StarryError::TooManyOpenFiles);
-            }
-            table.reserve().ok_or(StarryError::TooManyOpenFiles)?
-        };
+        let fd = table::reserve_in_range(&table, 0, max_entries)?;
         Ok(Self {
             table,
             fd,
@@ -952,7 +857,7 @@ pub(crate) fn prepare_file_pair(
 
 /// Get a file-like object by `fd`.
 pub fn get_file_like(fd: c_int) -> StarryResult<Arc<dyn FileLike>> {
-    FD_TABLE.with(|fd_table| fd_table.lookup(fd))
+    FD_TABLE.with(|fd_table| fd_table.as_ref().expect("file descriptor table already released").lookup(fd))
 }
 
 /// Returns true iff `fd` was opened with `O_PATH`.
@@ -974,16 +879,13 @@ pub fn add_file_like(f: Arc<dyn FileLike>, cloexec: bool) -> crate::StarryResult
         .proc_data
         .rlimit_current(RLIMIT_NOFILE);
     let fd_table = current_fd_table();
-    let mut table = fd_table.write();
-    if table.count() as u64 >= max_nofile {
-        return Err(StarryError::TooManyOpenFiles);
-    }
-    let fd = FileDescriptor { inner: f, cloexec };
-    let added = table.add(fd);
-    // A rejected descriptor may be the last reference to a newly built file
-    // whose destructor can sleep; drop it after releasing the table lock.
-    drop(table);
-    Ok(added.map_err(|_| StarryError::TooManyOpenFiles)? as c_int)
+    let fd = table::insert_in_range(
+        &fd_table,
+        0,
+        max_nofile.min(crate::task::NR_OPEN as u64) as usize,
+        FileDescriptor { inner: f, cloexec },
+    )?;
+    Ok(fd as c_int)
 }
 
 /// Close a file by `fd`.
@@ -1002,9 +904,10 @@ fn fd_tables_contain_file(file: &Arc<dyn FileLike>) -> bool {
         if task.state() == ThreadState::Exited {
             return false;
         }
-        let thread = task.as_thread();
-        let scoped_fd_table = thread.clone_scope_item(&FD_TABLE);
-        let table = scoped_fd_table.read();
+        let Some(table) = task.as_thread().fd_table() else {
+            return false;
+        };
+        let table = table.read();
         table
             .ids()
             .any(|id| table.get(id).is_some_and(|fd| Arc::ptr_eq(&fd.inner, file)))
@@ -1062,44 +965,26 @@ pub fn release_locks_on_close(fd: FileDescriptor) {
     }
 }
 
-/// Close all descriptors in the current thread's fd table when it is the last
-/// table sharer.
+/// Detaches this task's fd-table owner and closes its descriptors when the
+/// task was the last owner of the table.
 ///
 /// This must be called whenever a thread exits because `unshare(CLONE_FILES)`
 /// can give one thread a private table. Shared tables are left intact until the
-/// final thread or process using them exits.
+/// final thread or process using them exits. Tasks that never installed a
+/// table have nothing to release.
 pub fn close_all_fds() {
-    // Acquire the write lock before checking strong_count. The clone(CLONE_FILES)
-    // path in syscall/task/clone.rs also acquires FD_TABLE.read() before cloning
-    // the Arc, creating a shared synchronization boundary. This ensures:
-    // - If close_all_fds acquires the write lock first, clone blocks on read lock
-    //   until we release, so strong_count cannot change during our check.
-    // - If clone holds the read lock first, we block on write lock, and by the
-    //   time we proceed strong_count already reflects the clone.
-    let fd_table = current_fd_table();
-    let mut table = fd_table.write();
-
-    // CLONE_FILES may share the same fd table across multiple tasks/processes.
-    // In that case, an exiting sharer must not clear the whole table, or other
-    // live sharers (including the parent) will lose stdout/stderr unexpectedly.
-    // One reference belongs to the scope slot and one is our pinned snapshot.
-    if Arc::strong_count(&fd_table) > 2 {
+    // Detach the owner from the task scope first: an exiting task must expose
+    // no attached table, and only the remaining owners decide whether the
+    // shared table still has live sharers. Descriptor destruction runs after
+    // the scope mutation guard is released because close-time callbacks walk
+    // every task's fd table.
+    let owner = current_user_task()
+        .as_thread()
+        .with_current_scope_mut(|scope| FD_TABLE.scope_mut(scope).take());
+    let Some(owner) = owner else {
         return;
-    }
-
-    let ids: alloc::vec::Vec<usize> = table.ids().collect();
-    let mut removed = alloc::vec::Vec::with_capacity(ids.len());
-    for id in ids {
-        match table.remove(id) {
-            Some(fd) => removed.push(fd),
-            None => warn!("close_all_fds: fd {id} disappeared during close sweep"),
-        }
-    }
-    drop(table);
-
-    for fd in removed {
-        release_locks_on_close(fd);
-    }
+    };
+    release_file_table_scope(owner);
 }
 
 pub fn add_stdio(fd_table: &mut FileTable) -> StarryResult<()> {
@@ -1146,7 +1031,7 @@ fn prepared_descriptor_stays_hidden_until_install_for_test() -> bool {
         }
     }
 
-    let table = Arc::new(RawSpinRwLock::new(FileTable::new()));
+    let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().expect("file table allocation failed")));
     let prepared =
         PreparedFileDescriptor::prepare_in(table.clone(), || Ok(descriptor()), AX_FILE_LIMIT)
             .unwrap();
@@ -1159,7 +1044,7 @@ fn prepared_descriptor_stays_hidden_until_install_for_test() -> bool {
         return false;
     };
     let allocation_skipped_reservation = installed_fd != reserved_fd;
-    let cloned = table.read().clone();
+    let cloned = clone_file_table(&table).expect("cloned table allocation failed");
     let clone_excluded_reservation = cloned.get(reserved_fd).is_none()
         && cloned.get(installed_fd).is_some()
         && cloned.count() == 1;
@@ -1170,7 +1055,7 @@ fn prepared_descriptor_stays_hidden_until_install_for_test() -> bool {
     };
     let rollback_released_number = reused_fd == reserved_fd;
 
-    let install_table = Arc::new(RawSpinRwLock::new(FileTable::new()));
+    let install_table = Arc::new(RawSpinRwLock::new(FileTable::try_new().expect("file table allocation failed")));
     let prepared = PreparedFileDescriptor::prepare_in(
         install_table.clone(),
         || Ok(descriptor()),
@@ -1192,7 +1077,7 @@ fn prepared_descriptor_stays_hidden_until_install_for_test() -> bool {
 #[cfg(all(test, axtest))]
 fn stable_descriptor_lookup_avoids_repeated_read_lock_for_test() -> bool {
     let (read_end, _write_end) = Pipe::new();
-    let scope = FileTableScope::new();
+    let scope = FileTableScope::try_new().expect("file table scope allocation failed");
     assert!(
         scope
             .table
@@ -1214,7 +1099,7 @@ fn stable_descriptor_lookup_avoids_repeated_read_lock_for_test() -> bool {
 fn alternating_descriptor_lookup_avoids_cache_thrashing_for_test() -> bool {
     let (first_read, _first_write) = Pipe::new();
     let (second_read, _second_write) = Pipe::new();
-    let scope = FileTableScope::new();
+    let scope = FileTableScope::try_new().expect("file table scope allocation failed");
     assert!(
         scope
             .table
@@ -1246,7 +1131,7 @@ fn alternating_descriptor_lookup_avoids_cache_thrashing_for_test() -> bool {
 
 #[cfg(all(test, axtest))]
 fn descriptor_lookup_invalidates_after_reuse_for_test() -> bool {
-    let scope = FileTableScope::new();
+    let scope = FileTableScope::try_new().expect("file table scope allocation failed");
     let (first_read, _first_write) = Pipe::new();
     let (second_read, _second_write) = Pipe::new();
     assert!(
@@ -1280,7 +1165,7 @@ fn descriptor_lookup_invalidates_after_reuse_for_test() -> bool {
 
 #[cfg(all(test, axtest))]
 fn cloned_table_scope_invalidates_after_fd_reuse_for_test() -> bool {
-    let parent = FileTableScope::new();
+    let parent = FileTableScope::try_new().expect("file table scope allocation failed");
     let (parent_read, _parent_write) = Pipe::new();
     assert!(
         parent
@@ -1293,7 +1178,7 @@ fn cloned_table_scope_invalidates_after_fd_reuse_for_test() -> bool {
             .is_ok()
     );
 
-    let child = clone_file_table_scope(&parent.table);
+    let child = clone_file_table_scope(&parent.table).expect("cloned table scope allocation failed");
     let first = child.lookup(0).ok();
     assert!(child.table.write().remove(0).is_some());
     let (child_read, _child_write) = Pipe::new();
@@ -1321,7 +1206,7 @@ mod tests {
     fn proc_installation_identity_follows_the_table_not_the_file() {
         use super::*;
 
-        let original = FileTableScope::new();
+        let original = FileTableScope::try_new().expect("file table scope allocation failed");
         let (read_end, _write_end) = Pipe::new();
         let descriptor = FileDescriptor {
             inner: Arc::new(read_end),
@@ -1333,7 +1218,7 @@ mod tests {
         let (_, duplicate_token) = original.proc_descriptor(duplicate).unwrap();
         assert!(!Arc::ptr_eq(&token, &duplicate_token));
 
-        let shared = original.clone();
+        let shared = original.share();
         original.write().set_cloexec(fd, true).unwrap();
         let (_, shared_token) = shared.proc_descriptor(fd).unwrap();
         assert!(Arc::ptr_eq(&token, &shared_token));
@@ -1342,7 +1227,7 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&file, &pinned));
 
-        let copied = clone_file_table_scope(&original);
+        let copied = clone_file_table_scope(&original).expect("cloned table scope allocation failed");
         let (copied_file, copied_token) = copied.proc_descriptor(fd).unwrap();
         assert!(Arc::ptr_eq(&file, &copied_file));
         assert!(!Arc::ptr_eq(&token, &copied_token));
@@ -1357,7 +1242,7 @@ mod tests {
     #[axtest::axtest]
     fn descriptor_reservation_precedes_fallible_file_creation() {
         use super::*;
-        let table = Arc::new(RawSpinRwLock::new(FileTable::new()));
+        let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().expect("file table allocation failed")));
         let result = PreparedFileDescriptor::prepare_in(
             table.clone(),
             || {
@@ -1377,7 +1262,10 @@ mod tests {
             0,
             "failed creation must release its reservation"
         );
-        assert_eq!(table.write().reserve(), Some(0));
+        assert_eq!(
+            table::reserve_in_range(&table, 0, crate::task::NR_OPEN).unwrap(),
+            0
+        );
         let result = PreparedFileDescriptor::prepare_in(
             table.clone(),
             || panic!("fd exhaustion must precede file allocation"),

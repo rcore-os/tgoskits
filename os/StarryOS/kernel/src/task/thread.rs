@@ -24,7 +24,10 @@ use super::{
     user_memory_access::{UserMemoryAccessDepth, UserMemoryAccessGuard},
     wait_on_pollset,
 };
-use crate::sync::{Mutex, PreemptIrqSaveGuard, RawSpinLock};
+use crate::{
+    file::{FD_TABLE, FileTable, FileTableScope},
+    sync::{Mutex, PreemptIrqSaveGuard, RawSpinLock, RawSpinRwLock},
+};
 
 const KRETPROBE_STACK_CAPACITY: usize = 16;
 const SYSCALL_WORK_SECCOMP: u32 = 1 << 0;
@@ -60,9 +63,12 @@ struct ThreadScope {
 }
 
 // SAFETY: immutable active-task and remote reads may overlap because every
-// scope-local payload is `Sync`. `access` serializes every remote read with the
-// only mutable path, while that current-task mutation also disables local IRQs
-// and preemption so no active-scope access can overlap it on the owner CPU.
+// scope-local payload is `Sync`. `access` serializes every remote read with
+// both mutation paths. `with_current_mut` additionally disables local IRQs
+// and preemption, excluding active-scope accesses on the owner CPU.
+// `install_staged_file_table` is only reachable through the staged start token:
+// its safe wrapper verifies New while retaining activation authority. Such a
+// task cannot be active on any CPU while this mutation runs.
 unsafe impl Sync for ThreadScope {}
 
 impl ThreadScope {
@@ -92,11 +98,23 @@ impl ThreadScope {
         }
     }
 
-    fn clone_item<T>(&self, item: &LocalItem<T>) -> T
-    where
-        T: Clone + Send + Sync + 'static,
-    {
-        self.map_item(item, Clone::clone)
+    /// Installs a prepared fd-table owner while its scheduler task is staged.
+    ///
+    /// # Safety
+    ///
+    /// The caller must retain the unique staged start token and ensure the
+    /// scheduler task remains New and cannot be activated until this method
+    /// returns. The caller must also install the owner before attaching the
+    /// PID task, as required by the clone publication sequence.
+    unsafe fn install_staged_file_table(&self, owner: FileTableScope) {
+        let _access = self.access.lock();
+        // SAFETY: staged tasks are New and cannot access their active scope;
+        // `access` excludes every remote scope reader while this slot is
+        // checked and written.
+        let scope = unsafe { &mut *self.scope.get() };
+        let mut fd_table = FD_TABLE.scope_mut(scope);
+        assert!(fd_table.is_none(), "staged fd table installed twice");
+        *fd_table = Some(owner);
     }
 
     fn map_item<T, R>(&self, item: &LocalItem<T>, read: impl FnOnce(&T) -> R) -> R
@@ -104,8 +122,8 @@ impl ThreadScope {
         T: Send + Sync + 'static,
     {
         let _access = self.access.lock();
-        // SAFETY: the PI mutex serializes this immutable view with the only
-        // mutable path. An on-CPU task may concurrently read the same `Sync`
+        // SAFETY: the PI mutex serializes this immutable view with both
+        // mutation paths. An on-CPU task may concurrently read the same `Sync`
         // payload through its active scope.
         read(&item.scope(unsafe { &*self.scope.get() }))
     }
@@ -474,15 +492,31 @@ impl Thread {
         self.scope.with_current_mut(f)
     }
 
-    /// Clones one owned scope-local value under task-context serialization.
+    /// Returns a temporary snapshot of this thread's file descriptor table
+    /// without counting as an installed task owner.
+    pub(crate) fn fd_table(&self) -> Option<Arc<RawSpinRwLock<FileTable>>> {
+        self.scope
+            .map_item(&FD_TABLE, |owner| owner.as_ref().map(FileTableScope::table))
+    }
+
+    /// Installs a prepared file-table owner while the staged task cannot run.
     ///
-    /// The scope lease and writer gate are released before the returned owner
-    /// can acquire any lock it contains.
-    pub(crate) fn clone_scope_item<T>(&self, item: &LocalItem<T>) -> T
-    where
-        T: Clone + Send + Sync + 'static,
-    {
-        self.scope.clone_item(item)
+    /// # Safety
+    ///
+    /// The caller must retain the unique staged start token and ensure the
+    /// scheduler task is still New and cannot be activated until this call
+    /// returns. The clone publication sequence must call this before PID-task
+    /// attachment.
+    pub(super) unsafe fn install_staged_file_table(&self, owner: FileTableScope) {
+        let identity = self.pid_identity();
+        assert!(
+            identity.runtime_task_is_reserved(),
+            "staged file table installation must precede PID task attachment"
+        );
+        // SAFETY: the caller holds the staged activation token and guarantees
+        // that the task remains New. The publisher attaches the task only on
+        // return. No PID lock is held while acquiring the scope mutex.
+        unsafe { self.scope.install_staged_file_table(owner) };
     }
 
     pub(crate) fn fs_context(&self) -> Option<Arc<ax_block::os::sync::Mutex<ax_fs_ng::FsContext>>> {

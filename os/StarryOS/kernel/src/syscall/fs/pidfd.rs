@@ -10,7 +10,7 @@ use starry_signal::{SignalInfo, Signo};
 
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{FD_TABLE, FileLike, PidFd, add_file_like, current_fd_table},
+    file::{FileLike, PidFd, add_file_like, current_fd_table},
     mm::VmPtr,
     syscall::signal::{
         check_kill_permission_identity, parse_signo, send_signal_to_process_group_checked,
@@ -188,11 +188,11 @@ pub fn sys_pidfd_getfd(
             .process_identity()
             .live_task()
             .ok_or(StarryError::NoSuchProcess)?;
-        task.as_thread()
-            .clone_scope_item(&FD_TABLE)
-            .read()
-            .get(target_fd as usize)
-            .cloned()
+        let fd_table = task
+            .as_thread()
+            .fd_table()
+            .ok_or(StarryError::NoSuchProcess)?;
+        fd_table.read().get(target_fd as usize).cloned()
     };
     fd_entry
         .ok_or(StarryError::BadFileDescriptor)
