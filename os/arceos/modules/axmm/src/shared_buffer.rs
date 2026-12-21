@@ -120,7 +120,7 @@ impl SharedBuffer {
             CpuMemoryType::WriteBack => {
                 let owner = global_allocator()
                     .allocate_pages(request)
-                    .map_err(|_| MmError::NoMemory)?;
+                    .map_err(crate::error::map_alloc_error)?;
                 // SAFETY: no address has escaped the fresh WB allocation.
                 unsafe { Self::from_fresh_pages(owner, len) }
             }

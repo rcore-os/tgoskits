@@ -37,6 +37,7 @@ use ax_sync::RawSpinLock;
 
 use crate::{
     MmError, MmResult, NonCacheablePages,
+    error::map_alloc_error,
     dma_memory::ConversionError,
     nc_extent::{ExtentClaim, NonCacheableExtent, shape_admits, validate_request},
     nc_provider::{NonCacheableMemoryCapability, non_cacheable_capability},
@@ -900,19 +901,6 @@ fn account_logical_run(usage: ax_alloc::UsageKind, pages: NonZeroUsize) {
 
 fn release_logical_run(usage: ax_alloc::UsageKind, pages: NonZeroUsize) {
     global_allocator().release_logical(usage, pages.get() * PAGE_SIZE_4K);
-}
-
-/// Maps a page-allocator failure onto this module's error type.
-fn map_alloc_error(error: AllocError) -> MmError {
-    match error {
-        // The backend is unavailable or exhausted: another window may still have
-        // memory for this transfer.
-        AllocError::NoMemory | AllocError::NotInitialized => MmError::NoMemory,
-        // The request itself is unrepresentable, such as a block order above the
-        // backend's maximum.
-        AllocError::InvalidParam => MmError::InvalidInput("page request"),
-        _ => MmError::BadState("page allocator"),
-    }
 }
 
 #[cfg(test)]
