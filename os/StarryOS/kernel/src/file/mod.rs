@@ -2002,10 +2002,10 @@ mod tests {
     }
 
     #[axtest::axtest]
-    fn sparse_high_fd_range_close_allocates_nothing() {
+    fn sparse_high_fd_range_closes_outside_table_lock() {
         use super::*;
 
-        run_with_file_table("sparse-range-close-audit", || {
+        run_with_file_table("sparse-range-close", || {
             let table = current_fd_table();
             ensure_fd_capacity(&table, 2047).unwrap();
             let file = CloseCounter::new();
@@ -2027,13 +2027,25 @@ mod tests {
                 }
             }
 
-            let audit = ax_alloc::alloc_audit::AllocAuditScope::enter();
-            close_installed_range(&table, 0, 2047);
-            let allocations = audit.finish();
-
-            assert_eq!(
-                allocations, 0,
-                "closing a sparse high range must not allocate"
+            // The allocation audit belongs to the locked detach batch, not
+            // the close callback, which runs in ordinary task context.
+            table::drain_installed_range(
+                &table,
+                0,
+                2047,
+                |_| true,
+                |descriptor| {
+                    assert!(
+                        table.try_write().is_some(),
+                        "range close must release its table guard before the callback"
+                    );
+                    assert!(
+                        ax_std::os::arceos::task::thread::current::validate_blocking_context()
+                            .is_ok(),
+                        "the callback must run outside an IRQ-off audit scope"
+                    );
+                    release_locks_on_close(descriptor);
+                },
             );
             assert_eq!(table.read().count(), 0);
             assert_eq!(file.closes(), 3);
@@ -2047,22 +2059,37 @@ mod tests {
         run_with_file_table("detached-slot-identity", || {
             let table = current_fd_table();
             let file = CloseCounter::new();
-            assert!(table.write().add(descriptor(&file, false)).is_ok());
+            let sparse_fd = 1500;
+            ensure_fd_capacity(&table, sparse_fd).unwrap();
+            assert!(
+                table
+                    .write()
+                    .add_at(sparse_fd, descriptor(&file, false))
+                    .is_ok()
+            );
             let identity = Arc::new(());
-            assert!(table.write().install_proc_identity(0, &identity).is_some());
+            assert!(
+                table
+                    .write()
+                    .install_proc_identity(sparse_fd, &identity)
+                    .is_some()
+            );
             // The slot now holds the only strong reference to the identity.
             drop(identity);
 
-            // close: the audited window ends before the detached slot is
-            // dropped, so releasing a slot must neither allocate nor free the
-            // identity under the raw table lock.
+            // Audit only the range-close batch under the table lock. The
+            // detached slot and its identity must leave the IRQ-off window.
+            let mut guard = table.write();
             let audit = ax_alloc::alloc_audit::AllocAuditScope::enter();
-            let removed = table.write().remove(0);
+            let (step, removed) = guard.detach_next_in_range(1024, 2047, &|_| true);
             let counts = audit.finish_counts();
-            assert_eq!(counts.allocations, 0, "removing a slot must not allocate");
+            drop(guard);
+            assert!(matches!(step, table::RangeStep::Found(fd) if fd == sparse_fd));
+            let removed = removed.expect("range close must detach the selected slot");
+            assert_eq!(counts.allocations, 0, "the detach batch must not allocate");
             assert_eq!(
                 counts.deallocations, 0,
-                "removing a slot must not destroy its /proc identity under the table lock"
+                "the detach batch must not destroy its /proc identity under the table lock"
             );
             let (detached, identity) = removed.into_parts();
             assert!(
@@ -2078,10 +2105,16 @@ mod tests {
             let identity = Arc::new(());
             assert!(table.write().install_proc_identity(1, &identity).is_some());
             drop(identity);
+            let mut guard = table.write();
             let audit = ax_alloc::alloc_audit::AllocAuditScope::enter();
-            let displaced = table.write().replace_installed(0, 1, false).unwrap();
+            let displaced = guard.replace_installed(0, 1, false);
             let counts = audit.finish_counts();
-            assert_eq!(counts.allocations, 0, "dup3 must not allocate under the lock");
+            drop(guard);
+            let displaced = displaced.unwrap();
+            assert_eq!(
+                counts.allocations, 0,
+                "dup3 must not allocate under the lock"
+            );
             assert_eq!(
                 counts.deallocations, 0,
                 "dup3 must not destroy the displaced /proc identity under the lock"

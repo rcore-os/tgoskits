@@ -737,6 +737,26 @@ impl FileTable {
         tests::record_range_batch(batch_started, words_scanned, slots_visited);
         step
     }
+
+    /// Runs one bounded close scan and returns ownership of the detached slot,
+    /// including its installation identity, to the caller for unlocked cleanup.
+    pub(super) fn detach_next_in_range(
+        &mut self,
+        cursor: usize,
+        last: usize,
+        should_close: &impl Fn(&FileDescriptor) -> bool,
+    ) -> (RangeStep, Option<DetachedSlot>) {
+        let mut detached = None;
+        let step = self.walk_installed_range(cursor, last, |table, fd| {
+            if table.get(fd).is_some_and(should_close) {
+                detached = Some(table.remove(fd));
+                WalkControl::Stop
+            } else {
+                WalkControl::Continue
+            }
+        });
+        (step, detached)
+    }
 }
 
 /// Outcome of one table attempt run under the raw table write guard.
@@ -997,18 +1017,9 @@ pub(crate) fn drain_installed_range(
 ) {
     let mut cursor = first;
     loop {
-        let mut detached: Option<DetachedSlot> = None;
-        let step = {
-            let mut guard = table.write();
-            guard.walk_installed_range(cursor, last, |table, fd| {
-                if table.get(fd).is_some_and(&should_close) {
-                    detached = Some(table.remove(fd));
-                    WalkControl::Stop
-                } else {
-                    WalkControl::Continue
-                }
-            })
-        };
+        let (step, detached) = table
+            .write()
+            .detach_next_in_range(cursor, last, &should_close);
         // The detached slot carries the `/proc` identity token out of the raw
         // table lock: destroying it runs outside the guard.
         let selected = detached.and_then(DetachedSlot::into_descriptor);
