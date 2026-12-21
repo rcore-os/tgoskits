@@ -522,6 +522,87 @@ mod candidate_tests {
         }
     }
 
+    #[test]
+    fn two_uploads_need_two_display_slots_without_partial_admission() {
+        use core::num::NonZeroUsize;
+
+        use dma_api::DmaDirection;
+
+        use super::super::{
+            super::{GuestAccess, GuestBacking},
+            DISPLAY_LEASE_LIMIT,
+        };
+
+        let mut pool =
+            DmaAccessPool::new(crate::test_dma::test_dma().unwrap(), DISPLAY_LEASE_LIMIT).unwrap();
+        let allocate = |pool: &DmaAccessPool| {
+            pool.allocate_mapping(NonZeroUsize::MIN, 1, DmaDirection::ToDevice)
+                .unwrap()
+        };
+        let mut filler = alloc::vec::Vec::new();
+        for _ in 1..DISPLAY_LEASE_LIMIT.get() {
+            filler.push(
+                pool.begin_access(&allocate(&pool), DmaDirection::ToDevice)
+                    .unwrap(),
+            );
+        }
+        let (primary, cursor) = (allocate(&pool), allocate(&pool));
+        let with_backing = |id, mapping| Resource {
+            backing: Some(GuestBacking {
+                mapping,
+                access: GuestAccess::Commands(None),
+            }),
+            ..resource(id)
+        };
+        let resources = BTreeMap::from([
+            (1, with_backing(1, primary.clone())),
+            (2, with_backing(2, cursor.clone())),
+        ]);
+        let rect = crate::Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let step = |resource_id| Step::Upload {
+            resource: u64::from(resource_id),
+            byte_len: 1,
+            control: DisplayControl::Transfer2d {
+                rect,
+                offset: 0,
+                resource_id,
+            },
+        };
+        let plan = Plan {
+            index: 0,
+            lanes: PRIMARY | CURSOR,
+            target: engine().scanout(0),
+            commands: VecDeque::from([step(1), step(2)]),
+            uploads: [Some(1), Some(2)],
+            new_use: false,
+            new_cursor_use: false,
+        };
+        assert!(matches!(
+            plan.reserve_uploads(&resources, &mut pool),
+            Err(DisplayError::Busy)
+        ));
+        assert!(primary.with_cpu_bytes(|_| ()).is_ok());
+        assert!(cursor.with_cpu_bytes(|_| ()).is_ok());
+
+        // SAFETY: These reservations never published any addresses or commands.
+        unsafe { pool.retire_after_stop(&filler.pop().unwrap()) }.unwrap();
+        let uploads = plan.reserve_uploads(&resources, &mut pool).unwrap();
+        assert_eq!(pool.records().len(), DISPLAY_LEASE_LIMIT.get());
+        for lease in uploads.into_iter().flatten() {
+            // SAFETY: The plan was not executed.
+            unsafe { lease.retire(&mut pool) }.unwrap();
+        }
+        for lease in filler {
+            // SAFETY: No filler was ever published.
+            unsafe { pool.retire_after_stop(&lease) }.unwrap();
+        }
+    }
+
     fn layout() -> ImageLayout {
         ImageLayout {
             size: Size {

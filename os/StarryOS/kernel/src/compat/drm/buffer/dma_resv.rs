@@ -10,7 +10,8 @@ use ax_task::sync::MutexGuard;
 
 use crate::compat::drm::{
     runtime::{
-        config::{EINVAL, ENOMEM, ETIME, MAX_SCHEDULE_TIMEOUT},
+        clock,
+        config::{CONFIG_HZ, EINVAL, ENOMEM, ETIME, MAX_SCHEDULE_TIMEOUT},
         types::{DmaFence, Mutex},
     },
     sync::{
@@ -22,7 +23,7 @@ use crate::compat::drm::{
     },
 };
 
-struct ReservedFence {
+pub(in crate::compat::drm) struct ReservedFence {
     fence: *mut DmaFence,
     usage: u32,
 }
@@ -65,6 +66,21 @@ impl DmaResv {
     /// # Safety
     /// The caller retains an initialized fence throughout this call.
     pub unsafe fn add(&self, fence: *mut DmaFence, usage: u32) -> Result<(), i32> {
+        // SAFETY: The caller retains the input throughout the insertion.
+        drop(unsafe { self.replace_or_add(fence, usage) }?);
+        Ok(())
+    }
+
+    /// Like `add`, but lets a caller defer releasing a replaced fence until
+    /// after its device lock is dropped.
+    ///
+    /// # Safety
+    /// The caller retains an initialized fence throughout this call.
+    pub(in crate::compat::drm) unsafe fn replace_or_add(
+        &self,
+        fence: *mut DmaFence,
+        usage: u32,
+    ) -> Result<Option<ReservedFence>, i32> {
         if fence.is_null() {
             return Err(-EINVAL);
         }
@@ -90,8 +106,7 @@ impl DmaResv {
                 None
             }
         };
-        drop(old);
-        Ok(())
+        Ok(old)
     }
 
     fn snapshot(&self, usage: u32) -> Result<Snapshot, i32> {
@@ -113,15 +128,35 @@ impl DmaResv {
 
     /// Wait for the set of dependencies visible at the start of CPU access.
     pub fn wait(&self, usage: u32) -> Result<(), i32> {
+        if self.wait_timeout(usage, MAX_SCHEDULE_TIMEOUT as i64)? {
+            Ok(())
+        } else {
+            Err(-ETIME)
+        }
+    }
+
+    /// Test or wait on one stable snapshot. Zero ticks tests every required
+    /// fence without blocking. A positive timeout is shared across the whole
+    /// snapshot, rather than reset for each dependency.
+    pub(in crate::compat::drm) fn wait_timeout(&self, usage: u32, ticks: i64) -> Result<bool, i32> {
         let snapshot = self.snapshot(usage)?;
+        let deadline = (0 < ticks && ticks < MAX_SCHEDULE_TIMEOUT as i64).then(|| {
+            u128::from(clock::now_ns())
+                + (ticks as u128 * 1_000_000_000).div_ceil(u128::from(CONFIG_HZ))
+        });
         for &fence in &snapshot.0 {
+            let remaining = deadline.map_or(ticks, |end| {
+                let ns = end.saturating_sub(u128::from(clock::now_ns()));
+                (ns * u128::from(CONFIG_HZ)).div_ceil(1_000_000_000) as i64
+            });
             // SAFETY: Each fence stays referenced throughout the interruptible wait.
-            let left = unsafe { dma_fence_wait_timeout(fence, true, MAX_SCHEDULE_TIMEOUT as i64) };
-            if left <= 0 {
-                return Err(if left == 0 { -ETIME } else { left as i32 });
+            match unsafe { dma_fence_wait_timeout(fence, true, remaining) } {
+                0 => return Ok(false),
+                left if left < 0 => return Err(left as i32),
+                _ => {}
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Return one owned reference covering every selected dependency.

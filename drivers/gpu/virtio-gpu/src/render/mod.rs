@@ -340,9 +340,10 @@ pub trait RenderDevice: DriverGeneric {
     /// returns the unmodified request for retry. Acceptance closes the handle.
     ///
     /// # Safety
-    /// End all render, context, CPU and display uses first. If a blob has a
-    /// host mapping, pass its exact reservation and never reuse that slot
-    /// before the returned ownership is reclaimed or device stop is confirmed.
+    /// Stop issuing new work and end context, CPU and display uses first.
+    /// The device owner waits for render commands it has already accepted.
+    /// If a blob has a host mapping, pass its exact reservation and never
+    /// reuse that slot before ownership is reclaimed or device stop is confirmed.
     unsafe fn release_buffer(
         &mut self,
         request: ResourceTeardownRequest,
@@ -361,7 +362,8 @@ pub trait RenderDevice: DriverGeneric {
     /// caller with no other service path still observes its own fenced
     /// submissions complete.
     ///
-    /// `DeviceLost` ends every outstanding completion for this device.
+    /// `DeviceLost` ends every outstanding completion only after confirmed
+    /// DMA stop. With an unconfirmed stop, outstanding tickets stay pending.
     fn completion_status(&mut self, completion: Completion) -> Result<CompletionStatus, GpuError>;
 
     /// Take the single independently movable IRQ endpoint, if present.
@@ -499,7 +501,11 @@ pub trait VirtGpuRender {
     /// Creates a blob resource in `context`, optionally attaching `backing`.
     ///
     /// When `initial_commands` is nonempty, the backend submits it before
-    /// creating the blob. Context, backing, and command requirements depend on
+    /// creating the blob. It writes its accepted ticket to `initial_completion`
+    /// even if blob creation subsequently fails. The caller must prepare its
+    /// completion dependencies before this call. `initial_completion` is
+    /// `None` when no initial command was accepted.
+    /// Context, backing, and command requirements depend on
     /// the memory class in `desc`. Guest-backed blobs remain device-accessible
     /// between commands, so conflicting sequential use of their backing
     /// by other devices is not supported while the blob exists. Host-only
@@ -511,11 +517,15 @@ pub trait VirtGpuRender {
         desc: BlobDescriptor,
         backing: Option<DmaMapping>,
         initial_commands: &[u8],
+        initial_completion: &mut Option<Completion>,
     ) -> Result<BufferHandle, GpuError>;
     /// Attaches `resource` to `context` for use by that context's commands.
     ///
     /// Returns `Busy` if the resource is already attached, or `InvalidHandle`
-    /// for an unknown or stale handle.
+    /// for an unknown or stale handle. Ordinary 2D upload resources and
+    /// multiple guest-backed views of the same access gate in one context
+    /// are unsupported. Compatible mappings can still be used in separate
+    /// contexts in sequence.
     fn attach_resource(
         &mut self,
         context: ContextHandle,
@@ -524,6 +534,7 @@ pub trait VirtGpuRender {
     /// Detaches `resource` from `context`.
     ///
     /// Returns `InvalidHandle` when the pair is not currently attached.
+    /// Success confirms the attachment was removed by the device.
     fn detach_resource(
         &mut self,
         context: ContextHandle,

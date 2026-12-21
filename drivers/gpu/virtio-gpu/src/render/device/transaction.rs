@@ -34,7 +34,9 @@ mod image;
 mod plan;
 
 const DISPLAY_TIMEOUT_NS: u64 = 5_000_000_000;
-// Keep the display upload service bounded independently of render resources.
+// This bounds upload leases, not transactions: a primary upload and a cursor
+// upload in the same commit reserve two slots. Admission returns Busy if the
+// whole commit cannot fit, without leaving a partial reservation.
 pub(super) const DISPLAY_LEASE_LIMIT: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 const PRIMARY: u8 = 1;
 const CURSOR: u8 = 2;

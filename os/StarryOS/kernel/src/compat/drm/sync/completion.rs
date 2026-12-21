@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 //! One-shot completion shared by all observers of a display commit.
 
-use core::{sync::atomic::{AtomicU8, Ordering}, time::Duration};
+use core::sync::atomic::{AtomicU8, Ordering};
+#[cfg(any(not(test), axtest))]
+use core::time::Duration;
 
+#[cfg(any(not(test), axtest))]
 use ax_task::sync::WaitQueue;
 
 use crate::compat::drm::runtime::{
@@ -10,6 +13,8 @@ use crate::compat::drm::runtime::{
     config::{CONFIG_HZ, ERESTARTSYS, MAX_SCHEDULE_TIMEOUT},
     signal,
 };
+#[cfg(all(test, not(axtest)))]
+use crate::compat::drm::test_support::{host_wait_timeout_until, host_wake_all};
 
 const PENDING: u8 = 0;
 const WAITING: u8 = 1;
@@ -19,6 +24,7 @@ const NS_PER_TICK: u64 = 1_000_000_000 / CONFIG_HZ as u64;
 pub struct Completion {
     state: AtomicU8,
     /// Waiters belong to this completion, not to the DRM subsystem.
+    #[cfg(any(not(test), axtest))]
     waiters: WaitQueue,
 }
 
@@ -68,6 +74,7 @@ impl Completion {
     pub const fn new() -> Self {
         Self {
             state: AtomicU8::new(PENDING),
+            #[cfg(any(not(test), axtest))]
             waiters: WaitQueue::new(),
         }
     }
@@ -76,7 +83,10 @@ impl Completion {
         // Most commits finish before anyone waits. Avoid broadcasting to
         // unrelated DRM waiters unless an observer registered interest.
         if self.state.swap(DONE, Ordering::Release) == WAITING {
+            #[cfg(any(not(test), axtest))]
             self.waiters.notify_all();
+            #[cfg(all(test, not(axtest)))]
+            host_wake_all();
         }
     }
 
@@ -136,12 +146,18 @@ impl Completion {
             } else {
                 remaining
             };
-            let timeout = timeout.map(Duration::from_nanos);
-            if let Some(timeout) = timeout {
-                self.waiters.wait_timeout_until(timeout, || self.is_done() || interrupted());
-            } else {
-                self.waiters.wait_until(|| self.is_done() || interrupted());
+            let ready = || self.is_done() || interrupted();
+            #[cfg(any(not(test), axtest))]
+            {
+                if let Some(timeout) = timeout {
+                    self.waiters
+                        .wait_timeout_until(Duration::from_nanos(timeout), ready);
+                } else {
+                    self.waiters.wait_until(ready);
+                }
             }
+            #[cfg(all(test, not(axtest)))]
+            host_wait_timeout_until(timeout, &ready);
         }
     }
 }

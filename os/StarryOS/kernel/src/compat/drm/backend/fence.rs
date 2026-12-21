@@ -50,12 +50,12 @@ const NEG_EIO: i32 = -crate::compat::drm::runtime::config::EIO;
 struct RdifFence {
     base: DmaFence,
     lock: Spinlock,
-    completion: Completion,
 }
 
 #[repr(C)]
 struct PendingFence<Owner> {
     fence: *mut DmaFence,
+    completion: Completion,
     next: *mut Self,
     owner: Owner,
     keepalive_object: *mut DrmGemObject,
@@ -185,6 +185,7 @@ static COMPLETIONS: LazyInit<CompletionQueue> = LazyInit::new();
 // Capture the generation before inspecting the queues. A submission between
 // the inspection and parking must make the predicate true immediately.
 static PUMP_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(not(test), axtest))]
 static PUMP_WAKE: ax_task::sync::WaitQueue = ax_task::sync::WaitQueue::new();
 
 /// Poll cadence of the completion pump while fenced work is in flight. The
@@ -257,131 +258,90 @@ pub(crate) fn on_gpu_completion() {
     schedule_completion_worker();
 }
 
-pub(crate) fn new_completion(render: &RenderSession, completion: Completion) -> Option<FenceRef> {
-    let fence = new_completion_with_owners(
-        render,
-        completion,
-        ptr::null_mut(),
-        ptr::null_mut(),
-        ptr::null_mut(),
-        ptr::null_mut(),
-    );
-    // SAFETY: The constructor transfers its initial reference or returns null.
-    unsafe { FenceRef::from_owned(fence) }
+/// Fence and queue storage reserved before a render command can reach hardware.
+pub(super) struct PreparedRenderFence {
+    fence: FenceRef,
+    node: *mut PendingFence<RenderSession>,
 }
 
-/// Create a completion fence whose pending queue item owns `keepalive_object`
-/// and `event` until RDIF has reached a terminal completion state. The caller
-/// transfers one GEM reference for pending completions.
-fn new_completion_with_owners(
-    render: &RenderSession,
-    completion: Completion,
-    keepalive_object: *mut DrmGemObject,
-    keepalive_framebuffer: *mut DrmFramebuffer,
-    event_crtc: *mut DrmCrtc,
-    event: *mut DrmPendingVblankEvent,
-) -> *mut DmaFence {
-    if !COMPLETIONS.is_inited() {
-        if let Completion::Pending(_) = completion {
-            let result = wait_for_completion(render, completion);
-            if result.is_err() {
-                log::debug!("RDIF completion failed while the fence worker was unavailable");
-            }
-            // SAFETY: Pending ownership was transferred by the caller; the
-            // synchronous wait reached a terminal RDIF completion state.
-            unsafe {
-                drm_gem_object_put(keepalive_object);
-                drm_framebuffer_put(keepalive_framebuffer);
-                send_event(event_crtc, event);
-            }
+impl PreparedRenderFence {
+    pub(super) fn new() -> Result<Self, i32> {
+        use crate::compat::drm::runtime::config::{ENODEV, ENOMEM};
+
+        if COMPLETIONS.get().is_none() {
+            return Err(-ENODEV);
         }
-        return ptr::null_mut();
-    }
-    let fence = allocate_fence(completion);
-    if fence.is_null() {
-        if let Completion::Pending(_) = completion {
-            // Do not let an OOM path report a pending operation complete.
-            // The caller still owns its original resources while we wait.
-            let result = wait_for_completion(render, completion);
-            if result.is_err() {
-                log::debug!("RDIF completion failed while allocating a dma-fence");
-            }
-            // SAFETY: Pending ownership was transferred by the caller; the
-            // synchronous wait reached a terminal RDIF completion state.
-            unsafe {
-                drm_gem_object_put(keepalive_object);
-                drm_framebuffer_put(keepalive_framebuffer);
-                send_event(event_crtc, event);
-            }
+        // SAFETY: The constructor returns an owned reference or null.
+        let fence = unsafe { FenceRef::from_owned(allocate_fence()) }.ok_or(-ENOMEM)?;
+        let node = kmalloc(size_of::<PendingFence<RenderSession>>(), GFP_KERNEL)
+            .cast::<PendingFence<RenderSession>>();
+        if node.is_null() {
+            return Err(-ENOMEM);
         }
-        return ptr::null_mut();
+        Ok(Self { fence, node })
     }
-    match completion {
-        // SAFETY: 'fence' was initialized above and is a valid DmaFence; signaling it marks it completed and notifies waiters.
-        Completion::Complete => unsafe { dma_fence_signal(fence) },
-        Completion::Pending(_) => {
-            let queue = COMPLETIONS.get().expect("completion queue initialized");
-            // Allocate the queue node before taking the spin lock: DRM's
-            // allocator may sleep on memory pressure.
-            let node = kmalloc(size_of::<PendingFence<RenderSession>>(), GFP_KERNEL)
-                .cast::<PendingFence<RenderSession>>();
-            if node.is_null() {
-                // Falling back to an immediate signal here lets both a
-                // userspace fence and object destruction outrun real device
-                // use. Wait synchronously, then publish only the terminal
-                // completion status.
-                let result = wait_for_completion(render, completion);
-                // SAFETY: 'fence' is a valid, live DmaFence initialized above. 'keepalive_object', 'keepalive_framebuffer',
-                // 'event_crtc', and 'event' are caller-provided references whose ownership is consumed here following synchronous terminal completion.
-                unsafe {
-                    if result.is_err() {
-                        dma_fence_set_error(fence, NEG_EIO);
-                    }
-                    send_event(event_crtc, event);
-                    drm_gem_object_put(keepalive_object);
-                    drm_framebuffer_put(keepalive_framebuffer);
-                    dma_fence_signal(fence);
-                }
-                return fence;
-            }
-            // The work queue owns this extra reference until it observes the
-            // RDIF completion and signals the shared fence.
-            // SAFETY: `fence` was initialized above and this path still holds
-            // its creation reference.
-            unsafe { dma_fence_get(fence) };
-            // SAFETY: 'node' was allocated with size_of::<PendingFence>() and checked non-null, properly aligned,
-            // and writable. It is populated and transferred into queue.pending under its spinlock.
+
+    pub(super) fn fence(&self) -> &FenceRef {
+        &self.fence
+    }
+
+    /// Call outside the GPU and reservation locks. Publishing the already
+    /// allocated node cannot fail, even if a later ioctl step failed.
+    pub(super) fn finish(mut self, render: &RenderSession, completion: Completion) -> FenceRef {
+        let node = core::mem::replace(&mut self.node, ptr::null_mut());
+        let fence = self.fence.as_ptr();
+        if completion == Completion::Complete {
+            // SAFETY: No asynchronous work belongs to the fence.
             unsafe {
-                ptr::write(
-                    node,
-                    PendingFence {
-                        fence,
-                        next: ptr::null_mut(),
-                        owner: render.clone(),
-                        keepalive_object,
-                        keepalive_framebuffer,
-                        event_crtc,
-                        event,
-                    },
-                );
-                queue.pending.lock().push(node);
+                dma_fence_signal(fence);
+                kfree(node.cast::<c_void>());
             }
+        } else {
+            let queue = COMPLETIONS.get().expect("prepared render completion queue");
+            // SAFETY: We own the reservation and node. The completion queue
+            // takes one additional reference while waiting for this ticket.
+            unsafe {
+                dma_fence_get(fence);
+                node.write(PendingFence {
+                    fence,
+                    completion,
+                    next: ptr::null_mut(),
+                    owner: render.clone(),
+                    keepalive_object: ptr::null_mut(),
+                    keepalive_framebuffer: ptr::null_mut(),
+                    event_crtc: ptr::null_mut(),
+                    event: ptr::null_mut(),
+                });
+            }
+            queue.pending.lock().push(node);
             schedule_completion_worker();
         }
+        self.fence.clone()
     }
-    fence
 }
 
-fn allocate_fence(completion: Completion) -> *mut DmaFence {
+impl Drop for PreparedRenderFence {
+    fn drop(&mut self) {
+        if !self.node.is_null() {
+            // SAFETY: No work was accepted against this unused node. The
+            // reservation may already reference the fence, so resolve it.
+            unsafe {
+                resolve_rejected_fence(self.fence.as_ptr());
+                kfree(self.node.cast::<c_void>());
+            }
+        }
+    }
+}
+
+fn allocate_fence() -> *mut DmaFence {
     let allocation = kmalloc(size_of::<RdifFence>(), GFP_KERNEL).cast::<RdifFence>();
     if allocation.is_null() {
         return ptr::null_mut();
     }
     // SAFETY: The DRM allocation has the required size/alignment. Initialize
-    // the external lock and immutable completion token before dma_fence_init.
+    // the external lock before dma_fence_init.
     unsafe {
         ptr::addr_of_mut!((*allocation).lock).write(Spinlock::new());
-        ptr::addr_of_mut!((*allocation).completion).write(completion);
         dma_fence_init(
             ptr::addr_of_mut!((*allocation).base),
             ptr::addr_of!(FENCE_OPS),
@@ -531,7 +491,7 @@ fn reserve_owners(
         return Err(-crate::compat::drm::runtime::config::ENOMEM);
     }
     let fence = if fence_required {
-        let fence = allocate_fence(Completion::Complete);
+        let fence = allocate_fence();
         if fence.is_null() {
             // SAFETY: the node was allocated above and never published.
             unsafe { kfree(node.cast::<c_void>()) };
@@ -578,12 +538,12 @@ fn attach_read_fence(obj: *mut DrmGemObject, fence: *mut DmaFence) -> Result<(),
     if status == 0 { Ok(()) } else { Err(status) }
 }
 
-/// Resolve a read fence this owner attached for a request that was never
-/// accepted. The request claimed no scanout use, so the fence is reported
-/// broken instead of pretending the replaced read ended.
+/// Resolve a staged fence for a request that was never accepted. An observer
+/// that retained it during admission must see a terminal error, not a
+/// permanently unsignaled fence.
 ///
 /// # Safety
-/// `fence` must be the live fence this reservation attached.
+/// The caller must own a live fence reserved for work that was not accepted.
 unsafe fn resolve_rejected_fence(fence: *mut DmaFence) {
     // SAFETY: the caller owns the reservation's creation reference.
     unsafe {
@@ -624,7 +584,10 @@ fn schedule_completion_worker() {
     // queue_work is safe to call from the notifier's short callback context.
     unsafe { queue_work(queue.work.get()) };
     PUMP_GENERATION.fetch_add(1, Ordering::Release);
+    #[cfg(any(not(test), axtest))]
     PUMP_WAKE.notify_all();
+    #[cfg(all(test, not(axtest)))]
+    crate::compat::drm::test_support::host_wake_all();
 }
 
 /// Poll every queued completion token once and return how many reached a
@@ -822,7 +785,14 @@ fn completion_pump() {
             poll = PUMP_ACTIVE_POLL;
             PUMP_IDLE_POLL
         };
-        PUMP_WAKE.wait_timeout_until(timeout, || PUMP_GENERATION.load(Ordering::Acquire) != seen);
+        let changed = || PUMP_GENERATION.load(Ordering::Acquire) != seen;
+        #[cfg(any(not(test), axtest))]
+        PUMP_WAKE.wait_timeout_until(timeout, changed);
+        #[cfg(all(test, not(axtest)))]
+        crate::compat::drm::test_support::host_wait_timeout_until(
+            Some(timeout.as_nanos() as u64),
+            &changed,
+        );
     }
 }
 
@@ -854,7 +824,7 @@ fn poll_completions<Owner>(
         // SAFETY: This detached list exclusively owns each node and its fence.
         let (next, fence, completion) = unsafe {
             let fence = (*node).fence;
-            ((*node).next, fence, (*fence.cast::<RdifFence>()).completion)
+            ((*node).next, fence, (*node).completion)
         };
         // SAFETY: The detached node owns its registration throughout the query.
         let terminal = match status(unsafe { &(*node).owner }, completion) {
@@ -884,33 +854,6 @@ fn poll_completions<Owner>(
         node = next;
     }
     confirmed
-}
-
-fn wait_for_completion(render: &RenderSession, completion: Completion) -> Result<(), GpuError> {
-    let Completion::Pending(_) = completion else {
-        return Ok(());
-    };
-    let mut last_retry_error = None;
-    loop {
-        match render.wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT) {
-            Ok(()) => return Ok(()),
-            Err(GpuError::TimedOut) => continue,
-            // RDIF explicitly guarantees that DeviceLost stops all device
-            // access. Other query/transport errors are not such a guarantee;
-            // keep the GEM pin and event pending rather than report completion
-            // while hardware might still reference the backing.
-            Err(error @ GpuError::DeviceLost) => return Err(error),
-            Err(error) => {
-                if last_retry_error != Some(error) {
-                    log::debug!("retrying RDIF completion wait after {error}");
-                    last_retry_error = Some(error);
-                }
-                if crate::compat::drm::runtime::worker::sleep_ns(1_000_000).is_err() {
-                    crate::compat::drm::runtime::worker::yield_now();
-                }
-            }
-        }
-    }
 }
 
 /// # Safety
@@ -969,7 +912,7 @@ mod tests {
             for (index, object) in objects.iter_mut().enumerate() {
                 crate::compat::drm::runtime::memory::kref_init(ptr::addr_of_mut!(object.refcount));
                 drm_gem_object_get(object);
-                let fence = allocate_fence(Completion::Pending(NonZeroU64::new(1).unwrap()));
+                let fence = allocate_fence();
                 assert!(!fence.is_null());
                 fences[index] = dma_fence_get(fence);
                 let node = kmalloc(size_of::<PendingFence<usize>>(), GFP_KERNEL)
@@ -979,6 +922,7 @@ mod tests {
                     fence,
                     next: ptr::null_mut(),
                     owner: index,
+                    completion: Completion::Pending(NonZeroU64::new(index as u64 + 1).unwrap()),
                     keepalive_object: object,
                     keepalive_framebuffer: ptr::null_mut(),
                     event_crtc: ptr::null_mut(),

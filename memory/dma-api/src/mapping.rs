@@ -392,6 +392,12 @@ impl DmaMapping {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Whether these mappings coordinate access through the same storage
+    /// gate. This does not compare address ranges or grant access.
+    pub fn shares_access_gate(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0.gate, &other.0.gate)
+    }
+
     /// Reserves the gate for one new access epoch in `direction`.
     pub(crate) fn reserve_access(
         &self,

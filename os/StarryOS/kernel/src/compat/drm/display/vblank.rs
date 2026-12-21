@@ -19,18 +19,16 @@
 // header, as the GT ports do; per-block SAFETY prose is not repeated.
 
 use alloc::string::String;
-
-use ax_task::{
-    sync::irq::{IrqWaitCell, IrqWorkerWaiter},
-    thread::current::current_thread_handle,
-};
-
 use core::{
     ffi::c_void,
     mem::{offset_of, size_of},
     sync::atomic::{AtomicI32, AtomicI64, AtomicU32, Ordering},
 };
 
+use ax_task::{
+    sync::irq::{IrqWaitCell, IrqWorkerWaiter},
+    thread::current::current_thread_handle,
+};
 use linux_drm_uapi::{
     uapi_drm_consts::{DRM_EVENT_CRTC_SEQUENCE, DRM_EVENT_FLIP_COMPLETE, DRM_EVENT_VBLANK},
     uapi_drm_types::{
@@ -875,7 +873,7 @@ pub unsafe extern "C" fn drm_dev_has_vblank(dev: *const DrmDevice) -> bool {
 /// publishes its count before the waiter checks it. Shared wakeups are hints.
 fn wait_for_vblank(
     armed: &core::sync::atomic::AtomicBool,
-    waiters: &ax_task::sync::WaitQueue,
+    _waiters: &ax_task::sync::WaitQueue,
     timeout_ns: u64,
     ready: impl Fn() -> bool,
 ) -> bool {
@@ -883,17 +881,21 @@ fn wait_for_vblank(
         armed.store(true, Ordering::Release);
         ready()
     };
-    !waiters.wait_timeout_until(core::time::Duration::from_nanos(timeout_ns), condition)
+    #[cfg(any(not(test), axtest))]
+    return !_waiters.wait_timeout_until(core::time::Duration::from_nanos(timeout_ns), condition);
+    #[cfg(all(test, not(axtest)))]
+    {
+        !crate::compat::drm::test_support::host_wait_timeout_until(Some(timeout_ns), &condition)
+    }
 }
 
-fn notify_vblank(
-    armed: &core::sync::atomic::AtomicBool,
-    event: &IrqWaitCell,
-) {
+fn notify_vblank(armed: &core::sync::atomic::AtomicBool, event: &IrqWaitCell) {
     if armed.swap(false, Ordering::AcqRel) {
         // This is safe in hard IRQ context: only the fixed worker registration
         // is touched; task wait nodes are not traversed here.
         event.notify();
+        #[cfg(all(test, not(axtest)))]
+        crate::compat::drm::test_support::host_wake_all();
     }
 }
 
@@ -903,9 +905,12 @@ pub(crate) unsafe fn wait_for_next_vblank(crtc: *mut DrmCrtc, last: u64) -> bool
     // SAFETY: The vblank reference retains the CRTC and its counter throughout the wait.
     unsafe {
         let vblank = drm_crtc_vblank_crtc(crtc);
-        wait_for_vblank(&(*vblank).wait_armed, &(*vblank).waiters, 1_000_000_000, || {
-            drm_crtc_vblank_count(crtc) != last
-        })
+        wait_for_vblank(
+            &(*vblank).wait_armed,
+            &(*vblank).waiters,
+            1_000_000_000,
+            || drm_crtc_vblank_count(crtc) != last,
+        )
     }
 }
 
@@ -1732,9 +1737,12 @@ pub unsafe extern "C" fn drm_wait_vblank_ioctl(
             if req_seq != seq {
                 // drm_dbg_core(...): dropped
                 let ready = || vblank_wait_ready(vblank, req_seq);
-                let completed = wait_for_vblank(&(*vblank).wait_armed, &(*vblank).waiters, 3_000_000_000, || {
-                    ready() || crate::compat::drm::runtime::signal::signal_pending_current()
-                });
+                let completed = wait_for_vblank(
+                    &(*vblank).wait_armed,
+                    &(*vblank).waiters,
+                    3_000_000_000,
+                    || ready() || crate::compat::drm::runtime::signal::signal_pending_current(),
+                );
                 ret = if ready() {
                     0
                 } else if completed {
@@ -2838,13 +2846,7 @@ mod irq_wait_tests {
     #[test]
     fn vblank_irq_cell_coalesces_without_task_wait_nodes() {
         let event = ax_task::sync::irq::IrqWaitCell::new();
-        assert_eq!(
-            event.notify(),
-            ax_task::sync::irq::IrqNotifyResult::Pending
-        );
-        assert_eq!(
-            event.notify(),
-            ax_task::sync::irq::IrqNotifyResult::Pending
-        );
+        assert_eq!(event.notify(), ax_task::sync::irq::IrqNotifyResult::Pending);
+        assert_eq!(event.notify(), ax_task::sync::irq::IrqNotifyResult::Pending);
     }
 }

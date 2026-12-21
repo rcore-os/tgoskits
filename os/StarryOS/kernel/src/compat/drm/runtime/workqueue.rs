@@ -8,11 +8,17 @@
 use alloc::{boxed::Box, string::String};
 use core::{
     fmt::Write as _,
+    ops::DerefMut,
     ptr,
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
+    time::Duration,
 };
 
+#[cfg(any(not(test), axtest))]
 use ax_task::sync::{RawSpinLock, WaitQueue};
+
+#[cfg(all(test, not(axtest)))]
+use crate::compat::drm::test_support::{host_wait_timeout_until, host_wake_all};
 
 const WORKER_UNINITIALIZED: u8 = 0;
 const WORKER_STARTING: u8 = 1;
@@ -132,14 +138,20 @@ impl WorkList {
 }
 // Queue pointers are accessed only while WORK_QUEUE is locked, and the caller
 // owns each work item through its dispatch lifetime.
-// SAFETY: `WorkList` contains intrusive pointers (`WorkItem`). It is `Send` because access
-// is strictly synchronized by `RawSpinLock<WorkList>` (`WORK_QUEUE`), and the list owns its head/tail pointers.
+// SAFETY: Access to the intrusive links is strictly synchronized by
+// `WORK_QUEUE`, and the list owns its head/tail pointers.
 unsafe impl Send for WorkList {}
 
+#[cfg(any(not(test), axtest))]
 static WORK_QUEUE: RawSpinLock<WorkList> = RawSpinLock::new(WorkList::new());
+#[cfg(all(test, not(axtest)))]
+static WORK_QUEUE: std::sync::Mutex<WorkList> = std::sync::Mutex::new(WorkList::new());
 /// Workqueue-owned wait source. No unrelated DRM object is woken when work
 /// state changes.
+#[cfg(any(not(test), axtest))]
 static WORK_WAITERS: WaitQueue = WaitQueue::new();
+#[cfg(all(test, not(axtest)))]
+static HOST_WORK_WAKE: AtomicUsize = AtomicUsize::new(0);
 static WORKER_STATE: AtomicU8 = AtomicU8::new(WORKER_UNINITIALIZED);
 static WORK_GENERATION: AtomicUsize = AtomicUsize::new(0);
 /// Items on the FIFO (pending, not yet running). Changed under `WORK_QUEUE`.
@@ -154,15 +166,55 @@ const STARVATION_GRACE_NS: u64 = 10_000_000;
 static NR_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static IDLE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
+fn lock_work_queue() -> impl DerefMut<Target = WorkList> {
+    #[cfg(any(not(test), axtest))]
+    {
+        WORK_QUEUE.lock_irqsave()
+    }
+    #[cfg(all(test, not(axtest)))]
+    {
+        // Host workers are std threads. Neither parking nor locking may
+        // enter the kernel scheduler or disable architectural interrupts.
+        WORK_QUEUE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn wake_work_waiters() {
+    #[cfg(any(not(test), axtest))]
+    WORK_WAITERS.notify_all();
+    #[cfg(all(test, not(axtest)))]
+    {
+        HOST_WORK_WAKE.fetch_add(1, Ordering::Release);
+        host_wake_all();
+    }
+}
+
+fn wait_work_timeout(timeout: Duration) -> bool {
+    #[cfg(any(not(test), axtest))]
+    {
+        WORK_WAITERS.wait_timeout(timeout)
+    }
+    #[cfg(all(test, not(axtest)))]
+    {
+        let seen = HOST_WORK_WAKE.load(Ordering::Acquire);
+        let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        host_wait_timeout_until(Some(timeout_ns), &|| {
+            HOST_WORK_WAKE.load(Ordering::Acquire) != seen
+        })
+    }
+}
+
 fn notify_workers() {
     WORK_GENERATION.fetch_add(1, Ordering::Release);
-    WORK_WAITERS.notify_all();
+    wake_work_waiters();
 }
 
 /// Wake the manager when work is queued and every worker is occupied.
 fn kick_manager_if_starved() {
     if QUEUED.load(Ordering::Acquire) != 0 && IDLE_WORKERS.load(Ordering::Acquire) == 0 {
-        WORK_WAITERS.notify_all();
+        wake_work_waiters();
     }
 }
 
@@ -233,7 +285,7 @@ pub fn init_workqueue_executor() -> Result<(), WorkqueueError> {
                     // Workers already spawned stay parked until a later
                     // initializer publishes READY.
                     WORKER_STATE.store(WORKER_UNINITIALIZED, Ordering::Release);
-                    WORK_WAITERS.notify_all();
+                    wake_work_waiters();
                     return Err(error);
                 }
                 WORKER_STATE.store(WORKER_READY, Ordering::Release);
@@ -255,7 +307,7 @@ pub fn init_workqueue_executor() -> Result<(), WorkqueueError> {
 /// through those operations. Only the executor may mutate the queue link.
 pub unsafe fn queue_work(work: *mut WorkItem) -> bool {
     {
-        let mut queue = WORK_QUEUE.lock_irqsave();
+        let mut queue = lock_work_queue();
         // SAFETY: The caller retains the initialized item through dispatch.
         if !unsafe { queue.push(work) } {
             return false;
@@ -268,13 +320,13 @@ pub unsafe fn queue_work(work: *mut WorkItem) -> bool {
 }
 
 fn has_runnable_work() -> bool {
-    let queue = WORK_QUEUE.lock_irqsave();
+    let queue = lock_work_queue();
     queue.runnable().is_some()
 }
 
 fn take_work(index: usize) -> *mut WorkItem {
     let taken = {
-        let mut queue = WORK_QUEUE.lock_irqsave();
+        let mut queue = lock_work_queue();
         let Some(work) = queue.take(index) else {
             return ptr::null_mut();
         };
@@ -286,8 +338,8 @@ fn take_work(index: usize) -> *mut WorkItem {
 }
 
 fn finish_work(index: usize, work: *mut WorkItem) {
-    WORK_QUEUE.lock_irqsave().finish(index, work);
-    WORK_WAITERS.notify_all();
+    lock_work_queue().finish(index, work);
+    wake_work_waiters();
     if QUEUED.load(Ordering::Acquire) != 0 {
         notify_workers();
     }
@@ -297,11 +349,14 @@ fn finish_work(index: usize, work: *mut WorkItem) {
 /// The caller keeps the item live across the check, even if its callback returns.
 unsafe fn work_busy(work: *mut WorkItem) -> bool {
     // SAFETY: The caller retains the item across the locked lookup.
-    unsafe { WORK_QUEUE.lock_irqsave().busy(work) }
+    unsafe { lock_work_queue().busy(work) }
 }
 
 fn wait_ready(condition: &dyn Fn() -> bool) -> bool {
+    #[cfg(any(not(test), axtest))]
     WORK_WAITERS.wait_until(condition);
+    #[cfg(all(test, not(axtest)))]
+    host_wait_timeout_until(None, condition);
     condition()
 }
 
@@ -359,7 +414,7 @@ fn workqueue_manager() {
         if !wait_ready(&starved) {
             continue;
         }
-        let _ = WORK_WAITERS.wait_timeout(core::time::Duration::from_nanos(STARVATION_GRACE_NS));
+        let _ = wait_work_timeout(Duration::from_nanos(STARVATION_GRACE_NS));
         if !starved() || !has_runnable_work() {
             continue;
         }
@@ -370,7 +425,7 @@ fn workqueue_manager() {
             ),
             Err(error) => {
                 log::warn!("workqueue: cannot add worker: {error:?}");
-                let _ = WORK_WAITERS.wait_timeout(core::time::Duration::from_secs(1));
+                let _ = wait_work_timeout(Duration::from_secs(1));
             }
         }
     }
@@ -386,7 +441,11 @@ pub unsafe fn flush_work(work: *mut WorkItem) {
     let finished = || !unsafe { work_busy(work) };
     let mut waited_s = 0u64;
     while !finished() {
-        if WORK_WAITERS.wait_timeout(core::time::Duration::from_secs(10)) {
+        #[cfg(any(not(test), axtest))]
+        let timed_out = wait_work_timeout(Duration::from_secs(10));
+        #[cfg(all(test, not(axtest)))]
+        let timed_out = host_wait_timeout_until(Some(10_000_000_000), &finished);
+        if timed_out {
             waited_s += 10;
             log::warn!(
                 "flush_work stalled {waited_s}s: work={work:p} queued={} idle={}/{}",

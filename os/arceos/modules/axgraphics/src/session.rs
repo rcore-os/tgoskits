@@ -108,9 +108,30 @@ impl RenderSession {
     /// Polls a token on this registration without requeuing its completion
     /// notifier. The completion worker uses this method to check its own work.
     pub fn completion_status(&self, completion: Completion) -> Result<CompletionStatus, GpuError> {
-        let result = self.access(|device| device.completion_status(completion));
+        let result = {
+            let mut runtime = self.owner.control.lock();
+            match runtime.boot_path {
+                // Closing admission is not a completion or DMA stop proof.
+                BootPath::Stopping => Ok(CompletionStatus::Pending),
+                BootPath::Stopped => Err(GpuError::DeviceLost),
+                _ => {
+                    service_pending_for_access(&self.owner, &mut runtime);
+                    let status = runtime
+                        .device
+                        .gpu()
+                        .ok_or(GpuError::NotAvailable)
+                        .and_then(|device| device.completion_status(completion));
+                    let drive_display = runtime.device.native_display_work_pending();
+                    drop(runtime);
+                    if drive_display && GPU_WORK_NOTIFY.is_inited() {
+                        kick_worker(&self.owner);
+                    }
+                    status
+                }
+            }
+        };
         self.owner.completion_wait.notify_all();
-        result?
+        result
     }
 
     fn access<R>(&self, access: impl FnOnce(&mut dyn RenderDevice) -> R) -> Result<R, GpuError> {
@@ -164,9 +185,10 @@ impl RenderSession {
     /// Retires a resource through this session's owner and completion worker.
     ///
     /// # Safety
-    /// The caller must have ended every render, display, context and CPU use
-    /// of `request.resource`, and must transfer any BAR reservation required
-    /// by the resource teardown contract.
+    /// The caller must have ended display, context and CPU uses and must not
+    /// start new render work for `request.resource`. The device owner waits
+    /// for its already accepted render work. Transfer any BAR reservation
+    /// required by the resource teardown contract.
     pub unsafe fn retire_buffer(&self, mut request: render::ResourceTeardownRequest) {
         loop {
             let mut runtime = self.owner.control.lock();

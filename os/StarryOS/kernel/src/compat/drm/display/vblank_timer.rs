@@ -9,15 +9,19 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+#[cfg(any(not(test), axtest))]
 use ax_task::sync::{RawSpinLock, WaitQueue};
 use spin::Once;
 
+#[cfg(any(not(test), axtest))]
+use crate::compat::drm::runtime::locks::NoPreempt;
 use crate::compat::drm::runtime::{
     clock,
     config::{EAGAIN, ENOMEM},
-    locks::NoPreempt,
     worker,
 };
+#[cfg(all(test, not(axtest)))]
+use crate::compat::drm::test_support::{host_wait_timeout_until, host_wake_all};
 
 type Callback = unsafe fn(*mut Timer) -> bool;
 
@@ -128,13 +132,40 @@ enum Dispatch {
     Run(*mut Timer, Callback),
 }
 
+#[cfg(any(not(test), axtest))]
 static QUEUE: RawSpinLock<Queue> = RawSpinLock::new(Queue::new());
+#[cfg(all(test, not(axtest)))]
+static QUEUE: std::sync::Mutex<Queue> = std::sync::Mutex::new(Queue::new());
+#[cfg(any(not(test), axtest))]
 static TIMER_WAITERS: WaitQueue = WaitQueue::new();
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
 
 fn locked<T>(f: impl FnOnce(&mut Queue) -> T) -> T {
+    #[cfg(any(not(test), axtest))]
     let mut queue = QUEUE.lock_irqsave();
+    #[cfg(all(test, not(axtest)))]
+    let mut queue = QUEUE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     f(&mut queue)
+}
+
+fn notify_timer_waiters() {
+    #[cfg(any(not(test), axtest))]
+    TIMER_WAITERS.notify_all();
+    #[cfg(all(test, not(axtest)))]
+    host_wake_all();
+}
+
+fn wait_timer_until(timeout_ns: Option<u64>, ready: impl Fn() -> bool) {
+    #[cfg(any(not(test), axtest))]
+    if let Some(timeout) = timeout_ns {
+        TIMER_WAITERS.wait_timeout_until(core::time::Duration::from_nanos(timeout), ready);
+    } else {
+        TIMER_WAITERS.wait_until(ready);
+    }
+    #[cfg(all(test, not(axtest)))]
+    host_wait_timeout_until(timeout_ns, &ready);
 }
 
 /// # Safety
@@ -153,7 +184,7 @@ pub(crate) unsafe fn arm(timer: *mut Timer, deadline: u64, interval: u64, callba
         }
     });
     GENERATION.fetch_add(1, Ordering::Release);
-    TIMER_WAITERS.notify_all();
+    notify_timer_waiters();
 }
 
 /// The callback may be waiting on a display lock held by the caller.
@@ -174,7 +205,7 @@ pub(crate) fn drain(timer: *mut Timer) {
         }
     });
     if running {
-        TIMER_WAITERS.wait_until(|| locked(|queue| queue.running != timer));
+        wait_timer_until(None, || locked(|queue| queue.running != timer));
     }
 }
 
@@ -207,23 +238,18 @@ fn worker() {
         match locked(|queue| queue.next(clock::now_ns())) {
             Dispatch::Sleep(deadline) => {
                 let timeout = deadline.map(|edge| edge.saturating_sub(clock::now_ns()));
-                if let Some(timeout) = timeout {
-                    TIMER_WAITERS.wait_timeout_until(core::time::Duration::from_nanos(timeout), || {
-                        GENERATION.load(Ordering::Acquire) != generation
-                    });
-                } else {
-                    TIMER_WAITERS.wait_until(|| GENERATION.load(Ordering::Acquire) != generation);
-                }
+                wait_timer_until(timeout, || GENERATION.load(Ordering::Acquire) != generation);
             }
             Dispatch::Run(timer, callback) => {
                 let repeat = {
+                    #[cfg(any(not(test), axtest))]
                     let _guard = NoPreempt::new();
                     // SAFETY: Dispatch recorded the active timer before unlocking.
                     // Teardown waits for finish and callbacks run without the queue lock.
                     unsafe { callback(timer) }
                 };
                 if locked(|queue| queue.finish(repeat)) {
-                    TIMER_WAITERS.notify_all();
+                    notify_timer_waiters();
                 }
             }
         }

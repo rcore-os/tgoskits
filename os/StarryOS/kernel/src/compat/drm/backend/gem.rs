@@ -7,7 +7,7 @@ use core::{ffi::c_void, num::NonZeroUsize, ptr};
 
 use ax_graphics::{
     MappableBacking, RenderSession,
-    render::{BufferDescriptor, BufferHandle, Completion, GpuError, PixelFormat, Resource3d},
+    render::{BufferDescriptor, BufferHandle, GpuError, PixelFormat, Resource3d},
 };
 use dma_api::{DeviceDma, DmaDirection, DmaMapping};
 use linux_drm_uapi::uapi_drm_mode_types::{DrmModeCreateDumb, DrmModeFbCmd2};
@@ -98,7 +98,6 @@ struct ObjectState {
     resource: Option<OwnedResource>,
     resource_3d: Option<Resource3d>,
     context: Option<ax_graphics::render::ContextHandle>,
-    last_completion: Option<Completion>,
     resource_id: u32,
     blob_mem: u32,
     blob_flags: u32,
@@ -119,7 +118,6 @@ impl ObjectState {
             resource: None,
             resource_3d: None,
             context: None,
-            last_completion: None,
             resource_id: 0,
             blob_mem: 0,
             blob_flags: 0,
@@ -603,19 +601,6 @@ pub(crate) fn virgl_resource_info(
         state.blob_mem,
         state.blob_flags,
     ))
-}
-
-pub(crate) fn record_completion(obj: *mut DrmGemObject, completion: Completion) {
-    // SAFETY: Callers retain the GEM reference returned by drm_gem_object_lookup.
-    if let Some(private) = unsafe { private_from_object(obj) } {
-        private.state.lock().last_completion = Some(completion);
-    }
-}
-
-pub(crate) fn last_completion(obj: *mut DrmGemObject) -> Option<Completion> {
-    // SAFETY: Callers retain the GEM reference returned by drm_gem_object_lookup.
-    let private = unsafe { private_from_object(obj) }?;
-    private.state.lock().last_completion
 }
 
 /// # Safety

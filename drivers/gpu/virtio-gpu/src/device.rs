@@ -893,22 +893,22 @@ impl<T: Transport> VirtIoGpu<T> {
             .map(|_| ())
     }
 
-    /// Detaches a resource from a rendering context. Fire-and-forget (Linux
-    /// `virtio_gpu_cmd_ctx_detach_resource` doesn't wait).
+    /// Detaches a resource from a rendering context and waits for its own
+    /// matching fenced success reply. Enqueue or drain alone does not prove
+    /// that the host removed the attachment.
     pub fn ctx_detach_resource(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Error> {
         self.require_virgl()?;
-        self.ctrl
-            .enqueue(
-                &mut self.transport,
-                &CmdCtxResource {
-                    header: CtrlHeader::with_type_and_ctx(Command::CTX_DETACH_RESOURCE, ctx_id),
-                    resource_id,
-                    _padding: 0,
-                },
-                None,
-                0,
-            )
-            .map(|_| ())
+        let wire = self.wire_fence()?;
+        let request = CmdCtxResource {
+            header: CtrlHeader::with_fence(Command::CTX_DETACH_RESOURCE, ctx_id, wire),
+            resource_id,
+            _padding: 0,
+        };
+        let token = self
+            .ctrl
+            .enqueue_tracked(&mut self.transport, &request, None)?;
+        self.next_wire_fence = wire + 1;
+        self.wait_display_resource(token)
     }
 
     /// Creates a 3D resource such as a texture, render target or buffer.

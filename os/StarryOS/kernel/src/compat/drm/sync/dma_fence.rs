@@ -9,10 +9,11 @@
 //! The symbols are exported once from this module so that drivers and the
 //! kernel side link the same definitions.
 
+#[cfg(any(not(test), axtest))]
+use core::time::Duration;
 use core::{
     ffi::{c_char, c_int, c_long, c_ulong, c_void},
     mem::{ManuallyDrop, offset_of},
-    time::Duration,
     ptr,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
@@ -22,8 +23,13 @@ use crate::compat::drm::runtime::{
     list::{init_list_head, list_add_tail, list_del_init, list_empty, list_splice_init},
     locks::{spin_lock_irqsave_raw, spin_unlock_irqrestore_raw},
     memory::{kfree, kref_init, kref_put, kzalloc_obj, refcount_inc_not_zero},
-    types::{DmaFence, DmaFenceCb, DmaFenceLock, DmaFenceOps, DmaFenceTimestamp, Kref, ListHead, Spinlock},
+    types::{
+        DmaFence, DmaFenceCb, DmaFenceLock, DmaFenceOps, DmaFenceTimestamp, Kref, ListHead,
+        Spinlock,
+    },
 };
+#[cfg(all(test, not(axtest)))]
+use crate::compat::drm::test_support::{host_wait_timeout_until, host_wake_all};
 
 /// Bit positions of `DmaFence::flags`, matching the layout drivers test directly.
 pub const DMA_FENCE_FLAG_INLINE_LOCK_BIT: u32 = 1;
@@ -40,10 +46,15 @@ static DRIVER_NAME_FALLBACK: &[u8] = b"dma-fence\0";
 static TIMELINE_NAME_FALLBACK: &[u8] = b"work\0";
 
 /// Wake every thread blocked on a fence condition after a signal transition.
-pub unsafe fn wake_dma_fence_waiters(fence: *mut DmaFence) {
+pub unsafe fn wake_dma_fence_waiters(_fence: *mut DmaFence) {
     // SAFETY: the caller has just published a terminal state for this live
     // fence, so its owner-specific queue can be notified.
-    unsafe { (*fence).waiters.notify_all() };
+    #[cfg(any(not(test), axtest))]
+    unsafe {
+        (*_fence).waiters.notify_all()
+    };
+    #[cfg(all(test, not(axtest)))]
+    host_wake_all();
 }
 
 /// Convert scheduler ticks to nanoseconds at the configured tick rate.
@@ -391,6 +402,7 @@ pub unsafe extern "C" fn dma_fence_default_wait(
         Some(ticks_to_nanos(timeout.max(0) as u64))
     };
     let ready = || done() || interrupted();
+    #[cfg(any(not(test), axtest))]
     let timed_out = if let Some(timeout_ns) = timeout_ns {
         unsafe {
             (*fence)
@@ -401,6 +413,8 @@ pub unsafe extern "C" fn dma_fence_default_wait(
         unsafe { (*fence).waiters.wait_until(ready) };
         false
     };
+    #[cfg(all(test, not(axtest)))]
+    let timed_out = host_wait_timeout_until(timeout_ns, &ready);
     if timed_out {
         return 0;
     }

@@ -25,9 +25,16 @@ use super::{
 };
 use crate::{
     compat::drm::{
-        buffer::{gem_mapping::GemPin, gem_types::DrmGemObject},
+        buffer::{
+            dma_resv::{DmaResv, ReservedFence},
+            gem_atomic_helper::DMA_RESV_USAGE_WRITE,
+            gem_mapping::GemPin,
+            gem_types::DrmGemObject,
+        },
         device::{private_for_open, private_from_device, private_from_file},
-        runtime::config::{EBUSY, EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE},
+        runtime::config::{
+            CONFIG_HZ, EBUSY, EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE,
+        },
         session::{descriptor::reserve_fd, device_types::DrmDevice, file_types::DrmFile},
         sync::fence::FenceRef,
     },
@@ -289,6 +296,103 @@ pub(super) fn with_virgl<T>(
         .map_err(gem::gpu_error_to_errno)
 }
 
+enum RenderDependencies<'a> {
+    Transfer(&'a GemPin, u32),
+    Context(&'a FilePrivate, &'a [(GemPin, BufferHandle)]),
+}
+
+/// Install a single completion on every GEM the command may use. The GPU
+/// owner lock stabilizes the actual attachment set until command admission;
+/// WAIT may see the unsignaled fence before admission but cannot miss it
+/// after the command has been accepted.
+fn submit_reserved<T>(
+    render: &RenderSession,
+    dependencies: RenderDependencies<'_>,
+    submit: impl FnOnce(&mut dyn VirtGpuRender, &mut Option<Completion>) -> Result<T, GpuError>,
+) -> Result<(T, FenceRef), i32> {
+    let prepared = fence::PreparedRenderFence::new()?;
+    let mut completion = None;
+    let mut replaced = Vec::<ReservedFence>::new();
+    let result = render
+        .with_device(|device| {
+            let virgl = device.render().ok_or(NEG_EOPNOTSUPP)?;
+            match dependencies {
+                RenderDependencies::Transfer(pin, usage) => {
+                    replaced.try_reserve_exact(1).map_err(|_| NEG_ENOMEM)?;
+                    // SAFETY: The lookup pin retains the object's reservation.
+                    let reservation = unsafe { (*pin.as_ptr()).resv.as_ref() }.ok_or(NEG_EINVAL)?;
+                    // SAFETY: The prepared fence retains its creation reference.
+                    if let Some(old) =
+                        unsafe { reservation.replace_or_add(prepared.fence().as_ptr(), usage) }?
+                    {
+                        replaced.push(old);
+                    }
+                }
+                RenderDependencies::Context(private, explicit) => {
+                    let mut targets = Vec::new();
+                    // Only a control-lock owner can publish or remove a device
+                    // attachment. A GEM open can grow the file vector but cannot
+                    // change this count. Allocate outside the file's spinlock.
+                    let count = private
+                        .state
+                        .lock()
+                        .attached
+                        .iter()
+                        .filter(|entry| entry.handle.is_some())
+                        .count();
+                    targets
+                        .try_reserve_exact(count.checked_add(explicit.len()).ok_or(NEG_ENOMEM)?)
+                        .map_err(|_| NEG_ENOMEM)?;
+                    targets.extend(
+                        private
+                            .state
+                            .lock()
+                            .attached
+                            .iter()
+                            .filter(|entry| entry.handle.is_some())
+                            .map(|entry| entry.object.as_ptr()),
+                    );
+                    targets.extend(explicit.iter().map(|(pin, _)| pin.as_ptr()));
+                    targets.sort_unstable();
+                    targets.dedup();
+                    replaced
+                        .try_reserve_exact(targets.len())
+                        .map_err(|_| NEG_ENOMEM)?;
+                    for object in targets {
+                        // SAFETY: File attachments are pinned under the device
+                        // lock and explicit objects have their own lookup pins.
+                        let reservation = unsafe { (*object).resv.as_ref() }.ok_or(NEG_EINVAL)?;
+                        // SAFETY: The prepared fence retains its creation reference.
+                        if let Some(old) = unsafe {
+                            reservation.replace_or_add(
+                                prepared.fence().as_ptr(),
+                                DMA_RESV_USAGE_WRITE as u32,
+                            )
+                        }? {
+                            replaced.push(old);
+                        }
+                    }
+                }
+            }
+            let result = submit(virgl, &mut completion);
+            // Even an error can leave an accepted blob initialization command.
+            virgl.ctrl_notify();
+            result.map_err(gem::gpu_error_to_errno)
+        })
+        .map_err(gem::gpu_error_to_errno)
+        .and_then(|result| result);
+    // Resolving a rejected fence or releasing an old one may call into DRM;
+    // neither operation may run inside the GPU or GEM reservation lock.
+    let fence = completion.map(|completion| prepared.finish(render, completion));
+    drop(replaced);
+    result.map(|value| {
+        (
+            value,
+            fence.expect("accepted render operation supplies a completion"),
+        )
+    })
+}
+
 fn context(file: *mut DrmFile) -> Result<Option<ContextHandle>, i32> {
     // SAFETY: If non-null, `file` points to an active `DrmFile` structure provided by DRM core.
     let context = unsafe { file_private(file) }?.state.lock().context;
@@ -435,8 +539,8 @@ fn attach_resource(
 }
 
 /// Destroy a closing file's context before dropping the GEM references that
-/// keep its attached resources/backing alive. VirtIO RDIF removes each
-/// accepted detach from its table before returning Busy, so retry is safe.
+/// keep its attached resources/backing alive. VirtIO RDIF removes only
+/// confirmed detaches from its table before returning Busy, so retry is safe.
 fn destroy_context_before_drop(render: &RenderSession, context: ContextHandle) {
     let mut logged = None;
     loop {
@@ -801,54 +905,48 @@ fn transfer(open: &Client, request: &DrmVirtgpu3dTransferToHost, to_host: bool) 
         stride: request.stride,
         layer_stride: request.layer_stride,
     };
-    let completion = with_virgl(render, |virgl| {
-        let completion = if to_host {
-            virgl.transfer_to_host(transfer)?
-        } else {
-            virgl.transfer_from_host(transfer)?
-        };
-        virgl.ctrl_notify();
-        Ok(completion)
-    })?;
-    gem::record_completion(obj, completion);
     let usage = if to_host {
         DMA_RESV_USAGE_READ
     } else {
-        crate::compat::drm::buffer::gem_atomic_helper::DMA_RESV_USAGE_WRITE as u32
+        DMA_RESV_USAGE_WRITE as u32
     };
-
-    if completion == Completion::Complete {
-        return Ok(());
-    }
-    let fence = fence::new_completion(render, completion).ok_or(NEG_ENOMEM)?;
-    // SAFETY: Both the lookup reference and fence live through insertion.
-    let status = unsafe { fence::add_to_object_resv(obj, fence.as_ptr(), usage) };
-    if status == 0 { Ok(()) } else { Err(status) }
+    submit_reserved(
+        render,
+        RenderDependencies::Transfer(&pin, usage),
+        |virgl, completion| {
+            *completion = Some(if to_host {
+                virgl.transfer_to_host(transfer)?
+            } else {
+                virgl.transfer_from_host(transfer)?
+            });
+            Ok(())
+        },
+    )
+    .map(|_| ())
 }
 
 fn wait(open: &Client, request: &DrmVirtgpu3dWait) -> Result<(), i32> {
-    let render = &private_for_open(&open.core)?.render;
+    private_for_open(&open.core)?;
     if request.flags & !VIRTGPU_WAIT_NOWAIT != 0 {
         return Err(NEG_EINVAL);
     }
 
     let pin = GemPin::lookup(&open.core, request.handle).ok_or(NEG_ENOENT)?;
-    let Some(completion) = gem::last_completion(pin.as_ptr()) else {
-        return Ok(());
-    };
-    if request.flags & VIRTGPU_WAIT_NOWAIT != 0 {
-        match render.with_device(|device| device.completion_status(completion)) {
-            Ok(Ok(ax_graphics::render::CompletionStatus::Complete)) => Ok(()),
-            Ok(Ok(ax_graphics::render::CompletionStatus::Pending)) => Err(NEG_EBUSY),
-            Ok(Err(error)) | Err(error) => Err(gem::gpu_error_to_errno(error)),
-        }
+    // SAFETY: The lookup pin owns the object and its reservation.
+    let resv = unsafe { (*pin.as_ptr()).resv.as_ref() }.ok_or(NEG_EINVAL)?;
+    wait_reservation(resv, request.flags & VIRTGPU_WAIT_NOWAIT != 0)
+}
+
+fn wait_reservation(resv: &DmaResv, nowait: bool) -> Result<(), i32> {
+    let ticks = if nowait {
+        0
     } else {
-        render
-            .wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT)
-            .map_err(|error| match error {
-                GpuError::TimedOut => NEG_ETIME,
-                error => gem::gpu_error_to_errno(error),
-            })
+        ax_graphics::GPU_WAIT_TIMEOUT.as_secs() as i64 * i64::from(CONFIG_HZ)
+    };
+    if resv.wait_timeout(DMA_RESV_USAGE_READ, ticks)? {
+        Ok(())
+    } else {
+        Err(if nowait { NEG_EBUSY } else { NEG_ETIME })
     }
 }
 
@@ -945,11 +1043,22 @@ fn blob_create(
         },
         id: request.blob_id,
     };
-    let (resource, resource_id) = with_virgl(render, |virgl| {
-        let resource = virgl.create_blob(context, descriptor, backing.clone(), &commands)?;
-        virgl.ctrl_notify();
+    let create = |virgl: &mut dyn VirtGpuRender, completion: &mut Option<Completion>| {
+        let resource =
+            virgl.create_blob(context, descriptor, backing.clone(), &commands, completion)?;
         Ok((resource, virgl.command_resource_id(resource)))
-    })?;
+    };
+    let (resource, resource_id) = if commands.is_empty() {
+        with_virgl(render, |virgl| {
+            let result = create(virgl, &mut None);
+            virgl.ctrl_notify();
+            result
+        })?
+    } else {
+        // SAFETY: The active ioctl retains the file and its private owner.
+        let private = unsafe { file_private(file) }?;
+        submit_reserved(render, RenderDependencies::Context(private, &[]), create)?.0
+    };
     let resource_id = resource_id.map_err(|error| {
         gem::retire(render, resource, None);
         gem::gpu_error_to_errno(error)
@@ -1055,40 +1164,26 @@ fn execbuffer(
     for (object, resource) in &resources {
         attach_resource(file, render, context, *resource, object.as_ptr())?;
     }
-    let completion = with_virgl(render, |virgl| {
-        let completion = if let Some(ring) = ring {
-            virgl.submit_ring(context, &command, ring)?
-        } else {
-            virgl.submit(context, &command)?
-        };
-        virgl.ctrl_notify();
-        Ok(completion)
-    })?;
+    // SAFETY: The active ioctl retains the file and its private owner.
+    let private = unsafe { file_private(file) }?;
+    let (_, fence) = submit_reserved(
+        render,
+        RenderDependencies::Context(private, &resources),
+        |virgl, completion| {
+            *completion = Some(if let Some(ring) = ring {
+                virgl.submit_ring(context, &command, ring)?
+            } else {
+                virgl.submit(context, &command)?
+            });
+            Ok(())
+        },
+    )?;
 
-    // Work is in flight. Record it for every consumer even if another
-    // reservation or timeline could not be updated.
-    let fence = fence::new_completion(render, completion).ok_or(NEG_ENOMEM)?;
-    let mut reservation = Ok(());
-    for (object, _) in &resources {
-        gem::record_completion(object.as_ptr(), completion);
-        // SAFETY: The object and fence remain pinned until insertion returns.
-        let status = unsafe {
-            fence::add_to_object_resv(
-                object.as_ptr(),
-                fence.as_ptr(),
-                crate::compat::drm::buffer::gem_atomic_helper::DMA_RESV_USAGE_WRITE as u32,
-            )
-        };
-        if status != 0 && reservation.is_ok() {
-            reservation = Err(status);
-        }
-    }
     let mut publication = Ok(());
     for output in outputs {
         publication = publication.and(output.object.submit(fence.clone(), output.point));
     }
     publication?;
-    reservation?;
     if let Some(slot) = slot {
         request.fence_fd = fence.install(slot).ok_or(NEG_ENOMEM)?;
     }
@@ -1152,6 +1247,52 @@ fn collect_output_syncobjs(
 #[cfg(all(test, not(axtest)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_requires_earlier_unsignaled_gem_dependencies() {
+        use core::{ffi::c_long, sync::atomic::AtomicUsize};
+
+        use crate::compat::drm::{
+            runtime::types::{DmaFence, DmaFenceOps},
+            sync::dma_fence::{dma_fence_context_alloc, dma_fence_init, dma_fence_signal},
+        };
+
+        static WAITED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn wait_for_a(_: *mut DmaFence, _: bool, _: c_long) -> c_long {
+            WAITED.fetch_add(1, Ordering::Relaxed);
+            0 // First dependency is still in flight at the deadline.
+        }
+        static OPS: DmaFenceOps = DmaFenceOps {
+            get_driver_name: None,
+            get_timeline_name: None,
+            enable_signaling: None,
+            signaled: None,
+            wait: Some(wait_for_a),
+            release: None,
+            set_deadline: None,
+        };
+
+        // SAFETY: Both fences remain live on the stack until the reservation
+        // and all snapshots have relinquished their references.
+        unsafe {
+            let mut a: DmaFence = core::mem::zeroed();
+            let mut b: DmaFence = core::mem::zeroed();
+            let resv = DmaResv::default();
+            dma_fence_init(&mut a, &OPS, ptr::null_mut(), dma_fence_context_alloc(1), 1);
+            dma_fence_init(&mut b, &OPS, ptr::null_mut(), dma_fence_context_alloc(1), 1);
+            resv.add(&mut a, DMA_RESV_USAGE_WRITE as u32).unwrap();
+            resv.add(&mut b, DMA_RESV_USAGE_WRITE as u32).unwrap();
+            dma_fence_signal(&mut b);
+            assert_eq!(wait_reservation(&resv, true), Err(NEG_EBUSY));
+            assert_eq!(WAITED.load(Ordering::Relaxed), 0);
+            assert_eq!(wait_reservation(&resv, false), Err(NEG_ETIME));
+            assert_eq!(WAITED.load(Ordering::Relaxed), 1);
+            dma_fence_signal(&mut a);
+            assert_eq!(wait_reservation(&resv, true), Ok(()));
+            assert_eq!(wait_reservation(&resv, false), Ok(()));
+            assert_eq!(WAITED.load(Ordering::Relaxed), 1);
+        }
+    }
 
     #[test]
     fn host_only_blobs_do_not_consume_the_guest_backing_budget() {

@@ -110,9 +110,10 @@ impl<T: Transport> VirtIoGpuDevice<T> {
     ///
     /// # Safety
     ///
-    /// Stop new uses (including cached render IDs) and retire all render and
-    /// CPU accesses, including GEM/PRIME/VMA users, before acceptance. A
-    /// supplied guard must own the exact still-mapped BAR reservation of this
+    /// Stop new uses (including cached render IDs) and end external CPU,
+    /// context and display uses, including GEM/PRIME/VMA users. The accepted
+    /// teardown itself waits for outstanding, driver-tracked render work.
+    /// A supplied guard must own the exact still-mapped BAR reservation of this
     /// blob on this device, and keep the slot unavailable until it is dropped.
     /// Omit it only if no MAP or UNMAP is outstanding and the resource is not
     /// BAR-mapped. Do not run legacy cleanup for the same resource. After

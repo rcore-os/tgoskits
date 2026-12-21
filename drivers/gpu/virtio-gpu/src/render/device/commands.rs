@@ -130,7 +130,6 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
     }
 
     fn completion_status(&mut self, completion: Completion) -> Result<CompletionStatus, GpuError> {
-        self.ensure_ready()?;
         match completion {
             Completion::Complete => Ok(CompletionStatus::Complete),
             // A query must make progress on its own: deliver anything still
@@ -138,13 +137,23 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
             // and pump. This lets a caller observe fenced completions even
             // before the runtime publishes the device to the IRQ worker.
             Completion::Pending(fence) => {
-                self.raw.ctrl_notify();
-                self.pump_render_completions()?;
-                Ok(if self.raw.fence_completed(fence.get()) {
-                    CompletionStatus::Complete
+                if !self.lost && !self.raw.is_reset() {
+                    self.raw.ctrl_notify();
+                    let progress = self.pump_render_completions();
+                    if self.raw.fence_completed(fence.get()) {
+                        return Ok(CompletionStatus::Complete);
+                    }
+                    if progress.is_ok() {
+                        return Ok(CompletionStatus::Pending);
+                    }
+                }
+                // A queue error closes admission but cannot signal a GEM
+                // reservation. Only confirmed stop ends unobserved access.
+                if self.try_stop_dma().is_ok() {
+                    Err(GpuError::DeviceLost)
                 } else {
-                    CompletionStatus::Pending
-                })
+                    Ok(CompletionStatus::Pending)
+                }
             }
         }
     }
@@ -198,16 +207,13 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         self.ensure_ready()?;
         let id = self.context_id(context)?;
         let owner = context.id().get();
-        // Detach every attachment first (fire-and-forget), removing each pair
-        // from the table as its command is accepted so a retry after `Busy`
-        // never re-sends a detach.
-        let attached: Vec<u64> = self
+        // Retain every pair that the host may still use. A retry after Busy
+        // resumes with the first pair not confirmed detached.
+        while let Some(&(_, key)) = self
             .attachments
-            .iter()
-            .filter(|(ctx, _)| *ctx == owner)
-            .map(|(_, resource)| *resource)
-            .collect();
-        for key in attached {
+            .range((owner, 0)..=(owner, u64::MAX))
+            .next()
+        {
             let resource_id = self
                 .resources
                 .get(&key)
@@ -237,8 +243,6 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         // Deliver the teardown batch and drain: a closing file releases the
         // attached resources' backing right after this returns.
         self.confirm_drain()?;
-        // Destroying a context also removes its resource attachments.
-        self.attachments.retain(|(ctx, _)| *ctx != owner);
         self.contexts.remove(&owner);
         Ok(())
     }
@@ -306,7 +310,9 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         desc: BlobDescriptor,
         backing: Option<DmaMapping>,
         initial_commands: &[u8],
+        initial_completion: &mut Option<Completion>,
     ) -> Result<BufferHandle, GpuError> {
+        *initial_completion = None;
         self.ensure_ready()?;
         let ctx_id = context
             .map(|handle| self.context_id(handle))
@@ -346,18 +352,23 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         } else {
             (None, Vec::new())
         };
-        if !initial_commands.is_empty()
-            && let Err(error) = self.submit_context(
+        if !initial_commands.is_empty() {
+            match self.submit_context(
                 context.expect("validated host3d context"),
                 initial_commands,
                 None,
-            )
-        {
-            if let Some(GuestAccess::Persistent(access)) = backing.map(|backing| backing.access) {
-                // SAFETY: The guest backing was not sent with SUBMIT_3D.
-                unsafe { self.retire_render_access(&access) };
+            ) {
+                Ok(completion) => *initial_completion = Some(completion),
+                Err(error) => {
+                    if let Some(GuestAccess::Persistent(access)) =
+                        backing.map(|backing| backing.access)
+                    {
+                        // SAFETY: The new blob's backing was not published.
+                        unsafe { self.retire_render_access(&access) };
+                    }
+                    return Err(error);
+                }
             }
-            return Err(error);
         }
         self.resources.insert(
             handle.id().get(),
@@ -434,6 +445,28 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         if self.attachments.contains(&pair) {
             return Err(GpuError::Busy);
         }
+        let resource = &self.resources[&pair.1];
+        if matches!(resource.kind, ResourceKind::TwoD(_)) {
+            // Only explicit uploads prove read-only guest access. An opaque
+            // render context cannot use the 2D resource's read-only lease.
+            return Err(GpuError::Unsupported);
+        }
+        if let Some(backing) = &resource.backing
+            && self
+                .attachments
+                .range((pair.0, 0)..=(pair.0, u64::MAX))
+                .any(|&(_, key)| {
+                    self.resources[&key]
+                        .backing
+                        .as_ref()
+                        .is_some_and(|other| backing.mapping.shares_access_gate(&other.mapping))
+                })
+        {
+            // A submit conservatively covers the entire context. Two write-
+            // capable guest views in the same gate could never be leased
+            // together, even with no command in flight.
+            return Err(GpuError::Unsupported);
+        }
         self.raw
             .ctx_attach_resource(ctx_id, resource_id)
             .map_err(map_error)?;
@@ -453,9 +486,11 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         if !self.attachments.contains(&pair) {
             return Err(GpuError::InvalidHandle);
         }
-        self.raw
-            .ctx_detach_resource(ctx_id, resource_id)
-            .map_err(map_error)?;
+        let result = self.raw.ctx_detach_resource(ctx_id, resource_id);
+        self.reap_render_completions();
+        // On rejection or an ambiguous completion keep the attachment in
+        // the next submit's access set (or leave the broken queue closed).
+        result.map_err(map_error)?;
         self.attachments.remove(&pair);
         Ok(())
     }
