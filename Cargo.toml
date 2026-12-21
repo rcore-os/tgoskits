@@ -139,6 +139,7 @@ members = [
     "apps/axvisor/normal/board-ballpick-robot/task-switch/zephyr/host",
     "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/guest",
     "apps/starry/qemu/rust-hello/rust",
+    "tools/hardware-kit",
     "apps/starry/claude-code/runner",
     "tools/qperf",
     "tools/qperf/analyzer",
@@ -392,10 +393,9 @@ printf-compat = { version = "0.4", default-features = false }
 spinning_top = { version = "0.3", default-features = false }
 log = "0.4.21"
 loom = "0.7.2"
-# FIT ramdisks need a load property for Rockchip U-Boot (drivercraft/ostool#207).
-# HTTP Boot uploads must use the v7 protocol expected by ostool-server 0.10.
-# 0.33 requires a separately installed ostool service for every QEMU run.
-ostool = "0.32.1"
+# Remote U-Boot sessions use the WebSocket endpoint in ostool-server 0.11.
+ostool = "0.33.1"
+ostool-service = "0.1.1"
 riscv = { version = "0.16.1", default-features = false }
 sbi-rt = { version = "0.0.4", default-features = false }
 uefi = "0.37.0"

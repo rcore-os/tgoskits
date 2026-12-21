@@ -15,13 +15,14 @@ use alloc::{
     vec::Vec,
 };
 use core::{
+    mem::ManuallyDrop,
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
     time::Duration,
 };
 
 use ax_lazyinit::OnceLock;
-use controller::{ControllerIrqToken, ControllerPort, run_controller};
-use device::{CpuSubmissionChannel, DeviceInfoEpoch};
+use controller::{ControllerIrqToken, ControllerOwner, ControllerPort, run_controller};
+use device::{CpuSubmissionChannel, DeviceInfoEpoch, RetainedDeviceResources};
 use irq_framework::IrqId;
 #[cfg(any(feature = "cache", axtest))]
 use rdif_block::RequestFlags;
@@ -132,10 +133,108 @@ impl RdifBlockGroup {
     }
 }
 
+/// Explicit owner for group resources that could not be released safely.
+pub(super) struct RetainedGroupResources {
+    controllers: ManuallyDrop<Vec<Box<dyn BlockControllerGroup>>>,
+    registrations: ManuallyDrop<Vec<InstalledGroupIrqRegistration>>,
+    members: ManuallyDrop<Vec<Arc<DeviceRef>>>,
+    devices: ManuallyDrop<Vec<RetainedStartupResources>>,
+}
+
+impl RetainedGroupResources {
+    fn new() -> Self {
+        Self {
+            controllers: ManuallyDrop::new(Vec::new()),
+            registrations: ManuallyDrop::new(Vec::new()),
+            members: ManuallyDrop::new(Vec::new()),
+            devices: ManuallyDrop::new(Vec::new()),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.controllers.is_empty()
+            && self.registrations.is_empty()
+            && self.members.is_empty()
+            && self.devices.is_empty()
+    }
+
+    fn retain_controller(&mut self, controller: Box<dyn BlockControllerGroup>) {
+        self.controllers.push(controller);
+    }
+
+    fn retain_registrations(&mut self, registrations: Vec<InstalledGroupIrqRegistration>) {
+        self.registrations.extend(registrations);
+    }
+
+    fn retain_members(&mut self, members: Vec<Arc<DeviceRef>>) {
+        self.members.extend(members);
+    }
+
+    fn retain_member(&mut self, member: Arc<DeviceRef>) {
+        self.members.push(member);
+    }
+
+    fn retain_devices(&mut self, devices: Vec<RetainedStartupResources>) {
+        self.devices.extend(devices);
+    }
+
+    fn absorb(&mut self, other: &mut Self) {
+        self.controllers
+            .extend(core::mem::take(&mut *other.controllers));
+        self.registrations
+            .extend(core::mem::take(&mut *other.registrations));
+        self.members.extend(core::mem::take(&mut *other.members));
+        self.devices.extend(core::mem::take(&mut *other.devices));
+    }
+}
+
+enum RetainedStartupResources {
+    Device(RetainedDeviceResources),
+    Group(RetainedGroupResources),
+}
+
+impl RetainedStartupResources {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Device(resources) => resources.is_empty(),
+            Self::Group(resources) => resources.is_empty(),
+        }
+    }
+}
+
+struct StartFailure {
+    error: BlkError,
+    // A failed startup may have left quarantined DMA or unsynchronized IRQ
+    // owners that the runtime must keep alive.
+    retained: Option<Box<RetainedStartupResources>>,
+}
+
+impl core::fmt::Debug for StartFailure {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("StartFailure")
+            .field("error", &self.error)
+            .field("retained", &self.retained.is_some())
+            .finish()
+    }
+}
+
+impl StartFailure {
+    const fn clean(error: BlkError) -> Self {
+        Self {
+            error,
+            retained: None,
+        }
+    }
+}
+
 /// Installed IRQ-driven block runtime.
 pub struct BlockRuntime {
     devices: Vec<Arc<DeviceRef>>,
     groups: Vec<Arc<BlockGroupHandle>>,
+    // Failed startups that retained hardware-visible resources keep their
+    // explicit ownership objects here until the runtime is dropped.
+    startup_retained: RawSpinLock<Vec<RetainedStartupResources>>,
 }
 
 impl BlockRuntime {
@@ -145,18 +244,28 @@ impl BlockRuntime {
     /// remaining devices stay available. No global runtime is installed.
     pub fn from_rdif_devices(devices: impl IntoIterator<Item = RdifBlockDevice>) -> Self {
         let mut registered = Vec::new();
+        let mut startup_retained = Vec::new();
         for device in devices {
             let name = device.name.clone();
-            match DeviceRef::start(device) {
+            match DeviceRef::start_with_retention(device) {
                 Ok(handle) => registered.push(handle),
-                Err(error) => {
-                    warn!("failed to start IRQ-driven block controller {name}: {error:?}");
+                Err(failure) => {
+                    if let Some(retained) = failure.retained
+                        && !retained.is_empty()
+                    {
+                        startup_retained.push(*retained);
+                    }
+                    warn!(
+                        "failed to start IRQ-driven block controller {name}: {:?}",
+                        failure.error
+                    );
                 }
             }
         }
         Self {
             devices: registered,
             groups: Vec::new(),
+            startup_retained: RawSpinLock::new(startup_retained),
         }
     }
 
@@ -175,8 +284,16 @@ impl BlockRuntime {
                     runtime.devices.extend(group.members.iter().cloned());
                     runtime.groups.push(group);
                 }
-                Err(error) => {
-                    warn!("failed to start IRQ-shared block controller group: {error:?}");
+                Err(failure) => {
+                    if let Some(retained) = failure.retained
+                        && !retained.is_empty()
+                    {
+                        runtime.startup_retained.lock_irqsave().push(*retained);
+                    }
+                    warn!(
+                        "failed to start IRQ-shared block controller group: {:?}",
+                        failure.error
+                    );
                 }
             }
         }
@@ -220,6 +337,25 @@ impl BlockRuntime {
         BLOCK_RUNTIME.get().map(|runtime| runtime.devices())
     }
 
+    /// Checks for known static blockers before an irreversible handoff. This
+    /// does not close submission or replace the final drain, IRQ
+    /// synchronization, controller stop or queue termination proof.
+    pub fn handoff_supported() -> bool {
+        BLOCK_RUNTIME
+            .get()
+            .is_none_or(|runtime| runtime.can_drain())
+    }
+
+    fn can_drain(&self) -> bool {
+        self.startup_retained.lock_irqsave().is_empty()
+            && (self.devices.is_empty() || !request_cannot_block())
+            && self.devices.iter().all(|device| {
+                let inner = &device.inner;
+                let phase = inner.lifecycle_gate.lock_irqsave().phase;
+                phase == DevicePhase::Ready && !inner.has_retained_resources()
+            })
+    }
+
     fn online_smp(&self) -> Result<(), BlkError> {
         for device in &self.devices {
             device.online_smp()?;
@@ -228,13 +364,39 @@ impl BlockRuntime {
     }
 
     fn release_irqs_for_passthrough(&self) -> BlockResult<usize> {
+        if (!self.devices.is_empty() || !self.groups.is_empty()) && request_cannot_block() {
+            return Err(BlockError::WouldBlock);
+        }
+        // Close every gate (including group members) before waiting on any
+        // device. QuiesceIrqs can start a hardware reset, so not even that
+        // transition is safe while admitted work still needs completion IRQs.
+        for device in &self.devices {
+            device.inner.close_admission();
+        }
+        // Wake blocked producers even on devices after a stalled queue. Wakers
+        // may reenter submission, so no device may still admit work here.
+        for device in &self.devices {
+            device.inner.notify_all_barrier_waiters();
+        }
+        let deadline = crate::os::monotonic_time().saturating_add(super::hctx::REQUEST_TIMEOUT);
+        for device in &self.devices {
+            if let Err(error) = device.inner.drain_submissions(deadline) {
+                warn!(
+                    "{}: block submission drain failed: {error:?}",
+                    device.name()
+                );
+                return Err(error);
+            }
+        }
         let mut released = 0;
         let mut first_error = None;
         for group in &self.groups {
             match group.shutdown_result() {
                 Ok(count) => released += count,
-                Err(error) if first_error.is_none() => first_error = Some(error),
-                Err(_) => {}
+                Err(error) => {
+                    warn!("{}: block group teardown failed: {error:?}", group.name);
+                    first_error.get_or_insert(error);
+                }
             }
         }
         for device in &self.devices {
@@ -243,9 +405,15 @@ impl BlockRuntime {
             }
             match device.inner.shutdown_result() {
                 Ok(count) => released += count,
-                Err(error) if first_error.is_none() => first_error = Some(error),
-                Err(_) => {}
+                Err(error) => {
+                    warn!("{}: block device teardown failed: {error:?}", device.name());
+                    first_error.get_or_insert(error);
+                }
             }
+        }
+        if !self.startup_retained.lock_irqsave().is_empty() {
+            warn!("cannot confirm shutdown of block sources that failed to start");
+            first_error.get_or_insert(BlockError::Unsupported);
         }
         first_error.map_or(Ok(released), Err)
     }
@@ -258,6 +426,8 @@ struct BlockGroupHandle {
     members: Vec<Arc<DeviceRef>>,
     teardown_state: AtomicU8,
     teardown_waiters: TaskWaiters,
+    retained: RawSpinLock<Option<RetainedGroupResources>>,
+    drop_shutdown_skipped: AtomicBool,
 }
 
 struct GroupOwnerLink {
@@ -346,7 +516,34 @@ struct StartedGroup {
 }
 
 impl BlockGroupHandle {
-    fn start(group: RdifBlockGroup) -> Result<Arc<Self>, BlkError> {
+    fn with_retained(&self, retain: impl FnOnce(&mut RetainedGroupResources)) {
+        let mut slot = self.retained.lock_irqsave();
+        let resources = slot.get_or_insert_with(RetainedGroupResources::new);
+        retain(resources);
+    }
+
+    fn take_retained_resources(&self) -> Option<RetainedGroupResources> {
+        self.retained.lock_irqsave().take()
+    }
+
+    /// Moves any not-yet-released group owner into the explicit retained
+    /// object. Used only for terminal failure or failed startup paths.
+    fn quarantine_remaining_resources(&self) {
+        let controller = self.controller.lock_irqsave().take();
+        let registrations = core::mem::take(&mut *self.registrations.lock_irqsave());
+        let members = self.members.to_vec();
+        let mut retained = RetainedGroupResources::new();
+        if let Some(controller) = controller {
+            retained.retain_controller(controller);
+        }
+        retained.retain_registrations(registrations);
+        retained.retain_members(members);
+        if !retained.is_empty() {
+            self.with_retained(|resources| resources.absorb(&mut retained));
+        }
+    }
+
+    fn start(group: RdifBlockGroup) -> Result<Arc<Self>, StartFailure> {
         let RdifBlockGroup {
             name,
             irqs,
@@ -357,15 +554,27 @@ impl BlockGroupHandle {
             match start_group_controller(&mut *controller, CONTROLLER_TRANSITION_TIMEOUT) {
                 Ok(started) => started,
                 Err(error) => {
-                    let _ = drive_group_transition(
-                        &mut *controller,
-                        GroupControllerEvent::Shutdown,
-                        CONTROLLER_TRANSITION_TIMEOUT,
+                    let shutdown = matches!(
+                        drive_group_transition(
+                            &mut *controller,
+                            GroupControllerEvent::Shutdown,
+                            CONTROLLER_TRANSITION_TIMEOUT,
+                        ),
+                        Ok(ControllerState::Shutdown)
                     );
-                    return Err(error);
+                    let retained = (!shutdown)
+                        .then(|| {
+                            let mut resources = RetainedGroupResources::new();
+                            resources.retain_controller(controller);
+                            RetainedStartupResources::Group(resources)
+                        })
+                        .map(Box::new);
+                    return Err(StartFailure { error, retained });
                 }
             };
         let mut bootstrapped = Vec::new();
+        let mut retained_member_devices = Vec::new();
+        let mut retained_member_error = None;
         for member in members {
             let (member_id, member_controller) = member.into_parts();
             let member_name = member_controller.name().into();
@@ -376,22 +585,71 @@ impl BlockGroupHandle {
                 Arc::clone(&group_owner),
             ) {
                 Ok(handle) => bootstrapped.push((member_id, handle)),
-                Err(error) => {
-                    warn!("{name}: failed to bootstrap block member {member_id}: {error:?}");
+                Err(failure) => {
+                    if let Some(retained) = failure.retained {
+                        retained_member_error.get_or_insert(failure.error);
+                        retained_member_devices.push(*retained);
+                    }
+                    warn!(
+                        "{name}: failed to bootstrap block member {member_id}: {:?}",
+                        failure.error
+                    );
                 }
             }
         }
+        if let Some(error) = retained_member_error {
+            let mut retained = RetainedGroupResources::new();
+            retained.retain_devices(retained_member_devices);
+            if bootstrapped.is_empty() {
+                let shutdown = matches!(
+                    drive_group_transition(
+                        &mut *controller,
+                        GroupControllerEvent::Shutdown,
+                        CONTROLLER_TRANSITION_TIMEOUT,
+                    ),
+                    Ok(ControllerState::Shutdown)
+                );
+                if !shutdown {
+                    retained.retain_controller(controller);
+                }
+            } else if let Some(mut abort) = abort_group_start(controller, bootstrapped, Vec::new())
+            {
+                retained.absorb(&mut abort);
+            }
+            let retained = (!retained.is_empty())
+                .then_some(RetainedStartupResources::Group(retained))
+                .map(Box::new);
+            return Err(StartFailure { error, retained });
+        }
         if bootstrapped.is_empty() {
-            let _ = drive_group_transition(
-                &mut *controller,
-                GroupControllerEvent::Shutdown,
-                CONTROLLER_TRANSITION_TIMEOUT,
+            let shutdown = matches!(
+                drive_group_transition(
+                    &mut *controller,
+                    GroupControllerEvent::Shutdown,
+                    CONTROLLER_TRANSITION_TIMEOUT,
+                ),
+                Ok(ControllerState::Shutdown)
             );
-            return Err(BlkError::NotSupported);
+            let retained = (!shutdown)
+                .then(|| {
+                    let mut resources = RetainedGroupResources::new();
+                    resources.retain_controller(controller);
+                    RetainedStartupResources::Group(resources)
+                })
+                .map(Box::new);
+            return Err(StartFailure {
+                error: BlkError::NotSupported,
+                retained,
+            });
         }
         if group_owner.provisional_terminal_seen() {
-            abort_group_start(controller, bootstrapped, Vec::new());
-            return Err(BlkError::Io);
+            let retained = abort_group_start(controller, bootstrapped, Vec::new())
+                .map(RetainedStartupResources::Group)
+                .map(Box::new);
+            return Err(StartFailure {
+                error: BlkError::Io,
+                retained,
+            });
         }
 
         let mut registrations = Vec::new();
@@ -489,8 +747,10 @@ impl BlockGroupHandle {
             Ok(())
         })();
         if let Err(error) = setup_result {
-            abort_group_start(controller, bootstrapped, registrations);
-            return Err(error);
+            let retained = abort_group_start(controller, bootstrapped, registrations)
+                .map(RetainedStartupResources::Group)
+                .map(Box::new);
+            return Err(StartFailure { error, retained });
         }
 
         let ready_error = bootstrapped.iter().find_map(|(member_id, member)| {
@@ -501,8 +761,10 @@ impl BlockGroupHandle {
         });
         if let Some((member_id, error)) = ready_error {
             warn!("{name}: block member {member_id} failed to become ready: {error:?}");
-            abort_group_start(controller, bootstrapped, registrations);
-            return Err(error);
+            let retained = abort_group_start(controller, bootstrapped, registrations)
+                .map(RetainedStartupResources::Group)
+                .map(Box::new);
+            return Err(StartFailure { error, retained });
         }
         let ready = bootstrapped.into_iter().map(|(_, member)| member).collect();
         let handle = Arc::new(Self {
@@ -512,10 +774,25 @@ impl BlockGroupHandle {
             members: ready,
             teardown_state: AtomicU8::new(GROUP_RUNNING),
             teardown_waiters: TaskWaiters::new(),
+            retained: RawSpinLock::new(None),
+            drop_shutdown_skipped: AtomicBool::new(false),
         });
         if !group_owner.install(&handle) {
-            let _ = handle.shutdown_result();
-            return Err(BlkError::Io);
+            let shutdown_result = handle.shutdown_result();
+            let retained = if shutdown_result.is_err() {
+                if handle.teardown_state.load(Ordering::Acquire) != GROUP_STOPPED {
+                    handle.quarantine_remaining_resources();
+                }
+                handle.take_retained_resources()
+            } else {
+                None
+            };
+            handle.drop_shutdown_skipped.store(true, Ordering::Release);
+            drop(handle);
+            return Err(StartFailure {
+                error: BlkError::Io,
+                retained: retained.map(RetainedStartupResources::Group).map(Box::new),
+            });
         }
         Ok(handle)
     }
@@ -534,7 +811,7 @@ impl BlockGroupHandle {
                 GROUP_STOPPED => {
                     if origin_member.is_none() {
                         for member in &self.members {
-                            member.inner.join_controller_thread();
+                            let _ = member.inner.finalize_terminal_controller();
                         }
                     }
                     return self
@@ -573,6 +850,7 @@ impl BlockGroupHandle {
         }
         for member in &self.members {
             if let Err(error) = quiesce_group_member(member) {
+                warn!("{}: member IRQ quiesce failed: {error:?}", member.name());
                 *self.controller.lock_irqsave() = Some(controller);
                 return self.finish_shutdown(Err(error.into()));
             }
@@ -584,6 +862,7 @@ impl BlockGroupHandle {
         ) {
             Ok(state) => state,
             Err(error) => {
+                warn!("{}: group IRQ quiesce failed: {error:?}", self.name);
                 *self.controller.lock_irqsave() = Some(controller);
                 return self.finish_shutdown(Err(error.into()));
             }
@@ -591,6 +870,7 @@ impl BlockGroupHandle {
         let registrations = core::mem::take(&mut *self.registrations.lock_irqsave());
         let count = registrations.len();
         if let Err(error) = disable_registrations(&registrations) {
+            warn!("{}: group IRQ synchronization failed: {error:?}", self.name);
             *self.registrations.lock_irqsave() = registrations;
             for member in &self.members {
                 member.inner.quiesce_hctxs_for_group();
@@ -604,6 +884,7 @@ impl BlockGroupHandle {
         }
         for member in &self.members {
             if let Err(error) = shutdown_group_member(member) {
+                warn!("{}: member shutdown failed: {error:?}", member.name());
                 *self.controller.lock_irqsave() = Some(controller);
                 return self.finish_shutdown(Err(error.into()));
             }
@@ -627,7 +908,14 @@ impl BlockGroupHandle {
                 }
             }
         }
-        drop(controller);
+
+        // Controller stop is confirmed for the group and every member. Join
+        // workers separately; joining never releases controller ownership.
+        for member in &self.members {
+            if member.inner.member_id != origin_member {
+                member.inner.join_controller_worker();
+            }
+        }
         let mut first_error = None;
         for member in &self.members {
             if let Err(error) = member.inner.finish_group_member_shutdown()
@@ -636,13 +924,36 @@ impl BlockGroupHandle {
                 first_error = Some(error);
             }
         }
-        let result = self.finish_terminal_shutdown(first_error.map_or(Ok(count), Err));
         for member in &self.members {
-            if member.inner.member_id != origin_member {
-                member.inner.join_controller_thread();
+            if member.inner.member_id != origin_member
+                && let Err(error) = member.inner.finalize_terminal_controller()
+                && first_error.is_none()
+            {
+                first_error = Some(error);
             }
         }
-        result
+
+        // A member queue that still owns DMA also pins the shared group
+        // controller that provides its MMIO. Release the group controller
+        // only after every member queue has returned.
+        let mut retained_members = Vec::new();
+        for member in &self.members {
+            if member.inner.has_retained_resources()
+                || member.inner.terminal_teardown_error().is_some()
+            {
+                retained_members.push(Arc::clone(member));
+            }
+        }
+        if first_error.is_some() || !retained_members.is_empty() {
+            self.with_retained(|resources| {
+                resources.retain_controller(controller);
+                resources.retain_members(retained_members);
+            });
+            let error = first_error.unwrap_or(BlockError::Io);
+            return self.finish_terminal_shutdown(Err(error));
+        }
+        drop(controller);
+        self.finish_terminal_shutdown(Ok(count))
     }
 
     fn finish_terminal_shutdown(&self, result: BlockResult<usize>) -> BlockResult<usize> {
@@ -696,7 +1007,7 @@ fn abort_group_start(
     mut controller: Box<dyn BlockControllerGroup>,
     members: Vec<(usize, Arc<DeviceRef>)>,
     registrations: Vec<InstalledGroupIrqRegistration>,
-) {
+) -> Option<RetainedGroupResources> {
     for (_, member) in &members {
         member.inner.prepare_group_shutdown_local();
     }
@@ -720,21 +1031,21 @@ fn abort_group_start(
         member.inner.quiesce_hctxs_for_group();
     }
     if !quiesced || !irqs_synchronized {
-        if irqs_synchronized {
-            drop(registrations);
-        } else {
-            core::mem::forget(registrations);
+        let mut retained = RetainedGroupResources::new();
+        retained.retain_controller(controller);
+        retained.retain_members(members.into_iter().map(|(_, member)| member).collect());
+        if !irqs_synchronized {
+            retained.retain_registrations(registrations);
         }
-        core::mem::forget(members);
-        core::mem::forget(controller);
-        return;
+        return Some(retained);
     }
     drop(registrations);
     for (_, member) in &members {
         if shutdown_group_member(member).is_err() {
-            core::mem::forget(members);
-            core::mem::forget(controller);
-            return;
+            let mut retained = RetainedGroupResources::new();
+            retained.retain_controller(controller);
+            retained.retain_members(members.into_iter().map(|(_, member)| member).collect());
+            return Some(retained);
         }
     }
     if !matches!(
@@ -745,19 +1056,46 @@ fn abort_group_start(
         ),
         Ok(ControllerState::Shutdown)
     ) {
-        core::mem::forget(members);
-        core::mem::forget(controller);
-        return;
+        let mut retained = RetainedGroupResources::new();
+        retained.retain_controller(controller);
+        retained.retain_members(members.into_iter().map(|(_, member)| member).collect());
+        return Some(retained);
+    }
+    for (_, member) in &members {
+        member.inner.join_controller_worker();
+    }
+    let mut first_error = None;
+    for (_, member) in &members {
+        if let Err(error) = member.inner.finish_group_member_shutdown()
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    let mut retained = RetainedGroupResources::new();
+    for (_, member) in members {
+        if let Err(error) = member.inner.finalize_terminal_controller()
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        if member.inner.has_retained_resources() {
+            retained.retain_member(member);
+        }
+    }
+    if first_error.is_some() || !retained.is_empty() {
+        retained.retain_controller(controller);
+        return Some(retained);
     }
     drop(controller);
-    for (_, member) in &members {
-        let _ = member.inner.finish_group_member_shutdown();
-        member.inner.join_controller_thread();
-    }
+    None
 }
 
 impl Drop for BlockGroupHandle {
     fn drop(&mut self) {
+        if self.drop_shutdown_skipped.load(Ordering::Acquire) {
+            return;
+        }
         if let Err(error) = self.shutdown_result()
             && self.teardown_state.load(Ordering::Acquire) != GROUP_STOPPED
         {
@@ -766,12 +1104,7 @@ impl Drop for BlockGroupHandle {
                  state: {error:?}",
                 self.name
             );
-            let controller = self.controller.lock_irqsave().take();
-            let registrations = core::mem::take(&mut *self.registrations.lock_irqsave());
-            let members = core::mem::take(&mut self.members);
-            core::mem::forget(controller);
-            core::mem::forget(registrations);
-            core::mem::forget(members);
+            self.quarantine_remaining_resources();
         }
     }
 }
@@ -855,13 +1188,30 @@ pub fn online_smp() -> Result<(), BlkError> {
         .online_smp()
 }
 
-/// Stops host block IRQ ownership before device passthrough.
+/// Stops the installed block runtime before passthrough or kernel handoff.
+///
+/// Call from a sleepable task, before disabling IRQs or stopping workers.
+/// Admission closes across the runtime before existing requests drain. A drain
+/// timeout leaves admission closed and the completion paths available for retry.
+/// Devices not supplied to this runtime remain the platform's responsibility.
+///
+/// Success requires closed submission, synchronized IRQs, confirmed controller
+/// shutdown, terminated queues and joined workers with every accepted request
+/// accounted for. The count reports released IRQ registrations, not proof of
+/// DMA quiescence.
+///
+/// Retryable failures (drain timeout, failed IRQ synchronization or an
+/// unconfirmed controller state) keep the corresponding owners in place so a
+/// later call can retry. Terminal failures (failed controller shutdown or a
+/// queue that cannot return its resources) move the remaining controller,
+/// queue and IRQ owners into an explicit retained object; later calls report
+/// the same terminal error instead of releasing or retrying them.
 ///
 /// # Errors
 ///
-/// Returns an error if any IRQ registration cannot be disabled and
-/// synchronized, the owning controller cannot confirm shutdown, or a hardware
-/// queue cannot be quiesced completely.
+/// Returns an error if the caller cannot wait, a supplied source failed to
+/// start, requests fail to drain, an IRQ cannot be synchronized, a controller
+/// cannot confirm shutdown, or a queue cannot be quiesced completely.
 pub fn release_block_irqs_for_passthrough() -> BlockResult<usize> {
     BLOCK_RUNTIME
         .get()
@@ -906,6 +1256,7 @@ struct DeviceInner {
     controller_thread: RawSpinLock<Option<Box<dyn BlockThread>>>,
     state: AtomicU8,
     accepting: AtomicBool,
+    retained: RawSpinLock<Option<RetainedDeviceResources>>,
     data_gate_waiters: TaskWaiters,
     flush_gate_waiters: TaskWaiters,
     data_drain_waiters: TaskWaiters,
@@ -943,13 +1294,38 @@ impl InstalledIrqRegistration {
 enum DevicePhase {
     Starting,
     Ready,
+    Draining,
     Failed,
     Stopping,
     Stopped,
 }
 
+/// Explicit checkpoints of the terminal teardown path. Controller ownership
+/// is released only after `QueuesTerminated`; any terminal failure moves the
+/// remaining dependencies into `Retained`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TeardownStage {
+    Idle,
+    Started,
+    IrqsSynchronized,
+    ControllerStopped,
+    QueuesTerminated,
+    Retained,
+}
+
+impl DevicePhase {
+    fn can_finish_submission(self) -> bool {
+        matches!(self, Self::Ready | Self::Draining)
+    }
+
+    fn teardown_started(self) -> bool {
+        matches!(self, Self::Draining | Self::Stopping | Self::Stopped)
+    }
+}
+
 struct LifecycleGateState {
     phase: DevicePhase,
+    teardown_stage: TeardownStage,
     submission_ready_hctx_count: usize,
     active_data: usize,
     flush_active: bool,
@@ -961,6 +1337,7 @@ impl LifecycleGateState {
     const fn new() -> Self {
         Self {
             phase: DevicePhase::Starting,
+            teardown_stage: TeardownStage::Idle,
             submission_ready_hctx_count: 0,
             active_data: 0,
             flush_active: false,
@@ -1022,15 +1399,40 @@ impl DeviceRef {
         &self.inner.access
     }
 
+    #[cfg(test)]
     fn start(device: RdifBlockDevice) -> Result<Arc<Self>, BlkError> {
+        Self::start_with_retention(device).map_err(|failure| failure.error)
+    }
+
+    fn start_with_retention(device: RdifBlockDevice) -> Result<Arc<Self>, StartFailure> {
         let RdifBlockDevice {
             name,
             irqs,
             controller,
         } = device;
         let handle = Self::bootstrap(name, irqs, controller, None, None)?;
-        handle.finish_group_start()?;
+        if let Err(error) = handle.finish_group_start() {
+            let inner = Arc::clone(&handle.inner);
+            drop(handle);
+            return Err(StartFailure {
+                error,
+                retained: inner
+                    .take_retained_resources()
+                    .map(RetainedStartupResources::Device)
+                    .map(Box::new),
+            });
+        }
         Ok(handle)
+    }
+
+    fn retained_start_failure(inner: &Arc<DeviceInner>, error: BlkError) -> StartFailure {
+        StartFailure {
+            error,
+            retained: inner
+                .take_retained_resources()
+                .map(RetainedStartupResources::Device)
+                .map(Box::new),
+        }
     }
 
     fn bootstrap_group_member(
@@ -1038,7 +1440,7 @@ impl DeviceRef {
         name: String,
         controller: Box<dyn BlockController>,
         group_owner: Arc<GroupOwnerLink>,
-    ) -> Result<Arc<Self>, BlkError> {
+    ) -> Result<Arc<Self>, StartFailure> {
         Self::bootstrap(
             name,
             Vec::new(),
@@ -1054,24 +1456,26 @@ impl DeviceRef {
         controller: Box<dyn BlockController>,
         member_id: Option<usize>,
         group_owner: Option<Arc<GroupOwnerLink>>,
-    ) -> Result<Arc<Self>, BlkError> {
+    ) -> Result<Arc<Self>, StartFailure> {
         let info = controller.device_info();
         let max_io_queues = controller.max_io_queues().min(MAX_RUNTIME_HCTX);
         if max_io_queues == 0 {
-            return Err(BlkError::NotSupported);
+            return Err(StartFailure::clean(BlkError::NotSupported));
         }
-        let ops =
-            runtime_ops().map_err(|_| BlkError::Other("block runtime adapter is not installed"))?;
+        let ops = runtime_ops().map_err(|_| {
+            StartFailure::clean(BlkError::Other("block runtime adapter is not installed"))
+        })?;
         let controller_notification = ops.notification();
         let controller_port = Arc::new(ControllerPort {
             commands: BoundedChannel::with_item_notification(
                 CONTROLLER_CHANNEL_DEPTH,
                 Arc::clone(&controller_notification),
             )
-            .map_err(|_| BlkError::NoMemory)?,
+            .map_err(|_| StartFailure::clean(BlkError::NoMemory))?,
             notification: controller_notification,
             irq_latches: RawSpinLock::new(Vec::new()),
             terminal_confirmed: AtomicBool::new(false),
+            controller_owner: RawSpinLock::new(None),
         });
         let inner = Arc::new(DeviceInner {
             access: crate::access::AccessDomain::new(),
@@ -1088,6 +1492,7 @@ impl DeviceRef {
             controller_thread: RawSpinLock::new(None),
             state: AtomicU8::new(DEVICE_STARTING),
             accepting: AtomicBool::new(false),
+            retained: RawSpinLock::new(None),
             data_gate_waiters: TaskWaiters::new(),
             flush_gate_waiters: TaskWaiters::new(),
             data_drain_waiters: TaskWaiters::new(),
@@ -1107,7 +1512,7 @@ impl DeviceRef {
                 0,
                 Box::new(move || run_controller(controller, controller_port, weak)),
             )
-            .map_err(|_| BlkError::NoMemory)?;
+            .map_err(|_| StartFailure::clean(BlkError::NoMemory))?;
         *inner.controller_thread.lock_irqsave() = Some(thread);
 
         let handle = Arc::new(Self { inner });
@@ -1118,19 +1523,26 @@ impl DeviceRef {
         {
             Ok(state) => state,
             Err(error) => {
+                let inner = Arc::clone(&handle.inner);
                 handle.inner.shutdown();
-                return Err(error);
+                drop(handle);
+                return Err(Self::retained_start_failure(&inner, error));
             }
         };
         if state == ControllerState::Ready && handle.inner.hctxs.lock_irqsave().is_empty() {
+            let inner = Arc::clone(&handle.inner);
             handle.shutdown();
-            return Err(BlkError::Other(
-                "controller reported ready without an I/O hardware queue",
+            drop(handle);
+            return Err(Self::retained_start_failure(
+                &inner,
+                BlkError::Other("controller reported ready without an I/O hardware queue"),
             ));
         }
         if state == ControllerState::Ready && !handle.inner.mark_ready() {
-            handle.inner.shutdown();
-            return Err(BlkError::Io);
+            let inner = Arc::clone(&handle.inner);
+            handle.shutdown();
+            drop(handle);
+            return Err(Self::retained_start_failure(&inner, BlkError::Io));
         }
         Ok(handle)
     }
@@ -1457,7 +1869,7 @@ impl DeviceRef {
 
         let mut submissions = VecDeque::new();
         if submissions.try_reserve_exact(count).is_err() {
-            self.inner.undo_submission_admission(
+            self.inner.release_submission_admission(
                 if is_flush {
                     RequestOp::Flush
                 } else {
@@ -1485,7 +1897,7 @@ impl DeviceRef {
             .channel
             .send_many(submissions, admission.is_nowait());
         if let Err(send_error) = send_result {
-            self.inner.undo_submission_admission(
+            self.inner.release_submission_admission(
                 if is_flush {
                     RequestOp::Flush
                 } else {
@@ -1629,16 +2041,48 @@ fn sectors_for_blocks(logical_block_size: usize, block_count: u32) -> u64 {
         .div_ceil(512)
 }
 
-fn stop_hctxs(hctxs: &[Arc<Hctx>]) -> Result<(), BlkError> {
-    let mut first_error = None;
+struct QueueTermination {
+    error: Option<BlkError>,
+    hctxs: Vec<Arc<Hctx>>,
+    queues: Vec<Box<dyn HardwareQueue>>,
+}
+
+/// Stops all queue owners independently, retaining every owner whose queue
+/// termination could not be confirmed. Successful queue owners are released
+/// here; failed ones are returned to the caller's explicit retained owner.
+fn terminate_queues(
+    hctxs: Vec<Arc<Hctx>>,
+    detached_queues: Vec<Box<dyn HardwareQueue>>,
+) -> QueueTermination {
+    let mut error = None;
+    let mut retained_hctxs = Vec::new();
     for hctx in hctxs {
-        if let Err(error) = hctx.stop()
-            && first_error.is_none()
-        {
-            first_error = Some(error);
+        if let Err(failure) = hctx.stop() {
+            if error.is_none() {
+                error = Some(failure);
+            }
+            retained_hctxs.push(hctx);
         }
     }
-    first_error.map_or(Ok(()), Err)
+    let mut sink = DetachedCompletionSink;
+    let mut retained_queues = Vec::new();
+    for mut queue in detached_queues {
+        if let Err(failure) = queue.shutdown(&mut sink) {
+            if error.is_none() {
+                error = Some(failure);
+            }
+            warn!(
+                "quarantining detached block queue {} after shutdown failed: {failure:?}",
+                queue.id()
+            );
+            retained_queues.push(queue);
+        }
+    }
+    QueueTermination {
+        error,
+        hctxs: retained_hctxs,
+        queues: retained_queues,
+    }
 }
 
 fn quiesce_hctxs(hctxs: &[Arc<Hctx>]) {
@@ -1653,24 +2097,6 @@ impl CompletionSink for DetachedCompletionSink {
     fn complete(&mut self, request: CompletedRequest) {
         drop(request.data);
     }
-}
-
-fn shutdown_detached_queues(queues: Vec<Box<dyn HardwareQueue>>) -> Result<(), BlkError> {
-    let mut sink = DetachedCompletionSink;
-    let mut first_error = None;
-    for mut queue in queues {
-        if let Err(error) = queue.shutdown(&mut sink) {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
-            warn!(
-                "quarantining detached block queue {} after shutdown failed: {error:?}",
-                queue.id()
-            );
-            core::mem::forget(queue);
-        }
-    }
-    first_error.map_or(Ok(()), Err)
 }
 
 trait IrqRegistrationControl {

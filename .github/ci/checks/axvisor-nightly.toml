@@ -59,3 +59,19 @@ command = "cargo xtask axvisor test board --board orangepi-5-plus-robot-real-lin
 [[check.suite]]
 kind = "axvisor-board"
 board = "orangepi-5-plus-robot-real-linux"
+
+# 该用例直接读写板卡持久共享 ext4 镜像（/guest/rootfs-aarch64-orangepi-jammy-{0,1}.img），
+# 中途失败或缺少自动还原时会污染共享镜像（见 #3402 及 ext4 位图损坏），因此归入 nightly，
+# 不作为 PR 主门禁。
+[[check]]
+id = "test-axvisor-self-hosted-board-orangepi-5-plus-triple-guest-functional"
+impact_targets = ["axvisor:aarch64", "starry:aarch64"]
+name = "Board OrangePi 5 Plus · Linux + StarryOS + Zephyr"
+runner = "board"
+resource_group = "orangepi-5-plus"
+timeout_minutes = 90
+command = "cargo xtask axvisor test board --test-case board/orangepi-5-plus/triple-guest-functional --board orangepi-5-plus-triple-guest-functional"
+
+[[check.suite]]
+kind = "axvisor-board"
+board = "orangepi-5-plus-triple-guest-functional"
