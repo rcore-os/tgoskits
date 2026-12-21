@@ -4,7 +4,7 @@ use std::{boxed::Box, num::NonZeroUsize, string::String, sync::Arc, vec::Vec};
 
 use ax_memory_addr::PAGE_SIZE_4K;
 use ax_std::os::arceos::sync::RawSpinLock;
-use axaddrspace::AddrSpace;
+use axaddrspace::{AddrSpace, LinearMapping};
 use axdevice::{
     DeviceRuntime, FwCfgKernelPayload, FwCfgPayloadSlot, FwCfgPlatformConfig, RuntimeAccessPorts,
 };
@@ -72,7 +72,7 @@ pub(crate) fn sign_extend_value(value: usize, width: AccessWidth) -> usize {
 pub(crate) struct AxVMResources {
     /// Stage-2 mappings are shared with the direct-mapping device service.
     pub(crate) address_space: Arc<RawSpinLock<AddrSpace<ArchNestedPageTable>>>,
-    /// Device-facing stage-2 update port for directly mapped BAR ranges.
+    /// Owner materializer and read-only diagnostics for direct BAR mappings.
     pub(crate) stage2_remap: Arc<stage2::AxStage2Remap>,
     pub(crate) nested_paging: NestedPagingConfig,
     pub(crate) memory_regions: Vec<VMMemoryRegion>,
@@ -85,6 +85,8 @@ pub(crate) struct AxVMResources {
     pub(crate) boot_leases: Vec<MappingLease>,
     pub(crate) address_layout: Option<VmAddressLayout>,
     pub(crate) host_access: Option<HostAccess>,
+    pub(crate) defer_host_windows: bool,
+    pub(crate) platform_mapping: Option<LinearMapping>,
 }
 
 impl AxVMResources {
@@ -116,6 +118,8 @@ impl AxVMResources {
             boot_leases: Vec::new(),
             address_layout: None,
             host_access: None,
+            defer_host_windows: false,
+            platform_mapping: None,
         })
     }
 
@@ -141,20 +145,8 @@ impl AxVMResources {
         self.interrupt_controller = None;
         self.address_layout = None;
         self.host_access = None;
-        let root = self.stage2_remap.prepare_root(
-            self.nested_paging.levels,
-            self.boot_leases
-                .iter()
-                .map(|lease| axaddrspace::LinearMapping {
-                    guest: lease.range.start,
-                    host: lease.host,
-                    size: lease.range.length,
-                    flags: lease.flags,
-                }),
-        )?;
-        let root_paddr = root.page_table_root();
-        self.stage2_remap.install_boot_root(root)?;
-        self.nested_paging.root_paddr = root_paddr;
+        self.defer_host_windows = false;
+        self.platform_mapping = None;
         Ok(self.devices.take())
     }
 }
@@ -260,24 +252,12 @@ impl AxVM {
     pub(crate) fn config_mut(&mut self) -> &mut AxVMConfig {
         &mut self.config
     }
-    pub(crate) fn host_dma_blocker(&self) -> Option<HostDmaBlocker> {
-        match &self.resources.host_access {
-            Some(access) => access.dma_blocker(),
-            None => Some(HostDmaBlocker::UnpreparedAddressSpace),
-        }
-    }
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn uses_host_profile(&self) -> bool {
         self.config.uses_host_profile()
     }
     pub(crate) fn memory_regions(&self) -> Vec<VMMemoryRegion> {
         self.resources.memory_regions.clone()
-    }
-    pub(crate) fn nested_page_table_root(&self) -> HostPhysAddr {
-        self.resources
-            .address_space
-            .lock_irqsave()
-            .page_table_root()
     }
     pub(crate) fn device_access_ports(&self) -> RuntimeAccessPorts {
         self.ports.clone()
@@ -430,8 +410,8 @@ impl AxVM {
         initial_ramdisk_len: Option<usize>,
     ) -> AxVmResult<PreparedMemoryLayout> {
         if self.resources.boot_leases.is_empty() {
-            // Image copies use the leases directly. The architecture installs
-            // the complete set once, when preparing the new run's devices.
+            // Image copies use the leases directly. The control owner maps
+            // the complete set when it prepares the new run.
             let leases = self
                 .config
                 .memory_regions()

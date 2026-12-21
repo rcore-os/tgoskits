@@ -473,7 +473,6 @@ impl SharedBuffer {
     /// [`DmaAccessError::TooManySegments`] reports a scattered allocation that
     /// exceeds the device limit, and [`DmaAccessError::LengthOverflow`] an
     /// unrepresentable logical range.
-    /// Attaches the buffer to one exact device capability.
     pub fn attach(
         self: &Arc<Self>,
         dma: &DeviceDma,
@@ -494,26 +493,6 @@ impl SharedBuffer {
         // SAFETY: `make_attachment` translated every segment through `dma` and
         // the provider reports that exact capability and retains this owner.
         unsafe { DmaMapping::from_backing(dma, backing) }
-    }
-
-    /// Builds the provider used by the legacy pool-based caller. New consumers
-    /// should use [`Self::attach`] so the owner and mapping are created together.
-    pub fn direct_attachment(
-        self: &Arc<Self>,
-        dma: &DeviceDma,
-        direction: DmaDirection,
-    ) -> Result<Box<dyn DmaMappingBacking>, DmaAccessError> {
-        self.make_attachment(dma, direction, ())
-    }
-
-    /// Legacy compatibility helper retaining the exporter in the provider.
-    pub fn direct_attachment_with_owner<T: Send + Sync + 'static>(
-        self: &Arc<Self>,
-        dma: &DeviceDma,
-        direction: DmaDirection,
-        exporter: T,
-    ) -> Result<Box<dyn DmaMappingBacking>, DmaAccessError> {
-        self.make_attachment(dma, direction, exporter)
     }
 
     fn make_attachment<T: Send + Sync + 'static>(

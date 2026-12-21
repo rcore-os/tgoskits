@@ -78,28 +78,27 @@ struct ExtentState {
 }
 
 impl ExtentState {
-    /// Describes one contiguous, page-aligned run, or `None` when it is
-    /// unaligned, cannot reserve its bitmap, or ends past the top of the address space.
-    fn new(segment: PageSegment) -> Option<Self> {
+    /// Describes one contiguous, page-aligned run and reserves its bitmap.
+    fn new(segment: PageSegment) -> MmResult<Self> {
         let page_count = segment.page_count.get();
         let physical_start = segment.physical_start.as_usize();
         let virtual_start = segment.virtual_start.as_usize();
-        // The count is at most 512, so the span itself cannot overflow: only a base
-        // near the top of the address space can make the last page wrap.
-        let span = page_count * PAGE_SIZE_4K;
+        let span = page_count
+            .checked_mul(PAGE_SIZE_4K)
+            .ok_or(MmError::InvalidInput("extent span overflows"))?;
         let wrap =
             physical_start.checked_add(span).is_none() || virtual_start.checked_add(span).is_none();
         if !physical_start.is_multiple_of(PAGE_SIZE_4K)
             || !virtual_start.is_multiple_of(PAGE_SIZE_4K)
             || wrap
         {
-            return None;
+            return Err(MmError::InvalidInput("unaligned or overflowing extent"));
         }
         let words = page_count.div_ceil(WORD_BITS);
         let mut claimed = Vec::new();
-        claimed.try_reserve(words).ok()?;
+        claimed.try_reserve(words).map_err(|_| MmError::NoMemory)?;
         claimed.resize(words, 0);
-        Some(Self {
+        Ok(Self {
             physical_start: segment.physical_start,
             virtual_start: segment.virtual_start,
             page_count,
@@ -266,11 +265,12 @@ impl NonCacheableExtent {
     /// Takes ownership of `pages` as one extent.
     ///
     /// A refusal returns the owner untouched, so a caller that expected one extent
-    /// keeps its real owner: the extent never splits, merges or releases it. The
+    /// keeps its real owner: the extent never splits, merges or releases it.
     /// The extent is neutral; each claim carries its own logical usage.
-    pub(crate) fn new(pages: NonCacheablePages) -> Result<Self, NonCacheablePages> {
-        let Some(state) = ExtentState::new(pages.segment()) else {
-            return Err(pages);
+    pub(crate) fn new(pages: NonCacheablePages) -> Result<Self, (MmError, NonCacheablePages)> {
+        let state = match ExtentState::new(pages.segment()) {
+            Ok(state) => state,
+            Err(error) => return Err((error, pages)),
         };
         Ok(Self {
             pages: Some(pages),
@@ -364,16 +364,11 @@ fn extent_pages(request: &PageRequest) -> MmResult<usize> {
     Ok(pages)
 }
 
-/// Whether one extent of exactly `segment`'s shape, accounted against `request`'s
-/// usage, could lease `request` while it is still empty.
-///
-/// This judges shapes only: it proves nothing about the pages, and its purpose is to
-/// rule out a conversion whose result could never carry the run. A request the shape
-/// cannot even express answers `false` as well, so a caller can treat it like "no free
-/// run" instead of propagating an error.
-pub(crate) fn shape_admits(segment: PageSegment, request: &PageRequest) -> bool {
-    ExtentState::new(segment)
-        .is_some_and(|mut state| matches!(state.try_claim(request), Ok(Some(_))))
+/// Checks whether an empty extent of exactly `segment`'s shape could lease `request`.
+/// A shape miss is not an error, but malformed input and bitmap allocation failure
+/// are reported separately. Nothing has been converted yet.
+pub(crate) fn shape_admits(segment: PageSegment, request: &PageRequest) -> MmResult<bool> {
+    Ok(ExtentState::new(segment)?.try_claim(request)?.is_some())
 }
 
 /// Checks one start alignment: a power of two of at least one base page.
@@ -453,13 +448,12 @@ mod tests {
     #[test]
     fn claim_follows_the_window_remainder_and_virtual_grid() {
         let mut extent = state(0x10_0000, VIRT, 8);
-        let mut request = page_request(2);
-        request.placement = Placement::Within(PhysAddrRange::new(
-            PhysAddr::from_usize(0x10_2000),
-            PhysAddr::from_usize(0x10_6000),
-        ));
-        request.physical_alignment = 0x2000;
-        request.physical_alignment_offset = 0x1000;
+        let request = page_request(2)
+            .within(PhysAddrRange::new(
+                PhysAddr::from_usize(0x10_2000),
+                PhysAddr::from_usize(0x10_6000),
+            ))
+            .with_physical_alignment_offset(0x2000, 0x1000);
         let run = attempt(&mut extent, &request)
             .expect("the window holds one legal run")
             .segment();
@@ -469,10 +463,9 @@ mod tests {
 
         // The same physical remainder lands on an odd page, whose virtual start a
         // 0x2000 alignment refuses: the virtual grid is judged on its own.
-        let mut request = page_request(1);
-        request.physical_alignment = 0x2000;
-        request.physical_alignment_offset = 0x1000;
-        request.virtual_alignment = 0x2000;
+        let request = page_request(1)
+            .with_physical_alignment_offset(0x2000, 0x1000)
+            .with_virtual_alignment(0x2000);
         assert!(unplaceable(&mut extent, &request));
     }
 
@@ -498,22 +491,36 @@ mod tests {
     #[test]
     fn one_extent_shares_one_leaf_between_logical_usages() {
         let mut extent = state(0x10_0000, VIRT, 2);
-        let mut foreign = page_request(1);
-        foreign.usage = UsageKind::VirtMem;
+        let dma = claim(&mut extent, 1);
+        let virt_mem = attempt(&mut extent, &page_request(1).with_usage(UsageKind::VirtMem))
+            .expect("a different usage leases the second page from the same extent");
+        assert_eq!(virt_mem.usage, UsageKind::VirtMem);
+        assert_eq!(virt_mem.segment().physical_start.as_usize(), 0x10_1000);
+        assert!(unplaceable(&mut extent, &page_request(1)));
 
-        assert!(attempt(&mut extent, &foreign).is_some());
+        free(&mut extent, &dma);
         assert!(
             !extent.is_idle(),
-            "a foreign usage still reserves the claim"
+            "the other usage still keeps the extent busy"
         );
-        assert!(attempt(&mut extent, &page_request(1)).is_some());
+        let reused = claim(&mut extent, 1);
+        assert_eq!(
+            reused.segment().physical_start,
+            dma.segment().physical_start
+        );
+        free(&mut extent, &reused);
+        free(&mut extent, &virt_mem);
+        assert!(
+            extent.is_idle(),
+            "only the last release makes backing reclaimable"
+        );
     }
 
     #[test]
     fn the_periodic_boundary_moves_the_start_or_claims_nothing() {
-        let mut extent = state(0x10_1000, VIRT, 2);
-        let mut request = page_request(2);
-        request.physical_boundary = Some(PhysicalBoundary {
+        // The two-page run still fits after skipping the first page.
+        let mut extent = state(0x10_1000, VIRT, 3);
+        let request = page_request(2).with_physical_boundary(PhysicalBoundary {
             period: nz(0x4000),
             offset: 0x2000,
             length: nz(0x2000),
@@ -531,8 +538,7 @@ mod tests {
         // A sub-page translation leaves every page start too close to the period end,
         // and a failed search reserves nothing.
         let mut extent = state(0x10_0000, VIRT, 2);
-        let mut request = page_request(1);
-        request.physical_boundary = Some(PhysicalBoundary {
+        let request = page_request(1).with_physical_boundary(PhysicalBoundary {
             period: nz(0x1000),
             offset: 0x800,
             length: nz(0x1000),
@@ -570,14 +576,14 @@ mod tests {
 
     #[test]
     fn shapes_that_are_not_one_extent_or_not_one_run_are_refused() {
-        assert!(ExtentState::new(segment(0x10_0000, VIRT, 512)).is_some());
-        assert!(ExtentState::new(segment(0x10_0000, VIRT, 513)).is_some());
+        assert!(ExtentState::new(segment(0x10_0000, VIRT, 512)).is_ok());
+        assert!(ExtentState::new(segment(0x10_0000, VIRT, 513)).is_ok());
         assert!(
-            ExtentState::new(segment(0x10_0500, VIRT, 1)).is_none(),
+            ExtentState::new(segment(0x10_0500, VIRT, 1)).is_err(),
             "a run starts on a whole page"
         );
         assert!(
-            ExtentState::new(segment(0x10_0000, usize::MAX - 0xFFF, 2)).is_none(),
+            ExtentState::new(segment(0x10_0000, usize::MAX - 0xFFF, 2)).is_err(),
             "a last page past the top of the address space would wrap"
         );
 
@@ -586,24 +592,22 @@ mod tests {
         // Scatter, an alignment below a page, an in-page remainder, a remainder at its
         // own alignment and an empty window. Usage is not a shape error; it is carried
         // by each claim independently.
-        let mut requests = [page_request(2); 5];
-        requests[0].layout = PageLayout::Scatter;
-        requests[1].physical_alignment = 0x800;
-        requests[2].physical_alignment = 0x2000;
-        requests[2].physical_alignment_offset = 0x800;
-        requests[3].physical_alignment = 0x2000;
-        requests[3].physical_alignment_offset = 0x2000;
-        requests[4].placement = Placement::Within(PhysAddrRange::new(
-            PhysAddr::from_usize(0x10_0000),
-            PhysAddr::from_usize(0x10_0000),
-        ));
+        let requests = [
+            PageRequest::scatter(nz(2), UsageKind::Dma),
+            page_request(2).with_physical_alignment(0x800),
+            page_request(2).with_physical_alignment_offset(0x2000, 0x800),
+            page_request(2).with_physical_alignment_offset(0x2000, 0x2000),
+            page_request(2).within(PhysAddrRange::new(
+                PhysAddr::from_usize(0x10_0000),
+                PhysAddr::from_usize(0x10_0000),
+            )),
+        ];
         for request in requests {
             assert!(refused(&mut extent, &request));
         }
 
         // A transfer longer than the run it would be carried by.
-        let mut long = page_request(1);
-        long.physical_boundary = Some(PhysicalBoundary {
+        let long = page_request(1).with_physical_boundary(PhysicalBoundary {
             period: nz(0x2000),
             offset: 0,
             length: nz(0x2000),

@@ -5,11 +5,13 @@ use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 use core::ffi::c_int;
 use core::{borrow::Borrow, ffi::c_void, mem::ManuallyDrop, num::NonZeroUsize, ptr};
 
-use ax_alloc::{PageRequest, PageSegment, Placement, UsageKind};
+#[cfg(feature = "rknpu")]
+use ax_alloc::PageSegment;
+use ax_alloc::{PageRequest, Placement, UsageKind};
 use ax_memory_addr::PAGE_SIZE_4K;
 use ax_mm::{CpuSyncPhase, MmError, SharedBuffer};
 use axpoll::{IoEvents, Pollable};
-use dma_api::CpuMemoryType;
+use dma_api::{CpuMemoryType, DeviceDma, DmaDirection, DmaMapping};
 use linux_raw_sys::general::DMA_BUF_MAGIC;
 
 use super::{FileLike, Kstat, StatfsIdentity, dma_buf_seek};
@@ -19,7 +21,8 @@ use crate::{
         buffer::{
             dma_buf::BufferRef,
             prime::{
-                DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps, MappedSegments, unmap_direct,
+                DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps, attachment_errno,
+                unmap_direct,
             },
         },
         session::anon_file::File as AnonymousFile,
@@ -30,6 +33,7 @@ use crate::{
 
 struct DmaBufAlloc {
     buffer: ManuallyDrop<Arc<SharedBuffer>>,
+    #[cfg(feature = "rknpu")]
     segment: PageSegment,
     #[cfg(feature = "rknpu")]
     _quota: Option<ax_driver::rknpu::GemReservation>,
@@ -95,8 +99,11 @@ impl DmaBufFile {
             unsafe { buffer.release_after_retirement() }.map_err(|_| StarryError::BadState)?;
             return Err(StarryError::BadState);
         };
+        #[cfg(not(feature = "rknpu"))]
+        let _ = segment;
         let alloc = Arc::try_new(DmaBufAlloc {
             buffer: ManuallyDrop::new(Arc::new(buffer)),
+            #[cfg(feature = "rknpu")]
             segment,
             #[cfg(feature = "rknpu")]
             _quota: None,
@@ -179,19 +186,13 @@ impl DmaBufFile {
         device: &mut rockchip_rga::RockchipRga,
         direction: dma_api::DmaDirection,
     ) -> StarryResult<dma_api::DmaMapping> {
-        let backing = self
-            .alloc
+        self.alloc
             .buffer
-            .direct_attachment_with_owner(device.dma(), direction, self.alloc.clone())
-            .map_err(|_| StarryError::InvalidInput)?;
-        // SAFETY: ax-mm derived the segments and cache policy for this exact
-        // device. All attachments use the same buffer's access gate and
-        // the exporter is retained even if the job is quarantined.
-        unsafe { device.import_blit_mapping(backing) }.map_err(|err| match err {
-            rdif_blit::BlitError::NoMemory => StarryError::NoMemory,
-            rdif_blit::BlitError::Offline => StarryError::Io,
-            _ => StarryError::InvalidInput,
-        })
+            .attach_with_owner(device.dma(), direction, self.alloc.clone())
+            .map_err(|error| match error {
+                dma_api::DmaAccessError::Dma(dma_api::DmaError::NoMemory) => StarryError::NoMemory,
+                _ => StarryError::InvalidInput,
+            })
     }
 
     /// Physical base address.
@@ -217,7 +218,7 @@ pub(crate) use access::DmaBufAccess;
 mod access {
     use alloc::vec::Vec;
 
-    use dma_api::{DeviceDma, DmaAccessError, DmaAccessId, DmaAccessPool, DmaDirection};
+    use dma_api::{DmaAccessError, DmaAccessId, DmaAccessPool};
 
     use super::*;
 
@@ -256,15 +257,11 @@ mod access {
                 id
             } else {
                 let direction = DmaDirection::Bidirectional;
-                let backing = file
+                let mapping = file
                     .alloc
                     .buffer
-                    .direct_attachment(&self.dma, direction)
+                    .attach_with_owner(&self.dma, direction, file.alloc.clone())
                     .map_err(access_error)?;
-                // SAFETY: ax-mm translated the real owner for this device.
-                // The same gate covers every import. Nothing has started yet.
-                let mapping =
-                    unsafe { self.pool.import_mapping(backing) }.map_err(access_error)?;
                 let id = self
                     .pool
                     .begin_access(&mapping, direction)
@@ -324,8 +321,9 @@ static STARRY_DMABUF_OPS: DmaBufOps = DmaBufOps {
 /// If non-null, `attachment` must point to a live `DmaBufAttachment` initialized by the DMA-BUF subsystem.
 unsafe fn starry_dmabuf_map(
     attachment: *mut DmaBufAttachment,
-    _direction: i32,
-) -> Result<MappedSegments, i32> {
+    dma: &DeviceDma,
+    direction: DmaDirection,
+) -> Result<DmaMapping, i32> {
     if attachment.is_null() {
         return Err(-crate::compat::drm::runtime::config::EINVAL);
     }
@@ -338,13 +336,11 @@ unsafe fn starry_dmabuf_map(
     }
     // SAFETY: `r#priv` was verified non-null and points to the live `StarryDmaBufExport` installed during export.
     let owner = unsafe { &*(*dma_buf).r#priv.cast::<StarryDmaBufExport>() };
-    // SAFETY: The attachment remains live throughout the map callback.
-    let device = unsafe { (*attachment).dev };
-    crate::compat::drm::prime_dma_segments(
-        device,
-        owner.alloc.segment.physical_start.as_usize() as u64,
-        owner.alloc.buffer.mapped_len(),
-    )
+    owner
+        .alloc
+        .buffer
+        .attach_with_owner(dma, direction, owner.alloc.clone())
+        .map_err(attachment_errno)
 }
 
 /// # Safety

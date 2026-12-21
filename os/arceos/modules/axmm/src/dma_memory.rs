@@ -72,6 +72,28 @@ enum SwitchOutcome {
     Unconfirmed(MmError),
 }
 
+/// Failed conversion after the page owner resolved its resource disposition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConversionError {
+    /// No descriptor changed; the write-back pages were returned to the allocator.
+    Restored(MmError),
+    /// The switch was unconfirmed; the record and the pages remain quarantined.
+    Quarantined,
+}
+
+impl From<ConversionError> for MmError {
+    fn from(error: ConversionError) -> Self {
+        match error {
+            ConversionError::Restored(error) => error,
+            // In particular, never let a quarantined conversion appear as a
+            // retryable NoMemory to the DMA candidate search. The cause was logged.
+            ConversionError::Quarantined => {
+                Self::BadState("direct-map attribute switch for DMA pages is unconfirmed")
+            }
+        }
+    }
+}
+
 /// What the record of a run becomes after one switch attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RecordDisposition {
@@ -139,7 +161,7 @@ unsafe impl Send for MovableScratch {}
 /// Counters for observable non-cacheable conversion outcomes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NonCacheableStats {
-    /// Number of conversion transactions started.
+    /// Number of conversion attempts, including preflight.
     pub conversion_attempts: usize,
     /// Number of conversions that were not applied or became unconfirmed.
     pub conversion_failures: usize,
@@ -232,48 +254,20 @@ impl NonCacheablePages {
     /// core that expects non-cacheable memory, is the intended use and is allowed
     /// once this call returned.
     pub unsafe fn convert(pages: OwnedPages) -> MmResult<Self> {
-        CONVERSION_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-        // `contiguous_segment` refuses a layout spread over several blocks and
-        // cuts the run at the requested pages, so the rounded tail of the last
-        // block is not part of this request.
-        let Some(requested_segment) = pages.contiguous_segment() else {
-            return Err(MmError::InvalidInput(
-                "page request is not one contiguous block",
-            ));
-        };
-        // The conversion owner covers the allocator's real reservation, including
-        // buddy rounding and leaf padding. The public NC allocation may expose a
-        // smaller logical run, but the attribute transaction must cover all pages
-        // physically retained by this owner.
-        let owner_pages = pages.allocated_pages();
-        let Some(owner_count) = NonZeroUsize::new(owner_pages) else {
-            return Err(MmError::InvalidInput("empty non-cacheable owner"));
-        };
-        let segment = PageSegment {
-            physical_start: requested_segment.physical_start,
-            virtual_start: requested_segment.virtual_start,
-            page_count: owner_count,
-        };
-        let size = run_size(segment)?;
-        platform_ready()?;
-        verify_free_ram_run(segment.physical_start, size)?;
-        if !segment.physical_start.is_aligned_4k()
-            || !segment.virtual_start.is_aligned_4k()
-            || segment.virtual_start != phys_to_virt(segment.physical_start)
-        {
-            return Err(MmError::BadState(
-                "DMA pages are not mapped at their direct-map address",
-            ));
-        }
+        // SAFETY: the caller proves exclusivity for the same whole run.
+        unsafe { Self::convert_with_status(pages) }.map_err(MmError::from)
+    }
 
-        // Reserved outside the kernel address-space lock, so a reclaiming
-        // allocator cannot re-enter the lock this reservation is used under.
-        // Whole live leaves bound the count: the smallest leaf is a base page.
-        let mut scratch = MovableScratch(LeafReplacementScratch::<ArchPagingMeta>::new());
-        scratch
-            .0
-            .try_reserve(segment.page_count.get())
-            .map_err(|_| MmError::NoMemory)?;
+    /// Converts a run and reports whether a failure returned or quarantined its pages.
+    ///
+    /// # Safety
+    /// The caller must provide the whole-run exclusivity required by [`Self::convert`].
+    pub(crate) unsafe fn convert_with_status(pages: OwnedPages) -> Result<Self, ConversionError> {
+        CONVERSION_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        let (segment, size, mut scratch) = prepare_conversion(&pages).map_err(|error| {
+            CONVERSION_FAILURES.fetch_add(1, Ordering::Relaxed);
+            ConversionError::Restored(error)
+        })?;
 
         match switch_direct_map_run(
             segment,
@@ -294,7 +288,8 @@ impl NonCacheablePages {
                 // Nothing changed and no record remains: the pages are ordinary
                 // memory again and return through the owner this call holds.
                 drop(pages);
-                Err(error)
+                CONVERSION_FAILURES.fetch_add(1, Ordering::Relaxed);
+                Err(ConversionError::Restored(error))
             }
             SwitchOutcome::Unconfirmed(error) => {
                 // The run may be partly non-cacheable and nothing proves which
@@ -302,9 +297,8 @@ impl NonCacheablePages {
                 // future write-back mapping may see them again.
                 core::mem::forget(pages);
                 log_quarantine(segment, size, error);
-                Err(MmError::BadState(
-                    "direct-map attribute switch for DMA pages is unconfirmed",
-                ))
+                CONVERSION_FAILURES.fetch_add(1, Ordering::Relaxed);
+                Err(ConversionError::Quarantined)
             }
         }
     }
@@ -385,6 +379,52 @@ impl Drop for NonCacheablePages {
             MmError::BadState("non-cacheable DMA pages were dropped without release"),
         );
     }
+}
+
+/// Validates the backing and reserves all conversion scratch before touching the page table.
+fn prepare_conversion(pages: &OwnedPages) -> MmResult<(PageSegment, usize, MovableScratch)> {
+    // `contiguous_segment` refuses a layout spread over several blocks and
+    // cuts the run at the requested pages, so the rounded tail of the last
+    // block is not part of this request.
+    let Some(requested_segment) = pages.contiguous_segment() else {
+        return Err(MmError::InvalidInput(
+            "page request is not one contiguous block",
+        ));
+    };
+    // The conversion owner covers the allocator's real reservation, including
+    // buddy rounding and leaf padding. The public NC allocation may expose a
+    // smaller logical run, but the attribute transaction must cover all pages
+    // physically retained by this owner.
+    let owner_pages = pages.allocated_pages();
+    let Some(owner_count) = NonZeroUsize::new(owner_pages) else {
+        return Err(MmError::InvalidInput("empty non-cacheable owner"));
+    };
+    let segment = PageSegment {
+        physical_start: requested_segment.physical_start,
+        virtual_start: requested_segment.virtual_start,
+        page_count: owner_count,
+    };
+    let size = run_size(segment)?;
+    platform_ready()?;
+    verify_free_ram_run(segment.physical_start, size)?;
+    if !segment.physical_start.is_aligned_4k()
+        || !segment.virtual_start.is_aligned_4k()
+        || segment.virtual_start != phys_to_virt(segment.physical_start)
+    {
+        return Err(MmError::BadState(
+            "DMA pages are not mapped at their direct-map address",
+        ));
+    }
+
+    // Reserved outside the kernel address-space lock, so a reclaiming
+    // allocator cannot re-enter the lock this reservation is used under.
+    // Whole live leaves bound the count: the smallest leaf is a base page.
+    let mut scratch = MovableScratch(LeafReplacementScratch::<ArchPagingMeta>::new());
+    scratch
+        .0
+        .try_reserve(segment.page_count.get())
+        .map_err(|_| MmError::NoMemory)?;
+    Ok((segment, size, scratch))
 }
 
 /// Checks the hardware root and the whole-leaf run before anything is touched.

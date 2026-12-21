@@ -341,13 +341,12 @@ impl DeviceModel for IvshmemPciModel {
                     operation: "build ivshmem PCI endpoint",
                     detail: error.to_string(),
                 })?;
-        let stage2_remap =
-            context
-                .stage2_remap()
-                .ok_or_else(|| DeviceManagerError::InvalidConfig {
-                    operation: "build ivshmem PCI endpoint",
-                    detail: "no stage-2 intent sink was injected into this VM".into(),
-                })?;
+        context
+            .stage2_remap()
+            .ok_or_else(|| DeviceManagerError::InvalidConfig {
+                operation: "build ivshmem PCI endpoint",
+                detail: "the VM does not provide direct-mapping support".into(),
+            })?;
         let msi = context.msi(MSI_RESOURCE_SLOT)?;
         let registers = Arc::new(Mutex::new(IvshmemRegisters::new()));
         let msix = Arc::new(Mutex::new(MsixState::new()));
@@ -358,8 +357,7 @@ impl DeviceModel for IvshmemPciModel {
             msi,
             Arc::clone(&online),
         ));
-        let direct_plans =
-            DirectPlanManager::new(context.node_id(), stage2_remap, Arc::clone(&online));
+        let direct_plans = DirectPlanManager::new(context.node_id(), Arc::clone(&online));
         let function = IvshmemPciFunction {
             attachment,
             registers,
@@ -417,182 +415,53 @@ struct IvshmemPciFunction {
 /// control owner after vCPU confirmation.
 struct DirectPlanManager {
     owner: DeviceNodeId,
-    stage2_remap: Arc<dyn Stage2Remap>,
     online: Arc<AtomicBool>,
-    transition: RawSpinLock<()>,
     state: RawSpinLock<DirectPlanState>,
 }
 
-/// Recorded BAR2 plan of one endpoint.
-///
-/// `plan` always describes the currently assigned BAR2 GPA, whether or not it
-/// is installed, so the VM address-space build can reserve the range before the
-/// guest enables decoding.
+/// Endpoint configuration, not a record of installed guest translations.
+#[derive(Default)]
 struct DirectPlanState {
     plan: Option<Arc<IvshmemDirectPlan>>,
-    /// Whether `plan` is currently installed in the guest stage-2.
-    installed: bool,
-    /// Newest accepted BAR relocation; older callbacks are ignored.
-    latest_revision: Option<PciBarRevision>,
-    /// Newest accepted command snapshot; older callbacks are ignored.
-    latest_command_revision: Option<PciCommandRevision>,
-    /// Guest `Command.MemorySpace` decode gate.
     memory_space_enabled: bool,
-    /// BAR2 GPA restored by a PCI lifecycle reset.
     bound_gpa: Option<u64>,
 }
 
 impl DirectPlanManager {
-    fn new(
-        owner: DeviceNodeId,
-        stage2_remap: Arc<dyn Stage2Remap>,
-        online: Arc<AtomicBool>,
-    ) -> Self {
+    fn new(owner: DeviceNodeId, online: Arc<AtomicBool>) -> Self {
         Self {
             owner,
-            stage2_remap,
             online,
-            transition: RawSpinLock::new(()),
-            state: RawSpinLock::new(DirectPlanState {
-                plan: None,
-                installed: false,
-                latest_revision: None,
-                latest_command_revision: None,
-                memory_space_enabled: false,
-                bound_gpa: None,
-            }),
+            state: RawSpinLock::new(DirectPlanState::default()),
         }
     }
 
-    /// Records the bind-time plan and its power-on BAR2 GPA.
-    ///
-    /// Firmware has not enabled memory-space decoding yet at bind time, so the
-    /// plan is usually recorded without touching stage-2. It is still reported
-    /// through [`Self::mappings`] so the VM address-space build reserves the
-    /// BAR2 GPA range before the first guest access.
-    fn bind(&self, new_plan: IvshmemDirectPlan) -> DeviceResult {
-        let bound_gpa = new_plan.bar2_gpa();
-        let _transition = self.transition.lock_irqsave();
+    /// Records the assignment even though power-on decoding is disabled.
+    fn bind(&self, plan: IvshmemDirectPlan) -> DeviceResult {
         self.ensure_online()?;
-        self.record_target(Some(new_plan), None)?;
         let mut state = self.state.lock_irqsave();
-        state.latest_revision = Some(PciBarRevision::initial());
-        state.bound_gpa = Some(bound_gpa);
+        state.bound_gpa = Some(plan.bar2_gpa());
+        state.plan = Some(Arc::new(plan));
         Ok(())
     }
 
-    /// Records one accepted BAR2 relocation, ignoring stale callbacks.
-    fn replace_ordered(
-        &self,
-        revision: PciBarRevision,
-        new_plan: IvshmemDirectPlan,
-    ) -> DeviceResult {
-        let _transition = self.transition.lock_irqsave();
+    /// Restores endpoint configuration only. A VM reset retires the old run
+    /// and binds a new power-on endpoint; it never remaps through this callback.
+    fn reset(&self, plan: IvshmemDirectPlan, command: PciCommandState) -> DeviceResult {
         self.ensure_online()?;
-        if self
-            .state
-            .lock_irqsave()
-            .latest_revision
-            .is_some_and(|latest| revision <= latest)
-        {
-            return Ok(());
-        }
-        self.record_target(Some(new_plan), None)?;
-        self.state.lock_irqsave().latest_revision = Some(revision);
-        Ok(())
-    }
-
-    /// Restores the power-on BAR2 plan after a PCI lifecycle reset.
-    ///
-    /// The root restored its power-on config too, so the command snapshot that
-    /// comes with the reset decides the gate: a power-on `Command` keeps
-    /// decoding disabled until the guest enables it again. The BAR revision
-    /// keeps advancing across the reset, so the plan is replaced
-    /// unconditionally just like the root's own BAR route.
-    fn reset(&self, new_plan: IvshmemDirectPlan, command: PciCommandState) -> DeviceResult {
-        let _transition = self.transition.lock_irqsave();
-        self.ensure_online()?;
-        self.record_target(Some(new_plan), Some(command.memory_space_enable()))?;
-        self.state.lock_irqsave().latest_command_revision = Some(command.revision());
-        Ok(())
-    }
-
-    /// Applies one command snapshot to the memory-space gate.
-    fn command_changed(
-        &self,
-        memory_space_enabled: bool,
-        revision: PciCommandRevision,
-    ) -> DeviceResult {
-        let _transition = self.transition.lock_irqsave();
-        self.ensure_online()?;
-        if self
-            .state
-            .lock_irqsave()
-            .latest_command_revision
-            .is_some_and(|latest| revision <= latest)
-        {
-            return Ok(());
-        }
-        self.record_target(None, Some(memory_space_enabled))?;
-        self.state.lock_irqsave().latest_command_revision = Some(revision);
-        Ok(())
-    }
-
-    /// Records the target mapping view and gate for the control transaction.
-    ///
-    /// Runs with `transition` held. `next_plan` replaces the recorded plan; the
-    /// ranges of the previously installed plan are revoked in the same update,
-    /// so a relocation never exposes a window with no mapping.
-    fn record_target(
-        &self,
-        next_plan: Option<IvshmemDirectPlan>,
-        next_gate: Option<bool>,
-    ) -> DeviceResult {
-        let next_plan = next_plan.map(Arc::new);
-        let (enabled, installed, update) = {
-            let state = self.state.lock_irqsave();
-            let enabled = next_gate.unwrap_or(state.memory_space_enabled);
-            let desired = next_plan
-                .as_ref()
-                .or(state.plan.as_ref())
-                .filter(|_| enabled);
-            let current = state.plan.as_ref().filter(|_| state.installed);
-            let changed = current.map(|p| p.bar2_gpa()) != desired.map(|p| p.bar2_gpa());
-            (
-                enabled,
-                desired.is_some(),
-                changed.then(|| desired.cloned()),
-            )
-        };
-        if let Some(plan) = update {
-            if plan.is_some() {
-                self.ensure_online()?;
-            }
-            self.stage2_remap
-                .submit_target(&self.owner, plan.as_ref())?;
-        }
-        // Publish the gate and plan together. The control owner consumes the
-        // resulting `PciDirectChange` and installs it in the candidate root.
+        require_power_on_decode(command)?;
         let mut state = self.state.lock_irqsave();
-        state.memory_space_enabled = enabled;
-        if let Some(plan) = next_plan {
-            state.plan = Some(plan);
-        }
-        state.installed = installed;
+        state.plan = Some(Arc::new(plan));
+        state.memory_space_enabled = false;
         Ok(())
     }
 
-    /// Closes the endpoint and revokes its installed BAR2 mapping.
-    ///
-    /// The online gate and plan transition share this lock, so no replacement
-    /// can commit after stop has closed the endpoint. A failed stage-2 revoke
-    /// keeps the plan recorded for lifecycle teardown to retry.
-    fn close(&self) -> DeviceResult {
-        let _transition = self.transition.lock_irqsave();
+    /// Close the device's activity after PCI admissions have been drained.
+    /// The control owner retains any committed mapping and its backing until
+    /// the vCPUs and their stage-2 root are retired.
+    fn close(&self) {
         self.online.store(false, Ordering::Release);
-        self.record_target(None, Some(false))?;
-        self.state.lock_irqsave().plan = None;
-        Ok(())
+        *self.state.lock_irqsave() = DirectPlanState::default();
     }
 
     fn ensure_online(&self) -> DeviceResult {
@@ -600,7 +469,7 @@ impl DirectPlanManager {
             return Ok(());
         }
         Err(DeviceError::InvalidState {
-            operation: "commit ivshmem direct mappings",
+            operation: "access ivshmem BAR configuration",
             detail: "ivshmem endpoint is stopped".into(),
         })
     }
@@ -619,18 +488,19 @@ impl DirectPlanManager {
             .unwrap_or_default()
     }
 
-    #[cfg(test)]
-    fn bar2_gpa(&self) -> Option<u64> {
-        self.state
-            .lock_irqsave()
-            .plan
-            .as_ref()
-            .map(|plan| plan.bar2_gpa())
-    }
-
     fn bound_gpa(&self) -> Option<u64> {
         self.state.lock_irqsave().bound_gpa
     }
+}
+
+fn require_power_on_decode(command: PciCommandState) -> DeviceResult {
+    if command.memory_space_enable() {
+        return Err(DeviceError::InvalidState {
+            operation: "initialize ivshmem PCI Command",
+            detail: "BAR decoding must be enabled through a paused owner transaction".into(),
+        });
+    }
+    Ok(())
 }
 
 /// Records doorbell state and injects the endpoint's planned MSI-X message.
@@ -879,16 +749,6 @@ impl IvshmemPciFunction {
             detail: error.to_string(),
         })
     }
-
-    /// Submits one BAR2 plan through the transactional plan owner after a PCI
-    /// lifecycle reset restored the power-on BAR route.
-    fn restore_direct_plan(
-        &self,
-        new_plan: IvshmemDirectPlan,
-        command: PciCommandState,
-    ) -> DeviceResult {
-        self.direct_plans.reset(new_plan, command)
-    }
 }
 
 /// Builds the denial error for one rejected BAR2 write.
@@ -975,26 +835,13 @@ impl PciFunction for IvshmemPciFunction {
             }
             PciConfigWriteChange::Bar { .. } => {}
         }
-        let installed = enabled && plan.is_some();
         Ok(PciDirectChange {
             owner: manager.owner.clone(),
             plan: plan.clone().filter(|_| enabled),
             publish: Box::new(move || {
                 let mut state = self.direct_plans.state.lock_irqsave();
                 state.plan = plan;
-                state.installed = installed;
                 state.memory_space_enabled = enabled;
-                match change {
-                    PciConfigWriteChange::Command { candidate, .. } => {
-                        state.latest_command_revision = Some(candidate.revision())
-                    }
-                    PciConfigWriteChange::Bar { revision, bar, .. }
-                        if bar.value() == SHARED_MEMORY_BAR_INDEX =>
-                    {
-                        state.latest_revision = Some(revision)
-                    }
-                    PciConfigWriteChange::Bar { .. } => {}
-                }
             }),
         })
     }
@@ -1011,22 +858,15 @@ impl PciFunction for IvshmemPciFunction {
         &SUPPORTED_CONFIG_EFFECTS
     }
 
-    /// Tracks the guest `Command.MemorySpace` gate of the BAR2 direct mapping.
-    ///
-    /// Real PCI firmware enumerates BARs with decoding disabled and only then
-    /// sets `Command.MemorySpace`, so the bind-time plan is usually recorded
-    /// without a stage-2 mapping. Enabling the bit installs the current plan;
-    /// clearing it revokes the mapping while keeping `bound_gpa` so a later
-    /// re-enable can restore it. A snapshot older than the newest accepted one
-    /// is ignored, because callbacks run outside the root lock.
+    // Called during binding for the initial Command value. Runtime writes use
+    // prepare_direct_change and update endpoint configuration only on commit.
     fn command_changed(
         &self,
         command: PciCommandState,
         _context: &mut dyn PciEndpointContext,
     ) -> DeviceResult {
-        self.ensure_online("apply ivshmem PCI command state")?;
-        self.direct_plans
-            .command_changed(command.memory_space_enable(), command.revision())
+        self.ensure_online("initialize ivshmem PCI command state")?;
+        require_power_on_decode(command)
     }
 
     fn notify_bar_assignment(&self, bars: &[BarAssignment]) -> DeviceResult {
@@ -1042,22 +882,6 @@ impl PciFunction for IvshmemPciFunction {
         };
         let plan = self.derive_plan(assignment.gpa())?;
         self.direct_plans.bind(plan)
-    }
-
-    fn notify_bar_relocated(
-        &self,
-        bar: PciBarIndex,
-        new_gpa: u64,
-        revision: PciBarRevision,
-    ) -> DeviceResult {
-        if bar.value() != SHARED_MEMORY_BAR_INDEX {
-            // Only BAR2 leaves the emulated path; other relocations do not
-            // affect this endpoint's mappings.
-            return Ok(());
-        }
-        self.ensure_online("relocate ivshmem BAR2 mappings")?;
-        let plan = self.derive_plan(new_gpa)?;
-        self.direct_plans.replace_ordered(revision, plan)
     }
 
     fn direct_mappings(&self) -> std::vec::Vec<DirectMapping> {
@@ -1249,11 +1073,9 @@ impl PciFunction for IvshmemPciFunction {
         // Endpoint reset clears the local registers, the MSI-X capability
         // state, zeroes this peer's state-table entry, and publishes a new
         // lifecycle epoch before notifying surviving peers. The rest of the
-        // shared backing stays intact for the other peers. The root has already
-        // restored its power-on BAR route, so the endpoint atomically restores
-        // the matching bind-time plan; the power-on `Command` decides whether
-        // that plan is mapped immediately or waits for the guest to enable
-        // memory-space decoding again.
+        // shared backing stays intact for the other peers. Restore the
+        // bind-time configuration with decoding off. VM reset retires the
+        // previous translation root and prepares a fresh run.
         self.ensure_online("reset ivshmem endpoint")?;
         let result = self
             .reset_endpoint_state("reset ivshmem endpoint")
@@ -1265,7 +1087,8 @@ impl PciFunction for IvshmemPciFunction {
                         operation: "reset ivshmem direct mappings",
                         detail: "the endpoint has no bind-time BAR2 assignment".into(),
                     })?;
-                self.restore_direct_plan(self.derive_plan(bound_gpa)?, command)
+                self.direct_plans
+                    .reset(self.derive_plan(bound_gpa)?, command)
             });
         if result.is_err() {
             self.online.store(false, Ordering::Release);
@@ -1277,11 +1100,7 @@ impl PciFunction for IvshmemPciFunction {
         if self.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        // Close the endpoint and revoke its direct mapping before releasing any
-        // link or backing owner. The direct-plan transition gate sets `online`
-        // false before inspecting the current plan, so an in-flight replacement
-        // completes first and a later one observes the closed endpoint.
-        self.direct_plans.close()?;
+        self.direct_plans.close();
         let result = self.reset_endpoint_state("stop ivshmem endpoint");
         if result.is_ok() || !self.attachment.is_current() {
             self.stopped.store(true, Ordering::Release);
@@ -1313,18 +1132,6 @@ mod tests {
 
     fn test_host_key() -> PciHostKey {
         PciHostKey::new(TEST_HOST_KEY).expect("static test PCI host key is valid")
-    }
-
-    impl DirectPlanManager {
-        /// Test harness: opens the guest memory-space gate and reconciles.
-        ///
-        /// Only the PCI runtime can mint the root-owned command revision that
-        /// [`DirectPlanManager::command_changed`] orders against, so a
-        /// plan-manager unit test drives the gate directly.
-        fn open_memory_space_for_test(&self) {
-            let _transition = self.transition.lock_irqsave();
-            self.record_target(None, Some(true)).unwrap();
-        }
     }
 
     /// Provider for adapter tests: every request owns real page-aligned heap
@@ -1426,8 +1233,8 @@ mod tests {
         )))
     }
 
-    /// In-memory stage-2 port for adapter tests: mappings are recorded, and
-    /// per-owner commits replace each other without touching page tables.
+    /// Adapter-test owner. Failure to materialize the target leaves both the
+    /// prior mapping view and the reserved PCI transition unpublished.
     #[derive(Default)]
     struct TestStage2Remap {
         committed: Mutex<BTreeMap<DeviceNodeId, Vec<DirectMapping>>>,
@@ -1448,33 +1255,34 @@ mod tests {
         fn updates(&self) -> Vec<TestStage2Update> {
             self.updates.lock().unwrap().clone()
         }
-    }
-
-    impl Stage2Remap for TestStage2Remap {
-        fn submit_target(
-            &self,
-            owner: &DeviceNodeId,
-            plan: Option<&Arc<IvshmemDirectPlan>>,
-        ) -> Result<(), DeviceError> {
-            let commit = plan.map_or(&[][..], |plan| plan.mappings());
-            self.updates.lock().unwrap().push(TestStage2Update {
-                commit: commit.to_vec(),
-            });
-            if self.fail_next_update.swap(false, Ordering::AcqRel) {
+        fn commit(&self, pending: PausedPciWrite) -> DeviceResult {
+            let (owner, plan) = pending.mapping();
+            let owner = owner.clone();
+            let plan = plan.map(|plan| plan.mappings().to_vec());
+            let changed = self.committed.lock().unwrap().get(&owner) != plan.as_ref();
+            if changed && self.fail_next_update.swap(false, Ordering::AcqRel) {
                 return Err(DeviceError::Backend {
-                    operation: "test stage-2 intent submission",
+                    operation: "materialize test PCI mapping",
                     detail: "injected failure".into(),
                 });
             }
-            let mut committed = self.committed.lock().unwrap();
-            if plan.is_some() {
-                committed.insert(owner.clone(), commit.to_vec());
-            } else {
-                committed.remove(owner);
+            pending.commit()?;
+            if changed {
+                self.updates.lock().unwrap().push(TestStage2Update {
+                    commit: plan.clone().unwrap_or_default(),
+                });
+                let mut committed = self.committed.lock().unwrap();
+                if let Some(plan) = plan {
+                    committed.insert(owner, plan);
+                } else {
+                    committed.remove(&owner);
+                }
             }
             Ok(())
         }
+    }
 
+    impl Stage2Remap for TestStage2Remap {
         fn diagnose(&self, gpa: u64) -> Option<DirectMappingFault> {
             let committed = self.committed.lock().unwrap();
             for (owner, mappings) in committed.iter() {
@@ -2204,6 +2012,15 @@ mod tests {
         }
 
         fn write_controlled(&self, offset: u64, width: AccessWidth, value: u64) {
+            self.try_write_controlled(offset, width, value).unwrap();
+        }
+
+        fn try_write_controlled(
+            &self,
+            offset: u64,
+            width: AccessWidth,
+            value: u64,
+        ) -> DeviceResult {
             use axdevice_base::{BusKind, DeviceVcpuId};
             let address = TEST_ECAM
                 + (u64::from(self.bdf.device()) << 15)
@@ -2216,8 +2033,9 @@ mod tests {
             };
             self.runtime.suspend_lifecycle_devices().unwrap();
             let pending = self.runtime.prepare_pci_write(write).unwrap();
-            pending.commit().unwrap();
+            let result = self.stage2.commit(pending);
             self.runtime.resume_lifecycle_devices().unwrap();
+            result
         }
 
         fn read_register(&self, offset: u64, width: AccessWidth) -> DeviceResult<u64> {
@@ -3378,93 +3196,43 @@ mod tests {
     }
 
     #[test]
-    fn failed_direct_plan_replacement_preserves_the_last_committed_plan() {
-        const INITIAL: u64 = 0x0c00_0000;
-        const FAILED: u64 = 0x0c20_0000;
-        const REPLACEMENT: u64 = 0x0c40_0000;
-
-        let profile = LinkProfile::baseline();
-        let layout = IvshmemMemoryLayout::derive(profile.bar2_size(), profile).unwrap();
-        let backing = Arc::new(
-            SharedBarBacking::try_new(
-                profile.shared_memory_request(),
-                &TestBackingProvider::default(),
-            )
-            .unwrap(),
-        );
+    fn failed_bar_relocation_preserves_config_route_and_committed_plan() {
+        const RELOCATION: u64 = APERTURE_BASE + 0x20_0000;
+        let registry = test_registry();
         let stage2 = Arc::new(TestStage2Remap::default());
-        let online = Arc::new(AtomicBool::new(true));
-        let direct_plans = DirectPlanManager::new(
-            id("ivshmem0"),
-            Arc::clone(&stage2) as Arc<dyn Stage2Remap>,
-            Arc::clone(&online),
-        );
-        let plan = |gpa| {
-            IvshmemDirectPlan::derive(&layout, gpa, Arc::clone(&backing), PeerId::new(0)).unwrap()
+        let peer = build_endpoint("ivshmem0", model_for(&registry, 1, 0), stage2.clone());
+        peer.enable_memory();
+        let bar = ConfigOffset::new(0x18).unwrap();
+        let read_bar_config = || {
+            peer.binding
+                .read_config(peer.bdf, bar, AccessWidth::Dword)
+                .unwrap()
         };
+        let before = read_bar_config();
 
-        // Bind happens with decoding disabled, as real PCI firmware enumerates
-        // BARs; the plan is only reported, not installed.
-        direct_plans.bind(plan(INITIAL)).unwrap();
-        assert_eq!(direct_plans.bound_gpa(), Some(INITIAL));
-        assert_eq!(direct_plans.mappings().len(), 3);
-        assert!(stage2.updates().is_empty());
-
-        direct_plans.open_memory_space_for_test();
-        let updates = stage2.updates();
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].commit[0].gpa_base(), INITIAL);
-
-        let failed_revision = PciBarRevision::initial().next().unwrap();
-        let replacement_revision = failed_revision.next().unwrap();
         stage2.fail_next_update();
+        assert!(matches!(
+            peer.try_write_controlled(0x18, AccessWidth::Dword, RELOCATION),
+            Err(DeviceError::Backend { .. })
+        ));
+        assert_eq!(read_bar_config(), before);
         assert!(
-            direct_plans
-                .replace_ordered(failed_revision, plan(FAILED))
-                .is_err()
+            peer.binding
+                .read_bar(peer.shared_bar + TEST_OFFSET, AccessWidth::Qword)
+                .is_ok()
         );
-        assert_eq!(direct_plans.bar2_gpa(), Some(INITIAL));
-        assert!(stage2.diagnose(INITIAL).is_some());
-        assert!(stage2.diagnose(FAILED).is_none());
+        assert!(stage2.diagnose(peer.shared_bar).is_some());
+        assert!(stage2.diagnose(RELOCATION).is_none());
 
-        direct_plans
-            .replace_ordered(replacement_revision, plan(REPLACEMENT))
-            .unwrap();
-        assert_eq!(direct_plans.bar2_gpa(), Some(REPLACEMENT));
-        assert_eq!(direct_plans.bound_gpa(), Some(INITIAL));
-        let updates = stage2.updates();
-        assert_eq!(updates.len(), 3);
-        assert_eq!(updates[1].commit[0].gpa_base(), FAILED);
-        assert_eq!(updates[2].commit[0].gpa_base(), REPLACEMENT);
-        assert!(stage2.diagnose(INITIAL).is_none());
-        assert!(stage2.diagnose(REPLACEMENT).is_some());
-        direct_plans
-            .replace_ordered(failed_revision, plan(FAILED))
-            .unwrap();
-        assert_eq!(direct_plans.bar2_gpa(), Some(REPLACEMENT));
-        assert_eq!(stage2.updates().len(), 3);
-
-        // A failed revoke leaves the owner available for retry, but the
-        // endpoint must not admit another mapping while stop is pending.
-        stage2.fail_next_update();
-        assert!(direct_plans.close().is_err());
-        assert!(!online.load(Ordering::Acquire));
-        assert_eq!(direct_plans.bar2_gpa(), Some(REPLACEMENT));
-        assert!(direct_plans.bind(plan(INITIAL)).is_err());
-        assert_eq!(stage2.updates().len(), 4);
-
-        direct_plans.close().unwrap();
-        assert_eq!(direct_plans.bar2_gpa(), None);
-        assert!(direct_plans.mappings().is_empty());
-        let updates = stage2.updates();
-        assert_eq!(updates.len(), 5);
-        for update in &updates[3..] {
-            assert!(update.commit.is_empty());
-        }
-
-        direct_plans.close().unwrap();
-        assert_eq!(stage2.updates().len(), 5);
-        assert!(direct_plans.bind(plan(INITIAL)).is_err());
+        peer.write_controlled(0x18, AccessWidth::Dword, RELOCATION);
+        assert_ne!(read_bar_config(), before);
+        assert!(stage2.diagnose(peer.shared_bar).is_none());
+        assert!(stage2.diagnose(RELOCATION).is_some());
+        assert!(
+            peer.binding
+                .read_bar(RELOCATION + TEST_OFFSET, AccessWidth::Qword)
+                .is_ok()
+        );
     }
 
     #[test]

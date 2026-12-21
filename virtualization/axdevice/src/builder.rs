@@ -25,13 +25,13 @@ impl DeviceRuntimeBuilder {
         }
     }
 
-    /// Attaches the VM-wide stage-2 update port for direct-mapping devices.
+    /// Attaches the VM-wide stage-2 diagnosis port for direct-mapping devices.
     pub fn with_stage2_remap(mut self, remap: Arc<dyn Stage2Remap>) -> Self {
         self.stage2_remap = Some(remap);
         self
     }
 
-    /// Returns how many device builds asked for the VM-wide stage-2 update port.
+    /// Returns how many device builds asked for the VM-wide stage-2 diagnosis port.
     ///
     /// An assembly that withheld the port must observe zero requests: a request
     /// records that some model needed the port this run never issued.

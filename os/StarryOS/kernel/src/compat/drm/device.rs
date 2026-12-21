@@ -47,48 +47,28 @@ pub(super) const VERSION: super::DriverVersion = super::DriverVersion {
     description: c"VirtIO GPU",
 };
 
-// The core passes this registration's stable address back as an opaque
-// device key. Do not dereference a pointer provided by the importer.
-struct PrimeDevice {
-    dma: dma_api::DeviceDma,
-}
+/// # Safety
+/// `dev` is live and was allocated by this driver's registration.
+unsafe fn prime_dma_device(
+    dev: *mut DrmDevice,
+    key: *mut c_void,
+) -> Result<dma_api::DeviceDma, i32> {
+    use crate::compat::drm::runtime::config::ENODEV;
 
-fn prime_device(dev: *mut c_void) -> Result<&'static PrimeDevice, i32> {
-    let owner = DEVICE
-        .get()
-        .ok_or(-crate::compat::drm::runtime::config::ENODEV)?;
-    let prime = &owner.private.prime;
-    if !ptr::eq(dev.cast_const(), ptr::from_ref(prime).cast()) {
-        return Err(-crate::compat::drm::runtime::config::ENODEV);
+    // SAFETY: The device's private reference owns this registration.
+    let private = unsafe { private_from_device(dev) }.ok_or(-ENODEV)?;
+    // The core passes the registration's stable address as an opaque key.
+    // Authenticate it against this device, not the global default renderer.
+    if !ptr::eq(key.cast_const(), ptr::from_ref(&private.prime_dma).cast()) {
+        return Err(-ENODEV);
     }
-    Ok(prime)
-}
-
-/// Translate an exporter-owned physical range through the importing GPU.
-pub(crate) fn prime_dma_segments(
-    dev: *mut c_void,
-    physical: u64,
-    size: usize,
-) -> Result<crate::compat::drm::buffer::prime::MappedSegments, i32> {
-    let prime = prime_device(dev)?;
-    let len =
-        core::num::NonZeroUsize::new(size).ok_or(-crate::compat::drm::runtime::config::EINVAL)?;
-    let bytes = core::num::NonZeroU64::new(len.get() as u64)
-        .ok_or(-crate::compat::drm::runtime::config::EINVAL)?;
-    let address = prime
-        .dma
-        .translate_direct_range(dma_api::DmaPhysAddr::new(physical), bytes)
-        .map_err(|_| -crate::compat::drm::runtime::config::EOPNOTSUPP)?;
-    Ok(Arc::from([dma_api::DmaSegment::new(
-        dma_api::DmaAddr::from(address.as_u64()),
-        len,
-    )]))
+    Ok(private.prime_dma.clone())
 }
 
 /// The DRM-side KMS objects are initialized before registration and remain at
 /// stable addresses until the final DRM device reference is released.
 pub(crate) struct DriverPrivate {
-    prime: PrimeDevice,
+    prime_dma: dma_api::DeviceDma,
     pub(crate) output: OutputId,
     /// Native display session of the same registration, opened once at
     /// initialization. All display queries, admission and retirement travel
@@ -121,7 +101,8 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
     release: Some(drm_release),
     debugfs_init: None,
     gem_prime_import: None,
-    gem_prime_import_segments: Some(gem::prime_import_segments),
+    prime_dma_device: Some(prime_dma_device),
+    gem_prime_import_mapping: Some(gem::prime_import_mapping),
     major: VERSION.numbers[0],
     minor: VERSION.numbers[1],
     patchlevel: VERSION.numbers[2],
@@ -186,7 +167,7 @@ struct DeviceRef(NonNull<DrmDevice>);
 
 impl DeviceRef {
     fn allocate(private: &Arc<DriverPrivate>) -> Result<Self, i32> {
-        let parent = ptr::from_ref(&private.prime).cast_mut().cast();
+        let parent = ptr::from_ref(&private.prime_dma).cast_mut().cast();
         // SAFETY: The driver is static. The core retains the parent through
         // the private reference transferred below until its release callback.
         let drm = unsafe { drm_dev_alloc(&DRM_DRIVER.0, parent) };
@@ -211,12 +192,9 @@ impl Drop for DeviceRef {
 
 /// Retained owner of the common DRM device registered for the active RDIF GPU.
 ///
-/// The DRM core keeps an additional owner reference in `dev_private`; this
-/// wrapper keeps the public device handle and RDIF adapter state alive for
-/// Starry file and mapping objects.
+/// The device retains the RDIF adapter state through `dev_private`.
 pub struct DeviceOwner {
     drm: DeviceRef,
-    private: Arc<DriverPrivate>,
 }
 
 // SAFETY: The core device is internally synchronized by the DRM core; the private
@@ -290,11 +268,9 @@ pub(crate) fn init_device() -> Result<(), i32> {
     };
     super::runtime::init()?;
     let private = Arc::new(DriverPrivate {
-        prime: PrimeDevice {
-            dma: session
-                .dma()
-                .map_err(|_| -crate::compat::drm::runtime::config::ENODEV)?,
-        },
+        prime_dma: session
+            .dma()
+            .map_err(|_| -crate::compat::drm::runtime::config::ENODEV)?,
         output,
         cursor: kms::CursorPlane::discover(&session, output),
         session,
@@ -325,10 +301,7 @@ pub(crate) fn init_device() -> Result<(), i32> {
     // SAFETY: `drm` is registered and `init_drm_device` initialized the connector.
     unsafe { probe_initial_modes(drm, private.connector.get()) };
 
-    DEVICE.init_once(Arc::new(DeviceOwner {
-        drm: device,
-        private,
-    }));
+    DEVICE.init_once(Arc::new(DeviceOwner { drm: device }));
     Ok(())
 }
 

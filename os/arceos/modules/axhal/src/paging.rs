@@ -124,9 +124,9 @@ impl FrameAllocator for PagingAllocator {
         // page-aligned, so the same byte alignment is also requested for the
         // virtual start that zeroing and PTE writes use.
         let alignment = align.max(PAGE_SIZE_4K);
-        let mut request = PageRequest::contiguous(count, UsageKind::PageTable);
-        request.physical_alignment = alignment;
-        request.virtual_alignment = alignment;
+        let request = PageRequest::contiguous(count, UsageKind::PageTable)
+            .with_physical_alignment(alignment)
+            .with_virtual_alignment(alignment);
         let pages = global_allocator().allocate_pages(request).ok()?;
         // A contiguous request is served by one real block, which is the only
         // shape `FrameAllocator` can express. The owner drops, and so releases

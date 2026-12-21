@@ -16,7 +16,7 @@ pub struct DeviceBuildContext<'a> {
     /// Identity that the first device of this build will receive at
     /// registration; workers use it to scope their completion signal.
     work_device_id: DeviceId,
-    /// VM-wide direct-mapping update port, when assembly injected one.
+    /// VM-wide direct-mapping diagnosis port, when assembly injected one.
     stage2_remap: Option<Arc<dyn Stage2Remap>>,
     /// How many times this build asked for that port.
     stage2_requests: Cell<usize>,
@@ -103,7 +103,7 @@ impl<'a> DeviceBuildContext<'a> {
         self.pci_host_topology
     }
 
-    /// Returns the VM-wide stage-2 update port, when the assembly injected
+    /// Returns the VM-wide stage-2 diagnosis port, when the assembly injected
     /// one. Devices that map BAR ranges directly must fail their build when
     /// this is `None`.
     pub fn stage2_remap(&self) -> Option<Arc<dyn Stage2Remap>> {
@@ -111,7 +111,7 @@ impl<'a> DeviceBuildContext<'a> {
         self.stage2_remap.clone()
     }
 
-    /// Returns how many times this build asked for the VM-wide update port.
+    /// Returns how many times this build asked for the VM-wide diagnosis port.
     ///
     /// The count is the assembly's evidence that withholding the port left no
     /// device waiting for it.

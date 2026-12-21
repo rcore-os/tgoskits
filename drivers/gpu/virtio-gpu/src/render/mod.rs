@@ -1,12 +1,12 @@
 //! VirtIO GPU resources, rendering, and protocol completion.
 //!
 //! A single [`VirtIoGpuDevice`] owns the transport, contexts and resource
-//! mappings. Callers can share DMA memory through [`DmaAttachment`]; the device
+//! mappings. Callers can share DMA memory through [`DmaMapping`]; the device
 //! retains it until it has confirmed that hardware can no longer use it.
 
 mod device;
 
-use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use core::num::NonZeroU64;
 
 pub(crate) use device::TeardownStep;
@@ -15,76 +15,6 @@ pub use device::{
 };
 pub use dma_api::{DeviceDma, DmaAddr, DmaDomainId, DmaMapping, DmaSegment};
 pub use rdif_base::DriverGeneric;
-
-/// A device-visible mapping and the segments admitted for this exact GPU owner.
-///
-/// The mapping is retained as the access proof; segments are copied only as
-/// the immutable device view used by the owner that created the mapping.
-#[derive(Clone)]
-pub struct DmaAttachment {
-    mapping: Option<DmaMapping>,
-    segments: Arc<[DmaSegment]>,
-    len: usize,
-    domain: DmaDomainId,
-}
-
-impl DmaAttachment {
-    /// Builds an attachment from a mapping and the segments returned by its
-    /// owner-specific attachment provider.
-    ///
-    /// # Safety
-    /// `segments` must be the exact segments of `mapping`'s provider and must
-    /// remain valid for the mapping lifetime.
-    pub unsafe fn from_mapping(mapping: DmaMapping, segments: Vec<DmaSegment>) -> Self {
-        let len = mapping.len().get();
-        let domain = mapping.info().domain();
-        Self {
-            mapping: Some(mapping),
-            segments: segments.into(),
-            len,
-            domain,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_test_segments(
-        len: usize,
-        domain: DmaDomainId,
-        segments: Vec<DmaSegment>,
-    ) -> Self {
-        Self {
-            mapping: None,
-            segments: segments.into(),
-            len,
-            domain,
-        }
-    }
-
-    /// Length in bytes of the attached buffer.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Always reports `false`: an attachment describes a non-empty buffer.
-    pub fn is_empty(&self) -> bool {
-        false
-    }
-
-    /// DMA domain that produced the attached segments.
-    pub fn domain_id(&self) -> DmaDomainId {
-        self.domain
-    }
-
-    /// Device-visible segments of the attachment, in logical byte order.
-    pub fn segments(&self) -> &[DmaSegment] {
-        &self.segments
-    }
-
-    /// Mapping held by the attachment, when it was built from one.
-    pub fn mapping(&self) -> Option<&DmaMapping> {
-        self.mapping.as_ref()
-    }
-}
 
 /// Packed scanout pixel formats understood by GPU and display adapters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,7 +197,7 @@ pub trait GpuIrqEndpoint: Send + Sync {
 /// Device capabilities and DMA domain advertised by a GPU backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuCapabilities {
-    /// DMA domain required for [`DmaAttachment`] objects passed to this device.
+    /// DMA domain required for [`DmaMapping`] objects passed to this device.
     pub dma_domain: DmaDomainId,
     /// Whether the device supports 2D image buffers.
     pub supports_image_2d: bool,
@@ -403,12 +333,12 @@ pub trait RenderDevice: DriverGeneric {
     fn create_buffer(
         &mut self,
         desc: BufferDescriptor,
-        backing: Arc<DmaAttachment>,
+        backing: DmaMapping,
     ) -> Result<BufferHandle, GpuError>;
 
     /// Obtain a shared reference for CPU mapping or an OS-owned handle.
     /// Host-only resources return `None`; unknown handles return an error.
-    fn buffer_backing(&self, buffer: BufferHandle) -> Result<Option<Arc<DmaAttachment>>, GpuError>;
+    fn buffer_backing(&self, buffer: BufferHandle) -> Result<Option<DmaMapping>, GpuError>;
 
     /// Transfer the resource and any BAR slot to the device worker. Rejection
     /// returns the unmodified request for retry. Acceptance closes the handle.
@@ -566,7 +496,7 @@ pub trait VirtGpuRender {
     fn create_resource_3d(
         &mut self,
         desc: Resource3d,
-        backing: Option<Arc<DmaAttachment>>,
+        backing: Option<DmaMapping>,
     ) -> Result<BufferHandle, GpuError>;
     /// Creates a blob resource in `context`, optionally attaching `backing`.
     ///
@@ -577,7 +507,7 @@ pub trait VirtGpuRender {
         &mut self,
         context: Option<ContextHandle>,
         desc: BlobDescriptor,
-        backing: Option<Arc<DmaAttachment>>,
+        backing: Option<DmaMapping>,
         initial_commands: &[u8],
     ) -> Result<BufferHandle, GpuError>;
     /// Attaches `resource` to `context` for use by that context's commands.

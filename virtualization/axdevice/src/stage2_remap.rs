@@ -1,16 +1,15 @@
-//! Device-agnostic stage-2 direct-mapping values and the VM update port.
+//! Device-agnostic stage-2 direct-mapping values and diagnostics.
 //!
 //! Device semantics layers declare *what* they need mapped (GPA ranges with
 //! stage-2 permissions); the VM layer implements *how* the nested page table
-//! is updated. [`Stage2Remap`] is an intent sink crossing that boundary; the
-//! VM keeps each installed plan alive until its last section is gone.
+//! is updated. [`Stage2Remap`] exposes only a derived fault diagnosis.
 
-use alloc::{format, string::String, sync::Arc};
+use alloc::{format, string::String};
 use core::fmt;
 
 use axdevice_base::DeviceError;
 
-use crate::{IvshmemDirectPlan, graph::DeviceNodeId};
+use crate::graph::DeviceNodeId;
 
 /// One GPA→HPA direct mapping with stage-2 permissions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -148,22 +147,8 @@ impl DirectMappingFault {
     }
 }
 
-/// VM-owned stage-2 update port, published once per VM and handed to device
-/// builds that declare direct mappings.
-///
-/// Implementations live in the VM layer because they touch nested page
-/// tables; devices only express mapping intent through this port.
+/// Read-only diagnosis of a VM's committed direct mappings.
 pub trait Stage2Remap: Send + Sync {
-    /// Submits a complete target view to the VM control owner.
-    ///
-    /// This is an intent-only operation. It never exposes page-table handles
-    /// and never authorizes a partial map/unmap sequence.
-    fn submit_target(
-        &self,
-        owner: &DeviceNodeId,
-        plan: Option<&Arc<IvshmemDirectPlan>>,
-    ) -> Result<(), DeviceError>;
-
     /// Diagnoses one faulting GPA against currently committed mappings.
     /// Returns `None` when the GPA belongs to no direct mapping.
     fn diagnose(&self, gpa: u64) -> Option<DirectMappingFault>;

@@ -566,9 +566,8 @@ pub trait PciFunction: Device {
     ///
     /// Endpoints that map BAR ranges directly into the guest stage-2 must
     /// override this, derive their per-section mappings, and expose them via
-    /// [`direct_mappings`](Self::direct_mappings). The callback runs without
-    /// the root state lock held, so implementations may take the stage-2
-    /// update lock.
+    /// [`direct_mappings`](Self::direct_mappings). These mappings reserve the
+    /// bind-time aperture; reporting them does not install translations.
     ///
     /// # Errors
     ///
@@ -580,11 +579,10 @@ pub trait PciFunction: Device {
 
     /// Observes an accepted guest BAR relocation.
     ///
-    /// Endpoints with direct mappings must re-derive their plan and resubmit
-    /// it through the stage-2 update port. BAR probe writes never trigger
-    /// this notification. The callback runs without the root state lock held;
-    /// `revision` is the root's accepted-relocation order and implementations
-    /// must ignore stale callbacks that arrive after a newer revision.
+    /// Control-owned direct mappings use [`Self::prepare_direct_change`]
+    /// instead of this callback. BAR probe writes do not trigger callbacks.
+    /// `revision` orders accepted relocations; synchronous endpoints must
+    /// ignore callbacks older than the last one they accepted.
     fn notify_bar_relocated(
         &self,
         bar: PciBarIndex,

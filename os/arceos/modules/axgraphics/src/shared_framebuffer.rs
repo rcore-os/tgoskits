@@ -37,16 +37,12 @@ impl SharedFramebuffer {
         // The attachment is built by the owner of the same pages, so it reports
         // this exact capability and the sole storage gate. The display pool
         // therefore imports one registration scope, not a re-derived one.
-        let backing = storage
-            .direct_attachment(dma, DmaDirection::ToDevice)
+        let mapping = storage
+            .attach(dma, DmaDirection::ToDevice)
             .map_err(|error| match error {
                 DmaAccessError::Dma(DmaError::NoMemory) => DisplayError::OutOfMemory,
                 _ => DisplayError::Unsupported,
             })?;
-        // SAFETY: `backing` was translated for this exact device capability
-        // and no mapping of these pages exists yet.
-        let mapping = unsafe { DmaMapping::from_backing(dma, backing) }
-            .map_err(|_| DisplayError::Unsupported)?;
         Ok((framebuffer, mapping))
     }
 

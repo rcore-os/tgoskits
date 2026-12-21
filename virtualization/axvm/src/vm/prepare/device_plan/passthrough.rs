@@ -276,6 +276,7 @@ mod tests {
     #[test]
     fn host_replacement_range_is_not_reserved_as_passthrough() {
         use crate::{
+            guest_memory::{CommittedMappings, MemoryRevision},
             layout::build_address_layout,
             vm::{HostDmaBlocker, host_access::HostAccess},
         };
@@ -311,10 +312,16 @@ mod tests {
             let graph = declared.resolve(pools).unwrap();
             let layout =
                 build_address_layout(0, 0x1_0000_0000, graph.host_mappings(), &[], &[]).unwrap();
-            let mut reserved =
-                HostAccess::reserve_mappings(VmKey::new(11, 1), &layout, &[]).unwrap();
-            assert_eq!(reserved.activate(), layout.mappings());
-            assert_eq!(reserved.dma_blocker(), expected);
+            let vm = VmKey::new(11, 1);
+            let _reservation = HostAccess::reserve_mappings(vm, &layout, &[]).unwrap();
+            let revision = MemoryRevision {
+                run: crate::RunId::new(vm, 1),
+                sequence: 1,
+            };
+            let committed = CommittedMappings::from_leases(revision, &[])
+                .unwrap()
+                .with_device_windows(&[], layout.mappings(), true, None);
+            assert_eq!(committed.host_mmio_blocker(), expected);
         }
     }
 }

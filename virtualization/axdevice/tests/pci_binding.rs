@@ -430,7 +430,7 @@ fn a_pci_graph_keeps_a_runtime_direct_mapping_writer() {
     assert!(graph.host_mappings().next().is_none());
     assert!(
         graph.declares_runtime_direct_mapping_writer(),
-        "a PCI-hosted plan keeps the legacy stage-2 update port"
+        "a PCI-hosted plan may require owner-managed direct mappings"
     );
 }
 

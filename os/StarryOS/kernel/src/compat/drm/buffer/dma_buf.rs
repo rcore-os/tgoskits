@@ -13,10 +13,12 @@ use core::{
     ptr::{self, NonNull},
 };
 
+use dma_api::{DeviceDma, DmaDirection, DmaMapping};
+
 use crate::compat::drm::{
     buffer::{
         dma_resv::DmaResv,
-        prime::{DmaBuf, DmaBufAttachment, DmaBufExportInfo, MappedSegments},
+        prime::{DmaBuf, DmaBufAttachment, DmaBufExportInfo},
     },
     runtime::{
         config::{EINVAL, ENOMEM, EOPNOTSUPP, GFP_KERNEL, err_ptr, is_err, ptr_err},
@@ -362,7 +364,7 @@ pub unsafe extern "C" fn dma_buf_attach(
 /// - `dmabuf` can be null or err_ptr (no-op).
 /// - `attach` can be null or err_ptr (no-op).
 /// - If non-null, `attach` must point to a live `DmaBufAttachment` created by [`dma_buf_attach`] on `dmabuf`.
-/// - All scatter-gather mappings created via [`dma_buf_map_attachment_unlocked`] for `attach`
+/// - All attachment mapping references acquired via [`dma_buf_map_attachment_unlocked`] for `attach`
 ///   must have been unmapped via [`dma_buf_unmap_attachment_unlocked`] prior to detachment.
 /// - `attach` is deallocated by this function and must not be accessed after this call.
 pub unsafe extern "C" fn dma_buf_detach(dmabuf: *mut DmaBuf, attach: *mut DmaBufAttachment) {
@@ -392,15 +394,16 @@ pub unsafe extern "C" fn dma_buf_detach(dmabuf: *mut DmaBuf, attach: *mut DmaBuf
     }
 }
 
-/// Map exporter storage in the importing device's domain under the reservation lock.
+/// Map exporter storage for the exact importing device under the reservation lock.
 ///
 /// # Safety
 /// The attachment and exporter must stay alive through the matching unmap.
 pub unsafe fn dma_buf_map_attachment_unlocked(
     attach: *mut DmaBufAttachment,
-    direction: c_int,
-) -> Result<MappedSegments, i32> {
-    if attach.is_null() || is_err(attach) || !(0..=2).contains(&direction) {
+    dma: &DeviceDma,
+    direction: DmaDirection,
+) -> Result<DmaMapping, i32> {
+    if attach.is_null() || is_err(attach) {
         return Err(-EINVAL);
     }
     // SAFETY: A live attachment retains an exporter with immutable operations.
@@ -419,7 +422,7 @@ pub unsafe fn dma_buf_map_attachment_unlocked(
                 return Err(error);
             }
         }
-        let result = map(attach, direction);
+        let result = map(attach, dma, direction);
         if result.is_err()
             && ops.pin.is_some()
             && let Some(unpin) = ops.unpin
@@ -431,12 +434,11 @@ pub unsafe fn dma_buf_map_attachment_unlocked(
 }
 
 /// # Safety
-/// Consume exactly one successful mapping with its original attachment and
-/// direction, after all device access to that mapping has stopped.
+/// Consume the original mapping reference with its live attachment. Any
+/// outstanding device users must retain their own mapping references.
 pub unsafe fn dma_buf_unmap_attachment_unlocked(
     attach: *mut DmaBufAttachment,
-    mapping: MappedSegments,
-    direction: c_int,
+    mapping: DmaMapping,
 ) {
     // SAFETY: A successful map validated these operations. The exporter and
     // reservation remain live until the caller detaches after this call.
@@ -445,7 +447,7 @@ pub unsafe fn dma_buf_unmap_attachment_unlocked(
         let ops = &*(*dmabuf).ops;
         let _guard = (*(*dmabuf).resv).lock();
         ops.unmap_dma_buf
-            .expect("mapped exporter has an unmap callback")(attach, mapping, direction);
+            .expect("mapped exporter has an unmap callback")(attach, mapping);
         if ops.pin.is_some()
             && let Some(unpin) = ops.unpin
         {
@@ -515,16 +517,30 @@ pub unsafe extern "C" fn dma_buf_end_cpu_access(dmabuf: *mut DmaBuf, direction: 
 #[cfg(all(test, not(axtest)))]
 mod tests {
     use core::{
+        alloc::Layout,
         ffi::{c_int, c_void},
+        num::NonZeroUsize,
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    use dma_api::{DmaAddr, DmaSegment};
+    use dma_api::{
+        DmaAccessPool, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId,
+        DmaError, DmaMapHandle, DmaOp,
+    };
 
     use super::*;
     use crate::compat::drm::{
-        buffer::prime::DmaBufOps,
+        backend::gem::prime_import_mapping,
+        buffer::{
+            gem::drm_gem_object_put,
+            prime::{DmaBufOps, drm_gem_prime_import_dev},
+        },
         runtime::config::{EINVAL, is_err},
+        session::{
+            device_types::DrmDevice,
+            drv::{drm_dev_alloc, drm_dev_put},
+            drv_types::DrmDriver,
+        },
     };
 
     static RELEASES: AtomicUsize = AtomicUsize::new(0);
@@ -533,6 +549,69 @@ mod tests {
     static UNMAPS: AtomicUsize = AtomicUsize::new(0);
     static BEGINS: AtomicUsize = AtomicUsize::new(0);
     static ENDS: AtomicUsize = AtomicUsize::new(0);
+
+    struct TestDma;
+
+    impl DmaOp for TestDma {
+        fn page_size(&self) -> usize {
+            4096
+        }
+
+        unsafe fn alloc_contiguous(
+            &self,
+            _: DmaConstraints,
+            layout: Layout,
+        ) -> Option<DmaAllocHandle> {
+            // SAFETY: The pool supplies a nonempty layout and keeps this allocation
+            // until the last mapping or device access drops.
+            unsafe {
+                let ptr = NonNull::new(alloc::alloc::alloc_zeroed(layout))?;
+                // The simulated device uses the allocation's CPU address.
+                Some(DmaAllocHandle::new(
+                    ptr,
+                    ptr,
+                    (ptr.as_ptr() as u64).into(),
+                    layout,
+                ))
+            }
+        }
+
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+            // SAFETY: This handle describes the same live allocation and original layout.
+            unsafe { alloc::alloc::dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+        }
+
+        unsafe fn alloc_coherent(&self, _: DmaConstraints, _: Layout) -> Option<DmaAllocHandle> {
+            unreachable!("test device is coherent")
+        }
+
+        unsafe fn dealloc_coherent(&self, _: DmaAllocHandle) -> Result<(), DmaError> {
+            unreachable!("test device is coherent")
+        }
+
+        unsafe fn map_streaming(
+            &self,
+            _: DmaConstraints,
+            _: NonNull<u8>,
+            _: NonZeroUsize,
+            _: DmaDirection,
+        ) -> Result<DmaMapHandle, DmaError> {
+            Err(DmaError::MappingFailed)
+        }
+
+        unsafe fn unmap_streaming(&self, _: DmaMapHandle) {
+            unreachable!("no streaming mappings created")
+        }
+    }
+
+    /// # Safety
+    /// The test caller retains the device capability from which `key` was formed.
+    unsafe fn test_dma_device(_dev: *mut DrmDevice, key: *mut c_void) -> Result<DeviceDma, i32> {
+        // SAFETY: This resolver is installed only on the test device, with a
+        // parent pointer to the test's retained DMA capability.
+        let dma = unsafe { key.cast::<DeviceDma>().as_ref() }.ok_or(-EINVAL)?;
+        Ok(dma.clone())
+    }
 
     /// # Safety
     ///
@@ -554,20 +633,21 @@ mod tests {
     /// Mock test callback; `_attach` is passed by the test caller.
     unsafe fn map(
         _attach: *mut DmaBufAttachment,
-        _direction: c_int,
-    ) -> Result<MappedSegments, i32> {
-        Ok(MappedSegments::from([DmaSegment::new(
-            DmaAddr::from(0x1000u64),
-            core::num::NonZeroUsize::new(4096).unwrap(),
-        )]))
+        dma: &DeviceDma,
+        direction: DmaDirection,
+    ) -> Result<DmaMapping, i32> {
+        DmaAccessPool::new(dma.clone(), NonZeroUsize::MIN)
+            .map_err(|_| -ENOMEM)?
+            .allocate_mapping(NonZeroUsize::new(4096).unwrap(), 4096, direction)
+            .map_err(|_| -ENOMEM)
     }
 
     /// # Safety
     ///
     /// The mapping belongs to this test exporter.
-    unsafe fn unmap(_attach: *mut DmaBufAttachment, mapping: MappedSegments, _direction: c_int) {
-        assert_eq!(mapping.len(), 1);
-        assert_eq!(mapping[0].addr.as_u64(), 0x1000);
+    unsafe fn unmap(_attach: *mut DmaBufAttachment, mapping: DmaMapping) {
+        assert_eq!(mapping.len().get(), 4096);
+        assert_eq!(mapping.direction(), DmaDirection::Bidirectional);
         UNMAPS.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -607,7 +687,7 @@ mod tests {
     };
 
     #[test]
-    fn file_refs_attachments_mapping_and_cpu_access_follow_exporter_ops() {
+    fn import_rolls_back_failed_mapping_and_keeps_source_alive_until_gem_release() {
         let _serial = crate::compat::drm::test_file_ops::serial();
         RELEASES.store(0, Ordering::SeqCst);
         ATTACHES.store(0, Ordering::SeqCst);
@@ -643,30 +723,69 @@ mod tests {
         drop(got);
         assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
 
-        // SAFETY: attaching mock device to `dmabuf`.
-        let attach = unsafe { dma_buf_attach(dmabuf, 0x4000usize as *mut c_void) };
-        assert!(!is_err(attach));
-        assert_eq!(ATTACHES.load(Ordering::SeqCst), 1);
         // SAFETY: testing cpu access begin.
         assert_eq!(unsafe { dma_buf_begin_cpu_access(dmabuf, 0) }, 0);
         // SAFETY: testing cpu access end.
         assert_eq!(unsafe { dma_buf_end_cpu_access(dmabuf, 0) }, 0);
         assert_eq!(BEGINS.load(Ordering::SeqCst), 1);
         assert_eq!(ENDS.load(Ordering::SeqCst), 1);
-        // SAFETY: testing mapping attachment.
-        let sgt = unsafe { dma_buf_map_attachment_unlocked(attach, 0) }.unwrap();
-        // SAFETY: testing unmapping attachment.
-        unsafe { dma_buf_unmap_attachment_unlocked(attach, sgt, 0) };
-        assert_eq!(UNMAPS.load(Ordering::SeqCst), 1);
-        // SAFETY: testing detaching.
-        unsafe { dma_buf_detach(dmabuf, attach) };
-        assert_eq!(DETACHES.load(Ordering::SeqCst), 1);
+        let dma = DeviceDma::new(
+            DmaDeviceInfo::new(
+                DmaDomainId::Direct,
+                DmaCoherency::Coherent,
+                DmaConstraints::new(u64::MAX),
+            ),
+            &TestDma,
+        );
+        // SAFETY: The all-zero driver has no callbacks or strings. We install
+        // the real PRIME backend and a resolver for the live test capability.
+        let mut driver: DrmDriver = unsafe { core::mem::zeroed() };
+        driver.prime_dma_device = Some(test_dma_device);
+        driver.gem_prime_import_mapping = Some(prime_import_mapping);
+        let key = ptr::from_ref(&dma).cast_mut().cast();
+        // SAFETY: The driver and DMA capability outlive the test device.
+        let dev = unsafe { drm_dev_alloc(&driver, key) };
+        assert!(!dev.is_null());
 
-        let outstanding = BufferRef::from_fd(fd).unwrap();
-        crate::compat::drm::test_file_ops::close_fd(fd);
-        assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
-        drop(outstanding);
+        let oversized = DmaBufExportInfo { size: 8192, ..info };
+        // SAFETY: The deliberately oversized export and its device stay live
+        // through import, which rejects the export's undersized mapping.
+        unsafe {
+            let bad = dma_buf_export(&oversized);
+            assert!(!is_err(bad));
+            let error = drm_gem_prime_import_dev(dev, bad, key);
+            assert_eq!(ptr_err(error), -EINVAL);
+            dma_buf_put(bad);
+        }
+        assert_eq!(ATTACHES.load(Ordering::SeqCst), 1);
+        assert_eq!(UNMAPS.load(Ordering::SeqCst), 1);
+        assert_eq!(DETACHES.load(Ordering::SeqCst), 1);
         assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
+
+        // SAFETY: The open descriptor owns the DMA-BUF throughout import.
+        let obj = unsafe { drm_gem_prime_import_dev(dev, dmabuf, key) };
+        assert!(!is_err(obj) && !obj.is_null());
+        crate::compat::drm::test_file_ops::close_fd(fd);
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
+        // SAFETY: The live imported GEM now owns the attachment and its DMA-BUF.
+        let attach = unsafe { &*(*obj).import_attach.cast::<DmaBufAttachment>() };
+        let mapping = attach.mapping.as_ref().unwrap();
+        let mut pool = DmaAccessPool::new(dma.clone(), NonZeroUsize::MIN).unwrap();
+        let lease = pool.begin_access(mapping, DmaDirection::ToDevice).unwrap();
+        // SAFETY: This is the imported GEM's final reference. The pool
+        // independently retains the address and backing for the live lease.
+        unsafe { drm_gem_object_put(obj) };
+        assert_eq!(pool.segments(&lease).unwrap()[0].len.get(), 4096);
+        // SAFETY: No commands were published. Release the lease, then the
+        // device reference acquired by this test.
+        unsafe {
+            pool.retire_after_stop(&lease).unwrap();
+            drm_dev_put(dev);
+        }
+        assert_eq!(ATTACHES.load(Ordering::SeqCst), 2);
+        assert_eq!(UNMAPS.load(Ordering::SeqCst), 2);
+        assert_eq!(DETACHES.load(Ordering::SeqCst), 2);
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 2);
     }
 
     #[test]

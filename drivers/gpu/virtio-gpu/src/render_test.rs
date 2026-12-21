@@ -14,6 +14,7 @@ use core::{
 };
 use std::sync::Mutex;
 
+use dma_api::{DmaAccessError, DmaAccessPool, DmaDirection, DmaMapping};
 use rdif_display::transaction::{DisplayError, Submission};
 use rdif_image::{FourCc, ImageFormat, ImageLayout, PlaneLayout, Size};
 use virtio_drivers::{
@@ -25,8 +26,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 use crate::{
     VirtIoGpu,
     render::{
-        self, BufferDescriptor, Completion, ContextHandle, DmaAddr, DmaDomainId, DmaSegment,
-        GpuError, PixelFormat, RenderDevice, Resource3d, VirtGpuRender, VirtIoGpuDevice,
+        self, BufferDescriptor, Completion, ContextHandle, GpuError, PixelFormat, RenderDevice,
+        Resource3d, VirtGpuRender, VirtIoGpuDevice,
     },
     wire::{Command, RespDisplayInfo},
 };
@@ -52,19 +53,15 @@ fn ticking_clock() -> u64 {
 
 use crate::test_dma::test_dma;
 
-fn test_backing() -> Arc<render::DmaAttachment> {
-    let bytes = vec![0; (WIDTH * HEIGHT * 4) as usize].into_boxed_slice();
-    let segment = DmaSegment::new(
-        DmaAddr::from(bytes.as_ptr() as u64),
-        NonZeroUsize::new(bytes.len()).unwrap(),
-    );
-    // The fake transport uses direct coherent memory. Production callers must
-    // construct this value from an actual DmaMapping owner.
-    Arc::new(render::DmaAttachment::from_test_segments(
-        bytes.len(),
-        DmaDomainId::Direct,
-        vec![segment],
-    ))
+fn test_backing(dma: &dma_api::DeviceDma) -> DmaMapping {
+    DmaAccessPool::new(dma.clone(), NonZeroUsize::MIN)
+        .unwrap()
+        .allocate_mapping(
+            NonZeroUsize::new((WIDTH * HEIGHT * 4) as usize).unwrap(),
+            PAGE_SIZE,
+            DmaDirection::Bidirectional,
+        )
+        .unwrap()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -413,18 +410,16 @@ fn context_close_releases_attachments_after_drain() {
         ..Host::default()
     }));
     let mut device = make_device(&host, frozen_clock);
-    let backing = test_backing();
-    let weak = Arc::downgrade(&backing);
+    let backing = test_backing(device.test_dma_scope());
     let resource = device
         .create_resource_3d(resource_3d(2), Some(backing.clone()))
         .unwrap();
-    drop(backing);
     let context = device.create_context("close", 0).unwrap();
     device.attach_resource(context, resource).unwrap();
 
     device.destroy_context(context).unwrap();
     release(&mut device, resource);
-    assert!(weak.upgrade().is_none());
+    assert_eq!(backing.with_cpu_bytes(|bytes| bytes[0]).unwrap(), 0);
     let (detached, destroyed, unreferenced) = {
         let host = host.lock().unwrap();
         (
@@ -448,18 +443,16 @@ fn unconfirmed_context_destroy_resets_before_releasing_backing() {
         ..Host::default()
     }));
     let mut device = make_device(&host, ticking_clock);
-    let backing = test_backing();
-    let weak = Arc::downgrade(&backing);
+    let backing = test_backing(device.test_dma_scope());
     let resource = device
         .create_resource_3d(resource_3d(2), Some(backing.clone()))
         .unwrap();
-    drop(backing);
     let context = device.create_context("close", 0).unwrap();
     device.attach_resource(context, resource).unwrap();
 
     host.lock().unwrap().stall = true;
     assert_eq!(device.destroy_context(context), Err(GpuError::DeviceLost));
-    assert!(weak.upgrade().is_none());
+    assert_eq!(backing.with_cpu_bytes(|bytes| bytes[0]).unwrap(), 0);
     let host = host.lock().unwrap();
     assert!(host.status.is_empty());
     assert!(host.reset_readback);
@@ -476,11 +469,28 @@ fn resource_creation_passes_the_format_through() {
         format,
     };
 
+    // The domain and coherency match, but a mapping from a different device
+    // must be rejected before publishing any resource commands.
+    assert_eq!(
+        device.create_buffer(
+            descriptor(PixelFormat::Argb8888),
+            test_backing(&test_dma().unwrap()),
+        ),
+        Err(GpuError::InvalidArgument),
+    );
+    assert!(host.lock().unwrap().created_formats.is_empty());
+
     let argb = device
-        .create_buffer(descriptor(PixelFormat::Argb8888), test_backing())
+        .create_buffer(
+            descriptor(PixelFormat::Argb8888),
+            test_backing(device.test_dma_scope()),
+        )
         .unwrap();
     let xrgb = device
-        .create_buffer(descriptor(PixelFormat::Xrgb8888), test_backing())
+        .create_buffer(
+            descriptor(PixelFormat::Xrgb8888),
+            test_backing(device.test_dma_scope()),
+        )
         .unwrap();
     release(&mut device, argb);
     release(&mut device, xrgb);
@@ -645,10 +655,8 @@ fn stalled_release_keeps_backing_until_detach_and_unref() {
         stride: WIDTH * 4,
         format: PixelFormat::Xrgb8888,
     };
-    let backing = test_backing();
-    let weak = Arc::downgrade(&backing);
+    let backing = test_backing(device.test_dma_scope());
     let buffer = device.create_buffer(descriptor, backing.clone()).unwrap();
-    drop(backing);
 
     host.lock().unwrap().stall = true;
     // SAFETY: The resource has no CPU, context, display or BAR users.
@@ -661,7 +669,10 @@ fn stalled_release_keeps_backing_until_detach_and_unref() {
     .unwrap();
     assert!(device.service_retirements());
     assert!(device.take_reclaimed_resource().is_none());
-    assert!(weak.upgrade().is_some());
+    assert!(matches!(
+        backing.with_cpu_bytes(|_| ()),
+        Err(DmaAccessError::Busy)
+    ));
     {
         let mut host = host.lock().unwrap();
         host.stall = false;
@@ -669,7 +680,10 @@ fn stalled_release_keeps_backing_until_detach_and_unref() {
         assert!(!host.commands.contains(&Command::RESOURCE_UNREF.0));
     }
     assert!(device.service_retirements());
-    assert!(weak.upgrade().is_some());
+    assert!(matches!(
+        backing.with_cpu_bytes(|_| ()),
+        Err(DmaAccessError::Busy)
+    ));
     assert!(!device.service_retirements());
     let owner = device.take_reclaimed_resource().unwrap();
     assert_eq!(
@@ -677,9 +691,8 @@ fn stalled_release_keeps_backing_until_detach_and_unref() {
         render::ResourceReclaimProof::CommandsCompleted
     );
     assert!(device.take_reclaimed_resource().is_none());
-    assert!(weak.upgrade().is_some());
+    assert_eq!(backing.with_cpu_bytes(|bytes| bytes[0]).unwrap(), 0);
     drop(owner);
-    assert!(weak.upgrade().is_none());
 }
 
 /// Async submit semantics: `submit` returns a pending fence token, and the
@@ -757,7 +770,7 @@ fn lost_device_fails_every_operation_fast() {
                 stride: WIDTH * 4,
                 format: PixelFormat::Xrgb8888,
             },
-            test_backing(),
+            test_backing(device.test_dma_scope()),
         ),
         Err(GpuError::DeviceLost)
     );

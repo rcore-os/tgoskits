@@ -42,8 +42,6 @@ impl Owner {
             run: id,
             sequence: 1,
         };
-        // Only fully owned RAM can be replayed. Static device windows and
-        // active shared BAR plans are retained separately by this run.
         let committed = CommittedMappings::from_leases(revision, &self.vm.resources.boot_leases)?;
         self.boot
             .clone()
@@ -61,7 +59,16 @@ impl Owner {
             }
         }
         let devices = self.vm.get_devices()?;
-        let committed = committed.with_apertures(devices.direct_mappings().to_vec());
+        let resources = &mut self.vm.resources;
+        let layout = resources.address_layout.as_ref().ok_or_else(|| {
+            AxVmError::invalid_state("prepare stage-2 mappings", "address layout is missing")
+        })?;
+        let committed = committed.with_device_windows(
+            devices.direct_mappings(),
+            layout.mappings(),
+            !resources.defer_host_windows,
+            resources.platform_mapping.take(),
+        );
         if committed.has_exclusive_ram()
             && (devices.requires_guest_ram()
                 || self
@@ -75,6 +82,12 @@ impl Owner {
                 "software DMA or a virtual ITS requires access to arbitrary guest RAM",
             ));
         }
+        self.vm
+            .resources
+            .stage2_remap
+            .install_boot_mappings(&committed)?;
+        #[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
+        tests::after_boot_mappings(self)?;
         let weak = Arc::downgrade(&self.shared);
         let memory = GuestMemoryPort::new(&committed, move || {
             if let Some(shared) = weak.upgrade() {
@@ -94,6 +107,7 @@ impl Owner {
         // root is inactive, no vCPU has started, and every host port excludes
         // exclusive allocations. Each boot request has a distinct owner.
         unsafe { committed.withdraw_boot_ram()? };
+        self.vm.resources.stage2_remap.publish_committed(&committed);
         self.run = Some(RunState {
             id,
             signals,
@@ -331,10 +345,22 @@ impl Owner {
             .as_ref()
             .is_some_and(|run| self.last_run == Some(run.id))
         {
-            self.vm.host_dma_blocker()
+            self.prepared_host_dma_blocker()
         } else {
             None
         }
+    }
+
+    pub(super) fn prepared_host_dma_blocker(&self) -> Option<crate::vm::HostDmaBlocker> {
+        let run = self.run.as_ref()?;
+        run.committed
+            .host_mmio_blocker()
+            // Activation may have reached some vCPU owners before failing.
+            .or_else(|| run.pending_memory.as_ref()?.candidate.host_mmio_blocker())
+            .or_else(|| match &self.vm.resources.host_access {
+                Some(access) => access.port_blocker(),
+                None => Some(crate::vm::HostDmaBlocker::UnpreparedAddressSpace),
+            })
     }
 
     /// Management requests must be rejected before changing a live DMA owner.
@@ -396,7 +422,10 @@ impl Owner {
                     .stop_lifecycle_devices()
                     .map_err(|error| AxVmError::device("stop prepared devices", error))?;
             }
-            self.vm.resources.stage2_remap.retire_stopped_bars()?;
+            // An inactive boot root may already have been populated when
+            // creation failed. Clear it while boot and host leases are held.
+            self.vm.resources.stage2_remap.retire_stopped_root();
+            self.restore_boot_host_access()?;
             self.state = VmStatus::Stopped;
             return Ok(RunRetirement::Released);
         }
@@ -404,26 +433,6 @@ impl Owner {
         if blocker.is_none() {
             self.retire_failed_memory_update()?;
             self.invalidate_root(self.vm.resources.nested_paging)?;
-            self.vm.resources.stage2_remap.retire_stopped_bars()?;
-            self.run
-                .as_ref()
-                .expect("retire stopped memory")
-                .services
-                .memory()
-                .retire()?;
-            // Dynamic grants belong to this run. Clear their translations
-            // while the run still retains every backing, before dropping it.
-            self.vm.resources.stage2_remap.clear_stopped()?;
-            let resources = &self.vm.resources;
-            if resources.boot_leases.iter().any(|lease| lease.exclusive()) {
-                for lease in &resources.boot_leases {
-                    // SAFETY: no physical device was exposed to the guest. All
-                    // vCPUs and software devices retired, the old root was
-                    // invalidated on every execution CPU and is now empty.
-                    // The host owner drains coherent lines before reopening WB.
-                    unsafe { lease.restore_host_access()? };
-                }
-            }
         }
         let run = self.run.as_mut().expect("close stopped run");
         run.ports.close();
@@ -436,19 +445,41 @@ impl Owner {
                 *lease = None;
             }
         }
-        self.state = VmStatus::Stopped;
         if let Some(blocker) = blocker {
             // Keep the run, page tables, DMA backing and IVC mappings until reset.
+            self.state = VmStatus::Stopped;
             info!(
                 "VM[{}] guest execution stopped; retaining physical device resources until host \
                  reset",
                 self.vm.id()
             );
-            Ok(RunRetirement::Retained { blocker })
-        } else {
-            self.run = None;
-            Ok(RunRetirement::Released)
+            return Ok(RunRetirement::Retained { blocker });
         }
+
+        self.run
+            .as_ref()
+            .expect("retire stopped memory")
+            .services
+            .memory()
+            .retire()?;
+        // Keep the committed RAM and BAR backing until the owner clears the
+        // final root and retires its diagnostic view.
+        self.vm.resources.stage2_remap.retire_stopped_root();
+        self.run = None;
+        // Boot leases belong to the VM. If restoring a host alias fails, the
+        // inactive cleanup path can retry without publishing a retired run.
+        self.restore_boot_host_access()?;
+        self.state = VmStatus::Stopped;
+        Ok(RunRetirement::Released)
+    }
+
+    fn restore_boot_host_access(&self) -> AxVmResult {
+        for lease in &self.vm.resources.boot_leases {
+            // SAFETY: no guest ever entered this root, or every vCPU, device
+            // and cached translation retired before the owner cleared it.
+            unsafe { lease.restore_host_access()? };
+        }
+        Ok(())
     }
 
     /// Closes execution and joins its owners without releasing guest memory.

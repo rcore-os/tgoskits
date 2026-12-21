@@ -488,19 +488,6 @@ impl<T: Transport> VirtIoGpuDevice<T> {
     }
 }
 
-pub(super) fn retire_stopped_pool<T: Transport>(raw: &VirtIoGpu<T>, pool: &mut DmaAccessPool) {
-    if !raw.is_reset() {
-        return;
-    }
-    loop {
-        let access = pool.records().next().map(|record| record.id().clone());
-        let Some(access) = access else { break };
-        // SAFETY: the owner only calls this after confirming whole-device
-        // reset, which stops all active and quarantined DMA in this pool.
-        unsafe { pool.retire_after_stop(&access) }.expect("lease read from this pool");
-    }
-}
-
 fn map_access_error(error: DmaAccessError) -> DisplayError {
     match error {
         DmaAccessError::Busy | DmaAccessError::Full => DisplayError::Busy,

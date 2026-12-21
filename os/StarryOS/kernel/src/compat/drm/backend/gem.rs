@@ -7,11 +7,9 @@ use core::{ffi::c_void, num::NonZeroUsize, ptr};
 
 use ax_graphics::{
     MappableBacking,
-    render::{
-        DmaAttachment, BufferDescriptor, BufferHandle, Completion, GpuError,
-        PixelFormat, Resource3d,
-    },
+    render::{BufferDescriptor, BufferHandle, Completion, GpuError, PixelFormat, Resource3d},
 };
+use dma_api::{DeviceDma, DmaDirection, DmaMapping};
 use linux_drm_uapi::uapi_drm_mode_types::{DrmModeCreateDumb, DrmModeFbCmd2};
 
 use crate::compat::drm::{
@@ -23,9 +21,7 @@ use crate::compat::drm::{
         gem_framebuffer_helper::{drm_gem_fb_create_handle, drm_helper_mode_fill_fb_struct},
         gem_mapping::GemPin,
         gem_types::{DrmGemObject, DrmGemObjectFuncs},
-        prime::{
-            DmaBufAttachment, MappedSegments, drm_gem_prime_export, drm_prime_gem_destroy,
-        },
+        prime::{DmaBufAttachment, attachment_errno, drm_gem_prime_export, drm_prime_gem_destroy},
     },
     display::plane::drm_any_plane_has_format,
     runtime::config::{PAGE_SIZE, err_ptr},
@@ -87,7 +83,7 @@ struct ObjectState {
     format: Option<PixelFormat>,
     mapping: Option<Arc<MappableBacking>>,
     host_mapping: Option<super::host_blob::HostMapping>,
-    backing: Option<Arc<DmaAttachment>>,
+    backing: Option<DmaMapping>,
     resource: Option<BufferHandle>,
     resource_3d: Option<Resource3d>,
     context: Option<ax_graphics::render::ContextHandle>,
@@ -147,8 +143,7 @@ unsafe fn private_from_object<'a>(obj: *mut DrmGemObject) -> Option<&'a ObjectPr
 }
 
 /// # Safety
-/// The device must be live. A successful import takes ownership of the
-/// attachment mapping. On failure the PRIME caller still owns that mapping.
+/// The device must be live and `size` must be page-aligned.
 unsafe fn allocate_gem_object(
     dev: *mut DrmDevice,
     size: usize,
@@ -222,7 +217,7 @@ pub(in crate::compat::drm) fn dumb_create(
 
     let mapping =
         render_session()?.allocate_mappable_backing(nonzero_size).map_err(gpu_error_to_errno)?;
-    let backing = mapping.attachment();
+    let backing = mapping.dma_mapping();
     let capabilities = render_session()?
         .capabilities()
         .map_err(gpu_error_to_errno)?;
@@ -451,9 +446,6 @@ fn create_framebuffer_scanout_resource(
     // SAFETY: `object` is the GEM object of plane 0 held by the live framebuffer.
     let private = unsafe { private_from_object(object) }.ok_or(NEG_EINVAL)?;
     let backing = private.state.lock().backing.clone().ok_or(NEG_EOPNOTSUPP)?;
-    if render_session().ok().and_then(|session| session.capabilities().ok()).is_none_or(|caps| caps.dma_domain != backing.domain_id()) {
-        return Err(NEG_EOPNOTSUPP);
-    }
     let descriptor = BufferDescriptor::Image2d {
         width: fb.width,
         height: fb.height,
@@ -526,7 +518,7 @@ pub(crate) struct VirglObjectInfo {
     pub(crate) size: usize,
     pub(crate) mapping: Option<Arc<MappableBacking>>,
     pub(super) host_mapping: Option<super::host_blob::HostMapping>,
-    pub(crate) backing: Option<Arc<DmaAttachment>>,
+    pub(crate) backing: Option<DmaMapping>,
     pub(crate) resource: BufferHandle,
     pub(crate) resource_3d: Option<Resource3d>,
     pub(crate) context: Option<ax_graphics::render::ContextHandle>,
@@ -594,17 +586,24 @@ pub(crate) fn last_completion(obj: *mut DrmGemObject) -> Option<Completion> {
 
 /// # Safety
 ///
-/// The core retains the attachment and its DMA-BUF through this callback.
-pub(crate) unsafe fn prime_import_segments(
+/// The core retains the live device and the attachment's DMA-BUF through this
+/// callback. On success the imported GEM retains its own mapping reference.
+pub(crate) unsafe fn prime_import_mapping(
     dev: *mut DrmDevice,
     attach: *mut DmaBufAttachment,
-    segments: MappedSegments,
+    mapping: DmaMapping,
 ) -> *mut DrmGemObject {
-    // MappedSegments carries addresses only; without the exporter's real
-    // DmaMappingBacking this path cannot establish an owner-specific mapping.
-    // Fail closed instead of fabricating a Direct attachment or no-op sync.
-    let _ = (dev, attach, segments);
-    err_ptr::<DrmGemObject>(NEG_EOPNOTSUPP)
+    // SAFETY: PRIME passes the live attachment and retains its exporter.
+    let size = unsafe { (*(*attach).dmabuf).size };
+    if size == 0 || !size.is_multiple_of(PAGE_SIZE) || size > mapping.len().get() {
+        return err_ptr(NEG_EINVAL);
+    }
+    let mut state = ObjectState::new(size);
+    state.backing = Some(mapping);
+    // Image dimensions are not part of PRIME; ADDFB2 creates the hardware
+    // resource once it has the image's format, pitch, and dimensions.
+    // SAFETY: The PRIME caller holds the device through object initialization.
+    unsafe { allocate_gem_object(dev, size, state) }.unwrap_or_else(err_ptr)
 }
 /// # Safety
 ///
@@ -620,18 +619,15 @@ unsafe extern "C" fn gem_export(obj: *mut DrmGemObject, flags: i32) -> *mut c_vo
 /// # Safety
 ///
 /// `obj` must point to a live `DrmGemObject` with an active reference.
-unsafe fn gem_map_dma(obj: *mut DrmGemObject, device: *mut c_void) -> Result<MappedSegments, i32> {
+unsafe fn gem_map_dma(
+    obj: *mut DrmGemObject,
+    dma: &DeviceDma,
+    direction: DmaDirection,
+) -> Result<DmaMapping, i32> {
     // SAFETY: The attachment retains the exported object and its backing.
     let private = unsafe { private_from_object(obj) }.ok_or(NEG_EINVAL)?;
     let mapping = private.state.lock().mapping.clone().ok_or(NEG_EOPNOTSUPP)?;
-    // Use the CPU mapping's physical range. Bus addresses from the exporting
-    // device may include a different offset from the importing device.
-    let physical = mapping.physical();
-    let start = physical.start.as_usize();
-    if !start.is_multiple_of(PAGE_SIZE) || !physical.size().is_multiple_of(PAGE_SIZE) {
-        return Err(NEG_EINVAL);
-    }
-    crate::compat::drm::prime_dma_segments(device, start as u64, physical.size())
+    mapping.attach(dma, direction).map_err(attachment_errno)
 }
 
 /// # Safety

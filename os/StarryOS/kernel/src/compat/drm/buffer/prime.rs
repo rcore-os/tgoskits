@@ -10,6 +10,8 @@ use core::{
     ptr::NonNull,
 };
 
+use dma_api::{DeviceDma, DmaAccessError, DmaDirection, DmaError, DmaMapping};
+
 use crate::compat::drm::{
     buffer::{
         dma_buf::{
@@ -34,12 +36,11 @@ use crate::compat::drm::{
 
 const ENOENT: i32 = 2;
 
-/// Immutable bus addresses in the importing device's DMA domain. The exporter
-/// retains the backing while the attachment owns the mapping.
-pub type MappedSegments = alloc::sync::Arc<[dma_api::DmaSegment]>;
-
-/// Resolve the live attachment for the requested DMA direction.
-pub type MapAttachment = unsafe fn(*mut DmaBufAttachment, c_int) -> Result<MappedSegments, i32>;
+/// Map the real exporter storage for this exact device and direction. The
+/// returned mapping must retain everything needed by outstanding device uses,
+/// even if a clone outlives this attachment.
+pub type MapAttachment =
+    unsafe fn(*mut DmaBufAttachment, &DeviceDma, DmaDirection) -> Result<DmaMapping, i32>;
 
 #[repr(C)]
 pub struct DmaBufOps {
@@ -48,7 +49,8 @@ pub struct DmaBufOps {
     pub pin: Option<unsafe extern "C" fn(*mut DmaBufAttachment) -> c_int>,
     pub unpin: Option<unsafe extern "C" fn(*mut DmaBufAttachment)>,
     pub map_dma_buf: Option<MapAttachment>,
-    pub unmap_dma_buf: Option<unsafe fn(*mut DmaBufAttachment, MappedSegments, c_int)>,
+    /// Consume the attachment's mapping reference; clones must remain valid.
+    pub unmap_dma_buf: Option<unsafe fn(*mut DmaBufAttachment, DmaMapping)>,
     pub release: Option<unsafe extern "C" fn(*mut DmaBuf)>,
     pub begin_cpu_access: Option<unsafe extern "C" fn(*mut DmaBuf, c_int) -> c_int>,
     pub end_cpu_access: Option<unsafe extern "C" fn(*mut DmaBuf, c_int) -> c_int>,
@@ -73,7 +75,7 @@ pub struct DmaBufAttachment {
     pub dmabuf: *mut DmaBuf,
     pub dev: *mut c_void,
     pub node: ListHead,
-    pub(crate) mapping: Option<MappedSegments>,
+    pub(crate) mapping: Option<DmaMapping>,
     pub r#priv: *mut c_void,
 }
 
@@ -298,27 +300,33 @@ unsafe fn export_buffer(file: *mut DrmFile, handle: u32, flags: u32) -> Result<B
 /// The live attachment retains the GEM exporter and its backing.
 unsafe fn drm_gem_map_dma_buf(
     attach: *mut DmaBufAttachment,
-    _direction: c_int,
-) -> Result<MappedSegments, i32> {
+    dma: &DeviceDma,
+    direction: DmaDirection,
+) -> Result<DmaMapping, i32> {
     // SAFETY: Only the GEM exporter installs this callback. Its private
     // pointer retains the original GEM object until the last buffer put.
-    let (object, device) = unsafe {
-        (
-            (*(*attach).dmabuf).r#priv.cast::<DrmGemObject>(),
-            (*attach).dev,
-        )
-    };
+    let object = unsafe { (*(*attach).dmabuf).r#priv.cast::<DrmGemObject>() };
     // SAFETY: The object's immutable driver table lives as long as the export.
     let map = unsafe { (*object).funcs.as_ref() }
         .and_then(|ops| ops.map_dma)
         .ok_or(-crate::compat::drm::runtime::config::EOPNOTSUPP)?;
-    // SAFETY: The driver checks the importer key and translates the owned physical range.
-    unsafe { map(object, device) }
+    // SAFETY: The attachment pins the original GEM object while it maps its storage.
+    unsafe { map(object, dma, direction) }
 }
 
-/// Direct DMA has no page tables to retire. Dropping the segments releases
-/// this mapping's reference before the attachment releases the exporter.
-pub fn unmap_direct(_attach: *mut DmaBufAttachment, _segments: MappedSegments, _direction: c_int) {}
+/// Direct DMA has no additional state to retire on detach.
+pub fn unmap_direct(_attach: *mut DmaBufAttachment, _mapping: DmaMapping) {}
+
+pub(crate) fn attachment_errno(error: DmaAccessError) -> i32 {
+    use crate::compat::drm::runtime::config::{EBUSY, EOPNOTSUPP};
+
+    match error {
+        DmaAccessError::Dma(DmaError::NoMemory | DmaError::NoIova) => -ENOMEM,
+        DmaAccessError::Busy | DmaAccessError::Full => -EBUSY,
+        DmaAccessError::LengthOverflow => -EINVAL,
+        _ => -EOPNOTSUPP,
+    }
+}
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_prime_export()
 /// # Safety
@@ -378,8 +386,8 @@ pub unsafe extern "C" fn drm_gem_is_prime_exported_dma_buf(
 
 // upstream: drivers/gpu/drm/drm_prime.c drm_gem_prime_import_dev()
 /// # Safety
-/// `dev` and `dma_buf` must be live referenced objects. `attach_dev` must identify a valid
-/// DMA device accepted by the exporter. Call from blockable task context; the returned GEM
+/// `dev` and `dma_buf` must be live referenced objects. `attach_dev` must identify the
+/// importing device's DMA capability. Call from blockable task context; the returned GEM
 /// owns any successful attachment.
 pub unsafe extern "C" fn drm_gem_prime_import_dev(
     dev: *mut DrmDevice,
@@ -396,10 +404,18 @@ pub unsafe extern "C" fn drm_gem_prime_import_dev(
         }
     }
     // SAFETY: The device retains its immutable driver table.
-    let Some(import) =
-        (unsafe { (*dev).driver.as_ref() }).and_then(|driver| driver.gem_prime_import_segments)
+    let Some(driver) = (unsafe { (*dev).driver.as_ref() }) else {
+        return err_ptr(-EINVAL);
+    };
+    let (Some(import), Some(dma_device)) =
+        (driver.gem_prime_import_mapping, driver.prime_dma_device)
     else {
         return err_ptr(-EINVAL);
+    };
+    // SAFETY: The live device owns its DMA capability; the resolver checks the attachment key.
+    let dma = match unsafe { dma_device(dev, attach_dev) } {
+        Ok(dma) => dma,
+        Err(error) => return err_ptr(error),
     };
     // SAFETY: The caller retains both devices and the buffer during import.
     let attach = unsafe { dma_buf_attach(dma_buf, attach_dev) };
@@ -409,21 +425,22 @@ pub unsafe extern "C" fn drm_gem_prime_import_dev(
     // SAFETY: The new attachment is exclusive until published below. The
     // caller's DMA-BUF reference keeps the exporter alive during rollback.
     unsafe {
-        let segments = match dma_buf_map_attachment_unlocked(attach, 0) {
-            Ok(segments) => segments,
-            Err(error) => {
-                dma_buf_detach(dma_buf, attach);
-                return err_ptr(error);
-            }
-        };
-        let obj = import(dev, attach, segments.clone());
+        let mapping =
+            match dma_buf_map_attachment_unlocked(attach, &dma, DmaDirection::Bidirectional) {
+                Ok(mapping) => mapping,
+                Err(error) => {
+                    dma_buf_detach(dma_buf, attach);
+                    return err_ptr(error);
+                }
+            };
+        let obj = import(dev, attach, mapping.clone());
         if obj.is_null() || is_err(obj) {
-            dma_buf_unmap_attachment_unlocked(attach, segments, 0);
+            dma_buf_unmap_attachment_unlocked(attach, mapping);
             dma_buf_detach(dma_buf, attach);
             return if obj.is_null() { err_ptr(-ENOMEM) } else { obj };
         }
         get_dma_buf(dma_buf);
-        (*attach).mapping = Some(segments);
+        (*attach).mapping = Some(mapping);
         (*obj).import_attach = attach.cast();
         (*obj).resv = (*dma_buf).resv;
         obj
@@ -439,14 +456,14 @@ pub unsafe extern "C" fn drm_gem_prime_import(
     dma_buf: *mut DmaBuf,
 ) -> *mut DrmGemObject {
     unsafe {
-        // SAFETY: The caller owns a live DMA-BUF reference for the import; its attachment and mapped SG table remain valid until unmap and detach complete.
+        // SAFETY: The caller pins the device and exporter through the import.
         drm_gem_prime_import_dev(dev, dma_buf, (*dev).dma_dev)
     }
 }
 
 /// # Safety
-/// The object is exclusively owned by the final release path, with no
-/// remaining device access to its imported mapping.
+/// The object is exclusively owned by the final release path. Any device
+/// accesses still retiring hold their own owner-bearing mapping references.
 pub unsafe fn drm_prime_gem_destroy(obj: *mut DrmGemObject) {
     if obj.is_null() {
         return;
@@ -460,8 +477,8 @@ pub unsafe fn drm_prime_gem_destroy(obj: *mut DrmGemObject) {
     let dmabuf = unsafe { (*attach).dmabuf };
     // SAFETY: The last reference owns the mapping installed at import.
     if let Some(mapping) = unsafe { (*attach).mapping.take() } {
-        // SAFETY: The attachment and direction match the original map.
-        unsafe { dma_buf_unmap_attachment_unlocked(attach, mapping, 0) };
+        // SAFETY: This consumes the attachment's original map reference.
+        unsafe { dma_buf_unmap_attachment_unlocked(attach, mapping) };
     }
     // SAFETY: Clearing `import_attach`, detaching attachment from DMA-BUF, and putting DMA-BUF reference.
     unsafe {

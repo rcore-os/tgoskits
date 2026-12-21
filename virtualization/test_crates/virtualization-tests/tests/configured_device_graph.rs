@@ -651,7 +651,7 @@ fn axvm_common_registration_rolls_back_the_complete_batch() {
     ));
 }
 
-/// Records whether the assembly handed this build the stage-2 update port.
+/// Records whether the assembly handed this build the stage-2 diagnosis port.
 struct WriterProbe {
     saw_writer: Arc<AtomicBool>,
 }
@@ -686,14 +686,6 @@ impl DeviceModel for WriterProbe {
 struct IdleWriter;
 
 impl Stage2Remap for IdleWriter {
-    fn replace_ivshmem(
-        &self,
-        _owner: &DeviceNodeId,
-        _plan: Option<Arc<IvshmemDirectPlan>>,
-    ) -> Result<(), DeviceError> {
-        Ok(())
-    }
-
     fn diagnose(&self, _gpa: u64) -> Option<DirectMappingFault> {
         None
     }
@@ -777,7 +769,7 @@ fn a_withheld_assembly_hands_no_writer_to_the_build_context() {
     let (devices, requests) = build_without_port(&graph);
     assert!(
         !probe.saw_writer.load(Ordering::SeqCst),
-        "a withheld assembly must not hand the stage-2 update port to a build"
+        "a withheld assembly must not hand the stage-2 diagnosis port to a build"
     );
     assert_eq!(
         requests, 1,
@@ -825,6 +817,6 @@ fn an_issued_port_still_reaches_the_build_context() {
     runtime.finish(graph.resource_plan()).unwrap();
     assert!(
         issued.saw_writer.load(Ordering::SeqCst),
-        "a writer-capable assembly keeps the legacy update port"
+        "a writer-capable assembly keeps the read-only diagnosis port"
     );
 }

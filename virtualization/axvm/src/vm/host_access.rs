@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, fmt, ops::Range, sync::Mutex, vec::Vec};
 
-use axvm_types::{GuestPhysAddr, HostPortAssignment, MappingFlags};
+use axvm_types::HostPortAssignment;
 
 use crate::{
     AxVmError, AxVmResult, VmKey,
@@ -12,9 +12,7 @@ use crate::{
 
 /// The lease covers all direct host access, including ports without a mapping.
 pub(crate) struct HostAccess {
-    pending: Vec<VmStage2Mapping>,
-    installed: Vec<VmStage2Mapping>,
-    dma_blocker: Option<HostDmaBlocker>,
+    port_blocker: Option<HostDmaBlocker>,
     _lease: Option<HostIoLease>,
 }
 
@@ -25,9 +23,7 @@ impl HostAccess {
         ports: &[HostPortAssignment],
     ) -> AxVmResult<Self> {
         Ok(Self {
-            pending: layout.mappings().to_vec(),
-            installed: Vec::new(),
-            dma_blocker: ports.first().map(|port| HostDmaBlocker::Port {
+            port_blocker: ports.first().map(|port| HostDmaBlocker::Port {
                 base: port.base,
                 length: port.length,
             }),
@@ -35,42 +31,8 @@ impl HostAccess {
         })
     }
 
-    pub(crate) fn installed_mappings(&self) -> &[VmStage2Mapping] {
-        &self.installed
-    }
-
-    pub(crate) fn overlaps_pending(&self, start: GuestPhysAddr, length: usize) -> bool {
-        self.pending
-            .iter()
-            .any(|m| m.gpa < start + length && start < m.gpa + m.size)
-    }
-
-    pub(crate) fn permits_fault(&self, addr: GuestPhysAddr, flags: MappingFlags) -> bool {
-        !flags.is_empty()
-            && (MappingFlags::READ | MappingFlags::WRITE).contains(flags)
-            && self
-                .pending
-                .iter()
-                .any(|m| m.gpa <= addr && addr < m.gpa + m.size && m.flags.contains(flags))
-    }
-
-    /// A partially installed batch can expose hardware too. Record the blocker
-    /// before the first page-table write and never clear it on a mapping error.
-    pub(super) fn activate(&mut self) -> Vec<VmStage2Mapping> {
-        if let Some(mapping) = self.pending.first() {
-            self.dma_blocker = Some(HostDmaBlocker::HostMapping {
-                guest_base: mapping.gpa,
-                host_base: mapping.hpa,
-                length: mapping.size,
-            });
-        }
-        let batch = std::mem::take(&mut self.pending);
-        self.installed.extend_from_slice(&batch);
-        batch
-    }
-
-    pub(super) const fn dma_blocker(&self) -> Option<HostDmaBlocker> {
-        self.dma_blocker
+    pub(crate) const fn port_blocker(&self) -> Option<HostDmaBlocker> {
+        self.port_blocker
     }
 }
 
@@ -229,23 +191,12 @@ mod tests {
         .unwrap();
         let reserve =
             |generation| HostAccess::reserve_mappings(VmKey::new(28, generation), &layout, &[]);
-        let mut owner = reserve(1).unwrap();
-        let page = GuestPhysAddr::from(0x4000_0000);
-        assert!(!owner.permits_fault(page, MappingFlags::EXECUTE));
-        assert!(!owner.permits_fault(page + 0x2000, MappingFlags::READ));
-        assert!(owner.permits_fault(page, MappingFlags::READ));
-        assert!(owner.overlaps_pending(page + 0x1000, 0x2000));
-        assert_eq!(owner.dma_blocker(), None);
+        let owner = reserve(1).unwrap();
+        assert_eq!(owner.port_blocker(), None);
         assert!(matches!(
             reserve(2),
             Err(AxVmError::ResourceConflict { .. })
         ));
-        assert_eq!(owner.activate(), layout.mappings());
-        assert!(matches!(
-            owner.dma_blocker(),
-            Some(HostDmaBlocker::HostMapping { .. })
-        ));
-        assert!(!owner.permits_fault(page, MappingFlags::WRITE));
         drop(owner);
         assert!(reserve(2).is_ok());
     }
@@ -291,21 +242,12 @@ mod tests {
             base: 0xffe0,
             length: 8,
         }];
-        let mut other = HostAccess::reserve_mappings(VmKey::new(31, 1), &page, &adjacent).unwrap();
+        let other = HostAccess::reserve_mappings(VmKey::new(31, 1), &page, &adjacent).unwrap();
         assert_eq!(
-            other.dma_blocker(),
+            other.port_blocker(),
             Some(HostDmaBlocker::Port {
                 base: adjacent[0].base,
                 length: adjacent[0].length,
-            })
-        );
-        assert_eq!(other.activate(), page.mappings());
-        assert_eq!(
-            other.dma_blocker(),
-            Some(HostDmaBlocker::HostMapping {
-                guest_base: 0xf000.into(),
-                host_base: 0xf000.into(),
-                length: 0x1000,
             })
         );
         assert!(matches!(

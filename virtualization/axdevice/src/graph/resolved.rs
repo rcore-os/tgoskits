@@ -161,13 +161,11 @@ impl ResolvedDeviceGraph {
             .filter_map(ResolvedDeviceNode::host_mapping)
     }
 
-    /// Returns whether this graph can own stage-2 direct mappings at runtime.
+    /// Returns whether this graph can require owner-managed direct mappings.
     ///
-    /// Audited writer paths: the ivshmem PCI endpoint is the only model that
-    /// consumes the VM-wide update port, every such endpoint binds to a PCI host,
-    /// and planned passthrough host mappings own their translations themselves. A
-    /// graph with neither a PCI host nor a host mapping therefore has no runtime
-    /// writer, whatever BAR state its devices currently report.
+    /// Ivshmem endpoints bind to a PCI host and produce BAR plans. Host
+    /// passthrough ranges come from the graph itself. The graph cannot publish
+    /// translations; this predicate only describes the planned assembly.
     pub fn declares_runtime_direct_mapping_writer(&self) -> bool {
         self.host_mappings().next().is_some() || !self.pci_topologies.is_empty()
     }

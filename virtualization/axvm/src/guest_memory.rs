@@ -7,6 +7,7 @@ use std::{
     vec::Vec,
 };
 
+use axaddrspace::LinearMapping;
 use axdevice::{DeviceNodeId, DirectMapping, IvshmemDirectPlan};
 use axdevice_base::{DeviceError, DeviceResult, GuestMemoryAccess};
 use axvm_types::{GuestPhysAddr, GuestRamAccess, HostPhysAddr, HostVirtAddr, MappingFlags};
@@ -17,7 +18,9 @@ use crate::{
         HostMemory, default_host,
         traits::{HostRam, HostRamRequest},
     },
+    layout::VmStage2Mapping,
     sync::MutexExt,
+    vm::HostDmaBlocker,
 };
 
 /// The translation revision installed for one run.
@@ -395,6 +398,10 @@ pub(crate) struct CommittedMappings {
     bars: Arc<BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>>>,
     /// Reserved direct-mapping apertures, including BARs that are not enabled.
     apertures: Arc<[(DeviceNodeId, DirectMapping)]>,
+    /// Reserved host MMIO stays in the snapshot even before first access.
+    host_windows: Arc<[VmStage2Mapping]>,
+    host_windows_active: bool,
+    platform_mapping: Option<LinearMapping>,
 }
 
 impl CommittedMappings {
@@ -441,7 +448,10 @@ impl CommittedMappings {
             revision,
             grants: grants.into(),
             bars: Arc::new(BTreeMap::new()),
-            apertures: Arc::from(Vec::<(DeviceNodeId, DirectMapping)>::new()),
+            apertures: Arc::from([]),
+            host_windows: Arc::from([]),
+            host_windows_active: false,
+            platform_mapping: None,
         })
     }
 
@@ -460,24 +470,134 @@ impl CommittedMappings {
         &self.bars
     }
 
-    /// Publishes the active BAR view without changing RAM ownership.
-    pub(crate) fn with_bars(&self, bars: BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>>) -> Self {
-        Self {
-            revision: self.revision,
-            grants: self.grants.clone(),
-            bars: Arc::new(bars),
-            apertures: self.apertures.clone(),
-        }
+    /// Records the device resources prepared for this run. Deferred host
+    /// windows and bind-time BAR apertures reserve addresses without mapping them.
+    pub(crate) fn with_device_windows(
+        mut self,
+        apertures: &[(DeviceNodeId, DirectMapping)],
+        host_windows: &[VmStage2Mapping],
+        host_windows_active: bool,
+        platform_mapping: Option<LinearMapping>,
+    ) -> Self {
+        self.apertures = Arc::from(apertures);
+        self.host_windows = Arc::from(host_windows);
+        self.host_windows_active = host_windows_active;
+        self.platform_mapping = platform_mapping;
+        self
     }
 
-    /// Retains planned direct-mapping apertures without activating them.
-    pub(crate) fn with_apertures(&self, apertures: Vec<(DeviceNodeId, DirectMapping)>) -> Self {
-        Self {
-            revision: self.revision,
-            grants: self.grants.clone(),
-            bars: self.bars.clone(),
-            apertures: apertures.into(),
+    pub(crate) fn set_bar(
+        &mut self,
+        owner: &DeviceNodeId,
+        plan: Option<&Arc<IvshmemDirectPlan>>,
+    ) -> AxVmResult {
+        if let Some(plan) = plan {
+            if plan.mappings().iter().any(|mapping| {
+                let start = mapping.gpa_base() as usize;
+                let end = start + mapping.size() as usize;
+                self.host_windows.iter().any(|window| {
+                    start < window.gpa.as_usize() + window.size && window.gpa.as_usize() < end
+                })
+            }) {
+                return Err(AxVmError::resource_conflict(
+                    "guest BAR",
+                    "direct mapping overlaps a reserved host window",
+                ));
+            }
+            Arc::make_mut(&mut self.bars).insert(owner.clone(), plan.clone());
+        } else {
+            Arc::make_mut(&mut self.bars).remove(owner);
         }
+        Ok(())
+    }
+
+    pub(crate) fn overlaps_device_window(&self, range: GuestRange) -> bool {
+        let overlaps = |start, size| {
+            start < range.start.as_usize() + range.length && range.start.as_usize() < start + size
+        };
+        self.host_windows
+            .iter()
+            .any(|m| overlaps(m.gpa.as_usize(), m.size))
+            || self
+                .platform_mapping
+                .iter()
+                .any(|m| overlaps(m.guest.as_usize(), m.size))
+            || self
+                .apertures
+                .iter()
+                .map(|(_, mapping)| mapping)
+                .chain(self.bars.values().flat_map(|plan| plan.mappings()))
+                .any(|m| overlaps(m.gpa_base() as usize, m.size() as usize))
+    }
+
+    pub(crate) fn permits_host_fault(&self, addr: GuestPhysAddr, flags: MappingFlags) -> bool {
+        !self.host_windows_active
+            && !flags.is_empty()
+            && (MappingFlags::READ | MappingFlags::WRITE).contains(flags)
+            && self
+                .host_windows
+                .iter()
+                .any(|m| m.gpa <= addr && addr < m.gpa + m.size && m.flags.contains(flags))
+    }
+
+    pub(crate) fn activate_host_windows(&mut self) {
+        self.host_windows_active = true;
+    }
+
+    pub(crate) fn host_mmio_blocker(&self) -> Option<HostDmaBlocker> {
+        if !self.host_windows_active {
+            return None;
+        }
+        self.host_windows
+            .first()
+            .map(|mapping| HostDmaBlocker::HostMapping {
+                guest_base: mapping.gpa,
+                host_base: mapping.hpa,
+                length: mapping.size,
+            })
+    }
+
+    pub(crate) fn translations(&self) -> impl Iterator<Item = LinearMapping> + '_ {
+        self.grants
+            .iter()
+            .map(|grant| LinearMapping {
+                guest: grant.range().start,
+                host: grant.host(),
+                size: grant.range().length,
+                flags: grant.flags(),
+            })
+            .chain(self.platform_mapping.iter().cloned())
+            .chain(
+                self.host_windows
+                    .iter()
+                    .filter(|_| self.host_windows_active)
+                    .map(|window| LinearMapping {
+                        guest: window.gpa,
+                        host: window.hpa,
+                        size: window.size,
+                        flags: window.flags,
+                    }),
+            )
+            .chain(
+                self.bars
+                    .values()
+                    .flat_map(|plan| plan.mappings())
+                    .map(|mapping| {
+                        let mut flags = MappingFlags::READ | MappingFlags::USER;
+                        if mapping.writable() {
+                            flags |= MappingFlags::WRITE;
+                        }
+                        if mapping.uncached() {
+                            flags |= MappingFlags::UNCACHED;
+                        }
+                        LinearMapping {
+                            guest: GuestPhysAddr::from(mapping.gpa_base() as usize),
+                            host: HostPhysAddr::from(mapping.hpa_base() as usize),
+                            size: mapping.size() as usize,
+                            flags,
+                        }
+                    }),
+            )
     }
 
     /// Only shared grants may reach a host copy or instruction decoder.
@@ -528,14 +648,11 @@ impl CommittedMappings {
         Ok(())
     }
 
-    /// A BAR-only change advances the translation revision while retaining
-    /// exactly the same verified RAM grants.
+    /// Advances the revision for a device-only translation change.
     pub(crate) fn with_revision(&self, revision: MemoryRevision) -> Self {
         Self {
             revision,
-            grants: self.grants.clone(),
-            bars: self.bars.clone(),
-            apertures: self.apertures.clone(),
+            ..self.clone()
         }
     }
 
@@ -620,8 +737,7 @@ impl CommittedMappings {
         Ok(Self {
             revision: next,
             grants: grants.into(),
-            bars: self.bars.clone(),
-            apertures: self.apertures.clone(),
+            ..self.clone()
         })
     }
 }
@@ -940,18 +1056,33 @@ impl GuestMemoryPort {
         revision: MemoryRevision,
         mappings: Vec<MappingLease>,
     ) -> AxVmResult<()> {
-        let retired = {
-            let mut state = self.state.publication.lock_unpoisoned();
+        self.publish_after(revision, mappings, || Ok(()))
+    }
+
+    /// The owner alone changes admission and keeps it closed through `confirm`.
+    /// Check publication before confirming PCI configuration, and run endpoint
+    /// callbacks without a guest-memory lock.
+    pub(crate) fn publish_after(
+        &self,
+        revision: MemoryRevision,
+        mappings: Vec<MappingLease>,
+        confirm: impl FnOnce() -> AxVmResult,
+    ) -> AxVmResult {
+        {
+            let state = self.state.publication.lock_unpoisoned();
             if state.open || state.accesses != 0 {
                 return Err(AxVmError::resource_unavailable(
                     "publish guest memory",
                     "access admission is not quiescent",
                 ));
             }
-            std::mem::replace(
-                &mut state.snapshot,
-                Arc::new(MemorySnapshot { revision, mappings }),
-            )
+        }
+        let snapshot = Arc::new(MemorySnapshot { revision, mappings });
+        confirm()?;
+        let retired = {
+            let mut state = self.state.publication.lock_unpoisoned();
+            debug_assert!(!state.open && state.accesses == 0);
+            std::mem::replace(&mut state.snapshot, snapshot)
         };
         drop(retired);
         Ok(())
@@ -1291,6 +1422,58 @@ mod tests {
         )
         .expect("lease over the same backing");
         assert!(CommittedMappings::from_leases(revision(1), &[owner, alias]).is_err());
+    }
+
+    #[test]
+    fn deferred_host_windows_survive_ram_revisions_without_becoming_ram() {
+        let rw = MappingFlags::READ | MappingFlags::WRITE;
+        let mmio = VmStage2Mapping {
+            gpa: (BASE + 4 * PAGE).into(),
+            hpa: (BASE + 8 * PAGE).into(),
+            size: PAGE,
+            flags: MappingFlags::DEVICE | rw,
+            kind: crate::layout::VmRegionKind::Passthrough,
+        };
+        let initial = CommittedMappings::from_leases(revision(1), &[allocated(BASE, rw)])
+            .unwrap()
+            .with_device_windows(&[], &[mmio], false, None);
+        let window = GuestRange::new(mmio.gpa, PAGE).unwrap();
+        assert!(initial.overlaps_device_window(window));
+        assert!(initial.permits_host_fault(mmio.gpa, MappingFlags::READ));
+        assert!(!initial.permits_host_fault(mmio.gpa, MappingFlags::EXECUTE));
+
+        let grant = allocated(BASE + PAGE, rw);
+        let grant_range = grant.range;
+        let next = initial
+            .commit(&MemoryUpdate::Map(grant), revision(2))
+            .unwrap();
+        assert!(next.overlaps_device_window(window));
+        let ram: Vec<_> = next.translations().collect();
+        assert_eq!(ram.len(), 2);
+        assert!(
+            ram.iter()
+                .all(|mapping| !mapping.flags.contains(MappingFlags::DEVICE))
+        );
+
+        let mut next = next.with_revision(revision(3));
+        next.activate_host_windows();
+        assert!(!next.permits_host_fault(mmio.gpa, MappingFlags::READ));
+        assert!(matches!(
+            next.host_mmio_blocker(),
+            Some(HostDmaBlocker::HostMapping { .. })
+        ));
+        let revoked = next
+            .commit(&MemoryUpdate::Unmap(grant_range), revision(4))
+            .unwrap();
+        assert!(revoked.translations().any(|mapping| {
+            mapping.guest == mmio.gpa && mapping.host == mmio.hpa && mapping.flags == mmio.flags
+        }));
+        assert!(
+            revoked
+                .translations()
+                .all(|mapping| mapping.guest != grant_range.start())
+        );
+        assert_eq!(revoked.host_leases().len(), 1);
     }
 
     #[test]

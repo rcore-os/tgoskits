@@ -1,61 +1,25 @@
-//! One kernel has one provider of non-cacheable runs, and this binary exercises that
-//! slot once.
-//!
-//! The slot is process-wide and one-shot, so the whole rule is stated in one test:
-//! before an install every request is refused as unsupported, an installed provider
-//! answers with the result it chose, and a second install is refused instead of
-//! replacing the provider that may already serve published allocations. The providers
-//! here refuse instead of allocating, because this module owns the dispatch and not the
-//! attribute switch: the proof behind a real run belongs to whoever implements the
-//! provider, and fabricating pages here would prove nothing about it.
+//! Public NC allocation must not fall back to write-back memory when the
+//! architecture does not support direct-map conversion.
+#![cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
 
 use core::num::NonZeroUsize;
 
-use ax_alloc::{PageLayout, PageRequest, Placement, UsageKind};
-use ax_mm::{
-    MmError, MmResult, NonCacheableAllocation, allocate_non_cacheable,
-    install_non_cacheable_allocation_provider,
-};
-
-fn request() -> PageRequest {
-    PageRequest::contiguous(NonZeroUsize::new(1).unwrap(), UsageKind::Dma)
-        .with_physical_alignment(0x1000)
-        .with_virtual_alignment(0x1000)
-        .with_reclaim(ax_alloc::ReclaimPolicy::OnFailure)
-}
-
-/// Answers every request with its own distinct refusal, so the test can tell which
-/// provider the dispatch reached.
-fn refusing(_: PageRequest) -> MmResult<NonCacheableAllocation> {
-    Err(MmError::BadAddress)
-}
-
-/// The second provider a kernel must not be able to slip in.
-fn competing(_: PageRequest) -> MmResult<NonCacheableAllocation> {
-    Err(MmError::NoMemory)
-}
+use ax_alloc::{PageRequest, UsageKind};
+use ax_mm::{MmError, allocate_non_cacheable, install_non_cacheable_allocation_provider};
 
 #[test]
-fn the_slot_refuses_until_installed_and_never_replaces_its_provider() {
-    let request = request();
-    // No provider: the request is refused, not served with other attributes.
+fn unsupported_platform_cannot_install_a_provider() {
+    let request = PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Dma);
     assert_eq!(
         allocate_non_cacheable(request).unwrap_err(),
         MmError::Unsupported
     );
-    assert_eq!(install_non_cacheable_allocation_provider(refusing), Ok(()));
-    // The installed provider answers, and its refusal is what the caller observes.
     assert_eq!(
-        allocate_non_cacheable(request).unwrap_err(),
-        MmError::BadAddress
-    );
-    // A later install is refused and the first provider stays in place.
-    assert_eq!(
-        install_non_cacheable_allocation_provider(competing),
-        Err(MmError::AlreadyExists)
+        install_non_cacheable_allocation_provider(|_| Err(MmError::BadAddress)),
+        Err(MmError::Unsupported)
     );
     assert_eq!(
         allocate_non_cacheable(request).unwrap_err(),
-        MmError::BadAddress
+        MmError::Unsupported
     );
 }

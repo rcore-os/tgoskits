@@ -9,7 +9,7 @@ mod syncobj;
 pub(crate) mod user_memory;
 mod version;
 
-pub(crate) use device::{DeviceOwner, device, init_device, prime_dma_segments};
+pub(crate) use device::{DeviceOwner, device, init_device};
 pub(crate) use ioctl::ioctl;
 pub(crate) use mapping::{mmap, mmap_gem_object};
 pub(crate) use version::DriverVersion;

@@ -11,11 +11,10 @@ use crate::{
     arch::current::{ArchNestedPageTable, CurrentArch},
     architecture::ArchOps,
     guest_memory::{
-        CommittedMappings, DecodeMemory, GuestRange, MemoryRevision, MemoryUpdate, OwnedRamGrant,
-        OwnedRamUpdate,
+        CommittedMappings, DecodeMemory, GuestRange, MemoryRevision, MemoryUpdate, OwnedRamUpdate,
     },
     runtime::vcpus::VcpuCommand,
-    vm::stage2::{AxStage2Remap, Stage2Transaction},
+    vm::stage2::Stage2Transaction,
 };
 
 /// Installation may have reached only some owners when it fails. This value
@@ -24,17 +23,20 @@ pub(super) struct PreparedMemoryUpdate {
     space: AddrSpace<ArchNestedPageTable>,
     decode: Arc<DecodeMemory>,
     root: NestedPagingConfig,
-    owner: CommittedMappings,
-    // A partially installed root can outlive the update gate after failure.
-    _bars: Vec<Arc<axdevice::IvshmemDirectPlan>>,
+    pub(super) candidate: CommittedMappings,
+}
+
+enum TranslationChange<'a> {
+    Ram(&'a MemoryUpdate),
+    Bar,
+    HostWindows,
 }
 
 impl Owner {
     fn prepare_memory_update(
         &self,
-        update: Option<&MemoryUpdate>,
-        expected: MemoryRevision,
-        bars: &Stage2Transaction,
+        change: TranslationChange<'_>,
+        transaction: &Stage2Transaction,
     ) -> AxVmResult<PreparedMemoryUpdate> {
         let run = self
             .run
@@ -50,8 +52,11 @@ impl Owner {
         // A rejected request never reaches the translation table.
         let committed = &run.committed;
         let current = committed.revision();
-        if current != expected {
-            return Err(AxVmError::StaleRevision { expected, current });
+        if current != transaction.base {
+            return Err(AxVmError::StaleRevision {
+                expected: transaction.base,
+                current,
+            });
         }
         let revision = MemoryRevision {
             run: run.id,
@@ -59,47 +64,28 @@ impl Owner {
                 AxVmError::resource_unavailable("memory revision", "revision generation exhausted")
             })?,
         };
-        let owner = match update {
-            Some(update) => committed.commit(update, revision)?,
-            None => committed.with_revision(revision),
+        let candidate = match change {
+            TranslationChange::Ram(update) => committed.commit(update, revision)?,
+            TranslationChange::Bar => {
+                let mut candidate = committed.with_revision(revision);
+                let (owner, plan) = transaction
+                    .pci
+                    .as_ref()
+                    .expect("staged PCI write")
+                    .mapping();
+                candidate.set_bar(owner, plan)?;
+                candidate
+            }
+            TranslationChange::HostWindows => {
+                let mut candidate = committed.with_revision(revision);
+                candidate.activate_host_windows();
+                candidate
+            }
         };
-        let owner = owner.with_bars(bars.candidate.clone());
-        let resources = &self.vm.resources;
-        if let Some(MemoryUpdate::Map(lease)) = update
-            && resources.host_access.as_ref().is_some_and(|access| {
-                access.overlaps_pending(lease.range.start, lease.range.length)
-            })
-        {
-            return Err(AxVmError::resource_conflict(
-                "guest mapping",
-                "new lease overlaps deferred host mappings",
-            ));
-        }
-        let mut devices = Vec::new();
-        if let Some(access) = &resources.host_access {
-            devices.extend(
-                access
-                    .installed_mappings()
-                    .iter()
-                    .map(|mapping| LinearMapping {
-                        guest: mapping.gpa,
-                        host: mapping.hpa,
-                        size: mapping.size,
-                        flags: mapping.flags,
-                    }),
-            );
-        }
-        // The live table is evidence only. Build both the expected and the
-        // replacement views exclusively from retained owners.
-        let mut expected = devices.clone();
-        for plan in bars.base.values() {
-            expected.extend(plan.mappings().iter().map(AxStage2Remap::translation));
-        }
-        for plan in bars.candidate.values() {
-            devices.extend(plan.mappings().iter().map(AxStage2Remap::translation));
-        }
-        expected.extend(committed.grants().iter().map(ram_translation));
+        // The live table is evidence only. Both roots describe owner snapshots.
+        let mut expected: Vec<LinearMapping> = committed.translations().collect();
         expected.sort_unstable_by_key(|entry| entry.guest);
+        let resources = &self.vm.resources;
         let live = resources
             .address_space
             .lock_irqsave()
@@ -111,23 +97,19 @@ impl Owner {
                 "guest translations disagree with the retained RAM and device mappings",
             ));
         }
-        let old = self.vm.resources.nested_paging;
-        let space = resources.stage2_remap.prepare_root(
-            old.levels,
-            devices
-                .into_iter()
-                .chain(owner.grants().iter().map(ram_translation)),
-        )?;
+        let old = resources.nested_paging;
+        let space = resources
+            .stage2_remap
+            .prepare_root(old.levels, candidate.translations())?;
         let root = NestedPagingConfig {
             root_paddr: space.page_table_root(),
             ..old
         };
         Ok(PreparedMemoryUpdate {
             space,
-            decode: Arc::new(DecodeMemory::new(owner.host_leases())),
+            decode: Arc::new(DecodeMemory::new(candidate.host_leases())),
             root,
-            owner,
-            _bars: bars.candidate.values().cloned().collect(),
+            candidate,
         })
     }
 
@@ -144,6 +126,18 @@ impl Owner {
 
     /// Rejects an owner aperture that overlaps the final prepared VM's resources.
     fn require_free_aperture(&self, range: GuestRange) -> AxVmResult<()> {
+        if self
+            .run
+            .as_ref()
+            .expect("aperture owner")
+            .committed
+            .overlaps_device_window(range)
+        {
+            return Err(AxVmError::resource_conflict(
+                "guest aperture",
+                "the requested guest range overlaps a reserved or committed device window",
+            ));
+        }
         let graph = self.vm.resources.planned_devices().graph();
         for node in graph.nodes() {
             for (_, base, size) in graph.resources_for(node.id())?.mmio_ranges() {
@@ -156,13 +150,9 @@ impl Owner {
             }
         }
         if let Some(layout) = self.vm.resources.address_layout.as_ref()
-            && (layout
-                .mappings()
-                .iter()
-                .any(|mapping| overlaps(mapping.gpa.as_usize(), mapping.size, range))
-                || layout
-                    .owned_regions()
-                    .any(|region| overlaps(region.gpa.as_usize(), region.size, range)))
+            && layout
+                .owned_regions()
+                .any(|region| overlaps(region.gpa.as_usize(), region.size, range))
         {
             return Err(AxVmError::resource_conflict(
                 "guest aperture",
@@ -192,15 +182,13 @@ impl Owner {
                 .devices()
                 .prepare_pci_write(write)
                 .map_err(|error| AxVmError::device("prepare PCI configuration", error))?;
-            let base = run.committed.bars().clone();
-            let mut bars = self.vm.resources.stage2_remap.freeze(&base)?;
-            if !bars.stage(pending)? {
-                // A BAR write with decoding disabled changes only the recorded
-                // address. The live root and RAM revision remain valid.
-                return bars.publish();
+            let mut transaction = Stage2Transaction::new(&run.committed);
+            if !transaction.stage(&self.vm.resources.stage2_remap, &run.committed, pending)? {
+                // With decoding disabled (or unchanged), only PCI config changes.
+                return transaction.confirm_pci();
             }
-            let prepared = self.prepare_memory_update(None, run.committed.revision(), &bars)?;
-            self.install_memory_update(operation, prepared, bars)?;
+            let prepared = self.prepare_memory_update(TranslationChange::Bar, &transaction)?;
+            self.install_memory_update(operation, prepared, transaction)?;
             Ok(())
         })();
         if running
@@ -224,24 +212,41 @@ impl Owner {
         // the CPU owners install the new root. Revocation still needs a driver
         // or IOMMU quiescence capability; CPU stop is not evidence of DMA stop.
         if matches!(&update, MemoryUpdate::Unmap(_))
-            && let Some(blocker) = self.vm.host_dma_blocker()
+            && let Some(blocker) = self.prepared_host_dma_blocker()
         {
             return Err(blocker.into_error("update guest memory"));
         }
-        let base = self
-            .run
-            .as_ref()
-            .expect("memory transaction run")
-            .committed
-            .bars()
-            .clone();
-        let bars = self.vm.resources.stage2_remap.freeze(&base)?;
-        let prepared = self.prepare_memory_update(Some(&update), expected, &bars)?;
+        let committed = &self.run.as_ref().expect("memory transaction run").committed;
+        let transaction = Stage2Transaction::new(committed);
+        if expected != transaction.base {
+            return Err(AxVmError::StaleRevision {
+                expected,
+                current: transaction.base,
+            });
+        }
+        let prepared = self.prepare_memory_update(TranslationChange::Ram(&update), &transaction)?;
+        self.apply_prepared_memory(operation, prepared, transaction)
+    }
+
+    pub(super) fn activate_host_windows(&mut self, operation: OperationId) -> AxVmResult {
+        let committed = &self.run.as_ref().expect("host window owner").committed;
+        let transaction = Stage2Transaction::new(committed);
+        let prepared = self.prepare_memory_update(TranslationChange::HostWindows, &transaction)?;
+        self.apply_prepared_memory(operation, prepared, transaction)
+            .map(|_| ())
+    }
+
+    fn apply_prepared_memory(
+        &mut self,
+        operation: OperationId,
+        prepared: PreparedMemoryUpdate,
+        transaction: Stage2Transaction,
+    ) -> AxVmResult<MemoryRevision> {
         self.run
             .as_mut()
             .expect("prepared memory transaction")
             .memory_operation = Some(operation);
-        let result = self.install_memory_update(operation, prepared, bars);
+        let result = self.install_memory_update(operation, prepared, transaction);
         if let Some(run) = &mut self.run {
             run.memory_operation = None;
         }
@@ -255,22 +260,19 @@ impl Owner {
         &mut self,
         operation: OperationId,
         prepared: PreparedMemoryUpdate,
-        mut bars: Stage2Transaction,
+        transaction: Stage2Transaction,
     ) -> AxVmResult<MemoryRevision> {
         let was_ready = self.state == VmStatus::Ready;
         let was_running = self.state == VmStatus::Running;
-        let stopping = self.state == VmStatus::Stopping;
-        if !stopping
-            && !matches!(
-                self.state,
-                VmStatus::Running | VmStatus::Paused | VmStatus::Ready
-            )
-        {
+        if !matches!(
+            self.state,
+            VmStatus::Running | VmStatus::Paused | VmStatus::Ready
+        ) {
             return Err(self.transition_error(VmStatus::Paused, "update memory"));
         }
         if was_running {
-            // update_memory rejected physical revocation before this point;
-            // additive mappings retain all translations and backing used by DMA.
+            // Physical revocation was rejected before this point; additive
+            // mappings preserve all translations and backing used by DMA.
             self.pause_run(operation)?;
         } else if was_ready {
             let run = self.run.as_ref().expect("quiesce prepared devices");
@@ -326,21 +328,22 @@ impl Owner {
                 participant.port.send(VcpuCommand::InstallRoot {
                     operation,
                     root: prepared.root,
-                    revision: prepared.owner.revision(),
+                    revision: prepared.candidate.revision(),
                     decode: prepared.decode.clone(),
                 })?;
             }
             self.wait_confirm(operation, &instances, Confirmation::RootInstalled)?;
             self.invalidate_root(self.vm.resources.nested_paging)?;
-            bars.publish()?;
             let run = self.run.as_mut().expect("publishing memory");
             let prepared = run
                 .pending_memory
                 .as_ref()
                 .expect("translation installation confirmed");
-            run.services
-                .memory()
-                .publish(prepared.owner.revision(), prepared.owner.host_leases())?;
+            run.services.memory().publish_after(
+                prepared.candidate.revision(),
+                prepared.candidate.host_leases(),
+                || transaction.confirm_pci(),
+            )?;
             let prepared = run
                 .pending_memory
                 .take()
@@ -350,7 +353,7 @@ impl Owner {
                 std::mem::replace(&mut *address_space, prepared.space)
             };
             self.vm.resources.nested_paging = prepared.root;
-            let old_owner = std::mem::replace(&mut run.committed, prepared.owner);
+            let old_owner = std::mem::replace(&mut run.committed, prepared.candidate);
             let old_decode = std::mem::replace(&mut run.decode, prepared.decode);
             self.vm
                 .resources
@@ -359,12 +362,9 @@ impl Owner {
             // All owners use the new root and every enabled host CPU retired its
             // old translations. The old decode views retired with owner acks.
             drop((old_space, old_owner, old_decode));
-            if !stopping {
-                run.services.memory().reopen(run.committed.revision())?;
-            }
+            run.services.memory().reopen(run.committed.revision())?;
             Ok(run.committed.revision())
         })();
-        drop(bars);
         match result {
             Ok(revision) => {
                 if was_running {
@@ -456,15 +456,6 @@ impl Owner {
             drop(pending);
         }
         Ok(())
-    }
-}
-
-fn ram_translation(grant: &OwnedRamGrant) -> LinearMapping {
-    LinearMapping {
-        guest: grant.range().start,
-        host: grant.host(),
-        size: grant.range().length,
-        flags: grant.flags(),
     }
 }
 

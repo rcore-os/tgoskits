@@ -2,8 +2,6 @@
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //! Owned DMA fences, timeline chains and completion callbacks.
 
-use ax_task::sync::WaitQueue;
-
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
@@ -12,6 +10,8 @@ use core::{
     ptr,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
+
+use ax_task::sync::{RawSpinLock, WaitQueueWakeToken};
 
 use crate::compat::drm::{
     runtime::{
@@ -47,16 +47,20 @@ unsafe impl Send for FenceRef {}
 unsafe impl Sync for FenceRef {}
 
 impl FenceRef {
-    pub fn watch(&self, deadline: Option<i64>) -> Result<Option<FenceCallbackRegistration>, i32> {
+    pub(in crate::compat::drm) fn watch(
+        &self,
+        deadline_hint: Option<i64>,
+        wake: &Arc<SyncobjWaitWake>,
+    ) -> Result<Option<FenceCallbackRegistration>, i32> {
         // SAFETY: This reference pins the fence through registration.
         if unsafe { dma_fence_is_signaled(self.0) } {
             return Ok(None);
         }
-        if let Some(deadline) = deadline {
+        if let Some(deadline) = deadline_hint {
             // SAFETY: The fence remains live while its deadline is set.
             unsafe { dma_fence_set_deadline(self.0, deadline) };
         }
-        FenceCallbackRegistration::new(self)
+        FenceCallbackRegistration::new(self, wake)
     }
 
     /// A chain cannot be embedded as a child of another timeline chain.
@@ -226,13 +230,46 @@ pub enum SubmittedPoint {
     AlreadySignaled,
 }
 
+/// One park token shared by a syncobj wait's submission and completion sources.
+/// Sources publish their state before notifying; the waiter rechecks it after
+/// installing the token, so a source that saw an empty slot cannot lose a wake.
+#[derive(Default)]
+pub(in crate::compat::drm) struct SyncobjWaitWake {
+    token: RawSpinLock<Option<WaitQueueWakeToken>>,
+}
+
+impl SyncobjWaitWake {
+    pub(in crate::compat::drm) fn register(
+        &self,
+        token: WaitQueueWakeToken,
+    ) -> SyncobjWaitRegistration<'_> {
+        let previous = self.token.lock_irqsave().replace(token);
+        debug_assert!(previous.is_none());
+        SyncobjWaitRegistration(self)
+    }
+
+    pub(in crate::compat::drm) fn notify(&self) {
+        let token = self.token.lock_irqsave().clone();
+        if let Some(token) = token {
+            let _ = token.notify();
+        }
+    }
+}
+
+pub(in crate::compat::drm) struct SyncobjWaitRegistration<'a>(&'a SyncobjWaitWake);
+
+impl Drop for SyncobjWaitRegistration<'_> {
+    fn drop(&mut self) {
+        let token = self.0.token.lock_irqsave().take();
+        drop(token);
+    }
+}
+
 #[repr(C)]
 struct FenceWaiter {
     callback: UnsafeCell<DmaFenceCb>,
     woken: AtomicBool,
-    /// Callback waiters own their wake source; signaling one fence never
-    /// broadcasts to unrelated DRM operations.
-    waiters: WaitQueue,
+    wake: Arc<SyncobjWaitWake>,
 }
 
 // SAFETY: the callback list is protected by the owning fence lock; the wake
@@ -253,7 +290,7 @@ impl FenceCallbackRegistration {
         self.waiter.woken.load(Ordering::Acquire)
     }
 
-    fn new(fence: &FenceRef) -> Result<Option<Self>, i32> {
+    fn new(fence: &FenceRef, wake: &Arc<SyncobjWaitWake>) -> Result<Option<Self>, i32> {
         let waiter = Arc::try_new(FenceWaiter {
             callback: UnsafeCell::new(DmaFenceCb {
                 node: ListHead {
@@ -263,7 +300,7 @@ impl FenceCallbackRegistration {
                 func: None,
             }),
             woken: AtomicBool::new(false),
-            waiters: WaitQueue::new(),
+            wake: Arc::clone(wake),
         })
         .map_err(|_| -ENOMEM)?;
         let callback_owner = Arc::into_raw(Arc::clone(&waiter));
@@ -320,7 +357,7 @@ unsafe extern "C" fn fence_waiter_callback(_fence: *mut DmaFence, callback: *mut
     // retains exactly one Arc reference for this callback invocation.
     let waiter = unsafe { Arc::from_raw(callback.cast::<FenceWaiter>()) };
     waiter.woken.store(true, Ordering::Release);
-    waiter.waiters.notify_all();
+    waiter.wake.notify();
 }
 
 pub fn resolve_point(head: Option<FenceRef>, point: u64) -> Option<SubmittedPoint> {

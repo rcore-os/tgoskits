@@ -4,11 +4,10 @@
 
 use core::ffi::{c_char, c_void};
 
+use dma_api::{DeviceDma, DmaMapping};
+
 use crate::compat::drm::{
-    buffer::{
-        gem_types::DrmGemObject,
-        prime::{DmaBufAttachment, MappedSegments},
-    },
+    buffer::{gem_types::DrmGemObject, prime::DmaBufAttachment},
     session::{
         device_types::DrmDevice,
         file_types::{DrmFile, DrmMinor},
@@ -25,9 +24,9 @@ pub struct DrmDriver {
     pub debugfs_init: Option<unsafe extern "C" fn(*mut DrmMinor)>,
     pub gem_prime_import:
         Option<unsafe extern "C" fn(*mut DrmDevice, *mut c_void) -> *mut DrmGemObject>,
-    pub gem_prime_import_segments: Option<
-        unsafe fn(*mut DrmDevice, *mut DmaBufAttachment, MappedSegments) -> *mut DrmGemObject,
-    >,
+    pub prime_dma_device: Option<unsafe fn(*mut DrmDevice, *mut c_void) -> Result<DeviceDma, i32>>,
+    pub gem_prime_import_mapping:
+        Option<unsafe fn(*mut DrmDevice, *mut DmaBufAttachment, DmaMapping) -> *mut DrmGemObject>,
     pub major: i32,
     pub minor: i32,
     pub patchlevel: i32,

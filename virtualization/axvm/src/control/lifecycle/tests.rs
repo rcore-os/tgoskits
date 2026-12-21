@@ -5,9 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use axvm_types::MappingFlags;
+
 use super::*;
 use crate::{
-    VmCreatePlan, VmHandle, VmManager,
+    GuestRange, OwnedRamUpdate, StopReason, VmCreatePlan, VmHandle, VmManager,
     boot::{BootImageProvider, init_guest_boot_resources, prepare_guest_boot},
     config::{
         AxVCpuConfig, AxVMConfig, AxVMConfigParams, HostAddressAssignment, PhysCpuList,
@@ -16,11 +18,23 @@ use crate::{
 };
 
 const FAILED_VM: usize = 99;
+const FAILED_PREPARATION_VM: usize = 103;
 const ENTRY: usize = 0x4000_0000;
 const MAILBOX: usize = ENTRY + 0x1000;
+static FAIL_PREPARATION: AtomicBool = AtomicBool::new(false);
 static FAIL_START: AtomicBool = AtomicBool::new(false);
 static FAIL_BEFORE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static FAILED_SIGNALS: Mutex<Option<Weak<RunSignals>>> = Mutex::new(None);
+
+pub(super) fn after_boot_mappings(owner: &Owner) -> AxVmResult {
+    if owner.vm.id() == FAILED_PREPARATION_VM && FAIL_PREPARATION.swap(false, Ordering::AcqRel) {
+        return Err(AxVmError::invalid_state(
+            "test stage-2 preparation",
+            "injected failure after populating the inactive root",
+        ));
+    }
+    Ok(())
+}
 
 pub(super) fn after_start(owner: &Owner) -> AxVmResult {
     if owner.vm.id() == FAILED_VM && FAIL_START.swap(false, Ordering::AcqRel) {
@@ -106,7 +120,7 @@ impl BootImageProvider for Images {
     }
 }
 
-fn create(id: usize, cpus: usize, mmio_page: usize) -> (VmManager, VmHandle) {
+fn create_plan(id: usize, cpus: usize, mmio_page: Option<usize>) -> VmCreatePlan {
     init_guest_boot_resources();
     let images = Arc::new(Images(cpus));
     let cpu_ids = (0..cpus).collect::<Vec<_>>();
@@ -136,28 +150,52 @@ fn create(id: usize, cpus: usize, mmio_page: usize) -> (VmManager, VmHandle) {
         memory_regions: guest.kernel.memory_regions.clone(),
         // Each retained VM owns a different page of empty virtio-mmio slots
         // for the rest of this shared QEMU boot.
-        pass_through_addresses: vec![HostAddressAssignment {
-            base_gpa: mmio_page,
-            length: 0x1000,
-        }],
+        pass_through_addresses: mmio_page
+            .into_iter()
+            .map(|base_gpa| HostAddressAssignment {
+                base_gpa,
+                length: 0x1000,
+            })
+            .collect(),
         virtual_device_catalog: Arc::new(catalog),
         ..Default::default()
     });
     let boot = prepare_guest_boot(&mut config, guest, &*images).unwrap();
     config.set_memory_regions(boot.config().kernel.memory_regions.clone());
+    VmCreatePlan {
+        config,
+        boot,
+        images,
+        vcpu_schedule_policy: crate::SchedulePolicy::default(),
+        cpu_freq_backend: None,
+    }
+}
+
+fn create(id: usize, cpus: usize, mmio_page: usize) -> (VmManager, VmHandle) {
     let manager = VmManager::new().unwrap();
     let vm = manager
-        .create(VmCreatePlan {
-            config,
-            boot,
-            images,
-            vcpu_schedule_policy: crate::SchedulePolicy::default(),
-            cpu_freq_backend: None,
-        })
+        .create(create_plan(id, cpus, Some(mmio_page)))
         .unwrap()
         .wait()
         .unwrap();
     (manager, vm)
+}
+
+fn add_dynamic_grant(vm: &VmHandle, run: RunId) -> GuestRange {
+    let range = GuestRange::new(0x5000_0000.into(), 0x1000).unwrap();
+    let revision = MemoryRevision { run, sequence: 1 };
+    let update =
+        OwnedRamUpdate::allocate(revision, range, MappingFlags::READ | MappingFlags::WRITE)
+            .unwrap();
+    assert_eq!(
+        vm.update_owned_ram(update)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .sequence(),
+        2
+    );
+    range
 }
 
 fn assert_retained(before: &crate::VmSnapshot, after: &crate::VmSnapshot) {
@@ -185,6 +223,66 @@ fn assert_retained(before: &crate::VmSnapshot, after: &crate::VmSnapshot) {
 
 mod cases {
     use super::*;
+
+    #[axtest::axtest]
+    fn failed_preparation_releases_the_unexposed_stage2_and_host_reservation() {
+        let manager = VmManager::new().unwrap();
+        let id = FAILED_PREPARATION_VM;
+        let page = 0x0a00_4000;
+        FAIL_PREPARATION.store(true, Ordering::Release);
+        assert!(matches!(
+            manager
+                .create(create_plan(id, 1, Some(page)))
+                .unwrap()
+                .wait(),
+            Err(AxVmError::InvalidState {
+                operation: "test stage-2 preparation",
+                ..
+            })
+        ));
+        manager.shutdown().unwrap();
+
+        let manager = VmManager::new().unwrap();
+        let replacement = manager
+            .create(create_plan(id, 1, Some(page)))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(replacement.snapshot().state, VmStatus::Ready);
+        manager.shutdown().unwrap();
+    }
+
+    #[axtest::axtest]
+    fn reset_retires_dynamic_grants_and_stop_retires_the_replacement_root() {
+        let manager = VmManager::new().unwrap();
+        let vm = manager
+            .create(create_plan(104, 1, None))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let first = vm.start().unwrap().wait().unwrap();
+        let old_memory = vm.guest_memory(first).unwrap();
+        let range = add_dynamic_grant(&vm, first);
+        old_memory.write_bytes(range.start(), &[0x5a]).unwrap();
+
+        let second = vm.reset().unwrap().wait().unwrap();
+        assert_ne!(first, second);
+        assert!(old_memory.read_bytes(range.start(), &mut [0]).is_err());
+        let new_memory = vm.guest_memory(second).unwrap();
+        assert!(new_memory.read_bytes(range.start(), &mut [0]).is_err());
+        let mut instruction = [0; 4];
+        new_memory
+            .read_bytes(ENTRY.into(), &mut instruction)
+            .unwrap();
+        assert_ne!(instruction, [0; 4]);
+
+        vm.stop(StopReason::Clean).unwrap().wait().unwrap();
+        let stopped = vm.snapshot();
+        assert_eq!(stopped.run_retirement, Some(RunRetirement::Released));
+        assert!(stopped.memory.nested_page_table_root.is_none());
+        assert!(new_memory.read_bytes(ENTRY.into(), &mut [0]).is_err());
+        manager.shutdown().unwrap();
+    }
 
     #[axtest::axtest]
     fn failed_start_joins_execution_and_retains_dma_backing() {
@@ -242,6 +340,8 @@ mod cases {
                 );
                 crate::host::task::yield_now();
             }
+            let grant = add_dynamic_grant(&vm, run);
+            memory.write_bytes(grant.start(), &[0x5a]).unwrap();
             let before = vm.snapshot();
             assert_eq!(before.cpu.running_vcpu_count, cpus);
             FAIL_BEFORE_SHUTDOWN.store(cpus == 2, Ordering::Release);
@@ -258,6 +358,14 @@ mod cases {
             }
             let after = vm.snapshot();
             assert_retained(&before, &after);
+            assert!(
+                after
+                    .memory
+                    .regions
+                    .iter()
+                    .any(|region| region.gpa == grant.start())
+            );
+
             if cpus == 2 {
                 assert!(matches!(
                     after.last_failure,

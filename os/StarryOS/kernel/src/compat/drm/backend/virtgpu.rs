@@ -687,7 +687,7 @@ fn resource_create(open: &Client, request: &mut DrmVirtgpuResourceCreate) -> Res
     let mapping =
         render_session()?.allocate_mappable_backing(NonZeroUsize::new(size).ok_or(NEG_EINVAL)?)
             .map_err(gem::gpu_error_to_errno)?;
-    let backing = mapping.attachment();
+    let backing = mapping.dma_mapping();
     let desc = Resource3d {
         target: request.target,
         format: request.format,
@@ -887,7 +887,7 @@ fn blob_create(
 
         let mapping =
             render_session()?.allocate_mappable_backing(nonzero).map_err(gem::gpu_error_to_errno)?;
-        let backing = mapping.attachment();
+        let backing = mapping.dma_mapping();
         (Some(mapping), Some(backing))
     } else {
         (None, None)

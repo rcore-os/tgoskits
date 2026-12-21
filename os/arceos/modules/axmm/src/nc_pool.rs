@@ -37,6 +37,7 @@ use ax_sync::RawSpinLock;
 
 use crate::{
     MmError, MmResult, NonCacheablePages,
+    dma_memory::ConversionError,
     nc_extent::{ExtentClaim, NonCacheableExtent, shape_admits, validate_request},
     nc_provider::{NonCacheableMemoryCapability, non_cacheable_capability},
 };
@@ -67,7 +68,6 @@ enum Backing {
     Dedicated {
         owner: NonCacheablePages,
         usage: ax_alloc::UsageKind,
-        logical_bytes: usize,
     },
 }
 
@@ -179,25 +179,21 @@ impl NonCacheableAllocation {
     ///
     /// A refused or unconfirmed restore leaves the pages non-cacheable or in an
     /// unknown attribute state. The range is then quarantined: its record stays,
-    /// the pages stay allocated, and neither is ever handed out again.
+    /// the pages stay allocated, and neither is ever handed out again. The retired
+    /// logical run is no longer charged, but its physical backing still is.
     pub unsafe fn release(self) -> MmResult {
         let this = core::mem::ManuallyDrop::new(self);
         // SAFETY: `this` never runs `Drop`, and the backing is taken exactly once
         // here; `segment` is `Copy` and needs no such care.
         let backing = unsafe { core::ptr::read(&this.backing) };
         match backing {
-            // SAFETY: the caller's proof covers a dedicated owner unchanged.
-            Backing::Dedicated {
-                owner,
-                usage,
-                logical_bytes,
-            } => match unsafe { owner.release() } {
-                Ok(()) => {
-                    global_allocator().release_logical(usage, logical_bytes);
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            },
+            Backing::Dedicated { owner, usage } => {
+                // The caller retired the logical run even if restoring its physical
+                // backing fails. The owner keeps that backing charged in quarantine.
+                release_logical_run(usage, this.segment.page_count);
+                // SAFETY: the caller's proof covers a dedicated owner unchanged.
+                unsafe { owner.release() }
+            }
             // SAFETY: the caller's proof covers the leased run, which is what its
             // extent needs before the pages may be published again.
             Backing::Extent(claim) => unsafe { return_claim(claim) },
@@ -235,7 +231,6 @@ fn allocate_small(
 ) -> MmResult<NonCacheableAllocation> {
     // A published extent is tried first: its pages are already converted.
     if let Some(claim) = lease_published(&request)? {
-        account_claim(&claim);
         return Ok(from_claim(claim));
     }
     // A window that cannot hold a leaf answers `None`, and a leaf whose shape
@@ -251,12 +246,8 @@ fn allocate_small(
 /// The extent judged these addresses against the request before it issued the token, so
 /// the lease needs no second pass: unlike a dedicated owner, the pages around it stay
 /// non-cacheable and are not restored here.
-fn account_claim(claim: &ExtentClaim) {
-    let bytes = claim.page_count.get() * PAGE_SIZE_4K;
-    global_allocator().account_logical(claim.usage, bytes);
-}
-
 fn from_claim(claim: ExtentClaim) -> NonCacheableAllocation {
+    account_logical_run(claim.usage, claim.page_count);
     NonCacheableAllocation {
         segment: claim.segment(),
         backing: Backing::Extent(claim),
@@ -283,9 +274,6 @@ fn lease_published_in(
             Ok(Some(claim)) => return Ok(Some(claim)),
             // Well formed, but this extent has no free run of the requested shape.
             Ok(None) => {}
-            // An extent whose owner was taken back is removed from the pool under
-            // this lock, so this arm never fails a request another one can serve.
-            Err(MmError::BadState(_)) => {}
             Err(error) => return Err(error),
         }
     }
@@ -311,7 +299,7 @@ fn convert_leaf(
         Ok(pages) => pages,
         // A window that cannot hold one aligned leaf is not a failure of the
         // request: the caller still has the exact request as a fallback.
-        Err(AllocError::NoMemory | AllocError::InvalidParam | AllocError::NotInitialized) => {
+        Err(AllocError::NoMemory | AllocError::InvalidParam) => {
             return Ok(None);
         }
         Err(error) => return Err(map_alloc_error(error)),
@@ -321,28 +309,47 @@ fn convert_leaf(
         .allocated_pages()
         .checked_mul(PAGE_SIZE_4K)
         .ok_or(MmError::InvalidInput("owner size overflows"))?;
-    if !capability.allows(segment.physical_start, owner_size) || !shape_admits(segment, request) {
-        // Dropping the owner returns the pages before anything was converted.
+    if !capability.allows(segment.physical_start, owner_size) {
         return Ok(None);
+    }
+    match shape_admits(segment, request) {
+        Ok(true) => {}
+        // Dropping the owner returns the pages before anything was converted.
+        Ok(false) | Err(MmError::NoMemory) => return Ok(None),
+        Err(error) => return Err(error),
     }
     // SAFETY: the allocator handed this leaf out inside this call, so this call is
     // its only owner and nothing was published from it. The proof that no other agent
     // can reach the leaf's frames — the whole leaf, not only the run that will be
     // leased from it — is the caller's, stated once in `allocate`.
-    match unsafe { NonCacheablePages::convert(pages) } {
-        Ok(owner) => match NonCacheableExtent::new(owner) {
-            Ok(extent) => Ok(Some(extent)),
-            // `ExtentState` refuses only shapes a leaf cannot have, so this is a
-            // defensive restore of an owner that was never published.
-            Err(owner) => {
-                restore_pages(owner);
-                Ok(None)
+    let converted = unsafe { NonCacheablePages::convert_with_status(pages) };
+    let Some(owner) = leaf_conversion_candidate(converted)? else {
+        return Ok(None);
+    };
+
+    match NonCacheableExtent::new(owner) {
+        Ok(extent) => Ok(Some(extent)),
+        Err((error, owner)) => {
+            restore_pages(owner)?;
+            // A dedicated run needs no bitmap. Unexpected shape errors still
+            // propagate, even after a successful write-back restore.
+            match error {
+                MmError::NoMemory => Ok(None),
+                error => Err(error),
             }
-        },
-        // A switch that never started returned the pages to the allocator and left
-        // the range write-back, so the exact request may still get an owner; a
-        // switch that was not confirmed quarantined itself and logged it.
-        Err(_) => Ok(None),
+        }
+    }
+}
+
+/// The exact request may need less scratch than a whole leaf. Only a resource
+/// failure that left the candidate write-back and freed it permits this retry.
+fn leaf_conversion_candidate(
+    result: Result<NonCacheablePages, ConversionError>,
+) -> MmResult<Option<NonCacheablePages>> {
+    match result {
+        Ok(owner) => Ok(Some(owner)),
+        Err(ConversionError::Restored(MmError::NoMemory)) => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -360,7 +367,7 @@ fn publish_leaf(
     let mut spare = match reserve_pool(pool_len().saturating_add(1)) {
         Ok(table) => Some(table),
         Err(error) => {
-            restore_pending(&mut pending);
+            restore_pending(&mut pending)?;
             return Err(error);
         }
     };
@@ -411,7 +418,7 @@ fn publish_leaf(
         // under the lock: dropping a table frees it, and the restore switches leaves.
         drop(replaced);
         if let Some(extent) = withdrawn {
-            restore_unpublished(extent);
+            restore_unpublished(extent)?;
         }
         if let Some(error) = failed {
             return Err(error);
@@ -423,7 +430,7 @@ fn publish_leaf(
                     continue;
                 }
                 Err(error) => {
-                    restore_pending(&mut pending);
+                    restore_pending(&mut pending)?;
                     return Err(error);
                 }
             }
@@ -435,12 +442,11 @@ fn publish_leaf(
                 "a converted extent does not admit its own run",
             ));
         };
-        account_claim(&claim);
         return Ok(from_claim(claim));
     }
 
     // Every attempt found the pool grown past the reservation it observed.
-    restore_pending(&mut pending);
+    restore_pending(&mut pending)?;
     Err(MmError::NoMemory)
 }
 
@@ -475,19 +481,10 @@ fn dedicated(
     // them. The proof that no other agent can reach their frames is the caller's,
     // stated once in `allocate`, and it covers the whole converted run.
     let owner = unsafe { NonCacheablePages::convert(pages) }?;
-    let logical_bytes = segment
-        .page_count
-        .get()
-        .checked_mul(PAGE_SIZE_4K)
-        .ok_or(MmError::InvalidInput("logical size overflows"))?;
-    global_allocator().account_logical(usage, logical_bytes);
+    account_logical_run(usage, segment.page_count);
     Ok(NonCacheableAllocation {
         segment,
-        backing: Backing::Dedicated {
-            owner,
-            usage,
-            logical_bytes,
-        },
+        backing: Backing::Dedicated { owner, usage },
     })
 }
 
@@ -819,9 +816,10 @@ fn pool_len() -> usize {
 }
 
 /// Restores the extent a publication attempt could not place.
-fn restore_pending(pending: &mut Option<NonCacheableExtent>) {
-    if let Some(extent) = pending.take() {
-        restore_unpublished(extent);
+fn restore_pending(pending: &mut Option<NonCacheableExtent>) -> MmResult {
+    match pending.take() {
+        Some(extent) => restore_unpublished(extent),
+        None => Ok(()),
     }
 }
 
@@ -829,21 +827,24 @@ fn restore_pending(pending: &mut Option<NonCacheableExtent>) {
 ///
 /// Nothing was ever leased from it: it either never entered the pool or left it again
 /// under the lock before any other CPU could lease from it.
-fn restore_unpublished(mut extent: NonCacheableExtent) {
-    match extent.take_idle_pages() {
-        Some(pages) => restore_pages(pages),
-        // Nothing was leased from this extent, so this arm only keeps the report
-        // honest instead of dropping an owner into quarantine.
-        None => error!("a restored non-cacheable extent still holds a lease"),
-    }
+fn restore_unpublished(mut extent: NonCacheableExtent) -> MmResult {
+    let pages = extent.take_idle_pages().ok_or(MmError::BadState(
+        "an unpublished non-cacheable extent is not idle",
+    ))?;
+    restore_pages(pages)
 }
 
 /// Restores an owner this module converted but never published.
-fn restore_pages(pages: NonCacheablePages) {
+fn restore_pages(pages: NonCacheablePages) -> MmResult {
     // SAFETY: the owner was converted inside this call, never published and never
     // leased, so nothing but this call reaches the run. `release` logs its own
     // quarantine if the switch back cannot be confirmed.
-    let _ = unsafe { pages.release() };
+    match unsafe { pages.release() } {
+        // A failed restore isolates the backing. Do not let the DMA candidate
+        // search interpret it as mere allocator pressure and try another window.
+        Err(MmError::NoMemory) => Err(MmError::BadState("non-cacheable backing was not restored")),
+        result => result,
+    }
 }
 
 /// Returns a leased run to the extent that issued it.
@@ -853,6 +854,8 @@ fn restore_pages(pages: NonCacheablePages) {
 /// The caller proves that no CPU and no device reaches the run any more, exactly as
 /// [`NonCacheableExtent::release_claim`] requires.
 unsafe fn return_claim(claim: ExtentClaim) -> MmResult {
+    let usage = claim.usage;
+    let pages = claim.page_count;
     let mut idle = None;
     let mut retired = None;
     {
@@ -879,12 +882,23 @@ unsafe fn return_claim(claim: ExtentClaim) -> MmResult {
     // restore that cannot be confirmed keeps its resources, because `release` leaves
     // the record and the pages quarantined instead of handing them back.
     drop(retired);
+    release_logical_run(usage, pages);
     match idle {
         // SAFETY: the extent no longer publishes the run, and the caller's proof
         // still holds.
         Some(pages) => unsafe { pages.release() },
         None => Ok(()),
     }
+}
+
+// The request's byte length was checked before allocation. Count only the leased
+// pages here; the backend separately accounts the whole physical NC owner.
+fn account_logical_run(usage: ax_alloc::UsageKind, pages: NonZeroUsize) {
+    global_allocator().account_logical(usage, pages.get() * PAGE_SIZE_4K);
+}
+
+fn release_logical_run(usage: ax_alloc::UsageKind, pages: NonZeroUsize) {
+    global_allocator().release_logical(usage, pages.get() * PAGE_SIZE_4K);
 }
 
 /// Maps a page-allocator failure onto this module's error type.
@@ -958,6 +972,64 @@ mod tests {
     }
 
     #[test]
+    fn only_released_leaf_resource_failures_allow_an_exact_retry() {
+        use ConversionError::{Quarantined, Restored};
+
+        assert!(matches!(
+            leaf_conversion_candidate(Err(Restored(MmError::NoMemory))),
+            Ok(None)
+        ));
+        assert_eq!(
+            leaf_conversion_candidate(Err(Quarantined)).unwrap_err(),
+            MmError::BadState("direct-map attribute switch for DMA pages is unconfirmed"),
+            "quarantine must not allow the DMA candidate search to retry"
+        );
+        for error in [MmError::Unsupported, MmError::BadState("invalid root")] {
+            assert_eq!(
+                leaf_conversion_candidate(Err(Restored(error))).unwrap_err(),
+                error
+            );
+        }
+    }
+
+    #[test]
+    fn logical_runs_charge_only_requested_bytes_without_changing_physical_usage() {
+        let allocator = global_allocator();
+        let initial_physical = allocator.usages();
+        let initial_logical = allocator.logical_usages();
+        let dma = UsageKind::Dma;
+        let virt = UsageKind::VirtMem;
+
+        account_logical_run(dma, nz(3));
+        account_logical_run(virt, nz(1));
+        assert_eq!(
+            allocator.logical_usages().get(dma),
+            initial_logical.get(dma) + 3 * PAGE_SIZE_4K
+        );
+        assert_eq!(
+            allocator.logical_usages().get(virt),
+            initial_logical.get(virt) + PAGE_SIZE_4K
+        );
+        for usage in [dma, virt, UsageKind::NonCacheable] {
+            assert_eq!(allocator.usages().get(usage), initial_physical.get(usage));
+        }
+        release_logical_run(dma, nz(3));
+        assert_eq!(
+            allocator.logical_usages().get(virt),
+            initial_logical.get(virt) + PAGE_SIZE_4K
+        );
+        release_logical_run(virt, nz(1));
+
+        for usage in [dma, virt, UsageKind::NonCacheable] {
+            assert_eq!(
+                allocator.logical_usages().get(usage),
+                initial_logical.get(usage)
+            );
+            assert_eq!(allocator.usages().get(usage), initial_physical.get(usage));
+        }
+    }
+
+    #[test]
     fn allocation_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<NonCacheableAllocation>();
@@ -990,12 +1062,12 @@ mod tests {
 
     #[test]
     fn the_virtual_grid_chooses_the_offset() {
-        // One page into a 64 KiB virtual grid: only a start three pages later keeps
-        // that grid, while the physical grid stays satisfied on its own.
+        // One page into a 64 KiB virtual grid, the next valid start is 60 KiB
+        // later. The physical base-page grid stays satisfied on its own.
         let request = request(1, PAGE_SIZE_4K, 0, 0x1_0000);
         assert_eq!(
             place(test_leaf_pages(), PHYS, VIRT + 0x1000, &request),
-            SubRun::Fits(0x3000)
+            SubRun::Fits(0xF000)
         );
     }
 
@@ -1018,12 +1090,12 @@ mod tests {
         //
         // A transfer of 0x1800 bytes that starts one page into an 8 KiB period would
         // cross the period end, so the run starts at the next boundary instead.
-        let mut crossing = request(2, PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
-        crossing.physical_boundary = Some(PhysicalBoundary {
-            period: nz(0x2000),
-            offset: PAGE_SIZE_4K,
-            length: nz(0x1800),
-        });
+        let crossing =
+            request(2, PAGE_SIZE_4K, 0, PAGE_SIZE_4K).with_physical_boundary(PhysicalBoundary {
+                period: nz(0x2000),
+                offset: PAGE_SIZE_4K,
+                length: nz(0x1800),
+            });
         assert!(
             crossing
                 .physical_boundary
@@ -1037,12 +1109,12 @@ mod tests {
         // A phase the boundary already accepts keeps its place: this leaf carries its
         // whole run from its first page, while the jump to the smallest phase of the
         // class would land past the leaf's end.
-        let mut accepted = request(test_leaf_pages(), PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
-        accepted.physical_boundary = Some(PhysicalBoundary {
-            period: nz(0x4000),
-            offset: 0x3000,
-            length: nz(PAGE_SIZE_4K),
-        });
+        let accepted = request(test_leaf_pages(), PAGE_SIZE_4K, 0, PAGE_SIZE_4K)
+            .with_physical_boundary(PhysicalBoundary {
+                period: nz(0x4000),
+                offset: 0x3000,
+                length: nz(PAGE_SIZE_4K),
+            });
         assert!(
             accepted
                 .physical_boundary
@@ -1055,12 +1127,12 @@ mod tests {
 
         // A refused phase still moves forward inside the same owner. Three pages carry
         // the 0x3000-byte transfer this boundary describes.
-        let mut refused = request(3, PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
-        refused.physical_boundary = Some(PhysicalBoundary {
-            period: nz(0x4000),
-            offset: 0x2000,
-            length: nz(0x3000),
-        });
+        let refused =
+            request(3, PAGE_SIZE_4K, 0, PAGE_SIZE_4K).with_physical_boundary(PhysicalBoundary {
+                period: nz(0x4000),
+                offset: 0x2000,
+                length: nz(0x3000),
+            });
         assert!(
             refused
                 .physical_boundary
@@ -1098,8 +1170,7 @@ mod tests {
     #[test]
     fn a_published_run_has_to_carry_its_request() {
         // A two-page request in a window that holds exactly two pages.
-        let mut windowed = request(2, PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
-        windowed.placement = Placement::Within(PhysAddrRange::new(
+        let windowed = request(2, PAGE_SIZE_4K, 0, PAGE_SIZE_4K).within(PhysAddrRange::new(
             PhysAddr::from_usize(PHYS),
             PhysAddr::from_usize(PHYS + 0x2000),
         ));
@@ -1110,8 +1181,7 @@ mod tests {
         assert!(verify_run(&windowed, run_segment(PHYS, 3, VIRT)).is_err());
 
         // The virtual grid is judged on its own.
-        let mut grid = request(1, PAGE_SIZE_4K, 0, 0x2000);
-        grid.placement = Placement::Anywhere;
+        let grid = request(1, PAGE_SIZE_4K, 0, 0x2000);
         assert!(verify_run(&grid, run_segment(PHYS, 1, VIRT)).is_ok());
         assert!(verify_run(&grid, run_segment(PHYS, 1, VIRT + 0x1000)).is_err());
     }

@@ -1,6 +1,7 @@
 //! x86_64 VM resource creation and initialization.
 
 use ax_memory_addr::PAGE_SIZE_4K;
+use axaddrspace::LinearMapping;
 #[cfg(all(test, feature = "host-fs"))]
 use axdevice::FwCfgPayloadSlot;
 use axdevice::{DeviceFirmwareBinding, DeviceNodeId, DeviceNodeSpec};
@@ -100,7 +101,7 @@ impl X86_64Arch {
                 devices.devices(),
                 install,
             )?;
-            resources.map_arch_address_space()?;
+            resources.prepare_apic_access_mapping()?;
             let intercepted_ports = resources.resolved_port_intercepts()?;
             let intercepted_mmio = resources.resolved_mmio_intercepts()?;
             vcpus.setup(resources, config, |config, memory_regions| {
@@ -282,18 +283,14 @@ impl AxVMResources {
         Ok(ranges)
     }
 
-    fn map_arch_address_space(&mut self) -> AxVmResult {
+    fn prepare_apic_access_mapping(&mut self) -> AxVmResult {
         if x86_requires_apic_access_page()? {
-            let gpa = x86_apic_access_page_gpa()?;
-            self.address_space
-                .lock_irqsave()
-                .map_linear(
-                    gpa,
-                    x86_apic_access_page_addr()?,
-                    PAGE_SIZE_4K,
-                    MappingFlags::DEVICE | MappingFlags::READ | MappingFlags::WRITE,
-                )
-                .map_err(|error| AxVmError::memory("map x86 APIC access page", error))?;
+            self.platform_mapping = Some(LinearMapping {
+                guest: x86_apic_access_page_gpa()?,
+                host: x86_apic_access_page_addr()?,
+                size: PAGE_SIZE_4K,
+                flags: MappingFlags::DEVICE | MappingFlags::READ | MappingFlags::WRITE,
+            });
         }
         Ok(())
     }

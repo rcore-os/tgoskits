@@ -31,7 +31,7 @@ impl AxVMResources {
         let mut owned_regions = self.guest_owned_regions(config);
         owned_regions.extend_from_slice(architecture_regions);
         // Dynamic BAR mappings and static device assignments are disjoint:
-        // the stage-2 update port maps BARs to their backing HPA directly, so
+        // the owner maps BARs to their backing HPA directly, so
         // static mappings must not claim those GPAs.
         owned_regions.extend(direct_mappings.iter().map(|(_, mapping)| {
             GuestOwnedRegion::new(
@@ -41,9 +41,7 @@ impl AxVMResources {
             )
         }));
         self.map_guest_address_space(key, config, &owned_regions, direct_mappings)?;
-        if matches!(install, HostMappingInstall::Immediate) {
-            self.install_host_mappings()?;
-        }
+        self.defer_host_windows = !matches!(install, HostMappingInstall::Immediate);
         Ok(())
     }
 
@@ -113,12 +111,11 @@ impl AxVMResources {
         )?);
         self.address_layout = Some(address_layout);
         let vm_id = key.vm_id();
-        // Direct device mappings were installed through the stage-2 update
-        // port when their endpoints bound; their GPA ranges were excluded
-        // from the emulated registration above, so nothing else claims them.
+        // The owner may later install these direct mappings when the guest
+        // enables BAR decoding. Nothing else claims these apertures.
         for (_, mapping) in direct_mappings {
             info!(
-                "VM[{vm_id}] stage2 direct mapping: [{:#x}, {:#x}) -> [{:#x}, {:#x}) {} {}",
+                "VM[{vm_id}] stage2 direct aperture: [{:#x}, {:#x}) -> [{:#x}, {:#x}) {} {}",
                 mapping.gpa_base(),
                 mapping.gpa_base() + mapping.size(),
                 mapping.hpa_base(),
@@ -126,20 +123,6 @@ impl AxVMResources {
                 mapping.label(),
                 if mapping.writable() { "rw" } else { "ro" }
             );
-        }
-        Ok(())
-    }
-
-    /// Commit the DMA barrier before any page becomes visible to a vCPU.
-    pub(crate) fn install_host_mappings(&mut self) -> AxVmResult {
-        let access = self.host_access.as_mut().ok_or_else(|| {
-            AxVmError::invalid_state("install host mappings", "address space not prepared")
-        })?;
-        for mapping in access.activate() {
-            self.address_space
-                .lock_irqsave()
-                .map_linear(mapping.gpa, mapping.hpa, mapping.size, mapping.flags)
-                .map_err(|error| AxVmError::from_addrspace("map guest address space", error))?;
         }
         Ok(())
     }

@@ -671,7 +671,7 @@ impl<T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<T> {
                 }));
             }
             if engine.unconfirmed_stop.is_none() {
-                image::retire_stopped_pool(&self.raw, &mut self.display_dma);
+                super::retire_stopped_pool(&self.raw, &mut self.display_dma);
 
                 for index in 0..engine.confirmed.outputs.len() {
                     let mut scanout = engine.scanout(index);
@@ -772,7 +772,7 @@ fn advance<T: Transport>(
                 .get(&resource)
                 .and_then(|r| r.backing.as_ref())
                 .ok_or(Error::InvalidParam)?;
-            if backing.len() < byte_len {
+            if backing.mapping.len().get() < byte_len {
                 return Err(Error::InvalidParam);
             }
             raw.submit_display_control(control)

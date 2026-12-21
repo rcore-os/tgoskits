@@ -165,6 +165,11 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             return None;
         };
         let job = self.teardowns.swap_remove(index);
+        if let Some(backing) = &job.resource.backing {
+            // SAFETY: The job is reclaimable only after fenced retirement or
+            // confirmed reset. The mapping itself leaves with the owner below.
+            unsafe { self.retire_render_access(&backing.access) };
+        }
         Some(ReclaimedResource {
             proof,
             _bar_reservation: job.bar_reservation,
@@ -213,6 +218,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
 
     // Called only after the shared transport has confirmed whole-device stop.
     pub(super) fn confirm_resource_teardown_stop(&mut self) {
+        self.retire_render_dma_after_reset();
         for job in &mut self.teardowns {
             if let Progress::Waiting(_, token) = job.progress {
                 let _ = self.raw.take_display_result(token);

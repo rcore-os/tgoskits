@@ -3,17 +3,16 @@
 //! Internal GEM objects and driver callbacks.
 use core::ffi::c_void;
 
+use dma_api::{DeviceDma, DmaDirection, DmaMapping};
+
 use crate::compat::drm::{
     buffer::dma_resv::DmaResv,
     runtime::types::Kref,
     session::{device_types::DrmDevice, file_types::DrmFile},
 };
 
-/// Translate an exported GEM backing into the importing device's domain.
-pub type MapGem = unsafe fn(
-    *mut DrmGemObject,
-    *mut c_void,
-) -> Result<crate::compat::drm::buffer::prime::MappedSegments, i32>;
+/// Map an exported GEM's owned backing for the importing device capability.
+pub type MapGem = unsafe fn(*mut DrmGemObject, &DeviceDma, DmaDirection) -> Result<DmaMapping, i32>;
 
 #[repr(C)]
 pub struct DrmGemObjectFuncs {

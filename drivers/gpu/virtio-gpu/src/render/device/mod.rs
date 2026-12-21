@@ -4,20 +4,21 @@ use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
     string::ToString,
-    sync::Arc,
     vec::Vec,
 };
 use core::{
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use dma_api::{DmaAccessPool, DmaMapping};
+use dma_api::{
+    DmaAccessError, DmaAccessId, DmaAccessPool, DmaDirection, DmaError, DmaMapping, DmaSegment,
+};
 use virtio_drivers::transport::Transport;
 
 use super::{
-    BlobDescriptor, BufferDescriptor, BufferHandle, BusIdentity, ContextHandle, DmaAttachment,
-    DriverVersion, GpuError, GpuIdentity, GpuIrqEndpoint, PixelFormat, Resource3d,
+    BlobDescriptor, BufferDescriptor, BufferHandle, BusIdentity, ContextHandle, DriverVersion,
+    GpuError, GpuIdentity, GpuIrqEndpoint, PixelFormat, Resource3d,
 };
 use crate::{BlobMemory, Error, Resource2dFormat, VirtIoGpu};
 
@@ -30,12 +31,21 @@ pub use teardown::{ReclaimedResource, ResourceReclaimProof, ResourceTeardownRequ
 
 struct Resource {
     id: u32,
-    backing: Option<Arc<DmaAttachment>>,
+    backing: Option<GuestBacking>,
     kind: ResourceKind,
     // Persistent legacy attachment only. Display2d attachments belong
     // exclusively to one upload plan and its DMA access lease.
     attached: bool,
 }
+
+struct GuestBacking {
+    mapping: DmaMapping,
+    access: DmaAccessId,
+}
+
+// Persistent attachments must not exhaust the display engine's short-lived
+// upload slots, even when resource retirement is stalled.
+const RENDER_LEASE_LIMIT: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
 enum ResourceKind {
     TwoD(BufferDescriptor),
@@ -114,16 +124,18 @@ pub struct VirtIoGpuDevice<T: Transport> {
     cursor_copy_completion: bool,
     transactions: Option<transaction::Engine>,
     display_dma: DmaAccessPool,
+    render_dma: DmaAccessPool,
     teardowns: Vec<teardown::Teardown>,
 }
 
 impl<T: Transport> Drop for VirtIoGpuDevice<T> {
     fn drop(&mut self) {
-        if self.display_dma.records().len() != 0 {
+        if self.display_dma.records().len() != 0 || self.render_dma.records().len() != 0 {
             // Preserve the raw owner's blocking-reset contract on drop.
             // The task-context stop path can instead retain and retry.
             self.raw.reset();
             self.retire_display_dma_after_reset();
+            self.retire_render_dma_after_reset();
         }
     }
 }
@@ -136,6 +148,8 @@ impl<T: Transport> VirtIoGpuDevice<T> {
         irq_endpoint: Option<Box<dyn GpuIrqEndpoint>>,
     ) -> Result<Self, Error> {
         let display_dma = DmaAccessPool::new(raw.dma().clone(), transaction::DISPLAY_LEASE_LIMIT)
+            .map_err(|_| Error::DmaError)?;
+        let render_dma = DmaAccessPool::new(raw.dma().clone(), RENDER_LEASE_LIMIT)
             .map_err(|_| Error::DmaError)?;
         let outputs = read_outputs(&mut raw)?;
         identity.driver_name = "virtio_gpu".to_string();
@@ -159,6 +173,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             cursor_copy_completion: false,
             transactions: None,
             display_dma,
+            render_dma,
             teardowns: Vec::new(),
         })
     }
@@ -219,20 +234,47 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             .ok_or(GpuError::InvalidHandle)
     }
 
-    fn validate_backing(
-        &self,
-        backing: &DmaAttachment,
+    fn prepare_backing(
+        &mut self,
+        mapping: DmaMapping,
         size: usize,
-    ) -> Result<Vec<BlobMemory>, GpuError> {
-        if size == 0
-            || backing.len() < size
-            || backing.domain_id() != self.display_dma.info().domain()
-        {
+        direction: DmaDirection,
+    ) -> Result<(GuestBacking, Vec<BlobMemory>), GpuError> {
+        if size == 0 || size > mapping.len().get() {
             return Err(GpuError::InvalidArgument);
         }
+        self.render_dma
+            .validate_mapping(&mapping, direction)
+            .map_err(map_render_dma_error)?;
+        // The host keeps these addresses across commands. A shared write-back
+        // mapping that needs a cache transition for every request cannot be
+        // represented by this persistent attachment.
+        if mapping.shared_read_requires_clean() {
+            return Err(GpuError::Unsupported);
+        }
+        let access = self
+            .render_dma
+            .begin_access(&mapping, direction)
+            .map_err(map_render_dma_error)?;
+        let entries = self
+            .render_dma
+            .segments(&access)
+            .map_err(map_render_dma_error)
+            .and_then(|segments| Self::backing_entries(segments, size));
+        match entries {
+            Ok(entries) => Ok((GuestBacking { mapping, access }, entries)),
+            Err(error) => {
+                // SAFETY: preparation hasn't published the addresses.
+                unsafe { self.retire_render_access(&access) };
+                Err(error)
+            }
+        }
+    }
+
+    fn backing_entries(segments: &[DmaSegment], size: usize) -> Result<Vec<BlobMemory>, GpuError> {
         let mut remaining = size;
         let mut entries = Vec::new();
-        for segment in backing.segments() {
+        for segment in segments {
             if remaining == 0 {
                 break;
             }
@@ -241,14 +283,15 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             while length > 0 {
                 let part = length.min(u32::MAX as usize);
                 let part_u32 = u32::try_from(part).map_err(|_| GpuError::InvalidArgument)?;
-                address
+                let next_address = address
                     .checked_add(u64::from(part_u32))
                     .ok_or(GpuError::InvalidArgument)?;
+                entries.try_reserve(1).map_err(|_| GpuError::OutOfMemory)?;
                 entries.push(BlobMemory {
                     paddr: address,
                     length: part_u32,
                 });
-                address += u64::from(part_u32);
+                address = next_address;
                 length -= part;
                 remaining -= part;
             }
@@ -259,16 +302,24 @@ impl<T: Transport> VirtIoGpuDevice<T> {
         Ok(entries)
     }
 
-    fn attach_backing(
-        &mut self,
-        id: u32,
-        backing: &Arc<DmaAttachment>,
-        size: usize,
-    ) -> Result<(), GpuError> {
-        let entries = self.validate_backing(backing.as_ref(), size)?;
-        // SAFETY: backing is retained in the resource table on success; on
-        // failure the caller unreferences or resets the device before release.
-        unsafe { self.raw.resource_attach_backing_segments(id, &entries) }.map_err(map_error)
+    /// # Safety
+    /// The address was never published, or the device can no longer use it.
+    unsafe fn retire_render_access(&mut self, access: &DmaAccessId) {
+        // A confirmed whole-device stop already retired every record.
+        if !self.render_dma.is_closed() {
+            // SAFETY: The caller has the access-specific retirement evidence.
+            unsafe { self.render_dma.retire_after_stop(access) }.expect("live render DMA lease");
+        }
+    }
+
+    fn retire_render_dma_after_reset(&mut self) {
+        self.render_dma.close();
+        retire_stopped_pool(&self.raw, &mut self.render_dma);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_dma_scope(&self) -> &dma_api::DeviceDma {
+        self.raw.dma()
     }
 
     fn cleanup_failed_create(&mut self, id: u32) {
@@ -334,6 +385,28 @@ impl<T: Transport> VirtIoGpuDevice<T> {
                 .attachments
                 .iter()
                 .any(|(_, resource)| *resource == key)
+    }
+}
+
+fn retire_stopped_pool<T: Transport>(raw: &VirtIoGpu<T>, pool: &mut DmaAccessPool) {
+    if !raw.is_reset() {
+        return;
+    }
+    loop {
+        let access = pool.records().next().map(|record| record.id().clone());
+        let Some(access) = access else { break };
+        // SAFETY: Confirmed reset stops every access tracked by this pool.
+        unsafe { pool.retire_after_stop(&access) }.expect("lease read from this pool");
+    }
+}
+
+fn map_render_dma_error(error: DmaAccessError) -> GpuError {
+    match error {
+        DmaAccessError::Busy | DmaAccessError::Full => GpuError::Busy,
+        DmaAccessError::Closed | DmaAccessError::Quarantined => GpuError::DeviceLost,
+        DmaAccessError::Dma(DmaError::NoMemory | DmaError::NoIova)
+        | DmaAccessError::IdExhausted => GpuError::OutOfMemory,
+        _ => GpuError::InvalidArgument,
     }
 }
 

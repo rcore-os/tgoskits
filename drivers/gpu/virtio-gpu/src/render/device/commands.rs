@@ -1,8 +1,9 @@
 //! Managed resource, context, and command queue operations.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::num::NonZeroU64;
 
+use dma_api::{DmaDirection, DmaMapping};
 use virtio_drivers::transport::Transport;
 
 use super::{
@@ -13,9 +14,8 @@ use crate::{
     Error, GpuBox, ResourceCreate3d, ResourceCreateBlob,
     render::{
         BlobDescriptor, BufferDescriptor, BufferHandle, CapsetInfo, Completion, CompletionStatus,
-        ContextHandle, DmaAttachment, DriverGeneric, GpuCapabilities, GpuError, GpuIdentity,
-        GpuIrqEndpoint, HostMemoryRegion, PixelFormat, RenderDevice, Resource3d, Transfer3d,
-        VirtGpuRender,
+        ContextHandle, DriverGeneric, GpuCapabilities, GpuError, GpuIdentity, GpuIrqEndpoint,
+        HostMemoryRegion, PixelFormat, RenderDevice, Resource3d, Transfer3d, VirtGpuRender,
     },
 };
 
@@ -43,7 +43,7 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
     fn create_buffer(
         &mut self,
         desc: BufferDescriptor,
-        backing: Arc<DmaAttachment>,
+        backing: DmaMapping,
     ) -> Result<BufferHandle, GpuError> {
         self.ensure_ready()?;
         let BufferDescriptor::Image2d {
@@ -62,9 +62,9 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
             return Err(GpuError::Unsupported);
         }
         let size = desc.required_len().ok_or(GpuError::InvalidArgument)?;
-        let entries = self.validate_backing(backing.as_ref(), size)?;
         let device_format = scanout_format(format).ok_or(GpuError::Unsupported)?;
         let (id, handle) = self.alloc_resource()?;
+        let (backing, entries) = self.prepare_backing(backing, size, DmaDirection::ToDevice)?;
         if let Err(error) = self
             .raw
             .resource_create_2d(id, width, height, device_format)
@@ -72,12 +72,16 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
             if !matches!(error, Error::DeviceRejected(_)) {
                 self.cleanup_failed_create(id);
             }
+            // SAFETY: CREATE_2D does not publish guest backing addresses.
+            unsafe { self.retire_render_access(&backing.access) };
             return Err(map_error(error));
         }
         // SAFETY: The local owner stays live through confirmed cleanup on
         // failure and moves into the resource table on success.
         if let Err(error) = unsafe { self.raw.resource_attach_backing_segments(id, &entries) } {
             self.cleanup_failed_create(id);
+            // SAFETY: Fenced UNREF or confirmed reset ended access.
+            unsafe { self.retire_render_access(&backing.access) };
             return Err(map_error(error));
         }
         self.resources.insert(
@@ -92,11 +96,16 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
         Ok(handle)
     }
 
-    fn buffer_backing(&self, buffer: BufferHandle) -> Result<Option<Arc<DmaAttachment>>, GpuError> {
+    fn buffer_backing(&self, buffer: BufferHandle) -> Result<Option<DmaMapping>, GpuError> {
         self.resource_id(buffer)?;
         self.resources
             .get(&buffer.id().get())
-            .map(|resource| resource.backing.clone())
+            .map(|resource| {
+                resource
+                    .backing
+                    .as_ref()
+                    .map(|backing| backing.mapping.clone())
+            })
             .ok_or(GpuError::InvalidHandle)
     }
 
@@ -243,16 +252,19 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
     fn create_resource_3d(
         &mut self,
         desc: Resource3d,
-        backing: Option<Arc<DmaAttachment>>,
+        backing: Option<DmaMapping>,
     ) -> Result<BufferHandle, GpuError> {
         self.ensure_ready()?;
         if !self.raw.has_virgl() {
             return Err(GpuError::Unsupported);
         }
-        if let Some(backing) = &backing {
-            self.validate_backing(backing.as_ref(), backing.len())?;
-        }
         let (id, handle) = self.alloc_resource()?;
+        let prepared = backing
+            .map(|mapping| {
+                let size = mapping.len().get();
+                self.prepare_backing(mapping, size, DmaDirection::Bidirectional)
+            })
+            .transpose()?;
         if let Err(error) = self.raw.resource_create_3d(ResourceCreate3d {
             ctx_id: 0,
             resource_id: id,
@@ -270,21 +282,30 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
             if !matches!(error, Error::DeviceRejected(_)) {
                 self.cleanup_failed_create(id);
             }
+            if let Some((backing, _)) = prepared {
+                // SAFETY: CREATE_3D does not publish guest backing addresses.
+                unsafe { self.retire_render_access(&backing.access) };
+            }
             return Err(map_error(error));
         }
-        if let Some(backing) = &backing
-            && let Err(error) = self.attach_backing(id, backing, backing.len())
+        if let Some((backing, entries)) = &prepared
+            // SAFETY: The live lease covers the entries through attach and
+            // any rollback; the resource retains it on success.
+            && let Err(error) = unsafe { self.raw.resource_attach_backing_segments(id, entries) }
         {
             self.cleanup_failed_create(id);
-            return Err(error);
+            // SAFETY: Fenced UNREF or confirmed reset ended access.
+            unsafe { self.retire_render_access(&backing.access) };
+            return Err(map_error(error));
         }
+        let attached = prepared.is_some();
         self.resources.insert(
             handle.id().get(),
             Resource {
                 id,
-                backing: backing.clone(),
+                backing: prepared.map(|(backing, _)| backing),
                 kind: ResourceKind::ThreeD(desc),
-                attached: backing.is_some(),
+                attached,
             },
         );
         Ok(handle)
@@ -294,7 +315,7 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         &mut self,
         context: Option<ContextHandle>,
         desc: BlobDescriptor,
-        backing: Option<Arc<DmaAttachment>>,
+        backing: Option<DmaMapping>,
         initial_commands: &[u8],
     ) -> Result<BufferHandle, GpuError> {
         self.ensure_ready()?;
@@ -329,17 +350,23 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
             return Err(GpuError::Unsupported);
         }
         let size = usize::try_from(desc.size).map_err(|_| GpuError::InvalidArgument)?;
-        let segments = if let Some(backing) = &backing {
-            self.validate_backing(backing.as_ref(), size)?
-        } else {
-            Vec::new()
-        };
-        if !initial_commands.is_empty() {
-            self.raw
-                .submit_3d(ctx_id, initial_commands)
-                .map_err(map_error)?;
-        }
         let (id, handle) = self.alloc_resource()?;
+        let (backing, segments) = if let Some(mapping) = backing {
+            let (backing, entries) =
+                self.prepare_backing(mapping, size, DmaDirection::Bidirectional)?;
+            (Some(backing), entries)
+        } else {
+            (None, Vec::new())
+        };
+        if !initial_commands.is_empty()
+            && let Err(error) = self.raw.submit_3d(ctx_id, initial_commands)
+        {
+            if let Some(backing) = backing {
+                // SAFETY: The guest backing was not sent with SUBMIT_3D.
+                unsafe { self.retire_render_access(&backing.access) };
+            }
+            return Err(map_error(error));
+        }
         self.resources.insert(
             handle.id().get(),
             Resource {
@@ -373,7 +400,14 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
             ) => {
                 // Validation or queue admission failed before this CREATE
                 // could be published.
-                self.resources.remove(&handle.id().get());
+                let resource = self
+                    .resources
+                    .remove(&handle.id().get())
+                    .expect("just inserted");
+                if let Some(backing) = resource.backing {
+                    // SAFETY: CREATE_BLOB was not published.
+                    unsafe { self.retire_render_access(&backing.access) };
+                }
                 Err(map_error(error))
             }
             Err(_) => {
@@ -446,6 +480,13 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
     fn transfer_from_host(&mut self, transfer: Transfer3d) -> Result<Completion, GpuError> {
         self.ensure_ready()?;
         let command = self.transfer_command(transfer)?;
+        if matches!(
+            self.resources[&transfer.resource.id().get()].kind,
+            ResourceKind::TwoD(_)
+        ) {
+            // A 2D upload attachment admits device reads, not writes to guest memory.
+            return Err(GpuError::Unsupported);
+        }
         // Fenced fire-and-forget: the guest data becomes readable once the
         // returned fence is observed, and only then may the backing be
         // synced for the CPU. Syncing here — before the wait that moved out

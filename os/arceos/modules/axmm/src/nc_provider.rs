@@ -94,40 +94,45 @@ fn verified_platform_capability() -> Option<NonCacheableMemoryCapability> {
 /// and the extent the caller asked for are the ones the DMA backend publishes.
 pub type NonCacheableAllocationProvider = fn(PageRequest) -> MmResult<NonCacheableAllocation>;
 
-/// The one capability this kernel has, if any.
-///
-/// The cell publishes the installed function together with everything the installer wrote
-/// before it, so a caller that observes a provider also observes the state it depends on.
-static PROVIDER: LazyInit<NonCacheableAllocationProvider> = LazyInit::new();
-static CAPABILITY: LazyInit<NonCacheableMemoryCapability> = LazyInit::new();
+struct InstalledNonCacheableProvider {
+    allocate: NonCacheableAllocationProvider,
+    capability: NonCacheableMemoryCapability,
+}
+
+/// The allocator and its geometry become visible in the same one-shot publication.
+static PROVIDER: LazyInit<InstalledNonCacheableProvider> = LazyInit::new();
 
 /// Installs the one provider of non-cacheable runs.
 ///
 /// # Errors
 ///
+/// [`MmError::Unsupported`] reports that the platform has no conversion capability.
 /// [`MmError::AlreadyExists`] reports that a provider already serves this kernel. That
 /// provider stays installed: an allocation it produced can only be released through the
 /// system that produced it.
 pub fn install_non_cacheable_allocation_provider(
     provider: NonCacheableAllocationProvider,
 ) -> MmResult<()> {
-    let Some(capability) = verified_platform_capability() else {
-        return Err(MmError::Unsupported);
-    };
-    match PROVIDER.call_once(|| provider) {
-        // Publish geometry in the same one-shot transition as the provider.
-        Some(_) => {
-            let _ = CAPABILITY.call_once(|| capability);
-            Ok(())
-        }
-        // Another install already won, so this one is refused rather than replacing it.
-        None => Err(MmError::AlreadyExists),
-    }
+    publish(&PROVIDER, provider, verified_platform_capability())
+}
+
+fn publish(
+    slot: &LazyInit<InstalledNonCacheableProvider>,
+    allocate: NonCacheableAllocationProvider,
+    capability: Option<NonCacheableMemoryCapability>,
+) -> MmResult {
+    let capability = capability.ok_or(MmError::Unsupported)?;
+    slot.call_once(|| InstalledNonCacheableProvider {
+        allocate,
+        capability,
+    })
+    .ok_or(MmError::AlreadyExists)?;
+    Ok(())
 }
 
 /// Returns the capability published with the provider.
 pub(crate) fn non_cacheable_capability() -> Option<NonCacheableMemoryCapability> {
-    CAPABILITY.get().copied()
+    PROVIDER.get().map(|provider| provider.capability)
 }
 
 /// Allocates one non-cacheable run through the installed provider.
@@ -144,7 +149,54 @@ pub(crate) fn non_cacheable_capability() -> Option<NonCacheableMemoryCapability>
 /// is the installed provider refusing this request, and is returned unchanged.
 pub fn allocate_non_cacheable(request: PageRequest) -> MmResult<NonCacheableAllocation> {
     match PROVIDER.get() {
-        Some(provider) => provider(request),
+        Some(provider) => (provider.allocate)(request),
         None => Err(MmError::Unsupported),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ax_alloc::UsageKind;
+
+    use super::*;
+
+    #[test]
+    fn installation_publishes_one_provider_with_its_own_geometry() {
+        let slot = LazyInit::new();
+        let first: NonCacheableAllocationProvider = |_| Err(MmError::BadAddress);
+        let second: NonCacheableAllocationProvider = |_| Err(MmError::NoMemory);
+        let capability = NonCacheableMemoryCapability {
+            base_page: NonZeroUsize::new(4096).unwrap(),
+            max_leaf: NonZeroUsize::new(8192).unwrap(),
+            allowed_range: |_, _| true,
+        };
+        assert_eq!(publish(&slot, first, None), Err(MmError::Unsupported));
+        assert!(
+            slot.get().is_none(),
+            "verification failure must not consume the slot"
+        );
+
+        assert_eq!(publish(&slot, first, Some(capability)), Ok(()));
+        assert_eq!(
+            publish(
+                &slot,
+                second,
+                Some(NonCacheableMemoryCapability {
+                    max_leaf: capability.base_page,
+                    allowed_range: |_, _| false,
+                    ..capability
+                })
+            ),
+            Err(MmError::AlreadyExists)
+        );
+
+        let installed = slot.get().expect("the winner published both fields");
+        let request = PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Dma);
+        assert_eq!(
+            (installed.allocate)(request).unwrap_err(),
+            MmError::BadAddress
+        );
+        assert_eq!(installed.capability.max_leaf, capability.max_leaf);
+        assert!(installed.capability.allows(PhysAddr::from_usize(0), 8192));
     }
 }

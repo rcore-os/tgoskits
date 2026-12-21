@@ -418,7 +418,7 @@ impl DmaMapping {
     /// needs its own clean. Byte-exclusive storage keeps one transition per
     /// epoch because its reservation excludes CPU writing, and coherent or
     /// non-cacheable bytes never entered an explicit transition.
-    pub(crate) fn shared_read_requires_clean(&self) -> bool {
+    pub fn shared_read_requires_clean(&self) -> bool {
         match &self.0.backing {
             Backing::Imported {
                 cache,

@@ -2,21 +2,26 @@
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //! Per-client Linux DRM sync objects and the lifetime of submitted points.
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::{cell::Cell, ffi::c_int};
 
-use ax_task::sync::{RawSpinLock, WaitQueue, WaitQueueRegistration, WaitQueueWakeToken, wait_until_registered};
-use core::{ffi::c_int, sync::atomic::{AtomicU64, Ordering}};
-
+use ax_task::{
+    sync::{WaitQueue, WaitQueueRegistration, wait_until_registered_deadline},
+    time::MonotonicDeadline,
+};
 use linux_drm_uapi::uapi_drm_consts::{
     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
 };
 
 use crate::compat::drm::{
-    runtime::config::{EINVAL, ENOENT, ENOMEM, ERESTARTSYS, ETIME},
+    runtime::{
+        config::{EINVAL, ENOENT, ENOMEM, ERESTARTSYS, ETIME},
+        signal::signal_pending_current,
+    },
     session::{descriptor::reserve_fd, handles::Handles},
     sync::fence::{
         EventSignal, FenceCallbackRegistration, FenceEvent, FenceEvents, FenceRef, PendingChain,
-        SubmittedPoint, chain_query_point, resolve_point, signaled_stub,
+        SubmittedPoint, SyncobjWaitWake, chain_query_point, resolve_point, signaled_stub,
     },
 };
 const WAIT_FOR_SUBMIT_NS: u64 = 5_000_000_000;
@@ -39,11 +44,17 @@ enum WaitPoint<'a> {
 struct Subscription {
     point: u64,
     result: Arc<spin::Once<SubmittedPoint>>,
+    wake: Option<Arc<SyncobjWaitWake>>,
     next: Option<Box<Subscription>>,
 }
 
 impl<'a> WaitPoint<'a> {
-    fn new(object: &'a DrmSyncobj, point: u64, allow_future: bool) -> Result<Self, i32> {
+    fn new(
+        object: &'a DrmSyncobj,
+        point: u64,
+        allow_future: bool,
+        wake: Option<&Arc<SyncobjWaitWake>>,
+    ) -> Result<Self, i32> {
         if let Some(bound) = resolve_point(object.fence(), point) {
             return Ok(Self::Bound(bound));
         }
@@ -54,6 +65,7 @@ impl<'a> WaitPoint<'a> {
         let mut node = Box::try_new(Subscription {
             point,
             result: result.clone(),
+            wake: wake.cloned(),
             next: None,
         })
         .map_err(|_| -ENOMEM)?;
@@ -119,9 +131,6 @@ pub(super) struct DrmSyncobj {
     state: spin::Mutex<SyncobjState>,
     /// Direct task waits for one object.
     waiters: WaitQueue,
-    /// Composite waits register their current-task token here.
-    registrations: RawSpinLock<Vec<WaitQueueWakeToken>>,
-    generation: AtomicU64,
 }
 
 impl DrmSyncobj {
@@ -133,8 +142,6 @@ impl DrmSyncobj {
                 subscriptions: None,
             }),
             waiters: WaitQueue::new(),
-            registrations: RawSpinLock::new(Vec::new()),
-            generation: AtomicU64::new(0),
         })
         .map_err(|_| -ENOMEM)
     }
@@ -152,34 +159,15 @@ impl DrmSyncobj {
             let ready = state.pending_eventfds.take_ready(head);
             (retired, ready, state.bind_subscriptions())
         };
-        // Publish the generation before notifying either direct or composite
-        // waiters. A registration that observed an older generation retries
-        // before parking, closing the check-to-park race.
-        self.generation.fetch_add(1, Ordering::Release);
         self.waiters.notify_all();
-        self.notify_composite_waiters();
         while let Some(mut node) = bound {
             bound = node.next.take();
+            if let Some(wake) = &node.wake {
+                wake.notify();
+            }
         }
         ready.deliver();
         drop(retired);
-    }
-
-    fn notify_composite_waiters(&self) {
-        let tokens = {
-            let mut registrations = self.registrations.lock_irqsave();
-            registrations.retain(WaitQueueWakeToken::is_active);
-            registrations.clone()
-        };
-        for token in tokens {
-            let _ = token.notify();
-        }
-    }
-
-    fn register_composite(&self, token: WaitQueueWakeToken) {
-        let mut registrations = self.registrations.lock_irqsave();
-        registrations.retain(WaitQueueWakeToken::is_active);
-        registrations.push(token);
     }
 
     fn replace_fence(&self, fence: Option<FenceRef>) {
@@ -240,22 +228,17 @@ impl SyncobjHandles {
 
 impl DrmSyncobj {
     fn submitted_fence(&self, point: u64, wait_for_submit: bool) -> Result<FenceRef, i32> {
-        let entry = WaitPoint::new(self, point, wait_for_submit)?;
+        let entry = WaitPoint::new(self, point, wait_for_submit, None)?;
         if entry.get().is_none() {
-            self.waiters.wait_timeout_until(
-                core::time::Duration::from_nanos(WAIT_FOR_SUBMIT_NS),
-                || {
-                    entry.get().is_some()
-                        || crate::compat::drm::runtime::signal::signal_pending_current()
-                },
-            );
+            self.waiters
+                .wait_timeout_until(core::time::Duration::from_nanos(WAIT_FOR_SUBMIT_NS), || {
+                    entry.get().is_some() || signal_pending_current()
+                });
         }
         match entry.get() {
             Some(SubmittedPoint::Fence(fence)) => Ok(fence.clone()),
             Some(SubmittedPoint::AlreadySignaled) => signaled_stub(),
-            None if crate::compat::drm::runtime::signal::signal_pending_current() => {
-                Err(-ERESTARTSYS)
-            }
+            None if signal_pending_current() => Err(-ERESTARTSYS),
             None => Err(-ETIME),
         }
     }
@@ -289,66 +272,6 @@ fn create_syncobj(signaled: bool) -> Result<Arc<DrmSyncobj>, i32> {
     Ok(object)
 }
 
-struct CompositeSnapshot {
-    objects: Vec<Arc<DrmSyncobj>>,
-    generations: Vec<u64>,
-}
-
-impl CompositeSnapshot {
-    fn new(objects: &[Arc<DrmSyncobj>]) -> Self {
-        Self {
-            objects: objects.to_vec(),
-            generations: objects
-                .iter()
-                .map(|object| object.generation.load(Ordering::Acquire))
-                .collect(),
-        }
-    }
-
-    fn register(
-        &mut self,
-        token: WaitQueueWakeToken,
-    ) -> WaitQueueRegistration<CompositeRegistration> {
-        let unchanged = self
-            .objects
-            .iter()
-            .zip(&self.generations)
-            .all(|(object, generation)| {
-                object.generation.load(Ordering::Acquire) == *generation
-            });
-        let registration = CompositeRegistration {
-            objects: self.objects.clone(),
-            _token: token.clone(),
-        };
-        if !unchanged {
-            return WaitQueueRegistration::Retry(registration);
-        }
-        for object in &self.objects {
-            object.register_composite(token.clone());
-        }
-        WaitQueueRegistration::Armed(registration)
-    }
-}
-
-struct CompositeRegistration {
-    // Keeping these leases alive retains each object's token until park
-    // completion or cancellation. The token is deactivated by WaitQueue.
-    objects: Vec<Arc<DrmSyncobj>>,
-    _token: WaitQueueWakeToken,
-}
-
-impl Drop for CompositeRegistration {
-    fn drop(&mut self) {
-        // Cancellation deactivates the token before this lease is dropped.
-        // Remove the inactive clone from every object so later submissions do
-        // not retain a stale registration.
-        for object in &self.objects {
-            let mut registrations = object.registrations.lock_irqsave();
-            registrations.retain(WaitQueueWakeToken::is_active);
-        }
-    }
-}
-
 /// Wait for a snapshot of already resolved objects without borrowing the
 /// handle table or the calling process address space across a sleep.
 pub(super) fn wait_syncobjs(
@@ -366,6 +289,9 @@ pub(super) fn wait_syncobjs(
         & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)
         != 0;
     let wait_available = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0;
+    let timeout = MonotonicDeadline::from_nanos(timeout_nsec.max(0) as u64)
+        .expect("nonnegative Linux ktime fits the scheduler clock");
+    let wake = Arc::try_new(SyncobjWaitWake::default()).map_err(|_| -ENOMEM)?;
     let mut entries = Vec::new();
     entries
         .try_reserve_exact(objects.len())
@@ -373,14 +299,20 @@ pub(super) fn wait_syncobjs(
     // New subscriptions go to the front. Drop them in reverse registration
     // order so cancelling repeated waits on one object takes linear time.
     for (object, &point) in objects.iter().zip(points).rev() {
-        entries.push(WaitEntry::Point(WaitPoint::new(object, point, relaxed)?));
+        entries.push(WaitEntry::Point(WaitPoint::new(
+            object,
+            point,
+            relaxed,
+            Some(&wake),
+        )?));
     }
-    let deadline =
+    let deadline_hint =
         (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE != 0).then_some(deadline_nsec as i64);
+    let interrupted = Cell::new(false);
     loop {
         let mut all = true;
         for (index, entry) in entries.iter_mut().rev().enumerate() {
-            if entry.check(wait_available, deadline)? {
+            if entry.check(wait_available, deadline_hint, &wake)? {
                 if !wait_all {
                     return Ok(index as u32);
                 }
@@ -391,26 +323,38 @@ pub(super) fn wait_syncobjs(
         if all {
             return Ok(0);
         }
-        let remaining = timeout_nsec.saturating_sub(ax_hal::time::monotonic_time_nanos() as i64);
-        if remaining <= 0 {
-            return Err(-ETIME);
-        }
-        if crate::compat::drm::runtime::signal::signal_pending_current() {
+        if interrupted.get() {
             return Err(-ERESTARTSYS);
         }
-        // The native wait queue checks the predicate again while preparing to
-        // park. Both submission and completion publish before notifying it.
-        let _selected = wait_until_registered(
-            || {
-                crate::compat::drm::runtime::signal::signal_pending_current()
-                    || entries.iter().any(WaitEntry::changed)
+        let changed = || entries.iter().any(WaitEntry::changed);
+        let ready = &|| {
+            if changed() {
+                return true;
+            }
+            // Preserve Linux's zero-time poll and timeout-before-signal order
+            // when there is no progress. The scheduler owns the actual timer.
+            let pending = signal_pending_current()
+                && ax_hal::time::monotonic_time_nanos() < timeout.as_nanos();
+            interrupted.set(pending);
+            pending
+        };
+        if wait_until_registered_deadline(
+            timeout,
+            ready,
+            || (),
+            |_, token| {
+                let lease = wake.register(token);
+                // Both producers publish before looking for a token. Rechecking
+                // after publication closes the race without a per-object queue.
+                if ready() {
+                    WaitQueueRegistration::Retry(lease)
+                } else {
+                    WaitQueueRegistration::Armed(lease)
+                }
             },
-            || CompositeSnapshot::new(objects),
-            |snapshot, token| snapshot.register(token),
-        );
-        // The registration API parks without rebasing the deadline. The
-        // bounded outer loop retains Linux's timeout/error mapping and drops
-        // every composite lease before returning on signal or timeout.
+        ) {
+            return Err(-ETIME);
+        }
     }
 }
 
@@ -421,7 +365,12 @@ enum WaitEntry<'a> {
 }
 
 impl WaitEntry<'_> {
-    fn check(&mut self, available: bool, deadline: Option<i64>) -> Result<bool, i32> {
+    fn check(
+        &mut self,
+        available: bool,
+        deadline_hint: Option<i64>,
+        wake: &Arc<SyncobjWaitWake>,
+    ) -> Result<bool, i32> {
         match self {
             Self::Ready => return Ok(true),
             Self::Completion(callback) => {
@@ -435,7 +384,7 @@ impl WaitEntry<'_> {
                 };
                 if let SubmittedPoint::Fence(fence) = point
                     && !available
-                    && let Some(callback) = fence.watch(deadline)?
+                    && let Some(callback) = fence.watch(deadline_hint, wake)?
                 {
                     *self = Self::Completion(callback);
                     return Ok(false);
@@ -507,9 +456,36 @@ pub(super) fn signal_points(objects: &[Arc<DrmSyncobj>], points: &[u64]) -> Resu
 
 #[cfg(axtest)]
 mod tests {
-    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use ax_hal::time::monotonic_time_nanos as now_ns;
+    use ax_task::{
+        sync::wait_until_registered,
+        thread::{ThreadState, current::sleep_until},
+    };
+    use starry_signal::{SignalDisposition, SignalInfo, Signo};
 
     use super::*;
+    use crate::{
+        compat::drm::sync::dma_fence::dma_fence_signal,
+        task::{
+            PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Thread, Tid, UserThreadOptions,
+            kernel_thread_builder, prepare_user_thread,
+        },
+    };
+
+    fn deadline_at(ns: u64) -> MonotonicDeadline {
+        MonotonicDeadline::from_nanos(ns).unwrap()
+    }
+
+    fn await_blocked(state: impl Fn() -> ThreadState) {
+        let end = now_ns() + 2_000_000_000;
+        while state() != ThreadState::Blocked {
+            assert!(now_ns() < end, "syncobj waiter did not park");
+            crate::task::yield_now();
+        }
+    }
+
     #[axtest::axtest]
     fn reset_after_first_wakeup_preserves_all_notifications_for_the_submission() {
         struct Reader {
@@ -530,7 +506,7 @@ mod tests {
             object: Arc::downgrade(&object),
             count: AtomicU32::new(0),
         });
-        let pending = WaitPoint::new(&object, 0, true).unwrap();
+        let pending = WaitPoint::new(&object, 0, true, None).unwrap();
         for _ in 0..2 {
             object.register_eventfd(reader.clone(), 0, false).unwrap();
         }
@@ -559,20 +535,204 @@ mod tests {
             Ok(0)
         );
     }
-}
 
-#[cfg(all(test, not(axtest)))]
-mod composite_wait_tests {
-    use super::*;
+    #[axtest::axtest]
+    fn registered_wait_keeps_absolute_deadline_across_notifications() {
+        let reject = |_: &mut (), _| -> WaitQueueRegistration<()> {
+            panic!("already expired wait must not register a token")
+        };
+        assert!(wait_until_registered_deadline(
+            MonotonicDeadline::ORIGIN,
+            || false,
+            || (),
+            reject,
+        ));
+        assert!(!wait_until_registered_deadline(
+            MonotonicDeadline::ORIGIN,
+            || true,
+            || (),
+            reject,
+        ));
 
-    #[test]
-    fn composite_snapshot_tracks_each_object_generation_independently() {
-        let first = DrmSyncobj::new().unwrap();
-        let second = DrmSyncobj::new().unwrap();
-        first.generation.store(3, Ordering::Release);
-        second.generation.store(9, Ordering::Release);
+        let wake = Arc::new(SyncobjWaitWake::default());
+        let watchdog = Arc::new(AtomicBool::new(false));
+        let attempts = Cell::new(0);
+        let start = now_ns();
+        let deadline = deadline_at(start + 600_000_000);
+        let notifier = kernel_thread_builder("registered-wait-notifier".into())
+            .spawn({
+                let wake = wake.clone();
+                let watchdog = watchdog.clone();
+                move || {
+                    for offset in [200_000_000, 400_000_000] {
+                        sleep_until(deadline_at(start + offset));
+                        wake.notify();
+                    }
+                    // Escape a broken unbounded or rebased wait without passing it.
+                    sleep_until(deadline_at(start + 800_000_000));
+                    watchdog.store(true, Ordering::Release);
+                    wake.notify();
+                }
+            })
+            .unwrap();
+        let timed_out = wait_until_registered_deadline(
+            deadline,
+            || watchdog.load(Ordering::Acquire),
+            || (),
+            |_, token| {
+                attempts.set(attempts.get() + 1);
+                let lease = wake.register(token);
+                if watchdog.load(Ordering::Acquire) {
+                    WaitQueueRegistration::Retry(lease)
+                } else {
+                    WaitQueueRegistration::Armed(lease)
+                }
+            },
+        );
+        notifier.join().unwrap();
+        assert!(timed_out);
+        assert!(attempts.get() >= 3, "both wakeups must precede expiry");
 
-        let snapshot = CompositeSnapshot::new(&[first, second]);
-        assert_eq!(snapshot.generations, [3, 9]);
+        // Reuse the slot after timeout; the untimed API still reports selection.
+        let done = Cell::new(false);
+        assert!(wait_until_registered(
+            || done.get(),
+            || (),
+            |_, token| {
+                let lease = wake.register(token);
+                done.set(true);
+                wake.notify();
+                WaitQueueRegistration::Armed(lease)
+            },
+        ));
+    }
+
+    #[axtest::axtest]
+    fn syncobj_zero_and_finite_waits_time_out_without_completion() {
+        let object = create_syncobj(false).unwrap();
+        let fence = FenceRef::software().unwrap();
+        object.submit(fence.clone(), 0).unwrap();
+        let objects = [object];
+        assert_eq!(wait_syncobjs(&objects, &[0], 0, 0, 0), Err(-ETIME));
+
+        let end = now_ns() + 50_000_000;
+        let fallback = kernel_thread_builder("syncobj-timeout-fallback".into())
+            .spawn(move || {
+                sleep_until(deadline_at(end + 250_000_000));
+                // SAFETY: This thread owns a live reference to the fence.
+                unsafe { dma_fence_signal(fence.as_ptr()) };
+            })
+            .unwrap();
+        let outcome = wait_syncobjs(&objects, &[0], 0, end as i64, 0);
+        assert!(now_ns() >= end, "syncobj wait returned before expiry");
+        fallback.join().unwrap();
+        assert_eq!(outcome, Err(-ETIME));
+    }
+
+    #[axtest::axtest]
+    fn syncobj_availability_and_completion_wake_their_registered_waiters() {
+        let pending = create_syncobj(false).unwrap();
+        let other = create_syncobj(true).unwrap();
+        let fence = FenceRef::software().unwrap();
+        let available = kernel_thread_builder("syncobj-available".into())
+            .spawn({
+                let objects = [create_syncobj(false).unwrap(), pending.clone()];
+                move || {
+                    let end = now_ns() + 2_000_000_000;
+                    assert_eq!(
+                        wait_syncobjs(
+                            &objects,
+                            &[0, 0],
+                            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                            end as i64,
+                            0,
+                        ),
+                        Ok(1),
+                    );
+                    assert!(now_ns() < end, "submission did not wake the waiter");
+                }
+            })
+            .unwrap();
+        await_blocked(|| available.state());
+        pending.submit(fence.clone(), 0).unwrap();
+        available.join().unwrap();
+
+        let completed = kernel_thread_builder("syncobj-completed".into())
+            .spawn(move || {
+                let end = now_ns() + 2_000_000_000;
+                assert_eq!(
+                    wait_syncobjs(
+                        &[other, pending],
+                        &[0, 0],
+                        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+                        end as i64,
+                        0,
+                    ),
+                    Ok(0),
+                );
+                assert!(now_ns() < end, "fence completion did not wake the waiter");
+            })
+            .unwrap();
+        await_blocked(|| completed.state());
+        // SAFETY: This test retains the live software fence through signaling.
+        unsafe { dma_fence_signal(fence.as_ptr()) };
+        completed.join().unwrap();
+    }
+
+    #[axtest::axtest]
+    fn syncobj_signal_cancels_a_pending_submission() {
+        let object = create_syncobj(false).unwrap();
+        let waiter = object.clone();
+        let reservation =
+            PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
+        let identity = reservation.identity();
+        let process = crate::task::new_test_process_data(
+            identity.clone(),
+            identity.acquire_role::<Tgid>().unwrap(),
+        );
+        crate::mm::copy_from_kernel(&mut process.pin_aspace().unwrap().lock()).unwrap();
+        let thread = Thread::new(
+            identity.clone(),
+            identity.acquire_role::<Tid>().unwrap(),
+            process,
+            None,
+            Default::default(),
+            scope_local::Scope::new(),
+        )
+        .unwrap();
+        let task = prepare_user_thread(
+            move || {
+                // A caught signal remains deliverable even if the fixture has PID 1.
+                unsafe extern "C" fn handler(_: i32) {}
+                let current = crate::task::current_user_task();
+                current
+                    .as_thread()
+                    .signal()
+                    .process()
+                    .actions()
+                    .lock_irqsave()[Signo::SIGUSR1]
+                    .disposition = SignalDisposition::Handler(handler);
+                let objects = [waiter];
+                let flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
+                let timeout = (now_ns() + 2_000_000_000) as i64;
+                assert_eq!(
+                    wait_syncobjs(&objects, &[0], flags, timeout, 0),
+                    Err(-ERESTARTSYS)
+                );
+                assert_eq!(wait_syncobjs(&objects, &[0], flags, 0, 0), Err(-ETIME));
+            },
+            thread,
+            UserThreadOptions::new("syncobj-signal").unwrap(),
+        )
+        .unwrap()
+        .stage()
+        .unwrap()
+        .activate();
+        await_blocked(|| task.state());
+        crate::task::send_signal_to_task(&task, None, Some(SignalInfo::new_kernel(Signo::SIGUSR1)))
+            .unwrap();
+        assert_eq!(task.join(), 0);
+        assert!(object.state.lock().subscriptions.is_none());
+        drop(reservation);
     }
 }

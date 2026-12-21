@@ -1,6 +1,7 @@
 //! Guest requests execute on the lifecycle owner with exact activation identity.
 
 use axaddrspace::NestedPageTableOps;
+use axdevice::Stage2Remap;
 use axhvc::HyperCallCode;
 
 use super::{Owner, StartupReply};
@@ -135,11 +136,9 @@ impl Owner {
             }
             GuestRequest::NestedFault { addr, access_flags } => {
                 if self
-                    .vm
-                    .resources
-                    .host_access
+                    .run
                     .as_ref()
-                    .is_some_and(|access| access.permits_fault(addr, access_flags))
+                    .is_some_and(|run| run.committed.permits_host_fault(addr, access_flags))
                 {
                     // A pause, root replacement or stop may pump this request
                     // after checking DMA ownership. Retry the instruction on
@@ -152,7 +151,7 @@ impl Owner {
                         completion.finish(Ok(GuestReply::RetryInstruction));
                         return;
                     }
-                    let result = self.vm.resources.install_host_mappings();
+                    let result = self.activate_host_windows(completion.id());
                     completion.finish(result.map(|()| GuestReply::RetryInstruction));
                     return;
                 }
@@ -164,10 +163,20 @@ impl Owner {
                     Ok((_, flags, _)) if flags.contains(access_flags) => {
                         Ok(GuestReply::RetryInstruction)
                     }
-                    _ => Err(AxVmError::memory(
-                        "unhandled guest translation fault",
-                        format_args!("address={addr:?}, access={access_flags:?}"),
-                    )),
+                    _ => {
+                        if let Some(mapping) = self
+                            .vm
+                            .resources
+                            .stage2_remap
+                            .diagnose(addr.as_usize() as u64)
+                        {
+                            warn!("guest direct mapping fault: {mapping:?}");
+                        }
+                        Err(AxVmError::memory(
+                            "unhandled guest translation fault",
+                            format_args!("address={addr:?}, access={access_flags:?}"),
+                        ))
+                    }
                 };
                 completion.finish(reply);
             }
