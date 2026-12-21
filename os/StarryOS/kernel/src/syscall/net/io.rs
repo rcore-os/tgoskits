@@ -761,7 +761,11 @@ pub fn sys_recvmmsg(
     // deadline cannot interrupt it. Needs a non-blocking recv path or
     // SO_RCVTIMEO support at the socket layer to fix.
     let deadline = timeout.map(|t| monotonic_time().saturating_add(t));
-    let _socket = Socket::from_fd(fd)?;
+    // Deliberately no Socket::from_fd guard: recv_impl dispatches every
+    // socket kind, and netlink/packet have their own FileLike types that
+    // fail a downcast to Socket. The old guard reported ENOTSOCK on a live
+    // socket fd and made the recvmmsg entry point reject what recvmsg
+    // accepts (Linux do_recvmmsg has no such pre-check either).
     let mut received = 0;
     let mut remaining = None;
     let mut flags = flags;
