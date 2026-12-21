@@ -12,7 +12,7 @@ version = "0.2.1"
 [dependencies]
 fdt-edit = { workspace = true, optional = true }
 rdif-base = { workspace = true }
-thiserror = { version = "2", default-features = false }
+thiserror.workspace = true
 
 [features]
 default = []

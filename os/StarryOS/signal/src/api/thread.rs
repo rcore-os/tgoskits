@@ -101,10 +101,19 @@ impl Drop for ThreadSignalManager {
 }
 
 impl ThreadSignalManager {
+    /// Creates a thread signal manager with an initially empty blocked set.
+    ///
+    /// Returns an error if the manager allocation fails or the thread cannot
+    /// be registered with `proc`.
     pub fn new(tid: u32, proc: Arc<ProcessSignalManager>) -> SignalResult<Arc<Self>> {
         Self::new_with_blocked(tid, proc, SignalSet::default())
     }
 
+    /// Creates a thread signal manager with the supplied initial blocked set.
+    ///
+    /// The set is stored as supplied; callers should exclude `SIGKILL` and
+    /// `SIGSTOP`, which cannot be blocked. Returns an error if allocation or
+    /// process registration fails.
     pub fn new_with_blocked(
         tid: u32,
         proc: Arc<ProcessSignalManager>,
@@ -132,6 +141,8 @@ impl ThreadSignalManager {
 
     /// Claims OS thread teardown exactly once and excludes normal signal selection.
     pub fn begin_exit(&self) -> bool {
+        let actions = self.proc.actions();
+        let _actions = actions.lock_irqsave();
         self.exit_started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -183,6 +194,7 @@ impl ThreadSignalManager {
         self.proc.dequeue_signal(mask)
     }
 
+    /// Returns the process-level signal manager shared by this thread.
     pub fn process(&self) -> &Arc<ProcessSignalManager> {
         &self.proc
     }
@@ -370,7 +382,7 @@ impl ThreadSignalManager {
                 fpstate,
             )
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = fpstate;
         #[cfg(not(target_arch = "x86_64"))]
         let aligned_sp = {
@@ -380,9 +392,9 @@ impl ThreadSignalManager {
             frame_address & !(layout.align() - 1)
         };
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let mut ucontext = UContext::new(uctx, prepared.restore_blocked);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let ucontext = UContext::new(uctx, prepared.restore_blocked);
         #[cfg(target_arch = "x86_64")]
         {
@@ -391,6 +403,8 @@ impl ThreadSignalManager {
                 return SignalOSAction::CoreDump;
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        ucontext.set_fpstate(&fpstate);
         let frame_ptr = aligned_sp as *mut SignalFrame;
         if frame_ptr
             .vm_write(
@@ -551,18 +565,32 @@ impl ThreadSignalManager {
 
         #[cfg(target_arch = "x86_64")]
         let restored_fpstate = crate::arch::SignalFpState::restore(vm, frame.ucontext.fpstate())?;
+        #[cfg(target_arch = "aarch64")]
+        let restored_fpstate = frame.ucontext.fpstate()?;
 
-        *uctx = frame.uctx;
+        // RISC-V mcontext restores every user-visible register. Preserve the
+        // live kernel-owned sstatus instead of copying it from the user stack.
+        #[cfg(target_arch = "riscv64")]
         frame.ucontext.mcontext.restore(uctx);
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            // Validate the candidate before publishing any frame state.
+            let mut restored = frame.uctx;
+            #[cfg(target_arch = "aarch64")]
+            frame.ucontext.mcontext.restore(&mut restored)?;
+            #[cfg(not(target_arch = "aarch64"))]
+            frame.ucontext.mcontext.restore(&mut restored);
+            *uctx = restored;
+        }
 
         *self.blocked.lock_irqsave() = frame.ucontext.sigmask;
         if frame.used_sigaltstack != 0 {
             self.leave_stack();
         }
         self.possibly_has_signal.store(true, Ordering::Release);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         return Ok(restored_fpstate);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         Ok(())
     }
 
@@ -608,10 +636,26 @@ impl ThreadSignalManager {
     #[must_use]
     pub fn send_signal(&self, sig: SignalInfo, defer_fatal: bool) -> bool {
         let signo = sig.signo();
+        let result = self.try_send_signal(sig, defer_fatal);
+        if result.is_some() {
+            self.wake_sigwait(signo);
+        }
+        result.unwrap_or(false)
+    }
+
+    /// Publishes a signal unless thread teardown has already claimed the receiver.
+    /// Returns `None` when teardown won the publication race. On `Some`, the
+    /// caller must publish any associated state before waking signal waiters.
+    #[must_use]
+    pub fn try_send_signal(&self, sig: SignalInfo, defer_fatal: bool) -> Option<bool> {
+        let signo = sig.signo();
         let mut prepared = Some(crate::pending::PreparedSignalInfo::new(sig));
         let (deliverable, _targets) = self.proc.publish_with_targets(|actions, targets| {
+            if self.is_exiting() {
+                return None;
+            }
             if self.proc.rejects_kernel_only_signal(signo) {
-                return false;
+                return Some(false);
             }
             let blocked = self.signal_blocked(signo);
             let deliverable = self.wants_signal(signo);
@@ -621,7 +665,7 @@ impl ThreadSignalManager {
                 && (actions[signo].is_ignore(signo)
                     || self.proc.ignores_init_default(&actions[signo]))
             {
-                return false;
+                return Some(false);
             }
             prepared = self.pending.lock_irqsave().put_prepared(
                 prepared
@@ -635,9 +679,8 @@ impl ThreadSignalManager {
                 self.proc
                     .complete_fatal_signal(signo, defer_fatal, &actions[signo], targets);
             }
-            deliverable
+            Some(deliverable)
         });
-        self.wake_sigwait(signo);
         deliverable
     }
 
@@ -713,6 +756,8 @@ impl ThreadSignalManager {
         *self.stack.lock_irqsave() = stack.without_runtime_flags();
     }
 
+    /// Returns whether one or more signal handlers are currently executing on
+    /// the alternate signal stack.
     pub fn stack_active(&self) -> bool {
         *self.stack_active_depth.lock_irqsave() > 0
     }

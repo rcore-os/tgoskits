@@ -18,6 +18,7 @@ ahci-driver
 rdif-block
 aic8800
 rdif-eth
+ax-task
 ax-runtime
 ax-block
 ax-fs-ng
@@ -56,6 +57,7 @@ riscv-aia-driver
 virtio-gpu
 virtio-snd
 ax-arm-pl031
+efi-boot
 someboot
 ranges-ext
 somehal
@@ -96,3 +98,5 @@ starry-signal
 starry-vm
 axbuild
 arceos-test-build
+tg-studio
+claude-code-runner

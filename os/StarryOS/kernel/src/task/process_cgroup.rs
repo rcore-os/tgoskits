@@ -29,8 +29,15 @@ impl ProcessCgroupState {
         self.membership.lock().current()
     }
 
-    pub(super) fn migrate(&self, target: Arc<CgroupNode>) -> CgroupResult<()> {
-        self.membership.lock().migrate(self.process, target)
+    pub(super) fn migrate(
+        &self,
+        target: Arc<CgroupNode>,
+        scopes: &[&CgroupNode],
+        may_write: impl FnOnce(&CgroupNode) -> bool,
+    ) -> CgroupResult<()> {
+        self.membership
+            .lock()
+            .migrate_authorized(self.process, target, scopes, may_write)
     }
 
     pub(super) fn begin_task(

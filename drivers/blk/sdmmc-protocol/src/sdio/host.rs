@@ -12,6 +12,10 @@ use crate::cmd::Command;
 /// Queue identifier used by single-queue SD/MMC block adapters.
 pub const SDMMC_BLOCK_QUEUE_ID: usize = 0;
 
+/// Maps a host IRQ event to the single block queue that should be serviced.
+///
+/// Returns `None` for [`HostEventKind::None`] and
+/// [`HostEventKind::CardInterrupt`]; all other events wake queue 0.
 pub fn block_queue_ready_from_host_event(event: &impl HostEvent) -> Option<usize> {
     match event.kind() {
         HostEventKind::None | HostEventKind::CardInterrupt => None,
@@ -22,15 +26,25 @@ pub fn block_queue_ready_from_host_event(event: &impl HostEvent) -> Option<usize
 /// Protocol-level naming for portable host bus operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdMmcBusOp {
+    /// Resets the complete controller and bus state.
     ResetAll,
+    /// Applies card power.
     PowerOn,
+    /// Removes card power.
     PowerOff,
-    SetBusWidth(BusWidth),
-    SetClock(ClockSpeed),
-    SwitchVoltage(SignalVoltage),
+    /// Selects the number of active data lines.
+    SetBusWidth(#[doc = "Requested data bus width."] BusWidth),
+    /// Selects a named SD/MMC clock mode.
+    SetClock(#[doc = "Requested clock speed mode."] ClockSpeed),
+    /// Changes host signaling voltage without an SD CMD11 handshake.
+    SwitchVoltage(#[doc = "Requested signaling voltage."] SignalVoltage),
+    /// Completes an SD CMD11 switch to 1.8 V signaling.
     SwitchSdVoltage,
+    /// Runs host tuning with the supplied command and block size.
     ExecuteTuning {
+        /// Tuning command index, such as 19 or 21.
         cmd_index: u8,
+        /// Tuning block size in bytes.
         block_size: NonZeroU16,
     },
 }

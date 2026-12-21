@@ -320,7 +320,7 @@ impl RootRtBandwidth {
     }
 
     /// Moves an active pinned period timer away from an offlining CPU.
-    pub(crate) fn migrate_owner(&self, offline: CpuId, replacement: CpuId) -> bool {
+    pub(crate) fn migrate_owner(&self, offline: CpuId, replacement: Option<CpuId>) -> bool {
         let mut state = self
             .state
             .lock(crate::runtime::IrqGuardSource::RootRtPeriodTicket);
@@ -330,12 +330,18 @@ impl RootRtBandwidth {
         let Some(deadline) = state.deadline else {
             return false;
         };
-        state.owner = Some(replacement);
-        // Publish the replacement before withdrawing the old projection so a
-        // concurrent physical-clockevent derivation can at worst retain one
-        // harmless early event; it can never lose the active period deadline.
-        self.publish_deadline(replacement, Some(deadline));
+        state.owner = replacement;
+        if let Some(replacement) = replacement {
+            // Publish the replacement before withdrawing the old projection
+            // so clockevent derivation cannot lose the active period.
+            self.publish_deadline(replacement, Some(deadline));
+        } else {
+            // A singleton partition can go completely offline when unleased.
+            assert!(!state.firing);
+            state.deadline = None;
+            self.period_active.store(false, Ordering::Release);
+        }
         self.publish_deadline(offline, None);
-        true
+        replacement.is_some()
     }
 }

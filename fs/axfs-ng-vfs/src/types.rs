@@ -4,13 +4,21 @@ use core::{fmt::Debug, time::Duration};
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum NodeType {
+    /// Unknown or unrecognized node type.
     Unknown         = 0,
+    /// Named pipe (FIFO).
     Fifo            = 0o1,
+    /// Character device.
     CharacterDevice = 0o2,
+    /// Directory.
     Directory       = 0o4,
+    /// Block device.
     BlockDevice     = 0o6,
+    /// Regular file.
     RegularFile     = 0o10,
+    /// Symbolic link.
     Symlink         = 0o12,
+    /// Socket endpoint.
     Socket          = 0o14,
 }
 
@@ -128,6 +136,7 @@ pub struct MetadataUpdate {
 pub struct DeviceId(pub u64);
 
 impl DeviceId {
+    /// Encodes `major` and `minor` into the Linux-compatible 64-bit device ID layout.
     pub const fn new(major: u32, minor: u32) -> Self {
         let major = major as u64;
         let minor = minor as u64;
@@ -139,10 +148,12 @@ impl DeviceId {
         )
     }
 
+    /// Extracts the device major number.
     pub const fn major(&self) -> u32 {
         ((self.0 >> 32) & 0xffff_f000 | (self.0 >> 8) & 0x0000_0fff) as u32
     }
 
+    /// Extracts the device minor number.
     pub const fn minor(&self) -> u32 {
         ((self.0 >> 12) & 0xffff_ff00 | self.0 & 0x0000_00ff) as u32
     }

@@ -349,10 +349,14 @@ impl EhciRegisters {
     }
 }
 
+/// Construction parameters for an EHCI host controller.
 #[derive(Clone)]
 pub struct EhciNewParams {
+    /// Memory-mapped EHCI capability and operational register window.
     pub mmio: Mmio,
+    /// DMA device used for queue heads, transfer descriptors, and data buffers.
     pub dma: DeviceDma,
+    /// Operating-system hooks used for timing and waiting during controller setup.
     pub kernel: &'static dyn KernelOp,
 }
 

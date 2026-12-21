@@ -25,10 +25,37 @@ cargo xtask starry app qemu -t musl-dynamic-smoke --arch x86_64
 | riscv64 | **PASS** |
 | x86_64 | **PASS** |
 
-```
+```text
 dynamic musl test OK
+MUSL_BASIC_TEST_DONE RC=0
+dlopen/TLS/threads test OK
+DLOPEN_TLS_TEST_DONE RC=0
+signal test OK
+SIGNAL_TEST_DONE RC=0
+locale test OK
+LOCALE_TEST_DONE RC=0
 DYNAMIC_MUSL_TEST_DONE RC=0
 ```
+
+## 测试内容
+
+- `dynamic-test` - 最小 musl 动态链接测试程序
+- `dlopen-tls-test` + `libdynplug.so` - `dlopen`/`dlsym`/`dlclose`、DSO 与主程序 TLS、`pthread_once`/mutex/condvar、`pthread_key_create` 析构
+- `signal-test` - `sigaction`、`pthread_sigmask`、`sigpending`、`kill`、`pthread_kill`、`SA_ONSTACK` 备用信号栈地址校验（每线程 `pipe` + `poll()` 有界等待）
+- `locale-test` - 校验 `C` locale 与 musl 内置 `C.UTF-8` locale（`setlocale`、`localeconv`、`strcoll`、`mbrtowc`/`wcrtomb`；musl 自带 `C.UTF-8` 支持，无需外部 locale 数据包）
+- `loader-advanced-test` + `/usr/lib/musl-adv/lib*.so` - `dlopen(NULL)`、`RTLD_NOW` 未解析符号拒绝、`$ORIGIN` `RUNPATH` 传递依赖与构造顺序、`RTLD_LOCAL` 隔离及 `RTLD_NOLOAD|RTLD_GLOBAL` 升级、独立 `libnodelete.so` 的 `RTLD_NODELETE` 状态保持、`dladdr`、`dl_iterate_phdr`、`LD_PRELOAD` + `dlsym(RTLD_NEXT)`、跨库 `pthread_atfork`
+
+## 文件说明
+
+- `dynamic-test.c` - 最小 musl 动态链接测试程序
+- `locale-test.c` - musl `C` 与 `C.UTF-8` locale 测试程序
+- `../dynamic-smoke-common/libdynplug.c` - 跨 libc 共享动态库源码（编译为 `/usr/lib/libdynplug.so`）
+- `../dynamic-smoke-common/dlopen-tls-test.c` - 跨 libc 共享 dlopen/TLS/线程测试源码
+- `../dynamic-smoke-common/signal-test.c` - 跨 libc 共享信号与备用栈测试源码
+- `prebuild.sh` - 交叉编译并安装到 overlay（在临时目录构建）
+- `dynamic-test.sh` - QEMU 内运行的测试脚本（逐项校验 `RC`，全部通过才输出 `DYNAMIC_MUSL_TEST_DONE RC=0`）
+- `qemu-aarch64.toml` / `qemu-loongarch64.toml` / `qemu-riscv64.toml` / `qemu-x86_64.toml` - QEMU 运行配置
+- `build-aarch64-unknown-none-softfloat.toml` / `build-loongarch64-unknown-none-softfloat.toml` / `build-riscv64gc-unknown-none-elf.toml` / `build-x86_64-unknown-none.toml` - 内核构建配置
 
 ## 结论
 

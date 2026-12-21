@@ -1,3 +1,6 @@
+//! Fixed-worker doorbells carry hard-IRQ work into task context without
+//! touching scheduler wait queues in IRQ mode.
+
 #[cfg(feature = "net")]
 use alloc::string::String;
 
@@ -222,3 +225,8 @@ pub fn notify_cpu(cpu_id: usize) -> Result<(), ax_hal::irq::IrqError> {
 
 mod worker;
 pub use worker::FixedIrqWorkerSignal;
+
+#[cfg(target_arch = "aarch64")]
+mod threaded;
+#[cfg(target_arch = "aarch64")]
+pub use threaded::{publish_deferred_irq, start_threaded_irqs};

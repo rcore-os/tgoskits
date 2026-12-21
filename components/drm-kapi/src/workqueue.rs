@@ -119,8 +119,13 @@ const _: () = assert!(core::mem::align_of::<WorkqueueStruct>() > WORK_PENDING);
 
 static SYSTEM_DEFAULT_WORKQUEUE: WorkqueueStruct = WorkqueueStruct::new(WQ_DFL_ACTIVE);
 static SYSTEM_HIGHPRI_WORKQUEUE: WorkqueueStruct = WorkqueueStruct::new(WQ_DFL_ACTIVE);
+/// Handle for the shared system workqueue with the default concurrency limit.
 pub const SYSTEM_DFL_WQ: *mut WorkqueueStruct =
     core::ptr::addr_of!(SYSTEM_DEFAULT_WORKQUEUE).cast_mut();
+/// Handle for the system high-priority workqueue.
+///
+/// Priority scheduling itself is not modeled, but this queue tracks an
+/// independent in-flight limit from [`SYSTEM_DFL_WQ`].
 pub const SYSTEM_HIGHPRI_WQ: *mut WorkqueueStruct =
     core::ptr::addr_of!(SYSTEM_HIGHPRI_WORKQUEUE).cast_mut();
 
@@ -153,6 +158,10 @@ pub enum WorkqueueError {
 
 /// Conversion for translated C workqueue-pointer arguments.
 pub trait WorkqueuePtr {
+    /// Converts this workqueue pointer into an opaque C pointer.
+    ///
+    /// A null handle remains null; conversion itself does not dereference the
+    /// pointer.
     fn workqueue_ptr(self) -> *const c_void;
 }
 
@@ -172,6 +181,10 @@ impl<T> WorkqueuePtr for *const T {
 /// workqueue helpers. Queueing retains the pointer asynchronously, so callers
 /// must keep the backing work item alive until it is flushed or cancelled.
 pub trait WorkStructPtr {
+    /// Converts this pointer or reference into a raw [`WorkStruct`] pointer.
+    ///
+    /// Borrowed references are converted to mutable pointers without
+    /// extending their lifetime.
     fn work_struct_ptr(self) -> *mut WorkStruct;
 }
 
@@ -199,7 +212,12 @@ impl WorkStructPtr for &WorkStruct {
     }
 }
 
+/// Types that can designate a delayed-work storage slot.
 pub trait DelayedWorkPtr {
+    /// Returns a raw mutable pointer to the designated [`DelayedWork`].
+    ///
+    /// The backing object must remain live until queued delayed work has been
+    /// cancelled or flushed.
     fn delayed_work_ptr(self) -> *mut DelayedWork;
 }
 impl DelayedWorkPtr for *mut DelayedWork {

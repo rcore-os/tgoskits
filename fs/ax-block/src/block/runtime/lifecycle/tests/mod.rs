@@ -221,6 +221,7 @@ enum BatchingQueueEvent {
 struct BatchingQueueProbe {
     events: mpsc::Sender<BatchingQueueEvent>,
     release_first_submission: Option<mpsc::Receiver<()>>,
+    omit_shutdown_completions: bool,
 }
 
 struct BatchingReadQueue {
@@ -349,6 +350,13 @@ impl HardwareQueue for BatchingReadQueue {
     }
 
     fn shutdown(&mut self, sink: &mut dyn CompletionSink) -> Result<(), BlkError> {
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(|probe| probe.omit_shutdown_completions)
+        {
+            return Ok(());
+        }
         for (id, data) in self.pending.drain(..) {
             let data = data.map(|in_flight| unsafe { in_flight.complete_after_quiesce() });
             sink.complete(CompletedRequest::new(id, Err(BlkError::Io), data));
@@ -402,8 +410,14 @@ struct LifecycleController {
 }
 
 struct TerminalBeforeShutdownController {
-    queue: Option<LifecycleQueue>,
+    log: Arc<std::sync::Mutex<Vec<&'static str>>>,
     terminal: bool,
+}
+
+impl Drop for TerminalBeforeShutdownController {
+    fn drop(&mut self) {
+        self.log.lock().unwrap().push("controller_drop");
+    }
 }
 
 struct ProvisionalGroupTerminalController {
@@ -447,7 +461,9 @@ impl BlockController for TerminalBeforeShutdownController {
         match event {
             ControllerEvent::Start { .. } => Ok(ControllerUpdate::with_resources(
                 ControllerState::Ready,
-                vec![Box::new(self.queue.take().unwrap())],
+                vec![Box::new(LifecycleQueue {
+                    log: Arc::clone(&self.log),
+                })],
                 vec![IrqEndpoint::new(
                     0,
                     IrqQueueMask::from_queue(0),
@@ -724,6 +740,12 @@ struct TestControllerGroup {
 struct TwoIrqControllerGroup {
     members: Option<Vec<BlockGroupMember>>,
     log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl Drop for TestControllerGroup {
+    fn drop(&mut self) {
+        self.log.lock().unwrap().push("group_controller_drop");
+    }
 }
 
 impl DriverGeneric for TestControllerGroup {

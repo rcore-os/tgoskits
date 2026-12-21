@@ -10,30 +10,25 @@
 //! rename is rejected, and index/redirect_dir are handled by mount option
 //! validation rather than by full semantic support here.
 
-use alloc::{
-    boxed::Box,
-    collections::BTreeMap,
-    format,
-    string::{String, ToString},
-    sync::Arc,
-    vec::Vec,
-};
-use core::{
-    any::Any,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use ax_fs_ng::file::{File, OpenOptions};
-use ax_sync::{Mutex, RawSpinLock};
+use ax_fs_ng::file::{File, FileBackend, FileDataHandle, FileFlags, OpenOptions};
+use ax_sync::RawSpinLock;
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
-    DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps,
-    Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter, MountRequest,
-    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, RenameOptions, StatFs,
-    VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode, tree::dummy_stat_fs,
+    DeviceId, DirEntry, Filesystem, FilesystemMountLease, FilesystemOps, Location,
+    MountConfigContext, MountParameter, MountRequest, NodeType, StatFs, VfsDomain, VfsError,
+    VfsResult, WeakDirEntry, tree::dummy_stat_fs,
 };
 
-const COPY_BUF_SIZE: usize = 4096;
+mod backing;
+mod copy_up;
+mod directory;
+mod mutation;
+
+use backing::{InodeOwners, OverlayFile};
+use directory::OverlayDir;
+
 const OVERLAY_MAGIC: u32 = 0x794c7630;
 const WHITEOUT_DEVICE: DeviceId = DeviceId::new(0, 0);
 const OPAQUE_MARKER_NAME: &str = ".wh..wh..opq";
@@ -57,6 +52,10 @@ pub struct OverlayMount {
 }
 
 impl OverlayMount {
+    /// Creates an overlay mount-option collector in `domain`.
+    ///
+    /// The `resolve` callback converts each configured layer path into a VFS
+    /// location; every resolved layer must be a directory.
     pub fn new(domain: Arc<VfsDomain>, resolve: fn(&str) -> VfsResult<Location>) -> Self {
         Self {
             options: OverlayOptions::default(),
@@ -132,7 +131,7 @@ impl MountConfigContext for OverlayMount {
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let readonly = request.readonly || self.options.upper_dir.is_none();
         let filesystem = new_overlayfs(&self.domain, self.options)?;
-        filesystem.set_readonly(readonly);
+        filesystem.set_readonly(readonly)?;
         Ok(filesystem)
     }
 }
@@ -171,6 +170,15 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<
     if options.lower_dirs.is_empty() {
         return Err(VfsError::InvalidInput);
     }
+    if options
+        .lower_dirs
+        .iter()
+        .chain(options.upper_dir.iter())
+        .chain(options.work_dir.iter())
+        .any(|location| !Arc::ptr_eq(domain, location.mountpoint().domain()))
+    {
+        return Err(VfsError::CrossesDevices);
+    }
     match (&options.upper_dir, &options.work_dir) {
         (None, None) => {}
         (Some(upper), Some(work))
@@ -180,18 +188,19 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<
         _ => return Err(VfsError::InvalidInput),
     }
     let fs = Arc::new(OverlayFs {
-        lower_dirs: options.lower_dirs,
-        upper_dir: options.upper_dir,
+        domain: domain.clone(),
         work_dir: options.work_dir,
         root: RawSpinLock::new(None),
-        copy_up: Mutex::new(()),
+        next_inode: AtomicU64::new(1),
+        owners: InodeOwners::default(),
+        #[cfg(all(test, feature = "host-test"))]
+        fault: ax_sync::Mutex::new(None),
     });
     let root = OverlayDir::entry(
         fs.clone(),
-        fs.upper_dir.clone(),
-        fs.lower_dirs.clone(),
-        Vec::new(),
-        None,
+        options.upper_dir,
+        options.lower_dirs.into(),
+        axfs_ng_vfs::Reference::root(),
     );
     *fs.root.lock_irqsave() = Some(root.downgrade());
     let owner = Arc::new(OverlayMountLease { _root: root });
@@ -208,20 +217,108 @@ impl FilesystemMountLease for OverlayMountLease {}
 /// Returns the backing entry for a caller that needs an OS-specific open capability.
 pub fn backing_entry(entry: &DirEntry) -> Option<DirEntry> {
     let overlay = entry.downcast::<OverlayFile>().ok()?;
-    let backing = overlay.upper.as_ref().or(overlay.lower.as_ref())?;
+    let backing = overlay.current();
     Some(backing.entry().clone())
 }
 
+fn overlay_regular(entry: &DirEntry) -> Option<Arc<OverlayFile>> {
+    if entry.node_type() != NodeType::RegularFile {
+        return None;
+    }
+    entry.downcast::<OverlayFile>().ok()
+}
+
+/// Checks the actual node type without doing I/O or preparing writable backing.
+pub fn is_overlay_file(entry: &DirEntry) -> bool {
+    overlay_regular(entry).is_some()
+}
+
+/// Prepares the real backing of an admitted overlay regular file for block I/O.
+///
+/// Read-only preparation retains the selected object; writable preparation
+/// completes copy-up at each layer before opening its actual upper object.
+/// `direct` carries the original open's request; the native open can still
+/// require resident I/O. No overlay I/O remains in the returned handle.
+/// This can perform namespace work and must run outside a device binding lock.
+pub fn prepare_file_data(file: &File, direct: bool) -> VfsResult<FileDataHandle> {
+    let first = overlay_regular(file.location().entry()).ok_or(VfsError::OperationNotSupported)?;
+    let mut backing = open_data_backing(file, &first, direct)?;
+    let mut layers: Vec<(File, Arc<OverlayFile>)> = Vec::new();
+    while let Some(next) = overlay_regular(backing.location().entry()) {
+        // A repeated overlay filesystem would depend on its own data.
+        if Arc::ptr_eq(&first.fs, &next.fs)
+            || layers
+                .iter()
+                .any(|(_, layer)| Arc::ptr_eq(&layer.fs, &next.fs))
+        {
+            return Err(VfsError::TooManyLinks);
+        }
+        let selected = open_data_backing(&backing, &next, direct)?;
+        layers.push((backing, next));
+        backing = selected;
+    }
+
+    let mut data = FileDataHandle::from_prepared_backing(&backing)?;
+    for (layer, _) in layers.iter().rev() {
+        data = data.with_layer_origin(layer)?;
+    }
+    data.with_layer_origin(file)
+}
+
+fn open_data_backing(file: &File, overlay: &OverlayFile, direct: bool) -> VfsResult<File> {
+    if matches!(file.backend()?, FileBackend::Opened { .. }) {
+        // An overlay node does not prove that an arbitrary open provider uses
+        // its regular-file I/O. Do not substitute a different provider.
+        return Err(VfsError::OperationNotSupported);
+    }
+    let read = file.flags().contains(FileFlags::READ);
+    let write = file.flags().contains(FileFlags::WRITE);
+    if !(read || write) {
+        return Err(VfsError::BadFileDescriptor);
+    }
+    let backing = if write {
+        if file.location().is_readonly() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        overlay.ensure_upper()?
+    } else {
+        overlay.current()
+    };
+    OpenOptions::new()
+        .read(read)
+        .write(write)
+        .direct(direct)
+        .open_loc(backing)?
+        .into_file()
+}
+
 struct OverlayFs {
-    lower_dirs: Vec<Location>,
-    upper_dir: Option<Location>,
+    domain: Arc<VfsDomain>,
     work_dir: Option<Location>,
-    // root_dir() may be called from VFS mount paths with preemption disabled.
+    // Mount topology readers can request the root with preemption disabled.
     root: RawSpinLock<Option<WeakDirEntry>>,
-    copy_up: Mutex<()>,
+    next_inode: AtomicU64,
+    owners: InodeOwners,
+    #[cfg(all(test, feature = "host-test"))]
+    fault: ax_sync::Mutex<Option<tests::RenameHook>>,
+}
+
+impl OverlayFs {
+    #[cfg(all(test, feature = "host-test"))]
+    fn take_rename_fault(&self) -> Option<tests::RenameHook> {
+        self.fault.lock().take()
+    }
+
+    fn allocate_inode(&self) -> u64 {
+        self.next_inode.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 impl FilesystemOps for OverlayFs {
+    fn domain(&self) -> &Arc<VfsDomain> {
+        &self.domain
+    }
+
     fn name(&self) -> &str {
         "overlay"
     }
@@ -239,878 +336,7 @@ impl FilesystemOps for OverlayFs {
     }
 }
 
-fn is_whiteout(loc: &Location) -> VfsResult<bool> {
-    if loc.node_type() != NodeType::CharacterDevice {
-        return Ok(false);
-    }
-    Ok(loc.metadata()?.rdev == WHITEOUT_DEVICE)
-}
-
-/// Check whether an upper directory hides all lower entries under the same dir.
-fn is_opaque(dir: &Location) -> VfsResult<bool> {
-    match dir.lookup_no_follow(OPAQUE_MARKER_NAME) {
-        Ok(_) => Ok(true),
-        Err(VfsError::NotFound) => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
-/// Create the Linux overlayfs whiteout marker: char device with rdev 0:0.
-fn create_whiteout(dir: &Location, name: &str) -> VfsResult<()> {
-    dir.create(
-        name,
-        CreateSpec::CharacterDevice(WHITEOUT_DEVICE),
-        CreateAttr::new(NodePermission::empty(), 0, 0),
-    )?;
-    Ok(())
-}
-
-/// Mark an upper directory as opaque by creating the `.wh..wh..opq` marker.
-fn mark_opaque(dir: &Location) -> VfsResult<()> {
-    match dir.lookup_no_follow(OPAQUE_MARKER_NAME) {
-        Ok(_) => Ok(()),
-        Err(VfsError::NotFound) => {
-            dir.create(
-                OPAQUE_MARKER_NAME,
-                CreateSpec::Regular,
-                CreateAttr::new(NodePermission::empty(), 0, 0),
-            )?;
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
-}
-
-enum UpperLookup {
-    /// A normal visible upper entry exists.
-    Present(Location),
-    /// A whiteout exists and must hide any lower entry with the same name.
-    Whiteout,
-    /// Upper has no entry for this name.
-    Missing,
-}
-
-/// Lookup in upper without collapsing whiteout and missing into one state.
-fn lookup_upper(dir: &Location, name: &str) -> VfsResult<UpperLookup> {
-    if name == OPAQUE_MARKER_NAME {
-        return Ok(UpperLookup::Whiteout);
-    }
-    match dir.lookup_no_follow(name) {
-        Ok(loc) if is_whiteout(&loc)? => Ok(UpperLookup::Whiteout),
-        Ok(loc) => Ok(UpperLookup::Present(loc)),
-        Err(VfsError::NotFound) => Ok(UpperLookup::Missing),
-        Err(err) => Err(err),
-    }
-}
-
-/// Lookup a visible upper entry, hiding whiteouts from callers that only need
-/// a normal entry or no entry.
-fn lookup_visible_upper(dir: &Location, name: &str) -> VfsResult<Option<Location>> {
-    match lookup_upper(dir, name)? {
-        UpperLookup::Present(loc) => Ok(Some(loc)),
-        UpperLookup::Whiteout | UpperLookup::Missing => Ok(None),
-    }
-}
-
-/// Lookup raw upper entries, including whiteout markers.
-fn lookup_any_upper(dir: &Location, name: &str) -> VfsResult<Option<Location>> {
-    match dir.lookup_no_follow(name) {
-        Ok(loc) => Ok(Some(loc)),
-        Err(VfsError::NotFound) => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-/// Lookup lower layers from topmost to bottommost.
-fn lookup_lower(dirs: &[Location], name: &str) -> VfsResult<Option<Location>> {
-    for dir in dirs {
-        match dir.lookup_no_follow(name) {
-            Ok(loc) if is_whiteout(&loc)? => return Ok(None),
-            Ok(loc) => return Ok(Some(loc)),
-            Err(VfsError::NotFound) => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(None)
-}
-
-/// Merge one directory's names into a read_dir map.
-///
-/// Whiteouts remove earlier lower names from the merged view, while opaque
-/// markers are hidden from users.
-fn read_names(dir: &Location, names: &mut BTreeMap<String, DirentInfo>) -> VfsResult<()> {
-    dir.read_dir(
-        DirectoryCursor::START,
-        &mut |name: &[u8], ino, node_type, _| {
-            let Ok(name) = core::str::from_utf8(name) else {
-                return true;
-            };
-            if name == "." || name == ".." || name == OPAQUE_MARKER_NAME {
-                return true;
-            }
-            let Ok(loc) = dir.lookup_no_follow(name) else {
-                return true;
-            };
-            if is_whiteout(&loc).unwrap_or(false) {
-                names.remove(name);
-            } else {
-                names.insert(name.to_string(), DirentInfo { ino, node_type });
-            }
-            true
-        },
-    )?;
-    Ok(())
-}
-
-/// Copy regular file contents from lower to a newly-created upper file.
-fn copy_file_contents(src: &Location, dst: &Location) -> VfsResult<()> {
-    let src_file = open_read(src.clone())?;
-    let dst_file = open_write(dst.clone())?;
-
-    let mut offset = 0;
-    let mut buf = [0u8; COPY_BUF_SIZE];
-    loop {
-        let read = src_file.read_at(&mut buf[..], offset)?;
-        if read == 0 {
-            break;
-        }
-        let mut written = 0;
-        while written < read {
-            let n = dst_file.write_at(&buf[written..read], offset + written as u64)?;
-            if n == 0 {
-                return Err(VfsError::InvalidData);
-            }
-            written += n;
-        }
-        offset += read as u64;
-    }
-    dst_file.backend()?.set_len(src.len()?)?;
-    Ok(())
-}
-
-fn open_read(loc: Location) -> VfsResult<File> {
-    OpenOptions::new().read(true).open_loc(loc)?.into_file()
-}
-
-fn open_write(loc: Location) -> VfsResult<File> {
-    OpenOptions::new().write(true).open_loc(loc)?.into_file()
-}
-
-/// Copy metadata that should survive copy-up.
-fn copy_metadata(src: &Location, dst: &Location) -> VfsResult<()> {
-    let meta = src.metadata()?;
-    dst.update_metadata(MetadataUpdate {
-        mode: Some(meta.mode),
-        owner: Some((meta.uid, meta.gid)),
-        atime: Some(meta.atime),
-        mtime: Some(meta.mtime),
-    })
-}
-
-/// Copies attributes before making the new upper entry available to another copy-up.
-fn copy_xattrs(src: &Location, dst: &Location) -> VfsResult<()> {
-    let names = match src.list_xattrs() {
-        Ok(names) => names,
-        Err(VfsError::OperationNotSupported | VfsError::Unsupported) => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for name in names {
-        let value = src.get_xattr(&name)?;
-        let result = dst.set_xattr(&name, &value, XattrSetMode::Upsert);
-        match result {
-            // Linux permits dropping user attributes on an upper without xattr support.
-            Err(VfsError::OperationNotSupported | VfsError::Unsupported)
-                if name.starts_with(b"user.") => {}
-            result => result?,
-        }
-    }
-    Ok(())
-}
-
-/// Copy a lower entry into an upper directory.
-fn copy_entry(
-    fs: &OverlayFs,
-    src: &Location,
-    dst_dir: &Location,
-    name: &str,
-) -> VfsResult<Location> {
-    let _copy_up = fs.copy_up.lock();
-    if let Some(upper) = lookup_visible_upper(dst_dir, name)? {
-        return Ok(upper);
-    }
-    let meta = src.metadata()?;
-    let target;
-    let spec = match meta.node_type {
-        NodeType::Symlink => {
-            target = src.read_link()?;
-            CreateSpec::Symlink { target: &target }
-        }
-        NodeType::RegularFile => CreateSpec::Regular,
-        NodeType::Directory => CreateSpec::Directory,
-        NodeType::Fifo => CreateSpec::Fifo,
-        NodeType::Socket => CreateSpec::Socket,
-        NodeType::CharacterDevice => CreateSpec::CharacterDevice(meta.rdev),
-        NodeType::BlockDevice => CreateSpec::BlockDevice(meta.rdev),
-        NodeType::Unknown => return Err(VfsError::InvalidData),
-    };
-    let work = fs.work_dir.as_ref().ok_or(VfsError::ReadOnlyFilesystem)?;
-    static NEXT_WORK_NAME: AtomicU64 = AtomicU64::new(1);
-    let (temporary_name, temporary) = loop {
-        let index = NEXT_WORK_NAME.fetch_add(1, Ordering::Relaxed);
-        let name = format!(".overlay-copy-{index:016x}");
-        match work.create(&name, spec, CreateAttr::new(meta.mode, meta.uid, meta.gid)) {
-            Ok(entry) => break (name, entry),
-            Err(VfsError::AlreadyExists) => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let initialized = (|| {
-        if meta.node_type == NodeType::RegularFile {
-            copy_file_contents(src, &temporary)?;
-        }
-        copy_xattrs(src, &temporary)?;
-        copy_metadata(src, &temporary)?;
-        work.rename_with_options(&temporary_name, dst_dir, name, RenameOptions::NO_REPLACE)
-    })();
-    if let Err(error) = initialized {
-        if let Err(cleanup) = work.unlink(&temporary_name, meta.node_type == NodeType::Directory) {
-            log::warn!("cannot remove incomplete overlay copy-up of {name}: {cleanup:?}");
-        }
-        return Err(error);
-    }
-    dst_dir.lookup_no_follow(name)
-}
-
-/// Return an existing upper entry or copy the lower entry up.
-fn ensure_upper_from_lower(
-    fs: &OverlayFs,
-    upper_dir: &Location,
-    lower: &Location,
-    name: &str,
-) -> VfsResult<Location> {
-    if let Some(upper) = lookup_visible_upper(upper_dir, name)? {
-        return Ok(upper);
-    }
-    copy_entry(fs, lower, upper_dir, name)
-}
-
-#[derive(Clone)]
-struct DirentInfo {
-    ino: u64,
-    node_type: NodeType,
-}
-
-struct OverlayDir {
-    fs: Arc<OverlayFs>,
-    /// Materialized upper directory for this overlay path, if it exists.
-    upper_dir: Mutex<Option<Location>>,
-    /// Lower directories that still participate in this overlay directory.
-    lower_dirs: Vec<Location>,
-    /// Path from overlay root to this directory, used for deferred copy-up.
-    path: Vec<String>,
-    this: Option<WeakDirEntry>,
-}
-
-impl OverlayDir {
-    /// Build an overlay directory entry with the corresponding upper/lower set.
-    fn entry(
-        fs: Arc<OverlayFs>,
-        upper_dir: Option<Location>,
-        lower_dirs: Vec<Location>,
-        path: Vec<String>,
-        parent: Option<DirEntry>,
-    ) -> DirEntry {
-        DirEntry::new_dir(
-            |this| {
-                DirNode::new(Arc::new(Self {
-                    fs,
-                    upper_dir: Mutex::new(upper_dir),
-                    lower_dirs,
-                    path,
-                    this: Some(this),
-                }))
-            },
-            parent.map_or_else(Reference::root, |p| Reference::new(Some(p), String::new())),
-        )
-    }
-
-    fn child_reference(&self, name: &str) -> Reference {
-        Reference::new(
-            self.this.as_ref().and_then(WeakDirEntry::upgrade),
-            name.to_string(),
-        )
-    }
-
-    /// Collect lower child directories that should be visible below `name`.
-    ///
-    /// The list is used when constructing an overlay child directory. A lower
-    /// whiteout stops the search because it hides lower layers beneath it.
-    fn lower_dirs_for_child_in(dirs: &[Location], name: &str) -> Vec<Location> {
-        let mut result = Vec::new();
-        for lower_dir in dirs {
-            if let Ok(child) = lower_dir.lookup_no_follow(name) {
-                if is_whiteout(&child).unwrap_or(false) {
-                    break;
-                }
-                if child.node_type() == NodeType::Directory {
-                    result.push(child);
-                }
-            }
-        }
-        result
-    }
-
-    fn lower_dirs_for_child(&self, name: &str) -> Vec<Location> {
-        Self::lower_dirs_for_child_in(&self.lower_dirs, name)
-    }
-
-    fn child_path(&self, name: &str) -> Vec<String> {
-        let mut path = self.path.clone();
-        path.push(name.to_string());
-        path
-    }
-
-    fn existing_upper_dir(&self) -> Option<Location> {
-        self.upper_dir.lock().clone()
-    }
-
-    /// Ensure this overlay directory has a real upper directory.
-    ///
-    /// Lower-only lookups should not create upper state. This is called only by
-    /// operations that must write into upper or need an upper parent for a
-    /// copied-up child.
-    fn materialize_upper_dir(&self) -> VfsResult<Location> {
-        if let Some(upper_dir) = self.existing_upper_dir() {
-            return Ok(upper_dir);
-        }
-
-        let mut upper_dir = self
-            .fs
-            .upper_dir
-            .clone()
-            .ok_or(VfsError::ReadOnlyFilesystem)?;
-        let mut lower_dirs = self.fs.lower_dirs.clone();
-        for name in &self.path {
-            if let Some(existing) = lookup_visible_upper(&upper_dir, name)? {
-                existing.check_is_dir()?;
-                upper_dir = existing;
-            } else {
-                let lower = lookup_lower(&lower_dirs, name)?.ok_or(VfsError::NotFound)?;
-                lower.check_is_dir()?;
-                upper_dir = copy_entry(&self.fs, &lower, &upper_dir, name)?;
-            }
-            lower_dirs = Self::lower_dirs_for_child_in(&lower_dirs, name);
-        }
-
-        *self.upper_dir.lock() = Some(upper_dir.clone());
-        Ok(upper_dir)
-    }
-
-    fn current_dir(&self) -> VfsResult<Location> {
-        self.existing_upper_dir()
-            .or_else(|| self.lower_dirs.first().cloned())
-            .ok_or(VfsError::NotFound)
-    }
-
-    fn lookup_visible_upper_child(&self, name: &str) -> VfsResult<Option<Location>> {
-        match self.existing_upper_dir() {
-            Some(upper_dir) => lookup_visible_upper(&upper_dir, name),
-            None => Ok(None),
-        }
-    }
-
-    fn lookup_upper_child(&self, name: &str) -> VfsResult<UpperLookup> {
-        match self.existing_upper_dir() {
-            Some(upper_dir) => lookup_upper(&upper_dir, name),
-            None => Ok(UpperLookup::Missing),
-        }
-    }
-
-    fn lookup_any_upper_child(&self, name: &str) -> VfsResult<Option<Location>> {
-        match self.existing_upper_dir() {
-            Some(upper_dir) => lookup_any_upper(&upper_dir, name),
-            None => Ok(None),
-        }
-    }
-
-    /// Build the overlay child direntry that users see.
-    ///
-    /// Directory children keep both their upper and lower candidates. File
-    /// children store the current upper/lower locations and copy up lazily on
-    /// writes or metadata changes.
-    fn build_entry(
-        &self,
-        name: &str,
-        upper: Option<Location>,
-        lower: Option<Location>,
-    ) -> VfsResult<DirEntry> {
-        let source = upper
-            .as_ref()
-            .or(lower.as_ref())
-            .ok_or(VfsError::NotFound)?;
-        let node_type = source.node_type();
-        let reference = self.child_reference(name);
-        if node_type == NodeType::Directory {
-            if let Some(upper) = &upper {
-                upper.check_is_dir()?;
-            }
-            let lower_dirs = self.lower_dirs_for_child(name);
-            let path = self.child_path(name);
-            let fs = self.fs.clone();
-            Ok(DirEntry::new_dir(
-                |this| {
-                    DirNode::new(Arc::new(Self {
-                        fs,
-                        upper_dir: Mutex::new(upper),
-                        lower_dirs,
-                        path,
-                        this: Some(this),
-                    }))
-                },
-                reference,
-            ))
-        } else {
-            let node = Arc::new(OverlayFile {
-                fs: self.fs.clone(),
-                upper_dir: Mutex::new(self.existing_upper_dir()),
-                parent_path: self.path.clone(),
-                name: name.to_string(),
-                upper,
-                lower,
-            });
-            Ok(match node_type {
-                NodeType::Symlink => DirEntry::new_symlink(node, reference),
-                NodeType::RegularFile => DirEntry::new_file(FileNode::new(node), reference),
-                special => DirEntry::new_special(node, special.try_into()?, reference),
-            })
-        }
-    }
-
-    fn ensure_no_visible_entry(&self, name: &str) -> VfsResult<()> {
-        match self.lookup_upper_child(name)? {
-            UpperLookup::Present(_) => Err(VfsError::AlreadyExists),
-            UpperLookup::Whiteout => Ok(()),
-            UpperLookup::Missing => {
-                if lookup_lower(&self.lower_dirs, name)?.is_some() {
-                    return Err(VfsError::AlreadyExists);
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Remove an old whiteout before creating a fresh upper entry of the same
-    /// name.
-    fn remove_existing_whiteout(&self, name: &str) -> VfsResult<()> {
-        if let Some(upper) = self.lookup_any_upper_child(name)?
-            && is_whiteout(&upper)?
-            && let Some(upper_dir) = self.existing_upper_dir()
-        {
-            upper_dir.unlink(name, upper.is_dir())?;
-        }
-        Ok(())
-    }
-}
-
-impl NodeOps for OverlayDir {
-    fn inode(&self) -> u64 {
-        self.current_dir().map_or(0, |loc| loc.inode())
-    }
-
-    fn metadata(&self) -> VfsResult<Metadata> {
-        self.current_dir()?.metadata()
-    }
-
-    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
-        self.materialize_upper_dir()?.update_metadata(update)
-    }
-
-    fn filesystem(&self) -> &dyn FilesystemOps {
-        self.fs.as_ref()
-    }
-
-    fn sync(&self, data_only: bool) -> VfsResult<()> {
-        if let Some(upper_dir) = self.existing_upper_dir() {
-            upper_dir.sync(data_only)?;
-        }
-        Ok(())
-    }
-
-    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-        self
-    }
-
-    fn flags(&self) -> NodeFlags {
-        NodeFlags::NON_CACHEABLE
-    }
-    fn xattr_ops(&self) -> Option<&dyn XattrOps> {
-        Some(self)
-    }
-}
-
-impl XattrOps for OverlayDir {
-    fn get_xattr(&self, name: &[u8]) -> VfsResult<Vec<u8>> {
-        self.current_dir()?.get_xattr(name)
-    }
-
-    fn list_xattrs(&self) -> VfsResult<Vec<Vec<u8>>> {
-        self.current_dir()?.list_xattrs()
-    }
-
-    fn set_xattr(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> VfsResult<()> {
-        self.materialize_upper_dir()?.set_xattr(name, value, mode)
-    }
-
-    fn remove_xattr(&self, name: &[u8]) -> VfsResult<()> {
-        self.current_dir()?.get_xattr(name)?;
-        self.materialize_upper_dir()?.remove_xattr(name)
-    }
-}
-
-impl DirNodeOps for OverlayDir {
-    fn map_extents(
-        &self,
-        offset: u64,
-        len: u64,
-        target: axfs_ng_vfs::FileExtentTarget,
-        extent_limit: usize,
-    ) -> VfsResult<axfs_ng_vfs::FileExtentMap> {
-        self.current_dir()?
-            .entry()
-            .as_dir()?
-            .inner()
-            .map_extents(offset, len, target, extent_limit)
-    }
-
-    /// Return the merged directory view.
-    ///
-    /// Lower layers are merged first from bottom to top, then upper entries
-    /// override them. Whiteouts delete lower names, and opaque upper dirs skip
-    /// lower merging entirely.
-    fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
-        let mut entries = BTreeMap::new();
-        let is_opaque = match self.existing_upper_dir() {
-            Some(upper_dir) => is_opaque(&upper_dir)?,
-            None => false,
-        };
-        if !is_opaque {
-            for lower in self.lower_dirs.iter().rev() {
-                read_names(lower, &mut entries)?;
-            }
-        }
-        if let Some(upper_dir) = self.existing_upper_dir() {
-            read_names(&upper_dir, &mut entries)?;
-        }
-
-        let mut emitted = 0;
-        for (idx, (name, info)) in entries
-            .into_iter()
-            .enumerate()
-            .skip(cursor.offset() as usize)
-        {
-            if !sink.accept(
-                name.as_bytes(),
-                info.ino,
-                info.node_type,
-                DirectoryCursor::new(idx as u64 + 1),
-            ) {
-                break;
-            }
-            emitted += 1;
-        }
-        Ok(emitted)
-    }
-
-    /// Lookup one merged child name.
-    ///
-    /// Unlike read_dir, lookup must explicitly distinguish upper whiteout from
-    /// upper missing so path lookup cannot re-expose lower files hidden by
-    /// unlink or opaque directory semantics.
-    fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
-        let name = name.as_str();
-        match self.lookup_upper_child(name)? {
-            UpperLookup::Present(upper) => self.build_entry(name, Some(upper), None),
-            UpperLookup::Whiteout => Err(VfsError::NotFound),
-            UpperLookup::Missing => {
-                if let Some(upper_dir) = self.existing_upper_dir()
-                    && is_opaque(&upper_dir)?
-                {
-                    return Err(VfsError::NotFound);
-                }
-                let lower = lookup_lower(&self.lower_dirs, name)?.ok_or(VfsError::NotFound)?;
-                self.build_entry(name, None, Some(lower))
-            }
-        }
-    }
-
-    fn is_cacheable(&self) -> bool {
-        false
-    }
-
-    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
-        Ok(self)
-    }
-}
-
-impl DirMutOps for OverlayDir {
-    fn create(
-        &self,
-        name: axfs_ng_vfs::path::ValidatedName<'_>,
-        spec: CreateSpec<'_>,
-        attr: CreateAttr,
-    ) -> VfsResult<DirEntry> {
-        let name = name.as_str();
-        self.ensure_no_visible_entry(name)?;
-        self.remove_existing_whiteout(name)?;
-        let upper = self.materialize_upper_dir()?.create(name, spec, attr)?;
-        self.build_entry(name, Some(upper), None)
-    }
-
-    /// Create a hard link by first ensuring the source lives in upper.
-    fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
-        self.ensure_no_visible_entry(name)?;
-        self.remove_existing_whiteout(name)?;
-
-        let target = node.downcast::<OverlayFile>()?.ensure_upper()?;
-        let linked = self.materialize_upper_dir()?.link(name, &target)?;
-        self.build_entry(name, Some(linked), None)
-    }
-
-    /// Unlink a visible upper entry and create a whiteout when a lower entry
-    /// with the same name exists.
-    fn unlink(&self, name: &str, _is_dir: bool) -> VfsResult<()> {
-        if let Some(upper) = self.lookup_visible_upper_child(name)?
-            && let Some(upper_dir) = self.existing_upper_dir()
-        {
-            upper_dir.unlink(name, upper.is_dir())?;
-        }
-        if lookup_lower(&self.lower_dirs, name)?.is_some() {
-            create_whiteout(&self.materialize_upper_dir()?, name)?;
-            return Ok(());
-        }
-        Ok(())
-    }
-
-    /// Rename overlay entries with conservative lower-backed directory rules.
-    ///
-    /// Lower-backed files are copied up before rename. Lower-backed
-    /// directories are rejected because full redirect_dir/index semantics are
-    /// not implemented.
-    fn rename(
-        &self,
-        src_name: &str,
-        dst_dir: &DirNode,
-        dst_name: &str,
-        options: RenameOptions,
-    ) -> VfsResult<()> {
-        if options.exchange() || options.whiteout() {
-            return Err(VfsError::OperationNotSupported);
-        }
-        let dst = dst_dir.downcast::<Self>()?;
-        if options.no_replace() {
-            match dst.lookup(axfs_ng_vfs::path::ValidatedName::parse(dst_name)?) {
-                Ok(_) => return Err(VfsError::AlreadyExists),
-                Err(VfsError::NotFound) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        let src = match self.lookup_visible_upper_child(src_name)? {
-            Some(upper) => upper,
-            None => {
-                let lower = lookup_lower(&self.lower_dirs, src_name)?.ok_or(VfsError::NotFound)?;
-                if lower.is_dir() {
-                    return Err(VfsError::CrossesDevices);
-                }
-                ensure_upper_from_lower(&self.fs, &self.materialize_upper_dir()?, &lower, src_name)?
-            }
-        };
-        dst.remove_existing_whiteout(dst_name)?;
-        self.materialize_upper_dir()?.rename_with_options(
-            src_name,
-            &dst.materialize_upper_dir()?,
-            dst_name,
-            options,
-        )?;
-        if lookup_lower(&self.lower_dirs, src_name)?.is_some() {
-            create_whiteout(&self.materialize_upper_dir()?, src_name)?;
-        }
-        if src.is_dir()
-            && let Some(moved) = dst.lookup_visible_upper_child(dst_name)?
-        {
-            mark_opaque(&moved)?;
-        }
-        Ok(())
-    }
-}
-
-struct OverlayFile {
-    fs: Arc<OverlayFs>,
-    /// Materialized upper parent directory, if one exists.
-    upper_dir: Mutex<Option<Location>>,
-    /// Parent path from overlay root, used to materialize the upper parent.
-    parent_path: Vec<String>,
-    name: String,
-    /// Upper file captured when the entry was built.
-    upper: Option<Location>,
-    /// Lower file captured when the entry was built.
-    lower: Option<Location>,
-}
-
-impl OverlayFile {
-    fn existing_upper_dir(&self) -> Option<Location> {
-        self.upper_dir.lock().clone()
-    }
-
-    /// Ensure the parent directory for this file exists in upper.
-    fn materialize_upper_dir(&self) -> VfsResult<Location> {
-        if let Some(upper_dir) = self.existing_upper_dir() {
-            return Ok(upper_dir);
-        }
-
-        let mut upper_dir = self
-            .fs
-            .upper_dir
-            .clone()
-            .ok_or(VfsError::ReadOnlyFilesystem)?;
-        let mut lower_dirs = self.fs.lower_dirs.clone();
-        for name in &self.parent_path {
-            if let Some(existing) = lookup_visible_upper(&upper_dir, name)? {
-                existing.check_is_dir()?;
-                upper_dir = existing;
-            } else {
-                let lower = lookup_lower(&lower_dirs, name)?.ok_or(VfsError::NotFound)?;
-                lower.check_is_dir()?;
-                upper_dir = copy_entry(&self.fs, &lower, &upper_dir, name)?;
-            }
-            lower_dirs = OverlayDir::lower_dirs_for_child_in(&lower_dirs, name);
-        }
-
-        *self.upper_dir.lock() = Some(upper_dir.clone());
-        Ok(upper_dir)
-    }
-
-    /// Return the currently visible backing file.
-    fn current(&self) -> VfsResult<Location> {
-        if let Some(upper_dir) = self.existing_upper_dir()
-            && let Some(upper) = lookup_visible_upper(&upper_dir, &self.name)?
-        {
-            return Ok(upper);
-        }
-        self.lower.clone().ok_or(VfsError::NotFound)
-    }
-
-    /// Ensure this file has a writable upper backing file.
-    fn ensure_upper(&self) -> VfsResult<Location> {
-        if let Some(upper_dir) = self.existing_upper_dir()
-            && let Some(upper) = lookup_visible_upper(&upper_dir, &self.name)?
-        {
-            return Ok(upper);
-        }
-        let lower = self.lower.as_ref().ok_or(VfsError::NotFound)?;
-        ensure_upper_from_lower(&self.fs, &self.materialize_upper_dir()?, lower, &self.name)
-    }
-}
-
-impl NodeOps for OverlayFile {
-    fn inode(&self) -> u64 {
-        self.upper
-            .as_ref()
-            .or(self.lower.as_ref())
-            .map_or(0, Location::inode)
-    }
-
-    fn metadata(&self) -> VfsResult<Metadata> {
-        self.current()?.metadata()
-    }
-
-    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
-        self.ensure_upper()?.update_metadata(update)
-    }
-
-    fn filesystem(&self) -> &dyn FilesystemOps {
-        self.fs.as_ref()
-    }
-
-    fn sync(&self, data_only: bool) -> VfsResult<()> {
-        self.current()?.sync(data_only)
-    }
-
-    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-        self
-    }
-
-    fn flags(&self) -> NodeFlags {
-        self.current().map_or(NodeFlags::NON_CACHEABLE, |loc| {
-            (loc.flags() & !NodeFlags::ALWAYS_CACHE) | NodeFlags::NON_CACHEABLE
-        })
-    }
-    fn xattr_ops(&self) -> Option<&dyn XattrOps> {
-        Some(self)
-    }
-}
-
-impl XattrOps for OverlayFile {
-    fn get_xattr(&self, name: &[u8]) -> VfsResult<Vec<u8>> {
-        self.current()?.get_xattr(name)
-    }
-
-    fn list_xattrs(&self) -> VfsResult<Vec<Vec<u8>>> {
-        self.current()?.list_xattrs()
-    }
-
-    fn set_xattr(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> VfsResult<()> {
-        self.ensure_upper()?.set_xattr(name, value, mode)
-    }
-
-    fn remove_xattr(&self, name: &[u8]) -> VfsResult<()> {
-        self.current()?.get_xattr(name)?;
-        self.ensure_upper()?.remove_xattr(name)
-    }
-}
-
-impl axfs_ng_vfs::SymlinkOps for OverlayFile {
-    fn read_link(&self) -> VfsResult<String> {
-        self.current()?.read_link()
-    }
-}
-
-impl RegularFileOps for OverlayFile {
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        open_read(self.current()?)?.read_at(buf, offset)
-    }
-
-    fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        open_write(self.ensure_upper()?)?.write_at(buf, offset)
-    }
-
-    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
-        let upper = self.ensure_upper()?;
-        let len = upper.len()?;
-        open_write(upper)?
-            .write_at(buf, len)
-            .map(|written| (written, len + written as u64))
-    }
-
-    fn set_len(&self, len: u64) -> VfsResult<()> {
-        open_write(self.ensure_upper()?)?.backend()?.set_len(len)
-    }
-
-    fn operate_range(&self, offset: u64, len: u64, operation: FileRangeOperation) -> VfsResult<()> {
-        open_write(self.ensure_upper()?)?
-            .backend()?
-            .operate_range(offset, len, operation)
-    }
-
-    fn map_extents(
-        &self,
-        offset: u64,
-        len: u64,
-        target: axfs_ng_vfs::FileExtentTarget,
-        extent_limit: usize,
-    ) -> VfsResult<axfs_ng_vfs::FileExtentMap> {
-        self.current()?
-            .entry()
-            .as_file()?
-            .map_extents(offset, len, target, extent_limit)
-    }
-}
+#[cfg(all(test, feature = "host-test"))]
+pub(crate) use tests::assert_copy_up_after_publish_failure;
+#[cfg(all(test, feature = "host-test"))]
+mod tests;

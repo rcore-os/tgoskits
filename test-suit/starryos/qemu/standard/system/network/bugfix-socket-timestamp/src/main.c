@@ -161,7 +161,14 @@ static void test_timestamp_delivery(void)
     clock_gettime(CLOCK_REALTIME, &before_send);
     send_byte(sockets[0], 'A', "send timestamped datagram");
     clock_gettime(CLOCK_REALTIME, &after_send);
-    usleep(100000);
+    int64_t send_end_us = timespec_to_micros(after_send);
+    for (int wait_iter = 0; wait_iter < 200; wait_iter++) {
+        clock_gettime(CLOCK_REALTIME, &before_recv);
+        if (timespec_to_micros(before_recv) - send_end_us >= 60000) {
+            break;
+        }
+        usleep(10000);
+    }
     clock_gettime(CLOCK_REALTIME, &before_recv);
 
     struct timestamp_result result;

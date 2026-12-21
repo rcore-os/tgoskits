@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use ostool::{
-    board::{BoardRunRequest, RunBoardOptions, config::BoardRunConfig},
+    board::{RunBoardOptions, config::BoardRunConfig},
     build::config::Cargo,
 };
 
 use crate::context::{
     AppContext, RequestEnvironment, ResolvedStarryRequest, SnapshotPersistence, StarryCliArgs,
-    board_run_request,
+    board_run_request, new_board_run_request,
 };
 
 pub(crate) mod apk;
@@ -137,6 +137,13 @@ impl Starry {
     fn config(&mut self, args: ArgsConfig) -> anyhow::Result<()> {
         match args.command {
             ConfigCommand::Ls => {
+                if std::env::var_os("TG_CATALOG_JSON").is_some() {
+                    let presets=config::presets::PRESETS.iter().map(|p|serde_json::json!({
+                        "name": p.name,"board":p.common.board.id,"target":p.common.board.target
+                    })).collect::<Vec<_>>();
+                    println!("{}", serde_json::to_string(&presets)?);
+                    return Ok(());
+                }
                 for preset in config::presets::PRESETS {
                     println!(
                         "{}\t{}\t{}",
@@ -334,11 +341,14 @@ impl Starry {
         mut qemu: ostool::run::qemu::QemuConfig,
     ) -> anyhow::Result<()> {
         let output = self.build_artifact(request, cargo.clone()).await?;
-        crate::execution::qemu::append_backtrace_map(
-            &mut qemu,
+        let symbol_initramfs = crate::execution::qemu::prepare_qemu_initramfs_with_symbols(
+            &qemu,
             &output.elf_path().with_extension("axbt"),
             &request.target,
         )?;
+        if let Some(archive) = &symbol_initramfs {
+            qemu.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+        }
         self.app.run_qemu(&cargo, qemu).await
     }
 
@@ -353,10 +363,13 @@ impl Starry {
             None => self.app.ensure_uboot_config_for_cargo(&cargo).await?,
         };
         let output = self.build_artifact(request, cargo).await?;
-        crate::execution::qemu::append_backtrace_map_to_initramfs(
-            &mut uboot.boot.initramfs,
+        let symbol_initramfs = crate::execution::qemu::prepare_initramfs_with_symbols(
+            uboot.boot.initramfs.as_deref().map(Path::new),
             &output.elf_path().with_extension("axbt"),
         )?;
+        if let Some(archive) = &symbol_initramfs {
+            uboot.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+        }
         self.app.run_prepared_uboot(uboot).await
     }
 
@@ -371,17 +384,20 @@ impl Starry {
     ) -> anyhow::Result<()> {
         let _boot_entropy = boot_entropy::prepare_for_secure_wifi(&mut board_config)?;
         let output = self.build_artifact(request, cargo.clone()).await?;
-        crate::execution::qemu::append_backtrace_map_to_initramfs(
-            &mut board_config.boot.initramfs,
+        let symbol_initramfs = crate::execution::qemu::prepare_initramfs_with_symbols(
+            board_config.boot.initramfs.as_deref().map(Path::new),
             &output.elf_path().with_extension("axbt"),
         )?;
+        if let Some(archive) = &symbol_initramfs {
+            board_config.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+        }
         let board_request = match session_assets {
             Some(assets) => {
                 println!(
                     "[axbuild] board session upload root: {}",
                     assets.root.display()
                 );
-                BoardRunRequest::new(board_config, options)
+                new_board_run_request(board_config, options)
                     .with_session_files(&assets.root, &assets.relative_paths)?
             }
             None => board_run_request(&board_config_path, board_config, options)?,

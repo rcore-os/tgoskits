@@ -1,23 +1,32 @@
 use crate::io;
 
+/// Errors reported by block controllers, queues, and requests.
 #[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
 pub enum BlkError {
+    /// The requested operation or flag is not supported.
     #[error("operation not supported")]
     NotSupported,
+    /// The operation made no progress and should be retried.
     #[error("operation should be retried")]
     Retry,
+    /// Insufficient memory or DMA resources were available.
     #[error("insufficient memory")]
     NoMemory,
+    /// The logical block range starting at this LBA is invalid or out of bounds.
     #[error("invalid block index: {0}")]
-    InvalidBlockIndex(u64),
+    InvalidBlockIndex(#[doc = "Starting logical block address of the invalid range."] u64),
+    /// The request shape, operation, or flags are invalid.
     #[error("invalid block request")]
     InvalidRequest,
+    /// The block operation did not complete before its deadline.
     #[error("block I/O timed out")]
     TimedOut,
+    /// The underlying block I/O operation failed.
     #[error("block I/O error")]
     Io,
+    /// A driver-specific static error description.
     #[error("{0}")]
-    Other(&'static str),
+    Other(#[doc = "Static error description supplied by the driver."] &'static str),
 }
 
 impl From<BlkError> for io::ErrorKind {

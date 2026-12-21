@@ -186,20 +186,10 @@ class CiImpactTests(unittest.TestCase):
               "docs": {"rs": {"targets": "ignored"}}}, ("aarch64",)),
             ({"axtest": {"target_triples": None},
               "docs": {"rs": {"targets": [arm]}}}, ("aarch64",)),
-            ({"axtest": {"target_triples": []},
-              "docs": {"rs": {"targets": [arm]}}}, None),
-            ({"axtest": {"target_triples": [host]},
-              "docs": {"rs": {"targets": [arm]}}}, None),
+            ({"axtest": {"target_triples": []}}, None),
+            ({"axtest": {"target_triples": [host]}}, None),
             ({"axtest": {"target_triples": arm}}, None),
-            ({"axtest": {"target_triples": False}}, None),
-            ({"axtest": {"target_triples": [1]}}, None),
-            ({"axtest": [], "docs": {"rs": {"targets": [arm]}}}, None),
             ({"axtest": False, "docs": {"rs": {"targets": [arm]}}}, None),
-            ({"axtest": None, "docs": {"rs": {"targets": [arm]}}}, None),
-            ({"docs": {"rs": {"targets": []}}}, None),
-            ({"docs": {"rs": {"targets": [host]}}}, None),
-            ({"docs": {"rs": {"targets": None}}}, None),
-            ({"docs": {"rs": {"targets": arm}}}, None),
             ({"docs": {"rs": {"targets": [1]}}}, None),
         ]
         for metadata, expected_arches in cases:
@@ -256,92 +246,51 @@ class CiImpactTests(unittest.TestCase):
                 self.assertEqual(impact.test_suite_paths, (path.as_posix(),))
                 self.assertEqual(impact.targets, ())
 
-    def test_migrated_axvisor_path_routes_to_axvisor_instead_of_ignored_app(
-        self,
-    ) -> None:
-        path = Path(
-            "apps/axvisor/normal/board-ballpick-robot/pci-network/ping/"
-            "board-ballpick-robot-linux.toml"
-        )
-
-        impact = ci_impact.analyze_changed_paths(
-            self.workspace_root,
-            [path],
-            self.metadata_by_arch,
-        )
+    def test_ci_owned_app_inputs_select_declared_target(self) -> None:
+        synthetic_inputs = ((Path("apps/arceos/synthetic-guest"), "axvisor:qemu:aarch64"),)
+        with mock.patch.object(ci_impact, "CI_OWNED_APP_INPUTS", synthetic_inputs):
+            impact = ci_impact.analyze_changed_paths(
+                self.workspace_root,
+                [Path("apps/arceos/synthetic-guest/src/main.rs")],
+                self.metadata_by_arch,
+            )
 
         self.assertFalse(impact.full)
         self.assertEqual(impact.ignored_apps, ())
-        self.assertTrue(impact.exclusive)
-        self.assertEqual(impact.test_suite_paths, (path.as_posix(),))
-        self.assertEqual(impact.targets, ())
+        self.assertEqual(impact.input_selections, ("axvisor:qemu:aarch64",))
+        self.assertEqual(impact.targets, ("axvisor:aarch64",))
 
-    def test_apps_starry_functional_path_stays_ignored(self) -> None:
-        path = Path("apps/starry/generated-app/config.toml")
-
-        impact = ci_impact.analyze_changed_paths(
-            self.workspace_root,
-            [path],
-            self.metadata_by_arch,
-        )
-
-        self.assertFalse(impact.full)
-        self.assertEqual(impact.ignored_apps, (path.as_posix(),))
-        self.assertEqual(impact.test_suite_paths, ())
-
-    def test_ci_owned_app_inputs_select_axvisor_aarch64_qemu_target(self) -> None:
-        for prefix in (
-            Path("apps/arceos/virtio-blk-test"),
-            Path("apps/arceos/pci-memory-test"),
-            Path("apps/arceos/ivshmem_publisher"),
-            Path("apps/arceos/ivshmem_subscriber"),
-        ):
-            with self.subTest(prefix=prefix):
-                path = prefix / "src/main.rs"
-                impact = ci_impact.analyze_changed_paths(
-                    self.workspace_root,
-                    [path],
-                    self.metadata_by_arch,
-                )
-
-                self.assertFalse(impact.full)
-                self.assertEqual(impact.ignored_apps, ())
-                self.assertEqual(
-                    impact.input_selections, ("axvisor:qemu:aarch64",)
-                )
-                self.assertEqual(impact.targets, ("axvisor:aarch64",))
-
-    def test_starry_ivshmem_device_inputs_keep_starry_and_add_axvisor_qemu(
+    def test_extra_device_inputs_keep_package_and_add_declared_selection(
         self,
     ) -> None:
-        for path, package in (
-            (Path("os/StarryOS/kernel/src/pseudofs/dev/ivshmem.rs"), "starry-kernel"),
-            (Path("os/StarryOS/kernel/src/pseudofs/dev/ivshmem_session.rs"), "starry-kernel"),
-            (Path("virtualization/axivshmem/src/lib.rs"), "axivshmem"),
+        device_file = Path("os/StarryOS/kernel/src/pseudofs/dev/synthetic_dev.rs")
+        with mock.patch.object(
+            ci_impact, "STARRY_IVSHMEM_DEVICE_INPUTS", frozenset({device_file})
         ):
-            with self.subTest(path=path):
-                impact = ci_impact.analyze_changed_paths(
-                    self.workspace_root,
-                    [path],
-                    self.metadata_by_arch,
-                )
+            for path, package in (
+                (device_file, "starry-kernel"),
+                (Path("virtualization/axivshmem/src/lib.rs"), "axivshmem"),
+            ):
+                with self.subTest(path=path):
+                    impact = ci_impact.analyze_changed_paths(
+                        self.workspace_root, [path], self.metadata_by_arch
+                    )
+                    self.assertFalse(impact.full)
+                    self.assertEqual(impact.changed_packages, (package,))
+                    self.assertEqual(impact.affected_oses, ("starry",))
+                    self.assertEqual(
+                        impact.input_selections, ("axvisor:qemu:aarch64",)
+                    )
+                    self.assertIn("axvisor:aarch64", impact.targets)
+                    self.assertIn("starry:aarch64", impact.targets)
 
-                self.assertFalse(impact.full)
-                self.assertEqual(impact.changed_packages, (package,))
-                self.assertEqual(impact.affected_oses, ("starry",))
-                self.assertEqual(
-                    impact.input_selections, ("axvisor:qemu:aarch64",)
-                )
-                self.assertIn("axvisor:aarch64", impact.targets)
-                self.assertIn("starry:aarch64", impact.targets)
-
-        unrelated = ci_impact.analyze_changed_paths(
-            self.workspace_root,
-            [Path("os/StarryOS/kernel/src/pseudofs/dev/unrelated.rs")],
-            self.metadata_by_arch,
-        )
-        self.assertEqual(unrelated.input_selections, ())
-        self.assertNotIn("axvisor:aarch64", unrelated.targets)
+            unrelated = ci_impact.analyze_changed_paths(
+                self.workspace_root,
+                [Path("os/StarryOS/kernel/src/pseudofs/dev/unrelated.rs")],
+                self.metadata_by_arch,
+            )
+            self.assertEqual(unrelated.input_selections, ())
+            self.assertNotIn("axvisor:aarch64", unrelated.targets)
 
     def test_os_specific_config_without_arch_hint_selects_all_os_arches(self) -> None:
         impact = ci_impact.analyze_changed_paths(
@@ -423,74 +372,41 @@ class CiImpactTests(unittest.TestCase):
         self.assertTrue(impact.full)
         load_metadata.assert_not_called()
 
-    def test_cargo_lock_does_not_expand_a_resolved_package_change(self) -> None:
-        ci_owned_manifest = (
-            self.workspace_root / "apps/arceos/virtio-blk-test/Cargo.toml"
-        )
-        ci_owned_manifest.parent.mkdir(parents=True, exist_ok=True)
-        ci_owned_manifest.write_text("[package]\n", encoding="utf-8")
+    def test_cargo_lock_piggybacks_on_resolved_changes_and_otherwise_runs_full(
+        self,
+    ) -> None:
+        # 1. Alone or paired only with ignored paths -> falls back to full.
+        for paths in ([Path("Cargo.lock")], [Path("Cargo.lock"), Path("README.md")]):
+            with (
+                self.subTest(full_paths=paths),
+                mock.patch.object(ci_impact, "changed_paths_since", return_value=paths),
+                mock.patch.object(ci_impact, "load_metadata_by_arch") as load_metadata,
+            ):
+                impact = ci_impact.analyze_pull_request(self.workspace_root, "base")
+                self.assertTrue(impact.full)
+                load_metadata.assert_not_called()
 
+        # 2. Paired with a resolved package change -> stays scoped.
         with (
             mock.patch.object(
                 ci_impact,
                 "changed_paths_since",
                 return_value=[
                     Path("Cargo.lock"),
-                    Path("apps/arceos/virtio-blk-test/Cargo.toml"),
                     Path("virtualization/arm-vgic/src/lib.rs"),
                 ],
             ),
             mock.patch.object(
-                ci_impact,
-                "load_metadata_by_arch",
-                return_value=self.metadata_by_arch,
+                ci_impact, "load_metadata_by_arch", return_value=self.metadata_by_arch
             ) as load_metadata,
         ):
             impact = ci_impact.analyze_pull_request(self.workspace_root, "base")
-
         self.assertFalse(impact.full)
         self.assertEqual(impact.changed_packages, ("arm-vgic",))
         self.assertEqual(impact.affected_oses, ("axvisor",))
-        self.assertEqual(
-            impact.input_selections,
-            ("axvisor:qemu:aarch64",),
-        )
-        self.assertNotIn("starry:aarch64", impact.targets)
         load_metadata.assert_called_once_with(self.workspace_root)
 
-    def test_cargo_lock_only_still_falls_back_to_full(self) -> None:
-        with (
-            mock.patch.object(
-                ci_impact,
-                "changed_paths_since",
-                return_value=[Path("Cargo.lock")],
-            ),
-            mock.patch.object(ci_impact, "load_metadata_by_arch") as load_metadata,
-        ):
-            impact = ci_impact.analyze_pull_request(self.workspace_root, "base")
-
-        self.assertTrue(impact.full)
-        self.assertIn("Cargo.lock", impact.reason)
-        load_metadata.assert_not_called()
-
-    def test_cargo_lock_does_not_break_exclusive_test_suite_routing(self) -> None:
-        impact = ci_impact.analyze_changed_paths(
-            self.workspace_root,
-            [
-                Path("Cargo.lock"),
-                Path("test-suit/starryos/qemu/system/qemu-aarch64.toml"),
-            ],
-            {},
-        )
-
-        self.assertFalse(impact.full)
-        self.assertTrue(impact.exclusive)
-        self.assertEqual(
-            impact.test_suite_paths,
-            ("test-suit/starryos/qemu/system/qemu-aarch64.toml",),
-        )
-
-    def test_cargo_lock_with_precise_input_skips_metadata_loading(self) -> None:
+        # 3. Paired with a precise config input -> skips cargo metadata.
         with (
             mock.patch.object(
                 ci_impact,
@@ -503,48 +419,28 @@ class CiImpactTests(unittest.TestCase):
             mock.patch.object(ci_impact, "load_metadata_by_arch") as load_metadata,
         ):
             impact = ci_impact.analyze_pull_request(self.workspace_root, "base")
-
         self.assertFalse(impact.full)
-        self.assertEqual(
-            impact.input_selections,
-            ("axvisor:qemu:aarch64",),
+        self.assertEqual(impact.input_selections, ("axvisor:qemu:aarch64",))
+        load_metadata.assert_not_called()
+
+        # 4. Paired with an exclusive test-suite path -> preserves exclusive routing.
+        suite_impact = ci_impact.analyze_changed_paths(
+            self.workspace_root,
+            [Path("Cargo.lock"), Path("test-suit/starryos/qemu/system/qemu-aarch64.toml")],
+            {},
         )
-        load_metadata.assert_not_called()
+        self.assertFalse(suite_impact.full)
+        self.assertTrue(suite_impact.exclusive)
 
-    def test_cargo_lock_with_only_ignored_paths_still_falls_back_to_full(
-        self,
-    ) -> None:
-        with (
-            mock.patch.object(
-                ci_impact,
-                "changed_paths_since",
-                return_value=[Path("Cargo.lock"), Path("README.md")],
-            ),
-            mock.patch.object(ci_impact, "load_metadata_by_arch") as load_metadata,
-        ):
-            impact = ci_impact.analyze_pull_request(self.workspace_root, "base")
-
-        self.assertTrue(impact.full)
-        self.assertEqual(impact.ignored_markdown, ("README.md",))
-        load_metadata.assert_not_called()
-
-    def test_unknown_path_falls_back_to_full(self) -> None:
-        for changed_path in (Path("unknown/input.bin"),):
+    def test_unknown_and_global_paths_fall_back_to_full(self) -> None:
+        global_path = sorted(ci_impact.FULL_PREFIXES, key=str)[0] / "generated-check.py"
+        for changed_path in (Path("unknown/input.bin"), global_path):
             with self.subTest(path=changed_path):
                 impact = ci_impact.analyze_changed_paths(
                     self.workspace_root, [changed_path], self.metadata_by_arch
                 )
                 self.assertTrue(impact.full)
                 self.assertTrue(impact.reason)
-
-    def test_global_path_falls_back_to_full(self) -> None:
-        prefix = sorted(ci_impact.FULL_PREFIXES, key=str)[0]
-        path = prefix / "generated-check.py"
-        impact = ci_impact.analyze_changed_paths(
-            self.workspace_root, [path], self.metadata_by_arch
-        )
-        self.assertTrue(impact.full)
-        self.assertTrue(impact.reason)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,9 @@
+//! USB Video Class (UVC) camera driver for TGOSKits.
+//!
+//! This crate parses UVC descriptors, negotiates streaming controls, assembles
+//! isochronous frames into V4L2 buffers, and exposes OS adapter traits for USB
+//! control and endpoint transfers.
+
 #![no_std]
 #[cfg(test)]
 extern crate std;
@@ -43,14 +49,33 @@ pub(crate) mod v4l2_impl;
 
 /// USB device handle for control and ISO transfers.
 pub trait UvcHandle: Send + Sync + 'static {
+    /// Claims USB `interface` and selects alternate setting `alternate`.
+    ///
+    /// Returns a `USBError` if the device is unavailable or the interface
+    /// cannot be claimed or configured.
     fn claim_interface(&self, interface: u8, alternate: u8) -> Result<(), USBError>;
 
+    /// Releases a previously claimed USB `interface`.
+    ///
+    /// Returns a `USBError` if the underlying USB request fails.
     fn release_interface(&self, interface: u8) -> Result<(), USBError>;
 
+    /// Executes the USB control IN request described by `param`.
+    ///
+    /// Received bytes are written into `data`, and the number of bytes
+    /// transferred is returned. Returns a `USBError` if the transfer fails.
     fn control_in(&self, param: ControlSetup, data: &mut [u8]) -> Result<usize, USBError>;
 
+    /// Executes the USB control OUT request described by `param` with `data`.
+    ///
+    /// Returns a `USBError` if the transfer fails.
     fn control_out(&self, param: ControlSetup, data: &[u8]) -> Result<(), USBError>;
 
+    /// Submits `request` to USB `endpoint` and returns its completion handle.
+    ///
+    /// Buffers referenced by `request` must remain valid and are not accessed
+    /// by the caller until the returned handle is completed or cancelled.
+    /// Returns a `USBError` if submission fails.
     fn submit_endpoint_transfer(
         &self,
         endpoint: u8,
@@ -60,6 +85,10 @@ pub trait UvcHandle: Send + Sync + 'static {
 
 /// Runtime capability supplied by the operating system adapter.
 pub trait UvcRuntime: Send + Sync + 'static {
+    /// Schedules `future` as an asynchronous stream worker.
+    ///
+    /// Returns a join handle for stopping and reaping the worker, or a
+    /// `USBError` if the runtime cannot schedule it.
     fn spawn(
         &self,
         future: Pin<Box<dyn Future<Output = ()> + Send>>,
@@ -68,6 +97,7 @@ pub trait UvcRuntime: Send + Sync + 'static {
 
 /// Join handle for one UVC stream worker.
 pub trait UvcWorker: Send {
+    /// Waits for the streaming worker to finish and releases its resources.
     fn join(self: Box<Self>);
 }
 
@@ -257,6 +287,11 @@ pub(crate) struct NegotiatedFormat {
     pub alt_index: usize,
 }
 
+/// A UVC camera device bound to a USB handle and V4L2 buffer allocator.
+///
+/// The device owns parsed format and alternate-setting tables, negotiated
+/// stream state, V4L2 controls, a buffer pool, and the active isochronous
+/// stream worker.
 pub struct UvcDevice<H: UvcHandle, M: VbMemOps + 'static> {
     handle: Arc<H>,
     runtime: Arc<dyn UvcRuntime>,
@@ -279,6 +314,7 @@ pub struct UvcDevice<H: UvcHandle, M: VbMemOps + 'static> {
 }
 
 impl<H: UvcHandle, M: VbMemOps + 'static> UvcDevice<H, M> {
+    /// Returns `true` when `blob` contains a valid UVC descriptor set.
     pub fn check(blob: &[u8]) -> bool {
         parse_uvc_device(blob).is_ok()
     }

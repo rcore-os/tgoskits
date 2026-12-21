@@ -12,6 +12,9 @@ pub(crate) struct StdTestArgs {
     /// Run std tests only for workspace packages affected since the git ref
     #[arg(long, value_name = "REF")]
     pub(crate) since: Option<String>,
+    /// Fall back to the full std test whitelist when `--since` is empty or unavailable
+    #[arg(long)]
+    pub(crate) fallback_full: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -242,16 +245,23 @@ pub(crate) fn run_std_test_command(args: &StdTestArgs) -> anyhow::Result<()> {
     let packages = match args.since.as_deref() {
         None => all_packages,
         Some(since) => {
-            let workspace_packages = workspace_packages(&metadata);
-            let selection = crate::support::git::select_incremental_packages(
-                &workspace_root,
-                &metadata,
-                &workspace_packages,
-                since,
-            )
-            .unwrap_or_else(|error| IncrementalPackageSelection::Full {
-                reason: format!("incremental std test selection failed: {error:#}"),
-            });
+            let since = since.trim();
+            let selection = if since.is_empty() && args.fallback_full {
+                IncrementalPackageSelection::Full {
+                    reason: "incremental base ref is empty".to_string(),
+                }
+            } else {
+                let workspace_packages = workspace_packages(&metadata);
+                crate::support::git::select_incremental_packages(
+                    &workspace_root,
+                    &metadata,
+                    &workspace_packages,
+                    since,
+                )
+                .unwrap_or_else(|error| IncrementalPackageSelection::Full {
+                    reason: format!("incremental std test selection failed: {error:#}"),
+                })
+            };
             match &selection {
                 IncrementalPackageSelection::Packages { changed, affected } => println!(
                     "incremental std tests since {since}: changed [{}], affected [{}]",
@@ -424,6 +434,7 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "ax-input"
         | "ax-ipi"
         | "ax-log"
+        | "ax-task"
         | "ax-runtime"
         | "ax-api"
         | "ax-posix-api"
@@ -512,7 +523,7 @@ impl CargoRunner for ProcessCargoRunner {
     }
 }
 
-fn count_test_cases(output: &[u8]) -> usize {
+pub(crate) fn count_test_cases(output: &[u8]) -> usize {
     String::from_utf8_lossy(output)
         .lines()
         .filter_map(|line| {

@@ -1,0 +1,60 @@
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/reboot.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#if !defined(__riscv) || __riscv_xlen != 64
+#error "The nested init must run on RISC-V64"
+#endif
+
+static int check_boot(int argc, char **argv)
+{
+    char data[64];
+    struct utsname uts;
+    if (getpid() != 1 || argc != 2 || uname(&uts) ||
+        strcmp(uts.machine, "riscv64") || strlen(argv[1]) != 32)
+        return 1;
+
+    int fd = open("/boot-id", O_RDONLY);
+    if (fd < 0 || read(fd, data, sizeof(data)) != 32 ||
+        close(fd) || memcmp(data, argv[1], 32))
+        return 2;
+
+    pid_t pid = fork();
+    if (pid < 0)
+        return 3;
+    if (pid == 0) {
+        int out = open("/tmp/inner-result", O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (out < 0 || write(out, argv[1], 32) != 32 || close(out))
+            _exit(1);
+        _exit(42);
+    }
+    int status;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 42)
+        return 4;
+    fd = open("/tmp/inner-result", O_RDONLY);
+    if (fd < 0 || read(fd, data, sizeof(data)) != 32 ||
+        close(fd) || memcmp(data, argv[1], 32) || unlink("/tmp/inner-result"))
+        return 5;
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    puts("NESTED_INIT_STARTED");
+    fflush(stdout);
+    int rc = check_boot(argc, argv);
+    if (rc)
+        printf("NESTED_INIT_FAILED step=%d\n", rc);
+    else
+        printf("NESTED_INIT_OK arch=riscv64 pid=1 child=42 boot=%s\n", argv[1]);
+    fflush(stdout);
+    reboot(RB_POWER_OFF);
+    perror("NESTED_INIT_FAILED poweroff");
+    return 1;
+}

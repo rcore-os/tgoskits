@@ -4,23 +4,30 @@ use mmio_api::{MapError, Mmio, MmioAddr, MmioOp, MmioRaw};
 
 use crate::KlibError;
 
+/// MMIO operation provider that maps device ranges through [`crate::Klib`].
 pub struct KlibMmio;
 
 static MMIO: KlibMmio = KlibMmio;
 
+/// Returns the shared MMIO operation provider.
 pub fn op() -> &'static KlibMmio {
     &MMIO
 }
 
+/// Initializes the global `mmio_api` provider with [`op`].
 pub fn init_global() {
     mmio_api::init(op());
 }
 
+/// Initializes the global provider and maps `size` bytes at `addr` as MMIO.
+///
+/// Returns an error for a zero length or when the platform cannot map the range.
 pub fn ioremap(addr: MmioAddr, size: usize) -> Result<Mmio, MapError> {
     init_global();
     mmio_api::ioremap(addr, size)
 }
 
+/// Maps `size` bytes at `addr` as raw MMIO without initializing the global provider.
 pub fn ioremap_raw(addr: MmioAddr, size: usize) -> Result<MmioRaw, MapError> {
     op().ioremap(addr, size)
 }

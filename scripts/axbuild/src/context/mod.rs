@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
@@ -64,6 +64,8 @@ pub(crate) enum SnapshotPersistence {
 }
 
 const NO_SNAPSHOT_ENV: &str = "AXBUILD_NO_SNAPSHOT";
+
+const DEFAULT_BOARD_WAIT: Duration = Duration::from_secs(30 * 60);
 
 impl SnapshotPersistence {
     pub(crate) fn should_store(self) -> bool {
@@ -213,11 +215,14 @@ impl AppContext {
         let output = self.build(cargo.clone(), build_config_path).await?;
         self.prepare_elf_artifact(output.elf_path().to_path_buf(), qemu.to_bin)
             .await?;
-        crate::execution::qemu::append_backtrace_map(
-            &mut qemu,
+        let symbol_initramfs = crate::execution::qemu::prepare_qemu_initramfs_with_symbols(
+            &qemu,
             &output.elf_path().with_extension("axbt"),
             &cargo.target,
         )?;
+        if let Some(archive) = &symbol_initramfs {
+            qemu.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+        }
         let result = self.run_qemu(&cargo, qemu).await;
         if result.is_ok() {
             stage.done();
@@ -236,6 +241,44 @@ impl AppContext {
         let result = self
             .run_qemu_captured(cargo, qemu, success_output.clone())
             .await;
+        let result = crate::support::qemu_success::verify_qemu_success_contract(
+            result,
+            success_output.as_ref(),
+        );
+        if result.is_ok() {
+            stage.done();
+        }
+        result
+    }
+
+    /// Runs a QEMU configuration that supplies its own `-kernel` argument
+    /// (for example a Linux image that kexecs into a built guest) while still
+    /// using the managed QEMU service for timeouts and serial checks.
+    pub(crate) async fn run_qemu_external_kernel(
+        &mut self,
+        cargo: &Cargo,
+        arch: &str,
+        qemu: QemuConfig,
+    ) -> anyhow::Result<()> {
+        let success_regex = crate::support::qemu_success::configured_success_regex(&qemu);
+        let success_output =
+            crate::support::qemu_success::capture_required_success_output(&success_regex);
+        let stage = StageLog::start(format!(
+            "qemu run external-kernel package={} target={}",
+            cargo.package, cargo.target
+        ));
+        let _path_guard = self.scoped_qemu_path(cargo)?;
+        let output_capture = success_output
+            .as_ref()
+            .map(|output| {
+                crate::support::qemu_output_capture::QemuOutputCaptureGuard::install(Some(
+                    output.clone(),
+                ))
+            })
+            .transpose()
+            .context("failed to install QEMU output capture")?;
+        let result = external_qemu::run(self.workspace_root(), arch, qemu).await;
+        drop(output_capture);
         let result = crate::support::qemu_success::verify_qemu_success_contract(
             result,
             success_output.as_ref(),
@@ -386,10 +429,13 @@ impl AppContext {
         ));
         let mut uboot = uboot.take().unwrap_or_default();
         let output = self.build(cargo.clone(), build_config_path).await?;
-        crate::execution::qemu::append_backtrace_map_to_initramfs(
-            &mut uboot.boot.initramfs,
+        let symbol_initramfs = crate::execution::qemu::prepare_initramfs_with_symbols(
+            uboot.boot.initramfs.as_deref().map(Path::new),
             &output.elf_path().with_extension("axbt"),
         )?;
+        if let Some(archive) = &symbol_initramfs {
+            uboot.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+        }
         self.prepare_elf_artifact(output.elf_path().to_path_buf(), to_bin)
             .await?;
         let result = self.run_prepared_uboot(uboot).await;
@@ -416,10 +462,13 @@ impl AppContext {
             display_optional_path(build_config_path.as_deref())
         ));
         let output = self.build(cargo.clone(), build_config_path).await?;
-        crate::execution::qemu::append_backtrace_map_to_initramfs(
-            &mut board_config.boot.initramfs,
+        let symbol_initramfs = crate::execution::qemu::prepare_initramfs_with_symbols(
+            board_config.boot.initramfs.as_deref().map(Path::new),
             &output.elf_path().with_extension("axbt"),
         )?;
+        if let Some(archive) = &symbol_initramfs {
+            board_config.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+        }
         let result = self
             .board_prepared_elf(
                 output.elf_path().to_path_buf(),
@@ -441,27 +490,15 @@ impl AppContext {
         board_config: BoardRunConfig,
         options: RunBoardOptions,
     ) -> anyhow::Result<()> {
-        self.set_build_config_path(build_config_path);
-        let prepare_stage = StageLog::start(format!(
-            "prepare runtime artifact elf={}",
-            elf_path.display()
-        ));
-        let runtime_elf =
-            board_elf::BoardElf::prepare(&elf_path, &self.workspace.axbuild_artifact_dir())?;
-        ostool_build::prepare_runtime_artifact(
-            &mut self.invocation,
-            RuntimeArtifactInput::new(runtime_elf.path(), false),
-        )?;
-        prepare_stage.done();
-
-        let run_stage = StageLog::start("board run prepared artifact");
-        let result =
-            ostool_board::run_prepared_board(&mut self.invocation, &board_config, options).await;
-        drop(runtime_elf);
-        if result.is_ok() {
-            run_stage.done();
+        if !board_config.session_files.is_empty() {
+            bail!(
+                "board config contains `session_files`; use BoardRunRequest::with_session_files \
+                 to provide the configuration directory"
+            );
         }
-        result
+        let board_request = new_board_run_request(board_config, options);
+        self.board_prepared_elf_with_request(elf_path, build_config_path, board_request)
+            .await
     }
 
     pub(crate) async fn board_prepared_elf_with_request(
@@ -602,6 +639,13 @@ pub(crate) fn reject_raw_target_dir_args(cargo: &Cargo) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn new_board_run_request(
+    board_config: BoardRunConfig,
+    options: RunBoardOptions,
+) -> BoardRunRequest {
+    BoardRunRequest::new(board_config, options).with_allocation(None, DEFAULT_BOARD_WAIT)
+}
+
 pub(crate) fn board_run_request(
     board_config_path: &Path,
     board_config: BoardRunConfig,
@@ -614,7 +658,7 @@ pub(crate) fn board_run_request(
             board_config_path.display()
         )
     })?;
-    BoardRunRequest::new(board_config, options).with_session_files(config_dir, &session_files)
+    new_board_run_request(board_config, options).with_session_files(config_dir, &session_files)
 }
 
 struct StageLog {
@@ -766,3 +810,5 @@ fn prepend_dir_to_path(dir: &Path) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+mod external_qemu;

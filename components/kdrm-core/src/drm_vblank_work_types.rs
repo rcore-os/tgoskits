@@ -14,11 +14,17 @@ use drm_kapi::types::ListHead;
 use crate::{drm_vblank_types::DrmVblankCrtc, kernel_placeholder_types::KthreadWork};
 
 #[repr(C)]
+/// Deferred work item bound to a CRTC and a target vertical-blank count.
 pub struct DrmVblankWork {
+    /// Underlying kthread work item used for queueing and execution.
     pub base: KthreadWork,
+    /// CRTC vblank state that owns and schedules this work item.
     pub vblank: *mut DrmVblankCrtc,
+    /// Vertical-blank sequence count at which the work becomes eligible.
     pub count: u64,
+    /// Nonzero once cancellation has been requested so the work will not requeue.
     pub cancelling: i32,
+    /// List node linking this item on its CRTC's pending vblank work list.
     pub node: ListHead,
 }
 

@@ -276,6 +276,7 @@ impl Axvisor {
             let build_group = &build_groups[case_artifact.build_group_index];
             let case = case_artifact.case;
             let case_name = &case.case.case.name;
+            crate::progress::report(case_name, "running", total);
             println!("[{completed}/{total}] axvisor qemu {case_name}");
 
             let case_started = Instant::now();
@@ -337,10 +338,12 @@ impl Axvisor {
             let duration = case_started.elapsed();
             match result {
                 Ok(()) => {
+                    crate::progress::report(case_name, "passed", total);
                     println!("ok: {case_name} ({duration:.2?})");
                     summary.pass_with_detail(case_name, format!("{duration:.2?}"));
                 }
                 Err(err) => {
+                    crate::progress::report(case_name, "failed", total);
                     eprintln!("failed: {}: {err:#}", case_name);
                     summary.fail_with_detail(case_name, format!("{duration:.2?}"));
                 }
@@ -523,8 +526,8 @@ impl Axvisor {
         let (mut qemu, prepared_assets) = self
             .load_qemu_case_config(request, case, asset_config, web_ui_dist)
             .await?;
-        crate::execution::qemu::append_backtrace_map(
-            &mut qemu,
+        let symbol_initramfs = crate::execution::qemu::prepare_qemu_initramfs_with_symbols(
+            &qemu,
             &kernel.with_extension("axbt"),
             &request.target,
         )?;
@@ -547,6 +550,9 @@ impl Axvisor {
         // timeout and fails the run (no `/__probe_result` relay inside the
         // guest).
         let host_checks = super::host_checks::prepare(&mut qemu, &case.case)?;
+        if let Some(archive) = &symbol_initramfs {
+            qemu.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+        }
         // Both conditions must hold for a probe case: QEMU must run cleanly (a
         // fail_regex match, terminal timeout, or spawn/exit error fails the run
         // even when the probe passed), and the HTTP probe verdict must be

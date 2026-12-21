@@ -25,68 +25,123 @@ use crate::{
 };
 
 #[repr(C)]
+/// Process identity captured when a DRM device is marked wedged.
 pub struct DrmWedgeTaskInfo {
+    /// Process ID associated with the wedge event.
     pub pid: i32,
+    /// NUL-terminated 16-byte process command name.
     pub comm: [c_char; 16],
 }
 
 #[repr(C, align(8))]
+/// Bookkeeping for resources automatically released during device teardown.
 pub struct DrmDeviceManaged {
+    /// List head of managed resources owned by the DRM device.
     pub resources: ListHead,
+    /// Optional allocation freed after all managed resources have been released.
     pub final_kfree: *mut c_void,
+    /// Spinlock protecting concurrent additions to `resources`.
     pub lock: Spinlock,
 }
 
 #[repr(C, align(8))]
+/// Core DRM device instance shared by graphics and display subsystems.
 pub struct DrmDevice {
+    /// DRM interface version negotiated for this device.
     pub if_version: i32,
+    /// Reference count controlling the lifetime of this device.
     pub r#ref: Kref,
+    /// Parent kernel device backing this DRM device, or null.
     pub dev: *mut c_void,
+    /// DMA-capable device used for buffer allocation, or null.
     pub dma_dev: *mut c_void,
+    /// Managed-resource list and teardown bookkeeping.
     pub managed: DrmDeviceManaged,
+    /// Static driver definition controlling this device.
     pub driver: *mut DrmDriver,
+    /// Opaque driver-owned per-device state.
     pub dev_private: *mut c_void,
+    /// Primary character-device minor, or null if not registered.
     pub primary: *mut DrmMinor,
+    /// Render-node minor, or null if not supported.
     pub render: *mut DrmMinor,
+    /// Accelerator-node minor, or null if not supported.
     pub accel: *mut DrmMinor,
+    /// Whether the device has completed registration and is visible to userspace.
     pub registered: bool,
+    /// Current DRM master, or null when no file is master.
     pub master: *mut DrmMaster,
+    /// Mount used for huge-page GEM backing files, or null when unavailable.
     pub huge_mnt: *mut c_void,
+    /// Active copy of the driver's `DRM_DRIVER_*` feature flags.
     pub driver_features: u32,
+    /// Set atomically when the device has been unplugged from the system.
     pub unplugged: AtomicBool,
+    /// Anonymous inode used to create kernel-owned DRM file objects.
     pub anon_inode: *mut c_void,
+    /// NUL-terminated unique device name used for diagnostics.
     pub unique: *mut c_char,
+    /// Mutex serializing changes to the current DRM master.
     pub master_mutex: Mutex,
+    /// Number of open user-space DRM files.
     pub open_count: AtomicT,
+    /// Mutex protecting `filelist`.
     pub filelist_mutex: Mutex,
+    /// List of user-space DRM files open on this device.
     pub filelist: ListHead,
+    /// List of internal DRM files created for in-kernel clients.
     pub filelist_internal: ListHead,
+    /// Mutex protecting `clientlist`.
     pub clientlist_mutex: Mutex,
+    /// List of in-kernel DRM clients attached to this device.
     pub clientlist: ListHead,
+    /// List of clients participating in SysRq-driven operations.
     pub client_sysrq_list: ListHead,
+    /// Whether vblank interrupts may be disabled immediately after the last user leaves.
     pub vblank_disable_immediate: bool,
+    /// Array of per-CRTC vblank state, with `num_crtcs` entries.
     pub vblank: *mut DrmVblankCrtc,
+    /// Spinlock serializing vblank timestamp and sequence updates.
     pub vblank_time_lock: Spinlock,
+    /// Spinlock protecting vblank enable/disable state and reference counts.
     pub vbl_lock: Spinlock,
+    /// Default maximum hardware vblank count used for wraparound handling.
     pub max_vblank_count: u32,
+    /// List of pending vblank events awaiting delivery to userspace.
     pub vblank_event_list: ListHead,
+    /// Spinlock protecting DRM event lists and vblank event delivery.
     pub event_lock: Spinlock,
+    /// Number of CRTCs represented in `vblank`.
     pub num_crtcs: u32,
+    /// Mode configuration, object registry and modeset property state.
     pub mode_config: DrmModeConfig,
+    /// Mutex protecting `object_name_idr`.
     pub object_name_lock: Mutex,
+    /// IDR mapping GEM debug names to live objects.
     pub object_name_idr: Idr,
+    /// Manager for fake mmap offsets assigned to buffer objects.
     pub vma_offset_manager: *mut DrmVmaOffsetManager,
+    /// Optional VRAM memory manager, or null when the driver does not expose VRAM.
     pub vram_mm: *mut c_void,
+    /// Current power-switch state for the graphics device.
     pub switch_power_state: SwitchPowerState,
+    /// Optional fbdev emulation helper, or null when disabled.
     pub fb_helper: *mut DrmFbHelper,
+    /// Root debugfs directory for this device, or null.
     pub debugfs_root: *mut c_void,
+    /// Mutex serializing GEM LRU list updates across the device.
     pub gem_lru_mutex: Mutex,
 }
 
+/// Power-management state of the graphics device.
 pub type SwitchPowerState = u32;
+/// Device is fully powered on and accessible.
 pub const DRM_SWITCH_POWER_ON: SwitchPowerState = 0;
+/// Device is powered off.
 pub const DRM_SWITCH_POWER_OFF: SwitchPowerState = 1;
+/// Device is transitioning between power states.
 pub const DRM_SWITCH_POWER_CHANGING: SwitchPowerState = 2;
+/// Device is runtime-suspended using dynamic power management.
 pub const DRM_SWITCH_POWER_DYNAMIC_OFF: SwitchPowerState = 3;
 
 const _: () = assert!(size_of::<DrmWedgeTaskInfo>() == 20);

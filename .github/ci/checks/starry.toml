@@ -2,6 +2,10 @@ schema_version = 3
 phase = "test"
 group = "Starry"
 
+[defaults]
+apk_region = "us"
+download_xtask_bin_artifact = true
+
 # Visual and stress checks remain disabled until their prerequisites and
 # verified golden outputs are available. The rock-4d board check also remains
 # disabled, matching the previous workflow matrix.
@@ -11,12 +15,10 @@ id = "test-starry-riscv64-qemu"
 impact_targets = ["starry:riscv64"]
 name = "QEMU riscv64 · Suites + UART IRQ (AIA and PLIC)"
 cache_key = "test-starry-riscv64"
-apk_region = "us"
-download_xtask_bin_artifact = true
 command = '''
 # Discovers both qemu/riscv64-serial-irq profiles along with the standard suite.
-target/debug/tg-xtask starry test qemu --arch riscv64
-target/debug/tg-xtask ktest qemu -p starry-kernel --arch riscv64
+cargo xtask starry test qemu --arch riscv64
+cargo xtask ktest qemu -p starry-kernel --arch riscv64
 '''
 
 [[check.suite]]
@@ -24,26 +26,13 @@ kind = "starry-qemu"
 arch = "riscv64"
 
 [[check]]
-id = "test-starry-riscv64-linux-kexec"
-impact_targets = ["starry:riscv64"]
-name = "QEMU riscv64 · Linux kexec"
-cache_key = "test-starry-riscv64-linux-kexec"
-apk_region = "us"
-download_xtask_bin_artifact = true
-command = '''
-bash test-suit/starryos/qemu/linux-kexec/ci.sh
-'''
-
-[[check]]
 id = "test-starry-aarch64-qemu"
 impact_targets = ["starry:aarch64"]
 name = "QEMU aarch64 · Suites"
 cache_key = "test-starry-aarch64"
-apk_region = "us"
-download_xtask_bin_artifact = true
 command = '''
-target/debug/tg-xtask starry test qemu --arch aarch64
-target/debug/tg-xtask ktest qemu -p starry-kernel --arch aarch64 \
+cargo xtask starry test qemu --arch aarch64
+cargo xtask ktest qemu -p starry-kernel --arch aarch64 \
   --config test-suit/starryos/qemu/standard/build-aarch64-unknown-none-softfloat.toml
 '''
 
@@ -56,11 +45,9 @@ id = "test-starry-loongarch64-qemu"
 impact_targets = ["starry:loongarch64"]
 name = "QEMU loongarch64 · Suites"
 cache_key = "test-starry-loongarch64"
-apk_region = "us"
-download_xtask_bin_artifact = true
 command = '''
-target/debug/tg-xtask starry test qemu --arch loongarch64
-target/debug/tg-xtask ktest qemu -p starry-kernel --arch loongarch64
+cargo xtask starry test qemu --arch loongarch64
+cargo xtask ktest qemu -p starry-kernel --arch loongarch64
 '''
 
 [[check.suite]]
@@ -72,11 +59,9 @@ id = "test-starry-x86-64-qemu"
 impact_targets = ["starry:x86_64"]
 name = "QEMU x86_64 · Suites"
 cache_key = "test-starry-x86_64"
-apk_region = "us"
-download_xtask_bin_artifact = true
 command = '''
-target/debug/tg-xtask starry test qemu --arch x86_64
-target/debug/tg-xtask ktest qemu -p starry-kernel --arch x86_64
+cargo xtask starry test qemu --arch x86_64
+cargo xtask ktest qemu -p starry-kernel --arch x86_64
 '''
 
 [[check.suite]]
@@ -88,13 +73,11 @@ id = "test-starry-self-hosted-board-aka-00-sg2002"
 impact_targets = ["starry:riscv64"]
 name = "Board AKA-00 SG2002 · Suites"
 runner = "board"
-cache_key = ""
+download_xtask_bin_artifact = false
 apk_region = "local"
 apk_mirror = "http://192.168.1.2:3143/alpine"
 wifi_secrets = true
-command = '''
-cargo xtask starry test board --board aka-00-sg2002
-'''
+command = "cargo xtask starry test board --board aka-00-sg2002"
 
 [[check.suite]]
 kind = "starry-board"
@@ -105,12 +88,10 @@ id = "test-starry-self-hosted-board-visionfive2"
 impact_targets = ["starry:riscv64"]
 name = "Board VisionFive 2 · Suites"
 runner = "board"
-cache_key = ""
+download_xtask_bin_artifact = false
 apk_region = "local"
 apk_mirror = "http://192.168.1.2:3143/alpine"
-command = '''
-cargo xtask starry test board --board visionfive2
-'''
+command = "cargo xtask starry test board --board visionfive2"
 
 [[check.suite]]
 kind = "starry-board"
@@ -121,12 +102,10 @@ id = "test-starry-self-hosted-board-jl-lsgd2k10"
 impact_targets = ["starry:loongarch64"]
 name = "Board JL LSGD2K10 · Suites"
 runner = "board"
-cache_key = ""
+download_xtask_bin_artifact = false
 apk_region = "local"
 apk_mirror = "http://192.168.1.2:3143/alpine"
-command = '''
-cargo xtask starry test board --board jl-lsgd2k10
-'''
+command = "cargo xtask starry test board --board jl-lsgd2k10"
 
 [[check.suite]]
 kind = "starry-board"

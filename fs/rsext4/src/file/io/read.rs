@@ -24,6 +24,13 @@ pub fn read_file<B: BlockIo>(
     read_file_follow(device, fs, path, maximum_bytes, 0)
 }
 
+/// Reads file data into `dst` starting at byte `offset`.
+///
+/// Returns the number of bytes copied, which is at most `dst.len()` and the
+/// bytes remaining to EOF. Holes and unwritten extents read as zeroes, and
+/// symbolic-link data returns the link target bytes. An empty buffer or an
+/// offset at or beyond EOF returns `Ok(0)`. Directory inodes return an
+/// is-a-directory error and other non-file inodes return unsupported.
 pub fn read_inode_data_into<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,

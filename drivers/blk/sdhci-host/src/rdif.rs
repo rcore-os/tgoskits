@@ -12,6 +12,7 @@ pub use sdmmc_host::block_queue::BlockConfig;
 
 use crate::{ADMA2_MAX_BLOCKS, ADMA2_MAX_TRANSFER_SIZE, DWC_MSHC_ADMA_BOUNDARY};
 
+/// Builds an SDHCI block-queue configuration advertising the ADMA2 limits.
 pub fn dma_config(name: &'static str, capacity_blocks: u64, dma: &DeviceDma) -> BlockConfig {
     BlockConfig::dma(name, capacity_blocks, dma)
         .with_max_blocks_per_request(ADMA2_MAX_BLOCKS)

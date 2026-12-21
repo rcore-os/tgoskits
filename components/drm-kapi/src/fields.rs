@@ -23,7 +23,9 @@ pub struct LockClassKey {}
 /// `va_format` from include/linux/kernel.h, used by DRM printer callbacks.
 #[repr(C)]
 pub struct VaFormat {
+    /// NUL-terminated `printf`-style format string supplied by the caller.
     pub fmt: *const c_char,
+    /// Opaque `va_list` holding the arguments for [`fmt`](Self::fmt).
     pub va: *mut VaList,
 }
 
@@ -39,16 +41,25 @@ pub struct VaList {
 /// record so source pointers retain the exact C layout.
 #[repr(C)]
 pub struct DrmPrinter {
+    /// Optional callback that formats a `va_list` into the printer destination.
     pub printfn: Option<unsafe extern "C" fn(*mut DrmPrinter, *mut VaFormat)>,
+    /// Optional callback that writes a NUL-terminated string to the destination.
     pub puts: Option<unsafe extern "C" fn(*mut DrmPrinter, *const c_char)>,
+    /// Caller-private context pointer preserved across callback invocations.
     pub arg: *mut c_void,
+    /// Opaque origin identifying the source that created this printer.
     pub origin: *const c_void,
+    /// Optional NUL-terminated prefix prepended to each printed line.
     pub prefix: *const c_char,
+    /// Per-line sequence and counter state maintained by the printer.
     pub line: DrmPrinterLine,
 }
 
+/// Counter state used by DRM printers that need stable series and line numbers.
 #[repr(C)]
 pub struct DrmPrinterLine {
+    /// Sequence number identifying the current group of output lines.
     pub series: u32,
+    /// Counter incremented for each completed line in the current series.
     pub counter: u32,
 }

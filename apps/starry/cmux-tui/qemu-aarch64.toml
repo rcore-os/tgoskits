@@ -1,0 +1,38 @@
+# StarryOS aarch64 QEMU configuration for cmux-tui multi-terminal and remote bridge smoke.
+# -cpu cortex-a72 brings up a 64-bit ARMv8 core on the dynamic raw-binary boot path.
+args = [
+    "-nographic",
+    "-cpu",
+    "cortex-a72",
+    "-smp",
+    "1",
+    "-m",
+    "2G",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-aarch64-alpine.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0",
+]
+uefi = false
+to_bin = true
+fail_regex = [
+    '(?i)\bpanic(?:ked)?\b',
+    '(?i)page fault',
+    '(?i)segmentation fault',
+    '(?i)illegal instruction',
+    '(?i)\bSIGILL\b',
+    '(?m)^STARRY_CMUX_TUI_FAILED\s*$',
+]
+timeout = 900
+
+[rootfs_preparation]
+min_free_mib = 256
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/cmux-tui-smoke.sh"
+success_regex = ['(?m)^STARRY_CMUX_TUI_PASSED\s*$']

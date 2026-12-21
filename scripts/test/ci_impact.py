@@ -156,13 +156,17 @@ class PackagePathEntry:
     relative_dir: Path
 
 
-def analyze_pull_request(workspace_root: Path, since_ref: str) -> CiImpact:
+def analyze_pull_request(
+    workspace_root: Path, since_ref: str, *, ci_package_roots: tuple[Path, ...] = ()
+) -> CiImpact:
     """Analyze one PR diff, falling back to the full matrix on uncertainty."""
     try:
         changed_paths = changed_paths_since(workspace_root, since_ref)
         if not changed_paths:
             return CiImpact.full_selection("the pull request diff is empty")
-        ignored_markdown, ignored_apps, relevant = _partition_ignored(changed_paths)
+        ignored_markdown, ignored_apps, relevant = _partition_ignored(
+            changed_paths, ci_package_roots
+        )
         if not relevant:
             return CiImpact(
                 full=False,
@@ -189,10 +193,19 @@ def analyze_pull_request(workspace_root: Path, since_ref: str) -> CiImpact:
             )
         metadata_by_arch = (
             {}
-            if all(_is_known_input_path(path) for path in impact_paths)
+            if all(
+                _is_known_input_path(path)
+                and not _is_declared_package_path(path, ci_package_roots)
+                for path in impact_paths
+            )
             else load_metadata_by_arch(workspace_root)
         )
-        return analyze_changed_paths(workspace_root, changed_paths, metadata_by_arch)
+        return analyze_changed_paths(
+            workspace_root,
+            changed_paths,
+            metadata_by_arch,
+            ci_package_roots=ci_package_roots,
+        )
     except (
         ImpactError,
         OSError,
@@ -233,6 +246,34 @@ def changed_paths_since(workspace_root: Path, since_ref: str) -> list[Path]:
     ]
 
 
+def load_workspace_package_roots(workspace_root: Path) -> dict[str, Path]:
+    """Read member names and paths without resolving target dependencies."""
+    workspace_root = workspace_root.resolve()
+    command = [
+        "cargo",
+        "metadata",
+        "--format-version",
+        "1",
+        "--locked",
+        "--no-deps",
+        "--manifest-path",
+        str(workspace_root / "Cargo.toml"),
+    ]
+    try:
+        result = subprocess.run(
+            command, cwd=workspace_root, check=True, text=True, capture_output=True
+        )
+        entries = _workspace_package_index(workspace_root, json.loads(result.stdout))
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or "").strip() or str(error)
+        raise ImpactError(
+            f"failed to read Cargo workspace members: {detail}"
+        ) from error
+    except (KeyError, TypeError, ValueError) as error:
+        raise ImpactError(f"invalid Cargo workspace metadata: {error}") from error
+    return {entry.name: entry.relative_dir for entry in entries}
+
+
 def load_metadata_by_arch(workspace_root: Path) -> dict[str, dict]:
     metadata_by_arch = {}
     for arch, target in ARCH_TARGETS.items():
@@ -263,11 +304,15 @@ def analyze_changed_paths(
     workspace_root: Path,
     changed_paths: Iterable[Path],
     metadata_by_arch: Mapping[str, dict],
+    *,
+    ci_package_roots: tuple[Path, ...] = (),
 ) -> CiImpact:
     """Classify already-resolved changed paths using target-specific metadata."""
     workspace_root = workspace_root.resolve()
     paths = sorted({_normalize_relative_path(path) for path in changed_paths})
-    ignored_markdown, ignored_apps, relevant_paths = _partition_ignored(paths)
+    ignored_markdown, ignored_apps, relevant_paths = _partition_ignored(
+        paths, ci_package_roots
+    )
     soft_global_inputs, impact_paths = _partition_soft_global_inputs(relevant_paths)
 
     if soft_global_inputs and not impact_paths:
@@ -300,20 +345,25 @@ def analyze_changed_paths(
                 path, Path("virtualization/axivshmem")
             ):
                 input_selections.add("axvisor:qemu:aarch64")
-            if _test_suite_os(path) is not None:
+            if test_suite_os(path) is not None:
                 test_suite_paths.add(path.as_posix())
-                continue
-            known_inputs = _known_input_selections(path)
-            if known_inputs:
+                known_input = True
+            else:
+                known_inputs = _known_input_selections(path)
                 input_selections.update(known_inputs)
-                continue
-            package_paths.append(path)
+                known_input = bool(known_inputs)
+            # Explicit package dependencies also apply to files already
+            # routed through an OS input or a precise suite selection.
+            if not known_input or _is_declared_package_path(path, ci_package_roots):
+                package_paths.append(path)
 
-        package_index = (
-            _package_path_index(workspace_root, metadata_by_arch)
-            if package_paths
-            else []
-        )
+        package_index = []
+        if package_paths:
+            if not metadata_by_arch:
+                raise ImpactError("cargo metadata is empty")
+            package_index = _workspace_package_index(
+                workspace_root, next(iter(metadata_by_arch.values()))
+            )
         for path in package_paths:
             package = _package_for_path(path, package_index)
             if package is not None:
@@ -374,7 +424,8 @@ def analyze_changed_paths(
             input_selections=tuple(sorted(input_selections)),
             test_suite_paths=tuple(sorted(test_suite_paths)),
             exclusive=bool(test_suite_paths)
-            and len(test_suite_paths) == len(impact_paths),
+            and len(test_suite_paths) == len(impact_paths)
+            and not changed_package_ids,
             targets=tuple(sorted(targets, key=_target_sort_key)),
         )
     except (KeyError, TypeError, ValueError) as error:
@@ -415,8 +466,13 @@ def render_summary(
 
 
 def _partition_ignored(
-    changed_paths: Iterable[Path],
+    changed_paths: Iterable[Path], ci_package_roots: tuple[Path, ...]
 ) -> tuple[set[str], set[str], list[Path]]:
+    owned_app_roots = (
+        *(root for root in ci_package_roots if _is_prefix(root, IGNORED_APP_PREFIX)),
+        *(prefix for prefix, _ in CI_OWNED_APP_INPUTS),
+        *(prefix for prefix, _ in TEST_SUITE_PATHS),
+    )
     ignored_markdown = set()
     ignored_apps = set()
     relevant = []
@@ -425,17 +481,13 @@ def _partition_ignored(
         rendered = path.as_posix()
         if path.suffix.casefold() == ".md":
             ignored_markdown.add(rendered)
-        elif _is_prefix(path, IGNORED_APP_PREFIX) and not _is_ci_owned_app_path(path):
+        elif _is_prefix(path, IGNORED_APP_PREFIX) and not any(
+            _is_prefix(path, prefix) for prefix in owned_app_roots
+        ):
             ignored_apps.add(rendered)
         else:
             relevant.append(path)
     return ignored_markdown, ignored_apps, relevant
-
-
-def _is_ci_owned_app_path(path: Path) -> bool:
-    """Whether an `apps/**` path is a registered CI input rather than an app."""
-    owned = (*CI_OWNED_APP_INPUTS, *TEST_SUITE_PATHS)
-    return any(_is_prefix(path, prefix) for prefix, _ in owned)
 
 
 def _partition_soft_global_inputs(
@@ -483,15 +535,12 @@ def _pre_metadata_full_reason(
     return None
 
 
-def _package_path_index(
-    workspace_root: Path, metadata_by_arch: Mapping[str, dict]
+def _workspace_package_index(
+    workspace_root: Path, metadata: dict
 ) -> list[PackagePathEntry]:
-    if not metadata_by_arch:
-        raise ImpactError("cargo metadata is empty")
-    first_metadata = next(iter(metadata_by_arch.values()))
-    workspace_members = set(first_metadata["workspace_members"])
+    workspace_members = set(metadata["workspace_members"])
     entries = []
-    for package in first_metadata["packages"]:
+    for package in metadata["packages"]:
         if package["id"] not in workspace_members:
             continue
         manifest_path = Path(package["manifest_path"]).resolve()
@@ -670,12 +719,16 @@ def _package_axtest_arches(package: dict) -> set[str]:
 
 def _is_known_input_path(path: Path) -> bool:
     return (
-        _test_suite_os(path) is not None
+        test_suite_os(path) is not None
         or bool(_known_input_selections(path))
     )
 
 
-def _test_suite_os(path: Path) -> str | None:
+def _is_declared_package_path(path: Path, package_roots: tuple[Path, ...]) -> bool:
+    return any(_is_prefix(path, root) for root in package_roots)
+
+
+def test_suite_os(path: Path) -> str | None:
     for prefix, os_name in TEST_SUITE_PATHS:
         if _is_prefix(path, prefix):
             return os_name

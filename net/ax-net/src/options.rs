@@ -120,13 +120,14 @@ pub enum TcpCongestionControl {
 }
 
 macro_rules! define_options {
-    ($($name:ident($value:ty),)*) => {
+    ($($(#[$meta:meta])* $name:ident($value:ty),)*) => {
         /// Operation to get a socket option.
         ///
         /// See [`Configurable::get_option`].
         #[allow(missing_docs)]
         pub enum GetSocketOption<'a> {
             $(
+                $(#[$meta])*
                 $name(&'a mut $value),
             )*
         }
@@ -138,6 +139,7 @@ macro_rules! define_options {
         #[derive(Clone, Copy)]
         pub enum SetSocketOption<'a> {
             $(
+                $(#[$meta])*
                 $name(&'a $value),
             )*
         }
@@ -223,45 +225,81 @@ impl From<u32> for UnixCredentials {
 
 define_options! {
     // ---- Socket level options (SO_*) ----
+    /// Enables or disables local-address reuse for bind operations.
     ReuseAddress(bool),
+    /// Enables or disables shared binding of the same port (`SO_REUSEPORT`).
     ReusePort(bool),
+    /// Permits sending datagrams to IPv4 broadcast destinations.
+    Broadcast(bool),
+    /// Reads and clears the pending socket error (`SO_ERROR`).
     Error(i32),
+    /// Controls bypassing normal outgoing route selection (`SO_DONTROUTE`).
     DontRoute(bool),
+    /// Queries or requests the send-buffer capacity in bytes (`SO_SNDBUF`).
     SendBuffer(usize),
+    /// Queries or requests the receive-buffer capacity in bytes (`SO_RCVBUF`).
     ReceiveBuffer(usize),
+    /// Enables transport keepalive probes on connected sockets (`SO_KEEPALIVE`).
     KeepAlive(bool),
+    /// Sets the timeout applied while waiting for send progress (`SO_SNDTIMEO`).
     SendTimeout(Duration),
+    /// Sets the timeout applied while waiting for receive data (`SO_RCVTIMEO`).
     ReceiveTimeout(Duration),
+    /// Requests a send-buffer capacity in bytes without policy clamping.
     SendBufferForce(usize),
+    /// Enables passing sender credentials with Unix-domain socket traffic.
     PassCredentials(bool),
+    /// Enables receive timestamps on Unix-domain datagram messages.
     ReceiveTimestamp(bool),
+    /// Carries or reads Unix peer credentials for credential-aware transports.
     PeerCredentials(UnixCredentials),
+    /// Reads the Linux socket type, such as stream or datagram.
     SocketType(i32),
+    /// Reads the protocol number selected when the socket was created.
     SocketProtocol(i32),
+    /// Reads the socket address family such as IPv4, IPv6, or Unix.
     SocketDomain(i32),
+    /// Binds traffic to an interface, or clears the binding with `None`.
     BindToDevice(Option<InterfaceId>),
+    /// Reads or sets the socket priority (`SO_PRIORITY`).
     Priority(i32),
 
     // --- TCP level options (TCP_*) ----
+    /// Enables `TCP_NODELAY` to disable Nagle's algorithm.
     NoDelay(bool),
+    /// Reads or sets the TCP maximum segment size in bytes.
     MaxSegment(usize),
+    /// Sets the TCP keepalive idle time in seconds (`TCP_KEEPIDLE`).
     TcpKeepIdle(u32),
+    /// Sets the interval in seconds between TCP keepalive probes.
     TcpKeepInterval(u32),
+    /// Sets the number of failed TCP keepalive probes before closing.
     TcpKeepCount(u32),
+    /// Sets the TCP user timeout in milliseconds (`TCP_USER_TIMEOUT`).
     TcpUserTimeout(u32),
+    /// Reads a transport-independent `TCP_INFO` snapshot.
     TcpInfo(TcpInfo),
+    /// Reads or selects the TCP congestion-control algorithm.
     TcpCongestionControl(TcpCongestionControl),
 
     // ---- IP level options (IP_*) ----
+    /// Reads or sets the IPv4 TTL or IPv6 hop limit.
     Ttl(u8),
+    /// Reads or sets the IPv4 type-of-service byte.
     IpTos(u8),
+    /// Enables reporting the received IPv4 TTL in control messages.
     RecvTtl(bool),
+    /// Enables reporting the received IPv4 TOS byte in control messages.
     RecvTos(bool),
+    /// Enables reporting the received IPv6 traffic class in control messages.
     RecvTrafficClass(bool),
+    /// Controls reporting of attached ICMP errors (`IP_RECVERR`).
     RecvErr(bool),
+    /// Reads or sets the Linux `IP_MTU_DISCOVER` mode.
     IpMtuDiscover(u8),
 
     // ---- Extra options ----
+    /// Toggles non-blocking behavior independently of `MSG_DONTWAIT`.
     NonBlocking(bool),
 }
 

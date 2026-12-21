@@ -61,9 +61,13 @@ pub(crate) struct SectionInitSpec {
 /// Public read-only summary of a managed section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManagedSection {
+    /// Virtual start address of the allocator-managed heap.
     pub start: usize,
+    /// Size of the allocator-managed heap in bytes, excluding metadata.
     pub size: usize,
+    /// Number of heap pages currently available for allocation.
     pub free_pages: usize,
+    /// Total number of heap pages managed by this section.
     pub total_pages: usize,
 }
 

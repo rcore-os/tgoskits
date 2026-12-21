@@ -423,7 +423,7 @@ fn permit_release_wakes_sync_and_async_admission_waiters() {
         result_tx.send(result).unwrap();
         release_rx.recv().unwrap();
         if admitted {
-            sync_device.undo_submission_admission(RequestOp::Read, 1);
+            sync_device.release_submission_admission(RequestOp::Read, 1);
         }
     });
     registered_rx
@@ -491,7 +491,7 @@ fn admission_notification_between_check_and_wait_is_observed() {
     inner.lifecycle_gate.lock_irqsave().flush_active = true;
     let publisher = Arc::clone(&inner);
     inner.set_admission_wait_hook(move || {
-        publisher.undo_submission_admission(RequestOp::Flush, 1);
+        publisher.release_submission_admission(RequestOp::Flush, 1);
     });
 
     let mut future = core::pin::pin!(inner.acquire_data_async(RequestOp::Read, 1, false));
@@ -1190,6 +1190,239 @@ fn async_validation_error_returns_prepared_dma_to_the_caller() {
     assert_eq!(handle.shutdown(), 0);
 }
 
+fn passthrough_device(
+    reported_info: QueueInfo,
+    omit_shutdown_completions: bool,
+) -> (
+    RdifBlockDevice,
+    mpsc::Receiver<BatchingQueueEvent>,
+    Weak<BatchingQueueCounters>,
+) {
+    let (events, receiver) = mpsc::channel();
+    let counters = Arc::new(BatchingQueueCounters::default());
+    let owner = Arc::downgrade(&counters);
+    let queue = BatchingReadQueue {
+        counters,
+        reported_info,
+        next_id: 0,
+        pending: Vec::new(),
+        fail_next_drain: false,
+        probe: Some(BatchingQueueProbe {
+            events,
+            release_first_submission: None,
+            omit_shutdown_completions,
+        }),
+    };
+    let device = RdifBlockDevice::new_with_irqs(
+        "passthrough",
+        [BlockIrqSource {
+            source_id: 0,
+            irq: IrqId::new(IrqDomainId(1), HwIrq(18)),
+        }],
+        Box::new(BatchingReadController { queue: Some(queue) }),
+    );
+    (device, receiver, owner)
+}
+
+#[test]
+fn passthrough_drains_data_and_flushes_before_disabling_irqs() {
+    let _registrar_guard = lock_test_irq_registrar();
+    crate::os::task::install_test_runtime_ops();
+    install_dma_op(&TEST_DMA_OP);
+    for flush in [false, true] {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        configure_test_irq_registrar(Arc::clone(&log));
+        let info = test_queue_info();
+        let (device, accepted, queue_owner) = passthrough_device(info, false);
+        let runtime = BlockRuntime::from_rdif_devices([
+            device,
+            RdifBlockDevice::new_with_irqs(
+                "later-device",
+                [],
+                Box::new(AsyncSubmissionController {
+                    queue: Some(LifecycleQueue {
+                        log: Arc::clone(&log),
+                    }),
+                }),
+            ),
+        ]);
+        let handle = &runtime.devices()[0];
+        let later = Arc::clone(&runtime.devices()[1]);
+        {
+            let _atomic = crate::os::task::test_can_block(false);
+            assert!(!runtime.can_drain());
+            assert_eq!(
+                runtime.release_irqs_for_passthrough(),
+                Err(BlockError::WouldBlock)
+            );
+        }
+        assert!(runtime.can_drain());
+        let request = if flush {
+            flush_request(RequestFlags::NONE)
+        } else {
+            read_request(0, info)
+        };
+        let first = handle
+            .submit_owned(request)
+            .unwrap_or_else(|e| panic!("submit: {:?}", e.error));
+        let one = BatchingQueueEvent::Accepted {
+            count: 1,
+            pending: 1,
+        };
+        assert_eq!(accepted.recv_timeout(Duration::from_secs(1)).unwrap(), one);
+        // With the only hardware slot occupied this read is still in software.
+        let queued = (!flush).then(|| {
+            handle
+                .submit_owned(read_request(1, info))
+                .unwrap_or_else(|e| panic!("second submit: {:?}", e.error))
+        });
+        let during_drain = Arc::clone(&log);
+        handle.inner.data_drain_waiters.set_waiting_hook(move || {
+            let Err(rejected) = later.submit_owned(flush_request(RequestFlags::NONE)) else {
+                panic!("another device still admitted I/O while the first drained");
+            };
+            assert_eq!(rejected.error, BlkError::Io);
+            assert!(!during_drain.lock().unwrap().contains(&"irq_disable_sync"));
+            assert_eq!(
+                TEST_IRQ_REGISTRAR.run_registered_action(),
+                BlockIrqOutcome::Wake
+            );
+            if !flush {
+                assert_eq!(
+                    accepted.recv_timeout(Duration::from_secs(1)).unwrap(),
+                    BatchingQueueEvent::Drained { count: 1 }
+                );
+                assert_eq!(accepted.recv_timeout(Duration::from_secs(1)).unwrap(), one);
+                assert_eq!(
+                    TEST_IRQ_REGISTRAR.run_registered_action(),
+                    BlockIrqOutcome::Wake
+                );
+            }
+            // The worker publishes this after notifying the drain waiter. The
+            // notification must survive until the registered task actually waits.
+            assert_eq!(
+                accepted.recv_timeout(Duration::from_secs(1)).unwrap(),
+                BatchingQueueEvent::Drained { count: 1 }
+            );
+        });
+        assert_eq!(runtime.release_irqs_for_passthrough(), Ok(1));
+        assert!(!runtime.can_drain());
+        assert!(queue_owner.upgrade().is_none());
+        assert_eq!(runtime.release_irqs_for_passthrough(), Ok(0));
+        for subscription in core::iter::once(first).chain(queued) {
+            let mut completion = core::pin::pin!(subscription.recv_async());
+            let Poll::Ready(completed) = poll_once(completion.as_mut()) else {
+                panic!("shutdown returned with an unresolved submission");
+            };
+            assert_eq!(completed.result, Ok(()));
+            assert_eq!(
+                completed.data.map(|data| data.len().get()),
+                (!flush).then_some(512)
+            );
+        }
+        let events = log.lock().unwrap();
+        assert!(log_position(&events, "irq_disable_sync") < log_position(&events, "irq_free"));
+    }
+}
+
+#[test]
+fn passthrough_timeout_keeps_owners_until_a_suspended_sender_cancels() {
+    let _registrar_guard = lock_test_irq_registrar();
+    crate::os::task::install_test_runtime_ops();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    configure_test_irq_registrar(Arc::clone(&log));
+    let (device, _events, queue_owner) = passthrough_device(test_queue_info(), false);
+    let runtime = BlockRuntime::from_rdif_devices([device]);
+    let handle = &runtime.devices()[0];
+    let original = handle.inner.cpu_channels.lock_irqsave()[0].clone();
+    let full = original.hctx.new_submission_channel().unwrap();
+    fill_channel_with_flush(&full);
+    handle.inner.cpu_channels.lock_irqsave()[0].channel = full;
+    let mut sender = Box::pin(handle.submit_owned_async(flush_request(RequestFlags::NONE)));
+    assert!(poll_once(sender.as_mut()).is_pending());
+    // Retrying without retiring the permit must not bypass the drain.
+    for _ in 0..2 {
+        assert_eq!(
+            runtime.release_irqs_for_passthrough(),
+            Err(BlockError::TimedOut)
+        );
+        assert!(queue_owner.upgrade().is_some());
+        assert!(!log.lock().unwrap().contains(&"irq_disable_sync"));
+        let Err(rejected) = handle.submit_owned(flush_request(RequestFlags::NOWAIT)) else {
+            panic!("drain timeout reopened admission");
+        };
+        assert_eq!(rejected.error, BlkError::Io);
+    }
+    drop(sender);
+    assert_eq!(runtime.release_irqs_for_passthrough(), Ok(1));
+    assert!(queue_owner.upgrade().is_none());
+}
+
+#[test]
+fn passthrough_requires_the_queue_to_return_accepted_reads() {
+    let _registrar_guard = lock_test_irq_registrar();
+    crate::os::task::install_test_runtime_ops();
+    install_dma_op(&TEST_DMA_OP);
+    for omit_shutdown_completions in [false, true] {
+        configure_test_irq_registrar(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let (device, accepted, queue_owner) =
+            passthrough_device(batching_queue_info(), omit_shutdown_completions);
+        let runtime = BlockRuntime::from_rdif_devices([device]);
+        let handle = &runtime.devices()[0];
+        let mut submit =
+            core::pin::pin!(handle.submit_owned_async(read_request(0, batching_queue_info())));
+        let Poll::Ready(Ok(subscription)) = poll_once(submit.as_mut()) else {
+            panic!("the first read must enter the empty submission channel");
+        };
+        assert_eq!(
+            accepted.recv_timeout(Duration::from_secs(1)).unwrap(),
+            BatchingQueueEvent::Accepted {
+                count: 1,
+                pending: 1
+            }
+        );
+        let mut completion = core::pin::pin!(subscription.recv_async());
+        // A failed device cannot complete via IRQ. Forced teardown must still
+        // account for the read after the IRQ synchronization retry.
+        handle.inner.mark_failed();
+        TEST_IRQ_FAIL_SYNCHRONIZE.store(true, Ordering::Release);
+        let first = runtime.release_irqs_for_passthrough();
+        TEST_IRQ_FAIL_SYNCHRONIZE.store(false, Ordering::Release);
+        assert_eq!(first, Err(BlockError::Io));
+        assert!(poll_once(completion.as_mut()).is_pending());
+        let mut late =
+            core::pin::pin!(handle.submit_owned_async(read_request(1, batching_queue_info())));
+        let Poll::Ready(Err(rejected)) = poll_once(late.as_mut()) else {
+            panic!("teardown must close admission even when IRQ synchronization fails");
+        };
+        assert_eq!(rejected.error, BlkError::Io);
+        drop(crate::block::runtime::dma::complete_without_submit(
+            rejected.into_request().data,
+        ));
+
+        let result = runtime.release_irqs_for_passthrough();
+        let Poll::Ready(completed) = poll_once(completion.as_mut()) else {
+            panic!("the worker exited without resolving the accepted read");
+        };
+        assert_eq!(completed.result, Err(BlkError::Io));
+        assert_eq!(handle.io_stats().inflight, 0);
+        if omit_shutdown_completions {
+            assert_eq!(result, Err(BlockError::Io));
+            assert_eq!(runtime.release_irqs_for_passthrough(), Err(BlockError::Io));
+            assert!(completed.data.is_none());
+            assert!(
+                queue_owner.upgrade().is_some(),
+                "lost DMA must remain quarantined"
+            );
+        } else {
+            assert_eq!(result, Ok(1));
+            assert_eq!(runtime.release_irqs_for_passthrough(), Ok(0));
+            assert_eq!(completed.data.unwrap().len().get(), 512);
+            assert!(queue_owner.upgrade().is_none());
+        }
+    }
+}
+
 #[test]
 fn async_reads_respect_single_hardware_inflight_slot_and_return_dma() {
     let _registrar_guard = lock_test_irq_registrar();
@@ -1214,6 +1447,7 @@ fn async_reads_respect_single_hardware_inflight_slot_and_return_dma() {
             probe: Some(BatchingQueueProbe {
                 events: event_tx,
                 release_first_submission: Some(release_rx),
+                omit_shutdown_completions: false,
             }),
         }),
     };

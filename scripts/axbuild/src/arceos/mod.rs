@@ -212,6 +212,13 @@ impl ArceOS {
     fn config(&mut self, args: ArgsConfig) -> anyhow::Result<()> {
         match args.command {
             ConfigCommand::Ls => {
+                if std::env::var_os("TG_CATALOG_JSON").is_some() {
+                    let presets=config::presets::PRESETS.iter().map(|p|serde_json::json!({
+                        "name": p.name,"board":p.common.board.id,"target":p.common.board.target
+                    })).collect::<Vec<_>>();
+                    println!("{}", serde_json::to_string(&presets)?);
+                    return Ok(());
+                }
                 for preset in config::presets::PRESETS {
                     println!(
                         "{} {} {}",
@@ -401,10 +408,14 @@ impl ArceOS {
                     .load_board_config(&cargo, board_config_path.as_deref())
                     .await?;
                 let output = self.build_c_app_request(&request, app_dir, app_name)?;
-                crate::execution::qemu::append_backtrace_map_to_initramfs(
-                    &mut board_config.boot.initramfs,
+                let symbol_initramfs = crate::execution::qemu::prepare_initramfs_with_symbols(
+                    board_config.boot.initramfs.as_deref().map(Path::new),
                     &output.elf_path.with_extension("axbt"),
                 )?;
+                if let Some(archive) = &symbol_initramfs {
+                    board_config.boot.initramfs =
+                        Some(archive.path().to_string_lossy().into_owned());
+                }
                 self.app
                     .board_prepared_elf(
                         output.elf_path,
@@ -438,7 +449,23 @@ impl ArceOS {
         // Keep this distinct from the image-managed rootfs used by StarryOS and
         // Axvisor until their runtime filesystem contracts are unified.
         crate::execution::qemu::apply_smp_qemu_arg(&mut qemu, request.smp);
+        if let Some(case_dir) = request.qemu_config.as_deref().and_then(Path::parent) {
+            crate::execution::qemu::prepare_host_initramfs(
+                self.app.workspace_root(),
+                self.app.target_dir(),
+                case_dir,
+                &request.arch,
+                &mut qemu,
+            )?;
+        }
         rootfs::prepare_default_qemu_fat32_rootfs(self.app.workspace_root(), &qemu)?;
+        rootfs::ensure_managed_qemu_rootfs_images(
+            self.app.workspace_root(),
+            self.app.target_dir(),
+            &request.arch,
+            &qemu,
+        )
+        .await?;
         let _host_http_server = start_qemu_host_http_server(&request)?;
         self.app
             .qemu(
@@ -539,11 +566,14 @@ impl ArceOS {
         // See `run_qemu_request_with_cargo`: default ArceOS QEMU keeps a FAT32 rootfs.
         crate::execution::qemu::apply_smp_qemu_arg(&mut qemu, request.smp);
         rootfs::prepare_default_qemu_fat32_rootfs(self.app.workspace_root(), &qemu)?;
-        crate::execution::qemu::append_backtrace_map(
-            &mut qemu,
+        let symbol_initramfs = crate::execution::qemu::prepare_qemu_initramfs_with_symbols(
+            &qemu,
             &output.elf_path.with_extension("axbt"),
             &request.target,
         )?;
+        if let Some(archive) = &symbol_initramfs {
+            qemu.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+        }
         self.app
             .prepare_elf_artifact(output.elf_path, qemu.to_bin)
             .await?;
@@ -570,10 +600,13 @@ impl ArceOS {
             })?;
         let output = self.build_c_app_request(&request, app_dir, app_name)?;
         let mut uboot = uboot;
-        crate::execution::qemu::append_backtrace_map_to_initramfs(
-            &mut uboot.boot.initramfs,
+        let symbol_initramfs = crate::execution::qemu::prepare_initramfs_with_symbols(
+            uboot.boot.initramfs.as_deref().map(Path::new),
             &output.elf_path.with_extension("axbt"),
         )?;
+        if let Some(archive) = &symbol_initramfs {
+            uboot.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+        }
         self.app.prepare_elf_artifact(output.elf_path, true).await?;
         self.app.run_prepared_uboot(uboot).await
     }

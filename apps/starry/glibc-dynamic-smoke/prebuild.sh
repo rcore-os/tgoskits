@@ -2,6 +2,7 @@
 set -euo pipefail
 
 app_dir="${STARRY_APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+common_dir="$(cd "$app_dir/../dynamic-smoke-common" && pwd)"
 overlay_dir="${STARRY_OVERLAY_DIR:-}"
 
 if [[ -z "$overlay_dir" ]]; then
@@ -76,10 +77,15 @@ CC="${GCC_PREFIX}-gcc"
 CXX="${GCC_PREFIX}-g++"
 
 # Existing smoke binaries
+"$CC" -fPIC -shared -o "$build_dir/libglibc-dynplug.so" "$common_dir/libdynplug.c"
 "$CC" -o "$build_dir/glibc-dynamic-smoke" "$app_dir/glibc-dynamic-smoke.c"
 "$CC" -o "$build_dir/proc-self-exe-test" "$app_dir/proc-self-exe-test.c"
 "$CC" -o "$build_dir/pthread-test" "$app_dir/pthread-test.c" -lpthread
 "$CC" -o "$build_dir/regex-test" "$app_dir/regex-test.c"
+"$CC" -DEXPECT_DLCLOSE_DTOR=1 '-DDYNPLUG_PATH="/usr/lib/libglibc-dynplug.so"' \
+    -o "$build_dir/dlopen-tls-test" "$common_dir/dlopen-tls-test.c" -lpthread -ldl
+"$CC" -o "$build_dir/signal-test" "$common_dir/signal-test.c" -lpthread
+"$CC" -o "$build_dir/locale-test" "$app_dir/locale-test.c"
 
 # Advanced dynamic loader, $ORIGIN multi-level chain, LD_PRELOAD/RTLD_NEXT, and pthread_atfork
 "$CC" -Wall -Wextra -Werror -fPIC -shared -o "$build_dir/libchain_b.so" "$app_dir/libchain_b.c" -lpthread
@@ -118,10 +124,14 @@ fi
 [[ -f "$LIBSTDCXX" ]] || { echo "ERROR: libstdc++.so.6 not found at $LIBSTDCXX" >&2; exit 1; }
 [[ -f "$LIBGCC_S" ]] || { echo "ERROR: libgcc_s.so.1 not found at $LIBGCC_S" >&2; exit 1; }
 
+install -Dm0755 "$build_dir/libglibc-dynplug.so" "$overlay_dir/usr/lib/libglibc-dynplug.so"
 install -Dm0755 "$build_dir/glibc-dynamic-smoke" "$overlay_dir/usr/bin/glibc-dynamic-smoke"
 install -Dm0755 "$build_dir/proc-self-exe-test" "$overlay_dir/usr/bin/proc-self-exe-test"
 install -Dm0755 "$build_dir/pthread-test" "$overlay_dir/usr/bin/pthread-test"
 install -Dm0755 "$build_dir/regex-test" "$overlay_dir/usr/bin/regex-test"
+install -Dm0755 "$build_dir/dlopen-tls-test" "$overlay_dir/usr/bin/dlopen-tls-test"
+install -Dm0755 "$build_dir/signal-test" "$overlay_dir/usr/bin/signal-test"
+install -Dm0755 "$build_dir/locale-test" "$overlay_dir/usr/bin/locale-test"
 install -Dm0755 "$build_dir/loader-advanced-test" "$overlay_dir/usr/bin/loader-advanced-test"
 install -Dm0755 "$build_dir/cxx-exception-test" "$overlay_dir/usr/bin/cxx-exception-test"
 install -Dm0755 "$build_dir/utf8-iconv-test" "$overlay_dir/usr/bin/utf8-iconv-test"

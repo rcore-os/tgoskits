@@ -8,7 +8,7 @@ id = "run-clippy"
 name = "Incremental Clippy"
 fetch_depth = "incremental"
 download_xtask_bin_artifact = true
-command = "bash scripts/test/ci_workspace.sh clippy"
+command = 'cargo xtask clippy --since "$SINCE_REF" --fallback-full'
 
 [[check]]
 id = "test-with-std"
@@ -16,15 +16,48 @@ name = "std tests"
 fetch_depth = "incremental"
 download_xtask_bin_artifact = true
 timeout_minutes = 60
-command = "bash scripts/test/ci_workspace.sh std"
-pull_request_command = 'bash scripts/test/ci_workspace.sh std "$SINCE_REF"'
+command = "cargo xtask test"
+pull_request_command = 'cargo xtask test --since "$SINCE_REF" --fallback-full'
+
+[[check]]
+id = "test-task-switch-cross"
+name = "task-switch cross-test"
+download_xtask_bin_artifact = true
+impact_paths = ["apps/arceos/task-switch"]
+command = "cargo xtask cross-test --arch aarch64 -p task-switch --no-default-features"
+
+[[check]]
+id = "test-qperf"
+name = "qperf host regression and prebuild"
+impact_paths = ["tools/qperf", "apps/qperf"]
+command = '''
+cargo test -p qperf --test reg
+python3 tools/qperf/tests/prebuild.py
+'''
+
+[[check]]
+id = "test-linux-perf-download"
+name = "linux-perf board init download recovery"
+impact_paths = ["apps/starry/linux-perf"]
+command = "python3 apps/starry/linux-perf/test-download.py"
+
+[[check]]
+id = "check-posix-bindings"
+name = "POSIX binding generator ABI"
+impact_packages = ["ax-posix-api"]
+command = "python3 scripts/test/check_posix_bindings.py"
+
+[[check]]
+id = "check-kernel-tls-modes"
+name = "Kernel TLS feature propagation"
+impact_packages = ["cpu-local", "ax-cpu"]
+command = "python3 scripts/test/check_kernel_tls_modes.py"
 
 [[check]]
 id = "test-axbuild-independent"
 name = "axbuild independent package and consumer"
 fetch_depth = "100"
 timeout_minutes = 45
-cache_key = ""
 command = '''
 python3 scripts/test/check_axbuild_independence.py --since "$SINCE_REF"
 '''
@@ -35,6 +68,8 @@ name = "rsext4 fuzz targets build"
 # The fuzz crate has its own workspace, so cargo xtask never builds it.
 # Building the targets keeps them compiling against the rsext4 API; this does not run fuzzing.
 timeout_minutes = 30
+impact_packages = ["rsext4"]
+impact_paths = ["fs/rsext4"]
 command = '''
 cargo build --manifest-path fs/rsext4/fuzz/Cargo.toml --bins
 '''

@@ -31,6 +31,7 @@ pub struct ProviderSlot<T: Sync + 'static> {
 }
 
 impl<T: Sync + 'static> ProviderSlot<T> {
+    /// Creates an empty provider slot suitable for use in a `static`.
     pub const fn new() -> Self {
         Self {
             table: AtomicPtr::new(ptr::null_mut()),
@@ -53,6 +54,10 @@ impl<T: Sync + 'static> ProviderSlot<T> {
         }
     }
 
+    /// Returns the installed provider table, or `None` if none is installed.
+    ///
+    /// Once installation succeeds, the returned reference remains valid for
+    /// the entire program lifetime.
     pub fn get(&self) -> Option<&'static T> {
         // SAFETY: Only references with `'static` lifetime and proper alignment are stored via
         // `install`. The pointer is either null or points to an immutable, valid `T` that lives
@@ -60,6 +65,9 @@ impl<T: Sync + 'static> ProviderSlot<T> {
         unsafe { self.table.load(Ordering::Acquire).as_ref() }
     }
 
+    /// Returns the installed provider table or panics if none is installed.
+    ///
+    /// `what` names the missing provider in the panic message.
     pub fn require(&self, what: &str) -> &'static T {
         self.get()
             .unwrap_or_else(|| panic!("{} provider is not installed", what))
@@ -101,6 +109,8 @@ pub struct FileOps {
     ) -> *mut File,
     /// Linux `get_unused_fd_flags()`: a descriptor, or a negative errno.
     pub get_unused_fd_flags: unsafe extern "C" fn(flags: c_int) -> c_int,
+    /// Linux `put_unused_fd()`: releases a descriptor obtained from
+    /// `get_unused_fd_flags` before a file has been installed into it.
     pub put_unused_fd: unsafe extern "C" fn(fd: c_int),
     /// Transfer the caller's owned LinuxKPI shmem-file reference into `fd`.
     pub fd_install: unsafe extern "C" fn(fd: c_int, file: *mut File),
@@ -121,8 +131,11 @@ pub struct EventfdOps {
     pub ctx_put: unsafe extern "C" fn(ctx: *mut c_void),
 }
 
+/// Install-once slot for the host task and credential provider.
 pub static TASK: ProviderSlot<TaskOps> = ProviderSlot::new();
+/// Install-once slot for the host Linux file-descriptor provider.
 pub static FILES: ProviderSlot<FileOps> = ProviderSlot::new();
+/// Install-once slot for the host eventfd provider.
 pub static EVENTFD: ProviderSlot<EventfdOps> = ProviderSlot::new();
 
 // ---------------------------------------------------------------------------
@@ -322,14 +335,26 @@ pub unsafe extern "C" fn eventfd_ctx_put(ctx: *mut c_void) {
 // Installation
 // ---------------------------------------------------------------------------
 
+/// Installs the host's task and credential operations.
+///
+/// Reinstalling the same table is a no-op; attempting to replace it with a
+/// different table returns an error.
 pub fn install_task_ops(ops: &'static TaskOps) -> Result<(), &'static str> {
     TASK.install(ops)
 }
 
+/// Installs the host's Linux file-descriptor operations.
+///
+/// Reinstalling the same table is a no-op; attempting to replace it with a
+/// different table returns an error.
 pub fn install_file_ops(ops: &'static FileOps) -> Result<(), &'static str> {
     FILES.install(ops)
 }
 
+/// Installs the host's eventfd operations.
+///
+/// Reinstalling the same table is a no-op; attempting to replace it with a
+/// different table returns an error.
 pub fn install_eventfd_ops(ops: &'static EventfdOps) -> Result<(), &'static str> {
     EVENTFD.install(ops)
 }

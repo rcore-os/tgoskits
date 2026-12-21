@@ -17,6 +17,22 @@ use crate::{
     superblock::Ext4Superblock,
 };
 
+/// Progress observed by the actual directory mutation owner, not by lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DirectoryInsertion {
+    #[default]
+    NotInstalled,
+    Installed,
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DirectoryEntryToInsert<'a> {
+    pub inode: InodeNumber,
+    pub name: FileName<'a>,
+    pub file_type: u8,
+}
+
 /// Inserts a child entry into a parent directory, extending the directory if needed.
 ///
 /// The flow first scans existing directory blocks for reusable space, then falls
@@ -51,15 +67,42 @@ pub(crate) fn insert_dir_entry_raw<B: BlockIo>(
     child_name: FileName<'_>,
     file_type: u8,
 ) -> Ext4Result<()> {
+    insert_dir_entry_tracked(
+        fs,
+        device,
+        parent_ino_num,
+        parent_inode,
+        DirectoryEntryToInsert {
+            inode: child_ino,
+            name: child_name,
+            file_type,
+        },
+        &mut DirectoryInsertion::NotInstalled,
+    )
+}
+
+/// Records installation separately from later flush/timestamp failures.
+pub(crate) fn insert_dir_entry_tracked<B: BlockIo>(
+    fs: &mut Ext4FileSystem,
+    device: &mut Jbd2Dev<B>,
+    parent_ino_num: InodeNumber,
+    parent_inode: &mut Ext4Inode,
+    entry: DirectoryEntryToInsert<'_>,
+    progress: &mut DirectoryInsertion,
+) -> Ext4Result<()> {
+    let DirectoryEntryToInsert {
+        inode: child_ino,
+        name: child_name,
+        file_type,
+    } = entry;
     if parent_inode.i_flags & Ext4Inode::EXT4_INDEX_FL != 0 {
         return insert_indexed_directory_entry(
             fs,
             device,
             parent_ino_num,
             parent_inode,
-            child_ino,
-            child_name,
-            file_type,
+            entry,
+            progress,
         );
     }
 
@@ -139,6 +182,7 @@ pub(crate) fn insert_dir_entry_raw<B: BlockIo>(
                         let nlen = full_entry.name_len as usize;
                         data[offset + 8..offset + 8 + nlen]
                             .copy_from_slice(&full_entry.name[..nlen]);
+                        *progress = DirectoryInsertion::Installed;
                         inserted = true;
                         modified_phys = Some(phys);
                         update_ext4_dirblock_csum32(
@@ -168,6 +212,7 @@ pub(crate) fn insert_dir_entry_raw<B: BlockIo>(
                         let nlen = full_entry.name_len as usize;
                         data[new_off + 8..new_off + 8 + nlen]
                             .copy_from_slice(&full_entry.name[..nlen]);
+                        *progress = DirectoryInsertion::Installed;
                         inserted = true;
                         modified_phys = Some(phys);
                         update_ext4_dirblock_csum32(
@@ -200,15 +245,7 @@ pub(crate) fn insert_dir_entry_raw<B: BlockIo>(
             .superblock
             .has_feature_compat(Ext4Superblock::EXT4_FEATURE_COMPAT_DIR_INDEX)
     {
-        return make_indexed_directory(
-            fs,
-            device,
-            parent_ino_num,
-            parent_inode,
-            child_ino,
-            child_name,
-            file_type,
-        );
+        return make_indexed_directory(fs, device, parent_ino_num, parent_inode, entry, progress);
     }
 
     let block_bytes = fs.block_size();
@@ -237,6 +274,8 @@ pub(crate) fn insert_dir_entry_raw<B: BlockIo>(
 
     // No existing record could host the child, so append a fresh directory block.
     let new_block = fs.alloc_block(device)?;
+    // Mapping growth can partially publish before the final parent update.
+    *progress = DirectoryInsertion::Unknown;
     parent_inode.set_size(new_size as u64);
     parent_inode.set_blocks_count(newv, block_bytes as u32, huge_file_feature)?;
 
@@ -290,5 +329,6 @@ pub(crate) fn insert_dir_entry_raw<B: BlockIo>(
         Ext4InodeMetadataUpdate::parent_dir_change(),
     )?;
 
+    *progress = DirectoryInsertion::Installed;
     Ok(())
 }

@@ -28,3 +28,9 @@ pub(crate) mod counters;
 
 #[cfg(axtest)]
 pub use crate::sched::system::pi_schedule_test_probe_snapshot;
+
+#[cfg(feature = "fault-injection")]
+pub(crate) mod park_wake_race;
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub use park_wake_race::ParkWakeGate;

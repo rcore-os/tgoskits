@@ -1,5 +1,6 @@
 use super::*;
 
+/// Pending Phytium MCI bus-management operation with owner and generation tracking.
 pub struct BusRequest {
     pub(super) owner: usize,
     pub(super) id: u64,

@@ -2,13 +2,17 @@ use alloc::{borrow::Cow, boxed::Box, string::ToString, sync::Arc, vec::Vec};
 use core::{
     ffi::c_int,
     hint::likely,
+    ops::ControlFlow,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
-use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext};
+use ax_fs_ng::{
+    file::FileCursor,
+    vfs::{FileBackend, FileFlags, FsContext, ResolveFlags},
+};
 use axfs_ng_vfs::{
-    DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, MountUseGuard,
-    NodeFlags, NodeType, PinnedLocation, VfsResult,
+    DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, NodeFlags, NodeType,
+    PinnedLocation, VfsResult,
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::{
@@ -22,6 +26,7 @@ use crate::{
     device::{DeviceOpen, driver_at},
     file::{IoDst, IoSrc},
     mm::{SharedMapping, VmPtr},
+    pseudofs::StarryLinkResolver,
     sync::Mutex,
     task::{
         PidIdentity, PidNumber, current_pid_view, current_user_task,
@@ -32,33 +37,38 @@ use crate::{
 // FusionIO/directFS atomic-write toggle used by MySQL.
 const DFS_IOCTL_ATOMIC_WRITE_SET: u32 = 0x4004_9502;
 
-pub fn with_fs<R>(
-    dirfd: c_int,
-    f: impl FnOnce(&mut FsContext) -> StarryResult<R>,
-) -> StarryResult<R> {
-    let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let mut fs = fs_context.lock();
+/// Takes the context before invoking inode operations.
+pub(crate) fn current_fs_snapshot() -> FsContext {
+    let context = ax_fs_ng::vfs::current_fs_context();
+    // Readers only copy an Arc. Give another CPU a short chance to finish
+    // that copy before parking. Writers may sleep, so always bound the wait.
+    for _ in 0..16 {
+        if let Some(fs) = context.try_lock() {
+            return fs
+                .clone()
+                .with_link_resolver(crate::pseudofs::starry_link_resolver);
+        }
+        core::hint::spin_loop();
+    }
+    let fs = context.lock().clone();
+    fs.with_link_resolver(crate::pseudofs::starry_link_resolver)
+}
+
+pub(crate) fn fs_snapshot(dirfd: c_int) -> StarryResult<FsContext> {
+    let fs = current_fs_snapshot();
     if dirfd == AT_FDCWD {
-        f(&mut fs)
+        Ok(fs)
     } else {
         let directory = Directory::from_fd(dirfd)?;
-        f(&mut fs.with_dirfd(directory.inner().clone())?)
+        Ok(fs.with_current_dir(directory.inner().clone())?)
     }
 }
 
-/// Captures the pathname start and root before invoking inode operations.
 pub(crate) fn with_fs_snapshot<R>(
     dirfd: c_int,
     f: impl FnOnce(&FsContext) -> StarryResult<R>,
 ) -> StarryResult<R> {
-    let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let fs = fs_context.lock().clone();
-    if dirfd == AT_FDCWD {
-        f(&fs)
-    } else {
-        let directory = Directory::from_fd(dirfd)?;
-        f(&fs.with_dirfd(directory.inner().clone())?)
-    }
+    f(&fs_snapshot(dirfd)?)
 }
 
 pub enum ResolveAtResult {
@@ -105,24 +115,38 @@ pub fn resolve_fd(fd: c_int) -> StarryResult<ResolveAtResult> {
 }
 
 /// Resolves the same dirfd/empty-path contract with directory search admission.
-pub fn resolve_at_checked(
+pub(crate) fn resolve_at(
     dirfd: c_int,
     path: Option<&str>,
     flags: u32,
-    check_search: impl Fn(&Location) -> VfsResult<()>,
+    cred: &crate::task::Cred,
 ) -> StarryResult<ResolveAtResult> {
-    let check = |_: &FsContext, directory: &Location| check_search(directory);
-    resolve_at_with_search(dirfd, path, flags, Some(&check)).map(|(result, ..)| result)
+    resolve_at_with_search(dirfd, path, flags, cred, AtTarget::Location)
 }
 
-type SearchCheck<'a> = Option<&'a dyn Fn(&FsContext, &Location) -> VfsResult<()>>;
+/// Resolves a metadata target without reopening it, including terminal objects.
+pub(crate) fn resolve_at_metadata(
+    dirfd: c_int,
+    path: Option<&str>,
+    flags: u32,
+    cred: &crate::task::Cred,
+) -> StarryResult<ResolveAtResult> {
+    resolve_at_with_search(dirfd, path, flags, cred, AtTarget::Metadata)
+}
+
+#[derive(Clone, Copy)]
+enum AtTarget {
+    Location,
+    Metadata,
+}
 
 fn resolve_at_with_search(
     dirfd: c_int,
     path: Option<&str>,
     flags: u32,
-    search: SearchCheck<'_>,
-) -> StarryResult<(ResolveAtResult, Option<Location>, Vec<Location>)> {
+    cred: &crate::task::Cred,
+    target: AtTarget,
+) -> StarryResult<ResolveAtResult> {
     match path {
         Some("") | None => {
             if flags & AT_EMPTY_PATH == 0 {
@@ -130,14 +154,10 @@ fn resolve_at_with_search(
             }
             if dirfd == AT_FDCWD {
                 return with_fs_snapshot(dirfd, |fs| {
-                    Ok((
-                        ResolveAtResult::File(fs.current_dir().clone()),
-                        None,
-                        Vec::new(),
-                    ))
+                    Ok(ResolveAtResult::File(fs.current_dir().clone()))
                 });
             }
-            Ok((resolve_fd(dirfd)?, None, Vec::new()))
+            resolve_fd(dirfd)
         }
         Some(path) => {
             let dirfd = if path.starts_with('/') {
@@ -146,52 +166,36 @@ fn resolve_at_with_search(
                 dirfd
             };
             with_fs_snapshot(dirfd, |fs| {
-                let boundary = fs.permission_boundary().cloned();
-                if let Some(check) = search {
-                    let (location, searched) = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-                        fs.resolve_no_follow_with_search_checked(path, |directory| {
-                            check(fs, directory)
-                        })
-                    } else {
-                        fs.resolve_with_search_checked(path, |directory| check(fs, directory))
-                    }?;
-                    return Ok((ResolveAtResult::File(location), boundary, searched));
+                let check_search = |dir: &Location| cred.check_search(dir);
+                let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+                if matches!(target, AtTarget::Metadata) {
+                    return Ok(
+                        match fs.resolve_with_terminal(
+                            path,
+                            ResolveFlags::empty(),
+                            follow,
+                            &mut StarryLinkResolver,
+                            check_search,
+                        )? {
+                            ControlFlow::Continue(location) => ResolveAtResult::File(location),
+                            ControlFlow::Break(terminal) => {
+                                ResolveAtResult::Other(terminal.into_file_like())
+                            }
+                        },
+                    );
                 }
-                let (location, searched) = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-                    fs.resolve_no_follow_with_search(path)
+                let location = if follow {
+                    fs.resolve_checked(path, check_search)
                 } else {
-                    fs.resolve_with_search(path)
+                    fs.resolve_no_follow_checked(path, check_search)
                 }?;
-                Ok((ResolveAtResult::File(location), boundary, searched))
+                Ok(ResolveAtResult::File(location))
             })
         }
     }
 }
 
-pub fn resolve_at_with_boundary(
-    dirfd: c_int,
-    path: Option<&str>,
-    flags: u32,
-) -> StarryResult<(ResolveAtResult, Option<Location>, Vec<Location>)> {
-    resolve_at_with_search(dirfd, path, flags, None)
-}
-
-/// Resolves an `*at` path with a credential-aware search check while retaining
-/// the directory trace needed for dirfd boundary validation.
-pub fn resolve_at_with_boundary_checked(
-    dirfd: c_int,
-    path: Option<&str>,
-    flags: u32,
-    check_search: impl Fn(&FsContext, &Location) -> VfsResult<()>,
-) -> StarryResult<(ResolveAtResult, Option<Location>, Vec<Location>)> {
-    resolve_at_with_search(dirfd, path, flags, Some(&check_search))
-}
-
-pub fn resolve_at(dirfd: c_int, path: Option<&str>, flags: u32) -> StarryResult<ResolveAtResult> {
-    resolve_at_with_boundary(dirfd, path, flags).map(|(result, ..)| result)
-}
-
-pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
+fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
     let ty = metadata.node_type as u8;
     let perm = metadata.mode.bits() as u32;
     let mode = ((ty as u32) << 12) | perm;
@@ -226,7 +230,7 @@ pub struct File {
     nonblock: AtomicBool,
     owner: Mutex<Option<FileOwner>>,
     detached_mount: Option<DetachedMount>,
-    _mount_use: MountUseGuard,
+    _mount_use: PinnedLocation,
 }
 
 impl File {
@@ -297,7 +301,10 @@ impl File {
         device: Option<Arc<DeviceOpen>>,
         poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
     ) -> VfsResult<Self> {
-        let mount_use = inner.location().mountpoint().acquire_use()?;
+        let mount_use = match inner.mount_lease() {
+            Some(pin) => pin.clone(),
+            None => PinnedLocation::new(inner.location().clone())?,
+        };
         Ok(Self {
             inner,
             open_flags,
@@ -325,16 +332,57 @@ impl File {
 
 impl File {
     fn node_flags(&self) -> NodeFlags {
-        self.device
-            .as_ref()
-            .map_or_else(
-                || self.inner.location().flags(),
-                |device| device.driver.flags(),
-            )
+        self.device.as_ref().map_or_else(
+            || self.inner.io_flags(),
+            |device| device.driver.flags(),
+        )
     }
 
     fn is_blocking(&self) -> bool {
         self.node_flags().contains(NodeFlags::BLOCKING)
+    }
+
+    /// Use the borrowed writer for an ordered transfer, including poll retries.
+    pub(crate) fn write_with_cursor(
+        &self,
+        src: &mut IoSrc,
+        mut cursor: Option<&mut FileCursor<'_>>,
+    ) -> StarryResult<usize> {
+        let inner = self.inner();
+        let packet_record = if !self.is_blocking() && self.node_flags().contains(NodeFlags::PACKET)
+        {
+            inner.access(FileFlags::WRITE)?;
+            Some(Self::stage_packet_record(src)?)
+        } else {
+            None
+        };
+        let mut write = |src: &mut IoSrc| match cursor.as_deref_mut() {
+            Some(writer) => writer.write(src),
+            None => inner.write(src),
+        };
+        let result: StarryResult<usize> = if likely(self.is_blocking()) {
+            Ok(write(src)?)
+        } else {
+            let task = current_user_task();
+            block_on_user(
+                &task,
+                poll_io(self, IoEvents::OUT, self.nonblocking(), || {
+                    if let Some(record) = &packet_record {
+                        Ok(write(&mut record.as_slice())?)
+                    } else {
+                        Ok(write(&mut *src)?)
+                    }
+                }),
+            )
+            .into_result()?
+        };
+        if let Ok(bytes) = result
+            && bytes > 0
+        {
+            let path = path_for(inner.location()).into_owned();
+            crate::file::inotify::notify_modify_path(&path);
+        }
+        result
     }
 
     fn stage_packet_record(src: &mut IoSrc<'_>) -> StarryResult<Vec<u8>> {
@@ -387,36 +435,7 @@ impl FileLike for File {
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
-        let inner = self.inner();
-        let packet_record = if !self.is_blocking() && self.node_flags().contains(NodeFlags::PACKET) {
-            inner.access(FileFlags::WRITE)?;
-            Some(Self::stage_packet_record(src)?)
-        } else {
-            None
-        };
-        let result: StarryResult<usize> = if likely(self.is_blocking()) {
-            Ok(inner.write(src)?)
-        } else {
-            let task = current_user_task();
-            block_on_user(
-                &task,
-                poll_io(self, IoEvents::OUT, self.nonblocking(), || {
-                    if let Some(record) = &packet_record {
-                        Ok(inner.write(record.as_slice())?)
-                    } else {
-                        Ok(inner.write(&mut *src)?)
-                    }
-                }),
-            )
-            .into_result()?
-        };
-        if let Ok(bytes) = result
-            && bytes > 0
-        {
-            let path = path_for(inner.location()).into_owned();
-            crate::file::inotify::notify_modify_path(&path);
-        }
-        result
+        self.write_with_cursor(src, None)
     }
 
     fn stat(&self) -> StarryResult<Kstat> {
@@ -583,7 +602,6 @@ impl Pollable for File {
 
 /// Directory wrapper for `ax_fs_ng::fops::Directory`.
 pub struct Directory {
-    inner: PinnedLocation,
     // Serialize the complete getdents/lseek transition for one open file
     // description. This is a sleepable mutex because filesystem reads may
     // block; dup/fork share the Directory and therefore this position.
@@ -594,6 +612,8 @@ pub struct Directory {
     /// Whether this is the original handle returned by fsmount(2).
     /// Reopening it as a normal directory deliberately drops this authority.
     detached_mount: Option<DetachedMount>,
+    // Keep the admitted lease through directory read-state destruction.
+    inner: PinnedLocation,
 }
 
 pub(crate) struct DirectoryPosition {
@@ -603,20 +623,27 @@ pub(crate) struct DirectoryPosition {
 
 impl Directory {
     pub fn new(inner: Location, open_flags: u32) -> VfsResult<Self> {
+        Self::from_admitted(PinnedLocation::new(inner)?, open_flags)
+    }
+
+    /// Consumes an already admitted directory without acquiring another lease.
+    pub(crate) fn from_admitted(inner: PinnedLocation, open_flags: u32) -> VfsResult<Self> {
         Self::with_kind(inner, open_flags, None)
     }
 
     pub(crate) fn new_detached_mount(mount: DetachedMount, open_flags: u32) -> VfsResult<Self> {
-        Self::with_kind(mount.root_location(), open_flags, Some(mount))
+        let pin = PinnedLocation::new(mount.root_location())?;
+        Self::with_kind(pin, open_flags, Some(mount))
     }
 
     fn with_kind(
-        inner: Location,
+        inner: PinnedLocation,
         open_flags: u32,
         detached_mount: Option<DetachedMount>,
     ) -> VfsResult<Self> {
+        inner.check_is_dir()?;
         Ok(Self {
-            inner: PinnedLocation::new(inner)?,
+            inner,
             position: Mutex::new(DirectoryPosition {
                 cursor: DirectoryCursor::START,
                 read_state: None,

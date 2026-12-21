@@ -195,10 +195,31 @@ pub(crate) fn dma_coherency_from_acpi_cca(
     }
 }
 
+/// Builds interrupt bindings from an FDT device's first interrupt entry.
+///
+/// The interrupt parent is resolved to a registered `rdif_intc::Intc` provider.
+/// Returns an empty [`BindingInfo`] when the node declares no interrupts.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if the interrupt parent cannot be resolved or does
+/// not expose an interrupt-controller interface.
 pub fn binding_info_from_fdt(info: &FdtInfo<'_>) -> Result<BindingInfo, OnProbeError> {
     Ok(BindingInfo::with_binding_irq(resolve_fdt_irq(info)?))
 }
 
+/// Resolves the named FDT interrupt into a binding.
+///
+/// Returns `Ok(None)` when the node declares no interrupts at all. If
+/// interrupts exist, `name` must appear in `interrupt-names` and select a
+/// present interrupt whose parent is a registered interrupt-controller
+/// provider.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if the name is missing, has no matching interrupt,
+/// the parent is not registered, or the parent lacks an interrupt-controller
+/// interface.
 pub fn binding_irq_from_named_fdt_interrupt(
     node: &rdrive::probe::fdt::NodeType<'_>,
     name: &str,
@@ -239,12 +260,19 @@ pub fn binding_irq_from_named_fdt_interrupt(
     )?))
 }
 
+/// Builds interrupt bindings from an ACPI device's primary IRQ route.
+///
+/// Returns an empty [`BindingInfo`] when the device has no resolved route.
 pub fn binding_info_from_acpi(info: &AcpiInfo<'_>) -> Result<BindingInfo, OnProbeError> {
     Ok(BindingInfo::with_binding_irq(
         info.irq_route().map(BindingIrq::from),
     ))
 }
 
+/// Builds interrupt bindings from an optional ACPI GSI route.
+///
+/// A `None` route produces an empty [`BindingInfo`]. The `_path` argument is
+/// reserved for caller context and is not used by the current implementation.
 pub fn binding_info_from_acpi_route(
     _path: &str,
     route: Option<rdrive::probe::acpi::AcpiGsiRoute>,
@@ -346,6 +374,16 @@ mod dma_coherency_unit_tests {
 }
 
 #[cfg(feature = "pci")]
+/// Builds interrupt bindings for a PCI endpoint from its firmware INTx route.
+///
+/// When the requirement is [`crate::PciIrqRequirement::Required`], an
+/// unresolved interrupt is rejected; optional devices receive an empty binding
+/// instead.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if INTx resolution fails or an interrupt is
+/// required but unavailable.
 pub fn binding_info_from_pci(
     info: rdrive::probe::pci::PciInfo,
     requirement: crate::PciIrqRequirement,

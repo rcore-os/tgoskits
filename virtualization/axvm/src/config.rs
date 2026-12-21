@@ -34,7 +34,10 @@ pub enum GuestBootPolicy {
     KeepConfigured,
     /// Adjust the kernel load address for boot protocols that require a
     /// reserved area inside the primary guest memory region.
-    AdjustKernelForBootProtocol { protocol: VMBootProtocol },
+    AdjustKernelForBootProtocol {
+        /// Boot protocol whose reserved boot area determines kernel placement.
+        protocol: VMBootProtocol,
+    },
 }
 
 /// A part of `AxVMConfig`, which represents a `VCpu`.
@@ -114,18 +117,31 @@ pub struct AxVMConfig {
 /// Parameters used to build an [`AxVMConfig`].
 #[derive(Debug, Default)]
 pub struct AxVMConfigParams {
+    /// Numeric VM identifier assigned by configuration.
     pub id: usize,
+    /// Human-readable VM name.
     pub name: String,
+    /// vCPU count and physical CPU placement configuration.
     pub phys_cpu_ls: PhysCpuList,
+    /// BSP and AP guest entry addresses.
     pub cpu_config: AxVCpuConfig,
+    /// Kernel, firmware, DTB, and ramdisk image settings.
     pub image_config: VMImageConfig,
+    /// Explicit host-device assignments passed through to the guest.
     pub pass_through_devices: Vec<HostDeviceAssignment>,
+    /// Grouped physical-device paths excluded from default passthrough selection.
     pub excluded_devices: Vec<Vec<String>>,
+    /// Resolved host addresses identity-mapped into the guest address space.
     pub pass_through_addresses: Vec<HostAddressAssignment>,
+    /// Guest ranges excluded from default identity passthrough mapping.
     pub reserved_address_ranges: Vec<ReservedAddressConfig>,
+    /// Host I/O-port ranges passed through to the guest.
     pub pass_through_ports: Vec<HostPortAssignment>,
+    /// Initial guest physical address-space population policy.
     pub address_space_policy: AddressSpacePolicy,
+    /// Configured guest memory regions and mapping types.
     pub memory_regions: Vec<VmMemConfig>,
+    /// Policy for deriving runtime kernel load addresses.
     pub boot_policy: GuestBootPolicy,
     /// Machine-owned virtual serial resources.
     pub serial_profile: Option<GuestSerialProfile>,
@@ -140,6 +156,12 @@ pub struct AxVMConfigParams {
 }
 
 impl AxVMConfig {
+    /// Builds a runtime VM configuration from `params`.
+    ///
+    /// Machine profile defaults supply the GIC, PLIC, and timer profiles and
+    /// the serial profile when `params.serial_profile` is `None`. If no serial
+    /// backend factory is supplied, the configuration uses
+    /// [`NullSerialBackendFactory`].
     pub fn new(params: AxVMConfigParams) -> Self {
         let machine = crate::machine::current_machine_profile(params.phys_cpu_ls.cpu_num());
         let serial_profile = params.serial_profile.unwrap_or(machine.serial);
@@ -488,6 +510,7 @@ pub struct PhysCpuList {
     cpu_num: usize,
     phys_cpu_ids: Option<Vec<usize>>,
     phys_cpu_sets: Option<Vec<usize>>,
+    exclusive_vcpus: Vec<usize>,
 }
 
 impl PhysCpuList {
@@ -501,7 +524,19 @@ impl PhysCpuList {
             cpu_num,
             phys_cpu_ids,
             phys_cpu_sets,
+            exclusive_vcpus: Vec::new(),
         }
+    }
+
+    /// Requests exclusive CPU leases for the selected vCPUs.
+    /// Placement and host capabilities are validated during VM preparation.
+    pub fn with_exclusive_vcpus(mut self, vcpus: Vec<usize>) -> Self {
+        self.exclusive_vcpus = vcpus;
+        self
+    }
+
+    pub(crate) fn exclusive_vcpus(&self) -> &[usize] {
+        &self.exclusive_vcpus
     }
 
     /// Returns vCpu id list and its corresponding pCpu affinity list, as well as its physical id.

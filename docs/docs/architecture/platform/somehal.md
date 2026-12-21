@@ -43,8 +43,8 @@ pub fn init(kernel: &'static dyn KernelOp) {
 在本地 IRQ 屏蔽时调用 `initialize_boot_resources()` 接收资源池和 initramfs，
 再进行内存接管。主核安装运行时页表后，`post_paging()` 核对
 `current_cpu_idx() == Some(0)` 和 IRQ 屏蔽状态，补齐次核启动记录并初始化
-`rdrive`。[平台初始化接口](../../../../platforms/somehal/src/lib.rs) ·
-[动态平台入口](../../../../platforms/axplat-dyn/src/boot.rs)
+`rdrive`。[平台初始化接口](https://github.com/rcore-os/tgoskits/blob/dev/platforms/somehal/src/lib.rs) ·
+[动态平台入口](https://github.com/rcore-os/tgoskits/blob/dev/platforms/axplat-dyn/src/boot.rs)
 
 默认次核回调接收 `PerCpuMeta`，使用 C ABI，进入后停驻当前 CPU。
 

@@ -26,7 +26,9 @@ use crate::{
 /// Mutual exclusion lock supporting wait/wound and wait/die acquisition protocols.
 #[repr(C)]
 pub struct WwMutex {
+    /// Embedded Linux mutex that provides mutual exclusion for the lock word.
     pub base: Mutex,
+    /// Current holder's acquisition context, or null when no context holds it.
     pub ctx: *mut WwAcquireCtx,
 }
 
@@ -37,7 +39,9 @@ const _: [(); 24] = [(); core::mem::offset_of!(WwMutex, ctx)];
 /// Class definition for wait/wound locks specifying acquisition class characteristics.
 #[repr(C)]
 pub struct WwClass {
+    /// Atomic ticket counter supplying ordering stamps to acquisition contexts.
     pub stamp: AtomicU64,
+    /// Nonzero for wait/die semantics; zero for wound/wait semantics.
     pub is_wait_die: u16,
 }
 

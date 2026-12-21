@@ -17,23 +17,35 @@ use drm_kapi::types::{DrmMm, DrmMmNode, RbNode, RbRoot, Rwlock};
 use crate::drm_file_types::DrmFile;
 
 #[repr(C, align(8))]
+/// Per-file accounting entry stored in a VMA offset node's `vm_files` tree.
 pub struct DrmVmaOffsetFile {
+    /// Red-black tree node linking this entry under its owning DRM file.
     pub vm_rb: RbNode,
+    /// DRM file that owns the mappings counted by this entry.
     pub vm_tag: *mut DrmFile,
+    /// Number of VMAs owned by `vm_tag` that reference the offset node.
     pub vm_count: u64,
 }
 
 #[repr(C, align(8))]
+/// Fake mmap offset interval node with per-file mapping accounting.
 pub struct DrmVmaOffsetNode {
+    /// Read/write lock protecting this node's VMA reference tree.
     pub vm_lock: Rwlock,
+    /// Memory-manager node describing the reserved offset interval and size.
     pub vm_node: DrmMmNode,
+    /// Red-black tree of per-file mapping counts for this node.
     pub vm_files: RbRoot,
+    /// Opaque driver-owned pointer associated with this offset node.
     pub driver_private: *mut c_void,
 }
 
 #[repr(C, align(8))]
+/// Manager mapping DRM buffer pages to non-overlapping fake mmap offsets.
 pub struct DrmVmaOffsetManager {
+    /// Read/write lock protecting the fake offset interval tree.
     pub vm_lock: Rwlock,
+    /// Memory manager tracking allocated fake offsets and their sizes.
     pub vm_addr_space_mm: DrmMm,
 }
 

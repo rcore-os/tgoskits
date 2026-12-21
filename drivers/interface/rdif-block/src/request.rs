@@ -13,6 +13,7 @@ use crate::{BlkError, DeviceInfo, QueueInfo, QueueLimits};
 pub struct RequestId(usize);
 
 impl RequestId {
+    /// Creates a queue-local request identifier from its raw value.
     pub const fn new(id: usize) -> Self {
         Self(id)
     }
@@ -24,49 +25,66 @@ impl From<RequestId> for usize {
     }
 }
 
+/// Operation performed by a block request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestOp {
+    /// Reads logical blocks from the device into the request's DMA buffer.
     Read,
+    /// Writes the request's DMA buffer to logical blocks on the device.
     Write,
     /// Initializes an addressed range to zero without a DMA payload.
     /// Successful completion guarantees that subsequent reads return zeroes.
     /// This operation does not imply a cache flush or FUA durability.
     WriteZeroes,
+    /// Flushes previously issued writes from volatile cache to stable media.
+    /// The request carries no block range or DMA payload.
     Flush,
 }
 
+/// Bit flags controlling ordering, durability, and runtime admission of a
+/// block request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestFlags(u32);
 
 impl RequestFlags {
+    /// No request flags.
     pub const NONE: Self = Self(0);
+    /// Force unit access: data must reach stable media before completion.
     pub const FUA: Self = Self(1 << 0);
+    /// Flush previously issued writes before executing this request.
     pub const PREFLUSH: Self = Self(1 << 1);
     /// Runtime channel admission hint; never forwarded as a hardware bit.
     pub const NOWAIT: Self = Self(1 << 2);
+    /// Bitmask of every flag defined by this interface.
     pub const ALL_KNOWN: Self =
         Self(Self::FUA.bits() | Self::PREFLUSH.bits() | Self::NOWAIT.bits());
 
+    /// Returns the raw flag bits.
     pub const fn bits(self) -> u32 {
         self.0
     }
 
+    /// Returns `true` when no flag is set.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
+    /// Returns `true` when every flag in `other` is set in `self`.
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
 
+    /// Returns `true` when any flag in `other` is also set in `self`.
     pub const fn intersects(self, other: Self) -> bool {
         (self.0 & other.0) != 0
     }
 
+    /// Returns the flags in `self` that are absent from `supported`.
     pub const fn unsupported_by(self, supported: Self) -> Self {
         Self(self.0 & !supported.0)
     }
 
+    /// Returns a copy of `self` with every flag in `removed` cleared.
     pub const fn without(self, removed: Self) -> Self {
         Self(self.0 & !removed.0)
     }
@@ -94,14 +112,22 @@ impl Default for RequestFlags {
 
 /// Block request whose operation and optional DMA backing move to one queue.
 pub struct OwnedRequest {
+    /// Operation to perform.
     pub op: RequestOp,
+    /// Starting logical block address.
     pub lba: u64,
+    /// Number of logical blocks addressed by the operation; zero for flush.
     pub block_count: u32,
+    /// Prepared DMA buffer for data transfers, absent for payload-free
+    /// operations.
     pub data: Option<PreparedDma>,
+    /// Request flags and runtime admission hints.
     pub flags: RequestFlags,
 }
 
 impl OwnedRequest {
+    /// Returns the prepared DMA buffer length in bytes, or zero when no buffer
+    /// is attached.
     pub fn data_len(&self) -> usize {
         self.data.as_ref().map_or(0, |data| data.len().get())
     }
@@ -206,11 +232,14 @@ impl IntoIterator for OwnedRequestBatch {
 
 /// Submit-side failure that returns request and DMA ownership.
 pub struct SubmitError {
+    /// Error returned while accepting the request.
     pub error: BlkError,
     request: Box<OwnedRequest>,
 }
 
 impl SubmitError {
+    /// Creates a submission error while preserving `request` and its DMA
+    /// ownership.
     pub fn new(error: BlkError, request: OwnedRequest) -> Self {
         Self {
             error,
@@ -218,10 +247,12 @@ impl SubmitError {
         }
     }
 
+    /// Consumes the error and returns the unaccepted request.
     pub fn into_request(self) -> OwnedRequest {
         *self.request
     }
 
+    /// Borrows the unaccepted request.
     pub fn request(&self) -> &OwnedRequest {
         &self.request
     }
@@ -229,6 +260,7 @@ impl SubmitError {
 
 /// Batch admission failure that returns every unsubmitted request.
 pub struct BatchSubmitError {
+    /// Error returned while admitting the batch.
     pub error: BlkError,
     batch: OwnedRequestBatch,
 }
@@ -252,12 +284,17 @@ impl BatchSubmitError {
 
 /// One terminal result after hardware has relinquished DMA ownership.
 pub struct CompletedRequest {
+    /// Queue-local identifier of the completed request.
     pub id: RequestId,
+    /// Terminal completion status of the request.
     pub result: Result<(), BlkError>,
+    /// Returned DMA ownership for data operations, absent for payload-free
+    /// operations.
     pub data: Option<CompletedDma>,
 }
 
 impl CompletedRequest {
+    /// Creates a completed request from its identifier, result, and returned DMA.
     pub const fn new(
         id: RequestId,
         result: Result<(), BlkError>,
@@ -267,11 +304,18 @@ impl CompletedRequest {
     }
 }
 
+/// Validates request flags and device/queue constraints for `request`.
+///
+/// Returns [`BlkError::InvalidRequest`] for malformed or unknown flags,
+/// [`BlkError::NotSupported`] for unsupported flags or operations, or
+/// [`BlkError::InvalidBlockIndex`] for invalid block ranges.
 pub fn validate_owned_request(info: QueueInfo, request: &OwnedRequest) -> Result<(), BlkError> {
     validate_request_flags(info, request.flags)?;
     validate_owned_request_shape(info.device, info.limits, request)
 }
 
+/// Validates the operation-specific geometry, DMA segments, and capabilities of
+/// `request` without checking request flags.
 pub fn validate_owned_request_shape(
     info: DeviceInfo,
     limits: QueueLimits,
