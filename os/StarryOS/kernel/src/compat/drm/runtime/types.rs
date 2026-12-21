@@ -89,7 +89,7 @@ impl Spinlock {
         unsafe { self.raw.assume_init_ref() }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(axtest)))]
     pub(crate) fn is_locked(&self) -> bool {
         // SAFETY: all published DRM locks are initialized before use.
         unsafe { self.raw().is_locked() }
