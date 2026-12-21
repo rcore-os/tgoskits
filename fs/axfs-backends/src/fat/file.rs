@@ -129,12 +129,31 @@ impl NodeOps for FatFileNode {
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
-        // FatFS has no ownership & permission
-
+        // FAT has no native Unix mode, ownership, or ctime fields.
         let fs = self.fs.lock();
-        let mut file = self.inner.borrow_mut(&fs)?;
-        update_file_metadata(&mut file, update);
-        file.flush().map_err(into_vfs_err)
+        if self.fs.is_readonly() {
+            return Err(axfs_ng_vfs::VfsError::ReadOnlyFilesystem);
+        }
+        let mut staged = {
+            let file = self.inner.borrow(&fs)?;
+            if update.atime.is_none() && update.mtime.is_none() {
+                return Ok(());
+            }
+            file.clone()
+        };
+        let old_accessed = staged.accessed();
+        let old_modified = staged.modified();
+        update_file_metadata(&mut staged, update);
+        if let Err(err) = staged
+            .flush()
+            .map_err(into_vfs_err)
+            .and_then(|()| self.fs.flush_metadata_buffer(&fs))
+        {
+            restore_file_timestamps(&mut staged, Some(old_accessed), Some(old_modified));
+            return Err(err);
+        }
+        self.inner.replace(&fs, Some(staged));
+        Ok(())
     }
 
     fn filesystem(&self) -> &dyn FilesystemOps {
@@ -307,7 +326,32 @@ mod tests {
         }
     }
 
-    fn mount_test_fat() -> (Filesystem, Location, Arc<AtomicBool>) {
+    fn mount_test_fat_with_storage(
+        storage: Arc<Mutex<alloc::vec::Vec<u8>>>,
+        fail_writes: Arc<AtomicBool>,
+    ) -> (Filesystem, Location) {
+        let region = BlockRegion::from_num_blocks(4096);
+        let filesystem = FatFilesystem::mount(
+            &VfsDomain::new(),
+            Box::new(TestFatDevice {
+                storage,
+                fail_writes,
+            }),
+            region,
+            ax_fs_ng::block_filesystem::page_cache_host(),
+            None,
+        )
+        .unwrap();
+        let root = Mountpoint::new_root(&filesystem).root_location();
+        (filesystem, root)
+    }
+
+    fn mount_test_fat() -> (
+        Filesystem,
+        Location,
+        Arc<Mutex<alloc::vec::Vec<u8>>>,
+        Arc<AtomicBool>,
+    ) {
         let storage = Arc::new(Mutex::new(vec![0u8; 2 * 1024 * 1024]));
         let region = BlockRegion::from_num_blocks(4096);
         let fail_writes = Arc::new(AtomicBool::new(false));
@@ -321,19 +365,8 @@ mod tests {
         fatfs::format_volume(&mut disk, fatfs::FormatVolumeOptions::new()).unwrap();
         drop(disk);
 
-        let filesystem = FatFilesystem::mount(
-            &VfsDomain::new(),
-            Box::new(TestFatDevice {
-                storage,
-                fail_writes: fail_writes.clone(),
-            }),
-            region,
-            ax_fs_ng::block_filesystem::page_cache_host(),
-            None,
-        )
-        .unwrap();
-        let root = Mountpoint::new_root(&filesystem).root_location();
-        (filesystem, root, fail_writes)
+        let (filesystem, root) = mount_test_fat_with_storage(storage.clone(), fail_writes.clone());
+        (filesystem, root, storage, fail_writes)
     }
 
     fn explicit_timestamps() -> (FileTime, FileTime) {
@@ -352,7 +385,7 @@ mod tests {
 
     #[test]
     fn fat_raw_storage_ops_preserve_explicit_timestamps_and_clamp_pre_1980() {
-        let (_fs, root, fail_writes) = mount_test_fat();
+        let (_fs, root, storage, fail_writes) = mount_test_fat();
         let loc = root
             .create(
                 "ts.bin",
@@ -360,10 +393,20 @@ mod tests {
                 CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
             )
             .unwrap();
-        // Pre-1980 (including negative Unix epoch) clamps cleanly to DOS minimum (1980-01-01).
+        let created_ctime = loc.metadata().unwrap().ctime;
+        // Pre-1980 (including negative Unix epoch) clamps cleanly to DOS minimum (1980-01-01),
+        // and post-2107 clamps to DOS maximum (2107-12-31T23:59:58Z).
         let dos_min = dos_to_unix(fatfs::DateTime::new(
             fatfs::Date::new(1980, 1, 1),
             fatfs::Time::new(0, 0, 0, 0),
+        ));
+        let dos_max_atime = dos_to_unix(fatfs::DateTime::new(
+            fatfs::Date::new(2107, 12, 31),
+            fatfs::Time::new(0, 0, 0, 0),
+        ));
+        let dos_max_mtime = dos_to_unix(fatfs::DateTime::new(
+            fatfs::Date::new(2107, 12, 31),
+            fatfs::Time::new(23, 59, 58, 0),
         ));
         loc.update_metadata(MetadataUpdate {
             atime: Some(FileTime::from_secs(-86_400)),
@@ -374,13 +417,41 @@ mod tests {
         assert_eq!(loc.metadata().unwrap().atime, dos_min);
         assert_eq!(loc.metadata().unwrap().mtime, dos_min);
 
-        let (target_atime, target_mtime) = explicit_timestamps();
         loc.update_metadata(MetadataUpdate {
-            atime: Some(target_atime),
-            mtime: Some(target_mtime),
+            atime: Some(FileTime::from_secs(5_000_000_000)),
+            mtime: Some(FileTime::from_secs(5_000_000_000)),
             ..Default::default()
         })
         .unwrap();
+        assert_eq!(loc.metadata().unwrap().atime, dos_max_atime);
+        assert_eq!(loc.metadata().unwrap().mtime, dos_max_mtime);
+
+        // DOS granularity: atime truncates to UTC midnight (1-day), mtime to 2-second boundary;
+        // omitted fields are preserved and `ctime` never overwrites DOS `created`.
+        let (target_atime, target_mtime) = explicit_timestamps();
+        let midday_atime = FileTime::from_secs(target_atime.sec() + 3600 + 45);
+        let odd_sec_mtime = FileTime::new(target_mtime.sec() + 1, 900_000_000).unwrap();
+        loc.update_metadata(MetadataUpdate {
+            atime: Some(midday_atime),
+            ctime: Some(FileTime::from_secs(1_700_000_000)),
+            ..Default::default()
+        })
+        .unwrap();
+        let after_atime = loc.metadata().unwrap();
+        assert_eq!(after_atime.atime, target_atime);
+        assert_eq!(after_atime.mtime, dos_max_mtime);
+        assert_eq!(after_atime.ctime, created_ctime);
+
+        loc.update_metadata(MetadataUpdate {
+            mtime: Some(odd_sec_mtime),
+            ctime: Some(FileTime::from_secs(1_700_000_000)),
+            ..Default::default()
+        })
+        .unwrap();
+        let after_mtime = loc.metadata().unwrap();
+        assert_eq!(after_mtime.atime, target_atime);
+        assert_eq!(after_mtime.mtime, target_mtime);
+        assert_eq!(after_mtime.ctime, created_ctime);
 
         let file = loc.entry().as_file().unwrap();
         assert_eq!(file.write_at(b"hello", 0).unwrap(), 5);
@@ -408,18 +479,197 @@ mod tests {
         assert_eq!(loc.metadata().unwrap().mtime, target_mtime);
         assert_eq!(loc.metadata().unwrap().atime, target_atime);
 
-        // A failing write/grow must restore timestamps instead of leaving 1980-01-01.
+        // A failing write/grow must restore timestamps instead of leaving 1980-01-01,
+        // and a failing update_metadata must leave in-memory metadata untouched and
+        // must not silently flush failed values once storage recovers.
         fail_writes.store(true, Ordering::Release);
         assert_eq!(file.write_at(b"fail", 4096), Err(VfsError::Io));
+        assert_eq!(
+            loc.update_metadata(MetadataUpdate {
+                atime: Some(dos_min),
+                mtime: Some(dos_min),
+                ..Default::default()
+            }),
+            Err(VfsError::Io)
+        );
         fail_writes.store(false, Ordering::Release);
         assert_eq!(loc.metadata().unwrap().mtime, target_mtime);
         assert_eq!(loc.metadata().unwrap().atime, target_atime);
+        loc.sync(false).unwrap();
+        assert_eq!(loc.metadata().unwrap().mtime, target_mtime);
+        assert_eq!(loc.metadata().unwrap().atime, target_atime);
+
+        // Root directory has no on-disk directory entry, so timestamp updates must
+        // fail with OperationNotSupported instead of silently reporting success.
+        assert_eq!(
+            root.update_metadata(MetadataUpdate {
+                atime: Some(target_atime),
+                ..Default::default()
+            }),
+            Err(VfsError::OperationNotSupported)
+        );
+        assert_eq!(
+            root.update_metadata(MetadataUpdate {
+                mtime: Some(target_mtime),
+                ..Default::default()
+            }),
+            Err(VfsError::OperationNotSupported)
+        );
+
+        // Subdirectories persist DOS atime/mtime on disk, preserve omitted fields,
+        // never forge ctime by overwriting DOS created, roll back on flush error,
+        // and preserve their timestamps when child entries are created/unlinked.
+        let subdir = root
+            .create(
+                "sub",
+                CreateSpec::Directory,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+            )
+            .unwrap();
+        let subdir_ctime = subdir.metadata().unwrap().ctime;
+        subdir
+            .update_metadata(MetadataUpdate {
+                atime: Some(midday_atime),
+                mtime: Some(odd_sec_mtime),
+                ctime: Some(FileTime::from_secs(1_700_000_000)),
+                ..Default::default()
+            })
+            .unwrap();
+        let subdir_meta = subdir.metadata().unwrap();
+        assert_eq!(subdir_meta.atime, target_atime);
+        assert_eq!(subdir_meta.mtime, target_mtime);
+        assert_eq!(subdir_meta.ctime, subdir_ctime);
+
+        // Failing subdirectory update_metadata leaves cached timestamps intact.
+        fail_writes.store(true, Ordering::Release);
+        assert_eq!(
+            subdir.update_metadata(MetadataUpdate {
+                mtime: Some(dos_min),
+                ..Default::default()
+            }),
+            Err(VfsError::Io)
+        );
+        fail_writes.store(false, Ordering::Release);
+        assert_eq!(subdir.metadata().unwrap().mtime, target_mtime);
+
+        // Updating only mtime on the subdirectory preserves atime.
+        let later_mtime = dos_to_unix(fatfs::DateTime::new(
+            fatfs::Date::new(2026, 6, 16),
+            fatfs::Time::new(8, 10, 12, 0),
+        ));
+        subdir
+            .update_metadata(MetadataUpdate {
+                mtime: Some(later_mtime),
+                ..Default::default()
+            })
+            .unwrap();
+        let subdir_meta = subdir.metadata().unwrap();
+        assert_eq!(subdir_meta.atime, target_atime);
+        assert_eq!(subdir_meta.mtime, later_mtime);
+        assert_eq!(subdir_meta.ctime, subdir_ctime);
+
+        // Mutating children inside `sub` must not clobber `sub`'s persisted DOS
+        // timestamps with `NullTimeProvider`'s `1980-01-01` or stale `atime`.
+        let _child = subdir
+            .create(
+                "child.txt",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
+            )
+            .unwrap();
+        drop(_child);
+        subdir.unlink("child.txt", false).unwrap();
+
+        // Verify subdirectory timestamps persisted to disk across remount.
+        drop(subdir);
+        drop(loc);
+        drop(root);
+        drop(_fs);
+        let (_remounted_fs, remounted_root) =
+            mount_test_fat_with_storage(storage.clone(), fail_writes.clone());
+        let remounted_sub = remounted_root.lookup_no_follow("sub").unwrap();
+        let remounted_meta = remounted_sub.metadata().unwrap();
+        assert_eq!(remounted_meta.atime, target_atime);
+        assert_eq!(remounted_meta.mtime, later_mtime);
+        assert_eq!(remounted_meta.ctime, subdir_ctime);
+
+        // Also mutate a child after remount (when `self.inner` holds non-1980 timestamps)
+        // and confirm another remount still sees the updated atime/mtime.
+        let updated_atime = dos_to_unix(fatfs::DateTime::new(
+            fatfs::Date::new(2026, 6, 20),
+            fatfs::Time::new(0, 0, 0, 0),
+        ));
+        remounted_sub
+            .update_metadata(MetadataUpdate {
+                atime: Some(updated_atime),
+                ..Default::default()
+            })
+            .unwrap();
+        let _child2 = remounted_sub
+            .create(
+                "after_remount.txt",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
+            )
+            .unwrap();
+        drop(_child2);
+        drop(remounted_sub);
+        drop(remounted_root);
+        drop(_remounted_fs);
+        let (_remounted_fs2, remounted_root2) =
+            mount_test_fat_with_storage(storage.clone(), fail_writes.clone());
+        let remounted_sub2 = remounted_root2.lookup_no_follow("sub").unwrap();
+        let remounted_meta2 = remounted_sub2.metadata().unwrap();
+        assert_eq!(remounted_meta2.atime, updated_atime);
+        assert_eq!(remounted_meta2.mtime, later_mtime);
+        assert_eq!(remounted_meta2.ctime, subdir_ctime);
+        drop(remounted_sub2);
+        drop(remounted_root2);
+        drop(_remounted_fs2);
+
+        // Verify FAT32 root directory also rejects timestamp updates (FAT32 root
+        // is cluster-backed so `Dir::as_file()` is `Some`, yet still has no entry).
+        let fat32_storage = Arc::new(Mutex::new(vec![0u8; 34 * 1024 * 1024]));
+        let fat32_region = BlockRegion::from_num_blocks((34 * 1024 * 1024) / 512);
+        let fat32_fail = Arc::new(AtomicBool::new(false));
+        let mut fat32_disk = SeekableDisk::new(
+            Box::new(TestFatDevice {
+                storage: fat32_storage.clone(),
+                fail_writes: fat32_fail.clone(),
+            }),
+            fat32_region,
+        );
+        fatfs::format_volume(
+            &mut fat32_disk,
+            fatfs::FormatVolumeOptions::new().fat_type(fatfs::FatType::Fat32),
+        )
+        .unwrap();
+        drop(fat32_disk);
+        let fat32_fs = FatFilesystem::mount(
+            &VfsDomain::new(),
+            Box::new(TestFatDevice {
+                storage: fat32_storage,
+                fail_writes: fat32_fail,
+            }),
+            fat32_region,
+            ax_fs_ng::block_filesystem::page_cache_host(),
+            None,
+        )
+        .unwrap();
+        let fat32_root = Mountpoint::new_root(&fat32_fs).root_location();
+        assert_eq!(
+            fat32_root.update_metadata(MetadataUpdate {
+                mtime: Some(target_mtime),
+                ..Default::default()
+            }),
+            Err(VfsError::OperationNotSupported)
+        );
     }
 
     #[test]
     fn fat_cached_writeback_and_resize_preserve_futimens_timestamps() {
         ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
-            let (_fs, root, _fail_writes) = mount_test_fat();
+            let (_fs, root, _storage, _fail_writes) = mount_test_fat();
             let loc = root
                 .create(
                     "cached.bin",

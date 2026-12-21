@@ -6,8 +6,9 @@ use inherit_methods_macro::inherit_methods;
 
 use super::fs::{SimpleFs, SimpleFsNode};
 use crate::{
-    FileNode, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
-    NodeType, OpenAccess, RawSpinLock, RegularFileOps, SymlinkOps, TypeMap, VfsError, VfsResult,
+    FileNode, FilesystemOps, InodeLock, Metadata, MetadataUpdate, NodeFlags, NodeOps,
+    NodePermission, NodeType, OpenAccess, RawSpinLock, RegularFileOps, SymlinkOps, TypeMap,
+    VfsError, VfsResult,
 };
 
 /// Operations for a simple file.
@@ -141,6 +142,7 @@ impl NodeOps for SimpleSymlink {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
     fn filesystem(&self) -> &dyn FilesystemOps;
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+    fn shared_inode_lock(&self) -> Option<InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
@@ -241,6 +243,8 @@ impl NodeOps for SimpleFile {
     fn filesystem(&self) -> &dyn FilesystemOps;
 
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+
+    fn shared_inode_lock(&self) -> Option<InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
@@ -370,6 +374,8 @@ impl<T: DirectRwFsFileOps> NodeOps for SpecialFsFile<T> {
     fn filesystem(&self) -> &dyn FilesystemOps;
 
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+
+    fn shared_inode_lock(&self) -> Option<InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self

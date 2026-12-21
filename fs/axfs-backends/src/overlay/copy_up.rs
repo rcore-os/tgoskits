@@ -63,6 +63,8 @@ impl OverlayDir {
                     unreachable!("directory backing");
                 };
                 *slot = Some(installed.clone());
+                drop(backing);
+                child.owner.copied(&self.fs, &installed, Some(lower));
                 upper = installed;
             }
             result.status?;

@@ -177,6 +177,34 @@ impl TryFrom<Duration> for FileTime {
     }
 }
 
+/// Selector for an explicit file timestamp update (`utimens`-style operations).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TimeUpdate {
+    /// Leave this timestamp unchanged (`UTIME_OMIT`).
+    #[default]
+    Omit,
+    /// Set this timestamp to the current wall clock (`UTIME_NOW`).
+    Now,
+    /// Set this timestamp to an explicit value.
+    Set(FileTime),
+}
+
+impl TimeUpdate {
+    /// Returns whether this selector leaves the timestamp unchanged.
+    pub const fn is_omit(self) -> bool {
+        matches!(self, Self::Omit)
+    }
+
+    /// Resolves this selector against a single sampled wall clock `now`.
+    pub const fn resolve(self, now: FileTime) -> Option<FileTime> {
+        match self {
+            Self::Omit => None,
+            Self::Now => Some(now),
+            Self::Set(time) => Some(time),
+        }
+    }
+}
+
 /// Filesystem node metadata.
 #[derive(Clone, Debug)]
 pub struct Metadata {
@@ -214,7 +242,16 @@ pub struct Metadata {
 /// Filesystem node metadata update.
 ///
 /// Each field uses `None` to preserve the existing value and `Some(value)` to
-/// apply an explicit replacement.
+/// apply an explicit replacement. Backends must not implicitly synthesize
+/// timestamps (such as `ctime`) for omitted (`None`) fields.
+///
+/// Backends persist every requested field supported by their underlying format
+/// at that format's native range and granularity. Format-level limitations
+/// (for example, FAT lacking native Unix permissions, ownership, `ctime`, and
+/// root-directory timestamps, or clamping timestamps to DOS range/precision)
+/// are documented by the respective backend; backends must not forge an
+/// unsupported field by overwriting an unrelated timestamp such as creation
+/// time.
 #[derive(Default, Clone, Debug)]
 pub struct MetadataUpdate {
     /// Permission mode

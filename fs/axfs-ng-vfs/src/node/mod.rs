@@ -74,8 +74,16 @@ pub trait NodeOps: Send + Sync + 'static {
 
     /// Updates the metadata of the node.
     ///
-    /// Fields set to `Some(_)` are applied; fields set to `None` are preserved.
-    /// Updating `atime` alone with `ctime: None` must not advance `ctime`.
+    /// Fields set to `Some(_)` are applied according to the backend's native
+    /// format capabilities; fields set to `None` must be preserved without
+    /// implicitly synthesizing logical timestamps such as `ctime`. Callers are
+    /// responsible for logical metadata policy (for example, stamping `ctime`
+    /// on mode, owner, content, or explicit timestamp updates).
+    ///
+    /// Backends whose format cannot represent a requested timestamp on the
+    /// target node (such as the FAT root directory, which has no on-disk
+    /// directory entry) should return [`VfsError::OperationNotSupported`]
+    /// rather than reporting an unexecuted timestamp update as success.
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
 
     /// Gets the filesystem
@@ -110,15 +118,20 @@ pub trait NodeOps: Send + Sync + 'static {
     }
 
     /// Returns inode-owned state that survives eviction of directory entries.
-    /// Memory and overlay filesystems use this for state shared across hard links
-    /// and independent lookups.
+    ///
+    /// Backends that allow hard links or non-`Permanent` directory lookup
+    /// policies (`Revalidate` / `Ephemeral`), where independent lookups can
+    /// produce distinct live [`DirEntry`] handles for the same inode, must
+    /// expose shared inode state here or supply a lock via
+    /// [`NodeOps::shared_inode_lock`].
     fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
         None
     }
 
     /// Returns a backend-owned inode mutation lock shared across independent
-    /// lookups of the same inode when the backend manages shared inode state
-    /// outside [`NodeOps::inode_user_data`] (for example, ext4 `InodeLifetime`).
+    /// lookups and hard links of the same inode when the backend manages
+    /// shared inode state outside [`NodeOps::inode_user_data`] (for example,
+    /// ext4 `InodeLifetime` or [`crate::tree::SimpleFsNode`]).
     fn shared_inode_lock(&self) -> Option<InodeLock> {
         None
     }

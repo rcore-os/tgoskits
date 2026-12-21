@@ -4,8 +4,8 @@ use alloc::{string::String, vec::Vec};
 
 use ax_io::{Seek, SeekFrom};
 use axfs_ng_vfs::{
-    FileRangeOperation, FileTime, Location, Metadata, MetadataUpdate, NodePermission, NodeType,
-    PinnedLocation, PreallocationMode, VfsError, VfsResult,
+    FileRangeOperation, FileTime, Location, Metadata, NodePermission, NodeType, PinnedLocation,
+    PreallocationMode, TimeUpdate, VfsError, VfsResult,
 };
 
 use crate::{
@@ -292,32 +292,22 @@ impl File {
         self.inner.location().metadata()
     }
 
-    /// Updates the access and modification times selected by non-`None` values.
+    /// Updates the access and modification times according to `atime` and `mtime`.
     ///
-    /// When both `atime` and `mtime` are `None`, this is a no-op; otherwise
-    /// `ctime` is updated to the current wall time atomically under the inode lock.
+    /// Delegates to [`Location::set_times_with`] so double-[`TimeUpdate::Omit`]
+    /// is a no-op and any non-omitted update samples the wall clock once to set
+    /// `TimeUpdate::Now` targets and `ctime` atomically under the inode lock.
     ///
     /// # Errors
     ///
     /// Returns the underlying filesystem error when metadata cannot be updated.
-    pub fn set_times(&self, atime: Option<FileTime>, mtime: Option<FileTime>) -> VfsResult {
-        if atime.is_none() && mtime.is_none() {
-            return Ok(());
-        }
-        let location = self.inner.location();
-        location.with_inode_lock(|guard| {
-            let now = FileTime::from_duration_saturating(crate::os::wall_time());
-            location.update_metadata_locked(
-                guard,
-                MetadataUpdate {
-                    atime,
-                    mtime,
-                    ctime: Some(now),
-                    ..MetadataUpdate::default()
-                },
-            )?;
-            Ok(())
-        })
+    pub fn set_times(&self, atime: TimeUpdate, mtime: TimeUpdate) -> VfsResult {
+        self.inner.location().set_times_with(
+            atime,
+            mtime,
+            |_| Ok(()),
+            || FileTime::from_duration_saturating(crate::os::wall_time()),
+        )
     }
 }
 

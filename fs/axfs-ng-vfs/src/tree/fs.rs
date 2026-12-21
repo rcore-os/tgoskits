@@ -7,8 +7,8 @@ use slab::Slab;
 use super::DirMaker;
 use crate::{
     DeviceId, DirEntry, DirNode, FileTime, Filesystem, FilesystemMountLease, FilesystemOps,
-    Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, StatFs, VfsDomain,
-    VfsResult, WeakDirEntry, path::MAX_NAME_LEN,
+    InodeLock, Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, StatFs,
+    VfsDomain, VfsResult, WeakDirEntry, path::MAX_NAME_LEN,
 };
 
 /// Returns a dummy filesystem statistics.
@@ -134,6 +134,7 @@ pub struct SimpleFsNode {
     // are already in atomic context (IRQs disabled), so a blocking mutex would
     // trigger a might_sleep() panic.
     pub(crate) metadata: RawSpinLock<Metadata>,
+    mutation_lock: InodeLock,
 }
 
 impl SimpleFsNode {
@@ -160,6 +161,7 @@ impl SimpleFsNode {
             fs,
             ino,
             metadata: RawSpinLock::new(metadata),
+            mutation_lock: InodeLock::new(),
         }
     }
     /// Sets the driver number of a special inode assembled by this filesystem's caller.
@@ -226,5 +228,9 @@ impl NodeOps for SimpleFsNode {
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
+    }
+
+    fn shared_inode_lock(&self) -> Option<InodeLock> {
+        Some(self.mutation_lock.clone())
     }
 }

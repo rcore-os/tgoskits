@@ -20,8 +20,8 @@ use crate::{
     CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor,
     DirectoryReadState, FileTime, Filesystem, FilesystemMountLease, FilesystemMountState,
     FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey, RenameOptions, TypeMap, VfsDomain,
-    VfsError, VfsResult, XattrSetMode,
+    RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey, RenameOptions, TimeUpdate, TypeMap,
+    VfsDomain, VfsError, VfsResult, XattrSetMode,
     path::{DOT, DOTDOT, PathBuf, ValidatedName},
 };
 
@@ -1003,12 +1003,20 @@ impl Location {
     /// Returns the inode-scoped sleeping lock serializing logical metadata and
     /// content changes for this location's inode.
     ///
-    /// Backends that maintain shared inode state outside `inode_user_data`
-    /// (such as ext4 `InodeLifetime`) supply their lock via
-    /// [`NodeOps::shared_inode_lock`]. All other backends store the lock in
-    /// `entry.user_data()`, which is already inode-scoped for backends
-    /// implementing [`NodeOps::inode_user_data`] (ramfs, overlayfs) and
-    /// dentry-scoped otherwise.
+    /// Ownership resolution order:
+    /// 1. [`NodeOps::shared_inode_lock`] when the backend already owns shared
+    ///    inode state outside `inode_user_data` (such as ext4 `InodeLifetime`
+    ///    or [`crate::tree::SimpleFsNode`]).
+    /// 2. `entry.user_data()`, which uses [`NodeOps::inode_user_data`] when
+    ///    implemented by the backend (such as `ramfs` and `overlayfs`).
+    ///
+    /// Falling back to the `DirEntry`-local `user_data` slot is only valid for
+    /// backends whose live inodes have a single canonical `DirEntry` for their
+    /// lifetime (no hard links and `NamespaceLookupPolicy::Permanent`, where
+    /// `DirectoryCache` retains weak canonical dentry identity — e.g. FAT and
+    /// single-dentry synthetic nodes). Backends supporting hard links or
+    /// `Revalidate`/`Ephemeral` lookups must provide a shared owner via
+    /// [`NodeOps::shared_inode_lock`] or [`NodeOps::inode_user_data`].
     pub fn inode_lock(&self) -> InodeLock {
         if let Some(shared) = self.entry.shared_inode_lock() {
             return shared;
@@ -1056,6 +1064,48 @@ impl Location {
     /// Updates the entry's metadata unless the mount or filesystem is read-only.
     pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         self.with_inode_lock(|guard| self.update_metadata_locked(guard, update))
+    }
+
+    /// Applies an explicit timestamp update transaction (`utimens`-style) under
+    /// this inode's [`InodeLock`].
+    ///
+    /// When both `atime` and `mtime` are [`TimeUpdate::Omit`], returns `Ok(())`
+    /// without acquiring locks, sampling `clock`, or updating `ctime`.
+    /// Otherwise acquires [`InodeLock`], checks read-only mount/filesystem
+    /// state first, runs `authorize` against the locked inode metadata
+    /// snapshot, samples `clock` once, and atomically commits `atime`, `mtime`,
+    /// and `ctime: Some(now)`.
+    pub fn set_times_with<E>(
+        &self,
+        atime: TimeUpdate,
+        mtime: TimeUpdate,
+        authorize: impl FnOnce(&Metadata) -> Result<(), E>,
+        clock: impl FnOnce() -> FileTime,
+    ) -> Result<(), E>
+    where
+        E: From<VfsError>,
+    {
+        if atime.is_omit() && mtime.is_omit() {
+            return Ok(());
+        }
+        self.with_inode_lock(|guard| {
+            if self.is_readonly() {
+                return Err(VfsError::ReadOnlyFilesystem.into());
+            }
+            let meta = self.metadata()?;
+            authorize(&meta)?;
+            let now = clock();
+            self.update_metadata_locked(
+                guard,
+                MetadataUpdate {
+                    atime: atime.resolve(now),
+                    mtime: mtime.resolve(now),
+                    ctime: Some(now),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
     }
 
     /// Updates only `atime` unless the mount or filesystem is read-only.
@@ -3267,5 +3317,106 @@ mod tests {
         assert_eq!(source_peers.len(), 1);
         assert!(Arc::ptr_eq(&source_peers[0], &peer));
         assert_eq!(peer_sources.len(), 1);
+    }
+
+    #[test]
+    fn set_times_with_enforces_omit_readonly_auth_and_single_clock_sample() {
+        use crate::tree::{DirSchema, SimpleDir, SimpleFile, SimpleFs};
+
+        let domain = VfsDomain::new();
+        let mut simple_fs = None;
+        let fs = SimpleFs::new_with(&domain, "testfs".into(), 0, |fs| {
+            simple_fs = Some(fs.clone());
+            SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
+        });
+        let file = SimpleFile::new_regular(simple_fs.unwrap(), || Ok::<_, VfsError>(&b"hi"[..]));
+        let root_mount = Mountpoint::new_root(&fs);
+        let entry1 = DirEntry::new_file(
+            crate::FileNode::new(file.clone()),
+            Reference::new(Some(root_mount.root.clone()), "a".into()),
+        );
+        let entry2 = DirEntry::new_file(
+            crate::FileNode::new(file),
+            Reference::new(Some(root_mount.root.clone()), "b".into()),
+        );
+        let loc1 = Location::new(root_mount.clone(), entry1);
+        let loc2 = Location::new(root_mount.clone(), entry2);
+
+        // Two independent dentries backed by the same SimpleFsNode share one InodeLock.
+        assert!(loc1.inode_lock().ptr_eq(&loc2.inode_lock()));
+
+        // Baseline timestamps.
+        let base_a = FileTime::from_secs(10);
+        let base_m = FileTime::from_secs(20);
+        let base_c = FileTime::from_secs(30);
+        loc1.update_metadata(MetadataUpdate {
+            atime: Some(base_a),
+            mtime: Some(base_m),
+            ctime: Some(base_c),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Both Omit is a no-op that never calls authorize or clock and preserves ctime.
+        let mut clock_calls = 0usize;
+        loc1.set_times_with(
+            TimeUpdate::Omit,
+            TimeUpdate::Omit,
+            |_| -> VfsResult<()> { panic!("authorize must not run on double-OMIT") },
+            || {
+                clock_calls += 1;
+                FileTime::from_secs(999)
+            },
+        )
+        .unwrap();
+        assert_eq!(clock_calls, 0);
+        assert_eq!(loc1.metadata().unwrap().ctime, base_c);
+
+        // Failed authorization leaves metadata untouched and never samples clock.
+        assert_eq!(
+            loc1.set_times_with(
+                TimeUpdate::Now,
+                TimeUpdate::Omit,
+                |_| Err(VfsError::PermissionDenied),
+                || {
+                    clock_calls += 1;
+                    FileTime::from_secs(999)
+                },
+            ),
+            Err(VfsError::PermissionDenied)
+        );
+        assert_eq!(clock_calls, 0);
+        assert_eq!(loc1.metadata().unwrap().atime, base_a);
+        assert_eq!(loc1.metadata().unwrap().ctime, base_c);
+
+        // Now + explicit Set shares one clock sample with ctime.
+        let pre_epoch = FileTime::new(-100, 250_000_000).unwrap();
+        loc1.set_times_with(
+            TimeUpdate::Now,
+            TimeUpdate::Set(pre_epoch),
+            |_| Ok::<(), VfsError>(()),
+            || {
+                clock_calls += 1;
+                FileTime::from_secs(500)
+            },
+        )
+        .unwrap();
+        assert_eq!(clock_calls, 1);
+        let meta = loc2.metadata().unwrap();
+        assert_eq!(meta.atime, FileTime::from_secs(500));
+        assert_eq!(meta.mtime, pre_epoch);
+        assert_eq!(meta.ctime, FileTime::from_secs(500));
+
+        // Read-only check precedes authorization.
+        root_mount.set_readonly(true).unwrap();
+        assert_eq!(
+            loc1.set_times_with(
+                TimeUpdate::Now,
+                TimeUpdate::Now,
+                |_| Err(VfsError::PermissionDenied),
+                || FileTime::from_secs(600),
+            ),
+            Err(VfsError::ReadOnlyFilesystem)
+        );
     }
 }

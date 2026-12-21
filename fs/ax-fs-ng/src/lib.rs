@@ -21,7 +21,7 @@ extern crate log;
 use alloc::sync::Arc;
 
 use ax_lazyinit::OnceLock;
-pub use axfs_ng_vfs::{FileTime, VfsError, VfsResult};
+pub use axfs_ng_vfs::{FileTime, TimeUpdate, VfsError, VfsResult};
 use axfs_ng_vfs::{Location, VfsDomain};
 
 pub mod api;

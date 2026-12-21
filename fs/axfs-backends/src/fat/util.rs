@@ -69,6 +69,16 @@ pub fn unix_to_dos(datetime: FileTime) -> fatfs::DateTime {
     )
 }
 
+/// Decodes a FAT directory entry's DOS metadata into VFS [`Metadata`].
+///
+/// FAT format limitations:
+/// - No native Unix permissions, ownership (`uid`/`gid`), or `ctime` exist on
+///   disk; `mode` reports the default permission mask and `uid`/`gid` are `0`.
+/// - `atime` has 1-day UTC date granularity (`00:00:00Z`), `mtime` has 2-second
+///   granularity, and both clamp to `1980-01-01..=2107-12-31T23:59:58Z`.
+/// - `ctime` is reported from the DOS creation timestamp as a read-only
+///   approximation; [`update_file_metadata`] never mutates `created` to forge a
+///   POSIX `ctime`.
 pub fn file_metadata(
     fs: &FatFilesystemInner,
     file: &ff::File,
@@ -116,6 +126,11 @@ pub fn restore_file_timestamps(
     }
 }
 
+/// Applies the FAT-representable timestamp fields (`atime`, `mtime`) from
+/// `update`, preserving omitted (`None`) fields.
+///
+/// Unsupported POSIX fields (`mode`, `owner`, `ctime`) are intentionally not
+/// persisted: in particular, DOS `created` is never overwritten to fake `ctime`.
 pub fn update_file_metadata(file: &mut ff::File, update: MetadataUpdate) {
     restore_file_timestamps(
         file,

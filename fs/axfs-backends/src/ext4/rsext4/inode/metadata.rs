@@ -58,7 +58,6 @@ impl NodeOps for Inode {
         }
         let ctime = match update.ctime {
             Some(ctime) => Ext4TimeSpec::Set(Self::timestamp(ctime)),
-            None if update.mode.is_some() || update.owner.is_some() => Ext4TimeSpec::Now,
             None => Ext4TimeSpec::Omit,
         };
         let metadata = InodeMetadataUpdate {

@@ -968,65 +968,30 @@ fn check_utime_permissions(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UtimeValue {
-    Omit,
-    Now,
-    Set(FileTime),
-}
-
-impl UtimeValue {
-    const fn is_omit(self) -> bool {
-        matches!(self, Self::Omit)
-    }
-
-    const fn resolve(self, now: FileTime) -> Option<FileTime> {
-        match self {
-            Self::Omit => None,
-            Self::Now => Some(now),
-            Self::Set(time) => Some(time),
-        }
-    }
-}
-
 fn update_location_times_with<C>(
     cred: &Cred,
     loc: &Location,
-    atime: UtimeValue,
-    mtime: UtimeValue,
+    atime: axfs_ng_vfs::TimeUpdate,
+    mtime: axfs_ng_vfs::TimeUpdate,
     write_permission_suffices: bool,
     clock: C,
 ) -> StarryResult<()>
 where
     C: FnOnce() -> FileTime,
 {
-    loc.with_inode_lock(|guard| {
-        if loc.is_readonly() {
-            return Err(StarryError::ReadOnlyFilesystem);
-        }
-        let meta = loc.metadata()?;
-        check_utime_permissions(cred, &meta, write_permission_suffices)?;
-        let now = clock();
-        let atime = atime.resolve(now);
-        let mtime = mtime.resolve(now);
-        loc.update_metadata_locked(
-            guard,
-            MetadataUpdate {
-                atime,
-                mtime,
-                ctime: Some(now),
-                ..Default::default()
-            },
-        )?;
-        Ok(())
-    })
+    loc.set_times_with(
+        atime,
+        mtime,
+        |meta| check_utime_permissions(cred, meta, write_permission_suffices),
+        clock,
+    )
 }
 
 fn update_location_times(
     current: &UserTaskRef,
     loc: &Location,
-    atime: UtimeValue,
-    mtime: UtimeValue,
+    atime: axfs_ng_vfs::TimeUpdate,
+    mtime: axfs_ng_vfs::TimeUpdate,
     write_permission_suffices: bool,
 ) -> StarryResult<()> {
     let cred = current.as_thread().cred();
@@ -1045,8 +1010,8 @@ fn update_times(
     current: &UserTaskRef,
     dirfd: i32,
     path: *const c_char,
-    atime: UtimeValue,
-    mtime: UtimeValue,
+    atime: axfs_ng_vfs::TimeUpdate,
+    mtime: axfs_ng_vfs::TimeUpdate,
     flags: u32,
     write_permission_suffices: bool,
 ) -> StarryResult<()> {
@@ -1081,11 +1046,11 @@ pub fn sys_utime(
         // any bit pattern is a valid value.
         let times = unsafe { times.vm_read_uninit(current)?.assume_init() };
         (
-            UtimeValue::Set(FileTime::from_secs(times.actime)),
-            UtimeValue::Set(FileTime::from_secs(times.modtime)),
+            axfs_ng_vfs::TimeUpdate::Set(FileTime::from_secs(times.actime)),
+            axfs_ng_vfs::TimeUpdate::Set(FileTime::from_secs(times.modtime)),
         )
     } else {
-        (UtimeValue::Now, UtimeValue::Now)
+        (axfs_ng_vfs::TimeUpdate::Now, axfs_ng_vfs::TimeUpdate::Now)
     };
     update_times(
         current,
@@ -1118,11 +1083,11 @@ pub fn sys_utimes(
         // any bit pattern is a valid value.
         let [atime, mtime] = unsafe { times.vm_read_uninit(current)?.assume_init() };
         (
-            UtimeValue::Set(timeval_to_file_time(atime)?),
-            UtimeValue::Set(timeval_to_file_time(mtime)?),
+            axfs_ng_vfs::TimeUpdate::Set(timeval_to_file_time(atime)?),
+            axfs_ng_vfs::TimeUpdate::Set(timeval_to_file_time(mtime)?),
         )
     } else {
-        (UtimeValue::Now, UtimeValue::Now)
+        (axfs_ng_vfs::TimeUpdate::Now, axfs_ng_vfs::TimeUpdate::Now)
     };
     update_times(
         current,
@@ -1148,11 +1113,11 @@ pub fn sys_utimensat(
     if is_futimens {
         flags |= AT_EMPTY_PATH;
     }
-    fn utime_to_value(time: &timespec) -> StarryResult<UtimeValue> {
+    fn utime_to_value(time: &timespec) -> StarryResult<axfs_ng_vfs::TimeUpdate> {
         match time.tv_nsec {
-            val if val == UTIME_OMIT as _ => Ok(UtimeValue::Omit),
-            val if val == UTIME_NOW as _ => Ok(UtimeValue::Now),
-            nsec if (0..1_000_000_000).contains(&nsec) => Ok(UtimeValue::Set(
+            val if val == UTIME_OMIT as _ => Ok(axfs_ng_vfs::TimeUpdate::Omit),
+            val if val == UTIME_NOW as _ => Ok(axfs_ng_vfs::TimeUpdate::Now),
+            nsec if (0..1_000_000_000).contains(&nsec) => Ok(axfs_ng_vfs::TimeUpdate::Set(
                 FileTime::new(time.tv_sec, nsec as u32).ok_or(StarryError::InvalidInput)?,
             )),
             _ => Err(StarryError::InvalidInput),
@@ -1171,7 +1136,11 @@ pub fn sys_utimensat(
             write_permission_suffices,
         )
     } else {
-        (UtimeValue::Now, UtimeValue::Now, true)
+        (
+            axfs_ng_vfs::TimeUpdate::Now,
+            axfs_ng_vfs::TimeUpdate::Now,
+            true,
+        )
     };
     if atime.is_omit() && mtime.is_omit() {
         // Linux returns this no-op before validating flags.
@@ -1423,8 +1392,8 @@ mod tests {
         let err = update_location_times_with(
             &unpriv,
             &loc,
-            UtimeValue::Set(FileTime::from_secs(300)),
-            UtimeValue::Set(FileTime::from_secs(400)),
+            axfs_ng_vfs::TimeUpdate::Set(FileTime::from_secs(300)),
+            axfs_ng_vfs::TimeUpdate::Set(FileTime::from_secs(400)),
             false,
             || FileTime::from_secs(999),
         )
@@ -1439,8 +1408,8 @@ mod tests {
         let err = update_location_times_with(
             &unpriv,
             &loc,
-            UtimeValue::Now,
-            UtimeValue::Now,
+            axfs_ng_vfs::TimeUpdate::Now,
+            axfs_ng_vfs::TimeUpdate::Now,
             true,
             || FileTime::from_secs(999),
         )
@@ -1453,8 +1422,8 @@ mod tests {
         update_location_times_with(
             &unpriv,
             &writable,
-            UtimeValue::Now,
-            UtimeValue::Now,
+            axfs_ng_vfs::TimeUpdate::Now,
+            axfs_ng_vfs::TimeUpdate::Now,
             true,
             || FileTime::from_secs(1001),
         )
@@ -1470,8 +1439,8 @@ mod tests {
         update_location_times_with(
             &unpriv,
             &owned,
-            UtimeValue::Set(pre_epoch),
-            UtimeValue::Omit,
+            axfs_ng_vfs::TimeUpdate::Set(pre_epoch),
+            axfs_ng_vfs::TimeUpdate::Omit,
             false,
             || FileTime::from_secs(1234),
         )
@@ -1487,13 +1456,16 @@ mod tests {
             let err = update_location_times_with(
                 cred,
                 &loc,
-                UtimeValue::Now,
-                UtimeValue::Now,
+                axfs_ng_vfs::TimeUpdate::Now,
+                axfs_ng_vfs::TimeUpdate::Now,
                 write_suffices,
                 || FileTime::from_secs(999),
             )
             .unwrap_err();
-            assert!(matches!(err, StarryError::ReadOnlyFilesystem));
+            assert!(matches!(
+                err,
+                StarryError::Vfs(axfs_ng_vfs::VfsError::ReadOnlyFilesystem)
+            ));
         }
     }
 }

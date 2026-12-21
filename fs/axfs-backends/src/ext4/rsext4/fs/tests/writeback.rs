@@ -354,6 +354,41 @@ fn page_io_and_writeback_preserve_explicit_and_pre_epoch_timestamps() {
         assert_eq!(meta.atime, new_atime);
         assert_eq!(meta.mtime, preserved_mtime);
         assert_eq!(meta.ctime, ctime_before_writeback);
+
+        // MetadataUpdate contract: mode/owner updates with `ctime: None` preserve `ctime`,
+        // explicit `ctime: Some(...)` (including pre-1970) is stored verbatim, and pure
+        // RegularFileOps storage I/O preserves all timestamps.
+        location
+            .update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o640)),
+                owner: Some((1000, 1000)),
+                ..Default::default()
+            })
+            .unwrap();
+        let after_mode_owner = location.metadata().unwrap();
+        assert_eq!(after_mode_owner.mode.bits(), 0o640);
+        assert_eq!((after_mode_owner.uid, after_mode_owner.gid), (1000, 1000));
+        assert_eq!(after_mode_owner.ctime, ctime_before_writeback);
+
+        let explicit_ctime = FileTime::new(-43_200, 321_000_000).unwrap();
+        location
+            .update_metadata(MetadataUpdate {
+                ctime: Some(explicit_ctime),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(location.metadata().unwrap().ctime, explicit_ctime);
+
+        let raw = location.entry().as_file().unwrap();
+        assert_eq!(raw.write_at(b"rawio", 0).unwrap(), 5);
+        let mut raw_buf = [0u8; 5];
+        assert_eq!(raw.read_at(&mut raw_buf, 0).unwrap(), 5);
+        assert_eq!(&raw_buf, b"rawio");
+        raw.set_len(5).unwrap();
+        let after_raw = location.metadata().unwrap();
+        assert_eq!(after_raw.atime, new_atime);
+        assert_eq!(after_raw.mtime, preserved_mtime);
+        assert_eq!(after_raw.ctime, explicit_ctime);
     });
 }
 

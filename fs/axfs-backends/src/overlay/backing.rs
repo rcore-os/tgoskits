@@ -111,16 +111,16 @@ struct InodeState {
 
 pub(super) struct InodeOwner {
     fs: Weak<OverlayFs>,
-    inode: u64,
-    user_data: RawSpinLock<TypeMap>,
+    pub(super) inode: u64,
+    pub(super) user_data: RawSpinLock<TypeMap>,
     origin: Location,
     origin_key: Option<NativeInode>,
     state: Mutex<InodeState>,
 }
 
 impl InodeOwners {
-    fn select(&self, fs: &Arc<OverlayFs>, binding: &OverlayBacking) -> Arc<InodeOwner> {
-        let location = binding.selected().expect("leaf has a backing");
+    pub(super) fn select(&self, fs: &Arc<OverlayFs>, binding: &OverlayBacking) -> Arc<InodeOwner> {
+        let location = binding.selected().expect("overlay node has a backing");
         let upper = binding.upper().is_some();
         let key = NativeInode::of(location, upper);
         let found = self.0.lock().get(&key).cloned();

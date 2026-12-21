@@ -12,8 +12,8 @@ use inherit_methods_macro::inherit_methods;
 use super::{DirMaker, NodeOpsMux, SchemaEntry, SimpleFs, SimpleFsNode};
 use crate::{
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, FilesystemOps,
-    Metadata, MetadataUpdate, NameKey, NamespaceAccess, NodeOps, NodePermission, NodeType,
-    Reference, VfsError, VfsResult, WeakDirEntry,
+    InodeLock, Metadata, MetadataUpdate, NameKey, NamespaceAccess, NodeOps, NodePermission,
+    NodeType, Reference, VfsError, VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT, ValidatedName},
 };
 
@@ -194,6 +194,8 @@ impl<O: SimpleDirOps> NodeOps for SimpleDir<O> {
     fn filesystem(&self) -> &dyn FilesystemOps;
 
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+
+    fn shared_inode_lock(&self) -> Option<InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self

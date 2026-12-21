@@ -8,24 +8,24 @@ use alloc::{
 };
 use core::any::Any;
 
-use ax_sync::Mutex;
+use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileExtentMap, FileExtentTarget,
     FilesystemOps, Location, Metadata, MetadataUpdate, NameKey, NamespaceAccess,
-    NamespaceDirMutOps, NamespaceLookupPolicy, NodeFlags, NodeOps, NodeType, Reference, VfsError,
-    VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    NamespaceDirMutOps, NamespaceLookupPolicy, NodeFlags, NodeOps, NodeType, Reference, TypeMap,
+    VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 
 use super::{
     OPAQUE_MARKER_NAME, OverlayFs, WHITEOUT_DEVICE,
-    backing::{OverlayBacking, OverlayFile},
+    backing::{InodeOwner, OverlayBacking, OverlayFile},
 };
 
 pub(super) struct OverlayDir {
     pub(super) fs: Arc<OverlayFs>,
     pub(super) this: WeakDirEntry,
     pub(super) backing: Mutex<OverlayBacking>,
-    inode: u64,
+    pub(super) owner: Arc<InodeOwner>,
 }
 
 pub(super) fn lookup_native(
@@ -59,13 +59,15 @@ impl OverlayDir {
         lowers: Arc<[Location]>,
         reference: Reference,
     ) -> DirEntry {
+        let binding = OverlayBacking::Directory { upper, lowers };
+        let owner = fs.owners.select(&fs, &binding);
         DirEntry::new_dir(
             |this| {
                 DirNode::new(Arc::new(Self {
-                    inode: fs.allocate_inode(),
                     fs,
                     this,
-                    backing: Mutex::new(OverlayBacking::Directory { upper, lowers }),
+                    backing: Mutex::new(binding),
+                    owner,
                 }))
             },
             reference,
@@ -73,10 +75,15 @@ impl OverlayDir {
     }
 
     pub(super) fn upper(&self) -> Option<Location> {
-        self.backing.lock().upper().cloned()
+        self.owner
+            .upper()
+            .or_else(|| self.backing.lock().upper().cloned())
     }
 
     fn selected(&self) -> VfsResult<Location> {
+        if let Some(upper) = self.owner.upper() {
+            return Ok(upper);
+        }
         self.backing
             .lock()
             .selected()
@@ -249,11 +256,11 @@ impl OverlayDir {
 
 impl NodeOps for OverlayDir {
     fn inode(&self) -> u64 {
-        self.inode
+        self.owner.inode
     }
     fn metadata(&self) -> VfsResult<Metadata> {
         let mut metadata = self.selected()?.metadata()?;
-        metadata.inode = self.inode;
+        metadata.inode = self.owner.inode;
         Ok(metadata)
     }
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
@@ -273,6 +280,9 @@ impl NodeOps for OverlayDir {
     }
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE
+    }
+    fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
+        Some(&self.owner.user_data)
     }
     fn xattr_ops(&self) -> Option<&dyn XattrOps> {
         Some(self)

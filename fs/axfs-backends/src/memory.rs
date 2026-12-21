@@ -325,20 +325,39 @@ mod tests {
             file.update_metadata(MetadataUpdate::default()).unwrap();
             assert_eq!(file.metadata().unwrap().ctime, FileTime::from_secs(170));
 
+            // Mode/owner updates with `ctime: None` preserve `ctime` per MetadataUpdate contract.
             file.update_metadata(MetadataUpdate {
                 mode: Some(NodePermission::from_bits_truncate(0o600)),
                 ..Default::default()
             })
             .unwrap();
-            assert_eq!(file.metadata().unwrap().ctime, FileTime::from_secs(200));
+            assert_eq!(file.metadata().unwrap().mode.bits(), 0o600);
+            assert_eq!(file.metadata().unwrap().ctime, FileTime::from_secs(170));
 
+            // Explicit `ctime` on owner update is applied verbatim.
             TEST_CLOCK_SECS.store(225, Ordering::Release);
             file.update_metadata(MetadataUpdate {
                 owner: Some((12, 24)),
+                ctime: Some(FileTime::from_secs(225)),
                 ..Default::default()
             })
             .unwrap();
-            assert_eq!(file.metadata().unwrap().ctime, FileTime::from_secs(225));
+            let after_owner = file.metadata().unwrap();
+            assert_eq!((after_owner.uid, after_owner.gid), (12, 24));
+            assert_eq!(after_owner.ctime, FileTime::from_secs(225));
+
+            // Pure storage I/O preserves timestamps.
+            TEST_CLOCK_SECS.store(240, Ordering::Release);
+            let raw = file.entry().as_file().unwrap();
+            assert_eq!(raw.write_at(b"hello", 0).unwrap(), 5);
+            let mut buf = [0u8; 5];
+            assert_eq!(raw.read_at(&mut buf, 0).unwrap(), 5);
+            assert_eq!(&buf, b"hello");
+            raw.set_len(3).unwrap();
+            let after_raw = file.metadata().unwrap();
+            assert_eq!(after_raw.atime, FileTime::from_secs(150));
+            assert_eq!(after_raw.mtime, pre_epoch);
+            assert_eq!(after_raw.ctime, FileTime::from_secs(225));
 
             // Linking and unlinking advance `ctime` of the surviving inode.
             TEST_CLOCK_SECS.store(250, Ordering::Release);

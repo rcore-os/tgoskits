@@ -837,11 +837,6 @@ impl NodeOps for MemoryNode {
         }
         if let Some(ctime) = update.ctime {
             metadata.ctime = ctime;
-        } else if update.mode.is_some() || update.owner.is_some() {
-            // Preserve #3401 behavior for direct backend mode/owner updates that
-            // omit an explicit ctime, without overwriting explicit ctime commits
-            // or stamping implicit atime-only updates.
-            self.fs.record_inode_change(&mut metadata);
         }
         Ok(())
     }

@@ -1919,6 +1919,34 @@ fn overlay_stale_lower_handle_touches_upper_atime_after_copy_up() {
         assert_eq!(upper_file.metadata().unwrap().atime, new_atime);
         assert_eq!(stale_handle.metadata().unwrap().atime, new_atime);
         assert_eq!(lower_file.metadata().unwrap().atime, initial_atime);
+
+        // Overlay directories use Revalidate and must also share an overlay-owned
+        // InodeLock across independent lookups (including native upper renames)
+        // without aliasing the upper directory's own InodeLock.
+        let native_sub = upper_dir
+            .create("dir_a", CreateSpec::Directory, ATTR)
+            .unwrap();
+        let overlay_dir_a = root.lookup_no_follow("dir_a").unwrap();
+        upper_dir.rename("dir_a", &upper_dir, "dir_b").unwrap();
+        let overlay_dir_b = root.lookup_no_follow("dir_b").unwrap();
+        assert!(!overlay_dir_a.ptr_eq(&overlay_dir_b));
+        assert!(
+            overlay_dir_a
+                .inode_lock()
+                .ptr_eq(&overlay_dir_b.inode_lock())
+        );
+        assert!(!overlay_dir_a.inode_lock().ptr_eq(&native_sub.inode_lock()));
+        overlay_dir_a
+            .update_metadata(MetadataUpdate {
+                mtime: Some(FileTime::from_secs(1234)),
+                ctime: Some(FileTime::from_secs(1234)),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            overlay_dir_b.metadata().unwrap().mtime,
+            FileTime::from_secs(1234)
+        );
     });
 }
 
