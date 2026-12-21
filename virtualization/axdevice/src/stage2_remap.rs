@@ -2,8 +2,8 @@
 //!
 //! Device semantics layers declare *what* they need mapped (GPA ranges with
 //! stage-2 permissions); the VM layer implements *how* the nested page table
-//! is updated. [`Stage2Remap`] is the only handle crossing that boundary,
-//! and the VM keeps each installed plan alive until its last section is gone.
+//! is updated. [`Stage2Remap`] is an intent sink crossing that boundary; the
+//! VM keeps each installed plan alive until its last section is gone.
 
 use alloc::{format, string::String, sync::Arc};
 use core::fmt;
@@ -33,7 +33,7 @@ impl DirectMapping {
     ///
     /// Returns `DeviceError::InvalidInput` when `gpa_base`, `hpa_base` or
     /// `size` is not 4 KiB aligned, the extent wraps, or `size` is zero.
-    pub fn new(
+    pub(crate) fn new(
         gpa_base: u64,
         hpa_base: u64,
         size: u64,
@@ -77,7 +77,7 @@ impl DirectMapping {
     /// A device range whose producer and consumer only agree through explicit
     /// memory ordering cannot rely on cache maintenance, so the guest must not
     /// cache it in the first place.
-    pub const fn with_uncached(mut self, uncached: bool) -> Self {
+    pub(crate) const fn with_uncached(mut self, uncached: bool) -> Self {
         self.uncached = uncached;
         self
     }
@@ -154,18 +154,14 @@ impl DirectMappingFault {
 /// Implementations live in the VM layer because they touch nested page
 /// tables; devices only express mapping intent through this port.
 pub trait Stage2Remap: Send + Sync {
-    /// Installs the complete shared BAR plan for this owner, or removes it.
-    /// Only the VM knows the previously installed sections. Reserved holes
-    /// and mappings of other owners are never part of the removal request.
+    /// Submits a complete target view to the VM control owner.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if another mapping conflicts or translation fails.
-    /// The caller must retain its last accepted state on failure.
-    fn replace_ivshmem(
+    /// This is an intent-only operation. It never exposes page-table handles
+    /// and never authorizes a partial map/unmap sequence.
+    fn submit_target(
         &self,
         owner: &DeviceNodeId,
-        plan: Option<Arc<IvshmemDirectPlan>>,
+        plan: Option<&Arc<IvshmemDirectPlan>>,
     ) -> Result<(), DeviceError>;
 
     /// Diagnoses one faulting GPA against currently committed mappings.

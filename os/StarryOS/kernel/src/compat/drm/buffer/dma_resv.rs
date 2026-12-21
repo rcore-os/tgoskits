@@ -6,10 +6,11 @@
 use alloc::vec::Vec;
 use core::{cell::UnsafeCell, ptr};
 
+use ax_task::sync::MutexGuard;
+
 use crate::compat::drm::{
     runtime::{
         config::{EINVAL, ENOMEM, ETIME, MAX_SCHEDULE_TIMEOUT},
-        mutex::MutexGuard,
         types::{DmaFence, Mutex},
     },
     sync::{
@@ -55,7 +56,7 @@ pub struct DmaResv {
 
 impl DmaResv {
     /// Exclude fence insertion while an exporter changes its mapping.
-    pub fn lock(&self) -> MutexGuard<'_> {
+    pub fn lock(&self) -> MutexGuard<'_, ()> {
         self.gate.lock()
     }
 
@@ -180,7 +181,7 @@ mod tests {
         // and torn down within this test function.
         unsafe {
             let mut fence: DmaFence = core::mem::zeroed();
-            let mut lock: Spinlock = core::mem::zeroed();
+            let mut lock: Spinlock = Spinlock::new();
             let ops: DmaFenceOps = core::mem::zeroed();
             spin_lock_init(&mut lock);
             dma_fence_init(&mut fence, &ops, &mut lock, 1, 2);
@@ -226,7 +227,7 @@ mod tests {
         // and its iterator references are released; the test retains one ref.
         unsafe {
             let ops: DmaFenceOps = core::mem::zeroed();
-            let mut lock: Spinlock = core::mem::zeroed();
+            let mut lock: Spinlock = Spinlock::new();
             spin_lock_init(&mut lock);
             let mut fences: [DmaFence; 33] = core::mem::zeroed();
             let resv = DmaResv::default();
@@ -260,7 +261,7 @@ mod tests {
     fn singleton_multi_fence_array_owns_kernel_allocated_member_buffer() {
         // SAFETY: Test exercises `DmaResv::singleton` with stack-allocated and initialized test fences.
         unsafe {
-            let mut lock: Spinlock = core::mem::zeroed();
+            let mut lock: Spinlock = Spinlock::new();
             spin_lock_init(&mut lock);
             let ops: DmaFenceOps = core::mem::zeroed();
             let mut first: DmaFence = core::mem::zeroed();

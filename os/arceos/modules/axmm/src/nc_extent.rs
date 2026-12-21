@@ -5,10 +5,8 @@
 //! extent owns the single [`NonCacheablePages`] of that run and keeps the occupancy
 //! next to it — one bit per base page plus a leased-page count in writable-back
 //! memory. It allocates nothing, takes no lock and needs no maintenance, and serves
-//! `1..=`[`MAX_EXTENT_PAGES`] base pages of one contiguous run with base-page
-//! granularity; a wider buffer needs its own conversion. It also serves only one usage:
-//! its pages stay accounted against the request that produced them, so a run of another
-//! usage needs an extent of its own instead of being reported as the wrong kind of memory.
+//! Base-page runs of any size supported by the published leaf capability.
+//! granularity. Logical usage is recorded on each claim and never constrains sharing.
 //!
 //! A lease reserves addresses only: the device constraints arrive as a
 //! [`PageRequest`] and no user mapping, device address or registration record is
@@ -18,6 +16,7 @@
 //! pages occupied, so [`NonCacheableExtent::take_idle_pages`] hands the owner back
 //! only when nothing is leased, which is why extents need no generation tag.
 
+use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
 use ax_alloc::{PageLayout, PageRequest, PageSegment, Placement, UsageKind};
@@ -25,14 +24,8 @@ use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, VirtAddr};
 
 use crate::{MmError, MmResult, NonCacheablePages};
 
-/// Largest number of base pages a single extent serves, and the bitmap width.
-pub(crate) const MAX_EXTENT_PAGES: usize = 512;
-
 /// Number of bits in one bitmap word.
 const WORD_BITS: usize = u64::BITS as usize;
-
-/// Number of `u64` words covering [`MAX_EXTENT_PAGES`] bits.
-const BITMAP_WORDS: usize = MAX_EXTENT_PAGES / WORD_BITS;
 
 /// One run of base pages leased from a [`NonCacheableExtent`].
 ///
@@ -49,7 +42,9 @@ pub(crate) struct ExtentClaim {
     /// Virtual start of the leased run.
     virtual_start: VirtAddr,
     /// Number of base pages in the leased run.
-    page_count: NonZeroUsize,
+    pub(crate) page_count: NonZeroUsize,
+    /// Logical accounting category of this claim; it never constrains sharing.
+    pub(crate) usage: UsageKind,
 }
 
 impl ExtentClaim {
@@ -76,18 +71,16 @@ struct ExtentState {
     virtual_start: VirtAddr,
     /// Number of base pages from the first one on; bits above it stay unused.
     page_count: usize,
-    /// Usage the owner's pages are accounted against; one extent serves one usage.
-    usage: UsageKind,
     /// One bit per base page, set while that page is leased.
-    claimed: [u64; BITMAP_WORDS],
+    claimed: Vec<u64>,
     /// Number of leased pages.
     claimed_pages: usize,
 }
 
 impl ExtentState {
-    /// Describes one contiguous, page-aligned run of one usage, or `None` when it is
-    /// wider than the bitmap, unaligned, or ends past the top of the address space.
-    fn new(segment: PageSegment, usage: UsageKind) -> Option<Self> {
+    /// Describes one contiguous, page-aligned run, or `None` when it is
+    /// unaligned, cannot reserve its bitmap, or ends past the top of the address space.
+    fn new(segment: PageSegment) -> Option<Self> {
         let page_count = segment.page_count.get();
         let physical_start = segment.physical_start.as_usize();
         let virtual_start = segment.virtual_start.as_usize();
@@ -96,19 +89,21 @@ impl ExtentState {
         let span = page_count * PAGE_SIZE_4K;
         let wrap =
             physical_start.checked_add(span).is_none() || virtual_start.checked_add(span).is_none();
-        if page_count > MAX_EXTENT_PAGES
-            || !physical_start.is_multiple_of(PAGE_SIZE_4K)
+        if !physical_start.is_multiple_of(PAGE_SIZE_4K)
             || !virtual_start.is_multiple_of(PAGE_SIZE_4K)
             || wrap
         {
             return None;
         }
+        let words = page_count.div_ceil(WORD_BITS);
+        let mut claimed = Vec::new();
+        claimed.try_reserve(words).ok()?;
+        claimed.resize(words, 0);
         Some(Self {
             physical_start: segment.physical_start,
             virtual_start: segment.virtual_start,
             page_count,
-            usage,
-            claimed: [0; BITMAP_WORDS],
+            claimed,
             claimed_pages: 0,
         })
     }
@@ -121,11 +116,6 @@ impl ExtentState {
     /// one bounded pass, and the run is committed only after it satisfied everything.
     fn try_claim(&mut self, request: &PageRequest) -> MmResult<Option<ExtentClaim>> {
         let pages = extent_pages(request)?;
-        // One extent serves the usage its pages are accounted against: leasing them
-        // to a request of another usage would misreport what that memory is spent on.
-        if request.usage != self.usage {
-            return Ok(None);
-        }
         if self.page_count - self.claimed_pages < pages {
             return Ok(None);
         }
@@ -144,6 +134,7 @@ impl ExtentState {
             virtual_start: VirtAddr::from_usize(self.virtual_start.as_usize() + offset),
             // Exactly the requested count, never a rounded block.
             page_count: request.count,
+            usage: request.usage,
         }))
     }
 
@@ -276,10 +267,9 @@ impl NonCacheableExtent {
     ///
     /// A refusal returns the owner untouched, so a caller that expected one extent
     /// keeps its real owner: the extent never splits, merges or releases it. The
-    /// extent keeps the usage the pages are accounted against and never leases them
-    /// to another usage.
+    /// The extent is neutral; each claim carries its own logical usage.
     pub(crate) fn new(pages: NonCacheablePages) -> Result<Self, NonCacheablePages> {
-        let Some(state) = ExtentState::new(pages.segment(), pages.usage()) else {
+        let Some(state) = ExtentState::new(pages.segment()) else {
             return Err(pages);
         };
         Ok(Self {
@@ -288,7 +278,7 @@ impl NonCacheableExtent {
         })
     }
 
-    /// Leases a contiguous run of the extent's own usage.
+    /// Leases a contiguous run for any compatible logical usage.
     ///
     /// An extent whose owner was taken back holds nothing to lease and refuses with
     /// [`MmError::BadState`] without touching its state.
@@ -371,9 +361,6 @@ pub(crate) fn validate_request(request: &PageRequest) -> MmResult<usize> {
 /// Checks a request against the shape one extent can serve, returning its pages.
 fn extent_pages(request: &PageRequest) -> MmResult<usize> {
     let pages = validate_request(request)?;
-    if pages > MAX_EXTENT_PAGES {
-        return Err(MmError::InvalidInput("request exceeds one extent"));
-    }
     Ok(pages)
 }
 
@@ -385,7 +372,7 @@ fn extent_pages(request: &PageRequest) -> MmResult<usize> {
 /// cannot even express answers `false` as well, so a caller can treat it like "no free
 /// run" instead of propagating an error.
 pub(crate) fn shape_admits(segment: PageSegment, request: &PageRequest) -> bool {
-    ExtentState::new(segment, request.usage)
+    ExtentState::new(segment)
         .is_some_and(|mut state| matches!(state.try_claim(request), Ok(Some(_))))
 }
 
@@ -431,11 +418,8 @@ mod tests {
     }
 
     fn state(physical_start: usize, virtual_start: usize, page_count: usize) -> ExtentState {
-        ExtentState::new(
-            segment(physical_start, virtual_start, page_count),
-            UsageKind::Dma,
-        )
-        .expect("the synthetic run fits one extent")
+        ExtentState::new(segment(physical_start, virtual_start, page_count))
+            .expect("the synthetic run fits one extent")
     }
 
     fn page_request(page_count: usize) -> PageRequest {
@@ -512,13 +496,16 @@ mod tests {
     }
 
     #[test]
-    fn one_extent_serves_only_the_usage_its_pages_are_accounted_against() {
+    fn one_extent_shares_one_leaf_between_logical_usages() {
         let mut extent = state(0x10_0000, VIRT, 2);
         let mut foreign = page_request(1);
         foreign.usage = UsageKind::VirtMem;
 
-        assert!(unplaceable(&mut extent, &foreign));
-        assert!(extent.is_idle(), "a foreign usage reserves nothing");
+        assert!(attempt(&mut extent, &foreign).is_some());
+        assert!(
+            !extent.is_idle(),
+            "a foreign usage still reserves the claim"
+        );
         assert!(attempt(&mut extent, &page_request(1)).is_some());
     }
 
@@ -583,24 +570,22 @@ mod tests {
 
     #[test]
     fn shapes_that_are_not_one_extent_or_not_one_run_are_refused() {
-        let dma = UsageKind::Dma;
-        assert!(ExtentState::new(segment(0x10_0000, VIRT, MAX_EXTENT_PAGES), dma).is_some());
-        assert!(ExtentState::new(segment(0x10_0000, VIRT, MAX_EXTENT_PAGES + 1), dma).is_none());
+        assert!(ExtentState::new(segment(0x10_0000, VIRT, 512)).is_some());
+        assert!(ExtentState::new(segment(0x10_0000, VIRT, 513)).is_some());
         assert!(
-            ExtentState::new(segment(0x10_0500, VIRT, 1), dma).is_none(),
+            ExtentState::new(segment(0x10_0500, VIRT, 1)).is_none(),
             "a run starts on a whole page"
         );
         assert!(
-            ExtentState::new(segment(0x10_0000, usize::MAX - 0xFFF, 2), dma).is_none(),
+            ExtentState::new(segment(0x10_0000, usize::MAX - 0xFFF, 2)).is_none(),
             "a last page past the top of the address space would wrap"
         );
 
         let mut extent = state(0x10_0000, VIRT, 4);
-        assert!(refused(&mut extent, &page_request(MAX_EXTENT_PAGES + 1)));
 
         // Scatter, an alignment below a page, an in-page remainder, a remainder at its
-        // own alignment and an empty window. A foreign usage is not a shape error; it
-        // is a run this extent simply does not serve, see the usage test above.
+        // own alignment and an empty window. Usage is not a shape error; it is carried
+        // by each claim independently.
         let mut requests = [page_request(2); 5];
         requests[0].layout = PageLayout::Scatter;
         requests[1].physical_alignment = 0x800;

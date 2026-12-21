@@ -1,11 +1,13 @@
 //! Revision-bound guest copies and explicit backing ownership.
 
 use std::{
+    collections::BTreeMap,
     num::NonZeroUsize,
     sync::{Arc, Mutex, Weak},
     vec::Vec,
 };
 
+use axdevice::{DeviceNodeId, DirectMapping, IvshmemDirectPlan};
 use axdevice_base::{DeviceError, DeviceResult, GuestMemoryAccess};
 use axvm_types::{GuestPhysAddr, GuestRamAccess, HostPhysAddr, HostVirtAddr, MappingFlags};
 
@@ -378,20 +380,24 @@ fn spans_overlap(left: &core::ops::Range<usize>, right: &core::ops::Range<usize>
     left.start < right.end && right.start < left.end
 }
 
-/// The committed RAM of one run, sorted by guest address and bound to the exact
-/// revision it describes.
+/// The committed mappings of one run, sorted by guest address and bound to the
+/// exact revision they describe.
 ///
 /// This is the only source a control transaction may translate from: the live
 /// page table is compared against it, never used to authorize an install. It is
 /// built from the run's leases, so replaying an old revision or installing a
 /// range nobody owns is rejected instead of being derived from the current table.
 #[derive(Clone)]
-pub(crate) struct CommittedRam {
+pub(crate) struct CommittedMappings {
     revision: MemoryRevision,
     grants: Arc<[OwnedRamGrant]>,
+    /// BAR plans and their graph owners published by the control owner.
+    bars: Arc<BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>>>,
+    /// Reserved direct-mapping apertures, including BARs that are not enabled.
+    apertures: Arc<[(DeviceNodeId, DirectMapping)]>,
 }
 
-impl CommittedRam {
+impl CommittedMappings {
     /// Collects the owned RAM of `revision`, sorted and free of overlap.
     ///
     /// # Errors
@@ -434,6 +440,8 @@ impl CommittedRam {
         Ok(Self {
             revision,
             grants: grants.into(),
+            bars: Arc::new(BTreeMap::new()),
+            apertures: Arc::from(Vec::<(DeviceNodeId, DirectMapping)>::new()),
         })
     }
 
@@ -445,6 +453,31 @@ impl CommittedRam {
     /// Returns the grants in guest-address order.
     pub(crate) fn grants(&self) -> &[OwnedRamGrant] {
         &self.grants
+    }
+
+    /// Returns the active shared BAR plans owned by this revision.
+    pub(crate) fn bars(&self) -> &BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>> {
+        &self.bars
+    }
+
+    /// Publishes the active BAR view without changing RAM ownership.
+    pub(crate) fn with_bars(&self, bars: BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>>) -> Self {
+        Self {
+            revision: self.revision,
+            grants: self.grants.clone(),
+            bars: Arc::new(bars),
+            apertures: self.apertures.clone(),
+        }
+    }
+
+    /// Retains planned direct-mapping apertures without activating them.
+    pub(crate) fn with_apertures(&self, apertures: Vec<(DeviceNodeId, DirectMapping)>) -> Self {
+        Self {
+            revision: self.revision,
+            grants: self.grants.clone(),
+            bars: self.bars.clone(),
+            apertures: apertures.into(),
+        }
     }
 
     /// Only shared grants may reach a host copy or instruction decoder.
@@ -501,6 +534,8 @@ impl CommittedRam {
         Self {
             revision,
             grants: self.grants.clone(),
+            bars: self.bars.clone(),
+            apertures: self.apertures.clone(),
         }
     }
 
@@ -585,6 +620,8 @@ impl CommittedRam {
         Ok(Self {
             revision: next,
             grants: grants.into(),
+            bars: self.bars.clone(),
+            apertures: self.apertures.clone(),
         })
     }
 }
@@ -817,7 +854,10 @@ impl GuestMemoryPort {
             .map_err(|error| AxVmError::device("copy guest memory write", error))
     }
 
-    pub(crate) fn new(boot: &CommittedRam, notify_idle: impl Fn() + Send + Sync + 'static) -> Self {
+    pub(crate) fn new(
+        boot: &CommittedMappings,
+        notify_idle: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         // The verified boot snapshot alone grants DMA access. A later
         // publication can change the served mappings but never these roots.
         let revision = boot.revision();
@@ -1224,16 +1264,17 @@ mod tests {
         // not the attribute this grant would install, so it is refused instead of
         // being recorded as if the caller had proven it.
         assert!(
-            CommittedRam::from_leases(
+            CommittedMappings::from_leases(
                 revision(1),
                 &[allocated(BASE, writable | MappingFlags::UNCACHED)]
             )
             .is_err()
         );
         assert!(
-            CommittedRam::from_leases(revision(1), &[allocated(BASE, MappingFlags::READ)]).is_err()
+            CommittedMappings::from_leases(revision(1), &[allocated(BASE, MappingFlags::READ)])
+                .is_err()
         );
-        assert!(CommittedRam::from_leases(revision(1), &[allocated(BASE, writable)]).is_ok());
+        assert!(CommittedMappings::from_leases(revision(1), &[allocated(BASE, writable)]).is_ok());
     }
 
     #[test]
@@ -1249,7 +1290,7 @@ mod tests {
             0,
         )
         .expect("lease over the same backing");
-        assert!(CommittedRam::from_leases(revision(1), &[owner, alias]).is_err());
+        assert!(CommittedMappings::from_leases(revision(1), &[owner, alias]).is_err());
     }
 
     #[test]
@@ -1261,7 +1302,7 @@ mod tests {
         let backing = RamBacking::allocate(request, GuestRamAccess::GuestExclusive).unwrap();
         let exclusive =
             MappingLease::new(GuestRange::new(private, PAGE).unwrap(), flags, backing, 0).unwrap();
-        let boot = CommittedRam::from_leases(revision(1), &[shared, exclusive]).unwrap();
+        let boot = CommittedMappings::from_leases(revision(1), &[shared, exclusive]).unwrap();
         assert_eq!(boot.grants().len(), 2);
         let port = GuestMemoryPort::new(&boot, || {});
         for sequence in 1..=2 {
@@ -1294,7 +1335,7 @@ mod tests {
         let tail = allocated(BASE + 2 * PAGE, writable);
         let tail_range = tail.range;
         let initial =
-            CommittedRam::from_leases(revision(1), &[boot.clone(), tail.clone()]).unwrap();
+            CommittedMappings::from_leases(revision(1), &[boot.clone(), tail.clone()]).unwrap();
         let port = GuestMemoryPort::new(&initial, || {});
 
         // The shared segment walker splits this transfer at the mapping edge and
@@ -1369,7 +1410,7 @@ mod tests {
 
     #[test]
     fn a_run_without_boot_owned_ram_grants_no_device_authority() {
-        let initial = CommittedRam::from_leases(revision(1), &[]).unwrap();
+        let initial = CommittedMappings::from_leases(revision(1), &[]).unwrap();
         let port = GuestMemoryPort::new(&initial, || {});
         let mut probe = [0u8; 4];
         let refused = port

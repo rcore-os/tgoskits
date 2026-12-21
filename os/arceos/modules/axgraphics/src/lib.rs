@@ -21,7 +21,6 @@ mod shared_framebuffer;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     cell::Cell,
-    num::NonZeroUsize,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -38,13 +37,12 @@ use irq_framework::IrqId;
 use native_boot::BootPath;
 pub use rdif_display;
 pub use rdif_image;
-pub use session::{DisplayOperation, DisplayPresentation, DisplayRetirement, DisplaySession};
+pub use session::{
+    DisplayOperation, DisplayPresentation, DisplayRetirement, DisplaySession, RenderSession,
+};
 pub use shared_framebuffer::SharedFramebuffer;
 pub use virtio_gpu::render;
-use virtio_gpu::render::{
-    Completion, CompletionStatus, GpuCapabilities, GpuError, GpuIdentity, GpuIrqEndpoint,
-    PixelFormat, RenderDevice,
-};
+use virtio_gpu::render::{GpuError, GpuIdentity, GpuIrqEndpoint};
 
 /// Prepared device and its DMA domain supplied by platform discovery.
 pub struct GpuRegistration {
@@ -118,11 +116,6 @@ pub struct RegisteredGpu {
 
 static GRAPHICS: LazyInit<RegisteredGraphics> = LazyInit::new();
 
-fn default_render() -> Option<Arc<RegisteredGpu>> {
-    let graphics = GRAPHICS.get()?;
-    graphics.devices.get(graphics.default_render?)
-}
-
 fn default_display() -> Option<Arc<RegisteredGpu>> {
     let graphics = GRAPHICS.get()?;
     graphics.devices.get(graphics.boot)
@@ -137,7 +130,7 @@ static GPU_COMPLETION_NOTIFY: LazyInit<fn()> = LazyInit::new();
 
 /// Task-context waiters for GPU completion progress, woken by
 /// [`notify_completions`] after every completion pump. Waiters re-check
-/// their condition under the default rendering device lock on every wake; see
+/// their condition under the selected rendering device lock on every wake; see
 /// [`wait_gpu_condition`].
 static GPU_WAIT_QUEUE: WaitQueue = WaitQueue::new();
 
@@ -280,170 +273,6 @@ pub fn registered_gpu_devices() -> Vec<(DeviceId, GpuIdentity)> {
         .collect()
 }
 
-/// Identity of the default rendering device.
-pub fn identity() -> Option<GpuIdentity> {
-    default_render().and_then(|device| Some(device.control.lock().device.gpu()?.identity()))
-}
-
-/// Negotiated capabilities of the default rendering device.
-pub fn capabilities() -> Option<GpuCapabilities> {
-    default_render().and_then(|device| Some(device.control.lock().device.gpu()?.capabilities()))
-}
-
-/// Accesses a selected GPU in task context. Deferred service only advances
-/// that device. The callback must not re-enter its owner or retain a borrow.
-pub fn with_registered_gpu<R>(
-    id: DeviceId,
-    access: impl FnOnce(&mut dyn RenderDevice) -> R,
-) -> Result<R, GpuError> {
-    if !GRAPHICS.is_inited() {
-        return Err(GpuError::NotAvailable);
-    }
-    let device = GRAPHICS.devices.get(id).ok_or(GpuError::NotAvailable)?;
-    if Some(id) == GRAPHICS.default_render {
-        return with_gpu(access);
-    }
-    let mut runtime = device.control.lock();
-    runtime.ensure_running()?;
-    // Explicit legacy accesses can drive render completions for a device
-    // with no platform IRQ. The native worker owns display events.
-    let is_native = matches!(runtime.boot_path, BootPath::Native { .. });
-    if is_native {
-        service_pending(&device, &mut runtime)?;
-    }
-    let gpu = runtime.device.gpu().ok_or(GpuError::NotAvailable)?;
-    if !is_native {
-        gpu.service_pending()?;
-    }
-    let result = access(gpu);
-    let drive_display = runtime.device.native_display_work_pending();
-    drop(runtime);
-    if drive_display && GPU_WORK_NOTIFY.is_inited() {
-        session::kick_worker(&device);
-    }
-    Ok(result)
-}
-
-/// Allocate shared pages within the selected rendering device's DMA windows.
-pub fn allocate_mappable_backing(len: NonZeroUsize) -> Result<Arc<MappableBacking>, GpuError> {
-    let owner = default_render().ok_or(GpuError::NotAvailable)?;
-    let dma = {
-        let runtime = owner.control.lock();
-        runtime.ensure_running()?;
-        runtime.dma.clone()
-    };
-    MappableBacking::allocate(&dma, len)
-}
-
-/// Accesses GPU resources under the default rendering device lock.
-/// The closure must not recursively enter `ax-graphics` or retain device borrows.
-pub fn with_gpu<R>(access: impl FnOnce(&mut dyn RenderDevice) -> R) -> Result<R, GpuError> {
-    if !has_gpu() {
-        return Err(GpuError::NotAvailable);
-    }
-    let owner = default_render().expect("default graphics owner is registered");
-    let mut runtime = owner.control.lock();
-    let result = service_pending(&owner, &mut runtime).and_then(|_| {
-        runtime
-            .device
-            .gpu()
-            .map(access)
-            .ok_or(GpuError::NotAvailable)
-    });
-    let drive_display = runtime.device.native_display_work_pending();
-    drop(runtime);
-    if drive_display && GPU_WORK_NOTIFY.is_inited() {
-        // Rendering cleanup can publish a native owner job without producing
-        // an immediate interrupt. Arm the worker before waiting on a result.
-        session::kick_worker(&owner);
-    }
-    // The access may have pumped completions through its own queries
-    // (`fence_completed` and friends deliver and pump), which the
-    // IRQ-worker-only notify would miss in a polling environment — a
-    // sleeping waiter cannot self-pump, so it would ride its deadline.
-    // Wake here too; near-free when nobody waits.
-    notify_completions();
-    result
-}
-
-/// Close a render handle and transfer its backing and BAR lease to the
-/// worker. Rejected requests keep their owners until a retry or confirmed stop.
-///
-/// # Safety
-/// The handle must be live on the default rendering device. The caller must
-/// have retired all uses and must transfer the actual reservation of any
-/// mapped blob, as required by [`RenderDevice::release_buffer`].
-pub unsafe fn retire_buffer(mut request: render::ResourceTeardownRequest) {
-    let owner = default_render().expect("a published buffer retains its graphics registration");
-    loop {
-        let mut runtime = owner.control.lock();
-        let device = &mut runtime.device;
-        let gpu = device.gpu().expect("registered render device");
-        // SAFETY: The caller owns the final use. Every retry below carries
-        // the original request, and only a rejection permits another attempt.
-        match unsafe { gpu.release_buffer(request) } {
-            Ok(()) => {
-                drop(runtime);
-                if GPU_WORK_NOTIFY.is_inited() {
-                    session::kick_worker(&owner);
-                } else {
-                    // Registration rollback can run before the task worker.
-                    while service_owner(&owner) {
-                        GPU_WAIT_QUEUE.wait_timeout(Duration::from_millis(1));
-                    }
-                }
-                return;
-            }
-            Err((error, rejected)) => {
-                request = rejected;
-                if !matches!(error, GpuError::Busy | GpuError::OutOfMemory) {
-                    device.request_native_display_stop();
-                    if device.try_stop_dma() {
-                        return;
-                    }
-                }
-            }
-        }
-        drop(runtime);
-        // Keep the worker available for a full queue even if this final
-        // reference was itself dropped by the completion worker.
-        service_owner(&owner);
-        GPU_WAIT_QUEUE.wait_timeout(Duration::from_millis(1));
-    }
-}
-
-/// Allows resource teardown while deferred device work reports an error.
-/// Callers must only complete or release resources, never start new work.
-/// This wakes direct waiters without calling the completion notifier. A
-/// teardown that drains unrelated work must schedule its own completion pass.
-pub fn with_gpu_for_cleanup<R>(
-    access: impl FnOnce(&mut dyn RenderDevice) -> R,
-) -> Result<R, GpuError> {
-    if !has_gpu() {
-        return Err(GpuError::NotAvailable);
-    }
-    let owner = default_render().expect("default graphics owner is registered");
-    let mut runtime = owner.control.lock();
-    runtime.ensure_running()?;
-    service_pending_for_access(&owner, &mut runtime);
-    let result = runtime
-        .device
-        .gpu()
-        .map(access)
-        .ok_or(GpuError::NotAvailable);
-    let drive_display = runtime.device.native_display_work_pending();
-    drop(runtime);
-    if drive_display && GPU_WORK_NOTIFY.is_inited() {
-        // Rendering cleanup can publish a native owner job without producing
-        // an immediate interrupt. Arm the worker before waiting on a result.
-        session::kick_worker(&owner);
-    }
-    // The completion worker itself uses this path to poll pending fences.
-    // Calling its notifier here would reschedule every unsuccessful poll.
-    GPU_WAIT_QUEUE.notify_all();
-    result
-}
-
 /// How long a lock-free GPU completion wait trusts the host before reporting
 /// [`GpuError::TimedOut`] — the same bound the driver applies to its own
 /// in-lock spins (`WAIT_TIMEOUT_NS`).
@@ -478,7 +307,7 @@ const WAIT_PROBE_ROUNDS: usize = 32768;
 ///   cannot wedge a producer because every round releases the lock.
 /// * The waiter sleeps only after the condition was checked under and the
 ///   lock has been released, so the completion pump (the IRQ worker or any
-///   `with_gpu` caller) can always take the default rendering device lock between two checks:
+///   `RenderSession` caller) can always take the selected rendering device lock between two checks:
 ///   progress never depends on the waiter. A woken waiter re-takes the lock
 ///   and re-checks, so there is no lock-order inversion —
 ///   [`notify_completions`] runs after releasing the device lock, and the
@@ -491,13 +320,13 @@ const WAIT_PROBE_ROUNDS: usize = 32768;
 ///   wake — known limitation; every shipping configuration has completion
 ///   IRQs or concurrent pollers.
 ///
-/// `cond` runs once per wake-up under the default rendering device lock: it must not sleep, must
+/// `cond` runs once per wake-up under the selected rendering device lock: it must not sleep, must
 /// not re-enter this crate, and should only use the device's query methods.
-fn wait_gpu_condition(
+pub(crate) fn wait_gpu_condition(
+    owner: Arc<RegisteredGpu>,
     timeout: Duration,
     cond: impl Fn(&mut GpuRuntime) -> Result<bool, GpuError>,
 ) -> Result<(), GpuError> {
-    let owner = default_render().ok_or(GpuError::NotAvailable)?;
     let cond = |runtime: &mut GpuRuntime| {
         runtime.ensure_running()?;
         cond(runtime)
@@ -532,53 +361,7 @@ fn wait_gpu_condition(
     Ok(())
 }
 
-/// Waits, outside the device control lock, for the virgl fence `fence` and
-/// everything submitted before it to complete. The virgl-scoped counterpart
-/// of [`wait_completion`]: a submit fence only exists on a 3D device, so the
-/// query goes through [`VirtGpuRender::fence_completed`]. Task context only. A
-/// stalled host returns [`GpuError::TimedOut`] and stays usable; the caller
-/// may retry.
-///
-/// `timeout` bounds the sleep phase; the probe phase in front of it is a
-/// separate fixed budget (see `wait_gpu_condition`), so the worst case is
-/// probe burn + `timeout`.
-pub fn virgl_wait_fence(fence: u64, timeout: Duration) -> Result<(), GpuError> {
-    wait_gpu_condition(timeout, |runtime| {
-        match runtime.device.gpu().ok_or(GpuError::NotAvailable)?.render() {
-            Some(virgl) => virgl.fence_completed(fence),
-            None => Err(GpuError::Unsupported),
-        }
-    })
-}
-
-/// Waits, outside the device control lock, for a fenced fire-and-forget
-/// completion (`submit`, `transfer_from_host`, `release_buffer`) to be
-/// observed. Capability-independent: the fenced command completes on the
-/// control queue like every other one, so this works on a plain 2D device
-/// without virgl just as on a 3D one. A stalled host returns
-/// [`GpuError::TimedOut`] and stays usable; the caller may retry. The
-/// virgl-scoped counterpart for a raw submit fence is [`virgl_wait_fence`].
-///
-/// `timeout` bounds the sleep phase; the probe phase in front of it is a
-/// separate fixed budget (see `wait_gpu_condition`), so the worst case is
-/// probe burn + `timeout`.
-pub fn wait_completion(completion: Completion, timeout: Duration) -> Result<(), GpuError> {
-    match completion {
-        Completion::Complete => Ok(()),
-        Completion::Pending(fence) => wait_gpu_condition(timeout, |runtime| {
-            Ok(matches!(
-                runtime
-                    .device
-                    .gpu()
-                    .ok_or(GpuError::NotAvailable)?
-                    .completion_status(Completion::Pending(fence))?,
-                CompletionStatus::Complete
-            ))
-        }),
-    }
-}
-
-fn service_pending_for_access(owner: &RegisteredGpu, runtime: &mut GpuRuntime) {
+pub(crate) fn service_pending_for_access(owner: &RegisteredGpu, runtime: &mut GpuRuntime) {
     // A display event query may fail while resource cleanup still needs the
     // device. Keep the event pending for the IRQ worker without blocking access.
     if let Err(error) = service_pending(owner, runtime) {
@@ -619,13 +402,13 @@ pub fn set_irq_work_notifier(notify: fn()) {
 }
 
 /// Installs the completion notifier (once, after the scheduler is online).
-/// It runs in task context after default-device completion progress. The
+/// It runs in task context after registered-device completion progress. The
 /// callback does not run under the device control lock.
 pub fn set_completion_notifier(notify: fn()) {
     GPU_COMPLETION_NOTIFY.init_once(notify);
 }
 
-fn notify_completions() {
+pub(crate) fn notify_completions() {
     GPU_WAIT_QUEUE.notify_all();
     if GPU_COMPLETION_NOTIFY.is_inited() {
         (*GPU_COMPLETION_NOTIFY)();
@@ -694,7 +477,7 @@ pub fn service_native_display() -> bool {
 
 // A synchronous close must make progress on its own device even if another
 // device has pending work or is waiting indefinitely for reset confirmation.
-fn service_owner(owner: &RegisteredGpu) -> bool {
+pub(crate) fn service_owner(owner: &RegisteredGpu) -> bool {
     let display = service_native_owner(owner);
     let mut runtime = owner.control.lock();
     let retiring = runtime

@@ -1,15 +1,14 @@
 //! VM-side stage-2 direct-mapping service.
 //!
-//! [`AxStage2Remap`] implements the device-facing [`Stage2Remap`] port for
-//! one VM: it tracks which graph node owns which committed mapping, turns
-//! mapping requests into nested-page-table updates through the VM's shared
-//! address-space handle, and answers fault-path diagnosis queries.
+//! [`AxStage2Remap`] is the control-owner materialization helper for one VM.
+//! Devices submit target views through [`Stage2Remap`]; this module builds
+//! candidate roots and answers fault-path diagnosis queries.
 //!
 //! Updates serialize on the registry before taking the address-space lock.
 //! No device callback runs under either lock. Fault diagnosis sees only the
 //! final registry, and never the intermediate entries of a relocation.
 
-use std::{collections::BTreeMap, mem::ManuallyDrop, string::ToString, sync::Arc};
+use std::{collections::BTreeMap, mem::ManuallyDrop, sync::Arc};
 
 use ax_std::os::arceos::sync::RawSpinLock;
 use axaddrspace::{AddrSpace, LinearMapping};
@@ -17,7 +16,7 @@ use axdevice::{DeviceNodeId, DirectMapping, DirectMappingFault, IvshmemDirectPla
 use axdevice_base::DeviceError;
 use axvm_types::{GuestPhysAddr, HostPhysAddr, MappingFlags};
 
-use crate::{AxVmError, AxVmResult};
+use crate::{AxVmError, AxVmResult, guest_memory::CommittedMappings};
 
 type GuestSpace = AddrSpace<crate::arch::current::ArchNestedPageTable>;
 
@@ -29,7 +28,10 @@ struct Registry {
     // endpoint across every relocation, even if an update rolls back. Losing
     // the VM without a successful retirement must not release those pages.
     pins: BTreeMap<DeviceNodeId, ManuallyDrop<Arc<IvshmemDirectPlan>>>,
-    plans: BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>>,
+    /// Materialized diagnosis view. The control owner's committed snapshot is
+    /// the authority for the next root; this cache is never used to authorize
+    /// a mapping update.
+    views: BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>>,
     /// A failed rollback leaves translation state uncertain. Keep the new
     /// backing too and reject further edits until the entire root is cleared.
     quarantined: Option<Arc<IvshmemDirectPlan>>,
@@ -37,18 +39,18 @@ struct Registry {
 
 /// Prevent BAR relocation while a replacement root is being prepared and
 /// installed. No spin lock is held while waiting for vCPU acknowledgements.
-pub(crate) struct FrozenBars {
+pub(crate) struct Stage2Transaction {
     service: Arc<AxStage2Remap>,
-    pub(crate) plans: BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>>,
+    pub(crate) base: BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>>,
     pub(crate) candidate: BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>>,
     pending: Option<axdevice::PausedPciWrite>,
 }
 
-impl FrozenBars {
+impl Stage2Transaction {
     /// Stage an endpoint change without touching the live table or route.
     pub(crate) fn stage(&mut self, pending: axdevice::PausedPciWrite) -> AxVmResult<bool> {
         let (owner, plan) = pending.mapping();
-        let changed = match (self.plans.get(owner), plan) {
+        let changed = match (self.base.get(owner), plan) {
             (Some(previous), Some(next)) => previous.mappings() != next.mappings(),
             (None, None) => false,
             _ => true,
@@ -87,13 +89,12 @@ impl FrozenBars {
                     .entry(id.clone())
                     .or_insert_with(|| ManuallyDrop::new(plan.clone()));
             }
-            core::mem::swap(&mut registry.plans, &mut self.candidate);
         }
         Ok(())
     }
 }
 
-impl Drop for FrozenBars {
+impl Drop for Stage2Transaction {
     fn drop(&mut self) {
         self.service.committed.lock_irqsave().frozen = false;
     }
@@ -114,7 +115,10 @@ impl AxStage2Remap {
         }
     }
 
-    pub(crate) fn freeze(self: &Arc<Self>) -> AxVmResult<FrozenBars> {
+    pub(crate) fn freeze(
+        self: &Arc<Self>,
+        base: &BTreeMap<DeviceNodeId, Arc<IvshmemDirectPlan>>,
+    ) -> AxVmResult<Stage2Transaction> {
         let mut registry = self.committed.lock_irqsave();
         if registry.frozen || registry.quarantined.is_some() {
             return Err(AxVmError::invalid_state(
@@ -122,13 +126,12 @@ impl AxStage2Remap {
                 "BAR registry unavailable",
             ));
         }
-        let plans = registry.plans.clone();
         registry.frozen = true;
-        Ok(FrozenBars {
+        Ok(Stage2Transaction {
             service: self.clone(),
-            candidate: plans.clone(),
+            candidate: base.clone(),
             pending: None,
-            plans,
+            base: base.clone(),
         })
     }
 
@@ -137,7 +140,7 @@ impl AxStage2Remap {
     pub(crate) fn retire_stopped_bars(&self) -> AxVmResult {
         let pins = {
             let mut registry = self.committed.lock_irqsave();
-            if registry.frozen || !registry.plans.is_empty() || registry.quarantined.is_some() {
+            if registry.frozen || !registry.views.is_empty() || registry.quarantined.is_some() {
                 return Err(AxVmError::invalid_state(
                     "retire shared BARs",
                     "stage-2 mappings remain",
@@ -149,6 +152,12 @@ impl AxStage2Remap {
             drop(ManuallyDrop::into_inner(pin));
         }
         Ok(())
+    }
+
+    /// Refreshes the diagnosis materialization from the control owner's
+    /// committed snapshot. This cache is never an authorization source.
+    pub(crate) fn publish_committed(&self, committed: &CommittedMappings) {
+        self.committed.lock_irqsave().views = committed.bars().clone();
     }
 
     /// Build an unpublished root without holding the live translation lock
@@ -231,122 +240,23 @@ impl AxStage2Remap {
             flags: Self::stage2_flags(mapping.writable(), mapping.uncached()),
         }
     }
-
-    // IvshmemMemoryLayout packs state, common and output sections in order.
-    // Only the mapped prefix is ours. The reserved BAR tail is not.
-    fn remove(space: &mut GuestSpace, sections: &[DirectMapping]) -> AxVmResult {
-        let Some((first, rest)) = sections.split_first() else {
-            return Ok(());
-        };
-        let mut end = first.gpa_base() + first.size();
-        for mapping in rest {
-            if mapping.gpa_base() != end {
-                return Err(AxVmError::invalid_state(
-                    "remove shared BAR",
-                    "non-contiguous sections",
-                ));
-            }
-            end += mapping.size();
-        }
-        space
-            .unmap(
-                GuestPhysAddr::from(first.gpa_base() as usize),
-                (end - first.gpa_base()) as usize,
-            )
-            .map_err(|error| AxVmError::from_addrspace("remove shared BAR", error))
-    }
 }
 
 impl Stage2Remap for AxStage2Remap {
-    fn replace_ivshmem(
+    fn submit_target(
         &self,
-        owner: &DeviceNodeId,
-        plan: Option<Arc<IvshmemDirectPlan>>,
+        _owner: &DeviceNodeId,
+        _plan: Option<&Arc<IvshmemDirectPlan>>,
     ) -> Result<(), DeviceError> {
-        let mut registry = self.committed.lock_irqsave();
-        if registry.frozen {
-            return Err(DeviceError::ResourceBusy {
-                resource: "translation root".into(),
-                operation: "replace shared BAR",
-            });
-        }
-        if registry.quarantined.is_some() {
-            return Err(DeviceError::InvalidState {
-                operation: "replace shared BAR",
-                detail: "stage-2 rollback requires a root reset".into(),
-            });
-        }
-        let old = registry.plans.get(owner).cloned();
-        let sections = plan.as_ref().map_or(&[][..], |p| p.mappings());
-        if old.as_ref().map_or(&[][..], |p| p.mappings()) == sections {
-            return Ok(());
-        }
-        for (other, current) in &registry.plans {
-            if other != owner
-                && current.mappings().iter().any(|a| {
-                    sections.iter().any(|b| {
-                        a.gpa_base() < b.gpa_base() + b.size()
-                            && b.gpa_base() < a.gpa_base() + a.size()
-                    })
-                })
-            {
-                return Err(DeviceError::ResourceBusy {
-                    resource: format!("shared BAR owned by {other}"),
-                    operation: "replace shared BAR",
-                });
-            }
-        }
-        if let Some(next) = &plan {
-            if let Some(pin) = registry.pins.get(owner) {
-                if !pin.shares_storage(next) {
-                    return Err(DeviceError::InvalidState {
-                        operation: "replace shared BAR",
-                        detail: "backing changed before translation retirement".into(),
-                    });
-                }
-            } else {
-                registry
-                    .pins
-                    .insert(owner.clone(), ManuallyDrop::new(next.clone()));
-            }
-        }
-        let mut space = self.address_space.lock_irqsave();
-        let mut installed = 0;
-        let result = (|| {
-            for section in sections {
-                let entry = Self::translation(section);
-                space
-                    .map_linear(entry.guest, entry.host, entry.size, entry.flags)
-                    .map_err(|error| AxVmError::from_addrspace("install shared BAR", error))?;
-                installed += 1;
-            }
-            if let Some(previous) = old {
-                Self::remove(&mut space, previous.mappings())?;
-            }
-            Ok::<_, AxVmError>(())
-        })();
-        if let Err(error) = result {
-            if Self::remove(&mut space, &sections[..installed]).is_err() {
-                registry.quarantined = plan;
-            }
-            return Err(DeviceError::Backend {
-                operation: "replace shared BAR",
-                detail: error.to_string(),
-            });
-        }
-        let retired = match plan {
-            Some(plan) => registry.plans.insert(owner.clone(), plan),
-            None => registry.plans.remove(owner),
-        };
-        drop(space);
-        drop(registry);
-        drop(retired);
+        // The control owner receives the authenticated `PausedPciWrite` and
+        // materializes its target in `Stage2Transaction`. Device callbacks
+        // must not mutate the live root here.
         Ok(())
     }
 
     fn diagnose(&self, gpa: u64) -> Option<DirectMappingFault> {
         let committed = self.committed.lock_irqsave();
-        for (owner, mappings) in committed.plans.iter() {
+        for (owner, mappings) in committed.views.iter() {
             for mapping in mappings.mappings() {
                 let start = mapping.gpa_base();
                 if gpa >= start && gpa < start + mapping.size() {

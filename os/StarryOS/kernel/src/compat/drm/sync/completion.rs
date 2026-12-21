@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 //! One-shot completion shared by all observers of a display commit.
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::{sync::atomic::{AtomicU8, Ordering}, time::Duration};
+
+use ax_task::sync::WaitQueue;
 
 use crate::compat::drm::runtime::{
     clock,
     config::{CONFIG_HZ, ERESTARTSYS, MAX_SCHEDULE_TIMEOUT},
-    signal, wait,
+    signal,
 };
 
 const PENDING: u8 = 0;
@@ -14,9 +16,10 @@ const WAITING: u8 = 1;
 const DONE: u8 = 2;
 const NS_PER_TICK: u64 = 1_000_000_000 / CONFIG_HZ as u64;
 
-#[derive(Default)]
 pub struct Completion {
     state: AtomicU8,
+    /// Waiters belong to this completion, not to the DRM subsystem.
+    waiters: WaitQueue,
 }
 
 /// How long a wait may last, in nanoseconds of the monotonic clock.
@@ -55,10 +58,17 @@ impl Budget {
     }
 }
 
+impl Default for Completion {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Completion {
     pub const fn new() -> Self {
         Self {
             state: AtomicU8::new(PENDING),
+            waiters: WaitQueue::new(),
         }
     }
 
@@ -66,7 +76,7 @@ impl Completion {
         // Most commits finish before anyone waits. Avoid broadcasting to
         // unrelated DRM waiters unless an observer registered interest.
         if self.state.swap(DONE, Ordering::Release) == WAITING {
-            wait::wake_all();
+            self.waiters.notify_all();
         }
     }
 
@@ -126,7 +136,12 @@ impl Completion {
             } else {
                 remaining
             };
-            wait::wait_timeout_until(timeout, &|| self.is_done() || interrupted());
+            let timeout = timeout.map(Duration::from_nanos);
+            if let Some(timeout) = timeout {
+                self.waiters.wait_timeout_until(timeout, || self.is_done() || interrupted());
+            } else {
+                self.waiters.wait_until(|| self.is_done() || interrupted());
+            }
         }
     }
 }

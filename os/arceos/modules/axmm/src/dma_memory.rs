@@ -15,9 +15,14 @@
 //! only, so any other mapping of the same frames stays the caller's obligation.
 
 use alloc::vec::Vec;
-use core::{fmt, mem::ManuallyDrop};
+use core::{
+    fmt,
+    mem::ManuallyDrop,
+    num::NonZeroUsize,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
-use ax_alloc::{OwnedPages, PageSegment, UsageKind};
+use ax_alloc::{OwnedPages, PageSegment};
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use ax_hal::mem::{DCacheOp, dcache_range};
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -131,6 +136,39 @@ struct MovableScratch(LeafReplacementScratch<ArchPagingMeta>);
 // because a call holds the only mutable borrow and clears the slots.
 unsafe impl Send for MovableScratch {}
 
+/// Counters for observable non-cacheable conversion outcomes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NonCacheableStats {
+    /// Number of conversion transactions started.
+    pub conversion_attempts: usize,
+    /// Number of conversions that were not applied or became unconfirmed.
+    pub conversion_failures: usize,
+    /// Bytes retained by successfully converted owners.
+    pub retained_bytes: usize,
+    /// Requests that could not obtain one contiguous non-cacheable run.
+    pub contiguous_failures: usize,
+}
+
+static CONVERSION_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+static CONVERSION_FAILURES: AtomicUsize = AtomicUsize::new(0);
+static RETAINED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static CONTIGUOUS_FAILURES: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns conversion counters without combining physical and logical usage.
+pub fn non_cacheable_stats() -> NonCacheableStats {
+    NonCacheableStats {
+        conversion_attempts: CONVERSION_ATTEMPTS.load(Ordering::Relaxed),
+        conversion_failures: CONVERSION_FAILURES.load(Ordering::Relaxed),
+        retained_bytes: RETAINED_BYTES.load(Ordering::Relaxed),
+        contiguous_failures: CONTIGUOUS_FAILURES.load(Ordering::Relaxed),
+    }
+}
+
+/// Records a failed contiguous candidate without taking the NC pool lock.
+pub(crate) fn record_contiguous_failure() {
+    CONTIGUOUS_FAILURES.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Sole owner of one page run whose direct-map leaves are non-cacheable.
 ///
 /// The value exposes the physical and virtual range of the run, but never a slice
@@ -153,9 +191,8 @@ impl NonCacheablePages {
     /// Switches one exclusively owned page run to Normal non-cacheable direct-map
     /// leaves.
     ///
-    /// The run keeps the usage of the request that produced `pages`; the attribute
-    /// switch itself is indifferent to it, and the pages return to the allocator
-    /// under that same usage.
+    /// The owner is always accounted under the neutral `NonCacheable` category;
+    /// logical request usage is tracked separately by the NC pool.
     ///
     /// # Safety
     ///
@@ -195,13 +232,27 @@ impl NonCacheablePages {
     /// core that expects non-cacheable memory, is the intended use and is allowed
     /// once this call returned.
     pub unsafe fn convert(pages: OwnedPages) -> MmResult<Self> {
+        CONVERSION_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         // `contiguous_segment` refuses a layout spread over several blocks and
         // cuts the run at the requested pages, so the rounded tail of the last
         // block is not part of this request.
-        let Some(segment) = pages.contiguous_segment() else {
+        let Some(requested_segment) = pages.contiguous_segment() else {
             return Err(MmError::InvalidInput(
                 "page request is not one contiguous block",
             ));
+        };
+        // The conversion owner covers the allocator's real reservation, including
+        // buddy rounding and leaf padding. The public NC allocation may expose a
+        // smaller logical run, but the attribute transaction must cover all pages
+        // physically retained by this owner.
+        let owner_pages = pages.allocated_pages();
+        let Some(owner_count) = NonZeroUsize::new(owner_pages) else {
+            return Err(MmError::InvalidInput("empty non-cacheable owner"));
+        };
+        let segment = PageSegment {
+            physical_start: requested_segment.physical_start,
+            virtual_start: requested_segment.virtual_start,
+            page_count: owner_count,
         };
         let size = run_size(segment)?;
         platform_ready()?;
@@ -230,12 +281,15 @@ impl NonCacheablePages {
             &mut scratch.0,
             SwitchDirection::FromWriteBack,
         ) {
-            SwitchOutcome::Applied => Ok(Self {
-                segment,
-                size,
-                scratch,
-                pages: ManuallyDrop::new(pages),
-            }),
+            SwitchOutcome::Applied => {
+                RETAINED_BYTES.fetch_add(size, Ordering::Relaxed);
+                Ok(Self {
+                    segment,
+                    size,
+                    scratch,
+                    pages: ManuallyDrop::new(pages),
+                })
+            }
             SwitchOutcome::NotStarted(error) => {
                 // Nothing changed and no record remains: the pages are ordinary
                 // memory again and return through the owner this call holds.
@@ -261,12 +315,6 @@ impl NonCacheablePages {
     /// owner lives, so no slice or reference over them can be formed.
     pub const fn segment(&self) -> PageSegment {
         self.segment
-    }
-
-    /// Usage the run is accounted against, which is the usage its pages return to
-    /// the allocator under.
-    pub(crate) fn usage(&self) -> UsageKind {
-        self.pages.usage()
     }
 
     /// Restores Normal write-back attributes and releases the pages.
@@ -298,6 +346,7 @@ impl NonCacheablePages {
             SwitchOutcome::Applied => {
                 // The leaves are write-back again and the record is gone, so
                 // releasing the pages cannot hand a non-cacheable range on.
+                RETAINED_BYTES.fetch_sub(size, Ordering::Relaxed);
                 drop(scratch);
                 drop(pages);
                 Ok(())

@@ -38,8 +38,7 @@ pub use array::*;
 pub use dbox::*;
 pub use def::*;
 pub use mapping::{
-    CpuMemoryType, DmaCpuAccess, DmaMapping, DmaMappingBacking, DmaMemoryAccess,
-    DmaSharedMappingBacking,
+    CpuAccessModel, CpuMemoryType, DmaCpuAccess, DmaMapping, DmaMappingBacking, DmaMemoryAccess,
 };
 pub use op::DmaOp;
 pub use owned::*;

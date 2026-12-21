@@ -15,10 +15,9 @@ use rdif_display::{
     },
 };
 use rdif_image::{FourCc, ImageFormat, ImageLayout, ImageMapping, PlaneLayout, Point, Rect, Size};
+use virtio_gpu::render::PixelFormat;
 
-use super::{
-    DisplayError, DisplayInfo, GPU_WAIT_TIMEOUT, GpuError, PixelFormat, SharedFramebuffer,
-};
+use super::{DisplayError, DisplayInfo, GPU_WAIT_TIMEOUT, GpuError, SharedFramebuffer};
 
 struct Route {
     output: OutputId,
@@ -92,7 +91,7 @@ impl NativeBoot {
         }
         let (memory, mapping) = if let Some(dma) = shared {
             let (storage, mapping) =
-                SharedFramebuffer::allocate(owner, dma, bytes).map_err(|error| match error {
+                SharedFramebuffer::allocate(dma, bytes).map_err(|error| match error {
                     tx::DisplayError::Unsupported => DisplayError::NotAvailable,
                     error => display_error(error),
                 })?;

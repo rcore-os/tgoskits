@@ -36,6 +36,11 @@ const MAX_COMMAND: usize = 16 * 1024 * 1024;
 const MAX_HANDLES: usize = 4096;
 const MAX_RESOURCE_SIZE: usize = 256 * 1024 * 1024;
 const MAX_CAPSET_ENUM: u32 = 64;
+fn render_session() -> Result<ax_graphics::RenderSession, i32> {
+    let id = ax_graphics::default_render_id().ok_or(NEG_ENODEV)?;
+    ax_graphics::RenderSession::open(id).map_err(gem::gpu_error_to_errno)
+}
+
 const NEG_EFAULT: i32 = -EFAULT;
 const NEG_EINVAL: i32 = -EINVAL;
 const NEG_EBUSY: i32 = -EBUSY;
@@ -211,7 +216,8 @@ pub(crate) unsafe extern "C" fn gem_close(obj: *mut DrmGemObject, file: *mut Drm
     if !close_handle(private, obj) {
         return;
     }
-    let retired = ax_graphics::with_gpu_for_cleanup(|gpu| {
+    let Ok(session) = render_session() else { return; };
+    let retired = session.with_device_for_cleanup(|gpu| {
         let (resource, context) = {
             let mut state = private.state.lock();
             let Some(entry) = state.attachment(obj) else {
@@ -271,7 +277,7 @@ unsafe fn file_private<'a>(file: *const DrmFile) -> Result<&'a FilePrivate, i32>
 pub(super) fn with_virgl<T>(
     operation: impl FnOnce(&mut dyn VirtGpuRender) -> Result<T, GpuError>,
 ) -> Result<T, i32> {
-    ax_graphics::with_gpu(|device| {
+    render_session()?.with_device(|device| {
         device
             .render()
             .ok_or(GpuError::Unsupported)
@@ -282,11 +288,11 @@ pub(super) fn with_virgl<T>(
 }
 
 fn capabilities() -> Result<GpuCapabilities, i32> {
-    let identity = ax_graphics::identity().ok_or(NEG_ENODEV)?;
+    let identity = render_session()?.identity().map_err(gem::gpu_error_to_errno)?;
     if identity.driver_name != "virtio_gpu" {
         return Err(NEG_EOPNOTSUPP);
     }
-    ax_graphics::capabilities().ok_or(NEG_ENODEV)
+    render_session()?.capabilities().map_err(gem::gpu_error_to_errno)
 }
 
 fn context(file: *mut DrmFile) -> Result<Option<ContextHandle>, i32> {
@@ -434,12 +440,14 @@ fn attach_resource(
 fn destroy_context_before_drop(context: ContextHandle) {
     let mut logged = None;
     loop {
-        let result = ax_graphics::with_gpu_for_cleanup(|device| {
+        let result = render_session()
+            .map_err(|_| GpuError::NotAvailable)
+            .and_then(|session| session.with_device_for_cleanup(|device| {
             let virgl = device.render().ok_or(GpuError::Unsupported)?;
             let result = virgl.destroy_context(context);
             virgl.ctrl_notify();
             result
-        });
+        }));
         // Cleanup may drain completions without leaving another device IRQ.
         fence::on_gpu_completion();
         match result {
@@ -677,9 +685,9 @@ fn resource_create(open: &Client, request: &mut DrmVirtgpuResourceCreate) -> Res
         u64::from(request.size).max(PAGE_SIZE as u64),
     )?;
     let mapping =
-        ax_graphics::allocate_mappable_backing(NonZeroUsize::new(size).ok_or(NEG_EINVAL)?)
+        render_session()?.allocate_mappable_backing(NonZeroUsize::new(size).ok_or(NEG_EINVAL)?)
             .map_err(gem::gpu_error_to_errno)?;
-    let backing = mapping.backing();
+    let backing = mapping.attachment();
     let desc = Resource3d {
         target: request.target,
         format: request.format,
@@ -795,13 +803,13 @@ fn wait(open: &Client, request: &DrmVirtgpu3dWait) -> Result<(), i32> {
         return Ok(());
     };
     if request.flags & VIRTGPU_WAIT_NOWAIT != 0 {
-        match ax_graphics::with_gpu(|device| device.completion_status(completion)) {
+        match render_session()?.with_device(|device| device.completion_status(completion)) {
             Ok(Ok(ax_graphics::render::CompletionStatus::Complete)) => Ok(()),
             Ok(Ok(ax_graphics::render::CompletionStatus::Pending)) => Err(NEG_EBUSY),
             Ok(Err(error)) | Err(error) => Err(gem::gpu_error_to_errno(error)),
         }
     } else {
-        ax_graphics::wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT).map_err(|error| {
+        render_session()?.wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT).map_err(|error| {
             match error {
                 GpuError::TimedOut => NEG_ETIME,
                 error => gem::gpu_error_to_errno(error),
@@ -878,8 +886,8 @@ fn blob_create(
         };
 
         let mapping =
-            ax_graphics::allocate_mappable_backing(nonzero).map_err(gem::gpu_error_to_errno)?;
-        let backing = mapping.backing();
+            render_session()?.allocate_mappable_backing(nonzero).map_err(gem::gpu_error_to_errno)?;
+        let backing = mapping.attachment();
         (Some(mapping), Some(backing))
     } else {
         (None, None)

@@ -8,7 +8,7 @@ use core::{ffi::c_void, num::NonZeroUsize, ptr};
 use ax_graphics::{
     MappableBacking,
     render::{
-        Backing, BufferDescriptor, BufferHandle, Completion, DmaDomainId, DmaSegment, GpuError,
+        DmaAttachment, BufferDescriptor, BufferHandle, Completion, GpuError,
         PixelFormat, Resource3d,
     },
 };
@@ -24,13 +24,18 @@ use crate::compat::drm::{
         gem_mapping::GemPin,
         gem_types::{DrmGemObject, DrmGemObjectFuncs},
         prime::{
-            DmaBuf, DmaBufAttachment, MappedSegments, drm_gem_prime_export, drm_prime_gem_destroy,
+            DmaBufAttachment, MappedSegments, drm_gem_prime_export, drm_prime_gem_destroy,
         },
     },
     display::plane::drm_any_plane_has_format,
     runtime::config::{PAGE_SIZE, err_ptr},
     session::{device_types::DrmDevice, file::OpenFile, file_types::DrmFile},
 };
+
+fn render_session() -> Result<ax_graphics::RenderSession, i32> {
+    let id = ax_graphics::default_render_id().ok_or(NEG_ENODEV)?;
+    ax_graphics::RenderSession::open(id).map_err(gpu_error_to_errno)
+}
 
 const NEG_EINVAL: i32 = -crate::compat::drm::runtime::config::EINVAL;
 const NEG_ENOENT: i32 = -crate::compat::drm::runtime::config::ENOENT;
@@ -82,7 +87,7 @@ struct ObjectState {
     format: Option<PixelFormat>,
     mapping: Option<Arc<MappableBacking>>,
     host_mapping: Option<super::host_blob::HostMapping>,
-    backing: Option<Arc<dyn Backing>>,
+    backing: Option<Arc<DmaAttachment>>,
     resource: Option<BufferHandle>,
     resource_3d: Option<Resource3d>,
     context: Option<ax_graphics::render::ContextHandle>,
@@ -216,11 +221,14 @@ pub(in crate::compat::drm) fn dumb_create(
     };
 
     let mapping =
-        ax_graphics::allocate_mappable_backing(nonzero_size).map_err(gpu_error_to_errno)?;
-    let backing = mapping.backing();
-    let resource = match ax_graphics::capabilities() {
-        Some(capabilities) if capabilities.supports_image_2d => {
-            match ax_graphics::with_gpu(|device| {
+        render_session()?.allocate_mappable_backing(nonzero_size).map_err(gpu_error_to_errno)?;
+    let backing = mapping.attachment();
+    let capabilities = render_session()?
+        .capabilities()
+        .map_err(gpu_error_to_errno)?;
+    let resource = match capabilities.supports_image_2d {
+        true => {
+            match render_session()?.with_device(|device| {
                 device.create_buffer(
                     BufferDescriptor::Image2d {
                         width: request.width,
@@ -236,7 +244,7 @@ pub(in crate::compat::drm) fn dumb_create(
                 Ok(Err(error)) | Err(error) => return Err(gpu_error_to_errno(error)),
             }
         }
-        _ => None,
+        false => None,
     };
     let mut state = ObjectState::new(size);
     state.width = request.width;
@@ -430,7 +438,7 @@ fn create_framebuffer_scanout_resource(
 ) -> Result<BufferHandle, i32> {
     if framebuffer.is_null()
         || !matches!(pixel_format, PixelFormat::Xrgb8888 | PixelFormat::Argb8888)
-        || !ax_graphics::capabilities().is_some_and(|caps| caps.supports_image_2d)
+        || !render_session().ok().and_then(|session| session.capabilities().ok()).is_some_and(|caps| caps.supports_image_2d)
     {
         return Err(NEG_EOPNOTSUPP);
     }
@@ -443,7 +451,7 @@ fn create_framebuffer_scanout_resource(
     // SAFETY: `object` is the GEM object of plane 0 held by the live framebuffer.
     let private = unsafe { private_from_object(object) }.ok_or(NEG_EINVAL)?;
     let backing = private.state.lock().backing.clone().ok_or(NEG_EOPNOTSUPP)?;
-    if backing.domain_id() != DmaDomainId::Direct {
+    if render_session().ok().and_then(|session| session.capabilities().ok()).is_none_or(|caps| caps.dma_domain != backing.domain_id()) {
         return Err(NEG_EOPNOTSUPP);
     }
     let descriptor = BufferDescriptor::Image2d {
@@ -456,7 +464,7 @@ fn create_framebuffer_scanout_resource(
     if required > private.state.lock().size {
         return Err(NEG_EINVAL);
     }
-    match ax_graphics::with_gpu(|gpu| gpu.create_buffer(descriptor, backing)) {
+    match render_session()?.with_device(|gpu| gpu.create_buffer(descriptor, backing)) {
         Ok(Ok(resource)) => Ok(resource),
         Ok(Err(error)) | Err(error) => Err(gpu_error_to_errno(error)),
     }
@@ -518,7 +526,7 @@ pub(crate) struct VirglObjectInfo {
     pub(crate) size: usize,
     pub(crate) mapping: Option<Arc<MappableBacking>>,
     pub(super) host_mapping: Option<super::host_blob::HostMapping>,
-    pub(crate) backing: Option<Arc<dyn Backing>>,
+    pub(crate) backing: Option<Arc<DmaAttachment>>,
     pub(crate) resource: BufferHandle,
     pub(crate) resource_3d: Option<Resource3d>,
     pub(crate) context: Option<ax_graphics::render::ContextHandle>,
@@ -592,98 +600,12 @@ pub(crate) unsafe fn prime_import_segments(
     attach: *mut DmaBufAttachment,
     segments: MappedSegments,
 ) -> *mut DrmGemObject {
-    // SAFETY: The caller retains the exporter throughout this import.
-    let dmabuf = unsafe { (*attach).dmabuf };
-    let Some(capabilities) = ax_graphics::capabilities() else {
-        return err_ptr::<DrmGemObject>(NEG_ENODEV);
-    };
-    if capabilities.dma_domain != DmaDomainId::Direct {
-        return err_ptr::<DrmGemObject>(NEG_EOPNOTSUPP);
-    }
-    // SAFETY: `dmabuf` is verified non-null and not error; reads `size` field.
-    let backing = match imported_backing(segments, unsafe { (*dmabuf).size }, dmabuf) {
-        Ok(backing) => Arc::new(backing),
-        Err(error) => return err_ptr::<DrmGemObject>(error),
-    };
-    let Some(size) = backing.len().checked_add(PAGE_SIZE - 1) else {
-        return err_ptr(-crate::compat::drm::runtime::config::EOVERFLOW);
-    };
-    let mut state = ObjectState::new(backing.len());
-    state.backing = Some(backing);
-    // SAFETY: PRIME retains the validated attachment and its mapping through
-    // this callback and installs import_attach on the returned object.
-    unsafe { allocate_gem_object(dev, size & !(PAGE_SIZE - 1), state).unwrap_or_else(err_ptr) }
+    // MappedSegments carries addresses only; without the exporter's real
+    // DmaMappingBacking this path cannot establish an owner-specific mapping.
+    // Fail closed instead of fabricating a Direct attachment or no-op sync.
+    let _ = (dev, attach, segments);
+    err_ptr::<DrmGemObject>(NEG_EOPNOTSUPP)
 }
-
-fn imported_backing(
-    segments: MappedSegments,
-    size: usize,
-    dmabuf: *mut DmaBuf,
-) -> Result<ImportedBacking, i32> {
-    if size == 0 {
-        return Err(NEG_EINVAL);
-    }
-    let total_len = segments.iter().try_fold(0usize, |total, segment| {
-        total.checked_add(segment.len.get()).ok_or(NEG_EINVAL)
-    })?;
-    if total_len < size {
-        return Err(NEG_EINVAL);
-    }
-    // RDIF resources may outlive the GEM attachment, so keep the source
-    // DMA-BUF allocation alive for as long as the immutable Direct backing.
-    // SAFETY: `dmabuf` is non-null and valid; increments reference count.
-    unsafe { crate::compat::drm::buffer::dma_buf::get_dma_buf(dmabuf) };
-    Ok(ImportedBacking {
-        size,
-        segments,
-        dmabuf,
-    })
-}
-
-struct ImportedBacking {
-    size: usize,
-    segments: MappedSegments,
-    dmabuf: *mut DmaBuf,
-}
-
-impl Drop for ImportedBacking {
-    fn drop(&mut self) {
-        // SAFETY: `self.dmabuf` is a valid `DmaBuf` pointer whose reference was acquired via `get_dma_buf`.
-        unsafe { crate::compat::drm::buffer::dma_buf::dma_buf_put(self.dmabuf) };
-    }
-}
-
-// SAFETY: `ImportedBacking` contains immutable DMA segments and an owned raw DmaBuf pointer.
-unsafe impl Send for ImportedBacking {}
-// SAFETY: Thread safety is guaranteed because the DMA segments and underlying buffer are read-only during usage.
-unsafe impl Sync for ImportedBacking {}
-// SAFETY: Implementation upholds the `Backing` contract for direct-mapped memory regions.
-unsafe impl Backing for ImportedBacking {
-    fn len(&self) -> usize {
-        self.size
-    }
-
-    fn domain_id(&self) -> DmaDomainId {
-        DmaDomainId::Direct
-    }
-
-    fn segments(&self) -> &[DmaSegment] {
-        &self.segments
-    }
-
-    fn sync_for_device(&self, range: core::ops::Range<usize>) -> Result<(), GpuError> {
-        if range.start <= range.end && range.end <= self.size {
-            Ok(())
-        } else {
-            Err(GpuError::InvalidArgument)
-        }
-    }
-
-    fn sync_for_cpu(&self, range: core::ops::Range<usize>) -> Result<(), GpuError> {
-        self.sync_for_device(range)
-    }
-}
-
 /// # Safety
 ///
 /// `obj` must be null or point to a live `DrmGemObject` with an active reference.
@@ -738,7 +660,7 @@ pub(super) fn retire(resource: BufferHandle, bar_reservation: Option<Box<dyn Sen
     // SAFETY: The final GEM/framebuffer reference or creation rollback owns
     // this handle exclusively. A mapped blob transfers its original BAR slot.
     unsafe {
-        ax_graphics::retire_buffer(ax_graphics::render::ResourceTeardownRequest {
+        render_session().expect("registered render session").retire_buffer(ax_graphics::render::ResourceTeardownRequest {
             resource,
             bar_reservation,
         });

@@ -16,7 +16,7 @@ use dma_api::{DmaAccessPool, DmaMapping};
 use virtio_drivers::transport::Transport;
 
 use super::{
-    Backing, BlobDescriptor, BufferDescriptor, BufferHandle, BusIdentity, ContextHandle,
+    BlobDescriptor, BufferDescriptor, BufferHandle, BusIdentity, ContextHandle, DmaAttachment,
     DriverVersion, GpuError, GpuIdentity, GpuIrqEndpoint, PixelFormat, Resource3d,
 };
 use crate::{BlobMemory, Error, Resource2dFormat, VirtIoGpu};
@@ -30,7 +30,7 @@ pub use teardown::{ReclaimedResource, ResourceReclaimProof, ResourceTeardownRequ
 
 struct Resource {
     id: u32,
-    backing: Option<Arc<dyn Backing>>,
+    backing: Option<Arc<DmaAttachment>>,
     kind: ResourceKind,
     // Persistent legacy attachment only. Display2d attachments belong
     // exclusively to one upload plan and its DMA access lease.
@@ -221,7 +221,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
 
     fn validate_backing(
         &self,
-        backing: &dyn Backing,
+        backing: &DmaAttachment,
         size: usize,
     ) -> Result<Vec<BlobMemory>, GpuError> {
         if size == 0
@@ -262,11 +262,10 @@ impl<T: Transport> VirtIoGpuDevice<T> {
     fn attach_backing(
         &mut self,
         id: u32,
-        backing: &Arc<dyn Backing>,
+        backing: &Arc<DmaAttachment>,
         size: usize,
     ) -> Result<(), GpuError> {
         let entries = self.validate_backing(backing.as_ref(), size)?;
-        backing.sync_for_device(0..size)?;
         // SAFETY: backing is retained in the resource table on success; on
         // failure the caller unreferences or resets the device before release.
         unsafe { self.raw.resource_attach_backing_segments(id, &entries) }.map_err(map_error)

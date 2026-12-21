@@ -38,8 +38,7 @@ const DRIVER_LEGACY: u32 = 1 << 26;
 static CLIENT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 // upstream: drivers/gpu/drm/drm_file.c DRM_GLOBAL_MUTEX
-// SAFETY: Zeroed memory represents a valid, unlocked Mutex state.
-pub static mut DRM_GLOBAL_MUTEX: Mutex = unsafe { core::mem::zeroed() };
+pub static mut DRM_GLOBAL_MUTEX: Mutex = Mutex::new();
 
 // upstream: drivers/gpu/drm/drm_file.c drm_dev_needs_global_mutex()
 /// # Safety

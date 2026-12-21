@@ -453,6 +453,7 @@ pub struct RecordingSharedBacking {
     storage: Arc<RecordingSharedStorage>,
     segments: Vec<DmaSegment>,
     direction: DmaDirection,
+    access_model: CpuAccessModel,
 }
 
 /// Creates one device view of `storage` for `device` in the given direction.
@@ -460,7 +461,7 @@ pub fn shared_backing(
     device: &DeviceDma,
     storage: &Arc<RecordingSharedStorage>,
     direction: DmaDirection,
-) -> Box<dyn DmaSharedMappingBacking> {
+) -> Box<dyn DmaMappingBacking> {
     shared_backing_segments(device, storage, direction, vec![storage.segment()])
 }
 
@@ -470,25 +471,61 @@ pub fn shared_backing_segments(
     storage: &Arc<RecordingSharedStorage>,
     direction: DmaDirection,
     segments: Vec<DmaSegment>,
-) -> Box<dyn DmaSharedMappingBacking> {
+) -> Box<dyn DmaMappingBacking> {
+    backing_segments_with_model(
+        device,
+        storage,
+        direction,
+        segments,
+        CpuAccessModel::SharedBytes,
+    )
+}
+
+/// Creates an exclusive provider over the same real storage.
+pub fn exclusive_backing(
+    device: &DeviceDma,
+    storage: &Arc<RecordingSharedStorage>,
+    direction: DmaDirection,
+) -> Box<dyn DmaMappingBacking> {
+    backing_segments_with_model(
+        device,
+        storage,
+        direction,
+        vec![storage.segment()],
+        CpuAccessModel::Exclusive,
+    )
+}
+
+fn backing_segments_with_model(
+    device: &DeviceDma,
+    storage: &Arc<RecordingSharedStorage>,
+    direction: DmaDirection,
+    segments: Vec<DmaSegment>,
+    access_model: CpuAccessModel,
+) -> Box<dyn DmaMappingBacking> {
     Box::new(RecordingSharedBacking {
         device: device.clone(),
         storage: Arc::clone(storage),
         segments,
         direction,
+        access_model,
     })
 }
 
 // SAFETY: the backing retains the real byte storage together with the shared
 // gate, reports the attributes of its single segment at a stable address, and
 // never hands those bytes out as a Rust reference or slice.
-unsafe impl DmaSharedMappingBacking for RecordingSharedBacking {
+unsafe impl DmaMappingBacking for RecordingSharedBacking {
     fn device(&self) -> &DeviceDma {
         &self.device
     }
 
     fn cpu_memory_type(&self) -> CpuMemoryType {
         self.storage.cpu_memory_type
+    }
+
+    fn access_model(&self) -> CpuAccessModel {
+        self.access_model
     }
 
     fn direction(&self) -> DmaDirection {

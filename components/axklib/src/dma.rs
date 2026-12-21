@@ -1,9 +1,7 @@
 use alloc::boxed::Box;
 use core::{alloc::Layout, any::Any, num::NonZeroUsize, ptr::NonNull};
 
-use ax_alloc::{
-    OwnedPages, PageLayout, PageRequest, PageSegment, Placement, UsageKind, global_allocator,
-};
+use ax_alloc::{OwnedPages, PageRequest, PageSegment, Placement, UsageKind, global_allocator};
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr};
 use dma_api::{
     DeviceDma, DmaAddr, DmaAllocHandle, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaError,
@@ -63,19 +61,16 @@ struct Allocation {
 /// Apply the same address mask and CPU alignment to WB and NC allocations.
 fn page_request(constraints: DmaConstraints, layout: Layout) -> Result<PageRequest, DmaError> {
     let align = layout_align(layout, constraints)?;
-    Ok(PageRequest {
-        count: layout_page_count(layout)?,
-        // The mask decides where the pages may live. The range is half open and
-        // is never widened, so the complete allocated block, not only the
-        // transfer, stays inside the addresses the device can reach.
-        placement: placement_for_mask(constraints.addr_mask),
-        physical_alignment: align,
-        physical_alignment_offset: 0,
-        virtual_alignment: align,
-        physical_boundary: None,
-        layout: PageLayout::Contiguous,
-        usage: UsageKind::Dma,
-        reclaim: ax_alloc::ReclaimPolicy::OnFailure,
+    let request = PageRequest::contiguous(layout_page_count(layout)?, UsageKind::Dma)
+        .with_physical_alignment(align)
+        .with_virtual_alignment(align)
+        .with_reclaim(ax_alloc::ReclaimPolicy::OnFailure);
+    // The mask decides where the pages may live. The range is half open and is
+    // never widened, so the complete allocated block stays inside the device
+    // address range.
+    Ok(match placement_for_mask(constraints.addr_mask) {
+        Placement::Anywhere => request,
+        Placement::Within(range) => request.within(range),
     })
 }
 

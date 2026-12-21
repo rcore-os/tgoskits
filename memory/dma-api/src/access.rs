@@ -3,7 +3,7 @@ use core::{fmt, mem::ManuallyDrop, num::NonZeroUsize};
 
 use crate::{
     DeviceDma, DmaDeviceInfo, DmaDirection, DmaError, DmaMapping, DmaMappingBacking, DmaSegment,
-    DmaSharedMappingBacking, mapping::MemoryReservation,
+    mapping::MemoryReservation,
 };
 
 /// Failure to establish or manage a persistent DMA access.
@@ -37,6 +37,15 @@ pub enum DmaAccessError {
         /// Direction the caller requested.
         requested: DmaDirection,
     },
+    /// The requested operation is not supported by this platform or backing.
+    #[error("DMA operation is not supported: {0}")]
+    Unsupported(&'static str),
+    /// The caller supplied an invalid mapping or synchronization argument.
+    #[error("invalid DMA argument: {0}")]
+    InvalidArgument(&'static str),
+    /// The mapping could not be retired and must remain quarantined.
+    #[error("DMA retirement failed")]
+    RetirementFailed,
     /// The storage already holds a conflicting CPU or device reservation.
     #[error("DMA storage has a conflicting CPU or device reservation")]
     Busy,
@@ -213,32 +222,6 @@ impl DmaAccessPool {
     ) -> Result<DmaMapping, DmaAccessError> {
         self.check_open()?;
         DmaMapping::import(&self.scope, backing)
-    }
-
-    /// Adopts a persistent, shared byte mapping for this device generation.
-    ///
-    /// Hardware access uses the same leases and quarantine as exclusive
-    /// mappings. Device reads of the same real storage can hold leases at the
-    /// same time, even through another pool; writes and CPU access still need
-    /// the storage alone. The pool runs the cache maintenance the provider
-    /// reports, but the gate neither fences nor excludes independently mapped
-    /// CPU access.
-    ///
-    /// # Safety
-    ///
-    /// The segments must be accessible by this exact device generation with
-    /// the reported CPU memory type, coherency and permissions. The backing must
-    /// report this generation's own capability: an equal address domain,
-    /// coherency and constraint set describe another capability as well, so
-    /// metadata alone does not prove accessibility and such an import is
-    /// refused. The caller must not import a mapping already exposed to
-    /// hardware without tracking that access.
-    pub unsafe fn import_shared_mapping(
-        &self,
-        backing: Box<dyn DmaSharedMappingBacking>,
-    ) -> Result<DmaMapping, DmaAccessError> {
-        self.check_open()?;
-        DmaMapping::import_shared(&self.scope, backing)
     }
 
     /// Check whether this generation may accept a mapping with the requested

@@ -7,7 +7,7 @@ use core::{borrow::Borrow, ffi::c_void, mem::ManuallyDrop, num::NonZeroUsize, pt
 
 use ax_alloc::{PageRequest, PageSegment, Placement, UsageKind};
 use ax_memory_addr::PAGE_SIZE_4K;
-use ax_mm::{MmError, SharedBuffer};
+use ax_mm::{CpuSyncPhase, MmError, SharedBuffer};
 use axpoll::{IoEvents, Pollable};
 use dma_api::CpuMemoryType;
 use linux_raw_sys::general::DMA_BUF_MAGIC;
@@ -187,7 +187,7 @@ impl DmaBufFile {
         // SAFETY: ax-mm derived the segments and cache policy for this exact
         // device. All attachments use the same buffer's access gate and
         // the exporter is retained even if the job is quarantined.
-        unsafe { device.import_shared_blit_mapping(backing) }.map_err(|err| match err {
+        unsafe { device.import_blit_mapping(backing) }.map_err(|err| match err {
             rdif_blit::BlitError::NoMemory => StarryError::NoMemory,
             rdif_blit::BlitError::Offline => StarryError::Io,
             _ => StarryError::InvalidInput,
@@ -264,7 +264,7 @@ mod access {
                 // SAFETY: ax-mm translated the real owner for this device.
                 // The same gate covers every import. Nothing has started yet.
                 let mapping =
-                    unsafe { self.pool.import_shared_mapping(backing) }.map_err(access_error)?;
+                    unsafe { self.pool.import_mapping(backing) }.map_err(access_error)?;
                 let id = self
                     .pool
                     .begin_access(&mapping, direction)
@@ -390,7 +390,10 @@ unsafe impl ax_driver::rknpu::GemImport for DmaBufFile {
     }
 
     fn sync_cpu(&self, end: bool) {
-        self.alloc.buffer.sync_cpu_mapping(end);
+        self.alloc.buffer.sync_cpu_mapping(
+            if end { CpuSyncPhase::End } else { CpuSyncPhase::Start },
+            dma_api::DmaDirection::Bidirectional,
+        );
     }
 }
 
@@ -439,10 +442,10 @@ impl FileLike for DmaBufFile {
         if flags & !(RW | END) != 0 {
             return Err(StarryError::InvalidInput);
         }
-        let direction = match flags & RW {
-            READ => 2,  // DMA_FROM_DEVICE
-            WRITE => 1, // DMA_TO_DEVICE
-            RW => 0,    // DMA_BIDIRECTIONAL
+        let (direction, dma_direction) = match flags & RW {
+            READ => (2, dma_api::DmaDirection::FromDevice),
+            WRITE => (1, dma_api::DmaDirection::ToDevice),
+            RW => (0, dma_api::DmaDirection::Bidirectional),
             _ => return Err(StarryError::InvalidInput),
         };
         let end = flags & END != 0;
@@ -456,7 +459,7 @@ impl FileLike for DmaBufFile {
         // throughout the wait, with the cache mutex already released.
         let result = unsafe {
             if end {
-                self.alloc.buffer.sync_cpu_mapping(true);
+                self.alloc.buffer.sync_cpu_mapping(CpuSyncPhase::End, dma_direction);
                 dma_buf_end_cpu_access(owner.buffer().as_ptr(), direction)
             } else {
                 dma_buf_begin_cpu_access(owner.buffer().as_ptr(), direction)
@@ -469,7 +472,7 @@ impl FileLike for DmaBufFile {
             return Err(crate::Errno::new(result.saturating_neg()).into());
         }
         if !end {
-            self.alloc.buffer.sync_cpu_mapping(false);
+            self.alloc.buffer.sync_cpu_mapping(CpuSyncPhase::Start, dma_direction);
         }
         Ok(0)
     }

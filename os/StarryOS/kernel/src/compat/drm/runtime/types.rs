@@ -6,16 +6,19 @@
 // the Linux v7.2.3 x86_64 configuration; the layout assertions travel with the
 // records. These are pure kernel records with no GPU-driver dependency.
 
+use ax_task::sync::WaitQueue;
+
 use core::{
     ffi::{c_char, c_ulong, c_void},
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, MaybeUninit},
     sync::atomic::{AtomicI32, AtomicI64},
 };
 
-/// Zero denotes an unlocked task mutex.
-#[derive(Default)]
+/// Scheduler-backed PI mutex storage. This is an internal DRM record, not a
+/// userspace ABI; its implementation state is owned by `ax_task`.
+#[repr(transparent)]
 pub struct Mutex {
-    pub(crate) owner: core::sync::atomic::AtomicUsize,
+    pub(crate) inner: ax_task::sync::Mutex<()>,
 }
 
 #[repr(C)]
@@ -55,22 +58,39 @@ const _: [(); 8] = [(); core::mem::size_of::<Rwlock>()];
 
 /// `seqlock_t` (include/linux/seqlock_types.h): a seqcount plus a spinlock.
 #[repr(C, align(4))]
-#[derive(Clone, Copy)]
 pub struct Seqlock {
     pub seqcount: Seqcount,
     pub lock: Spinlock,
 }
 const _: [(); 8] = [(); core::mem::size_of::<Seqlock>()];
 
-#[repr(C, align(4))]
-#[derive(Clone, Copy)]
+/// DRM-internal spin storage backed by the scheduler's native raw spin lock.
+#[repr(transparent)]
 pub struct Spinlock {
-    _opaque: [u8; 4],
+    // `MaybeUninit` keeps legacy zeroed internal records valid until the
+    // existing `spin_lock_init` boundary initializes this field.
+    pub(crate) raw: MaybeUninit<ax_task::sync::RawSpinLock<()>>,
 }
 
 impl Spinlock {
     pub const fn new() -> Self {
-        Self { _opaque: [0; 4] }
+        Self {
+            raw: MaybeUninit::new(ax_task::sync::RawSpinLock::new(())),
+        }
+    }
+
+    /// # Safety
+    /// The containing DRM record has passed through `spin_lock_init` or was
+    /// constructed with `Spinlock::new`.
+    pub(crate) unsafe fn raw(&self) -> &ax_task::sync::RawSpinLock<()> {
+        // SAFETY: guaranteed by this method's contract.
+        unsafe { self.raw.assume_init_ref() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        // SAFETY: all published DRM locks are initialized before use.
+        unsafe { self.raw().is_locked() }
     }
 }
 
@@ -93,7 +113,7 @@ pub struct Kref {
 }
 
 #[repr(C)]
-pub union DmaFenceLock {
+pub struct DmaFenceLock {
     pub extern_lock: *mut Spinlock,
     pub inline_lock: Spinlock,
 }
@@ -114,6 +134,9 @@ pub struct DmaFence {
     pub flags: c_ulong,
     pub refcount: Kref,
     pub error: i32,
+    /// Fence waiters are owned by this fence and are notified only on its
+    /// state transition.
+    pub(crate) waiters: WaitQueue,
 }
 
 impl core::ops::Deref for DmaFence {

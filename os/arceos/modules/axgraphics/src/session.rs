@@ -8,7 +8,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{sync::atomic::Ordering, time::Duration};
+use core::{num::NonZeroUsize, sync::atomic::Ordering, time::Duration};
 
 use ax_lazyinit::OnceLock;
 use rdif_display::transaction::{
@@ -17,11 +17,190 @@ use rdif_display::transaction::{
     LayerConfig, LayerId, OperationId, PipelineId, PresentationCapability, PresentationInfo,
     Submission, SubmitError,
 };
-use virtio_gpu::render::BufferHandle;
+use virtio_gpu::render::{
+    BufferHandle, Completion, CompletionStatus, GpuCapabilities, GpuError, GpuIdentity,
+    RenderDevice,
+};
 
 use super::{
-    DeviceId, GPU_WAIT_QUEUE, GPU_WORK_NOTIFY, GRAPHICS, RegisteredGpu, native_boot::BootPath,
+    DeviceId, GPU_WAIT_QUEUE, GPU_WORK_NOTIFY, GRAPHICS, MappableBacking, RegisteredGpu,
+    native_boot::BootPath, notify_completions, render, service_owner, service_pending_for_access,
+    wait_gpu_condition,
 };
+
+/// A rendering session pinned to one registered GPU owner and generation.
+/// Every operation holds this owner; no method consults the default device.
+#[derive(Clone)]
+pub struct RenderSession {
+    id: DeviceId,
+    owner: Arc<RegisteredGpu>,
+}
+
+impl RenderSession {
+    pub fn open(id: DeviceId) -> Result<Self, GpuError> {
+        if !GRAPHICS.is_inited() {
+            return Err(GpuError::NotAvailable);
+        }
+        let owner = GRAPHICS.devices.get(id).ok_or(GpuError::NotAvailable)?;
+        {
+            let mut runtime = owner.control.lock();
+            runtime.ensure_running()?;
+            if runtime.device.gpu().is_none() {
+                return Err(GpuError::NotAvailable);
+            }
+        }
+        Ok(Self { id, owner })
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        self.id
+    }
+
+    pub fn identity(&self) -> Result<GpuIdentity, GpuError> {
+        let mut runtime = self.owner.control.lock();
+        runtime.ensure_running()?;
+        runtime
+            .device
+            .gpu()
+            .map(|gpu| gpu.identity())
+            .ok_or(GpuError::NotAvailable)
+    }
+
+    pub fn capabilities(&self) -> Result<GpuCapabilities, GpuError> {
+        let mut runtime = self.owner.control.lock();
+        runtime.ensure_running()?;
+        runtime
+            .device
+            .gpu()
+            .map(|gpu| gpu.capabilities())
+            .ok_or(GpuError::NotAvailable)
+    }
+
+    pub fn dma(&self) -> Result<dma_api::DeviceDma, GpuError> {
+        let runtime = self.owner.control.lock();
+        runtime.ensure_running()?;
+        Ok(runtime.dma.clone())
+    }
+
+    pub fn allocate_mappable_backing(
+        &self,
+        len: NonZeroUsize,
+    ) -> Result<Arc<MappableBacking>, GpuError> {
+        let dma = self.dma()?;
+        MappableBacking::allocate(&dma, len)
+    }
+
+    pub fn with_device<R>(
+        &self,
+        access: impl FnOnce(&mut dyn RenderDevice) -> R,
+    ) -> Result<R, GpuError> {
+        let mut runtime = self.owner.control.lock();
+        runtime.ensure_running()?;
+        service_pending_for_access(&self.owner, &mut runtime);
+        let result = runtime
+            .device
+            .gpu()
+            .map(access)
+            .ok_or(GpuError::NotAvailable);
+        let drive_display = runtime.device.native_display_work_pending();
+        drop(runtime);
+        if drive_display && GPU_WORK_NOTIFY.is_inited() {
+            kick_worker(&self.owner);
+        }
+        notify_completions();
+        result
+    }
+
+    pub fn with_device_for_cleanup<R>(
+        &self,
+        access: impl FnOnce(&mut dyn RenderDevice) -> R,
+    ) -> Result<R, GpuError> {
+        let mut runtime = self.owner.control.lock();
+        runtime.ensure_running()?;
+        service_pending_for_access(&self.owner, &mut runtime);
+        let result = runtime
+            .device
+            .gpu()
+            .map(access)
+            .ok_or(GpuError::NotAvailable);
+        let drive_display = runtime.device.native_display_work_pending();
+        drop(runtime);
+        if drive_display && GPU_WORK_NOTIFY.is_inited() {
+            kick_worker(&self.owner);
+        }
+        GPU_WAIT_QUEUE.notify_all();
+        result
+    }
+
+    pub fn wait_completion(
+        &self,
+        completion: Completion,
+        timeout: Duration,
+    ) -> Result<(), GpuError> {
+        match completion {
+            Completion::Complete => Ok(()),
+            Completion::Pending(fence) => {
+                wait_gpu_condition(self.owner.clone(), timeout, |runtime| {
+                    Ok(matches!(
+                        runtime
+                            .device
+                            .gpu()
+                            .ok_or(GpuError::NotAvailable)?
+                            .completion_status(Completion::Pending(fence))?,
+                        CompletionStatus::Complete
+                    ))
+                })
+            }
+        }
+    }
+
+    pub fn virgl_wait_fence(&self, fence: u64, timeout: Duration) -> Result<(), GpuError> {
+        wait_gpu_condition(self.owner.clone(), timeout, |runtime| {
+            match runtime.device.gpu().ok_or(GpuError::NotAvailable)?.render() {
+                Some(virgl) => virgl.fence_completed(fence),
+                None => Err(GpuError::Unsupported),
+            }
+        })
+    }
+
+    /// Retires a resource through this session's owner and completion worker.
+    ///
+    /// # Safety
+    /// The caller must have ended every render, display, context and CPU use
+    /// of `request.resource`, and must transfer any BAR reservation required
+    /// by the resource teardown contract.
+    pub unsafe fn retire_buffer(&self, mut request: render::ResourceTeardownRequest) {
+        loop {
+            let mut runtime = self.owner.control.lock();
+            let gpu = runtime.device.gpu().expect("registered render device");
+            match unsafe { gpu.release_buffer(request) } {
+                Ok(()) => {
+                    drop(runtime);
+                    if GPU_WORK_NOTIFY.is_inited() {
+                        kick_worker(&self.owner);
+                    } else {
+                        while service_owner(&self.owner) {
+                            GPU_WAIT_QUEUE.wait_timeout(Duration::from_millis(1));
+                        }
+                    }
+                    return;
+                }
+                Err((error, rejected)) => {
+                    request = rejected;
+                    if !matches!(error, GpuError::Busy | GpuError::OutOfMemory) {
+                        runtime.device.request_native_display_stop();
+                        if runtime.device.try_stop_dma() {
+                            return;
+                        }
+                    }
+                }
+            }
+            drop(runtime);
+            service_owner(&self.owner);
+            GPU_WAIT_QUEUE.wait_timeout(Duration::from_millis(1));
+        }
+    }
+}
 
 /// A native display session for the lifetime of a single registered device.
 #[derive(Clone)]

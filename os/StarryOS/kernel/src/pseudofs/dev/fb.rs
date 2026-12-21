@@ -282,7 +282,13 @@ impl DeviceDriver for FrameBuffer {
             0x4602 => {
                 let info = ax_display::framebuffer_info().map_err(|_| VfsError::Io)?;
                 let mut id = [0u8; 16];
-                if let Some(identity) = ax_graphics::identity() {
+                let render_identity = ax_graphics::default_render_id().and_then(|id| {
+                    ax_graphics::registered_gpu_devices()
+                        .into_iter()
+                        .find(|(device, _)| *device == id)
+                        .map(|(_, identity)| identity)
+                });
+                if let Some(identity) = render_identity {
                     let name = identity.device_name.as_bytes();
                     let len = name.len().min(id.len() - 1);
                     id[..len].copy_from_slice(&name[..len]);

@@ -13,7 +13,7 @@ use crate::{
     arch::current::CurrentArch,
     architecture::ArchOps,
     boot::{BootImageProvider, PreparedGuestBoot},
-    guest_memory::{CommittedRam, DecodeMemory},
+    guest_memory::{CommittedMappings, DecodeMemory},
     identity::VcpuInstance,
     manager::{Command, ControlExit, ControlMessage, ControlShared, VmCreatePlan, VmHandle},
     operation::OperationCompletion,
@@ -64,8 +64,8 @@ struct RunState {
     services: Arc<RunServices>,
     architecture: Arc<<CurrentArch as ArchOps>::Entry>,
     admission: Arc<AtomicBool>,
-    /// Sole source of RAM grants and the published translation revision.
-    committed: CommittedRam,
+    /// Sole source of committed RAM, BAR views and the published revision.
+    committed: CommittedMappings,
     decode: Arc<DecodeMemory>,
     participants: BTreeMap<usize, Participant>,
     exclusive_cpus: Vec<Option<crate::host::task::ExclusiveCpuLease>>,

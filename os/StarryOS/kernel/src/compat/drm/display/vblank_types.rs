@@ -7,6 +7,8 @@ use core::{
     sync::atomic::AtomicBool,
 };
 
+use ax_task::sync::{WaitQueue, irq::IrqWaitCell};
+
 use linux_drm_uapi::uapi_drm_types::{DrmEvent, DrmEventCrtcSequence, DrmEventVblank};
 
 use crate::compat::drm::{
@@ -40,6 +42,13 @@ pub struct DrmVblankCrtcConfig {
 pub struct DrmVblankCrtc {
     pub dev: *mut DrmDevice,
     pub(crate) wait_armed: AtomicBool,
+    /// Task-context waiters for this CRTC.
+    pub(crate) waiters: WaitQueue,
+    /// IRQ producers publish only to this fixed-owner cell.
+    pub(crate) irq_event: IrqWaitCell,
+    pub(crate) irq_worker_stop: AtomicBool,
+    pub(crate) irq_worker_active: AtomicBool,
+    pub(crate) irq_worker_done: WaitQueue,
     pub(crate) disable_timer: Timer,
     pub seqlock: Seqlock,
     pub count: AtomicT64,

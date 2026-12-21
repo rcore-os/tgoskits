@@ -2,10 +2,9 @@
 
 use alloc::sync::Arc;
 
-use super::{
-    BootPath, DisplayError, PixelFormat, SharedFramebuffer, default_display,
-    native_boot::BootMemory,
-};
+use virtio_gpu::render::PixelFormat;
+
+use super::{BootPath, DisplayError, SharedFramebuffer, default_display, native_boot::BootMemory};
 
 /// Geometry of the boot framebuffer. No borrow or address escapes with this
 /// metadata; use [`with_boot_framebuffer`] for CPU access.

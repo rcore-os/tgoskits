@@ -10,7 +10,6 @@ use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{
     mem::size_of,
     num::NonZeroUsize,
-    ops::Range,
     sync::atomic::{AtomicU16, AtomicU64, Ordering},
 };
 use std::sync::Mutex;
@@ -26,9 +25,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 use crate::{
     VirtIoGpu,
     render::{
-        self, Backing, BufferDescriptor, Completion, ContextHandle, DmaAddr, DmaDomainId,
-        DmaSegment, GpuError, PixelFormat, RenderDevice, Resource3d, VirtGpuRender,
-        VirtIoGpuDevice,
+        self, BufferDescriptor, Completion, ContextHandle, DmaAddr, DmaDomainId, DmaSegment,
+        GpuError, PixelFormat, RenderDevice, Resource3d, VirtGpuRender, VirtIoGpuDevice,
     },
     wire::{Command, RespDisplayInfo},
 };
@@ -54,48 +52,19 @@ fn ticking_clock() -> u64 {
 
 use crate::test_dma::test_dma;
 
-struct TestBacking {
-    bytes: Box<[u8]>,
-    segments: [DmaSegment; 1],
-}
-
-impl TestBacking {
-    fn new() -> Arc<Self> {
-        let bytes = vec![0; (WIDTH * HEIGHT * 4) as usize].into_boxed_slice();
-        let segment = DmaSegment::new(
-            DmaAddr::from(bytes.as_ptr() as u64),
-            NonZeroUsize::new(bytes.len()).unwrap(),
-        );
-        Arc::new(Self {
-            bytes,
-            segments: [segment],
-        })
-    }
-}
-
-// SAFETY: bytes has a stable heap address and segments covers it exactly in
-// the direct DMA domain. The fake host never writes backing and the test uses
-// no concurrent CPU alias; coherent cache synchronization is a no-op.
-unsafe impl Backing for TestBacking {
-    fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    fn domain_id(&self) -> DmaDomainId {
-        DmaDomainId::Direct
-    }
-
-    fn segments(&self) -> &[DmaSegment] {
-        &self.segments
-    }
-
-    fn sync_for_device(&self, _range: Range<usize>) -> Result<(), GpuError> {
-        Ok(())
-    }
-
-    fn sync_for_cpu(&self, _range: Range<usize>) -> Result<(), GpuError> {
-        Ok(())
-    }
+fn test_backing() -> Arc<render::DmaAttachment> {
+    let bytes = vec![0; (WIDTH * HEIGHT * 4) as usize].into_boxed_slice();
+    let segment = DmaSegment::new(
+        DmaAddr::from(bytes.as_ptr() as u64),
+        NonZeroUsize::new(bytes.len()).unwrap(),
+    );
+    // The fake transport uses direct coherent memory. Production callers must
+    // construct this value from an actual DmaMapping owner.
+    Arc::new(render::DmaAttachment::from_test_segments(
+        bytes.len(),
+        DmaDomainId::Direct,
+        vec![segment],
+    ))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -444,7 +413,7 @@ fn context_close_releases_attachments_after_drain() {
         ..Host::default()
     }));
     let mut device = make_device(&host, frozen_clock);
-    let backing = TestBacking::new();
+    let backing = test_backing();
     let weak = Arc::downgrade(&backing);
     let resource = device
         .create_resource_3d(resource_3d(2), Some(backing.clone()))
@@ -479,7 +448,7 @@ fn unconfirmed_context_destroy_resets_before_releasing_backing() {
         ..Host::default()
     }));
     let mut device = make_device(&host, ticking_clock);
-    let backing = TestBacking::new();
+    let backing = test_backing();
     let weak = Arc::downgrade(&backing);
     let resource = device
         .create_resource_3d(resource_3d(2), Some(backing.clone()))
@@ -508,10 +477,10 @@ fn resource_creation_passes_the_format_through() {
     };
 
     let argb = device
-        .create_buffer(descriptor(PixelFormat::Argb8888), TestBacking::new())
+        .create_buffer(descriptor(PixelFormat::Argb8888), test_backing())
         .unwrap();
     let xrgb = device
-        .create_buffer(descriptor(PixelFormat::Xrgb8888), TestBacking::new())
+        .create_buffer(descriptor(PixelFormat::Xrgb8888), test_backing())
         .unwrap();
     release(&mut device, argb);
     release(&mut device, xrgb);
@@ -676,7 +645,7 @@ fn stalled_release_keeps_backing_until_detach_and_unref() {
         stride: WIDTH * 4,
         format: PixelFormat::Xrgb8888,
     };
-    let backing = TestBacking::new();
+    let backing = test_backing();
     let weak = Arc::downgrade(&backing);
     let buffer = device.create_buffer(descriptor, backing.clone()).unwrap();
     drop(backing);
@@ -788,7 +757,7 @@ fn lost_device_fails_every_operation_fast() {
                 stride: WIDTH * 4,
                 format: PixelFormat::Xrgb8888,
             },
-            TestBacking::new(),
+            test_backing(),
         ),
         Err(GpuError::DeviceLost)
     );

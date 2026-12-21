@@ -12,6 +12,7 @@
 use core::{
     ffi::{c_char, c_int, c_long, c_ulong, c_void},
     mem::{ManuallyDrop, offset_of},
+    time::Duration,
     ptr,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
@@ -21,8 +22,7 @@ use crate::compat::drm::runtime::{
     list::{init_list_head, list_add_tail, list_del_init, list_empty, list_splice_init},
     locks::{spin_lock_irqsave_raw, spin_unlock_irqrestore_raw},
     memory::{kfree, kref_init, kref_put, kzalloc_obj, refcount_inc_not_zero},
-    types::{DmaFence, DmaFenceCb, DmaFenceOps, DmaFenceTimestamp, Kref, ListHead, Spinlock},
-    wait::wait_until_ready,
+    types::{DmaFence, DmaFenceCb, DmaFenceLock, DmaFenceOps, DmaFenceTimestamp, Kref, ListHead, Spinlock},
 };
 
 /// Bit positions of `DmaFence::flags`, matching the layout drivers test directly.
@@ -40,8 +40,10 @@ static DRIVER_NAME_FALLBACK: &[u8] = b"dma-fence\0";
 static TIMELINE_NAME_FALLBACK: &[u8] = b"work\0";
 
 /// Wake every thread blocked on a fence condition after a signal transition.
-pub fn wake_dma_fence_waiters() {
-    crate::compat::drm::runtime::wait::wake_all();
+pub unsafe fn wake_dma_fence_waiters(fence: *mut DmaFence) {
+    // SAFETY: the caller has just published a terminal state for this live
+    // fence, so its owner-specific queue can be notified.
+    unsafe { (*fence).waiters.notify_all() };
 }
 
 /// Convert scheduler ticks to nanoseconds at the configured tick rate.
@@ -389,7 +391,17 @@ pub unsafe extern "C" fn dma_fence_default_wait(
         Some(ticks_to_nanos(timeout.max(0) as u64))
     };
     let ready = || done() || interrupted();
-    if !wait_until_ready(timeout_ns, &ready) {
+    let timed_out = if let Some(timeout_ns) = timeout_ns {
+        unsafe {
+            (*fence)
+                .waiters
+                .wait_timeout_until(Duration::from_nanos(timeout_ns), ready)
+        }
+    } else {
+        unsafe { (*fence).waiters.wait_until(ready) };
+        false
+    };
+    if timed_out {
         return 0;
     }
     if !done() {
@@ -472,17 +484,17 @@ pub unsafe extern "C" fn dma_fence_init(
     // every field is written with `write` or plain assignment of a Copy value
     // before anything reads it.
     unsafe {
-        // The lock field is a union, and the flag records which member is live.
-        // Writing the inline lock here (rather than the external pointer) keeps
-        // the native spin word initialized.
-        if lock.is_null() {
-            ptr::addr_of_mut!((*fence).lock.inline_lock).write(Spinlock::new());
-            ptr::addr_of_mut!((*fence).flags)
-                .write(flag(DMA_FENCE_FLAG_INLINE_LOCK_BIT) as c_ulong);
+        // This lock record is DRM-internal. Both alternatives are initialized
+        // explicitly; the flag selects which one protects the fence.
+        ptr::addr_of_mut!((*fence).lock).write(DmaFenceLock {
+            extern_lock: lock,
+            inline_lock: Spinlock::new(),
+        });
+        ptr::addr_of_mut!((*fence).flags).write(if lock.is_null() {
+            flag(DMA_FENCE_FLAG_INLINE_LOCK_BIT) as c_ulong
         } else {
-            ptr::addr_of_mut!((*fence).lock.extern_lock).write(lock);
-            ptr::addr_of_mut!((*fence).flags).write(0);
-        }
+            0
+        });
         ptr::addr_of_mut!((*fence).ops).write(ops.cast());
         ptr::addr_of_mut!((*fence).timestamp_union).write(DmaFenceTimestamp {
             cb_list: ManuallyDrop::new(ListHead {
@@ -494,6 +506,7 @@ pub unsafe extern "C" fn dma_fence_init(
         (*fence).context = context;
         (*fence).seqno = seqno;
         (*fence).error = 0;
+        ptr::addr_of_mut!((*fence).waiters).write(ax_task::sync::WaitQueue::new());
         kref_init(ptr::addr_of_mut!((*fence).refcount));
     }
 }
@@ -600,7 +613,8 @@ unsafe fn signal_with_lock(fence: *mut DmaFence, timestamp: Option<i64>) {
             unsafe { run(fence, cb) };
         }
     }
-    wake_dma_fence_waiters();
+    // SAFETY: `fence` remains live while signaling publishes the terminal state.
+    unsafe { wake_dma_fence_waiters(fence) };
 }
 
 /// Signal a fence and run its completion callbacks.

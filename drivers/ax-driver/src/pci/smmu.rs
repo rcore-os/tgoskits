@@ -97,11 +97,9 @@ unsafe impl PhysicalMemory for SmmuMemory {
             .ok_or(IommuError::InvalidLength)?;
         // Translation storage is accounted separately from DMA transfers, so a
         // usage reader can still tell the controller's own tables from buffers.
-        let request = PageRequest {
-            physical_alignment: align,
-            virtual_alignment: align,
-            ..PageRequest::contiguous(count, UsageKind::PageTable)
-        };
+        let request = PageRequest::contiguous(count, UsageKind::PageTable)
+            .with_physical_alignment(align)
+            .with_virtual_alignment(align);
         let pages = global_allocator()
             .allocate_pages(request)
             .map_err(|_| IommuError::OutOfMemory)?;

@@ -620,7 +620,7 @@ mod tests {
             run: run_id,
             sequence: 1,
         };
-        let boot = crate::guest_memory::CommittedRam::from_leases(revision, &[]).unwrap();
+        let boot = crate::guest_memory::CommittedMappings::from_leases(revision, &[]).unwrap();
         let memory = GuestMemoryPort::new(&boot, || {});
         let services = RunServices::new(run_id, devices, memory, signals.clone());
         let entry = LoongArchEntry {

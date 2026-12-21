@@ -79,7 +79,6 @@ const _: () = assert!(core::mem::offset_of!(DrmDeviceManaged, resources) == 0);
 const _: () = assert!(size_of::<ListHead>() == 16);
 const _: () = assert!(core::mem::offset_of!(DrmDeviceManaged, final_kfree) == 16);
 const _: () = assert!(core::mem::offset_of!(DrmDeviceManaged, lock) == 24);
-const _: () = assert!(size_of::<Spinlock>() == 4);
 
 const _: () = assert!(size_of::<Kref>() == 4);
 
@@ -91,12 +90,9 @@ const _: () = assert!(size_of::<ListHead>() == 16);
 
 const _: () = assert!(size_of::<ListHead>() == 16);
 
-const _: () = assert!(size_of::<Spinlock>() == 4);
 
-const _: () = assert!(size_of::<Spinlock>() == 4);
 
 const _: () = assert!(size_of::<ListHead>() == 16);
 
-const _: () = assert!(size_of::<Spinlock>() == 4);
 
 const _: () = assert!(size_of::<SwitchPowerState>() == 4);

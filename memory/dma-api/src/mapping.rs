@@ -134,43 +134,41 @@ impl Drop for MemoryReservation {
     }
 }
 
-/// Provider of an already established, zero-copy DMA mapping.
+/// CPU ownership model for a provider-backed DMA mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuAccessModel {
+    /// The provider coordinates all CPU access through the DMA access gate.
+    Exclusive,
+    /// The backing is shared with raw/userspace byte aliases; no Rust slice may
+    /// be exposed by the DMA API.
+    SharedBytes,
+}
+
+/// Provider of an already established DMA mapping.
 ///
 /// # Safety
 ///
-/// The provider must own the mapping and retain the real storage and backend
-/// (including any IOMMU domain) through its destructor. Its segment list must
-/// be immutable, ordered by logical byte offset, cover exactly the exposed
-/// bytes without holes or aliases, and remain valid in the reported domain
-/// with the reported direction and coherency. The size and constraints are
-/// checked by `DmaAccessPool`, but address provenance and permissions are not.
-///
-/// All overlapping mappings and external CPU aliases must use the same
-/// `DmaMemoryAccess` gate. CPU access outside a reservation, including through
-/// an uncontrolled userspace alias, must be ruled out by the provider. A single
-/// access epoch grants ownership of the full mapped storage, including any
-/// needed cache-line exclusion. Methods may be called in task context on any
-/// CPU. Releasing a mapping must not disturb access through another mapping
-/// of the storage, including its translations and cache ownership. If release
-/// fails, reachable resources must be retained.
-///
-/// Sync methods run while this mapping has exclusive ownership of the
-/// reservation and other aliases cannot access the bytes. They must implement
-/// the real cache behavior (or be no-ops for coherent memory), including
-/// preserving unwritten bytes. They do not detect completion or substitute
-/// for publication/completion barriers. CPU sync must remain valid after
-/// hardware isolation has stopped all access, including translation revocation.
+/// The provider must retain the real storage, translation backend and device
+/// capability for the complete lifetime of the mapping. `device()` must be
+/// the exact capability that produced `segments()`; equal metadata or a Direct
+/// domain value is not sufficient. Segments must be stable, ordered, cover the
+/// exposed bytes exactly, and satisfy the device constraints. All overlapping
+/// views of the storage must share `access_gate()`. Shared-byte providers must
+/// never expose those bytes as Rust references or slices. Synchronization hooks
+/// implement real cache maintenance and are called only while the pool owns the
+/// corresponding access epoch.
 pub unsafe trait DmaMappingBacking: Send + Sync + 'static {
-    /// Address domain the reported segments stay valid in.
-    fn domain_id(&self) -> DmaDomainId;
-    /// Coherency the device has with the CPU for these segments.
-    fn coherency(&self) -> DmaCoherency;
-    /// Directions this mapping permits; [`DmaDirection::Bidirectional`]
-    /// accepts every request.
+    /// Exact device capability whose translation produced the segments.
+    fn device(&self) -> &DeviceDma;
+    /// CPU memory attributes of every alias of the backing.
+    fn cpu_memory_type(&self) -> CpuMemoryType;
+    /// Whether the backing is exclusively coordinated or shared raw bytes.
+    fn access_model(&self) -> CpuAccessModel;
+    /// Directions this mapping permits.
     fn direction(&self) -> DmaDirection;
     /// Device-visible segments in logical byte order.
     fn segments(&self) -> &[DmaSegment];
-    /// Gate shared with every other mapping and CPU alias of this storage.
+    /// Gate shared with every other view of the same real storage.
     fn access_gate(&self) -> &Arc<DmaMemoryAccess>;
 
     /// Makes CPU changes visible before the device accesses the mapping.
@@ -178,24 +176,19 @@ pub unsafe trait DmaMappingBacking: Send + Sync + 'static {
     /// # Safety
     ///
     /// The caller must own the storage reservation, use an allowed direction,
-    /// and exclude CPU and device access while synchronizing.
+    /// and have published no address for the request.
     unsafe fn sync_for_device(&self, direction: DmaDirection);
 
-    /// Restores CPU ownership at the end of the access epoch.
+    /// Restores CPU visibility after the device access epoch ended.
     ///
     /// # Safety
     ///
-    /// The caller must retain the reservation, pass the direction of the
-    /// epoch, and establish that every device access in that epoch has ended.
+    /// The caller must retain the ending reservation and prove that every
+    /// device access in that epoch has completed.
     unsafe fn sync_for_cpu(&self, direction: DmaDirection);
 }
 
-/// Cache attributes of the CPU mappings of shared DMA bytes.
-///
-/// The provider reports the attributes that every CPU alias of the bytes
-/// actually uses, including any kernel direct map and userspace mappings.
-/// Neither a caller flag nor a firmware coherency claim can select or weaken
-/// them.
+/// Cache attributes of CPU mappings of shared DMA bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuMemoryType {
     /// Normal write-back cacheable memory.
@@ -204,17 +197,10 @@ pub enum CpuMemoryType {
     NonCacheable,
 }
 
-/// Cache-ownership transitions the DMA API must run for one shared backing.
-///
-/// The pair of CPU memory type and device coherency decides this, so no caller
-/// declares the cache policy of shared bytes.
+/// Cache-ownership transitions for a provider-backed mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CacheMaintenance {
-    /// CPU and device already observe each other: coherent write-back memory
-    /// or non-cacheable aliases need no streaming maintenance.
     NoneRequired,
-    /// Write-back memory behind a non-coherent device. The provider must run
-    /// the real clean and invalidate transitions at each ownership change.
     Explicit,
 }
 
@@ -222,121 +208,9 @@ impl CacheMaintenance {
     const fn derive(cpu_memory_type: CpuMemoryType, coherency: DmaCoherency) -> Self {
         match (cpu_memory_type, coherency) {
             (CpuMemoryType::WriteBack, DmaCoherency::NonCoherent) => Self::Explicit,
-            (CpuMemoryType::WriteBack, DmaCoherency::Coherent)
-            | (CpuMemoryType::NonCacheable, DmaCoherency::Coherent)
-            | (CpuMemoryType::NonCacheable, DmaCoherency::NonCoherent) => Self::NoneRequired,
+            _ => Self::NoneRequired,
         }
     }
-}
-
-/// Provider of an already established, zero-copy mapping of shared bytes.
-///
-/// Unlike [`DmaMappingBacking`], this grants no exclusive CPU ownership between
-/// leases and supplies no CPU byte access. Device reads of the same real
-/// storage may be active together, and a CPU alias outside the gate may write
-/// while they run, so the streaming hooks below must stay memory-safe beside
-/// both. Device publication and completion still require the usual driver
-/// barriers.
-///
-/// # Safety
-///
-/// The provider must own the mapping and retain the real storage, translations
-/// and backend (including any IOMMU domain) through its destructor. Its
-/// metadata must be stable. Segments must expose exactly the mapped bytes in
-/// logical order without holes or aliases and remain valid in the reported
-/// device scope with the reported permissions. No bounce copy is allowed.
-///
-/// The reported [`CpuMemoryType`] must describe every CPU alias of the whole
-/// mapped range for the mapping's lifetime, including the kernel direct map,
-/// userspace mappings and any executable alias. A firmware coherency flag or
-/// one uncached userspace mapping alone does not prove it.
-///
-/// All overlapping DMA views of the storage must use the same
-/// [`DmaMemoryAccess`] gate and track hardware uses with leases. Do not use
-/// an exclusive mapping to expose these shared bytes. Releasing one mapping
-/// must not disturb another mapping's access, and a failed release must
-/// retain any resources still reachable by hardware.
-///
-/// CPU aliases, including userspace mappings, need not acquire the gate. The
-/// exposed bytes must not back Rust references, slices or other Rust values
-/// whose validity depends on exclusive access. CPU access paths must remain
-/// memory-safe even if userspace does not honor the ABI's data synchronization
-/// protocol. Methods may be called in task context on any CPU.
-///
-/// The provider must report through `DmaSharedMappingBacking::device` the exact
-/// capability whose verified translation produced the segment addresses. Device
-/// identity is not metadata: another capability built from the same backend
-/// with an identical domain, coherency and constraints is a different device,
-/// and an import that reports one is refused instead of sharing bytes nobody
-/// proved accessible to that device.
-pub unsafe trait DmaSharedMappingBacking: Send + Sync + 'static {
-    /// The verified device capability this mapping was established for.
-    ///
-    /// A generation pool imports only a backing that reports the same
-    /// capability instance it was built from. A clone of that capability,
-    /// including a view with narrower constraints, names the same device; a
-    /// rebuilt capability with equal metadata does not.
-    fn device(&self) -> &DeviceDma;
-    /// Cache attributes every CPU alias of the mapped bytes actually uses.
-    fn cpu_memory_type(&self) -> CpuMemoryType;
-    /// Directions this mapping permits; [`DmaDirection::Bidirectional`]
-    /// accepts every request.
-    fn direction(&self) -> DmaDirection;
-    /// Device-visible segments in logical byte order.
-    fn segments(&self) -> &[DmaSegment];
-    /// Gate shared with every other DMA view of the same storage.
-    fn access_gate(&self) -> &Arc<DmaMemoryAccess>;
-
-    /// Gives write-back shared bytes to the device before one device request.
-    ///
-    /// Called before any address of that request is published, when the CPU
-    /// memory is write-back and the device is non-coherent. It runs for the
-    /// first lease of an epoch and again for every new device read that joins
-    /// live reads of the same reservation, because a CPU alias may have written
-    /// meanwhile. It must run the real clean for the whole mapped range at the
-    /// architecture's point of coherency, never a plain fence.
-    ///
-    /// A device-write epoch needs the same clean for a different reason: a dirty
-    /// CPU line evicted after the device wrote would overwrite device data, so
-    /// those bytes have to reach memory before the device owns them. Cleaning
-    /// serves both cases; invalidating would discard CPU data the epoch has not
-    /// handed over yet, and no transition here promises that a CPU write racing
-    /// the device transfer keeps its bytes.
-    ///
-    /// # Safety
-    ///
-    /// The caller holds the storage reservation of this epoch, passes an
-    /// allowed direction, and has published no address of this request. A
-    /// device read epoch may run beside compatible device reads, and ungated
-    /// CPU aliases, including a legitimate userspace mapping, may still write
-    /// these bytes, so the provider must keep them memory-safe and clean only
-    /// CPU-written data: an invalidate here would drop CPU dirty lines that
-    /// have not reached the memory the device reads instead of publishing them.
-    /// Every cache line touched by the range, including lines shared with
-    /// neighbouring bytes, must be handled without losing data outside the
-    /// mapping, and any CPU that can cache the storage must keep a consistent
-    /// view rather than a stale or dirty copy.
-    unsafe fn sync_for_device(&self, direction: DmaDirection);
-
-    /// Returns write-back shared bytes to the CPU at the end of an epoch.
-    ///
-    /// Called before the last reservation of an epoch that may contain device
-    /// writes is released, when the CPU memory is write-back and the device is
-    /// non-coherent. It must run the real invalidate for the whole mapped range
-    /// at the architecture's point of coherency, never a plain fence.
-    ///
-    /// The transition invalidates without writing back: a line the device
-    /// updated no longer holds only CPU data, so cleaning it here would publish
-    /// stale bytes over the device's.
-    ///
-    /// # Safety
-    ///
-    /// The caller holds the ending reservation, passes the direction of the
-    /// epoch, and has proved every device access of that epoch ended. Bytes the
-    /// device did not update, including the untouched part of a partial write,
-    /// must survive the invalidation, and any CPU that can cache the storage
-    /// must not keep a stale copy afterwards.
-    unsafe fn sync_for_cpu(&self, direction: DmaDirection);
 }
 
 /// Shared ownership of a persistent device mapping, not permission to use it.
@@ -360,10 +234,10 @@ enum Backing {
         data: ContiguousArray<u8>,
         segment: DmaSegment,
     },
-    Imported(Box<dyn DmaMappingBacking>),
-    Shared {
-        backing: Box<dyn DmaSharedMappingBacking>,
+    Imported {
+        backing: Box<dyn DmaMappingBacking>,
         cache: CacheMaintenance,
+        access_model: CpuAccessModel,
     },
 }
 
@@ -392,53 +266,41 @@ impl DmaMapping {
         })))
     }
 
+    /// Constructs a mapping from a provider authorized for `device`.
+    ///
+    /// # Safety
+    ///
+    /// The provider must retain the real owner and must not already be exposed
+    /// to hardware without a corresponding access lease.
+    pub unsafe fn from_backing(
+        device: &DeviceDma,
+        backing: Box<dyn DmaMappingBacking>,
+    ) -> Result<Self, DmaAccessError> {
+        let scope = Arc::new(device.clone());
+        Self::import(&scope, backing)
+    }
+
     pub(crate) fn import(
         scope: &Arc<DeviceDma>,
         backing: Box<dyn DmaMappingBacking>,
     ) -> Result<Self, DmaAccessError> {
-        let info = scope.info();
-        if info.coherency() != backing.coherency() {
-            return Err(DmaAccessError::CoherencyMismatch);
-        }
-        let len = Self::validate_import(info, backing.domain_id(), backing.segments())?;
-        let gate = Arc::clone(backing.access_gate());
-        let direction = backing.direction();
-        Ok(Self(Arc::new(Mapping {
-            scope: Arc::clone(scope),
-            backing: Backing::Imported(backing),
-            gate,
-            len,
-            direction,
-        })))
-    }
-
-    pub(crate) fn import_shared(
-        scope: &Arc<DeviceDma>,
-        backing: Box<dyn DmaSharedMappingBacking>,
-    ) -> Result<Self, DmaAccessError> {
-        // Provenance decides first. Domain, coherency and constraints cannot
-        // recognise a device, so a backing that names another capability with
-        // an identical description is refused before any cache policy or shape
-        // is accepted from it.
         if !scope.same_scope(backing.device()) {
             return Err(DmaAccessError::WrongOwner);
         }
         let info = scope.info();
-        // Both CPU memory types are usable on either device coherency: the
-        // derived maintenance covers write-back bytes behind a non-coherent
-        // device, and the provider's safety contract covers the attributes it
-        // reports. A caller flag cannot choose the cache policy.
         let cache = CacheMaintenance::derive(backing.cpu_memory_type(), info.coherency());
-        // The capability above is this exact device, so the reported domain is
-        // the generation's own; the remaining checks keep validating the real
-        // translation domain, segment shape and device limits.
         let len =
             Self::validate_import(info, backing.device().info().domain(), backing.segments())?;
         let gate = Arc::clone(backing.access_gate());
         let direction = backing.direction();
+        let access_model = backing.access_model();
         Ok(Self(Arc::new(Mapping {
             scope: Arc::clone(scope),
-            backing: Backing::Shared { backing, cache },
+            backing: Backing::Imported {
+                backing,
+                cache,
+                access_model,
+            },
             gate,
             len,
             direction,
@@ -499,10 +361,9 @@ impl DmaMapping {
         self.0.scope.info()
     }
 
-    /// Runs a CPU operation on owned memory when no DMA use can access it.
-    ///
-    /// Exclusive imported memory uses its provider's CPU access API and gate.
-    /// Shared byte mappings cannot grant Rust access to the bytes.
+    /// Runs a CPU operation on newly allocated, exclusive memory when no DMA
+    /// use can access it. Provider-backed mappings, especially `SharedBytes`,
+    /// never grant a Rust slice to an ordinary consumer.
     pub fn with_cpu_bytes<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, DmaAccessError> {
         let Backing::Owned { data, .. } = &self.0.backing else {
             return Err(DmaAccessError::CpuAccessUnsupported);
@@ -519,13 +380,12 @@ impl DmaMapping {
     pub(crate) fn segments(&self) -> &[DmaSegment] {
         match &self.0.backing {
             Backing::Owned { segment, .. } => core::slice::from_ref(segment),
-            Backing::Imported(backing) => backing.segments(),
-            Backing::Shared { backing, .. } => backing.segments(),
+            Backing::Imported { backing, .. } => backing.segments(),
         }
     }
 
     pub(crate) fn belongs_to(&self, scope: &Arc<DeviceDma>) -> bool {
-        Arc::ptr_eq(&self.0.scope, scope)
+        self.0.scope.same_scope(scope)
     }
 
     pub(crate) fn same_mapping(&self, other: &Self) -> bool {
@@ -541,9 +401,10 @@ impl DmaMapping {
             // A device read of shared bytes may run beside another read of the
             // same real storage, so it joins the reader count instead of the
             // exclusive slot. Writes and byte-exclusive mappings never share.
-            Backing::Shared { .. } if direction == DmaDirection::ToDevice => {
-                self.0.gate.reserve_shared()
-            }
+            Backing::Imported {
+                access_model: CpuAccessModel::SharedBytes,
+                ..
+            } if direction == DmaDirection::ToDevice => self.0.gate.reserve_shared(),
             _ => self.0.gate.reserve(),
         }
     }
@@ -559,8 +420,12 @@ impl DmaMapping {
     /// non-cacheable bytes never entered an explicit transition.
     pub(crate) fn shared_read_requires_clean(&self) -> bool {
         match &self.0.backing {
-            Backing::Shared { cache, .. } => *cache == CacheMaintenance::Explicit,
-            Backing::Owned { .. } | Backing::Imported(_) => false,
+            Backing::Imported {
+                cache,
+                access_model: CpuAccessModel::SharedBytes,
+                ..
+            } => *cache == CacheMaintenance::Explicit,
+            Backing::Owned { .. } | Backing::Imported { .. } => false,
         }
     }
 
@@ -570,17 +435,15 @@ impl DmaMapping {
             Backing::Owned { data, .. } => data.prepare_for_device(0..self.len().get()),
             // SAFETY: the pool acquired the storage reservation, checked
             // the direction and has not made the access visible to hardware.
-            Backing::Imported(backing) => unsafe { backing.sync_for_device(direction) },
-            Backing::Shared { backing, cache } => {
-                // Coherent write-back bytes and non-cacheable aliases need no
-                // streaming maintenance. Only write-back bytes behind a
-                // non-coherent device hand ownership over explicitly.
-                if *cache == CacheMaintenance::Explicit {
-                    // SAFETY: the caller holds a reservation that no writer
-                    // shares, checked the direction and published no address
-                    // of this epoch. The provider cleans CPU-written bytes of
-                    // the whole mapping and preserves what another compatible
-                    // device read still needs.
+            Backing::Imported {
+                backing,
+                cache,
+                access_model,
+            } => {
+                if *access_model == CpuAccessModel::Exclusive
+                    || *cache == CacheMaintenance::Explicit
+                {
+                    // SAFETY: the caller owns the checked access epoch.
                     unsafe { backing.sync_for_device(direction) };
                 }
             }
@@ -597,15 +460,15 @@ impl DmaMapping {
             }
             // SAFETY: the pool holds the same reservation and the caller of
             // `retire_after_stop` proved this last device access has ended.
-            Backing::Imported(backing) => unsafe { backing.sync_for_cpu(direction) },
-            Backing::Shared { backing, cache } => {
-                // A device read epoch has nothing to read back, and the other
-                // coherency combinations never entered an explicit transition.
-                if *cache == CacheMaintenance::Explicit && direction != DmaDirection::ToDevice {
-                    // SAFETY: this is the last reservation of the epoch,
-                    // `retire_after_stop` proved the device stopped, and the
-                    // direction of the epoch is passed through so the provider
-                    // preserves bytes the device did not update.
+            Backing::Imported {
+                backing,
+                cache,
+                access_model,
+            } => {
+                if *access_model == CpuAccessModel::Exclusive
+                    || (*cache == CacheMaintenance::Explicit && direction != DmaDirection::ToDevice)
+                {
+                    // SAFETY: the pool proves the ending epoch has completed.
                     unsafe { backing.sync_for_cpu(direction) };
                 }
             }

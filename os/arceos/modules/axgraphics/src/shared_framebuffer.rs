@@ -3,7 +3,6 @@
 use alloc::sync::Arc;
 use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
-use ax_driver::display::GraphicsOwner;
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr};
 use ax_mm::SharedBuffer;
 use axklib::dma::DirectPagePlan;
@@ -30,7 +29,6 @@ pub struct SharedFramebuffer {
 
 impl SharedFramebuffer {
     pub(super) fn allocate(
-        owner: &dyn GraphicsOwner,
         dma: &DeviceDma,
         bytes: NonZeroUsize,
     ) -> Result<(Arc<Self>, DmaMapping), DisplayError> {
@@ -45,10 +43,10 @@ impl SharedFramebuffer {
                 DmaAccessError::Dma(DmaError::NoMemory) => DisplayError::OutOfMemory,
                 _ => DisplayError::Unsupported,
             })?;
-        // SAFETY: `dma` is the capability of this exact graphics registration,
-        // its own windows place the checked physical run, these pages are
-        // ordinary write-back frames, and no mapping of them exists yet.
-        let mapping = unsafe { owner.import_shared_display_mapping(backing) }?;
+        // SAFETY: `backing` was translated for this exact device capability
+        // and no mapping of these pages exists yet.
+        let mapping = unsafe { DmaMapping::from_backing(dma, backing) }
+            .map_err(|_| DisplayError::Unsupported)?;
         Ok((framebuffer, mapping))
     }
 

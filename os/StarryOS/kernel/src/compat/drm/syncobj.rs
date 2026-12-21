@@ -2,14 +2,15 @@
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //! Per-client Linux DRM sync objects and the lifetime of submitted points.
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::ffi::c_int;
+
+use ax_task::sync::{RawSpinLock, WaitQueue, WaitQueueRegistration, WaitQueueWakeToken, wait_until_registered};
+use core::{ffi::c_int, sync::atomic::{AtomicU64, Ordering}};
 
 use linux_drm_uapi::uapi_drm_consts::{
     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
 };
 
-use super::runtime::wait;
 use crate::compat::drm::{
     runtime::config::{EINVAL, ENOENT, ENOMEM, ERESTARTSYS, ETIME},
     session::{descriptor::reserve_fd, handles::Handles},
@@ -116,6 +117,11 @@ impl SyncobjState {
 /// Each published handle and driver lookup owns an independent reference.
 pub(super) struct DrmSyncobj {
     state: spin::Mutex<SyncobjState>,
+    /// Direct task waits for one object.
+    waiters: WaitQueue,
+    /// Composite waits register their current-task token here.
+    registrations: RawSpinLock<Vec<WaitQueueWakeToken>>,
+    generation: AtomicU64,
 }
 
 impl DrmSyncobj {
@@ -126,6 +132,9 @@ impl DrmSyncobj {
                 pending_eventfds: FenceEvents::default(),
                 subscriptions: None,
             }),
+            waiters: WaitQueue::new(),
+            registrations: RawSpinLock::new(Vec::new()),
+            generation: AtomicU64::new(0),
         })
         .map_err(|_| -ENOMEM)
     }
@@ -143,15 +152,34 @@ impl DrmSyncobj {
             let ready = state.pending_eventfds.take_ready(head);
             (retired, ready, state.bind_subscriptions())
         };
-        // A notification may immediately reset the same object.
-        if bound.is_some() {
-            wait::wake_all();
-        }
+        // Publish the generation before notifying either direct or composite
+        // waiters. A registration that observed an older generation retries
+        // before parking, closing the check-to-park race.
+        self.generation.fetch_add(1, Ordering::Release);
+        self.waiters.notify_all();
+        self.notify_composite_waiters();
         while let Some(mut node) = bound {
             bound = node.next.take();
         }
         ready.deliver();
         drop(retired);
+    }
+
+    fn notify_composite_waiters(&self) {
+        let tokens = {
+            let mut registrations = self.registrations.lock_irqsave();
+            registrations.retain(WaitQueueWakeToken::is_active);
+            registrations.clone()
+        };
+        for token in tokens {
+            let _ = token.notify();
+        }
+    }
+
+    fn register_composite(&self, token: WaitQueueWakeToken) {
+        let mut registrations = self.registrations.lock_irqsave();
+        registrations.retain(WaitQueueWakeToken::is_active);
+        registrations.push(token);
     }
 
     fn replace_fence(&self, fence: Option<FenceRef>) {
@@ -214,10 +242,13 @@ impl DrmSyncobj {
     fn submitted_fence(&self, point: u64, wait_for_submit: bool) -> Result<FenceRef, i32> {
         let entry = WaitPoint::new(self, point, wait_for_submit)?;
         if entry.get().is_none() {
-            wait::wait_timeout_until(Some(WAIT_FOR_SUBMIT_NS), &|| {
-                entry.get().is_some()
-                    || crate::compat::drm::runtime::signal::signal_pending_current()
-            });
+            self.waiters.wait_timeout_until(
+                core::time::Duration::from_nanos(WAIT_FOR_SUBMIT_NS),
+                || {
+                    entry.get().is_some()
+                        || crate::compat::drm::runtime::signal::signal_pending_current()
+                },
+            );
         }
         match entry.get() {
             Some(SubmittedPoint::Fence(fence)) => Ok(fence.clone()),
@@ -256,6 +287,66 @@ fn create_syncobj(signaled: bool) -> Result<Arc<DrmSyncobj>, i32> {
         object.replace_fence(Some(signaled_stub()?));
     }
     Ok(object)
+}
+
+struct CompositeSnapshot {
+    objects: Vec<Arc<DrmSyncobj>>,
+    generations: Vec<u64>,
+}
+
+impl CompositeSnapshot {
+    fn new(objects: &[Arc<DrmSyncobj>]) -> Self {
+        Self {
+            objects: objects.to_vec(),
+            generations: objects
+                .iter()
+                .map(|object| object.generation.load(Ordering::Acquire))
+                .collect(),
+        }
+    }
+
+    fn register(
+        &mut self,
+        token: WaitQueueWakeToken,
+    ) -> WaitQueueRegistration<CompositeRegistration> {
+        let unchanged = self
+            .objects
+            .iter()
+            .zip(&self.generations)
+            .all(|(object, generation)| {
+                object.generation.load(Ordering::Acquire) == *generation
+            });
+        let registration = CompositeRegistration {
+            objects: self.objects.clone(),
+            _token: token.clone(),
+        };
+        if !unchanged {
+            return WaitQueueRegistration::Retry(registration);
+        }
+        for object in &self.objects {
+            object.register_composite(token.clone());
+        }
+        WaitQueueRegistration::Armed(registration)
+    }
+}
+
+struct CompositeRegistration {
+    // Keeping these leases alive retains each object's token until park
+    // completion or cancellation. The token is deactivated by WaitQueue.
+    objects: Vec<Arc<DrmSyncobj>>,
+    _token: WaitQueueWakeToken,
+}
+
+impl Drop for CompositeRegistration {
+    fn drop(&mut self) {
+        // Cancellation deactivates the token before this lease is dropped.
+        // Remove the inactive clone from every object so later submissions do
+        // not retain a stale registration.
+        for object in &self.objects {
+            let mut registrations = object.registrations.lock_irqsave();
+            registrations.retain(WaitQueueWakeToken::is_active);
+        }
+    }
 }
 
 /// Wait for a snapshot of already resolved objects without borrowing the
@@ -309,10 +400,17 @@ pub(super) fn wait_syncobjs(
         }
         // The native wait queue checks the predicate again while preparing to
         // park. Both submission and completion publish before notifying it.
-        wait::wait_timeout_until(Some(remaining as u64), &|| {
-            crate::compat::drm::runtime::signal::signal_pending_current()
-                || entries.iter().any(WaitEntry::changed)
-        });
+        let _selected = wait_until_registered(
+            || {
+                crate::compat::drm::runtime::signal::signal_pending_current()
+                    || entries.iter().any(WaitEntry::changed)
+            },
+            || CompositeSnapshot::new(objects),
+            |snapshot, token| snapshot.register(token),
+        );
+        // The registration API parks without rebasing the deadline. The
+        // bounded outer loop retains Linux's timeout/error mapping and drops
+        // every composite lease before returning on signal or timeout.
     }
 }
 
@@ -460,5 +558,21 @@ mod tests {
             wait_syncobjs(&pair, &points, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, 0, 0),
             Ok(0)
         );
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+mod composite_wait_tests {
+    use super::*;
+
+    #[test]
+    fn composite_snapshot_tracks_each_object_generation_independently() {
+        let first = DrmSyncobj::new().unwrap();
+        let second = DrmSyncobj::new().unwrap();
+        first.generation.store(3, Ordering::Release);
+        second.generation.store(9, Ordering::Release);
+
+        let snapshot = CompositeSnapshot::new(&[first, second]);
+        assert_eq!(snapshot.generations, [3, 9]);
     }
 }

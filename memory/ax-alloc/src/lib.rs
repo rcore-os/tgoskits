@@ -211,6 +211,8 @@ pub enum UsageKind {
     TaskStack,
     /// DMA memory.
     Dma,
+    /// Physical pages reserved by the non-cacheable conversion pool.
+    NonCacheable,
     /// Pages without a more specific usage.
     Global,
 }
@@ -320,12 +322,11 @@ mod tests {
 
         use ax_memory_addr::{PhysAddr, PhysAddrRange};
 
-        let windows = [1, 2].map(|page| PageRequest {
-            placement: Placement::Within(PhysAddrRange::new(
+        let windows = [1, 2].map(|page| {
+            PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Dma).within(PhysAddrRange::new(
                 PhysAddr::from_usize(page * PAGE_SIZE),
                 PhysAddr::from_usize((page + 1) * PAGE_SIZE),
-            )),
-            ..PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Dma)
+            ))
         });
         for required_reclaims in [0, 1] {
             let reclaims = Cell::new(0);

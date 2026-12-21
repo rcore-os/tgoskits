@@ -1,124 +1,96 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//! Task-owned sleepable locks for DRM requests.
+//! Linux-shaped mutex entry points backed by the scheduler PI mutex.
+//!
+//! The C-shaped entry points deliberately keep no DRM owner word or waiter
+//! list. The only lock state is the `ax_task` PI mutex; raw unlock is used only
+//! at the ABI boundary where Linux passes a lock pointer instead of a guard.
 
-use core::{marker::PhantomData, sync::atomic::Ordering};
+use core::mem;
 
-use crate::compat::drm::runtime::types::Mutex;
+use lock_api::RawMutex;
 
-fn task_id() -> usize {
-    crate::compat::drm::runtime::worker::current_task_id()
-        .and_then(|id| usize::try_from(id).ok())
-        .filter(|id| *id != 0)
-        .expect("mutex requires a current task")
-}
+use ax_task::sync::{InterruptibleMutexExt, Mutex as PiMutex, PiWaitError};
 
-/// A scoped acquisition belongs to the current task.
-#[must_use]
-pub struct MutexGuard<'a> {
-    mutex: &'a Mutex,
-    local: PhantomData<*mut ()>,
-}
-
-impl Drop for MutexGuard<'_> {
-    fn drop(&mut self) {
-        self.mutex.release();
-    }
-}
+use crate::compat::drm::runtime::{signal, types::Mutex};
 
 impl Mutex {
-    /// Acquire the mutex until the guard leaves scope.
-    pub fn lock(&self) -> MutexGuard<'_> {
-        self.acquire(false).expect("uninterruptible mutex wait");
-        MutexGuard {
-            mutex: self,
-            local: PhantomData,
+    /// Creates an unlocked scheduler-owned PI mutex.
+    pub const fn new() -> Self {
+        Self {
+            inner: PiMutex::new(()),
         }
     }
 
-    fn acquire(&self, interruptible: bool) -> Result<(), i32> {
-        assert!(
-            crate::compat::drm::runtime::worker::can_block_current(),
-            "mutex wait outside task context"
-        );
-        let task = task_id();
-        let interrupted =
-            || interruptible && crate::compat::drm::runtime::signal::signal_pending_current();
-        loop {
-            match self
-                .owner
-                .compare_exchange(0, task, Ordering::Acquire, Ordering::Relaxed)
-            {
-                Ok(_) => return Ok(()),
-                Err(owner) if owner == task => panic!("recursive mutex lock"),
-                Err(_) if interrupted() => return Err(-crate::compat::drm::runtime::config::EINTR),
-                Err(_) => {
-                    crate::compat::drm::runtime::wait::wait_timeout_until(
-                        interruptible.then_some(10_000_000),
-                        &|| self.owner.load(Ordering::Acquire) == 0 || interrupted(),
-                    );
-                }
-            }
-        }
+    /// Acquires this mutex and returns a scoped guard.
+    pub fn lock(&self) -> ax_task::sync::MutexGuard<'_, ()> {
+        self.inner.lock()
     }
 
-    fn release(&self) {
-        self.owner
-            .compare_exchange(task_id(), 0, Ordering::Release, Ordering::Relaxed)
-            .expect("mutex unlocked by a non-owner");
-        crate::compat::drm::runtime::wait::wake_all();
+    fn raw(&self) -> &ax_task::sync::MutexBackend {
+        // SAFETY: `PiMutex::raw` is used only for the matching ABI operation;
+        // the returned backend does not outlive this mutex.
+        unsafe { self.inner.raw() }
+    }
+}
+
+impl Default for Mutex {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 /// # Safety
-/// The caller exclusively owns writable mutex storage.
+/// The caller exclusively owns writable mutex storage which has not been
+/// published to another task.
 pub unsafe fn mutex_init(mutex: *mut Mutex) {
-    // SAFETY: The mutex has not yet been published.
-    unsafe { mutex.write(Mutex::default()) };
+    // SAFETY: initialization is exclusive and replaces the old private state.
+    unsafe { mutex.write(Mutex::new()) };
 }
 
 /// # Safety
-/// The initialized mutex remains live through the matching unlock on success.
+/// `mutex` points to a live initialized mutex.
 pub unsafe fn mutex_trylock(mutex: *const Mutex) -> bool {
-    let Some(task) = crate::compat::drm::runtime::worker::current_task_id()
-        .and_then(|id| usize::try_from(id).ok())
-        .filter(|id| *id != 0)
-    else {
-        return false;
-    };
-    // SAFETY: The caller retains the mutex throughout acquisition.
-    unsafe { &*mutex }
-        .owner
-        .compare_exchange(0, task, Ordering::Acquire, Ordering::Relaxed)
-        .is_ok()
+    // SAFETY: the caller retains the mutex during the non-blocking attempt.
+    unsafe { (*mutex).raw() }.try_lock()
 }
 
 /// # Safety
-/// The caller retains the initialized mutex through the matching unlock.
+/// `mutex` points to a live initialized mutex and the caller may block.
 pub unsafe fn mutex_lock(mutex: *const Mutex) {
-    // SAFETY: The caller keeps the lock alive for the duration of the wait.
-    unsafe { &*mutex }
-        .acquire(false)
-        .expect("uninterruptible mutex wait");
+    // SAFETY: the caller retains the lock for the matching unlock.
+    let guard = unsafe { &*mutex }.lock();
+    mem::forget(guard);
 }
 
 /// # Safety
-/// The caller retains the initialized mutex through the matching unlock on success.
+/// `mutex` points to a live initialized mutex and the caller may block.
 pub unsafe fn mutex_lock_interruptible(mutex: *const Mutex) -> i32 {
-    // SAFETY: The caller keeps the lock alive for the duration of the wait.
-    unsafe { &*mutex }.acquire(true).err().unwrap_or(0)
+    let deadline = None;
+    // SAFETY: the caller retains the lock for the matching unlock.
+    let result = unsafe { &*mutex }.inner.lock_interruptible_until(deadline, signal::signal_pending_current);
+    match result {
+        Ok(guard) => {
+            mem::forget(guard);
+            0
+        }
+        Err(PiWaitError::Interrupted) => -crate::compat::drm::runtime::config::EINTR,
+        Err(PiWaitError::TimedOut) => -crate::compat::drm::runtime::config::ETIMEDOUT,
+        Err(PiWaitError::Task(_)) => -crate::compat::drm::runtime::config::EAGAIN,
+    }
 }
 
 /// # Safety
-/// The current task holds the live mutex and has finished accessing its data.
+/// `mutex` points to a live initialized mutex held by the current task.
 pub unsafe fn mutex_unlock(mutex: *const Mutex) {
-    // SAFETY: Ownership keeps this mutex alive until it is released.
-    unsafe { &*mutex }.release();
+    // SAFETY: this is the matching raw release for `mutex_lock`; no guard is
+    // constructed or dropped after the raw unlock.
+    unsafe { <ax_task::sync::MutexBackend as lock_api::RawMutex>::unlock((*mutex).raw()) };
 }
 
 /// # Safety
-/// The mutex remains initialized throughout the query.
+/// `mutex` points to a live initialized mutex.
 pub unsafe fn mutex_is_locked(mutex: *const Mutex) -> bool {
-    // SAFETY: The caller retains the mutex until the atomic read completes.
-    unsafe { &*mutex }.owner.load(Ordering::Acquire) != 0
+    // SAFETY: diagnostic snapshot of a live lock.
+    unsafe { (*mutex).raw() }.is_locked()
 }

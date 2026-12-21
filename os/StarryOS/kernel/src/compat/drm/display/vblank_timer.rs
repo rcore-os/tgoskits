@@ -9,13 +9,14 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use spin::{Mutex, Once};
+use ax_task::sync::{RawSpinLock, WaitQueue};
+use spin::Once;
 
 use crate::compat::drm::runtime::{
     clock,
     config::{EAGAIN, ENOMEM},
-    locks::{NoPreempt, NoPreemptIrqSave},
-    wait, worker,
+    locks::NoPreempt,
+    worker,
 };
 
 type Callback = unsafe fn(*mut Timer) -> bool;
@@ -127,12 +128,12 @@ enum Dispatch {
     Run(*mut Timer, Callback),
 }
 
-static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+static QUEUE: RawSpinLock<Queue> = RawSpinLock::new(Queue::new());
+static TIMER_WAITERS: WaitQueue = WaitQueue::new();
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
 
 fn locked<T>(f: impl FnOnce(&mut Queue) -> T) -> T {
-    let _irq = NoPreemptIrqSave::new();
-    let mut queue = QUEUE.lock();
+    let mut queue = QUEUE.lock_irqsave();
     f(&mut queue)
 }
 
@@ -152,7 +153,7 @@ pub(crate) unsafe fn arm(timer: *mut Timer, deadline: u64, interval: u64, callba
         }
     });
     GENERATION.fetch_add(1, Ordering::Release);
-    wait::wake_all();
+    TIMER_WAITERS.notify_all();
 }
 
 /// The callback may be waiting on a display lock held by the caller.
@@ -173,7 +174,7 @@ pub(crate) fn drain(timer: *mut Timer) {
         }
     });
     if running {
-        wait::wait_until_ready(None, &|| locked(|queue| queue.running != timer));
+        TIMER_WAITERS.wait_until(|| locked(|queue| queue.running != timer));
     }
 }
 
@@ -206,9 +207,13 @@ fn worker() {
         match locked(|queue| queue.next(clock::now_ns())) {
             Dispatch::Sleep(deadline) => {
                 let timeout = deadline.map(|edge| edge.saturating_sub(clock::now_ns()));
-                wait::wait_timeout_until(timeout, &|| {
-                    GENERATION.load(Ordering::Acquire) != generation
-                });
+                if let Some(timeout) = timeout {
+                    TIMER_WAITERS.wait_timeout_until(core::time::Duration::from_nanos(timeout), || {
+                        GENERATION.load(Ordering::Acquire) != generation
+                    });
+                } else {
+                    TIMER_WAITERS.wait_until(|| GENERATION.load(Ordering::Acquire) != generation);
+                }
             }
             Dispatch::Run(timer, callback) => {
                 let repeat = {
@@ -218,7 +223,7 @@ fn worker() {
                     unsafe { callback(timer) }
                 };
                 if locked(|queue| queue.finish(repeat)) {
-                    wait::wake_all();
+                    TIMER_WAITERS.notify_all();
                 }
             }
         }

@@ -18,17 +18,10 @@ use ax_mm::{
 };
 
 fn request() -> PageRequest {
-    PageRequest {
-        count: NonZeroUsize::new(1).unwrap(),
-        placement: Placement::Anywhere,
-        physical_alignment: 0x1000,
-        physical_alignment_offset: 0,
-        virtual_alignment: 0x1000,
-        physical_boundary: None,
-        layout: PageLayout::Contiguous,
-        usage: UsageKind::Dma,
-        reclaim: ax_alloc::ReclaimPolicy::OnFailure,
-    }
+    PageRequest::contiguous(NonZeroUsize::new(1).unwrap(), UsageKind::Dma)
+        .with_physical_alignment(0x1000)
+        .with_virtual_alignment(0x1000)
+        .with_reclaim(ax_alloc::ReclaimPolicy::OnFailure)
 }
 
 /// Answers every request with its own distinct refusal, so the test can tell which

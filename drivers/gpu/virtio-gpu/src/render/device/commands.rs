@@ -12,8 +12,8 @@ use super::{
 use crate::{
     Error, GpuBox, ResourceCreate3d, ResourceCreateBlob,
     render::{
-        Backing, BlobDescriptor, BufferDescriptor, BufferHandle, CapsetInfo, Completion,
-        CompletionStatus, ContextHandle, DriverGeneric, GpuCapabilities, GpuError, GpuIdentity,
+        BlobDescriptor, BufferDescriptor, BufferHandle, CapsetInfo, Completion, CompletionStatus,
+        ContextHandle, DmaAttachment, DriverGeneric, GpuCapabilities, GpuError, GpuIdentity,
         GpuIrqEndpoint, HostMemoryRegion, PixelFormat, RenderDevice, Resource3d, Transfer3d,
         VirtGpuRender,
     },
@@ -43,7 +43,7 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
     fn create_buffer(
         &mut self,
         desc: BufferDescriptor,
-        backing: Arc<dyn Backing>,
+        backing: Arc<DmaAttachment>,
     ) -> Result<BufferHandle, GpuError> {
         self.ensure_ready()?;
         let BufferDescriptor::Image2d {
@@ -64,7 +64,6 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
         let size = desc.required_len().ok_or(GpuError::InvalidArgument)?;
         let entries = self.validate_backing(backing.as_ref(), size)?;
         let device_format = scanout_format(format).ok_or(GpuError::Unsupported)?;
-        backing.sync_for_device(0..size)?;
         let (id, handle) = self.alloc_resource()?;
         if let Err(error) = self
             .raw
@@ -93,7 +92,7 @@ impl<T: Transport + Send + 'static> RenderDevice for VirtIoGpuDevice<T> {
         Ok(handle)
     }
 
-    fn buffer_backing(&self, buffer: BufferHandle) -> Result<Option<Arc<dyn Backing>>, GpuError> {
+    fn buffer_backing(&self, buffer: BufferHandle) -> Result<Option<Arc<DmaAttachment>>, GpuError> {
         self.resource_id(buffer)?;
         self.resources
             .get(&buffer.id().get())
@@ -244,7 +243,7 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
     fn create_resource_3d(
         &mut self,
         desc: Resource3d,
-        backing: Option<Arc<dyn Backing>>,
+        backing: Option<Arc<DmaAttachment>>,
     ) -> Result<BufferHandle, GpuError> {
         self.ensure_ready()?;
         if !self.raw.has_virgl() {
@@ -295,7 +294,7 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
         &mut self,
         context: Option<ContextHandle>,
         desc: BlobDescriptor,
-        backing: Option<Arc<dyn Backing>>,
+        backing: Option<Arc<DmaAttachment>>,
         initial_commands: &[u8],
     ) -> Result<BufferHandle, GpuError> {
         self.ensure_ready()?;
@@ -339,9 +338,6 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
             self.raw
                 .submit_3d(ctx_id, initial_commands)
                 .map_err(map_error)?;
-        }
-        if let Some(backing) = &backing {
-            backing.sync_for_device(0..size)?;
         }
         let (id, handle) = self.alloc_resource()?;
         self.resources.insert(
@@ -438,9 +434,6 @@ impl<T: Transport> VirtGpuRender for VirtIoGpuDevice<T> {
     fn transfer_to_host(&mut self, transfer: Transfer3d) -> Result<Completion, GpuError> {
         self.ensure_ready()?;
         let command = self.transfer_command(transfer)?;
-        if let Some(backing) = &self.resources[&transfer.resource.id().get()].backing {
-            backing.sync_for_device(0..backing.len())?;
-        }
         self.raw.transfer_to_host_3d(command).map_err(map_error)?;
         // Fire-and-forget, exactly like Linux `virtio_gpu_cmd_transfer_to_host_3d`
         // (this direction carries no fence): there is no completion token, and

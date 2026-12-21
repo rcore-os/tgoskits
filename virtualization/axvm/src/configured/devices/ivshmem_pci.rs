@@ -341,14 +341,12 @@ impl DeviceModel for IvshmemPciModel {
                     operation: "build ivshmem PCI endpoint",
                     detail: error.to_string(),
                 })?;
-        // BAR2 maps directly into the guest stage-2, so this endpoint needs
-        // the VM's update port.
         let stage2_remap =
             context
                 .stage2_remap()
                 .ok_or_else(|| DeviceManagerError::InvalidConfig {
                     operation: "build ivshmem PCI endpoint",
-                    detail: "no stage-2 update port was injected into this VM".into(),
+                    detail: "no stage-2 intent sink was injected into this VM".into(),
                 })?;
         let msi = context.msi(MSI_RESOURCE_SLOT)?;
         let registers = Arc::new(Mutex::new(IvshmemRegisters::new()));
@@ -411,14 +409,12 @@ struct IvshmemPciFunction {
 /// decoding enabled: firmware enumerates BARs with decoding off and sets
 /// `Command.MemorySpace` afterwards, and a guest may clear that bit again to
 /// quiesce the device. The manager therefore records the last derived plan
-/// together with the gate state and reconciles the guest stage-2 only when both
-/// agree.
+/// together with the gate state and submits the complete target view to the
+/// control owner.
 ///
-/// `transition` orders complete plan replacements, gate transitions and final
-/// revocation. The stage-2 port is a leaf service for this lock: it performs
-/// page-table work and never calls back into the endpoint, binding lifecycle,
-/// or root. Holding the transition gate across that call therefore cannot form
-/// a callback cycle or retain a blocking host lock.
+/// `transition` orders complete plan replacements and gate transitions. The
+/// stage-2 port receives intent only; page-table work is performed by the
+/// control owner after vCPU confirmation.
 struct DirectPlanManager {
     owner: DeviceNodeId,
     stage2_remap: Arc<dyn Stage2Remap>,
@@ -478,7 +474,7 @@ impl DirectPlanManager {
         let bound_gpa = new_plan.bar2_gpa();
         let _transition = self.transition.lock_irqsave();
         self.ensure_online()?;
-        self.reconcile(Some(new_plan), None)?;
+        self.record_target(Some(new_plan), None)?;
         let mut state = self.state.lock_irqsave();
         state.latest_revision = Some(PciBarRevision::initial());
         state.bound_gpa = Some(bound_gpa);
@@ -501,7 +497,7 @@ impl DirectPlanManager {
         {
             return Ok(());
         }
-        self.reconcile(Some(new_plan), None)?;
+        self.record_target(Some(new_plan), None)?;
         self.state.lock_irqsave().latest_revision = Some(revision);
         Ok(())
     }
@@ -516,7 +512,7 @@ impl DirectPlanManager {
     fn reset(&self, new_plan: IvshmemDirectPlan, command: PciCommandState) -> DeviceResult {
         let _transition = self.transition.lock_irqsave();
         self.ensure_online()?;
-        self.reconcile(Some(new_plan), Some(command.memory_space_enable()))?;
+        self.record_target(Some(new_plan), Some(command.memory_space_enable()))?;
         self.state.lock_irqsave().latest_command_revision = Some(command.revision());
         Ok(())
     }
@@ -537,17 +533,17 @@ impl DirectPlanManager {
         {
             return Ok(());
         }
-        self.reconcile(None, Some(memory_space_enabled))?;
+        self.record_target(None, Some(memory_space_enabled))?;
         self.state.lock_irqsave().latest_command_revision = Some(revision);
         Ok(())
     }
 
-    /// Reconciles the guest stage-2 with the recorded plan and gate.
+    /// Records the target mapping view and gate for the control transaction.
     ///
     /// Runs with `transition` held. `next_plan` replaces the recorded plan; the
     /// ranges of the previously installed plan are revoked in the same update,
     /// so a relocation never exposes a window with no mapping.
-    fn reconcile(
+    fn record_target(
         &self,
         next_plan: Option<IvshmemDirectPlan>,
         next_gate: Option<bool>,
@@ -572,9 +568,11 @@ impl DirectPlanManager {
             if plan.is_some() {
                 self.ensure_online()?;
             }
-            self.stage2_remap.replace_ivshmem(&self.owner, plan)?;
+            self.stage2_remap
+                .submit_target(&self.owner, plan.as_ref())?;
         }
-        // Publish the gate and plan together only after stage-2 accepted both.
+        // Publish the gate and plan together. The control owner consumes the
+        // resulting `PciDirectChange` and installs it in the candidate root.
         let mut state = self.state.lock_irqsave();
         state.memory_space_enabled = enabled;
         if let Some(plan) = next_plan {
@@ -592,7 +590,7 @@ impl DirectPlanManager {
     fn close(&self) -> DeviceResult {
         let _transition = self.transition.lock_irqsave();
         self.online.store(false, Ordering::Release);
-        self.reconcile(None, Some(false))?;
+        self.record_target(None, Some(false))?;
         self.state.lock_irqsave().plan = None;
         Ok(())
     }
@@ -1325,7 +1323,7 @@ mod tests {
         /// plan-manager unit test drives the gate directly.
         fn open_memory_space_for_test(&self) {
             let _transition = self.transition.lock_irqsave();
-            self.reconcile(None, Some(true)).unwrap();
+            self.record_target(None, Some(true)).unwrap();
         }
     }
 
@@ -1453,18 +1451,18 @@ mod tests {
     }
 
     impl Stage2Remap for TestStage2Remap {
-        fn replace_ivshmem(
+        fn submit_target(
             &self,
             owner: &DeviceNodeId,
-            plan: Option<Arc<IvshmemDirectPlan>>,
+            plan: Option<&Arc<IvshmemDirectPlan>>,
         ) -> Result<(), DeviceError> {
-            let commit = plan.as_ref().map_or(&[][..], |plan| plan.mappings());
+            let commit = plan.map_or(&[][..], |plan| plan.mappings());
             self.updates.lock().unwrap().push(TestStage2Update {
                 commit: commit.to_vec(),
             });
             if self.fail_next_update.swap(false, Ordering::AcqRel) {
                 return Err(DeviceError::Backend {
-                    operation: "test stage-2 update",
+                    operation: "test stage-2 intent submission",
                     detail: "injected failure".into(),
                 });
             }
@@ -2218,8 +2216,6 @@ mod tests {
             };
             self.runtime.suspend_lifecycle_devices().unwrap();
             let pending = self.runtime.prepare_pci_write(write).unwrap();
-            let (owner, plan) = pending.mapping();
-            self.stage2.replace_ivshmem(owner, plan.cloned()).unwrap();
             pending.commit().unwrap();
             self.runtime.resume_lifecycle_devices().unwrap();
         }

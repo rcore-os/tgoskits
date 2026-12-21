@@ -2,6 +2,8 @@
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //! Owned DMA fences, timeline chains and completion callbacks.
 
+use ax_task::sync::WaitQueue;
+
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
@@ -228,6 +230,9 @@ pub enum SubmittedPoint {
 struct FenceWaiter {
     callback: UnsafeCell<DmaFenceCb>,
     woken: AtomicBool,
+    /// Callback waiters own their wake source; signaling one fence never
+    /// broadcasts to unrelated DRM operations.
+    waiters: WaitQueue,
 }
 
 // SAFETY: the callback list is protected by the owning fence lock; the wake
@@ -258,6 +263,7 @@ impl FenceCallbackRegistration {
                 func: None,
             }),
             woken: AtomicBool::new(false),
+            waiters: WaitQueue::new(),
         })
         .map_err(|_| -ENOMEM)?;
         let callback_owner = Arc::into_raw(Arc::clone(&waiter));
@@ -314,7 +320,7 @@ unsafe extern "C" fn fence_waiter_callback(_fence: *mut DmaFence, callback: *mut
     // retains exactly one Arc reference for this callback invocation.
     let waiter = unsafe { Arc::from_raw(callback.cast::<FenceWaiter>()) };
     waiter.woken.store(true, Ordering::Release);
-    crate::compat::drm::runtime::wait::wake_all();
+    waiter.waiters.notify_all();
 }
 
 pub fn resolve_point(head: Option<FenceRef>, point: u64) -> Option<SubmittedPoint> {
@@ -637,10 +643,8 @@ mod tests {
             let inline_lock = ptr::addr_of_mut!((*fence).lock.inline_lock);
             let selected_lock = crate::compat::drm::sync::dma_fence::dma_fence_spinlock(fence);
             assert_eq!(selected_lock, inline_lock);
-            let lock_word = core::sync::atomic::AtomicU32::from_ptr(selected_lock.cast::<u32>());
-            assert_eq!(
-                lock_word.load(Ordering::Acquire),
-                0,
+            assert!(
+                !selected_lock.is_locked(),
                 "inline lock storage must contain the native unlocked value"
             );
         }

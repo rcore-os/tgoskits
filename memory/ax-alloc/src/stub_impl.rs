@@ -29,6 +29,7 @@ pub type DefaultByteAllocator = ();
 /// The global allocator stub when no backend is enabled.
 pub struct GlobalAllocator {
     usages: RawSpinLock<Usages>,
+    logical_usages: RawSpinLock<Usages>,
 }
 
 impl Default for GlobalAllocator {
@@ -42,6 +43,7 @@ impl GlobalAllocator {
     pub const fn new() -> Self {
         Self {
             usages: RawSpinLock::new(Usages::new()),
+            logical_usages: RawSpinLock::new(Usages::new()),
         }
     }
 
@@ -111,6 +113,21 @@ impl GlobalAllocator {
     /// Returns usage statistics.
     pub fn usages(&self) -> Usages {
         *self.usages.lock_irqsave()
+    }
+
+    /// Records logical bytes owned by a caller without changing physical occupancy.
+    pub fn account_logical(&self, usage: UsageKind, bytes: usize) {
+        self.logical_usages.lock_irqsave().alloc(usage, bytes);
+    }
+
+    /// Returns logical bytes previously recorded for a caller.
+    pub fn release_logical(&self, usage: UsageKind, bytes: usize) {
+        self.logical_usages.lock_irqsave().dealloc(usage, bytes);
+    }
+
+    /// Returns logical usage separately from physical allocator occupancy.
+    pub fn logical_usages(&self) -> Usages {
+        *self.logical_usages.lock_irqsave()
     }
 }
 

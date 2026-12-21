@@ -1,13 +1,13 @@
 //! VirtIO GPU resources, rendering, and protocol completion.
 //!
 //! A single [`VirtIoGpuDevice`] owns the transport, contexts and resource
-//! mappings. Callers can share DMA memory through [`Backing`]; the device
+//! mappings. Callers can share DMA memory through [`DmaAttachment`]; the device
 //! retains it until it has confirmed that hardware can no longer use it.
 
 mod device;
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
-use core::{num::NonZeroU64, ops::Range};
+use core::num::NonZeroU64;
 
 pub(crate) use device::TeardownStep;
 pub use device::{
@@ -16,39 +16,74 @@ pub use device::{
 pub use dma_api::{DeviceDma, DmaAddr, DmaDomainId, DmaMapping, DmaSegment};
 pub use rdif_base::DriverGeneric;
 
-/// A device-visible allocation whose lifetime is shared with the caller.
+/// A device-visible mapping and the segments admitted for this exact GPU owner.
 ///
-/// # Safety
-///
-/// The segments must cover `len()` bytes in order, remain mapped in
-/// `domain_id()` for this object's lifetime, and retain stable addresses.
-/// No segment may be freed or remapped while a GPU or display device can read
-/// it. Implementations must not create overlapping mutable CPU slices and
-/// must honor the caller's exclusion of device writes. The sync calls transfer
-/// cache ownership for the requested byte range; coherent memory may
-/// implement them as no-ops. The driver must reject a backing from another DMA
-/// domain or one too short for the requested resource.
-pub unsafe trait Backing: Send + Sync {
-    /// Returns the total allocation length in bytes covered by `segments`.
-    fn len(&self) -> usize;
-    /// Returns `true` when the allocation has zero length.
-    fn is_empty(&self) -> bool {
-        self.len() == 0
+/// The mapping is retained as the access proof; segments are copied only as
+/// the immutable device view used by the owner that created the mapping.
+#[derive(Clone)]
+pub struct DmaAttachment {
+    mapping: Option<DmaMapping>,
+    segments: Arc<[DmaSegment]>,
+    len: usize,
+    domain: DmaDomainId,
+}
+
+impl DmaAttachment {
+    /// Builds an attachment from a mapping and the segments returned by its
+    /// owner-specific attachment provider.
+    ///
+    /// # Safety
+    /// `segments` must be the exact segments of `mapping`'s provider and must
+    /// remain valid for the mapping lifetime.
+    pub unsafe fn from_mapping(mapping: DmaMapping, segments: Vec<DmaSegment>) -> Self {
+        let len = mapping.len().get();
+        let domain = mapping.info().domain();
+        Self {
+            mapping: Some(mapping),
+            segments: segments.into(),
+            len,
+            domain,
+        }
     }
-    /// Returns the DMA domain in which this allocation's device addresses are valid.
-    fn domain_id(&self) -> DmaDomainId;
-    /// Returns contiguous DMA segments covering this allocation in byte order.
-    fn segments(&self) -> &[DmaSegment];
-    /// Makes CPU writes in `range` visible to the device before device access.
-    ///
-    /// Coherent allocations may implement this as a no-op. Backends reject a
-    /// range that does not fit the allocation or a synchronization failure.
-    fn sync_for_device(&self, range: Range<usize>) -> Result<(), GpuError>;
-    /// Makes device writes in `range` visible to the CPU before CPU access.
-    ///
-    /// Coherent allocations may implement this as a no-op. Backends reject a
-    /// range that does not fit the allocation or a synchronization failure.
-    fn sync_for_cpu(&self, range: Range<usize>) -> Result<(), GpuError>;
+
+    #[cfg(test)]
+    pub(crate) fn from_test_segments(
+        len: usize,
+        domain: DmaDomainId,
+        segments: Vec<DmaSegment>,
+    ) -> Self {
+        Self {
+            mapping: None,
+            segments: segments.into(),
+            len,
+            domain,
+        }
+    }
+
+    /// Length in bytes of the attached buffer.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Always reports `false`: an attachment describes a non-empty buffer.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// DMA domain that produced the attached segments.
+    pub fn domain_id(&self) -> DmaDomainId {
+        self.domain
+    }
+
+    /// Device-visible segments of the attachment, in logical byte order.
+    pub fn segments(&self) -> &[DmaSegment] {
+        &self.segments
+    }
+
+    /// Mapping held by the attachment, when it was built from one.
+    pub fn mapping(&self) -> Option<&DmaMapping> {
+        self.mapping.as_ref()
+    }
 }
 
 /// Packed scanout pixel formats understood by GPU and display adapters.
@@ -232,7 +267,7 @@ pub trait GpuIrqEndpoint: Send + Sync {
 /// Device capabilities and DMA domain advertised by a GPU backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuCapabilities {
-    /// DMA domain required for [`Backing`] objects passed to this device.
+    /// DMA domain required for [`DmaAttachment`] objects passed to this device.
     pub dma_domain: DmaDomainId,
     /// Whether the device supports 2D image buffers.
     pub supports_image_2d: bool,
@@ -368,12 +403,12 @@ pub trait RenderDevice: DriverGeneric {
     fn create_buffer(
         &mut self,
         desc: BufferDescriptor,
-        backing: Arc<dyn Backing>,
+        backing: Arc<DmaAttachment>,
     ) -> Result<BufferHandle, GpuError>;
 
     /// Obtain a shared reference for CPU mapping or an OS-owned handle.
     /// Host-only resources return `None`; unknown handles return an error.
-    fn buffer_backing(&self, buffer: BufferHandle) -> Result<Option<Arc<dyn Backing>>, GpuError>;
+    fn buffer_backing(&self, buffer: BufferHandle) -> Result<Option<Arc<DmaAttachment>>, GpuError>;
 
     /// Transfer the resource and any BAR slot to the device worker. Rejection
     /// returns the unmodified request for retry. Acceptance closes the handle.
@@ -531,7 +566,7 @@ pub trait VirtGpuRender {
     fn create_resource_3d(
         &mut self,
         desc: Resource3d,
-        backing: Option<Arc<dyn Backing>>,
+        backing: Option<Arc<DmaAttachment>>,
     ) -> Result<BufferHandle, GpuError>;
     /// Creates a blob resource in `context`, optionally attaching `backing`.
     ///
@@ -542,7 +577,7 @@ pub trait VirtGpuRender {
         &mut self,
         context: Option<ContextHandle>,
         desc: BlobDescriptor,
-        backing: Option<Arc<dyn Backing>>,
+        backing: Option<Arc<DmaAttachment>>,
         initial_commands: &[u8],
     ) -> Result<BufferHandle, GpuError>;
     /// Attaches `resource` to `context` for use by that context's commands.

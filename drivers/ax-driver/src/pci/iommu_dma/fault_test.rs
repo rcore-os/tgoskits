@@ -84,9 +84,11 @@ fn page_free_at(physical: u64) -> Result<bool, &'static str> {
 
 /// Places one fresh page under `placement`.
 fn place_one_page(placement: Placement) -> Result<OwnedPages, AllocError> {
-    global_allocator().allocate_pages(PageRequest {
-        placement,
-        ..PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Global)
+    global_allocator().allocate_pages(match placement {
+        Placement::Anywhere => PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Global),
+        Placement::Within(range) => {
+            PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Global).within(range)
+        }
     })
 }
 

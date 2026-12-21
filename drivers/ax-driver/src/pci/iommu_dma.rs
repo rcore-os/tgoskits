@@ -804,11 +804,9 @@ impl Drop for MsiMapping {
 fn page_request(extent: Extent) -> PageRequest {
     let count = NonZeroUsize::new(extent.mapped_len / PAGE_SIZE)
         .expect("a mapped extent covers at least one whole page");
-    PageRequest {
-        physical_alignment: extent.align,
-        virtual_alignment: extent.align,
-        ..PageRequest::contiguous(count, UsageKind::Dma)
-    }
+    PageRequest::contiguous(count, UsageKind::Dma)
+        .with_physical_alignment(extent.align)
+        .with_virtual_alignment(extent.align)
 }
 
 /// Requests one contiguous cacheable run owned by the page allocator.

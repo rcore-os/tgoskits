@@ -133,8 +133,6 @@ pub struct DrmModeConfig {
     pub helper_private: *mut DrmModeConfigHelperFuncs,
 }
 
-const _: () = assert!(size_of::<DrmModesetLock>() == 48);
 
-const _: () = assert!(size_of::<Spinlock>() == 4);
 
 const _: () = assert!(size_of::<ListHead>() == 16);

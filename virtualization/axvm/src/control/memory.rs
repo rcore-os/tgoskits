@@ -11,11 +11,11 @@ use crate::{
     arch::current::{ArchNestedPageTable, CurrentArch},
     architecture::ArchOps,
     guest_memory::{
-        CommittedRam, DecodeMemory, GuestRange, MemoryRevision, MemoryUpdate, OwnedRamGrant,
+        CommittedMappings, DecodeMemory, GuestRange, MemoryRevision, MemoryUpdate, OwnedRamGrant,
         OwnedRamUpdate,
     },
     runtime::vcpus::VcpuCommand,
-    vm::stage2::{AxStage2Remap, FrozenBars},
+    vm::stage2::{AxStage2Remap, Stage2Transaction},
 };
 
 /// Installation may have reached only some owners when it fails. This value
@@ -24,7 +24,7 @@ pub(super) struct PreparedMemoryUpdate {
     space: AddrSpace<ArchNestedPageTable>,
     decode: Arc<DecodeMemory>,
     root: NestedPagingConfig,
-    owner: CommittedRam,
+    owner: CommittedMappings,
     // A partially installed root can outlive the update gate after failure.
     _bars: Vec<Arc<axdevice::IvshmemDirectPlan>>,
 }
@@ -34,7 +34,7 @@ impl Owner {
         &self,
         update: Option<&MemoryUpdate>,
         expected: MemoryRevision,
-        bars: &FrozenBars,
+        bars: &Stage2Transaction,
     ) -> AxVmResult<PreparedMemoryUpdate> {
         let run = self
             .run
@@ -63,6 +63,7 @@ impl Owner {
             Some(update) => committed.commit(update, revision)?,
             None => committed.with_revision(revision),
         };
+        let owner = owner.with_bars(bars.candidate.clone());
         let resources = &self.vm.resources;
         if let Some(MemoryUpdate::Map(lease)) = update
             && resources.host_access.as_ref().is_some_and(|access| {
@@ -91,7 +92,7 @@ impl Owner {
         // The live table is evidence only. Build both the expected and the
         // replacement views exclusively from retained owners.
         let mut expected = devices.clone();
-        for plan in bars.plans.values() {
+        for plan in bars.base.values() {
             expected.extend(plan.mappings().iter().map(AxStage2Remap::translation));
         }
         for plan in bars.candidate.values() {
@@ -191,7 +192,8 @@ impl Owner {
                 .devices()
                 .prepare_pci_write(write)
                 .map_err(|error| AxVmError::device("prepare PCI configuration", error))?;
-            let mut bars = self.vm.resources.stage2_remap.freeze()?;
+            let base = run.committed.bars().clone();
+            let mut bars = self.vm.resources.stage2_remap.freeze(&base)?;
             if !bars.stage(pending)? {
                 // A BAR write with decoding disabled changes only the recorded
                 // address. The live root and RAM revision remain valid.
@@ -226,7 +228,14 @@ impl Owner {
         {
             return Err(blocker.into_error("update guest memory"));
         }
-        let bars = self.vm.resources.stage2_remap.freeze()?;
+        let base = self
+            .run
+            .as_ref()
+            .expect("memory transaction run")
+            .committed
+            .bars()
+            .clone();
+        let bars = self.vm.resources.stage2_remap.freeze(&base)?;
         let prepared = self.prepare_memory_update(Some(&update), expected, &bars)?;
         self.run
             .as_mut()
@@ -246,7 +255,7 @@ impl Owner {
         &mut self,
         operation: OperationId,
         prepared: PreparedMemoryUpdate,
-        mut bars: FrozenBars,
+        mut bars: Stage2Transaction,
     ) -> AxVmResult<MemoryRevision> {
         let was_ready = self.state == VmStatus::Ready;
         let was_running = self.state == VmStatus::Running;
@@ -343,6 +352,10 @@ impl Owner {
             self.vm.resources.nested_paging = prepared.root;
             let old_owner = std::mem::replace(&mut run.committed, prepared.owner);
             let old_decode = std::mem::replace(&mut run.decode, prepared.decode);
+            self.vm
+                .resources
+                .stage2_remap
+                .publish_committed(&run.committed);
             // All owners use the new root and every enabled host CPU retired its
             // old translations. The old decode views retired with owner acks.
             drop((old_space, old_owner, old_decode));

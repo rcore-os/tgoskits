@@ -14,8 +14,7 @@ use core::{
 };
 
 use ax_alloc::{
-    AllocError, OwnedPages, PageLayout, PageRequest, PageSegment, PhysicalBoundary, Placement,
-    UsageKind, global_allocator,
+    AllocError, OwnedPages, PageRequest, PageSegment, PhysicalBoundary, UsageKind, global_allocator,
 };
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange};
 use dma_api::{DirectCandidate, DirectWindows, DmaAddr, DmaConstraints, DmaError, DmaPhysAddr};
@@ -265,23 +264,23 @@ impl<'a> DirectPagePlan<'a> {
             }),
             None => None,
         };
-        Some(PageRequest {
-            count: NonZeroUsize::new(self.layout.size().div_ceil(PAGE_SIZE_4K))?,
-            // Half open and never widened: the rounded block has to lie completely
-            // inside this candidate, so the page padding around the effective
-            // transfer stays inside the window as well.
-            placement: Placement::Within(PhysAddrRange::new(
-                PhysAddr::from_usize(physical_start),
-                PhysAddr::from_usize(physical_end),
-            )),
-            physical_alignment,
-            physical_alignment_offset: align_offset,
-            virtual_alignment: self.layout.align().max(PAGE_SIZE_4K),
-            physical_boundary: boundary,
-            layout: PageLayout::Contiguous,
-            usage: UsageKind::Dma,
-            reclaim: ax_alloc::ReclaimPolicy::OnFailure,
-        })
+        // Half open and never widened: the rounded block has to lie completely
+        // inside this candidate, so the page padding stays inside the window.
+        let mut request = PageRequest::contiguous(
+            NonZeroUsize::new(self.layout.size().div_ceil(PAGE_SIZE_4K))?,
+            UsageKind::Dma,
+        )
+        .within(PhysAddrRange::new(
+            PhysAddr::from_usize(physical_start),
+            PhysAddr::from_usize(physical_end),
+        ))
+        .with_physical_alignment_offset(physical_alignment, align_offset)
+        .with_virtual_alignment(self.layout.align().max(PAGE_SIZE_4K))
+        .with_reclaim(ax_alloc::ReclaimPolicy::OnFailure);
+        if let Some(boundary) = boundary {
+            request = request.with_physical_boundary(boundary);
+        }
+        Some(request)
     }
 }
 

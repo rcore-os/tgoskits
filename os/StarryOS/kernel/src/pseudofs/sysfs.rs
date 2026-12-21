@@ -100,7 +100,11 @@ const EVDEV_MINOR_BASE: u32 = 64;
 const EVDEV_TAGS: &[&str] = &["ID_INPUT", "ID_INPUT_KEYBOARD", "ID_INPUT_MOUSE"];
 
 fn gpu_identity() -> Option<GpuIdentity> {
-    ax_graphics::identity()
+    let id = ax_graphics::default_render_id()?;
+    ax_graphics::registered_gpu_devices()
+        .into_iter()
+        .find(|(device, _)| *device == id)
+        .map(|(_, identity)| identity)
 }
 
 fn gpu_present() -> bool {

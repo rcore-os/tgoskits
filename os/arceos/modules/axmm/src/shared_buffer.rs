@@ -30,8 +30,8 @@ use ax_hal::mem::{DCacheOp, dcache_range};
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
 use ax_sync::RawSpinLock;
 use dma_api::{
-    CpuMemoryType, DeviceDma, DmaAccessError, DmaCoherency, DmaDirection, DmaError,
-    DmaMemoryAccess, DmaPhysAddr, DmaSegment, DmaSharedMappingBacking,
+    CpuAccessModel, CpuMemoryType, DeviceDma, DmaAccessError, DmaCoherency, DmaDirection, DmaError,
+    DmaMapping, DmaMappingBacking, DmaMemoryAccess, DmaPhysAddr, DmaSegment,
 };
 
 use crate::{MmError, MmResult, NonCacheableAllocation};
@@ -473,36 +473,63 @@ impl SharedBuffer {
     /// [`DmaAccessError::TooManySegments`] reports a scattered allocation that
     /// exceeds the device limit, and [`DmaAccessError::LengthOverflow`] an
     /// unrepresentable logical range.
+    /// Attaches the buffer to one exact device capability.
+    pub fn attach(
+        self: &Arc<Self>,
+        dma: &DeviceDma,
+        direction: DmaDirection,
+    ) -> Result<DmaMapping, DmaAccessError> {
+        self.attach_with_owner(dma, direction, ())
+    }
+
+    /// Attaches the buffer while retaining an exporter, quota, or retirement
+    /// guard in the same owner-bearing mapping.
+    pub fn attach_with_owner<T: Send + Sync + 'static>(
+        self: &Arc<Self>,
+        dma: &DeviceDma,
+        direction: DmaDirection,
+        exporter: T,
+    ) -> Result<DmaMapping, DmaAccessError> {
+        let backing = self.make_attachment(dma, direction, exporter)?;
+        // SAFETY: `make_attachment` translated every segment through `dma` and
+        // the provider reports that exact capability and retains this owner.
+        unsafe { DmaMapping::from_backing(dma, backing) }
+    }
+
+    /// Builds the provider used by the legacy pool-based caller. New consumers
+    /// should use [`Self::attach`] so the owner and mapping are created together.
     pub fn direct_attachment(
         self: &Arc<Self>,
         dma: &DeviceDma,
         direction: DmaDirection,
-    ) -> Result<Box<dyn DmaSharedMappingBacking>, DmaAccessError> {
-        self.direct_attachment_with_owner(dma, direction, ())
+    ) -> Result<Box<dyn DmaMappingBacking>, DmaAccessError> {
+        self.make_attachment(dma, direction, ())
     }
 
-    /// Retain an exporter (including any quota or retirement guard) until
-    /// the device and pool have dropped the attachment's buffer reference.
+    /// Legacy compatibility helper retaining the exporter in the provider.
     pub fn direct_attachment_with_owner<T: Send + Sync + 'static>(
         self: &Arc<Self>,
         dma: &DeviceDma,
         direction: DmaDirection,
         exporter: T,
-    ) -> Result<Box<dyn DmaSharedMappingBacking>, DmaAccessError> {
-        // Asking the binding to plan this exact range makes it state its own
-        // effective limits. Nothing is allocated, translated or published here.
+    ) -> Result<Box<dyn DmaMappingBacking>, DmaAccessError> {
+        self.make_attachment(dma, direction, exporter)
+    }
+
+    fn make_attachment<T: Send + Sync + 'static>(
+        self: &Arc<Self>,
+        dma: &DeviceDma,
+        direction: DmaDirection,
+        exporter: T,
+    ) -> Result<Box<dyn DmaMappingBacking>, DmaAccessError> {
         let (_, constraints) = dma.direct_placement(self.len)?;
-        // Only write-back bytes own cache lines that have to change ownership at
-        // every device request. A non-cacheable run has none, so the missing
-        // backend is not a limitation for it.
         if self.needs_maintenance()
             && dma.info().coherency() == DmaCoherency::NonCoherent
             && !ax_hal::mem::has_dma_cache_maintenance()
         {
-            // `DmaAccessError` has no variant for a missing platform capability,
-            // so the refusal is reported as a failed attachment: none could be
-            // established for this device.
-            return Err(DmaError::MappingFailed.into());
+            return Err(DmaAccessError::Unsupported(
+                "write-back DMA cache maintenance is unavailable",
+            ));
         }
         let segments = self.direct_segments(dma)?;
         if let Some(max) = constraints.max_segments
@@ -513,7 +540,7 @@ impl SharedBuffer {
                 max: max.get(),
             });
         }
-        let attachment: Box<dyn DmaSharedMappingBacking> = Box::try_new(DirectAttachment {
+        let attachment: Box<dyn DmaMappingBacking> = Box::try_new(DirectAttachment {
             owner: Arc::clone(self),
             _exporter: exporter,
             device: dma.clone(),
@@ -712,6 +739,15 @@ fn refusal_error(owner: NonCacheableAllocation, refusal: MmError) -> MmError {
     }
 }
 
+/// CPU cache synchronization phase for a shared DMA mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuSyncPhase {
+    /// Publish CPU writes before a device request.
+    Start,
+    /// Reclaim CPU visibility after the request completed.
+    End,
+}
+
 /// One device view of a [`SharedBuffer`]'s logical bytes.
 ///
 /// It owns nothing of its own: the pages stay with the owner it retains, the
@@ -730,15 +766,21 @@ impl SharedBuffer {
     /// Synchronize persistent CPU mappings without borrowing their contents.
     /// This is not a lock. The caller must order the handoff against device
     /// completion and concurrent writers using the exporter's fence protocol.
-    pub fn sync_cpu_mapping(&self, end: bool) {
-        if ax_hal::mem::has_dma_cache_maintenance() {
-            // Preserve dirty bytes in partially modified cache lines. An
-            // exporter must never discard CPU writes on a repeated START.
-            self.maintain(if end {
-                DCacheOp::Clean
-            } else {
-                DCacheOp::CleanInvalidate
-            });
+    /// CPU ownership transition for a persistent mapping.
+    ///
+    /// This is a cache phase, not an exclusive lock or completion fence. The
+    /// caller must validate the ABI direction and order it with the device
+    /// fence before invoking it.
+    pub fn sync_cpu_mapping(&self, phase: CpuSyncPhase, direction: DmaDirection) {
+        if !self.needs_maintenance() || !ax_hal::mem::has_dma_cache_maintenance() {
+            return;
+        }
+        match (phase, direction) {
+            (CpuSyncPhase::Start, _) => self.maintain(DCacheOp::Clean),
+            (CpuSyncPhase::End, DmaDirection::ToDevice) => {}
+            (CpuSyncPhase::End, DmaDirection::FromDevice | DmaDirection::Bidirectional) => {
+                self.maintain(DCacheOp::Invalidate)
+            }
         }
     }
 
@@ -785,13 +827,17 @@ impl SharedBuffer {
 // ordering to the caller; a barrier never stands in for maintenance and no second
 // alias is created to fake one. The gate is the single one the owner publishes,
 // and no Rust reference or slice over the bytes is created here.
-unsafe impl<T: Send + Sync + 'static> DmaSharedMappingBacking for DirectAttachment<T> {
+unsafe impl<T: Send + Sync + 'static> DmaMappingBacking for DirectAttachment<T> {
     fn device(&self) -> &DeviceDma {
         &self.device
     }
 
     fn cpu_memory_type(&self) -> CpuMemoryType {
         self.owner.cpu_memory_type()
+    }
+
+    fn access_model(&self) -> CpuAccessModel {
+        CpuAccessModel::SharedBytes
     }
 
     fn direction(&self) -> DmaDirection {

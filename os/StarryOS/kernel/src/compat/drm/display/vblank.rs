@@ -18,6 +18,13 @@
 // The Linux ports state the invariant of each C-ABI call once in the module
 // header, as the GT ports do; per-block SAFETY prose is not repeated.
 
+use alloc::string::String;
+
+use ax_task::{
+    sync::irq::{IrqWaitCell, IrqWorkerWaiter},
+    thread::current::current_thread_handle,
+};
+
 use core::{
     ffi::c_void,
     mem::{offset_of, size_of},
@@ -728,6 +735,39 @@ unsafe fn vblank_disable_fn(t: *mut Timer) -> bool {
     false
 }
 
+fn spawn_vblank_irq_worker(vblank: *mut DrmVblankCrtc) -> Result<(), i32> {
+    let address = vblank as usize;
+    let mut name = String::new();
+    name.try_reserve_exact(20).map_err(|_| -ENOMEM)?;
+    name.push_str("drm-vblank-irq");
+    crate::compat::drm::runtime::worker::spawn(
+        name,
+        alloc::boxed::Box::new(move || {
+            let vblank = address as *mut DrmVblankCrtc;
+            let owner = current_thread_handle().expect("vblank IRQ worker has a task owner");
+            let waiter = IrqWorkerWaiter::new(owner.into_wake_handle());
+            loop {
+                if unsafe { (*vblank).irq_worker_stop.load(Ordering::Acquire) } {
+                    break;
+                }
+                if unsafe { waiter.wait(&(*vblank).irq_event) }.is_err() {
+                    break;
+                }
+                if unsafe { (*vblank).irq_worker_stop.load(Ordering::Acquire) } {
+                    break;
+                }
+                // IRQ only published the cell; this task performs the
+                // task-context WaitQueue fanout.
+                unsafe { (*vblank).waiters.notify_all() };
+            }
+            unsafe {
+                (*vblank).irq_worker_active.store(false, Ordering::Release);
+                (*vblank).irq_worker_done.notify_all();
+            }
+        }),
+    )
+}
+
 /// Managed-release action for one vblank CRTC.
 // upstream: drm_vblank.c drm_vblank_init_release()
 /// # Safety
@@ -744,6 +784,11 @@ unsafe extern "C" fn drm_vblank_init_release(dev: *mut DrmDevice, ptr: *mut c_vo
                 && drm_core_check_feature(dev, DRIVER_MODESET),
         );
 
+        (*vblank).irq_worker_stop.store(true, Ordering::Release);
+        (*vblank).irq_event.notify();
+        (*vblank)
+            .irq_worker_done
+            .wait_until(|| !(*vblank).irq_worker_active.load(Ordering::Acquire));
         vblank_timer::drain(&raw mut (*vblank).vblank_timer);
         vblank_timer::drain(&raw mut (*vblank).disable_timer);
     }
@@ -780,6 +825,15 @@ pub unsafe extern "C" fn drm_vblank_init(dev: *mut DrmDevice, num_crtcs: u32) ->
             let vblank = drm_vblank_crtc(dev, i);
             (*vblank).dev = dev;
             (*vblank).pipe = i;
+            (*vblank).waiters = ax_task::sync::WaitQueue::new();
+            (*vblank).irq_event = IrqWaitCell::new();
+            (*vblank).irq_worker_stop.store(false, Ordering::Release);
+            (*vblank).irq_worker_active.store(true, Ordering::Release);
+            (*vblank).irq_worker_done = ax_task::sync::WaitQueue::new();
+            if let Err(error) = spawn_vblank_irq_worker(vblank) {
+                (*vblank).irq_worker_active.store(false, Ordering::Release);
+                return error;
+            }
             spin_lock_init_ptr(core::ptr::addr_of_mut!((*vblank).seqlock.lock));
             (*vblank).seqlock.seqcount.sequence = 0;
 
@@ -821,18 +875,25 @@ pub unsafe extern "C" fn drm_dev_has_vblank(dev: *const DrmDevice) -> bool {
 /// publishes its count before the waiter checks it. Shared wakeups are hints.
 fn wait_for_vblank(
     armed: &core::sync::atomic::AtomicBool,
+    waiters: &ax_task::sync::WaitQueue,
     timeout_ns: u64,
     ready: impl Fn() -> bool,
 ) -> bool {
-    crate::compat::drm::runtime::wait::wait_until_ready(Some(timeout_ns), &|| {
-        armed.swap(true, Ordering::AcqRel);
+    let condition = || {
+        armed.store(true, Ordering::Release);
         ready()
-    })
+    };
+    !waiters.wait_timeout_until(core::time::Duration::from_nanos(timeout_ns), condition)
 }
 
-fn notify_vblank(armed: &core::sync::atomic::AtomicBool) {
+fn notify_vblank(
+    armed: &core::sync::atomic::AtomicBool,
+    event: &IrqWaitCell,
+) {
     if armed.swap(false, Ordering::AcqRel) {
-        crate::compat::drm::runtime::wait::wake_all();
+        // This is safe in hard IRQ context: only the fixed worker registration
+        // is touched; task wait nodes are not traversed here.
+        event.notify();
     }
 }
 
@@ -842,7 +903,7 @@ pub(crate) unsafe fn wait_for_next_vblank(crtc: *mut DrmCrtc, last: u64) -> bool
     // SAFETY: The vblank reference retains the CRTC and its counter throughout the wait.
     unsafe {
         let vblank = drm_crtc_vblank_crtc(crtc);
-        wait_for_vblank(&(*vblank).wait_armed, 1_000_000_000, || {
+        wait_for_vblank(&(*vblank).wait_armed, &(*vblank).waiters, 1_000_000_000, || {
             drm_crtc_vblank_count(crtc) != last
         })
     }
@@ -1240,7 +1301,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_off(crtc: *mut DrmCrtc) {
             drm_vblank_disable_and_save(dev, pipe);
         }
 
-        notify_vblank(&(*vblank).wait_armed);
+        notify_vblank(&(*vblank).wait_armed, &(*vblank).irq_event);
 
         // Prevent subsequent drm_vblank_get() from re-enabling the vblank interrupt
         // by bumping the refcount.
@@ -1671,7 +1732,7 @@ pub unsafe extern "C" fn drm_wait_vblank_ioctl(
             if req_seq != seq {
                 // drm_dbg_core(...): dropped
                 let ready = || vblank_wait_ready(vblank, req_seq);
-                let completed = wait_for_vblank(&(*vblank).wait_armed, 3_000_000_000, || {
+                let completed = wait_for_vblank(&(*vblank).wait_armed, &(*vblank).waiters, 3_000_000_000, || {
                     ready() || crate::compat::drm::runtime::signal::signal_pending_current()
                 });
                 ret = if ready() {
@@ -1768,7 +1829,7 @@ pub unsafe extern "C" fn drm_handle_vblank(dev: *mut DrmDevice, pipe: u32) -> bo
         drm_update_vblank_count(dev, pipe, true);
         spin_unlock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
 
-        notify_vblank(&(*vblank).wait_armed);
+        notify_vblank(&(*vblank).wait_armed, &(*vblank).irq_event);
 
         // With instant-off, we defer disabling the interrupt until after we finish
         // processing the following vblank after all events have been signaled. The
@@ -2769,5 +2830,21 @@ mod tests {
             );
             assert_eq!(ret, -EBUSY);
         }
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+mod irq_wait_tests {
+    #[test]
+    fn vblank_irq_cell_coalesces_without_task_wait_nodes() {
+        let event = ax_task::sync::irq::IrqWaitCell::new();
+        assert_eq!(
+            event.notify(),
+            ax_task::sync::irq::IrqNotifyResult::Pending
+        );
+        assert_eq!(
+            event.notify(),
+            ax_task::sync::irq::IrqNotifyResult::Pending
+        );
     }
 }

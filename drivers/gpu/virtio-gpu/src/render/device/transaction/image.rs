@@ -1,12 +1,9 @@
 //! DMA-backed primary image import and upload lifetime.
 
-use alloc::{boxed::Box, collections::BTreeMap};
+use alloc::collections::BTreeMap;
 use core::num::NonZeroUsize;
 
-use dma_api::{
-    DmaAccessError, DmaAccessId, DmaAccessPool, DmaDirection, DmaError, DmaMapping,
-    DmaSharedMappingBacking,
-};
+use dma_api::{DmaAccessError, DmaAccessId, DmaAccessPool, DmaDirection, DmaError, DmaMapping};
 use rdif_display::transaction::{
     Completion, DisplayError, DisplayEvent, DisplayEventSink, DisplayImageId, ImageMapping,
     OperationId, Submission, SubmitError,
@@ -63,6 +60,22 @@ impl ImageJob {
 }
 
 impl<T: Transport + Send + 'static> VirtIoGpuDevice<T> {
+    /// Validates a mapping established for this exact display owner.
+    ///
+    /// # Safety
+    /// The mapping must retain its real storage and exporter ownership for
+    /// every display access; this method only checks the owner and direction.
+    pub unsafe fn import_display_mapping(
+        &self,
+        mapping: DmaMapping,
+    ) -> Result<DmaMapping, DisplayError> {
+        self.display_ready()?;
+        self.display_dma
+            .validate_mapping(&mapping, DmaDirection::ToDevice)
+            .map_err(map_access_error)?;
+        Ok(mapping)
+    }
+
     /// Allocates zeroed CPU-writable storage mapped for primary 2D uploads.
     ///
     /// Use the mapping with this owner's transactional display controller.
@@ -79,23 +92,6 @@ impl<T: Transport + Send + 'static> VirtIoGpuDevice<T> {
         self.display_dma
             .allocate_mapping(len, align, DmaDirection::ToDevice)
             .map_err(map_access_error)
-    }
-
-    /// Adopts byte storage for the same display generation without making
-    /// the guest pages visible to hardware until a leased upload.
-    ///
-    /// # Safety
-    /// The backing must establish device access for this exact owner with
-    /// matching attributes for all CPU mappings and no untracked DMA use.
-    pub unsafe fn import_shared_display_mapping(
-        &self,
-        backing: Box<dyn DmaSharedMappingBacking>,
-    ) -> Result<DmaMapping, DisplayError> {
-        self.display_ready()?;
-        let pool = &self.display_dma;
-        // SAFETY: the caller supplied the device and cache proof, and the
-        // pool checks direction, address ranges and its own lifetime.
-        unsafe { pool.import_shared_mapping(backing) }.map_err(map_access_error)
     }
 
     /// Makes an image view of a resource created on this device.

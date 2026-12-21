@@ -2,8 +2,6 @@
 #[cfg(any(not(test), axtest))]
 mod irq;
 #[cfg(any(not(test), axtest))]
-mod native_wait;
-#[cfg(any(not(test), axtest))]
 mod scheduler;
 #[cfg(any(not(test), axtest))]
 pub(crate) fn relax() {
@@ -17,10 +15,8 @@ pub(crate) fn relax() {
     }
 }
 
-/// Start the wake worker before any timer or fence can queue work.
+/// Start the DRM-owned timer and workqueue services.
 pub fn init() -> Result<(), i32> {
-    #[cfg(any(not(test), axtest))]
-    native_wait::init()?;
     crate::compat::drm::display::vblank_timer::init()?;
     crate::compat::drm::runtime::workqueue::init_workqueue_executor()
         .map_err(|_| -crate::compat::drm::runtime::config::EAGAIN)

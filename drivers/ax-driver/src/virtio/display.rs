@@ -9,7 +9,7 @@ use core::{
 };
 
 use ax_sync::RawSpinLock;
-use dma_api::{DmaCoherency, DmaMapping, DmaSharedMappingBacking};
+use dma_api::{DmaCoherency, DmaMapping};
 use rdif_display::transaction;
 use rdif_pcie::PciAddress;
 use rdrive::{PlatformDevice, probe::OnProbeError};
@@ -85,12 +85,12 @@ impl<T: Transport + Send + 'static> GraphicsOwner for VirtioGraphics<T> {
         self.device.allocate_display_mapping(len, align)
     }
 
-    unsafe fn import_shared_display_mapping(
+    unsafe fn import_display_mapping(
         &self,
-        backing: Box<dyn DmaSharedMappingBacking>,
+        backing: DmaMapping,
     ) -> Result<DmaMapping, transaction::DisplayError> {
         // SAFETY: the caller verified access by this same registered owner.
-        unsafe { self.device.import_shared_display_mapping(backing) }
+        unsafe { self.device.import_display_mapping(backing) }
     }
 
     fn request_native_display_stop(&mut self) {

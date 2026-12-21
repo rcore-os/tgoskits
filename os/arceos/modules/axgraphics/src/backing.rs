@@ -1,20 +1,20 @@
-//! CPU page ownership and the render device's view of those same bytes.
+//! CPU page ownership and the render device's owner-specific DMA attachment.
 
-use alloc::{boxed::Box, sync::Arc};
-use core::{num::NonZeroUsize, ops::Range};
+use alloc::{sync::Arc, vec::Vec};
+use core::num::NonZeroUsize;
 
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddrRange};
-use dma_api::{DeviceDma, DmaAccessError, DmaDirection, DmaError, DmaSharedMappingBacking};
+use dma_api::{DeviceDma, DmaAccessError, DmaDirection, DmaError, DmaMapping};
 use rdif_display::transaction::DisplayError;
-use virtio_gpu::render::{Backing, DmaDomainId, DmaSegment, GpuError};
+use virtio_gpu::render::{DmaAttachment, GpuError};
 
 use crate::SharedFramebuffer;
 
-/// Retains the allocation for user mappings and its device-specific translation
-/// for GPU resources. Neither view grants exclusive CPU access to shared pages.
+/// Retains the allocation and the exact mapping admitted to one GPU owner.
 pub struct MappableBacking {
     storage: Arc<SharedFramebuffer>,
-    attachment: Box<dyn DmaSharedMappingBacking>,
+    mapping: DmaMapping,
+    segments: Vec<dma_api::DmaSegment>,
 }
 
 impl MappableBacking {
@@ -30,56 +30,37 @@ impl MappableBacking {
                 DisplayError::InvalidImage => GpuError::InvalidArgument,
                 _ => GpuError::Unsupported,
             })?;
-        let attachment = storage
+        let provider = storage
             .shared_buffer()
             .direct_attachment(dma, DmaDirection::Bidirectional)
             .map_err(|error| match error {
                 DmaAccessError::Dma(DmaError::NoMemory) => GpuError::OutOfMemory,
                 _ => GpuError::Unsupported,
             })?;
+        let segments = provider.segments().to_vec();
+        // SAFETY: `provider` was translated by and retains the same real
+        // storage and exact device capability supplied here.
+        let mapping = unsafe { DmaMapping::from_backing(dma, provider) }
+            .map_err(|_| GpuError::Unsupported)?;
         Arc::try_new(Self {
             storage,
-            attachment,
+            mapping,
+            segments,
         })
         .map_err(|_| GpuError::OutOfMemory)
     }
 
-    /// Share the same allocation with a resource that outlives the user mapping.
-    pub fn backing(self: &Arc<Self>) -> Arc<dyn Backing> {
-        self.clone()
+    /// Returns the backing proof and immutable segments for this exact owner.
+    pub fn attachment(&self) -> Arc<DmaAttachment> {
+        // SAFETY: `segments` were copied from the provider used to construct
+        // `mapping`, and `mapping` retains that provider and storage.
+        Arc::new(unsafe {
+            DmaAttachment::from_mapping(self.mapping.clone(), self.segments.clone())
+        })
     }
 
     /// CPU pages for mmap and PRIME export, independent of bus offsets.
     pub fn physical(&self) -> PhysAddrRange {
         self.storage.physical()
-    }
-}
-
-// SAFETY: SharedFramebuffer requires coherent direct DMA and owns all
-// page-aligned bytes. The immutable attachment was derived from that owner
-// and holds its pages and bus translation through the final resource release.
-// Coherent devices require no cache maintenance at either ownership boundary.
-unsafe impl Backing for MappableBacking {
-    fn len(&self) -> usize {
-        self.physical().size()
-    }
-
-    fn domain_id(&self) -> DmaDomainId {
-        self.attachment.device().info().domain()
-    }
-
-    fn segments(&self) -> &[DmaSegment] {
-        self.attachment.segments()
-    }
-
-    fn sync_for_device(&self, range: Range<usize>) -> Result<(), GpuError> {
-        if range.start > range.end || range.end > self.len() {
-            return Err(GpuError::InvalidArgument);
-        }
-        Ok(())
-    }
-
-    fn sync_for_cpu(&self, range: Range<usize>) -> Result<(), GpuError> {
-        self.sync_for_device(range)
     }
 }

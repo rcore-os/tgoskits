@@ -272,13 +272,16 @@ pub fn device() -> Option<Arc<DeviceOwner>> {
 /// Register the DRM device only when the selected renderer owns a usable
 /// display. A firmware framebuffer may belong to a different registration.
 pub(crate) fn init_device() -> Result<(), i32> {
-    if DEVICE.is_inited() || ax_graphics::identity().is_none_or(|id| id.driver_name != "virtio_gpu")
-    {
+    if DEVICE.is_inited() {
         return Ok(());
     }
     let Some(id) = ax_graphics::default_render_id() else {
         return Ok(());
     };
+    let render = ax_graphics::RenderSession::open(id).map_err(|_| -crate::compat::drm::runtime::config::ENODEV)?;
+    if render.identity().map_err(|_| -crate::compat::drm::runtime::config::ENODEV)?.driver_name != "virtio_gpu" {
+        return Ok(());
+    }
     let Ok(session) = DisplaySession::open(id) else {
         return Ok(());
     };

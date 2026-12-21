@@ -8,13 +8,11 @@
 use alloc::{boxed::Box, string::String};
 use core::{
     fmt::Write as _,
-    hint::spin_loop,
-    ops::{Deref, DerefMut},
     ptr,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
-use crate::compat::drm::runtime::locks::NoPreemptIrqSave;
+use ax_task::sync::{RawSpinLock, WaitQueue};
 
 const WORKER_UNINITIALIZED: u8 = 0;
 const WORKER_STARTING: u8 = 1;
@@ -135,81 +133,13 @@ impl WorkList {
 // Queue pointers are accessed only while WORK_QUEUE is locked, and the caller
 // owns each work item through its dispatch lifetime.
 // SAFETY: `WorkList` contains intrusive pointers (`WorkItem`). It is `Send` because access
-// is strictly synchronized by `IrqSpinLock<WorkList>` (`WORK_QUEUE`), and the list owns its head/tail pointers.
+// is strictly synchronized by `RawSpinLock<WorkList>` (`WORK_QUEUE`), and the list owns its head/tail pointers.
 unsafe impl Send for WorkList {}
 
-struct IrqSpinLock<T> {
-    held: AtomicBool,
-    data: core::cell::UnsafeCell<T>,
-}
-
-// SAFETY: `IrqSpinLock` synchronizes access to `data` via an atomic spinlock with interrupts and preemption
-// disabled. If `T: Send`, transferring ownership across threads is safe.
-unsafe impl<T: Send> Send for IrqSpinLock<T> {}
-// SAFETY: `IrqSpinLock` ensures mutually exclusive mutable access to `T` via `IrqSpinGuard`. Multiple threads
-// can share `IrqSpinLock<T>` safely.
-unsafe impl<T: Send> Sync for IrqSpinLock<T> {}
-
-impl<T> IrqSpinLock<T> {
-    const fn new(data: T) -> Self {
-        Self {
-            held: AtomicBool::new(false),
-            data: core::cell::UnsafeCell::new(data),
-        }
-    }
-
-    fn lock(&self) -> IrqSpinGuard<'_, T> {
-        let irq_guard = NoPreemptIrqSave::new();
-        while self
-            .held
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            // Test-and-test-and-set: the Acquire CAS is the synchronization point;
-            // this poll only waits for the holder's Release store before retrying.
-            // sync-lint: ignore suspicious_relaxed_wait_condition
-            // sync-lint: ignore suspicious_relaxed_mixed_ordering
-            while self.held.load(Ordering::Relaxed) {
-                spin_loop();
-            }
-        }
-        IrqSpinGuard {
-            lock: self,
-            _irq_guard: irq_guard,
-        }
-    }
-}
-
-struct IrqSpinGuard<'a, T> {
-    lock: &'a IrqSpinLock<T>,
-    _irq_guard: NoPreemptIrqSave,
-}
-
-impl<T> Deref for IrqSpinGuard<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: The spinlock was acquired with Acquire ordering, guaranteeing exclusive access
-        // to `data` while this guard exists.
-        unsafe { &*self.lock.data.get() }
-    }
-}
-
-impl<T> DerefMut for IrqSpinGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: The spinlock was acquired with Acquire ordering, and `&mut self` guarantees
-        // exclusive mutable access to `data`.
-        unsafe { &mut *self.lock.data.get() }
-    }
-}
-
-impl<T> Drop for IrqSpinGuard<'_, T> {
-    fn drop(&mut self) {
-        self.lock.held.store(false, Ordering::Release);
-    }
-}
-
-static WORK_QUEUE: IrqSpinLock<WorkList> = IrqSpinLock::new(WorkList::new());
+static WORK_QUEUE: RawSpinLock<WorkList> = RawSpinLock::new(WorkList::new());
+/// Workqueue-owned wait source. No unrelated DRM object is woken when work
+/// state changes.
+static WORK_WAITERS: WaitQueue = WaitQueue::new();
 static WORKER_STATE: AtomicU8 = AtomicU8::new(WORKER_UNINITIALIZED);
 static WORK_GENERATION: AtomicUsize = AtomicUsize::new(0);
 /// Items on the FIFO (pending, not yet running). Changed under `WORK_QUEUE`.
@@ -226,13 +156,13 @@ static IDLE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 fn notify_workers() {
     WORK_GENERATION.fetch_add(1, Ordering::Release);
-    crate::compat::drm::runtime::wait::wake_all();
+    WORK_WAITERS.notify_all();
 }
 
 /// Wake the manager when work is queued and every worker is occupied.
 fn kick_manager_if_starved() {
     if QUEUED.load(Ordering::Acquire) != 0 && IDLE_WORKERS.load(Ordering::Acquire) == 0 {
-        crate::compat::drm::runtime::wait::wake_all();
+        WORK_WAITERS.notify_all();
     }
 }
 
@@ -273,7 +203,7 @@ pub fn init_workqueue_executor() -> Result<(), WorkqueueError> {
             WORKER_READY => return Ok(()),
             WORKER_STARTING => {
                 let ready = || WORKER_STATE.load(Ordering::Acquire) != WORKER_STARTING;
-                if !crate::compat::drm::runtime::wait::wait_until_ready(None, &ready) {
+                if !wait_ready(&ready) {
                     return Err(WorkqueueError::WaitFailed);
                 }
             }
@@ -303,7 +233,7 @@ pub fn init_workqueue_executor() -> Result<(), WorkqueueError> {
                     // Workers already spawned stay parked until a later
                     // initializer publishes READY.
                     WORKER_STATE.store(WORKER_UNINITIALIZED, Ordering::Release);
-                    crate::compat::drm::runtime::wait::wake_all();
+                    WORK_WAITERS.notify_all();
                     return Err(error);
                 }
                 WORKER_STATE.store(WORKER_READY, Ordering::Release);
@@ -325,7 +255,7 @@ pub fn init_workqueue_executor() -> Result<(), WorkqueueError> {
 /// through those operations. Only the executor may mutate the queue link.
 pub unsafe fn queue_work(work: *mut WorkItem) -> bool {
     {
-        let mut queue = WORK_QUEUE.lock();
+        let mut queue = WORK_QUEUE.lock_irqsave();
         // SAFETY: The caller retains the initialized item through dispatch.
         if !unsafe { queue.push(work) } {
             return false;
@@ -338,13 +268,13 @@ pub unsafe fn queue_work(work: *mut WorkItem) -> bool {
 }
 
 fn has_runnable_work() -> bool {
-    let queue = WORK_QUEUE.lock();
+    let queue = WORK_QUEUE.lock_irqsave();
     queue.runnable().is_some()
 }
 
 fn take_work(index: usize) -> *mut WorkItem {
     let taken = {
-        let mut queue = WORK_QUEUE.lock();
+        let mut queue = WORK_QUEUE.lock_irqsave();
         let Some(work) = queue.take(index) else {
             return ptr::null_mut();
         };
@@ -356,8 +286,8 @@ fn take_work(index: usize) -> *mut WorkItem {
 }
 
 fn finish_work(index: usize, work: *mut WorkItem) {
-    WORK_QUEUE.lock().finish(index, work);
-    crate::compat::drm::runtime::wait::wake_all();
+    WORK_QUEUE.lock_irqsave().finish(index, work);
+    WORK_WAITERS.notify_all();
     if QUEUED.load(Ordering::Acquire) != 0 {
         notify_workers();
     }
@@ -367,13 +297,18 @@ fn finish_work(index: usize, work: *mut WorkItem) {
 /// The caller keeps the item live across the check, even if its callback returns.
 unsafe fn work_busy(work: *mut WorkItem) -> bool {
     // SAFETY: The caller retains the item across the locked lookup.
-    unsafe { WORK_QUEUE.lock().busy(work) }
+    unsafe { WORK_QUEUE.lock_irqsave().busy(work) }
+}
+
+fn wait_ready(condition: &dyn Fn() -> bool) -> bool {
+    WORK_WAITERS.wait_until(condition);
+    condition()
 }
 
 fn workqueue_worker(index: usize) {
     let ready = || WORKER_STATE.load(Ordering::Acquire) == WORKER_READY;
     assert!(
-        crate::compat::drm::runtime::wait::wait_until_ready(None, &ready),
+        wait_ready(&ready),
         "workqueue worker could not wait for executor publication"
     );
 
@@ -394,7 +329,7 @@ fn workqueue_worker(index: usize) {
         IDLE_WORKERS.fetch_add(1, Ordering::AcqRel);
         let changed = || WORK_GENERATION.load(Ordering::Acquire) != generation;
         assert!(
-            crate::compat::drm::runtime::wait::wait_until_ready(None, &changed),
+            wait_ready(&changed),
             "workqueue worker lost its waitable task context"
         );
         IDLE_WORKERS.fetch_sub(1, Ordering::AcqRel);
@@ -410,7 +345,7 @@ fn workqueue_manager() {
     );
     let ready = || WORKER_STATE.load(Ordering::Acquire) == WORKER_READY;
     assert!(
-        crate::compat::drm::runtime::wait::wait_until_ready(None, &ready),
+        wait_ready(&ready),
         "workqueue manager could not wait for executor publication"
     );
     let starved = || {
@@ -421,14 +356,10 @@ fn workqueue_manager() {
     loop {
         // Starvation is transient: a worker may take the queued item between
         // the wait provider's predicate check and this final recheck.
-        if !crate::compat::drm::runtime::wait::wait_until_ready(None, &starved) {
+        if !wait_ready(&starved) {
             continue;
         }
-        let never_ready = || false;
-        let _ = crate::compat::drm::runtime::wait::wait_timeout_until(
-            Some(STARVATION_GRACE_NS),
-            &never_ready,
-        );
+        let _ = WORK_WAITERS.wait_timeout(core::time::Duration::from_nanos(STARVATION_GRACE_NS));
         if !starved() || !has_runnable_work() {
             continue;
         }
@@ -439,11 +370,7 @@ fn workqueue_manager() {
             ),
             Err(error) => {
                 log::warn!("workqueue: cannot add worker: {error:?}");
-                let never_ready = || false;
-                let _ = crate::compat::drm::runtime::wait::wait_timeout_until(
-                    Some(ax_hal::time::NANOS_PER_SEC),
-                    &never_ready,
-                );
+                let _ = WORK_WAITERS.wait_timeout(core::time::Duration::from_secs(1));
             }
         }
     }
@@ -459,10 +386,7 @@ pub unsafe fn flush_work(work: *mut WorkItem) {
     let finished = || !unsafe { work_busy(work) };
     let mut waited_s = 0u64;
     while !finished() {
-        if crate::compat::drm::runtime::wait::wait_timeout_until(
-            Some(10 * ax_hal::time::NANOS_PER_SEC),
-            &finished,
-        ) {
+        if WORK_WAITERS.wait_timeout(core::time::Duration::from_secs(10)) {
             waited_s += 10;
             log::warn!(
                 "flush_work stalled {waited_s}s: work={work:p} queued={} idle={}/{}",

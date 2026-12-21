@@ -102,6 +102,57 @@ impl PageRequest {
         }
     }
 
+    /// A scatter request for `count` base pages with the default constraints.
+    pub const fn scatter(count: NonZeroUsize, usage: UsageKind) -> Self {
+        let mut request = Self::contiguous(count, usage);
+        request.layout = PageLayout::Scatter;
+        request
+    }
+
+    /// Restricts every allocated block to `range`.
+    pub const fn within(mut self, range: PhysAddrRange) -> Self {
+        self.placement = Placement::Within(range);
+        self
+    }
+
+    /// Requires a zero-remainder physical alignment.
+    pub const fn with_physical_alignment(mut self, alignment: usize) -> Self {
+        self.physical_alignment = alignment;
+        self.physical_alignment_offset = 0;
+        self
+    }
+
+    /// Requires a physical alignment and its exact byte remainder.
+    pub const fn with_physical_alignment_offset(mut self, alignment: usize, offset: usize) -> Self {
+        self.physical_alignment = alignment;
+        self.physical_alignment_offset = offset;
+        self
+    }
+
+    /// Requires the virtual start of every block to use `alignment`.
+    pub const fn with_virtual_alignment(mut self, alignment: usize) -> Self {
+        self.virtual_alignment = alignment;
+        self
+    }
+
+    /// Requires each contiguous transfer to start in `boundary`.
+    pub const fn with_physical_boundary(mut self, boundary: PhysicalBoundary) -> Self {
+        self.physical_boundary = Some(boundary);
+        self
+    }
+
+    /// Selects whether a failed placement may reclaim unrelated pages.
+    pub const fn with_reclaim(mut self, reclaim: ReclaimPolicy) -> Self {
+        self.reclaim = reclaim;
+        self
+    }
+
+    /// Changes only the accounting category, preserving all placement constraints.
+    pub const fn with_usage(mut self, usage: UsageKind) -> Self {
+        self.usage = usage;
+        self
+    }
+
     /// Rejects requests that the page allocator cannot represent exactly.
     ///
     /// The page count is converted with checked arithmetic, alignments must be
@@ -361,11 +412,8 @@ mod tests {
     const OFFSET_ALIGN: usize = 4 * PAGE_SIZE;
 
     fn request_with_offset(offset: usize) -> PageRequest {
-        PageRequest {
-            physical_alignment: OFFSET_ALIGN,
-            physical_alignment_offset: offset,
-            ..PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Global)
-        }
+        PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Global)
+            .with_physical_alignment_offset(OFFSET_ALIGN, offset)
     }
 
     #[test]
@@ -394,11 +442,11 @@ mod tests {
             offset: PAGE_SIZE,
             length: NonZeroUsize::new(2 * PAGE_SIZE).expect("the transfer is not zero"),
         };
-        let mut request = PageRequest {
-            count: NonZeroUsize::new(2).expect("a two-page request"),
-            physical_boundary: Some(boundary),
-            ..PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Dma)
-        };
+        let mut request = PageRequest::contiguous(
+            NonZeroUsize::new(2).expect("a two-page request"),
+            UsageKind::Dma,
+        )
+        .with_physical_boundary(boundary);
         assert_eq!(request.validate(), Ok(()));
 
         // A scatter request is filled from several independent blocks, and each

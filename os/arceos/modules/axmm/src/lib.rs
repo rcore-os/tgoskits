@@ -34,7 +34,7 @@ pub use self::aspace::RootEntryShare;
 pub use self::dma_memory::LoanablePages;
 pub use self::{
     aspace::AddrSpace,
-    dma_memory::NonCacheablePages,
+    dma_memory::{NonCacheablePages, NonCacheableStats, non_cacheable_stats},
     error::{MmError, MmResult},
     kernel_alloc::{
         KernelVirtualAllocation, KernelVirtualAllocationLayout, KernelVirtualQuarantineRetry,
@@ -42,10 +42,10 @@ pub use self::{
     },
     nc_pool::NonCacheableAllocation,
     nc_provider::{
-        NonCacheableAllocationProvider, allocate_non_cacheable,
+        NonCacheableAllocationProvider, NonCacheableMemoryCapability, allocate_non_cacheable,
         install_non_cacheable_allocation_provider,
     },
-    shared_buffer::SharedBuffer,
+    shared_buffer::{CpuSyncPhase, SharedBuffer},
 };
 
 static KERNEL_ASPACE: LazyInit<RawSpinLock<AddrSpace>> = LazyInit::new();

@@ -623,7 +623,11 @@ fn poll_pending_completions() -> usize {
     let mut pending = PendingList::default();
     pending.head = queue.pending.lock().take() as usize;
     let confirmed = poll_completions(&mut pending, |completion| {
-        ax_graphics::with_gpu_for_cleanup(|gpu| gpu.completion_status(completion))
+        let session = ax_graphics::default_render_id()
+            .and_then(|id| ax_graphics::RenderSession::open(id).ok())
+            .ok_or(GpuError::NotAvailable)?;
+        session
+            .with_device_for_cleanup(|gpu| gpu.completion_status(completion))
             .and_then(core::convert::identity)
     });
     // Keep every unconfirmed owner pinned, without blocking unrelated
@@ -878,7 +882,10 @@ fn wait_for_completion(completion: Completion) -> Result<(), GpuError> {
     };
     let mut last_retry_error = None;
     loop {
-        match ax_graphics::wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT) {
+        let session = ax_graphics::default_render_id()
+            .and_then(|id| ax_graphics::RenderSession::open(id).ok())
+            .ok_or(GpuError::NotAvailable)?;
+        match session.wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT) {
             Ok(()) => return Ok(()),
             Err(GpuError::TimedOut) => continue,
             // RDIF explicitly guarantees that DeviceLost stops all device

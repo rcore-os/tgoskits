@@ -13,9 +13,9 @@
 //!   power-of-two page count that covers them, and the caller receives the
 //!   sub-run it asked for.
 //!
-//! Neither shape filters by usage: the usage is accounted, so pages keep the usage they
-//! were allocated under and return under it, and one extent never serves two usages,
-//! because that would report the pooled pages as spent on something they were not.
+//! Neither shape filters by usage. Owners use the neutral `NonCacheable` physical
+//! category, while every logical claim is accounted independently by its requested
+//! usage and requested page count.
 //!
 //! Neither shape exposes padding, a neighbouring frame or a bare address. An owner
 //! is restored only through [`NonCacheableAllocation::release`], which is also the
@@ -31,42 +31,18 @@
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
-use ax_alloc::{
-    AllocError, OwnedPages, PageLayout, PageRequest, PageSegment, Placement, global_allocator,
-};
-use ax_memory_addr::{PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, VirtAddr};
+use ax_alloc::{AllocError, OwnedPages, PageRequest, PageSegment, Placement, global_allocator};
+use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, VirtAddr};
 use ax_sync::RawSpinLock;
 
 use crate::{
     MmError, MmResult, NonCacheablePages,
-    nc_extent::{
-        ExtentClaim, MAX_EXTENT_PAGES, NonCacheableExtent, shape_admits, validate_request,
-    },
+    nc_extent::{ExtentClaim, NonCacheableExtent, shape_admits, validate_request},
+    nc_provider::{NonCacheableMemoryCapability, non_cacheable_capability},
 };
 
-/// Maximum direct-map leaf size for convertible RAM on AArch64 and Sv39.
-///
-/// The boot policy keeps a free RAM range mapped no coarser than this, so one leaf
-/// is a run the switch can replace. It is only the shape this module asks the
-/// allocator for: whether the leaves of a real candidate have that size is checked
-/// against the live page table by [`NonCacheablePages::convert`], which refuses
-/// instead of assuming it.
-const LEAF_BYTES: usize = PAGE_SIZE_2M;
-
-/// The same leaf as the page count a page request takes.
-const LEAF_PAGES: NonZeroUsize = match NonZeroUsize::new(LEAF_BYTES / PAGE_SIZE_4K) {
-    Some(pages) => pages,
-    // `PAGE_SIZE_2M` is a positive multiple of the base page, so this arm is
-    // unreachable; the count has to be a `NonZeroUsize` to build a request.
-    None => panic!("a direct-map leaf holds at least one page"),
-};
-
-/// An extent that cannot describe a leaf cannot carry one either.
-const _: () = assert!(
-    LEAF_PAGES.get() <= MAX_EXTENT_PAGES,
-    "one direct-map leaf has to fit one extent"
-);
-
+/// Leaf geometry is supplied by the installed platform capability. No generic
+/// allocator path assumes a particular leaf size.
 /// Number of publications attempted before a pool another CPU moves is reported
 /// busy.
 const POOL_ATTEMPTS: usize = 4;
@@ -88,7 +64,11 @@ enum Backing {
     /// A run leased from one published extent.
     Extent(ExtentClaim),
     /// A whole run converted for this allocation alone.
-    Dedicated(NonCacheablePages),
+    Dedicated {
+        owner: NonCacheablePages,
+        usage: ax_alloc::UsageKind,
+        logical_bytes: usize,
+    },
 }
 
 /// One kernel-owned non-cacheable run handed to a single device.
@@ -110,8 +90,8 @@ impl NonCacheableAllocation {
     ///
     /// Only a [`PageLayout::Contiguous`] request is answered, whatever its usage:
     /// the usage is accounted, never matched as an eligibility rule. A run narrower
-    /// than one leaf is leased from an already converted extent of the *same* usage
-    /// when one can carry it; otherwise one more leaf is converted, and a window
+    /// than one leaf is leased from any already converted extent that can carry it;
+    /// otherwise one more leaf is converted, and a window
     /// that cannot hold a leaf falls back to the exact request. A run of at least
     /// one leaf always gets an owner of its own.
     ///
@@ -150,11 +130,27 @@ impl NonCacheableAllocation {
     /// the allocator may hand out for it.
     pub unsafe fn allocate(request: PageRequest) -> MmResult<Self> {
         let pages = validate_request(&request)?;
-        if pages < MAX_EXTENT_PAGES {
-            allocate_small(request)
-        } else {
-            allocate_large(request)
+        let capability = non_cacheable_capability().ok_or(MmError::Unsupported)?;
+        if !capability
+            .max_leaf
+            .get()
+            .is_multiple_of(capability.base_page.get())
+        {
+            return Err(MmError::BadState("invalid non-cacheable leaf capability"));
         }
+        let leaf_pages = capability.max_leaf.get() / capability.base_page;
+        if leaf_pages == 0 {
+            return Err(MmError::Unsupported);
+        }
+        let result = if pages < leaf_pages {
+            allocate_small(request, capability, leaf_pages)
+        } else {
+            allocate_large(request, capability, leaf_pages)
+        };
+        if result.is_err() {
+            crate::dma_memory::record_contiguous_failure();
+        }
+        result
     }
 
     /// Returns the physical and virtual range of the run.
@@ -191,7 +187,17 @@ impl NonCacheableAllocation {
         let backing = unsafe { core::ptr::read(&this.backing) };
         match backing {
             // SAFETY: the caller's proof covers a dedicated owner unchanged.
-            Backing::Dedicated(owner) => unsafe { owner.release() },
+            Backing::Dedicated {
+                owner,
+                usage,
+                logical_bytes,
+            } => match unsafe { owner.release() } {
+                Ok(()) => {
+                    global_allocator().release_logical(usage, logical_bytes);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            },
             // SAFETY: the caller's proof covers the leased run, which is what its
             // extent needs before the pages may be published again.
             Backing::Extent(claim) => unsafe { return_claim(claim) },
@@ -215,21 +221,26 @@ impl Drop for NonCacheableAllocation {
             self.segment.page_count.get(),
             match self.backing {
                 Backing::Extent(_) => "leased from an extent that keeps the pages occupied",
-                Backing::Dedicated(_) => "dedicated, so the owner quarantines the pages",
+                Backing::Dedicated { .. } => "dedicated, so the owner quarantines the pages",
             },
         );
     }
 }
 
 /// Allocates a run narrower than one leaf.
-fn allocate_small(request: PageRequest) -> MmResult<NonCacheableAllocation> {
+fn allocate_small(
+    request: PageRequest,
+    capability: NonCacheableMemoryCapability,
+    leaf_pages: usize,
+) -> MmResult<NonCacheableAllocation> {
     // A published extent is tried first: its pages are already converted.
     if let Some(claim) = lease_published(&request)? {
+        account_claim(&claim);
         return Ok(from_claim(claim));
     }
     // A window that cannot hold a leaf answers `None`, and a leaf whose shape
     // cannot carry this run is not converted at all.
-    if let Some(extent) = convert_leaf(&request)? {
+    if let Some(extent) = convert_leaf(&request, capability, leaf_pages)? {
         return publish_leaf(extent, &request);
     }
     allocate_exact(request)
@@ -240,6 +251,11 @@ fn allocate_small(request: PageRequest) -> MmResult<NonCacheableAllocation> {
 /// The extent judged these addresses against the request before it issued the token, so
 /// the lease needs no second pass: unlike a dedicated owner, the pages around it stay
 /// non-cacheable and are not restored here.
+fn account_claim(claim: &ExtentClaim) {
+    let bytes = claim.page_count.get() * PAGE_SIZE_4K;
+    global_allocator().account_logical(claim.usage, bytes);
+}
+
 fn from_claim(claim: ExtentClaim) -> NonCacheableAllocation {
     NonCacheableAllocation {
         segment: claim.segment(),
@@ -281,8 +297,16 @@ fn lease_published_in(
 /// The shape prior is the point of this function: a leaf is made non-cacheable
 /// only when the exact candidate that came back admits the run, so a window and a
 /// boundary that leave no legal start never cost an attribute switch.
-fn convert_leaf(request: &PageRequest) -> MmResult<Option<NonCacheableExtent>> {
-    let leaf = whole_request(request, LEAF_PAGES);
+fn convert_leaf(
+    request: &PageRequest,
+    capability: NonCacheableMemoryCapability,
+    leaf_pages: usize,
+) -> MmResult<Option<NonCacheableExtent>> {
+    let leaf = whole_request(
+        request,
+        NonZeroUsize::new(leaf_pages).ok_or(MmError::Unsupported)?,
+        capability,
+    );
     let pages = match global_allocator().allocate_pages(leaf) {
         Ok(pages) => pages,
         // A window that cannot hold one aligned leaf is not a failure of the
@@ -293,7 +317,11 @@ fn convert_leaf(request: &PageRequest) -> MmResult<Option<NonCacheableExtent>> {
         Err(error) => return Err(map_alloc_error(error)),
     };
     let segment = contiguous(&pages)?;
-    if !shape_admits(segment, request) {
+    let owner_size = pages
+        .allocated_pages()
+        .checked_mul(PAGE_SIZE_4K)
+        .ok_or(MmError::InvalidInput("owner size overflows"))?;
+    if !capability.allows(segment.physical_start, owner_size) || !shape_admits(segment, request) {
         // Dropping the owner returns the pages before anything was converted.
         return Ok(None);
     }
@@ -407,6 +435,7 @@ fn publish_leaf(
                 "a converted extent does not admit its own run",
             ));
         };
+        account_claim(&claim);
         return Ok(from_claim(claim));
     }
 
@@ -417,11 +446,12 @@ fn publish_leaf(
 
 /// Allocates exactly the requested pages and hands them to the caller alone.
 fn allocate_exact(request: PageRequest) -> MmResult<NonCacheableAllocation> {
+    let usage = request.usage;
     let pages = global_allocator()
-        .allocate_pages(request)
+        .allocate_pages(request.with_usage(ax_alloc::UsageKind::NonCacheable))
         .map_err(map_alloc_error)?;
     let segment = contiguous(&pages)?;
-    dedicated(pages, segment)
+    dedicated(pages, segment, usage)
 }
 
 /// The one contiguous segment of `pages`, or the state error that names the request.
@@ -436,14 +466,28 @@ fn contiguous(pages: &OwnedPages) -> MmResult<PageSegment> {
 /// The switch covers everything the allocator handed out, so the caller's proof for
 /// [`NonCacheableAllocation::allocate`] has to cover that whole run and not only
 /// `segment`.
-fn dedicated(pages: OwnedPages, segment: PageSegment) -> MmResult<NonCacheableAllocation> {
+fn dedicated(
+    pages: OwnedPages,
+    segment: PageSegment,
+    usage: ax_alloc::UsageKind,
+) -> MmResult<NonCacheableAllocation> {
     // SAFETY: this call is the only owner of the pages and has published nothing from
     // them. The proof that no other agent can reach their frames is the caller's,
     // stated once in `allocate`, and it covers the whole converted run.
     let owner = unsafe { NonCacheablePages::convert(pages) }?;
+    let logical_bytes = segment
+        .page_count
+        .get()
+        .checked_mul(PAGE_SIZE_4K)
+        .ok_or(MmError::InvalidInput("logical size overflows"))?;
+    global_allocator().account_logical(usage, logical_bytes);
     Ok(NonCacheableAllocation {
         segment,
-        backing: Backing::Dedicated(owner),
+        backing: Backing::Dedicated {
+            owner,
+            usage,
+            logical_bytes,
+        },
     })
 }
 
@@ -455,15 +499,27 @@ fn dedicated(pages: OwnedPages, segment: PageSegment) -> MmResult<NonCacheableAl
 /// owner, and the offset search is what keeps the request's alignment remainder,
 /// virtual grid and periodic boundary: the owner's own start is only leaf aligned,
 /// never a device address.
-fn allocate_large(request: PageRequest) -> MmResult<NonCacheableAllocation> {
-    let mut owner_pages = next_owner_pages(request.count.get())?;
+fn allocate_large(
+    request: PageRequest,
+    capability: NonCacheableMemoryCapability,
+    leaf_pages: usize,
+) -> MmResult<NonCacheableAllocation> {
+    let mut owner_pages = next_owner_pages(request.count.get(), leaf_pages)?;
     for _ in 0..OWNER_ATTEMPTS {
-        let owner = whole_request(&request, owner_pages);
+        let owner = whole_request(&request, owner_pages, capability);
         let alignment = owner.physical_alignment;
+        let usage = request.usage;
         let pages = global_allocator()
-            .allocate_pages(owner)
+            .allocate_pages(owner.with_usage(ax_alloc::UsageKind::NonCacheable))
             .map_err(map_alloc_error)?;
         let segment = contiguous(&pages)?;
+        let owner_size = pages
+            .allocated_pages()
+            .checked_mul(PAGE_SIZE_4K)
+            .ok_or(MmError::InvalidInput("owner size overflows"))?;
+        if !capability.allows(segment.physical_start, owner_size) {
+            return Err(MmError::NoMemory);
+        }
         if !segment.physical_start.as_usize().is_multiple_of(alignment) {
             // The owner request asks for this alignment and the page backend
             // verifies what it was asked for, so this is a broken invariant.
@@ -485,13 +541,13 @@ fn allocate_large(request: PageRequest) -> MmResult<NonCacheableAllocation> {
                 // keeps the last word: a run that does not carry the request is never
                 // converted, and its pages go back to the allocator on this path.
                 verify_run(&request, run)?;
-                return dedicated(pages, run);
+                return dedicated(pages, run, usage);
             }
             // The legal start lies past this owner, so a bigger one is needed; the
             // pages go back before it is retried.
             SubRun::Larger(needed) => {
                 drop(pages);
-                owner_pages = next_owner_pages(needed)?;
+                owner_pages = next_owner_pages(needed, leaf_pages)?;
             }
             SubRun::Impossible => {
                 return Err(MmError::InvalidInput(
@@ -508,32 +564,30 @@ fn allocate_large(request: PageRequest) -> MmResult<NonCacheableAllocation> {
 /// Buddy sections start at different physical offsets. Even when an owner
 /// spans several leaves, only the leaf and device grids constrain its start.
 /// The owner size already guarantees that the last leaf is complete.
-fn whole_request(request: &PageRequest, count: NonZeroUsize) -> PageRequest {
-    PageRequest {
-        count,
-        // The padding the leaf rounding adds is never published, so it has to stay
-        // inside the request's window as well: the window is not widened for it.
-        placement: request.placement,
-        physical_alignment: LEAF_BYTES.max(request.physical_alignment),
-        physical_alignment_offset: 0,
-        // The block only has to be page aligned: the run inside it carries the
-        // request's virtual grid through the claim or the offset search.
-        virtual_alignment: PAGE_SIZE_4K,
-        // The boundary covers the transfer, not the leaf that carries it.
-        physical_boundary: None,
-        layout: PageLayout::Contiguous,
-        usage: request.usage,
-        reclaim: request.reclaim,
+fn whole_request(
+    request: &PageRequest,
+    count: NonZeroUsize,
+    capability: NonCacheableMemoryCapability,
+) -> PageRequest {
+    let base = PageRequest::contiguous(count, ax_alloc::UsageKind::NonCacheable)
+        .with_physical_alignment(capability.max_leaf.get().max(request.physical_alignment))
+        // The owner only needs the base-page virtual grid; the logical sub-run is
+        // checked against the request after placement.
+        .with_virtual_alignment(PAGE_SIZE_4K)
+        .with_reclaim(request.reclaim);
+    match request.placement {
+        Placement::Anywhere => base,
+        Placement::Within(range) => base.within(range),
     }
 }
 
 /// Smallest power-of-two page count that covers `pages` and at least one leaf.
-fn next_owner_pages(pages: usize) -> MmResult<NonZeroUsize> {
+fn next_owner_pages(pages: usize, leaf_pages: usize) -> MmResult<NonZeroUsize> {
     let rounded = pages
         .checked_next_power_of_two()
         .and_then(NonZeroUsize::new)
         .ok_or(MmError::InvalidInput("owner size overflows"))?;
-    Ok(rounded.max(LEAF_PAGES))
+    Ok(rounded.max(NonZeroUsize::new(leaf_pages).ok_or(MmError::Unsupported)?))
 }
 
 /// Where inside a whole-leaf owner the requested run may start.
@@ -858,6 +912,18 @@ mod tests {
     /// Physical base of the synthetic owners, leaf and 2 MiB aligned.
     const PHYS: usize = 0x4000_0000;
 
+    fn test_leaf_pages() -> usize {
+        512
+    }
+
+    fn test_capability() -> NonCacheableMemoryCapability {
+        NonCacheableMemoryCapability {
+            base_page: NonZeroUsize::new(PAGE_SIZE_4K).unwrap(),
+            max_leaf: NonZeroUsize::new(test_leaf_pages() * PAGE_SIZE_4K).unwrap(),
+            allowed_range: |_, _| true,
+        }
+    }
+
     fn nz(value: usize) -> NonZeroUsize {
         NonZeroUsize::new(value).expect("a test value covers at least one page")
     }
@@ -868,17 +934,10 @@ mod tests {
         offset: usize,
         virtual_alignment: usize,
     ) -> PageRequest {
-        PageRequest {
-            count: nz(pages),
-            placement: Placement::Anywhere,
-            physical_alignment: alignment,
-            physical_alignment_offset: offset,
-            virtual_alignment,
-            physical_boundary: None,
-            layout: PageLayout::Contiguous,
-            usage: UsageKind::Dma,
-            reclaim: ax_alloc::ReclaimPolicy::OnFailure,
-        }
+        PageRequest::contiguous(nz(pages), UsageKind::Dma)
+            .with_physical_alignment_offset(alignment, offset)
+            .with_virtual_alignment(virtual_alignment)
+            .with_reclaim(ax_alloc::ReclaimPolicy::OnFailure)
     }
 
     fn place(
@@ -908,11 +967,11 @@ mod tests {
     fn a_leaf_aligned_owner_carries_the_run_at_its_start() {
         // A buddy section may start one leaf past a block-size boundary.
         // The entire block is still made up of whole direct-map leaves.
-        for pages in [2, LEAF_PAGES.get() + 1] {
+        for pages in [2, test_leaf_pages() + 1] {
             let request = request(pages, PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
-            let count = next_owner_pages(pages).unwrap();
-            let owner = whole_request(&request, count);
-            let start = PHYS + LEAF_BYTES;
+            let count = next_owner_pages(pages, test_leaf_pages()).unwrap();
+            let owner = whole_request(&request, count, test_capability());
+            let start = PHYS + (test_leaf_pages() * PAGE_SIZE_4K);
             assert!(start.is_multiple_of(owner.physical_alignment));
             assert_eq!(place(count.get(), start, VIRT, &request), SubRun::Fits(0));
         }
@@ -924,7 +983,7 @@ mod tests {
         // the offset has to add.
         let request = request(2, 0x1_0000, 0x3000, PAGE_SIZE_4K);
         assert_eq!(
-            place(LEAF_PAGES.get(), PHYS, VIRT, &request),
+            place(test_leaf_pages(), PHYS, VIRT, &request),
             SubRun::Fits(0x3000)
         );
     }
@@ -935,7 +994,7 @@ mod tests {
         // that grid, while the physical grid stays satisfied on its own.
         let request = request(1, PAGE_SIZE_4K, 0, 0x1_0000);
         assert_eq!(
-            place(LEAF_PAGES.get(), PHYS, VIRT + 0x1000, &request),
+            place(test_leaf_pages(), PHYS, VIRT + 0x1000, &request),
             SubRun::Fits(0x3000)
         );
     }
@@ -945,7 +1004,7 @@ mod tests {
         // Four KiB past a 2 MiB grid and a 1 MiB virtual grid share no start.
         let request = request(1, 0x20_0000, PAGE_SIZE_4K, 0x10_0000);
         assert_eq!(
-            place(LEAF_PAGES.get(), PHYS, VIRT, &request),
+            place(test_leaf_pages(), PHYS, VIRT, &request),
             SubRun::Impossible
         );
     }
@@ -971,14 +1030,14 @@ mod tests {
                 .is_some_and(|boundary| boundary.is_valid_for(0x2000))
         );
         assert_eq!(
-            place(LEAF_PAGES.get(), PHYS, VIRT, &crossing),
+            place(test_leaf_pages(), PHYS, VIRT, &crossing),
             SubRun::Fits(PAGE_SIZE_4K)
         );
 
         // A phase the boundary already accepts keeps its place: this leaf carries its
         // whole run from its first page, while the jump to the smallest phase of the
         // class would land past the leaf's end.
-        let mut accepted = request(LEAF_PAGES.get(), PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
+        let mut accepted = request(test_leaf_pages(), PAGE_SIZE_4K, 0, PAGE_SIZE_4K);
         accepted.physical_boundary = Some(PhysicalBoundary {
             period: nz(0x4000),
             offset: 0x3000,
@@ -990,7 +1049,7 @@ mod tests {
                 .is_some_and(|boundary| boundary.is_valid_for(0x20_0000))
         );
         assert_eq!(
-            place(LEAF_PAGES.get(), PHYS, VIRT, &accepted),
+            place(test_leaf_pages(), PHYS, VIRT, &accepted),
             SubRun::Fits(0)
         );
 
@@ -1008,7 +1067,7 @@ mod tests {
                 .is_some_and(|boundary| boundary.is_valid_for(0x3000))
         );
         assert_eq!(
-            place(LEAF_PAGES.get(), PHYS, VIRT, &refused),
+            place(test_leaf_pages(), PHYS, VIRT, &refused),
             SubRun::Fits(0x2000)
         );
     }
@@ -1019,11 +1078,11 @@ mod tests {
         // owner of two leaves.
         let request = request(2, 0x20_0000, 0x1F_F000, PAGE_SIZE_4K);
         assert_eq!(
-            place(LEAF_PAGES.get(), PHYS, VIRT, &request),
-            SubRun::Larger(LEAF_PAGES.get() + 1)
+            place(test_leaf_pages(), PHYS, VIRT, &request),
+            SubRun::Larger(test_leaf_pages() + 1)
         );
         assert_eq!(
-            place(2 * LEAF_PAGES.get(), PHYS, VIRT, &request),
+            place(2 * test_leaf_pages(), PHYS, VIRT, &request),
             SubRun::Fits(0x1F_F000)
         );
     }

@@ -22,7 +22,6 @@ use crate::compat::drm::{
         locks::NoPreempt,
         mutex::{mutex_is_locked, mutex_lock, mutex_trylock, mutex_unlock},
         types::ListHead,
-        wait,
     },
     session::device_types::DrmDevice,
 };
@@ -164,7 +163,7 @@ pub unsafe fn drm_modeset_lock(lock: *mut DrmModesetLock, ctx: *mut DrmModesetAc
         if !mutex_trylock(mutex) {
             if holding {
                 inspect(lock, |state| state.enqueue(ctx));
-                wait::wake_all();
+                (*lock).waiters.notify_all();
             }
             let interruptible = (*ctx).interruptible;
             let abort = || holding && (*ctx).wounded.load(Ordering::Acquire);
@@ -181,9 +180,15 @@ pub unsafe fn drm_modeset_lock(lock: *mut DrmModesetLock, ctx: *mut DrmModesetAc
                 if interrupted() {
                     break -EINTR;
                 }
-                wait::wait_timeout_until(interruptible.then_some(10_000_000), &|| {
-                    !mutex_is_locked(mutex) || abort() || interrupted()
-                });
+                let ready = || !mutex_is_locked(mutex) || abort() || interrupted();
+                if interruptible {
+                    (*lock).waiters.wait_timeout_until(
+                        core::time::Duration::from_nanos(10_000_000),
+                        ready,
+                    );
+                } else {
+                    (*lock).waiters.wait_until(ready);
+                }
             };
             if holding {
                 inspect(lock, |state| state.remove(ctx));

@@ -565,7 +565,7 @@ mod tests {
     use super::*;
     use crate::{
         MemoryRevision, RunId, VmKey,
-        guest_memory::{CommittedRam, DecodeMemory, MemoryUpdate},
+        guest_memory::{CommittedMappings, DecodeMemory, MemoryUpdate},
     };
 
     const PAGE: usize = PAGE_SIZE_4K;
@@ -642,8 +642,9 @@ mod tests {
     fn committed_ram_sorts_owned_grants_and_keeps_its_snapshot_on_rejection() {
         let low = ram_lease(BASE, writable());
         let high = ram_lease(BASE + 2 * PAGE, writable());
-        let snapshot = CommittedRam::from_leases(memory_revision(1), &[high.clone(), low.clone()])
-            .expect("both leases own their pages");
+        let snapshot =
+            CommittedMappings::from_leases(memory_revision(1), &[high.clone(), low.clone()])
+                .expect("both leases own their pages");
 
         // Sorted by guest address, with the exact host base and flags of each
         // lease, so both directions of the comparison can rely on this order.
@@ -671,7 +672,8 @@ mod tests {
     #[test]
     fn committed_ram_requires_full_owned_coverage_for_a_removal() {
         let owned = ram_lease(BASE, writable());
-        let snapshot = CommittedRam::from_leases(memory_revision(1), &[owned]).expect("owned RAM");
+        let snapshot =
+            CommittedMappings::from_leases(memory_revision(1), &[owned]).expect("owned RAM");
 
         // A removal the ledger does not cover is rejected without touching it.
         let beyond = GuestRange::new(GuestPhysAddr::from(BASE + 4 * PAGE), PAGE).expect("range");

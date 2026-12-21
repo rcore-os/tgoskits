@@ -13,7 +13,7 @@ use crate::{
     AxVmError, AxVmResult, OperationId, RunId, RunRetirement, VmStatus,
     arch::current::{self, CurrentArch},
     architecture::ArchOps,
-    guest_memory::{CommittedRam, DecodeMemory, GuestMemoryPort, MemoryRevision},
+    guest_memory::{CommittedMappings, DecodeMemory, GuestMemoryPort, MemoryRevision},
     identity::next_generation,
     runtime::vcpus::{VcpuCommand, VcpuEvent},
     services::{DevicePorts, RunServices, RunSignalWorker, RunSignals},
@@ -44,7 +44,7 @@ impl Owner {
         };
         // Only fully owned RAM can be replayed. Static device windows and
         // active shared BAR plans are retained separately by this run.
-        let committed = CommittedRam::from_leases(revision, &self.vm.resources.boot_leases)?;
+        let committed = CommittedMappings::from_leases(revision, &self.vm.resources.boot_leases)?;
         self.boot
             .clone()
             .load_images(&memory, &mut self.vm, &*self.images)?;
@@ -61,6 +61,7 @@ impl Owner {
             }
         }
         let devices = self.vm.get_devices()?;
+        let committed = committed.with_apertures(devices.direct_mappings().to_vec());
         if committed.has_exclusive_ram()
             && (devices.requires_guest_ram()
                 || self

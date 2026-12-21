@@ -768,12 +768,13 @@ fn advance<T: Transport>(
             byte_len,
             control,
         } => {
-            resources
+            let backing = resources
                 .get(&resource)
                 .and_then(|r| r.backing.as_ref())
-                .ok_or(Error::InvalidParam)?
-                .sync_for_device(0..byte_len)
-                .map_err(|_| Error::NotReady)?;
+                .ok_or(Error::InvalidParam)?;
+            if backing.len() < byte_len {
+                return Err(Error::InvalidParam);
+            }
             raw.submit_display_control(control)
         }
         Step::Control(control) => raw.submit_display_control(control),

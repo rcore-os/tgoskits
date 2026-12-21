@@ -4,6 +4,8 @@
 
 use core::sync::atomic::AtomicBool;
 
+use ax_task::sync::WaitQueue;
+
 use crate::compat::drm::runtime::types::{ListHead, Mutex};
 
 #[derive(Default)]
@@ -23,9 +25,20 @@ pub(crate) struct Contention {
 }
 
 #[repr(C)]
-#[derive(Default)]
 pub struct DrmModesetLock {
     pub(crate) mutex: Mutex,
     pub(crate) state: spin::Mutex<Contention>,
     pub(crate) head: ListHead,
+    pub(crate) waiters: WaitQueue,
+}
+
+impl Default for DrmModesetLock {
+    fn default() -> Self {
+        Self {
+            mutex: Mutex::new(),
+            state: spin::Mutex::new(Contention::default()),
+            head: ListHead::default(),
+            waiters: WaitQueue::new(),
+        }
+    }
 }
