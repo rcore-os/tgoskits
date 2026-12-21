@@ -35,7 +35,9 @@ use crate::{
         runtime::config::{
             CONFIG_HZ, EBUSY, EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE,
         },
-        session::{descriptor::reserve_fd, device_types::DrmDevice, file_types::DrmFile},
+        session::{
+            descriptor::reserve_fd, device_types::DrmDevice, file::OpenFile, file_types::DrmFile,
+        },
         sync::fence::FenceRef,
     },
     task::UserTaskRef,
@@ -609,7 +611,7 @@ pub(in crate::compat::drm) fn handle(
         DRM_IOCTL_VIRTGPU_MAP => map(open, record(payload)?),
         DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST => transfer(open, record(payload)?, true),
         DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST => transfer(open, record(payload)?, false),
-        DRM_IOCTL_VIRTGPU_WAIT => wait(open, record(payload)?),
+        DRM_IOCTL_VIRTGPU_WAIT => wait(&open.core, record(payload)?),
         DRM_IOCTL_VIRTGPU_EXECBUFFER => execbuffer(current, open, record(payload)?),
         _ => Err(NEG_EINVAL),
     }
@@ -856,6 +858,7 @@ fn resource_create(open: &Client, request: &mut DrmVirtgpuResourceCreate) -> Res
             blob_mem: 0,
             blob_flags: 0,
             is_blob: false,
+            initialization: None,
         },
     )?;
     request.bo_handle = handle;
@@ -925,13 +928,13 @@ fn transfer(open: &Client, request: &DrmVirtgpu3dTransferToHost, to_host: bool) 
     .map(|_| ())
 }
 
-fn wait(open: &Client, request: &DrmVirtgpu3dWait) -> Result<(), i32> {
-    private_for_open(&open.core)?;
+pub(in crate::compat::drm) fn wait(open: &OpenFile, request: &DrmVirtgpu3dWait) -> Result<(), i32> {
+    private_for_open(open)?;
     if request.flags & !VIRTGPU_WAIT_NOWAIT != 0 {
         return Err(NEG_EINVAL);
     }
 
-    let pin = GemPin::lookup(&open.core, request.handle).ok_or(NEG_ENOENT)?;
+    let pin = GemPin::lookup(open, request.handle).ok_or(NEG_ENOENT)?;
     // SAFETY: The lookup pin owns the object and its reservation.
     let resv = unsafe { (*pin.as_ptr()).resv.as_ref() }.ok_or(NEG_EINVAL)?;
     wait_reservation(resv, request.flags & VIRTGPU_WAIT_NOWAIT != 0)
@@ -1048,16 +1051,19 @@ fn blob_create(
             virgl.create_blob(context, descriptor, backing.clone(), &commands, completion)?;
         Ok((resource, virgl.command_resource_id(resource)))
     };
-    let (resource, resource_id) = if commands.is_empty() {
-        with_virgl(render, |virgl| {
+    let ((resource, resource_id), initialization) = if commands.is_empty() {
+        let created = with_virgl(render, |virgl| {
             let result = create(virgl, &mut None);
             virgl.ctrl_notify();
             result
-        })?
+        })?;
+        (created, None)
     } else {
         // SAFETY: The active ioctl retains the file and its private owner.
         let private = unsafe { file_private(file) }?;
-        submit_reserved(render, RenderDependencies::Context(private, &[]), create)?.0
+        let (created, fence) =
+            submit_reserved(render, RenderDependencies::Context(private, &[]), create)?;
+        (created, Some(fence))
     };
     let resource_id = resource_id.map_err(|error| {
         gem::retire(render, resource, None);
@@ -1083,6 +1089,7 @@ fn blob_create(
             blob_mem: request.blob_mem,
             blob_flags: request.blob_flags,
             is_blob: true,
+            initialization,
         },
     )?;
     request.bo_handle = handle;

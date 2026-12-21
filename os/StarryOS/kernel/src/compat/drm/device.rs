@@ -805,7 +805,21 @@ mod tests {
         // Both fake renderers can release local handle 1. Only the owner of
         // the GEM object should receive the request, after the last GEM pin.
         let resource = BufferHandle::new(NonZeroU64::new(1).unwrap());
-        let (handle, pin) = gem::tests::publish_host_resource(&open, resource);
+        let initialization = fence::tests::withheld_completion();
+        let (handle, pin) =
+            gem::tests::publish_host_resource(&open, resource, initialization.clone());
+        let wait = linux_drm_uapi::virtgpu::DrmVirtgpu3dWait {
+            handle,
+            flags: linux_drm_uapi::virtgpu::VIRTGPU_WAIT_NOWAIT,
+        };
+        assert_eq!(
+            virtgpu::wait(&open, &wait),
+            Err(-crate::compat::drm::runtime::config::EBUSY)
+        );
+        // SAFETY: The fixture owns the reference representing this exact
+        // initialization response, independently of the published GEM.
+        unsafe { crate::compat::drm::sync::dma_fence::dma_fence_signal(initialization.as_ptr()) };
+        assert_eq!(virtgpu::wait(&open, &wait), Ok(()));
         drop(private);
         drop(owner);
         open.close_handle(handle).unwrap();

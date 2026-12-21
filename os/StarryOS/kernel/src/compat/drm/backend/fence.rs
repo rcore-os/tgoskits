@@ -895,11 +895,17 @@ unsafe extern "C" fn release_fence(fence: *mut DmaFence) {
 }
 
 #[cfg(all(test, not(axtest)))]
-mod tests {
+pub(in crate::compat::drm) mod tests {
     use core::num::NonZeroU64;
 
     use super::*;
     use crate::compat::drm::sync::dma_fence::dma_fence_is_signaled;
+
+    /// A real DRM fence whose matching device response is held by the test.
+    pub(in crate::compat::drm) fn withheld_completion() -> FenceRef {
+        // SAFETY: The allocator returns one owned fence reference or null.
+        unsafe { FenceRef::from_owned(allocate_fence()) }.unwrap()
+    }
 
     #[test]
     fn independent_completions_do_not_block_or_release_unconfirmed_owners() {

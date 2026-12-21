@@ -18,6 +18,8 @@ pub(crate) use host::{Mutex, WaitQueue};
 mod host {
     extern crate std;
 
+    #[cfg(test)]
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::{
         sync::{Condvar, Mutex as StdMutex, MutexGuard},
         time::{Duration, Instant},
@@ -39,6 +41,8 @@ mod host {
     pub(crate) struct WaitQueue {
         generation: Mutex<u64>,
         changed: Condvar,
+        #[cfg(test)]
+        conditional_parks: AtomicUsize,
     }
 
     impl WaitQueue {
@@ -46,6 +50,8 @@ mod host {
             Self {
                 generation: Mutex::new(0),
                 changed: Condvar::new(),
+                #[cfg(test)]
+                conditional_parks: AtomicUsize::new(0),
             }
         }
 
@@ -88,6 +94,8 @@ mod host {
                 if *generation == seen {
                     // The generation check closes the race between testing
                     // the condition and parking on the condvar.
+                    #[cfg(test)]
+                    self.conditional_parks.fetch_add(1, Ordering::Relaxed);
                     let (_generation, _) = self
                         .changed
                         .wait_timeout(generation, remaining)
@@ -101,7 +109,7 @@ mod host {
     mod tests {
         use core::cell::Cell;
 
-        use super::{Duration, WaitQueue};
+        use super::{Duration, Ordering, WaitQueue};
 
         #[test]
         fn host_wait_rechecks_a_notification_sent_during_its_query() {
@@ -114,6 +122,11 @@ mod host {
                 queue.notify_all();
                 false
             }));
+            assert_eq!(
+                queue.conditional_parks.load(Ordering::Relaxed),
+                0,
+                "the wake during the query must prevent a park, not be recovered by timeout"
+            );
         }
     }
 }

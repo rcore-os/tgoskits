@@ -18,6 +18,7 @@ use crate::compat::drm::{
         framebuffer::{drm_framebuffer_init, drm_framebuffer_put},
         framebuffer_types::{DrmFramebuffer, DrmFramebufferFuncs},
         gem::{drm_gem_object_init, drm_gem_object_lookup, drm_gem_object_release},
+        gem_atomic_helper::DMA_RESV_USAGE_WRITE,
         gem_framebuffer_helper::{drm_gem_fb_create_handle, drm_helper_mode_fill_fb_struct},
         gem_mapping::GemPin,
         gem_types::{DrmGemObject, DrmGemObjectFuncs},
@@ -27,6 +28,7 @@ use crate::compat::drm::{
     display::plane::drm_any_plane_has_format,
     runtime::config::{PAGE_SIZE, err_ptr},
     session::{device_types::DrmDevice, file::OpenFile, file_types::DrmFile},
+    sync::fence::FenceRef,
 };
 
 const NEG_EINVAL: i32 = -crate::compat::drm::runtime::config::EINVAL;
@@ -554,6 +556,7 @@ pub(crate) struct VirglObjectInfo {
     pub(crate) blob_mem: u32,
     pub(crate) blob_flags: u32,
     pub(crate) is_blob: bool,
+    pub(super) initialization: Option<FenceRef>,
 }
 
 pub(super) fn create_virgl_object(
@@ -575,7 +578,23 @@ pub(super) fn create_virgl_object(
     if info.size == 0 {
         return Err(NEG_EINVAL);
     }
-    allocate_for_file(open, state)
+    let pin = allocate_for_file(open, state)?;
+    if let Some(initialization) = info.initialization {
+        // SAFETY: The unpublished GEM and initialization fence remain pinned
+        // through insertion. On failure, dropping the GEM retires its resource
+        // but does not cancel the accepted command's queued completion.
+        let status = unsafe {
+            super::fence::add_to_object_resv(
+                pin.as_ptr(),
+                initialization.as_ptr(),
+                DMA_RESV_USAGE_WRITE as u32,
+            )
+        };
+        if status != 0 {
+            return Err(status);
+        }
+    }
+    Ok(pin)
 }
 
 /// Metadata needed by the VirtGPU ioctl adapter while the caller owns a GEM
@@ -771,6 +790,7 @@ pub(in crate::compat::drm) mod tests {
     pub(in crate::compat::drm) fn publish_host_resource(
         open: &OpenFile,
         resource: BufferHandle,
+        initialization: FenceRef,
     ) -> (u32, GemPin) {
         let pin = create_virgl_object(
             open,
@@ -787,6 +807,7 @@ pub(in crate::compat::drm) mod tests {
                 blob_mem: linux_drm_uapi::virtgpu::VIRTGPU_BLOB_MEM_HOST3D,
                 blob_flags: 0,
                 is_blob: true,
+                initialization: Some(initialization),
             },
         )
         .unwrap();
