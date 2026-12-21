@@ -1916,6 +1916,42 @@ int main(void)
         syscall(SYS_io_destroy, ctx);
     }
 
+    // 26b. O_NONBLOCK + partial data + VMIN>0 returns the queued bytes
+    //      immediately. Linux n_tty_read gates on input_available_p(tty, 0)
+    //      — any readable byte — and VMIN is only the blocking completion
+    //      condition, not a return threshold (review ZR233 4996683816).
+    {
+        if (drain(), set_cc(3, 0) != 0) {
+            check("nonblock_partial_vmin3_returns_queued", 0,
+                  "tcsetattr failed");
+        } else {
+            if (write(master_fd, "ab", 2) != 2) {
+                check("nonblock_partial_vmin3_returns_queued", 0,
+                      "write master failed");
+            } else {
+                int saved = fcntl(slave_fd, F_GETFL, 0);
+                fcntl(slave_fd, F_SETFL, saved | O_NONBLOCK);
+                char buf[8] = {0};
+                struct timespec t0, t1;
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                ssize_t ret = read(slave_fd, buf, sizeof buf);
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                long ms = elapsed_ms(&t0, &t1);
+                fcntl(slave_fd, F_SETFL, saved);
+                char detail[160];
+                snprintf(detail, sizeof detail,
+                         "ret=%zd buf=%.2s errno=%d elapsed=%ldms (want 2, not EAGAIN)",
+                         ret, buf, ret < 0 ? errno : 0, ms);
+                check("nonblock_partial_vmin3_returns_queued",
+                      ret == 2 && buf[0] == 0x61 && buf[1] == 0x62,
+                      detail);
+                report("nonblock_partial_vmin3_returns_queued",
+                       ret == 2 && buf[0] == 0x61 && buf[1] == 0x62,
+                       ret, 0, ms, detail);
+            }
+        }
+    }
+
     // 27. Once the last slave fd closes, a PTY master AIO read completes
     //     with 0 (EOF). This is the last case: it closes the shared slave fd.
     {

@@ -944,6 +944,12 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             vmin.min(buf.len())
         };
 
+        // Linux n_tty_read gates on input_available_p(tty, 0) — any readable
+        // byte — and then copies. VMIN is the *blocking completion* condition
+        // owned by the caller (file layer / AIO), not a return threshold:
+        // a non-blocking read must deliver a partial buffer immediately, and
+        // a blocking read accumulates through its wait loop until VMIN. The
+        // poll path is the only place VMIN gates readiness.
         let available = self.rx_available();
         if available == 0 {
             if policy.canonical && self.eof_ready.swap(false, Ordering::AcqRel) {
@@ -954,15 +960,16 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             }
             return Err(StarryError::WouldBlock);
         }
+        // Drop the old  WouldBlock gate (review ZR233
+        // 6434491303 / 4996683816): it made O_NONBLOCK + partial data + VMIN>0
+        // report EAGAIN while Linux returns the bytes already queued.
+        let _ = target; // VMIN is enforced by the caller wait loop, not here.
         if !policy.canonical && vtime > 0 {
             // The file layer races this read against the VTIME deadline; return
             // whatever has arrived so it can accumulate or time out.
             let (read, take_id) = self.take_rx(buf);
             unsafe { self.worker_source.wake(IoEvents::OUT) };
             return Ok((read, take_id));
-        }
-        if available < target {
-            return Err(StarryError::WouldBlock);
         }
 
         let (read, take_id) = self.take_rx(buf);
