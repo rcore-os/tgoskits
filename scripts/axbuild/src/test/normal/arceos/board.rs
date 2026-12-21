@@ -123,7 +123,9 @@ impl ArceOS {
             args.board.as_deref(),
         )?;
         if args.list {
-            if groups.iter().any(|group| group.declaration.is_some()) {
+            if std::env::var_os("TG_CATALOG_JSON").is_none()
+                && groups.iter().any(|group| group.declaration.is_some())
+            {
                 println!("arceos board tests: boots={}", groups.len());
                 for group in &groups {
                     if let Some(declaration) = &group.declaration {
