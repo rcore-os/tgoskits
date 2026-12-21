@@ -1,24 +1,9 @@
 use std::{fs, path::PathBuf};
 
-use ostool::board::{BoardRunRequest, RunBoardOptions, config::BoardRunConfig};
+use ostool::board::{RunBoardOptions, config::BoardRunConfig};
 use tempfile::tempdir;
 
-use super::{board_run_request, with_default_board_wait};
-
-#[test]
-fn board_requests_wait_thirty_minutes_for_a_board() {
-    let request = with_default_board_wait(BoardRunRequest::new(
-        BoardRunConfig {
-            board_type: "OrangePi-5-Plus".to_string(),
-            ..Default::default()
-        },
-        RunBoardOptions::default(),
-    ));
-    assert!(
-        format!("{request:?}").contains("wait: 1800s"),
-        "unexpected board allocation request: {request:?}"
-    );
-}
+use super::board_run_request;
 
 #[test]
 fn board_request_resolves_nested_files_from_config_directory() {

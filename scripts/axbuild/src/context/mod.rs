@@ -65,11 +65,7 @@ pub(crate) enum SnapshotPersistence {
 
 const NO_SNAPSHOT_ENV: &str = "AXBUILD_NO_SNAPSHOT";
 
-pub(crate) const DEFAULT_BOARD_WAIT: Duration = Duration::from_secs(30 * 60);
-
-pub(crate) fn with_default_board_wait(request: BoardRunRequest) -> BoardRunRequest {
-    request.with_allocation(None, DEFAULT_BOARD_WAIT)
-}
+const DEFAULT_BOARD_WAIT: Duration = Duration::from_secs(30 * 60);
 
 impl SnapshotPersistence {
     pub(crate) fn should_store(self) -> bool {
@@ -494,35 +490,15 @@ impl AppContext {
         board_config: BoardRunConfig,
         options: RunBoardOptions,
     ) -> anyhow::Result<()> {
-        self.set_build_config_path(build_config_path);
-        let prepare_stage = StageLog::start(format!(
-            "prepare runtime artifact elf={}",
-            elf_path.display()
-        ));
-        let runtime_elf =
-            board_elf::BoardElf::prepare(&elf_path, &self.workspace.axbuild_artifact_dir())?;
-        ostool_build::prepare_runtime_artifact(
-            &mut self.invocation,
-            RuntimeArtifactInput::new(runtime_elf.path(), false),
-        )?;
-        prepare_stage.done();
-
-        let run_stage = StageLog::start("board run prepared artifact");
         if !board_config.session_files.is_empty() {
             bail!(
                 "board config contains `session_files`; use BoardRunRequest::with_session_files \
                  to provide the configuration directory"
             );
         }
-        let board_request = with_default_board_wait(BoardRunRequest::new(board_config, options));
-        let result =
-            ostool_board::run_prepared_board_with_request(&mut self.invocation, board_request)
-                .await;
-        drop(runtime_elf);
-        if result.is_ok() {
-            run_stage.done();
-        }
-        result
+        let board_request = new_board_run_request(board_config, options);
+        self.board_prepared_elf_with_request(elf_path, build_config_path, board_request)
+            .await
     }
 
     pub(crate) async fn board_prepared_elf_with_request(
@@ -663,6 +639,13 @@ pub(crate) fn reject_raw_target_dir_args(cargo: &Cargo) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn new_board_run_request(
+    board_config: BoardRunConfig,
+    options: RunBoardOptions,
+) -> BoardRunRequest {
+    BoardRunRequest::new(board_config, options).with_allocation(None, DEFAULT_BOARD_WAIT)
+}
+
 pub(crate) fn board_run_request(
     board_config_path: &Path,
     board_config: BoardRunConfig,
@@ -675,8 +658,7 @@ pub(crate) fn board_run_request(
             board_config_path.display()
         )
     })?;
-    with_default_board_wait(BoardRunRequest::new(board_config, options))
-        .with_session_files(config_dir, &session_files)
+    new_board_run_request(board_config, options).with_session_files(config_dir, &session_files)
 }
 
 struct StageLog {

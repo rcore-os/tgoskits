@@ -7,8 +7,6 @@ use anyhow::Context;
 use clap::{Args, Subcommand};
 use ostool::board;
 
-use crate::context::DEFAULT_BOARD_WAIT;
-
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// List available remote board types
@@ -98,7 +96,7 @@ pub async fn execute(command: Command) -> anyhow::Result<()> {
             let endpoint =
                 global_config.resolve_endpoint(args.server.server.as_deref(), args.server.port)?;
             if args.session_files.is_empty() {
-                connect_board(endpoint, &args.board_type).await
+                board::connect_board_endpoint(endpoint, &args.board_type).await
             } else {
                 connect_with_session_files(endpoint, &args.board_type, &args.session_files).await
             }
@@ -107,78 +105,17 @@ pub async fn execute(command: Command) -> anyhow::Result<()> {
     }
 }
 
-async fn acquire_board_session(
-    endpoint: board::global_config::BoardEndpoint,
-    board_type: &str,
-) -> anyhow::Result<(
-    board::client::BoardServerClient,
-    board::session::BoardSession,
-)> {
-    let client = board::client::BoardServerClient::connect(endpoint).await?;
-    let session = board::session::BoardSession::acquire_waiting(
-        client.clone(),
-        board_type,
-        None,
-        DEFAULT_BOARD_WAIT,
-    )
-    .await?;
-    Ok((client, session))
-}
-
-fn print_allocated_board_session(session: &board::session::BoardSession, board_type: &str) {
-    println!("Allocated board session:");
-    println!("  board_type: {board_type}");
-    println!("  board_id: {}", session.info().board_id);
-    println!("  lease_expires_at: {}", session.info().lease_expires_at);
-    println!("  boot_mode: {}", session.info().boot_mode);
-}
-
-async fn finish_session(
-    session: board::session::BoardSession,
-    run_result: anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let release_result = session.release().await;
-    match (run_result, release_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(()), Err(error)) => Err(error),
-        (Err(run_error), Err(release_error)) => Err(run_error.context(format!(
-            "failed to release board session: {release_error:#}"
-        ))),
-    }
-}
-
-async fn connect_board(
-    endpoint: board::global_config::BoardEndpoint,
-    board_type: &str,
-) -> anyhow::Result<()> {
-    let (client, session) = acquire_board_session(endpoint, board_type).await?;
-    print_allocated_board_session(&session, board_type);
-    let run_result = if session.info().serial_available {
-        let ws_path = session
-            .info()
-            .ws_url
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("server did not return a serial websocket URL"))?;
-        let ws_url = client.resolve_ws_url(ws_path)?;
-        board::terminal::run_serial_terminal(ws_url, client.websocket_authorization().await?).await
-    } else {
-        println!("Board has no serial configuration; keeping session alive until Ctrl+C.");
-        tokio::signal::ctrl_c()
-            .await
-            .context("failed to wait for Ctrl+C")?;
-        Ok(())
-    };
-    finish_session(session, run_result).await
-}
-
 pub(crate) async fn connect_with_session_files(
     endpoint: board::global_config::BoardEndpoint,
     board_type: &str,
     session_files: &[SessionFileArg],
 ) -> anyhow::Result<()> {
-    let (client, session) = acquire_board_session(endpoint, board_type).await?;
-    print_allocated_board_session(&session, board_type);
+    let (client, session) = board::acquire_board_session_endpoint(endpoint, board_type).await?;
+    println!("Allocated board session:");
+    println!("  board_type: {board_type}");
+    println!("  board_id: {}", session.info().board_id);
+    println!("  lease_expires_at: {}", session.info().lease_expires_at);
+    println!("  boot_mode: {}", session.info().boot_mode);
 
     let run_result = async {
         session.context().await?;
@@ -211,7 +148,15 @@ pub(crate) async fn connect_with_session_files(
     }
     .await;
 
-    finish_session(session, run_result).await
+    let release_result = session.release().await;
+    match (run_result, release_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Err(run_error), Err(release_error)) => Err(run_error.context(format!(
+            "failed to release board session: {release_error:#}"
+        ))),
+    }
 }
 
 #[cfg(test)]
