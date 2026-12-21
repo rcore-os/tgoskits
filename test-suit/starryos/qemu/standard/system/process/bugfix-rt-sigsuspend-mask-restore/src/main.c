@@ -524,10 +524,33 @@ static void test_jsc_suspend_resume_handshake(void) {
           "case3_jsc_suspend_resume", msg);
 }
 
+/* The blocked set must never contain SIGKILL/SIGSTOP: Linux
+ * `set_current_blocked` (and the sigreturn restore path that calls it) drops
+ * the unmaskable bits on every architecture, so this generic mask contract is
+ * asserted here rather than inside an aarch64-specific frame test. */
+static void test_unmaskable_bits_never_blocked(void)
+{
+    sigset_t set, got;
+
+    sigemptyset(&set);
+    sigaddset(&set, SIGKILL);
+    sigaddset(&set, SIGSTOP);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    sigemptyset(&got);
+    sigprocmask(SIG_SETMASK, NULL, &got);
+    if (sigismember(&got, SIGKILL) || sigismember(&got, SIGSTOP)) {
+        fprintf(stderr,
+                "FAIL: SIGKILL/SIGSTOP present in the blocked set after "
+                "sigprocmask\n");
+        failures++;
+    }
+}
+
 int main(void) {
     test_pending_sigcont_before_sigsuspend();
     test_queued_sigtstp_and_parked_sigstop_sigsuspend();
     test_jsc_suspend_resume_handshake();
+    test_unmaskable_bits_never_blocked();
 
     if (failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", failures);

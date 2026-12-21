@@ -121,9 +121,59 @@ static void check_signal_pstate(pid_t pid, pid_t tid)
     check_invalid_pstate(PSTATE_IRQ_MASK, "rt_sigreturn rejects DAIF.I with SIGSEGV");
 }
 
+/* An untouched frame must resume normally, and a frame whose RES0 pstate bits
+ * are set must resume with those bits cleared — neither may die. */
+static void legal_state_handler(int signo, siginfo_t *info, void *opaque)
+{
+    (void)signo;
+    (void)info;
+    (void)opaque;
+}
+
+static void res0_state_handler(int signo, siginfo_t *info, void *opaque)
+{
+    (void)signo;
+    (void)info;
+    ucontext_t *ctx = opaque;
+    /* Bit20 sits inside the architecturally reserved SPSR range 20:13; only a
+     * kernel that clears RES0 bits before `eret` can resume the child. */
+    ctx->uc_mcontext.pstate |= UINT64_C(1) << 20;
+}
+
+static void check_resume_child(void (*handler)(int, siginfo_t *, void *),
+                               const char *description)
+{
+    char message[192];
+    pid_t child = fork();
+    if (child == 0) {
+        struct sigaction action = {0};
+        action.sa_sigaction = handler;
+        action.sa_flags = SA_SIGINFO;
+        sigemptyset(&action.sa_mask);
+        if (sigaction(SIGUSR1, &action, NULL) != 0)
+            _exit(2);
+        if (syscall(SYS_tgkill, getpid(), gettid(), SIGUSR1) != 0)
+            _exit(3);
+        _exit(0); /* rt_sigreturn resumed the interrupted code. */
+    }
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    snprintf(message, sizeof(message), "%s (wait status=0x%x)", description,
+             waited == child ? (unsigned int)status : ~0u);
+    CHECK(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          message);
+}
+
 int main(void)
 {
     TEST_START("AArch64 signal PSTATE round trip");
     check_signal_pstate(getpid(), gettid());
+    check_resume_child(legal_state_handler,
+                       "untampered sigreturn frame resumes normally");
+    check_resume_child(res0_state_handler,
+                       "RES0-tampered pstate cleared, child resumes safely");
     TEST_DONE();
 }
