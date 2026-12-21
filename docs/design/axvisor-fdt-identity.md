@@ -37,6 +37,8 @@ ITS 允许多实例。`its::install_registers()` 先按 profile 路径绑定；�
 由宿主派生 DTB 时，只有宿主未启用调频且直通客户机通过原生物理 CPU 标识选中了带 OPP 的 CPU，
 才保留 CPU 时钟、OPP、供电、PVTM、NVMEM 和温控绑定。其他情况移除这些属性。
 CPU idle-state 和缓存引用始终移除。实例注册时检查原生调频权限互斥，销毁实例后释放。
+该自动投影与互斥登记仅覆盖宿主派生 DTB；显式 `dtb_path` 路径不做自动归属判定，
+自带 DTB 中的原生 CPU 调频绑定由调用方负责避免冲突。
 详见[客户机配置中的 CPU 调频](../docs/architecture/axvisor/guest-configuration.md#cpu-调频)。
 
 ### 2.2 失败与验证
