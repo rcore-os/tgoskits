@@ -6,7 +6,7 @@
 
 extern crate std;
 
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
     mem::size_of,
     num::NonZeroUsize,

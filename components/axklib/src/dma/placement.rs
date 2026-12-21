@@ -324,6 +324,7 @@ mod tests {
     use alloc::vec::Vec;
     use core::num::{NonZeroU64, NonZeroUsize};
 
+    use ax_alloc::{PageLayout, Placement};
     use ax_memory_addr::VirtAddr;
     use dma_api::DirectWindow;
 
