@@ -199,6 +199,15 @@ impl TaskSystem {
         thread: ThreadId,
         policy: SchedulePolicy,
     ) -> Result<(), TaskError> {
+        self.update_thread_policy(thread, None, policy).map(|_| ())
+    }
+
+    pub(crate) fn update_thread_policy(
+        &self,
+        thread: ThreadId,
+        expected: Option<SchedulePolicy>,
+        policy: SchedulePolicy,
+    ) -> Result<bool, TaskError> {
         policy.validate()?;
         // Allocate the affinity snapshot before entering IRQ-disabled cold
         // domains. Copying into this fixed-topology buffer is allocation-free.
@@ -222,6 +231,11 @@ impl TaskSystem {
         let mut sched = sched_cell.lock();
         if sched.lifecycle.state() == ThreadState::Exited {
             return Err(TaskError::NotReady);
+        }
+        // Compare under the writer lock before reserving bandwidth or publishing
+        // an update. A temporary PI donation does not change the base policy.
+        if expected.is_some_and(|old| old != sched.policy.base) {
+            return Ok(false);
         }
         affinity.copy_from_set(&sched.affinity.requested_affinity)?;
         let applied_reservation = sched.deadline.bandwidth.reservation_scaled();
@@ -289,7 +303,7 @@ impl TaskSystem {
             }
             (None, false) => {}
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Returns a copy of the thread CPU affinity mask.

@@ -110,22 +110,36 @@ cfg_task! {
     pub fn ax_set_current_priority(prio: isize) -> crate::ApiResult {
         use ax_runtime::task::sched::Nice;
 
-        let nice = i8::try_from(prio)
-            .ok()
-            .and_then(|value| Nice::new(value).ok())
-            .ok_or(crate::ApiError::InvalidInput)?;
         let thread = task_result(
             ax_runtime::task::thread::current::current_thread_handle(),
             "read current task handle",
         )?;
-        let policy = thread.base_policy();
-        let SchedulePolicy::Fair { mode, .. } = policy else {
-            return Err(crate::ApiError::OperationNotSupported);
-        };
-        task_result(
-            thread.set_policy(SchedulePolicy::fair(nice, mode)),
+        let base = thread.base_policy();
+        let mut updated = base;
+        match &mut updated {
+            SchedulePolicy::Fair { nice, .. } => {
+                *nice = i8::try_from(prio)
+                    .ok()
+                    .and_then(|value| Nice::new(value).ok())
+                    .ok_or(crate::ApiError::InvalidInput)?;
+            }
+            SchedulePolicy::Fifo { priority } | SchedulePolicy::RoundRobin { priority, .. } => {
+                *priority = u8::try_from(prio)
+                    .ok()
+                    .and_then(|value| RtPriority::new(value).ok())
+                    .ok_or(crate::ApiError::InvalidInput)?;
+            }
+            SchedulePolicy::Deadline(_) | SchedulePolicy::KernelStop => {
+                return Err(crate::ApiError::OperationNotSupported);
+            }
+        }
+        if !task_result(
+            thread.set_policy_if(base, updated),
             "set current task priority",
-        )
+        )? {
+            return Err(crate::ApiError::PriorityUpdateFailed);
+        }
+        Ok(())
     }
 
     fn check_app_policy(policy: SchedulePolicy) -> crate::ApiResult {

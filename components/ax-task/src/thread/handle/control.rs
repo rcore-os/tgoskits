@@ -25,6 +25,24 @@ impl ThreadHandle {
         runtime_task_system()?.set_thread_policy(thread, policy)
     }
 
+    /// Replaces the base policy only if it still equals `expected`.
+    ///
+    /// Returns `Ok(true)` on success or `Ok(false)` on a mismatch, without
+    /// overwriting another writer's changes. The comparison is by value and
+    /// ignores inherited priority. The replacement is validated first.
+    ///
+    /// # Errors
+    ///
+    /// Context, validation and scheduler errors are the same as for [`Self::set_policy`].
+    pub fn set_policy_if(
+        &self,
+        expected: SchedulePolicy,
+        policy: SchedulePolicy,
+    ) -> Result<bool, TaskError> {
+        validate_task_context()?;
+        runtime_task_system()?.update_thread_policy(self.id(), Some(expected), policy)
+    }
+
     /// Returns a copy of a thread's CPU affinity.
     pub fn affinity(&self) -> Result<CpuSet, TaskError> {
         let thread = self.id();
