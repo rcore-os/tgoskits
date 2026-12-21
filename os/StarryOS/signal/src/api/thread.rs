@@ -784,9 +784,14 @@ impl ThreadSignalManager {
         *depth = depth.saturating_sub(1);
     }
 
-    /// Gets current pending signals.
+    /// Gets signals pending for this thread or shared by its process.
     pub fn pending(&self) -> SignalSet {
         self.pending.lock_irqsave().set | self.proc.pending()
+    }
+
+    /// Gets the thread's private pending signals, excluding the process queue.
+    pub fn private_pending(&self) -> SignalSet {
+        self.pending.lock_irqsave().set
     }
 
     /// Resets the alternate signal stack to the default (disabled, addr=0)

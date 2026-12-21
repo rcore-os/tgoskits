@@ -46,8 +46,14 @@ pub(crate) fn fail_next_exec_file_table_snapshot_for_test() {
 /// Mirrors Linux `do_execveat_common` after `point_of_no_return`. The old
 /// image must not resume, even if it had installed a SIGSEGV handler.
 fn irreversible_exec_failure(current: &UserTaskRef, error: StarryError) -> StarryError {
-    // Linux's fatal_signal_pending() tests the calling thread's SIGKILL.
-    if !current.as_thread().signal().pending().has(Signo::SIGKILL) {
+    // Linux's fatal_signal_pending() checks the thread's private SIGKILL bit.
+    // Process-directed SIGKILL can still be pending only in the shared queue.
+    if !current
+        .as_thread()
+        .signal()
+        .private_pending()
+        .has(Signo::SIGKILL)
+    {
         force_current_signal(
             current,
             SignalInfo::new_kernel(Signo::SIGSEGV),

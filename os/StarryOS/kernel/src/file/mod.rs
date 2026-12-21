@@ -1404,8 +1404,8 @@ mod tests {
 
     use super::*;
     use crate::task::{
-        PidIdentity, PidReservation, PidReservationKind, PidRoleLease, ProcessData, ROOT_PID_NS,
-        StagedUserTask, Tgid, Tid, UserThreadOptions, new_test_process_data, prepare_user_thread,
+        PidReservation, PidReservationKind, ProcessData, ROOT_PID_NS, StagedUserTask, Tgid, Tid,
+        UserThreadOptions, new_test_process_data, prepare_user_thread,
     };
 
     #[axtest::axtest]
@@ -1571,28 +1571,18 @@ mod tests {
 
     fn stage_with_file_table(
         name: &str,
-        identity: Arc<PidIdentity>,
-        tgid: PidRoleLease<Tgid>,
+        process: Arc<ProcessData>,
         body: impl FnOnce() + Send + 'static,
-    ) -> (StagedUserTask, Arc<ProcessData>) {
+    ) -> StagedUserTask {
+        let identity = process.identity();
         let tid = identity.acquire_role::<Tid>().unwrap();
-        let process = new_test_process_data(identity.clone(), tgid);
         let mut scope = scope_local::Scope::new();
         *FD_TABLE.scope_mut(&mut scope) = Some(FileTableScope::try_new().unwrap());
-        let thread = Thread::new(
-            identity,
-            tid,
-            process.clone(),
-            None,
-            Default::default(),
-            scope,
-        )
-        .unwrap();
-        let staged = prepare_user_thread(body, thread, UserThreadOptions::new(name).unwrap())
+        let thread = Thread::new(identity, tid, process, None, Default::default(), scope).unwrap();
+        prepare_user_thread(body, thread, UserThreadOptions::new(name).unwrap())
             .unwrap()
             .stage()
-            .unwrap();
-        (staged, process)
+            .unwrap()
     }
 
     /// Runs `body` in a real task that owns a fresh private file table.
@@ -1601,7 +1591,7 @@ mod tests {
             PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
         let identity = reservation.identity();
         let tgid = identity.acquire_role::<Tgid>().unwrap();
-        let (staged, _) = stage_with_file_table(name, identity, tgid, body);
+        let staged = stage_with_file_table(name, new_test_process_data(identity, tgid), body);
         assert_eq!(staged.activate().join(), 0, "task body assertions failed");
         drop(reservation);
     }
@@ -2135,13 +2125,30 @@ mod tests {
         let (init_id, init_tgid) = new_test_process_identity(&namespace);
         let init = new_test_process_data(init_id.clone(), init_tgid);
 
-        for pending_kill in [false, true] {
+        enum PendingKill {
+            None,
+            Shared,
+            Private,
+        }
+
+        for pending_kill in [PendingKill::None, PendingKill::Private, PendingKill::Shared] {
+            let shared_kill = matches!(pending_kill, PendingKill::Shared);
+            let private_kill = matches!(pending_kill, PendingKill::Private);
             let (identity, tgid) = new_test_process_identity(&namespace);
-            let (staged, process) = stage_with_file_table(
-                "exec-fd-snapshot-failure",
-                identity.clone(),
-                tgid,
-                move || {
+            let process = new_test_process_data(identity.clone(), tgid);
+            if shared_kill {
+                // With no registered thread yet, normal process-directed
+                // publication queues SIGKILL without broadcasting it. This
+                // reproduces the shared-only state without a timing race.
+                assert!(
+                    process
+                        .signal
+                        .send_signal(SignalInfo::new_kernel(Signo::SIGKILL), false)
+                        .is_none()
+                );
+            }
+            let staged =
+                stage_with_file_table("exec-fd-snapshot-failure", process.clone(), move || {
                     let task = current_user_task();
                     let thread = task.as_thread();
                     let table = current_fd_table();
@@ -2161,30 +2168,37 @@ mod tests {
                     let actions = thread.proc_data.signal.actions();
                     actions.lock_irqsave()[Signo::SIGSEGV].disposition =
                         SignalDisposition::Handler(segv_handler);
-                    if pending_kill {
+                    if private_kill {
                         // Seed only the pre-existing signal for this case.
                         assert!(queue_thread_signal(
                             thread,
                             SignalInfo::new_kernel(Signo::SIGKILL)
                         ));
-                        assert!(thread.signal().pending().has(Signo::SIGKILL));
                     }
+                    let signal = thread.signal();
+                    assert_eq!(signal.process().pending().has(Signo::SIGKILL), shared_kill);
+                    assert_eq!(signal.private_pending().has(Signo::SIGKILL), private_kill);
 
-                    let mut context = UserContext::new(0, 0, 0);
+                    let mut context = UserContext::new(0, 0usize.into(), 0);
                     fail_next_exec_file_table_snapshot_for_test();
                     assert!(matches!(
                         do_execve(&task, &mut context, loc, path.into(), null(), null()),
                         Err(StarryError::NoMemory)
                     ));
-                    let pending = thread.signal().pending();
-                    assert_eq!(pending.has(Signo::SIGKILL), pending_kill);
-                    assert_eq!(pending.has(Signo::SIGSEGV), !pending_kill);
+                    let pending = signal.private_pending();
+                    assert_eq!(pending.has(Signo::SIGKILL), private_kill);
+                    assert_eq!(signal.process().pending().has(Signo::SIGKILL), shared_kill);
+                    assert_eq!(
+                        pending.has(Signo::SIGSEGV),
+                        !private_kill,
+                        "a shared-only SIGKILL must not suppress the forced SIGSEGV"
+                    );
                     assert_eq!(
                         matches!(
                             actions.lock_irqsave()[Signo::SIGSEGV].disposition,
                             SignalDisposition::Default
                         ),
-                        !pending_kill,
+                        !private_kill,
                         "only forced SIGSEGV overrides the old image's handler"
                     );
                     assert!(Arc::ptr_eq(&current_fd_table(), &table));
@@ -2205,8 +2219,7 @@ mod tests {
                     retire_file_table_scope(sharer);
                     assert_eq!(kept.closes(), 1);
                     assert_eq!(table.read().count(), 0);
-                },
-            );
+                });
             staged.with_task(|task| {
                 task.as_thread().attach_pid_task(task);
                 process.proc.add_thread(task.as_thread().tid_number());
@@ -2217,7 +2230,7 @@ mod tests {
                 identity.is_zombie(),
                 "the exec subject must become waitable"
             );
-            let expected = if pending_kill {
+            let expected = if private_kill {
                 (CLD_KILLED as i32, Signo::SIGKILL as i32)
             } else {
                 (CLD_DUMPED as i32, Signo::SIGSEGV as i32)
