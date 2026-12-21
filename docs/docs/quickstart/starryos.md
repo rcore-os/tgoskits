@@ -113,6 +113,23 @@ cargo starry qemu
 > `starry rootfs` 当前使用 `--arch`，不是 `--target`。  
 > `starry qemu` 的 `--target` 可接受完整 target triple，也可接受简写架构名。
 
+### 2.5 离线启动
+
+如果 `cargo starry qemu` 在同步镜像索引或下载 rootfs 时提示 `failed to request`，可以先在能访问 GitHub 的机器上准备同架构镜像。以 RISC-V 64 为例，在已配置好工具链的 TGOSKits 仓库根目录执行以下命令，等待 `rootfs ready at` 输出镜像路径。
+
+```bash
+cargo starry rootfs --arch riscv64
+```
+
+将该路径下已解压的 `rootfs-riscv64-alpine.img` 复制到离线机器的仓库根目录。离线机器需要提前装好 QEMU、工具链和构建依赖。选好相同架构的预设后，使用带目录前缀的路径启动。
+
+```bash
+cargo starry defconfig qemu-riscv64
+cargo starry qemu --rootfs ./rootfs-riscv64-alpine.img --rootfs-write-policy discard
+```
+
+保留文件名前的 `./`。单独传文件名或 `alpine` 会按[托管镜像](../rootfs/overview.md)解析，仍需访问镜像索引。自备镜像应放在 `target/axbuild/rootfs` 和自定义的 `TGOS_IMAGE_EXTRACT_DIR` 之外。`discard` 将本次写入留在临时快照中，省略该选项时，显式指定的镜像会保留客户机写入。
+
 ## 3. 开发板快速启动
 
 开发板路径复用 `cargo starry defconfig BOARD_NAME` 选择构建配置，但 rootfs 来源、镜像传输方式和启动固件由具体硬件决定。以下三种板卡分别覆盖 LoongArch64 SATA、RISC-V SD 卡和 ostool-server 管理路径，不能互换 U-Boot 地址或根设备参数。

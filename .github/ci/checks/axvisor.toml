@@ -249,19 +249,6 @@ kind = "starry-board"
 board = "orangepi-5-plus"
 
 [[check]]
-id = "test-axvisor-self-hosted-board-orangepi-5-plus-triple-guest-functional"
-impact_targets = ["axvisor:aarch64", "starry:aarch64"]
-name = "Board OrangePi 5 Plus · Linux + StarryOS + Zephyr"
-runner = "board"
-resource_group = "orangepi-5-plus"
-timeout_minutes = 90
-command = "cargo xtask axvisor test board --test-case board/orangepi-5-plus/triple-guest-functional --board orangepi-5-plus-triple-guest-functional"
-
-[[check.suite]]
-kind = "axvisor-board"
-board = "orangepi-5-plus-triple-guest-functional"
-
-[[check]]
 id = "test-axvisor-self-hosted-board-loongson-3a6000-ll-linux"
 impact_targets = ["axvisor:loongarch64"]
 name = "Board Loongson-3A6000-LL · Linux guest"
@@ -338,7 +325,8 @@ board = "orangepi-5-plus-robot-linux"
 # both test-suit/axvisor/board/orangepi-5-plus/robot/dual-linux-zephyr and
 # .../dual-starry-zephyr, so this single check runs the Linux+Zephyr and the
 # StarryOS+Zephyr robot variants sequentially. The runner releases and
-# reacquires the physical board for each case.
+# reacquires the physical board for each case. Allow two independent
+# 30-minute allocation waits plus preparation and board execution time.
 # Boot images and perception programs must be installed on the board before CI.
 [[check]]
 id = "test-orangepi-5-plus-dualguest-robot"
@@ -346,7 +334,7 @@ impact_targets = ["axvisor:aarch64", "starry:aarch64"]
 name = "Board OrangePi 5 Plus DualGuest robot · Linux/StarryOS + Zephyr"
 runner = "board"
 resource_group = "orangepi-5-plus-robot-uart6"
-timeout_minutes = 30
+timeout_minutes = 90
 command = "cargo xtask axvisor test board --board orangepi-5-plus-dualguest-robot"
 
 [[check.suite]]

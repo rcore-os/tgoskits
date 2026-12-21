@@ -11,19 +11,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ax_std::os::arceos::{
-    api::{
-        task as api,
-        task::{AxCpuMask, AxWaitQueueHandle, ax_set_current_affinity},
-    },
-    modules::ax_hal::percpu::this_cpu_id,
-    task::{
-        sched::{CpuId, CpuSet, FairMode, Nice, RtPriority, SchedulePolicy},
-        thread::{
-            ThreadHandle, ThreadId,
-            current::{current_thread_id, set_current_thread_affinity},
+use ax_std::{
+    os::arceos::{
+        api::{
+            task as api,
+            task::{AxWaitQueueHandle, ax_set_current_affinity},
+        },
+        modules::ax_hal::percpu::this_cpu_id,
+        task::{
+            sched::{CpuId, CpuSet, FairMode, Nice},
+            thread::{
+                ThreadHandle, ThreadId,
+                current::{current_thread_handle, current_thread_id, set_current_thread_affinity},
+            },
         },
     },
+    thread::{AxCpuMask, Builder, RtPriority, SchedulePolicy},
 };
 
 const PROGRESS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -67,22 +70,67 @@ fn wait_for_preemption(mut condition: impl FnMut() -> bool) -> bool {
     condition()
 }
 
+fn initial_policy_and_affinity(cpu_count: usize) {
+    use ax_std::{
+        StdError,
+        os::arceos::{api::ApiError, task::thread::TaskError},
+    };
+
+    for (builder, error) in [
+        (
+            Builder::new().policy(SchedulePolicy::KernelStop),
+            ApiError::OperationNotSupported,
+        ),
+        (
+            Builder::new().affinity(AxCpuMask::new()),
+            ApiError::InvalidInput,
+        ),
+        (
+            Builder::new().policy(SchedulePolicy::RoundRobin {
+                priority: RtPriority::new(25).unwrap(),
+                quantum_ns: 0,
+            }),
+            ApiError::Task(TaskError::InvalidRoundRobinQuantum),
+        ),
+    ] {
+        assert!(matches!(
+            builder.spawn(|| panic!("rejected thread ran")),
+            Err(StdError::Api(actual)) if actual == error
+        ));
+    }
+
+    let policy =
+        SchedulePolicy::round_robin_with_quantum(RtPriority::new(25).unwrap(), 7_000_000).unwrap();
+    let worker = Builder::new()
+        .policy(policy)
+        .affinity(AxCpuMask::one_shot(1))
+        .spawn(|| {
+            let cpu = this_cpu_id();
+            let current = current_thread_handle().unwrap();
+            (cpu, current.base_policy(), current.affinity().unwrap())
+        })
+        .unwrap();
+    assert_eq!(
+        worker.join().unwrap(),
+        (1, policy, single_cpu(cpu_count, 1))
+    );
+}
+
 fn higher_priority_wake_preempts_current() {
     WAKE_READY.store(false, Ordering::Release);
     WAKE_GO.store(false, Ordering::Release);
     WAKE_RAN.store(false, Ordering::Release);
     assert!(ax_set_current_affinity(AxCpuMask::one_shot(0)).is_ok());
 
-    let worker = thread::spawn(|| {
-        assert!(ax_set_current_affinity(AxCpuMask::one_shot(0)).is_ok());
-        ax_std::thread::set_current_policy(SchedulePolicy::fifo(
-            RtPriority::new(80).expect("priority 80 must be valid"),
-        ))
-        .expect("RT wakee must enter FIFO policy");
-        WAKE_READY.store(true, Ordering::Release);
-        api::ax_wait_queue_wait_until(&WAKE_WAIT, || WAKE_GO.load(Ordering::Acquire), None);
-        WAKE_RAN.store(true, Ordering::Release);
-    });
+    let worker = Builder::new()
+        .affinity(AxCpuMask::one_shot(0))
+        .policy(SchedulePolicy::fifo(RtPriority::new(80).unwrap()))
+        .spawn(|| {
+            WAKE_READY.store(true, Ordering::Release);
+            api::ax_wait_queue_wait_until(&WAKE_WAIT, || WAKE_GO.load(Ordering::Acquire), None);
+            WAKE_RAN.store(true, Ordering::Release);
+        })
+        .expect("spawn FIFO wakee");
 
     wait_until(
         || WAKE_READY.load(Ordering::Acquire),
@@ -322,6 +370,7 @@ pub fn run() -> crate::TestResult {
         cpu_count >= 3,
         "task-rt-policy requires at least three CPUs"
     );
+    initial_policy_and_affinity(cpu_count);
     tick_accounting::run(cpu_count);
     higher_priority_wake_preempts_current();
     preempted_rt_donor_is_pushed_to_a_lower_priority_cpu(cpu_count);

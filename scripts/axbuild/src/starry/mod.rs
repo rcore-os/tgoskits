@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use ostool::{
-    board::{BoardRunRequest, RunBoardOptions, config::BoardRunConfig},
+    board::{RunBoardOptions, config::BoardRunConfig},
     build::config::Cargo,
 };
 
 use crate::context::{
     AppContext, RequestEnvironment, ResolvedStarryRequest, SnapshotPersistence, StarryCliArgs,
-    board_run_request,
+    board_run_request, new_board_run_request,
 };
 
 pub(crate) mod apk;
@@ -397,7 +397,7 @@ impl Starry {
                     "[axbuild] board session upload root: {}",
                     assets.root.display()
                 );
-                BoardRunRequest::new(board_config, options)
+                new_board_run_request(board_config, options)
                     .with_session_files(&assets.root, &assets.relative_paths)?
             }
             None => board_run_request(&board_config_path, board_config, options)?,

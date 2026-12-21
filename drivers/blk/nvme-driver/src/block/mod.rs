@@ -50,7 +50,7 @@ pub struct NvmeBlockDriver {
     next_queue_id: usize,
     initialization_started: bool,
     ready: bool,
-    stopped: bool,
+    shutdown_started: bool,
     intx_source: Option<Arc<dyn NvmeIntxSource>>,
 }
 
@@ -72,7 +72,7 @@ impl NvmeBlockDriver {
             next_queue_id: 0,
             initialization_started: false,
             ready: false,
-            stopped: false,
+            shutdown_started: false,
             intx_source: None,
         }
     }
@@ -148,7 +148,7 @@ impl NvmeBlockDriver {
     }
 
     fn create_resources(&mut self, target_queues: usize) -> Result<ControllerUpdate, BlkError> {
-        if self.stopped || !self.ready || target_queues == 0 {
+        if !self.ready || target_queues == 0 {
             return Err(BlkError::NotSupported);
         }
 
@@ -214,7 +214,7 @@ impl NvmeBlockDriver {
     }
 
     fn rearm_source(&mut self, source_id: usize) -> Result<(), BlkError> {
-        if !self.initialization_started || self.stopped {
+        if !self.initialization_started {
             return Err(BlkError::InvalidRequest);
         }
         self.nvme
@@ -222,27 +222,19 @@ impl NvmeBlockDriver {
             .map_err(nvme_error_to_block)
     }
 
-    fn stop_controller(&mut self) -> Result<ControllerUpdate, BlkError> {
-        if !self.stopped {
-            self.nvme.mask_all_interrupt_sources();
-            self.nvme.shutdown();
-            self.stopped = true;
-            self.ready = false;
-        }
-        Ok(ControllerUpdate::state(if self.nvme.shutdown_complete() {
+    fn shutdown_progress(&self) -> ControllerUpdate {
+        ControllerUpdate::state(if self.nvme.shutdown_complete() {
             ControllerState::Shutdown
         } else {
             ControllerState::RegisterPending {
                 retry_after: REGISTER_RETRY_DELAY,
             }
-        }))
+        })
     }
 
     fn quiesce_interrupts(&mut self) -> ControllerUpdate {
         self.nvme.mask_all_interrupt_sources();
-        ControllerUpdate::state(if self.stopped {
-            ControllerState::Shutdown
-        } else if self.ready {
+        ControllerUpdate::state(if self.ready {
             ControllerState::Ready
         } else {
             ControllerState::WaitingForIrq
@@ -284,6 +276,12 @@ impl BlockController for NvmeBlockDriver {
     }
 
     fn advance(&mut self, event: ControllerEvent) -> Result<ControllerUpdate, BlkError> {
+        // A watchdog can start disable before the runtime asks to quiesce
+        // IRQs. Neither that request nor a late IRQ/rearm may bypass the
+        // register handshake or resume admin queue activity.
+        if self.shutdown_started {
+            return Ok(self.shutdown_progress());
+        }
         match event {
             ControllerEvent::Start { target_queues } => {
                 if self.initialization_started || target_queues == 0 {
@@ -327,9 +325,6 @@ impl BlockController for NvmeBlockDriver {
                 self.apply_initialization_progress(progress)
             }
             ControllerEvent::RegisterRetry => {
-                if self.stopped {
-                    return self.stop_controller();
-                }
                 let progress = self
                     .nvme
                     .retry_initialization()
@@ -345,8 +340,12 @@ impl BlockController for NvmeBlockDriver {
                 }))
             }
             ControllerEvent::QuiesceIrqs => Ok(self.quiesce_interrupts()),
-            ControllerEvent::Watchdog { .. } => self.stop_controller(),
-            ControllerEvent::Shutdown => self.stop_controller(),
+            ControllerEvent::Watchdog { .. } | ControllerEvent::Shutdown => {
+                self.nvme.shutdown();
+                self.shutdown_started = true;
+                self.ready = false;
+                Ok(self.shutdown_progress())
+            }
         }
     }
 }

@@ -324,6 +324,12 @@ fn download_status_error(url: &str, status: StatusCode) -> anyhow::Error {
     .into()
 }
 
+/// Identifies transport and HTTP status failures without matching error messages.
+pub(crate) fn is_download_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.is::<DownloadStatusError>() || cause.is::<reqwest::Error>())
+}
+
 fn retryable_download_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause

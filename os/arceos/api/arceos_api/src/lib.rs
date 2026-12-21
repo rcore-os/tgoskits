@@ -93,6 +93,7 @@ pub mod task {
     define_api_type! {
         pub type AxTaskHandle;
         pub type AxWaitQueueHandle;
+        pub type RtPriority;
         pub type SchedulePolicy;
         pub type AxCpuMask;
         pub type MutexBackend;
@@ -123,6 +124,17 @@ pub mod task {
             name: alloc::string::String,
             stack_size: usize
         ) -> AxTaskHandle;
+        /// Sets policy and optional affinity before the new task can run.
+        ///
+        /// Rejects kernel-stop, empty or out-of-topology masks, and invalid
+        /// policy parameters. Admission or creation errors leave no runnable task.
+        pub fn ax_spawn_with_policy(
+            f: impl FnOnce() + Send + 'static,
+            name: alloc::string::String,
+            stack_size: usize,
+            policy: SchedulePolicy,
+            affinity: Option<AxCpuMask>,
+        ) -> crate::ApiResult<AxTaskHandle>;
         /// Waits for the given task to exit, and returns its exit code (the
         /// argument of [`ax_exit`]).
         #[track_caller]
