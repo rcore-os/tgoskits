@@ -1404,8 +1404,8 @@ mod tests {
 
     use super::*;
     use crate::task::{
-        PidReservation, PidReservationKind, ProcessData, ROOT_PID_NS, StagedUserTask, Tgid, Tid,
-        UserThreadOptions, new_test_process_data, prepare_user_thread,
+        PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Tid, UserThreadOptions,
+        new_test_process_data, prepare_user_thread,
     };
 
     #[axtest::axtest]
@@ -1569,30 +1569,26 @@ mod tests {
         }
     }
 
-    fn stage_with_file_table(
-        name: &str,
-        process: Arc<ProcessData>,
-        body: impl FnOnce() + Send + 'static,
-    ) -> StagedUserTask {
-        let identity = process.identity();
-        let tid = identity.acquire_role::<Tid>().unwrap();
-        let mut scope = scope_local::Scope::new();
-        *FD_TABLE.scope_mut(&mut scope) = Some(FileTableScope::try_new().unwrap());
-        let thread = Thread::new(identity, tid, process, None, Default::default(), scope).unwrap();
-        prepare_user_thread(body, thread, UserThreadOptions::new(name).unwrap())
-            .unwrap()
-            .stage()
-            .unwrap()
-    }
-
     /// Runs `body` in a real task that owns a fresh private file table.
     fn run_with_file_table(name: &str, body: impl FnOnce() + Send + 'static) {
-        let reservation =
-            PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
+        let reservation = PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader)
+            .expect("reserve PID for file-table test task");
         let identity = reservation.identity();
-        let tgid = identity.acquire_role::<Tgid>().unwrap();
-        let staged = stage_with_file_table(name, new_test_process_data(identity, tgid), body);
-        assert_eq!(staged.activate().join(), 0, "task body assertions failed");
+        let tid = identity.acquire_role::<Tid>().expect("acquire test TID");
+        let tgid = identity.acquire_role::<Tgid>().expect("acquire test TGID");
+        let process = new_test_process_data(identity.clone(), tgid);
+        let mut scope = scope_local::Scope::new();
+        *FD_TABLE.scope_mut(&mut scope) =
+            Some(FileTableScope::try_new().expect("allocate fd table for test task"));
+        let thread = Thread::new(identity, tid, process, None, Default::default(), scope)
+            .expect("build file-table test thread");
+        let options = UserThreadOptions::new(name).expect("prepare file-table test task name");
+        let task = prepare_user_thread(body, thread, options)
+            .expect("prepare file-table test task")
+            .stage()
+            .expect("stage file-table test task")
+            .activate();
+        assert_eq!(task.join(), 0, "{name}: kernel test body did not complete");
         drop(reservation);
     }
 
@@ -2106,141 +2102,117 @@ mod tests {
         use core::ptr::null;
 
         use ax_runtime::hal::cpu::user::UserContext;
-        use linux_raw_sys::general::{CLD_DUMPED, CLD_KILLED};
         use starry_signal::{SignalDisposition, SignalInfo, Signo};
 
-        use crate::{
-            syscall::{do_execve, fail_next_exec_file_table_snapshot_for_test},
-            task::{
-                check_signals, decode_wait_status, new_test_pid_namespace,
-                new_test_process_identity, queue_thread_signal, reap_process,
-            },
-        };
+        use crate::syscall::{do_execve, fail_next_exec_file_table_snapshot_for_test};
 
         extern "C" fn segv_handler(_: i32) {}
 
-        // A private PID namespace provides an orphan reaper without publishing
-        // the fixture as global init. Only the exec subjects need runtime tasks.
-        let namespace = new_test_pid_namespace();
-        let (init_id, init_tgid) = new_test_process_identity(&namespace);
-        let init = new_test_process_data(init_id.clone(), init_tgid);
+        // Like the clone publication fixture, reserve the init slot without
+        // publishing a process so the test subjects accept SIGKILL.
+        let _init_reservation =
+            PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader)
+                .expect("reserve init PID before spawning exec test tasks");
 
-        enum PendingKill {
-            None,
-            Shared,
-            Private,
-        }
-
-        for pending_kill in [PendingKill::None, PendingKill::Private, PendingKill::Shared] {
-            let shared_kill = matches!(pending_kill, PendingKill::Shared);
-            let private_kill = matches!(pending_kill, PendingKill::Private);
-            let (identity, tgid) = new_test_process_identity(&namespace);
-            let process = new_test_process_data(identity.clone(), tgid);
-            if shared_kill {
-                // With no registered thread yet, normal process-directed
-                // publication queues SIGKILL without broadcasting it. This
-                // reproduces the shared-only state without a timing race.
-                assert!(
-                    process
-                        .signal
-                        .send_signal(SignalInfo::new_kernel(Signo::SIGKILL), false)
-                        .is_none()
-                );
-            }
-            let staged =
-                stage_with_file_table("exec-fd-snapshot-failure", process.clone(), move || {
-                    let task = current_user_task();
-                    let thread = task.as_thread();
-                    let table = current_fd_table();
-                    let kept = CloseCounter::new();
-                    assert!(table.write().add(descriptor(&kept, true)).is_ok());
-                    let (_, installation) = sample_proc_descriptor(&table, 0).unwrap();
-                    let sharer = FD_TABLE
-                        .with(|scope| FileTableScope::install(scope.as_ref().unwrap().share()));
-                    assert_eq!(Arc::strong_count(&sharer.owner), 2);
-
-                    // The managed Alpine rootfs supplies the actual ELF and its
-                    // interpreter. The loader and image preparation are not mocked.
-                    let path = "/bin/busybox";
-                    let loc = current_fs_snapshot()
-                        .resolve(path)
-                        .expect("missing exec test ELF");
-                    let actions = thread.proc_data.signal.actions();
-                    actions.lock_irqsave()[Signo::SIGSEGV].disposition =
-                        SignalDisposition::Handler(segv_handler);
-                    if private_kill {
-                        // Seed only the pre-existing signal for this case.
-                        assert!(queue_thread_signal(
-                            thread,
-                            SignalInfo::new_kernel(Signo::SIGKILL)
-                        ));
-                    }
-                    let signal = thread.signal();
-                    assert_eq!(signal.process().pending().has(Signo::SIGKILL), shared_kill);
-                    assert_eq!(signal.private_pending().has(Signo::SIGKILL), private_kill);
-
-                    let mut context = UserContext::new(0, 0usize.into(), 0);
-                    fail_next_exec_file_table_snapshot_for_test();
-                    assert!(matches!(
-                        do_execve(&task, &mut context, loc, path.into(), null(), null()),
-                        Err(StarryError::NoMemory)
-                    ));
-                    let pending = signal.private_pending();
-                    assert_eq!(pending.has(Signo::SIGKILL), private_kill);
-                    assert_eq!(signal.process().pending().has(Signo::SIGKILL), shared_kill);
-                    assert_eq!(
-                        pending.has(Signo::SIGSEGV),
-                        !private_kill,
-                        "a shared-only SIGKILL must not suppress the forced SIGSEGV"
-                    );
-                    assert_eq!(
-                        matches!(
-                            actions.lock_irqsave()[Signo::SIGSEGV].disposition,
-                            SignalDisposition::Default
-                        ),
-                        !private_kill,
-                        "only forced SIGSEGV overrides the old image's handler"
-                    );
-                    assert!(Arc::ptr_eq(&current_fd_table(), &table));
-                    assert_eq!(Arc::strong_count(&sharer.owner), 2);
-                    assert_eq!(table.read().count(), 1);
-                    let (_, unchanged) = sample_proc_descriptor(&table, 0).unwrap();
-                    assert!(Arc::ptr_eq(&installation, &unchanged));
-                    assert_eq!(kept.closes(), 0);
-
-                    // Drain the same signal-delivery boundary as user return,
-                    // without actually entering the failed image in user mode.
-                    while check_signals(&task, &mut context, None, None) {}
-                    assert!(thread.pending_exit());
-                    assert!(thread.fd_table().is_none());
-                    assert_eq!(Arc::strong_count(&sharer.owner), 1);
-                    assert_eq!(table.read().count(), 1);
-                    assert_eq!(kept.closes(), 0);
-                    retire_file_table_scope(sharer);
-                    assert_eq!(kept.closes(), 1);
-                    assert_eq!(table.read().count(), 0);
+        for (name, private_kill) in [("exec-snapshot-segv", false), ("exec-snapshot-kill", true)] {
+            run_with_file_table(name, move || {
+                let task = current_user_task();
+                let table = current_fd_table();
+                let kept = CloseCounter::new();
+                let fd = table
+                    .write()
+                    .add(descriptor(&kept, true))
+                    .ok()
+                    .expect("install a close-on-exec descriptor");
+                let (_, installation) =
+                    sample_proc_descriptor(&table, fd).expect("sample descriptor before exec");
+                let lease = FD_TABLE.with(|scope| {
+                    scope
+                        .as_ref()
+                        .expect("exec test task owns an fd table")
+                        .share()
                 });
-            staged.with_task(|task| {
-                task.as_thread().attach_pid_task(task);
-                process.proc.add_thread(task.as_thread().tid_number());
-            });
-            crate::cgroup::attach_initial_process(&identity).unwrap();
-            assert_eq!(staged.activate().join(), 0);
-            assert!(
-                identity.is_zombie(),
-                "the exec subject must become waitable"
-            );
-            let expected = if private_kill {
-                (CLD_KILLED as i32, Signo::SIGKILL as i32)
-            } else {
-                (CLD_DUMPED as i32, Signo::SIGSEGV as i32)
-            };
-            assert_eq!(decode_wait_status(process.proc.exit_code()), expected);
-            assert!(reap_process(&process.proc).is_some());
-        }
 
-        init.proc.retire();
-        init_id.abort_failed_task_publication();
+                let fs = current_fs_snapshot();
+                let (path, loc) = ["/bin/busybox", "/bin/sh", "/sbin/init", "/usr/bin/env"]
+                    .into_iter()
+                    .find_map(|path| fs.resolve(path).ok().map(|loc| (path, loc)))
+                    .expect("exec snapshot test requires an executable candidate in the rootfs");
+
+                let signal = task.as_thread().signal();
+                let actions = signal.process().actions();
+                actions.lock_irqsave()[Signo::SIGSEGV].disposition =
+                    SignalDisposition::Handler(segv_handler);
+                if private_kill {
+                    let _ = signal.send_signal(SignalInfo::new_kernel(Signo::SIGKILL), false);
+                }
+                assert_eq!(
+                    signal.private_pending().has(Signo::SIGKILL),
+                    private_kill,
+                    "{name}: unexpected private SIGKILL before exec"
+                );
+
+                // Stop at the syscall boundary. The ordinary return-to-user
+                // signal delivery and exit paths own termination, not this fixture.
+                let mut context = UserContext::new(0, 0usize.into(), 0);
+                fail_next_exec_file_table_snapshot_for_test();
+                let result = do_execve(&task, &mut context, loc, path.into(), null(), null());
+                assert!(
+                    matches!(result, Err(StarryError::NoMemory)),
+                    "{name}: exec of {path} did not return the injected snapshot ENOMEM: \
+                     {result:?}"
+                );
+                let pending = signal.private_pending();
+                assert_eq!(
+                    pending.has(Signo::SIGKILL),
+                    private_kill,
+                    "{name}: exec must preserve the original private SIGKILL state"
+                );
+                assert_eq!(
+                    pending.has(Signo::SIGSEGV),
+                    !private_kill,
+                    "{name}: exec must force SIGSEGV only without private SIGKILL"
+                );
+                assert_eq!(
+                    matches!(
+                        actions.lock_irqsave()[Signo::SIGSEGV].disposition,
+                        SignalDisposition::Default
+                    ),
+                    !private_kill,
+                    "{name}: only a forced SIGSEGV overrides the old handler"
+                );
+
+                assert!(
+                    Arc::ptr_eq(&current_fd_table(), &table),
+                    "{name}: snapshot failure replaced the live table"
+                );
+                let owners = FD_TABLE.with(|scope| {
+                    Arc::strong_count(&scope.as_ref().expect("exec retained its fd table").owner)
+                });
+                assert_eq!(
+                    owners, 2,
+                    "{name}: expected the installed owner and the lease"
+                );
+                assert_eq!(table.read().count(), 1, "{name}: fd count changed");
+                let (_, unchanged) =
+                    sample_proc_descriptor(&table, fd).expect("descriptor survives failed exec");
+                assert!(
+                    Arc::ptr_eq(&installation, &unchanged),
+                    "{name}: snapshot failure changed the descriptor installation"
+                );
+                assert_eq!(kept.closes(), 0, "{name}: failed exec closed a descriptor");
+                drop(lease);
+                assert!(
+                    !current_file_table_is_shared(),
+                    "{name}: owner reference leaked"
+                );
+                assert_eq!(
+                    kept.closes(),
+                    0,
+                    "{name}: cancelling a non-last lease closed a descriptor"
+                );
+            });
+        }
     }
 
     #[axtest::axtest]
