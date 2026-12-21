@@ -16,8 +16,9 @@ use crate::{
         ROOT_PID_NS, Tgid, Thread, Tid, TidNumber, UserThreadOptions, new_user_task,
         prepare_user_thread, spawn_alarm_task,
     },
-    tracepoint::tracepoint_init,
 };
+#[cfg(feature = "tracing")]
+use crate::tracepoint::tracepoint_init;
 
 /// Initialize and run initproc.
 pub fn init(args: &[String], envs: &[String]) {
@@ -31,17 +32,23 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
 
     crate::stop_machine::init();
     crate::trap::init_handlers();
+    #[cfg(any(feature = "dynamic_debug", feature = "tracing"))]
     static_keys::global_init();
     crate::cgroup::init();
 
+    #[cfg(feature = "tracing")]
     tracepoint_init().expect("Failed to initialize tracepoints");
 
+    #[cfg(feature = "tracing")]
     crate::ebpf::init_ebpf();
+    #[cfg(feature = "tracing")]
     crate::perf::perf_event_init();
+    #[cfg(feature = "kmod")]
     crate::kmod::init_kmod();
 
     // DRM uses the same Starry task, fd, user-memory and eventfd services
     // regardless of which GPU backend owns the device.
+    #[cfg(feature = "drm")]
     crate::pseudofs::dev::init_drm_kapi();
 
     ax_runtime::configure_unix_pathnames(|| {
@@ -68,6 +75,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     crate::file::epoll::start_epoll_notify_worker();
     spawn_alarm_task();
     crate::mm::spawn_reclaimer_task();
+    #[cfg(feature = "usb")]
     pseudofs::usbfs::start_event_pump();
 
     ax_alloc::register_page_reclaim_fn(ax_fs_ng::vfs::page_cache_reclaim);

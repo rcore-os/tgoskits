@@ -426,6 +426,7 @@ fn do_execve(
     // init process — the only state the new image legitimately
     // inherits is the address space and the kernel/scheduler bits we
     // explicitly preserved above.
+    #[cfg(feature = "fp-simd")]
     ax_runtime::thread::reset_current_user_fp_state()
         .unwrap_or_else(|error| panic!("exec committed without a resettable FPU owner: {error}"));
     *uctx = UserContext::new(entry_point.as_usize(), user_stack_base, 0);
@@ -451,12 +452,13 @@ fn do_execve(
     // Per-task perf: flip any `enable_on_exec` counter attached to this thread
     // to enabled and program it onto HW now (this thread is the running task).
     // `perf stat -- cmd` relies on this to start counting at the child's exec.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(feature = "tracing", target_arch = "aarch64"))]
     crate::perf::task::on_exec(thr);
+    #[cfg(feature = "tracing")]
     crate::perf::sw::on_exec(thr);
     // Emit COMM + MMAP2 side-band records for the new image so `perf report` can
     // symbolize this task's samples (the new aspace + name are committed above).
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(feature = "tracing", target_arch = "aarch64"))]
     crate::perf::task::on_exec_sideband(thr);
 
     // Unblock a vfork parent waiting for this child to exec.

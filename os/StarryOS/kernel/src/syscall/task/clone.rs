@@ -119,6 +119,7 @@ bitflags! {
 // funnel through), so the event schema and the fast-path call stay together.
 // Registration into the global `.tracepoint` section is by link section, so
 // the definition's module location is immaterial to discovery.
+#[cfg(feature = "tracing")]
 ax_tracepoint::define_event_trace!(
     sched_process_fork,
     TP_kops(crate::tracepoint::KernelTraceAux),
@@ -142,8 +143,9 @@ ax_tracepoint::define_event_trace!(
     })
 );
 
-fn emit_sched_process_fork(parent_tid: TidNumber, child_tid: TidNumber) {
-    trace_sched_process_fork(parent_tid.get() as u64, child_tid.get() as u64);
+fn emit_sched_process_fork(_parent_tid: TidNumber, _child_tid: TidNumber) {
+    #[cfg(feature = "tracing")]
+    trace_sched_process_fork(_parent_tid.get() as u64, _child_tid.get() as u64);
 }
 
 /// Unified arguments for clone/clone3/fork/vfork.
@@ -249,12 +251,12 @@ impl CloneArgs {
             new_uctx.set_tls(tls);
         }
         new_uctx.set_retval(0);
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(all(feature = "fp-simd", target_arch = "riscv64"))]
         let child_fp_fs = match uctx.sstatus.fs() {
             riscv::register::sstatus::FS::Dirty => riscv::register::sstatus::FS::Clean,
             fs => fs,
         };
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(all(feature = "fp-simd", target_arch = "riscv64"))]
         new_uctx.sstatus.set_fs(child_fp_fs);
 
         let set_child_tid = if flags.contains(CloneFlags::CHILD_SETTID) {
@@ -283,7 +285,7 @@ impl CloneArgs {
             child_reset_on_fork,
         );
 
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(all(feature = "fp-simd", target_arch = "riscv64"))]
         let child_fp_state = {
             let mut fp_state = ax_cpu::registers::FpState::default();
             fp_state.save();
@@ -521,9 +523,9 @@ impl CloneArgs {
         let options = UserThreadOptions::new(curr.name().as_ref())
             .map_err(map_task_creation_error)?
             .with_scheduler_state(child_scheduler_state);
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(all(feature = "fp-simd", target_arch = "riscv64"))]
         let options = options.with_fp_state(child_fp_state);
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(all(feature = "fp-simd", not(target_arch = "riscv64")))]
         let options = options.inherit_current_fp();
         let prepared_task = prepare_user_thread(
             new_user_task(new_uctx, set_child_tid, child_visible_tid),
@@ -532,10 +534,11 @@ impl CloneArgs {
         )
         .map_err(map_task_creation_error)?;
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(feature = "tracing", target_arch = "aarch64"))]
         prepared_task
             .with_task(|task| crate::perf::task::on_clone_inherit(curr_thread, task.as_thread()));
         let staged_task = prepared_task.stage().map_err(map_task_creation_error)?;
+        #[cfg(feature = "tracing")]
         staged_task
             .with_task(|task| crate::perf::sw::on_clone_inherit(curr_thread, task.as_thread()));
         if let Some((pidfd_ptr, fd)) = pidfd_copyout {
@@ -622,7 +625,7 @@ impl CloneArgs {
         // perf side-band: tell any `attr.task` event watching the parent that it
         // forked a child (PERF_RECORD_FORK), so `perf record` can account it.
         // Emitted before any vfork-wait below, in the parent's context.
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(feature = "tracing", target_arch = "aarch64"))]
         crate::perf::task::on_clone_sideband(
             curr.as_thread(),
             &new_proc_data.identity(),
@@ -672,6 +675,7 @@ fn map_task_creation_error(error: ax_std::os::arceos::task::thread::TaskError) -
     }
 }
 
+#[cfg(feature = "tracing")]
 ax_tracepoint::define_event_trace!(
     sys_clone,
     TP_kops(crate::tracepoint::KernelTraceAux),
@@ -710,6 +714,7 @@ pub fn sys_clone(
     let clone_flags = CloneFlags::from_bits_truncate((flags & !FLAG_MASK) as u64);
     let exit_signal = (flags & FLAG_MASK) as u64;
 
+    #[cfg(feature = "tracing")]
     trace_sys_clone(clone_flags.bits() as _, stack, parent_tid);
 
     if clone_flags.contains(CloneFlags::PIDFD | CloneFlags::PARENT_SETTID) {

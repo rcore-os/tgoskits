@@ -1,6 +1,7 @@
 mod fs;
 mod io_mpx;
 mod ipc;
+#[cfg(feature = "kmod")]
 mod kmod;
 mod mm;
 mod net;
@@ -82,6 +83,7 @@ pub fn syscall_allows_signal_restart(sysno: usize) -> bool {
     true
 }
 
+#[cfg(feature = "tracing")]
 ax_tracepoint::define_event_trace!(
     sys_enter,
     TP_kops(crate::tracepoint::KernelTraceAux),
@@ -172,6 +174,7 @@ pub fn handle_syscall(
     // Linux emits raw_syscalls:sys_enter after seccomp and before dispatch.
     // When no consumer is attached, the tracepoint reduces to its inline
     // enabled check and does not collect the six arguments.
+    #[cfg(feature = "tracing")]
     trace_sys_enter(uctx, raw_sysno as i64);
 
     let Some(sysno) = Sysno::new(raw_sysno) else {
@@ -1519,9 +1522,13 @@ pub fn handle_syscall(
         // Neither operation is implemented; do not publish a placeholder fd.
         Sysno::userfaultfd | Sysno::memfd_secret => Err(StarryError::Unsupported),
 
+        #[cfg(feature = "tracing")]
         Sysno::bpf => {
             crate::ebpf::sys_bpf(current, uctx.arg0() as _, uctx.arg1(), uctx.arg2() as _)
         }
+        #[cfg(not(feature = "tracing"))]
+        Sysno::bpf => Err(StarryError::Unsupported),
+        #[cfg(feature = "tracing")]
         Sysno::perf_event_open => crate::perf::sys_perf_event_open(
             current,
             uctx.arg0(),
@@ -1530,21 +1537,32 @@ pub fn handle_syscall(
             uctx.arg3() as _,
             uctx.arg4() as _,
         ),
+        #[cfg(not(feature = "tracing"))]
+        Sysno::perf_event_open => Err(StarryError::Unsupported),
+        #[cfg(feature = "kmod")]
         Sysno::init_module => kmod::sys_init_module(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        #[cfg(not(feature = "kmod"))]
+        Sysno::init_module => Err(StarryError::Unsupported),
+        #[cfg(feature = "kmod")]
         Sysno::finit_module => kmod::sys_finit_module(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        #[cfg(not(feature = "kmod"))]
+        Sysno::finit_module => Err(StarryError::Unsupported),
+        #[cfg(feature = "kmod")]
         Sysno::delete_module => {
             kmod::sys_delete_module(current, uctx.arg0() as _, uctx.arg1() as _)
         }
+        #[cfg(not(feature = "kmod"))]
+        Sysno::delete_module => Err(StarryError::Unsupported),
 
         Sysno::fanotify_init => Err(StarryError::Unsupported),
 

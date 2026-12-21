@@ -21,9 +21,11 @@ use schema::ThreadDirectoryKind;
 use symbols::read_kallsyms;
 #[cfg(feature = "jpeg")]
 use system::read_dt_root_property;
+#[cfg(feature = "usb")]
+use system::render_proc_bus_usb_devices;
 use system::{
-    render_cpuinfo, render_diskstats, render_meminfo, render_proc_bus_usb_devices,
-    render_proc_net_arp, render_proc_net_dev, render_proc_net_snmp, render_stat, render_vmstat,
+    render_cpuinfo, render_diskstats, render_meminfo, render_proc_net_arp, render_proc_net_dev,
+    render_proc_net_snmp, render_stat, render_vmstat,
 };
 use task::thread_directory;
 
@@ -404,7 +406,11 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
     });
 
     root.add("bus", {
+        #[cfg(feature = "usb")]
         let mut bus = DirSchema::new();
+        #[cfg(not(feature = "usb"))]
+        let bus = DirSchema::new();
+        #[cfg(feature = "usb")]
         bus.add("usb", {
             let mut usb = DirSchema::new();
             usb.add(
@@ -440,6 +446,7 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
         });
     }
 
+    #[cfg(feature = "dynamic_debug")]
     root.add("dynamic_debug", {
         let mut dynamic_debug = DirSchema::new();
 

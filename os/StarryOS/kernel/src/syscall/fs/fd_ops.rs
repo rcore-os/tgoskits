@@ -1,4 +1,6 @@
-use alloc::{borrow::Cow, format, string::String, sync::Arc};
+#[cfg(feature = "tracing")]
+use alloc::format;
+use alloc::{borrow::Cow, string::String, sync::Arc};
 use core::{
     ffi::{c_char, c_int},
     mem::size_of,
@@ -384,6 +386,7 @@ fn openat2_check_extra_bytes(
     Ok(())
 }
 
+#[cfg(feature = "tracing")]
 ax_tracepoint::define_event_trace!(
     sys_enter_openat,
     TP_kops(crate::tracepoint::KernelTraceAux),
@@ -424,6 +427,7 @@ pub fn sys_openat(
     mode: __kernel_mode_t,
 ) -> StarryResult<isize> {
     // call tp:trace_sys_enter_openat
+    #[cfg(feature = "tracing")]
     trace_sys_enter_openat(dirfd, path as _, flags as _, mode);
 
     let path = vm_load_path_string(current, path)?;

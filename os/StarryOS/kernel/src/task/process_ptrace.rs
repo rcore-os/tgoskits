@@ -760,7 +760,7 @@ impl ProcessData {
         self.ptrace.ss_saved_insn.lock().remove(&tid)
     }
 
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(all(feature = "fp-simd", target_arch = "riscv64"))]
     pub fn save_current_fp_for_ptrace(&self, tid: TidNumber) {
         let mut fp = ax_cpu::registers::FpState::default();
         fp.save();
@@ -774,7 +774,7 @@ impl ProcessData {
         );
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(feature = "fp-simd", target_arch = "aarch64"))]
     pub fn save_current_fp_for_ptrace(&self, tid: TidNumber) {
         let mut fp = ax_cpu::registers::FpState::default();
         fp.save();
@@ -788,7 +788,7 @@ impl ProcessData {
         );
     }
 
-    #[cfg(target_arch = "loongarch64")]
+    #[cfg(all(feature = "fp-simd", target_arch = "loongarch64"))]
     pub fn save_current_fp_for_ptrace(&self, tid: TidNumber) {
         let mut fp = ax_cpu::registers::FpuState::default();
         fp.save();
@@ -805,15 +805,18 @@ impl ProcessData {
         );
     }
 
-    #[cfg(not(any(
-        target_arch = "riscv64",
-        target_arch = "aarch64",
-        target_arch = "loongarch64",
-        target_arch = "x86_64"
-    )))]
+    #[cfg(any(
+        not(feature = "fp-simd"),
+        not(any(
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64",
+            target_arch = "x86_64"
+        ))
+    ))]
     pub fn save_current_fp_for_ptrace(&self, _tid: TidNumber) {}
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(feature = "fp-simd", target_arch = "x86_64"))]
     pub fn save_current_fp_for_ptrace(&self, tid: TidNumber) {
         let state = ax_runtime::thread::capture_current_user_fp_state()
             .expect("ptrace stop must snapshot FPU state from ordinary current task context");
@@ -823,7 +826,7 @@ impl ProcessData {
             .insert(tid, PtraceStopFpData(state));
     }
 
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(all(feature = "fp-simd", target_arch = "riscv64"))]
     pub fn restore_current_fp_for_ptrace(&self, tid: TidNumber, uctx: &mut UserContext) {
         let Some(fp) = self.ptrace.stop_fp_data.lock().remove(&tid) else {
             return;
@@ -842,7 +845,7 @@ impl ProcessData {
         uctx.sstatus.set_fs(riscv::register::sstatus::FS::Dirty);
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(feature = "fp-simd", target_arch = "aarch64"))]
     pub fn restore_current_fp_for_ptrace(&self, tid: TidNumber, _uctx: &mut UserContext) {
         let Some(fp) = self.ptrace.stop_fp_data.lock().remove(&tid) else {
             return;
@@ -857,7 +860,7 @@ impl ProcessData {
         fp_state.restore();
     }
 
-    #[cfg(target_arch = "loongarch64")]
+    #[cfg(all(feature = "fp-simd", target_arch = "loongarch64"))]
     pub fn restore_current_fp_for_ptrace(&self, tid: TidNumber, _uctx: &mut UserContext) {
         let Some(fp) = self.ptrace.stop_fp_data.lock().remove(&tid) else {
             return;
@@ -875,15 +878,18 @@ impl ProcessData {
         fp_state.restore();
     }
 
-    #[cfg(not(any(
-        target_arch = "riscv64",
-        target_arch = "aarch64",
-        target_arch = "loongarch64",
-        target_arch = "x86_64"
-    )))]
+    #[cfg(any(
+        not(feature = "fp-simd"),
+        not(any(
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64",
+            target_arch = "x86_64"
+        ))
+    ))]
     pub fn restore_current_fp_for_ptrace(&self, _tid: TidNumber, _uctx: &mut UserContext) {}
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(feature = "fp-simd", target_arch = "x86_64"))]
     pub fn restore_current_fp_for_ptrace(&self, tid: TidNumber, _uctx: &mut UserContext) {
         let Some(PtraceStopFpData(state)) = self.ptrace.stop_fp_data.lock().remove(&tid) else {
             return;

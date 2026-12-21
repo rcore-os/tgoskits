@@ -34,6 +34,7 @@ use alloc::{
 };
 
 use axfs_ng_vfs::{Filesystem, MetadataUpdate, NodeOps, VfsError, VfsResult};
+#[cfg(feature = "drm")]
 use rdif_gpu::{BusIdentity, GpuIdentity, PciIdentity};
 
 use super::static_dir::{StaticDir, StaticEntry, make_entry, mode};
@@ -99,16 +100,31 @@ const EVDEV_MINOR_BASE: u32 = 64;
 /// udevd startup; we don't run udevd.
 const EVDEV_TAGS: &[&str] = &["ID_INPUT", "ID_INPUT_KEYBOARD", "ID_INPUT_MOUSE"];
 
+#[cfg(feature = "drm")]
 fn gpu_identity() -> Option<GpuIdentity> {
     ax_gpu::identity()
 }
 
 fn gpu_present() -> bool {
-    ax_gpu::has_gpu()
+    #[cfg(feature = "drm")]
+    {
+        ax_gpu::has_gpu()
+    }
+    #[cfg(not(feature = "drm"))]
+    {
+        false
+    }
 }
 
 fn framebuffer_present() -> bool {
-    ax_display::has_display()
+    #[cfg(feature = "drm")]
+    {
+        ax_display::has_display()
+    }
+    #[cfg(not(feature = "drm"))]
+    {
+        false
+    }
 }
 
 /// Build the sysfs filesystem.
@@ -237,6 +253,7 @@ const CLASS_ENTRIES: &[StaticEntry<Arc<SimpleFs>>] = &[
         Arc::new(InputClassDir { fs: fs.clone() }),
     )
     .into())),
+    #[cfg(feature = "pwm")]
     sysfs_entry!("pwm", |fs| Ok(
         crate::pseudofs::dev::pwm::pwm_class_dir_maker(fs.clone()).into()
     )),
@@ -297,7 +314,14 @@ impl SimpleDirOps for InputClassDir {
 }
 
 fn input_device_count() -> u32 {
-    crate::pseudofs::dev::event::input_device_count()
+    #[cfg(feature = "input")]
+    {
+        crate::pseudofs::dev::event::input_device_count()
+    }
+    #[cfg(not(feature = "input"))]
+    {
+        0
+    }
 }
 
 // ========================================================================
@@ -311,6 +335,7 @@ fn bus_directory(fs: Arc<SimpleFs>) -> DirMaker {
         SimpleDir::new_maker(fs.clone(), Arc::new(DirSchema::new())),
     );
     bus.add("event_source", event_source_directory(fs.clone()));
+    #[cfg(feature = "usb")]
     if let Some(usb) = super::usbfs::sysfs_directory(fs.clone()) {
         bus.add("usb", usb);
     }
@@ -674,7 +699,13 @@ fn cpu_directory(fs: Arc<SimpleFs>, cpu: usize) -> DirMaker {
     identification.add(
         "midr_el1",
         sysfs_file(fs.clone(), move || {
+            #[cfg(feature = "tracing")]
             let midr = crate::perf::cpu_midr(cpu);
+            #[cfg(not(feature = "tracing"))]
+            let midr: u64 = {
+                let _ = cpu;
+                0
+            };
             Ok(format!("{midr:016x}\n"))
         }),
     );
@@ -900,6 +931,7 @@ const DEVICE_ATTRIBUTES: &[StaticEntry<DeviceAttributesDir>] = &[
                 format!("MAJOR={major}\nMINOR={minor}\nDEVNAME={devname}\nSUBSYSTEM={subsystem}\n");
             // DRM devices need DRIVER= so Mesa's loader_get_driver_for_fd()
             // can match the device to a DRI driver for GBM.
+            #[cfg(feature = "drm")]
             if subsystem == "drm"
                 && let Some(identity) = gpu_identity()
             {
@@ -940,9 +972,14 @@ const DEVICE_ATTRIBUTES: &[StaticEntry<DeviceAttributesDir>] = &[
         // Point DRM and framebuffer nodes to their bound GPU. The
         // parent exports the identity Mesa uses to select a driver.
         let target = match (device.parent_kind, device.subsystem) {
+            #[cfg(feature = "drm")]
             (ParentKind::ClassRoot, "drm") | (ParentKind::ClassRoot, "graphics") => {
                 let identity = gpu_identity().ok_or(VfsError::NotFound)?;
                 format!("../../../../devices/platform/{}", identity.device_name)
+            }
+            #[cfg(not(feature = "drm"))]
+            (ParentKind::ClassRoot, "drm") | (ParentKind::ClassRoot, "graphics") => {
+                return Err(VfsError::NotFound);
             }
             (ParentKind::ClassRoot, _) => "..".to_owned(),
             (ParentKind::InputInputN, _) => "..".to_owned(),
@@ -961,7 +998,11 @@ struct PlatformBusDir {
 
 impl SimpleDirOps for PlatformBusDir {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
+        #[cfg(feature = "drm")]
         let mut names = alloc::vec![Cow::Borrowed("virtio-input")];
+        #[cfg(not(feature = "drm"))]
+        let names = alloc::vec![Cow::Borrowed("virtio-input")];
+        #[cfg(feature = "drm")]
         if let Some(identity) = gpu_identity() {
             names.push(Cow::Owned(identity.device_name));
         }
@@ -969,10 +1010,17 @@ impl SimpleDirOps for PlatformBusDir {
     }
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
+        #[cfg(feature = "drm")]
         let identity = gpu_identity().filter(|identity| identity.device_name == name);
+        #[cfg(feature = "drm")]
         let driver = match (name, identity.as_ref()) {
             (_, Some(identity)) => identity.driver_name.clone(),
             ("virtio-input", None) => "virtio-input".to_owned(),
+            _ => return Err(VfsError::NotFound),
+        };
+        #[cfg(not(feature = "drm"))]
+        let driver = match name {
+            "virtio-input" => "virtio-input".to_owned(),
             _ => return Err(VfsError::NotFound),
         };
         Ok(NodeOpsMux::Dir(sysfs_directory(
@@ -980,6 +1028,7 @@ impl SimpleDirOps for PlatformBusDir {
             PlatformDeviceDir {
                 fs: self.fs.clone(),
                 driver,
+                #[cfg(feature = "drm")]
                 identity,
             },
             PLATFORM_ATTRIBUTES,
@@ -990,18 +1039,24 @@ impl SimpleDirOps for PlatformBusDir {
 struct PlatformDeviceDir {
     fs: Arc<SimpleFs>,
     driver: String,
+    #[cfg(feature = "drm")]
     identity: Option<GpuIdentity>,
 }
 
 const PLATFORM_ATTRIBUTES: &[StaticEntry<PlatformDeviceDir>] = &[
     sysfs_entry!("uevent", |device| {
         let driver = device.driver.clone();
+        #[cfg(feature = "drm")]
         let modalias = device
             .identity
             .as_ref()
             .and_then(|identity| identity.modalias.clone());
         Ok(sysfs_file(device.fs.clone(), move || {
+            #[cfg(feature = "drm")]
             let mut body = format!("DRIVER={driver}\nSUBSYSTEM=platform\n");
+            #[cfg(not(feature = "drm"))]
+            let body = format!("DRIVER={driver}\nSUBSYSTEM=platform\n");
+            #[cfg(feature = "drm")]
             if let Some(modalias) = &modalias {
                 body.push_str("MODALIAS=");
                 body.push_str(modalias);
@@ -1017,6 +1072,7 @@ const PLATFORM_ATTRIBUTES: &[StaticEntry<PlatformDeviceDir>] = &[
     )
     .into())),
     // libdrm stats this directory to recognize that the device is DRM.
+    #[cfg(feature = "drm")]
     sysfs_entry!("drm", |device| {
         if device.identity.is_some() {
             Ok(platform_drm_directory(device.fs.clone()).into())
@@ -1024,32 +1080,39 @@ const PLATFORM_ATTRIBUTES: &[StaticEntry<PlatformDeviceDir>] = &[
             Err(VfsError::NotFound)
         }
     }),
+    #[cfg(feature = "drm")]
     sysfs_entry!("vendor", |device| pci_attribute(device, |pci| format!(
         "0x{:04x}\n",
         pci.vendor
     ))),
+    #[cfg(feature = "drm")]
     sysfs_entry!("device", |device| pci_attribute(device, |pci| format!(
         "0x{:04x}\n",
         pci.device
     ))),
+    #[cfg(feature = "drm")]
     sysfs_entry!("subsystem_vendor", |device| pci_attribute(
         device,
         |pci| format!("0x{:04x}\n", pci.subsystem_vendor)
     )),
+    #[cfg(feature = "drm")]
     sysfs_entry!("subsystem_device", |device| pci_attribute(
         device,
         |pci| format!("0x{:04x}\n", pci.subsystem_device)
     )),
+    #[cfg(feature = "drm")]
     sysfs_entry!("revision", |device| pci_attribute(device, |pci| format!(
         "0x{:02x}\n",
         pci.revision
     ))),
+    #[cfg(feature = "drm")]
     sysfs_entry!("class", |device| pci_attribute(device, |pci| format!(
         "0x{:06x}\n",
         pci.class
     ))),
 ];
 
+#[cfg(feature = "drm")]
 fn pci_attribute(
     device: &PlatformDeviceDir,
     render: impl FnOnce(&PciIdentity) -> String,
@@ -1062,6 +1125,7 @@ fn pci_attribute(
 }
 
 /// DRM children of the currently bound GPU's sysfs parent.
+#[cfg(feature = "drm")]
 fn platform_drm_directory(fs: Arc<SimpleFs>) -> DirMaker {
     let mut entries = DirSchema::new();
     for (name, target) in [

@@ -502,6 +502,7 @@ fn exit_robust_list(
 // emission site in `do_exit`, so the event schema and the fast-path call stay
 // together. Registration into the global `.tracepoint` section is by link
 // section, so the definition's module location is immaterial to discovery.
+#[cfg(feature = "tracing")]
 ax_tracepoint::define_event_trace!(
     sched_process_exit,
     TP_kops(crate::tracepoint::KernelTraceAux),
@@ -519,8 +520,9 @@ ax_tracepoint::define_event_trace!(
     TP_printk({ alloc::format!("tid={} exit_code={}", __entry.tid, __entry.exit_code,) })
 );
 
-fn emit_sched_process_exit(tid: TidNumber, exit_code: i32) {
-    trace_sched_process_exit(tid.get() as u64, exit_code);
+fn emit_sched_process_exit(_tid: TidNumber, _exit_code: i32) {
+    #[cfg(feature = "tracing")]
+    trace_sched_process_exit(_tid.get() as u64, _exit_code);
 }
 
 fn close_process_relations_for_exit(
@@ -569,8 +571,9 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     // table is torn down, so the PMU slots are released even if a perf fd
     // outlives the task (its own `Drop::free_hw` is idempotent). Runs for every
     // exiting thread, not just the last in the group.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(feature = "tracing", target_arch = "aarch64"))]
     crate::perf::task::on_task_exit(thr);
+    #[cfg(feature = "tracing")]
     crate::perf::sw::on_task_exit(thr);
 
     // Robust futex ownership must be released before clone-child-tid wakes a

@@ -6,14 +6,20 @@ mod audio;
 mod ivshmem;
 #[cfg(feature = "ivshmem")]
 mod ivshmem_session;
+#[cfg(feature = "drm")]
 pub(crate) mod card0;
 #[cfg(feature = "rknpu")]
 pub(crate) mod card1;
 // The coherent dma-heap is shared by GPUs and other DMA devices.
+#[cfg(any(feature = "drm", feature = "jpeg", feature = "rknpu", feature = "rga"))]
 mod dmaheap;
+#[cfg(feature = "drm")]
 mod drm;
+#[cfg(feature = "drm")]
 mod drm_kapi;
+#[cfg(feature = "input")]
 pub mod event;
+#[cfg(feature = "drm")]
 mod fb;
 #[cfg(feature = "sg2002")]
 pub mod ion;
@@ -31,6 +37,7 @@ mod mpp_service;
 mod net;
 #[cfg(feature = "sg2002")]
 mod pinmux;
+#[cfg(feature = "pwm")]
 pub(super) mod pwm;
 #[cfg(feature = "rga")]
 pub(crate) mod rga;
@@ -173,6 +180,7 @@ fn registered_block_nodes() -> VfsResult<Vec<BlockNode>> {
     Ok(nodes)
 }
 
+#[cfg(feature = "drm")]
 pub(crate) fn init_drm_kapi() {
     drm_kapi::init();
     if let Err(error) = ax_drm::init() {
@@ -568,6 +576,7 @@ fn builder(
             DeviceNode::new(fs.clone(), SpecialNodeKind::BlockDevice, id, driver).into_ops(),
         );
     }
+    #[cfg(feature = "drm")]
     if ax_display::has_display() {
         root.add(
             "fb0",
@@ -615,6 +624,7 @@ fn builder(
         )
         .into_ops(),
     );
+    #[cfg(feature = "usb")]
     root.add_dynamic("ttyUSB0", {
         let fs = fs.clone();
         move || {
@@ -752,24 +762,31 @@ fn builder(
     // /dev/dma_heap — the real contiguous, DMA-coherent allocator that the
     // accelerators and GPUs share buffers from. Every heap name maps to the
     // same allocator. GPU PRIME import also accepts these direct-domain pages.
-    if ax_gpu::has_gpu() || cfg!(any(feature = "jpeg", feature = "rknpu", feature = "rga")) {
-        let mut dma_heap_dir = DirSchema::new();
-        for name in dmaheap::HEAP_NAMES {
-            dma_heap_dir.add(
-                *name,
-                DeviceNode::new(
-                    fs.clone(),
-                    SpecialNodeKind::CharacterDevice,
-                    dmaheap::DMA_HEAP_DEVICE_ID,
-                    Arc::new(dmaheap::DmaHeap),
-                )
-                .into_ops(),
+    #[cfg(any(feature = "drm", feature = "jpeg", feature = "rknpu", feature = "rga"))]
+    {
+        #[cfg(feature = "drm")]
+        let has_gpu = ax_gpu::has_gpu();
+        #[cfg(not(feature = "drm"))]
+        let has_gpu = false;
+        if has_gpu || cfg!(any(feature = "jpeg", feature = "rknpu", feature = "rga")) {
+            let mut dma_heap_dir = DirSchema::new();
+            for name in dmaheap::HEAP_NAMES {
+                dma_heap_dir.add(
+                    *name,
+                    DeviceNode::new(
+                        fs.clone(),
+                        SpecialNodeKind::CharacterDevice,
+                        dmaheap::DMA_HEAP_DEVICE_ID,
+                        Arc::new(dmaheap::DmaHeap),
+                    )
+                    .into_ops(),
+                );
+            }
+            root.add(
+                "dma_heap",
+                SimpleDir::new_maker(fs.clone(), Arc::new(dma_heap_dir)),
             );
         }
-        root.add(
-            "dma_heap",
-            SimpleDir::new_maker(fs.clone(), Arc::new(dma_heap_dir)),
-        );
     }
 
     // This is mounted to a tmpfs in `new_procfs`
@@ -786,13 +803,18 @@ fn builder(
         "net",
         SimpleDir::new_maker(fs.clone(), Arc::new(net::net_dir(fs.clone()))),
     );
+    #[cfg(feature = "usb")]
     if let Some(usb) = super::usbfs::devtmpfs_directory(fs.clone()) {
         let mut bus_dir = DirSchema::new();
         bus_dir.add("usb", usb);
         root.add("bus", SimpleDir::new_maker(fs.clone(), Arc::new(bus_dir)));
     }
 
+    #[cfg(any(feature = "drm", feature = "rknpu"))]
     let mut dri_dir = DirSchema::new();
+    #[cfg(not(any(feature = "drm", feature = "rknpu")))]
+    let dri_dir = DirSchema::new();
+    #[cfg(feature = "drm")]
     if let Some(drm) = ax_drm::device() {
         let dri_card0 = Arc::new(card0::Card0::new(drm.clone()));
         if let Some(index) = drm.primary_minor_index() {
@@ -871,6 +893,7 @@ fn builder(
     root.add("dri", SimpleDir::new_maker(fs.clone(), Arc::new(dri_dir)));
 
     // Input devices
+    #[cfg(feature = "input")]
     root.add(
         "input",
         SimpleDir::new_maker(fs.clone(), Arc::new(event::input_devices(fs.clone()))),

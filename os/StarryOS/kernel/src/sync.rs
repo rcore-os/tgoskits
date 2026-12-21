@@ -8,10 +8,11 @@
 
 use alloc::vec::Vec;
 
+#[cfg(feature = "tracing")]
+pub(crate) use ax_runtime::task::sync::RawSpinLockIrqSaveBackend;
 pub(crate) use ax_runtime::task::sync::{
     InterruptibleMutexExt, LockdepMutexExt, Mutex, MutexGuard, PreemptGuard, PreemptIrqSaveGuard,
-    RawSpinLock, RawSpinLockGuard, RawSpinLockIrqSaveBackend, RawSpinLockIrqSaveGuard,
-    RawSpinRwLock,
+    RawSpinLock, RawSpinLockGuard, RawSpinLockIrqSaveGuard, RawSpinRwLock,
 };
 
 /// Ensures that an IRQ-protected vector can accept `additional` elements

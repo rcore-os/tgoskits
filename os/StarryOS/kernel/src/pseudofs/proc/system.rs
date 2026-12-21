@@ -405,12 +405,14 @@ pub(super) fn render_diskstats_row(
     )
 }
 
+#[cfg(feature = "usb")]
 pub(super) fn render_proc_bus_usb_devices() -> String {
     let mut snapshots = crate::pseudofs::usbfs::usb_device_snapshots();
     snapshots.sort_by_key(|snapshot| (snapshot.bus_num, snapshot.device_num));
     render_proc_bus_usb_devices_from_snapshots(&snapshots)
 }
 
+#[cfg(feature = "usb")]
 fn render_proc_bus_usb_devices_from_snapshots(
     snapshots: &[crate::pseudofs::usbfs::UsbDeviceSnapshotInfo],
 ) -> String {
@@ -421,6 +423,7 @@ fn render_proc_bus_usb_devices_from_snapshots(
     out
 }
 
+#[cfg(feature = "usb")]
 fn render_proc_bus_usb_device(
     snapshot: &crate::pseudofs::usbfs::UsbDeviceSnapshotInfo,
     out: &mut String,
@@ -513,6 +516,7 @@ fn render_proc_bus_usb_device(
     }
 }
 
+#[cfg(feature = "usb")]
 fn render_proc_bus_usb_interface(desc: &[u8], out: &mut String) {
     let class = descriptor_u8(desc, 5);
     let _ = writeln!(
@@ -529,6 +533,7 @@ fn render_proc_bus_usb_interface(desc: &[u8], out: &mut String) {
     );
 }
 
+#[cfg(feature = "usb")]
 fn render_proc_bus_usb_endpoint(desc: &[u8], out: &mut String) {
     let address = descriptor_u8(desc, 2);
     let attributes = descriptor_u8(desc, 3);
@@ -545,14 +550,17 @@ fn render_proc_bus_usb_endpoint(desc: &[u8], out: &mut String) {
     );
 }
 
+#[cfg(feature = "usb")]
 fn descriptor_u8(blob: &[u8], offset: usize) -> u8 {
     blob.get(offset).copied().unwrap_or_default()
 }
 
+#[cfg(feature = "usb")]
 fn descriptor_u16(blob: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([descriptor_u8(blob, offset), descriptor_u8(blob, offset + 1)])
 }
 
+#[cfg(feature = "usb")]
 fn usb_bcd(value: u16) -> String {
     format!(
         "{:2x}.{:x}{:x}",
@@ -562,6 +570,7 @@ fn usb_bcd(value: u16) -> String {
     )
 }
 
+#[cfg(feature = "usb")]
 fn usb_class_label(class: u8) -> &'static str {
     match class {
         0x00 => ">ifc",
@@ -576,6 +585,7 @@ fn usb_class_label(class: u8) -> &'static str {
     }
 }
 
+#[cfg(feature = "usb")]
 fn usb_endpoint_type_label(ty: u8) -> &'static str {
     match ty {
         0 => "Ctrl",

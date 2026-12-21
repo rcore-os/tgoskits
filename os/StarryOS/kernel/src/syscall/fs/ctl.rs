@@ -223,7 +223,7 @@ fn ioctl_fiemap(current: &UserTaskRef, fd: i32, arg: usize) -> StarryResult<()> 
     result.map(|_| ())
 }
 
-#[ddebug::named]
+#[cfg_attr(feature = "dynamic_debug", ddebug::named)]
 pub fn sys_chdir(current: &UserTaskRef, path: *const c_char) -> StarryResult<isize> {
     let path = vm_load_path_string(current, path)?;
     debug_fn!("sys_chdir <= path: {path}");
@@ -293,6 +293,7 @@ pub fn sys_chroot(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
     Ok(0)
 }
 
+#[cfg(feature = "tracing")]
 ax_tracepoint::define_event_trace!(
     sys_mkdirat,
     TP_kops(crate::tracepoint::KernelTraceAux),
@@ -347,6 +348,7 @@ pub fn sys_mkdirat(
     let gid = cred.fsgid;
 
     // call tp:trace_sys_mkdirat
+    #[cfg(feature = "tracing")]
     trace_sys_mkdirat(&path, mode.bits());
 
     let resolve_dirfd = if path.starts_with('/') {

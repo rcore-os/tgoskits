@@ -21,8 +21,11 @@ fn debugfs_builder(fs: Arc<SimpleFs>) -> DirMaker {
         "serial_irq",
         SimpleFile::new_regular(fs.clone(), || Ok(render_serial_irq())),
     );
-    let tracing = crate::tracepoint::init_tracing_dir(fs.clone());
-    root.add("tracing", tracing);
+    #[cfg(feature = "tracing")]
+    {
+        let tracing = crate::tracepoint::init_tracing_dir(fs.clone());
+        root.add("tracing", tracing);
+    }
     root.add(
         "net_queue",
         SimpleFile::new_regular(fs.clone(), || Ok(render_net_queue())),
