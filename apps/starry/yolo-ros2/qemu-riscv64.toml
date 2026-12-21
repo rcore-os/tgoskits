@@ -1,0 +1,31 @@
+args = [
+    "-nographic",
+    "-m", "1024M",
+    "-cpu", "rv64",
+    "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-riscv64-yolo-ros2.img",
+]
+uefi = false
+to_bin = true
+# Three processes plus one 2.5 MB image message in flight: the window covers
+# model load, discovery and one inference pass. One measured round was ~36x
+# slower than the first (model load 108.8 s vs 3.4 s), so the budget is generous
+# and every wait inside the script is event-driven, not a fixed sleep.
+timeout = 2400
+fail_regex = [
+    "YOLO_ROS2_TEST_FAILED",
+    "(?i)segmentation fault",
+    "(?i)kernel panic",
+    "(?i)panicked at",
+    "(?i)core dumped",
+    "(?i)out of memory",
+    "(?i)failed to load model",
+]
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+# Multi-frame acceptance (W3 item 1): the multi case answers 3 frames that match
+# the baseline, the backlog case records how many of a back-to-back burst
+# survive. The single-frame script is still staged and can be run by hand.
+shell_cmd = "/usr/bin/validate-yolo-ros2-multi.sh"
+success_regex = ['YOLO_ROS2_MULTI_TEST_PASSED']
