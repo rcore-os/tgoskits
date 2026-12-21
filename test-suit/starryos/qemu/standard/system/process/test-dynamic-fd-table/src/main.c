@@ -34,7 +34,8 @@
 #endif
 
 #define CHILD_STACK (64 * 1024)
-#define RAISED_NOFILE 3072UL
+#define DEFAULT_NOFILE_SOFT 1024UL
+#define DEFAULT_NOFILE_HARD 4096UL
 #define NR_OPEN_LIMIT 1048576UL
 #define HIGH_FD 1500
 #define RANGE_FIRST 20
@@ -88,32 +89,75 @@ static int wait_probe_child(pid_t child, int report_fd) {
 
 /* ─── RLIMIT_NOFILE, high descriptors, /proc/self/fd ─────────────── */
 
+static void test_unprivileged_nofile(void) {
+    pid_t child = fork();
+    CHECK(child >= 0, "fork an unprivileged limit probe");
+    if (child < 0) {
+        return;
+    }
+    if (child == 0) {
+        int failures = __fail;
+        int dropped = setuid(65534) == 0 && geteuid() == 65534;
+        CHECK(dropped, "drop root privileges in the limit probe");
+        if (!dropped) {
+            _exit(1);
+        }
+
+        struct rlimit raised = {DEFAULT_NOFILE_HARD, DEFAULT_NOFILE_HARD};
+        CHECK(syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, &raised, NULL) == 0,
+              "an unprivileged process can raise the soft limit to its hard limit");
+
+        struct rlimit invalid_soft = {DEFAULT_NOFILE_HARD + 1, DEFAULT_NOFILE_HARD};
+        errno = 0;
+        CHECK(syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, &invalid_soft, NULL) == -1 &&
+                  errno == EINVAL,
+              "a soft limit above the hard limit is EINVAL");
+
+        struct rlimit higher_hard = {DEFAULT_NOFILE_HARD + 1, DEFAULT_NOFILE_HARD + 1};
+        errno = 0;
+        CHECK(syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, &higher_hard, NULL) == -1 &&
+                  errno == EPERM,
+              "an unprivileged process cannot raise the hard limit below nr_open");
+
+        struct rlimit current;
+        CHECK(syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, NULL, &current) == 0 &&
+                  current.rlim_cur == DEFAULT_NOFILE_HARD &&
+                  current.rlim_max == DEFAULT_NOFILE_HARD,
+              "rejected updates leave the raised soft limit and the hard limit intact");
+        _exit(__fail == failures ? 0 : 1);
+    }
+
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child &&
+              WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "the unprivileged limit probe passed");
+}
+
 static void test_limits_and_high_fds(void) {
     struct rlimit limit;
     CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0, "read RLIMIT_NOFILE");
-    CHECK(limit.rlim_cur <= 1024 && limit.rlim_max <= 1024,
-          "a fresh process keeps the legacy RLIMIT_NOFILE ceiling");
+    CHECK(limit.rlim_cur == DEFAULT_NOFILE_SOFT &&
+              limit.rlim_max == DEFAULT_NOFILE_HARD,
+          "default RLIMIT_NOFILE is soft 1024 and hard 4096");
+    test_unprivileged_nofile();
 
-    struct rlimit raised = {RAISED_NOFILE, RAISED_NOFILE};
-    CHECK(setrlimit(RLIMIT_NOFILE, &raised) == 0,
-          "setrlimit raises RLIMIT_NOFILE above 1024");
-    CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0 &&
-              limit.rlim_cur == RAISED_NOFILE &&
-              limit.rlim_max == RAISED_NOFILE,
-          "the raised RLIMIT_NOFILE is visible");
-    struct rlimit queried;
-    CHECK(syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, NULL, &queried) == 0 &&
-              queried.rlim_cur == RAISED_NOFILE,
-          "prlimit64 reports the raised limit");
-
+    /* Prove that this caller can raise the hard limit, so EPERM above
+     * nr_open cannot be explained by missing privilege. */
+    struct rlimit at_nr_open = {DEFAULT_NOFILE_SOFT, NR_OPEN_LIMIT};
+    CHECK(setrlimit(RLIMIT_NOFILE, &at_nr_open) == 0,
+          "a privileged process can set the hard limit to nr_open");
     struct rlimit over_nr_open = {NR_OPEN_LIMIT + 1, NR_OPEN_LIMIT + 1};
     errno = 0;
     CHECK(setrlimit(RLIMIT_NOFILE, &over_nr_open) == -1 && errno == EPERM,
           "a hard RLIMIT_NOFILE above nr_open is EPERM");
     CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0 &&
-              limit.rlim_cur == RAISED_NOFILE &&
-              limit.rlim_max == RAISED_NOFILE,
+              limit.rlim_cur == DEFAULT_NOFILE_SOFT &&
+              limit.rlim_max == NR_OPEN_LIMIT,
           "the rejected hard limit leaves RLIMIT_NOFILE unchanged");
+
+    struct rlimit raised = {DEFAULT_NOFILE_HARD, DEFAULT_NOFILE_HARD};
+    CHECK(setrlimit(RLIMIT_NOFILE, &raised) == 0,
+          "use the default hard limit for the high-descriptor checks");
 
     int devnull = open("/dev/null", O_RDONLY);
     CHECK(devnull >= 0, "open /dev/null");
@@ -140,7 +184,7 @@ static void test_limits_and_high_fds(void) {
               (fcntl(dup_cloexec, F_GETFD) & FD_CLOEXEC) != 0,
           "F_DUPFD_CLOEXEC allocates the next high descriptor");
     errno = 0;
-    CHECK(fcntl(devnull, F_DUPFD, (int)RAISED_NOFILE) == -1 &&
+    CHECK(fcntl(devnull, F_DUPFD, (int)DEFAULT_NOFILE_HARD) == -1 &&
               errno == EINVAL,
           "F_DUPFD start at RLIMIT_NOFILE is EINVAL");
     close(HIGH_FD);
@@ -150,7 +194,7 @@ static void test_limits_and_high_fds(void) {
     CHECK(raw_dup3(999999, HIGH_FD, 0) == -1 && errno == EBADF,
           "dup3 from an invalid source descriptor is EBADF");
     errno = 0;
-    CHECK(raw_dup3(devnull, (int)RAISED_NOFILE, 0) == -1 && errno == EBADF,
+    CHECK(raw_dup3(devnull, (int)DEFAULT_NOFILE_HARD, 0) == -1 && errno == EBADF,
           "dup3 onto a target at RLIMIT_NOFILE is EBADF");
     errno = 0;
     CHECK(raw_dup3(devnull, devnull, 0) == -1 && errno == EINVAL,
