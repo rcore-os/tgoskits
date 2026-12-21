@@ -1,3 +1,26 @@
+#[cfg(any(
+    not(any(test, feature = "host-test")),
+    feature = "display",
+    feature = "input",
+    feature = "vsock"
+))]
+use core::sync::atomic::{AtomicBool, Ordering};
+
+// Binding is one-way during bootstrap. These runtimes cannot yet release DMA
+// ownership, even if the device is idle when shutdown is requested.
+#[cfg(any(
+    not(any(test, feature = "host-test")),
+    feature = "display",
+    feature = "input",
+    feature = "vsock"
+))]
+static UNSUPPORTED_BINDING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(any(test, feature = "host-test")))]
+pub(crate) fn supports_shutdown() -> bool {
+    !UNSUPPORTED_BINDING.load(Ordering::Acquire)
+}
+
 pub(crate) fn probe_all_devices() {
     info!("Probe platform devices...");
     if !rdrive::is_initialized() {
@@ -17,6 +40,9 @@ pub(crate) fn init_gpu() {
     let mut devices = ax_driver::display::take_gpu_devices()
         .unwrap_or_else(|err| panic!("failed to open GPU devices: {err:?}"))
         .into_iter();
+    if devices.len() != 0 {
+        UNSUPPORTED_BINDING.store(true, Ordering::Release);
+    }
     let active = devices.next().map(|device| adapt_gpu_device(device, true));
     let retained = devices.map(|device| adapt_gpu_device(device, false));
     ax_gpu::init_gpu(active.into_iter().chain(retained));
@@ -66,6 +92,7 @@ pub(crate) fn init_input() {
 
 #[cfg(feature = "input")]
 fn adapt_input_device(taken: ax_driver::input::TakenInputDevice) -> ax_input::ErasedInputDevice {
+    UNSUPPORTED_BINDING.store(true, Ordering::Release);
     let name = alloc::string::String::from(taken.device.name());
     let irq = resolve_input_irq(&name, taken.irq)
         .unwrap_or_else(|err| panic!("failed to resolve input IRQ for {name}: {err:?}"));
@@ -160,6 +187,9 @@ pub(crate) fn init_vsock() {
     }
     let devices = ax_driver::vsock::take_vsock_devices()
         .unwrap_or_else(|err| panic!("failed to open vsock devices: {err:?}"));
+    if !devices.is_empty() {
+        UNSUPPORTED_BINDING.store(true, Ordering::Release);
+    }
     let mut inputs = alloc::vec::Vec::with_capacity(devices.len());
     for device in devices {
         let irq = crate::irq::resolve_binding_irq(device.irq).unwrap_or_else(|error| {

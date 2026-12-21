@@ -1,21 +1,181 @@
+use core::mem::ManuallyDrop;
+
 #[cfg(any(test, axtest))]
 use super::super::waiters::AsyncWaiter;
 use super::*;
 
+/// Explicit owner for hardware-visible resources that must not be released
+/// after a failed or incomplete teardown.
+///
+/// Every field is wrapped in `ManuallyDrop`: dropping this owner keeps the
+/// resources alive for the lifetime of the boot/runtime, while the fields
+/// document the exact dependency chain (controller, IRQ registrations,
+/// queue contexts, detached queues and worker handles).
+pub(super) struct RetainedDeviceResources {
+    controllers: ManuallyDrop<Vec<Box<dyn BlockController>>>,
+    controller_port: ManuallyDrop<Option<Arc<ControllerPort>>>,
+    controller_workers: ManuallyDrop<Vec<Box<dyn BlockThread>>>,
+    irq_registrations: ManuallyDrop<Vec<InstalledIrqRegistration>>,
+    hctxs: ManuallyDrop<Vec<Arc<Hctx>>>,
+    queues: ManuallyDrop<Vec<Box<dyn HardwareQueue>>>,
+    channels: ManuallyDrop<Vec<CpuSubmissionChannel>>,
+}
+
+impl RetainedDeviceResources {
+    pub(super) fn new() -> Self {
+        Self {
+            controllers: ManuallyDrop::new(Vec::new()),
+            controller_port: ManuallyDrop::new(None),
+            controller_workers: ManuallyDrop::new(Vec::new()),
+            irq_registrations: ManuallyDrop::new(Vec::new()),
+            hctxs: ManuallyDrop::new(Vec::new()),
+            queues: ManuallyDrop::new(Vec::new()),
+            channels: ManuallyDrop::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.controllers.is_empty()
+            && self.controller_port.is_none()
+            && self.controller_workers.is_empty()
+            && self.irq_registrations.is_empty()
+            && self.hctxs.is_empty()
+            && self.queues.is_empty()
+            && self.channels.is_empty()
+    }
+
+    pub(super) fn retain_controller_owner(&mut self, owner: ControllerOwner) {
+        self.controllers.push(owner.into_controller());
+    }
+
+    pub(super) fn retain_controller_port(&mut self, port: Arc<ControllerPort>) {
+        if self.controller_port.is_none() {
+            *self.controller_port = Some(port);
+        }
+    }
+
+    pub(super) fn retain_controller_worker(&mut self, worker: Box<dyn BlockThread>) {
+        self.controller_workers.push(worker);
+    }
+
+    pub(super) fn retain_irq_registrations(
+        &mut self,
+        registrations: Vec<InstalledIrqRegistration>,
+    ) {
+        self.irq_registrations.extend(registrations);
+    }
+
+    pub(super) fn retain_hctxs(&mut self, hctxs: Vec<Arc<Hctx>>) {
+        self.hctxs.extend(hctxs);
+    }
+
+    pub(super) fn retain_queues(&mut self, queues: Vec<Box<dyn HardwareQueue>>) {
+        self.queues.extend(queues);
+    }
+
+    pub(super) fn retain_channels(&mut self, channels: Vec<CpuSubmissionChannel>) {
+        self.channels.extend(channels);
+    }
+
+    fn absorb(&mut self, other: &mut Self) {
+        self.controllers
+            .extend(core::mem::take(&mut *other.controllers));
+        if self.controller_port.is_none() {
+            *self.controller_port = other.controller_port.take();
+        }
+        self.controller_workers
+            .extend(core::mem::take(&mut *other.controller_workers));
+        self.irq_registrations
+            .extend(core::mem::take(&mut *other.irq_registrations));
+        self.hctxs.extend(core::mem::take(&mut *other.hctxs));
+        self.queues.extend(core::mem::take(&mut *other.queues));
+        self.channels.extend(core::mem::take(&mut *other.channels));
+    }
+}
+
 impl DeviceInner {
+    pub(super) fn has_retained_resources(&self) -> bool {
+        self.retained.lock_irqsave().is_some()
+    }
+
+    pub(super) fn take_retained_resources(&self) -> Option<RetainedDeviceResources> {
+        self.retained.lock_irqsave().take()
+    }
+
+    fn with_retained(&self, retain: impl FnOnce(&mut RetainedDeviceResources)) {
+        let mut slot = self.retained.lock_irqsave();
+        let mut resources = slot.take().unwrap_or_else(RetainedDeviceResources::new);
+        retain(&mut resources);
+        if !resources.is_empty() {
+            *slot = Some(resources);
+        }
+    }
+
+    fn set_teardown_stage(&self, stage: TeardownStage) {
+        self.lifecycle_gate.lock_irqsave().teardown_stage = stage;
+    }
+
+    /// Moves every remaining resource into the explicit retained owner.
     pub(super) fn quarantine_resources(&self) {
         let registrations = core::mem::take(&mut *self.irq_registrations.lock_irqsave());
         let hctxs = core::mem::take(&mut *self.hctxs.lock_irqsave());
         let queues = core::mem::take(&mut *self.detached_queues.lock_irqsave());
         let channels = core::mem::take(&mut *self.cpu_channels.lock_irqsave());
-        let controller_thread = self.controller_thread.lock_irqsave().take();
-        let controller = Arc::clone(&self.controller);
-        core::mem::forget(registrations);
-        core::mem::forget(hctxs);
-        core::mem::forget(queues);
-        core::mem::forget(channels);
-        core::mem::forget(controller_thread);
-        core::mem::forget(controller);
+        let worker = self.controller_thread.lock_irqsave().take();
+        let owner = self.controller.take_controller_owner();
+        let port = if owner.is_none() && worker.is_some() {
+            Some(Arc::clone(&self.controller))
+        } else {
+            None
+        };
+        let mut retained = RetainedDeviceResources::new();
+        retained.retain_irq_registrations(registrations);
+        retained.retain_hctxs(hctxs);
+        retained.retain_queues(queues);
+        retained.retain_channels(channels);
+        if let Some(owner) = owner {
+            retained.retain_controller_owner(owner);
+        }
+        if let Some(worker) = worker {
+            retained.retain_controller_worker(worker);
+        }
+        if let Some(port) = port {
+            retained.retain_controller_port(port);
+        }
+        {
+            let mut gate = self.lifecycle_gate.lock_irqsave();
+            gate.teardown_in_progress = false;
+            gate.teardown_stage = TeardownStage::Retained;
+        }
+        let mut slot = self.retained.lock_irqsave();
+        match &mut *slot {
+            Some(existing) => existing.absorb(&mut retained),
+            None => *slot = Some(retained),
+        }
+    }
+
+    pub(super) fn close_admission(&self) {
+        let mut gate = self.lifecycle_gate.lock_irqsave();
+        if gate.phase == DevicePhase::Ready {
+            gate.phase = DevicePhase::Draining;
+            self.accepting.store(false, Ordering::Release);
+            self.state.store(DEVICE_STOPPED, Ordering::Release);
+        }
+    }
+
+    pub(super) fn drain_submissions(&self, deadline: Duration) -> BlockResult {
+        // Admitted senders, including a flush waiting for prior data, keep
+        // their channel until they complete or roll back. Failed devices need
+        // forced teardown instead: their workers may already be stopped.
+        let pending = || {
+            let gate = self.lifecycle_gate.lock_irqsave();
+            gate.phase == DevicePhase::Draining && (gate.active_data != 0 || gate.flush_active)
+        };
+        while pending() {
+            self.data_drain_waiters
+                .wait_while_until(Some(deadline), pending)?;
+        }
+        Ok(())
     }
 
     pub(super) fn prepare_group_shutdown_local(&self) {
@@ -44,22 +204,60 @@ impl DeviceInner {
         quiesce_hctxs(&hctxs);
     }
 
-    /// Completes member-local resource teardown after a shared group has
+    /// Completes member-local queue teardown after a shared group has
     /// already synchronized and stopped its physical IRQ owner.
     pub(super) fn finish_group_member_shutdown(&self) -> BlockResult {
-        let hctxs = self.hctxs.lock_irqsave().clone();
+        let hctxs = core::mem::take(&mut *self.hctxs.lock_irqsave());
         let detached_queues = core::mem::take(&mut *self.detached_queues.lock_irqsave());
         quiesce_hctxs(&hctxs);
-        let result = Self::shutdown_queues_after_controller_stop(&hctxs, detached_queues)
-            .map_err(BlockError::from);
-        self.finish_terminal_teardown(result)
+        let termination = terminate_queues(hctxs, detached_queues);
+        if let Some(error) = termination.error {
+            let QueueTermination { hctxs, queues, .. } = termination;
+            self.with_retained(|resources| {
+                resources.retain_hctxs(hctxs);
+                resources.retain_queues(queues);
+            });
+            self.set_teardown_stage(TeardownStage::Retained);
+            return self.finish_terminal_teardown(Err(BlockError::from(error)));
+        }
+        self.set_teardown_stage(TeardownStage::QueuesTerminated);
+        self.finish_terminal_teardown(Ok(()))
     }
 
-    pub(super) fn join_controller_thread(&self) {
+    /// Joins the controller worker without transferring or releasing the
+    /// controller object. Callers release ownership only after queue
+    /// termination prerequisites have been satisfied.
+    pub(super) fn join_controller_worker(&self) {
         let thread = self.controller_thread.lock_irqsave().take();
         if let Some(thread) = thread {
             thread.join();
         }
+    }
+
+    /// Releases the controller object only after all resource dependencies
+    /// are satisfied; otherwise transfers it into the retained owner.
+    fn settle_controller_owner(&self, release: bool) {
+        match self.controller.take_controller_owner() {
+            Some(ControllerOwner::Stopped(controller))
+                if release && !self.has_retained_resources() =>
+            {
+                drop(controller);
+            }
+            Some(owner) => self.with_retained(|resources| resources.retain_controller_owner(owner)),
+            None => {}
+        }
+    }
+
+    /// Finalizes a device whose terminal state was reached from the controller
+    /// worker or an earlier call. Joining and controller release are separate.
+    pub(super) fn finalize_terminal_controller(&self) -> BlockResult<usize> {
+        self.join_controller_worker();
+        let release = {
+            let gate = self.lifecycle_gate.lock_irqsave();
+            gate.teardown_stage == TeardownStage::QueuesTerminated
+        } && !self.has_retained_resources();
+        self.settle_controller_owner(release);
+        self.terminal_teardown_error().map_or(Ok(0), Err)
     }
 
     pub(super) fn controller_terminal(&self) {
@@ -75,29 +273,26 @@ impl DeviceInner {
     }
 
     pub(super) fn mark_ready(&self) -> bool {
-        let ready = {
+        {
             let mut gate = self.lifecycle_gate.lock_irqsave();
-            match gate.phase {
-                DevicePhase::Starting => {
-                    gate.phase = DevicePhase::Ready;
-                    self.state.store(DEVICE_READY, Ordering::Release);
-                    true
-                }
-                DevicePhase::Ready => true,
-                DevicePhase::Failed | DevicePhase::Stopping | DevicePhase::Stopped => false,
+            if !matches!(gate.phase, DevicePhase::Starting | DevicePhase::Ready) {
+                return false;
             }
-        };
-        if ready {
+            gate.phase = DevicePhase::Ready;
+            self.state.store(DEVICE_READY, Ordering::Release);
             self.accepting.store(true, Ordering::Release);
-            self.state_notification.notify();
         }
-        ready
+        self.state_notification.notify();
+        true
     }
 
     pub(super) fn mark_failed(&self) {
         let changed = {
             let mut gate = self.lifecycle_gate.lock_irqsave();
-            if matches!(gate.phase, DevicePhase::Starting | DevicePhase::Ready) {
+            if matches!(
+                gate.phase,
+                DevicePhase::Starting | DevicePhase::Ready | DevicePhase::Draining
+            ) {
                 gate.phase = DevicePhase::Failed;
                 self.state.store(DEVICE_FAILED, Ordering::Release);
                 true
@@ -220,51 +415,51 @@ impl DeviceInner {
                 .map_err(|_| BlkError::Other("block runtime adapter is not installed"))?;
         }
         while self.lifecycle_gate.lock_irqsave().active_data != 0 {
-            if self.lifecycle_gate.lock_irqsave().phase != DevicePhase::Ready {
-                let mut gate = self.lifecycle_gate.lock_irqsave();
-                gate.flush_active = false;
-                drop(gate);
-                self.notify_flush_gate_released();
-                return Err(BlkError::Io);
+            let result = if !self
+                .lifecycle_gate
+                .lock_irqsave()
+                .phase
+                .can_finish_submission()
+            {
+                Err(BlkError::Io)
+            } else if admission.cannot_wait() {
+                Err(BlkError::Retry)
+            } else {
+                self.data_drain_waiters
+                    .wait_while(|| {
+                        let gate = self.lifecycle_gate.lock_irqsave();
+                        gate.active_data != 0 && gate.phase.can_finish_submission()
+                    })
+                    .map_err(|_| BlkError::Other("block runtime adapter is not installed"))
+            };
+            if let Err(error) = result {
+                self.release_submission_admission(RequestOp::Flush, 1);
+                return Err(error);
             }
-            if admission.cannot_wait() {
-                let mut gate = self.lifecycle_gate.lock_irqsave();
-                gate.flush_active = false;
-                drop(gate);
-                self.notify_flush_gate_released();
-                return Err(BlkError::Retry);
-            }
-            self.data_drain_waiters
-                .wait_while(|| {
-                    let gate = self.lifecycle_gate.lock_irqsave();
-                    gate.active_data != 0 && gate.phase == DevicePhase::Ready
-                })
-                .map_err(|_| BlkError::Other("block runtime adapter is not installed"))?;
         }
         Ok(())
     }
 
-    pub(super) fn undo_submission_admission(&self, op: RequestOp, count: usize) {
-        let mut notify_data = false;
-        let mut notify_flush = false;
-        {
+    pub(super) fn release_submission_admission(&self, op: RequestOp, count: usize) {
+        let (data_drained, submissions_drained) = {
             let mut gate = self.lifecycle_gate.lock_irqsave();
-            match op {
-                RequestOp::Read | RequestOp::Write | RequestOp::WriteZeroes => {
-                    gate.active_data = gate.active_data.saturating_sub(count);
-                    notify_data = gate.active_data == 0 && gate.flush_active;
-                }
-                RequestOp::Flush => {
-                    gate.flush_active = false;
-                    notify_flush = true;
-                }
+            if op == RequestOp::Flush {
+                gate.flush_active = false;
+            } else {
+                gate.active_data = gate.active_data.saturating_sub(count);
             }
-        }
-        if notify_data {
+            (
+                gate.active_data == 0 && gate.flush_active,
+                gate.phase == DevicePhase::Draining && gate.active_data == 0 && !gate.flush_active,
+            )
+        };
+        if data_drained || submissions_drained {
             self.data_drain_waiters.notify_all();
+        }
+        if data_drained {
             self.admission_async_waiters.notify_all();
         }
-        if notify_flush {
+        if op == RequestOp::Flush {
             self.notify_flush_gate_released();
         }
     }
@@ -461,8 +656,7 @@ impl DeviceInner {
 
     pub(super) fn shutdown_result(&self) -> BlockResult<usize> {
         if !self.claim_teardown()? {
-            self.join_controller_thread();
-            return self.terminal_teardown_error().map_or(Ok(0), Err);
+            return self.finalize_terminal_controller();
         }
         self.notify_all_barrier_waiters();
 
@@ -478,6 +672,7 @@ impl DeviceInner {
             Ok(state) => state,
             Err(_) if self.controller.terminal_confirmed() => ControllerState::Shutdown,
             Err(error) => {
+                warn!("{}: controller IRQ quiesce failed: {error:?}", self.name);
                 quiesce_hctxs(&hctxs);
                 return self.finish_teardown(Err(error.into()));
             }
@@ -486,11 +681,13 @@ impl DeviceInner {
         let registrations = core::mem::take(&mut *self.irq_registrations.lock_irqsave());
         let count = registrations.len();
         if let Err(error) = disable_registrations(&registrations) {
+            warn!("{}: IRQ synchronization failed: {error:?}", self.name);
             *self.irq_registrations.lock_irqsave() = registrations;
             quiesce_hctxs(&hctxs);
             return self.finish_teardown(Err(error));
         }
         drop(registrations);
+        self.set_teardown_stage(TeardownStage::IrqsSynchronized);
         quiesce_hctxs(&hctxs);
 
         let controller_terminal = quiesce_state == ControllerState::Shutdown;
@@ -503,19 +700,55 @@ impl DeviceInner {
                 }
                 Err(_) if self.controller.terminal_confirmed() => {}
                 Err(error) => {
-                    return self.finish_teardown(Err(error.into()));
+                    warn!("{}: controller shutdown failed: {error:?}", self.name);
+                    self.controller.commands.close();
+                    self.retain_terminal_device_resources();
+                    return self.finish_terminal_teardown(Err(error.into()));
                 }
             }
         }
-
-        let detached_queues = core::mem::take(&mut *self.detached_queues.lock_irqsave());
-        let queue_result = Self::shutdown_queues_after_controller_stop(&hctxs, detached_queues);
+        self.set_teardown_stage(TeardownStage::ControllerStopped);
         self.controller.commands.close();
-        let thread = self.controller_thread.lock_irqsave().take();
-        if let Some(thread) = thread {
-            thread.join();
+
+        // Joining proves the worker has handed back the controller object;
+        // it does not release the controller. Queue termination decides
+        // whether the controller can be dropped or must be retained.
+        self.join_controller_worker();
+
+        let owned_hctxs = core::mem::take(&mut *self.hctxs.lock_irqsave());
+        let detached_queues = core::mem::take(&mut *self.detached_queues.lock_irqsave());
+        let termination = terminate_queues(owned_hctxs, detached_queues);
+        if let Some(error) = termination.error {
+            let QueueTermination { hctxs, queues, .. } = termination;
+            self.with_retained(|resources| {
+                resources.retain_hctxs(hctxs);
+                resources.retain_queues(queues);
+            });
+            self.set_teardown_stage(TeardownStage::Retained);
+            self.settle_controller_owner(false);
+            return self.finish_terminal_teardown(Err(BlockError::from(error)));
         }
-        self.finish_terminal_teardown(queue_result.map(|()| count).map_err(BlockError::from))
+        self.set_teardown_stage(TeardownStage::QueuesTerminated);
+        self.settle_controller_owner(true);
+        self.finish_terminal_teardown(Ok(count))
+    }
+
+    /// Retains controller, queue contexts and detached queues after a
+    /// terminal controller shutdown failure. The worker exits on this path,
+    /// so join it before transferring the controller owner explicitly.
+    fn retain_terminal_device_resources(&self) {
+        self.join_controller_worker();
+        let hctxs = core::mem::take(&mut *self.hctxs.lock_irqsave());
+        let queues = core::mem::take(&mut *self.detached_queues.lock_irqsave());
+        let owner = self.controller.take_controller_owner();
+        self.with_retained(|resources| {
+            resources.retain_hctxs(hctxs);
+            resources.retain_queues(queues);
+            if let Some(owner) = owner {
+                resources.retain_controller_owner(owner);
+            }
+        });
+        self.set_teardown_stage(TeardownStage::Retained);
     }
 
     fn claim_teardown(&self) -> BlockResult<bool> {
@@ -554,23 +787,38 @@ impl DeviceInner {
         let registrations = core::mem::take(&mut *self.irq_registrations.lock_irqsave());
         let count = registrations.len();
         if let Err(error) = disable_registrations(&registrations) {
+            warn!("{}: IRQ synchronization failed: {error:?}", self.name);
             *self.irq_registrations.lock_irqsave() = registrations;
             quiesce_hctxs(&hctxs);
             let _ = self.finish_teardown(Err(error));
             return;
         }
-        quiesce_hctxs(&hctxs);
-        let detached_queues = core::mem::take(&mut *self.detached_queues.lock_irqsave());
-        let queue_result = Self::shutdown_queues_after_controller_stop(&hctxs, detached_queues);
         drop(registrations);
-        let _ =
-            self.finish_terminal_teardown(queue_result.map(|()| count).map_err(BlockError::from));
+        self.set_teardown_stage(TeardownStage::IrqsSynchronized);
+        quiesce_hctxs(&hctxs);
+        self.set_teardown_stage(TeardownStage::ControllerStopped);
+        let owned_hctxs = core::mem::take(&mut *self.hctxs.lock_irqsave());
+        let detached_queues = core::mem::take(&mut *self.detached_queues.lock_irqsave());
+        let termination = terminate_queues(owned_hctxs, detached_queues);
+        if let Some(error) = termination.error {
+            let QueueTermination { hctxs, queues, .. } = termination;
+            self.with_retained(|resources| {
+                resources.retain_hctxs(hctxs);
+                resources.retain_queues(queues);
+            });
+            self.set_teardown_stage(TeardownStage::Retained);
+            let _: BlockResult<()> = self.finish_terminal_teardown(Err(BlockError::from(error)));
+            return;
+        }
+        self.set_teardown_stage(TeardownStage::QueuesTerminated);
+        let _ = self.finish_terminal_teardown(Ok(count));
     }
 
     fn begin_teardown(&self, gate: &mut LifecycleGateState) {
         gate.phase = DevicePhase::Stopping;
         gate.submission_ready_hctx_count = 0;
         gate.teardown_in_progress = true;
+        gate.teardown_stage = TeardownStage::Started;
         self.state.store(DEVICE_STOPPED, Ordering::Release);
         self.accepting.store(false, Ordering::Release);
     }
@@ -605,15 +853,6 @@ impl DeviceInner {
     pub(super) fn terminal_teardown_error(&self) -> Option<BlockError> {
         self.lifecycle_gate.lock_irqsave().terminal_teardown_error
     }
-
-    fn shutdown_queues_after_controller_stop(
-        hctxs: &[Arc<Hctx>],
-        detached_queues: Vec<Box<dyn HardwareQueue>>,
-    ) -> Result<(), BlkError> {
-        let hctx_result = stop_hctxs(hctxs);
-        let detached_result = shutdown_detached_queues(detached_queues);
-        hctx_result.and(detached_result)
-    }
 }
 
 #[derive(Clone)]
@@ -641,29 +880,19 @@ pub(super) fn create_cpu_channels(
 
 impl HctxObserver for DeviceInner {
     fn request_completed(&self, op: RequestOp) {
-        let (notify_data, notify_flush) = {
-            let mut gate = self.lifecycle_gate.lock_irqsave();
-            match op {
-                RequestOp::Read | RequestOp::Write | RequestOp::WriteZeroes => {
-                    gate.active_data = gate.active_data.saturating_sub(1);
-                    (gate.active_data == 0 && gate.flush_active, false)
-                }
-                RequestOp::Flush => {
-                    gate.flush_active = false;
-                    (false, true)
-                }
-            }
-        };
-        if notify_data {
-            self.data_drain_waiters.notify_all();
-            self.admission_async_waiters.notify_all();
-        }
-        if notify_flush {
-            self.notify_flush_gate_released();
-        }
+        self.release_submission_admission(op, 1);
     }
 
-    fn hctx_failed(&self, _hctx_id: usize, _error: BlkError) {
+    fn hctx_failed(&self, _hctx_id: usize, error: BlkError) {
+        // A request watchdog can win the race with the runtime drain deadline.
+        // Returning its DMA via forced shutdown does not undo that timeout.
+        if error == BlkError::TimedOut {
+            let mut gate = self.lifecycle_gate.lock_irqsave();
+            if gate.phase != DevicePhase::Stopped {
+                gate.terminal_teardown_error
+                    .get_or_insert(BlockError::TimedOut);
+            }
+        }
         self.mark_failed();
     }
 }
@@ -705,7 +934,7 @@ impl DeviceInner {
         self.admission_async_waiters.notify_all();
     }
 
-    fn notify_all_barrier_waiters(&self) {
+    pub(super) fn notify_all_barrier_waiters(&self) {
         self.data_gate_waiters.notify_all();
         self.flush_gate_waiters.notify_all();
         self.data_drain_waiters.notify_all();
@@ -810,10 +1039,12 @@ impl InstallUpdateTransaction {
     }
 
     fn prepare(&mut self) -> Result<(), BlkError> {
-        let teardown_started = matches!(
-            self.device.lifecycle_gate.lock_irqsave().phase,
-            DevicePhase::Stopping | DevicePhase::Stopped
-        );
+        let teardown_started = self
+            .device
+            .lifecycle_gate
+            .lock_irqsave()
+            .phase
+            .teardown_started();
         if teardown_started && (!self.queues.is_empty() || !self.endpoints.is_empty()) {
             return Err(self.fail(BlkError::Io));
         }
@@ -935,7 +1166,7 @@ impl InstallUpdateTransaction {
         }
         let channels_installable = {
             let gate = self.device.lifecycle_gate.lock_irqsave();
-            !matches!(gate.phase, DevicePhase::Stopping | DevicePhase::Stopped)
+            !gate.phase.teardown_started()
         };
         let rebuild = channels_installable
             && self.state == ControllerState::Ready
@@ -983,7 +1214,7 @@ impl InstallUpdateTransaction {
         let mut channels_rebuilt = false;
         {
             let mut gate = self.device.lifecycle_gate.lock_irqsave();
-            if matches!(gate.phase, DevicePhase::Stopping | DevicePhase::Stopped) {
+            if gate.phase.teardown_started() {
                 if !self.prepared_hctxs.is_empty() || !self.registrations.is_empty() {
                     drop(gate);
                     return Err(self.fail(BlkError::Io));

@@ -8,7 +8,7 @@ use super::{
         completion::{CompletionGroup, CompletionSubscription},
         hctx::request_is_nowait,
     },
-    DeviceInner, DevicePhase, DeviceRef, Submission,
+    DeviceInner, DeviceRef, Submission,
 };
 
 enum PermitState {
@@ -41,7 +41,8 @@ impl AdmissionPermit {
 impl Drop for AdmissionPermit {
     fn drop(&mut self) {
         if matches!(self.state, PermitState::Uncommitted) {
-            self.device.undo_submission_admission(self.op, self.count);
+            self.device
+                .release_submission_admission(self.op, self.count);
         }
     }
 }
@@ -98,7 +99,7 @@ impl DeviceInner {
             let listener = self.listen_for_admission();
             let ready = {
                 let gate = self.lifecycle_gate.lock_irqsave();
-                if gate.phase != DevicePhase::Ready {
+                if !gate.phase.can_finish_submission() {
                     return Err(BlkError::Io);
                 }
                 gate.active_data == 0
