@@ -25,7 +25,7 @@ use super::{
     wait_on_pollset,
 };
 use crate::{
-    file::{FD_TABLE, FileTable, FileTableScope},
+    file::{FD_TABLE, FileTable, FileTableScope, PreparedFileTable},
     sync::{Mutex, PreemptIrqSaveGuard, RawSpinLock, RawSpinRwLock},
 };
 
@@ -106,7 +106,7 @@ impl ThreadScope {
     /// scheduler task remains New and cannot be activated until this method
     /// returns. The caller must also install the owner before attaching the
     /// PID task, as required by the clone publication sequence.
-    unsafe fn install_staged_file_table(&self, owner: FileTableScope) {
+    unsafe fn install_staged_file_table(&self, prepared: PreparedFileTable) {
         let _access = self.access.lock();
         // SAFETY: staged tasks are New and cannot access their active scope;
         // `access` excludes every remote scope reader while this slot is
@@ -114,7 +114,7 @@ impl ThreadScope {
         let scope = unsafe { &mut *self.scope.get() };
         let mut fd_table = FD_TABLE.scope_mut(scope);
         assert!(fd_table.is_none(), "staged fd table installed twice");
-        *fd_table = Some(owner);
+        *fd_table = Some(FileTableScope::install(prepared));
     }
 
     fn map_item<T, R>(&self, item: &LocalItem<T>, read: impl FnOnce(&T) -> R) -> R
@@ -507,7 +507,7 @@ impl Thread {
     /// scheduler task is still New and cannot be activated until this call
     /// returns. The clone publication sequence must call this before PID-task
     /// attachment.
-    pub(super) unsafe fn install_staged_file_table(&self, owner: FileTableScope) {
+    pub(super) unsafe fn install_staged_file_table(&self, prepared: PreparedFileTable) {
         let identity = self.pid_identity();
         assert!(
             identity.runtime_task_is_reserved(),
@@ -516,7 +516,7 @@ impl Thread {
         // SAFETY: the caller holds the staged activation token and guarantees
         // that the task remains New. The publisher attaches the task only on
         // return. No PID lock is held while acquiring the scope mutex.
-        unsafe { self.scope.install_staged_file_table(owner) };
+        unsafe { self.scope.install_staged_file_table(prepared) };
     }
 
     pub(crate) fn fs_context(&self) -> Option<Arc<ax_block::os::sync::Mutex<ax_fs_ng::FsContext>>> {

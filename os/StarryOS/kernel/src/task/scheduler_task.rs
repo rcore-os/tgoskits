@@ -16,7 +16,7 @@ use super::{PidIdentity, PidSnapshot, Thread};
 #[cfg(target_arch = "aarch64")]
 use super::{PidNamespaceId, TgidNumber, TidNumber};
 use crate::{
-    file::FileTableScope,
+    file::PreparedFileTable,
     sync::{Mutex, PreemptIrqSaveGuard},
 };
 
@@ -79,7 +79,7 @@ impl StagedUserTask {
     }
 
     /// Installs a prepared fd-table owner before PID attachment or activation.
-    pub(crate) fn install_file_table(&self, owner: FileTableScope) {
+    pub(crate) fn install_file_table(&self, owner: PreparedFileTable) {
         assert_eq!(
             self.scheduler.thread_handle().state(),
             scheduler::thread::ThreadState::New,

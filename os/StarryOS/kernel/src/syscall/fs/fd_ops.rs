@@ -642,8 +642,10 @@ pub fn sys_close_range(
             }
             let retired = replace_current_file_table(current.as_thread(), replacement);
             if let Some(retired) = retired {
-                // The replacement duplicated these descriptors, so the retired
-                // owner gives up its ownership without close callbacks.
+                // The retired owner goes through the shared retirement entry: it
+                // only releases its own ownership while a sharer remains, and
+                // completes the descriptor lifecycle when it was the last owner
+                // of the table the replacement duplicated.
                 retire_file_table_scope(retired);
             }
             return Ok(0);

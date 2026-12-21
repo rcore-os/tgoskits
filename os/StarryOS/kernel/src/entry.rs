@@ -6,7 +6,7 @@ use alloc::{
 use ax_runtime::hal::cpu::user::UserContext;
 
 use crate::{
-    file::{FD_TABLE, FileTable, FileTableScope},
+    file::{FD_TABLE, FileTable, FileTableScope, PreparedFileTable},
     mm::{MmHandle, load_user_app, new_user_image_builder},
     namespace::NsProxy,
     pseudofs::{self, dev::tty},
@@ -169,8 +169,9 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     let mut scope = scope_local::Scope::new();
     let mut fd_table = FileTable::try_new().expect("init file table allocation failed");
     crate::file::add_stdio(&mut fd_table).expect("Failed to add stdio");
-    *FD_TABLE.scope_mut(&mut scope) =
-        Some(FileTableScope::try_from_table(fd_table).expect("init file table scope allocation failed"));
+    let prepared_files =
+        PreparedFileTable::from_table(fd_table).expect("init file table scope allocation failed");
+    *FD_TABLE.scope_mut(&mut scope) = Some(FileTableScope::install(prepared_files));
 
     let thr = Thread::new(
         identity.clone(),

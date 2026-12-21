@@ -8,7 +8,7 @@ use linux_raw_sys::general::{
 
 use crate::{
     StarryError,
-    file::{FileTableScope, NsFd, PidFd, get_file_like, prepare_private_file_table},
+    file::{NsFd, PidFd, PreparedFileTable, get_file_like, prepare_private_file_table},
     namespace::NsProxy,
     task::{ProcessNamespaceUpdate, Thread},
 };
@@ -47,7 +47,7 @@ fn join_mount_namespace(
 }
 
 struct PreparedUnshare {
-    file_table: Option<FileTableScope>,
+    file_table: Option<PreparedFileTable>,
     fs_context: Option<FsContextScope>,
     nsproxy: Option<NsProxy>,
 }
@@ -125,9 +125,10 @@ impl PreparedUnshare {
         }
         // Retirement and the FsContext drop may perform I/O; neither the scope
         // guard nor the namespace writer gate should be held while releasing
-        // these owners. The private file table holds its own reference to every
-        // descriptor the retired owner had, so it only gives up task ownership
-        // without close callbacks.
+        // these owners. The retired file-table owner goes through the shared
+        // retirement entry: it only releases its own ownership while a sharer
+        // remains, and completes the descriptor lifecycle when it was the last
+        // owner of its table.
         if let Some(Some(files)) = retired_files {
             crate::file::retire_file_table_scope(files);
         }

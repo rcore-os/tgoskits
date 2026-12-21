@@ -658,7 +658,7 @@ fn publish_clone(
 fn publish_staged_clone(
     parent: &Thread,
     staged: &StagedUserTask,
-    owner: crate::file::FileTableScope,
+    owner: crate::file::PreparedFileTable,
     publish_pid: impl FnOnce() -> StarryResult<()>,
     finish: impl FnOnce(&UserTaskRef),
 ) -> StarryResult<()> {

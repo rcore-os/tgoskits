@@ -156,31 +156,6 @@ impl FileTableStorage {
         })
     }
 
-    /// Installs every descriptor of `source` into this empty storage.
-    ///
-    /// Only descriptor handles are cloned: the copy allocates nothing and
-    /// destroys nothing, so it may run while the caller holds a raw table lock.
-    fn fill_installed_from(&mut self, source: &FileTable) -> usize {
-        debug_assert!(self.slots.iter().all(Option::is_none));
-        let end = self.capacity().min(source.capacity());
-        let iter = InstalledFdIter {
-            installed: &source.storage.installed,
-            start: 0,
-            end,
-        };
-        let mut installed = 0;
-        for fd in iter {
-            let descriptor = source
-                .get(fd)
-                .expect("installed bitmap must point to an installed descriptor")
-                .clone();
-            self.slots[fd] = Some(FileSlot::installed(descriptor));
-            Self::set_bit(&mut self.occupied, fd);
-            Self::set_bit(&mut self.installed, fd);
-            installed += 1;
-        }
-        installed
-    }
 }
 
 fn first_set_bit(bitmap: &[u64], start: usize, end_exclusive: usize) -> Option<usize> {
@@ -264,6 +239,37 @@ enum SlotAttempt {
     Acquired(usize),
     Exhausted,
     NeedCapacity(usize),
+}
+
+/// Bitmap words one raw table guard may scan while advancing a range cursor.
+///
+/// The bound decouples the work done under one table lock from the table
+/// capacity: when the budget runs out the walk reports where it resumes and the
+/// caller continues after releasing the guard.
+const RANGE_WORD_BUDGET: usize = 16;
+
+/// Installed descriptors one raw table guard may examine while advancing a
+/// range cursor.
+const RANGE_SLOT_BUDGET: usize = 64;
+
+/// How a visit of one installed descriptor steers a bounded range walk.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum WalkControl {
+    /// Keep walking the range.
+    Continue,
+    /// Stop the walk at this descriptor: the caller consumed its result.
+    Stop,
+}
+
+/// Outcome of one bounded walk over a descriptor range under one raw guard.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum RangeStep {
+    /// The visit stopped at this installed descriptor.
+    Found(usize),
+    /// The per-guard budget ran out; resume the same walk at this cursor.
+    Continue(usize),
+    /// The range holds no further installed descriptor.
+    Done,
 }
 
 /// Installed descriptors and private reservations in one shared file table.
@@ -658,54 +664,144 @@ impl FileTable {
         self.copy_installed_range_from(source, 0, end);
     }
 
-    /// Replaces the installed set with a copy of `source`, copying into storage
-    /// reserved before the caller's operation became irreversible.
+    /// Walks installed descriptors in `[cursor, last]` under one bounded budget.
     ///
-    /// The caller holds `source`'s read guard, so the installed set cannot grow
-    /// between this capacity check and the copy. Only descriptor handles are
-    /// cloned: the raw table lock neither allocates a collection nor destroys a
-    /// descriptor, and the displaced storage is returned for the caller to drop
-    /// after unlocking. `Err(spare)` leaves this table untouched.
-    fn replace_contents_from(
+    /// The walk examines at most [`RANGE_WORD_BUDGET`] bitmap words and at most
+    /// [`RANGE_SLOT_BUDGET`] installed slots, so one raw table guard never does
+    /// work proportional to the table capacity. When either budget runs out the
+    /// walk returns [`RangeStep::Continue`] with the cursor its caller resumes
+    /// from after releasing the guard. `visit` runs under that guard and must
+    /// neither allocate nor destroy a descriptor.
+    pub(super) fn walk_installed_range(
         &mut self,
-        source: &FileTable,
-        mut spare: FileTableStorage,
-    ) -> Result<FileTableStorage, FileTableStorage> {
-        let required = source.last_id().map_or(0, |last| last + 1);
-        if required > spare.capacity() {
-            return Err(spare);
+        cursor: usize,
+        last: usize,
+        mut visit: impl FnMut(&mut Self, usize) -> WalkControl,
+    ) -> RangeStep {
+        let end_exclusive = last.saturating_add(1).min(self.capacity());
+        if cursor >= end_exclusive {
+            return RangeStep::Done;
         }
-        let installed = spare.fill_installed_from(source);
-        let displaced = core::mem::replace(&mut self.storage, spare);
-        self.count = installed;
-        self.generation
-            .store(source.generation.load(Ordering::Acquire), Ordering::Release);
-        Ok(displaced)
+        let end_word = end_exclusive.div_ceil(BITS_PER_WORD);
+        let mut word_idx = cursor / BITS_PER_WORD;
+        let mut first_bit = cursor % BITS_PER_WORD;
+        let mut words_left = RANGE_WORD_BUDGET;
+        let mut slots_left = RANGE_SLOT_BUDGET;
+        #[cfg(all(test, not(axtest)))]
+        let mut words_scanned = 0usize;
+        #[cfg(all(test, not(axtest)))]
+        let mut slots_visited = 0usize;
+        #[cfg(all(test, not(axtest)))]
+        let batch_started = tests::begin_range_batch();
+        let step = 'walk: loop {
+            if word_idx >= end_word {
+                break RangeStep::Done;
+            }
+            if words_left == 0 {
+                break RangeStep::Continue(word_idx * BITS_PER_WORD + first_bit);
+            }
+            words_left -= 1;
+            #[cfg(all(test, not(axtest)))]
+            {
+                words_scanned += 1;
+            }
+            let mut bits = self.storage.installed[word_idx] & (u64::MAX << first_bit);
+            if word_idx + 1 == end_word {
+                let end_bit = end_exclusive % BITS_PER_WORD;
+                if end_bit != 0 {
+                    bits &= (1u64 << end_bit) - 1;
+                }
+            }
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let fd = word_idx * BITS_PER_WORD + bit;
+                if slots_left == 0 {
+                    // The slot budget is spent: resume exactly at this
+                    // installed descriptor so no visit is repeated.
+                    break 'walk RangeStep::Continue(fd);
+                }
+                slots_left -= 1;
+                #[cfg(all(test, not(axtest)))]
+                {
+                    slots_visited += 1;
+                }
+                bits &= bits - 1;
+                if visit(self, fd) == WalkControl::Stop {
+                    break 'walk RangeStep::Found(fd);
+                }
+            }
+            word_idx += 1;
+            first_bit = 0;
+        };
+        #[cfg(all(test, not(axtest)))]
+        tests::record_range_batch(batch_started, words_scanned, slots_visited);
+        step
+    }
+}
+
+/// Outcome of one table attempt run under the raw table write guard.
+enum Attempt<T> {
+    /// The operation finished with this result.
+    Done(T),
+    /// The operation rejected the request with this error.
+    Failed(StarryError),
+    /// The operation needs this capacity before it can finish.
+    NeedCapacity(usize),
+}
+
+/// Runs one table operation, growing the table between attempts.
+///
+/// `attempt` runs under the raw table write guard and either completes the
+/// operation or reports the capacity it needs. That larger storage is
+/// allocated outside the lock and adopted under it, and the displaced storage
+/// is dropped after unlocking, so no raw table lock allocates or destroys heap
+/// state. A fallible allocation keeps its own error; an attempt that keeps
+/// needing capacity terminates because the growth helper reports it.
+fn with_fd_capacity<T>(
+    table: &Arc<RawSpinRwLock<FileTable>>,
+    mut attempt: impl FnMut(&mut FileTable) -> Attempt<T>,
+) -> StarryResult<T> {
+    loop {
+        let step = {
+            let mut guard = table.write();
+            attempt(&mut guard)
+        };
+        match step {
+            Attempt::Done(value) => return Ok(value),
+            Attempt::Failed(error) => return Err(error),
+            Attempt::NeedCapacity(capacity) => {
+                let replacement = FileTableStorage::try_with_capacity(capacity)?;
+                let displaced = {
+                    let mut guard = table.write();
+                    guard.adopt_storage(replacement)
+                };
+                drop(displaced);
+            }
+        }
     }
 }
 
 /// Ensures `table` can hold descriptor number `fd` without allocating under
 /// the table lock.
+///
+/// Only tests and fixtures grow a table without installing through it; the
+/// production paths reserve or replace through the shared growth process.
+#[cfg(test)]
 pub(crate) fn ensure_fd_capacity(table: &Arc<RawSpinRwLock<FileTable>>, fd: usize) -> StarryResult {
     let required = fd
         .checked_add(1)
         .filter(|&slots| slots <= NR_OPEN)
         .ok_or(StarryError::BadFileDescriptor)?;
-    loop {
-        let needed_capacity = {
-            let guard = table.read();
-            if guard.capacity() >= required {
-                return Ok(());
-            }
-            next_capacity(guard.capacity(), required).ok_or(StarryError::BadFileDescriptor)?
-        };
-        let replacement = FileTableStorage::try_with_capacity(needed_capacity)?;
-        let displaced = {
-            let mut guard = table.write();
-            guard.adopt_storage(replacement)
-        };
-        drop(displaced);
-    }
+    with_fd_capacity(table, |table| {
+        let capacity = table.capacity();
+        if capacity >= required {
+            return Attempt::Done(());
+        }
+        match next_capacity(capacity, required) {
+            Some(capacity) => Attempt::NeedCapacity(capacity),
+            None => Attempt::Failed(StarryError::BadFileDescriptor),
+        }
+    })
 }
 
 /// Reserves the lowest free descriptor in `[min_fd, limit)` without allocating
@@ -716,22 +812,11 @@ pub(super) fn reserve_in_range(
     limit: usize,
 ) -> StarryResult<usize> {
     let limit = limit.min(NR_OPEN);
-    loop {
-        let needed_capacity = {
-            let mut guard = table.write();
-            match guard.try_reserve_in_range(min_fd, limit) {
-                SlotAttempt::Acquired(fd) => return Ok(fd),
-                SlotAttempt::Exhausted => return Err(StarryError::TooManyOpenFiles),
-                SlotAttempt::NeedCapacity(cap) => cap,
-            }
-        };
-        let replacement = FileTableStorage::try_with_capacity(needed_capacity)?;
-        let displaced = {
-            let mut guard = table.write();
-            guard.adopt_storage(replacement)
-        };
-        drop(displaced);
-    }
+    with_fd_capacity(table, |table| match table.try_reserve_in_range(min_fd, limit) {
+        SlotAttempt::Acquired(fd) => Attempt::Done(fd),
+        SlotAttempt::Exhausted => Attempt::Failed(StarryError::TooManyOpenFiles),
+        SlotAttempt::NeedCapacity(capacity) => Attempt::NeedCapacity(capacity),
+    })
 }
 
 /// Installs `descriptor` into the lowest free slot in `[min_fd, limit)`
@@ -744,40 +829,31 @@ pub(crate) fn insert_in_range(
 ) -> StarryResult<usize> {
     let limit = limit.min(NR_OPEN);
     let mut pending = Some(descriptor);
-    loop {
-        let needed_capacity = {
-            let mut guard = table.write();
-            match guard.try_reserve_in_range(min_fd, limit) {
-                SlotAttempt::Acquired(fd) => {
-                    let descriptor = pending.take().expect("pending descriptor");
-                    if let Err(descriptor) = guard.install_reserved(fd, descriptor) {
-                        drop(guard);
-                        drop(descriptor);
-                        panic!("freshly reserved descriptor slot disappeared before install");
-                    }
-                    return Ok(fd);
+    let mut rejected = None;
+    let result = with_fd_capacity(table, |table| match table.try_reserve_in_range(min_fd, limit) {
+        SlotAttempt::Acquired(fd) => {
+            let descriptor = pending.take().expect("pending descriptor");
+            match table.install_reserved(fd, descriptor) {
+                Ok(()) => Attempt::Done(fd),
+                Err(descriptor) => {
+                    // Hand the descriptor back out of the raw table guard: its
+                    // destructor may wake waiters.
+                    rejected = Some(descriptor);
+                    Attempt::Failed(StarryError::BadState)
                 }
-                SlotAttempt::Exhausted => {
-                    drop(guard);
-                    drop(pending);
-                    return Err(StarryError::TooManyOpenFiles);
-                }
-                SlotAttempt::NeedCapacity(cap) => cap,
             }
-        };
-        let replacement = match FileTableStorage::try_with_capacity(needed_capacity) {
-            Ok(storage) => storage,
-            Err(error) => {
-                drop(pending);
-                return Err(error);
-            }
-        };
-        let displaced = {
-            let mut guard = table.write();
-            guard.adopt_storage(replacement)
-        };
-        drop(displaced);
+        }
+        SlotAttempt::Exhausted => Attempt::Failed(StarryError::TooManyOpenFiles),
+        SlotAttempt::NeedCapacity(capacity) => Attempt::NeedCapacity(capacity),
+    });
+    // Neither the unused nor the rejected descriptor may be destroyed while a
+    // raw table guard is held.
+    drop(pending);
+    if let Some(descriptor) = rejected {
+        drop(descriptor);
+        panic!("freshly reserved descriptor slot disappeared before install");
     }
+    result
 }
 
 /// Clones all installed descriptors from `table` without allocating while
@@ -826,34 +902,6 @@ pub(crate) fn clone_file_table_excluding(
     }
 }
 
-/// Allocates the empty storage a later [`refresh_from_source`] copies into.
-///
-/// An exec allocates it before its sibling teardown makes the call
-/// irreversible, so the refresh that follows neither allocates nor fails.
-pub(crate) fn try_alloc_refresh_storage(capacity: usize) -> StarryResult<FileTableStorage> {
-    FileTableStorage::try_with_capacity(capacity)
-}
-
-/// Replaces the installed set of `target` with the one installed in `source`,
-/// copying into storage the caller reserved beforehand.
-///
-/// The source read guard is held across the capacity check and the copy, so a
-/// task that still shares `source` through `CLONE_FILES` cannot install a
-/// descriptor between them: the set that is copied always fits `spare`. The
-/// copy clones descriptor handles only, so no raw table lock allocates or
-/// destroys anything; the displaced storage is returned for the caller to drop
-/// after unlocking. Returns `Err(spare)` and leaves `target` untouched when the
-/// installed set no longer fits.
-pub(crate) fn refresh_from_source(
-    target: &Arc<RawSpinRwLock<FileTable>>,
-    source: &Arc<RawSpinRwLock<FileTable>>,
-    spare: FileTableStorage,
-) -> Result<FileTableStorage, FileTableStorage> {
-    let source_guard = source.read();
-    let mut target_guard = target.write();
-    target_guard.replace_contents_from(&source_guard, spare)
-}
-
 /// Replaces `target_fd` with a duplicate of `source_fd` following Linux
 /// `ksys_dup3` ordering.
 ///
@@ -873,26 +921,40 @@ pub(crate) fn dup_at(
     if table.read().get(source_fd).is_none() {
         return Err(StarryError::BadFileDescriptor);
     }
-    ensure_fd_capacity(table, target_fd)?;
-    table
-        .write()
-        .replace_installed(source_fd, target_fd, cloexec)
+    let result = with_fd_capacity(table, |table| {
+        // Linux `ksys_dup3` validates the source descriptor before every target
+        // check, including a target that needs a larger table.
+        if table.get(source_fd).is_none() {
+            return Attempt::Failed(StarryError::BadFileDescriptor);
+        }
+        if target_fd >= table.capacity() {
+            return match next_capacity(table.capacity(), target_fd.saturating_add(1)) {
+                Some(capacity) => Attempt::NeedCapacity(capacity),
+                None => Attempt::Failed(StarryError::TooManyOpenFiles),
+            };
+        }
+        match table.replace_installed(source_fd, target_fd, cloexec) {
+            Ok(displaced) => Attempt::Done(displaced),
+            Err(error) => Attempt::Failed(error),
+        }
+    });
+    match result {
+        // A descriptor number the table cannot grow to is an invalid
+        // descriptor number for `dup`, while every other growth failure (such
+        // as ENOMEM) keeps its own error.
+        Err(StarryError::TooManyOpenFiles) => Err(StarryError::BadFileDescriptor),
+        result => result,
+    }
 }
-
-/// Descriptors marked close-on-exec under one raw table write guard.
-///
-/// The raw lock is released between fixed-size batches so marking a large
-/// installed set never pins the table or grows a collection inside the lock.
-const CLOEXEC_MARK_BATCH: usize = 64;
 
 /// Marks every installed descriptor in the inclusive range `[first, last]`
 /// close-on-exec.
 ///
 /// Only installed bits are visited: the cursor comes from the table bitmap, so
 /// a sparse table costs one bitmap probe per installed descriptor rather than
-/// one visit per descriptor number. Marking happens in fixed-size batches, each
-/// under its own short write guard, and never allocates while the guard is
-/// held.
+/// one visit per descriptor number. Each write guard walks within the shared
+/// word and slot budget and the cursor resumes after unlocking, so marking
+/// never pins the table or allocates while the guard is held.
 pub(crate) fn set_cloexec_range(
     table: &Arc<RawSpinRwLock<FileTable>>,
     first: usize,
@@ -900,29 +962,33 @@ pub(crate) fn set_cloexec_range(
 ) {
     let mut cursor = first;
     loop {
-        let mut guard = table.write();
-        let mut marked = 0;
-        while marked < CLOEXEC_MARK_BATCH {
-            let Some(fd) = probe_next_installed(&guard, cursor, last) else {
-                return;
-            };
-            guard
-                .set_cloexec(fd, true)
-                .expect("installed bitmap must point to an installed descriptor");
-            cursor = fd + 1;
-            marked += 1;
+        let step = {
+            let mut guard = table.write();
+            guard.walk_installed_range(cursor, last, |table, fd| {
+                table
+                    .set_cloexec(fd, true)
+                    .expect("installed bitmap must point to an installed descriptor");
+                WalkControl::Continue
+            })
+        };
+        match step {
+            // The walk only stops early at a visit that asked for it; resume
+            // after that descriptor rather than visiting it twice.
+            RangeStep::Found(fd) => cursor = fd + 1,
+            RangeStep::Continue(next) => cursor = next,
+            RangeStep::Done => return,
         }
-        // Release the raw table guard between fixed-size batches.
     }
 }
 
 /// Detaches every installed descriptor in the inclusive range `[first, last]`
 /// that `should_close` selects and hands it to `close` outside the lock.
 ///
-/// The cursor walks installed bits only (one bitmap probe per installed
-/// descriptor), each descriptor is detached under its own short write guard,
-/// and `close` runs after that guard is released, so neither allocation nor
-/// descriptor destruction happens inside the raw table lock.
+/// The cursor walks installed bits only, one write guard does at most the
+/// shared word and slot budget of scanning, each descriptor is detached as a
+/// [`DetachedSlot`] under the guard and the detached value plus `close` run
+/// after that guard is released, so neither allocation nor descriptor
+/// destruction happens inside the raw table lock.
 pub(crate) fn drain_installed_range(
     table: &Arc<RawSpinRwLock<FileTable>>,
     first: usize,
@@ -932,52 +998,48 @@ pub(crate) fn drain_installed_range(
 ) {
     let mut cursor = first;
     loop {
-        let removed = {
+        let mut detached: Option<DetachedSlot> = None;
+        let step = {
             let mut guard = table.write();
-            let mut probe = cursor;
-            let mut matched = None;
-            while let Some(fd) = probe_next_installed(&guard, probe, last) {
-                if guard
-                    .get(fd)
-                    .is_some_and(&should_close)
-                {
-                    matched = Some(fd);
-                    break;
+            guard.walk_installed_range(cursor, last, |table, fd| {
+                if table.get(fd).is_some_and(&should_close) {
+                    detached = Some(table.remove(fd));
+                    WalkControl::Stop
+                } else {
+                    WalkControl::Continue
                 }
-                probe = fd + 1;
-            }
-            match matched {
-                Some(fd) => {
-                    cursor = fd + 1;
-                    guard.remove(fd)
-                }
-                None => break,
-            }
+            })
         };
         // The detached slot carries the `/proc` identity token out of the raw
         // table lock: destroying it runs outside the guard.
-        if let Some(descriptor) = removed.into_descriptor() {
-            close(descriptor);
+        let selected = detached.and_then(DetachedSlot::into_descriptor);
+        match step {
+            RangeStep::Found(fd) => {
+                cursor = fd + 1;
+                if let Some(descriptor) = selected {
+                    close(descriptor);
+                }
+            }
+            RangeStep::Continue(next) => cursor = next,
+            RangeStep::Done => return,
         }
     }
 }
 
-fn probe_next_installed(table: &FileTable, cursor: usize, last: usize) -> Option<usize> {
-    #[cfg(all(test, not(axtest)))]
-    tests::record_range_probe();
-    table.next_installed_in_range(cursor, last)
-}
-
 #[cfg(all(test, not(axtest)))]
 pub(super) mod tests {
+    extern crate std;
+
     use alloc::{borrow::Cow, sync::Arc, vec::Vec};
     use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
 
     use super::{
-        FileTable, INITIAL_CAPACITY, clone_file_table, clone_file_table_excluding, drain_installed_range,
-        dup_at, ensure_fd_capacity, insert_in_range, reserve_in_range, set_cloexec_range,
+        FileTable, INITIAL_CAPACITY, RANGE_SLOT_BUDGET, RANGE_WORD_BUDGET, clone_file_table,
+        clone_file_table_excluding, drain_installed_range, dup_at, ensure_fd_capacity, insert_in_range,
+        reserve_in_range, set_cloexec_range,
     };
     use crate::{
         StarryError, StarryResult,
@@ -986,15 +1048,75 @@ pub(super) mod tests {
         task::NR_OPEN,
     };
 
-    /// Bitmap probes performed by the shared range operations.
+    /// Work the shared range walks performed under one raw table guard each.
     ///
-    /// Tests that read this counter hold [`RANGE_PROBE_GUARD`] so another test
+    /// Tests that read these counters hold [`RANGE_WORK_GUARD`] so another test
     /// thread cannot contribute to their delta.
-    static RANGE_PROBES: AtomicUsize = AtomicUsize::new(0);
-    static RANGE_PROBE_GUARD: RawSpinLock<()> = RawSpinLock::new(());
+    static RANGE_BATCHES: AtomicUsize = AtomicUsize::new(0);
+    static RANGE_WORDS: AtomicUsize = AtomicUsize::new(0);
+    static RANGE_SLOTS: AtomicUsize = AtomicUsize::new(0);
+    static RANGE_MAX_BATCH_WORDS: AtomicUsize = AtomicUsize::new(0);
+    static RANGE_MAX_BATCH_SLOTS: AtomicUsize = AtomicUsize::new(0);
+    static RANGE_MAX_BATCH_NANOS: AtomicUsize = AtomicUsize::new(0);
+    static RANGE_WORK_GUARD: RawSpinLock<()> = RawSpinLock::new(());
 
-    pub(super) fn record_range_probe() {
-        RANGE_PROBES.fetch_add(1, Ordering::Relaxed);
+    pub(super) fn begin_range_batch() -> Instant {
+        Instant::now()
+    }
+
+    pub(super) fn record_range_batch(started: Instant, words: usize, slots: usize) {
+        RANGE_BATCHES.fetch_add(1, Ordering::Relaxed);
+        RANGE_WORDS.fetch_add(words, Ordering::Relaxed);
+        RANGE_SLOTS.fetch_add(slots, Ordering::Relaxed);
+        RANGE_MAX_BATCH_WORDS.fetch_max(words, Ordering::Relaxed);
+        RANGE_MAX_BATCH_SLOTS.fetch_max(slots, Ordering::Relaxed);
+        let elapsed = started.elapsed().as_nanos().min(usize::MAX as u128) as usize;
+        RANGE_MAX_BATCH_NANOS.fetch_max(elapsed, Ordering::Relaxed);
+    }
+
+    /// Cumulative and worst-case work of the range walks `operation` ran.
+    #[derive(Debug)]
+    struct RangeWork {
+        batches: usize,
+        words: usize,
+        slots: usize,
+        max_batch_words: usize,
+        max_batch_slots: usize,
+        max_batch_nanos: usize,
+    }
+
+    impl RangeWork {
+        /// Panics unless every guard hold stayed inside the shared budget.
+        fn assert_within_budget(&self) {
+            assert!(
+                self.max_batch_words <= RANGE_WORD_BUDGET,
+                "one guard scanned {} bitmap words, budget is {RANGE_WORD_BUDGET}",
+                self.max_batch_words
+            );
+            assert!(
+                self.max_batch_slots <= RANGE_SLOT_BUDGET,
+                "one guard visited {} installed slots, budget is {RANGE_SLOT_BUDGET}",
+                self.max_batch_slots
+            );
+        }
+    }
+
+    fn measure_range_work(operation: impl FnOnce()) -> RangeWork {
+        RANGE_BATCHES.store(0, Ordering::Relaxed);
+        RANGE_WORDS.store(0, Ordering::Relaxed);
+        RANGE_SLOTS.store(0, Ordering::Relaxed);
+        RANGE_MAX_BATCH_WORDS.store(0, Ordering::Relaxed);
+        RANGE_MAX_BATCH_SLOTS.store(0, Ordering::Relaxed);
+        RANGE_MAX_BATCH_NANOS.store(0, Ordering::Relaxed);
+        operation();
+        RangeWork {
+            batches: RANGE_BATCHES.load(Ordering::Relaxed),
+            words: RANGE_WORDS.load(Ordering::Relaxed),
+            slots: RANGE_SLOTS.load(Ordering::Relaxed),
+            max_batch_words: RANGE_MAX_BATCH_WORDS.load(Ordering::Relaxed),
+            max_batch_slots: RANGE_MAX_BATCH_SLOTS.load(Ordering::Relaxed),
+            max_batch_nanos: RANGE_MAX_BATCH_NANOS.load(Ordering::Relaxed),
+        }
     }
 
     struct DummyFile {
@@ -1179,7 +1301,7 @@ pub(super) mod tests {
 
     #[test]
     fn close_range_closes_the_middle_hole_outside_the_lock() {
-        let _guard = RANGE_PROBE_GUARD.lock();
+        let _guard = RANGE_WORK_GUARD.lock();
         let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().unwrap()));
         ensure_fd_capacity(&table, 2047).unwrap();
         {
@@ -1227,8 +1349,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn sparse_high_fd_close_probes_only_installed_descriptors() {
-        let _guard = RANGE_PROBE_GUARD.lock();
+    fn sparse_high_fd_range_walk_visits_only_installed_descriptors() {
+        let _guard = RANGE_WORK_GUARD.lock();
         let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().unwrap()));
         ensure_fd_capacity(&table, 2047).unwrap();
         {
@@ -1238,39 +1360,62 @@ pub(super) mod tests {
             assert!(guard.add_at(2047, tagged_descriptor(false, 3)).is_ok());
         }
 
-        let before = RANGE_PROBES.load(Ordering::Relaxed);
         let mut closed = Vec::new();
-        drain_installed_range(&table, 0, 2047, |_| true, |descriptor| {
-            closed.push(tag_of(&descriptor));
+        let work = measure_range_work(|| {
+            drain_installed_range(&table, 0, 2047, |_| true, |descriptor| {
+                closed.push(tag_of(&descriptor));
+            });
         });
-        let probes = RANGE_PROBES.load(Ordering::Relaxed) - before;
 
         assert_eq!(closed, alloc::vec![1, 2, 3]);
         assert_eq!(table.read().count(), 0);
-        // One bitmap probe per installed descriptor plus the final empty probe;
-        // an integer scan over [0, 2047] would need 2048 descriptor visits.
-        assert_eq!(probes, 4);
+        // Only installed descriptors are visited; an integer scan over
+        // [0, 2047] would need 2048 slot visits.
+        assert_eq!(work.slots, 3);
+        work.assert_within_budget();
+        // The empty stretch between fd 1 and fd 1500 is walked in bounded
+        // batches: the guard is released whenever the budget runs out.
+        assert!(
+            work.batches >= 4,
+            "a sparse high range must resume across bounded batches"
+        );
+        assert_eq!(
+            work.max_batch_words, RANGE_WORD_BUDGET,
+            "the word budget must bound the longest guard"
+        );
+        std::println!(
+            "sparse high range: batches={} words={} slots={} max_batch_words={} max_batch_slots={} max_guard_ns={}",
+            work.batches,
+            work.words,
+            work.slots,
+            work.max_batch_words,
+            work.max_batch_slots,
+            work.max_batch_nanos,
+        );
 
-        // The ordinary low-descriptor path keeps the same cost: one probe per
-        // installed descriptor plus the final empty probe.
+        // The ordinary low-descriptor path keeps the same cost: one visited
+        // slot per installed descriptor and no empty batch.
         {
             let mut guard = table.write();
             for fd in 0..3 {
                 assert!(guard.add_at(fd, tagged_descriptor(false, fd)).is_ok());
             }
         }
-        let before = RANGE_PROBES.load(Ordering::Relaxed);
-        drain_installed_range(&table, 0, 2, |_| true, |descriptor| {
-            drop(descriptor);
+        let low = measure_range_work(|| {
+            drain_installed_range(&table, 0, 2, |_| true, |descriptor| {
+                drop(descriptor);
+            });
         });
-        let low_probes = RANGE_PROBES.load(Ordering::Relaxed) - before;
         assert_eq!(table.read().count(), 0);
-        assert_eq!(low_probes, 4);
+        assert_eq!(low.slots, 3);
+        assert_eq!(low.batches, 3);
+        assert_eq!(low.words, 3);
+        low.assert_within_budget();
     }
 
     #[test]
-    fn cloexec_marking_batches_probe_each_installed_descriptor_once() {
-        let _guard = RANGE_PROBE_GUARD.lock();
+    fn cloexec_marking_marks_each_installed_descriptor_once_across_budgets() {
+        let _guard = RANGE_WORK_GUARD.lock();
         let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().unwrap()));
         ensure_fd_capacity(&table, 2047).unwrap();
         let installed: Vec<usize> = (1..=200).map(|index| index * 2).collect();
@@ -1287,9 +1432,7 @@ pub(super) mod tests {
 
         let first = installed[0];
         let last = installed[installed.len() - 1];
-        let before = RANGE_PROBES.load(Ordering::Relaxed);
-        set_cloexec_range(&table, first, last);
-        let probes = RANGE_PROBES.load(Ordering::Relaxed) - before;
+        let work = measure_range_work(|| set_cloexec_range(&table, first, last));
 
         let guard = table.read();
         for &fd in &installed {
@@ -1309,13 +1452,67 @@ pub(super) mod tests {
         assert_eq!(guard.count(), installed.len() + 2);
         drop(guard);
         assert!(
-            installed.len() > super::CLOEXEC_MARK_BATCH * 2,
-            "the batch size must be exercised across several batches"
+            installed.len() > RANGE_SLOT_BUDGET * 2,
+            "the slot budget must be exercised across several batches"
         );
         assert_eq!(
-            probes,
-            installed.len() + 1,
-            "each installed descriptor is probed once across all batches"
+            work.slots,
+            installed.len(),
+            "each installed descriptor is visited once across all batches"
+        );
+        assert_eq!(
+            work.max_batch_slots, RANGE_SLOT_BUDGET,
+            "the slot budget must bound the longest guard"
+        );
+        assert_eq!(
+            work.batches,
+            installed.len().div_ceil(RANGE_SLOT_BUDGET),
+            "marking resumes right after the descriptor that spent the budget"
+        );
+        work.assert_within_budget();
+    }
+
+    #[test]
+    fn unmatched_range_scan_keeps_each_guard_within_the_slot_budget() {
+        let _guard = RANGE_WORK_GUARD.lock();
+        let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().unwrap()));
+        ensure_fd_capacity(&table, 2047).unwrap();
+        let installed = 300;
+        {
+            let mut guard = table.write();
+            for fd in 0..installed {
+                assert!(guard.add_at(fd, tagged_descriptor(false, fd)).is_ok());
+            }
+        }
+
+        let mut closes = 0;
+        let work = measure_range_work(|| {
+            drain_installed_range(&table, 0, 2047, |_| false, |_descriptor| closes += 1);
+        });
+
+        assert_eq!(closes, 0, "no installed descriptor matches the selection");
+        assert_eq!(table.read().count(), installed);
+        assert_eq!(
+            work.slots, installed,
+            "a scan without a match still visits every installed descriptor once"
+        );
+        assert_eq!(
+            work.max_batch_slots, RANGE_SLOT_BUDGET,
+            "the longest guard may visit at most the slot budget"
+        );
+        assert!(
+            work.batches >= installed.div_ceil(RANGE_SLOT_BUDGET),
+            "the guard must be released once the slot budget is spent"
+        );
+        work.assert_within_budget();
+        std::println!(
+            "unmatched scan: batches={} words={} slots={} max_batch_words={} max_batch_slots={} max_guard_ns={}",
+            work.batches,
+            work.words,
+            work.slots,
+            work.max_batch_words,
+            work.max_batch_slots,
+            work.max_batch_nanos,
         );
     }
 
@@ -1340,6 +1537,18 @@ pub(super) mod tests {
             Err(StarryError::BadFileDescriptor)
         ));
         assert_eq!(table.read().capacity(), capacity);
+        // Growing the table for the target number must not happen before the
+        // source descriptor is validated: an invalid source keeps the table at
+        // its current capacity even when the target needs a larger one.
+        assert!(matches!(
+            dup_at(&table, 99, 5000, false),
+            Err(StarryError::BadFileDescriptor)
+        ));
+        assert_eq!(
+            table.read().capacity(),
+            capacity,
+            "an invalid source must not grow the table for the target"
+        );
         assert!(matches!(
             dup_at(&table, 99, 5, true),
             Err(StarryError::BadFileDescriptor)

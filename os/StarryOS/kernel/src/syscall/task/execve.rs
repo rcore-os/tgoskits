@@ -13,6 +13,7 @@ use ax_runtime::hal::cpu::user::UserContext;
 use axfs_ng_vfs::Location;
 use kernel_elf_parser::AuxType;
 use linux_raw_sys::general::{AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
+use starry_signal::{SignalInfo, Signo};
 use starry_vm::VmError;
 
 use crate::{
@@ -250,14 +251,6 @@ fn do_execve(
     let new_cmdline = Arc::new(args);
     let new_envp = Arc::new(envs);
 
-    // A new image must not keep sharing its file table with a task that stays
-    // on the old one, so prepare the private table here while failure can still
-    // be reported. A table this task already owns alone copies nothing; the
-    // copy is only allocated while another owner shares it. Nothing after the
-    // sibling teardown below may fail, so this preparation is the last
-    // fallible step of the file-table handoff.
-    let prepared_files = crate::file::prepare_exec_file_table()?;
-
     // ----------------------------------------------------------------
     // Sibling teardown (multi-thread only).
     // Zap each sibling so it does a thread-only `do_exit(0, false)` —
@@ -317,12 +310,32 @@ fn do_execve(
     // Nothing below may fail; errors here would leave the process broken.
     // ----------------------------------------------------------------
 
-    // Commit the file-table handoff first. Siblings are gone, so a table that
-    // only they shared is already private and keeps its live contents
-    // (including their last CLOEXEC changes and closes); a table still shared
-    // with a `CLONE_FILES` process switches to the refreshed private copy and
-    // retires the old owner outside the scope mutation guard.
-    crate::file::install_exec_file_table(thr, prepared_files);
+    // Linux takes the exec file-table snapshot at this single point: the
+    // siblings are gone, so the table the new image inherits is exactly the one
+    // present now. A table this task owns alone is already private and copies
+    // nothing; a table still shared with another owner (a `CLONE_FILES` process
+    // outside this thread group) is copied once, here, so the new image sees the
+    // siblings' last CLOEXEC changes and closes. The retired installed owner is
+    // released outside the scope mutation guard through the shared retirement
+    // entry.
+    match crate::file::prepare_private_file_table(None) {
+        Ok(Some(replacement)) => {
+            let retired = crate::file::replace_current_file_table(thr, replacement);
+            if let Some(retired) = retired {
+                crate::file::retire_file_table_scope(retired);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            // The snapshot happens after the sibling teardown, so the old image
+            // must not be resumed as if the exec had succeeded. Publish the
+            // fatal signal through the shared task mechanism and let the normal
+            // return-to-user path terminate this task.
+            warn!("execve: private file table snapshot failed: {error:?}");
+            crate::task::force_current_signal(curr, SignalInfo::new_kernel(Signo::SIGKILL));
+            return Err(error);
+        }
+    }
 
     // de_thread leader transfer (non-leader caller only).
     //
