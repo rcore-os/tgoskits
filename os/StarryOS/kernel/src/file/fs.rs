@@ -25,7 +25,7 @@ use crate::{
     StarryError, StarryResult,
     device::{DeviceOpen, driver_at},
     file::{IoDst, IoSrc},
-    mm::{SharedMapping, VmPtr},
+    mm::{SharedMapping, VmMutPtr, VmPtr},
     pseudofs::StarryLinkResolver,
     sync::Mutex,
     task::{
