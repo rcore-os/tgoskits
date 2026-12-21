@@ -15,9 +15,22 @@ mod stat;
 mod timerfd;
 mod xattr;
 
-use axfs_ng_vfs::{AccessPolicy, Location, NodePermission, VfsError, VfsResult};
+use axfs_ng_vfs::{
+    AccessPolicy, AllowAllPolicy, Location, Metadata, NodePermission, NodeType, VfsError, VfsResult,
+};
 
 use crate::task::Cred;
+
+/// Evaluates `f` with the current user task's credentials as an [`AccessPolicy`],
+/// falling back to [`AllowAllPolicy`] outside user task context.
+pub(crate) fn with_current_cred_policy<R>(f: impl FnOnce(&dyn AccessPolicy) -> R) -> R {
+    if let Ok(Some(task)) = crate::task::try_current_user_task() {
+        let cred = task.as_thread().cred();
+        f(cred.as_ref())
+    } else {
+        f(&AllowAllPolicy)
+    }
+}
 
 impl Cred {
     /// Authorizes a directory immediately before looking up its next component.
@@ -125,6 +138,31 @@ impl AccessPolicy for Cred {
             Ok(())
         }
     }
+
+    /// Mirrors Linux `fs/attr.c` (`setattr_should_drop_suidgid` +
+    /// `setattr_should_drop_sgid`, pinned at `bfe8eb3b85c571f7e94e1039f59b462505b8e0fc`):
+    /// on regular files without `CAP_FSETID`, clears `S_ISUID`, clears `S_ISGID`
+    /// whenever `S_IXGRP` is set, and also clears `S_ISGID` without `S_IXGRP`
+    /// when the caller is not in the file's group.
+    fn mode_after_content_modification(&self, metadata: &Metadata) -> Option<NodePermission> {
+        if metadata.node_type != NodeType::RegularFile || self.has_cap_fsetid() {
+            return None;
+        }
+        let mut cleared = NodePermission::empty();
+        if metadata.mode.contains(NodePermission::SET_UID) {
+            cleared |= NodePermission::SET_UID;
+        }
+        if metadata.mode.contains(NodePermission::SET_GID)
+            && (metadata.mode.contains(NodePermission::GROUP_EXEC) || !self.in_group(metadata.gid))
+        {
+            cleared |= NodePermission::SET_GID;
+        }
+        if cleared.is_empty() {
+            None
+        } else {
+            Some(metadata.mode - cleared)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +196,78 @@ mod tests {
             );
         }
         assert!(Cred::root().can_write_regular(111, 222, NodePermission::empty()));
+    }
+
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
+    fn content_modification_clears_setid_bits_matching_linux_attr() {
+        use axfs_ng_vfs::{DeviceId, FileTime};
+
+        let make_meta = |node_type: NodeType, gid: u32, mode: u16| Metadata {
+            device: 0,
+            inode: 1,
+            nlink: 1,
+            mode: NodePermission::from_bits_truncate(mode),
+            node_type,
+            uid: 0,
+            gid,
+            size: 0,
+            block_size: 4096,
+            blocks: 0,
+            rdev: DeviceId::default(),
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
+        };
+
+        let mut unpriv = Cred::root();
+        unpriv.fsuid = 1000;
+        unpriv.fsgid = 1000;
+        unpriv.groups = Arc::from([2000]);
+        unpriv.cap_effective = 0;
+
+        // S_ISUID + S_ISGID|S_IXGRP on regular file -> both cleared.
+        assert_eq!(
+            unpriv
+                .mode_after_content_modification(&make_meta(NodeType::RegularFile, 1000, 0o6755))
+                .map(|m| m.bits()),
+            Some(0o0755)
+        );
+        // S_ISGID without S_IXGRP when caller IS in file's group -> kept.
+        assert_eq!(
+            unpriv
+                .mode_after_content_modification(&make_meta(NodeType::RegularFile, 2000, 0o2644))
+                .map(|m| m.bits()),
+            None
+        );
+        // S_ISGID without S_IXGRP when caller is NOT in file's group -> cleared.
+        assert_eq!(
+            unpriv
+                .mode_after_content_modification(&make_meta(NodeType::RegularFile, 3000, 0o2644))
+                .map(|m| m.bits()),
+            Some(0o0644)
+        );
+        // S_ISUID + S_ISGID without S_IXGRP when caller IS in group -> only S_ISUID cleared.
+        assert_eq!(
+            unpriv
+                .mode_after_content_modification(&make_meta(NodeType::RegularFile, 1000, 0o6644))
+                .map(|m| m.bits()),
+            Some(0o2644)
+        );
+        // CAP_FSETID preserves both S_ISUID and S_ISGID (with or without S_IXGRP).
+        assert_eq!(
+            Cred::root()
+                .mode_after_content_modification(&make_meta(NodeType::RegularFile, 3000, 0o6755))
+                .map(|m| m.bits()),
+            None
+        );
+        // Non-regular files (directories) preserve set-id bits.
+        assert_eq!(
+            unpriv
+                .mode_after_content_modification(&make_meta(NodeType::Directory, 3000, 0o6755))
+                .map(|m| m.bits()),
+            None
+        );
     }
 }
 

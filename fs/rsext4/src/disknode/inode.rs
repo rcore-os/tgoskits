@@ -396,7 +396,7 @@ impl Ext4Inode {
     /// Clears set-ID bits after file content changes.
     ///
     /// The set-user-ID bit is always cleared; the set-group-ID bit is cleared
-    /// only when the inode has at least one execute bit set.
+    /// only when the group execute bit (`S_IXGRP`) is set.
     pub fn clear_setid_bits_for_content_change(&mut self) {
         self.i_mode &= !Self::S_ISUID;
         if self.i_mode & Self::S_IXGRP != 0 {

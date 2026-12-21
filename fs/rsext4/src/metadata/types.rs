@@ -117,11 +117,6 @@ impl Ext4InodeMetadataUpdate {
         }
     }
 
-    pub(crate) fn with_clear_privs(mut self, clear: bool) -> Self {
-        self.clear_suid_sgid_on_write = clear;
-        self
-    }
-
     pub(crate) fn chmod(mode: u16) -> Self {
         Self {
             reason: Ext4MetadataReason::Chmod,

@@ -53,41 +53,42 @@ pub fn operate_inode_range<B: BlockIo>(
     len: u64,
     operation: RangeOperation,
 ) -> Ext4Result<()> {
-    operate_inode_range_with_privs(device, fs, inode_num, offset, len, operation, true)
+    operate_inode_range_with_policy(
+        device,
+        fs,
+        inode_num,
+        offset,
+        len,
+        operation,
+        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
+    )
 }
 
-/// Applies a typed byte-range operation with explicit control over whether
-/// data-modifying variants clear `S_ISUID` and executable `S_ISGID`.
-pub(crate) fn operate_inode_range_with_privs<B: BlockIo>(
+/// Applies a typed byte-range operation under an explicit timestamp/privilege policy.
+pub(crate) fn operate_inode_range_with_policy<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
     inode_num: InodeNumber,
     offset: u64,
     len: u64,
     operation: RangeOperation,
-    clear_setid: bool,
+    timestamps: crate::file::WriteTimestampPolicy,
 ) -> Ext4Result<()> {
     match operation {
-        RangeOperation::Allocate(options) => preallocate_inode_with_policy(
-            device,
-            fs,
-            inode_num,
-            offset,
-            len,
-            options,
-            crate::file::WriteTimestampPolicy::write_access(clear_setid),
-        ),
+        RangeOperation::Allocate(options) => {
+            preallocate_inode_with_policy(device, fs, inode_num, offset, len, options, timestamps)
+        }
         RangeOperation::PunchHole => {
-            punch_hole_inode_with_privs(device, fs, inode_num, offset, len, clear_setid)
+            punch_hole_inode_with_policy(device, fs, inode_num, offset, len, timestamps)
         }
         RangeOperation::Zero(options) => {
-            zero_range_inode_with_privs(device, fs, inode_num, offset, len, options, clear_setid)
+            zero_range_inode_with_policy(device, fs, inode_num, offset, len, options, timestamps)
         }
         RangeOperation::Collapse => {
-            shift::collapse_range_inode_with_privs(device, fs, inode_num, offset, len, clear_setid)
+            shift::collapse_range_inode_with_policy(device, fs, inode_num, offset, len, timestamps)
         }
         RangeOperation::Insert => {
-            shift::insert_range_inode_with_privs(device, fs, inode_num, offset, len, clear_setid)
+            shift::insert_range_inode_with_policy(device, fs, inode_num, offset, len, timestamps)
         }
     }
 }
@@ -100,16 +101,23 @@ pub fn punch_hole_inode<B: BlockIo>(
     offset: u64,
     len: u64,
 ) -> Ext4Result<()> {
-    punch_hole_inode_with_privs(device, fs, inode_num, offset, len, true)
+    punch_hole_inode_with_policy(
+        device,
+        fs,
+        inode_num,
+        offset,
+        len,
+        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
+    )
 }
 
-fn punch_hole_inode_with_privs<B: BlockIo>(
+fn punch_hole_inode_with_policy<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
     inode_num: InodeNumber,
     offset: u64,
     len: u64,
-    clear_setid: bool,
+    timestamps: crate::file::WriteTimestampPolicy,
 ) -> Ext4Result<()> {
     let requested_end = checked_range_end(offset, len, "fallocate:punch_zero_length")?;
     let inode = fs.get_inode_by_num(device, inode_num)?;
@@ -138,7 +146,7 @@ fn punch_hole_inode_with_privs<B: BlockIo>(
     };
     let full_start = offset.div_ceil(block_bytes);
     let full_end = end / block_bytes;
-    let metadata_update = Ext4InodeMetadataUpdate::write_access().with_clear_privs(clear_setid);
+    let metadata_update = timestamps.into_metadata_update();
     if !inode.uses_extents() {
         return punch_legacy_blocks(device, fs, inode_num, inode, offset, end, metadata_update);
     }
@@ -197,17 +205,25 @@ pub fn zero_range_inode<B: BlockIo>(
     len: u64,
     options: ZeroRangeOptions,
 ) -> Ext4Result<()> {
-    zero_range_inode_with_privs(device, fs, inode_num, offset, len, options, true)
+    zero_range_inode_with_policy(
+        device,
+        fs,
+        inode_num,
+        offset,
+        len,
+        options,
+        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
+    )
 }
 
-fn zero_range_inode_with_privs<B: BlockIo>(
+fn zero_range_inode_with_policy<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
     inode_num: InodeNumber,
     offset: u64,
     len: u64,
     options: ZeroRangeOptions,
-    clear_setid: bool,
+    timestamps: crate::file::WriteTimestampPolicy,
 ) -> Ext4Result<()> {
     let end = checked_range_end(offset, len, "fallocate:zero_zero_length")?;
     let inode = fs.get_inode_by_num(device, inode_num)?;
@@ -227,7 +243,7 @@ fn zero_range_inode_with_privs<B: BlockIo>(
         PreallocationOptions {
             keep_size: options.keep_size,
         },
-        crate::file::WriteTimestampPolicy::write_access(clear_setid),
+        timestamps,
     )?;
     let block_bytes = fs.block_size() as u64;
     let full_start = offset.div_ceil(block_bytes);
@@ -241,7 +257,7 @@ fn zero_range_inode_with_privs<B: BlockIo>(
         device,
         inode_num,
         &mut inode,
-        Ext4InodeMetadataUpdate::write_access().with_clear_privs(clear_setid),
+        timestamps.into_metadata_update(),
     )
 }
 

@@ -386,10 +386,6 @@ struct CachedFileShared {
     /// collapse/insert).  File-backed VMAs snapshot this value so stale page
     /// objects cannot be mistaken for the current file view.
     mapping_epoch: AtomicU64,
-    /// Generation of explicit timestamp write-protection rounds.  Write faults
-    /// sample this before touching `mtime` and revalidate it under `page_cache`
-    /// before upgrading a PTE to writable.
-    mtime_protect_epoch: AtomicU64,
     mapping_update_in_progress: AtomicBool,
     /// Directory link count reached zero; writeback remains allowed while open
     /// handles exist, and dirty pages are discarded once the last owner leaves.
@@ -435,7 +431,6 @@ impl CachedFileShared {
             inode_key,
             len: AtomicU64::new(len),
             mapping_epoch: AtomicU64::new(0),
-            mtime_protect_epoch: AtomicU64::new(0),
             mapping_update_in_progress: AtomicBool::new(false),
             #[cfg(feature = "vfs")]
             zero_link: AtomicBool::new(false),
@@ -470,7 +465,6 @@ impl CachedFileShared {
             inode_key: None,
             len: AtomicU64::new(len),
             mapping_epoch: AtomicU64::new(0),
-            mtime_protect_epoch: AtomicU64::new(0),
             mapping_update_in_progress: AtomicBool::new(false),
             #[cfg(feature = "vfs")]
             zero_link: AtomicBool::new(false),
@@ -529,10 +523,6 @@ impl CachedFileShared {
 
     fn prepared_mapping_epoch_is_current(&self, epoch: u64) -> bool {
         self.mapping_epoch.load(Ordering::Acquire) == epoch - 1
-    }
-
-    fn bump_mtime_protect_epoch_locked(&self, _cache: &CachedPages) {
-        self.mtime_protect_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     fn set_len(&self, len: u64) {
@@ -848,138 +838,6 @@ impl FileUserData {
 }
 
 impl CachedFile {
-    /// Flushes dirty cached pages for `location` to its backing store without
-    /// calling `backing.sync(false)` or forcing a filesystem-wide disk sync.
-    ///
-    /// Callers that explicitly update file timestamps invoke this first so
-    /// deferred page-cache writeback does not later overwrite the requested
-    /// `mtime`.
-    pub fn writeback_location(location: &Location) -> VfsResult<()> {
-        const MAX_CACHE_BACKING_DEPTH: usize = 8;
-        const MAX_WRITEBACK_PROTECT_RETRIES: usize = 64;
-
-        fn yield_for_writeback_retry(attempt: usize) {
-            if attempt < 8 {
-                core::hint::spin_loop();
-                return;
-            }
-            #[cfg(test)]
-            {
-                std::thread::yield_now();
-            }
-            #[cfg(not(test))]
-            {
-                if let Ok(ops) = crate::os::runtime_ops()
-                    && ops.can_block()
-                {
-                    ops.notification()
-                        .wait_timeout(core::time::Duration::from_millis(1));
-                } else {
-                    core::hint::spin_loop();
-                }
-            }
-        }
-
-        if location.is_readonly() {
-            return Ok(());
-        }
-        let mut resolved: Option<Location> = None;
-        for _ in 0..MAX_CACHE_BACKING_DEPTH {
-            let current = resolved.as_ref().unwrap_or(location);
-            let Some(next) = current.cache_backing_location() else {
-                break;
-            };
-            resolved = Some(next);
-        }
-        let target = resolved.as_ref().unwrap_or(location);
-        if target.is_readonly() || target.node_type() != axfs_ng_vfs::NodeType::RegularFile {
-            return Ok(());
-        }
-        let resident = { target.user_data().get::<ResidentPages>() };
-        if let Some(pages) = resident {
-            if !pages.shared.has_mapping_endpoint() {
-                let cache = pages.shared.page_cache.lock();
-                pages.shared.bump_mtime_protect_epoch_locked(&cache);
-                return Ok(());
-            }
-            for attempt in 0..MAX_WRITEBACK_PROTECT_RETRIES {
-                let pns = {
-                    let cache = pages.shared.page_cache.lock();
-                    pages.shared.bump_mtime_protect_epoch_locked(&cache);
-                    let mut pns = Vec::new();
-                    pns.try_reserve_exact(cache.len())
-                        .map_err(|_| VfsError::NoMemory)?;
-                    for (&pn, _) in cache.iter() {
-                        pns.push(pn);
-                    }
-                    pns
-                };
-                if pns.is_empty() {
-                    return Ok(());
-                }
-                match pages.shared.protect_dirty_pages_before_writeback(&pns) {
-                    Ok(()) => {
-                        let cache = pages.shared.page_cache.lock();
-                        pages.shared.bump_mtime_protect_epoch_locked(&cache);
-                        return Ok(());
-                    }
-                    Err(VfsError::ResourceBusy) if attempt + 1 < MAX_WRITEBACK_PROTECT_RETRIES => {
-                        yield_for_writeback_retry(attempt);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            return Err(VfsError::ResourceBusy);
-        }
-        let existing: Option<Arc<CachedFileShared>> = {
-            let guard = target.user_data();
-            guard
-                .get::<FileUserData>()
-                .as_deref()
-                .map(|FileUserData::Strong(owner)| Arc::clone(owner))
-        }
-        .or_else(|| {
-            target
-                .filesystem()
-                .capabilities()
-                .contains(FilesystemCapabilities::SHARED_INODE_CACHE)
-                .then(|| {
-                    let key = (
-                        target.mountpoint().filesystem_id(),
-                        InodeId::new(target.inode()),
-                    );
-                    CACHED_FILE_BY_INODE
-                        .lock()
-                        .get(&key)
-                        .and_then(Weak::upgrade)
-                })
-                .flatten()
-        });
-        if let Some(shared) = existing
-            && shared.backing.is_some()
-        {
-            for attempt in 0..MAX_WRITEBACK_PROTECT_RETRIES {
-                {
-                    let cache = shared.page_cache.lock();
-                    shared.bump_mtime_protect_epoch_locked(&cache);
-                }
-                match shared.writeback_pages_only() {
-                    Ok(()) => {
-                        let cache = shared.page_cache.lock();
-                        shared.bump_mtime_protect_epoch_locked(&cache);
-                        return Ok(());
-                    }
-                    Err(VfsError::ResourceBusy) if attempt + 1 < MAX_WRITEBACK_PROTECT_RETRIES => {
-                        yield_for_writeback_retry(attempt);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            return Err(VfsError::ResourceBusy);
-        }
-        Ok(())
-    }
-
     /// Returns an existing cached file for `location`, or creates a new one.
     pub fn get_or_create(location: Location) -> VfsResult<Self> {
         let capabilities = location.filesystem().capabilities();
@@ -1088,59 +946,47 @@ impl CachedFile {
 
     /// Truncates or extends the file to `len` bytes, running `prepare` once
     /// before mutating cached or backing state.
-    pub(crate) fn set_len_with_prepare_and_privs(
+    pub(crate) fn set_len_with_prepare(
         &self,
         len: u64,
-        preserve_privs: bool,
         prepare: impl FnOnce() -> VfsResult<()>,
     ) -> VfsResult<()> {
-        self.io
-            .set_len_with_hooks_and_privs(len, preserve_privs, prepare)
+        self.io.set_len_with_prepare(len, prepare)
     }
 
     /// Applies `operation` on `[offset, offset + len)`, validating bounds and
     /// backend support before calling `prepare` once.
-    pub(crate) fn operate_range_with_prepare_and_privs(
+    pub(crate) fn operate_range_with_prepare(
         &self,
         offset: u64,
         len: u64,
         operation: FileRangeOperation,
-        preserve_privs: bool,
         prepare: impl FnOnce() -> VfsResult<()>,
     ) -> VfsResult<()> {
         self.io
-            .operate_range_with_hooks_and_privs(offset, len, operation, preserve_privs, prepare)
+            .operate_range_with_prepare(offset, len, operation, prepare)
     }
 
-    /// Clears set-id privilege bits (unless exempt via `CAP_FSETID`), updates
-    /// `mtime`, and performs `operation` on `[offset, offset + len)` atomically
-    /// under this inode's lock.
-    pub fn operate_range_clearing_privs(
+    /// Applies a logical range mutation under this inode's lock using `policy`
+    /// to evaluate set-id clearing and updating `mtime`/`ctime` once.
+    pub fn operate_range_with_policy(
         &self,
         offset: u64,
         len: u64,
         operation: FileRangeOperation,
+        policy: &dyn axfs_ng_vfs::AccessPolicy,
     ) -> VfsResult<()> {
         super::handle::validate_range_operation(offset, len, operation, self.in_memory())?;
-        let preserve_privs = crate::os::current_has_setid_exemption();
         self.location.with_inode_lock(|guard| {
-            self.operate_range_with_prepare_and_privs(
-                offset,
-                len,
-                operation,
-                preserve_privs,
-                || super::handle::prepare_file_write_locked(&self.location, guard, preserve_privs),
-            )
+            self.operate_range_with_prepare(offset, len, operation, || {
+                super::handle::prepare_file_write_locked(&self.location, guard, policy)
+            })
         })
     }
 
-    /// Marks one cached mmap page dirty through the shared cached-I/O protocol.
-    ///
-    /// Returns the `mtime_protect_epoch` sampled before touching `mtime`; the
-    /// caller must pass it to [`CacheIo::with_current_writable_backing`] so a
-    /// concurrent explicit timestamp update forces a fault retry instead of
-    /// publishing a writable PTE.
-    pub fn mark_mmap_dirty_page(&self, pn: u32) -> VfsResult<u64> {
+    /// Marks one cached mmap page dirty through the shared cached-I/O protocol
+    /// and updates `mtime`/`ctime` for the `page_mkwrite` transition.
+    pub fn mark_mmap_dirty_page(&self, pn: u32) -> VfsResult<()> {
         {
             let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.io.file.filesystem())?;
             if !self.io.in_memory() {
@@ -1167,11 +1013,10 @@ impl CachedFile {
                 }
             }
         }
-        let protect_epoch = self.io.shared.mtime_protect_epoch.load(Ordering::Acquire);
         // Commit mtime/ctime before setting `page.dirty` so concurrent writeback
         // cannot clean the page during metadata I/O before PTE publication.
-        // This must stay unlocked (no `InodeLock`) because mmap write faults
-        // hold the address-space lock while truncate/range-op eviction callbacks
+        // This stays unlocked (no `InodeLock`) because mmap write faults hold
+        // the address-space lock while truncate/range-op eviction callbacks
         // acquire the address-space lock while holding `InodeLock`.
         super::handle::touch_file_modified_time_unlocked(&self.location);
         if !self.io.in_memory() {
@@ -1197,39 +1042,32 @@ impl CachedFile {
             let mut guard = self.io.shared.page_cache.lock();
             guard.get_mut(&pn).ok_or(VfsError::BadState)?.mark_dirty();
         }
-        Ok(protect_epoch)
+        Ok(())
     }
 }
 
 impl CacheIo {
-    fn resize_backing_with_privs(&self, len: u64, preserve_privs: bool) -> VfsResult<()> {
+    fn resize_backing(&self, len: u64) -> VfsResult<()> {
         match &self.resident_resize {
             Some(resize) => resize.set_len(len),
-            None if preserve_privs => self.file.set_len_preserving_privs(len),
             None => self.file.set_len(len),
         }
     }
 
-    fn operate_backing_with_privs(
+    fn operate_backing(
         &self,
         offset: u64,
         len: u64,
         operation: FileRangeOperation,
-        preserve_privs: bool,
     ) -> VfsResult<()> {
         if self.resident_resize.is_none() {
-            return if preserve_privs {
-                self.file
-                    .operate_range_preserving_privs(offset, len, operation)
-            } else {
-                self.file.operate_range(offset, len, operation)
-            };
+            return self.file.operate_range(offset, len, operation);
         }
         use axfs_ng_vfs::{FileRangeOperation::*, PreallocationMode::*};
         match operation {
             Allocate(ExtendSize) | ZeroRange(ExtendSize) => {
                 let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
-                self.resize_backing_with_privs(self.shared.len().max(end), preserve_privs)
+                self.resize_backing(self.shared.len().max(end))
             }
             PunchHole | ZeroRange(KeepSize) => Ok(()),
             Allocate(KeepSize) | CollapseRange | InsertRange => {
@@ -1279,11 +1117,6 @@ impl CacheIo {
     /// Current generation of the file's page-to-offset mapping.
     pub fn mapping_epoch(&self) -> u64 {
         self.shared.mapping_epoch.load(Ordering::Acquire)
-    }
-
-    /// Current generation of explicit timestamp write-protection rounds.
-    pub fn mtime_protect_epoch(&self) -> u64 {
-        self.shared.mtime_protect_epoch.load(Ordering::Acquire)
     }
 
     fn cache_page_identity(&self, page_number: u32, paddr: usize) -> CachePageIdentity {
@@ -1503,7 +1336,7 @@ impl CacheIo {
             // tail beyond the read length so a partial last page never exposes stale
             // physical memory past EOF — POSIX/Linux require those bytes to read as 0
             // (e.g. an mmap of a 100-byte file must see `[100, PAGE_SIZE)` as zero).
-            let read = file.read_without_atime(&mut page.data(), pn as u64 * PAGE_SIZE as u64)?;
+            let read = file.read_at(&mut page.data(), pn as u64 * PAGE_SIZE as u64)?;
             page.data()[read..].fill(0);
         }
         Ok(page)
@@ -1667,7 +1500,6 @@ impl CacheIo {
         &self,
         mut buf: impl Read + IoBuf,
         offset: u64,
-        preserve_privs: bool,
         update: &mut update::CacheUpdateGuard<'_>,
     ) -> VfsResult<usize> {
         self.shared.ensure_writeback_owner_active()?;
@@ -1693,7 +1525,7 @@ impl CacheIo {
                         (end - page_start).min(PAGE_SIZE as u64) as usize,
                     )?;
                 }
-                self.resize_backing_with_privs(end, preserve_privs)?;
+                self.resize_backing(end)?;
                 self.shared.update_len_max(end);
                 self.shared.publish_mapping_epoch(next_epoch);
                 Ok(())
@@ -1737,16 +1569,15 @@ impl CacheIo {
 
     /// Writes `buf` to the file at `offset`.
     pub fn write_at(&self, buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
-        self.write_at_with_completion_and_privs(buf, offset, false, |_| Ok(()))
+        self.write_at_with_hooks(buf, offset, || Ok(()), |_| Ok(()))
     }
 
     /// Runs `prepare` before acquiring cache locks and `complete` after releasing
     /// them, all under a single filesystem cached-write admission guard.
-    pub(crate) fn write_at_with_hooks_and_privs(
+    pub(crate) fn write_at_with_hooks(
         &self,
         buf: impl Read + IoBuf,
         offset: u64,
-        preserve_privs: bool,
         prepare: impl FnOnce() -> VfsResult<()>,
         complete: impl FnOnce(usize) -> VfsResult<()>,
     ) -> VfsResult<usize> {
@@ -1755,34 +1586,22 @@ impl CacheIo {
         let written = {
             let _layout = self.shared.mapping_layout_lock.lock();
             let mut update = self.shared.lock_for_update();
-            self.write_at_locked(buf, offset, preserve_privs, &mut update)
+            self.write_at_locked(buf, offset, &mut update)
         }?;
         complete(written)?;
         Ok(written)
     }
 
-    /// Runs completion after releasing cache locks while retaining write admission.
-    pub(crate) fn write_at_with_completion_and_privs(
-        &self,
-        buf: impl Read + IoBuf,
-        offset: u64,
-        preserve_privs: bool,
-        complete: impl FnOnce(usize) -> VfsResult<()>,
-    ) -> VfsResult<usize> {
-        self.write_at_with_hooks_and_privs(buf, offset, preserve_privs, || Ok(()), complete)
-    }
-
     /// Appends `buf` to the end of the file. Returns `(bytes_written, new_end)`.
     pub fn append(&self, buf: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
-        self.append_with_completion_and_privs(buf, false, |_| Ok(()))
+        self.append_with_hooks(buf, || Ok(()), |_| Ok(()))
     }
 
     /// Runs `prepare` before acquiring cache locks and `complete` after releasing
     /// them, all under a single filesystem cached-write admission guard.
-    pub(crate) fn append_with_hooks_and_privs(
+    pub(crate) fn append_with_hooks(
         &self,
         buf: impl Read + IoBuf,
-        preserve_privs: bool,
         prepare: impl FnOnce() -> VfsResult<()>,
         complete: impl FnOnce(usize) -> VfsResult<()>,
     ) -> VfsResult<(usize, u64)> {
@@ -1792,21 +1611,11 @@ impl CacheIo {
             let _layout = self.shared.mapping_layout_lock.lock();
             let mut update = self.shared.lock_for_update();
             let len = self.shared.len();
-            self.write_at_locked(buf, len, preserve_privs, &mut update)
+            self.write_at_locked(buf, len, &mut update)
                 .map(|written| (written, len + written as u64))
         }?;
         complete(written)?;
         Ok((written, end))
-    }
-
-    /// Runs completion after releasing cache locks while retaining write admission.
-    pub(crate) fn append_with_completion_and_privs(
-        &self,
-        buf: impl Read + IoBuf,
-        preserve_privs: bool,
-        complete: impl FnOnce(usize) -> VfsResult<()>,
-    ) -> VfsResult<(usize, u64)> {
-        self.append_with_hooks_and_privs(buf, preserve_privs, || Ok(()), complete)
     }
 
     /// Writes back all dirty pages and flushes the backing file.

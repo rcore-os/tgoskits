@@ -715,9 +715,9 @@ impl FileBackend {
     /// Shared file mappings never upgrade hardware PTEs directly to writable
     /// during `mprotect`, matching Linux `vma_wants_writenotify()` /
     /// `can_change_pte_writable()`. Keeping the PTE read-only forces the next
-    /// store through the write-fault path (`mark_mmap_dirty_page` +
-    /// `with_current_page_backing`), so clean read-faulted pages cannot be
-    /// dirtied silently without writeback tracking or `mtime`/`ctime` updates.
+    /// store through the write-fault path (`mark_mmap_dirty_page`), so clean
+    /// read-faulted pages cannot be dirtied silently without writeback tracking
+    /// or `mtime`/`ctime` updates.
     pub(super) fn pte_flags_for_protect(&self, new_flags: MappingFlags) -> MappingFlags {
         if new_flags.contains(MappingFlags::WRITE) {
             new_flags - MappingFlags::WRITE
@@ -796,28 +796,6 @@ impl FileBackend {
         page: &Arc<PageObject>,
     ) -> StarryResult {
         self.0.ensure_page_identity(va, page)
-    }
-
-    pub(super) fn with_current_page_backing<T, E>(
-        &self,
-        va: VirtAddr,
-        desired_flags: MappingFlags,
-        protect_epoch: Option<u64>,
-        publish: impl FnOnce() -> Result<T, E>,
-    ) -> Result<Option<T>, E> {
-        if desired_flags.contains(MappingFlags::WRITE) {
-            let Some(pn) = self.0.page_number_at(va) else {
-                return Ok(None);
-            };
-            let Some(protect_epoch) = protect_epoch else {
-                return Ok(None);
-            };
-            self.0
-                .cache
-                .with_current_writable_backing(pn, protect_epoch, publish)
-        } else {
-            publish().map(Some)
-        }
     }
 
     /// Retains the cache-owned frame behind one materialized file PTE.
@@ -1139,7 +1117,7 @@ impl MappingExecution for FileBackend {
                         .0
                         .page_object_for_va(range.start, paddr)
                         .ok_or(StarryError::BadState)?;
-                    let protect_epoch = self.0.cache.mark_mmap_dirty_page(page_number)?;
+                    self.0.cache.mark_mmap_dirty_page(page_number)?;
                     let owner = PreparedPteOwner::updated(
                         range.start,
                         paddr,
@@ -1147,8 +1125,7 @@ impl MappingExecution for FileBackend {
                         page,
                         Some(self.rss_kind()),
                     );
-                    Ok(FaultMaterialization::with_owner(1, owner, flags)
-                        .with_protect_epoch(protect_epoch))
+                    Ok(FaultMaterialization::with_owner(1, owner, flags))
                 } else {
                     Ok(FaultMaterialization::satisfied(usize::from(
                         page_flags.contains(access_flags),
@@ -1170,17 +1147,10 @@ impl MappingExecution for FileBackend {
                 let page_pin = self.0.cache.pin_page_or_insert(page_number)?;
                 let paddr = PhysAddr::from(page_pin.paddr());
                 let page = self.0.get_or_create_page_object(page_number, page_pin)?;
-                let protect_epoch = if mark_dirty {
-                    match self.0.cache.mark_mmap_dirty_page(page_number) {
-                        Ok(epoch) => Some(epoch),
-                        Err(error) => {
-                            self.0.cancel_page_publication(range.start, &page)?;
-                            return Err(error.into());
-                        }
-                    }
-                } else {
-                    None
-                };
+                if mark_dirty && let Err(error) = self.0.cache.mark_mmap_dirty_page(page_number) {
+                    self.0.cancel_page_publication(range.start, &page)?;
+                    return Err(error.into());
+                }
                 let owner = PreparedPteOwner::installed(
                     range.start,
                     paddr,
@@ -1189,11 +1159,7 @@ impl MappingExecution for FileBackend {
                     Some(self.rss_kind()),
                     ProviderPublication::Pending,
                 );
-                let mut materialization = FaultMaterialization::with_owner(1, owner, map_flags);
-                if let Some(protect_epoch) = protect_epoch {
-                    materialization = materialization.with_protect_epoch(protect_epoch);
-                }
-                Ok(materialization)
+                Ok(FaultMaterialization::with_owner(1, owner, map_flags))
             }
         }
     }
@@ -1251,23 +1217,9 @@ impl MappingExecution for FileBackend {
                             .0
                             .page_object_for_va(addr, paddr)
                             .ok_or(StarryError::BadState)?;
-                        let protect_epoch = self.0.cache.mark_mmap_dirty_page(pn)?;
+                        self.0.cache.mark_mmap_dirty_page(pn)?;
                         page.prepare_executable_mapping(paddr, PAGE_SIZE_4K, flags);
-                        let remapped = self.with_current_page_backing(
-                            addr,
-                            flags,
-                            Some(protect_epoch),
-                            || {
-                                if page.state() != PageState::Present {
-                                    return Err(StarryError::ResourceBusy);
-                                }
-                                pt.remap_page(addr, paddr, flags).map_err(StarryError::from)
-                            },
-                        )?;
-                        let Some(mapped_size) = remapped else {
-                            return Err(StarryError::ResourceBusy);
-                        };
-                        if mapped_size != PAGE_SIZE_4K {
+                        if pt.remap_page(addr, paddr, flags)? != PAGE_SIZE_4K {
                             return Err(StarryError::BadState);
                         }
                         materialization.push(PreparedPteOwner::updated(
@@ -1298,62 +1250,14 @@ impl MappingExecution for FileBackend {
                     let page_pin = self.0.cache.pin_page_or_insert(pn)?;
                     let paddr = PhysAddr::from(page_pin.paddr());
                     let page_object = self.0.get_or_create_page_object(pn, page_pin)?;
-                    let protect_epoch = if mark_dirty {
-                        match self.0.cache.mark_mmap_dirty_page(pn) {
-                            Ok(epoch) => Some(epoch),
-                            Err(error) => {
-                                self.0.cancel_page_publication(addr, &page_object)?;
-                                return Err(error.into());
-                            }
-                        }
-                    } else {
-                        None
-                    };
+                    if mark_dirty && let Err(error) = self.0.cache.mark_mmap_dirty_page(pn) {
+                        self.0.cancel_page_publication(addr, &page_object)?;
+                        return Err(error.into());
+                    }
                     page_object.prepare_executable_mapping(paddr, PAGE_SIZE_4K, map_flags);
-                    let deposit = match pt
-                        .plan_map_page(addr, PAGE_SIZE_4K)
-                        .and_then(|plan| plan.prepare(paddr, map_flags))
-                    {
-                        Ok(deposit) => deposit,
-                        Err(error) => {
-                            self.0.cancel_page_publication(addr, &page_object)?;
-                            return Err(error.into());
-                        }
-                    };
-                    let mut deposit = Some(deposit);
-                    let applied = self.with_current_page_backing(
-                        addr,
-                        map_flags,
-                        protect_epoch,
-                        || {
-                        if mark_dirty && page_object.state() != PageState::Present {
-                            return Err(StarryError::ResourceBusy);
-                        }
-                        match pt.try_map_page_with(
-                            deposit
-                                .take()
-                                .expect("prepared file page owns its map deposit"),
-                        ) {
-                            Ok(()) => Ok(()),
-                            Err(failure) => {
-                                let (error, returned) = failure.into_parts();
-                                deposit = Some(returned);
-                                Err(error.into())
-                            }
-                        }
-                    });
-                    // Release any unused page-table deposit outside cache exclusion.
-                    drop(deposit);
-                    match applied {
-                        Ok(Some(())) => {}
-                        Ok(None) => {
-                            self.0.cancel_page_publication(addr, &page_object)?;
-                            return Err(StarryError::ResourceBusy);
-                        }
-                        Err(error) => {
-                            self.0.cancel_page_publication(addr, &page_object)?;
-                            return Err(error);
-                        }
+                    if let Err(error) = pt.map_page(addr, paddr, PAGE_SIZE_4K, map_flags) {
+                        self.0.cancel_page_publication(addr, &page_object)?;
+                        return Err(error.into());
                     }
                     materialization.push(PreparedPteOwner::installed(
                         addr,

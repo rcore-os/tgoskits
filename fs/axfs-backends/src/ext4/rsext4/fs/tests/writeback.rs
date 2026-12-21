@@ -9,8 +9,8 @@ use ax_fs_ng::{
     os::memory::test_support::with_test_page_provider,
 };
 use axfs_ng_vfs::{
-    AtimePolicy, CachedWriteGuard, FileRangeOperation, Location, MetadataUpdate, MountOptions,
-    Mountpoint, NodePermission, PreallocationMode,
+    AccessPolicy, AtimePolicy, CachedWriteGuard, FileRangeOperation, FileTime, Location, Metadata,
+    MetadataUpdate, MountOptions, Mountpoint, NodePermission, PreallocationMode,
 };
 
 use super::*;
@@ -301,9 +301,9 @@ fn assert_commit_failure_blocks_cached_writes(filesystem: Arc<Ext4Filesystem>, f
 }
 
 #[test]
-fn writeback_location_and_page_io_preserve_timestamps_without_mount_sync() {
+fn page_io_and_writeback_preserve_explicit_and_pre_epoch_timestamps() {
     with_test_page_provider(true, |_| {
-        let (mut filesystem, flushes) = test_filesystem(false);
+        let (mut filesystem, _flushes) = test_filesystem(false);
         filesystem
             .lock()
             .ext4
@@ -314,10 +314,10 @@ fn writeback_location_and_page_io_preserve_timestamps_without_mount_sync() {
         let location = file.location().clone();
         filesystem.sync_to_disk().unwrap();
 
-        let explicit_atime = core::time::Duration::from_secs(1_111_000_000);
-        let explicit_mtime = core::time::Duration::from_secs(1_222_000_000);
+        let explicit_atime = FileTime::new(-86_400, 123_456_789).unwrap();
+        let explicit_mtime = FileTime::from_secs(1_222_000_000);
         location
-            .update_metadata(axfs_ng_vfs::MetadataUpdate {
+            .update_metadata(MetadataUpdate {
                 atime: Some(explicit_atime),
                 mtime: Some(explicit_mtime),
                 ..Default::default()
@@ -329,39 +329,31 @@ fn writeback_location_and_page_io_preserve_timestamps_without_mount_sync() {
         // Cold page-cache population must not touch atime behind VFS policy.
         assert_eq!(location.metadata().unwrap().atime, explicit_atime);
 
-        // Dirty page writeback triggered before update_metadata must not call sync_to_disk().
-        file.write_at(b"dirty".as_slice(), 0).unwrap();
-        assert_eq!(file.dirty_pages_in_range(0, 1).unwrap(), [0]);
-        let flushes_before = flushes.load(Ordering::Relaxed);
-        CachedFile::writeback_location(&location).unwrap();
-        assert!(file.dirty_pages_in_range(0, 1).unwrap().is_empty());
-        assert_eq!(flushes.load(Ordering::Relaxed), flushes_before);
-        assert_backing_bytes(&file, b"dirty");
-
-        // Late/concurrent page writeback after setting an explicit mtime must not overwrite it.
+        // Late/periodic page writeback after setting an explicit mtime (including pre-1970)
+        // must not overwrite mtime or ctime.
         file.write_at(b"after".as_slice(), 0).unwrap();
         assert_eq!(file.dirty_pages_in_range(0, 1).unwrap(), [0]);
-        let preserved_mtime = core::time::Duration::from_secs(1_333_000_000);
+        let preserved_mtime = FileTime::new(-123_456, 987_654_321).unwrap();
         location
-            .update_metadata(axfs_ng_vfs::MetadataUpdate {
+            .update_metadata(MetadataUpdate {
                 mtime: Some(preserved_mtime),
                 ..Default::default()
             })
             .unwrap();
-        let ctime_before_read = location.metadata().unwrap().ctime;
+        let ctime_before_writeback = location.metadata().unwrap().ctime;
         filesystem.periodic_writeback().unwrap();
         assert!(file.dirty_pages_in_range(0, 1).unwrap().is_empty());
         assert_backing_bytes(&file, b"after");
         assert_eq!(location.metadata().unwrap().mtime, preserved_mtime);
-        assert_eq!(location.metadata().unwrap().ctime, ctime_before_read);
+        assert_eq!(location.metadata().unwrap().ctime, ctime_before_writeback);
 
         // Implicit read atime update must not alter ctime.
-        let new_atime = core::time::Duration::from_secs(1_444_000_000);
+        let new_atime = FileTime::from_secs(1_444_000_000);
         location.touch_atime(new_atime).unwrap();
         let meta = location.metadata().unwrap();
         assert_eq!(meta.atime, new_atime);
         assert_eq!(meta.mtime, preserved_mtime);
-        assert_eq!(meta.ctime, ctime_before_read);
+        assert_eq!(meta.ctime, ctime_before_writeback);
     });
 }
 
@@ -384,8 +376,8 @@ fn direct_ext4_read_honors_mount_atime_policies() {
     entry.as_file().unwrap().write_at(b"hello", 0).unwrap();
     let location = Location::new(mount.clone(), entry);
 
-    let fresh_atime = Duration::from_secs(1_111_000_000);
-    let older_mtime = Duration::from_secs(100);
+    let fresh_atime = FileTime::from_secs(1_111_000_000);
+    let older_mtime = FileTime::from_secs(100);
     location
         .update_metadata(MetadataUpdate {
             atime: Some(fresh_atime),
@@ -489,7 +481,7 @@ fn cached_ext4_write_clears_setid_and_mmap_dirty_updates_timestamps() {
         assert_eq!(location.metadata().unwrap().mode.bits(), 0o2744);
 
         // MAP_SHARED dirty fault updates mtime immediately without waiting for writeback.
-        let sentinel_mtime = Duration::from_secs(1_222_000_000);
+        let sentinel_mtime = FileTime::from_secs(1_222_000_000);
         location
             .update_metadata(MetadataUpdate {
                 mtime: Some(sentinel_mtime),
@@ -592,8 +584,8 @@ fn symlink_read_link_honors_mount_atime_policies() {
         .unwrap();
     let location = Location::new(mount.clone(), entry);
 
-    let fresh_atime = Duration::from_secs(1_111_000_000);
-    let older_mtime = Duration::from_secs(100);
+    let fresh_atime = FileTime::from_secs(1_111_000_000);
+    let older_mtime = FileTime::from_secs(100);
     location
         .update_metadata(MetadataUpdate {
             atime: Some(fresh_atime),
@@ -640,58 +632,24 @@ fn symlink_read_link_honors_mount_atime_policies() {
     assert_eq!(after_strict.ctime, ctime_after_utimens);
 }
 
-#[test]
-fn ext4_preserving_privs_ops_retain_setid_while_ordinary_ops_clear_it() {
-    with_test_page_provider(true, |_| {
-        let (filesystem, _) = test_filesystem(false);
-        let (_filesystem, vfs) = publish_fixture(filesystem);
-        let mount = Mountpoint::new_root(&vfs);
-        let root = mount.root_location();
-        let location = root
-            .create(
-                "cap-fsetid",
-                CreateSpec::Regular,
-                CreateAttr::new(NodePermission::from_bits_truncate(0o4755), 0, 0),
-            )
-            .unwrap();
-        let file = location.entry().as_file().unwrap();
-        let initial = alloc::vec![0x5au8; 8192];
-        assert_eq!(file.write_at_preserving_privs(&initial, 0).unwrap(), 8192);
-        assert_eq!(location.metadata().unwrap().mode.bits(), 0o4755);
+struct KeepSetIdPolicy;
 
-        assert_eq!(file.append_preserving_privs(b"tail").unwrap(), (4, 8196));
-        assert_eq!(location.metadata().unwrap().mode.bits(), 0o4755);
+impl AccessPolicy for KeepSetIdPolicy {
+    fn check_access(&self, _node: &Location, _required: NodePermission) -> VfsResult<()> {
+        Ok(())
+    }
 
-        file.set_len_preserving_privs(8192).unwrap();
-        assert_eq!(location.metadata().unwrap().mode.bits(), 0o4755);
+    fn check_sticky_delete(&self, _parent: &Location, _node: &Location) -> VfsResult<()> {
+        Ok(())
+    }
 
-        file.operate_range_preserving_privs(0, 4096, FileRangeOperation::PunchHole)
-            .unwrap();
-        assert_eq!(location.metadata().unwrap().mode.bits(), 0o4755);
+    fn check_hard_link(&self, _node: &Location) -> VfsResult<()> {
+        Ok(())
+    }
 
-        // Ordinary write/set_len/punch-hole clear S_ISUID.
-        assert_eq!(file.write_at(b"x", 0).unwrap(), 1);
-        assert_eq!(location.metadata().unwrap().mode.bits(), 0o0755);
-
-        location
-            .update_metadata(MetadataUpdate {
-                mode: Some(NodePermission::from_bits_truncate(0o4755)),
-                ..Default::default()
-            })
-            .unwrap();
-        file.set_len(4096).unwrap();
-        assert_eq!(location.metadata().unwrap().mode.bits(), 0o0755);
-
-        location
-            .update_metadata(MetadataUpdate {
-                mode: Some(NodePermission::from_bits_truncate(0o4755)),
-                ..Default::default()
-            })
-            .unwrap();
-        file.operate_range(0, 4096, FileRangeOperation::PunchHole)
-            .unwrap();
-        assert_eq!(location.metadata().unwrap().mode.bits(), 0o0755);
-    });
+    fn mode_after_content_modification(&self, _metadata: &Metadata) -> Option<NodePermission> {
+        None
+    }
 }
 
 #[test]
@@ -719,7 +677,7 @@ fn ext4_preallocate_timestamp_and_setid_semantics() {
             .unwrap();
 
         // Set a known old mtime and sleep briefly so wall-clock ctime progression is observable.
-        let baseline_mtime = Duration::from_secs(1_111_000_000);
+        let baseline_mtime = FileTime::from_secs(1_111_000_000);
         let reset_baseline = || {
             location
                 .update_metadata(MetadataUpdate {
@@ -781,12 +739,13 @@ fn ext4_preallocate_timestamp_and_setid_semantics() {
         assert_ne!(after_extend.mtime, baseline_mtime);
         assert!(after_extend.ctime > ctime_before_extend);
 
-        // 4. operate_range_preserving_privs(..., Allocate(..)) retains S_ISUID while updating mtime and ctime.
+        // 4. AccessPolicy returning None (e.g. CAP_FSETID) retains S_ISUID while updating mtime and ctime.
         let ctime_before_priv_keep = reset_baseline();
-        file.operate_range_preserving_privs(
+        file.operate_range_with_policy(
             after_extend.size,
             4096,
             FileRangeOperation::Allocate(PreallocationMode::KeepSize),
+            &KeepSetIdPolicy,
         )
         .unwrap();
         let after_priv_keep = location.metadata().unwrap();
@@ -796,10 +755,11 @@ fn ext4_preallocate_timestamp_and_setid_semantics() {
         assert!(after_priv_keep.ctime > ctime_before_priv_keep);
 
         let ctime_before_priv_extend = reset_baseline();
-        file.operate_range_preserving_privs(
+        file.operate_range_with_policy(
             after_priv_keep.size,
             4096,
             FileRangeOperation::Allocate(PreallocationMode::ExtendSize),
+            &KeepSetIdPolicy,
         )
         .unwrap();
         let after_priv_extend = location.metadata().unwrap();

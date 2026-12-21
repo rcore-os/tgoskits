@@ -177,6 +177,10 @@ pub struct InodeMetadataUpdate {
     pub atime: Option<Ext4Timestamp>,
     /// Replacement modification timestamp.
     pub mtime: Option<Ext4Timestamp>,
+    /// Replacement status-change timestamp. `None` defaults to setting `ctime`
+    /// to the filesystem clock for standalone callers; `Some(Ext4TimeSpec::Omit)`
+    /// preserves the existing `ctime`.
+    pub ctime: Option<crate::disknode::Ext4TimeSpec>,
     /// Replacement project identifier when supported by the filesystem.
     pub project_id: Option<u32>,
     /// Replacement user-modifiable inode flags; non-modifiable bits are
@@ -341,7 +345,7 @@ where
                 gid,
                 atime: update.atime.map(Ext4TimeSpec::Set),
                 mtime: update.mtime.map(Ext4TimeSpec::Set),
-                ctime: Some(Ext4TimeSpec::Now),
+                ctime: Some(update.ctime.unwrap_or(Ext4TimeSpec::Now)),
                 clear_suid_sgid_on_chown: update.owner.is_some(),
                 ..Default::default()
             },
@@ -436,18 +440,6 @@ where
         offset: u64,
         input: &[u8],
     ) -> Ext4Result<()> {
-        self.write_inode_with_privs(number, offset, input, true)
-    }
-
-    /// Writes file data with explicit control over whether `S_ISUID` and
-    /// executable `S_ISGID` are cleared on modification.
-    pub fn write_inode_with_privs(
-        &mut self,
-        number: InodeNumber,
-        offset: u64,
-        input: &[u8],
-        clear_setid: bool,
-    ) -> Ext4Result<()> {
         self.ensure_writable("inode:write")?;
         self.writes.ensure_inode_idle(number)?;
         crate::file::write_inode_data_with_policy(
@@ -456,12 +448,12 @@ where
             number,
             offset,
             input,
-            crate::file::WriteTimestampPolicy::write_access(clear_setid),
+            crate::file::WriteTimestampPolicy::UpdateWriteAccess,
         )
     }
 
-    /// Writes page-cache contents to backing blocks without mutating logical
-    /// write timestamps (`mtime`/`ctime`) or setuid/setgid bits.
+    /// Writes data to backing blocks without mutating logical write timestamps
+    /// (`mtime`/`ctime`) or setuid/setgid bits.
     pub fn write_inode_without_timestamps(
         &mut self,
         number: InodeNumber,
@@ -531,30 +523,38 @@ where
         len: u64,
         operation: RangeOperation,
     ) -> Ext4Result<()> {
-        self.operate_inode_range_with_privs(number, offset, len, operation, true)
-    }
-
-    /// Applies one allocation or mapping operation to a byte range with
-    /// explicit control over whether data-modifying variants clear `S_ISUID`
-    /// and executable `S_ISGID`.
-    pub fn operate_inode_range_with_privs(
-        &mut self,
-        number: InodeNumber,
-        offset: u64,
-        len: u64,
-        operation: RangeOperation,
-        clear_setid: bool,
-    ) -> Ext4Result<()> {
         self.ensure_writable("inode:operate_range")?;
         self.writes.ensure_inode_idle(number)?;
-        crate::file::operate_inode_range_with_privs(
+        crate::file::operate_inode_range_with_policy(
             &mut self.device,
             &mut self.filesystem,
             number,
             offset,
             len,
             operation,
-            clear_setid,
+            crate::file::WriteTimestampPolicy::UpdateWriteAccess,
+        )
+    }
+
+    /// Applies one allocation or mapping operation to a byte range without
+    /// mutating logical timestamps (`mtime`/`ctime`) or setuid/setgid bits.
+    pub fn operate_inode_range_without_timestamps(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        len: u64,
+        operation: RangeOperation,
+    ) -> Ext4Result<()> {
+        self.ensure_writable("inode:operate_range")?;
+        self.writes.ensure_inode_idle(number)?;
+        crate::file::operate_inode_range_with_policy(
+            &mut self.device,
+            &mut self.filesystem,
+            number,
+            offset,
+            len,
+            operation,
+            crate::file::WriteTimestampPolicy::Preserve,
         )
     }
 }

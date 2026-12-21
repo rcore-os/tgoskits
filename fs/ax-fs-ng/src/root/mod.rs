@@ -914,7 +914,7 @@ mod tests {
         }
     }
 
-    use core::{any::Any, time::Duration};
+    use core::any::Any;
 
     use axfs_ng_vfs::{
         DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, Filesystem, FilesystemOps,
@@ -1121,9 +1121,9 @@ mod tests {
                 block_size: 0,
                 blocks: 0,
                 rdev: DeviceId::default(),
-                atime: Duration::ZERO,
-                mtime: Duration::ZERO,
-                ctime: Duration::ZERO,
+                atime: axfs_ng_vfs::FileTime::ZERO,
+                mtime: axfs_ng_vfs::FileTime::ZERO,
+                ctime: axfs_ng_vfs::FileTime::ZERO,
             })
         }
 
@@ -1222,9 +1222,9 @@ mod tests {
                 block_size: 0,
                 blocks: 0,
                 rdev: DeviceId::default(),
-                atime: Duration::ZERO,
-                mtime: Duration::ZERO,
-                ctime: Duration::ZERO,
+                atime: axfs_ng_vfs::FileTime::ZERO,
+                mtime: axfs_ng_vfs::FileTime::ZERO,
+                ctime: axfs_ng_vfs::FileTime::ZERO,
             })
         }
 

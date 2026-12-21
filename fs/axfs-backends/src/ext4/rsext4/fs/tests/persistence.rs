@@ -1,10 +1,8 @@
 //! Migrated metadata persistence checks use independent device snapshots.
 
-use core::time::Duration;
-
 use ax_fs_ng::file::OpenOptions;
 use axfs_ng_vfs::{
-    AtimePolicy, Location, MetadataUpdate, MountOptions, Mountpoint, NodePermission,
+    AtimePolicy, FileTime, Location, MetadataUpdate, MountOptions, Mountpoint, NodePermission,
 };
 
 use super::*;
@@ -26,8 +24,9 @@ fn metadata_owner_and_times_remain_durable_after_explicit_sync() {
         mode: Some(NodePermission::from_bits_truncate(0o640)),
         owner: Some((123_456, 234_567)),
         // Nanoseconds, and a time past 2106 that needs the extra epoch bits.
-        atime: Some(Duration::new(123, 456_789_012)),
-        mtime: Some(Duration::new(5_000_000_000, 999_999_999)),
+        atime: Some(FileTime::new(123, 456_789_012).unwrap()),
+        mtime: Some(FileTime::new(5_000_000_000, 999_999_999).unwrap()),
+        ctime: None,
     };
 
     file.update_metadata(update.clone()).unwrap();
@@ -72,7 +71,7 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
         .unwrap();
     entry
         .update_metadata(MetadataUpdate {
-            atime: Some(Duration::from_secs(u32::MAX as u64)),
+            atime: Some(FileTime::from_secs(u32::MAX as i64)),
             ..Default::default()
         })
         .unwrap();
@@ -91,7 +90,7 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
     drop(file);
 
     assert_eq!(&bytes, b"hello");
-    assert_ne!(entry.metadata().unwrap().atime.as_secs(), u32::MAX as u64);
+    assert_ne!(entry.metadata().unwrap().atime.sec(), u32::MAX as i64);
     assert_eq!(flushes.load(Ordering::Relaxed), before);
     entry.sync(true).unwrap();
     assert!(flushes.load(Ordering::Relaxed) > before);

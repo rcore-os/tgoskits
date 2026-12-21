@@ -183,10 +183,6 @@ impl RegularFileOps for FatFileNode {
         self.write_preserving_timestamps(buf, offset)
     }
 
-    fn write_without_timestamps(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        self.write_preserving_timestamps(buf, offset)
-    }
-
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         let fs = self.fs.lock();
         let mut file = self.inner.borrow_mut(&fs)?;
@@ -199,6 +195,13 @@ impl RegularFileOps for FatFileNode {
             file.flush().map_err(into_vfs_err)?;
         }
         Ok((written, file.size().unwrap_or(0) as u64))
+    }
+
+    fn validate_set_len(&self, len: u64) -> VfsResult<()> {
+        if len > u32::MAX as u64 {
+            return Err(axfs_ng_vfs::VfsError::FileTooLarge);
+        }
+        Ok(())
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
@@ -233,7 +236,6 @@ impl Drop for FatFileNode {
 #[cfg(all(test, feature = "host-test"))]
 mod tests {
     use alloc::{boxed::Box, sync::Arc, vec};
-    use core::time::Duration;
     use std::sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -245,8 +247,8 @@ mod tests {
     };
     use ax_fs_ng::file::{CachedFile, FileBackend, OpenOptions};
     use axfs_ng_vfs::{
-        CreateAttr, CreateSpec, Filesystem, Location, MetadataUpdate, Mountpoint, NodePermission,
-        VfsDomain, VfsError,
+        CreateAttr, CreateSpec, FileTime, Filesystem, Location, MetadataUpdate, Mountpoint,
+        NodePermission, VfsDomain, VfsError,
     };
 
     use super::super::{disk::SeekableDisk, fs::FatFilesystem, util::dos_to_unix};
@@ -334,7 +336,7 @@ mod tests {
         (filesystem, root, fail_writes)
     }
 
-    fn explicit_timestamps() -> (Duration, Duration) {
+    fn explicit_timestamps() -> (FileTime, FileTime) {
         // 2026-06-15 00:00:00 UTC (date-granular FAT atime) and
         // 2026-06-15 12:34:56 UTC (2-second-granular FAT mtime).
         let atime = dos_to_unix(fatfs::DateTime::new(
@@ -349,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn fat_write_without_timestamps_and_set_len_preserve_explicit_timestamps() {
+    fn fat_raw_storage_ops_preserve_explicit_timestamps_and_clamp_pre_1980() {
         let (_fs, root, fail_writes) = mount_test_fat();
         let loc = root
             .create(
@@ -358,6 +360,20 @@ mod tests {
                 CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
             )
             .unwrap();
+        // Pre-1980 (including negative Unix epoch) clamps cleanly to DOS minimum (1980-01-01).
+        let dos_min = dos_to_unix(fatfs::DateTime::new(
+            fatfs::Date::new(1980, 1, 1),
+            fatfs::Time::new(0, 0, 0, 0),
+        ));
+        loc.update_metadata(MetadataUpdate {
+            atime: Some(FileTime::from_secs(-86_400)),
+            mtime: Some(FileTime::from_secs(-1)),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(loc.metadata().unwrap().atime, dos_min);
+        assert_eq!(loc.metadata().unwrap().mtime, dos_min);
+
         let (target_atime, target_mtime) = explicit_timestamps();
         loc.update_metadata(MetadataUpdate {
             atime: Some(target_atime),
@@ -367,12 +383,12 @@ mod tests {
         .unwrap();
 
         let file = loc.entry().as_file().unwrap();
-        assert_eq!(file.write_without_timestamps(b"hello", 0).unwrap(), 5);
+        assert_eq!(file.write_at(b"hello", 0).unwrap(), 5);
         assert_eq!(loc.metadata().unwrap().mtime, target_mtime);
         assert_eq!(loc.metadata().unwrap().atime, target_atime);
 
         // Extending past EOF via grow_file must preserve timestamps.
-        assert_eq!(file.write_without_timestamps(b"world", 1024).unwrap(), 5);
+        assert_eq!(file.write_at(b"world", 1024).unwrap(), 5);
         assert_eq!(file.len().unwrap(), 1029);
         assert_eq!(loc.metadata().unwrap().mtime, target_mtime);
         assert_eq!(loc.metadata().unwrap().atime, target_atime);
@@ -394,10 +410,7 @@ mod tests {
 
         // A failing write/grow must restore timestamps instead of leaving 1980-01-01.
         fail_writes.store(true, Ordering::Release);
-        assert_eq!(
-            file.write_without_timestamps(b"fail", 4096),
-            Err(VfsError::Io)
-        );
+        assert_eq!(file.write_at(b"fail", 4096), Err(VfsError::Io));
         fail_writes.store(false, Ordering::Release);
         assert_eq!(loc.metadata().unwrap().mtime, target_mtime);
         assert_eq!(loc.metadata().unwrap().atime, target_atime);

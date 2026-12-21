@@ -11,7 +11,6 @@ use core::{
     iter,
     ops::Deref,
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
-    time::Duration,
 };
 
 use hashbrown::{HashMap, HashSet};
@@ -19,10 +18,10 @@ use inherit_methods_macro::inherit_methods;
 
 use crate::{
     CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor,
-    DirectoryReadState, Filesystem, FilesystemCapabilities, FilesystemMountLease,
-    FilesystemMountState, FilesystemOps, InodeId, Metadata, MetadataUpdate, NodeFlags, NodeOps,
-    NodePermission, NodeType, RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey,
-    RenameOptions, TypeMap, VfsDomain, VfsError, VfsResult, XattrSetMode,
+    DirectoryReadState, FileTime, Filesystem, FilesystemMountLease, FilesystemMountState,
+    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
+    RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey, RenameOptions, TypeMap, VfsDomain,
+    VfsError, VfsResult, XattrSetMode,
     path::{DOT, DOTDOT, PathBuf, ValidatedName},
 };
 
@@ -81,9 +80,9 @@ impl NodeOps for SyntheticMountDir {
             block_size: 0,
             blocks: 0,
             rdev: DeviceId::default(),
-            atime: Duration::ZERO,
-            mtime: Duration::ZERO,
-            ctime: Duration::ZERO,
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
         })
     }
 
@@ -880,9 +879,9 @@ pub struct InodeMetadataGuard<'a> {
 }
 
 impl InodeLock {
-    /// Wraps a sleeping mutex as an inode-scoped lock.
-    pub fn new(mutex: Arc<ax_sync::Mutex<()>>) -> Self {
-        Self(mutex)
+    /// Creates a new inode-scoped sleeping mutex.
+    pub fn new() -> Self {
+        Self(Arc::new(ax_sync::Mutex::new(())))
     }
 
     /// Acquires the inode lock, blocking until it becomes available.
@@ -909,6 +908,12 @@ impl InodeLock {
     /// Returns whether `guard` was acquired from this inode lock.
     pub fn ptr_eq_guard(&self, guard: &InodeMetadataGuard<'_>) -> bool {
         core::ptr::eq(Arc::as_ptr(&self.0), guard.mutex)
+    }
+}
+
+impl Default for InodeLock {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -960,9 +965,6 @@ impl Location {
 
     /// Lists the names of all extended attributes on the entry.
     pub fn list_xattrs(&self) -> VfsResult<Vec<Vec<u8>>>;
-
-    /// Returns the backing location used by the page cache, if any.
-    pub fn cache_backing_location(&self) -> Option<Location>;
 }
 
 impl Location {
@@ -998,44 +1000,20 @@ impl Location {
         self.entry.ptr_eq(&self.mountpoint.root)
     }
 
-    /// Returns the inode-scoped sleeping lock serializing metadata and content
-    /// changes for this location's inode.
+    /// Returns the inode-scoped sleeping lock serializing logical metadata and
+    /// content changes for this location's inode.
     ///
-    /// Nodes providing [`NodeOps::shared_inode_lock`] (such as overlayfs) supply
-    /// a backend-managed lock shared across independent lookups. Filesystems
-    /// advertising [`FilesystemCapabilities::SHARED_INODE_CACHE`] share a
-    /// single lock per `(filesystem, inode)` across hard links and independent
-    /// lookups. Other filesystems cache the lock in the entry's user data
-    /// (already inode-scoped for memory filesystems).
+    /// Backends that maintain shared inode state outside `inode_user_data`
+    /// (such as ext4 `InodeLifetime`) supply their lock via
+    /// [`NodeOps::shared_inode_lock`]. All other backends store the lock in
+    /// `entry.user_data()`, which is already inode-scoped for backends
+    /// implementing [`NodeOps::inode_user_data`] (ramfs, overlayfs) and
+    /// dentry-scoped otherwise.
     pub fn inode_lock(&self) -> InodeLock {
-        let cached = self.entry.user_data().get::<InodeLock>();
-        if let Some(cached) = cached {
-            return (*cached).clone();
-        }
-        // Resolve backend-provided shared locks outside `entry.user_data()`
-        // so backends can acquire their own lock tables safely.
         if let Some(shared) = self.entry.shared_inode_lock() {
-            return (*self.entry.user_data().get_or_insert_with(|| shared)).clone();
+            return shared;
         }
-        if self
-            .filesystem()
-            .capabilities()
-            .contains(FilesystemCapabilities::SHARED_INODE_CACHE)
-        {
-            // Release the superblock lock-registry spinlock before acquiring
-            // the entry user-data spinlock to avoid nested spinlock ordering.
-            let shared = InodeLock::new(
-                self.mountpoint
-                    .filesystem_state
-                    .get_or_create_inode_lock(InodeId::new(self.inode())),
-            );
-            return (*self.entry.user_data().get_or_insert_with(|| shared)).clone();
-        }
-        (*self
-            .entry
-            .user_data()
-            .get_or_insert_with(|| InodeLock::new(Arc::new(ax_sync::Mutex::new(())))))
-        .clone()
+        (*self.entry.user_data().get_or_insert_with(InodeLock::new)).clone()
     }
 
     /// Executes `f` while holding this inode's [`InodeLock`].
@@ -1058,18 +1036,19 @@ impl Location {
         self.entry.update_metadata(update)
     }
 
-    /// Updates `mtime` without acquiring [`InodeLock`].
+    /// Updates `mtime` and `ctime` to `now` without acquiring [`InodeLock`].
     ///
     /// Used by mmap write-fault dirtying (`mark_mmap_dirty_page`), which runs
     /// while holding the address-space lock; taking `InodeLock` there would
     /// create an ABBA deadlock with truncate/range-op mapping invalidation
     /// callbacks that acquire the address-space lock while holding `InodeLock`.
-    pub fn touch_mtime(&self, mtime: core::time::Duration) -> VfsResult<()> {
+    pub fn touch_modified(&self, now: FileTime) -> VfsResult<()> {
         if self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         self.entry.update_metadata(MetadataUpdate {
-            mtime: Some(mtime),
+            mtime: Some(now),
+            ctime: Some(now),
             ..Default::default()
         })
     }
@@ -1079,12 +1058,15 @@ impl Location {
         self.with_inode_lock(|guard| self.update_metadata_locked(guard, update))
     }
 
-    /// Updates `atime` unless the mount or filesystem is read-only.
-    pub fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()> {
+    /// Updates only `atime` unless the mount or filesystem is read-only.
+    pub fn touch_atime(&self, atime: FileTime) -> VfsResult<()> {
         if self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
-        self.entry.touch_atime(atime)
+        self.entry.update_metadata(MetadataUpdate {
+            atime: Some(atime),
+            ..Default::default()
+        })
     }
 
     /// Sets an extended attribute unless the mount or filesystem is read-only.
@@ -1997,9 +1979,9 @@ mod tests {
             block_size: 4096,
             blocks: 0,
             rdev: DeviceId::default(),
-            atime: Duration::ZERO,
-            mtime: Duration::ZERO,
-            ctime: Duration::ZERO,
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
         }
     }
 

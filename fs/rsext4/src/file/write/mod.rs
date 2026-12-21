@@ -26,30 +26,25 @@ struct WriteTarget {
     logical: core::ops::RangeInclusive<u32>,
 }
 
-/// Controls whether a block-data write mutates logical inode timestamps and
-/// set-id privilege bits.
+/// Controls whether a block-data or range operation mutates logical inode
+/// timestamps and set-id privilege bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriteTimestampPolicy {
     UpdateWriteAccess,
-    UpdateWriteAccessPreservingPrivs,
     Preserve,
 }
 
 impl WriteTimestampPolicy {
-    pub(crate) fn write_access(clear_setid: bool) -> Self {
-        if clear_setid {
-            Self::UpdateWriteAccess
-        } else {
-            Self::UpdateWriteAccessPreservingPrivs
-        }
-    }
-
     pub(crate) fn into_metadata_update(self) -> Ext4InodeMetadataUpdate {
         match self {
             Self::UpdateWriteAccess => Ext4InodeMetadataUpdate::write_access(),
-            Self::UpdateWriteAccessPreservingPrivs => {
-                Ext4InodeMetadataUpdate::write_access().with_clear_privs(false)
-            }
+            Self::Preserve => Ext4InodeMetadataUpdate::preserve_timestamps(),
+        }
+    }
+
+    pub(crate) fn into_truncate_update(self) -> Ext4InodeMetadataUpdate {
+        match self {
+            Self::UpdateWriteAccess => Ext4InodeMetadataUpdate::truncate_access(),
             Self::Preserve => Ext4InodeMetadataUpdate::preserve_timestamps(),
         }
     }

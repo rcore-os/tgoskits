@@ -1,11 +1,10 @@
 //! `std::fs`-style file and directory operations over the VFS.
 
 use alloc::{string::String, vec::Vec};
-use core::time::Duration;
 
 use ax_io::{Seek, SeekFrom};
 use axfs_ng_vfs::{
-    FileRangeOperation, Location, Metadata, MetadataUpdate, NodePermission, NodeType,
+    FileRangeOperation, FileTime, Location, Metadata, MetadataUpdate, NodePermission, NodeType,
     PinnedLocation, PreallocationMode, VfsError, VfsResult,
 };
 
@@ -295,20 +294,25 @@ impl File {
 
     /// Updates the access and modification times selected by non-`None` values.
     ///
+    /// When both `atime` and `mtime` are `None`, this is a no-op; otherwise
+    /// `ctime` is updated to the current wall time atomically under the inode lock.
+    ///
     /// # Errors
     ///
     /// Returns the underlying filesystem error when metadata cannot be updated.
-    pub fn set_times(&self, atime: Option<Duration>, mtime: Option<Duration>) -> VfsResult {
+    pub fn set_times(&self, atime: Option<FileTime>, mtime: Option<FileTime>) -> VfsResult {
+        if atime.is_none() && mtime.is_none() {
+            return Ok(());
+        }
         let location = self.inner.location();
         location.with_inode_lock(|guard| {
-            if mtime.is_some() {
-                crate::file::CachedFile::writeback_location(location)?;
-            }
+            let now = FileTime::from_duration_saturating(crate::os::wall_time());
             location.update_metadata_locked(
                 guard,
                 MetadataUpdate {
                     atime,
                     mtime,
+                    ctime: Some(now),
                     ..MetadataUpdate::default()
                 },
             )?;

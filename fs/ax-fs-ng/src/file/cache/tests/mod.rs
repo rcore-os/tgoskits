@@ -214,9 +214,9 @@ impl NodeOps for CacheTestFile {
             block_size: PAGE_SIZE as u64,
             blocks: state.physical_data.len().div_ceil(512) as u64,
             rdev: DeviceId::default(),
-            atime: Duration::ZERO,
-            mtime: Duration::ZERO,
-            ctime: Duration::ZERO,
+            atime: axfs_ng_vfs::FileTime::ZERO,
+            mtime: axfs_ng_vfs::FileTime::ZERO,
+            ctime: axfs_ng_vfs::FileTime::ZERO,
         })
     }
 
@@ -311,10 +311,6 @@ impl RegularFileOps for CacheTestFile {
             }
         }
         Ok(buf.len())
-    }
-
-    fn write_without_timestamps(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        self.write_at(buf, offset)
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {

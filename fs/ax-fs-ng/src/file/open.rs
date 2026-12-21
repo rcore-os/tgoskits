@@ -289,13 +289,12 @@ impl OpenOptions {
                 self.regular_backend(loc, flags)?
             };
             if self.truncate && !self.path && node_type == NodeType::RegularFile {
-                let preserve_privs = crate::os::current_has_setid_exemption();
                 backend.location().with_inode_lock(|guard| {
-                    backend.set_len_with_prepare_and_privs(0, preserve_privs, || {
+                    backend.set_len_with_prepare(0, || {
                         super::handle::prepare_file_write_locked(
                             backend.location(),
                             guard,
-                            preserve_privs,
+                            credentials,
                         )
                     })
                 })?;
@@ -414,7 +413,7 @@ impl OpenOptions {
             ControlFlow::Break(target) => Ok(ControlFlow::Break(target)),
             ControlFlow::Continue(admitted) => {
                 let created = admitted.newly_created;
-                self.open_admitted(admitted)
+                self.open_admitted(admitted, credentials)
                     .map(|opened| ControlFlow::Continue((opened, created)))
             }
         }
@@ -539,10 +538,16 @@ impl OpenOptions {
         }
     }
 
-    fn open_admitted(&self, admitted: AdmittedPath) -> VfsResult<OpenResult> {
+    fn open_admitted(
+        &self,
+        admitted: AdmittedPath,
+        credentials: &dyn AccessPolicy,
+    ) -> VfsResult<OpenResult> {
         // No pathname operation or second access admission after this point.
-        // The pin stays live throughout factory preparation and truncation.
-        self._open(admitted.pin, &AllowAllPolicy, true)
+        // The pin stays live throughout factory preparation and truncation,
+        // and `credentials` is forwarded so `O_TRUNC` applies the caller's
+        // `mode_after_content_modification` policy (e.g. CAP_FSETID / group).
+        self._open(admitted.pin, credentials, true)
     }
 
     fn check_open_access(
@@ -619,7 +624,7 @@ struct AdmittedPath {
 #[cfg(test)]
 mod tests {
     use alloc::sync::Arc;
-    use core::{any::Any, time::Duration};
+    use core::any::Any;
 
     use axfs_ng_vfs::{
         DeviceId, DirEntry, FileNode, Filesystem, FilesystemOps, Metadata, MetadataUpdate,
@@ -699,10 +704,6 @@ mod tests {
             Ok(0)
         }
 
-        fn write_without_timestamps(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-            self.write_at(buf, offset)
-        }
-
         fn append(&self, _buf: &[u8]) -> VfsResult<(usize, u64)> {
             Ok((0, self.metadata.size))
         }
@@ -725,9 +726,9 @@ mod tests {
             block_size: 4096,
             blocks: 0,
             rdev: DeviceId::default(),
-            atime: Duration::ZERO,
-            mtime: Duration::ZERO,
-            ctime: Duration::ZERO,
+            atime: axfs_ng_vfs::FileTime::ZERO,
+            mtime: axfs_ng_vfs::FileTime::ZERO,
+            ctime: axfs_ng_vfs::FileTime::ZERO,
         }
     }
 

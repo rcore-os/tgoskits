@@ -85,27 +85,4 @@ impl CacheIo {
         }
         publish().map(Some)
     }
-
-    /// Upgrades a shared mapping to writable only while no cache or mapping
-    /// update is in progress, `mtime_protect_epoch` still matches
-    /// `protect_epoch`, and the backing page stays dirty (or in-memory).
-    pub fn with_current_writable_backing<T, E>(
-        &self,
-        number: u32,
-        protect_epoch: u64,
-        publish: impl FnOnce() -> Result<T, E>,
-    ) -> Result<Option<T>, E> {
-        let mut cache = self.shared.page_cache.lock();
-        if self.shared.updating.load(Ordering::Acquire)
-            || self
-                .shared
-                .mapping_update_in_progress
-                .load(Ordering::Acquire)
-            || self.shared.mtime_protect_epoch.load(Ordering::Acquire) != protect_epoch
-            || (!self.in_memory() && !cache.get_mut(&number).is_some_and(|page| page.dirty))
-        {
-            return Ok(None);
-        }
-        publish().map(Some)
-    }
 }

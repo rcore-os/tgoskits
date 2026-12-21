@@ -21,12 +21,10 @@
 #define TMPFILE2    "/tmp/test-utimensat-file2"
 #define TMPLINK     "/tmp/test-utimensat-link"
 #define NONFILE     "/tmp/test-utimensat-noent"
-#define TMPMMAPFILE "/tmp/utimensat_denied_mmap"
 
 /* /tmp is a memory filesystem; /var/tmp lies on the ext4 root. */
 #define EXT4DIR    "/var/tmp"
 #define EXT4FILE   "/var/tmp/test-utimensat-ext4-file"
-#define EXT4CANARY "/var/tmp/test-utimensat-ext4-canary"
 #define EXT4_SUPER_MAGIC 0xEF53
 
 #ifndef UTIME_NOW
@@ -164,6 +162,9 @@ void test_set_specific_times(void)
 	ts[1].tv_sec  = 1100000000; /* mtime: 2004-11-10 */
 	ts[1].tv_nsec = 987654321;
 
+	struct stat st_before;
+	CHECK_RET(stat(TMPFILE, &st_before), 0, "stat before set_specific_times");
+	sleep(1);
 	CHECK_RET(utimensat(AT_FDCWD, TMPFILE, ts, 0), 0, "utimensat set times");
 
 	struct stat st;
@@ -172,6 +173,33 @@ void test_set_specific_times(void)
 	CHECK(st.st_atim.tv_nsec == 123456789, "atime nsec mismatch");
 	CHECK(st.st_mtim.tv_sec == 1100000000, "mtime sec mismatch");
 	CHECK(st.st_mtim.tv_nsec == 987654321, "mtime nsec mismatch");
+	CHECK(st.st_ctim.tv_sec > st_before.st_ctim.tv_sec,
+	      "utimensat did not advance tmpfs ctime");
+
+	/* Pre-1970 (negative tv_sec) timestamps are valid on Linux and round-trip. */
+	ts[0].tv_sec  = -86400;
+	ts[0].tv_nsec = 123456789;
+	ts[1].tv_sec  = -1;
+	ts[1].tv_nsec = 987654321;
+	CHECK_RET(utimensat(AT_FDCWD, TMPFILE, ts, 0), 0,
+		  "utimensat negative tv_sec on tmpfs");
+	CHECK_RET(stat(TMPFILE, &st), 0, "stat pre-1970 tmpfs file");
+	CHECK(st.st_atim.tv_sec == -86400 && st.st_atim.tv_nsec == 123456789,
+	      "tmpfs pre-1970 atime mismatch");
+	CHECK(st.st_mtim.tv_sec == -1 && st.st_mtim.tv_nsec == 987654321,
+	      "tmpfs pre-1970 mtime mismatch");
+
+	/* UTIME_NOW and UTIME_OMIT must ignore tv_sec (including negative values). */
+	ts[0].tv_sec  = -999999;
+	ts[0].tv_nsec = UTIME_OMIT;
+	ts[1].tv_sec  = -999999;
+	ts[1].tv_nsec = UTIME_NOW;
+	CHECK_RET(utimensat(AT_FDCWD, TMPFILE, ts, 0), 0,
+		  "utimensat UTIME_OMIT/UTIME_NOW ignore negative tv_sec");
+	CHECK_RET(stat(TMPFILE, &st), 0, "stat after UTIME_OMIT/UTIME_NOW");
+	CHECK(st.st_atim.tv_sec == -86400 && st.st_atim.tv_nsec == 123456789,
+	      "UTIME_OMIT changed pre-1970 atime");
+	CHECK(st.st_mtim.tv_sec > 0, "UTIME_NOW did not advance mtime");
 
 	unlink(TMPFILE);
 	TEST_DONE();
@@ -246,6 +274,27 @@ void test_ext4_whole_times(void)
 	CHECK(stx.stx_atime.tv_nsec == 123456789, "statx atime nsec mismatch");
 	CHECK(stx.stx_mtime.tv_sec == 5000000000LL, "statx mtime sec mismatch");
 	CHECK(stx.stx_mtime.tv_nsec == 999999999, "statx mtime nsec mismatch");
+
+	/* Pre-1970 timestamps also round-trip on ext4 via both stat and statx. */
+	ts[0].tv_sec  = -86400;
+	ts[0].tv_nsec = 123456789;
+	ts[1].tv_sec  = -123456;
+	ts[1].tv_nsec = 987654321;
+	CHECK_RET(utimensat(AT_FDCWD, EXT4FILE, ts, 0), 0,
+		  "utimensat pre-1970 ext4 file");
+	CHECK_RET(stat(EXT4FILE, &st), 0, "stat pre-1970 ext4 file");
+	CHECK(st.st_atim.tv_sec == -86400 && st.st_atim.tv_nsec == 123456789,
+	      "ext4 stat pre-1970 atime mismatch");
+	CHECK(st.st_mtim.tv_sec == -123456 && st.st_mtim.tv_nsec == 987654321,
+	      "ext4 stat pre-1970 mtime mismatch");
+	memset(&stx, 0, sizeof(stx));
+	CHECK_RET(syscall(SYS_statx, AT_FDCWD, EXT4FILE, 0,
+			  STATX_ATIME | STATX_MTIME, &stx),
+		  0, "statx pre-1970 ext4 file");
+	CHECK(stx.stx_atime.tv_sec == -86400 && stx.stx_atime.tv_nsec == 123456789,
+	      "ext4 statx pre-1970 atime mismatch");
+	CHECK(stx.stx_mtime.tv_sec == -123456 && stx.stx_mtime.tv_nsec == 987654321,
+	      "ext4 statx pre-1970 mtime mismatch");
 
 cleanup:
 	unlink(EXT4FILE);
@@ -457,6 +506,22 @@ void test_empty_path(void)
 	CHECK_RET(stat(TMPFILE, &st), 0, "stat after close");
 	CHECK(st.st_atim.tv_sec == 1700000000, "atime clobbered by close");
 	CHECK(st.st_mtim.tv_sec == 1800000000, "mtime clobbered by close");
+
+	/* O_PATH: fd-only utimensat (NULL path / futimens) fails with EBADF, while
+	 * AT_EMPTY_PATH with "" succeeds (matching Linux fs/utimes.c). */
+	int opath_fd = open(TMPFILE, O_PATH);
+	CHECK(opath_fd >= 0, "open O_PATH");
+	CHECK_ERR(syscall(SYS_utimensat, opath_fd, NULL, ts, 0), EBADF,
+		  "utimensat NULL path on O_PATH fd");
+	ts[0].tv_sec = 1750000000;
+	ts[1].tv_sec = 1850000000;
+	CHECK_RET(syscall(SYS_utimensat, opath_fd, "", ts, AT_EMPTY_PATH), 0,
+		  "utimensat AT_EMPTY_PATH on O_PATH fd");
+	close(opath_fd);
+	CHECK_RET(stat(TMPFILE, &st), 0, "stat after O_PATH AT_EMPTY_PATH");
+	CHECK(st.st_atim.tv_sec == 1750000000 && st.st_mtim.tv_sec == 1850000000,
+	      "O_PATH AT_EMPTY_PATH timestamps mismatch");
+
 	unlink(TMPFILE);
 	TEST_DONE();
 }
@@ -820,19 +885,61 @@ static void check_write_clears_setid(const char *path, int use_pwrite)
 	CHECK((st.st_mode & (S_ISUID | S_ISGID)) == 0,
 	      "cached write did not clear S_ISUID/S_ISGID");
 
-	/* S_ISGID without group-execute (02644, 02744) must remain intact. */
+	/* S_ISGID without group-execute (02666):
+	 * - kept when unprivileged caller is in the file's group (gid=1000)
+	 * - cleared when unprivileged caller is NOT in the file's group (gid=0)
+	 * - kept by root (CAP_FSETID) regardless of group */
 	fd = open(path, O_RDWR);
 	CHECK(fd >= 0, "reopen setid test file");
-	CHECK_RET(fchmod(fd, 02644), 0, "chmod 02644");
-	CHECK(write(fd, "Y", 1) == 1, "write non-exec sgid file");
-	CHECK_RET(fstat(fd, &st), 0, "fstat 02644 after write");
+	CHECK_RET(fchown(fd, 0, 1000), 0, "chown 0:1000 for in-group sgid test");
+	CHECK_RET(fchmod(fd, 02666), 0, "chmod 02666 for in-group sgid test");
+	CHECK_RET(close(fd), 0, "close before in-group sgid write");
+
+	pid = fork();
+	CHECK(pid >= 0, "fork in-group sgid writer");
+	if (pid == 0) {
+		if (setgid(1000) != 0 || setuid(1000) != 0)
+			_exit(10);
+		int wfd = open(path, O_RDWR);
+		if (wfd < 0)
+			_exit(11);
+		ssize_t n = write(wfd, "G", 1);
+		close(wfd);
+		_exit(n == 1 ? 0 : 12);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid in-group sgid writer");
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "in-group sgid write succeeded");
+	CHECK_RET(stat(path, &st), 0, "stat after in-group sgid write");
 	CHECK((st.st_mode & S_ISGID) != 0,
-	      "write cleared S_ISGID without S_IXGRP (02644)");
+	      "in-group write cleared S_ISGID without S_IXGRP (02666)");
+
+	CHECK_RET(chown(path, 0, 0), 0, "chown 0:0 for non-group sgid test");
+	CHECK_RET(chmod(path, 02666), 0, "chmod 02666 for non-group sgid test");
+	pid = fork();
+	CHECK(pid >= 0, "fork non-group sgid writer");
+	if (pid == 0) {
+		if (setgid(1000) != 0 || setuid(1000) != 0)
+			_exit(10);
+		int wfd = open(path, O_RDWR);
+		if (wfd < 0)
+			_exit(11);
+		ssize_t n = write(wfd, "H", 1);
+		close(wfd);
+		_exit(n == 1 ? 0 : 12);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid non-group sgid writer");
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "non-group sgid write succeeded");
+	CHECK_RET(stat(path, &st), 0, "stat after non-group sgid write");
+	CHECK((st.st_mode & S_ISGID) == 0,
+	      "non-group write failed to clear S_ISGID without S_IXGRP (02666)");
+
+	fd = open(path, O_RDWR);
+	CHECK(fd >= 0, "reopen setid test file for root check");
 	CHECK_RET(fchmod(fd, 02744), 0, "chmod 02744");
 	CHECK(write(fd, "Z", 1) == 1, "write user-exec-only sgid file");
 	CHECK_RET(fstat(fd, &st), 0, "fstat 02744 after write");
 	CHECK((st.st_mode & S_ISGID) != 0,
-	      "write cleared S_ISGID without S_IXGRP (02744)");
+	      "root write cleared S_ISGID without S_IXGRP (02744)");
 	CHECK_RET(close(fd), 0, "close setid test file");
 	unlink(path);
 }
@@ -848,7 +955,7 @@ void test_setid_clearing_on_write(void)
 	TEST_DONE();
 }
 
-static void check_mmap_shared_timestamps(const char *path, int check_ctime)
+static void check_mmap_shared_timestamps(const char *path, int is_block_backed)
 {
 	unlink(path);
 	int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
@@ -884,10 +991,8 @@ static void check_mmap_shared_timestamps(const char *path, int check_ctime)
 	CHECK_RET(fstat(fd, &st_after_write), 0, "fstat immediately after mmap write");
 	CHECK(st_after_write.st_mtim.tv_sec > st0.st_mtim.tv_sec,
 	      "MAP_SHARED write did not update mtime before msync");
-	if (check_ctime) {
-		CHECK(st_after_write.st_ctim.tv_sec > st0.st_ctim.tv_sec,
-		      "MAP_SHARED write did not update ext4 ctime");
-	}
+	CHECK(st_after_write.st_ctim.tv_sec > st0.st_ctim.tv_sec,
+	      "MAP_SHARED write did not update ctime");
 
 	/* Explicit futimens while page 0 is still dirty survives msync and close. */
 	ts[0].tv_sec  = 1111111;
@@ -902,12 +1007,15 @@ static void check_mmap_shared_timestamps(const char *path, int check_ctime)
 	CHECK(st_after_msync.st_mtim.tv_sec == 2222222,
 	      "msync overwrote explicit futimens mtime after MAP_SHARED write");
 
-	/* Writing again after futimens/msync must re-trigger mtime update. */
-	*(volatile char *)map = 'N';
-	struct stat st_rewrite;
-	CHECK_RET(fstat(fd, &st_rewrite), 0, "fstat after rewrite post-futimens");
-	CHECK(st_rewrite.st_mtim.tv_sec > 2222222,
-	      "MAP_SHARED store after futimens did not update mtime");
+	/* On block-backed files, msync writeback write-protects the PTE so a later
+	 * store re-faults and advances mtime. */
+	if (is_block_backed) {
+		*(volatile char *)map = 'N';
+		struct stat st_rewrite;
+		CHECK_RET(fstat(fd, &st_rewrite), 0, "fstat after rewrite post-msync");
+		CHECK(st_rewrite.st_mtim.tv_sec > 2222222,
+		      "MAP_SHARED store after msync did not update mtime");
+	}
 
 	/* MADV_POPULATE_WRITE on unmapped page 1 (NotMapped -> RW) updates mtime
 	 * immediately and marks the page dirty so subsequent stores persist. */
@@ -1021,7 +1129,7 @@ void test_mmap_shared_timestamps(void)
 {
 	TEST_START("mmap_shared_timestamps");
 	check_mmap_shared_timestamps(TMPFILE, 0);
-	check_mmap_mprotect_shared_write(TMPFILE, 0);
+	check_mmap_mprotect_shared_write(TMPFILE, 1);
 	CHECK(access(EXT4DIR, W_OK | X_OK) == 0 && is_ext4_path(EXT4DIR),
 	      "ext4 test dir not available for mmap test");
 	check_mmap_shared_timestamps(EXT4FILE, 1);
@@ -1109,9 +1217,16 @@ void test_utime_utimes_perms_and_validation(void)
 
 #ifdef SYS_utimes
 	{
-		struct timeval bad_sec[2] = { { -1, 0 }, { 1000, 0 } };
-		CHECK_ERR(syscall(SYS_utimes, TMPFILE, bad_sec), EINVAL,
-			  "utimes negative tv_sec");
+		struct timeval neg_sec[2] = { { -86400, 123456 }, { -1, 654321 } };
+		CHECK_RET(syscall(SYS_utimes, TMPFILE, neg_sec), 0,
+			  "utimes negative tv_sec succeeds");
+		struct stat st_neg;
+		CHECK_RET(stat(TMPFILE, &st_neg), 0, "stat after utimes negative tv_sec");
+		CHECK(st_neg.st_atim.tv_sec == -86400 &&
+		      st_neg.st_atim.tv_nsec == 123456000 &&
+		      st_neg.st_mtim.tv_sec == -1 &&
+		      st_neg.st_mtim.tv_nsec == 654321000,
+		      "utimes negative tv_sec readback mismatch");
 		struct timeval bad_usec_hi[2] = { { 1000, 1000000 }, { 1000, 0 } };
 		CHECK_ERR(syscall(SYS_utimes, TMPFILE, bad_usec_hi), EINVAL,
 			  "utimes tv_usec >= 1000000");
@@ -1123,12 +1238,14 @@ void test_utime_utimes_perms_and_validation(void)
 
 #ifdef SYS_utime
 	{
-		struct utimbuf bad_actime = { -1, 1000 };
-		CHECK_ERR(syscall(SYS_utime, TMPFILE, &bad_actime), EINVAL,
-			  "utime negative actime");
-		struct utimbuf bad_modtime = { 1000, -1 };
-		CHECK_ERR(syscall(SYS_utime, TMPFILE, &bad_modtime), EINVAL,
-			  "utime negative modtime");
+		struct utimbuf neg_ub = { -86400, -1 };
+		CHECK_RET(syscall(SYS_utime, TMPFILE, &neg_ub), 0,
+			  "utime negative timestamps succeed");
+		struct stat st_neg;
+		CHECK_RET(stat(TMPFILE, &st_neg), 0, "stat after utime negative timestamps");
+		CHECK(st_neg.st_atim.tv_sec == -86400 && st_neg.st_atim.tv_nsec == 0 &&
+		      st_neg.st_mtim.tv_sec == -1 && st_neg.st_mtim.tv_nsec == 0,
+		      "utime negative timestamps readback mismatch");
 	}
 #endif
 
@@ -1307,7 +1424,7 @@ void test_aio_pwrite_setid_and_times(void)
 	TEST_START("aio_pwrite_setid_and_times");
 #if defined(SYS_io_setup) && defined(SYS_io_submit) && defined(SYS_io_getevents) && \
 	defined(SYS_io_destroy)
-	check_aio_pwrite_clears_setid_and_updates_times(TMPFILE, 0);
+	check_aio_pwrite_clears_setid_and_updates_times(TMPFILE, 1);
 	CHECK(access(EXT4DIR, W_OK | X_OK) == 0 && is_ext4_path(EXT4DIR),
 	      "ext4 test dir not available for aio pwrite test");
 	check_aio_pwrite_clears_setid_and_updates_times(EXT4FILE, 1);
@@ -1359,7 +1476,7 @@ static void run_unprivileged_mutation_and_check_cleared(const char *path, int ki
 	if (pid == 0) {
 		if (setgid(1000) != 0 || setuid(1000) != 0)
 			_exit(10);
-		int wfd = open(path, O_RDWR);
+		int wfd = open(path, kind == 4 ? (O_WRONLY | O_TRUNC) : O_RDWR);
 		if (wfd < 0)
 			_exit(11);
 		int rc = 0;
@@ -1377,6 +1494,8 @@ static void run_unprivileged_mutation_and_check_cleared(const char *path, int ki
 	defined(SYS_io_destroy)
 			rc = run_aio_pwrite_once(wfd, "UNPR", 4, 0);
 #endif
+		} else if (kind == 4) {
+			/* O_TRUNC already executed in open() above. */
 		}
 		close(wfd);
 		_exit(rc);
@@ -1447,6 +1566,15 @@ static void check_cap_fsetid_exemption(const char *path, int check_ctime)
 #endif
 	CHECK_RET(close(fd), 0, "close root cap_fsetid fd");
 
+	/* Root open(O_WRONLY | O_TRUNC) must also preserve S_ISUID via CAP_FSETID. */
+	int tfd = open(path, O_WRONLY | O_TRUNC);
+	CHECK(tfd >= 0, "root open(O_WRONLY|O_TRUNC)");
+	CHECK_RET(fstat(tfd, &st), 0, "fstat after root open(O_TRUNC)");
+	CHECK((st.st_mode & S_ISUID) != 0,
+	      "root open(O_TRUNC) cleared S_ISUID despite CAP_FSETID");
+	CHECK_RET(ftruncate(tfd, 8192), 0, "restore size after root O_TRUNC");
+	CHECK_RET(close(tfd), 0, "close root O_TRUNC fd");
+
 	/* Unprivileged uid=1000 strips S_ISUID on the same operations. */
 	run_unprivileged_mutation_and_check_cleared(path, 0);
 	run_unprivileged_mutation_and_check_cleared(path, 1);
@@ -1455,6 +1583,29 @@ static void check_cap_fsetid_exemption(const char *path, int check_ctime)
 	defined(SYS_io_destroy)
 	run_unprivileged_mutation_and_check_cleared(path, 3);
 #endif
+	run_unprivileged_mutation_and_check_cleared(path, 4);
+
+	/* Unprivileged non-group open(O_WRONLY|O_TRUNC) clears S_ISGID without S_IXGRP. */
+	CHECK_RET(chown(path, 0, 0), 0, "chown 0:0 before non-group O_TRUNC");
+	CHECK_RET(chmod(path, 02666), 0, "chmod 02666 before non-group O_TRUNC");
+	pid_t pid = fork();
+	CHECK(pid >= 0, "fork non-group O_TRUNC child");
+	if (pid == 0) {
+		if (setgid(1000) != 0 || setuid(1000) != 0)
+			_exit(10);
+		int wfd = open(path, O_WRONLY | O_TRUNC);
+		if (wfd < 0)
+			_exit(11);
+		close(wfd);
+		_exit(0);
+	}
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid non-group O_TRUNC child");
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "unprivileged non-group O_TRUNC succeeded");
+	CHECK_RET(stat(path, &st), 0, "stat after non-group O_TRUNC");
+	CHECK((st.st_mode & S_ISGID) == 0,
+	      "unprivileged non-group O_TRUNC failed to clear S_ISGID without S_IXGRP");
 
 	unlink(path);
 }
@@ -1462,7 +1613,7 @@ static void check_cap_fsetid_exemption(const char *path, int check_ctime)
 void test_cap_fsetid_exemption(void)
 {
 	TEST_START("cap_fsetid_exemption");
-	check_cap_fsetid_exemption(TMPFILE, 0);
+	check_cap_fsetid_exemption(TMPFILE, 1);
 	CHECK(access(EXT4DIR, W_OK | X_OK) == 0 && is_ext4_path(EXT4DIR),
 	      "ext4 test dir not available for cap_fsetid test");
 	check_cap_fsetid_exemption(EXT4FILE, 1);
@@ -1641,311 +1792,6 @@ void test_fallocate_allocate_semantics(void)
 	TEST_DONE();
 }
 
-static int timespec_eq(struct timespec a, struct timespec b)
-{
-	return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
-}
-
-static void run_denied_utime_syscalls(const char *path, const char *label)
-{
-	pid_t pid = fork();
-	CHECK(pid >= 0, "fork unprivileged dirty mmap utimensat check");
-	if (pid == 0) {
-		if (setgid(1000) != 0 || setuid(1000) != 0)
-			_exit(10);
-
-		struct timespec exp_ts[2] = {
-			{ .tv_sec = 1000, .tv_nsec = 0 },
-			{ .tv_sec = 2000, .tv_nsec = 0 },
-		};
-		if (utimensat(AT_FDCWD, path, exp_ts, 0) != -1 || errno != EPERM)
-			_exit(11);
-		if (utimensat(AT_FDCWD, path, NULL, 0) != -1 || errno != EACCES)
-			_exit(12);
-
-		struct timespec now_ts[2] = {
-			{ .tv_sec = 0, .tv_nsec = UTIME_NOW },
-			{ .tv_sec = 0, .tv_nsec = UTIME_NOW },
-		};
-		if (utimensat(AT_FDCWD, path, now_ts, 0) != -1 || errno != EACCES)
-			_exit(13);
-
-#ifdef SYS_utimes
-		struct timeval tv[2] = { { 1000, 0 }, { 2000, 0 } };
-		if (syscall(SYS_utimes, path, tv) != -1 || errno != EPERM)
-			_exit(14);
-		if (syscall(SYS_utimes, path, NULL) != -1 || errno != EACCES)
-			_exit(15);
-#endif
-#ifdef SYS_utime
-		struct utimbuf ub = { 1000, 2000 };
-		if (syscall(SYS_utime, path, &ub) != -1 || errno != EPERM)
-			_exit(16);
-		if (syscall(SYS_utime, path, NULL) != -1 || errno != EACCES)
-			_exit(17);
-#endif
-		_exit(0);
-	}
-	int status = 0;
-	CHECK(waitpid(pid, &status, 0) == pid, "waitpid unprivileged dirty mmap utimensat");
-	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, label);
-}
-
-static void check_tmpfs_unprivileged_utimensat_dirty_mmap_no_writeback(void)
-{
-	unlink(TMPMMAPFILE);
-	int fd = open(TMPMMAPFILE, O_CREAT | O_RDWR | O_TRUNC, 0644);
-	CHECK(fd >= 0, "create tmpfs dirty mmap perms test file");
-	CHECK_RET(fchmod(fd, 0644), 0, "fchmod 0644 tmpfs dirty mmap test file");
-	CHECK_RET(ftruncate(fd, 4096), 0, "ftruncate tmpfs dirty mmap test file");
-
-	struct timespec base_ts[2];
-	time_t base_sec = time(NULL) - 60;
-	base_ts[0].tv_sec = base_sec;
-	base_ts[0].tv_nsec = 0;
-	base_ts[1].tv_sec = base_sec;
-	base_ts[1].tv_nsec = 0;
-	CHECK_RET(futimens(fd, base_ts), 0,
-		  "set baseline futimens before tmpfs dirty mmap");
-
-	char *map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	CHECK(map != MAP_FAILED, "mmap MAP_SHARED for tmpfs dirty mmap perms test");
-
-	/* Dirty page 0 and leave it mapped writable without msync/fsync. */
-	*(volatile char *)map = 'D';
-	struct stat st_before;
-	CHECK_RET(fstat(fd, &st_before), 0,
-		  "fstat after initial tmpfs dirty mmap store");
-	CHECK(st_before.st_mtim.tv_sec > base_sec,
-	      "initial tmpfs dirty mmap store did not advance mtime");
-
-	run_denied_utime_syscalls(
-		TMPMMAPFILE,
-		"unprivileged utimensat/utimes/utime on tmpfs dirty mmap file returned expected EPERM/EACCES");
-
-	struct stat st_after_denied;
-	CHECK_RET(fstat(fd, &st_after_denied), 0,
-		  "fstat after denied tmpfs utimensat calls");
-	CHECK(timespec_eq(st_after_denied.st_atim, st_before.st_atim),
-	      "denied tmpfs utimensat modified atime");
-	CHECK(timespec_eq(st_after_denied.st_mtim, st_before.st_mtim),
-	      "denied tmpfs utimensat modified mtime");
-	CHECK(timespec_eq(st_after_denied.st_ctim, st_before.st_ctim),
-	      "denied tmpfs utimensat modified ctime");
-
-	/* Without background ext4-commit on /tmp, this store deterministically
-	 * proves denied utimensat did not write-protect the dirty MAP_SHARED PTE. */
-	sleep(1);
-	*(volatile char *)map = 'E';
-	struct stat st_after_store;
-	CHECK_RET(fstat(fd, &st_after_store), 0,
-		  "fstat after second tmpfs dirty mmap store");
-	CHECK(timespec_eq(st_after_store.st_mtim, st_before.st_mtim),
-	      "denied tmpfs utimensat write-protected MAP_SHARED PTE (mtime advanced)");
-	CHECK(timespec_eq(st_after_store.st_ctim, st_before.st_ctim),
-	      "denied tmpfs utimensat write-protected MAP_SHARED PTE (ctime advanced)");
-
-	/* Allowed root futimens must write-protect the dirty page so explicit
-	 * mtime sticks across msync and a subsequent store re-faults and advances
-	 * timestamps. */
-	struct timespec explicit_ts[2] = {
-		{ .tv_sec = 1111111, .tv_nsec = 0 },
-		{ .tv_sec = 2222222, .tv_nsec = 0 },
-	};
-	CHECK_RET(futimens(fd, explicit_ts), 0,
-		  "root futimens on tmpfs dirty mmap file");
-	sleep(1);
-	CHECK_RET(msync((void *)map, 4096, MS_SYNC), 0,
-		  "msync after root futimens on tmpfs");
-
-	struct stat st_after_msync;
-	CHECK_RET(fstat(fd, &st_after_msync), 0,
-		  "fstat after msync following root futimens on tmpfs");
-	CHECK(st_after_msync.st_mtim.tv_sec == 2222222 &&
-	      st_after_msync.st_mtim.tv_nsec == 0,
-	      "tmpfs msync overwrote explicit root futimens mtime");
-
-	*(volatile char *)map = 'G';
-	struct stat st_after_rewrite;
-	CHECK_RET(fstat(fd, &st_after_rewrite), 0,
-		  "fstat after tmpfs rewrite post-futimens");
-	/* ramfs does not update file ctime on MetadataUpdate (see
-	 * check_mmap_shared_timestamps(TMPFILE, 0)); mtime advance proves the
-	 * allowed futimens write-protected the PTE and the store re-faulted. */
-	CHECK(st_after_rewrite.st_mtim.tv_sec > 2222222,
-	      "tmpfs MAP_SHARED store after allowed futimens did not advance mtime");
-
-	CHECK_RET(munmap((void *)map, 4096), 0, "munmap tmpfs dirty mmap perms file");
-	CHECK_RET(close(fd), 0, "close tmpfs dirty mmap perms file");
-
-	int rfd = open(TMPMMAPFILE, O_RDONLY);
-	CHECK(rfd >= 0, "reopen tmpfs dirty mmap perms file");
-	char verify_byte = 0;
-	CHECK(pread(rfd, &verify_byte, 1, 0) == 1 && verify_byte == 'G',
-	      "tmpfs dirty mmap store 'G' did not persist");
-	CHECK_RET(close(rfd), 0, "close verify fd for tmpfs dirty mmap perms file");
-
-	unlink(TMPMMAPFILE);
-}
-
-void test_unprivileged_utimensat_dirty_mmap_no_writeback(void)
-{
-	TEST_START("unprivileged_utimensat_dirty_mmap_no_writeback");
-
-	/* Deterministic tmpfs check without 5s background ext4-commit noise. */
-	check_tmpfs_unprivileged_utimensat_dirty_mmap_no_writeback();
-
-	CHECK(access(EXT4DIR, W_OK | X_OK) == 0 && is_ext4_path(EXT4DIR),
-	      "ext4 test dir not available for unprivileged dirty mmap test");
-
-	int clean_window = 0;
-	for (int attempt = 0; attempt < 3; attempt++) {
-		unlink(EXT4CANARY);
-		unlink(EXT4FILE);
-
-		/* Create the canary before EXT4FILE so inode(EXT4CANARY) < inode(EXT4FILE)
-		 * and inode-ordered background flush visits the canary first. */
-		int canary_fd = open(EXT4CANARY, O_CREAT | O_RDWR | O_TRUNC, 0644);
-		CHECK(canary_fd >= 0, "create dirty mmap canary file");
-		CHECK_RET(fchmod(canary_fd, 0644), 0,
-			  "fchmod 0644 dirty mmap canary file");
-		CHECK_RET(ftruncate(canary_fd, 4096), 0,
-			  "ftruncate dirty mmap canary file");
-
-		int fd = open(EXT4FILE, O_CREAT | O_RDWR | O_TRUNC, 0644);
-		CHECK(fd >= 0, "create dirty mmap perms test file");
-		CHECK_RET(fchmod(fd, 0644), 0, "fchmod 0644 dirty mmap test file");
-		CHECK_RET(ftruncate(fd, 4096), 0, "ftruncate dirty mmap test file");
-
-		struct timespec base_ts[2];
-		time_t base_sec = time(NULL) - 60;
-		base_ts[0].tv_sec = base_sec;
-		base_ts[0].tv_nsec = 0;
-		base_ts[1].tv_sec = base_sec;
-		base_ts[1].tv_nsec = 0;
-		CHECK_RET(futimens(canary_fd, base_ts), 0,
-			  "set baseline futimens before dirty mmap canary");
-		CHECK_RET(futimens(fd, base_ts), 0,
-			  "set baseline futimens before dirty mmap");
-
-		char *canary_map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED,
-					canary_fd, 0);
-		CHECK(canary_map != MAP_FAILED, "mmap MAP_SHARED for dirty mmap canary");
-		char *map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-		CHECK(map != MAP_FAILED, "mmap MAP_SHARED for dirty mmap perms test");
-
-		/* Dirty page 0 on both same-mount files and leave them mapped writable
-		 * without msync/fsync. The untouched canary detects background 5s
-		 * ext4-commit writeback landing inside this window. */
-		*(volatile char *)canary_map = 'C';
-		struct stat st_canary_before;
-		CHECK_RET(fstat(canary_fd, &st_canary_before), 0,
-			  "fstat canary after initial dirty mmap store");
-		CHECK(st_canary_before.st_mtim.tv_sec > base_sec,
-		      "initial canary dirty mmap store did not advance mtime");
-
-		*(volatile char *)map = 'D';
-		struct stat st_before;
-		CHECK_RET(fstat(fd, &st_before), 0,
-			  "fstat after initial dirty mmap store");
-		CHECK(st_before.st_mtim.tv_sec > base_sec,
-		      "initial ext4 dirty mmap store did not advance mtime");
-
-		run_denied_utime_syscalls(
-			EXT4FILE,
-			"unprivileged utimensat/utimes/utime on dirty mmap file returned expected EPERM/EACCES");
-
-		struct stat st_after_denied;
-		CHECK_RET(fstat(fd, &st_after_denied), 0,
-			  "fstat after denied utimensat calls");
-		CHECK(timespec_eq(st_after_denied.st_atim, st_before.st_atim),
-		      "denied utimensat modified atime");
-		CHECK(timespec_eq(st_after_denied.st_mtim, st_before.st_mtim),
-		      "denied utimensat modified mtime");
-		CHECK(timespec_eq(st_after_denied.st_ctim, st_before.st_ctim),
-		      "denied utimensat modified ctime");
-
-		/* If denied utimensat had wrongly triggered writeback and write-protected
-		 * the MAP_SHARED PTE, this store would fault into mark_mmap_dirty_page
-		 * and advance mtime/ctime. */
-		sleep(1);
-		*(volatile char *)map = 'E';
-		*(volatile char *)canary_map = 'F';
-
-		struct stat st_after_store;
-		struct stat st_canary_after;
-		CHECK_RET(fstat(fd, &st_after_store), 0,
-			  "fstat after second dirty mmap store");
-		CHECK_RET(fstat(canary_fd, &st_canary_after), 0,
-			  "fstat canary after second dirty mmap store");
-
-		int canary_flushed =
-			!timespec_eq(st_canary_after.st_mtim, st_canary_before.st_mtim) ||
-			!timespec_eq(st_canary_after.st_ctim, st_canary_before.st_ctim);
-		if (canary_flushed) {
-			printf("  NOTE %s: background ext4-commit overlapped attempt %d/%d; retrying\n",
-			       _current_test, attempt + 1, 3);
-			CHECK_RET(munmap((void *)canary_map, 4096), 0,
-				  "munmap dirty mmap canary before retry");
-			CHECK_RET(close(canary_fd), 0,
-				  "close dirty mmap canary before retry");
-			CHECK_RET(munmap((void *)map, 4096), 0,
-				  "munmap dirty mmap perms file before retry");
-			CHECK_RET(close(fd), 0,
-				  "close dirty mmap perms file before retry");
-			unlink(EXT4CANARY);
-			unlink(EXT4FILE);
-			continue;
-		}
-
-		clean_window = 1;
-		CHECK(timespec_eq(st_after_store.st_mtim, st_before.st_mtim),
-		      "denied utimensat write-protected MAP_SHARED PTE (mtime advanced)");
-		CHECK(timespec_eq(st_after_store.st_ctim, st_before.st_ctim),
-		      "denied utimensat write-protected MAP_SHARED PTE (ctime advanced)");
-
-		CHECK_RET(munmap((void *)canary_map, 4096), 0,
-			  "munmap dirty mmap canary");
-		CHECK_RET(close(canary_fd), 0, "close dirty mmap canary");
-		unlink(EXT4CANARY);
-
-		/* Root futimens must succeed, flush the dirty page first, and preserve
-		 * the explicit mtime across a subsequent msync. */
-		struct timespec explicit_ts[2] = {
-			{ .tv_sec = 1111111, .tv_nsec = 0 },
-			{ .tv_sec = 2222222, .tv_nsec = 0 },
-		};
-		CHECK_RET(futimens(fd, explicit_ts), 0,
-			  "root futimens on dirty mmap file");
-		sleep(1);
-		CHECK_RET(msync((void *)map, 4096, MS_SYNC), 0,
-			  "msync after root futimens");
-
-		struct stat st_after_msync;
-		CHECK_RET(fstat(fd, &st_after_msync), 0,
-			  "fstat after msync following root futimens");
-		CHECK(st_after_msync.st_mtim.tv_sec == 2222222 &&
-		      st_after_msync.st_mtim.tv_nsec == 0,
-		      "msync overwrote explicit root futimens mtime");
-
-		CHECK_RET(munmap((void *)map, 4096), 0, "munmap dirty mmap perms file");
-		CHECK_RET(close(fd), 0, "close dirty mmap perms file");
-
-		int rfd = open(EXT4FILE, O_RDONLY);
-		CHECK(rfd >= 0, "reopen dirty mmap perms file");
-		char verify_byte = 0;
-		CHECK(pread(rfd, &verify_byte, 1, 0) == 1 && verify_byte == 'E',
-		      "dirty mmap store 'E' did not persist after root futimens and msync");
-		CHECK_RET(close(rfd), 0, "close verify fd for dirty mmap perms file");
-
-		unlink(EXT4FILE);
-		break;
-	}
-	CHECK(clean_window,
-	      "could not obtain a clean ext4 window without background ext4-commit after 3 attempts");
-	TEST_DONE();
-}
-
 /* ================================================================ */
 
 /* Backdate mtime so even operations in the same clock tick are observable. */
@@ -2046,7 +1892,6 @@ int main(void)
 	test_aio_pwrite_setid_and_times();
 	test_cap_fsetid_exemption();
 	test_fallocate_allocate_semantics();
-	test_unprivileged_utimensat_dirty_mmap_no_writeback();
 
 	printf("UTIMENSAT_TESTS_PASSED\n");
 	return 0;

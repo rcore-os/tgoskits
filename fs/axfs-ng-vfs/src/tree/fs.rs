@@ -1,14 +1,14 @@
 use alloc::{string::String, sync::Arc};
-use core::{any::Any, time::Duration};
+use core::any::Any;
 
 use ax_sync::RawSpinLock;
 use slab::Slab;
 
 use super::DirMaker;
 use crate::{
-    DeviceId, DirEntry, DirNode, Filesystem, FilesystemMountLease, FilesystemOps, Metadata,
-    MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, StatFs, VfsDomain, VfsResult,
-    WeakDirEntry, path::MAX_NAME_LEN,
+    DeviceId, DirEntry, DirNode, FileTime, Filesystem, FilesystemMountLease, FilesystemOps,
+    Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, StatFs, VfsDomain,
+    VfsResult, WeakDirEntry, path::MAX_NAME_LEN,
 };
 
 /// Returns a dummy filesystem statistics.
@@ -152,9 +152,9 @@ impl SimpleFsNode {
             block_size: 0,
             blocks: 0,
             rdev: DeviceId::default(),
-            atime: Duration::default(),
-            mtime: Duration::default(),
-            ctime: Duration::default(),
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
         };
         Self {
             fs,
@@ -209,6 +209,9 @@ impl NodeOps for SimpleFsNode {
         }
         if let Some(mtime) = update.mtime {
             metadata.mtime = mtime;
+        }
+        if let Some(ctime) = update.ctime {
+            metadata.ctime = ctime;
         }
         Ok(())
     }

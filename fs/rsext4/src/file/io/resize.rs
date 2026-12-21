@@ -27,7 +27,7 @@ pub struct InodeResize {
     target_size: u64,
     original_size: Option<u64>,
     complete: bool,
-    clear_setid: bool,
+    timestamps: crate::file::WriteTimestampPolicy,
 }
 
 impl InodeResize {
@@ -42,13 +42,14 @@ impl InodeResize {
             target_size,
             original_size: None,
             complete: false,
-            clear_setid: true,
+            timestamps: crate::file::WriteTimestampPolicy::UpdateWriteAccess,
         }
     }
 
-    /// Controls whether this resize clears `S_ISUID` and executable `S_ISGID`.
-    pub const fn with_clear_setid(mut self, clear_setid: bool) -> Self {
-        self.clear_setid = clear_setid;
+    /// Preserves logical inode timestamps and set-id bits during this resize
+    /// when the embedding VFS manages logical metadata updates separately.
+    pub const fn without_timestamps(mut self) -> Self {
+        self.timestamps = crate::file::WriteTimestampPolicy::Preserve;
         self
     }
 
@@ -74,13 +75,13 @@ impl InodeResize {
                 self.inode,
                 self.target_size,
                 TruncatePurpose::OrphanRecovery,
-                self.clear_setid,
+                self.timestamps,
             )?;
             if fs.orphan_contains(device, self.inode)? {
                 finish_orphaned_truncate(device, fs, self.inode)?;
             }
         } else {
-            truncate_inode_with_privs(device, fs, self.inode, self.target_size, self.clear_setid)?;
+            truncate_inode_with_policy(device, fs, self.inode, self.target_size, self.timestamps)?;
         }
         self.complete = true;
         Ok(())
@@ -99,15 +100,21 @@ pub fn truncate_inode<B: BlockIo>(
     inode_num: InodeNumber,
     truncate_size: u64,
 ) -> Ext4Result<()> {
-    truncate_inode_with_privs(device, fs, inode_num, truncate_size, true)
+    truncate_inode_with_policy(
+        device,
+        fs,
+        inode_num,
+        truncate_size,
+        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
+    )
 }
 
-pub(crate) fn truncate_inode_with_privs<B: BlockIo>(
+pub(crate) fn truncate_inode_with_policy<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
     inode_num: InodeNumber,
     truncate_size: u64,
-    clear_setid: bool,
+    timestamps: crate::file::WriteTimestampPolicy,
 ) -> Ext4Result<()> {
     // Size equality alone is not completion: finish an earlier shrink before
     // interpreting another resize.
@@ -118,7 +125,7 @@ pub(crate) fn truncate_inode_with_privs<B: BlockIo>(
         inode_num,
         truncate_size,
         TruncatePurpose::UserResize,
-        clear_setid,
+        timestamps,
     )
 }
 
@@ -152,7 +159,7 @@ pub(crate) fn finish_pending_truncate<B: BlockIo>(
         inode_num,
         size,
         TruncatePurpose::OrphanRecovery,
-        false,
+        crate::file::WriteTimestampPolicy::Preserve,
     )?;
     finish_orphaned_truncate(device, fs, inode_num)
 }
@@ -169,7 +176,7 @@ pub(crate) fn recover_linked_truncate_inode<B: BlockIo>(
         inode_num,
         truncate_size,
         TruncatePurpose::OrphanRecovery,
-        false,
+        crate::file::WriteTimestampPolicy::Preserve,
     )?;
     finish_orphaned_truncate(device, fs, inode_num)
 }
@@ -179,7 +186,14 @@ pub(crate) fn truncate_inode_for_reap<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     inode_num: InodeNumber,
 ) -> Ext4Result<()> {
-    truncate_inode_mapping(device, fs, inode_num, 0, TruncatePurpose::FinalReap, true)
+    truncate_inode_mapping(
+        device,
+        fs,
+        inode_num,
+        0,
+        TruncatePurpose::FinalReap,
+        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -205,9 +219,9 @@ fn truncate_inode_mapping<B: BlockIo>(
     inode_num: InodeNumber,
     truncate_size: u64,
     purpose: TruncatePurpose,
-    clear_setid: bool,
+    timestamps: crate::file::WriteTimestampPolicy,
 ) -> Ext4Result<()> {
-    let truncate_update = Ext4InodeMetadataUpdate::truncate_access().with_clear_privs(clear_setid);
+    let truncate_update = timestamps.into_truncate_update();
     let mut inode = fs.get_inode_by_num(device, inode_num)?;
 
     if inode.is_symlink() && !purpose.accepts_non_file() {

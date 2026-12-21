@@ -534,7 +534,6 @@ pub(super) struct FaultMaterialization {
     satisfied_pages: usize,
     owner: Option<PreparedPteOwner>,
     pte_flags: Option<MappingFlags>,
-    protect_epoch: Option<u64>,
 }
 
 impl FaultMaterialization {
@@ -543,7 +542,6 @@ impl FaultMaterialization {
             satisfied_pages: 0,
             owner: None,
             pte_flags: None,
-            protect_epoch: None,
         }
     }
 
@@ -552,7 +550,6 @@ impl FaultMaterialization {
             satisfied_pages,
             owner: None,
             pte_flags: None,
-            protect_epoch: None,
         }
     }
 
@@ -565,13 +562,7 @@ impl FaultMaterialization {
             satisfied_pages,
             owner: Some(owner),
             pte_flags: Some(pte_flags),
-            protect_epoch: None,
         }
-    }
-
-    pub(super) const fn with_protect_epoch(mut self, protect_epoch: u64) -> Self {
-        self.protect_epoch = Some(protect_epoch);
-        self
     }
 
     pub(super) const fn satisfied_pages(&self) -> usize {
@@ -584,10 +575,6 @@ impl FaultMaterialization {
 
     pub(super) const fn pte_flags(&self) -> Option<MappingFlags> {
         self.pte_flags
-    }
-
-    pub(super) const fn protect_epoch(&self) -> Option<u64> {
-        self.protect_epoch
     }
 
     fn into_owner(self) -> Option<PreparedPteOwner> {
@@ -1325,17 +1312,11 @@ impl MappingOperation {
     /// Provider completion and cleanup must happen after this callback returns.
     pub(super) fn with_current_page_backing<T, E>(
         &self,
-        va: VirtAddr,
-        desired_flags: MappingFlags,
-        protect_epoch: Option<u64>,
         page: &super::objects::PageObject,
         publish: impl FnOnce() -> Result<T, E>,
     ) -> Result<Option<T>, E> {
         match &self.kind {
             MappingOperationKind::Cow(cow) => cow.with_current_page_backing(page, publish),
-            MappingOperationKind::File(file) => {
-                file.with_current_page_backing(va, desired_flags, protect_epoch, publish)
-            }
             _ => publish().map(Some),
         }
     }

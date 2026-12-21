@@ -204,9 +204,9 @@ impl SimpleFile {
         mode: NodePermission,
         uid: u32,
         gid: u32,
-        atime: core::time::Duration,
-        mtime: core::time::Duration,
-        ctime: core::time::Duration,
+        atime: crate::FileTime,
+        mtime: crate::FileTime,
+        ctime: crate::FileTime,
     ) {
         let mut metadata = self.node.metadata.lock_irqsave();
         metadata.mode = mode;

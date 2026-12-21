@@ -26,9 +26,10 @@ use core::{
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,
-    FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps, Metadata, MetadataUpdate,
-    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs, SymlinkOps,
-    TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    FileRangeOperation, FileTime, Filesystem, FilesystemMountLease, FilesystemOps, Metadata,
+    MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps,
+    StatFs, SymlinkOps, TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps,
+    XattrSetMode,
 };
 use hashbrown::HashMap;
 use slab::Slab;
@@ -276,9 +277,14 @@ impl MemoryFs {
         self.inodes.lock_irqsave()[ino as usize - 1].clone()
     }
 
+    fn current_file_time(&self) -> Option<FileTime> {
+        self.wall_time
+            .map(|clock| FileTime::from_duration_saturating(clock()))
+    }
+
     fn record_inode_change(&self, metadata: &mut Metadata) {
-        if let Some(clock) = self.wall_time {
-            metadata.ctime = clock();
+        if let Some(now) = self.current_file_time() {
+            metadata.ctime = now;
         }
     }
 
@@ -518,7 +524,7 @@ impl Inode {
             }
             _ => NodeContent::Special,
         };
-        let now = fs.wall_time.map_or(Duration::ZERO, |clock| clock());
+        let now = fs.current_file_time().unwrap_or(FileTime::ZERO);
         let mut inodes = fs.inodes.lock_irqsave();
         let entry = inodes.vacant_entry();
         let ino = entry.key() as u64 + 1;
@@ -829,8 +835,12 @@ impl NodeOps for MemoryNode {
         if let Some(mtime) = update.mtime {
             metadata.mtime = mtime;
         }
-        // Time-only updates may be implicit atime writeback after a read.
-        if update.mode.is_some() || update.owner.is_some() {
+        if let Some(ctime) = update.ctime {
+            metadata.ctime = ctime;
+        } else if update.mode.is_some() || update.owner.is_some() {
+            // Preserve #3401 behavior for direct backend mode/owner updates that
+            // omit an explicit ctime, without overwriting explicit ctime commits
+            // or stamping implicit atime-only updates.
             self.fs.record_inode_change(&mut metadata);
         }
         Ok(())
@@ -879,10 +889,6 @@ impl RegularFileOps for MemoryNode {
         self.inode.storage()?.write(self.file_node()?, buf, offset)
     }
 
-    fn write_without_timestamps(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        self.write_at(buf, offset)
-    }
-
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         self.inode.storage()?.append(self.file_node()?, buf)
     }
@@ -893,14 +899,10 @@ impl RegularFileOps for MemoryNode {
 
     fn validate_range_operation(
         &self,
-        offset: u64,
-        len: u64,
+        _offset: u64,
+        _len: u64,
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
-        if len == 0 {
-            return Err(VfsError::InvalidInput);
-        }
-        offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
         if matches!(
             operation,
             FileRangeOperation::Allocate(axfs_ng_vfs::PreallocationMode::ExtendSize)

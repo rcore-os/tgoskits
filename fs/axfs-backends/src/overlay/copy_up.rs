@@ -418,7 +418,7 @@ fn copy_contents(
                 offset = offset.checked_add(n as u64).ok_or(VfsError::InvalidData)?;
             }
         }
-        writer.set_len(read.len()?)?;
+        writer.backend()?.set_len(read.len()?)?;
     }
     copy_xattrs(lower, &dst)?;
     let meta = lower.metadata()?;
@@ -427,6 +427,7 @@ fn copy_contents(
         owner: Some((meta.uid, meta.gid)),
         atime: Some(meta.atime),
         mtime: Some(meta.mtime),
+        ctime: Some(meta.ctime),
     })
 }
 

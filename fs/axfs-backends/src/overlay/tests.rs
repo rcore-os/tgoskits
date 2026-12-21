@@ -1203,15 +1203,17 @@ fn borrowed_path_mount_admits_selected_parents_and_atomic_whiteout_replacement()
         .update_metadata(MetadataUpdate {
             mode: Some(NodePermission::from_bits_truncate(0o750)),
             owner: Some((11, 12)),
-            atime: Some(core::time::Duration::from_secs(13)),
-            mtime: Some(core::time::Duration::from_secs(14)),
+            atime: Some(axfs_ng_vfs::FileTime::from_secs(13)),
+            mtime: Some(axfs_ng_vfs::FileTime::from_secs(14)),
+            ctime: None,
         })
         .unwrap();
     deep.update_metadata(MetadataUpdate {
         mode: Some(NodePermission::from_bits_truncate(0o711)),
         owner: Some((21, 22)),
-        atime: Some(core::time::Duration::from_secs(23)),
-        mtime: Some(core::time::Duration::from_secs(24)),
+        atime: Some(axfs_ng_vfs::FileTime::from_secs(23)),
+        mtime: Some(axfs_ng_vfs::FileTime::from_secs(24)),
+        ctime: None,
     })
     .unwrap();
     deep.set_xattr(
@@ -1631,6 +1633,22 @@ fn overlay_set_len_operate_range_and_o_trunc_clear_setid() {
 
         assert_eq!(loc.metadata().unwrap().mode.bits(), setid.bits());
 
+        // Unsupported range operation on a lower-only overlay file must fail
+        // before stripping set-id bits or altering mtime/ctime.
+        let before_unsupported = loc.metadata().unwrap();
+        assert_eq!(
+            open_write(loc.clone()).unwrap().operate_range(
+                0,
+                512,
+                FileRangeOperation::Allocate(axfs_ng_vfs::PreallocationMode::KeepSize),
+            ),
+            Err(VfsError::OperationNotSupported)
+        );
+        let after_unsupported = loc.metadata().unwrap();
+        assert_eq!(after_unsupported.mode.bits(), setid.bits());
+        assert_eq!(after_unsupported.mtime, before_unsupported.mtime);
+        assert_eq!(after_unsupported.ctime, before_unsupported.ctime);
+
         // set_len must route through upper File::set_len and clear set-id.
         open_write(loc.clone()).unwrap().set_len(2048).unwrap();
         assert_eq!(loc.metadata().unwrap().mode.bits(), cleared);
@@ -1823,9 +1841,8 @@ fn overlay_concurrent_o_append_is_atomic_across_independent_opens() {
 
 #[test]
 fn overlay_stale_lower_handle_touches_upper_atime_after_copy_up() {
-    use core::time::Duration;
-
     use ax_fs_ng::os::memory::test_support::with_test_page_provider;
+    use axfs_ng_vfs::FileTime;
 
     with_test_page_provider(true, |_| {
         let domain = VfsDomain::new();
@@ -1849,7 +1866,7 @@ fn overlay_stale_lower_handle_touches_upper_atime_after_copy_up() {
             .unwrap()
             .write_at(b"lower-data", 0)
             .unwrap();
-        let initial_atime = Duration::from_secs(1_111_000_000);
+        let initial_atime = FileTime::from_secs(1_111_000_000);
         lower_file
             .update_metadata(MetadataUpdate {
                 atime: Some(initial_atime),
@@ -1883,7 +1900,7 @@ fn overlay_stale_lower_handle_touches_upper_atime_after_copy_up() {
 
         // Touching atime before copy-up must neither copy up nor modify lower.
         stale_handle
-            .touch_atime(Duration::from_secs(1_222_000_000))
+            .touch_atime(FileTime::from_secs(1_222_000_000))
             .unwrap();
         assert!(upper_dir.lookup_no_follow("target").is_err());
         assert_eq!(lower_file.metadata().unwrap().atime, initial_atime);
@@ -1897,7 +1914,7 @@ fn overlay_stale_lower_handle_touches_upper_atime_after_copy_up() {
         let upper_file = upper_dir.lookup_no_follow("target").unwrap();
 
         // The original pre-copy-up handle must dynamically locate and update upper's atime.
-        let new_atime = Duration::from_secs(1_700_000_000);
+        let new_atime = FileTime::from_secs(1_700_000_000);
         stale_handle.touch_atime(new_atime).unwrap();
         assert_eq!(upper_file.metadata().unwrap().atime, new_atime);
         assert_eq!(stale_handle.metadata().unwrap().atime, new_atime);
@@ -2078,296 +2095,5 @@ fn overlay_independent_lookups_share_inode_lock_and_serialize_metadata_rmw() {
                 "round {round} lost sticky bit to stale RMW overwrite"
             );
         }
-    });
-}
-
-#[cfg(feature = "ext4")]
-#[test]
-fn overlay_writeback_location_flushes_ext4_upper_dirty_pages() {
-    use std::sync::Mutex as StdMutex;
-
-    use ax_block::{BlockDevice, BlockError, BlockResult, block::BlockRegion};
-    use ax_fs_ng::{file::CachedFile, os::memory::test_support::with_test_page_provider};
-    use rsext4::{
-        BlockIo, Clock, DeviceCapabilities, DeviceGeometry, Ext4Timestamp, MkfsOptions, SectorId,
-        WriteFlags,
-        error::{Ext4Error, Ext4Result},
-    };
-
-    const DEVICE_BYTES: usize = 64 * 1024 * 1024;
-    const SECTOR_BYTES: usize = 512;
-
-    #[derive(Clone)]
-    struct MemDisk {
-        storage: Arc<StdMutex<Vec<u8>>>,
-    }
-
-    impl BlockDevice for MemDisk {
-        fn fork_io(&self) -> BlockResult<Box<dyn BlockDevice>> {
-            Ok(Box::new(self.clone()))
-        }
-
-        fn name(&self) -> &str {
-            "overlay-ext4-upper-test"
-        }
-
-        fn num_blocks(&self) -> u64 {
-            (self.storage.lock().unwrap().len() / SECTOR_BYTES) as u64
-        }
-
-        fn block_size(&self) -> usize {
-            SECTOR_BYTES
-        }
-
-        fn physical_block_size(&self) -> usize {
-            SECTOR_BYTES
-        }
-
-        fn is_read_only(&self) -> bool {
-            false
-        }
-
-        fn supports_flush(&self) -> bool {
-            true
-        }
-
-        fn supports_fua(&self) -> bool {
-            false
-        }
-
-        fn read_block(&mut self, block_id: u64, buf: &mut [u8]) -> BlockResult {
-            let start = usize::try_from(block_id)
-                .map_err(|_| BlockError::InvalidRequest)?
-                .checked_mul(SECTOR_BYTES)
-                .ok_or(BlockError::InvalidRequest)?;
-            let end = start
-                .checked_add(buf.len())
-                .ok_or(BlockError::InvalidRequest)?;
-            let storage = self.storage.lock().unwrap();
-            let src = storage.get(start..end).ok_or(BlockError::InvalidRequest)?;
-            buf.copy_from_slice(src);
-            Ok(())
-        }
-
-        fn write_block(&mut self, block_id: u64, buf: &[u8]) -> BlockResult {
-            let start = usize::try_from(block_id)
-                .map_err(|_| BlockError::InvalidRequest)?
-                .checked_mul(SECTOR_BYTES)
-                .ok_or(BlockError::InvalidRequest)?;
-            let end = start
-                .checked_add(buf.len())
-                .ok_or(BlockError::InvalidRequest)?;
-            let mut storage = self.storage.lock().unwrap();
-            let dst = storage
-                .get_mut(start..end)
-                .ok_or(BlockError::InvalidRequest)?;
-            dst.copy_from_slice(buf);
-            Ok(())
-        }
-
-        fn write_block_fua(&mut self, _block_id: u64, _buf: &[u8]) -> BlockResult {
-            Err(BlockError::Unsupported)
-        }
-
-        fn flush(&mut self) -> BlockResult {
-            Ok(())
-        }
-    }
-
-    impl BlockIo for MemDisk {
-        fn write(&mut self, buffer: &[u8], sector: SectorId, count: u32) -> Ext4Result<()> {
-            let len = SECTOR_BYTES
-                .checked_mul(count as usize)
-                .ok_or_else(Ext4Error::overflow)?;
-            self.write_block(sector.raw(), &buffer[..len])
-                .map_err(|_| Ext4Error::io())
-        }
-
-        fn read(&mut self, buffer: &mut [u8], sector: SectorId, count: u32) -> Ext4Result<()> {
-            let len = SECTOR_BYTES
-                .checked_mul(count as usize)
-                .ok_or_else(Ext4Error::overflow)?;
-            self.read_block(sector.raw(), &mut buffer[..len])
-                .map_err(|_| Ext4Error::io())
-        }
-
-        fn write_with_flags(
-            &mut self,
-            buffer: &[u8],
-            sector: SectorId,
-            count: u32,
-            _flags: WriteFlags,
-        ) -> Ext4Result<()> {
-            self.write(buffer, sector, count)
-        }
-
-        fn geometry(&self) -> DeviceGeometry {
-            DeviceGeometry::new(SECTOR_BYTES as u32, self.num_blocks())
-                .with_physical_block_size(SECTOR_BYTES as u32)
-        }
-
-        fn capabilities(&self) -> DeviceCapabilities {
-            DeviceCapabilities {
-                read_only: false,
-                flush: true,
-                barrier: true,
-                fua: false,
-                ..DeviceCapabilities::default()
-            }
-        }
-
-        fn flush(&mut self) -> Ext4Result<()> {
-            Ok(())
-        }
-
-        fn barrier(&mut self) -> Ext4Result<()> {
-            Ok(())
-        }
-    }
-
-    struct FixedClock;
-
-    impl Clock for FixedClock {
-        fn now(&self) -> Ext4Result<Ext4Timestamp> {
-            Ok(Ext4Timestamp::new(1_700_000_000, 0))
-        }
-    }
-
-    with_test_page_provider(true, |_| {
-        let storage = Arc::new(StdMutex::new(alloc::vec![0u8; DEVICE_BYTES]));
-        let blocks = (DEVICE_BYTES / SECTOR_BYTES) as u64;
-        rsext4::format(
-            MemDisk {
-                storage: Arc::clone(&storage),
-            },
-            FixedClock,
-            MkfsOptions::default(),
-        )
-        .expect("format ext4 upper image");
-
-        let upper_fs = crate::ext4::mount_test_volume(
-            Box::new(MemDisk {
-                storage: Arc::clone(&storage),
-            }),
-            BlockRegion::from_num_blocks(blocks),
-            false,
-            None,
-        )
-        .expect("mount ext4 upper volume");
-        let upper_mount = Mountpoint::new_root(&upper_fs).root_location();
-        let upper_dir = upper_mount
-            .create("upper", CreateSpec::Directory, ATTR)
-            .unwrap();
-        let work_dir = upper_mount
-            .create("work", CreateSpec::Directory, ATTR)
-            .unwrap();
-
-        let lower_fs = crate::memory::ramfs();
-        let lower_root = Mountpoint::new_root(&lower_fs).root_location();
-        let lower_file = lower_root
-            .create(
-                "target",
-                CreateSpec::Regular,
-                CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
-            )
-            .unwrap();
-        lower_file
-            .entry()
-            .as_file()
-            .unwrap()
-            .write_at(b"lower-init!", 0)
-            .unwrap();
-
-        let overlay_fs = new_overlayfs(
-            ax_fs_ng::filesystem_domain(),
-            OverlayOptions {
-                lower_dirs: alloc::vec![lower_root],
-                upper_dir: Some(upper_dir.clone()),
-                work_dir: Some(work_dir),
-            },
-        )
-        .unwrap();
-        let overlay_root = Mountpoint::new_root(&overlay_fs).root_location();
-
-        // Pre-copy-up: writeback_location must be a no-op and must not trigger copy-up.
-        let overlay_loc = overlay_root.lookup_no_follow("target").unwrap();
-        assert!(overlay_loc.cache_backing_location().is_none());
-        CachedFile::writeback_location(&overlay_loc).unwrap();
-        assert!(upper_dir.lookup_no_follow("target").is_err());
-
-        // Copy up with an initial write and flush so the upper ext4 inode has baseline data.
-        open_write(overlay_loc.clone())
-            .unwrap()
-            .write_at(&b"start-upper"[..], 0)
-            .unwrap();
-        let upper_file = upper_dir.lookup_no_follow("target").unwrap();
-        let upper_cached = CachedFile::get_or_create(upper_file.clone()).unwrap();
-        upper_cached.sync(false).unwrap();
-        assert!(upper_cached.dirty_pages_in_range(0, 1).unwrap().is_empty());
-
-        // Write new data through the overlay; dirty page stays in upper's page cache.
-        open_write(overlay_loc.clone())
-            .unwrap()
-            .write_at(&b"dirty-upper"[..], 0)
-            .unwrap();
-        let backing = overlay_loc
-            .cache_backing_location()
-            .expect("copied-up overlay file exposes upper backing location");
-        assert_eq!(backing.inode(), upper_file.inode());
-        assert_eq!(upper_cached.dirty_pages_in_range(0, 1).unwrap(), [0]);
-
-        let mut raw_before = [0u8; 11];
-        assert_eq!(
-            upper_file
-                .entry()
-                .as_file()
-                .unwrap()
-                .read_at(&mut raw_before, 0)
-                .unwrap(),
-            11
-        );
-        assert_eq!(&raw_before, b"start-upper");
-
-        // Calling CachedFile::writeback_location on the overlay Location must flush
-        // upper's dirty page into the ext4 backing inode.
-        CachedFile::writeback_location(&overlay_loc).unwrap();
-        assert!(upper_cached.dirty_pages_in_range(0, 1).unwrap().is_empty());
-
-        let mut raw_after = [0u8; 11];
-        assert_eq!(
-            upper_file
-                .entry()
-                .as_file()
-                .unwrap()
-                .read_at(&mut raw_after, 0)
-                .unwrap(),
-            11
-        );
-        assert_eq!(&raw_after, b"dirty-upper");
-
-        // Flush the ext4 upper volume and verify persistence via a fresh read-only mount.
-        upper_file.sync(false).unwrap();
-        let snapshot = Arc::new(StdMutex::new(storage.lock().unwrap().clone()));
-        let recovered_fs = crate::ext4::mount_test_volume(
-            Box::new(MemDisk { storage: snapshot }),
-            BlockRegion::from_num_blocks(blocks),
-            true,
-            None,
-        )
-        .expect("remount snapshot read-only");
-        let recovered_root = Mountpoint::new_root(&recovered_fs).root_location();
-        let recovered_upper = recovered_root.lookup_no_follow("upper").unwrap();
-        let recovered_file = recovered_upper.lookup_no_follow("target").unwrap();
-        let mut persisted = [0u8; 11];
-        assert_eq!(
-            recovered_file
-                .entry()
-                .as_file()
-                .unwrap()
-                .read_at(&mut persisted, 0)
-                .unwrap(),
-            11
-        );
-        assert_eq!(&persisted, b"dirty-upper");
     });
 }

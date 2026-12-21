@@ -142,7 +142,9 @@ impl Memfd {
         if n == 0 {
             return Ok(0);
         }
-        Ok(writer.write_at_current(&buf[..n])?)
+        Ok(crate::syscall::with_current_cred_policy(|policy| {
+            writer.write_at_current_with_policy(&buf[..n], policy)
+        })?)
     }
 
     pub fn inner(&self) -> &Arc<File> {
@@ -231,7 +233,9 @@ impl Memfd {
         let _guard = self.truncate_mtx.lock();
         let current_len = self.inner.inner().backend()?.location().len()?;
         self.check_truncate(current_len, new_len)?;
-        self.inner.inner().set_len(new_len)?;
+        crate::syscall::with_current_cred_policy(|policy| {
+            self.inner.inner().set_len_with_policy(new_len, policy)
+        })?;
         Ok(())
     }
 
@@ -247,15 +251,11 @@ impl Memfd {
     /// the seal and performing the write — without that ordering,
     /// the unsealed fast path could escape into a write that grows
     /// the file after the seal landed.
-    pub fn write_at(&self, data: &[u8], offset: u64) -> StarryResult<usize> {
-        self.write_at_with_privs(data, offset, false)
-    }
-
-    pub fn write_at_with_privs(
+    pub fn write_at_with_policy(
         &self,
         data: &[u8],
         offset: u64,
-        preserve_setid: bool,
+        policy: &dyn axfs_ng_vfs::AccessPolicy,
     ) -> StarryResult<usize> {
         // Zero-length pwrite/pwritev succeeds unconditionally on Linux,
         // even on a sealed memfd, and does not advance the file size.
@@ -271,11 +271,10 @@ impl Memfd {
             return Err(StarryError::OperationNotPermitted);
         }
         if seals & F_SEAL_GROW == 0 {
-            return if preserve_setid {
-                Ok(self.inner.inner().write_at_preserving_privs(data, offset)?)
-            } else {
-                Ok(self.inner.inner().write_at(data, offset)?)
-            };
+            return Ok(self
+                .inner
+                .inner()
+                .write_at_with_policy(data, offset, policy)?);
         }
         // F_SEAL_GROW Linux semantics (verified against memfd_create +
         // F_ADD_SEALS(F_SEAL_GROW) on a stock host):
@@ -291,14 +290,10 @@ impl Memfd {
         if writable == 0 {
             return Err(StarryError::OperationNotPermitted);
         }
-        if preserve_setid {
-            Ok(self
-                .inner
-                .inner()
-                .write_at_preserving_privs(&data[..writable], offset)?)
-        } else {
-            Ok(self.inner.inner().write_at(&data[..writable], offset)?)
-        }
+        Ok(self
+            .inner
+            .inner()
+            .write_at_with_policy(&data[..writable], offset, policy)?)
     }
 }
 
@@ -412,17 +407,23 @@ pub(crate) fn punch_shared_file_backend(
         if memfd.get_seals() & F_SEAL_ANY_WRITE != 0 {
             return Err(StarryError::OperationNotPermitted);
         }
-        file_mapping.cache().operate_range_clearing_privs(
-            file_offset,
-            len,
-            FileRangeOperation::PunchHole,
-        )?;
+        crate::syscall::with_current_cred_policy(|policy| {
+            file_mapping.cache().operate_range_with_policy(
+                file_offset,
+                len,
+                FileRangeOperation::PunchHole,
+                policy,
+            )
+        })?;
     } else {
-        file_mapping.cache().operate_range_clearing_privs(
-            file_offset,
-            len,
-            FileRangeOperation::PunchHole,
-        )?;
+        crate::syscall::with_current_cred_policy(|policy| {
+            file_mapping.cache().operate_range_with_policy(
+                file_offset,
+                len,
+                FileRangeOperation::PunchHole,
+                policy,
+            )
+        })?;
     }
     Ok(())
 }

@@ -1,9 +1,9 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
-use core::{any::Any, mem, ops::Deref, time::Duration};
+use core::{any::Any, mem, ops::Deref};
 
 use axfs_ng_vfs::{
     CanonicalSlot, CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps,
-    DirectoryCursor, FilesystemOps, InstallEffect, Metadata, MetadataUpdate, NameKey,
+    DirectoryCursor, FileTime, FilesystemOps, InstallEffect, Metadata, MetadataUpdate, NameKey,
     NamespaceAccess, NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite, NativeNameResolver,
     NodeFlags, NodeOps, NodePermission, NodeType, Reference, RemoveEffect, RenameEffect,
     RenameOptions, SlotAfter, VfsError, VfsResult, WeakDirEntry, path::ValidatedName,
@@ -99,9 +99,9 @@ impl NodeOps for FatDirNode {
             block_size,
             blocks: 1,
             rdev: DeviceId::default(),
-            atime: Duration::default(),
-            mtime: Duration::default(),
-            ctime: Duration::default(),
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
         })
     }
 

@@ -260,54 +260,32 @@ impl FileBackend {
 
     /// Writes `src` to the file at `offset`.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
-        self.write_at_with_prepare_and_privs(src, offset, false, || Ok(()))
-    }
-
-    /// Writes `src` to the file at `offset` while preserving set-id bits.
-    pub fn write_at_preserving_privs(
-        &self,
-        src: impl Read + IoBuf,
-        offset: u64,
-    ) -> VfsResult<usize> {
-        self.write_at_with_prepare_and_privs(src, offset, true, || Ok(()))
+        self.write_at_with_prepare(src, offset, || Ok(()))
     }
 
     /// Writes `src` to the file at `offset`, running `prepare` before mutating
     /// data and inside the single cached-write admission guard for cached files.
-    pub(crate) fn write_at_with_prepare_and_privs(
+    pub(crate) fn write_at_with_prepare(
         &self,
         src: impl Read + IoBuf,
         offset: u64,
-        preserve_privs: bool,
         prepare: impl FnOnce() -> VfsResult<()>,
     ) -> VfsResult<usize> {
         match self {
-            Self::Cached(cached) => cached.write_at_with_hooks_and_privs(
-                src,
-                offset,
-                preserve_privs,
-                prepare,
-                |written| Self::finish_cached_write(cached, written),
-            ),
+            Self::Cached(cached) => cached.write_at_with_hooks(src, offset, prepare, |written| {
+                Self::finish_cached_write(cached, written)
+            }),
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 let operations = self.regular_operations()?;
                 let ops = operations.inner().as_ref();
                 if ops.flags().contains(NodeFlags::PACKET) {
                     let record = Self::stage_record(src)?;
                     prepare()?;
-                    return if preserve_privs {
-                        RegularFileOps::write_at_preserving_privs(ops, &record, offset)
-                    } else {
-                        RegularFileOps::write_at(ops, &record, offset)
-                    };
+                    return RegularFileOps::write_at(ops, &record, offset);
                 }
                 prepare()?;
                 Self::write_direct_with(src, offset, |buf, pos| {
-                    if preserve_privs {
-                        RegularFileOps::write_at_preserving_privs(ops, buf, pos)
-                    } else {
-                        RegularFileOps::write_at(ops, buf, pos)
-                    }
+                    RegularFileOps::write_at(ops, buf, pos)
                 })
             }
             Self::Opened { io, .. } => {
@@ -366,28 +344,20 @@ impl FileBackend {
 
     /// Appends `src` to the end of the file. Returns `(bytes_written, new_end)`.
     pub fn append(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
-        self.append_with_prepare_and_privs(src, false, || Ok(()))
-    }
-
-    /// Appends `src` to the end of the file while preserving set-id bits.
-    pub fn append_preserving_privs(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
-        self.append_with_prepare_and_privs(src, true, || Ok(()))
+        self.append_with_prepare(src, || Ok(()))
     }
 
     /// Appends `src` to the end of the file, running `prepare` before mutating
     /// data and inside the single cached-write admission guard for cached files.
-    pub(crate) fn append_with_prepare_and_privs(
+    pub(crate) fn append_with_prepare(
         &self,
         src: impl Read + IoBuf,
-        preserve_privs: bool,
         prepare: impl FnOnce() -> VfsResult<()>,
     ) -> VfsResult<(usize, u64)> {
         match self {
-            Self::Cached(cached) => {
-                cached.append_with_hooks_and_privs(src, preserve_privs, prepare, |written| {
-                    Self::finish_cached_write(cached, written)
-                })
-            }
+            Self::Cached(cached) => cached.append_with_hooks(src, prepare, |written| {
+                Self::finish_cached_write(cached, written)
+            }),
             Self::Opened { io, .. } => {
                 if !io.supports_append() {
                     return Err(VfsError::InvalidInput);
@@ -406,24 +376,10 @@ impl FileBackend {
                 if ops.flags().contains(NodeFlags::PACKET) {
                     let record = Self::stage_record(src)?;
                     prepare()?;
-                    return if preserve_privs {
-                        RegularFileOps::append_preserving_privs(ops, &record)
-                    } else {
-                        RegularFileOps::append(ops, &record)
-                    };
+                    return RegularFileOps::append(ops, &record);
                 }
                 prepare()?;
-                Self::append_staged(
-                    src,
-                    || ops.len(),
-                    |buf| {
-                        if preserve_privs {
-                            RegularFileOps::append_preserving_privs(ops, buf)
-                        } else {
-                            RegularFileOps::append(ops, buf)
-                        }
-                    },
-                )
+                Self::append_staged(src, || ops.len(), |buf| RegularFileOps::append(ops, buf))
             }
         }
     }
@@ -516,37 +472,25 @@ impl FileBackend {
 
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
-        self.set_len_with_prepare_and_privs(len, false, || Ok(()))
-    }
-
-    /// Truncates or extends the file to `len` bytes while preserving set-id bits.
-    pub fn set_len_preserving_privs(&self, len: u64) -> VfsResult<()> {
-        self.set_len_with_prepare_and_privs(len, true, || Ok(()))
+        self.set_len_with_prepare(len, || Ok(()))
     }
 
     /// Truncates or extends the file to `len` bytes, running `prepare` before
     /// mutating state and inside the single cached-write admission guard for
     /// cached files.
-    pub(crate) fn set_len_with_prepare_and_privs(
+    pub(crate) fn set_len_with_prepare(
         &self,
         len: u64,
-        preserve_privs: bool,
         prepare: impl FnOnce() -> VfsResult<()>,
     ) -> VfsResult<()> {
         match self {
-            Self::Cached(cached) => {
-                cached.set_len_with_prepare_and_privs(len, preserve_privs, prepare)
-            }
+            Self::Cached(cached) => cached.set_len_with_prepare(len, prepare),
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 let operations = self.regular_operations()?;
                 let ops = operations.inner().as_ref();
                 ops.validate_set_len(len)?;
                 prepare()?;
-                if preserve_privs {
-                    RegularFileOps::set_len_preserving_privs(ops, len)
-                } else {
-                    RegularFileOps::set_len(ops, len)
-                }
+                RegularFileOps::set_len(ops, len)
             }
             Self::Opened { io, .. } => {
                 if !io.supports_set_len() {
@@ -571,38 +515,22 @@ impl FileBackend {
         len: u64,
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
-        self.operate_range_with_prepare_and_privs(offset, len, operation, false, || Ok(()))
-    }
-
-    /// Applies a storage or mapping operation to a byte range while preserving
-    /// set-id bits.
-    pub fn operate_range_preserving_privs(
-        &self,
-        offset: u64,
-        len: u64,
-        operation: FileRangeOperation,
-    ) -> VfsResult<()> {
-        self.operate_range_with_prepare_and_privs(offset, len, operation, true, || Ok(()))
+        self.operate_range_with_prepare(offset, len, operation, || Ok(()))
     }
 
     /// Applies a storage or mapping operation to a byte range, running `prepare`
     /// after read-only support and bounds validation and before mutating state.
-    pub(crate) fn operate_range_with_prepare_and_privs(
+    pub(crate) fn operate_range_with_prepare(
         &self,
         offset: u64,
         len: u64,
         operation: FileRangeOperation,
-        preserve_privs: bool,
         prepare: impl FnOnce() -> VfsResult<()>,
     ) -> VfsResult<()> {
         match self {
-            Self::Cached(cached) => cached.operate_range_with_prepare_and_privs(
-                offset,
-                len,
-                operation,
-                preserve_privs,
-                prepare,
-            ),
+            Self::Cached(cached) => {
+                cached.operate_range_with_prepare(offset, len, operation, prepare)
+            }
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 super::validate_range_operation(offset, len, operation, false)?;
                 let operations = self.regular_operations()?;
@@ -612,31 +540,10 @@ impl FileBackend {
                     operation,
                     FileRangeOperation::CollapseRange | FileRangeOperation::InsertRange
                 ) {
-                    let observed_len = ops.len()?;
-                    let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
-                    match operation {
-                        FileRangeOperation::CollapseRange => {
-                            if end >= observed_len {
-                                return Err(VfsError::InvalidInput);
-                            }
-                        }
-                        FileRangeOperation::InsertRange => {
-                            if offset >= observed_len {
-                                return Err(VfsError::InvalidInput);
-                            }
-                            observed_len
-                                .checked_add(len)
-                                .ok_or(VfsError::FileTooLarge)?;
-                        }
-                        _ => unreachable!(),
-                    }
+                    super::validate_shift_range_bounds(offset, len, ops.len()?, operation)?;
                 }
                 prepare()?;
-                if preserve_privs {
-                    ops.operate_range_preserving_privs(offset, len, operation)
-                } else {
-                    ops.operate_range(offset, len, operation)
-                }
+                ops.operate_range(offset, len, operation)
             }
             Self::Opened { .. } => Err(VfsError::OperationNotSupported),
         }
