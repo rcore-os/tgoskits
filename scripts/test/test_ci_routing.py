@@ -75,6 +75,20 @@ class MirroredPayloadTests(unittest.TestCase):
             self.assertIn("missing mirrored benchmark payload file", errors[0])
 
 
+class ConcurrencyRoutingTests(unittest.TestCase):
+    def test_matrix_entries_use_distinct_concurrency_groups(self) -> None:
+        workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
+        job = mapping_block(mapping_block(workflow, "jobs", 0), "run", 2)
+        concurrency = mapping_block(job, "concurrency", 4)
+        self.assertIn(
+            "group: ci-resource-${{ format('run-{0}-{1}', github.run_id, matrix.id) }}",
+            concurrency,
+        )
+        self.assertNotIn("matrix.resource_group", concurrency)
+        self.assertIn("queue: max", concurrency)
+        self.assertIn("cancel-in-progress: false", concurrency)
+
+
 class RunnerTrustTests(unittest.TestCase):
     def test_container_workspace_persists_exact_checkout_trust_for_later_git(
         self,

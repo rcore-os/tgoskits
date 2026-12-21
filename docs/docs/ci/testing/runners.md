@@ -131,9 +131,11 @@ FT232 传输通道由 board TOML 固定：原生 Starry 与 AxVisor + Starry 显
 都只消费人工同版部署到固定目录的包，CI 不自动打包或部署。
 
 五个真机用例使用已注册的 `OrangePi-5-Plus-Robot-UART6` 板型，普通 CI 和 nightly 共用
-`orangepi-5-plus-robot-uart6` 资源组。普通 CI 单独调度 AxVisor + StarryOS 单客户机，
-两个双客户机用例按同一入口依次运行。AxVisor + Linux 单客户机和原生 StarryOS 由
-AxVisor Nightly 调度。
+`orangepi-5-plus-robot-uart6` 资源组。matrix job 的 GitHub concurrency group 按
+`run_id + matrix.id` 隔离，各 job 可以并行编译准备；单块 UART6 物理夹具的独占由
+板卡服务的 lease 保证，等待板卡的 job 在 job 内按 1 秒间隔重试并计入 timeout。
+普通 CI 单独调度 AxVisor + StarryOS 单客户机，两个双客户机用例按同一入口依次运行。
+AxVisor + Linux 单客户机和原生 StarryOS 由 AxVisor Nightly 调度。
 
 单客户机在 `/home/orangepi/robot-ci/0.3.0/single` 执行
 `./run_single_pick_ci.sh --pick-park 28.0`，由当前系统直接访问 UART6（`/dev/ttyS6`）。
