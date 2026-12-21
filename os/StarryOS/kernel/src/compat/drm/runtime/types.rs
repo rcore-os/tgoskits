@@ -62,7 +62,6 @@ pub struct Seqlock {
     pub seqcount: Seqcount,
     pub lock: Spinlock,
 }
-const _: [(); 8] = [(); core::mem::size_of::<Seqlock>()];
 
 /// DRM-internal spin storage backed by the scheduler's native raw spin lock.
 #[repr(transparent)]

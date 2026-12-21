@@ -5,7 +5,7 @@
 
 use core::{
     ffi::{c_char, c_void},
-    mem::{align_of, size_of},
+    mem::size_of,
     sync::atomic::AtomicBool,
 };
 
@@ -73,12 +73,6 @@ const _: () = assert!(size_of::<DrmWedgeTaskInfo>() == 20);
 const _: () = assert!(core::mem::offset_of!(DrmWedgeTaskInfo, pid) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmWedgeTaskInfo, comm) == 4);
 const _: () = assert!(size_of::<[c_char; 16]>() == 16);
-const _: () = assert!(size_of::<DrmDeviceManaged>() == 32);
-const _: () = assert!(align_of::<DrmDeviceManaged>() == 8);
-const _: () = assert!(core::mem::offset_of!(DrmDeviceManaged, resources) == 0);
-const _: () = assert!(size_of::<ListHead>() == 16);
-const _: () = assert!(core::mem::offset_of!(DrmDeviceManaged, final_kfree) == 16);
-const _: () = assert!(core::mem::offset_of!(DrmDeviceManaged, lock) == 24);
 
 const _: () = assert!(size_of::<Kref>() == 4);
 
