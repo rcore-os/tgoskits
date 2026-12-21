@@ -288,7 +288,7 @@ impl PreparedRenderFence {
     /// Call outside the GPU and reservation locks. Publishing the already
     /// allocated node cannot fail, even if a later ioctl step failed.
     pub(super) fn finish(mut self, render: &RenderSession, completion: Completion) -> FenceRef {
-        let node = core::mem::replace(&mut self.node, ptr::null_mut());
+        let node = core::mem::take(&mut self.node);
         let fence = self.fence.as_ptr();
         if completion == Completion::Complete {
             // SAFETY: No asynchronous work belongs to the fence.
