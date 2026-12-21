@@ -14,7 +14,7 @@ use super::{
 use crate::{
     context::{
         RequestEnvironment, SnapshotPersistence, StarryCliArgs, arch_for_target_checked,
-        board_run_request,
+        board_run_request, with_default_board_wait,
     },
     execution::{board as board_test, qemu as qemu_test},
     starry::{Starry, build},
@@ -315,15 +315,17 @@ impl Starry {
                 };
                 let board_request = if batch.members.len() == 1 {
                     match &first.assets {
-                        Some(assets) => BoardRunRequest::new(config, options)
-                            .with_session_files(&assets.root, &assets.relative_paths)?,
+                        Some(assets) => {
+                            with_default_board_wait(BoardRunRequest::new(config, options))
+                                .with_session_files(&assets.root, &assets.relative_paths)?
+                        }
                         None => board_run_request(&first.config_path, config, options)?,
                     }
                 } else {
                     let upload_root = artifact_directory.path().join(format!("upload-{index}"));
                     std::fs::create_dir(&upload_root)?;
                     let paths = super::board_batch::prepare_uploads(&batch, &upload_root)?;
-                    BoardRunRequest::new(config, options)
+                    with_default_board_wait(BoardRunRequest::new(config, options))
                         .with_session_files(&upload_root, &paths)?
                 };
                 self.app

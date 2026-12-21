@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
@@ -64,6 +64,12 @@ pub(crate) enum SnapshotPersistence {
 }
 
 const NO_SNAPSHOT_ENV: &str = "AXBUILD_NO_SNAPSHOT";
+
+pub(crate) const DEFAULT_BOARD_WAIT: Duration = Duration::from_secs(30 * 60);
+
+pub(crate) fn with_default_board_wait(request: BoardRunRequest) -> BoardRunRequest {
+    request.with_allocation(None, DEFAULT_BOARD_WAIT)
+}
 
 impl SnapshotPersistence {
     pub(crate) fn should_store(self) -> bool {
@@ -502,8 +508,16 @@ impl AppContext {
         prepare_stage.done();
 
         let run_stage = StageLog::start("board run prepared artifact");
+        if !board_config.session_files.is_empty() {
+            bail!(
+                "board config contains `session_files`; use BoardRunRequest::with_session_files \
+                 to provide the configuration directory"
+            );
+        }
+        let board_request = with_default_board_wait(BoardRunRequest::new(board_config, options));
         let result =
-            ostool_board::run_prepared_board(&mut self.invocation, &board_config, options).await;
+            ostool_board::run_prepared_board_with_request(&mut self.invocation, board_request)
+                .await;
         drop(runtime_elf);
         if result.is_ok() {
             run_stage.done();
@@ -661,7 +675,8 @@ pub(crate) fn board_run_request(
             board_config_path.display()
         )
     })?;
-    BoardRunRequest::new(board_config, options).with_session_files(config_dir, &session_files)
+    with_default_board_wait(BoardRunRequest::new(board_config, options))
+        .with_session_files(config_dir, &session_files)
 }
 
 struct StageLog {

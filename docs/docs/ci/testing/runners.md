@@ -133,7 +133,8 @@ FT232 传输通道由 board TOML 固定：原生 Starry 与 AxVisor + Starry 显
 五个真机用例使用已注册的 `OrangePi-5-Plus-Robot-UART6` 板型，普通 CI 和 nightly 共用
 `orangepi-5-plus-robot-uart6` 资源组。matrix job 的 GitHub concurrency group 按
 `run_id + matrix.id` 隔离，各 job 可以并行编译准备；单块 UART6 物理夹具的独占由
-板卡服务的 lease 保证，等待板卡的 job 在 job 内按 1 秒间隔重试并计入 timeout。
+板卡服务的 lease 保证，axbuild 申请板卡时默认向板卡服务等待 30 分钟，超过等待时间
+返回 `wait_timeout`，等待时间计入 job timeout。
 普通 CI 单独调度 AxVisor + StarryOS 单客户机，两个双客户机用例按同一入口依次运行。
 AxVisor + Linux 单客户机和原生 StarryOS 由 AxVisor Nightly 调度。
 

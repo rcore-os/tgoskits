@@ -7,7 +7,7 @@ use ostool::{
 
 use crate::context::{
     AppContext, RequestEnvironment, ResolvedStarryRequest, SnapshotPersistence, StarryCliArgs,
-    board_run_request,
+    board_run_request, with_default_board_wait,
 };
 
 pub(crate) mod apk;
@@ -397,7 +397,7 @@ impl Starry {
                     "[axbuild] board session upload root: {}",
                     assets.root.display()
                 );
-                BoardRunRequest::new(board_config, options)
+                with_default_board_wait(BoardRunRequest::new(board_config, options))
                     .with_session_files(&assets.root, &assets.relative_paths)?
             }
             None => board_run_request(&board_config_path, board_config, options)?,
