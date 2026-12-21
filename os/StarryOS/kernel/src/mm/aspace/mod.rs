@@ -843,6 +843,7 @@ pub struct AddrSpace {
     mapping_slots: BTreeMap<MappingSlotKey, Arc<MappingSlot>>,
     swapped_pages: BTreeMap<VirtAddr, Arc<swap::SwapPage>>,
     swap_scan_cursor: Option<MappingSlotKey>,
+    recent_fault_pages: swap::RecentFaultWindow,
     #[cfg(all(test, axtest))]
     fail_eviction_after_unmap: bool,
     #[cfg(all(test, axtest))]
@@ -1699,6 +1700,7 @@ impl AddrSpace {
             mapping_slots: BTreeMap::new(),
             swapped_pages: BTreeMap::new(),
             swap_scan_cursor: None,
+            recent_fault_pages: swap::RecentFaultWindow::new(),
             #[cfg(all(test, axtest))]
             fail_eviction_after_unmap: false,
             #[cfg(all(test, axtest))]
@@ -6344,6 +6346,7 @@ impl AddrSpace {
             slot.detach();
         }
         self.swapped_pages.clear();
+        self.recent_fault_pages.clear();
         self.resident_watermark.reset();
         self.vm_stat.on_clear();
         self.vma_root = Arc::new(VmaMap::default());
