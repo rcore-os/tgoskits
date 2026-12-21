@@ -19,7 +19,7 @@ use super::{
     schema::{NamespaceEntry, ThreadDirectoryKind, ThreadEntry},
 };
 use crate::{
-    file::{Directory, FD_TABLE, File, FileLike, MountTableFile, NsFd, Pipe, memfd::Memfd},
+    file::{Directory, File, FileLike, MountTableFile, NsFd, Pipe, memfd::Memfd},
     pseudofs::static_dir::mode,
     task::{UserTaskRef, WeakUserTaskRef, try_current_user_task},
 };
@@ -80,8 +80,8 @@ pub(super) fn magic_fd_entry(
     let task = require_lookup_task(&weak, access)?;
     let thread = task.as_thread();
     let cred = thread.cred();
-    let table = thread.clone_scope_item(&FD_TABLE);
-    let (file, slot) = table.proc_descriptor(fd).ok_or(VfsError::NotFound)?;
+    let table = thread.fd_table().ok_or(VfsError::NotFound)?;
+    let (file, slot) = crate::file::sample_proc_descriptor(&table, fd).ok_or(VfsError::NotFound)?;
     let flags = file.open_flags();
     access.defer_drop((file, table));
     let bits = if flags & O_PATH != 0 {
@@ -249,9 +249,8 @@ impl ProcMagicLink {
             MagicKind::Fd { fd, installation } => {
                 // Revalidate the installation after checking permission. The
                 // link itself owns neither the task nor the installed file.
-                let table = thread.clone_scope_item(&FD_TABLE);
-                let file = table
-                    .pin_proc_descriptor(*fd, installation)
+                let table = thread.fd_table().ok_or(VfsError::NotFound)?;
+                let file = crate::file::pin_proc_descriptor(&table, *fd, installation)
                     .ok_or(VfsError::NotFound)?;
                 return Ok(match file_location(file.as_ref()) {
                     Some(location) => Target::Location(location),

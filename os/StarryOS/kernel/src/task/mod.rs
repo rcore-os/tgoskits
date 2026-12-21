@@ -1,6 +1,7 @@
 //! User task management.
 
 mod allocation;
+pub(crate) use allocation::{point as thread_allocation_point, try_arc as try_thread_arc};
 mod bounded_stack;
 mod cgroup_exit_invariant;
 mod cred;

@@ -815,9 +815,11 @@ fn close_exported_fd(fd: i32, expected: &Arc<dyn FileLike>) {
         let matches = table
             .get(fd as usize)
             .is_some_and(|descriptor| Arc::ptr_eq(&descriptor.inner, expected));
-        matches.then(|| table.remove(fd as usize)).flatten()
+        matches.then(|| table.remove(fd as usize))
     };
-    if let Some(descriptor) = removed {
+    // The detached slot carries its `/proc` identity token out of the table
+    // lock, so both halves are released here.
+    if let Some(descriptor) = removed.and_then(|slot| slot.into_descriptor()) {
         release_locks_on_close(descriptor);
     } else {
         // Another thread may have closed or reused the freshly exported fd;
