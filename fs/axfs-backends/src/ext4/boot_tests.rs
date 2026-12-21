@@ -11,7 +11,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -147,6 +147,23 @@ fn command(program: &str, args: &[&str]) {
     );
 }
 
+/// Runs the independent partition-image fixture tool and reports its errors.
+fn partition_image_tool(args: &[&str]) {
+    let helper =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ax-block/tests/partition_image.py");
+    let output = Command::new("python3")
+        .arg(helper)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// The production helper returns the live owner; the fixture explicitly
 /// unmounts that same owner so Linux can check the resulting clean image.
 fn grow_image(
@@ -243,36 +260,30 @@ fn root_growth_preserves_other_partitions_and_ext4_contents() {
                 96 * 1024 * 1024
             );
         }
-        File::create(&disk_path)
-            .unwrap()
-            .set_len(64 * 1024 * 1024)
-            .unwrap();
-        let mut sfdisk = Command::new("sfdisk")
-            .arg(&disk_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let layout = if table == "gpt" {
-            "label: gpt\nstart=2048,size=2048,type=linux,name=boot\nstart=4096,size=98304,\
-             type=linux,name=rootfs\n"
+        if table == "gpt" {
+            partition_image_tool(&[
+                "create-gpt",
+                disk_path.to_str().unwrap(),
+                "131072",
+                "128",
+                "2048",
+                "2048",
+                "boot",
+                "4096",
+                "98304",
+                "rootfs",
+            ]);
         } else {
-            "label: dos\nlabel-id: \
-             0x00000000\nstart=2048,size=2048,type=linux\nstart=4096,size=98304,type=linux\n"
-        };
-        sfdisk
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(layout.as_bytes())
-            .unwrap();
-        let output = sfdisk.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+            partition_image_tool(&[
+                "create-mbr",
+                disk_path.to_str().unwrap(),
+                "131072",
+                "2048",
+                "2048",
+                "4096",
+                "98304",
+            ]);
+        }
         let mut disk = Image::open(disk_path.clone());
         disk.file.seek(SeekFrom::Start(2048 * 512)).unwrap();
         disk.file.write_all(&[0x5a; 512]).unwrap();
@@ -309,24 +320,18 @@ fn root_growth_preserves_other_partitions_and_ext4_contents() {
                 assert!(expected.matches(&selector));
                 assert!(expected.validate(&mut disk, &original, &selector).is_ok());
                 match change {
-                    "partuuid" => command(
-                        "sfdisk",
-                        &[
-                            "--part-uuid",
-                            disk_path.to_str().unwrap(),
-                            "2",
-                            "11111111-2222-3333-4444-555555555555",
-                        ],
-                    ),
-                    "partlabel" => command(
-                        "sfdisk",
-                        &[
-                            "--part-label",
-                            disk_path.to_str().unwrap(),
-                            "2",
-                            "replacement",
-                        ],
-                    ),
+                    "partuuid" => partition_image_tool(&[
+                        "set-gpt-guid",
+                        disk_path.to_str().unwrap(),
+                        "2",
+                        "11111111-2222-3333-4444-555555555555",
+                    ]),
+                    "partlabel" => partition_image_tool(&[
+                        "set-gpt-label",
+                        disk_path.to_str().unwrap(),
+                        "2",
+                        "replacement",
+                    ]),
                     _ => {
                         let replacement = directory.join("replacement.img");
                         fs::copy(&root_path, &replacement).unwrap();
@@ -412,7 +417,12 @@ fn root_growth_preserves_other_partitions_and_ext4_contents() {
         assert_eq!(scan.volumes[0], original.volumes[0]);
         assert_eq!(scan.volumes[1].partuuid, original.volumes[1].partuuid);
         assert!(scan.volumes[1].region.num_blocks > original.volumes[1].region.num_blocks);
-        command("sfdisk", &["--verify", disk_path.to_str().unwrap()]);
+        let verifier = if table == "gpt" {
+            "verify-gpt"
+        } else {
+            "verify-mbr"
+        };
+        partition_image_tool(&[verifier, disk_path.to_str().unwrap()]);
         disk.file.seek(SeekFrom::Start(2048 * 512)).unwrap();
         let mut marker = [0; 512];
         disk.file.read_exact(&mut marker).unwrap();
