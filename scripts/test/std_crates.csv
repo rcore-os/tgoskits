@@ -19,13 +19,14 @@ dma-api
 rdif-block
 aic8800
 rdif-eth
-ax-task
 ax-runtime
 ax-block
 ax-fs-ng
 ax-io
 axfs-ng-vfs
+ax-graphics
 ax-memory-set
+ax-task
 ax-sched
 ax-linked-list-r4l
 axpanic
@@ -43,7 +44,6 @@ cqhci-host
 crab-usb
 cv181x-clock
 sdhci-host
-sg2002-tpu
 dwmmc-host
 intel-hda
 motorcomm-yt6801
@@ -57,13 +57,13 @@ rockchip-soc
 sg200x-audio
 sg200x-pwm
 some-serial
-riscv-aia-driver
 virtio-snd
 ax-arm-pl031
-efi-boot
 someboot
+efi-boot
 ranges-ext
 somehal
+riscv-aia-driver
 arm-gic-driver
 loongarch-intc-driver
 x86-apic-driver
@@ -90,6 +90,7 @@ acpica-interpreter
 alsa-pcm-uapi
 ax-media
 media-uvc
+sg2002-tpu
 sg200x-jpu
 intel-itco-watchdog
 starry-kernel

@@ -452,7 +452,8 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "rdrive"
         | "ax-net"
         | "dma-api"
-        | "buddy-slab-allocator" => Some(HOST_TEST_FEATURE_PROFILES),
+        | "buddy-slab-allocator"
+        | "ax-graphics" => Some(HOST_TEST_FEATURE_PROFILES),
         "axvm" => Some(AXVM_FEATURE_PROFILES),
         "rsext4" => Some(RSEXT4_FEATURE_PROFILES),
         "ax-fs-ng" => Some(AX_FS_NG_FEATURE_PROFILES),
