@@ -22,11 +22,12 @@ use axpoll_set::PollSet;
 use linux_raw_sys::general::timespec;
 use starry_signal::SignalSet;
 
+use downcast_rs::DowncastSync;
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        Directory, File, FileLike, TtyWait, event::EventFd, get_file_like, memfd::Memfd,
-        read_tty_raw_stream, read_tty_with_policy,
+        Directory, File, FileLike, TtyFile, TtyWait, event::EventFd, get_file_like,
+        memfd::Memfd,
     },
     mm::{AddrSpace, IoVec, MappingOperation, MmPin, VmMutPtr, VmPtr},
     sync::{Mutex, RawSpinRwLock},
@@ -136,7 +137,7 @@ enum AioSyncTarget {
 
 enum AioOperation {
     Read {
-        file: Arc<File>,
+        file: Arc<dyn FileLike>,
         offset: u64,
         dst: UserBuffer,
     },
@@ -588,8 +589,8 @@ fn write_target_from_fd(fd: c_int) -> StarryResult<AioWriteTarget> {
 }
 
 // Resolve an fd that can be used by asynchronous reads.
-fn read_file_from_fd(fd: c_int) -> StarryResult<Arc<File>> {
-    File::from_fd(fd).map_err(|e| {
+fn read_file_from_fd(fd: c_int) -> StarryResult<Arc<dyn FileLike>> {
+    get_file_like(fd).map_err(|e| {
         if matches!(
             e,
             StarryError::BadFileDescriptor | StarryError::IsADirectory
@@ -761,7 +762,7 @@ fn notify_resfd(resfd: &EventFd) -> crate::StarryResult<()> {
 /// context, so `io_destroy` never leaves it blocked behind a dead ring.
 fn wait_tty_read<T>(
     context: &AioContext,
-    file: &File,
+    file: &dyn FileLike,
     deadline: Option<Duration>,
     mut operation: impl FnMut() -> StarryResult<T>,
 ) -> TtyWait<StarryResult<T>> {
@@ -896,93 +897,54 @@ impl ax_io::IoBufMut for AioUserDst<'_> {
     }
 }
 
-// Execute a positioned read and copy the bytes into the original user buffer.
-fn execute_read(
-    context: &AioContext,
-    file: &Arc<File>,
-    offset: u64,
-    dst: &UserBuffer,
-) -> StarryResult<isize> {
-    if file.tty_read_policy().is_some() {
-        // A tty has no file position; Linux AIO reaches the line discipline
-        // through `read_iter`, so honor the same blocking and VMIN/VTIME
-        // semantics as a synchronous read instead of issuing one non-blocking
-        // pop that reports EAGAIN or a premature short read.
-        //
-        // The copy target is the submitter's captured segments, not a kernel
-        // staging Vec: a user-copy fault stops the transfer at the fault point
-        // and the tty read path commits only the delivered prefix, leaving
-        // the rest of the input readable (Linux's `copy_to_iter` advances only
-        // past the copied bytes). The old staging flow consumed the input and
-        // dropped it when `write_user_segments` failed.
-        let mut user_dst = AioUserDst {
-            aspace: &context.aspace,
-            segments: &dst.segments,
-            offset: 0,
-        };
-        let read = if file.nonblocking() {
-            read_tty_with_policy(file, &mut user_dst, |_, operation| {
-                TtyWait::Ready(operation())
-            })?
-        } else {
-            read_tty_with_policy(file, &mut user_dst, |deadline, operation| {
-                wait_tty_read(context, file, deadline, operation)
-            })?
-        };
-        return Ok(read as isize);
-    }
-    if file.is_tty() {
-        // The pty master (and any tty without a line-discipline policy) is
-        // still a tty read in Linux: `aio_read` runs the same `read_iter` for
-        // master and slave (tty_fops are shared), so a blocking request must
-        // wait for input or close instead of completing early from one
-        // non-blocking attempt that reports EAGAIN.
-        return read_raw_tty_aio(context, file, offset, dst);
-    }
-    let mut data = vec![0; dst.len];
-    let read = file.inner().read_at(&mut data[..], offset)?;
-    write_user_segments(&context.aspace, dst, &data[..read])?;
-    Ok(read as isize)
+// Execute a TTY read into the submitter captured segments. The
+// session read operation is shared with the sync path; only the wait
+// adapter differs (review ZR233 6434491303).
+fn file_nonblocking(file: &TtyFile) -> bool {
+    crate::file::FileLike::nonblocking(file)
 }
 
-// Execute a blocking read on a raw tty (pty master): sleep on the device's
-// input readiness until the passive queue yields bytes or the peer closes.
-//
-// The destination is the submitter's captured segments (see `execute_read`);
-// `read_at` drains whatever is readable into them in one pass and reports
-// `WouldBlock` only when the queue is empty, which is the signal to wait
-// again. A raw stream has no VTIME, so the request carries no deadline;
-// `wait_tty_read` still aborts when the AIO context is destroyed. This is
-// the master half of Linux's shared `tty_read` read_iter.
-fn read_raw_tty_aio(
+fn execute_read_tty(
     context: &AioContext,
-    file: &Arc<File>,
-    _offset: u64,
+    tty: &TtyFile,
     dst: &UserBuffer,
-) -> StarryResult<isize> {
+) -> StarryResult<usize> {
     let mut user_dst = AioUserDst {
         aspace: &context.aspace,
         segments: &dst.segments,
         offset: 0,
     };
-    if ax_io::IoBufMut::remaining_mut(&user_dst) == 0 {
-        return Ok(0);
-    }
-    if file.nonblocking() {
-        return Ok(read_tty_raw_stream(file, &mut user_dst)? as isize);
-    }
-    match wait_tty_read(context, file, None, || {
-        read_tty_raw_stream(file, &mut user_dst)
-    }) {
-        TtyWait::Ready(result) => Ok(result? as isize),
-        // A request without a deadline cannot time out; never panic if that
-        // ever changes.
-        TtyWait::TimedOut => Err(StarryError::WouldBlock),
-        TtyWait::Interrupted => Err(StarryError::Interrupted),
+    if file_nonblocking(tty) {
+        tty.read_with_wait(&mut user_dst, |_, operation| TtyWait::Ready(operation()))
+    } else {
+        tty.read_with_wait(&mut user_dst, |deadline, operation| {
+            wait_tty_read(context, tty, deadline, operation)
+        })
     }
 }
 
-// Execute a positioned write to a regular file or memfd.
+// Execute a positioned read and copy the bytes into the original user buffer.
+fn execute_read(
+    context: &AioContext,
+    file: &Arc<dyn FileLike>,
+    offset: u64,
+    dst: &UserBuffer,
+) -> StarryResult<isize> {
+    // TTY fds install TtyFile (DeviceOpenAction::Session): the terminal
+    // read state machine is shared with the sync path, only the wait
+    // adapter differs (review ZR233 6434491303).
+    if let Ok(tty) = file.clone().downcast_arc::<TtyFile>() {
+        return Ok(execute_read_tty(context, &tty, dst)? as isize);
+    }
+    let Ok(file) = file.clone().downcast_arc::<File>() else {
+        return Err(StarryError::InvalidInput);
+    };
+    let mut data = vec![0; dst.len];
+    let read = file.read_at(&mut data[..], offset)?;
+    write_user_segments(&context.aspace, dst, &data[..read])?;
+    Ok(read as isize)
+}
+
 fn execute_write(target: &AioWriteTarget, offset: u64, data: &[u8]) -> StarryResult<isize> {
     match target {
         AioWriteTarget::File(file) => {

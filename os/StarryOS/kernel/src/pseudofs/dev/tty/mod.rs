@@ -1,4 +1,5 @@
 mod ptm;
+mod session;
 mod pts;
 mod pty;
 mod serial;
@@ -22,6 +23,7 @@ use linux_raw_sys::general::{VMIN, VTIME};
 use starry_signal::{SignalInfo, Signo};
 
 pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
+pub(crate) use self::session::{TtyChunk, TtyFile, TtyOps, TtyReadSnapshot, TtyWait};
 use self::terminal::{
     Terminal, WindowSize,
     ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, write_output_bytes},
@@ -276,6 +278,24 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
         }
     }
 
+    fn open_file(
+        &self,
+        _current: &crate::task::UserTaskRef,
+        _file: ax_fs_ng::File,
+        _flags: u32,
+    ) -> crate::StarryResult<crate::device::DeviceOpenAction> {
+        // Per-open session carries the terminal read state machine
+        // (review ZR233 6434491303). The generic DeviceDriver interface
+        // stays free of TTY read operations.
+        let tty = self
+            .this
+            .upgrade()
+            .ok_or(crate::StarryError::BadState)?;
+        Ok(crate::device::DeviceOpenAction::Session(
+            session::TtyFile::new(tty, _flags),
+        ))
+    }
+
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         if self.is_ptm || self.terminal.job_control.current_in_foreground() {
             // Serialize the sample-and-copy critical section with termios
@@ -510,17 +530,14 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
         matches!(self.origin, TtyOrigin::Pty).then(|| self.bind_current_to_at(location).map(|()| 0))
     }
 
-    fn flags(&self) -> NodeFlags {
-        NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::READ_ONCE
-    }
 
-    // Both pty sides and hardware ttys are ttys: positional reads on any of
-    // them must run through the same blocking read path as read(2), even
-    // though only the slave carries termios.
-    fn is_tty(&self) -> bool {
-        true
-    }
 
+}
+
+
+impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
+    // Terminal read state machine. Per-open access goes through
+    // session::TtyFile (DeviceOpenAction::Session) — review ZR233 6434491303.
     fn tty_read_policy(&self) -> Option<TtyReadPolicy> {
         // The pty master side is a raw byte stream; termios applies to the
         // slave's line discipline.
@@ -569,6 +586,11 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
         };
         Some((current, result))
     }
+    fn is_tty(&self) -> bool {
+        true
+    }
+
+
 
     fn read_tty_raw_at(&self, buf: &mut [u8]) -> Option<VfsResult<(usize, u64)>> {
         // The raw stream exists only on the passive (pty master) side; the
@@ -593,10 +615,74 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
             .map_err(VfsError::from);
         Some(result)
     }
+    fn flags(&self) -> NodeFlags {
+        NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
+    }
+
+    // Both pty sides and hardware ttys are ttys: positional reads on any of
+    // them must run through the same blocking read path as read(2), even
+    // though only the slave carries termios.
+
 
     fn commit_tty_bytes(&self, take_id: u64, delivered: usize) {
         let mut ldisc = self.ldisc.lock();
         ldisc.commit_take(take_id, delivered);
+    }
+}
+
+impl<R: TtyRead, W: TtyWrite> session::TtyOps for Tty<R, W> {
+    fn read_chunk(
+        &self,
+        buf: &mut [u8],
+        snapshot: Option<session::TtyReadSnapshot>,
+    ) -> (session::TtyReadSnapshot, crate::StarryResult<(usize, u64)>) {
+        let snap = snapshot.map(|s| TtyReadPolicy {
+            canonical: s.canonical,
+            vmin: s.vmin,
+            vtime: s.vtime,
+        });
+        let (policy, result) = self
+            .read_tty_policy_at(buf, snap)
+            .expect("tty always reports a policy");
+        let out = session::TtyReadSnapshot {
+            canonical: policy.canonical,
+            vmin: policy.vmin,
+            vtime: policy.vtime,
+        };
+        let result = result.map_err(crate::StarryError::from);
+        (out, result)
+    }
+
+    fn read_raw_chunk(
+        &self,
+        buf: &mut [u8],
+    ) -> Option<crate::StarryResult<(usize, u64)>> {
+        self.read_tty_raw_at(buf).map(|r| r.map_err(crate::StarryError::from))
+    }
+
+    fn commit_take(&self, take_id: u64, delivered: usize) {
+        self.commit_tty_bytes(take_id, delivered);
+    }
+
+    fn write_at(&self, buf: &[u8]) -> crate::StarryResult<usize> {
+        DeviceDriver::write_at(self, buf, 0).map_err(crate::StarryError::from)
+    }
+
+    fn ioctl(
+        &self,
+        current: &crate::task::UserTaskRef,
+        cmd: u32,
+        arg: usize,
+    ) -> crate::StarryResult<usize> {
+        DeviceDriver::ioctl(self, current, cmd, arg).map_err(crate::StarryError::from)
+    }
+
+    fn poll_events(&self) -> IoEvents {
+        DeviceDriver::as_pollable(self).map(|p| p.poll()).unwrap_or(IoEvents::empty())
+    }
+
+    fn is_raw_stream(&self) -> bool {
+        self.is_ptm
     }
 }
 

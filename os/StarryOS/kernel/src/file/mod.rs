@@ -50,6 +50,7 @@ use linux_raw_sys::general::{
 pub(crate) use self::pipe::qperf_metrics_snapshot as pipe_qperf_metrics_snapshot;
 #[cfg(all(test, axtest))]
 pub(crate) use self::table::ensure_fd_capacity;
+pub(crate) use crate::pseudofs::dev::tty::{TtyChunk, TtyFile, TtyWait};
 pub use self::{
     fs::{Directory, File, ResolveAtResult, resolve_fd},
     io_uring::IoUring,
@@ -62,8 +63,8 @@ pub use self::{
 };
 pub(crate) use self::{
     fs::{
-        TtyWait, current_fs_snapshot, fs_snapshot, read_tty_raw_stream, read_tty_with_policy,
-        resolve_at, resolve_at_metadata, resolve_open_file, with_fs_snapshot,
+        current_fs_snapshot, fs_snapshot, resolve_at, resolve_at_metadata, resolve_open_file,
+        with_fs_snapshot,
     },
     mount_table::{MountTableFile, MountTableFormat, MountTableSource},
     pipe::AnonymousPipePath,
