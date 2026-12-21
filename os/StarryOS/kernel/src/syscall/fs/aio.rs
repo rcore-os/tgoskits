@@ -546,22 +546,54 @@ fn read_user_segments(aspace: &MmPin, buf: &UserBuffer) -> StarryResult<Vec<u8>>
     Ok(data)
 }
 
-// Copy a kernel buffer back into user segments.
+// Copy a kernel buffer back into user segments through the shared
+// destination cursor (mm::copy_cursor). All-or-error: a torn copy is
+// BadAddress and advances nothing, matching Linux record readers. Stream
+// paths that must commit a delivered prefix use `write_user_segments_partial`.
 fn write_user_segments(aspace: &MmPin, buf: &UserBuffer, data: &[u8]) -> StarryResult<()> {
-    let mut offset = 0usize;
-    let mut guard = aspace.lock();
-    for segment in &buf.segments {
-        if offset >= data.len() {
-            break;
-        }
-        let len = segment.len.min(data.len() - offset);
-        if !guard.can_access_range(segment.start, len, MappingFlags::WRITE) {
-            return Err(StarryError::BadAddress);
-        }
-        guard.write(segment.start, &data[offset..offset + len])?;
-        offset += len;
+    write_user_segments_impl(aspace, buf, data, false).map(|_| ())
+}
+
+// Prefix-commit variant: stops at the first inaccessible page and reports
+// how many bytes landed. Used by stream readers (TTY take/commit) that must
+// keep the count of bytes already visible in user memory.
+fn write_user_segments_partial(
+    aspace: &MmPin,
+    buf: &UserBuffer,
+    data: &[u8],
+) -> StarryResult<usize> {
+    write_user_segments_impl(aspace, buf, data, true)
+}
+
+fn write_user_segments_impl(
+    aspace: &MmPin,
+    buf: &UserBuffer,
+    data: &[u8],
+    partial: bool,
+) -> StarryResult<usize> {
+    use crate::mm::aspace_target::AspaceCopyTarget;
+    use crate::mm::copy_cursor::{CopyCursor, CopySegment};
+
+    let segments: Vec<CopySegment> = buf
+        .segments
+        .iter()
+        .map(|s| CopySegment {
+            addr: s.start,
+            len: s.len,
+        })
+        .collect();
+    let mut cursor = CopyCursor::new(
+        &segments,
+        AspaceCopyTarget {
+            aspace,
+            access: MappingFlags::WRITE,
+        },
+    );
+    if partial {
+        cursor.write_partial(data).map_err(StarryError::from)
+    } else {
+        cursor.write_all(data).map_err(StarryError::from)
     }
-    Ok(())
 }
 
 // Resolve an fd that can be used by asynchronous writes.

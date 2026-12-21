@@ -2,6 +2,7 @@
 
 mod access;
 pub mod copy_cursor;
+pub mod aspace_target;
 #[cfg(all(test, not(axtest)))]
 mod copy_cursor_tests;
 mod aspace;
