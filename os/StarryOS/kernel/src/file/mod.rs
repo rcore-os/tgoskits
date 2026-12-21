@@ -213,7 +213,28 @@ impl From<Kstat> for statx {
     }
 }
 
-pub trait WriteBuf: Write + IoBufMut {}
+/// A destination buffer for read-like file operations.
+///
+/// [] keeps Linux all-or-error copy discipline for the range it
+/// accepts: the whole  prefix reaches the
+/// destination or the call fails with BadAddress, so record readers (eventfd,
+/// signalfd, inotify, datagrams, pipes) treat a user-copy fault as 
+/// without special-casing torn prefixes.  Stream-like readers that must
+/// commit a delivered prefix use [] instead.
+///
+/// Both policies share one segmented cursor
+/// ([]); a successful return of  always
+/// advances the destination by exactly .
+pub trait WriteBuf: Write + IoBufMut {
+    /// Copy  stopping at the first user-copy fault and report the prefix
+    /// that reached the destination.  A fault before the first byte is
+    /// BadAddress; a later fault returns the copied prefix as a short write.
+    /// In-memory destinations copy up to capacity and never fault, so the
+    /// default implementation forwards to [].
+    fn write_partial(&mut self, buf: &[u8]) -> ax_io::Result<usize> {
+        self.write(buf)
+    }
+}
 impl<T: Write + IoBufMut> WriteBuf for T {}
 pub type IoDst<'a> = dyn WriteBuf + 'a;
 

@@ -1,6 +1,9 @@
 //! User address space management and user-space memory access.
 
 mod access;
+pub mod copy_cursor;
+#[cfg(all(test, not(axtest)))]
+mod copy_cursor_tests;
 mod aspace;
 mod io;
 mod layout;
