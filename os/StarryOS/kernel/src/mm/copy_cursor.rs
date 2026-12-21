@@ -139,30 +139,20 @@ impl<'s, T: CopyTarget> CopyCursor<'s, T> {
 /// is `BadAddress` — even when a prefix already reached user memory, matching
 /// `skb_copy_datagram_msg` where faults propagate as `-EFAULT`. A short
 /// return therefore always means capacity truncation, never a torn copy.
-pub fn write_record<T: CopyTarget>(
-    cursor: &mut CopyCursor<'_, T>,
+pub fn write_record<D: ax_io::Write + ax_io::IoBufMut + ?Sized>(
+    dst: &mut D,
     record: &[u8],
-) -> Result<usize, VmError> {
-    let want = record.len().min(cursor.remaining_mut());
-    let copied = cursor.write_all(&record[..want])?;
+) -> ax_io::Result<usize> {
+    use ax_io::prelude::{IoBufMut, Write};
+    let want = record.len().min(dst.remaining_mut());
+    let copied = dst.write(&record[..want])?;
     if copied < want {
-        return Err(VmError::BadAddress);
+        // The transfer stopped short of the requested copy: the destination
+        // still had capacity, so a user-copy fault tore it, and Linux reports
+        // that as EFAULT instead of a truncated datagram.
+        return Err(ax_io::IoError::BadAddress);
     }
     Ok(copied)
-}
-
-/// Destination that writes through the current task's user memory.
-///
-/// Used by sync paths (`read`, `readv`, stream readers). AIO supplies its own
-/// target that writes through a captured address space instead.
-pub struct TaskCopyTarget<'a> {
-    pub task: &'a crate::task::UserTaskRef,
-}
-
-impl CopyTarget for TaskCopyTarget<'_> {
-    fn copy_out(&mut self, addr: VirtAddr, buf: &[u8]) -> Result<usize, VmError> {
-        super::access::vm_write_slice_partial(self.task, addr.as_mut_ptr(), buf)
-    }
 }
 
 /// In-memory destination used by the mm-layer tests and by callers that keep
