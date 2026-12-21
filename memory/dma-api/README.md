@@ -295,12 +295,12 @@ unmap after the backend consumed the handle.
 
 ## 支持独立 CPU 映射的共享字节
 
-如果用户态 `mmap` 可以在 DMA 期间访问存储，就不能用排他的
-`DmaMappingBacking` 导入它。平台或操作系统可为这些字节实现
-`DmaSharedMappingBacking`，再由目标设备的代际池通过
-`import_shared_mapping(...)` 导入。后端必须持有真实存储和长期有效的
-设备地址映射，报告实际权限，并用 `cpu_memory_type()` 报告这段字节在
-所有 CPU 别名（含线性映射、用户态映射和可执行别名）上的真实属性：
+如果用户态 `mmap` 可以在 DMA 期间访问存储，就不能按排他方式导入它。
+平台或操作系统可为这些字节实现同一个 `DmaMappingBacking` 契约，以
+`access_model() = CpuAccessModel::SharedBytes` 声明 CPU 访问模式，再由
+目标设备的代际池通过 `import_mapping(...)` 导入。后端必须持有真实存储和
+长期有效的设备地址映射，报告实际权限，并用 `cpu_memory_type()` 报告这段
+字节在所有 CPU 别名（含线性映射、用户态映射和可执行别名）上的真实属性：
 `CpuMemoryType::WriteBack` 表示普通写回内存，
 `CpuMemoryType::NonCacheable` 表示平台已批准包括线性映射在内的所有
 CPU 别名都使用非缓存属性。普通 streaming 映射和 bounce 缓冲区不符合
