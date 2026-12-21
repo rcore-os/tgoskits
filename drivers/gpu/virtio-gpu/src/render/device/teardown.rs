@@ -126,7 +126,8 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             return Err((error, request));
         }
         let deadline = self.raw.ctrl.now_ns().saturating_add(TEARDOWN_TIMEOUT_NS);
-        let Some(resource) = self.resources.remove(&request.resource.id().get()) else {
+        let key = request.resource.id().get();
+        let Some(resource) = self.resources.remove(&key) else {
             return Err((GpuError::InvalidHandle, request));
         };
         let id = request.resource;
@@ -135,6 +136,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
         } else {
             after_unmap(&resource)
         };
+        let in_flight = resource.render_in_flight();
         self.teardowns.push(Teardown {
             id,
             resource,
@@ -142,7 +144,36 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             deadline,
             progress: Progress::Ready(step),
         });
+        if in_flight {
+            let live_index = self
+                .live_render_epochs
+                .iter()
+                .position(|&active| active == key)
+                .expect("live render epoch");
+            self.live_render_epochs.swap_remove(live_index);
+            // Partition the existing teardown queue rather than allocate a
+            // second index. Keep reaping these epochs on any completion pump,
+            // even if the caller is not advancing teardown commands.
+            let last = self.teardowns.len() - 1;
+            self.teardowns.swap(self.teardown_render_epochs, last);
+            self.teardown_render_epochs += 1;
+        }
         Ok(())
+    }
+
+    pub(super) fn reap_teardown_render_epochs(&mut self) {
+        let mut index = 0;
+        while index < self.teardown_render_epochs {
+            if self.teardowns[index]
+                .resource
+                .reap_render_epoch(&self.raw, &mut self.render_dma)
+            {
+                index += 1;
+            } else {
+                self.teardown_render_epochs -= 1;
+                self.teardowns.swap(index, self.teardown_render_epochs);
+            }
+        }
     }
 
     fn reserve_teardown(&mut self, request: &ResourceTeardownRequest) -> Result<(), GpuError> {
@@ -173,6 +204,9 @@ impl<T: Transport> VirtIoGpuDevice<T> {
         let Progress::Reclaimable(proof) = self.teardowns[index].progress else {
             return None;
         };
+        // Reclaimable jobs and the last slot are both outside the active
+        // prefix. Confirmed reset empties the prefix before marking jobs.
+        debug_assert!(index >= self.teardown_render_epochs);
         let job = self.teardowns.swap_remove(index);
         if let Some(backing) = &job.resource.backing
             && let GuestAccess::Persistent(access) = &backing.access

@@ -8,6 +8,7 @@ extern crate std;
 
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
+    cell::Cell,
     mem::size_of,
     num::NonZeroUsize,
     sync::atomic::{AtomicU16, AtomicU64, Ordering},
@@ -38,6 +39,20 @@ const HEIGHT: u32 = 32;
 /// Control-queue depth negotiated with the fake device; must match the
 /// driver's `CTRL_QUEUE_SIZE`.
 const QUEUE_SIZE: usize = 64;
+
+std::thread_local! {
+    // Count actual visits (including idle ones if a full scan is restored),
+    // not the size of either work set. Tests run on independent threads.
+    static RENDER_EPOCH_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn record_render_epoch_visit() {
+    RENDER_EPOCH_VISITS.with(|visits| visits.set(visits.get() + 1));
+}
+
+fn take_render_epoch_visits() -> usize {
+    RENDER_EPOCH_VISITS.with(|visits| visits.replace(0))
+}
 
 /// Clock that never advances: the bounded waits' deadlines are never reached,
 /// so a host that processes on every kick behaves like an unbounded one.
@@ -993,15 +1008,28 @@ fn render_backing_excludes_cpu_access_until_every_user_has_completed() {
         ..Host::default()
     }));
     let mut device = make_device(&host, frozen_clock);
+    for _ in 0..16 {
+        device
+            .create_resource_3d(resource_3d(2), Some(test_backing(device.test_dma_scope())))
+            .unwrap();
+    }
     let backing = test_backing(device.test_dma_scope());
     let resource = device
         .create_resource_3d(resource_3d(2), Some(backing.clone()))
         .unwrap();
     let context = device.create_context("epoch", 0).unwrap();
+    let unrelated = device.create_context("no guest backing", 0).unwrap();
     device.attach_resource(context, resource).unwrap();
-    device.ctrl_notify();
+    device.service_pending().unwrap();
+    take_render_epoch_visits();
     assert_eq!(device.submit(context, &[0]), Err(GpuError::InvalidArgument));
     backing.with_cpu_bytes(|bytes| bytes[0] = 7).unwrap();
+    let unrelated = device.submit(unrelated, &[]).unwrap();
+    assert_eq!(
+        device.completion_status(unrelated).unwrap(),
+        CompletionStatus::Complete
+    );
+    assert_eq!(take_render_epoch_visits(), 0);
 
     host.lock().unwrap().stall = true;
     let transfer = Transfer3d {
@@ -1042,25 +1070,94 @@ fn render_backing_excludes_cpu_access_until_every_user_has_completed() {
         device.completion_status(submit).unwrap(),
         CompletionStatus::Complete
     );
+    assert_eq!(take_render_epoch_visits(), 1);
     assert_eq!(
         device.completion_status(upload).unwrap(),
         CompletionStatus::Pending
     );
+    device.service_pending().unwrap();
+    assert_eq!(take_render_epoch_visits(), 0);
     assert!(matches!(
         backing.with_cpu_bytes(|_| ()),
         Err(DmaAccessError::Busy)
     ));
     host.lock().unwrap().finish_deferred();
     device.service_pending().unwrap();
+    assert_eq!(take_render_epoch_visits(), 1);
     assert_eq!(backing.with_cpu_bytes(|bytes| bytes[0]).unwrap(), 7);
 
     let Completion::Pending(readback) = device.transfer_from_host(transfer).unwrap() else {
         panic!("readback must carry its own fence");
     };
     device.wait_fence(readback.get()).unwrap();
+    assert_eq!(take_render_epoch_visits(), 1);
     assert!(backing.with_cpu_bytes(|_| ()).is_ok());
     device.detach_resource(context, resource).unwrap();
     release(&mut device, resource);
+}
+
+#[test]
+fn retirement_reaps_only_the_job_waiting_on_a_render_epoch() {
+    let host = Arc::new(Mutex::new(Host {
+        device_features: crate::wire::Features::VIRGL.bits(),
+        ..Host::default()
+    }));
+    let mut device = make_device(&host, frozen_clock);
+    let active = device
+        .create_resource_3d(resource_3d(2), Some(test_backing(device.test_dma_scope())))
+        .unwrap();
+    let idle = device
+        .create_resource_3d(resource_3d(2), Some(test_backing(device.test_dma_scope())))
+        .unwrap();
+    let context = device.create_context("retirement", 0).unwrap();
+    device.attach_resource(context, active).unwrap();
+    device.service_pending().unwrap();
+    host.lock().unwrap().defer_next_reply = true;
+    let completion = device.submit_ring(context, &[], 2).unwrap();
+    device.detach_resource(context, active).unwrap();
+
+    for resource in [idle, active] {
+        // SAFETY: Neither resource has context, CPU, display or BAR users.
+        // The accepted render is tracked by the driver, not a new external use.
+        unsafe {
+            device.release_buffer(render::ResourceTeardownRequest {
+                resource,
+                bar_reservation: None,
+            })
+        }
+        .unwrap();
+    }
+    take_render_epoch_visits();
+
+    // The idle job can detach and unref while the other job must wait.
+    for _ in 0..3 {
+        assert!(device.service_retirements());
+    }
+    assert_eq!(
+        device.completion_status(completion).unwrap(),
+        CompletionStatus::Pending
+    );
+    take_render_epoch_visits();
+
+    host.lock().unwrap().finish_deferred();
+    assert_eq!(
+        device.completion_status(completion).unwrap(),
+        CompletionStatus::Complete
+    );
+    assert_eq!(take_render_epoch_visits(), 1);
+    assert_eq!(
+        device.take_reclaimed_resource().unwrap().proof(),
+        render::ResourceReclaimProof::CommandsCompleted
+    );
+    assert!(device.take_reclaimed_resource().is_none());
+    assert!(device.service_retirements());
+    assert!(device.service_retirements());
+    assert!(!device.service_retirements());
+    assert_eq!(
+        device.take_reclaimed_resource().unwrap().proof(),
+        render::ResourceReclaimProof::CommandsCompleted
+    );
+    assert_eq!(take_render_epoch_visits(), 0);
 }
 
 #[test]
@@ -1074,9 +1171,16 @@ fn enqueue_failure_and_unconfirmed_reset_keep_an_accepted_epoch_reserved() {
     let resource = device
         .create_resource_3d(resource_3d(2), Some(backing.clone()))
         .unwrap();
+    let unused_backing = test_backing(device.test_dma_scope());
+    let unused = device
+        .create_resource_3d(resource_3d(2), Some(unused_backing.clone()))
+        .unwrap();
     let context = device.create_context("in flight", 0).unwrap();
+    let retry = device.create_context("mixed render epochs", 0).unwrap();
     let filler = device.create_context("fill queue", 0).unwrap();
     device.attach_resource(context, resource).unwrap();
+    device.attach_resource(retry, resource).unwrap();
+    device.attach_resource(retry, unused).unwrap();
     device.ctrl_notify();
 
     host.lock().unwrap().stall = true;
@@ -1091,7 +1195,8 @@ fn enqueue_failure_and_unconfirmed_reset_keep_an_accepted_epoch_reserved() {
         saturated,
         "the stalled fake queue and its parking FIFO must fill"
     );
-    assert_eq!(device.submit(context, &[]), Err(GpuError::Busy));
+    assert_eq!(device.submit(retry, &[]), Err(GpuError::Busy));
+    assert!(unused_backing.with_cpu_bytes(|_| ()).is_ok());
     assert!(matches!(
         backing.with_cpu_bytes(|_| ()),
         Err(DmaAccessError::Busy)

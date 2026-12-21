@@ -136,6 +136,10 @@ pub struct VirtIoGpuDevice<T: Transport> {
     display_dma: DmaAccessPool,
     render_dma: DmaAccessPool,
     render_completions_seen: u64,
+    // Keys of live resources with Commands(Some(_)); the resources own the epochs.
+    live_render_epochs: Vec<u64>,
+    // Only this prefix of the bounded teardown queue has an active render epoch.
+    teardown_render_epochs: usize,
     teardowns: Vec<teardown::Teardown>,
 }
 
@@ -185,6 +189,8 @@ impl<T: Transport> VirtIoGpuDevice<T> {
             display_dma,
             render_dma,
             render_completions_seen: 0,
+            live_render_epochs: Vec::new(),
+            teardown_render_epochs: 0,
             teardowns: Vec::new(),
         })
     }
@@ -349,6 +355,8 @@ impl<T: Transport> VirtIoGpuDevice<T> {
     fn retire_render_dma_after_reset(&mut self) {
         self.render_dma.close();
         retire_stopped_pool(&self.raw, &mut self.render_dma);
+        self.live_render_epochs.clear();
+        self.teardown_render_epochs = 0;
     }
 
     #[cfg(test)]

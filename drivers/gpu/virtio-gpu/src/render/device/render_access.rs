@@ -20,7 +20,8 @@ pub(super) struct RenderEpoch {
 }
 
 impl Resource {
-    fn reserve_render_use(&mut self, pool: &mut DmaAccessPool) -> Result<(), GpuError> {
+    // True only when this reservation starts an epoch.
+    fn reserve_render_use(&mut self, pool: &mut DmaAccessPool) -> Result<bool, GpuError> {
         let Some(GuestBacking {
             mapping,
             access: GuestAccess::Commands(epoch),
@@ -28,12 +29,13 @@ impl Resource {
         else {
             // Guest blobs are already continuously leased. Host resources and
             // imported scanouts do not have render-addressable guest backing.
-            return Ok(());
+            return Ok(false);
         };
         if let Some(epoch) = epoch {
             return epoch
                 .tickets
                 .try_reserve(1)
+                .map(|()| false)
                 .map_err(|_| GpuError::OutOfMemory);
         }
         let direction = match self.kind {
@@ -47,7 +49,7 @@ impl Resource {
             .begin_access(mapping, direction)
             .map_err(super::map_render_dma_error)?;
         *epoch = Some(RenderEpoch { access, tickets });
-        Ok(())
+        Ok(true)
     }
 
     fn render_epoch(&mut self) -> Option<&mut Option<RenderEpoch>> {
@@ -63,23 +65,29 @@ impl Resource {
             .is_some_and(|backing| matches!(backing.access, GuestAccess::Commands(Some(_))))
     }
 
-    // All removed tickets must have matching successful fenced responses.
+    // All removed tickets have matching successful fenced responses.
+    // Returns whether the epoch remains active.
     pub(super) fn reap_render_epoch<T: Transport>(
         &mut self,
         raw: &VirtIoGpu<T>,
         pool: &mut DmaAccessPool,
-    ) {
+    ) -> bool {
+        #[cfg(test)]
+        crate::render_test::record_render_epoch_visit();
+
         if let Some(slot) = self.render_epoch()
             && let Some(epoch) = slot.as_mut()
         {
             epoch.tickets.retain(|&ticket| !raw.fence_completed(ticket));
-            if epoch.tickets.is_empty() {
-                let epoch = slot.take().expect("empty epoch");
-                // SAFETY: Every accepted command in this epoch returned its
-                // own matching fence. No later command has borrowed it.
-                unsafe { pool.retire_after_stop(&epoch.access) }.expect("live render epoch");
+            if !epoch.tickets.is_empty() {
+                return true;
             }
+            let epoch = slot.take().expect("empty epoch");
+            // SAFETY: Every accepted command in this epoch returned its
+            // own matching fence. No later command has borrowed it.
+            unsafe { pool.retire_after_stop(&epoch.access) }.expect("live render epoch");
         }
+        false
     }
 }
 
@@ -89,13 +97,13 @@ impl<T: Transport> VirtIoGpuDevice<T> {
         if self.render_completions_seen == completed || self.render_dma.is_closed() {
             return;
         }
-        for resource in self.resources.values_mut() {
-            resource.reap_render_epoch(&self.raw, &mut self.render_dma);
-        }
-        for job in &mut self.teardowns {
-            job.resource
-                .reap_render_epoch(&self.raw, &mut self.render_dma);
-        }
+        self.live_render_epochs.retain(|key| {
+            self.resources
+                .get_mut(key)
+                .expect("indexed live render resource")
+                .reap_render_epoch(&self.raw, &mut self.render_dma)
+        });
+        self.reap_teardown_render_epochs();
         self.render_completions_seen = completed;
     }
 
@@ -105,15 +113,25 @@ impl<T: Transport> VirtIoGpuDevice<T> {
         submit: impl FnOnce(&mut VirtIoGpu<T>) -> Result<u64, Error>,
     ) -> Result<Completion, GpuError> {
         self.reap_render_completions();
-        for (index, key) in resources.iter().enumerate() {
+        // Context attachments are unique, and a transfer has just one key.
+        // At most one new live epoch can be added per key before admission.
+        let live_before = self.live_render_epochs.len();
+        self.live_render_epochs
+            .try_reserve(resources.len())
+            .map_err(|_| GpuError::OutOfMemory)?;
+        for key in resources {
             let result = self
                 .resources
                 .get_mut(key)
                 .expect("validated resource")
                 .reserve_render_use(&mut self.render_dma);
-            if let Err(error) = result {
-                self.rollback_render_use(&resources[..index]);
-                return Err(error);
+            match result {
+                Ok(true) => self.live_render_epochs.push(*key),
+                Ok(false) => {}
+                Err(error) => {
+                    self.rollback_render_use(live_before);
+                    return Err(error);
+                }
             }
         }
         // The raw enqueue returns a ticket on either ring or FIFO admission.
@@ -136,7 +154,7 @@ impl<T: Transport> VirtIoGpuDevice<T> {
                 ))
             }
             Err(error) => {
-                self.rollback_render_use(resources);
+                self.rollback_render_use(live_before);
                 self.reap_render_completions();
                 Err(super::map_error(error))
             }
@@ -172,19 +190,20 @@ impl<T: Transport> VirtIoGpuDevice<T> {
         })
     }
 
-    fn rollback_render_use(&mut self, resources: &[u64]) {
-        for key in resources {
-            if let Some(slot) = self
+    fn rollback_render_use(&mut self, live_before: usize) {
+        // Only the keys added by this submission can have empty epochs.
+        while self.live_render_epochs.len() > live_before {
+            let key = self.live_render_epochs.pop().expect("new epoch key");
+            let epoch = self
                 .resources
-                .get_mut(key)
-                .expect("validated resource")
+                .get_mut(&key)
+                .expect("indexed live render resource")
                 .render_epoch()
-                && slot.as_ref().is_some_and(|epoch| epoch.tickets.is_empty())
-            {
-                let epoch = slot.take().expect("new epoch");
-                // SAFETY: No command was accepted using this new epoch.
-                unsafe { self.retire_render_access(&epoch.access) };
-            }
+                .and_then(Option::take)
+                .expect("new epoch");
+            // SAFETY: The tail epochs were created during reservation for
+            // this command, and the command was not accepted.
+            unsafe { self.retire_render_access(&epoch.access) };
         }
     }
 }
