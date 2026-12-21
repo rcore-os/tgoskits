@@ -587,6 +587,312 @@ static void test_rmdir_delete_self_clears_isdir(const char *dir)
     require(close(self_fd) == 0, "close rmdir self inotify fd");
 }
 
+static void assert_no_events(int fd, const char *label)
+{
+    alignas(struct inotify_event) char buf[256];
+    errno = 0;
+    require(read(fd, buf, sizeof(buf)) == -1 && errno == EAGAIN, label);
+}
+
+static void read_exact_sequence(int fd, const int *expected_wds, const uint32_t *expected_masks,
+                                const char *const *expected_names, int expected_count,
+                                const char *label)
+{
+    alignas(struct inotify_event) char buf[1024];
+    int idx = 0;
+    for (;;) {
+        errno = 0;
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n == -1 && errno == EAGAIN) {
+            break;
+        }
+        require(n >= (ssize_t)sizeof(struct inotify_event), label);
+        ssize_t off = 0;
+        while (off < n) {
+            require(idx < expected_count, "no unexpected extra inotify event");
+            struct inotify_event *ev = (struct inotify_event *)(buf + off);
+            require(ev->wd == expected_wds[idx], "sequence event wd matches");
+            require(ev->mask == expected_masks[idx], "sequence event exact mask matches");
+            if (expected_names[idx] != NULL) {
+                require(ev->len > 0 && strcmp(ev->name, expected_names[idx]) == 0,
+                        "sequence event name matches");
+            } else {
+                require(ev->len == 0, "sequence event has no filename");
+            }
+            idx++;
+            off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
+        }
+    }
+    require(idx == expected_count, label);
+}
+
+static void test_open_file_unlink_lifecycle(const char *dir)
+{
+    char lc_dir[256];
+    char target[272];
+    snprintf(lc_dir, sizeof(lc_dir), "%s/open_lifecycle", dir);
+    snprintf(target, sizeof(target), "%s/open_lifecycle/open.txt", dir);
+
+    require(mkdir(lc_dir, 0755) == 0, "mkdir open_lifecycle");
+    int file_fd = open(target, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(file_fd >= 0, "open file for open-unlink lifecycle test");
+
+    int parent_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int self_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(parent_fd >= 0 && self_fd >= 0, "inotify_init1 for open-unlink lifecycle");
+
+    long wd_parent = raw_inotify_add_watch(parent_fd, lc_dir, IN_DELETE | IN_MODIFY | IN_CLOSE_WRITE);
+    long wd_self = raw_inotify_add_watch(self_fd, target, IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF);
+    require(wd_parent >= 0 && wd_self >= 0, "add parent and self watches for open-unlink");
+
+    /* Unlinking an open file emits parent IN_DELETE, but keeps the inode watch alive. */
+    require(unlink(target) == 0, "unlink open file");
+    read_expected_event(parent_fd, (int)wd_parent, IN_DELETE, "open.txt",
+                        "parent dir receives IN_DELETE on unlink of open file");
+    assert_no_events(self_fd, "unlinking open file must not emit IN_DELETE_SELF or IN_IGNORED yet");
+
+    /* Writing through the open fd still delivers IN_MODIFY to the live inode watch. */
+    require(write(file_fd, "still-open", 10) == 10, "write to unlinked open file");
+    read_expected_event(self_fd, (int)wd_self, IN_MODIFY, NULL,
+                        "live inode watch receives IN_MODIFY after unlink");
+    read_expected_event(parent_fd, (int)wd_parent, IN_MODIFY, "open.txt",
+                        "parent dir without IN_EXCL_UNLINK receives IN_MODIFY after unlink");
+
+    /* Closing the final fd emits IN_CLOSE_WRITE, then IN_DELETE_SELF, then IN_IGNORED. */
+    require(close(file_fd) == 0, "close final fd of unlinked file");
+    read_expected_event(parent_fd, (int)wd_parent, IN_CLOSE_WRITE, "open.txt",
+                        "parent dir receives IN_CLOSE_WRITE on final close");
+
+    int expected_wds[3] = {(int)wd_self, (int)wd_self, (int)wd_self};
+    uint32_t expected_masks[3] = {IN_CLOSE_WRITE, IN_DELETE_SELF, IN_IGNORED};
+    const char *expected_names[3] = {NULL, NULL, NULL};
+    read_exact_sequence(self_fd, expected_wds, expected_masks, expected_names, 3,
+                        "closing final fd emits IN_CLOSE_WRITE -> IN_DELETE_SELF -> IN_IGNORED");
+
+    errno = 0;
+    require(inotify_rm_watch(self_fd, (int)wd_self) == -1 && errno == EINVAL,
+            "retired open-file inode watch is removed");
+
+    require(close(parent_fd) == 0, "close open-lifecycle parent inotify fd");
+    require(close(self_fd) == 0, "close open-lifecycle self inotify fd");
+    require(rmdir(lc_dir) == 0, "rmdir open_lifecycle");
+}
+
+static void test_dup_and_hardlink_open_unlink_lifecycle(const char *dir)
+{
+    char lc_dir[256];
+    char link_a[272];
+    char link_b[272];
+    snprintf(lc_dir, sizeof(lc_dir), "%s/dup_hl_lifecycle", dir);
+    snprintf(link_a, sizeof(link_a), "%s/dup_hl_lifecycle/a.txt", dir);
+    snprintf(link_b, sizeof(link_b), "%s/dup_hl_lifecycle/b.txt", dir);
+
+    require(mkdir(lc_dir, 0755) == 0, "mkdir dup_hl_lifecycle");
+    int fd1 = open(link_a, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(fd1 >= 0, "open hardlink a.txt");
+    require(link(link_a, link_b) == 0, "create hardlink b.txt");
+    int fd2 = dup(fd1);
+    require(fd2 >= 0, "dup open hardlink fd");
+
+    int self_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(self_fd >= 0, "inotify_init1 for dup+hardlink lifecycle");
+    long wd_self = raw_inotify_add_watch(self_fd, link_b, IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF);
+    require(wd_self >= 0, "watch inode via link_b");
+
+    /*
+     * Remove the unopened hardlink first, then unlink the opened hardlink while
+     * fd1 and fd2 remain open: Linux keeps the inode watch alive until the final
+     * open descriptor on the unlinked dentry closes.
+     */
+    require(unlink(link_b) == 0, "unlink link_b while open");
+    require(unlink(link_a) == 0, "unlink link_a while open");
+    assert_no_events(self_fd, "unlinking all hardlinks while fds open keeps watch alive");
+
+    /* Closing fd1 still leaves fd2 holding the open file description. */
+    require(close(fd1) == 0, "close fd1 leaving dup fd2 open");
+    {
+        /* Closing one of two dup fds emits IN_CLOSE_WRITE (if observed) but never IN_DELETE_SELF. */
+        alignas(struct inotify_event) char drain[256];
+        for (;;) {
+            errno = 0;
+            ssize_t n = read(self_fd, drain, sizeof(drain));
+            if (n == -1 && errno == EAGAIN) {
+                break;
+            }
+            require(n >= (ssize_t)sizeof(struct inotify_event), "drain close(fd1) events");
+            ssize_t off = 0;
+            while (off < n) {
+                struct inotify_event *ev = (struct inotify_event *)(drain + off);
+                require((ev->mask & (IN_DELETE_SELF | IN_IGNORED)) == 0,
+                        "closing first dup fd must not emit IN_DELETE_SELF or IN_IGNORED");
+                off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
+            }
+        }
+    }
+
+    require(write(fd2, "dup", 3) == 3, "write via surviving dup fd2");
+    read_expected_event(self_fd, (int)wd_self, IN_MODIFY, NULL,
+                        "watch receives IN_MODIFY from surviving dup fd2");
+
+    require(close(fd2) == 0, "close final dup fd2");
+    int expected_wds[3] = {(int)wd_self, (int)wd_self, (int)wd_self};
+    uint32_t expected_masks[3] = {IN_CLOSE_WRITE, IN_DELETE_SELF, IN_IGNORED};
+    const char *expected_names[3] = {NULL, NULL, NULL};
+    read_exact_sequence(self_fd, expected_wds, expected_masks, expected_names, 3,
+                        "closing final dup fd emits IN_CLOSE_WRITE -> IN_DELETE_SELF -> IN_IGNORED");
+
+    require(close(self_fd) == 0, "close dup+hardlink inotify fd");
+    require(rmdir(lc_dir) == 0, "rmdir dup_hl_lifecycle");
+}
+
+static void test_open_dir_rmdir_lifecycle(const char *dir)
+{
+    char target_dir[256];
+    snprintf(target_dir, sizeof(target_dir), "%s/open_rmdir", dir);
+
+    require(mkdir(target_dir, 0755) == 0, "mkdir open_rmdir");
+    int dir_fd = open(target_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    require(dir_fd >= 0, "open directory fd before rmdir");
+
+    int parent_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int self_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(parent_fd >= 0 && self_fd >= 0, "inotify_init1 for open-dir rmdir");
+
+    long wd_parent = raw_inotify_add_watch(parent_fd, dir, IN_DELETE);
+    long wd_self = raw_inotify_add_watch(self_fd, target_dir, IN_DELETE_SELF);
+    require(wd_parent >= 0 && wd_self >= 0, "add parent and self dir watches");
+
+    require(rmdir(target_dir) == 0, "rmdir while directory fd is open");
+    read_expected_event(parent_fd, (int)wd_parent, IN_DELETE | IN_ISDIR, "open_rmdir",
+                        "parent receives IN_DELETE | IN_ISDIR on rmdir");
+    assert_no_events(self_fd, "rmdir with open dir fd defers IN_DELETE_SELF until close");
+
+    require(close(dir_fd) == 0, "close open directory fd");
+    int expected_wds[2] = {(int)wd_self, (int)wd_self};
+    uint32_t expected_masks[2] = {IN_DELETE_SELF, IN_IGNORED};
+    const char *expected_names[2] = {NULL, NULL};
+    read_exact_sequence(self_fd, expected_wds, expected_masks, expected_names, 2,
+                        "closing open dir fd emits exact IN_DELETE_SELF (no IN_ISDIR) -> IN_IGNORED");
+
+    require(close(parent_fd) == 0, "close open-dir parent inotify fd");
+    require(close(self_fd) == 0, "close open-dir self inotify fd");
+}
+
+static void test_rename_write_and_name_reuse_excl_unlink(const char *dir)
+{
+    char rw_dir[256];
+    char old_path[272];
+    char new_path[272];
+    char reuse_path[272];
+    snprintf(rw_dir, sizeof(rw_dir), "%s/rename_reuse", dir);
+    snprintf(old_path, sizeof(old_path), "%s/rename_reuse/old.txt", dir);
+    snprintf(new_path, sizeof(new_path), "%s/rename_reuse/new.txt", dir);
+    snprintf(reuse_path, sizeof(reuse_path), "%s/rename_reuse/reuse.txt", dir);
+
+    require(mkdir(rw_dir, 0755) == 0, "mkdir rename_reuse");
+
+    int fd_excl = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(fd_excl >= 0, "inotify_init1 for rename/reuse IN_EXCL_UNLINK");
+    long wd_excl = raw_inotify_add_watch(
+        fd_excl, rw_dir, IN_MODIFY | IN_CLOSE_WRITE | IN_EXCL_UNLINK);
+    require(wd_excl >= 0, "watch rename_reuse with IN_EXCL_UNLINK");
+
+    /* Renaming an open file keeps it Linked with its updated component name. */
+    int moved_fd = open(old_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(moved_fd >= 0, "create old.txt");
+    require(rename(old_path, new_path) == 0, "rename old.txt -> new.txt");
+    require(write(moved_fd, "moved", 5) == 5, "write after rename");
+    require(close(moved_fd) == 0, "close renamed file");
+
+    int moved_wds[2] = {(int)wd_excl, (int)wd_excl};
+    uint32_t moved_masks[2] = {IN_MODIFY, IN_CLOSE_WRITE};
+    const char *moved_names[2] = {"new.txt", "new.txt"};
+    read_exact_sequence(fd_excl, moved_wds, moved_masks, moved_names, 2,
+                        "write/close after rename delivers new.txt under IN_EXCL_UNLINK");
+    require(unlink(new_path) == 0, "unlink new.txt");
+
+    /* Unlinking reuse.txt and creating a new file at reuse.txt keeps old_fd Disconnected. */
+    int old_fd = open(reuse_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(old_fd >= 0, "create initial reuse.txt");
+    int self_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(self_fd >= 0, "inotify_init1 for reused name watches");
+    long wd_old = raw_inotify_add_watch(self_fd, reuse_path, IN_MODIFY | IN_DELETE_SELF);
+    require(wd_old >= 0, "watch initial reuse.txt inode");
+
+    require(unlink(reuse_path) == 0, "unlink initial reuse.txt");
+    int new_fd = open(reuse_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(new_fd >= 0, "create replacement reuse.txt");
+    long wd_new = raw_inotify_add_watch(self_fd, reuse_path, IN_MODIFY | IN_DELETE_SELF);
+    require(wd_new >= 0 && wd_new != wd_old, "replacement reuse.txt has distinct inode watch");
+
+    /* Writing to old unlinked fd is suppressed on IN_EXCL_UNLINK parent, but hits old inode watch. */
+    require(write(old_fd, "old", 3) == 3, "write to unlinked old reuse.txt fd");
+    assert_no_events(fd_excl, "IN_EXCL_UNLINK still suppresses unlinked old fd after name reuse");
+    read_expected_event(self_fd, (int)wd_old, IN_MODIFY, NULL,
+                        "old inode watch still receives IN_MODIFY after name reuse");
+
+    /* Writing to replacement linked fd is visible on IN_EXCL_UNLINK parent and hits new inode watch. */
+    require(write(new_fd, "new", 3) == 3, "write to replacement reuse.txt fd");
+    read_expected_event(fd_excl, (int)wd_excl, IN_MODIFY, "reuse.txt",
+                        "IN_EXCL_UNLINK delivers IN_MODIFY for replacement linked reuse.txt");
+    read_expected_event(self_fd, (int)wd_new, IN_MODIFY, NULL,
+                        "new inode watch receives IN_MODIFY");
+
+    require(close(old_fd) == 0, "close unlinked old reuse.txt fd");
+    assert_no_events(fd_excl, "IN_EXCL_UNLINK suppresses IN_CLOSE_WRITE for unlinked old fd");
+    int old_retire_wds[2] = {(int)wd_old, (int)wd_old};
+    uint32_t old_retire_masks[2] = {IN_DELETE_SELF, IN_IGNORED};
+    const char *old_retire_names[2] = {NULL, NULL};
+    read_exact_sequence(self_fd, old_retire_wds, old_retire_masks, old_retire_names, 2,
+                        "closing unlinked old fd retires only old inode watch");
+
+    require(close(new_fd) == 0, "close replacement reuse.txt fd");
+    read_expected_event(fd_excl, (int)wd_excl, IN_CLOSE_WRITE, "reuse.txt",
+                        "closing replacement reuse.txt emits IN_CLOSE_WRITE");
+    require(unlink(reuse_path) == 0, "unlink replacement reuse.txt");
+    int new_retire_wds[2] = {(int)wd_new, (int)wd_new};
+    read_exact_sequence(self_fd, new_retire_wds, old_retire_masks, old_retire_names, 2,
+                        "unlinking closed replacement reuse.txt retires new inode watch");
+
+    require(close(self_fd) == 0, "close reuse self inotify fd");
+    require(close(fd_excl) == 0, "close reuse excl inotify fd");
+    require(rmdir(rw_dir) == 0, "rmdir rename_reuse");
+}
+
+static void test_single_fd_unlink_event_order(const char *dir)
+{
+    char ord_dir[256];
+    char target[272];
+    snprintf(ord_dir, sizeof(ord_dir), "%s/order_dir", dir);
+    snprintf(target, sizeof(target), "%s/order_dir/order.txt", dir);
+
+    require(mkdir(ord_dir, 0755) == 0, "mkdir order_dir");
+    int f = open(target, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(f >= 0, "create order.txt");
+    require(close(f) == 0, "close order.txt before unlink");
+
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(fd >= 0, "inotify_init1 for single-fd event order");
+    long wd_parent = raw_inotify_add_watch(fd, ord_dir, IN_DELETE);
+    long wd_file = raw_inotify_add_watch(fd, target, IN_DELETE_SELF);
+    require(wd_parent >= 0 && wd_file >= 0, "watch parent and file on same inotify fd");
+
+    require(unlink(target) == 0, "unlink closed order.txt");
+
+    /*
+     * On Linux, d_delete_notify() releases the last dentry reference
+     * (IN_DELETE_SELF -> IN_IGNORED) before fsnotify_unlink() emits IN_DELETE.
+     */
+    int expected_wds[3] = {(int)wd_file, (int)wd_file, (int)wd_parent};
+    uint32_t expected_masks[3] = {IN_DELETE_SELF, IN_IGNORED, IN_DELETE};
+    const char *expected_names[3] = {NULL, NULL, "order.txt"};
+    read_exact_sequence(fd, expected_wds, expected_masks, expected_names, 3,
+                        "single-fd unlink emits IN_DELETE_SELF -> IN_IGNORED -> IN_DELETE");
+
+    require(close(fd) == 0, "close single-fd order inotify fd");
+    require(rmdir(ord_dir) == 0, "rmdir order_dir");
+}
+
 int main(void)
 {
     const char *dir = "/tmp/starry_bugfix_inotify_add_watch";
@@ -598,6 +904,11 @@ int main(void)
     test_may_read_permission(dir);
     test_hardlink_inode_identity(dir);
     test_rmdir_delete_self_clears_isdir(dir);
+    test_open_file_unlink_lifecycle(dir);
+    test_dup_and_hardlink_open_unlink_lifecycle(dir);
+    test_open_dir_rmdir_lifecycle(dir);
+    test_rename_write_and_name_reuse_excl_unlink(dir);
+    test_single_fd_unlink_event_order(dir);
 
     require(rmdir(dir) == 0, "rmdir /tmp/starry_bugfix_inotify_add_watch");
     printf("PASS: bugfix-inotify-add-watch\n");

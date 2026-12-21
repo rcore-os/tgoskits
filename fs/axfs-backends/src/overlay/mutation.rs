@@ -484,6 +484,22 @@ fn discard_directory_temporary(txn: &mut NamespaceWrite<'_>, temporary: &Tempora
     temporary.discard(txn);
 }
 
+fn mark_overlay_entry_removed(entry: &DirEntry) {
+    if entry.is_dir() {
+        if let Ok(dir) = entry.downcast::<OverlayDir>() {
+            dir.mark_removed();
+        }
+    } else if let Ok(file) = entry.downcast::<OverlayFile>() {
+        let zero_links = match file.owner.upper() {
+            None => true,
+            Some(upper) => upper.metadata().is_ok_and(|meta| meta.nlink == 0),
+        };
+        if zero_links {
+            file.owner.mark_removed();
+        }
+    }
+}
+
 fn whiteout_removal(result: NamespaceOutcome<InstallEffect>) -> NamespaceOutcome<RemoveEffect> {
     let effect = match result.effect {
         InstallEffect::Installed(_) => RemoveEffect::Removed,
@@ -526,8 +542,13 @@ impl NamespaceDirMutOps for OverlayDir {
         let Some(entry) = slot.entry() else {
             return NamespaceOutcome::rejected(RemoveEffect::Unchanged, VfsError::NotFound);
         };
-        self.unlink_merged(txn, slot.key().as_str(), entry)
-            .unwrap_or_else(|error| NamespaceOutcome::rejected(RemoveEffect::Unchanged, error))
+        let outcome = self
+            .unlink_merged(txn, slot.key().as_str(), entry)
+            .unwrap_or_else(|error| NamespaceOutcome::rejected(RemoveEffect::Unchanged, error));
+        if matches!(outcome.effect, RemoveEffect::Removed) {
+            mark_overlay_entry_removed(entry);
+        }
+        outcome
     }
 
     fn rename_in(

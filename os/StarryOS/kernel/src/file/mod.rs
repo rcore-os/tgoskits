@@ -86,11 +86,15 @@ pub struct InodeKey {
 }
 
 impl InodeKey {
+    pub(crate) const fn new(filesystem: FilesystemId, inode: u64) -> Self {
+        Self { filesystem, inode }
+    }
+
     pub(crate) fn for_location(location: &Location) -> Self {
-        Self {
-            filesystem: location.mountpoint().filesystem_id(),
-            inode: location.entry().inode(),
-        }
+        Self::new(
+            location.mountpoint().filesystem_id(),
+            location.entry().inode(),
+        )
     }
 }
 

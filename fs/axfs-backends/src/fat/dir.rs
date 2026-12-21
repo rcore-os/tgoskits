@@ -1,5 +1,11 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
-use core::{any::Any, mem, ops::Deref, time::Duration};
+use core::{
+    any::Any,
+    mem,
+    ops::Deref,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use axfs_ng_vfs::{
     CanonicalSlot, CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps,
@@ -21,6 +27,7 @@ pub struct FatDirNode {
     inner: FsRef<ff::Dir<'static>>,
     inode: u64,
     this: WeakDirEntry,
+    removed: AtomicBool,
 }
 
 impl FatDirNode {
@@ -37,7 +44,12 @@ impl FatDirNode {
             inner: FsRef::new(unsafe { mem::transmute::<ff::Dir, ff::Dir>(dir) }),
             inode,
             this,
+            removed: AtomicBool::new(false),
         }))
+    }
+
+    fn mark_removed(&self) {
+        self.removed.store(true, Ordering::Release);
     }
 
     fn create_entry(
@@ -382,6 +394,7 @@ impl NamespaceDirMutOps for FatDirNode {
             effect = RemoveEffect::Indeterminate;
             victim.replace(&fs, None)?;
             parent.remove(slot.key().as_str()).map_err(into_vfs_err)?;
+            victim.mark_removed();
             effect = RemoveEffect::Removed;
             self.fs.flush_metadata_buffer(&fs)
         })();
@@ -432,6 +445,7 @@ impl NamespaceDirMutOps for FatDirNode {
                 effect.target = SlotAfter::Indeterminate;
                 victim.replace(&fs, None)?;
                 to.remove(target.key().as_str()).map_err(into_vfs_err)?;
+                victim.mark_removed();
                 effect.target = SlotAfter::Absent;
                 self.fs.flush_metadata_buffer(&fs)?;
             }
@@ -489,6 +503,13 @@ impl Cursor {
             file.fs.retire_file(txn, entry.clone());
         }
         Ok(cursor)
+    }
+
+    fn mark_removed(&self) {
+        match self {
+            Self::File(node) => node.mark_removed(),
+            Self::Directory(node) => node.mark_removed(),
+        }
     }
 
     fn replace(
@@ -559,10 +580,18 @@ fn validate_create_name(name: ValidatedName<'_>) -> VfsResult<()> {
 
 impl Drop for FatDirNode {
     fn drop(&mut self) {
-        let mut filesystem = self.fs.lock();
-        // fatfs can flush a file-backed cursor during drop. Keep the owner
-        // alive and serialize the flush with all other FAT operations.
-        self.inner.replace(&filesystem, None);
-        filesystem.release_inode(self.inode);
+        let removed = self.removed.load(Ordering::Acquire);
+        {
+            let mut filesystem = self.fs.lock();
+            // fatfs can flush a file-backed cursor during drop. Keep the owner
+            // alive and serialize the flush with all other FAT operations.
+            self.inner.replace(&filesystem, None);
+            if !removed {
+                filesystem.release_inode(self.inode);
+                return;
+            }
+        }
+        self.fs.notify_inode_retired(self.inode);
+        self.fs.lock().release_inode(self.inode);
     }
 }

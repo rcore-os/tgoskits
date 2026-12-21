@@ -1,5 +1,10 @@
 use alloc::{sync::Arc, vec};
-use core::{any::Any, mem, ops::Deref};
+use core::{
+    any::Any,
+    mem,
+    ops::Deref,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use axfs_ng_vfs::{
     FileNode, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType,
@@ -17,6 +22,7 @@ pub struct FatFileNode {
     pub(super) fs: Arc<FatFilesystem>,
     pub(super) inner: FsRef<ff::File<'static>>,
     inode: u64,
+    removed: AtomicBool,
 }
 
 impl FatFileNode {
@@ -27,7 +33,12 @@ impl FatFileNode {
             // Drop clears the cursor under the filesystem lock before releasing that Arc.
             inner: FsRef::new(unsafe { mem::transmute::<ff::File, ff::File>(file) }),
             inode,
+            removed: AtomicBool::new(false),
         }))
+    }
+
+    pub(super) fn mark_removed(&self) {
+        self.removed.store(true, Ordering::Release);
     }
 }
 
@@ -164,10 +175,18 @@ impl RegularFileOps for FatFileNode {
 
 impl Drop for FatFileNode {
     fn drop(&mut self) {
-        let mut filesystem = self.fs.lock();
-        // fatfs can flush a file-backed cursor during drop. Keep the owner
-        // alive and serialize the flush with all other FAT operations.
-        self.inner.replace(&filesystem, None);
-        filesystem.release_inode(self.inode);
+        let removed = self.removed.load(Ordering::Acquire);
+        {
+            let mut filesystem = self.fs.lock();
+            // fatfs can flush a file-backed cursor during drop. Keep the owner
+            // alive and serialize the flush with all other FAT operations.
+            self.inner.replace(&filesystem, None);
+            if !removed {
+                filesystem.release_inode(self.inode);
+                return;
+            }
+        }
+        self.fs.notify_inode_retired(self.inode);
+        self.fs.lock().release_inode(self.inode);
     }
 }

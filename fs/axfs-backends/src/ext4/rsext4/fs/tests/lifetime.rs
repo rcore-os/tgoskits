@@ -694,3 +694,46 @@ fn dropping_uncached_surviving_alias_reaps_dirty_file_immediately() {
         );
     });
 }
+
+#[cfg(feature = "vfs")]
+#[test]
+fn ext4_inode_lifecycle_observer_fires_once_after_final_reference_drops() {
+    use alloc::{sync::Arc, vec::Vec};
+
+    use ax_fs_ng::os::memory::test_support::with_test_page_provider;
+    use ax_sync::Mutex;
+    use axfs_ng_vfs::{FilesystemId, InodeId, InodeLifecycleObserver};
+
+    struct RecordingObserver(Mutex<Vec<(FilesystemId, InodeId)>>);
+    impl InodeLifecycleObserver for RecordingObserver {
+        fn on_inode_retired(&self, filesystem: FilesystemId, inode: InodeId) {
+            self.0.lock().push((filesystem, inode));
+        }
+    }
+
+    with_test_page_provider(true, |_| {
+        let (_filesystem, root, _) = sync_policy::background_mount();
+        let fs_id = root.mountpoint().filesystem_id();
+        let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+        let weak: alloc::sync::Weak<dyn InodeLifecycleObserver> =
+            Arc::downgrade(&observer) as alloc::sync::Weak<dyn InodeLifecycleObserver>;
+        root.mountpoint()
+            .domain()
+            .register_inode_lifecycle_observer(weak);
+
+        let file = create_regular(&root, "watched-open");
+        let expected_inode = InodeId::new(file.inode());
+        let cached = CachedFile::get_or_create(file.clone()).unwrap();
+        drop(file);
+
+        root.unlink("watched-open", false).unwrap();
+        assert!(
+            observer.0.lock().is_empty(),
+            "open cached file must defer inode retirement across unlink"
+        );
+
+        drop(cached);
+        let retired = core::mem::take(&mut *observer.0.lock());
+        assert_eq!(retired, vec![(fs_id, expected_inode)]);
+    });
+}

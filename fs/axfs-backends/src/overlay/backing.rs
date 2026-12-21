@@ -6,7 +6,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::any::Any;
+use core::{
+    any::Any,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
@@ -116,6 +119,7 @@ pub(super) struct InodeOwner {
     origin: Location,
     origin_key: Option<NativeInode>,
     state: Mutex<InodeState>,
+    removed: AtomicBool,
 }
 
 impl InodeOwners {
@@ -153,6 +157,7 @@ impl InodeOwners {
                 copied_slots: Vec::new(),
                 installed_key: None,
             }),
+            removed: AtomicBool::new(false),
         });
         if registered {
             self.0.lock().insert(key, Arc::downgrade(&owner));
@@ -168,6 +173,10 @@ impl InodeOwner {
 
     pub(super) fn upper(&self) -> Option<Location> {
         self.state.lock().upper.clone()
+    }
+
+    pub(super) fn mark_removed(&self) {
+        self.removed.store(true, Ordering::Release);
     }
 
     pub(super) fn copied(
@@ -194,17 +203,22 @@ impl InodeOwner {
 impl Drop for InodeOwner {
     fn drop(&mut self) {
         if let Some(fs) = self.fs.upgrade() {
-            let mut owners = fs.owners.0.lock();
-            for key in [self.origin_key, self.state.get_mut().installed_key]
-                .into_iter()
-                .flatten()
             {
-                if owners
-                    .get(&key)
-                    .is_some_and(|owner| core::ptr::eq(owner.as_ptr(), self))
+                let mut owners = fs.owners.0.lock();
+                for key in [self.origin_key, self.state.get_mut().installed_key]
+                    .into_iter()
+                    .flatten()
                 {
-                    owners.remove(&key);
+                    if owners
+                        .get(&key)
+                        .is_some_and(|owner| core::ptr::eq(owner.as_ptr(), self))
+                    {
+                        owners.remove(&key);
+                    }
                 }
+            }
+            if *self.removed.get_mut() {
+                fs.notify_inode_retired(self.inode);
             }
         }
     }

@@ -6,7 +6,10 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::any::Any;
+use core::{
+    any::Any,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use ax_sync::Mutex;
 use axfs_ng_vfs::{
@@ -26,6 +29,7 @@ pub(super) struct OverlayDir {
     pub(super) this: WeakDirEntry,
     pub(super) backing: Mutex<OverlayBacking>,
     inode: u64,
+    removed: AtomicBool,
 }
 
 pub(super) fn lookup_native(
@@ -66,6 +70,7 @@ impl OverlayDir {
                     fs,
                     this,
                     backing: Mutex::new(OverlayBacking::Directory { upper, lowers }),
+                    removed: AtomicBool::new(false),
                 }))
             },
             reference,
@@ -384,5 +389,19 @@ impl DirNodeOps for OverlayDir {
             .as_dir()?
             .inner()
             .map_extents(offset, len, target, extent_limit)
+    }
+}
+
+impl OverlayDir {
+    pub(super) fn mark_removed(&self) {
+        self.removed.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for OverlayDir {
+    fn drop(&mut self) {
+        if *self.removed.get_mut() {
+            self.fs.notify_inode_retired(self.inode);
+        }
     }
 }

@@ -1,16 +1,13 @@
 use core::ffi::{c_char, c_int};
 
 use axfs_ng_vfs::{AccessPolicy, NodePermission};
-use linux_raw_sys::general::{
-    AT_FDCWD, AT_SYMLINK_NOFOLLOW, IN_CLOEXEC, IN_DONT_FOLLOW, IN_MASK_ADD, IN_MASK_CREATE,
-    IN_NONBLOCK, IN_ONLYDIR,
-};
+use linux_raw_sys::general::{AT_FDCWD, AT_SYMLINK_NOFOLLOW, IN_CLOEXEC, IN_NONBLOCK};
 
 use crate::{
     StarryError, StarryResult,
     file::{
         FileLike, InodeKey, add_file_like, get_file_like,
-        inotify::{ALL_INOTIFY_BITS, Inotify},
+        inotify::{Inotify, ValidatedWatchMask},
         resolve_at,
     },
     mm::vm_load_path_string,
@@ -38,14 +35,10 @@ pub fn sys_inotify_add_watch(
     // Match Linux SYSCALL_DEFINE3(inotify_add_watch) validation order:
     // validate mask bits before resolving fd, then verify fd and flag conflicts
     // before touching the user pathname.
-    if mask == 0 || (mask & !ALL_INOTIFY_BITS) != 0 {
-        return Err(StarryError::InvalidInput);
-    }
+    let validated_mask = ValidatedWatchMask::parse_bits(mask)?;
 
     let file = get_file_like(fd)?;
-    if (mask & IN_MASK_ADD != 0) && (mask & IN_MASK_CREATE != 0) {
-        return Err(StarryError::InvalidInput);
-    }
+    let request = validated_mask.into_request()?;
     let inotify = file
         .downcast_arc::<Inotify>()
         .map_err(|_| StarryError::InvalidInput)?;
@@ -54,7 +47,7 @@ pub fn sys_inotify_add_watch(
     debug!("sys_inotify_add_watch <= fd: {fd}, path: {path}, mask: {mask:#x}");
 
     let cred = current.as_thread().cred();
-    let resolve_flags = if mask & IN_DONT_FOLLOW != 0 {
+    let resolve_flags = if request.dont_follow {
         AT_SYMLINK_NOFOLLOW
     } else {
         0
@@ -62,14 +55,16 @@ pub fn sys_inotify_add_watch(
     let location = resolve_at(AT_FDCWD, Some(&path), resolve_flags, &cred)?
         .into_file()
         .ok_or(StarryError::InvalidInput)?;
-    if mask & IN_ONLYDIR != 0 {
+    if request.only_dir {
         location.check_is_dir()?;
     }
     // Match Linux inotify_find_inode(): caller must have MAY_READ on the target.
     cred.check_access(&location, NodePermission::OTHER_READ)?;
 
     let inode = InodeKey::for_location(&location);
-    inotify.add_watch(inode, mask).map(|wd| wd as isize)
+    inotify
+        .add_watch(inode, request.options)
+        .map(|wd| wd as isize)
 }
 
 pub fn sys_inotify_rm_watch(fd: c_int, wd: c_int) -> StarryResult<isize> {

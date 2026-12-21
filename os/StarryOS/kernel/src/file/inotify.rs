@@ -1,7 +1,6 @@
 use alloc::{
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
-    string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -11,7 +10,10 @@ use core::{
 };
 
 use ax_lazyinit::LazyLock;
-use axfs_ng_vfs::{Location, VfsError};
+use axfs_ng_vfs::{
+    FilesystemId, InodeId, InodeLifecycleObserver, Location, LocationBinding, NodeType,
+    RemovedEntry,
+};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
@@ -27,7 +29,7 @@ use crate::{
     StarryError, StarryResult,
     file::{FileLike, InodeKey, IoDst, IoSrc, StatfsIdentity},
     mm::VmMutPtr,
-    sync::Mutex,
+    sync::RawSpinLock,
     task::{
         current_user_task,
         future::{block_on_user, poll_io},
@@ -38,7 +40,7 @@ const INOTIFY_EVENT_SIZE: usize = 16;
 const MAX_QUEUED_EVENTS: usize = 1024;
 
 /// All valid `IN_*` bits accepted by Linux `inotify_add_watch`.
-pub(crate) const ALL_INOTIFY_BITS: u32 = IN_ALL_EVENTS
+const ALL_INOTIFY_BITS: u32 = IN_ALL_EVENTS
     | IN_UNMOUNT
     | IN_Q_OVERFLOW
     | IN_IGNORED
@@ -50,6 +52,75 @@ pub(crate) const ALL_INOTIFY_BITS: u32 = IN_ALL_EVENTS
     | IN_ISDIR
     | IN_ONESHOT;
 
+/// Stage-1 validated `inotify_add_watch` mask (non-zero, no unknown bits).
+///
+/// Linux validates mask bits before resolving the file descriptor (`EBADF`),
+/// and validates flag combinations (`IN_MASK_ADD | IN_MASK_CREATE`) only after
+/// resolving `fd` and before touching the user pathname.
+pub(crate) struct ValidatedWatchMask(u32);
+
+impl ValidatedWatchMask {
+    /// Validates that `mask` is non-zero and contains only known `IN_*` bits.
+    pub(crate) fn parse_bits(mask: u32) -> StarryResult<Self> {
+        if mask == 0 || (mask & !ALL_INOTIFY_BITS) != 0 {
+            return Err(StarryError::InvalidInput);
+        }
+        Ok(Self(mask))
+    }
+
+    /// Validates mutually exclusive watch flags and decodes path/watch options.
+    pub(crate) fn into_request(self) -> StarryResult<WatchRequest> {
+        let mask = self.0;
+        let add = mask & IN_MASK_ADD != 0;
+        let create_only = mask & IN_MASK_CREATE != 0;
+        if add && create_only {
+            return Err(StarryError::InvalidInput);
+        }
+        let update_mode = if create_only {
+            WatchUpdateMode::CreateOnly
+        } else if add {
+            WatchUpdateMode::Add
+        } else {
+            WatchUpdateMode::Replace
+        };
+        Ok(WatchRequest {
+            only_dir: mask & IN_ONLYDIR != 0,
+            dont_follow: mask & IN_DONT_FOLLOW != 0,
+            options: WatchOptions {
+                event_mask: mask & IN_ALL_EVENTS,
+                oneshot: mask & IN_ONESHOT != 0,
+                excl_unlink: mask & IN_EXCL_UNLINK != 0,
+                update_mode,
+            },
+        })
+    }
+}
+
+/// Decoded `inotify_add_watch` request split into path-resolution flags and
+/// watch-state options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WatchRequest {
+    pub(crate) only_dir: bool,
+    pub(crate) dont_follow: bool,
+    pub(crate) options: WatchOptions,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchUpdateMode {
+    Replace,
+    Add,
+    CreateOnly,
+}
+
+/// Parsed watch options accepted by [`Inotify::add_watch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WatchOptions {
+    event_mask: u32,
+    oneshot: bool,
+    excl_unlink: bool,
+    update_mode: WatchUpdateMode,
+}
+
 #[derive(Clone)]
 struct Watch {
     inode: InodeKey,
@@ -58,26 +129,55 @@ struct Watch {
     excl_unlink: bool,
 }
 
-/// Snapshot of a removed directory entry captured before namespace unlink.
-pub struct RemovedInotifyTarget {
-    inode: InodeKey,
-    parent: Option<(InodeKey, String)>,
-    is_dir: bool,
-    last_link: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingState {
+    Linked,
+    Disconnected,
+    Indeterminate,
+    Unbound,
 }
 
-impl RemovedInotifyTarget {
-    /// Captures the inode identity, parent directory entry, and final-link
-    /// status of `loc` prior to unlink.
-    pub fn from_location(loc: &Location, is_dir: bool) -> Self {
-        let last_link = is_dir || loc.metadata().map_or(true, |meta| meta.nlink <= 1);
+/// Consistent event snapshot derived from a single `Location::position()` read.
+struct LocationSnapshot {
+    inode: InodeKey,
+    parent: Option<(InodeKey, Arc<str>)>,
+    binding: BindingState,
+}
+
+impl LocationSnapshot {
+    fn from_location(loc: &Location) -> Self {
+        let pos = loc.position();
+        let binding = match pos.binding {
+            LocationBinding::Linked => BindingState::Linked,
+            LocationBinding::Disconnected => BindingState::Disconnected,
+            LocationBinding::Indeterminate => BindingState::Indeterminate,
+            LocationBinding::Root | LocationBinding::Anonymous => BindingState::Unbound,
+        };
+        let parent = pos
+            .parent
+            .filter(|_| !pos.name.is_empty())
+            .map(|parent| (InodeKey::for_location(&parent), pos.name));
         Self {
             inode: InodeKey::for_location(loc),
-            parent: location_parent_and_name(loc),
-            is_dir,
-            last_link,
+            parent,
+            binding,
         }
     }
+}
+
+/// Explicit dispatch unit separating ordinary watch notifications from
+/// terminal watch retirement.
+enum WatchDispatch {
+    Event {
+        wd: i32,
+        mask: u32,
+        name: Option<Arc<str>>,
+        retire_oneshot: bool,
+    },
+    Retire {
+        wd: i32,
+        emit_delete_self: bool,
+    },
 }
 
 #[derive(Default)]
@@ -89,58 +189,65 @@ struct InotifyState {
 
 pub struct Inotify {
     non_blocking: AtomicBool,
-    state: Mutex<InotifyState>,
+    state: RawSpinLock<InotifyState>,
     poll_rx: PollSet,
 }
 
-static INOTIFY_INSTANCES: LazyLock<Mutex<Vec<Weak<Inotify>>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+struct InotifyLifecycleObserver;
+
+impl InodeLifecycleObserver for InotifyLifecycleObserver {
+    fn on_inode_retired(&self, filesystem: FilesystemId, inode: InodeId) {
+        notify_inode_retired(InodeKey::new(filesystem, inode.get()));
+    }
+}
+
+static INOTIFY_INSTANCES: LazyLock<RawSpinLock<Vec<Weak<Inotify>>>> =
+    LazyLock::new(|| RawSpinLock::new(Vec::new()));
+
+static LIFECYCLE_OBSERVER: LazyLock<Arc<InotifyLifecycleObserver>> = LazyLock::new(|| {
+    let observer = Arc::new(InotifyLifecycleObserver);
+    let weak: Weak<dyn InodeLifecycleObserver> =
+        Arc::downgrade(&observer) as Weak<dyn InodeLifecycleObserver>;
+    ax_fs_ng::filesystem_domain().register_inode_lifecycle_observer(weak);
+    observer
+});
 
 impl Inotify {
     pub fn new() -> Arc<Self> {
+        let _ = &*LIFECYCLE_OBSERVER;
         let inotify = Arc::new(Self {
             non_blocking: AtomicBool::new(false),
-            state: Mutex::new(InotifyState {
+            state: RawSpinLock::new(InotifyState {
                 next_wd: 1,
                 ..InotifyState::default()
             }),
             poll_rx: PollSet::new(),
         });
-        INOTIFY_INSTANCES.lock().push(Arc::downgrade(&inotify));
+        INOTIFY_INSTANCES
+            .lock_irqsave()
+            .push(Arc::downgrade(&inotify));
         inotify
     }
 
-    pub fn add_watch(&self, inode: InodeKey, mask: u32) -> StarryResult<i32> {
-        if mask == 0 || (mask & !ALL_INOTIFY_BITS) != 0 {
-            return Err(StarryError::InvalidInput);
-        }
-        if (mask & IN_MASK_ADD != 0) && (mask & IN_MASK_CREATE != 0) {
-            return Err(StarryError::InvalidInput);
-        }
-
-        let event_mask = mask & IN_ALL_EVENTS;
-        let oneshot = mask & IN_ONESHOT != 0;
-        let excl_unlink = mask & IN_EXCL_UNLINK != 0;
-        let replace = mask & IN_MASK_ADD == 0;
-        let create_only = mask & IN_MASK_CREATE != 0;
-
-        let mut state = self.state.lock();
+    pub(crate) fn add_watch(&self, inode: InodeKey, options: WatchOptions) -> StarryResult<i32> {
+        let mut state = self.state.lock_irqsave();
         if let Some((wd, watch)) = state
             .watches
             .iter_mut()
             .find(|(_, watch)| watch.inode == inode)
         {
-            if create_only {
-                return Err(StarryError::AlreadyExists);
-            }
-            if replace {
-                watch.mask = event_mask;
-                watch.oneshot = oneshot;
-                watch.excl_unlink = excl_unlink;
-            } else {
-                watch.mask |= event_mask;
-                watch.oneshot |= oneshot;
-                watch.excl_unlink |= excl_unlink;
+            match options.update_mode {
+                WatchUpdateMode::CreateOnly => return Err(StarryError::AlreadyExists),
+                WatchUpdateMode::Replace => {
+                    watch.mask = options.event_mask;
+                    watch.oneshot = options.oneshot;
+                    watch.excl_unlink = options.excl_unlink;
+                }
+                WatchUpdateMode::Add => {
+                    watch.mask |= options.event_mask;
+                    watch.oneshot |= options.oneshot;
+                    watch.excl_unlink |= options.excl_unlink;
+                }
             }
             return Ok(*wd);
         }
@@ -151,132 +258,173 @@ impl Inotify {
             wd,
             Watch {
                 inode,
-                mask: event_mask,
-                oneshot,
-                excl_unlink,
+                mask: options.event_mask,
+                oneshot: options.oneshot,
+                excl_unlink: options.excl_unlink,
             },
         );
         Ok(wd)
     }
 
     pub fn rm_watch(&self, wd: i32) -> StarryResult {
-        let mut state = self.state.lock();
-        if state.watches.remove(&wd).is_none() {
-            return Err(StarryError::InvalidInput);
+        let woke = {
+            let mut state = self.state.lock_irqsave();
+            if !state.watches.contains_key(&wd) {
+                return Err(StarryError::InvalidInput);
+            }
+            Self::commit_dispatches(
+                &mut state,
+                alloc::vec![WatchDispatch::Retire {
+                    wd,
+                    emit_delete_self: false,
+                }],
+            )
+        };
+        if woke {
+            // Inotify event is queued before waking readers.
+            unsafe { self.poll_rx.wake(IoEvents::IN) };
         }
-        Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
-        drop(state);
-        // Inotify event is queued before waking readers.
-        unsafe { self.poll_rx.wake(IoEvents::IN) };
         Ok(())
     }
 
-    fn notify_inode(
-        &self,
-        target: Option<InodeKey>,
-        parent: Option<(InodeKey, &str)>,
-        exact_mask: u32,
-        parent_mask: u32,
-        unlinked: bool,
-    ) {
-        let mut state = self.state.lock();
-        let events = state
-            .watches
-            .iter()
-            .filter_map(|(wd, watch)| {
-                if unlinked && watch.excl_unlink {
-                    return None;
-                }
-                if exact_mask != 0
-                    && target == Some(watch.inode)
-                    && watch.mask & (exact_mask & IN_ALL_EVENTS) != 0
-                {
-                    Some((*wd, exact_mask, None, watch.oneshot))
-                } else if let Some((parent_inode, name)) = parent
-                    && parent_mask != 0
-                    && watch.inode == parent_inode
-                    && watch.mask & (parent_mask & IN_ALL_EVENTS) != 0
-                {
-                    Some((*wd, parent_mask, Some(String::from(name)), watch.oneshot))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-
-        if events.is_empty() {
-            return;
-        }
-        for (wd, mask, name, oneshot) in events {
-            Self::push_event(&mut state.queue, wd, mask, name.as_deref());
-            if oneshot && state.watches.remove(&wd).is_some() {
-                Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+    fn dispatch_and_wake(&self, collect: impl FnOnce(&InotifyState) -> Vec<WatchDispatch>) {
+        let woke = {
+            let mut state = self.state.lock_irqsave();
+            let dispatches = collect(&state);
+            if dispatches.is_empty() {
+                false
+            } else {
+                Self::commit_dispatches(&mut state, dispatches)
             }
+        };
+        if woke {
+            // Inotify events are queued before waking readers.
+            unsafe { self.poll_rx.wake(IoEvents::IN) };
         }
-        drop(state);
-        // Inotify events are queued before waking readers.
-        unsafe { self.poll_rx.wake(IoEvents::IN) };
     }
 
-    fn notify_delete(&self, removed: &RemovedInotifyTarget) {
-        let dir_mask = if removed.is_dir { IN_ISDIR } else { 0 };
-        let parent = removed
-            .parent
-            .as_ref()
-            .map(|(inode, name)| (*inode, name.as_str()));
-        let mut state = self.state.lock();
-        let events = state
-            .watches
-            .iter()
-            .filter_map(|(wd, watch)| {
-                if removed.last_link
-                    && watch.inode == removed.inode
-                    && watch.mask & IN_DELETE_SELF != 0
-                {
-                    // Linux inotify_handle_inode_event() clears IN_ISDIR on IN_DELETE_SELF.
-                    Some((*wd, IN_DELETE_SELF, None, watch.oneshot))
-                } else if let Some((parent_inode, name)) = parent
-                    && watch.inode == parent_inode
-                    && watch.mask & IN_DELETE != 0
-                {
-                    Some((
-                        *wd,
-                        IN_DELETE | dir_mask,
-                        Some(String::from(name)),
-                        watch.oneshot,
-                    ))
-                } else {
-                    None
+    fn commit_dispatches(state: &mut InotifyState, dispatches: Vec<WatchDispatch>) -> bool {
+        let mut queued = false;
+        for dispatch in dispatches {
+            match dispatch {
+                WatchDispatch::Event {
+                    wd,
+                    mask,
+                    name,
+                    retire_oneshot,
+                } => {
+                    Self::push_event(&mut state.queue, wd, mask, name.as_deref());
+                    queued = true;
+                    if retire_oneshot && state.watches.remove(&wd).is_some() {
+                        Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+                    }
                 }
-            })
-            .collect::<Vec<_>>();
-
-        let mut removed_self_wds = Vec::new();
-        if removed.last_link {
-            for (wd, watch) in &state.watches {
-                if watch.inode == removed.inode {
-                    removed_self_wds.push(*wd);
+                WatchDispatch::Retire {
+                    wd,
+                    emit_delete_self,
+                } => {
+                    // Removing the watch entry guards termination so each watch
+                    // emits IN_DELETE_SELF / IN_IGNORED at most once.
+                    if state.watches.remove(&wd).is_some() {
+                        if emit_delete_self {
+                            // Linux inotify_handle_inode_event() clears IN_ISDIR on IN_DELETE_SELF.
+                            Self::push_event(&mut state.queue, wd, IN_DELETE_SELF, None);
+                        }
+                        Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+                        queued = true;
+                    }
                 }
             }
         }
+        queued
+    }
 
-        if events.is_empty() && removed_self_wds.is_empty() {
-            return;
-        }
-        for (wd, mask, name, oneshot) in events {
-            Self::push_event(&mut state.queue, wd, mask, name.as_deref());
-            if oneshot && state.watches.remove(&wd).is_some() {
-                Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
-            }
-        }
-        for wd in removed_self_wds {
-            if state.watches.remove(&wd).is_some() {
-                Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
-            }
-        }
-        drop(state);
-        // Delete events are queued before waking readers.
-        unsafe { self.poll_rx.wake(IoEvents::IN) };
+    fn notify_snapshot(&self, snapshot: &LocationSnapshot, exact_mask: u32, parent_mask: u32) {
+        self.dispatch_and_wake(|state| {
+            state
+                .watches
+                .iter()
+                .filter_map(|(wd, watch)| {
+                    if exact_mask != 0
+                        && watch.inode == snapshot.inode
+                        && watch.mask & (exact_mask & IN_ALL_EVENTS) != 0
+                    {
+                        return Some(WatchDispatch::Event {
+                            wd: *wd,
+                            mask: exact_mask,
+                            name: None,
+                            retire_oneshot: watch.oneshot,
+                        });
+                    }
+                    let Some((parent_inode, name)) = &snapshot.parent else {
+                        return None;
+                    };
+                    if parent_mask == 0
+                        || watch.inode != *parent_inode
+                        || watch.mask & (parent_mask & IN_ALL_EVENTS) == 0
+                    {
+                        return None;
+                    }
+                    match snapshot.binding {
+                        BindingState::Linked => Some(WatchDispatch::Event {
+                            wd: *wd,
+                            mask: parent_mask,
+                            name: Some(name.clone()),
+                            retire_oneshot: watch.oneshot,
+                        }),
+                        BindingState::Disconnected if !watch.excl_unlink => {
+                            Some(WatchDispatch::Event {
+                                wd: *wd,
+                                mask: parent_mask,
+                                name: Some(name.clone()),
+                                retire_oneshot: watch.oneshot,
+                            })
+                        }
+                        // Indeterminate bindings must neither pretend to be linked nor
+                        // fabricate an unlinked decision; unbound entries have no parent.
+                        BindingState::Disconnected
+                        | BindingState::Indeterminate
+                        | BindingState::Unbound => None,
+                    }
+                })
+                .collect()
+        });
+    }
+
+    fn notify_parent_event(&self, parent: InodeKey, mask: u32, name: &Arc<str>) {
+        self.dispatch_and_wake(|state| {
+            state
+                .watches
+                .iter()
+                .filter_map(|(wd, watch)| {
+                    if watch.inode == parent && watch.mask & (mask & IN_ALL_EVENTS) != 0 {
+                        Some(WatchDispatch::Event {
+                            wd: *wd,
+                            mask,
+                            name: Some(name.clone()),
+                            retire_oneshot: watch.oneshot,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        });
+    }
+
+    fn retire_inode_watches(&self, inode: InodeKey) {
+        self.dispatch_and_wake(|state| {
+            state
+                .watches
+                .iter()
+                .filter_map(|(wd, watch)| {
+                    (watch.inode == inode).then_some(WatchDispatch::Retire {
+                        wd: *wd,
+                        emit_delete_self: watch.mask & IN_DELETE_SELF != 0,
+                    })
+                })
+                .collect()
+        });
     }
 
     fn push_event(queue: &mut VecDeque<Vec<u8>>, wd: i32, mask: u32, name: Option<&str>) {
@@ -322,17 +470,35 @@ impl FileLike for Inotify {
         block_on_user(
             &task,
             poll_io(self, IoEvents::IN, self.nonblocking(), || {
-                let mut state = self.state.lock();
                 let mut written = 0;
-                while let Some(event) = state.queue.front() {
-                    if dst.remaining_mut() < event.len() {
-                        if written == 0 {
-                            return Err(StarryError::InvalidInput);
+                loop {
+                    let event = {
+                        let mut state = self.state.lock_irqsave();
+                        let Some(front) = state.queue.front() else {
+                            break;
+                        };
+                        if dst.remaining_mut() < front.len() {
+                            if written == 0 {
+                                return Err(StarryError::InvalidInput);
+                            }
+                            break;
                         }
+                        state.queue.pop_front()
+                    };
+                    let Some(event) = event else {
                         break;
+                    };
+                    match dst.write(&event) {
+                        Ok(bytes) => written += bytes,
+                        Err(err) => {
+                            self.state.lock_irqsave().queue.push_front(event);
+                            return if written > 0 {
+                                Ok(written)
+                            } else {
+                                Err(err.into())
+                            };
+                        }
                     }
-                    written += dst.write(event)?;
-                    state.queue.pop_front();
                 }
                 if written == 0 {
                     Err(crate::StarryError::WouldBlock)
@@ -371,7 +537,7 @@ impl FileLike for Inotify {
             FIONREAD => {
                 let pending = self
                     .state
-                    .lock()
+                    .lock_irqsave()
                     .queue
                     .iter()
                     .map(Vec::len)
@@ -388,7 +554,7 @@ impl FileLike for Inotify {
 impl Pollable for Inotify {
     fn poll(&self) -> IoEvents {
         let mut events = IoEvents::empty();
-        events.set(IoEvents::IN, !self.state.lock().queue.is_empty());
+        events.set(IoEvents::IN, !self.state.lock_irqsave().queue.is_empty());
         events
     }
 
@@ -413,18 +579,6 @@ impl Pollable for Inotify {
     }
 }
 
-fn location_parent_and_name(loc: &Location) -> Option<(InodeKey, String)> {
-    if loc.is_root() {
-        return None;
-    }
-    let parent = loc.parent()?;
-    let name = loc.name();
-    if name.is_empty() {
-        return None;
-    }
-    Some((InodeKey::for_location(&parent), name.into_owned()))
-}
-
 fn align_event_name_len(len: usize) -> usize {
     let align = size_of::<usize>();
     (len + align - 1) & !(align - 1)
@@ -445,7 +599,10 @@ fn snapshot_live_instances<T>(instances: &mut Vec<Weak<T>>) -> Vec<Arc<T>> {
 
 fn notify_instances(notify: impl Fn(&Inotify)) {
     let instances = {
-        let mut registry = INOTIFY_INSTANCES.lock();
+        let mut registry = INOTIFY_INSTANCES.lock_irqsave();
+        if registry.is_empty() {
+            return;
+        }
         snapshot_live_instances(&mut registry)
     };
     for inotify in instances {
@@ -453,71 +610,56 @@ fn notify_instances(notify: impl Fn(&Inotify)) {
     }
 }
 
-fn is_location_unlinked(loc: &Location) -> bool {
-    if loc.is_root() || loc.is_root_of_mount() {
-        return false;
-    }
-    let Some(parent) = loc.parent() else {
-        return false;
-    };
-    let name = loc.name();
-    match parent.lookup_no_follow(name.as_ref()) {
-        Ok(current) => !current.ptr_eq(loc),
-        Err(VfsError::NotFound) => true,
-        Err(_) => false,
-    }
+fn notify_location(loc: &Location, event: u32) {
+    let snapshot = LocationSnapshot::from_location(loc);
+    notify_instances(|inotify| {
+        inotify.notify_snapshot(&snapshot, event, event);
+    });
 }
 
 pub fn notify_modify_location(loc: &Location) {
-    let target = InodeKey::for_location(loc);
-    let parent = location_parent_and_name(loc);
-    let unlinked = is_location_unlinked(loc);
-    notify_instances(|inotify| {
-        inotify.notify_inode(
-            Some(target),
-            parent
-                .as_ref()
-                .map(|(inode, name)| (*inode, name.as_str())),
-            IN_MODIFY,
-            IN_MODIFY,
-            unlinked,
-        );
-    });
+    notify_location(loc, IN_MODIFY);
 }
 
 pub fn notify_close_write_location(loc: &Location) {
-    let target = InodeKey::for_location(loc);
-    let parent = location_parent_and_name(loc);
-    let unlinked = is_location_unlinked(loc);
-    notify_instances(|inotify| {
-        inotify.notify_inode(
-            Some(target),
-            parent
-                .as_ref()
-                .map(|(inode, name)| (*inode, name.as_str())),
-            IN_CLOSE_WRITE,
-            IN_CLOSE_WRITE,
-            unlinked,
-        );
-    });
+    notify_location(loc, IN_CLOSE_WRITE);
 }
 
 /// Dispatches an `IN_CREATE` notification to watches on `loc`'s parent directory.
 pub fn notify_create_location(loc: &Location, is_dir: bool) {
-    let Some((parent_inode, name)) = location_parent_and_name(loc) else {
-        return;
-    };
+    let snapshot = LocationSnapshot::from_location(loc);
     let mask = IN_CREATE | if is_dir { IN_ISDIR } else { 0 };
     notify_instances(|inotify| {
-        inotify.notify_inode(None, Some((parent_inode, name.as_str())), 0, mask, false);
+        inotify.notify_snapshot(&snapshot, 0, mask);
     });
 }
 
-/// Dispatches `IN_DELETE`, `IN_DELETE_SELF`, and `IN_IGNORED` notifications for
-/// a removed entry.
-pub fn notify_delete_target(removed: &RemovedInotifyTarget) {
+/// Dispatches a parent-directory `IN_DELETE` notification for a removed binding.
+///
+/// Inode watch retirement (`IN_DELETE_SELF` / `IN_IGNORED`) is driven separately
+/// by the VFS inode lifecycle observer when the unlinked inode's final reference
+/// is released.
+pub fn notify_parent_delete(removed: &RemovedEntry) {
+    if removed.name.is_empty() {
+        return;
+    }
+    let parent = InodeKey::new(removed.parent_filesystem, removed.parent_inode.get());
+    let mask = IN_DELETE
+        | if removed.node_type == NodeType::Directory {
+            IN_ISDIR
+        } else {
+            0
+        };
     notify_instances(|inotify| {
-        inotify.notify_delete(removed);
+        inotify.notify_parent_event(parent, mask, &removed.name);
+    });
+}
+
+/// Retires watches targeting `inode`, emitting `IN_DELETE_SELF` (if watched)
+/// followed by `IN_IGNORED` once per watch.
+pub(crate) fn notify_inode_retired(inode: InodeKey) {
+    notify_instances(|inotify| {
+        inotify.retire_inode_watches(inode);
     });
 }
 
@@ -525,7 +667,30 @@ pub fn notify_delete_target(removed: &RemovedInotifyTarget) {
 mod tests {
     use alloc::vec;
 
+    use axfs_ng_vfs::VfsDomain;
+
     use super::*;
+
+    fn decode_events(inotify: &Inotify) -> Vec<(i32, u32, Option<alloc::string::String>)> {
+        let mut state = inotify.state.lock_irqsave();
+        state
+            .queue
+            .drain(..)
+            .map(|raw| {
+                let wd = i32::from_ne_bytes(raw[0..4].try_into().unwrap());
+                let mask = u32::from_ne_bytes(raw[4..8].try_into().unwrap());
+                let len = u32::from_ne_bytes(raw[12..16].try_into().unwrap()) as usize;
+                let name = if len == 0 {
+                    None
+                } else {
+                    let bytes = &raw[16..16 + len];
+                    let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                    Some(alloc::string::String::from_utf8(bytes[..nul].to_vec()).unwrap())
+                };
+                (wd, mask, name)
+            })
+            .collect()
+    }
 
     #[test]
     fn live_instance_snapshot_is_owned_and_prunes_stale_entries() {
@@ -540,5 +705,99 @@ mod tests {
         assert_eq!(snapshot.len(), 1);
         assert_eq!(*snapshot[0], 7);
         assert_eq!(instances.len(), 2);
+    }
+
+    #[test]
+    fn watch_mask_parsing_preserves_two_stage_validation() {
+        assert!(matches!(
+            ValidatedWatchMask::parse_bits(0),
+            Err(StarryError::InvalidInput)
+        ));
+        assert!(matches!(
+            ValidatedWatchMask::parse_bits(0x0080_0000),
+            Err(StarryError::InvalidInput)
+        ));
+
+        // Stage 1 accepts IN_MASK_ADD | IN_MASK_CREATE so fd lookup (EBADF) runs first.
+        let stage1 = ValidatedWatchMask::parse_bits(IN_CREATE | IN_MASK_ADD | IN_MASK_CREATE)
+            .expect("known bits pass stage 1");
+        assert!(matches!(
+            stage1.into_request(),
+            Err(StarryError::InvalidInput)
+        ));
+
+        let req = ValidatedWatchMask::parse_bits(
+            IN_MODIFY | IN_ONLYDIR | IN_DONT_FOLLOW | IN_ONESHOT | IN_EXCL_UNLINK | IN_MASK_ADD,
+        )
+        .unwrap()
+        .into_request()
+        .unwrap();
+        assert!(req.only_dir);
+        assert!(req.dont_follow);
+        assert_eq!(req.options.event_mask, IN_MODIFY);
+        assert!(req.options.oneshot);
+        assert!(req.options.excl_unlink);
+        assert_eq!(req.options.update_mode, WatchUpdateMode::Add);
+    }
+
+    #[test]
+    fn indeterminate_binding_does_not_fabricate_parent_event_while_preserving_self_event() {
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let parent = InodeKey::new(fs_id, 10);
+        let child = InodeKey::new(fs_id, 11);
+
+        let inotify = Inotify::new();
+        let parent_opts = ValidatedWatchMask::parse_bits(IN_MODIFY)
+            .unwrap()
+            .into_request()
+            .unwrap()
+            .options;
+        let child_opts = ValidatedWatchMask::parse_bits(IN_MODIFY)
+            .unwrap()
+            .into_request()
+            .unwrap()
+            .options;
+        let wd_parent = inotify.add_watch(parent, parent_opts).unwrap();
+        let wd_child = inotify.add_watch(child, child_opts).unwrap();
+
+        let snapshot = LocationSnapshot {
+            inode: child,
+            parent: Some((parent, Arc::from("uncertain.txt"))),
+            binding: BindingState::Indeterminate,
+        };
+        inotify.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY);
+
+        let events = decode_events(&inotify);
+        assert_eq!(events, vec![(wd_child, IN_MODIFY, None)]);
+        assert_ne!(wd_parent, wd_child);
+    }
+
+    #[test]
+    fn inode_retirement_emits_delete_self_and_ignored_at_most_once() {
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let target = InodeKey::new(fs_id, 42);
+
+        let inotify = Inotify::new();
+        let opts = ValidatedWatchMask::parse_bits(IN_DELETE_SELF)
+            .unwrap()
+            .into_request()
+            .unwrap()
+            .options;
+        let wd = inotify.add_watch(target, opts).unwrap();
+
+        inotify.retire_inode_watches(target);
+        inotify.retire_inode_watches(target);
+
+        let events = decode_events(&inotify);
+        assert_eq!(
+            events,
+            vec![(wd, IN_DELETE_SELF, None), (wd, IN_IGNORED, None)]
+        );
+        assert!(matches!(
+            inotify.rm_watch(wd),
+            Err(StarryError::InvalidInput)
+        ));
     }
 }

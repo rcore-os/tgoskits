@@ -142,6 +142,13 @@ impl FatFilesystem {
         txn.defer(move || cache.forget_inode(id, InodeId::new(entry.inode())));
     }
 
+    /// Notifies domain observers that a removed FAT inode's final reference is
+    /// dropping, before its inode number is returned to the slab allocator.
+    pub(super) fn notify_inode_retired(&self, inode: u64) {
+        self.domain
+            .notify_inode_retired(self.id, InodeId::new(inode));
+    }
+
     /// Locks the shared FAT state.
     ///
     /// FAT operations may block on channel-backed block completion while this

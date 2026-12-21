@@ -618,23 +618,16 @@ pub fn sys_unlinkat(
         dirfd
     };
     let is_dir = flags & AT_REMOVEDIR as i32 != 0;
-    let mut removed = None;
-    let outcome = fs_snapshot(resolve_dirfd)?.remove_path_with_observer(
-        Path::new(&path),
-        is_dir,
-        cred.as_ref(),
-        |entry| {
-            removed = Some(crate::file::inotify::RemovedInotifyTarget::from_location(
-                entry, is_dir,
-            ));
-        },
-    )?;
-    if matches!(outcome.effect, RemoveEffect::Removed)
-        && let Some(removed) = removed
+    let report =
+        fs_snapshot(resolve_dirfd)?.remove_path_with_effect(Path::new(&path), is_dir, cred.as_ref())?;
+    if matches!(
+        report.outcome.effect,
+        RemoveEffect::Removed | RemoveEffect::Revealed(_)
+    ) && let Some(removed) = report.removed.as_ref()
     {
-        crate::file::inotify::notify_delete_target(&removed);
+        crate::file::inotify::notify_parent_delete(removed);
     }
-    outcome.status?;
+    report.outcome.status?;
     Ok(0)
 }
 

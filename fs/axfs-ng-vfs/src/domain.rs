@@ -1,4 +1,7 @@
-use alloc::sync::Arc;
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
     any::Any,
     fmt,
@@ -7,7 +10,17 @@ use core::{
 
 use ax_sync::{Mutex, RawSpinLock};
 
-use crate::{FilesystemRegistry, TypeMap};
+use crate::{FilesystemId, FilesystemRegistry, InodeId, TypeMap};
+
+/// Domain-scoped observer notified when an unlinked inode reaches the end of
+/// its live object lifetime (zero links and no remaining live references),
+/// before its inode number can be recycled by the filesystem backend.
+pub trait InodeLifecycleObserver: Send + Sync {
+    /// Called after an unlinked inode's final reference is released.
+    ///
+    /// Implementations must not sleep or re-enter VFS namespace locks.
+    fn on_inode_retired(&self, filesystem: FilesystemId, inode: InodeId);
+}
 
 /// Owns the identifiers and synchronization of one VFS instance.
 ///
@@ -17,6 +30,7 @@ pub struct VfsDomain {
     pub(crate) id: u64,
     filesystem_types: FilesystemRegistry,
     extensions: RawSpinLock<TypeMap>,
+    inode_observers: RawSpinLock<Vec<Weak<dyn InodeLifecycleObserver>>>,
     /// Acquired before topology, native filesystem, and short node locks.
     pub(crate) namespace: Mutex<()>,
     pub(crate) namespace_epoch: AtomicU64,
@@ -42,6 +56,7 @@ impl VfsDomain {
             id,
             filesystem_types: FilesystemRegistry::new(),
             extensions: RawSpinLock::new(TypeMap::new()),
+            inode_observers: RawSpinLock::new(Vec::new()),
             namespace: Mutex::new(()),
             namespace_epoch: AtomicU64::new(0),
             topology: Mutex::new(()),
@@ -66,6 +81,39 @@ impl VfsDomain {
         self.extensions
             .lock_irqsave()
             .get_or_insert_with(T::default)
+    }
+
+    /// Registers a non-owning observer for domain-wide inode retirement events.
+    pub fn register_inode_lifecycle_observer(&self, observer: Weak<dyn InodeLifecycleObserver>) {
+        let mut observers = self.inode_observers.lock_irqsave();
+        observers.retain(|existing| existing.strong_count() != 0);
+        observers.push(observer);
+    }
+
+    /// Notifies registered observers that an unlinked inode has reached zero
+    /// links and zero live references, before its inode number can be reused.
+    ///
+    /// Callers must invoke this outside backend and VFS namespace locks.
+    pub fn notify_inode_retired(&self, filesystem: FilesystemId, inode: InodeId) {
+        let live: Vec<Arc<dyn InodeLifecycleObserver>> = {
+            let mut observers = self.inode_observers.lock_irqsave();
+            if observers.is_empty() {
+                return;
+            }
+            let mut live = Vec::with_capacity(observers.len());
+            observers.retain(|observer| {
+                if let Some(observer) = observer.upgrade() {
+                    live.push(observer);
+                    true
+                } else {
+                    false
+                }
+            });
+            live
+        };
+        for observer in live {
+            observer.on_inode_retired(filesystem, inode);
+        }
     }
 
     pub(crate) fn topology_changed(&self) {

@@ -16,9 +16,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use ax_fs_ng::file::{File, FileBackend, FileDataHandle, FileFlags, OpenOptions};
 use ax_sync::RawSpinLock;
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, Filesystem, FilesystemMountLease, FilesystemOps, Location,
-    MountConfigContext, MountParameter, MountRequest, NodeType, StatFs, VfsDomain, VfsError,
-    VfsResult, WeakDirEntry, tree::dummy_stat_fs,
+    DeviceId, DirEntry, Filesystem, FilesystemId, FilesystemMountLease, FilesystemOps, InodeId,
+    Location, MountConfigContext, MountParameter, MountRequest, NodeType, StatFs, VfsDomain,
+    VfsError, VfsResult, WeakDirEntry, tree::dummy_stat_fs,
 };
 
 mod backing;
@@ -187,24 +187,27 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<
                 && !work.is_descendant_of(upper) => {}
         _ => return Err(VfsError::InvalidInput),
     }
-    let fs = Arc::new(OverlayFs {
-        domain: domain.clone(),
-        work_dir: options.work_dir,
-        root: RawSpinLock::new(None),
-        next_inode: AtomicU64::new(1),
-        owners: InodeOwners::default(),
-        #[cfg(all(test, feature = "host-test"))]
-        fault: ax_sync::Mutex::new(None),
-    });
-    let root = OverlayDir::entry(
-        fs.clone(),
-        options.upper_dir,
-        options.lower_dirs.into(),
-        axfs_ng_vfs::Reference::root(),
-    );
-    *fs.root.lock_irqsave() = Some(root.downgrade());
-    let owner = Arc::new(OverlayMountLease { _root: root });
-    Ok(Filesystem::new_with_mount_lease(domain, fs, Some(owner)))
+    Filesystem::try_new_with_mount_lease(domain, |id| {
+        let fs = Arc::new(OverlayFs {
+            domain: domain.clone(),
+            id,
+            work_dir: options.work_dir,
+            root: RawSpinLock::new(None),
+            next_inode: AtomicU64::new(1),
+            owners: InodeOwners::default(),
+            #[cfg(all(test, feature = "host-test"))]
+            fault: ax_sync::Mutex::new(None),
+        });
+        let root = OverlayDir::entry(
+            fs.clone(),
+            options.upper_dir,
+            options.lower_dirs.into(),
+            axfs_ng_vfs::Reference::root(),
+        );
+        *fs.root.lock_irqsave() = Some(root.downgrade());
+        let owner: Arc<dyn FilesystemMountLease> = Arc::new(OverlayMountLease { _root: root });
+        Ok((fs, Some(owner)))
+    })
 }
 
 #[derive(Debug)]
@@ -294,6 +297,7 @@ fn open_data_backing(file: &File, overlay: &OverlayFile, direct: bool) -> VfsRes
 
 struct OverlayFs {
     domain: Arc<VfsDomain>,
+    id: FilesystemId,
     work_dir: Option<Location>,
     // Mount topology readers can request the root with preemption disabled.
     root: RawSpinLock<Option<WeakDirEntry>>,
@@ -304,6 +308,10 @@ struct OverlayFs {
 }
 
 impl OverlayFs {
+    fn notify_inode_retired(&self, inode: u64) {
+        self.domain
+            .notify_inode_retired(self.id, InodeId::new(inode));
+    }
     #[cfg(all(test, feature = "host-test"))]
     fn take_rename_fault(&self) -> Option<tests::RenameHook> {
         self.fault.lock().take()
