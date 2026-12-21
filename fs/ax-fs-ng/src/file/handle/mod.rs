@@ -98,7 +98,7 @@ impl File {
         // `write()` via the `access(FileFlags::APPEND)` branch). Setting
         // initial position to EOF would break read() on RDONLY|APPEND
         // (read sees EOF immediately) — see bug-open-rdonly-append-promotes-rw.
-        let position = if inner.location().flags().contains(NodeFlags::STREAM) {
+        let position = if inner.flags().contains(NodeFlags::STREAM) {
             None
         } else {
             Some(Mutex::new(0))
@@ -263,6 +263,11 @@ impl File {
     pub fn backend(&self) -> VfsResult<&FileBackend> {
         self.access(FileFlags::empty())?;
         Ok(&self.inner)
+    }
+
+    /// I/O flags selected for this description, independent of inode metadata.
+    pub fn io_flags(&self) -> NodeFlags {
+        self.inner.flags()
     }
 
     /// Returns a reference to the underlying [`Location`].
@@ -455,7 +460,7 @@ mod tests {
     use alloc::sync::Arc;
     use core::{
         any::Any,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         time::Duration,
     };
 
@@ -633,6 +638,534 @@ mod tests {
 
     fn test_entry(node: Arc<MetadataTrackingTestFile>) -> DirEntry {
         DirEntry::new_file(FileNode::new(node), Reference::root())
+    }
+
+    /// State shared by every description opened on one append provider.
+    struct AppendProviderState {
+        contents: std::sync::Mutex<Vec<u8>>,
+        /// Sizes of the buffers handed to `append`, in call order.
+        chunks: std::sync::Mutex<Vec<usize>>,
+        /// Maximum number of bytes accepted by one append call.
+        limit: AtomicUsize,
+        packet: AtomicBool,
+    }
+
+    impl AppendProviderState {
+        fn new() -> Self {
+            Self {
+                contents: std::sync::Mutex::new(Vec::new()),
+                chunks: std::sync::Mutex::new(Vec::new()),
+                limit: AtomicUsize::new(usize::MAX),
+                packet: AtomicBool::new(false),
+            }
+        }
+    }
+
+    /// An opened I/O provider that owns the data of one description.
+    struct AppendProvider {
+        state: Arc<AppendProviderState>,
+    }
+
+    impl OpenedFileIo for AppendProvider {
+        fn len(&self) -> VfsResult<u64> {
+            Ok(self.state.contents.lock().unwrap().len() as u64)
+        }
+
+        fn flags(&self) -> NodeFlags {
+            if self.state.packet.load(Ordering::Relaxed) {
+                NodeFlags::NON_CACHEABLE | NodeFlags::PACKET
+            } else {
+                NodeFlags::NON_CACHEABLE
+            }
+        }
+
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+            let contents = self.state.contents.lock().unwrap();
+            if offset >= contents.len() as u64 {
+                return Ok(0);
+            }
+            let contents = &contents[offset as usize..];
+            let count = contents.len().min(buf.len());
+            buf[..count].copy_from_slice(&contents[..count]);
+            Ok(count)
+        }
+
+        fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+            let mut contents = self.state.contents.lock().unwrap();
+            let offset = offset as usize;
+            if offset > contents.len() {
+                return Err(VfsError::InvalidInput);
+            }
+            contents.resize(offset + buf.len(), 0);
+            contents[offset..offset + buf.len()].copy_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+            self.state.chunks.lock().unwrap().push(buf.len());
+            let limit = self.state.limit.load(Ordering::Relaxed);
+            let count = buf.len().min(limit);
+            let mut contents = self.state.contents.lock().unwrap();
+            contents.extend_from_slice(&buf[..count]);
+            Ok((count, contents.len() as u64))
+        }
+
+        fn sync(&self, _data_only: bool) -> VfsResult<()> {
+            Ok(())
+        }
+    }
+
+    fn appended_file(state: &Arc<AppendProviderState>) -> File {
+        let location = MetadataTrackingTestFile::fixture(false).into_location();
+        File::new(
+            FileBackend::new_direct(location),
+            FileFlags::READ | FileFlags::WRITE | FileFlags::APPEND,
+        )
+        .bind_opened_io(Arc::new(AppendProvider {
+            state: state.clone(),
+        }))
+    }
+
+    #[test]
+    fn opened_provider_append_reports_the_new_end_and_stops_at_a_short_write() {
+        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = Arc::new(AppendProviderState::new());
+        let file = appended_file(&state);
+
+        // The provider owns the append, and its end offset becomes the cursor.
+        assert_eq!(file.write(&b"abc"[..]).unwrap(), 3);
+        assert_eq!(file.position(), Some(3));
+        assert_eq!(state.contents.lock().unwrap().as_slice(), b"abc");
+
+        // A provider that accepts less than offered ends the append there.
+        state.limit.store(2, Ordering::Relaxed);
+        assert_eq!(file.write(&b"wxyz"[..]).unwrap(), 2);
+        assert_eq!(file.position(), Some(5));
+        assert_eq!(state.contents.lock().unwrap().as_slice(), b"abcwx");
+    }
+
+    #[test]
+    fn opened_provider_append_stages_a_whole_packet_record() {
+        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = Arc::new(AppendProviderState::new());
+        state.packet.store(true, Ordering::Relaxed);
+        let file = appended_file(&state);
+
+        // A packet file receives the complete record in one staged write.
+        let payload = vec![7; ax_io::DEFAULT_BUF_SIZE + 128];
+        // The mutable slice reference selects the chunked transfer path that
+        // a regular file would use for the same payload.
+        let mut chunked: &[u8] = payload.as_slice();
+        let input: &mut &[u8] = &mut chunked;
+        assert_eq!(file.write(input).unwrap(), payload.len());
+        assert_eq!(state.chunks.lock().unwrap().as_slice(), &[payload.len()]);
+        assert_eq!(file.position(), Some(payload.len() as u64));
+    }
+
+    #[cfg(feature = "vfs")]
+    mod opened_operations {
+        use alloc::vec::Vec;
+        use core::sync::atomic::AtomicBool;
+
+        use axfs_ng_vfs::{
+            AccessPolicy, AllowAllPolicy, OpenAccess,
+            tree::{DirSchema, DirectRwFsFileOps, SimpleDir, SimpleFs, SpecialFsFile},
+        };
+
+        use super::*;
+
+        #[derive(Default)]
+        struct OpenState {
+            modes: std::sync::Mutex<Vec<OpenAccess>>,
+            active: AtomicUsize,
+            reject_write: AtomicBool,
+        }
+
+        struct OpenFile {
+            state: Arc<OpenState>,
+            contents: std::sync::Mutex<Vec<u8>>,
+            captured: bool,
+        }
+
+        impl DirectRwFsFileOps for OpenFile {
+            fn flags(&self) -> NodeFlags {
+                if self.captured {
+                    NodeFlags::NON_CACHEABLE | NodeFlags::PACKET
+                } else {
+                    NodeFlags::NON_CACHEABLE
+                }
+            }
+
+            fn open(&self, access: OpenAccess) -> VfsResult<Option<Self>> {
+                let mut modes = self.state.modes.lock().unwrap();
+                modes.push(access);
+                if access.contains(OpenAccess::WRITE)
+                    && self.state.reject_write.load(Ordering::Relaxed)
+                {
+                    return Err(VfsError::PermissionDenied);
+                }
+                self.state.active.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(Self {
+                    state: self.state.clone(),
+                    contents: std::sync::Mutex::new(vec![modes.len() as u8]),
+                    captured: true,
+                }))
+            }
+
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+                let contents = self.contents.lock().unwrap();
+                if offset >= contents.len() as u64 {
+                    return Ok(0);
+                }
+                let contents = &contents[offset as usize..];
+                let count = contents.len().min(buf.len());
+                buf[..count].copy_from_slice(&contents[..count]);
+                Ok(count)
+            }
+
+            fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+                if offset != 0 || buf.last() == Some(&0xff) {
+                    return Err(VfsError::InvalidInput);
+                }
+                *self.contents.lock().unwrap() = buf.to_vec();
+                Ok(buf.len())
+            }
+        }
+
+        impl Drop for OpenFile {
+            fn drop(&mut self) {
+                if self.captured {
+                    self.state.active.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        struct DenyAccess;
+
+        impl AccessPolicy for DenyAccess {
+            fn check_access(&self, _node: &Location, _required: NodePermission) -> VfsResult<()> {
+                Err(VfsError::PermissionDenied)
+            }
+
+            fn check_sticky_delete(&self, parent: &Location, node: &Location) -> VfsResult<()> {
+                AllowAllPolicy.check_sticky_delete(parent, node)
+            }
+
+            fn check_hard_link(&self, node: &Location) -> VfsResult<()> {
+                AllowAllPolicy.check_hard_link(node)
+            }
+        }
+
+        #[test]
+        fn opens_capture_authorized_io_without_replacing_inode_identity() {
+            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = Arc::new(OpenState::default());
+            let captured = state.clone();
+            let filesystem = SimpleFs::new_with(
+                crate::filesystem_domain(),
+                "per-open-file-test".into(),
+                0,
+                move |fs| {
+                    let mut entries = DirSchema::new();
+                    entries.add(
+                        "view",
+                        SpecialFsFile::new_regular_with_perm(
+                            fs.clone(),
+                            OpenFile {
+                                state: captured,
+                                contents: std::sync::Mutex::new(vec![0]),
+                                captured: false,
+                            },
+                            NodePermission::from_bits_truncate(0o644),
+                        ),
+                    );
+                    SimpleDir::new_maker(fs, Arc::new(entries))
+                },
+            );
+            let location = Location::new(Mountpoint::new_root(&filesystem), filesystem.root_dir())
+                .lookup_no_follow("view")
+                .unwrap();
+            let open = |options: &OpenOptions| {
+                options
+                    .open_loc(location.clone())
+                    .unwrap()
+                    .into_file()
+                    .unwrap()
+            };
+            let mut read_write = OpenOptions::new();
+            read_write.read(true).write(true);
+            assert!(matches!(
+                read_write.open_loc_with_credentials(location.clone(), &DenyAccess),
+                Err(VfsError::PermissionDenied)
+            ));
+            assert!(state.modes.lock().unwrap().is_empty());
+
+            let first = open(&read_write);
+            let second = open(&read_write);
+            assert_eq!(state.active.load(Ordering::Relaxed), 2);
+            assert!(Arc::ptr_eq(
+                first.location().entry().as_file().unwrap().inner(),
+                location.entry().as_file().unwrap().inner()
+            ));
+            first.write_at(&[42][..], 0).unwrap();
+            assert!(first.io_flags().contains(NodeFlags::PACKET));
+            assert!(!location.flags().contains(NodeFlags::PACKET));
+            let shared = first.backend().unwrap().clone();
+            let mut byte = [0];
+            shared.read_at(&mut byte[..], 0).unwrap();
+            assert_eq!(byte, [42]);
+            second.read_at(&mut byte[..], 0).unwrap();
+            assert_eq!(byte, [2]);
+
+            let payload = vec![7; ax_io::DEFAULT_BUF_SIZE + 128];
+            let mut invalid = vec![9; payload.len()];
+            *invalid.last_mut().unwrap() = 0xff;
+            assert_eq!(first.write_at(&payload[..], 0).unwrap(), payload.len());
+            let mut received = vec![0; payload.len()];
+            assert_eq!(first.read_at(&mut received[..], 0).unwrap(), payload.len());
+            assert_eq!(received, payload);
+            assert!(matches!(
+                first.write_at(&invalid[..], 0),
+                Err(VfsError::InvalidInput)
+            ));
+            assert_eq!(first.read_at(&mut received[..], 0).unwrap(), payload.len());
+            assert_eq!(received, payload);
+
+            let appender = open(OpenOptions::new().read(true).write(true).append(true));
+            assert_eq!(appender.write(&[11][..]).unwrap(), 1);
+            assert_eq!(appender.read_at(&mut byte[..], 0).unwrap(), 1);
+            assert_eq!(byte, [11]);
+            let mut input = &invalid[..];
+            assert!(matches!(
+                appender.write(&mut input),
+                Err(ax_io::Error::InvalidInput)
+            ));
+            assert_eq!(appender.read_at(&mut byte[..], 0).unwrap(), 1);
+            assert_eq!(byte, [11]);
+            let mut input = &payload[..];
+            assert_eq!(appender.write(&mut input).unwrap(), payload.len());
+            assert_eq!(
+                appender.read_at(&mut received[..], 0).unwrap(),
+                payload.len()
+            );
+            assert_eq!(received, payload);
+            drop(appender);
+            drop(first);
+            assert_eq!(state.active.load(Ordering::Relaxed), 2);
+            drop(shared);
+            assert_eq!(state.active.load(Ordering::Relaxed), 1);
+            drop(second);
+            assert_eq!(state.active.load(Ordering::Relaxed), 0);
+
+            state.reject_write.store(true, Ordering::Relaxed);
+            let mut write = OpenOptions::new();
+            write.write(true).truncate(true);
+            assert!(matches!(
+                write.open_loc(location.clone()),
+                Err(VfsError::PermissionDenied)
+            ));
+            assert_eq!(state.active.load(Ordering::Relaxed), 0);
+            let readonly = open(OpenOptions::new().read(true).truncate(true));
+            readonly.read_at(&mut byte[..], 0).unwrap();
+            assert_eq!(byte, [5]);
+            drop(readonly);
+            drop(open(OpenOptions::new().append(true)));
+            let captures = state.modes.lock().unwrap().len();
+            let path = open(OpenOptions::new().read(true).write(true).path(true));
+            assert!(path.is_path());
+            assert_eq!(state.modes.lock().unwrap().len(), captures);
+            assert_eq!(state.active.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                *state.modes.lock().unwrap(),
+                [
+                    OpenAccess::READ | OpenAccess::WRITE,
+                    OpenAccess::READ | OpenAccess::WRITE,
+                    OpenAccess::READ | OpenAccess::WRITE,
+                    OpenAccess::WRITE,
+                    OpenAccess::READ,
+                    OpenAccess::empty(),
+                ]
+            );
+        }
+
+        /// State shared by the inode and every description opened on it.
+        struct PerOpenState {
+            /// `(is_per_open, new_len)` of every `set_len` call.
+            truncations: std::sync::Mutex<Vec<(bool, u64)>>,
+            fail_truncate: AtomicBool,
+            contents: std::sync::Mutex<Vec<u8>>,
+        }
+
+        impl PerOpenState {
+            fn new() -> Self {
+                Self {
+                    truncations: std::sync::Mutex::new(Vec::new()),
+                    fail_truncate: AtomicBool::new(false),
+                    contents: std::sync::Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        /// A regular file whose open hook hands out private descriptions.
+        struct PerOpenTestFile {
+            filesystem: TestFilesystem,
+            state: Arc<PerOpenState>,
+            per_open: bool,
+        }
+
+        impl PerOpenTestFile {
+            fn new(state: Arc<PerOpenState>) -> Self {
+                Self {
+                    filesystem: TestFilesystem {
+                        domain: axfs_ng_vfs::VfsDomain::new(),
+                        readonly: false,
+                    },
+                    state,
+                    per_open: false,
+                }
+            }
+
+            fn into_location(self) -> Location {
+                let fs =
+                    Filesystem::new(&self.filesystem.domain, Arc::new(self.filesystem.clone()));
+                let entry = DirEntry::new_file(FileNode::new(Arc::new(self)), Reference::root());
+                Location::new(Mountpoint::new_root(&fs), entry)
+            }
+        }
+
+        impl NodeOps for PerOpenTestFile {
+            fn inode(&self) -> u64 {
+                2
+            }
+
+            fn metadata(&self) -> VfsResult<Metadata> {
+                Ok(Metadata {
+                    device: 1,
+                    inode: self.inode(),
+                    nlink: 1,
+                    mode: NodePermission::default(),
+                    node_type: NodeType::RegularFile,
+                    uid: 0,
+                    gid: 0,
+                    size: self.state.contents.lock().unwrap().len() as u64,
+                    block_size: 1,
+                    blocks: 1,
+                    rdev: DeviceId::default(),
+                    atime: Duration::ZERO,
+                    mtime: Duration::ZERO,
+                    ctime: Duration::ZERO,
+                })
+            }
+
+            fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
+                Ok(())
+            }
+
+            fn filesystem(&self) -> &dyn FilesystemOps {
+                &self.filesystem
+            }
+
+            fn sync(&self, _data_only: bool) -> VfsResult<()> {
+                Ok(())
+            }
+
+            fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+                self
+            }
+
+            fn flags(&self) -> NodeFlags {
+                NodeFlags::NON_CACHEABLE
+            }
+        }
+
+        impl RegularFileOps for PerOpenTestFile {
+            fn open(&self, _access: OpenAccess) -> VfsResult<Option<FileNode>> {
+                Ok(Some(FileNode::new(Arc::new(Self {
+                    filesystem: self.filesystem.clone(),
+                    state: self.state.clone(),
+                    per_open: true,
+                }))))
+            }
+
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+                let contents = self.state.contents.lock().unwrap();
+                if offset >= contents.len() as u64 {
+                    return Ok(0);
+                }
+                let contents = &contents[offset as usize..];
+                let count = contents.len().min(buf.len());
+                buf[..count].copy_from_slice(&contents[..count]);
+                Ok(count)
+            }
+
+            fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+                let mut contents = self.state.contents.lock().unwrap();
+                let offset = offset as usize;
+                if offset > contents.len() {
+                    return Err(VfsError::InvalidInput);
+                }
+                contents.resize(offset + buf.len(), 0);
+                contents[offset..offset + buf.len()].copy_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+                let mut contents = self.state.contents.lock().unwrap();
+                contents.extend_from_slice(buf);
+                Ok((buf.len(), contents.len() as u64))
+            }
+
+            fn set_len(&self, len: u64) -> VfsResult<()> {
+                self.state
+                    .truncations
+                    .lock()
+                    .unwrap()
+                    .push((self.per_open, len));
+                if self.state.fail_truncate.load(Ordering::Relaxed) {
+                    return Err(VfsError::ReadOnlyFilesystem);
+                }
+                self.state.contents.lock().unwrap().truncate(len as usize);
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn per_open_truncate_reaches_the_open_operations_and_releases_the_writer_lease() {
+            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = Arc::new(PerOpenState::new());
+            let location = PerOpenTestFile::new(state.clone()).into_location();
+
+            let file = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open_loc(location.clone())
+                .unwrap()
+                .into_file()
+                .unwrap();
+            // The truncation belongs to this description, not to the inode.
+            assert_eq!(state.truncations.lock().unwrap().as_slice(), &[(true, 0)]);
+            assert!(file.write_access().is_some());
+            drop(file);
+
+            state.fail_truncate.store(true, Ordering::Relaxed);
+            assert!(matches!(
+                OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open_loc(location.clone()),
+                Err(VfsError::ReadOnlyFilesystem)
+            ));
+            // A leaked writer lease would keep this inode out of new executors.
+            assert!(crate::file::ExecutableFile::acquire(location).is_ok());
+        }
     }
 
     fn reset_drop_metadata_update_attempts() {

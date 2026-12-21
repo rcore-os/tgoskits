@@ -89,6 +89,8 @@ bin="$app_dir/target/$musl_target/release/mytrace"
 install -Dm0755 "$bin" "$overlay_dir/usr/bin/mytrace"
 echo "mytrace prebuild: installed $(basename "$bin") -> /usr/bin/mytrace"
 
+install -Dm0755 "$app_dir/check-event.sh" "$overlay_dir/usr/bin/mytrace-check-event"
+
 if [[ "$arch" == "loongarch64" ]]; then
     install_loongarch_loader_link
 fi

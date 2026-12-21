@@ -371,15 +371,18 @@ impl<'a> BoardTestRunState<'a> {
             self.suite_name,
             group_label
         );
+        crate::progress::report(&group_label, "running", self.total);
         group_label
     }
 
     pub(crate) fn pass_group(&self, group_label: &str) {
+        crate::progress::report(group_label, "passed", self.total);
         println!("ok: {group_label}");
     }
 
     pub(crate) fn fail_group(&mut self, group_label: String, err: anyhow::Error) {
         eprintln!("failed: {}: {:#}", group_label, err);
+        crate::progress::report(&group_label, "failed", self.total);
         self.failed.push(group_label);
     }
 
@@ -389,6 +392,7 @@ impl<'a> BoardTestRunState<'a> {
             group_label,
             missing_env.join(", ")
         );
+        crate::progress::report(&group_label, "skipped", self.total);
         self.skipped.push(group_label);
     }
 

@@ -835,6 +835,7 @@ pub struct Pipe {
     access: PipeAccess,
     shared: Arc<Shared>,
     non_blocking: AtomicBool,
+    append: AtomicBool,
     named: Option<Arc<File>>,
     // A nonblocking reader opened without a writer reports HUP only after
     // a writer has opened at least once.
@@ -845,8 +846,8 @@ pub struct Pipe {
 pub(crate) struct AnonymousPipePath(Arc<Shared>);
 
 impl AnonymousPipePath {
-    pub(crate) fn reopen(&self, task: &crate::task::UserTaskRef, flags: u32) -> StarryResult<Pipe> {
-        Pipe::open_channel(task, self.0.clone(), None, flags)
+    pub(crate) fn reopen(&self, flags: u32) -> StarryResult<Pipe> {
+        Pipe::open_channel(None, self.0.clone(), None, flags)
     }
 
     pub(crate) fn stat(&self) -> Kstat {
@@ -926,6 +927,7 @@ impl Pipe {
             access: PipeAccess::Read,
             shared: shared.clone(),
             non_blocking: AtomicBool::new(false),
+            append: AtomicBool::new(false),
             named: None,
             initial_writer_generation: None,
         };
@@ -933,6 +935,7 @@ impl Pipe {
             access: PipeAccess::Write,
             shared,
             non_blocking: AtomicBool::new(false),
+            append: AtomicBool::new(false),
             named: None,
             initial_writer_generation: None,
         };
@@ -1157,6 +1160,7 @@ impl Pipe {
             access: PipeAccess::Read,
             shared: self.shared.clone(),
             non_blocking: AtomicBool::new(self.nonblocking()),
+            append: AtomicBool::new(self.append()),
             named: None,
             initial_writer_generation: None,
         }
@@ -1170,6 +1174,7 @@ impl Pipe {
             access: PipeAccess::Write,
             shared: self.shared.clone(),
             non_blocking: AtomicBool::new(self.nonblocking()),
+            append: AtomicBool::new(self.append()),
             named: None,
             initial_writer_generation: None,
         }
@@ -1455,13 +1460,18 @@ impl FileLike for Pipe {
     }
 
     fn append(&self) -> bool {
-        self.named_file().is_some_and(|file| file.append())
+        if let Some(file) = self.named_file() {
+            file.append()
+        } else {
+            self.append.load(Ordering::Acquire)
+        }
     }
 
     fn set_append(&self, append: bool) -> StarryResult {
         if let Some(file) = self.named_file() {
             file.set_append(append)?;
         }
+        self.append.store(append, Ordering::Release);
         Ok(())
     }
 
@@ -1609,10 +1619,14 @@ mod tests {
         },
     };
     use axpoll::{ExclusiveConsumer, PollRegistrar, PollSource, Pollable, RegistrationMode};
+    use linux_raw_sys::general::{
+        O_ACCMODE, O_APPEND, O_DIRECT, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
+    };
     use ringbuf::traits::Consumer;
 
     use super::{
-        IoEvents, PIPE_BUF, Pipe, PipeState, PipeWaitSet, PipeWaitTarget, wake_pipe_waiter_sync,
+        FileLike, IoEvents, PIPE_BUF, Pipe, PipeState, PipeWaitSet, PipeWaitTarget, StarryError,
+        wake_pipe_waiter_sync,
     };
 
     static DIRECT_READY: AtomicBool = AtomicBool::new(false);
@@ -2051,5 +2065,274 @@ mod tests {
         scheduler::thread::current::set_current_thread_affinity(original_affinity)
             .expect("test task affinity must be restored");
         assert!(waiter_completed.load(Ordering::Acquire));
+    }
+
+    fn read_bytes(pipe: &Pipe, buf: &mut [u8]) -> super::StarryResult<usize> {
+        let mut dst: &mut [u8] = buf;
+        pipe.read(&mut dst as &mut dyn super::super::WriteBuf)
+    }
+
+    fn write_bytes(pipe: &Pipe, data: &[u8]) -> super::StarryResult<usize> {
+        let mut src: &[u8] = data;
+        pipe.write_without_sigpipe_for_test(&mut src as &mut dyn super::super::ReadBuf)
+    }
+
+    #[axtest::axtest]
+    fn anonymous_pipe_reopen_read_without_writers_drains_and_reports_hup() {
+        let (read_end, write_end) = Pipe::new();
+        let path = read_end.anonymous_path();
+
+        let payload = b"hello";
+        assert!(matches!(write_bytes(&write_end, payload), Ok(5)));
+        drop(write_end);
+
+        let blocking_reader = path
+            .reopen(O_RDONLY)
+            .expect("blocking O_RDONLY reopen of an anonymous pipe must not wait for a writer");
+        let nonblocking_reader = path
+            .reopen(O_RDONLY | O_NONBLOCK)
+            .expect("nonblocking O_RDONLY reopen of an anonymous pipe must succeed");
+        assert!(!blocking_reader.nonblocking());
+        assert!(nonblocking_reader.nonblocking());
+        assert!(blocking_reader.poll().contains(IoEvents::IN | IoEvents::HUP));
+        assert!(
+            nonblocking_reader.poll().contains(IoEvents::IN | IoEvents::HUP),
+            "anonymous pipe O_RDONLY|O_NONBLOCK reopen must not suppress POLLHUP"
+        );
+
+        let mut output = [0u8; 8];
+        assert!(matches!(read_bytes(&blocking_reader, &mut output), Ok(5)));
+        assert_eq!(&output[..5], payload);
+
+        let blocking_events = blocking_reader.poll();
+        let nonblocking_events = nonblocking_reader.poll();
+        assert!(blocking_events.contains(IoEvents::HUP) && !blocking_events.contains(IoEvents::IN));
+        assert!(
+            nonblocking_events.contains(IoEvents::HUP)
+                && !nonblocking_events.contains(IoEvents::IN)
+        );
+
+        let mut eof_buf = [0u8; 4];
+        assert!(matches!(read_bytes(&blocking_reader, &mut eof_buf), Ok(0)));
+        assert!(matches!(
+            read_bytes(&nonblocking_reader, &mut eof_buf),
+            Ok(0)
+        ));
+
+        drop(nonblocking_reader);
+        drop(blocking_reader);
+        drop(read_end);
+    }
+
+    #[axtest::axtest]
+    fn anonymous_pipe_reopen_write_without_readers_succeeds_and_reports_epipe() {
+        let (read_end, write_end) = Pipe::new();
+        let path = write_end.anonymous_path();
+        drop(read_end);
+
+        let blocking_writer = path
+            .reopen(O_WRONLY)
+            .expect("blocking O_WRONLY reopen of an anonymous pipe must not wait for a reader");
+        let nonblocking_writer = path
+            .reopen(O_WRONLY | O_NONBLOCK)
+            .expect("nonblocking O_WRONLY reopen of an anonymous pipe must not return ENXIO");
+        assert!(!blocking_writer.nonblocking());
+        assert!(nonblocking_writer.nonblocking());
+        assert!(blocking_writer.poll().contains(IoEvents::ERR | IoEvents::OUT));
+        assert!(nonblocking_writer.poll().contains(IoEvents::ERR | IoEvents::OUT));
+
+        assert!(matches!(
+            write_bytes(&blocking_writer, b"a"),
+            Err(StarryError::BrokenPipe)
+        ));
+        assert!(matches!(
+            write_bytes(&nonblocking_writer, b"b"),
+            Err(StarryError::BrokenPipe)
+        ));
+
+        drop(nonblocking_writer);
+        drop(blocking_writer);
+        drop(write_end);
+    }
+
+    #[axtest::axtest]
+    fn anonymous_pipe_reopen_succeeds_after_both_original_ends_dropped() {
+        let (read_end, write_end) = Pipe::new();
+        let expected_ino = read_end.stat().expect("anonymous pipe stat").ino;
+        let path = read_end.anonymous_path();
+        drop(read_end);
+        drop(write_end);
+
+        let reader = path
+            .reopen(O_RDONLY)
+            .expect("O_RDONLY reopen after both original ends drop must succeed");
+        assert_eq!(reader.stat().expect("reopened reader stat").ino, expected_ino);
+        assert!(reader.poll().contains(IoEvents::HUP));
+        let mut buf = [0u8; 4];
+        assert!(matches!(read_bytes(&reader, &mut buf), Ok(0)));
+        drop(reader);
+
+        let writer = path
+            .reopen(O_WRONLY | O_NONBLOCK)
+            .expect("O_WRONLY|O_NONBLOCK reopen after both original ends drop must succeed");
+        assert_eq!(writer.stat().expect("reopened writer stat").ino, expected_ino);
+        assert!(writer.poll().contains(IoEvents::ERR | IoEvents::OUT));
+        assert!(matches!(
+            write_bytes(&writer, b"x"),
+            Err(StarryError::BrokenPipe)
+        ));
+        drop(writer);
+
+        let rw = path
+            .reopen(O_RDWR)
+            .expect("O_RDWR reopen after both original ends drop must succeed");
+        assert_eq!(rw.stat().expect("reopened rw stat").ino, expected_ino);
+        assert!(rw.is_read() && rw.is_write());
+        let rw_initial = rw.poll();
+        assert!(rw_initial.contains(IoEvents::OUT));
+        assert!(!rw_initial.contains(IoEvents::HUP) && !rw_initial.contains(IoEvents::ERR));
+        assert!(matches!(write_bytes(&rw, b"ok"), Ok(2)));
+        assert!(rw.poll().contains(IoEvents::IN | IoEvents::OUT));
+        let mut rw_buf = [0u8; 4];
+        assert!(matches!(read_bytes(&rw, &mut rw_buf), Ok(2)));
+        assert_eq!(&rw_buf[..2], b"ok");
+    }
+
+    #[axtest::axtest]
+    fn anonymous_pipe_reopen_preserves_append_and_rejects_direct_without_leak() {
+        let (read_end, write_end) = Pipe::new();
+        let path = read_end.anonymous_path();
+
+        assert!(!read_end.append() && !write_end.append());
+        let appended = path
+            .reopen(O_WRONLY | O_APPEND)
+            .expect("O_WRONLY|O_APPEND reopen must succeed");
+        assert!(appended.append());
+        assert!(appended.set_append(false).is_ok());
+        assert!(!appended.append());
+        assert!(appended.set_append(true).is_ok());
+        assert!(appended.append());
+        drop(appended);
+
+        let plain = path.reopen(O_WRONLY).expect("plain O_WRONLY reopen");
+        assert!(!plain.append());
+        drop(plain);
+
+        let counts = || {
+            let state = path.0.state.lock();
+            (state.readers, state.writers)
+        };
+        assert_eq!(counts(), (1, 1));
+        for flags in [
+            O_RDONLY | O_DIRECT,
+            O_WRONLY | O_DIRECT,
+            O_RDWR | O_DIRECT,
+            O_ACCMODE,
+        ] {
+            assert!(matches!(
+                path.reopen(flags),
+                Err(StarryError::InvalidInput)
+            ));
+            assert_eq!(counts(), (1, 1));
+        }
+
+        drop(read_end);
+        drop(write_end);
+        assert_eq!(counts(), (0, 0));
+        assert!(matches!(
+            path.reopen(O_RDWR | O_DIRECT),
+            Err(StarryError::InvalidInput)
+        ));
+        assert_eq!(counts(), (0, 0));
+    }
+
+    #[axtest::axtest]
+    fn anonymous_pipe_reopen_revives_and_recloses_partner_state() {
+        let (read_end, write_end) = Pipe::new();
+        assert!(read_end.set_nonblocking(true).is_ok());
+        let path = read_end.anonymous_path();
+
+        drop(write_end);
+        assert!(read_end.poll().contains(IoEvents::HUP));
+        let mut buf = [0u8; 4];
+        assert!(matches!(read_bytes(&read_end, &mut buf), Ok(0)));
+
+        let revived_writer = path
+            .reopen(O_WRONLY | O_NONBLOCK)
+            .expect("reviving writer via reopen must succeed");
+        let after_revive = read_end.poll();
+        assert!(!after_revive.contains(IoEvents::HUP));
+        assert!(matches!(
+            read_bytes(&read_end, &mut buf),
+            Err(StarryError::WouldBlock)
+        ));
+        assert!(matches!(write_bytes(&revived_writer, b"hi"), Ok(2)));
+        assert!(read_end.poll().contains(IoEvents::IN));
+        assert!(matches!(read_bytes(&read_end, &mut buf), Ok(2)));
+        assert_eq!(&buf[..2], b"hi");
+
+        drop(revived_writer);
+        assert!(read_end.poll().contains(IoEvents::HUP));
+        assert!(matches!(read_bytes(&read_end, &mut buf), Ok(0)));
+        drop(read_end);
+
+        let (read_end, write_end) = Pipe::new();
+        assert!(write_end.set_nonblocking(true).is_ok());
+        let path = write_end.anonymous_path();
+
+        drop(read_end);
+        assert!(write_end.poll().contains(IoEvents::ERR));
+        assert!(matches!(
+            write_bytes(&write_end, b"x"),
+            Err(StarryError::BrokenPipe)
+        ));
+
+        let revived_reader = path
+            .reopen(O_RDONLY | O_NONBLOCK)
+            .expect("reviving reader via reopen must succeed");
+        let writer_events = write_end.poll();
+        assert!(writer_events.contains(IoEvents::OUT) && !writer_events.contains(IoEvents::ERR));
+        assert!(matches!(write_bytes(&write_end, b"ok"), Ok(2)));
+        assert!(matches!(read_bytes(&revived_reader, &mut buf), Ok(2)));
+        assert_eq!(&buf[..2], b"ok");
+
+        drop(revived_reader);
+        assert!(write_end.poll().contains(IoEvents::ERR));
+        assert!(matches!(
+            write_bytes(&write_end, b"x"),
+            Err(StarryError::BrokenPipe)
+        ));
+    }
+
+    #[axtest::axtest]
+    fn anonymous_pipe_rdwr_nonblock_sole_survivor_semantics() {
+        let (read_end, write_end) = Pipe::new();
+        let path = read_end.anonymous_path();
+        drop(read_end);
+        drop(write_end);
+
+        let rw = path
+            .reopen(O_RDWR | O_NONBLOCK)
+            .expect("O_RDWR|O_NONBLOCK reopen must succeed");
+        assert!(rw.nonblocking());
+        let mut buf = [0u8; 4];
+        assert!(matches!(
+            read_bytes(&rw, &mut buf),
+            Err(StarryError::WouldBlock)
+        ));
+        let events = rw.poll();
+        assert!(events.contains(IoEvents::OUT | IoEvents::WRNORM));
+        assert!(!events.intersects(IoEvents::IN | IoEvents::HUP | IoEvents::ERR));
+
+        assert!(matches!(write_bytes(&rw, b"rw"), Ok(2)));
+        assert!(matches!(read_bytes(&rw, &mut buf), Ok(2)));
+        assert_eq!(&buf[..2], b"rw");
+
+        let reader = path
+            .reopen(O_RDONLY | O_NONBLOCK)
+            .expect("O_RDONLY|O_NONBLOCK reopen must succeed");
+        drop(rw);
+        assert!(reader.poll().contains(IoEvents::HUP));
+        assert!(matches!(read_bytes(&reader, &mut buf), Ok(0)));
     }
 }

@@ -281,21 +281,24 @@ fn open_namespace(ns: Arc<NsFd>, flags: u32) -> StarryResult<i32> {
     add_file_like(ns, flags & O_CLOEXEC != 0)
 }
 
-fn reopen_proc_pipe(
-    current: &crate::task::UserTaskRef,
-    pipe: &AnonymousPipePath,
+fn check_proc_pipe_reopen_permissions(
+    cred: &Cred,
+    stat: &Kstat,
     flags: u32,
-) -> StarryResult<i32> {
+) -> StarryResult<()> {
     use axfs_ng_vfs::NodePermission as Perm;
 
-    let required = match flags & O_ACCMODE {
+    let mut required = match flags & O_ACCMODE {
         O_RDONLY => Perm::OTHER_READ,
         O_WRONLY => Perm::OTHER_WRITE,
-        O_RDWR => Perm::OTHER_READ | Perm::OTHER_WRITE,
-        _ => return Err(StarryError::InvalidInput),
+        // Linux ACC_MODE(x) = "\004\002\006\006"[(x) & O_ACCMODE] checks
+        // read+write DAC for both O_RDWR and invalid mode 3 before open
+        // rejects mode 3 with EINVAL.
+        _ => Perm::OTHER_READ | Perm::OTHER_WRITE,
     };
-    let stat = pipe.stat();
-    let cred = current.as_thread().cred();
+    if flags & O_TRUNC != 0 {
+        required |= Perm::OTHER_WRITE;
+    }
     cred.check_inode(
         stat.uid,
         stat.gid,
@@ -303,8 +306,22 @@ fn reopen_proc_pipe(
         false,
         required,
     )?;
+    if flags & O_NOATIME != 0 && cred.fsuid != stat.uid && !cred.has_cap_fowner() {
+        return Err(StarryError::OperationNotPermitted);
+    }
+    Ok(())
+}
+
+fn reopen_proc_pipe(
+    current: &crate::task::UserTaskRef,
+    pipe: &AnonymousPipePath,
+    flags: u32,
+) -> StarryResult<i32> {
+    let stat = pipe.stat();
+    let cred = current.as_thread().cred();
+    check_proc_pipe_reopen_permissions(&cred, &stat, flags)?;
     let reservation = crate::file::FileDescriptorReservation::new()?;
-    let opened = Arc::new(pipe.reopen(current, flags)?);
+    let opened = Arc::new(pipe.reopen(flags)?);
     let fd = reservation.fd();
     reservation.install(FileDescriptor {
         inner: opened,
@@ -919,6 +936,29 @@ fn pipe_size_rounding_and_rejection_rules_hold_for_test() -> bool {
 
 #[cfg(all(test, axtest))]
 mod tests {
+    use linux_raw_sys::general::{
+        CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, O_ACCMODE, O_NOATIME, O_RDONLY, O_TRUNC,
+    };
+    use syscalls::Errno;
+
+    use super::{Pipe, check_proc_pipe_reopen_permissions};
+    use crate::task::Cred;
+
+    fn unprivileged_cred(uid: u32, gid: u32, caps: u64) -> Cred {
+        let mut cred = Cred::root();
+        cred.uid = uid;
+        cred.gid = gid;
+        cred.euid = uid;
+        cred.egid = gid;
+        cred.suid = uid;
+        cred.sgid = gid;
+        cred.fsuid = uid;
+        cred.fsgid = gid;
+        cred.cap_permitted = caps;
+        cred.cap_effective = caps;
+        cred
+    }
+
     #[cfg(axtest)]
     #[axtest::axtest]
     fn fcntl_setpipe_size_returns_capacity() {
@@ -929,5 +969,65 @@ mod tests {
     #[axtest::axtest]
     fn pipe_size_rounding_and_rejection_rules_hold() {
         assert!(super::pipe_size_rounding_and_rejection_rules_hold_for_test());
+    }
+
+    #[cfg(axtest)]
+    #[axtest::axtest]
+    fn proc_pipe_reopen_permission_checks_match_linux() {
+        let (read_end, _write_end) = Pipe::new_owned((1234, 1235));
+        let path = read_end.anonymous_path();
+        let stat = path.stat();
+
+        let owner = unprivileged_cred(1234, 1235, 0);
+        let non_owner = unprivileged_cred(65534, 65534, 0);
+        let read_search_only = unprivileged_cred(65534, 65534, 1u64 << CAP_DAC_READ_SEARCH);
+        let dac_override_only = unprivileged_cred(65534, 65534, 1u64 << CAP_DAC_OVERRIDE);
+        let dac_and_fowner = unprivileged_cred(
+            65534,
+            65534,
+            (1u64 << CAP_DAC_OVERRIDE) | (1u64 << CAP_FOWNER),
+        );
+
+        // O_TRUNC adds MAY_WRITE, so CAP_DAC_READ_SEARCH alone is insufficient.
+        assert!(check_proc_pipe_reopen_permissions(&read_search_only, &stat, O_RDONLY).is_ok());
+        assert_eq!(
+            check_proc_pipe_reopen_permissions(&read_search_only, &stat, O_RDONLY | O_TRUNC)
+                .unwrap_err()
+                .linux_errno(),
+            Errno::EACCES
+        );
+        assert!(check_proc_pipe_reopen_permissions(&owner, &stat, O_RDONLY | O_TRUNC).is_ok());
+
+        // Access mode 3 (O_ACCMODE) checks read+write DAC before open rejects it with EINVAL.
+        assert_eq!(
+            check_proc_pipe_reopen_permissions(&non_owner, &stat, O_ACCMODE)
+                .unwrap_err()
+                .linux_errno(),
+            Errno::EACCES
+        );
+        assert_eq!(
+            check_proc_pipe_reopen_permissions(&read_search_only, &stat, O_ACCMODE)
+                .unwrap_err()
+                .linux_errno(),
+            Errno::EACCES
+        );
+        assert!(check_proc_pipe_reopen_permissions(&owner, &stat, O_ACCMODE).is_ok());
+        assert_eq!(
+            path.reopen(O_ACCMODE).err().map(|e| e.linux_errno()),
+            Some(Errno::EINVAL)
+        );
+
+        // O_NOATIME requires ownership or CAP_FOWNER even when DAC passes.
+        assert_eq!(
+            check_proc_pipe_reopen_permissions(&dac_override_only, &stat, O_RDONLY | O_NOATIME)
+                .unwrap_err()
+                .linux_errno(),
+            Errno::EPERM
+        );
+        assert!(
+            check_proc_pipe_reopen_permissions(&dac_and_fowner, &stat, O_RDONLY | O_NOATIME)
+                .is_ok()
+        );
+        assert!(check_proc_pipe_reopen_permissions(&owner, &stat, O_RDONLY | O_NOATIME).is_ok());
     }
 }

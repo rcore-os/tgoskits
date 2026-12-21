@@ -203,13 +203,17 @@ fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp: usi
             push(env.as_bytes())
         })
         .collect();
-    let argv_slice: Vec<_> = args
+    // The stack grows down. Place argument strings in reverse so argv[0]
+    // starts the contiguous range expected by Linux process-title callers.
+    let mut argv_slice: Vec<_> = args
         .iter()
+        .rev()
         .map(|arg| {
             push(b"\0");
             push(arg.as_bytes())
         })
         .collect();
+    argv_slice.reverse();
     let padding_null = "\0".repeat(size_of::<usize>());
     let sp = push(padding_null.as_bytes());
 
