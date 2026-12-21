@@ -4,7 +4,7 @@ use core::{
     time::Duration,
 };
 
-use ax_task::sync::WaitQueue;
+use crate::sync::WaitQueue;
 
 /// Terminal failure of an accepted graphics operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

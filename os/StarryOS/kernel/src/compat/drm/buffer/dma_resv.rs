@@ -6,12 +6,11 @@
 use alloc::vec::Vec;
 use core::{cell::UnsafeCell, ptr};
 
-use ax_task::sync::MutexGuard;
-
 use crate::compat::drm::{
     runtime::{
         clock,
         config::{CONFIG_HZ, EINVAL, ENOMEM, ETIME, MAX_SCHEDULE_TIMEOUT},
+        mutex::MutexGuard,
         types::{DmaFence, Mutex},
     },
     sync::{
@@ -57,7 +56,7 @@ pub struct DmaResv {
 
 impl DmaResv {
     /// Exclude fence insertion while an exporter changes its mapping.
-    pub fn lock(&self) -> MutexGuard<'_, ()> {
+    pub fn lock(&self) -> MutexGuard<'_> {
         self.gate.lock()
     }
 

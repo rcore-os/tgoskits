@@ -6,6 +6,7 @@ extern crate alloc;
 
 mod fence;
 mod registry;
+mod sync;
 mod timeline;
 
 pub use fence::{Fence, FenceAllocError, FenceFailure, FenceSignal, FenceWaitError};
@@ -27,7 +28,6 @@ use core::{
 
 use ax_driver::display::GraphicsOwner;
 use ax_lazyinit::LazyInit;
-use ax_task::sync::{Mutex, WaitQueue};
 pub use backing::MappableBacking;
 pub use boot_framebuffer::{
     DisplayInfo, boot_framebuffer_info, shared_boot_framebuffer, with_boot_framebuffer,
@@ -41,6 +41,7 @@ pub use session::{
     DisplayOperation, DisplayPresentation, DisplayRetirement, DisplaySession, RenderSession,
 };
 pub use shared_framebuffer::SharedFramebuffer;
+use sync::{Mutex, WaitQueue};
 pub use virtio_gpu::render;
 use virtio_gpu::render::{GpuError, GpuIdentity, GpuIrqEndpoint};
 

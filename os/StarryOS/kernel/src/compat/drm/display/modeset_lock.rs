@@ -8,6 +8,10 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[cfg(any(not(test), axtest))]
+use crate::compat::drm::runtime::locks::NoPreempt;
+#[cfg(all(test, not(axtest)))]
+use crate::compat::drm::test_support::{host_wait_timeout_until, host_wake_all};
 use crate::compat::drm::{
     display::{
         crtc_types::DrmCrtc,
@@ -19,7 +23,6 @@ use crate::compat::drm::{
         assert::warn_on,
         config::{EDEADLK, EINTR},
         list::{init_list_head, list_add, list_del_init, list_empty},
-        locks::NoPreempt,
         mutex::{mutex_is_locked, mutex_lock, mutex_trylock, mutex_unlock},
         types::ListHead,
     },
@@ -88,6 +91,7 @@ impl Contention {
 /// The caller retains the initialized lock. No blocking or callbacks are
 /// permitted while accessing contention metadata.
 unsafe fn inspect<T>(lock: *mut DrmModesetLock, f: impl FnOnce(&mut Contention) -> T) -> T {
+    #[cfg(any(not(test), axtest))]
     let _guard = NoPreempt::new();
     // SAFETY: The modeset object stays live during the operation.
     let mut state = unsafe { (*lock).state.lock() };
@@ -163,7 +167,10 @@ pub unsafe fn drm_modeset_lock(lock: *mut DrmModesetLock, ctx: *mut DrmModesetAc
         if !mutex_trylock(mutex) {
             if holding {
                 inspect(lock, |state| state.enqueue(ctx));
+                #[cfg(any(not(test), axtest))]
                 (*lock).waiters.notify_all();
+                #[cfg(all(test, not(axtest)))]
+                host_wake_all();
             }
             let interruptible = (*ctx).interruptible;
             let abort = || holding && (*ctx).wounded.load(Ordering::Acquire);
@@ -181,14 +188,16 @@ pub unsafe fn drm_modeset_lock(lock: *mut DrmModesetLock, ctx: *mut DrmModesetAc
                     break -EINTR;
                 }
                 let ready = || !mutex_is_locked(mutex) || abort() || interrupted();
+                #[cfg(any(not(test), axtest))]
                 if interruptible {
-                    (*lock).waiters.wait_timeout_until(
-                        core::time::Duration::from_nanos(10_000_000),
-                        ready,
-                    );
+                    (*lock)
+                        .waiters
+                        .wait_timeout_until(core::time::Duration::from_nanos(10_000_000), ready);
                 } else {
                     (*lock).waiters.wait_until(ready);
                 }
+                #[cfg(all(test, not(axtest)))]
+                host_wait_timeout_until(interruptible.then_some(10_000_000), &ready);
             };
             if holding {
                 inspect(lock, |state| state.remove(ctx));

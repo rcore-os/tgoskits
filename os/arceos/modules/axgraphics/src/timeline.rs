@@ -18,9 +18,10 @@
 use alloc::{collections::VecDeque, sync::Arc};
 use core::{cmp::Ordering, num::NonZeroU64};
 
-use ax_task::sync::Mutex;
-
-use crate::fence::{Fence, FenceFailure, FenceSignal};
+use crate::{
+    fence::{Fence, FenceFailure, FenceSignal},
+    sync::Mutex,
+};
 
 /// Ordered record of the points one device owner submitted.
 ///

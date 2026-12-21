@@ -6,19 +6,22 @@
 // the Linux v7.2.3 x86_64 configuration; the layout assertions travel with the
 // records. These are pure kernel records with no GPU-driver dependency.
 
-use ax_task::sync::WaitQueue;
-
 use core::{
     ffi::{c_char, c_ulong, c_void},
     mem::{ManuallyDrop, MaybeUninit},
     sync::atomic::{AtomicI32, AtomicI64},
 };
 
-/// Scheduler-backed PI mutex storage. This is an internal DRM record, not a
-/// userspace ABI; its implementation state is owned by `ax_task`.
+use ax_task::sync::WaitQueue;
+
+/// Internal DRM mutex storage, not a userspace ABI. The kernel and axtest
+/// use scheduler PI; host tests only model mutual exclusion.
 #[repr(transparent)]
 pub struct Mutex {
+    #[cfg(any(not(test), axtest))]
     pub(crate) inner: ax_task::sync::Mutex<()>,
+    #[cfg(all(test, not(axtest)))]
+    pub(crate) inner: spin::Mutex<()>,
 }
 
 #[repr(C)]
