@@ -713,8 +713,11 @@ static void run_shared_file_syncer(int worker, int worker_cpu, const char *path,
     unsigned completed = 0, concurrent = 0;
 
     // Linux v7.1 vfs_fsync_range() -> folio_mkclean() synchronizes blocking
-    // writeback protection against concurrent mmap/munmap/faults and never
-    // fails fdatasync(2) with EBUSY due to peer mapping mutations.
+    // writeback protection against concurrent mmap/munmap/faults. Under this
+    // live-MM shared-file workload (peer writers stay live without teardown or
+    // reclaim), peer AddrSpace locking blocks and brief lock-external TLB
+    // shootdowns drain within the kernel's bounded backoff, so every
+    // fdatasync(2) must complete with 0 rather than EBUSY.
     for (unsigned iter = 0; iter < SHARED_FILE_SYNC_ITERS; ++iter) {
         if (atomic_load_explicit(&ctrl->abort_race, memory_order_acquire) != 0)
             break;

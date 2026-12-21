@@ -355,7 +355,14 @@ static int timed_vblank_child(int fd)
     wait.req.sequence = 100000;
     struct timespec start, end;
     clock_gettime(CLOCK_MONOTONIC, &start);
-    alarm(15);
+    /*
+     * Linux drm_wait_vblank_ioctl() enforces a 3000 ms timeout (3 * HZ)
+     * before returning -EBUSY. Allow -500 ms for coarse timer alignment and
+     * +3000 ms for TCG guest scheduling jitter while keeping the upper bound
+     * strictly below 2x the 3-second deadline (6000 ms) so an inflated or
+     * unbounded timeout still fails; alarm(8) bounds a completely stuck wait.
+     */
+    alarm(8);
     errno = 0;
     long result = syscall(SYS_ioctl, fd, DRM_IOCTL_WAIT_VBLANK, &wait);
     int err = errno;
@@ -363,7 +370,7 @@ static int timed_vblank_child(int fd)
     clock_gettime(CLOCK_MONOTONIC, &end);
     long elapsed_ms = (end.tv_sec - start.tv_sec) * 1000
                       + (end.tv_nsec - start.tv_nsec) / 1000000;
-    if (result == -1 && err == EBUSY && elapsed_ms >= 2500 && elapsed_ms < 12000)
+    if (result == -1 && err == EBUSY && elapsed_ms >= 2500 && elapsed_ms < 6000)
         return 0;
     printf("  INFO | timed WAIT_VBLANK result=%ld errno=%d elapsed_ms=%ld\n",
            result, err, elapsed_ms);
@@ -381,7 +388,8 @@ static void check_vblank_timeout(int fd)
         _exit(timed_vblank_child(fd));
     int status;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
-          WEXITSTATUS(status) == 0, "WAIT_VBLANK has a 3-second EBUSY deadline");
+          WEXITSTATUS(status) == 0,
+          "WAIT_VBLANK times out with EBUSY near the 3-second deadline");
 }
 
 static long query_vblank(int fd, union drm_wait_vblank *query)
