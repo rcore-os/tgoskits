@@ -28,6 +28,22 @@ binary is committed — the dependency closure is fetched from the npm registry 
 injected into the overlay). A developer with a local npm cache can point `NODE_DL_ROOT` at it
 (`--prefer-offline`, falls back to the network on a miss).
 
+## Linux baseline
+
+On Linux with Node.js 22 and npm installed, use the same lockfile, test sources,
+and runner as the StarryOS app. Run these commands from the app directory.
+
+```sh
+test_dir=$(mktemp -d)
+cp assets/package.json assets/package-lock.json "$test_dir/"
+cp -R programs/carpets "$test_dir/"
+npm --prefix "$test_dir" ci --omit=optional --no-audit --no-fund
+NODE_LIB_DIR="$test_dir" NODE_LIB_NODE="$(command -v node)" sh programs/run-nlib.sh
+```
+
+A module passes when Node exits successfully and emits its exact `*_DONE` line.
+The suite succeeds only after all seven modules pass.
+
 ## Coverage
 
 | module | library | dimension | marker |
