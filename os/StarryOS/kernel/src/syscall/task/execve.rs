@@ -250,6 +250,14 @@ fn do_execve(
     let new_cmdline = Arc::new(args);
     let new_envp = Arc::new(envs);
 
+    // A new image must not keep sharing its file table with a task that stays
+    // on the old one, so prepare the private table here while failure can still
+    // be reported. A table this task already owns alone copies nothing; the
+    // copy is only allocated while another owner shares it. Nothing after the
+    // sibling teardown below may fail, so this preparation is the last
+    // fallible step of the file-table handoff.
+    let prepared_files = crate::file::prepare_exec_file_table()?;
+
     // ----------------------------------------------------------------
     // Sibling teardown (multi-thread only).
     // Zap each sibling so it does a thread-only `do_exit(0, false)` —
@@ -308,6 +316,13 @@ fn do_execve(
     // Phase 2: point of no return — commit all changes.
     // Nothing below may fail; errors here would leave the process broken.
     // ----------------------------------------------------------------
+
+    // Commit the file-table handoff first. Siblings are gone, so a table that
+    // only they shared is already private and keeps its live contents
+    // (including their last CLOEXEC changes and closes); a table still shared
+    // with a `CLONE_FILES` process switches to the refreshed private copy and
+    // retires the old owner outside the scope mutation guard.
+    crate::file::install_exec_file_table(thr, prepared_files);
 
     // de_thread leader transfer (non-leader caller only).
     //
@@ -395,26 +410,12 @@ fn do_execve(
     thr.set_clear_child_tid(0);
     thr.clear_rseq_state();
 
-    // Scan after sibling teardown so their final CLOEXEC changes are visible.
-    // As in Linux do_close_on_exec, detach one owner under the table lock and
-    // perform filp_close-equivalent callbacks after unlocking. No temporary
-    // Vec allocation or last descriptor drop occurs under the table guard.
-    let fd_table_owner = crate::file::current_fd_table();
-    let mut cursor = 0;
-    loop {
-        let closing = {
-            let mut table = fd_table_owner.write();
-            let next = table
-                .ids()
-                .find(|fd| *fd >= cursor && table.get(*fd).is_some_and(|entry| entry.cloexec));
-            next.and_then(|fd| table.remove(fd).map(|descriptor| (fd, descriptor)))
-        };
-        let Some((fd, descriptor)) = closing else {
-            break;
-        };
-        cursor = fd + 1;
-        crate::file::release_locks_on_close(descriptor);
-    }
+    // Close every close-on-exec descriptor on the final private table through
+    // the shared range operation. It walks installed bits with a cursor from
+    // the table bitmap, detaches one descriptor under each short write guard,
+    // and runs the filp_close-equivalent callbacks after unlocking, so no
+    // allocation or descriptor destruction happens under the table guard.
+    crate::file::close_cloexec_descriptors(&crate::file::current_fd_table());
 
     // Reset every user-visible register to a fresh-process state, not
     // just IP/SP. Linux's `start_thread()` clears all GP registers,

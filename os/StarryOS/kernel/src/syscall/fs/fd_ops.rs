@@ -15,9 +15,10 @@ use crate::{
     device::{DeviceOpen, DeviceOpenAction, driver_at},
     file::{
         AnonymousPipePath, Directory, File, FileDescriptor, FileLike, Kstat, MountTableFile,
-        MountTableSource, NsFd, Pipe, add_file_like, close_file_like, ensure_fd_capacity,
-        get_file_like, insert_in_range, memfd::Memfd, replace_current_file_table,
-        with_fs_snapshot,
+        MountTableSource, NsFd, Pipe, add_file_like, close_file_like, close_installed_range,
+        current_fd_table, dup_at, get_file_like, insert_in_range, memfd::Memfd,
+        prepare_private_file_table, replace_current_file_table, retire_file_table_scope,
+        set_cloexec_range, with_fs_snapshot,
     },
     mm::{VmMutPtr, VmPtr, vm_load, vm_load_path_string},
     pseudofs::{ProcTerminal, StarryLinkResolver, cgroup::bind_opened_control, dev::tty},
@@ -620,42 +621,43 @@ pub fn sys_close_range(
     }
     let flags = CloseRangeFlags::from_bits(flags).ok_or(StarryError::InvalidInput)?;
     debug!("sys_close_range <= fds: [{first}, {last}], flags: {flags:?}");
+    let first = first as usize;
+    let last = last as usize;
+    let cloexec = flags.contains(CloseRangeFlags::CLOEXEC);
     if flags.contains(CloseRangeFlags::UNSHARE) {
-        let cloexec = flags.contains(CloseRangeFlags::CLOEXEC);
-        let exclude = (!cloexec).then_some((first as usize, last as usize));
-        if let Some(replacement) = crate::file::prepare_private_file_table(exclude)? {
+        // Only a table that is actually shared needs a private copy. Closing a
+        // range may shrink that copy when the highest installed descriptor is
+        // inside the range; marking CLOEXEC closes nothing, so every installed
+        // descriptor is copied.
+        let exclude = (!cloexec).then_some((first, last));
+        if let Some(replacement) = prepare_private_file_table(exclude)? {
+            // Apply the range to the unpublished private table first, so the
+            // single scope replacement publishes an already-finished table and
+            // the retired owner is released outside the scope mutation guard.
+            let replacement_table = replacement.table();
+            if cloexec {
+                set_cloexec_range(&replacement_table, first, last);
+            } else {
+                close_installed_range(&replacement_table, first, last);
+            }
             let retired = replace_current_file_table(current.as_thread(), replacement);
             if let Some(retired) = retired {
-                crate::file::release_file_table_scope(retired);
+                // The replacement duplicated these descriptors, so the retired
+                // owner gives up its ownership without close callbacks.
+                retire_file_table_scope(retired);
             }
-            if !cloexec {
-                return Ok(0);
-            }
+            return Ok(0);
         }
     }
 
-    let cloexec = flags.contains(CloseRangeFlags::CLOEXEC);
-    let current_fd_table = crate::file::current_fd_table();
-    let mut fd_table = current_fd_table.write();
-    // Collect closed fds and defer `release_locks_on_close` until after the
-    // table write lock is dropped. `release_locks_on_close()` walks every fd
-    // table through `fd_tables_contain_file()` (which acquires `FD_TABLE`),
-    // so running it under the write guard self-deadlocks on the first closed
-    // fd — every `dup2()`/`dup3()` that replaces an open fd (shell pipeline
-    // setup) hangs. Mirrors the `close_all_fds` / execve CLOEXEC pattern.
-    let mut closing = alloc::vec::Vec::new();
-    if let Some(max_index) = fd_table.last_id() {
-        for fd in first..=last.min(max_index as u32) {
-            if cloexec {
-                let _ = fd_table.set_cloexec(fd as _, true);
-            } else if let Some(f) = fd_table.remove(fd as _) {
-                closing.push(f);
-            }
-        }
-    }
-    drop(fd_table);
-    for f in closing {
-        crate::file::release_locks_on_close(f);
+    // A private table (or a caller without UNSHARE) closes the range in place.
+    // Both operations detach under short table guards and run close callbacks
+    // after unlocking, so no descriptor destructor runs under the raw lock.
+    let current_fd_table = current_fd_table();
+    if cloexec {
+        set_cloexec_range(&current_fd_table, first, last);
+    } else {
+        close_installed_range(&current_fd_table, first, last);
     }
 
     Ok(0)
@@ -737,47 +739,23 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> StarryResult<isiz
         return Err(StarryError::BadFileDescriptor);
     }
 
-    let current_fd_table = crate::file::current_fd_table();
-    // Grow the table before the write guard can discard the descriptor that is
-    // currently installed at `new_fd`: a failed allocation must leave the
-    // displaced descriptor untouched.
-    ensure_fd_capacity(&current_fd_table, new_fd as usize)?;
-    let mut fd_table = current_fd_table.write();
-
-    let mut f = fd_table
-        .get(old_fd as _)
-        .cloned()
-        .ok_or(StarryError::BadFileDescriptor)?;
-    f.cloexec = flags.contains(Dup3Flags::O_CLOEXEC);
-
-    // Linux returns EBUSY when dup2/dup3 races an fd allocation that has
-    // reserved this number but has not installed its file yet.
-    if fd_table.is_reserved(new_fd as _) {
-        return Err(StarryError::ResourceBusy);
-    }
-
-    let prev = fd_table.remove(new_fd as _);
-    let displaced = match fd_table.add_at(new_fd as _, f) {
-        Ok(_) => prev,
-        Err(_) => {
-            // Capacity was ensured and the slot was just vacated, so this is
-            // unreachable; restore the displaced descriptor instead of leaving
-            // it lost if the table invariants ever disagree.
-            if let Some(prev) = prev {
-                assert!(
-                    fd_table.add_at(new_fd as _, prev).is_ok(),
-                    "restoring the displaced descriptor must always fit"
-                );
-            }
-            return Err(StarryError::BadFileDescriptor);
-        }
-    };
-    drop(fd_table);
+    // The table-level operation validates the source, grows the table outside
+    // the lock and swaps the target in one atomic update, so a failed
+    // replacement leaves the target descriptor and its installation identity
+    // untouched.
+    let displaced = dup_at(
+        &current_fd_table(),
+        old_fd as usize,
+        new_fd as usize,
+        flags.contains(Dup3Flags::O_CLOEXEC),
+    )?;
     // `release_locks_on_close()` walks all fd tables via
     // `fd_tables_contain_file()` (acquiring `FD_TABLE`), so it must run AFTER
     // the write lock is released — otherwise every dup2()/dup3() that replaces
     // an open fd self-deadlocks (shell pipeline redirection, etc.).
-    if let Some(displaced) = displaced {
+    // The displaced slot also carries its `/proc` installation identity out of
+    // the table lock, so both are released here.
+    if let Some(displaced) = displaced.into_descriptor() {
         crate::file::release_locks_on_close(displaced);
     }
 

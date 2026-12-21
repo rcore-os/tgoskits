@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
     StarryError, StarryResult,
-    file::{FileDescriptor, FileLike, FileSlot, ProcFdInstallation, ProcSlotSnapshot},
+    file::{DetachedSlot, FileDescriptor, FileLike, FileSlot, ProcFdInstallation, ProcSlotSnapshot},
     sync::RawSpinRwLock,
     task::{NR_OPEN, thread_allocation_point, try_thread_arc},
 };
@@ -49,7 +49,7 @@ fn next_capacity(current: usize, min_slots: usize) -> Option<usize> {
     Some(pow2.min(NR_OPEN))
 }
 
-pub(super) struct FileTableStorage {
+pub(crate) struct FileTableStorage {
     slots: Vec<Option<FileSlot>>,
     /// Bit `fd` is set iff `slots[fd]` is occupied (`Installed` or `Reserved`).
     occupied: Vec<u64>,
@@ -72,6 +72,10 @@ impl FileTableStorage {
         }
         debug_assert!(capacity.is_multiple_of(BITS_PER_WORD));
         debug_assert!(capacity <= NR_OPEN);
+        // Growing the backing storage is a fallible allocation boundary even
+        // when the caller starts from an existing table, so fault injection
+        // observes and can fail it before any storage is reserved.
+        thread_allocation_point().map_err(|_| StarryError::NoMemory)?;
 
         let words = capacity / BITS_PER_WORD;
 
@@ -146,8 +150,36 @@ impl FileTableStorage {
         core::iter::from_fn(move || {
             let fd = first_set_bit(&self.installed, cursor, end)?;
             cursor = fd + 1;
-            self.slots[fd].take().and_then(FileSlot::into_descriptor)
+            self.slots[fd]
+                .take()
+                .and_then(|slot| slot.into_parts().0)
         })
+    }
+
+    /// Installs every descriptor of `source` into this empty storage.
+    ///
+    /// Only descriptor handles are cloned: the copy allocates nothing and
+    /// destroys nothing, so it may run while the caller holds a raw table lock.
+    fn fill_installed_from(&mut self, source: &FileTable) -> usize {
+        debug_assert!(self.slots.iter().all(Option::is_none));
+        let end = self.capacity().min(source.capacity());
+        let iter = InstalledFdIter {
+            installed: &source.storage.installed,
+            start: 0,
+            end,
+        };
+        let mut installed = 0;
+        for fd in iter {
+            let descriptor = source
+                .get(fd)
+                .expect("installed bitmap must point to an installed descriptor")
+                .clone();
+            self.slots[fd] = Some(FileSlot::installed(descriptor));
+            Self::set_bit(&mut self.occupied, fd);
+            Self::set_bit(&mut self.installed, fd);
+            installed += 1;
+        }
+        installed
     }
 }
 
@@ -291,6 +323,12 @@ impl FileTable {
         Ok(fd)
     }
 
+    /// Installs `descriptor` at an exact descriptor number.
+    ///
+    /// Test-only: production paths reserve a slot through `reserve_in_range()`
+    /// or replace one through `replace_installed()`, so they never install into
+    /// a number they have not already reserved.
+    #[cfg(test)]
     pub fn add_at(
         &mut self,
         fd: usize,
@@ -320,17 +358,72 @@ impl FileTable {
         self.changed();
     }
 
-    pub fn remove(&mut self, fd: usize) -> Option<FileDescriptor> {
+    /// Detaches the descriptor installed at `fd` together with its `/proc`
+    /// installation identity.
+    ///
+    /// The returned value is dropped by the caller after the raw table lock is
+    /// released: both halves can own the last reference to heap state.
+    pub fn remove(&mut self, fd: usize) -> DetachedSlot {
         // A concurrent close cannot consume another syscall's reservation.
-        self.get(fd)?;
-        let descriptor = self.storage.slots[fd]
+        if self.get(fd).is_none() {
+            return DetachedSlot::empty();
+        }
+        let (descriptor, identity) = self.storage.slots[fd]
             .take()
-            .and_then(FileSlot::into_descriptor);
+            .map_or((None, None), FileSlot::into_parts);
         FileTableStorage::clear_bit(&mut self.storage.occupied, fd);
         FileTableStorage::clear_bit(&mut self.storage.installed, fd);
         self.count -= 1;
         self.changed();
-        descriptor
+        DetachedSlot::new(descriptor, identity)
+    }
+
+    /// Atomically replaces the descriptor installed at `target_fd` with a
+    /// duplicate of `source_fd`.
+    ///
+    /// Mirrors Linux `ksys_dup3` inside the table lock: the source descriptor is
+    /// revalidated (its validity wins over every target check), a reserved
+    /// target reports `EBUSY`, and slot, bitmaps, count and generation change in
+    /// one update. The displaced descriptor is returned so close callbacks run
+    /// outside the lock. A rejected replacement leaves the target slot and the
+    /// `/proc` installation identity it carries untouched, and a successful one
+    /// installs a fresh identity instead of inheriting the displaced slot's.
+    pub(super) fn replace_installed(
+        &mut self,
+        source_fd: usize,
+        target_fd: usize,
+        cloexec: bool,
+    ) -> StarryResult<DetachedSlot> {
+        let Some(source) = self.get(source_fd) else {
+            return Err(StarryError::BadFileDescriptor);
+        };
+        let replacement = FileDescriptor {
+            inner: Arc::clone(&source.inner),
+            cloexec,
+        };
+        if target_fd >= self.storage.capacity() {
+            return Err(StarryError::BadFileDescriptor);
+        }
+        let displaced = match self.storage.slots[target_fd].take() {
+            Some(slot) => {
+                let (descriptor, identity) = slot.into_parts();
+                if descriptor.is_none() {
+                    // Linux reports EBUSY while another syscall holds the number.
+                    self.storage.slots[target_fd] = Some(FileSlot::Reserved);
+                    return Err(StarryError::ResourceBusy);
+                }
+                DetachedSlot::new(descriptor, identity)
+            }
+            None => DetachedSlot::empty(),
+        };
+        self.storage.slots[target_fd] = Some(FileSlot::installed(replacement));
+        FileTableStorage::set_bit(&mut self.storage.occupied, target_fd);
+        FileTableStorage::set_bit(&mut self.storage.installed, target_fd);
+        if displaced.descriptor().is_none() {
+            self.count += 1;
+        }
+        self.changed();
+        Ok(displaced)
     }
 
     pub fn ids(&self) -> InstalledFdIter<'_> {
@@ -515,25 +608,29 @@ impl FileTable {
         detached
     }
 
-    /// Copies all installed descriptors from `source` into pre-sized storage.
-    pub(super) fn highest_installed_excluding(
-        &self,
-        exclude: Option<(usize, usize)>,
-    ) -> Option<usize> {
-        let Some((excl_start, excl_end)) = exclude else {
-            return self.last_id();
-        };
-        let cap = self.capacity();
-        if let Some(after_start) = excl_end.checked_add(1)
-            && after_start < cap
-            && let Some(fd) = last_set_bit(&self.storage.installed, after_start, cap)
-        {
-            return Some(fd);
+    /// Exclusive upper bound of the descriptor numbers a clone copies for
+    /// `exclude`, an inclusive `[first, last]` range that is about to be closed.
+    ///
+    /// Linux `sane_fdtable_size()` shrinks the copy only while the highest
+    /// installed descriptor falls inside that range: every descriptor at or
+    /// above `first` is then about to be closed, so the copy only needs the
+    /// descriptors below it. When any descriptor lives above `last`, the range
+    /// is a hole in the middle of the table and the complete installed set is
+    /// copied, including the descriptors the close operation removes afterwards.
+    fn clone_copy_end(&self, exclude: Option<(usize, usize)>) -> usize {
+        let cap = self.storage.capacity();
+        match exclude {
+            Some((first, last)) => match self.last_id() {
+                Some(highest) if highest >= first && highest <= last => first.min(cap),
+                _ => cap,
+            },
+            None => cap,
         }
-        if excl_start > 0 {
-            return last_set_bit(&self.storage.installed, 0, excl_start.min(cap));
-        }
-        None
+    }
+
+    /// Highest descriptor a clone of this table copies for `exclude`.
+    fn clone_highest_copied(&self, exclude: Option<(usize, usize)>) -> Option<usize> {
+        last_set_bit(&self.storage.installed, 0, self.clone_copy_end(exclude))
     }
 
     fn copy_installed_range_from(&mut self, source: &Self, start: usize, end_exclusive: usize) {
@@ -555,18 +652,35 @@ impl FileTable {
         }
     }
 
-    fn copy_installed_excluding_from(&mut self, source: &Self, exclude: Option<(usize, usize)>) {
+    fn copy_installed_from(&mut self, source: &Self, exclude: Option<(usize, usize)>) {
         debug_assert_eq!(self.count, 0);
-        let cap = source.capacity();
-        match exclude {
-            None => self.copy_installed_range_from(source, 0, cap),
-            Some((excl_start, excl_end)) => {
-                self.copy_installed_range_from(source, 0, excl_start);
-                if let Some(after_start) = excl_end.checked_add(1) {
-                    self.copy_installed_range_from(source, after_start, cap);
-                }
-            }
+        let end = source.clone_copy_end(exclude);
+        self.copy_installed_range_from(source, 0, end);
+    }
+
+    /// Replaces the installed set with a copy of `source`, copying into storage
+    /// reserved before the caller's operation became irreversible.
+    ///
+    /// The caller holds `source`'s read guard, so the installed set cannot grow
+    /// between this capacity check and the copy. Only descriptor handles are
+    /// cloned: the raw table lock neither allocates a collection nor destroys a
+    /// descriptor, and the displaced storage is returned for the caller to drop
+    /// after unlocking. `Err(spare)` leaves this table untouched.
+    fn replace_contents_from(
+        &mut self,
+        source: &FileTable,
+        mut spare: FileTableStorage,
+    ) -> Result<FileTableStorage, FileTableStorage> {
+        let required = source.last_id().map_or(0, |last| last + 1);
+        if required > spare.capacity() {
+            return Err(spare);
         }
+        let installed = spare.fill_installed_from(source);
+        let displaced = core::mem::replace(&mut self.storage, spare);
+        self.count = installed;
+        self.generation
+            .store(source.generation.load(Ordering::Acquire), Ordering::Release);
+        Ok(displaced)
     }
 }
 
@@ -672,12 +786,15 @@ pub(crate) fn clone_file_table(table: &Arc<RawSpinRwLock<FileTable>>) -> StarryR
     clone_file_table_excluding(table, None)
 }
 
-/// Clones installed descriptors from `table` outside `exclude` (an inclusive
-/// `[start, end]` range) without allocating while holding its raw read lock.
+/// Clones installed descriptors from `table` for an exclusive copy that is
+/// about to close `exclude` (an inclusive `[first, last]` range), without
+/// allocating while holding its raw read lock.
 ///
-/// Sizing the destination table to the highest surviving descriptor outside
-/// `exclude` matches Linux's `CLOSE_RANGE_UNSHARE` punch-hole behavior so
-/// descriptors about to be closed do not force a large table allocation.
+/// The copy follows Linux `sane_fdtable_size()`: a table whose highest
+/// installed descriptor sits inside `exclude` loses everything at or above
+/// `first`, so the copy shrinks to the descriptors below it, while a range that
+/// leaves installed descriptors above `last` is copied in full and closed
+/// afterwards.
 pub(crate) fn clone_file_table_excluding(
     table: &Arc<RawSpinRwLock<FileTable>>,
     exclude: Option<(usize, usize)>,
@@ -686,7 +803,7 @@ pub(crate) fn clone_file_table_excluding(
         let needed_capacity = {
             let guard = table.read();
             guard
-                .highest_installed_excluding(exclude)
+                .clone_highest_copied(exclude)
                 .and_then(|last| aligned_capacity(last + 1))
                 .unwrap_or(0)
                 .max(INITIAL_CAPACITY)
@@ -694,14 +811,14 @@ pub(crate) fn clone_file_table_excluding(
         let mut cloned = FileTable::try_with_capacity(needed_capacity)?;
         let guard = table.read();
         let required_slots = guard
-            .highest_installed_excluding(exclude)
+            .clone_highest_copied(exclude)
             .map_or(0, |last| last + 1);
         if required_slots > cloned.capacity() {
             drop(guard);
             drop(cloned);
             continue;
         }
-        cloned.copy_installed_excluding_from(&guard, exclude);
+        cloned.copy_installed_from(&guard, exclude);
         cloned
             .generation
             .store(guard.generation.load(Ordering::Acquire), Ordering::Release);
@@ -709,24 +826,180 @@ pub(crate) fn clone_file_table_excluding(
     }
 }
 
+/// Allocates the empty storage a later [`refresh_from_source`] copies into.
+///
+/// An exec allocates it before its sibling teardown makes the call
+/// irreversible, so the refresh that follows neither allocates nor fails.
+pub(crate) fn try_alloc_refresh_storage(capacity: usize) -> StarryResult<FileTableStorage> {
+    FileTableStorage::try_with_capacity(capacity)
+}
+
+/// Replaces the installed set of `target` with the one installed in `source`,
+/// copying into storage the caller reserved beforehand.
+///
+/// The source read guard is held across the capacity check and the copy, so a
+/// task that still shares `source` through `CLONE_FILES` cannot install a
+/// descriptor between them: the set that is copied always fits `spare`. The
+/// copy clones descriptor handles only, so no raw table lock allocates or
+/// destroys anything; the displaced storage is returned for the caller to drop
+/// after unlocking. Returns `Err(spare)` and leaves `target` untouched when the
+/// installed set no longer fits.
+pub(crate) fn refresh_from_source(
+    target: &Arc<RawSpinRwLock<FileTable>>,
+    source: &Arc<RawSpinRwLock<FileTable>>,
+    spare: FileTableStorage,
+) -> Result<FileTableStorage, FileTableStorage> {
+    let source_guard = source.read();
+    let mut target_guard = target.write();
+    target_guard.replace_contents_from(&source_guard, spare)
+}
+
+/// Replaces `target_fd` with a duplicate of `source_fd` following Linux
+/// `ksys_dup3` ordering.
+///
+/// The source descriptor is validated before any table growth, so an invalid
+/// source reports `EBADF` even when growing the table would fail. The larger
+/// storage is allocated outside the lock and adopted under it; the final source
+/// recheck, the `EBUSY` report for a reserved target and the single
+/// slot/bitmap/count/generation update then happen atomically. The displaced
+/// descriptor is returned for close callbacks outside the lock. A failed
+/// replacement leaves the target slot and its installation identity unchanged.
+pub(crate) fn dup_at(
+    table: &Arc<RawSpinRwLock<FileTable>>,
+    source_fd: usize,
+    target_fd: usize,
+    cloexec: bool,
+) -> StarryResult<DetachedSlot> {
+    if table.read().get(source_fd).is_none() {
+        return Err(StarryError::BadFileDescriptor);
+    }
+    ensure_fd_capacity(table, target_fd)?;
+    table
+        .write()
+        .replace_installed(source_fd, target_fd, cloexec)
+}
+
+/// Descriptors marked close-on-exec under one raw table write guard.
+///
+/// The raw lock is released between fixed-size batches so marking a large
+/// installed set never pins the table or grows a collection inside the lock.
+const CLOEXEC_MARK_BATCH: usize = 64;
+
+/// Marks every installed descriptor in the inclusive range `[first, last]`
+/// close-on-exec.
+///
+/// Only installed bits are visited: the cursor comes from the table bitmap, so
+/// a sparse table costs one bitmap probe per installed descriptor rather than
+/// one visit per descriptor number. Marking happens in fixed-size batches, each
+/// under its own short write guard, and never allocates while the guard is
+/// held.
+pub(crate) fn set_cloexec_range(
+    table: &Arc<RawSpinRwLock<FileTable>>,
+    first: usize,
+    last: usize,
+) {
+    let mut cursor = first;
+    loop {
+        let mut guard = table.write();
+        let mut marked = 0;
+        while marked < CLOEXEC_MARK_BATCH {
+            let Some(fd) = probe_next_installed(&guard, cursor, last) else {
+                return;
+            };
+            guard
+                .set_cloexec(fd, true)
+                .expect("installed bitmap must point to an installed descriptor");
+            cursor = fd + 1;
+            marked += 1;
+        }
+        // Release the raw table guard between fixed-size batches.
+    }
+}
+
+/// Detaches every installed descriptor in the inclusive range `[first, last]`
+/// that `should_close` selects and hands it to `close` outside the lock.
+///
+/// The cursor walks installed bits only (one bitmap probe per installed
+/// descriptor), each descriptor is detached under its own short write guard,
+/// and `close` runs after that guard is released, so neither allocation nor
+/// descriptor destruction happens inside the raw table lock.
+pub(crate) fn drain_installed_range(
+    table: &Arc<RawSpinRwLock<FileTable>>,
+    first: usize,
+    last: usize,
+    should_close: impl Fn(&FileDescriptor) -> bool,
+    mut close: impl FnMut(FileDescriptor),
+) {
+    let mut cursor = first;
+    loop {
+        let removed = {
+            let mut guard = table.write();
+            let mut probe = cursor;
+            let mut matched = None;
+            while let Some(fd) = probe_next_installed(&guard, probe, last) {
+                if guard
+                    .get(fd)
+                    .is_some_and(&should_close)
+                {
+                    matched = Some(fd);
+                    break;
+                }
+                probe = fd + 1;
+            }
+            match matched {
+                Some(fd) => {
+                    cursor = fd + 1;
+                    guard.remove(fd)
+                }
+                None => break,
+            }
+        };
+        // The detached slot carries the `/proc` identity token out of the raw
+        // table lock: destroying it runs outside the guard.
+        if let Some(descriptor) = removed.into_descriptor() {
+            close(descriptor);
+        }
+    }
+}
+
+fn probe_next_installed(table: &FileTable, cursor: usize, last: usize) -> Option<usize> {
+    #[cfg(all(test, not(axtest)))]
+    tests::record_range_probe();
+    table.next_installed_in_range(cursor, last)
+}
+
 #[cfg(all(test, not(axtest)))]
 pub(super) mod tests {
     use alloc::{borrow::Cow, sync::Arc, vec::Vec};
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
 
     use super::{
-        FileTable, INITIAL_CAPACITY, clone_file_table, clone_file_table_excluding,
-        ensure_fd_capacity, insert_in_range, reserve_in_range,
+        FileTable, INITIAL_CAPACITY, clone_file_table, clone_file_table_excluding, drain_installed_range,
+        dup_at, ensure_fd_capacity, insert_in_range, reserve_in_range, set_cloexec_range,
     };
     use crate::{
         StarryError, StarryResult,
         file::{FileDescriptor, FileLike, IoDst, IoSrc, Kstat},
-        sync::RawSpinRwLock,
+        sync::{RawSpinLock, RawSpinRwLock},
         task::NR_OPEN,
     };
 
-    struct DummyFile;
+    /// Bitmap probes performed by the shared range operations.
+    ///
+    /// Tests that read this counter hold [`RANGE_PROBE_GUARD`] so another test
+    /// thread cannot contribute to their delta.
+    static RANGE_PROBES: AtomicUsize = AtomicUsize::new(0);
+    static RANGE_PROBE_GUARD: RawSpinLock<()> = RawSpinLock::new(());
+
+    pub(super) fn record_range_probe() {
+        RANGE_PROBES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    struct DummyFile {
+        tag: usize,
+    }
 
     impl Pollable for DummyFile {
         fn poll(&self) -> IoEvents {
@@ -758,11 +1031,23 @@ pub(super) mod tests {
         }
     }
 
-    pub(in crate::file) fn dummy_descriptor(cloexec: bool) -> FileDescriptor {
+    fn dummy_descriptor(cloexec: bool) -> FileDescriptor {
+        tagged_descriptor(cloexec, 0)
+    }
+
+    fn tagged_descriptor(cloexec: bool, tag: usize) -> FileDescriptor {
         FileDescriptor {
-            inner: Arc::new(DummyFile),
+            inner: Arc::new(DummyFile { tag }),
             cloexec,
         }
+    }
+
+    fn tag_of(descriptor: &FileDescriptor) -> usize {
+        descriptor
+            .inner
+            .downcast_ref::<DummyFile>()
+            .expect("dummy descriptor")
+            .tag
     }
 
     #[test]
@@ -789,8 +1074,12 @@ pub(super) mod tests {
 
         // Removing a low slot and a high slot keeps lowest-free allocation and
         // bitmap iteration consistent across word boundaries.
-        assert!(table.write().remove(63).is_some());
-        assert!(table.write().remove(1024).is_some());
+        let removed_low = table.write().remove(63);
+        assert!(removed_low.descriptor().is_some());
+        drop(removed_low);
+        let removed_high = table.write().remove(1024);
+        assert!(removed_high.descriptor().is_some());
+        drop(removed_high);
         assert_eq!(
             insert_in_range(&table, 0, limit, dummy_descriptor(false)).unwrap(),
             63
@@ -850,36 +1139,278 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn clone_excluding_range_shrinks_tail_and_skips_middle_hole() {
+    fn clone_excluding_range_shrinks_tail_and_keeps_middle_hole() {
         let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().unwrap()));
         ensure_fd_capacity(&table, 2047).unwrap();
         {
             let mut guard = table.write();
-            assert!(guard.add_at(0, dummy_descriptor(false)).is_ok());
-            assert!(guard.add_at(2, dummy_descriptor(true)).is_ok());
-            assert!(guard.add_at(1500, dummy_descriptor(true)).is_ok());
-            assert!(guard.add_at(2047, dummy_descriptor(false)).is_ok());
+            assert!(guard.add_at(0, tagged_descriptor(false, 10)).is_ok());
+            assert!(guard.add_at(2, tagged_descriptor(true, 20)).is_ok());
+            assert!(guard.add_at(1500, tagged_descriptor(true, 30)).is_ok());
+            assert!(guard.add_at(2047, tagged_descriptor(false, 40)).is_ok());
         }
         assert!(table.read().capacity() >= 2048);
 
-        // Excluding the tail [3, usize::MAX] avoids copying high descriptors
-        // and shrinks the cloned table back to INITIAL_CAPACITY.
+        // The highest installed descriptor sits inside the range that is about
+        // to be closed, so everything from `first` up is gone and the copy
+        // shrinks below it, back to INITIAL_CAPACITY.
         let tail_punched = clone_file_table_excluding(&table, Some((3, usize::MAX))).unwrap();
         assert_eq!(tail_punched.capacity(), INITIAL_CAPACITY);
         assert_eq!(tail_punched.ids().collect::<Vec<_>>(), alloc::vec![0, 2]);
         assert!(tail_punched.get(2).unwrap().cloexec);
 
-        // Excluding a middle hole [2, 1500] skips those slots while preserving
-        // surviving descriptors below and above the hole.
-        let mid_punched = clone_file_table_excluding(&table, Some((2, 1500))).unwrap();
-        assert!(mid_punched.capacity() >= 2048);
-        assert_eq!(mid_punched.ids().collect::<Vec<_>>(), alloc::vec![0, 2047]);
-        assert!(mid_punched.get(2).is_none());
-        assert!(mid_punched.get(1500).is_none());
+        // A descriptor survives above the range, so the range is a hole in the
+        // middle of the table: the copy keeps every installed descriptor,
+        // including the ones the close operation removes afterwards.
+        let middle = clone_file_table_excluding(&table, Some((2, 1500))).unwrap();
+        assert!(middle.capacity() >= 2048);
+        assert_eq!(
+            middle.ids().collect::<Vec<_>>(),
+            alloc::vec![0, 2, 1500, 2047]
+        );
+        assert_eq!(tag_of(middle.get(2).unwrap()), 20);
+        assert_eq!(tag_of(middle.get(1500).unwrap()), 30);
 
         // Excluding the entire descriptor space yields an empty minimum table.
         let empty = clone_file_table_excluding(&table, Some((0, usize::MAX))).unwrap();
         assert_eq!(empty.capacity(), INITIAL_CAPACITY);
         assert_eq!(empty.count(), 0);
+    }
+
+    #[test]
+    fn close_range_closes_the_middle_hole_outside_the_lock() {
+        let _guard = RANGE_PROBE_GUARD.lock();
+        let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().unwrap()));
+        ensure_fd_capacity(&table, 2047).unwrap();
+        {
+            let mut guard = table.write();
+            assert!(guard.add_at(0, tagged_descriptor(false, 10)).is_ok());
+            assert!(guard.add_at(2, tagged_descriptor(true, 20)).is_ok());
+            assert!(guard.add_at(1500, tagged_descriptor(true, 30)).is_ok());
+            assert!(guard.add_at(2047, tagged_descriptor(false, 40)).is_ok());
+        }
+        // `CLOSE_RANGE_UNSHARE` prepares one private copy before the range is
+        // closed; a descriptor above the range keeps the middle hole in it.
+        let private = Arc::new(RawSpinRwLock::new(
+            clone_file_table_excluding(&table, Some((2, 1500))).unwrap(),
+        ));
+        assert_eq!(
+            private.read().ids().collect::<Vec<_>>(),
+            alloc::vec![0, 2, 1500, 2047]
+        );
+
+        let closed = Arc::new(RawSpinLock::new(Vec::new()));
+        let collector = Arc::clone(&closed);
+        let callback_table = Arc::clone(&private);
+        drain_installed_range(&private, 2, 1500, |_| true, |descriptor| {
+            // The close callback runs after the raw table guard is released.
+            assert!(
+                callback_table.try_write().is_some(),
+                "a descriptor must not be closed under the table lock"
+            );
+            collector.lock().push(tag_of(&descriptor));
+        });
+
+        assert_eq!(*closed.lock(), alloc::vec![20, 30]);
+        assert_eq!(
+            private.read().ids().collect::<Vec<_>>(),
+            alloc::vec![0, 2047]
+        );
+        assert_eq!(tag_of(private.read().get(0).unwrap()), 10);
+        assert_eq!(tag_of(private.read().get(2047).unwrap()), 40);
+        // Only the private copy closed the range, so the shared source table
+        // and its other sharers keep every descriptor.
+        assert_eq!(
+            table.read().ids().collect::<Vec<_>>(),
+            alloc::vec![0, 2, 1500, 2047]
+        );
+    }
+
+    #[test]
+    fn sparse_high_fd_close_probes_only_installed_descriptors() {
+        let _guard = RANGE_PROBE_GUARD.lock();
+        let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().unwrap()));
+        ensure_fd_capacity(&table, 2047).unwrap();
+        {
+            let mut guard = table.write();
+            assert!(guard.add_at(0, tagged_descriptor(false, 1)).is_ok());
+            assert!(guard.add_at(1500, tagged_descriptor(false, 2)).is_ok());
+            assert!(guard.add_at(2047, tagged_descriptor(false, 3)).is_ok());
+        }
+
+        let before = RANGE_PROBES.load(Ordering::Relaxed);
+        let mut closed = Vec::new();
+        drain_installed_range(&table, 0, 2047, |_| true, |descriptor| {
+            closed.push(tag_of(&descriptor));
+        });
+        let probes = RANGE_PROBES.load(Ordering::Relaxed) - before;
+
+        assert_eq!(closed, alloc::vec![1, 2, 3]);
+        assert_eq!(table.read().count(), 0);
+        // One bitmap probe per installed descriptor plus the final empty probe;
+        // an integer scan over [0, 2047] would need 2048 descriptor visits.
+        assert_eq!(probes, 4);
+
+        // The ordinary low-descriptor path keeps the same cost: one probe per
+        // installed descriptor plus the final empty probe.
+        {
+            let mut guard = table.write();
+            for fd in 0..3 {
+                assert!(guard.add_at(fd, tagged_descriptor(false, fd)).is_ok());
+            }
+        }
+        let before = RANGE_PROBES.load(Ordering::Relaxed);
+        drain_installed_range(&table, 0, 2, |_| true, |descriptor| {
+            drop(descriptor);
+        });
+        let low_probes = RANGE_PROBES.load(Ordering::Relaxed) - before;
+        assert_eq!(table.read().count(), 0);
+        assert_eq!(low_probes, 4);
+    }
+
+    #[test]
+    fn cloexec_marking_batches_probe_each_installed_descriptor_once() {
+        let _guard = RANGE_PROBE_GUARD.lock();
+        let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().unwrap()));
+        ensure_fd_capacity(&table, 2047).unwrap();
+        let installed: Vec<usize> = (1..=200).map(|index| index * 2).collect();
+        {
+            let mut guard = table.write();
+            for &fd in &installed {
+                assert!(guard.add_at(fd, tagged_descriptor(false, fd)).is_ok());
+            }
+            assert!(guard.add_at(2047, tagged_descriptor(false, 2047)).is_ok());
+        }
+        // The reservation sits inside the marked range but is not installed.
+        let reserved = reserve_in_range(&table, 301, 1000).unwrap();
+        assert_eq!(reserved, 301);
+
+        let first = installed[0];
+        let last = installed[installed.len() - 1];
+        let before = RANGE_PROBES.load(Ordering::Relaxed);
+        set_cloexec_range(&table, first, last);
+        let probes = RANGE_PROBES.load(Ordering::Relaxed) - before;
+
+        let guard = table.read();
+        for &fd in &installed {
+            assert!(
+                guard.get(fd).is_some_and(|descriptor| descriptor.cloexec),
+                "installed descriptor {fd} was not marked"
+            );
+        }
+        assert!(
+            !guard.get(2047).unwrap().cloexec,
+            "a descriptor outside the range keeps its flag"
+        );
+        assert!(
+            guard.is_reserved(reserved),
+            "a reserved slot is not an installed descriptor"
+        );
+        assert_eq!(guard.count(), installed.len() + 2);
+        drop(guard);
+        assert!(
+            installed.len() > super::CLOEXEC_MARK_BATCH * 2,
+            "the batch size must be exercised across several batches"
+        );
+        assert_eq!(
+            probes,
+            installed.len() + 1,
+            "each installed descriptor is probed once across all batches"
+        );
+    }
+
+    #[test]
+    fn dup_at_replaces_atomically_and_keeps_state_on_failure() {
+        let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().unwrap()));
+        ensure_fd_capacity(&table, 2047).unwrap();
+        {
+            let mut guard = table.write();
+            assert!(guard.add_at(1, tagged_descriptor(false, 10)).is_ok());
+            assert!(guard.add_at(5, tagged_descriptor(false, 50)).is_ok());
+            assert!(guard.add_at(2047, tagged_descriptor(false, 90)).is_ok());
+        }
+        let identity = Arc::new(());
+        assert!(table.write().install_proc_identity(5, &identity).is_some());
+
+        // An invalid source reports EBADF before any target check and before
+        // the table grows for the target number.
+        let capacity = table.read().capacity();
+        assert!(matches!(
+            dup_at(&table, 99, 1500, false),
+            Err(StarryError::BadFileDescriptor)
+        ));
+        assert_eq!(table.read().capacity(), capacity);
+        assert!(matches!(
+            dup_at(&table, 99, 5, true),
+            Err(StarryError::BadFileDescriptor)
+        ));
+        // The unified table limit rejects a target beyond NR_OPEN.
+        assert!(matches!(
+            dup_at(&table, 1, NR_OPEN, false),
+            Err(StarryError::BadFileDescriptor)
+        ));
+        // A reserved target reports EBUSY without consuming the reservation, and
+        // source validity still wins over the reservation check.
+        let reserved = reserve_in_range(&table, 7, 8).unwrap();
+        assert_eq!(reserved, 7);
+        assert!(matches!(
+            dup_at(&table, 1, 7, false),
+            Err(StarryError::ResourceBusy)
+        ));
+        assert!(matches!(
+            dup_at(&table, 99, 7, false),
+            Err(StarryError::BadFileDescriptor)
+        ));
+        {
+            let guard = table.read();
+            assert!(guard.is_reserved(7));
+            assert!(guard.get(7).is_none());
+            assert_eq!(guard.count(), 4);
+            assert_eq!(guard.get(1).map(tag_of), Some(10));
+            assert_eq!(guard.get(5).map(tag_of), Some(50));
+            let (_, kept) = guard.proc_descriptor_snapshot(5).unwrap();
+            assert!(
+                Arc::ptr_eq(&kept.unwrap(), &identity),
+                "a failed replacement keeps the target installation identity"
+            );
+        }
+
+        // A successful replacement swaps the target in one generation update
+        // and hands back the displaced descriptor for close callbacks.
+        let generation = table.read().generation();
+        let before = generation.load(Ordering::Acquire);
+        let displaced = dup_at(&table, 1, 5, true)
+            .unwrap()
+            .into_descriptor()
+            .expect("the installed target holds a displaced descriptor");
+        assert_eq!(tag_of(&displaced), 50);
+        assert!(!displaced.cloexec);
+        assert_eq!(generation.load(Ordering::Acquire) - before, 1);
+        {
+            let guard = table.read();
+            let replaced = guard.get(5).unwrap();
+            assert_eq!(tag_of(replaced), 10);
+            assert!(replaced.cloexec);
+            assert_eq!(guard.count(), 4);
+            let (_, fresh) = guard.proc_descriptor_snapshot(5).unwrap();
+            assert!(
+                fresh.is_none(),
+                "a replacement installation must not inherit the displaced identity"
+            );
+        }
+
+        // Replacing a free descriptor installs it and counts it once.
+        let before = generation.load(Ordering::Acquire);
+        assert!(
+            dup_at(&table, 1, 9, false)
+                .unwrap()
+                .descriptor()
+                .is_none()
+        );
+        assert_eq!(generation.load(Ordering::Acquire) - before, 1);
+        assert_eq!(table.read().count(), 5);
+        assert_eq!(tag_of(table.read().get(9).unwrap()), 10);
+        table.write().release_reserved(reserved);
+        assert_eq!(table.read().count(), 4);
     }
 }

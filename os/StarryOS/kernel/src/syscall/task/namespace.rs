@@ -123,10 +123,13 @@ impl PreparedUnshare {
             (None, None) => {}
             _ => unreachable!("namespace update token and replacement must agree"),
         }
-        // Retirement may perform I/O; neither the scope guard nor the
-        // namespace writer gate should be held while releasing these owners.
+        // Retirement and the FsContext drop may perform I/O; neither the scope
+        // guard nor the namespace writer gate should be held while releasing
+        // these owners. The private file table holds its own reference to every
+        // descriptor the retired owner had, so it only gives up task ownership
+        // without close callbacks.
         if let Some(Some(files)) = retired_files {
-            crate::file::release_file_table_scope(files);
+            crate::file::retire_file_table_scope(files);
         }
         drop(retired_fs);
     }
