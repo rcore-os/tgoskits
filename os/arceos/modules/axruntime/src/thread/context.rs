@@ -382,7 +382,8 @@ fn create_runtime_context_parts(
     // SAFETY: the unpublished task exclusively owns this stack until context
     // teardown. Heap stacks reserve the initial frame and align both ends to
     // 16 bytes. Virtual stacks have at least one writable, page-aligned page
-    // above any guard, including when reused from the cache.
+    // above any guard, including when reused from the cache. The runtime
+    // relies on the requested stack size to cover entry and its callees.
     unsafe {
         context.init(
             entry as usize,

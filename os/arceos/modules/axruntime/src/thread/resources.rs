@@ -174,7 +174,9 @@ pub(super) fn allocate_runtime_stack(request: StackRequest) -> Result<StackHandl
 }
 
 fn heap_stack_layout(request: StackRequest) -> Result<Layout, RuntimeStatus> {
-    // Leave space below the initial frame and align the top as well as the base.
+    // INITIAL_STACK_SIZE covers only the bytes reserved by TaskContext::init.
+    // The caller must ensure that usable_size also accommodates the entry
+    // function and its callees, since this check cannot account for their stack use.
     if request.usable_size <= ax_hal::context::TaskContext::INITIAL_STACK_SIZE {
         return Err(RuntimeStatus::InvalidArgument);
     }
