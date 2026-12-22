@@ -1,5 +1,4 @@
 timeout = 180
-requires = ["reset-guests.toml"]
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"

@@ -228,4 +228,3 @@ success_regex = ["(?m)^AXVISOR_VM_POOL_PASSED\\s*$"]
 
 [axbuild]
 id = "qemu/aarch64/general/pool"
-requires = ["../tests/reset-guests.toml"]

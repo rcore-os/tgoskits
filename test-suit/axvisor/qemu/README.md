@@ -118,4 +118,8 @@ AXVISOR_POOL_BUILTIN_IDS = "1,2,3,4,6"
 
 `requires`按检查文件去重，不表示每次引用都重跑。不同阶段需要重复恢复状态时，使用不同的准备声明引用同一实现；每个功能也必须完成自身资源回收。新增客户机不能占用其他功能或终端耗尽夹具的编号，调整编号时同步更新guest配置、probe env和期望集合。
 
-原interleave/atomic-output及其专属重建准备已迁入[apps/suite控制台场景](../../../apps/suite/axvisor/qemu/aarch64/console/README.md)，两项仍共享一次手动触发的应用启动。general现全部五项均为CI，整组选择不会带入手动检查。
+同一启动中的每个用例可在自己的 TOML 顶层声明 `cleanup_timeout`（正整数秒，默认 5）和 `[[case_cleanup_steps]]`（字段同 `shell_check_steps`）。按资源取得顺序登记，runner 在用例完成、失败或超时后逆序执行，整组收尾共用一个独立截止时间；前置为用例取得的资源也在用例侧登记。完成收尾之前不进入下一用例，失败时先报告原检查失败，同时打印收尾错误；若检查通过但收尾失败，整项仍失败。不声明收尾的用例沿用原有流程。
+
+收尾从新的串口步骤上下文开始；如果要在主机和客户机可能共用前台串口的情况下发送切换快捷键，可显式写 `shell_prefix = ""`，在收尾步骤中表示不等待提示符直接发送。随后用普通提示符和输出判据确认已恢复到正确的控制台。资源不存在可以视作已释放，其他错误不能静默忽略。 单条收尾可用 `after_shell_cmd` 指向所属用例中唯一一条 `shell_cmd`：只有 runner 已等到对应提示符并尝试发送该命令时，才执行这条收尾。命令发出后即使断言失败，也仍负责收尾。
+
+原interleave/atomic-output及其专属重建准备已迁入[apps/suite控制台场景](../../../apps/suite/axvisor/qemu/aarch64/console/README.md)，两项仍共享一次手动触发的应用启动。general 现有四项均为 CI，整组选择不会带入手动检查。
