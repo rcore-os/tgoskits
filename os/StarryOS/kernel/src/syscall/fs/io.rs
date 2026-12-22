@@ -525,10 +525,23 @@ pub(crate) fn pread64_read_iter(
     if offset < 0 {
         return Err(StarryError::InvalidInput);
     }
-    let f = file_or_espipe(fd)?;
-    f.wait_device_readable(current)?;
-    let read = f.read_at(VmBytesMut::new(current, buf, len), offset as _)?;
-    Ok(read as _)
+    match File::from_fd(fd) {
+        Ok(f) => {
+            f.wait_device_readable(current)?;
+            let read = f.read_at(VmBytesMut::new(current, buf, len), offset as _)?;
+            Ok(read as _)
+        }
+        Err(err @ (StarryError::IsADirectory | StarryError::BadFileDescriptor)) => Err(err),
+        Err(_) => {
+            // Session fds (tty) and other stream fds take the ordinary read
+            // path and ignore the offset: Linux io_uring dispatches through
+            // the file's `read_iter` with no `FMODE_PREAD` gate, so a tty
+            // still delivers line-discipline input here.
+            let any = get_file_like(fd)?;
+            let read = any.read(&mut VmBytesMut::new(current, buf, len))?;
+            Ok(read as _)
+        }
+    }
 }
 
 pub fn sys_pwrite64(
@@ -649,14 +662,27 @@ pub(crate) fn preadv2_impl(
         f.validate_vectored_io(destination.byte_len())?;
         return f.read(&mut destination.into_io()).map(|n| n as _);
     }
-    let f = file_or_espipe(fd)?;
-    if gate_fmode_pread {
-        f.check_positional_read()?;
+    match File::from_fd(fd) {
+        Ok(f) => {
+            if gate_fmode_pread {
+                f.check_positional_read()?;
+            }
+            let destination = IoVectorBuf::new(current, iov, iovcnt)?;
+            f.read_at(destination.into_io(), offset as _)
+                .map(|n| n as _)
+        }
+        Err(err @ (StarryError::IsADirectory | StarryError::BadFileDescriptor)) => Err(err),
+        Err(_) if !gate_fmode_pread => {
+            // io_uring read_iter dispatch: stream fds (tty sessions) ignore
+            // the offset and deliver their stream input — no FMODE_PREAD
+            // gate (fs/io_uring/rw.c).
+            let f = get_file_like(fd)?;
+            let destination = IoVectorBuf::new(current, iov, iovcnt)?;
+            f.validate_vectored_io(destination.byte_len())?;
+            f.read(&mut destination.into_io()).map(|n| n as _)
+        }
+        Err(_) => Err(StarryError::from(crate::Errno::ESPIPE)),
     }
-    f.wait_device_readable(current)?;
-    let destination = IoVectorBuf::new(current, iov, iovcnt)?;
-    f.read_at(destination.into_io(), offset as _)
-        .map(|n| n as _)
 }
 
 pub fn sys_pwritev2(

@@ -20,7 +20,6 @@ use starry_signal::SignalInfo;
 use super::{Terminal, packet::PacketModeControl, termios::Termios2};
 use crate::{
     StarryError, StarryResult,
-    device::TtyReadPolicy,
     sync::{Mutex, RawSpinLock},
     task::{future::block_on, send_signal_to_process_group},
 };
@@ -30,6 +29,19 @@ const ECHO_QUEUE_CAP: usize = 4096;
 const ECHO_WRITE_CHUNK: usize = 256;
 
 type ReadBuf = Arc<ringbuf::StaticRb<u8, BUF_SIZE>>;
+
+/// Terminal read policy sampled from termios: canonical mode plus the
+/// `VMIN`/`VTIME` completion conditions of one read. Per-open reads pin one
+/// sample as their snapshot so a concurrent `TCSETS` cannot split a read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TtyReadPolicy {
+    /// Whether the terminal is in canonical mode.
+    pub canonical: bool,
+    /// Minimum bytes for a non-canonical read (`VMIN`).
+    pub vmin: usize,
+    /// Inter-byte timeout in deciseconds (`VTIME`).
+    pub vtime: u64,
+}
 
 /// How should we process inputs?
 pub enum ProcessMode {
@@ -678,14 +690,19 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
     /// the lift wakes with it. The queue state is committed before the
     /// notification.
     pub fn commit_take(&mut self, id: u64, delivered: usize) -> bool {
-        let Some(res) = self.reservation.take() else {
+        // A mismatched token completes nothing (review ZR233 6442720811):
+        // validate before removing so a stale commit cannot lift another
+        // take's FIFO barrier or consume its bytes. The live reservation (if
+        // any) stays in place and its owner can still commit normally.
+        let valid = match &self.reservation {
+            Some(res) => res.id == id && res.flush_gen == self.flush_gen,
             // Input flush already dropped the reservation (flush wins).
-            return false;
+            None => false,
         };
-        if res.id != id || res.flush_gen != self.flush_gen {
-            // Stale commit after a flush: do not advance the ring.
+        if !valid {
             return false;
         }
+        let res = self.reservation.take().expect("validated above");
         let delivered = delivered.min(res.len);
         if delivered > 0 {
             // SAFETY: `delivered <= res.len <= occupied` and no other consumer
@@ -833,6 +850,18 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         let (read, take_id) = self.read_with_policy(buf, policy)?;
         self.commit_take(take_id, read);
         Ok(read)
+    }
+
+    /// Pulls pending source bytes into the queue now, so a peer write that
+    /// returned before this read is visible without waiting for the
+    /// interrupt-driven pump (Linux runs the pty input path in the writer's
+    /// context). The passive reader already pulls on demand; this only
+    /// drives the pumped variant. Called from the Tty entry paths — host
+    /// unit tests cannot lock the interrupt-driven reader.
+    pub fn drain_source(&mut self) {
+        if let Processor::InterruptDriven(reader) = &self.processor {
+            Self::drive_input(reader, &self.input_ready);
+        }
     }
 
     /// Reads with the VMIN/VTIME values captured when this read started.
@@ -1770,13 +1799,15 @@ mod tests {
             "later input must stay behind the in-flight take, got {blocked:?}"
         );
 
-        // A's user copy delivered only `a`; `bc` must come back before `def`.
+        // A's user copy delivered only `a`; the un-delivered suffix `bc` must
+        // stay at the stream front ahead of `def` (single-ring semantics:
+        // the next read sees the stream order, not the old chunk boundaries).
         assert!(ldisc.commit_take(id_a, 1));
         let (taken_b, id_b) = ldisc.read_with_policy(&mut staging_b, policy).unwrap();
-        assert_eq!(&staging_b[..taken_b], b"bc");
+        assert_eq!(&staging_b[..taken_b], b"bcd");
         assert!(ldisc.commit_take(id_b, taken_b));
         let (taken_c, id_c) = ldisc.read_with_policy(&mut staging_b, policy).unwrap();
-        assert_eq!(&staging_b[..taken_c], b"def");
+        assert_eq!(&staging_b[..taken_c], b"ef");
         assert!(ldisc.commit_take(id_c, taken_c));
     }
 
@@ -1918,29 +1949,40 @@ mod tests {
     fn take_rx_serializes_behind_in_flight_take() {
         // Round-6 review F-001: concurrent readers are serialized by the FIFO
         // barrier, like Linux's `atomic_read_lock`. The second take starts
-        // only after the first commits, which also makes the round-5 shared
-        // stash overflow this test used to pin unreachable.
+        // only after the first commits.
+        //
+        // Single-ring capacity contract (review ZR233 6442720811): a
+        // reservation keeps its bytes in the ring until commit, so capacity
+        // is freed only by delivered bytes — the free half still accepts
+        // input while a take is in flight, and the taken half is not
+        // double-freed. The old "second batch fills a drained ring"
+        // expectation depended on the removed second content queue.
         let terminal = Arc::new(Terminal::default());
         let (mut ldisc, mut buf_tx) = placeholder_ldisc(&terminal);
 
-        let first = [b'A'; BUF_SIZE];
-        let second = [b'B'; BUF_SIZE];
-        assert_eq!(buf_tx.push_slice(&first), BUF_SIZE);
-        let mut staging_a = vec![0u8; BUF_SIZE];
+        let half = BUF_SIZE / 2;
+        let first = [b'A'; BUF_SIZE / 2];
+        let second = [b'B'; BUF_SIZE / 2];
+        assert_eq!(buf_tx.push_slice(&first), half);
+        let mut staging_a = vec![0u8; half];
         let (taken_a, id_a) = ldisc.take_rx(&mut staging_a);
-        assert_eq!(taken_a, BUF_SIZE);
-        assert_eq!(buf_tx.push_slice(&second), BUF_SIZE);
+        assert_eq!(taken_a, half);
+        assert_eq!(buf_tx.push_slice(&second), half);
+        // Ring capacity is BUF_SIZE: with both halves queued nothing more
+        // fits, reservation or not.
+        assert_eq!(buf_tx.push_slice(&[b'C'; 1]), 0);
 
-        // The second take is blocked behind A's uncommitted chunk.
-        let mut staging_b = vec![0u8; BUF_SIZE];
+        // The second take is blocked behind A's uncommitted take.
+        let mut staging_b = vec![0u8; half];
         assert_eq!(ldisc.take_rx(&mut staging_b), (0, 0));
 
-        // A's copy faulted completely: its bytes return before B's.
+        // A's copy faulted completely: the reservation lifts without
+        // consuming, and A's bytes stay ahead of B's.
         assert!(ldisc.commit_take(id_a, 0));
-        assert_eq!(ldisc.rx_available(), BUF_SIZE * 2);
+        assert_eq!(ldisc.rx_available(), BUF_SIZE);
 
         // Reading it all back keeps the stream order: A's bytes come first.
-        let mut out = vec![0u8; BUF_SIZE * 2];
+        let mut out = vec![0u8; BUF_SIZE];
         let mut got = 0;
         while got < out.len() {
             let (n, id) = ldisc.take_rx(&mut out[got..]);
@@ -1950,8 +1992,40 @@ mod tests {
             ldisc.commit_take(id, n);
             got += n;
         }
-        assert_eq!(got, BUF_SIZE * 2);
-        assert!(out[..BUF_SIZE].iter().all(|b| *b == b'A'));
-        assert!(out[BUF_SIZE..].iter().all(|b| *b == b'B'));
+        assert_eq!(got, BUF_SIZE);
+        assert!(out[..half].iter().all(|b| *b == b'A'));
+        assert!(out[half..].iter().all(|b| *b == b'B'));
+    }
+
+    #[test]
+    fn commit_take_with_wrong_id_keeps_the_live_reservation() {
+        // Review ZR233 6442720811: a mismatched token completes nothing.
+        // The live reservation belongs to a different take; a stale commit
+        // must not lift its FIFO barrier or consume its bytes.
+        let terminal = Arc::new(Terminal::default());
+        let (mut ldisc, mut buf_tx) = placeholder_ldisc(&terminal);
+        *terminal.termios.lock_irqsave() =
+            Arc::new(noncanonical_termios().with_vmin_vtime(1, 0));
+        assert_eq!(buf_tx.push_slice(b"abc"), 3);
+        let policy = ldisc.read_policy();
+
+        let mut staging = [0u8; 3];
+        let (taken_a, id_a) = ldisc.read_with_policy(&mut staging, policy).unwrap();
+        assert_eq!(&staging[..taken_a], b"abc");
+        assert!(ldisc.commit_take(id_a, taken_a));
+
+        assert_eq!(buf_tx.push_slice(b"de"), 2);
+        let (taken_b, id_b) = ldisc.read_with_policy(&mut staging, policy).unwrap();
+        assert_eq!(&staging[..taken_b], b"de");
+
+        // The stale and unknown ids complete nothing: B's reservation
+        // survives with its bytes still in the ring.
+        assert!(!ldisc.commit_take(id_a, 0));
+        assert!(!ldisc.commit_take(id_b.wrapping_add(1), 0));
+        assert_eq!(ldisc.rx_available(), 0, "B's barrier must still hold");
+
+        // B still commits normally afterwards.
+        assert!(ldisc.commit_take(id_b, taken_b));
+        assert_eq!(ldisc.rx_available(), 0);
     }
 }

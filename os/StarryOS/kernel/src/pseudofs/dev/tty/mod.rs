@@ -17,16 +17,18 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use axfs_ng_vfs::{DeviceId, Location, NodeFlags, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, Location, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
-use linux_raw_sys::general::{VMIN, VTIME};
 use starry_signal::{SignalInfo, Signo};
 
 pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
-pub(crate) use self::session::{TtyChunk, TtyFile, TtyOps, TtyReadSnapshot, TtyWait};
+pub(crate) use self::session::{TtyFile, TtyWait};
 use self::terminal::{
     Terminal, WindowSize,
-    ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, write_output_bytes},
+    ldisc::{
+        LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyReadPolicy, TtyWrite,
+        write_output_bytes,
+    },
     termios::{Termios, Termios2},
 };
 pub use self::{
@@ -37,7 +39,7 @@ pub use self::{
 };
 use crate::{
     StarryError, StarryResult,
-    device::{DeviceDriver, TtyReadPolicy},
+    device::DeviceDriver,
     mm::{VmMutPtr, VmPtr},
     sync::{Mutex, RawSpinLock},
     task::{
@@ -281,8 +283,8 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     fn open_file(
         &self,
         _current: &crate::task::UserTaskRef,
-        _file: ax_fs_ng::File,
-        _flags: u32,
+        file: ax_fs_ng::File,
+        flags: u32,
     ) -> crate::StarryResult<crate::device::DeviceOpenAction> {
         // Per-open session carries the terminal read state machine
         // (review ZR233 6434491303). The generic DeviceDriver interface
@@ -292,7 +294,7 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
             .upgrade()
             .ok_or(crate::StarryError::BadState)?;
         Ok(crate::device::DeviceOpenAction::Session(
-            session::TtyFile::new(tty, _flags),
+            session::TtyFile::new(tty, file, flags)?,
         ))
     }
 
@@ -302,6 +304,7 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
             // updates, then release it before the caller can sleep.
             let _serial = self.terminal.termios_serial.lock();
             let mut ldisc = self.ldisc.lock();
+            ldisc.drain_source();
             if buf.is_empty() {
                 return Ok(0);
             }
@@ -529,41 +532,23 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     fn bind_pty_terminal(&self, location: Location) -> Option<StarryResult<usize>> {
         matches!(self.origin, TtyOrigin::Pty).then(|| self.bind_current_to_at(location).map(|()| 0))
     }
-
-
-
 }
 
-
-impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
-    // Terminal read state machine. Per-open access goes through
-    // session::TtyFile (DeviceOpenAction::Session) — review ZR233 6434491303.
-    fn tty_read_policy(&self) -> Option<TtyReadPolicy> {
-        // The pty master side is a raw byte stream; termios applies to the
-        // slave's line discipline.
-        if self.is_ptm {
-            return None;
-        }
-        let term = self.terminal.load_termios();
-        Some(TtyReadPolicy {
-            canonical: term.canonical(),
-            vmin: term.special_char(VMIN) as usize,
-            vtime: term.special_char(VTIME) as u64,
-        })
-    }
-
-    fn read_tty_policy_at(
+impl<R: TtyRead, W: TtyWrite> session::TtyOps for Tty<R, W> {
+    fn read_chunk(
         &self,
         buf: &mut [u8],
         snapshot: Option<TtyReadPolicy>,
-    ) -> Option<(TtyReadPolicy, VfsResult<(usize, u64)>)> {
+    ) -> (TtyReadPolicy, crate::StarryResult<(usize, u64)>) {
         // Sample the policy and copy input under the shared termios
         // serialization so a concurrent TCSETS cannot split the two, then
         // release before the caller sleeps. The snapshot keeps this read's
         // VMIN/VTIME values, matching Linux's `n_tty_read`; only the canonical
-        // mode tracks the current ldisc.
+        // mode tracks the current ldisc. The policy path only exists for the
+        // slave's line discipline; the pty master is a raw byte stream.
         let _serial = self.terminal.termios_serial.lock();
         let mut ldisc = self.ldisc.lock();
+        ldisc.drain_source();
         let current = ldisc.read_policy();
         let effective = match snapshot {
             Some(snapshot) => TtyReadPolicy {
@@ -573,26 +558,21 @@ impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
             },
             None => current,
         };
-        // The policy path only exists for the slave's line discipline; the pty
-        // master is a raw byte stream with no termios.
         let result = if self.is_ptm || !self.terminal.job_control.current_in_foreground() {
-            Err(VfsError::WouldBlock)
+            Err(StarryError::from(VfsError::WouldBlock))
         } else {
-            // The returned take id owns the popped chunk until the caller
+            // The returned take id owns the peeked chunk until the caller
             // commits it after its user copy; a flush in between discards the
             // chunk and the commit restores nothing.
             ldisc.read_with_policy(buf, effective)
-                .map_err(VfsError::from)
         };
-        Some((current, result))
-    }
-    fn is_tty(&self) -> bool {
-        true
+        (current, result)
     }
 
-
-
-    fn read_tty_raw_at(&self, buf: &mut [u8]) -> Option<VfsResult<(usize, u64)>> {
+    fn read_raw_chunk(
+        &self,
+        buf: &mut [u8],
+    ) -> Option<crate::StarryResult<(usize, u64)>> {
         // The raw stream exists only on the passive (pty master) side; the
         // slave side uses the policy path. The passive branch of
         // `read_with_policy` ignores the policy and returns the take
@@ -601,67 +581,22 @@ impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
             return None;
         }
         let _serial = self.terminal.termios_serial.lock();
-        let result = self
-            .ldisc
-            .lock()
-            .read_with_policy(
-                buf,
-                TtyReadPolicy {
-                    canonical: false,
-                    vmin: 0,
-                    vtime: 0,
-                },
-            )
-            .map_err(VfsError::from);
-        Some(result)
-    }
-    fn flags(&self) -> NodeFlags {
-        NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
-    }
-
-    // Both pty sides and hardware ttys are ttys: positional reads on any of
-    // them must run through the same blocking read path as read(2), even
-    // though only the slave carries termios.
-
-
-    fn commit_tty_bytes(&self, take_id: u64, delivered: usize) {
         let mut ldisc = self.ldisc.lock();
-        ldisc.commit_take(take_id, delivered);
-    }
-}
-
-impl<R: TtyRead, W: TtyWrite> session::TtyOps for Tty<R, W> {
-    fn read_chunk(
-        &self,
-        buf: &mut [u8],
-        snapshot: Option<session::TtyReadSnapshot>,
-    ) -> (session::TtyReadSnapshot, crate::StarryResult<(usize, u64)>) {
-        let snap = snapshot.map(|s| TtyReadPolicy {
-            canonical: s.canonical,
-            vmin: s.vmin,
-            vtime: s.vtime,
-        });
-        let (policy, result) = self
-            .read_tty_policy_at(buf, snap)
-            .expect("tty always reports a policy");
-        let out = session::TtyReadSnapshot {
-            canonical: policy.canonical,
-            vmin: policy.vmin,
-            vtime: policy.vtime,
-        };
-        let result = result.map_err(crate::StarryError::from);
-        (out, result)
-    }
-
-    fn read_raw_chunk(
-        &self,
-        buf: &mut [u8],
-    ) -> Option<crate::StarryResult<(usize, u64)>> {
-        self.read_tty_raw_at(buf).map(|r| r.map_err(crate::StarryError::from))
+        ldisc.drain_source();
+        let result = ldisc.read_with_policy(
+            buf,
+            TtyReadPolicy {
+                canonical: false,
+                vmin: 0,
+                vtime: 0,
+            },
+        );
+        Some(result)
     }
 
     fn commit_take(&self, take_id: u64, delivered: usize) {
-        self.commit_tty_bytes(take_id, delivered);
+        let mut ldisc = self.ldisc.lock();
+        ldisc.commit_take(take_id, delivered);
     }
 
     fn write_at(&self, buf: &[u8]) -> crate::StarryResult<usize> {
@@ -675,10 +610,6 @@ impl<R: TtyRead, W: TtyWrite> session::TtyOps for Tty<R, W> {
         arg: usize,
     ) -> crate::StarryResult<usize> {
         DeviceDriver::ioctl(self, current, cmd, arg).map_err(crate::StarryError::from)
-    }
-
-    fn poll_events(&self) -> IoEvents {
-        DeviceDriver::as_pollable(self).map(|p| p.poll()).unwrap_or(IoEvents::empty())
     }
 
     fn is_raw_stream(&self) -> bool {

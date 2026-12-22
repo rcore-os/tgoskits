@@ -17,12 +17,11 @@ use ax_fs_ng::vfs::FileFlags;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange, align_up_4k};
 use ax_runtime::hal::{paging::MappingFlags, time::monotonic_time};
 use ax_std::os::arceos::task::sync::WaitQueue;
-use axpoll::{IoEvents, Pollable};
+use axpoll::IoEvents;
 use axpoll_set::PollSet;
 use linux_raw_sys::general::timespec;
 use starry_signal::SignalSet;
 
-use downcast_rs::DowncastSync;
 use crate::{
     Errno, StarryError, StarryResult,
     file::{

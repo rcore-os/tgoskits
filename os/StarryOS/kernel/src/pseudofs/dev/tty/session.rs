@@ -13,27 +13,20 @@ use alloc::borrow::Cow;
 use alloc::sync::Arc;
 use core::time::Duration;
 
-use ax_io::{IoBuf, IoBufMut, SeekFrom};
+use ax_io::{IoBuf, IoBufMut};
 use axpoll::{IoEvents, Pollable};
 
-use crate::file::{FileLike, IoDst, IoSrc, Kstat};
+use super::terminal::ldisc::TtyReadPolicy;
+use crate::file::{File, FileLike, InodeKey, IoDst, IoSrc, Kstat, StatfsIdentity};
 use crate::mm::SharedMapping;
 use crate::task::UserTaskRef;
 use crate::{StarryError, StarryResult};
 
-/// Terminal read snapshot. Never leaves the tty module.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TtyReadSnapshot {
-    pub canonical: bool,
-    pub vmin: usize,
-    pub vtime: u64,
-}
-
-/// One TTY read attempt's result before the user copy.
+/// One TTY read attempt's result: bytes taken from the ring and how many of
+/// them reached user memory. The take is committed before this is built.
 pub struct TtyChunk {
     pub taken: usize,
     pub copied: usize,
-    pub take_id: u64,
     pub canonical: bool,
 }
 
@@ -54,8 +47,8 @@ pub trait TtyOps: Send + Sync {
     fn read_chunk(
         &self,
         buf: &mut [u8],
-        snapshot: Option<TtyReadSnapshot>,
-    ) -> (TtyReadSnapshot, StarryResult<(usize, u64)>);
+        snapshot: Option<TtyReadPolicy>,
+    ) -> (TtyReadPolicy, StarryResult<(usize, u64)>);
 
     /// Raw stream chunk (pty master). `None` on a slave.
     fn read_raw_chunk(&self, buf: &mut [u8]) -> Option<StarryResult<(usize, u64)>>;
@@ -65,26 +58,26 @@ pub trait TtyOps: Send + Sync {
 
     fn write_at(&self, buf: &[u8]) -> StarryResult<usize>;
     fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize>;
-    fn poll_events(&self) -> IoEvents;
     /// `true` on the pty master: raw byte stream, no termios.
     fn is_raw_stream(&self) -> bool;
 }
 
 /// Per-open TTY session installed by `DeviceOpenAction::Session`.
 pub struct TtyFile {
+    /// The generic open file description. It carries the whole fd contract —
+    /// stat, path, open flags with the mutable nonblocking state — and the
+    /// `DeviceOpen` that owns the driver lifecycle (open count, last-close
+    /// peer notification) and the device's poll source (review ZR233
+    /// 6442720811: reuse the existing file mechanisms instead of a parallel
+    /// fd state).
+    base: File,
     ops: Arc<dyn TtyOps>,
-    flags: u32,
-    nonblocking: bool,
 }
 
 impl TtyFile {
-    pub fn new(ops: Arc<dyn TtyOps>, flags: u32) -> Arc<Self> {
-        let nonblocking = flags & linux_raw_sys::general::O_NONBLOCK != 0;
-        Arc::new(Self {
-            ops,
-            flags,
-            nonblocking,
-        })
+    pub fn new(ops: Arc<dyn TtyOps>, file: ax_fs_ng::File, flags: u32) -> StarryResult<Arc<Self>> {
+        let base = File::open_device(file, flags)?;
+        Ok(Arc::new(Self { base, ops }))
     }
 
     /// The TTY read operation. `wait` adapts the sleep: the sync path blocks
@@ -229,8 +222,8 @@ impl TtyFile {
     fn read_chunk_user(
         &self,
         dst: &mut IoDst,
-        snapshot: Option<TtyReadSnapshot>,
-    ) -> StarryResult<(TtyReadSnapshot, StarryResult<TtyChunk>)> {
+        snapshot: Option<TtyReadPolicy>,
+    ) -> StarryResult<(TtyReadPolicy, StarryResult<TtyChunk>)> {
         let len = dst.remaining_mut().min(4096);
         if len == 0 {
             return Err(StarryError::InvalidInput);
@@ -250,7 +243,6 @@ impl TtyFile {
                     Ok(TtyChunk {
                         taken,
                         copied,
-                        take_id,
                         canonical,
                     }),
                 ))
@@ -268,7 +260,6 @@ impl TtyFile {
             return Ok(TtyChunk {
                 taken: 0,
                 copied: 0,
-                take_id: 0,
                 canonical: false,
             });
         }
@@ -286,7 +277,6 @@ impl TtyFile {
                 Ok(TtyChunk {
                     taken,
                     copied,
-                    take_id,
                     canonical: false,
                 })
             }
@@ -294,7 +284,6 @@ impl TtyFile {
             None => Ok(TtyChunk {
                 taken: 0,
                 copied: 0,
-                take_id: 0,
                 canonical: false,
             }),
         }
@@ -302,17 +291,17 @@ impl TtyFile {
 }
 
 impl FileLike for TtyFile {
-    fn path(&self) -> Cow<'_, str> {
-        Cow::Borrowed("/dev/tty")
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.base.statfs_identity()
     }
 
     fn validate_write_access(&self) -> StarryResult {
-        Ok(())
+        self.base.validate_write_access()
     }
 
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         let task = crate::task::current_user_task();
-        let nonblocking = self.nonblocking();
+        let nonblocking = self.base.nonblocking();
         self.read_with_wait(dst, |deadline, operation| {
             // A non-blocking caller completes on the first attempt: the
             // operation itself reports the queued prefix or EAGAIN. VMIN is
@@ -330,20 +319,6 @@ impl FileLike for TtyFile {
         })
     }
 
-    fn open_flags(&self) -> u32 {
-        self.flags
-    }
-
-    fn nonblocking(&self) -> bool {
-        self.nonblocking
-    }
-
-    fn set_nonblocking(&self, _flag: bool) -> StarryResult {
-        // The flags live on the open description; accept and ignore, matching
-        // how File derives its view from the open flags.
-        Ok(())
-    }
-
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
         // One-shot pull from the source into a kernel bounce, then the tty
         // writer takes it. Keeps the session's write path on the same
@@ -354,32 +329,92 @@ impl FileLike for TtyFile {
         self.ops.write_at(&buf[..got])
     }
 
+    fn stat(&self) -> StarryResult<Kstat> {
+        self.base.stat()
+    }
+
+    fn inode_key(&self) -> Option<InodeKey> {
+        self.base.inode_key()
+    }
+
     fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
+        // TIOCSCTTY binds the terminal with the opened file's exact location
+        // (a private devpts mount included). The driver-level ioctl binds the
+        // location-less variant, and /dev/tty can no longer resolve the
+        // terminal back (ENOENT). Same split `File::ioctl` had before the
+        // session move; the serial-console TIOCSCTTY still falls through to
+        // the driver (bind_pty_at_location returns None there).
+        if cmd == linux_raw_sys::ioctl::TIOCSCTTY
+            && let Some(result) = crate::pseudofs::dev::tty::bind_pty_at_location(
+                self.base.inner().backend()?.location().clone(),
+            )
+        {
+            return result;
+        }
         self.ops.ioctl(current, cmd, arg)
     }
 
-    fn stat(&self) -> StarryResult<Kstat> {
-        Err(StarryError::NotATty)
+    fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
+        self.base.shared_mapping(offset, length)
     }
 
-    fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
-        Ok(None)
+    fn set_nonblocking(&self, flag: bool) -> StarryResult {
+        self.base.set_nonblocking(flag)
     }
 
-    fn seek(&self, _pos: SeekFrom) -> StarryResult<u64> {
-        Err(StarryError::InvalidInput)
+    fn nonblocking(&self) -> bool {
+        self.base.nonblocking()
     }
+
+    fn owner(&self) -> StarryResult<i32> {
+        self.base.owner()
+    }
+
+    fn set_owner(&self, owner: i32) -> StarryResult {
+        self.base.set_owner(owner)
+    }
+
+    fn append(&self) -> bool {
+        self.base.append()
+    }
+
+    fn set_append(&self, flag: bool) -> StarryResult {
+        self.base.set_append(flag)
+    }
+
+    fn open_flags(&self) -> u32 {
+        // F_GETFL re-derives O_NONBLOCK from nonblocking(); the open-time
+        // copy must not go stale after F_SETFL (same convention as AudioFile).
+        self.base.open_flags() & !linux_raw_sys::general::O_NONBLOCK
+    }
+
+    fn path(&self) -> Cow<'_, str> {
+        self.base.path()
+    }
+    // seek is deliberately not overridden: the trait default reports ESPIPE,
+    // matching Linux lseek/pread on a tty (`nonseekable_open`).
 }
 
 impl Pollable for TtyFile {
     fn poll(&self) -> IoEvents {
-        self.ops.poll_events()
+        self.base.poll()
     }
 
     unsafe fn register_shared(
         &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
+        sink: &mut dyn axpoll::SharedRegistrationSink,
+        events: IoEvents,
     ) {
+        // SAFETY: the base open file owns the device's poll source.
+        unsafe { self.base.register_shared(sink, events) };
+    }
+
+    unsafe fn register_exclusive(
+        &self,
+        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
+        events: IoEvents,
+    ) {
+        // SAFETY: the base open file owns the device's poll source.
+        unsafe { self.base.register_exclusive(sink, events) };
     }
 }

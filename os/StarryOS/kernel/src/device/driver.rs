@@ -13,17 +13,6 @@ pub enum DeviceOpenAction {
     Session(Arc<dyn crate::file::FileLike>),
 }
 
-/// Terminal read policy reported by a tty driver.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TtyReadPolicy {
-    /// Whether the terminal is in canonical mode.
-    pub canonical: bool,
-    /// Minimum bytes for a non-canonical read (`VMIN`).
-    pub vmin: usize,
-    /// Inter-byte timeout in deciseconds (`VTIME`).
-    pub vtime: u64,
-}
-
 /// Trait for device operations.
 pub trait DeviceDriver: Send + Sync {
     /// Captures an already ACTIVE immutable backing, never a future binding.

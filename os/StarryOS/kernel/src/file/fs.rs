@@ -4,14 +4,12 @@ use core::{
     hint::likely,
     ops::ControlFlow,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
-    time::Duration,
 };
 
 use ax_fs_ng::{
     file::FileCursor,
     vfs::{FileBackend, FileFlags, FsContext, ResolveFlags},
 };
-use ax_io::IoBufMut;
 use axfs_ng_vfs::{
     DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, NodeFlags, NodeType,
     PinnedLocation, VfsResult,
@@ -25,14 +23,14 @@ use linux_raw_sys::{
 use super::{FileLike, InodeKey, Kstat, StatfsIdentity, get_file_like};
 use crate::{
     StarryError, StarryResult,
-    device::{DeviceOpen, TtyReadPolicy, driver_at},
+    device::{DeviceOpen, driver_at},
     file::{IoDst, IoSrc},
     mm::{SharedMapping, VmMutPtr, VmPtr},
     pseudofs::StarryLinkResolver,
     sync::Mutex,
     task::{
         PidIdentity, PidNumber, current_pid_view, current_user_task,
-        future::{UserWaitOutcome, block_on_user, block_on_user_timeout, poll_io},
+        future::{block_on_user, poll_io},
     },
 };
 
@@ -407,7 +405,7 @@ impl File {
     /// read follows the line-discipline `VMIN`/`VTIME` rules. Synchronous
     /// `pread64`/`preadv` apply the `FMODE_PREAD` capability gate separately
     /// through [`File::check_positional_read`] before importing user buffers.
-    pub fn read_at<W: crate::file::WriteBuf>(&self, mut dst: W, offset: u64) -> StarryResult<usize> {
+    pub fn read_at<W: crate::file::WriteBuf>(&self, dst: W, offset: u64) -> StarryResult<usize> {
         // TTY fds install a session and never reach this wrapper.
         Ok(self.inner().read_at(dst, offset)?)
     }

@@ -115,13 +115,36 @@ fn add_to_fd(
                 )
             ) {
                 let driver = driver_at(file.location())?;
-                let (file, driver) = match driver.open_file(current, file, flags)? {
-                    DeviceOpenAction::Direct(file) => (file, driver),
-                    DeviceOpenAction::Redirect(file) => {
-                        let redirected = driver_at(file.location())?;
-                        (file, redirected)
+                // A session owns the fd from here; remember the node so the
+                // controlling-terminal acquisition still runs after the
+                // descriptor is installed, exactly like the direct path.
+                let session_location = file.location().clone();
+                // A redirect re-dispatches at the target driver: it may
+                // install its own per-open session (the pty master lands on
+                // Tty's session through Ptmx's redirect, not a plain device
+                // file), so keep walking the chain until Direct or Session.
+                let mut driver = driver;
+                let mut action = driver.open_file(current, file, flags)?;
+                let mut redirects = 0usize;
+                let file = loop {
+                    match action {
+                        DeviceOpenAction::Direct(file) => break file,
+                        DeviceOpenAction::Redirect(file) => {
+                            redirects += 1;
+                            if redirects > 8 {
+                                return Err(crate::StarryError::OperationNotSupported);
+                            }
+                            driver = driver_at(file.location())?;
+                            action = driver.open_file(current, file, flags)?;
+                        }
+                        DeviceOpenAction::Session(session) => {
+                            let fd = install_open_file(session, flags)?;
+                            if flags & O_NOCTTY == 0 && flags & O_ACCMODE != O_WRONLY {
+                                tty::set_controlling_terminal_on_open(current, &session_location);
+                            }
+                            return Ok(fd);
+                        }
                     }
-                    DeviceOpenAction::Session(file) => return install_open_file(file, flags),
                 };
                 let device = DeviceOpen::new(driver, flags & O_EXCL != 0)?;
                 if flags & O_NOCTTY == 0 && flags & O_ACCMODE != O_WRONLY {
