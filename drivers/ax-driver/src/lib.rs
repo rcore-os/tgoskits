@@ -50,8 +50,9 @@ model_register!(
     probe_kinds: &[],
 );
 
-/// Whether a native CPU frequency driver is built in, even if probing fails.
-pub const HAS_CPUFREQ_DRIVER: bool = cfg!(feature = "rk3588-cpufreq");
+/// Native CPU frequency driver features compiled into this host, even if
+/// probing fails. Keep this list in sync when adding another platform driver.
+pub const HAS_CPUFREQ_DRIVER: bool = cfg!(any(feature = "rk3588-cpufreq"));
 
 mod binding_info;
 mod binding_resolver;

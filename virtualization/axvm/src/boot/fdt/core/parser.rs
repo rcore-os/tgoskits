@@ -181,10 +181,12 @@ pub fn setup_guest_fdt_from_vmm(
         Vec::new()
     };
     selected_device_names.extend(appended_device_names);
-    // Only a generated tree with native CPU identities can expose host OPPs.
-    // Keep the normal filtering path on platforms without CPU frequency tables.
+    // Only the root passthrough baseline can expose host OPPs: an exact device
+    // selector must not implicitly assign the CPU's clock, regulator and OPP
+    // providers. Keep the normal filtering path otherwise.
     let mut guest_owns_cpu_dvfs = false;
-    if vm_cfg.cpu_dvfs == CpuDvfs::Available
+    if base_is_root
+        && vm_cfg.cpu_dvfs == CpuDvfs::Available
         && crate_config.base.guest_type == GuestType::Passthrough
         && crate_config.base.phys_cpu_sets.is_none()
         && let Some(ids) = crate_config.base.phys_cpu_ids.as_deref()
@@ -201,11 +203,7 @@ pub fn setup_guest_fdt_from_vmm(
                 continue;
             }
             guest_owns_cpu_dvfs = true;
-            if base_is_root {
-                break;
-            }
-            // Include clock, supply and OPP providers for exact selectors.
-            selected_device_names.push(path);
+            break;
         }
     }
     reserve_excluded_device_ranges(vm_cfg, crate_config, fdt_bytes)?;
@@ -1812,6 +1810,14 @@ mod tests {
                 host.node_mut(node)
                     .unwrap()
                     .set_property(prop_u32("#clock-cells", 0));
+                host.view_typed_mut(node)
+                    .unwrap()
+                    .set_regs(&[RegInfo::new(0x2000_0000, Some(0x1000))]);
+            }
+            if provider == "regulator" {
+                host.view_typed_mut(node)
+                    .unwrap()
+                    .set_regs(&[RegInfo::new(0x2000_1000, Some(0x1000))]);
             }
             host.node_mut(cpu)
                 .unwrap()
@@ -1820,21 +1826,73 @@ mod tests {
         let dtb = host.encode();
         use CpuDvfs::{Available, Guest, Host};
         use GuestType::{Passthrough, Virtualized};
-        for (name, guest_type, affinity, initial, expected) in [
-            ("native", Passthrough, None, Available, Guest),
-            ("host driver", Passthrough, None, Host, Host),
+        type Case = (
+            &'static str,
+            GuestType,
+            Option<Vec<usize>>,
+            CpuDvfs,
+            bool,
+            &'static [&'static str],
+            CpuDvfs,
+        );
+        let cases: &[Case] = &[
+            (
+                "native root baseline",
+                Passthrough,
+                None,
+                Available,
+                true,
+                &[],
+                Guest,
+            ),
+            (
+                "explicit selector",
+                Passthrough,
+                None,
+                Available,
+                false,
+                &["/soc"],
+                Available,
+            ),
+            ("host driver", Passthrough, None, Host, true, &[], Host),
             (
                 "explicit affinity",
                 Passthrough,
                 Some(vec![1]),
                 Available,
+                true,
+                &[],
                 Available,
             ),
-            ("virtualized", Virtualized, None, Available, Available),
-        ] {
+            (
+                "virtualized",
+                Virtualized,
+                None,
+                Available,
+                false,
+                &[],
+                Available,
+            ),
+        ];
+        for &(name, guest_type, ref affinity, initial, root_baseline, selectors, expected) in cases
+        {
             let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
                 name: name.into(),
                 phys_cpu_ls: PhysCpuList::new(1, Some(vec![0]), affinity.clone()),
+                pass_through_devices: if root_baseline {
+                    vec![HostDeviceAssignment {
+                        name: "/".to_string(),
+                        ..Default::default()
+                    }]
+                } else {
+                    selectors
+                        .iter()
+                        .map(|path| HostDeviceAssignment {
+                            name: (*path).to_string(),
+                            ..Default::default()
+                        })
+                        .collect()
+                },
                 ..Default::default()
             });
             if initial == Available {
@@ -1844,7 +1902,16 @@ mod tests {
                 base: axvmconfig::VMBaseConfig {
                     guest_type,
                     phys_cpu_ids: Some(vec![0]),
-                    phys_cpu_sets: affinity,
+                    phys_cpu_sets: affinity.clone(),
+                    ..Default::default()
+                },
+                devices: GuestDevices {
+                    passthrough: selectors
+                        .iter()
+                        .map(|path| PhysicalDeviceRef {
+                            path: (*path).to_string(),
+                        })
+                        .collect(),
                     ..Default::default()
                 },
                 ..Default::default()
