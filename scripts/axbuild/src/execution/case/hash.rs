@@ -110,11 +110,13 @@ fn case_asset_cache_key_with_lookup(
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Walks a tree without following links and returns entries in a deterministic
-/// full-path order. Callers retain their own file, path and permission policies.
-fn sorted_tree_entries(root: &Path) -> anyhow::Result<Vec<DirEntry>> {
+/// Walks a tree without following nested links and returns entries in a
+/// deterministic full-path order. Callers choose whether a symlink root path
+/// itself is followed and retain their own file, path and permission policies.
+fn sorted_tree_entries(root: &Path, follow_root_links: bool) -> anyhow::Result<Vec<DirEntry>> {
     let mut entries = WalkDir::new(root)
         .follow_links(false)
+        .follow_root_links(follow_root_links)
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("failed to walk {}", root.display()))?;
@@ -128,7 +130,7 @@ pub(super) fn with_host_assets(base_key: &str, root: &Path) -> anyhow::Result<St
     hash_token(&mut hasher, "host-assets-v1");
     hash_token(&mut hasher, base_key);
     let mut populated = false;
-    for entry in sorted_tree_entries(root)? {
+    for entry in sorted_tree_entries(root, false)? {
         let path = entry.path();
         let relative = path.strip_prefix(root)?.as_os_str().as_encoded_bytes();
         hasher.update(relative.len().to_le_bytes());
@@ -194,7 +196,7 @@ fn hash_grouped_subcase_filter(hasher: &mut Sha256, filter: Option<&BTreeSet<Str
 }
 
 fn hash_tree(hasher: &mut Sha256, root: &Path) -> anyhow::Result<()> {
-    for entry in sorted_tree_entries(root)? {
+    for entry in sorted_tree_entries(root, true)? {
         let path = entry.path();
         if path == root || !entry.file_type().is_file() {
             continue;

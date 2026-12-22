@@ -303,6 +303,14 @@ cp CMakeLists.txt "$AXBUILD_HOST_ASSETS/input"
 ln -s input "$AXBUILD_HOST_ASSETS/link""#,
             "expected a regular host asset",
         ),
+        (
+            r#"set -eu
+mkdir host-target
+cp CMakeLists.txt host-target/input
+rm -rf "$AXBUILD_HOST_ASSETS"
+ln -s "$PWD/host-target" "$AXBUILD_HOST_ASSETS""#,
+            "expected a regular host asset",
+        ),
     ] {
         fs::write(case.case_dir.join("prepare-host.sh"), script).unwrap();
         let error = prepare_case_assets_sync(
