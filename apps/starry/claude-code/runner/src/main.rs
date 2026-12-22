@@ -6,7 +6,7 @@ mod l2;
 mod l3;
 mod l4;
 mod mock;
-mod pty;
+use starry_harness_terminal as pty;
 mod workdir;
 
 use std::{path::PathBuf, process::ExitCode};

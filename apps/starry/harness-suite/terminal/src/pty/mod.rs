@@ -21,6 +21,7 @@ pub struct PtySession {
     child: Child,
     responder: QueryResponder,
     stream: AnsiStream,
+    raw: Option<Vec<u8>>,
     master_eof: bool,
     child_reaped: bool,
 }
@@ -48,9 +49,19 @@ impl PtySession {
             child,
             responder: QueryResponder::default(),
             stream: AnsiStream::default(),
+            raw: None,
             master_eof: false,
             child_reaped: false,
         })
+    }
+
+    /// Capture the first MiB of the terminal byte stream for escape-sequence assertions.
+    pub fn capture_raw(&mut self) {
+        self.raw = Some(Vec::new());
+    }
+
+    pub fn raw(&self) -> &[u8] {
+        self.raw.as_deref().unwrap_or_default()
     }
 
     pub fn plain_len(&self) -> usize {
@@ -243,6 +254,10 @@ impl PtySession {
                 }
                 Ok(n) => {
                     let chunk = &buf[..n];
+                    if let Some(raw) = &mut self.raw {
+                        let remaining = (1024 * 1024 - raw.len()).min(chunk.len());
+                        raw.extend_from_slice(&chunk[..remaining]);
+                    }
                     self.stream.push(chunk);
                     let (reply, matched) = self.responder.scan(chunk);
                     if !reply.is_empty() {

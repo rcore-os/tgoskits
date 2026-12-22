@@ -141,6 +141,7 @@ members = [
     "apps/starry/qemu/rust-hello/rust",
     "tools/hardware-kit",
     "apps/starry/claude-code/runner",
+    "apps/starry/harness-suite/terminal",
     "tools/qperf",
     "tools/qperf/analyzer",
     "xtask",
