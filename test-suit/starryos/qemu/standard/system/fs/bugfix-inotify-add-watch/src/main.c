@@ -44,6 +44,45 @@ static void read_expected_event(int fd, int expected_wd, uint32_t expected_mask,
     }
 }
 
+static void assert_no_events(int fd, const char *label)
+{
+    alignas(struct inotify_event) char buf[256];
+    errno = 0;
+    require(read(fd, buf, sizeof(buf)) == -1 && errno == EAGAIN, label);
+}
+
+static void read_exact_sequence(int fd, const int *expected_wds, const uint32_t *expected_masks,
+                                const char *const *expected_names, int expected_count,
+                                const char *label)
+{
+    alignas(struct inotify_event) char buf[1024];
+    int idx = 0;
+    for (;;) {
+        errno = 0;
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n == -1 && errno == EAGAIN) {
+            break;
+        }
+        require(n >= (ssize_t)sizeof(struct inotify_event), label);
+        ssize_t off = 0;
+        while (off < n) {
+            require(idx < expected_count, "no unexpected extra inotify event");
+            struct inotify_event *ev = (struct inotify_event *)(buf + off);
+            require(ev->wd == expected_wds[idx], "sequence event wd matches");
+            require(ev->mask == expected_masks[idx], "sequence event exact mask matches");
+            if (expected_names[idx] != NULL) {
+                require(ev->len > 0 && strcmp(ev->name, expected_names[idx]) == 0,
+                        "sequence event name matches");
+            } else {
+                require(ev->len == 0, "sequence event has no filename");
+            }
+            idx++;
+            off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
+        }
+    }
+    require(idx == expected_count, label);
+}
+
 static void test_add_watch_flags_and_order(const char *dir)
 {
     char file_path[256];
@@ -315,6 +354,51 @@ static void test_excl_unlink(const char *dir)
     read_expected_event(fd_excl, (int)wd_excl, IN_MODIFY, "unlinked.txt",
                         "replacing watch without IN_EXCL_UNLINK re-enables unlinked events");
 
+    /* Self-file watch with IN_EXCL_UNLINK suppresses IN_MODIFY/IN_CLOSE_WRITE after unlink,
+     * while still delivering IN_DELETE_SELF and IN_IGNORED when the last open fd closes. */
+    char self_path[272];
+    snprintf(self_path, sizeof(self_path), "%s/excl/self_unlinked.txt", dir);
+    int self_file_fd = open(self_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(self_file_fd >= 0, "create file for self IN_EXCL_UNLINK test");
+
+    int fd_self_excl = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int fd_self_incl = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(fd_self_excl >= 0 && fd_self_incl >= 0, "inotify_init1 for self IN_EXCL_UNLINK test");
+
+    long wd_self_excl = raw_inotify_add_watch(
+        fd_self_excl, self_path, IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_EXCL_UNLINK);
+    long wd_self_incl = raw_inotify_add_watch(
+        fd_self_incl, self_path, IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF);
+    require(wd_self_excl >= 0 && wd_self_incl >= 0,
+            "add self file watches for IN_EXCL_UNLINK test");
+
+    require(unlink(self_path) == 0, "unlink self-watched file");
+    require(write(self_file_fd, "self-after-unlink", 17) == 17, "write unlinked self-watched file");
+    assert_no_events(fd_self_excl,
+                     "self watch with IN_EXCL_UNLINK suppresses IN_MODIFY after unlink");
+    read_expected_event(fd_self_incl, (int)wd_self_incl, IN_MODIFY, NULL,
+                        "self watch without IN_EXCL_UNLINK still receives IN_MODIFY after unlink");
+
+    require(close(self_file_fd) == 0, "close unlinked self-watched file");
+    {
+        int expected_wds[2] = { (int)wd_self_excl, (int)wd_self_excl };
+        uint32_t expected_masks[2] = { IN_DELETE_SELF, IN_IGNORED };
+        const char *expected_names[2] = { NULL, NULL };
+        read_exact_sequence(
+            fd_self_excl, expected_wds, expected_masks, expected_names, 2,
+            "self watch with IN_EXCL_UNLINK suppresses IN_CLOSE_WRITE and emits IN_DELETE_SELF -> IN_IGNORED");
+    }
+    {
+        int expected_wds[3] = { (int)wd_self_incl, (int)wd_self_incl, (int)wd_self_incl };
+        uint32_t expected_masks[3] = { IN_CLOSE_WRITE, IN_DELETE_SELF, IN_IGNORED };
+        const char *expected_names[3] = { NULL, NULL, NULL };
+        read_exact_sequence(
+            fd_self_incl, expected_wds, expected_masks, expected_names, 3,
+            "self watch without IN_EXCL_UNLINK emits IN_CLOSE_WRITE -> IN_DELETE_SELF -> IN_IGNORED");
+    }
+    require(close(fd_self_excl) == 0, "close fd_self_excl");
+    require(close(fd_self_incl) == 0, "close fd_self_incl");
+
     require(close(fd_excl) == 0, "close fd_excl");
     require(close(fd_incl) == 0, "close fd_incl");
     require(rmdir(excl_dir) == 0, "rmdir excl_dir");
@@ -585,45 +669,6 @@ static void test_rmdir_delete_self_clears_isdir(const char *dir)
 
     require(close(parent_fd) == 0, "close rmdir parent inotify fd");
     require(close(self_fd) == 0, "close rmdir self inotify fd");
-}
-
-static void assert_no_events(int fd, const char *label)
-{
-    alignas(struct inotify_event) char buf[256];
-    errno = 0;
-    require(read(fd, buf, sizeof(buf)) == -1 && errno == EAGAIN, label);
-}
-
-static void read_exact_sequence(int fd, const int *expected_wds, const uint32_t *expected_masks,
-                                const char *const *expected_names, int expected_count,
-                                const char *label)
-{
-    alignas(struct inotify_event) char buf[1024];
-    int idx = 0;
-    for (;;) {
-        errno = 0;
-        ssize_t n = read(fd, buf, sizeof(buf));
-        if (n == -1 && errno == EAGAIN) {
-            break;
-        }
-        require(n >= (ssize_t)sizeof(struct inotify_event), label);
-        ssize_t off = 0;
-        while (off < n) {
-            require(idx < expected_count, "no unexpected extra inotify event");
-            struct inotify_event *ev = (struct inotify_event *)(buf + off);
-            require(ev->wd == expected_wds[idx], "sequence event wd matches");
-            require(ev->mask == expected_masks[idx], "sequence event exact mask matches");
-            if (expected_names[idx] != NULL) {
-                require(ev->len > 0 && strcmp(ev->name, expected_names[idx]) == 0,
-                        "sequence event name matches");
-            } else {
-                require(ev->len == 0, "sequence event has no filename");
-            }
-            idx++;
-            off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
-        }
-    }
-    require(idx == expected_count, label);
 }
 
 static void test_open_file_unlink_lifecycle(const char *dir)

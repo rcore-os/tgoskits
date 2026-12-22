@@ -345,6 +345,9 @@ impl Inotify {
                 .watches
                 .iter()
                 .filter_map(|(wd, watch)| {
+                    if snapshot.binding == BindingState::Disconnected && watch.excl_unlink {
+                        return None;
+                    }
                     if exact_mask != 0
                         && watch.inode == snapshot.inode
                         && watch.mask & (exact_mask & IN_ALL_EVENTS) != 0
@@ -366,13 +369,7 @@ impl Inotify {
                         return None;
                     }
                     match snapshot.binding {
-                        BindingState::Linked => Some(WatchDispatch::Event {
-                            wd: *wd,
-                            mask: parent_mask,
-                            name: Some(name.clone()),
-                            retire_oneshot: watch.oneshot,
-                        }),
-                        BindingState::Disconnected if !watch.excl_unlink => {
+                        BindingState::Linked | BindingState::Disconnected => {
                             Some(WatchDispatch::Event {
                                 wd: *wd,
                                 mask: parent_mask,
@@ -382,9 +379,7 @@ impl Inotify {
                         }
                         // Indeterminate bindings must neither pretend to be linked nor
                         // fabricate an unlinked decision; unbound entries have no parent.
-                        BindingState::Disconnected
-                        | BindingState::Indeterminate
-                        | BindingState::Unbound => None,
+                        BindingState::Indeterminate | BindingState::Unbound => None,
                     }
                 })
                 .collect()
@@ -663,7 +658,7 @@ pub(crate) fn notify_inode_retired(inode: InodeKey) {
     });
 }
 
-#[cfg(all(test, not(axtest)))]
+#[cfg(test)]
 mod tests {
     use alloc::vec;
 
@@ -692,7 +687,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn live_instance_snapshot_is_owned_and_prunes_stale_entries() {
         let live = Arc::new(7_u8);
         let stale = Arc::new(9_u8);
@@ -707,7 +703,8 @@ mod tests {
         assert_eq!(instances.len(), 2);
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn watch_mask_parsing_preserves_two_stage_validation() {
         assert!(matches!(
             ValidatedWatchMask::parse_bits(0),
@@ -740,7 +737,8 @@ mod tests {
         assert_eq!(req.options.update_mode, WatchUpdateMode::Add);
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn indeterminate_binding_does_not_fabricate_parent_event_while_preserving_self_event() {
         let domain = VfsDomain::new();
         let fs_id = FilesystemId::allocate(&domain);
@@ -773,7 +771,66 @@ mod tests {
         assert_ne!(wd_parent, wd_child);
     }
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
+    fn excl_unlink_suppresses_disconnected_self_and_parent_events() {
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let parent = InodeKey::new(fs_id, 20);
+        let child = InodeKey::new(fs_id, 21);
+
+        let inotify_excl = Inotify::new();
+        let inotify_incl = Inotify::new();
+        let excl_opts = ValidatedWatchMask::parse_bits(
+            IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_EXCL_UNLINK,
+        )
+        .unwrap()
+        .into_request()
+        .unwrap()
+        .options;
+        let incl_opts = ValidatedWatchMask::parse_bits(IN_MODIFY | IN_CLOSE_WRITE)
+            .unwrap()
+            .into_request()
+            .unwrap()
+            .options;
+
+        let wd_parent_excl = inotify_excl.add_watch(parent, excl_opts).unwrap();
+        let wd_child_excl = inotify_excl.add_watch(child, excl_opts).unwrap();
+        let wd_child_incl = inotify_incl.add_watch(child, incl_opts).unwrap();
+
+        let snapshot = LocationSnapshot {
+            inode: child,
+            parent: Some((parent, Arc::from("unlinked.txt"))),
+            binding: BindingState::Disconnected,
+        };
+        inotify_excl.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY);
+        inotify_excl.notify_snapshot(&snapshot, IN_CLOSE_WRITE, IN_CLOSE_WRITE);
+        assert!(decode_events(&inotify_excl).is_empty());
+        assert_ne!(wd_parent_excl, wd_child_excl);
+
+        inotify_incl.notify_snapshot(&snapshot, IN_MODIFY, IN_MODIFY);
+        inotify_incl.notify_snapshot(&snapshot, IN_CLOSE_WRITE, IN_CLOSE_WRITE);
+        assert_eq!(
+            decode_events(&inotify_incl),
+            vec![
+                (wd_child_incl, IN_MODIFY, None),
+                (wd_child_incl, IN_CLOSE_WRITE, None),
+            ]
+        );
+
+        // Terminal retirement still fires IN_DELETE_SELF -> IN_IGNORED even with IN_EXCL_UNLINK.
+        inotify_excl.retire_inode_watches(child);
+        assert_eq!(
+            decode_events(&inotify_excl),
+            vec![
+                (wd_child_excl, IN_DELETE_SELF, None),
+                (wd_child_excl, IN_IGNORED, None),
+            ]
+        );
+    }
+
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn inode_retirement_emits_delete_self_and_ignored_at_most_once() {
         let domain = VfsDomain::new();
         let fs_id = FilesystemId::allocate(&domain);
