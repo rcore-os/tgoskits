@@ -123,6 +123,16 @@ static int contains(const uint32_t *ids, uint32_t count, uint32_t id)
  * and connector must therefore authorize more than GET_LEASE enumeration. */
 static void check_legacy_scanout(int fd, uint32_t crtc, uint32_t connector)
 {
+    /* The lease grants use of the scanout, not ownership of a previous
+     * client's framebuffer. Only change the suite's idle CRTC. */
+    struct drm_mode_crtc initial = { .crtc_id = crtc };
+    long snapshot = syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_GETCRTC, &initial);
+    CHECK_RET(snapshot, 0, "read initial leased CRTC");
+    CHECK(initial.mode_valid == 0 && initial.fb_id == 0,
+          "leased scanout starts disabled");
+    if (snapshot != 0 || initial.mode_valid || initial.fb_id)
+        return;
+
     struct drm_mode_mode_info mode = {0};
     struct drm_mode_get_connector conn = {
         .connector_id = connector, .count_modes = 1,
@@ -158,6 +168,10 @@ static void check_legacy_scanout(int fd, uint32_t crtc, uint32_t connector)
     struct drm_mode_crtc disable = { .crtc_id = crtc };
     CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, &disable), 0,
               "disable leased scanout before releasing its framebuffer");
+    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_GETCRTC, &disable), 0,
+              "read restored leased CRTC");
+    CHECK(disable.mode_valid == initial.mode_valid && disable.fb_id == initial.fb_id,
+          "leased scanout restored to its initial state");
     CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id), 0,
               "remove leased framebuffer");
     struct drm_mode_destroy_dumb destroy = { .handle = dumb.handle };

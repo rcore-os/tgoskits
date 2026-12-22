@@ -285,6 +285,20 @@ int main(void)
           P_PLANE_CRTC_H,
           "plane CRTC_* props found");
 
+    /* The existing TEST_ONLY contract requires the suite's idle scanout.
+     * Never replace a foreign framebuffer whose owner we cannot restore. */
+    int initially_idle =
+        obj_prop_value(fd, conns[0], DRM_MODE_OBJECT_CONNECTOR, P_CONN_CRTC_ID) == 0 &&
+        obj_prop_value(fd, crtcs[0], DRM_MODE_OBJECT_CRTC, P_CRTC_ACTIVE) == 0 &&
+        obj_prop_value(fd, crtcs[0], DRM_MODE_OBJECT_CRTC, P_CRTC_MODE_ID) == 0 &&
+        obj_prop_value(fd, planes[0], DRM_MODE_OBJECT_PLANE, P_PLANE_FB_ID) == 0 &&
+        obj_prop_value(fd, planes[0], DRM_MODE_OBJECT_PLANE, P_PLANE_CRTC_ID) == 0;
+    CHECK(initially_idle, "test owns an idle scanout");
+    if (!initially_idle) {
+        close(fd);
+        TEST_DONE();
+    }
+
     /* CRTC.ACTIVE 必须是 RANGE [0, 1]，weston 会拒绝其他形态。 */
     {
         struct drm_mode_get_property gp = {0};
@@ -761,6 +775,8 @@ int main(void)
           obj_prop_value(fd, crtcs[0], DRM_MODE_OBJECT_CRTC, P_CRTC_ACTIVE) == 0 &&
           obj_prop_value(fd, crtcs[0], DRM_MODE_OBJECT_CRTC, P_CRTC_MODE_ID) == 0,
           "legacy disable clears shared atomic bindings and mode");
+    CHECK(obj_prop_value(fd, conns[0], DRM_MODE_OBJECT_CONNECTOR, P_CONN_CRTC_ID) == 0,
+          "disable restores initial connector routing");
     CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &gb_after), ENOENT,
               "disable releases the last committed mode blob reference");
 

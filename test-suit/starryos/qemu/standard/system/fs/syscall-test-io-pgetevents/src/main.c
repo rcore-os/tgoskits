@@ -52,7 +52,7 @@ static void test_aio_read_completion_after_fd_close(void)
     aio_context_t ctx = 0;
     CHECK_RET(syscall(SYS_io_setup, 4, &ctx), 0, "create read completion context");
     if (ctx == 0) {
-        close(fd);
+        CHECK_RET(close(fd), 0, "close read source after io_setup failed");
         return;
     }
     memset(buffer, 0, sizeof(buffer));
@@ -94,6 +94,7 @@ int main(void)
         struct io_event event;
         memset(&event, 0, sizeof(event));
         struct timespec zero_timeout = {0, 0};
+        struct timespec completion_timeout = {5, 0};
         CHECK_RET(syscall(SYS_io_pgetevents, ctx, 0, 1, &event, NULL, 0), 0,
                   "io_pgetevents returns 0 when no completions are queued");
         CHECK_RET(syscall(SYS_io_pgetevents, ctx, 1, 1, &event, &zero_timeout, 0), 0,
@@ -114,7 +115,7 @@ int main(void)
         CHECK_RET(syscall(SYS_io_submit, ctx, 1, list), 1,
                   "queue one noop completion for io_pgetevents");
         memset(&event, 0, sizeof(event));
-        CHECK_RET(syscall(SYS_io_pgetevents, ctx, 1, 1, &event, NULL, 0), 1,
+        CHECK_RET(syscall(SYS_io_pgetevents, ctx, 1, 1, &event, &completion_timeout, 0), 1,
                   "io_pgetevents returns queued completion");
         CHECK(event.data == 0x3333, "io_pgetevents preserves completion data");
         CHECK(event.obj == (uint64_t)(uintptr_t)&cb,

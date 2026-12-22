@@ -160,6 +160,33 @@ static uint32_t find_prop(int fd, uint32_t obj, uint32_t ty, const char *name) {
     return 0;
 }
 
+static int read_properties(int fd, uint32_t obj, uint32_t type,
+                           const uint32_t *ids, uint64_t *values, uint32_t count)
+{
+    uint32_t found_ids[32] = {0};
+    uint64_t found_values[32] = {0};
+    struct drm_mode_obj_get_properties q = {
+        .obj_id = obj,
+        .obj_type = type,
+        .count_props = 32,
+        .props_ptr = (uint64_t)(uintptr_t)found_ids,
+        .prop_values_ptr = (uint64_t)(uintptr_t)found_values,
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &q) != 0)
+        return -1;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t j = 0;
+        while (j < q.count_props && j < 32 && found_ids[j] != ids[i])
+            j++;
+        if (j == q.count_props || j == 32) {
+            errno = ENOENT;
+            return -1;
+        }
+        values[i] = found_values[j];
+    }
+    return 0;
+}
+
 static uint32_t find_primary_plane(int fd) {
     uint32_t plane_ids[8] = {0};
     struct drm_mode_get_plane_res resources = {
@@ -531,6 +558,31 @@ int main(void) {
         0, 0, (uint64_t)w << 16, (uint64_t)h << 16,
         0, 0, w, h,
     };
+    const uint32_t types[3] = {
+        DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC, DRM_MODE_OBJECT_PLANE,
+    };
+    uint64_t initial[13] = {0};
+    uint32_t offset = 0;
+    int snapshotted = 1;
+    for (uint32_t i = 0; i < 3; i++) {
+        int ret = read_properties(fd, objs[i], types[i], props + offset,
+                                  initial + offset, counts[i]);
+        CHECK_RET(ret, 0, "snapshot scanout object properties");
+        if (ret != 0)
+            snapshotted = 0;
+        offset += counts[i];
+    }
+    /* Do not replace another client's mode or framebuffer: atomic restore
+     * cannot assume the corresponding objects will remain accessible. */
+    int idle = initial[0] == 0 && initial[1] == 0 && initial[2] == 0 &&
+               initial[3] == 0 && initial[4] == 0;
+    CHECK(idle, "test owns an idle scanout");
+    if (!snapshotted || !idle) {
+        munmap(p1, d1.size);
+        munmap(p2, d2.size);
+        close(fd);
+        TEST_DONE();
+    }
     struct drm_mode_atomic atom = {
         .flags = DRM_MODE_ATOMIC_ALLOW_MODESET,
         .count_objs = 3,
@@ -586,6 +638,20 @@ int main(void) {
     values[3] = fb2.fb_id;
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &atom), 0,
               "atomic commit fb2 after DESTROY_DUMB");
+
+    atom.prop_values_ptr = (uint64_t)(uintptr_t)initial;
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &atom), 0,
+              "atomically restore original connector, mode and plane");
+    uint64_t restored[13] = {0};
+    offset = 0;
+    for (uint32_t i = 0; i < 3; i++) {
+        CHECK_RET(read_properties(fd, objs[i], types[i], props + offset,
+                                  restored + offset, counts[i]), 0,
+                  "read restored scanout object properties");
+        offset += counts[i];
+    }
+    CHECK(memcmp(restored, initial, sizeof(initial)) == 0,
+          "scanout properties match the pre-commit snapshot");
 
     munmap(p1, d1.size);
     munmap(p2, d2.size);

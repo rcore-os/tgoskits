@@ -646,6 +646,18 @@ int main(void)
               "GETRESOURCES");
 
     struct drm_mode_mode_info modes[64] = {0};
+    /* This suite owns an initially idle QEMU scanout. A foreign framebuffer
+     * cannot in general be restored through this file (or across lastclose). */
+    struct drm_mode_crtc initial = { .crtc_id = crtc_ids[0] };
+    long snapshot = ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &initial);
+    CHECK_RET(snapshot, 0, "read initial CRTC state");
+    CHECK(initial.mode_valid == 0 && initial.fb_id == 0 &&
+          pl.crtc_id == 0 && pl.fb_id == 0, "test owns an idle scanout");
+    if (snapshot != 0 || initial.mode_valid || initial.fb_id || pl.crtc_id || pl.fb_id) {
+        close(fd);
+        TEST_DONE();
+    }
+
     struct drm_mode_get_connector conn = {0};
     conn.connector_id = conn_ids[0];
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn), 0,
@@ -662,6 +674,13 @@ int main(void)
         fd, conn_ids[0], DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
     CHECK(connector_crtc_id_prop != 0,
           "connector exposes CRTC_ID property for state readback");
+    uint64_t initial_route = object_property_value(
+        fd, conn_ids[0], DRM_MODE_OBJECT_CONNECTOR, connector_crtc_id_prop);
+    CHECK(initial_route == 0, "idle connector is not routed to a CRTC");
+    if (initial_route != 0) {
+        close(fd);
+        TEST_DONE();
+    }
     uint64_t period_ns = modes[0].clock != 0
         ? (uint64_t)modes[0].htotal * modes[0].vtotal * 1000000ULL / modes[0].clock
         : 1000000000ULL / (modes[0].vrefresh ? modes[0].vrefresh : 60);
@@ -1337,6 +1356,21 @@ int main(void)
     CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_GETCRTC, &after_close), 0,
               "GETCRTC after device lastclose");
     check_binding(fd, plane_ids[0], crtc_ids[0], after_close.fb_id);
-    close(fd);
+    if (fd >= 0) {
+        /* Lastclose is part of the contract under test, not a reset primitive. */
+        CHECK_RET(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap), 0,
+                  "re-enable ATOMIC on the reopened file for connector readback");
+        struct drm_mode_crtc reset = { .crtc_id = crtc_ids[0] };
+        CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, &reset), 0,
+                  "restore initially disabled CRTC after lastclose test");
+        CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &reset), 0, "read restored CRTC");
+        CHECK(reset.mode_valid == initial.mode_valid && reset.fb_id == initial.fb_id,
+              "CRTC restored to its initial mode and framebuffer");
+        check_binding(fd, plane_ids[0], crtc_ids[0], initial.fb_id);
+        CHECK(object_property_value(fd, conn_ids[0], DRM_MODE_OBJECT_CONNECTOR,
+                                    connector_crtc_id_prop) == initial_route,
+              "connector restored to its initial routing");
+        close(fd);
+    }
     TEST_DONE();
 }

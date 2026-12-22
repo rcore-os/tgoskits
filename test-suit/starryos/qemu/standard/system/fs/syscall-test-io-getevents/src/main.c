@@ -61,6 +61,7 @@ int main(void)
         struct io_event events[2];
         memset(events, 0, sizeof(events));
         struct timespec zero_timeout = {0, 0};
+        struct timespec completion_timeout = {5, 0};
         CHECK_RET(syscall(SYS_io_getevents, ctx, 0, 1, events, NULL), 0,
                   "io_getevents returns 0 when no completions are queued");
         CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 1, events, &zero_timeout), 0,
@@ -85,7 +86,7 @@ int main(void)
         CHECK_RET(syscall(SYS_io_submit, ctx, 2, list), 2,
                   "queue two noop requests");
         memset(events, 0, sizeof(events));
-        CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 2, events, NULL), 2,
+        CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 2, events, &completion_timeout), 2,
                   "io_getevents returns multiple queued completions");
         int saw_first = 0;
         int saw_second = 0;
@@ -114,10 +115,11 @@ int main(void)
         list[0] = &cb[0];
         CHECK_RET(syscall(SYS_io_submit, ctx, 1, list), 1,
                   "queue one noop for invalid events pointer test");
-        CHECK_ERR(syscall(SYS_io_getevents, ctx, 1, 1, (void *)(uintptr_t)1, NULL), EFAULT,
+        CHECK_ERR(syscall(SYS_io_getevents, ctx, 1, 1, (void *)(uintptr_t)1,
+                          &completion_timeout), EFAULT,
                   "io_getevents rejects invalid output events pointer");
         memset(events, 0, sizeof(events));
-        CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 1, events, NULL), 1,
+        CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 1, events, &completion_timeout), 1,
                   "completion remains available after failed user copy");
         CHECK(events[0].data == 0x4444, "failed copy does not lose completion");
 
