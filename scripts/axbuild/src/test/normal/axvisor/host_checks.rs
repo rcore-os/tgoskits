@@ -570,20 +570,24 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let runtime = root.path().join("runtime.toml");
-        std::fs::write(&runtime, "[axbuild]\\nchecks=['owner.toml']\\n").unwrap();
+        std::fs::write(&runtime, "[axbuild]\nchecks=['owner.toml']\n").unwrap();
         std::fs::write(
             root.path().join("owner.toml"),
-            "requires=['prepare.toml']\\n[[shell_check_steps]]\\nshell_cmd='owner'\\n",
+            "requires=['prepare.toml']\n[[shell_check_steps]]\nshell_cmd='owner'\n",
         )
         .unwrap();
         let prerequisite = root.path().join("prepare.toml");
-        let check = "[[shell_check_steps]]\\nshell_cmd='prepare'\\n";
-        std::fs::write(&prerequisite, format!("case_cleanup_steps=[]\\n{check}")).unwrap();
-        assert!(load_runtime_checks(&runtime).is_ok());
+        let check = "[[shell_check_steps]]\nshell_cmd='prepare'\n";
+        for cleanup in ["", "case_cleanup_steps=[]\n"] {
+            std::fs::write(&prerequisite, format!("{cleanup}{check}")).unwrap();
+            if let Err(error) = load_runtime_checks(&runtime) {
+                panic!("valid prerequisite with cleanup header {cleanup:?} rejected: {error:#}");
+            }
+        }
 
         std::fs::write(
             &prerequisite,
-            format!("{check}[[case_cleanup_steps]]\\nshell_cmd='release'\\n"),
+            format!("{check}[[case_cleanup_steps]]\nshell_cmd='release'\n"),
         )
         .unwrap();
         let error = load_runtime_checks(&runtime).err().unwrap().to_string();
