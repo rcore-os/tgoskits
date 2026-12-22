@@ -41,7 +41,7 @@ use super::epoll_topology::{
     prepare_nested_link, reserve_nested_link,
 };
 #[cfg(not(all(test, not(axtest))))]
-use crate::sync::Mutex;
+use crate::sync::{LockdepMutexExt, Mutex};
 use crate::{
     StarryError, StarryResult,
     file::{FileLike, get_file_like, signalfd::Signalfd},
@@ -409,15 +409,6 @@ impl EpollInterest {
             .is_ok()
     }
 
-    /// Used by a publisher that already won the `Idle -> Queued` transition
-    /// and then found no queue capacity: the entry never became visible in the
-    /// queue, so the membership goes back while the queue lock is still held.
-    #[inline]
-    fn release_queued_membership(&self) {
-        self.ready_membership
-            .store(ReadyMembership::Idle as u8, Ordering::Release);
-    }
-
     fn consume(&self, file: &dyn FileLike) -> ConsumeResult {
         let current_events = file.poll();
         let matched = match_ready_events(current_events, self.event.events);
@@ -603,7 +594,16 @@ pub(super) struct EpollInner {
     interests: RawSpinLock<HashMap<EntryKey, Arc<EpollInterest>>>,
     pub(super) topology: EpollTopology,
     ready_queue: RawSpinLock<VecDeque<Weak<EpollInterest>>>,
-    overflow_ready: AtomicBool,
+    /// Task-context owner of this instance's scan/delivery/control
+    /// transaction. `has_ready_events`, `poll_events_with`, ADD/MOD/DEL and the
+    /// task-context registration refresh all run under this guard, so at most
+    /// one task scans or mutates the ready queue at a time. Callbacks never
+    /// take it: they merge readiness using the short IRQ-safe `ready_queue`
+    /// critical section and hand references to the notification worker.
+    #[cfg(not(all(test, not(axtest))))]
+    scan_lock: Mutex<()>,
+    #[cfg(all(test, not(axtest)))]
+    scan_lock: std::sync::Mutex<()>,
     poll_ready: PollSet,
     pending_wakes: AtomicUsize,
     notify_state: AtomicUsize,
@@ -617,10 +617,8 @@ enum ReadyEnqueue {
     Enqueued,
     /// The interest was already queued, so nothing changed.
     AlreadyQueued,
-    /// The queue had no capacity left, so `overflow_ready` was set instead.
-    Overflow,
-    /// A delivering scan owns the interest, so the readiness was recorded for
-    /// it to queue the interest for the next wait.
+    /// A scan owns the interest, so the readiness was recorded for it to queue
+    /// the interest for the next wait.
     Noted,
 }
 
@@ -630,13 +628,41 @@ impl Default for EpollInner {
             interests: RawSpinLock::new(HashMap::new()),
             topology: EpollTopology::default(),
             ready_queue: RawSpinLock::new(VecDeque::new()),
-            overflow_ready: AtomicBool::new(false),
+            #[cfg(not(all(test, not(axtest))))]
+            scan_lock: Mutex::new(()),
+            #[cfg(all(test, not(axtest)))]
+            scan_lock: std::sync::Mutex::new(()),
             poll_ready: PollSet::new(),
             pending_wakes: AtomicUsize::new(0),
             notify_state: AtomicUsize::new(0),
             notify_next: AtomicPtr::new(ptr::null_mut()),
         }
     }
+}
+
+/// Acquires this instance's scan-owner lock for a task-context operation at
+/// `depth` (0 for a top-level operation, +1 per nested epoll edge for lockdep
+/// subclass validation).
+#[cfg(not(all(test, not(axtest))))]
+fn lock_epoll_scan(inner: &EpollInner, depth: usize) -> crate::sync::MutexGuard<'_, ()> {
+    if depth == 0 {
+        inner.scan_lock.lock()
+    } else {
+        inner.scan_lock.lock_nested(depth as u32)
+    }
+}
+
+/// Acquires this instance's scan-owner lock; the host test build has no
+/// lockdep subclass validation.
+#[cfg(all(test, not(axtest)))]
+fn lock_epoll_scan<'a>(
+    inner: &'a EpollInner,
+    _depth: usize,
+) -> std::sync::MutexGuard<'a, ()> {
+    inner
+        .scan_lock
+        .lock()
+        .expect("epoll scan lock poisoned")
 }
 
 /// Records the releasing context of a watched epoll for the ownership-handoff
@@ -658,23 +684,30 @@ impl EpollInner {
     /// Linux' `__ep_eventpoll_poll()` recheck: keeping its queue membership
     /// would suppress the next legitimate wakeup.
     ///
-    /// This is the query operation and owns nothing it finds: it walks the
-    /// entries present when the scan starts in one bounded linear pass, leaves
-    /// ready entries in place so a query never consumes an event or changes an
-    /// ONESHOT/EDGE commitment, and removes only the entries it found stale.
+    /// This is the query operation and owns nothing it finds: it holds this
+    /// instance's scan guard, walks the entries present when the scan starts
+    /// in one bounded linear pass, and stops at the first entry that is really
+    /// ready (leaving the rest of the queue untouched). It never consumes an
+    /// event or changes an ONESHOT/EDGE commitment, and removes only the
+    /// entries it found stale; tombstones are compacted once when the pass ends.
     pub(super) fn has_ready_events(self: &Arc<Self>) -> bool {
-        if self.overflow_ready.load(Ordering::Acquire) {
-            return true;
-        }
+        self.has_ready_events_at_depth(0)
+    }
+
+    /// Depth-aware readiness query used for nested epoll edges; `depth` is the
+    /// current nesting depth for lockdep subclass validation.
+    pub(super) fn has_ready_events_at_depth(self: &Arc<Self>, depth: usize) -> bool {
+        let _scan = lock_epoll_scan(self, depth);
         // Bound the walk by the entries present when the scan starts: an
         // interest this scan removes and re-publishes lands behind the bound
         // and is not visited a second time.
         let bound = self.ready_queue_len();
         let mut index = 0;
+        let mut removed = false;
         let mut any_ready = false;
         while index < bound {
             let Some(weak) = self.ready_entry_at(index) else {
-                // A concurrent scan drained the tail; nothing left to visit.
+                // A concurrent publisher or tombstone leaves nothing left.
                 break;
             };
             let slot = index;
@@ -689,15 +722,18 @@ impl EpollInner {
                     !match_ready_events(file.poll(), interest.event.events).is_empty()
                 });
             if ready {
+                // First confirmed ready entry: report it and stop; unvisited
+                // entries keep their order and nothing is rotated or woken.
                 any_ready = true;
-                continue;
+                break;
             }
             // Expired entry: dropping the queue slot and clearing the
             // membership happen in one `ready_queue` critical section, so a
-            // concurrent cleaner or publisher observes either both or neither.
+            // concurrent publisher observes either both or neither.
             if !self.remove_ready_entry_at(slot, &interest) {
                 continue;
             }
+            removed = true;
             // The notification that queued this entry consumed its source
             // registration, so a stale entry must be re-armed for the next
             // readiness to be published. Ownership rules for the source live
@@ -705,11 +741,14 @@ impl EpollInner {
             self.retire_stale_interest(&interest);
             if interest.is_in_queue() {
                 any_ready = true;
+                break;
             }
         }
-        // Drop tombstones left by this or a concurrent scan in one pass; the
-        // order of the remaining entries is preserved.
-        self.compact_ready_queue();
+        // Drop tombstones left by this pass in one linear sweep; the order of
+        // the remaining entries is preserved.
+        if removed {
+            self.compact_ready_queue();
+        }
         any_ready
     }
 
@@ -902,14 +941,12 @@ impl EpollInner {
                 return ReadyEnqueue::AlreadyQueued;
             }
         }
-        if queue.len() < queue.capacity() {
-            queue.push_back(Arc::downgrade(interest));
-            ReadyEnqueue::Enqueued
-        } else {
-            interest.release_queued_membership();
-            self.overflow_ready.store(true, Ordering::Release);
-            ReadyEnqueue::Overflow
-        }
+        debug_assert!(
+            queue.len() < queue.capacity(),
+            "epoll ready queue capacity is reserved for every registered interest"
+        );
+        queue.push_back(Arc::downgrade(interest));
+        ReadyEnqueue::Enqueued
     }
 
     /// Removes the ready-queue entry at `index` and releases the membership of
@@ -981,8 +1018,7 @@ impl EpollInner {
     /// Links an interest the delivering scan is done with back into the ready
     /// queue, for level-triggered delivery, for an event the caller failed to
     /// record, or for a readiness published while the scan owned it. Returns
-    /// whether the entry was appended; a full queue leaves `overflow_ready` set
-    /// so the next wait republishes it. An interest already linked by another
+    /// whether the entry was appended. An interest already linked by another
     /// publisher is left alone, so the wait never delivers it twice.
     fn link_ready(&self, interest: &Arc<EpollInterest>) -> bool {
         let mut queue = self.ready_queue.lock_irqsave();
@@ -995,14 +1031,12 @@ impl EpollInner {
         if !interest.transition_ready(from, ReadyMembership::Queued) {
             return false;
         }
-        if queue.len() < queue.capacity() {
-            queue.push_back(Arc::downgrade(interest));
-            true
-        } else {
-            interest.release_queued_membership();
-            self.overflow_ready.store(true, Ordering::Release);
-            false
-        }
+        debug_assert!(
+            queue.len() < queue.capacity(),
+            "epoll ready queue capacity is reserved for every registered interest"
+        );
+        queue.push_back(Arc::downgrade(interest));
+        true
     }
 
     /// Drops the membership of an interest the delivering scan is done with,
@@ -1105,9 +1139,8 @@ impl EpollInner {
     }
 
     fn publish_replaced_ready(&self, interest: &Arc<EpollInterest>) {
-        // Wake even when the queue was full: the publisher already raised
-        // `overflow_ready`, so a waiter that sees this wakeup still observes
-        // the readiness.
+        // The ready queue reserves capacity for every registered interest, so
+        // linking this candidate always fits; wake one waiter after linking.
         let _ = self.try_enqueue_ready(interest);
         self.wake_ready_waiters(1);
     }
@@ -1202,38 +1235,6 @@ impl EpollInner {
             return Ok(snapshot);
         }
     }
-
-    fn enqueue_overflow_ready(&self) -> StarryResult<()> {
-        if !self.overflow_ready.swap(false, Ordering::AcqRel) {
-            return Ok(());
-        }
-
-        let result = (|| {
-            let interests = self.snapshot_interests()?;
-            self.reserve_ready_capacity(interests.len())?;
-            for interest in interests {
-                if interest.is_in_queue() || !interest.is_enabled() {
-                    continue;
-                }
-                let Some(file) = interest.key.get_file() else {
-                    self.remove_invalid_interest(&interest);
-                    continue;
-                };
-                if !match_ready_events(file.poll(), interest.event.events).is_empty()
-                    && self.try_enqueue_ready(&interest) != ReadyEnqueue::AlreadyQueued
-                {
-                    self.wake_ready_waiters(1);
-                }
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            self.overflow_ready.store(true, Ordering::Release);
-            // Overflow state is published before waking one exclusive waiter.
-            unsafe { self.poll_ready.wake(IoEvents::IN) };
-        }
-        result
-    }
 }
 
 #[derive(Default)]
@@ -1272,7 +1273,15 @@ impl Epoll {
     }
 
     /// Registers enabled interests with the thread currently waiting in epoll.
+    #[cfg(test)]
     pub fn register_waiter_wakers(&self) -> StarryResult {
+        let _scan = lock_epoll_scan(&self.inner, 0);
+        self.register_waiter_wakers_locked()
+    }
+
+    /// Refreshes waiter wakers for the task that already holds this instance's
+    /// scan-owner guard.
+    fn register_waiter_wakers_locked(&self) -> StarryResult {
         let interests = self.inner.snapshot_interests()?;
         for interest in &interests {
             if interest.take_owner_repoll_request() {
@@ -1305,6 +1314,7 @@ impl Epoll {
         event: EpollEvent,
         flags: EpollFlags,
     ) -> StarryResult<()> {
+        let _scan = lock_epoll_scan(&self.inner, 0);
         // Do not upgrade the target file under the epoll locks below: that
         // temporary strong reference may be the last one and its destructor
         // can sleep.
@@ -1465,19 +1475,6 @@ impl Epoll {
         (entries, interest.is_in_queue())
     }
 
-    /// Reports whether a notification was dropped for lack of ready-queue
-    /// capacity and still awaits the overflow recovery pass.
-    #[cfg(all(test, not(axtest)))]
-    pub(super) fn overflow_ready_for_test(&self) -> bool {
-        self.inner.overflow_ready.load(Ordering::Acquire)
-    }
-
-    /// Simulates a notification dropped for lack of ready-queue capacity.
-    #[cfg(all(test, not(axtest)))]
-    pub(super) fn mark_overflow_ready_for_test(&self) {
-        self.inner.overflow_ready.store(true, Ordering::Release);
-    }
-
     /// Removes an interest by its synthetic key, mirroring EPOLL_CTL_DEL.
     #[cfg(all(test, axtest))]
     pub(super) fn delete_file_for_test(
@@ -1505,6 +1502,7 @@ impl Epoll {
         event: EpollEvent,
         flags: EpollFlags,
     ) -> StarryResult<()> {
+        let _scan = lock_epoll_scan(&self.inner, 0);
         // Classify the target before taking the topology mutex and the
         // interests spinlock: upgrading the file under them may release the
         // last reference to a file whose destructor can sleep.
@@ -1588,6 +1586,7 @@ impl Epoll {
 
     /// Removes one interest by key, without consulting the fd table.
     fn delete_interest(&self, key: &EntryKey) -> StarryResult<()> {
+        let _scan = lock_epoll_scan(&self.inner, 0);
         let topology = lock_epoll_topology();
         let (interest, nested_child) = self
             .inner
@@ -1619,14 +1618,49 @@ impl Epoll {
         self.delete_interest(&key)
     }
 
+    #[cfg(test)]
     pub fn poll_events_with(
         &self,
         max_events: usize,
-        mut put_event: impl FnMut(usize, epoll_event) -> StarryResult<()>,
+        put_event: impl FnMut(usize, epoll_event) -> StarryResult<()>,
     ) -> StarryResult<usize> {
-        trace!("Epoll: poll_events_with called, max_events={max_events}");
+        let outcome = {
+            let _scan = lock_epoll_scan(&self.inner, 0);
+            self.poll_events_with_locked(max_events, put_event)
+        };
+        self.inner.wake_ready_waiters(outcome.1);
+        outcome.0
+    }
 
-        self.inner.enqueue_overflow_ready()?;
+    /// Delivery entry used by `epoll_wait`: refreshes waiter waker
+    /// registrations and runs the delivery scan under one scan-owner guard, so
+    /// a refresh cannot interleave with another scan or control operation.
+    pub fn wait_events_with(
+        &self,
+        max_events: usize,
+        put_event: impl FnMut(usize, epoll_event) -> StarryResult<()>,
+    ) -> StarryResult<usize> {
+        let outcome = {
+            let _scan = lock_epoll_scan(&self.inner, 0);
+            match self.register_waiter_wakers_locked() {
+                Ok(()) => self.poll_events_with_locked(max_events, put_event),
+                Err(err) => (Err(err), 0),
+            }
+        };
+        self.inner.wake_ready_waiters(outcome.1);
+        outcome.0
+    }
+
+    /// Runs the delivery scan for a caller that already holds the scan guard
+    /// and returns its result together with the number of waiters to wake.
+    /// Waker notification stays outside the guard so a waker callback can
+    /// re-enter this epoll instance.
+    fn poll_events_with_locked(
+        &self,
+        max_events: usize,
+        mut put_event: impl FnMut(usize, epoll_event) -> StarryResult<()>,
+    ) -> (StarryResult<usize>, usize) {
+        trace!("Epoll: poll_events_with called, max_events={max_events}");
 
         // Mirrors Linux's ep_send_events: each interest queued when the wait
         // starts is claimed and visited at most once, and entries published
@@ -1677,8 +1711,8 @@ impl Epoll {
                         interest.restore_mode(old_mode);
                         pending_ready.push(interest);
                         self.inner.link_ready_interests(&pending_ready);
-                        self.inner.wake_ready_waiters(1);
-                        return if count == 0 { Err(err) } else { Ok(count) };
+                        let wakes = 1;
+                        return (if count == 0 { Err(err) } else { Ok(count) }, wakes);
                     }
 
                     count += 1;
@@ -1710,19 +1744,16 @@ impl Epoll {
             }
         }
 
-        let mut published = self.inner.link_ready_interests(&pending_ready);
-        // A full queue leaves `overflow_ready` set, so the interest is
-        // republished by the next wait; wake once so that wait happens.
-        if published == 0 && !pending_ready.is_empty() {
-            published = 1;
-        }
-        self.inner.wake_ready_waiters(published);
-
-        if count == 0 {
+        let published = self.inner.link_ready_interests(&pending_ready);
+        // Every interest re-linked here is a real candidate for another waiter
+        // (level-triggered re-arm, a failed copy we restored, or a notification
+        // merged while the scan owned it). Wake only when something was linked.
+        let result = if count == 0 {
             Err(StarryError::WouldBlock)
         } else {
             Ok(count)
-        }
+        };
+        (result, published)
     }
 }
 

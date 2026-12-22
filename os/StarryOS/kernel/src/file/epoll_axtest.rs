@@ -1575,12 +1575,6 @@ impl FlappingReadyFile {
         self.ready.store(false, Ordering::Release);
     }
 
-    /// Flips the file to ready without notifying its waiters, as when a
-    /// readiness notification is dropped for lack of ready-queue capacity.
-    fn set_ready_silently(&self) {
-        self.ready.store(true, Ordering::Release);
-    }
-
     /// Makes the next `count` readiness checks report the file as stale.
     fn arm_stale_polls(&self, count: usize) {
         self.stale_polls.store(count, Ordering::Release);
@@ -1824,49 +1818,58 @@ fn stale_ready_queue_walk_handles_many_dead_entries_for_test() -> bool {
 }
 
 #[cfg(all(test, not(axtest)))]
-fn overflow_recovers_readiness_that_lost_its_queue_slot_for_test() -> bool {
+fn ready_queue_capacity_holds_every_recorded_interest_for_test() -> bool {
     let epoll = Epoll::new();
-    let queued = FlappingReadyFile::new();
-    let suppressed = FlappingReadyFile::new();
-    for (fd, target) in [(1, queued.clone()), (2, suppressed.clone())] {
-        let target_file: Arc<dyn FileLike> = target;
+    let targets: Vec<Arc<FlappingReadyFile>> =
+        (0..4).map(|_| FlappingReadyFile::new()).collect();
+    for (index, target) in targets.iter().enumerate() {
+        let target_file: Arc<dyn FileLike> = target.clone();
         if epoll
-            .add_file_for_test(fd, target_file, fd as u64, EpollFlags::empty())
+            .add_file_for_test(
+                index as i32 + 1,
+                target_file,
+                index as u64 + 1,
+                EpollFlags::empty(),
+            )
             .is_err()
         {
             return false;
         }
     }
 
-    // The capacity reserved for the two interests is now fully occupied, and
-    // the queue still holds the only ready interest.
-    queued.make_ready();
-    if epoll.ready_queue_probe_for_test(1) != (1, true) || epoll.overflow_ready_for_test() {
+    // All interests ready at once: the pre-reserved queue holds every one.
+    for target in &targets {
+        target.make_ready();
+    }
+    let mut queued_count = 0;
+    for (index, _) in targets.iter().enumerate() {
+        let (entries, flagged) = epoll.ready_queue_probe_for_test(index as i32 + 1);
+        if entries != 1 || !flagged {
+            return false;
+        }
+        queued_count += entries;
+    }
+    if queued_count != targets.len() || !epoll.inner.has_ready_events() {
         return false;
     }
 
-    // The second interest becomes ready while its notification is lost to the
-    // full queue, so only the overflow flag records the missing readiness.
-    suppressed.set_ready_silently();
-    epoll.mark_overflow_ready_for_test();
-
-    let mut delivered = Vec::new();
-    if epoll
-        .poll_events_with(8, |_, event| {
-            delivered.push(event.data);
-            Ok(())
-        })
-        .is_err()
-    {
+    // Every entry goes stale: a query-only pass must report not ready and
+    // clear every membership, without a delivery pass or any overflow flag.
+    for target in &targets {
+        target.make_stale();
+    }
+    if epoll.inner.has_ready_events() {
         return false;
     }
+    for (index, _) in targets.iter().enumerate() {
+        if epoll.ready_queue_probe_for_test(index as i32 + 1) != (0, false) {
+            return false;
+        }
+    }
 
-    // Overflow recovery rechecks every interest and republishes the lost one,
-    // and the queue is consistent again afterwards.
-    delivered == vec![1, 2]
-        && !epoll.overflow_ready_for_test()
-        && epoll.ready_queue_probe_for_test(1) == (1, true)
-        && epoll.ready_queue_probe_for_test(2) == (1, true)
+    // A fresh notification after the cleanup can queue and be observed again.
+    targets[0].make_ready();
+    epoll.ready_queue_probe_for_test(1) == (1, true) && epoll.inner.has_ready_events()
 }
 
 #[cfg(all(test, not(axtest)))]
@@ -2117,8 +2120,8 @@ mod tests {
 
     #[cfg(all(test, not(axtest)))]
     #[test]
-    fn overflow_recovers_readiness_that_lost_its_queue_slot() {
-        assert!(super::overflow_recovers_readiness_that_lost_its_queue_slot_for_test());
+    fn ready_queue_capacity_holds_every_recorded_interest() {
+        assert!(super::ready_queue_capacity_holds_every_recorded_interest_for_test());
     }
 
     #[cfg(all(test, not(axtest)))]
