@@ -42,9 +42,8 @@ use crate::{
         CreateInodePayload, FileExtentMap, FileExtentTarget, PreallocationOptions, RangeOperation,
         RenameEntryRequest, RenameOptions, RenameOutcome, UnlinkOutcome, XattrName, XattrNamespace,
         XattrSetMode, create_inode_at_with_effect, error_after_cleanup, find_named_entry_in_parent,
-        get_inode_xattr, inspect_inode_extents, list_inode_xattrs, operate_inode_range,
-        read_inode_data_into, reap_unlinked_inode, remove_inode_xattr, set_inode_xattr,
-        truncate_inode, write_inode_data,
+        get_inode_xattr, inspect_inode_extents, list_inode_xattrs, read_inode_data_into,
+        reap_unlinked_inode, remove_inode_xattr, set_inode_xattr, truncate_inode,
     },
     hashtree::{
         Ext4InodeHashTreeExt, IndexedDirectoryRange, IndexedDirectoryRecord,

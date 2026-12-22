@@ -808,6 +808,437 @@ fn owned_read_only_read_does_not_update_atime() {
 }
 
 #[test]
+fn owned_cache_helpers_preserve_timestamps_and_ctime() {
+    let mut filesystem = owned_test_filesystem();
+    let context = MutationContext::new(1000, 1001, 0, 0o022);
+    let file = filesystem
+        .create_regular_file(
+            context,
+            filesystem.root_inode(),
+            FileName::new(b"cache-ts").expect("valid name"),
+            FilePermissions::new(0o644).expect("valid permissions"),
+        )
+        .expect("create file");
+    filesystem
+        .write_inode(file.number, 0, b"seed")
+        .expect("seed write");
+    filesystem
+        .truncate_inode(file.number, 8192)
+        .expect("extend file with sparse hole");
+    let explicit_atime = Ext4Timestamp::new(1_111_000_000, 123);
+    let explicit_mtime = Ext4Timestamp::new(1_222_000_000, 456);
+    filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                atime: Some(explicit_atime),
+                mtime: Some(explicit_mtime),
+                ..Default::default()
+            },
+        )
+        .expect("set initial timestamps");
+    let before = filesystem.inode(file.number).expect("inspect before");
+
+    let mut buf = [0; 4];
+    assert_eq!(
+        filesystem
+            .read_inode_without_atime(file.number, 0, &mut buf)
+            .expect("read without atime"),
+        4
+    );
+    assert_eq!(&buf, b"seed");
+    let after_read = filesystem.inode(file.number).expect("inspect after read");
+    assert_eq!(after_read.atime, before.atime);
+    assert_eq!(after_read.mtime, before.mtime);
+    assert_eq!(after_read.ctime, before.ctime);
+
+    filesystem
+        .write_inode_without_timestamps(file.number, 4096, b"updated!")
+        .expect("write into sparse hole without timestamps");
+    let after_write = filesystem.inode(file.number).expect("inspect after write");
+    assert_eq!(after_write.size, 8192);
+    assert_eq!(after_write.atime, before.atime);
+    assert_eq!(after_write.mtime, before.mtime);
+    assert_eq!(after_write.ctime, before.ctime);
+
+    let read_atime = Ext4Timestamp::new(1_333_000_000, 789);
+    filesystem
+        .update_inode_atime(file.number, read_atime)
+        .expect("update atime only");
+    let after_touch = filesystem
+        .inode(file.number)
+        .expect("inspect after update_inode_atime");
+    assert_eq!(after_touch.atime, read_atime);
+    assert_eq!(after_touch.mtime, before.mtime);
+    assert_eq!(after_touch.ctime, before.ctime);
+}
+
+#[test]
+fn owned_metadata_update_ctime_contract_and_noatime_flag() {
+    let mut filesystem = owned_test_filesystem();
+    let context = MutationContext::new(1000, 1001, 0, 0o022);
+    let file = filesystem
+        .create_regular_file(
+            context,
+            filesystem.root_inode(),
+            FileName::new(b"ctime-contract").expect("valid name"),
+            FilePermissions::new(0o644).expect("valid permissions"),
+        )
+        .expect("create file");
+
+    let explicit_ctime = Ext4Timestamp::new(1_444_000_000, 321);
+    let explicit_mtime = Ext4Timestamp::new(1_222_000_000, 654);
+    let after_set = filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                mtime: Some(explicit_mtime),
+                ctime: Some(Ext4TimeSpec::Set(explicit_ctime)),
+                ..Default::default()
+            },
+        )
+        .expect("set explicit ctime");
+    assert_eq!(after_set.mtime, explicit_mtime);
+    assert_eq!(after_set.ctime, explicit_ctime);
+
+    // Explicit `Omit` preserves `ctime` even when other metadata fields change.
+    let after_omit = filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                permissions: Some(FilePermissions::new(0o600).expect("valid permissions")),
+                ctime: Some(Ext4TimeSpec::Omit),
+                ..Default::default()
+            },
+        )
+        .expect("update mode while omitting ctime");
+    assert_eq!(after_omit.mode & 0o7777, 0o600);
+    assert_eq!(after_omit.ctime, explicit_ctime);
+
+    // `ctime: None` retains backward-compatible default advancement on standalone calls.
+    let after_default = filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                permissions: Some(FilePermissions::new(0o640).expect("valid permissions")),
+                ..Default::default()
+            },
+        )
+        .expect("update mode with default ctime");
+    assert_eq!(after_default.mode & 0o7777, 0o640);
+    assert_ne!(after_default.ctime, explicit_ctime);
+
+    // `ctime: Some(Now)` advances `ctime` even when all other fields are `None`.
+    let before_ctime_now = filesystem.inode(file.number).expect("inspect before now");
+    let after_ctime_now = filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                ctime: Some(Ext4TimeSpec::Now),
+                ..Default::default()
+            },
+        )
+        .expect("advance ctime explicitly with Now");
+    assert_ne!(after_ctime_now.ctime, before_ctime_now.ctime);
+    assert_eq!(after_ctime_now.mtime, before_ctime_now.mtime);
+
+    // Unallocated inode numbers are rejected by `update_inode_atime`.
+    let unallocated = InodeNumber::new(file.number.raw() + 64).expect("valid inode number");
+    let unallocated_err = filesystem
+        .update_inode_atime(unallocated, Ext4Timestamp::new(1_555_000_000, 111))
+        .expect_err("unallocated inode must fail update_inode_atime");
+    assert_eq!(unallocated_err.kind(), Ext4ErrorKind::NotFound);
+
+    // `EXT4_NOATIME_FL` suppresses `update_inode_atime`.
+    let before_noatime = filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                flags: Some(InodeFlags::NO_ATIME),
+                ctime: Some(Ext4TimeSpec::Omit),
+                ..Default::default()
+            },
+        )
+        .expect("enable NO_ATIME flag");
+    filesystem
+        .update_inode_atime(file.number, Ext4Timestamp::new(1_555_000_000, 111))
+        .expect("noatime skip succeeds");
+    let after_noatime = filesystem
+        .inode(file.number)
+        .expect("inspect after noatime");
+    assert_eq!(after_noatime.atime, before_noatime.atime);
+    assert_eq!(after_noatime.ctime, before_noatime.ctime);
+
+    // A pure `ctime: Some(Omit)` update is a no-op even on a read-only mount,
+    // while `update_inode_atime` rejects read-only mounts.
+    let read_only = MountOptions {
+        readonly: true,
+        ..filesystem.options()
+    };
+    filesystem.remount(read_only).expect("remount read-only");
+    let after_noop = filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                ctime: Some(Ext4TimeSpec::Omit),
+                ..Default::default()
+            },
+        )
+        .expect("omit-only metadata update must be a no-op");
+    assert_eq!(after_noop.ctime, before_noatime.ctime);
+    let ro_atime_err = filesystem
+        .update_inode_atime(file.number, Ext4Timestamp::new(1_666_000_000, 0))
+        .expect_err("read-only mount must reject update_inode_atime");
+    assert_eq!(ro_atime_err.kind(), Ext4ErrorKind::ReadOnly);
+}
+
+#[test]
+fn owned_without_timestamps_resize_and_range_ops_preserve_metadata_and_setid() {
+    let mut filesystem = owned_test_filesystem();
+    let context = MutationContext::new(1000, 1001, 0, 0);
+    let file = filesystem
+        .create_regular_file(
+            context,
+            filesystem.root_inode(),
+            FileName::new(b"preserve-range-resize").expect("valid name"),
+            FilePermissions::new(0o6755).expect("valid permissions"),
+        )
+        .expect("create file");
+    filesystem
+        .write_inode(file.number, 0, &vec![0x5au8; 12_288])
+        .expect("seed 3 blocks");
+
+    let fixed_atime = Ext4Timestamp::new(1_111_000_000, 111);
+    let fixed_mtime = Ext4Timestamp::new(1_222_000_000, 222);
+    let fixed_ctime = Ext4Timestamp::new(1_333_000_000, 333);
+    filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                permissions: Some(FilePermissions::new(0o6755).expect("valid permissions")),
+                atime: Some(fixed_atime),
+                mtime: Some(fixed_mtime),
+                ctime: Some(Ext4TimeSpec::Set(fixed_ctime)),
+                ..Default::default()
+            },
+        )
+        .expect("restore setid and explicit timestamps");
+
+    let assert_preserved = |info: &InodeInfo, expected_size: u64| {
+        assert_eq!(info.size, expected_size);
+        assert_eq!(info.mode & 0o7777, 0o6755);
+        assert_eq!(info.atime, fixed_atime);
+        assert_eq!(info.mtime, fixed_mtime);
+        assert_eq!(info.ctime, fixed_ctime);
+    };
+
+    // Direct overwrite of an already-initialized block preserves times and set-id.
+    filesystem
+        .write_inode_without_timestamps(file.number, 0, b"direct-overwrite")
+        .expect("direct initialized overwrite without timestamps");
+    assert_preserved(&filesystem.inode(file.number).expect("inspect"), 12_288);
+
+    // Extend, block-aligned shrink, and unaligned shrink (entering
+    // `publish_truncate_before_zeroing`) with `InodeResize::without_timestamps`.
+    let mut grow = InodeResize::new(file.number, 16_384).without_timestamps();
+    filesystem.resize_inode(&mut grow).expect("extend file");
+    assert_preserved(&filesystem.inode(file.number).expect("inspect"), 16_384);
+
+    let mut shrink = InodeResize::new(file.number, 12_288).without_timestamps();
+    filesystem.resize_inode(&mut shrink).expect("shrink file");
+    assert_preserved(&filesystem.inode(file.number).expect("inspect"), 12_288);
+
+    let mut unaligned_shrink = InodeResize::new(file.number, 9_000).without_timestamps();
+    filesystem
+        .resize_inode(&mut unaligned_shrink)
+        .expect("unaligned shrink file");
+    assert_preserved(&filesystem.inode(file.number).expect("inspect"), 9_000);
+
+    let mut restore_size = InodeResize::new(file.number, 12_288).without_timestamps();
+    filesystem
+        .resize_inode(&mut restore_size)
+        .expect("restore size");
+    assert_preserved(&filesystem.inode(file.number).expect("inspect"), 12_288);
+
+    // Preallocate (keep size & extend size), punch hole, zero range (keep & extend),
+    // collapse, and insert.
+    filesystem
+        .operate_inode_range_without_timestamps(
+            file.number,
+            12_288,
+            4096,
+            RangeOperation::Allocate(PreallocationOptions::KEEP_SIZE),
+        )
+        .expect("allocate keep_size without timestamps");
+    assert_preserved(&filesystem.inode(file.number).expect("inspect"), 12_288);
+
+    filesystem
+        .operate_inode_range_without_timestamps(
+            file.number,
+            12_288,
+            4096,
+            RangeOperation::Allocate(PreallocationOptions::EXTEND_SIZE),
+        )
+        .expect("allocate extend_size without timestamps");
+    assert_preserved(&filesystem.inode(file.number).expect("inspect"), 16_384);
+
+    filesystem
+        .operate_inode_range_without_timestamps(file.number, 4096, 4096, RangeOperation::PunchHole)
+        .expect("punch hole without timestamps");
+    assert_preserved(&filesystem.inode(file.number).expect("inspect"), 16_384);
+
+    filesystem
+        .operate_inode_range_without_timestamps(
+            file.number,
+            0,
+            4096,
+            RangeOperation::Zero(ZeroRangeOptions::KEEP_SIZE),
+        )
+        .expect("zero range keep_size without timestamps");
+    assert_preserved(&filesystem.inode(file.number).expect("inspect"), 16_384);
+
+    filesystem
+        .operate_inode_range_without_timestamps(
+            file.number,
+            16_384,
+            4096,
+            RangeOperation::Zero(ZeroRangeOptions::EXTEND_SIZE),
+        )
+        .expect("zero range extend_size without timestamps");
+    assert_preserved(&filesystem.inode(file.number).expect("inspect"), 20_480);
+
+    filesystem
+        .operate_inode_range_without_timestamps(file.number, 0, 4096, RangeOperation::Collapse)
+        .expect("collapse range without timestamps");
+    assert_preserved(&filesystem.inode(file.number).expect("inspect"), 16_384);
+
+    filesystem
+        .operate_inode_range_without_timestamps(file.number, 0, 4096, RangeOperation::Insert)
+        .expect("insert range without timestamps");
+    assert_preserved(&filesystem.inode(file.number).expect("inspect"), 20_480);
+}
+
+#[test]
+fn owned_preallocate_and_zero_range_update_timestamps_on_allocated_blocks() {
+    let mut filesystem = owned_test_filesystem();
+    let context = MutationContext::new(1000, 1001, 0, 0);
+    let file = filesystem
+        .create_regular_file(
+            context,
+            filesystem.root_inode(),
+            FileName::new(b"alloc-zero-ts").expect("valid name"),
+            FilePermissions::new(0o6755).expect("valid permissions"),
+        )
+        .expect("create file");
+    filesystem
+        .write_inode(file.number, 0, &vec![0x33u8; 8192])
+        .expect("allocate 2 blocks");
+
+    let fixed_mtime = Ext4Timestamp::new(1_200_000_000, 10);
+    let fixed_ctime = Ext4Timestamp::new(1_200_000_000, 20);
+    filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                permissions: Some(FilePermissions::new(0o6755).expect("valid permissions")),
+                mtime: Some(fixed_mtime),
+                ctime: Some(Ext4TimeSpec::Set(fixed_ctime)),
+                ..Default::default()
+            },
+        )
+        .expect("seed setid and timestamps");
+
+    // Preallocating an already-allocated range still updates mtime/ctime and clears set-id.
+    filesystem
+        .operate_inode_range(
+            file.number,
+            0,
+            4096,
+            RangeOperation::Allocate(PreallocationOptions::KEEP_SIZE),
+        )
+        .expect("preallocate already-allocated block");
+    let after_alloc = filesystem.inode(file.number).expect("inspect after alloc");
+    assert_eq!(after_alloc.mode & 0o7777, 0o0755);
+    assert_ne!(after_alloc.mtime, fixed_mtime);
+    assert_ne!(after_alloc.ctime, fixed_ctime);
+
+    // Zeroing an already-allocated range updates mtime/ctime once and clears set-id.
+    filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                permissions: Some(FilePermissions::new(0o6755).expect("valid permissions")),
+                mtime: Some(fixed_mtime),
+                ctime: Some(Ext4TimeSpec::Set(fixed_ctime)),
+                ..Default::default()
+            },
+        )
+        .expect("reseed setid and timestamps");
+    filesystem
+        .operate_inode_range(
+            file.number,
+            0,
+            4096,
+            RangeOperation::Zero(ZeroRangeOptions::KEEP_SIZE),
+        )
+        .expect("zero already-allocated block");
+    let after_zero = filesystem.inode(file.number).expect("inspect after zero");
+    assert_eq!(after_zero.mode & 0o7777, 0o0755);
+    assert_ne!(after_zero.mtime, fixed_mtime);
+    assert_ne!(after_zero.ctime, fixed_ctime);
+    assert_eq!(after_zero.mtime, after_zero.ctime);
+}
+
+#[test]
+fn owned_content_write_clears_sgid_only_with_group_exec() {
+    let mut filesystem = owned_test_filesystem();
+    let context = MutationContext::new(1000, 1001, 0, 0);
+
+    let no_gexec = filesystem
+        .create_regular_file(
+            context,
+            filesystem.root_inode(),
+            FileName::new(b"sgid-no-gexec").expect("valid name"),
+            FilePermissions::new(0o6744).expect("valid permissions"),
+        )
+        .expect("create file without S_IXGRP");
+    filesystem
+        .write_inode(no_gexec.number, 0, b"x")
+        .expect("write clears S_ISUID but preserves S_ISGID without S_IXGRP");
+    let info_no_gexec = filesystem
+        .inode(no_gexec.number)
+        .expect("inspect non-group-exec file");
+    assert_eq!(info_no_gexec.mode & 0o7777, 0o2744);
+
+    let with_gexec = filesystem
+        .create_regular_file(
+            context,
+            filesystem.root_inode(),
+            FileName::new(b"sgid-with-gexec").expect("valid name"),
+            FilePermissions::new(0o6755).expect("valid permissions"),
+        )
+        .expect("create file with S_IXGRP");
+    filesystem
+        .write_inode(with_gexec.number, 0, b"x")
+        .expect("write clears both S_ISUID and S_ISGID when S_IXGRP is set");
+    let info_with_gexec = filesystem
+        .inode(with_gexec.number)
+        .expect("inspect group-exec file");
+    assert_eq!(info_with_gexec.mode & 0o7777, 0o0755);
+
+    // Non-regular inodes (such as setgid directories) must retain S_ISGID.
+    let mut dir_inode = rsext4::disknode::Ext4Inode {
+        i_mode: rsext4::disknode::Ext4Inode::S_IFDIR | 0o2755,
+        ..rsext4::disknode::Ext4Inode::default()
+    };
+    dir_inode.clear_setid_bits_for_content_change();
+    assert_eq!(
+        dir_inode.i_mode,
+        rsext4::disknode::Ext4Inode::S_IFDIR | 0o2755
+    );
+}
+
+#[test]
 fn owned_unmount_rejects_later_mutation_and_sync() {
     let mut filesystem = owned_test_filesystem();
     let context = MutationContext::new(1000, 1001, 0, 0o022);
