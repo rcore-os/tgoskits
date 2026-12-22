@@ -10,7 +10,7 @@
 
 基础镜像包含 Ubuntu 24.04、QEMU 11.1.1、四种架构的 musl C/C++ 交叉编译器、用户态静态 QEMU，以及 `rust-toolchain.toml` 指定的 Rust 工具链。额外安装四种架构的 musl Rust targets，供应用辅助程序使用。
 
-Node 24.11.1 自带 npm 11，宿主 JDK 17 编译 Java 测试资产，`container/install-go.sh` 提供经 SHA256 校验的 Go 1.26.3。eBPF 使用 `bpf-linker 0.13.0`；HDL 的 Verilator、Icarus Verilog、Yosys 和 Bluespec 版本由 `apps/starry/hdl-lang/setup-hdl-toolchain.sh` 统一维护。
+Node 24.11.1 自带 npm 11，宿主 JDK 17 编译 Java 测试资产，`container/install-go.sh` 提供经 SHA256 校验的 Go 1.26.3。形式化验证工具固定在 `/opt/verification`：Kani 0.68.0（CBMC 6.11.0 和配套 Rust 夜间工具链）与 Verus 0.2026.12.20.7c69201（内置 Z3 4.16.0、`vstd` 和 Rust 1.100.1 工具链），入口为 `cargo kani` 与 `cargo verus`。eBPF 使用 `bpf-linker 0.13.0`；HDL 的 Verilator、Icarus Verilog、Yosys 和 Bluespec 版本由 `apps/starry/hdl-lang/setup-hdl-toolchain.sh` 统一维护。
 
 ### 1.2 宿主依赖
 

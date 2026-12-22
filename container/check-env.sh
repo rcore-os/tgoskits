@@ -10,7 +10,7 @@ for tool in \
     git git-lfs curl wget tar unzip file perl python3 javac jar go \
     clang ld.lld cmake ninja pkg-config ffmpeg ffprobe \
     debugfs e2fsck resize2fs sfdisk mkfs.vfat mkimage dtc mmd mcopy \
-    fakeroot rustc cargo rustup cargo-objcopy bpf-linker verilator iverilog yosys bsc
+    fakeroot rustc cargo rustup cargo-objcopy bpf-linker verilator iverilog yosys bsc verus z3
 do
     command -v "$tool" >/dev/null || { echo "missing container tool: $tool" >&2; exit 1; }
 done
@@ -27,6 +27,11 @@ verilator --version | grep -F '5.008'
 iverilog -V 2>&1 | sed -n '1p'
 yosys -V | grep -F '0.58'
 bsc -v | sed -n '1p'
+kani_version="${KANI_VERSION:-0.68.0}"
+verus_version="${VERUS_VERSION:-0.2026.12.20.7c69201}"
+cargo kani --version | grep -F "$kani_version"
+cargo verus --help >/dev/null
+verus --version | grep -F "$verus_version"
 
 temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
