@@ -263,30 +263,38 @@ fn handle_psci_call(ctx: &TrapFrame) -> Option<ArmVcpuResult<ArmVmExit>> {
     }))
 }
 
-/// Virtualize PSCI lifecycle calls and expose only version queries and
-/// the assigned SCMI channel. Other services may return host addresses.
-fn handle_smc64_exception(ctx: &mut TrapFrame, scmi_smc: Option<u32>) -> ArmVcpuResult<ArmVmExit> {
+/// Converts one trapped SMC into an owned firmware-call exit.
+///
+/// PSCI lifecycle calls stay inside the virtual PSCI implementation. Every
+/// other SMC is returned as an owned exit with its complete arguments; the VM
+/// runtime decides whether a validated firmware route owns the exact function
+/// identifier. This layer never forwards a guest SMC directly to EL3.
+fn handle_smc64_exception(ctx: &mut TrapFrame) -> ArmVcpuResult<ArmVmExit> {
     const PSCI_VERSION_32: u64 = 0x8400_0000;
-    const SMCCC_VERSION: u64 = 0x8000_0000;
-    let function = ctx.gpr[0];
-    if function != PSCI_VERSION_32
-        && let Some(result) = handle_psci_call(ctx)
-    {
+    const PSCI_VERSION_0_2: usize = 0x0000_0002;
+
+    let function_id = ctx.gpr[0];
+    if function_id == PSCI_VERSION_32 {
+        ctx.set_gpr(0, PSCI_VERSION_0_2);
+        return Ok(ArmVmExit::Nothing);
+    }
+    if let Some(result) = handle_psci_call(ctx) {
         return result;
     }
 
-    if !matches!(function, PSCI_VERSION_32 | SMCCC_VERSION)
-        && scmi_smc.map(u64::from) != Some(function)
-    {
-        ctx.gpr[0] = u64::MAX; // SMCCC_RET_NOT_SUPPORTED
-        return Ok(ArmVmExit::Nothing);
-    }
-    // SAFETY: these no-argument firmware queries and the static SCMI
-    // doorbell take no guest pointers. The doorbell ID comes from the
-    // host and its mailbox was matched to this VM during setup.
-    (ctx.gpr[0], ctx.gpr[1], ctx.gpr[2], ctx.gpr[3]) =
-        unsafe { super::smc::smc_call(function, 0, 0, 0) };
-    Ok(ArmVmExit::Nothing)
+    Ok(ArmVmExit::FirmwareCall {
+        function_id,
+        args: [
+            function_id,
+            ctx.gpr[1],
+            ctx.gpr[2],
+            ctx.gpr[3],
+            ctx.gpr[4],
+            ctx.gpr[5],
+            ctx.gpr[6],
+            ctx.gpr[7],
+        ],
+    })
 }
 
 #[cfg(test)]
@@ -310,6 +318,38 @@ mod tests {
         assert_eq!(ctx.exception_pc(), TEST_PC);
         assert_eq!(ctx.gpr[0], 0x2);
         assert!(matches!(exit, ArmVmExit::Nothing));
+    }
+
+    #[test]
+    fn smc_psci_version_stays_virtual_and_does_not_call_firmware() {
+        let mut ctx = TrapFrame::default();
+        ctx.set_exception_pc(TEST_PC);
+        ctx.set_gpr(0, PSCI_VERSION_32 as usize);
+        let exit = handle_smc64_exception(&mut ctx).expect("PSCI version SMC");
+        assert_eq!(ctx.gpr[0], 0x2);
+        assert_eq!(ctx.exception_pc(), TEST_PC);
+        assert!(matches!(exit, ArmVmExit::Nothing));
+    }
+
+    #[test]
+    fn generic_smc_exit_carries_function_id_and_all_arguments() {
+        let mut ctx = TrapFrame::default();
+        ctx.set_exception_pc(TEST_PC);
+        for (index, value) in [GENERIC_HVC_NR, 1, 2, 3, 4, 5, 6, 7]
+            .into_iter()
+            .enumerate()
+        {
+            ctx.set_gpr(index, value as usize);
+        }
+        let exit = handle_smc64_exception(&mut ctx).expect("generic SMC");
+        assert_eq!(ctx.exception_pc(), TEST_PC);
+        assert!(matches!(
+            exit,
+            ArmVmExit::FirmwareCall {
+                function_id,
+                args: [GENERIC_HVC_NR, 1, 2, 3, 4, 5, 6, 7],
+            } if function_id == GENERIC_HVC_NR
+        ));
     }
 
     #[test]

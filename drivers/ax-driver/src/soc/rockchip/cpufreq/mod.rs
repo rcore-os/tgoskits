@@ -90,6 +90,17 @@ crate::model_register!(
 );
 
 fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
+    // The early typed host policy reserves the complete native CPU DVFS
+    // control group before any probe or hardware access. In that case this
+    // driver must not write clocks, rails or share registers, and must not
+    // publish a host policy worker capability.
+    if rdif_cpufreq::native::cpu_dvfs_driver_reserved() {
+        info!(
+            "cpufreq: CPU DVFS control group is reserved for the delegated native owner; skipping \
+             probe, clock/rail writes and host driver registration"
+        );
+        return Ok(());
+    }
     // Several CPU nodes match this driver; only the first invocation reclocks.
     if APPLIED.swap(true, Ordering::AcqRel) {
         return Ok(());

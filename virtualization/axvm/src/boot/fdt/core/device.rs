@@ -264,7 +264,7 @@ mod tests {
         let mut cfg = axvmconfig::GuestConfig::default();
         cfg.base.phys_cpu_ids = Some(std::vec![0]);
         let bytes =
-            super::super::create::create_guest_fdt(&fdt, &selected, &cfg, &[], false).unwrap();
+            super::super::create::create_guest_fdt(&fdt, &selected, &cfg, &[], None).unwrap();
         let guest = Fdt::from_bytes(&bytes).unwrap();
         let state = guest.get_by_path("/regulator/regulator-state-mem").unwrap();
         assert_eq!(
@@ -298,8 +298,8 @@ mod tests {
         let excluded = ["/regulator/regulator-state-mem".into()];
         let selected =
             find_all_passthrough_devices_from_paths(&selectors, &excluded, &fdt).unwrap();
-        let bytes = super::super::create::create_guest_fdt(&fdt, &selected, &cfg, &excluded, false)
-            .unwrap();
+        let bytes =
+            super::super::create::create_guest_fdt(&fdt, &selected, &cfg, &excluded, None).unwrap();
         let guest = Fdt::from_bytes(&bytes).unwrap();
         assert!(guest.get_by_path_id("/regulator").is_some());
         assert!(guest.get_by_path_id(&excluded[0]).is_none());
@@ -342,7 +342,7 @@ mod tests {
         let mut cfg = axvmconfig::GuestConfig::default();
         cfg.base.phys_cpu_ids = Some(std::vec![0]);
         let bytes =
-            super::super::create::create_guest_fdt(&fdt, &selected, &cfg, &[], false).unwrap();
+            super::super::create::create_guest_fdt(&fdt, &selected, &cfg, &[], None).unwrap();
         let guest = Fdt::from_bytes(&bytes).unwrap();
         assert!(guest.get_by_path_id("/fabric/iommu").is_some());
         assert!(guest.get_by_path_id("/fabric/unrelated").is_none());

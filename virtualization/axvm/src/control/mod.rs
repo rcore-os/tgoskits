@@ -230,6 +230,9 @@ pub(crate) fn run(
         Err(error) => {
             // The owner and reservation remain available for a retrying destroy.
             // In particular, failed device teardown cannot release live backing.
+            // Native power authority, however, is only valid for an installed
+            // instance and must roll back when preparation fails.
+            exit.release_native_power_lease();
             owner.record_failure(error.clone());
             owner.current_operation = None;
             owner.publish();

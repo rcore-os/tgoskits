@@ -46,9 +46,10 @@ mod protocol;
 mod shmem;
 mod transport;
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 
 use ax_sync::RawSpinLock;
+use tock_registers::interfaces::{Readable, Writeable};
 pub use transport::{Smc, Transport};
 
 type Data<T> = Arc<RawSpinLock<ScmiData<T>>>;
@@ -143,6 +144,56 @@ impl Scmi<Smc> {
         let high = data.shmem.read_payload_u32(8)? as u64;
         data.shmem.reset();
         Ok(low | (high << 32))
+    }
+
+    /// Executes one bounded SCMI transaction using the host agent's existing
+    /// physical shared memory and serialization lock. The returned bytes are
+    /// the response payload beginning with the four-byte SCMI status word.
+    pub fn transact_raw(
+        &self,
+        header: u32,
+        payload: &[u8],
+        max_response_bytes: usize,
+    ) -> Result<Vec<u8>, ScmiError> {
+        const MAX_REQUEST_BYTES: usize = 128;
+        const MAX_RESPONSE_BYTES: usize = 128;
+        if payload.len() > MAX_REQUEST_BYTES || max_response_bytes > MAX_RESPONSE_BYTES {
+            return Err(ScmiError::ProtocolError);
+        }
+        // SAFETY: this is the same exclusive transaction lock used by every
+        // protocol client of this physical SCMI agent.
+        let mut data = unsafe { self.data.lock_raw() };
+        if data.shmem.size < SHMEM_PAYLOAD_OFFSET + payload.len() {
+            return Err(ScmiError::ProtocolError);
+        }
+        data.shmem.reset();
+        data.shmem.header().msg_header.set(header);
+        data.shmem.header().length.set((payload.len() + 4) as u32);
+        if !payload.is_empty() {
+            data.shmem.write_payload(payload)?;
+        }
+        data.transport.call_sync();
+        let length = data.shmem.header().length.get() as usize;
+        if length < 8 || length > data.shmem.size {
+            data.shmem.reset();
+            return Err(ScmiError::ProtocolError);
+        }
+        let response_payload_len = length - 4;
+        let response_data_len = response_payload_len - 4;
+        if response_data_len > max_response_bytes {
+            data.shmem.reset();
+            return Err(ScmiError::ProtocolError);
+        }
+        let status = data.shmem.read_payload_u32(0)?;
+        let mut response = Vec::with_capacity(response_payload_len);
+        response.extend_from_slice(&status.to_le_bytes());
+        if response_data_len > 0 {
+            let mut data_bytes = alloc::vec![0u8; response_data_len];
+            data.shmem.read_payload(&mut data_bytes, 4)?;
+            response.extend_from_slice(&data_bytes);
+        }
+        data.shmem.reset();
+        Ok(response)
     }
 
     /// Set a clock rate by writing directly to shared memory (bypasses Xfer).

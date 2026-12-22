@@ -1,0 +1,270 @@
+//! Owned AArch64 firmware-call routing for non-PSCI SMCs.
+//!
+//! The trap layer never forwards an SMC to EL3. It returns an owned exit and
+//! this task-context router obtains the run's sealed `FirmwareCallPort`
+//! service. Host SCMI transactions use the bounded private-shmem proxy;
+//! explicitly delegated native owners forward only their exact manifest
+//! doorbell while the matching host-wide generation lease is live.
+
+use std::{format, sync::Arc, vec::Vec};
+
+use axdevice::{ServiceCardinality, ServiceKey};
+use axdevice_base::DeviceError;
+
+use super::policy::smc_call;
+use crate::{
+    guest_firmware::{
+        FirmwareCallOutcome, FirmwareCallPort, ScmiGuestState, smccc_query, valid_native_smc_args,
+    },
+    native_power::{owns_firmware_channel, owns_native_power_generation},
+    services::RunServices,
+};
+
+pub(crate) struct FirmwareCallServiceKey;
+
+impl ServiceKey for FirmwareCallServiceKey {
+    type Service = dyn FirmwareCallPort;
+    const NAME: &'static str = "aarch64-firmware-call";
+    const CARDINALITY: ServiceCardinality = ServiceCardinality::Single;
+}
+
+#[derive(Debug)]
+pub(crate) struct FirmwareCallExit {
+    pub(crate) function_id: u64,
+    pub(crate) args: [u64; 8],
+}
+
+pub(crate) fn handle(
+    services: &RunServices,
+    vcpu_id: usize,
+    exit: FirmwareCallExit,
+) -> crate::AxVmResult<[u64; 4]> {
+    let function_id = exit.function_id;
+    if let Some(values) = smccc_query(function_id, exit.args) {
+        return Ok(values);
+    }
+
+    let Ok(port) = services
+        .devices()
+        .services()
+        .require::<FirmwareCallServiceKey>()
+    else {
+        return Ok(FirmwareCallOutcome::NotSupported.into_registers());
+    };
+    Ok(port
+        .call(services.run_id(), vcpu_id, function_id, exit.args)
+        .into_registers())
+}
+
+/// Exact native firmware channel route held by the exclusive owner's run.
+pub(crate) struct NativeFirmwarePort {
+    channel: rdif_cpufreq::native::NativeFirmwareChannel,
+}
+
+impl NativeFirmwarePort {
+    pub(crate) const fn new(channel: rdif_cpufreq::native::NativeFirmwareChannel) -> Self {
+        Self { channel }
+    }
+}
+
+impl FirmwareCallPort for NativeFirmwarePort {
+    fn call(
+        &self,
+        run: crate::RunId,
+        _vcpu_id: usize,
+        function_id: u64,
+        args: [u64; 8],
+    ) -> FirmwareCallOutcome {
+        if function_id != self.channel.function_id {
+            return FirmwareCallOutcome::NotSupported;
+        }
+        let key = run.vm();
+        if !owns_native_power_generation(key.vm_id(), key.generation())
+            || !owns_firmware_channel(key.vm_id(), key.generation(), function_id)
+        {
+            return FirmwareCallOutcome::Denied;
+        }
+        if !valid_native_smc_args(&self.channel, function_id, args) {
+            return FirmwareCallOutcome::Denied;
+        }
+        // SAFETY: the exact SMC doorbell belongs to the live generation-bound
+        // native grant, the shared-memory argument is bounded to that channel,
+        // and the guest is descheduled on this CPU. SCMI uses x0..x3.
+        let result = unsafe { smc_call(function_id, args[1], args[2], args[3]) };
+        FirmwareCallOutcome::Return([result.0, result.1, result.2, result.3])
+    }
+}
+
+/// SCMI shared-memory window model used only when the host owns the firmware
+/// channel. The guest sees a private emulated window at the firmware GPA; no
+/// physical identity mapping covers the real shared memory.
+pub(crate) struct ScmiGuestModel {
+    channel: rdif_cpufreq::native::NativeFirmwareChannel,
+    allowed_clock_ids: Vec<u32>,
+    proxy: Arc<dyn rdif_cpufreq::native::ScmiProxy>,
+    vm_id: usize,
+}
+
+impl ScmiGuestModel {
+    pub(crate) fn new(
+        channel: rdif_cpufreq::native::NativeFirmwareChannel,
+        allowed_clock_ids: Vec<u32>,
+        proxy: Arc<dyn rdif_cpufreq::native::ScmiProxy>,
+        vm_id: usize,
+    ) -> Self {
+        Self {
+            channel,
+            allowed_clock_ids,
+            proxy,
+            vm_id,
+        }
+    }
+}
+
+impl axdevice::DeviceModel for ScmiGuestModel {
+    fn requirements(&self) -> axdevice::DeviceManagerResult<axdevice::DeviceRequirements> {
+        let slot = axdevice::ResourceSlot::new("scmi-shmem")?;
+        axdevice::DeviceRequirements::new().with_mmio(
+            slot,
+            self.channel.shmem.length,
+            1,
+            axdevice::ResourceRequest::Fixed(self.channel.shmem.base),
+        )
+    }
+
+    fn firmware(&self) -> axdevice::DeviceFirmwareSpec {
+        axdevice::DeviceFirmwareSpec::None
+    }
+
+    fn build(
+        &self,
+        context: &mut axdevice::DeviceBuildContext<'_>,
+    ) -> axdevice::DeviceManagerResult<axdevice::DeviceBundle> {
+        let slot = axdevice::ResourceSlot::new("scmi-shmem")?;
+        let (base, length) = context.mmio(&slot)?;
+        if base != self.channel.shmem.base || length != self.channel.shmem.length {
+            return Err(axdevice::DeviceManagerError::InvalidConfig {
+                operation: "build guest SCMI shared-memory window",
+                detail: format!(
+                    "planned range {base:#x}+{length:#x} differs from firmware channel {:#x}+{:#x}",
+                    self.channel.shmem.base, self.channel.shmem.length
+                ),
+            });
+        }
+        let state = Arc::new(ScmiGuestState::new(
+            self.vm_id,
+            self.channel.clone(),
+            self.proxy.clone(),
+            self.allowed_clock_ids.clone(),
+        ));
+        let device = Arc::new(ScmiGuestShmemDevice {
+            base: self.channel.shmem.base,
+            length: self.channel.shmem.length,
+            state: state.clone(),
+            resources: vec![axdevice_base::Resource::MmioRange {
+                base: self.channel.shmem.base,
+                size: self.channel.shmem.length,
+            }]
+            .into_boxed_slice(),
+        });
+        let service: Arc<dyn FirmwareCallPort> = state;
+        let mut bundle = axdevice::DeviceBundle::new();
+        bundle.add_device(device);
+        bundle.provide_service::<FirmwareCallServiceKey>(service)?;
+        Ok(bundle)
+    }
+}
+
+struct ScmiGuestShmemDevice {
+    base: u64,
+    length: u64,
+    state: Arc<ScmiGuestState>,
+    resources: Box<[axdevice_base::Resource]>,
+}
+
+impl axdevice_base::Device for ScmiGuestShmemDevice {
+    fn name(&self) -> &str {
+        "scmi-guest-shmem"
+    }
+
+    fn resources(&self) -> &[axdevice_base::Resource] {
+        &self.resources
+    }
+
+    fn read(
+        &self,
+        access: &axdevice_base::DeviceAccess,
+        _context: &mut dyn axdevice_base::DeviceContext,
+    ) -> Result<u64, DeviceError> {
+        let offset = self.checked_offset(access)?;
+        self.state.read(offset, access.width().size())
+    }
+
+    fn write(
+        &self,
+        access: &axdevice_base::DeviceAccess,
+        value: u64,
+        _context: &mut dyn axdevice_base::DeviceContext,
+    ) -> Result<(), DeviceError> {
+        let offset = self.checked_offset(access)?;
+        self.state.write(offset, access.width().size(), value)
+    }
+}
+
+impl ScmiGuestShmemDevice {
+    fn checked_offset(&self, access: &axdevice_base::DeviceAccess) -> Result<usize, DeviceError> {
+        if access.bus() != axdevice_base::BusKind::Mmio {
+            return Err(DeviceError::OutOfRange {
+                addr: access.address(),
+            });
+        }
+        let offset = access
+            .address()
+            .checked_sub(self.base)
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or(DeviceError::OutOfRange {
+                addr: access.address(),
+            })?;
+        let width = access.width().size();
+        if offset + width > self.length as usize || offset % width != 0 {
+            return Err(DeviceError::InvalidInput {
+                operation: "access guest SCMI shared memory",
+                detail: format!("invalid access at window offset {offset:#x} width {width}"),
+            });
+        }
+        Ok(offset)
+    }
+}
+
+/// Native owner service-only model: installs the exact-channel firmware port
+/// without creating any additional MMIO device.
+pub(crate) struct NativeFirmwarePortModel {
+    channel: rdif_cpufreq::native::NativeFirmwareChannel,
+}
+
+impl NativeFirmwarePortModel {
+    pub(crate) const fn new(channel: rdif_cpufreq::native::NativeFirmwareChannel) -> Self {
+        Self { channel }
+    }
+}
+
+impl axdevice::DeviceModel for NativeFirmwarePortModel {
+    fn requirements(&self) -> axdevice::DeviceManagerResult<axdevice::DeviceRequirements> {
+        Ok(axdevice::DeviceRequirements::new())
+    }
+
+    fn firmware(&self) -> axdevice::DeviceFirmwareSpec {
+        axdevice::DeviceFirmwareSpec::None
+    }
+
+    fn build(
+        &self,
+        _context: &mut axdevice::DeviceBuildContext<'_>,
+    ) -> axdevice::DeviceManagerResult<axdevice::DeviceBundle> {
+        let service: Arc<dyn FirmwareCallPort> =
+            Arc::new(NativeFirmwarePort::new(self.channel.clone()));
+        let mut bundle = axdevice::DeviceBundle::new();
+        bundle.provide_service::<FirmwareCallServiceKey>(service)?;
+        Ok(bundle)
+    }
+}

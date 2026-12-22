@@ -143,6 +143,8 @@ fn is_psci_code(code: HyperCallCode) -> bool {
 pub(crate) const PSCI_RET_SUCCESS: usize = 0;
 const PSCI_VERSION_0_2: usize = 0x0000_0002;
 const ARM_SMCCC_VERSION_FUNC_ID: u64 = 0x8000_0000;
+const ARM_SMCCC_ARCH_FEATURES_FUNC_ID: u64 = 0x8000_0001;
+const ARM_SMCCC_VERSION_1_2: usize = 0x0001_0002;
 pub(crate) const PSCI_RET_NOT_SUPPORTED: usize = usize::MAX;
 pub(crate) const PSCI_RET_INVALID_PARAMETERS: usize = (-2isize) as usize;
 pub(crate) const PSCI_RET_DENIED: usize = (-3isize) as usize;
@@ -319,6 +321,12 @@ pub(crate) fn handle(
     _services: &RunServices,
     _vcpu_id: usize,
 ) -> AxVmResult<HyperCallOutcome> {
+    if abi == HyperCallAbi::AArch64 && raw_code == ARM_SMCCC_VERSION_FUNC_ID {
+        return Ok(HyperCallOutcome::Return(ARM_SMCCC_VERSION_1_2));
+    }
+    if abi == HyperCallAbi::AArch64 && raw_code == ARM_SMCCC_ARCH_FEATURES_FUNC_ID {
+        return Ok(HyperCallOutcome::Return(PSCI_RET_NOT_SUPPORTED));
+    }
     let code = match decode_hypercall_code(raw_code, abi) {
         Ok(code) => code,
         Err(_) => {

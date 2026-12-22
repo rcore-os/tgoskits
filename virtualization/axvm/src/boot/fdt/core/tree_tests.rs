@@ -646,3 +646,46 @@ fn tree_clones_missing_guest_cpu_nodes_with_fresh_phandles() {
         phandle_of(&guest, "/cpus/cpu@2")
     );
 }
+
+#[test]
+fn inherited_ro_rewrite_handles_token_boundaries_and_argument_values() {
+    let cases = [
+        (
+            "ro root=/dev/vda console=ttyS0",
+            "rw root=/dev/vda console=ttyS0",
+        ),
+        (
+            "root=/dev/vda console=ttyS0 ro",
+            "root=/dev/vda console=ttyS0 rw",
+        ),
+        (
+            "root=/dev/ro rodata=off foo=ro rw console=ttyS0",
+            "root=/dev/ro rodata=off foo=ro rw console=ttyS0",
+        ),
+        (
+            "root=/dev/vda ro -- console ro rw",
+            "root=/dev/vda rw -- console ro rw",
+        ),
+        ("ro", "rw"),
+    ];
+    for (input, expected) in cases {
+        let mut tree = FdtTree::from_bytes(&sample_dtb()).unwrap();
+        let chosen = tree.ensure_path("/chosen").unwrap();
+        tree.set_property(chosen, prop_str("bootargs", input))
+            .unwrap();
+        tree.patch_chosen(None, None).unwrap();
+        let bytes = tree.finish();
+        let reparsed = Fdt::from_bytes(&bytes).unwrap();
+        let actual = reparsed
+            .get_by_path("/chosen")
+            .unwrap()
+            .as_node()
+            .get_property("bootargs")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected = super::tree::sanitize_bootargs(expected);
+        assert_eq!(actual, expected, "input={input}");
+    }
+}

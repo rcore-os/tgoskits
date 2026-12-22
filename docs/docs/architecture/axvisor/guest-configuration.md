@@ -94,23 +94,23 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 
 #### CPU 调频
 
-AxVisor 自动决定是否向客户机提供原生 CPU 调频能力，无需在 TOML 中指定归属。
-宿主编入调频驱动或已注册调频设备时，派生设备树会移除 CPU 调频绑定，客户机仍可正常启动。
-宿主驱动初始化失败时也不会自动交出控制权。
+物理 CPU 调频控制权与客户机是否暴露调频接口分离。默认由宿主持有全部物理 CPU DVFS 控制资源；只有可信宿主启动参数显式委托时，才允许唯一一个 immutable builtin VM 作为 native owner。配置中不提供 per-VM owner 或自动推断字段，编译哪些驱动、驱动是否 probe 成功、是否存在 OPP、是否使用 `phys_cpu_sets` 或设备选择器都不改变归属。
 
-宿主未启用调频时，`guest_type = "passthrough"` 且采用根基线直通的客户机（`passthrough`
-列表为空或包含 `/`）使用宿主派生的 DTB、通过 `phys_cpu_ids` 直接绑定物理 CPU，且所选 CPU
-有原生 OPP 绑定时，自动保留调频能力。
-显式指定 `phys_cpu_sets`、提供独立 DTB 或使用不含 `/` 的显式设备选择器的客户机不参与此分配；
-显式选择器路径保持剥离 CPU 调频绑定，避免隐式扩大时钟、供电等 provider 的直通范围。
+宿主启动参数只接受一个显式入口：
 
-原生调频自动归属和唯一实例约束只适用于宿主派生 DTB 的上述路径。显式提供 `dtb_path`
-的客户机不参与该判定；如果自带 DTB 保留 CPU OPP、时钟或供电绑定，调用者需自行确保
-不与其他调频使用者冲突。
+```text
+axvisor.native_cpu_dvfs_owner=<builtin VM id>
+```
 
-同一时间只允许一个实例占用原生调频权限。若第二个实例也符合条件，创建时会报告资源冲突。
-停止实例不会释放权限，销毁实例后才能重新分配。调频会影响同一物理频域的宿主和其他客户机，
-应仅将相关硬件直通给可信客户机。
+省略表示宿主保留控制权。参数重复、值为零/非数字、超出范围、指向不存在的 builtin 配置，或需要交接但平台无法证明安全时，都会明确失败，不会自动切换为其他模式；`axvisor.vm_start` 的语义不变。
+
+- **宿主模式**：宿主 CPUFreq 驱动、thermal/DSU 限制、单策略 worker 和 `cpufreq.default_governor=<ondemand|performance>` 继续正常工作；可用 `cpufreq.fixed_frequency_hz=<hz>` 固定 OPP（受 thermal/DSU 约束并记录实际确认频率）。普通客户机不获得原生 CPU power control；需要调频接口的客户机使用 `virtual-cpufreq`（宿主归一化性能 hint），不能直接写物理 clock/PMIC/SCMI CPU 通道。
+- **Native 模式**：仅启动参数授权的 builtin VM 可申请整组控制资源。要求 passthrough 地址空间、宿主派生固件（显式 `dtb_path` 无法核对物理 provider 对应关系而拒绝）、`phys_cpu_ids` 与实际 vCPU/pCPU 一一对应、客户机 CPU `reg` 与物理 CPU 身份一致、覆盖所暴露物理频域的全部 CPU，并通过现有 `exclusive_vcpus` / `VcpuPlacement` 取得独占 CPU 租约；不把 `phys_cpu_sets` 当成授权依据，也不另建 CPU allocator。显式设备选择器可用，但必须明确覆盖全部资源依赖，缺失时报告缺少的 provider，不会偷偷扩大直通范围。
+- **互斥与错误**：native 授权与 `virtual-cpufreq` 互斥；资源委托后，其他 VM 的 `virtual-cpufreq`、Host governor/fixed 写接口和 guest hint 写入口返回 typed ownership conflict/unavailable。native 请求不满足条件时返回 `InvalidConfig`/`ResourceConflict`/`Unsupported`，不会静默剥离后继续。
+- **资源清单**：平台适配层从可信宿主固件和 typed driver capability 发布不可变 `NativePowerResources`，包括频域/CPU/OPP、exact phandle+specifier provider、SMC function ID 与 shmem、mutable MMIO、clock/rail/DSU/PMIC/PVTM/NVMEM/thermal 依赖。AxVM 通用层不包含 RK3588 compatible、寄存器地址或固定 clock ID。未知 provider、无法安全划分的 SCMI agent/channel、缺少独立通道或 Host 必须资源无法释放时 fail-closed 为 `Unsupported`。
+- **SCMI 与共享 provider**：宿主模式保留单个宿主 SCMI agent/锁，客户机只看到每 VM 私有 shmem 窗口；doorbell SMC 经 runtime 的 `FirmwareCallPort` 做有界 header/length/token/protocol/resource 校验与协议白名单，仅代理 BASE discovery 与已分配外设的 Clock 查询/安全配置，CPU/DSU/host-owned clock/rail 及未知/vendor 请求拒绝。真实 SCMI shmem、CPU 专用 GRF、PMIC bus 等 mutable provider 的完整 MMIO 范围从 passthrough stage-2 打洞，未知 mutable provider 拒绝构建。只有独占 native owner 的精确 SMC doorbell 与授权通道可按当前 generation lease 转发，其他 VM 无真实 shmem 映射。
+- **生命周期**：宿主级唯一 owner 与 generation lease 跨所有 `VmManager` 生效；准备/创建/装配/spawn 失败原子回滚，lease 在 Ready/Running/Paused/Stopped 保持，销毁先停止 vCPU、排空固件/设备调用、撤销 generation、unmap shmem/MMIO 后释放。销毁后静态策略仍为 `DelegatedTo`，只能由原授权 builtin 以新 generation 重建，旧 generation 调用被拒；不会自动恢复 Host，运行时切回 Host 需重启且不带委托参数。
+- **平台现状**：RK3588 的单一 SCMI agent 同时服务宿主外设，且整组 8 核与控制组全覆盖，无法满足当前独占 CPU 分区和独立通道要求，因此显式授权时返回明确 `Unsupported` 并继续由 Host 管理；性能对照使用上述 Host 固定 OPP 方案，不报告 native 成功。
 
 ### 3.2 `kernel`
 
@@ -135,7 +135,7 @@ AxVisor 自动决定是否向客户机提供原生 CPU 调频能力，无需在 
 
 配置不直接授予宿主地址。来源默认 `allocated`，位置默认 `fixed`；常见区域只需指定 `gpa` 和 `size`，普通 RAM 默认可读、可写、可执行。
 
-生成客户机设备树时，AxVisor 保留 `[kernel].cmdline` 中显式指定的根分区挂载模式（`ro` 或 `rw`）。省略 `cmdline` 并沿用设备树中已有的 `/chosen/bootargs` 时，仍按原有规则将 `ro` 改为 `rw`。
+生成客户机设备树时，AxVisor 保留 `[kernel].cmdline` 中显式指定的根分区挂载模式（`ro` 或 `rw`），不因继承 bootargs 的规则改写。省略 `cmdline` 并沿用设备树中已有的 `/chosen/bootargs` 时，只把 `--` 之前的独立 `ro` token 改成 `rw`：首尾 token 都正确处理，`root=/dev/ro`、`rodata=off`、参数值中的子串以及 `--` 之后的客户机参数内容保持不变。
 
 ```toml
 [kernel]

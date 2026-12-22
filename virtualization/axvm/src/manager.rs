@@ -154,6 +154,7 @@ use crate::{
         task::{SchedulePolicy, SwitchReason, ThreadExtension, ThreadExtensionOps, ThreadId},
     },
     identity::VcpuInstance,
+    native_power::{NativePowerLease, NativePowerReservation, promote_reservation},
     operation::OperationCompletion,
     runtime::{
         hvc::{GuestReply, GuestRequest},
@@ -180,6 +181,9 @@ pub struct VmCreatePlan {
     pub vcpu_schedule_policy: crate::SchedulePolicy,
     /// Host adapter for the optional `qemu,virtual-cpufreq` device.
     pub cpu_freq_backend: Option<Arc<dyn GuestCpuFreqBackend>>,
+    /// Provisional host-wide native power reservation held until this create
+    /// transaction commits or rolls back.
+    pub native_power_reservation: Option<NativePowerReservation>,
 }
 
 /// Owned observation of the static VM configuration.
@@ -591,7 +595,7 @@ struct RegistryState {
 struct Instance {
     key: VmKey,
     shared: Arc<ControlShared>,
-    guest_owns_cpu_dvfs: bool,
+    native_power_lease: Option<NativePowerLease>,
 }
 
 /// AxVM-owned registry and control plane for one hypervisor instance.
@@ -660,8 +664,9 @@ impl VmManager {
     /// ownership is already reserved, the create entry is closed, the instance
     /// generation is exhausted, or the control task cannot be spawned.
     /// Failures during resource initialization are reported by the operation.
-    pub fn create(&self, plan: VmCreatePlan) -> AxVmResult<VmOperation<VmHandle>> {
-        let (shared, operation, completion) = self.reserve_instance(&plan.config)?;
+    pub fn create(&self, mut plan: VmCreatePlan) -> AxVmResult<VmOperation<VmHandle>> {
+        let reservation = plan.native_power_reservation.take();
+        let (shared, operation, completion) = self.reserve_instance(&plan.config, reservation)?;
         if let Err(error) = Self::spawn_control_task(&shared, plan, completion) {
             // The reservation never produced a control task. Publish the
             // explicit creation failure: close the exact command entry, reject
@@ -680,13 +685,18 @@ impl VmManager {
     fn reserve_instance(
         &self,
         config: &AxVMConfig,
+        reservation: Option<NativePowerReservation>,
     ) -> AxVmResult<(
         Arc<ControlShared>,
         VmOperation<VmHandle>,
         OperationCompletion<VmHandle>,
     )> {
         let vm_id = config.id();
-        let guest_owns_cpu_dvfs = config.cpu_dvfs == crate::config::CpuDvfs::Guest;
+        if config.native_power_grant().is_some() != reservation.is_some() {
+            return Err(AxVmError::invalid_config(
+                "native CPU DVFS grant and host reservation must be supplied together",
+            ));
+        }
 
         let mut registry = self.registry.lock_unpoisoned();
         if registry.closed {
@@ -702,17 +712,6 @@ impl VmManager {
                 std::format!("VM {vm_id} is already registered"),
             ));
         }
-        if guest_owns_cpu_dvfs
-            && let Some((&owner, _)) = registry
-                .entries
-                .iter()
-                .find(|(_, instance)| instance.guest_owns_cpu_dvfs)
-        {
-            return Err(AxVmError::resource_conflict(
-                "native CPU DVFS",
-                format_args!("VM[{vm_id}] requested guest ownership; VM[{owner}] already owns it"),
-            ));
-        }
         // The atomic only allocates a unique number; registry publication
         // establishes visibility of the corresponding instance state.
         let generation = VM_INSTANCE_GENERATION
@@ -726,8 +725,9 @@ impl VmManager {
                 )
             })?
             + 1;
-        registry.generations.insert(vm_id, generation);
         let key = VmKey::new(vm_id, generation);
+        let native_power_lease = promote_reservation(reservation, key)?;
+        registry.generations.insert(vm_id, generation);
         let exit = Arc::new(ControlExit::new(
             key,
             Arc::downgrade(&self.registry),
@@ -740,7 +740,7 @@ impl VmManager {
             Instance {
                 key,
                 shared: shared.clone(),
-                guest_owns_cpu_dvfs,
+                native_power_lease,
             },
         );
         Ok((shared, operation, completion))
@@ -1436,7 +1436,24 @@ impl ControlExit {
     }
 
     pub(crate) fn record_creation_failure(&self, error: AxVmError) {
+        self.release_native_power_lease();
         self.finalize(Err(error));
+    }
+
+    /// Releases a provisional/promoted host-wide native power lease when the
+    /// creation transaction failed before a VM became runnable.
+    pub(crate) fn release_native_power_lease(&self) {
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        let mut registry = registry.lock_unpoisoned();
+        if let Some(instance) = registry.entries.get_mut(&self.key.vm_id())
+            && instance.key == self.key
+        {
+            let lease = instance.native_power_lease.take();
+            drop(registry);
+            drop(lease);
+        }
     }
 
     /// Finalizes the exit when the control task could not be staged.
@@ -1555,7 +1572,7 @@ mod tests {
             Instance {
                 key,
                 shared: shared.clone(),
-                guest_owns_cpu_dvfs: false,
+                native_power_lease: None,
             },
         );
         (registry, shared, exit)
@@ -1797,39 +1814,143 @@ mod tests {
         assert!(!registry.lock_unpoisoned().entries.contains_key(&7));
     }
 
+    fn native_power_manifest() -> rdif_cpufreq::native::NativePowerResources {
+        use rdif_cpufreq::native::*;
+        let reference = NativeProviderRef::new("clocks", 10, vec![1]);
+        NativePowerResources {
+            domains: vec![NativeDomainResource {
+                id: rdif_cpufreq::DomainId::new(0),
+                hardware_cpu_ids: vec![0],
+                opp_frequencies_hz: vec![1_000_000_000, 2_000_000_000],
+                provider_refs: vec![reference.clone()],
+            }],
+            cpus: vec![NativeCpuResource {
+                hardware_id: 0,
+                domain_index: 0,
+                provider_refs: vec![reference],
+                opp_frequencies_hz: vec![1_000_000_000, 2_000_000_000],
+            }],
+            providers: vec![NativeProviderResource {
+                phandle: 10,
+                path: "/scmi/protocol@14".into(),
+                mutable: true,
+                mmio: vec![],
+                specifiers: vec![vec![1]],
+                firmware_channel: Some(0),
+            }],
+            firmware_channels: vec![NativeFirmwareChannel {
+                node_path: "/scmi".into(),
+                compatible: "arm,scmi-smc".into(),
+                function_id: 0x8200_0010,
+                shmem: NativeMmioRange::new(0x1000, 0x100),
+            }],
+            read_only_refs: vec![],
+            thermal_refs: vec![],
+            unsupported: None,
+        }
+    }
+
+    fn native_config(id: usize) -> AxVMConfig {
+        use crate::config::PhysCpuList;
+        AxVMConfig::new(crate::config::AxVMConfigParams {
+            id,
+            phys_cpu_ls: PhysCpuList::new(1, Some(vec![0]), Some(vec![1]))
+                .with_exclusive_vcpus(vec![0]),
+            address_space_policy: crate::config::AddressSpacePolicy::Passthrough,
+            ..Default::default()
+        })
+    }
+
+    fn native_guest(id: usize) -> axvmconfig::GuestConfig {
+        let mut guest = axvmconfig::GuestConfig::default();
+        guest.base.id = id;
+        guest.base.guest_type = axvmconfig::GuestType::Passthrough;
+        guest.base.cpu_num = 1;
+        guest.base.phys_cpu_ids = Some(vec![0]);
+        guest
+    }
+
     #[test]
     fn native_cpu_dvfs_stays_exclusive_until_owner_exit() {
+        let _guard = crate::native_power::test_serial_guard();
+        use rdif_cpufreq::native::{
+            NativePowerOwner, install_host_policy, publish_native_power_resources,
+            reset_host_state_for_test,
+        };
+        reset_host_state_for_test();
+        install_host_policy(NativePowerOwner::DelegatedTo { builtin_vm_id: 8 }).unwrap();
+        publish_native_power_resources(native_power_manifest()).unwrap();
+
         // VM 7 does not request DVFS and can coexist with either owner.
         let (registry, ..) = scenario();
         let manager = VmManager {
             registry,
             lifecycle: Arc::new(LifecycleEvents::default()),
         };
-        let mut first = AxVMConfig::default_for_test(8, "first");
-        let mut second = AxVMConfig::default_for_test(9, "second");
-        first.cpu_dvfs = crate::config::CpuDvfs::Guest;
-        second.cpu_dvfs = crate::config::CpuDvfs::Guest;
-
-        let (owner, ..) = manager.reserve_instance(&first).unwrap();
-        let assert_conflict = || {
-            assert!(matches!(
-                manager.reserve_instance(&second),
-                Err(AxVmError::ResourceConflict {
-                    resource: "native CPU DVFS",
-                    ..
-                })
-            ));
-        };
-        assert_conflict();
+        let first_guest = native_guest(8);
+        let mut first = native_config(8);
+        let first_plan = crate::native_power::plan_for_vm(true, &first, &first_guest).unwrap();
+        first.set_native_power_grant(first_plan.grant);
+        let (owner, ..) = manager
+            .reserve_instance(&first, first_plan.reservation)
+            .unwrap();
+        let key = owner.key();
+        assert!(crate::native_power::owns_native_power_generation(
+            key.vm_id(),
+            key.generation()
+        ));
+        assert!(crate::native_power::owns_firmware_channel(
+            key.vm_id(),
+            key.generation(),
+            0x8200_0010
+        ));
+        assert!(matches!(
+            crate::native_power::plan_for_vm(true, &native_config(8), &native_guest(8)),
+            Err(AxVmError::ResourceConflict { .. })
+        ));
+        let other = crate::native_power::plan_for_vm(true, &native_config(9), &native_guest(9));
+        assert!(other.unwrap().grant.is_none());
         owner.publish(observation(&owner, VmStatus::Stopped, None), Vec::new());
-        assert_conflict();
+        assert!(matches!(
+            crate::native_power::plan_for_vm(true, &native_config(8), &native_guest(8)),
+            Err(AxVmError::ResourceConflict { .. })
+        ));
         owner.close_for_destroy(&owner.exit);
+        let (stale_guest, stale_config) = (native_guest(8), native_config(8));
         owner.exit.on_task_exit();
-        let (next, ..) = manager.reserve_instance(&second).unwrap();
+        assert!(!crate::native_power::owns_native_power_generation(
+            key.vm_id(),
+            key.generation()
+        ));
+        let next_plan =
+            crate::native_power::plan_for_vm(true, &stale_config, &stale_guest).unwrap();
+        let mut next = stale_config;
+        next.set_native_power_grant(next_plan.grant);
+        let (next_owner, ..) = manager
+            .reserve_instance(&next, next_plan.reservation)
+            .unwrap();
+        let next_key = next_owner.key();
+        assert_ne!(next_key.generation(), key.generation());
+        assert!(crate::native_power::owns_native_power_generation(
+            next_key.vm_id(),
+            next_key.generation()
+        ));
+        assert!(!crate::native_power::owns_native_power_generation(
+            key.vm_id(),
+            key.generation()
+        ));
 
         // A failed control task launch must also release the reservation.
-        next.fail_creation(&staging_failure());
-        assert!(manager.reserve_instance(&first).is_ok());
+        next_owner.fail_creation(&staging_failure());
+        let mut again = native_config(8);
+        let again_plan = crate::native_power::plan_for_vm(true, &again, &native_guest(8)).unwrap();
+        again.set_native_power_grant(again_plan.grant);
+        assert!(
+            manager
+                .reserve_instance(&again, again_plan.reservation)
+                .is_ok()
+        );
+        reset_host_state_for_test();
     }
 
     /// A join on a reservation that has not staged must wait for the staging
@@ -1883,7 +2004,7 @@ mod tests {
             Instance {
                 key: new_key,
                 shared: new_shared,
-                guest_owns_cpu_dvfs: false,
+                native_power_lease: None,
             },
         );
 

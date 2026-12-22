@@ -127,3 +127,18 @@ cargo test -p axvm --no-default-features --features host-test \
 - RK3568 连续三次启动到达配置的客户机 marker，且没有 host-time jump 或控制台丢失；
 - RK3588/OrangePi-5-Plus 在没有 `clk_ignore_unused` 时启动；
 - `rdif-clk`、`rockchip-soc`、`ax-driver`、`axvm-types` 与 `axvm` 的 formatter 和定向 Clippy 检查。
+
+
+## Native CPU power 与 Firmware-call 边界
+
+CPU 调频资源默认由 Host 持有。平台适配层从可信宿主固件和 typed driver capability 发布不可变 `NativePowerResources` 清单，描述频域/CPU/OPP、精确 phandle+specifier provider、SMC function ID/shmem、mutable MMIO 以及 clock/rail/DSU/PMIC/PVTM/NVMEM/thermal 依赖。宿主 bootargs `axvisor.native_cpu_dvfs_owner=<builtin VM id>` 在 rdrive probe 前固化为唯一静态策略，并以 typed 资源预留给 driver；默认 Host、重复/非法/未知 ID、探测失败或平台无法安全交接都显式拒绝或 fail-closed，不产生自动 grant。
+
+对所有非 native owner 客户机，平台清单中的 mutable provider 完整 MMIO 范围和 SCMI shmem 窗口都从默认 passthrough 身份映射中打洞；显式设备树/直通内存重叠会被拒绝或无法映射。非授权客户机不继承物理 CPU power bindings；宿主 CPU 专用 GRF、PMIC bus、OPP table 等 provider 节点只保留可解析的描述性依赖身份，去除 `reg`、中断、时钟等访问属性，不建立任何 guest 可访问映射。清单结构或范围不可证明安全时拒绝 VM 构建，不回退 raw mapping。
+
+AArch64 SMC trap 不再无条件转发到 EL3，而是返回携带完整参数与来源的 owned `FirmwareCall` exit；PSCI 生命周期与 PSCI/SMCCC 版本/只读探测在虚拟运行时保持规范语义。VM runtime 通过 per-run `FirmwareCallPort` 服务按不可变 grant、当前 generation 与 function ID 路由：
+
+- Host 模式复用 `soc/scmi.rs` 的单一宿主 SCMI agent/锁，为每个客户机提供私有 emulated shmem 窗口；doorbell 请求在互斥快照中校验 header/length/token/protocol/msg/resource，仅允许 BASE discovery 与已分配设备白名单内且非 host-protected 的 Clock 查询/同步配置，再由宿主 agent 的 raw transaction 执行并写回同一私有窗口。BASE 协议属性与协议列表会被改写为代理实际支持的协议面（Base + Clock）；白名单根据最终 guest 固件中不依赖受保护宿主 provider 的设备生成，CPU/DSU、host-owned clock/rail、未知/vendor/通知请求拒绝；Guest 无法修改真实 shmem 或在校验后替换参数。
+- Native owner 只有在精确配置的通道 function ID、当前 live generation lease 均匹配且 SMC 参数只引用该通道 shmem 窗口（其余寄存器为零）时，才可由 runtime 转发该 doorbell；其他 VM 没有真实 shmem 映射，未知/无授权或恶意参数调用返回规范 `NOT_SUPPORTED`/`DENIED` 及正确寄存器/PC。
+- 串口等共享 clock provider 继续复用 `SharedProviderBootstrap` / `SharedMmioDevice` 的 typed Deny/MaskedWrite32 规则；新增 power provider 保护与 SCMI 代理同样通过设备图固定资源 claim、`HostReplacement` 和 stage-2 replacement range 建模，不建立第二套地址或所有权状态。
+
+RK3588 的单一 SCMI 通道同时服务宿主外设，且完整 8 核控制组无法在现有独占 CPU 分区中全部租出；平台清单因此结构性完整但能力标记为 `Unsupported`，显式 native 请求被拒绝并继续由 Host 管理。Host 性能场景使用固定 OPP（`cpufreq.fixed_frequency_hz` 或现有 `set_fixed_frequency` API），不报告 native 成功。

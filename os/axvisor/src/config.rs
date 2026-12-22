@@ -36,12 +36,12 @@ pub(crate) fn prepare_guest_vm(
     raw_cfg: &str,
     backend: Arc<dyn axvm::GuestCpuFreqBackend>,
     ivshmem_registry: &Arc<axvm::IvshmemLinkRegistry>,
+    is_builtin: bool,
 ) -> Result<PreparedGuestVm> {
     let image_provider = AxvisorBootImageProvider;
     let mut vm_create_config =
         GuestConfig::from_toml(raw_cfg).context("parse VM TOML configuration")?;
     let configured_vm_id = vm_create_config.base.id;
-    materialize_guest_cpufreq_tables(&mut vm_create_config, backend.as_ref())?;
 
     if let Some(path) = crate::guest_images::missing_guest_image(&vm_create_config) {
         bail!("guest image `{path}` does not exist");
@@ -55,10 +55,13 @@ pub(crate) fn prepare_guest_vm(
     }
 
     let mut vm_config = build_axvm_config(&vm_create_config, ivshmem_registry)?;
+    // Fix host-level ownership before materializing virtual devices or guest
+    // firmware. The returned reservation stays alive through boot, device and
+    // control-task preparation and rolls back on every error path.
+    let native_plan = axvm::native_power::plan_for_vm(is_builtin, &vm_config, &vm_create_config)?;
+    vm_config.set_native_power_grant(native_plan.grant);
+    materialize_guest_cpufreq_tables(&mut vm_create_config, backend.as_ref())?;
     validate_guest_cpufreq_placement(&vm_config, backend.as_ref())?;
-    if ax_runtime::cpufreq::is_disabled() {
-        vm_config.allow_native_cpu_dvfs();
-    }
     let release_host_filesystem = vm_config_needs_host_filesystem_release(&vm_create_config);
     let prepared_boot = prepare_guest_boot(&mut vm_config, vm_create_config, &image_provider)
         .with_context(|| format!("prepare boot resources for VM[{configured_vm_id}]"))?;
@@ -73,6 +76,7 @@ pub(crate) fn prepare_guest_vm(
             images: alloc::sync::Arc::new(image_provider),
             vcpu_schedule_policy: axvm::SchedulePolicy::default(),
             cpu_freq_backend: Some(backend),
+            native_power_reservation: native_plan.reservation,
         },
         release_host_filesystem,
     })
@@ -196,6 +200,7 @@ pub(crate) fn build_axvm_config(
         reserved_address_ranges: Vec::new(),
         pass_through_ports: Vec::new(),
         guest_profile: cfg.base.guest_type,
+        native_power_grant: None,
         memory_regions: cfg.kernel.memory_regions.clone(),
         boot_policy: GuestBootPolicy::KeepConfigured,
         serial_profile: Some(serial_profile),
@@ -203,6 +208,7 @@ pub(crate) fn build_axvm_config(
         virtual_device_requests: cfg.devices.virtual_device_requests().to_vec(),
         virtual_device_catalog: alloc::sync::Arc::new(virtual_device_catalog),
         ivshmem_link_registry: Some(alloc::sync::Arc::clone(ivshmem_registry)),
+        scmi_allowed_clock_ids: Vec::new(),
     }))
 }
 

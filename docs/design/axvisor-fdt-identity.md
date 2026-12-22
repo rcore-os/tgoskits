@@ -34,14 +34,13 @@ ITS 允许多实例。`its::install_registers()` 先按 profile 路径绑定；�
 
 #### 客户机原生 CPU DVFS
 
-由宿主派生 DTB 且采用根基线直通（`passthrough` 列表为空或包含 `/`）时，只有宿主未启用调频
-且直通客户机通过原生物理 CPU 标识选中了带 OPP 的 CPU，才保留 CPU 时钟、OPP、供电、PVTM、
-NVMEM 和温控绑定。其他情况移除这些属性；显式设备选择器（列表不含 `/`）不会为保留 CPU
-调频绑定而隐式加入未分配的 provider。
-CPU idle-state 和缓存引用始终移除。实例注册时检查原生调频权限互斥，销毁实例后释放。
-该自动投影与互斥登记仅覆盖宿主派生 DTB；显式 `dtb_path` 路径不做自动归属判定，
-自带 DTB 中的原生 CPU 调频绑定由调用方负责避免冲突。
-详见[客户机配置中的 CPU 调频](../docs/architecture/axvisor/guest-configuration.md#cpu-调频)。
+默认宿主持有物理 CPU DVFS 资源；只有宿主可信 bootargs `axvisor.native_cpu_dvfs_owner=<builtin VM id>` 显式授权唯一 immutable builtin VM 时，才为该 VM 解析 native grant。删除所有依据驱动 feature/probe 状态、根选择器、任意 CPU OPP 或显式 `phys_cpu_sets` 的自动推断路径。
+
+native grant 要求 passthrough 地址空间、宿主派生固件、`phys_cpu_ids` 与实际 vCPU/pCPU 一一对应、客户机 CPU `reg` 与物理 CPU 身份一致、覆盖所暴露物理频域全部 CPU，并取得现有 `exclusive_vcpus` / `VcpuPlacement` 独占 CPU 租约；显式 selector 必须覆盖全部 provider 依赖，缺失时报告缺少的依赖，不能隐式扩大直通。`project_cpu_power_dependencies()` 不再接收布尔值，而按已校验 grant 与实际物理域保留授权 CPU 的 OPP、clock、supply、PVTM、NVMEM、thermal 引用，校验全部 phandle/specifier 与传递依赖；非授权 CPU 节点一律剥离物理调频绑定，CPU idle-state 与 cache 引用始终移除。
+
+**宿主派生 DTB 与用户提供 DTB 使用同一最终资源校验和访问控制契约。** 显式 `dtb_path` 无法在 native 模式核对物理 provider 对应关系，申请 native grant 时明确拒绝；任何显式 DTB 若描述物理 CPU power bindings、真实 SCMI channel/doorbell 或与宿主 native power mutable 区间重叠的资源，返回 `InvalidConfig` 或由 stage-2 打洞后的访问控制拒绝，不能通过自带设备树获得物理控制权。生成器输出的 DTB/ACPI 资源引用与 `ResolvedDeviceGraph`、stage-2 映射和设备访问路由一致。
+
+宿主级唯一 owner/generation lease 跨所有 `VmManager` 生效，准备失败原子回滚；停止/重置保留所有权，销毁时先停 vCPU、排空调用、撤销 generation、解除映射并释放，之后仅允许原授权 builtin 以新 generation 重建。complete 资源事实由平台不可变 `NativePowerResources` 清单描述，通用 AxVM 不含平台常量；无法安全交接的平台 fail-closed 为 `Unsupported`。详见[客户机配置中的 CPU 调频](../docs/docs/architecture/axvisor/guest-configuration.md#cpu-调频)。
 
 ### 2.2 失败与验证
 

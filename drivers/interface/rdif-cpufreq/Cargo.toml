@@ -12,3 +12,4 @@ categories = ["embedded", "no-std"]
 [dependencies]
 rdif-base.workspace = true
 thiserror.workspace = true
+spin.workspace = true

@@ -29,16 +29,35 @@ pub(crate) use crate::boot::fdt::device::{
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use crate::{AxVM, GuestPhysAddr};
 use crate::{
-    AxVmResult, VMMemoryRegion, ax_err_type,
-    machine::GuestSerialFdtInterrupt as FdtInterruptEncoding,
+    AxVmError, AxVmResult, VMMemoryRegion, ax_err_type,
+    machine::GuestSerialFdtInterrupt as FdtInterruptEncoding, native_power::NativePowerGrant,
 };
 
+#[cfg(test)]
 pub(crate) fn create_guest_fdt(
     fdt: &Fdt,
     passthrough_device_names: &[String],
     crate_config: &GuestConfig,
     excluded_device_paths: &[String],
-    guest_owns_cpu_dvfs: bool,
+    native_power_grant: Option<&NativePowerGrant>,
+) -> AxVmResult<Vec<u8>> {
+    create_guest_fdt_with_protected_providers(
+        fdt,
+        passthrough_device_names,
+        crate_config,
+        excluded_device_paths,
+        native_power_grant,
+        &[],
+    )
+}
+
+pub(crate) fn create_guest_fdt_with_protected_providers(
+    fdt: &Fdt,
+    passthrough_device_names: &[String],
+    crate_config: &GuestConfig,
+    excluded_device_paths: &[String],
+    native_power_grant: Option<&NativePowerGrant>,
+    protected_power_providers: &[String],
 ) -> AxVmResult<Vec<u8>> {
     let phys_cpu_ids = crate_config
         .base
@@ -60,49 +79,307 @@ pub(crate) fn create_guest_fdt(
         machine_interrupt_providers: &machine_interrupt_providers,
         excluded_device_paths,
     };
+    if let Some(grant) = native_power_grant {
+        let root_baseline = crate_config.devices.passthrough.is_empty()
+            || crate_config
+                .devices
+                .passthrough
+                .iter()
+                .any(|device| device.path == "/");
+        if !root_baseline {
+            let selectors = crate_config
+                .devices
+                .passthrough
+                .iter()
+                .map(|device| device.path.as_str())
+                .collect::<Vec<_>>();
+            for provider in &grant.resources().providers {
+                if !selectors
+                    .iter()
+                    .any(|selector| super::device::selector_includes_path(selector, &provider.path))
+                {
+                    return Err(AxVmError::invalid_config(std::format!(
+                        "native grant explicit selector is missing provider dependency {}                          ({:#x})",
+                        provider.path, provider.phandle
+                    )));
+                }
+            }
+        }
+    }
     let mut guest_tree = FdtTree::clone_filtered(fdt, |node_id, path, node| {
         policy.should_keep(node_id, path, node)
     })?;
-    project_cpu_power_dependencies(&mut guest_tree, guest_owns_cpu_dvfs)?;
+    project_protected_power_providers(&mut guest_tree, protected_power_providers);
+    project_cpu_power_dependencies(&mut guest_tree, native_power_grant)?;
     prune_cpu_references(fdt, &mut guest_tree)?;
     super::disabled::apply(&mut guest_tree, crate_config)?;
     // With vCPU over-subscription (more guest vCPUs than host physical CPUs)
     // the host FDT does not carry a CPU node for every guest virtual CPU id,
     // so clone the missing ones to keep the guest SMP bootstrap functional.
     guest_tree.ensure_guest_cpu_nodes(fdt, phys_cpu_ids)?;
+    if let Some(grant) = native_power_grant {
+        validate_granted_cpu_power(&guest_tree, grant)?;
+    }
     Ok(guest_tree.finish())
 }
 
-fn project_cpu_power_dependencies(guest: &mut FdtTree, guest_owns_cpufreq: bool) -> AxVmResult {
-    const HOST_POWER_PROPERTIES: &[&str] = &[
-        "#cooling-cells",
+/// Removes access resources from host-owned power providers and their
+/// descriptive descendants in non-owner guest firmware. The nodes remain in
+/// the tree so consumer references stay valid, but stage-2 and the device
+/// graph never map their physical control windows to the guest.
+fn project_protected_power_providers(guest: &mut FdtTree, protected_paths: &[String]) {
+    const STRIPPED_PROPERTIES: &[&str] = &[
+        "arm,smc-id",
+        "assigned-clock-rates",
+        "assigned-clocks",
         "clock-names",
         "clocks",
-        "cpu-supply",
-        "dynamic-power-coefficient",
-        "cpu-idle-states",
-        "next-level-cache",
-        "mem-supply",
-        "nvmem-cell-names",
-        "nvmem-cells",
-        "operating-points",
-        "operating-points-v2",
-        "rockchip,pvtm-freq",
-        "rockchip,pvtm-low-len-sel",
-        "rockchip,pvtm-voltage-sel",
+        "dma-ranges",
+        "interrupts",
+        "interrupts-extended",
+        "iommus",
+        "method",
+        "msi-parent",
+        "ranges",
+        "reg",
+        "shmem",
     ];
+    for path in protected_paths {
+        let Some(root) = guest.inner().get_by_path_id(path) else {
+            continue;
+        };
+        let mut pending = std::vec![root];
+        while let Some(node_id) = pending.pop() {
+            let children = guest
+                .inner()
+                .node(node_id)
+                .map(|node| node.children().to_vec())
+                .unwrap_or_default();
+            pending.extend(children);
+            let Some(node) = guest.inner_mut().node_mut(node_id) else {
+                continue;
+            };
+            for name in STRIPPED_PROPERTIES {
+                node.remove_property(name);
+            }
+        }
+    }
+}
 
+const CPU_POWER_PROPERTIES: &[&str] = &[
+    "#cooling-cells",
+    "clock-names",
+    "clocks",
+    "cpu-supply",
+    "dynamic-power-coefficient",
+    "cpu-idle-states",
+    "next-level-cache",
+    "mem-supply",
+    "nvmem-cell-names",
+    "nvmem-cells",
+    "operating-points",
+    "operating-points-v2",
+    "rockchip,pvtm-freq",
+    "rockchip,pvtm-low-len-sel",
+    "rockchip,pvtm-voltage-sel",
+];
+
+const ALWAYS_STRIPPED_CPU_PROPERTIES: &[&str] = &["cpu-idle-states", "next-level-cache"];
+
+fn project_cpu_power_dependencies(
+    guest: &mut FdtTree,
+    grant: Option<&NativePowerGrant>,
+) -> AxVmResult {
     let cpu_ids = super::tree::cpu_node_ids(guest.inner()).collect::<Vec<_>>();
     for node_id in cpu_ids {
+        let hardware_id = super::tree::cpu_nodes(guest.inner())
+            .find_map(|(id, address)| (id == node_id).then_some(address))
+            .and_then(|address| usize::try_from(address).ok());
+        if let Some(grant) = grant {
+            let hardware_id = hardware_id.ok_or_else(|| {
+                AxVmError::invalid_config("native CPU node has no valid hardware reg identity")
+            })?;
+            if !grant.resources().contains_cpu(hardware_id) {
+                return Err(ax_err_type!(
+                    InvalidData,
+                    std::format!(
+                        "guest CPU {hardware_id:#x} is not part of the native power grant"
+                    )
+                ));
+            }
+        }
         let node = guest.inner_mut().node_mut(node_id).ok_or_else(|| {
             ax_err_type!(InvalidData, "guest CPU node disappeared during filtering")
         })?;
-        for name in HOST_POWER_PROPERTIES {
-            // Guest DVFS can use its published native OPPs. CPU idle and
-            // cache references remain governed by the virtual platform.
-            if !guest_owns_cpufreq || matches!(*name, "cpu-idle-states" | "next-level-cache") {
+        let keep_power = grant.is_some();
+        for name in CPU_POWER_PROPERTIES {
+            if !keep_power || ALWAYS_STRIPPED_CPU_PROPERTIES.contains(name) {
                 node.remove_property(name);
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_granted_cpu_power(guest: &FdtTree, grant: &NativePowerGrant) -> AxVmResult<()> {
+    let fdt = guest.inner();
+    let handles = super::references::phandle_index(fdt)?;
+    let resources = grant.resources();
+    resources.validate().map_err(AxVmError::invalid_config)?;
+
+    let manifest_cpus = resources.all_hardware_cpu_ids();
+    let guest_cpus = super::tree::cpu_nodes(fdt)
+        .filter_map(|(_, address)| usize::try_from(address).ok())
+        .collect::<Vec<_>>();
+    for cpu in &manifest_cpus {
+        if !guest_cpus.contains(cpu) {
+            return Err(AxVmError::invalid_config(std::format!(
+                "native grant requires guest CPU {cpu:#x}, but the guest firmware does not \
+                 describe it"
+            )));
+        }
+    }
+
+    for provider in &resources.providers {
+        let Some(node_id) = handles.get(&provider.phandle).copied() else {
+            return Err(AxVmError::invalid_config(format!(
+                "native grant is missing provider {:#x} at {}",
+                provider.phandle, provider.path
+            )));
+        };
+        if fdt.path_of(node_id) != provider.path {
+            return Err(AxVmError::invalid_config(format!(
+                "native provider {:#x} resolved to {}, expected {}",
+                provider.phandle,
+                fdt.path_of(node_id),
+                provider.path
+            )));
+        }
+        if !super::device::node_enabled(fdt, node_id) {
+            return Err(AxVmError::invalid_config(format!(
+                "native provider {} is disabled in guest firmware",
+                provider.path
+            )));
+        }
+    }
+
+    let mut pending = super::tree::cpu_node_ids(fdt).collect::<Vec<_>>();
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(node_id) = pending.pop() {
+        if !visited.insert(node_id) {
+            continue;
+        }
+        let path = fdt.path_of(node_id);
+        let node = fdt
+            .node(node_id)
+            .ok_or_else(|| AxVmError::invalid_config("native power dependency node disappeared"))?;
+        for property in node.properties() {
+            let name = property.name();
+            if !is_power_reference_property(name) {
+                continue;
+            }
+            let Some(offsets) =
+                super::references::reference_offsets(fdt, &handles, node_id, property)?
+            else {
+                continue;
+            };
+            let cells = property.get_u32_iter().collect::<Vec<_>>();
+            for (index, &offset) in offsets.iter().enumerate() {
+                let end = offsets.get(index + 1).copied().unwrap_or(cells.len());
+                let phandle = cells[offset];
+                let specifier = cells[offset + 1..end].to_vec();
+                if !resources.provides(phandle, &specifier) {
+                    return Err(ax_err_type!(
+                        InvalidData,
+                        rdif_cpufreq::native::provider_missing_message(phandle, name)
+                    ));
+                }
+                let provider = resources.provider(phandle).ok_or_else(|| {
+                    AxVmError::invalid_config(std::format!(
+                        "native provider {phandle:#x} is missing"
+                    ))
+                })?;
+                let Some(provider_id) = handles.get(&phandle).copied() else {
+                    return Err(AxVmError::invalid_config(std::format!(
+                        "{path}:{name} depends on missing provider {} ({phandle:#x})",
+                        provider.path
+                    )));
+                };
+                if fdt.path_of(provider_id) != provider.path {
+                    return Err(AxVmError::invalid_config(std::format!(
+                        "{path}:{name} resolves provider {phandle:#x} to {}, expected {}",
+                        fdt.path_of(provider_id),
+                        provider.path
+                    )));
+                }
+                if !super::device::node_enabled(fdt, provider_id) {
+                    return Err(AxVmError::invalid_config(std::format!(
+                        "{path}:{name} depends on disabled provider {}",
+                        provider.path
+                    )));
+                }
+                pending.push(provider_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_power_reference_property(name: &str) -> bool {
+    name == "clocks"
+        || name.ends_with("-supply")
+        || matches!(
+            name,
+            "operating-points-v2"
+                | "nvmem-cells"
+                | "required-opps"
+                | "power-domains"
+                | "resets"
+                | "thermal-sensors"
+                | "cooling-device"
+        )
+}
+
+/// Rejects an untrusted explicitly supplied firmware description that would
+/// claim physical CPU power control or the host SCMI firmware channel. Native
+/// mode cannot prove that user-supplied firmware matches host providers, so
+/// both cases fail closed as configuration errors.
+pub(crate) fn validate_provided_native_power(
+    fdt: &Fdt,
+    vm_cfg: &crate::config::AxVMConfig,
+) -> AxVmResult<()> {
+    if vm_cfg.native_power_grant().is_some() {
+        return Err(AxVmError::invalid_config(
+            "native CPU DVFS cannot verify a supplied DTB; use host-derived firmware",
+        ));
+    }
+    for node_id in fdt.iter_node_ids() {
+        let Some(node) = fdt.node(node_id) else {
+            continue;
+        };
+        let path = fdt.path_of(node_id);
+        if node.compatibles().any(|compatible| {
+            compatible == "arm,scmi-smc"
+                || compatible == "arm,scmi-shmem"
+                || compatible.starts_with("arm,scmi")
+                || compatible == "qcom,scmi-smc"
+        }) || node.get_property("arm,smc-id").is_some()
+        {
+            return Err(AxVmError::invalid_config(format!(
+                    "explicit guest DTB node {path} describes a physical SCMI firmware channel; \
+                     use                  host-derived firmware mediation"
+                )));
+        }
+        if node.name().starts_with("cpu@")
+            && CPU_POWER_PROPERTIES
+                .iter()
+                .any(|name| node.get_property(name).is_some())
+        {
+            return Err(AxVmError::invalid_config(format!(
+                    "explicit guest DTB node {path} claims physical CPU power bindings; native \
+                     CPU                  DVFS requires the explicit host grant and host-derived \
+                     firmware"
+                )));
         }
     }
     Ok(())
@@ -1121,7 +1398,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let dtb = super::create_guest_fdt(&fdt, &[], &cfg, &[], false).unwrap();
+        let dtb = super::create_guest_fdt(&fdt, &[], &cfg, &[], None).unwrap();
         let reparsed = Fdt::from_bytes(&dtb).unwrap();
 
         assert!(reparsed.get_by_path_id("/cpus/cpu@101").is_some());
@@ -1134,7 +1411,7 @@ mod tests {
         cfg.base.phys_cpu_ids = Some(std::vec![0x100, 0x101]);
         cfg.base.phys_cpu_sets = Some(std::vec![1, 1]);
         assert!(matches!(
-            super::create_guest_fdt(&fdt, &[], &cfg, &[], false),
+            super::create_guest_fdt(&fdt, &[], &cfg, &[], None),
             Err(crate::AxVmError::InvalidConfig { detail }) if detail.contains("/cpus/cpu@101")
         ));
     }
@@ -1176,7 +1453,7 @@ mod tests {
             &passthrough_devices,
             &cfg,
             &excluded_device_paths,
-            false,
+            None,
         )
         .unwrap();
         let guest = Fdt::from_bytes(&dtb).unwrap();
@@ -1219,7 +1496,7 @@ mod tests {
             .map(|device| device.path.clone())
             .collect::<std::vec::Vec<_>>();
 
-        let dtb = super::create_guest_fdt(&fdt, &selected, &cfg, &excluded, false).unwrap();
+        let dtb = super::create_guest_fdt(&fdt, &selected, &cfg, &excluded, None).unwrap();
         let guest = Fdt::from_bytes(&dtb).unwrap();
 
         assert!(guest.get_by_path_id("/soc/pci@30000000").is_none());
@@ -1285,13 +1562,13 @@ mod tests {
         cfg.base.phys_cpu_ids = Some(std::vec![0]);
         let paths: [std::string::String; 2] =
             ["/interrupt-controller@1000".into(), "/peripheral".into()];
-        let bytes = super::create_guest_fdt(&fdt, &[], &cfg, &[], false).unwrap();
+        let bytes = super::create_guest_fdt(&fdt, &[], &cfg, &[], None).unwrap();
         let guest = Fdt::from_bytes(&bytes).unwrap();
         assert!(guest.get_by_path_id("/machine").is_some());
         for path in &paths {
             assert!(guest.get_by_path_id(path).is_none());
         }
-        let bytes = super::create_guest_fdt(&fdt, &paths, &cfg, &[], false).unwrap();
+        let bytes = super::create_guest_fdt(&fdt, &paths, &cfg, &[], None).unwrap();
         let guest = Fdt::from_bytes(&bytes).unwrap();
         for path in &paths {
             assert!(guest.get_by_path_id(path).is_some());
@@ -1299,7 +1576,7 @@ mod tests {
                 .disabled
                 .push(PhysicalDeviceRef { path: path.clone() });
         }
-        let bytes = super::create_guest_fdt(&fdt, &paths, &cfg, &paths, false).unwrap();
+        let bytes = super::create_guest_fdt(&fdt, &paths, &cfg, &paths, None).unwrap();
         let guest = Fdt::from_bytes(&bytes).unwrap();
         for path in &paths {
             assert!(guest.get_by_path_id(path).is_none());
@@ -1307,7 +1584,7 @@ mod tests {
         cfg.devices.disabled.push(PhysicalDeviceRef {
             path: "/machine".into(),
         });
-        assert!(super::create_guest_fdt(&fdt, &paths, &cfg, &paths, false).is_err());
+        assert!(super::create_guest_fdt(&fdt, &paths, &cfg, &paths, None).is_err());
     }
 
     #[test]
@@ -1325,7 +1602,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let dtb = super::create_guest_fdt(&fdt, &[], &cfg, &[], false).unwrap();
+        let dtb = super::create_guest_fdt(&fdt, &[], &cfg, &[], None).unwrap();
         let reparsed = Fdt::from_bytes(&dtb).unwrap();
 
         assert!(reparsed.get_by_path_id("/psci").is_some());
@@ -1377,7 +1654,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let dtb = super::create_guest_fdt(&fdt, &[], &cfg, &[], false).unwrap();
+        let dtb = super::create_guest_fdt(&fdt, &[], &cfg, &[], None).unwrap();
         let reparsed = Fdt::from_bytes(&dtb).unwrap();
         let plic = reparsed.get_by_path("/soc/plic@c000000").unwrap();
         assert!(reparsed.get_by_path_id("/its@8080000").is_some());
@@ -1420,7 +1697,7 @@ mod tests {
             ..Default::default()
         };
 
-        let dtb = super::create_guest_fdt(&host, &passthrough_devices, &cfg, &[], false).unwrap();
+        let dtb = super::create_guest_fdt(&host, &passthrough_devices, &cfg, &[], None).unwrap();
         let guest = Fdt::from_bytes(&dtb).unwrap();
         // Resource extraction reparses the filtered firmware before installing devices.
         find_all_passthrough_devices(&vm_cfg, &guest).unwrap();
@@ -1512,7 +1789,7 @@ mod tests {
             ..Default::default()
         };
 
-        let dtb = super::create_guest_fdt(&host, &[], &cfg, &[], false).unwrap();
+        let dtb = super::create_guest_fdt(&host, &[], &cfg, &[], None).unwrap();
         let guest = Fdt::from_bytes(&dtb).unwrap();
 
         // `cpu@1` and `cpu@2` have no host CPU node, so they are cloned from
@@ -1537,5 +1814,112 @@ mod tests {
         // CPU projection drops the host-only `cpu-map`; guest startup
         // enumerates the projected CPU nodes by their `reg` values instead.
         assert!(guest.get_by_path_id("/cpus/cpu-map").is_none());
+    }
+
+    #[test]
+    fn provided_dtb_cannot_claim_cpu_power_or_scmi() {
+        use fdt_edit::{Node, Property};
+
+        use super::validate_provided_native_power;
+        fn prop_u32(name: &str, value: u32) -> Property {
+            let mut property = Property::new(name, std::vec![]);
+            property.set_u32_ls(&[value]);
+            property
+        }
+        let config = AxVMConfig::default_for_test(1, "provided");
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        let cpu = fdt.add_node(root, Node::new("cpu@0"));
+        fdt.node_mut(cpu)
+            .unwrap()
+            .set_property(prop_u32("cpu-supply", 1));
+        let error = validate_provided_native_power(&fdt, &config).unwrap_err();
+        assert!(error.to_string().contains("CPU power"), "{error}");
+        fdt.node_mut(cpu).unwrap().remove_property("cpu-supply");
+        let scmi = fdt.add_node(root, Node::new("scmi"));
+        let mut compatible = Property::new("compatible", std::vec![]);
+        compatible.set_string("arm,scmi-smc");
+        fdt.node_mut(scmi).unwrap().set_property(compatible);
+        let error = validate_provided_native_power(&fdt, &config).unwrap_err();
+        assert!(error.to_string().contains("SCMI"), "{error}");
+    }
+
+    #[test]
+    fn root_baseline_strips_host_owned_power_providers_without_dangling_dependencies() {
+        let host = Fdt::from_bytes(include_bytes!(
+            "../../../../../../os/axvisor/configs/board/orangepi-5-plus.dtb"
+        ))
+        .unwrap();
+        let selectors = std::vec!["/".into()];
+        let selected =
+            super::super::device::find_all_passthrough_devices_from_paths(&selectors, &[], &host)
+                .unwrap();
+        let mut cfg = GuestConfig::default();
+        cfg.base.cpu_num = 8;
+        cfg.base.phys_cpu_ids = Some(std::vec![
+            0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700
+        ]);
+        let protected = std::vec![
+            "/spi@feb20000".into(),
+            "/i2c@fd880000".into(),
+            "/syscon@fd590000".into(),
+            "/syscon@fd592000".into(),
+            "/syscon@fd594000".into(),
+            "/syscon@fd598000".into(),
+            "/cluster0-opp-table".into(),
+            "/cluster1-opp-table".into(),
+            "/cluster2-opp-table".into(),
+        ];
+        let dtb = super::create_guest_fdt_with_protected_providers(
+            &host,
+            &selected,
+            &cfg,
+            &[],
+            None,
+            &protected,
+        )
+        .unwrap();
+        FdtTree::from_bytes(&dtb)
+            .unwrap()
+            .validate_phandles()
+            .unwrap();
+        let guest = Fdt::from_bytes(&dtb).unwrap();
+        let mmc = guest.get_by_path_id("/mmc@fe2e0000").unwrap();
+        assert_eq!(guest.view_typed(mmc).unwrap().regs()[0].address, 0xfe2e0000);
+        for path in &protected {
+            let node_id = guest
+                .get_by_path_id(path)
+                .unwrap_or_else(|| panic!("host provider {path} must stay descriptive"));
+            let node = guest.node(node_id).unwrap();
+            for property in [
+                "reg",
+                "ranges",
+                "interrupts",
+                "interrupts-extended",
+                "clocks",
+            ] {
+                assert!(
+                    node.get_property(property).is_none(),
+                    "{path} kept guest-accessible property {property}"
+                );
+            }
+        }
+        let dmc = guest.get_by_path_id("/dmc").unwrap();
+        let supply = guest
+            .node(dmc)
+            .unwrap()
+            .get_property("center-supply")
+            .and_then(Property::get_u32)
+            .expect("dmc supply reference remains resolvable");
+        assert!(
+            guest
+                .get_by_phandle(supply.into())
+                .is_some_and(|node| node.path().contains("/spi@feb20000/")),
+            "descriptive PMIC regulator kept its phandle identity"
+        );
+        let cpu = guest.get_by_path_id("/cpus/cpu@0").unwrap();
+        for property in ["clocks", "cpu-supply", "mem-supply", "operating-points-v2"] {
+            assert!(guest.node(cpu).unwrap().get_property(property).is_none());
+        }
     }
 }
