@@ -457,17 +457,20 @@ pub unsafe fn flush_work(work: *mut WorkItem) {
     }
 }
 
-#[cfg(all(test, not(axtest)))]
+#[cfg(test)]
 mod tests {
 
     use super::*;
+    #[cfg(not(axtest))]
     fn new_work() -> Box<WorkItem> {
         Box::new(WorkItem::new(test_callback))
     }
 
+    #[cfg(not(axtest))]
     fn test_callback(_work: *mut WorkItem) {}
 
-    #[test]
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
     fn timeline_rearms_before_the_previous_worker_retires() {
         use crate::compat::drm::{
             runtime::{
@@ -494,9 +497,10 @@ mod tests {
         };
 
         use core::sync::atomic::AtomicPtr;
-        use std::sync::OnceLock;
 
-        static CALLBACK: OnceLock<unsafe fn(*mut WorkItem)> = OnceLock::new();
+        use spin::Once;
+
+        static CALLBACK: Once<unsafe fn(*mut WorkItem)> = Once::new();
         static NEXT: AtomicPtr<DmaFence> = AtomicPtr::new(ptr::null_mut());
         static RUNS: AtomicUsize = AtomicUsize::new(0);
 
@@ -528,9 +532,7 @@ mod tests {
             dma_fence_chain_init(chain, first, second, 2);
             let head = &raw mut (*chain).base;
             let item = &raw mut (*chain).work;
-            CALLBACK
-                .set((*item).function.replace(drive_chain).unwrap())
-                .unwrap();
+            CALLBACK.call_once(|| (*item).function.replace(drive_chain).unwrap());
             NEXT.store(first, Ordering::Release);
             dma_fence_enable_sw_signaling(head);
             dma_fence_signal(second);

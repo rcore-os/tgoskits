@@ -148,12 +148,6 @@ where
     allocate(size, align_of::<T>(), flags, true).cast()
 }
 
-/// Atomic read (`atomic_read`, relaxed ordering).
-#[inline]
-pub fn atomic_read(value: &AtomicT) -> i32 {
-    atomic(value).load(Ordering::Relaxed)
-}
-
 /// Atomic subtract-and-test (`atomic_sub_and_test`, full ordering).
 #[inline]
 pub fn atomic_sub_and_test(subtrahend: i32, value: &AtomicT) -> bool {

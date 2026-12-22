@@ -7,7 +7,7 @@
 //! has already signaled are unlinked lazily while a walk advances through the
 //! timeline, so a long-lived timeline does not keep every past point alive.
 
-use core::{ffi::c_void, mem::offset_of, ptr};
+use core::{mem::offset_of, ptr};
 
 use crate::compat::drm::{
     runtime::{
@@ -15,10 +15,10 @@ use crate::compat::drm::{
         workqueue::{WorkItem, queue_work},
     },
     sync::dma_fence::{
-        dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait, dma_fence_free,
-        dma_fence_get, dma_fence_init, dma_fence_is_signaled, dma_fence_put,
+        FenceKind, dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait,
+        dma_fence_free, dma_fence_get, dma_fence_init, dma_fence_is_signaled, dma_fence_put,
         dma_fence_put_deferred, dma_fence_set_deadline, dma_fence_signal,
-        dma_fence_synchronize_callbacks,
+        dma_fence_synchronize_callbacks, fence_kind,
     },
 };
 
@@ -31,9 +31,7 @@ use crate::compat::drm::{
 unsafe fn is_chain(fence: *const DmaFence) -> bool {
     // SAFETY: a non-null pointer is checked for its ops table; the caller
     // guarantees a null or readable fence header.
-    unsafe {
-        !fence.is_null() && (*fence).ops == ptr::addr_of!(DMA_FENCE_CHAIN_OPS).cast::<c_void>()
-    }
+    unsafe { !fence.is_null() && fence_kind(fence) == FenceKind::Chain }
 }
 
 /// Takes a counted reference to the link currently stored in `chain.prev`.
@@ -151,7 +149,8 @@ unsafe extern "C" fn chain_timeline_name(_: *mut DmaFence) -> *const core::ffi::
 /// when no member can still deliver a signal, so the caller signals directly.
 ///
 /// # Safety
-/// `fence` must be a live chain link owned by the caller for this call.
+/// `fence` must be a live chain link pinned by the initial claimant or the
+/// current work invocation. Neither may hold a parent raw guard here.
 unsafe extern "C" fn chain_enable_signaling(fence: *mut DmaFence) -> bool {
     // SAFETY: Each arm registers at most one callback. A successful
     // registration transfers one chain reference to that callback.
@@ -168,12 +167,19 @@ unsafe extern "C" fn chain_enable_signaling(fence: *mut DmaFence) -> bool {
             let member = dma_fence_chain_contained(cursor);
             if !member.is_null() {
                 dma_fence_get(member);
-                if dma_fence_add_callback(member, node, chain_member_signaled) == 0 {
+                let result = dma_fence_add_callback(member, node, chain_member_signaled);
+                if result == 0 {
                     // The callback now owns `member`'s reference and the
-                    // armed state keeps `base` alive; drop only our cursor.
+                    // worker keeps `base` alive. It may already have rearmed
+                    // the shared node before add returned: never touch it here.
+                    // Our cursor independently pins the parent until return.
+                    // A concurrent walk may have detached this older link;
+                    // preserve its existing deferred final-release path even
+                    // when an outer caller has another raw guard.
                     dma_fence_put_deferred(cursor);
                     return true;
                 }
+                assert_eq!(result, -crate::compat::drm::runtime::config::ENOENT);
                 dma_fence_put_deferred(member);
             }
             cursor = walk_releasing(cursor, dma_fence_put_deferred);

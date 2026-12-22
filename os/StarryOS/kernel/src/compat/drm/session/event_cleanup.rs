@@ -125,7 +125,7 @@ pub(crate) unsafe fn free(event: *mut DrmPendingEvent) {
 #[cfg(all(test, axtest))]
 mod tests {
     use alloc::{boxed::Box, sync::Arc, vec::Vec};
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
 
     use ax_task::{sync::WaitQueue, thread::current::validate_blocking_context};
     use linux_drm_uapi::uapi_drm_types::DrmEvent;
@@ -133,7 +133,11 @@ mod tests {
     use super::*;
     use crate::compat::drm::{
         display::vblank_types::DrmPendingVblankEvent,
-        runtime::{config::GFP_KERNEL, memory::kzalloc, types::DmaFenceOps},
+        runtime::{
+            config::{EINVAL, ENOENT, ENOMEM, GFP_KERNEL},
+            memory::kzalloc,
+            types::{DmaFenceCb, DmaFenceOps, ListHead},
+        },
         session::{
             device_types::DrmDevice,
             drv::{drm_dev_alloc, drm_dev_put},
@@ -146,8 +150,10 @@ mod tests {
         },
         sync::{
             dma_fence::{
-                dma_fence_context_alloc, dma_fence_enable_sw_signaling, dma_fence_get,
-                dma_fence_get_status, dma_fence_init, dma_fence_signal,
+                dma_fence_add_callback, dma_fence_context_alloc, dma_fence_enable_sw_signaling,
+                dma_fence_get, dma_fence_get_status, dma_fence_init, dma_fence_remove_callback,
+                dma_fence_set_deadline, dma_fence_set_error, dma_fence_signal,
+                dma_fence_signal_timestamp, dma_fence_timestamp,
             },
             dma_fence_array::dma_fence_array_create_owned,
             dma_fence_chain::{dma_fence_chain_alloc, dma_fence_chain_init},
@@ -193,6 +199,34 @@ mod tests {
     struct FenceOwner {
         fence: DmaFence,
         released: Arc<Released>,
+        arms: AtomicUsize,
+        entered: AtomicBool,
+        pause: AtomicBool,
+        complete_in_arm: AtomicBool,
+        deadline: AtomicI64,
+        armed: WaitQueue,
+    }
+
+    unsafe extern "C" fn arm_leaf(fence: *mut DmaFence) -> bool {
+        // Ordinary hooks must retain their original raw-locked contract.
+        assert!(validate_blocking_context().is_err());
+        let owner = unsafe { &*fence.cast::<FenceOwner>() };
+        assert_eq!(owner.arms.fetch_add(1, Ordering::AcqRel), 0);
+        owner.entered.store(true, Ordering::Release);
+        owner.armed.notify_all();
+        let end = crate::compat::drm::runtime::clock::now_ns() + 5_000_000_000;
+        while owner.pause.load(Ordering::Acquire) {
+            assert!(crate::compat::drm::runtime::clock::now_ns() < end);
+            core::hint::spin_loop();
+        }
+        !owner.complete_in_arm.load(Ordering::Acquire)
+    }
+
+    unsafe extern "C" fn deadline_leaf(fence: *mut DmaFence, deadline: i64) {
+        assert_eq!(validate_blocking_context(), Ok(()));
+        unsafe { &*fence.cast::<FenceOwner>() }
+            .deadline
+            .store(deadline, Ordering::Release);
     }
 
     unsafe extern "C" fn release_fence(fence: *mut DmaFence) {
@@ -211,16 +245,22 @@ mod tests {
         static OPS: DmaFenceOps = DmaFenceOps {
             get_driver_name: None,
             get_timeline_name: None,
-            enable_signaling: None,
+            enable_signaling: Some(arm_leaf),
             signaled: None,
             wait: None,
             release: Some(release_fence),
-            set_deadline: None,
+            set_deadline: Some(deadline_leaf),
         };
         // SAFETY: DMA-fence records are zero-valid before their explicit init.
         let owner = Box::new(FenceOwner {
             fence: unsafe { core::mem::zeroed() },
             released: released.clone(),
+            arms: AtomicUsize::new(0),
+            entered: AtomicBool::new(false),
+            pause: AtomicBool::new(false),
+            complete_in_arm: AtomicBool::new(false),
+            deadline: AtomicI64::new(0),
+            armed: WaitQueue::new(),
         });
         let owner = Box::into_raw(owner);
         // SAFETY: The owner remains stationary until its release callback.
@@ -419,5 +459,325 @@ mod tests {
         for state in members {
             state.wait(0);
         }
+    }
+    #[repr(C)]
+    struct Callback {
+        node: DmaFenceCb,
+        count: AtomicUsize,
+        notified: WaitQueue,
+    }
+
+    impl Callback {
+        fn new() -> Box<Self> {
+            Box::new(Self {
+                node: DmaFenceCb {
+                    node: ListHead {
+                        next: ptr::null_mut(),
+                        prev: ptr::null_mut(),
+                    },
+                    func: None,
+                },
+                count: AtomicUsize::new(0),
+                notified: WaitQueue::new(),
+            })
+        }
+
+        fn wait(&self) {
+            self.notified
+                .wait_timeout_until(core::time::Duration::from_secs(5), || {
+                    self.count.load(Ordering::Acquire) == 1
+                });
+            assert_eq!(self.count.load(Ordering::Acquire), 1);
+        }
+    }
+
+    unsafe extern "C" fn notified(_: *mut DmaFence, callback: *mut DmaFenceCb) {
+        // SAFETY: Tests retain this first-field record until callback retirement.
+        let callback = unsafe { &*callback.cast::<Callback>() };
+        assert_eq!(callback.count.fetch_add(1, Ordering::AcqRel), 0);
+        callback.notified.notify_all();
+    }
+
+    #[axtest::axtest]
+    fn composite_arrays_preserve_slots_errors_and_deadlines() {
+        crate::compat::drm::runtime::init().unwrap();
+        let released = [
+            Arc::new(Released::default()),
+            Arc::new(Released::default()),
+            Arc::new(Released::default()),
+        ];
+        let mut delivered = Callback::new();
+        // SAFETY: Producers and the composite own separate leaf references.
+        // Every callback record is retained through synchronous cancellation or notification.
+        unsafe {
+            let leaves = released.each_ref().map(fence);
+            let mut parent = dma_fence_array_create_owned(
+                alloc::vec![
+                    dma_fence_get(leaves[0]),
+                    dma_fence_get(leaves[0]),
+                    dma_fence_get(leaves[1]),
+                    dma_fence_get(leaves[2])
+                ],
+                dma_fence_context_alloc(1),
+                1,
+            )
+            .cast::<DmaFence>();
+            assert!(!parent.is_null());
+            // Exercise legal nesting deeper than a fixed native subclass range.
+            for _ in 0..12 {
+                parent = dma_fence_array_create_owned(
+                    alloc::vec![parent],
+                    dma_fence_context_alloc(1),
+                    1,
+                )
+                .cast();
+                assert!(!parent.is_null());
+            }
+            dma_fence_set_deadline(parent, 987654321);
+            for leaf in leaves {
+                assert_eq!(
+                    (*leaf.cast::<FenceOwner>())
+                        .deadline
+                        .load(Ordering::Acquire),
+                    987654321
+                );
+            }
+            assert_eq!(dma_fence_get_status(parent), 0);
+            assert_eq!(
+                dma_fence_add_callback(parent, &raw mut delivered.node, notified),
+                0
+            );
+            dma_fence_set_error(leaves[0], -EINVAL);
+            dma_fence_signal_timestamp(leaves[0], 100);
+            // Duplicate slots may both retire, but cannot retire a different member.
+            for _ in 0..3 {
+                assert_eq!(dma_fence_get_status(parent), 0);
+            }
+            dma_fence_signal(leaves[1]);
+            assert_eq!(dma_fence_get_status(parent), 0);
+            dma_fence_set_error(leaves[2], -ENOMEM);
+            dma_fence_signal(leaves[2]);
+            delivered.wait();
+            assert_eq!(dma_fence_get_status(parent), -EINVAL);
+            let timestamp = dma_fence_timestamp(parent);
+            dma_fence_set_error(parent, -ENOMEM);
+            dma_fence_signal_timestamp(parent, timestamp + 10);
+            assert_eq!(dma_fence_get_status(parent), -EINVAL);
+            assert_eq!(dma_fence_timestamp(parent), timestamp);
+            let mut late = Callback::new();
+            assert_eq!(
+                dma_fence_add_callback(parent, &raw mut late.node, notified),
+                -ENOENT
+            );
+            assert_eq!(late.count.load(Ordering::Acquire), 0);
+            dma_fence_put(parent);
+            for leaf in leaves {
+                dma_fence_put(leaf);
+            }
+        }
+        for owner in released {
+            owner.wait(0);
+        }
+
+        // All children are terminal before either parent is claimed. Query
+        // completion and first-arm completion must both preserve errors and
+        // reject the caller's private callback without invoking it.
+        let completed = [Arc::new(Released::default()), Arc::new(Released::default())];
+        unsafe {
+            let leaves = completed.each_ref().map(fence);
+            dma_fence_set_error(leaves[0], -EINVAL);
+            for leaf in leaves {
+                dma_fence_signal(leaf);
+            }
+            let queried = dma_fence_array_create_owned(
+                leaves.iter().map(|&leaf| dma_fence_get(leaf)).collect(),
+                dma_fence_context_alloc(1),
+                1,
+            )
+            .cast::<DmaFence>();
+            assert!(!queried.is_null());
+            assert_eq!(dma_fence_get_status(queried), -EINVAL);
+            dma_fence_put(queried);
+            let armed = dma_fence_array_create_owned(
+                leaves.iter().map(|&leaf| dma_fence_get(leaf)).collect(),
+                dma_fence_context_alloc(1),
+                1,
+            )
+            .cast::<DmaFence>();
+            assert!(!armed.is_null());
+            let mut rejected = Callback::new();
+            assert_eq!(
+                dma_fence_add_callback(armed, &raw mut rejected.node, notified),
+                -ENOENT
+            );
+            assert_eq!(rejected.count.load(Ordering::Acquire), 0);
+            assert_eq!(dma_fence_get_status(armed), -EINVAL);
+            dma_fence_put(armed);
+            for leaf in leaves {
+                dma_fence_put(leaf);
+            }
+        }
+        for owner in completed {
+            owner.wait(0);
+        }
+    }
+
+    #[axtest::axtest]
+    fn composite_chain_rearms_mixed_deep_members() {
+        crate::compat::drm::runtime::init().unwrap();
+        let owners: Vec<_> = (0..24).map(|_| Arc::new(Released::default())).collect();
+        let mut delivered = Callback::new();
+        // SAFETY: Each chain link takes its predecessor and an array member.
+        // Producer refs retain leaf fixtures until every real rearm has run.
+        unsafe {
+            let leaves: Vec<_> = owners.iter().map(fence).collect();
+            let mut head = ptr::null_mut();
+            for (index, &leaf) in leaves.iter().enumerate() {
+                let member: *mut DmaFence = dma_fence_array_create_owned(
+                    alloc::vec![dma_fence_get(leaf)],
+                    dma_fence_context_alloc(1),
+                    1,
+                )
+                .cast();
+                let chain = dma_fence_chain_alloc();
+                assert!(!chain.is_null() && !member.is_null());
+                dma_fence_chain_init(chain, head, member, index as u64 + 1);
+                head = chain.cast();
+            }
+            let parent: *mut DmaFence =
+                dma_fence_array_create_owned(alloc::vec![head], dma_fence_context_alloc(1), 1)
+                    .cast();
+            assert!(!parent.is_null());
+            dma_fence_set_deadline(parent, 43210);
+            assert_eq!(
+                dma_fence_add_callback(parent, &raw mut delivered.node, notified),
+                0
+            );
+            for &leaf in leaves.iter().rev() {
+                let owner = &*leaf.cast::<FenceOwner>();
+                owner
+                    .armed
+                    .wait_timeout_until(core::time::Duration::from_secs(5), || {
+                        owner.entered.load(Ordering::Acquire)
+                    });
+                assert_eq!(
+                    owner.arms.load(Ordering::Acquire),
+                    1,
+                    "chain must rearm the next member"
+                );
+                assert_eq!(owner.deadline.load(Ordering::Acquire), 43210);
+                dma_fence_signal(leaf);
+            }
+            delivered.wait();
+            assert_eq!(dma_fence_get_status(parent), 1);
+            dma_fence_put(parent);
+            for leaf in leaves {
+                dma_fence_put(leaf);
+            }
+        }
+        for owner in owners {
+            owner.wait(0);
+        }
+    }
+
+    #[axtest::axtest]
+    fn composite_claim_does_not_delay_other_registrants_or_cancellation() {
+        use ax_task::{
+            sched::{CpuId, CpuSet, cpu_topology_len},
+            thread::ThreadBuilder,
+        };
+        let cpu_count = cpu_topology_len().unwrap();
+        assert!(cpu_count >= 2, "this native protocol test requires SMP");
+        let affinity = |cpu| {
+            let mut set = CpuSet::empty(cpu_count);
+            assert!(set.insert(CpuId::new(cpu)));
+            set
+        };
+        let first_cpu = affinity(1);
+        // The coordinator and first claimant use real kernel tasks on distinct CPUs.
+        let coordinator = ThreadBuilder::new("drm-composite-register".into())
+            .affinity(affinity(0))
+            .spawn(move || {
+                crate::compat::drm::runtime::init().unwrap();
+                let released = [Arc::new(Released::default()), Arc::new(Released::default())];
+                let mut first = Callback::new();
+                let mut canceled = Callback::new();
+                let mut delivered = Callback::new();
+                unsafe {
+                    let one = fence(&released[0]);
+                    let two = fence(&released[1]);
+                    let owner = &*one.cast::<FenceOwner>();
+                    owner.pause.store(true, Ordering::Release);
+                    owner.complete_in_arm.store(true, Ordering::Release);
+                    let parent = dma_fence_array_create_owned(
+                        alloc::vec![dma_fence_get(one), dma_fence_get(two)],
+                        dma_fence_context_alloc(1),
+                        1,
+                    )
+                    .cast::<DmaFence>();
+                    assert!(!parent.is_null());
+                    let parent_address = dma_fence_get(parent) as usize;
+                    let callback_address = (&raw mut first.node) as usize;
+                    let result = Arc::new(AtomicI32::new(123));
+                    let claimant = ThreadBuilder::new("drm-composite-claim".into())
+                        .affinity(first_cpu)
+                        .spawn({
+                            let result = result.clone();
+                            move || {
+                                let parent = parent_address as *mut DmaFence;
+                                let callback = callback_address as *mut DmaFenceCb;
+                                result.store(
+                                    dma_fence_add_callback(parent, callback, notified),
+                                    Ordering::Release,
+                                );
+                                dma_fence_put(parent);
+                            }
+                        })
+                        .unwrap();
+                    owner
+                        .armed
+                        .wait_timeout_until(core::time::Duration::from_secs(5), || {
+                            owner.entered.load(Ordering::Acquire)
+                        });
+                    assert!(owner.entered.load(Ordering::Acquire));
+                    // The parent's claim is in progress while the first ordinary
+                    // member is locked on CPU 1. None of these operations may wait on it.
+                    assert!(!dma_fence_remove_callback(parent, &raw mut first.node));
+                    assert_eq!(
+                        dma_fence_add_callback(parent, &raw mut canceled.node, notified),
+                        0
+                    );
+                    assert!(dma_fence_remove_callback(parent, &raw mut canceled.node));
+                    assert_eq!(
+                        dma_fence_add_callback(parent, &raw mut delivered.node, notified),
+                        0
+                    );
+                    dma_fence_enable_sw_signaling(parent);
+                    assert_eq!(dma_fence_get_status(parent), 0);
+                    dma_fence_set_error(parent, -EINVAL);
+                    dma_fence_signal_timestamp(parent, 13579);
+                    delivered.wait();
+                    assert!(!dma_fence_remove_callback(parent, &raw mut delivered.node));
+                    owner.pause.store(false, Ordering::Release);
+                    claimant.join().unwrap();
+                    assert_eq!(result.load(Ordering::Acquire), -ENOENT);
+                    assert_eq!(first.count.load(Ordering::Acquire), 0);
+                    assert_eq!(canceled.count.load(Ordering::Acquire), 0);
+                    dma_fence_set_error(two, -ENOMEM);
+                    dma_fence_signal(two);
+                    assert_eq!(dma_fence_get_status(parent), -EINVAL);
+                    assert_eq!(dma_fence_timestamp(parent), 13579);
+                    assert_eq!(delivered.count.load(Ordering::Acquire), 1);
+                    dma_fence_put(parent);
+                    dma_fence_put(one);
+                    dma_fence_put(two);
+                }
+                for owner in released {
+                    owner.wait(0);
+                }
+                assert_eq!(validate_blocking_context(), Ok(()));
+            })
+            .unwrap();
+        coordinator.join().unwrap();
     }
 }

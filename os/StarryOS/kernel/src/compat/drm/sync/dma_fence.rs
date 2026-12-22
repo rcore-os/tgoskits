@@ -29,13 +29,36 @@ use crate::compat::drm::runtime::{
 #[cfg(all(test, not(axtest)))]
 use crate::compat::drm::test_support::{host_wait_timeout_until, host_wake_all};
 
+/// Composite identity is private to the DRM fence protocol, not an ops ABI.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FenceKind {
+    Ordinary,
+    Array,
+    Chain,
+}
+
+/// # Safety
+/// `fence` is live and retains its immutable operations table.
+pub(super) unsafe fn fence_kind(fence: *const DmaFence) -> FenceKind {
+    // SAFETY: The caller retains the header and its immutable table.
+    let ops = unsafe { (*fence).ops };
+    if ops == core::ptr::addr_of!(super::dma_fence_array::DMA_FENCE_ARRAY_OPS).cast() {
+        FenceKind::Array
+    } else if ops == core::ptr::addr_of!(super::dma_fence_chain::DMA_FENCE_CHAIN_OPS).cast() {
+        FenceKind::Chain
+    } else {
+        FenceKind::Ordinary
+    }
+}
+
 /// Bit positions of `DmaFence::flags`, matching the layout drivers test directly.
 pub const DMA_FENCE_FLAG_INLINE_LOCK_BIT: u32 = 1;
 /// Flag bit indicating that the fence has completed signaling.
 pub const DMA_FENCE_FLAG_SIGNALED_BIT: u32 = 3;
 /// Flag bit indicating that the stored timestamp has been published.
 pub const DMA_FENCE_FLAG_TIMESTAMP_BIT: u32 = 4;
-/// Flag bit indicating that the `enable_signaling` callback completed.
+/// Monotonic first-arm claim. For composites this does not mean that member
+/// subscriptions have all been installed; the claimant owns their progress.
 pub const DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT: u32 = 5;
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
@@ -325,23 +348,30 @@ pub extern "C" fn dma_fence_context_alloc(num: u32) -> u64 {
 /// # Safety
 /// `fence` must point to a live initialized fence held by the caller. Its ops
 /// table, lock, `enable_signaling` callback, and callback-owned state must stay
-/// valid for the call; that callback runs while the fence lock is held and must
-/// obey the fence driver's non-reentrancy contract.
+/// valid for the call. Ordinary driver hooks run under the fence lock with
+/// their original non-reentrancy contract. Composite member hooks run outside
+/// the parent lock under the unique claimant's reference.
 pub unsafe extern "C" fn dma_fence_enable_sw_signaling(fence: *mut DmaFence) {
     assert!(!fence.is_null());
+    // SAFETY: The caller retains the initialized header and operations table.
+    if unsafe { fence_kind(fence) } != FenceKind::Ordinary {
+        // SAFETY: No callback is published by this form of the same protocol.
+        unsafe { composite_register(fence, None) };
+        return;
+    }
     // SAFETY: the fence is live per the contract; the guard releases the lock.
     let lock = unsafe { &*lock_of(fence) };
     // SAFETY: The caller retains the fence and its external lock owner for this scope.
     let _guard = unsafe { lock.lock_irqsave() };
-    // SAFETY: the fence is live and its lock is held by `_guard`.
-    unsafe { arm_signaling_locked(fence) };
+    // SAFETY: The ordinary driver's hook retains its original locked contract.
+    unsafe { arm_ordinary_locked(fence) };
 }
 
-/// Set the enable-signal bit and call the driver hook once.
+/// Set the ordinary fence's enable-signal bit and call its locked hook once.
 ///
 /// # Safety
-/// `fence` must be a live initialized fence whose lock is held by the caller.
-unsafe fn arm_signaling_locked(fence: *mut DmaFence) {
+/// `fence` must be a live ordinary fence whose lock is held by the caller.
+unsafe fn arm_ordinary_locked(fence: *mut DmaFence) {
     let bit = flag(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT);
     // SAFETY: the fence is live, and the fetch_or reports the earlier state.
     let before = unsafe { flag_word(fence).fetch_or(bit, Ordering::AcqRel) };
@@ -568,6 +598,12 @@ pub unsafe extern "C" fn dma_fence_set_error(fence: *mut DmaFence, error: c_int)
     if fence.is_null() || error == 0 {
         return;
     }
+    // Array members and explicit errors share private atomic staging. Only
+    // the terminal publisher writes the final base.error under the parent lock.
+    if unsafe { fence_kind(fence) } == FenceKind::Array {
+        unsafe { super::dma_fence_array::stage_error(fence, error) };
+        return;
+    }
     // SAFETY: the fence is live and the caller serializes the update per the contract.
     unsafe { (*fence).error = error };
 }
@@ -588,6 +624,10 @@ pub unsafe extern "C" fn dma_fence_is_signaled(fence: *mut DmaFence) -> bool {
     // SAFETY: the fence is live per the contract.
     if unsafe { is_done_flag(fence) } {
         return true;
+    }
+    // SAFETY: Composites must never query a member while holding their own lock.
+    if unsafe { fence_kind(fence) } != FenceKind::Ordinary {
+        return unsafe { composite_status(fence) } != 0;
     }
     // SAFETY: the fence is live per the contract.
     let done = unsafe { driver_reports_done(fence) };
@@ -631,6 +671,11 @@ unsafe fn signal_with_lock(fence: *mut DmaFence, timestamp: Option<i64>) {
         prev: ptr::null_mut(),
     };
     let pending_head: *mut ListHead = &mut pending;
+    // SAFETY: Only this first terminal publisher writes the array's final
+    // error. Member callbacks update separate atomic staging, never base.error.
+    if unsafe { fence_kind(fence) } == FenceKind::Array {
+        unsafe { super::dma_fence_array::publish_error_locked(fence) };
+    }
     // SAFETY: the local list head is valid; the callback list is valid while
     // pending, and it is emptied before the timestamp overwrites that storage.
     unsafe {
@@ -712,7 +757,9 @@ pub unsafe extern "C" fn dma_fence_signal_timestamp(fence: *mut DmaFence, timest
 /// must point to writable, live callback storage whose node is not linked on
 /// any list; retain it and the state used by `function` until it is removed or
 /// the callback has completed. `function` must remain valid code for that
-/// interval.
+/// interval. A successful callback may run before this function returns; do
+/// not access transferred storage after success. -ENOENT never invokes this
+/// callback. Removal racing before insertion cannot cancel a future insertion.
 pub unsafe extern "C" fn dma_fence_add_callback(
     fence: *mut DmaFence,
     callback: *mut DmaFenceCb,
@@ -720,6 +767,10 @@ pub unsafe extern "C" fn dma_fence_add_callback(
 ) -> c_int {
     if fence.is_null() || callback.is_null() {
         return -EINVAL;
+    }
+    // SAFETY: The caller retains the immutable table and private callback.
+    if unsafe { fence_kind(fence) } != FenceKind::Ordinary {
+        return unsafe { composite_register(fence, Some((callback, function))) };
     }
     // SAFETY: the fence is live per the contract; the guard releases the lock.
     let lock = unsafe { &*lock_of(fence) };
@@ -732,7 +783,7 @@ pub unsafe extern "C" fn dma_fence_add_callback(
     // live fence lock is held through arming and list publication.
     unsafe {
         init_list_head(ptr::addr_of_mut!((*callback).node));
-        arm_signaling_locked(fence);
+        arm_ordinary_locked(fence);
     }
     // SAFETY: Arming can synchronously complete the fence under this lock.
     if unsafe { is_done_flag(fence) } {
@@ -747,6 +798,129 @@ pub unsafe extern "C" fn dma_fence_add_callback(
         list_add_tail(node, callback_list(fence));
     }
     0
+}
+
+/// # Safety
+/// The parent guard is held, and this caller owns an unlinked callback.
+unsafe fn link_callback_locked(
+    fence: *mut DmaFence,
+    callback: *mut DmaFenceCb,
+    function: unsafe extern "C" fn(*mut DmaFence, *mut DmaFenceCb),
+) {
+    // SAFETY: The guard serializes the list. This is the ownership transfer:
+    // registration must not access the callback after releasing this guard.
+    unsafe {
+        (*callback).func = Some(function);
+        list_add_tail(ptr::addr_of_mut!((*callback).node), callback_list(fence));
+    }
+}
+
+/// Claim once under the parent lock, enter members without that lock, then
+/// confirm/publish under the parent lock. Other registrants insert immediately
+/// while the unique claimant (or its transferred callback/work) makes progress.
+///
+/// # Safety
+/// The caller retains a live composite. An optional callback is exclusively
+/// owned, unlinked storage retained until failure or callback/cancel retirement.
+unsafe fn composite_register(
+    fence: *mut DmaFence,
+    callback: Option<(
+        *mut DmaFenceCb,
+        unsafe extern "C" fn(*mut DmaFence, *mut DmaFenceCb),
+    )>,
+) -> c_int {
+    // SAFETY: The caller retains the header and external lock owner.
+    let lock = unsafe { &*lock_of(fence) };
+    {
+        let _guard = unsafe { lock.lock_irqsave() };
+        if let Some((node, _)) = callback {
+            // SAFETY: The caller still exclusively owns this unlinked node.
+            unsafe { init_list_head(ptr::addr_of_mut!((*node).node)) };
+        }
+        if unsafe { is_done_flag(fence) } {
+            return -ENOENT;
+        }
+        let bit = flag(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT);
+        let before = unsafe { flag_word(fence).fetch_or(bit, Ordering::AcqRel) };
+        if before & bit != 0 {
+            if let Some((node, function)) = callback {
+                unsafe { link_callback_locked(fence, node, function) };
+            }
+            // A successful node is now owned by the list. Do not access it
+            // after the guard drops: it may already have run before return.
+            return 0;
+        }
+        // The first claimant pins all inline nodes and member references while
+        // its own callback remains private, even if another publisher wins.
+        unsafe { dma_fence_get(fence) };
+    }
+
+    // SAFETY: Static composite tables always provide this hook. The retained
+    // parent pins all members. Only this claimant performs initial installation.
+    let pending = unsafe {
+        ops_of(fence)
+            .and_then(|ops| ops.enable_signaling)
+            .expect("composite arm hook")(fence)
+    };
+    let result = {
+        let _guard = unsafe { lock.lock_irqsave() };
+        if !pending {
+            // This rechecks SIGNALED and cannot replace an earlier publisher's
+            // error, timestamp or notifications.
+            unsafe { signal_with_lock(fence, None) };
+        }
+        if unsafe { is_done_flag(fence) } {
+            -ENOENT
+        } else {
+            if let Some((node, function)) = callback {
+                unsafe { link_callback_locked(fence, node, function) };
+            }
+            0
+        }
+    };
+    // Independent claimant ownership, not callback storage, is all we touch
+    // after publication. The final put may destroy other objects: no guard.
+    unsafe { dma_fence_put(fence) };
+    result
+}
+
+/// # Safety
+/// The live parent guard is held and a terminal state has been published.
+unsafe fn published_status_locked(fence: *mut DmaFence) -> c_int {
+    match unsafe { (*fence).error } {
+        0 => 1,
+        error => error,
+    }
+}
+
+/// Query members without the parent guard, then confirm the monotonic result
+/// under that guard. A separate reference survives callbacks/final retirement.
+///
+/// # Safety
+/// The caller retains the live composite and external lock owner.
+unsafe fn composite_status(fence: *mut DmaFence) -> c_int {
+    let lock = unsafe { &*lock_of(fence) };
+    {
+        let _guard = unsafe { lock.lock_irqsave() };
+        if unsafe { is_done_flag(fence) } {
+            return unsafe { published_status_locked(fence) };
+        }
+        unsafe { dma_fence_get(fence) };
+    }
+    let done = unsafe { driver_reports_done(fence) };
+    let status = {
+        let _guard = unsafe { lock.lock_irqsave() };
+        if done {
+            unsafe { signal_with_lock(fence, None) };
+        }
+        if unsafe { is_done_flag(fence) } {
+            unsafe { published_status_locked(fence) }
+        } else {
+            0
+        }
+    };
+    unsafe { dma_fence_put(fence) };
+    status
 }
 
 /// Block until a fence signals, or return `-ERESTARTSYS` if an interruptible
@@ -808,14 +982,14 @@ pub(crate) unsafe fn dma_fence_free(fence: *mut DmaFence) {
     unsafe { kfree(fence) };
 }
 
-/// Status of a fence while its lock is held: 0 while pending, otherwise the
+/// Status of an ordinary fence under its lock: 0 while pending, otherwise the
 /// recorded error (negative), or 1 when it completed without one. A completion
 /// seen through the driver hook is published here, under the lock held by the
 /// caller.
 ///
 /// # Safety
 /// `fence` must be a live initialized fence whose lock is held by the caller.
-unsafe fn status_with_lock(fence: *mut DmaFence) -> c_int {
+unsafe fn ordinary_status_with_lock(fence: *mut DmaFence) -> c_int {
     // SAFETY: the fence is live and locked per the contract.
     let done = unsafe { is_done_flag(fence) || driver_reports_done(fence) };
     if !done {
@@ -836,12 +1010,16 @@ unsafe fn status_with_lock(fence: *mut DmaFence) -> c_int {
 /// # Safety
 /// `fence` must be a live fence.
 pub unsafe fn dma_fence_get_status(fence: *mut DmaFence) -> c_int {
+    // SAFETY: The caller retains the initialized fence and immutable table.
+    if unsafe { fence_kind(fence) } != FenceKind::Ordinary {
+        return unsafe { composite_status(fence) };
+    }
     // SAFETY: the fence is live per the contract; the guard releases the lock.
     let lock = unsafe { &*lock_of(fence) };
     // SAFETY: The caller retains the fence and its external lock owner for this scope.
     let _guard = unsafe { lock.lock_irqsave() };
     // SAFETY: the lock is held by `_guard`.
-    unsafe { status_with_lock(fence) }
+    unsafe { ordinary_status_with_lock(fence) }
 }
 
 /// Signal time of a fence. A pending fence reports the current time.

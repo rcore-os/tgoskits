@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors.
 //! Fence arrays: a composite fence that signals once every member fence has
-//! signaled. While members are outstanding the array's error field holds a
-//! pending marker; the first non-zero member error replaces it, otherwise the
-//! marker is cleared on completion.
+//! signaled. Member errors are staged atomically; the first terminal publisher
+//! seals the first non-zero member error under the parent fence lock.
 
 use alloc::vec::Vec;
 use core::{
@@ -14,19 +13,17 @@ use core::{
 
 use crate::compat::drm::{
     runtime::{
-        memory::{atomic_read, atomic_sub_and_test},
+        memory::atomic_sub_and_test,
         types::{AtomicT, DmaFence, DmaFenceCb, DmaFenceOps},
         workqueue::{WorkItem, queue_work},
     },
     sync::dma_fence::{
-        DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, dma_fence_add_callback, dma_fence_default_wait,
-        dma_fence_free, dma_fence_get, dma_fence_init, dma_fence_is_signaled, dma_fence_put,
-        dma_fence_set_deadline, dma_fence_signal, dma_fence_synchronize_callbacks,
+        DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, FenceKind, dma_fence_add_callback,
+        dma_fence_default_wait, dma_fence_free, dma_fence_get, dma_fence_get_status,
+        dma_fence_init, dma_fence_put, dma_fence_set_deadline, dma_fence_signal,
+        dma_fence_synchronize_callbacks, fence_kind,
     },
 };
-
-/// Error value stored in `base.error` while members are still outstanding.
-const PENDING_ERROR: i32 = 1;
 
 /// Per-member callback node. It lives inline after the array header and starts
 /// with the callback record that the member fence links into its waiter list.
@@ -46,6 +43,8 @@ pub struct DmaFenceArray {
     pub base: DmaFence,
     num_fences: u32,
     num_pending: AtomicT,
+    /// Members never write base.error. The parent lock seals this staging once.
+    first_error: AtomicI32,
     fences: *mut *mut DmaFence,
     work: WorkItem,
     final_member: *mut DmaFence,
@@ -86,7 +85,7 @@ pub unsafe fn dma_fence_array_first(head: *mut DmaFence) -> *mut DmaFence {
     }
     // SAFETY: `head` is non-null and live per the contract, so its ops pointer
     // can be inspected.
-    if unsafe { (*head).ops } != ptr::addr_of!(DMA_FENCE_ARRAY_OPS).cast() {
+    if unsafe { fence_kind(head) } != FenceKind::Array {
         return head;
     }
     // SAFETY: the ops table identifies `head` as a fence array.
@@ -100,7 +99,7 @@ pub unsafe fn dma_fence_array_first(head: *mut DmaFence) -> *mut DmaFence {
 /// `head` must be null or a live fence.
 pub unsafe fn dma_fence_array_next(head: *mut DmaFence, index: u32) -> *mut DmaFence {
     // SAFETY: `head` is checked for null before its ops pointer is read.
-    if head.is_null() || unsafe { (*head).ops } != ptr::addr_of!(DMA_FENCE_ARRAY_OPS).cast() {
+    if head.is_null() || unsafe { fence_kind(head) } != FenceKind::Array {
         return ptr::null_mut();
     }
     // SAFETY: the ops table identifies `head` as a fence array.
@@ -191,7 +190,7 @@ pub unsafe extern "C" fn dma_fence_array_create(
             context,
             u64::from(seqno),
         );
-        (*array).base.error = PENDING_ERROR;
+        ptr::addr_of_mut!((*array).first_error).write(AtomicI32::new(0));
     }
     array
 }
@@ -277,7 +276,6 @@ unsafe fn array_deferred_work(work: *mut WorkItem) {
         // The callback's array reference pins every member, including the
         // producer's lock, until that producer has fully exited its guard.
         dma_fence_synchronize_callbacks((*array).final_member);
-        clear_pending_error(array);
         dma_fence_signal(ptr::addr_of_mut!((*array).base));
         dma_fence_put(ptr::addr_of_mut!((*array).base));
     }
@@ -294,16 +292,14 @@ unsafe fn array_member_cleanup(work: *mut WorkItem) {
         let array = (*node).array;
         let member = (*node).member;
         dma_fence_synchronize_callbacks(member);
-        // enable_signaling may have held the array lock around child callbacks.
-        // Never hold the member lock while acquiring this outer lock.
-        dma_fence_synchronize_callbacks(ptr::addr_of_mut!((*array).base));
         dma_fence_put(ptr::addr_of_mut!((*array).base));
         // The put can free this inline node; no access follows it.
     }
 }
 
 /// Member callback: records the member's error and counts it off. The last
-/// member schedules the deferred completion; others drop their array reference.
+/// member schedules deferred completion; every other slot defers disposal of
+/// its parent reference until it has left the producing member's raw guard.
 ///
 /// # Safety
 /// `callback` must be the callback field of a live `DmaFenceArrayCallback`, and
@@ -332,7 +328,8 @@ unsafe extern "C" fn array_member_signaled(member: *mut DmaFence, callback: *mut
 /// caller signals the array directly.
 ///
 /// # Safety
-/// `fence` must be a live fence array owned by the caller for this call.
+/// `fence` must be a live fence array pinned by the unique arm claimant.
+/// No parent raw guard may enclose member registration or reference disposal.
 unsafe extern "C" fn array_enable_signaling(fence: *mut DmaFence) -> bool {
     // SAFETY: `fence` is a live array per the ops-table contract. Each inline
     // callback slot is within the allocation sized in `dma_fence_array_create`.
@@ -345,24 +342,25 @@ unsafe extern "C" fn array_enable_signaling(fence: *mut DmaFence) -> bool {
             // Each armed callback keeps the array alive until it fires.
             dma_fence_get(ptr::addr_of_mut!((*array).base));
             let member = *(*array).fences.add(index as usize);
-            if dma_fence_add_callback(
+            let result = dma_fence_add_callback(
                 member,
                 ptr::addr_of_mut!((*slot).callback),
                 array_member_signaled,
-            ) != 0
-            {
-                // The member already signaled, so no callback will run for it.
-                // The enable_signaling caller still owns the array throughout
-                // its guard: this provisional get/put cannot be the last ref.
-                record_member_error(array, (*member).error);
-                dma_fence_put(ptr::addr_of_mut!((*array).base));
-                if atomic_sub_and_test(1, &(*array).num_pending) {
-                    clear_pending_error(array);
-                    return false;
-                }
+            );
+            if result == 0 {
+                // Ownership transferred. The callback/worker may already have
+                // run; never access this slot after the successful add.
+                continue;
             }
+            assert_eq!(result, -crate::compat::drm::runtime::config::ENOENT);
+            // No callback was published for this slot. The claimant holds a
+            // separate parent reference, so returning this provisional one
+            // cannot destroy the parent or its immutable members.
+            record_member_error(array, dma_fence_get_status(member));
+            atomic_sub_and_test(1, &(*array).num_pending);
+            dma_fence_put(ptr::addr_of_mut!((*array).base));
         }
-        true
+        (*array).num_pending.counter.load(Ordering::Acquire) != 0
     }
 }
 
@@ -372,69 +370,70 @@ unsafe extern "C" fn array_enable_signaling(fence: *mut DmaFence) -> bool {
 /// # Safety
 /// `fence` must be a live fence array.
 unsafe extern "C" fn array_signaled(fence: *mut DmaFence) -> bool {
-    // SAFETY: `fence` is a live array; member pointers are read within bounds.
+    // SAFETY: The query retains the array and immutable member references.
     unsafe {
         let array = fence.cast::<DmaFenceArray>();
-        let pending = atomic_read(&(*array).num_pending);
         if crate::compat::drm::sync::dma_fence::test_flag(fence, DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT) {
-            // Callbacks are armed, so the counter is authoritative.
-            if pending <= 0 {
-                clear_pending_error(array);
-                return true;
-            }
-            return false;
+            // Every uninstalled slot is still pending. Only callback/immediate
+            // registration retirement decrements this counter, once per slot.
+            return (*array).num_pending.counter.load(Ordering::Acquire) == 0;
         }
 
-        let mut remaining = pending;
+        // Before a claim, inspect the immutable original all-target. Never
+        // subtract from a snapshot of a concurrently decreasing counter.
+        let mut done = true;
         for index in 0..(*array).num_fences {
-            let member = *(*array).fences.add(index as usize);
-            if dma_fence_is_signaled(member) {
-                remaining -= 1;
-                if remaining <= 0 {
-                    clear_pending_error(array);
-                    return true;
-                }
+            let status = dma_fence_get_status(*(*array).fences.add(index as usize));
+            if status == 0 {
+                done = false;
+            } else {
+                record_member_error(array, status);
             }
         }
-        false
+        // A claim may have raced the inspection. A complete immutable scan is
+        // already a monotonic proof; otherwise consult the claimed counter.
+        done || (crate::compat::drm::sync::dma_fence::test_flag(
+            fence,
+            DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT,
+        ) && (*array).num_pending.counter.load(Ordering::Acquire) == 0)
     }
 }
 
-/// Stores a member's error as the array's error, but only while the array is
-/// still pending and has not already recorded an error. The first error wins.
+/// Stage the first observed member error independently of terminal state.
+/// Late staging cannot change the error sealed by the parent publisher.
 ///
 /// # Safety
 /// `array` must be a live fence array.
 unsafe fn record_member_error(array: *mut DmaFenceArray, error: i32) {
-    if error == 0 {
+    if error >= 0 {
         return;
     }
-    // SAFETY: `error` is a plain i32 field inside a live array header, so it is a
-    // valid atomic location for the duration of this call.
+    // SAFETY: The caller retains the array. This private atomic staging is
+    // independent of the final, parent-locked base.error.
     unsafe {
-        let _ = AtomicI32::from_ptr(ptr::addr_of_mut!((*array).base.error)).compare_exchange(
-            PENDING_ERROR,
-            error,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let _ =
+            (*array)
+                .first_error
+                .compare_exchange(0, error, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
-/// Turns the pending marker into a clean "no error" state. A recorded member
-/// error is left untouched.
+/// # Safety
+/// The caller retains the live array. This does not mutate its terminal state.
+pub(super) unsafe fn stage_error(fence: *mut DmaFence, error: i32) {
+    unsafe { record_member_error(fence.cast(), error) };
+}
+
+/// Seal the first observed member error as part of the unique parent signal.
 ///
 /// # Safety
-/// `array` must be a live fence array.
-unsafe fn clear_pending_error(array: *mut DmaFenceArray) {
-    // SAFETY: as in `record_member_error`, the field is a valid atomic location.
+/// `fence` is a live array, its parent guard is held, and it is not signaled.
+pub(super) unsafe fn publish_error_locked(fence: *mut DmaFence) {
+    // SAFETY: Only signal_with_lock calls this before the release publication.
     unsafe {
-        let _ = AtomicI32::from_ptr(ptr::addr_of_mut!((*array).base.error)).compare_exchange(
-            PENDING_ERROR,
-            0,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        (*fence).error = (*fence.cast::<DmaFenceArray>())
+            .first_error
+            .load(Ordering::Acquire);
     }
 }
 
