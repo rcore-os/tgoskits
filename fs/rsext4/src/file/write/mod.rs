@@ -26,30 +26,6 @@ struct WriteTarget {
     logical: core::ops::RangeInclusive<u32>,
 }
 
-/// Controls whether a block-data or range operation mutates logical inode
-/// timestamps and set-id privilege bits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WriteTimestampPolicy {
-    UpdateWriteAccess,
-    Preserve,
-}
-
-impl WriteTimestampPolicy {
-    pub(crate) fn into_metadata_update(self) -> Ext4InodeMetadataUpdate {
-        match self {
-            Self::UpdateWriteAccess => Ext4InodeMetadataUpdate::write_access(),
-            Self::Preserve => Ext4InodeMetadataUpdate::preserve_timestamps(),
-        }
-    }
-
-    pub(crate) fn into_truncate_update(self) -> Ext4InodeMetadataUpdate {
-        match self {
-            Self::UpdateWriteAccess => Ext4InodeMetadataUpdate::truncate_access(),
-            Self::Preserve => Ext4InodeMetadataUpdate::preserve_timestamps(),
-        }
-    }
-}
-
 /// Writes `data` into inode `inode_num` starting at byte `offset`.
 ///
 /// Empty input is a no-op. Non-empty writes allocate mappings and grow the
@@ -62,24 +38,6 @@ pub fn write_inode_data<B: BlockIo>(
     inode_num: InodeNumber,
     offset: u64,
     data: &[u8],
-) -> Ext4Result<()> {
-    write_inode_data_with_policy(
-        device,
-        fs,
-        inode_num,
-        offset,
-        data,
-        WriteTimestampPolicy::UpdateWriteAccess,
-    )
-}
-
-pub(crate) fn write_inode_data_with_policy<B: BlockIo>(
-    device: &mut Jbd2Dev<B>,
-    fs: &mut Ext4FileSystem,
-    inode_num: InodeNumber,
-    offset: u64,
-    data: &[u8],
-    timestamps: WriteTimestampPolicy,
 ) -> Ext4Result<()> {
     if data.is_empty() {
         return Ok(());
@@ -109,7 +67,7 @@ pub(crate) fn write_inode_data_with_policy<B: BlockIo>(
 
     let write = WriteSlice { offset, end, data };
     if !inode.uses_extents() {
-        return write_legacy_inode_data(device, fs, inode_num, inode, write, timestamps);
+        return write_legacy_inode_data(device, fs, inode_num, inode, write);
     }
 
     if extent_write_needs_preparation(
@@ -128,7 +86,6 @@ pub(crate) fn write_inode_data_with_policy<B: BlockIo>(
                 logical: start_lbn as u32..=end_lbn as u32,
             },
             &write,
-            timestamps,
         );
     }
 
@@ -168,20 +125,17 @@ pub(crate) fn write_inode_data_with_policy<B: BlockIo>(
         lbn += 1;
     }
 
-    let size_grew = end > old_size;
-    if size_grew {
+    if end > old_size {
         inode.i_size_lo = (end & 0xffff_ffff) as u32;
         inode.i_size_high = (end >> 32) as u32;
     }
 
-    if size_grew || timestamps != WriteTimestampPolicy::Preserve {
-        fs.finalize_inode_update(
-            device,
-            inode_num,
-            &mut inode,
-            timestamps.into_metadata_update(),
-        )?;
-    }
+    fs.finalize_inode_update(
+        device,
+        inode_num,
+        &mut inode,
+        Ext4InodeMetadataUpdate::write_access(),
+    )?;
 
     Ok(())
 }

@@ -15,24 +15,6 @@ pub fn collapse_range_inode<B: BlockIo>(
     offset: u64,
     len: u64,
 ) -> Ext4Result<()> {
-    collapse_range_inode_with_policy(
-        device,
-        fs,
-        inode_num,
-        offset,
-        len,
-        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
-    )
-}
-
-pub(super) fn collapse_range_inode_with_policy<B: BlockIo>(
-    device: &mut Jbd2Dev<B>,
-    fs: &mut Ext4FileSystem,
-    inode_num: InodeNumber,
-    offset: u64,
-    len: u64,
-    timestamps: crate::file::WriteTimestampPolicy,
-) -> Ext4Result<()> {
     let end = checked_range_end(offset, len, "fallocate:collapse_zero_length")?;
     let block_bytes = fs.block_size() as u64;
     let alignment = fs.superblock.checked_cluster_size()?;
@@ -61,7 +43,6 @@ pub(super) fn collapse_range_inode_with_policy<B: BlockIo>(
             end: end_lbn,
         },
         new_size,
-        timestamps,
     )
 }
 
@@ -72,24 +53,6 @@ pub fn insert_range_inode<B: BlockIo>(
     inode_num: InodeNumber,
     offset: u64,
     len: u64,
-) -> Ext4Result<()> {
-    insert_range_inode_with_policy(
-        device,
-        fs,
-        inode_num,
-        offset,
-        len,
-        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
-    )
-}
-
-pub(super) fn insert_range_inode_with_policy<B: BlockIo>(
-    device: &mut Jbd2Dev<B>,
-    fs: &mut Ext4FileSystem,
-    inode_num: InodeNumber,
-    offset: u64,
-    len: u64,
-    timestamps: crate::file::WriteTimestampPolicy,
 ) -> Ext4Result<()> {
     checked_range_end(offset, len, "fallocate:insert_zero_length")?;
     let block_bytes = fs.block_size() as u64;
@@ -120,7 +83,6 @@ pub(super) fn insert_range_inode_with_policy<B: BlockIo>(
             len: len / block_bytes,
         },
         new_size,
-        timestamps,
     )
 }
 
@@ -161,7 +123,6 @@ fn rebuild_shifted_extent_mapping<B: BlockIo>(
     inode: &mut Ext4Inode,
     transform: ExtentRangeTransform,
     new_size: u64,
-    timestamps: crate::file::WriteTimestampPolicy,
 ) -> Ext4Result<()> {
     let mut old_tree = ExtentTree::with_filesystem(inode, fs, inode_num);
     let old_external_blocks = old_tree.external_node_blocks(device)?;
@@ -186,7 +147,6 @@ fn rebuild_shifted_extent_mapping<B: BlockIo>(
             original_inode,
             plan,
             new_size,
-            timestamps,
         )
     })?;
     *inode = rebuilt;
@@ -200,7 +160,6 @@ fn rebuild_shifted_extent_mapping_transaction<B: BlockIo>(
     original_inode: Ext4Inode,
     plan: ShiftedExtentPlan,
     new_size: u64,
-    timestamps: crate::file::WriteTimestampPolicy,
 ) -> Ext4Result<Ext4Inode> {
     let ShiftedExtentPlan {
         mappings,
@@ -249,7 +208,7 @@ fn rebuild_shifted_extent_mapping_transaction<B: BlockIo>(
         device,
         inode_num,
         &mut rebuilt,
-        timestamps.into_metadata_update(),
+        Ext4InodeMetadataUpdate::write_access(),
     )?;
 
     for (physical_start, count) in released_data {

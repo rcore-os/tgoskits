@@ -56,49 +56,6 @@ fn cold_inode_table_has_an_explicit_lock_external_phase() {
 }
 
 #[test]
-fn detached_read_without_atime_preserves_atime() {
-    let (mut mount, number, expected) = fragmented_file();
-    let fixed_atime = Ext4Timestamp::new(1_111_000_000, 111);
-    let fixed_mtime = Ext4Timestamp::new(1_222_000_000, 222);
-    let fixed_ctime = Ext4Timestamp::new(1_333_000_000, 333);
-    mount
-        .update_inode_metadata(
-            number,
-            InodeMetadataUpdate {
-                atime: Some(fixed_atime),
-                mtime: Some(fixed_mtime),
-                ctime: Some(Ext4TimeSpec::Set(fixed_ctime)),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-    let prepared = prepare(&mut mount, number, expected.len());
-    let completed = prepared.execute(&mut Visible(&mut mount));
-    let mut output = alloc::vec![0; expected.len()];
-    let validated = mount
-        .finish_inode_read_without_atime(&completed, output.len())
-        .unwrap()
-        .unwrap();
-    let copied = validated.copy_to(&mut output).unwrap();
-    assert_eq!(&output[..copied], expected.as_slice());
-
-    let after_noatime = mount.inode(number).unwrap();
-    assert_eq!(after_noatime.atime, fixed_atime);
-    assert_eq!(after_noatime.mtime, fixed_mtime);
-    assert_eq!(after_noatime.ctime, fixed_ctime);
-
-    // Contrasting normal finish advances `atime` to the mounted clock.
-    let prepared = prepare(&mut mount, number, expected.len());
-    let completed = prepared.execute(&mut Visible(&mut mount));
-    assert_completed(&mut mount, &completed, &expected);
-    let after_normal = mount.inode(number).unwrap();
-    assert_ne!(after_normal.atime, fixed_atime);
-    assert_eq!(after_normal.mtime, fixed_mtime);
-    assert_eq!(after_normal.ctime, fixed_ctime);
-}
-
-#[test]
 fn contiguous_data_uses_one_visibility_batch_and_one_device_read() {
     let expected = alloc::vec![0x65; 128 * 1024];
     let (mut mount, number) = cold_file(&expected);

@@ -27,7 +27,6 @@ pub struct InodeResize {
     target_size: u64,
     original_size: Option<u64>,
     complete: bool,
-    timestamps: crate::file::WriteTimestampPolicy,
 }
 
 impl InodeResize {
@@ -42,15 +41,7 @@ impl InodeResize {
             target_size,
             original_size: None,
             complete: false,
-            timestamps: crate::file::WriteTimestampPolicy::UpdateWriteAccess,
         }
-    }
-
-    /// Preserves logical inode timestamps and set-id bits during this resize
-    /// when the embedding VFS manages logical metadata updates separately.
-    pub const fn without_timestamps(mut self) -> Self {
-        self.timestamps = crate::file::WriteTimestampPolicy::Preserve;
-        self
     }
 
     pub(crate) fn resume<B: BlockIo>(
@@ -75,13 +66,12 @@ impl InodeResize {
                 self.inode,
                 self.target_size,
                 TruncatePurpose::OrphanRecovery,
-                self.timestamps,
             )?;
             if fs.orphan_contains(device, self.inode)? {
                 finish_orphaned_truncate(device, fs, self.inode)?;
             }
         } else {
-            truncate_inode_with_policy(device, fs, self.inode, self.target_size, self.timestamps)?;
+            truncate_inode(device, fs, self.inode, self.target_size)?;
         }
         self.complete = true;
         Ok(())
@@ -100,22 +90,6 @@ pub fn truncate_inode<B: BlockIo>(
     inode_num: InodeNumber,
     truncate_size: u64,
 ) -> Ext4Result<()> {
-    truncate_inode_with_policy(
-        device,
-        fs,
-        inode_num,
-        truncate_size,
-        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
-    )
-}
-
-pub(crate) fn truncate_inode_with_policy<B: BlockIo>(
-    device: &mut Jbd2Dev<B>,
-    fs: &mut Ext4FileSystem,
-    inode_num: InodeNumber,
-    truncate_size: u64,
-    timestamps: crate::file::WriteTimestampPolicy,
-) -> Ext4Result<()> {
     // Size equality alone is not completion: finish an earlier shrink before
     // interpreting another resize.
     finish_pending_truncate(device, fs, inode_num)?;
@@ -125,7 +99,6 @@ pub(crate) fn truncate_inode_with_policy<B: BlockIo>(
         inode_num,
         truncate_size,
         TruncatePurpose::UserResize,
-        timestamps,
     )
 }
 
@@ -153,14 +126,7 @@ pub(crate) fn finish_pending_truncate<B: BlockIo>(
     }
     commit_published_shrink(device)?;
     let size = fs.get_inode_by_num(device, inode_num)?.size();
-    truncate_inode_mapping(
-        device,
-        fs,
-        inode_num,
-        size,
-        TruncatePurpose::OrphanRecovery,
-        crate::file::WriteTimestampPolicy::Preserve,
-    )?;
+    truncate_inode_mapping(device, fs, inode_num, size, TruncatePurpose::OrphanRecovery)?;
     finish_orphaned_truncate(device, fs, inode_num)
 }
 
@@ -176,7 +142,6 @@ pub(crate) fn recover_linked_truncate_inode<B: BlockIo>(
         inode_num,
         truncate_size,
         TruncatePurpose::OrphanRecovery,
-        crate::file::WriteTimestampPolicy::Preserve,
     )?;
     finish_orphaned_truncate(device, fs, inode_num)
 }
@@ -186,14 +151,7 @@ pub(crate) fn truncate_inode_for_reap<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     inode_num: InodeNumber,
 ) -> Ext4Result<()> {
-    truncate_inode_mapping(
-        device,
-        fs,
-        inode_num,
-        0,
-        TruncatePurpose::FinalReap,
-        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
-    )
+    truncate_inode_mapping(device, fs, inode_num, 0, TruncatePurpose::FinalReap)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -219,9 +177,7 @@ fn truncate_inode_mapping<B: BlockIo>(
     inode_num: InodeNumber,
     truncate_size: u64,
     purpose: TruncatePurpose,
-    timestamps: crate::file::WriteTimestampPolicy,
 ) -> Ext4Result<()> {
-    let truncate_update = timestamps.into_truncate_update();
     let mut inode = fs.get_inode_by_num(device, inode_num)?;
 
     if inode.is_symlink() && !purpose.accepts_non_file() {
@@ -256,7 +212,12 @@ fn truncate_inode_mapping<B: BlockIo>(
         zero_mapped_inode_tail(device, fs, inode_num, &mut inode, old_size)?;
         inode.i_size_lo = truncate_size as u32;
         inode.i_size_high = (truncate_size >> 32) as u32;
-        fs.finalize_inode_update(device, inode_num, &mut inode, truncate_update)?;
+        fs.finalize_inode_update(
+            device,
+            inode_num,
+            &mut inode,
+            Ext4InodeMetadataUpdate::truncate_access(),
+        )?;
         return Ok(());
     }
 
@@ -285,14 +246,11 @@ fn truncate_inode_mapping<B: BlockIo>(
             let published = publish_truncate_before_zeroing(
                 device,
                 fs,
+                inode_num,
                 &mut inode,
-                PublishTruncateSpec {
-                    inode_num,
-                    truncate_size,
-                    purpose,
-                    restarts: restart_limit.is_some(),
-                    truncate_update,
-                },
+                truncate_size,
+                purpose,
+                restart_limit.is_some(),
             )?;
             zero_mapped_inode_tail(device, fs, inode_num, &mut inode, truncate_size)?;
             if let Some(credit_limit) = restart_limit {
@@ -313,7 +271,7 @@ fn truncate_inode_mapping<B: BlockIo>(
                         fs,
                         inode_num,
                         &mut inode,
-                        truncate_update,
+                        Ext4InodeMetadataUpdate::truncate_access(),
                     );
                 }
             } else {
@@ -322,7 +280,7 @@ fn truncate_inode_mapping<B: BlockIo>(
                     fs,
                     inode_num,
                     &mut inode,
-                    truncate_update,
+                    Ext4InodeMetadataUpdate::truncate_access(),
                     Some(truncate_size),
                     MetadataTransactionStep {
                         start: MetadataTransactionStart::Join,
@@ -338,7 +296,12 @@ fn truncate_inode_mapping<B: BlockIo>(
 
         inode.i_size_lo = (truncate_size & 0xffff_ffff) as u32;
         inode.i_size_high = (truncate_size >> 32) as u32;
-        return fs.finalize_inode_update(device, inode_num, &mut inode, truncate_update);
+        return fs.finalize_inode_update(
+            device,
+            inode_num,
+            &mut inode,
+            Ext4InodeMetadataUpdate::truncate_access(),
+        );
     }
 
     let truncate_plan =
@@ -359,14 +322,11 @@ fn truncate_inode_mapping<B: BlockIo>(
     let published = publish_truncate_before_zeroing(
         device,
         fs,
+        inode_num,
         &mut inode,
-        PublishTruncateSpec {
-            inode_num,
-            truncate_size,
-            purpose,
-            restarts: restart_limit.is_some(),
-            truncate_update,
-        },
+        truncate_size,
+        purpose,
+        restart_limit.is_some(),
     )?;
     zero_mapped_inode_tail(device, fs, inode_num, &mut inode, truncate_size)?;
     if let Some(credit_limit) = restart_limit {
@@ -387,7 +347,7 @@ fn truncate_inode_mapping<B: BlockIo>(
                 fs,
                 inode_num,
                 &mut inode,
-                truncate_update,
+                Ext4InodeMetadataUpdate::truncate_access(),
             );
         }
     } else {
@@ -396,7 +356,7 @@ fn truncate_inode_mapping<B: BlockIo>(
             fs,
             inode_num,
             &mut inode,
-            truncate_update,
+            Ext4InodeMetadataUpdate::truncate_access(),
             Some(truncate_size),
             MetadataTransactionStep {
                 start: MetadataTransactionStart::Join,
@@ -450,27 +410,15 @@ pub fn truncate<B: BlockIo>(
 /// size over a zeroed tail. A shrink to a block boundary that fits in one
 /// transaction zeroes nothing and needs neither. Orphan recovery and the final
 /// reap shrink an inode whose size is already on disk.
-struct PublishTruncateSpec {
-    inode_num: InodeNumber,
-    truncate_size: u64,
-    purpose: TruncatePurpose,
-    restarts: bool,
-    truncate_update: Ext4InodeMetadataUpdate,
-}
-
 fn publish_truncate_before_zeroing<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
     inode: &mut Ext4Inode,
-    spec: PublishTruncateSpec,
+    truncate_size: u64,
+    purpose: TruncatePurpose,
+    restarts: bool,
 ) -> Ext4Result<bool> {
-    let PublishTruncateSpec {
-        inode_num,
-        truncate_size,
-        purpose,
-        restarts,
-        truncate_update,
-    } = spec;
     let zeroes_tail = !truncate_size.is_multiple_of(fs.block_size() as u64);
     if purpose != TruncatePurpose::UserResize || !(restarts || zeroes_tail) {
         return Ok(false);
@@ -485,7 +433,12 @@ fn publish_truncate_before_zeroing<B: BlockIo>(
         let mut updated = original_inode;
         updated.i_size_lo = truncate_size as u32;
         updated.i_size_high = (truncate_size >> 32) as u32;
-        fs.finalize_inode_update(device, inode_num, &mut updated, truncate_update)?;
+        fs.finalize_inode_update(
+            device,
+            inode_num,
+            &mut updated,
+            Ext4InodeMetadataUpdate::truncate_access(),
+        )?;
         fs.add_orphan(device, inode_num)?;
         updated = fs.get_inode_by_num(device, inode_num)?;
         fs.inodetable_cache.flush(device, inode_num)?;

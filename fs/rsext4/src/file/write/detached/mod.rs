@@ -22,16 +22,14 @@ struct WriteMetadata {
     inode: InodeNumber,
     end: u64,
     unwritten: Option<PreparedUnwrittenWrite>,
-    timestamps: WriteTimestampPolicy,
 }
 
 impl PreparedFileWrite {
-    pub(crate) fn prepare_with_policy<B: BlockIo>(
+    pub(crate) fn prepare<B: BlockIo>(
         device: &mut Jbd2Dev<B>,
         fs: &mut Ext4FileSystem,
         number: InodeNumber,
         bytes: core::ops::Range<u64>,
-        timestamps: WriteTimestampPolicy,
     ) -> Ext4Result<Self> {
         let block_bytes = fs.block_size() as u64;
         let start =
@@ -71,7 +69,6 @@ impl PreparedFileWrite {
                 inode: number,
                 end: bytes.end,
                 unwritten,
-                timestamps,
             },
             writes,
         })
@@ -110,28 +107,19 @@ impl CompletedFileWrite {
         self.result?;
         device.discard_detached_data_image()?;
         if let Some(unwritten) = &mut self.metadata.unwritten {
-            return unwritten.finish_detached(
-                device,
-                fs,
-                self.metadata.end,
-                self.metadata.timestamps,
-            );
+            return unwritten.finish_detached(device, fs, self.metadata.end);
         }
         let number = self.metadata.inode;
         let mut inode = fs.get_inode_by_num(device, number)?;
-        let size_grew = self.metadata.end > inode.size();
-        if size_grew {
+        if self.metadata.end > inode.size() {
             inode.i_size_lo = self.metadata.end as u32;
             inode.i_size_high = (self.metadata.end >> 32) as u32;
         }
-        if size_grew || self.metadata.timestamps != WriteTimestampPolicy::Preserve {
-            fs.finalize_inode_update(
-                device,
-                number,
-                &mut inode,
-                self.metadata.timestamps.into_metadata_update(),
-            )?;
-        }
-        Ok(())
+        fs.finalize_inode_update(
+            device,
+            number,
+            &mut inode,
+            Ext4InodeMetadataUpdate::write_access(),
+        )
     }
 }

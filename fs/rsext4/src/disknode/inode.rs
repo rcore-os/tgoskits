@@ -398,6 +398,11 @@ impl Ext4Inode {
     /// Non-regular inodes (such as setgid directories) are left unchanged. On
     /// regular files, `S_ISUID` is always cleared and `S_ISGID` is cleared only
     /// when the group execute bit (`S_IXGRP`) is set.
+    ///
+    /// Note: Linux `setattr_should_drop_suidgid` also checks caller credentials
+    /// (whether the writer holds `CAP_FSETID` or belongs to the file's group).
+    /// Because `rsext4` does not track process credentials, credential-dependent
+    /// decisions are handled by the embedding VFS/OS layer.
     pub fn clear_setid_bits_for_content_change(&mut self) {
         if !self.is_file() {
             return;

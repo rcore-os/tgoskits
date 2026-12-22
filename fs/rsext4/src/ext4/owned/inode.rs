@@ -367,40 +367,6 @@ where
         self.inspect_inode(number, inode)
     }
 
-    /// Updates only `atime` for an implicit read without altering `ctime`.
-    ///
-    /// Returns [`Ext4ErrorKind::ReadOnly`] on read-only mounts and
-    /// [`Ext4ErrorKind::NotFound`] for unallocated inode numbers. When
-    /// [`InodeFlags::NO_ATIME`] is set on the inode, the update is silently
-    /// skipped and returns `Ok(())`.
-    pub fn update_inode_atime(
-        &mut self,
-        number: InodeNumber,
-        atime: Ext4Timestamp,
-    ) -> Ext4Result<()> {
-        self.ensure_writable("inode:update_atime")?;
-        if !self
-            .filesystem
-            .inode_is_allocated_checked(&mut self.device, number)?
-        {
-            return Err(Ext4Error::not_found().with_operation("inode:update_atime_unallocated"));
-        }
-        let mut inode = self.filesystem.get_inode_by_num(&mut self.device, number)?;
-        if inode.i_flags & Ext4Inode::EXT4_NOATIME_FL != 0 {
-            return Ok(());
-        }
-        self.filesystem.finalize_inode_update(
-            &mut self.device,
-            number,
-            &mut inode,
-            Ext4InodeMetadataUpdate {
-                reason: Ext4MetadataReason::Read,
-                atime: Some(Ext4TimeSpec::Set(atime)),
-                ..Default::default()
-            },
-        )
-    }
-
     pub(super) fn inspect_inode(
         &self,
         number: InodeNumber,
@@ -419,26 +385,6 @@ where
         offset: u64,
         output: &mut [u8],
     ) -> Ext4Result<usize> {
-        self.read_inode_inner(number, offset, output, true)
-    }
-
-    /// Reads file contents for backing cache population without updating `atime`.
-    pub fn read_inode_without_atime(
-        &mut self,
-        number: InodeNumber,
-        offset: u64,
-        output: &mut [u8],
-    ) -> Ext4Result<usize> {
-        self.read_inode_inner(number, offset, output, false)
-    }
-
-    fn read_inode_inner(
-        &mut self,
-        number: InodeNumber,
-        offset: u64,
-        output: &mut [u8],
-        update_atime: bool,
-    ) -> Ext4Result<usize> {
         self.ensure_mounted("inode:read")?;
         self.writes.ensure_inode_idle(number)?;
         let copied = read_inode_data_into(
@@ -448,7 +394,7 @@ where
             offset,
             output,
         )?;
-        if update_atime && copied != 0 && !self.options.readonly {
+        if copied != 0 && !self.options.readonly {
             self.filesystem
                 .touch_inode_atime_if_needed(&mut self.device, number)?;
         }
@@ -467,33 +413,12 @@ where
     ) -> Ext4Result<()> {
         self.ensure_writable("inode:write")?;
         self.writes.ensure_inode_idle(number)?;
-        crate::file::write_inode_data_with_policy(
+        write_inode_data(
             &mut self.device,
             &mut self.filesystem,
             number,
             offset,
             input,
-            crate::file::WriteTimestampPolicy::UpdateWriteAccess,
-        )
-    }
-
-    /// Writes data to backing blocks without mutating logical write timestamps
-    /// (`mtime`/`ctime`) or setuid/setgid bits.
-    pub fn write_inode_without_timestamps(
-        &mut self,
-        number: InodeNumber,
-        offset: u64,
-        input: &[u8],
-    ) -> Ext4Result<()> {
-        self.ensure_writable("inode:write_without_timestamps")?;
-        self.writes.ensure_inode_idle(number)?;
-        crate::file::write_inode_data_with_policy(
-            &mut self.device,
-            &mut self.filesystem,
-            number,
-            offset,
-            input,
-            crate::file::WriteTimestampPolicy::Preserve,
         )
     }
 
@@ -550,36 +475,13 @@ where
     ) -> Ext4Result<()> {
         self.ensure_writable("inode:operate_range")?;
         self.writes.ensure_inode_idle(number)?;
-        crate::file::operate_inode_range_with_policy(
+        operate_inode_range(
             &mut self.device,
             &mut self.filesystem,
             number,
             offset,
             len,
             operation,
-            crate::file::WriteTimestampPolicy::UpdateWriteAccess,
-        )
-    }
-
-    /// Applies one allocation or mapping operation to a byte range without
-    /// mutating logical timestamps (`mtime`/`ctime`) or setuid/setgid bits.
-    pub fn operate_inode_range_without_timestamps(
-        &mut self,
-        number: InodeNumber,
-        offset: u64,
-        len: u64,
-        operation: RangeOperation,
-    ) -> Ext4Result<()> {
-        self.ensure_writable("inode:operate_range_without_timestamps")?;
-        self.writes.ensure_inode_idle(number)?;
-        crate::file::operate_inode_range_with_policy(
-            &mut self.device,
-            &mut self.filesystem,
-            number,
-            offset,
-            len,
-            operation,
-            crate::file::WriteTimestampPolicy::Preserve,
         )
     }
 }

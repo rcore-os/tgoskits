@@ -277,7 +277,6 @@ pub(super) fn punch_legacy_blocks<B: BlockIo>(
     mut inode: Ext4Inode,
     offset: u64,
     end: u64,
-    metadata_update: Ext4InodeMetadataUpdate,
 ) -> Ext4Result<()> {
     let block_bytes = fs.block_size() as u64;
     let full_start = offset.div_ceil(block_bytes);
@@ -306,14 +305,20 @@ pub(super) fn punch_legacy_blocks<B: BlockIo>(
             full_end,
             credit_limit,
         )?;
-        finalize_restarted_inode_update(device, fs, inode_num, &mut inode, metadata_update)
+        finalize_restarted_inode_update(
+            device,
+            fs,
+            inode_num,
+            &mut inode,
+            Ext4InodeMetadataUpdate::write_access(),
+        )
     } else {
         commit_legacy_mapping_removal(
             device,
             fs,
             inode_num,
             &mut inode,
-            metadata_update,
+            Ext4InodeMetadataUpdate::write_access(),
             None,
             MetadataTransactionStep {
                 start: MetadataTransactionStart::Join,

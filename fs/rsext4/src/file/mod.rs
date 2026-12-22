@@ -58,8 +58,7 @@ pub use io::{
     read_inode_data_into, truncate, truncate_inode, zero_range_inode,
 };
 pub(crate) use io::{
-    finish_pending_truncate, operate_inode_range_with_policy, recover_linked_truncate_inode,
-    truncate_inode_for_reap,
+    finish_pending_truncate, recover_linked_truncate_inode, truncate_inode_for_reap,
 };
 pub use link::link;
 pub(crate) use link::link_inode_at_with_effect;
@@ -68,14 +67,29 @@ pub use read_plan::{CompletedFileRead, PreparedFileRead};
 pub(crate) use read_plan::{FileBlockRead, FileReadMapping, MAX_READ_BYTES};
 pub use rename::{RenameEffect, RenameMutationEffect, RenameOptions, RenameOutcome, rename};
 pub(crate) use rename::{RenameEntryRequest, rename_inode_at_with_effect};
-pub(crate) use write::{
-    CompletedFileWrite, PreparedFileWrite, WriteTimestampPolicy, write_inode_data_with_policy,
-};
+pub(crate) use write::{CompletedFileWrite, PreparedFileWrite};
 pub use write::{write_file, write_inode_data};
 pub use xattr::{XattrName, XattrNamespace, XattrSetMode};
 pub(crate) use xattr::{get_inode_xattr, list_inode_xattrs, remove_inode_xattr, set_inode_xattr};
 
 pub(crate) use crate::dir::ParentDirEntry;
+
+/// Controls whether a block-data or range operation mutates logical inode
+/// timestamps and set-id privilege bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteTimestampPolicy {
+    UpdateWriteAccess,
+    Preserve,
+}
+
+impl WriteTimestampPolicy {
+    pub(crate) fn into_metadata_update(self) -> Ext4InodeMetadataUpdate {
+        match self {
+            Self::UpdateWriteAccess => Ext4InodeMetadataUpdate::write_access(),
+            Self::Preserve => Ext4InodeMetadataUpdate::preserve_timestamps(),
+        }
+    }
+}
 
 /// Returns the directory-entry type Linux derives from a recognized inode mode.
 pub(crate) const fn directory_entry_type_for_mode(mode: u16) -> Option<u8> {
