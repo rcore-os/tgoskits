@@ -152,6 +152,14 @@ impl Owner {
                         return;
                     }
                     let result = self.activate_host_windows(completion.id());
+                    if let Err(error) = &result {
+                        warn!(
+                            "{instance:?} operation={:?} state={:?} activate host windows for \
+                             GPA={addr:?} access={access_flags:?}: {error}",
+                            completion.id(),
+                            self.state,
+                        );
+                    }
                     completion.finish(result.map(|()| GuestReply::RetryInstruction));
                     return;
                 }
@@ -181,7 +189,16 @@ impl Owner {
                 completion.finish(reply);
             }
             GuestRequest::OwnedConfigWrite(pending) => {
+                let bdf = pending.bdf();
                 let result = self.publish_pci_write(completion.id(), pending);
+                if let Err(error) = &result {
+                    warn!(
+                        "{instance:?} operation={:?} state={:?} publish PCI configuration \
+                         function={bdf}: {error}",
+                        completion.id(),
+                        self.state,
+                    );
+                }
                 completion.finish(result.map(|()| GuestReply::ConfigWriteCommitted));
             }
             GuestRequest::Hypercall {

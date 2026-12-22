@@ -171,7 +171,9 @@ impl Owner {
     ) -> AxVmResult {
         let running = self.state == VmStatus::Running;
         if running {
-            self.pause(operation)?;
+            // The shared BAR's storage stays owned by its link, even with
+            // decoding disabled. These writes change CPU translations only.
+            self.pause_run(operation)?;
         } else if self.state != VmStatus::Paused {
             return Err(self.transition_error(VmStatus::Paused, "publish PCI configuration"));
         }
@@ -212,7 +214,7 @@ impl Owner {
         // the CPU owners install the new root. Revocation still needs a driver
         // or IOMMU quiescence capability; CPU stop is not evidence of DMA stop.
         if matches!(&update, MemoryUpdate::Unmap(_))
-            && let Some(blocker) = self.prepared_host_dma_blocker()
+            && let Some(blocker) = self.prepared_host_dma().revoke_blocker()
         {
             return Err(blocker.into_error("update guest memory"));
         }

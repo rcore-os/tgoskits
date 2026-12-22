@@ -8,7 +8,9 @@ use std::{
 };
 
 use axaddrspace::LinearMapping;
-use axdevice::{DeviceNodeId, DirectMapping, IvshmemDirectPlan};
+use axdevice::{
+    DeviceNodeId, DirectMapping, HostMappingOwner, IvshmemDirectPlan, ResolvedDeviceGraph,
+};
 use axdevice_base::{DeviceError, DeviceResult, GuestMemoryAccess};
 use axvm_types::{GuestPhysAddr, GuestRamAccess, HostPhysAddr, HostVirtAddr, MappingFlags};
 
@@ -399,9 +401,14 @@ pub(crate) struct CommittedMappings {
     /// Reserved direct-mapping apertures, including BARs that are not enabled.
     apertures: Arc<[(DeviceNodeId, DirectMapping)]>,
     /// Reserved host MMIO stays in the snapshot even before first access.
-    host_windows: Arc<[VmStage2Mapping]>,
+    host_windows: Arc<[HostWindow]>,
     host_windows_active: bool,
     platform_mapping: Option<LinearMapping>,
+}
+
+struct HostWindow {
+    mapping: VmStage2Mapping,
+    owners: Vec<HostMappingOwner>,
 }
 
 impl CommittedMappings {
@@ -476,11 +483,28 @@ impl CommittedMappings {
         mut self,
         apertures: &[(DeviceNodeId, DirectMapping)],
         host_windows: &[VmStage2Mapping],
+        graph: Option<&ResolvedDeviceGraph>,
         host_windows_active: bool,
         platform_mapping: Option<LinearMapping>,
     ) -> Self {
         self.apertures = Arc::from(apertures);
-        self.host_windows = Arc::from(host_windows);
+        self.host_windows = host_windows
+            .iter()
+            .map(|&mapping| {
+                // The layout merged, page-rounded or cut the graph's spans.
+                // A surviving byte of an assignment carries its owner to the
+                // whole exposed leaf. A removed page contributes no owner.
+                let start = mapping.gpa.as_usize() as u64;
+                let end = start + mapping.size as u64;
+                let owners = graph
+                    .into_iter()
+                    .flat_map(ResolvedDeviceGraph::nodes)
+                    .flat_map(|node| node.host_mapping_owners())
+                    .filter_map(|owner| owner.clipped(start..end))
+                    .collect();
+                HostWindow { mapping, owners }
+            })
+            .collect();
         self.host_windows_active = host_windows_active;
         self.platform_mapping = platform_mapping;
         self
@@ -495,9 +519,12 @@ impl CommittedMappings {
             if plan.mappings().iter().any(|mapping| {
                 let start = mapping.gpa_base() as usize;
                 let end = start + mapping.size() as usize;
-                self.host_windows.iter().any(|window| {
-                    start < window.gpa.as_usize() + window.size && window.gpa.as_usize() < end
-                })
+                self.host_windows
+                    .iter()
+                    .map(|window| window.mapping)
+                    .any(|window| {
+                        start < window.gpa.as_usize() + window.size && window.gpa.as_usize() < end
+                    })
             }) {
                 return Err(AxVmError::resource_conflict(
                     "guest BAR",
@@ -517,6 +544,7 @@ impl CommittedMappings {
         };
         self.host_windows
             .iter()
+            .map(|window| window.mapping)
             .any(|m| overlaps(m.gpa.as_usize(), m.size))
             || self
                 .platform_mapping
@@ -537,6 +565,7 @@ impl CommittedMappings {
             && self
                 .host_windows
                 .iter()
+                .map(|window| window.mapping)
                 .any(|m| m.gpa <= addr && addr < m.gpa + m.size && m.flags.contains(flags))
     }
 
@@ -544,16 +573,22 @@ impl CommittedMappings {
         self.host_windows_active = true;
     }
 
-    pub(crate) fn host_mmio_blocker(&self) -> Option<HostDmaBlocker> {
-        if !self.host_windows_active {
-            return None;
-        }
+    pub(crate) fn active_host_windows(
+        &self,
+    ) -> impl Iterator<Item = (HostDmaBlocker, &[HostMappingOwner])> {
         self.host_windows
-            .first()
-            .map(|mapping| HostDmaBlocker::HostMapping {
-                guest_base: mapping.gpa,
-                host_base: mapping.hpa,
-                length: mapping.size,
+            .iter()
+            .filter(|_| self.host_windows_active)
+            .map(|window| {
+                let mapping = window.mapping;
+                (
+                    HostDmaBlocker::HostMapping {
+                        guest_base: mapping.gpa,
+                        host_base: mapping.hpa,
+                        length: mapping.size,
+                    },
+                    window.owners.as_slice(),
+                )
             })
     }
 
@@ -571,6 +606,7 @@ impl CommittedMappings {
                 self.host_windows
                     .iter()
                     .filter(|_| self.host_windows_active)
+                    .map(|window| window.mapping)
                     .map(|window| LinearMapping {
                         guest: window.gpa,
                         host: window.hpa,
@@ -1436,7 +1472,7 @@ mod tests {
         };
         let initial = CommittedMappings::from_leases(revision(1), &[allocated(BASE, rw)])
             .unwrap()
-            .with_device_windows(&[], &[mmio], false, None);
+            .with_device_windows(&[], &[mmio], None, false, None);
         let window = GuestRange::new(mmio.gpa, PAGE).unwrap();
         assert!(initial.overlaps_device_window(window));
         assert!(initial.permits_host_fault(mmio.gpa, MappingFlags::READ));
@@ -1459,8 +1495,8 @@ mod tests {
         next.activate_host_windows();
         assert!(!next.permits_host_fault(mmio.gpa, MappingFlags::READ));
         assert!(matches!(
-            next.host_mmio_blocker(),
-            Some(HostDmaBlocker::HostMapping { .. })
+            next.active_host_windows().next(),
+            Some((HostDmaBlocker::HostMapping { .. }, []))
         ));
         let revoked = next
             .commit(&MemoryUpdate::Unmap(grant_range), revision(4))

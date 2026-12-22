@@ -158,8 +158,8 @@ impl fmt::Display for HostDmaBlocker {
                 length,
             } => write!(
                 f,
-                "direct host mapping GPA={:#x} HPA={:#x} length={length:#x} has no DMA retirement \
-                 capability",
+                "cannot confirm DMA retirement for host assignment at GPA={:#x} HPA={:#x} \
+                 length={length:#x}",
                 guest_base.as_usize(),
                 host_base.as_usize(),
             ),

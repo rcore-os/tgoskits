@@ -71,8 +71,8 @@ pub use fw_cfg::{
 };
 pub use graph::{
     DeclaredDeviceGraph, DeviceFirmwareBinding, DeviceGraphBuilder, DeviceGraphError, DeviceNodeId,
-    DeviceNodeKind, DeviceNodeSpec, HostPassthroughMapping, ResolvedDeviceGraph,
-    ResolvedDeviceNode,
+    DeviceNodeKind, DeviceNodeSpec, HostDmaCapability, HostMappingOwner, HostPassthroughMapping,
+    ResolvedDeviceGraph, ResolvedDeviceNode,
 };
 pub use interrupt::{ControllerRegistration, InterruptRegistrationError};
 pub use ivshmem::{

@@ -25,6 +25,84 @@ static FAIL_PREPARATION: AtomicBool = AtomicBool::new(false);
 static FAIL_START: AtomicBool = AtomicBool::new(false);
 static FAIL_BEFORE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static FAILED_SIGNALS: Mutex<Option<Weak<RunSignals>>> = Mutex::new(None);
+static MANAGED_OWNERS: Mutex<Option<[Arc<ControlledStop>; 2]>> = Mutex::new(None);
+const MANAGED_VM: usize = 105;
+
+/// A controlled device result, not a DMA engine or a guest-visible workload.
+struct ControlledStop {
+    ready: AtomicBool,
+    stopped: AtomicBool,
+}
+
+impl axdevice::DeviceLifecycle for ControlledStop {
+    fn reset(&self) -> axdevice::DeviceManagerResult {
+        unreachable!("this fixture never resets a host assignment")
+    }
+
+    fn suspend(&self) -> axdevice::DeviceManagerResult {
+        unreachable!("this fixture never suspends a host assignment")
+    }
+
+    fn resume(&self) -> axdevice::DeviceManagerResult {
+        unreachable!("this fixture never resumes a host assignment")
+    }
+
+    fn stop(&self) -> axdevice::DeviceManagerResult {
+        if !self.ready.load(Ordering::Acquire) {
+            return Err(axdevice::DeviceManagerError::InvalidState {
+                operation: "test managed stop",
+                detail: "stop not confirmed yet".into(),
+            });
+        }
+        assert!(
+            !self.stopped.swap(true, Ordering::AcqRel),
+            "a terminally stopped owner must not be stopped again"
+        );
+        Ok(())
+    }
+}
+
+fn managed_node(
+    id: axdevice::DeviceNodeId,
+    _request: &axvmconfig::VirtualDeviceRequest,
+    _context: &crate::DeviceInstantiationContext,
+) -> Result<axdevice::DeviceNodeSpec, crate::ConfiguredDeviceError> {
+    use axdevice::{
+        DeviceNodeSpec, DeviceRequirements, HostDmaCapability, HostMappingOwner,
+        HostPassthroughMapping, ResourceRequest, ResourceSlot,
+    };
+
+    // An unused virtio-mmio slot in the existing QEMU fixture. The guest never
+    // accesses this page and the controlled owners never issue physical DMA.
+    let mapping = HostPassthroughMapping::new(0x0a00_5000, 0x0a00_5000, 0x1000).unwrap();
+    let owners = MANAGED_OWNERS.lock().unwrap().as_ref().unwrap().clone();
+    let assignments = owners
+        .into_iter()
+        .enumerate()
+        .map(|(index, owner)| {
+            // SAFETY: this fixture exclusively reserves the QEMU slot above
+            // for this node, and each handle is a controlled stop result that
+            // owns neither the host mapping nor physical DMA.
+            unsafe {
+                HostMappingOwner::unmanaged(format!("controlled-{index}"), mapping)
+                    .with_dma_capability(HostDmaCapability::Managed(owner))
+            }
+        })
+        .collect();
+    let requirements = DeviceRequirements::new()
+        .with_mmio(
+            ResourceSlot::new("registers").unwrap(),
+            mapping.length(),
+            1,
+            ResourceRequest::Fixed(mapping.guest_base()),
+        )
+        .unwrap();
+    // SAFETY: this fixture exclusively reserves the unused QEMU slot above.
+    // Both owners are controlled stop results with no physical DMA activity.
+    Ok(unsafe {
+        DeviceNodeSpec::host_passthrough(id, requirements).with_host_mapping(mapping, assignments)
+    })
+}
 
 pub(super) fn after_boot_mappings(owner: &Owner) -> AxVmResult {
     if owner.vm.id() == FAILED_PREPARATION_VM && FAIL_PREPARATION.swap(false, Ordering::AcqRel) {
@@ -133,6 +211,24 @@ fn create_plan(id: usize, cpus: usize, mmio_page: Option<usize>) -> VmCreatePlan
     .unwrap();
     let mut catalog = crate::ConfiguredDeviceCatalog::new();
     crate::machine::register_devices(&mut catalog).unwrap();
+    let virtual_device_requests = if id == MANAGED_VM {
+        catalog
+            .register(
+                "lifecycle-tests",
+                crate::ConfiguredModelRegistration {
+                    model: "controlled-stop",
+                    create: managed_node,
+                },
+            )
+            .unwrap();
+        vec![axvmconfig::VirtualDeviceRequest {
+            id: "controlled-stop".into(),
+            model: "controlled-stop".into(),
+            options: Default::default(),
+        }]
+    } else {
+        Vec::new()
+    };
     let mut config = AxVMConfig::new(AxVMConfigParams {
         id,
         name: guest.base.name.clone(),
@@ -158,6 +254,7 @@ fn create_plan(id: usize, cpus: usize, mmio_page: Option<usize>) -> VmCreatePlan
             })
             .collect(),
         virtual_device_catalog: Arc::new(catalog),
+        virtual_device_requests,
         ..Default::default()
     });
     let boot = prepare_guest_boot(&mut config, guest, &*images).unwrap();
@@ -223,6 +320,66 @@ fn assert_retained(before: &crate::VmSnapshot, after: &crate::VmSnapshot) {
 
 mod cases {
     use super::*;
+
+    #[axtest::axtest]
+    fn managed_stop_retains_backing_until_management_retry_confirms_all_owners() {
+        for destroy_retry in [false, true] {
+            let pending = Arc::new(ControlledStop {
+                ready: AtomicBool::new(false),
+                stopped: AtomicBool::new(false),
+            });
+            let completed = Arc::new(ControlledStop {
+                ready: AtomicBool::new(true),
+                stopped: AtomicBool::new(false),
+            });
+            *MANAGED_OWNERS.lock().unwrap() = Some([pending.clone(), completed.clone()]);
+            let manager = VmManager::new().unwrap();
+            let vm = manager
+                .create(create_plan(MANAGED_VM, 1, None))
+                .unwrap()
+                .wait()
+                .unwrap();
+            let run = vm.start().unwrap().wait().unwrap();
+            let grant = add_dynamic_grant(&vm, run);
+            let memory = vm.guest_memory(run).unwrap();
+            memory.write_bytes(grant.start(), &[0x5a]).unwrap();
+            let before = vm.snapshot();
+            assert!(before.memory.nested_page_table_root.is_some());
+
+            assert!(vm.stop(StopReason::Clean).unwrap().wait().is_err());
+            let retained = vm.snapshot();
+            assert_eq!(retained.state, VmStatus::Stopped);
+            assert_eq!(retained.run, Some(run));
+            assert_retained(&before, &retained);
+            assert!(!pending.stopped.load(Ordering::Acquire));
+            assert!(completed.stopped.load(Ordering::Acquire));
+
+            // A reset is also a cleanup retry, never permission to replace a
+            // root whose remaining device has not confirmed its stop.
+            assert!(vm.reset().unwrap().wait().is_err());
+            let still_retained = vm.snapshot();
+            assert_eq!(still_retained.run, Some(run));
+            assert_retained(&before, &still_retained);
+            assert!(vm.start().unwrap().wait().is_err());
+
+            pending.ready.store(true, Ordering::Release);
+            if destroy_retry {
+                vm.destroy().unwrap().wait().unwrap();
+            } else {
+                vm.stop(StopReason::Clean).unwrap().wait().unwrap();
+            }
+            let released = vm.snapshot();
+            assert_eq!(released.run_retirement, Some(RunRetirement::Released));
+            // The snapshot keeps reporting the last generation after it retired.
+            assert_eq!(released.run, Some(run));
+            assert!(released.memory.nested_page_table_root.is_none());
+            assert!(released.memory.total_bytes < before.memory.total_bytes);
+            assert!(memory.read_bytes(grant.start(), &mut [0]).is_err());
+            assert!(pending.stopped.load(Ordering::Acquire));
+            manager.shutdown().unwrap();
+            *MANAGED_OWNERS.lock().unwrap() = None;
+        }
+    }
 
     #[axtest::axtest]
     fn failed_preparation_releases_the_unexposed_stage2_and_host_reservation() {
@@ -344,6 +501,26 @@ mod cases {
             memory.write_bytes(grant.start(), &[0x5a]).unwrap();
             let before = vm.snapshot();
             assert_eq!(before.cpu.running_vcpu_count, cpus);
+            let revoke =
+                OwnedRamUpdate::revoke(MemoryRevision { run, sequence: 2 }, grant).unwrap();
+            let refused = vm
+                .update_owned_ram(revoke)
+                .unwrap()
+                .wait()
+                .expect_err("revocation must be refused while DMA retirement is unproven");
+            assert!(vm.pause().unwrap().wait().is_err());
+            assert!(vm.reset().unwrap().wait().is_err());
+            let unchanged = vm.snapshot();
+            assert_eq!(unchanged.run, Some(run));
+            assert_eq!(unchanged.state, VmStatus::Running);
+            assert_eq!(unchanged.cpu.running_vcpu_count, cpus);
+            assert_eq!(
+                unchanged.memory.nested_page_table_root,
+                before.memory.nested_page_table_root
+            );
+            let mut backing = [0];
+            memory.read_bytes(grant.start(), &mut backing).unwrap();
+            assert_eq!(backing, [0x5a]);
             FAIL_BEFORE_SHUTDOWN.store(cpus == 2, Ordering::Release);
             memory
                 .write_bytes((MAILBOX + 8).into(), &1u32.to_le_bytes())
@@ -375,7 +552,12 @@ mod cases {
                     })
                 ));
             } else {
-                assert!(after.last_failure.is_none());
+                // The refused revocation is the only failure recorded for this
+                // run; a clean guest reset adds none of its own.
+                assert_eq!(
+                    after.last_failure.as_ref().map(ToString::to_string),
+                    Some(refused.to_string())
+                );
             }
             assert_eq!(after.last_stop_reason, Some(crate::StopReason::GuestReset));
             assert_eq!(after.run, Some(run), "DMA guest was restarted");

@@ -29,6 +29,7 @@ mod confirmations;
 mod memory;
 use confirmations::ConfirmationReceipt;
 mod events;
+mod host_dma;
 mod lifecycle;
 mod observations;
 mod participants;
@@ -76,6 +77,9 @@ struct RunState {
     topology: Vec<(usize, u64)>,
     failure: Option<AxVmError>,
     retained_halt_started: bool,
+    host_dma_suspended: bool,
+    /// Managed owners whose terminal stop this run already confirmed.
+    stopped_host_dma: Vec<Arc<dyn axdevice::DeviceLifecycle>>,
     pending_memory: Option<memory::PreparedMemoryUpdate>,
     memory_operation: Option<OperationId>,
     retired_entries: u64,
@@ -275,10 +279,15 @@ impl Owner {
     fn command(&mut self, command: Command, exit: &ControlExit) -> bool {
         // Reject management requests before changing a live DMA owner's state.
         // Nonreturning guest resets instead stop execution and retain backing.
-        if matches!(
-            &command,
-            Command::Stop(..) | Command::Reset(..) | Command::Destroy(..)
-        ) && let Err(error) = self.require_host_dma_quiescence()
+        let dma_operation = match &command {
+            Command::Pause(..) => Some("pause VM devices"),
+            Command::Stop(..) => Some("stop VM devices"),
+            Command::Reset(..) => Some("reset VM devices"),
+            Command::Destroy(..) => Some("destroy VM devices"),
+            _ => None,
+        };
+        if let Some(operation) = dma_operation
+            && let Err(error) = self.require_known_host_dma(operation)
         {
             command.reject(error);
             return false;

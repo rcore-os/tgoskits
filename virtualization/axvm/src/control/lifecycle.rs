@@ -63,11 +63,13 @@ impl Owner {
         let layout = resources.address_layout.as_ref().ok_or_else(|| {
             AxVmError::invalid_state("prepare stage-2 mappings", "address layout is missing")
         })?;
+        let platform_mapping = resources.platform_mapping.take();
         let committed = committed.with_device_windows(
             devices.direct_mappings(),
             layout.mappings(),
+            Some(resources.planned_devices().graph()),
             !resources.defer_host_windows,
-            resources.platform_mapping.take(),
+            platform_mapping,
         );
         if committed.has_exclusive_ram()
             && (devices.requires_guest_ram()
@@ -127,6 +129,8 @@ impl Owner {
             topology,
             failure: None,
             retained_halt_started: false,
+            host_dma_suspended: false,
+            stopped_host_dma: Vec::new(),
             pending_memory: None,
             memory_operation: None,
             retired_entries: 0,
@@ -139,7 +143,9 @@ impl Owner {
     pub(super) fn start(&mut self, operation: OperationId) -> AxVmResult<RunId> {
         // A guest shutdown may retain a stopped run whose physical devices
         // still own its backing. It must not start another activation.
-        self.require_host_dma_quiescence()?;
+        if let Some(RunRetirement::Retained { blocker }) = self.run_retirement {
+            return Err(blocker.into_error("start VM with retained host assignment"));
+        }
         if self.run.is_none() {
             let generation = next_generation(&mut self.run_generation, "VM run")?;
             let id = RunId::new(self.shared.key(), generation);
@@ -242,8 +248,33 @@ impl Owner {
         if self.state == VmStatus::Paused {
             return Ok(());
         }
-        self.require_host_dma_quiescence()?;
-        self.pause_run(operation)
+        self.pause_run(operation)?;
+        match self.exposed_host_dma().suspend() {
+            Ok(()) => {
+                self.run.as_mut().expect("paused run").host_dma_suspended = true;
+                Ok(())
+            }
+            Err(failure) => {
+                let (error, rollback) = *failure;
+                match rollback {
+                    Some(rollback) => {
+                        let failure =
+                            AxVmError::lifecycle_rollback("pause host assignment", error, rollback);
+                        self.record_failure(failure.clone());
+                        Err(failure)
+                    }
+                    None => {
+                        if let Err(rollback) = self.resume(operation) {
+                            let failure =
+                                AxVmError::lifecycle_rollback("pause VM devices", error, rollback);
+                            self.record_failure(failure.clone());
+                            return Err(failure);
+                        }
+                        Err(error)
+                    }
+                }
+            }
+        }
     }
 
     // Quiesce CPU and modeled producers without claiming physical DMA is idle.
@@ -288,6 +319,17 @@ impl Owner {
         if self.state == VmStatus::Running {
             return Ok(());
         }
+        let host_dma_suspended = self.run.as_ref().expect("resume run").host_dma_suspended;
+        if host_dma_suspended && let Err(failure) = self.exposed_host_dma().resume() {
+            let (error, rollback) = *failure;
+            if let Some(rollback) = rollback {
+                let failure =
+                    AxVmError::lifecycle_rollback("resume host assignment", error, rollback);
+                self.record_failure(failure.clone());
+                return Err(failure);
+            }
+            return Err(error);
+        }
         let result = (|| {
             let run = self.run.as_ref().expect("resume run");
             run.services
@@ -306,13 +348,30 @@ impl Owner {
                 run.services
                     .devices()
                     .suspend_lifecycle_devices()
-                    .map_err(|error| AxVmError::device("undo device resume", error))
+                    .map_err(|error| AxVmError::device("undo device resume", error))?;
+                if host_dma_suspended {
+                    self.exposed_host_dma().suspend().map_err(|failure| {
+                        let (error, rollback) = *failure;
+                        rollback.map_or_else(
+                            || error.clone(),
+                            |rollback| {
+                                AxVmError::lifecycle_rollback(
+                                    "undo host assignment resume",
+                                    error.clone(),
+                                    rollback,
+                                )
+                            },
+                        )
+                    })?;
+                }
+                Ok(())
             });
             if let Err(error) = rollback {
                 self.record_failure(error);
             }
             return Err(error);
         }
+        self.run.as_mut().expect("resumed run").host_dma_suspended = false;
         self.state = VmStatus::Running;
         // Retirements received while Pausing/Paused could not launch CPU_ON.
         // Re-drive their reservations here without requiring another event.
@@ -329,44 +388,16 @@ impl Owner {
         Ok(())
     }
 
-    pub(super) fn require_host_dma_quiescence(&self) -> AxVmResult {
-        // Host assignments do not participate in DeviceLifecycle yet. An empty
-        // lifecycle-device list therefore cannot prove their DMA has stopped.
-        // Keep the running owner and its backing intact on policy rejection.
-        if let Some(blocker) = self.host_dma_blocker() {
-            return Err(blocker.into_error("quiesce VM devices"));
-        }
-        Ok(())
-    }
-
-    fn host_dma_blocker(&self) -> Option<crate::vm::HostDmaBlocker> {
-        if self
-            .run
-            .as_ref()
-            .is_some_and(|run| self.last_run == Some(run.id))
-        {
-            self.prepared_host_dma_blocker()
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn prepared_host_dma_blocker(&self) -> Option<crate::vm::HostDmaBlocker> {
-        let run = self.run.as_ref()?;
-        run.committed
-            .host_mmio_blocker()
-            // Activation may have reached some vCPU owners before failing.
-            .or_else(|| run.pending_memory.as_ref()?.candidate.host_mmio_blocker())
-            .or_else(|| match &self.vm.resources.host_access {
-                Some(access) => access.port_blocker(),
-                None => Some(crate::vm::HostDmaBlocker::UnpreparedAddressSpace),
-            })
-    }
-
-    /// Management requests must be rejected before changing a live DMA owner.
+    /// Management has preflighted unknown owners; a failed stop is still not
+    /// permission to destroy the VM or start a different generation.
     pub(super) fn stop(&mut self, operation: OperationId) -> AxVmResult {
-        self.require_host_dma_quiescence()?;
-        self.shutdown_run(operation).map(|_| ())
+        match self.shutdown_run(operation)? {
+            RunRetirement::Released => Ok(()),
+            RunRetirement::Retained { blocker } => Err(self
+                .last_failure
+                .clone()
+                .unwrap_or_else(|| blocker.into_error("stop VM devices"))),
+        }
     }
 
     /// Guest exits and startup rollback must stop execution even when direct
@@ -381,7 +412,12 @@ impl Owner {
     }
 
     fn retire_run(&mut self, operation: OperationId) -> AxVmResult<RunRetirement> {
-        let blocker = self.host_dma_blocker();
+        let host_dma = self.exposed_host_dma();
+        let mut blocker = host_dma.unknown_blocker();
+        // A retained run already halted execution and closed its producers.
+        // Management teardown retries only the missing DMA retirement proof.
+        let execution_halted = self.state == VmStatus::Stopped
+            && matches!(self.run_retirement, Some(RunRetirement::Retained { .. }));
         if let Some(blocker) = blocker {
             #[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
             tests::before_retained_shutdown(self);
@@ -429,7 +465,18 @@ impl Owner {
             self.state = VmStatus::Stopped;
             return Ok(RunRetirement::Released);
         }
-        self.halt_run(operation)?;
+        if !execution_halted {
+            self.halt_run(operation)?;
+        }
+        let stopped = {
+            let run = self.run.as_mut().expect("retire stopped run");
+            host_dma.stop(&mut run.stopped_host_dma)
+        };
+        if let Err(failure) = stopped {
+            let (window, error) = *failure;
+            self.last_failure = Some(error);
+            blocker.get_or_insert(window);
+        }
         if blocker.is_none() {
             self.retire_failed_memory_update()?;
             self.invalidate_root(self.vm.resources.nested_paging)?;
@@ -446,11 +493,12 @@ impl Owner {
             }
         }
         if let Some(blocker) = blocker {
-            // Keep the run, page tables, DMA backing and IVC mappings until reset.
+            // Keep the run, page tables, DMA backing and IVC mappings. A later
+            // stop, reset or destroy retries only the unconfirmed owners.
             self.state = VmStatus::Stopped;
             info!(
-                "VM[{}] guest execution stopped; retaining physical device resources until host \
-                 reset",
+                "VM[{}] guest execution stopped; retaining physical device resources until every \
+                 host assignment confirms DMA retirement",
                 self.vm.id()
             );
             return Ok(RunRetirement::Retained { blocker });
