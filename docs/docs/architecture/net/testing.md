@@ -219,9 +219,14 @@ Linux 管理 ABI 用例验证 ioctl、rtnetlink 和 procfs 是否观察到同一
 | `netlink-getaddr` | `test-suit/starryos/qemu/standard/system/network` | `RTM_GETADDR`、loopback address、link/address dump |
 | `c-regression-test-netlink-rtnetlink` | `test-suit/starryos/qemu/standard/system/network` | route dump、IPv4 `RTM_NEWADDR/DELADDR` 及错误映射 |
 | `proc-net-arp` | `test-suit/starryos/qemu/standard/system/network` | `/proc/net/arp` 格式和真实 device 字段 |
+| `tun-tap-abi` | `test-suit/starryos/qemu/standard/system/network` | `/dev/net/tun` 的 ioctl、设备生命周期与数据边界；通过 `-c qemu/system/tun-tap-abi` 选择 |
 | `syscall-test-procstats` | `test-suit/starryos/qemu/standard/system/fs` | `/proc/net/dev` 列格式与 loopback 真实计数增长 |
 
 管理 ABI 表要求多个接口共享 `InterfaceId` 和状态来源，能够捕获结构编码正确但数据源分裂的问题。AF_PACKET 使用二层地址与 frame 语义，因此需要在相同身份基础上另行验证。
+
+LTP `ioctl03` 接管的是未附接 TUN 设备的 `TUNGETFEATURES` 检查。设备装配、未附接读写、
+其余 ioctl 和数据面边界仍由 `tun-tap-abi` 验证；应用侧 `tun-echo` 只验证自身的三层收发场景，
+不替代这组系统 ABI 断言。
 
 原 `syscall-test-netlink-recvmsg` 已部分迁移到 LTP `recvmsg02`，仅检查 IPv6 UDP 的
 `MSG_PEEK` 调用返回非负值。它不保留原 netlink 的消息消费、截断及错误边界；上游

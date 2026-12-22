@@ -13,6 +13,10 @@ sidebar_label: "配置维护"
 
 新增用例优先使用已有 suite 注册和发现机制，不新增 CI 行。相同 runner/profile 与影响域的命令可以合并，例如 AxVisor AArch64 的多个 QEMU 组共用一次调用，按 Cargo identity 复用构建，独立准备各运行环境；ArceOS CPU/driver 套件可与相同 runner 的普通套件同一行运行。KVM/LVZ、时序特殊、物理板卡等不同条件不能强行合并。主 CI 规划器拒绝仅由 `apps/` 或 `benchmarks/` 路径/包触发且没有系统目标的独立检查；应用专属检查和 benchmark host 检查归对应工作流，工具本身的回归仍属 Workspace。
 
+新增成员时，说明现有契约与 suite 的缺口、独有失败信号、最小覆盖、资源 owner 和失败后的回滚。保留等价证据时优先复用启动：suite 建立共享 fixture，case 回滚自身资源。命名空间不能替代全局状态回滚；只有被测全局语义无法安全恢复或启动条件确实不兼容时才拆分启动。独立启动也不自动要求独立 CI 行。
+
+用例改名或合并时核对 catalog、路径路由、定向选择器、profile 前缀、超时和实际安装入口；历史迁移记录保留原证据，不当作当前选择器。只改名不计为覆盖或用例数量的减少。
+
 ### 1.1 文件与字段
 
 manifest 使用 `schema_version = 3`，声明 `phase`、`group` 和非空 `check` 数组。主 CI 使用 `static`、`test`，定时应用 smoke 清单使用 `starry_apps`。性能清单使用 `benchmark`，只由基准工作流读取；AxVisor 非性能 nightly 清单使用 `nightly`，只由 AxVisor Nightly 读取。文件名为 `benchmarks.toml` 的清单是自动 nightly 性能报告语义的唯一权威来源：加载它的每个 check 自动获得 `nightly_only` 与 `performance_report`，因此 check 不再声明这些布尔值；phase 为 `nightly` 的清单则让其中每个 check 自动成为 `nightly_only`。旧 schema 和未知字段会被拒绝。

@@ -110,6 +110,10 @@ pub fn run() {
         let result = (test.run)();
         #[cfg(feature = "task-runtime")]
         {
+            // Restore only the runner task state captured above, including
+            // intentional runner affinity or policy changes. Restore or
+            // readback failure still aborts. The repair log does not certify
+            // cleanup of resources owned by the case.
             let drift = runner_state.restore();
             if drift.any() {
                 println!(
