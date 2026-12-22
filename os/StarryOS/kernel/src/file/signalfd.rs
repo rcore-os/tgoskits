@@ -143,6 +143,10 @@ impl FileLike for Signalfd {
         Err(StarryError::InvalidInput)
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Ok(())
+    }
+
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         if dst.remaining_mut() < SIGNALFD_SIGINFO_SIZE {
             return Err(StarryError::InvalidInput);

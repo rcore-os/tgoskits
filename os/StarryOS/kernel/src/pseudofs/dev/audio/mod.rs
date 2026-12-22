@@ -577,6 +577,9 @@ impl FileLike for AudioFile {
     fn validate_write_access(&self) -> StarryResult {
         self.pcm(Direction::Playback).map(|_| ())
     }
+    fn validate_read_access(&self) -> StarryResult {
+        self.pcm(Direction::Capture).map(|_| ())
+    }
     fn validate_vectored_io(&self, len: usize) -> StarryResult {
         if let Some(stream) = &self.stream
             && len != 0

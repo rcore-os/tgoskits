@@ -7,7 +7,7 @@ use core::{
 };
 
 use ax_fs_ng::{
-    file::FileCursor,
+    file::{FileCursor, WriteOptions},
     vfs::{FileBackend, FileFlags, FsContext, ResolveFlags},
 };
 use axfs_ng_vfs::{
@@ -16,11 +16,11 @@ use axfs_ng_vfs::{
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::{
-    general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND, O_EXCL},
+    general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND, O_EXCL, O_PATH},
     ioctl::{FIONREAD, TIOCSCTTY},
 };
 
-use super::{FileLike, InodeKey, Kstat, StatfsIdentity, get_file_like};
+use super::{FileLike, InodeKey, Kstat, StatfsIdentity, get_file_like, memfd::Memfd};
 use crate::{
     StarryError, StarryResult,
     device::{DeviceOpen, driver_at},
@@ -243,7 +243,7 @@ impl File {
         // sendfile, pread, pwrite, ...). Hand back the inner File so
         // those paths don't trip on the wrapper. Seal-aware ftruncate
         // already takes a separate Memfd::from_fd branch upstream.
-        if let Some(memfd) = any.downcast_ref::<crate::file::memfd::Memfd>() {
+        if let Some(memfd) = any.downcast_ref::<Memfd>() {
             return Ok(memfd.inner().clone());
         }
         if let Some(mount_table) = any.downcast_ref::<crate::file::MountTableFile>() {
@@ -332,21 +332,91 @@ impl File {
 
 impl File {
     fn node_flags(&self) -> NodeFlags {
-        self.device.as_ref().map_or_else(
-            || self.inner.io_flags(),
-            |device| device.driver.flags(),
-        )
+        self.device
+            .as_ref()
+            .map_or_else(|| self.inner.io_flags(), |device| device.driver.flags())
     }
 
     fn is_blocking(&self) -> bool {
         self.node_flags().contains(NodeFlags::BLOCKING)
     }
 
+    pub(crate) fn read_with_cursor(
+        &self,
+        dst: &mut IoDst,
+        mut cursor: Option<&mut FileCursor<'_>>,
+    ) -> StarryResult<usize> {
+        let mut read = || match cursor.as_deref_mut() {
+            Some(reader) => reader.read(&mut *dst),
+            None => self.inner().read(&mut *dst),
+        };
+        if likely(self.is_blocking()) {
+            Ok(read()?)
+        } else {
+            let task = current_user_task();
+            block_on_user(
+                &task,
+                poll_io(self, IoEvents::IN, self.nonblocking(), || Ok(read()?)),
+            )
+            .into_result()?
+        }
+    }
+
+    pub(crate) fn check_write_seal(&self) -> StarryResult<()> {
+        if let Some(memfd) = Memfd::from_ax_file(self.inner()) {
+            memfd.check_write_seal()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_at_with_options(
+        &self,
+        data: &[u8],
+        offset: u64,
+        options: WriteOptions,
+    ) -> StarryResult<usize> {
+        if let Some(memfd) = Memfd::from_ax_file(self.inner()) {
+            memfd.write_at_with_options(self.inner(), data, offset, options)
+        } else {
+            Ok(self.inner().write_at_with_options(data, offset, options)?)
+        }
+    }
+
+    pub(crate) fn write_with_cursor_options(
+        &self,
+        src: &mut IoSrc,
+        cursor: Option<&mut FileCursor<'_>>,
+        options: WriteOptions,
+    ) -> StarryResult<usize> {
+        if let Some(writer) = &cursor
+            && !writer.belongs_to(self.inner())
+        {
+            return Err(StarryError::InvalidInput);
+        }
+        if let Some(memfd) = Memfd::from_ax_file(self.inner()) {
+            if cursor.is_none() {
+                self.validate_write_access()?;
+            }
+            if src.remaining() == 0 {
+                return Ok(0);
+            }
+            // Acquire the cursor before Memfd takes truncate_mtx.
+            if let Some(writer) = cursor {
+                return memfd.write_with_cursor_options(self, src, writer, options);
+            }
+            if let Some(mut writer) = self.inner().lock_cursor() {
+                return memfd.write_with_cursor_options(self, src, &mut writer, options);
+            }
+        }
+        self.write_after_seal_check(src, cursor, options)
+    }
+
     /// Use the borrowed writer for an ordered transfer, including poll retries.
-    pub(crate) fn write_with_cursor(
+    pub(super) fn write_after_seal_check(
         &self,
         src: &mut IoSrc,
         mut cursor: Option<&mut FileCursor<'_>>,
+        options: WriteOptions,
     ) -> StarryResult<usize> {
         let inner = self.inner();
         let packet_record = if !self.is_blocking() && self.node_flags().contains(NodeFlags::PACKET)
@@ -357,8 +427,8 @@ impl File {
             None
         };
         let mut write = |src: &mut IoSrc| match cursor.as_deref_mut() {
-            Some(writer) => writer.write(src),
-            None => inner.write(src),
+            Some(writer) => writer.write_with_options(src, options),
+            None => inner.write_with_options(src, options),
         };
         let result: StarryResult<usize> = if likely(self.is_blocking()) {
             Ok(write(src)?)
@@ -418,24 +488,20 @@ impl FileLike for File {
         }
     }
 
-    fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
-        let inner = self.inner();
-        if likely(self.is_blocking()) {
-            Ok(inner.read(dst)?)
+    fn validate_read_access(&self) -> StarryResult {
+        if self.inner().flags().contains(FileFlags::READ) && !self.inner().is_path() {
+            Ok(())
         } else {
-            let task = current_user_task();
-            block_on_user(
-                &task,
-                poll_io(self, IoEvents::IN, self.nonblocking(), || {
-                    Ok(inner.read(&mut *dst)?)
-                }),
-            )
-            .into_result()?
+            Err(StarryError::BadFileDescriptor)
         }
     }
 
+    fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
+        self.read_with_cursor(dst, None)
+    }
+
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
-        self.write_with_cursor(src, None)
+        self.write_with_cursor_options(src, None, WriteOptions::default())
     }
 
     fn stat(&self) -> StarryResult<Kstat> {
@@ -685,7 +751,16 @@ impl FileLike for Directory {
         Err(StarryError::BadFileDescriptor)
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        if self.open_flags() & O_PATH != 0 {
+            Err(StarryError::BadFileDescriptor)
+        } else {
+            Ok(())
+        }
+    }
+
     fn read(&self, _dst: &mut IoDst) -> StarryResult<usize> {
+        self.validate_read_access()?;
         Err(StarryError::IsADirectory)
     }
 

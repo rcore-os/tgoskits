@@ -268,6 +268,10 @@ impl FileLike for PacketSocket {
         Err(StarryError::InvalidInput)
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
     fn stat(&self) -> StarryResult<Kstat> {
         Ok(Kstat {
             mode: S_IFSOCK | 0o777u32,

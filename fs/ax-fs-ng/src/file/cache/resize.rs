@@ -2,7 +2,10 @@ use alloc::vec::Vec;
 
 use axfs_ng_vfs::{FileNode, FileRangeOperation, PreallocationMode, VfsError, VfsResult};
 
-use super::{CacheIo, CacheMappingEvent, CacheMappingResult, PAGE_SIZE, PageCache};
+use super::{
+    CacheIo, CacheMappingEvent, CacheMappingResult, PAGE_SIZE, PageCache, checked_cached_len,
+    checked_page_index,
+};
 
 struct PreparedPageWrite {
     page_number: u32,
@@ -114,6 +117,7 @@ impl CacheIo {
     pub fn preallocate(&self, offset: u64, len: u64, mode: PreallocationMode) -> VfsResult<()> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
+        checked_cached_len(end)?;
         let _layout = self.shared.mapping_layout_lock.lock();
         let _writeback = self.shared.writeback_lock.lock();
         let _io = self.shared.io_lock.lock();
@@ -147,6 +151,9 @@ impl CacheIo {
             return self.operate_shifted_range(offset, len, operation);
         }
         let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
+        if operation == FileRangeOperation::ZeroRange(PreallocationMode::ExtendSize) {
+            checked_cached_len(end)?;
+        }
         loop {
             // Fault invalidation callbacks may re-enter the page cache through
             // an address space, so this must stay separate from the I/O lock.
@@ -253,9 +260,11 @@ impl CacheIo {
                     if offset >= observed_len {
                         return Err(VfsError::InvalidInput);
                     }
-                    observed_len
+                    let new_len = observed_len
                         .checked_add(len)
-                        .ok_or(VfsError::FileTooLarge)?
+                        .ok_or(VfsError::FileTooLarge)?;
+                    checked_cached_len(new_len)?;
+                    new_len
                 }
                 _ => unreachable!(),
             };
@@ -334,6 +343,9 @@ impl CacheIo {
     /// lock-free, and the second pass retries if concurrent insertion exceeded
     /// the prepared capacity.
     pub(super) fn cached_pages_in(&self, start_page: u64, end_page: u64) -> VfsResult<Vec<u32>> {
+        if start_page >= end_page {
+            return Ok(Vec::new());
+        }
         let contains = |page_number: u32| {
             let page = u64::from(page_number);
             start_page <= page && page < end_page
@@ -590,6 +602,7 @@ impl CacheIo {
 
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
+        checked_cached_len(len)?;
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         let file = &self.file;
         loop {
@@ -613,9 +626,9 @@ impl CacheIo {
             }
             let affected_page =
                 if observed_len < len && !observed_len.is_multiple_of(PAGE_SIZE as u64) {
-                    Some((observed_len / PAGE_SIZE as u64) as u32)
+                    Some(checked_page_index(observed_len)?)
                 } else if len < observed_len && !len.is_multiple_of(PAGE_SIZE as u64) {
-                    Some((len / PAGE_SIZE as u64) as u32)
+                    Some(checked_page_index(len)?)
                 } else {
                     None
                 };

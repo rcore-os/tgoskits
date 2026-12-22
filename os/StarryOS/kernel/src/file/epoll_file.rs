@@ -21,6 +21,10 @@ impl FileLike for Epoll {
         Err(crate::StarryError::InvalidInput)
     }
 
+    fn validate_read_access(&self) -> crate::StarryResult {
+        Err(crate::StarryError::InvalidInput)
+    }
+
     fn path(&self) -> Cow<'_, str> {
         "anon_inode:[eventpoll]".into()
     }

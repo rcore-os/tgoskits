@@ -427,6 +427,10 @@ impl FileLike for Timerfd {
         Err(StarryError::InvalidInput)
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Ok(())
+    }
+
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         if dst.remaining_mut() < core::mem::size_of::<u64>() {
             return Err(StarryError::InvalidInput);

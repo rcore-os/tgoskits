@@ -1,6 +1,4 @@
 use alloc::sync::Arc;
-#[cfg(test)]
-use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use ax_io::{SeekFrom, prelude::*};
@@ -22,7 +20,9 @@ use crate::{
 
 mod backend;
 mod data;
-pub use backend::{FileBackend, MAX_PACKET_RECORD, OpenedFileIo};
+pub use backend::{
+    FileBackend, MAX_PACKET_RECORD, OpenedFileIo, WriteAppendMode, WriteOptions, WriteSyncMode,
+};
 pub use data::{FileDataBinding, FileDataHandle};
 
 /// Provides `std::fs::File`-like interface.
@@ -37,32 +37,84 @@ pub struct File {
 }
 
 /// A scoped cursor holding this open file description's position mutex.
-/// Only completed writes can move the cursor. Do not re-enter position-based
+/// Only completed operations can move the cursor. Do not re-enter position-based
 /// operations on this file while the guard is live.
 pub struct FileCursor<'a> {
     file: &'a File,
     position: MutexGuard<'a, u64>,
 }
 
+fn checked_cursor_io_range(pos: u64, len: usize) -> ax_io::Result<()> {
+    if len > 0
+        && pos
+            .checked_add(len as u64)
+            .is_none_or(|end| end > i64::MAX as u64)
+    {
+        return Err(ax_io::Error::InvalidInput);
+    }
+    Ok(())
+}
+
 impl FileCursor<'_> {
+    /// Reads and advances the locked cursor by the completed byte count.
+    pub fn read(&mut self, dst: impl Write + IoBufMut) -> ax_io::Result<usize> {
+        if !self.file.location().node_type().is_device() {
+            checked_cursor_io_range(*self.position, dst.remaining_mut())?;
+        }
+        let n = self
+            .file
+            .read_for_io(dst, *self.position)
+            .map_err(vfs_error_to_io_error)?;
+        *self.position += n as u64;
+        Ok(n)
+    }
+
     /// Returns the current offset while the position mutex is held.
     pub fn position(&self) -> u64 {
         *self.position
     }
 
+    /// Returns whether this cursor borrows `file`.
+    pub fn belongs_to(&self, file: &File) -> bool {
+        core::ptr::eq(self.file, file)
+    }
+
     /// Writes with the same access, append and accounting rules as [File::write].
     pub fn write(&mut self, src: impl Read + IoBuf) -> ax_io::Result<usize> {
+        self.write_with_options(src, WriteOptions::default())
+    }
+
+    /// Writes with explicit append and synchronization options.
+    ///
+    /// The cursor only advances once the write (including its requested flush)
+    /// has completed; a failed flush leaves the cursor at its previous value.
+    pub fn write_with_options(
+        &mut self,
+        src: impl Read + IoBuf,
+        options: WriteOptions,
+    ) -> ax_io::Result<usize> {
         self.file.check_write()?;
-        if !self.file.location().node_type().is_device()
-            && let Ok(f) = self.file.access(FileFlags::APPEND)
-        {
-            let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
+        if !self.file.location().node_type().is_device() {
+            checked_cursor_io_range(*self.position, src.remaining())?;
+        }
+        let append = options.should_append(self.file.flags());
+        if append && !self.file.location().node_type().is_device() {
+            let (written, new_size) = self
+                .file
+                .append_at_eof_with_sync(src, options.sync)
+                .map_err(vfs_error_to_io_error)?;
             if written != 0 {
                 *self.position = new_size;
             }
             Ok(written)
         } else {
-            self.write_at_current(src).map_err(vfs_error_to_io_error)
+            let written = self
+                .file
+                .inner
+                .write_at_with_sync(src, *self.position, options.sync)
+                .map_err(vfs_error_to_io_error)?;
+            *self.position += written as u64;
+            Ok(written)
         }
     }
 
@@ -280,9 +332,37 @@ impl File {
         self.access(FileFlags::READ)?.read_at(dst, offset)
     }
 
-    /// Writes a number of bytes starting from a given offset.
+    /// Writes a number of bytes starting from a given offset, ignoring append.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         self.access(FileFlags::WRITE)?.write_at(src, offset)
+    }
+
+    /// Writes at `offset` with explicit append and synchronization options.
+    ///
+    /// The description's cursor is never consulted or moved.
+    pub fn write_at_with_options(
+        &self,
+        src: impl Read + IoBuf,
+        offset: u64,
+        options: WriteOptions,
+    ) -> VfsResult<usize> {
+        let append = options.should_append(self.flags());
+        if append && !self.location().node_type().is_device() {
+            let (written, _) = self.append_at_eof_with_sync(src, options.sync)?;
+            Ok(written)
+        } else {
+            self.access(FileFlags::WRITE)?
+                .write_at_with_sync(src, offset, options.sync)
+        }
+    }
+
+    /// Appends at the current end of the file and flushes according to `sync`.
+    fn append_at_eof_with_sync(
+        &self,
+        src: impl Read + IoBuf,
+        sync: WriteSyncMode,
+    ) -> VfsResult<(usize, u64)> {
+        self.access(FileFlags::WRITE)?.append_with_sync(src, sync)
     }
 
     /// Truncates or extends the file to `len` bytes.
@@ -335,13 +415,8 @@ impl File {
 
     /// Reads data from the current position, advancing the cursor.
     pub fn read(&self, dst: impl Write + IoBufMut) -> ax_io::Result<usize> {
-        if let Some(pos) = self.position.as_ref() {
-            let mut pos = pos.lock();
-            self.read_for_io(dst, *pos)
-                .map_err(vfs_error_to_io_error)
-                .inspect(|n| {
-                    *pos += *n as u64;
-                })
+        if let Some(mut reader) = self.lock_cursor() {
+            reader.read(dst)
         } else {
             self.read_for_io(dst, 0).map_err(vfs_error_to_io_error)
         }
@@ -362,6 +437,21 @@ impl File {
         } else {
             self.check_write()?;
             self.write_at(src, 0).map_err(vfs_error_to_io_error)
+        }
+    }
+
+    /// Writes with explicit append and synchronization options.
+    pub fn write_with_options(
+        &self,
+        src: impl Read + IoBuf,
+        options: WriteOptions,
+    ) -> ax_io::Result<usize> {
+        if let Some(mut writer) = self.lock_cursor() {
+            writer.write_with_options(src, options)
+        } else {
+            self.check_write()?;
+            self.write_at_with_options(src, 0, options)
+                .map_err(vfs_error_to_io_error)
         }
     }
 
@@ -432,15 +522,12 @@ fn needs_metadata_update_on_drop(location: &Location, access_flags: u8) -> bool 
     access_flags != 0 && !location.is_readonly()
 }
 
-#[cfg(test)]
-static DROP_METADATA_UPDATE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
-
 impl Drop for File {
     fn drop(&mut self) {
         let flags = self.access_flags.load(Ordering::Acquire);
         if needs_metadata_update_on_drop(self.inner.location(), flags) {
             #[cfg(test)]
-            DROP_METADATA_UPDATE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+            tests::record_drop_metadata_update_attempt();
             let mut update = axfs_ng_vfs::MetadataUpdate::default();
             if flags & 1 != 0 {
                 update.atime = Some(crate::os::wall_time());
@@ -456,7 +543,7 @@ impl Drop for File {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use alloc::sync::Arc;
     use core::{
         any::Any,
@@ -466,7 +553,8 @@ mod tests {
 
     use axfs_ng_vfs::{
         DeviceId, DirEntry, FileNode, Filesystem, FilesystemOps, Metadata, MetadataUpdate,
-        Mountpoint, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs,
+        Mountpoint, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, SpecialNodeKind,
+        StatFs, WritebackPolicy,
     };
 
     use super::*;
@@ -477,7 +565,15 @@ mod tests {
         readonly: bool,
     }
 
-    static DROP_METADATA_UPDATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    std::thread_local! {
+        static DROP_METADATA_UPDATE_ATTEMPTS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        pub(in crate::file) static CURSOR_ATTEMPT: core::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+            const { core::cell::Cell::new(None) };
+    }
+
+    pub(super) fn record_drop_metadata_update_attempt() {
+        DROP_METADATA_UPDATE_ATTEMPTS.set(DROP_METADATA_UPDATE_ATTEMPTS.get() + 1);
+    }
 
     impl FilesystemOps for TestFilesystem {
         fn domain(&self) -> &Arc<axfs_ng_vfs::VfsDomain> {
@@ -504,6 +600,7 @@ mod tests {
     struct MetadataTrackingTestFile {
         filesystem: TestFilesystem,
         metadata_updates: Arc<AtomicUsize>,
+        opened_policy: Option<WritebackPolicy>,
         read_record_size: Option<usize>,
         packet_record: Option<Arc<std::sync::Mutex<alloc::vec::Vec<u8>>>>,
     }
@@ -524,6 +621,7 @@ mod tests {
         fn new(filesystem: TestFilesystem) -> Self {
             Self {
                 filesystem,
+                opened_policy: None,
                 metadata_updates: Arc::new(AtomicUsize::new(0)),
                 read_record_size: None,
                 packet_record: None,
@@ -564,7 +662,15 @@ mod tests {
             &self.filesystem
         }
 
+        fn writeback_policy(&self) -> VfsResult<WritebackPolicy> {
+            Ok(self.opened_policy.unwrap_or_else(WritebackPolicy::empty))
+        }
+
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
+            assert!(
+                self.opened_policy.is_none(),
+                "opened I/O must sync the provider"
+            );
             Ok(())
         }
 
@@ -641,23 +747,30 @@ mod tests {
     }
 
     /// State shared by every description opened on one append provider.
-    struct AppendProviderState {
-        contents: std::sync::Mutex<Vec<u8>>,
+    pub(super) struct AppendProviderState {
+        pub(super) contents: std::sync::Mutex<Vec<u8>>,
         /// Sizes of the buffers handed to `append`, in call order.
         chunks: std::sync::Mutex<Vec<usize>>,
         /// Maximum number of bytes accepted by one append call.
         limit: AtomicUsize,
         packet: AtomicBool,
+        /// `data_only` argument of every `sync` call, in call order.
+        sync_calls: std::sync::Mutex<Vec<bool>>,
     }
 
     impl AppendProviderState {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 contents: std::sync::Mutex::new(Vec::new()),
                 chunks: std::sync::Mutex::new(Vec::new()),
                 limit: AtomicUsize::new(usize::MAX),
                 packet: AtomicBool::new(false),
+                sync_calls: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        pub(super) fn sync_calls(&self) -> Vec<bool> {
+            self.sync_calls.lock().unwrap().clone()
         }
     }
 
@@ -710,27 +823,45 @@ mod tests {
             Ok((count, contents.len() as u64))
         }
 
-        fn sync(&self, _data_only: bool) -> VfsResult<()> {
+        fn sync(&self, data_only: bool) -> VfsResult<()> {
+            self.state.sync_calls.lock().unwrap().push(data_only);
             Ok(())
         }
     }
 
+    pub(super) fn opened_file(
+        state: &Arc<AppendProviderState>,
+        flags: FileFlags,
+        policy: WritebackPolicy,
+        kind: Option<SpecialNodeKind>,
+    ) -> File {
+        let mut node = MetadataTrackingTestFile::fixture(false);
+        node.opened_policy = Some(policy);
+        let location = if let Some(kind) = kind {
+            let fs = Filesystem::new(&node.filesystem.domain, Arc::new(node.filesystem.clone()));
+            let entry = DirEntry::new_special(Arc::new(node), kind, Reference::root());
+            Location::new(Mountpoint::new_root(&fs), entry)
+        } else {
+            node.into_location()
+        };
+        File::new(FileBackend::new_direct(location), flags).bind_opened_io(Arc::new(
+            AppendProvider {
+                state: state.clone(),
+            },
+        ))
+    }
+
     fn appended_file(state: &Arc<AppendProviderState>) -> File {
-        let location = MetadataTrackingTestFile::fixture(false).into_location();
-        File::new(
-            FileBackend::new_direct(location),
+        opened_file(
+            state,
             FileFlags::READ | FileFlags::WRITE | FileFlags::APPEND,
+            WritebackPolicy::empty(),
+            None,
         )
-        .bind_opened_io(Arc::new(AppendProvider {
-            state: state.clone(),
-        }))
     }
 
     #[test]
     fn opened_provider_append_reports_the_new_end_and_stops_at_a_short_write() {
-        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = Arc::new(AppendProviderState::new());
         let file = appended_file(&state);
 
@@ -748,9 +879,6 @@ mod tests {
 
     #[test]
     fn opened_provider_append_stages_a_whole_packet_record() {
-        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = Arc::new(AppendProviderState::new());
         state.packet.store(true, Ordering::Relaxed);
         let file = appended_file(&state);
@@ -862,9 +990,6 @@ mod tests {
 
         #[test]
         fn opens_capture_authorized_io_without_replacing_inode_identity() {
-            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let state = Arc::new(OpenState::default());
             let captured = state.clone();
             let filesystem = SimpleFs::new_with(
@@ -1137,9 +1262,6 @@ mod tests {
 
         #[test]
         fn per_open_truncate_reaches_the_open_operations_and_releases_the_writer_lease() {
-            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let state = Arc::new(PerOpenState::new());
             let location = PerOpenTestFile::new(state.clone()).into_location();
 
@@ -1169,14 +1291,11 @@ mod tests {
     }
 
     fn reset_drop_metadata_update_attempts() {
-        DROP_METADATA_UPDATE_ATTEMPTS.store(0, Ordering::Relaxed);
+        DROP_METADATA_UPDATE_ATTEMPTS.set(0);
     }
 
     #[test]
     fn readonly_file_drop_skips_metadata_update_after_read() {
-        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_drop_metadata_update_attempts();
         let node = MetadataTrackingTestFile::fixture(true);
         let metadata_updates = node.metadata_updates.clone();
@@ -1187,14 +1306,11 @@ mod tests {
         drop(file);
 
         assert_eq!(metadata_updates.load(Ordering::Relaxed), 0);
-        assert_eq!(DROP_METADATA_UPDATE_ATTEMPTS.load(Ordering::Relaxed), 0);
+        assert_eq!(DROP_METADATA_UPDATE_ATTEMPTS.get(), 0);
     }
 
     #[test]
     fn writable_file_drop_updates_metadata_after_read() {
-        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_drop_metadata_update_attempts();
         let node = MetadataTrackingTestFile::fixture(false);
         let metadata_updates = node.metadata_updates.clone();
@@ -1205,7 +1321,7 @@ mod tests {
         drop(file);
 
         assert_eq!(metadata_updates.load(Ordering::Relaxed), 1);
-        assert_eq!(DROP_METADATA_UPDATE_ATTEMPTS.load(Ordering::Relaxed), 1);
+        assert_eq!(DROP_METADATA_UPDATE_ATTEMPTS.get(), 1);
     }
 
     std::thread_local! {
@@ -1215,6 +1331,10 @@ mod tests {
 
     // Observe attempts before blocking so recursive locking fails immediately.
     pub(super) fn before_cursor_lock(file: &File) {
+        if let Some(tx) = CURSOR_ATTEMPT.take() {
+            assert!(file.position.as_ref().unwrap().try_lock().is_none());
+            tx.send(()).unwrap();
+        }
         CURSOR_LOCKS.with_borrow_mut(|trace| {
             if let Some(locks) = trace {
                 let id = core::ptr::from_ref(file).addr();
@@ -1226,9 +1346,6 @@ mod tests {
 
     #[test]
     fn transfer_locks_each_description_once_in_the_same_order_in_both_directions() {
-        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut node = MetadataTrackingTestFile::fixture(false);
         node.packet_record = Some(Arc::new(std::sync::Mutex::new(b"abcdef".to_vec())));
         let location = node.into_location();
@@ -1324,9 +1441,6 @@ mod tests {
     #[cfg(feature = "vfs")]
     #[test]
     fn packet_append_rejects_a_complete_invalid_record_without_committing_its_prefix() {
-        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut node = MetadataTrackingTestFile::fixture(false);
         node.packet_record = Some(Arc::new(std::sync::Mutex::new(vec![3])));
         let location = node.into_location();
@@ -1364,3 +1478,6 @@ mod tests {
         assert_eq!(actual, payload);
     }
 }
+
+#[cfg(test)]
+mod tests_sync;

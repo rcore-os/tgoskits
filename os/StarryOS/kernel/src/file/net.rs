@@ -810,6 +810,10 @@ impl FileLike for Socket {
         Ok(())
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Ok(())
+    }
+
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         self.recv_to_user(dst, RecvOptions::default())
     }

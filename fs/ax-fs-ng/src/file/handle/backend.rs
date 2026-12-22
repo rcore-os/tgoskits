@@ -8,10 +8,58 @@ use axfs_ng_vfs::{
     PreallocationMode, RegularFileOps, VfsError, VfsResult, WritebackPolicy,
 };
 
+use super::FileFlags;
 use crate::{file::cache::CachedFile, io_error_to_vfs_error, vfs_error_to_io_error};
 
 /// Bounds the kernel copy of one write to a packet node.
 pub const MAX_PACKET_RECORD: usize = 1 << 17;
+
+/// How a single write selects append-at-EOF behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WriteAppendMode {
+    /// Use the description's `O_APPEND` flag.
+    #[default]
+    Inherit,
+    /// Append at EOF regardless of the description flag.
+    Force,
+    /// Write at the supplied offset regardless of the description flag.
+    Disable,
+}
+
+/// Persistence level requested for one write.
+///
+/// Variants are ordered so `None < Data < Full`, and combining two requests
+/// keeps the stronger (`Full`) guarantee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum WriteSyncMode {
+    /// No explicit flush beyond the backend's ordinary write path.
+    #[default]
+    None,
+    /// Flush file data before the write reports success.
+    Data,
+    /// Flush data and metadata before the write reports success.
+    Full,
+}
+
+/// Write-time options: append selection and completion synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WriteOptions {
+    /// Whether the write appends at EOF.
+    pub append: WriteAppendMode,
+    /// Flush level applied after a successful non-empty write.
+    pub sync: WriteSyncMode,
+}
+
+impl WriteOptions {
+    /// Resolves the per-write append override against the open description.
+    pub fn should_append(self, flags: FileFlags) -> bool {
+        match self.append {
+            WriteAppendMode::Force => true,
+            WriteAppendMode::Disable => false,
+            WriteAppendMode::Inherit => flags.contains(FileFlags::APPEND),
+        }
+    }
+}
 
 /// I/O selected when an operating system opens a special inode.
 pub trait OpenedFileIo: Send + Sync {
@@ -233,13 +281,47 @@ impl FileBackend {
 
     /// Writes `src` to the file at `offset`.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
+        self.write_at_with_sync(src, offset, WriteSyncMode::None)
+    }
+
+    /// Writes `src` to the file at `offset` and flushes according to `sync`.
+    ///
+    /// A successful non-empty write applies the requested flush at most once.
+    /// Empty writes and failed writes never synchronize.
+    pub(super) fn write_at_with_sync(
+        &self,
+        src: impl Read + IoBuf,
+        offset: u64,
+        sync: WriteSyncMode,
+    ) -> VfsResult<usize> {
         match self {
             Self::Cached(cached) => cached.write_at_with_completion(src, offset, |written| {
-                Self::finish_cached_write(cached, written)
+                Self::finish_cached_write(cached, written, sync)
             }),
-            Self::Direct(location) => Self::write_direct(location, src, offset),
-            Self::OpenedRegular { operations, .. } => Self::write_direct(operations, src, offset),
-            Self::Opened { io, .. } => Self::write_direct(io.as_ref(), src, offset),
+            Self::Direct(location) => {
+                let written = Self::write_direct(location, src, offset)?;
+                Self::finish_write_sync(location, written, sync, true, |data_only| {
+                    location.entry().as_file()?.sync(data_only)
+                })?;
+                Ok(written)
+            }
+            Self::OpenedRegular {
+                location,
+                operations,
+            } => {
+                let written = Self::write_direct(operations, src, offset)?;
+                Self::finish_write_sync(location, written, sync, true, |data_only| {
+                    operations.inner().sync(data_only)
+                })?;
+                Ok(written)
+            }
+            Self::Opened { location, io } => {
+                let written = Self::write_direct(io.as_ref(), src, offset)?;
+                Self::finish_write_sync(location, written, sync, true, |data_only| {
+                    io.sync(data_only)
+                })?;
+                Ok(written)
+            }
         }
     }
 
@@ -291,21 +373,58 @@ impl FileBackend {
 
     /// Appends `src` to the end of the file. Returns `(bytes_written, new_end)`.
     pub fn append(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
+        self.append_with_sync(src, WriteSyncMode::None)
+    }
+
+    /// Appends `src` to the end of the file and flushes according to `sync`.
+    ///
+    /// Returns `(bytes_written, new_end)`. A successful non-empty append
+    /// applies the requested flush at most once.
+    pub(super) fn append_with_sync(
+        &self,
+        src: impl Read + IoBuf,
+        sync: WriteSyncMode,
+    ) -> VfsResult<(usize, u64)> {
         match self {
-            Self::Cached(cached) => cached
-                .append_with_completion(src, |written| Self::finish_cached_write(cached, written)),
-            Self::Opened { io, .. } => Self::append_direct(io.as_ref(), src, |buf| io.append(buf)),
-            Self::Direct(_) | Self::OpenedRegular { .. } => {
-                let operations = self.regular_operations()?;
-                let ops = operations.inner().as_ref();
-                Self::append_staged(
-                    src,
-                    ops.flags().contains(NodeFlags::PACKET),
-                    || ops.len(),
-                    |buf| RegularFileOps::append(ops, buf),
-                )
+            Self::Cached(cached) => cached.append_with_completion(src, |written| {
+                Self::finish_cached_write(cached, written, sync)
+            }),
+            Self::Direct(location) => {
+                let (written, end) = Self::append_staged_regular(location.entry().as_file()?, src)?;
+                Self::finish_write_sync(location, written, sync, true, |data_only| {
+                    location.entry().as_file()?.sync(data_only)
+                })?;
+                Ok((written, end))
+            }
+            Self::OpenedRegular {
+                location,
+                operations,
+            } => {
+                let (written, end) = Self::append_staged_regular(operations, src)?;
+                Self::finish_write_sync(location, written, sync, true, |data_only| {
+                    operations.inner().sync(data_only)
+                })?;
+                Ok((written, end))
+            }
+            Self::Opened { location, io } => {
+                let (written, end) = Self::append_direct(io.as_ref(), src, |buf| io.append(buf))?;
+                Self::finish_write_sync(location, written, sync, true, |data_only| {
+                    io.sync(data_only)
+                })?;
+                Ok((written, end))
             }
         }
+    }
+
+    /// Appends `src` through the operations of one regular file.
+    fn append_staged_regular(node: &FileNode, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
+        let ops = node.inner().as_ref();
+        Self::append_staged(
+            src,
+            ops.flags().contains(NodeFlags::PACKET),
+            || ops.len(),
+            |buf| RegularFileOps::append(ops, buf),
+        )
     }
 
     /// Appends `src` through an opened I/O provider.
@@ -363,23 +482,60 @@ impl FileBackend {
         Ok((total, end))
     }
 
-    fn finish_cached_write(cached: &CachedFile, written: usize) -> VfsResult<()> {
-        if written != 0
-            && matches!(
-                cached.location().node_type(),
-                NodeType::RegularFile | NodeType::BlockDevice
-            )
-            && cached
-                .location()
+    /// Resolves the flush level actually applied after one successful write.
+    ///
+    /// Character devices, pipes, and sockets are never flushed here. When
+    /// `check_policy` is set, a synchronous inode upgrades any requested flush
+    /// to [`WriteSyncMode::Full`] so a caller that asked for `Data` or `Full`
+    /// still flushes exactly once, at `Full` strength.
+    fn effective_sync_mode(
+        location: &Location,
+        requested: WriteSyncMode,
+        check_policy: bool,
+    ) -> VfsResult<WriteSyncMode> {
+        if !matches!(
+            location.node_type(),
+            NodeType::RegularFile | NodeType::BlockDevice
+        ) {
+            return Ok(WriteSyncMode::None);
+        }
+        if check_policy
+            && location
                 .entry()
                 .writeback_policy()?
                 .contains(WritebackPolicy::SYNCHRONOUS)
         {
-            // Complete dirty cache pages before a write to a synchronous inode
-            // is reported successful, including writes from file-backed block I/O.
-            cached.sync(false)?;
+            return Ok(requested.max(WriteSyncMode::Full));
         }
-        Ok(())
+        Ok(requested)
+    }
+
+    /// Runs `sync_fn` at the resolved flush level after a non-empty write.
+    fn finish_write_sync(
+        location: &Location,
+        written: usize,
+        sync: WriteSyncMode,
+        check_policy: bool,
+        sync_fn: impl FnOnce(bool) -> VfsResult<()>,
+    ) -> VfsResult<()> {
+        if written == 0 {
+            return Ok(());
+        }
+        match Self::effective_sync_mode(location, sync, check_policy)? {
+            WriteSyncMode::None => Ok(()),
+            WriteSyncMode::Data => sync_fn(true),
+            WriteSyncMode::Full => sync_fn(false),
+        }
+    }
+
+    fn finish_cached_write(
+        cached: &CachedFile,
+        written: usize,
+        sync: WriteSyncMode,
+    ) -> VfsResult<()> {
+        Self::finish_write_sync(cached.location(), written, sync, true, |data_only| {
+            cached.sync(data_only)
+        })
     }
 
     /// Returns a reference to the underlying [`Location`].

@@ -257,6 +257,10 @@ impl FileLike for Card0File {
         self.base.validate_write_access()
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        self.base.validate_read_access()
+    }
+
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         if dst.remaining_mut() == 0 {
             return Ok(0);

@@ -329,6 +329,10 @@ impl FileLike for V4l2File {
         self.base.validate_write_access()
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        self.base.validate_read_access()
+    }
+
     fn stat(&self) -> StarryResult<Kstat> {
         self.base.stat()
     }

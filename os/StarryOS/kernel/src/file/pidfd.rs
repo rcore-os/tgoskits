@@ -102,6 +102,10 @@ impl FileLike for PidFd {
         Err(StarryError::InvalidInput)
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
     fn path(&self) -> Cow<'_, str> {
         "anon_inode:[pidfd]".into()
     }

@@ -5,7 +5,7 @@ use core::io::{BorrowedBuf, BorrowedCursor};
 use ax_io::{IoBufMut, Write};
 use axfs_ng_vfs::{FileNode, VfsResult};
 
-use super::{CacheIo, PAGE_SIZE, PageCache};
+use super::{CacheIo, PAGE_SIZE, PageCache, checked_page_index};
 
 /// Request-local position and readahead; no cache lock survives a page copy.
 struct CachedRead<'a> {
@@ -79,7 +79,7 @@ impl<'a> CachedRead<'a> {
     }
 
     fn read_page(&mut self, mut dst: BorrowedCursor<'_, u8>) -> VfsResult<usize> {
-        let page_number = (self.current / PAGE_SIZE as u64) as u32;
+        let page_number = checked_page_index(self.current)?;
         let page_start = u64::from(page_number) * PAGE_SIZE as u64;
         let page_offset = (self.current - page_start) as usize;
         let copied = ((self.end - self.current) as usize)

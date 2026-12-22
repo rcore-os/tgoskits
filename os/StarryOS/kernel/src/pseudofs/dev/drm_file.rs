@@ -266,6 +266,10 @@ impl FileLike for DrmFileDescription {
         Ok(())
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
     fn read(&self, _dst: &mut IoDst) -> StarryResult<usize> {
         Err(StarryError::InvalidInput)
     }

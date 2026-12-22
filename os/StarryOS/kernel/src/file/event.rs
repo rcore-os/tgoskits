@@ -96,6 +96,10 @@ impl FileLike for EventFd {
         Ok(())
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Ok(())
+    }
+
     fn validate_write_len(&self, len: usize) -> StarryResult {
         if len != size_of::<u64>() {
             return Err(StarryError::InvalidInput);

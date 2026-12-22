@@ -211,6 +211,10 @@ impl FileLike for OpaquePath {
         Err(StarryError::BadFileDescriptor)
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Err(StarryError::BadFileDescriptor)
+    }
+
     fn read(&self, _dst: &mut crate::file::IoDst) -> StarryResult<usize> {
         Err(StarryError::BadFileDescriptor)
     }
@@ -282,11 +286,7 @@ fn open_namespace(ns: Arc<NsFd>, flags: u32) -> StarryResult<i32> {
     add_file_like(ns, flags & O_CLOEXEC != 0)
 }
 
-fn check_proc_pipe_reopen_permissions(
-    cred: &Cred,
-    stat: &Kstat,
-    flags: u32,
-) -> StarryResult<()> {
+fn check_proc_pipe_reopen_permissions(cred: &Cred, stat: &Kstat, flags: u32) -> StarryResult<()> {
     use axfs_ng_vfs::NodePermission as Perm;
 
     let mut required = match flags & O_ACCMODE {
@@ -485,12 +485,16 @@ fn open_path(
     let cred = thread.cred();
     let options = flags_to_options(flags, mode, (cred.fsuid, cred.fsgid));
     let result = with_fs_snapshot(dirfd, |fs| {
-        Ok(options.open_with_options_and_status(
+        Ok(options.open_with_options_and_truncate(
             fs,
             path,
             cred.as_ref(),
             resolve,
             &mut StarryLinkResolver,
+            |backend| match Memfd::from_location(backend.location()) {
+                Some(memfd) => memfd.truncate_backend_for_open(backend),
+                None => backend.set_len(0),
+            },
         )?)
     })?;
     let (fd, created) = match result {
@@ -844,11 +848,22 @@ pub fn sys_fcntl(
             set_pipe_size(&pipe, arg)
         }
         F_GET_SEALS => {
-            let memfd = Memfd::from_fd(fd)?;
+            let f = get_file_like(fd)?;
+            if f.open_flags() & O_PATH != 0 {
+                return Err(StarryError::BadFileDescriptor);
+            }
+            let memfd = Memfd::from_file_like(&f)?;
             Ok(memfd.get_seals() as _)
         }
         F_ADD_SEALS => {
-            let memfd = Memfd::from_fd(fd)?;
+            let f = get_file_like(fd)?;
+            if f.open_flags() & O_PATH != 0 {
+                return Err(StarryError::BadFileDescriptor);
+            }
+            let memfd = Memfd::from_file_like(&f)?;
+            if f.validate_write_access().is_err() {
+                return Err(StarryError::OperationNotPermitted);
+            }
             memfd.add_seals(arg as u32)?;
             Ok(0)
         }

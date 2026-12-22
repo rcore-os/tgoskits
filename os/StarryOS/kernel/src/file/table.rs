@@ -1146,6 +1146,10 @@ pub(super) mod tests {
             Ok(())
         }
 
+        fn validate_read_access(&self) -> StarryResult {
+            Ok(())
+        }
+
         fn read(&self, _dst: &mut IoDst) -> StarryResult<usize> {
             Ok(0)
         }

@@ -205,6 +205,18 @@ impl OpenOptions {
         credentials: &dyn AccessPolicy,
         access_checked: bool,
     ) -> VfsResult<OpenResult> {
+        self._open_with_truncate(pin, credentials, access_checked, |backend| {
+            backend.set_len(0)
+        })
+    }
+
+    fn _open_with_truncate(
+        &self,
+        pin: PinnedLocation,
+        credentials: &dyn AccessPolicy,
+        access_checked: bool,
+        truncate: impl FnOnce(&FileBackend) -> VfsResult<()>,
+    ) -> VfsResult<OpenResult> {
         let loc = pin.location().clone();
         let flags = self.to_flags()?;
 
@@ -289,7 +301,7 @@ impl OpenOptions {
                 self.regular_backend(loc, flags)?
             };
             if self.truncate && !self.path && node_type == NodeType::RegularFile {
-                backend.set_len(0)?;
+                truncate(&backend)?;
             }
             let mut file = File::from_admitted(backend, flags, pin);
             if flags.contains(FileFlags::WRITE) {
@@ -390,6 +402,26 @@ impl OpenOptions {
         flags: ResolveFlags,
         resolver: &mut dyn LinkResolver<T>,
     ) -> VfsResult<ControlFlow<T, (OpenResult, bool)>> {
+        self.open_with_options_and_truncate(
+            context,
+            path,
+            credentials,
+            flags,
+            resolver,
+            |backend| backend.set_len(0),
+        )
+    }
+
+    /// Runs the supplied truncation after admission, while the write lease is held.
+    pub fn open_with_options_and_truncate<T>(
+        &self,
+        context: &FsContext,
+        path: impl AsRef<Path>,
+        credentials: &dyn AccessPolicy,
+        flags: ResolveFlags,
+        resolver: &mut dyn LinkResolver<T>,
+        truncate: impl FnOnce(&FileBackend) -> VfsResult<()>,
+    ) -> VfsResult<ControlFlow<T, (OpenResult, bool)>> {
         if !self.is_valid() {
             return Err(VfsError::InvalidInput);
         }
@@ -405,7 +437,7 @@ impl OpenOptions {
             ControlFlow::Break(target) => Ok(ControlFlow::Break(target)),
             ControlFlow::Continue(admitted) => {
                 let created = admitted.newly_created;
-                self.open_admitted(admitted)
+                self.open_admitted_with_truncate(admitted, truncate)
                     .map(|opened| ControlFlow::Continue((opened, created)))
             }
         }
@@ -530,10 +562,14 @@ impl OpenOptions {
         }
     }
 
-    fn open_admitted(&self, admitted: AdmittedPath) -> VfsResult<OpenResult> {
+    fn open_admitted_with_truncate(
+        &self,
+        admitted: AdmittedPath,
+        truncate: impl FnOnce(&FileBackend) -> VfsResult<()>,
+    ) -> VfsResult<OpenResult> {
         // No pathname operation or second access admission after this point.
         // The pin stays live throughout factory preparation and truncation.
-        self._open(admitted.pin, &AllowAllPolicy, true)
+        self._open_with_truncate(admitted.pin, &AllowAllPolicy, true, truncate)
     }
 
     fn check_open_access(
@@ -618,6 +654,12 @@ mod tests {
     };
 
     use super::*;
+
+    impl OpenOptions {
+        fn open_admitted(&self, admitted: AdmittedPath) -> VfsResult<OpenResult> {
+            self.open_admitted_with_truncate(admitted, |backend| backend.set_len(0))
+        }
+    }
 
     mod admission;
 

@@ -1,7 +1,8 @@
 # Starry write-access error priority
 
-Status: implemented and verified; original regression set and reviewer
-follow-up RISC-V QEMU case passed
+Status: implemented and verified on Linux 7.3.8 and StarryOS x86_64 QEMU
+(2,890/2,890 checks, plus prior RISC-V QEMU follow-up).
+
 Target reference: Linux 6.18, commit
 [`7d0a66e4bb9081d75c82ec4957c50034cb0ea449`](https://github.com/torvalds/linux/commit/7d0a66e4bb9081d75c82ec4957c50034cb0ea449)
 
@@ -123,8 +124,15 @@ The syscall order is:
 | --- | --- |
 | `write` | fd → write access → object length rule → user buffer → Memfd seal → write |
 | `writev` | fd → write access → aggregate/object length rule → user segments → Memfd seal → write |
-| `pwritev` / positioned `pwritev2` | flags/offset → fd and positioned capability → write access → user segments → Memfd seal → write-at |
-| `pwritev2(offset=-1)` | flags/offset → fd → write access → object length rule → user segments → Memfd seal → stream write |
+| `pwritev` / positioned `pwritev2` | offset → fd and positioned capability → write access → user segments → RWF flags → Memfd seal → write-at → (optional sync) |
+| `pwritev2(offset=-1)` | offset → fd → write access → object length rule → user segments → RWF flags → Memfd seal → stream write → (optional sync) |
+
+The later RWF-flag work moved flag validation after the `iovec` import to match
+Linux `kiocb_set_rw_flags` (unknown bits and `RWF_NOWAIT` report `EOPNOTSUPP`,
+and the contradictory `RWF_APPEND | RWF_NOAPPEND` pair reports `EINVAL`, only
+after descriptor, offset, and vector errors have been decided), and added
+`RWF_APPEND` / `RWF_NOAPPEND` support, including O_APPEND handling for
+positioned `pwrite64` / `pwritev2` writes.
 
 This preserves the following established behavior:
 
@@ -134,10 +142,125 @@ This preserves the following established behavior:
 - A sealed Memfd with an invalid user address returns `EFAULT` before `EPERM`.
   The access hook checks only open mode; seal checks remain after user-region
   validation.
-- Unsupported `pwritev2` flags and invalid negative offsets retain their
-  existing priority.
+- A `pwritev2` offset below `-1` is rejected with `EINVAL` before the
+  descriptor is resolved, while unsupported `RWF_*` flags are rejected with
+  `EOPNOTSUPP` after the `iovec` import, matching Linux `do_pwritev` and
+  `kiocb_set_rw_flags`.
+- An `O_PATH` descriptor is rejected with `EBADF` rather than `ESPIPE` on
+  positioned writes: Linux's `fdget()` drops `FMODE_PATH` descriptors before
+  the positioned-write capability check that would otherwise report `ESPIPE`.
+- An `O_PATH` descriptor (including an `O_PATH` directory and the inode-less
+  `OpaquePath`) reports `EBADF` first on both positioned and stream reads and
+  writes. A regular non-`O_PATH` directory keeps its own read path: positioned
+  writes return `EBADF`, `pread64` returns `EISDIR`, and `preadv2` returns `0`
+  for an empty vector and `EISDIR` otherwise.
+- `RWF_DSYNC` / `RWF_SYNC` on `pwritev2` trigger a post-write
+  `sync(data_only)` on a non-character-device file backend (regular file,
+  memfd, or block device) once the write reports a positive byte count;
+  `RWF_SYNC` wins over `RWF_DSYNC` (`data_only = false`, i.e. `fsync`), while
+  a bare `RWF_DSYNC` uses `data_only = true` (`fdatasync`) unless the inode
+  requires a full sync. Character devices
+  such as `/dev/null` and stream objects such as pipes are skipped.
+- A zero-length vectored read/write returns `0` once the descriptor mode and
+  the `iovec` import (and the stream `validate_vectored_io`) have passed, but
+  before `RWF_*` flag validation and any seal check; descriptor mode
+  (`EBADF`) and nonseekable (`ESPIPE`) errors still take precedence.
+- A positioned read/write whose signed `offset + len` exceeds `i64::MAX`
+  reports `EINVAL` after the user-buffer/`iovec` validation but before
+  `RWF_*` flag validation, Memfd seal checks, and any `O_APPEND`/`RWF_APPEND`
+  relocation to EOF.
 - Zero-length operations retain their existing object-specific result; in
   particular, a zero-length write does not synthesize a Memfd seal failure.
+- Direct `SYS_preadv` / `SYS_pwritev` (without the `*2` suffix) reject a
+  negative offset with `EINVAL`. Objects that are not readable, such as
+  `epoll` and `pidfd`, return `EINVAL` on `read`, `readv`, and
+  `preadv2(offset=-1)` before importing user `iovec` arrays, including
+  zero-length vectors and invalid pointers. A non-`O_PATH` directory's
+  `pread64` does not import the user buffer, but still checks the upper bound
+  of user addresses: an out-of-range pointer returns `EFAULT`, while a low
+  address returns `EISDIR`.
+
+## Write completion, sealing and size limits
+
+- Syscall write options are carried as
+  `WriteOptions { append: WriteAppendMode, sync: WriteSyncMode }` from the
+  syscall entry points down to `ax-fs-ng`. `WriteSyncMode::Full` takes
+  precedence over `WriteSyncMode::Data`. Synchronization runs at most once,
+  after the write returns a positive byte count, and a node on a synchronous
+  mount (`WritebackPolicy::SYNCHRONOUS`) is flushed only once; streaming
+  objects such as character devices and pipes skip synchronization. The
+  cursor position is committed only after both the write and the sync
+  succeed: if synchronization fails the cursor does not move, while data
+  already written is not rolled back.
+- The original memfd descriptor and an ordinary file descriptor reopened
+  through `/proc/<pid>/fd/<n>` write through the same seal-aware executor
+  (`write`, `writev`, `pwrite64`, `pwritev2`, `sendfile`, `splice`,
+  `copy_file_range`), preserving the one-way lock order `FileCursor` →
+  `truncate_mtx` → page cache. `F_SEAL_GROW` is decided at page granularity,
+  consistent with Linux `shmem_write_begin`: a write crossing EOF within one
+  page returns `EPERM` as a whole, and only page blocks lying entirely within
+  EOF are written. Stream writes and positioned writes share the same rule.
+- A `memfd` descriptor reopened through `/proc/<pid>/fd/<n>` validates
+  `ftruncate`, `F_GET_SEALS`, and `F_ADD_SEALS` against the reopening
+  descriptor's own open permissions (`O_PATH` reports `EBADF`, and an
+  `O_RDONLY` reopening reports `EINVAL` for `ftruncate` and `EPERM` for
+  `F_ADD_SEALS`). `File::write` and `Memfd::write` also validate write access
+  before their zero-length short circuit and seal checks.
+- Zero-length `pread64` and `pwrite64` on regular files likewise validate the
+  user-buffer address ceiling symmetrically: an out-of-range pointer returns
+  `EFAULT`, while a valid low address or `NULL` returns `0`.
+- Cached file length is bounded by `MAX_CACHED_FILE_LEN` (16 TiB with 4 KiB
+  pages, as page numbers are `u32`). A non-empty write whose start reaches the
+  limit returns the `EFBIG` error `FileTooLarge` without changing any state, a
+  write crossing the limit is short-written precisely, and a read past the
+  limit returns 0.
+- `FileLike::validate_read_access` has no default implementation and every
+  `FileLike` type must declare it explicitly; `read`, `readv`, and
+  `preadv2(-1)` perform the read-access preflight before importing the user
+  buffer.
+- `RWF_NOWAIT` is a per-call "do not block" request for individual I/O,
+  distinct from the `O_NONBLOCK` file status flag; Linux accepts it only for
+  files that declare `FMODE_NOWAIT`. Starry does not implement per-call
+  nonblocking I/O semantics, so `RWF_NOWAIT` is always rejected with
+  `EOPNOTSUPP` (the same as unknown bits), independent of whether the file has
+  `O_NONBLOCK` set.
+
+## Linux 7.3.8 I/O ordering and failure handling
+
+- For regular files, `FileBackend::Opened` merges the requested sync mode
+  with the inode's writeback policy for both positioned writes and appends.
+  With `WritebackPolicy::SYNCHRONOUS`, a positive byte count triggers exactly
+  one `sync(false)` on the opened provider, even for `None` or `Data`.
+- Nonempty implicit reads and writes check `position + len` while holding
+  `FileCursor`. An end beyond `i64::MAX` returns `EINVAL` before append
+  relocation, flag validation, or seal checks. Device nodes skip this range
+  check. With offset `-1`, `preadv2` and `pwritev2` hold the same cursor lock
+  through completion. Scalar `write` checks the user address range first.
+  Vectored writes check seals after importing the descriptors and before
+  copying their payload.
+- When reopening `/proc/self/fd/N` with `O_TRUNC`, `open_path` uses
+  `open_with_options_and_truncate` to call `Memfd::truncate_backend_for_open`
+  after acquiring the write lease. Under `truncate_mtx`, `F_SEAL_SHRINK`
+  rejects truncation of a nonempty file with `EPERM`, preserving its contents
+  and releasing the lease on failure. An empty file or a file sealed only
+  with `F_SEAL_WRITE` can still be truncated to zero.
+- `Memfd::fallocate_sealed` holds `truncate_mtx` across the length query,
+  seal checks, and range change on both original and reopened descriptors.
+  As in Linux `shmem_fallocate`, `F_SEAL_WRITE` and `F_SEAL_FUTURE_WRITE`
+  reject data-changing operations (`operation != 0`) with `EPERM`.
+  `F_SEAL_GROW` governs ordinary extension. Successful extension preserves
+  existing data and zero-fills the new range.
+- `copy_file_range` and `splice` fetch `off_out` once. An implicit source
+  cursor advances only by the number of bytes the destination accepts.
+  `Pipe` reserves the input prefix and its ring slots, then releases the
+  state lock before writing. Failure leaves the prefix intact, and a short
+  write consumes only the accepted bytes.
+- The page cache reads the first chunk and prepares its target page before
+  extending the backing file once to the target end. A failure before any
+  progress (including insufficient backing capacity) leaves both lengths, the
+  mapping epoch, and the tail page unchanged. Later short writes trim the
+  backing file to the committed prefix. Half-open page ranges use a `u64`
+  exclusive end so they can include page `u32::MAX`.
 
 ## Alternatives
 
@@ -154,16 +277,16 @@ implementations remain safe by default.
 
 ## Non-goals and rollback
 
-The change is limited to ordering checks for ordinary write entry points. It
-does not broaden the supported operations or alter unrelated ABI state.
+The change is limited to write-access ordering and the write completion,
+sealing, and size-limit behavior described above. It does not alter unrelated
+ABI state.
 
-- The mirrored `readv(pipe write endpoint, bad iovec)` discrepancy is not part
-  of this change and requires its own read-access analysis and regression.
 - KernDiff, its adapter/oracle, and the frozen session are not modified.
-- This change does not add support for new `RWF_*` flags or alter Memfd seal
-  semantics.
-- It does not add a corresponding read-access capability or otherwise change
-  the `FileLike` read path; only write-access ordering is declared exhaustively.
+- RWF_NOWAIT and RWF_NOSIGNAL are not implemented and report EOPNOTSUPP; the
+  other RWF_* flags and the Memfd seal rules follow Linux as described above.
+- `FileLike::validate_read_access` is now a required method that every
+  implementation must provide explicitly; read paths determine read access
+  before importing user buffers.
 
 The change is stateless and has no migration requirement. Reverting the code,
 test, and this document restores the previous behavior.

@@ -259,6 +259,14 @@ pub trait FileLike: Pollable + DowncastSync {
     /// operation-specific checks such as memfd seals.
     fn validate_write_access(&self) -> StarryResult;
 
+    /// Validate read access before importing a user buffer.
+    ///
+    /// Mirrors [`Self::validate_write_access`] for the read side. Every file
+    /// type must declare this capability explicitly so a newly added
+    /// implementation cannot silently import user memory before reporting an
+    /// object-level read error.
+    fn validate_read_access(&self) -> StarryResult;
+
     /// Validate a scalar write length before importing the user buffer.
     ///
     /// File types with count errors that take precedence over `EFAULT` can
@@ -1552,6 +1560,10 @@ mod tests {
 
     impl FileLike for CloseCounter {
         fn validate_write_access(&self) -> StarryResult {
+            Ok(())
+        }
+
+        fn validate_read_access(&self) -> StarryResult {
             Ok(())
         }
 

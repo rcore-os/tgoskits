@@ -92,7 +92,10 @@ pub fn sys_memfd_create(
     add_file_like(memfd, cloexec).map(|fd| fd as _)
 }
 
-fn load_memfd_name(current: &crate::task::UserTaskRef, name: *const c_char) -> StarryResult<String> {
+fn load_memfd_name(
+    current: &crate::task::UserTaskRef,
+    name: *const c_char,
+) -> StarryResult<String> {
     let mut cursor = name.cast::<u8>();
     let limit = MEMFD_NAME_MAX + 1;
     let mut bytes = Vec::new();
@@ -111,63 +114,15 @@ fn load_memfd_name(current: &crate::task::UserTaskRef, name: *const c_char) -> S
     Err(StarryError::InvalidInput)
 }
 
-fn memfd_from_file_like(file_like: &Arc<dyn FileLike>) -> Option<Arc<Memfd>> {
-    if let Ok(memfd) = file_like.clone().downcast_arc::<Memfd>() {
-        return Some(memfd);
-    }
-    let file = file_like.downcast_ref::<File>()?;
-    file.inner()
-        .backend()
-        .ok()?
-        .location()
-        .user_data()
-        .get::<MemfdRef>()
-        .map(|memfd| memfd.0.clone())
-}
-
 pub fn memfd_check_write_seal(file_like: &Arc<dyn FileLike>) -> StarryResult<()> {
-    let Some(memfd) = memfd_from_file_like(file_like) else {
+    let Some(memfd) = crate::file::memfd::Memfd::from_file_like(file_like).ok() else {
         return Ok(());
     };
     memfd.check_write_seal()
 }
 
-pub fn memfd_check_resize_seals(
-    file_like: &Arc<dyn FileLike>,
-    old_len: u64,
-    new_len: u64,
-) -> StarryResult<()> {
-    let Some(memfd) = memfd_from_file_like(file_like) else {
-        return Ok(());
-    };
-    let seals = memfd.get_seals();
-    if new_len < old_len && seals & crate::file::memfd::F_SEAL_SHRINK != 0 {
-        return Err(StarryError::OperationNotPermitted);
-    }
-    if new_len > old_len && seals & crate::file::memfd::F_SEAL_GROW != 0 {
-        return Err(StarryError::OperationNotPermitted);
-    }
-    Ok(())
-}
-
 pub fn memfd_checks_before_stream_write(
     file_like: &Arc<dyn FileLike>,
-    write_len: u64,
-) -> StarryResult<()> {
-    if write_len == 0 {
-        return Ok(());
-    }
-    memfd_check_write_seal(file_like)
-}
-
-/// Preserves Linux's EFAULT-before-seal ordering for scalar stream writes.
-///
-/// Non-memfd streams keep the user buffer as an I/O cursor and therefore skip
-/// eager address-space preparation. A memfd can reject the write before
-/// consuming that cursor, so its input range must be validated first.
-pub fn memfd_checks_before_write_at(
-    file_like: &Arc<dyn FileLike>,
-    _offset: u64,
     write_len: u64,
 ) -> StarryResult<()> {
     if write_len == 0 {

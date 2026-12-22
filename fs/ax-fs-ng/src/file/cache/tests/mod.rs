@@ -23,9 +23,11 @@ struct TestMappingEndpoint {
     callback: Arc<dyn Fn(CacheMappingEvent) -> CacheMappingResult + Send + Sync>,
 }
 
+mod file_len_limit;
 mod fill;
 mod mapping;
 mod read;
+mod write_sync;
 mod writeback_batches;
 mod writeback_progress;
 
@@ -722,7 +724,7 @@ fn disk_cache_retention_tracks_growth_without_forcing_writeback() {
             assert_eq!(backing.state.lock().unwrap().physical_data, contents);
             assert!(
                 cached
-                    .dirty_pages_in_range(0, (MIN_DISK_PAGE_CACHE_PAGES + 1) as u32)
+                    .dirty_pages_in_range(0, (MIN_DISK_PAGE_CACHE_PAGES + 1) as u64)
                     .unwrap()
                     .is_empty()
             );

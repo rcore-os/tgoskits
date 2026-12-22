@@ -563,6 +563,8 @@ struct PipeReadiness(u64);
 struct PipeState {
     buffer: HeapRb<u8>,
     buffers: VecDeque<PipeBuffer>,
+    // A splice keeps its prefix in the ring and owns the corresponding slots.
+    reserved: usize,
     readers: usize,
     writers: usize,
     reader_generation: u64,
@@ -695,6 +697,7 @@ impl PipeState {
         Self {
             buffer: HeapRb::new(RING_BUFFER_INIT_SIZE),
             buffers: VecDeque::new(),
+            reserved: 0,
             readers: 0,
             writers: 0,
             reader_generation: 0,
@@ -718,6 +721,7 @@ impl PipeState {
         Self {
             buffer: HeapRb::new(capacity),
             buffers: VecDeque::new(),
+            reserved: 0,
             readers: 1,
             writers: 1,
             reader_generation: 1,
@@ -737,7 +741,7 @@ impl PipeState {
 
     fn readiness(&self) -> PipeReadiness {
         let mut readiness = 0;
-        if !self.buffer.is_empty() {
+        if self.reserved == 0 && !self.buffer.is_empty() {
             readiness |= PipeReadiness::DATA_AVAILABLE;
         }
         if self.has_free_buffer() {
@@ -746,7 +750,7 @@ impl PipeState {
         if self.readers != 0 {
             readiness |= PipeReadiness::HAS_READERS;
         }
-        if self.writers != 0 {
+        if self.writers != 0 || self.reserved != 0 {
             readiness |= PipeReadiness::HAS_WRITERS;
         }
         PipeReadiness(readiness)
@@ -1001,7 +1005,6 @@ impl Pipe {
     }
 
     fn finish_write_wakes(&self, was_empty: bool, wake_next_writer: bool) {
-        let readiness = self.shared.readiness();
         let wake_readers = pipe_write_reader_wake_due(
             was_empty,
             self.shared.poll_usage.load(Ordering::Acquire),
@@ -1012,16 +1015,44 @@ impl Pipe {
             PIPE_WRITE_READER_WAKES_FINAL.fetch_add(1, Ordering::Relaxed);
             wake_pipe_waiter_sync(&self.shared.wait_rx, IoEvents::IN);
         }
-        if wake_next_writer && readiness.contains(PipeReadiness::SPACE_AVAILABLE) {
+        if wake_next_writer {
+            self.finish_writer_handoff();
+        }
+    }
+
+    pub(crate) fn finish_writer_handoff(&self) {
+        let readiness = self.shared.readiness();
+        if readiness.contains(PipeReadiness::SPACE_AVAILABLE) {
             #[cfg(feature = "qperf-metrics")]
             PIPE_WRITE_WRITER_WAKES_FINAL.fetch_add(1, Ordering::Relaxed);
             wake_pipe_waiter_sync(&self.shared.wait_tx, IoEvents::OUT);
         }
     }
 
+    pub(crate) fn wait_writable(&self) -> StarryResult<()> {
+        let task = current_user_task();
+        if task.take_interrupt() {
+            return Err(StarryError::Interrupted);
+        }
+        self.shared
+            .wait_tx
+            .wait_until(|| self.shared.readiness().write_wait_ready() || task.interrupted());
+        if task.take_interrupt() {
+            self.finish_writer_handoff();
+            return Err(StarryError::Interrupted);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_write(&self, mut buf: &[u8], wake_next_writer: bool) -> StarryResult<usize> {
+        self.write_with_broken_pipe_handler(&mut buf, true, wake_next_writer, raise_pipe)
+    }
+
     fn write_with_broken_pipe_handler(
         &self,
         src: &mut IoSrc,
+        nonblock: bool,
+        initial_wake_next_writer: bool,
         on_broken_pipe: impl Fn(),
     ) -> StarryResult<usize> {
         if !self.is_write() {
@@ -1046,10 +1077,10 @@ impl Pipe {
         let mut sample_initial_was_empty = true;
         let mut refresh_was_empty_after_wait = false;
         let mut was_empty = false;
-        let mut wake_next_writer = false;
+        let mut wake_next_writer = initial_wake_next_writer;
         let mut wait_recorded = false;
         let mut task = None;
-        loop {
+        let result = loop {
             // Keep committed progress outside the fallible step: a later
             // source fault must not discard bytes already published to readers.
             let mut written = 0;
@@ -1093,38 +1124,19 @@ impl Pipe {
             if written > 0 {
                 PIPE_WRITE_BYTES.fetch_add(written as u64, Ordering::Relaxed);
             }
-            let step = match step {
-                Ok(step) => step,
-                Err(error) => {
-                    self.finish_write_wakes(was_empty, wake_next_writer);
-                    return if total_written > 0 {
-                        Ok(total_written)
-                    } else {
-                        Err(error)
-                    };
-                }
-            };
             match step {
-                WriteStep::Closed => {
+                Err(error) => break Err(error),
+                Ok(WriteStep::Closed) => {
                     on_broken_pipe();
-                    self.finish_write_wakes(was_empty, wake_next_writer);
-                    if total_written > 0 {
-                        return Ok(total_written);
-                    }
-                    return Err(StarryError::BrokenPipe);
+                    break Err(StarryError::BrokenPipe);
                 }
-                WriteStep::WouldBlock => {}
-                WriteStep::Wrote => {
-                    if total_written == size || self.nonblocking() {
-                        self.finish_write_wakes(was_empty, wake_next_writer);
-                        return Ok(total_written);
-                    }
+                Ok(WriteStep::Wrote) if total_written == size || nonblock || self.nonblocking() => {
+                    break Ok(total_written);
                 }
-            }
-
-            if self.nonblocking() {
-                self.finish_write_wakes(was_empty, wake_next_writer);
-                return Err(StarryError::WouldBlock);
+                Ok(WriteStep::WouldBlock) if nonblock || self.nonblocking() => {
+                    break Err(StarryError::WouldBlock);
+                }
+                _ => {}
             }
             if !wait_recorded {
                 #[cfg(feature = "qperf-metrics")]
@@ -1134,14 +1146,7 @@ impl Pipe {
 
             let task = task.get_or_insert_with(current_user_task);
             if task.take_interrupt() {
-                // Linux returns committed bytes instead of EINTR once a pipe
-                // write has made progress, so SA_RESTART cannot replay them.
-                self.finish_write_wakes(was_empty, wake_next_writer);
-                return if total_written > 0 {
-                    Ok(total_written)
-                } else {
-                    Err(StarryError::Interrupted)
-                };
+                break Err(StarryError::Interrupted);
             }
             self.wake_readers_before_write_wait(was_empty);
             self.shared
@@ -1149,7 +1154,16 @@ impl Pipe {
                 .wait_until(|| self.shared.readiness().write_wait_ready() || task.interrupted());
             refresh_was_empty_after_wait = true;
             wake_next_writer = true;
+        };
+        self.finish_write_wakes(was_empty, wake_next_writer);
+        // Committed bytes take precedence over a later fault or interruption.
+        if total_written > 0 {
+            if let Some(file) = self.named_file() {
+                super::inotify::notify_modify_path(file.path().as_ref());
+            }
+            return Ok(total_written);
         }
+        result
     }
 
     #[cfg(all(test, axtest))]
@@ -1182,7 +1196,7 @@ impl Pipe {
 
     #[cfg(all(test, axtest))]
     fn write_without_sigpipe_for_test(&self, src: &mut IoSrc) -> StarryResult<usize> {
-        self.write_with_broken_pipe_handler(src, || {})
+        self.write_with_broken_pipe_handler(src, false, false, || {})
     }
 }
 
@@ -1326,23 +1340,40 @@ fn raise_pipe() {
     .expect("Failed to send SIGPIPE");
 }
 
-impl FileLike for Pipe {
-    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
-        match self.named_file() {
-            Some(file) => file.statfs_identity(),
-            None => Some(StatfsIdentity::Pseudo(PIPEFS_MAGIC)),
+impl Pipe {
+    pub(crate) fn shares_buffer(&self, other: &Pipe) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    pub(crate) fn reserve_front(&self, mut buf: &mut [u8], nonblock: bool) -> StarryResult<usize> {
+        self.read_front(&mut buf, true, nonblock)
+    }
+
+    /// Release the reserved prefix, consuming only the accepted bytes.
+    pub(crate) fn put_back_front(&self, unconsumed: &[u8]) {
+        let (wake_writers, readable, eof) = self.shared.update_state(|state| {
+            let was_full = !state.has_free_buffer();
+            let accepted = state.reserved - unconsumed.len();
+            state.reserved = 0;
+            state.buffer.skip(accepted);
+            state.consume(accepted);
+            (
+                was_full && state.has_free_buffer(),
+                !state.buffer.is_empty(),
+                state.writers == 0,
+            )
+        });
+        if wake_writers {
+            wake_pipe_waiter_sync(&self.shared.wait_tx, IoEvents::OUT);
+        }
+        if eof {
+            wake_pipe_waiters_all(&self.shared.wait_rx, IoEvents::IN | IoEvents::HUP);
+        } else if readable {
+            wake_pipe_waiter_sync(&self.shared.wait_rx, IoEvents::IN);
         }
     }
 
-    fn validate_write_access(&self) -> StarryResult {
-        if self.is_write() {
-            Ok(())
-        } else {
-            Err(StarryError::BadFileDescriptor)
-        }
-    }
-
-    fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
+    fn read_front(&self, dst: &mut IoDst, reserve: bool, nonblock: bool) -> StarryResult<usize> {
         if !self.is_read() {
             return Err(StarryError::BadFileDescriptor);
         }
@@ -1356,13 +1387,20 @@ impl FileLike for Pipe {
             let (read, writers, wake_writers, wake_next_reader) =
                 self.shared
                     .update_state(|state| -> StarryResult<(usize, usize, bool, bool)> {
+                        if state.reserved != 0 {
+                            return Err(StarryError::WouldBlock);
+                        }
                         let was_full = !state.has_free_buffer();
                         let (left, right) = state.buffer.as_slices();
                         let mut count = dst.write(left)?;
                         if count >= left.len() {
                             count += dst.write(right)?;
                         }
-                        unsafe { state.buffer.advance_read_index(count) };
+                        if reserve {
+                            state.reserved = count;
+                            return Ok((count, state.writers, false, false));
+                        }
+                        state.buffer.skip(count);
                         state.consume(count);
                         Ok((
                             count,
@@ -1397,7 +1435,9 @@ impl FileLike for Pipe {
         loop {
             match operation(selected_for_handoff) {
                 Ok(result) => return Ok(result),
-                Err(error) if error.is_would_block() && self.nonblocking() => return Err(error),
+                Err(error) if error.is_would_block() && (nonblock || self.nonblocking()) => {
+                    return Err(error);
+                }
                 Err(error) if error.is_would_block() => {}
                 Err(error) => return Err(error),
             }
@@ -1417,16 +1457,38 @@ impl FileLike for Pipe {
                 .wait_until(|| self.shared.readiness().read_wait_ready() || task.interrupted());
         }
     }
+}
+
+impl FileLike for Pipe {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        match self.named_file() {
+            Some(file) => file.statfs_identity(),
+            None => Some(StatfsIdentity::Pseudo(PIPEFS_MAGIC)),
+        }
+    }
+
+    fn validate_write_access(&self) -> StarryResult {
+        if self.is_write() {
+            Ok(())
+        } else {
+            Err(StarryError::BadFileDescriptor)
+        }
+    }
+
+    fn validate_read_access(&self) -> StarryResult {
+        if self.is_read() {
+            Ok(())
+        } else {
+            Err(StarryError::BadFileDescriptor)
+        }
+    }
+
+    fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
+        self.read_front(dst, false, false)
+    }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
-        let result = self.write_with_broken_pipe_handler(src, raise_pipe);
-        if let Ok(bytes) = result
-            && bytes > 0
-            && let Some(file) = self.named_file()
-        {
-            super::inotify::notify_modify_path(file.path().as_ref());
-        }
-        result
+        self.write_with_broken_pipe_handler(src, false, false, raise_pipe)
     }
 
     fn stat(&self) -> StarryResult<Kstat> {
@@ -2094,9 +2156,15 @@ mod tests {
             .expect("nonblocking O_RDONLY reopen of an anonymous pipe must succeed");
         assert!(!blocking_reader.nonblocking());
         assert!(nonblocking_reader.nonblocking());
-        assert!(blocking_reader.poll().contains(IoEvents::IN | IoEvents::HUP));
         assert!(
-            nonblocking_reader.poll().contains(IoEvents::IN | IoEvents::HUP),
+            blocking_reader
+                .poll()
+                .contains(IoEvents::IN | IoEvents::HUP)
+        );
+        assert!(
+            nonblocking_reader
+                .poll()
+                .contains(IoEvents::IN | IoEvents::HUP),
             "anonymous pipe O_RDONLY|O_NONBLOCK reopen must not suppress POLLHUP"
         );
 
@@ -2138,8 +2206,16 @@ mod tests {
             .expect("nonblocking O_WRONLY reopen of an anonymous pipe must not return ENXIO");
         assert!(!blocking_writer.nonblocking());
         assert!(nonblocking_writer.nonblocking());
-        assert!(blocking_writer.poll().contains(IoEvents::ERR | IoEvents::OUT));
-        assert!(nonblocking_writer.poll().contains(IoEvents::ERR | IoEvents::OUT));
+        assert!(
+            blocking_writer
+                .poll()
+                .contains(IoEvents::ERR | IoEvents::OUT)
+        );
+        assert!(
+            nonblocking_writer
+                .poll()
+                .contains(IoEvents::ERR | IoEvents::OUT)
+        );
 
         assert!(matches!(
             write_bytes(&blocking_writer, b"a"),
@@ -2166,7 +2242,10 @@ mod tests {
         let reader = path
             .reopen(O_RDONLY)
             .expect("O_RDONLY reopen after both original ends drop must succeed");
-        assert_eq!(reader.stat().expect("reopened reader stat").ino, expected_ino);
+        assert_eq!(
+            reader.stat().expect("reopened reader stat").ino,
+            expected_ino
+        );
         assert!(reader.poll().contains(IoEvents::HUP));
         let mut buf = [0u8; 4];
         assert!(matches!(read_bytes(&reader, &mut buf), Ok(0)));
@@ -2175,7 +2254,10 @@ mod tests {
         let writer = path
             .reopen(O_WRONLY | O_NONBLOCK)
             .expect("O_WRONLY|O_NONBLOCK reopen after both original ends drop must succeed");
-        assert_eq!(writer.stat().expect("reopened writer stat").ino, expected_ino);
+        assert_eq!(
+            writer.stat().expect("reopened writer stat").ino,
+            expected_ino
+        );
         assert!(writer.poll().contains(IoEvents::ERR | IoEvents::OUT));
         assert!(matches!(
             write_bytes(&writer, b"x"),
@@ -2229,10 +2311,7 @@ mod tests {
             O_RDWR | O_DIRECT,
             O_ACCMODE,
         ] {
-            assert!(matches!(
-                path.reopen(flags),
-                Err(StarryError::InvalidInput)
-            ));
+            assert!(matches!(path.reopen(flags), Err(StarryError::InvalidInput)));
             assert_eq!(counts(), (1, 1));
         }
 

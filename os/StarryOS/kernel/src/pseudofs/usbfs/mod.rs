@@ -1404,6 +1404,10 @@ impl FileLike for UsbDeviceFile {
         self.base.validate_write_access()
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        self.base.validate_read_access()
+    }
+
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         self.ensure_current()?;
         self.base.read(dst)

@@ -251,6 +251,10 @@ impl FileLike for NestedChildFile {
         Err(StarryError::InvalidInput)
     }
 
+    fn validate_read_access(&self) -> crate::StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
     fn path(&self) -> Cow<'_, str> {
         "axtest:[epoll-nested-child-last-ref]".into()
     }
@@ -514,6 +518,10 @@ impl FileLike for ClassifiedFile {
         Err(StarryError::InvalidInput)
     }
 
+    fn validate_read_access(&self) -> crate::StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
     fn path(&self) -> Cow<'_, str> {
         "axtest:[epoll-classified-file-last-ref]".into()
     }
@@ -761,6 +769,10 @@ impl FileLike for HandoffFile {
         Err(StarryError::InvalidInput)
     }
 
+    fn validate_read_access(&self) -> crate::StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
     fn path(&self) -> Cow<'_, str> {
         "axtest:[epoll-handoff-file]".into()
     }
@@ -901,6 +913,10 @@ impl FileLike for ReadyFile {
         Err(StarryError::InvalidInput)
     }
 
+    fn validate_read_access(&self) -> crate::StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
     fn path(&self) -> Cow<'_, str> {
         "axtest:[epoll-ready-file]".into()
     }
@@ -969,6 +985,10 @@ impl CallbackBoundaryFile {
 #[cfg(all(test, not(axtest)))]
 impl FileLike for CallbackBoundaryFile {
     fn validate_write_access(&self) -> crate::StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
+    fn validate_read_access(&self) -> crate::StarryResult {
         Err(StarryError::InvalidInput)
     }
 
@@ -1095,6 +1115,10 @@ impl WakeDuringRegisterFile {
 #[cfg(all(test, not(axtest)))]
 impl FileLike for WakeDuringRegisterFile {
     fn validate_write_access(&self) -> crate::StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
+    fn validate_read_access(&self) -> crate::StarryResult {
         Err(StarryError::InvalidInput)
     }
 
@@ -1286,6 +1310,10 @@ impl FileLike for ReadyDuringRegisterFile {
         Err(StarryError::InvalidInput)
     }
 
+    fn validate_read_access(&self) -> crate::StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
     fn path(&self) -> Cow<'_, str> {
         "axtest:[epoll-rearm-race]".into()
     }
@@ -1436,6 +1464,10 @@ impl CountedFile {
 #[cfg(all(test, not(axtest)))]
 impl FileLike for CountedFile {
     fn validate_write_access(&self) -> crate::StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
+    fn validate_read_access(&self) -> crate::StarryResult {
         Err(StarryError::InvalidInput)
     }
 

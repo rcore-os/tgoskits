@@ -203,6 +203,10 @@ impl FileLike for Inotify {
         Err(StarryError::BadFileDescriptor)
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Ok(())
+    }
+
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         if dst.remaining_mut() < INOTIFY_EVENT_SIZE {
             return Err(StarryError::InvalidInput);

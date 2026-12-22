@@ -1018,6 +1018,10 @@ impl FileLike for MessageQueue {
         Err(StarryError::InvalidInput)
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
     fn read(&self, _dst: &mut IoDst) -> StarryResult<usize> {
         // Message queues are not read via read(2); mq_timedreceive is used.
         Err(StarryError::InvalidInput)
@@ -1183,6 +1187,14 @@ impl FileLike for MqDescriptor {
 
     fn validate_write_access(&self) -> StarryResult {
         Err(self.stream_write_error())
+    }
+
+    fn validate_read_access(&self) -> StarryResult {
+        if self.access() == O_WRONLY {
+            Err(Errno::EBADF.into())
+        } else {
+            Ok(())
+        }
     }
 
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {

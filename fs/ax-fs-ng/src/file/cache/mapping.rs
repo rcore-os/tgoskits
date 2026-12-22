@@ -14,7 +14,9 @@ impl CacheIo {
     /// Publication must revalidate the backing with with_current_read_backing.
     pub fn pin_read_page(&self, number: u32) -> VfsResult<Option<CachedPagePin>> {
         let start = u64::from(number) * PAGE_SIZE as u64;
-        let end = start + PAGE_SIZE as u64;
+        let end = start
+            .checked_add(PAGE_SIZE as u64)
+            .ok_or(VfsError::FileTooLarge)?;
         let file = &self.file;
         let window = self.readahead.lock().plan(start, end).window_pages;
         loop {
@@ -69,7 +71,13 @@ impl CacheIo {
         publish: impl FnOnce() -> Result<T, E>,
     ) -> Result<Option<T>, E> {
         let mut cache = self.shared.page_cache.lock();
-        let end = (u64::from(number) + 1) * PAGE_SIZE as u64;
+        let end = match u64::from(number)
+            .checked_add(1)
+            .and_then(|next| next.checked_mul(PAGE_SIZE as u64))
+        {
+            Some(end) => end,
+            None => return Ok(None),
+        };
         if self.shared.updating.load(Ordering::Acquire)
             || self
                 .shared

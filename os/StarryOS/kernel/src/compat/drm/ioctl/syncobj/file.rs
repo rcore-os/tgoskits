@@ -49,6 +49,10 @@ impl FileLike for SyncobjFile {
         Err(StarryError::from(Errno::EBADF))
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Pseudo(ANON_INODE_FS_MAGIC))
     }

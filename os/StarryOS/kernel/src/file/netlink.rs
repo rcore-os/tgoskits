@@ -664,6 +664,10 @@ impl FileLike for NetlinkSocket {
         Ok(())
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Ok(())
+    }
+
     fn ioctl(
         &self,
         current: &crate::task::UserTaskRef,

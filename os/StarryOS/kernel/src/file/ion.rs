@@ -58,6 +58,10 @@ impl FileLike for IonBufferFile {
         Err(StarryError::InvalidInput)
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
     fn read(&self, _dst: &mut super::IoDst) -> StarryResult<usize> {
         // Ion buffer 不支持直接读取
         Err(StarryError::InvalidInput)

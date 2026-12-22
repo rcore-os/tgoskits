@@ -731,6 +731,10 @@ impl FileLike for PerfEvent {
         Err(StarryError::Unsupported)
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Ok(())
+    }
+
     fn read(&self, dst: &mut crate::file::IoDst) -> StarryResult<usize> {
         let _transaction = self.transaction.lock();
         if self.group_error.load(Ordering::Acquire) {

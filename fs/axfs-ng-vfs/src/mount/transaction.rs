@@ -9,13 +9,15 @@ use crate::{
 
 impl Location {
     /// Checks a selected final object. A typed jump may select an open file
-    /// whose name has been removed; its data owner remains valid, but it
-    /// cannot be used as the origin of a pathname lookup.
+    /// whose name has been removed or that never had a directory binding;
+    /// its data owner remains valid, but it cannot be used as the origin of
+    /// a pathname lookup.
     pub fn validate_namespace_object_in(&self, access: NamespaceAccess<'_>) -> VfsResult<()> {
         if !self.entry.is_dir()
             && matches!(
                 self.entry.position(),
                 crate::DentryPosition::Disconnected { .. }
+                    | crate::DentryPosition::Anonymous { .. }
             )
         {
             access.check_domain(self.mountpoint.domain())?;

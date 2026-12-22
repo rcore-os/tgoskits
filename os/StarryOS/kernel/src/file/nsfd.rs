@@ -64,6 +64,10 @@ impl FileLike for NsFd {
         Err(crate::StarryError::InvalidInput)
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Err(crate::StarryError::InvalidInput)
+    }
+
     fn path(&self) -> Cow<'_, str> {
         let kind = match self {
             NsFd::Uts(_) => "uts",

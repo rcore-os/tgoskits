@@ -10,7 +10,7 @@ use core::time::Duration;
 use ax_fs_ng::{
     file::{
         CacheMappingEndpoint, CacheMappingEvent, CacheMappingResult, CachePageIdentity,
-        CachedFileIdentity, CachedPageBacking, CachedPagePin,
+        CachedFileIdentity, CachedPageBacking, CachedPagePin, MAX_CACHED_FILE_PAGES,
     },
     vfs::{CachedFile, FileFlags},
 };
@@ -861,7 +861,10 @@ impl FileBackend {
         if range.is_empty() {
             return None;
         }
-        let local_start = range.start.as_usize().checked_sub(self.0.start.as_usize())?;
+        let local_start = range
+            .start
+            .as_usize()
+            .checked_sub(self.0.start.as_usize())?;
         let local_end = range.end.as_usize().checked_sub(self.0.start.as_usize())?;
         let start_pn_u64 =
             u64::from(self.0.offset_page).checked_add((local_start / PAGE_SIZE_4K) as u64)?;
@@ -887,7 +890,7 @@ impl FileBackend {
         &self,
         range_start: VirtAddr,
         range_end: VirtAddr,
-    ) -> StarryResult<(u32, u32)> {
+    ) -> StarryResult<(u32, u64)> {
         if range_start >= range_end {
             return Ok((0, 0));
         }
@@ -903,13 +906,13 @@ impl FileBackend {
             .ok_or(StarryError::InvalidInput)?;
         let start_page =
             u32::try_from(local_start / PAGE_SIZE_4K).map_err(|_| StarryError::InvalidInput)?;
-        let end_page = u32::try_from(local_end.div_ceil(PAGE_SIZE_4K))
-            .map_err(|_| StarryError::InvalidInput)?;
+        let end_page = local_end.div_ceil(PAGE_SIZE_4K) as u64;
         let start_pn = offset_page
             .checked_add(start_page)
             .ok_or(StarryError::InvalidInput)?;
-        let end_pn = offset_page
+        let end_pn = u64::from(offset_page)
             .checked_add(end_page)
+            .filter(|&end| end <= MAX_CACHED_FILE_PAGES)
             .ok_or(StarryError::InvalidInput)?;
         Ok((start_pn, end_pn))
     }

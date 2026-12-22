@@ -54,6 +54,46 @@ const DIRTY_PAGE_BACKGROUND_WATERMARK: usize = DISK_PAGE_CACHE_CAP * 3 / 4;
 const DIRTY_PAGE_HARD_WATERMARK: usize = DISK_PAGE_CACHE_CAP * 7 / 8;
 const DIRTY_PAGE_LOW_WATERMARK: usize = DISK_PAGE_CACHE_CAP / 2;
 
+/// Page index stored in the cache index. Cached offsets are bounded so every
+/// reachable page can be addressed without truncating this index.
+pub type PageIndex = u32;
+
+/// Number of pages addressable by [`PageIndex`].
+pub const MAX_CACHED_FILE_PAGES: u64 = (PageIndex::MAX as u64) + 1;
+
+/// Largest length a cached file can reach, bounded by the page index and by
+/// the signed 64-bit size filesystems report. With 4 KiB pages this is
+/// `(u32::MAX as u64 + 1) * 4096`, i.e. 16 TiB.
+pub const MAX_CACHED_FILE_LEN: u64 = {
+    let page = PAGE_SIZE as u64;
+    let raw = match MAX_CACHED_FILE_PAGES.checked_mul(page) {
+        Some(raw) => raw,
+        None => u64::MAX,
+    };
+    let signed_limit = i64::MAX as u64;
+    if raw > signed_limit {
+        (signed_limit / page) * page
+    } else {
+        raw
+    }
+};
+
+/// Validates `offset` against the cached-file limit and returns its page index.
+pub(crate) fn checked_page_index(offset: u64) -> VfsResult<PageIndex> {
+    if offset >= MAX_CACHED_FILE_LEN {
+        return Err(VfsError::FileTooLarge);
+    }
+    PageIndex::try_from(offset / PAGE_SIZE as u64).map_err(|_| VfsError::FileTooLarge)
+}
+
+/// Validates a cached-file length against the cached-file limit.
+pub(crate) fn checked_cached_len(len: u64) -> VfsResult<u64> {
+    if len > MAX_CACHED_FILE_LEN {
+        return Err(VfsError::FileTooLarge);
+    }
+    Ok(len)
+}
+
 type CachedFileKey = (FilesystemId, InodeId);
 type InodeCacheIndex = BTreeMap<CachedFileKey, Weak<CachedFileShared>>;
 
@@ -867,6 +907,7 @@ impl CachedFile {
         }
 
         let len = location.len()?;
+        checked_cached_len(len)?;
         let filesystem_id = location.mountpoint().filesystem_id();
         let inode_key = capabilities
             .contains(FilesystemCapabilities::SHARED_INODE_CACHE)
@@ -1071,12 +1112,12 @@ impl CacheIo {
     fn invalidate_clean_pages_inner(
         &self,
         start_pn: u32,
-        end_pn: u32,
+        end_pn: u64,
     ) -> VfsResult<InvalidateCleanOutcome> {
-        if start_pn > end_pn {
+        if u64::from(start_pn) > end_pn || end_pn > MAX_CACHED_FILE_PAGES {
             return Err(VfsError::InvalidInput);
         }
-        if start_pn == end_pn {
+        if u64::from(start_pn) == end_pn {
             return Ok(InvalidateCleanOutcome {
                 invalidated: 0,
                 busy: false,
@@ -1099,7 +1140,7 @@ impl CacheIo {
         // mapping callbacks because those re-enter the page cache.
         let _mapping_update = self.begin_mapping_update()?;
         let io = self.shared.io_lock.lock();
-        let candidates = self.cached_pages_in(u64::from(start_pn), u64::from(end_pn))?;
+        let candidates = self.cached_pages_in(u64::from(start_pn), end_pn)?;
         let mut pending = Vec::new();
         pending
             .try_reserve_exact(candidates.len())
@@ -1159,7 +1200,7 @@ impl CacheIo {
     /// remain invalidated if a later candidate is dirty, pinned, or refused by
     /// the mapping endpoint; the encountered conflict is reported as
     /// [`VfsError::ResourceBusy`] or [`VfsError::BadState`].
-    pub fn invalidate_clean_pages(&self, start_pn: u32, end_pn: u32) -> VfsResult<usize> {
+    pub fn invalidate_clean_pages(&self, start_pn: u32, end_pn: u64) -> VfsResult<usize> {
         let outcome = self.invalidate_clean_pages_inner(start_pn, end_pn)?;
         if outcome.busy {
             Err(VfsError::ResourceBusy)
@@ -1174,8 +1215,8 @@ impl CacheIo {
     /// no dirty cache owner is discarded, and a later reclaimer may retry.
     /// Ownership/protocol corruption remains an error rather than being hidden
     /// behind Linux's best-effort syscall semantics.
-    pub fn pageout_pages(&self, start_pn: u32, end_pn: u32) -> VfsResult<CachePageoutResult> {
-        if start_pn > end_pn {
+    pub fn pageout_pages(&self, start_pn: u32, end_pn: u64) -> VfsResult<CachePageoutResult> {
+        if u64::from(start_pn) > end_pn || end_pn > MAX_CACHED_FILE_PAGES {
             return Err(VfsError::InvalidInput);
         }
         if self.in_memory() {
@@ -1433,63 +1474,140 @@ impl CacheIo {
         if buf.is_empty() {
             return Ok(0);
         }
-        let file = &self.file;
-        let end = offset.saturating_add(buf.remaining() as u64);
-        let old_len = self.shared.len();
-        if end > old_len {
-            update.without_io(|| -> VfsResult<()> {
-                let _writeback = self.shared.writeback_lock.lock();
-                let _update = self.shared.lock_for_update();
-                let next_epoch = self.shared.prepare_mapping_epoch()?;
-                if !old_len.is_multiple_of(PAGE_SIZE as u64) {
-                    let page_number = (old_len / PAGE_SIZE as u64) as u32;
-                    let page_start = u64::from(page_number) * PAGE_SIZE as u64;
-                    self.zero_partial_page_locked(
-                        file,
-                        page_number,
-                        (old_len - page_start) as usize,
-                        (end - page_start).min(PAGE_SIZE as u64) as usize,
-                    )?;
-                }
-                self.resize_backing(end)?;
-                self.shared.update_len_max(end);
-                self.shared.publish_mapping_epoch(next_epoch);
-                Ok(())
-            })?;
+        if offset >= MAX_CACHED_FILE_LEN {
+            return Err(VfsError::FileTooLarge);
         }
-
+        let file = &self.file;
+        // Clamp the reachable end to the cached-file limit so the highest page
+        // (`PageIndex::MAX`) can be written in full and a request crossing the
+        // limit short-writes precisely, never wrapping back to page 0.
+        let end = offset
+            .saturating_add(buf.remaining() as u64)
+            .min(MAX_CACHED_FILE_LEN);
         let mut scratch = PageCache::new()?;
+        let mut reserved_end = None;
+        let mut balance = Ok(());
         let mut written = 0;
         let mut current = offset;
         while current < end && buf.remaining() > 0 {
-            let pn = (current / PAGE_SIZE as u64) as u32;
+            let pn = checked_page_index(current)?;
             let page_start = pn as u64 * PAGE_SIZE as u64;
             let page_offset = (current - page_start) as usize;
             let chunk_len =
                 ((PAGE_SIZE - page_offset).min(buf.remaining())).min((end - current) as usize);
-            let n = buf
-                .read(&mut scratch.data()[..chunk_len])
-                .map_err(crate::io_error_to_vfs_error)?;
-            if n == 0 {
-                break;
-            }
-            self.shared.update_len_max(current + n as u64);
-
-            let read_backing = page_start < old_len && !(page_offset == 0 && n == PAGE_SIZE);
-            self.with_page_or_insert(file, pn, read_backing, |page, _| {
+            let n = match buf.read(&mut scratch.data()[..chunk_len]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) if written != 0 => break,
+                Err(err) => return Err(crate::io_error_to_vfs_error(err)),
+            };
+            let cur_len = self.shared.len();
+            let chunk_end = current + n as u64;
+            let read_backing = page_start < cur_len && !(page_offset == 0 && n == PAGE_SIZE);
+            let mut commit = |page: &mut PageCache| {
                 page.data()[page_offset..page_offset + n].copy_from_slice(&scratch.data()[..n]);
                 if !self.in_memory() {
                     page.mark_dirty();
                 }
-            })?;
+            };
+            let resize = if written == 0 {
+                let target_end = chunk_end
+                    .saturating_add(buf.remaining() as u64)
+                    .min(MAX_CACHED_FILE_LEN);
+                (target_end > cur_len).then_some(target_end)
+            } else {
+                None
+            };
+            let growing = chunk_end > cur_len;
+            let result = if resize.is_some() || growing {
+                update.without_io(|| -> VfsResult<()> {
+                    let _writeback = self.shared.writeback_lock.lock();
+                    let _update = self.shared.lock_for_update();
+                    let next_epoch = growing
+                        .then(|| self.shared.prepare_mapping_epoch())
+                        .transpose()?;
+                    // Pressure reclaim can detach clean pages even while io_lock is held.
+                    let target = self.pin_cached_page_if_present(pn)?;
+                    let prepared = if target.is_none() {
+                        Some(self.prepare_cache_page(file, pn, read_backing)?)
+                    } else {
+                        None
+                    };
+                    let tail = (cur_len % PAGE_SIZE as u64) as usize;
+                    let tail_pn = checked_page_index(cur_len)?;
+                    let gap = tail != 0 && current > cur_len;
+                    let tail_pin = if gap && tail_pn != pn {
+                        self.pin_cached_page_if_present(tail_pn)?
+                    } else {
+                        None
+                    };
+                    // Reserve the whole write before publishing even an overwrite.
+                    if let Some(target_end) = resize {
+                        self.resize_backing(target_end)?;
+                        reserved_end = Some(target_end);
+                    }
+                    let publish = || -> VfsResult<()> {
+                        // A missing tail is zero-filled by the backing or prepare_cache_page.
+                        if tail_pin.is_some() {
+                            self.zero_partial_page_locked(file, tail_pn, tail, PAGE_SIZE)?;
+                        }
+                        if let Some(mut page) = prepared {
+                            commit(&mut page);
+                            self.insert_prepared_page_locked(file, pn, page)?;
+                        } else {
+                            let mut cache = self.shared.page_cache.lock();
+                            let mut page = cache.get_mut(&pn).ok_or(VfsError::BadState)?;
+                            if gap && tail_pn == pn {
+                                page.data()[tail..page_offset].fill(0);
+                            }
+                            commit(&mut page);
+                        }
+                        if let Some(epoch) = next_epoch {
+                            self.shared.update_len_max(chunk_end);
+                            self.shared.publish_mapping_epoch(epoch);
+                        }
+                        Ok(())
+                    };
+                    publish().inspect_err(|_| {
+                        if resize.is_some() {
+                            let _ = self.resize_backing(cur_len);
+                        }
+                    })
+                })
+            } else {
+                self.with_page_or_insert(file, pn, read_backing, |page, _| commit(page))
+            };
+            if let Err(err) = result {
+                if written != 0 {
+                    break;
+                }
+                return Err(err);
+            }
             if !self.in_memory() {
-                update.without_io(|| self.shared.balance_dirty_pages(end > old_len))?;
+                balance = update.without_io(|| self.shared.balance_dirty_pages(growing));
+                if balance.is_err() {
+                    break;
+                }
             }
 
             written += n;
             current += n as u64;
         }
 
+        if let Some(target_end) = reserved_end
+            && self.shared.len() < target_end
+        {
+            update.without_io(|| -> VfsResult<()> {
+                let _writeback = self.shared.writeback_lock.lock();
+                let _update = self.shared.lock_for_update();
+                let final_len = self.shared.len();
+                if final_len < target_end {
+                    self.resize_backing(final_len)?;
+                }
+                Ok(())
+            })?;
+        }
+        balance?;
         Ok(written)
     }
 
@@ -1563,10 +1681,13 @@ impl CacheIo {
     pub fn dirty_pages_in_range(
         &self,
         start_pn: u32,
-        end_pn: u32,
+        end_pn: u64,
     ) -> VfsResult<alloc::vec::Vec<u32>> {
+        if u64::from(start_pn) > end_pn || end_pn > MAX_CACHED_FILE_PAGES {
+            return Err(VfsError::InvalidInput);
+        }
         let _io = self.shared.io_lock.lock();
-        let mut pages = self.cached_pages_in(u64::from(start_pn), u64::from(end_pn))?;
+        let mut pages = self.cached_pages_in(u64::from(start_pn), end_pn)?;
         let mut guard = self.shared.page_cache.lock();
         pages.retain(|pn| guard.get_mut(pn).is_some_and(|page| page.dirty));
         Ok(pages)

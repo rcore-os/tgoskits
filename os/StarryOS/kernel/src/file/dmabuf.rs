@@ -485,6 +485,10 @@ impl FileLike for DmaBufFile {
         Err(StarryError::InvalidInput)
     }
 
+    fn validate_read_access(&self) -> StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
     fn stat(&self) -> StarryResult<Kstat> {
         Ok(Kstat {
             size: self.alloc.buffer.mapped_len() as u64,
