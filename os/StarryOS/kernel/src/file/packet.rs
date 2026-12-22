@@ -18,7 +18,7 @@ use super::{FileLike, InodeKey, Kstat, StatfsIdentity, allocate_socket_inode, li
 use crate::{
     Errno, StarryError, StarryResult,
     file::{IoDst, IoSrc, get_file_like},
-    mm::{vm_read_slice, vm_write_slice, write_record},
+    mm::{vm_read_slice, vm_write_slice},
     namespace::NetNamespaceView,
     sync::Mutex,
     task::{
@@ -211,12 +211,8 @@ impl PacketSocket {
                     let mut state = self.state.lock();
                     state.pending.take().ok_or(crate::StarryError::WouldBlock)?
                 };
-                // Record semantics: a user-copy fault is EFAULT (Linux
-                // `skb_copy_datagram_msg`); a short return is a capacity
-                // truncation only.
-                let full = data.len();
-                let written = write_record(dst, &data)?;
-                Ok((written, from, written < full))
+                let written = dst.write(&data)?;
+                Ok((written, from))
             }),
         )
         .into_result()?

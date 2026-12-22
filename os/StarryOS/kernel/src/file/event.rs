@@ -125,14 +125,7 @@ impl FileLike for EventFd {
                 match result {
                     Ok(count) => {
                         let value = if self.semaphore { 1 } else { count };
-                        // A fixed-size record copy must fail as a whole: a
-                        // short write means a torn u64 reached user memory and
-                        // must report EFAULT. The claimed counter decrement
-                        // stays consumed, as in Linux's eventfd_read.
-                        let copied = dst.write(&value.to_ne_bytes())?;
-                        if copied != size_of::<u64>() {
-                            return Err(StarryError::BadAddress);
-                        }
+                        dst.write(&value.to_ne_bytes())?;
                         // SAFETY: Invoked in task context after successfully decrementing the counter
                         // with Release ordering. Space is published before waking, and no re-entrant locks are held.
                         unsafe { self.poll_tx.wake(IoEvents::OUT) };
