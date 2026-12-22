@@ -306,7 +306,7 @@ RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇
 
 启动主核直接从固件枚举 CPU，将每核区域的物理区间和数量保存在 `BootCell` 中。命令行、内存图、启动页表和固件载荷同样由启动主核写入，读取方开始并发访问后保持只读。平台入口取得同步前的资源池和早期控制台，运行时的分配和控制台访问由 `somehal` 持有同步状态。
 
-排查外部初始内存文件系统归还时，先区分 `mem::complete_boot_takeover()` 在分配器初始化前释放的旧阶段内存和解包后的归档页。归档页移交有三种终态：待移交只由唯一的 `InitramfsReclaim` 凭证持有，尚未提交时 `reclaimed_initramfs()` 返回 `None`；分配器返回非零管理量后，`complete()` 一次性消费凭证，退役原资源池分配成功才记录 `Transferred` 回执（区间与管理量）并使 `reclaimed_initramfs()` 返回该区间，内部退役检查失败时返回错误并记录 `Retained`，不发布成功回执；整段留在接收方保留容量内时，`from_pages()` 退役原分配并记录 `ReturnedToPool`，公开回执仍为 `None`；分配器拒绝、`archive_tail` 失败或 `retain()` 与丢弃凭证记录 `Retained`，原资源池分配保持存活且不退役。该启动阶段只尝试一次，不重试，也没有从存活资源池记录重建凭证的入口；保留记录用于追踪归属、阻止复用并作为存活分配进入下一次交接，不是重试凭证。若日志显示 `host initramfs pages retained`，检查保留容量、分配记录和分配器错误，不要把这些页再次加入堆。`host initramfs returned to resource arena` 表示整段已归还资源池但未向普通分配器发布回执；`host initramfs reclaimed` 记录管理量与转移区间大小。验证边界必须区分：somehal 宿主测试以真实 `BootResourceArena` 夹具验证资源池归还、普通分配器接纳后的退役与回执及拒收后保留；隔离的 buddy-slab 分配器测试只证明分配器接纳后能重新分配和复用；QEMU axloader 交接用例的 `HANDOFF_INITRAMFS_RECLAIM_PASSED` 证明该 QEMU 路径的真实接管和写读；EFI 固件路径尚未通过，这些结果都不能标为 EFI 固件验证。
+排查外部初始内存文件系统归还时，先区分 `mem::complete_boot_takeover()` 在分配器初始化前释放的旧阶段内存和解包后的归档页。归档页移交有三种终态：待移交只由唯一的 `InitramfsReclaim` 凭证持有，尚未提交时 `reclaimed_initramfs()` 返回 `None`；分配器返回非零管理量后，`complete()` 一次性消费凭证，退役原资源池分配成功才记录 `Transferred` 回执（区间与管理量）并使 `reclaimed_initramfs()` 返回该区间；退役时发现先前已验证的分配记录缺失属于不可恢复的内部不变量失败，返回错误且不记录终态或成功回执，启动方不得继续。整段留在接收方保留容量内时，`from_pages()` 退役原分配并记录 `ReturnedToPool`，公开回执仍为 `None`；`archive_tail()` 或该退役操作发现记录缺失同样按内部不变量失败中止，不记录 `Retained`。分配器拒绝、`retain()` 或丢弃凭证记录 `Retained`，原资源池分配保持存活且不退役。该启动阶段只尝试一次，不重试，也没有从存活资源池记录重建凭证的入口；保留记录用于追踪归属、阻止复用并作为存活分配进入下一次交接，不是重试凭证。若日志显示 `host initramfs pages retained`，检查保留容量、分配记录和分配器错误，不要把这些页再次加入堆。`host initramfs returned to resource arena` 表示整段已归还资源池但未向普通分配器发布回执；`host initramfs reclaimed` 记录管理量与转移区间大小。验证边界必须区分：somehal 宿主测试以真实 `BootResourceArena` 夹具验证资源池归还、普通分配器接纳后的退役与回执、拒收后保留及已验证记录缺失时不发布终态；隔离的 buddy-slab 分配器测试只证明分配器接纳后能重新分配和复用；QEMU axloader 交接用例的 `HANDOFF_INITRAMFS_RECLAIM_PASSED` 证明该 QEMU 路径的真实接管和写读；EFI 固件路径尚未通过，这些结果都不能标为 EFI 固件验证。
 
 主核跳转到 `__someboot_main` 后，`somehal` 使用预留区域直接调用 `ax_percpu::initialize_layout()`，随后 someboot 冻结逐处理器数量和启动记录。在启动任何次核前，主核补齐 `PerCpuMeta` 的页表根并清理对应记录的缓存。次核读取物理启动记录并开启分页，从 `__someboot_secondary` 进入 somehal 的握手，再绑定逐处理器区域和内核页表。
 
@@ -1077,8 +1077,8 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
 - `take_initramfs_range` 返回不可复制的 `Initramfs`，`bytes()` 借用结束后才能 `finish`。
   `finish()` 产生唯一待移交凭证 `InitramfsReclaim`。整段分配完全留在资源池时退役槽位并记录 `ReturnedToPool` 终态，公开回执仍为 `None`；
   否则通过 `add_boot_memory()` 归还池外完整页。分配器返回非零管理量时 `complete()` 退役原分配，成功后记录
-  `Transferred` 回执，退役失败则返回错误、记录 `Retained` 且不发布成功回执；返回 `Ok(None)` 或错误时调用 `retain()` 消费凭证并记录 `Retained` 终态，原分配
-  保持存活且本阶段不再重试。丢弃凭证也记录 `Retained` 终态。保留的资源池记录用于追踪和阻止复用，
+  `Transferred` 回执；退役时发现已验证记录缺失属于不可恢复的内部不变量失败，返回错误且不记录终态或成功回执，启动方不得继续。返回 `Ok(None)` 或错误时调用 `retain()` 消费凭证并记录 `Retained` 终态，原分配
+  保持存活且本阶段不再重试。`archive_tail()` 或整段归还资源池时的退役发现记录缺失同样按内部不变量失败中止，不记录 `Retained`。丢弃凭证也记录 `Retained` 终态。保留的资源池记录用于追踪和阻止复用，
   作为存活分配进入下一次交接，不是重试凭证。
   平台 map 冻结后不变；下一次交接只接受启动时归档范围内已归还给普通分配器的完整页。
   验收必须实际从旧镜像、

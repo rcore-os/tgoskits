@@ -20,9 +20,12 @@ struct Reclaimed {
 /// Pending transfer exists only as the unique [`InitramfsReclaim`] credential.
 /// Once consumed, the outcome distinguishes a transfer to the ordinary
 /// allocator (`Transferred`), a return of the whole allocation to the resource
-/// pool (`ReturnedToPool`), and a failed or refused transfer that remains
-/// retained (`Retained`). A retained archive is never retried in this boot
-/// stage and its inherited resource-pool record is not a retry credential.
+/// pool (`ReturnedToPool`), and a normal refusal or abandoned transfer whose
+/// owner still holds the pages (`Retained`). A retained archive is never
+/// retried in this boot stage and its inherited resource-pool record is not a
+/// retry credential. Failure to find a previously verified resource-pool
+/// allocation is an internal invariant violation and records no terminal
+/// outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalDisposition {
     Transferred(Reclaimed),
@@ -95,29 +98,29 @@ pub struct InitramfsReclaim {
 impl InitramfsReclaim {
     fn from_pages(mut pages: someboot::InitramfsPages) -> Option<Self> {
         if let Some(allocation) = pages.inherited_allocation {
-            match super::boot_resources::archive_tail(allocation) {
-                Ok(Some(tail)) => pages.range = tail,
-                Ok(None) => {
+            let tail = match super::boot_resources::archive_tail(allocation) {
+                Ok(tail) => tail,
+                Err(error) => {
+                    panic!(
+                        "inherited archive allocation is not live in the boot resource pool: \
+                         {error}"
+                    )
+                }
+            };
+            match tail {
+                Some(tail) => pages.range = tail,
+                None => {
                     // SAFETY: finish consumed the sole owner and there is no
                     // allocator transfer to wait for. All pages stay in the pool.
-                    match unsafe { super::boot_resources::retire_archive(allocation) } {
-                        Ok(()) => {
-                            log::info!("host initramfs returned to resource arena");
-                            record_terminal(TerminalDisposition::ReturnedToPool(allocation));
-                        }
-                        Err(error) => {
-                            log::warn!(
-                                "host initramfs retained: failed to retire inherited allocation: \
-                                 {error}"
-                            );
-                            record_terminal(TerminalDisposition::Retained(allocation));
-                        }
+                    if let Err(error) = unsafe { super::boot_resources::retire_archive(allocation) }
+                    {
+                        panic!(
+                            "validated inherited archive allocation disappeared before pool \
+                             retirement: {error}"
+                        );
                     }
-                    return None;
-                }
-                Err(error) => {
-                    log::warn!("host initramfs retained: {error}");
-                    record_terminal(TerminalDisposition::Retained(allocation));
+                    log::info!("host initramfs returned to resource arena");
+                    record_terminal(TerminalDisposition::ReturnedToPool(allocation));
                     return None;
                 }
             }
@@ -141,9 +144,11 @@ impl InitramfsReclaim {
     /// This retires the inherited resource-pool allocation only after the
     /// caller has obtained an allocator acceptance receipt for every offered
     /// page. Success is recorded as the terminal transferred state with the
-    /// accepted range and managed byte count. If retiring the inherited
-    /// allocation fails, a retained terminal state is recorded and no
-    /// transferred receipt is published. The transfer is one-shot.
+    /// accepted range and managed byte count. If the previously verified
+    /// inherited allocation cannot be retired, this returns an error without
+    /// recording a terminal outcome or publishing a transferred receipt; the
+    /// caller must treat that as an unrecoverable internal invariant failure.
+    /// The transfer is one-shot.
     ///
     /// # Safety
     /// The caller must have transferred this entire range to the allocator
@@ -154,7 +159,6 @@ impl InitramfsReclaim {
         if let Some(allocation) = self.pages.inherited_allocation
             && let Err(error) = unsafe { super::boot_resources::retire_archive(allocation) }
         {
-            record_terminal(TerminalDisposition::Retained(allocation));
             log::warn!(
                 "host initramfs transferred but failed to retire inherited allocation: {error}"
             );
@@ -346,6 +350,52 @@ mod tests {
             .expect("retained resource-pool prefix remains allocatable");
         assert_eq!(reused.range(), PhysicalRange::new(0x10000, 4096));
         drop(reused);
+    }
+
+    #[test]
+    fn failed_archive_retirement_does_not_publish_terminal_state() {
+        let _guard = isolated();
+        let resource = PhysicalRange::new(0x10000, 0x4000);
+        let allocation = PhysicalRange::new(0x10000, 0x6000);
+        let arena = arena_with_inherited(resource, allocation);
+        let _arena = crate::boot_resources::InstalledTestArena::install(arena);
+        let reclaim = InitramfsReclaim::from_pages(someboot::InitramfsPages {
+            range: allocation,
+            inherited_allocation: Some(allocation),
+        })
+        .expect("inherited allocation has transferable tail pages");
+        let _empty = crate::boot_resources::InstalledTestArena::install(
+            BootResourceArena::from_snapshots(&[], &[]).expect("empty resource-pool snapshots"),
+        );
+        let managed = NonZeroUsize::new(0x2000).expect("nonzero managed size");
+        assert!(matches!(
+            unsafe { reclaim.complete(managed) },
+            Err(ResourceError::InvalidSnapshot)
+        ));
+        assert_eq!(terminal_state(), None);
+        assert_eq!(reclaimed_initramfs(), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "inherited archive allocation is not live")]
+    fn missing_inherited_allocation_is_rejected_before_terminal_state() {
+        let _guard = isolated();
+        let resource = PhysicalRange::new(0x10000, 0x4000);
+        let allocation = PhysicalRange::new(0x10000, 0x6000);
+        let empty = BootResourceArena::from_snapshots(
+            &[ResourceSnapshot {
+                id: 1,
+                range: resource,
+                initialized: 0,
+            }],
+            &[],
+        )
+        .expect("valid resource-pool snapshot");
+        let _arena = crate::boot_resources::InstalledTestArena::install(empty);
+        let _ = InitramfsReclaim::from_pages(someboot::InitramfsPages {
+            range: allocation,
+            inherited_allocation: Some(allocation),
+        });
     }
 
     #[test]

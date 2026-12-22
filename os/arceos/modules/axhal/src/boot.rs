@@ -70,6 +70,14 @@ impl Initramfs {
         }
     }
 }
+/// Failure while committing an accepted initramfs transfer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum InitramfsReclaimError {
+    /// The inherited resource-pool allocation could not be retired.
+    #[error("inherited archive allocation could not be retired from the boot resource pool")]
+    ResourcePoolRetirement,
+}
+
 /// One-shot transfer of complete archive pages to the general allocator.
 ///
 /// The value is the unique pending credential. Call [`Self::complete`] once
@@ -98,8 +106,10 @@ impl InitramfsReclaim {
     }
     /// Commits an accepted archive transfer to the ordinary allocator.
     ///
-    /// Returns an error without publishing a transferred receipt if retiring
-    /// the inherited resource-pool allocation fails.
+    /// Returns an error without publishing a terminal receipt if retiring the
+    /// inherited resource-pool allocation fails. That failure is an
+    /// unrecoverable internal invariant violation and the caller must not
+    /// continue boot with ambiguous ownership.
     ///
     /// # Safety
     /// The allocator must have accepted the entire range and returned `managed`
@@ -107,7 +117,7 @@ impl InitramfsReclaim {
     pub unsafe fn complete(
         self,
         managed: core::num::NonZeroUsize,
-    ) -> Result<(), axplat_dyn::boot_resources::ResourceError> {
+    ) -> Result<(), InitramfsReclaimError> {
         cfg_select! {
             any(test, feature = "host-test") => {
                 let _ = managed;
@@ -116,6 +126,7 @@ impl InitramfsReclaim {
             _ => {
                 // SAFETY: forwarded from the caller's successful transfer proof.
                 unsafe { self.inner.complete(managed) }
+                    .map_err(|_| InitramfsReclaimError::ResourcePoolRetirement)
             }
         }
     }

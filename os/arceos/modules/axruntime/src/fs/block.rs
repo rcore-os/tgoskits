@@ -408,7 +408,9 @@ pub(super) fn init(bootargs: Option<&str>) {
 /// Allocator acceptance commits the transfer by consuming the pending
 /// credential. Rejection records a terminal retained state instead of
 /// retrying; the inherited resource-pool record stays live as ownership
-/// traceability and is not a retry credential for this stage.
+/// traceability and is not a retry credential for this stage. A retirement
+/// failure after allocator acceptance is an unrecoverable internal invariant
+/// violation and stops boot instead of leaving duplicate ownership.
 fn release_archive_pages(archive: ax_hal::boot::Initramfs) {
     let Some(reclaim) = archive.finish() else {
         return;
@@ -420,7 +422,7 @@ fn release_archive_pages(archive: ax_hal::boot::Initramfs) {
         Ok(Some(managed)) => {
             // SAFETY: compact insertion accepted this exact section above.
             if let Err(error) = unsafe { reclaim.complete(managed) } {
-                warn!(
+                panic!(
                     "host initramfs transferred to allocator but failed to retire inherited \
                      allocation: {error}"
                 );
