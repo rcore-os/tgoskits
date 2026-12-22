@@ -157,7 +157,7 @@ static int route(unsigned long request, const char *dev, int family, in_addr_t d
     sin = (struct sockaddr_in *)&rt.rt_genmask;
     sin->sin_family = AF_INET;
     sin->sin_addr.s_addr = mask;
-    rt.rt_flags = (short)(RTF_UP | flags);
+    rt.rt_flags = (__typeof__(rt.rt_flags))(RTF_UP | flags);
     set_ifname(name, dev);
     rt.rt_dev = name;
     return ioctl(ctl, request, &rt);
@@ -175,14 +175,75 @@ static int send_udp(int sock, in_addr_t dst, const char *payload, size_t len) {
     return sent == (ssize_t)len ? 0 : -1;
 }
 
-/* Linux starts IPv6 autoconfiguration on an up interface; its solicitations
- * would interleave with the frames each case reads back. */
-static void quiet_ipv6(void) {
-    int fd = open("/proc/sys/net/ipv6/conf/default/disable_ipv6", O_WRONLY);
-    if (fd >= 0) {
-        (void)!write(fd, "1", 1);
-        close(fd);
+static const char disable_ipv6[] = "/proc/sys/net/ipv6/conf/default/disable_ipv6";
+
+static void close_test_fd(int fd) {
+    if (fd >= 0 && close(fd) != 0)
+        CHECK(0, "close test descriptor");
+}
+
+/* Linux autoconfiguration can interleave solicitations with the test frames.
+ * StarryOS does not currently expose this IPv6 sysctl. */
+static int read_ipv6_default(char *value) {
+    int fd = open(disable_ipv6, O_RDONLY);
+    if (fd < 0)
+        return errno == ENOENT ? 1 : -1;
+    char buf[4];
+    ssize_t n;
+    do {
+        n = read(fd, buf, sizeof(buf));
+    } while (n < 0 && errno == EINTR);
+    int saved = errno;
+    int closed = close(fd);
+    CHECK_RET(closed, 0, "close IPv6 sysctl read descriptor");
+    if (n < 0) {
+        errno = saved;
+        return -1;
     }
+    if (!(n == 1 || (n == 2 && buf[1] == '\n')) ||
+        (buf[0] != '0' && buf[0] != '1')) {
+        errno = EINVAL;
+        return -1;
+    }
+    *value = buf[0];
+    return closed;
+}
+
+static int write_ipv6_default(char value, const char *message) {
+    int fd = open(disable_ipv6, O_WRONLY);
+    if (fd < 0) {
+        CHECK(0, message);
+        return -1;
+    }
+    ssize_t n;
+    do {
+        n = write(fd, &value, 1);
+    } while (n < 0 && errno == EINTR);
+    CHECK_RET(n, 1, message);
+    int ret = close(fd);
+    CHECK_RET(ret, 0, "close IPv6 sysctl write descriptor");
+    return n == 1 && ret == 0 ? 0 : -1;
+}
+
+/* IFF_TUN_EXCL is the exclusive-creation flag for both TUN and TAP. */
+static int create_device(int fd, const char *name, int flags, char *out, const char *message) {
+    int ret = tun_setiff(fd, name, flags | IFF_TUN_EXCL, out);
+    CHECK_RET(ret, 0, message);
+    return ret;
+}
+
+/* Only called for a device this case created exclusively and made persistent.
+ * A runner hard timeout cannot execute this case's cleanup. */
+static void cleanup_persistent_fixture(const char *name) {
+    int fd = open_tun();
+    if (fd >= 0) {
+        int ret = tun_setiff(fd, name, IFF_TUN | IFF_NO_PI, NULL);
+        CHECK_RET(ret, 0, "reattach persistent device for cleanup");
+        if (ret == 0)
+            CHECK_RET(ioctl(fd, TUNSETPERSIST, 0L), 0, "clear persistence during cleanup");
+        close_test_fd(fd);
+    }
+    CHECK_ERR(get_mtu(name), ENODEV, "persistent device is absent after cleanup");
 }
 
 static void test_attach(void) {
@@ -191,7 +252,10 @@ static void test_attach(void) {
         return;
 
     char name[IFNAMSIZ] = {0};
-    CHECK_RET(tun_setiff(fd, "tstatt0", IFF_TUN | IFF_NO_PI, name), 0, "TUNSETIFF creates a TUN device");
+    if (create_device(fd, "tstatt0", IFF_TUN | IFF_NO_PI, name, "TUNSETIFF creates a TUN device") != 0) {
+        close_test_fd(fd);
+        return;
+    }
     CHECK(strcmp(name, "tstatt0") == 0, "TUNSETIFF returns the requested name");
 
     struct ifreq ifr;
@@ -213,14 +277,17 @@ static void test_attach(void) {
         CHECK_ERR(tun_setiff(other, "lo", IFF_TUN | IFF_NO_PI, NULL), EINVAL,
                   "attaching to a device that is not TUN");
         CHECK_ERR(tun_setiff(other, "tstatt2", IFF_NO_PI, NULL), EINVAL, "neither IFF_TUN nor IFF_TAP");
-        CHECK_RET(tun_setiff(other, "tstatt2", IFF_TUN | IFF_TAP | IFF_NO_PI, NULL), 0,
-                  "IFF_TUN and IFF_TAP together");
+        if (create_device(other, "tstatt2", IFF_TUN | IFF_TAP | IFF_NO_PI, NULL, "IFF_TUN and IFF_TAP together") != 0) {
+            close_test_fd(other);
+            close_test_fd(fd);
+            return;
+        }
         memset(&ifr, 0, sizeof(ifr));
         CHECK_RET(ioctl(other, TUNGETIFF, &ifr), 0, "TUNGETIFF after IFF_TUN | IFF_TAP");
         CHECK((ifr.ifr_flags & (IFF_TUN | IFF_TAP)) == IFF_TUN, "IFF_TUN takes precedence over IFF_TAP");
-        close(other);
+        close_test_fd(other);
     }
-    close(fd);
+    close_test_fd(fd);
 }
 
 static void test_unattached(void) {
@@ -247,7 +314,7 @@ static void test_unattached(void) {
 
     struct pollfd pfd = {.fd = fd, .events = POLLIN | POLLOUT};
     CHECK(poll(&pfd, 1, 0) == 1 && pfd.revents == POLLERR, "poll before TUNSETIFF reports POLLERR");
-    close(fd);
+    close_test_fd(fd);
 }
 
 static void test_names(void) {
@@ -259,7 +326,7 @@ static void test_names(void) {
             return;
         snprintf(msg, sizeof(msg), "invalid name \"%s\"", invalid[i]);
         CHECK_ERR(tun_setiff(fd, invalid[i], IFF_TUN | IFF_NO_PI, NULL), EINVAL, msg);
-        close(fd);
+        close_test_fd(fd);
     }
 
     int tun = open_tun();
@@ -268,81 +335,117 @@ static void test_names(void) {
     int full = open_tun();
     char name[IFNAMSIZ] = {0};
     if (tun >= 0) {
-        CHECK_RET(tun_setiff(tun, "", IFF_TUN | IFF_NO_PI, name), 0, "TUNSETIFF with an empty TUN name");
+        if (create_device(tun, "", IFF_TUN | IFF_NO_PI, name, "TUNSETIFF with an empty TUN name") != 0)
+            goto cleanup;
         CHECK(strncmp(name, "tun", 3) == 0 && name[3] >= '0' && name[3] <= '9',
               "an empty TUN name becomes tun<N>");
     }
     if (tap >= 0) {
-        CHECK_RET(tun_setiff(tap, "", IFF_TAP | IFF_NO_PI, name), 0, "TUNSETIFF with an empty TAP name");
+        if (create_device(tap, "", IFF_TAP | IFF_NO_PI, name, "TUNSETIFF with an empty TAP name") != 0)
+            goto cleanup;
         CHECK(strncmp(name, "tap", 3) == 0 && name[3] >= '0' && name[3] <= '9',
               "an empty TAP name becomes tap<N>");
     }
     if (templ >= 0) {
-        CHECK_RET(tun_setiff(templ, "tst%dx", IFF_TUN | IFF_NO_PI, name), 0, "TUNSETIFF with a %d template");
+        if (create_device(templ, "tst%dx", IFF_TUN | IFF_NO_PI, name, "TUNSETIFF with a %d template") != 0)
+            goto cleanup;
         CHECK(strcmp(name, "tst0x") == 0, "a %d template takes the first free index");
     }
     if (full >= 0) {
         struct ifreq ifr;
         memset(&ifr, 0, sizeof(ifr));
         memcpy(ifr.ifr_name, "tstlongname0123x", IFNAMSIZ);
-        ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
-        CHECK_RET(ioctl(full, TUNSETIFF, &ifr), 0, "TUNSETIFF with a name filling IFNAMSIZ");
+        ifr.ifr_flags = (short)(IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL);
+        int ret = ioctl(full, TUNSETIFF, &ifr);
+        CHECK_RET(ret, 0, "TUNSETIFF with a name filling IFNAMSIZ");
+        if (ret != 0)
+            goto cleanup;
         CHECK(memcmp(ifr.ifr_name, "tstlongname0123", IFNAMSIZ) == 0, "the name stops at IFNAMSIZ - 1 bytes");
     }
-    close(tun);
-    close(tap);
-    close(templ);
-    close(full);
+
+cleanup:
+    close_test_fd(tun);
+    close_test_fd(tap);
+    close_test_fd(templ);
+    close_test_fd(full);
 }
 
 static void test_persist(void) {
     int fd = open_tun();
     if (fd < 0)
         return;
-    CHECK_RET(tun_setiff(fd, "tstper0", IFF_TUN | IFF_NO_PI, NULL), 0, "create tstper0");
+    if (create_device(fd, "tstper0", IFF_TUN | IFF_NO_PI, NULL, "create tstper0") != 0) {
+        close_test_fd(fd);
+        return;
+    }
     CHECK_RET(set_mtu("tstper0", 1400), 0, "mark this tstper0 with MTU 1400");
-    CHECK_RET(ioctl(fd, TUNSETPERSIST, 1L), 0, "TUNSETPERSIST 1");
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
+    int persist = ioctl(fd, TUNSETPERSIST, 1L);
+    CHECK_RET(persist, 0, "TUNSETPERSIST 1");
+    if (persist != 0) {
+        close_test_fd(fd);
+        return;
+    }
+    struct ifreq ifr = {0};
     CHECK_RET(ioctl(fd, TUNGETIFF, &ifr), 0, "TUNGETIFF on a persistent device");
     CHECK(ifr.ifr_flags & IFF_PERSIST, "TUNGETIFF reports IFF_PERSIST");
-    close(fd);
+    CHECK_RET(close(fd), 0, "detach tstper0 while persistent");
     CHECK_RET(get_mtu("tstper0"), 1400, "a persistent device outlives its file");
 
     fd = open_tun();
-    if (fd < 0)
-        return;
-    CHECK_RET(tun_setiff(fd, "tstper0", IFF_TUN | IFF_NO_PI, NULL), 0, "reattach to tstper0");
-    CHECK_RET(get_mtu("tstper0"), 1400, "reattaching finds the same device");
-    CHECK_RET(ioctl(fd, TUNSETPERSIST, 0L), 0, "TUNSETPERSIST 0");
-    close(fd);
+    int cleared = -1;
+    if (fd >= 0) {
+        int ret = tun_setiff(fd, "tstper0", IFF_TUN | IFF_NO_PI, NULL);
+        CHECK_RET(ret, 0, "reattach to tstper0");
+        if (ret == 0) {
+            CHECK_RET(get_mtu("tstper0"), 1400, "reattaching finds the same device");
+            cleared = ioctl(fd, TUNSETPERSIST, 0L);
+            CHECK_RET(cleared, 0, "TUNSETPERSIST 0");
+        }
+        CHECK_RET(close(fd), 0, "close tstper0 after clearing persistence");
+    }
     CHECK_ERR(get_mtu("tstper0"), ENODEV, "a cleared IFF_PERSIST removes the device on close");
+    if (cleared != 0) {
+        cleanup_persistent_fixture("tstper0");
+        return;
+    }
 
     fd = open_tun();
     if (fd < 0)
         return;
-    CHECK_RET(tun_setiff(fd, "tstper0", IFF_TUN | IFF_NO_PI, NULL), 0, "create tstper0 again");
+    if (create_device(fd, "tstper0", IFF_TUN | IFF_NO_PI, NULL, "create tstper0 again") != 0) {
+        close_test_fd(fd);
+        return;
+    }
     CHECK_RET(get_mtu("tstper0"), 1500, "the new device starts at MTU 1500");
-    close(fd);
+    close_test_fd(fd);
 
     fd = open_tun();
     if (fd < 0)
         return;
-    CHECK_RET(tun_setiff(fd, "tstper1", IFF_TAP | IFF_NO_PI, NULL), 0, "create TAP tstper1");
-    close(fd);
+    if (create_device(fd, "tstper1", IFF_TAP | IFF_NO_PI, NULL, "create TAP tstper1") != 0) {
+        close_test_fd(fd);
+        return;
+    }
+    close_test_fd(fd);
     CHECK_ERR(get_mtu("tstper1"), ENODEV, "a TAP device without IFF_PERSIST goes away with its file");
     fd = open_tun();
     if (fd < 0)
         return;
-    CHECK_RET(tun_setiff(fd, "tstper1", IFF_TAP | IFF_NO_PI, NULL), 0, "the name of a removed TAP is free");
-    close(fd);
+    if (create_device(fd, "tstper1", IFF_TAP | IFF_NO_PI, NULL, "the name of a removed TAP is free") != 0) {
+        close_test_fd(fd);
+        return;
+    }
+    close_test_fd(fd);
 }
 
 static void test_mtu(void) {
     int fd = open_tun();
     if (fd < 0)
         return;
-    CHECK_RET(tun_setiff(fd, "tstmtu0", IFF_TUN | IFF_NO_PI, NULL), 0, "create tstmtu0");
+    if (create_device(fd, "tstmtu0", IFF_TUN | IFF_NO_PI, NULL, "create tstmtu0") != 0) {
+        close_test_fd(fd);
+        return;
+    }
     CHECK_RET(get_mtu("tstmtu0"), 1500, "a TUN device starts at MTU 1500");
     CHECK_RET(set_mtu("tstmtu0", 68), 0, "SIOCSIFMTU 68");
     CHECK_RET(get_mtu("tstmtu0"), 68, "SIOCGIFMTU reads 68 back");
@@ -351,7 +454,7 @@ static void test_mtu(void) {
     CHECK_ERR(set_mtu("tstmtu0", -1), EINVAL, "a negative MTU");
     CHECK_RET(get_mtu("tstmtu0"), 1280, "a refused MTU keeps the previous one");
     CHECK_ERR(set_mtu("tstnone0", 1280), ENODEV, "SIOCSIFMTU on a missing device");
-    close(fd);
+    close_test_fd(fd);
 }
 
 enum { CAP_SETUID_OK, CAP_ATTACH, CAP_CREATE, CAP_MTU, CAP_FLAGS, CAP_RESULTS };
@@ -360,39 +463,55 @@ static void test_net_admin(void) {
     int fd = open_tun();
     if (fd < 0)
         return;
-    CHECK_RET(tun_setiff(fd, "tstcap0", IFF_TUN | IFF_NO_PI, NULL), 0, "create tstcap0");
-    CHECK_RET(ioctl(fd, TUNSETPERSIST, 1L), 0, "keep tstcap0 for the unprivileged child");
-    close(fd);
+    if (create_device(fd, "tstcap0", IFF_TUN | IFF_NO_PI, NULL, "create tstcap0") != 0) {
+        close_test_fd(fd);
+        return;
+    }
+    int persist = ioctl(fd, TUNSETPERSIST, 1L);
+    CHECK_RET(persist, 0, "keep tstcap0 for the unprivileged child");
+    CHECK_RET(close(fd), 0, "detach tstcap0 while persistent");
+    if (persist != 0)
+        return;
 
     int pipefd[2];
     if (pipe(pipefd) != 0) {
         CHECK(0, "pipe for the unprivileged child");
-        return;
+        goto cleanup;
     }
     pid_t pid = fork();
     if (pid == 0) {
+        int failed_before = __fail;
         int result[CAP_RESULTS] = {-1, -1, -1, -1, -1};
-        close(pipefd[0]);
+        close_test_fd(pipefd[0]);
         if (setuid(1000) == 0) {
             result[CAP_SETUID_OK] = 0;
             int child = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
             result[CAP_ATTACH] = tun_setiff(child, "tstcap0", IFF_TUN | IFF_NO_PI, NULL) == 0 ? 0 : errno;
-            close(child);
+            close_test_fd(child);
             child = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
-            result[CAP_CREATE] = tun_setiff(child, "tstcap1", IFF_TUN | IFF_NO_PI, NULL) == 0 ? 0 : errno;
-            close(child);
+            result[CAP_CREATE] = tun_setiff(child, "tstcap1", IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL, NULL) == 0 ? 0 : errno;
+            close_test_fd(child);
             result[CAP_MTU] = set_mtu("tstcap0", 1280) == 0 ? 0 : errno;
             result[CAP_FLAGS] = set_up("tstcap0") == 0 ? 0 : errno;
         }
         (void)!write(pipefd[1], result, sizeof(result));
-        _exit(0);
+        close_test_fd(pipefd[1]);
+        _exit(__fail > failed_before);
     }
-    close(pipefd[1]);
+    close_test_fd(pipefd[1]);
     int result[CAP_RESULTS] = {-1, -1, -1, -1, -1};
     ssize_t got = pid > 0 ? read(pipefd[0], result, sizeof(result)) : -1;
-    close(pipefd[0]);
-    if (pid > 0)
-        waitpid(pid, NULL, 0);
+    close_test_fd(pipefd[0]);
+    if (pid > 0) {
+        int status;
+        pid_t reaped;
+        do {
+            reaped = waitpid(pid, &status, 0);
+        } while (reaped < 0 && errno == EINTR);
+        CHECK_RET(reaped, pid, "reap the unprivileged child");
+        CHECK(reaped == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "the unprivileged child closed its descriptors");
+    }
 
     CHECK(got == (ssize_t)sizeof(result) && result[CAP_SETUID_OK] == 0, "the child runs as uid 1000");
     CHECK(result[CAP_ATTACH] == 0, "attaching to an existing device needs no CAP_NET_ADMIN");
@@ -401,11 +520,22 @@ static void test_net_admin(void) {
     CHECK(result[CAP_FLAGS] == EPERM, "SIOCSIFFLAGS needs CAP_NET_ADMIN");
 
     fd = open_tun();
-    if (fd < 0)
-        return;
-    CHECK_RET(tun_setiff(fd, "tstcap0", IFF_TUN | IFF_NO_PI, NULL), 0, "the child's close left tstcap0");
-    CHECK_RET(ioctl(fd, TUNSETPERSIST, 0L), 0, "release tstcap0");
-    close(fd);
+    if (fd >= 0) {
+        int ret = tun_setiff(fd, "tstcap0", IFF_TUN | IFF_NO_PI, NULL);
+        CHECK_RET(ret, 0, "the child's close left tstcap0");
+        if (ret == 0) {
+            ret = ioctl(fd, TUNSETPERSIST, 0L);
+            CHECK_RET(ret, 0, "release tstcap0");
+        }
+        CHECK_RET(close(fd), 0, "close tstcap0 after clearing persistence");
+        if (ret == 0) {
+            CHECK_ERR(get_mtu("tstcap0"), ENODEV, "tstcap0 is absent after cleanup");
+            return;
+        }
+    }
+
+cleanup:
+    cleanup_persistent_fixture("tstcap0");
 }
 
 static void test_write_checks(void) {
@@ -414,7 +544,8 @@ static void test_write_checks(void) {
     int tap = open_tun();
     char buf[64];
     if (fd >= 0) {
-        CHECK_RET(tun_setiff(fd, "tstwr0", IFF_TUN | IFF_NO_PI, NULL), 0, "create tstwr0");
+        if (create_device(fd, "tstwr0", IFF_TUN | IFF_NO_PI, NULL, "create tstwr0") != 0)
+            goto cleanup;
         struct pollfd pfd = {.fd = fd, .events = POLLIN | POLLOUT};
         CHECK_RET(poll(&pfd, 1, 0), 0, "a down TUN device is neither readable nor writable");
 
@@ -433,20 +564,24 @@ static void test_write_checks(void) {
     if (pi >= 0) {
         unsigned char framed[TUN_PI_LEN + sizeof(ipv4_frame)] = {0, 0, 0x08, 0x00};
         memcpy(framed + TUN_PI_LEN, ipv4_frame, sizeof(ipv4_frame));
-        CHECK_RET(tun_setiff(pi, "tstwr1", IFF_TUN, NULL), 0, "create tstwr1 with packet info");
+        if (create_device(pi, "tstwr1", IFF_TUN, NULL, "create tstwr1 with packet info") != 0)
+            goto cleanup;
         CHECK_ERR(write(pi, framed, TUN_PI_LEN - 1), EINVAL, "a write shorter than struct tun_pi");
         CHECK_RET(set_up("tstwr1"), 0, "bring tstwr1 up");
         CHECK_RET(write(pi, framed, sizeof(framed)), sizeof(framed), "a write with packet info");
     }
     if (tap >= 0) {
         unsigned char eth[14] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02, 0x08, 0x06};
-        CHECK_RET(tun_setiff(tap, "tstwr2", IFF_TAP | IFF_NO_PI, NULL), 0, "create TAP tstwr2");
+        if (create_device(tap, "tstwr2", IFF_TAP | IFF_NO_PI, NULL, "create TAP tstwr2") != 0)
+            goto cleanup;
         CHECK_ERR(write(tap, eth, sizeof(eth) - 1), EINVAL, "a TAP frame shorter than an Ethernet header");
         CHECK_ERR(write(tap, eth, sizeof(eth)), EIO, "a TAP frame on a down device");
     }
-    close(fd);
-    close(pi);
-    close(tap);
+
+cleanup:
+    close_test_fd(fd);
+    close_test_fd(pi);
+    close_test_fd(tap);
 }
 
 struct up_arg {
@@ -471,7 +606,10 @@ static void test_writer_wakes_on_up(void) {
     int fd = open_tun();
     if (fd < 0)
         return;
-    CHECK_RET(tun_setiff(fd, "tstwup0", IFF_TUN | IFF_NO_PI, NULL), 0, "create tstwup0");
+    if (create_device(fd, "tstwup0", IFF_TUN | IFF_NO_PI, NULL, "create tstwup0") != 0) {
+        close_test_fd(fd);
+        return;
+    }
     struct up_arg arg = {.name = "tstwup0", .ret = -1};
     pthread_t thread;
     int started = pthread_create(&thread, NULL, bring_up, &arg) == 0;
@@ -486,7 +624,7 @@ static void test_writer_wakes_on_up(void) {
     CHECK(ret == 1 && (pfd.revents & POLLOUT), "a writer waiting on a down device wakes once it is up");
     long late_ms = (woke.tv_sec - arg.at.tv_sec) * 1000 + (woke.tv_nsec - arg.at.tv_nsec) / 1000000;
     CHECK(late_ms < 1000, "the wakeup comes from bringing the device up, not from later traffic");
-    close(fd);
+    close_test_fd(fd);
 }
 
 static void test_tun_queue(void) {
@@ -494,12 +632,13 @@ static void test_tun_queue(void) {
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(sock >= 0, "open a UDP socket");
     if (fd < 0 || sock < 0) {
-        close(fd);
-        close(sock);
+        close_test_fd(fd);
+        close_test_fd(sock);
         return;
     }
     const in_addr_t net = ipv4(10, 66, 0, 0), mask = ipv4(255, 255, 255, 0), peer = ipv4(10, 66, 0, 2);
-    CHECK_RET(tun_setiff(fd, "tstq0", IFF_TUN | IFF_NO_PI, NULL), 0, "create tstq0");
+    if (create_device(fd, "tstq0", IFF_TUN | IFF_NO_PI, NULL, "create tstq0") != 0)
+        goto cleanup;
     CHECK_RET(set_addr(SIOCSIFADDR, "tstq0", AF_INET, ipv4(10, 66, 0, 1)), 0, "SIOCSIFADDR 10.66.0.1");
     in_addr_t addr = 1;
     CHECK(get_addr(SIOCGIFNETMASK, "tstq0", &addr) == 0 && addr == ipv4(255, 255, 255, 255),
@@ -541,8 +680,10 @@ static void test_tun_queue(void) {
     CHECK_ERR(route(SIOCADDRT, "tstq0", AF_INET, net, mask, RTF_GATEWAY), EINVAL,
               "RTF_GATEWAY without a gateway");
     CHECK_ERR(route(SIOCADDRT, "tstnone0", AF_INET, net, mask, 0), ENODEV, "a route through a missing device");
-    close(sock);
-    close(fd);
+
+cleanup:
+    close_test_fd(sock);
+    close_test_fd(fd);
 }
 
 static void test_tun_packet_info(void) {
@@ -550,12 +691,13 @@ static void test_tun_packet_info(void) {
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(sock >= 0, "open a UDP socket");
     if (fd < 0 || sock < 0) {
-        close(fd);
-        close(sock);
+        close_test_fd(fd);
+        close_test_fd(sock);
         return;
     }
     const in_addr_t peer = ipv4(10, 67, 0, 2);
-    CHECK_RET(tun_setiff(fd, "tstpi0", IFF_TUN, NULL), 0, "create tstpi0 with packet info");
+    if (create_device(fd, "tstpi0", IFF_TUN, NULL, "create tstpi0 with packet info") != 0)
+        goto cleanup;
     CHECK_RET(set_addr(SIOCSIFADDR, "tstpi0", AF_INET, ipv4(10, 67, 0, 1)), 0, "SIOCSIFADDR 10.67.0.1");
     CHECK_RET(set_up("tstpi0"), 0, "bring tstpi0 up");
     CHECK_RET(route(SIOCADDRT, "tstpi0", AF_INET, ipv4(10, 67, 0, 0), ipv4(255, 255, 255, 0), 0), 0,
@@ -585,8 +727,10 @@ static void test_tun_packet_info(void) {
     memcpy(&flags, buf, sizeof(flags));
     CHECK(flags == 0 && buf[2] == 0x08 && buf[3] == 0x00 && buf[TUN_PI_LEN] == 0x45,
           "a whole frame carries clean packet info");
-    close(sock);
-    close(fd);
+
+cleanup:
+    close_test_fd(sock);
+    close_test_fd(fd);
 }
 
 static void arp_request(unsigned char *frame, const unsigned char *dst, const unsigned char *target_ip) {
@@ -619,7 +763,10 @@ static void test_tap_arp(void) {
     int fd = open_tun();
     if (fd < 0)
         return;
-    CHECK_RET(tun_setiff(fd, "tstarp0", IFF_TAP | IFF_NO_PI, NULL), 0, "create TAP tstarp0");
+    if (create_device(fd, "tstarp0", IFF_TAP | IFF_NO_PI, NULL, "create TAP tstarp0") != 0) {
+        close_test_fd(fd);
+        return;
+    }
 
     struct ifreq ifr = ifreq_for("tstarp0");
     unsigned char mac[6];
@@ -650,14 +797,17 @@ static void test_tap_arp(void) {
     arp_request(frame, broadcast, ip);
     CHECK_RET(write(fd, frame, sizeof(frame)), sizeof(frame), "inject a broadcast ARP request");
     CHECK(read_arp_reply(fd, mac, ip), "a broadcast ARP request is answered");
-    close(fd);
+    close_test_fd(fd);
 }
 
 static void test_classful_addr(void) {
     int fd = open_tun();
     if (fd < 0)
         return;
-    CHECK_RET(tun_setiff(fd, "tstcls0", IFF_TAP | IFF_NO_PI, NULL), 0, "create TAP tstcls0");
+    if (create_device(fd, "tstcls0", IFF_TAP | IFF_NO_PI, NULL, "create TAP tstcls0") != 0) {
+        close_test_fd(fd);
+        return;
+    }
 
     in_addr_t addr = 0;
     CHECK_ERR(get_addr(SIOCGIFADDR, "tstcls0", &addr), EADDRNOTAVAIL, "SIOCGIFADDR without an address");
@@ -686,7 +836,7 @@ static void test_classful_addr(void) {
 
     CHECK_RET(set_addr(SIOCSIFADDR, "tstcls0", AF_INET, 0), 0, "SIOCSIFADDR 0.0.0.0");
     CHECK_ERR(get_addr(SIOCGIFADDR, "tstcls0", &addr), EADDRNOTAVAIL, "0.0.0.0 removes the address");
-    close(fd);
+    close_test_fd(fd);
 }
 
 #define NLMSG_ALIGNTO_NL 4U
@@ -758,7 +908,7 @@ static int nl_lookup(uint16_t request, const char *name, struct nl_entry *entry)
     req.family = request == RTM_GETADDR_NL ? AF_INET : AF_UNSPEC;
     memset(entry, 0, sizeof(*entry));
     if (send(nl, &req, sizeof(req), 0) != (ssize_t)sizeof(req)) {
-        close(nl);
+        close_test_fd(nl);
         return -1;
     }
 
@@ -766,7 +916,7 @@ static int nl_lookup(uint16_t request, const char *name, struct nl_entry *entry)
     for (;;) {
         ssize_t n = recv(nl, buf, sizeof(buf), 0);
         if (n <= 0) {
-            close(nl);
+            close_test_fd(nl);
             return -1;
         }
         size_t off = 0;
@@ -776,7 +926,7 @@ static int nl_lookup(uint16_t request, const char *name, struct nl_entry *entry)
             if (hdr.len < sizeof(hdr) || off + hdr.len > (size_t)n)
                 break;
             if (hdr.type == NL_DONE || hdr.type == NL_ERROR) {
-                close(nl);
+                close_test_fd(nl);
                 return hdr.type == NL_DONE ? 0 : -1;
             }
             unsigned char *body = buf + off + sizeof(hdr);
@@ -820,12 +970,14 @@ static void test_rtnetlink(void) {
     int tap = open_tun();
     int tun = open_tun();
     if (tap < 0 || tun < 0) {
-        close(tap);
-        close(tun);
+        close_test_fd(tap);
+        close_test_fd(tun);
         return;
     }
-    CHECK_RET(tun_setiff(tap, "tstnl0", IFF_TAP | IFF_NO_PI, NULL), 0, "create TAP tstnl0");
-    CHECK_RET(tun_setiff(tun, "tstnl1", IFF_TUN | IFF_NO_PI, NULL), 0, "create TUN tstnl1");
+    if (create_device(tap, "tstnl0", IFF_TAP | IFF_NO_PI, NULL, "create TAP tstnl0") != 0)
+        goto cleanup;
+    if (create_device(tun, "tstnl1", IFF_TUN | IFF_NO_PI, NULL, "create TUN tstnl1") != 0)
+        goto cleanup;
     CHECK_RET(set_addr(SIOCSIFADDR, "tstnl0", AF_INET, ipv4(192, 168, 78, 1)), 0, "SIOCSIFADDR on tstnl0");
     CHECK_RET(set_addr(SIOCSIFADDR, "tstnl1", AF_INET, ipv4(10, 68, 0, 1)), 0, "SIOCSIFADDR on tstnl1");
 
@@ -843,24 +995,44 @@ static void test_rtnetlink(void) {
           "the TAP address carries IFA_BROADCAST");
     CHECK(nl_lookup(RTM_GETADDR_NL, "tstnl1", &entry) == 0 && entry.found && !entry.has_broadcast,
           "the point-to-point address carries no IFA_BROADCAST");
-    close(tap);
-    close(tun);
+
+cleanup:
+    close_test_fd(tap);
+    close_test_fd(tun);
 }
 
 #define RACE_THREADS 4
 
+struct race_start {
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    pthread_barrier_t barrier;
+    int released;
+    int abort;
+};
+
 struct race_arg {
     int fd;
-    pthread_barrier_t *start;
+    struct race_start *start;
     int ret;
     int err;
 };
 
 static void *race_setiff(void *p) {
     struct race_arg *arg = p;
-    pthread_barrier_wait(arg->start);
+    struct race_start *start = arg->start;
+    pthread_mutex_lock(&start->lock);
+    while (!start->released)
+        pthread_cond_wait(&start->ready, &start->lock);
+    int abort = start->abort;
+    pthread_mutex_unlock(&start->lock);
+    if (abort)
+        return NULL;
+    pthread_barrier_wait(&start->barrier);
     errno = 0;
-    arg->ret = tun_setiff(arg->fd, "tstrace0", IFF_TUN | IFF_NO_PI, NULL);
+    /* Exclusivity applies to the device name, not the attachment already
+     * established on this shared descriptor by the winning thread. */
+    arg->ret = tun_setiff(arg->fd, "tstrace0", IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL, NULL);
     arg->err = errno;
     return NULL;
 }
@@ -869,32 +1041,46 @@ static void test_setiff_race(void) {
     int fd = open_tun();
     if (fd < 0)
         return;
-    pthread_barrier_t start;
+    struct race_start start = {
+        .lock = PTHREAD_MUTEX_INITIALIZER,
+        .ready = PTHREAD_COND_INITIALIZER,
+    };
     pthread_t threads[RACE_THREADS];
     struct race_arg args[RACE_THREADS];
     int spawned = 0;
-    pthread_barrier_init(&start, NULL, RACE_THREADS);
-    for (int i = 0; i < RACE_THREADS; i++) {
-        args[i] = (struct race_arg){.fd = fd, .start = &start, .ret = -2};
-        if (pthread_create(&threads[i], NULL, race_setiff, &args[i]) == 0)
-            spawned++;
+    int winners = 0, exists = 0;
+    int barrier_result = pthread_barrier_init(&start.barrier, NULL, RACE_THREADS);
+    CHECK_RET(barrier_result, 0, "initialize the TUNSETIFF race barrier");
+    if (barrier_result != 0)
+        goto cleanup;
+    for (; spawned < RACE_THREADS; spawned++) {
+        args[spawned] = (struct race_arg){.fd = fd, .start = &start, .ret = -2};
+        if (pthread_create(&threads[spawned], NULL, race_setiff, &args[spawned]) != 0)
+            break;
     }
     CHECK(spawned == RACE_THREADS, "spawn the TUNSETIFF racers");
-    if (spawned != RACE_THREADS) {
-        /* The barrier would never open; leave the file to the process exit. */
-        return;
-    }
-    int winners = 0, exists = 0;
-    for (int i = 0; i < RACE_THREADS; i++) {
-        pthread_join(threads[i], NULL);
+    pthread_mutex_lock(&start.lock);
+    start.abort = spawned != RACE_THREADS;
+    start.released = 1;
+    pthread_cond_broadcast(&start.ready);
+    pthread_mutex_unlock(&start.lock);
+    for (int i = 0; i < spawned; i++) {
+        CHECK_RET(pthread_join(threads[i], NULL), 0, "join a TUNSETIFF racer");
         winners += args[i].ret == 0;
         exists += args[i].ret == -1 && args[i].err == EEXIST;
     }
-    pthread_barrier_destroy(&start);
-    CHECK(winners == 1 && exists == RACE_THREADS - 1,
-          "concurrent TUNSETIFF on one file attaches once and answers EEXIST to the rest");
-    close(fd);
-    CHECK_ERR(get_mtu("tstrace0"), ENODEV, "the raced device goes away with its file");
+    CHECK_RET(pthread_barrier_destroy(&start.barrier), 0, "destroy the TUNSETIFF race barrier");
+    if (spawned == RACE_THREADS) {
+        CHECK(winners == 1 && exists == RACE_THREADS - 1,
+              "concurrent TUNSETIFF on one file attaches once and answers EEXIST to the rest");
+    }
+
+cleanup:
+    CHECK_RET(pthread_cond_destroy(&start.ready), 0, "destroy the TUNSETIFF start condition");
+    CHECK_RET(pthread_mutex_destroy(&start.lock), 0, "destroy the TUNSETIFF start lock");
+    CHECK_RET(close(fd), 0, "close the raced TUN descriptor");
+    if (winners > 0)
+        CHECK_ERR(get_mtu("tstrace0"), ENODEV, "the raced device goes away with its file");
 }
 
 static void test_tun_mtu_egress(void) {
@@ -902,12 +1088,13 @@ static void test_tun_mtu_egress(void) {
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(sock >= 0, "open a UDP socket");
     if (fd < 0 || sock < 0) {
-        close(fd);
-        close(sock);
+        close_test_fd(fd);
+        close_test_fd(sock);
         return;
     }
     const in_addr_t peer = ipv4(10, 69, 0, 2);
-    CHECK_RET(tun_setiff(fd, "tstmtu1", IFF_TUN | IFF_NO_PI, NULL), 0, "create tstmtu1");
+    if (create_device(fd, "tstmtu1", IFF_TUN | IFF_NO_PI, NULL, "create tstmtu1") != 0)
+        goto cleanup;
     CHECK_RET(set_addr(SIOCSIFADDR, "tstmtu1", AF_INET, ipv4(10, 69, 0, 1)), 0, "SIOCSIFADDR 10.69.0.1");
     CHECK_RET(set_mtu("tstmtu1", 1280), 0, "SIOCSIFMTU 1280 on tstmtu1");
     CHECK_RET(set_up("tstmtu1"), 0, "bring tstmtu1 up");
@@ -932,19 +1119,30 @@ static void test_tun_mtu_egress(void) {
     CHECK_RET(send_udp(sock, peer, payload, 1000), 0, "send a datagram within the MTU");
     CHECK(readable(fd, 2000), "the datagram within the MTU is queued");
     CHECK_RET(read(fd, buf, sizeof(buf)), UDP_HEADERS_LEN + 1000, "a datagram within the MTU arrives whole");
-    close(sock);
-    close(fd);
+
+cleanup:
+    close_test_fd(sock);
+    close_test_fd(fd);
 }
 
 int main(void) {
     setbuf(stdout, NULL);
     TEST_START("tun-tap-abi");
-    quiet_ipv6();
-    ctl = socket(AF_INET, SOCK_DGRAM, 0);
-    CHECK(ctl >= 0, "open the AF_INET control socket");
-    if (ctl < 0) {
+    char original_ipv6 = '\0';
+    int read_result = read_ipv6_default(&original_ipv6);
+    if (read_result < 0) {
+        CHECK(0, "save original IPv6 sysctl");
         TEST_DONE();
     }
+    if (read_result > 0)
+        printf("  INFO | IPv6 sysctl is absent; no global setting changed\n");
+    if (original_ipv6 == '0' && write_ipv6_default('1', "disable IPv6 by default") != 0)
+        goto restore_ipv6;
+
+    ctl = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(ctl >= 0, "open the AF_INET control socket");
+    if (ctl < 0)
+        goto restore_ipv6;
 
     test_attach();
     test_unattached();
@@ -962,5 +1160,13 @@ int main(void) {
     test_rtnetlink();
     test_setiff_race();
 
+    CHECK_RET(close(ctl), 0, "close the AF_INET control socket");
+restore_ipv6:
+    if (original_ipv6 == '0') {
+        write_ipv6_default(original_ipv6, "restore original IPv6 sysctl");
+        char restored;
+        CHECK(read_ipv6_default(&restored) == 0 && restored == original_ipv6,
+              "read back original IPv6 sysctl");
+    }
     TEST_DONE();
 }

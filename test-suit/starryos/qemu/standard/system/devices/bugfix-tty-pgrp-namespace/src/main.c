@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
@@ -23,37 +24,18 @@
  * The shared /dev/pts table holds sixteen indices for the whole suite, so this
  * case allocates from an instance of its own.
  */
-static int open_private_master(const char *mountpoint, char *slave, size_t len)
+static int open_private_master(const char *mountpoint)
 {
-    static int mounted;
-    if (!mounted) {
-        if (mkdir(mountpoint, 0755) != 0 && errno != EEXIST) {
-            return -1;
-        }
-        if (mount("none", mountpoint, "devpts", 0,
-                  "newinstance,mode=0620,gid=5,ptmxmode=0666") != 0) {
-            return -1;
-        }
-        mounted = 1;
-    }
-
-    char ptmx[96];
-    snprintf(ptmx, sizeof(ptmx), "%s/ptmx", mountpoint);
-    int master = open(ptmx, O_RDWR | O_NOCTTY);
-    if (master < 0) {
+    char ptmx[PATH_MAX];
+    int n = snprintf(ptmx, sizeof(ptmx), "%s/ptmx", mountpoint);
+    if (n < 0 || (size_t)n >= sizeof(ptmx)) {
+        errno = ENAMETOOLONG;
         return -1;
     }
-    unsigned int number = 0;
-    int unlock = 0;
-    if (ioctl(master, TIOCGPTN, &number) != 0 || ioctl(master, TIOCSPTLCK, &unlock) != 0) {
-        close(master);
-        return -1;
-    }
-    snprintf(slave, len, "%s/%u", mountpoint, number);
-    return master;
+    return open(ptmx, O_RDWR | O_NOCTTY);
 }
 
-static char slave_name[64];
+static char slave_name[PATH_MAX];
 
 /*
  * Linux answers tiocgpgrp() with pid_vnr(), which is 0 for a group the caller's
@@ -88,8 +70,12 @@ static void group_outside_the_namespace_reads_as_zero(int slave)
         _exit(WIFEXITED(inner_status) ? WEXITSTATUS(inner_status) : 14);
     }
     int status = 0;
-    CHECK_RET(waitpid(child, &status, 0), child, "the nested namespace runs to the end");
-    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+    pid_t reaped;
+    do {
+        reaped = waitpid(child, &status, 0);
+    } while (reaped < 0 && errno == EINTR);
+    CHECK_RET(reaped, child, "the nested namespace runs to the end");
+    CHECK(reaped == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
           "the terminal reports 0 to a namespace that cannot name the group");
 }
 
@@ -101,19 +87,24 @@ static void session_with_the_terminal(void)
     CHECK(setsid() > 0, "start a session without a controlling terminal");
     int slave = open(slave_name, O_RDWR | O_NOCTTY);
     CHECK(slave >= 0, "open the slave");
+    if (slave < 0)
+        return;
     CHECK_RET(ioctl(slave, TIOCSCTTY, 0), 0, "make it the controlling terminal");
     CHECK_RET(tcgetpgrp(slave), getpgrp(), "the session leader's group is in the foreground");
     CHECK_RET(tcsetpgrp(slave, getpgrp()), 0, "set the foreground group to this one");
     CHECK_RET(tcgetpgrp(slave), getpgrp(), "reading it back gives the same number");
 
     int ready[2];
-    CHECK_RET(pipe(ready), 0, "pipe for the child");
+    int pipe_result = pipe(ready);
+    CHECK_RET(pipe_result, 0, "pipe for the child");
+    if (pipe_result != 0)
+        goto close_slave;
     pid_t child = fork();
     if (child < 0) {
         CHECK(0, "fork the child that takes the terminal");
         close(ready[0]);
         close(ready[1]);
-        return;
+        goto close_slave;
     }
     if (child == 0) {
         close(ready[0]);
@@ -134,35 +125,81 @@ static void session_with_the_terminal(void)
     CHECK_RET(getpgid(child), child, "getpgid agrees with what the terminal reports");
     CHECK_RET(tcsetpgrp(slave, getpgrp()), 0, "take the terminal back");
     group_outside_the_namespace_reads_as_zero(slave);
-    kill(child, SIGKILL);
+    CHECK_RET(kill(child, SIGKILL), 0, "stop the terminal child");
     int status = 0;
-    CHECK_RET(waitpid(child, &status, 0), child, "reap the child");
+    pid_t reaped;
+    do {
+        reaped = waitpid(child, &status, 0);
+    } while (reaped < 0 && errno == EINTR);
+    CHECK_RET(reaped, child, "reap the child");
+
+close_slave:
+    CHECK_RET(close(slave), 0, "close private pty slave");
 }
 
 int main(void)
 {
     TEST_START("tty job control ids use the caller's PID namespace");
 
-    int master = open_private_master("/tmp/tty-pgrp-pts", slave_name, sizeof(slave_name));
-    CHECK(master >= 0, "allocate a pty from a private devpts instance");
+    char mountpoint[PATH_MAX];
+    if (test_workspace_path(mountpoint, sizeof(mountpoint), "pts") != 0) {
+        CHECK(0, "resolve private devpts mountpoint");
+        TEST_DONE();
+    }
+    if (mkdir(mountpoint, 0755) != 0) {
+        CHECK(0, "create private devpts mountpoint");
+        TEST_DONE();
+    }
+    if (mount("none", mountpoint, "devpts", 0,
+              "newinstance,mode=0620,gid=5,ptmxmode=0666") != 0) {
+        CHECK(0, "mount private devpts instance");
+        goto remove_mountpoint;
+    }
+    int master = open_private_master(mountpoint);
+    if (master < 0) {
+        CHECK(0, "allocate a pty from a private devpts instance");
+        goto unmount_devpts;
+    }
+    unsigned int number = 0;
+    int unlock = 0;
+    int allocated = ioctl(master, TIOCGPTN, &number) == 0 &&
+                    ioctl(master, TIOCSPTLCK, &unlock) == 0;
+    CHECK(allocated, "allocate a pty from a private devpts instance");
+    if (!allocated)
+        goto close_master;
+    int n = snprintf(slave_name, sizeof(slave_name), "%s/%u", mountpoint, number);
+    if (n < 0 || (size_t)n >= sizeof(slave_name)) {
+        CHECK(0, "build private pty slave path");
+        goto close_master;
+    }
 
     fflush(stdout);
     int failed_before = __fail;
     pid_t leader = fork();
     if (leader < 0) {
         CHECK(0, "fork the session leader");
-        close(master);
-        TEST_DONE();
+        goto close_master;
     }
     if (leader == 0) {
+        CHECK_RET(close(master), 0, "close the session leader's copy of the pty master");
         session_with_the_terminal();
         fflush(stdout);
         _exit(__fail > failed_before);
     }
     int status = 0;
-    CHECK_RET(waitpid(leader, &status, 0), leader, "the session runs to the end");
-    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the session's checks all passed");
-    close(master);
+    pid_t reaped;
+    do {
+        reaped = waitpid(leader, &status, 0);
+    } while (reaped < 0 && errno == EINTR);
+    CHECK_RET(reaped, leader, "the session runs to the end");
+    CHECK(reaped == leader && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "the session's checks all passed");
 
+close_master:
+    CHECK_RET(close(master), 0, "close private pty master");
+unmount_devpts:
+    CHECK_RET(umount(mountpoint), 0, "unmount private devpts");
+remove_mountpoint:
+    CHECK_RET(rmdir(mountpoint), 0, "remove private devpts mountpoint");
     TEST_DONE();
 }
