@@ -220,7 +220,6 @@ impl Configurable for UdpSocket {
             O::ReceiveBuffer(size) => {
                 **size = UDP_RX_BUF_LEN;
             }
-            O::TcpInfo(_) => return Err(NetError::OperationNotSupported),
             _ => return Ok(false),
         }
         Ok(true)
