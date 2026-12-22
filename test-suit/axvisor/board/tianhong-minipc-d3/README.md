@@ -67,7 +67,9 @@ cargo xtask axvisor test board \
   --server http://127.0.0.1:2999
 ```
 
-CI 使用 `target/debug/tg-xtask image pull qemu-x86_64` 和 `target/debug/tg-xtask image pull initramfs-x86_64-busybox.cpio.gz` 将两项资产解压到 `target/axbuild/board-assets/tianhong-minipc-d3-linux`。两条命令均已纳入 D3 CI 检查，实际运行前应从 CI 日志确认资产取得成功。
+原测试命令与 CI 均通过同一 guest 资产准备链路：`guest-linux.toml` 使用受管的 `target/axbuild/images` 路径，axbuild 在申请板卡前从镜像 registry 取得 `qemu-x86_64` 和 `initramfs-x86_64-busybox.cpio.gz`，验证归档 SHA-256、解压并检查必需文件，然后将镜像打包到 host initramfs，改写为 guest 内的内容寻址路径。无需手工执行 `image pull` 或保留历史 `board-assets` 目录；自定义 Cargo target 目录也由 axbuild 解析。
+
+首次运行需要能够访问 registry 和镜像下载地址。下载、校验或必需文件检查失败时，命令在主机侧报错，不应申请板卡后才因缺少 guest 镜像 panic。受管解压目录若只剩部分文件，检查会明确失败；可先将对应镜像解压目录改名保留，再运行原命令重新准备，不能依赖旧的 host initramfs 掩盖缺失文件。
 
 ## 3. 启动自动化与验收
 
