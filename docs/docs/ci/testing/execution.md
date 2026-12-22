@@ -79,7 +79,7 @@ flowchart TD
     command -->|失败| failure[打印实际命令并返回原退出码]
 ```
 
-自托管预检确认 `rustc`、`cargo` 可用；KVM 行还检查 `/dev/kvm` 的读写权限。容器预检按 `container_preflight` 检查 Git、用户态 QEMU 和交叉编译器；它不等于已经执行了内核 QEMU 测试。
+KVM 行检查 `/dev/kvm` 的读写权限；容器行确认 `TGOSKITS_PREBUILT_CONTAINER=1` 并持久化 `safe.directory`（镜像内静态工具链在镜像构建阶段由 `container/check-env.sh` 统一校验）。
 
 `fetch_depth` 来自矩阵。配置中的 `full` 在 GitHub 托管环境使用完整历史，在自托管环境使用两层历史。Std 和 Clippy 使用 `incremental`，由 planner 按主工作流的 `CI_INCREMENTAL_FETCH_DEPTH` 展开为 50 层。
 

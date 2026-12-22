@@ -1,17 +1,15 @@
 use alloc::sync::Arc;
-use core::ops::DerefMut;
 
 use ax_fs_ng::{FS_CONTEXT, FsContextScope, exclusive_fs_context};
 use linux_raw_sys::general::{
     CLONE_FILES, CLONE_FS, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
-    CLONE_NEWUSER, CLONE_NEWUTS,
+    CLONE_NEWUSER, CLONE_NEWUTS, O_PATH,
 };
 
 use crate::{
     StarryError,
-    file::{FD_TABLE, FileTable, NsFd, PidFd, get_file_like},
+    file::{NsFd, PidFd, PreparedFileTable, get_file_like, prepare_private_file_table},
     namespace::NsProxy,
-    sync::RawSpinRwLock,
     task::{ProcessNamespaceUpdate, Thread},
 };
 
@@ -48,10 +46,8 @@ fn join_mount_namespace(
     Ok(())
 }
 
-type SharedFileTable = Arc<RawSpinRwLock<FileTable>>;
-
 struct PreparedUnshare {
-    file_table: Option<SharedFileTable>,
+    file_table: Option<PreparedFileTable>,
     fs_context: Option<FsContextScope>,
     nsproxy: Option<NsProxy>,
 }
@@ -62,11 +58,11 @@ impl PreparedUnshare {
         thread: &Thread,
         namespace_update: Option<&ProcessNamespaceUpdate<'_>>,
     ) -> crate::StarryResult<Self> {
-        let file_table = (flags & CLONE_FILES != 0).then(|| {
-            Arc::new(RawSpinRwLock::new(
-                crate::file::current_fd_table().read().clone(),
-            ))
-        });
+        let file_table = if flags & CLONE_FILES != 0 {
+            prepare_private_file_table(None)?
+        } else {
+            None
+        };
 
         let mut nsproxy = namespace_update
             .map(ProcessNamespaceUpdate::snapshot)
@@ -117,24 +113,26 @@ impl PreparedUnshare {
             nsproxy,
         } = self;
 
-        let file_table = file_table.map(crate::file::new_file_table_scope);
-        if file_table.is_some() || fs_context.is_some() {
-            let retired = thread.with_current_scope_mut(|scope| {
-                let files = file_table.map(|replacement| {
-                    core::mem::replace(FD_TABLE.scope_mut(scope).deref_mut(), replacement)
-                });
-                let fs =
-                    fs_context.map(|replacement| FS_CONTEXT.scope_mut(scope).replace(replacement));
-                (files, fs)
-            });
-            // Releasing files or the last filesystem reference can perform I/O.
-            drop(retired);
-        }
+        let retired_files = file_table
+            .map(|replacement| crate::file::replace_current_file_table(thread, replacement));
+        let retired_fs = fs_context.map(|replacement| {
+            thread.with_current_scope_mut(|scope| FS_CONTEXT.scope_mut(scope).replace(replacement))
+        });
         match (nsproxy, namespace_update) {
             (Some(nsproxy), Some(update)) => update.publish(nsproxy),
             (None, None) => {}
             _ => unreachable!("namespace update token and replacement must agree"),
         }
+        // Retirement and the FsContext drop may perform I/O; neither the scope
+        // guard nor the namespace writer gate should be held while releasing
+        // these owners. The retired file-table owner goes through the shared
+        // retirement entry: it only releases its own ownership while a sharer
+        // remains, and completes the descriptor lifecycle when it was the last
+        // owner of its table.
+        if let Some(Some(files)) = retired_files {
+            crate::file::retire_file_table_scope(files);
+        }
+        drop(retired_fs);
     }
 }
 
@@ -181,19 +179,22 @@ pub fn sys_setns(
     fd: u32,
     nstype: u32,
 ) -> crate::StarryResult<isize> {
+    // Linux fdget() excludes path-only handles before checking the namespace
+    // type. Inspect the same open description that will be used below.
+    let file_like = get_file_like(fd as i32)?;
+    if file_like.open_flags() & O_PATH != 0 {
+        return Err(StarryError::BadFileDescriptor);
+    }
     if nstype != 0 && nstype & !SUPPORTED_SETNS_FLAGS != 0 {
         warn!("sys_setns: unsupported nstype {:#x}", nstype);
         return Err(StarryError::InvalidInput);
     }
 
-    let file_like = get_file_like(fd as i32)?;
-
-    // ── 方式一: NsFd (from /proc/<pid>/ns/<type>) ────────────────────
+    // Namespace descriptors and pidfds have distinct flag rules.
     if let Some(nsfd) = file_like.downcast_ref::<NsFd>() {
         return setns_via_nsfd(current, nsfd, nstype);
     }
 
-    // ── 方式二: PidFd (from pidfd_open) ─────────────────────────────
     if let Some(pidfd) = file_like.downcast_ref::<PidFd>() {
         return setns_via_pidfd(current, pidfd, nstype);
     }

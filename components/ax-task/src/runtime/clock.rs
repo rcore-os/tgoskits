@@ -207,8 +207,11 @@ impl SchedulerDeadlineUpdate {
 /// exit, where the local hrtimer base converts it to a physical deadline.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SchedulerRuntimeDeadline {
+    /// No runtime hrtick is currently requested.
     Disarmed,
+    /// The runtime hrtick is due immediately.
     Due,
+    /// The runtime hrtick should fire after the contained delay.
     After(core::time::Duration),
 }
 

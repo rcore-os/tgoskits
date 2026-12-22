@@ -144,6 +144,7 @@ install_guest_packages() {
         cp /etc/resolv.conf "$staging_root/etc/resolv.conf"
     fi
 
+    # Upgrade musl-dev with gdb's musl-dbg so both use the same musl revision.
     run_guest_apk_with_retry \
         --root "$staging_root" \
         --repositories-file "$staging_root/etc/apk/repositories" \
@@ -154,7 +155,7 @@ install_guest_packages() {
         --no-interactive \
         --force-no-chroot \
         --scripts=no \
-        add gdb gcc musl-dev ncurses-terminfo-base
+        add --upgrade gdb gcc musl-dev ncurses-terminfo-base
 }
 
 compile_target() {
@@ -211,7 +212,7 @@ find_library_path() {
 copy_runtime_dependencies() {
     local pending=("$@")
     local seen=" "
-    local guest_path library
+    local guest_path library interpreter
 
     while [[ ${#pending[@]} -gt 0 ]]; do
         guest_path="${pending[0]}"
@@ -221,6 +222,15 @@ copy_runtime_dependencies() {
             continue
         fi
         seen+="$guest_path "
+
+        # DT_NEEDED does not include the ELF interpreter; keep it in sync with libc.
+        interpreter="$(
+            readelf -l "$staging_root$guest_path" |
+                sed -n 's/.*Requesting program interpreter: \(.*\)\]/\1/p'
+        )"
+        if [[ -n "$interpreter" ]]; then
+            copy_file_to_overlay "$interpreter" 0755
+        fi
 
         while IFS= read -r library; do
             local library_path

@@ -1,3 +1,5 @@
+//! Procedural macros that emit AArch64 assembly helpers and trap entry code.
+
 use std::ops::Deref;
 
 use darling::{FromMeta, ast::NestedMeta};
@@ -128,6 +130,10 @@ pub fn def_dcache_inval_poc(input: TokenStream) -> TokenStream {
 }
 
 #[proc_macro]
+/// Expands to an AArch64 `adrp`/`add` instruction string that loads the address
+/// of `symbol` into `reg`.
+///
+/// Invoke as `adr_l!(reg, "symbol")`.
 pub fn adr_l(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as AdrLArgs);
     let reg = input.reg.to_string();
@@ -142,6 +148,10 @@ pub fn adr_l(input: TokenStream) -> TokenStream {
 }
 
 #[proc_macro]
+/// Expands to a naked `__tcb_switch` function for the active floating-point ABI.
+///
+/// The generated function saves the current task context, switches stacks from
+/// the previous TCB to the next TCB, and restores the next context.
 pub fn define_tcb_switch(_input: TokenStream) -> TokenStream {
     let fp = trap::tcb_switch(true);
     let sp = trap::tcb_switch(false);
@@ -174,6 +184,11 @@ struct Aarch64TrapHandlerArgs {
 }
 
 #[proc_macro_attribute]
+/// Converts a function into an AArch64 trap handler with register save/restore.
+///
+/// The `kind` argument accepts `irq`, `fiq`, `sync`, or `serror`. The generated
+/// naked entry point saves the interrupted context, calls the annotated
+/// function, restores registers, and returns with `eret`.
 pub fn aarch64_trap_handler(args: TokenStream, input: TokenStream) -> TokenStream {
     let attr_args = match NestedMeta::parse_meta_list(args.into()) {
         Ok(v) => v,

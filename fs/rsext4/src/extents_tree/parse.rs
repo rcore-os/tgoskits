@@ -1,17 +1,25 @@
 use super::*;
 use crate::blockdev::MetadataBlockRead;
 
+/// Contiguous mapping of logical blocks to an initialized physical run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExtentRun {
+    /// First logical block covered by this run.
     pub logical_start: u32,
+    /// Physical block mapped to `logical_start`.
     pub physical_start: AbsoluteBN,
+    /// Number of contiguous blocks in the run.
     pub len: u32,
 }
 
+/// Result of resolving one logical block through an extent tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExtentBlockMapping {
+    /// No extent maps the logical block, so it is a sparse hole.
     Hole,
+    /// The logical block maps to initialized data at this physical block.
     Initialized(AbsoluteBN),
+    /// The logical block is allocated but unwritten at this physical block.
     Unwritten(AbsoluteBN),
 }
 
@@ -19,6 +27,11 @@ impl<'a> ExtentTree<'a> {
     /// Maximum on-disk extent-tree depth accepted by Linux ext4.
     pub const MAX_DEPTH: u16 = 5;
 
+    /// Parses and validates one serialized extent-tree node.
+    ///
+    /// Returns a corrupted-metadata error if the header is truncated, has an
+    /// invalid magic value or geometry, or if its entries are truncated,
+    /// overlapping, out of order, or contain out-of-range lengths.
     pub fn parse_node(bytes: &[u8]) -> Ext4Result<ExtentNode> {
         Self::parse_node_from_bytes(bytes)
     }
@@ -189,6 +202,13 @@ impl<'a> ExtentTree<'a> {
         })
     }
 
+    /// Returns initialized extents intersecting the inclusive logical range
+    /// `start_lbn..=end_lbn`.
+    ///
+    /// Returned runs are clipped to the requested range and exclude holes and
+    /// unwritten extents. An empty range or `start_lbn > end_lbn` yields an
+    /// empty vector. Validation, I/O, and overflow failures are returned as
+    /// errors.
     pub fn initialized_runs_in_range<B: BlockIo>(
         &mut self,
         dev: &mut Jbd2Dev<B>,

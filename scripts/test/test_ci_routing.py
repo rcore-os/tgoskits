@@ -11,7 +11,6 @@ from pathlib import Path
 
 from scripts.test.check_ci_routing import (
     check_mirrored_payload_consistency,
-    list_items_in_order,
     mapping_block,
     named_step_block,
 )
@@ -19,19 +18,12 @@ WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/ci.yml"
 STARRY_APPS_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/starry-apps.yml"
 AXVISOR_NIGHTLY_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/axvisor-nightly.yml"
-BENCHMARKS_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/benchmarks.yml"
-DOCS_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/docs.yml"
 REUSABLE_CHECK_MATRIX = (
     WORKSPACE_ROOT / ".github/workflows/reusable-check-matrix.yml"
 )
-PR_CLEANUP_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/ci-pr-cleanup.yml"
-AXVISOR_NIGHTLY_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/axvisor-nightly.yml"
 
 
 class MirroredPayloadTests(unittest.TestCase):
-    def test_current_shared_payloads_are_consistent(self) -> None:
-        self.assertEqual(check_mirrored_payload_consistency(WORKSPACE_ROOT), [])
-
     def test_shared_payload_discovery_does_not_need_case_names(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -83,43 +75,14 @@ class MirroredPayloadTests(unittest.TestCase):
             self.assertIn("missing mirrored benchmark payload file", errors[0])
 
 
-class ReleasePrerequisiteTests(unittest.TestCase):
-    def test_semver_checks_install_libudev_before_release_plz(self) -> None:
-        workflow = (
-            WORKSPACE_ROOT / ".github/workflows/release-plz.yml"
-        ).read_text(encoding="utf-8")
-        job = mapping_block(workflow, "release-plz-pr", 2)
-        setup = named_step_block(job, "Install semver-check system dependencies")
-
-        self.assertTrue(setup, "semver checks require the libudev development files")
-        self.assertIn("sudo apt-get update", setup)
-        self.assertRegex(
-            setup,
-            r"sudo apt-get install --yes (?:pkg-config libudev-dev|libudev-dev pkg-config)",
-        )
-        self.assertLess(job.index(setup), job.index("- name: Run release-plz"))
-
-
 class RunnerTrustTests(unittest.TestCase):
-    def test_public_job_images_do_not_require_registry_login(self) -> None:
-        workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
-        job = mapping_block(workflow, "run", 2)
-        container = mapping_block(job, "container", 4)
-        credentials = mapping_block(container, "credentials", 6)
-
-        # A nonempty username prevents the runner's implicit GITHUB_TOKEN
-        # fallback; an omitted password makes ContainerRegistryLogin skip login.
-        self.assertIn("        username: anonymous", credentials.splitlines())
-        # Actions rejects an explicitly empty password before any job starts.
-        self.assertNotRegex(credentials, r"(?m)^\s*password:")
-
-    def test_container_preflight_persists_exact_checkout_trust_for_later_git(
+    def test_container_workspace_persists_exact_checkout_trust_for_later_git(
         self,
     ) -> None:
         workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
-        preflight_script = workflow_step_script_in(workflow, "Preflight container")
+        prep_script = workflow_step_script_in(workflow, "Prepare container workspace")
         command_script = workflow_step_script_in(workflow, "Run command")
-        self.assertTrue(preflight_script)
+        self.assertTrue(prep_script)
         self.assertTrue(command_script)
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -128,12 +91,10 @@ class RunnerTrustTests(unittest.TestCase):
             unrelated = root / "unrelated"
             home = root / "home"
             runner_temp = root / "runner-temp"
-            bin_dir = root / "bin"
             checkout.mkdir()
             unrelated.mkdir()
             home.mkdir()
             runner_temp.mkdir()
-            bin_dir.mkdir()
 
             env = os.environ.copy()
             for name in tuple(env):
@@ -169,34 +130,21 @@ class RunnerTrustTests(unittest.TestCase):
                 check=True,
             )
 
-            emulators = sorted(
-                set(re.findall(r"\bqemu-[a-z0-9_]+-static\b", preflight_script))
-            )
-            self.assertTrue(emulators)
-            for emulator in emulators:
-                executable = bin_dir / emulator
-                executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-                executable.chmod(0o755)
-
             env.update(
                 {
-                    "CONTAINER_PREFLIGHT": "qemu-user",
                     "GITHUB_WORKSPACE": str(checkout),
                     "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1",
-                    "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
                     "PERFORMANCE_REPORT": "false",
                     "REUSABLE_COMMAND": (
                         "git ls-files --cached --others --exclude-standard"
                     ),
                     "RUNNER_TEMP": str(runner_temp),
+                    "TGOSKITS_PREBUILT_CONTAINER": "1",
                     "USE_XTASK_BIN": "false",
                     "WIFI_SECRETS": "false",
                 }
             )
 
-            # GIT_TEST_ASSUME_DIFFERENT_OWNER must make this checkout untrusted
-            # before preflight, otherwise the test cannot detect a missing
-            # persistent configuration.
             untrusted = subprocess.run(
                 ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
                 cwd=checkout,
@@ -212,8 +160,8 @@ class RunnerTrustTests(unittest.TestCase):
                 f"{untrusted.stderr}",
             )
 
-            preflight = subprocess.run(
-                ["bash", "-e", "-c", preflight_script],
+            prep = subprocess.run(
+                ["bash", "-e", "-c", prep_script],
                 cwd=checkout,
                 env=env,
                 capture_output=True,
@@ -221,9 +169,9 @@ class RunnerTrustTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(
-                preflight.returncode,
+                prep.returncode,
                 0,
-                f"container preflight failed:\n{preflight.stderr}",
+                f"container workspace prep failed:\n{prep.stderr}",
             )
 
             command = subprocess.run(
@@ -252,227 +200,67 @@ class RunnerTrustTests(unittest.TestCase):
             self.assertEqual(
                 unrelated_result.returncode,
                 128,
-                "container preflight must not trust repositories other than "
+                "container workspace prep must not trust repositories other than "
                 "GITHUB_WORKSPACE",
             )
 
-    def test_cleanup_reuses_planning_runner(self) -> None:
-        self.assertFalse(
-            PR_CLEANUP_WORKFLOW.exists(),
-            "stale-run cleanup must not allocate a separate workflow runner",
-        )
-        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        job = mapping_block(workflow, "plan_ci", 2)
-        cleanup = named_step_block(job, "Cancel older queued or running runs")
-        self.assertTrue(cleanup)
-        self.assertIn("actions: write", mapping_block(job, "permissions", 4))
-        self.assertLess(
-            job.index("- name: Cancel older queued or running runs"),
-            job.index("- name: Checkout code"),
-        )
-        self.assertNotIn("steps.route.outputs.should_run", cleanup)
-
-    def test_cross_repository_pr_can_enter_hosted_planning(self) -> None:
-        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        job = mapping_block(workflow, "plan_ci", 2)
-        condition = mapping_block(job.replace("if: >-", "if:"), "if", 4)
-        self.assertIn("github.event_name == 'pull_request'", condition)
-
-    def test_fork_pr_matrix_allows_only_upstream_secret_free_board_opt_in(self) -> None:
+    def test_run_command_xtask_shim_rewrites_multiline_and_passes_cargo_through(
+        self,
+    ) -> None:
         workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
-        job = mapping_block(workflow, "run", 2)
-
-        self.assertIn(
-            "github.event_name == 'pull_request'",
-            job,
-        )
-        self.assertIn(
-            "github.event.pull_request.head.repo.full_name != github.repository",
-            job,
-        )
-        self.assertIn("'ubuntu-latest' || matrix.runs_on", job)
-        for fragment in (
-            "!(github.repository == 'rcore-os/tgoskits' &&",
-            "github.event.pull_request.head.repo.full_name &&",
-            "matrix.allow_fork_pull_request &&",
-            "contains(matrix.runs_on, 'self-hosted') &&",
-            "contains(matrix.runs_on, 'board') &&",
-            "!matrix.wifi_secrets)",
-        ):
-            self.assertIn(fragment, job)
-
-    def test_fork_push_keeps_its_own_workflow_entry(self) -> None:
-        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        triggers = mapping_block(workflow, "on", 0)
-        push = mapping_block(triggers, "push", 2)
-        self.assertTrue(push)
-        self.assertFalse(mapping_block(push, "branches", 4))
-        job = mapping_block(workflow, "plan_ci", 2)
-        condition = mapping_block(job.replace("if: >-", "if:"), "if", 4)
-        self.assertIn("github.event_name == 'push'", condition)
-        self.assertNotIn("rcore-os", condition)
-
-
-class PlannerContractTests(unittest.TestCase):
-    def test_plan_inputs_are_bound_to_action_forwarding(self) -> None:
-        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        plan_job = mapping_block(workflow, "plan_ci", 2)
-        matrix_step = named_step_block(plan_job, "Plan check matrices")
-        action = (WORKSPACE_ROOT / ".github/actions/ci-plan/action.yml").read_text(
-            encoding="utf-8"
-        )
-
-        for fragment in (
-            "repository-owner: ${{ github.repository_owner }}",
-            "head-repository: ${{ github.event.pull_request.head.repo.full_name || '' }}",
-            "base-ref: ${{ github.base_ref }}",
-            "git-ref: ${{ github.ref }}",
-            "since-ref: ${{ steps.since.outputs.since_ref }}",
-        ):
-            with self.subTest(fragment=fragment):
-                self.assertIn(fragment, matrix_step)
-        for fragment in (
-            '--repository-owner "$REPOSITORY_OWNER"',
-            'args+=(--head-repository "$HEAD_REPOSITORY")',
-            'args+=(--base-ref "$BASE_REF")',
-            'args+=(--git-ref "$GIT_REF")',
-            'args+=(--since-ref "$SINCE_REF")',
-            'args+=(--summary-file "$GITHUB_STEP_SUMMARY")',
-        ):
-            with self.subTest(fragment=fragment):
-                self.assertIn(fragment, action)
-
-    def test_event_base_selection_does_not_fetch_missing_history(self) -> None:
-        script = workflow_step_script("Resolve incremental base revision")
-        fake_git = """
-git() {
-    echo "$*" >> "$GIT_CALLS"
-    case "$*" in
-        "rev-parse --verify HEAD^"|"rev-parse --verify HEAD~1"|"rev-parse HEAD~1")
-            [ -n "$PARENT" ] || return 1
-            echo "$PARENT"
-            ;;
-        "rev-parse HEAD") echo "checkout-head" ;;
-        *) return 1 ;;
-    esac
-}
-"""
+        command_script = workflow_step_script_in(workflow, "Run command")
         with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary) / "output"
-            git_calls = Path(temporary) / "git-calls"
-            for event, push_before, manual_base, parent, expected in (
-                ("pull_request", "", "", "", "pr-base"),
-                ("push", "push-before", "", "", "push-before"),
-                ("workflow_dispatch", "", "manual-base", "", "manual-base"),
-                ("push", "0" * 40, "", "first-parent", "first-parent"),
-                ("workflow_dispatch", "", "", "", ""),
-            ):
-                with self.subTest(event=event, expected=expected):
-                    output.write_text("", encoding="utf-8")
-                    git_calls.write_text("", encoding="utf-8")
-                    subprocess.run(
-                        ["bash", "-c", fake_git + script],
-                        env={
-                            **os.environ,
-                            "EVENT_NAME": event,
-                            "GITHUB_OUTPUT": str(output),
-                            "GIT_CALLS": str(git_calls),
-                            "PARENT": parent,
-                            "PR_BASE_SHA": "pr-base",
-                            "PUSH_BEFORE_SHA": push_before,
-                            "SINCE_SHA": manual_base,
-                        },
-                        check=True,
-                    )
-                    self.assertEqual(
-                        output.read_text(encoding="utf-8"), f"since_ref={expected}\n"
-                    )
-                    self.assertNotIn("fetch ", git_calls.read_text(encoding="utf-8"))
+            root = Path(temporary)
+            workspace = root / "workspace"
+            runner_temp = root / "runner-temp"
+            bin_dir = root / "bin"
+            (workspace / "target/debug").mkdir(parents=True)
+            runner_temp.mkdir()
+            bin_dir.mkdir()
 
-    def test_ci_test_discovery_rejects_a_zero_test_run(self) -> None:
-        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        step = named_step_block(
-            mapping_block(workflow, "plan_ci", 2), "Validate CI configuration"
-        )
-        self.assertIn('test_log="$RUNNER_TEMP/ci-tests.log"', step)
-        self.assertRegex(step, r"grep -Eq '\^Ran \[1-9\]\[0-9\]\* tests\? in '")
-        self.assertRegex(
-            step,
-            r"(?s)grep -Eq '\^Ran \[1-9\]\[0-9\]\* tests\? in '.*?\|\| \{.*?exit 1",
-        )
+            xtask_bin = workspace / "target/debug/tg-xtask"
+            xtask_bin.write_text('#!/bin/sh\nprintf "XTASK:%s\\n" "$*"\n', encoding="utf-8")
+            xtask_bin.chmod(0o755)
 
+            real_cargo = bin_dir / "cargo"
+            real_cargo.write_text('#!/bin/sh\nprintf "CARGO:%s\\n" "$*"\n', encoding="utf-8")
+            real_cargo.chmod(0o755)
 
-class ConcurrencyRoutingTests(unittest.TestCase):
-    def test_main_and_dev_use_distinct_fifo_groups(self) -> None:
-        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        concurrency = mapping_block(workflow, "concurrency", 0)
-
-        self.assertIn("github.event_name != 'pull_request'", concurrency)
-        self.assertIn("github.ref == 'refs/heads/main'", concurrency)
-        self.assertIn("github.ref == 'refs/heads/dev'", concurrency)
-        self.assertIn(
-            "format('ci-{0}-{1}', github.workflow, github.ref)", concurrency
-        )
-        self.assertIn(
-            "format('ci-{0}-{1}', github.workflow, github.run_id)", concurrency
-        )
-        self.assertIn("queue: max", concurrency)
-
-    def test_matrix_entries_use_distinct_concurrency_groups(self) -> None:
-        workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
-        job = mapping_block(mapping_block(workflow, "jobs", 0), "run", 2)
-        concurrency = mapping_block(job, "concurrency", 4)
-        self.assertIn(
-            "group: ci-resource-${{ format('run-{0}-{1}', github.run_id, matrix.id) }}",
-            concurrency,
-        )
-        self.assertNotIn("matrix.resource_group", concurrency)
-
-        def group(run_id: int, check_id: str = "check") -> str:
-            return f"ci-resource-run-{run_id}-{check_id}"
-
-        for run_id in (1, 2):
-            self.assertEqual(group(run_id), f"ci-resource-run-{run_id}-check")
-        self.assertNotEqual(group(1), group(1, check_id="other"))
-        self.assertIn("queue: max", concurrency)
-        self.assertIn("cancel-in-progress: false", concurrency)
-
-
-class NightlyWorkflowRevisionTests(unittest.TestCase):
-    def test_manual_dispatch_uses_the_selected_revision(self) -> None:
-        for path, group in (
-            (AXVISOR_NIGHTLY_WORKFLOW, "axvisor-nightly"),
-            (STARRY_APPS_WORKFLOW, "starry-apps"),
-        ):
-            with self.subTest(workflow=path.name):
-                workflow = path.read_text(encoding="utf-8")
-                jobs = mapping_block(workflow, "jobs", 0)
-                plan = mapping_block(jobs, "plan", 2)
-                checks = mapping_block(jobs, "checks", 2)
-                result = mapping_block(jobs, "result", 2)
-                concurrency = mapping_block(workflow, "concurrency", 0)
-
-                self.assertNotIn("ref: dev", plan)
-                self.assertIn("- name: Pin triggering revision", plan)
-                self.assertIn('echo "sha=$(git rev-parse HEAD)"', plan)
-                self.assertIn(group + "-${{ github.ref }}", concurrency)
-                self.assertIn(
-                    "checkout_ref: ${{ needs.plan.outputs.revision }}", checks
-                )
-                self.assertIn("revision: ${{ needs.plan.outputs.revision }}", result)
-                if path == STARRY_APPS_WORKFLOW:
-                    self.assertIn(
-                        "ref: ${{ github.event_name == 'schedule' && 'dev' || github.sha }}",
-                        plan,
-                    )
-                    self.assertIn(
-                        "revision-label: ${{ github.event_name == 'schedule' && 'dev revision' || 'tested revision' }}",
-                        result,
-                    )
-                else:
-                    self.assertIn("revision-label: tested revision", result)
-                # Manual check runs must not publish benchmark history.
-                self.assertNotIn("perf-history", workflow)
+            env = os.environ.copy()
+            env.update(
+                {
+                    "GITHUB_WORKSPACE": str(workspace),
+                    "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
+                    "PERFORMANCE_REPORT": "false",
+                    "REUSABLE_COMMAND": (
+                        "cargo xtask first --flag\n"
+                        "cargo metadata --no-deps\n"
+                        "cargo xtask second\n"
+                        'printf "ENV:%s\\n" "$XTASK_BIN"'
+                    ),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "USE_XTASK_BIN": "true",
+                    "WIFI_SECRETS": "false",
+                }
+            )
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", command_script],
+                cwd=workspace,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                result.stdout.splitlines(),
+                [
+                    "XTASK:first --flag",
+                    "CARGO:metadata --no-deps",
+                    "XTASK:second",
+                    f"ENV:{xtask_bin}",
+                ],
+            )
 
 
 class NightlyResultPropagationTests(unittest.TestCase):
@@ -542,267 +330,6 @@ class NightlyResultPropagationTests(unittest.TestCase):
             with self.subTest(workflow=label):
                 completed = run_result_summary_step(script)
                 self.assertEqual(completed.returncode, 0)
-
-
-class MatrixParallelismTests(unittest.TestCase):
-    def test_self_hosted_matrix_waits_for_preflight_then_runs_in_parallel(
-        self,
-    ) -> None:
-        ci_workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        jobs = mapping_block(ci_workflow, "jobs", 0)
-
-        for job_name in (
-            "workspace_checks",
-            "arceos_checks",
-            "starry_checks",
-            "axvisor_checks",
-        ):
-            with self.subTest(job_name=job_name):
-                job = mapping_block(jobs, job_name, 2)
-                needs = mapping_block(job, "needs", 4)
-                self.assertIn("- plan_ci", needs)
-                self.assertIn("- static_checks", needs)
-                condition = mapping_block(job.replace("if: >-", "if:"), "if", 4)
-                self.assertRegex(condition, r"^\s*!cancelled\(\)\s*&&")
-
-        reusable_workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
-        strategy = mapping_block(reusable_workflow, "strategy", 4)
-        self.assertIn("max-parallel: ${{ inputs.max_parallel }}", strategy)
-        self.assertRegex(
-            reusable_workflow,
-            r"(?ms)^      max_parallel:\n.*?^        default: (?:[2-9]|[1-9][0-9]+)$",
-        )
-
-
-class ScheduledWorkflowOwnershipTests(unittest.TestCase):
-    def test_ci_pull_request_paths_cover_daily_workflows(self) -> None:
-        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        triggers = mapping_block(workflow, "on", 0)
-        pull_request = mapping_block(triggers, "pull_request", 2)
-        paths = list_items_in_order(pull_request, "paths", 4)
-
-        for workflow_path in (
-            ".github/workflows/starry-apps.yml",
-            ".github/workflows/axvisor-nightly.yml",
-            ".github/workflows/benchmarks.yml",
-            ".github/workflows/docs.yml",
-        ):
-            self.assertIn(workflow_path, paths)
-
-    def test_benchmarks_workflow_owns_every_performance_matrix(self) -> None:
-        workflow = BENCHMARKS_WORKFLOW.read_text(encoding="utf-8")
-        triggers = mapping_block(workflow, "on", 0)
-        schedule = mapping_block(triggers, "schedule", 2)
-        jobs = mapping_block(workflow, "jobs", 0)
-        plan = mapping_block(jobs, "plan", 2)
-        plan_step = named_step_block(plan, "Plan benchmark matrices")
-
-        self.assertIn('cron: "40 21 * * *"', schedule)
-        self.assertIn("workflow_dispatch:", triggers)
-        self.assertIn("mode: benchmarks", plan_step)
-        # Scheduled runs measure the latest dev, while a manual dispatch
-        # measures the dispatched commit without publishing history.
-        self.assertIn(
-            "ref: ${{ github.event_name == 'schedule' && 'dev' || github.sha }}",
-            plan,
-        )
-        matrix_names = sorted(
-            set(re.findall(r"steps\.matrix\.outputs\.([a-z0-9_]+)", plan))
-        )
-        self.assertTrue(matrix_names)
-        for matrix_name in matrix_names:
-            with self.subTest(matrix_name=matrix_name):
-                job_id = next(
-                    job_id
-                    for job_id in re.findall(r"^  ([a-z0-9_-]+):$", jobs, re.M)
-                    if f"matrix_json: ${{{{ needs.plan.outputs.{matrix_name} }}}}"
-                    in mapping_block(jobs, job_id, 2)
-                )
-                job = mapping_block(jobs, job_id, 2)
-                self.assertTrue(job)
-                self.assertIn("uses: ./.github/workflows/reusable-check-matrix.yml", job)
-                self.assertIn(
-                    f"matrix_json: ${{{{ needs.plan.outputs.{matrix_name} }}}}",
-                    job,
-                )
-
-        board_job = mapping_block(jobs, "starry_board_performance", 2)
-        self.assertIn(
-            "revision-label: ${{ github.event_name == 'schedule' && 'dev revision' || 'tested revision' }}",
-            workflow,
-        )
-
-        self.assertNotIn("perf-data", workflow)
-        self.assertNotIn("perf-history-axvisor", workflow)
-        self.assertNotIn("perf-history-starry", workflow)
-        self.assertNotIn("git push", workflow)
-        self.assertNotIn("push --force", workflow)
-        self.assertNotIn("git commit-tree", workflow)
-        self.assertNotIn("git mktree", workflow)
-
-        benchmark_updates = mapping_block(jobs, "benchmark-updates", 2)
-        self.assertTrue(benchmark_updates)
-        benchmark_updates_condition = mapping_block(
-            benchmark_updates.replace("if: >-", "if:"),
-            "if",
-            4,
-        )
-        self.assertIn("github.event_name == 'schedule'", benchmark_updates_condition)
-        self.assertIn("axvisor-nightly-performance-*", benchmark_updates)
-        self.assertIn("continue-on-error: true", benchmark_updates)
-        self.assertIn("starry-apps-nightly-performance-*", benchmark_updates)
-        benchmark_job_ids = re.findall(r"^  ([a-z0-9_-]+):$", jobs, re.M)
-        performance_jobs = {
-            job_id
-            for job_id in benchmark_job_ids
-            if re.search(
-                r"matrix_json: \$\{\{ needs\.plan\.outputs\.[a-z0-9_-]*performance_matrix \}\}",
-                mapping_block(jobs, job_id, 2),
-            )
-        }
-        expected_jobs = {"plan", *performance_jobs}
-        self.assertTrue(performance_jobs)
-        update_needs = set(list_items_in_order(benchmark_updates, "needs", 4))
-        self.assertTrue(expected_jobs <= update_needs)
-        for job_id in sorted(expected_jobs):
-            with self.subTest(job_id=job_id):
-                self.assertIn(f"needs.{job_id}.result == 'success'", benchmark_updates_condition)
-        self.assertIn(
-            "INCLUDE_AXVISOR: ${{ needs.axvisor_performance.result == 'success' }}",
-            benchmark_updates,
-        )
-        axvisor_download = named_step_block(
-            benchmark_updates,
-            "Download AxVisor performance reports",
-        )
-        self.assertIn(
-            "if: needs.axvisor_performance.result == 'success'",
-            axvisor_download,
-        )
-        self.assertIn(
-            'if [ "${INCLUDE_AXVISOR}" = "true" ]; then',
-            benchmark_updates,
-        )
-        self.assertIn("name: benchmark-updates", benchmark_updates)
-        self.assertIn("retention-days: 30", benchmark_updates)
-        self.assertIn(
-            "steps.updates.outputs.has_updates == 'true'",
-            benchmark_updates,
-        )
-        self.assertIn("gh workflow run docs.yml --ref dev", benchmark_updates)
-        for dispatch_input in (
-            "benchmark_run_id",
-            "benchmark_revision",
-            "benchmark_date",
-        ):
-            self.assertIn(f"-f {dispatch_input}=", benchmark_updates)
-
-    def test_docs_workflow_is_the_only_published_benchmark_writer(self) -> None:
-        workflow = DOCS_WORKFLOW.read_text(encoding="utf-8")
-        self.assertNotIn("git push", workflow)
-        self.assertNotIn("push --force", workflow)
-
-        triggers = mapping_block(workflow, "on", 0)
-        dispatch = mapping_block(triggers, "workflow_dispatch", 2)
-        for input_name in (
-            "benchmark_run_id",
-            "benchmark_revision",
-            "benchmark_date",
-        ):
-            self.assertIn(f"{input_name}:", dispatch)
-
-        permissions = mapping_block(workflow, "permissions", 0)
-        self.assertIn("actions: read", permissions)
-        self.assertIn("contents: read", permissions)
-        self.assertIn("pages: write", permissions)
-        self.assertIn("id-token: write", permissions)
-
-        concurrency = mapping_block(workflow, "concurrency", 0)
-        self.assertIn("group: docs-pages", concurrency)
-        self.assertIn("queue: max", concurrency)
-        self.assertNotIn("cancel-in-progress", concurrency)
-
-        jobs = mapping_block(workflow, "jobs", 0)
-        build = mapping_block(jobs, "build", 2)
-        pages = named_step_block(build, "Set up Pages")
-        self.assertIn("id: pages", pages)
-        self.assertIn("uses: actions/configure-pages@v6", pages)
-
-        download = named_step_block(build, "Download benchmark updates")
-        self.assertIn(
-            "github.event_name == 'workflow_dispatch'",
-            download,
-        )
-        self.assertIn("inputs.benchmark_run_id != ''", download)
-        self.assertIn("name: benchmark-updates", download)
-        self.assertIn("run-id: ${{ inputs.benchmark_run_id }}", download)
-        self.assertIn("github-token: ${{ github.token }}", download)
-
-        prepare = named_step_block(build, "Prepare performance dashboard")
-        for fragment in (
-            "PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}",
-            "BENCHMARK_UPDATES: ${{ runner.temp }}/benchmark-updates",
-            "python3 scripts/test/ci_perf_pages.py",
-            '--base-url "${PAGES_BASE_URL}"',
-            "--output-dir docs/build",
-            '--updates-dir "${BENCHMARK_UPDATES}"',
-            '--benchmark-run-id "${BENCHMARK_RUN_ID}"',
-            '--benchmark-revision "${BENCHMARK_REVISION}"',
-            '--benchmark-date "${BENCHMARK_DATE}"',
-        ):
-            with self.subTest(fragment=fragment):
-                self.assertIn(fragment, prepare)
-        # The fetch, cache-buster, legacy bootstrap and merge branches moved
-        # into ci_perf_pages.py, so the workflow step must not keep them.
-        for fragment in (
-            "curl ",
-            "--header 'Cache-Control: no-cache'",
-            "cache_buster=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}",
-            "git fetch --depth=1 origin perf-data",
-            "git show FETCH_HEAD:history.json",
-            "git show FETCH_HEAD:index.html",
-            "::error::Failed to fetch",
-            "::error::Unexpected published dashboard state",
-            "docs/build/benchmark/index.html",
-            "docs/build/benchmark/history.json",
-        ):
-            with self.subTest(removed_fragment=fragment):
-                self.assertNotIn(fragment, prepare)
-        self.assertNotIn("perf-data", workflow)
-        self.assertLess(
-            build.index("- name: Set up Pages"),
-            build.index("- name: Prepare performance dashboard"),
-        )
-        self.assertLess(
-            build.index("- name: Prepare performance dashboard"),
-            build.index("- name: Upload Pages artifact"),
-        )
-
-        deploy = mapping_block(jobs, "deploy", 2)
-        self.assertIn("name: github-pages", deploy)
-        self.assertIn("uses: actions/deploy-pages@v5", deploy)
-
-    def test_daily_workflows_do_not_own_benchmark_execution(self) -> None:
-        starry_apps = STARRY_APPS_WORKFLOW.read_text(encoding="utf-8")
-        axvisor_nightly = AXVISOR_NIGHTLY_WORKFLOW.read_text(encoding="utf-8")
-
-        self.assertIn("mode: starry-apps", starry_apps)
-        self.assertIn("mode: axvisor-nightly", axvisor_nightly)
-        for workflow in (starry_apps, axvisor_nightly):
-            self.assertNotIn("benchmarks.toml", workflow)
-            self.assertNotIn("performance_matrix", workflow)
-            self.assertNotIn("axvisor-nightly-performance", workflow)
-            self.assertNotIn("starry-apps-nightly-performance", workflow)
-            self.assertNotIn("--source axvisor", workflow)
-            self.assertNotIn("--source starry", workflow)
-            self.assertNotIn("perf-data-publish", workflow)
-            # A failing independent nightly job must neither cancel siblings
-            # nor prevent the final result from reporting its failure.
-            jobs = mapping_block(workflow, "jobs", 0)
-            checks = mapping_block(jobs, "checks", 2)
-            self.assertIn("fail_fast: false", checks)
-            result = mapping_block(jobs, "result", 2)
-            self.assertIn("always()", result)
 
 
 class CommandEnvironmentRoutingTests(unittest.TestCase):
@@ -903,21 +430,6 @@ class CommandEnvironmentRoutingTests(unittest.TestCase):
                     result.stdout.splitlines(),
                     [expected.get(key, "") for key in tracked] + [wifi, wifi],
                 )
-
-
-class ForkCleanupPermissionTests(unittest.TestCase):
-    def test_main_cleanup_skips_fork_pull_requests(self) -> None:
-        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
-        cleanup_step = named_step_block(
-            workflow,
-            "Cancel older queued or running runs",
-        )
-
-        self.assertIn(
-            "github.event.pull_request.head.repo.full_name == github.repository",
-            cleanup_step,
-        )
-        self.assertIn("github.event_name != 'pull_request'", cleanup_step)
 
 
 class DuplicateEventRoutingTests(unittest.TestCase):

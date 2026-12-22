@@ -16,6 +16,10 @@ pub fn memory_regions() -> impl Iterator<Item = PhysMemRegion> {
     ax_plat::mem::phys_memory_regions().iter().copied()
 }
 
+/// Returns the virtual base and byte length of `cpu_id`'s reserved boot stack.
+///
+/// Host-test builds report a zero-length range. Platform builds panic if the
+/// requested CPU has no published boot-stack metadata.
 pub fn boot_stack_bounds(cpu_id: usize) -> (VirtAddr, usize) {
     #[cfg(any(test, feature = "host-test"))]
     {

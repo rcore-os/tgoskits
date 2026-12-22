@@ -27,6 +27,7 @@ impl DataDirection {
 pub use block::{CommandProgress, CommandResponseProgress, DataCommandProgress};
 
 pub use crate::{BusWidth, ClockSpeed, Command, SignalVoltage};
+/// Legacy IRQ capability names re-exported for existing controller adapters.
 pub mod irq_capabilities {
     pub use crate::{
         BusWidth, CardIrqControl, ClockSpeed, CompletionIrqRearm, CompletionIrqRearmHost,
@@ -34,4 +35,5 @@ pub mod irq_capabilities {
         SignalVoltage,
     };
 }
+/// Stop-transmission command CMD12 with a zero argument and R1b response.
 pub const CMD12: crate::Command = crate::Command::new(12, 0, crate::ResponseType::R1b);

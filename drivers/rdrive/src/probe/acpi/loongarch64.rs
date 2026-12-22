@@ -19,11 +19,17 @@ const LOONGARCH_LIO_GSI_BASE: u32 = 16;
 const LOONGARCH_LIO_INPUTS: u32 = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// LoongArch PCH-PIC interrupt controller described by a MADT BIO_PIC entry.
 pub struct AcpiPchPic {
+    /// Firmware-assigned PCH-PIC identifier.
     pub id: u16,
+    /// Physical MMIO base address of the controller registers.
     pub address: u64,
+    /// Size in bytes of the controller's MMIO register window.
     pub mmio_size: u16,
+    /// Number of Global System Interrupts handled by this controller.
     pub gsi_count: u16,
+    /// First Global System Interrupt assigned to this controller.
     pub gsi_base: u32,
 }
 
@@ -42,9 +48,13 @@ impl AcpiPchPic {
 /// Firmware LIOPIC wiring. Only version 1 and one instance are supported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcpiLioPic {
+    /// LIOPIC hardware interface version; only version 1 is supported.
     pub version: u8,
+    /// Physical MMIO base address of the controller registers.
     pub address: u64,
+    /// Size in bytes of the controller's MMIO register window.
     pub mmio_size: u16,
+    /// CPU interrupt cascade lines for the two wired parent inputs.
     pub cascade: [u8; 2],
     /// Input bitmaps for the corresponding CPU cascade lines.
     pub cascade_map: [u32; 2],
@@ -83,25 +93,33 @@ impl AcpiLioPic {
 /// Firmware EIOPIC metadata, retained for CPU cascade conflict checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcpiEioPic {
+    /// EIOPIC hardware interface version.
     pub version: u8,
+    /// CPU interrupt cascade line used by the controller.
     pub cascade: u8,
+    /// NUMA node associated with this EIOPIC.
     pub node: u8,
+    /// Bitmap of NUMA nodes wired to this EIOPIC.
     pub node_map: u64,
 }
 
 impl AcpiRouting {
+    /// Adds a PCH-PIC to the LoongArch GSI routing model.
     pub fn add_pch_pic(&mut self, pch_pic: AcpiPchPic) {
         self.pch_pics.push(pch_pic);
     }
 
+    /// Returns all registered PCH-PIC controllers.
     pub fn pch_pics(&self) -> &[AcpiPchPic] {
         &self.pch_pics
     }
 
+    /// Returns all registered LIOPIC controllers.
     pub fn lio_pics(&self) -> &[AcpiLioPic] {
         &self.lio_pics
     }
 
+    /// Returns all registered EIOPIC controllers.
     pub fn eio_pics(&self) -> &[AcpiEioPic] {
         &self.eio_pics
     }

@@ -11,12 +11,17 @@ use crate::{
 use crate::{FdtPinctrl, FdtPinctrlParser};
 
 #[cfg(feature = "fdt")]
+/// Boxed, thread-safe FDT pin-control parser.
 pub type BFdtPinctrlParser = Box<dyn FdtPinctrlParser + Send>;
 
+/// Boxed, heap-allocated pin-control interface.
 pub type BPinctrl = Box<dyn Interface>;
+/// Boxed, heap-allocated GPIO bank interface.
 pub type BGpioBank = Box<dyn GpioBank>;
+/// Boxed, heap-allocated GPIO interrupt handler.
 pub type BGpioIrqHandler = Box<dyn GpioIrqHandler>;
 
+/// Type-erased pin controller with optional FDT descriptor parsing.
 pub struct PinctrlDevice {
     interface: BPinctrl,
     #[cfg(feature = "fdt")]
@@ -24,6 +29,7 @@ pub struct PinctrlDevice {
 }
 
 impl PinctrlDevice {
+    /// Wraps `interface` in a type-erased pin controller without an FDT parser.
     pub fn new(interface: impl Interface + 'static) -> Self {
         Self {
             interface: Box::new(interface),
@@ -33,6 +39,7 @@ impl PinctrlDevice {
     }
 
     #[cfg(feature = "fdt")]
+    /// Wraps `interface` with an FDT parser for applying firmware pin states.
     pub fn with_fdt_parser(
         interface: impl Interface + 'static,
         parser: impl FdtPinctrlParser + Send + 'static,
@@ -43,6 +50,7 @@ impl PinctrlDevice {
         }
     }
 
+    /// Creates a pin controller from an existing boxed interface.
     pub fn boxed(interface: BPinctrl) -> Self {
         Self {
             interface,
@@ -52,6 +60,7 @@ impl PinctrlDevice {
     }
 
     #[cfg(feature = "fdt")]
+    /// Creates a pin controller from an existing boxed interface and FDT parser.
     pub fn boxed_with_fdt_parser(interface: BPinctrl, parser: BFdtPinctrlParser) -> Self {
         Self {
             interface,
@@ -59,23 +68,29 @@ impl PinctrlDevice {
         }
     }
 
+    /// Borrows the wrapped pinctrl interface.
     pub fn interface(&self) -> &dyn Interface {
         self.interface.as_ref()
     }
 
+    /// Borrows the wrapped pinctrl interface mutably.
     pub fn interface_mut(&mut self) -> &mut dyn Interface {
         self.interface.as_mut()
     }
 
+    /// Borrows the wrapped controller as `T` when its concrete type is `T`.
     pub fn typed_ref<T: Interface>(&self) -> Option<&T> {
         self.raw_any()?.downcast_ref()
     }
 
+    /// Borrows the wrapped controller as `T` mutably when its concrete type is
+    /// `T`.
     pub fn typed_mut<T: Interface>(&mut self) -> Option<&mut T> {
         self.raw_any_mut()?.downcast_mut()
     }
 
     #[cfg(feature = "fdt")]
+    /// Returns the installed FDT parser, if any.
     pub fn fdt_parser(&self) -> Option<&dyn FdtPinctrlParser> {
         self.fdt_parser
             .as_deref()
@@ -83,6 +98,10 @@ impl PinctrlDevice {
     }
 
     #[cfg(feature = "fdt")]
+    /// Parses and applies the default (`pinctrl-0`) state for `node`.
+    ///
+    /// Returns `Ok(())` without accessing hardware when the node has no
+    /// `pinctrl-0` property or no FDT parser is installed.
     pub fn apply_fdt_default_state(
         &mut self,
         fdt: &fdt_edit::Fdt,
@@ -102,6 +121,10 @@ impl PinctrlDevice {
     }
 
     #[cfg(feature = "fdt")]
+    /// Applies the pin state for a fixed regulator node and drives its GPIOs
+    /// using `owner`.
+    ///
+    /// Returns `Ok(())` when no FDT parser is installed.
     pub fn apply_fdt_fixed_regulator(
         &mut self,
         fdt: &fdt_edit::Fdt,
@@ -183,23 +206,30 @@ impl Interface for PinctrlDevice {
     }
 }
 
+/// Pin-control controller operations for discovery, muxing, electrical
+/// configuration, GPIO banks, and interrupt sources.
 pub trait Interface: DriverGeneric {
+    /// Returns descriptors for all pins known to the controller.
     fn pins(&self) -> &[PinDesc] {
         &[]
     }
 
+    /// Returns pin groups available for multiplexing.
     fn groups(&self) -> &[PinGroup] {
         &[]
     }
 
+    /// Returns functions and the groups each can be muxed to.
     fn functions(&self) -> &[PinFunction] {
         &[]
     }
 
+    /// Returns mappings between GPIO bank lines and global pin numbers.
     fn gpio_ranges(&self) -> &[GpioRange] {
         &[]
     }
 
+    /// Returns `true` when `function` can be multiplexed onto `group`.
     fn can_mux(&self, group: GroupId, function: FunctionId) -> bool {
         self.functions()
             .iter()
@@ -207,6 +237,8 @@ pub trait Interface: DriverGeneric {
             .is_some_and(|candidate| candidate.groups.contains(&group))
     }
 
+    /// Validates all mux and configuration targets in `state` without touching
+    /// hardware.
     fn validate_state(&self, state: &PinState) -> Result<(), PinctrlError> {
         for mux in state.muxes() {
             if !self.groups().iter().any(|group| group.id == mux.group) {
@@ -245,6 +277,8 @@ pub trait Interface: DriverGeneric {
         Ok(())
     }
 
+    /// Validates `state`, then applies its mux settings followed by its
+    /// configuration settings, stopping at the first error.
     fn apply_state(&mut self, state: &PinState) -> Result<(), PinctrlError> {
         self.validate_state(state)?;
         for mux in state.muxes() {
@@ -256,22 +290,31 @@ pub trait Interface: DriverGeneric {
         Ok(())
     }
 
+    /// Programs one mux-selector setting.
+    ///
+    /// The default implementation returns [`PinctrlError::NotSupported`].
     fn apply_mux(&mut self, _setting: &crate::MuxSetting) -> Result<(), PinctrlError> {
         Err(PinctrlError::NotSupported)
     }
 
+    /// Programs one electrical or drive configuration for a pin or group.
+    ///
+    /// The default implementation returns [`PinctrlError::NotSupported`].
     fn apply_config(&mut self, _setting: &ConfigSetting) -> Result<(), PinctrlError> {
         Err(PinctrlError::NotSupported)
     }
 
+    /// Creates the GPIO bank identified by `bank_id`, if available.
     fn create_gpio_bank(&mut self, _bank_id: GpioBankId) -> Option<BGpioBank> {
         None
     }
 
+    /// Returns GPIO interrupt sources exposed by the controller.
     fn irq_sources(&self) -> Vec<GpioIrqSourceInfo> {
         Vec::new()
     }
 
+    /// Transfers ownership of the IRQ handler for `source_id`, if present.
     fn take_irq_handler(&mut self, _source_id: GpioIrqSourceId) -> Option<BGpioIrqHandler> {
         None
     }

@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(bugfix-swap-reclaim-livelock C)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS ON)
+add_executable(bugfix-swap-reclaim-livelock src/main.c)
+target_compile_options(bugfix-swap-reclaim-livelock PRIVATE -Wall -Wextra -Werror)
+install(TARGETS bugfix-swap-reclaim-livelock RUNTIME DESTINATION usr/bin/starry-test-suit)

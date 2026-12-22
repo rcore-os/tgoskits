@@ -3,15 +3,14 @@ use alloc::{
     sync::Arc,
 };
 
-use ax_fs_ng::vfs::current_fs_context;
 use ax_runtime::hal::cpu::user::UserContext;
 
 use crate::{
-    file::{FD_TABLE, FileTable, new_file_table_scope},
+    file::{FD_TABLE, FileTable, FileTableScope, PreparedFileTable},
     mm::{MmHandle, load_user_app, new_user_image_builder},
     namespace::NsProxy,
     pseudofs::{self, dev::tty},
-    sync::{Mutex, RawSpinRwLock},
+    sync::Mutex,
     task::{
         PidReservation, PidReservationKind, Process, ProcessData, ProcessDataInit, ProcessImage,
         ROOT_PID_NS, Tgid, Thread, Tid, TidNumber, UserThreadOptions, new_user_task,
@@ -45,6 +44,26 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     // regardless of which GPU backend owns the device.
     crate::pseudofs::dev::init_drm_kapi();
 
+    ax_runtime::configure_unix_pathnames(|| {
+        use ax_runtime::UnixPathContext;
+        use axfs_ng_vfs::{CreateAttr, NodePermission, VfsError};
+
+        let task = crate::task::try_current_user_task().map_err(|_| VfsError::BadState)?;
+        let fs = crate::file::current_fs_snapshot();
+        let Some(current) = task else {
+            // Boot-time kernel sockets, including /dev/log, are trusted callers.
+            return Ok(UnixPathContext::Kernel(fs));
+        };
+        let thread = current.as_thread();
+        let cred = thread.cred();
+        let mode = NodePermission::from_bits_truncate((0o777 & !thread.proc_data.umask()) as _);
+        let create_attr = CreateAttr::new(mode, cred.fsuid, cred.fsgid);
+        Ok(UnixPathContext::User {
+            fs,
+            credentials: cred,
+            create_attr,
+        })
+    });
     pseudofs::mount_all().expect("Failed to mount pseudofs");
     crate::file::epoll::start_epoll_notify_worker();
     spawn_alarm_task();
@@ -55,7 +74,9 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
 
     let mut selected = None;
     for candidate in paths {
-        let Ok(loc) = current_fs_context().lock().resolve(candidate) else {
+        let Ok(loc) = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)
+            .and_then(|fs| Ok(fs.resolve(candidate)?))
+        else {
             continue;
         };
         let mut builder =
@@ -146,9 +167,11 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
         .expect("Failed to attach init process to cgroup root");
 
     let mut scope = scope_local::Scope::new();
-    let mut fd_table = FileTable::new();
+    let mut fd_table = FileTable::try_new().expect("init file table allocation failed");
     crate::file::add_stdio(&mut fd_table).expect("Failed to add stdio");
-    *FD_TABLE.scope_mut(&mut scope) = new_file_table_scope(Arc::new(RawSpinRwLock::new(fd_table)));
+    let prepared_files =
+        PreparedFileTable::from_table(fd_table).expect("init file table scope allocation failed");
+    *FD_TABLE.scope_mut(&mut scope) = Some(FileTableScope::install(prepared_files));
 
     let thr = Thread::new(
         identity.clone(),

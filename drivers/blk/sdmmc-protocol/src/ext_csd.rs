@@ -22,6 +22,7 @@ pub struct ExtCsd {
 /// `DEVICE_TYPE` (EXT_CSD[196]) decoded into supported high-speed modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceType {
+    /// Raw `DEVICE_TYPE` byte from `EXT_CSD[196]`.
     pub raw: u8,
 }
 
@@ -43,7 +44,7 @@ pub enum MmcBusWidth {
     /// 8-bit DDR.
     Ddr8,
     /// Reserved / unknown encoding — caller should treat as 1-bit.
-    Unknown(u8),
+    Unknown(#[doc = "Raw reserved bus-width encoding."] u8),
 }
 
 /// Currently selected MMC timing mode, decoded from `HS_TIMING` (EXT_CSD[185]).
@@ -62,10 +63,11 @@ pub enum MmcTiming {
     /// HS400 (≤ 200 MHz DDR, requires HS200 tuning first).
     Hs400,
     /// Reserved / unknown encoding.
-    Unknown(u8),
+    Unknown(#[doc = "Raw reserved timing-mode encoding."] u8),
 }
 
 impl ExtCsd {
+    /// Wraps a complete 512-byte EXT_CSD payload without validation.
     pub fn from_bytes(raw: [u8; 512]) -> Self {
         Self { raw }
     }
@@ -90,12 +92,14 @@ impl ExtCsd {
         if v == 0 { None } else { Some(v) }
     }
 
+    /// Decodes the card-type capability bitmap from `DEVICE_TYPE`.
     pub fn device_type(&self) -> DeviceType {
         DeviceType {
             raw: self.raw[ext_csd::DEVICE_TYPE],
         }
     }
 
+    /// Decodes the currently selected bus width from `BUS_WIDTH`.
     pub fn bus_width(&self) -> MmcBusWidth {
         match self.raw[ext_csd::BUS_WIDTH] {
             0 => MmcBusWidth::Sdr1,
@@ -107,6 +111,7 @@ impl ExtCsd {
         }
     }
 
+    /// Decodes the low nibble of `HS_TIMING` as the active timing mode.
     pub fn timing(&self) -> MmcTiming {
         match self.raw[ext_csd::HS_TIMING] & 0x0F {
             0 => MmcTiming::Compat,
@@ -232,18 +237,23 @@ impl ExtCsd {
 }
 
 impl DeviceType {
+    /// Returns whether high-speed 52 MHz operation is supported.
     pub fn supports_hs_52(&self) -> bool {
         self.raw & ext_csd::device_type::HS_52 != 0
     }
+    /// Returns whether high-speed 26 MHz operation is supported.
     pub fn supports_hs_26(&self) -> bool {
         self.raw & ext_csd::device_type::HS_26 != 0
     }
+    /// Returns whether HS200 at 1.8 V is supported.
     pub fn supports_hs200_18v(&self) -> bool {
         self.raw & ext_csd::device_type::HS200_18V != 0
     }
+    /// Returns whether HS200 at 1.2 V is supported.
     pub fn supports_hs200_12v(&self) -> bool {
         self.raw & ext_csd::device_type::HS200_12V != 0
     }
+    /// Returns whether HS200 is supported at either 1.8 V or 1.2 V.
     pub fn supports_hs200(&self) -> bool {
         self.supports_hs200_18v() || self.supports_hs200_12v()
     }

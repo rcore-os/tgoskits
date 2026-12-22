@@ -62,6 +62,7 @@ mod fdt;
 mod iommu_dma;
 #[cfg(feature = "ivshmem-pci")]
 pub mod ivshmem;
+/// PCI MSI and MSI-X target discovery and vector allocation leases.
 pub mod msi;
 #[cfg(feature = "arm-smmu-v3")]
 mod smmu;
@@ -189,8 +190,11 @@ pub fn iommu_fault_count(address: PciAddress) -> Result<u64, OnProbeError> {
 #[cfg(feature = "arm-smmu-v3")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PciIommuFault {
+    /// SMMU stream ID associated with the faulting transaction.
     pub stream_id: u32,
+    /// Faulting I/O virtual address reported by the SMMU.
     pub address: u64,
+    /// SMMU event queue event identifier.
     pub event_id: u8,
 }
 
@@ -360,6 +364,7 @@ static TAKEN_ENDPOINT_CONFIGS: RawSpinLock<
     ArrayVec<TakenEndpointConfig, MAX_TAKEN_ENDPOINT_CONFIGS>,
 > = RawSpinLock::new(ArrayVec::new());
 
+/// Stable name used for PCI ECAM controller registrations and diagnostics.
 pub const DEVICE_NAME: &str = "pci-ecam";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -368,6 +373,9 @@ enum DynamicPciIrqSource {
     Fdt,
 }
 
+/// Returns whether this build includes any PCI endpoint driver.
+///
+/// The value is determined at compile time from enabled driver features.
 pub const fn has_pci_endpoint_drivers() -> bool {
     cfg!(any(
         feature = "ahci",
@@ -386,6 +394,11 @@ pub const fn has_pci_endpoint_drivers() -> bool {
     ))
 }
 
+/// Registers legacy PCI INTx IRQ routes for an ECAM controller.
+///
+/// Registers routes for segment 0. The bus range is derived from `ecam_size`,
+/// assuming a 1 MiB configuration window per bus. `irqs` supplies up to four
+/// IRQs for root interrupt pins INTA through INTD; an empty slice is ignored.
 pub fn register_ecam_legacy_irq_routes(irqs: &[usize], ecam_size: usize) {
     if irqs.is_empty() {
         return;
@@ -396,6 +409,11 @@ pub fn register_ecam_legacy_irq_routes(irqs: &[usize], ecam_size: usize) {
     register_legacy_irq_routes(0, bus_end, irqs);
 }
 
+/// Extracts a 32-bit PCI MMIO window from range pairs.
+///
+/// `ranges` contains `(address, size)` entries; the second entry is interpreted
+/// as the 32-bit MMIO window. Returns `None` when the entry is missing, has zero
+/// size, or does not fit in a 32-bit address and length.
 pub fn pci_mem32_from_ranges(ranges: &[(usize, usize)]) -> Option<PciMem32> {
     let (address, size) = ranges.get(1).copied()?;
     if size == 0 {
@@ -407,6 +425,11 @@ pub fn pci_mem32_from_ranges(ranges: &[(usize, usize)]) -> Option<PciMem32> {
     })
 }
 
+/// Extracts a 64-bit PCI MMIO window from range pairs.
+///
+/// `ranges` contains `(address, size)` entries; the third entry is interpreted
+/// as the 64-bit MMIO window. Returns `None` when the entry is missing or has
+/// zero size, or when the host address width cannot represent it.
 pub fn pci_mem64_from_ranges(ranges: &[(usize, usize)]) -> Option<PciMem64> {
     let (address, size) = ranges.get(2).copied()?;
     if size == 0 || usize::BITS <= 32 {
@@ -418,6 +441,20 @@ pub fn pci_mem64_from_ranges(ranges: &[(usize, usize)]) -> Option<PciMem64> {
     })
 }
 
+/// Registers an ECAM PCIe controller using the platform MMIO access backend.
+///
+/// `ecam_base` and `ecam_size` describe the configuration aperture in bytes.
+/// `mem32` and `mem64` optionally advertise controller MMIO windows.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError::NotMatch`] when no PCI endpoint driver is compiled
+/// in or the aperture is empty, and an error when the controller cannot be
+/// created.
+///
+/// # Panics
+///
+/// Panics if the platform device already exposes a PCIe controller.
 pub fn register_ecam_controller(
     plat_dev: PlatformDevice,
     ecam_base: usize,
@@ -437,6 +474,20 @@ pub fn register_ecam_controller(
     )
 }
 
+/// Registers an ECAM PCIe controller with an explicit MMIO operation backend.
+///
+/// `mmio_op` supplies the architecture-specific accesses used to configure the
+/// controller. The other arguments are the same as for
+/// [`register_ecam_controller`].
+///
+/// # Errors
+///
+/// Returns [`OnProbeError::NotMatch`] when no PCI endpoint driver is compiled
+/// in or the aperture is empty, and an error if controller creation fails.
+///
+/// # Panics
+///
+/// Panics if the platform device already exposes a PCIe controller.
 pub fn register_ecam_controller_with_mmio_op(
     plat_dev: PlatformDevice,
     ecam_base: usize,
@@ -479,6 +530,22 @@ fn register_config_controller(
     plat_dev.register_pcie(controller);
 }
 
+/// Resolves the firmware or legacy interrupt binding for a PCI endpoint's
+/// INTx pin.
+///
+/// With ACPI available, the endpoint's INTx route is resolved through ACPI
+/// `_PRT`; with FDT available, a registered native legacy route takes priority
+/// over the FDT interrupt map. Without dynamic firmware routing, registered
+/// legacy routes are tried before the endpoint's programmed interrupt line.
+/// When ACPI or FDT is active, an endpoint with no `intx_route` yields `None`
+/// instead of falling back to the programmed interrupt line.
+///
+/// Returns `Ok(None)` when no route applies.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] when firmware routing fails or a resolved legacy
+/// IRQ does not fit the IRQ framework's hardware line width.
 pub fn resolve_intx_binding(info: PciInfo) -> Result<Option<BindingIrq>, OnProbeError> {
     resolve_intx_binding_with_resolvers(
         info,
@@ -491,10 +558,31 @@ pub fn resolve_intx_binding(info: PciInfo) -> Result<Option<BindingIrq>, OnProbe
     )
 }
 
+/// Resolves a PCI endpoint's INTx pin to a legacy IRQ number.
+///
+/// This is [`resolve_intx_binding`] reduced to bindings that carry a legacy
+/// interrupt number; deferred ACPI/FDT bindings return `Ok(None)`.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if interrupt resolution fails or the legacy IRQ
+/// cannot be represented.
 pub fn resolve_intx_irq(info: PciInfo) -> Result<Option<usize>, OnProbeError> {
     resolve_intx_binding(info).map(|irq| irq.and_then(|irq| irq.legacy_num()))
 }
 
+/// Masks PCI INTx and enables I/O, memory, and bus mastering for a captured
+/// VirtIO endpoint.
+///
+/// The endpoint must have been captured by a VirtIO transport handoff. The
+/// command register gains I/O, memory, and bus-master enables while INTx is
+/// masked until the guest route is ready.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError::NotMatch`] when the endpoint has no INTx pin or no
+/// captured configuration, and [`OnProbeError::Unsupported`] when VirtIO
+/// endpoint handoff is not compiled into this build.
 pub fn prepare_intx_passthrough(info: PciInfo) -> Result<(), OnProbeError> {
     #[cfg(virtio_dev)]
     {
@@ -528,6 +616,16 @@ pub fn prepare_intx_passthrough(info: PciInfo) -> Result<(), OnProbeError> {
     }
 }
 
+/// Unmasks PCI INTx for a captured VirtIO endpoint.
+///
+/// The endpoint must have been prepared by [`prepare_intx_passthrough`] after
+/// its guest interrupt route was installed.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError::NotMatch`] when the endpoint has no INTx pin or no
+/// captured configuration, and [`OnProbeError::Unsupported`] when VirtIO
+/// endpoint handoff is not compiled into this build.
 pub fn unmask_intx_passthrough(info: PciInfo) -> Result<(), OnProbeError> {
     #[cfg(virtio_dev)]
     {
@@ -664,6 +762,10 @@ fn select_dynamic_pci_irq_source(has_acpi: bool, has_fdt: bool) -> Option<Dynami
     }
 }
 
+/// Looks up a registered legacy IRQ route for a PCI endpoint.
+///
+/// Returns `None` when the endpoint has no INTx route, its bus and root pin do
+/// not match a registered bus range, or the selected route is not a legacy IRQ.
 pub fn legacy_irq_for_endpoint(info: PciInfo) -> Option<usize> {
     raw_lock(&LEGACY_IRQ_ROUTES)
         .iter()
@@ -676,6 +778,10 @@ fn native_legacy_binding_for_endpoint(info: PciInfo) -> Option<BindingIrq> {
         .find_map(|route| route.native_binding_for(info))
 }
 
+/// Looks up a registered legacy IRQ route for a PCI address.
+///
+/// This is a convenience wrapper that synthesizes a root route from
+/// `address`'s device and function at INTA.
 pub fn legacy_irq_for_address(address: PciAddress) -> Option<usize> {
     legacy_irq_for_endpoint(PciInfo {
         address,
@@ -1161,10 +1267,18 @@ mod tests {
         }
     }
 }
+/// Registers one legacy PCI INTx IRQ for a range of logical buses.
+///
+/// Invalid IRQ values are ignored, and duplicate routes are not added.
 pub fn register_legacy_irq_route(bus_start: u8, bus_end: u8, irq: usize) {
     register_legacy_irq_routes(bus_start, bus_end, &[irq]);
 }
 
+/// Registers legacy PCI INTx IRQs for a range of logical buses.
+///
+/// Up to four IRQs are retained for INTA through INTD. Invalid or empty lists
+/// and duplicate routes are ignored; registration fails with a warning when
+/// the fixed route table is full.
 pub fn register_legacy_irq_routes(bus_start: u8, bus_end: u8, irqs: &[usize]) {
     let Some(route) = LegacyIrqRoute::from_irqs(bus_start, bus_end, irqs) else {
         return;
@@ -1184,6 +1298,11 @@ pub fn register_legacy_irq_routes(bus_start: u8, bus_end: u8, irqs: &[usize]) {
     }
 }
 
+/// Registers a native interrupt binding for a range of PCI buses.
+///
+/// `irq` may be a resolved or deferred binding, and `raw_irq` optionally records
+/// an equivalent legacy number. Duplicate routes are ignored; registration
+/// logs a warning when the fixed route table is full.
 pub fn register_native_legacy_irq_route(
     bus_start: u8,
     bus_end: u8,
@@ -1212,6 +1331,15 @@ pub fn register_native_legacy_irq_route(
 }
 
 #[cfg(virtio_dev)]
+/// Takes a VirtIO PCI transport from a matched endpoint with INTx unmasked.
+///
+/// The endpoint's I/O, memory, and bus-mastering command bits are enabled.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError::NotMatch`] for a non-VirtIO endpoint or a device type
+/// other than `expected`. Returns an error for IOMMU-bound endpoints, which
+/// `VirtIoHalImpl` cannot drive, or when the transport cannot be initialized.
 pub fn take_virtio_transport(
     endpoint: &mut EndpointRc,
     expected: DeviceType,
@@ -1221,6 +1349,16 @@ pub fn take_virtio_transport(
 }
 
 #[cfg(virtio_dev)]
+/// Takes a VirtIO PCI transport while keeping INTx masked.
+///
+/// This behaves like [`take_virtio_transport`], but keeps the endpoint's INTx
+/// disabled until a later passthrough-unmask step.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError::NotMatch`] for a non-VirtIO endpoint or a device type
+/// other than `expected`, and an error for IOMMU-bound endpoints or transport
+/// initialization failures.
 pub fn take_virtio_transport_masked(
     endpoint: &mut EndpointRc,
     expected: DeviceType,
@@ -1435,6 +1573,7 @@ impl ConfigurationAccess for EndpointConfigAccess {
 pub struct VirtioShmRegion {
     /// Guest-physical base address (BAR value + capability offset).
     pub phys: u64,
+    /// Size in bytes of the shared-memory region.
     pub length: u64,
 }
 

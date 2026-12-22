@@ -220,6 +220,10 @@ impl Ns16550<DwApb> {
         self.base.cpr()
     }
 
+    /// Creates a DW APB UART from a raw MMIO pointer and source clock.
+    ///
+    /// No registers are accessed during construction; the mapping must remain
+    /// live for the returned UART's lifetime.
     pub fn new_raw(base: core::ptr::NonNull<u8>, clock_freq: u32) -> Self {
         Self::new_with_clock(base.as_ptr() as usize, clock_freq)
     }

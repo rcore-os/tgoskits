@@ -1,20 +1,22 @@
 //! Directory operations, namespace mutations, and cached name resolution.
 
-use alloc::{borrow::ToOwned, boxed::Box, sync::Arc};
-use core::{
-    any::Any,
-    mem,
-    ops::{Deref, DerefMut},
-};
+use alloc::{boxed::Box, sync::Arc};
+use core::{any::Any, ops::Deref};
 
 use super::{DirEntry, FileExtentMap, FileExtentTarget};
 use crate::{
     DeviceId, Mountpoint, NodeOps, NodePermission, NodeType, RawSpinLock, VfsError, VfsResult,
+    WeakDirEntry,
     path::{DOT, DOTDOT, ValidatedName},
 };
 
 mod cache;
+mod transaction;
 use cache::DirectoryCache;
+pub use transaction::{
+    CanonicalSlot, InstallEffect, NameKey, NamespaceDirMutOps, NamespaceLookupPolicy,
+    NamespaceOutcome, RemoveEffect, RenameEffect, SlotAfter,
+};
 
 /// A trait for a sink that can receive directory entries.
 pub trait DirEntrySink {
@@ -57,8 +59,10 @@ pub struct DirectoryCursor {
 }
 
 impl DirectoryCursor {
+    /// Cursor positioned at the beginning of a directory.
     pub const START: Self = Self::new(0);
 
+    /// Creates a cursor with a visible `offset` and no continuation state.
     pub const fn new(offset: u64) -> Self {
         Self {
             offset,
@@ -67,6 +71,7 @@ impl DirectoryCursor {
         }
     }
 
+    /// Creates a cursor with a visible offset and backend-private continuation.
     pub const fn with_continuation(offset: u64, continuation: u64) -> Self {
         Self {
             offset,
@@ -89,14 +94,17 @@ impl DirectoryCursor {
         }
     }
 
+    /// Returns the visible directory position reported to callers.
     pub const fn offset(self) -> u64 {
         self.offset
     }
 
+    /// Returns the opaque backend continuation value.
     pub const fn continuation(self) -> u64 {
         self.continuation
     }
 
+    /// Returns the directory change attribute observed with this cursor, if any.
     pub const fn observed_change_attribute(self) -> Option<u64> {
         self.observed_change_attribute
     }
@@ -108,6 +116,7 @@ impl DirectoryCursor {
 /// filesystem may populate or discard this state before an operation commits
 /// its visible cursor.
 pub trait DirectoryReadState: Send {
+    /// Returns this state as [`Any`] so a backend can recover concrete state.
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
@@ -129,10 +138,15 @@ pub struct RenameOptions {
 }
 
 impl RenameOptions {
+    /// Replace an existing destination entry.
     pub const REPLACE: Self = Self::new(false, false, false);
+    /// Fail with [`VfsError::AlreadyExists`] if the destination exists.
     pub const NO_REPLACE: Self = Self::new(true, false, false);
+    /// Atomically exchange the source and destination entries.
     pub const EXCHANGE: Self = Self::new(false, true, false);
+    /// Replace the source with a whiteout marker after moving it.
     pub const WHITEOUT: Self = Self::new(false, false, true);
+    /// Create a whiteout at the source and fail if the destination exists.
     pub const WHITEOUT_NO_REPLACE: Self = Self::new(true, false, true);
 
     const fn new(no_replace: bool, exchange: bool, whiteout: bool) -> Self {
@@ -143,14 +157,17 @@ impl RenameOptions {
         }
     }
 
+    /// Returns whether an existing destination must fail the rename.
     pub const fn no_replace(self) -> bool {
         self.no_replace
     }
 
+    /// Returns whether source and destination should be exchanged atomically.
     pub const fn exchange(self) -> bool {
         self.exchange
     }
 
+    /// Returns whether a whiteout marker should be created at the source name.
     pub const fn whiteout(self) -> bool {
         self.whiteout
     }
@@ -165,16 +182,33 @@ impl Default for RenameOptions {
 /// Parameters that must be supplied when the directory entry is created.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CreateSpec<'a> {
+    /// Create an empty regular file.
     Regular,
+    /// Create an empty directory.
     Directory,
-    Symlink { target: &'a str },
+    /// Create a symbolic link pointing to `target`.
+    Symlink {
+        /// Literal symbolic-link target.
+        target: &'a str,
+    },
+    /// Create a named pipe.
     Fifo,
+    /// Create a socket inode.
     Socket,
-    CharacterDevice(DeviceId),
-    BlockDevice(DeviceId),
+    /// Create a character device.
+    CharacterDevice(
+        /// Device number assigned to the new character device.
+        DeviceId,
+    ),
+    /// Create a block device.
+    BlockDevice(
+        /// Device number assigned to the new block device.
+        DeviceId,
+    ),
 }
 
 impl CreateSpec<'_> {
+    /// Returns the [`NodeType`] represented by this creation specification.
     pub const fn node_type(self) -> NodeType {
         match self {
             Self::Regular => NodeType::RegularFile,
@@ -187,6 +221,7 @@ impl CreateSpec<'_> {
         }
     }
 
+    /// Returns the device identifier for device-node specifications.
     pub const fn device(self) -> Option<DeviceId> {
         match self {
             Self::CharacterDevice(device) | Self::BlockDevice(device) => Some(device),
@@ -198,12 +233,16 @@ impl CreateSpec<'_> {
 /// Initial DAC attributes associated with a new inode.
 #[derive(Clone, Copy, Debug)]
 pub struct CreateAttr {
+    /// Initial permission mode of the new inode.
     pub permission: NodePermission,
+    /// Owner user ID.
     pub uid: u32,
+    /// Owner group ID.
     pub gid: u32,
 }
 
 impl CreateAttr {
+    /// Creates initial ownership and permission attributes for a new inode.
     pub const fn new(permission: NodePermission, uid: u32, gid: u32) -> Self {
         Self {
             permission,
@@ -213,6 +252,18 @@ impl CreateAttr {
     }
 }
 
+/// Resolves folded names and aliases under namespace access. A missing
+/// name must map to the key that a successful creation would install.
+pub trait NativeNameResolver {
+    /// Maps `name` to the canonical namespace key for `access`.
+    fn name_key(
+        &self,
+        access: crate::NamespaceAccess<'_>,
+        name: ValidatedName<'_>,
+    ) -> VfsResult<NameKey>;
+}
+
+/// Filesystem operations for a directory node.
 pub trait DirNodeOps: NodeOps {
     /// Queries allocated mappings for a filesystem-backed directory inode.
     fn map_extents(
@@ -256,8 +307,53 @@ pub trait DirNodeOps: NodeOps {
         self.len().map(DirectoryCursor::new)
     }
 
-    /// Lookups a directory entry by name.
-    fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry>;
+    /// Determines identity reuse for this canonical name in a transaction.
+    /// The policy must not change over the lifetime of the view.
+    fn namespace_lookup_policy(&self, name: &str) -> NamespaceLookupPolicy {
+        if self.is_cacheable_child(name) {
+            NamespaceLookupPolicy::Permanent
+        } else {
+            NamespaceLookupPolicy::Ephemeral
+        }
+    }
+
+    /// Revalidates this exact dentry against its native slot in this view.
+    ///
+    /// `Revalidate` implementations compare the native owner, not inode
+    /// numbers. `Ephemeral` can opt into held origin checks with the same
+    /// proof, without gaining any cached identity. `Ok(false)` proves absence
+    /// or replacement; an error does not.
+    /// Do not reopen the namespace or invoke pathname convenience methods.
+    fn revalidate_child_in(
+        &self,
+        _access: crate::NamespaceAccess<'_>,
+        _key: &NameKey,
+        _expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        Err(VfsError::OperationNotSupported)
+    }
+
+    /// Prepares a backend owner for this name before any namespace guard is
+    /// acquired. It must not change pathname bindings or certify the result
+    /// of a later lookup. Backends requiring no preparation leave this a no-op.
+    fn prepare_namespace_lookup(&self, _name: ValidatedName<'_>) -> VfsResult<()> {
+        Ok(())
+    }
+
+    /// Native spelling rules are part of lookup, even on a resident hit.
+    /// Exact-name directories use the default and need no native query.
+    fn name_resolver(&self) -> Option<&dyn NativeNameResolver> {
+        None
+    }
+
+    /// Loads the object in a canonical slot, without taking a namespace guard.
+    /// Layered directories must propagate `access` to their backing layers.
+    fn lookup_in(&self, access: crate::NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry>;
+
+    /// Supplies effect-reporting native operations for a transactional directory.
+    fn namespace_mut_ops(&self) -> VfsResult<&dyn NamespaceDirMutOps> {
+        Err(VfsError::OperationNotSupported)
+    }
 
     /// Returns whether directory entries can be cached.
     ///
@@ -266,8 +362,8 @@ pub trait DirNodeOps: NodeOps {
     /// storage.
     ///
     /// If this returns `false`, the directory will not be cached in dentry and
-    /// each call to [`DirNode::lookup`] will end up calling [`lookup`].
-    /// Implementations should take care to handle cases where [`lookup`] is
+    /// each call to [`DirNode::lookup`] will end up calling [`Self::lookup_in`].
+    /// Implementations should take care to handle cases where [`Self::lookup_in`] is
     /// called multiple times for the same name.
     fn is_cacheable(&self) -> bool {
         true
@@ -278,19 +374,6 @@ pub trait DirNodeOps: NodeOps {
     fn is_cacheable_child(&self, _name: &str) -> bool {
         self.is_cacheable()
     }
-
-    /// Returns a cache-only version for confirmed missing names, if supported.
-    ///
-    /// Opt in only when names use exact matching, lookup errors are independent
-    /// of caller credentials, and every namespace change updates this version
-    /// across all aliases of the directory inode. It must not perform I/O or
-    /// wait for filesystem exclusion. Unavailable or transaction-private state
-    /// returns `None`, forcing authoritative lookup. Errors must be propagated.
-    /// This has no effect when [`Self::is_cacheable`] returns `false`.
-    fn negative_cache_generation(&self) -> VfsResult<Option<u64>> {
-        Ok(None)
-    }
-
     /// Returns whether this directory has child entries relevant to rmdir.
     fn has_children(&self) -> VfsResult<bool> {
         let mut has_children = false;
@@ -305,56 +388,19 @@ pub trait DirNodeOps: NodeOps {
         Ok(has_children)
     }
 
-    /// Returns the directory's mutation operations or the reason it cannot be changed.
-    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
-        Err(VfsError::OperationNotPermitted)
+    /// Checks whether this held directory has children under the caller's
+    /// namespace guard. Layered implementations must propagate `access`.
+    fn has_children_in(&self, _access: crate::NamespaceAccess<'_>) -> VfsResult<bool> {
+        self.has_children()
     }
 }
-
-/// Mutations supplied by directories that can change their entries.
-pub trait DirMutOps: Send + Sync {
-    /// Creates and publishes an inode with its initial owner, mode and contents.
-    fn create(
-        &self,
-        name: ValidatedName<'_>,
-        spec: CreateSpec<'_>,
-        attr: CreateAttr,
-    ) -> VfsResult<DirEntry>;
-
-    /// Creates a link to a node.
-    fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry>;
-
-    /// Unlinks a directory entry by name.
-    ///
-    /// If the entry is a non-empty directory, it should return `ENOTEMPTY`
-    /// error.
-    fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()>;
-
-    /// Renames a directory entry, replacing the original entry (dst) if it
-    /// already exists.
-    ///
-    /// If src and dst link to the same file, this should do nothing and return
-    /// `Ok(())`.
-    ///
-    /// The caller should ensure:
-    /// - If `src` is a directory, `dst` must not exist or be an empty
-    ///   directory.
-    /// - If `src` is not a directory, `dst` must not exist or not be a
-    ///   directory.
-    fn rename(
-        &self,
-        src_name: &str,
-        dst_dir: &DirNode,
-        dst_name: &str,
-        options: RenameOptions,
-    ) -> VfsResult<()>;
-}
-
 /// Inodes that may be created by an open operation.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum OpenCreateKind {
     #[default]
+    /// Create a regular file when creating a missing entry.
     Regular,
+    /// Create a socket inode when creating a missing entry.
     Socket,
 }
 
@@ -367,33 +413,11 @@ impl From<OpenCreateKind> for CreateSpec<'static> {
     }
 }
 
-/// Options for opening (or creating) a directory entry.
-///
-/// See [`DirNode::open_file`] for more details.
-#[derive(Debug, Clone)]
-pub struct OpenOptions {
-    pub create: bool,
-    pub create_new: bool,
-    pub create_kind: OpenCreateKind,
-    pub permission: NodePermission,
-    pub user: Option<(u32, u32)>, // (uid, gid)
-}
-
-impl Default for OpenOptions {
-    fn default() -> Self {
-        Self {
-            create: false,
-            create_new: false,
-            create_kind: OpenCreateKind::Regular,
-            permission: NodePermission::default(),
-            user: None,
-        }
-    }
-}
-
+/// A directory node with cache state and an optional mountpoint attachment.
 pub struct DirNode {
     ops: Arc<dyn DirNodeOps>,
     cache: RawSpinLock<DirectoryCache>,
+    this: Option<WeakDirEntry>,
     pub(crate) mountpoint: RawSpinLock<Option<Arc<Mountpoint>>>,
 }
 
@@ -412,18 +436,24 @@ impl From<DirNode> for Arc<dyn NodeOps> {
 }
 
 impl DirNode {
+    /// Wraps `ops` with an empty dentry cache and no mountpoint.
     pub fn new(ops: Arc<dyn DirNodeOps>) -> Self {
         Self {
+            this: None,
             ops,
             cache: RawSpinLock::new(DirectoryCache::default()),
             mountpoint: RawSpinLock::new(None),
         }
     }
 
+    /// Returns the underlying directory operations object.
     pub fn inner(&self) -> &Arc<dyn DirNodeOps> {
         &self.ops
     }
 
+    /// Downcasts the directory operations to a concrete backend type.
+    ///
+    /// Returns [`VfsError::InvalidInput`] when the node is not an instance of `T`.
     pub fn downcast<T: DirNodeOps>(&self) -> VfsResult<Arc<T>> {
         self.ops
             .clone()
@@ -432,19 +462,18 @@ impl DirNode {
             .map_err(|_| VfsError::InvalidInput)
     }
 
-    fn forget_removed_entry(entry: Option<DirEntry>) {
-        if let Some(entry) = entry
-            && let Ok(dir) = entry.as_dir()
-        {
-            dir.clear_cached_entries();
-        }
+    pub(super) fn with_entry(mut self, entry: WeakDirEntry) -> Self {
+        self.this = Some(entry);
+        self
     }
 
     /// Looks up a directory entry by name.
     pub fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
-        self.lookup_and_cache(ValidatedName::parse(name)?)
+        self.prepare_namespace_lookup(name)?;
+        self.lookup_from_origin_in(self.filesystem().domain().read_namespace().access(), name)
     }
 
+    /// Reads directory entries from `cursor` into `sink` and returns the count.
     pub fn read_dir(
         &self,
         cursor: DirectoryCursor,
@@ -470,47 +499,34 @@ impl DirNode {
 
     /// Creates a link to a node.
     pub fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
-        ValidatedName::parse(name)?;
-
-        self.ops
-            .mut_ops()?
-            .link(name, node)
-            .inspect_err(|_| self.invalidate_missing_entries())
-            .inspect(|entry| {
-                // Hard links must share the same page cache (user_data) as the
-                // source node.  Without this, in-memory filesystems like tmpfs
-                // would create a new empty page cache for the link, losing the
-                // file content.
-                let user_data = node.user_data().clone();
-                let replaced = mem::replace(&mut *entry.user_data(), user_data);
-                drop(replaced);
-                drop(self.insert_cache(name.to_owned(), entry.clone()));
-            })
+        self.prepare_namespace_lookup(name)?;
+        self.link_in(
+            &mut self.filesystem().domain().write_namespace(),
+            name,
+            node,
+        )
+        .into_result()
     }
 
     /// Unlinks a directory entry by name.
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        ValidatedName::parse(name)?;
-
-        let entry = self.lookup(name)?;
-        match (entry.is_dir(), is_dir) {
-            (true, false) => return Err(VfsError::IsADirectory),
-            (false, true) => return Err(VfsError::NotADirectory),
-            _ => {}
-        }
-
-        self.ops
-            .mut_ops()?
-            .unlink(name, is_dir)
-            .inspect_err(|_| self.invalidate_missing_entries())?;
-        let removed = self.remove_cache_after_mutation(name);
-        Self::forget_removed_entry(removed);
-        Ok(())
+        self.prepare_namespace_lookup(name)?;
+        self.unlink_in(
+            &mut self.filesystem().domain().write_namespace(),
+            name,
+            is_dir,
+        )
+        .status
     }
 
     /// Returns whether the directory contains children.
     pub fn has_children(&self) -> VfsResult<bool> {
         self.ops.has_children()
+    }
+
+    /// Checks emptiness without reacquiring the namespace gate.
+    pub fn has_children_in(&self, access: crate::NamespaceAccess<'_>) -> VfsResult<bool> {
+        self.ops.has_children_in(access)
     }
 
     /// Creates a directory entry with all of its inode-specific information.
@@ -520,78 +536,14 @@ impl DirNode {
         spec: CreateSpec<'_>,
         attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
-        let name = ValidatedName::parse(name)?;
-        let entry = self
-            .ops
-            .mut_ops()?
-            .create(name, spec, attr)
-            .inspect_err(|_| self.invalidate_missing_entries())?;
-        drop(self.insert_cache(name.as_str().to_owned(), entry.clone()));
-        Ok(entry)
-    }
-
-    fn transfer_cached_state(source: DirEntry, destination: &DirEntry) {
-        // Clone rather than take so any externally retained pre-rename DirEntry
-        // (e.g. an O_PATH descriptor) keeps its shared FileUserData owner lease.
-        let user_data = source.user_data().clone();
-        let replaced = mem::replace(destination.user_data().deref_mut(), user_data);
-        drop(replaced);
-        if let (Ok(source_dir), Ok(destination_dir)) = (source.as_dir(), destination.as_dir()) {
-            // Child entries retain parent references and must be looked up
-            // again, but the mountpoint belongs to the moved directory.
-            let mountpoint = mem::take(source_dir.mountpoint.lock().deref_mut());
-            *destination_dir.mountpoint.lock().deref_mut() = mountpoint;
-        }
-    }
-
-    fn update_cache_after_rename(
-        &self,
-        source_name: ValidatedName<'_>,
-        dst_dir: &Self,
-        target_name: ValidatedName<'_>,
-        options: RenameOptions,
-    ) {
-        let src_name = source_name.as_str();
-        let dst_name = target_name.as_str();
-        let (source_entry, target_entry) = if core::ptr::eq(self, dst_dir)
-            && self.ops.is_cacheable_child(src_name)
-            && self.ops.is_cacheable_child(dst_name)
-        {
-            let mut children = self.cache.lock();
-            children.remove_renamed(src_name, dst_name)
-        } else {
-            (
-                self.remove_cache_after_mutation(src_name),
-                dst_dir.remove_cache_after_mutation(dst_name),
-            )
-        };
-
-        if options.exchange() {
-            if let Some(source) = source_entry
-                && dst_dir.ops.is_cacheable_child(dst_name)
-                && let Ok(fresh_target) = dst_dir.ops.lookup(target_name)
-            {
-                Self::transfer_cached_state(source, &fresh_target);
-                dst_dir.insert_cache(dst_name.to_owned(), fresh_target);
-            }
-            if let Some(target) = target_entry
-                && self.ops.is_cacheable_child(src_name)
-                && let Ok(fresh_source) = self.ops.lookup(source_name)
-            {
-                Self::transfer_cached_state(target, &fresh_source);
-                self.insert_cache(src_name.to_owned(), fresh_source);
-            }
-            return;
-        }
-
-        Self::forget_removed_entry(target_entry);
-        if let Some(source) = source_entry
-            && dst_dir.ops.is_cacheable_child(dst_name)
-            && let Ok(fresh_destination) = dst_dir.ops.lookup(target_name)
-        {
-            Self::transfer_cached_state(source, &fresh_destination);
-            dst_dir.insert_cache(dst_name.to_owned(), fresh_destination);
-        }
+        self.prepare_namespace_lookup(name)?;
+        self.create_in(
+            &mut self.filesystem().domain().write_namespace(),
+            name,
+            spec,
+            attr,
+        )
+        .into_result()
     }
 
     /// Renames a directory entry with ordinary replacement semantics.
@@ -607,98 +559,24 @@ impl DirNode {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()> {
-        let source = ValidatedName::parse(src_name)?;
-        let target = ValidatedName::parse(dst_name)?;
-
-        let src = self.lookup_and_cache(source)?;
-        let destination = match dst_dir.lookup_and_cache(target) {
-            Ok(destination) => Some(destination),
-            Err(VfsError::NotFound) => None,
-            Err(error) => return Err(error),
-        };
-        if options.no_replace() && destination.is_some() {
-            return Err(VfsError::AlreadyExists);
-        }
-        if options.exchange() && destination.is_none() {
-            return Err(VfsError::NotFound);
-        }
-        if !options.exchange()
-            && let Some(destination) = &destination
-        {
-            match (
-                src.node_type() == NodeType::Directory,
-                destination.node_type() == NodeType::Directory,
-            ) {
-                (true, false) => return Err(VfsError::NotADirectory),
-                (false, true) => return Err(VfsError::IsADirectory),
-                (true, true) if destination.as_dir()?.has_children()? => {
-                    return Err(VfsError::DirectoryNotEmpty);
-                }
-                _ => {}
-            }
-        }
-        if !options.no_replace()
-            && !options.whiteout()
-            && destination
-                .as_ref()
-                .is_some_and(|target| target.inode() == src.inode())
-        {
-            return Ok(());
-        }
-
-        self.ops
-            .mut_ops()?
-            .rename(src_name, dst_dir, dst_name, options)
-            .inspect_err(|_| {
-                self.invalidate_missing_entries();
-                dst_dir.invalidate_missing_entries();
-            })
-            .inspect(|_| self.update_cache_after_rename(source, dst_dir, target, options))
+        self.prepare_namespace_lookup(src_name)?;
+        dst_dir.prepare_namespace_lookup(dst_name)?;
+        self.rename_in(
+            &mut self.filesystem().domain().write_namespace(),
+            src_name,
+            dst_dir,
+            dst_name,
+            options,
+        )?
+        .status
     }
 
-    /// Opens (or creates) a file in the directory.
-    pub fn open_file(&self, name: &str, options: &OpenOptions) -> VfsResult<DirEntry> {
-        self.open_file_with_status(name, options)
-            .map(|(entry, _)| entry)
-    }
-
-    /// Opens (or creates) a file and reports whether this call created it.
-    pub fn open_file_with_status(
-        &self,
-        name: &str,
-        options: &OpenOptions,
-    ) -> VfsResult<(DirEntry, bool)> {
-        let validated = ValidatedName::parse(name)?;
-
-        match self.lookup_and_cache(validated) {
-            Ok(val) => {
-                if options.create_new {
-                    return Err(VfsError::AlreadyExists);
-                }
-                return Ok((val, false));
-            }
-            Err(VfsError::NotFound) if options.create => {}
-            Err(err) => return Err(err),
-        }
-        let (uid, gid) = options.user.unwrap_or((0, 0));
-        let entry = match self.create(
-            name,
-            options.create_kind.into(),
-            CreateAttr::new(options.permission, uid, gid),
-        ) {
-            Ok(entry) => (entry, true),
-            Err(VfsError::AlreadyExists) if !options.create_new => {
-                (self.lookup_and_cache(validated)?, false)
-            }
-            Err(err) => return Err(err),
-        };
-        Ok(entry)
-    }
-
+    /// Returns the mountpoint associated with this directory, if any.
     pub fn mountpoint(&self) -> Option<Arc<Mountpoint>> {
         self.mountpoint.lock().clone()
     }
 
+    /// Returns whether this directory has an associated mountpoint.
     pub fn is_mountpoint(&self) -> bool {
         self.mountpoint.lock().is_some()
     }

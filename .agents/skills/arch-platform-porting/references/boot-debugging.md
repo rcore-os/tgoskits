@@ -83,6 +83,8 @@ x86 直接启动 Linux 时，修改内核命令行策略前核验：
 
 Q35 的 PCI ECAM 地址和几何必须由同一个已解析设备图同时驱动运行时映射、PCIEXBAR、MCFG 与资源保留。MCFG 和根级 `PNP0C02` `_CRS` 描述 ECAM；不要把 ECAM 加入 `PCI0._CRS` 的转发窗口。直接 Linux 启动还需在 E820 保留同一区间。验证时让 direct、fw_cfg/OVMF 与 PCI 枚举断言确认 MCFG 可读且 Linux `/proc/iomem` 登记相同的 `PCI MMCONFIG` 范围。细节见 [x86 Q35 ECAM 设计](../../../../docs/design/axvisor-x86-q35-ecam.md)。
 
+x86 Q35 上，OVMF 使用[固件内置的 ECAM 基址](https://github.com/tianocore/edk2/blob/master/OvmfPkg/OvmfPkgX64.dsc) `0xe0000000`。UEFI 客户机在这里使用同一虚拟 PCI 根的别名窗口，MCFG 与 PCIEXBAR 仍指向 `0xb0000000`。[固件探测的 TPM 窗口](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/PlatformInitLib/Platform.c) `0xfed40000..0xfed50000` 按未安装设备处理。两者均由客户机设备图占用。验证时确认固件探测没有触发宿主直通映射，另用实际读写隐式窗口的客户机确认缺少 DMA 停稳证明时删除被拒绝。
+
 x86 OVMF 或基本输入输出系统启动时，核验设备图固定的端口窗口 `0x510..0x512` 与 `0x514..0x51c` 已陷入，并确认 fw_cfg 发布 `etc/acpi/tables`、`etc/acpi/rsdp` 和 `etc/table-loader`。选择器读取成功不能证明表已安装；检查表加载器的直接内存访问操作，并确认 Linux 通过扩展系统描述表发现 `DSDT`、`APIC`、`FACP`、`SPCR`。Linux 的 `/sys/firmware/acpi/tables` 不导出根扩展系统描述表。
 
 Axvisor x86 嵌套 OVMF 用例按下列顺序调试：
@@ -116,6 +118,15 @@ AArch64 宿主替换中，把不可变固件计划中的每个 GICR 区域和步
 ROC 部署固件会在交接时追加自身控制 DTB 的参数，控制 DTB 中的 `ro` 会覆盖普通 `bootargs` 中较早的 `rw`；只修改 FIT 内 DTB 不能消除该参数。用例通过 `BootPayloadConfig.cmdline` 显式指定磁盘根及 `rw`，并在本次启动的 U-Boot 命令中执行 `fdt addr ${fdtcontroladdr}`、`fdt set /chosen bootargs rw`，覆盖内存中的控制 DTB 参数。该流程使用发布版 ostool `0.30.3`。不要保存环境变量或写入固件，也不要改变内核对最后一个 `ro` 或 `rw` 生效的规则；磁盘根确实只读时必须拒绝安装和切根。
 
 ## 机器人单客户机交互
+
+真机 CI 的 UART6 配置和运行包放置见源码路径
+`test-suit/axvisor/board/orangepi-5-plus/robot/README.md`。AxVisor + Linux、AxVisor +
+StarryOS 和原生 StarryOS 都让感知所在系统通过 `/dev/ttyS6` 控制执行器；双客户机由
+Zephyr 持有 UART6。UART6 板卡启动时使用自动用例中的同一组 U-Boot 初始化命令。
+单客户机的 VirtIO 根盘由宿主持有，客户机 DT 需要 UART6 的 pinctrl 和 GPIO 等依赖。
+使用 `--pick-park` 验证两个性能窗口、模拟抓取、收臂反馈、停车和程序退出。
+
+### USB 演示应用
 
 单客户机应用位于 `apps/axvisor/normal/board-ballpick-robot/robot-real-linux` 和
 `apps/axvisor/normal/board-ballpick-robot/robot-real-starry`。两者由单个客户机通过 USB
@@ -230,6 +241,8 @@ GPIO、SCMI、IOC、PHP GRF 和 PHY GRF 依赖。`pci=nomsi` 明确验证物理 
 
 RISC-V H 扩展的异常探测由 `ax_cpu::capability::has_hypervisor_extension` 维护。探测仅在固定 CSR 指令窗口借用 `sscratch`，正常路径和非法指令路径都必须在返回 Rust 前恢复原值，再恢复宿主向量和中断状态。检查迁移时运行 ArceOS `cpu/hypervisor-probe` 的 H 开启和关闭配置；ISA 字符串或 H 开启后的启动成功不能证明异常返回路径。宿主与客户机整数寄存器共用 `ax_cpu::registers::GeneralRegisters`，汇编偏移通过 `GprIndex::byte_offset` 获取。客户机入口位于 `axcpu/src/arch/riscv64/entry/guest.S`，在返回 Rust 前保存退出 CSR 并恢复宿主 FP、FCSR、TLS 和 scratch。ArceOS `cpu/guest-entry` 覆盖可信 VS 代码的两次进入与退出；Bare 翻译用例不能替代二阶段隔离和绑定生命周期验证。
 
+排查 AxVM 客户机向量能力时，从最终 Guest DTB 的启用 CPU 节点开始核对。无 DTB 或无向量声明的客户机保留标量调度策略；向量客户机检查实际绑核的宿主设备树 ISA 与硬件探测 VLEN。AArch64 宿主次核初始化失败时，检查任务或独占核 IPI 的逐核结果。仅成功完成初始化的核进入 vCPU 候选，协调者会报告失败与超时。
+
 ## 最终映像运行模式
 
 - Starry 使用原裸机目标，以 `build-std=core,alloc` 构建 `no_std`、`no_main` 位置无关可执行文件；对称多处理是构建能力，运行时处理器上限另行配置。最终文件必须为 `ET_DYN`，且没有 `PT_TLS`、`.tdata` 或 `.tbss`。
@@ -290,8 +303,8 @@ StarryOS 的 x86_64 裸机产物是位置无关可执行映像，不带 QEMU 直
 RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇编中开放
 `sstatus.FS` 并清零 `fcsr`，再进入 Rust。Linux kexec 可以在 `FS=Off` 时交接，
 而 RV64GC 早期 Rust（包括内存图的大小格式化）可在运行时初始化前执行浮点指令。
-冷启动通过不能证明这项入口契约。使用 [Linux kexec 接收用例](../../../../test-suit/starryos/qemu/linux-kexec/run.sh)
-在同一个 RISC-V QEMU 实例确认 Linux 装载镜像后，Starry 的 PID 1 收到新启动参数并读取新初始内存文件系统。
+冷启动通过不能证明这项入口契约。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs`
+的反汇编契约测试验证 `kernel_entry` 在进入 Rust 前完成 `sstatus.FS` 使能与 `fcsr` 清零；需要端到端手工验证 Linux kexec 交接时，使用 [apps/starry/linux-kexec](../../../../apps/starry/linux-kexec/README.md)。
 
 ### 启动资源和逐处理器状态的所有权
 
@@ -448,7 +461,7 @@ BUSY/TXFF，且 entry/exit 仍增长，先核对重复初始化及发送使能�
 
 ## AArch64 Linux Image 装载范围
 
-AArch64 的 `_head` 必须用 `__kernel_code_end - _head` 填写 Linux `Image` 头的 `image_size`，让内核段覆盖 `.bss`、CPU0 启动栈和页对齐末端。Linux arm64 kexec 把 initrd 放在 `kernel + image_size`；若该字段像基线一样止于 `_edata`，initrd 会落入新内核的 BSS 或启动栈，接收端在建立内存图时冲突。`__kernel_code_end` 由 `platforms/someboot/src/ld/bss.ld` 在 `.bss` 的 CPU0 栈和页对齐之后定义，字段位于 `platforms/someboot/src/arch/aarch64/head.rs`，与 Linux `arch/arm64/kernel/image.h` 的 `_end - _text` 内核大小约定一致。
+AArch64 的 `_head` 必须用 `__kernel_code_end - _head` 填写 Linux `Image` 头的 `image_size`，让内核段覆盖 `.bss`、CPU0 启动栈和页对齐末端。Linux arm64 kexec 把 initrd 放在 `kernel + image_size`；若该字段像基线一样止于 `_edata`，initrd 会落入新内核的 BSS 或启动栈，接收端在建立内存图时冲突。`__kernel_code_end` 由 `platforms/someboot/src/ld/bss.ld` 在 `.bss` 的 CPU0 栈和页对齐之后定义，字段位于 `platforms/someboot/src/arch/aarch64/head.rs`，与 Linux `arch/arm64/kernel/image.h` 的 `_end - _text` 内核大小约定一致。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs` 与 `scripts/axbuild/src/starry/build.rs` 中的 `validate_aarch64_image_artifact()` 自动校验该头部契约。
 
 ## GICv3 ITS 挂起表
 
@@ -653,6 +666,22 @@ cargo xtask starry board \
 - 体系结构启动传输前刷新启动参数或执行屏障，否则次处理器可能看到陈旧栈、页表或逐处理器数据。
 - 逻辑处理器标识与固件标识分离，LoongArch 固件标识不保证是连续数组索引。
 - 顺序不确定时对照本地 Linux LoongArch 代码，重点检查直接映射窗口、控制与状态寄存器写入、地址转换缓存填充向量、异常入口、多处理器参数交接和缓存屏障。
+
+## StarryOS LoongArch64 应用启动
+
+在 LoongArch64 上运行 StarryOS QEMU 应用时，先确认运行器是否需要传递宿主提供的 `initramfs` 或内核命令行。只要携带其中一项，当前 Ostool 就需要通过 UEFI 交接。以 [py-tui 的 QEMU 配置](../../../../apps/starry/py-tui/qemu-loongarch64.toml)为例，`uefi = true` 选择固件启动，`to_bin = true` 让构建器准备二进制镜像。单独开启 `to_bin` 不会启用固件交接。
+
+即使应用使用 NVMe 上的 Alpine 根文件系统，启动时仍可能需要 `initramfs`。[StarryOS 应用运行器](../../../../scripts/axbuild/src/starry/mod.rs)在 `run_qemu_artifact()` 中调用 [`append_backtrace_map()`](../../../../scripts/axbuild/src/execution/qemu/host_initramfs.rs)，将构建生成的内核回溯符号文件 `starryos.axbt` 和可用的 `starryos.axks` 加入归档。如果应用没有提供归档，构建器会为这些文件创建一份。因此，仅查看应用目录中是否有 `host-initramfs.toml` 无法判断能否直接启动。
+
+若出现 `direct QEMU host initramfs/cmdline handoff is unsupported for LoongArch64`，运行器在启动内核前就已拒绝直接加载。先核对实际选中的 QEMU 配置和日志中的 `host initramfs` 路径。使用 UEFI 时，Ostool 将镜像放在 EFI 系统分区的 `EFI/BOOT/BOOTLOONGARCH64.EFI`，并将归档放在同目录下的 `initramfs.cpio`。[someboot](../../../../platforms/someboot/src/efi_stub/mod.rs) 输出 `UEFI host initramfs loaded` 表示已读入归档，接下来还要检查应用是否运行成功。
+
+从仓库根目录显式选择 `py-tui` 进行验证。该命令只使用应用的 LoongArch64 QEMU 配置，实体板卡的启动方式仍由各自的板卡配置决定。
+
+```bash
+cargo xtask starry app qemu -t py-tui --arch loongarch64
+```
+
+按当前[应用用例](../../../../apps/starry/py-tui/README.md)的验收条件，确认输出包含 `PY_TUI_OK=8/8` 和 `TEST PASSED`，且命令退出码为 0。若已进入 StarryOS 但缺少这些标记，检查 `/usr/bin/run-pytui.sh` 的输出和各组测试结果。
 
 ## 查找本地 Linux 源码
 

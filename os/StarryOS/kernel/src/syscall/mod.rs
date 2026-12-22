@@ -23,8 +23,8 @@ pub use self::{
 use crate::{
     Errno, StarryError,
     task::{
-        FutexContext, SECCOMP_AUDIT_ARCH, SeccompDecision, UserTaskRef, do_exit,
-        force_current_signal, seccomp_errno,
+        ForcedSignalDisposition, FutexContext, SECCOMP_AUDIT_ARCH, SeccompDecision, UserTaskRef,
+        do_exit, force_current_signal, seccomp_errno,
     },
 };
 
@@ -151,6 +151,7 @@ pub fn handle_syscall(
                         audit_arch: SECCOMP_AUDIT_ARCH,
                         data,
                     }),
+                    ForcedSignalDisposition::Current,
                 );
                 return SyscallRestart::Suppressed;
             }

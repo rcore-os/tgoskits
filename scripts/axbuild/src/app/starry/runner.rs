@@ -89,6 +89,12 @@ impl Starry {
             args.qemu_config.as_deref(),
         )
         .await?;
+        crate::axvisor::guest_build::prepare_with_env(
+            &mut self.app,
+            &app.case_dir.join("prepare-anchor"),
+            &[("AXBUILD_ARCH", case.arch.clone())],
+        )
+        .await?;
         let build_input = match case.build_input.clone() {
             Some(input) => input,
             None => crate::build::load_config_input(self.app.workspace_root(), None, None)?,
@@ -118,6 +124,16 @@ impl Starry {
             )
             .await;
         };
+        if let Some(path) = &args.studio_request {
+            anyhow::ensure!(
+                app.prebuild_path.is_some()
+                    && test_case.host_http_server.is_none()
+                    && test_case.test_commands.is_empty()
+                    && test_case.subcases.is_empty(),
+                "Studio requires a self-contained prebuilt app"
+            );
+            anyhow::ensure!(path.is_file(), "missing Studio request");
+        }
         if app.prebuild_path.is_some()
             && test_case.test_commands.is_empty()
             && test_case.subcases.is_empty()
@@ -167,6 +183,39 @@ impl Starry {
                     crate::execution::host_http::HostHttpServerGuard::start(config, &test_case.name)
                 })
                 .transpose()?;
+            if let Some(path) = &args.studio_request {
+                let output = self.build_artifact(&request, cargo).await?;
+                let project: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                let directory = path
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("missing run directory"))?;
+                let disk = directory.join("rootfs.img");
+                let elf = directory.join("kernel.elf");
+                std::fs::copy(output.elf_path(), &elf)?;
+                if std::fs::hard_link(&rootfs_path, &disk).is_err() {
+                    std::fs::copy(&rootfs_path, &disk)?;
+                }
+                for arg in &mut qemu.args {
+                    *arg = arg.replace(
+                        rootfs_path
+                            .to_str()
+                            .ok_or_else(|| anyhow::anyhow!("non-UTF8 disk"))?,
+                        disk.to_str()
+                            .ok_or_else(|| anyhow::anyhow!("non-UTF8 run directory"))?,
+                    );
+                }
+                let input =
+                    serde_json::json!({"version":1,"elf":elf,"config":qemu,"project":project});
+                let launch = path.with_extension("launch.json");
+                std::fs::write(&launch, serde_json::to_vec(&input)?)?;
+                let status = tokio::process::Command::new("ostool")
+                    .args(["studio", "--submit"])
+                    .arg(&launch)
+                    .status()
+                    .await?;
+                anyhow::ensure!(status.success(), "Studio submission failed ({status})");
+                return Ok(());
+            }
             return self.run_qemu_artifact(&request, cargo, qemu).await;
         }
         let rootfs_path = crate::image::storage::resolve_explicit_rootfs(
@@ -270,6 +319,12 @@ impl Starry {
             .await?;
         app::configure_board_init_step(&mut board_config, &case.init_cmd)?;
         let arch = arch_for_target_checked(&case.target)?;
+        crate::axvisor::guest_build::prepare_with_env(
+            &mut self.app,
+            &case.case_dir.join("prepare-anchor"),
+            &[("AXBUILD_ARCH", arch.to_string())],
+        )
+        .await?;
         let session_assets = app::prepare_app_board_session_assets(
             self.app.workspace_root(),
             self.app.target_dir(),

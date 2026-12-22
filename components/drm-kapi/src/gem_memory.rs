@@ -32,9 +32,13 @@ pub unsafe fn drm_mm_node_allocated(node: *const DrmMmNode) -> bool {
 /// `struct notifier_block` from `include/linux/notifier.h`.
 #[repr(C)]
 pub struct NotifierBlock {
+    /// Callback invoked when the notifier chain dispatches an event; returns
+    /// a Linux `NOTIFY_*` status such as `NOTIFY_DONE` or `NOTIFY_STOP`.
     pub notifier_call:
         Option<unsafe extern "C" fn(*mut NotifierBlock, c_ulong, *mut c_void) -> c_int>,
+    /// Next notifier in the chain, or null for the final entry.
     pub next: *mut NotifierBlock,
+    /// Numeric priority used to order dispatch within a chain.
     pub priority: c_int,
 }
 
@@ -50,6 +54,7 @@ pub struct Shrinker {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PgProt {
+    /// Architecture page-protection bits encoded in `pgprot_t`.
     pub pgprot: c_ulong,
 }
 
@@ -61,6 +66,10 @@ pub fn pgprot_decrypted(prot: PgProt) -> PgProt {
 }
 
 #[inline]
+/// Returns page protections with the x86 uncached-minus cache attribute.
+///
+/// The caller's protection bits are preserved and combined with the
+/// `_PAGE_CACHE_MODE_UC_MINUS` encoding obtained from the architecture helper.
 pub fn pgprot_noncached(prot: PgProt) -> PgProt {
     // SAFETY: `cachemode2protval` is an external architecture helper that maps a cache mode
     // enum value to page protection bits without dereferencing pointers or mutating state.
@@ -74,21 +83,33 @@ pub fn pgprot_noncached(prot: PgProt) -> PgProt {
 /// Linux `struct io_mapping` from `include/linux/io-mapping.h`.
 #[repr(C)]
 pub struct IoMapping {
+    /// Base address of the mapped I/O region.
     pub base: u64,
+    /// Size of the mapping in bytes.
     pub size: c_ulong,
+    /// Page-protection attributes applied to the mapping.
     pub prot: PgProt,
+    /// Opaque architecture mapping object, or null when not materialized.
     pub iomem: *mut c_void,
 }
 
 /// Linux `struct resource` from `include/linux/ioport.h` on x86_64.
 #[repr(C)]
 pub struct Resource {
+    /// First address covered by the resource, inclusive.
     pub start: u64,
+    /// Last address covered by the resource, inclusive.
     pub end: u64,
+    /// Optional NUL-terminated descriptive name.
     pub name: *const c_char,
+    /// Resource type and attribute flags.
     pub flags: c_ulong,
+    /// Architecture-specific descriptor value.
     pub desc: c_ulong,
+    /// Parent node in the resource hierarchy, or null at the root.
     pub parent: *mut Resource,
+    /// Next resource at the same hierarchy level, or null.
     pub sibling: *mut Resource,
+    /// First child resource, or null when this resource has no children.
     pub child: *mut Resource,
 }

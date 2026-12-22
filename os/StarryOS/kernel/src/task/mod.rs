@@ -1,6 +1,7 @@
 //! User task management.
 
 mod allocation;
+pub(crate) use allocation::{point as thread_allocation_point, try_arc as try_thread_arc};
 mod bounded_stack;
 mod cgroup_exit_invariant;
 mod cred;
@@ -278,8 +279,10 @@ impl ProcessData {
     pub(crate) fn migrate_cgroup(
         &self,
         target: Arc<ax_cgroup::CgroupNode>,
+        scopes: &[&ax_cgroup::CgroupNode],
+        may_write: impl FnOnce(&ax_cgroup::CgroupNode) -> bool,
     ) -> ax_cgroup::CgroupResult<()> {
-        self.cgroup.migrate(target)
+        self.cgroup.migrate(target, scopes, may_write)
     }
 
     /// Reserve one child task charge under this process transaction.

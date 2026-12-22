@@ -23,6 +23,7 @@ register_bitfields! [
     ]
 ];
 
+/// View over one 16-byte MSI-X table entry in mapped device memory.
 #[derive(Clone, Copy)]
 pub struct MsixTableEntry {
     regs: NonNull<MsixTableEntryRegs>,
@@ -42,6 +43,7 @@ impl MsixTableEntry {
         }
     }
 
+    /// Masks the vector and programs its message address and data.
     pub fn program_masked(&self, message: MsiMessage) {
         self.mask();
         self.regs().MessageAddressLow.set(message.address as u32);
@@ -51,14 +53,17 @@ impl MsixTableEntry {
         self.regs().MessageData.set(message.data);
     }
 
+    /// Sets the vector mask bit so the entry cannot interrupt.
     pub fn mask(&self) {
         self.regs().VectorControl.modify(VectorControl::Mask::SET);
     }
 
+    /// Clears the vector mask bit so the programmed message can interrupt.
     pub fn unmask(&self) {
         self.regs().VectorControl.modify(VectorControl::Mask::CLEAR);
     }
 
+    /// Returns whether the vector mask bit is currently set.
     pub fn is_masked(&self) -> bool {
         self.regs().VectorControl.is_set(VectorControl::Mask)
     }
@@ -70,16 +75,23 @@ impl MsixTableEntry {
 
 unsafe impl Send for MsixTableEntry {}
 
+/// Decoded MSI-X capability locating the table and pending-bit array.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MsixTableInfo {
+    /// BAR index containing the MSI-X table.
     pub bar: u8,
+    /// Byte offset of the MSI-X table within that BAR.
     pub offset: usize,
+    /// Number of vectors in the MSI-X table.
     pub entries: u16,
+    /// BAR index containing the MSI-X pending-bit array.
     pub pba_bar: u8,
+    /// Byte offset of the pending-bit array within its BAR.
     pub pba_offset: usize,
 }
 
 impl MsixTableInfo {
+    /// Extracts table and PBA locations from a parsed MSI-X capability.
     pub fn from_capability(capability: &MsixCapability) -> Self {
         Self {
             bar: capability.table_bar(),
@@ -90,10 +102,15 @@ impl MsixTableInfo {
         }
     }
 
+    /// Returns the MSI-X table size in bytes (`entries * 16`).
     pub const fn byte_len(self) -> usize {
         self.entries as usize * core::mem::size_of::<MsixTableEntryRegs>()
     }
 
+    /// Computes the table subrange within the containing BAR range.
+    ///
+    /// Returns [`MsixError::TableOutsideBar`] if the table offset, length, or
+    /// end overflows or extends beyond `bar_range`.
     pub fn table_range(self, bar_range: Range<usize>) -> Result<Range<usize>, MsixError> {
         let start = bar_range
             .start
@@ -109,6 +126,7 @@ impl MsixTableInfo {
     }
 }
 
+/// Mapped view over a complete MSI-X table.
 pub struct MsixTableRegion {
     base: NonNull<u8>,
     entries: u16,
@@ -128,10 +146,14 @@ impl MsixTableRegion {
         Self { base, entries }
     }
 
+    /// Returns the number of vectors in this table.
     pub const fn entries(&self) -> u16 {
         self.entries
     }
 
+    /// Returns a view over the table entry at `index`.
+    ///
+    /// Returns [`MsixError::InvalidVector`] if `index >= self.entries()`.
     pub fn entry(&self, index: u16) -> Result<MsixTableEntry, MsixError> {
         if index >= self.entries {
             return Err(MsixError::InvalidVector);
@@ -141,30 +163,38 @@ impl MsixTableRegion {
         Ok(unsafe { MsixTableEntry::from_raw(ptr) })
     }
 
+    /// Programs vector `index` while leaving it masked.
     pub fn program_masked(&self, index: u16, message: MsiMessage) -> Result<(), MsixError> {
         self.entry(index)?.program_masked(message);
         Ok(())
     }
 
+    /// Masks vector `index`, or returns [`MsixError::InvalidVector`].
     pub fn mask(&self, index: u16) -> Result<(), MsixError> {
         self.entry(index)?.mask();
         Ok(())
     }
 
+    /// Unmasks vector `index`, or returns [`MsixError::InvalidVector`].
     pub fn unmask(&self, index: u16) -> Result<(), MsixError> {
         self.entry(index)?.unmask();
         Ok(())
     }
 }
 
+/// Errors while locating or programming an MSI-X table.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum MsixError {
+    /// The endpoint does not expose an MSI-X capability.
     #[error("PCI endpoint has no MSI-X capability")]
     MissingCapability,
+    /// The requested vector lies outside the MSI-X table.
     #[error("MSI-X vector index is outside the table")]
     InvalidVector,
+    /// The MSI-X table BAR is absent or is not a memory BAR.
     #[error("MSI-X table BAR is not a memory BAR")]
     InvalidTableBar,
+    /// The MSI-X table extends beyond the end of its BAR.
     #[error("MSI-X table extends outside its BAR")]
     TableOutsideBar,
 }

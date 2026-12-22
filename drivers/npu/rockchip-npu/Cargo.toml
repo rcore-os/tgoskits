@@ -12,12 +12,12 @@ repository.workspace = true
 
 [dependencies]
 aarch64-cpu-ext = "0.1"
-bitflags = "2"
-bytemuck = { version = "1.23", default-features = false, features = ["derive"] }
+bitflags.workspace = true
+bytemuck = { workspace = true, features = ["derive"] }
 dma-api = {workspace = true}
-log = "0.4"
+log.workspace = true
 mbarrier = "0.1"
-num-align = "0.1"
+num-align.workspace = true
 rdif-base.workspace = true
-thiserror = {version = "2.0", default-features = false}
-tock-registers = "0.10"
+thiserror.workspace = true
+tock-registers.workspace = true

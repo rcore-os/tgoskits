@@ -1,3 +1,5 @@
+//! Physical memory discovery and boot page-table management.
+
 use core::ops::Range;
 
 use byte_unit::{Byte, UnitType};
@@ -7,6 +9,7 @@ pub use kernutil::memory::{
 use num_align::NumAlign;
 use ranges_ext::*;
 
+/// Boot-time page-table construction and mapping operations.
 pub mod mmu;
 pub(crate) mod no_map;
 pub(crate) mod ram;
@@ -18,8 +21,11 @@ pub use page_table_generic::*;
 
 use crate::{ArchTrait, DCacheOp, arch::Arch, boot_cell::BootCell, smp::cpu_area_region};
 
+/// Number of bytes in one kibibyte.
 pub const KB: usize = 1024;
+/// Number of bytes in one mebibyte.
 pub const MB: usize = 1024 * KB;
+/// Number of bytes in one gibibyte.
 pub const GB: usize = 1024 * MB;
 /// Granularity of the kernel image alias. Large leaves are selected inside it.
 pub const KIMAGE_MAP_ALIGN: usize = crate::consts::PAGE_SIZE;
@@ -108,6 +114,7 @@ pub(crate) const MEMORY_MAP_CAPACITY: usize =
 /// Bound for the final inventory, including platform resources and boot allocations.
 pub const MAX_PHYS_MEMORY_REGIONS: usize = MEMORY_MAP_CAPACITY;
 
+/// Bounded list of physical memory descriptors produced during boot.
 pub type MemoryMap = heapless::Vec<MemoryDescriptor, MEMORY_MAP_CAPACITY>;
 
 pub(crate) fn setup_entry(
@@ -123,6 +130,7 @@ pub(crate) fn setup_entry(
     }
 }
 
+/// Returns the size in bytes of each boot CPU stack.
 pub fn stack_size() -> usize {
     unsafe extern "C" {
         fn STACK_SIZE();
@@ -135,16 +143,17 @@ pub fn vm_load_offset() -> isize {
     unsafe { VM_LOAD_OFFSET }
 }
 
-/// RAM 物理地址应当转换为的内核虚拟地址
+/// Converts a physical RAM address to the kernel direct-map virtual address.
 pub fn __va(paddr: usize) -> *mut u8 {
     crate::arch::Arch::_va(paddr)
 }
 
-/// IO 物理地址应当转换为的内核虚拟地址
+/// Converts an MMIO physical address to the kernel virtual I/O address.
 pub fn __io(paddr: usize) -> *mut u8 {
     crate::arch::Arch::_io(paddr)
 }
 
+/// Converts a physical address in the per-CPU area into its virtual address.
 pub fn cpu_area_phys_to_virt(paddr: usize) -> *mut u8 {
     crate::arch::Arch::cpu_area_phys_to_virt(paddr)
 }
@@ -158,27 +167,35 @@ pub(crate) fn __kimage_va_to_pa(vaddr: *const u8) -> usize {
     (vaddr as usize as isize + vm_load_offset()) as usize
 }
 
+/// Returns the current physical memory map as a slice of descriptors.
 pub fn memory_map() -> &'static [MemoryDescriptor] {
     MEMORY_MAP.as_slice()
 }
 
+/// Applies a data-cache maintenance operation to a mapped virtual range.
 pub fn dcache_range(op: DCacheOp, addr: *const u8, size: usize) {
     Arch::dcache_range(op, addr as _, size);
 }
 
+/// Prepares cached pages before a DMA buffer is mapped with an uncached alias.
 pub fn dma_coherent_before_map_uncached(addr: *const u8, size: usize) {
     Arch::dma_coherent_before_map_uncached(addr as _, size);
 }
 
+/// Orders preceding accesses before removing an uncached DMA alias.
 pub fn dma_coherent_before_unmap_uncached(addr: *const u8, size: usize) {
     Arch::dma_coherent_before_unmap_uncached(addr as _, size);
 }
 
+/// Completes architecture ordering after a DMA coherent mapping changes.
 pub fn dma_coherent_after_mapping_update() {
     Arch::dma_coherent_after_mapping_update();
 }
 
-/// 物理RAM实际转换为的内核虚拟地址
+/// Converts a physical RAM address to its live kernel virtual address.
+///
+/// The result accounts for kernel relocation and the dedicated per-CPU area
+/// mapping once paging is active.
 pub fn phys_to_virt(paddr: usize) -> *mut u8 {
     if mmu::is_kernel_relocated() {
         if kimage_range().contains(&paddr) {
@@ -199,6 +216,7 @@ pub fn phys_to_virt(paddr: usize) -> *mut u8 {
     }
 }
 
+/// Converts a boot virtual address back to its physical address.
 pub fn virt_to_phys(vaddr: *const u8) -> usize {
     crate::arch::Arch::virt_to_phys(vaddr)
 }
@@ -480,6 +498,7 @@ pub(crate) fn required_boot_mappings(
     Ok(kernel)
 }
 
+/// Returns the platform page size in bytes.
 pub fn page_size() -> usize {
     unsafe extern "C" {
         static PAGE_SIZE: usize;
@@ -873,6 +892,7 @@ pub(crate) fn prepare_boot_memory(
     })
 }
 
+/// Returns the architecture's user and kernel virtual-address layout.
 pub fn virtual_address_space() -> Result<VirtualAddressSpaceLayout, VirtualAddressSpaceError> {
     Arch::virtual_address_space()
 }

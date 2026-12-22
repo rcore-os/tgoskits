@@ -32,6 +32,7 @@ pub enum DeviceEvent {
 pub enum RxOutcome {
     /// The frame was written into a guest buffer.
     Delivered {
+        /// Ethernet frame bytes written, excluding the virtio-net header.
         frame_len: usize,
         /// Whether the used-ring update requires a guest interrupt.
         notify: bool,

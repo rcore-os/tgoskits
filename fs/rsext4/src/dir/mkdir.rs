@@ -9,8 +9,8 @@ use crate::{
     checksum::update_ext4_dirblock_csum32,
     crc32c::ext4_superblock_has_metadata_csum,
     dir::{
-        CreateEntryRequest, FileName, create_lost_found_directory, get_inode_with_num,
-        insert_dir_entry_raw, normalize_path,
+        CreateEntryRequest, DirectoryEntryToInsert, FileName, create_lost_found_directory,
+        get_inode_with_num, insert_dir_entry_tracked, normalize_path,
     },
     disknode::*,
     endian::DiskFormat,
@@ -72,21 +72,33 @@ pub(crate) fn create_directory_at<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     request: CreateEntryRequest<'_>,
 ) -> Ext4Result<Ext4Inode> {
-    let counters_before = fs.group_counter_snapshot();
-    fs.with_metadata_transaction(device, MKDIR_TRANSACTION_CREDITS, |fs, device| {
-        let created = create_directory_at_inner(device, fs, request)?;
-        fs.inodetable_cache.flush(device, created.number)?;
-        fs.inodetable_cache.flush(device, request.parent)?;
-        fs.flush_changed_group_metadata(device, &counters_before)?;
-        fs.sync_superblock(device)?;
-        Ok(created.inode)
-    })
+    create_directory_at_with_effect(device, fs, request).completion
 }
 
-fn create_directory_at_inner<B: BlockIo>(
+pub(crate) fn create_directory_at_with_effect<'a, B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
-    request: CreateEntryRequest<'_>,
+    request: CreateEntryRequest<'a>,
+) -> NamespaceOutcome<CreateEffect<'a>, Ext4Inode> {
+    let counters_before = fs.group_counter_snapshot();
+    let mut progress = CreateProgress::default();
+    let completion =
+        fs.with_metadata_transaction(device, MKDIR_TRANSACTION_CREDITS, |fs, device| {
+            let created = create_directory_at_inner(device, fs, request, &mut progress)?;
+            fs.inodetable_cache.flush(device, created.number)?;
+            fs.inodetable_cache.flush(device, request.parent)?;
+            fs.flush_changed_group_metadata(device, &counters_before)?;
+            fs.sync_superblock(device)?;
+            Ok(created.inode)
+        });
+    progress.finish(device, completion)
+}
+
+fn create_directory_at_inner<'a, B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    request: CreateEntryRequest<'a>,
+    progress: &mut CreateProgress<'a>,
 ) -> Ext4Result<CreatedDirectory> {
     if request.name.is_reserved() || request.mode & Ext4Inode::S_IFMT != Ext4Inode::S_IFDIR {
         return Err(Ext4Error::invalid_input());
@@ -288,14 +300,24 @@ fn create_directory_at_inner<B: BlockIo>(
             ));
         }
     };
-    if let Err(error) = insert_dir_entry_raw(
+    progress.entry = Some(CreatedEntry::capture(
+        request.parent,
+        &parent_inode,
+        request.name,
+        new_dir_ino,
+        &new_inode,
+    ));
+    if let Err(error) = insert_dir_entry_tracked(
         fs,
         device,
         request.parent,
         &mut parent_inode,
-        new_dir_ino,
-        request.name,
-        Ext4DirEntry2::EXT4_FT_DIR,
+        DirectoryEntryToInsert {
+            inode: new_dir_ino,
+            name: request.name,
+            file_type: Ext4DirEntry2::EXT4_FT_DIR,
+        },
+        &mut progress.insertion,
     ) {
         let entry_absent = matches!(
             find_named_entry_in_parent(

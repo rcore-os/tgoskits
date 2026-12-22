@@ -1,3 +1,5 @@
+//! Network device driver interface and runtime handoff types.
+
 #![no_std]
 
 extern crate alloc;
@@ -62,7 +64,7 @@ pub enum NetError {
 
     /// An unspecified error occurred.
     #[error("Other error: {0}")]
-    Other(Box<dyn core::error::Error + Send + Sync>),
+    Other(#[doc = "The underlying source error."] Box<dyn core::error::Error + Send + Sync>),
 }
 
 impl From<NetError> for io::ErrorKind {
@@ -171,14 +173,18 @@ impl TxChecksumCapabilities {
 /// Network protocol containing a transport checksum requested from hardware.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TxNetworkProtocol {
+    /// IPv4 network protocol.
     Ipv4,
+    /// IPv6 network protocol.
     Ipv6,
 }
 
 /// Transport protocol whose checksum hardware must calculate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TxTransportProtocol {
+    /// TCP transport checksum.
     Tcp,
+    /// UDP transport checksum.
     Udp,
 }
 
@@ -193,7 +199,9 @@ pub enum TxTransportProtocol {
 /// in software and retry without this option.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TxChecksumOffload {
+    /// Network-layer protocol containing the transport header.
     pub network: TxNetworkProtocol,
+    /// Transport protocol whose checksum must be calculated.
     pub transport: TxTransportProtocol,
     /// Byte offset of the transport header from the start of the L2 frame.
     pub transport_offset: u16,
@@ -422,7 +430,7 @@ pub enum NetHardIrqResult {
     /// The shared physical IRQ was not asserted by this endpoint.
     Spurious,
     /// The endpoint masked/acknowledged its source and scheduled this group.
-    Schedule(NetIrqSnapshot),
+    Schedule(#[doc = "Queue-local work observed while acknowledging the source."] NetIrqSnapshot),
     /// The transport could not be inspected without waiting for task context.
     ProbeDeferred,
 }
@@ -468,9 +476,12 @@ pub enum NetRearmResult {
     /// Interrupts are armed and no work was observed.
     Idle,
     /// Work appeared in the rearm window; the group must be repolled.
-    WorkPending(NetIrqSnapshot),
+    WorkPending(#[doc = "Queue-local work observed in the rearm window."] NetIrqSnapshot),
     /// The device needs another owner poll at an absolute monotonic deadline.
-    RetryAt { deadline_nanos: u64 },
+    RetryAt {
+        /// Absolute monotonic deadline in nanoseconds for the next owner poll.
+        deadline_nanos: u64,
+    },
 }
 
 /// Task-context interrupt control for exactly one poll group.
@@ -502,9 +513,15 @@ pub enum NetOwnerStartupProgress {
     WaitForInterrupt,
     /// Startup needs an interrupt, but must also be advanced at this absolute
     /// deadline so a missing interrupt becomes a terminal timeout.
-    WaitForInterruptUntil { deadline_nanos: u64 },
+    WaitForInterruptUntil {
+        /// Absolute monotonic deadline in nanoseconds for the startup timeout.
+        deadline_nanos: u64,
+    },
     /// Startup needs another owner poll at an absolute monotonic deadline.
-    RetryAt { deadline_nanos: u64 },
+    RetryAt {
+        /// Absolute monotonic deadline in nanoseconds for the next owner poll.
+        deadline_nanos: u64,
+    },
 }
 
 /// Move-only task-context initialization executed by one poll-group owner.
@@ -535,9 +552,15 @@ pub enum WifiControlProgress {
     WaitForInterrupt,
     /// The transition needs an interrupt, but must also be advanced at this
     /// absolute deadline so cancellation and timeout remain deterministic.
-    WaitForInterruptUntil { deadline_nanos: u64 },
+    WaitForInterruptUntil {
+        /// Absolute monotonic deadline in nanoseconds for the transition timeout.
+        deadline_nanos: u64,
+    },
     /// The transition needs another owner poll at an absolute monotonic deadline.
-    RetryAt { deadline_nanos: u64 },
+    RetryAt {
+        /// Absolute monotonic deadline in nanoseconds for the next owner poll.
+        deadline_nanos: u64,
+    },
 }
 
 /// Static information published with one network device.
@@ -687,10 +710,8 @@ pub struct WifiLinkPolicy {
     pub dhcp_server_client_ip: Option<[u8; 4]>,
 }
 
-/// One owned wireless control operation.
-///
-/// Operations are submitted to the queue executor that owns the device's IRQ
-/// domain. Callers must never execute them directly on their own CPU.
+/// Owned WPA2 pairwise master key that is zeroized on drop and redacted from
+/// debug output.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Wpa2Pmk([u8; 32]);
 
@@ -718,6 +739,10 @@ impl Drop for Wpa2Pmk {
     }
 }
 
+/// One owned wireless control operation.
+///
+/// Operations are submitted to the queue executor that owns the device's IRQ
+/// domain. Callers must never execute them directly on their own CPU.
 #[derive(Clone, Eq, PartialEq)]
 pub enum WifiOperation {
     /// Configure station mode and connect to one network.
@@ -936,10 +961,12 @@ pub enum TxNotify {
 pub struct TxSubmitOptions {
     /// None preserves transport checksum bytes supplied by the caller.
     pub checksum: Option<TxChecksumOffload>,
+    /// Device-notification policy for this submission.
     pub notify: TxNotify,
 }
 
 impl TxSubmitOptions {
+    /// Creates options requesting immediate descriptor visibility.
     pub const fn immediate(checksum: Option<TxChecksumOffload>) -> Self {
         Self {
             checksum,
@@ -947,6 +974,8 @@ impl TxSubmitOptions {
         }
     }
 
+    /// Creates options hinting deferred notification until
+    /// [`ITxQueue::flush`].
     pub const fn deferred(checksum: Option<TxChecksumOffload>) -> Self {
         Self {
             checksum,

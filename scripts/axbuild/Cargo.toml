@@ -17,8 +17,8 @@ anyhow = { workspace = true }
 ax-config = { workspace = true, features = ["toml", "schema"] }
 axvmconfig = { workspace = true, features = ["std"] }
 cargo_metadata = "0.23"
-chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4.6", features = ["derive"] }
+chrono = { workspace = true, features = ["serde"], default-features = true }
+clap = { workspace = true, features = ["derive"] }
 colored = { version = "3" }
 env_logger = { workspace = true }
 futures-util = "0.3"
@@ -28,31 +28,32 @@ flate2 = { version = "1.0" }
 getrandom.workspace = true
 httpboot-protocol = { workspace = true, default-features = false, features = ["alloc"] }
 indicatif = "0.18"
-jkconfig = { version = "0.1" }
-log = "0.4"
-object = "0.38"
-os_pipe = "1"
+jkconfig.workspace = true
+log.workspace = true
+object.workspace = true
 ostool = { workspace = true }
-regex = { version = "1.12" }
+ostool-service = { workspace = true, features = ["server", "client"] }
+tokio-tungstenite = "0.28"
+regex.workspace = true
 regex-automata = "0.4.16"
 reqwest = { version = "0.13", features = ["stream"] }
-addr2line = "0.26"
+addr2line.workspace = true
 rustc-demangle = "0.1"
 schemars = { workspace = true, features = ["derive"] }
-serde = { workspace = true }
+serde = { workspace = true, default-features = true, features = ["derive"] }
 serde_json = { version = "1" }
 shlex.workspace = true
 sha2 = { version = "0.10" }
 tar = { version = "0.4" }
-tempfile = "3"
-tokio = { version = "1.0", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "time"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "time"] }
 toml = { workspace = true, features = ["serde", "parse", "display"] }
 tracing = "0.1"
 xz2 = "0.1"
 proc-macro2 = { workspace = true, features = ["span-locations"] }
 quote = { workspace = true }
 syn = { workspace = true, features = ["full", "visit"] }
-walkdir = "2"
+walkdir.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -62,4 +63,4 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true, default-features = true }

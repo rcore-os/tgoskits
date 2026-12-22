@@ -552,7 +552,7 @@ impl FileLike for Card1File {
         let _operation = self.operation.lock();
         retry_deferred_gem_destroys();
         let nr = ioctl_nr(cmd);
-        info!("card1: cmd {cmd:#x}, nr {nr:#x}, arg {arg:#x}");
+        debug!("card1: cmd {cmd:#x}, nr {nr:#x}, arg {arg:#x}");
         if is_driver_ioctl(nr) {
             let op = RknpuCmd::try_from(nr).map_err(|_| StarryError::NotATty)?;
             return Ok(self.rknpu_driver_ioctl(current, op, arg)?);
@@ -636,7 +636,7 @@ impl Card1File {
         op: RknpuCmd,
         arg: usize,
     ) -> VfsResult<usize> {
-        info!("rknpu_driver_ioctl: op = {:?}", op);
+        debug!("rknpu_driver_ioctl: op = {:?}", op);
         match op {
             RknpuCmd::Submit => {
                 let mut submit_args = RknpuSubmit::default();
@@ -815,9 +815,11 @@ fn close_exported_fd(fd: i32, expected: &Arc<dyn FileLike>) {
         let matches = table
             .get(fd as usize)
             .is_some_and(|descriptor| Arc::ptr_eq(&descriptor.inner, expected));
-        matches.then(|| table.remove(fd as usize)).flatten()
+        matches.then(|| table.remove(fd as usize))
     };
-    if let Some(descriptor) = removed {
+    // The detached slot carries its `/proc` identity token out of the table
+    // lock, so both halves are released here.
+    if let Some(descriptor) = removed.and_then(|slot| slot.into_descriptor()) {
         release_locks_on_close(descriptor);
     } else {
         // Another thread may have closed or reused the freshly exported fd;

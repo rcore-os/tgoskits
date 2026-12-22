@@ -428,12 +428,9 @@ enum {
     SHARED_FILE_TAG_OFF = 0,
     SHARED_FILE_SENTINEL_START =
         (SHARED_FILE_MAX_WORKERS + 1) * SHARED_FILE_LANE_STRIDE,
-    SHARED_FILE_SYNC_ITERS = 128,
+    SHARED_FILE_SYNC_ITERS = 64,
     SHARED_FILE_MIN_WRITER_ITERS = 64,
     SHARED_FILE_MAX_WRITER_ITERS = 2000000,
-    SHARED_FILE_MAX_EBUSY_RETRIES = 64,
-    SHARED_FILE_MIN_WORKER_SYNC_COMPLETIONS = 1,
-    SHARED_FILE_MIN_SYNC_COMPLETIONS_PER_SYNCER = 8,
     PRIMARY_TAG_BASE = 0x10,
     PRIMARY_SENTINEL = 0x2A,
     PRIMARY_ITER_BASE = 0x40,
@@ -447,8 +444,6 @@ enum {
 struct sync_worker_stats {
     _Atomic unsigned completed;
     _Atomic unsigned concurrent;
-    _Atomic unsigned ebusy_retries;
-    _Atomic unsigned ebusy_exhausted;
 };
 
 struct shared_file_race_ctrl {
@@ -687,36 +682,6 @@ static int verify_untouched_sentinels(const volatile uint8_t *map,
     return 0;
 }
 
-// Writeback protection acquires peer address-space locks non-blockingly and
-// may transiently return EBUSY while mappings mutate or another sync holds a
-// writeback lease. Retry only EBUSY up to a fixed bound with brief backoff so
-// retries can span an active peer lock/writeback window; any other error fails
-// immediately.
-static int fdatasync_bounded_ebusy(int fd, int worker, unsigned max_retries,
-                                   unsigned *ebusy_retries)
-{
-    unsigned phase_us = (unsigned)(worker & 1) * 50u;
-    for (unsigned attempt = 0; attempt <= max_retries; ++attempt) {
-        if (fdatasync(fd) == 0)
-            return 0;
-        if (errno != EBUSY)
-            return -1;
-        ++(*ebusy_retries);
-        if (attempt == max_retries)
-            break;
-        if (attempt < 4u)
-            sched_yield();
-        else if (attempt < 16u)
-            usleep(100u + phase_us);
-        else if (attempt < 32u)
-            usleep(250u + phase_us);
-        else
-            usleep(500u + phase_us);
-    }
-    errno = EBUSY;
-    return 1;
-}
-
 static void run_shared_file_syncer(int worker, int worker_cpu, const char *path,
                                    int ready_fd, int go_fd,
                                    struct shared_file_race_ctrl *ctrl)
@@ -745,8 +710,14 @@ static void run_shared_file_syncer(int worker, int worker_cpu, const char *path,
 
     uint8_t expected[SHARED_FILE_PAGES];
     memset(expected, PRIMARY_SENTINEL, sizeof(expected));
-    unsigned completed = 0, concurrent = 0, ebusy_retries = 0, exhausted = 0;
+    unsigned completed = 0, concurrent = 0;
 
+    // Linux v7.1 vfs_fsync_range() -> folio_mkclean() synchronizes blocking
+    // writeback protection against concurrent mmap/munmap/faults. Under this
+    // live-MM shared-file workload (peer writers stay live without teardown or
+    // reclaim), peer AddrSpace locking blocks and brief lock-external TLB
+    // shootdowns drain within the kernel's bounded backoff, so every
+    // fdatasync(2) must complete with 0 rather than EBUSY.
     for (unsigned iter = 0; iter < SHARED_FILE_SYNC_ITERS; ++iter) {
         if (atomic_load_explicit(&ctrl->abort_race, memory_order_acquire) != 0)
             break;
@@ -759,15 +730,10 @@ static void run_shared_file_syncer(int worker, int worker_cpu, const char *path,
         }
         int writers_running =
             atomic_load_explicit(&ctrl->writers_active, memory_order_acquire) > 0;
-        int rc = fdatasync_bounded_ebusy(fd, worker,
-                                         SHARED_FILE_MAX_EBUSY_RETRIES,
-                                         &ebusy_retries);
-        if (rc == 0) {
+        if (fdatasync(fd) == 0) {
             ++completed;
             if (writers_running)
                 ++concurrent;
-        } else if (rc > 0) {
-            ++exhausted;
         } else {
             fprintf(stderr,
                     "shared-file syncer %d fdatasync failed iter=%u: errno=%d (%s)\n",
@@ -782,19 +748,13 @@ static void run_shared_file_syncer(int worker, int worker_cpu, const char *path,
                           memory_order_release);
     atomic_store_explicit(&ctrl->sync_stats[sync_idx].concurrent, concurrent,
                           memory_order_release);
-    atomic_store_explicit(&ctrl->sync_stats[sync_idx].ebusy_retries,
-                          ebusy_retries, memory_order_release);
-    atomic_store_explicit(&ctrl->sync_stats[sync_idx].ebusy_exhausted,
-                          exhausted, memory_order_release);
 
     if (exit_code == 0 &&
         atomic_load_explicit(&ctrl->abort_race, memory_order_acquire) == 0) {
-        if (completed < SHARED_FILE_MIN_WORKER_SYNC_COMPLETIONS) {
+        if (completed != SHARED_FILE_SYNC_ITERS) {
             fprintf(stderr,
-                    "shared-file syncer %d insufficient fdatasync progress: completed=%u min=%u ebusy_retries=%u ebusy_exhausted=%u\n",
-                    worker, completed,
-                    (unsigned)SHARED_FILE_MIN_WORKER_SYNC_COMPLETIONS,
-                    ebusy_retries, exhausted);
+                    "shared-file syncer %d incomplete fdatasync run: completed=%u expected=%u\n",
+                    worker, completed, (unsigned)SHARED_FILE_SYNC_ITERS);
             atomic_store_explicit(&ctrl->abort_race, 1, memory_order_release);
             exit_code = 75 + worker;
         } else if (stamp_all_pages(map, 0, 1, worker, 0, expected,
@@ -1190,30 +1150,26 @@ static int run_shared_file_race(const char *label, const cpu_set_t *allowed,
     }
 
     if (!failed) {
-        unsigned completed = 0, concurrent = 0, retries = 0, exhausted = 0;
+        unsigned completed = 0, concurrent = 0;
         for (int i = 0; i < num_syncers; ++i) {
             unsigned c = atomic_load_explicit(&ctrl->sync_stats[i].completed,
                                               memory_order_acquire);
-            if (c < SHARED_FILE_MIN_WORKER_SYNC_COMPLETIONS)
+            if (c != SHARED_FILE_SYNC_ITERS)
                 failed = 1;
             completed += c;
             concurrent += atomic_load_explicit(&ctrl->sync_stats[i].concurrent,
                                                memory_order_acquire);
-            retries += atomic_load_explicit(&ctrl->sync_stats[i].ebusy_retries,
-                                            memory_order_acquire);
-            exhausted += atomic_load_explicit(
-                &ctrl->sync_stats[i].ebusy_exhausted, memory_order_acquire);
         }
-        unsigned min_sync =
-            (unsigned)num_syncers * SHARED_FILE_MIN_SYNC_COMPLETIONS_PER_SYNCER;
-        if (failed || completed < min_sync || concurrent < min_sync) {
+        unsigned expected_syncs =
+            (unsigned)num_syncers * SHARED_FILE_SYNC_ITERS;
+        if (failed || completed != expected_syncs || concurrent == 0) {
             fprintf(stderr,
-                    "%s: insufficient concurrent fdatasync progress (completed=%u concurrent=%u min=%u ebusy_retries=%u ebusy_exhausted=%u)\n",
-                    label, completed, concurrent, min_sync, retries, exhausted);
+                    "%s: unexpected fdatasync progress (completed=%u concurrent=%u expected=%u)\n",
+                    label, completed, concurrent, expected_syncs);
             failed = 1;
         } else {
-            printf("SYNC: %s completed=%u concurrent=%u ebusy_retries=%u ebusy_exhausted=%u\n",
-                   label, completed, concurrent, retries, exhausted);
+            printf("SYNC: %s completed=%u concurrent=%u\n", label, completed,
+                   concurrent);
         }
     }
 
