@@ -102,7 +102,8 @@ ArceOS 的内建运行时模块位于 `os/arceos/modules/`，而分配器、任�
 | `ax-alloc` | `memory/ax-alloc` | 运行时基线 | 全局堆分配与 DMA 相关地址转换 |
 | `ax-task` | `components/ax-task` | 运行时基线；`smp` | OS 无关调度、线程句柄、等待队列、timer/PI/task-work |
 | `ax-driver` | `drivers/ax-driver` | `serial` 基线；`block`、`gpu`、`net`、`input`、`rtc`、`vsock` | 设备探测与驱动初始化 |
-| `ax-fs-ng` | `fs/ax-fs-ng` | `fs`；`ext4fs` / `fatfs` | 文件系统、页缓存与块设备运行时 |
+| `ax-fs-ng` | `fs/ax-fs-ng` | `fs` | 文件访问、页缓存和根卷选择 |
+| `axfs-backends` | `fs/axfs-backends` | `fs`、`ext4fs`、`fatfs` | 内存文件系统以及 `rsext4` 和 `starry-fatfs` 的 VFS 适配 |
 | `axfs-ng-vfs` | `fs/axfs-ng-vfs` | `fs` | VFS 节点、目录项与挂载拓扑 |
 | `ax-net` | `net/ax-net` | `net`；`vsock` | 统一网络栈与 socket 抽象 |
 
@@ -147,10 +148,13 @@ ipi = ["dep:ax-ipi", "ax-hal/ipi"]
 fs = [
   "paging",
   "dep:ax-fs-ng",
+  "dep:ax-block",
   "ax-fs-ng/vfs",
   "dep:axfs-ng-vfs",
+  "axfs-backends/memory",
   "dep:rdif-block",
   "ax-driver/block",
+  "axbacktrace/alloc",
 ]
 net = ["paging", "dep:ax-net", "dep:rd-net", "ax-driver/net"]
 display = ["paging", "dep:ax-gpu", "ax-driver/gpu"]

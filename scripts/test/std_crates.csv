@@ -25,6 +25,7 @@ ax-fs-ng
 ax-io
 axfs-ng-vfs
 rsext4
+starry-fatfs
 ax-sched
 ax-linked-list-r4l
 axpanic

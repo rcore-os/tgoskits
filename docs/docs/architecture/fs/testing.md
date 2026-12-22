@@ -47,6 +47,14 @@ cargo test -p axfs-ng-vfs --features host-test
 
 用 `cargo xtask test --since <base-ref>` 运行受影响的宿主测试。用例配置由 `scripts/test/std_crates.csv` 和 `scripts/axbuild/src/test/std.rs` 提供，包含 `ax-fs-ng` 的启动选择和 `axfs-backends` 的 ext4、VFAT 镜像测试。
 
+### 1.3 FAT 格式
+
+`fs/fatfs/tests/` 直接验证 `starry-fatfs`。读写测试通过 `fs/ax-fs-ng/resources/make_fs.sh --fat` 在各自的临时目录中生成 FAT16 和 FAT32 镜像，检查目录项、长文件名、簇分配和重新挂载后的状态。脚本使用 `dosfstools` 的 `mkfs.vfat` 格式化卷，再用 `mtools` 的 `mcopy` 写入项目共用的样例文件，无需挂载或提权。
+
+`format.rs` 调用 `format_volume()` 动态创建 FAT12、FAT16 和 FAT32 卷，验证格式化后的文件读写。Linux 上的 `fsck.rs` 还会调用 `fsck.vfat -n` 检查写入后的卷。
+
+`axfs-backends` 的测试覆盖 VFS 挂载和块设备写权限。`axbuild` 的 OTA 镜像测试通过 `create_esp_image()` 创建 FAT32 分区，替换试运行镜像后重新打开分区，检查启动文件和状态文件是否保留。
+
 ## 2. 系统行为
 
 格式测试、ArceOS 系统测试和 StarryOS ABI 测试逐步扩大观察范围。`rsext4` 验证磁盘格式，ArceOS 验证公共 API 与真实 rootfs，StarryOS 则验证 Linux fd、namespace 和 syscall 语义。
@@ -167,8 +175,8 @@ rg -n 'TODO|FIXME|旧路径|ax-fs/' docs/docs/architecture/fs
 | path/dentry | `axfs-ng-vfs` tests | Starry path/open/rename cases |
 | mount/namespace | VFS mount tests | Starry unshare/mount/umount/mountinfo |
 | file handle/cache | `ax-fs-ng` cache tests | ArceOS fs + Starry mmap/fsync/truncate |
-| ext4 | `rsext4` + ax-fs-ng ext4 adapter | ext4 rootfs boot/write/sync；必要时 e2fsck |
-| FAT | ax-fs-ng FAT/disk tests | FAT root或附加卷读写/flush |
+| ext4 | `rsext4` 格式测试和 `axfs-backends` 的 ext4 适配测试 | ext4 rootfs boot/write/sync；必要时 e2fsck |
+| FAT | `starry-fatfs` 格式测试和 `axfs-backends` 块设备测试 | FAT root或附加卷读写/flush |
 | volume/root | volume + `root_selector` | 多盘/分区配置启动 |
 | block runtime | hctx/lifecycle/IRQ mock tests | 对应 QEMU/board block driver，多核 I/O + sync |
 | OS capability glue | targeted clippy/build | ArceOS 启动 + 一个上层系统 |
