@@ -2,7 +2,9 @@
 
 #[cfg(all(test, axtest))]
 use alloc::sync::Weak;
-use alloc::{borrow::Cow, boxed::Box, sync::Arc, task::Wake, vec, vec::Vec};
+#[cfg(all(test, not(axtest)))]
+use alloc::vec;
+use alloc::{borrow::Cow, boxed::Box, sync::Arc, task::Wake, vec::Vec};
 #[cfg(all(test, axtest))]
 use core::ptr;
 #[cfg(all(test, axtest))]
