@@ -1983,6 +1983,439 @@ fn failed_event_delivery_requeues_the_claimed_interest_for_test() -> bool {
         && matches!(collect_one_event(&epoll), Ok((1, Some(0x66))))
 }
 
+/// Blocks the first armed readiness poll until the test releases it, so a
+/// concurrent scan can be paused inside a specific window.
+#[cfg(all(test, not(axtest)))]
+struct PollGate {
+    state: std::sync::Mutex<PollGateState>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(all(test, not(axtest)))]
+struct PollGateState {
+    armed: bool,
+    entered: bool,
+    released: bool,
+}
+
+#[cfg(all(test, not(axtest)))]
+impl PollGate {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(PollGateState {
+                armed: false,
+                entered: false,
+                released: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn arm(&self) {
+        let mut state = self.state.lock().expect("poll gate poisoned");
+        state.armed = true;
+        state.entered = false;
+        state.released = false;
+    }
+
+    fn maybe_block(&self) {
+        let mut state = self.state.lock().expect("poll gate poisoned");
+        if !state.armed {
+            return;
+        }
+        state.armed = false;
+        state.entered = true;
+        self.cv.notify_all();
+        while !state.released {
+            state = self.cv.wait(state).expect("poll gate poisoned");
+        }
+    }
+
+    fn wait_entered(&self) {
+        let mut state = self.state.lock().expect("poll gate poisoned");
+        while !state.entered {
+            state = self.cv.wait(state).expect("poll gate poisoned");
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().expect("poll gate poisoned");
+        state.released = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Readiness mock that records concurrent polls and can pause one poll.
+#[cfg(all(test, not(axtest)))]
+struct GatedReadyFile {
+    ready: AtomicBool,
+    active_polls: AtomicUsize,
+    max_concurrent_polls: AtomicUsize,
+    gate: PollGate,
+    poll_waiters: PollSet,
+}
+
+#[cfg(all(test, not(axtest)))]
+impl GatedReadyFile {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ready: AtomicBool::new(false),
+            active_polls: AtomicUsize::new(0),
+            max_concurrent_polls: AtomicUsize::new(0),
+            gate: PollGate::new(),
+            poll_waiters: PollSet::new(),
+        })
+    }
+
+    fn make_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+        unsafe { self.poll_waiters.wake(IoEvents::IN) };
+    }
+
+    fn make_stale(&self) {
+        self.ready.store(false, Ordering::Release);
+    }
+
+    fn notify(&self) {
+        unsafe { self.poll_waiters.wake(IoEvents::IN) };
+    }
+
+    fn arm_next_poll(&self) {
+        self.gate.arm();
+    }
+
+    fn wait_poll_entered(&self) {
+        self.gate.wait_entered();
+    }
+
+    fn release_poll(&self) {
+        self.gate.release();
+    }
+
+    fn max_concurrent_polls(&self) -> usize {
+        self.max_concurrent_polls.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+impl FileLike for GatedReadyFile {
+    fn validate_write_access(&self) -> crate::StarryResult {
+        Err(StarryError::InvalidInput)
+    }
+
+    fn path(&self) -> Cow<'_, str> {
+        "axtest:[epoll-gated-ready-file]".into()
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+impl Pollable for GatedReadyFile {
+    fn poll(&self) -> IoEvents {
+        let active = self.active_polls.fetch_add(1, Ordering::AcqRel) + 1;
+        self.max_concurrent_polls.fetch_max(active, Ordering::AcqRel);
+        self.gate.maybe_block();
+        self.active_polls.fetch_sub(1, Ordering::AcqRel);
+        if self.ready.load(Ordering::Acquire) {
+            IoEvents::IN
+        } else {
+            IoEvents::empty()
+        }
+    }
+
+    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
+        unsafe { sink.register_shared(&self.poll_waiters, events) };
+    }
+}
+
+/// One-shot gate held by a delivery closure until the test releases it.
+#[cfg(all(test, not(axtest)))]
+struct CopyGate {
+    state: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(all(test, not(axtest)))]
+impl CopyGate {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(false),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut state = self.state.lock().expect("copy gate poisoned");
+        while !*state {
+            state = self.cv.wait(state).expect("copy gate poisoned");
+        }
+    }
+
+    fn open(&self) {
+        let mut state = self.state.lock().expect("copy gate poisoned");
+        *state = true;
+        self.cv.notify_all();
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+fn dual_query_waits_for_inflight_candidate_for_test() -> bool {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let epoll = Arc::new(Epoll::new());
+    let target = GatedReadyFile::new();
+    target.make_ready();
+    let target_file: Arc<dyn FileLike> = target.clone();
+    if epoll
+        .add_file_for_test(1, target_file, 0x71, EpollFlags::empty())
+        .is_err()
+    {
+        return false;
+    }
+    target.arm_next_poll();
+    let epoll_a = Arc::clone(&epoll);
+    let a = std::thread::spawn(move || epoll_a.inner.has_ready_events());
+    target.wait_poll_entered();
+
+    let epoll_b = Arc::clone(&epoll);
+    let (sender, receiver) = mpsc::channel();
+    let b = std::thread::spawn(move || {
+        let _ = sender.send(epoll_b.inner.has_ready_events());
+    });
+    // A second query must wait for A's scan ownership instead of observing an
+    // empty queue while A holds the only candidate in flight.
+    let early = receiver.recv_timeout(Duration::from_millis(100));
+    target.release_poll();
+    let a_result = a.join().unwrap_or(false);
+    let b_result = match early {
+        Ok(result) => Some(result),
+        Err(_) => receiver.recv_timeout(Duration::from_secs(10)).ok(),
+    };
+    let b_joined = b.join().is_ok();
+    early.is_err()
+        && a_result
+        && b_joined
+        && b_result == Some(true)
+        && target.max_concurrent_polls() <= 1
+}
+
+#[cfg(all(test, not(axtest)))]
+fn query_waits_for_delivery_inflight_candidate_for_test() -> bool {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let epoll = Arc::new(Epoll::new());
+    let target = GatedReadyFile::new();
+    target.make_ready();
+    let target_file: Arc<dyn FileLike> = target.clone();
+    if epoll
+        .add_file_for_test(1, target_file, 0x72, EpollFlags::empty())
+        .is_err()
+    {
+        return false;
+    }
+    let copy_gate = Arc::new(CopyGate::new());
+    let (entered_sender, entered_receiver) = mpsc::channel();
+    let epoll_delivery = Arc::clone(&epoll);
+    let gate = Arc::clone(&copy_gate);
+    let delivery = std::thread::spawn(move || {
+        let mut delivered = None;
+        let result = epoll_delivery.poll_events_with(1, |_index, event| {
+            let _ = entered_sender.send(());
+            gate.wait();
+            delivered = Some(event.data);
+            Ok(())
+        });
+        (result, delivered)
+    });
+    if entered_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .is_err()
+    {
+        copy_gate.open();
+        let _ = delivery.join();
+        return false;
+    }
+
+    let epoll_query = Arc::clone(&epoll);
+    let (sender, receiver) = mpsc::channel();
+    let query = std::thread::spawn(move || {
+        let _ = sender.send(epoll_query.inner.has_ready_events());
+    });
+    // The delivery owns the candidate while it is in the user-copy window; a
+    // concurrent query must wait instead of observing a false empty queue.
+    let early = receiver.recv_timeout(Duration::from_millis(100));
+    copy_gate.open();
+    let delivery_ok = matches!(delivery.join(), Ok((Ok(1), Some(0x72))));
+    let query_result = match early {
+        Ok(result) => Some(result),
+        Err(_) => receiver.recv_timeout(Duration::from_secs(10)).ok(),
+    };
+    let query_joined = query.join().is_ok();
+    // The level-triggered candidate is re-linked behind the unvisited entries,
+    // so the query sees its real readiness once the scan guard is released.
+    early.is_err()
+        && delivery_ok
+        && query_joined
+        && query_result == Some(true)
+        && target.max_concurrent_polls() <= 1
+}
+
+#[cfg(all(test, not(axtest)))]
+fn callback_during_claimed_scan_keeps_tail_candidate_for_test() -> bool {
+    let epoll = Arc::new(Epoll::new());
+    let target = GatedReadyFile::new();
+    target.make_ready();
+    let target_file: Arc<dyn FileLike> = target.clone();
+    if epoll
+        .add_file_for_test(1, target_file, 0x76, EpollFlags::empty())
+        .is_err()
+    {
+        return false;
+    }
+    // The add recheck queued the interest with an armed lease. Turning the
+    // file stale keeps that candidate, and arming the gate pauses the next
+    // readiness check while the scan owns it.
+    target.make_stale();
+    target.arm_next_poll();
+    let epoll_scan = Arc::clone(&epoll);
+    let scan = std::thread::spawn(move || epoll_scan.inner.has_ready_events());
+    target.wait_poll_entered();
+    // A notification lands while the candidate is claimed: it must merge into
+    // the ownership state instead of being dropped or duplicating the entry.
+    target.notify();
+    target.release_poll();
+    let scanned = scan.join().unwrap_or(true);
+    let merged = epoll.ready_queue_probe_for_test(1) == (1, true);
+    // The merged notification stays a candidate; the next query observes real
+    // readiness instead of a permanently lost wakeup.
+    target.make_ready();
+    !scanned && merged && epoll.inner.has_ready_events()
+}
+
+#[cfg(all(test, not(axtest)))]
+fn query_after_edge_delivery_reports_no_stale_readiness_for_test() -> bool {
+    let epoll = Epoll::new();
+    let target = GatedReadyFile::new();
+    let target_file: Arc<dyn FileLike> = target.clone();
+    if epoll
+        .add_file_for_test(1, target_file, 0x73, EpollFlags::EDGE_TRIGGER)
+        .is_err()
+    {
+        return false;
+    }
+    target.make_ready();
+    let delivered = matches!(collect_one_event(&epoll), Ok((1, Some(0x73))));
+    // The edge was consumed and no new notification arrived, so the still
+    // readable file must not be reported by a query.
+    let not_ready = !epoll.inner.has_ready_events();
+    target.make_ready();
+    delivered && not_ready && matches!(collect_one_event(&epoll), Ok((1, Some(0x73))))
+}
+
+#[cfg(all(test, not(axtest)))]
+fn oneshot_delivery_disables_until_mod_rearms_for_test() -> bool {
+    let epoll = Epoll::new();
+    let target = GatedReadyFile::new();
+    target.make_ready();
+    let target_file: Arc<dyn FileLike> = target.clone();
+    if epoll
+        .add_file_for_test(1, target_file.clone(), 0x74, EpollFlags::ONESHOT)
+        .is_err()
+    {
+        return false;
+    }
+    // The add recheck queued the ready interest; delivering it fires the shot.
+    let delivered = matches!(collect_one_event(&epoll), Ok((1, Some(0x74))));
+    let disabled_query = !epoll.inner.has_ready_events();
+    let empty_queue = epoll.ready_queue_probe_for_test(1) == (0, false);
+    // A still-readable file stays silent until MOD re-arms and rechecks it.
+    let silent_again = matches!(
+        collect_one_event(&epoll).err(),
+        Some(StarryError::WouldBlock)
+    );
+    let rearmed = epoll
+        .modify_file_for_test(1, &target_file, 0x75, EpollFlags::ONESHOT)
+        .is_ok();
+    let redelivered = matches!(collect_one_event(&epoll), Ok((1, Some(0x75))));
+    delivered && disabled_query && empty_queue && silent_again && rearmed && redelivered
+}
+
+#[cfg(all(test, not(axtest)))]
+fn failed_event_copy_restores_candidate_at_front_for_test() -> bool {
+    let epoll = Epoll::new();
+    let first = FlappingReadyFile::new();
+    let second = FlappingReadyFile::new();
+    first.make_ready();
+    second.make_ready();
+    let first_file: Arc<dyn FileLike> = first.clone();
+    let second_file: Arc<dyn FileLike> = second.clone();
+    if epoll
+        .add_file_for_test(1, first_file, 0x81, EpollFlags::empty())
+        .is_err()
+        || epoll
+            .add_file_for_test(2, second_file, 0x82, EpollFlags::empty())
+            .is_err()
+    {
+        return false;
+    }
+    let mut delivered = None;
+    let mut calls = 0usize;
+    let result = epoll.poll_events_with(2, |_index, event| {
+        calls += 1;
+        if calls == 1 {
+            delivered = Some(event.data);
+            Ok(())
+        } else {
+            Err(StarryError::NoMemory)
+        }
+    });
+    // One event was already recorded, so the wait reports it; the failed
+    // candidate is restored at the front while the delivered LT one sits
+    // behind it, so the next wait visits the failed candidate first.
+    matches!(result, Ok(1))
+        && delivered == Some(0x81)
+        && matches!(collect_one_event(&epoll), Ok((1, Some(0x82))))
+        && matches!(collect_one_event(&epoll), Ok((1, Some(0x81))))
+}
+
+#[cfg(all(test, not(axtest)))]
+fn modify_and_delete_replace_queued_candidate_identity_for_test() -> bool {
+    let epoll = Epoll::new();
+    let target = FlappingReadyFile::new();
+    target.make_ready();
+    let target_file: Arc<dyn FileLike> = target.clone();
+    if epoll
+        .add_file_for_test(1, target_file.clone(), 0x91, EpollFlags::empty())
+        .is_err()
+    {
+        return false;
+    }
+    // MOD replaces the queued interest once: the old generation never delivers.
+    let modified = epoll
+        .modify_file_for_test(1, &target_file, 0x92, EpollFlags::empty())
+        .is_ok();
+    let after_modify = epoll.ready_queue_probe_for_test(1) == (1, true)
+        && matches!(collect_one_event(&epoll), Ok((1, Some(0x92))));
+    // DEL removes the exact queued candidate and its map entry together.
+    let deleted = epoll.delete_file_for_test(1, &target_file).is_ok();
+    let after_delete =
+        !epoll.inner.has_ready_events() && epoll.ready_queue_probe_for_test(1) == (0, false);
+    // Re-adding the same fd queues the fresh interest and delivers its data.
+    let fresh = FlappingReadyFile::new();
+    fresh.make_ready();
+    let fresh_file: Arc<dyn FileLike> = fresh.clone();
+    let readded = epoll
+        .add_file_for_test(1, fresh_file, 0x93, EpollFlags::empty())
+        .is_ok();
+    modified
+        && after_modify
+        && deleted
+        && after_delete
+        && readded
+        && matches!(collect_one_event(&epoll), Ok((1, Some(0x93))))
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(all(test, axtest))]
@@ -2144,5 +2577,47 @@ mod tests {
     #[test]
     fn failed_event_delivery_requeues_the_claimed_interest() {
         assert!(super::failed_event_delivery_requeues_the_claimed_interest_for_test());
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    #[test]
+    fn dual_query_waits_for_inflight_candidate() {
+        assert!(super::dual_query_waits_for_inflight_candidate_for_test());
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    #[test]
+    fn query_waits_for_delivery_inflight_candidate() {
+        assert!(super::query_waits_for_delivery_inflight_candidate_for_test());
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    #[test]
+    fn callback_during_claimed_scan_keeps_tail_candidate() {
+        assert!(super::callback_during_claimed_scan_keeps_tail_candidate_for_test());
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    #[test]
+    fn query_after_edge_delivery_reports_no_stale_readiness() {
+        assert!(super::query_after_edge_delivery_reports_no_stale_readiness_for_test());
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    #[test]
+    fn oneshot_delivery_disables_until_mod_rearms() {
+        assert!(super::oneshot_delivery_disables_until_mod_rearms_for_test());
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    #[test]
+    fn failed_event_copy_restores_candidate_at_front() {
+        assert!(super::failed_event_copy_restores_candidate_at_front_for_test());
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    #[test]
+    fn modify_and_delete_replace_queued_candidate_identity() {
+        assert!(super::modify_and_delete_replace_queued_candidate_identity_for_test());
     }
 }

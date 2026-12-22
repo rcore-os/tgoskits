@@ -4,6 +4,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/epoll.h>
+#include <sys/select.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -59,6 +61,15 @@ int main(void)
     CHECK((pfd.revents & POLLIN) == 0, "poll(ep2) revents has no stale POLLIN");
     CHECK_RET(er, 0, "epoll_wait(ep1) reports no stale readiness after drain");
 
+    /* select() on the epoll descriptor uses the same revalidated readiness. */
+    fd_set readfds;
+    FD_ZERO(&readfds);
+    FD_SET(ep2, &readfds);
+    struct timeval zero_tv = { 0, 0 };
+    int sr = select(ep2 + 1, &readfds, NULL, NULL, &zero_tv);
+    CHECK_RET(sr, 0, "select(ep2) reports no stale readiness after drain");
+    CHECK(FD_ISSET(ep2, &readfds) == 0, "select(ep2) read set has no stale descriptor");
+
     /* A later write must still wake a nested epoll_wait despite the stale recheck. */
     pid_t pid = write_later(p[1], "y");
     CHECK(pid >= 0, "fork writer for nested epoll_wait");
@@ -81,6 +92,84 @@ int main(void)
         CHECK((blocking.revents & POLLIN) != 0, "blocking poll(ep2) reports POLLIN");
     }
     waitpid(pid, NULL, 0);
+
+    /* Edge-triggered inner epoll: the nested edge is delivered once per write
+     * and the outer wait must not repeat it while the file stays readable. */
+    int ep_et = epoll_create1(0);
+    int ep_outer_et = epoll_create1(0);
+    CHECK(ep_et >= 0, "epoll_create1 edge inner");
+    CHECK(ep_outer_et >= 0, "epoll_create1 edge outer");
+    struct epoll_event ev_et_pipe = { .events = EPOLLIN | EPOLLET, .data.u64 = 3 };
+    struct epoll_event ev_outer_et = { .events = EPOLLIN, .data.u64 = 4 };
+    CHECK_RET(epoll_ctl(ep_et, EPOLL_CTL_ADD, p[0], &ev_et_pipe), 0,
+              "add the pipe to the edge inner epoll");
+    CHECK_RET(epoll_ctl(ep_outer_et, EPOLL_CTL_ADD, ep_et, &ev_outer_et), 0,
+              "add the edge inner epoll to its outer epoll");
+    CHECK_RET(write(p[1], "e", 1), 1, "write for the edge inner epoll");
+    CHECK_RET(epoll_wait(ep_outer_et, out, 4, 0), 1,
+              "edge nested epoll_wait reports the first readiness");
+    CHECK_RET(read(p[0], &c, 1), 1, "drain the edge pipe");
+    struct pollfd et_pfd = { .fd = ep_et, .events = POLLIN, .revents = 0 };
+    CHECK_RET(poll(&et_pfd, 1, 0), 0, "edge inner epoll reports no stale readiness after drain");
+    CHECK_RET(epoll_wait(ep_outer_et, out, 4, 0), 0,
+              "edge outer epoll_wait does not repeat the consumed edge");
+    pid_t et_pid = write_later(p[1], "f");
+    CHECK(et_pid >= 0, "fork writer for the edge outer epoll");
+    CHECK_RET(epoll_wait(ep_outer_et, out, 4, 5000), 1,
+              "edge outer epoll_wait is woken by the next write");
+    waitpid(et_pid, NULL, 0);
+    CHECK_RET(read(p[0], &c, 1), 1, "drain the second edge pipe write");
+
+    /* One-shot inner epoll: the query does not consume the shot, the inner
+     * wait does, and MOD re-arms it for the outer epoll. */
+    int ep_os = epoll_create1(0);
+    int ep_outer_os = epoll_create1(0);
+    CHECK(ep_os >= 0, "epoll_create1 one-shot inner");
+    CHECK(ep_outer_os >= 0, "epoll_create1 one-shot outer");
+    struct epoll_event ev_os_pipe = { .events = EPOLLIN | EPOLLONESHOT, .data.u64 = 5 };
+    struct epoll_event ev_outer_os = { .events = EPOLLIN, .data.u64 = 6 };
+    CHECK_RET(epoll_ctl(ep_os, EPOLL_CTL_ADD, p[0], &ev_os_pipe), 0,
+              "add the pipe to the one-shot inner epoll");
+    CHECK_RET(epoll_ctl(ep_outer_os, EPOLL_CTL_ADD, ep_os, &ev_outer_os), 0,
+              "add the one-shot inner epoll to its outer epoll");
+    CHECK_RET(write(p[1], "o", 1), 1, "write for the one-shot inner epoll");
+    CHECK_RET(epoll_wait(ep_outer_os, out, 4, 0), 1,
+              "one-shot nested epoll_wait reports the armed readiness");
+    CHECK_RET(epoll_wait(ep_os, out, 4, 0), 1, "the one-shot inner epoll delivers its event");
+    struct pollfd os_pfd = { .fd = ep_os, .events = POLLIN, .revents = 0 };
+    CHECK_RET(poll(&os_pfd, 1, 0), 0, "the fired one-shot inner epoll reports no readiness");
+    CHECK_RET(epoll_ctl(ep_os, EPOLL_CTL_MOD, p[0], &ev_os_pipe), 0,
+              "re-arm the one-shot inner interest");
+    CHECK_RET(epoll_wait(ep_outer_os, out, 4, 0), 1,
+              "the outer epoll sees the re-armed one-shot readiness");
+    CHECK_RET(read(p[0], &c, 1), 1, "drain the one-shot pipe");
+    close(ep_outer_os);
+    close(ep_os);
+    close(ep_outer_et);
+    close(ep_et);
+
+    /* EOF readiness forwards EPOLLHUP even without an EPOLLHUP subscription,
+     * and never synthesizes EPOLLIN alongside it. */
+    int p_hup[2];
+    CHECK_RET(pipe2(p_hup, O_NONBLOCK), 0, "pipe2 for the HUP case");
+    int ep_hup = epoll_create1(0);
+    CHECK(ep_hup >= 0, "epoll_create1 for the HUP case");
+    struct epoll_event ev_hup = { .events = EPOLLIN, .data.u64 = 7 };
+    CHECK_RET(epoll_ctl(ep_hup, EPOLL_CTL_ADD, p_hup[0], &ev_hup), 0,
+              "add the HUP pipe to its epoll");
+    close(p_hup[1]);
+    struct epoll_event hup_out[4];
+    int hup_n = epoll_wait(ep_hup, hup_out, 4, 0);
+    CHECK_RET(hup_n, 1, "a closed write end yields one hang-up event");
+    CHECK(hup_n == 1 && (hup_out[0].events & EPOLLHUP) != 0,
+          "the event forwards EPOLLHUP without an EPOLLHUP subscription");
+    CHECK(hup_n == 1 && (hup_out[0].events & EPOLLIN) == 0,
+          "HUP does not synthesize EPOLLIN");
+    struct pollfd hup_pfd = { .fd = ep_hup, .events = POLLIN, .revents = 0 };
+    CHECK_RET(poll(&hup_pfd, 1, 0), 1, "poll(ep_hup) reports the hang-up candidate");
+    CHECK((hup_pfd.revents & POLLIN) != 0, "poll(ep_hup) reports the epoll as readable");
+    close(ep_hup);
+    close(p_hup[0]);
 
     close(ep1);
     close(ep2);

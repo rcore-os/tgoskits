@@ -1562,6 +1562,24 @@ impl Epoll {
         )
     }
 
+    #[cfg(test)]
+    pub(super) fn modify_file_for_test(
+        &self,
+        fd: i32,
+        target: &Arc<dyn FileLike>,
+        user_data: u64,
+        flags: EpollFlags,
+    ) -> StarryResult<()> {
+        self.modify_interest(
+            EntryKey::for_test(fd, target),
+            EpollEvent {
+                events: IoEvents::IN,
+                user_data,
+            },
+            flags,
+        )
+    }
+
     #[cfg(all(test, not(axtest)))]
     pub(super) fn flush_ready_waiters_for_test(&self) {
         self.inner.flush_ready_waiters();
@@ -1591,7 +1609,7 @@ impl Epoll {
     }
 
     /// Removes an interest by its synthetic key, mirroring EPOLL_CTL_DEL.
-    #[cfg(all(test, axtest))]
+    #[cfg(test)]
     pub(super) fn delete_file_for_test(
         &self,
         fd: i32,

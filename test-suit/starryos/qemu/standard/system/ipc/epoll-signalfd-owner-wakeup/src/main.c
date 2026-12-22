@@ -87,6 +87,37 @@ int main(void)
     CHECK_RET(syscall(SYS_tgkill, tgid, tid, SIGUSR1), 0, "signal the main thread");
     struct pollfd readable = { .fd = sfd, .events = POLLIN, .revents = 0 };
     CHECK_RET(poll(&readable, 1, 1000), 1, "the signalfd becomes readable");
+
+    /* Another thread polls epfd while the owner's private signal is still
+     * pending: its own view is not ready, but it must not destroy the owner's
+     * candidate. The owner's epoll_wait still receives the queued signal. */
+    int pending_done[2];
+    int pending_release[2];
+    CHECK_RET(pipe(pending_done), 0, "pipe for the pending-state poller status");
+    CHECK_RET(pipe(pending_release), 0, "pipe for the pending-state poller release");
+    struct poll_once_arg pending_arg = {
+        .epfd = epfd,
+        .result = -1,
+        .done_wr = pending_done[1],
+        .release_rd = pending_release[0],
+    };
+    pthread_t pending_worker;
+    CHECK_RET(pthread_create(&pending_worker, NULL, poll_once, &pending_arg), 0,
+              "spawn the pending-state poller thread");
+    char pending_status = 0;
+    CHECK_RET(read(pending_done[0], &pending_status, 1), 1,
+              "the pending-state poller finished poll(epfd)");
+    CHECK_RET(pending_arg.result, 0,
+              "poll(epfd) from another thread does not see the owner's private signal");
+    struct epoll_event pending_out[4];
+    int pending_n = epoll_wait(epfd, pending_out, 4, 0);
+    char pending_release_byte = 'r';
+    ssize_t pending_ignored = write(pending_release[1], &pending_release_byte, 1);
+    (void)pending_ignored;
+    CHECK_RET(pthread_join(pending_worker, NULL), 0, "join the pending-state poller thread");
+    CHECK_RET(pending_n, 1, "the owner's epoll_wait still sees the preserved candidate");
+    CHECK(pending_n == 1 && (pending_out[0].events & EPOLLIN) != 0,
+          "the preserved event is EPOLLIN");
     CHECK_RET(drain_signalfd(sfd), 0, "drain the signalfd directly without epoll_wait");
 
     /* Another thread in the same process polls epfd while the queued entry is
@@ -157,6 +188,54 @@ int main(void)
     CHECK_RET(n, 1, "epoll_wait still receives the process-directed signal");
     CHECK(n == 1 && (out[0].events & EPOLLIN) != 0, "the delivered event after fork is EPOLLIN");
     CHECK_RET(drain_signalfd(sfd), 0, "drain the final signal");
+
+    /* Edge-triggered signalfd interest: the owner waiter refreshes the
+     * consumed lease after each notification and receives the next signal. */
+    int et_epfd = epoll_create1(0);
+    CHECK(et_epfd >= 0, "epoll_create1 for the edge signalfd");
+    struct epoll_event et_ev = { .events = EPOLLIN | EPOLLET, .data.u64 = 0x63 };
+    CHECK_RET(epoll_ctl(et_epfd, EPOLL_CTL_ADD, sfd, &et_ev), 0,
+              "add the signalfd as edge-triggered");
+    pthread_t et_signaler;
+    CHECK_RET(pthread_create(&et_signaler, NULL, signal_later, &sigarg), 0,
+              "spawn the edge signaler");
+    int et_n = epoll_wait(et_epfd, out, 4, 2000);
+    CHECK_RET(pthread_join(et_signaler, NULL), 0, "join the edge signaler");
+    CHECK_RET(et_n, 1, "edge-triggered owner epoll_wait receives the signal");
+    CHECK(et_n == 1 && (out[0].events & EPOLLIN) != 0, "the edge delivered event is EPOLLIN");
+    CHECK_RET(drain_signalfd(sfd), 0, "drain the edge signal");
+    pthread_t et_signaler2;
+    CHECK_RET(pthread_create(&et_signaler2, NULL, signal_later, &sigarg), 0,
+              "spawn the second edge signaler");
+    int et_n2 = epoll_wait(et_epfd, out, 4, 2000);
+    CHECK_RET(pthread_join(et_signaler2, NULL), 0, "join the second edge signaler");
+    CHECK_RET(et_n2, 1, "edge-triggered epoll_wait receives the next signal");
+    CHECK(et_n2 == 1 && (out[0].events & EPOLLIN) != 0, "the second edge event is EPOLLIN");
+    CHECK_RET(drain_signalfd(sfd), 0, "drain the second edge signal");
+    close(et_epfd);
+
+    /* The owner waiting through an outer nested epoll also receives the next
+     * thread-directed signal. */
+    int inner = epoll_create1(0);
+    int outer = epoll_create1(0);
+    CHECK(inner >= 0, "nested inner epoll");
+    CHECK(outer >= 0, "nested outer epoll");
+    struct epoll_event inner_ev = { .events = EPOLLIN, .data.u64 = 0x61 };
+    struct epoll_event outer_ev = { .events = EPOLLIN, .data.u64 = 0x62 };
+    CHECK_RET(epoll_ctl(inner, EPOLL_CTL_ADD, sfd, &inner_ev), 0,
+              "add the signalfd to the nested inner epoll");
+    CHECK_RET(epoll_ctl(outer, EPOLL_CTL_ADD, inner, &outer_ev), 0,
+              "add the nested inner epoll to the outer epoll");
+    pthread_t nested_signaler;
+    CHECK_RET(pthread_create(&nested_signaler, NULL, signal_later, &sigarg), 0,
+              "spawn the nested signaler");
+    int nested_n = epoll_wait(outer, out, 4, 2000);
+    CHECK_RET(pthread_join(nested_signaler, NULL), 0, "join the nested signaler");
+    CHECK_RET(nested_n, 1, "nested owner epoll_wait receives the thread-directed signal");
+    CHECK(nested_n == 1 && (out[0].events & EPOLLIN) != 0, "the nested delivered event is EPOLLIN");
+    CHECK_RET(drain_signalfd(sfd), 0, "drain the nested signal");
+    close(outer);
+    close(inner);
 
     close(epfd);
     close(sfd);
