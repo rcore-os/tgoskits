@@ -2,6 +2,7 @@
 
 mod http;
 mod l2;
+mod l3;
 mod mock;
 
 use std::{path::PathBuf, process::ExitCode};
@@ -10,11 +11,13 @@ fn dispatch() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let Some(subcmd) = args.next() else {
         return Err(
-            "usage: qoder-cli-runner l2 [--workdir <dir>] [--qoder-bin <path>]".to_string(),
+            "usage: qoder-cli-runner <l2|l3> [--workdir <dir>] [--qoder-bin <path>]".to_string(),
         );
     };
-    if subcmd != "l2" {
-        return Err(format!("unknown subcommand '{subcmd}'; expected 'l2'"));
+    if !matches!(subcmd.as_str(), "l2" | "l3") {
+        return Err(format!(
+            "unknown subcommand '{subcmd}'; expected 'l2' or 'l3'"
+        ));
     }
 
     let mut workdir = None;
@@ -32,8 +35,13 @@ fn dispatch() -> Result<(), String> {
                     .next()
                     .ok_or_else(|| "--qoder-bin requires an executable path".to_string())?;
             }
-            other => return Err(format!("unknown l2 option: {other}")),
+            other => return Err(format!("unknown {subcmd} option: {other}")),
         }
+    }
+    if subcmd == "l3" {
+        l3::run(workdir, &qoder_bin)?;
+        println!("STARRY_QODER_L3_PASSED");
+        return Ok(());
     }
     let stats = l2::run_l2_checked(workdir, &qoder_bin)?;
     println!(
@@ -47,15 +55,13 @@ fn dispatch() -> Result<(), String> {
         stats.bash_result_verified,
         stats.other_requests
     );
+    println!("STARRY_QODER_L2_PASSED");
     Ok(())
 }
 
 fn main() -> ExitCode {
     match dispatch() {
-        Ok(()) => {
-            println!("STARRY_QODER_L2_PASSED");
-            ExitCode::SUCCESS
-        }
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("qoder-cli-runner error: {err}");
             ExitCode::FAILURE

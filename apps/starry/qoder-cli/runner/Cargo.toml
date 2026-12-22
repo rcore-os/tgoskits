@@ -6,5 +6,7 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+serde_json = "1"
+starry-harness-terminal = { path = "../../harness-suite/terminal" }
 
 [workspace]

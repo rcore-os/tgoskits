@@ -17,10 +17,10 @@ const PROMPT: &str = "Write a C program hello.c in the current directory that pr
                       report the output.";
 
 /// Owns a freshly created `/tmp/qoder-l2-<pid>-<seq>` workdir and removes it on drop.
-struct WorkdirGuard(PathBuf);
+pub(crate) struct WorkdirGuard(PathBuf);
 
 impl WorkdirGuard {
-    fn create(override_root: Option<PathBuf>) -> Result<Self, String> {
+    pub(crate) fn create(override_root: Option<PathBuf>) -> Result<Self, String> {
         let root = match override_root {
             Some(root) => {
                 let abs = if root.is_absolute() {
@@ -65,11 +65,11 @@ impl WorkdirGuard {
         &self.0
     }
 
-    fn home_dir(&self) -> PathBuf {
+    pub(crate) fn home_dir(&self) -> PathBuf {
         self.0.join("home")
     }
 
-    fn work_dir(&self) -> PathBuf {
+    pub(crate) fn work_dir(&self) -> PathBuf {
         self.0.join("work")
     }
 }
@@ -92,24 +92,7 @@ pub fn run_l2_checked(
     let port = server.port();
     let base = format!("http://127.0.0.1:{port}");
 
-    let mut cmd = Command::new(qoder_bin);
-    cmd.current_dir(&work_dir);
-    cmd.env_clear();
-    cmd.env("HOME", guard.home_dir());
-    cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin:/sbin");
-    cmd.env("SHELL", "/bin/sh");
-    cmd.env("TERM", "dumb");
-    cmd.env("LC_ALL", "C");
-    cmd.env("QODER_CONFIG_DIR", guard.home_dir().join(".qoder"));
-    cmd.env("QODER_PERSONAL_ACCESS_TOKEN", PERSONAL_TOKEN);
-    cmd.env("QODER_CONFIG_SERVICE_URL", &base);
-    cmd.env("NO_PROXY", "127.0.0.1,localhost");
-    cmd.env("no_proxy", "127.0.0.1,localhost");
-    let endpoint_map = format!(
-        "center={base},inference={base},fastinference={base},securityinference={base},\
-         openapi={base},websearch={base},base={base}"
-    );
-    cmd.env("QODER_ENDPOINT_MAP", endpoint_map);
+    let mut cmd = mock_command(&guard, qoder_bin, &base, "dumb");
     cmd.args([
         "--model",
         MODEL_KEY,
@@ -162,6 +145,33 @@ pub fn run_l2_checked(
         ));
     }
     Ok(stats)
+}
+
+pub(crate) fn mock_command(
+    guard: &WorkdirGuard,
+    qoder_bin: &str,
+    base: &str,
+    term: &str,
+) -> Command {
+    let mut cmd = Command::new(qoder_bin);
+    cmd.current_dir(guard.work_dir());
+    cmd.env_clear();
+    cmd.env("HOME", guard.home_dir());
+    cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin:/sbin");
+    cmd.env("SHELL", "/bin/sh");
+    cmd.env("TERM", term);
+    cmd.env("LC_ALL", "C");
+    cmd.env("QODER_CONFIG_DIR", guard.home_dir().join(".qoder"));
+    cmd.env("QODER_PERSONAL_ACCESS_TOKEN", PERSONAL_TOKEN);
+    cmd.env("QODER_CONFIG_SERVICE_URL", &base);
+    cmd.env("NO_PROXY", "127.0.0.1,localhost");
+    cmd.env("no_proxy", "127.0.0.1,localhost");
+    let endpoint_map = format!(
+        "center={base},inference={base},fastinference={base},securityinference={base},\
+         openapi={base},websearch={base},base={base}"
+    );
+    cmd.env("QODER_ENDPOINT_MAP", endpoint_map);
+    cmd
 }
 
 fn verify_disk_artifacts(work_dir: &Path) -> Result<(), String> {

@@ -39,6 +39,7 @@ struct ServerState {
     expected_personal_token: String,
     work_dir: PathBuf,
     next_inference_seq: usize,
+    interactive: bool,
     stats: MockStats,
 }
 
@@ -61,6 +62,18 @@ impl MockServer {
         expected_personal_token: impl Into<String>,
         work_dir: PathBuf,
     ) -> Result<Self, String> {
+        Self::start_for(expected_personal_token, work_dir, false)
+    }
+
+    pub fn start_interactive(work_dir: PathBuf) -> Result<Self, String> {
+        Self::start_for(PERSONAL_TOKEN, work_dir, true)
+    }
+
+    fn start_for(
+        expected_personal_token: impl Into<String>,
+        work_dir: PathBuf,
+        interactive: bool,
+    ) -> Result<Self, String> {
         let listener =
             TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind 127.0.0.1:0: {e}"))?;
         let port = listener
@@ -72,6 +85,7 @@ impl MockServer {
             expected_personal_token: expected_personal_token.into(),
             work_dir,
             next_inference_seq: 0,
+            interactive,
             stats: MockStats::default(),
         }));
 
@@ -172,6 +186,11 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
     match req.path.as_str() {
         "/api/v1/jobToken/exchange" => handle_exchange(&mut stream, &state, &req),
         "/api/v1/userinfo" => handle_userinfo(&mut stream, &state, &req),
+        "/api/v1/organizations/qoder-l2-org/tags"
+            if state.lock().is_ok_and(|state| state.interactive) =>
+        {
+            let _ = write_response(&mut stream, 200, "OK", "application/json", r#"{"tags":[]}"#);
+        }
         "/algo/api/v2/model/list" => handle_model_list(&mut stream, &state, &req),
         "/algo/api/v2/service/pro/sse/agent_chat_generation" => {
             handle_inference(&mut stream, &state, &req)
@@ -255,7 +274,17 @@ fn handle_model_list(stream: &mut TcpStream, state: &Arc<Mutex<ServerState>>, re
 }
 
 fn handle_inference(stream: &mut TcpStream, state: &Arc<Mutex<ServerState>>, req: &HttpRequest) {
-    let (seq, work_dir) = match state.lock() {
+    // Interactive startup may generate a title on the lightweight model.
+    if req.header("x-model-key") == Some("lite")
+        && state.lock().is_ok_and(|state| state.interactive)
+    {
+        let chunks = text_chunks("chatcmpl-qoder-l3-title", "Alpine conversation");
+        if let Err(err) = write_sse_stream(stream, &chunks) {
+            record_error(state, format!("title SSE write: {err}"));
+        }
+        return;
+    }
+    let (seq, work_dir, interactive) = match state.lock() {
         Ok(mut guard) => {
             guard.stats.inference_requests += 1;
             if req.method != "POST" {
@@ -269,40 +298,51 @@ fn handle_inference(stream: &mut TcpStream, state: &Arc<Mutex<ServerState>>, req
             }
             let seq = guard.next_inference_seq;
             guard.next_inference_seq += 1;
-            (seq, guard.work_dir.clone())
+            (seq, guard.work_dir.clone(), guard.interactive)
         }
         Err(_) => return,
     };
 
-    let chunks = match seq {
-        0 => write_tool_chunks(&work_dir),
-        1 => {
-            let check = verify_write(&work_dir);
-            let mut guard = match state.lock() {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-            match check {
-                Ok(()) => guard.stats.write_result_verified = true,
-                Err(err) => guard.record_error(err),
+    let chunks = if interactive {
+        match crate::l3::reply(seq) {
+            Ok(text) => text_chunks(&format!("chatcmpl-qoder-l3-{seq}"), text),
+            Err(err) => {
+                record_error(state, err);
+                let _ = write_response(stream, 400, "Bad Request", "application/json", "{}");
+                return;
             }
-            bash_tool_chunks(&work_dir)
         }
-        2 => {
-            let check = verify_bash(&work_dir);
-            let mut guard = match state.lock() {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-            match check {
-                Ok(()) => guard.stats.bash_result_verified = true,
-                Err(err) => guard.record_error(err),
+    } else {
+        match seq {
+            0 => write_tool_chunks(&work_dir),
+            1 => {
+                let check = verify_write(&work_dir);
+                let mut guard = match state.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                match check {
+                    Ok(()) => guard.stats.write_result_verified = true,
+                    Err(err) => guard.record_error(err),
+                }
+                bash_tool_chunks(&work_dir)
             }
-            text_chunks("chatcmpl-qoder-l2-2", EXPECTED_TASK_DONE)
-        }
-        other => {
-            record_error(state, format!("inference: unexpected request #{other}"));
-            text_chunks("chatcmpl-qoder-l2-extra", "QODER_L2_UNEXPECTED_REQUEST")
+            2 => {
+                let check = verify_bash(&work_dir);
+                let mut guard = match state.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                match check {
+                    Ok(()) => guard.stats.bash_result_verified = true,
+                    Err(err) => guard.record_error(err),
+                }
+                text_chunks("chatcmpl-qoder-l2-2", EXPECTED_TASK_DONE)
+            }
+            other => {
+                record_error(state, format!("inference: unexpected request #{other}"));
+                text_chunks("chatcmpl-qoder-l2-extra", "QODER_L2_UNEXPECTED_REQUEST")
+            }
         }
     };
 
