@@ -15,7 +15,7 @@ use linux_drm_uapi::uapi_drm_types::DrmEvent;
 
 use crate::compat::drm::{
     buffer::prime_cache::PrimeCache,
-    runtime::types::{DmaFence, ListHead, Mutex, Spinlock},
+    runtime::types::{DmaFence, ListHead, Mutex, TaskSpinLock},
     session::{auth_types::DrmMaster, device_types::DrmDevice},
     sync::completion::Completion,
 };
@@ -105,7 +105,7 @@ pub struct DrmFile {
     pub was_master: AtomicBool,
     pub is_master: AtomicBool,
     pub master: *mut DrmMaster,
-    pub master_lookup_lock: Spinlock,
+    pub master_lookup_lock: TaskSpinLock,
     pub client_id: u64,
     pub magic: u32,
     pub lhead: ListHead,
@@ -128,6 +128,14 @@ pub struct DrmFile {
 /// A file owns its bounded, printable client label. Zero bytes represent
 /// the empty suffix, including the initial all-zero file state.
 pub struct ClientName(spin::Mutex<[u8; Self::CAPACITY]>);
+
+impl Drop for DrmFile {
+    fn drop(&mut self) {
+        // SAFETY: Every DrmFile is constructed with Default; final Rust
+        // ownership excludes lookup guards and future file operations.
+        unsafe { self.master_lookup_lock.destroy() };
+    }
+}
 
 impl Default for ClientName {
     fn default() -> Self {

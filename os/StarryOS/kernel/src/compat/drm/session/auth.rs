@@ -14,7 +14,6 @@ use crate::compat::drm::{
         assert::warn_on,
         config::{EBUSY, EINVAL, ENOMEM},
         list::init_list_head,
-        locks::{spin_lock_raw, spin_unlock_raw},
         memory::{kref_init, kref_put},
         mutex::{mutex_lock, mutex_unlock},
         types::Kref,
@@ -207,9 +206,10 @@ unsafe fn drm_new_set_master(dev: *mut DrmDevice, fpriv: *mut DrmFile) -> i32 {
             return -ENOMEM;
         }
         forget_magic(fpriv);
-        spin_lock_raw(core::ptr::addr_of_mut!((*fpriv).master_lookup_lock));
+        let lock_ref_1 = &(*fpriv).master_lookup_lock;
+        let lock_guard_1 = lock_ref_1.lock();
         (*fpriv).master = new_master;
-        spin_unlock_raw(core::ptr::addr_of_mut!((*fpriv).master_lookup_lock));
+        drop(lock_guard_1);
 
         (*fpriv)
             .is_master
@@ -288,9 +288,10 @@ pub(crate) unsafe fn drm_master_open(file_priv: *mut DrmFile) -> i32 {
             if (*dev).master.is_null() {
                 return drm_new_set_master(dev, file_priv);
             }
-            spin_lock_raw(&raw mut (*file_priv).master_lookup_lock);
+            let lock_ref_2 = &(*file_priv).master_lookup_lock;
+            let lock_guard_2 = lock_ref_2.lock();
             (*file_priv).master = drm_master_get((*dev).master);
-            spin_unlock_raw(&raw mut (*file_priv).master_lookup_lock);
+            drop(lock_guard_2);
             0
         })
     }
@@ -355,13 +356,14 @@ pub unsafe extern "C" fn drm_file_get_master(file_priv: *mut DrmFile) -> *mut Dr
     // SAFETY: `file_priv` is non-null. `master_lookup_lock` protects reading `(*file_priv).master`
     // and taking a reference via `drm_master_get`.
     unsafe {
-        spin_lock_raw(core::ptr::addr_of_mut!((*file_priv).master_lookup_lock));
+        let lock_ref_3 = &(*file_priv).master_lookup_lock;
+        let lock_guard_3 = lock_ref_3.lock();
         let master = if !(*file_priv).master.is_null() {
             drm_master_get((*file_priv).master)
         } else {
             core::ptr::null_mut()
         };
-        spin_unlock_raw(core::ptr::addr_of_mut!((*file_priv).master_lookup_lock));
+        drop(lock_guard_3);
         master
     }
 }

@@ -52,10 +52,6 @@ use crate::compat::drm::{
         assert::warn_on,
         config::{EBUSY, EINTR, EINVAL, ENOMEM, EOPNOTSUPP, GFP_KERNEL},
         list::{list_add_tail, list_del, list_empty},
-        locks::{
-            spin_lock_irq, spin_lock_irqsave_raw, spin_lock_raw, spin_unlock_irq,
-            spin_unlock_irqrestore_raw, spin_unlock_raw,
-        },
         types::{AtomicT, AtomicT64, ListHead, Seqlock},
     },
     session::{
@@ -177,34 +173,6 @@ unsafe fn atomic64_add(i: i64, v: *mut AtomicT64) {
     }
 }
 
-// upstream: include/linux/seqlock.h write_seqlock()
-/// # Safety
-///
-/// `sl` must be a valid, aligned pointer to an initialized `Seqlock`.
-unsafe fn write_seqlock(sl: *mut Seqlock) {
-    // SAFETY: `sl` points to an initialized seqlock; `spin_lock_raw` locks the spinlock,
-    // and the sequence counter is atomically incremented to odd to signal writing state.
-    unsafe {
-        spin_lock_raw(core::ptr::addr_of_mut!((*sl).lock));
-        let seq = &*(core::ptr::addr_of!((*sl).seqcount.sequence) as *const AtomicU32);
-        seq.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-// upstream: include/linux/seqlock.h write_sequnlock()
-/// # Safety
-///
-/// `sl` must be a valid, aligned pointer to an initialized `Seqlock` currently held by `write_seqlock`.
-unsafe fn write_sequnlock(sl: *mut Seqlock) {
-    // SAFETY: `sl` was locked by this thread via `write_seqlock`; sequence counter is incremented
-    // to even to signal stable state, and `spin_unlock_raw` releases the spinlock.
-    unsafe {
-        let seq = &*(core::ptr::addr_of!((*sl).seqcount.sequence) as *const AtomicU32);
-        seq.fetch_add(1, Ordering::SeqCst);
-        spin_unlock_raw(core::ptr::addr_of_mut!((*sl).lock));
-    }
-}
-
 // upstream: include/linux/seqlock.h read_seqbegin()
 /// # Safety
 ///
@@ -261,13 +229,18 @@ unsafe fn store_vblank(
         // assert_spin_locked(&dev->vblank_time_lock)
         (*vblank).last = last;
 
-        write_seqlock(core::ptr::addr_of_mut!((*vblank).seqlock));
+        let writer_lock = &(*vblank).seqlock.lock;
+        let writer = writer_lock.lock();
+        let sequence =
+            &*(core::ptr::addr_of!((*vblank).seqlock.seqcount.sequence) as *const AtomicU32);
+        sequence.fetch_add(1, Ordering::SeqCst);
         (*vblank).time = t_vblank;
         atomic64_add(
             vblank_count_inc as i64,
             core::ptr::addr_of_mut!((*vblank).count),
         );
-        write_sequnlock(core::ptr::addr_of_mut!((*vblank).seqlock));
+        sequence.fetch_add(1, Ordering::SeqCst);
+        drop(writer);
     }
 }
 
@@ -367,7 +340,9 @@ unsafe fn drm_reset_vblank_timestamp(dev: *mut DrmDevice, pipe: u32) {
         let mut cur_vblank: u32 = 0;
         let mut t_vblank: i64 = 0;
 
-        spin_lock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
+        let lock_ref_2 = &(*dev).vblank_time_lock;
+
+        let lock_guard_2 = lock_ref_2.lock_irqsave();
 
         // sample the current counter to avoid random jumps when
         // drm_vblank_enable() applies the diff
@@ -384,7 +359,7 @@ unsafe fn drm_reset_vblank_timestamp(dev: *mut DrmDevice, pipe: u32) {
         // and after a modeset
         store_vblank(dev, pipe, 1, t_vblank, cur_vblank);
 
-        spin_unlock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
+        drop(lock_guard_2);
     }
 }
 
@@ -503,11 +478,12 @@ pub unsafe extern "C" fn drm_crtc_accurate_vblank_count(crtc: *mut DrmCrtc) -> u
 
         // drm_WARN_ONCE(dev, drm_debug_enabled(DRM_UT_VBL) && !crtc->funcs->get_vblank_timestamp, ...)
 
-        let mut flags: core::ffi::c_ulong = 0;
-        spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock), &mut flags);
+        let lock_ref_3 = &(*dev).vblank_time_lock;
+
+        let lock_guard_3 = lock_ref_3.lock_irqsave();
         drm_update_vblank_count(dev, pipe, false);
         let vblank = drm_vblank_count(dev, pipe);
-        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock), flags);
+        drop(lock_guard_3);
         vblank
     }
 }
@@ -679,15 +655,12 @@ pub unsafe extern "C" fn drm_vblank_disable_and_save(dev: *mut DrmDevice, pipe: 
     // if enabled, count is updated and hardware vblank disabled via `__disable_vblank`.
     unsafe {
         let vblank = drm_vblank_crtc(dev, pipe);
-        let mut irqflags: core::ffi::c_ulong = 0;
 
         // Prevent vblank irq processing while disabling vblank irqs, so no updates
         // of timestamps or count can happen after we've disabled. Needed to prevent
         // races in case of delayed irq's.
-        spin_lock_irqsave_raw(
-            core::ptr::addr_of_mut!((*dev).vblank_time_lock),
-            &mut irqflags,
-        );
+        let lock_ref_4 = &(*dev).vblank_time_lock;
+        let lock_guard_4 = lock_ref_4.lock_irqsave();
 
         // Update vblank count and disable vblank interrupts only if the interrupts
         // were enabled. This avoids calling the ->disable_vblank() operation in
@@ -702,7 +675,7 @@ pub unsafe extern "C" fn drm_vblank_disable_and_save(dev: *mut DrmDevice, pipe: 
             (*vblank).enabled.store(false, Ordering::Release);
         }
 
-        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock), irqflags);
+        drop(lock_guard_4);
     }
 }
 
@@ -719,16 +692,17 @@ unsafe fn vblank_disable_fn(t: *mut Timer) -> bool {
         let vblank = vblank_from_timer(t);
         let dev = (*vblank).dev;
         let pipe = (*vblank).pipe;
-        let mut irqflags: core::ffi::c_ulong = 0;
 
-        spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*dev).vbl_lock), &mut irqflags);
+        let lock_ref_5 = &(*dev).vbl_lock;
+
+        let lock_guard_5 = lock_ref_5.lock_irqsave();
         if atomic_read(core::ptr::addr_of!((*vblank).refcount)) == 0
             && (*vblank).enabled.load(Ordering::Acquire)
         {
             // drm_dbg_core(dev, "disabling vblank on crtc %u\n", pipe): dropped
             drm_vblank_disable_and_save(dev, pipe);
         }
-        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).vbl_lock), irqflags);
+        drop(lock_guard_5);
     }
     false
 }
@@ -803,9 +777,6 @@ pub unsafe extern "C" fn drm_vblank_init(dev: *mut DrmDevice, num_crtcs: u32) ->
     // SAFETY: `dev` is valid. `vbl_lock` and `vblank_time_lock` are initialized. Memory for `num_crtcs`
     // `DrmVblankCrtc` structs is allocated via `drmm_kzalloc` and initialized before registering the release action.
     unsafe {
-        spin_lock_init_ptr(core::ptr::addr_of_mut!((*dev).vbl_lock));
-        spin_lock_init_ptr(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
-
         // drmm_kcalloc(dev, num_crtcs, sizeof(*dev->vblank), GFP_KERNEL)
         let bytes = match (num_crtcs as usize).checked_mul(size_of::<DrmVblankCrtc>()) {
             Some(b) => b,
@@ -832,7 +803,8 @@ pub unsafe extern "C" fn drm_vblank_init(dev: *mut DrmDevice, num_crtcs: u32) ->
                 (*vblank).irq_worker_active.store(false, Ordering::Release);
                 return error;
             }
-            spin_lock_init_ptr(core::ptr::addr_of_mut!((*vblank).seqlock.lock));
+            core::ptr::addr_of_mut!((*vblank).seqlock.lock)
+                .write(crate::compat::drm::runtime::types::RawLock::new());
             (*vblank).seqlock.seqcount.sequence = 0;
 
             let ret = crate::compat::drm::session::managed::drmm_add_action_or_reset(
@@ -846,16 +818,6 @@ pub unsafe extern "C" fn drm_vblank_init(dev: *mut DrmDevice, num_crtcs: u32) ->
         }
         0
     }
-}
-
-// upstream: include/linux/spinlock.h spin_lock_init() on a raw lock
-/// # Safety
-///
-/// `lock` must be a valid, aligned pointer to uninitialized or reusable `Spinlock` memory.
-#[inline]
-unsafe fn spin_lock_init_ptr(lock: *mut crate::compat::drm::runtime::types::Spinlock) {
-    // SAFETY: `lock` points to allocated spinlock storage initialized via `crate::compat::drm::runtime::locks::spin_lock_init`.
-    unsafe { crate::compat::drm::runtime::locks::spin_lock_init(&mut *lock) }
 }
 
 /// True when the device has vblank-capable CRTCs.
@@ -1141,7 +1103,8 @@ unsafe fn drm_vblank_enable(dev: *mut DrmDevice, pipe: u32) -> i32 {
         let mut ret: i32 = 0;
 
         // assert_spin_locked(&dev->vbl_lock)
-        spin_lock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
+        let lock_ref_6 = &(*dev).vblank_time_lock;
+        let lock_guard_6 = lock_ref_6.lock_irqsave();
         if !(*vblank).enabled.load(Ordering::Acquire) {
             // Enable vblank irqs under vblank_time_lock protection. All vblank count &
             // timestamp updates are held off until we are done reinitializing master
@@ -1158,7 +1121,7 @@ unsafe fn drm_vblank_enable(dev: *mut DrmDevice, pipe: u32) -> i32 {
                 (*vblank).enabled.store(true, Ordering::Release);
             }
         }
-        spin_unlock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
+        drop(lock_guard_6);
         ret
     }
 }
@@ -1174,7 +1137,6 @@ pub unsafe extern "C" fn drm_vblank_get(dev: *mut DrmDevice, pipe: u32) -> i32 {
     // `drm_vblank_enable` if 0, unlocks.
     unsafe {
         let vblank = drm_vblank_crtc(dev, pipe);
-        let mut irqflags: core::ffi::c_ulong = 0;
         let mut ret: i32 = 0;
 
         if !drm_dev_has_vblank(dev) {
@@ -1184,7 +1146,9 @@ pub unsafe extern "C" fn drm_vblank_get(dev: *mut DrmDevice, pipe: u32) -> i32 {
             return -EINVAL;
         }
 
-        spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*dev).vbl_lock), &mut irqflags);
+        let lock_ref_7 = &(*dev).vbl_lock;
+
+        let lock_guard_7 = lock_ref_7.lock_irqsave();
         // Going from 0->1 means we have to enable interrupts again
         if atomic_add_return(1, core::ptr::addr_of_mut!((*vblank).refcount)) == 1 {
             ret = drm_vblank_enable(dev, pipe);
@@ -1192,7 +1156,7 @@ pub unsafe extern "C" fn drm_vblank_get(dev: *mut DrmDevice, pipe: u32) -> i32 {
             atomic_dec(core::ptr::addr_of_mut!((*vblank).refcount));
             ret = -EINVAL;
         }
-        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).vbl_lock), irqflags);
+        drop(lock_guard_7);
         ret
     }
 }
@@ -1296,10 +1260,10 @@ pub unsafe extern "C" fn drm_crtc_vblank_off(crtc: *mut DrmCrtc) {
         }
 
         // Serialize event delivery with interrupt shutdown.
-        crate::compat::drm::runtime::locks::spin_lock_irq_raw(core::ptr::addr_of_mut!(
-            (*dev).event_lock
-        ));
-        spin_lock_raw(core::ptr::addr_of_mut!((*dev).vbl_lock));
+        let lock_ref_8 = &(*dev).event_lock;
+        let lock_guard_8 = lock_ref_8.lock_irqsave();
+        let lock_ref_9 = &(*dev).vbl_lock;
+        let lock_guard_9 = lock_ref_9.lock_irqsave();
 
         // Avoid redundant vblank disables without previous drm_crtc_vblank_on().
         if drm_core_check_feature(dev, DRIVER_ATOMIC) || (*vblank).inmodeset == 0 {
@@ -1314,7 +1278,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_off(crtc: *mut DrmCrtc) {
             atomic_inc(core::ptr::addr_of_mut!((*vblank).refcount));
             (*vblank).inmodeset = 1;
         }
-        spin_unlock_raw(core::ptr::addr_of_mut!((*dev).vbl_lock));
+        drop(lock_guard_9);
 
         // Send any queued vblank events, lest the natives grow disquiet.
         let seq = drm_vblank_count_and_time(dev, pipe, &mut now);
@@ -1332,9 +1296,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_off(crtc: *mut DrmCrtc) {
             cur = next;
         }
 
-        crate::compat::drm::runtime::locks::spin_unlock_irq_raw(core::ptr::addr_of_mut!(
-            (*dev).event_lock
-        ));
+        drop(lock_guard_8);
 
         // Will be reset by the modeset helpers when re-enabling the crtc by calling
         // drm_calc_timestamping_constants().
@@ -1369,9 +1331,9 @@ pub unsafe extern "C" fn drm_crtc_vblank_reset(crtc: *mut DrmCrtc) {
         let dev = (*crtc).dev;
         let vblank = drm_crtc_vblank_crtc(crtc);
 
-        crate::compat::drm::runtime::locks::spin_lock_irq_raw(core::ptr::addr_of_mut!(
-            (*dev).vbl_lock
-        ));
+        let lock_ref_10 = &(*dev).vbl_lock;
+
+        let lock_guard_10 = lock_ref_10.lock_irqsave();
 
         // Prevent subsequent drm_vblank_get() from enabling the vblank interrupt by
         // bumping the refcount.
@@ -1379,9 +1341,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_reset(crtc: *mut DrmCrtc) {
             atomic_inc(core::ptr::addr_of_mut!((*vblank).refcount));
             (*vblank).inmodeset = 1;
         }
-        crate::compat::drm::runtime::locks::spin_unlock_irq_raw(core::ptr::addr_of_mut!(
-            (*dev).vbl_lock
-        ));
+        drop(lock_guard_10);
 
         warn_on(!list_empty(&(*dev).vblank_event_list));
     }
@@ -1408,9 +1368,9 @@ pub unsafe extern "C" fn drm_crtc_vblank_on_config(
             return;
         }
 
-        crate::compat::drm::runtime::locks::spin_lock_irq_raw(core::ptr::addr_of_mut!(
-            (*dev).vbl_lock
-        ));
+        let lock_ref_11 = &(*dev).vbl_lock;
+
+        let lock_guard_11 = lock_ref_11.lock_irqsave();
 
         core::ptr::copy_nonoverlapping(config, core::ptr::addr_of_mut!((*vblank).config), 1);
 
@@ -1430,9 +1390,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_on_config(
             warn_on(drm_vblank_enable(dev, pipe) != 0);
         }
 
-        crate::compat::drm::runtime::locks::spin_unlock_irq_raw(core::ptr::addr_of_mut!(
-            (*dev).vbl_lock
-        ));
+        drop(lock_guard_11);
     }
 }
 
@@ -1493,18 +1451,16 @@ unsafe fn drm_queue_vblank_event(
             }
         }
 
-        crate::compat::drm::runtime::locks::spin_lock_irq_raw(core::ptr::addr_of_mut!(
-            (*dev).event_lock
-        ));
+        let lock_ref_12 = &(*dev).event_lock;
+
+        let lock_guard_12 = lock_ref_12.lock_irqsave();
 
         // drm_crtc_vblank_off() might have been called after we called
         // drm_vblank_get(). drm_crtc_vblank_off() holds event_lock around the vblank
         // disable, so no need for further locking. The reference from
         // drm_vblank_get() protects against vblank disable from another source.
         if !(*vblank).enabled.load(Ordering::Acquire) {
-            crate::compat::drm::runtime::locks::spin_unlock_irq_raw(core::ptr::addr_of_mut!(
-                (*dev).event_lock
-            ));
+            drop(lock_guard_12);
             crate::compat::drm::runtime::memory::kfree(e);
             drm_vblank_put(dev, pipe);
             return -EINVAL;
@@ -1517,9 +1473,7 @@ unsafe fn drm_queue_vblank_event(
             core::ptr::addr_of_mut!((*e).event.base) as *mut DrmEvent,
         );
         if ret != 0 {
-            crate::compat::drm::runtime::locks::spin_unlock_irq_raw(core::ptr::addr_of_mut!(
-                (*dev).event_lock
-            ));
+            drop(lock_guard_12);
             crate::compat::drm::runtime::memory::kfree(e);
             drm_vblank_put(dev, pipe);
             return ret;
@@ -1543,9 +1497,7 @@ unsafe fn drm_queue_vblank_event(
             (*wv_reply(vblwait)).sequence = req_seq as u32;
         }
 
-        crate::compat::drm::runtime::locks::spin_unlock_irq_raw(core::ptr::addr_of_mut!(
-            (*dev).event_lock
-        ));
+        drop(lock_guard_12);
         let _ = vblank;
         0
     }
@@ -1812,7 +1764,6 @@ pub unsafe extern "C" fn drm_handle_vblank(dev: *mut DrmDevice, pipe: u32) -> bo
     // SAFETY: The driver retains the pipe and device until this handler returns.
     unsafe {
         let vblank = drm_vblank_crtc(dev, pipe);
-        let mut irqflags: core::ffi::c_ulong = 0;
 
         if warn_on(!drm_dev_has_vblank(dev)) {
             return false;
@@ -1821,21 +1772,24 @@ pub unsafe extern "C" fn drm_handle_vblank(dev: *mut DrmDevice, pipe: u32) -> bo
             return false;
         }
 
-        spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*dev).event_lock), &mut irqflags);
+        let lock_ref_13 = &(*dev).event_lock;
+
+        let lock_guard_13 = lock_ref_13.lock_irqsave();
 
         // Need timestamp lock to prevent concurrent execution with vblank enable/disable,
         // as this would cause inconsistent or corrupted timestamps and vblank counts.
-        spin_lock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
+        let lock_ref_14 = &(*dev).vblank_time_lock;
+        let lock_guard_14 = lock_ref_14.lock_irqsave();
 
         // Vblank irq handling disabled. Nothing to do.
         if !(*vblank).enabled.load(Ordering::Acquire) {
-            spin_unlock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
-            spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), irqflags);
+            drop(lock_guard_14);
+            drop(lock_guard_13);
             return false;
         }
 
         drm_update_vblank_count(dev, pipe, true);
-        spin_unlock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
+        drop(lock_guard_14);
 
         notify_vblank(&(*vblank).wait_armed, &(*vblank).irq_event);
 
@@ -1849,7 +1803,7 @@ pub unsafe extern "C" fn drm_handle_vblank(dev: *mut DrmDevice, pipe: u32) -> bo
 
         drm_handle_vblank_events(dev, pipe);
 
-        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), irqflags);
+        drop(lock_guard_13);
 
         if disable_irq {
             vblank_disable_fn(core::ptr::addr_of_mut!((*vblank).disable_timer));
@@ -2100,9 +2054,9 @@ pub unsafe extern "C" fn drm_crtc_queue_sequence_ioctl(
         (*ev_base(e)).length = size_of::<DrmEventCrtcSequence>() as u32;
         (*ev_seq(e)).user_data = (*queue_seq).user_data;
 
-        crate::compat::drm::runtime::locks::spin_lock_irq_raw(core::ptr::addr_of_mut!(
-            (*dev).event_lock
-        ));
+        let lock_ref_15 = &(*dev).event_lock;
+
+        let lock_guard_15 = lock_ref_15.lock_irqsave();
 
         // drm_crtc_vblank_off() might have been called after we called
         // drm_crtc_vblank_get(). drm_crtc_vblank_off() holds event_lock around the
@@ -2110,9 +2064,7 @@ pub unsafe extern "C" fn drm_crtc_queue_sequence_ioctl(
         // drm_crtc_vblank_get() protects against vblank disable from another source.
         if !(*vblank).enabled.load(Ordering::Acquire) {
             ret = -EINVAL;
-            crate::compat::drm::runtime::locks::spin_unlock_irq_raw(core::ptr::addr_of_mut!(
-                (*dev).event_lock
-            ));
+            drop(lock_guard_15);
             drm_crtc_vblank_put(crtc);
             crate::compat::drm::runtime::memory::kfree(e);
             return ret;
@@ -2125,9 +2077,7 @@ pub unsafe extern "C" fn drm_crtc_queue_sequence_ioctl(
             core::ptr::addr_of_mut!((*e).event.base) as *mut DrmEvent,
         );
         if ret != 0 {
-            crate::compat::drm::runtime::locks::spin_unlock_irq_raw(core::ptr::addr_of_mut!(
-                (*dev).event_lock
-            ));
+            drop(lock_guard_15);
             drm_crtc_vblank_put(crtc);
             crate::compat::drm::runtime::memory::kfree(e);
             return ret;
@@ -2148,9 +2098,7 @@ pub unsafe extern "C" fn drm_crtc_queue_sequence_ioctl(
             (*queue_seq).sequence = req_seq;
         }
 
-        crate::compat::drm::runtime::locks::spin_unlock_irq_raw(core::ptr::addr_of_mut!(
-            (*dev).event_lock
-        ));
+        drop(lock_guard_15);
         0
     }
 }
@@ -2195,7 +2143,8 @@ pub unsafe extern "C" fn drm_crtc_vblank_atomic_flush(
         let dev = (*crtc).dev;
         let crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
         let event = (*crtc_state).event;
-        spin_lock_irq(&mut (*dev).event_lock);
+        let lock_ref_16 = &(*dev).event_lock;
+        let lock_guard_16 = lock_ref_16.lock_irqsave();
         (*crtc_state).event = core::ptr::null_mut();
         if !event.is_null() {
             if drm_crtc_vblank_get(crtc) == 0 {
@@ -2204,7 +2153,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_atomic_flush(
                 drm_crtc_send_vblank_event(crtc, event.cast());
             }
         }
-        spin_unlock_irq(&mut (*dev).event_lock);
+        drop(lock_guard_16);
     }
 }
 
@@ -2403,9 +2352,12 @@ mod tests {
                 init_list_head(core::ptr::addr_of_mut!((*dev).mode_config.crtc_list));
                 init_list_head(core::ptr::addr_of_mut!((*dev).mode_config.plane_list));
                 init_list_head(core::ptr::addr_of_mut!((*dev).vblank_event_list));
-                crate::compat::drm::runtime::locks::spin_lock_init(&mut (*dev).vbl_lock);
-                crate::compat::drm::runtime::locks::spin_lock_init(&mut (*dev).vblank_time_lock);
-                crate::compat::drm::runtime::locks::spin_lock_init(&mut (*dev).event_lock);
+                core::ptr::addr_of_mut!((*dev).vbl_lock)
+                    .write(crate::compat::drm::runtime::types::RawLock::new());
+                core::ptr::addr_of_mut!((*dev).vblank_time_lock)
+                    .write(crate::compat::drm::runtime::types::RawLock::new());
+                core::ptr::addr_of_mut!((*dev).event_lock)
+                    .write(crate::compat::drm::runtime::types::RawLock::new());
                 (*dev).num_crtcs = n;
                 (*dev).mode_config.num_crtc = n as i32;
 
@@ -2417,7 +2369,8 @@ mod tests {
                     (*v).dev = dev;
                     (*v).pipe = i;
                     (*v).config.offdelay_ms = -1; // immediate disable
-                    crate::compat::drm::runtime::locks::spin_lock_init(&mut (*v).seqlock.lock);
+                    core::ptr::addr_of_mut!((*v).seqlock.lock)
+                        .write(crate::compat::drm::runtime::types::RawLock::new());
                 }
 
                 let funcs: &'static mut DrmCrtcFuncs = Box::leak(Box::new(zeroed()));
@@ -2614,9 +2567,10 @@ mod tests {
             let timer = &raw mut (*v).vblank_timer;
             vblank_timer::arm(timer, FRAME_NS as u64, FRAME_NS as u64, frame_tick);
             vblank_timer::drain(timer);
-            spin_lock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
+            let lock_ref_17 = &(*dev).vblank_time_lock;
+            let lock_guard_17 = lock_ref_17.lock_irqsave();
             store_vblank(dev, 0, 0, 3 * FRAME_NS / 4, 0);
-            spin_unlock_raw(core::ptr::addr_of_mut!((*dev).vblank_time_lock));
+            drop(lock_guard_17);
             assert!(drm_handle_vblank(dev, 0));
             let mut timestamp = 0;
             assert_eq!(drm_crtc_vblank_count_and_time(crtc, &mut timestamp), 0);

@@ -12,7 +12,7 @@ use core::{
 use crate::compat::drm::{
     buffer::gem_mapping::Offsets,
     display::{mode_config_types::DrmModeConfig, vblank_types::DrmVblankCrtc},
-    runtime::types::{Kref, ListHead, Mutex, Spinlock},
+    runtime::types::{Kref, ListHead, Mutex, RawLock, TaskSpinLock},
     session::{auth_types::DrmMaster, drv_types::DrmDriver, file_types::DrmMinor},
 };
 
@@ -26,7 +26,7 @@ pub struct DrmWedgeTaskInfo {
 pub struct DrmDeviceManaged {
     pub resources: ListHead,
     pub final_kfree: *mut c_void,
-    pub lock: Spinlock,
+    pub lock: TaskSpinLock,
 }
 
 #[repr(C, align(8))]
@@ -50,11 +50,11 @@ pub struct DrmDevice {
     pub filelist: ListHead,
     pub vblank_disable_immediate: bool,
     pub vblank: *mut DrmVblankCrtc,
-    pub vblank_time_lock: Spinlock,
-    pub vbl_lock: Spinlock,
+    pub vblank_time_lock: RawLock,
+    pub vbl_lock: RawLock,
     pub max_vblank_count: u32,
     pub vblank_event_list: ListHead,
-    pub event_lock: Spinlock,
+    pub event_lock: RawLock,
     pub num_crtcs: u32,
     pub mode_config: DrmModeConfig,
     pub object_name_lock: Mutex,
@@ -84,9 +84,6 @@ const _: () = assert!(size_of::<ListHead>() == 16);
 
 const _: () = assert!(size_of::<ListHead>() == 16);
 
-
-
 const _: () = assert!(size_of::<ListHead>() == 16);
-
 
 const _: () = assert!(size_of::<SwitchPowerState>() == 4);

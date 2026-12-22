@@ -11,7 +11,6 @@ use core::{ffi::c_void, mem::offset_of, ptr};
 
 use crate::compat::drm::{
     runtime::{
-        locks::NoPreemptIrqSave,
         types::{DmaFence, DmaFenceCb, DmaFenceChain, DmaFenceOps, ListHead},
         workqueue::{WorkItem, queue_work},
     },
@@ -42,7 +41,7 @@ unsafe fn is_chain(fence: *const DmaFence) -> bool {
 /// # Safety
 /// `chain` must point to a live chain link.
 unsafe fn load_prev_ref(chain: *mut DmaFenceChain) -> *mut DmaFence {
-    let _irq = NoPreemptIrqSave::new();
+    let _irq = ax_task::sync::PreemptIrqSaveGuard::new();
     // SAFETY: A retained chain owns the reference in its slot. Pruning
     // takes the same lock and drops the displaced reference after unlock.
     unsafe {
@@ -349,7 +348,7 @@ unsafe fn prune_signaled_prefix(chain: *mut DmaFenceChain) -> *mut DmaFence {
 
             // Never call a driver or drop a reference under the slot lock.
             let swapped = {
-                let _irq = NoPreemptIrqSave::new();
+                let _irq = ax_task::sync::PreemptIrqSaveGuard::new();
                 let mut slot = (*chain).prev.lock();
                 if *slot == candidate {
                     *slot = replacement;

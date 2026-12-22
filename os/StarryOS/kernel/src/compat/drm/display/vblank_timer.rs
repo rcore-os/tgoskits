@@ -10,11 +10,11 @@ use core::{
 };
 
 #[cfg(any(not(test), axtest))]
+use ax_task::sync::PreemptGuard;
+#[cfg(any(not(test), axtest))]
 use ax_task::sync::{RawSpinLock, WaitQueue};
 use spin::Once;
 
-#[cfg(any(not(test), axtest))]
-use crate::compat::drm::runtime::locks::NoPreempt;
 use crate::compat::drm::runtime::{
     clock,
     config::{EAGAIN, ENOMEM},
@@ -243,7 +243,7 @@ fn worker() {
             Dispatch::Run(timer, callback) => {
                 let repeat = {
                     #[cfg(any(not(test), axtest))]
-                    let _guard = NoPreempt::new();
+                    let _guard = PreemptGuard::new();
                     // SAFETY: Dispatch recorded the active timer before unlocking.
                     // Teardown waits for finish and callbacks run without the queue lock.
                     unsafe { callback(timer) }

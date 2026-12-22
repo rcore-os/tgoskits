@@ -13,7 +13,7 @@ use std::{
 
 use crate::compat::drm::{
     display::mode_config::{drm_mode_config_cleanup, drmm_mode_config_init},
-    runtime::{list::init_list_head, locks::spin_lock_init},
+    runtime::list::init_list_head,
     session::{device_types::DrmDevice, drv_types::DrmDriver},
 };
 
@@ -238,7 +238,14 @@ impl TestDrm {
         // pointers to internal fields that match the expectations of list, lock, and kref initializers.
         unsafe {
             init_list_head(core::ptr::addr_of_mut!(dev.managed.resources));
-            spin_lock_init(&mut dev.managed.lock);
+            core::ptr::addr_of_mut!(dev.event_lock)
+                .write(crate::compat::drm::runtime::types::RawLock::new());
+            core::ptr::addr_of_mut!(dev.vbl_lock)
+                .write(crate::compat::drm::runtime::types::RawLock::new());
+            core::ptr::addr_of_mut!(dev.vblank_time_lock)
+                .write(crate::compat::drm::runtime::types::RawLock::new());
+            core::ptr::addr_of_mut!(dev.managed.lock)
+                .write(crate::compat::drm::runtime::types::TaskSpinLock::new());
             crate::compat::drm::runtime::memory::kref_init(core::ptr::addr_of_mut!(dev.r#ref));
         }
         Self {

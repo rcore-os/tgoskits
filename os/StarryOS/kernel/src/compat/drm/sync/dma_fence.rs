@@ -21,11 +21,9 @@ use core::{
 use crate::compat::drm::runtime::{
     config::{CONFIG_HZ, EINVAL, ENOENT, ERESTARTSYS, MAX_SCHEDULE_TIMEOUT},
     list::{init_list_head, list_add_tail, list_del_init, list_empty, list_splice_init},
-    locks::{spin_lock_irqsave_raw, spin_unlock_irqrestore_raw},
     memory::{kfree, kref_init, kref_put, kzalloc_obj, refcount_inc_not_zero},
     types::{
-        DmaFence, DmaFenceCb, DmaFenceLock, DmaFenceOps, DmaFenceTimestamp, Kref, ListHead,
-        Spinlock,
+        DmaFence, DmaFenceCb, DmaFenceLock, DmaFenceOps, DmaFenceTimestamp, Kref, ListHead, RawLock,
     },
 };
 #[cfg(all(test, not(axtest)))]
@@ -134,7 +132,7 @@ unsafe fn callback_list(fence: *mut DmaFence) -> *mut ListHead {
 ///
 /// # Safety
 /// `fence` must point to a live, initialized `DmaFence`.
-unsafe fn lock_of(fence: *mut DmaFence) -> *mut Spinlock {
+unsafe fn lock_of(fence: *mut DmaFence) -> *mut RawLock {
     // SAFETY: the inline bit decides which union member is valid, and init
     // writes exactly that member before the fence is published.
     if unsafe { test_flag(fence, DMA_FENCE_FLAG_INLINE_LOCK_BIT) } {
@@ -156,37 +154,6 @@ unsafe fn ops_of<'a>(fence: *mut DmaFence) -> Option<&'a DmaFenceOps> {
     // SAFETY: the fence is live, and `ops` is either null or a table that
     // outlives the fence by contract.
     unsafe { (*fence).ops.cast::<DmaFenceOps>().as_ref() }
-}
-
-/// Scope guard that holds a fence's spinlock with IRQ state saved.
-struct FenceLockGuard {
-    lock: *mut Spinlock,
-    saved: c_ulong,
-}
-
-impl FenceLockGuard {
-    /// Take the fence lock and remember the IRQ state to restore.
-    ///
-    /// # Safety
-    /// `fence` must point to a live, initialized `DmaFence` whose lock stays
-    /// valid until the guard is dropped.
-    unsafe fn acquire(fence: *mut DmaFence) -> Self {
-        // SAFETY: the fence is live per this function's contract.
-        let lock = unsafe { lock_of(fence) };
-        assert!(!lock.is_null(), "dma fence has no lock");
-        let mut saved: c_ulong = 0;
-        // SAFETY: `lock` is non-null and valid, and `saved` is local storage.
-        unsafe { spin_lock_irqsave_raw(lock, &mut saved) };
-        Self { lock, saved }
-    }
-}
-
-impl Drop for FenceLockGuard {
-    fn drop(&mut self) {
-        // SAFETY: the guard was created by `acquire`, so this lock is held once
-        // by this guard and the saved IRQ state belongs to that acquisition.
-        unsafe { spin_unlock_irqrestore_raw(self.lock, self.saved) };
-    }
 }
 
 /// Take a new reference to a fence the caller already owns.
@@ -280,7 +247,7 @@ pub unsafe extern "C" fn dma_fence_set_deadline(fence: *mut DmaFence, deadline: 
 /// # Safety
 /// `fence` must point to a live initialized fence whose inline or external
 /// lock remains allocated and initialized for the fence's lifetime.
-pub unsafe extern "C" fn dma_fence_spinlock(fence: *mut DmaFence) -> *mut Spinlock {
+pub unsafe extern "C" fn dma_fence_spinlock(fence: *mut DmaFence) -> *mut RawLock {
     assert!(!fence.is_null());
     // SAFETY: the fence is live per this function's contract.
     unsafe { lock_of(fence) }
@@ -304,7 +271,9 @@ pub extern "C" fn dma_fence_context_alloc(num: u32) -> u64 {
 pub unsafe extern "C" fn dma_fence_enable_sw_signaling(fence: *mut DmaFence) {
     assert!(!fence.is_null());
     // SAFETY: the fence is live per the contract; the guard releases the lock.
-    let _guard = unsafe { FenceLockGuard::acquire(fence) };
+    let lock = unsafe { &*lock_of(fence) };
+    // SAFETY: The caller retains the fence and its external lock owner for this scope.
+    let _guard = unsafe { lock.lock_irqsave() };
     // SAFETY: the fence is live and its lock is held by `_guard`.
     unsafe { arm_signaling_locked(fence) };
 }
@@ -348,7 +317,9 @@ pub unsafe extern "C" fn dma_fence_remove_callback(
 ) -> bool {
     assert!(!fence.is_null() && !cb.is_null());
     // SAFETY: the fence is live per the contract; the guard releases the lock.
-    let _guard = unsafe { FenceLockGuard::acquire(fence) };
+    let lock = unsafe { &*lock_of(fence) };
+    // SAFETY: The caller retains the fence and its external lock owner for this scope.
+    let _guard = unsafe { lock.lock_irqsave() };
     // SAFETY: `cb` is live per the contract, and its node is valid to inspect
     // under the fence lock.
     unsafe {
@@ -489,7 +460,7 @@ pub unsafe extern "C" fn dma_fence_wait_timeout(
 pub unsafe extern "C" fn dma_fence_init(
     fence: *mut DmaFence,
     ops: *const DmaFenceOps,
-    lock: *mut Spinlock,
+    lock: *mut RawLock,
     context: u64,
     seqno: u64,
 ) {
@@ -502,7 +473,7 @@ pub unsafe extern "C" fn dma_fence_init(
         // explicitly; the flag selects which one protects the fence.
         ptr::addr_of_mut!((*fence).lock).write(DmaFenceLock {
             extern_lock: lock,
-            inline_lock: Spinlock::new(),
+            inline_lock: RawLock::new(),
         });
         ptr::addr_of_mut!((*fence).flags).write(if lock.is_null() {
             flag(DMA_FENCE_FLAG_INLINE_LOCK_BIT) as c_ulong
@@ -643,7 +614,9 @@ pub unsafe extern "C" fn dma_fence_signal(fence: *mut DmaFence) {
         return;
     }
     // SAFETY: the fence is live per the contract; the guard releases the lock.
-    let _guard = unsafe { FenceLockGuard::acquire(fence) };
+    let lock = unsafe { &*lock_of(fence) };
+    // SAFETY: The caller retains the fence and its external lock owner for this scope.
+    let _guard = unsafe { lock.lock_irqsave() };
     // SAFETY: the lock is held by `_guard`.
     unsafe { signal_with_lock(fence, None) };
 }
@@ -660,7 +633,9 @@ pub unsafe extern "C" fn dma_fence_signal_timestamp(fence: *mut DmaFence, timest
         return;
     }
     // SAFETY: the fence is live per the contract; the guard releases the lock.
-    let _guard = unsafe { FenceLockGuard::acquire(fence) };
+    let lock = unsafe { &*lock_of(fence) };
+    // SAFETY: The caller retains the fence and its external lock owner for this scope.
+    let _guard = unsafe { lock.lock_irqsave() };
     // SAFETY: the lock is held by `_guard`.
     unsafe { signal_with_lock(fence, Some(timestamp)) };
 }
@@ -685,7 +660,9 @@ pub unsafe extern "C" fn dma_fence_add_callback(
         return -EINVAL;
     }
     // SAFETY: the fence is live per the contract; the guard releases the lock.
-    let _guard = unsafe { FenceLockGuard::acquire(fence) };
+    let lock = unsafe { &*lock_of(fence) };
+    // SAFETY: The caller retains the fence and its external lock owner for this scope.
+    let _guard = unsafe { lock.lock_irqsave() };
     // Callback registration is itself a request for driver/composite
     // signaling (Linux __dma_fence_enable_signaling). Merely linking the
     // node can leave a poller asleep with no producer armed to notify it.
@@ -798,7 +775,9 @@ unsafe fn status_with_lock(fence: *mut DmaFence) -> c_int {
 /// `fence` must be a live fence.
 pub unsafe fn dma_fence_get_status(fence: *mut DmaFence) -> c_int {
     // SAFETY: the fence is live per the contract; the guard releases the lock.
-    let _guard = unsafe { FenceLockGuard::acquire(fence) };
+    let lock = unsafe { &*lock_of(fence) };
+    // SAFETY: The caller retains the fence and its external lock owner for this scope.
+    let _guard = unsafe { lock.lock_irqsave() };
     // SAFETY: the lock is held by `_guard`.
     unsafe { status_with_lock(fence) }
 }

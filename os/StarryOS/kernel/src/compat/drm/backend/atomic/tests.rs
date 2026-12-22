@@ -47,7 +47,7 @@ use crate::compat::drm::{
         plane::{drm_plane_cleanup, drm_universal_plane_init},
         plane_types::{DRM_PLANE_TYPE_OVERLAY, DrmPlane, DrmPlaneFuncs},
     },
-    runtime::{config::is_err, list::init_list_head, locks::spin_lock_init, memory::kref_init},
+    runtime::{config::is_err, list::init_list_head, memory::kref_init},
     session::{device_types::DrmDevice, drv_types::DrmDriver, managed::drm_managed_release},
 };
 
@@ -126,8 +126,10 @@ impl Scene {
             (*dev.get()).driver = &mut *driver;
             (*dev.get()).driver_features = driver.driver_features;
             init_list_head(ptr::addr_of_mut!((*dev.get()).managed.resources));
-            spin_lock_init(&mut (*dev.get()).managed.lock);
-            spin_lock_init(&mut (*dev.get()).event_lock);
+            core::ptr::addr_of_mut!((*dev.get()).managed.lock)
+                .write(crate::compat::drm::runtime::types::TaskSpinLock::new());
+            core::ptr::addr_of_mut!((*dev.get()).event_lock)
+                .write(crate::compat::drm::runtime::types::RawLock::new());
             kref_init(ptr::addr_of_mut!((*dev.get()).r#ref));
             let mut scene = Box::new(Self {
                 pipe: UnsafeCell::new(OutputObjects::new()),

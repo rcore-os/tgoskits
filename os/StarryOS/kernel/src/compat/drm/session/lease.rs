@@ -745,7 +745,6 @@ mod tests {
             // copy has been allocated. This stack file borrows our live master.
             let mut file = DrmFile::default();
             file.master = master;
-            crate::compat::drm::runtime::locks::spin_lock_init(&mut file.master_lookup_lock);
             let objects = [plane.id; 3];
             let refs = crate::compat::drm::runtime::memory::kref_read(&(*master).refcount);
             let (result, rejected, balance) = crate::host_alloc::with_allocation_failure(

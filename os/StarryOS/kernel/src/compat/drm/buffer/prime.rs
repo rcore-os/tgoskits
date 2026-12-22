@@ -26,7 +26,7 @@ use crate::compat::drm::{
     runtime::{
         config::{EINVAL, ENOMEM, err_ptr, is_err},
         mutex::{mutex_lock, mutex_unlock},
-        types::{ListHead, Spinlock},
+        types::{ListHead, TaskSpinLock},
     },
     session::{
         anon_file::File, descriptor::reserve_fd, device_types::DrmDevice, file::OpenFile,
@@ -64,7 +64,7 @@ pub struct DmaBuf {
     pub ops: *const DmaBufOps,
     pub exp_name: *const c_char,
     pub name: *const c_char,
-    pub name_lock: Spinlock,
+    pub name_lock: TaskSpinLock,
     pub owner: *mut c_void,
     pub r#priv: *mut c_void,
     pub resv: *mut DmaResv,

@@ -9,7 +9,6 @@ use crate::compat::drm::{
     runtime::{
         config::{ENOMEM, GFP_KERNEL},
         list::{list_add, list_del, list_empty},
-        locks::{spin_lock_irqsave_raw, spin_unlock_irqrestore_raw},
         memory::{kfree, kzalloc},
         types::ListHead,
     },
@@ -30,14 +29,14 @@ struct Record {
 /// The device must have a live managed list. The caller transfers a fresh,
 /// initialized record and retains the device until insertion completes.
 unsafe fn push(dev: *mut DrmDevice, record: *mut Record) {
-    let mut flags = 0;
     // SAFETY: Only the list splice requires serialization. All allocation and
     // initialization has finished before publication.
     unsafe {
         let lock = &raw mut (*dev).managed.lock;
-        spin_lock_irqsave_raw(lock, &mut flags);
+        let lock_ref_1 = &*lock;
+        let lock_guard_1 = lock_ref_1.lock();
         list_add(&raw mut (*record).link, &raw mut (*dev).managed.resources);
-        spin_unlock_irqrestore_raw(lock, flags);
+        drop(lock_guard_1);
     }
 }
 

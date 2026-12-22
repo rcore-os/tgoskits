@@ -662,7 +662,8 @@ pub unsafe extern "C" fn drmm_mode_config_init(dev: *mut DrmDevice) -> i32 {
 
         (*mc).connector_indices = core::sync::atomic::AtomicU32::new(0);
 
-        crate::compat::drm::runtime::locks::spin_lock_init(&mut (*mc).connector_list_lock);
+        core::ptr::addr_of_mut!((*mc).connector_list_lock)
+            .write(crate::compat::drm::runtime::types::TaskSpinLock::new());
         (*mc).retired_connectors = core::ptr::null_mut();
         (*mc).connector_free_work = WorkItem::new(drm_connector_free_work_fn);
 
@@ -806,6 +807,7 @@ pub unsafe extern "C" fn drm_mode_config_cleanup(dev: *mut DrmDevice) {
         }
 
         (*mc).objects.clear();
+        (*mc).connector_list_lock.destroy();
 
         // drm_modeset_lock_fini(): WARN_ON(!list_empty(&lock->head)).
         warn_on(!list_empty(&(*mc).connection_mutex.head));

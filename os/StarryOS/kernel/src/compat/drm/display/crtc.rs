@@ -70,7 +70,6 @@ use crate::compat::drm::{
     },
     runtime::{
         list::{init_list_head, list_add_tail, list_del},
-        locks::spin_lock_init,
         types::{DmaFence, ListHead},
     },
     session::{device_types::DrmDevice, file_types::DrmFile},
@@ -522,7 +521,6 @@ unsafe fn __drm_crtc_init_with_planes(
         (*crtc).dev = dev;
         (*crtc).funcs = funcs as *mut DrmCrtcFuncs;
         init_list_head(core::ptr::addr_of_mut!((*crtc).commit_list));
-        spin_lock_init(&mut (*crtc).commit_lock);
         drm_modeset_lock_init(core::ptr::addr_of_mut!((*crtc).mutex));
 
         let ret = drm_mode_object_add(
@@ -545,8 +543,12 @@ unsafe fn __drm_crtc_init_with_planes(
             return -ENOMEM;
         }
 
+        core::ptr::addr_of_mut!((*crtc).commit_lock)
+            .write(crate::compat::drm::runtime::types::TaskSpinLock::new());
+
         (*crtc).fence_context = dma_fence_context_alloc(1) as u32;
-        spin_lock_init(&mut (*crtc).fence_lock);
+        core::ptr::addr_of_mut!((*crtc).fence_lock)
+            .write(crate::compat::drm::runtime::types::RawLock::new());
         format_timeline_name(crtc);
 
         (*crtc).base.properties = core::ptr::addr_of_mut!((*crtc).properties);
@@ -570,6 +572,7 @@ unsafe fn __drm_crtc_init_with_planes(
 
         let ret = drm_crtc_crc_init(crtc);
         if ret != 0 {
+            (*crtc).commit_lock.destroy();
             drm_mode_object_unregister(dev, core::ptr::addr_of_mut!((*crtc).base));
             return ret;
         }
@@ -642,6 +645,8 @@ pub unsafe extern "C" fn drm_crtc_cleanup(crtc: *mut DrmCrtc) {
         }
 
         crate::compat::drm::runtime::memory::kfree((*crtc).name);
+
+        (*crtc).commit_lock.destroy();
 
         // memset(crtc, 0, sizeof(*crtc))
         core::ptr::write_bytes(crtc, 0, 1);

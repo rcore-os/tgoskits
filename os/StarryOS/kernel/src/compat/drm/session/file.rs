@@ -20,7 +20,6 @@ use crate::compat::drm::{
         config::{EAGAIN, EFAULT, EINVAL, ENODEV, ENOMEM},
         events::{EventSource, Notification},
         list::{init_list_head, list_add, list_add_tail, list_del, list_del_init, list_empty},
-        locks::{spin_lock_init, spin_lock_irqsave_raw, spin_unlock_irqrestore_raw},
         memory::kfree,
         mutex::{mutex_init, mutex_lock, mutex_lock_interruptible, mutex_unlock},
         types::Mutex,
@@ -80,7 +79,6 @@ pub unsafe extern "C" fn drm_file_alloc(minor: *mut DrmMinor) -> *mut DrmFile {
             ),
             Ordering::Relaxed,
         );
-        spin_lock_init(&mut (*file_priv).master_lookup_lock);
 
         init_list_head(core::ptr::addr_of_mut!((*file_priv).fbs));
         mutex_init(core::ptr::addr_of_mut!((*file_priv).fbs_lock));
@@ -111,8 +109,10 @@ unsafe fn drm_events_release(file_priv: *mut DrmFile) {
     // SAFETY: file_priv is valid and holds valid event lists; cancels and drains all pending and queued events under dev.event_lock.
     unsafe {
         let dev = (*(*file_priv).minor).dev;
-        let mut flags: core::ffi::c_ulong = 0;
-        spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*dev).event_lock), &mut flags);
+        let mut released = crate::compat::drm::runtime::types::ListHead::default();
+        init_list_head(&raw mut released);
+        let lock_ref_1 = &(*dev).event_lock;
+        let lock_guard_1 = lock_ref_1.lock_irqsave();
 
         // Cancel pending events
         while !list_empty(&(*file_priv).pending_event_list) {
@@ -125,9 +125,15 @@ unsafe fn drm_events_release(file_priv: *mut DrmFile) {
             (*pe).file_priv = core::ptr::null_mut();
         }
 
-        // Cancel queued events
-        while !list_empty(&(*file_priv).event_list) {
-            let cur = (*file_priv).event_list.next;
+        // Detach queued events before releasing the lock. No reader remains
+        // at final file teardown; reclaim their storage outside the raw scope.
+        crate::compat::drm::runtime::list::list_splice_init(
+            &raw mut (*file_priv).event_list,
+            &raw mut released,
+        );
+        drop(lock_guard_1);
+        while !list_empty(&released) {
+            let cur = released.next;
             let pe = cur
                 .cast::<u8>()
                 .wrapping_sub(core::mem::offset_of!(DrmPendingEvent, link))
@@ -135,8 +141,6 @@ unsafe fn drm_events_release(file_priv: *mut DrmFile) {
             list_del_init(cur);
             kfree(pe);
         }
-
-        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), flags);
     }
 }
 
@@ -277,10 +281,10 @@ unsafe fn events_pending(file: *mut DrmFile) -> bool {
     // same lock for event_list; a readiness probe is a reader of that state.
     unsafe {
         let dev = (*(*file).minor).dev;
-        let mut flags = 0;
-        spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*dev).event_lock), &mut flags);
+        let lock_ref_2 = &(*dev).event_lock;
+        let lock_guard_2 = lock_ref_2.lock_irqsave();
         let pending = !list_empty(&(*file).event_list);
-        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), flags);
+        drop(lock_guard_2);
         pending
     }
 }
@@ -311,8 +315,9 @@ pub unsafe fn drm_read_kernel_to(
         loop {
             let mut e: *mut DrmPendingEvent = core::ptr::null_mut();
 
-            let mut flags: core::ffi::c_ulong = 0;
-            spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*dev).event_lock), &mut flags);
+            let lock_ref_3 = &(*dev).event_lock;
+
+            let lock_guard_3 = lock_ref_3.lock_irqsave();
             if !list_empty(&(*file_priv).event_list) {
                 let cur = (*file_priv).event_list.next;
                 e = cur
@@ -322,7 +327,7 @@ pub unsafe fn drm_read_kernel_to(
                 (*file_priv).event_space += (*(*e).event).length as i32;
                 list_del(core::ptr::addr_of_mut!((*e).link));
             }
-            spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), flags);
+            drop(lock_guard_3);
 
             if e.is_null() {
                 if (*dev).unplugged.load(Ordering::Acquire) {
@@ -348,13 +353,14 @@ pub unsafe fn drm_read_kernel_to(
                     if fits && ret == 0 {
                         ret = if copied < 0 { copied } else { -EFAULT as isize };
                     }
-                    spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*dev).event_lock), &mut flags);
+                    let lock_ref_4 = &(*dev).event_lock;
+                    let lock_guard_4 = lock_ref_4.lock_irqsave();
                     (*file_priv).event_space -= length as i32;
                     list_add(
                         core::ptr::addr_of_mut!((*e).link),
                         core::ptr::addr_of_mut!((*file_priv).event_list),
                     );
-                    spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), flags);
+                    drop(lock_guard_4);
                     (*file_priv).events.notify(Notification::Readable);
                     break;
                 }
@@ -438,10 +444,10 @@ pub unsafe extern "C" fn drm_event_reserve_init(
 ) -> i32 {
     // SAFETY: dev, file_priv, p, and e are valid; acquires dev.event_lock and reserves event via drm_event_reserve_init_locked.
     unsafe {
-        let mut flags: core::ffi::c_ulong = 0;
-        spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*dev).event_lock), &mut flags);
+        let lock_ref_5 = &(*dev).event_lock;
+        let lock_guard_5 = lock_ref_5.lock_irqsave();
         let ret = drm_event_reserve_init_locked(dev, file_priv, p, e);
-        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), flags);
+        drop(lock_guard_5);
         ret
     }
 }
@@ -457,13 +463,13 @@ pub unsafe extern "C" fn drm_event_cancel_free(dev: *mut DrmDevice, p: *mut DrmP
     }
     // SAFETY: dev and p are non-null and valid; cancels and frees p under dev.event_lock.
     unsafe {
-        let mut flags: core::ffi::c_ulong = 0;
-        spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*dev).event_lock), &mut flags);
+        let lock_ref_6 = &(*dev).event_lock;
+        let lock_guard_6 = lock_ref_6.lock_irqsave();
         if !(*p).file_priv.is_null() {
             (*(*p).file_priv).event_space += (*(*p).event).length as i32;
             list_del(core::ptr::addr_of_mut!((*p).pending_link));
         }
-        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), flags);
+        drop(lock_guard_6);
         if !(*p).fence.is_null() {
             crate::compat::drm::sync::dma_fence::dma_fence_put((*p).fence);
         }
@@ -550,10 +556,10 @@ pub unsafe extern "C" fn drm_send_event(dev: *mut DrmDevice, e: *mut DrmPendingE
     }
     // SAFETY: dev and e are non-null and valid; locks dev.event_lock and dispatches e via drm_send_event_helper.
     unsafe {
-        let mut flags: core::ffi::c_ulong = 0;
-        spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*dev).event_lock), &mut flags);
+        let lock_ref_7 = &(*dev).event_lock;
+        let lock_guard_7 = lock_ref_7.lock_irqsave();
         drm_send_event_timestamp_locked(dev, e, 0);
-        spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), flags);
+        drop(lock_guard_7);
     }
 }
 

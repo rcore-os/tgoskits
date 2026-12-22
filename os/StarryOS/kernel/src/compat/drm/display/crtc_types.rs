@@ -20,7 +20,7 @@ use crate::compat::drm::{
         property_types::{DrmProperty, DrmPropertyBlob},
         vblank_types::DrmPendingVblankEvent,
     },
-    runtime::types::{ListHead, Spinlock},
+    runtime::types::{ListHead, RawLock, TaskSpinLock},
     session::{device_types::DrmDevice, file_types::DrmFile},
 };
 
@@ -314,14 +314,14 @@ pub struct DrmCrtc {
     pub state: *mut DrmCrtcState,
     /// List of pending `DrmCrtcCommit` objects protected by `commit_lock`.
     pub commit_list: ListHead,
-    /// Spinlock protecting `commit_list`.
-    pub commit_lock: Spinlock,
+    /// RawLock protecting `commit_list`.
+    pub commit_lock: TaskSpinLock,
     /// Debugfs directory entry for this CRTC, or null.
     pub debugfs_entry: *mut c_void,
     /// DMA fence timeline context allocated for this CRTC.
     pub fence_context: u32,
-    /// Spinlock protecting fence sequence allocation for this CRTC.
-    pub fence_lock: Spinlock,
+    /// RawLock protecting fence sequence allocation for this CRTC.
+    pub fence_lock: RawLock,
     /// Monotonic sequence number used for fences on this CRTC timeline.
     pub fence_seqno: u64,
     /// NUL-terminated 32-byte name of this CRTC's fence timeline.

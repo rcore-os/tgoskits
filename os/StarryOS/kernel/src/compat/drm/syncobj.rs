@@ -538,6 +538,10 @@ mod tests {
 
     #[axtest::axtest]
     fn registered_wait_keeps_absolute_deadline_across_notifications() {
+        use core::cell::RefCell;
+
+        use ax_task::sync::WaitQueueWakeOutcome;
+
         let reject = |_: &mut (), _| -> WaitQueueRegistration<()> {
             panic!("already expired wait must not register a token")
         };
@@ -557,6 +561,7 @@ mod tests {
         let wake = Arc::new(SyncobjWaitWake::default());
         let watchdog = Arc::new(AtomicBool::new(false));
         let attempts = Cell::new(0);
+        let expired_token = RefCell::new(None);
         let start = now_ns();
         let deadline = deadline_at(start + 600_000_000);
         let notifier = kernel_thread_builder("registered-wait-notifier".into())
@@ -581,6 +586,7 @@ mod tests {
             || (),
             |_, token| {
                 attempts.set(attempts.get() + 1);
+                *expired_token.borrow_mut() = Some(token.clone());
                 let lease = wake.register(token);
                 if watchdog.load(Ordering::Acquire) {
                     WaitQueueRegistration::Retry(lease)
@@ -592,6 +598,9 @@ mod tests {
         notifier.join().unwrap();
         assert!(timed_out);
         assert!(attempts.get() >= 3, "both wakeups must precede expiry");
+        let expired_token = expired_token.into_inner().unwrap();
+        assert!(!expired_token.is_active());
+        assert_eq!(expired_token.notify(), WaitQueueWakeOutcome::Stale);
 
         // Reuse the slot after timeout; the untimed API still reports selection.
         let done = Cell::new(false);
@@ -600,7 +609,10 @@ mod tests {
             || (),
             |_, token| {
                 let lease = wake.register(token);
+                // A prior timeout cannot select the newly registered wait.
+                assert_eq!(expired_token.notify(), WaitQueueWakeOutcome::Stale);
                 done.set(true);
+                // Deliver before the registration callback returns/parks.
                 wake.notify();
                 WaitQueueRegistration::Armed(lease)
             },

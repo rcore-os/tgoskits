@@ -16,7 +16,6 @@ use crate::compat::drm::{
         config::{EBUSY, EINVAL, ENOMEM, GFP_KERNEL},
         events::Notification,
         list::init_list_head,
-        locks::spin_lock_init,
         memory::{kfree, kmalloc, kref_init, kref_put},
         mutex::{mutex_init, mutex_lock, mutex_unlock},
         types::Kref,
@@ -191,20 +190,25 @@ unsafe fn drm_dev_init(dev: *mut DrmDevice, driver: *const DrmDriver, parent: *m
         };
 
         init_list_head(core::ptr::addr_of_mut!((*dev).managed.resources));
-        spin_lock_init(&mut (*dev).managed.lock);
+        core::ptr::addr_of_mut!((*dev).managed.lock)
+            .write(crate::compat::drm::runtime::types::TaskSpinLock::new());
 
         mutex_init(core::ptr::addr_of_mut!((*dev).master_mutex));
         mutex_init(core::ptr::addr_of_mut!((*dev).filelist_mutex));
         init_list_head(core::ptr::addr_of_mut!((*dev).filelist));
 
-        spin_lock_init(&mut (*dev).event_lock);
-        spin_lock_init(&mut (*dev).vblank_time_lock);
-        spin_lock_init(&mut (*dev).vbl_lock);
+        core::ptr::addr_of_mut!((*dev).event_lock)
+            .write(crate::compat::drm::runtime::types::RawLock::new());
+        core::ptr::addr_of_mut!((*dev).vblank_time_lock)
+            .write(crate::compat::drm::runtime::types::RawLock::new());
+        core::ptr::addr_of_mut!((*dev).vbl_lock)
+            .write(crate::compat::drm::runtime::types::RawLock::new());
         init_list_head(core::ptr::addr_of_mut!((*dev).vblank_event_list));
 
         mutex_init(core::ptr::addr_of_mut!((*dev).object_name_lock));
 
         if let Err(error) = reserve_minors(dev) {
+            (*dev).managed.lock.destroy();
             return error;
         }
         (*dev).offsets = Some(alloc::boxed::Box::default());
@@ -321,6 +325,7 @@ unsafe extern "C" fn drm_dev_release(refcount: *mut Kref) {
         drop((*dev).offsets.take());
         release_minors(dev);
         let final_kfree = (*dev).managed.final_kfree;
+        (*dev).managed.lock.destroy();
         if !final_kfree.is_null() {
             kfree(final_kfree);
         } else {

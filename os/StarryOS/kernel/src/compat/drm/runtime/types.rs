@@ -63,40 +63,98 @@ const _: [(); 8] = [(); core::mem::size_of::<Rwlock>()];
 #[repr(C, align(4))]
 pub struct Seqlock {
     pub seqcount: Seqcount,
-    pub lock: Spinlock,
+    pub lock: RawLock,
 }
 
-/// DRM-internal spin storage backed by the scheduler's native raw spin lock.
+/// DRM-internal raw lock storage, initialized before its containing record is published.
 #[repr(transparent)]
-pub struct Spinlock {
-    // `MaybeUninit` keeps legacy zeroed internal records valid until the
-    // existing `spin_lock_init` boundary initializes this field.
-    pub(crate) raw: MaybeUninit<ax_task::sync::RawSpinLock<()>>,
+pub struct RawLock {
+    inner: MaybeUninit<ax_task::sync::RawSpinLock<()>>,
 }
 
-impl Spinlock {
+impl RawLock {
+    #[track_caller]
     pub const fn new() -> Self {
         Self {
-            raw: MaybeUninit::new(ax_task::sync::RawSpinLock::new(())),
+            inner: MaybeUninit::new(ax_task::sync::RawSpinLock::new(())),
         }
     }
 
     /// # Safety
-    /// The containing DRM record has passed through `spin_lock_init` or was
-    /// constructed with `Spinlock::new`.
-    pub(crate) unsafe fn raw(&self) -> &ax_task::sync::RawSpinLock<()> {
-        // SAFETY: guaranteed by this method's contract.
-        unsafe { self.raw.assume_init_ref() }
+    /// This field has been initialized and its containing record remains live
+    /// and stationary throughout the returned guard's borrow.
+    #[track_caller]
+    pub unsafe fn lock(&self) -> ax_task::sync::RawSpinLockGuard<'_, ()> {
+        // SAFETY: The caller proves initialization and the borrowed lifetime.
+        unsafe { self.inner.assume_init_ref() }.lock()
+    }
+
+    /// # Safety
+    /// The same initialized, stationary storage contract as `Self::lock` applies.
+    #[track_caller]
+    pub unsafe fn lock_irqsave(&self) -> ax_task::sync::RawSpinLockIrqSaveGuard<'_, ()> {
+        // SAFETY: The caller proves initialization and the borrowed lifetime.
+        unsafe { self.inner.assume_init_ref() }.lock_irqsave()
     }
 
     #[cfg(all(test, not(axtest)))]
     pub(crate) fn is_locked(&self) -> bool {
-        // SAFETY: all published DRM locks are initialized before use.
-        unsafe { self.raw().is_locked() }
+        // SAFETY: Host fixtures initialize their locks before publication.
+        unsafe { self.inner.assume_init_ref() }.is_locked()
     }
 }
 
-impl Default for Spinlock {
+impl Default for RawLock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(not(test), axtest))]
+type TaskLock = ax_task::sync::RtSpinLock<()>;
+#[cfg(all(test, not(axtest)))]
+type TaskLock = Mutex;
+#[cfg(any(not(test), axtest))]
+pub type TaskSpinLockGuard<'a> = ax_task::sync::RtSpinLockGuard<'a, ()>;
+#[cfg(all(test, not(axtest)))]
+pub type TaskSpinLockGuard<'a> = super::mutex::MutexGuard<'a>;
+
+/// Task-only lock storage for zero-allocated DRM records.
+/// The owning record explicitly destroys it during exclusive teardown.
+#[repr(transparent)]
+pub struct TaskSpinLock {
+    inner: MaybeUninit<TaskLock>,
+}
+
+impl TaskSpinLock {
+    pub const fn new() -> Self {
+        Self {
+            #[cfg(any(not(test), axtest))]
+            inner: MaybeUninit::new(TaskLock::new(())),
+            #[cfg(all(test, not(axtest)))]
+            inner: MaybeUninit::new(TaskLock::new()),
+        }
+    }
+
+    /// # Safety
+    /// The lock is initialized, its record remains live and stationary during
+    /// the borrow, and the caller is in preemptible task context.
+    #[track_caller]
+    pub unsafe fn lock(&self) -> TaskSpinLockGuard<'_> {
+        // SAFETY: Initialization and lifetime are established by the caller.
+        unsafe { self.inner.assume_init_ref() }.lock()
+    }
+
+    /// # Safety
+    /// The initialized lock is exclusively owned for teardown, with no guard,
+    /// waiter or future acquisition remaining. Invoke exactly once before free.
+    pub unsafe fn destroy(&mut self) {
+        // SAFETY: Exclusive teardown owns the single initialized native lock.
+        unsafe { self.inner.assume_init_drop() };
+    }
+}
+
+impl Default for TaskSpinLock {
     fn default() -> Self {
         Self::new()
     }
@@ -116,8 +174,8 @@ pub struct Kref {
 
 #[repr(C)]
 pub struct DmaFenceLock {
-    pub extern_lock: *mut Spinlock,
-    pub inline_lock: Spinlock,
+    pub extern_lock: *mut RawLock,
+    pub inline_lock: RawLock,
 }
 
 #[repr(C)]

@@ -192,8 +192,7 @@ mod tests {
     use crate::compat::drm::{
         runtime::{
             config::ENOENT,
-            locks::spin_lock_init,
-            types::{DmaFenceCb, DmaFenceOps, Spinlock},
+            types::{DmaFenceCb, DmaFenceOps, RawLock},
         },
         sync::dma_fence::{
             dma_fence_add_callback, dma_fence_init, dma_fence_is_signaled, dma_fence_signal,
@@ -215,9 +214,8 @@ mod tests {
         // and torn down within this test function.
         unsafe {
             let mut fence: DmaFence = core::mem::zeroed();
-            let mut lock: Spinlock = Spinlock::new();
+            let mut lock: RawLock = RawLock::new();
             let ops: DmaFenceOps = core::mem::zeroed();
-            spin_lock_init(&mut lock);
             dma_fence_init(&mut fence, &ops, &mut lock, 1, 2);
             let mut callback: DmaFenceCb = core::mem::zeroed();
             assert_eq!(
@@ -261,8 +259,7 @@ mod tests {
         // and its iterator references are released; the test retains one ref.
         unsafe {
             let ops: DmaFenceOps = core::mem::zeroed();
-            let mut lock: Spinlock = Spinlock::new();
-            spin_lock_init(&mut lock);
+            let mut lock: RawLock = RawLock::new();
             let mut fences: [DmaFence; 33] = core::mem::zeroed();
             let resv = DmaResv::default();
             for (index, fence) in fences.iter_mut().enumerate() {
@@ -295,8 +292,7 @@ mod tests {
     fn singleton_multi_fence_array_owns_kernel_allocated_member_buffer() {
         // SAFETY: Test exercises `DmaResv::singleton` with stack-allocated and initialized test fences.
         unsafe {
-            let mut lock: Spinlock = Spinlock::new();
-            spin_lock_init(&mut lock);
+            let mut lock: RawLock = RawLock::new();
             let ops: DmaFenceOps = core::mem::zeroed();
             let mut first: DmaFence = core::mem::zeroed();
             let mut second: DmaFence = core::mem::zeroed();

@@ -1,260 +1,138 @@
 // SPDX-License-Identifier: MIT
-// Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
-//
-//! Spin locks retain preemption and interrupt state across each critical section.
+//! Runtime checks for the DRM records' native scoped locks.
 
-use core::{
-    ffi::c_ulong,
-    mem::forget,
-};
+#[cfg(all(test, axtest))]
+mod axtests {
+    use ax_hal::cpu::interrupt::irqs_enabled;
+    use ax_task::thread::{TaskError, current::validate_blocking_context};
 
-#[cfg(any(not(test), axtest))]
-use super::irq;
-use crate::compat::drm::runtime::types::Spinlock;
-#[cfg(all(test, not(axtest)))]
-mod irq {
-    pub(super) use crate::compat::drm::test_support::{
-        host_irq_disable as irq_disable, host_irq_enable as irq_enable,
-        host_irq_restore as irq_restore, host_irq_save_disable as irq_save_disable,
-    };
-}
+    use crate::compat::drm::runtime::types::RawLock;
 
-/// Native scheduler guards used by DRM's C-shaped compatibility operations.
-///
-/// These are aliases rather than another DRM critical-section implementation;
-/// IRQ and preemption lifetime is owned by `ax_task::sync`.
-pub type NoPreempt = ax_task::sync::PreemptGuard;
-pub type NoPreemptIrqSave = ax_task::sync::PreemptIrqSaveGuard;
+    #[axtest::axtest]
+    fn spin_unlock_restores_nested_execution_context() {
+        let outer = RawLock::new();
+        let inner = RawLock::new();
+        let irq_enabled = irqs_enabled();
+        assert!(irq_enabled);
+        assert_eq!(validate_blocking_context(), Ok(()));
 
-#[inline]
-fn irq_save_flags() -> c_ulong {
-    irq::irq_save_disable()
-}
+        // SAFETY: Both initialized locks remain stationary until all guards drop.
+        unsafe {
+            let outer_guard = outer.lock();
+            assert_eq!(validate_blocking_context(), Err(TaskError::UnsafeContext));
+            // Return early from the inner scope without consuming the outer guard.
+            let inner_scope = || {
+                let _inner_guard = inner.lock_irqsave();
+                assert!(!irqs_enabled());
+            };
+            inner_scope();
+            assert_eq!(irqs_enabled(), irq_enabled);
+            assert_eq!(validate_blocking_context(), Err(TaskError::UnsafeContext));
+            drop(outer_guard);
+        }
+        assert_eq!(validate_blocking_context(), Ok(()));
 
-#[inline]
-fn irq_restore_flags(flags: c_ulong) {
-    // SAFETY: `flags` was returned by a matching prior `irq_save_disable()` call on the
-    // current CPU.
-    unsafe { irq::irq_restore(flags) };
-}
+        let irq_guard = ax_task::sync::IrqSaveGuard::new();
+        // SAFETY: The same live lock can be reacquired after each guard drops.
+        for _ in 0..2 {
+            let guard = unsafe { inner.lock_irqsave() };
+            assert!(!irqs_enabled());
+            drop(guard);
+            assert!(!irqs_enabled());
+        }
+        drop(irq_guard);
+        assert_eq!(irqs_enabled(), irq_enabled);
+        assert_eq!(validate_blocking_context(), Ok(()));
 
-/// Acquire the scheduler-owned raw spin lock while retaining the guard state
-/// through the C-shaped unlock entry point.
-unsafe fn raw_lock(lock: *mut Spinlock) {
-    // SAFETY: the pointer is required to reference live initialized storage.
-    let guard = unsafe { (*lock).raw().lock() };
-    // The Linux-shaped API returns no Rust guard. `force_unlock` below is the
-    // matching release and is the only raw escape at this compatibility edge.
-    forget(guard);
-}
+        let worker = crate::task::kernel_thread_builder("drm-raw-guard-exit".into())
+            .spawn(|| {
+                ax_task::thread::current::sleep(core::time::Duration::from_millis(1));
+            })
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(validate_blocking_context(), Ok(()));
+    }
 
-/// Release a scheduler-owned raw spin lock acquired by `raw_lock`.
-unsafe fn raw_unlock(lock: *mut Spinlock) {
-    // SAFETY: the caller owns the matching lock acquisition.
-    unsafe { (*lock).raw().force_unlock() };
-}
+    #[axtest::axtest]
+    fn master_lookup_contends_through_the_native_rt_lock() {
+        use alloc::{boxed::Box, sync::Arc};
+        use core::sync::atomic::{AtomicBool, Ordering};
 
-#[inline]
-fn lock_ptr(lock: &mut Spinlock) -> *mut Spinlock {
-    lock as *mut Spinlock
-}
+        use ax_task::{sync::WaitQueue, thread::ThreadState};
 
-/// Initialize the lock word before sharing it with other CPUs.
-///
-/// This corresponds to Linux `spin_lock_init()`: the four-byte raw lock word
-/// is reset to its unlocked state. The caller must ensure no CPU currently
-/// holds or is attempting to acquire this lock.
-#[inline]
-pub fn spin_lock_init(lock: &mut Spinlock) {
-    // SAFETY: the mutable reference proves exclusive initialization.
-    *lock = Spinlock::new();
-}
+        use crate::compat::drm::session::{auth::drm_file_get_master, file_types::DrmFile};
 
-/// Acquire a spin lock with local IRQs disabled, preserving their prior state.
-#[inline]
-pub fn spin_lock_irqsave(lock: &mut Spinlock, flags: &mut c_ulong) {
-    // Linux v7.2's x86 generic raw-spin path orders these as irq-save then
-    // preempt-disable, followed by the atomic lock acquisition.
-    let saved = irq_save_flags();
-    // SAFETY: the reference is live and initialized.
-    unsafe { raw_lock(lock_ptr(lock)) };
-    *flags = saved;
-}
-
-/// Release a spin lock and restore the exact incoming local IRQ state.
-#[inline]
-pub fn spin_unlock_irqrestore(lock: &mut Spinlock, flags: c_ulong) {
-    // Linux v7.2 restores IRQ state after unlocking and before preempt-enable.
-    // SAFETY: the reference is live and correctly aligned; caller must own the
-    // lock and pass the flags returned by the matching irqsave call.
-    unsafe { raw_unlock(lock_ptr(lock)) };
-    irq_restore_flags(flags);
-}
-
-/// Acquire a spin lock after unconditionally disabling local IRQs.
-#[inline]
-pub fn spin_lock_irq(lock: &mut Spinlock) {
-    local_irq_disable();
-    // SAFETY: the reference is live and initialized.
-    unsafe { raw_lock(lock_ptr(lock)) };
-}
-
-/// Release a spin lock and unconditionally enable local IRQs.
-///
-/// Like Linux `spin_unlock_irq`, this does not restore a saved IRQ state; the
-/// matching caller contract requires IRQs to be enabled at the end.
-#[inline]
-pub fn spin_unlock_irq(lock: &mut Spinlock) {
-    // SAFETY: the reference is live and correctly aligned; caller must own the
-    // lock, matching Linux spin_unlock_irq's contract.
-    unsafe { raw_unlock(lock_ptr(lock)) };
-    local_irq_enable();
-}
-
-/// Disable local interrupts without changing their saved state.
-#[inline]
-pub fn local_irq_disable() {
-    irq::irq_disable();
-}
-
-/// Enable local interrupts unconditionally, as Linux local_irq_enable does.
-#[inline]
-pub fn local_irq_enable() {
-    irq::irq_enable();
-}
-
-/// Acquire a spin lock through a Linux-style raw pointer.
-///
-/// # Safety
-/// `lock` must be a non-null, aligned pointer to a live lock initialized by
-/// `spin_lock_init`; it must remain valid for the duration of the call.
-#[inline]
-pub unsafe fn spin_lock_raw(lock: *mut Spinlock) {
-    // SAFETY: required by this function's contract.
-    unsafe { raw_lock(lock) };
-}
-
-/// Release a spin lock through a Linux-style raw pointer.
-///
-/// # Safety
-/// `lock` must meet `spin_lock_raw`'s pointer requirements and be held by the
-/// current execution context.
-#[inline]
-pub unsafe fn spin_unlock_raw(lock: *mut Spinlock) {
-    // SAFETY: required by this function's contract.
-    unsafe { raw_unlock(lock) };
-}
-
-/// Acquire a spin lock with IRQ-save semantics through a raw pointer.
-///
-/// # Safety
-/// `lock` must meet `spin_lock_raw`'s pointer requirements.
-#[inline]
-pub unsafe fn spin_lock_irqsave_raw(lock: *mut Spinlock, flags: &mut c_ulong) {
-    let saved = irq_save_flags();
-    // SAFETY: required by this function's contract.
-    unsafe { raw_lock(lock) };
-    *flags = saved;
-}
-
-/// Release a spin lock with IRQ restoration through a raw pointer.
-///
-/// # Safety
-/// `lock` must meet `spin_lock_raw`'s requirements, be held by the current
-/// context, and `flags` must come from its matching irqsave operation.
-#[inline]
-pub unsafe fn spin_unlock_irqrestore_raw(lock: *mut Spinlock, flags: c_ulong) {
-    // SAFETY: required by this function's contract.
-    unsafe { raw_unlock(lock) };
-    irq_restore_flags(flags);
-}
-
-/// Acquire a spin lock with IRQ-disable semantics through a raw pointer.
-///
-/// # Safety
-/// `lock` must meet `spin_lock_raw`'s pointer requirements.
-#[inline]
-pub unsafe fn spin_lock_irq_raw(lock: *mut Spinlock) {
-    local_irq_disable();
-    // SAFETY: required by this function's contract.
-    unsafe { raw_lock(lock) };
-}
-
-/// Release a spin lock and unconditionally enable IRQs through a raw pointer.
-///
-/// # Safety
-/// `lock` must meet `spin_lock_raw`'s requirements and be held by the current
-/// context. Callers must require IRQs to be enabled after unlock.
-#[inline]
-pub unsafe fn spin_unlock_irq_raw(lock: *mut Spinlock) {
-    // SAFETY: required by this function's contract.
-    unsafe { raw_unlock(lock) };
-    local_irq_enable();
+        let file = Box::new(DrmFile::default());
+        // The fixture retains this stationary, initialized file until join.
+        let file_address = (&*file as *const DrmFile) as usize;
+        let start = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(WaitQueue::new());
+        let contender = crate::task::kernel_thread_builder("drm-master-lookup".into())
+            .spawn({
+                let start = start.clone();
+                let entered = entered.clone();
+                let ready = ready.clone();
+                move || {
+                    ready.wait_until(|| start.load(Ordering::Acquire));
+                    entered.store(true, Ordering::Release);
+                    // SAFETY: The fixture owns the file through this join and
+                    // its master pointer is immutable while the lookup runs.
+                    assert!(unsafe { drm_file_get_master(file_address as *mut DrmFile) }.is_null());
+                }
+            })
+            .unwrap();
+        // SAFETY: Default initialized the lock; the Box remains live and fixed.
+        let guard = unsafe { file.master_lookup_lock.lock() };
+        assert!(irqs_enabled(), "RT locking must not mask hardware IRQs");
+        assert_eq!(validate_blocking_context(), Err(TaskError::UnsafeContext));
+        start.store(true, Ordering::Release);
+        ready.notify_all();
+        let end = ax_hal::time::monotonic_time_nanos() + 2_000_000_000;
+        while !entered.load(Ordering::Acquire) || contender.state() != ThreadState::Blocked {
+            assert!(
+                ax_hal::time::monotonic_time_nanos() < end,
+                "RT lookup did not block"
+            );
+            core::hint::spin_loop();
+        }
+        drop(guard);
+        contender.join().unwrap();
+        assert!(irqs_enabled());
+        assert_eq!(validate_blocking_context(), Ok(()));
+    }
 }
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
-    use alloc::vec::Vec;
-    use core::{
-        cell::UnsafeCell,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
-    use std::sync::Arc;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use super::*;
-
-    struct SharedSpinlock(UnsafeCell<Spinlock>);
-
-    // SAFETY: all accesses after initialization go through the scheduler raw
-    // spin-lock operations; the storage itself is never read non-atomically.
-    unsafe impl Sync for SharedSpinlock {}
-
-    impl SharedSpinlock {
-        fn new() -> Self {
-            Self(UnsafeCell::new(Spinlock::new()))
-        }
-
-        fn ptr(&self) -> *mut Spinlock {
-            self.0.get()
-        }
-    }
+    use crate::compat::drm::runtime::types::RawLock;
 
     #[test]
     fn spin_lock_is_mutually_exclusive_across_threads() {
-        const THREADS: usize = 6;
-        const ITERATIONS: usize = 4_000;
-
-        let lock = Arc::new(SharedSpinlock::new());
+        let lock = Arc::new(RawLock::new());
         let inside = Arc::new(AtomicBool::new(false));
-        let overlap = Arc::new(AtomicUsize::new(0));
         let counter = Arc::new(AtomicUsize::new(0));
-        let mut workers = Vec::new();
-
-        for _ in 0..THREADS {
-            let lock = Arc::clone(&lock);
-            let inside = Arc::clone(&inside);
-            let overlap = Arc::clone(&overlap);
-            let counter = Arc::clone(&counter);
+        let mut workers = alloc::vec::Vec::new();
+        for _ in 0..6 {
+            let lock = lock.clone();
+            let inside = inside.clone();
+            let counter = counter.clone();
             workers.push(std::thread::spawn(move || {
-                for _ in 0..ITERATIONS {
-                    // SAFETY: SharedSpinlock initializes once and only exposes
-                    // this valid pointer to the actual lock operations.
-                    unsafe { spin_lock_raw(lock.ptr()) };
-                    if inside.swap(true, Ordering::SeqCst) {
-                        overlap.fetch_add(1, Ordering::Relaxed);
-                    }
+                for _ in 0..4_000 {
+                    // SAFETY: Arc pins this initialized lock throughout the borrow.
+                    let _guard = unsafe { lock.lock() };
+                    assert!(!inside.swap(true, Ordering::SeqCst));
                     counter.fetch_add(1, Ordering::Relaxed);
                     inside.store(false, Ordering::SeqCst);
-                    // SAFETY: this thread holds the lock acquired above.
-                    unsafe { spin_unlock_raw(lock.ptr()) };
                 }
             }));
         }
-
         for worker in workers {
-            worker.join().expect("spinlock worker panicked");
+            worker.join().unwrap();
         }
-        assert_eq!(overlap.load(Ordering::Relaxed), 0);
-        assert_eq!(counter.load(Ordering::Relaxed), THREADS * ITERATIONS);
+        assert_eq!(counter.load(Ordering::Relaxed), 24_000);
     }
 }

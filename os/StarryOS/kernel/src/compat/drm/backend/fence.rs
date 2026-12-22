@@ -31,7 +31,7 @@ use crate::compat::drm::{
     runtime::{
         config::GFP_KERNEL,
         memory::{kfree, kmalloc},
-        types::{DmaFence, DmaFenceOps, Spinlock},
+        types::{DmaFence, DmaFenceOps, RawLock},
         worker,
         workqueue::{WorkItem, queue_work},
     },
@@ -49,7 +49,7 @@ const NEG_EIO: i32 = -crate::compat::drm::runtime::config::EIO;
 #[repr(C)]
 struct RdifFence {
     base: DmaFence,
-    lock: Spinlock,
+    lock: RawLock,
 }
 
 #[repr(C)]
@@ -341,7 +341,7 @@ fn allocate_fence() -> *mut DmaFence {
     // SAFETY: The DRM allocation has the required size/alignment. Initialize
     // the external lock before dma_fence_init.
     unsafe {
-        ptr::addr_of_mut!((*allocation).lock).write(Spinlock::new());
+        ptr::addr_of_mut!((*allocation).lock).write(RawLock::new());
         dma_fence_init(
             ptr::addr_of_mut!((*allocation).base),
             ptr::addr_of!(FENCE_OPS),

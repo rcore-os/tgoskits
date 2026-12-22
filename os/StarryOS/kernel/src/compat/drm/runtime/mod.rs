@@ -1,7 +1,5 @@
 //! Workers and synchronization used by the display and render paths.
 #[cfg(any(not(test), axtest))]
-mod irq;
-#[cfg(any(not(test), axtest))]
 mod scheduler;
 #[cfg(any(not(test), axtest))]
 pub(crate) fn relax() {
@@ -28,7 +26,8 @@ pub(crate) mod events;
 pub(crate) mod kernel_types;
 pub(crate) mod kmsg_dump_types;
 pub(crate) mod list;
-pub(crate) mod locks;
+#[cfg(test)]
+mod locks;
 pub(crate) mod memory;
 pub(crate) mod mutex;
 pub(crate) mod signal;

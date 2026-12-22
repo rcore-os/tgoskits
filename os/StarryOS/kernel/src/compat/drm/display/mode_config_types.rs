@@ -18,7 +18,7 @@ use crate::compat::drm::{
         property_types::DrmProperty,
     },
     runtime::{
-        types::{ListHead, Mutex, Spinlock},
+        types::{ListHead, Mutex, TaskSpinLock},
         workqueue::WorkItem,
     },
     session::{device_types::DrmDevice, file_types::DrmFile},
@@ -51,7 +51,7 @@ pub struct DrmModeConfig {
     pub fb_lock: Mutex,
     pub num_fb: i32,
     pub fb_list: ListHead,
-    pub connector_list_lock: Spinlock,
+    pub connector_list_lock: TaskSpinLock,
     pub num_connector: i32,
     pub(crate) connector_indices: core::sync::atomic::AtomicU32,
     pub connector_list: ListHead,
@@ -62,7 +62,6 @@ pub struct DrmModeConfig {
     pub encoder_list: ListHead,
     pub num_total_plane: i32,
     pub plane_list: ListHead,
-    pub panic_lock: Spinlock,
     pub num_crtc: i32,
     pub crtc_list: ListHead,
     pub property_list: ListHead,
@@ -132,7 +131,5 @@ pub struct DrmModeConfig {
     pub cursor_height: u32,
     pub helper_private: *mut DrmModeConfigHelperFuncs,
 }
-
-
 
 const _: () = assert!(size_of::<ListHead>() == 16);

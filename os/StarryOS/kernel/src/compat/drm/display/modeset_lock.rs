@@ -9,7 +9,8 @@ use core::{
 };
 
 #[cfg(any(not(test), axtest))]
-use crate::compat::drm::runtime::locks::NoPreempt;
+use ax_task::sync::PreemptGuard;
+
 #[cfg(all(test, not(axtest)))]
 use crate::compat::drm::test_support::{host_wait_timeout_until, host_wake_all};
 use crate::compat::drm::{
@@ -92,7 +93,7 @@ impl Contention {
 /// permitted while accessing contention metadata.
 unsafe fn inspect<T>(lock: *mut DrmModesetLock, f: impl FnOnce(&mut Contention) -> T) -> T {
     #[cfg(any(not(test), axtest))]
-    let _guard = NoPreempt::new();
+    let _guard = PreemptGuard::new();
     // SAFETY: The modeset object stays live during the operation.
     let mut state = unsafe { (*lock).state.lock() };
     f(&mut state)

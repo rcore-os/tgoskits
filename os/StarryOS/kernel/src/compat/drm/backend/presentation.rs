@@ -1,15 +1,12 @@
 //! Display event ownership moves from command completion to presentation.
 
-use crate::compat::drm::{
-    display::{
-        crtc_types::DrmCrtc,
-        vblank::{
-            drm_crtc_arm_vblank_event, drm_crtc_send_vblank_event, drm_crtc_vblank_get,
-            drm_dev_has_vblank,
-        },
-        vblank_types::DrmPendingVblankEvent,
+use crate::compat::drm::display::{
+    crtc_types::DrmCrtc,
+    vblank::{
+        drm_crtc_arm_vblank_event, drm_crtc_send_vblank_event, drm_crtc_vblank_get,
+        drm_dev_has_vblank,
     },
-    runtime::locks::{spin_lock_irq, spin_unlock_irq},
+    vblank_types::DrmPendingVblankEvent,
 };
 
 /// # Safety
@@ -27,7 +24,8 @@ pub(super) unsafe fn send_event(crtc: *mut DrmCrtc, event: *mut DrmPendingVblank
         if dev.is_null() {
             return;
         }
-        spin_lock_irq(&mut (*dev).event_lock);
+        let lock_ref_1 = &(*dev).event_lock;
+        let lock_guard_1 = lock_ref_1.lock_irqsave();
         if drm_dev_has_vblank(dev) && drm_crtc_vblank_get(crtc) == 0 {
             // The queued event consumes the vblank reference on delivery and
             // signals its out-fence with the same sequence/timestamp boundary.
@@ -36,7 +34,7 @@ pub(super) unsafe fn send_event(crtc: *mut DrmCrtc, event: *mut DrmPendingVblank
             // Disabled CRTCs or devices without vblank have no future edge.
             drm_crtc_send_vblank_event(crtc, event);
         }
-        spin_unlock_irq(&mut (*dev).event_lock);
+        drop(lock_guard_1);
     }
 }
 
@@ -83,6 +81,14 @@ pub(crate) mod tests {
             let mut funcs: DrmCrtcFuncs = core::mem::zeroed();
             let mut file = DrmFile::default();
             let hw = AtomicU32::new(0);
+            ptr::addr_of_mut!(dev.event_lock)
+                .write(crate::compat::drm::runtime::types::RawLock::new());
+            ptr::addr_of_mut!(dev.vbl_lock)
+                .write(crate::compat::drm::runtime::types::RawLock::new());
+            ptr::addr_of_mut!(dev.vblank_time_lock)
+                .write(crate::compat::drm::runtime::types::RawLock::new());
+            ptr::addr_of_mut!(vblank.seqlock.lock)
+                .write(crate::compat::drm::runtime::types::RawLock::new());
             dev.driver = ptr::addr_of!(driver).cast_mut();
             dev.driver_features = driver.driver_features;
             dev.dev_private = ptr::addr_of!(hw).cast_mut().cast();

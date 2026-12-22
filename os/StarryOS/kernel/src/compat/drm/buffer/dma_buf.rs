@@ -23,7 +23,6 @@ use crate::compat::drm::{
     runtime::{
         config::{EINVAL, ENOMEM, EOPNOTSUPP, GFP_KERNEL, err_ptr, is_err, ptr_err},
         list::{init_list_head, list_add_tail, list_del_init, list_empty},
-        locks::{spin_lock_init, spin_lock_raw, spin_unlock_raw},
         memory::{kfree, kmalloc},
     },
     session::{
@@ -203,6 +202,7 @@ unsafe extern "C" fn dma_buf_file_release(file: *mut AnonFile) -> c_int {
         if (*dmabuf).resv == dmabuf.add(1).cast::<DmaResv>() {
             ptr::drop_in_place((*dmabuf).resv);
         }
+        (*dmabuf).name_lock.destroy();
         kfree(dmabuf);
     }
     0
@@ -269,7 +269,8 @@ pub unsafe extern "C" fn dma_buf_export(exp_info: *const DmaBufExportInfo) -> *m
             info.resv
         };
         init_list_head(ptr::addr_of_mut!((*dmabuf).attachments));
-        spin_lock_init(&mut (*dmabuf).name_lock);
+        core::ptr::addr_of_mut!((*dmabuf).name_lock)
+            .write(crate::compat::drm::runtime::types::TaskSpinLock::new());
     }
 
     // SAFETY: The file owns the initialized payload on success.
@@ -281,6 +282,7 @@ pub unsafe extern "C" fn dma_buf_export(exp_info: *const DmaBufExportInfo) -> *m
             if info.resv.is_null() {
                 ptr::drop_in_place((*dmabuf).resv);
             }
+            (*dmabuf).name_lock.destroy();
             kfree(dmabuf)
         };
         return err_ptr(error);
@@ -348,12 +350,13 @@ pub unsafe extern "C" fn dma_buf_attach(
                 return err_ptr(ret);
             }
         }
-        spin_lock_raw(ptr::addr_of_mut!((*dmabuf).name_lock));
+        let lock_ref_1 = &(*dmabuf).name_lock;
+        let lock_guard_1 = lock_ref_1.lock();
         list_add_tail(
             ptr::addr_of_mut!((*attach).node),
             ptr::addr_of_mut!((*dmabuf).attachments),
         );
-        spin_unlock_raw(ptr::addr_of_mut!((*dmabuf).name_lock));
+        drop(lock_guard_1);
     }
     attach
 }
@@ -379,13 +382,14 @@ pub unsafe extern "C" fn dma_buf_detach(dmabuf: *mut DmaBuf, attach: *mut DmaBuf
     // SAFETY: `attach` is confirmed attached to `dmabuf`. Unlinking `(*attach).node` from
     // `(*dmabuf).attachments` under `name_lock`, calling exporter `detach` callback, and freeing `attach`.
     unsafe {
-        spin_lock_raw(ptr::addr_of_mut!((*dmabuf).name_lock));
+        let lock_ref_2 = &(*dmabuf).name_lock;
+        let lock_guard_2 = lock_ref_2.lock();
         if list_empty(&*ptr::addr_of!((*attach).node)) {
-            spin_unlock_raw(ptr::addr_of_mut!((*dmabuf).name_lock));
+            drop(lock_guard_2);
             return;
         }
         list_del_init(ptr::addr_of_mut!((*attach).node));
-        spin_unlock_raw(ptr::addr_of_mut!((*dmabuf).name_lock));
+        drop(lock_guard_2);
 
         if let Some(detach) = (*dmabuf).ops.as_ref().and_then(|ops| ops.detach) {
             detach(dmabuf, attach);

@@ -30,9 +30,6 @@ use crate::compat::drm::{
     },
     runtime::{
         config::{EBUSY, EINVAL, ENOMEM, EOPNOTSUPP, ERANGE, GFP_KERNEL, HZ, is_err, ptr_err},
-        locks::{
-            spin_lock_irqsave_raw, spin_lock_raw, spin_unlock_irqrestore_raw, spin_unlock_raw,
-        },
         memory::{kref_get, kref_init, kref_put},
     },
     session::device_types::DrmDevice,
@@ -2049,7 +2046,9 @@ unsafe fn stall_checks(crtc: *mut DrmCrtc, nonblock: bool) -> i32 {
         let mut completed: bool;
         let mut i = 0;
 
-        spin_lock_raw(core::ptr::addr_of_mut!((*crtc).commit_lock));
+        let lock_ref_1 = &(*crtc).commit_lock;
+
+        let lock_guard_1 = lock_ref_1.lock();
         let head = core::ptr::addr_of_mut!((*crtc).commit_list);
         let mut cur = (*head).next;
         while cur != head {
@@ -2060,7 +2059,7 @@ unsafe fn stall_checks(crtc: *mut DrmCrtc, nonblock: bool) -> i32 {
             if i == 0 {
                 completed = (*commit).flip_done.is_done();
                 if !completed && nonblock {
-                    spin_unlock_raw(core::ptr::addr_of_mut!((*crtc).commit_lock));
+                    drop(lock_guard_1);
                     return -EBUSY;
                 }
             } else if i == 1 {
@@ -2070,7 +2069,7 @@ unsafe fn stall_checks(crtc: *mut DrmCrtc, nonblock: bool) -> i32 {
             i += 1;
             cur = (*cur).next;
         }
-        spin_unlock_raw(core::ptr::addr_of_mut!((*crtc).commit_lock));
+        drop(lock_guard_1);
 
         if stall_commit.is_null() {
             return 0;
@@ -2303,8 +2302,9 @@ pub unsafe extern "C" fn drm_atomic_helper_fake_vblank(state: *mut DrmAtomicComm
                 continue;
             }
 
-            let mut flags: core::ffi::c_ulong = 0;
-            spin_lock_irqsave_raw(core::ptr::addr_of_mut!((*dev).event_lock), &mut flags);
+            let lock_ref_2 = &(*dev).event_lock;
+
+            let lock_guard_2 = lock_ref_2.lock_irqsave();
             if !(*new_crtc_state).event.is_null() {
                 crate::compat::drm::display::vblank::drm_crtc_send_vblank_event(
                     crtc,
@@ -2312,7 +2312,7 @@ pub unsafe extern "C" fn drm_atomic_helper_fake_vblank(state: *mut DrmAtomicComm
                 );
                 (*new_crtc_state).event = core::ptr::null_mut();
             }
-            spin_unlock_irqrestore_raw(core::ptr::addr_of_mut!((*dev).event_lock), flags);
+            drop(lock_guard_2);
         }
     }
 }
@@ -2466,11 +2466,13 @@ pub unsafe extern "C" fn drm_atomic_helper_commit_cleanup_done(state: *mut DrmAt
             let commit = (*old_crtc_state).commit;
             (*commit).cleanup_done.complete_all();
 
-            spin_lock_raw(core::ptr::addr_of_mut!((*crtc).commit_lock));
+            let lock_ref_3 = &(*crtc).commit_lock;
+
+            let lock_guard_3 = lock_ref_3.lock();
             crate::compat::drm::runtime::list::list_del(core::ptr::addr_of_mut!(
                 (*commit).commit_entry
             ));
-            spin_unlock_raw(core::ptr::addr_of_mut!((*crtc).commit_lock));
+            drop(lock_guard_3);
         }
 
         if !(*state).fake_commit.is_null() {
@@ -2996,12 +2998,13 @@ unsafe fn swap_state(state: *mut DrmAtomicCommit) {
             (*crtc).state = new_crtc_state;
 
             if !(*new_crtc_state).commit.is_null() {
-                spin_lock_raw(core::ptr::addr_of_mut!((*crtc).commit_lock));
+                let lock_ref_4 = &(*crtc).commit_lock;
+                let lock_guard_4 = lock_ref_4.lock();
                 crate::compat::drm::runtime::list::list_add(
                     core::ptr::addr_of_mut!((*(*new_crtc_state).commit).commit_entry),
                     core::ptr::addr_of_mut!((*crtc).commit_list),
                 );
-                spin_unlock_raw(core::ptr::addr_of_mut!((*crtc).commit_lock));
+                drop(lock_guard_4);
 
                 (*(*new_crtc_state).commit).event = core::ptr::null_mut();
             }
@@ -3592,7 +3595,8 @@ mod pre_swap_tests {
             crate::compat::drm::runtime::mutex::mutex_init(core::ptr::addr_of_mut!(
                 (*dev).filelist_mutex
             ));
-            crate::compat::drm::runtime::locks::spin_lock_init(&mut (*dev).event_lock);
+            core::ptr::addr_of_mut!((*dev).event_lock)
+                .write(crate::compat::drm::runtime::types::RawLock::new());
             crate::compat::drm::runtime::list::init_list_head(core::ptr::addr_of_mut!(
                 (*dev).filelist
             ));

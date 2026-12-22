@@ -35,7 +35,6 @@ use crate::compat::drm::{
         assert::warn_on,
         config::{EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP},
         list::{init_list_head, list_add_tail, list_del, list_del_init, list_empty},
-        locks::{spin_lock_irq, spin_lock_irqsave, spin_unlock_irq, spin_unlock_irqrestore},
         memory::kfree,
         mutex::mutex_init,
         types::ListHead,
@@ -181,10 +180,10 @@ pub(crate) unsafe fn drm_connector_free_work_fn(work: *mut WorkItem) {
             .cast::<DrmDevice>();
         // Detach the entire batch under the same lock as iterator release.
         // Destructors may take modeset locks, so run them after unlocking.
-        let mut flags = 0;
-        spin_lock_irqsave(&mut (*config).connector_list_lock, &mut flags);
+        let lock_ref_1 = &(*config).connector_list_lock;
+        let lock_guard_1 = lock_ref_1.lock();
         let mut connector = core::mem::take(&mut (*config).retired_connectors);
-        spin_unlock_irqrestore(&mut (*config).connector_list_lock, flags);
+        drop(lock_guard_1);
         while !connector.is_null() {
             let next = (*connector).next_retired;
             drm_mode_object_unregister(dev, core::ptr::addr_of_mut!((*connector).base));
@@ -335,13 +334,15 @@ unsafe fn drm_connector_add(connector: *mut DrmConnector) {
             return;
         }
 
-        spin_lock_irq(&mut (*config).connector_list_lock);
+        let lock_ref_2 = &(*config).connector_list_lock;
+
+        let lock_guard_2 = lock_ref_2.lock();
         list_add_tail(
             core::ptr::addr_of_mut!((*connector).head),
             core::ptr::addr_of_mut!((*config).connector_list),
         );
         (*config).num_connector += 1;
-        spin_unlock_irq(&mut (*config).connector_list_lock);
+        drop(lock_guard_2);
     }
 }
 
@@ -358,10 +359,12 @@ unsafe fn drm_connector_remove(connector: *mut DrmConnector) {
             return;
         }
 
-        spin_lock_irq(&mut (*dev).mode_config.connector_list_lock);
+        let lock_ref_3 = &(*dev).mode_config.connector_list_lock;
+
+        let lock_guard_3 = lock_ref_3.lock();
         list_del_init(core::ptr::addr_of_mut!((*connector).head));
         (*dev).mode_config.num_connector -= 1;
-        spin_unlock_irq(&mut (*dev).mode_config.connector_list_lock);
+        drop(lock_guard_3);
     }
 }
 
@@ -664,9 +667,10 @@ pub unsafe extern "C" fn drm_connector_list_iter_next(
     unsafe {
         let old_conn = (*iter).conn;
         let config = core::ptr::addr_of_mut!((*(*iter).dev).mode_config);
-        let mut flags: u64 = 0;
 
-        spin_lock_irqsave(&mut (*config).connector_list_lock, &mut flags);
+        let lock_ref_4 = &(*config).connector_list_lock;
+
+        let lock_guard_4 = lock_ref_4.lock();
         let list_head_ptr = core::ptr::addr_of_mut!((*config).connector_list);
         let mut lhead: *mut ListHead = if !old_conn.is_null() {
             core::ptr::addr_of_mut!((*old_conn).head)
@@ -690,7 +694,7 @@ pub unsafe extern "C" fn drm_connector_list_iter_next(
         if !old_conn.is_null() {
             __drm_connector_put_safe(old_conn);
         }
-        spin_unlock_irqrestore(&mut (*config).connector_list_lock, flags);
+        drop(lock_guard_4);
 
         (*iter).conn
     }
@@ -705,13 +709,13 @@ pub unsafe extern "C" fn drm_connector_list_iter_end(iter: *mut DrmConnectorList
     // SAFETY: `iter` is valid and `iter.dev` is still set; the reference in `iter.conn` is dropped under `connector_list_lock`, the lock the iterator took.
     unsafe {
         let config = core::ptr::addr_of_mut!((*(*iter).dev).mode_config);
-        let mut flags: u64 = 0;
 
         (*iter).dev = core::ptr::null_mut();
         if !(*iter).conn.is_null() {
-            spin_lock_irqsave(&mut (*config).connector_list_lock, &mut flags);
+            let lock_ref_5 = &(*config).connector_list_lock;
+            let lock_guard_5 = lock_ref_5.lock();
             __drm_connector_put_safe((*iter).conn);
-            spin_unlock_irqrestore(&mut (*config).connector_list_lock, flags);
+            drop(lock_guard_5);
         }
     }
 }
