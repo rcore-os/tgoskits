@@ -154,25 +154,9 @@ pub(super) fn prepare(qemu: &mut QemuConfig, case: &AxvisorQemuCase) -> Result<H
         }
     }
     ensure!(resolved.next().is_none(), "unclaimed serial steps");
+    let cleanup_seconds = cleanup_allowance(&members)?;
     let mut endpoint: Option<(ForwardingEndpoint, PathBuf)> = None;
     for member in &members {
-        for command in member
-            .config
-            .case_cleanup_steps
-            .iter()
-            .filter_map(|step| step.after_shell_cmd.as_deref())
-        {
-            ensure!(
-                member
-                    .steps
-                    .iter()
-                    .filter(|step| step.shell_cmd.as_deref() == Some(command))
-                    .count()
-                    == 1,
-                "cleanup guard must match one resolved shell command in {}: {command:?}",
-                member.path.display()
-            );
-        }
         if let Some(config) = &member.config.host_http_probe {
             ensure!(
                 config.connect_timeout_secs > 0 && config.request_timeout_secs > 0,
@@ -197,22 +181,6 @@ pub(super) fn prepare(qemu: &mut QemuConfig, case: &AxvisorQemuCase) -> Result<H
         .initramfs
         .as_ref()
         .map(|p| PathBuf::from(p).with_extension("configs"));
-    for member in &members {
-        ensure!(
-            !member.prerequisite || member.config.case_cleanup_steps.is_empty(),
-            "declare prerequisite cleanup on its owning case, not {}",
-            member.path.display()
-        );
-    }
-    let cleanup_seconds = members.iter().try_fold(0_u64, |seconds, member| {
-        if member.config.case_cleanup_steps.is_empty() {
-            Ok(seconds)
-        } else {
-            seconds
-                .checked_add(member.config.cleanup_timeout)
-                .context("boot group cleanup allowance overflow")
-        }
-    })?;
     let guard = QemuChecks::start(qemu, cleanup_seconds, move |serial, deadline, stop| {
         let context = CheckContext {
             address: address.as_deref(),
@@ -225,6 +193,48 @@ pub(super) fn prepare(qemu: &mut QemuConfig, case: &AxvisorQemuCase) -> Result<H
     Ok(HostChecks(Some(guard)))
 }
 
+// The expansion orders each case's effective prerequisites just before its owner.
+fn case_windows(members: &[Member]) -> impl Iterator<Item = Result<(&[Member], &Member)>> {
+    members
+        .split_inclusive(|member| !member.prerequisite)
+        .map(|window| {
+            let owner = window
+                .last()
+                .filter(|member| !member.prerequisite)
+                .context("prerequisite without an owning case")?;
+            Ok((window, owner))
+        })
+}
+
+fn cleanup_allowance(members: &[Member]) -> Result<u64> {
+    case_windows(members).try_fold(0_u64, |seconds, case| {
+        let (window, owner) = case?;
+        let cleanup = &owner.config.case_cleanup_steps;
+        if cleanup.is_empty() {
+            return Ok(seconds);
+        }
+        for command in cleanup
+            .iter()
+            .filter_map(|step| step.after_shell_cmd.as_deref())
+        {
+            let matches = window
+                .iter()
+                .flat_map(|member| &member.steps)
+                .filter(|step| step.shell_cmd.as_deref() == Some(command))
+                .count();
+            ensure!(
+                matches == 1,
+                "cleanup guard in {} must match exactly one resolved shell command in its case \
+                 window: {command:?} matched {matches}",
+                owner.path.display()
+            );
+        }
+        seconds
+            .checked_add(owner.config.cleanup_timeout)
+            .context("boot group cleanup allowance overflow")
+    })
+}
+
 struct CheckContext<'a> {
     address: Option<&'a str>,
     builtin: Option<&'a Path>,
@@ -234,24 +244,16 @@ struct CheckContext<'a> {
 
 fn run_cases(
     serial: &mut SerialChecks,
-    mut members: &[Member],
+    members: &[Member],
     mut group_deadline: Instant,
     context: &CheckContext<'_>,
 ) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     let mut first = true;
-    while !members.is_empty() {
-        // Prerequisites expanded immediately before a member belong to that
-        // member's execution window, including when a prerequisite fails.
-        let end = members
-            .iter()
-            .position(|member| !member.prerequisite)
-            .context("prerequisite without an owning case")?;
-        let (case_members, remaining) = members.split_at(end + 1);
-        let owner = &case_members[end];
-        members = remaining;
-        let mut started = BTreeSet::new();
-        let result = case_members.iter().try_for_each(|member| {
+    for case in case_windows(members) {
+        let (window, owner) = case?;
+        let mut attempted = BTreeSet::new();
+        let result = window.iter().try_for_each(|member| {
             let start = if first {
                 first = false;
                 serial.connected_at()?
@@ -260,20 +262,21 @@ fn run_cases(
             };
             let deadline = member_deadline(start, member.budget, group_deadline)?;
             run_member(serial, member, deadline, context, &mut output, |command| {
-                if !member.prerequisite
-                    && member
-                        .config
-                        .case_cleanup_steps
-                        .iter()
-                        .any(|step| step.after_shell_cmd.as_deref() == Some(command))
+                // SerialChecks observes the command just before its first write.
+                // A failed write or assertion cannot prove the resource absent.
+                if owner
+                    .config
+                    .case_cleanup_steps
+                    .iter()
+                    .any(|step| step.after_shell_cmd.as_deref() == Some(command))
                 {
-                    started.insert(command.to_owned());
+                    attempted.insert(command.to_owned());
                 }
             })
             .with_context(|| format!("check {}", member.path.display()))
         });
         let cleanup_started = Instant::now();
-        let verdict = finalize_case(result, || run_case_cleanup(serial, owner, &started));
+        let verdict = finalize_case(result, || run_case_cleanup(serial, owner, &attempted));
         let verdict = if owner.config.case_cleanup_steps.is_empty() {
             verdict
         } else {
@@ -384,7 +387,7 @@ fn finalize_case(check: Result<()>, cleanup: impl FnOnce() -> Result<()>) -> Res
 fn run_case_cleanup(
     serial: &mut SerialChecks,
     member: &Member,
-    started: &BTreeSet<String>,
+    attempted: &BTreeSet<String>,
 ) -> Result<()> {
     if member.config.case_cleanup_steps.is_empty() {
         return Ok(());
@@ -401,7 +404,7 @@ fn run_case_cleanup(
         .rev()
         .filter_map(|(index, cleanup)| {
             if let Some(command) = &cleanup.after_shell_cmd
-                && !started.contains(command)
+                && !attempted.contains(command)
             {
                 println!(
                     "[axbuild] case cleanup: skip step {index}, acquisition not attempted: \
@@ -561,9 +564,89 @@ mod tests {
         assert!(monitor.finish().is_err());
     }
 
+    #[test]
+    fn prerequisite_cleanup_is_rejected_when_loading_the_selected_case() {
+        use super::super::checks::load_runtime_checks;
+
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("runtime.toml");
+        std::fs::write(&runtime, "[axbuild]\\nchecks=['owner.toml']\\n").unwrap();
+        std::fs::write(
+            root.path().join("owner.toml"),
+            "requires=['prepare.toml']\\n[[shell_check_steps]]\\nshell_cmd='owner'\\n",
+        )
+        .unwrap();
+        let prerequisite = root.path().join("prepare.toml");
+        let check = "[[shell_check_steps]]\\nshell_cmd='prepare'\\n";
+        std::fs::write(&prerequisite, format!("case_cleanup_steps=[]\\n{check}")).unwrap();
+        assert!(load_runtime_checks(&runtime).is_ok());
+
+        std::fs::write(
+            &prerequisite,
+            format!("{check}[[case_cleanup_steps]]\\nshell_cmd='release'\\n"),
+        )
+        .unwrap();
+        let error = load_runtime_checks(&runtime).err().unwrap().to_string();
+        assert!(error.contains("prerequisite case_cleanup_steps"), "{error}");
+        assert!(error.contains(prerequisite.to_str().unwrap()), "{error}");
+    }
+
+    fn serial_member(path: &str, prerequisite: bool, commands: &[&str]) -> Member {
+        Member {
+            path: path.into(),
+            prerequisite,
+            budget: Duration::from_secs(5),
+            steps: commands
+                .iter()
+                .map(|&command| ShellCheckStep {
+                    shell_prefix: Some("host>".into()),
+                    shell_cmd: Some(command.into()),
+                    success_regex: Some(vec!["CHECK_OK".into()]),
+                    fail_regex: Some(vec!["CHECK_FAILED".into()]),
+                    ..Default::default()
+                })
+                .collect(),
+            config: toml::from_str("").unwrap(),
+        }
+    }
+
+    #[test]
+    fn cleanup_guard_must_match_once_in_its_resolved_window() {
+        let mut owner = serial_member("owner.toml", false, &["run owner"]);
+        owner.config = toml::from_str(
+            r#"
+            [[case_cleanup_steps]]
+            after_shell_cmd = "acquire"
+            shell_cmd = "release"
+            "#,
+        )
+        .unwrap();
+        let mut members = [
+            serial_member("prepare.toml", true, &["acquire"]),
+            owner,
+            serial_member("other.toml", false, &["acquire"]),
+        ];
+        assert_eq!(cleanup_allowance(&members).unwrap(), 5);
+
+        members[1].steps[0].shell_cmd = Some("acquire".into());
+        let error = cleanup_allowance(&members).unwrap_err().to_string();
+        assert!(
+            error.contains("owner.toml") && error.contains("matched 2"),
+            "{error}"
+        );
+
+        members[0].steps.clear();
+        members[1].steps.clear();
+        let error = cleanup_allowance(&members).unwrap_err().to_string();
+        assert!(
+            error.contains("owner.toml") && error.contains("matched 0"),
+            "{error}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
-    fn cleanup_only_touches_guest_resources_if_the_acquisition_was_sent() {
+    fn owner_unwinds_attempted_commands_on_window_failure_and_stops_the_batch() {
         use std::{
             io::{self, BufRead, BufReader, Write},
             os::unix::net::UnixListener,
@@ -572,25 +655,75 @@ mod tests {
 
         use crate::execution::serial_checks::SerialMonitor;
 
-        for attempted in [false, true] {
+        let cases = [
+            ("before send", Some("prepare.toml"), false, &[][..]),
+            (
+                "first prepare failed",
+                Some("prepare.toml"),
+                false,
+                &[
+                    ("acquire first", "CHECK_FAILED"),
+                    ("release first", "RELEASED"),
+                ][..],
+            ),
+            (
+                "second prepare failed and cleanup failed",
+                Some("prepare.toml"),
+                true,
+                &[
+                    ("acquire first", "CHECK_OK"),
+                    ("acquire second", "CHECK_FAILED"),
+                    ("release second", "RELEASE_FAILED"),
+                    ("release first", "RELEASED"),
+                ][..],
+            ),
+            (
+                "owner failed",
+                Some("owner.toml"),
+                false,
+                &[
+                    ("acquire first", "CHECK_OK"),
+                    ("acquire second", "CHECK_OK"),
+                    ("run owner", "CHECK_FAILED"),
+                    ("release owner", "RELEASED"),
+                    ("release second", "RELEASED"),
+                    ("release first", "RELEASED"),
+                ][..],
+            ),
+            (
+                "cleanup failed after successful owner",
+                None,
+                true,
+                &[
+                    ("acquire first", "CHECK_OK"),
+                    ("acquire second", "CHECK_OK"),
+                    ("run owner", "CHECK_OK"),
+                    ("release owner", "RELEASE_FAILED"),
+                    ("release second", "RELEASED"),
+                    ("release first", "RELEASED"),
+                ][..],
+            ),
+        ];
+        for (name, failed_member, cleanup_failed, exchange) in cases {
             let root = tempfile::tempdir().unwrap();
             let socket = root.path().join("serial.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             let console = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .set_read_timeout(Some(Duration::from_secs(10)))
                     .unwrap();
                 stream.write_all(b"host> ").unwrap();
                 let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-                if attempted {
-                    assert_eq!(lines.next().unwrap().unwrap(), "mount");
-                    stream.write_all(b"CHECK_FAILED\\nhost> ").unwrap();
-                    assert_eq!(lines.next().unwrap().unwrap(), "unmount");
-                    stream.write_all(b"UNMOUNTED\\nhost> ").unwrap();
+                for (command, response) in exchange {
+                    assert_eq!(lines.next().unwrap().unwrap(), *command, "{name}");
+                    writeln!(stream, "{response}").unwrap();
+                    write!(stream, "host> ").unwrap();
                 }
-                assert_eq!(lines.next().unwrap().unwrap(), "delete vm");
-                stream.write_all(b"DELETED\\n").unwrap();
+                assert!(
+                    lines.next().is_none(),
+                    "{name}: unexpected command after cleanup"
+                );
             });
             let (monitor, mut serial) = SerialMonitor::start(
                 &socket,
@@ -601,40 +734,47 @@ mod tests {
                 io::sink(),
             )
             .unwrap();
-            let member = Member {
-                path: root.path().join("case.toml"),
-                prerequisite: false,
-                budget: if attempted {
-                    Duration::from_secs(5)
-                } else {
-                    Duration::ZERO
-                },
-                steps: vec![ShellCheckStep {
-                    shell_prefix: Some(if attempted { "host>" } else { "guest>" }.into()),
-                    shell_cmd: Some("mount".into()),
-                    success_regex: Some(vec!["MOUNTED".into()]),
-                    fail_regex: Some(vec!["CHECK_FAILED".into()]),
-                    ..Default::default()
-                }],
-                config: toml::from_str(
-                    r#"
-                    [[case_cleanup_steps]]
-                    shell_prefix = "host>"
-                    shell_cmd = "delete vm"
-                    success_regex = ["DELETED"]
+            let mut prerequisite =
+                serial_member("prepare.toml", true, &["acquire first", "acquire second"]);
+            if exchange.is_empty() {
+                prerequisite.budget = Duration::ZERO;
+                prerequisite.steps[0].shell_prefix = Some("not visible>".into());
+            }
+            let mut owner = serial_member("owner.toml", false, &["run owner"]);
+            owner.config = toml::from_str(
+                r#"
+                [[case_cleanup_steps]]
+                after_shell_cmd = "acquire first"
+                shell_prefix = "host>"
+                shell_cmd = "release first"
+                success_regex = ["RELEASED"]
+                fail_regex = ["RELEASE_FAILED"]
 
-                    [[case_cleanup_steps]]
-                    after_shell_cmd = "mount"
-                    shell_prefix = "host>"
-                    shell_cmd = "unmount"
-                    success_regex = ["UNMOUNTED"]
-                    "#,
-                )
-                .unwrap(),
-            };
+                [[case_cleanup_steps]]
+                after_shell_cmd = "acquire second"
+                shell_prefix = "host>"
+                shell_cmd = "release second"
+                success_regex = ["RELEASED"]
+                fail_regex = ["RELEASE_FAILED"]
+
+                [[case_cleanup_steps]]
+                after_shell_cmd = "run owner"
+                shell_prefix = "host>"
+                shell_cmd = "release owner"
+                success_regex = ["RELEASED"]
+                fail_regex = ["RELEASE_FAILED"]
+                "#,
+            )
+            .unwrap();
+            let members = [
+                prerequisite,
+                owner,
+                serial_member("next.toml", false, &["run next member"]),
+            ];
+            assert_eq!(cleanup_allowance(&members).unwrap(), 5);
             let result = run_cases(
                 &mut serial,
-                &[member],
+                &members,
                 Instant::now() + Duration::from_secs(5),
                 &CheckContext {
                     address: None,
@@ -643,25 +783,38 @@ mod tests {
                     has_cleanup: true,
                 },
             );
-            let error = format!("{:#}", result.unwrap_err());
-            assert!(
-                error.contains(if attempted {
-                    "CHECK_FAILED"
-                } else {
-                    "serial check timed out"
-                }),
-                "{error}"
-            );
-            assert!(!error.contains("case cleanup failed"), "{error}");
-            console.join().unwrap();
+            drop(serial);
             monitor.finish().unwrap();
-        }
-    }
+            console.join().unwrap();
 
-    #[test]
-    fn cleanup_failure_fails_an_otherwise_passing_case() {
-        let result = finalize_case(Ok(()), || anyhow::bail!("cleanup failed"));
-        assert_eq!(result.unwrap_err().to_string(), "cleanup failed");
+            let error = result.unwrap_err();
+            let message = format!("{error:#}");
+            if let Some(member) = failed_member {
+                assert!(
+                    message.contains(&format!("check {member}")),
+                    "{name}: {message}"
+                );
+                let primary = if exchange.is_empty() {
+                    "serial check timed out"
+                } else {
+                    "CHECK_FAILED"
+                };
+                assert!(message.contains(primary), "{name}: {message}");
+            } else {
+                assert!(!message.contains("CHECK_FAILED"), "{name}: {message}");
+            }
+            assert_eq!(
+                message.contains("case cleanup failed in owner.toml")
+                    && message.contains("RELEASE_FAILED"),
+                cleanup_failed,
+                "{name}: {message}"
+            );
+            assert_eq!(
+                error.is::<CheckAndCleanupError>(),
+                failed_member.is_some() && cleanup_failed,
+                "{name}: {message}"
+            );
+        }
     }
 
     #[test]

@@ -1064,8 +1064,8 @@ def main():
         raise
     finally:
         # If prepare fails after copying some files, this probe never starts.
-        # That failure aborts the boot group, and QEMU discards its snapshot;
-        # a case-level finally covering prepare still needs runner support.
+        # Fail-stop discards the QEMU snapshot and registry without running
+        # another member. Once started, the probe owns its sockets and cleanup.
         probe_failed = sys.exc_info()[0] is not None
         try:
             cleanup_with_budget(shell, owns_registry_ids)

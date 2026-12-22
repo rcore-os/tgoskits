@@ -310,6 +310,15 @@ pub(super) fn expand_check(
     let canonical = path
         .canonicalize()
         .with_context(|| format!("resolve check {}", path.display()))?;
+    let document: toml::Table = toml::from_str(&fs::read_to_string(path)?)
+        .with_context(|| format!("read check {}", path.display()))?;
+    if prerequisite && let Some(cleanup) = document.get("case_cleanup_steps") {
+        ensure!(
+            cleanup.as_array().is_some_and(Vec::is_empty),
+            "declare prerequisite case_cleanup_steps on its owning case, not {}",
+            path.display()
+        );
+    }
     if completed.contains(&canonical) {
         return Ok(());
     }
@@ -318,8 +327,6 @@ pub(super) fn expand_check(
         "cyclic check prerequisite {}",
         path.display()
     );
-    let document: toml::Table = toml::from_str(&fs::read_to_string(path)?)
-        .with_context(|| format!("read check {}", path.display()))?;
     for field in document.keys() {
         ensure!(
             [
