@@ -235,7 +235,7 @@ pub trait WriteBuf: Write + IoBufMut {
         self.write(buf)
     }
 }
-impl<T: Write + IoBufMut> WriteBuf for T {}
+impl WriteBuf for &mut [u8] {}
 pub type IoDst<'a> = dyn WriteBuf + 'a;
 
 /// A sampled `/proc` fd slot: the installed file and its identity token.

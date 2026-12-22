@@ -44,7 +44,9 @@ fn segs() -> [CopySegment; 2] {
 #[test]
 fn write_partial_reports_prefix_across_segments() {
     let segs = segs();
-    let mut buf = [0u8; 8];
+    // MemoryTarget maps the segment addresses as offsets into the buffer,
+    // so the buffer must cover the highest segment (addr 100..104).
+    let mut buf = [0u8; 128];
     let mut cursor = CopyCursor::new(&segs, MemoryTarget { buf: &mut buf });
     // 6 bytes: 4 into segment 0, 2 into segment 1.
     let n = cursor.write_partial(b"abcdef").unwrap();
@@ -57,7 +59,7 @@ fn write_partial_reports_prefix_across_segments() {
 #[test]
 fn write_all_fills_capacity_as_short_write() {
     let segs = segs();
-    let mut buf = [0u8; 8];
+    let mut buf = [0u8; 128];
     let mut cursor = CopyCursor::new(&segs, MemoryTarget { buf: &mut buf });
     // Destination is 8 bytes, ask for 10: short write of 8, not EFAULT.
     let n = cursor.write_all(b"0123456789").unwrap();
@@ -136,7 +138,7 @@ fn write_record_torn_copy_is_efault() {
         copied: 0,
     });
     let err = write_record(&mut cursor, b"abcdef").unwrap_err();
-    assert!(matches!(err, starry_vm::VmError::BadAddress));
+    assert!(matches!(err, ax_io::IoError::BadAddress));
 }
 
 #[test]

@@ -1167,6 +1167,21 @@ impl IoBufMut for VmBytesMut<'_> {
     }
 }
 
+impl crate::file::WriteBuf for VmBytesMut<'_> {
+    /// Stream-reader policy: stop at the first user-copy fault and report
+    /// the prefix that reached user memory, so callers keep the count of
+    /// bytes already visible there (tty take/commit). A fault before the
+    /// first byte is `BadAddress`. Built on the one partial-copy primitive.
+    fn write_partial(&mut self, buf: &[u8]) -> ax_io::Result<usize> {
+        let len = self.len.min(buf.len());
+        let copied = vm_write_slice_partial(self.task, self.ptr, &buf[..len])
+            .map_err(vm_error_to_io_error)?;
+        self.ptr = self.ptr.wrapping_add(copied);
+        self.len -= copied;
+        Ok(copied)
+    }
+}
+
 /// Patches kernel text, ensuring page permissions and instruction-cache
 /// synchronization are handled consistently.
 pub fn patch_kernel_text<F>(addr: VirtAddr, len: usize, action: F) -> StarryResult<()>

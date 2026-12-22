@@ -19,8 +19,6 @@
 //! current task, AIO uses a captured address space. Only the backend differs;
 //! the walk and the two policies are the same.
 
-use alloc::vec::Vec;
-
 use ax_memory_addr::VirtAddr;
 use starry_vm::VmError;
 
@@ -69,7 +67,7 @@ impl<'s, T: CopyTarget> CopyCursor<'s, T> {
     /// All-or-error: the whole `min(remaining, buf.len())` prefix lands or
     /// the call fails with `BadAddress` and the cursor does not move.
     pub fn write_all(&mut self, buf: &[u8]) -> Result<usize, VmError> {
-        let want = buf.len().min(self.remaining);
+        let want = buf.len().min(self.remaining_mut());
         if want == 0 {
             return Ok(0);
         }
@@ -143,7 +141,7 @@ pub fn write_record<D: ax_io::Write + ax_io::IoBufMut + ?Sized>(
     dst: &mut D,
     record: &[u8],
 ) -> ax_io::Result<usize> {
-    use ax_io::prelude::{IoBufMut, Write};
+    use ax_io::prelude::IoBufMut;
     let want = record.len().min(dst.remaining_mut());
     let copied = dst.write(&record[..want])?;
     if copied < want {
@@ -155,13 +153,14 @@ pub fn write_record<D: ax_io::Write + ax_io::IoBufMut + ?Sized>(
     Ok(copied)
 }
 
-/// In-memory destination used by the mm-layer tests and by callers that keep
-/// the destination in a kernel buffer.
+/// In-memory destination used by the mm-layer tests.
+#[cfg(test)]
 #[derive(Default)]
 pub struct MemoryTarget<'a> {
     pub buf: &'a mut [u8],
 }
 
+#[cfg(test)]
 impl CopyTarget for MemoryTarget<'_> {
     fn copy_out(&mut self, addr: VirtAddr, buf: &[u8]) -> Result<usize, VmError> {
         // `addr` is the offset into `buf` for the in-memory target.
@@ -173,13 +172,22 @@ impl CopyTarget for MemoryTarget<'_> {
     }
 }
 
-/// Helper to build a segment list from `(addr, len)` pairs.
-pub fn segments_from_pairs(pairs: &[(usize, usize)]) -> Vec<CopySegment> {
-    pairs
-        .iter()
-        .map(|&(addr, len)| CopySegment {
-            addr: VirtAddr::from_usize(addr),
-            len,
-        })
-        .collect()
+impl<T: CopyTarget> ax_io::Write for CopyCursor<'_, T> {
+    /// The all-or-error destination discipline: `Write::write` never commits
+    /// a torn copy. Stream readers use the inherent
+    /// [`CopyCursor::write_partial`] instead.
+    fn write(&mut self, buf: &[u8]) -> ax_io::Result<usize> {
+        self.write_all(buf)
+            .map_err(super::io::vm_error_to_io_error)
+    }
+
+    fn flush(&mut self) -> ax_io::Result {
+        Ok(())
+    }
+}
+
+impl<T: CopyTarget> ax_io::IoBufMut for CopyCursor<'_, T> {
+    fn remaining_mut(&self) -> usize {
+        self.remaining
+    }
 }

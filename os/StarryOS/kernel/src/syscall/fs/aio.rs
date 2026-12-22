@@ -549,20 +549,10 @@ fn read_user_segments(aspace: &MmPin, buf: &UserBuffer) -> StarryResult<Vec<u8>>
 // Copy a kernel buffer back into user segments through the shared
 // destination cursor (mm::copy_cursor). All-or-error: a torn copy is
 // BadAddress and advances nothing, matching Linux record readers. Stream
-// paths that must commit a delivered prefix use `write_user_segments_partial`.
+// paths that must commit a delivered prefix call the same cursor with the
+// prefix policy when their session lands (TTY take/commit in #3284).
 fn write_user_segments(aspace: &MmPin, buf: &UserBuffer, data: &[u8]) -> StarryResult<()> {
     write_user_segments_impl(aspace, buf, data, false).map(|_| ())
-}
-
-// Prefix-commit variant: stops at the first inaccessible page and reports
-// how many bytes landed. Used by stream readers (TTY take/commit) that must
-// keep the count of bytes already visible in user memory.
-fn write_user_segments_partial(
-    aspace: &MmPin,
-    buf: &UserBuffer,
-    data: &[u8],
-) -> StarryResult<usize> {
-    write_user_segments_impl(aspace, buf, data, true)
 }
 
 fn write_user_segments_impl(
