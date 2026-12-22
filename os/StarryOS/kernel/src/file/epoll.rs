@@ -858,12 +858,12 @@ impl EpollInner {
 
             if !interest.is_enabled() {
                 let _ = self.refresh_waker(&interest, false, depth);
-                let _ = self.finish_ready_discarded(&interest);
+                self.finish_ready_discarded(&interest);
                 continue;
             }
             let Some(file) = interest.key.get_file() else {
                 let _ = self.refresh_waker(&interest, false, depth);
-                let _ = self.finish_ready_discarded(&interest);
+                self.finish_ready_discarded(&interest);
                 continue;
             };
             match interest.recheck_readiness(file.as_ref(), depth) {
