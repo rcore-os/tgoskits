@@ -248,8 +248,11 @@ populate_overlay() {
     install -Dm0644 "$app_dir/node/node-carpet.js"     "$overlay_dir/usr/bin/node-carpet.js"
     install -Dm0644 "$app_dir/node/node-cli-carpet.sh" "$overlay_dir/usr/bin/node-cli-carpet.sh"
     install -Dm0755 "$app_dir/node/run_node_carpet.sh" "$overlay_dir/usr/bin/run_node_carpet.sh"
+    # stage the persistent-service restart scenario (node-watch-service-restart.sh)
+    install -Dm0644 "$app_dir/node/watch-service-target.cjs"     "$overlay_dir/usr/bin/watch-service-target.cjs"
+    install -Dm0755 "$app_dir/node/node-watch-service-restart.sh" "$overlay_dir/usr/bin/node-watch-service-restart.sh"
 
-    echo "prebuild: staged node + .so closure + ICU data + 2 carpets; overlay ready for $arch"
+    echo "prebuild: staged node + .so closure + ICU data + 2 carpets + watch-service scenario; overlay ready for $arch"
 }
 
 ensure_host_tools
