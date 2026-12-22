@@ -1574,7 +1574,7 @@ impl Epoll {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(axtest)))]
     pub(super) fn modify_file_for_test(
         &self,
         fd: i32,
