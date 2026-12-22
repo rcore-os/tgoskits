@@ -6,6 +6,8 @@ title: "StarryOS 快速上手"
 
 # StarryOS 快速上手
 
+先完成[环境准备](./overview.md)，并确认当前目录是 TGOSKits 仓库根目录（其中包含 `Cargo.toml` 和 `.cargo/config.toml`）。本页以下命令都在仓库根目录执行。
+
 StarryOS 通过板卡配置确定目标架构、平台 feature 和运行参数。`cargo starry config ls` 列出配置名称，`cargo starry defconfig BOARD_NAME` 将选中配置写入默认构建配置和命令快照，后续 `build`、`qemu`、`uboot` 或 `board` 命令沿用该配置。
 
 ```mermaid
@@ -36,7 +38,14 @@ cargo starry defconfig qemu-riscv64
 
 ## 2. QEMU 快速启动
 
-StarryOS 的 QEMU 启动通常包含 rootfs。当前 `qemu` 路径会在缺少 rootfs 时自动补齐，也可以显式先执行 `rootfs`。
+StarryOS 的 QEMU 启动需要两部分产物：
+
+- **rootfs**：用户态使用的根文件系统镜像。`cargo starry rootfs --arch <arch>` 会下载并准备默认的 Alpine rootfs；`cargo starry qemu` 在缺少 rootfs 时会自动准备，因此通常不需要单独执行它。
+- **内核镜像**：`cargo starry build` 编译 StarryOS 内核。`cargo starry qemu` 也会自动构建，只有在需要单独检查构建结果时才显式执行 `build`。
+
+因此最简单的启动路径是 `cargo starry defconfig <预设>` 加 `cargo starry qemu`；想观察每一步时，再按下文的分步命令依次执行 `rootfs`、`build`、`qemu`。
+
+启动成功时，串口会先输出内核日志，随后出现 shell 提示符 `root@starry:~#`，此时已进入系统，可以输入 `ls` 等命令。按 `Ctrl+A`、松开后再按 `x` 可以退出 QEMU 回到终端；`Ctrl+A` 后按 `h` 查看快捷键。
 
 ### 2.1 RISC-V 64
 
@@ -166,7 +175,7 @@ cargo starry defconfig ls2k1000
 cargo starry build
 ```
 
-也可以不修改默认配置，直接显式指定配置文件：
+也可以不修改默认配置，直接选择内置构建预设：
 
 ```bash
 cargo starry build \
@@ -289,7 +298,7 @@ cargo starry defconfig licheerv-nano-sg2002
 cargo starry build
 ```
 
-也可以不修改默认配置，直接显式指定配置文件：
+也可以不修改默认配置，直接选择内置构建预设：
 
 ```bash
 cargo starry build \
