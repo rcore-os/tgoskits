@@ -222,9 +222,11 @@ system runner 即使使用 `--capture-failures`，也会回放 LTP 阶段成功�
 命名空间前清空输出并回绕偏移，防止启动失败时混入前一程序的日志；创建、重置或
 回放失败均使运行器返回错误。
 
-默认 runner 只扫描 `/usr/bin/starry-test-suit/`。`test-io-pgetevents` 是默认成员；
-`test-io-getevents` 和 `test-io-submit` 仍构建但安装到 `/usr/bin/starry-known-fail/`，
-不计入默认 CI 的 guest 执行，编译成功或旧失败记录都不等于当前提交已实跑。
+默认 runner 只扫描 `/usr/bin/starry-test-suit/`。`test-io-pgetevents`、
+`test-io-getevents` 和 `test-io-submit` 都是默认成员：前两者在
+`min_nr`/`nr` 与有界完成等待对齐后，已在 x86_64 与 aarch64 客机上全量通过并迁回
+分组；安装到 `/usr/bin/starry-known-fail/` 的探针不计入默认 guest 执行，编译成功
+或旧失败记录都不等于当前提交已实跑。
 
 system runner 固定分成两个顺序阶段：先按名称执行剩余的原生 C binary，再执行所有
 `ltp-syscalls-*` wrapper。两个阶段仍对每个 binary 分配独立 PID/mount namespace，日志用
