@@ -9,23 +9,23 @@ use core::{
 
 use axfs_ng_vfs::{
     CanonicalSlot, CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps,
-    DirectoryCursor, FilesystemOps, InstallEffect, Metadata, MetadataUpdate, NameKey,
-    NamespaceAccess, NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite, NativeNameResolver,
-    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RemoveEffect, RenameEffect,
-    RenameOptions, SlotAfter, VfsError, VfsResult, WeakDirEntry, path::ValidatedName,
+    DirectoryCursor, FilesystemOps, InodeIdentityToken, InstallEffect, Metadata, MetadataUpdate,
+    NameKey, NamespaceAccess, NamespaceDirMutOps, NamespaceOutcome, NamespaceWrite,
+    NativeNameResolver, NodeFlags, NodeOps, NodePermission, NodeType, Reference, RemoveEffect,
+    RenameEffect, RenameOptions, SlotAfter, VfsError, VfsResult, WeakDirEntry, path::ValidatedName,
 };
 
 use super::{
     FsRef, ff,
     file::FatFileNode,
-    fs::FatFilesystem,
+    fs::{FatFilesystem, FatIdentity},
     util::{file_metadata, into_vfs_err},
 };
 
 pub struct FatDirNode {
     fs: Arc<FatFilesystem>,
     inner: FsRef<ff::Dir<'static>>,
-    inode: u64,
+    identity: Arc<FatIdentity>,
     this: WeakDirEntry,
     removed: AtomicBool,
 }
@@ -34,7 +34,7 @@ impl FatDirNode {
     pub(super) fn into_dir_node(
         fs: Arc<FatFilesystem>,
         dir: ff::Dir,
-        inode: u64,
+        identity: Arc<FatIdentity>,
         this: WeakDirEntry,
     ) -> DirNode {
         DirNode::new(Arc::new(Self {
@@ -42,7 +42,7 @@ impl FatDirNode {
             // SAFETY: The node owns the pinned filesystem through its Arc.
             // Drop clears the cursor under the filesystem lock before releasing that Arc.
             inner: FsRef::new(unsafe { mem::transmute::<ff::Dir, ff::Dir>(dir) }),
-            inode,
+            identity,
             this,
             removed: AtomicBool::new(false),
         }))
@@ -50,6 +50,7 @@ impl FatDirNode {
 
     fn mark_removed(&self) {
         self.removed.store(true, Ordering::Release);
+        self.fs.detach_identity(&self.identity);
     }
 
     fn create_entry(
@@ -57,17 +58,17 @@ impl FatDirNode {
         entry: ff::DirEntry,
         parent: DirEntry,
         name: String,
-        inode: u64,
+        identity: Arc<FatIdentity>,
     ) -> DirEntry {
         let reference = Reference::new(Some(parent), name);
         if entry.is_file() {
             DirEntry::new_file(
-                FatFileNode::into_file_node(self.fs.clone(), entry.to_file(), inode),
+                FatFileNode::into_file_node(self.fs.clone(), entry.to_file(), identity),
                 reference,
             )
         } else {
             DirEntry::new_dir(
-                |this| FatDirNode::into_dir_node(self.fs.clone(), entry.to_dir(), inode, this),
+                |this| FatDirNode::into_dir_node(self.fs.clone(), entry.to_dir(), identity, this),
                 reference,
             )
         }
@@ -87,14 +88,19 @@ unsafe impl Sync for FatDirNode {}
 
 impl NodeOps for FatDirNode {
     fn inode(&self) -> u64 {
-        self.inode
+        self.identity.inode()
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
         let fs = self.fs.lock();
         let dir = self.inner.borrow(&fs)?;
         if let Some(file) = dir.as_file() {
-            return Ok(file_metadata(&fs, file, NodeType::Directory, self.inode));
+            return Ok(file_metadata(
+                &fs,
+                file,
+                NodeType::Directory,
+                self.identity.inode(),
+            ));
         }
 
         // root directory
@@ -137,6 +143,10 @@ impl NodeOps for FatDirNode {
     fn flags(&self) -> NodeFlags {
         NodeFlags::BLOCKING
     }
+
+    fn retain_inode_identity(&self) -> Option<InodeIdentityToken> {
+        Some(InodeIdentityToken::new(self.identity.clone()))
+    }
 }
 
 impl NativeNameResolver for FatDirNode {
@@ -169,7 +179,7 @@ impl DirNodeOps for FatDirNode {
     fn lookup_in(&self, access: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
         self.check_access(access)?;
         let parent = self.this.upgrade().ok_or(VfsError::BadState)?;
-        let mut fs = self.fs.lock();
+        let fs = self.fs.lock();
         fs.check_namespace()?;
         let dir = self.inner.borrow(&fs)?;
         let entry = find_unique_entry(&dir, key.as_str())?.ok_or(VfsError::NotFound)?;
@@ -177,8 +187,8 @@ impl DirNodeOps for FatDirNode {
             return Err(VfsError::InvalidData);
         }
         drop(dir);
-        let inode = fs.alloc_inode();
-        Ok(self.create_entry(entry, parent, key.as_str().into(), inode))
+        let identity = self.fs.resolve_child_identity(&self.identity, key.as_str());
+        Ok(self.create_entry(entry, parent, key.as_str().into(), identity))
     }
 
     fn namespace_mut_ops(&self) -> VfsResult<&dyn NamespaceDirMutOps> {
@@ -338,14 +348,14 @@ impl NamespaceDirMutOps for FatDirNode {
         };
 
         let reference = Reference::new(Some(slot.parent().clone()), name.into());
-        let inode = fs.alloc_inode();
+        let identity = self.fs.resolve_child_identity(&self.identity, name);
         let entry = match cursor {
             CreatedCursor::File(file) => DirEntry::new_file(
-                FatFileNode::into_file_node(self.fs.clone(), file, inode),
+                FatFileNode::into_file_node(self.fs.clone(), file, identity),
                 reference,
             ),
             CreatedCursor::Directory(child) => DirEntry::new_dir(
-                |this| Self::into_dir_node(self.fs.clone(), child, inode, this),
+                |this| Self::into_dir_node(self.fs.clone(), child, identity, this),
                 reference,
             ),
         };
@@ -462,6 +472,8 @@ impl NamespaceDirMutOps for FatDirNode {
                 }
                 moving.replace(&fs, Some(installed))
             })?;
+            self.fs
+                .rebind_identity(moving.identity(), &destination.identity, name);
             effect.source = SlotAfter::Absent;
             effect.target = SlotAfter::Source;
             self.fs.flush_metadata_buffer(&fs)
@@ -503,6 +515,13 @@ impl Cursor {
             file.fs.retire_file(txn, entry.clone());
         }
         Ok(cursor)
+    }
+
+    fn identity(&self) -> &Arc<FatIdentity> {
+        match self {
+            Self::File(node) => node.identity(),
+            Self::Directory(node) => &node.identity,
+        }
     }
 
     fn mark_removed(&self) {
@@ -582,16 +601,13 @@ impl Drop for FatDirNode {
     fn drop(&mut self) {
         let removed = self.removed.load(Ordering::Acquire);
         {
-            let mut filesystem = self.fs.lock();
+            let filesystem = self.fs.lock();
             // fatfs can flush a file-backed cursor during drop. Keep the owner
             // alive and serialize the flush with all other FAT operations.
             self.inner.replace(&filesystem, None);
-            if !removed {
-                filesystem.release_inode(self.inode);
-                return;
-            }
         }
-        self.fs.notify_inode_retired(self.inode);
-        self.fs.lock().release_inode(self.inode);
+        if removed {
+            self.fs.notify_inode_retired(self.identity.inode());
+        }
     }
 }

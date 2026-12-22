@@ -1566,3 +1566,273 @@ fn lower_hard_links_in_distinct_directories_share_copy_up_but_not_bindings() {
     assert!(right.lookup_no_follow("moved").unwrap().ptr_eq(&alias));
     assert!(left.lookup_no_follow("file").unwrap().ptr_eq(&original));
 }
+
+#[test]
+fn overlay_inode_identity_survives_cache_eviction_and_copy_up() {
+    use axfs_ng_vfs::{FilesystemId, InodeId, InodeLifecycleObserver};
+
+    struct RecordingObserver(ax_sync::Mutex<Vec<(FilesystemId, InodeId)>>);
+    impl RecordingObserver {
+        fn take_for(&self, fs: FilesystemId) -> Vec<InodeId> {
+            let mut events = self.0.lock();
+            let mut matched = Vec::new();
+            events.retain(|&(event_fs, ino)| {
+                if event_fs == fs {
+                    matched.push(ino);
+                    false
+                } else {
+                    true
+                }
+            });
+            matched
+        }
+    }
+    impl InodeLifecycleObserver for RecordingObserver {
+        fn on_inode_retired(&self, filesystem: FilesystemId, inode: InodeId) {
+            self.0.lock().push((filesystem, inode));
+        }
+    }
+
+    let _pages = lock_test_page_provider();
+    let root = isolated_root();
+    let domain = root.mountpoint().domain();
+    let observer = Arc::new(RecordingObserver(ax_sync::Mutex::new(Vec::new())));
+    let weak_observer: alloc::sync::Weak<dyn InodeLifecycleObserver> =
+        Arc::downgrade(&observer) as alloc::sync::Weak<dyn InodeLifecycleObserver>;
+    domain.register_inode_lifecycle_observer(weak_observer);
+
+    let lower = Mountpoint::new_root(&tmpfs_in(domain, None)).root_location();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
+    let lower_dir = lower.create("sub", CreateSpec::Directory, ATTR).unwrap();
+    let lower_file = lower_dir
+        .create("item.txt", CreateSpec::Regular, ATTR)
+        .unwrap();
+    assert_eq!(
+        open_write(lower_file)
+            .unwrap()
+            .write_at(b"v1".as_slice(), 0),
+        Ok(2)
+    );
+    lower.mountpoint().set_readonly(true).unwrap();
+
+    let fs = new_overlayfs(
+        domain,
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower],
+            upper_dir: Some(upper),
+            work_dir: Some(work),
+        },
+    )
+    .unwrap();
+    let mount = Mountpoint::new_root(&fs);
+    let merged = mount.root_location();
+    let fs_id = merged.mountpoint().filesystem_id();
+
+    let sub = merged.lookup_no_follow("sub").unwrap();
+    let item = sub.lookup_no_follow("item.txt").unwrap();
+    let sub_ino = sub.inode();
+    let item_ino = item.inode();
+    let sub_token = sub
+        .entry()
+        .retain_inode_identity()
+        .expect("overlay dir must provide identity token");
+    let item_token = item
+        .entry()
+        .retain_inode_identity()
+        .expect("overlay file must provide identity token");
+    drop(item);
+    drop(sub);
+
+    // Evict cached overlay dentries while still linked: no retirement, same inodes on lookup.
+    merged.entry().as_dir().unwrap().clear_cached_entries();
+    assert!(observer.take_for(fs_id).is_empty());
+
+    let sub_again = merged.lookup_no_follow("sub").unwrap();
+    let item_again = sub_again.lookup_no_follow("item.txt").unwrap();
+    assert_eq!(sub_again.inode(), sub_ino);
+    assert_eq!(item_again.inode(), item_ino);
+
+    // Copy-up via write, then evict again: inode identities stay identical across upper promotion.
+    assert_eq!(
+        open_write(item_again)
+            .unwrap()
+            .write_at(b"v2".as_slice(), 0),
+        Ok(2)
+    );
+    drop(sub_again);
+    merged.entry().as_dir().unwrap().clear_cached_entries();
+    assert!(observer.take_for(fs_id).is_empty());
+
+    let sub_copied = merged.lookup_no_follow("sub").unwrap();
+    let item_copied = sub_copied.lookup_no_follow("item.txt").unwrap();
+    assert_eq!(sub_copied.inode(), sub_ino);
+    assert_eq!(item_copied.inode(), item_ino);
+
+    // Unlink item while open defers retirement until final ref drops.
+    let open_item = open_read(item_copied).unwrap();
+    sub_copied.unlink("item.txt", false).unwrap();
+    assert!(observer.take_for(fs_id).is_empty());
+    drop(open_item);
+    assert_eq!(
+        observer.take_for(fs_id),
+        alloc::vec![InodeId::new(item_ino)]
+    );
+
+    // Recreating at the same name receives a new inode even while old token is still held.
+    let recreated = sub_copied
+        .create("item.txt", CreateSpec::Regular, ATTR)
+        .unwrap();
+    assert_ne!(recreated.inode(), item_ino);
+    drop(recreated);
+    drop(sub_copied);
+
+    // Unmount proceeds cleanly even while tokens remain alive.
+    drop(merged);
+    drop(mount);
+    drop(fs);
+    drop(item_token);
+    drop(sub_token);
+}
+
+#[test]
+fn overlay_rename_overwrite_and_lower_hardlink_retirement() {
+    use axfs_ng_vfs::{FilesystemId, InodeId, InodeLifecycleObserver};
+
+    struct RecordingObserver(ax_sync::Mutex<Vec<(FilesystemId, InodeId)>>);
+    impl RecordingObserver {
+        fn take_for(&self, fs: FilesystemId) -> Vec<InodeId> {
+            let mut events = self.0.lock();
+            let mut matched = Vec::new();
+            events.retain(|&(event_fs, ino)| {
+                if event_fs == fs {
+                    matched.push(ino);
+                    false
+                } else {
+                    true
+                }
+            });
+            matched
+        }
+    }
+    impl InodeLifecycleObserver for RecordingObserver {
+        fn on_inode_retired(&self, filesystem: FilesystemId, inode: InodeId) {
+            self.0.lock().push((filesystem, inode));
+        }
+    }
+
+    let _pages = lock_test_page_provider();
+    let root = isolated_root();
+    let domain = root.mountpoint().domain();
+    let observer = Arc::new(RecordingObserver(ax_sync::Mutex::new(Vec::new())));
+    let weak_observer: alloc::sync::Weak<dyn InodeLifecycleObserver> =
+        Arc::downgrade(&observer) as alloc::sync::Weak<dyn InodeLifecycleObserver>;
+    domain.register_inode_lifecycle_observer(weak_observer);
+
+    let lower = Mountpoint::new_root(&tmpfs_in(domain, None)).root_location();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
+
+    // Seed lower with a two-link hardlink pair and a single-link target for rename overwrite.
+    let hl_a = lower.create("hl_a", CreateSpec::Regular, ATTR).unwrap();
+    assert_eq!(
+        open_write(hl_a.clone())
+            .unwrap()
+            .write_at(b"hl".as_slice(), 0),
+        Ok(2)
+    );
+    lower.link("hl_b", &hl_a).unwrap();
+    let lower_victim = lower
+        .create("lower_victim", CreateSpec::Regular, ATTR)
+        .unwrap();
+    assert_eq!(
+        open_write(lower_victim)
+            .unwrap()
+            .write_at(b"lv".as_slice(), 0),
+        Ok(2)
+    );
+    lower.mountpoint().set_readonly(true).unwrap();
+
+    let fs = new_overlayfs(
+        domain,
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower],
+            upper_dir: Some(upper),
+            work_dir: Some(work),
+        },
+    )
+    .unwrap();
+    let mount = Mountpoint::new_root(&fs);
+    let merged = mount.root_location();
+    let fs_id = merged.mountpoint().filesystem_id();
+
+    // 1. Rename overwrite of an open lower-only target defers retirement until close.
+    let src = merged.create("src", CreateSpec::Regular, ATTR).unwrap();
+    let victim = merged.lookup_no_follow("lower_victim").unwrap();
+    let victim_ino = victim.inode();
+    let open_victim = open_read(victim).unwrap();
+    merged.rename("src", &merged, "lower_victim").unwrap();
+    assert!(
+        observer.take_for(fs_id).is_empty(),
+        "open overwritten overlay target must not retire before close"
+    );
+    drop(open_victim);
+    assert_eq!(
+        observer.take_for(fs_id),
+        alloc::vec![InodeId::new(victim_ino)]
+    );
+
+    // 2. Same-inode hardlink rename no-op and rejected RENAME_EXCHANGE must not retire.
+    merged.link("src_alias", &src).unwrap();
+    let src_ino = src.inode();
+    merged.rename("lower_victim", &merged, "src_alias").unwrap();
+    assert!(observer.take_for(fs_id).is_empty());
+    let other = merged.create("other", CreateSpec::Regular, ATTR).unwrap();
+    assert_eq!(
+        merged.rename_with_options("lower_victim", &merged, "other", RenameOptions::EXCHANGE),
+        Err(VfsError::OperationNotSupported)
+    );
+    assert!(observer.take_for(fs_id).is_empty());
+    assert_eq!(
+        merged.lookup_no_follow("lower_victim").unwrap().inode(),
+        src_ino
+    );
+    drop(src);
+    drop(other);
+
+    // 3. Moving an upper directory does not retire the moved dir; overwriting an empty dir retires the victim dir.
+    let dir_src = merged
+        .create("dir_src", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let dir_dst = merged
+        .create("dir_dst", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let dir_src_ino = dir_src.inode();
+    let dir_dst_ino = dir_dst.inode();
+    drop(dir_dst);
+    merged.rename("dir_src", &merged, "dir_dst").unwrap();
+    assert_eq!(
+        observer.take_for(fs_id),
+        alloc::vec![InodeId::new(dir_dst_ino)]
+    );
+    assert_eq!(
+        merged.lookup_no_follow("dir_dst").unwrap().inode(),
+        dir_src_ino
+    );
+    drop(dir_src);
+
+    // 4. Lower-only hardlink pair: unlinking first alias does NOT retire while second alias remains.
+    let ovl_a = merged.lookup_no_follow("hl_a").unwrap();
+    let ovl_b = merged.lookup_no_follow("hl_b").unwrap();
+    let hl_ino = ovl_a.inode();
+    assert_eq!(ovl_b.inode(), hl_ino);
+    drop(ovl_a);
+    drop(ovl_b);
+    merged.unlink("hl_a", false).unwrap();
+    assert!(
+        observer.take_for(fs_id).is_empty(),
+        "unlinking one lower hardlink alias must not retire while another alias exists"
+    );
+    merged.unlink("hl_b", false).unwrap();
+    assert_eq!(observer.take_for(fs_id), alloc::vec![InodeId::new(hl_ino)]);
+}

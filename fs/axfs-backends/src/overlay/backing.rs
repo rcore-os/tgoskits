@@ -8,14 +8,15 @@ use alloc::{
 };
 use core::{
     any::Any,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
-    DirEntry, FileExtentMap, FileExtentTarget, FileNode, FileRangeOperation, FilesystemOps,
-    Location, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType, Reference, RegularFileOps,
-    SymlinkOps, TypeMap, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    DirEntry, FileExtentMap, FileExtentTarget, FileNode, FileRangeOperation, FilesystemId,
+    FilesystemOps, InodeIdentityReservation, InodeIdentityToken, Location, Metadata,
+    MetadataUpdate, NodeFlags, NodeOps, NodeType, Reference, RegularFileOps, SymlinkOps, TypeMap,
+    VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 
 use super::{
@@ -84,22 +85,110 @@ impl OverlayBacking {
     }
 }
 
-/// Inode equality is meaningful only inside one native filesystem. An
-/// indexed owner retains the native backing for every key until retirement.
+/// Inode equality is meaningful only inside one native filesystem.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct NativeInode {
-    filesystem: usize,
+pub(super) struct NativeInode {
+    filesystem: FilesystemId,
     inode: u64,
     upper: bool,
 }
 
 impl NativeInode {
-    fn of(location: &Location, upper: bool) -> Self {
+    pub(super) fn of(location: &Location, upper: bool) -> Self {
         Self {
-            filesystem: core::ptr::from_ref(location.entry().filesystem()).cast::<()>() as usize,
+            filesystem: location.mountpoint().filesystem_id(),
             inode: location.inode(),
             upper,
         }
+    }
+}
+
+/// Pure identity reservation for a merged overlay node (file or directory).
+///
+/// Holds no `Location`, `DirEntry`, or strong `OverlayFs` reference so that
+/// retaining a watch identity across dentry cache eviction never blocks final
+/// unlink retirement or filesystem unmount.
+pub(super) struct OverlayIdentity {
+    fs: Weak<OverlayFs>,
+    inode: u64,
+    keys: RawSpinLock<Vec<NativeInode>>,
+}
+
+impl InodeIdentityReservation for OverlayIdentity {}
+
+impl OverlayIdentity {
+    pub(super) fn inode(&self) -> u64 {
+        self.inode
+    }
+
+    pub(super) fn bind_key(self: &Arc<Self>, fs: &OverlayFs, key: NativeInode) {
+        let mut table = fs.identities.0.lock_irqsave();
+        let mut keys = self.keys.lock_irqsave();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+        table.insert(key, Arc::downgrade(self));
+    }
+
+    pub(super) fn detach(&self, fs: &OverlayFs) {
+        let mut table = fs.identities.0.lock_irqsave();
+        let keys = core::mem::take(&mut *self.keys.lock_irqsave());
+        for key in keys {
+            if table
+                .get(&key)
+                .is_some_and(|existing| core::ptr::eq(existing.as_ptr(), self))
+            {
+                table.remove(&key);
+            }
+        }
+    }
+}
+
+impl Drop for OverlayIdentity {
+    fn drop(&mut self) {
+        let this: *const Self = self;
+        if let Some(fs) = self.fs.upgrade() {
+            let mut table = fs.identities.0.lock_irqsave();
+            for key in self.keys.get_mut().drain(..) {
+                if table
+                    .get(&key)
+                    .is_some_and(|existing| core::ptr::eq(existing.as_ptr(), this))
+                {
+                    table.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct IdentityRegistry(RawSpinLock<BTreeMap<NativeInode, Weak<OverlayIdentity>>>);
+
+impl IdentityRegistry {
+    pub(super) fn get_or_create(
+        &self,
+        fs: &Arc<OverlayFs>,
+        key: NativeInode,
+    ) -> Arc<OverlayIdentity> {
+        let mut table = self.0.lock_irqsave();
+        if let Some(existing) = table.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let identity = Arc::new(OverlayIdentity {
+            fs: Arc::downgrade(fs),
+            inode: fs.allocate_inode(),
+            keys: RawSpinLock::new(alloc::vec![key]),
+        });
+        table.insert(key, Arc::downgrade(&identity));
+        identity
+    }
+
+    pub(super) fn create_unindexed(&self, fs: &Arc<OverlayFs>) -> Arc<OverlayIdentity> {
+        Arc::new(OverlayIdentity {
+            fs: Arc::downgrade(fs),
+            inode: fs.allocate_inode(),
+            keys: RawSpinLock::new(Vec::new()),
+        })
     }
 }
 
@@ -114,11 +203,13 @@ struct InodeState {
 
 pub(super) struct InodeOwner {
     fs: Weak<OverlayFs>,
-    inode: u64,
+    identity: Arc<OverlayIdentity>,
     user_data: RawSpinLock<TypeMap>,
     origin: Location,
+    origin_is_upper: bool,
     origin_key: Option<NativeInode>,
     state: Mutex<InodeState>,
+    removed_lower_slots: AtomicU64,
     removed: AtomicBool,
 }
 
@@ -146,17 +237,24 @@ impl InodeOwners {
         } else {
             true
         };
+        let identity = if registered {
+            fs.identities.get_or_create(fs, key)
+        } else {
+            fs.identities.create_unindexed(fs)
+        };
         let owner = Arc::new(InodeOwner {
             fs: Arc::downgrade(fs),
-            inode: fs.allocate_inode(),
+            identity,
             user_data: RawSpinLock::default(),
             origin: location.clone(),
+            origin_is_upper: upper,
             origin_key: registered.then_some(key),
             state: Mutex::new(InodeState {
                 upper: upper.then(|| location.clone()),
                 copied_slots: Vec::new(),
                 installed_key: None,
             }),
+            removed_lower_slots: AtomicU64::new(0),
             removed: AtomicBool::new(false),
         });
         if registered {
@@ -175,8 +273,49 @@ impl InodeOwner {
         self.state.lock().upper.clone()
     }
 
-    pub(super) fn mark_removed(&self) {
-        self.removed.store(true, Ordering::Release);
+    pub(super) fn retain_identity(&self) -> InodeIdentityToken {
+        InodeIdentityToken::new(self.identity.clone())
+    }
+
+    /// Updates lifecycle state after one merged namespace binding (via unlink
+    /// or rename overwrite) has definitively disappeared.
+    ///
+    /// Marks the owner for terminal retirement only when zero merged aliases
+    /// remain:
+    /// - upper-origin owners require `upper.metadata().nlink == 0`;
+    /// - lower-origin owners require `upper_nlink == 0` and all lower hardlink
+    ///   aliases accounted for by copy-up promotion or lower-slot removal.
+    ///
+    /// Metadata failures are treated as indeterminate and never trigger
+    /// premature retirement.
+    pub(super) fn record_binding_removed(&self, fs: &OverlayFs, was_upper_binding: bool) {
+        if !self.origin_is_upper && !was_upper_binding {
+            self.removed_lower_slots.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let zero_links = if self.origin_is_upper {
+            self.upper()
+                .is_some_and(|upper| upper.metadata().is_ok_and(|meta| meta.nlink == 0))
+        } else {
+            let Ok(origin_meta) = self.origin.metadata() else {
+                return;
+            };
+            let upper_nlink = match self.upper() {
+                Some(upper) => match upper.metadata() {
+                    Ok(meta) => meta.nlink,
+                    Err(_) => return,
+                },
+                None => 0,
+            };
+            let copied_count = self.state.lock().copied_slots.len() as u64;
+            let removed_lower = self.removed_lower_slots.load(Ordering::Acquire);
+            upper_nlink == 0 && copied_count.saturating_add(removed_lower) >= origin_meta.nlink
+        };
+
+        if zero_links {
+            self.removed.store(true, Ordering::Release);
+            self.identity.detach(fs);
+        }
     }
 
     pub(super) fn copied(
@@ -196,6 +335,7 @@ impl InodeOwner {
                 state.copied_slots.push(lower);
             }
         }
+        self.identity.bind_key(fs, key);
         fs.owners.0.lock().insert(key, Arc::downgrade(self));
     }
 }
@@ -218,7 +358,7 @@ impl Drop for InodeOwner {
                 }
             }
             if *self.removed.get_mut() {
-                fs.notify_inode_retired(self.inode);
+                fs.notify_inode_retired(self.identity.inode());
             }
         }
     }
@@ -265,7 +405,7 @@ impl OverlayFile {
 
 impl NodeOps for OverlayFile {
     fn inode(&self) -> u64 {
-        self.owner.inode
+        self.owner.identity.inode()
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
@@ -296,6 +436,10 @@ impl NodeOps for OverlayFile {
 
     fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
         Some(&self.owner.user_data)
+    }
+
+    fn retain_inode_identity(&self) -> Option<InodeIdentityToken> {
+        Some(self.owner.retain_identity())
     }
 
     fn xattr_ops(&self) -> Option<&dyn XattrOps> {

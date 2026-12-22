@@ -12,6 +12,39 @@ use ax_sync::{Mutex, RawSpinLock};
 
 use crate::{FilesystemId, FilesystemRegistry, InodeId, TypeMap};
 
+/// Backend-owned reservation keeping an inode's `(FilesystemId, InodeId)`
+/// identity stable across dentry or object cache eviction while still linked.
+///
+/// Implementations must retain only identity metadata (never open file
+/// handles, data storage, or strong mount leases) so that final unlink
+/// retirement and filesystem unmount proceed without obstruction.
+pub trait InodeIdentityReservation: Send + Sync {}
+
+/// Opaque token retaining a node's `(FilesystemId, InodeId)` identity across
+/// cache eviction and re-lookup.
+///
+/// Dropping this token releases the identity reservation. Real inode
+/// retirement ([`InodeLifecycleObserver::on_inode_retired`]) and unmount run
+/// independently of whether any token is still held.
+pub struct InodeIdentityToken {
+    _reservation: Arc<dyn InodeIdentityReservation>,
+}
+
+impl InodeIdentityToken {
+    /// Wraps a backend-owned inode identity reservation.
+    pub fn new(reservation: Arc<dyn InodeIdentityReservation>) -> Self {
+        Self {
+            _reservation: reservation,
+        }
+    }
+}
+
+impl fmt::Debug for InodeIdentityToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InodeIdentityToken(..)")
+    }
+}
+
 /// Domain-scoped observer notified when an unlinked inode reaches the end of
 /// its live object lifetime (zero links and no remaining live references),
 /// before its inode number can be recycled by the filesystem backend.

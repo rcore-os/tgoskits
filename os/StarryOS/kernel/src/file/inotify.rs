@@ -11,8 +11,8 @@ use core::{
 
 use ax_lazyinit::LazyLock;
 use axfs_ng_vfs::{
-    FilesystemId, InodeId, InodeLifecycleObserver, Location, LocationBinding, NodeType,
-    RemovedEntry,
+    FilesystemId, InodeId, InodeIdentityToken, InodeLifecycleObserver, Location, LocationBinding,
+    NodeType, RemovedEntry,
 };
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
@@ -121,9 +121,9 @@ pub(crate) struct WatchOptions {
     update_mode: WatchUpdateMode,
 }
 
-#[derive(Clone)]
 struct Watch {
     inode: InodeKey,
+    _identity: Option<InodeIdentityToken>,
     mask: u32,
     oneshot: bool,
     excl_unlink: bool,
@@ -229,45 +229,63 @@ impl Inotify {
         inotify
     }
 
-    pub(crate) fn add_watch(&self, inode: InodeKey, options: WatchOptions) -> StarryResult<i32> {
-        let mut state = self.state.lock_irqsave();
-        if let Some((wd, watch)) = state
-            .watches
-            .iter_mut()
-            .find(|(_, watch)| watch.inode == inode)
-        {
-            match options.update_mode {
-                WatchUpdateMode::CreateOnly => return Err(StarryError::AlreadyExists),
-                WatchUpdateMode::Replace => {
-                    watch.mask = options.event_mask;
-                    watch.oneshot = options.oneshot;
-                    watch.excl_unlink = options.excl_unlink;
+    pub(crate) fn add_watch(
+        &self,
+        inode: InodeKey,
+        identity: Option<InodeIdentityToken>,
+        options: WatchOptions,
+    ) -> StarryResult<i32> {
+        let mut identity = identity;
+        let result = {
+            let mut state = self.state.lock_irqsave();
+            if let Some((wd, watch)) = state
+                .watches
+                .iter_mut()
+                .find(|(_, watch)| watch.inode == inode)
+            {
+                match options.update_mode {
+                    WatchUpdateMode::CreateOnly => Err(StarryError::AlreadyExists),
+                    WatchUpdateMode::Replace => {
+                        watch.mask = options.event_mask;
+                        watch.oneshot = options.oneshot;
+                        watch.excl_unlink = options.excl_unlink;
+                        Ok(*wd)
+                    }
+                    WatchUpdateMode::Add => {
+                        watch.mask |= options.event_mask;
+                        watch.oneshot |= options.oneshot;
+                        watch.excl_unlink |= options.excl_unlink;
+                        Ok(*wd)
+                    }
                 }
-                WatchUpdateMode::Add => {
-                    watch.mask |= options.event_mask;
-                    watch.oneshot |= options.oneshot;
-                    watch.excl_unlink |= options.excl_unlink;
+            } else {
+                let wd = state.next_wd;
+                match state.next_wd.checked_add(1) {
+                    Some(next_wd) => {
+                        state.next_wd = next_wd;
+                        state.watches.insert(
+                            wd,
+                            Watch {
+                                inode,
+                                _identity: identity.take(),
+                                mask: options.event_mask,
+                                oneshot: options.oneshot,
+                                excl_unlink: options.excl_unlink,
+                            },
+                        );
+                        Ok(wd)
+                    }
+                    None => Err(StarryError::NoMemory),
                 }
             }
-            return Ok(*wd);
-        }
-
-        let wd = state.next_wd;
-        state.next_wd = state.next_wd.checked_add(1).ok_or(StarryError::NoMemory)?;
-        state.watches.insert(
-            wd,
-            Watch {
-                inode,
-                mask: options.event_mask,
-                oneshot: options.oneshot,
-                excl_unlink: options.excl_unlink,
-            },
-        );
-        Ok(wd)
+        };
+        // Release any unused identity token outside the state spinlock.
+        drop(identity);
+        result
     }
 
     pub fn rm_watch(&self, wd: i32) -> StarryResult {
-        let woke = {
+        let (woke, retired) = {
             let mut state = self.state.lock_irqsave();
             if !state.watches.contains_key(&wd) {
                 return Err(StarryError::InvalidInput);
@@ -280,6 +298,8 @@ impl Inotify {
                 }],
             )
         };
+        // Drop retired watches (and backend identity tokens) outside the spinlock.
+        drop(retired);
         if woke {
             // Inotify event is queued before waking readers.
             unsafe { self.poll_rx.wake(IoEvents::IN) };
@@ -288,23 +308,29 @@ impl Inotify {
     }
 
     fn dispatch_and_wake(&self, collect: impl FnOnce(&InotifyState) -> Vec<WatchDispatch>) {
-        let woke = {
+        let (woke, retired) = {
             let mut state = self.state.lock_irqsave();
             let dispatches = collect(&state);
             if dispatches.is_empty() {
-                false
+                (false, Vec::new())
             } else {
                 Self::commit_dispatches(&mut state, dispatches)
             }
         };
+        // Drop retired watches (and backend identity tokens) outside the spinlock.
+        drop(retired);
         if woke {
             // Inotify events are queued before waking readers.
             unsafe { self.poll_rx.wake(IoEvents::IN) };
         }
     }
 
-    fn commit_dispatches(state: &mut InotifyState, dispatches: Vec<WatchDispatch>) -> bool {
+    fn commit_dispatches(
+        state: &mut InotifyState,
+        dispatches: Vec<WatchDispatch>,
+    ) -> (bool, Vec<Watch>) {
         let mut queued = false;
+        let mut retired = Vec::new();
         for dispatch in dispatches {
             match dispatch {
                 WatchDispatch::Event {
@@ -315,8 +341,9 @@ impl Inotify {
                 } => {
                     Self::push_event(&mut state.queue, wd, mask, name.as_deref());
                     queued = true;
-                    if retire_oneshot && state.watches.remove(&wd).is_some() {
+                    if retire_oneshot && let Some(watch) = state.watches.remove(&wd) {
                         Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+                        retired.push(watch);
                     }
                 }
                 WatchDispatch::Retire {
@@ -325,18 +352,19 @@ impl Inotify {
                 } => {
                     // Removing the watch entry guards termination so each watch
                     // emits IN_DELETE_SELF / IN_IGNORED at most once.
-                    if state.watches.remove(&wd).is_some() {
+                    if let Some(watch) = state.watches.remove(&wd) {
                         if emit_delete_self {
                             // Linux inotify_handle_inode_event() clears IN_ISDIR on IN_DELETE_SELF.
                             Self::push_event(&mut state.queue, wd, IN_DELETE_SELF, None);
                         }
                         Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+                        retired.push(watch);
                         queued = true;
                     }
                 }
             }
         }
-        queued
+        (queued, retired)
     }
 
     fn notify_snapshot(&self, snapshot: &LocationSnapshot, exact_mask: u32, parent_mask: u32) {
@@ -443,6 +471,38 @@ impl Inotify {
         }
         queue.push_back(event);
     }
+    fn drain_events_into(&self, dst: &mut IoDst) -> StarryResult<usize> {
+        let mut written = 0;
+        loop {
+            let event = {
+                let mut state = self.state.lock_irqsave();
+                let Some(front) = state.queue.front() else {
+                    break;
+                };
+                if dst.remaining_mut() < front.len() {
+                    if written == 0 {
+                        return Err(StarryError::InvalidInput);
+                    }
+                    break;
+                }
+                state.queue.pop_front()
+            };
+            let Some(event) = event else {
+                break;
+            };
+            // Match Linux v6.12 inotify_read(): once an event fits the caller's
+            // remaining buffer, remove it under the queue lock, copy the full
+            // record outside the lock, and discard it even on copy fault;
+            // -EFAULT takes precedence over any earlier copied events.
+            dst.write_all(&event)?;
+            written += event.len();
+        }
+        if written == 0 {
+            Err(crate::StarryError::WouldBlock)
+        } else {
+            Ok(written)
+        }
+    }
 }
 
 impl FileLike for Inotify {
@@ -465,41 +525,7 @@ impl FileLike for Inotify {
         block_on_user(
             &task,
             poll_io(self, IoEvents::IN, self.nonblocking(), || {
-                let mut written = 0;
-                loop {
-                    let event = {
-                        let mut state = self.state.lock_irqsave();
-                        let Some(front) = state.queue.front() else {
-                            break;
-                        };
-                        if dst.remaining_mut() < front.len() {
-                            if written == 0 {
-                                return Err(StarryError::InvalidInput);
-                            }
-                            break;
-                        }
-                        state.queue.pop_front()
-                    };
-                    let Some(event) = event else {
-                        break;
-                    };
-                    match dst.write(&event) {
-                        Ok(bytes) => written += bytes,
-                        Err(err) => {
-                            self.state.lock_irqsave().queue.push_front(event);
-                            return if written > 0 {
-                                Ok(written)
-                            } else {
-                                Err(err.into())
-                            };
-                        }
-                    }
-                }
-                if written == 0 {
-                    Err(crate::StarryError::WouldBlock)
-                } else {
-                    Ok(written)
-                }
+                self.drain_events_into(dst)
             }),
         )
         .into_result()?
@@ -756,8 +782,8 @@ mod tests {
             .into_request()
             .unwrap()
             .options;
-        let wd_parent = inotify.add_watch(parent, parent_opts).unwrap();
-        let wd_child = inotify.add_watch(child, child_opts).unwrap();
+        let wd_parent = inotify.add_watch(parent, None, parent_opts).unwrap();
+        let wd_child = inotify.add_watch(child, None, child_opts).unwrap();
 
         let snapshot = LocationSnapshot {
             inode: child,
@@ -794,9 +820,9 @@ mod tests {
             .unwrap()
             .options;
 
-        let wd_parent_excl = inotify_excl.add_watch(parent, excl_opts).unwrap();
-        let wd_child_excl = inotify_excl.add_watch(child, excl_opts).unwrap();
-        let wd_child_incl = inotify_incl.add_watch(child, incl_opts).unwrap();
+        let wd_parent_excl = inotify_excl.add_watch(parent, None, excl_opts).unwrap();
+        let wd_child_excl = inotify_excl.add_watch(child, None, excl_opts).unwrap();
+        let wd_child_incl = inotify_incl.add_watch(child, None, incl_opts).unwrap();
 
         let snapshot = LocationSnapshot {
             inode: child,
@@ -842,7 +868,7 @@ mod tests {
             .into_request()
             .unwrap()
             .options;
-        let wd = inotify.add_watch(target, opts).unwrap();
+        let wd = inotify.add_watch(target, None, opts).unwrap();
 
         inotify.retire_inode_watches(target);
         inotify.retire_inode_watches(target);
@@ -856,5 +882,96 @@ mod tests {
             inotify.rm_watch(wd),
             Err(StarryError::InvalidInput)
         ));
+    }
+
+    struct FaultingBuf {
+        out: Vec<u8>,
+        capacity: usize,
+        fault_after_writes: Option<usize>,
+        writes: usize,
+    }
+
+    impl FaultingBuf {
+        fn new(capacity: usize, fault_after_writes: Option<usize>) -> Self {
+            Self {
+                out: Vec::new(),
+                capacity,
+                fault_after_writes,
+                writes: 0,
+            }
+        }
+    }
+
+    impl ax_io::IoBufMut for FaultingBuf {
+        fn remaining_mut(&self) -> usize {
+            self.capacity.saturating_sub(self.out.len())
+        }
+    }
+
+    impl ax_io::Write for FaultingBuf {
+        fn write(&mut self, buf: &[u8]) -> ax_io::Result<usize> {
+            if self
+                .fault_after_writes
+                .is_some_and(|limit| self.writes >= limit)
+            {
+                return Err(ax_io::Error::BadAddress);
+            }
+            self.writes += 1;
+            let len = buf.len().min(self.capacity.saturating_sub(self.out.len()));
+            self.out.extend_from_slice(&buf[..len]);
+            Ok(len)
+        }
+
+        fn flush(&mut self) -> ax_io::Result {
+            Ok(())
+        }
+    }
+
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
+    fn read_insufficient_buffer_preserves_event_and_copy_fault_consumes_it() {
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let parent = InodeKey::new(fs_id, 50);
+        let child = InodeKey::new(fs_id, 51);
+
+        let inotify = Inotify::new();
+        let opts = ValidatedWatchMask::parse_bits(IN_MODIFY | IN_CLOSE_WRITE)
+            .unwrap()
+            .into_request()
+            .unwrap()
+            .options;
+        let wd = inotify.add_watch(parent, None, opts).unwrap();
+
+        let snapshot = LocationSnapshot {
+            inode: child,
+            parent: Some((parent, Arc::from("event.txt"))),
+            binding: BindingState::Linked,
+        };
+        inotify.notify_snapshot(&snapshot, 0, IN_MODIFY);
+        inotify.notify_snapshot(&snapshot, 0, IN_CLOSE_WRITE);
+        inotify.notify_snapshot(&snapshot, 0, IN_MODIFY);
+
+        // Event size is 16 + aligned(len("event.txt") + 1) = 32 bytes.
+        // Buffer smaller than one full record returns EINVAL without popping it.
+        let mut too_small = FaultingBuf::new(INOTIFY_EVENT_SIZE, None);
+        assert!(matches!(
+            inotify.drain_events_into(&mut too_small),
+            Err(StarryError::InvalidInput)
+        ));
+        assert_eq!(inotify.state.lock_irqsave().queue.len(), 3);
+
+        // Buffer that faults on the second event consumes that second event and
+        // returns EFAULT instead of partial success, while leaving the third queued.
+        let mut fault_on_second = FaultingBuf::new(128, Some(1));
+        let err = inotify
+            .drain_events_into(&mut fault_on_second)
+            .expect_err("copy fault on second event must fail");
+        assert_eq!(err.linux_errno(), crate::Errno::EFAULT);
+        let remaining = decode_events(&inotify);
+        assert_eq!(
+            remaining,
+            vec![(wd, IN_MODIFY, Some(alloc::string::String::from("event.txt")))]
+        );
     }
 }

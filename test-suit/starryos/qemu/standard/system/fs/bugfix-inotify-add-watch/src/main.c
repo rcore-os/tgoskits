@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -938,6 +939,60 @@ static void test_single_fd_unlink_event_order(const char *dir)
     require(rmdir(ord_dir) == 0, "rmdir order_dir");
 }
 
+static void test_read_insufficient_buffer_and_copy_fault(const char *dir)
+{
+    char cf_dir[256];
+    char target[272];
+    snprintf(cf_dir, sizeof(cf_dir), "%s/copyfault_dir", dir);
+    snprintf(target, sizeof(target), "%s/copyfault_dir/copyfault.txt", dir);
+
+    require(mkdir(cf_dir, 0755) == 0, "mkdir copyfault_dir");
+
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(fd >= 0, "inotify_init1 for read copy-fault test");
+    long wd = raw_inotify_add_watch(fd, cf_dir, IN_CREATE | IN_MODIFY | IN_CLOSE_WRITE);
+    require(wd >= 0, "watch copyfault_dir");
+
+    /* Queue 3 named events (16-byte header + 16-byte aligned "copyfault.txt\0" = 32 bytes each). */
+    int f = open(target, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    require(f >= 0, "create copyfault.txt");
+    require(write(f, "x", 1) == 1, "write copyfault.txt");
+    require(close(f) == 0, "close copyfault.txt");
+
+    /* Insufficient buffer (< 32 bytes) must return EINVAL and preserve the queued event. */
+    alignas(struct inotify_event) char tiny[sizeof(struct inotify_event)];
+    errno = 0;
+    require(read(fd, tiny, sizeof(tiny)) == -1 && errno == EINVAL,
+            "insufficient buffer returns EINVAL without dropping queued event");
+
+    /* Copy fault on the second event must return EFAULT (even after copying the first event)
+     * and consume the faulted event instead of re-queuing it. */
+    long page_size = sysconf(_SC_PAGESIZE);
+    require(page_size >= 4096, "valid page size for copy-fault test");
+    char *pages = mmap(NULL, (size_t)page_size * 2, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(pages != MAP_FAILED, "mmap two pages for inotify copy-fault test");
+    require(mprotect(pages + page_size, (size_t)page_size, PROT_NONE) == 0,
+            "guard second page with PROT_NONE");
+
+    /* Place buffer 40 bytes before the guard page: 1st 32-byte event fits in page 1,
+     * 2nd 32-byte event crosses into PROT_NONE page 2. */
+    char *fault_buf = pages + page_size - 40;
+    errno = 0;
+    require(read(fd, fault_buf, 128) == -1 && errno == EFAULT,
+            "copy fault on second event returns EFAULT over earlier copied bytes");
+
+    /* Both the 1st (copied) and 2nd (faulted) events were consumed; only the 3rd remains. */
+    read_expected_event(fd, (int)wd, IN_CLOSE_WRITE, "copyfault.txt",
+                        "faulted event is consumed and third event remains queued");
+    assert_no_events(fd, "no extra events remain after reading third event");
+
+    require(munmap(pages, (size_t)page_size * 2) == 0, "munmap copy-fault pages");
+    require(close(fd) == 0, "close copy-fault inotify fd");
+    require(unlink(target) == 0, "unlink copyfault.txt");
+    require(rmdir(cf_dir) == 0, "rmdir copyfault_dir");
+}
+
 int main(void)
 {
     const char *dir = "/tmp/starry_bugfix_inotify_add_watch";
@@ -954,6 +1009,7 @@ int main(void)
     test_open_dir_rmdir_lifecycle(dir);
     test_rename_write_and_name_reuse_excl_unlink(dir);
     test_single_fd_unlink_event_order(dir);
+    test_read_insufficient_buffer_and_copy_fault(dir);
 
     require(rmdir(dir) == 0, "rmdir /tmp/starry_bugfix_inotify_add_watch");
     printf("PASS: bugfix-inotify-add-watch\n");

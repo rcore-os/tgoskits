@@ -14,21 +14,21 @@ use core::{
 use ax_sync::Mutex;
 use axfs_ng_vfs::{
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileExtentMap, FileExtentTarget,
-    FilesystemOps, Location, Metadata, MetadataUpdate, NameKey, NamespaceAccess,
-    NamespaceDirMutOps, NamespaceLookupPolicy, NodeFlags, NodeOps, NodeType, Reference, VfsError,
-    VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    FilesystemOps, InodeIdentityToken, Location, Metadata, MetadataUpdate, NameKey,
+    NamespaceAccess, NamespaceDirMutOps, NamespaceLookupPolicy, NodeFlags, NodeOps, NodeType,
+    Reference, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 
 use super::{
     OPAQUE_MARKER_NAME, OverlayFs, WHITEOUT_DEVICE,
-    backing::{OverlayBacking, OverlayFile},
+    backing::{NativeInode, OverlayBacking, OverlayFile, OverlayIdentity},
 };
 
 pub(super) struct OverlayDir {
     pub(super) fs: Arc<OverlayFs>,
     pub(super) this: WeakDirEntry,
     pub(super) backing: Mutex<OverlayBacking>,
-    inode: u64,
+    pub(super) identity: Arc<OverlayIdentity>,
     removed: AtomicBool,
 }
 
@@ -63,10 +63,19 @@ impl OverlayDir {
         lowers: Arc<[Location]>,
         reference: Reference,
     ) -> DirEntry {
+        let identity = if let Some(upper) = &upper {
+            fs.identities
+                .get_or_create(&fs, NativeInode::of(upper, true))
+        } else if let Some(lower) = lowers.first() {
+            fs.identities
+                .get_or_create(&fs, NativeInode::of(lower, false))
+        } else {
+            fs.identities.create_unindexed(&fs)
+        };
         DirEntry::new_dir(
             |this| {
                 DirNode::new(Arc::new(Self {
-                    inode: fs.allocate_inode(),
+                    identity,
                     fs,
                     this,
                     backing: Mutex::new(OverlayBacking::Directory { upper, lowers }),
@@ -254,11 +263,11 @@ impl OverlayDir {
 
 impl NodeOps for OverlayDir {
     fn inode(&self) -> u64 {
-        self.inode
+        self.identity.inode()
     }
     fn metadata(&self) -> VfsResult<Metadata> {
         let mut metadata = self.selected()?.metadata()?;
-        metadata.inode = self.inode;
+        metadata.inode = self.identity.inode();
         Ok(metadata)
     }
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
@@ -278,6 +287,9 @@ impl NodeOps for OverlayDir {
     }
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE
+    }
+    fn retain_inode_identity(&self) -> Option<InodeIdentityToken> {
+        Some(InodeIdentityToken::new(self.identity.clone()))
     }
     fn xattr_ops(&self) -> Option<&dyn XattrOps> {
         Some(self)
@@ -395,13 +407,14 @@ impl DirNodeOps for OverlayDir {
 impl OverlayDir {
     pub(super) fn mark_removed(&self) {
         self.removed.store(true, Ordering::Release);
+        self.identity.detach(&self.fs);
     }
 }
 
 impl Drop for OverlayDir {
     fn drop(&mut self) {
         if *self.removed.get_mut() {
-            self.fs.notify_inode_retired(self.inode);
+            self.fs.notify_inode_retired(self.identity.inode());
         }
     }
 }

@@ -62,8 +62,9 @@ pub fn sys_inotify_add_watch(
     cred.check_access(&location, NodePermission::OTHER_READ)?;
 
     let inode = InodeKey::for_location(&location);
+    let identity = location.entry().retain_inode_identity();
     inotify
-        .add_watch(inode, request.options)
+        .add_watch(inode, identity, request.options)
         .map(|wd| wd as isize)
 }
 

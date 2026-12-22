@@ -12,7 +12,7 @@ use axfs_ng_vfs::{
 
 use super::{
     OverlayFs,
-    backing::{OverlayBacking, OverlayFile},
+    backing::{NativeInode, OverlayBacking, OverlayFile},
     directory::{OverlayDir, lookup_native},
 };
 
@@ -63,6 +63,9 @@ impl OverlayDir {
                     unreachable!("directory backing");
                 };
                 *slot = Some(installed.clone());
+                child
+                    .identity
+                    .bind_key(&self.fs, NativeInode::of(&installed, true));
                 upper = installed;
             }
             result.status?;

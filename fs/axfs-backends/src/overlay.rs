@@ -26,7 +26,7 @@ mod copy_up;
 mod directory;
 mod mutation;
 
-use backing::{InodeOwners, OverlayFile};
+use backing::{IdentityRegistry, InodeOwners, OverlayFile};
 use directory::OverlayDir;
 
 const OVERLAY_MAGIC: u32 = 0x794c7630;
@@ -195,6 +195,7 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<
             root: RawSpinLock::new(None),
             next_inode: AtomicU64::new(1),
             owners: InodeOwners::default(),
+            identities: IdentityRegistry::default(),
             #[cfg(all(test, feature = "host-test"))]
             fault: ax_sync::Mutex::new(None),
         });
@@ -303,6 +304,7 @@ struct OverlayFs {
     root: RawSpinLock<Option<WeakDirEntry>>,
     next_inode: AtomicU64,
     owners: InodeOwners,
+    identities: IdentityRegistry,
     #[cfg(all(test, feature = "host-test"))]
     fault: ax_sync::Mutex<Option<tests::RenameHook>>,
 }

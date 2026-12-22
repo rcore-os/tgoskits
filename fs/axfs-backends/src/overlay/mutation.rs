@@ -484,19 +484,15 @@ fn discard_directory_temporary(txn: &mut NamespaceWrite<'_>, temporary: &Tempora
     temporary.discard(txn);
 }
 
-fn mark_overlay_entry_removed(entry: &DirEntry) {
+fn retire_removed_overlay_entry(entry: &DirEntry) {
     if entry.is_dir() {
         if let Ok(dir) = entry.downcast::<OverlayDir>() {
             dir.mark_removed();
         }
     } else if let Ok(file) = entry.downcast::<OverlayFile>() {
-        let zero_links = match file.owner.upper() {
-            None => true,
-            Some(upper) => upper.metadata().is_ok_and(|meta| meta.nlink == 0),
-        };
-        if zero_links {
-            file.owner.mark_removed();
-        }
+        let was_upper_binding = file.binding.lock().upper().is_some();
+        file.owner
+            .record_binding_removed(&file.fs, was_upper_binding);
     }
 }
 
@@ -546,7 +542,7 @@ impl NamespaceDirMutOps for OverlayDir {
             .unlink_merged(txn, slot.key().as_str(), entry)
             .unwrap_or_else(|error| NamespaceOutcome::rejected(RemoveEffect::Unchanged, error));
         if matches!(outcome.effect, RemoveEffect::Removed) {
-            mark_overlay_entry_removed(entry);
+            retire_removed_overlay_entry(entry);
         }
         outcome
     }
@@ -558,7 +554,18 @@ impl NamespaceDirMutOps for OverlayDir {
         target: &CanonicalSlot<'_>,
         options: RenameOptions,
     ) -> NamespaceOutcome<RenameEffect> {
-        self.rename_merged(txn, source, target, options)
-            .unwrap_or_else(|error| NamespaceOutcome::rejected(unchanged_rename(target), error))
+        let outcome = self
+            .rename_merged(txn, source, target, options)
+            .unwrap_or_else(|error| NamespaceOutcome::rejected(unchanged_rename(target), error));
+        if !options.exchange()
+            && matches!(outcome.effect.target, SlotAfter::Source)
+            && let Some(target_entry) = target.entry()
+            && source
+                .entry()
+                .is_none_or(|src| !src.ptr_eq(target_entry) && src.inode() != target_entry.inode())
+        {
+            retire_removed_overlay_entry(target_entry);
+        }
+        outcome
     }
 }
