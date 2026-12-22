@@ -38,20 +38,31 @@ cargo starry defconfig qemu-riscv64
 
 ### 1.1 手动构建工具检查（Ubuntu / WSL）
 
-直接在 Ubuntu 或 WSL 中执行 `cargo starry build` 前，先确认以下工具可用：
+使用预构建容器时可以跳过本节。直接在 Ubuntu 或 WSL 中构建时，按目标选择检查所需工具。
+
+**QEMU 预设**
+
+QEMU 预设（如 `qemu-riscv64`）构建时会把 ELF 转成 `.bin`，需要 `rust-objcopy`：
 
 ```bash
-riscv64-linux-musl-gcc --version
 rust-objcopy --version
+```
+
+`rust-toolchain.toml` 已声明 `llvm-tools` 组件，进入仓库目录时 rustup 会自动安装。若 `rust-objcopy` 仍不可用，执行 `rustup component add llvm-tools` 和 `cargo install cargo-binutils --locked`。
+
+**LicheeRV-Nano-SG2002 等声明了 `fit_its` 的板卡预设**
+
+这些预设构建时会生成 FIT 镜像，需要 `mkimage` 和 `dtc`。`mkimage -f` 生成 FIT 时会调用 `dtc`，两者都要安装：
+
+```bash
+sudo apt install -y u-boot-tools device-tree-compiler
 mkimage -V
 dtc --version
 ```
 
-- `riscv64-linux-musl-gcc`：RISC-V musl 交叉编译器。
-- `rust-objcopy`：由 `cargo-binutils` 提供；`llvm-tools` 已由 `rust-toolchain.toml` 声明，进入仓库目录时 rustup 会自动安装。
-- `mkimage`：由 `u-boot-tools` 提供；`dtc` 由 `device-tree-compiler` 提供。Ubuntu / WSL 上执行 `sudo apt install -y u-boot-tools device-tree-compiler`。
+`riscv64-linux-musl-gcc` 不是 `cargo starry build` 的必需工具，本页的 QEMU 和 SG2002 构建都不需要它；只有进行本机交叉编译 C 应用或 `cargo starry perf` 等额外场景时才需要准备 RISC-V musl 工具链，或改用预构建容器。
 
-工具缺失或版本不满足时，先补齐工具。不要用 `sudo` 运行 `cargo starry` 命令。
+不要用 `sudo` 运行 `cargo starry` 命令。
 
 ## 2. QEMU 快速启动
 
