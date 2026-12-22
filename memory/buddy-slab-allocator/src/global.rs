@@ -98,6 +98,26 @@ impl<const PAGE_SIZE: usize> GlobalAllocator<PAGE_SIZE> {
                 }
             };
 
+            // On RV32 the alignment gap can account for a large fraction
+            // of RAM. Move the first section's metadata by whole pages,
+            // keeping the same aligned heap and its full page count. The
+            // disjoint prefix can then host a compact slab/page section.
+            #[cfg(target_arch = "riscv32")]
+            let (prefix, layout, raw_region_start, raw_region_size) = {
+                let meta_end = layout.meta_start
+                    + BuddyAllocator::<PAGE_SIZE>::required_meta_size(layout.managed_heap_size);
+                let prefix_len = (layout.managed_heap_start - meta_end) / PAGE_SIZE * PAGE_SIZE;
+                let (prefix, seed) = region.split_at_mut(prefix_len);
+                let start = seed.as_mut_ptr() as usize;
+                let layout = BuddySection::compute_region_layout_with_heap_align::<PAGE_SIZE>(
+                    start,
+                    seed.len(),
+                    REGION_GRANULE,
+                )
+                .expect("shifting metadata within its alignment gap preserves the heap");
+                (prefix, layout, start, seed.len())
+            };
+
             let mut buddy = self.buddy();
             buddy.reset();
             if let Err(err) = buddy.add_region_raw(SectionInitSpec {
@@ -117,6 +137,14 @@ impl<const PAGE_SIZE: usize> GlobalAllocator<PAGE_SIZE> {
             drop(buddy);
 
             self.initialized.store(true, Ordering::Release);
+            #[cfg(target_arch = "riscv32")]
+            if !prefix.is_empty() {
+                // SAFETY: split_at_mut excluded the prefix from the seed,
+                // including its metadata. Both retain the original lifetime.
+                if let Err(error) = self.add_compact_region(prefix) {
+                    log::warn!("could not reuse heap alignment prefix: {error:?}");
+                }
+            }
 
             log::debug!(
                 "GlobalAllocator: region {:#x}+{:#x}, section {:#x}, first heap {:#x}+{:#x}",

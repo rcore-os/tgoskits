@@ -44,20 +44,6 @@ fn handle_user_page_fault(
         };
         let result = aspace.handle_page_fault_result(address, flags);
         #[cfg(target_arch = "riscv32")]
-        if matches!(result, FaultResult::Retry) {
-            static RETRIES: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            let n = RETRIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if n < 8 || n % 500 == 0 {
-                info!(
-                    "user page fault retry #{n}: pid={:?} addr={:#x} flags={:?}",
-                    thread.proc_data.proc.pid(),
-                    address,
-                    flags
-                );
-            }
-        }
-        #[cfg(target_arch = "riscv32")]
         if flags.contains(PageFaultFlags::EXECUTE)
             && matches!(result, FaultResult::Handled | FaultResult::Retry)
         {

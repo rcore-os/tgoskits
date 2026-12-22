@@ -10,6 +10,7 @@ use crate::{
 
 mod clic;
 mod irq;
+pub mod timer;
 
 pub struct Plat;
 

@@ -71,11 +71,21 @@ pub(super) fn route(source: usize, id: usize, hart: usize) {
     }
 }
 
-/// 设置/清除目标 hart 的核间门铃。
-pub(super) fn set_doorbell(hart: usize, pending: bool) {
-    let reg = __io(CPU_FROM_CPU_PADDR + hart * 4) as *mut u32;
-    // SAFETY: 门铃寄存器只写本板固定槽位；发布工作的屏障由调用方负责。
-    unsafe { core::ptr::write_volatile(reg, pending as u32) }
+/// Slots 0/1 carry scheduler IPIs. Slots 2/3 carry timer notifications.
+pub(super) fn set_doorbell(slot: usize, pending: bool) {
+    assert!(slot < 4);
+    let reg = __io(CPU_FROM_CPU_PADDR + slot * 4) as *mut u32;
+    // SAFETY: HP_SYS has four aligned, permanently mapped 32-bit doorbells.
+    // Order memory publication before MMIO and ack before consuming work.
+    unsafe {
+        if pending {
+            core::arch::asm!("fence iorw, iorw", options(nostack));
+        }
+        core::ptr::write_volatile(reg, pending as u32);
+        if !pending {
+            core::arch::asm!("fence iorw, iorw", options(nostack));
+        }
+    }
 }
 
 pub(super) fn set_enabled(id: usize, enabled: bool) {
@@ -114,14 +124,18 @@ pub(super) fn init_local(hart: usize) {
         clic_writeb(id, INT_IE, 0);
     }
 
-    // 定时器输入：固件已配置属性，这里补使能。
-    clic_writeb(super::irq::TIMER_CLIC_ID, INT_IE, 1);
+    // CPU 0 unmasks the comparator when it arms the first deadline.
+    clic_writeb(super::irq::TIMER_CLIC_ID, INT_IE, 0);
 
     // 核间门铃：清挂起，路由到本 hart 的 CLIC 输入 16，再打开。
     set_doorbell(hart, false);
     route(CPU_DOORBELL_SOURCE + hart, super::irq::IPI_CLIC_ID, hart);
     clic_writeb(super::irq::IPI_CLIC_ID, INT_IP, 0);
-    clic_writeb(super::irq::IPI_CLIC_ID, INT_ATTR, ATTR_MODE_S | ATTR_TRIG_LEVEL);
+    clic_writeb(
+        super::irq::IPI_CLIC_ID,
+        INT_ATTR,
+        ATTR_MODE_S | ATTR_TRIG_LEVEL,
+    );
     clic_writeb(super::irq::IPI_CLIC_ID, INT_CTL, CTL_MAX);
     clic_writeb(super::irq::IPI_CLIC_ID, INT_IE, 1);
 }

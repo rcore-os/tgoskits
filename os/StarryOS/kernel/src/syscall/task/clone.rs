@@ -227,8 +227,6 @@ impl CloneArgs {
             "do_clone <= flags: {:?}, exit_signal: {}, stack: {:#x}, tls: {:#x}",
             flags, exit_signal, stack, tls
         );
-        #[cfg(target_arch = "riscv32")]
-        info!("C1 clone enter flags={flags:?}");
 
         let exit_signal = if exit_signal > 0 {
             Some(Signo::from_repr(exit_signal as u8).ok_or(StarryError::InvalidInput)?)
@@ -388,8 +386,6 @@ impl CloneArgs {
             .prepare_fork(identity.clone())?;
             let proc = prepared.process().clone();
             prepared_fork = Some(prepared);
-            #[cfg(target_arch = "riscv32")]
-            info!("C2 clone before aspace clone");
 
             let aspace = if flags.contains(CloneFlags::VM) {
                 old_proc_data
@@ -398,11 +394,7 @@ impl CloneArgs {
             } else {
                 let parent_mm = old_proc_data.pin_aspace()?;
                 let aspace = parent_mm.lock().try_clone()?;
-                #[cfg(target_arch = "riscv32")]
-                info!("C3 clone aspace cloned");
                 copy_from_kernel(&mut aspace.lock())?;
-                #[cfg(target_arch = "riscv32")]
-                info!("C4 clone copy_from_kernel done");
                 MmHandle::from_arc(aspace).map_err(|_| StarryError::BadState)?
             };
 
@@ -496,8 +488,6 @@ impl CloneArgs {
             curr_thread.signal().blocked(),
             scope,
         )?;
-        #[cfg(target_arch = "riscv32")]
-        info!("C5 clone thread created");
         thr.set_nice(child_nice);
         if flags.contains(CloneFlags::CHILD_CLEARTID) {
             thr.set_clear_child_tid(child_tid);
@@ -541,15 +531,11 @@ impl CloneArgs {
             options,
         )
         .map_err(map_task_creation_error)?;
-        #[cfg(target_arch = "riscv32")]
-        info!("C6 clone prepared_user_thread");
 
         #[cfg(target_arch = "aarch64")]
         prepared_task
             .with_task(|task| crate::perf::task::on_clone_inherit(curr_thread, task.as_thread()));
         let staged_task = prepared_task.stage().map_err(map_task_creation_error)?;
-        #[cfg(target_arch = "riscv32")]
-        info!("C7 clone staged_task");
         staged_task
             .with_task(|task| crate::perf::sw::on_clone_inherit(curr_thread, task.as_thread()));
         if let Some((pidfd_ptr, fd)) = pidfd_copyout {
@@ -617,11 +603,7 @@ impl CloneArgs {
 
         cgroup_guard.commit();
         clone_transaction.commit();
-        #[cfg(target_arch = "riscv32")]
-        info!("C8 clone before activate");
         let task = staged_task.activate();
-        #[cfg(target_arch = "riscv32")]
-        info!("C9 clone activated");
 
         if trace_clone && needs_vfork_block {
             let _ = crate::task::send_signal_to_thread(

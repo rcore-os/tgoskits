@@ -1,15 +1,13 @@
 use core::mem::size_of;
 
-#[cfg(feature = "fp-simd")]
-use riscv::register::sstatus;
-#[cfg_attr(target_arch = "riscv32", allow(unused_imports))]
-use riscv::{
-    interrupt::{
-        Trap,
-        supervisor::{Exception as E, Interrupt as I},
-    },
-    register::{scause, stval},
+#[cfg(target_arch = "riscv64")]
+use riscv::interrupt::{
+    Trap,
+    supervisor::{Exception as E, Interrupt as I},
 };
+#[cfg(all(feature = "fp-simd", target_arch = "riscv64"))]
+use riscv::register::sstatus;
+use riscv::register::{scause, stval};
 
 #[cfg(kernel_tls)]
 use super::local_state::{CPU_ENTRY_SCRATCH0_OFFSET, CPU_ENTRY_SCRATCH1_OFFSET};
@@ -181,26 +179,6 @@ fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
         const CLIC_INTERRUPT_BIT: usize = 1 << (usize::BITS as usize - 1);
         const CLIC_CAUSE_MASK: usize = 0xfff;
         let raw = scause.bits();
-        crate::trap::riscv32_dbg::TRAP_COUNT
-            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        crate::trap::riscv32_dbg::PREV_SCAUSE.store(
-            crate::trap::riscv32_dbg::LAST_SCAUSE.load(core::sync::atomic::Ordering::Relaxed),
-            core::sync::atomic::Ordering::Relaxed,
-        );
-        crate::trap::riscv32_dbg::PREV_SEPC.store(
-            crate::trap::riscv32_dbg::LAST_SEPC.load(core::sync::atomic::Ordering::Relaxed),
-            core::sync::atomic::Ordering::Relaxed,
-        );
-        crate::trap::riscv32_dbg::PREV_STVAL.store(
-            crate::trap::riscv32_dbg::LAST_STVAL.load(core::sync::atomic::Ordering::Relaxed),
-            core::sync::atomic::Ordering::Relaxed,
-        );
-        crate::trap::riscv32_dbg::LAST_SCAUSE
-            .store(raw as u32, core::sync::atomic::Ordering::Relaxed);
-        crate::trap::riscv32_dbg::LAST_SEPC
-            .store(tf.raw.0.sepc as u32, core::sync::atomic::Ordering::Relaxed);
-        crate::trap::riscv32_dbg::LAST_STVAL
-            .store(stval::read() as u32, core::sync::atomic::Ordering::Relaxed);
         if raw & CLIC_INTERRUPT_BIT != 0 {
             crate::trap::dispatch_irq(
                 raw,
@@ -216,8 +194,7 @@ fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
             3 => handle_breakpoint(tf),
             code => {
                 let snapshot = tf.snapshot();
-                let bt =
-                    crate::trap::diagnostics::BacktraceDisplay(snapshot.backtrace_registers());
+                let bt = crate::trap::diagnostics::BacktraceDisplay(snapshot.backtrace_registers());
                 panic!(
                     "Unhandled RISC-V32 exception {code} @ {:#x}, stval={:#x}:\n{:#x?}\n{}",
                     tf.raw.0.sepc,
@@ -244,7 +221,9 @@ fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
         if !fixed {
             if let Ok(cause) = scause.cause().try_into::<I, E>() {
                 match cause {
-                    Trap::Exception(E::LoadPageFault) => handle_page_fault(tf, PageFaultFlags::READ),
+                    Trap::Exception(E::LoadPageFault) => {
+                        handle_page_fault(tf, PageFaultFlags::READ)
+                    }
                     Trap::Exception(E::StorePageFault) => {
                         handle_page_fault(tf, PageFaultFlags::WRITE)
                     }
@@ -276,8 +255,7 @@ fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
                 }
             } else {
                 let snapshot = tf.snapshot();
-                let bt =
-                    crate::trap::diagnostics::BacktraceDisplay(snapshot.backtrace_registers());
+                let bt = crate::trap::diagnostics::BacktraceDisplay(snapshot.backtrace_registers());
                 panic!(
                     "Unknown trap {:#x?} @ {:#x}:\n{:#x?}\n{}",
                     scause.cause(),

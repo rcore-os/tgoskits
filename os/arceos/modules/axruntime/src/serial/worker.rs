@@ -263,11 +263,6 @@ impl SerialWorker {
     }
 
     fn start_port(&mut self, start: PortStart<'_>) -> RuntimeResult {
-        info!(
-            "serial start_port: started={} configure={}",
-            self.shared.started(),
-            matches!(start, PortStart::Configure(_))
-        );
         self.shared.lifecycle.ensure_available()?;
         if self.shared.started() {
             return Ok(());

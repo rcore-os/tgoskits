@@ -15,7 +15,7 @@ pub use super::asm::flush_icache_all;
 pub unsafe fn clean_dcache_range_to_pou(_range: crate::cache::CacheRange) {}
 
 /// T-Head physical-address data-cache operation.
-#[cfg(feature = "riscv-thead-mae")]
+#[cfg(all(target_arch = "riscv64", feature = "riscv-thead-mae"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TheadDataCacheOperation {
     /// Writes dirty data back without discarding the line.
@@ -31,7 +31,7 @@ pub enum TheadDataCacheOperation {
 /// Execute on a CPU implementing the T-Head cache instructions and 64-byte
 /// lines. The caller owns every intersecting physical line and must exclude
 /// conflicting CPU/device writes until the operation completes.
-#[cfg(feature = "riscv-thead-mae")]
+#[cfg(all(target_arch = "riscv64", feature = "riscv-thead-mae"))]
 pub unsafe fn maintain_thead_dcache(
     operation: TheadDataCacheOperation,
     range: crate::cache::PhysicalCacheRange,

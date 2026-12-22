@@ -8336,6 +8336,7 @@ dependencies = [
  "axbuild",
  "axplat-dyn",
  "clap",
+ "portable-atomic",
  "starry-kernel",
  "tokio",
 ]

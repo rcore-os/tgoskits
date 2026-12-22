@@ -61,6 +61,12 @@ ax-runtime = { workspace = true, features = ["ext-ld", "paging", "smp", "starry-
 axplat-dyn = { workspace = true, features = ["smp"] }
 starry-kernel = { workspace = true, features = ["dev-log", "ext4", "fat"] }
 
+# Starry runs in S-mode. RV32 emulates wider atomics with hashed global
+# locks. A timer/IPI handler must not spin on a lock held by the thread
+# it interrupted, even for a different atomic that hashes to the same slot.
+[target.'cfg(all(target_arch = "riscv32", target_os = "none"))'.dependencies]
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback", "unsafe-assume-privileged", "s-mode"] }
+
 [target.'cfg(any(windows, all(unix, not(target_env = "musl"))))'.dependencies]
 anyhow = { workspace = true, features = ["std"] }
 axbuild = { workspace = true }

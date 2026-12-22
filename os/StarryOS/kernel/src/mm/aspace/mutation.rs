@@ -422,17 +422,7 @@ impl MutationGate {
         self.health.load(Ordering::Acquire) != 0
     }
 
-    #[track_caller]
     pub fn mark_needs_repair(&self) {
-        #[cfg(target_arch = "riscv32")]
-        if self.health.load(Ordering::Acquire) == 0 {
-            let loc = core::panic::Location::caller();
-            warn!(
-                "mutation gate marked needs_repair at {}:{}",
-                loc.file(),
-                loc.line()
-            );
-        }
         self.health.store(1, Ordering::Release);
     }
 

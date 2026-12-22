@@ -127,6 +127,12 @@ pub fn ticks() -> usize {
     crate::arch::Arch::systimer_tick()
 }
 
+/// Returns the complete hardware counter, including the high word on RV32.
+#[inline]
+pub fn ticks64() -> u64 {
+    crate::arch::Arch::systimer_tick64()
+}
+
 /// Reports whether scheduler users may sample the raw counter on any CPU.
 #[inline]
 #[cfg(not(target_arch = "x86_64"))]
@@ -144,6 +150,11 @@ pub fn ticks_to_duration(ticks: usize) -> Duration {
 /// Converts ticks using the counter frequency supplied by its owner.
 #[inline]
 pub fn ticks_to_duration_at_frequency(ticks: usize, freq: usize) -> Duration {
+    counter_duration(ticks as u64, freq)
+}
+
+#[inline]
+fn counter_duration(ticks: u64, freq: usize) -> Duration {
     if freq == 0 {
         return Duration::ZERO;
     }
@@ -176,7 +187,7 @@ pub fn duration_to_ticks_at_frequency(duration: Duration, freq: usize) -> usize 
 #[inline]
 #[cfg(not(target_arch = "x86_64"))]
 pub fn elapsed() -> Duration {
-    ticks_to_duration(ticks())
+    counter_duration(ticks64(), freq())
 }
 
 #[cfg(test)]

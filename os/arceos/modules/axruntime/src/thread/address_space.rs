@@ -656,19 +656,6 @@ fn runtime_address_space(
 }
 
 #[cfg(feature = "uspace")]
-fn offline_kernel_root() -> usize {
-    if cfg!(any(target_arch = "x86_64", target_arch = "riscv64")) {
-        // SAFETY: CPU offline holds IRQ exclusion, and bring-up published the
-        // immutable root before the CPU became scheduler-visible.
-        unsafe { with_current_cpu_pin(super::bootstrap::offline_kernel_root) }
-    } else {
-        // AArch64 and LoongArch keep kernel mappings in their separate upper
-        // root. Zero leaves no lower/user translation active while offline.
-        0
-    }
-}
-
-#[cfg(feature = "uspace")]
 pub(super) fn current_hardware_root() -> usize {
     ax_cpu::mmu::read_user_page_table().as_usize()
 }
@@ -1155,7 +1142,7 @@ fn release_active_address_space(pin: &CpuPin<'_>) -> bool {
         return false;
     }
     install_hardware_root(
-        offline_kernel_root(),
+        super::bootstrap::offline_kernel_root(pin),
         HardwareAddressSpaceTransition::DifferentAddressSpace,
     );
     // Invalidate every local tag before dropping the MM's CPU lease,

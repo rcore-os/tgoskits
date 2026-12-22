@@ -15,6 +15,7 @@ use std::{
 };
 
 use ax_sync::interface::{LockMetadata, MutexStorage};
+use portable_atomic::AtomicU64 as PortableAtomicU64;
 
 struct BlockingMutex {
     held: Mutex<bool>,
@@ -121,7 +122,7 @@ struct HostMutexOps;
 impl ax_sync::interface::MutexOps for HostMutexOps {
     fn acquire(
         storage: &MutexStorage,
-        _next_waiter_sequence: &AtomicU64,
+        _next_waiter_sequence: &PortableAtomicU64,
         _metadata: &LockMetadata,
         _lock_addr: usize,
         _subclass: u32,
@@ -140,7 +141,7 @@ impl ax_sync::interface::MutexOps for HostMutexOps {
 
     fn try_acquire(
         storage: &MutexStorage,
-        _next_waiter_sequence: &AtomicU64,
+        _next_waiter_sequence: &PortableAtomicU64,
         _metadata: &LockMetadata,
         _lock_addr: usize,
         _subclass: u32,

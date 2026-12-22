@@ -211,7 +211,15 @@ fn initialize_current_cpu(cpu_id: usize) -> Result<ThreadId, TaskError> {
     }
     #[cfg(feature = "uspace")]
     {
-        let kernel_root = if cfg!(any(target_arch = "x86_64", target_arch = "riscv64")) {
+        // RISC-V (including Sv32) and x86 share a root for kernel and
+        // user mappings. Switching to a zero root would unmap the kernel
+        // itself when a lazy MM is reclaimed by IPI or the CPU goes offline.
+        // Architectures with a separate upper root can clear the user root.
+        let kernel_root = if cfg!(any(
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64"
+        )) {
             ax_cpu::mmu::read_kernel_page_table().as_usize()
         } else {
             0

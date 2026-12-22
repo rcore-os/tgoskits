@@ -1,9 +1,8 @@
 //! ARM Generic Timer.
 
 // RV32 没有 64 位原子指令；`fallback` 后端保持同一 API 与语义。
-use portable_atomic::{AtomicU64, Ordering};
-
 use ax_lazyinit::OnceLock;
+use portable_atomic::{AtomicU64, Ordering};
 
 const UNINIT_EPOCH_OFFSET_NANOS: u64 = u64::MAX;
 static EPOCH_OFFSET_NANOS: AtomicU64 = AtomicU64::new(UNINIT_EPOCH_OFFSET_NANOS);
@@ -64,7 +63,7 @@ impl ClockScale {
 
 #[inline(always)]
 pub(crate) fn current_ticks() -> u64 {
-    somehal::timer::ticks() as _
+    somehal::timer::ticks64()
 }
 
 #[inline(always)]

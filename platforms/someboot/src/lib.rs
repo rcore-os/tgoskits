@@ -173,6 +173,12 @@ cfg_select! {
             /// Get the current timer tick count
             fn systimer_tick() -> usize;
 
+            /// Counter in the same full-width domain as absolute deadlines.
+            /// A native word is sufficient only on 64-bit platforms.
+            fn systimer_tick64() -> u64 {
+                Self::systimer_tick() as u64
+            }
+
             fn dcache_range(op: DCacheOp, addr: usize, size: usize);
 
             /// Prepare cached pages before creating an uncached DMA alias.
@@ -271,7 +277,7 @@ cfg_select! {
                 const NANOS_PER_SEC: u128 = 1_000_000_000;
                 let ticks =
                     (interval.as_nanos() * Self::systimer_freq() as u128 / NANOS_PER_SEC) as u64;
-                let deadline = (Self::systimer_tick() as u64).saturating_add(ticks.max(1));
+                let deadline = Self::systimer_tick64().saturating_add(ticks.max(1));
                 Self::systimer_set_deadline(deadline);
             }
         }

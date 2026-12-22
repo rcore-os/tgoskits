@@ -575,8 +575,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     // pthread joiner; otherwise userspace can observe thread exit before the
     // OWNER_DIED handoff has been written.
     release_robust_futexes(&curr);
-    #[cfg(target_arch = "riscv32")]
-    info!("E1 exit: robust futexes released");
 
     let clear_child_tid = thr.clear_child_tid() as *mut u32;
     if clear_child_tid.vm_write(&curr, 0).is_ok() {
@@ -591,8 +589,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     // close_range(CLOSE_RANGE_UNSHARE). Release it when that thread exits;
     // shared tables remain alive until their final sharer exits.
     crate::file::close_all_fds();
-    #[cfg(target_arch = "riscv32")]
-    info!("E2 exit: fds closed");
 
     // Linux exit_fs() precedes zombie publication. A retained runtime task
     // must not keep cwd/root references alive after waitpid can observe exit.
@@ -607,8 +603,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     // process slot is released and the zombie becomes waitable.
     ax_runtime::thread::detach_current_address_space()
         .unwrap_or_else(|error| panic!("failed to detach exiting task address space: {error}"));
-    #[cfg(target_arch = "riscv32")]
-    info!("E3 exit: address space detached");
 
     // Use the user-visible TID (`thr.tid()`), not the scheduler ID. After
     // a non-leader `execve`'s de_thread the two differ, and the thread
@@ -640,8 +634,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         )
     });
     super::cgroup_exit_invariant::enforce(cgroup_exit);
-    #[cfg(target_arch = "riscv32")]
-    info!("E4 exit: finish_thread_exit done");
     if let ThreadExit::Last(exit_owner) = thread_exit {
         debug_assert!(Arc::ptr_eq(exit_owner.process(), process));
         if process.pid().get() == 1 {
@@ -651,28 +643,20 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
             );
         }
         thr.proc_data.release_cgroup_namespace();
-        #[cfg(target_arch = "riscv32")]
-        info!("E4a exit: cgroup ns released");
         thr.proc_data
             .cancel_interval_timer_alarm()
             .apply_cancellation();
-        #[cfg(target_arch = "riscv32")]
-        info!("E4b exit: interval timer cancelled");
         thr.proc_data.posix_timers().clear();
 
         // AIO contexts pin the process address space and may have worker tasks
         // waiting on outstanding requests. Tear them down before releasing the
         // process address-space slot.
         crate::syscall::cleanup_aio_contexts_for_process(thr.proc_data.identity().id());
-        #[cfg(target_arch = "riscv32")]
-        info!("E4c exit: aio contexts cleaned");
 
         // Drop ptrace relationships owned by this process before publishing the
         // final zombie state. Tracees blocked in ptrace-stop must not retain a
         // dead tracer PID or stale stop context once the tracer is gone.
         detach_live_tracees_of(&process.identity());
-        #[cfg(target_arch = "riscv32")]
-        info!("E4d exit: tracees detached");
 
         // Release all POSIX (fcntl) locks held by this pid. Linux releases
         // them implicitly via fl_release_private when the last fd referring
@@ -683,8 +667,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         let process_identity_id = process.identity().id();
         crate::syscall::release_pid_locks(process_identity_id);
         crate::syscall::release_pid_flock_locks(process_identity_id);
-        #[cfg(target_arch = "riscv32")]
-        info!("E4e exit: pid locks released");
 
         // PID namespace init owns the only namespace-shutdown transaction.
         // Global init's last-thread exit was rejected above. Close child publication before SIGKILL is
@@ -709,8 +691,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         } else {
             close_process_relations_for_exit(process, &pid_ns)
         };
-        #[cfg(target_arch = "riscv32")]
-        info!("E4f exit: relations closed");
 
         if let Some(shutdown) = namespace_shutdown.as_ref() {
             let sig = SignalInfo::new_kernel(Signo::SIGKILL);
@@ -752,15 +732,11 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         } else {
             warn!("shared-memory exit cleanup skipped for an unavailable MM");
         }
-        #[cfg(target_arch = "riscv32")]
-        info!("E4g exit: shm cleared");
 
         // Release the process owner before publishing the zombie.  The typed
         // MM lifecycle defers reclaim until all kernel pins and activations
         // have quiesced, so this path cannot clear a root still in use.
         thr.proc_data.retire_mm_owner();
-        #[cfg(target_arch = "riscv32")]
-        info!("E4h exit: mm owner retired");
 
         publish_zombie(
             &thr.proc_data,
@@ -776,10 +752,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
             },
         )
         .expect("last process thread must own one live PID identity");
-        #[cfg(target_arch = "riscv32")]
-        info!("E4i exit: zombie publish path done");
-        #[cfg(target_arch = "riscv32")]
-        info!("E5 exit: zombie published");
         if let Some(parent) = process.parent()
             && let Some(parent_data) = parent.identity().live_data()
         {
@@ -815,8 +787,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
             }
             // Child exit state is published before waking waiters.
             unsafe { parent_data.child_exit_event().wake(axpoll::IoEvents::IN) };
-            #[cfg(target_arch = "riscv32")]
-            info!("E6 exit: parent notified");
         }
         if let Some(tracer) = ptrace_tracer
             && process
@@ -853,14 +823,10 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     }
 
     // Every child thread owns its vfork completion, including CLONE_THREAD.
-    #[cfg(target_arch = "riscv32")]
-    info!("E7 exit: before vfork/exit publication");
     thr.notify_vfork_done();
     thr.set_exit();
     task_identity.notify_thread_pidfd_exit();
     unsafe { thr.exit_event().wake(axpoll::IoEvents::IN) };
-    #[cfg(target_arch = "riscv32")]
-    info!("E8 exit: exit event woken");
 
     // The exit path is complete only after zombie publication, parent
     // notification, and relation close. PID namespace shutdown waits on this
@@ -870,8 +836,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     // Exec observes transfer readiness from the exact retained PID identity.
     // Wake after completing that identity-owned exit path.
     unsafe { thr.proc_data.thread_exit_event().wake(axpoll::IoEvents::IN) };
-    #[cfg(target_arch = "riscv32")]
-    info!("E9 exit: done");
 }
 
 /// Request a sibling thread to exit with thread-only semantics.

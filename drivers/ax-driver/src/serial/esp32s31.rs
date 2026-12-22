@@ -1,7 +1,6 @@
 use core::num::NonZeroU32;
 
 use irq_framework::{HwIrq, IrqDomainId, IrqId};
-use log::info;
 use rdif_serial::{
     Config, ConfigError, IRQ_RX_BATCH_CAPACITY, IrqRxBatch, RxSample, SerialAddress,
     SerialEventSet, SerialIrqEvent, SerialIrqReport, SerialParts, SplitUart, UartEmergencyTx,
@@ -65,10 +64,7 @@ impl Esp32s31Uart {
 
     fn configure_rx(&self) {
         let conf1 = self.read(REG_CONF1);
-        self.write(
-            REG_CONF1,
-            (conf1 & !0xff) | RX_FIFO_FULL_THRHD,
-        );
+        self.write(REG_CONF1, (conf1 & !0xff) | RX_FIFO_FULL_THRHD);
         let tout = self.read(REG_TOUT_CONF);
         self.write(
             REG_TOUT_CONF,
@@ -79,13 +75,11 @@ impl Esp32s31Uart {
     fn enable_rx_interrupts(&self) {
         let enable = self.read(REG_INT_ENA);
         self.write(REG_INT_ENA, enable | RX_INT_MASK);
-        raw_dbg("[ENA]");
     }
 
     fn disable_rx_interrupts(&self) {
         let enable = self.read(REG_INT_ENA);
         self.write(REG_INT_ENA, enable & !RX_INT_MASK);
-        raw_dbg("[DIS]");
     }
 }
 
@@ -94,19 +88,12 @@ fn sbi_console_write_byte(byte: u8) {
     unsafe {
         core::arch::asm!(
             "ecall",
-            in("a0") byte as usize,
-            in("a1") 0usize,
-            in("a2") 0usize,
+            inlateout("a0") byte as usize => _,
+            lateout("a1") _,
             in("a6") 2usize,
             in("a7") 0x4442_434Eusize,
             options(nostack),
         );
-    }
-}
-
-fn raw_dbg(text: &str) {
-    for &byte in text.as_bytes() {
-        sbi_console_write_byte(byte);
     }
 }
 
@@ -144,11 +131,7 @@ impl UartPort for Esp32s31Uart {
     }
 
     fn read_rx(&mut self) -> Option<RxSample> {
-        let byte = self.read_rx_byte();
-        if byte.is_some() {
-            raw_dbg("[rx]");
-        }
-        byte.map(|byte| RxSample {
+        self.read_rx_byte().map(|byte| RxSample {
             byte: Some(byte),
             ..RxSample::default()
         })
@@ -186,7 +169,6 @@ impl UartPort for Esp32s31Uart {
 
     fn mask_all(&mut self) {
         self.write(REG_INT_ENA, 0);
-        raw_dbg("[MALL]");
     }
 
     fn rearm(&mut self, sources: SerialEventSet) -> SerialEventSet {
@@ -194,10 +176,8 @@ impl UartPort for Esp32s31Uart {
         if sources.has_rx() {
             if self.rx_fifo_count() != 0 {
                 ready |= SerialEventSet::RX_DATA;
-                raw_dbg("[RD-data]");
             } else {
                 self.enable_rx_interrupts();
-                raw_dbg("[RD-ena]");
             }
         }
         ready
@@ -212,13 +192,9 @@ impl UartIrq for Esp32s31Uart {
     }
 
     fn handle(&mut self) -> Option<SerialIrqReport> {
-        let fifo = self.rx_fifo_count();
-        if fifo == 0 {
-            self.write(REG_INT_CLR, RX_INT_MASK);
-            raw_dbg("[IRQ0]");
-            return None;
-        }
-        raw_dbg("[IRQ]");
+        // Acknowledge the sampled edge before draining. A byte arriving
+        // after the final FIFO read must retain its own pending interrupt.
+        self.write(REG_INT_CLR, RX_INT_MASK);
         let mut rx = IrqRxBatch::new();
         for _ in 0..IRQ_RX_BATCH_CAPACITY {
             let Some(byte) = self.read_rx_byte() else {
@@ -231,13 +207,21 @@ impl UartIrq for Esp32s31Uart {
             rx.try_push(sample)
                 .expect("the fixed RX batch loop cannot overflow its capacity");
         }
-        self.disable_rx_interrupts();
-        self.write(REG_INT_CLR, RX_INT_MASK);
+        if rx.is_empty() {
+            return None;
+        }
+        // The runtime masks deferred RX under the same register gate.
+        // A drained FIFO stays armed while the worker delivers the batch.
+        let rearm = if rx.len() == IRQ_RX_BATCH_CAPACITY {
+            SerialEventSet::RX
+        } else {
+            SerialEventSet::empty()
+        };
         Some(SerialIrqReport::new(
             SerialIrqEvent {
                 events: SerialEventSet::RX_DATA,
                 rx_errors: Default::default(),
-                rearm: SerialEventSet::RX,
+                rearm,
             },
             rx,
         ))
@@ -294,14 +278,6 @@ fn probe_esp32s31_uart(plat_dev: rdrive::PlatformDevice) -> Result<(), OnProbeEr
         CPU_LOCAL_IRQ_DOMAIN,
         HwIrq(UART0_CLIC_ID as u32),
     ));
-    info!(
-        "ESP32-S31 UART0 registered at {:#x} (status={:#x} conf1={:#x} tout={:#x} int_ena={:#x})",
-        uart.base,
-        uart.read(REG_STATUS),
-        uart.read(REG_CONF1),
-        uart.read(REG_TOUT_CONF),
-        uart.read(REG_INT_ENA)
-    );
     plat_dev.register(PlatformSerialDevice::new(
         probed,
         "esp32s31/uart0".into(),

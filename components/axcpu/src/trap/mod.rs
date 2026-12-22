@@ -57,26 +57,6 @@ fn default_debug_handler(_tf: &mut KernelTrapFrame<'_>) -> bool {
     false
 }
 
-/// RV32 boot diagnostics: record the most recent trap.
-pub mod riscv32_dbg {
-    use core::sync::atomic::AtomicU32;
-
-    /// Number of traps observed.
-    pub static TRAP_COUNT: AtomicU32 = AtomicU32::new(0);
-    /// Last raw `scause` value.
-    pub static LAST_SCAUSE: AtomicU32 = AtomicU32::new(0);
-    /// Last `sepc` value.
-    pub static LAST_SEPC: AtomicU32 = AtomicU32::new(0);
-    /// Last `stval` value.
-    pub static LAST_STVAL: AtomicU32 = AtomicU32::new(0);
-    /// Second-to-last raw `scause` value.
-    pub static PREV_SCAUSE: AtomicU32 = AtomicU32::new(0);
-    /// Second-to-last `sepc` value.
-    pub static PREV_SEPC: AtomicU32 = AtomicU32::new(0);
-    /// Second-to-last `stval` value.
-    pub static PREV_STVAL: AtomicU32 = AtomicU32::new(0);
-}
-
 static IRQ_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static PAGE_FAULT_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static BREAKPOINT_HANDLER: AtomicUsize = AtomicUsize::new(0);

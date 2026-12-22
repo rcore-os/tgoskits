@@ -1080,17 +1080,13 @@ impl AddrSpace {
         for range in ranges {
             for entry in self.pt.walk_occupied_range(range.start, range.end) {
                 let leaf_start = entry.vaddr;
-                let Some(page_size) = self.pt.mapping_size_for_level(entry.level) else {
-                    warn!(
-                        "malformed pte leaf: vaddr={:#x} level={}",
-                        leaf_start, entry.level
-                    );
-                    return Err(StarryError::BadState);
-                };
-                let Some(leaf_end) = leaf_start.checked_add(page_size) else {
-                    warn!("pte leaf end overflow: vaddr={:#x} size={:#x}", leaf_start, page_size);
-                    return Err(StarryError::BadState);
-                };
+                let page_size = self
+                    .pt
+                    .mapping_size_for_level(entry.level)
+                    .ok_or(StarryError::BadState)?;
+                let leaf_end = leaf_start
+                    .checked_add(page_size)
+                    .ok_or(StarryError::BadState)?;
                 if leaf_start >= range.end || leaf_end <= range.start {
                     continue;
                 }
@@ -1113,7 +1109,6 @@ impl AddrSpace {
     /// leaves in the requested ranges. Both directions are verified so neither
     /// a PTE without a MappingSlot nor a Present slot without a PTE can enter a
     /// transaction preimage.
-    #[track_caller]
     fn materialized_slots_overlapping(
         &self,
         ranges: &[VirtAddrRange],
@@ -1128,46 +1123,20 @@ impl AddrSpace {
                 space_id: self.id,
                 va: leaf.range.start,
             };
-            let Some(slot) = self.mapping_slots.get(&key).cloned() else {
-                warn!(
-                    "pte leaf without mapping slot: va={:#x} paddr={:#x} size={:#x} slots_total={}",
-                    leaf.range.start,
-                    leaf.paddr.as_usize(),
-                    leaf.range.size(),
-                    self.mapping_slots.len()
-                );
-                return Err(StarryError::BadState);
-            };
-            let Some(expected_size) = PAGE_SIZE_4K
+            let slot = self
+                .mapping_slots
+                .get(&key)
+                .cloned()
+                .ok_or(StarryError::BadState)?;
+            let expected_size = PAGE_SIZE_4K
                 .checked_shl(slot.page_order.get().into())
-            else {
-                warn!(
-                    "slot page order overflow: va={:#x} order={:?}",
-                    slot.va,
-                    slot.page_order.get()
-                );
-                return Err(StarryError::BadState);
-            };
+                .ok_or(StarryError::BadState)?;
             if slot.state() != SlotState::Present
                 || slot.mm_id != self.id
                 || slot.va != key.va
                 || expected_size != leaf.range.size()
                 || slot.mapped_paddr() != Some(leaf.paddr)
             {
-                warn!(
-                    "pte leaf / slot mismatch: leaf.va={:#x} leaf.paddr={:#x} leaf.size={:#x} \
-                     slot.va={:?} state={:?} slot.mm={:?} self={:?} expected_size={:#x} \
-                     slot.paddr={:?}",
-                    leaf.range.start,
-                    leaf.paddr.as_usize(),
-                    leaf.range.size(),
-                    slot.va,
-                    slot.state(),
-                    slot.mm_id,
-                    self.id,
-                    expected_size,
-                    slot.mapped_paddr()
-                );
                 return Err(StarryError::BadState);
             }
             slots.push((key, slot, leaf));
@@ -1177,43 +1146,6 @@ impl AddrSpace {
             .map(|range| self.mapping_slots_overlapping(*range).count())
             .sum::<usize>();
         if overlapping_slots != slots.len() {
-            let caller = core::panic::Location::caller();
-            warn!(
-                "slot/leaf count mismatch: overlapping_slots={} pte_leaves={} ranges={:?} \
-                 caller={}:{}",
-                overlapping_slots,
-                slots.len(),
-                ranges,
-                caller.file(),
-                caller.line()
-            );
-            for range in ranges {
-                for (key, slot) in self.mapping_slots_overlapping(*range) {
-                    match self.pt.query_occupied(slot.va) {
-                        Ok((pte, level)) => warn!(
-                            "  slot key.va={:#x} va={:?} state={:?} order={} paddr={:?} \
-                             pte_level={} pte_present={} pte_paddr={:#x}",
-                            key.va.as_usize(),
-                            slot.va,
-                            slot.state(),
-                            slot.page_order.get(),
-                            slot.mapped_paddr().map(|p| p.as_usize()),
-                            level,
-                            pte.present(),
-                            pte.paddr(level > 1).as_usize()
-                        ),
-                        Err(err) => warn!(
-                            "  slot key.va={:#x} va={:?} state={:?} order={} paddr={:?} \
-                             query_err={err:?}",
-                            key.va.as_usize(),
-                            slot.va,
-                            slot.state(),
-                            slot.page_order.get(),
-                            slot.mapped_paddr().map(|p| p.as_usize())
-                        ),
-                    }
-                }
-            }
             return Err(StarryError::BadState);
         }
         Ok(slots)
@@ -2239,10 +2171,6 @@ impl AddrSpace {
 
     fn validate_region(&self, start: VirtAddr, size: usize) -> StarryResult {
         if self.mutation_gate.needs_repair() {
-            warn!(
-                "validate_region: mutation gate needs repair (start={:?} size={:#x})",
-                start, size
-            );
             return Err(StarryError::BadState);
         }
         if size == 0 || !self.contains_range(start, size) {
@@ -2257,7 +2185,6 @@ impl AddrSpace {
     /// Retains the exact materialized leaves and their frame owners before a
     /// mapping replacement starts.  The immutable VMA root is deliberately
     /// not changed here; it remains the publication preimage until commit.
-    #[track_caller]
     fn capture_mapping_preimage(&self, range: VirtAddrRange) -> StarryResult<MappingPreimage> {
         self.capture_mapping_preimage_ranges(&[range])
     }
@@ -2266,7 +2193,6 @@ impl AddrSpace {
     /// disjoint ranges.  `mremap` uses this before publishing its destination
     /// so a later PTE or metadata failure can restore both the source and a
     /// replaced fixed target, rather than merely deleting the new target.
-    #[track_caller]
     fn capture_mapping_preimage_ranges(
         &self,
         ranges: &[VirtAddrRange],
@@ -2287,17 +2213,14 @@ impl AddrSpace {
             .map_err(|_| StarryError::NoMemory)?;
         for (key, slot, occupied_leaf) in resident_slots {
             let page_size = occupied_leaf.range.size();
-            let Some(end) = slot.va.checked_add(page_size) else {
-                warn!(
-                    "preimage: va overflow slot.va={:?} page_size={:#x}",
-                    slot.va, page_size
-                );
-                return Err(StarryError::BadState);
-            };
-            let Some(range) = ranges.iter().find(|range| slot.overlaps(**range)) else {
-                warn!("preimage: no range overlaps slot.va={:?}", slot.va);
-                return Err(StarryError::BadState);
-            };
+            let end = slot
+                .va
+                .checked_add(page_size)
+                .ok_or(StarryError::BadState)?;
+            let range = ranges
+                .iter()
+                .find(|range| slot.overlaps(**range))
+                .ok_or(StarryError::BadState)?;
             // A partial huge-leaf replacement needs the THP split receipt.
             // Reject it before mutation until that typed split path is active;
             // restoring only part of a block descriptor would be unsound.
@@ -2305,25 +2228,20 @@ impl AddrSpace {
                 return Err(StarryError::OperationNotSupported);
             }
             let paddr = occupied_leaf.paddr;
-            let Some(backend) = self.vma_root.lookup_entry(slot.va).map(|entry| entry.operation_clone())
-            else {
-                warn!(
-                    "preimage: no vma entry for slot.va={:?} range={:?}",
-                    slot.va, range
-                );
-                return Err(StarryError::BadState);
-            };
+            let backend = self
+                .vma_root
+                .lookup_entry(slot.va)
+                .map(|entry| entry.operation_clone())
+                .ok_or(StarryError::BadState)?;
             let page = slot.page.clone();
             let frame_start = page.frame().paddr().as_usize();
-            let Some(frame_end) = frame_start.checked_add(page.frame().size()) else {
-                warn!("preimage: frame overflow start={:#x}", frame_start);
-                return Err(StarryError::BadState);
-            };
+            let frame_end = frame_start
+                .checked_add(page.frame().size())
+                .ok_or(StarryError::BadState)?;
             let leaf_start = paddr.as_usize();
-            let Some(leaf_end) = leaf_start.checked_add(page_size) else {
-                warn!("preimage: leaf overflow start={:#x}", leaf_start);
-                return Err(StarryError::BadState);
-            };
+            let leaf_end = leaf_start
+                .checked_add(page_size)
+                .ok_or(StarryError::BadState)?;
             if key.va != slot.va
                 || slot.state() != SlotState::Present
                 || slot.mm_id != self.id
@@ -2332,24 +2250,6 @@ impl AddrSpace {
                 || leaf_start < frame_start
                 || leaf_end > frame_end
             {
-                warn!(
-                    "preimage mismatch: key.va={:?} slot.va={:?} state={:?} slot.mm={:?} self={:?} \
-                     slot.mapping={:?} backend.mapping={:?} slot.paddr={:?} paddr={:#x} \
-                     leaf=[{:#x},{:#x}) frame=[{:#x},{:#x})",
-                    key.va,
-                    slot.va,
-                    slot.state(),
-                    slot.mm_id,
-                    self.id,
-                    slot.mapping,
-                    backend.mapping_id(),
-                    slot.mapped_paddr(),
-                    paddr.as_usize(),
-                    leaf_start,
-                    leaf_end,
-                    frame_start,
-                    frame_end
-                );
                 return Err(StarryError::BadState);
             }
             leaves.push(ResidentLeafPreimage {

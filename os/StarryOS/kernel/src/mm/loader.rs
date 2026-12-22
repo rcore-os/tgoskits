@@ -210,17 +210,17 @@ fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp: usi
             push(arg.as_bytes())
         })
         .collect();
-    let padding_null = "\0".repeat(size_of::<usize>());
-    let sp = push(padding_null.as_bytes());
-
-    push(&b"\0".repeat(sp % 16));
-
-    if (envs.len() + args.len() + 3) & 1 != 0 {
-        push(padding_null.as_bytes());
-    }
-
+    let padding_null = [0; size_of::<usize>()];
+    let sp = push(&padding_null);
     let has_random = auxv.iter().any(|entry| entry.get_type() == AuxType::RANDOM);
     let has_execfn = auxv.iter().any(|entry| entry.get_type() == AuxType::EXECFN);
+
+    // Keep argc, argv, envp and auxv contiguous. On RV32 an auxiliary
+    // entry is only eight bytes, so even the entry count affects alignment.
+    let aux_count = auxv.len() + 1 + usize::from(!has_execfn) + usize::from(!has_random);
+    let table_bytes =
+        (args.len() + envs.len() + 3) * size_of::<usize>() + aux_count * size_of::<AuxEntry>();
+    push(&[0; 16][..(sp - table_bytes) % 16]);
 
     // `push` prepends bytes to the stack image. Push the terminator first so
     // user memory presents auxv as: supplied entries, AT_RANDOM, AT_EXECFN,
@@ -235,9 +235,9 @@ fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp: usi
     }
     push(auxv.as_bytes());
 
-    push(padding_null.as_bytes());
+    push(&padding_null);
     push(envs_slice.as_bytes());
-    push(padding_null.as_bytes());
+    push(&padding_null);
     push(argv_slice.as_bytes());
     let sp = push(args.len().as_bytes());
 

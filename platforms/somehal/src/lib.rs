@@ -84,13 +84,13 @@ pub use someboot::{
 /// ```
 pub use somehal_macros::somehal_secondary_entry as secondary_entry;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv32"))]
 pub use crate::arch::timer;
 // The system-timer surface differs by where the timer lives: on x86_64 it is
 // inside the local APIC and armed by the interrupt-controller driver in
 // `arch::x86_64::timer`; other architectures arm it through someboot's
 // `SystimerArch` capability.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "riscv32")))]
 pub use crate::boot_timer as timer;
 use crate::common::PlatOp;
 

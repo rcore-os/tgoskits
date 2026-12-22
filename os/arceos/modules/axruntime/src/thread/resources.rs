@@ -252,18 +252,22 @@ fn allocate_virtual_stack(request: StackRequest) -> Result<StackHandle, RuntimeS
         Err(RuntimeStatus::NoMemory) if !cfg!(feature = "fault-injection") => {
             drain_cached_virtual_stacks();
             ax_mm::retry_kernel_virtual_quarantines(CACHED_VIRTUAL_STACK_COUNT);
-            let retry = super::allocation::try_box(core::mem::MaybeUninit::<RuntimeStack>::uninit());
+            let retry =
+                super::allocation::try_box(core::mem::MaybeUninit::<RuntimeStack>::uninit());
             if retry.is_err() {
                 #[cfg(target_arch = "riscv32")]
                 report_alloc_failure("vstack-box-retry");
             }
             retry?
         }
-        result => result.map_err(|error| {
+        result => {
             #[cfg(target_arch = "riscv32")]
-            report_alloc_failure("vstack-box");
-            error
-        })?,
+            let result = result.map_err(|error| {
+                report_alloc_failure("vstack-box");
+                error
+            });
+            result?
+        }
     };
     let allocation = match ax_mm::KernelVirtualAllocation::allocate(layout) {
         Ok(allocation) => allocation,

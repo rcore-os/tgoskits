@@ -371,13 +371,9 @@ impl RuntimeShared {
 
     fn enable_irq(&self) -> RuntimeResult {
         let Some(handle) = self.irq_handle.get().copied() else {
-            info!("serial {} enable_irq: no handle", self.info.name);
             return Ok(());
         };
-        info!("serial {} enable_irq: handle={handle:?}", self.info.name);
-        let result = ax_hal::irq::enable_irq(handle);
-        info!("serial {} enable_irq result: {result:?}", self.info.name);
-        result.map_err(|error| {
+        ax_hal::irq::enable_irq(handle).map_err(|error| {
             warn!(
                 "failed to enable serial IRQ for {}: {error:?}",
                 self.info.name

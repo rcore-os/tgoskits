@@ -13,17 +13,15 @@ mod relocate;
 pub(crate) mod sbi;
 mod trap;
 
+use core::ops::Range;
+
 pub(crate) use entry::_secondary_entry;
 pub use relocate::apply as relocate;
-
-use core::ops::Range;
 
 use crate::{
     ArchTrait, DCacheOp, SystimerArch,
     boot_cell::BootCell,
-    mem::{
-        MemoryDescriptor, MemoryType, PageTableInfo, add_memory_descriptor, mmu,
-    },
+    mem::{MemoryDescriptor, MemoryType, PageTableInfo, add_memory_descriptor, mmu},
     power::CpuOnError,
 };
 #[cfg(any(uspace, hv))]
@@ -152,8 +150,8 @@ impl ArchTrait for Arch {
     fn virt_to_phys(vaddr: *const u8) -> usize {
         let vaddr = vaddr as usize;
         // 设备别名窗口先还原成物理地址。
-        if (addrspace::IO_VADDR_BASE..addrspace::IO_VADDR_BASE
-            + (addrspace::IO_PADDR_END - addrspace::IO_PADDR_BASE))
+        if (addrspace::IO_VADDR_BASE
+            ..addrspace::IO_VADDR_BASE + (addrspace::IO_PADDR_END - addrspace::IO_PADDR_BASE))
             .contains(&vaddr)
         {
             return vaddr - addrspace::IO_VADDR_BASE + addrspace::IO_PADDR_BASE;
@@ -245,7 +243,13 @@ impl ArchTrait for Arch {
     }
 
     fn systimer_tick() -> usize {
-        ax_cpu::timer::read_counter() as usize
+        Self::systimer_tick64() as usize
+    }
+
+    fn systimer_tick64() -> u64 {
+        // The 320 MHz counter crosses a 32-bit word every 13.42 seconds.
+        // Keep both halves for elapsed time and the SBI TIME comparator.
+        ax_cpu::timer::read_counter()
     }
 
     fn dcache_range(op: DCacheOp, addr: usize, size: usize) {
@@ -285,10 +289,7 @@ fn clic_input_ie_addr(input: usize) -> usize {
     const CLIC_CTRL_OFFSET: usize = 0x1000;
     const CLIC_INT_STRIDE: usize = 4;
     const INT_IE: usize = 1;
-    crate::mem::__io(CLIC_PADDR) as usize
-        + CLIC_CTRL_OFFSET
-        + input * CLIC_INT_STRIDE
-        + INT_IE
+    crate::mem::__io(CLIC_PADDR) as usize + CLIC_CTRL_OFFSET + input * CLIC_INT_STRIDE + INT_IE
 }
 
 impl SystimerArch for Arch {
@@ -324,7 +325,7 @@ impl SystimerArch for Arch {
     }
 
     fn systimer_set_deadline(deadline_ticks: u64) {
-        let now = Self::systimer_tick() as u64;
+        let now = Self::systimer_tick64();
         let next = crate::timer::next_cpu_timer_deadline(now, deadline_ticks);
         let _ = sbi::set_timer(next);
     }

@@ -3,9 +3,8 @@
 //! 该板运行在 S 模式 CLIC 下，`scause` 的 [30:12] 位携带 CLIC 电平，
 //! 正常原因号只占低 12 位，与 PLIC 机器上的原因号不同。
 
+use super::{clic, timer};
 use crate::irq::{CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqError, IrqId, IrqSource};
-
-use super::clic;
 
 /// `scause` 的中断标志位。
 const INTERRUPT_BIT: usize = 1 << (usize::BITS as usize - 1);
@@ -47,34 +46,20 @@ fn is_external(cause: usize) -> bool {
     (clic::EXT_IRQ_BASE..clic::NR_IRQS).contains(&cause)
 }
 
-fn raw_sbi(text: &[u8]) {
-    for &byte in text {
-        // SAFETY: SBI DBCN console_write_byte (EID 0x4442434E, FID 2).
-        unsafe {
-            core::arch::asm!(
-                "ecall",
-                in("a0") byte as usize,
-                in("a1") 0usize,
-                in("a2") 0usize,
-                in("a6") 2usize,
-                in("a7") 0x4442_434Eusize,
-                options(nostack),
-            );
-        }
-    }
-}
-
 pub(super) fn begin_irq(raw: usize) -> Option<ActiveIrq> {
     if raw & INTERRUPT_BIT == 0 {
         return None;
     }
     let cause = raw & CLIC_CAUSE_MASK;
     let id = match cause {
-        TIMER_CLIC_ID => systick_irq(),
-        IPI_CLIC_ID => ipi_irq(),
-        cause if is_external(cause) => {
-            IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(cause as u32))
+        TIMER_CLIC_ID | timer::REMOTE_TICK | timer::REPROGRAM => {
+            if !timer::claim(cause) {
+                return None;
+            }
+            systick_irq()
         }
+        IPI_CLIC_ID => ipi_irq(),
+        cause if is_external(cause) => IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(cause as u32)),
         cause => {
             warn!("unsupported CLIC interrupt input {cause}");
             // 屏蔽未知输入，避免持续打断控制台。
@@ -103,7 +88,6 @@ pub(super) fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
     let hart = someboot::smp::cpu_idx_to_id(cpu_id).ok_or(IrqError::InvalidCpu)?;
     // 门铃只是 doorbell：先发布共享内存，再写 MMIO，避免 RVWMO 下目标
     // hart 先观察到 MMIO 而看不到工作项。
-    ax_cpu::barrier::data_fence();
     clic::set_doorbell(hart, true);
     Ok(())
 }
@@ -132,16 +116,8 @@ pub(super) fn set_enable(irq: IrqId, enabled: bool) -> Result<(), IrqError> {
         UART_CLIC_ID => {
             // 共享的 UART 中断在任一 CPU 上都能唤醒 TTY 读者，但矩阵路由
             // 只存在于启动 hart 的块里，因此在非 CPU0 上不重复配置。
-            raw_sbi(if enabled { b"[SE-en]" } else { b"[SE-dis]" });
             let cpu = crate::cpu::current_cpu_idx().ok_or(IrqError::InvalidCpu)?;
-            info!(
-                "somehal UART irq set_enable: enabled={} cpu={} hart={:?}",
-                enabled,
-                cpu,
-                current_hart()
-            );
             if cpu != 0 {
-                raw_sbi(b"[SE-skip]");
                 return Ok(());
             }
             if enabled {
@@ -185,6 +161,7 @@ pub(super) fn init_cpu(cpu_idx: usize) {
         return;
     };
     clic::init_local(hart);
+    timer::init(cpu_idx, hart);
     if cpu_idx == 0 {
         // 启动 hart 负责 UART0：矩阵源只在它的块里建立路由。
         // 先关掉固件可能打开的 UART RX 中断使能，避免内核 IRQ 动作尚未
