@@ -1,9 +1,12 @@
-# Qoder CLI 在 StarryOS 上的 Level 1 验收
+# Qoder CLI 在 StarryOS 上的 Level 1–2 验收
 
-本用例在无网卡的 x86_64 StarryOS 客机中执行 Qoder CLI 的帮助和版本命令。
-它沿用 `codex-cli` 和 `claude-code` 的应用 prebuild、临时根文件系统 overlay
-及 QEMU 串口检查入口，验证官方 Qoder 可执行文件在 StarryOS 上的加载和退出。
-验收范围为离线启动。
+本用例在无网卡的 x86_64 StarryOS 客机中执行 Qoder CLI 的帮助、版本命令，以及一次
+非交互单次任务。它沿用 `codex-cli` 和 `claude-code` 的应用 prebuild、临时根文件
+系统 overlay 及 QEMU 串口检查入口。
+
+- Level 1（离线运行）：`qodercli --help`、`qodercli --version` 正常输出并退出。
+- Level 2（非交互）：`qodercli -p` 接收单次任务，通过本机回环模拟的大模型 API
+  完成 `Write hello.c`、`Bash gcc 编译并运行` 两次工具调用，最后输出最终回答。
 
 ## 固定资产
 
@@ -16,6 +19,8 @@
   `libc.musl-x86_64.so.1`，另有间接依赖 `libgcc_s.so.1`。
   这些库由 TGOSKits 的 Alpine 基础 rootfs 提供。客机直接执行
   `/usr/local/bin/qodercli`，使用临时 `HOME`、标准 `PATH` 和 `LC_ALL=C`。
+- `qoder-cli-runner` 是 `runner/` 下纯 `std` 的静态 `x86_64-unknown-linux-musl`
+  程序，由 `prebuild.sh` 编译后放进 `/usr/local/bin/qoder-cli-runner`。
 
 ## 准备和运行
 
@@ -31,17 +36,54 @@ curl --fail --show-error --location \
 cargo xtask starry app qemu -t qoder-cli --arch x86_64
 ```
 
-`prebuild.sh` 在解包前校验官方归档的 SHA-256，将二进制和验收脚本放进本次
-启动的 overlay。构建环境需要 `curl`（下载归档）、`tar`、`sha256sum` 以及
-仓库准备好的 Rust、QEMU 和 UEFI 工具。若使用容器，在容器内执行同一个 xtask
+`prebuild.sh` 在解包前校验官方归档的 SHA-256，将二进制、验收脚本和 runner 放进
+本次启动的 overlay。构建 runner 需要已安装 `x86_64-unknown-linux-musl` Rust
+标准库目标；链接优先使用 rustc 自带的 `rust-lld`，否则使用
+`x86_64-linux-musl-gcc`。构建环境还需要 `curl`（下载归档）、`tar`、`sha256sum`
+以及仓库准备好的 Rust、QEMU 和 UEFI 工具。若使用容器，在容器内执行同一个 xtask
 命令，并挂载含归档的工作树。
+
+## Level 2 实现方式
+
+Qoder CLI 的 `-p/--print` 非交互模式默认要求登录；没有交互确认时，需要授权的
+工具调用也会被拒绝。离线测试不依赖真实账号和模型配额，也不给客机接网卡，而是由
+客机内的 `qoder-cli-runner l2` 做三件事：
+
+1. 在客机回环地址 `127.0.0.1:0` 启动模拟 Qoder 后端，提供 token 交换
+   （`POST /api/v1/jobToken/exchange`）、用户信息（`GET /api/v1/userinfo`）、
+   模型目录（`GET /algo/api/v2/model/list`，只返回 `qoder-l2-mock-model`）和
+   SSE 对话流（`POST /algo/api/v2/service/pro/sse/agent_chat_generation`）。
+2. 用隔离的环境变量启动 `qodercli --model qoder-l2-mock-model --yolo
+   --no-session-persistence -p "<任务>"`。认证使用固定测试令牌
+   `QODER_PERSONAL_ACCESS_TOKEN=test-token`；`QODER_ENDPOINT_MAP` 将
+   `center`、`inference`、`fastinference`、`securityinference`、`openapi`、
+   `websearch`、`base` 七类端点全部指向回环地址，`QODER_CONFIG_SERVICE_URL`
+   也指向同一地址，自身不访问外部网络。令牌交换响应带 2099 年到期的
+   `expires_at` 与 `refresh_token_expires_at`，让整轮只交换一次令牌，避免后台
+   遥测刷新在慢速 TCG 环境下和技能配置刷新竞争认证 epoch。`--yolo` 等价于
+   `--permission-mode bypass_permissions`，只在这个隔离临时目录里使用。
+3. 模拟对话流按固定顺序返回三轮 OpenAI 风格 SSE chunk：
+   - 第 1 轮：`tool_calls` 调用 `Write`，写入临时工作目录下的 `hello.c`；
+   - 第 2 轮：先断言 `hello.c` 内容与预期逐字节一致，再以 `tool_calls` 调用
+     `Bash`，执行 `gcc -Wall -Wextra -Werror hello.c -o hello && ./hello`；
+   - 第 3 轮：先断言 `hello` 可执行文件存在、独立运行输出
+     `QODER_L2_HELLO_OK`，再返回最终文本 `QODER_L2_TASK_DONE`。
+
+`qodercli` 退出后 runner 再核对进程退出码、标准输出包含最终文本、`hello.c`
+内容、`hello` 可执行文件及其输出、模拟服务的请求计数（token 交换、用户信息
+各 1 次，模型目录至少 1 次，对话流恰好 3 次）以及没有协议错误。全部满足时打印
+`L2_MOCK_STATS: ...` 和 `STARRY_QODER_L2_PASSED`。
+
+该测试覆盖 Qoder CLI 非交互模式的启动、认证流程、模型目录读取、SSE 流式解析、
+工具调用分发、`Write`/`Bash` 工具执行、多轮工具结果回传和最终输出。模拟响应
+固定，不验证真实模型回答质量；真实模型调用会消耗账号额度，不放进自动测试。
 
 ## 判定
 
-客机脚本依次执行 `qodercli --help` 和 `qodercli --version`，每条命令的
-超时为 30 秒。串口日志包含客机架构、命令、原始输出及退出码。
-两项退出码都必须为 0。帮助的标准输出须包含
-`Usage: qodercli [options] [command] [query...]` 和 `Qoder CLI`，
-版本标准输出须为 `1.2.1`。两项均符合时客机打印
-`STARRY_QODER_L1_PASSED`，xtask 返回 0。失败标记或 QEMU 超时都会使 xtask
-返回非零。
+客机脚本 `/usr/bin/qoder-level2.sh` 先执行 Level 1 脚本，再执行
+`/usr/local/bin/qoder-cli-runner l2`。Level 1 每条命令超时 180 秒（无 KVM 的
+TCG 环境下 Bun 运行时首次启动较慢），QEMU 整体超时 900 秒。任意一步失败会打印
+`STARRY_QODER_L1_FAILED` 或 `STARRY_QODER_L2_FAILED`。全部通过时串口日志依次
+包含 `STARRY_QODER_L1_PASSED`、`L2_MOCK_STATS: ...` 和
+`STARRY_QODER_L2_PASSED`，xtask 返回 0。失败标记、内核 panic 或 QEMU 超时都会使
+xtask 返回非零。

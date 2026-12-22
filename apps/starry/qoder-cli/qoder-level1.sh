@@ -13,7 +13,7 @@ for flag in --help --version; do
     printf '\n$ qodercli %s\n' "$flag"
     rc=0
     env -i HOME="$work" PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C \
-        timeout -s KILL 30 qodercli "$flag" >stdout 2>stderr || rc=$?
+        timeout -s KILL 180 qodercli "$flag" >stdout 2>stderr || rc=$?
     cat stdout
     cat stderr >&2
     printf 'qodercli %s exit=%s\n' "$flag" "$rc"

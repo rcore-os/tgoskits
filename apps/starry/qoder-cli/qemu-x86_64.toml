@@ -11,7 +11,13 @@ args = [
 uefi = true
 to_bin = true
 shell_check_steps = [
-    { shell_prefix = "root@starry:", shell_cmd = "/usr/bin/qoder-level1.sh", success_regex = ["(?m)^STARRY_QODER_L1_PASSED\\s*$"] },
+    { shell_prefix = "root@starry:", shell_cmd = "/usr/bin/qoder-level2.sh", success_regex = ["(?m)^STARRY_QODER_L2_PASSED\\s*$"] },
 ]
-fail_regex = ["(?m)^STARRY_QODER_L1_FAILED\\s*$"]
-timeout = 180
+fail_regex = [
+    "(?i)\\bpanic(?:ked)?\\b",
+    "(?i)page fault",
+    "(?i)segmentation fault",
+    "(?m)^STARRY_QODER_L1_FAILED\\s*$",
+    "(?m)^STARRY_QODER_L2_FAILED\\s*$",
+]
+timeout = 900
