@@ -39,6 +39,7 @@ pub struct DrmPendingEvent {
     pub file_priv: *mut DrmFile,
     pub link: ListHead,
     pub pending_link: ListHead,
+    pub(crate) cleanup: Option<alloc::boxed::Box<super::event_cleanup::EventCleanup>>,
 }
 
 #[derive(Clone, Copy)]
@@ -171,7 +172,7 @@ const _: () = assert!(core::mem::offset_of!(DrmMinor, kdev) == 8);
 const _: () = assert!(core::mem::offset_of!(DrmMinor, dev) == 16);
 const _: () = assert!(core::mem::offset_of!(DrmMinor, debugfs_symlink) == 24);
 const _: () = assert!(core::mem::offset_of!(DrmMinor, debugfs_root) == 32);
-const _: () = assert!(size_of::<DrmPendingEvent>() == 72);
+const _: () = assert!(size_of::<DrmPendingEvent>() == 80);
 const _: () = assert!(core::mem::offset_of!(DrmPendingEvent, completion) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmPendingEvent, completion_release) == 8);
 const _: () = assert!(core::mem::offset_of!(DrmPendingEvent, event) == 16);

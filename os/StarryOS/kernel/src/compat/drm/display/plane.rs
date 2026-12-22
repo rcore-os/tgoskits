@@ -1839,7 +1839,9 @@ pub unsafe extern "C" fn drm_mode_page_flip_ioctl(
                             core::ptr::addr_of_mut!((*e).event.base) as *mut DrmEvent,
                         );
                         if ret != 0 {
-                            crate::compat::drm::runtime::memory::kfree(e);
+                            crate::compat::drm::session::event_cleanup::free(
+                                core::ptr::addr_of_mut!((*e).base),
+                            );
                             e = core::ptr::null_mut();
                             break 'out;
                         }

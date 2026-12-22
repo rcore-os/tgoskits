@@ -17,7 +17,8 @@ use crate::compat::drm::{
     sync::dma_fence::{
         dma_fence_add_callback, dma_fence_context_alloc, dma_fence_default_wait, dma_fence_free,
         dma_fence_get, dma_fence_init, dma_fence_is_signaled, dma_fence_put,
-        dma_fence_set_deadline, dma_fence_signal,
+        dma_fence_put_deferred, dma_fence_set_deadline, dma_fence_signal,
+        dma_fence_synchronize_callbacks,
     },
 };
 
@@ -82,6 +83,8 @@ pub unsafe extern "C" fn dma_fence_chain_init(
         };
 
         (&raw mut (*chain).work).write(WorkItem::new(chain_deferred_work));
+        (&raw mut (*chain).callback_fence)
+            .write(core::sync::atomic::AtomicPtr::new(ptr::null_mut()));
         (&raw mut (*chain).prev).write(spin::Mutex::new(prev));
         (&raw mut (*chain).callback).write(DmaFenceCb {
             node: ListHead {
@@ -168,15 +171,15 @@ unsafe extern "C" fn chain_enable_signaling(fence: *mut DmaFence) -> bool {
                 if dma_fence_add_callback(member, node, chain_member_signaled) == 0 {
                     // The callback now owns `member`'s reference and the
                     // armed state keeps `base` alive; drop only our cursor.
-                    dma_fence_put(cursor);
+                    dma_fence_put_deferred(cursor);
                     return true;
                 }
-                dma_fence_put(member);
+                dma_fence_put_deferred(member);
             }
-            cursor = dma_fence_chain_walk(cursor);
+            cursor = walk_releasing(cursor, dma_fence_put_deferred);
         }
 
-        dma_fence_put(base);
+        dma_fence_put_deferred(base);
         false
     }
 }
@@ -194,8 +197,14 @@ unsafe extern "C" fn chain_member_signaled(fence: *mut DmaFence, callback: *mut 
         let chain = callback
             .byte_sub(offset_of!(DmaFenceChain, callback))
             .cast::<DmaFenceChain>();
+        let previous = (*chain)
+            .callback_fence
+            .swap(fence, core::sync::atomic::Ordering::Release);
+        assert!(
+            previous.is_null(),
+            "one child owns each queued chain callback"
+        );
         assert!(queue_work(&raw mut (*chain).work));
-        dma_fence_put(fence);
     }
 }
 
@@ -213,10 +222,17 @@ unsafe fn chain_deferred_work(work: *mut WorkItem) {
             .sub(offset_of!(DmaFenceChain, work))
             .cast::<DmaFenceChain>();
         let base = ptr::addr_of_mut!((*chain).base);
+        let member = (*chain)
+            .callback_fence
+            .swap(ptr::null_mut(), core::sync::atomic::Ordering::Acquire);
+        assert!(!member.is_null(), "queued chain work owns its child");
+        // This reference pins the child/lock even if dispatch beat the producer.
+        dma_fence_synchronize_callbacks(member);
         if !chain_enable_signaling(base) {
             dma_fence_signal(base);
         }
         dma_fence_put(base);
+        dma_fence_put(member);
     }
 }
 
@@ -233,10 +249,10 @@ unsafe extern "C" fn chain_signaled(fence: *mut DmaFence) -> bool {
         while !cursor.is_null() {
             let member = dma_fence_chain_contained(cursor);
             if member.is_null() || !dma_fence_is_signaled(member) {
-                dma_fence_put(cursor);
+                dma_fence_put_deferred(cursor);
                 return false;
             }
-            cursor = dma_fence_chain_walk(cursor);
+            cursor = walk_releasing(cursor, dma_fence_put_deferred);
         }
         true
     }
@@ -302,16 +318,24 @@ unsafe extern "C" fn chain_set_deadline(fence: *mut DmaFence, deadline: i64) {
 /// `fence` must be null or a live owned fence reference that the caller may
 /// relinquish to this function.
 pub unsafe extern "C" fn dma_fence_chain_walk(fence: *mut DmaFence) -> *mut DmaFence {
+    // SAFETY: The public task-context walker transfers its owned reference.
+    unsafe { walk_releasing(fence, dma_fence_put) }
+}
+
+unsafe fn walk_releasing(
+    fence: *mut DmaFence,
+    put: unsafe extern "C" fn(*mut DmaFence),
+) -> *mut DmaFence {
     // SAFETY: the caller hands over one owned reference, which is released
     // exactly once below; chain links are only touched after the ops check.
     unsafe {
         if !is_chain(fence) {
-            dma_fence_put(fence);
+            put(fence);
             return ptr::null_mut();
         }
         let chain = fence.cast::<DmaFenceChain>();
-        let pending = prune_signaled_prefix(chain);
-        dma_fence_put(fence);
+        let pending = prune_signaled_prefix(chain, put);
+        put(fence);
         pending
     }
 }
@@ -322,7 +346,10 @@ pub unsafe extern "C" fn dma_fence_chain_walk(fence: *mut DmaFence) -> *mut DmaF
 ///
 /// # Safety
 /// `chain` must be a live chain link.
-unsafe fn prune_signaled_prefix(chain: *mut DmaFenceChain) -> *mut DmaFence {
+unsafe fn prune_signaled_prefix(
+    chain: *mut DmaFenceChain,
+    put: unsafe extern "C" fn(*mut DmaFence),
+) -> *mut DmaFence {
     // SAFETY: `chain` is live, and every reference held in a local is either
     // returned to the caller or released before the loop continues.
     unsafe {
@@ -359,11 +386,11 @@ unsafe fn prune_signaled_prefix(chain: *mut DmaFenceChain) -> *mut DmaFence {
             };
             if swapped {
                 // The slot's old reference is gone; the replacement now owns the slot's ref.
-                dma_fence_put(candidate);
+                put(candidate);
             } else {
-                dma_fence_put(replacement);
+                put(replacement);
             }
-            dma_fence_put(candidate);
+            put(candidate);
         }
     }
 }

@@ -21,7 +21,7 @@ use crate::compat::drm::{
     sync::dma_fence::{
         DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, dma_fence_add_callback, dma_fence_default_wait,
         dma_fence_free, dma_fence_get, dma_fence_init, dma_fence_is_signaled, dma_fence_put,
-        dma_fence_set_deadline, dma_fence_signal,
+        dma_fence_set_deadline, dma_fence_signal, dma_fence_synchronize_callbacks,
     },
 };
 
@@ -34,6 +34,8 @@ const PENDING_ERROR: i32 = 1;
 struct DmaFenceArrayCallback {
     callback: DmaFenceCb,
     array: *mut DmaFenceArray,
+    member: *mut DmaFence,
+    cleanup_work: WorkItem,
 }
 
 /// Composite fence header. Its member callback nodes are stored inline after
@@ -46,6 +48,7 @@ pub struct DmaFenceArray {
     num_pending: AtomicT,
     fences: *mut *mut DmaFence,
     work: WorkItem,
+    final_member: *mut DmaFence,
     callbacks: [MaybeUninit<DmaFenceArrayCallback>; 0],
 }
 
@@ -164,6 +167,23 @@ pub unsafe extern "C" fn dma_fence_array_create(
             .store(num_fences as i32, core::sync::atomic::Ordering::Relaxed);
         (*array).fences = fences;
         ptr::addr_of_mut!((*array).work).write(WorkItem::new(array_deferred_work));
+        for index in 0..num_fences as usize {
+            let slot = ptr::addr_of_mut!((*array).callbacks)
+                .cast::<DmaFenceArrayCallback>()
+                .add(index);
+            slot.write(DmaFenceArrayCallback {
+                callback: DmaFenceCb {
+                    node: crate::compat::drm::runtime::types::ListHead {
+                        next: ptr::null_mut(),
+                        prev: ptr::null_mut(),
+                    },
+                    func: None,
+                },
+                array,
+                member: *fences.add(index),
+                cleanup_work: WorkItem::new(array_member_cleanup),
+            });
+        }
         dma_fence_init(
             ptr::addr_of_mut!((*array).base),
             ptr::addr_of!(DMA_FENCE_ARRAY_OPS),
@@ -254,9 +274,31 @@ unsafe fn array_deferred_work(work: *mut WorkItem) {
             .cast::<u8>()
             .sub(offset_of!(DmaFenceArray, work))
             .cast::<DmaFenceArray>();
+        // The callback's array reference pins every member, including the
+        // producer's lock, until that producer has fully exited its guard.
+        dma_fence_synchronize_callbacks((*array).final_member);
         clear_pending_error(array);
         dma_fence_signal(ptr::addr_of_mut!((*array).base));
         dma_fence_put(ptr::addr_of_mut!((*array).base));
+    }
+}
+
+/// # Safety
+/// A non-final member callback transferred its array reference to this item.
+unsafe fn array_member_cleanup(work: *mut WorkItem) {
+    // SAFETY: The inline item remains live through its owned array reference.
+    unsafe {
+        let node = work
+            .byte_sub(offset_of!(DmaFenceArrayCallback, cleanup_work))
+            .cast::<DmaFenceArrayCallback>();
+        let array = (*node).array;
+        let member = (*node).member;
+        dma_fence_synchronize_callbacks(member);
+        // enable_signaling may have held the array lock around child callbacks.
+        // Never hold the member lock while acquiring this outer lock.
+        dma_fence_synchronize_callbacks(ptr::addr_of_mut!((*array).base));
+        dma_fence_put(ptr::addr_of_mut!((*array).base));
+        // The put can free this inline node; no access follows it.
     }
 }
 
@@ -275,9 +317,12 @@ unsafe extern "C" fn array_member_signaled(member: *mut DmaFence, callback: *mut
         record_member_error(array, (*member).error);
         if atomic_sub_and_test(1, &(*array).num_pending) {
             // Only the final member transfers its reference to the worker.
+            (*array).final_member = member;
             assert!(queue_work(&raw mut (*array).work));
         } else {
-            dma_fence_put(ptr::addr_of_mut!((*array).base));
+            // A different worker may already have consumed the final member's
+            // reference. This callback can therefore own the last array ref.
+            assert!(queue_work(ptr::addr_of_mut!((*node).cleanup_work)));
         }
     }
 }
@@ -297,7 +342,6 @@ unsafe extern "C" fn array_enable_signaling(fence: *mut DmaFence) -> bool {
             let slot = ptr::addr_of_mut!((*array).callbacks)
                 .cast::<DmaFenceArrayCallback>()
                 .add(index as usize);
-            (*slot).array = array;
             // Each armed callback keeps the array alive until it fires.
             dma_fence_get(ptr::addr_of_mut!((*array).base));
             let member = *(*array).fences.add(index as usize);
@@ -308,6 +352,8 @@ unsafe extern "C" fn array_enable_signaling(fence: *mut DmaFence) -> bool {
             ) != 0
             {
                 // The member already signaled, so no callback will run for it.
+                // The enable_signaling caller still owns the array throughout
+                // its guard: this provisional get/put cannot be the last ref.
                 record_member_error(array, (*member).error);
                 dma_fence_put(ptr::addr_of_mut!((*array).base));
                 if atomic_sub_and_test(1, &(*array).num_pending) {
@@ -424,4 +470,4 @@ unsafe extern "C" fn array_set_deadline(fence: *mut DmaFence, deadline: i64) {
     }
 }
 
-const _: [(); 32] = [(); core::mem::size_of::<DmaFenceArrayCallback>()];
+const _: [(); 56] = [(); core::mem::size_of::<DmaFenceArrayCallback>()];

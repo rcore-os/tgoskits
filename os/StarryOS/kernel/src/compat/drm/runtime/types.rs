@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
 //
-// Linux kernel structure layouts shared by the generic kernel-API shims and by
-// the DRM translations that embed them. Each record keeps the C layout of
-// the Linux v7.2.3 x86_64 configuration; the layout assertions travel with the
-// records. These are pure kernel records with no GPU-driver dependency.
+// Internal records shared by the DRM translations. Only explicitly asserted
+// protocol fragments keep Linux UAPI layouts; native lock and work storage has
+// no Linux kernel ABI. Internal container_of users use the actual offset_of!.
 
 use core::{
     ffi::{c_char, c_ulong, c_void},
@@ -197,6 +196,9 @@ pub struct DmaFence {
     /// Fence waiters are owned by this fence and are notified only on its
     /// state transition.
     pub(crate) waiters: WaitQueue,
+    /// Used only when a raw-locked composite traversal relinquishes its last
+    /// reference. The unique final owner transfers to the existing executor.
+    pub(crate) release_work: crate::compat::drm::runtime::workqueue::WorkItem,
 }
 
 impl core::ops::Deref for DmaFence {
@@ -222,6 +224,8 @@ pub struct DmaFenceChain {
     // A completing child can schedule work before the previous dispatch retires.
     pub(crate) callback: DmaFenceCb,
     pub(crate) work: crate::compat::drm::runtime::workqueue::WorkItem,
+    /// One child reference transferred by the currently queued callback.
+    pub(crate) callback_fence: core::sync::atomic::AtomicPtr<DmaFence>,
 }
 
 /// Layout of `struct dma_fence_ops` (include/linux/dma-fence.h), first two hooks

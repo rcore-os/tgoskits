@@ -8,7 +8,6 @@ use core::{
 };
 
 use ax_task::sync::{WaitQueue, irq::IrqWaitCell};
-
 use linux_drm_uapi::uapi_drm_types::{DrmEvent, DrmEventCrtcSequence, DrmEventVblank};
 
 use crate::compat::drm::{
@@ -68,12 +67,12 @@ pub struct DrmVblankCrtc {
 }
 
 const _: () = assert!(size_of::<DrmPendingVblankEventEvent>() == 32);
-const _: () = assert!(size_of::<DrmPendingVblankEvent>() == 120);
+const _: () = assert!(size_of::<DrmPendingVblankEvent>() == 128);
 const _: () = assert!(core::mem::offset_of!(DrmPendingVblankEvent, base) == 0);
-const _: () = assert!(size_of::<DrmPendingEvent>() == 72);
-const _: () = assert!(core::mem::offset_of!(DrmPendingVblankEvent, pipe) == 72);
-const _: () = assert!(core::mem::offset_of!(DrmPendingVblankEvent, sequence) == 80);
-const _: () = assert!(core::mem::offset_of!(DrmPendingVblankEvent, event) == 88);
+const _: () = assert!(size_of::<DrmPendingEvent>() == 80);
+const _: () = assert!(core::mem::offset_of!(DrmPendingVblankEvent, pipe) == 80);
+const _: () = assert!(core::mem::offset_of!(DrmPendingVblankEvent, sequence) == 88);
+const _: () = assert!(core::mem::offset_of!(DrmPendingVblankEvent, event) == 96);
 const _: () = assert!(size_of::<DrmVblankCrtcConfig>() == 8);
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtcConfig, offdelay_ms) == 0);
 const _: () = assert!(core::mem::offset_of!(DrmVblankCrtcConfig, disable_immediate) == 4);

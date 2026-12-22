@@ -41,7 +41,7 @@ use crate::compat::drm::{
         config::{
             EDEADLK, EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, GFP_KERNEL, is_err, ptr_err,
         },
-        memory::{kfree, kzalloc},
+        memory::kzalloc,
         types::DmaFence,
     },
     session::{
@@ -1699,7 +1699,9 @@ unsafe fn prepare_signaling(
                         core::ptr::addr_of_mut!((*e).event.base) as *mut DrmEvent,
                     );
                     if ret != 0 {
-                        kfree(e);
+                        crate::compat::drm::session::event_cleanup::free(core::ptr::addr_of_mut!(
+                            (*e).base
+                        ));
                         (*crtc_state).event = core::ptr::null_mut();
                         return ret;
                     }

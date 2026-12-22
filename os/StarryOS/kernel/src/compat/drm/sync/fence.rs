@@ -18,6 +18,7 @@ use crate::compat::drm::{
         config::{EINVAL, ENOENT, ENOMEM, GFP_KERNEL},
         memory::{kfree, kmalloc},
         types::{DmaFence, DmaFenceCb, DmaFenceChain, DmaFenceOps, ListHead},
+        workqueue::{WorkItem, queue_work},
     },
     session::descriptor::PendingFd,
     sync::{
@@ -158,6 +159,7 @@ struct EventWaiter {
     available: bool,
     next: Option<Box<EventWaiter>>,
     fence: Option<FenceRef>,
+    cleanup_work: WorkItem,
 }
 
 // SAFETY: Only unlinked event records can be stored in the mutex. Once linked
@@ -249,8 +251,11 @@ impl SyncobjWaitWake {
     }
 
     pub(in crate::compat::drm) fn notify(&self) {
-        let token = self.token.lock_irqsave().clone();
-        if let Some(token) = token {
+        // Borrow through the IRQ-safe wake: cancellation cannot remove/drop
+        // this slot until the guard exits. No last Arc is created in a notifier
+        // which can itself be running under an outer fence lock.
+        let slot = self.token.lock_irqsave();
+        if let Some(token) = slot.as_ref() {
             let _ = token.notify();
         }
     }
@@ -355,6 +360,9 @@ impl Drop for FenceCallbackRegistration {
 unsafe extern "C" fn fence_waiter_callback(_fence: *mut DmaFence, callback: *mut DmaFenceCb) {
     // SAFETY: callback records are the first repr(C) field and dma_fence_add_callback
     // retains exactly one Arc reference for this callback invocation.
+    // Registration retains a distinct Arc until remove_callback returns. Its
+    // Drop waits on this same fence lock, so this callback's Arc cannot be the
+    // final owner while the producer's guard is live (including during new()).
     let waiter = unsafe { Arc::from_raw(callback.cast::<FenceWaiter>()) };
     waiter.woken.store(true, Ordering::Release);
     waiter.wake.notify();
@@ -384,6 +392,10 @@ pub fn resolve_point(head: Option<FenceRef>, point: u64) -> Option<SubmittedPoin
 
 impl EventWaiter {
     fn new(target: Arc<dyn EventSignal>, point: u64, available: bool) -> Result<Box<Self>, i32> {
+        // Host fixtures instantiate events without the native device boot.
+        #[cfg(all(test, not(axtest)))]
+        crate::compat::drm::runtime::workqueue::init_workqueue_executor()
+            .expect("host fence cleanup executor");
         Box::try_new(Self {
             callback: DmaFenceCb {
                 node: ListHead {
@@ -397,6 +409,7 @@ impl EventWaiter {
             available,
             next: None,
             fence: None,
+            cleanup_work: WorkItem::new(eventfd_cleanup_work),
         })
         .map_err(|_| -ENOMEM)
     }
@@ -437,8 +450,32 @@ impl EventWaiter {
 unsafe extern "C" fn eventfd_fence_callback(_fence: *mut DmaFence, callback: *mut DmaFenceCb) {
     // SAFETY: The first repr(C) field shares the allocation address. Successful
     // registration transferred the box to this one-shot callback.
-    let completion = unsafe { Box::from_raw(callback.cast::<EventWaiter>()) };
-    completion.target.signal();
+    let completion = callback.cast::<EventWaiter>();
+    // SAFETY: Registration owns this stable box. Notification stays synchronous;
+    // the raw-locked producer transfers only disposal to the one-shot work.
+    unsafe {
+        (*completion).target.signal();
+        assert!(queue_work(ptr::addr_of_mut!((*completion).cleanup_work)));
+    }
+}
+
+/// # Safety
+/// Successful callback dispatch transferred the unique EventWaiter box here.
+unsafe fn eventfd_cleanup_work(work: *mut WorkItem) {
+    // SAFETY: The box retains its target and fence even if this task starts
+    // before the producer has returned from the callback.
+    let completion = unsafe {
+        Box::from_raw(
+            work.byte_sub(core::mem::offset_of!(EventWaiter, cleanup_work))
+                .cast::<EventWaiter>(),
+        )
+    };
+    if let Some(fence) = &completion.fence {
+        // SAFETY: The owned fence pins the exact inline/external lock. It is
+        // unlocked before the final fence/target/box drops can run.
+        unsafe { super::dma_fence::dma_fence_synchronize_callbacks(fence.0) };
+    }
+    drop(completion);
 }
 
 impl FenceRef {
@@ -661,6 +698,94 @@ impl Drop for PendingChain {
     fn drop(&mut self) {
         // SAFETY: successful publication consumes this owner without running Drop.
         unsafe { kfree(self.0) };
+    }
+}
+
+#[cfg(all(test, axtest))]
+mod cleanup_axtests {
+    use core::sync::atomic::AtomicUsize;
+
+    use ax_task::{sync::WaitQueue, thread::current::validate_blocking_context};
+
+    use super::*;
+
+    #[axtest::axtest]
+    fn eventfd_notification_is_synchronous_but_last_owner_disposal_is_not_raw() {
+        #[derive(Default)]
+        struct State {
+            signals: AtomicUsize,
+            drops: AtomicUsize,
+            changed: WaitQueue,
+        }
+        struct Target(Arc<State>);
+        impl EventSignal for Target {
+            fn signal(&self) {
+                assert_eq!(
+                    validate_blocking_context(),
+                    Err(ax_task::thread::TaskError::UnsafeContext),
+                    "the actual fence callback must still run under its raw guard",
+                );
+                assert_eq!(self.0.signals.fetch_add(1, Ordering::AcqRel), 0);
+            }
+        }
+        impl Drop for Target {
+            fn drop(&mut self) {
+                assert_eq!(
+                    validate_blocking_context(),
+                    Ok(()),
+                    "last target drop under a guard"
+                );
+                assert_eq!(self.0.drops.fetch_add(1, Ordering::AcqRel), 0);
+                self.0.changed.notify_all();
+            }
+        }
+
+        crate::compat::drm::runtime::init().unwrap();
+        let state = Arc::new(State::default());
+        let fence = FenceRef::software().unwrap();
+        let mut registration = EventWaiter::new(Arc::new(Target(state.clone())), 0, false).unwrap();
+        assert!(registration.bind(Some(fence.clone())));
+        registration.schedule();
+        // SAFETY: The producer retains this reference across signal and its
+        // native guard. The callback's independent reference survives enqueue.
+        unsafe { dma_fence_signal(fence.as_ptr()) };
+        assert_eq!(state.signals.load(Ordering::Acquire), 1);
+        drop(fence);
+        state
+            .changed
+            .wait_until(|| state.drops.load(Ordering::Acquire) == 1);
+    }
+
+    #[axtest::axtest]
+    fn unregister_and_completion_each_release_their_exact_callback_owner() {
+        crate::compat::drm::runtime::init().unwrap();
+        let fence = FenceRef::software().unwrap();
+        let wake = Arc::new(SyncobjWaitWake::default());
+        let cancelled = FenceCallbackRegistration::new(&fence, &wake)
+            .unwrap()
+            .unwrap();
+        let cancelled_owner = Arc::downgrade(&cancelled.waiter);
+        drop(cancelled);
+        assert!(
+            cancelled_owner.upgrade().is_none(),
+            "unregister leaked its callback reference"
+        );
+        assert_eq!(Arc::strong_count(&wake), 1);
+
+        let completed = FenceCallbackRegistration::new(&fence, &wake)
+            .unwrap()
+            .unwrap();
+        let completed_owner = Arc::downgrade(&completed.waiter);
+        // SAFETY: The producer and registration retain the fence. Notification
+        // and unregister use the same real fence callback list and raw lock.
+        unsafe { dma_fence_signal(fence.as_ptr()) };
+        assert!(completed.completed());
+        drop(completed);
+        assert!(
+            completed_owner.upgrade().is_none(),
+            "completion leaked or duplicated its owner"
+        );
+        assert_eq!(Arc::strong_count(&wake), 1);
     }
 }
 

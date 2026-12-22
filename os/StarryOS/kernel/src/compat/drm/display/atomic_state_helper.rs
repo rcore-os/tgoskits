@@ -213,7 +213,7 @@ pub unsafe extern "C" fn __drm_atomic_helper_crtc_destroy_state(state: *mut DrmC
                 drm_crtc_commit_put((*state).commit);
             }
 
-            crate::compat::drm::runtime::memory::kfree((*(*state).commit).event);
+            crate::compat::drm::session::event_cleanup::free((*(*state).commit).event.cast());
             (*(*state).commit).event = core::ptr::null_mut();
 
             drm_crtc_commit_put((*state).commit);

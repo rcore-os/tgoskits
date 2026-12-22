@@ -5,6 +5,7 @@ pub(crate) mod descriptor;
 pub(crate) mod device_types;
 pub(crate) mod drv;
 pub(crate) mod drv_types;
+pub(crate) mod event_cleanup;
 pub(crate) mod file;
 pub(crate) mod file_types;
 pub(crate) mod handles;

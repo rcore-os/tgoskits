@@ -18,7 +18,7 @@
 // The Linux ports state the invariant of each C-ABI call once in the module
 // header, as the GT ports do; per-block SAFETY prose is not repeated.
 
-use alloc::string::String;
+use alloc::{boxed::Box, string::String};
 use core::{
     ffi::c_void,
     mem::{offset_of, size_of},
@@ -56,6 +56,7 @@ use crate::compat::drm::{
     },
     session::{
         device_types::DrmDevice,
+        event_cleanup::{self, EventCleanup},
         file::{drm_event_reserve_init_locked, drm_send_event_timestamp_locked},
         file_types::{DrmFile, DrmPendingEvent},
         lease::drm_lease_held,
@@ -1291,7 +1292,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_off(crtc: *mut DrmCrtc) {
                 // drm_dbg_core(dev, "Sending premature vblank event on disable ...")
                 list_del(core::ptr::addr_of_mut!((*e).base.link));
                 drm_vblank_put(dev, pipe);
-                send_vblank_event(dev, e, seq, now);
+                send_vblank_event(dev, e, seq, now).defer();
             }
             cur = next;
         }
@@ -1453,6 +1454,12 @@ unsafe fn drm_queue_vblank_event(
 
         let lock_ref_12 = &(*dev).event_lock;
 
+        if let Err(error) = event_cleanup::prepare(core::ptr::addr_of_mut!((*e).base)) {
+            event_cleanup::free(core::ptr::addr_of_mut!((*e).base));
+            drm_vblank_put(dev, pipe);
+            return error;
+        }
+        let mut cleanup = None;
         let lock_guard_12 = lock_ref_12.lock_irqsave();
 
         // drm_crtc_vblank_off() might have been called after we called
@@ -1461,7 +1468,7 @@ unsafe fn drm_queue_vblank_event(
         // drm_vblank_get() protects against vblank disable from another source.
         if !(*vblank).enabled.load(Ordering::Acquire) {
             drop(lock_guard_12);
-            crate::compat::drm::runtime::memory::kfree(e);
+            event_cleanup::free(core::ptr::addr_of_mut!((*e).base));
             drm_vblank_put(dev, pipe);
             return -EINVAL;
         }
@@ -1474,7 +1481,7 @@ unsafe fn drm_queue_vblank_event(
         );
         if ret != 0 {
             drop(lock_guard_12);
-            crate::compat::drm::runtime::memory::kfree(e);
+            event_cleanup::free(core::ptr::addr_of_mut!((*e).base));
             drm_vblank_put(dev, pipe);
             return ret;
         }
@@ -1486,7 +1493,7 @@ unsafe fn drm_queue_vblank_event(
 
         if drm_vblank_passed(seq, req_seq) {
             drm_vblank_put(dev, pipe);
-            send_vblank_event(dev, e, seq, now);
+            cleanup = Some(send_vblank_event(dev, e, seq, now));
             (*wv_reply(vblwait)).sequence = seq as u32;
         } else {
             // drm_handle_vblank_events will call drm_vblank_put
@@ -1498,6 +1505,7 @@ unsafe fn drm_queue_vblank_event(
         }
 
         drop(lock_guard_12);
+        drop(cleanup);
         let _ = vblank;
         0
     }
@@ -1725,6 +1733,8 @@ pub unsafe extern "C" fn drm_wait_vblank_ioctl(
 /// # Safety
 ///
 /// `dev` must be valid, `pipe < dev->num_crtcs`, and caller must hold `event_lock`.
+/// The caller must run in task or deferred-IRQ context, not a hardware top half,
+/// because event disposal is handed to the existing workqueue.
 unsafe fn drm_handle_vblank_events(dev: *mut DrmDevice, pipe: u32) {
     // SAFETY: Traverses `dev->vblank_event_list` under `event_lock` and dispatches expired events.
     unsafe {
@@ -1743,7 +1753,7 @@ unsafe fn drm_handle_vblank_events(dev: *mut DrmDevice, pipe: u32) {
                 // drm_dbg_core(...): dropped
                 list_del(core::ptr::addr_of_mut!((*e).base.link));
                 drm_vblank_put(dev, pipe);
-                send_vblank_event(dev, e, seq, now);
+                send_vblank_event(dev, e, seq, now).defer();
             }
             cur = next;
         }
@@ -1759,7 +1769,11 @@ unsafe fn drm_handle_vblank_events(dev: *mut DrmDevice, pipe: u32) {
 /// # Safety
 ///
 /// `dev` must point to a live `DrmDevice`, and `pipe` must be `< (*dev).num_crtcs`.
-/// Typically invoked from the driver's hardware vblank interrupt service routine.
+/// The caller must run in task or deferred-IRQ context, not a hardware top half.
+/// Starry's `backend::output::CRTC_FUNCS` starts the emulated frame timer;
+/// `vblank_timer::worker` invokes `frame_tick` on the `drm-vblank` task.
+/// A hardware IRQ producer must use the existing IRQ handoff before entering
+/// here: event delivery queues disposal on the task-context workqueue.
 pub unsafe extern "C" fn drm_handle_vblank(dev: *mut DrmDevice, pipe: u32) -> bool {
     // SAFETY: The driver retains the pipe and device until this handler returns.
     unsafe {
@@ -1812,12 +1826,13 @@ pub unsafe extern "C" fn drm_handle_vblank(dev: *mut DrmDevice, pipe: u32) -> bo
     }
 }
 
-/// CRTC form of [`drm_handle_vblank`]; called from the driver's vblank IRQ.
+/// CRTC form of [`drm_handle_vblank`], with the same execution-context contract.
 // upstream: drm_vblank.c drm_crtc_handle_vblank()
 /// # Safety
 ///
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc`.
-/// Typically called from the driver's hardware vblank interrupt handler.
+/// Its device must remain live for this call. The caller must run in task or
+/// deferred-IRQ context, not a hardware top half; see [`drm_handle_vblank`].
 pub unsafe extern "C" fn drm_crtc_handle_vblank(crtc: *mut DrmCrtc) -> bool {
     // SAFETY: `crtc` and `crtc->dev` are valid; dispatches vblank interrupt processing for the CRTC's pipe index.
     unsafe { drm_handle_vblank((*crtc).dev, drm_crtc_index(crtc)) }
@@ -1828,12 +1843,14 @@ pub unsafe extern "C" fn drm_crtc_handle_vblank(crtc: *mut DrmCrtc) -> bool {
 /// # Safety
 ///
 /// `dev` and `e` must be valid pointers; caller must hold `dev->event_lock`.
+/// The prepared cleanup owner must outlive all enclosing raw/RT guards.
+#[must_use = "dispose after all enclosing guards, or defer the independent owner"]
 unsafe fn send_vblank_event(
     dev: *mut DrmDevice,
     e: *mut DrmPendingVblankEvent,
     seq: u64,
     now: i64,
-) {
+) -> Box<EventCleanup> {
     // SAFETY: Fills event sequence and timestamp fields, delivers via `drm_send_event_timestamp_locked`.
     unsafe {
         match (*ev_base(e)).r#type {
@@ -1859,7 +1876,7 @@ unsafe fn send_vblank_event(
         // trace_drm_vblank_event_delivered(): dropped
         // Use the same timestamp for any associated fence signal to avoid mismatch
         // in timestamps for vsync & fence events triggered by the same HW event.
-        drm_send_event_timestamp_locked(dev, core::ptr::addr_of_mut!((*e).base), now);
+        drm_send_event_timestamp_locked(dev, core::ptr::addr_of_mut!((*e).base), now)
     }
 }
 
@@ -1896,10 +1913,12 @@ pub unsafe extern "C" fn drm_crtc_arm_vblank_event(
 /// `crtc` must be a valid, non-null pointer to an initialized `DrmCrtc`.
 /// `e` must point to an allocated, initialized `DrmPendingVblankEvent`; caller transfers event ownership
 /// to the event delivery path. Caller must hold `dev->event_lock` with interrupts disabled.
-pub unsafe extern "C" fn drm_crtc_send_vblank_event(
+/// Return the prepared cleanup owner past all enclosing guards, or defer it.
+#[must_use = "dispose after all enclosing guards, or defer the independent owner"]
+pub(crate) unsafe fn drm_crtc_send_vblank_event(
     crtc: *mut DrmCrtc,
     e: *mut DrmPendingVblankEvent,
-) {
+) -> Box<EventCleanup> {
     // SAFETY: Sends vblank event immediately under `event_lock`.
     unsafe {
         let dev = (*crtc).dev;
@@ -1914,7 +1933,7 @@ pub unsafe extern "C" fn drm_crtc_send_vblank_event(
         };
 
         (*e).pipe = pipe;
-        send_vblank_event(dev, e, seq, now);
+        send_vblank_event(dev, e, seq, now)
     }
 }
 
@@ -2034,7 +2053,7 @@ pub unsafe extern "C" fn drm_crtc_queue_sequence_ioctl(
         let mut ret = drm_crtc_vblank_get(crtc);
         if ret != 0 {
             // drm_dbg_core(...): dropped
-            crate::compat::drm::runtime::memory::kfree(e);
+            event_cleanup::free(core::ptr::addr_of_mut!((*e).base));
             return ret;
         }
 
@@ -2056,6 +2075,12 @@ pub unsafe extern "C" fn drm_crtc_queue_sequence_ioctl(
 
         let lock_ref_15 = &(*dev).event_lock;
 
+        if let Err(error) = event_cleanup::prepare(core::ptr::addr_of_mut!((*e).base)) {
+            event_cleanup::free(core::ptr::addr_of_mut!((*e).base));
+            drm_crtc_vblank_put(crtc);
+            return error;
+        }
+        let mut cleanup = None;
         let lock_guard_15 = lock_ref_15.lock_irqsave();
 
         // drm_crtc_vblank_off() might have been called after we called
@@ -2066,7 +2091,7 @@ pub unsafe extern "C" fn drm_crtc_queue_sequence_ioctl(
             ret = -EINVAL;
             drop(lock_guard_15);
             drm_crtc_vblank_put(crtc);
-            crate::compat::drm::runtime::memory::kfree(e);
+            event_cleanup::free(core::ptr::addr_of_mut!((*e).base));
             return ret;
         }
 
@@ -2079,7 +2104,7 @@ pub unsafe extern "C" fn drm_crtc_queue_sequence_ioctl(
         if ret != 0 {
             drop(lock_guard_15);
             drm_crtc_vblank_put(crtc);
-            crate::compat::drm::runtime::memory::kfree(e);
+            event_cleanup::free(core::ptr::addr_of_mut!((*e).base));
             return ret;
         }
 
@@ -2087,7 +2112,7 @@ pub unsafe extern "C" fn drm_crtc_queue_sequence_ioctl(
 
         if drm_vblank_passed(seq, req_seq) {
             drm_crtc_vblank_put(crtc);
-            send_vblank_event(dev, e, seq, now);
+            cleanup = Some(send_vblank_event(dev, e, seq, now));
             (*queue_seq).sequence = seq;
         } else {
             // drm_handle_vblank_events will call drm_vblank_put
@@ -2099,6 +2124,7 @@ pub unsafe extern "C" fn drm_crtc_queue_sequence_ioctl(
         }
 
         drop(lock_guard_15);
+        drop(cleanup);
         0
     }
 }
@@ -2150,7 +2176,7 @@ pub unsafe extern "C" fn drm_crtc_vblank_atomic_flush(
             if drm_crtc_vblank_get(crtc) == 0 {
                 drm_crtc_arm_vblank_event(crtc, event.cast());
             } else {
-                drm_crtc_send_vblank_event(crtc, event.cast());
+                drm_crtc_send_vblank_event(crtc, event.cast()).defer();
             }
         }
         drop(lock_guard_16);

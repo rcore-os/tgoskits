@@ -142,6 +142,20 @@ unsafe fn lock_of(fence: *mut DmaFence) -> *mut RawLock {
     }
 }
 
+/// Retire a producer's locked callback before disposing of callback-owned data.
+///
+/// # Safety
+/// The caller owns a fence reference and retains its external lock owner.
+/// It holds no raw/RT guard, in particular not this fence lock.
+pub(crate) unsafe fn dma_fence_synchronize_callbacks(fence: *mut DmaFence) {
+    // SAFETY: The caller's owned reference and lock owner pin this same lock
+    // until its guard has released both IRQ and preemption state.
+    let lock = unsafe { &*lock_of(fence) };
+    // SAFETY: The lock is initialized and lives for this local borrow.
+    let guard = unsafe { lock.lock_irqsave() };
+    drop(guard);
+}
+
 /// Ops table of a fence, or `None` when the fence has none.
 ///
 /// # Safety
@@ -190,6 +204,51 @@ pub unsafe extern "C" fn dma_fence_put(fence: *mut DmaFence) {
     // SAFETY: one owned reference is being dropped, and `release_final` is the
     // only path that can free the fence.
     unsafe { kref_put(ptr::addr_of_mut!((*fence).refcount), release_final) };
+}
+
+/// Relinquish a composite traversal's reference without running a final
+/// destructor inside the caller's raw critical section.
+///
+/// # Safety
+/// The caller transfers one live reference. If it can be the last, no guard
+/// borrowing this fence's own allocation may remain; composite callers retain
+/// their own head and only retire displaced predecessor allocations here.
+pub(crate) unsafe extern "C" fn dma_fence_put_deferred(fence: *mut DmaFence) {
+    if !fence.is_null() {
+        // SAFETY: The transferred reference has the same single decrement as
+        // dma_fence_put; only final disposal is handed to the prepared work item.
+        unsafe { kref_put(ptr::addr_of_mut!((*fence).refcount), queue_final_release) };
+    }
+}
+
+/// # Safety
+/// This is the unique zero-refcount transition of an initialized fence.
+unsafe extern "C" fn queue_final_release(refcount: *mut Kref) {
+    // SAFETY: The allocation is retained by this unique final owner, not freed.
+    let fence = unsafe {
+        refcount
+            .byte_sub(core::mem::offset_of!(DmaFence, refcount))
+            .cast::<DmaFence>()
+    };
+    // SAFETY: The initialized one-shot item now owns the zero-count allocation.
+    unsafe {
+        assert!(crate::compat::drm::runtime::workqueue::queue_work(
+            ptr::addr_of_mut!((*fence).release_work),
+        ))
+    };
+}
+
+/// # Safety
+/// The executor owns the sole final-release responsibility for this fence.
+unsafe fn deferred_final_release(work: *mut crate::compat::drm::runtime::workqueue::WorkItem) {
+    // SAFETY: The item is embedded in the retained final-owner allocation.
+    let fence = unsafe {
+        work.byte_sub(core::mem::offset_of!(DmaFence, release_work))
+            .cast::<DmaFence>()
+    };
+    // SAFETY: No raw/RT guard is held here, and release_final consumes the
+    // unique final owner exactly as the synchronous zero-count path does.
+    unsafe { release_final(ptr::addr_of_mut!((*fence).refcount)) };
 }
 
 /// Recover the fence that embeds `refcount`.
@@ -492,6 +551,9 @@ pub unsafe extern "C" fn dma_fence_init(
         (*fence).seqno = seqno;
         (*fence).error = 0;
         ptr::addr_of_mut!((*fence).waiters).write(ax_task::sync::WaitQueue::new());
+        ptr::addr_of_mut!((*fence).release_work).write(
+            crate::compat::drm::runtime::workqueue::WorkItem::new(deferred_final_release),
+        );
         kref_init(ptr::addr_of_mut!((*fence).refcount));
     }
 }

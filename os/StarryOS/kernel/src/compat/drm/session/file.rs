@@ -442,6 +442,13 @@ pub unsafe extern "C" fn drm_event_reserve_init(
     p: *mut DrmPendingEvent,
     e: *mut DrmEvent,
 ) -> i32 {
+    if file_priv.is_null() || p.is_null() || e.is_null() {
+        return -EINVAL;
+    }
+    // SAFETY: Reservation owns the event before it enters either shared list.
+    if let Err(error) = unsafe { super::event_cleanup::prepare(p) } {
+        return error;
+    }
     // SAFETY: dev, file_priv, p, and e are valid; acquires dev.event_lock and reserves event via drm_event_reserve_init_locked.
     unsafe {
         let lock_ref_5 = &(*dev).event_lock;
@@ -475,30 +482,34 @@ pub unsafe extern "C" fn drm_event_cancel_free(dev: *mut DrmDevice, p: *mut DrmP
         }
         // The event payload is embedded in the allocation whose base is `p`.
         // Freeing `p->event` separately is an interior-pointer kfree.
-        kfree(p);
+        super::event_cleanup::free(p);
     }
 }
 
 // upstream: drivers/gpu/drm/drm_file.c drm_send_event_helper()
 /// # Safety
 /// `_dev` must point to a live `DrmDevice`; if `e` is non-null, it must point to an initialized `DrmPendingEvent`.
-unsafe fn drm_send_event_helper(_dev: *mut DrmDevice, e: *mut DrmPendingEvent, timestamp: i64) {
-    if e.is_null() {
-        return;
-    }
+unsafe fn drm_send_event_helper(
+    _dev: *mut DrmDevice,
+    e: *mut DrmPendingEvent,
+    timestamp: i64,
+) -> Box<super::event_cleanup::EventCleanup> {
     // SAFETY: e is non-null and valid; signals fence/completion, moves e to event_list, and notifies readers.
     unsafe {
+        let mut cleanup = (*e)
+            .cleanup
+            .take()
+            .expect("prepare event cleanup before publication");
         if !(*e).completion.is_null() {
             if let Some(completion) = (*e).completion.as_ref() {
                 completion.complete_all();
             }
-            if let Some(rel) = (*e).completion_release {
-                rel((*e).completion);
-            }
-            (*e).completion = core::ptr::null_mut();
+            cleanup.completion = core::mem::take(&mut (*e).completion);
+            cleanup.completion_release = (*e).completion_release.take();
         }
         if !(*e).fence.is_null() {
-            let fence = (*e).fence;
+            let fence = core::mem::take(&mut (*e).fence);
+            cleanup.fence = fence;
             if timestamp != 0 {
                 // SAFETY: the pending event owns this fence reference until the
                 // matching put below; the event timestamp is in CLOCK_MONOTONIC.
@@ -508,15 +519,13 @@ unsafe fn drm_send_event_helper(_dev: *mut DrmDevice, e: *mut DrmPendingEvent, t
                 // matching put below.
                 crate::compat::drm::sync::dma_fence::dma_fence_signal(fence);
             }
-            // SAFETY: drm_event_reserve_init() transferred one fence reference
-            // to the pending event, which is consumed exactly once here.
-            crate::compat::drm::sync::dma_fence::dma_fence_put(fence);
-            (*e).fence = core::ptr::null_mut();
         }
         if (*e).file_priv.is_null() {
             #[cfg(any(not(test), axtest))]
-            kfree(e);
-            return;
+            {
+                cleanup.orphan = e;
+            }
+            return cleanup;
         }
         list_del_init(core::ptr::addr_of_mut!((*e).pending_link));
         list_add_tail(
@@ -524,6 +533,7 @@ unsafe fn drm_send_event_helper(_dev: *mut DrmDevice, e: *mut DrmPendingEvent, t
             core::ptr::addr_of_mut!((*(*e).file_priv).event_list),
         );
         (*(*e).file_priv).events.notify(Notification::Readable);
+        cleanup
     }
 }
 
@@ -532,15 +542,15 @@ unsafe fn drm_send_event_helper(_dev: *mut DrmDevice, e: *mut DrmPendingEvent, t
 ///
 /// Caller must hold `dev->event_lock`.
 /// `dev` and `e` must be valid, live pointers. `e` must be an initialized pending event;
-/// its ownership is transferred into the destination file's event queue.
-pub unsafe extern "C" fn drm_send_event_timestamp_locked(
+/// its cleanup storage must be prepared. Delivery transfers event ownership
+/// into the reader queue; dispose of the independent return only after all
+/// enclosing raw/RT guards, or defer it to the existing executor.
+#[must_use = "dispose after all enclosing guards, or defer the independent owner"]
+pub(crate) unsafe fn drm_send_event_timestamp_locked(
     dev: *mut DrmDevice,
     e: *mut DrmPendingEvent,
     timestamp: i64,
-) {
-    if e.is_null() {
-        return;
-    }
+) -> Box<super::event_cleanup::EventCleanup> {
     // SAFETY: dev and e satisfy drm_send_event_helper preconditions per caller contract.
     unsafe { drm_send_event_helper(dev, e, timestamp) }
 }
@@ -556,10 +566,12 @@ pub unsafe extern "C" fn drm_send_event(dev: *mut DrmDevice, e: *mut DrmPendingE
     }
     // SAFETY: dev and e are non-null and valid; locks dev.event_lock and dispatches e via drm_send_event_helper.
     unsafe {
+        super::event_cleanup::prepare(e).unwrap();
         let lock_ref_7 = &(*dev).event_lock;
         let lock_guard_7 = lock_ref_7.lock_irqsave();
-        drm_send_event_timestamp_locked(dev, e, 0);
+        let cleanup = drm_send_event_timestamp_locked(dev, e, 0);
         drop(lock_guard_7);
+        drop(cleanup);
     }
 }
 

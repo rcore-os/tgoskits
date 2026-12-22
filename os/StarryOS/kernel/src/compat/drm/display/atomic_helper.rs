@@ -2177,6 +2177,12 @@ pub unsafe extern "C" fn drm_atomic_helper_setup_commit(
                 (*new_crtc_state).event = (*commit).event;
             }
 
+            if let Err(error) = crate::compat::drm::session::event_cleanup::prepare(
+                core::ptr::addr_of_mut!((*(*new_crtc_state).event).base),
+            ) {
+                return error;
+            }
+
             (*(*new_crtc_state).event).base.completion =
                 core::ptr::addr_of_mut!((*commit).flip_done);
             (*(*new_crtc_state).event).base.completion_release = Some(release_crtc_commit);
@@ -2305,14 +2311,18 @@ pub unsafe extern "C" fn drm_atomic_helper_fake_vblank(state: *mut DrmAtomicComm
             let lock_ref_2 = &(*dev).event_lock;
 
             let lock_guard_2 = lock_ref_2.lock_irqsave();
-            if !(*new_crtc_state).event.is_null() {
-                crate::compat::drm::display::vblank::drm_crtc_send_vblank_event(
+            let cleanup = if !(*new_crtc_state).event.is_null() {
+                let cleanup = crate::compat::drm::display::vblank::drm_crtc_send_vblank_event(
                     crtc,
                     (*new_crtc_state).event,
                 );
                 (*new_crtc_state).event = core::ptr::null_mut();
-            }
+                Some(cleanup)
+            } else {
+                None
+            };
             drop(lock_guard_2);
+            drop(cleanup);
         }
     }
 }

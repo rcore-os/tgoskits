@@ -26,15 +26,17 @@ pub(super) unsafe fn send_event(crtc: *mut DrmCrtc, event: *mut DrmPendingVblank
         }
         let lock_ref_1 = &(*dev).event_lock;
         let lock_guard_1 = lock_ref_1.lock_irqsave();
-        if drm_dev_has_vblank(dev) && drm_crtc_vblank_get(crtc) == 0 {
+        let cleanup = if drm_dev_has_vblank(dev) && drm_crtc_vblank_get(crtc) == 0 {
             // The queued event consumes the vblank reference on delivery and
             // signals its out-fence with the same sequence/timestamp boundary.
             drm_crtc_arm_vblank_event(crtc, event);
+            None
         } else {
             // Disabled CRTCs or devices without vblank have no future edge.
-            drm_crtc_send_vblank_event(crtc, event);
-        }
+            Some(drm_crtc_send_vblank_event(crtc, event))
+        };
         drop(lock_guard_1);
+        drop(cleanup);
     }
 }
 
