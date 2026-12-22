@@ -353,9 +353,8 @@ mod tests {
             }
         }
 
-        let dir = crate::workdir::WorkdirGuard::create(None, "pty-drop-test")
-            .expect("create temp dir for PTY drop test");
-        let fifo = dir.work_dir().join("hold.fifo");
+        let dir = tempfile::tempdir().expect("create temp dir for PTY drop test");
+        let fifo = dir.path().join("hold.fifo");
 
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
