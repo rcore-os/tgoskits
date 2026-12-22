@@ -589,16 +589,27 @@ fn write_target_from_fd(fd: c_int) -> StarryResult<AioWriteTarget> {
 
 // Resolve an fd that can be used by asynchronous reads.
 fn read_file_from_fd(fd: c_int) -> StarryResult<Arc<dyn FileLike>> {
-    get_file_like(fd).map_err(|e| {
-        if matches!(
-            e,
-            StarryError::BadFileDescriptor | StarryError::IsADirectory
-        ) {
-            e
-        } else {
-            StarryError::from(Errno::ESPIPE)
-        }
-    })
+    let file = get_file_like(fd).map_err(map_async_read_fd_error)?;
+    if file.is::<TtyFile>() {
+        // TTY sessions carry the terminal read state machine themselves.
+        return Ok(file);
+    }
+    // Memfd and MountTableFile unwrap to their backing File so positioned
+    // reads keep their seal and identity semantics (File::from_file_like).
+    File::from_file_like(&file)
+        .map(|file| file as Arc<dyn FileLike>)
+        .map_err(map_async_read_fd_error)
+}
+
+fn map_async_read_fd_error(e: StarryError) -> StarryError {
+    if matches!(
+        e,
+        StarryError::BadFileDescriptor | StarryError::IsADirectory
+    ) {
+        e
+    } else {
+        StarryError::from(Errno::ESPIPE)
+    }
 }
 
 // Resolve an fd that can handle fsync or fdatasync.
@@ -935,8 +946,11 @@ fn execute_read(
     if let Ok(tty) = file.clone().downcast_arc::<TtyFile>() {
         return Ok(execute_read_tty(context, &tty, dst)? as isize);
     }
-    let Ok(file) = file.clone().downcast_arc::<File>() else {
-        return Err(StarryError::InvalidInput);
+    let Ok(file) = File::from_file_like(file) else {
+        // Same capability rule as the submit path: anything that is not a
+        // file (or a session already handled above) cannot run a positioned
+        // asynchronous read.
+        return Err(StarryError::from(Errno::ESPIPE));
     };
     let mut data = vec![0; dst.len];
     let read = file.read_at(&mut data[..], offset)?;

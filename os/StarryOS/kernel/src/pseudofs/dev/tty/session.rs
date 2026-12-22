@@ -198,24 +198,24 @@ impl TtyFile {
     {
         let mut total = 0usize;
         let mut operation = || self.read_raw_chunk_user(dst);
-        loop {
-            match wait(None, &mut operation) {
-                TtyWait::Ready(Ok(chunk)) => {
-                    if chunk.taken == 0 {
-                        return Ok(total);
-                    }
-                    total += chunk.copied;
-                    if chunk.copied < chunk.taken {
-                        return Ok(total);
-                    }
-                    // Raw stream: one readable run ends the read.
+        // One readable run ends a raw-stream read: every outcome completes
+        // the request, so this is a single attempt, not a wait loop.
+        match wait(None, &mut operation) {
+            TtyWait::Ready(Ok(chunk)) => {
+                if chunk.taken == 0 {
                     return Ok(total);
                 }
-                TtyWait::Ready(Err(err)) => {
-                    return if total > 0 { Ok(total) } else { Err(err) };
-                }
-                TtyWait::TimedOut | TtyWait::Interrupted => return Ok(total),
+                total += chunk.copied;
+                Ok(total)
             }
+            TtyWait::Ready(Err(err)) => {
+                if total > 0 {
+                    Ok(total)
+                } else {
+                    Err(err)
+                }
+            }
+            TtyWait::TimedOut | TtyWait::Interrupted => Ok(total),
         }
     }
 
