@@ -36,6 +36,23 @@ cargo starry defconfig qemu-riscv64
 
 完成 `defconfig` 后，后续命令通常不需要再重复传 `--config`、`--target` 或 `--arch`。`quick-start` 是旧的便捷入口，后续会废弃；新的快速上手路径请使用 `config ls`、`defconfig` 和常规 `cargo starry` 子命令。
 
+### 1.1 手动构建工具检查（Ubuntu / WSL）
+
+直接在 Ubuntu 或 WSL 中执行 `cargo starry build` 前，先确认以下工具可用：
+
+```bash
+riscv64-linux-musl-gcc --version
+rust-objcopy --version
+mkimage -V
+dtc --version
+```
+
+- `riscv64-linux-musl-gcc`：RISC-V musl 交叉编译器。
+- `rust-objcopy`：由 `cargo-binutils` 提供；`llvm-tools` 已由 `rust-toolchain.toml` 声明，进入仓库目录时 rustup 会自动安装。
+- `mkimage`：由 `u-boot-tools` 提供；`dtc` 由 `device-tree-compiler` 提供。Ubuntu / WSL 上执行 `sudo apt install -y u-boot-tools device-tree-compiler`。
+
+工具缺失或版本不满足时，先补齐工具。不要用 `sudo` 运行 `cargo starry` 命令。
+
 ## 2. QEMU 快速启动
 
 StarryOS 的 QEMU 启动需要两部分产物：
@@ -386,3 +403,30 @@ cargo starry test board --board visionfive2 --server "${OSTOOL_SERVER:?set OSTOO
 ```
 
 详细说明见：[StarryOS 测试套件设计](/docs/build/starry/test)
+
+## 5. 常见问题
+
+### 5.1 `Compiling` 阶段提示无法删除旧文件
+
+通常是因为之前用 `root` 或 `sudo` 运行过构建，`target/` 里留下了属于 `root` 的文件。先检查：
+
+```bash
+find target -user root -print
+```
+
+再把这些文件的所有者改回当前用户：
+
+```bash
+sudo chown -R "$(id -u):$(id -g)" target
+```
+
+### 5.2 已经出现 `Running ... defconfig` 才报错
+
+`defconfig` 阶段会写默认配置和命令快照。此时检查 `tmp/` 和 `tmp/axbuild/` 中是否有属于 `root` 的条目：
+
+```bash
+find tmp -user root -print
+sudo chown -R "$(id -u):$(id -g)" tmp
+```
+
+修正后重新执行原命令。不要用 `sudo` 运行 `cargo starry`，以免再次产生归属为 `root` 的构建产物。
