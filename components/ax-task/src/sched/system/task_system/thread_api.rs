@@ -269,11 +269,6 @@ impl TaskSystem {
             return Ok(());
         }
         affinity.copy_from_set(&sched.affinity.requested_affinity)?;
-        let applied_reservation = sched.deadline.bandwidth.reservation_scaled();
-        let pending_reservation = sched
-            .policy
-            .pending_update()
-            .map_or(0, |pending| pending.reservation_scaled);
         // Linux serializes sched_setscheduler() against PI and wakeup by
         // retaining p->pi_lock through task_rq_lock() and the class change.
         // Keeping this scheduler guard across the owner-rq transaction also
@@ -295,8 +290,12 @@ impl TaskSystem {
             .ok_or(TaskError::InvalidCpu(owner.as_u32()))?;
         let reservation = root_domain.deadline_reservation_for(policy, &affinity)?;
         let pending = sched.policy.prepare_update(policy, reservation)?;
-        let old_held = applied_reservation.max(pending_reservation);
-        let new_held = applied_reservation.max(reservation);
+        let old_held = sched.held_deadline_reservation();
+        let new_held = sched
+            .deadline
+            .bandwidth
+            .reservation_scaled()
+            .max(reservation);
         root_domain.replace_deadline_utilization(old_held, new_held)?;
         sched.policy.publish_update(pending);
         drop(state);

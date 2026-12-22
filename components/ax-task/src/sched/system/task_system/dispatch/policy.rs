@@ -17,52 +17,52 @@ impl TaskSystem {
             return Ok(None);
         };
         let base_policy = pending.policy;
-        // A priority change must not grant another slice, including when PI
-        // is using the base RR entity. An explicit quantum change starts a
-        // fresh slice, as does entry into RR from a different policy.
-        let retain_rr = matches!((sched.policy.base, base_policy),
-            (SchedulePolicy::RoundRobin { quantum_ns: old, .. },
-             SchedulePolicy::RoundRobin { quantum_ns: new, .. }) if old == new);
-        if !retain_rr {
-            let mut base_entity = match (active.base_entity().clone(), base_policy) {
-                (SchedulingEntity::Fair(fair), SchedulePolicy::Fair { nice, mode }) => {
-                    let source_virtual_time = fair_placement
-                        .map(|placement| placement.source_virtual_time)
-                        .unwrap_or_else(|| fair.vruntime());
-                    let destination_virtual_time = fair_placement
-                        .map(|placement| placement.destination_virtual_time)
-                        .unwrap_or(source_virtual_time);
-                    SchedulingEntity::Fair(fair.reconfigure(
-                        nice,
-                        mode,
-                        source_virtual_time,
-                        destination_virtual_time,
-                    ))
-                }
-                _ => SchedulingEntity::new_with_deadline_server(
-                    base_policy,
-                    self.config.fair_slice_ns(),
-                    fair_placement.map_or(0, |placement| placement.destination_virtual_time),
-                    sched.deadline.server.clone(),
-                ),
-            };
-            if matches!(
-                application,
-                PolicyApplication::Inactive | PolicyApplication::DelayedFair
-            ) && let (Some(deadline), Some(end)) =
-                (base_entity.deadline(), pending.wait_deadline_ns)
-            {
-                deadline.set_inactive_wait_deadline(end);
-            } else {
-                base_entity.activate_deadline(owner_now_ns);
+        let previous_base_entity = active.base_entity().clone();
+        let mut base_entity = match (previous_base_entity, base_policy) {
+            (SchedulingEntity::Fair(fair), SchedulePolicy::Fair { nice, mode }) => {
+                let source_virtual_time = fair_placement
+                    .map(|placement| placement.source_virtual_time)
+                    .unwrap_or_else(|| fair.vruntime());
+                let destination_virtual_time = fair_placement
+                    .map(|placement| placement.destination_virtual_time)
+                    .unwrap_or(source_virtual_time);
+                SchedulingEntity::Fair(fair.reconfigure(
+                    nice,
+                    mode,
+                    source_virtual_time,
+                    destination_virtual_time,
+                ))
             }
-            active.replace_base_entity(base_entity);
+            // A priority-only update keeps the partially consumed slice,
+            // including while PI uses the base entity. A new quantum resets it.
+            (
+                rr @ SchedulingEntity::RoundRobin { .. },
+                SchedulePolicy::RoundRobin { quantum_ns, .. },
+            ) if matches!(sched.policy.base, SchedulePolicy::RoundRobin { quantum_ns: old, .. } if old == quantum_ns) => {
+                rr
+            }
+            _ => SchedulingEntity::new_with_deadline_server(
+                base_policy,
+                self.config.fair_slice_ns(),
+                fair_placement.map_or(0, |placement| placement.destination_virtual_time),
+                sched.deadline.server.clone(),
+            ),
+        };
+        if matches!(
+            application,
+            PolicyApplication::Inactive | PolicyApplication::DelayedFair
+        ) && let (Some(deadline), Some(end)) = (base_entity.deadline(), pending.wait_deadline_ns)
+        {
+            deadline.set_inactive_wait_deadline(end);
+        } else {
+            base_entity.activate_deadline(owner_now_ns);
         }
         let next_dispatch_generation = sched
             .policy
             .dispatch_generation
             .checked_add(1)
             .ok_or(TaskError::InvalidConfiguration)?;
+        active.replace_base_entity(base_entity);
         if sched.pi.donor.is_none() {
             active.use_base_entity(base_policy);
         }

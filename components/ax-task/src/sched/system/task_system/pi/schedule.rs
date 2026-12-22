@@ -13,23 +13,14 @@ impl TaskSystem {
         donor: Option<&(PiWaitKey, PiDonation)>,
         generation: u64,
     ) -> Result<PiScheduleUpdate, TaskError> {
-        let mut policy = base;
-        let mut pi_donor = None;
-        let mut deadline_donor = None;
-        if let Some((_top, donor)) = donor
-            && donor.boost_urgency < base_urgency
-            && let Some(inherited) = pi_inherited_policy(base, donor.policy)
-        {
-            policy = inherited;
-            pi_donor = Some(donor.root);
-            deadline_donor =
-                matches!(donor.policy, SchedulePolicy::Deadline(_)).then_some(donor.root);
-        }
-        let deadline_donor_core = deadline_donor.map(|donor_id| {
-            let (_, donor) = donor
-                .filter(|(_, donor)| donor.root == donor_id)
-                .expect("resolved Deadline donor must retain its task reference");
-            donor.root_core.clone()
+        let (policy, pi_donor) = effective_pi_policy(base, base_urgency, donor);
+        let deadline_donor = pi_donor.filter(|_| matches!(policy, SchedulePolicy::Deadline(_)));
+        let deadline_donor_core = deadline_donor.map(|_| {
+            donor
+                .expect("inherited Deadline must have a donor")
+                .1
+                .root_core
+                .clone()
         });
         let deadline_donor_server = deadline_donor_core
             .as_ref()
@@ -82,24 +73,20 @@ impl TaskSystem {
         }
         let rq_state = transaction.task_state(core.id(), &sched.placement);
         let owner_now_ns = transaction.clock().wall().as_nanos();
-        let reason = if rq_state.is_runnable() {
-            let Some(reason) = policy_requeue(core.effective_policy_snapshot(), update.policy)
-            else {
-                let ((), reschedule) = transaction.update_linked_rt(core.id(), |active| {
-                    apply_pi_schedule_update(sched, active, update, owner_now_ns, None)
-                        .expect("resolved PI update must retain the RT node");
-                    core.publish_effective_schedule(active.policy(), active.entity());
-                    ((), sched.is_pi_boosted_rt_owner_for(active.policy()))
-                });
-                return PiRqFollowup {
-                    reschedule,
-                    owner_work: false,
-                };
+        if rq_state.is_runnable()
+            && same_rt_priority(core.effective_policy_snapshot(), update.policy)
+        {
+            let ((), reschedule) = transaction.update_linked_rt(core.id(), |active| {
+                apply_pi_schedule_update(sched, active, update, owner_now_ns, None)
+                    .expect("resolved PI update must retain the RT node");
+                core.publish_effective_schedule(active.policy(), active.entity());
+                ((), sched.is_pi_boosted_rt_owner_for(active.policy()))
+            });
+            return PiRqFollowup {
+                reschedule,
+                owner_work: false,
             };
-            reason
-        } else {
-            EnqueueReason::PolicyChanged
-        };
+        }
         let source_fair = core
             .sched()
             .active_option(sched)
@@ -129,7 +116,7 @@ impl TaskSystem {
                 task_runtime::fatal_invariant(0x5049_1208, core.id().as_u64() as usize)
             });
             transaction.install_current_schedule(
-                reason,
+                core.id(),
                 active,
                 Arc::clone(core),
                 rt_quota_exempt,
@@ -199,7 +186,7 @@ impl TaskSystem {
                     sched.affinity.affinity.is_migration_capable(),
                     metadata,
                 ),
-                reason,
+                EnqueueReason::PolicyChanged,
                 current_fair,
             );
             let virtual_time = enqueue
@@ -396,21 +383,26 @@ fn pi_schedule_update_unchanged_without_rq(
         return false;
     }
 
-    let base_urgency = base.scheduling_urgency();
-    let mut next_policy = base;
-    let mut next_donor = None;
-    if let Some((_top, donation)) = donor
+    let (next_policy, next_donor) = effective_pi_policy(base, base.scheduling_urgency(), donor);
+    !matches!(next_policy, SchedulePolicy::Deadline(_))
+        && effective == next_policy
+        && effective_donor == next_donor
+        && effective_deadline_donor.is_none()
+}
+
+fn effective_pi_policy(
+    base: SchedulePolicy,
+    base_urgency: SchedulingUrgency,
+    donor: Option<&(PiWaitKey, PiDonation)>,
+) -> (SchedulePolicy, Option<ThreadId>) {
+    if let Some((_, donation)) = donor
         && donation.boost_urgency < base_urgency
         && let Some(inherited) = pi_inherited_policy(base, donation.policy)
     {
-        if matches!(inherited, SchedulePolicy::Deadline(_)) {
-            return false;
-        }
-        next_policy = inherited;
-        next_donor = Some(donation.root);
+        (inherited, Some(donation.root))
+    } else {
+        (base, None)
     }
-
-    effective == next_policy && effective_donor == next_donor && effective_deadline_donor.is_none()
 }
 
 fn pi_inherited_policy(base: SchedulePolicy, donor: SchedulePolicy) -> Option<SchedulePolicy> {

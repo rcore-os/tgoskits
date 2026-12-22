@@ -573,7 +573,6 @@ impl RunQueue {
     pub(crate) fn link_running(
         &mut self,
         thread: QueuedThread,
-        reason: EnqueueReason,
     ) -> Result<LinkedRqTaskRef, TaskError> {
         if self
             .linked_current()
@@ -583,7 +582,7 @@ impl RunQueue {
             return Err(TaskError::InvalidConfiguration);
         }
         let id = thread.id;
-        self.enqueue_task(thread, reason, None)?;
+        self.enqueue_task(thread, EnqueueReason::PolicyChanged, None)?;
         self.refresh_class_pushable(id, Some(id));
         Ok(LinkedRqTaskRef::from(
             self.linked_current_thread(id)

@@ -125,14 +125,9 @@ struct UnpublishedThreadGuard<'system> {
     spec: Option<ThreadSpec>,
 }
 
-/// Compare effective POSIX priorities, not base parameters or PI donor IDs.
-/// None keeps the actual node, including a current not at its level's head.
-fn policy_requeue(old: SchedulePolicy, new: SchedulePolicy) -> Option<EnqueueReason> {
-    match (old.rt_priority(), new.rt_priority()) {
-        (Some(from), Some(to)) if from == to => None,
-        (Some(from), Some(to)) if from > to => Some(EnqueueReason::RtPriorityLowered),
-        _ => Some(EnqueueReason::PolicyChanged),
-    }
+/// Keep the actual RT node even if the PI donor or FIFO/RR mode changes.
+fn same_rt_priority(old: SchedulePolicy, new: SchedulePolicy) -> bool {
+    old.rt_priority().is_some() && old.rt_priority() == new.rt_priority()
 }
 
 fn apply_pi_schedule_update(

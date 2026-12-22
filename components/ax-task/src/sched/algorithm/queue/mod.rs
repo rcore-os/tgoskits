@@ -49,8 +49,6 @@ pub enum EnqueueReason {
     Migrated,
     /// The owner CPU applied a newer scheduling-policy generation.
     PolicyChanged,
-    /// An effective FIFO/RR priority decrease joins the new level at its head.
-    RtPriorityLowered,
 }
 
 impl EnqueueReason {
@@ -73,7 +71,6 @@ impl EnqueueReason {
                 | Self::Replenished
                 | Self::Migrated
                 | Self::PolicyChanged
-                | Self::RtPriorityLowered
         )
     }
 }

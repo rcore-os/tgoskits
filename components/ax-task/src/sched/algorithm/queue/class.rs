@@ -96,9 +96,7 @@ impl SchedulerClass {
                 }
                 EnqueueReason::Preempted => {}
                 EnqueueReason::Yield => fair.yield_request(virtual_time),
-                EnqueueReason::Migrated
-                | EnqueueReason::PolicyChanged
-                | EnqueueReason::RtPriorityLowered => {
+                EnqueueReason::Migrated | EnqueueReason::PolicyChanged => {
                     let (queue_weight, current_weight) =
                         run_queue.fair_placement_weights(current_fair);
                     fair.place_after_transfer(

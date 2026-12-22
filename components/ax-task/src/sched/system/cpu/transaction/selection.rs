@@ -94,17 +94,16 @@ impl<'a> OwnerRqTxn<'a> {
 
     pub(crate) fn install_current_schedule(
         &mut self,
-        reason: EnqueueReason,
+        thread: ThreadId,
         active: ActiveSchedulingState,
         core: Arc<ThreadCore>,
         rt_quota_exempt: bool,
         migration_capable: bool,
         metadata: RqTaskMetadata,
     ) {
-        let thread = core.id();
         self.run_queue_mut()
             .install_current_schedule(
-                reason,
+                thread,
                 active,
                 core,
                 rt_quota_exempt,

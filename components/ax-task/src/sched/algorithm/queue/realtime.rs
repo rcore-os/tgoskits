@@ -586,7 +586,7 @@ impl RealtimeRunQueue {
 
     fn change_exemption(&mut self, index: usize, exempt: bool) {
         if exempt {
-            self.exempt_count[index] += 1;
+            self.exempt_count[index] = self.exempt_count[index].saturating_add(1);
             self.exempt_bitmap |= 1_u128 << index;
         } else {
             self.exempt_count[index] -= 1;
@@ -626,11 +626,17 @@ impl RealtimeRunQueue {
             // only RT linkage belonging to this thread.
             thread.core.runqueue_nodes().take_realtime()
         };
+        // Under the owner rq lock both set_policy and PI publish the new
+        // effective policy only after linking. A demotion goes to the head;
+        // unchanged RT priorities never leave their existing node.
+        let demoted = reason == EnqueueReason::PolicyChanged
+            && thread
+                .core
+                .effective_policy_snapshot()
+                .rt_priority()
+                .is_some_and(|old| old.get() > priority);
         node.reset(thread);
-        let node = if matches!(
-            reason,
-            EnqueueReason::Preempted | EnqueueReason::RtPriorityLowered
-        ) {
+        let node = if reason == EnqueueReason::Preempted || demoted {
             self.active[index].push_front(node)
         } else {
             self.active[index].push_back(node)
