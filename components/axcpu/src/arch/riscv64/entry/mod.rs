@@ -1,7 +1,7 @@
 //! Boot and guest entries share the current CPU register layout.
 
 pub(crate) mod boot;
-#[cfg(feature = "virtualization")]
+#[cfg(all(feature = "virtualization", target_arch = "riscv64"))]
 mod guest;
-#[cfg(feature = "virtualization")]
+#[cfg(all(feature = "virtualization", target_arch = "riscv64"))]
 pub use guest::enter_guest;

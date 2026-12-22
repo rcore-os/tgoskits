@@ -34,7 +34,7 @@ pub(crate) mod capability {
     }
 }
 
-#[cfg(feature = "virtualization")]
+#[cfg(all(feature = "virtualization", target_arch = "riscv64"))]
 pub(crate) mod virtualization;
 
 mod entry;

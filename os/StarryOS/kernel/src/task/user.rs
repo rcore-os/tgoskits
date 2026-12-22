@@ -36,19 +36,11 @@ fn handle_user_page_fault(
     // are SIGBUS/BUS_ADRERR on Linux; collapsing them into SIGSEGV makes mmap'd
     // databases and runtimes mis-handle truncation.  A transient eviction
     // conflict is left retryable and does not publish a signal.
-    #[cfg(target_arch = "riscv32")]
-    let mut exec_phys = None;
     let signal = {
         let Ok(aspace) = thread.proc_data.pin_aspace() else {
             return;
         };
         let result = aspace.handle_page_fault_result(address, flags);
-        #[cfg(target_arch = "riscv32")]
-        if flags.contains(PageFaultFlags::EXECUTE)
-            && matches!(result, FaultResult::Handled | FaultResult::Retry)
-        {
-            exec_phys = aspace.translate_phys(address).ok().map(|pa| pa.as_usize());
-        }
         match result {
             FaultResult::Handled | FaultResult::Retry => None,
             // Preserve user-mode refault and the signal check below while
@@ -60,10 +52,6 @@ fn handle_user_page_fault(
             FaultResult::Sigbus(code) => Some((Signo::SIGBUS, code as i32)),
         }
     };
-    #[cfg(target_arch = "riscv32")]
-    if let Some(paddr) = exec_phys {
-        crate::mm::publish_exec_page(paddr);
-    }
     if let Some((signo, si_code)) = signal {
         warn!(
             "{:?}: synchronous {signo:?} memory fault at {:#x} {:?}",
@@ -145,8 +133,6 @@ pub fn new_user_task(
                 }
             }
 
-            #[cfg(target_arch = "riscv32")]
-            crate::mm::sync_exec_pages_from_other_cpus();
             let reason = uctx
                 .enter()
                 .expect("return-to-user validation must match the current task and address space");

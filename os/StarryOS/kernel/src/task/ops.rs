@@ -317,11 +317,10 @@ pub struct RobustListHead {
     pub list_op_pending: *mut RobustList,
 }
 
-fn robust_futex_address(entry: *mut RobustList, offset: i64) -> StarryResult<usize> {
-    let address = (entry as u64)
+fn robust_futex_address(entry: *mut RobustList, offset: isize) -> StarryResult<usize> {
+    let address = (entry as usize)
         .checked_add_signed(offset)
         .ok_or(StarryError::InvalidInput)?;
-    let address = usize::try_from(address).map_err(|_| StarryError::InvalidInput)?;
     if address % size_of::<u32>() != 0 {
         return Err(StarryError::InvalidInput);
     }
@@ -336,7 +335,7 @@ fn handle_futex_death(
     current: &UserTaskRef,
     thr: &Thread,
     entry: *mut RobustList,
-    offset: i64,
+    offset: isize,
     pending: bool,
 ) -> StarryResult<()> {
     let address = robust_futex_address(entry, offset)?;
@@ -459,7 +458,7 @@ fn exit_robust_list(
     let end_ptr = head.cast::<RobustList>() as *mut RobustList;
     let head = head.vm_read(current)?;
     let mut entry = head.list.next;
-    let offset = head.futex_offset;
+    let offset = head.futex_offset as isize;
     // Bit 0 marks PI futexes in Linux's robust-list ABI.  Starry handles only
     // regular futexes here, but the pointer still needs to be untagged.
     let pending = (head.list_op_pending as usize & !1) as *mut RobustList;
@@ -474,7 +473,7 @@ fn exit_robust_list(
         };
         let next_entry = node.next;
         if entry != pending {
-            handle_futex_death(current, thr, entry, offset.into(), false).unwrap_or_else(|err| {
+            handle_futex_death(current, thr, entry, offset, false).unwrap_or_else(|err| {
                 debug!("robust list: failed to clean entry {entry:?}: {err:?}");
             });
         }
@@ -490,7 +489,7 @@ fn exit_robust_list(
 
     // Process the pending entry that was skipped in the loop
     if !pending.is_null() && !core::ptr::eq(pending, end_ptr) {
-        handle_futex_death(current, thr, pending, offset.into(), true).unwrap_or_else(|err| {
+        handle_futex_death(current, thr, pending, offset, true).unwrap_or_else(|err| {
             debug!("robust list: failed to clean pending entry {pending:?}: {err:?}");
         });
     }

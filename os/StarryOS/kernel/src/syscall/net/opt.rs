@@ -369,8 +369,11 @@ mod conv {
         pub fn rust_to_sys(val: core::time::Duration) -> crate::StarryResult<TimevalOutput> {
             let value = timeval::from_time_value(val);
             Ok(TimevalOutput {
-                tv_sec: value.tv_sec as i64,
-                tv_usec: value.tv_usec as i64,
+                tv_sec: value.tv_sec,
+                #[cfg(target_pointer_width = "32")]
+                tv_usec: i64::from(value.tv_usec),
+                #[cfg(target_pointer_width = "64")]
+                tv_usec: value.tv_usec,
             })
         }
     }

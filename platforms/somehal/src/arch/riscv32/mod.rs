@@ -9,6 +9,7 @@ use crate::{
 };
 
 mod clic;
+pub mod exec_cache;
 mod irq;
 pub mod timer;
 

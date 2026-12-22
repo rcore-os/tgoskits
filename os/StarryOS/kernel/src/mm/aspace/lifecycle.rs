@@ -1033,12 +1033,6 @@ impl MmPin {
     }
 
     /// Resolves a fault under the MM's process-wide THP policy.
-    /// Translates one resident user virtual address to its physical frame.
-    #[cfg(target_arch = "riscv32")]
-    pub(crate) fn translate_phys(&self, vaddr: VirtAddr) -> crate::StarryResult<PhysAddr> {
-        self.0.aspace.lock().translate(vaddr)
-    }
-
     pub fn handle_page_fault_result(
         &self,
         vaddr: VirtAddr,

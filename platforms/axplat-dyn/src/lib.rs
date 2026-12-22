@@ -28,6 +28,8 @@ pub use boot::{
 pub use generic_timer::try_init_epoch_offset;
 #[doc(hidden)]
 pub use somehal::console::deferred_boot_console_failure;
+#[cfg(target_arch = "riscv32")]
+pub use somehal::exec_cache;
 pub use somehal::{ExecutionSnapshot, HandoffError, PhysicalRange, boot_resources};
 pub fn ipi_irq() -> ax_plat::irq::IrqId {
     somehal::irq::ipi_irq()

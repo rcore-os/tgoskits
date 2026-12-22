@@ -1,5 +1,7 @@
 //! Current-target virtualization machine capabilities.
 
+// The RISC-V guest entry and G-stage formats require RV64.
+#[cfg(not(target_arch = "riscv32"))]
 pub use crate::arch::current::virtualization::*;
 
 mod error;

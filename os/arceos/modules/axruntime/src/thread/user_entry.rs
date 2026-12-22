@@ -79,6 +79,10 @@ impl UserExecutionContext {
             return Err(TaskError::UnsafeContext);
         }
         crate::guard::prepare_user_return()?;
+        // The final scheduling check can migrate the task. Consume the
+        // destination hart's pending user text while IRQs remain masked.
+        #[cfg(target_arch = "riscv32")]
+        ax_hal::platform::exec_cache::drain();
         self.binding.prepare_user_fp_return();
         Ok(PreparedUserEntry {
             registers: &mut self.registers,

@@ -63,6 +63,7 @@ bitflags::bitflags! {
 pub struct Rv64Pte(u64);
 
 /// RISC-V Sv32 page-table entry.
+#[cfg(target_arch = "riscv32")]
 #[derive(Clone, Copy, Default)]
 #[repr(transparent)]
 pub struct Rv32Pte(u32);

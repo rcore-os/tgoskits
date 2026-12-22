@@ -528,6 +528,10 @@ impl PageObject {
         unsafe { ax_cpu::cache::clean_dcache_range_to_pou(range) };
         // arm64 broadcasts invalidation; remote user exception return provides
         // context synchronization. RISC-V also executes fence.i on user return.
+        // An ELF header read can populate an executable page without
+        // ever taking an instruction fault. Publish it before the PTE.
+        #[cfg(target_arch = "riscv32")]
+        ax_runtime::hal::platform::exec_cache::publish(paddr.as_usize(), size);
         ax_cpu::cache::flush_icache_all();
     }
 

@@ -970,7 +970,7 @@ pub fn sys_msgctl(
         // Update queue size limit (requires privilege check)
         let old_qbytes = msg_queue.msqid_ds.msg_qbytes;
         if user_buf.msg_qbytes != old_qbytes {
-            if user_buf.msg_qbytes as u64 > MSGMNB as u64 && !is_privileged {
+            if user_buf.msg_qbytes > MSGMNB as __kernel_size_t && !is_privileged {
                 return Err(StarryError::from(Errno::EPERM)); // EPERM - requires privilege to exceed MSGMNB
             }
             msg_queue.msqid_ds.msg_qbytes = user_buf.msg_qbytes;

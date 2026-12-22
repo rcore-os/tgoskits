@@ -17,6 +17,8 @@ pub mod boot_resources;
 #[cfg(not(target_arch = "x86_64"))]
 pub mod boot_timer;
 pub mod cache;
+#[cfg(target_arch = "riscv32")]
+pub use crate::arch::exec_cache;
 pub(crate) mod common;
 pub mod console;
 pub mod cpu;
