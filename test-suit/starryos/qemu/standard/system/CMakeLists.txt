@@ -47,6 +47,8 @@ foreach(STARRY_SYSTEM_SUBCASE IN LISTS STARRY_SYSTEM_SELECTED_SUBCASES)
     if(NOT STARRY_SYSTEM_SUBCASE IN_LIST STARRY_SYSTEM_SUBCASES)
         message(FATAL_ERROR "unknown grouped C subcase: ${STARRY_SYSTEM_SUBCASE}")
     endif()
+    # The runner derives fixture requirements from the installed binaries,
+    # so a single selected project uses the same setup as the full suite.
     add_subdirectory("${STARRY_SYSTEM_SOURCE_${STARRY_SYSTEM_SUBCASE}}"
                      "${STARRY_SYSTEM_SUBCASE}")
 endforeach()
