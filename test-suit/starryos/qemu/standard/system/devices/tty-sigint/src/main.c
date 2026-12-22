@@ -62,8 +62,9 @@ static int open_pty(char *slave_path, size_t len)
         return -1;
     }
     unsigned int pty_num = 0;
-    if (ioctl(master, TIOCGPTN, &pty_num) != 0) {
-        printf("FAIL: TIOCGPTN: %s\n", strerror(errno));
+    int unlock = 0;
+    if (ioctl(master, TIOCGPTN, &pty_num) != 0 || ioctl(master, TIOCSPTLCK, &unlock) != 0) {
+        printf("FAIL: TIOCGPTN/TIOCSPTLCK: %s\n", strerror(errno));
         CHECK_CLEANUP(close(master) == 0, "close PTY signal master descriptor");
         return -1;
     }
