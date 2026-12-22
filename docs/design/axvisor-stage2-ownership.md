@@ -31,7 +31,15 @@ Buddy 只回收已确认退休的页；通过持有真实 owner 排除 Guest 对
 | 发布与退休 | 在所有相关 vCPU 确认与旧翻译失效后一次发布新 root、revision 与 owner 集合，退休旧根、DecodeMemory 和 leases 后按同一运行状态恢复准入。 |
 | 不确定失败 | 保留可能仍活动的新旧根、访问元数据和租约，关闭准入，记录错误；后续 stop/reset/destroy 重试真实退休，不先清 registry，不以 Drop 或 warn 代替证明。 |
 
-运行前以最终设备图为准。只要客户机曾获准访问物理映射，就不能从暂停、vCPU 退出或清空页表推断设备已停止 DMA。当前物理映射没有逐设备停机证明，因此共享和独占 RAM 均拒绝撤销。管理端的停机、重置和销毁请求在改变运行状态前返回错误。客户机异常退出时关闭准入并保留本次运行的资源。尚未开放执行的启动失败仍可回滚。
+运行前以最终设备图为准。CPU 能访问直通窗口，不等于对应设备能访问 guest backing；暂停 vCPU、退出客户机或撤去 Stage-2 映射，也不能证明物理 DMA 已停止。直通能力以设备 owner 为单位，由已验证的平台或设备契约提供：
+
+- `NoGuestDma`：设备暴露给客户机的完整能力不会向 guest backing 发起 DMA。
+- `Managed`：拥有实际停止并确认 DMA 退休的设备生命周期能力；不能仅声明可管理。一个 owner 即使覆盖多个窗口，在同一退休事务中也只需停止一次。
+- `Unmanaged`：缺少上述证据，包括默认的原始直通地址和端口。不能从地址、长度、中断、缓存策略或 Stage-2 属性推断能力。
+
+规范化窗口时保留相关 owner：对齐、合并和切分不能丢掉风险归属。`CommittedMappings` 记录已提交的 revision、窗口及关联 owner；可能已部分安装的候选也参加检查。`HostAccess` 保有资源租约，不另记一份安装状态。混合窗口中任何一个未确认停止的 DMA owner 都不能被另一个 owner 的证明覆盖。
+
+内部 CPU quiesce 和保留既有 backing 的纯增量切根不需要假定物理 DMA 停止。公开暂停若承诺设备也已暂停，不能由 CPU quiesce 冒充。真正撤销或替换 DMA 可达 backing、释放 owner、销毁或重新启动旧 run 时，必须在释放前取得停止证明。能在改动运行状态前判定的管理端拒绝保持原运行状态；客户机不可返回的退出可以停执行，但失败或不确定时保留本次运行的资源，不启动下一代。尚未开放执行且确定未对设备开放资源的启动失败仍可回滚。
 
 BAR/MemorySpace trap 的发起 vCPU 已退出硬件后交出意图并挂起该 exit；不持锁同步请求暂停自己。其他参与者完成切根后，结果经现有 command/event 边界返回，再提交 guest 可见 PCI 状态或保留旧状态。复位、关闭解码、离组和 teardown 使用同一协议。`Stage2AddressSpace` 隶属 VM control/resources；低层 `axaddrspace` 和 NPT 算法不另承接设备业务或维护平行状态。先复用完整根方案，增量优化不得绕开证明。
 
@@ -44,6 +52,8 @@ control owner 在处理请求前核验发起者仍是当前 run 的有效参与�
 ## 验收证据
 
 验证 selector 兼容、资源排他、布局与固件一致、启动区与身份分配约束、故障后根和租约保留、最终 Buddy 可复用；测 BAR/toggle、复位、多 vCPU 和发起 vCPU 不自等。验证 HostShared 的真实 Host 访问和启动属性变化、GuestExclusive 的无 Host 别名/实际 NC/同步回收。以四架构 QEMU 验证支持组合，记录 Stage-2 更新耗时和页表资源；Orange Pi 5 Plus 原 Starry 直通另需启动 RAM/保留图、授权 graph、DTB、Stage-2 摘要、实际 DMA 范围与缓存属性。未验证组合保持 Draft，不使用旧宽窗或假 owner 回退。
+
+直通退休回归应覆盖纯 CPU 窗口、多个窗口同一 owner、混合及未知 owner、已确认与失败的停止、疑似部分安装，以及保留 backing 的增量更新与真正撤销的差别。Orange Pi 5 Plus 双 guest 验证两组实际启动和受支持的停机；失败日志记录请求、运行状态及相关 owner 或范围，不能用 QEMU 通过替代真实设备证据。
 
 ### 旧启动图对配置迁移的约束
 

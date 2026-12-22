@@ -93,7 +93,7 @@ pub trait DeviceModel: Send + Sync {
 每个节点拥有稳定 `DeviceNodeId`、可选父节点、显式依赖、dyn 模型和固件能力。节点种类为：
 
 - `Virtual`：完全由 Axvisor 实现；
-- `HostPassthrough`：保留规范化 host 固件身份和固定映射；
+- `HostPassthrough`：保留规范化 host 固件身份和固定映射，并携带映射关联的设备 owner 与 [DMA 退休能力](axvisor-stage2-ownership.md#统一映射事务)；
 - `HostReplacement`：沿用 host 地址、中断和固件身份，但运行时由虚拟模型替换，例如 VGIC；
 - `FirmwareOnly`：只参与 FDT/ACPI 的总线、容器或 provider。
 
