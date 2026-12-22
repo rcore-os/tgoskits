@@ -51,6 +51,8 @@ fn fake_c_subcase(
 
 #[test]
 fn cmake_build_limits_parallel_jobs() {
+    use std::{ffi::OsStr, io, num::NonZeroUsize};
+
     let root = tempdir().unwrap();
     let layout =
         case_assets::case_asset_layout(root.path(), "x86_64-unknown-linux-gnu", "system").unwrap();
@@ -59,15 +61,37 @@ fn cmake_build_limits_parallel_jobs() {
         pkg_config: "pkg-config".into(),
         make_program: "make".into(),
         cmake_toolchain_file: layout.cmake_toolchain_file.clone(),
-        command_envs: Vec::new(),
+        command_envs: vec![("PKG_CONFIG_LIBDIR".into(), "/sysroot/lib/pkgconfig".into())],
     };
 
-    let command = build_cmake_build_command(&layout, &build_env);
-    let mut args = command.get_args();
-    assert!(args.any(|arg| arg == "--parallel"));
-    let jobs = args.next().expect("--parallel requires an explicit limit");
-    let expected = std::thread::available_parallelism().map_or(1, usize::from);
-    assert_eq!(jobs, std::ffi::OsStr::new(&expected.to_string()));
+    for (level, detected, expected) in [
+        (None, 8, "8"),
+        (Some(""), 8, "8"),
+        (Some("2"), 8, "2"),
+        (Some("64"), 8, "64"),
+        (Some("invalid"), 8, "invalid"),
+        (None, 0, "1"),
+    ] {
+        let command = cmake::build_cmake_build_command_with_parallelism(
+            &layout,
+            &build_env,
+            level.map(Into::into),
+            || NonZeroUsize::new(detected).ok_or_else(|| io::Error::other("unavailable")),
+        );
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [OsStr::new("--build"), layout.build_dir.as_os_str()]
+        );
+        let env = command.get_envs().collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            env[OsStr::new("CMAKE_BUILD_PARALLEL_LEVEL")],
+            Some(expected.as_ref())
+        );
+        assert_eq!(
+            env[OsStr::new("PKG_CONFIG_LIBDIR")],
+            Some("/sysroot/lib/pkgconfig".as_ref())
+        );
+    }
 }
 
 #[test]

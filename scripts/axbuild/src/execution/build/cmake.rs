@@ -98,18 +98,33 @@ pub(super) fn grouped_c_root_project_selected_subcase_define(
     Some(names.join(";"))
 }
 
+const PARALLEL_LEVEL: &str = "CMAKE_BUILD_PARALLEL_LEVEL";
+
 pub(super) fn build_cmake_build_command(
     layout: &case_assets::CaseAssetLayout,
     build_env: &HostCrossBuildEnv,
 ) -> Command {
-    // Bare --parallel can translate to unbounded -j with GNU Make.
-    let jobs = std::thread::available_parallelism().map_or(1, usize::from);
+    build_cmake_build_command_with_parallelism(
+        layout,
+        build_env,
+        std::env::var_os(PARALLEL_LEVEL),
+        std::thread::available_parallelism,
+    )
+}
+
+pub(super) fn build_cmake_build_command_with_parallelism(
+    layout: &case_assets::CaseAssetLayout,
+    build_env: &HostCrossBuildEnv,
+    level: Option<std::ffi::OsString>,
+    detect: impl FnOnce() -> std::io::Result<std::num::NonZeroUsize>,
+) -> Command {
+    // Let CMake validate explicit values. A CLI job count would override them.
+    let level = level
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| detect().map_or(1, usize::from).to_string().into());
     let mut command = Command::new(&build_env.cmake);
-    command
-        .arg("--build")
-        .arg(&layout.build_dir)
-        .arg("--parallel")
-        .arg(jobs.to_string());
+    command.arg("--build").arg(&layout.build_dir);
+    command.env(PARALLEL_LEVEL, level);
 
     for (key, value) in &build_env.command_envs {
         command.env(key, value);
