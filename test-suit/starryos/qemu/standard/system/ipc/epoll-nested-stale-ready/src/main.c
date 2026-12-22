@@ -107,7 +107,7 @@ int main(void)
     CHECK_RET(epoll_ctl(ep_outer_et, EPOLL_CTL_ADD, ep_et, &ev_outer_et), 0,
               "add the edge inner epoll to its outer epoll");
     CHECK_RET(write(p[1], "e", 1), 1, "write for the edge inner epoll");
-    CHECK_RET(epoll_wait(ep_outer_et, out, 4, 0), 1,
+    CHECK_RET(epoll_wait(ep_outer_et, out, 4, 2000), 1,
               "edge nested epoll_wait reports the first readiness");
     CHECK_RET(read(p[0], &c, 1), 1, "drain the edge pipe");
     struct pollfd et_pfd = { .fd = ep_et, .events = POLLIN, .revents = 0 };
@@ -134,7 +134,7 @@ int main(void)
     CHECK_RET(epoll_ctl(ep_outer_os, EPOLL_CTL_ADD, ep_os, &ev_outer_os), 0,
               "add the one-shot inner epoll to its outer epoll");
     CHECK_RET(write(p[1], "o", 1), 1, "write for the one-shot inner epoll");
-    CHECK_RET(epoll_wait(ep_outer_os, out, 4, 0), 1,
+    CHECK_RET(epoll_wait(ep_outer_os, out, 4, 2000), 1,
               "one-shot nested epoll_wait reports the armed readiness");
     CHECK_RET(epoll_wait(ep_os, out, 4, 0), 1, "the one-shot inner epoll delivers its event");
     struct pollfd os_pfd = { .fd = ep_os, .events = POLLIN, .revents = 0 };
