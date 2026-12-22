@@ -118,6 +118,19 @@ system runner 会为每个 binary 单独创建 PID namespace 和 mount namespace
 namespace init 会统一终止并回收该 namespace 中的全部后代，包括调用 `setsid()` 逃离
 原进程组的进程。不得把跨 binary 的清理建立在 process group 或 session 上。
 
+runner 同时为每个 binary 创建独占的 `STARRY_TEST_TMPDIR`，它是共享根文件系统中的
+普通目录，不会改变 `TMPDIR` 或覆盖 `/tmp` 挂载。新 C 用例使用
+`test_workspace_path(buf, sizeof(buf), "resource")`（来自 `common/include/test_framework.h`）
+获得独占子路径；参考 `system/devices/test-tty-foreground-read` 的 devpts 生命周期。
+case 负责删除自己创建的所有子项、卸载挂载、恢复全局状态，但不删除 runner 拥有的根目录。
+namespace 回收后 runner 用 `rmdir` 检查它为空；失败时记录
+`STARRY_SYSTEM_TEST_CLEANUP_FAILED`（包含 case、路径和原退出状态），停止后续程序。
+不能通过递归删除残留或在下一测试 setup 中补偿清理。旧测试不使用该目录的资源仍需显式清理。
+
+`test-case-task-isolation` 是有意跨 binary 的顺序场景：第一个程序发布锁以及自己的
+workspace 路径，第二个检查后代已释放锁、前一个 workspace 已不存在且当前路径不同，
+并删除共享 marker。独立普通用例不应采用这种跨程序状态共享方式。
+
 日志为每个 binary 保留一条开始标记和一条带耗时的完成结果，失败结果还包含退出码；
 suite 结束时只打印一条总数、成功数、失败数和总耗时汇总，不再重复输出一份逐项
 timing 列表。例如：

@@ -11,6 +11,11 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 
 性能 check 的唯一定义位置是共享清单 `.github/ci/checks/benchmarks.toml`。`load_catalog()` 在文件名识别为 `benchmarks.toml` 时自动为每个 check 设置 `nightly_only` 与 `performance_report`，因此单项不再重复声明这两个字段；`group` 仍由每个 check 覆盖，用来选择矩阵和报告前缀。
 
+非性能测量的 benchmark host 检查由 `benchmark-prepare.toml` 登记在已有 Prepare job。
+它在普通 `ubuntu-base` 上构建 tg-xtask，并验证 task-switch 数据转换和 block-rw-bench
+板卡包装器；不占据板卡 runner、不输出性能报告。prepare 失败仍使 Benchmark Result
+失败并阻止依赖该 artifact 的 Starry 性能行。
+
 ### 1.1 三条入口
 
 三条入口都使用 `cron` 和 `workflow_dispatch`，并各自维护独立的并发组。定时运行固定读取 `dev`，手动运行则测试派发时选择的 revision；只有定时运行会把结果发布到 `dev` 性能历史。下表说明工作流边界，具体命令仍以检查清单为准。

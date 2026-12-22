@@ -18,6 +18,8 @@
 #include <unistd.h>
 
 #define TEST_DIRECTORY "/usr/bin/starry-test-suit"
+#define CASE_WORKSPACE_TEMPLATE "/tmp/starry-case-XXXXXX"
+#define CASE_WORKSPACE_ENV "STARRY_TEST_TMPDIR"
 #define LTP_SYSCALLS_PREFIX "ltp-syscalls-"
 #define DEFAULT_CASE_TIMEOUT_SECONDS 120
 #define EXT4_INODE_UNIQUE_TIMEOUT_SECONDS 240
@@ -30,6 +32,7 @@
 
 struct case_args {
     const char *path;
+    const char *workspace;
     int output_fd;
 };
 
@@ -170,6 +173,10 @@ static int supervise_case_namespace(void *opaque)
     }
     if (child == 0) {
         redirect_output(args->output_fd);
+        if (setenv(CASE_WORKSPACE_ENV, args->workspace, 1) != 0) {
+            perror("set system test workspace");
+            _exit(RUNNER_ERROR_STATUS);
+        }
         execl(args->path, args->path, (char *)NULL);
         perror("exec system test");
         _exit(127);
@@ -215,40 +222,60 @@ static int run_isolated_case(const char *path, int output_fd,
         perror("allocate system test namespace-init stack");
         return RUNNER_ERROR_STATUS;
     }
+    char workspace[] = CASE_WORKSPACE_TEMPLATE;
+    if (mkdtemp(workspace) == NULL) {
+        perror("create system test workspace");
+        free(case_stack);
+        return RUNNER_ERROR_STATUS;
+    }
     struct case_args args = {
         .path = path,
+        .workspace = workspace,
         .output_fd = output_fd,
     };
     pid_t namespace_init = clone(supervise_case_namespace,
                                  (char *)case_stack + SUPERVISOR_STACK_SIZE,
                                  CLONE_NEWPID | CLONE_NEWNS | SIGCHLD, &args);
+    int result = RUNNER_ERROR_STATUS;
+    int namespace_gone = 1;
     if (namespace_init < 0) {
         perror("clone system test PID namespace");
-        free(case_stack);
-        return RUNNER_ERROR_STATUS;
-    }
-
-    int status;
-    int wait_result =
-        wait_for_namespace_init(namespace_init, &status, timeout_seconds);
-    if (wait_result == NAMESPACE_WAIT_NO_CHILD) {
-        free(case_stack);
-        return RUNNER_ERROR_STATUS;
-    }
-    if (wait_result < 0) {
-        (void)kill_and_reap_namespace_init(namespace_init);
-        free(case_stack);
-        return RUNNER_ERROR_STATUS;
-    }
-    if (wait_result == 0) {
-        fprintf(stderr, "STARRY_SYSTEM_TEST_TIMEOUT: %s timeout_s=%u\n", path,
-                timeout_seconds);
-        int cleanup_result = kill_and_reap_namespace_init(namespace_init);
-        free(case_stack);
-        return cleanup_result == 0 ? RUNNER_TIMEOUT_STATUS : RUNNER_ERROR_STATUS;
+    } else {
+        int status;
+        int wait_result =
+            wait_for_namespace_init(namespace_init, &status, timeout_seconds);
+        if (wait_result == 1) {
+            result = exit_status_from_wait_status(status);
+        } else if (wait_result != NAMESPACE_WAIT_NO_CHILD) {
+            if (wait_result == 0) {
+                fprintf(stderr, "STARRY_SYSTEM_TEST_TIMEOUT: %s timeout_s=%u\n",
+                        path, timeout_seconds);
+            }
+            namespace_gone = kill_and_reap_namespace_init(namespace_init) == 0;
+            if (namespace_gone && wait_result == 0) {
+                result = RUNNER_TIMEOUT_STATUS;
+            }
+        }
     }
     free(case_stack);
-    return exit_status_from_wait_status(status);
+
+    /* The suite owns the directory, but the case owns its contents. Do not
+     * recursively delete leaked files or touch a directory still in use by
+     * an unreaped namespace. A residual is evidence, not successful cleanup. */
+    if (!namespace_gone) {
+        fprintf(stderr,
+                "STARRY_SYSTEM_TEST_CLEANUP_FAILED: %s workspace=%s namespace still active\n",
+                path, workspace);
+        return RUNNER_ERROR_STATUS;
+    }
+    if (rmdir(workspace) != 0) {
+        int saved_errno = errno;
+        fprintf(stderr,
+                "STARRY_SYSTEM_TEST_CLEANUP_FAILED: %s workspace=%s status=%d: %s\n",
+                path, workspace, result, strerror(saved_errno));
+        return RUNNER_ERROR_STATUS;
+    }
+    return result;
 }
 
 static int compare_names(const void *left, const void *right)

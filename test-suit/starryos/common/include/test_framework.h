@@ -23,6 +23,26 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The system runner owns STARRY_TEST_TMPDIR; a case owns every resource
+ * created inside it. Accept a single relative component, not an arbitrary
+ * path that could escape the case workspace. */
+static inline int test_workspace_path(char *path, size_t capacity, const char *name)
+{
+    const char *workspace = getenv("STARRY_TEST_TMPDIR");
+    if (workspace == NULL || workspace[0] != '/' || name == NULL ||
+        name[0] == '\0' || strchr(name, '/') != NULL ||
+        strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    int written = snprintf(path, capacity, "%s/%s", workspace, name);
+    if (written < 0 || (size_t)written >= capacity) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
+
 static int __pass = 0;
 static int __fail = 0;
 

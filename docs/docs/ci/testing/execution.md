@@ -46,7 +46,7 @@ identity。该行随后使用同一份 `test-suit/starryos/qemu/standard/build-a
 
 ### 1.3 并行与失败范围
 
-主 CI 为各组启用 `fail_fast`，执行器默认 `max_parallel=256`。一个矩阵行失败可能取消该组剩余行，但不会通过这一设置取消其他 caller 的矩阵；等待标签匹配的行也不意味着存在 256 台机器。
+主 CI 仅 Preflight 启用 `fail_fast`，Workspace、ArceOS、Starry、AxVisor 的独立矩阵行均继续运行并保留失败证据；执行器默认 `max_parallel=256`。等待标签匹配的行不意味着存在 256 台机器。预检失败仍阻止依赖它的测试组启动。
 
 已取消的兄弟行没有完成验证，不能和 success 一起计为通过。工作流级队列及取消旧 run 的机制见[事件与调度](events.md)，它们与这里的组内 fail-fast 是不同层次。
 

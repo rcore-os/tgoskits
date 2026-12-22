@@ -99,6 +99,9 @@ ArceOS Rust QEMU 的发现与 runner 契约见 `arceos-test-adapter`。
 - `success_regex` 与 `fail_regex` 必须可靠区分成功和失败。`STARRY_GROUPED_TEST_FAILED` 等失败标记必须被 `fail_regex` 命中；只有所有必需子用例通过后才能输出总成功标记。
 - 分组或系统包装脚本中，任一子用例失败都必须输出该子用例失败标记、抑制总成功标记、输出总失败标记，并向外层运行器返回非零结果。
 - `qemu/system` 中不同程序不能共享进程标识命名空间或 procfs 挂载。清理必须终止整个命名空间，不能只终止原始进程组或会话，否则后台化或 `setsid()` 后代会把锁和状态泄漏到下一用例。
+- system runner 同时提供每个 executable 独占的 `STARRY_TEST_TMPDIR`（不改写普通 `TMPDIR`，不替换 `/tmp` 挂载）。C case 可用 `common/include/test_framework.h` 的 `test_workspace_path()` 获得子路径；case 负责删除其中的文件和目录、卸载自建挂载及恢复外部状态，不能自行删除 runner 所有的根目录。namespace 回收后 runner 用 `rmdir` 验证目录为空，残留、无法清理或无法确认回收产生 `STARRY_SYSTEM_TEST_CLEANUP_FAILED`、状态 125，并停止后续 case。历史未迁移的固定路径和全局状态不会因此自动隔离，须逐项整理。
+- 优先使用 common 的 `test_framework.h`，不复制同名头文件。按功能归类并补已有断言；先确认 LTP/现有 native C 测例不具有等价证明。只有不同启动、真实硬件或不能安全恢复的配置才增加独立运行配置。
+
 - 命令行包装脚本应在测试命令后立即保存 `$?`，再赋值、打印日志或清理。`status=failed` 等赋值会把 `$?` 重置为零，过早赋值会隐藏真实退出状态。
 - 日志保持紧凑且可追踪：每个程序前输出开始标记，结束时输出包含程序路径和耗时的一条通过或失败结果，最后只输出一次套件汇总。不要在末尾重复逐程序耗时。
 - 共享 `qemu/system` 运行器的逐程序默认超时保持 120 秒。只有确实同步密集的程序可以通过运行器内按名称匹配的明确条目延长，并通过运行器功能验证选择、生效和超时失败传播；复用通用规则测试，不按例外名称新增源码文本断言；不得提高默认值或把例外复制到各体系结构 TOML。`test-ext4-inode-unique` 为 240 秒。

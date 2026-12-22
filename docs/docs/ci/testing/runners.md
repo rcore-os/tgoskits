@@ -92,7 +92,7 @@ Benchmarks 清单中的六个 Starry QEMU 性能 check 显式选择 `qcs`，直�
 
 ### 2.3 KVM 任务
 
-Intel 和 AMD 使用不同标签，测试命令也分别选择 VMX 或 SVM 场景。`axvisor.toml` 中的实际检查分配如下。
+Intel 和 AMD 使用不同标签，测试命令也分别选择 VMX 或 SVM 场景。`axvisor.toml` 与跨 OS 的 `boot.toml` 中的实际检查分配如下。
 
 | Profile | Check ID | 主要内容 |
 | --- | --- | --- |

@@ -377,7 +377,7 @@ RISC-V 退出 Boot Services 前核对最终内存图。读取 EFI 描述符时�
 RISC-V EFI 在退出启动服务前确认启动 hart 对应逻辑 CPU 0；没有固件拓扑时，单核回退使用实际启动 hart ID。入口切换私有栈时短暂屏蔽中断，调用固件启动服务时启用 SIE，保留固件陷阱向量和 sscratch。退出服务成功后立即屏蔽本地中断，并使用 PC 相对地址把 stvec 指向内核的启动异常向量，再写入内核 sscratch。进入链接虚址后重新安装虚址形式的 stvec。退出前核对内核和逐处理器虚址与 RAM 映射的区间；映像装载地址偏离平坦链接地址时，链接地址可能已被 RAM 的恒等映射占用。启动服务仍可用时，载荷或静态资源准备失败应通过原 `FirmwareBootContext` 释放此前取得的 EFI 页，并将错误返回加载器。每次预检以该次原始 EFI 描述符核对 `earlycon` 的设备所有权。确认的 UART 页先记入候选内存图，再计算拆分后的 RAM 映射和 UART 别名的页表预算。UART 映射无法放入预算时，在退出服务前回退到保留原内存图的 SBI 方案。退出后才访问已选设备，实际建表消费已验证的映射序列。
 
 使用 `cargo xtask axloader test qemu --target riscv64-unknown-uefi` 复现
-`.github/ci/checks/axvisor.toml` 中的 `test-axloader-riscv64-efi`。
+`.github/ci/checks/boot.toml` 中的 `test-axloader-riscv64-efi`。
 默认使用 ostool 缓存的 RISC-V EDK II，可成对传入 `--firmware-code` 和
 `--firmware-vars` 复核其他固件。若内核在解析固件设备树时返回
 `EFI_COMPROMISED_DATA`，在 `efi_pe_entry` 对照 `sp` 与设备树物理范围。
