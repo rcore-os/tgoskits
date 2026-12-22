@@ -1,3 +1,4 @@
+mod priority_change;
 mod round_robin;
 mod tick_accounting;
 
@@ -121,12 +122,7 @@ fn initial_policy_and_affinity(cpu_count: usize) {
                 SchedulePolicy::round_robin_with_quantum(RtPriority::new(99).unwrap(), 7_000_000)
                     .unwrap();
             assert_eq!(current.base_policy(), raised);
-            // Model a writer that sampled the old policy before the raise.
-            assert!(
-                !current
-                    .set_policy_if(policy, SchedulePolicy::default())
-                    .unwrap()
-            );
+            ax_std::thread::set_current_priority(99).unwrap();
             assert_eq!(current.base_policy(), raised);
             (cpu, current.affinity().unwrap())
         })
@@ -395,6 +391,7 @@ pub fn run() -> crate::TestResult {
         "task-rt-policy requires at least three CPUs"
     );
     initial_policy_and_affinity(cpu_count);
+    priority_change::run(cpu_count);
     tick_accounting::run(cpu_count);
     higher_priority_wake_preempts_current();
     preempted_rt_donor_is_pushed_to_a_lower_priority_cpu(cpu_count);

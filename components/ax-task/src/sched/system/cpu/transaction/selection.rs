@@ -77,18 +77,34 @@ impl<'a> OwnerRqTxn<'a> {
             })
     }
 
-    pub(crate) fn install_current_schedule(
+    /// Only a change in RT eligibility requires a new selection at an
+    /// unchanged effective priority.
+    pub(crate) fn update_linked_rt<R>(
         &mut self,
         thread: ThreadId,
+        update: impl FnOnce(&mut ActiveSchedulingState) -> (R, bool),
+    ) -> (R, Option<RescheduleKind>) {
+        let throttled = self.rt_is_effectively_throttled();
+        let result = self.scheduler_queue_mut().update_linked_rt(thread, update);
+        (
+            result,
+            (throttled != self.rt_is_effectively_throttled()).then_some(RescheduleKind::Immediate),
+        )
+    }
+
+    pub(crate) fn install_current_schedule(
+        &mut self,
+        reason: EnqueueReason,
         active: ActiveSchedulingState,
         core: Arc<ThreadCore>,
         rt_quota_exempt: bool,
         migration_capable: bool,
         metadata: RqTaskMetadata,
     ) {
+        let thread = core.id();
         self.run_queue_mut()
             .install_current_schedule(
-                thread,
+                reason,
                 active,
                 core,
                 rt_quota_exempt,

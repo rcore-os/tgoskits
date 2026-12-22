@@ -189,13 +189,14 @@ impl CpuRunQueueState {
 
     pub(crate) fn install_current_schedule(
         &mut self,
-        thread: ThreadId,
+        reason: EnqueueReason,
         active: ActiveSchedulingState,
         core: Arc<ThreadCore>,
         rt_quota_exempt: bool,
         migration_capable: bool,
         metadata: RqTaskMetadata,
     ) -> Result<(), TaskError> {
+        let thread = core.id();
         if self.current_thread() != Some(thread) {
             return Err(TaskError::InvalidConfiguration);
         }
@@ -210,14 +211,17 @@ impl CpuRunQueueState {
                 | SchedulePolicy::RoundRobin { .. }
         );
         if linked {
-            let linked = self.queue.link_running(QueuedThread::new(
-                thread,
-                active,
-                core,
-                rt_quota_exempt,
-                migration_capable,
-                metadata,
-            ))?;
+            let linked = self.queue.link_running(
+                QueuedThread::new(
+                    thread,
+                    active,
+                    core,
+                    rt_quota_exempt,
+                    migration_capable,
+                    metadata,
+                ),
+                reason,
+            )?;
             self.queue
                 .current_mut()
                 .expect("current identity must retain its dispatch")

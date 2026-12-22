@@ -147,9 +147,8 @@ pub mod task {
         /// Priority inheritance can keep the effective priority elevated.
         ///
         /// Out-of-range values return `InvalidInput`. Deadline and KernelStop
-        /// return `OperationNotSupported`. If another writer changes the base
-        /// policy before commit, `PriorityUpdateFailed` asks the caller to
-        /// reconsider the value for the new policy. Scheduler errors propagate.
+        /// return `OperationNotSupported`. The base policy is read and updated
+        /// in the same scheduler transaction. Scheduler errors propagate.
         pub fn ax_set_current_priority(prio: isize) -> crate::ApiResult;
         /// Sets the scheduling policy and parameters of the current task.
         ///

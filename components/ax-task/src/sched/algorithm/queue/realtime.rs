@@ -584,6 +584,28 @@ impl RealtimeRunQueue {
             .map_or(0, |level| level.len)
     }
 
+    fn change_exemption(&mut self, index: usize, exempt: bool) {
+        if exempt {
+            self.exempt_count[index] += 1;
+            self.exempt_bitmap |= 1_u128 << index;
+        } else {
+            self.exempt_count[index] -= 1;
+            if self.exempt_count[index] == 0 {
+                self.exempt_bitmap &= !(1_u128 << index);
+            }
+        }
+    }
+
+    pub(super) fn set_exempt(&mut self, key: RealtimeQueueKey, exempt: bool) {
+        let task = self
+            .get_mut(key)
+            .expect("RT membership must retain its node");
+        if task.rt_quota_exempt != exempt {
+            task.rt_quota_exempt = exempt;
+            self.change_exemption(key.index(), exempt);
+        }
+    }
+
     pub(super) fn enqueue(
         &mut self,
         thread: QueuedThread,
@@ -597,8 +619,7 @@ impl RealtimeRunQueue {
             .get();
         let index = rt_priority_index(priority);
         if thread.rt_quota_exempt {
-            self.exempt_count[index] = self.exempt_count[index].saturating_add(1);
-            self.exempt_bitmap |= 1_u128 << index;
+            self.change_exemption(index, true);
         }
         let mut node = unsafe {
             // SAFETY: the placement state and target rq lock serialize the
@@ -606,7 +627,10 @@ impl RealtimeRunQueue {
             thread.core.runqueue_nodes().take_realtime()
         };
         node.reset(thread);
-        let node = if reason == EnqueueReason::Preempted {
+        let node = if matches!(
+            reason,
+            EnqueueReason::Preempted | EnqueueReason::RtPriorityLowered
+        ) {
             self.active[index].push_front(node)
         } else {
             self.active[index].push_back(node)
@@ -775,10 +799,7 @@ impl RealtimeRunQueue {
             .take()
             .expect("removed RT node must retain its scheduling entity");
         if thread.rt_quota_exempt {
-            self.exempt_count[index] -= 1;
-            if self.exempt_count[index] == 0 {
-                self.exempt_bitmap &= !(1_u128 << index);
-            }
+            self.change_exemption(index, false);
         }
         if self.active[index].len == 0 {
             self.active_bitmap &= !(1_u128 << index);

@@ -43,7 +43,7 @@ pub(crate) use crate::sched::{
     },
 };
 pub use crate::thread::{
-    error::TaskError,
+    error::{SetPriorityError, TaskError},
     spawn::{DEFAULT_KERNEL_THREAD_STACK_SIZE, ThreadBuilder},
 };
 

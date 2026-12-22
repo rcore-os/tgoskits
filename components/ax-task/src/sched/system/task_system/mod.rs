@@ -125,13 +125,23 @@ struct UnpublishedThreadGuard<'system> {
     spec: Option<ThreadSpec>,
 }
 
+/// Compare effective POSIX priorities, not base parameters or PI donor IDs.
+/// None keeps the actual node, including a current not at its level's head.
+fn policy_requeue(old: SchedulePolicy, new: SchedulePolicy) -> Option<EnqueueReason> {
+    match (old.rt_priority(), new.rt_priority()) {
+        (Some(from), Some(to)) if from == to => None,
+        (Some(from), Some(to)) if from > to => Some(EnqueueReason::RtPriorityLowered),
+        _ => Some(EnqueueReason::PolicyChanged),
+    }
+}
+
 fn apply_pi_schedule_update(
     sched: &mut ThreadSchedState,
-    mut active: ActiveSchedulingState,
+    active: &mut ActiveSchedulingState,
     update: PiScheduleUpdate,
     owner_now_ns: u64,
     fair_placement: Option<FairPolicyPlacement>,
-) -> Result<ActiveSchedulingState, TaskError> {
+) -> Result<(), TaskError> {
     if update.generation != sched.policy.dispatch_generation {
         return Err(TaskError::InvalidPiState);
     }
@@ -227,7 +237,7 @@ fn apply_pi_schedule_update(
     sched.pi.donor = donor;
     sched.pi.deadline_donor = deadline_donor;
     sched.pi.deadline_donor_core = deadline_donor_core;
-    Ok(active)
+    Ok(())
 }
 
 fn pi_reuses_base_entity(base: SchedulePolicy, effective: SchedulePolicy) -> bool {
