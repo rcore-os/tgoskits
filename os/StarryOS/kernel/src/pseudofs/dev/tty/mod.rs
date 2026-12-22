@@ -476,10 +476,7 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
     fn poll(&self) -> IoEvents {
         let _ = self.writer.open();
         let mut events = self.terminal.job_control.poll();
-        events.set(
-            IoEvents::OUT,
-            self.writer.can_write(self.output_translates_nl()),
-        );
+        events.set(IoEvents::OUT, self.writer.can_write());
         if self.is_ptm || events.contains(IoEvents::IN) {
             events.set(IoEvents::IN, self.ldisc.lock().poll_read());
         }

@@ -107,7 +107,7 @@ pub trait TtyWrite: Send + Sync + 'static {
 
     /// Returns whether the output sink can accept at least one user byte (or
     /// has already hung up so a waiter should wake and observe the error).
-    fn can_write(&self, _translate_nl: bool) -> bool {
+    fn can_write(&self) -> bool {
         true
     }
 

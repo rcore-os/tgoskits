@@ -380,12 +380,8 @@ impl TtyWrite for PtyWriter {
         }
     }
 
-    fn can_write(&self, translate_nl: bool) -> bool {
-        if self.slave_hung_up() {
-            return true;
-        }
-        let min_room = if translate_nl { 2 } else { 1 };
-        self.producer.lock().vacant_len() >= min_room
+    fn can_write(&self) -> bool {
+        self.slave_hung_up() || self.producer.lock().vacant_len() >= 1
     }
 
     fn tx_poll_source(&self) -> Option<&PollSet> {
@@ -701,21 +697,34 @@ mod tests {
         });
 
         let payload = alloc::vec![b'a'; PTY_BUF_SIZE + 128];
-        assert_eq!(slave_writer.write_user(&payload, false).unwrap(), PTY_BUF_SIZE);
-        assert!(!slave_writer.can_write(false));
+        assert_eq!(
+            slave_writer.write_user(&payload, false).unwrap(),
+            PTY_BUF_SIZE
+        );
+        assert!(!slave_writer.can_write());
         assert!(matches!(
             slave_writer.write_user(b"b", false),
             Err(StarryError::WouldBlock)
         ));
 
+        // Matches Linux `n_tty_poll`: POLLOUT is ready as soon as 1 byte is free,
+        // even though ONLCR `\n` still waits for 2 bytes in `write_user`.
+        let mut one = [0u8; 1];
+        assert_eq!(reader.read(&mut one), 1);
+        assert!(slave_writer.can_write());
+        assert!(matches!(
+            slave_writer.write_user(b"\n", true),
+            Err(StarryError::WouldBlock)
+        ));
+
         let mut drained = [0u8; 64];
         assert_eq!(reader.read(&mut drained), 64);
-        assert!(slave_writer.can_write(false));
+        assert!(slave_writer.can_write());
         assert_eq!(slave_writer.write_user(b"bc", false).unwrap(), 2);
 
         // Master hangup makes slave writes (including empty writes) fail with EIO.
         master_closed.store(true, Ordering::Release);
-        assert!(slave_writer.can_write(false));
+        assert!(slave_writer.can_write());
         assert!(matches!(
             slave_writer.write_user(b"z", false),
             Err(StarryError::Io)

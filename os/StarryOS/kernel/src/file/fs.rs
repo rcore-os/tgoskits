@@ -371,7 +371,7 @@ impl File {
                 }),
             )
             .into_result()?
-        } else {
+        } else if self.device.is_some() || self.node_flags().contains(NodeFlags::STREAM) {
             inner.access(FileFlags::WRITE)?;
             let task = current_user_task();
             let nonblocking = self.nonblocking();
@@ -436,6 +436,13 @@ impl File {
                     None => Ok(total),
                 }
             }
+        } else {
+            let task = current_user_task();
+            block_on_user(
+                &task,
+                poll_io(self, IoEvents::OUT, self.nonblocking(), || Ok(write(src)?)),
+            )
+            .into_result()?
         };
         if let Ok(bytes) = result
             && bytes > 0
