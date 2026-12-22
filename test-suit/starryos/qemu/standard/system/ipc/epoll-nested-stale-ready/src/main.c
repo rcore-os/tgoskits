@@ -92,6 +92,7 @@ int main(void)
         CHECK((blocking.revents & POLLIN) != 0, "blocking poll(ep2) reports POLLIN");
     }
     waitpid(pid, NULL, 0);
+    CHECK_RET(read(p[0], &c, 1), 1, "drain the poll wakeup byte before the mode cases");
 
     /* Edge-triggered inner epoll: the nested edge is delivered once per write
      * and the outer wait must not repeat it while the file stays readable. */

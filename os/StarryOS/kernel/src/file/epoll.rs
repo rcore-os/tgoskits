@@ -562,6 +562,17 @@ impl EpollInterest {
         }
     }
 
+    /// Whether the thread that installed the current signalfd registration
+    /// still exists. A lease bound to an exited thread can never wake any
+    /// waiter, so a legal epoll waiter may replace it even while armed.
+    fn registration_owner_thread_is_live(&self) -> bool {
+        match *self.registration_thread.lock_irqsave() {
+            Some(thread) => matches!(thread.upgrade(), Ok(Some(_))),
+            // No task-bound lease exists.
+            None => true,
+        }
+    }
+
     fn replace_registration(&self, registration: Option<InterestRegistration>) {
         let previous = core::mem::replace(&mut *self.registration.lock_irqsave(), registration);
         if let Some(mut previous) = previous {
@@ -953,6 +964,7 @@ impl EpollInner {
             && interest.is_enabled()
             && interest.key.is_live()
             && interest.registration_is_armed()
+            && interest.registration_owner_thread_is_live()
         {
             return None;
         }
