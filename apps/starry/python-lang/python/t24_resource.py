@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""t39: resource module basics (Python3.12 stdlib, kernel-facing).
+"""t24: resource module basics (Python3.12 stdlib, kernel-facing).
 
 Covers getrlimit queries, soft-limit adjustment within the hard limit,
 getrusage for self and reaped children, and the rlimit constants. Kernel
@@ -134,20 +134,10 @@ def main():
     check_children_rusage()
 
     if FAILS:
-        print("T39: %d FAILED" % len(FAILS))
+        print("T24: %d FAILED" % len(FAILS))
         return 1
-    print("T39_OK")
+    print("T24_OK")
     return 0
-
-
-import unittest
-
-
-class _Register(unittest.TestCase):
-    """Adapts this file's checks to the suite's unittest runner."""
-
-    def test_checks(self):
-        self.assertEqual(main(), 0)
 
 
 if __name__ == "__main__":

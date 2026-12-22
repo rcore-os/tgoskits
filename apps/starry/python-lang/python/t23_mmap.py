@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""t38: mmap module basics (Python3.12 stdlib, kernel-facing).
+"""t23: mmap module basics (Python3.12 stdlib, kernel-facing).
 
 Covers anonymous mappings (write/read, slicing, seeking, find), file-backed
 read-only mappings, shared resizable mappings, memoryview export and
@@ -137,20 +137,10 @@ def main():
     check_sequential_churn()
 
     if FAILS:
-        print("T38: %d FAILED" % len(FAILS))
+        print("T23: %d FAILED" % len(FAILS))
         return 1
-    print("T38_OK")
+    print("T23_OK")
     return 0
-
-
-import unittest
-
-
-class _Register(unittest.TestCase):
-    """Adapts this file's checks to the suite's unittest runner."""
-
-    def test_checks(self):
-        self.assertEqual(main(), 0)
 
 
 if __name__ == "__main__":

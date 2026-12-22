@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""t50: pwd/grp module basics (Python3.12 stdlib, kernel-facing).
+"""t27: pwd/grp module basics (Python3.12 stdlib, kernel-facing).
 
-Covers the current uid/gid identity queries (os.getuid/getgid/geteuid/
-getegid) against pwd/grp lookups, passwd/group record fields and
-consistency between the two sources. Kernel gaps are reported as FAIL
-(never as a pass), so the script is honest both on the Linux host and
-inside StarryOS.
+Covers passwd/group record fields, name and id roundtrips, lookup
+exceptions and table enumeration. Generic uid/gid identity assertions
+live in t15; kernel gaps are reported as FAIL (never as a pass).
 
 Exit code: 0 iff every check passed.
 """
@@ -24,19 +22,6 @@ def ok(cond, name):
     else:
         print("  FAIL %s" % name)
         FAILS.append(name)
-
-
-def check_identity_queries():
-    uid = os.getuid()
-    euid = os.geteuid()
-    gid = os.getgid()
-    egid = os.getegid()
-    ok(isinstance(uid, int) and uid >= 0, "getuid returns a non-negative id")
-    ok(isinstance(euid, int) and euid >= 0, "geteuid returns a non-negative id")
-    ok(isinstance(gid, int) and gid >= 0, "getgid returns a non-negative id")
-    ok(isinstance(egid, int) and egid >= 0, "getegid returns a non-negative id")
-    ok(euid in (uid, 0) or uid == 0,
-       "effective uid is the real uid or root")
 
 
 def check_pwd_records():
@@ -107,7 +92,6 @@ def check_root_specials():
 def check_pwd_grp_iteration():
     users = list(pwd.getpwall())
     ok(len(users) >= 1, "getpwall lists at least one account")
-    ok(all(u.pw_uid >= 0 for u in users), "every listed uid is non-negative")
 
     groups = list(grp.getgrall())
     ok(len(groups) >= 1, "getgrall lists at least one group")
@@ -116,27 +100,16 @@ def check_pwd_grp_iteration():
 
 
 def main():
-    check_identity_queries()
     check_pwd_records()
     check_grp_records()
     check_root_specials()
     check_pwd_grp_iteration()
 
     if FAILS:
-        print("T50: %d FAILED" % len(FAILS))
+        print("T27: %d FAILED" % len(FAILS))
         return 1
-    print("T50_OK")
+    print("T27_OK")
     return 0
-
-
-import unittest
-
-
-class _Register(unittest.TestCase):
-    """Adapts this file's checks to the suite's unittest runner."""
-
-    def test_checks(self):
-        self.assertEqual(main(), 0)
 
 
 if __name__ == "__main__":

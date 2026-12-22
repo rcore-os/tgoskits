@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""t41: socket module basics (Python3.12 stdlib, kernel-facing).
+"""t26: socket module basics (Python3.12 stdlib, kernel-facing).
 
 Covers TCP loopback streams (bind/listen/connect/send/recv/shutdown),
 UDP datagrams, AF_UNIX socketpairs, SO_REUSEADDR get/set and receive
@@ -162,20 +162,10 @@ def main():
     check_recv_timeout()
 
     if FAILS:
-        print("T41: %d FAILED" % len(FAILS))
+        print("T26: %d FAILED" % len(FAILS))
         return 1
-    print("T41_OK")
+    print("T26_OK")
     return 0
-
-
-import unittest
-
-
-class _Register(unittest.TestCase):
-    """Adapts this file's checks to the suite's unittest runner."""
-
-    def test_checks(self):
-        self.assertEqual(main(), 0)
 
 
 if __name__ == "__main__":
