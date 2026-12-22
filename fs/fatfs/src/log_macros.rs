@@ -43,6 +43,10 @@ pub const MAX_LOG_LEVEL: LevelFilter = LevelFilter::Error;
 ))]
 pub const MAX_LOG_LEVEL: LevelFilter = LevelFilter::Off;
 
+/// Forwards a message to the logger if the FAT compile-time filter permits its level.
+///
+/// The optional `target:` argument overrides the module path. Formatting arguments
+/// are evaluated only if the message passes the level filter.
 #[macro_export]
 macro_rules! log {
     (target: $target:expr, $lvl:expr, $($arg:tt)+) => ({
@@ -59,6 +63,7 @@ macro_rules! log {
     })
 }
 
+/// Logs a FAT error when the crate's log level is at least `Error`.
 #[macro_export]
 macro_rules! error {
     (target: $target:expr, $($arg:tt)+) => (
@@ -69,6 +74,7 @@ macro_rules! error {
     )
 }
 
+/// Logs a FAT warning when the crate's log level is at least `Warn`.
 #[macro_export]
 macro_rules! warn {
     (target: $target:expr, $($arg:tt)+) => (
@@ -79,6 +85,7 @@ macro_rules! warn {
     )
 }
 
+/// Logs an informational FAT message when the crate's log level is at least `Info`.
 #[macro_export]
 macro_rules! info {
     (target: $target:expr, $($arg:tt)+) => (
@@ -89,6 +96,7 @@ macro_rules! info {
     )
 }
 
+/// Logs FAT diagnostics when the crate's log level is at least `Debug`.
 #[macro_export]
 macro_rules! debug {
     (target: $target:expr, $($arg:tt)+) => (
@@ -99,6 +107,7 @@ macro_rules! debug {
     )
 }
 
+/// Logs detailed FAT operations when the crate's `log_level_trace` feature is enabled.
 #[macro_export]
 macro_rules! trace {
     (target: $target:expr, $($arg:tt)+) => (

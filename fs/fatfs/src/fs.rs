@@ -343,7 +343,13 @@ pub struct FileSystem<IO: ReadWriteSeek, TP = DefaultTimeProvider, OCC = LossyOe
     current_status_flags: Cell<FsStatusFlags>,
 }
 
+/// Converts a storage handle into the I/O type used by [`FileSystem::new`].
+///
+/// Native FAT I/O handles pass through unchanged. With the `std` feature,
+/// standard I/O handles are wrapped in `StdIoWrapper`.
 pub trait IntoStorage<T: Read + Write + Seek> {
+    /// Returns the volume's storage with its cursor at the current position.
+    /// The caller must position the handle at the start of the volume before mounting.
     fn into_storage(self) -> T;
 }
 
@@ -474,6 +480,7 @@ impl<IO: Read + Write + Seek, TP, OCC> FileSystem<IO, TP, OCC> {
                 .sectors_from_clusters(cluster - RESERVED_FAT_ENTRIES)
     }
 
+    /// Returns the number of bytes in one allocation cluster on this volume.
     pub fn cluster_size(&self) -> u32 {
         self.bpb.cluster_size()
     }
@@ -921,7 +928,11 @@ impl<B, S: IoBase> Seek for DiskSlice<B, S> {
 /// Provides a custom implementation for a short name encoding/decoding.
 /// `OemCpConverter` is specified by the `oem_cp_converter` property in `FsOptions` struct.
 pub trait OemCpConverter: Debug {
+    /// Decodes one OEM byte from a short file name or volume label into a Unicode character.
     fn decode(&self, oem_char: u8) -> char;
+
+    /// Returns the single OEM byte for a character, or `None` if the code page
+    /// cannot represent it.
     fn encode(&self, uni_char: char) -> Option<u8>;
 }
 
@@ -932,6 +943,7 @@ pub struct LossyOemCpConverter {
 }
 
 impl LossyOemCpConverter {
+    /// Creates a converter that preserves ASCII and decodes other bytes as U+FFFD.
     #[must_use]
     pub fn new() -> Self {
         Self { _dummy: () }

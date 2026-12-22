@@ -129,13 +129,14 @@ impl Time {
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[non_exhaustive]
 pub struct DateTime {
-    /// A date part
+    /// Calendar date of the timestamp.
     pub date: Date,
-    // A time part
+    /// Time of day with no time zone information.
     pub time: Time,
 }
 
 impl DateTime {
+    /// Combines a date and time without rounding to the on-disk timestamp precision.
     #[must_use]
     pub fn new(date: Date, time: Time) -> Self {
         Self { date, time }
@@ -209,7 +210,10 @@ impl From<chrono::NaiveDateTime> for DateTime {
 /// Provides a custom implementation for a time resolution used when updating directory entry time fields.
 /// `TimeProvider` is specified by the `time_provider` property in `FsOptions` struct.
 pub trait TimeProvider: Debug {
+    /// Returns the date recorded on reads when access-date updates are enabled.
     fn get_current_date(&self) -> Date;
+
+    /// Returns the date and time used for creation and last-modification timestamps.
     fn get_current_date_time(&self) -> DateTime;
 }
 
@@ -222,6 +226,7 @@ pub struct ChronoTimeProvider {
 
 #[cfg(feature = "chrono")]
 impl ChronoTimeProvider {
+    /// Creates a provider that reads the system's local clock on each request.
     #[must_use]
     pub fn new() -> Self {
         Self { _dummy: () }
@@ -239,13 +244,14 @@ impl TimeProvider for ChronoTimeProvider {
     }
 }
 
-/// `TimeProvider` implementation that always returns DOS minimal date-time (1980-01-01 00:00:00).
+/// A time provider that writes zeroes to FAT date and time fields when no clock is available.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NullTimeProvider {
     _dummy: (),
 }
 
 impl NullTimeProvider {
+    /// Creates a provider that returns the decoded values of zeroed FAT timestamps.
     #[must_use]
     pub fn new() -> Self {
         Self { _dummy: () }
@@ -267,6 +273,7 @@ impl TimeProvider for NullTimeProvider {
 /// Defined as `ChronoTimeProvider` if `chrono` feature is enabled. Otherwise defined as `NullTimeProvider`.
 #[cfg(feature = "chrono")]
 pub type DefaultTimeProvider = ChronoTimeProvider;
+/// Uses zeroed FAT timestamps by default when the `chrono` feature is disabled.
 #[cfg(not(feature = "chrono"))]
 pub type DefaultTimeProvider = NullTimeProvider;
 

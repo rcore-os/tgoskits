@@ -87,8 +87,17 @@ impl<T: std::error::Error + 'static> std::error::Error for Error<T> {
 ///
 /// Implementations for `std::io::Error` and `()` are provided by this crate.
 pub trait IoError: core::fmt::Debug {
+    /// Returns `true` if the operation was interrupted and can safely be retried.
+    ///
+    /// `read_exact` and `write_all` retry the same unprocessed bytes on interruption.
     fn is_interrupted(&self) -> bool;
+
+    /// Creates the error returned by `read_exact` when a read yields zero bytes
+    /// before the destination buffer is full.
     fn new_unexpected_eof_error() -> Self;
+
+    /// Creates the error returned by `write_all` when a write accepts zero bytes
+    /// while input remains.
     fn new_write_zero_error() -> Self;
 }
 

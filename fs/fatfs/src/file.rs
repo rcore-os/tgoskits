@@ -33,7 +33,9 @@ pub struct File<'a, IO: ReadWriteSeek, TP, OCC> {
 /// are in bytes.
 #[derive(Clone, Debug)]
 pub struct Extent {
+    /// Byte offset of the first data byte from the start of the FAT volume.
     pub offset: u64,
+    /// Number of file bytes in this extent, excluding unused space in the last cluster.
     pub size: u32,
 }
 
@@ -201,6 +203,7 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
         }
     }
 
+    /// Returns the file length in bytes, or `None` for a directory.
     pub fn size(&self) -> Option<u32> {
         match self.entry {
             Some(ref e) => e.inner().size(),

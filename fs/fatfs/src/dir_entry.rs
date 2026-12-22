@@ -20,15 +20,22 @@ use crate::{
 };
 
 bitflags! {
-    /// A FAT file attributes.
+    /// Attribute bits stored in a FAT directory entry.
     #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
     pub struct FileAttributes: u8 {
+        /// Marks the file as read-only.
         const READ_ONLY  = 0x01;
+        /// Marks the entry as hidden for directory listing tools.
         const HIDDEN     = 0x02;
+        /// Identifies a file used by the operating system.
         const SYSTEM     = 0x04;
+        /// Identifies a volume label when set on a short directory entry.
         const VOLUME_ID  = 0x08;
+        /// Identifies a subdirectory.
         const DIRECTORY  = 0x10;
+        /// Marks a file for backup after creation or modification.
         const ARCHIVE    = 0x20;
+        /// Attribute combination identifying a long file name fragment.
         const LFN        = Self::READ_ONLY.bits() | Self::HIDDEN.bits()
                          | Self::SYSTEM.bits() | Self::VOLUME_ID.bits();
     }
@@ -726,6 +733,8 @@ impl<'a, IO: ReadWriteSeek, TP, OCC: OemCpConverter> DirEntry<'a, IO, TP, OCC> {
         }
     }
 
+    /// Returns whether `name` matches the short name or, with `lfn` enabled, the long name.
+    /// Comparison ignores ASCII case and uses Unicode case conversion with the `unicode` feature.
     pub fn eq_name(&self, name: &str) -> bool {
         #[cfg(feature = "lfn")]
         {
