@@ -1945,9 +1945,6 @@ int main(void)
                 check("nonblock_partial_vmin3_returns_queued",
                       ret == 2 && buf[0] == 0x61 && buf[1] == 0x62,
                       detail);
-                report("nonblock_partial_vmin3_returns_queued",
-                       ret == 2 && buf[0] == 0x61 && buf[1] == 0x62,
-                       ret, 0, ms, detail);
             }
         }
     }
