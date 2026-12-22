@@ -2,10 +2,14 @@
 
 use std::{sync::Arc, vec::Vec};
 
-use axdevice::{DeviceLifecycle, HostDmaCapability, HostMappingOwner};
+use axdevice::{DeviceLifecycle, HostDmaCapability};
 
 use super::Owner;
-use crate::{AxVmError, AxVmResult, guest_memory::CommittedMappings, vm::HostDmaBlocker};
+use crate::{
+    AxVmError, AxVmResult,
+    guest_memory::{BoundHostMappingOwner, CommittedMappings},
+    vm::HostDmaBlocker,
+};
 
 #[derive(Default)]
 pub(super) struct HostDmaOwners {
@@ -30,7 +34,7 @@ impl HostDmaOwners {
         owners
     }
 
-    fn include_window(&mut self, window: HostDmaBlocker, owners: &[HostMappingOwner]) {
+    fn include_window(&mut self, window: HostDmaBlocker, owners: &[BoundHostMappingOwner]) {
         if owners.is_empty() {
             self.unknown.get_or_insert(window);
         }
@@ -194,11 +198,15 @@ impl Owner {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use axdevice::{
         DeviceGraphBuilder, DeviceManagerError, DeviceManagerResult, DeviceNodeId, DeviceNodeSpec,
-        DeviceRequirements, HostPassthroughMapping, ResourcePools,
+        DeviceRequirements, HostDmaBinding, HostDmaEvidence, HostMappingOwner,
+        HostPassthroughMapping, ResourcePools,
     };
 
     use super::*;
@@ -207,6 +215,40 @@ mod tests {
     struct PhysicalStop {
         expected_success: bool,
         calls: AtomicUsize,
+    }
+
+    struct PhysicalStopBinder {
+        expected_success: bool,
+        binds: AtomicUsize,
+        owners: Mutex<Vec<Arc<PhysicalStop>>>,
+    }
+
+    impl PhysicalStopBinder {
+        fn new(expected_success: bool) -> Arc<Self> {
+            Arc::new(Self {
+                expected_success,
+                binds: AtomicUsize::new(0),
+                owners: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn bound_owner(&self) -> Arc<PhysicalStop> {
+            self.owners.lock().unwrap()[0].clone()
+        }
+    }
+
+    // SAFETY: each bind returns a new controlled stop result that owns
+    // neither a host mapping nor physical DMA; this unit test prepares one run.
+    unsafe impl HostDmaBinding for PhysicalStopBinder {
+        fn bind(&self) -> HostDmaCapability {
+            self.binds.fetch_add(1, Ordering::AcqRel);
+            let owner = Arc::new(PhysicalStop {
+                expected_success: self.expected_success,
+                calls: AtomicUsize::new(0),
+            });
+            self.owners.lock().unwrap().push(owner.clone());
+            HostDmaCapability::Managed(owner)
+        }
     }
 
     impl DeviceLifecycle for PhysicalStop {
@@ -235,7 +277,7 @@ mod tests {
         }
     }
 
-    fn snapshot(assignments: &[(u64, HostDmaCapability)], active: bool) -> CommittedMappings {
+    fn snapshot(assignments: &[(u64, HostDmaEvidence)], active: bool) -> CommittedMappings {
         let mut builder = DeviceGraphBuilder::new();
         for (index, (base, capability)) in assignments.iter().enumerate() {
             // Adjacent sub-page declarations round into a shared leaf;
@@ -246,7 +288,7 @@ mod tests {
             // simulated callbacks; it never maps hardware or starts DMA.
             let node = unsafe {
                 let owner = HostMappingOwner::unmanaged(name.clone(), mapping)
-                    .with_dma_capability(capability.clone());
+                    .with_dma_evidence(capability.clone());
                 DeviceNodeSpec::host_passthrough(
                     DeviceNodeId::new(name).unwrap(),
                     DeviceRequirements::new(),
@@ -272,9 +314,9 @@ mod tests {
 
     #[test]
     fn cpu_window_does_not_mask_unknown_in_a_page_rounded_pending_root() {
-        let cpu = (0x1080, HostDmaCapability::NoGuestDma);
+        let cpu = (0x1080, HostDmaEvidence::NoGuestDma);
         let committed = snapshot(core::slice::from_ref(&cpu), true);
-        let mut pending = snapshot(&[cpu, (0x1100, HostDmaCapability::Unmanaged)], false);
+        let mut pending = snapshot(&[cpu, (0x1100, HostDmaEvidence::Unmanaged)], false);
         assert!(
             HostDmaOwners::with_snapshots(&committed, Some(&pending))
                 .revoke_blocker()
@@ -295,17 +337,16 @@ mod tests {
     #[test]
     fn managed_owner_must_confirm_terminal_stop_once_across_windows_and_roots() {
         for expected_success in [true, false] {
-            let owner = Arc::new(PhysicalStop {
-                expected_success,
-                calls: AtomicUsize::new(0),
-            });
+            let binder = PhysicalStopBinder::new(expected_success);
             let committed = snapshot(
                 &[
-                    (0x1000, HostDmaCapability::Managed(owner.clone())),
-                    (0x3000, HostDmaCapability::Managed(owner.clone())),
+                    (0x1000, HostDmaEvidence::Managed(binder.clone())),
+                    (0x3000, HostDmaEvidence::Managed(binder.clone())),
                 ],
                 true,
             );
+            assert_eq!(binder.binds.load(Ordering::Acquire), 1);
+            let owner = binder.bound_owner();
             let pending = committed.with_revision(MemoryRevision {
                 sequence: 2,
                 ..committed.revision()

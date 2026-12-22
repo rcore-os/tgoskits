@@ -8,7 +8,7 @@ mod resolved;
 pub use builder::{DeclaredDeviceGraph, DeviceGraphBuilder};
 pub use error::DeviceGraphError;
 pub use node::{
-    DeviceFirmwareBinding, DeviceNodeId, DeviceNodeKind, DeviceNodeSpec, HostDmaCapability,
-    HostMappingOwner, HostPassthroughMapping,
+    DeviceFirmwareBinding, DeviceNodeId, DeviceNodeKind, DeviceNodeSpec, HostDmaBinding,
+    HostDmaCapability, HostDmaEvidence, HostMappingOwner, HostPassthroughMapping,
 };
 pub use resolved::{ResolvedDeviceGraph, ResolvedDeviceNode};

@@ -9,7 +9,8 @@ use std::{
 
 use axaddrspace::LinearMapping;
 use axdevice::{
-    DeviceNodeId, DirectMapping, HostMappingOwner, IvshmemDirectPlan, ResolvedDeviceGraph,
+    DeviceNodeId, DirectMapping, HostDmaBinding, HostDmaCapability, HostDmaEvidence,
+    IvshmemDirectPlan, ResolvedDeviceGraph,
 };
 use axdevice_base::{DeviceError, DeviceResult, GuestMemoryAccess};
 use axvm_types::{GuestPhysAddr, GuestRamAccess, HostPhysAddr, HostVirtAddr, MappingFlags};
@@ -385,6 +386,49 @@ fn spans_overlap(left: &core::ops::Range<usize>, right: &core::ops::Range<usize>
     left.start < right.end && right.start < left.end
 }
 
+/// A planned host assignment bound to the current execution generation.
+pub(crate) struct BoundHostMappingOwner {
+    name: Arc<str>,
+    dma: HostDmaCapability,
+}
+
+impl BoundHostMappingOwner {
+    /// Returns the device or raw assignment identity used in diagnostics.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns this assignment's physical DMA retirement capability for the run.
+    pub(crate) const fn dma(&self) -> &HostDmaCapability {
+        &self.dma
+    }
+}
+
+/// Binds one assignment's evidence once per prepared generation.
+///
+/// Every range of an assignment resolves through the same binding source, so
+/// the shared cache keeps one bound handle for all of its exposed windows.
+fn bind_host_dma(
+    bindings: &mut Vec<(Arc<dyn HostDmaBinding>, HostDmaCapability)>,
+    evidence: &HostDmaEvidence,
+) -> HostDmaCapability {
+    match evidence {
+        HostDmaEvidence::NoGuestDma => HostDmaCapability::NoGuestDma,
+        HostDmaEvidence::Unmanaged => HostDmaCapability::Unmanaged,
+        HostDmaEvidence::Managed(binding) => {
+            if let Some((_, capability)) = bindings
+                .iter()
+                .find(|(known, _)| Arc::ptr_eq(known, binding))
+            {
+                return capability.clone();
+            }
+            let capability = binding.bind();
+            bindings.push((binding.clone(), capability.clone()));
+            capability
+        }
+    }
+}
+
 /// The committed mappings of one run, sorted by guest address and bound to the
 /// exact revision they describe.
 ///
@@ -408,7 +452,7 @@ pub(crate) struct CommittedMappings {
 
 struct HostWindow {
     mapping: VmStage2Mapping,
-    owners: Vec<HostMappingOwner>,
+    owners: Vec<BoundHostMappingOwner>,
 }
 
 impl CommittedMappings {
@@ -488,6 +532,9 @@ impl CommittedMappings {
         platform_mapping: Option<LinearMapping>,
     ) -> Self {
         self.apertures = Arc::from(apertures);
+        // The frozen device plan outlives one generation, so every prepared
+        // run binds its managed assignments again here.
+        let mut bindings: Vec<(Arc<dyn HostDmaBinding>, HostDmaCapability)> = Vec::new();
         self.host_windows = host_windows
             .iter()
             .map(|&mapping| {
@@ -501,6 +548,10 @@ impl CommittedMappings {
                     .flat_map(ResolvedDeviceGraph::nodes)
                     .flat_map(|node| node.host_mapping_owners())
                     .filter_map(|owner| owner.clipped(start..end))
+                    .map(|owner| BoundHostMappingOwner {
+                        name: Arc::from(owner.name()),
+                        dma: bind_host_dma(&mut bindings, owner.evidence()),
+                    })
                     .collect();
                 HostWindow { mapping, owners }
             })
@@ -575,7 +626,7 @@ impl CommittedMappings {
 
     pub(crate) fn active_host_windows(
         &self,
-    ) -> impl Iterator<Item = (HostDmaBlocker, &[HostMappingOwner])> {
+    ) -> impl Iterator<Item = (HostDmaBlocker, &[BoundHostMappingOwner])> {
         self.host_windows
             .iter()
             .filter(|_| self.host_windows_active)

@@ -119,7 +119,7 @@ impl HostPassthroughMapping {
     }
 }
 
-/// Physical DMA retirement capability of an assigned host device.
+/// Physical DMA retirement capability bound for one execution generation.
 #[derive(Clone, Default)]
 pub enum HostDmaCapability {
     /// The complete exposure cannot initiate DMA to guest backing.
@@ -131,12 +131,42 @@ pub enum HostDmaCapability {
     Unmanaged,
 }
 
+/// Per-run source of a managed host assignment's DMA retirement handle.
+///
+/// A frozen device plan outlives one execution generation, so it stores this
+/// binding source instead of a terminal capability handle.
+///
+/// # Safety
+///
+/// Every [`bind`](Self::bind) call must return a capability whose handle owns
+/// this physical device and its DMA for exactly one execution generation,
+/// confirms suspend and terminal stop synchronously, stays exclusive to that
+/// run and is shared by every range of the assignment. A handle that reached
+/// a terminal stop must never be returned again. A later run needs a fresh
+/// binding, and the handle must not be registered again as a modeled producer.
+pub unsafe trait HostDmaBinding: Send + Sync {
+    /// Binds this assignment for one execution generation.
+    fn bind(&self) -> HostDmaCapability;
+}
+
+/// DMA retirement evidence declared by a planned host assignment.
+#[derive(Clone, Default)]
+pub enum HostDmaEvidence {
+    /// The complete exposure cannot initiate DMA to guest backing.
+    NoGuestDma,
+    /// The physical owner supplies a fresh binding for every generation.
+    Managed(Arc<dyn HostDmaBinding>),
+    /// There is no usable physical DMA retirement proof.
+    #[default]
+    Unmanaged,
+}
+
 /// An original assignment's ownership of a span within a normalized host mapping.
 #[derive(Clone)]
 pub struct HostMappingOwner {
     name: Arc<str>,
     guest_range: Range<u64>,
-    dma: HostDmaCapability,
+    evidence: HostDmaEvidence,
 }
 
 impl HostMappingOwner {
@@ -145,22 +175,22 @@ impl HostMappingOwner {
         Self {
             name: name.into(),
             guest_range: mapping.guest_base()..mapping.guest_base() + mapping.length(),
-            dma: HostDmaCapability::Unmanaged,
+            evidence: HostDmaEvidence::Unmanaged,
         }
     }
 
-    /// Binds platform evidence to this assignment.
+    /// Attaches platform evidence to this assignment.
     ///
     /// # Safety
     ///
     /// The caller must verify the complete guest exposure, including bytes
     /// reached by page rounding, aliases and associated firmware calls. For
-    /// `Managed`, the handle must own this physical device and its DMA,
-    /// confirm suspend/stop synchronously, and remain exclusive to this run.
-    /// All ranges of that owner must use the same handle. Do not register that
-    /// handle again as a modeled producer. A later run needs a fresh binding.
-    pub unsafe fn with_dma_capability(mut self, capability: HostDmaCapability) -> Self {
-        self.dma = capability;
+    /// `Managed`, the binding must supply the exclusive single-run handle for
+    /// every execution generation, keep every range of this owner on that
+    /// handle, and never reuse a terminally stopped handle or register it
+    /// again as a modeled producer.
+    pub unsafe fn with_dma_evidence(mut self, evidence: HostDmaEvidence) -> Self {
+        self.evidence = evidence;
         self
     }
 
@@ -174,9 +204,9 @@ impl HostMappingOwner {
         &self.guest_range
     }
 
-    /// Returns this assignment's physical DMA retirement capability.
-    pub const fn dma(&self) -> &HostDmaCapability {
-        &self.dma
+    /// Returns this assignment's declared physical DMA retirement evidence.
+    pub const fn evidence(&self) -> &HostDmaEvidence {
+        &self.evidence
     }
 
     /// Carries only the part of this assignment surviving a layout cut.

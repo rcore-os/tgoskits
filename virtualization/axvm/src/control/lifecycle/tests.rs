@@ -27,29 +27,119 @@ static FAIL_BEFORE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static FAILED_SIGNALS: Mutex<Option<Weak<RunSignals>>> = Mutex::new(None);
 const MANAGED_VM: usize = 105;
 const MIXED_VM: usize = 106;
+const TWO_GENERATION_VM: usize = 107;
 
+#[derive(Clone)]
 struct ManagedFixture {
-    owners: [Arc<ControlledStop>; 2],
+    pending: Arc<ControlledOwner>,
+    completed: Arc<ControlledOwner>,
     unknown: bool,
     mapping_base: u64,
 }
 
+impl ManagedFixture {
+    fn events(&self) -> Vec<String> {
+        self.pending.state.events.lock().unwrap().clone()
+    }
+}
+
 static MANAGED_FIXTURE: Mutex<Option<ManagedFixture>> = Mutex::new(None);
+
+fn install_fixture(pending_ready: bool, unknown: bool, mapping_base: u64) -> Arc<ManagedFixture> {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let fixture = Arc::new(ManagedFixture {
+        pending: ControlledOwner::new("pending", pending_ready, events.clone()),
+        completed: ControlledOwner::new("completed", true, events.clone()),
+        unknown,
+        mapping_base,
+    });
+    *MANAGED_FIXTURE.lock().unwrap() = Some(fixture.as_ref().clone());
+    fixture
+}
+
+/// Shared controls and observations for one logical host assignment.
+struct OwnerState {
+    name: &'static str,
+    ready: AtomicBool,
+    events: Arc<Mutex<Vec<String>>>,
+    handles: Mutex<Vec<Arc<ControlledStop>>>,
+}
+
+/// A per-generation binding source for one controlled host assignment.
+#[derive(Clone)]
+struct ControlledOwner {
+    state: Arc<OwnerState>,
+}
+
+impl ControlledOwner {
+    fn new(name: &'static str, ready: bool, events: Arc<Mutex<Vec<String>>>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Arc::new(OwnerState {
+                name,
+                ready: AtomicBool::new(ready),
+                events,
+                handles: Mutex::new(Vec::new()),
+            }),
+        })
+    }
+
+    fn set_ready(&self, ready: bool) {
+        self.state.ready.store(ready, Ordering::Release);
+    }
+
+    fn binds(&self) -> usize {
+        self.state.handles.lock().unwrap().len()
+    }
+
+    fn handle(&self, generation: usize) -> Arc<ControlledStop> {
+        self.state.handles.lock().unwrap()[generation].clone()
+    }
+
+    fn current(&self) -> Arc<ControlledStop> {
+        self.state
+            .handles
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("owner was bound")
+    }
+}
+
+// SAFETY: each bind returns a fresh controlled stop result that owns neither
+// the host mapping nor physical DMA; every call allocates a new handle so a
+// terminal handle is never returned again.
+unsafe impl axdevice::HostDmaBinding for ControlledOwner {
+    fn bind(&self) -> axdevice::HostDmaCapability {
+        let mut handles = self.state.handles.lock().unwrap();
+        let index = handles.len();
+        let handle = Arc::new(ControlledStop {
+            state: self.state.clone(),
+            index,
+            stopped: AtomicBool::new(false),
+            stop_calls: AtomicUsize::new(0),
+        });
+        self.state
+            .events
+            .lock()
+            .unwrap()
+            .push(format!("bind {}#{index}", self.state.name));
+        handles.push(handle.clone());
+        axdevice::HostDmaCapability::Managed(handle)
+    }
+}
 
 /// A controlled device result, not a DMA engine or a guest-visible workload.
 struct ControlledStop {
-    ready: AtomicBool,
+    state: Arc<OwnerState>,
+    index: usize,
     stopped: AtomicBool,
     stop_calls: AtomicUsize,
 }
 
 impl ControlledStop {
-    fn new(ready: bool) -> Arc<Self> {
-        Arc::new(Self {
-            ready: AtomicBool::new(ready),
-            stopped: AtomicBool::new(false),
-            stop_calls: AtomicUsize::new(0),
-        })
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 
     fn stop_calls(&self) -> usize {
@@ -72,7 +162,12 @@ impl axdevice::DeviceLifecycle for ControlledStop {
 
     fn stop(&self) -> axdevice::DeviceManagerResult {
         self.stop_calls.fetch_add(1, Ordering::AcqRel);
-        if !self.ready.load(Ordering::Acquire) {
+        self.state
+            .events
+            .lock()
+            .unwrap()
+            .push(format!("stop {}#{}", self.state.name, self.index));
+        if !self.state.ready.load(Ordering::Acquire) {
             return Err(axdevice::DeviceManagerError::InvalidState {
                 operation: "test managed stop",
                 detail: "stop not confirmed yet".into(),
@@ -92,35 +187,38 @@ fn managed_node(
     _context: &crate::DeviceInstantiationContext,
 ) -> Result<axdevice::DeviceNodeSpec, crate::ConfiguredDeviceError> {
     use axdevice::{
-        DeviceNodeSpec, DeviceRequirements, HostDmaCapability, HostMappingOwner,
+        DeviceNodeSpec, DeviceRequirements, HostDmaEvidence, HostMappingOwner,
         HostPassthroughMapping, ResourceRequest, ResourceSlot,
     };
 
-    let (owners, unknown, mapping_base) = {
+    let (pending, completed, unknown, mapping_base) = {
         let fixture = MANAGED_FIXTURE.lock().unwrap();
         let fixture = fixture.as_ref().expect("managed fixture");
         (
-            fixture.owners.clone(),
+            fixture.pending.clone(),
+            fixture.completed.clone(),
             fixture.unknown,
             fixture.mapping_base,
         )
     };
+    let pending: Arc<dyn axdevice::HostDmaBinding> = pending;
+    let completed: Arc<dyn axdevice::HostDmaBinding> = completed;
     // An unused virtio-mmio slot in the existing QEMU fixture. The guest never
-    // accesses this page and the controlled owners never issue physical DMA.
+    // accesses this page and the controlled bindings never issue physical DMA.
     let mapping = HostPassthroughMapping::new(mapping_base, mapping_base, 0x1000).unwrap();
-    let mut assignments: Vec<_> = owners
-        .into_iter()
-        .enumerate()
-        .map(|(index, owner)| {
-            // SAFETY: this fixture exclusively reserves the QEMU slot above
-            // for this node, and each handle is a controlled stop result that
-            // owns neither the host mapping nor physical DMA.
-            unsafe {
-                HostMappingOwner::unmanaged(format!("controlled-{index}"), mapping)
-                    .with_dma_capability(HostDmaCapability::Managed(owner))
-            }
-        })
-        .collect();
+    let mut assignments = vec![
+        // SAFETY: this fixture exclusively reserves the QEMU slot above for
+        // this node, and each binding returns a fresh controlled stop result
+        // that owns neither the host mapping nor physical DMA.
+        unsafe {
+            HostMappingOwner::unmanaged("controlled-pending", mapping)
+                .with_dma_evidence(HostDmaEvidence::Managed(pending))
+        },
+        unsafe {
+            HostMappingOwner::unmanaged("controlled-completed", mapping)
+                .with_dma_evidence(HostDmaEvidence::Managed(completed))
+        },
+    ];
     if unknown {
         assignments.push(HostMappingOwner::unmanaged("controlled-unknown", mapping));
     }
@@ -133,7 +231,7 @@ fn managed_node(
         )
         .unwrap();
     // SAFETY: this fixture exclusively reserves the unused QEMU slot above.
-    // Both owners are controlled stop results with no physical DMA activity.
+    // Both bindings return controlled stop results with no physical DMA activity.
     Ok(unsafe {
         DeviceNodeSpec::host_passthrough(id, requirements).with_host_mapping(mapping, assignments)
     })
@@ -246,7 +344,7 @@ fn create_plan(id: usize, cpus: usize, mmio_page: Option<usize>) -> VmCreatePlan
     .unwrap();
     let mut catalog = crate::ConfiguredDeviceCatalog::new();
     crate::machine::register_devices(&mut catalog).unwrap();
-    let virtual_device_requests = if id == MANAGED_VM || id == MIXED_VM {
+    let virtual_device_requests = if matches!(id, MANAGED_VM | MIXED_VM | TWO_GENERATION_VM) {
         catalog
             .register(
                 "lifecycle-tests",
@@ -313,6 +411,17 @@ fn create(id: usize, cpus: usize, mmio_page: usize) -> (VmManager, VmHandle) {
     (manager, vm)
 }
 
+fn create_managed(id: usize) -> (VmManager, VmHandle) {
+    let manager = VmManager::new().unwrap();
+    let vm = manager
+        .create(create_plan(id, 1, None))
+        .unwrap()
+        .wait()
+        .unwrap();
+    *MANAGED_FIXTURE.lock().unwrap() = None;
+    (manager, vm)
+}
+
 fn add_dynamic_grant(vm: &VmHandle, run: RunId) -> GuestRange {
     let range = GuestRange::new(0x5000_0000.into(), 0x1000).unwrap();
     let revision = MemoryRevision { run, sequence: 1 };
@@ -359,21 +468,13 @@ mod cases {
     #[axtest::axtest]
     fn managed_stop_retains_backing_until_management_retry_confirms_all_owners() {
         for destroy_retry in [false, true] {
-            let pending = ControlledStop::new(false);
-            let completed = ControlledStop::new(true);
-            *MANAGED_FIXTURE.lock().unwrap() = Some(ManagedFixture {
-                owners: [pending.clone(), completed.clone()],
-                unknown: false,
-                mapping_base: 0x0a00_5000,
-            });
-            let manager = VmManager::new().unwrap();
-            let vm = manager
-                .create(create_plan(MANAGED_VM, 1, None))
-                .unwrap()
-                .wait()
-                .unwrap();
-            *MANAGED_FIXTURE.lock().unwrap() = None;
+            let fixture = install_fixture(false, false, 0x0a00_5000);
+            let (manager, vm) = create_managed(MANAGED_VM);
             let run = vm.start().unwrap().wait().unwrap();
+            let pending = fixture.pending.current();
+            let completed = fixture.completed.current();
+            assert_eq!(fixture.pending.binds(), 1);
+            assert_eq!(fixture.completed.binds(), 1);
             let grant = add_dynamic_grant(&vm, run);
             let memory = vm.guest_memory(run).unwrap();
             memory.write_bytes(grant.start(), &[0x5a]).unwrap();
@@ -385,8 +486,8 @@ mod cases {
             assert_eq!(retained.state, VmStatus::Stopped);
             assert_eq!(retained.run, Some(run));
             assert_retained(&before, &retained);
-            assert!(!pending.stopped.load(Ordering::Acquire));
-            assert!(completed.stopped.load(Ordering::Acquire));
+            assert!(!pending.stopped());
+            assert!(completed.stopped());
             assert_eq!(pending.stop_calls(), 1);
             assert_eq!(completed.stop_calls(), 1);
 
@@ -400,7 +501,7 @@ mod cases {
             assert_eq!(completed.stop_calls(), 1);
             assert!(vm.start().unwrap().wait().is_err());
 
-            pending.ready.store(true, Ordering::Release);
+            fixture.pending.set_ready(true);
             if destroy_retry {
                 vm.destroy().unwrap().wait().unwrap();
             } else {
@@ -413,9 +514,11 @@ mod cases {
             assert!(released.memory.nested_page_table_root.is_none());
             assert!(released.memory.total_bytes < before.memory.total_bytes);
             assert!(memory.read_bytes(grant.start(), &mut [0]).is_err());
-            assert!(pending.stopped.load(Ordering::Acquire));
+            assert!(pending.stopped());
             assert_eq!(pending.stop_calls(), 3);
             assert_eq!(completed.stop_calls(), 1);
+            assert_eq!(fixture.pending.binds(), 1);
+            assert_eq!(fixture.completed.binds(), 1);
             manager.shutdown().unwrap();
         }
     }
@@ -609,21 +712,13 @@ mod cases {
 
     #[axtest::axtest]
     fn unknown_owner_blocks_release_but_management_retry_confirms_managed_owners() {
-        let pending = ControlledStop::new(false);
-        let completed = ControlledStop::new(true);
-        *MANAGED_FIXTURE.lock().unwrap() = Some(ManagedFixture {
-            owners: [pending.clone(), completed.clone()],
-            unknown: true,
-            mapping_base: 0x0a00_6000,
-        });
-        let manager = VmManager::new().unwrap();
-        let vm = manager
-            .create(create_plan(MIXED_VM, 1, None))
-            .unwrap()
-            .wait()
-            .unwrap();
-        *MANAGED_FIXTURE.lock().unwrap() = None;
+        let fixture = install_fixture(false, true, 0x0a00_6000);
+        let (manager, vm) = create_managed(MIXED_VM);
         let run = vm.start().unwrap().wait().unwrap();
+        let pending = fixture.pending.current();
+        let completed = fixture.completed.current();
+        assert_eq!(fixture.pending.binds(), 1);
+        assert_eq!(fixture.completed.binds(), 1);
         let memory = vm.guest_memory(run).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -682,8 +777,8 @@ mod cases {
         assert_retained(&before, &retained);
         assert_eq!(pending.stop_calls(), 1);
         assert_eq!(completed.stop_calls(), 1);
-        assert!(completed.stopped.load(Ordering::Acquire));
-        assert!(!pending.stopped.load(Ordering::Acquire));
+        assert!(completed.stopped());
+        assert!(!pending.stopped());
 
         // Management teardown retries the unconfirmed managed owner even while
         // the unknown assignment keeps every release path closed.
@@ -701,13 +796,13 @@ mod cases {
 
         // After the managed owner confirms, the unknown assignment alone keeps
         // backing, root and run alive; no later generation or destroy commits.
-        pending.ready.store(true, Ordering::Release);
+        fixture.pending.set_ready(true);
         assert!(vm.stop(StopReason::Clean).unwrap().wait().is_err());
         let blocked = vm.snapshot();
         assert_eq!(blocked.state, VmStatus::Stopped);
         assert_eq!(blocked.run, Some(run));
         assert_retained(&before, &blocked);
-        assert!(pending.stopped.load(Ordering::Acquire));
+        assert!(pending.stopped());
         assert_eq!(pending.stop_calls(), 3);
         assert_eq!(completed.stop_calls(), 1);
         assert!(
@@ -730,5 +825,66 @@ mod cases {
         assert_eq!(pending.stop_calls(), 3);
         assert_eq!(completed.stop_calls(), 1);
         std::mem::forget(manager);
+    }
+
+    #[axtest::axtest]
+    fn managed_bindings_are_renewed_for_each_run_generation() {
+        let fixture = install_fixture(true, false, 0x0a00_7000);
+        let (manager, vm) = create_managed(TWO_GENERATION_VM);
+        let first = vm.start().unwrap().wait().unwrap();
+        vm.stop(StopReason::Clean).unwrap().wait().unwrap();
+        let first_stop = vm.snapshot();
+        assert_eq!(first_stop.run_retirement, Some(RunRetirement::Released));
+        assert!(first_stop.memory.nested_page_table_root.is_none());
+        let first_pending = fixture.pending.handle(0);
+        let first_completed = fixture.completed.handle(0);
+        assert!(first_pending.stopped());
+        assert!(first_completed.stopped());
+        assert_eq!(first_pending.stop_calls(), 1);
+        assert_eq!(first_completed.stop_calls(), 1);
+        assert_eq!(fixture.pending.binds(), 1);
+        assert_eq!(fixture.completed.binds(), 1);
+
+        let second = vm.start().unwrap().wait().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fixture.pending.binds(), 2);
+        assert_eq!(fixture.completed.binds(), 2);
+        let second_pending = fixture.pending.handle(1);
+        let second_completed = fixture.completed.handle(1);
+        assert!(!Arc::ptr_eq(&first_pending, &second_pending));
+        assert!(!Arc::ptr_eq(&first_completed, &second_completed));
+        assert!(!second_pending.stopped());
+        assert!(!second_completed.stopped());
+        assert_eq!(first_pending.stop_calls(), 1);
+        assert_eq!(first_completed.stop_calls(), 1);
+
+        vm.stop(StopReason::Clean).unwrap().wait().unwrap();
+        let second_stop = vm.snapshot();
+        assert_eq!(second_stop.run_retirement, Some(RunRetirement::Released));
+        assert!(second_stop.memory.nested_page_table_root.is_none());
+        assert!(second_pending.stopped());
+        assert!(second_completed.stopped());
+        assert_eq!(second_pending.stop_calls(), 1);
+        assert_eq!(second_completed.stop_calls(), 1);
+        assert_eq!(
+            first_pending.stop_calls(),
+            1,
+            "an old generation owner must not be reused"
+        );
+        assert_eq!(first_completed.stop_calls(), 1);
+        assert_eq!(
+            fixture.events(),
+            vec![
+                "bind pending#0",
+                "bind completed#0",
+                "stop completed#0",
+                "stop pending#0",
+                "bind pending#1",
+                "bind completed#1",
+                "stop completed#1",
+                "stop pending#1",
+            ]
+        );
+        manager.shutdown().unwrap();
     }
 }
