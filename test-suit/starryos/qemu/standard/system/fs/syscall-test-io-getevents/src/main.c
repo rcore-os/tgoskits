@@ -48,10 +48,14 @@ int main(void)
     TEST_START("io_getevents syscall semantics");
 
     aio_context_t ctx = 0;
-    CHECK_RET(syscall(SYS_io_setup, 4, &ctx), 0,
+    long setup;
+    CHECK_RET((setup = syscall(SYS_io_setup, 4, &ctx)), 0,
               "create context for io_getevents");
+    CHECK(ctx != 0, "io_setup returns a usable context");
 
     if (ctx != 0) {
+        if (setup != 0)
+            goto destroy_context;
         struct aio_ring *ring = (struct aio_ring *)(uintptr_t)ctx;
         CHECK(ring->magic == AIO_RING_MAGIC,
               "io_getevents context points to a readable AIO ring");
@@ -61,6 +65,7 @@ int main(void)
         struct io_event events[2];
         memset(events, 0, sizeof(events));
         struct timespec zero_timeout = {0, 0};
+        struct timespec completion_timeout = {5, 0};
         CHECK_RET(syscall(SYS_io_getevents, ctx, 0, 1, events, NULL), 0,
                   "io_getevents returns 0 when no completions are queued");
         CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 1, events, &zero_timeout), 0,
@@ -82,11 +87,19 @@ int main(void)
         cb[1].aio_lio_opcode = IOCB_CMD_NOOP;
         struct iocb *list[2] = {&cb[0], &cb[1]};
 
-        CHECK_RET(syscall(SYS_io_submit, ctx, 2, list), 2,
+        long submitted;
+        CHECK_RET((submitted = syscall(SYS_io_submit, ctx, 2, list)), 2,
                   "queue two noop requests");
+        if (submitted != 2)
+            goto destroy_context;
         memset(events, 0, sizeof(events));
-        CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 2, events, NULL), 2,
-                  "io_getevents returns multiple queued completions");
+        long completed;
+        /* Both requests must complete within the same bounded wait. */
+        CHECK_RET((completed = syscall(SYS_io_getevents, ctx, 2, 2, events,
+                                       &completion_timeout)), 2,
+                  "io_getevents waits for both queued completions");
+        if (completed != 2)
+            goto destroy_context;
         int saw_first = 0;
         int saw_second = 0;
         for (int i = 0; i < 2; i++) {
@@ -112,17 +125,27 @@ int main(void)
         cb[0].aio_data = 0x4444;
         cb[0].aio_lio_opcode = IOCB_CMD_NOOP;
         list[0] = &cb[0];
-        CHECK_RET(syscall(SYS_io_submit, ctx, 1, list), 1,
+        CHECK_RET((submitted = syscall(SYS_io_submit, ctx, 1, list)), 1,
                   "queue one noop for invalid events pointer test");
-        CHECK_ERR(syscall(SYS_io_getevents, ctx, 1, 1, (void *)(uintptr_t)1, NULL), EFAULT,
+        if (submitted != 1)
+            goto destroy_context;
+        CHECK_ERR(syscall(SYS_io_getevents, ctx, 1, 1, (void *)(uintptr_t)1,
+                          &completion_timeout), EFAULT,
                   "io_getevents rejects invalid output events pointer");
         memset(events, 0, sizeof(events));
-        CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 1, events, NULL), 1,
+        CHECK_RET((completed = syscall(SYS_io_getevents, ctx, 1, 1, events,
+                                       &completion_timeout)), 1,
                   "completion remains available after failed user copy");
-        CHECK(events[0].data == 0x4444, "failed copy does not lose completion");
+        if (completed == 1) {
+            CHECK(events[0].data == 0x4444 &&
+                  events[0].obj == (uint64_t)(uintptr_t)&cb[0] &&
+                  events[0].res == 0 && events[0].res2 == 0,
+                  "failed copy does not lose or alter the completion");
+        }
 
-        CHECK_RET(syscall(SYS_io_destroy, ctx), 0,
-                  "destroy io_getevents context");
+destroy_context:
+        CHECK_CLEANUP(syscall(SYS_io_destroy, ctx) == 0,
+                      "destroy io_getevents context");
     }
 
     CHECK_ERR(syscall(SYS_io_getevents, 0, 0, 1, NULL, NULL), EINVAL,

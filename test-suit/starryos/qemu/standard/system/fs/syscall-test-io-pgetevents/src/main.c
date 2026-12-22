@@ -47,14 +47,18 @@ static void test_aio_read_completion_after_fd_close(void)
     CHECK(fd >= 0, "create AIO read source");
     if (fd < 0)
         return;
-    CHECK_RET(write(fd, expected, expected_len), (ssize_t)expected_len,
-              "initialize AIO read source");
+    ssize_t written;
     aio_context_t ctx = 0;
-    CHECK_RET(syscall(SYS_io_setup, 4, &ctx), 0, "create read completion context");
-    if (ctx == 0) {
-        close(fd);
-        return;
-    }
+    CHECK_RET((written = write(fd, expected, expected_len)), (ssize_t)expected_len,
+              "initialize AIO read source");
+    if (written != (ssize_t)expected_len)
+        goto cleanup;
+    long setup;
+    CHECK_RET((setup = syscall(SYS_io_setup, 4, &ctx)), 0,
+              "create read completion context");
+    CHECK(ctx != 0, "io_setup returns a usable read context");
+    if (setup != 0 || ctx == 0)
+        goto cleanup;
     memset(buffer, 0, sizeof(buffer));
     struct iocb cb = {0};
     cb.aio_data = 0x3344;
@@ -63,22 +67,35 @@ static void test_aio_read_completion_after_fd_close(void)
     cb.aio_buf = (uint64_t)(uintptr_t)buffer;
     cb.aio_nbytes = sizeof(buffer);
     struct iocb *requests[] = {&cb};
-    long submitted = syscall(SYS_io_submit, ctx, 1, requests);
-    CHECK(submitted == 1, "submit real AIO read");
-    CHECK_RET(close(fd), 0, "close fd after request owns the source");
-    if (submitted == 1) {
-        struct io_event event = {0};
-        struct timespec timeout = {1, 0};
-        CHECK_RET(syscall(SYS_io_getevents, ctx, 1, 1, &event, &timeout), 1,
-                  "io_getevents returns real read completion");
+    long submitted;
+    CHECK_RET((submitted = syscall(SYS_io_submit, ctx, 1, requests)), 1,
+              "submit real AIO read");
+    if (submitted != 1)
+        goto cleanup;
+    int closed;
+    CHECK_CLEANUP((closed = close(fd)) == 0, "close fd after request owns the source");
+    fd = -1; /* close is not retried on error. */
+    if (closed != 0)
+        goto cleanup;
+
+    struct io_event event = {0};
+    struct timespec timeout = {1, 0};
+    long completed;
+    CHECK_RET((completed = syscall(SYS_io_getevents, ctx, 1, 1, &event, &timeout)), 1,
+              "io_getevents returns real read completion");
+    if (completed == 1) {
         CHECK(event.data == cb.aio_data && event.obj == (uint64_t)(uintptr_t)&cb,
               "completion retains request identity");
-        CHECK(event.res == sizeof(buffer) && event.res2 == 0,
+        CHECK(event.res == (int64_t)expected_len && event.res2 == 0,
               "completion reports exact byte count");
         CHECK(memcmp(buffer, expected, sizeof(buffer)) == 0,
               "request wrote the caller's address space after fd close");
     }
-    CHECK_RET(syscall(SYS_io_destroy, ctx), 0, "retire completed read context");
+cleanup:
+    if (ctx != 0)
+        CHECK_CLEANUP(syscall(SYS_io_destroy, ctx) == 0, "destroy AIO read context");
+    if (fd >= 0)
+        CHECK_CLEANUP(close(fd) == 0, "close remaining AIO read source");
 }
 
 int main(void)
@@ -87,13 +104,18 @@ int main(void)
     test_aio_read_completion_after_fd_close();
 
     aio_context_t ctx = 0;
-    CHECK_RET(syscall(SYS_io_setup, 4, &ctx), 0,
+    long setup;
+    CHECK_RET((setup = syscall(SYS_io_setup, 4, &ctx)), 0,
               "create context for io_pgetevents");
+    CHECK(ctx != 0, "io_setup returns a usable context");
 
     if (ctx != 0) {
+        if (setup != 0)
+            goto destroy_context;
         struct io_event event;
         memset(&event, 0, sizeof(event));
         struct timespec zero_timeout = {0, 0};
+        struct timespec completion_timeout = {5, 0};
         CHECK_RET(syscall(SYS_io_pgetevents, ctx, 0, 1, &event, NULL, 0), 0,
                   "io_pgetevents returns 0 when no completions are queued");
         CHECK_RET(syscall(SYS_io_pgetevents, ctx, 1, 1, &event, &zero_timeout, 0), 0,
@@ -111,11 +133,18 @@ int main(void)
         cb.aio_lio_opcode = IOCB_CMD_NOOP;
         struct iocb *list[1] = {&cb};
 
-        CHECK_RET(syscall(SYS_io_submit, ctx, 1, list), 1,
+        long submitted;
+        CHECK_RET((submitted = syscall(SYS_io_submit, ctx, 1, list)), 1,
                   "queue one noop completion for io_pgetevents");
+        if (submitted != 1)
+            goto destroy_context;
         memset(&event, 0, sizeof(event));
-        CHECK_RET(syscall(SYS_io_pgetevents, ctx, 1, 1, &event, NULL, 0), 1,
+        long completed;
+        CHECK_RET((completed = syscall(SYS_io_pgetevents, ctx, 1, 1, &event,
+                                       &completion_timeout, 0)), 1,
                   "io_pgetevents returns queued completion");
+        if (completed != 1)
+            goto destroy_context;
         CHECK(event.data == 0x3333, "io_pgetevents preserves completion data");
         CHECK(event.obj == (uint64_t)(uintptr_t)&cb,
               "io_pgetevents preserves iocb pointer");
@@ -147,8 +176,9 @@ int main(void)
                   EFAULT,
                   "io_pgetevents rejects invalid sigmask wrapper pointer");
 
-        CHECK_RET(syscall(SYS_io_destroy, ctx), 0,
-                  "destroy io_pgetevents context");
+destroy_context:
+        CHECK_CLEANUP(syscall(SYS_io_destroy, ctx) == 0,
+                      "destroy io_pgetevents context");
     }
 
     CHECK_ERR(syscall(SYS_io_pgetevents, 0, 0, 1, NULL, NULL, 0), EINVAL,

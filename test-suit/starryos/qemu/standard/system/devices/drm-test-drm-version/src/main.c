@@ -101,6 +101,7 @@ static void *query_planes(void *opaque)
     return NULL;
 }
 
+/* Master and client-cap changes are released with their files; no KMS state is committed. */
 int main(void)
 {
     TEST_START("drm-version");

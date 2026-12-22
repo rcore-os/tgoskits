@@ -46,6 +46,7 @@ CHECKS_ROOT = WORKSPACE_ROOT / ".github" / "ci" / "checks"
 MAIN_MANIFESTS = (
     CHECKS_ROOT / "static.toml",
     CHECKS_ROOT / "workspace.toml",
+    CHECKS_ROOT / "boot.toml",
     CHECKS_ROOT / "arceos.toml",
     CHECKS_ROOT / "axvisor.toml",
     CHECKS_ROOT / "starry.toml",
@@ -59,6 +60,7 @@ RUNNER_PROFILES_MANIFEST = CHECKS_ROOT.parent / "runner-profiles.toml"
 # owns their execution; each check's `group` selects the result matrix and
 # report artifact prefix.
 BENCHMARK_MANIFEST = CHECKS_ROOT / "benchmarks.toml"
+BENCHMARK_PREPARE_MANIFEST = CHECKS_ROOT / "benchmark-prepare.toml"
 AXVISOR_BENCHMARK_GROUP = "AxVisor"
 STARRY_APPS_BENCHMARK_GROUP = "Starry Apps"
 BENCHMARK_GROUPS = {AXVISOR_BENCHMARK_GROUP, STARRY_APPS_BENCHMARK_GROUP}
@@ -418,20 +420,20 @@ def build_benchmarks_plan(context: PlanContext) -> dict[str, Any]:
             "and Starry board matrices"
         )
 
-    # Starry benchmark rows consume the standalone xtask artifact instead of
-    # rebuilding it in every matrix entry.
-    main_checks = load_catalog(MAIN_MANIFESTS)
+    # Keep host-only checks in the existing preparation job, not in a board
+    # runner or performance-report row. The preparation manifest is separate
+    # from MAIN_PLAN_MANIFESTS and has its own single artifact producer.
+    preparation = load_catalog((BENCHMARK_PREPARE_MANIFEST,))
     producer = next(
-        check
-        for check in main_checks
-        if check.get("upload_xtask_bin_artifact")
+        check for check in preparation if check.get("upload_xtask_bin_artifact")
     )
     prepare = _normalize_check(producer, context)
-    prepare.update(
-        id="benchmarks-build-xtask",
-        name="Build tg-xtask",
-        command="cargo build -p tg-xtask",
-    )
+    if any(
+        row["xtask_bin_artifact_name"] != prepare["xtask_bin_artifact_name"]
+        for row in rows
+        if row["download_xtask_bin_artifact"]
+    ):
+        raise PlanError("benchmark check consumes an unknown preparation artifact")
     return {
         "prepare_matrix": {"include": [prepare]},
         "axvisor_performance_matrix": {"include": axvisor_rows},
@@ -716,6 +718,19 @@ def _validate_impact_contract(
                 raise PlanError(
                     f"{check['source']}: check '{check['id']}' has unknown workspace "
                     f"packages in impact_packages: {', '.join(sorted(unknown_packages))}"
+                )
+        if check["phase"] in {"static", "test"} and not check.get("impact_targets"):
+            scope = [Path(path) for path in check.get("impact_paths", ())]
+            if impact_packages:
+                assert workspace_packages is not None
+                scope.extend(workspace_packages[package] for package in impact_packages)
+            if scope and all(
+                path.is_relative_to("apps") or path.is_relative_to("benchmarks")
+                for path in scope
+            ):
+                raise PlanError(
+                    f"check '{check['id']}' has application/benchmark-only impact; "
+                    "use the corresponding scheduled workflow"
                 )
         if check["phase"] != "test" or check["group"] == "Workspace":
             continue

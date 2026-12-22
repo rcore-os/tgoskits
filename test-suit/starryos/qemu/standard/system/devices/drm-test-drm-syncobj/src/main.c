@@ -319,6 +319,7 @@ static void check_blocking_lifecycle(int drm_fd)
     }
 }
 
+/* Only file-owned sync objects, fences and eventfds are changed; no KMS state. */
 int main(void)
 {
     puts("================================================");

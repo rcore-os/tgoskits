@@ -6,30 +6,32 @@ default_runner = "qcs"
 [[check]]
 id = "test-axvisor-aarch64-qemu-smoke-axtest"
 impact_targets = ["axvisor:aarch64"]
-name = "QEMU aarch64 · General + guest devices + axtest"
-# The shared build and the axtest runs are joined by the two-vCPU AxVM runtime
-# case, whose QEMU budget alone is 900 s, so the job keeps a wider bound than
-# the build-only stages used to need.
-timeout_minutes = 45
+name = "QEMU aarch64 · General + web + HTTP + IVSHMEM + axtest"
+# Keep compatible QEMU cases in one invocation so axbuild deduplicates
+# equal Cargo identities. Each case still gets its own runtime preparation.
+# Preserve the sum of the three former job budgets.
+timeout_minutes = 120
 # The unified QEMU smoke build carries `web-ui`, so axbuild runs npm.
 node_version = "24"
 command = '''
-echo "==> axvisor aarch64 QEMU suites (general, virtio-blk, virtio-net-peer vCPUs, PCI memory)"
+status=0
+echo "==> axvisor aarch64 QEMU suites (general, guest devices, web, HTTP, IVSHMEM)"
 cargo xtask axvisor test qemu --arch aarch64 \
-  --test-case qemu/aarch64/general,qemu/aarch64/virtio-blk-test,qemu/aarch64/virtio-net-peer-vcpus,qemu/aarch64/pci-memory-test
+  --test-case qemu/aarch64/general,qemu/aarch64/virtio-blk-test,qemu/aarch64/virtio-net-peer-vcpus,qemu/aarch64/pci-memory-test,qemu/aarch64/memory-web,qemu/aarch64/http-control-plane,qemu/aarch64/ivshmem-smoke,qemu/aarch64/ivshmem-mesh,qemu/aarch64/ivshmem-mix || status=1
 echo "==> axvisor aarch64 axtest"
 cargo xtask ktest qemu -p axvisor --test axtest --arch aarch64 \
   --config os/axvisor/tests/build-memory-root-aarch64.toml \
-  --qemu-config os/axvisor/tests/qemu-memory-root-aarch64.toml
+  --qemu-config os/axvisor/tests/qemu-memory-root-aarch64.toml || status=1
 echo "==> axvm aarch64 two-vCPU guest runtime axtest"
 # The guest and its resources are prepared by the adjacent `guest-builds.toml`
 # `host_prepare` entry; the case needs no host root disk.
 cargo xtask ktest qemu -p axvm --test vcpu_runtime --arch aarch64 \
   --config virtualization/axvm/tests/vcpu-runtime/aarch64/build.toml \
-  --qemu-config virtualization/axvm/tests/vcpu-runtime/aarch64/qemu.toml
+  --qemu-config virtualization/axvm/tests/vcpu-runtime/aarch64/qemu.toml || status=1
 echo "==> axvm aarch64 library tests"
 cargo xtask cross-test --arch aarch64 --package axvm \
-  --features axvm/host-test --no-default-features --lib
+  --features axvm/host-test --no-default-features --lib || status=1
+exit "$status"
 '''
 
 [[check.suite]]
@@ -40,6 +42,11 @@ cases = [
   "qemu/aarch64/virtio-blk-test",
   "qemu/aarch64/virtio-net-peer-vcpus",
   "qemu/aarch64/pci-memory-test",
+  "qemu/aarch64/memory-web",
+  "qemu/aarch64/http-control-plane",
+  "qemu/aarch64/ivshmem-smoke",
+  "qemu/aarch64/ivshmem-mesh",
+  "qemu/aarch64/ivshmem-mix",
 ]
 
 [[check.suite]]
@@ -69,48 +76,6 @@ echo "==> axvisor web UI typecheck, unit tests, and bundle"
   npm run build
 )
 '''
-
-[[check]]
-id = "test-axvisor-aarch64-qemu-web-ui"
-impact_targets = ["axvisor:aarch64"]
-name = "QEMU aarch64 · Memory-root web dashboard"
-timeout_minutes = 30
-node_version = "24"
-command = '''
-echo "==> axvisor aarch64 web dashboard (axbuild runs npm itself for the bundle)"
-cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/memory-web
-'''
-
-[[check.suite]]
-kind = "axvisor-qemu"
-arch = "aarch64"
-cases = ["qemu/aarch64/memory-web"]
-
-[[check]]
-id = "test-axvisor-aarch64-qemu-http-ivshmem"
-impact_targets = ["axvisor:aarch64"]
-name = "QEMU aarch64 · HTTP + ivshmem"
-timeout_minutes = 45
-node_version = "24"
-command = '''
-echo "==> axvisor aarch64 HTTP control-plane, message smoke, ivshmem-mesh and ivshmem-mix"
-# Keep all cases in one axbuild invocation. The QEMU runner groups cases by
-# Cargo identity before building, so equal AxVisor kernels are compiled once
-# and their per-case initramfs/runtime inputs are still prepared independently.
-# `ivshmem-smoke` runs `make -C apps/starry/ivshmem test` via its `guest-builds.toml`.
-cargo xtask axvisor test qemu --arch aarch64 \
-  --test-case qemu/aarch64/http-control-plane,qemu/aarch64/ivshmem-smoke,qemu/aarch64/ivshmem-mesh,qemu/aarch64/ivshmem-mix
-'''
-
-[[check.suite]]
-kind = "axvisor-qemu"
-arch = "aarch64"
-cases = [
-  "qemu/aarch64/http-control-plane",
-  "qemu/aarch64/ivshmem-mesh",
-  "qemu/aarch64/ivshmem-mix",
-  "qemu/aarch64/ivshmem-smoke",
-]
 
 [[check]]
 id = "test-axvisor-riscv64-qemu-smoke-ipi"
@@ -210,45 +175,6 @@ arch = "x86_64"
 cases = ["qemu/x86_64/vmx/smoke", "qemu/x86_64/vmx/functional", "qemu/x86_64/vmx/web-ui"]
 
 [[check]]
-id = "test-axloader-http-smoke"
-impact_packages = ["axloader", "someboot"]
-impact_targets = ["arceos:x86_64", "starry:x86_64", "axvisor:x86_64"]
-name = "UEFI x86_64 · AxLoader 3OS HTTP boot"
-runner = "kvm-intel"
-# Cold runners may spend most of the original 45-minute budget on checkout and builds.
-timeout_minutes = 90
-command = "cargo xtask axloader test qemu --target x86_64-unknown-uefi"
-
-[[check]]
-id = "test-axloader-riscv64-efi"
-impact_packages = ["axloader", "someboot", "arceos-riscv64-efi-test", "arceos-helloworld"]
-impact_targets = ["arceos:riscv64"]
-name = "UEFI riscv64 · AxLoader local ELF handoff"
-runner = "ubuntu-base"
-command = "cargo xtask axloader test qemu --target riscv64-unknown-uefi"
-
-[[check]]
-id = "test-axloader-loongarch64-efi"
-impact_packages = ["axloader", "someboot"]
-name = "UEFI loongarch64 · AxLoader HTTP boot"
-runner = "ubuntu-axvisor-lvz"
-timeout_minutes = 90
-command = "cargo xtask axloader test qemu --target loongarch64-unknown-none-softfloat"
-
-[[check]]
-id = "test-starry-self-hosted-board-orangepi-5-plus"
-impact_targets = ["axvisor:aarch64", "starry:aarch64"]
-name = "Board OrangePi 5 Plus · StarryOS board suites"
-runner = "board"
-resource_group = "orangepi-5-plus"
-timeout_minutes = 90
-command = "cargo xtask starry test board --board orangepi-5-plus"
-
-[[check.suite]]
-kind = "starry-board"
-board = "orangepi-5-plus"
-
-[[check]]
 id = "test-axvisor-self-hosted-board-loongson-3a6000-ll-linux"
 impact_targets = ["axvisor:loongarch64"]
 name = "Board Loongson-3A6000-LL · Linux guest"
@@ -299,7 +225,7 @@ board = "asus-nuc15crh-linux"
 [[check]]
 id = "test-orangepi-5-plus-robot-axvisor-guests"
 impact_targets = ["axvisor:aarch64", "starry:aarch64"]
-name = "Board OrangePi 5 Plus · AxVisor Linux + StarryOS guests UVC/NPU + FT232 loopback"
+name = "Board OrangePi 5 Plus · Native StarryOS + AxVisor Linux/StarryOS guests UVC/NPU + FT232 loopback"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 90

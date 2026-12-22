@@ -266,7 +266,9 @@ command = "cargo xtask clippy --all"
         )
         producer, = plan["prepare_matrix"]["include"]
         self.assertTrue(producer["upload_xtask_bin_artifact"])
-        self.assertEqual(producer["command"], "cargo build -p tg-xtask")
+        self.assertFalse(producer["performance_report"])
+        self.assertEqual(producer["source"], str(ci_plan.BENCHMARK_PREPARE_MANIFEST.relative_to(ci_plan.WORKSPACE_ROOT)))
+        self.assertTrue(producer["command"].startswith("cargo build -p tg-xtask"))
         for row in starry_rows:
             self.assertEqual(
                 row["xtask_bin_artifact_name"],
@@ -1322,6 +1324,34 @@ node_version = "latest"
                         "command"
                     ],
                     selection.command,
+                )
+
+    def test_main_check_cannot_have_application_only_impact(self) -> None:
+        check = {
+            "id": "fixture", "source": "fixture.toml", "phase": "test",
+            "group": "Workspace",
+        }
+        packages = {"app": Path("apps/demo"), "tool": Path("tools/demo")}
+        for scope in (
+            {"impact_paths": ["benchmarks/example"]},
+            {"impact_packages": ["app"]},
+            {"impact_paths": ["apps/example"], "impact_packages": ["app"]},
+        ):
+            with self.subTest(scope=scope):
+                scoped = dict(check, **scope)
+                with self.assertRaisesRegex(ci_plan.PlanError, "application/benchmark-only impact"):
+                    ci_plan._validate_impact_contract([scoped], packages)
+                # Real OS contracts may use applications as fixtures, and a
+                # tool's own regression may consume an app wrapper.
+                ci_plan._validate_impact_contract(
+                    [dict(scoped, impact_targets=["starry:x86_64"])], packages
+                )
+                ci_plan._validate_impact_contract(
+                    [dict(scoped, phase="starry_apps")], packages
+                )
+                ci_plan._validate_impact_contract(
+                    [dict(scoped, impact_paths=[*scope.get("impact_paths", []), "tools/demo"])],
+                    packages,
                 )
 
     def test_manifest_defaults_and_impact_paths(self) -> None:
