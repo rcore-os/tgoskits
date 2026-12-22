@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -195,6 +196,384 @@ out_wait_partial_read:
         pass("partial-read child writes and exits cleanly");
     }
     close(master);
+}
+
+static ssize_t raw_write(int fd, const void *buf, size_t len)
+{
+    return syscall(SYS_write, fd, buf, len);
+}
+
+static int open_raw_pty_pair(int *master_out, int *slave_out, int enable_onlcr)
+{
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0) {
+        return -1;
+    }
+    if (grantpt(master) != 0 || unlockpt(master) != 0) {
+        close(master);
+        return -1;
+    }
+    char *slave_name = ptsname(master);
+    if (slave_name == NULL) {
+        close(master);
+        return -1;
+    }
+    int slave = open(slave_name, O_RDWR | O_NOCTTY);
+    if (slave < 0) {
+        close(master);
+        return -1;
+    }
+    struct termios term;
+    if (tcgetattr(slave, &term) != 0) {
+        close(slave);
+        close(master);
+        return -1;
+    }
+    cfmakeraw(&term);
+    if (enable_onlcr) {
+        term.c_oflag |= (OPOST | ONLCR);
+    }
+    if (tcsetattr(slave, TCSANOW, &term) != 0) {
+        close(slave);
+        close(master);
+        return -1;
+    }
+    *master_out = master;
+    *slave_out = slave;
+    return 0;
+}
+
+static void check_pty_write_backpressure_and_hangup(void)
+{
+    /* 1. Non-blocking fill returns EAGAIN, clears POLLOUT, preserves bytes, restores POLLOUT. */
+    {
+        int master = -1, slave = -1;
+        if (open_raw_pty_pair(&master, &slave, 0) != 0) {
+            fail("backpressure-nonblock open pty pair");
+            return;
+        }
+        int flags = fcntl(slave, F_GETFL, 0);
+        if (flags < 0 || fcntl(slave, F_SETFL, flags | O_NONBLOCK) != 0) {
+            fail("backpressure-nonblock set O_NONBLOCK");
+            close(slave);
+            close(master);
+            return;
+        }
+
+        unsigned char block[1024];
+        size_t total_written = 0;
+        int hit_eagain = 0;
+        for (int iter = 0; iter < 512; iter++) {
+            for (size_t i = 0; i < sizeof(block); i++) {
+                block[i] = payload_byte(total_written + i);
+            }
+            errno = 0;
+            ssize_t n = raw_write(slave, block, sizeof(block));
+            if (n > 0) {
+                total_written += (size_t)n;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                hit_eagain = 1;
+                break;
+            } else {
+                break;
+            }
+        }
+        if (!hit_eagain || total_written == 0) {
+            fail("non-blocking slave write must hit EAGAIN when buffer is full");
+        } else {
+            pass("non-blocking slave write hits EAGAIN when buffer is full");
+        }
+
+        struct pollfd pfd = { .fd = slave, .events = POLLOUT, .revents = 0 };
+        int prc = poll(&pfd, 1, 0);
+        if (prc != 0) {
+            fail("poll(POLLOUT) must not report writable when slave buffer is full");
+        } else {
+            pass("poll(POLLOUT) clears when slave buffer is full");
+        }
+
+        size_t total_read = 0;
+        int match_ok = 1;
+        unsigned char rbuf[512];
+        while (total_read < total_written) {
+            ssize_t n = read(master, rbuf, sizeof(rbuf));
+            if (n <= 0) {
+                match_ok = 0;
+                break;
+            }
+            for (ssize_t i = 0; i < n; i++) {
+                if (rbuf[i] != payload_byte(total_read + (size_t)i)) {
+                    match_ok = 0;
+                    break;
+                }
+            }
+            total_read += (size_t)n;
+            if (!match_ok) {
+                break;
+            }
+        }
+        if (!match_ok || total_read != total_written) {
+            fail("master drains exact bytes written before EAGAIN without loss");
+        } else {
+            pass("master drains exact bytes written before EAGAIN without loss");
+        }
+
+        pfd.revents = 0;
+        prc = poll(&pfd, 1, 1000);
+        if (prc != 1 || (pfd.revents & POLLOUT) == 0) {
+            fail("poll(POLLOUT) becomes ready after master drains buffer");
+        } else {
+            pass("poll(POLLOUT) becomes ready after master drains buffer");
+        }
+
+        close(slave);
+        close(master);
+    }
+
+    /* 2. Blocking large write (32 KiB, > 4 KiB PTY ring buffer) completes without dropping bytes. */
+    {
+        const size_t total_len = 32768;
+        int master = -1, slave = -1;
+        if (open_raw_pty_pair(&master, &slave, 0) != 0) {
+            fail("backpressure-blocking open pty pair");
+            return;
+        }
+        pid_t pid = fork();
+        if (pid < 0) {
+            fail("backpressure-blocking fork");
+            close(slave);
+            close(master);
+            return;
+        }
+        if (pid == 0) {
+            close(master);
+            unsigned char *buf = malloc(total_len);
+            if (!buf) {
+                _exit(101);
+            }
+            for (size_t i = 0; i < total_len; i++) {
+                buf[i] = payload_byte(i);
+            }
+            ssize_t n = raw_write(slave, buf, total_len);
+            free(buf);
+            close(slave);
+            _exit(n == (ssize_t)total_len ? 0 : 102);
+        }
+        close(slave);
+
+        size_t received = 0;
+        int ok = 1;
+        unsigned char rbuf[257];
+        while (received < total_len) {
+            ssize_t n = read(master, rbuf, sizeof(rbuf));
+            if (n <= 0) {
+                ok = 0;
+                break;
+            }
+            for (ssize_t i = 0; i < n; i++) {
+                if (rbuf[i] != payload_byte(received + (size_t)i)) {
+                    ok = 0;
+                    break;
+                }
+            }
+            received += (size_t)n;
+            if (!ok) {
+                break;
+            }
+        }
+        int status = 0;
+        if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+            !ok || received != total_len) {
+            fail("blocking 32 KiB PTY write preserves every byte without drops");
+        } else {
+            pass("blocking 32 KiB PTY write preserves every byte without drops");
+        }
+        close(master);
+    }
+
+    /* 3. OPOST|ONLCR large newline write (16 KiB -> 32 KiB CRLF) never splits or drops \r\n. */
+    {
+        const size_t nl_len = 16384;
+        const size_t expected_len = nl_len * 2;
+        int master = -1, slave = -1;
+        if (open_raw_pty_pair(&master, &slave, 1) != 0) {
+            fail("backpressure-onlcr open pty pair");
+            return;
+        }
+        pid_t pid = fork();
+        if (pid < 0) {
+            fail("backpressure-onlcr fork");
+            close(slave);
+            close(master);
+            return;
+        }
+        if (pid == 0) {
+            close(master);
+            unsigned char *buf = malloc(nl_len);
+            if (!buf) {
+                _exit(111);
+            }
+            memset(buf, '\n', nl_len);
+            ssize_t n = raw_write(slave, buf, nl_len);
+            free(buf);
+            close(slave);
+            _exit(n == (ssize_t)nl_len ? 0 : 112);
+        }
+        close(slave);
+
+        size_t received = 0;
+        int ok = 1;
+        unsigned char rbuf[513];
+        while (received < expected_len) {
+            ssize_t n = read(master, rbuf, sizeof(rbuf));
+            if (n <= 0) {
+                ok = 0;
+                break;
+            }
+            for (ssize_t i = 0; i < n; i++) {
+                unsigned char want = ((received + (size_t)i) % 2 == 0) ? '\r' : '\n';
+                if (rbuf[i] != want) {
+                    ok = 0;
+                    break;
+                }
+            }
+            received += (size_t)n;
+            if (!ok) {
+                break;
+            }
+        }
+        int status = 0;
+        if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+            !ok || received != expected_len) {
+            fail("blocking OPOST|ONLCR write expands 16 KiB LF into exact 32 KiB CRLF");
+        } else {
+            pass("blocking OPOST|ONLCR write expands 16 KiB LF into exact 32 KiB CRLF");
+        }
+        close(master);
+    }
+
+    /* 4. Closing master wakes blocked slave write and makes subsequent slave writes return EIO. */
+    {
+        int ready_pipe[2];
+        if (pipe(ready_pipe) != 0) {
+            fail("backpressure-hangup pipe");
+            return;
+        }
+        int master = -1, slave = -1;
+        if (open_raw_pty_pair(&master, &slave, 0) != 0) {
+            fail("backpressure-hangup open pty pair");
+            close(ready_pipe[0]);
+            close(ready_pipe[1]);
+            return;
+        }
+        pid_t pid = fork();
+        if (pid < 0) {
+            fail("backpressure-hangup fork");
+            close(slave);
+            close(master);
+            close(ready_pipe[0]);
+            close(ready_pipe[1]);
+            return;
+        }
+        if (pid == 0) {
+            close(master);
+            close(ready_pipe[0]);
+            int flags = fcntl(slave, F_GETFL, 0);
+            if (flags < 0 || fcntl(slave, F_SETFL, flags | O_NONBLOCK) != 0) {
+                _exit(121);
+            }
+            unsigned char fill[1024];
+            memset(fill, 'X', sizeof(fill));
+            for (int iter = 0; iter < 512; iter++) {
+                ssize_t n = raw_write(slave, fill, sizeof(fill));
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    break;
+                }
+                if (n <= 0) {
+                    _exit(122);
+                }
+            }
+            if (fcntl(slave, F_SETFL, flags) != 0) {
+                _exit(123);
+            }
+            if (write(ready_pipe[1], "R", 1) != 1) {
+                _exit(124);
+            }
+            close(ready_pipe[1]);
+
+            /* Now block on the full slave buffer until parent closes master. */
+            errno = 0;
+            ssize_t r1 = raw_write(slave, "A", 1);
+            if (!(r1 < 0 && errno == EIO)) {
+                _exit(125);
+            }
+            errno = 0;
+            ssize_t r0 = raw_write(slave, "", 0);
+            if (!(r0 < 0 && errno == EIO)) {
+                _exit(126);
+            }
+            close(slave);
+            _exit(0);
+        }
+        close(slave);
+        close(ready_pipe[1]);
+        char ch = 0;
+        if (read(ready_pipe[0], &ch, 1) != 1) {
+            fail("backpressure-hangup child ready sync");
+        }
+        close(ready_pipe[0]);
+        /* Wait briefly so child enters blocking write_at, then close master. */
+        struct pollfd dummy = { .fd = -1, .events = 0, .revents = 0 };
+        (void)poll(&dummy, 0, 50);
+        close(master);
+
+        int status = 0;
+        if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            printf("  INFO: hangup child status=0x%x exit=%d\n", status,
+                   WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+            fail("master close wakes blocked slave write and yields EIO");
+        } else {
+            pass("master close wakes blocked slave write and yields EIO");
+        }
+    }
+
+    /* 5. After slave closes, non-blocking master write still buffers until EAGAIN (not EIO). */
+    {
+        int master = -1, slave = -1;
+        if (open_raw_pty_pair(&master, &slave, 0) != 0) {
+            fail("master-after-slave-close open pty pair");
+            return;
+        }
+        close(slave);
+        int flags = fcntl(master, F_GETFL, 0);
+        if (flags < 0 || fcntl(master, F_SETFL, flags | O_NONBLOCK) != 0) {
+            fail("master-after-slave-close set O_NONBLOCK");
+            close(master);
+            return;
+        }
+        unsigned char fill[1024];
+        memset(fill, 'M', sizeof(fill));
+        size_t written = 0;
+        int hit_eagain = 0;
+        for (int iter = 0; iter < 512; iter++) {
+            errno = 0;
+            ssize_t n = raw_write(master, fill, sizeof(fill));
+            if (n > 0) {
+                written += (size_t)n;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                hit_eagain = 1;
+                break;
+            } else {
+                break;
+            }
+        }
+        if (written == 0 || !hit_eagain) {
+            fail("master write after slave close buffers until EAGAIN (not EIO)");
+        } else {
+            pass("master write after slave close buffers until EAGAIN (not EIO)");
+        }
+        close(master);
+    }
 }
 
 static void check_data_before_eof_without_poll(void)
@@ -491,6 +870,7 @@ int main(void)
     check_nix_like_child();
     check_data_before_eof_without_poll();
     check_large_payload_with_partial_reads();
+    check_pty_write_backpressure_and_hangup();
 
 out_slave_dup:
     if (slave_dup >= 0) {

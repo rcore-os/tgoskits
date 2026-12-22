@@ -35,6 +35,11 @@ pub trait DeviceDriver: Send + Sync {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     /// Writes data to the device at the specified offset.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
+    /// Validates a zero-length write against device state (such as a hung-up
+    /// PTY slave returning `EIO` even when `count == 0`).
+    fn write_empty(&self) -> VfsResult<usize> {
+        Ok(0)
+    }
     /// Manipulates the underlying device parameters of special files.
     fn ioctl(
         &self,

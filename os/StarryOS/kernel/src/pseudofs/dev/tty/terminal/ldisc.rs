@@ -92,6 +92,31 @@ pub trait TtyWrite: Send + Sync + 'static {
         buf.len()
     }
 
+    /// Writes user-supplied output bytes, optionally translating `\n` into
+    /// `\r\n` without splitting a newline expansion across a partial write.
+    ///
+    /// Returns the number of input bytes consumed from `buf`.
+    fn write_user(&self, buf: &[u8], translate_nl: bool) -> StarryResult<usize> {
+        if translate_nl {
+            write_output_bytes_translated(self, buf);
+        } else {
+            self.write(buf);
+        }
+        Ok(buf.len())
+    }
+
+    /// Returns whether the output sink can accept at least one user byte (or
+    /// has already hung up so a waiter should wake and observe the error).
+    fn can_write(&self, _translate_nl: bool) -> bool {
+        true
+    }
+
+    /// Optional poll set woken when output space becomes available or the peer
+    /// closes.
+    fn tx_poll_source(&self) -> Option<&PollSet> {
+        None
+    }
+
     fn flush_echo_before_input(&self) -> bool {
         false
     }
@@ -137,14 +162,9 @@ pub trait TtyWrite: Send + Sync + 'static {
     }
 }
 
-pub fn write_output_bytes<W: TtyWrite + ?Sized>(writer: &W, term: &Termios2, buf: &[u8]) {
-    if !term.has_oflag(OPOST) || !term.has_oflag(ONLCR) {
-        writer.write(buf);
-        return;
-    }
-
+fn write_output_bytes_translated<W: TtyWrite + ?Sized>(writer: &W, buf: &[u8]) {
     // Collect output with \n -> \r\n translation into a single buffer so the
-    // underlying writer sees exactly one call per write_output_bytes() instead
+    // underlying writer sees exactly one call per write_user() instead
     // of one call per newline.  A TUI frame typically contains many cursor-
     // movement newlines; the per-newline approach forced the UART driver to
     // acquire/release its lock dozens of times for a single frame and made
@@ -665,6 +685,11 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         if let Processor::Passive(reader, _) = &mut self.processor {
             reader.poll();
             let read = self.buf_rx.pop_slice(buf);
+            if read > 0 {
+                // Pull any backpressured peer bytes into the newly freed space
+                // so the peer writer observes POLLOUT without stalling.
+                reader.poll();
+            }
             return if read == 0 {
                 // Buffer drained: if the peer writer has closed, report EOF;
                 // otherwise the read would block.

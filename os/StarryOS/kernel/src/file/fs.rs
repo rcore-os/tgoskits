@@ -362,19 +362,80 @@ impl File {
         };
         let result: StarryResult<usize> = if likely(self.is_blocking()) {
             Ok(write(src)?)
-        } else {
+        } else if let Some(record) = &packet_record {
             let task = current_user_task();
             block_on_user(
                 &task,
                 poll_io(self, IoEvents::OUT, self.nonblocking(), || {
-                    if let Some(record) = &packet_record {
-                        Ok(write(&mut record.as_slice())?)
-                    } else {
-                        Ok(write(&mut *src)?)
-                    }
+                    Ok(write(&mut record.as_slice())?)
                 }),
             )
             .into_result()?
+        } else {
+            inner.access(FileFlags::WRITE)?;
+            let task = current_user_task();
+            let nonblocking = self.nonblocking();
+            if src.is_empty() {
+                if let Some(device) = &self.device {
+                    Ok(device.driver.write_empty()?)
+                } else {
+                    Ok(0)
+                }
+            } else {
+                // Stage stream input into a local chunk before each poll_io retry
+                // so WouldBlock never discards bytes already read from `src`, and
+                // blocking stream writes complete the full transfer like Linux.
+                let mut total = 0usize;
+                let mut chunk = [0u8; 4096];
+                let mut err_out: Option<StarryError> = None;
+                'chunks: while !src.is_empty() {
+                    let limit = src.remaining().min(chunk.len());
+                    let read = match src.read(&mut chunk[..limit]) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(err) => {
+                            if total == 0 {
+                                err_out = Some(err.into());
+                            }
+                            break;
+                        }
+                    };
+                    let mut off = 0usize;
+                    while off < read {
+                        let attempt = block_on_user(
+                            &task,
+                            poll_io(self, IoEvents::OUT, nonblocking, || {
+                                let mut slice: &[u8] = &chunk[off..read];
+                                Ok(write(&mut slice)?)
+                            }),
+                        )
+                        .into_result();
+                        match attempt {
+                            Ok(Ok(0)) => break 'chunks,
+                            Ok(Ok(n)) => {
+                                off += n;
+                                total += n;
+                            }
+                            Ok(Err(err)) => {
+                                if total == 0 {
+                                    err_out = Some(err);
+                                }
+                                break 'chunks;
+                            }
+                            Err(err) => {
+                                if total == 0 {
+                                    err_out = Some(err.into());
+                                }
+                                break 'chunks;
+                            }
+                        }
+                    }
+                }
+                match err_out {
+                    Some(err) => Err(err),
+                    None => Ok(total),
+                }
+            }
         };
         if let Ok(bytes) = result
             && bytes > 0
