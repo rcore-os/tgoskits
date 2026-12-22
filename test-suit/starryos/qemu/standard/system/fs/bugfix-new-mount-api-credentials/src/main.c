@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "test_framework.h"
+#include <limits.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -25,45 +27,62 @@ static void check(int condition, const char *message)
 
 static void check_tmpfs_inode_limit(void)
 {
-    const char *dir = "/tmp/tmpfs-inode-limit";
-    const char *original = "/tmp/tmpfs-inode-limit/original";
-    const char *alias = "/tmp/tmpfs-inode-limit/alias";
-    const char *next = "/tmp/tmpfs-inode-limit/next";
-    if (mkdir(dir, 0700) != 0) {
+    char dir[PATH_MAX];
+    char original[sizeof(dir) + sizeof("/original")];
+    char alias[sizeof(dir) + sizeof("/alias")];
+    char next[sizeof(dir) + sizeof("/next")];
+    if (test_workspace_path(dir, sizeof(dir), "inode-limit") != 0 || mkdir(dir, 0700) != 0) {
         check(0, "create tmpfs mount target");
         return;
     }
+    snprintf(original, sizeof(original), "%s/original", dir);
+    snprintf(alias, sizeof(alias), "%s/alias", dir);
+    snprintf(next, sizeof(next), "%s/next", dir);
+
+    /* Own the quota tmpfs and its files; close/unlink, unmount, then rmdir on either outcome. */
     int mounted = mount("tmpfs", dir, "tmpfs", 0, "nr_inodes=3");
     check(mounted == 0, "mount tmpfs with a three-inode quota");
-    if (mounted != 0) {
-        rmdir(dir);
-        return;
-    }
+    if (mounted != 0)
+        goto remove_directory;
 
     int fd = open(original, O_CREAT | O_EXCL | O_WRONLY, 0600);
     check(fd >= 0, "allocate an inode under the tmpfs quota");
-    if (fd >= 0) {
-        close(fd);
-    }
-    check(link(original, alias) == 0, "charge the extra hard link");
+    int original_exists = fd >= 0;
+    if (original_exists)
+        check(close(fd) == 0, "close original inode");
+    int linked = link(original, alias) == 0;
+    check(linked, "charge the extra hard link");
     struct statvfs usage;
     check(statvfs(dir, &usage) == 0 && usage.f_files == 3 && usage.f_ffree == 0,
           "statvfs reports the exhausted quota");
     errno = 0;
     fd = open(next, O_CREAT | O_EXCL | O_WRONLY, 0600);
     check(fd == -1 && errno == ENOSPC, "reject an inode beyond the quota");
-    if (fd >= 0) {
-        close(fd);
-        unlink(next);
+    int next_exists = fd >= 0;
+    if (next_exists) {
+        check(close(fd) == 0, "close unexpectedly allocated inode");
+        int removed = unlink(next) == 0;
+        check(removed, "remove unexpectedly allocated inode");
+        next_exists = !removed;
     }
-    check(unlink(original) == 0, "remove one of the hard links");
+    int removed = unlink(original) == 0;
+    check(removed, "remove one of the hard links");
+    original_exists = original_exists && !removed;
     fd = open(next, O_CREAT | O_EXCL | O_WRONLY, 0600);
     check(fd >= 0, "reuse the released inode quota with the alias alive");
     if (fd >= 0) {
-        close(fd);
+        next_exists = 1;
+        check(close(fd) == 0, "close reused inode");
     }
-    check(unlink(alias) == 0 && unlink(next) == 0, "remove tmpfs quota test files");
-    check(umount(dir) == 0 && rmdir(dir) == 0, "unmount the quota test tmpfs");
+    if (next_exists)
+        check(unlink(next) == 0, "remove quota test inode");
+    if (linked)
+        check(unlink(alias) == 0, "remove quota test alias");
+    if (original_exists)
+        check(unlink(original) == 0, "remove remaining original inode");
+    check(umount(dir) == 0, "unmount the quota test tmpfs");
+remove_directory:
+    check(rmdir(dir) == 0, "remove the quota mountpoint");
 }
 
 int main(void)

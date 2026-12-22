@@ -8,6 +8,8 @@
  */
 
 #define _GNU_SOURCE
+#include "test_framework.h"
+#include <limits.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -48,58 +50,58 @@ struct capability_data {
     uint32_t inheritable;
 };
 
-static const char *const base = "/tmp/bug-dir-mutation-permissions";
-static const char *const protected_dir = "/tmp/bug-dir-mutation-permissions/protected";
-static const char *const sticky_dir = "/tmp/bug-dir-mutation-permissions/sticky";
-static const char *const source = "/tmp/bug-dir-mutation-permissions/source";
-static const char *const protected_file = "/tmp/bug-dir-mutation-permissions/protected/file";
-static const char *const dac_file = "/tmp/bug-dir-mutation-permissions/dac-file";
-static const char *const dac_owner_file = "/tmp/bug-dir-mutation-permissions/dac-owner";
-static const char *const dac_group_file = "/tmp/bug-dir-mutation-permissions/dac-group";
-static const char *const dac_cap_file = "/tmp/bug-dir-mutation-permissions/dac-cap";
-static const char *const protected_dangling_middle =
-    "/tmp/bug-dir-mutation-permissions/protected/dangling-middle";
-static const char *const protected_dangling_path =
-    "/tmp/bug-dir-mutation-permissions/protected/dangling-middle/leaf";
-static const char *const protected_new_file =
-    "/tmp/bug-dir-mutation-permissions/protected/created-by-symlink";
-static const char *const public_dir = "/tmp/bug-dir-mutation-permissions/public";
-static const char *const readonly_dir = "/tmp/bug-dir-mutation-permissions/readonly";
-static const char *const readonly_existing =
-    "/tmp/bug-dir-mutation-permissions/readonly/existing";
-static const char *const protected_link =
-    "/tmp/bug-dir-mutation-permissions/protected/public-link";
-static const char *const public_link_new =
-    "/tmp/bug-dir-mutation-permissions/public/new-through-link";
-static const char *const protected_link_new =
-    "/tmp/bug-dir-mutation-permissions/protected/public-link/new";
-static const char *const dangling_link =
-    "/tmp/bug-dir-mutation-permissions/dangling-link";
-static const char *const sticky_file = "/tmp/bug-dir-mutation-permissions/sticky/root-file";
-static const char *const sticky_target = "/tmp/bug-dir-mutation-permissions/sticky/root-target";
-static const char *const sticky_child = "/tmp/bug-dir-mutation-permissions/sticky/child-file";
-static const char *const dirfd_parent = "/tmp/bug-dir-mutation-permissions/dirfd-parent";
-static const char *const dirfd_root = "/tmp/bug-dir-mutation-permissions/dirfd-parent/opened";
-static const char *const empty_path_source =
-    "/tmp/bug-dir-mutation-permissions/empty-path-source";
-static const char *const empty_path_link =
-    "/tmp/bug-dir-mutation-permissions/public/empty-path-link";
-static const char *const nonempty_empty_flag_link =
-    "/tmp/bug-dir-mutation-permissions/public/nonempty-empty-flag-link";
-static const char *const dirfd_existing =
-    "/tmp/bug-dir-mutation-permissions/dirfd-parent/opened/existing";
-static const char *const dirfd_created_by_openat =
-    "/tmp/bug-dir-mutation-permissions/dirfd-parent/opened/created-by-openat";
-static const char *const dirfd_created_by_mkdirat =
-    "/tmp/bug-dir-mutation-permissions/dirfd-parent/opened/created-by-mkdirat";
-static const char *const dirfd_created_by_linkat =
-    "/tmp/bug-dir-mutation-permissions/dirfd-parent/opened/created-by-linkat";
-static const char *const dirfd_rename_source =
-    "/tmp/bug-dir-mutation-permissions/dirfd-parent/opened/rename-source";
-static const char *const dirfd_rename_target =
-    "/tmp/bug-dir-mutation-permissions/dirfd-parent/opened/rename-target";
-static const char *const mount_a = "/tmp/bug-dir-mutation-permissions/mount-a";
-static const char *const mount_b = "/tmp/bug-dir-mutation-permissions/mount-b";
+static char base[PATH_MAX];
+static char protected_dir[PATH_MAX + sizeof("/protected")];
+static char sticky_dir[PATH_MAX + sizeof("/sticky")];
+static char source[PATH_MAX + sizeof("/source")];
+static char protected_file[PATH_MAX + sizeof("/protected/file")];
+static char dac_file[PATH_MAX + sizeof("/dac-file")];
+static char dac_owner_file[PATH_MAX + sizeof("/dac-owner")];
+static char dac_group_file[PATH_MAX + sizeof("/dac-group")];
+static char dac_cap_file[PATH_MAX + sizeof("/dac-cap")];
+static char protected_dangling_middle[PATH_MAX + sizeof("/protected/dangling-middle")];
+static char protected_dangling_path[PATH_MAX + sizeof("/protected/dangling-middle/leaf")];
+static char protected_new_file[PATH_MAX + sizeof("/protected/created-by-symlink")];
+static char public_dir[PATH_MAX + sizeof("/public")];
+static char readonly_dir[PATH_MAX + sizeof("/readonly")];
+static char readonly_existing[PATH_MAX + sizeof("/readonly/existing")];
+static char protected_link[PATH_MAX + sizeof("/protected/public-link")];
+static char public_link_new[PATH_MAX + sizeof("/public/new-through-link")];
+static char protected_link_new[PATH_MAX + sizeof("/protected/public-link/new")];
+static char dangling_link[PATH_MAX + sizeof("/dangling-link")];
+static char sticky_file[PATH_MAX + sizeof("/sticky/root-file")];
+static char sticky_target[PATH_MAX + sizeof("/sticky/root-target")];
+static char sticky_child[PATH_MAX + sizeof("/sticky/child-file")];
+static char dirfd_parent[PATH_MAX + sizeof("/dirfd-parent")];
+static char dirfd_root[PATH_MAX + sizeof("/dirfd-parent/opened")];
+static char empty_path_source[PATH_MAX + sizeof("/empty-path-source")];
+static char empty_path_link[PATH_MAX + sizeof("/public/empty-path-link")];
+static char nonempty_empty_flag_link[PATH_MAX + sizeof("/public/nonempty-empty-flag-link")];
+static char dirfd_existing[PATH_MAX + sizeof("/dirfd-parent/opened/existing")];
+static char dirfd_created_by_openat[PATH_MAX + sizeof("/dirfd-parent/opened/created-by-openat")];
+static char dirfd_created_by_mkdirat[PATH_MAX + sizeof("/dirfd-parent/opened/created-by-mkdirat")];
+static char dirfd_created_by_linkat[PATH_MAX + sizeof("/dirfd-parent/opened/created-by-linkat")];
+static char dirfd_rename_source[PATH_MAX + sizeof("/dirfd-parent/opened/rename-source")];
+static char dirfd_rename_target[PATH_MAX + sizeof("/dirfd-parent/opened/rename-target")];
+static char mount_a[PATH_MAX + sizeof("/mount-a")];
+static char mount_b[PATH_MAX + sizeof("/mount-b")];
+static char protected[PATH_MAX + sizeof("/protected")];
+static char protected_hardlink[PATH_MAX + sizeof("/protected/link")];
+static char protected_missing[PATH_MAX + sizeof("/protected/missing")];
+static char protected_missing_dir[PATH_MAX + sizeof("/protected/missing-dir")];
+static char protected_missing_source[PATH_MAX + sizeof("/protected/missing-source")];
+static char protected_new[PATH_MAX + sizeof("/protected/new")];
+static char protected_renamed[PATH_MAX + sizeof("/protected/renamed")];
+static char public_directory_link[PATH_MAX + sizeof("/public/directory-link")];
+static char public_missing[PATH_MAX + sizeof("/public/missing")];
+static char public_missing_link[PATH_MAX + sizeof("/public/missing-link")];
+static char public_missing_rename[PATH_MAX + sizeof("/public/missing-rename")];
+static char public_parent_link[PATH_MAX + sizeof("/public/parent-link")];
+static char readonly_missing[PATH_MAX + sizeof("/readonly/missing")];
+static char sticky_new_dir[PATH_MAX + sizeof("/sticky/new-dir")];
+static char sticky_renamed[PATH_MAX + sizeof("/sticky/renamed")];
+static char sticky_root_dir[PATH_MAX + sizeof("/sticky/root-dir")];
+static char sticky_root_link[PATH_MAX + sizeof("/sticky/root-link")];
 static int dirfd = -1;
 static int empty_path_source_fd = -1;
 
@@ -121,8 +123,7 @@ static int create_file(const char *path)
     if (fd < 0) {
         return -1;
     }
-    close(fd);
-    return 0;
+    return close(fd);
 }
 
 static int create_seeded_file(const char *path, mode_t mode)
@@ -133,12 +134,12 @@ static int create_seeded_file(const char *path, mode_t mode)
         return -1;
     }
     if (fchmod(fd, mode) < 0) {
-        close(fd);
+        if (close(fd) != 0) perror("close seed file");
         return -1;
     }
     ssize_t written = write(fd, contents, sizeof(contents) - 1);
-    close(fd);
-    return written == (ssize_t)(sizeof(contents) - 1) ? 0 : -1;
+    int closed = close(fd);
+    return written == (ssize_t)(sizeof(contents) - 1) && closed == 0 ? 0 : -1;
 }
 
 static int raw_openat(const char *path, int flags)
@@ -159,8 +160,14 @@ static long symlinkat_call(const char *target, const char *linkpath)
 
 static void remove_if_present(const char *path)
 {
-    unlink(path);
-    rmdir(path);
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        check(errno == ENOENT, "identify remaining fixture entry");
+        return;
+    }
+    int result = S_ISDIR(st.st_mode) ? rmdir(path) : unlink(path);
+    if (result != 0) perror(path);
+    check(result == 0, "remove remaining fixture entry");
 }
 
 static void cleanup_dirfd_tree(void)
@@ -231,12 +238,12 @@ static int run_unprivileged_checks(void)
           "renameat2 rejects an empty destination pathname");
 
     errno = 0;
-    check(renameat2_call("/tmp/bug-dir-mutation-permissions/readonly/missing", source, 0) < 0
+    check(renameat2_call(readonly_missing, source, 0) < 0
               && errno == ENOENT,
           "renameat2 reports a missing source before an unwritable source parent");
 
     errno = 0;
-    check(renameat2_call("/tmp/bug-dir-mutation-permissions/public/missing", readonly_dir, 0)
+    check(renameat2_call(public_missing, readonly_dir, 0)
                   < 0
               && errno == ENOENT,
           "renameat2 reports a missing source before an unwritable destination parent");
@@ -246,7 +253,7 @@ static int run_unprivileged_checks(void)
     check(inaccessible < 0 && errno == EACCES,
           "open O_CREAT checks an inaccessible parent before opening an existing target");
     if (inaccessible >= 0) {
-        close(inaccessible);
+        check(close(inaccessible) == 0, "close mutation probe descriptor");
     }
 
     errno = 0;
@@ -254,28 +261,28 @@ static int run_unprivileged_checks(void)
     check(dac_fd < 0 && errno == EACCES,
           "openat denies read access without the selected owner/group/other mode bit");
     if (dac_fd >= 0) {
-        close(dac_fd);
+        check(close(dac_fd) == 0, "close mutation probe descriptor");
     }
     errno = 0;
     dac_fd = raw_openat(dac_file, O_WRONLY);
     check(dac_fd < 0 && errno == EACCES,
           "openat denies write access without the selected owner/group/other mode bit");
     if (dac_fd >= 0) {
-        close(dac_fd);
+        check(close(dac_fd) == 0, "close mutation probe descriptor");
     }
     errno = 0;
     dac_fd = raw_openat(dac_file, O_WRONLY | O_TRUNC);
     check(dac_fd < 0 && errno == EACCES,
           "openat denies O_TRUNC without write permission");
     if (dac_fd >= 0) {
-        close(dac_fd);
+        check(close(dac_fd) == 0, "close mutation probe descriptor");
     }
     errno = 0;
     dac_fd = raw_openat(dac_file, O_RDONLY | O_TRUNC);
     check(dac_fd < 0 && errno == EACCES,
           "openat denies O_RDONLY|O_TRUNC without write permission");
     if (dac_fd >= 0) {
-        close(dac_fd);
+        check(close(dac_fd) == 0, "close mutation probe descriptor");
     }
     struct stat dac_metadata;
     check(stat(dac_file, &dac_metadata) == 0 && dac_metadata.st_size == 6,
@@ -285,28 +292,28 @@ static int run_unprivileged_checks(void)
     dac_fd = raw_openat(dac_file, O_PATH);
     check(dac_fd >= 0, "O_PATH does not require final inode read permission");
     if (dac_fd >= 0) {
-        close(dac_fd);
+        check(close(dac_fd) == 0, "close mutation probe descriptor");
     }
     errno = 0;
     dac_fd = raw_openat(dac_owner_file, O_RDWR);
     check(dac_fd >= 0, "file owner can open a mode-restricted file");
     if (dac_fd >= 0) {
-        close(dac_fd);
+        check(close(dac_fd) == 0, "close mutation probe descriptor");
     }
     errno = 0;
     dac_fd = raw_openat(dac_group_file, O_RDWR);
     check(dac_fd >= 0, "supplementary group membership selects group mode bits");
     if (dac_fd >= 0) {
-        close(dac_fd);
+        check(close(dac_fd) == 0, "close mutation probe descriptor");
     }
 
     errno = 0;
-    check(unlink("/tmp/bug-dir-mutation-permissions/protected/missing") < 0
+    check(unlink(protected_missing) < 0
               && errno == EACCES,
           "unlink checks an unsearchable parent before a missing final entry");
 
     errno = 0;
-    check(rmdir("/tmp/bug-dir-mutation-permissions/protected/missing-dir") < 0
+    check(rmdir(protected_missing_dir) < 0
               && errno == EACCES,
           "rmdir checks an unsearchable parent before a missing final entry");
 
@@ -315,7 +322,7 @@ static int run_unprivileged_checks(void)
     check(dangling_middle < 0 && errno == EACCES,
           "an unsearchable parent beats ENOENT from a dangling intermediate symlink");
     if (dangling_middle >= 0) {
-        close(dangling_middle);
+        check(close(dangling_middle) == 0, "close mutation probe descriptor");
     }
 
     errno = 0;
@@ -323,13 +330,13 @@ static int run_unprivileged_checks(void)
           "mkdir checks an inaccessible parent before an existing target");
 
     errno = 0;
-    check(mkdirat(AT_FDCWD, "/tmp/bug-dir-mutation-permissions/protected/new", 0700) < 0
+    check(mkdirat(AT_FDCWD, protected_new, 0700) < 0
               && errno == EACCES,
           "mkdirat rejects an unwritable parent");
 
     errno = 0;
     check(linkat(AT_FDCWD, source, AT_FDCWD,
-                 "/tmp/bug-dir-mutation-permissions/protected/link", 0) < 0
+                 protected_hardlink, 0) < 0
               && errno == EACCES,
           "linkat rejects an unwritable parent");
 
@@ -341,7 +348,7 @@ static int run_unprivileged_checks(void)
     errno = 0;
     check(dirfd >= 0
               && linkat(dirfd, ".", AT_FDCWD,
-                        "/tmp/bug-dir-mutation-permissions/public/directory-link", 0)
+                        public_directory_link, 0)
                          < 0
               && errno == EPERM,
           "linkat rejects a directory source before rechecking its dirfd parent");
@@ -354,7 +361,7 @@ static int run_unprivileged_checks(void)
         errno = 0;
         check(dirfd >= 0
                   && linkat(dirfd, parent_results[i], AT_FDCWD,
-                            "/tmp/bug-dir-mutation-permissions/public/parent-link", 0) < 0
+                            public_parent_link, 0) < 0
                   && errno == EPERM,
               "linkat final parent is a directory, not a searched ancestor");
         errno = 0;
@@ -369,7 +376,7 @@ static int run_unprivileged_checks(void)
         errno = 0;
         check(dirfd >= 0
                   && linkat(dirfd, parent_searches[i], AT_FDCWD,
-                            "/tmp/bug-dir-mutation-permissions/public/parent-link", 0) < 0
+                            public_parent_link, 0) < 0
                   && errno == EACCES,
               "linkat still checks search when traversal continues after parent");
     }
@@ -385,7 +392,7 @@ static int run_unprivileged_checks(void)
     int opened_dot = dirfd >= 0 ? openat(dirfd, ".", O_RDONLY | O_DIRECTORY) : -1;
     check(opened_dot >= 0, "openat accepts dot through an opened dirfd");
     if (opened_dot >= 0) {
-        close(opened_dot);
+        check(close(opened_dot) == 0, "close mutation probe descriptor");
     }
 
     errno = 0;
@@ -400,13 +407,13 @@ static int run_unprivileged_checks(void)
 
     errno = 0;
     check(renameat2_call(protected_file,
-                         "/tmp/bug-dir-mutation-permissions/protected/renamed", 0)
+                         protected_renamed, 0)
               < 0
               && errno == EACCES,
           "renameat2 rejects an unsearchable parent");
 
     errno = 0;
-    check(mkdir("/tmp/bug-dir-mutation-permissions/protected", 0700) < 0
+    check(mkdir(protected_dir, 0700) < 0
               && errno == EEXIST,
           "mkdir reports an existing target before checking parent write access");
 
@@ -420,7 +427,7 @@ static int run_unprivileged_checks(void)
           "ordinary rename of the same sticky entry is a no-op");
 
     errno = 0;
-    check(rename(sticky_file, "/tmp/bug-dir-mutation-permissions/sticky/renamed") < 0
+    check(rename(sticky_file, sticky_renamed) < 0
               && errno == EPERM,
           "sticky directory protects rename of another user's file");
     check(access(sticky_file, F_OK) == 0, "sticky rename leaves the source unchanged");
@@ -430,17 +437,17 @@ static int run_unprivileged_checks(void)
     check(fd < 0 && errno == EACCES,
           "openat O_CREAT rejects a symlink target in an unwritable directory");
     if (fd >= 0) {
-        close(fd);
+        check(close(fd) == 0, "close mutation probe descriptor");
     }
 
     errno = 0;
-    int through_link = syscall(SYS_openat, AT_FDCWD, protected_link_new,
+    int through_link = (int)syscall(SYS_openat, AT_FDCWD, protected_link_new,
                                O_WRONLY | O_CREAT | O_EXCL, 0600);
     check(through_link < 0 && errno == EACCES,
           "openat checks an inaccessible directory before following a symlink");
     if (through_link >= 0) {
-        close(through_link);
-        unlink(public_link_new);
+        check(close(through_link) == 0, "close mutation probe descriptor");
+        check(unlink(public_link_new) == 0, "remove unexpectedly created symlink target");
     }
     errno = 0;
     check(access(public_link_new, F_OK) < 0 && errno == ENOENT,
@@ -456,31 +463,31 @@ static int run_unprivileged_checks(void)
           "renameat2 checks an inaccessible parent before a missing symlink target");
 
     errno = 0;
-    check(linkat(AT_FDCWD, "/tmp/bug-dir-mutation-permissions/protected/missing-source",
-                 AT_FDCWD, "/tmp/bug-dir-mutation-permissions/public/missing-link", 0)
+    check(linkat(AT_FDCWD, protected_missing_source,
+                 AT_FDCWD, public_missing_link, 0)
                   < 0
               && errno == EACCES,
           "linkat checks the source parent before a missing final entry");
 
     errno = 0;
-    check(renameat2_call("/tmp/bug-dir-mutation-permissions/protected/missing-source",
-                         "/tmp/bug-dir-mutation-permissions/public/missing-rename", 0)
+    check(renameat2_call(protected_missing_source,
+                         public_missing_rename, 0)
               < 0
               && errno == EACCES,
           "renameat2 checks the source parent before a missing final entry");
 
     errno = 0;
-    check(rmdir("/tmp/bug-dir-mutation-permissions/sticky/root-dir") < 0
+    check(rmdir(sticky_root_dir) < 0
               && errno == EPERM,
           "sticky directory protects another user's directory");
 
     errno = 0;
-    check(mkdir("/tmp/bug-dir-mutation-permissions/sticky/new-dir", 0700) == 0,
+    check(mkdir(sticky_new_dir, 0700) == 0,
           "sticky directory still permits creation with write+search access");
 
     errno = 0;
     check(linkat(AT_FDCWD, source, AT_FDCWD,
-                 "/tmp/bug-dir-mutation-permissions/sticky/root-link", 0) < 0
+                 sticky_root_link, 0) < 0
               && errno == EPERM,
           "linkat rejects a hard link to another user's file");
 
@@ -527,13 +534,13 @@ static int run_unprivileged_checks(void)
         int opened = openat(dirfd, "existing", O_RDONLY);
         check(opened >= 0, "openat uses the opened dirfd as permission boundary");
         if (opened >= 0) {
-            close(opened);
+            check(close(opened) == 0, "close mutation probe descriptor");
         }
 
         opened = openat(dirfd, "created-by-openat", O_WRONLY | O_CREAT | O_EXCL, 0600);
         check(opened >= 0, "openat O_CREAT does not recheck the dirfd parent");
         if (opened >= 0) {
-            close(opened);
+            check(close(opened) == 0, "close mutation probe descriptor");
         }
 
         check(mkdirat(dirfd, "created-by-mkdirat", 0700) == 0,
@@ -545,7 +552,7 @@ static int run_unprivileged_checks(void)
 
         opened = openat(dirfd, "rename-source", O_WRONLY | O_CREAT | O_EXCL, 0600);
         if (opened >= 0) {
-            close(opened);
+            check(close(opened) == 0, "close mutation probe descriptor");
         }
         errno = 0;
         check(syscall(SYS_renameat2, dirfd, "rename-source", dirfd, "rename-target", 0) == 0,
@@ -584,7 +591,7 @@ static int run_dac_read_search_checks(void)
     check(fd >= 0,
           "CAP_DAC_READ_SEARCH permits reading through an unsearchable parent");
     if (fd >= 0) {
-        close(fd);
+        check(close(fd) == 0, "close mutation probe descriptor");
     }
 
     errno = 0;
@@ -592,7 +599,7 @@ static int run_dac_read_search_checks(void)
     check(fd < 0 && errno == EACCES,
           "CAP_DAC_READ_SEARCH does not grant write access to a protected inode");
     if (fd >= 0) {
-        close(fd);
+        check(close(fd) == 0, "close mutation probe descriptor");
     }
 
     errno = 0;
@@ -608,7 +615,7 @@ static int run_dac_read_search_checks(void)
     check(fd < 0 && errno == EACCES,
           "CAP_DAC_READ_SEARCH cannot create through a dangling link without write access");
     if (fd >= 0) {
-        close(fd);
+        check(close(fd) == 0, "close mutation probe descriptor");
     }
 
     data[0].effective |= 1U << CAP_DAC_OVERRIDE;
@@ -620,7 +627,7 @@ static int run_dac_read_search_checks(void)
     fd = raw_openat(dac_cap_file, O_WRONLY);
     check(fd >= 0, "CAP_DAC_OVERRIDE permits opening a protected inode for writing");
     if (fd >= 0) {
-        close(fd);
+        check(close(fd) == 0, "close mutation probe descriptor");
     }
 
     return failures == 0 ? 0 : 1;
@@ -633,7 +640,9 @@ static void test_cross_mount_same_inode_rename(void)
     int mounted_a = 0;
     int mounted_b = 0;
 
-    if (mkdir(mount_a, 0755) < 0 || mkdir(mount_b, 0755) < 0) {
+    int made_b = 0;
+    int made_a = mkdir(mount_a, 0755) == 0;
+    if (!made_a || !(made_b = mkdir(mount_b, 0755) == 0)) {
         check(0, "mount independent filesystems for cross-device rename");
         goto cleanup;
     }
@@ -654,12 +663,8 @@ static void test_cross_mount_same_inode_rename(void)
     if (fd_a >= 0 && fd_b >= 0) {
         int file_a = openat(fd_a, "same-inode", O_WRONLY | O_CREAT | O_EXCL, 0600);
         int file_b = openat(fd_b, "same-inode", O_WRONLY | O_CREAT | O_EXCL, 0600);
-        if (file_a >= 0) {
-            close(file_a);
-        }
-        if (file_b >= 0) {
-            close(file_b);
-        }
+        if (file_b >= 0) check(close(file_b) == 0, "close second inode");
+        if (file_a >= 0) check(close(file_a) == 0, "close first inode");
 
         struct stat stat_a;
         struct stat stat_b;
@@ -675,27 +680,84 @@ static void test_cross_mount_same_inode_rename(void)
               "cross-mount rename leaves both entries unchanged");
     }
 cleanup:
-    if (fd_a >= 0) {
-        close(fd_a);
-    }
-    if (fd_b >= 0) {
-        close(fd_b);
-    }
-    if (mounted_b) {
-        umount(mount_b);
-    }
-    if (mounted_a) {
-        umount(mount_a);
-    }
-    rmdir(mount_b);
-    rmdir(mount_a);
+    if (fd_b >= 0) check(close(fd_b) == 0, "close second mount root");
+    if (fd_a >= 0) check(close(fd_a) == 0, "close first mount root");
+    if (mounted_b) check(umount(mount_b) == 0, "unmount second tmpfs");
+    if (mounted_a) check(umount(mount_a) == 0, "unmount first tmpfs");
+    if (made_b) check(rmdir(mount_b) == 0, "remove second mountpoint");
+    if (made_a) check(rmdir(mount_a) == 0, "remove first mountpoint");
 }
 
 int main(void)
 {
-    cleanup_dirfd_tree();
-    remove_if_present(base);
-    check(mkdir(base, 0755) == 0, "create test root");
+    if (test_workspace_path(base, sizeof(base), "permissions") != 0 ||
+        mkdir(base, 0755) != 0) {
+        perror("create private fixture");
+        return EXIT_FAILURE;
+    }
+    snprintf(protected_dir, sizeof(protected_dir), "%s/protected", base);
+    snprintf(sticky_dir, sizeof(sticky_dir), "%s/sticky", base);
+    snprintf(source, sizeof(source), "%s/source", base);
+    snprintf(protected_file, sizeof(protected_file), "%s/protected/file", base);
+    snprintf(dac_file, sizeof(dac_file), "%s/dac-file", base);
+    snprintf(dac_owner_file, sizeof(dac_owner_file), "%s/dac-owner", base);
+    snprintf(dac_group_file, sizeof(dac_group_file), "%s/dac-group", base);
+    snprintf(dac_cap_file, sizeof(dac_cap_file), "%s/dac-cap", base);
+    snprintf(protected_dangling_middle, sizeof(protected_dangling_middle), "%s/protected/dangling-middle", base);
+    snprintf(protected_dangling_path, sizeof(protected_dangling_path), "%s/protected/dangling-middle/leaf", base);
+    snprintf(protected_new_file, sizeof(protected_new_file), "%s/protected/created-by-symlink", base);
+    snprintf(public_dir, sizeof(public_dir), "%s/public", base);
+    snprintf(readonly_dir, sizeof(readonly_dir), "%s/readonly", base);
+    snprintf(readonly_existing, sizeof(readonly_existing), "%s/readonly/existing", base);
+    snprintf(protected_link, sizeof(protected_link), "%s/protected/public-link", base);
+    snprintf(public_link_new, sizeof(public_link_new), "%s/public/new-through-link", base);
+    snprintf(protected_link_new, sizeof(protected_link_new), "%s/protected/public-link/new", base);
+    snprintf(dangling_link, sizeof(dangling_link), "%s/dangling-link", base);
+    snprintf(sticky_file, sizeof(sticky_file), "%s/sticky/root-file", base);
+    snprintf(sticky_target, sizeof(sticky_target), "%s/sticky/root-target", base);
+    snprintf(sticky_child, sizeof(sticky_child), "%s/sticky/child-file", base);
+    snprintf(dirfd_parent, sizeof(dirfd_parent), "%s/dirfd-parent", base);
+    snprintf(dirfd_root, sizeof(dirfd_root), "%s/dirfd-parent/opened", base);
+    snprintf(empty_path_source, sizeof(empty_path_source), "%s/empty-path-source", base);
+    snprintf(empty_path_link, sizeof(empty_path_link), "%s/public/empty-path-link", base);
+    snprintf(nonempty_empty_flag_link, sizeof(nonempty_empty_flag_link), "%s/public/nonempty-empty-flag-link", base);
+    snprintf(dirfd_existing, sizeof(dirfd_existing), "%s/dirfd-parent/opened/existing", base);
+    snprintf(dirfd_created_by_openat, sizeof(dirfd_created_by_openat), "%s/dirfd-parent/opened/created-by-openat", base);
+    snprintf(dirfd_created_by_mkdirat, sizeof(dirfd_created_by_mkdirat), "%s/dirfd-parent/opened/created-by-mkdirat", base);
+    snprintf(dirfd_created_by_linkat, sizeof(dirfd_created_by_linkat), "%s/dirfd-parent/opened/created-by-linkat", base);
+    snprintf(dirfd_rename_source, sizeof(dirfd_rename_source), "%s/dirfd-parent/opened/rename-source", base);
+    snprintf(dirfd_rename_target, sizeof(dirfd_rename_target), "%s/dirfd-parent/opened/rename-target", base);
+    snprintf(mount_a, sizeof(mount_a), "%s/mount-a", base);
+    snprintf(mount_b, sizeof(mount_b), "%s/mount-b", base);
+    snprintf(protected, sizeof(protected), "%s/protected", base);
+    snprintf(protected_hardlink, sizeof(protected_hardlink), "%s/protected/link", base);
+    snprintf(protected_missing, sizeof(protected_missing), "%s/protected/missing", base);
+    snprintf(protected_missing_dir, sizeof(protected_missing_dir), "%s/protected/missing-dir", base);
+    snprintf(protected_missing_source, sizeof(protected_missing_source), "%s/protected/missing-source", base);
+    snprintf(protected_new, sizeof(protected_new), "%s/protected/new", base);
+    snprintf(protected_renamed, sizeof(protected_renamed), "%s/protected/renamed", base);
+    snprintf(public_directory_link, sizeof(public_directory_link), "%s/public/directory-link", base);
+    snprintf(public_missing, sizeof(public_missing), "%s/public/missing", base);
+    snprintf(public_missing_link, sizeof(public_missing_link), "%s/public/missing-link", base);
+    snprintf(public_missing_rename, sizeof(public_missing_rename), "%s/public/missing-rename", base);
+    snprintf(public_parent_link, sizeof(public_parent_link), "%s/public/parent-link", base);
+    snprintf(readonly_missing, sizeof(readonly_missing), "%s/readonly/missing", base);
+    snprintf(sticky_new_dir, sizeof(sticky_new_dir), "%s/sticky/new-dir", base);
+    snprintf(sticky_renamed, sizeof(sticky_renamed), "%s/sticky/renamed", base);
+    snprintf(sticky_root_dir, sizeof(sticky_root_dir), "%s/sticky/root-dir", base);
+    snprintf(sticky_root_link, sizeof(sticky_root_link), "%s/sticky/root-link", base);
+
+    /* Save the runner directory's mode for the credential checks; reap children, close
+     * descriptors, remove entries and restore that mode on both outcomes. */
+    const char *runner_dir = getenv("STARRY_TEST_TMPDIR");
+    struct stat runner_stat;
+    int changed_mode = 0;
+    if (stat(runner_dir, &runner_stat) != 0 ||
+        chmod(runner_dir, (runner_stat.st_mode & 07777) | 0111) != 0) {
+        check(0, "allow child credentials to traverse the workspace");
+        goto cleanup;
+    }
+    changed_mode = 1;
     check(mkdir(protected_dir, 0700) == 0, "create protected directory");
     check(mkdir(public_dir, 0777) == 0, "create public directory");
     check(chmod(public_dir, 0777) == 0, "make public directory writable");
@@ -732,7 +794,7 @@ int main(void)
           "sticky directory keeps mode 01777 after setup");
     check(create_file(sticky_file) == 0, "create sticky victim");
     check(create_file(sticky_target) == 0, "create sticky replacement target");
-    check(mkdir("/tmp/bug-dir-mutation-permissions/sticky/root-dir", 0700) == 0,
+    check(mkdir(sticky_root_dir, 0700) == 0,
           "create sticky directory victim");
 
     check(mkdir(dirfd_parent, 0755) == 0, "create dirfd parent");
@@ -756,10 +818,15 @@ int main(void)
         _exit(result);
     }
     int status = 0;
-    int waited = waitpid(child, &status, 0);
-    check(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+    pid_t waited = -1;
+    if (child > 0) {
+        do {
+            waited = waitpid(child, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+    }
+    check(child > 0 && waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
           "all unprivileged mutations are rejected or authorized");
-    if (waited == child && WIFSIGNALED(status)) {
+    if (child > 0 && waited == child && WIFSIGNALED(status)) {
         printf("FAIL: unprivileged child terminated by signal %d\n", WTERMSIG(status));
     }
 
@@ -771,18 +838,31 @@ int main(void)
         _exit(result);
     }
     status = 0;
-    waited = waitpid(child, &status, 0);
-    check(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+    waited = -1;
+    if (child > 0) {
+        do {
+            waited = waitpid(child, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+    }
+    check(child > 0 && waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
           "CAP_DAC_READ_SEARCH bypasses only read/search checks");
-    if (waited == child && WIFSIGNALED(status)) {
+    if (child > 0 && waited == child && WIFSIGNALED(status)) {
         printf("FAIL: CAP_DAC_READ_SEARCH child terminated by signal %d\n",
                WTERMSIG(status));
     }
 
-    remove_if_present("/tmp/bug-dir-mutation-permissions/sticky/new-dir");
-    remove_if_present("/tmp/bug-dir-mutation-permissions/sticky/root-dir");
+cleanup:
+    if (dirfd >= 0) check(close(dirfd) == 0, "close retained dirfd");
+    if (empty_path_source_fd >= 0)
+        check(close(empty_path_source_fd) == 0, "close AT_EMPTY_PATH source");
+    cleanup_dirfd_tree();
+    remove_if_present(sticky_new_dir);
+    remove_if_present(sticky_root_dir);
     remove_if_present(sticky_target);
     remove_if_present(sticky_file);
+    remove_if_present(sticky_renamed);
+    remove_if_present(sticky_root_link);
+    remove_if_present(sticky_child);
     remove_if_present(sticky_dir);
     remove_if_present(dangling_link);
     remove_if_present(protected_dangling_middle);
@@ -795,19 +875,23 @@ int main(void)
     remove_if_present(public_link_new);
     remove_if_present(readonly_dir);
     remove_if_present(protected_link);
+    remove_if_present(protected_new);
+    remove_if_present(protected_renamed);
+    remove_if_present(protected_hardlink);
     remove_if_present(protected_dir);
     remove_if_present(empty_path_link);
+    remove_if_present(mount_b);
+    remove_if_present(mount_a);
+    remove_if_present(public_directory_link);
+    remove_if_present(public_parent_link);
+    remove_if_present(public_missing_link);
+    remove_if_present(public_missing_rename);
     remove_if_present(public_dir);
     remove_if_present(source);
-    if (empty_path_source_fd >= 0) {
-        close(empty_path_source_fd);
-    }
     remove_if_present(empty_path_source);
-    if (dirfd >= 0) {
-        close(dirfd);
-    }
-    cleanup_dirfd_tree();
     remove_if_present(base);
+    if (changed_mode)
+        check(chmod(runner_dir, runner_stat.st_mode & 07777) == 0, "restore workspace mode");
 
     printf("DIR_MUTATION_PERMISSIONS_TEST_%s\n", failures == 0 ? "PASSED" : "FAILED");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

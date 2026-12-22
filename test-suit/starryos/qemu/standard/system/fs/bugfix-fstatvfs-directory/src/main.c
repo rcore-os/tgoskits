@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "test_framework.h"
+#include <limits.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 /* Linux include/linux/statfs.h; not exposed by libc's statvfs headers. */
@@ -39,11 +42,11 @@ static void verify_root_filesystem_statistics(void)
     if (root_fd < 0) {
         return;
     }
-    int path_result = syscall(SYS_statfs, "/", &by_path);
+    long path_result = syscall(SYS_statfs, "/", &by_path);
     expect_true(path_result == 0, "statfs reports root filesystem");
-    int fd_result = syscall(SYS_fstatfs, root_fd, &by_fd);
+    long fd_result = syscall(SYS_fstatfs, root_fd, &by_fd);
     expect_true(fd_result == 0, "fstatfs reports root filesystem");
-    close(root_fd);
+    expect_true(close(root_fd) == 0, "close root directory fd");
     if (path_result != 0 || fd_result != 0) {
         return;
     }
@@ -63,11 +66,11 @@ static void verify_root_filesystem_statistics(void)
                 && by_fd.f_bfree <= by_fd.f_blocks
                 && by_fd.f_bavail <= by_fd.f_bfree,
                 "root fd capacity is consistent");
-    if (by_path.f_bsize <= 0 || by_path.f_blocks > UINT64_MAX / by_path.f_bsize) {
+    if (by_path.f_bsize <= 0 || by_path.f_blocks > UINT64_MAX / (uint64_t)by_path.f_bsize) {
         expect_true(0, "root filesystem byte size is representable");
         return;
     }
-    const uint64_t capacity = (uint64_t)by_path.f_blocks * by_path.f_bsize;
+    const uint64_t capacity = (uint64_t)by_path.f_blocks * (uint64_t)by_path.f_bsize;
     printf("STARRY_ROOT_STATFS_BYTES=%llu\n", (unsigned long long)capacity);
     const char *expected = getenv("STARRY_ROOT_EXPECTED_BYTES");
     if (expected != NULL) {
@@ -98,13 +101,18 @@ static void verify_readonly_mount_flags(const char *path)
 
 int main(void)
 {
-    const char *directory_path = "/tmp/bugfix-fstatvfs-directory";
+    char directory_path[PATH_MAX];
 
     printf("=== bugfix-fstatvfs-directory ===\n");
     verify_root_filesystem_statistics();
-    expect_true(mkdir(directory_path, 0700) == 0, "create tmpfs mountpoint");
-    verify_readonly_mount_flags(directory_path);
-    rmdir(directory_path);
+    /* Own the mountpoint and tmpfs; unmount before removing the directory even on failure. */
+    if (test_workspace_path(directory_path, sizeof(directory_path), "statvfs") != 0
+        || mkdir(directory_path, 0700) != 0) {
+        expect_true(0, "create tmpfs mountpoint");
+    } else {
+        verify_readonly_mount_flags(directory_path);
+        expect_true(rmdir(directory_path) == 0, "remove tmpfs mountpoint");
+    }
 
     printf("=== Results: %d passed, %d failed ===\n", passed, failed);
     if (failed == 0) {
