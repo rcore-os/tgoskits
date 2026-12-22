@@ -162,12 +162,15 @@ static void remove_if_present(const char *path)
 {
     struct stat st;
     if (lstat(path, &st) != 0) {
-        check(errno == ENOENT, "identify remaining fixture entry");
+        CHECK_CLEANUP(errno == ENOENT, path);
         return;
     }
     int result = S_ISDIR(st.st_mode) ? rmdir(path) : unlink(path);
-    if (result != 0) perror(path);
-    check(result == 0, "remove remaining fixture entry");
+    char operation[PATH_MAX + 96];
+    int saved = errno;
+    snprintf(operation, sizeof(operation), "remove fixture entry: %s", path);
+    errno = saved;
+    CHECK_CLEANUP(result == 0, operation);
 }
 
 static void cleanup_dirfd_tree(void)
@@ -253,7 +256,7 @@ static int run_unprivileged_checks(void)
     check(inaccessible < 0 && errno == EACCES,
           "open O_CREAT checks an inaccessible parent before opening an existing target");
     if (inaccessible >= 0) {
-        check(close(inaccessible) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(inaccessible) == 0, "close mutation probe descriptor");
     }
 
     errno = 0;
@@ -261,28 +264,28 @@ static int run_unprivileged_checks(void)
     check(dac_fd < 0 && errno == EACCES,
           "openat denies read access without the selected owner/group/other mode bit");
     if (dac_fd >= 0) {
-        check(close(dac_fd) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(dac_fd) == 0, "close mutation probe descriptor");
     }
     errno = 0;
     dac_fd = raw_openat(dac_file, O_WRONLY);
     check(dac_fd < 0 && errno == EACCES,
           "openat denies write access without the selected owner/group/other mode bit");
     if (dac_fd >= 0) {
-        check(close(dac_fd) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(dac_fd) == 0, "close mutation probe descriptor");
     }
     errno = 0;
     dac_fd = raw_openat(dac_file, O_WRONLY | O_TRUNC);
     check(dac_fd < 0 && errno == EACCES,
           "openat denies O_TRUNC without write permission");
     if (dac_fd >= 0) {
-        check(close(dac_fd) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(dac_fd) == 0, "close mutation probe descriptor");
     }
     errno = 0;
     dac_fd = raw_openat(dac_file, O_RDONLY | O_TRUNC);
     check(dac_fd < 0 && errno == EACCES,
           "openat denies O_RDONLY|O_TRUNC without write permission");
     if (dac_fd >= 0) {
-        check(close(dac_fd) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(dac_fd) == 0, "close mutation probe descriptor");
     }
     struct stat dac_metadata;
     check(stat(dac_file, &dac_metadata) == 0 && dac_metadata.st_size == 6,
@@ -292,19 +295,19 @@ static int run_unprivileged_checks(void)
     dac_fd = raw_openat(dac_file, O_PATH);
     check(dac_fd >= 0, "O_PATH does not require final inode read permission");
     if (dac_fd >= 0) {
-        check(close(dac_fd) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(dac_fd) == 0, "close mutation probe descriptor");
     }
     errno = 0;
     dac_fd = raw_openat(dac_owner_file, O_RDWR);
     check(dac_fd >= 0, "file owner can open a mode-restricted file");
     if (dac_fd >= 0) {
-        check(close(dac_fd) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(dac_fd) == 0, "close mutation probe descriptor");
     }
     errno = 0;
     dac_fd = raw_openat(dac_group_file, O_RDWR);
     check(dac_fd >= 0, "supplementary group membership selects group mode bits");
     if (dac_fd >= 0) {
-        check(close(dac_fd) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(dac_fd) == 0, "close mutation probe descriptor");
     }
 
     errno = 0;
@@ -322,7 +325,7 @@ static int run_unprivileged_checks(void)
     check(dangling_middle < 0 && errno == EACCES,
           "an unsearchable parent beats ENOENT from a dangling intermediate symlink");
     if (dangling_middle >= 0) {
-        check(close(dangling_middle) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(dangling_middle) == 0, "close mutation probe descriptor");
     }
 
     errno = 0;
@@ -392,7 +395,7 @@ static int run_unprivileged_checks(void)
     int opened_dot = dirfd >= 0 ? openat(dirfd, ".", O_RDONLY | O_DIRECTORY) : -1;
     check(opened_dot >= 0, "openat accepts dot through an opened dirfd");
     if (opened_dot >= 0) {
-        check(close(opened_dot) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(opened_dot) == 0, "close mutation probe descriptor");
     }
 
     errno = 0;
@@ -437,7 +440,7 @@ static int run_unprivileged_checks(void)
     check(fd < 0 && errno == EACCES,
           "openat O_CREAT rejects a symlink target in an unwritable directory");
     if (fd >= 0) {
-        check(close(fd) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(fd) == 0, "close mutation probe descriptor");
     }
 
     errno = 0;
@@ -446,8 +449,8 @@ static int run_unprivileged_checks(void)
     check(through_link < 0 && errno == EACCES,
           "openat checks an inaccessible directory before following a symlink");
     if (through_link >= 0) {
-        check(close(through_link) == 0, "close mutation probe descriptor");
-        check(unlink(public_link_new) == 0, "remove unexpectedly created symlink target");
+        CHECK_CLEANUP(close(through_link) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(unlink(public_link_new) == 0, "remove unexpectedly created symlink target");
     }
     errno = 0;
     check(access(public_link_new, F_OK) < 0 && errno == ENOENT,
@@ -534,13 +537,13 @@ static int run_unprivileged_checks(void)
         int opened = openat(dirfd, "existing", O_RDONLY);
         check(opened >= 0, "openat uses the opened dirfd as permission boundary");
         if (opened >= 0) {
-            check(close(opened) == 0, "close mutation probe descriptor");
+            CHECK_CLEANUP(close(opened) == 0, "close mutation probe descriptor");
         }
 
         opened = openat(dirfd, "created-by-openat", O_WRONLY | O_CREAT | O_EXCL, 0600);
         check(opened >= 0, "openat O_CREAT does not recheck the dirfd parent");
         if (opened >= 0) {
-            check(close(opened) == 0, "close mutation probe descriptor");
+            CHECK_CLEANUP(close(opened) == 0, "close mutation probe descriptor");
         }
 
         check(mkdirat(dirfd, "created-by-mkdirat", 0700) == 0,
@@ -552,14 +555,14 @@ static int run_unprivileged_checks(void)
 
         opened = openat(dirfd, "rename-source", O_WRONLY | O_CREAT | O_EXCL, 0600);
         if (opened >= 0) {
-            check(close(opened) == 0, "close mutation probe descriptor");
+            CHECK_CLEANUP(close(opened) == 0, "close mutation probe descriptor");
         }
         errno = 0;
         check(syscall(SYS_renameat2, dirfd, "rename-source", dirfd, "rename-target", 0) == 0,
               "renameat2 does not recheck the dirfd parent");
     }
 
-    return failures == 0 ? 0 : 1;
+    return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : (failures != 0);
 }
 
 static int run_dac_read_search_checks(void)
@@ -591,7 +594,7 @@ static int run_dac_read_search_checks(void)
     check(fd >= 0,
           "CAP_DAC_READ_SEARCH permits reading through an unsearchable parent");
     if (fd >= 0) {
-        check(close(fd) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(fd) == 0, "close mutation probe descriptor");
     }
 
     errno = 0;
@@ -599,7 +602,7 @@ static int run_dac_read_search_checks(void)
     check(fd < 0 && errno == EACCES,
           "CAP_DAC_READ_SEARCH does not grant write access to a protected inode");
     if (fd >= 0) {
-        check(close(fd) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(fd) == 0, "close mutation probe descriptor");
     }
 
     errno = 0;
@@ -615,7 +618,7 @@ static int run_dac_read_search_checks(void)
     check(fd < 0 && errno == EACCES,
           "CAP_DAC_READ_SEARCH cannot create through a dangling link without write access");
     if (fd >= 0) {
-        check(close(fd) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(fd) == 0, "close mutation probe descriptor");
     }
 
     data[0].effective |= 1U << CAP_DAC_OVERRIDE;
@@ -627,10 +630,10 @@ static int run_dac_read_search_checks(void)
     fd = raw_openat(dac_cap_file, O_WRONLY);
     check(fd >= 0, "CAP_DAC_OVERRIDE permits opening a protected inode for writing");
     if (fd >= 0) {
-        check(close(fd) == 0, "close mutation probe descriptor");
+        CHECK_CLEANUP(close(fd) == 0, "close mutation probe descriptor");
     }
 
-    return failures == 0 ? 0 : 1;
+    return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : (failures != 0);
 }
 
 static void test_cross_mount_same_inode_rename(void)
@@ -663,8 +666,8 @@ static void test_cross_mount_same_inode_rename(void)
     if (fd_a >= 0 && fd_b >= 0) {
         int file_a = openat(fd_a, "same-inode", O_WRONLY | O_CREAT | O_EXCL, 0600);
         int file_b = openat(fd_b, "same-inode", O_WRONLY | O_CREAT | O_EXCL, 0600);
-        if (file_b >= 0) check(close(file_b) == 0, "close second inode");
-        if (file_a >= 0) check(close(file_a) == 0, "close first inode");
+        if (file_b >= 0) CHECK_CLEANUP(close(file_b) == 0, "close second inode");
+        if (file_a >= 0) CHECK_CLEANUP(close(file_a) == 0, "close first inode");
 
         struct stat stat_a;
         struct stat stat_b;
@@ -680,16 +683,17 @@ static void test_cross_mount_same_inode_rename(void)
               "cross-mount rename leaves both entries unchanged");
     }
 cleanup:
-    if (fd_b >= 0) check(close(fd_b) == 0, "close second mount root");
-    if (fd_a >= 0) check(close(fd_a) == 0, "close first mount root");
-    if (mounted_b) check(umount(mount_b) == 0, "unmount second tmpfs");
-    if (mounted_a) check(umount(mount_a) == 0, "unmount first tmpfs");
-    if (made_b) check(rmdir(mount_b) == 0, "remove second mountpoint");
-    if (made_a) check(rmdir(mount_a) == 0, "remove first mountpoint");
+    if (fd_b >= 0) CHECK_CLEANUP(close(fd_b) == 0, "close second mount root");
+    if (fd_a >= 0) CHECK_CLEANUP(close(fd_a) == 0, "close first mount root");
+    if (mounted_b) CHECK_CLEANUP(umount(mount_b) == 0, "unmount second tmpfs");
+    if (mounted_a) CHECK_CLEANUP(umount(mount_a) == 0, "unmount first tmpfs");
+    if (made_b) CHECK_CLEANUP(rmdir(mount_b) == 0, "remove second mountpoint");
+    if (made_a) CHECK_CLEANUP(rmdir(mount_a) == 0, "remove first mountpoint");
 }
 
 int main(void)
 {
+    TEST_START("dir-mutation-permissions");
     if (test_workspace_path(base, sizeof(base), "permissions") != 0 ||
         mkdir(base, 0755) != 0) {
         perror("create private fixture");
@@ -809,6 +813,8 @@ int main(void)
     check(chmod(dirfd_parent, 0700) == 0, "remove search permission from dirfd parent");
 
     test_cross_mount_same_inode_rename();
+    if (__cleanup_failure)
+        goto cleanup;
 
     pid_t child = fork();
     check(child >= 0, "fork unprivileged test process");
@@ -824,12 +830,21 @@ int main(void)
             waited = waitpid(child, &status, 0);
         } while (waited < 0 && errno == EINTR);
     }
+    if (child > 0) {
+        CHECK_CLEANUP(waited == child, "reap directory mutation child");
+        errno = 0;
+        CHECK_CLEANUP(waited != child || !WIFEXITED(status) ||
+                      WEXITSTATUS(status) != STARRY_TEST_STATUS_CLEANUP_FAILED,
+                      "verify directory mutation child cleanup");
+    }
     check(child > 0 && waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
           "all unprivileged mutations are rejected or authorized");
     if (child > 0 && waited == child && WIFSIGNALED(status)) {
         printf("FAIL: unprivileged child terminated by signal %d\n", WTERMSIG(status));
     }
 
+    if (__cleanup_failure)
+        goto cleanup;
     child = fork();
     check(child >= 0, "fork CAP_DAC_READ_SEARCH test process");
     if (child == 0) {
@@ -844,6 +859,13 @@ int main(void)
             waited = waitpid(child, &status, 0);
         } while (waited < 0 && errno == EINTR);
     }
+    if (child > 0) {
+        CHECK_CLEANUP(waited == child, "reap directory mutation child");
+        errno = 0;
+        CHECK_CLEANUP(waited != child || !WIFEXITED(status) ||
+                      WEXITSTATUS(status) != STARRY_TEST_STATUS_CLEANUP_FAILED,
+                      "verify directory mutation child cleanup");
+    }
     check(child > 0 && waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
           "CAP_DAC_READ_SEARCH bypasses only read/search checks");
     if (child > 0 && waited == child && WIFSIGNALED(status)) {
@@ -852,9 +874,9 @@ int main(void)
     }
 
 cleanup:
-    if (dirfd >= 0) check(close(dirfd) == 0, "close retained dirfd");
+    if (dirfd >= 0) CHECK_CLEANUP(close(dirfd) == 0, "close retained dirfd");
     if (empty_path_source_fd >= 0)
-        check(close(empty_path_source_fd) == 0, "close AT_EMPTY_PATH source");
+        CHECK_CLEANUP(close(empty_path_source_fd) == 0, "close AT_EMPTY_PATH source");
     cleanup_dirfd_tree();
     remove_if_present(sticky_new_dir);
     remove_if_present(sticky_root_dir);
@@ -890,9 +912,15 @@ cleanup:
     remove_if_present(source);
     remove_if_present(empty_path_source);
     remove_if_present(base);
-    if (changed_mode)
-        check(chmod(runner_dir, runner_stat.st_mode & 07777) == 0, "restore workspace mode");
+    if (changed_mode) {
+        CHECK_CLEANUP(chmod(runner_dir, runner_stat.st_mode & 07777) == 0, "restore workspace mode");
+        struct stat restored;
+        errno = 0;
+        CHECK_CLEANUP(stat(runner_dir, &restored) == 0 &&
+                      (restored.st_mode & 07777) == (runner_stat.st_mode & 07777),
+                      "verify restored workspace mode");
+    }
 
-    printf("DIR_MUTATION_PERMISSIONS_TEST_%s\n", failures == 0 ? "PASSED" : "FAILED");
-    return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    printf("DIR_MUTATION_PERMISSIONS_TEST_%s\n", failures == 0 && !__cleanup_failure ? "PASSED" : "FAILED");
+    return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : (failures != 0);
 }

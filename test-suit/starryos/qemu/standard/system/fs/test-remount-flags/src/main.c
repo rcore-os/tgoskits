@@ -21,12 +21,11 @@ static long remount_tmp(unsigned long flags) {
     return syscall(SYS_mount, NULL, "/tmp", NULL, MS_REMOUNT | flags, NULL);
 }
 
-static void release(int result, const char *operation, int *failed)
+static void release(long result, const char *operation, int *failed)
 {
-    if (result != 0) {
-        perror(operation);
+    CHECK_CLEANUP(result == 0, operation);
+    if (result != 0)
         *failed = 1;
-    }
 }
 
 /* Mount options are namespace local; the last field is Starry's separate shared
@@ -50,10 +49,11 @@ static int read_superblock_readonly(const char *target, int *readonly)
         }
         break;
     }
+    int read_error = ferror(mountinfo) ? errno : 0;
     int closed = fclose(mountinfo);
     if (closed != 0) return -1;
     if (!found) {
-        errno = EINVAL;
+        errno = read_error ? read_error : EINVAL;
         return -1;
     }
     return 0;
@@ -116,10 +116,8 @@ static int verify_remount_readonly_transition(void)
 cleanup:
     if (fd >= 0) release(close(fd), "close remount probe", &failed);
     if (created) {
-        if (!writable && remount_tmp(0) < 0) {
-            perror("make /tmp writable to remove unexpected probe");
-            failed = 1;
-        }
+        if (!writable)
+            release(remount_tmp(0), "make /tmp writable to remove unexpected probe", &failed);
         release(unlink(path), "remove remount probe", &failed);
     }
     return failed;
@@ -138,11 +136,9 @@ static int verify_remount_atime_preservation(void) {
                 stat.f_flag);
         return 1;
     }
-    if (remount_tmp(MS_RELATIME) < 0) {
-        perror("restore /tmp relatime");
-        return 1;
-    }
-    return 0;
+    int failed = 0;
+    release(remount_tmp(MS_RELATIME), "restore /tmp relatime", &failed);
+    return failed;
 }
 
 static const char promotion_payload[] = "persisted after readonly promotion";
@@ -209,10 +205,9 @@ static int verify_readonly_promotion(const char *target, const char *path,
     }
     release(close(fd), "close writable promotion payload", &failed);
     if (failed) return 1;
-    if (syscall(SYS_mount, NULL, target, NULL, MS_REMOUNT | MS_RDONLY, NULL) < 0) {
-        perror("restore readonly filesystem");
-        return 1;
-    }
+    release(syscall(SYS_mount, NULL, target, NULL, MS_REMOUNT | MS_RDONLY, NULL),
+            "restore readonly filesystem", &failed);
+    if (failed) return 1;
     fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY, 0);
     if (fd < 0 || syscall(SYS_read, fd, contents, sizeof(contents)) != (ssize_t)sizeof(contents)
         || memcmp(contents, promotion_payload, sizeof(promotion_payload)) != 0) {
@@ -225,10 +220,8 @@ static int verify_readonly_promotion(const char *target, const char *path,
 
 static void remove_promotion_payload(const char *target, const char *path, int *failed)
 {
-    if (syscall(SYS_mount, NULL, target, NULL, MS_REMOUNT, NULL) < 0) {
-        perror("remount writable to release promotion payload");
-        *failed = 1;
-    }
+    release(syscall(SYS_mount, NULL, target, NULL, MS_REMOUNT, NULL),
+            "remount writable to release promotion payload", failed);
     release(unlink(path), "remove promotion payload", failed);
 }
 
@@ -375,19 +368,13 @@ static int verify_native_superblock_policy(void) {
         failed = 1;
     }
 cleanup:
-    if (rw_mounted && syscall(SYS_umount2, rw_target, 0) < 0) {
-        perror("unmount unexpected writable alias");
-        failed = 1;
-    }
-    if (ro_mounted && syscall(SYS_umount2, ro_target, 0) < 0) {
-        perror("unmount readonly alias");
-        failed = 1;
-    }
+    if (rw_mounted)
+        release(syscall(SYS_umount2, rw_target, 0), "unmount unexpected writable alias", &failed);
+    if (ro_mounted)
+        release(syscall(SYS_umount2, ro_target, 0), "unmount readonly alias", &failed);
     /* Keep the original explicit RW transition, then restore the shared policy. */
-    if (root_remounted && syscall(SYS_mount, NULL, "/", NULL, MS_REMOUNT, NULL) < 0) {
-        perror("remount native root writable");
-        failed = 1;
-    }
+    if (root_remounted)
+        release(syscall(SYS_mount, NULL, "/", NULL, MS_REMOUNT, NULL), "remount native root writable", &failed);
     if (root_attempted)
         release(restore_superblock("/", initial_root_readonly), "restore root superblock policy", &failed);
     if (made_rw) release(rmdir(rw_target), "remove native RW mountpoint", &failed);
@@ -420,8 +407,9 @@ static int verify_writable_backend_promotion(void) {
         failed = 1;
         goto cleanup;
     }
-    if (syscall(SYS_umount2, target, 0) < 0) {
-        perror("unmount promoted ext4");
+    int unmounted = syscall(SYS_umount2, target, 0) == 0;
+    CHECK_CLEANUP(unmounted, "unmount promoted ext4 before verifying persistence");
+    if (!unmounted) {
         failed = 1;
         goto cleanup;
     }
@@ -442,10 +430,9 @@ cleanup:
     if (fd >= 0) release(close(fd), "close writable-media probe", &failed);
     if (created && !mounted) {
         mounted = mount(device, target, "ext4", MS_RDONLY, NULL) == 0;
-        if (!mounted) {
-            perror("reopen writable media for cleanup");
+        CHECK_CLEANUP(mounted, "reopen writable media for cleanup");
+        if (!mounted)
             failed = 1;
-        }
     }
     if (created && mounted) remove_promotion_payload(target, path, &failed);
     if (mounted) release(umount(target), "unmount writable-media fixture", &failed);
@@ -640,39 +627,40 @@ static int check_tmp_nosuid_mountinfo(void)
 
 int main(int argc, char **argv)
 {
+    TEST_START("test-remount-flags");
     if (argc == 2 && (strcmp(argv[1], "--readonly-root") == 0
                      || strcmp(argv[1], "--physical-readonly-root") == 0)) {
         int physically_readonly = strcmp(argv[1], "--physical-readonly-root") == 0;
         /* This profile runs the executable as PID 1 on the actual boot
          * root, before a runner workspace or further cases exist. */
+        int root_readonly;
+        if (read_superblock_readonly("/", &root_readonly) != 0) {
+            perror("save boot root superblock policy");
+            return 1;
+        }
         int created = 0;
         int failed = verify_readonly_promotion("/", "/remount-payload", physically_readonly, &created);
-        if (created) {
+        if (created)
             remove_promotion_payload("/", "/remount-payload", &failed);
-            if (syscall(SYS_mount, NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL) < 0) {
-                perror("restore readonly boot root after probe cleanup");
-                failed = 1;
-            }
-        }
+        release(restore_superblock("/", root_readonly), "restore boot root superblock policy", &failed);
+        if (__cleanup_failure) return STARRY_TEST_STATUS_CLEANUP_FAILED;
         if (failed) return 1;
-        puts(physically_readonly ? "PHYSICAL_READONLY_ROOT_PASSED" : "READONLY_ROOT_PROMOTION_PASSED");
-        fflush(stdout);
         /* Match the normal runner's optional instrumented-kernel handshake. */
         int coverage = (int)syscall(SYS_openat, AT_FDCWD, "/proc/starry-test-coverage", O_WRONLY, 0);
         if (coverage >= 0) {
             if (syscall(SYS_write, coverage, "1", 1) != 1) {
-                if (close(coverage) != 0) perror("close root mount coverage");
-                fprintf(stderr, "FAIL: export root mount coverage\n");
-                return 1;
+                perror("export root mount coverage");
+                CHECK_CLEANUP(close(coverage) == 0, "close root mount coverage");
+                return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : STARRY_TEST_STATUS_FAIL;
             }
-            if (close(coverage) != 0) {
-                perror("close root mount coverage");
-                return 1;
-            }
+            CHECK_CLEANUP(close(coverage) == 0, "close root mount coverage");
+            if (__cleanup_failure) return STARRY_TEST_STATUS_CLEANUP_FAILED;
         } else if (errno != ENOENT) {
             perror("open root mount coverage control");
             return 1;
         }
+        puts(physically_readonly ? "PHYSICAL_READONLY_ROOT_PASSED" : "READONLY_ROOT_PROMOTION_PASSED");
+        fflush(stdout);
         /* The runner terminates QEMU on the success marker. PID 1 must not
          * exit and turn a successful check into an unrelated init panic. */
         for (;;) pause();
@@ -700,5 +688,5 @@ int main(int argc, char **argv)
         || check_tmp_nosuid_mountinfo() != 0;
     release(restore_superblock("/tmp", tmp_readonly), "restore /tmp superblock policy", &failed);
     if (!failed) puts("TEST_REMOUNT_FLAGS_PASSED");
-    return failed;
+    return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : failed;
 }

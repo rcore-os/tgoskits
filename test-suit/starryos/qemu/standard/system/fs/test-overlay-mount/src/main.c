@@ -28,7 +28,19 @@ static int checked(int condition, const char *operation)
 #define REQUIRE(condition, operation) \
     do { if (!checked((condition), (operation))) goto cleanup; } while (0)
 #define RELEASE(call, operation) \
-    do { if (!checked((call) == 0, (operation))) failed = 1; } while (0)
+    do { \
+        errno = 0; \
+        int released = (call) == 0; \
+        CHECK_CLEANUP(released, operation); \
+        if (!released) failed = 1; \
+    } while (0)
+#define REQUIRE_RELEASE(call, operation) \
+    do { \
+        errno = 0; \
+        int released = (call) == 0; \
+        CHECK_CLEANUP(released, operation); \
+        if (!released) goto cleanup; \
+    } while (0)
 
 static int close_owned(int *fd)
 {
@@ -62,7 +74,7 @@ static int check_mount(const char *path)
     char buffer[8];
     REQUIRE(read(fd, buffer, sizeof buffer) == 5 && memcmp(buffer, "lower", 5) == 0,
             "read lower-layer contents");
-    REQUIRE(close_owned(&fd) == 0, "close lower-layer file");
+    REQUIRE_RELEASE(close_owned(&fd), "close lower-layer file");
     unexpected = openat(dir, "payload", O_WRONLY);
     REQUIRE(unexpected == -1 && errno == EROFS, "lower-only overlay rejects writes");
     failed = 0;
@@ -97,7 +109,7 @@ static int check_xattr_copy_up(const char *base, const char *mountpoint, const c
             "read lower attribute through overlay");
     fd = open(mounted_file, O_WRONLY | O_CLOEXEC);
     REQUIRE(fd >= 0 && write(fd, "upper", 5) == 5, "copy up by writing file data");
-    REQUIRE(close_owned(&fd) == 0, "close copied file");
+    REQUIRE_RELEASE(close_owned(&fd), "close copied file");
     REQUIRE(getxattr(copied, "user.fixture", value, sizeof value) == 5 &&
                 memcmp(value, "lower", 5) == 0,
             "regular copy-up preserves the lower attribute");
@@ -112,8 +124,8 @@ static int check_xattr_copy_up(const char *base, const char *mountpoint, const c
                 errno == ENODATA,
             "removed attribute stays hidden by the upper inode");
 
-    REQUIRE(unmount_owned(mountpoint, &mounted) == 0, "unmount writable overlay");
-    REQUIRE(unlink(copied) == 0, "remove copied overlay payload");
+    REQUIRE_RELEASE(unmount_owned(mountpoint, &mounted), "unmount writable overlay");
+    REQUIRE_RELEASE(unlink(copied), "remove copied overlay payload");
     failed = 0;
 cleanup:
     RELEASE(close_owned(&fd), "close copied file");
@@ -160,9 +172,9 @@ static int check_nested_copy_up(const char *base, const char *mountpoint, const 
             "chmod materializes and changes the native upper");
     REQUIRE(fstatat(lower_dir, "sub", &after, 0) == 0 && (after.st_mode & 0777) == 0755,
             "copy-up does not change the native lower");
-    REQUIRE(close_owned(&held) == 0, "close held lower-only child");
-    REQUIRE(close_owned(&merged) == 0, "close merged root");
-    REQUIRE(unmount_owned(mountpoint, &mounted) == 0, "unmount nested copy-up overlay");
+    REQUIRE_RELEASE(close_owned(&held), "close held lower-only child");
+    REQUIRE_RELEASE(close_owned(&merged), "close merged root");
+    REQUIRE_RELEASE(unmount_owned(mountpoint, &mounted), "unmount nested copy-up overlay");
     REQUIRE(unlinkat(upper_dir, "sub", AT_REMOVEDIR) == 0,
             "remove copied subdirectory from upper");
     failed = 0;
@@ -202,7 +214,7 @@ static int check_partial_whiteout_effects(const char *base, const char *mountpoi
     REQUIRE(native >= 0 && low >= 0, "open native layer directories");
     old = openat(native, "target", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
     REQUIRE(old >= 0 && write(old, "old", 3) == 3, "seed the upper target");
-    REQUIRE(close_owned(&old) == 0, "close old descriptor");
+    REQUIRE_RELEASE(close_owned(&old), "close old descriptor");
 
     REQUIRE((mounted = mount("overlay", mountpoint, "overlay", 0, options) == 0),
             "mount overlay for partial whiteout effects");
@@ -225,10 +237,10 @@ static int check_partial_whiteout_effects(const char *base, const char *mountpoi
             "revealed lower is distinct from the promoted old source");
     REQUIRE(pread(target, bytes, sizeof bytes, 0) == 3 && !memcmp(bytes, "old", 3),
             "replaced target fd retains its old object");
-    REQUIRE(close_owned(&exposed) == 0, "close exposed descriptor");
-    REQUIRE(close_owned(&moved) == 0, "close moved descriptor");
-    REQUIRE(close_owned(&source) == 0, "close source descriptor");
-    REQUIRE(close_owned(&target) == 0, "close target descriptor");
+    REQUIRE_RELEASE(close_owned(&exposed), "close exposed descriptor");
+    REQUIRE_RELEASE(close_owned(&moved), "close moved descriptor");
+    REQUIRE_RELEASE(close_owned(&source), "close source descriptor");
+    REQUIRE_RELEASE(close_owned(&target), "close target descriptor");
     REQUIRE(unlinkat(native, "target", 0) == 0, "unlink the moved upper file natively");
     struct stat missing;
     REQUIRE(fstatat(merged, "target", &missing, 0) == -1 && errno == ENOENT,
@@ -238,7 +250,7 @@ static int check_partial_whiteout_effects(const char *base, const char *mountpoi
             "make a merged empty directory over a lower directory");
     spare = openat(native, "spare", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
     REQUIRE(spare >= 0, "exhaust remaining upper inode");
-    REQUIRE(close_owned(&spare) == 0, "close spare descriptor");
+    REQUIRE_RELEASE(close_owned(&spare), "close spare descriptor");
     dir = openat(merged, "sub", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
     REQUIRE(dir >= 0, "retain empty merged directory");
     REQUIRE(unlinkat(merged, "sub", AT_REMOVEDIR) == -1 && errno == ENOSPC,
@@ -249,11 +261,11 @@ static int check_partial_whiteout_effects(const char *base, const char *mountpoi
                 before.st_ino != after.st_ino && (before.st_mode & 0777) == 0700 &&
                 (after.st_mode & 0777) == 0755,
             "rmdir exposes a new lower binding and retains the removed directory");
-    REQUIRE(close_owned(&dir) == 0, "close dir descriptor");
-    REQUIRE(close_owned(&exposed) == 0, "close exposed descriptor");
-    REQUIRE(close_owned(&merged) == 0, "close merged descriptor");
-    REQUIRE(unmount_owned(mountpoint, &mounted) == 0, "unmount partial-effect overlay");
-    REQUIRE(unlinkat(native, "spare", 0) == 0, "remove quota filler");
+    REQUIRE_RELEASE(close_owned(&dir), "close dir descriptor");
+    REQUIRE_RELEASE(close_owned(&exposed), "close exposed descriptor");
+    REQUIRE_RELEASE(close_owned(&merged), "close merged descriptor");
+    REQUIRE_RELEASE(unmount_owned(mountpoint, &mounted), "unmount partial-effect overlay");
+    REQUIRE_RELEASE(unlinkat(native, "spare", 0), "remove quota filler");
     failed = 0;
 cleanup:
     RELEASE(close_owned(&exposed), "close exposed directory");
@@ -275,6 +287,7 @@ cleanup:
 
 int main(void)
 {
+    TEST_START("test-overlay-mount");
     char base[PATH_MAX];
     int failed = 1, made_base = 0, made_lower = 0, made_target = 0, have_payload = 0;
     int fd = -1, fsfd = -1, mfd = -1, mounted = 0;
@@ -294,12 +307,12 @@ int main(void)
     REQUIRE((made_target = mkdir(target, 0700) == 0), "create overlay mountpoint");
     fd = open(payload, O_WRONLY | O_CREAT | O_EXCL, 0600);
     REQUIRE((have_payload = fd >= 0) && write(fd, "lower", 5) == 5, "write the lower-layer file");
-    REQUIRE(close_owned(&fd) == 0, "close the lower-layer file");
+    REQUIRE_RELEASE(close_owned(&fd), "close the lower-layer file");
 
     REQUIRE((mounted = mount("overlay", target, "overlay", 0, legacy) == 0),
             "legacy mount resolves colon and comma in escaped directory name");
     REQUIRE(check_mount(target) == 0, "check legacy lower-only mount");
-    REQUIRE(unmount_owned(target, &mounted) == 0, "unmount legacy overlay");
+    REQUIRE_RELEASE(unmount_owned(target, &mounted), "unmount legacy overlay");
 
     fsfd = (int)syscall(SYS_fsopen, "overlay", FSOPEN_CLOEXEC);
     REQUIRE(fsfd >= 0, "fsopen overlay");
@@ -309,12 +322,12 @@ int main(void)
             "create overlay superblock");
     mfd = (int)syscall(SYS_fsmount, fsfd, FSMOUNT_CLOEXEC, 0);
     REQUIRE(mfd >= 0, "fsmount overlay");
-    REQUIRE(close_owned(&fsfd) == 0, "close overlay fs context");
+    REQUIRE_RELEASE(close_owned(&fsfd), "close overlay fs context");
     REQUIRE((mounted = syscall(SYS_move_mount, mfd, "", AT_FDCWD, target, MOVE_MOUNT_F_EMPTY_PATH) == 0),
             "attach detached overlay");
-    REQUIRE(close_owned(&mfd) == 0, "close detached mount descriptor");
+    REQUIRE_RELEASE(close_owned(&mfd), "close detached mount descriptor");
     REQUIRE(check_mount(target) == 0, "check modern lower-only mount");
-    REQUIRE(unmount_owned(target, &mounted) == 0, "unmount modern overlay");
+    REQUIRE_RELEASE(unmount_owned(target, &mounted), "unmount modern overlay");
 
     if (check_xattr_copy_up(base, target, payload) != 0 ||
         check_nested_copy_up(base, target, lower) != 0 ||
@@ -330,6 +343,6 @@ cleanup:
     if (made_target) RELEASE(rmdir(target), "remove overlay mountpoint");
     if (made_lower) RELEASE(rmdir(lower), "remove lower layer");
     if (made_base) RELEASE(rmdir(base), "remove overlay fixture");
-    if (!failed) puts("overlay mount APIs passed");
-    return failed;
+    if (!failed && !__cleanup_failure) puts("overlay mount APIs passed");
+    return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : failed;
 }

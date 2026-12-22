@@ -17,6 +17,7 @@
  * 映射，本测试将失败。
  */
 #define _GNU_SOURCE
+#include "test_framework.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -26,6 +27,22 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+static int reap_tty_child(pid_t child, int *status)
+{
+    pid_t reaped;
+    do {
+        reaped = waitpid(child, status, 0);
+    } while (reaped < 0 && errno == EINTR);
+    CHECK_CLEANUP(reaped == child, "reap owned PTY signal child");
+    return reaped == child;
+}
+
+static void abort_tty_child(pid_t child)
+{
+    CHECK_CLEANUP(kill(child, SIGKILL) == 0, "stop PTY signal child after setup failure");
+    reap_tty_child(child, NULL);
+}
 
 static volatile sig_atomic_t got_sig = 0;
 static void sig_handler(int s) { (void)s; got_sig = 1; }
@@ -47,7 +64,7 @@ static int open_pty(char *slave_path, size_t len)
     unsigned int pty_num = 0;
     if (ioctl(master, TIOCGPTN, &pty_num) != 0) {
         printf("FAIL: TIOCGPTN: %s\n", strerror(errno));
-        close(master);
+        CHECK_CLEANUP(close(master) == 0, "close PTY signal master descriptor");
         return -1;
     }
     snprintf(slave_path, len, "/dev/pts/%u", pty_num);
@@ -66,18 +83,22 @@ static int test_pty_ctrl_c(void)
     int slave = open(slave_path, O_RDWR | O_NOCTTY);
     if (slave < 0) {
         printf("FAIL: open %s: %s\n", slave_path, strerror(errno));
-        close(master);
+        CHECK_CLEANUP(close(master) == 0, "close PTY signal master descriptor");
         return 1;
     }
 
     int sync[2];
-    if (pipe(sync) != 0) { close(master); close(slave); return 1; }
+    if (pipe(sync) != 0) {
+        perror("create PTY signal readiness pipe");
+        goto close_slave;
+    }
 
     pid_t child = fork();
     if (child < 0) {
         printf("FAIL: fork: %s\n", strerror(errno));
-        close(master); close(slave); close(sync[0]); close(sync[1]);
-        return 1;
+        CHECK_CLEANUP(close(sync[1]) == 0, "close PTY readiness write end");
+        CHECK_CLEANUP(close(sync[0]) == 0, "close PTY readiness read end");
+        goto close_slave;
     }
 
     if (child == 0) {
@@ -105,16 +126,25 @@ static int test_pty_ctrl_c(void)
     }
 
     /* 父进程 */
-    close(slave);
-    close(sync[1]);
-    char buf;
+    CHECK_CLEANUP(close(sync[1]) == 0, "close PTY readiness write end");
+    CHECK_CLEANUP(close(slave) == 0, "close PTY signal slave descriptor");
+    if (__cleanup_failure) {
+        abort_tty_child(child);
+        CHECK_CLEANUP(close(sync[0]) == 0, "close PTY readiness read end");
+        goto close_master;
+    }
+    char buf = '?';
     if (read(sync[0], &buf, 1) != 1 || buf != 'R') {
         printf("FAIL: 子进程未就绪 (buf=%c)\n", buf);
-        kill(child, SIGKILL); waitpid(child, NULL, 0);
-        close(master); close(sync[0]);
-        return 1;
+        abort_tty_child(child);
+        CHECK_CLEANUP(close(sync[0]) == 0, "close PTY readiness read end");
+        goto close_master;
     }
-    close(sync[0]);
+    CHECK_CLEANUP(close(sync[0]) == 0, "close PTY readiness read end");
+    if (__cleanup_failure) {
+        abort_tty_child(child);
+        goto close_master;
+    }
 
     sleep_ms(150); /* 确保子进程进入 pause() */
 
@@ -125,17 +155,14 @@ static int test_pty_ctrl_c(void)
      */
     if (write(master, "\x03", 1) != 1) {
         printf("FAIL: write \\x03 to master: %s\n", strerror(errno));
-        kill(child, SIGKILL); waitpid(child, NULL, 0);
-        close(master);
-        return 1;
+        abort_tty_child(child);
+        goto close_master;
     }
-    close(master);
+    CHECK_CLEANUP(close(master) == 0, "close PTY signal master descriptor");
 
     int status = 0;
-    if (waitpid(child, &status, 0) != child) {
-        printf("FAIL: waitpid: %s\n", strerror(errno));
+    if (!reap_tty_child(child, &status))
         return 1;
-    }
 
     if (WIFSIGNALED(status) && WTERMSIG(status) == SIGINT) {
         printf("PASS: PTY 行规程正确将 \\x03 转换为 SIGINT 并终止前台进程\n");
@@ -147,6 +174,12 @@ static int test_pty_ctrl_c(void)
     else
         printf("FAIL: 子进程被信号 %d 终止，期望 SIGINT(%d)\n",
                WTERMSIG(status), SIGINT);
+    return 1;
+
+close_slave:
+    CHECK_CLEANUP(close(slave) == 0, "close PTY signal slave descriptor");
+close_master:
+    CHECK_CLEANUP(close(master) == 0, "close PTY signal master descriptor");
     return 1;
 }
 
@@ -162,18 +195,22 @@ static int test_pty_ctrl_z(void)
     int slave = open(slave_path, O_RDWR | O_NOCTTY);
     if (slave < 0) {
         printf("FAIL: open %s: %s\n", slave_path, strerror(errno));
-        close(master);
+        CHECK_CLEANUP(close(master) == 0, "close PTY signal master descriptor");
         return 1;
     }
 
     int sync[2];
-    if (pipe(sync) != 0) { close(master); close(slave); return 1; }
+    if (pipe(sync) != 0) {
+        perror("create PTY signal readiness pipe");
+        goto close_slave;
+    }
 
     pid_t child = fork();
     if (child < 0) {
         printf("FAIL: fork: %s\n", strerror(errno));
-        close(master); close(slave); close(sync[0]); close(sync[1]);
-        return 1;
+        CHECK_CLEANUP(close(sync[1]) == 0, "close PTY readiness write end");
+        CHECK_CLEANUP(close(sync[0]) == 0, "close PTY readiness read end");
+        goto close_slave;
     }
 
     if (child == 0) {
@@ -204,16 +241,25 @@ static int test_pty_ctrl_z(void)
         _exit(got_sig ? 0 : 1);
     }
 
-    close(slave);
-    close(sync[1]);
-    char buf;
+    CHECK_CLEANUP(close(sync[1]) == 0, "close PTY readiness write end");
+    CHECK_CLEANUP(close(slave) == 0, "close PTY signal slave descriptor");
+    if (__cleanup_failure) {
+        abort_tty_child(child);
+        CHECK_CLEANUP(close(sync[0]) == 0, "close PTY readiness read end");
+        goto close_master;
+    }
+    char buf = '?';
     if (read(sync[0], &buf, 1) != 1 || buf != 'R') {
         printf("FAIL: 子进程未就绪\n");
-        kill(child, SIGKILL); waitpid(child, NULL, 0);
-        close(master); close(sync[0]);
-        return 1;
+        abort_tty_child(child);
+        CHECK_CLEANUP(close(sync[0]) == 0, "close PTY readiness read end");
+        goto close_master;
     }
-    close(sync[0]);
+    CHECK_CLEANUP(close(sync[0]) == 0, "close PTY readiness read end");
+    if (__cleanup_failure) {
+        abort_tty_child(child);
+        goto close_master;
+    }
 
     sleep_ms(150);
 
@@ -224,17 +270,14 @@ static int test_pty_ctrl_z(void)
      */
     if (write(master, "\x1a", 1) != 1) {
         printf("FAIL: write \\x1a to master: %s\n", strerror(errno));
-        kill(child, SIGKILL); waitpid(child, NULL, 0);
-        close(master);
-        return 1;
+        abort_tty_child(child);
+        goto close_master;
     }
-    close(master);
+    CHECK_CLEANUP(close(master) == 0, "close PTY signal master descriptor");
 
     int status = 0;
-    if (waitpid(child, &status, 0) != child) {
-        printf("FAIL: waitpid: %s\n", strerror(errno));
+    if (!reap_tty_child(child, &status))
         return 1;
-    }
 
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
         printf("PASS: PTY 行规程正确将 \\x1a 转换为 SIGTSTP 并投递到前台进程\n");
@@ -247,6 +290,12 @@ static int test_pty_ctrl_z(void)
         printf("FAIL: 子进程被信号 %d 终止，期望 SIGTSTP 由自定义处理函数捕获\n",
                WTERMSIG(status));
     return 1;
+
+close_slave:
+    CHECK_CLEANUP(close(slave) == 0, "close PTY signal slave descriptor");
+close_master:
+    CHECK_CLEANUP(close(master) == 0, "close PTY signal master descriptor");
+    return 1;
 }
 
 int main(void)
@@ -255,13 +304,13 @@ int main(void)
     printf("通过 PTY 验证 TTY 行规程控制字符 → 信号路径\n\n");
 
     int r1 = test_pty_ctrl_c();
-    int r2 = test_pty_ctrl_z();
+    int r2 = __cleanup_failure ? STARRY_TEST_STATUS_FAIL : test_pty_ctrl_z();
 
     printf("\n");
-    if (r1 == 0 && r2 == 0) {
+    if (r1 == 0 && r2 == 0 && __cleanup_failure == 0) {
         printf("TEST PASSED\n");
         return 0;
     }
     printf("TEST FAILED\n");
-    return 1;
+    return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : STARRY_TEST_STATUS_FAIL;
 }

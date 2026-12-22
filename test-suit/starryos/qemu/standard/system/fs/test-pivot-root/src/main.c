@@ -81,6 +81,13 @@ _Static_assert(offsetof(struct statx_abi, stx_attributes_mask) == 0x38,
                "statx attributes mask ABI offset");
 _Static_assert(offsetof(struct statx_abi, stx_mnt_id) == 0x90, "statx mount ID ABI offset");
 
+static void release(long result, const char *operation, int *failed)
+{
+    CHECK_CLEANUP(result == 0, operation);
+    if (result != 0)
+        *failed = 1;
+}
+
 static long pivot_root_call(const char *new_root, const char *put_old) {
     return syscall(SYS_pivot_root, new_root, put_old);
 }
@@ -95,14 +102,12 @@ static int verify_regular_directory_is_rejected(const char *directory)
     int rejected = result < 0 && errno == EINVAL;
     if (!rejected) {
         fprintf(stderr, "child: FAIL regular directory pivot errno=%d\n", errno);
-        if (result == 0 && umount2("/old", MNT_DETACH) != 0)
-            perror("child: detach unexpectedly pivoted old root");
+        if (result == 0)
+            CHECK_CLEANUP(umount2("/old", MNT_DETACH) == 0, "detach unexpectedly pivoted old root");
     }
-    if (chdir("/") != 0) {
-        perror("child: leave ordinary directory");
-        return 1;
-    }
-    return !rejected;
+    int failed = !rejected;
+    release(chdir("/"), "leave ordinary pivot directory", &failed);
+    return failed;
 }
 
 static int mountinfo_entry_count(void) {
@@ -139,10 +144,13 @@ static int verify_umount_follows_stacked_mount(void) {
     }
     mounted = 1;
     int fd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0600);
-    if (fd < 0 || close(fd) < 0) {
+    if (fd < 0) {
         perror("child: create marker on covering mount");
         goto cleanup;
     }
+    CHECK_CLEANUP(close(fd) == 0, "close stacked mount marker");
+    if (__cleanup_failure)
+        goto cleanup;
     if (syscall(SYS_umount2, ".", MNT_DETACH) < 0) {
         perror("child: detach mount covering cwd");
         goto cleanup;
@@ -154,18 +162,10 @@ static int verify_umount_follows_stacked_mount(void) {
     }
     failed = 0;
 cleanup:
-    if (chdir("/") != 0) {
-        perror("child: leave stacked mountpoint");
-        failed = 1;
-    }
-    if (mounted && umount(directory) != 0) {
-        perror("child: unmount remaining tmpfs");
-        failed = 1;
-    }
-    if (rmdir(directory) != 0) {
-        perror("child: remove uncovered mountpoint");
-        failed = 1;
-    }
+    release(chdir("/"), "child: leave stacked mountpoint", &failed);
+    if (mounted)
+        release(umount(directory), "child: unmount remaining tmpfs", &failed);
+    release(rmdir(directory), "child: remove uncovered mountpoint", &failed);
     return failed;
 }
 
@@ -197,7 +197,7 @@ static int verify_relative_link_create(const char *directory) {
     }
     if (symlink(directory + 1, alias) < 0) {
         perror("child: create ordinary relative symlink");
-        if (close(root) < 0) perror("child: close pivoted root");
+        CHECK_CLEANUP(close(root) == 0, "close pivoted root");
         return 1;
     }
     struct {
@@ -225,16 +225,16 @@ static int verify_relative_link_create(const char *directory) {
             } else {
                 failed = 0;
             }
-            if (truncated >= 0 && close(truncated) < 0) failed = 1;
+            if (truncated >= 0) release(close(truncated), "close truncated pivoted file", &failed);
         }
     }
-    if (reopened >= 0 && close(reopened) < 0) failed = 1;
+    if (reopened >= 0) release(close(reopened), "close reopened linked file", &failed);
     if (created >= 0) {
-        if (close(created) < 0) failed = 1;
-        if (unlink(installed) < 0) failed = 1;
+        release(close(created), "close relative create file", &failed);
+        release(unlink(installed), "unlink installed relative file", &failed);
     }
-    if (unlink(alias) < 0) failed = 1;
-    if (close(root) < 0) failed = 1;
+    release(unlink(alias), "unlink relative pivot alias", &failed);
+    release(close(root), "close pivoted root", &failed);
     return failed;
 }
 
@@ -309,24 +309,13 @@ static int verify_multicomponent_create(const struct statx_abi *bound_root) {
     failed = verify_relative_link_create(directory);
 
 cleanup:
-    if (reopened >= 0 && close(reopened) < 0) {
-        perror("child: close reopened pivoted file");
-        failed = 1;
-    }
+    if (reopened >= 0)
+        release(close(reopened), "child: close reopened pivoted file", &failed);
     if (created >= 0) {
-        if (close(created) < 0) {
-            perror("child: close created pivoted file");
-            failed = 1;
-        }
-        if (unlink(path) < 0) {
-            perror("child: unlink created pivoted file");
-            failed = 1;
-        }
+        release(close(created), "child: close created pivoted file", &failed);
+        release(unlink(path), "child: unlink created pivoted file", &failed);
     }
-    if (rmdir(directory) < 0) {
-        perror("child: remove multi-component create directory");
-        failed = 1;
-    }
+    release(rmdir(directory), "child: remove multi-component create directory", &failed);
     return failed;
 }
 
@@ -400,25 +389,18 @@ static int child_body(const char *root, const char *ordinary)
     failed = verify_multicomponent_create(&bound_root);
 
 cleanup:
-    if (old_attached && umount2("/old", MNT_DETACH) < 0) {
-        perror("child: detach remaining old root");
-        failed = 1;
-    }
+    if (old_attached)
+        release(umount2("/old", MNT_DETACH), "child: detach remaining old root", &failed);
     if (!pivoted) {
-        if (chdir("/") < 0) {
-            perror("child: leave workspace root");
-            failed = 1;
-        }
-        if (umount(root) < 0) {
-            perror("child: unmount workspace bind");
-            failed = 1;
-        }
+        release(chdir("/"), "child: leave workspace root", &failed);
+        release(umount(root), "child: unmount workspace bind", &failed);
     }
     return failed;
 }
 
 int main(void)
 {
+    TEST_START("test-pivot-root");
     char root[PATH_MAX];
     if (test_workspace_path(root, sizeof(root), "chroot") != 0 ||
         mkdir(root, 0755) != 0) {
@@ -458,23 +440,30 @@ int main(void)
     }
 
     /* Child owns the mount namespace; reap it before removing the parent's files and directories, even on failure. */
+    fflush(stdout);
     pid_t pid = fork();
     if (pid < 0) {
         perror("fork");
         goto remove_marker;
     }
-    if (pid == 0)
-        _exit(child_body(root, ordinary));
+    if (pid == 0) {
+        int result = child_body(root, ordinary);
+        fflush(stdout);
+        _exit(__cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : result);
+    }
 
     int status;
     pid_t waited;
     do {
         waited = waitpid(pid, &status, 0);
     } while (waited < 0 && errno == EINTR);
+    CHECK_CLEANUP(waited == pid, "reap owned pivot child");
     if (waited != pid) {
-        perror("waitpid");
         goto remove_marker;
     }
+    errno = 0;
+    CHECK_CLEANUP(!WIFEXITED(status) || WEXITSTATUS(status) != STARRY_TEST_STATUS_CLEANUP_FAILED,
+                  "verify pivot child cleanup");
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         fprintf(stderr, "FAIL: child status=%d\n", status);
         goto remove_marker;
@@ -487,28 +476,15 @@ int main(void)
     }
     failed = 0;
 remove_marker:
-    if (unlink(marker) < 0) {
-        perror("remove pivot marker");
-        failed = 1;
-    }
+    release(unlink(marker), "remove pivot marker", &failed);
 remove_old:
-    if (rmdir(old) < 0) {
-        perror("remove put_old");
-        failed = 1;
-    }
+    release(rmdir(old), "remove put_old", &failed);
 remove_root:
-    if (made_ordinary_old && rmdir(ordinary_old) < 0) {
-        perror("remove ordinary put_old");
-        failed = 1;
-    }
-    if (made_ordinary && rmdir(ordinary) < 0) {
-        perror("remove ordinary directory");
-        failed = 1;
-    }
-    if (rmdir(root) < 0) {
-        perror("remove workspace pivot root");
-        failed = 1;
-    }
-    if (!failed) puts("TEST_PIVOT_ROOT_PASSED");
-    return failed;
+    if (made_ordinary_old)
+        release(rmdir(ordinary_old), "remove ordinary put_old", &failed);
+    if (made_ordinary)
+        release(rmdir(ordinary), "remove ordinary directory", &failed);
+    release(rmdir(root), "remove workspace pivot root", &failed);
+    if (!failed && !__cleanup_failure) puts("TEST_PIVOT_ROOT_PASSED");
+    return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : failed;
 }

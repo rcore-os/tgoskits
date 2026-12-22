@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
-#include "test_framework.h"
+#include <test_framework.h>
+#include <mntent.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <unistd.h>
@@ -23,10 +24,34 @@ static int read_file(const char *path, char *buf, size_t cap)
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
     ssize_t n = read(fd, buf, cap - 1);
-    close(fd);
-    if (n < 0) return -1;
+    int read_error = errno;
+    CHECK_CLEANUP(close(fd) == 0, "close sysfs attribute descriptor");
+    if (n < 0) {
+        errno = read_error;
+        return -1;
+    }
     buf[n] = '\0';
     return 0;
+}
+
+static int cgroup_mount_count(void)
+{
+    FILE *mounts = fopen("/proc/mounts", "r");
+    if (!mounts)
+        return -1;
+    int count = 0;
+    struct mntent *entry;
+    while ((entry = getmntent(mounts)) != NULL) {
+        if (strcmp(entry->mnt_dir, "/sys/fs/cgroup") == 0)
+            ++count;
+    }
+    if (ferror(mounts))
+        count = -1;
+    int read_error = errno;
+    CHECK_CLEANUP(fclose(mounts) == 0, "close /proc/mounts after cgroup mount readback");
+    if (count < 0)
+        errno = read_error;
+    return count;
 }
 
 int main(void)
@@ -35,7 +60,11 @@ int main(void)
 
     /* /sys/class/drm 必须是目录（subsystem 容器） */
     struct stat st;
-    CHECK_RET(stat("/sys/class/drm", &st), 0, "/sys/class/drm 应可 stat");
+    int status;
+    status = stat("/sys/class/drm", &st);
+    CHECK(status == 0, "/sys/class/drm 应可 stat");
+    if (status != 0)
+        goto done;
     CHECK(S_ISDIR(st.st_mode), "/sys/class/drm 应是目录");
 
     DIR *classes = opendir("/sys/class");
@@ -50,12 +79,14 @@ int main(void)
             }
         }
         CHECK(drm_seen, "DRM subsystem is enumerated");
-        closedir(classes);
+        CHECK_CLEANUP(closedir(classes) == 0, "close /sys/class enumeration");
     }
 
     /* card0 必须存在并且是软链 (libudev 的 realpath 要求) */
-    CHECK_RET(lstat("/sys/class/drm/card0", &st), 0,
-              "/sys/class/drm/card0 应可 lstat");
+    status = lstat("/sys/class/drm/card0", &st);
+    CHECK(status == 0, "/sys/class/drm/card0 应可 lstat");
+    if (status != 0)
+        goto done;
     CHECK(S_ISLNK(st.st_mode),
           "/sys/class/drm/card0 应是软链 (libudev realpath 依赖)");
 
@@ -71,17 +102,23 @@ int main(void)
     }
 
     /* 解析后的真实目录里的 dev / uevent 必须可读 */
-    CHECK_RET(stat("/sys/class/drm/card0/dev", &st), 0,
-              "card0/dev 应可读 (libudev udev_device_new_from_devnum)");
+    status = stat("/sys/class/drm/card0/dev", &st);
+    CHECK(status == 0, "card0/dev 应可读 (libudev udev_device_new_from_devnum)");
+    if (status != 0)
+        goto done;
     CHECK((st.st_mode & 0777) == 0444, "dev attribute is read-only");
     char buf[256];
-    CHECK_RET(read_file("/sys/class/drm/card0/dev", buf, sizeof(buf)), 0,
-              "card0/dev 内容可读");
+    status = read_file("/sys/class/drm/card0/dev", buf, sizeof(buf));
+    CHECK(status == 0, "card0/dev 内容可读");
+    if (status != 0)
+        goto done;
     CHECK(strstr(buf, "226:0") != NULL,
           "card0/dev 内容应是 226:0 (DRM_MAJOR=226)");
 
-    CHECK_RET(read_file("/sys/class/drm/card0/uevent", buf, sizeof(buf)), 0,
-              "card0/uevent 内容可读");
+    status = read_file("/sys/class/drm/card0/uevent", buf, sizeof(buf));
+    CHECK(status == 0, "card0/uevent 内容可读");
+    if (status != 0)
+        goto done;
     CHECK(strstr(buf, "MAJOR=226") != NULL,
           "card0/uevent 应含 MAJOR=226");
     CHECK(strstr(buf, "DEVNAME=") != NULL,
@@ -89,28 +126,46 @@ int main(void)
 
     /* /sys/dev/char/<maj>:<min> 必须存在且解析到设备目录 -- libinput
      * 的 evdev_device_have_same_syspath 把 fstat().st_rdev 反查靠它 */
-    CHECK_RET(lstat("/sys/dev/char/226:0", &st), 0,
-              "/sys/dev/char/226:0 应存在");
+    status = lstat("/sys/dev/char/226:0", &st);
+    CHECK(status == 0, "/sys/dev/char/226:0 应存在");
+    if (status != 0)
+        goto done;
     CHECK(S_ISLNK(st.st_mode),
           "/sys/dev/char/226:0 应是软链");
 
     /* /sys/class/graphics/fb0 同样应是软链 */
-    CHECK_RET(lstat("/sys/class/graphics/fb0", &st), 0,
-              "/sys/class/graphics/fb0 应可 lstat");
+    status = lstat("/sys/class/graphics/fb0", &st);
+    CHECK(status == 0, "/sys/class/graphics/fb0 应可 lstat");
+    if (status != 0)
+        goto done;
     CHECK(S_ISLNK(st.st_mode),
           "/sys/class/graphics/fb0 应是软链");
 
     /* /sys/fs/cgroup 必须由 sysfs 自身提供 —— sysfs 盖在 /sys 上后
      * rootfs 里的同名目录不可见，systemd 在这里挂 cgroup 层级 */
-    CHECK_RET(stat("/sys/fs", &st), 0, "/sys/fs 应可 stat");
+    status = stat("/sys/fs", &st);
+    CHECK(status == 0, "/sys/fs 应可 stat");
+    if (status != 0)
+        goto done;
     CHECK(S_ISDIR(st.st_mode), "/sys/fs 应是目录");
-    CHECK_RET(stat("/sys/fs/cgroup", &st), 0, "/sys/fs/cgroup 应可 stat");
+    status = stat("/sys/fs/cgroup", &st);
+    CHECK(status == 0, "/sys/fs/cgroup 应可 stat");
+    if (status != 0)
+        goto done;
     CHECK(S_ISDIR(st.st_mode), "/sys/fs/cgroup 应是目录");
 
-    CHECK_RET(mount("none", "/sys/fs/cgroup", "tmpfs", 0, NULL), 0,
-              "tmpfs 应能挂载到 /sys/fs/cgroup");
-    CHECK_RET(umount2("/sys/fs/cgroup", 0), 0,
-              "应能卸载 /sys/fs/cgroup 上的 tmpfs");
+    int original = cgroup_mount_count();
+    CHECK(original >= 0, "read the original /sys/fs/cgroup mount count");
+    if (original < 0 || __cleanup_failure)
+        goto done;
+    int mounted = mount("none", "/sys/fs/cgroup", "tmpfs", 0, NULL) == 0;
+    CHECK(mounted, "tmpfs 应能挂载到 /sys/fs/cgroup");
+    if (mounted) {
+        CHECK_CLEANUP(umount2("/sys/fs/cgroup", 0) == 0, "unmount owned /sys/fs/cgroup tmpfs");
+        errno = 0;
+        CHECK_CLEANUP(cgroup_mount_count() == original, "verify original /sys/fs/cgroup mount count");
+    }
 
+done:
     TEST_DONE();
 }

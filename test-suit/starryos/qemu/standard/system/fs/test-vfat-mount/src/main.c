@@ -38,7 +38,19 @@ static int checked(int condition, const char *operation)
 #define REQUIRE(condition, operation) \
     do { if (!checked((condition), (operation))) goto cleanup; } while (0)
 #define RELEASE(call, operation) \
-    do { if (!checked((call) == 0, (operation))) failed = 1; } while (0)
+    do { \
+        errno = 0; \
+        int released = (call) == 0; \
+        CHECK_CLEANUP(released, operation); \
+        if (!released) failed = 1; \
+    } while (0)
+#define REQUIRE_RELEASE(call, operation) \
+    do { \
+        errno = 0; \
+        int released = (call) == 0; \
+        CHECK_CLEANUP(released, operation); \
+        if (!released) goto cleanup; \
+    } while (0)
 
 static int close_owned(int *fd)
 {
@@ -68,11 +80,13 @@ static int release_loop(int *fd, int bound, const char *path)
     /* Verify release before a subsequent mount or sync can reclaim stale caches. */
     struct loop_info64 info;
     int probe = open(path, O_RDONLY | O_CLOEXEC);
-    if (!checked(probe >= 0, "reopen loop device"))
+    CHECK_CLEANUP(probe >= 0, "reopen loop device to verify detach");
+    if (probe < 0)
         return 1;
     errno = 0;
-    if (!checked(ioctl(probe, LOOP_GET_STATUS64, &info) == -1 && errno == ENXIO,
-                 "loop device is unbound"))
+    int detached = ioctl(probe, LOOP_GET_STATUS64, &info) == -1 && errno == ENXIO;
+    CHECK_CLEANUP(detached, "loop device is unbound");
+    if (!detached)
         failed = 1;
     RELEASE(close(probe), "close loop probe");
     return failed;
@@ -132,11 +146,11 @@ static int check_registry(void)
         vfat |= strcmp(line, "\tvfat\n") == 0;
         tmpfs |= strcmp(line, "nodev\ttmpfs\n") == 0;
     }
-    REQUIRE(fclose(types) == 0, "close filesystem registry");
+    REQUIRE_RELEASE(fclose(types), "close filesystem registry");
     REQUIRE(ext4 && vfat && tmpfs, "registry classifies block and nodev filesystems");
     int fsfd = (int)syscall(SYS_fsopen, "ext4", 0);
     REQUIRE(fsfd >= 0, "fsopen accepts listed ext4 type");
-    REQUIRE(close(fsfd) == 0, "close registry probe");
+    REQUIRE_RELEASE(close(fsfd), "close registry probe");
     return 0;
 cleanup:
     return 1;
@@ -180,7 +194,7 @@ static int test_native_resident_ext4(const char *fixture, const char *mountpoint
     loop = open(block_path, O_RDWR | O_CLOEXEC);
     REQUIRE(loop >= 0 && (bound = ioctl(loop, LOOP_SET_FD, image) == 0),
             "bind the concrete native resident backing");
-    REQUIRE(close_owned(&image) == 0, "close original loop image fd");
+    REQUIRE_RELEASE(close_owned(&image), "close original loop image fd");
     REQUIRE(unlink(image_path) == 0,
             "loop retains backing after the original fd and name are gone");
     named = 0;
@@ -211,7 +225,7 @@ cleanup:
     RELEASE(close_owned(&fd), "close native-loop ext4 file");
     RELEASE(close_owned(&dir), "close native-loop ext4 directory");
     if (mounted) RELEASE(umount(mountpoint), "unmount native-loop ext4");
-    RELEASE(release_loop(&loop, bound, block_path), "release native ext4 loop");
+    if (release_loop(&loop, bound, block_path) != 0) failed = 1;
     if (block) RELEASE(unlink(block_path), "remove ext4 loop block inode");
     RELEASE(close_owned(&image), "close ext4 image");
     if (named) RELEASE(unlink(image_path), "remove ext4 image");
@@ -220,6 +234,7 @@ cleanup:
 
 int main(void)
 {
+    TEST_START("test-vfat-mount");
     char fixture[PATH_MAX], volume[PATH_MAX + sizeof("/volume.img")];
     char block_node[PATH_MAX + sizeof("/block")], mountpoint[PATH_MAX + sizeof("/mnt")];
     char data_file[sizeof(mountpoint) + sizeof("/value.txt")];
@@ -293,7 +308,7 @@ int main(void)
     char entries[512];
     REQUIRE(syscall(SYS_getdents64, child, entries, sizeof entries) > 0,
             "failed rename preserves the open VFAT directory");
-    REQUIRE(close_owned(&child) == 0 && unlinkat(dir, "child", AT_REMOVEDIR) == 0,
+    REQUIRE_RELEASE(close_owned(&child) == 0 && unlinkat(dir, "child", AT_REMOVEDIR),
             "remove original directory after failed rename");
     REQUIRE(renameat(dir, "VALUE.TXT", dir, "long filename.txt") == 0,
             "rename an open VFAT file");
@@ -312,13 +327,13 @@ int main(void)
     errno = 0;
     REQUIRE(unlinkat(dir, "value.txt", 0) == -1 && errno == EBUSY,
             "refuse to free clusters belonging to an open VFAT file");
-    REQUIRE(close_owned(&replacement) == 0, "close replacement descriptor");
-    REQUIRE(close_owned(&file) == 0, "close file descriptor");
+    REQUIRE_RELEASE(close_owned(&replacement), "close replacement descriptor");
+    REQUIRE_RELEASE(close_owned(&file), "close file descriptor");
     REQUIRE(unlinkat(dir, "value.txt", 0) == 0 &&
                 renameat(dir, "long filename.txt", dir, "value.txt") == 0,
             "restore the moved VFAT file before remount");
-    REQUIRE(close_owned(&dir) == 0, "release the VFAT directory before unmount");
-    REQUIRE(umount(mountpoint) == 0, "unmount after writing FAT data");
+    REQUIRE_RELEASE(close_owned(&dir), "release the VFAT directory before unmount");
+    REQUIRE_RELEASE(umount(mountpoint), "unmount after writing FAT data");
     mounted = 0;
 
     fsfd = (int)syscall(SYS_fsopen, "vfat", 0);
@@ -328,23 +343,23 @@ int main(void)
             "configure the same VFAT filesystem through the new API");
     mountfd = (int)syscall(SYS_fsmount, fsfd, 0, 0);
     REQUIRE(mountfd >= 0, "create detached VFAT mount");
-    REQUIRE(close_owned(&fsfd) == 0, "close fsfd descriptor");
+    REQUIRE_RELEASE(close_owned(&fsfd), "close fsfd descriptor");
     REQUIRE((mounted = syscall(SYS_move_mount, mountfd, "", AT_FDCWD, mountpoint,
                     MOVE_MOUNT_F_EMPTY_PATH) == 0),
             "attach detached VFAT mount");
-    REQUIRE(close_owned(&mountfd) == 0, "close mountfd descriptor");
+    REQUIRE_RELEASE(close_owned(&mountfd), "close mountfd descriptor");
     char buf[5];
     file = open(data_file, O_RDONLY | O_CLOEXEC);
     REQUIRE(file >= 0 && read(file, buf, sizeof buf) == sizeof buf &&
                 memcmp(buf, "vfat!", sizeof buf) == 0,
             "read bytes persisted by the legacy VFAT mount");
-    REQUIRE(close_owned(&file) == 0, "close file descriptor");
-    REQUIRE(umount(mountpoint) == 0, "unmount VFAT");
+    REQUIRE_RELEASE(close_owned(&file), "close file descriptor");
+    REQUIRE_RELEASE(umount(mountpoint), "unmount VFAT");
     mounted = 0;
     int released = release_loop(&loop, bound, block_node);
     bound = 0;
-    REQUIRE(released == 0, "release VFAT loop");
-    REQUIRE(close_owned(&image) == 0, "close VFAT image");
+    if (released != 0) goto cleanup;
+    REQUIRE_RELEASE(close_owned(&image), "close VFAT image");
     REQUIRE(test_native_resident_ext4(fixture, mountpoint) == 0, "check native resident ext4");
     failed = 0;
 cleanup:
@@ -355,13 +370,13 @@ cleanup:
     RELEASE(close_owned(&mountfd), "close detached mount descriptor");
     RELEASE(close_owned(&fsfd), "close filesystem context");
     if (mounted) RELEASE(umount(mountpoint), "release remaining VFAT mount");
-    RELEASE(release_loop(&loop, bound, block_node), "release remaining VFAT loop");
+    if (release_loop(&loop, bound, block_node) != 0) failed = 1;
     if (made_block) RELEASE(unlink(block_node), "remove VFAT block node");
     RELEASE(close_owned(&image), "close VFAT image");
     if (made_volume) RELEASE(unlink(volume), "remove VFAT image");
     if (made_target) RELEASE(rmdir(mountpoint), "remove mountpoint");
     if (fixture_mounted) RELEASE(umount(fixture), "unmount fixture tmpfs");
     if (made_fixture) RELEASE(rmdir(fixture), "remove fixture directory");
-    if (!failed) puts("VFAT mount APIs and registry passed");
-    return failed;
+    if (!failed && !__cleanup_failure) puts("VFAT mount APIs and registry passed");
+    return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : failed;
 }

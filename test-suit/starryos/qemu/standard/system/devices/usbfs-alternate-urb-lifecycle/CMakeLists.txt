@@ -23,6 +23,7 @@ else()
     )
 endif()
 
+target_include_directories(usbfs-alternate-urb-lifecycle PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../../../../common/include")
 target_compile_options(usbfs-alternate-urb-lifecycle PRIVATE -Wall -Wextra -Werror)
 if(CMAKE_C_COMPILER_TARGET MATCHES "riscv64")
     target_compile_options(usbfs-alternate-urb-lifecycle PRIVATE -march=rv64gc -mabi=lp64d)

@@ -61,7 +61,7 @@ static void group_outside_the_namespace_reads_as_zero(int slave)
         if (inner == 0) {
             CHECK_RET(tcgetpgrp(slave), 0, "a foreground group this namespace cannot name reads as 0");
             fflush(stdout);
-            _exit(__fail > failed_before);
+            _exit(__cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : __fail > failed_before);
         }
         int inner_status = 0;
         if (waitpid(inner, &inner_status, 0) != inner) {
@@ -84,12 +84,18 @@ static void session_with_the_terminal(void)
     /* A session leader's own group is orphaned, so writing the terminal from
      * the background would fail; ignoring SIGTTOU is what shells do. */
     signal(SIGTTOU, SIG_IGN);
-    CHECK(setsid() > 0, "start a session without a controlling terminal");
+    int session = setsid() > 0;
+    CHECK(session, "start a session without a controlling terminal");
+    if (!session)
+        return;
     int slave = open(slave_name, O_RDWR | O_NOCTTY);
     CHECK(slave >= 0, "open the slave");
     if (slave < 0)
         return;
-    CHECK_RET(ioctl(slave, TIOCSCTTY, 0), 0, "make it the controlling terminal");
+    int acquired = ioctl(slave, TIOCSCTTY, 0) == 0;
+    CHECK(acquired, "make it the controlling terminal");
+    if (!acquired)
+        goto close_slave;
     CHECK_RET(tcgetpgrp(slave), getpgrp(), "the session leader's group is in the foreground");
     CHECK_RET(tcsetpgrp(slave, getpgrp()), 0, "set the foreground group to this one");
     CHECK_RET(tcgetpgrp(slave), getpgrp(), "reading it back gives the same number");
@@ -102,8 +108,8 @@ static void session_with_the_terminal(void)
     pid_t child = fork();
     if (child < 0) {
         CHECK(0, "fork the child that takes the terminal");
-        close(ready[0]);
-        close(ready[1]);
+        CHECK_CLEANUP(close(ready[1]) == 0, "close child readiness write end after fork failure");
+        CHECK_CLEANUP(close(ready[0]) == 0, "close child readiness read end after fork failure");
         goto close_slave;
     }
     if (child == 0) {
@@ -115,26 +121,33 @@ static void session_with_the_terminal(void)
         pause();
         _exit(0);
     }
-    close(ready[1]);
+    CHECK_CLEANUP(close(ready[1]) == 0, "close child readiness write end");
     char byte = 0;
-    CHECK_RET(read(ready[0], &byte, 1), 1, "the child joined its own group");
-    close(ready[0]);
+    ssize_t bytes = read(ready[0], &byte, 1);
+    CHECK(bytes == 1, "the child joined its own group");
+    CHECK_CLEANUP(close(ready[0]) == 0, "close ready pipe read end");
+    if (bytes != 1 || __cleanup_failure)
+        goto stop_child;
 
     CHECK_RET(tcsetpgrp(slave, child), 0, "hand the terminal to the child's group");
     CHECK_RET(tcgetpgrp(slave), child, "the terminal reports the child's group");
     CHECK_RET(getpgid(child), child, "getpgid agrees with what the terminal reports");
-    CHECK_RET(tcsetpgrp(slave, getpgrp()), 0, "take the terminal back");
-    group_outside_the_namespace_reads_as_zero(slave);
-    CHECK_RET(kill(child, SIGKILL), 0, "stop the terminal child");
+    CHECK_CLEANUP(tcsetpgrp(slave, getpgrp()) == 0, "take the terminal back");
+    errno = 0;
+    CHECK_CLEANUP(tcgetpgrp(slave) == getpgrp(), "read back the terminal foreground group");
+    if (!__cleanup_failure)
+        group_outside_the_namespace_reads_as_zero(slave);
+stop_child:
+    CHECK_CLEANUP(kill(child, SIGKILL) == 0, "stop the terminal child");
     int status = 0;
     pid_t reaped;
     do {
         reaped = waitpid(child, &status, 0);
     } while (reaped < 0 && errno == EINTR);
-    CHECK_RET(reaped, child, "reap the child");
+    CHECK_CLEANUP(reaped == child, "reap the terminal child");
 
 close_slave:
-    CHECK_RET(close(slave), 0, "close private pty slave");
+    CHECK_CLEANUP(close(slave) == 0, "close private pty slave");
 }
 
 int main(void)
@@ -181,25 +194,29 @@ int main(void)
         goto close_master;
     }
     if (leader == 0) {
-        CHECK_RET(close(master), 0, "close the session leader's copy of the pty master");
+        CHECK_CLEANUP(close(master) == 0, "close the session leader's copy of the pty master");
         session_with_the_terminal();
         fflush(stdout);
-        _exit(__fail > failed_before);
+        _exit(__cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : __fail > failed_before);
     }
     int status = 0;
     pid_t reaped;
     do {
         reaped = waitpid(leader, &status, 0);
     } while (reaped < 0 && errno == EINTR);
-    CHECK_RET(reaped, leader, "the session runs to the end");
+    CHECK_CLEANUP(reaped == leader, "reap the tty session leader");
+    errno = 0;
+    CHECK_CLEANUP(reaped != leader || !WIFEXITED(status) ||
+                  WEXITSTATUS(status) != STARRY_TEST_STATUS_CLEANUP_FAILED,
+                  "verify session leader cleanup succeeded");
     CHECK(reaped == leader && WIFEXITED(status) && WEXITSTATUS(status) == 0,
           "the session's checks all passed");
 
 close_master:
-    CHECK_RET(close(master), 0, "close private pty master");
+    CHECK_CLEANUP(close(master) == 0, "close private pty master");
 unmount_devpts:
-    CHECK_RET(umount(mountpoint), 0, "unmount private devpts");
+    CHECK_CLEANUP(umount(mountpoint) == 0, "unmount private devpts");
 remove_mountpoint:
-    CHECK_RET(rmdir(mountpoint), 0, "remove private devpts mountpoint");
+    CHECK_CLEANUP(rmdir(mountpoint) == 0, "remove private devpts mountpoint");
     TEST_DONE();
 }

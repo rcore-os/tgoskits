@@ -48,50 +48,60 @@ static void check_tmpfs_inode_limit(void)
     int fd = open(original, O_CREAT | O_EXCL | O_WRONLY, 0600);
     check(fd >= 0, "allocate an inode under the tmpfs quota");
     int original_exists = fd >= 0;
-    if (original_exists)
-        check(close(fd) == 0, "close original inode");
-    int linked = link(original, alias) == 0;
+    int linked = 0, next_exists = 0;
+    if (!original_exists)
+        goto cleanup;
+    CHECK_CLEANUP(close(fd) == 0, "close original inode");
+    linked = link(original, alias) == 0;
     check(linked, "charge the extra hard link");
+    if (!linked)
+        goto cleanup;
     struct statvfs usage;
     check(statvfs(dir, &usage) == 0 && usage.f_files == 3 && usage.f_ffree == 0,
           "statvfs reports the exhausted quota");
     errno = 0;
     fd = open(next, O_CREAT | O_EXCL | O_WRONLY, 0600);
     check(fd == -1 && errno == ENOSPC, "reject an inode beyond the quota");
-    int next_exists = fd >= 0;
+    next_exists = fd >= 0;
     if (next_exists) {
-        check(close(fd) == 0, "close unexpectedly allocated inode");
+        CHECK_CLEANUP(close(fd) == 0, "close unexpectedly allocated inode");
         int removed = unlink(next) == 0;
-        check(removed, "remove unexpectedly allocated inode");
+        CHECK_CLEANUP(removed, "remove unexpectedly allocated inode");
         next_exists = !removed;
+        if (next_exists)
+            goto cleanup;
     }
     int removed = unlink(original) == 0;
     check(removed, "remove one of the hard links");
-    original_exists = original_exists && !removed;
+    original_exists = !removed;
+    if (!removed)
+        goto cleanup;
     fd = open(next, O_CREAT | O_EXCL | O_WRONLY, 0600);
     check(fd >= 0, "reuse the released inode quota with the alias alive");
     if (fd >= 0) {
         next_exists = 1;
-        check(close(fd) == 0, "close reused inode");
+        CHECK_CLEANUP(close(fd) == 0, "close reused inode");
     }
+cleanup:
     if (next_exists)
-        check(unlink(next) == 0, "remove quota test inode");
+        CHECK_CLEANUP(unlink(next) == 0, "remove quota test inode");
     if (linked)
-        check(unlink(alias) == 0, "remove quota test alias");
+        CHECK_CLEANUP(unlink(alias) == 0, "remove quota test alias");
     if (original_exists)
-        check(unlink(original) == 0, "remove remaining original inode");
-    check(umount(dir) == 0, "unmount the quota test tmpfs");
+        CHECK_CLEANUP(unlink(original) == 0, "remove remaining original inode");
+    CHECK_CLEANUP(umount(dir) == 0, "unmount the quota test tmpfs");
 remove_directory:
-    check(rmdir(dir) == 0, "remove the quota mountpoint");
+    CHECK_CLEANUP(rmdir(dir) == 0, "remove the quota mountpoint");
 }
 
 int main(void)
 {
+    TEST_START("new-mount-api-credentials");
     check_tmpfs_inode_limit();
-    if (failures != 0) {
+    if (failures != 0 || __cleanup_failure != 0) {
         fprintf(stderr, "STARRY_NEW_MOUNT_API_CREDENTIALS_FAILED: %d checks\n",
                 failures);
-        return 1;
+        return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : STARRY_TEST_STATUS_FAIL;
     }
 
     puts("STARRY_NEW_MOUNT_API_CREDENTIALS_PASSED");

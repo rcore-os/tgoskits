@@ -46,7 +46,7 @@ static void verify_root_filesystem_statistics(void)
     expect_true(path_result == 0, "statfs reports root filesystem");
     long fd_result = syscall(SYS_fstatfs, root_fd, &by_fd);
     expect_true(fd_result == 0, "fstatfs reports root filesystem");
-    expect_true(close(root_fd) == 0, "close root directory fd");
+    CHECK_CLEANUP(close(root_fd) == 0, "close root directory fd");
     if (path_result != 0 || fd_result != 0) {
         return;
     }
@@ -96,7 +96,7 @@ static void verify_readonly_mount_flags(const char *path)
     long result = syscall(SYS_statfs, path, &filesystem);
     expect_true(result == 0 && ((unsigned long)filesystem.f_flags & required) == required,
                 "statfs reports ST_VALID alongside ST_RDONLY and ST_NOSUID");
-    expect_true(umount(path) == 0, "unmount read-only tmpfs");
+    CHECK_CLEANUP(umount(path) == 0, "unmount read-only tmpfs");
 }
 
 int main(void)
@@ -104,6 +104,7 @@ int main(void)
     char directory_path[PATH_MAX];
 
     printf("=== bugfix-fstatvfs-directory ===\n");
+    TEST_START("fstatvfs-directory");
     verify_root_filesystem_statistics();
     /* Own the mountpoint and tmpfs; unmount before removing the directory even on failure. */
     if (test_workspace_path(directory_path, sizeof(directory_path), "statvfs") != 0
@@ -111,15 +112,15 @@ int main(void)
         expect_true(0, "create tmpfs mountpoint");
     } else {
         verify_readonly_mount_flags(directory_path);
-        expect_true(rmdir(directory_path) == 0, "remove tmpfs mountpoint");
+        CHECK_CLEANUP(rmdir(directory_path) == 0, "remove tmpfs mountpoint");
     }
 
     printf("=== Results: %d passed, %d failed ===\n", passed, failed);
-    if (failed == 0) {
+    if (failed == 0 && __cleanup_failure == 0) {
         puts("STARRY_FSTATVFS_DIRECTORY_PASSED");
         puts("STARRY_GROUPED_TEST_PASSED: bugfix-fstatvfs-directory");
         return EXIT_SUCCESS;
     }
     puts("STARRY_GROUPED_TEST_FAILED: bugfix-fstatvfs-directory");
-    return EXIT_FAILURE;
+    return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : EXIT_FAILURE;
 }

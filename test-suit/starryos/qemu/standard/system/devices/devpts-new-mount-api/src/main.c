@@ -1,4 +1,8 @@
 #define _GNU_SOURCE
+#include "test_framework.h"
+
+#include <limits.h>
+#include <sys/mount.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -32,7 +36,7 @@
 #define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
 
 #define DEVPTS_SUPER_MAGIC 0x1cd1
-#define MOUNT_PATH "/tmp/bugfix-devpts-new-mount-api"
+static char mount_path[PATH_MAX];
 
 static int failures;
 
@@ -62,22 +66,24 @@ static void verify_devpts_mount(void)
     struct stat metadata;
 
     errno = 0;
-    int result = statfs(MOUNT_PATH, &filesystem);
+    int result = statfs(mount_path, &filesystem);
     check(result == 0, "statfs reports the attached devpts mount");
     if (result == 0) {
         check((unsigned long)filesystem.f_type == DEVPTS_SUPER_MAGIC,
               "statfs exposes the devpts filesystem identity");
     }
 
+    char ptmx[sizeof(mount_path) + sizeof("/ptmx")];
+    snprintf(ptmx, sizeof(ptmx), "%s/ptmx", mount_path);
     errno = 0;
-    result = stat(MOUNT_PATH "/ptmx", &metadata);
+    result = stat(ptmx, &metadata);
     check(result == 0, "devpts exposes its ptmx node");
     if (result == 0) {
         check((metadata.st_mode & 07777) == 0666,
               "ptmxmode applies through the new mount API");
     }
 
-    int master = open(MOUNT_PATH "/ptmx", O_RDWR | O_NOCTTY);
+    int master = open(ptmx, O_RDWR | O_NOCTTY);
     check(master >= 0, "open allocates a PTY through the new devpts instance");
     if (master < 0) {
         return;
@@ -85,12 +91,15 @@ static void verify_devpts_mount(void)
 
     unsigned int number = ~0U;
     errno = 0;
-    check(ioctl(master, TIOCGPTN, &number) == 0,
+    int numbered = ioctl(master, TIOCGPTN, &number) == 0;
+    check(numbered,
           "TIOCGPTN reports the allocated PTY number");
 
-    char slave_path[128];
+    if (!numbered)
+        goto close_master;
+    char slave_path[sizeof(mount_path) + 16];
     int length =
-        snprintf(slave_path, sizeof(slave_path), "%s/%u", MOUNT_PATH, number);
+        snprintf(slave_path, sizeof(slave_path), "%s/%u", mount_path, number);
     check(length > 0 && (size_t)length < sizeof(slave_path),
           "format the allocated slave path");
     if (length > 0 && (size_t)length < sizeof(slave_path)) {
@@ -104,13 +113,18 @@ static void verify_devpts_mount(void)
                   "gid applies through the new mount API");
         }
     }
-    close(master);
+close_master:
+    CHECK_CLEANUP(close(master) == 0, "close devpts PTY master");
 }
 
 int main(void)
 {
-    if (mkdir(MOUNT_PATH, 0755) != 0 && errno != EEXIST) {
+    TEST_START("devpts-new-mount-api");
+    int mounted = 0;
+    if (test_workspace_path(mount_path, sizeof(mount_path), "devpts") != 0 ||
+        mkdir(mount_path, 0755) != 0) {
         check(0, "create the devpts mountpoint");
+        goto done;
     }
 
     errno = 0;
@@ -131,10 +145,11 @@ int main(void)
                       NULL, 0) == 0,
               "fsconfig accepts the devpts newinstance flag");
 
-        errno = 0;
-        check(syscall(SYS_fsconfig, fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0) ==
-                  0,
-              "fsconfig creates the configured devpts instance");
+        if (failures == 0) {
+            errno = 0;
+            check(syscall(SYS_fsconfig, fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0) == 0,
+                  "fsconfig creates the configured devpts instance");
+        }
 
         int mountfd = -1;
         if (failures == 0) {
@@ -144,25 +159,24 @@ int main(void)
         }
         if (mountfd >= 0) {
             errno = 0;
-            check(syscall(SYS_move_mount, mountfd, "", AT_FDCWD, MOUNT_PATH,
-                          MOVE_MOUNT_F_EMPTY_PATH) == 0,
-                  "move_mount attaches the devpts mount");
-            if (failures == 0) {
+            mounted = syscall(SYS_move_mount, mountfd, "", AT_FDCWD, mount_path,
+                              MOVE_MOUNT_F_EMPTY_PATH) == 0;
+            check(mounted, "move_mount attaches the devpts mount");
+            if (mounted)
                 verify_devpts_mount();
-            }
-            close(mountfd);
+            CHECK_CLEANUP(close(mountfd) == 0, "close devpts mount fd");
         }
-        close(fsfd);
+        CHECK_CLEANUP(close(fsfd) == 0, "close devpts filesystem context");
     }
 
-    if (syscall(SYS_umount2, MOUNT_PATH, 0) == 0) {
-        rmdir(MOUNT_PATH);
-    }
-
-    if (failures != 0) {
+    if (mounted)
+        CHECK_CLEANUP(umount(mount_path) == 0, "unmount the owned devpts instance");
+    CHECK_CLEANUP(rmdir(mount_path) == 0, "remove the private devpts mountpoint");
+done:
+    if (failures != 0 || __cleanup_failure != 0) {
         fprintf(stderr, "STARRY_DEVPTS_NEW_MOUNT_API_FAILED: %d checks\n",
                 failures);
-        return 1;
+        return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : STARRY_TEST_STATUS_FAIL;
     }
 
     puts("STARRY_DEVPTS_NEW_MOUNT_API_PASSED");

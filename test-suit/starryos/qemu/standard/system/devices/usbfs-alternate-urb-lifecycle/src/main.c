@@ -1,4 +1,7 @@
 #define _GNU_SOURCE
+#include "test_framework.h"
+
+#include <limits.h>
 
 #include <dirent.h>
 #include <errno.h>
@@ -23,6 +26,14 @@
 
 #define USBFS_URB_TYPE_ISO 0
 #define USBFS_URB_ISO_ASAP 0x02
+
+/* Keep the Linux USBDEVFS_CONTROL UAPI layout for the cross libc. */
+struct usbfs_control {
+    uint8_t request_type, request;
+    uint16_t value, index, length;
+    uint32_t timeout;
+    void *data;
+};
 
 struct usbfs_setinterface {
     unsigned int interface;
@@ -51,6 +62,7 @@ struct usbfs_urb {
     struct usbfs_iso_packet_desc iso_frame_desc[];
 };
 
+#define USBFS_CONTROL _IOWR('U', 0, struct usbfs_control)
 #define USBFS_SETINTERFACE _IOR('U', 4, struct usbfs_setinterface)
 #define USBFS_SUBMITURB _IOR('U', 10, struct usbfs_urb)
 #define USBFS_DISCARDURB _IO('U', 11)
@@ -171,7 +183,7 @@ static int find_audio_endpoint(libusb_context *context, audio_endpoint_t *candid
     return 0;
 }
 
-static int ensure_configuration(libusb_context *context, const audio_endpoint_t *endpoint) {
+static libusb_device_handle *open_audio_device(libusb_context *context, const audio_endpoint_t *endpoint) {
     libusb_device_handle *handle = NULL;
     libusb_device **devices = NULL;
     ssize_t count = libusb_get_device_list(context, &devices);
@@ -185,20 +197,19 @@ static int ensure_configuration(libusb_context *context, const audio_endpoint_t 
     if (devices != NULL) {
         libusb_free_device_list(devices, 1);
     }
-    if (handle == NULL) {
-        return failf("failed to open QEMU USB audio device");
-    }
+    return handle;
+}
 
-    int active_configuration = 0;
-    int result = libusb_get_configuration(handle, &active_configuration);
-    if (result == 0 && active_configuration != endpoint->configuration) {
-        result = libusb_set_configuration(handle, endpoint->configuration);
-    }
-    libusb_close(handle);
-    if (result != 0) {
-        return failf("set configuration %u: %s", endpoint->configuration, libusb_error_name(result));
-    }
-    return 0;
+static int get_alternate(int fd, const audio_endpoint_t *endpoint, uint8_t *alternate) {
+    struct usbfs_control control = {
+        .request_type = LIBUSB_ENDPOINT_IN | LIBUSB_RECIPIENT_INTERFACE,
+        .request = LIBUSB_REQUEST_GET_INTERFACE,
+        .index = endpoint->interface_number,
+        .length = 1,
+        .timeout = 1000,
+        .data = alternate,
+    };
+    return ioctl(fd, USBFS_CONTROL, &control);
 }
 
 static iso_urb_t allocate_iso_urb(const audio_endpoint_t *endpoint, int packet_count) {
@@ -237,13 +248,16 @@ static int set_alternate(int fd, const audio_endpoint_t *endpoint, uint8_t alter
         .altsetting = alternate,
     };
     if (ioctl(fd, USBFS_SETINTERFACE, &setting) < 0) {
-        return failf(
+        int error = errno;
+        failf(
             "SETINTERFACE if=%u alt=%u: errno=%d (%s)",
             endpoint->interface_number,
             alternate,
-            errno,
-            strerror(errno)
+            error,
+            strerror(error)
         );
+        errno = error;
+        return 1;
     }
     return 0;
 }
@@ -276,7 +290,8 @@ static int run_lifecycle_test(const audio_endpoint_t *endpoint) {
     iso_urb_t discarded = {0};
     iso_urb_t terminal_barrier = {0};
     bool claimed = false;
-
+    /* This is the dedicated QEMU audio interface. Claim establishes alt 0,
+     * and GET_INTERFACE is only permitted while this file owns the claim. */
     if (ioctl(fd, USBFS_CLAIMINTERFACE, &interface) < 0) {
         failf("CLAIMINTERFACE %d: errno=%d (%s)", interface, errno, strerror(errno));
         goto cleanup;
@@ -389,17 +404,20 @@ static int run_lifecycle_test(const audio_endpoint_t *endpoint) {
         goto cleanup;
     }
 
-    puts(
-        "usbfs alternate URB lifecycle passed: no stale quiesce completion, discard reaped once"
-    );
     result = 0;
 
 cleanup:
     if (claimed) {
-        (void)set_alternate(fd, endpoint, 0);
-        (void)ioctl(fd, USBFS_RELEASEINTERFACE, &interface);
+        CHECK_CLEANUP(set_alternate(fd, endpoint, 0) == 0,
+                      "restore the USB audio interface alternate setting");
+        uint8_t restored = UINT8_MAX;
+        errno = 0;
+        CHECK_CLEANUP(get_alternate(fd, endpoint, &restored) == 1 && restored == 0,
+                      "read back the USB audio interface alternate setting before release");
+        CHECK_CLEANUP(ioctl(fd, USBFS_RELEASEINTERFACE, &interface) == 0,
+                      "release the claimed USB audio interface");
     }
-    close(fd);
+    CHECK_CLEANUP(close(fd) == 0, "close the USB audio device");
     free_iso_urb(&terminal_barrier);
     free_iso_urb(&discarded);
     free_iso_urb(&barrier);
@@ -408,17 +426,18 @@ cleanup:
 }
 
 static int check_usb_mount_alias(const char *filesystem, const char *subtree) {
-    char alias[] = "/tmp/usb-mount-XXXXXX";
-    if (mkdtemp(alias) == NULL) {
+    char alias[PATH_MAX];
+    if (test_workspace_path(alias, sizeof(alias), "usb-mount-XXXXXX") != 0 ||
+        mkdtemp(alias) == NULL) {
         return failf("create temporary mountpoint: %s", strerror(errno));
     }
     if (mount(filesystem, alias, filesystem, 0, NULL) != 0) {
-        int error = errno;
-        rmdir(alias);
-        return failf("mount %s alias: %s", filesystem, strerror(error));
+        failf("mount %s alias: %s", filesystem, strerror(errno));
+        CHECK_CLEANUP(rmdir(alias) == 0, "remove unused USB alias mountpoint");
+        return 1;
     }
 
-    char path[128];
+    char path[sizeof(alias) + sizeof("/bus/usb/devices")];
     snprintf(path, sizeof(path), "%s/%s", alias, subtree);
     DIR *directory = opendir(path);
     bool found = false;
@@ -430,11 +449,10 @@ static int check_usb_mount_alias(const char *filesystem, const char *subtree) {
                 break;
             }
         }
-        closedir(directory);
+        CHECK_CLEANUP(closedir(directory) == 0, "close USB alias directory");
     }
-    if (umount(alias) != 0 || rmdir(alias) != 0) {
-        return failf("remove %s alias: %s", filesystem, strerror(errno));
-    }
+    CHECK_CLEANUP(umount(alias) == 0, "unmount owned USB alias");
+    CHECK_CLEANUP(rmdir(alias) == 0, "remove USB alias mountpoint");
     if (!found) {
         return failf("%s alias has no entries in %s", filesystem, subtree);
     }
@@ -447,9 +465,10 @@ int main(void) {
     return 0;
 #endif
 
-    if (check_usb_mount_alias("devtmpfs", "bus/usb") != 0 ||
-        check_usb_mount_alias("sysfs", "bus/usb/devices") != 0) {
-        return 1;
+    TEST_START("usbfs-alternate-urb-lifecycle");
+    if (check_usb_mount_alias("devtmpfs", "bus/usb") != 0 || __cleanup_failure ||
+        check_usb_mount_alias("sysfs", "bus/usb/devices") != 0 || __cleanup_failure) {
+        return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : STARRY_TEST_STATUS_FAIL;
     }
 
     libusb_context *context = NULL;
@@ -460,8 +479,30 @@ int main(void) {
 
     audio_endpoint_t endpoint;
     result = find_audio_endpoint(context, &endpoint);
+    libusb_device_handle *handle = NULL;
+    int original_configuration = 0;
+    bool changed_configuration = false;
     if (result == 0) {
-        result = ensure_configuration(context, &endpoint);
+        handle = open_audio_device(context, &endpoint);
+        if (handle == NULL) {
+            result = failf("failed to open QEMU USB audio device");
+        } else {
+            int rc = libusb_get_configuration(handle, &original_configuration);
+            if (rc != 0) {
+                result = failf("read audio device configuration: %s", libusb_error_name(rc));
+            } else if (original_configuration != endpoint.configuration) {
+                /* Replacing an active configuration would also reset the other
+                 * interfaces, which this scenario does not own. */
+                if (original_configuration != 0) {
+                    result = failf("unexpected active audio configuration %d", original_configuration);
+                } else {
+                    rc = libusb_set_configuration(handle, endpoint.configuration);
+                    changed_configuration = rc == 0;
+                    if (!changed_configuration)
+                        result = failf("set audio configuration %u: %s", endpoint.configuration, libusb_error_name(rc));
+                }
+            }
+        }
     }
     if (result == 0) {
         printf(
@@ -475,6 +516,27 @@ int main(void) {
         );
         result = run_lifecycle_test(&endpoint);
     }
+    if (changed_configuration) {
+        /* libusb uses -1 to restore the unconfigured state. */
+        errno = 0;
+        int rc = libusb_set_configuration(handle, -1);
+        int saved = errno;
+        if (rc != 0)
+            failf("restore unconfigured USB audio device: %s", libusb_error_name(rc));
+        errno = saved;
+        CHECK_CLEANUP(rc == 0, "restore unconfigured USB audio device");
+        int restored = -1;
+        errno = 0;
+        CHECK_CLEANUP(libusb_get_configuration(handle, &restored) == 0 &&
+                      restored == original_configuration,
+                      "read back original USB audio configuration");
+    }
+    if (handle != NULL)
+        libusb_close(handle);
     libusb_exit(context);
+    if (__cleanup_failure)
+        return STARRY_TEST_STATUS_CLEANUP_FAILED;
+    if (!result)
+        puts("usbfs alternate URB lifecycle passed: no stale quiesce completion, discard reaped once");
     return result;
 }

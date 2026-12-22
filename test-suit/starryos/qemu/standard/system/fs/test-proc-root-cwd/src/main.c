@@ -120,8 +120,13 @@ static int check_covered_root_cwd(const char *root, int outside, const char *out
     /* The saved process root is the covered location, not the new mount root.
      * Resolve relative to the outside cwd so lookup enters the new mount. */
     const char *relative_root = root + 1;
+    struct stat original;
+    if (stat(relative_root, &original) != 0) {
+        perror("FAIL: capture uncovered process root");
+        return 1;
+    }
     int mounted = 0;
-    int failed = 0;
+    int failed = 0, restored;
     for (; mounted < layers; ++mounted) {
         if (mount("tmpfs", relative_root, "tmpfs", 0, NULL) != 0) {
             perror("FAIL: mount over process root");
@@ -161,17 +166,22 @@ static int check_covered_root_cwd(const char *root, int outside, const char *out
         failed = 1;
     }
 cleanup:
-    if (fchdir(outside) != 0) {
-        perror("FAIL: restore outside cwd for cleanup");
-        failed = 1;
-    }
+    restored = fchdir(outside) == 0;
+    CHECK_CLEANUP(restored, "restore outside cwd before detaching covering mounts");
+    if (!restored)
+        return 1; /* Relative lookup would target the wrong mount. */
     for (; mounted > 0; --mounted) {
-        if (umount(relative_root) != 0) {
-            perror("FAIL: detach covering mount");
-            failed = 1;
-        }
+        int detached = umount(relative_root) == 0;
+        CHECK_CLEANUP(detached, "detach owned covering tmpfs layer");
+        if (!detached)
+            return 1; /* Do not treat another attempt at the same layer as progress. */
     }
-    return failed;
+    struct stat uncovered;
+    errno = 0;
+    CHECK_CLEANUP(stat(relative_root, &uncovered) == 0 &&
+                  uncovered.st_dev == original.st_dev && uncovered.st_ino == original.st_ino,
+                  "read back the uncovered process root");
+    return failed || __cleanup_failure != 0;
 }
 
 static int check_chroot_cwd(const char *root, const char *outside_marker)
@@ -198,10 +208,8 @@ static int check_chroot_cwd(const char *root, const char *outside_marker)
     failed = check_covered_root_cwd(root, outside, outside_marker, 1);
     if (!failed) failed = check_covered_root_cwd(root, outside, outside_marker, 2);
 cleanup:
-    if (outside >= 0 && close(outside) != 0) {
-        perror("FAIL: close outside directory");
-        failed = 1;
-    }
+    if (outside >= 0)
+        CHECK_CLEANUP(close(outside) == 0, "close saved outside directory");
     if (!failed) printf("INFO: raw getcwd respects the process root and unreachable cwd\n");
     return failed;
 }
@@ -221,7 +229,7 @@ static int test_chroot_cwd(void)
     snprintf(nested, sizeof(nested), "%s/nested", root);
     if (mkdir(nested, 0700) != 0) {
         perror("FAIL: mkdir nested");
-        if (rmdir(root) != 0) perror("FAIL: remove chroot directory");
+        CHECK_CLEANUP(rmdir(root) == 0, "remove chroot directory");
         return 1;
     }
     int failed = 0;
@@ -231,14 +239,18 @@ static int test_chroot_cwd(void)
         failed = 1;
         goto cleanup_directories;
     }
-    if (close(marker_fd) != 0) {
-        perror("FAIL: close outside marker");
+    int closed = close(marker_fd) == 0;
+    CHECK_CLEANUP(closed, "close outside marker");
+    if (!closed) {
         failed = 1;
         goto cleanup_marker;
     }
     fflush(NULL);
     pid_t child = fork();
-    if (child == 0) exit(check_chroot_cwd(root, strrchr(marker, '/') + 1));
+    if (child == 0) {
+        int result = check_chroot_cwd(root, strrchr(marker, '/') + 1);
+        exit(__cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : result);
+    }
     int status = 0;
     pid_t waited = -1;
     if (child > 0) {
@@ -248,21 +260,19 @@ static int test_chroot_cwd(void)
     }
     failed = child < 0 || waited != child;
     if (failed) perror("FAIL: chroot child");
+    if (child > 0) {
+        CHECK_CLEANUP(waited == child, "reap owned chroot child");
+        errno = 0;
+        CHECK_CLEANUP(waited != child || !WIFEXITED(status) ||
+                      WEXITSTATUS(status) != STARRY_TEST_STATUS_CLEANUP_FAILED,
+                      "verify chroot child cleanup");
+    }
     failed = failed || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
 cleanup_marker:
-    if (unlink(marker) != 0) {
-        perror("FAIL: clean outside marker");
-        failed = 1;
-    }
+    CHECK_CLEANUP(unlink(marker) == 0, "clean outside marker");
 cleanup_directories:
-    if (rmdir(nested) != 0) {
-        perror("FAIL: clean nested directory");
-        failed = 1;
-    }
-    if (rmdir(root) != 0) {
-        perror("FAIL: clean chroot directory");
-        failed = 1;
-    }
+    CHECK_CLEANUP(rmdir(nested) == 0, "clean nested directory");
+    CHECK_CLEANUP(rmdir(root) == 0, "clean chroot directory");
     return failed;
 }
 
@@ -386,8 +396,8 @@ static int check_proc_links_and_permissions(void)
 
 static void fixture_release(int result, const char *operation, int *failed)
 {
+    CHECK_CLEANUP(result == 0, operation);
     if (result != 0) {
-        perror(operation);
         *failed = 1;
     }
 }
@@ -1112,6 +1122,7 @@ static int check_proc_continuation(void)
 
 int main(void)
 {
+    TEST_START("test-proc-root-cwd");
     char buf[PATH_MAX];
     char cwd[PATH_MAX];
 
@@ -1171,15 +1182,19 @@ int main(void)
     }
     printf("INFO: after chdir(/), /proc/self/cwd -> /\n");
 
-    if (check_magic_target_identity() || check_proc_continuation()) return 1;
+    if (check_magic_target_identity() || check_proc_continuation())
+        return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : STARRY_TEST_STATUS_FAIL;
     int failed = check_hardlink_path_identity();
     failed |= check_magic_pipe();
     failed |= check_proc_links_and_permissions();
     failed |= check_live_proc_inodes();
     printf("INFO: checking AF_UNIX magic-link paths\n");
     failed |= check_unix_magic_paths();
-    if (failed) return 1;
-    if (test_chroot_cwd() != 0) return 1;
+    if (failed || __cleanup_failure)
+        return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : STARRY_TEST_STATUS_FAIL;
+    failed = test_chroot_cwd();
+    if (failed || __cleanup_failure)
+        return __cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : STARRY_TEST_STATUS_FAIL;
     printf("TEST_PROC_ROOT_CWD_PASSED\n");
     return 0;
 }

@@ -7,6 +7,7 @@ set(CMAKE_C_EXTENSIONS OFF)
 add_executable(${APP_NAME} src/main.c)
 target_include_directories(${APP_NAME} PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../common/include)
 target_compile_options(${APP_NAME} PRIVATE -Wall -Wextra -Werror)
-# Build this stricter probe, but keep it out of the grouped CI pass condition
-# until Starry's Linux AIO errno edge cases are complete.
+# The historical negative-nr check is present in aio.rs:sys_io_submit.
+# Keep the existing placement until the full probe passes on Starry guests.
+# The NOOP fixtures exercise a Starry extension, not a Linux opcode guarantee.
 install(TARGETS ${APP_NAME} RUNTIME DESTINATION usr/bin/starry-known-fail)
