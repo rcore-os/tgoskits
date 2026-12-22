@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{net::Ipv4Addr, time::Duration};
 
 use ax_io::prelude::*;
@@ -277,10 +277,36 @@ struct RecvOutcome {
     name_len: Option<socklen_t>,
 }
 
+/// A receive target resolved once per entry point.
+///
+/// Linux looks the descriptor up before any userspace copy (`EBADF`/
+/// `ENOTSOCK` precede `EFAULT`/`EINVAL`), and `do_recvmmsg` resolves it
+/// once for the whole batch rather than once per message
+/// (net/socket.c:2992).
+enum RecvTarget {
+    Packet(Arc<PacketSocket>),
+    Netlink(Arc<NetlinkSocket>),
+    Stream(Arc<Socket>),
+}
+
+fn resolve_recv_target(fd: i32) -> StarryResult<RecvTarget> {
+    if let Ok(packet) = PacketSocket::from_fd(fd) {
+        return Ok(RecvTarget::Packet(packet));
+    }
+    if let Ok(socket) = Socket::from_fd(fd) {
+        return Ok(RecvTarget::Stream(socket));
+    }
+    if let Ok(netlink) = NetlinkSocket::from_fd(fd) {
+        return Ok(RecvTarget::Netlink(netlink));
+    }
+    get_file_like(fd)?;
+    Err(StarryError::NotASocket)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recv_impl(
     current: &UserTaskRef,
-    fd: i32,
+    target: &RecvTarget,
     mut dst: impl Write + IoBufMut,
     flags: u32,
     name: Option<RecvName>,
@@ -288,33 +314,30 @@ fn recv_impl(
     truncated_out: &mut bool,
     control_truncated_out: &mut bool,
 ) -> StarryResult<RecvOutcome> {
-    debug!("sys_recv <= fd: {fd}, flags: {flags}");
-
-    if let Ok(packet) = PacketSocket::from_fd(fd) {
-        let (recv, from) = packet.recv_packet(&mut dst)?;
-        let name_len = if let Some(name) = name {
-            let mut len = name.capacity.read(current)?;
-            from.write_to_user(current, name.addr, &mut len)?;
-            Some(len)
-        } else {
-            None
-        };
-        if let Some(builder) = cmsg_builder.take() {
-            builder.finish();
+    let socket = match target {
+        RecvTarget::Packet(packet) => {
+            let (recv, from) = packet.recv_packet(&mut dst)?;
+            let name_len = if let Some(name) = name {
+                let mut len = name.capacity.read(current)?;
+                from.write_to_user(current, name.addr, &mut len)?;
+                Some(len)
+            } else {
+                None
+            };
+            if let Some(builder) = cmsg_builder.take() {
+                builder.finish();
+            }
+            return Ok(RecvOutcome {
+                received: recv as isize,
+                name_len,
+            });
         }
-        return Ok(RecvOutcome {
-            received: recv as isize,
-            name_len,
-        });
-    }
-
-    let Ok(socket) = Socket::from_fd(fd) else {
-        if let Ok(netlink) = NetlinkSocket::from_fd(fd) {
-            // Netlink is a FileLike, not an ax_net Socket, so the flag-aware recv
-            // path below is unreachable for it. Honor the recv flags here:
-            // MSG_PEEK (do not consume the dump — getifaddrs/dnsmasq peek-then-
-            // read to size their buffer), MSG_TRUNC (full datagram length),
-            // MSG_DONTWAIT (non-blocking).
+        RecvTarget::Netlink(netlink) => {
+            // Netlink is a FileLike, not an ax_net Socket, so the flag-aware
+            // recv path below is unreachable for it. Honor the recv flags
+            // here: MSG_PEEK (do not consume the dump — getifaddrs/dnsmasq
+            // peek-then-read to size their buffer), MSG_TRUNC (full datagram
+            // length), MSG_DONTWAIT (non-blocking).
             let received = netlink.recv(
                 &mut dst,
                 flags & MSG_PEEK != 0,
@@ -396,9 +419,7 @@ fn recv_impl(
                 name_len,
             });
         }
-
-        get_file_like(fd)?;
-        return Err(StarryError::NotASocket);
+        RecvTarget::Stream(socket) => socket,
     };
     let mut recv_flags = RecvFlags::empty();
     if flags & MSG_PEEK != 0 {
@@ -546,7 +567,7 @@ fn recv_impl(
         builder.finish();
     }
 
-    debug!("sys_recv => fd: {fd}, recv: {recv}");
+    debug!("sys_recv => recv: {recv}");
     Ok(RecvOutcome {
         received: recv as isize,
         name_len,
@@ -572,6 +593,9 @@ pub fn sys_recvfrom(
     addr: UserPtr<sockaddr>,
     addrlen: UserPtr<socklen_t>,
 ) -> StarryResult<isize> {
+    // Linux resolves the descriptor before touching the user buffers
+    // (EBADF/ENOTSOCK precede EFAULT).
+    let target = resolve_recv_target(fd)?;
     let addr = addr.as_ptr();
     let addrlen = addrlen.as_ptr();
     let name = if addr.is_null() {
@@ -584,7 +608,7 @@ pub fn sys_recvfrom(
     };
     let outcome = recv_impl(
         current,
-        fd,
+        &target,
         VmBytesMut::new(current, buf, len),
         flags,
         name,
@@ -604,6 +628,9 @@ pub fn sys_recvmsg(
     msg: UserPtr<msghdr>,
     flags: u32,
 ) -> StarryResult<isize> {
+    // Linux resolves the descriptor before copying the user msghdr
+    // (EBADF/ENOTSOCK precede EFAULT).
+    let target = resolve_recv_target(fd)?;
     let msg = msg.as_ptr();
     // SAFETY: Linux `msghdr` contains only integers and raw pointers.
     let mut header = unsafe { msg.vm_read_any(current)? };
@@ -615,7 +642,7 @@ pub fn sys_recvmsg(
     });
     let outcome = recv_impl(
         current,
-        fd,
+        &target,
         IoVectorBuf::new(current, header.msg_iov as *mut IoVec, header.msg_iovlen)?.into_io(),
         flags,
         name,
@@ -761,11 +788,12 @@ pub fn sys_recvmmsg(
     // deadline cannot interrupt it. Needs a non-blocking recv path or
     // SO_RCVTIMEO support at the socket layer to fix.
     let deadline = timeout.map(|t| monotonic_time().saturating_add(t));
-    // Deliberately no Socket::from_fd guard: recv_impl dispatches every
-    // socket kind, and netlink/packet have their own FileLike types that
-    // fail a downcast to Socket. The old guard reported ENOTSOCK on a live
-    // socket fd and made the recvmmsg entry point reject what recvmsg
-    // accepts (Linux do_recvmmsg has no such pre-check either).
+    // Linux do_recvmmsg resolves the descriptor before any userspace
+    // mmsghdr copy (EBADF/ENOTSOCK precede EFAULT/EINVAL) and resolves it
+    // once for the batch, not once per message (net/socket.c:2992). The
+    // resolver accepts every socket kind recvmsg accepts — including
+    // netlink/packet, which the old Socket::from_fd pre-check rejected.
+    let target = resolve_recv_target(fd)?;
     let mut received = 0;
     let mut remaining = None;
     let mut flags = flags;
@@ -783,7 +811,7 @@ pub fn sys_recvmmsg(
             let mut control_truncated = false;
             let outcome = recv_impl(
                 current,
-                fd,
+                &target,
                 IoVectorBuf::new(
                     current,
                     msg.msg_hdr.msg_iov as *mut IoVec,
