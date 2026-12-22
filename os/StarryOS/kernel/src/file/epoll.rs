@@ -365,9 +365,25 @@ impl EpollInterest {
         self.in_ready_queue.store(false, Ordering::Release);
     }
 
+    /// Returns the events the watched file currently reports for this
+    /// interest's subscription mask.
+    fn matched_events(&self, file: &dyn FileLike) -> IoEvents {
+        match_ready_events(file.poll(), self.event.events)
+    }
+
+    /// Reports whether the interest is enabled and its watched file currently
+    /// reports a matching event. The readiness query (`has_ready_events`) and
+    /// event delivery (`consume`) share this mask rule.
+    fn has_ready_event(&self) -> bool {
+        self.is_enabled()
+            && self
+                .key
+                .get_file()
+                .is_some_and(|file| !self.matched_events(file.as_ref()).is_empty())
+    }
+
     fn consume(&self, file: &dyn FileLike) -> ConsumeResult {
-        let current_events = file.poll();
-        let matched = match_ready_events(current_events, self.event.events);
+        let matched = self.matched_events(file);
 
         // not ready
         if matched.is_empty() {
@@ -555,6 +571,28 @@ pub(super) struct EpollInner {
     pending_wakes: AtomicUsize,
     notify_state: AtomicUsize,
     notify_next: AtomicPtr<EpollInner>,
+    /// Number of validations that currently hold entries they popped from the
+    /// ready queue. Another readiness query waits for them instead of
+    /// reporting "not ready" for entries it cannot see yet.
+    scan_active: AtomicUsize,
+    /// Counts entries visited by the readiness query's linear ready-queue
+    /// scan; host tests use it to pin the scan to one pass per entry.
+    #[cfg(all(test, not(axtest)))]
+    scan_visits: AtomicUsize,
+}
+
+/// Yields the calling thread while another thread validates ready-queue
+/// entries that are temporarily out of the queue.
+#[cfg(not(all(test, not(axtest))))]
+fn ready_scan_yield() {
+    crate::task::yield_now();
+}
+
+/// Yields the calling thread while another thread validates ready-queue
+/// entries that are temporarily out of the queue.
+#[cfg(all(test, not(axtest)))]
+fn ready_scan_yield() {
+    std::thread::yield_now();
 }
 
 /// Outcome of appending an interest to the ready queue.
@@ -579,6 +617,9 @@ impl Default for EpollInner {
             pending_wakes: AtomicUsize::new(0),
             notify_state: AtomicUsize::new(0),
             notify_next: AtomicPtr::new(ptr::null_mut()),
+            scan_active: AtomicUsize::new(0),
+            #[cfg(all(test, not(axtest)))]
+            scan_visits: AtomicUsize::new(0),
         }
     }
 }
@@ -600,82 +641,113 @@ impl EpollInner {
     /// stays in the ready queue. An entry that is no longer ready (or whose
     /// target is gone or disabled) is dropped from the queue here, matching
     /// Linux' `__ep_eventpoll_poll()` recheck: keeping its `in_ready_queue`
-    /// set would suppress the next legitimate wakeup. The recheck re-arms
-    /// context-independent sources and leaves signalfd registrations to the
-    /// waiting thread that owns them.
+    /// set would suppress the next legitimate wakeup.
+    ///
+    /// The query is a single bounded pass over the queue: entries are popped
+    /// under the `ready_queue` lock, revalidated outside it, and either
+    /// appended back to the tail or retired. The pass is bounded by the queue
+    /// length observed at the start, so concurrent publishers cannot extend
+    /// it, and it needs no snapshot buffer. It never consumes an event or
+    /// changes the mode of one-shot or edge-triggered interests: delivery and
+    /// its trigger-mode transitions stay in `poll_events_with()`.
     pub(super) fn has_ready_events(self: &Arc<Self>) -> bool {
-        if self.overflow_ready.load(Ordering::Acquire) {
-            return true;
-        }
-        let entries = loop {
-            let len = self.ready_queue.lock_irqsave().len();
-            if len == 0 {
-                return false;
-            }
-            let mut entries: Vec<Weak<EpollInterest>> = Vec::new();
-            if entries.try_reserve(len).is_err() {
-                // Cannot snapshot the queue; fall back to the conservative check.
+        loop {
+            if self.overflow_ready.load(Ordering::Acquire) {
                 return true;
             }
-            let queue = self.ready_queue.lock_irqsave();
-            if queue.len() > entries.capacity() {
-                continue;
-            }
-            for entry in queue.iter() {
-                entries.push(entry.clone());
-            }
-            break entries;
-        };
-        let mut any_ready = false;
-        for weak in entries {
-            let Some(interest) = weak.upgrade() else {
-                self.remove_ready_entries_for(&weak);
-                continue;
-            };
-            let ready = interest.is_enabled()
-                && interest.key.get_file().is_some_and(|file| {
-                    !match_ready_events(file.poll(), interest.event.events).is_empty()
-                });
-            if ready {
-                any_ready = true;
-                continue;
-            }
-            // Expired entry: drop its queue membership so a later readiness can
-            // enqueue and wake waiters again. Removing the entry and clearing
-            // `in_ready_queue` happen in one `ready_queue` critical section, and
-            // the flag is only cleared when a live entry was actually removed;
-            // a concurrent cleaner or publisher therefore cannot leave the
-            // membership and the flag disagreeing.
-            self.remove_ready_entry_and_clear(&interest);
-            // The notification that queued this entry consumed its source
-            // registration, so a stale entry must be re-armed for the next
-            // readiness to be published. A signalfd interest binds its waker to
-            // the thread that waits on it, so poll(), select() and nested
-            // epoll_wait() must not rebuild it: another thread or a forked child
-            // would steal the owner's binding and lose its wakeups. The owning
-            // waiter refreshes it on its next wait, and this recheck only
-            // publishes the readiness visible in the current context, covering
-            // readiness that arrived while the entry was still linked.
-            if interest.signalfd_registration_owner.is_none() {
-                self.register_waker(&interest, true);
-            } else if interest.is_enabled()
-                && interest.key.get_file().is_some_and(|file| {
-                    !match_ready_events(file.poll(), interest.event.events).is_empty()
-                })
-            {
-                if interest.requires_owner_repoll() {
-                    if interest.request_owner_repoll() {
-                        self.defer_ready_waiters(1);
-                    }
-                } else {
-                    self.publish_ready_interest(&interest);
+            let budget = self.ready_queue.lock_irqsave().len();
+            if budget == 0 {
+                // Another query may be validating entries it popped. Wait for
+                // it rather than reporting "not ready" for entries that are
+                // only temporarily out of the queue.
+                if self.scan_active.load(Ordering::Acquire) != 0 {
+                    ready_scan_yield();
+                    continue;
                 }
+                return false;
             }
-            if interest.is_in_queue() {
-                any_ready = true;
+            self.scan_active.fetch_add(1, Ordering::AcqRel);
+            let mut visited = 0;
+            let mut restored = false;
+            while visited < budget {
+                let Some(weak) = self.ready_queue.lock_irqsave().pop_front() else {
+                    break;
+                };
+                visited += 1;
+                #[cfg(all(test, not(axtest)))]
+                self.scan_visits.fetch_add(1, Ordering::AcqRel);
+                let Some(interest) = weak.upgrade() else {
+                    // The interest was removed; its entry is dropped here.
+                    continue;
+                };
+                if interest.has_ready_event() {
+                    self.requeue_validated_ready(&interest);
+                    restored = true;
+                    continue;
+                }
+                // Expired entry: `pop_front` already unlinked it, so clearing
+                // the membership flag, re-arming the source and republishing a
+                // concurrently arrived readiness all happen outside the queue
+                // lock.
+                self.retire_stale_interest(&interest);
+            }
+            self.scan_active.fetch_sub(1, Ordering::AcqRel);
+            // Entries that were only out of the queue while this pass held them
+            // are visible again; wake a waiter that may have checked in between.
+            if restored {
+                self.defer_ready_waiters(1);
+            }
+            return self.overflow_ready.load(Ordering::Acquire)
+                || !self.ready_queue.lock_irqsave().is_empty();
+        }
+    }
+
+    /// Appends an entry this pass revalidated as ready to the tail of the
+    /// ready queue.
+    ///
+    /// The entry keeps its `in_ready_queue` flag for the whole pass, so queue
+    /// membership continues unless the queue filled up while this pass held
+    /// it; then the overflow path takes over.
+    fn requeue_validated_ready(&self, interest: &Arc<EpollInterest>) {
+        let mut queue = self.ready_queue.lock_irqsave();
+        if queue.len() < queue.capacity() {
+            queue.push_back(Arc::downgrade(interest));
+        } else {
+            interest.mark_not_in_queue();
+            self.overflow_ready.store(true, Ordering::Release);
+        }
+    }
+
+    /// Retires an interest whose ready-queue entry was popped as stale.
+    ///
+    /// The caller already unlinked the entry, so this clears the membership
+    /// flag. The notification that queued the entry consumed its source
+    /// registration, so a context-independent source is registered again
+    /// before the recheck; signalfd interests bind their waker to the waiting
+    /// thread and must not be rebound here because poll(), select() and nested
+    /// epoll_wait() may run on another thread or in a forked child. Their
+    /// owning waiter refreshes the registration in
+    /// [`Epoll::register_waiter_wakers`]. The final recheck republishes
+    /// readiness that arrived while the entry was still marked queued, when a
+    /// publisher could not enqueue it.
+    fn retire_stale_interest(self: &Arc<Self>, interest: &Arc<EpollInterest>) {
+        interest.mark_not_in_queue();
+        if interest.signalfd_registration_owner.is_none()
+            && !(interest.is_enabled()
+                && interest.key.is_live()
+                && interest.registration_is_armed())
+        {
+            let _ = self.register_waker(interest, false);
+        }
+        if interest.has_ready_event() {
+            if interest.requires_owner_repoll() {
+                if interest.request_owner_repoll() {
+                    self.defer_ready_waiters(1);
+                }
+            } else {
+                self.publish_ready_interest(interest);
             }
         }
-        any_ready
     }
 
     pub(super) unsafe fn register_shared_poll_waiter(&self, sink: &mut dyn SharedRegistrationSink) {
@@ -806,30 +878,6 @@ impl EpollInner {
             self.overflow_ready.store(true, Ordering::Release);
             ReadyEnqueue::Overflow
         }
-    }
-
-    /// Removes ready-queue entries for `interest` and clears its
-    /// `in_ready_queue` flag inside the same `ready_queue` critical section,
-    /// but only when a live entry was actually removed. Returns whether one
-    /// was removed.
-    fn remove_ready_entry_and_clear(&self, interest: &Arc<EpollInterest>) -> bool {
-        let target = Arc::downgrade(interest);
-        let mut queue = self.ready_queue.lock_irqsave();
-        let mut removed = false;
-        queue.retain(|entry| {
-            if entry.strong_count() == 0 {
-                return false;
-            }
-            if Weak::ptr_eq(entry, &target) {
-                removed = true;
-                return false;
-            }
-            true
-        });
-        if removed {
-            interest.mark_not_in_queue();
-        }
-        removed
     }
 
     fn enqueue_marked_ready_without_wake(&self, interest: &Arc<EpollInterest>) {
@@ -1283,6 +1331,32 @@ impl Epoll {
             .filter(|entry| Weak::ptr_eq(entry, &target))
             .count();
         (entries, interest.is_in_queue())
+    }
+
+    /// Reports how many ready-queue entries the current scan visited.
+    #[cfg(all(test, not(axtest)))]
+    pub(super) fn scan_visits_for_test(&self) -> usize {
+        self.inner.scan_visits.load(Ordering::Acquire)
+    }
+
+    /// Reports the number of ready-queue entries and its reserved capacity.
+    #[cfg(all(test, not(axtest)))]
+    pub(super) fn ready_queue_shape_for_test(&self) -> (usize, usize) {
+        let queue = self.inner.ready_queue.lock_irqsave();
+        (queue.len(), queue.capacity())
+    }
+
+    /// Raises the overflow flag as a busy queue would, so the recovery path
+    /// can be exercised without racing a full queue.
+    #[cfg(all(test, not(axtest)))]
+    pub(super) fn force_overflow_ready_for_test(&self) {
+        self.inner.overflow_ready.store(true, Ordering::Release);
+    }
+
+    /// Reports whether the overflow flag is currently set.
+    #[cfg(all(test, not(axtest)))]
+    pub(super) fn overflow_ready_for_test(&self) -> bool {
+        self.inner.overflow_ready.load(Ordering::Acquire)
     }
 
     /// Removes an interest by its synthetic key, mirroring EPOLL_CTL_DEL.

@@ -1565,6 +1565,11 @@ impl FlappingReadyFile {
         unsafe { self.poll_waiters.wake(IoEvents::IN) };
     }
 
+    /// Marks the file ready without notifying registered wakers.
+    fn mark_ready_without_wake(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
     fn make_stale(&self) {
         self.ready.store(false, Ordering::Release);
     }
@@ -1650,17 +1655,15 @@ fn stale_recheck_rearms_and_republishes_for_context_free_source_for_test() -> bo
         return false;
     }
 
-    // The first recheck sees the stale file and the recheck after the queue
+    // The readiness check sees the stale file and the recheck after the queue
     // removal sees it ready again, as when a writer lands in between.
     target.arm_stale_polls(1);
     if !epoll.inner.has_ready_events() {
         return false;
     }
-    // The notification that queued the entry consumed the registration, so a
-    // context-free source must be armed again for the next readiness to wake
-    // the waiter. Only signalfd, which binds its waker to the waiting thread,
-    // is excluded from this refresh and covered by the QEMU system test.
-    if target.registration_count() != 2 {
+    // The registration is still armed, so the stale recheck must not replace
+    // it; only a consumed lease has to be registered again.
+    if target.registration_count() != 1 {
         return false;
     }
     if epoll.ready_queue_probe_for_test(1) != (1, true) {
@@ -1687,7 +1690,180 @@ fn stale_recheck_rearms_and_republishes_for_context_free_source_for_test() -> bo
     if epoll.ready_queue_probe_for_test(1) != (1, true) {
         return false;
     }
+    if !matches!(collect_one_event(&epoll), Ok((1, Some(0x61)))) {
+        return false;
+    }
+
+    // Draining again leaves a stale entry while the notification that queued
+    // it already consumed the source lease, so this retirement must re-arm the
+    // registration for the next wakeup.
+    target.make_stale();
+    if epoll.inner.has_ready_events() {
+        return false;
+    }
+    if epoll.ready_queue_probe_for_test(1) != (0, false) {
+        return false;
+    }
+    if target.registration_count() != 2 {
+        return false;
+    }
+    target.make_ready();
+    if epoll.ready_queue_probe_for_test(1) != (1, true) {
+        return false;
+    }
     matches!(collect_one_event(&epoll), Ok((1, Some(0x61))))
+}
+
+#[cfg(all(test, not(axtest)))]
+fn stale_scan_visits_each_queued_entry_once_for_test() -> bool {
+    const N: usize = 128;
+
+    let epoll = Arc::new(Epoll::new());
+    let mut targets = Vec::new();
+    for i in 0..N {
+        let target = FlappingReadyFile::new();
+        target.make_ready();
+        let file: Arc<dyn FileLike> = target.clone();
+        if epoll
+            .add_file_for_test(i as i32 + 1, file, i as u64 + 1, EpollFlags::empty())
+            .is_err()
+        {
+            return false;
+        }
+        targets.push(target);
+    }
+    if epoll.ready_queue_shape_for_test().0 != N {
+        return false;
+    }
+    for (i, _) in targets.iter().enumerate() {
+        if epoll.ready_queue_probe_for_test(i as i32 + 1) != (1, true) {
+            return false;
+        }
+    }
+
+    // One pass keeps every still-ready entry and visits each of them once.
+    let before = epoll.scan_visits_for_test();
+    if !epoll.inner.has_ready_events() {
+        return false;
+    }
+    if epoll.scan_visits_for_test() - before != N {
+        return false;
+    }
+    let (queued, capacity) = epoll.ready_queue_shape_for_test();
+    if queued != N || capacity < N {
+        return false;
+    }
+    for (i, _) in targets.iter().enumerate() {
+        if epoll.ready_queue_probe_for_test(i as i32 + 1) != (1, true) {
+            return false;
+        }
+    }
+
+    // The same single pass retires all of them once they go stale.
+    for target in &targets {
+        target.make_stale();
+    }
+    let before = epoll.scan_visits_for_test();
+    if epoll.inner.has_ready_events() {
+        return false;
+    }
+    if epoll.scan_visits_for_test() - before != N {
+        return false;
+    }
+    if epoll.ready_queue_shape_for_test().0 != 0 {
+        return false;
+    }
+    for (i, _) in targets.iter().enumerate() {
+        if epoll.ready_queue_probe_for_test(i as i32 + 1) != (0, false) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(all(test, not(axtest)))]
+fn stale_scan_keeps_mixed_ready_entries_for_test() -> bool {
+    const N: usize = 8;
+
+    let epoll = Arc::new(Epoll::new());
+    let mut targets = Vec::new();
+    for i in 0..N {
+        let target = FlappingReadyFile::new();
+        target.make_ready();
+        let file: Arc<dyn FileLike> = target.clone();
+        if epoll
+            .add_file_for_test(i as i32 + 1, file, 0x100 + i as u64, EpollFlags::empty())
+            .is_err()
+        {
+            return false;
+        }
+        targets.push(target);
+    }
+    for (i, target) in targets.iter().enumerate() {
+        if i % 2 == 0 {
+            target.make_stale();
+        }
+    }
+    if !epoll.inner.has_ready_events() {
+        return false;
+    }
+    for (i, _) in targets.iter().enumerate() {
+        let expected = if i % 2 == 1 { (1, true) } else { (0, false) };
+        if epoll.ready_queue_probe_for_test(i as i32 + 1) != expected {
+            return false;
+        }
+    }
+
+    // Delivery still yields only the entries that stayed ready, once each, and
+    // level-triggered readiness keeps being delivered.
+    let mut delivered = Vec::new();
+    for _ in 0..(N / 2) {
+        let Ok((1, Some(data))) = collect_one_event(&epoll) else {
+            return false;
+        };
+        delivered.push(data);
+    }
+    delivered.sort_unstable();
+    let expected: Vec<u64> = (0..N as u64)
+        .filter(|i| i % 2 == 1)
+        .map(|i| 0x100 + i)
+        .collect();
+    delivered == expected && matches!(collect_one_event(&epoll), Ok((1, Some(_))))
+}
+
+#[cfg(all(test, not(axtest)))]
+fn overflow_ready_recovers_ready_entries_for_test() -> bool {
+    let epoll = Arc::new(Epoll::new());
+    let target = FlappingReadyFile::new();
+    target.make_ready();
+    let file: Arc<dyn FileLike> = target.clone();
+    if epoll
+        .add_file_for_test(1, file, 0x77, EpollFlags::empty())
+        .is_err()
+    {
+        return false;
+    }
+    target.make_stale();
+    if epoll.inner.has_ready_events() || epoll.ready_queue_probe_for_test(1) != (0, false) {
+        return false;
+    }
+
+    // The file becomes ready again without a callback, as if the queue had
+    // overflowed and the publication was folded into the overflow flag.
+    target.mark_ready_without_wake();
+    epoll.force_overflow_ready_for_test();
+    if !epoll.inner.has_ready_events() {
+        return false;
+    }
+
+    // Delivery clears the flag and rescans the interests to rebuild the queue.
+    if !matches!(collect_one_event(&epoll), Ok((1, Some(0x77)))) {
+        return false;
+    }
+    if epoll.overflow_ready_for_test() || epoll.ready_queue_probe_for_test(1) != (1, true) {
+        return false;
+    }
+    matches!(collect_one_event(&epoll), Ok((1, Some(0x77))))
 }
 
 #[cfg(all(test, not(axtest)))]
@@ -1890,5 +2066,23 @@ mod tests {
     #[test]
     fn concurrent_stale_cleaners_keep_ready_queue_invariants() {
         assert!(super::concurrent_stale_cleaners_keep_ready_queue_invariants_for_test());
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    #[test]
+    fn stale_scan_visits_each_queued_entry_once() {
+        assert!(super::stale_scan_visits_each_queued_entry_once_for_test());
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    #[test]
+    fn stale_scan_keeps_mixed_ready_entries() {
+        assert!(super::stale_scan_keeps_mixed_ready_entries_for_test());
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    #[test]
+    fn overflow_ready_recovers_ready_entries() {
+        assert!(super::overflow_ready_recovers_ready_entries_for_test());
     }
 }
