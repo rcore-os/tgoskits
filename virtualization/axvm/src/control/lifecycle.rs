@@ -411,14 +411,20 @@ impl Owner {
         result
     }
 
+    /// True after execution halted while physical hosts still own this run's
+    /// backing, so management teardown may retry unconfirmed managed owners.
+    pub(super) fn halted_retained(&self) -> bool {
+        self.state == VmStatus::Stopped
+            && matches!(self.run_retirement, Some(RunRetirement::Retained { .. }))
+    }
+
     fn retire_run(&mut self, operation: OperationId) -> AxVmResult<RunRetirement> {
         let host_dma = self.exposed_host_dma();
         let mut blocker = host_dma.unknown_blocker();
         // A retained run already halted execution and closed its producers.
         // Management teardown retries only the missing DMA retirement proof.
-        let execution_halted = self.state == VmStatus::Stopped
-            && matches!(self.run_retirement, Some(RunRetirement::Retained { .. }));
-        if let Some(blocker) = blocker {
+        let execution_halted = self.halted_retained();
+        if blocker.is_some() {
             #[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
             tests::before_retained_shutdown(self);
             // Only an earlier halt can leave architecture teardown incomplete.
@@ -434,13 +440,12 @@ impl Owner {
                     AxVmError::invalid_state("shut down guest", "run has failed")
                 }));
             }
-            if self.state == VmStatus::Stopped {
-                return Ok(RunRetirement::Retained { blocker });
+            if !execution_halted {
+                self.run
+                    .as_mut()
+                    .expect("physical DMA run")
+                    .retained_halt_started = true;
             }
-            self.run
-                .as_mut()
-                .expect("physical DMA run")
-                .retained_halt_started = true;
         } else {
             self.last_stop_reason
                 .get_or_insert(crate::StopReason::Clean);

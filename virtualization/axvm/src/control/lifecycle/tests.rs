@@ -1,7 +1,7 @@
 //! Real-kernel lifecycle regressions sharing the vCPU runtime QEMU boot.
 
 use std::{
-    sync::{Mutex, Weak},
+    sync::{Mutex, Weak, atomic::AtomicUsize},
     time::{Duration, Instant},
 };
 
@@ -25,13 +25,36 @@ static FAIL_PREPARATION: AtomicBool = AtomicBool::new(false);
 static FAIL_START: AtomicBool = AtomicBool::new(false);
 static FAIL_BEFORE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static FAILED_SIGNALS: Mutex<Option<Weak<RunSignals>>> = Mutex::new(None);
-static MANAGED_OWNERS: Mutex<Option<[Arc<ControlledStop>; 2]>> = Mutex::new(None);
 const MANAGED_VM: usize = 105;
+const MIXED_VM: usize = 106;
+
+struct ManagedFixture {
+    owners: [Arc<ControlledStop>; 2],
+    unknown: bool,
+    mapping_base: u64,
+}
+
+static MANAGED_FIXTURE: Mutex<Option<ManagedFixture>> = Mutex::new(None);
 
 /// A controlled device result, not a DMA engine or a guest-visible workload.
 struct ControlledStop {
     ready: AtomicBool,
     stopped: AtomicBool,
+    stop_calls: AtomicUsize,
+}
+
+impl ControlledStop {
+    fn new(ready: bool) -> Arc<Self> {
+        Arc::new(Self {
+            ready: AtomicBool::new(ready),
+            stopped: AtomicBool::new(false),
+            stop_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn stop_calls(&self) -> usize {
+        self.stop_calls.load(Ordering::Acquire)
+    }
 }
 
 impl axdevice::DeviceLifecycle for ControlledStop {
@@ -48,6 +71,7 @@ impl axdevice::DeviceLifecycle for ControlledStop {
     }
 
     fn stop(&self) -> axdevice::DeviceManagerResult {
+        self.stop_calls.fetch_add(1, Ordering::AcqRel);
         if !self.ready.load(Ordering::Acquire) {
             return Err(axdevice::DeviceManagerError::InvalidState {
                 operation: "test managed stop",
@@ -72,11 +96,19 @@ fn managed_node(
         HostPassthroughMapping, ResourceRequest, ResourceSlot,
     };
 
+    let (owners, unknown, mapping_base) = {
+        let fixture = MANAGED_FIXTURE.lock().unwrap();
+        let fixture = fixture.as_ref().expect("managed fixture");
+        (
+            fixture.owners.clone(),
+            fixture.unknown,
+            fixture.mapping_base,
+        )
+    };
     // An unused virtio-mmio slot in the existing QEMU fixture. The guest never
     // accesses this page and the controlled owners never issue physical DMA.
-    let mapping = HostPassthroughMapping::new(0x0a00_5000, 0x0a00_5000, 0x1000).unwrap();
-    let owners = MANAGED_OWNERS.lock().unwrap().as_ref().unwrap().clone();
-    let assignments = owners
+    let mapping = HostPassthroughMapping::new(mapping_base, mapping_base, 0x1000).unwrap();
+    let mut assignments: Vec<_> = owners
         .into_iter()
         .enumerate()
         .map(|(index, owner)| {
@@ -89,6 +121,9 @@ fn managed_node(
             }
         })
         .collect();
+    if unknown {
+        assignments.push(HostMappingOwner::unmanaged("controlled-unknown", mapping));
+    }
     let requirements = DeviceRequirements::new()
         .with_mmio(
             ResourceSlot::new("registers").unwrap(),
@@ -211,7 +246,7 @@ fn create_plan(id: usize, cpus: usize, mmio_page: Option<usize>) -> VmCreatePlan
     .unwrap();
     let mut catalog = crate::ConfiguredDeviceCatalog::new();
     crate::machine::register_devices(&mut catalog).unwrap();
-    let virtual_device_requests = if id == MANAGED_VM {
+    let virtual_device_requests = if id == MANAGED_VM || id == MIXED_VM {
         catalog
             .register(
                 "lifecycle-tests",
@@ -324,21 +359,20 @@ mod cases {
     #[axtest::axtest]
     fn managed_stop_retains_backing_until_management_retry_confirms_all_owners() {
         for destroy_retry in [false, true] {
-            let pending = Arc::new(ControlledStop {
-                ready: AtomicBool::new(false),
-                stopped: AtomicBool::new(false),
+            let pending = ControlledStop::new(false);
+            let completed = ControlledStop::new(true);
+            *MANAGED_FIXTURE.lock().unwrap() = Some(ManagedFixture {
+                owners: [pending.clone(), completed.clone()],
+                unknown: false,
+                mapping_base: 0x0a00_5000,
             });
-            let completed = Arc::new(ControlledStop {
-                ready: AtomicBool::new(true),
-                stopped: AtomicBool::new(false),
-            });
-            *MANAGED_OWNERS.lock().unwrap() = Some([pending.clone(), completed.clone()]);
             let manager = VmManager::new().unwrap();
             let vm = manager
                 .create(create_plan(MANAGED_VM, 1, None))
                 .unwrap()
                 .wait()
                 .unwrap();
+            *MANAGED_FIXTURE.lock().unwrap() = None;
             let run = vm.start().unwrap().wait().unwrap();
             let grant = add_dynamic_grant(&vm, run);
             let memory = vm.guest_memory(run).unwrap();
@@ -353,6 +387,8 @@ mod cases {
             assert_retained(&before, &retained);
             assert!(!pending.stopped.load(Ordering::Acquire));
             assert!(completed.stopped.load(Ordering::Acquire));
+            assert_eq!(pending.stop_calls(), 1);
+            assert_eq!(completed.stop_calls(), 1);
 
             // A reset is also a cleanup retry, never permission to replace a
             // root whose remaining device has not confirmed its stop.
@@ -360,6 +396,8 @@ mod cases {
             let still_retained = vm.snapshot();
             assert_eq!(still_retained.run, Some(run));
             assert_retained(&before, &still_retained);
+            assert_eq!(pending.stop_calls(), 2);
+            assert_eq!(completed.stop_calls(), 1);
             assert!(vm.start().unwrap().wait().is_err());
 
             pending.ready.store(true, Ordering::Release);
@@ -376,8 +414,9 @@ mod cases {
             assert!(released.memory.total_bytes < before.memory.total_bytes);
             assert!(memory.read_bytes(grant.start(), &mut [0]).is_err());
             assert!(pending.stopped.load(Ordering::Acquire));
+            assert_eq!(pending.stop_calls(), 3);
+            assert_eq!(completed.stop_calls(), 1);
             manager.shutdown().unwrap();
-            *MANAGED_OWNERS.lock().unwrap() = None;
         }
     }
 
@@ -566,5 +605,130 @@ mod cases {
             assert!(vm.destroy().unwrap().wait().is_err());
             std::mem::forget(manager);
         }
+    }
+
+    #[axtest::axtest]
+    fn unknown_owner_blocks_release_but_management_retry_confirms_managed_owners() {
+        let pending = ControlledStop::new(false);
+        let completed = ControlledStop::new(true);
+        *MANAGED_FIXTURE.lock().unwrap() = Some(ManagedFixture {
+            owners: [pending.clone(), completed.clone()],
+            unknown: true,
+            mapping_base: 0x0a00_6000,
+        });
+        let manager = VmManager::new().unwrap();
+        let vm = manager
+            .create(create_plan(MIXED_VM, 1, None))
+            .unwrap()
+            .wait()
+            .unwrap();
+        *MANAGED_FIXTURE.lock().unwrap() = None;
+        let run = vm.start().unwrap().wait().unwrap();
+        let memory = vm.guest_memory(run).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut ready = [0; 4];
+            memory.read_bytes(MAILBOX.into(), &mut ready).unwrap();
+            if ready == 1u32.to_le_bytes() && vm.snapshot().cpu.running_vcpu_count == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "guest CPU did not start: {:?}",
+                vm.snapshot()
+            );
+            crate::host::task::yield_now();
+        }
+        let grant = add_dynamic_grant(&vm, run);
+        memory.write_bytes(grant.start(), &[0x5a]).unwrap();
+        let before = vm.snapshot();
+
+        // A running VM with an unknown assignment rejects management stop
+        // without changing execution, memory or any managed owner.
+        assert!(vm.stop(StopReason::Clean).unwrap().wait().is_err());
+        let unchanged = vm.snapshot();
+        assert_eq!(unchanged.state, VmStatus::Running);
+        assert_eq!(unchanged.run, Some(run));
+        assert_eq!(unchanged.cpu.running_vcpu_count, 1);
+        assert_eq!(
+            unchanged.memory.nested_page_table_root,
+            before.memory.nested_page_table_root
+        );
+        let mut backing = [0];
+        memory.read_bytes(grant.start(), &mut backing).unwrap();
+        assert_eq!(backing, [0x5a]);
+        assert_eq!(pending.stop_calls(), 0);
+        assert_eq!(completed.stop_calls(), 0);
+
+        // A nonreturning guest reset halts execution and retains backing for
+        // both the unconfirmed managed owner and the unknown assignment.
+        memory
+            .write_bytes((MAILBOX + 8).into(), &1u32.to_le_bytes())
+            .unwrap();
+        while vm.snapshot().state != VmStatus::Stopped {
+            assert!(
+                Instant::now() < deadline,
+                "guest reset stranded a partial VM: {:?}",
+                vm.snapshot()
+            );
+            crate::host::task::yield_now();
+        }
+        let retained = vm.snapshot();
+        assert_eq!(retained.run, Some(run));
+        assert_eq!(
+            retained.last_stop_reason,
+            Some(crate::StopReason::GuestReset)
+        );
+        assert_retained(&before, &retained);
+        assert_eq!(pending.stop_calls(), 1);
+        assert_eq!(completed.stop_calls(), 1);
+        assert!(completed.stopped.load(Ordering::Acquire));
+        assert!(!pending.stopped.load(Ordering::Acquire));
+
+        // Management teardown retries the unconfirmed managed owner even while
+        // the unknown assignment keeps every release path closed.
+        assert!(vm.stop(StopReason::Clean).unwrap().wait().is_err());
+        let retrying = vm.snapshot();
+        assert_eq!(retrying.state, VmStatus::Stopped);
+        assert_eq!(retrying.run, Some(run));
+        assert_retained(&before, &retrying);
+        assert_eq!(pending.stop_calls(), 2);
+        assert_eq!(
+            completed.stop_calls(),
+            1,
+            "confirmed owner must not stop again"
+        );
+
+        // After the managed owner confirms, the unknown assignment alone keeps
+        // backing, root and run alive; no later generation or destroy commits.
+        pending.ready.store(true, Ordering::Release);
+        assert!(vm.stop(StopReason::Clean).unwrap().wait().is_err());
+        let blocked = vm.snapshot();
+        assert_eq!(blocked.state, VmStatus::Stopped);
+        assert_eq!(blocked.run, Some(run));
+        assert_retained(&before, &blocked);
+        assert!(pending.stopped.load(Ordering::Acquire));
+        assert_eq!(pending.stop_calls(), 3);
+        assert_eq!(completed.stop_calls(), 1);
+        assert!(
+            blocked
+                .memory
+                .regions
+                .iter()
+                .any(|region| region.gpa == grant.start()),
+            "retained backing was released after managed owners confirmed"
+        );
+        assert!(memory.read_bytes(grant.start(), &mut backing).is_err());
+
+        assert!(vm.start().unwrap().wait().is_err());
+        assert!(vm.reset().unwrap().wait().is_err());
+        assert!(vm.destroy().unwrap().wait().is_err());
+        let final_state = vm.snapshot();
+        assert_eq!(final_state.state, VmStatus::Stopped);
+        assert_eq!(final_state.run, Some(run));
+        assert_retained(&before, &final_state);
+        assert_eq!(pending.stop_calls(), 3);
+        assert_eq!(completed.stop_calls(), 1);
+        std::mem::forget(manager);
     }
 }

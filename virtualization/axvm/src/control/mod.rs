@@ -279,14 +279,17 @@ impl Owner {
     fn command(&mut self, command: Command, exit: &ControlExit) -> bool {
         // Reject management requests before changing a live DMA owner's state.
         // Nonreturning guest resets instead stop execution and retain backing.
-        let dma_operation = match &command {
-            Command::Pause(..) => Some("pause VM devices"),
-            Command::Stop(..) => Some("stop VM devices"),
-            Command::Reset(..) => Some("reset VM devices"),
-            Command::Destroy(..) => Some("destroy VM devices"),
-            _ => None,
+        // A halted retained run may retry its unconfirmed managed owners while
+        // unknown assignments keep blocking release and later generations.
+        let (dma_operation, retries_retirement) = match &command {
+            Command::Pause(..) => (Some("pause VM devices"), false),
+            Command::Stop(..) => (Some("stop VM devices"), true),
+            Command::Reset(..) => (Some("reset VM devices"), true),
+            Command::Destroy(..) => (Some("destroy VM devices"), true),
+            _ => (None, false),
         };
         if let Some(operation) = dma_operation
+            && !(retries_retirement && self.halted_retained())
             && let Err(error) = self.require_known_host_dma(operation)
         {
             command.reject(error);
