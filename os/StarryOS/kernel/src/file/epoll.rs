@@ -332,10 +332,6 @@ struct EpollInterest {
     exclusive: bool,
     ready_membership: AtomicU8,
     owner_repoll_pending: AtomicBool,
-    #[cfg(not(all(test, not(axtest))))]
-    registration_refresh: Mutex<()>,
-    #[cfg(all(test, not(axtest)))]
-    registration_refresh: std::sync::Mutex<()>,
     registration: RawSpinLock<Option<InterestRegistration>>,
 }
 
@@ -362,10 +358,6 @@ impl EpollInterest {
             exclusive: flags.contains(EpollFlags::EXCLUSIVE),
             ready_membership: AtomicU8::new(ReadyMembership::Idle as u8),
             owner_repoll_pending: AtomicBool::new(false),
-            #[cfg(not(all(test, not(axtest))))]
-            registration_refresh: Mutex::new(()),
-            #[cfg(all(test, not(axtest)))]
-            registration_refresh: std::sync::Mutex::new(()),
             registration: RawSpinLock::new(None),
         }
     }
@@ -765,7 +757,17 @@ impl EpollInner {
     /// what happens to a source registration after invalidation.
     fn retire_stale_interest(self: &Arc<Self>, interest: &Arc<EpollInterest>) {
         if interest.signalfd_registration_owner.is_none() {
-            self.register_waker(interest, true);
+            // Only a consumed lease is re-registered; an armed lease is kept.
+            // The recheck that follows republishes readiness observed right
+            // after the cleanup, closing the retire-to-rearm window.
+            let _ = self.refresh_waker(interest, false);
+            if interest.is_enabled()
+                && interest.key.get_file().is_some_and(|file| {
+                    !match_ready_events(file.poll(), interest.event.events).is_empty()
+                })
+            {
+                self.publish_ready_interest(interest);
+            }
             return;
         }
         let ready_now = interest.is_enabled()
@@ -795,18 +797,29 @@ impl EpollInner {
         unsafe { sink.register_exclusive(&self.poll_ready, IoEvents::IN) };
     }
 
-    fn register_waker(
+    /// Registers or replaces the source registration of one interest.
+    ///
+    /// This is the single task-context registration helper: callers already
+    /// hold this instance's scan guard, which serializes refreshes. A lease that
+    /// no source has notified is still queued on its source, so an armed lease
+    /// is kept unless `recheck` asks to replace it; disabled interests and
+    /// interests whose file is gone take the refresh to release their lease.
+    /// `recheck` also reports readiness observed right after registering.
+    fn refresh_waker(
         self: &Arc<Self>,
         interest: &Arc<EpollInterest>,
         recheck: bool,
     ) -> Option<Arc<InterestWaker>> {
-        #[cfg(not(all(test, not(axtest))))]
-        let _refresh = interest.registration_refresh.lock();
-        #[cfg(all(test, not(axtest)))]
-        let _refresh = interest
-            .registration_refresh
-            .lock()
-            .expect("epoll registration refresh lock poisoned");
+        if !interest.can_refresh_waker_from_current_process() {
+            return None;
+        }
+        if !recheck
+            && interest.is_enabled()
+            && interest.key.is_live()
+            && interest.registration_is_armed()
+        {
+            return None;
+        }
         let Some(file) = interest.key.get_file() else {
             interest.replace_registration(None);
             return None;
@@ -818,8 +831,8 @@ impl EpollInner {
         }
 
         // A selected callback from the previous registration remains valid
-        // until it runs. Serialize refreshes so the stored ownership lease and
-        // the new callback cannot be reordered by concurrent epoll waiters.
+        // until it runs; replace_registration cancels the old lease after the
+        // new one is installed.
         let interest_waker = InterestWaker::new(self, interest);
         let waker = Waker::from(Arc::clone(&interest_waker));
         let events = register_events(interest.event.events);
@@ -1247,31 +1260,6 @@ impl Epoll {
         Self::default()
     }
 
-    // only register waker, not add to ready queue
-    fn register_waker_only(&self, interest: &Arc<EpollInterest>) {
-        if !interest.can_refresh_waker_from_current_process() {
-            return;
-        }
-
-        // A lease that no source has notified is still queued on its source,
-        // so replacing it on every wait only repeats the same registration.
-        // Disabled one-shot interests and interests whose file is gone still
-        // take the refresh below, which releases their leases.
-        if interest.is_enabled() && interest.key.is_live() && interest.registration_is_armed() {
-            return;
-        }
-
-        let _ = self.inner.register_waker(interest, false);
-    }
-
-    fn register_waker_and_recheck(&self, interest: &Arc<EpollInterest>) {
-        if !interest.can_refresh_waker_from_current_process() {
-            return;
-        }
-
-        let _ = self.inner.register_waker(interest, true);
-    }
-
     /// Registers enabled interests with the thread currently waiting in epoll.
     #[cfg(test)]
     pub fn register_waiter_wakers(&self) -> StarryResult {
@@ -1288,19 +1276,16 @@ impl Epoll {
                 // A callback consumed outside owner context cannot safely poll
                 // signalfd readiness there. Recheck exactly once in the owner
                 // waiter without turning ordinary EPOLLET waits into LT polls.
-                if self.inner.register_waker(interest, false).is_some() {
+                let registered = self.inner.refresh_waker(interest, false);
+                let live = interest.is_enabled() && interest.key.is_live();
+                if registered.is_some() || live {
                     self.inner.publish_ready_interest(interest);
                 }
             } else {
-                self.register_waker_only(interest);
+                let _ = self.inner.refresh_waker(interest, false);
             }
         }
         Ok(())
-    }
-
-    // for add/modify
-    fn check_and_register_waker(&self, interest: &Arc<EpollInterest>) {
-        self.register_waker_and_recheck(interest);
     }
 
     pub fn add(&self, fd: i32, event: EpollEvent, flags: EpollFlags) -> StarryResult<()> {
@@ -1383,7 +1368,7 @@ impl Epoll {
             "Epoll add fd: {} interest {:?} ",
             key.fd, interest.event.events
         );
-        self.check_and_register_waker(&interest);
+        let _ = self.inner.refresh_waker(&interest, true);
         Ok(())
     }
 
@@ -1546,7 +1531,7 @@ impl Epoll {
             key.fd, interest.event.events
         );
         // reset waker
-        self.check_and_register_waker(&interest);
+        let _ = self.inner.refresh_waker(&interest, true);
         Ok(())
     }
 
@@ -1725,7 +1710,7 @@ impl Epoll {
                         // Re-arm without polling again: an edge-triggered
                         // readiness is delivered once per transition, so a
                         // recheck would turn it into a level-triggered one.
-                        self.register_waker_only(&interest);
+                        let _ = self.inner.refresh_waker(&interest, false);
                         if noted {
                             // A readiness was published while this scan owned
                             // the interest; queue it for the next wait.
@@ -1739,7 +1724,7 @@ impl Epoll {
                     // window without treating an unrelated persistent event
                     // such as EPOLLOUT as a phantom match.
                     let _ = self.inner.release_claimed_ready(&interest);
-                    self.register_waker_and_recheck(&interest);
+                    self.inner.retire_stale_interest(&interest);
                 }
             }
         }

@@ -1643,7 +1643,6 @@ impl Pollable for FlappingReadyFile {
 fn stale_recheck_rearms_and_republishes_for_context_free_source_for_test() -> bool {
     let epoll = Arc::new(Epoll::new());
     let target = FlappingReadyFile::new();
-    target.make_ready();
     let target_file: Arc<dyn FileLike> = target.clone();
     if epoll
         .add_file_for_test(1, target_file, 0x61, EpollFlags::empty())
@@ -1651,8 +1650,13 @@ fn stale_recheck_rearms_and_republishes_for_context_free_source_for_test() -> bo
     {
         return false;
     }
-    // Adding the interest registered one waker and queued it.
-    if target.registration_count() != 1 || epoll.ready_queue_probe_for_test(1) != (1, true) {
+    // A source that is not ready yet only registers its waker.
+    if target.registration_count() != 1 || epoll.ready_queue_probe_for_test(1) != (0, false) {
+        return false;
+    }
+    // The notification links the interest once and consumes its lease.
+    target.make_ready();
+    if epoll.ready_queue_probe_for_test(1) != (1, true) {
         return false;
     }
 
@@ -1773,7 +1777,6 @@ fn stale_ready_queue_walk_handles_many_dead_entries_for_test() -> bool {
     let mut targets = Vec::new();
     for index in 0..INTERESTS {
         let target = FlappingReadyFile::new();
-        target.make_ready();
         let target_file: Arc<dyn FileLike> = target.clone();
         if epoll
             .add_file_for_test(
@@ -1787,6 +1790,11 @@ fn stale_ready_queue_walk_handles_many_dead_entries_for_test() -> bool {
             return false;
         }
         targets.push(target);
+    }
+    // Every interest is linked by a source notification, which consumes its
+    // registration lease.
+    for target in &targets {
+        target.make_ready();
     }
     for target in &targets {
         target.make_stale();
