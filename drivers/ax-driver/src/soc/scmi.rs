@@ -106,17 +106,20 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
             "rdrive FDT snapshot is unavailable for native power resource discovery",
         )
     });
-    if let Err(error) = manifest.validate_structure() {
+    let manifest_valid = manifest.validate_structure();
+    if let Err(error) = &manifest_valid {
         warn!(
-            "SCMI: native power resource manifest is structurally incomplete for this platform; \
-             not publishing ({error})"
+            "SCMI: native power resource manifest is structurally incomplete for this platform \
+             ({error}); publishing it so VM construction fails closed instead of using raw \
+             mappings"
         );
-    } else if let Err(error) = publish_native_power_resources(manifest.clone()) {
+    }
+    if let Err(error) = publish_native_power_resources(manifest.clone()) {
         warn!("SCMI: native power resource manifest publication failed: {error}");
     }
 
     let delegated = rdif_cpufreq::native::cpu_dvfs_driver_reserved();
-    if delegated && manifest.is_supported() {
+    if delegated && manifest_valid.is_ok() && manifest.is_supported() {
         let reservation = DriverResourceReservation::FirmwareChannel {
             function_id: u64::from(smc_id),
             shmem: shmem_range,
@@ -222,6 +225,60 @@ fn protected_clock_ids(fdt: &fdt_edit::Fdt, protocol_phandle: u32) -> Vec<u32> {
             }
         }
     }
+    // Protect every SCMI clock consumed by host console/storage/network or
+    // platform-management controllers; a guest proxy must not be able to
+    // gate, rate-change or reconfigure hardware the host still owns.
+    for node_id in fdt.iter_node_ids() {
+        let Some(node) = fdt.node(node_id) else {
+            continue;
+        };
+        let path = fdt.path_of(node_id);
+        if path.starts_with("/firmware/scmi") {
+            continue;
+        }
+        let critical_compatible = node.compatibles().any(|compatible| {
+            [
+                "mmc",
+                "sdhci",
+                "mshc",
+                "nvme",
+                "ahci",
+                "ethernet",
+                "dwmac",
+                "stmmac",
+                "gmac",
+                "usb",
+                "pcie",
+                "serial",
+                "uart",
+                "16550",
+                "i2c",
+                "spi",
+                "dma",
+                "watchdog",
+                "rtc",
+                "tsadc",
+                "thermal",
+                "rockchip,rk3588-dmc",
+                "crypto",
+                "trng",
+            ]
+            .iter()
+            .any(|keyword| compatible.contains(keyword))
+        });
+        let critical_path = path.starts_with("/mmc@")
+            || path.starts_with("/ethernet@")
+            || path.starts_with("/serial@")
+            || path.starts_with("/pcie@")
+            || path.starts_with("/usb@")
+            || path.starts_with("/spi@")
+            || path.starts_with("/i2c@")
+            || path.starts_with("/tsadc@")
+            || path.starts_with("/watchdog@");
+        if critical_compatible || critical_path {
+            collect(node_id);
+        }
+    }
     if let Some(chosen_id) = fdt.get_by_path_id("/chosen")
         && let Some(stdout) = fdt
             .node(chosen_id)
@@ -291,8 +348,10 @@ fn filter_proxy_response(message: &ScmiMessage, mut response: ScmiResponse) -> S
     match (protocol, message_id) {
         (BASE_PROTOCOL, PROTOCOL_ATTRIBUTES) if response.payload.len() >= 8 => {
             // struct scmi_msg_resp_base_attributes: num_protocols, num_agents,
-            // reserved u16. Base itself is excluded from num_protocols.
+            // reserved u16. The guest sees one proxied protocol surface and
+            // no discoverable peer agents on the shared physical channel.
             response.payload[4] = 1;
+            response.payload[5] = 0;
         }
         (BASE_PROTOCOL, DISCOVER_LIST_PROTOCOLS) => {
             let skip_nonzero = message.payload.len() >= 4
@@ -485,9 +544,28 @@ mod tests {
     }
 
     #[test]
+    fn protected_clock_ids_cover_host_storage_and_cpu_consumers() {
+        let bytes = include_bytes!("../../../../os/axvisor/configs/board/orangepi-5-plus.dtb");
+        let fdt = fdt_edit::Fdt::from_bytes(bytes).unwrap();
+        let protocol_phandle = fdt
+            .get_by_path_id("/firmware/scmi/protocol@14")
+            .and_then(|id| fdt.node(id))
+            .and_then(|node| node.get_property("phandle"))
+            .and_then(|property| property.get_u32())
+            .unwrap();
+        let protected = protected_clock_ids(&fdt, protocol_phandle);
+        for id in [0, 2, 3, 4, 0x09, 0x17] {
+            assert!(
+                protected.contains(&id),
+                "clock id {id:#x} not protected: {protected:x?}"
+            );
+        }
+    }
+
+    #[test]
     fn proxy_filters_base_discovery_to_the_serviced_protocol_surface() {
         let attrs = filter_proxy_response(&message(0x10, 0x1, &[]), success(&[9, 1, 0, 0]));
-        assert_eq!(attrs.payload, [0, 0, 0, 0, 1, 1, 0, 0]);
+        assert_eq!(attrs.payload, [0, 0, 0, 0, 1, 0, 0, 0]);
 
         let list = filter_proxy_response(
             &message(0x10, 0x6, &0u32.to_le_bytes()),

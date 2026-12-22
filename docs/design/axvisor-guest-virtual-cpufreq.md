@@ -1,6 +1,6 @@
 # AxVisor 客户机虚拟调频
 
-AxVisor 通过 `qemu,virtual-cpufreq` 为 Linux 客户机提供归一化性能提示，同时保持 RK3588 CPUFreq、SCMI、PMIC、DSU 和 thermal 的宿主所有权。普通CI机器人仍使用生产Linux镜像。未加入CI的调频/性能场景已整合到 `apps/suite/axvisor/board/orangepi-5-plus/robot-linux-perf30`，明确要求带Linux backport的客户机内核，并声明虚拟调频设备；前端缺失时失败，不能以宿主高性能代替客户机调频。该整合入口本轮未运行验收。
+AxVisor 通过 `qemu,virtual-cpufreq` 为 Linux 客户机提供归一化性能提示，同时保持 RK3588 CPUFreq、SCMI、PMIC、DSU 和 thermal 的宿主所有权。普通CI机器人仍使用生产Linux镜像。未加入CI的调频/性能场景已整合到 `apps/suite/axvisor/board/orangepi-5-plus/robot-linux-perf30`，明确要求带Linux backport的客户机内核，并声明虚拟调频设备；前端缺失时失败，不能以宿主高性能代替客户机调频。该整合入口本轮未运行验收：当前 OrangePi-5-Plus 板卡只预置 `orangepi-5-plus-6.1.99` 与 `-virtualized` 内核，缺少应用要求的 `orangepi-5-plus-6.1.99-virtcpufreq`（含 guest virtual-cpufreq backport）；应用按设计在缺少前端时失败，不会降级为 host-performance 或 native 结果。virtual-cpufreq 的现有单元测试/宿主端口回归仍由 `cargo xtask test` 覆盖。
 
 所有权更新：`virtual-cpufreq` 保留为唯一归一化 Guest 调频路径，不增加 native 平行 virtual device/backend/worker。物理 CPU DVFS 默认归 Host；宿主 bootargs 显式委托给某个 immutable builtin VM 后，native grant 与 `virtual-cpufreq` 互斥，Host worker 写入口和其他 VM 的虚拟调频请求返回 typed ownership conflict/unavailable。Host 模式如需确定性性能对照，使用已有固定 OPP（`set_fixed_frequency` 或宿主 bootarg `cpufreq.fixed_frequency_hz`），不要用 native passthrough 代替。
 
@@ -114,7 +114,7 @@ QEMU/AArch64只验证FDT、MMIO bank、非法值和Linux driver probe；RK3588 O
 
 ### 3.2 Host 固定 OPP 与 native 拒绝路径
 
-没有独立 driver-domain/全硬件控制权需求时，LMBench 等性能对照应让裸机 Linux 与 Host 固定同一实际频域和经硬件/PVTM/温控验证的 OPP，固定工作核，并记录两边真实频率、温度、OPP 限制、配置版本和运行期间复核结果；热控下降或实际频率未确认时标记试验条件不满足，不能把请求值当实测值或绕过温控。RK3588 无法证明完整 native 交接安全时，显式 `axvisor.native_cpu_dvfs_owner` 必须返回明确 `Unsupported`，同期性能结果只能以 Host 固定 OPP/虚拟调频口径报告。
+没有独立 driver-domain/全硬件控制权需求时，LMBench 等性能对照应让裸机 Linux 与 Host 固定同一实际频域和经硬件/PVTM/温控验证的 OPP，固定工作核，并记录两边真实频率、温度、OPP 限制、配置版本和运行期间复核结果；热控下降或实际频率未确认时标记试验条件不满足，不能把请求值当实测值或绕过温控。RK3588 无法证明完整 native 交接安全时，带显式 `axvisor.native_cpu_dvfs_owner` 的启动必须明确失败为 `Unsupported`，不会半禁用 Host 调频后继续；同期性能结果只能在不设置委托 bootarg 的 Host 固定 OPP 或虚拟调频口径下报告。Host fixed 客户机的频率记录来自 Host 驱动确认的实际交付 OPP 日志，客户机无物理 cpufreq 设备，不能把客户机记录值独立声称为 PMU 实测频率。
 
 ### 3.3 实体板入口
 

@@ -141,7 +141,7 @@ fn is_psci_code(code: HyperCallCode) -> bool {
     )
 }
 pub(crate) const PSCI_RET_SUCCESS: usize = 0;
-const PSCI_VERSION_0_2: usize = 0x0000_0002;
+const PSCI_VERSION_1_0: usize = 0x0001_0000;
 const ARM_SMCCC_VERSION_FUNC_ID: u64 = 0x8000_0000;
 const ARM_SMCCC_ARCH_FEATURES_FUNC_ID: u64 = 0x8000_0001;
 const ARM_SMCCC_VERSION_1_2: usize = 0x0001_0002;
@@ -275,7 +275,7 @@ fn psci_feature_result(function_id: u64) -> usize {
 
 pub(crate) fn dispatch_psci(code: HyperCallCode, args: [u64; 6]) -> Option<HyperCallResult> {
     match code {
-        HyperCallCode::PSCIVersion => Some(Ok(PSCI_VERSION_0_2)),
+        HyperCallCode::PSCIVersion => Some(Ok(PSCI_VERSION_1_0)),
         HyperCallCode::PSCIFeatures => Some(Ok(psci_feature_result(args[0]))),
         HyperCallCode::PSCIMigrateInfoType => Some(Ok(PSCI_MIGRATE_TYPE_TOS_NOT_PRESENT)),
         HyperCallCode::PSCIMigrate
@@ -448,11 +448,11 @@ mod tests {
     }
 
     #[test]
-    fn hvc_decodes_psci_version_and_dispatches_0_2() {
+    fn hvc_decodes_psci_version_and_dispatches_1_0() {
         let code = decode_hypercall_code(0x8400_0000, HyperCallAbi::AArch64).unwrap();
 
         assert_eq!(code, HyperCallCode::PSCIVersion);
-        assert_eq!(dispatch_psci(code, [0; 6]), Some(Ok(0x0000_0002)));
+        assert_eq!(dispatch_psci(code, [0; 6]), Some(Ok(0x0001_0000)));
     }
 
     #[test]

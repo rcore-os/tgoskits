@@ -694,8 +694,10 @@ pub fn validate_scmi_request_header(
     let protocol = ((message_header >> 10) & 0xff) as u8;
     let message_id = (message_header & 0xff) as u8;
     let message_type = (message_header >> 8) & 0x3;
-    if protocol == 0 || message_id > 0x3f || message_type != 0 {
-        return Err("invalid SCMI protocol, message identifier, or message type".into());
+    if protocol == 0 || message_id > 0x3f || message_type != 0 || (message_header >> 28) != 0 {
+        return Err(
+            "invalid SCMI protocol, message identifier, message type, or reserved bits".into(),
+        );
     }
     let words = payload_len / 4;
     Ok((protocol, message_id, words))
@@ -708,31 +710,66 @@ pub fn validate_scmi_clock_message(
     payload_words: &[u32],
     clock_id_allowed: impl Fn(u32) -> bool,
 ) -> Result<(), ScmiProxyError> {
-    match message_id {
-        // PROTOCOL_VERSION, PROTOCOL_ATTRIBUTES, PROTOCOL_MESSAGE_ATTRIBUTES
-        0..=2 => Ok(()),
-        // CLOCK_ATTRIBUTES, CLOCK_DESCRIBE_RATES, CLOCK_RATE_GET, CLOCK_RATE_SET,
-        // CLOCK_CONFIG_SET
-        3..=7 => {
-            let clock_id = if message_id == 5 {
-                payload_words.get(1).copied()
-            } else {
-                payload_words.first().copied()
-            }
-            .ok_or_else(|| {
-                ScmiProxyError::InvalidMessage("clock request has no resource id".into())
-            })?;
-            if !clock_id_allowed(clock_id) {
-                return Err(ScmiProxyError::Denied(format!(
-                    "clock resource {clock_id:#x} is not assigned to this guest"
-                )));
-            }
-            Ok(())
+    let expected_words = match message_id {
+        0 | 1 => 0,
+        2 | 3 | 6 => 1,
+        4 | 7 => 2,
+        5 => 4,
+        _ => {
+            return Err(ScmiProxyError::Denied(format!(
+                "SCMI clock message {message_id:#x} is not whitelisted"
+            )));
         }
-        _ => Err(ScmiProxyError::Denied(format!(
-            "SCMI clock message {message_id:#x} is not whitelisted"
-        ))),
+    };
+    if payload_words.len() != expected_words {
+        return Err(ScmiProxyError::InvalidMessage(format!(
+            "clock message {message_id:#x} has {} payload words, expected {expected_words}",
+            payload_words.len()
+        )));
     }
+    // PROTOCOL_VERSION, PROTOCOL_ATTRIBUTES, PROTOCOL_MESSAGE_ATTRIBUTES are
+    // protocol metadata and carry no clock resource selector.
+    if message_id <= 2 {
+        return Ok(());
+    }
+    let clock_id = if message_id == 5 {
+        payload_words[1]
+    } else {
+        payload_words[0]
+    };
+    if !clock_id_allowed(clock_id) {
+        return Err(ScmiProxyError::Denied(format!(
+            "clock resource {clock_id:#x} is not assigned to this guest"
+        )));
+    }
+    match message_id {
+        // CLOCK_RATE_SET: only synchronous requests are proven safe; async or
+        // atomic flags would permit untracked completion semantics.
+        5 => {
+            if payload_words[0] != 0 {
+                return Err(ScmiProxyError::Denied(
+                    "async or atomic CLOCK_RATE_SET flags are not supported".into(),
+                ));
+            }
+            let rate = u64::from(payload_words[2]) | (u64::from(payload_words[3]) << 32);
+            if rate == 0 {
+                return Err(ScmiProxyError::InvalidMessage(
+                    "CLOCK_RATE_SET requires a nonzero rate".into(),
+                ));
+            }
+        }
+        // CLOCK_CONFIG_SET: only the standard enable bit is allowed; vendor or
+        // reserved configuration attributes are rejected.
+        7 if payload_words[1] & !1 != 0 => {
+            return Err(ScmiProxyError::Denied(
+                "unsupported CLOCK_CONFIG_SET attributes".into(),
+            ));
+        }
+        // CLOCK_ATTRIBUTES, CLOCK_DESCRIBE_RATES, CLOCK_RATE_GET, CLOCK_CONFIG_SET
+        3..=7 => {}
+        _ => unreachable!("clock message range checked above"),
+    }
+    Ok(())
 }
 
 /// Returns the runtime domain membership expected by AxVM validation.
@@ -990,7 +1027,11 @@ mod tests {
     #[test]
     fn scmi_clock_whitelist_checks_resource_ids() {
         assert!(validate_scmi_clock_message(6, &[7], |id| id == 7).is_ok());
-        assert!(validate_scmi_clock_message(5, &[0, 7, 0, 0], |id| id == 7).is_ok());
+        assert!(validate_scmi_clock_message(5, &[0, 7, 1, 0], |id| id == 7).is_ok());
+        assert!(validate_scmi_clock_message(5, &[1, 7, 1, 0], |id| id == 7).is_err());
+        assert!(validate_scmi_clock_message(5, &[0, 7, 0, 0], |id| id == 7).is_err());
+        assert!(validate_scmi_clock_message(7, &[7, 1], |id| id == 7).is_ok());
+        assert!(validate_scmi_clock_message(7, &[7, 2], |id| id == 7).is_err());
         assert!(validate_scmi_clock_message(6, &[8], |id| id == 7).is_err());
         assert!(validate_scmi_clock_message(0x30, &[], |_| true).is_err());
         assert!(validate_scmi_clock_message(3, &[], |_| true).is_err());
@@ -1013,14 +1054,15 @@ mod tests {
         assert_eq!(header, valid_header);
         assert_eq!(payload, 7u32.to_le_bytes());
         for (header, length, size) in [
-            (valid_header, 3, 0x40),            // shorter than header
-            (valid_header, 9, 0x40),            // not word aligned
-            (valid_header, 8, 0x1f),            // insufficient window
-            (valid_header, 0x1000, 0x200),      // payload beyond window
-            (0, 8, 0x40),                       // protocol zero
-            (valid_header | (1 << 8), 8, 0x40), // notification type
-            (0x14u32 << 10 | 0x40, 8, 0x40),    // message id too large
-            (0xffu32 << 10 | 6, 8, 0x40),       // unknown protocol is checked upstream
+            (valid_header, 3, 0x40),                    // shorter than header
+            (valid_header, 9, 0x40),                    // not word aligned
+            (valid_header, 8, 0x1f),                    // insufficient window
+            (valid_header, 0x1000, 0x200),              // payload beyond window
+            (0, 8, 0x40),                               // protocol zero
+            (valid_header | (1 << 8), 8, 0x40),         // notification type
+            (0x14u32 << 10 | 0x40, 8, 0x40),            // message id too large
+            (0xffu32 << 10 | 6, 8, 0x40),               // unknown protocol is checked upstream
+            ((0x14u32 << 10) | 6 | (1 << 28), 8, 0x40), // reserved header bits
         ] {
             let result = validate_scmi_request(&window(header, length, size));
             if header == (0xffu32 << 10 | 6) {

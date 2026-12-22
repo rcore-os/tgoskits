@@ -49,7 +49,7 @@ mod transport;
 use alloc::{sync::Arc, vec::Vec};
 
 use ax_sync::RawSpinLock;
-use tock_registers::interfaces::{Readable, Writeable};
+use tock_registers::interfaces::Readable;
 pub use transport::{Smc, Transport};
 
 type Data<T> = Arc<RawSpinLock<ScmiData<T>>>;
@@ -167,12 +167,25 @@ impl Scmi<Smc> {
             return Err(ScmiError::ProtocolError);
         }
         data.shmem.reset();
-        data.shmem.header().msg_header.set(header);
-        data.shmem.header().length.set((payload.len() + 4) as u32);
+        // Match the SCMI shared-memory request protocol: the agent marks the
+        // channel busy and clears notification flags before ringing firmware.
+        data.shmem.prepare_request(
+            header,
+            u32::try_from(payload.len()).map_err(|_| ScmiError::ProtocolError)?,
+        )?;
         if !payload.is_empty() {
             data.shmem.write_payload(payload)?;
         }
         data.transport.call_sync();
+        // A response must preserve the request protocol, message id and token.
+        // Message type bits and reserved bits are validated separately because
+        // firmware reports a response type while the low nibble is reserved.
+        const RESPONSE_ECHO_MASK: u32 = 0x0fff_fcff;
+        let response_header = data.shmem.header().msg_header.get();
+        if (response_header ^ header) & RESPONSE_ECHO_MASK != 0 || response_header >> 28 != 0 {
+            data.shmem.reset();
+            return Err(ScmiError::ProtocolError);
+        }
         let length = data.shmem.header().length.get() as usize;
         if length < 8 || length > data.shmem.size {
             data.shmem.reset();

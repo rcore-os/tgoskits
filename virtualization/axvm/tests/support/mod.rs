@@ -152,7 +152,6 @@ fn prepare_plan(
         vcpu_schedule_policy: policy,
         cpu_freq_backend: None,
         native_power_reservation: None,
-        native_power_reservation: None,
     })
 }
 

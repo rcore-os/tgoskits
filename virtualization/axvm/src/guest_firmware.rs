@@ -104,12 +104,17 @@ impl ScmiGuestState {
         allowed_clock_ids: Vec<u32>,
     ) -> Self {
         let length = usize::try_from(channel.shmem.length).unwrap_or(0);
+        let mut buffer = vec![0; length];
+        // The firmware channel is idle until the guest marks it busy.
+        if buffer.len() >= 8 {
+            buffer[4..8].copy_from_slice(&1u32.to_le_bytes());
+        }
         Self {
             vm_id,
             channel,
             proxy,
             allowed_clock_ids,
-            buffer: Mutex::new(vec![0; length]),
+            buffer: Mutex::new(buffer),
         }
     }
 
@@ -190,7 +195,7 @@ impl ScmiGuestState {
                 // configuration messages are denied.
                 let expected_payload = match message_id {
                     0 | 1 | 3 | 4 | 5 => 0,
-                    2 | 6 | 7 => 4,
+                    2 | 6 => 4,
                     _ => return FirmwareCallOutcome::Denied,
                 };
                 if payload_len != expected_payload {
@@ -228,7 +233,7 @@ impl ScmiGuestState {
             _ => return FirmwareCallOutcome::Denied,
         }
 
-        let response = match self.proxy.transact(&ScmiMessage { header, payload }) {
+        let mut response = match self.proxy.transact(&ScmiMessage { header, payload }) {
             Ok(response) => response,
             Err(ScmiProxyError::Denied(_)) => return FirmwareCallOutcome::Denied,
             Err(ScmiProxyError::InvalidMessage(_)) => {
@@ -238,6 +243,30 @@ impl ScmiGuestState {
                 return FirmwareCallOutcome::Denied;
             }
         };
+        // Keep Clock protocol discovery consistent with the guest's assigned
+        // and unprotected clock subset; the protocol surface only reports
+        // synchronous requests, so async capability is cleared as well.
+        if protocol == 0x14
+            && message_id == 0x1
+            && response.payload.len() >= 6
+            && response.payload[..4] == [0, 0, 0, 0]
+        {
+            let host_count = u16::from_le_bytes([response.payload[4], response.payload[5]]);
+            let max_allowed = self
+                .allowed_clock_ids
+                .iter()
+                .copied()
+                .filter(|clock_id| !self.proxy.is_clock_protected(*clock_id))
+                .max();
+            let filtered = max_allowed
+                .map(|clock_id| clock_id.saturating_add(1))
+                .unwrap_or(0)
+                .min(u32::from(host_count)) as u16;
+            response.payload[4..6].copy_from_slice(&filtered.to_le_bytes());
+            if response.payload.len() > 6 {
+                response.payload[6] = 0;
+            }
+        }
         let total = match response.payload.len().checked_add(4) {
             Some(total) if total + 0x1c <= window => total,
             _ => return FirmwareCallOutcome::Denied,
@@ -245,6 +274,9 @@ impl ScmiGuestState {
         buffer[0x14..0x18].copy_from_slice(&(total as u32).to_le_bytes());
         buffer[0x18..0x1c].copy_from_slice(&header.to_le_bytes());
         buffer[0x1c..0x1c + response.payload.len()].copy_from_slice(&response.payload);
+        if buffer.len() >= 8 {
+            buffer[4..8].copy_from_slice(&1u32.to_le_bytes());
+        }
         FirmwareCallOutcome::Return([0, 0, 0, 0])
     }
 }
@@ -268,7 +300,17 @@ impl FirmwareCallPort for ScmiGuestState {
         {
             return FirmwareCallOutcome::Denied;
         }
-        self.transact()
+        let outcome = self.transact();
+        if !matches!(outcome, FirmwareCallOutcome::Return(_)) {
+            let mut buffer = self
+                .buffer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if buffer.len() >= 8 {
+                buffer[4..8].copy_from_slice(&1u32.to_le_bytes());
+            }
+        }
+        outcome
     }
 }
 
@@ -430,7 +472,11 @@ mod tests {
         let proxy = FakeProxy::new();
         let state = ScmiGuestState::new(1, channel(), proxy.clone(), std::vec![4, 5]);
         let request_run = run(1, 1, 1);
+        // The emulated channel starts free so the guest's first TX does not
+        // stall waiting for firmware to release the window.
+        assert_eq!(state.read(0x4, 4).unwrap(), 1);
         // BASE_PROTOCOL_VERSION
+        state.write(0x4, 4, 0).unwrap();
         write_request(&state, 0x10, 0, &[]);
         assert_eq!(
             state.call(request_run, 0, FUNCTION_ID, [FUNCTION_ID; 8]),
@@ -445,6 +491,7 @@ mod tests {
         assert_eq!(state.read(0x1c, 4).unwrap(), 0);
         assert_eq!(state.read(0x20, 4).unwrap(), 0xddcc_bbaa);
         assert_eq!(state.read(0x24, 4).unwrap(), 0);
+        assert_eq!(state.read(0x4, 4).unwrap(), 1);
 
         // CLOCK_RATE_SET for an allowed, unprotected clock id 4.
         write_request(&state, 0x14, 5, &[0, 4, 1_800_000_000, 0]);
@@ -454,12 +501,15 @@ mod tests {
         );
         assert_eq!(proxy.calls.load(Ordering::SeqCst), 2);
 
-        // Protected clock id 5 is denied even though it is in the guest list.
+        // Protected clock id 5 is denied even though it is in the guest list,
+        // and the rejected request releases the emulated channel again.
+        state.write(0x4, 4, 0).unwrap();
         write_request(&state, 0x14, 5, &[0, 5, 1_800_000_000, 0]);
         assert_eq!(
             state.call(request_run, 0, FUNCTION_ID, [FUNCTION_ID; 8]),
             FirmwareCallOutcome::Denied
         );
+        assert_eq!(state.read(0x4, 4).unwrap(), 1);
         // Clock id 6 is not on this guest's whitelist.
         write_request(&state, 0x14, 5, &[0, 6, 1_800_000_000, 0]);
         assert_eq!(
@@ -504,6 +554,29 @@ mod tests {
             Err(DeviceError::OutOfRange { addr: 0x100 })
         );
         assert!(state.write(0x1fc, 4, 0).is_err());
+    }
+
+    #[test]
+    fn scmi_guest_proxy_filters_discovery_and_rejects_agent_probe() {
+        let _guard = test_serial_guard();
+        rdif_cpufreq::native::reset_host_state_for_test();
+        let proxy = FakeProxy::with_response(std::vec![0, 0, 0, 0, 0x18, 0, 1, 0]);
+        let state = ScmiGuestState::new(1, channel(), proxy, std::vec![4, 6]);
+        let request_run = run(1, 1, 1);
+        write_request(&state, 0x14, 1, &[]);
+        assert_eq!(
+            state.call(request_run, 0, FUNCTION_ID, [FUNCTION_ID; 8]),
+            FirmwareCallOutcome::Return([0, 0, 0, 0])
+        );
+        // Allowed clock ids 4 and 6 bound the advertised Clock protocol count
+        // to 7, and async capability is cleared for the synchronous-only proxy.
+        assert_eq!(state.read(0x20, 4).unwrap(), 7);
+        // BASE_DISCOVER_AGENT is not part of the mediated discovery surface.
+        write_request(&state, 0x10, 7, &[]);
+        assert_eq!(
+            state.call(request_run, 0, FUNCTION_ID, [FUNCTION_ID; 8]),
+            FirmwareCallOutcome::Denied
+        );
     }
 
     #[test]

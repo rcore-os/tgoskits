@@ -21,7 +21,7 @@ mod cru;
 #[cfg(feature = "rockchip-pm")]
 mod pm;
 
-#[cfg(any(feature = "rk3588-cpufreq", feature = "rockchip-dwmmc"))]
+#[cfg(feature = "rockchip-scmi")]
 pub(crate) mod native_power;
 
 #[cfg(feature = "rockchip-soc")]

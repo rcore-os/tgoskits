@@ -217,13 +217,47 @@ pub fn setup_guest_fdt_from_vmm(
     Ok(dtb)
 }
 
+fn host_fdt_has_scmi_channel(fdt: &Fdt) -> bool {
+    fdt.iter_node_ids().any(|node_id| {
+        fdt.node(node_id).is_some_and(|node| {
+            node.compatibles().any(|compatible| {
+                compatible == "arm,scmi-smc"
+                    || compatible.starts_with("arm,scmi")
+                    || compatible == "qcom,scmi-smc"
+            }) || node.get_property("arm,smc-id").is_some()
+        })
+    })
+}
+
+/// Validates the platform native power protection manifest before any guest
+/// firmware or device plan is built. A host exposing an SCMI firmware channel
+/// without a structurally complete manifest must fail closed instead of
+/// falling back to raw passthrough mappings.
+pub fn validate_native_power_protection(
+    host_fdt: &Fdt,
+) -> AxVmResult<Option<rdif_cpufreq::native::NativePowerResources>> {
+    match rdif_cpufreq::native::native_power_resources() {
+        Some(manifest) => {
+            manifest
+                .validate_structure()
+                .map_err(AxVmError::invalid_config)?;
+            Ok(Some(manifest))
+        }
+        None if host_fdt_has_scmi_channel(host_fdt) => Err(AxVmError::unsupported(
+            "native power resource protection",
+            "host SCMI firmware channel has no complete native power resource manifest",
+        )),
+        None => Ok(None),
+    }
+}
+
 /// Returns host-owned native power provider paths that must remain descriptive
 /// in non-owner guest firmware. Their mutable MMIO windows are punched out of
 /// stage-2 by the AArch64 plan and their firmware resource properties are
 /// stripped before publishing the guest DTB; dependencies on these nodes stay
 /// resolvable without granting guest drivers raw control.
-fn host_owned_power_provider_paths(fdt: &Fdt) -> AxVmResult<Vec<String>> {
-    let Some(manifest) = rdif_cpufreq::native::native_power_resources() else {
+pub(crate) fn host_owned_power_provider_paths(fdt: &Fdt) -> AxVmResult<Vec<String>> {
+    let Some(manifest) = validate_native_power_protection(fdt)? else {
         return Ok(Vec::new());
     };
     let proxy_available = rdif_cpufreq::native::scmi_proxy().is_some();
@@ -318,7 +352,7 @@ fn collect_scmi_allowed_clock_ids(
     let mut allowed = Vec::new();
     for node_id in guest.iter_node_ids() {
         let path = guest.path_of(node_id);
-        if path.starts_with("/cpus/cpu@") {
+        if path.starts_with("/cpus/cpu@") || !super::device::node_enabled(&guest, node_id) {
             continue;
         }
         if protected_power_providers.iter().any(|provider| {
@@ -352,6 +386,20 @@ fn collect_scmi_allowed_clock_ids(
     }
     allowed.sort_unstable();
     Ok(allowed)
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(crate) fn configure_explicit_scmi_whitelist(
+    host_fdt: &Fdt,
+    guest_dtb: &[u8],
+    vm_cfg: &mut AxVMConfig,
+) -> AxVmResult<()> {
+    if vm_cfg.native_power_grant().is_none() {
+        let protected = host_owned_power_provider_paths(host_fdt)?;
+        let allowed = collect_scmi_allowed_clock_ids(host_fdt, guest_dtb, &protected)?;
+        vm_cfg.set_scmi_allowed_clock_ids(allowed);
+    }
+    Ok(())
 }
 
 fn collect_subtree_phandles(fdt: &Fdt, node_id: usize, out: &mut Vec<u32>) -> AxVmResult<()> {

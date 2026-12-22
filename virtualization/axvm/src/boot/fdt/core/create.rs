@@ -340,12 +340,14 @@ fn is_power_reference_property(name: &str) -> bool {
         )
 }
 
-/// Rejects an untrusted explicitly supplied firmware description that would
-/// claim physical CPU power control or the host SCMI firmware channel. Native
-/// mode cannot prove that user-supplied firmware matches host providers, so
-/// both cases fail closed as configuration errors.
+/// Validates an explicitly supplied firmware description before it is
+/// sanitized. Native mode cannot verify that user-supplied firmware matches
+/// host physical providers and is always rejected; non-native explicit
+/// firmware is sanitized below so its CPU power bindings and host-owned
+/// provider access properties are stripped under the same final contract as
+/// host-derived firmware.
 pub(crate) fn validate_provided_native_power(
-    fdt: &Fdt,
+    _fdt: &Fdt,
     vm_cfg: &crate::config::AxVMConfig,
 ) -> AxVmResult<()> {
     if vm_cfg.native_power_grant().is_some() {
@@ -353,36 +355,70 @@ pub(crate) fn validate_provided_native_power(
             "native CPU DVFS cannot verify a supplied DTB; use host-derived firmware",
         ));
     }
-    for node_id in fdt.iter_node_ids() {
-        let Some(node) = fdt.node(node_id) else {
-            continue;
-        };
-        let path = fdt.path_of(node_id);
-        if node.compatibles().any(|compatible| {
-            compatible == "arm,scmi-smc"
-                || compatible == "arm,scmi-shmem"
-                || compatible.starts_with("arm,scmi")
-                || compatible == "qcom,scmi-smc"
-        }) || node.get_property("arm,smc-id").is_some()
-        {
-            return Err(AxVmError::invalid_config(format!(
-                    "explicit guest DTB node {path} describes a physical SCMI firmware channel; \
-                     use                  host-derived firmware mediation"
-                )));
-        }
-        if node.name().starts_with("cpu@")
-            && CPU_POWER_PROPERTIES
-                .iter()
-                .any(|name| node.get_property(name).is_some())
-        {
-            return Err(AxVmError::invalid_config(format!(
-                    "explicit guest DTB node {path} claims physical CPU power bindings; native \
-                     CPU                  DVFS requires the explicit host grant and host-derived \
-                     firmware"
-                )));
+    Ok(())
+}
+
+fn is_cpu_power_node(fdt: &Fdt, node_id: NodeId) -> bool {
+    let path = fdt.path_of(node_id);
+    path.starts_with("/cpus/")
+        || fdt.node(node_id).is_some_and(|node| {
+            node.name().starts_with("cpu@")
+                || node
+                    .get_property("device_type")
+                    .and_then(|property| property.as_str())
+                    == Some("cpu")
+        })
+}
+
+/// Applies the same CPU power stripping and protected-provider projection to
+/// a provided guest tree that host-derived firmware receives. Physical CPU
+/// power bindings never grant authority from an untrusted firmware image.
+pub(crate) fn sanitize_provided_guest_fdt(
+    bytes: &[u8],
+    vm_cfg: &crate::config::AxVMConfig,
+) -> AxVmResult<Vec<u8>> {
+    if vm_cfg.native_power_grant().is_some() {
+        return Err(AxVmError::invalid_config(
+            "native CPU DVFS cannot verify a supplied DTB; use host-derived firmware",
+        ));
+    }
+    let mut tree = FdtTree::from_bytes(bytes)?;
+    let cpu_ids = tree
+        .inner()
+        .iter_node_ids()
+        .filter(|&node_id| is_cpu_power_node(tree.inner(), node_id))
+        .collect::<Vec<_>>();
+    for node_id in cpu_ids {
+        if let Some(node) = tree.inner_mut().node_mut(node_id) {
+            for name in CPU_POWER_PROPERTIES {
+                node.remove_property(name);
+            }
         }
     }
-    Ok(())
+    if let Some(manifest) = rdif_cpufreq::native::native_power_resources() {
+        manifest
+            .validate_structure()
+            .map_err(AxVmError::invalid_config)?;
+        let proxy_available = rdif_cpufreq::native::scmi_proxy().is_some();
+        let mut paths = Vec::new();
+        for provider in &manifest.providers {
+            if provider.firmware_channel.is_some() && proxy_available {
+                continue;
+            }
+            if !paths.contains(&provider.path) {
+                paths.push(provider.path.clone());
+            }
+        }
+        if !proxy_available {
+            for channel in &manifest.firmware_channels {
+                if !channel.node_path.is_empty() && !paths.contains(&channel.node_path) {
+                    paths.push(channel.node_path.clone());
+                }
+            }
+        }
+        project_protected_power_providers(&mut tree, &paths);
+    }
+    Ok(tree.finish())
 }
 
 struct GeneratedNodePolicy<'a> {
@@ -1817,15 +1853,17 @@ mod tests {
     }
 
     #[test]
-    fn provided_dtb_cannot_claim_cpu_power_or_scmi() {
+    fn provided_dtb_is_sanitized_and_native_mode_rejects_unverifiable_firmware() {
         use fdt_edit::{Node, Property};
 
-        use super::validate_provided_native_power;
+        use super::{sanitize_provided_guest_fdt, validate_provided_native_power};
         fn prop_u32(name: &str, value: u32) -> Property {
             let mut property = Property::new(name, std::vec![]);
             property.set_u32_ls(&[value]);
             property
         }
+        let _guard = crate::native_power::test_serial_guard();
+        rdif_cpufreq::native::reset_host_state_for_test();
         let config = AxVMConfig::default_for_test(1, "provided");
         let mut fdt = Fdt::new();
         let root = fdt.root_id();
@@ -1833,15 +1871,26 @@ mod tests {
         fdt.node_mut(cpu)
             .unwrap()
             .set_property(prop_u32("cpu-supply", 1));
-        let error = validate_provided_native_power(&fdt, &config).unwrap_err();
-        assert!(error.to_string().contains("CPU power"), "{error}");
-        fdt.node_mut(cpu).unwrap().remove_property("cpu-supply");
         let scmi = fdt.add_node(root, Node::new("scmi"));
         let mut compatible = Property::new("compatible", std::vec![]);
         compatible.set_string("arm,scmi-smc");
         fdt.node_mut(scmi).unwrap().set_property(compatible);
-        let error = validate_provided_native_power(&fdt, &config).unwrap_err();
-        assert!(error.to_string().contains("SCMI"), "{error}");
+        validate_provided_native_power(&fdt, &config).unwrap();
+        let sanitized = sanitize_provided_guest_fdt(fdt.encode().as_ref(), &config).unwrap();
+        let sanitized_fdt = Fdt::from_bytes(&sanitized).unwrap();
+        let cpu = sanitized_fdt.get_by_path("/cpu@0").unwrap().as_node();
+        assert!(cpu.get_property("cpu-supply").is_none());
+
+        let mut native_config = AxVMConfig::default_for_test(1, "provided");
+        native_config.set_native_power_grant(Some(
+            crate::native_power::NativePowerGrant::for_test(
+                1,
+                rdif_cpufreq::native::NativePowerResources::default(),
+            ),
+        ));
+        let error = validate_provided_native_power(&fdt, &native_config).unwrap_err();
+        assert!(error.to_string().contains("supplied DTB"), "{error}");
+        assert!(sanitize_provided_guest_fdt(fdt.encode().as_ref(), &native_config).is_err());
     }
 
     #[test]

@@ -55,6 +55,15 @@ pub(crate) fn prepare_guest_vm(
     }
 
     let mut vm_config = build_axvm_config(&vm_create_config, ivshmem_registry)?;
+    // Resolve the final affinity placement from trusted host firmware as a
+    // pure parse phase before checking the native power grant contract for
+    // the explicitly authorized owner. Non-native guests keep their existing
+    // boot preparation order.
+    if axvm::native_power::host_native_power_policy().delegated_id()
+        == Some(vm_create_config.base.id)
+    {
+        axvm::boot::prepare_guest_cpu_placement(&mut vm_config, &vm_create_config)?;
+    }
     // Fix host-level ownership before materializing virtual devices or guest
     // firmware. The returned reservation stays alive through boot, device and
     // control-task preparation and rolls back on every error path.

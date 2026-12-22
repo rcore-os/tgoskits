@@ -110,6 +110,25 @@ impl Shmem {
         Ok(())
     }
 
+    /// Programs a raw message header while marking the request channel busy.
+    pub(crate) fn prepare_request(
+        &mut self,
+        header: u32,
+        payload_len: u32,
+    ) -> Result<(), ScmiError> {
+        let len = size_of::<u32>()
+            .checked_add(payload_len as usize)
+            .ok_or(ScmiError::ProtocolError)?;
+        if len > self.size {
+            return Err(ScmiError::ProtocolError);
+        }
+        self.header().channel_status.set(0);
+        self.header().flags.set(0);
+        self.header().length.set(len as u32);
+        self.header().msg_header.set(header);
+        Ok(())
+    }
+
     pub(crate) fn write_message_header(
         &mut self,
         protocol_id: u32,
@@ -245,5 +264,20 @@ mod tests {
             shmem.header().channel_status.read(ChannelStatus::STATUS),
             ChannelStatus::STATUS::FREE.value
         );
+    }
+
+    #[test]
+    fn prepare_request_marks_channel_busy_and_programs_header() {
+        let mut buffer = [0u32; 8];
+        let address = NonNull::new(buffer.as_mut_ptr().cast::<u8>()).unwrap();
+        let mut shmem = unsafe { Shmem::new(address, 0, size_of_val(&buffer)) };
+        shmem.reset();
+
+        shmem.prepare_request(0x4400, 0).unwrap();
+
+        assert_eq!(shmem.header().channel_status.get(), 0);
+        assert_eq!(shmem.header().flags.get(), 0);
+        assert_eq!(shmem.header().length.get(), 4);
+        assert_eq!(shmem.header().msg_header.get(), 0x4400);
     }
 }

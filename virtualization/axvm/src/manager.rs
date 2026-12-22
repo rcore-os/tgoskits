@@ -154,7 +154,7 @@ use crate::{
         task::{SchedulePolicy, SwitchReason, ThreadExtension, ThreadExtensionOps, ThreadId},
     },
     identity::VcpuInstance,
-    native_power::{NativePowerLease, NativePowerReservation, promote_reservation},
+    native_power::{NativePowerLease, NativePowerReservation, validate_grant_reservation},
     operation::OperationCompletion,
     runtime::{
         hvc::{GuestReply, GuestRequest},
@@ -595,6 +595,7 @@ struct RegistryState {
 struct Instance {
     key: VmKey,
     shared: Arc<ControlShared>,
+    native_power_reservation: Option<NativePowerReservation>,
     native_power_lease: Option<NativePowerLease>,
 }
 
@@ -692,10 +693,16 @@ impl VmManager {
         OperationCompletion<VmHandle>,
     )> {
         let vm_id = config.id();
-        if config.native_power_grant().is_some() != reservation.is_some() {
-            return Err(AxVmError::invalid_config(
-                "native CPU DVFS grant and host reservation must be supplied together",
-            ));
+        match (config.native_power_grant(), reservation.as_ref()) {
+            (Some(grant), Some(reservation)) => {
+                validate_grant_reservation(config, grant, reservation)?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(AxVmError::invalid_config(
+                    "native CPU DVFS grant and host reservation must be supplied together",
+                ));
+            }
         }
 
         let mut registry = self.registry.lock_unpoisoned();
@@ -726,7 +733,6 @@ impl VmManager {
             })?
             + 1;
         let key = VmKey::new(vm_id, generation);
-        let native_power_lease = promote_reservation(reservation, key)?;
         registry.generations.insert(vm_id, generation);
         let exit = Arc::new(ControlExit::new(
             key,
@@ -740,7 +746,8 @@ impl VmManager {
             Instance {
                 key,
                 shared: shared.clone(),
-                native_power_lease,
+                native_power_reservation: reservation,
+                native_power_lease: None,
             },
         );
         Ok((shared, operation, completion))
@@ -1451,9 +1458,44 @@ impl ControlExit {
             && instance.key == self.key
         {
             let lease = instance.native_power_lease.take();
+            let reservation = instance.native_power_reservation.take();
             drop(registry);
+            drop(reservation);
             drop(lease);
         }
+    }
+
+    /// Promotes the provisional native power reservation only after the VM's
+    /// devices and run resources have been installed successfully.
+    pub(crate) fn promote_native_power_lease(&self) -> AxVmResult<()> {
+        let registry = self.registry.upgrade().ok_or_else(|| {
+            AxVmError::resource_unavailable("native CPU DVFS", "VM registry is no longer available")
+        })?;
+        let mut registry = registry.lock_unpoisoned();
+        let Some(instance) = registry.entries.get_mut(&self.key.vm_id()) else {
+            return Err(AxVmError::resource_unavailable(
+                "native CPU DVFS",
+                "VM instance disappeared before native lease promotion",
+            ));
+        };
+        if instance.key != self.key {
+            return Err(AxVmError::resource_unavailable(
+                "native CPU DVFS",
+                "VM instance generation changed before native lease promotion",
+            ));
+        }
+        if instance.native_power_lease.is_some() {
+            return Err(AxVmError::invalid_state(
+                "promote native CPU DVFS lease",
+                "native lease is already promoted",
+            ));
+        }
+        let Some(reservation) = instance.native_power_reservation.take() else {
+            return Ok(());
+        };
+        let lease = reservation.promote(self.key)?;
+        instance.native_power_lease = Some(lease);
+        Ok(())
     }
 
     /// Finalizes the exit when the control task could not be staged.
@@ -1572,6 +1614,7 @@ mod tests {
             Instance {
                 key,
                 shared: shared.clone(),
+                native_power_reservation: None,
                 native_power_lease: None,
             },
         );
@@ -1895,6 +1938,11 @@ mod tests {
             .reserve_instance(&first, first_plan.reservation)
             .unwrap();
         let key = owner.key();
+        assert!(!crate::native_power::owns_native_power_generation(
+            key.vm_id(),
+            key.generation()
+        ));
+        owner.exit.promote_native_power_lease().unwrap();
         assert!(crate::native_power::owns_native_power_generation(
             key.vm_id(),
             key.generation()
@@ -1931,6 +1979,7 @@ mod tests {
             .unwrap();
         let next_key = next_owner.key();
         assert_ne!(next_key.generation(), key.generation());
+        next_owner.exit.promote_native_power_lease().unwrap();
         assert!(crate::native_power::owns_native_power_generation(
             next_key.vm_id(),
             next_key.generation()
@@ -2004,6 +2053,7 @@ mod tests {
             Instance {
                 key: new_key,
                 shared: new_shared,
+                native_power_reservation: None,
                 native_power_lease: None,
             },
         );

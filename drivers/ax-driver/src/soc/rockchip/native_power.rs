@@ -211,6 +211,35 @@ pub(crate) fn build_manifest(input: PlatformManifestInput<'_>) -> NativePowerRes
                                     phandle,
                                     Vec::new(),
                                 ));
+                                // The cell node itself has no MMIO; protect the
+                                // owning OTP/efuse controller and its complete
+                                // register window as part of the host control
+                                // group as well.
+                                if let Some(controller) = nearest_mmio_ancestor(fdt, cell.id())
+                                    && let Some(controller_phandle) = fdt
+                                        .node(controller)
+                                        .and_then(|node| node.get_property("phandle"))
+                                        .and_then(|property| property.get_u32())
+                                {
+                                    if add_fdt_mmio_provider(
+                                        fdt,
+                                        &mut providers,
+                                        controller_phandle,
+                                        true,
+                                        None,
+                                    )
+                                    .is_none()
+                                    {
+                                        unsupported_reasons.push(format!(
+                                            "{cell_path} nvmem controller phandle \
+                                             {controller_phandle:#x} has no valid MMIO range"
+                                        ));
+                                    }
+                                } else {
+                                    unsupported_reasons.push(format!(
+                                        "{cell_path} nvmem cell has no MMIO controller ancestor"
+                                    ));
+                                }
                             } else {
                                 unsupported_reasons.push(format!(
                                     "{table_path}:nvmem-cells references missing phandle \
@@ -230,7 +259,7 @@ pub(crate) fn build_manifest(input: PlatformManifestInput<'_>) -> NativePowerRes
                                 .get_property("thermal-sensors")
                                 .and_then(|property| property.get_u32_iter().next())
                             && let Some(provider) =
-                                add_fdt_mmio_provider(fdt, &mut providers, sensor, false, None)
+                                add_fdt_mmio_provider(fdt, &mut providers, sensor, true, None)
                         {
                             thermal_refs.push(NativeProviderRef::new(
                                 "rockchip,pvtm-thermal-zone",
@@ -468,17 +497,6 @@ fn add_fdt_mmio_provider(
 ) -> Option<u32> {
     let node = fdt.get_by_phandle(Phandle::from(phandle))?;
     let path = node.path();
-    if providers.iter().any(|item| item.phandle == phandle) {
-        return Some(add_provider(
-            providers,
-            phandle,
-            &path,
-            mutable,
-            Vec::new(),
-            firmware_channel,
-            Vec::new(),
-        ));
-    }
     let mut mmio = Vec::new();
     if mutable {
         for reg in node.regs() {
@@ -500,6 +518,22 @@ fn add_fdt_mmio_provider(
         firmware_channel,
         Vec::new(),
     ))
+}
+
+fn nearest_mmio_ancestor(fdt: &Fdt, start: NodeId) -> Option<NodeId> {
+    let mut current = fdt.parent_of(start);
+    while let Some(id) = current {
+        let has_mmio = fdt.view_typed(id).is_some_and(|view| {
+            view.regs()
+                .into_iter()
+                .any(|reg| reg.size.is_some_and(|size| size != 0))
+        });
+        if has_mmio {
+            return Some(id);
+        }
+        current = fdt.parent_of(id);
+    }
+    None
 }
 
 fn parse_opps(fdt: &Fdt, table: &fdt_edit::Node) -> Vec<u64> {
@@ -565,6 +599,8 @@ mod tests {
         assert!(ranges.iter().any(|range| range.base == 0x10f000));
         assert!(ranges.iter().any(|range| range.base == 0xfd880000));
         assert!(ranges.iter().any(|range| range.base == 0xfeb20000));
+        assert!(ranges.iter().any(|range| range.base == 0xfec00000));
+        assert!(ranges.iter().any(|range| range.base == 0xfecc0000));
         assert!(
             manifest
                 .providers

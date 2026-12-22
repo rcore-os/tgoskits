@@ -21,6 +21,7 @@ use crate::{AxVmError, AxVmResult, VmKey, config::AxVMConfig, sync::MutexExt};
 #[derive(Clone, Debug)]
 pub struct NativePowerGrant {
     owner_id: usize,
+    token: u64,
     resources: NativePowerResources,
 }
 
@@ -39,6 +40,7 @@ impl NativePowerGrant {
     pub(crate) const fn for_test(owner_id: usize, resources: NativePowerResources) -> Self {
         Self {
             owner_id,
+            token: 0,
             resources,
         }
     }
@@ -65,6 +67,11 @@ pub struct NativePowerReservation {
 }
 
 impl NativePowerReservation {
+    /// Returns the immutable VM id authorized for this reservation.
+    pub const fn vm_id(&self) -> usize {
+        self.vm_id
+    }
+
     /// Promotes this reservation to the instance generation lease.
     pub fn promote(mut self, key: VmKey) -> AxVmResult<NativePowerLease> {
         let token = self.token;
@@ -315,9 +322,11 @@ pub fn plan_for_vm(
             "native CPU DVFS: native grant requires a passthrough address space",
         ));
     }
-    if guest_config.kernel.dtb_path.is_some() {
+    if guest_config.kernel.dtb_path.is_some()
+        || guest_config.kernel.effective_boot_protocol() != axvmconfig::VMBootProtocol::Direct
+    {
         return Err(AxVmError::invalid_config(
-            "native CPU DVFS: native grant cannot verify a supplied DTB; use host-derived firmware",
+            "native CPU DVFS: native grant requires host-derived device-tree firmware",
         ));
     }
     let resources = require_native_power_resources().map_err(map_native_error)?;
@@ -349,6 +358,7 @@ pub fn plan_for_vm(
     Ok(NativePowerPlan {
         grant: Some(NativePowerGrant {
             owner_id,
+            token,
             resources: resources.clone(),
         }),
         reservation: Some(NativePowerReservation { token, vm_id }),
@@ -363,6 +373,76 @@ pub fn promote_reservation(
     reservation
         .map(|reservation| reservation.promote(key))
         .transpose()
+}
+
+/// Verifies that a grant attached to a VM configuration is the exact grant
+/// produced by its live provisional plan reservation before it is promoted or
+/// installed. Public configuration setters cannot fabricate this pairing.
+pub(crate) fn validate_grant_reservation(
+    config: &AxVMConfig,
+    grant: &NativePowerGrant,
+    reservation: &NativePowerReservation,
+) -> AxVmResult<()> {
+    let policy = host_policy();
+    if !policy.is_delegated() {
+        return Err(map_native_error(NativePowerError::NotDelegated));
+    }
+    let owner_id = policy.delegated_id().expect("delegated policy has id");
+    let vm_id = config.id();
+    if vm_id != owner_id || grant.owner_id != owner_id || reservation.vm_id != owner_id {
+        return Err(map_native_error(NativePowerError::WrongVm {
+            authorized: owner_id,
+            requested: vm_id,
+        }));
+    }
+    if reservation.token == 0 || grant.token != reservation.token {
+        return Err(AxVmError::resource_unavailable(
+            "native CPU DVFS",
+            "native power grant does not match its provisional reservation",
+        ));
+    }
+    {
+        let state = LIVE_LEASE.lock_unpoisoned();
+        if !state.as_ref().is_some_and(|entry| {
+            entry.token == reservation.token
+                && entry.vm_id == reservation.vm_id
+                && entry.key.is_none()
+        }) {
+            return Err(AxVmError::resource_unavailable(
+                "native CPU DVFS",
+                "provisional native power reservation is not live",
+            ));
+        }
+    }
+    let resources = require_native_power_resources().map_err(map_native_error)?;
+    validate_manifest(&resources).map_err(map_native_error)?;
+    if resources != grant.resources {
+        return Err(AxVmError::resource_conflict(
+            "native CPU DVFS",
+            "native power grant does not match the immutable platform manifest",
+        ));
+    }
+    if !config.uses_passthrough_address_space() {
+        return Err(AxVmError::invalid_config(
+            "native CPU DVFS: native grant requires a passthrough address space",
+        ));
+    }
+    validate_native_cpu_assignment(config, &resources)?;
+    Ok(())
+}
+
+/// Ensures an explicit delegated host policy names a platform whose complete
+/// manifest was validated before AxVisor continues starting. Unsupported or
+/// missing manifests fail the boot explicitly instead of running with a
+/// half-disabled host CPUFreq stack.
+pub fn ensure_delegated_platform_supported() -> AxVmResult<()> {
+    let policy = host_policy();
+    if !policy.is_delegated() {
+        return Ok(());
+    }
+    let resources = require_native_power_resources().map_err(map_native_error)?;
+    validate_manifest(&resources).map_err(map_native_error)?;
+    Ok(())
 }
 
 /// Returns whether host native power is delegated.
@@ -509,6 +589,56 @@ mod tests {
         ));
         drop(lease);
         assert_eq!(live_owner_key(), None);
+        reset_host_state_for_test();
+    }
+
+    #[test]
+    fn delegated_policy_rejects_missing_or_unsupported_platform_manifest() {
+        let _guard = test_serial_guard();
+        reset_host_state_for_test();
+        assert!(ensure_delegated_platform_supported().is_ok());
+        install_host_policy(NativePowerOwner::DelegatedTo { builtin_vm_id: 1 }).unwrap();
+        assert!(matches!(
+            ensure_delegated_platform_supported(),
+            Err(AxVmError::Unsupported { .. })
+        ));
+        publish_native_power_resources(NativePowerResources::unsupported("shared channel"))
+            .unwrap();
+        assert!(matches!(
+            ensure_delegated_platform_supported(),
+            Err(AxVmError::Unsupported { .. })
+        ));
+        reset_host_state_for_test();
+        install_host_policy(NativePowerOwner::DelegatedTo { builtin_vm_id: 1 }).unwrap();
+        publish_native_power_resources(manifest()).unwrap();
+        ensure_delegated_platform_supported().unwrap();
+        reset_host_state_for_test();
+    }
+
+    #[test]
+    fn grant_and_reservation_must_carry_the_same_plan_token() {
+        let _guard = test_serial_guard();
+        install_delegated_and_manifest();
+        let plan = plan_for_vm(true, &config(1), &guest()).unwrap();
+        let grant = plan.grant.unwrap();
+        let reservation = plan.reservation.unwrap();
+        validate_grant_reservation(&config(1), &grant, &reservation).unwrap();
+        let mut forged = grant.clone();
+        forged.token = forged.token.wrapping_add(1);
+        assert!(validate_grant_reservation(&config(1), &forged, &reservation).is_err());
+        let mut wrong_config = config(2);
+        wrong_config.set_native_power_grant(Some(grant));
+        // A cloned grant cannot be reattached to another VM configuration;
+        // the validation uses the configuration id and owner policy.
+        let reservation = reservation;
+        assert!(
+            validate_grant_reservation(
+                &wrong_config,
+                wrong_config.native_power_grant().unwrap(),
+                &reservation
+            )
+            .is_err()
+        );
         reset_host_state_for_test();
     }
 

@@ -50,6 +50,10 @@ pub fn prepare_dtb_guest(
     provider: &dyn BootImageProvider,
 ) -> AxVmResult<Option<GuestDtbImage>> {
     let host_fdt_bytes = try_get_host_fdt();
+    if let Some(host_fdt_bytes) = host_fdt_bytes {
+        let host_fdt = parse_host_fdt(host_fdt_bytes)?;
+        crate::boot::fdt::core::validate_native_power_protection(&host_fdt)?;
+    }
     resolve_machine_resources_from_host(vm_config, host_fdt_bytes)?;
 
     let uefi = vm_create_config.kernel.effective_boot_protocol() == VMBootProtocol::Uefi;
@@ -346,9 +350,12 @@ fn build_guest_dtb(
             let provided_fdt = parse_host_fdt(&provided)?;
             create::validate_provided_native_power(&provided_fdt, vm_config)?;
             reserve_excluded_device_ranges(vm_config, vm_create_config, &provided)?;
-            update_provided_fdt(&provided, Some(host_bytes), vm_create_config)
-                .map(GuestDtbImage::new)
-                .map(Some)
+            let updated = update_provided_fdt(&provided, Some(host_bytes), vm_create_config)?;
+            let updated = create::sanitize_provided_guest_fdt(&updated, vm_config)?;
+            crate::boot::fdt::core::parser::configure_explicit_scmi_whitelist(
+                &host_fdt, &updated, vm_config,
+            )?;
+            Ok(Some(GuestDtbImage::new(updated)))
         }
         (Some(host_bytes), None) => {
             let host_fdt = parse_host_fdt(host_bytes)?;
@@ -366,9 +373,9 @@ fn build_guest_dtb(
             let provided_fdt = parse_host_fdt(&provided)?;
             create::validate_provided_native_power(&provided_fdt, vm_config)?;
             reserve_excluded_device_ranges(vm_config, vm_create_config, &provided)?;
-            update_provided_fdt(&provided, None, vm_create_config)
-                .map(GuestDtbImage::new)
-                .map(Some)
+            let updated = update_provided_fdt(&provided, None, vm_create_config)?;
+            let updated = create::sanitize_provided_guest_fdt(&updated, vm_config)?;
+            Ok(Some(GuestDtbImage::new(updated)))
         }
         (None, None) => {
             warn!(
@@ -422,24 +429,51 @@ fn enrich_guest_config(
     reject_mutable_native_power_overlap(vm_config)
 }
 
-fn reject_mutable_native_power_overlap(vm_config: &AxVMConfig) -> AxVmResult<()> {
-    if vm_config.native_power_grant().is_some() {
-        return Ok(());
-    }
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+fn host_power_manifest_for_overlap_check()
+-> AxVmResult<Option<rdif_cpufreq::native::NativePowerResources>> {
+    let Some(bytes) = try_get_host_fdt() else {
+        let Some(manifest) = rdif_cpufreq::native::native_power_resources() else {
+            return Ok(None);
+        };
+        manifest
+            .validate_structure()
+            .map_err(AxVmError::invalid_config)?;
+        return Ok(Some(manifest));
+    };
+    let host_fdt = parse_host_fdt(bytes)?;
+    validate_native_power_protection(&host_fdt)
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+fn host_power_manifest_for_overlap_check()
+-> AxVmResult<Option<rdif_cpufreq::native::NativePowerResources>> {
     let Some(manifest) = rdif_cpufreq::native::native_power_resources() else {
-        return Ok(());
+        return Ok(None);
     };
     manifest
         .validate_structure()
         .map_err(AxVmError::invalid_config)?;
-    let proxy_available = rdif_cpufreq::native::scmi_proxy().is_some();
-    reject_overlap_with_manifest(vm_config, &manifest, proxy_available)
+    Ok(Some(manifest))
+}
+
+fn reject_mutable_native_power_overlap(vm_config: &AxVMConfig) -> AxVmResult<()> {
+    if vm_config.native_power_grant().is_some() {
+        return Ok(());
+    }
+    let manifest = host_power_manifest_for_overlap_check()?;
+    let Some(manifest) = manifest else {
+        return Ok(());
+    };
+    let mediated_scmi_shmem =
+        rdif_cpufreq::native::scmi_proxy().is_some() && vm_config.uses_passthrough_address_space();
+    reject_overlap_with_manifest(vm_config, &manifest, mediated_scmi_shmem)
 }
 
 fn reject_overlap_with_manifest(
     vm_config: &AxVMConfig,
     manifest: &rdif_cpufreq::native::NativePowerResources,
-    proxy_available: bool,
+    mediated_scmi_shmem: bool,
 ) -> AxVmResult<()> {
     let mut ranges: Vec<_> = manifest
         .providers
@@ -447,7 +481,7 @@ fn reject_overlap_with_manifest(
         .filter(|provider| provider.mutable)
         .flat_map(|provider| provider.mmio.iter().copied())
         .collect();
-    if !proxy_available {
+    if !mediated_scmi_shmem {
         ranges.extend(
             manifest
                 .firmware_channels
@@ -834,5 +868,35 @@ mod tests {
         }]);
         let error = super::reject_overlap_with_manifest(&config, &manifest, true).unwrap_err();
         assert!(error.to_string().contains("guest memory region"));
+    }
+
+    #[test]
+    fn only_mediated_scmi_shmem_passthrough_is_allowed() {
+        use axvm_types::HostDeviceAssignment;
+        use rdif_cpufreq::native::{NativeFirmwareChannel, NativeMmioRange, NativePowerResources};
+
+        let manifest = NativePowerResources {
+            firmware_channels: std::vec![NativeFirmwareChannel {
+                node_path: "/firmware/scmi".into(),
+                compatible: "arm,scmi-smc".into(),
+                function_id: 0x8200_0010,
+                shmem: NativeMmioRange::new(0x10f000, 0x100),
+            }],
+            ..Default::default()
+        };
+        let mut config = AxVMConfig::default_for_test(1, "scmi-shmem");
+        config.add_pass_through_device(HostDeviceAssignment {
+            name: "/sram@10f000".into(),
+            base_gpa: 0x10f000,
+            base_hpa: 0x10f000,
+            length: 0x100,
+        });
+        super::reject_overlap_with_manifest(&config, &manifest, true).unwrap();
+        let error = super::reject_overlap_with_manifest(&config, &manifest, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("host-owned native power resource")
+        );
     }
 }

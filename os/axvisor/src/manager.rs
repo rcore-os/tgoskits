@@ -109,13 +109,15 @@ impl AxvmManager {
     /// Indexes builtin configurations only; it never creates or starts a VM.
     pub fn init_builtin_catalog(&self) -> Result<()> {
         let catalog = crate::config::load_builtin_catalog()?;
-        if let Some(owner) = axvm::native_power::host_native_power_policy().delegated_id()
-            && catalog.get(owner).is_none()
-        {
-            bail!(
-                "host bootarg axvisor.native_cpu_dvfs_owner={owner} does not name a builtin VM \
-                 configuration"
-            );
+        if let Some(owner) = axvm::native_power::host_native_power_policy().delegated_id() {
+            if catalog.get(owner).is_none() {
+                bail!(
+                    "host bootarg axvisor.native_cpu_dvfs_owner={owner} does not name a builtin VM \
+                     configuration"
+                );
+            }
+            axvm::native_power::ensure_delegated_platform_supported()
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
         }
         self.builtin
             .set(catalog)
