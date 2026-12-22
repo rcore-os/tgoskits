@@ -153,6 +153,17 @@ fn get_file_by_path() {
 #[test]
 fn volume_metadata_and_free_space() {
     for_each_volume(|path, kind| {
+        // Check the populated image with an independent FAT implementation.
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::process::Command::new("fsck.vfat")
+                .arg("-n")
+                .arg(path)
+                .status()
+                .expect("run fsck.vfat");
+            assert!(status.success(), "fsck.vfat failed for {kind:?}: {status}");
+        }
+
         let fs = read_only(path);
         assert_eq!(fs.fat_type(), kind);
         assert_eq!(fs.volume_id(), 0x1234_5678);
