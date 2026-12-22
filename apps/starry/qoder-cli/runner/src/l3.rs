@@ -3,7 +3,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
@@ -19,7 +19,9 @@ const PROMPTS: [&str; 2] = [
     "Repeat the label from my previous message.",
 ];
 const REPLIES: [&str; 2] = ["QODER_FIRST_ACK", "QODER_SECOND_ACK: alpine-orbit"];
-const WAIT: Duration = Duration::from_secs(90);
+// Bun cold start, PAT exchange, and TUI startup take well over 90 seconds under
+// QEMU TCG without KVM; 240 seconds leaves margin on a busy host.
+const WAIT: Duration = Duration::from_secs(240);
 
 pub(crate) fn reply(seq: usize) -> Result<&'static str, String> {
     REPLIES
@@ -42,7 +44,8 @@ pub(crate) fn run(workdir: Option<PathBuf>, qoder_bin: &str) -> Result<(), Strin
         .args(["--model", MODEL_KEY]);
     let mut terminal = PtySession::spawn(command, 40, 120)?;
     terminal.capture_raw();
-    let result = dialogue(&mut terminal);
+    let projects = guard.home_dir().join(".qoder/projects");
+    let result = dialogue(&mut terminal, &projects);
     if result.is_err() {
         let raw = terminal.raw();
         eprintln!(
@@ -58,12 +61,69 @@ pub(crate) fn run(workdir: Option<PathBuf>, qoder_bin: &str) -> Result<(), Strin
     let stats = server.shutdown()?;
     println!("L3_MOCK_STATS: {stats:?}");
     result?;
-    if stats.inference_requests != 2 || !stats.errors.is_empty() {
-        return Err("expected exactly two verified interactive model requests".into());
+    if stats.token_exchange_requests != 1
+        || stats.userinfo_requests != 1
+        || stats.model_list_requests == 0
+        || stats.inference_requests != 2
+        || !stats.errors.is_empty()
+    {
+        return Err(format!(
+            "expected one auth exchange, one userinfo, model catalog, and exactly two verified \
+             interactive model requests; got {stats:?}"
+        ));
     }
-    verify_session(&guard.home_dir().join(".qoder/projects"))?;
+    verify_session(&projects)?;
     println!("L3_SESSION: one session contains both user/assistant turns in order");
     Ok(())
+}
+
+fn message_content_matches(content: &Value, text: &str) -> bool {
+    content == text
+        || content
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|part| part["text"] == text))
+}
+
+/// Qoder appends the assistant record asynchronously after rendering the reply.
+/// Poll complete JSONL lines before sending `/exit` so the final turn is flushed
+/// even when the guest runs slowly under TCG.
+fn transcript_has_all_replies(projects: &Path) -> bool {
+    let Ok(projects) = fs::read_dir(projects) else {
+        return false;
+    };
+    for project in projects.flatten() {
+        let Ok(entries) = fs::read_dir(project.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut found = [false; REPLIES.len()];
+            for line in text.lines() {
+                let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let message = &entry["message"];
+                if message["role"] != "assistant" {
+                    continue;
+                }
+                for (index, reply) in REPLIES.iter().enumerate() {
+                    if message_content_matches(&message["content"], reply) {
+                        found[index] = true;
+                    }
+                }
+            }
+            if found.into_iter().all(|seen| seen) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn verify_session(projects: &Path) -> Result<(), String> {
@@ -96,12 +156,7 @@ fn verify_session(projects: &Path) -> Result<(), String> {
                 let entry = entry.map_err(|e| format!("parse Qoder transcript: {e}"))?;
                 let message = &entry["message"];
                 let content = &message["content"];
-                if message["role"] == role
-                    && (content == text
-                        || content
-                            .as_array()
-                            .is_some_and(|parts| parts.iter().any(|part| part["text"] == text)))
-                {
+                if message["role"] == role && message_content_matches(content, text) {
                     found = true;
                     break;
                 }
@@ -114,7 +169,7 @@ fn verify_session(projects: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn dialogue(terminal: &mut PtySession) -> Result<(), String> {
+fn dialogue(terminal: &mut PtySession, projects: &Path) -> Result<(), String> {
     terminal.wait_until("trust prompt for the generated workspace", WAIT, |out| {
         out.contains("1. Trust folder")
     })?;
@@ -131,6 +186,10 @@ fn dialogue(terminal: &mut PtySession) -> Result<(), String> {
         terminal.write_all(format!("{prompt}\r").as_bytes())?;
         terminal.wait_until(reply, WAIT, |out| out.contains(reply))?;
         println!("L3 rendered: {reply}");
+    }
+    let deadline = Instant::now() + WAIT;
+    while !transcript_has_all_replies(projects) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
     }
     terminal.write_all(b"/exit\r")?;
     let status = terminal.wait_exit(WAIT)?;

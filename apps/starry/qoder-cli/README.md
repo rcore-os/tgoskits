@@ -104,7 +104,8 @@ cargo xtask starry app qemu -t qoder-cli --arch x86_64 \
 
 验收检查清屏、光标隐藏与恢复、ANSI 真彩色序列，以及两轮输入各自的回复。
 同一 JSONL 会话必须按顺序保存两轮用户和助手消息。mock 分别统计两次会话模型
-请求，独立处理轻量标题请求。会话内容通过本地 JSONL 核验。最后使用 `/exit`，
-Qoder 正常退出后打印 `STARRY_QODER_L3_PASSED`。本场景的 Qoder 1.2.1 使用主屏
+请求，独立处理轻量标题请求。会话内容通过本地 JSONL 核验。runner 会等到两轮
+助手回复都写入 JSONL 后再发送 `/exit`，避免慢速 TCG 下退出抢先于落盘；Qoder
+正常退出后打印 `STARRY_QODER_L3_PASSED`。本场景的 Qoder 1.2.1 使用主屏
 绘制，日志将报告 `alternate_screen=false`。如果应用发出备用屏切换序列，runner
 也检查它是否恢复主屏。
