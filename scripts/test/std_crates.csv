@@ -35,6 +35,7 @@ virtio-gpu
 ax-log
 axfs-backends
 rsext4
+starry-fatfs
 rd-net
 ax-config
 sdmmc-host
