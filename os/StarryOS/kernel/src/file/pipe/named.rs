@@ -77,7 +77,9 @@ impl Pipe {
                 if access == PipeAccess::Write && flags & O_NONBLOCK != 0 {
                     return Err(StarryError::NoSuchDeviceOrAddress);
                 }
-                let shared = Arc::new(Shared::new(PipeState::empty(), None));
+                // fifo_open() reports ENOMEM for a new FIFO's pipe state.
+                let state = PipeState::try_empty().map_err(|_| StarryError::NoMemory)?;
+                let shared = Arc::new(Shared::new(state, None));
                 registry.channels.insert(key, Arc::downgrade(&shared));
                 shared
             }
