@@ -61,6 +61,8 @@ pub mod mmio;
 ))]
 mod registration;
 #[cfg(all(target_arch = "riscv32", feature = "net"))]
+pub mod s31_audio;
+#[cfg(all(target_arch = "riscv32", feature = "net"))]
 pub mod s31_dma;
 #[cfg(any(
     feature = "aic8800-wifi",

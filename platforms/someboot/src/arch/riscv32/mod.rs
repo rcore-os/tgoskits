@@ -45,14 +45,17 @@ const _: () = assert!(addrspace::IO_VADDR_BASE == 0x6000_0000);
 /// `__io` 别名映射进启动页表，somehal 的 CLIC/矩阵代码直接按别名访问。
 const BOARD_MMIO: &[Range<usize>] = &[
     0x10a0_0000..0x10a2_0000, // S-mode CLIC（每中断寄存器在 +0x1000）
+    0x2034_3000..0x2034_4000, // AHB GDMA
     0x2035_0000..0x2035_4000, // EMAC MAC + MDIO
     0x2035_9000..0x2035_a000, // EMAC 时钟/复位
+    0x2038_7000..0x2038_8000, // I2S0
     0x2038_a000..0x2038_b000, // UART0
     0x2058_2000..0x2058_4000, // IO MUX + GPIO
     0x2058_5000..0x2058_6000, // 中断矩阵（两个 hart 各 0x800）
     0x2058_6000..0x2058_7000, // HP_SYS 核间门铃
     0x2058_7000..0x2058_8000, // HP_SYS CLKRST
     0x2058_8000..0x2058_9000, // CNNT pad 选择
+    0x2058_9000..0x2058_a000, // I2S0 MCLK pad gate
     0x2070_1000..0x2070_2000, // LP_AONCLKRST
     0x2f04_0000..0x2f04_e000, // 内部 SRAM DMA 池
 ];

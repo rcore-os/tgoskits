@@ -26,7 +26,9 @@ use crate::{
 };
 
 const NESTED_FUTEX_BUCKET_LOCK_SUBCLASS: u32 = 1;
-const FUTEX_BUCKET_COUNT: usize = 64;
+// Each address space owns one table. Keep its allocation below a page on RV32.
+// Keys are still compared in full inside each bucket.
+const FUTEX_BUCKET_COUNT: usize = if cfg!(target_arch = "riscv32") { 8 } else { 64 };
 /// Counts selected wait generations independently of coalesced scheduler wakes.
 /// Linux futex_wake counts unqueued futex_q records even when wake_q_add_safe
 /// finds the task already queued by another wake owner.

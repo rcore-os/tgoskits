@@ -35,6 +35,8 @@ pub(super) mod pwm;
 #[cfg(feature = "rga")]
 pub(crate) mod rga;
 mod rtc;
+#[cfg(target_arch = "riscv32")]
+mod s31pcm;
 #[cfg(feature = "sg2002")]
 pub mod tpu;
 pub mod tty;
@@ -691,6 +693,17 @@ fn builder(
             SpecialNodeKind::CharacterDevice,
             DeviceId::new(1, 11),
             Arc::new(kmsg::Kmsg),
+        )
+        .into_ops(),
+    );
+    #[cfg(target_arch = "riscv32")]
+    root.add(
+        "s31pcm",
+        DeviceNode::new(
+            fs.clone(),
+            SpecialNodeKind::CharacterDevice,
+            DeviceId::new(250, 31),
+            Arc::new(s31pcm::Audio),
         )
         .into_ops(),
     );
