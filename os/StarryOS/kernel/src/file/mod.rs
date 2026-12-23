@@ -1404,8 +1404,8 @@ mod tests {
 
     use super::*;
     use crate::task::{
-        PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Tid, UserThreadOptions,
-        new_test_process_data, prepare_user_thread,
+        PidReservation, PidReservationKind, ROOT_PID_NS, UserThreadOptions, new_test_user_thread,
+        prepare_user_thread,
     };
 
     #[axtest::axtest]
@@ -1571,17 +1571,10 @@ mod tests {
 
     /// Runs `body` in a real task that owns a fresh private file table.
     fn run_with_file_table(name: &str, body: impl FnOnce() + Send + 'static) {
-        let reservation = PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader)
-            .expect("reserve PID for file-table test task");
-        let identity = reservation.identity();
-        let tid = identity.acquire_role::<Tid>().expect("acquire test TID");
-        let tgid = identity.acquire_role::<Tgid>().expect("acquire test TGID");
-        let process = new_test_process_data(identity.clone(), tgid);
         let mut scope = scope_local::Scope::new();
         *FD_TABLE.scope_mut(&mut scope) =
             Some(FileTableScope::try_new().expect("allocate fd table for test task"));
-        let thread = Thread::new(identity, tid, process, None, Default::default(), scope)
-            .expect("build file-table test thread");
+        let (reservation, thread) = new_test_user_thread(scope);
         let options = UserThreadOptions::new(name).expect("prepare file-table test task name");
         let task = prepare_user_thread(body, thread, options)
             .expect("prepare file-table test task")

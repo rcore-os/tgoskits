@@ -775,34 +775,17 @@ mod axtests {
     use alloc::sync::Arc;
 
     use super::CloneTransaction;
-    use crate::task::{PidReservation, PidReservationKind, Tgid, Tid};
+    use crate::task::{
+        PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Tid, new_test_user_thread,
+    };
 
     #[axtest::axtest]
     fn clone_publication_refreshes_security_after_preparation() {
-        use crate::task::{ROOT_PID_NS, Thread};
-        let make_thread = || {
-            let reservation =
-                PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
-            let identity = reservation.identity();
-            let tid = identity.acquire_role::<Tid>().unwrap();
-            let tgid = identity.acquire_role::<Tgid>().unwrap();
-            let process = crate::task::new_test_process_data(identity.clone(), tgid);
-            let thread = Thread::new(
-                identity,
-                tid,
-                process,
-                None,
-                Default::default(),
-                scope_local::Scope::new(),
-            )
-            .unwrap();
-            (reservation, thread)
-        };
         // The synthetic parent must not be global init, which rejects SIGKILL.
         let _init_reservation =
             PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
-        let (_parent_reservation, parent) = make_thread();
-        let (_child_reservation, child) = make_thread();
+        let (_parent_reservation, parent) = new_test_user_thread(scope_local::Scope::new());
+        let (_child_reservation, child) = new_test_user_thread(scope_local::Scope::new());
         child.set_seccomp_state(parent.seccomp_state());
         // A completed TSYNC may update the parent while clone is preparing
         // private execution resources and the child is absent from its scan.
@@ -861,18 +844,8 @@ mod axtests {
                 FD_TABLE, FileDescriptor, FileLike, FileTableScope, Pipe, prepare_child_file_table,
                 prepare_private_file_table,
             },
-            task::{
-                PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Thread, Tid,
-                UserThreadOptions, current_user_task, new_test_process_data, prepare_user_thread,
-            },
+            task::{UserThreadOptions, current_user_task, prepare_user_thread},
         };
-
-        let parent_reservation =
-            PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
-        let parent_identity = parent_reservation.identity();
-        let parent_tid = parent_identity.acquire_role::<Tid>().unwrap();
-        let parent_tgid = parent_identity.acquire_role::<Tgid>().unwrap();
-        let parent_process = new_test_process_data(parent_identity.clone(), parent_tgid);
 
         let parent_files = FileTableScope::try_new().unwrap();
         let parent_table = parent_files.table();
@@ -890,35 +863,11 @@ mod axtests {
         );
         let mut parent_scope = scope_local::Scope::new();
         *FD_TABLE.scope_mut(&mut parent_scope) = Some(parent_files);
-        let parent_thread = Thread::new(
-            parent_identity,
-            parent_tid,
-            parent_process,
-            None,
-            Default::default(),
-            parent_scope,
-        )
-        .unwrap();
-
+        let (parent_reservation, parent_thread) = new_test_user_thread(parent_scope);
         let parent_task = prepare_user_thread(
             move || {
                 let parent = current_user_task();
-                let child_reservation =
-                    PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader)
-                        .unwrap();
-                let child_identity = child_reservation.identity();
-                let child_tid = child_identity.acquire_role::<Tid>().unwrap();
-                let child_tgid = child_identity.acquire_role::<Tgid>().unwrap();
-                let child_process = new_test_process_data(child_identity.clone(), child_tgid);
-                let child = Thread::new(
-                    child_identity,
-                    child_tid,
-                    child_process,
-                    None,
-                    Default::default(),
-                    scope_local::Scope::new(),
-                )
-                .unwrap();
+                let (child_reservation, child) = new_test_user_thread(scope_local::Scope::new());
                 let staged = prepare_user_thread(
                     || panic!("a failed clone must never activate its staged child"),
                     child,
@@ -975,22 +924,8 @@ mod axtests {
                 // detach first without closing the parent's descriptor; the
                 // final owner then closes it and the writer observes EPIPE.
                 drop(descriptor);
-                let sibling_reservation =
-                    PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader)
-                        .unwrap();
-                let sibling_identity = sibling_reservation.identity();
-                let sibling_tid = sibling_identity.acquire_role::<Tid>().unwrap();
-                let sibling_tgid = sibling_identity.acquire_role::<Tgid>().unwrap();
-                let sibling_process = new_test_process_data(sibling_identity.clone(), sibling_tgid);
-                let sibling = Thread::new(
-                    sibling_identity,
-                    sibling_tid,
-                    sibling_process,
-                    None,
-                    Default::default(),
-                    scope_local::Scope::new(),
-                )
-                .unwrap();
+                let (sibling_reservation, sibling) =
+                    new_test_user_thread(scope_local::Scope::new());
                 let sibling_table = parent_table.clone();
                 let sibling_write_end = write_end.clone();
                 let staged_sibling = prepare_user_thread(

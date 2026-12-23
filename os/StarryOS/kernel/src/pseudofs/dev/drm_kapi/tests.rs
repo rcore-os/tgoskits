@@ -22,10 +22,7 @@ use crate::{
         close_file_like,
         epoll::{Epoll, EpollEvent, EpollFlags},
     },
-    task::{
-        PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Thread, Tid, UserThreadOptions,
-        prepare_user_thread,
-    },
+    task::{PidReservation, UserThreadOptions, new_test_user_thread, prepare_user_thread},
 };
 
 fn init_services() {
@@ -40,16 +37,7 @@ fn spawn_user(
     scope: scope_local::Scope,
     entry: impl FnOnce() + Send + 'static,
 ) -> (UserTaskRef, PidReservation) {
-    let reservation =
-        PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
-    let identity = reservation.identity();
-    let tid = identity.acquire_role::<Tid>().unwrap();
-    let process = crate::task::new_test_process_data(
-        identity.clone(),
-        identity.acquire_role::<Tgid>().unwrap(),
-    );
-    crate::mm::copy_from_kernel(&mut process.pin_aspace().unwrap().lock()).unwrap();
-    let thread = Thread::new(identity, tid, process, None, Default::default(), scope).unwrap();
+    let (reservation, thread) = new_test_user_thread(scope);
     let task = prepare_user_thread(
         entry,
         thread,
