@@ -270,8 +270,11 @@ impl Fixture {
     ) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            self.flush_console()?;
+            // A guest can print its final marker and power off between polls.
+            // Observe the VM state first so a terminal snapshot is always
+            // checked against output drained after that observation.
             let snapshot = self.vm.snapshot();
+            self.flush_console()?;
             ensure!(
                 snapshot.last_failure.is_none(),
                 "VM failed: {:?}",
