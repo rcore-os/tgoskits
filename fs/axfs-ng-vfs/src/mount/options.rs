@@ -50,6 +50,12 @@ impl MountOptions {
     const ATIME_NEVER: u8 = 1 << 6;
     const ATIME_STRICT: u8 = 1 << 7;
 
+    pub(super) fn for_filesystem(fs: &crate::Filesystem) -> Self {
+        let mut options = Self::default();
+        options.flags.set(MountFlags::READ_ONLY, fs.is_readonly());
+        options
+    }
+
     pub(super) fn encode(self) -> u8 {
         let atime = match self.atime {
             AtimePolicy::Relative => 0,

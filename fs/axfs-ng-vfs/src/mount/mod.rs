@@ -572,9 +572,7 @@ impl Mountpoint {
     /// Creates a root mountpoint with an explicitly selected filesystem
     /// device number.
     pub fn new_root_with_device_source(fs: &Filesystem, device: u64, source: &str) -> Arc<Self> {
-        let mut options = MountOptions::default();
-        options.flags.set(MountFlags::READ_ONLY, fs.is_readonly());
-        Self::new_with_device_source(fs, device, source, options)
+        Self::new_with_device_source(fs, device, source, MountOptions::for_filesystem(fs))
     }
 
     fn bind(
@@ -583,13 +581,9 @@ impl Mountpoint {
         recursive: bool,
         topology: &mut TopologyUpdate<'_>,
     ) -> Arc<Self> {
-        let result = Self::new_with_root_and_source(
+        let result = source.mountpoint.copy_with_root(
             source.entry.clone(),
             anchor,
-            source.mountpoint.device(),
-            source.mountpoint.source.clone(),
-            source.mountpoint.filesystem_state.clone(),
-            source.mountpoint._filesystem_lease.clone(),
             MountAccess::new(source.mountpoint.mount_options()),
         );
         *result.mount_locks.lock() = source.mountpoint().mount_locks() - MountLocks::ATTACHMENT;
@@ -609,7 +603,6 @@ impl Mountpoint {
         topology.keep_mount(source.mountpoint());
         let mut frontier = vec![source.mountpoint.clone()];
         while let Some(parent) = frontier.pop() {
-            topology.keep_mount(&parent);
             for child in parent.children() {
                 topology.keep_mount(&child);
                 if Arc::ptr_eq(&parent, source.mountpoint())
@@ -634,14 +627,11 @@ impl Mountpoint {
         }
         Ok(())
     }
+
     fn clone_shallow(source: &Arc<Self>, anchor: Option<Arc<MountAnchor>>) -> Arc<Self> {
-        let result = Self::new_with_root_and_source(
+        let result = source.copy_with_root(
             source.root.clone(),
             anchor,
-            source.device(),
-            source.source.clone(),
-            source.filesystem_state.clone(),
-            source._filesystem_lease.clone(),
             MountAccess::new(source.mount_options()),
         );
         *result.mount_locks.lock() = source.mount_locks();
@@ -653,6 +643,25 @@ impl Mountpoint {
             .expired
             .store(source.expired.load(Ordering::Acquire), Ordering::Release);
         result
+    }
+
+    // Copies always retain the same device and backend lease. Namespace copies
+    // snapshot access flags, while private backing paths share live access.
+    fn copy_with_root(
+        self: &Arc<Self>,
+        root: DirEntry,
+        anchor: Option<Arc<MountAnchor>>,
+        access: Arc<MountAccess>,
+    ) -> Arc<Self> {
+        Self::new_with_root_and_source(
+            root,
+            anchor,
+            self.device(),
+            self.source.clone(),
+            self.filesystem_state.clone(),
+            self._filesystem_lease.clone(),
+            access,
+        )
     }
 
     fn clone_children_from(
@@ -957,13 +966,17 @@ impl Mountpoint {
     }
 
     fn check_mount_options_locked(&self, requested: MountOptions) -> VfsResult<()> {
-        let locks = self.mount_locks();
-        if locks.bits() & MountFlags::all().bits() & !requested.flags.bits() != 0
-            || locks.contains(MountLocks::ATIME) && requested.atime != self.mount_options().atime
-        {
+        if !self.permits_options(self.mount_locks(), requested) {
             return Err(VfsError::OperationNotPermitted);
         }
         Ok(())
+    }
+
+    fn permits_options(&self, locks: MountLocks, requested: MountOptions) -> bool {
+        requested
+            .flags
+            .contains(MountFlags::from_bits_truncate(locks.bits()))
+            && (!locks.contains(MountLocks::ATIME) || requested.atime == self.mount_options().atime)
     }
 
     /// Freezes inherited restrictions while preserving the copied root edge.
@@ -1161,15 +1174,7 @@ impl Location {
     fn private_backing_mount(&self, siblings: &[&Self]) -> VfsResult<Arc<Mountpoint>> {
         let source = self.mountpoint();
         // Resource callbacks run before taking topology exclusion.
-        let private = Mountpoint::new_with_root_and_source(
-            source.root.clone(),
-            None,
-            source.device(),
-            source.source.clone(),
-            source.filesystem_state.clone(),
-            source._filesystem_lease.clone(),
-            source.access.clone(),
-        );
+        let private = source.copy_with_root(source.root.clone(), None, source.access.clone());
         let mut topology = TopologyUpdate::new(source.domain());
         if source.is_unbindable() {
             return Err(VfsError::InvalidInput);
@@ -1613,9 +1618,7 @@ impl Location {
 
     /// Mounts a filesystem with the source name exposed through mount metadata.
     pub fn mount_with_source(&self, fs: &Filesystem, source: &str) -> VfsResult<Arc<Mountpoint>> {
-        let mut options = MountOptions::default();
-        options.flags.set(MountFlags::READ_ONLY, fs.is_readonly());
-        self.mount_with_options(fs, source, options)
+        self.mount_with_device_source(fs, fs.anonymous_device(), source)
     }
 
     /// Publishes a mount and its options together, including propagated copies.
@@ -1636,9 +1639,7 @@ impl Location {
         device: u64,
         source: &str,
     ) -> VfsResult<Arc<Mountpoint>> {
-        let mut options = MountOptions::default();
-        options.flags.set(MountFlags::READ_ONLY, fs.is_readonly());
-        self.mount_with_device_options(fs, device, source, options, None)
+        self.mount_with_device_options(fs, device, source, MountOptions::for_filesystem(fs), None)
     }
 
     /// Publishes a mount only while the target belongs to this namespace.
@@ -1649,14 +1650,9 @@ impl Location {
         source: &str,
         options: MountOptions,
     ) -> VfsResult<Arc<Mountpoint>> {
-        self.mount_with_device_options(
-            fs,
-            fs.mount_state.anonymous_device,
-            source,
-            options,
-            Some(namespace),
-        )
+        self.mount_with_device_options(fs, fs.anonymous_device(), source, options, Some(namespace))
     }
+
     fn mount_with_device_options(
         &self,
         fs: &Filesystem,

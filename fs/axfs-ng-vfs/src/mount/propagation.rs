@@ -2,10 +2,109 @@ use hashbrown::HashSet;
 
 use super::{admission::CoverIntent, *};
 
+impl Mountpoint {
+    pub(super) fn mount_fresh(
+        target: &Location,
+        namespace: Option<&MountNamespace>,
+        prepare_backend: impl FnOnce() -> Arc<Self>,
+    ) -> VfsResult<Arc<Self>> {
+        let domain = target.mountpoint().domain();
+        target.check_is_dir()?;
+        let reservation = MountReservation::prepare(target)?;
+        let mount = prepare_backend();
+        if !reservation.destinations.is_empty() && !mount.root.is_dir() {
+            return Err(VfsError::NotADirectory);
+        }
+        let current_route;
+        let mut topology = TopologyUpdate::publication(domain);
+        current_route = PropagationSnapshot::capture_locked(target, &mut topology)?;
+        if !PropagationSnapshot::same_route(reservation.snapshot.as_ref(), current_route.as_ref())
+            || !reservation.sites().all(AttachmentSite::still_vacant_locked)
+        {
+            return Err(VfsError::ResourceBusy);
+        }
+        mount.admit_publication(target, namespace, &reservation.destinations, &mut topology)?;
+        mount.publish_sites_locked(
+            &reservation.source,
+            &reservation.destinations,
+            &mut topology,
+        );
+        drop(topology);
+        Ok(mount)
+    }
+}
+
+// Release the intent before dropping the anchors, pins and route owners.
+struct MountReservation {
+    _intent: CoverIntent,
+    destinations: Vec<AttachmentSite>,
+    source: AttachmentSite,
+    _targets: Option<PropagationTargets>,
+    snapshot: Option<PropagationSnapshot>,
+}
+
 struct AttachmentSite {
     parent: Arc<Mountpoint>,
     anchor: Arc<MountAnchor>,
     containing: Option<(Option<Arc<Mountpoint>>, Arc<MountAnchor>)>,
+}
+
+impl MountReservation {
+    fn prepare(target: &Location) -> VfsResult<Self> {
+        let domain = target.mountpoint().domain();
+        let snapshot;
+        {
+            let mut topology = TopologyUpdate::new(domain);
+            topology.pin_lineage(target.mountpoint());
+            // Fail before lookup or backend preparation when the source
+            // slot is reserved by another attachment.
+            AttachmentSite::capture_locked(target, &mut topology)?;
+            snapshot = PropagationSnapshot::capture_locked(target, &mut topology)?;
+        }
+        let resolved = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.resolve(target, true))
+            .transpose();
+        let targets;
+        let source;
+        let destinations;
+        let intent;
+        {
+            let mut topology = TopologyUpdate::new(domain);
+            topology.pin_lineage(target.mountpoint());
+            if snapshot
+                .as_ref()
+                .is_some_and(|snapshot| domain.topology_version() != snapshot.version)
+            {
+                return Err(VfsError::ResourceBusy);
+            }
+            targets = resolved?;
+            source = AttachmentSite::capture_locked(target, &mut topology)?;
+            destinations = Mountpoint::capture_destinations_locked(
+                targets
+                    .as_ref()
+                    .map_or(&[], |targets| &targets.destinations),
+                &mut topology,
+            )?;
+            intent = CoverIntent::register_locked(
+                core::iter::once(&source)
+                    .chain(&destinations)
+                    .map(|site| (&site.parent, site.anchor.as_ref())),
+            )?;
+        }
+
+        Ok(Self {
+            _intent: intent,
+            destinations,
+            source,
+            _targets: targets,
+            snapshot,
+        })
+    }
+
+    fn sites(&self) -> impl Iterator<Item = &AttachmentSite> {
+        core::iter::once(&self.source).chain(&self.destinations)
+    }
 }
 
 impl AttachmentSite {
@@ -520,74 +619,6 @@ impl Mountpoint {
         Ok(())
     }
 
-    pub(super) fn mount_fresh(
-        target: &Location,
-        namespace: Option<&MountNamespace>,
-        prepare_backend: impl FnOnce() -> Arc<Self>,
-    ) -> VfsResult<Arc<Self>> {
-        let domain = target.mountpoint().domain();
-        target.check_is_dir()?;
-        let snapshot;
-        {
-            let mut topology = TopologyUpdate::new(domain);
-            topology.pin_lineage(target.mountpoint());
-            // Fail before lookup or backend preparation when the source
-            // slot is reserved by another attachment.
-            AttachmentSite::capture_locked(target, &mut topology)?;
-            snapshot = PropagationSnapshot::capture_locked(target, &mut topology)?;
-        }
-        let targets = snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.resolve(target, true));
-        let source;
-        let destinations;
-        let _intent;
-        {
-            let mut topology = TopologyUpdate::new(domain);
-            topology.pin_lineage(target.mountpoint());
-            if snapshot
-                .as_ref()
-                .is_some_and(|snapshot| domain.topology_version() != snapshot.version)
-            {
-                return Err(VfsError::ResourceBusy);
-            }
-            let targets = targets
-                .as_ref()
-                .map(Result::as_ref)
-                .transpose()
-                .map_err(|&error| error)?;
-            source = AttachmentSite::capture_locked(target, &mut topology)?;
-            destinations = Self::capture_destinations_locked(
-                targets.map_or(&[], |targets| &targets.destinations),
-                &mut topology,
-            )?;
-            _intent = CoverIntent::register_locked(
-                core::iter::once(&source)
-                    .chain(&destinations)
-                    .map(|site| (&site.parent, site.anchor.as_ref())),
-            )?;
-        }
-
-        let mount = prepare_backend();
-        if !destinations.is_empty() && !mount.root.is_dir() {
-            return Err(VfsError::NotADirectory);
-        }
-        let current_route;
-        let mut topology = TopologyUpdate::publication(domain);
-        current_route = PropagationSnapshot::capture_locked(target, &mut topology)?;
-        if !PropagationSnapshot::same_route(snapshot.as_ref(), current_route.as_ref())
-            || !core::iter::once(&source)
-                .chain(&destinations)
-                .all(AttachmentSite::still_vacant_locked)
-        {
-            return Err(VfsError::ResourceBusy);
-        }
-        mount.admit_publication(target, namespace, &destinations, &mut topology)?;
-        mount.publish_sites_locked(&source, &destinations, &mut topology);
-        drop(topology);
-        Ok(mount)
-    }
-
     pub(super) fn attach_child(
         self: &Arc<Self>,
         target: &Location,
@@ -715,9 +746,10 @@ impl Mountpoint {
             .lock()
             .insert(source.anchor.key().clone(), self.clone());
         topology.changed_at(&source.parent);
-        self.publish_child_propagation(destinations, topology);
+        self.publish_child_propagation(&source.parent, destinations, topology);
         self.domain().topology_changed();
     }
+
     fn propagation_depth(&self, topology: &mut TopologyUpdate<'_>) -> usize {
         let mut visited = HashSet::new();
         let mut current = self.master_locked(topology);
@@ -733,20 +765,15 @@ impl Mountpoint {
     /// Publishes the validated copies while the topology lock is still held.
     fn publish_child_propagation(
         self: &Arc<Self>,
+        source_parent: &Arc<Self>,
         destinations: &[AttachmentSite],
         topology: &mut TopologyUpdate<'_>,
     ) {
-        let child = self;
-        let source_parent = child
-            .location_locked(topology)
-            .expect("a published child has a parent")
-            .mountpoint()
-            .clone();
         if !source_parent.is_shared() {
             return;
         }
         // Even a singleton shared parent makes the newly attached tree shared.
-        child.change_propagation_locked(MountPropagation::Shared, true, topology);
+        self.change_propagation_locked(MountPropagation::Shared, true, topology);
         if destinations.is_empty() {
             return;
         }
@@ -755,44 +782,10 @@ impl Mountpoint {
         let mut destinations: Vec<_> = destinations.iter().collect();
         destinations.sort_by_key(|site| site.parent.propagation_depth(topology));
         let source_owner = source_parent.owner_scope_locked(topology);
-        let mut copies = vec![(source_parent, child.clone())];
+        let mut copies = vec![(source_parent.clone(), self.clone())];
         for site in destinations {
             let parent = &site.parent;
-            let peer_copy = if parent.is_shared() {
-                copies
-                    .iter()
-                    .find(|(existing, _)| {
-                        existing.is_shared() && existing.peer_group_id() == parent.peer_group_id()
-                    })
-                    .map(|(_, copy)| copy.clone())
-            } else {
-                None
-            };
-            let (source, mode) = if let Some(peer) = peer_copy {
-                (peer, MountNamespaceCloneMode::Preserve)
-            } else {
-                let mut upstream = parent.master_locked(topology);
-                let mut found = None;
-                while let Some(master) = upstream {
-                    found = copies
-                        .iter()
-                        .find(|(existing, _)| {
-                            Arc::ptr_eq(existing, &master)
-                                || master.is_shared()
-                                    && existing.is_shared()
-                                    && existing.peer_group_id() == master.peer_group_id()
-                        })
-                        .map(|(_, copy)| copy.clone());
-                    if found.is_some() {
-                        break;
-                    }
-                    upstream = master.master_locked(topology);
-                }
-                (
-                    found.unwrap_or_else(|| child.clone()),
-                    MountNamespaceCloneMode::SlaveAndLock,
-                )
-            };
+            let (source, mode) = parent.propagation_source(self, &copies, topology);
             let propagated = Self::clone_shallow(&source, Some(site.anchor.clone()));
             topology.keep_mount(&propagated);
             let mut cloned = vec![(source.clone(), propagated.clone())];
@@ -817,6 +810,33 @@ impl Mountpoint {
             topology.changed_at(parent);
             copies.push((parent.clone(), propagated));
         }
+    }
+
+    fn propagation_source(
+        self: &Arc<Self>,
+        original: &Arc<Self>,
+        copies: &MountCopies,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> (Arc<Self>, MountNamespaceCloneMode) {
+        if let Some((_, peer)) = copies.iter().find(|(parent, _)| self.shares_group(parent)) {
+            return (peer.clone(), MountNamespaceCloneMode::Preserve);
+        }
+
+        let mut upstream = self.master_locked(topology);
+        while let Some(master) = upstream {
+            if let Some((_, copy)) = copies
+                .iter()
+                .find(|(parent, _)| Arc::ptr_eq(parent, &master) || master.shares_group(parent))
+            {
+                return (copy.clone(), MountNamespaceCloneMode::SlaveAndLock);
+            }
+            upstream = master.master_locked(topology);
+        }
+        (original.clone(), MountNamespaceCloneMode::SlaveAndLock)
+    }
+
+    fn shares_group(&self, other: &Self) -> bool {
+        self.is_shared() && other.is_shared() && self.peer_group_id() == other.peer_group_id()
     }
 
     pub(super) fn propagation_targets(
