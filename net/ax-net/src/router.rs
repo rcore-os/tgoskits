@@ -448,16 +448,7 @@ impl RouteTable {
         dst: &IpAddress,
         mut is_usable: impl FnMut(InterfaceId) -> bool,
     ) -> Option<RouteDecision> {
-        self.rules
-            .iter()
-            .find(|rule| rule.filter.contains_addr(dst) && is_usable(rule.interface_id))
-            .map(|rule| RouteDecision {
-                dev: rule.dev,
-                interface_id: rule.interface_id,
-                source: rule.src,
-                next_hop: rule.via.unwrap_or(*dst),
-                metric: rule.metric,
-            })
+        self.select_rule(dst, |rule| is_usable(rule.interface_id))
     }
 
     /// Selects the best route to `dst` that preserves an already chosen source.
@@ -467,21 +458,30 @@ impl RouteTable {
         dst: &IpAddress,
         source: &IpAddress,
     ) -> Option<RouteDecision> {
-        self.rules
+        let mut route = self.select_rule(dst, |rule| {
+            &rule.src == source
+                || (rule.interface_id == InterfaceId::LOOPBACK && rule.filter.contains_addr(source))
+        })?;
+        route.source = *source;
+        Some(route)
+    }
+
+    fn select_rule(
+        &self,
+        dst: &IpAddress,
+        mut accepts: impl FnMut(&Rule) -> bool,
+    ) -> Option<RouteDecision> {
+        let rule = self
+            .rules
             .iter()
-            .find(|rule| {
-                rule.filter.contains_addr(dst)
-                    && (&rule.src == source
-                        || (rule.interface_id == InterfaceId::LOOPBACK
-                            && rule.filter.contains_addr(source)))
-            })
-            .map(|rule| RouteDecision {
-                dev: rule.dev,
-                interface_id: rule.interface_id,
-                source: *source,
-                next_hop: rule.via.unwrap_or(*dst),
-                metric: rule.metric,
-            })
+            .find(|rule| rule.filter.contains_addr(dst) && accepts(rule))?;
+        Some(RouteDecision {
+            dev: rule.dev,
+            interface_id: rule.interface_id,
+            source: rule.src,
+            next_hop: rule.via.unwrap_or(*dst),
+            metric: rule.metric,
+        })
     }
 
     /// Returns public snapshots of IPv4 default routes.

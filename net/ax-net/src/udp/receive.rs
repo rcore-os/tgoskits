@@ -25,7 +25,7 @@ use smoltcp::{
 };
 
 use crate::{
-    InterfaceId, ReadinessVersion,
+    InterfaceId, NetError, NetResult, ReadinessVersion, RecvFlags,
     consts::UDP_RX_BUF_LEN,
     defer_poll_wake,
     general::GeneralOptions,
@@ -149,11 +149,19 @@ impl UdpReceiver {
         socket.register_recv_waker(&self.waker);
     }
 
-    pub(super) fn with_queue<R>(
+    pub(super) fn with_datagram<R>(
         &self,
-        f: impl FnOnce(&mut PacketBuffer<'static, ReceivedDatagram>) -> R,
-    ) -> R {
-        f(&mut self.queue.lock())
+        flags: RecvFlags,
+        consume: impl FnOnce(ReceivedDatagram, &[u8]) -> NetResult<R>,
+    ) -> NetResult<R> {
+        let mut queue = self.queue.lock();
+        let (meta, payload) = if flags.contains(RecvFlags::PEEK) {
+            queue.peek().map(|(meta, payload)| (*meta, payload))
+        } else {
+            queue.dequeue().map(|(meta, payload)| (meta, &*payload))
+        }
+        .map_err(|_| NetError::WouldBlock)?;
+        consume(meta, payload)
     }
 
     pub(super) fn can_recv(&self) -> bool {
