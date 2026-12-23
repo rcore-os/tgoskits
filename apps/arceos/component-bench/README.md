@@ -119,6 +119,11 @@ cargo test -p arceos-component-bench --no-default-features --lib
 cargo test --manifest-path apps/arceos/component-bench/module/Cargo.toml --locked --bins
 ```
 
+这两个宿主机命令由 `.github/ci/checks/benchmark-prepare.toml` 登记到 `benchmarks.yml` 的 Prepare job，
+随基准工作流的定时和手动入口执行，不加入主 CI 的独立矩阵行。`module/` 是独立 workspace，
+因此组件测试通过显式 `--manifest-path ... --locked --bins` 发现和执行，不在
+`scripts/test/std_crates.csv` 白名单中；宿主库测试使用上面的 `--no-default-features --lib`。
+
 ### 本地摘要与原始输出
 
 不加 `--raw` 时，脚本用 `mktemp` 将完整构建与串口输出保存到本次运行的唯一日志 `target/arceos-component-bench/board.<模式>.XXXXXXXX.log`，不会覆盖旧日志。终端按收到的顺序实时显示构建、板卡分配、U-Boot、内核、ArceOS 启动和诊断，只隐藏基准机器记录、成功标记和样本。判断时先剥掉 `[VM 1] `、`[test_output] ` 行前缀、行尾 CR 和首尾空白再分类；行内提到这些关键字的诊断照常显示。过滤不改变日志。

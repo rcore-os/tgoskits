@@ -65,7 +65,7 @@ arch = "x86_64"
 
 Starry 的性能应用通过 `cargo xtask starry app ...` 运行，使用单独的 `starry-app-qemu` 和 `starry-app-board` 注册。此时 `cases` 填写相对 `benchmarks/starry` 的用例目录（例如 `block-rw-bench`、`qemu/ltp-hackbench`），命中该目录的 PR 改动会路由到注册它的性能 check；这些 check 只由基准工作流的定时或手动入口运行，PR 上解析为仅静态检查。
 
-ArceOS 的板卡基准是 `apps/arceos` 下的实际应用，由应用自己的运行脚本执行，使用单独的 `arceos-app-board` 注册。此时 `cases` 填写相对 `apps/arceos` 的应用路径（例如 `component-bench`、`component-bench/board-orangepi-5-plus.toml`），既可以是目录也可以是单个配置或脚本文件，每条都必须已经存在。路由按最深命中路径决定：共享的应用目录选中所有声明它的基准 check，模式专属的板卡或构建配置只选中加载它的那一条 check；这些 check 同样只在基准工作流的定时或手动入口运行。
+ArceOS 的板卡基准是 `apps/arceos` 下的实际应用，由应用自己的运行脚本执行，使用单独的 `arceos-app-board` 注册。此时 `cases` 填写相对 `apps/arceos` 的应用路径（例如 `component-bench`、`component-bench/board-orangepi-5-plus.toml`），既可以是目录也可以是单个配置或脚本文件，每条都必须已经存在。路由按最深命中路径决定：共享的应用目录选中所有声明它的基准 check，模式专属的板卡或构建配置只选中加载它的那一条 check。命中 `apps/arceos/component-bench` 的 PR 改动会保留在 CI 影响面统计中并进入套件路由；这些 check 同样只在基准工作流的定时或手动入口运行。
 
 ### 1.3 增加检查
 

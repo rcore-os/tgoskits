@@ -304,6 +304,14 @@ command = "cargo xtask clippy --all"
         self.assertFalse(producer["performance_report"])
         self.assertEqual(producer["source"], str(ci_plan.BENCHMARK_PREPARE_MANIFEST.relative_to(ci_plan.WORKSPACE_ROOT)))
         self.assertTrue(producer["command"].startswith("cargo build -p tg-xtask"))
+        self.assertIn(
+            "cargo test -p arceos-component-bench --no-default-features --lib",
+            producer["command"],
+        )
+        self.assertIn(
+            "cargo test --manifest-path apps/arceos/component-bench/module/Cargo.toml --locked --bins",
+            producer["command"],
+        )
         for row in starry_rows:
             self.assertEqual(
                 row["xtask_bin_artifact_name"],
@@ -371,6 +379,36 @@ command = "cargo xtask clippy --all"
                         for mode in modes
                     ],
                 )
+
+    def test_component_benchmark_path_reaches_main_plan_impact(self) -> None:
+        path = "apps/arceos/component-bench/src/dynamic.rs"
+        impact = analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT,
+            [Path(path)],
+            {},
+        )
+        self.assertFalse(impact.full, impact.reason)
+        self.assertTrue(impact.exclusive)
+        self.assertEqual(impact.ignored_apps, ())
+        self.assertEqual(impact.test_suite_paths, (path,))
+
+        context = ci_plan.PlanContext(
+            repository="rcore-os/tgoskits",
+            repository_owner="rcore-os",
+            event_name="pull_request",
+            head_repository="rcore-os/tgoskits",
+            impact=impact,
+        )
+        plan = ci_plan.build_main_plan(context)
+        selected_ids = [
+            row["id"]
+            for row in plan["static_matrix"]["include"]
+            + main_test_rows(plan)
+        ]
+        summary = ci_plan.render_summary(impact, selected_ids, [])
+        self.assertIn(f"- Test suites: `{path}`", summary)
+        self.assertIn("- Ignored apps: none", summary)
+        self.assertTrue(plan["static_required"])
 
     def test_axvisor_nightly_preserves_runner_owner_restrictions(self):
         context = ci_plan.PlanContext(

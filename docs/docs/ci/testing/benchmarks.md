@@ -12,9 +12,11 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 性能 check 的唯一定义位置是共享清单 `.github/ci/checks/benchmarks.toml`。`load_catalog()` 在文件名识别为 `benchmarks.toml` 时自动为每个 check 设置 `nightly_only` 与 `performance_report`，因此单项不再重复声明这两个字段；`group` 仍由每个 check 覆盖，用来选择矩阵和报告前缀。
 
 非性能测量的 benchmark host 检查由 `benchmark-prepare.toml` 登记在已有 Prepare job。
-它在普通 `ubuntu-base` 上构建 tg-xtask，并验证 task-switch 数据转换和 block-rw-bench
-板卡包装器；不占据板卡 runner、不输出性能报告。prepare 失败仍使 Benchmark Result
-失败并阻止依赖该 artifact 的 Starry 性能行。
+它在普通 `ubuntu-base` 上构建 tg-xtask，验证 task-switch 数据转换和 block-rw-bench
+板卡包装器，并运行 `arceos-component-bench` 的装载器宿主机测试（`cargo test -p arceos-component-bench --no-default-features --lib`）
+与独立 `module/` 工作区的组件测试（`cargo test --manifest-path apps/arceos/component-bench/module/Cargo.toml --locked --bins`）；
+不占据板卡 runner、不输出性能报告。`module/` 不在 `scripts/test/std_crates.csv` 白名单中，由该显式 manifest 路径发现和执行。
+prepare 失败仍使 Benchmark Result 失败并阻止依赖该 artifact 的 Starry 性能行。
 
 ### 1.1 三条入口
 
@@ -56,7 +58,7 @@ ArceOS 矩阵中的两个 check 各自构建并运行一次 OrangePi 5 Plus 单�
 | `arceos-performance-component-load-orangepi-5-plus` | `apps/arceos/component-bench/run.sh board load --raw` | `build-aarch64-unknown-none-softfloat.toml` / `board-orangepi-5-plus.toml` |
 | `arceos-performance-component-call-orangepi-5-plus` | `apps/arceos/component-bench/run.sh board call --raw` | `call-build.toml` / `call-board.toml` |
 
-两套配置都在 `apps/arceos/component-bench/` 下，两条 check 以 `arceos-app-board` 注册各自的 `cases`；套件路由按最深路径匹配，各配置只对应所属 check，共享的 `run.sh` 对应两者。`call` 启用 `call-only` feature，不构建动态模块。它对同一 `u64` 操作比较内联、直接调用和组件接口调用，预热后执行 31 轮，每条路径每轮 100,000 次；对每轮批耗时配对求差、折算到单次调用，再取中位数。
+两套配置都在 `apps/arceos/component-bench/` 下，两条 check 以 `arceos-app-board` 注册各自的 `cases`；套件路由按最深路径匹配，各配置只对应所属 check，共享的 `run.sh` 对应两者。命中 `apps/arceos/component-bench` 的 PR 改动会保留在 CI 影响面统计中并进入套件路由；这些 check 只在基准工作流的定时或手动入口运行。`call` 启用 `call-only` feature，不构建动态模块。它对同一 `u64` 操作比较内联、直接调用和组件接口调用，预热后执行 31 轮，每条路径每轮 100,000 次；对每轮批耗时配对求差、折算到单次调用，再取中位数。
 
 动态加载基准使用 `ax-sched-rr`、`ax-timer-list`、`ax-memory-set`、`ax-io` 和 `ax-cpumask` 五个独立编译的 AArch64 ELF。每轮各加载一次，第 r 轮从第 `(r-1) mod 5` 个模块开始（第一轮按上述顺序，第二轮从 `ax-timer-list` 开始，第三轮从 `ax-memory-set` 开始，第四轮从 `ax-io` 开始，第五轮从 `ax-cpumask` 开始，此后循环），共 31 轮、155 条样本。每次从读取内存中的 ELF 开始，先完成段装载、重定位、页权限设置和指令缓存同步，再执行初始化和首次功能验证。每次测量后卸载；固件传输、系统启动、物理磁盘 I/O 和卸载均不计时。
 
