@@ -1,6 +1,6 @@
 //! Read-only sysfs projection of the interfaces published during boot.
 
-use alloc::{borrow::Cow, boxed::Box, format, string::String, sync::Arc, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, format, string::String, sync::Arc};
 use core::time::Duration;
 
 use ax_memory_addr::PAGE_SIZE_4K;
@@ -9,10 +9,10 @@ use axfs_ng_vfs::{
     NodePermission, VfsError, VfsResult,
     tree::{RwFile, SimpleFileOperation},
 };
-use linux_raw_sys::net::net_device_flags as LinuxInterfaceFlags;
 
 use super::uevent::UeventFile;
 use crate::{
+    file::link,
     namespace::NetNamespaceView,
     pseudofs::{
         DirMaker, DirSchema, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs,
@@ -27,23 +27,19 @@ pub(super) struct NetworkTree {
 
 impl NetworkTree {
     pub(super) fn new(fs: &Arc<SimpleFs>, namespace: NetNamespaceView) -> Self {
-        Self {
-            class: SimpleDir::new_maker(
+        let directory = |view, namespace| {
+            SimpleDir::new_maker(
                 fs.clone(),
                 Arc::new(NetworkDirectory {
                     fs: fs.clone(),
-                    view: NetworkView::Class,
-                    namespace: namespace.clone(),
-                }),
-            ),
-            devices: SimpleDir::new_maker(
-                fs.clone(),
-                Arc::new(NetworkDirectory {
-                    fs: fs.clone(),
-                    view: NetworkView::Devices,
+                    view,
                     namespace,
                 }),
-            ),
+            )
+        };
+        Self {
+            class: directory(NetworkView::Class, namespace.clone()),
+            devices: directory(NetworkView::Devices, namespace),
         }
     }
 }
@@ -68,13 +64,12 @@ fn is_boot_interface(interface: &InterfaceInfo) -> bool {
 
 impl SimpleDirOps for NetworkDirectory {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let names: Vec<_> = self
-            .namespace
-            .interfaces()
-            .filter(is_boot_interface)
-            .map(|interface| Cow::Owned(interface.name))
-            .collect();
-        Box::new(names.into_iter())
+        Box::new(
+            self.namespace
+                .interfaces()
+                .filter(is_boot_interface)
+                .map(|interface| Cow::Owned(interface.name)),
+        )
     }
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
@@ -93,10 +88,52 @@ impl SimpleDirOps for NetworkDirectory {
             }
             NetworkView::Devices => NodeOpsMux::Dir(SimpleDir::new_maker(
                 self.fs.clone(),
-                Arc::new(attributes(&self.fs, &interface, self.namespace.clone())),
+                Arc::new(attributes(&self.fs, &interface, &self.namespace)),
             )),
         })
     }
+}
+
+fn attributes(
+    fs: &Arc<SimpleFs>,
+    interface: &InterfaceInfo,
+    namespace: &NetNamespaceView,
+) -> DirSchema {
+    let mut directory = DirSchema::new();
+    for (name, attribute) in [
+        ("ifindex", Attribute::Index),
+        ("iflink", Attribute::Index),
+        ("type", Attribute::HardwareType),
+        ("address", Attribute::Address),
+        ("addr_len", Attribute::AddressLength),
+        ("broadcast", Attribute::Broadcast),
+        ("mtu", Attribute::Mtu),
+        ("flags", Attribute::Flags),
+        ("carrier", Attribute::Carrier),
+        ("operstate", Attribute::Operstate),
+    ] {
+        directory.add(
+            name,
+            attribute.new_file(fs, namespace.clone(), interface.id),
+        );
+    }
+    directory.add(
+        "subsystem",
+        SimpleSymlink::new(fs.clone(), || Ok(String::from("../../../../class/net"))),
+    );
+    directory.add(
+        "uevent",
+        UeventFile::new_node(
+            fs.clone(),
+            format!("/devices/virtual/net/{}", interface.name),
+            "net",
+            alloc::vec![
+                format!("INTERFACE={}", interface.name),
+                format!("IFINDEX={}", interface.id.get()),
+            ],
+        ),
+    );
+    directory
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +150,36 @@ enum Attribute {
 }
 
 impl Attribute {
+    fn new_file(
+        self,
+        fs: &Arc<SimpleFs>,
+        namespace: NetNamespaceView,
+        id: InterfaceId,
+    ) -> Arc<SimpleFile> {
+        let file = SimpleFile::new_regular(
+            fs.clone(),
+            RwFile::new(move |operation| match operation {
+                SimpleFileOperation::Read => self.read(&namespace, id).map(Some),
+                SimpleFileOperation::Write(_) => Err(VfsError::OperationNotSupported),
+            }),
+        );
+        let mode = if matches!(self, Attribute::Mtu | Attribute::Flags | Attribute::Carrier) {
+            0o644
+        } else {
+            0o444
+        };
+        file.set_attrs(
+            NodePermission::from_bits_truncate(mode),
+            0,
+            0,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        file.set_fixed_size(PAGE_SIZE_4K as u64);
+        file
+    }
+
     fn read(self, namespace: &NetNamespaceView, id: InterfaceId) -> VfsResult<String> {
         let interface = namespace
             .interface_by_id(id)
@@ -120,14 +187,7 @@ impl Attribute {
         let flags = interface.flags;
         Ok(match self {
             Self::Index => format!("{}\n", interface.id.get()),
-            Self::HardwareType => format!(
-                "{}\n",
-                match interface.kind {
-                    InterfaceKind::Loopback => 772,
-                    InterfaceKind::Ethernet | InterfaceKind::Tap => 1,
-                    InterfaceKind::Tun => 65534,
-                }
-            ),
+            Self::HardwareType => format!("{}\n", link::hardware_type(interface.kind)),
             Self::AddressLength => {
                 format!(
                     "{}\n",
@@ -151,7 +211,7 @@ impl Attribute {
                 InterfaceKind::Ethernet | InterfaceKind::Tap => format_address([0xff; 6]),
             },
             Self::Mtu => format!("{}\n", interface.mtu),
-            Self::Flags => format!("0x{:x}\n", administrative_flags(flags)),
+            Self::Flags => format!("0x{:x}\n", link::administrative_flags(flags)),
             Self::Carrier => {
                 if !flags.contains(InterfaceFlags::UP) {
                     return Err(VfsError::InvalidInput);
@@ -177,97 +237,4 @@ impl Attribute {
 fn format_address(address: [u8; 6]) -> String {
     let [a, b, c, d, e, f] = address;
     format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}\n")
-}
-
-fn administrative_flags(flags: InterfaceFlags) -> u32 {
-    // Linux sysfs exposes net_device.flags. Unlike SIOCGIFFLAGS and RTNL,
-    // this field omits the derived RUNNING and LOWER_UP bits.
-    let mut result = 0;
-    for (flag, linux_flag) in [
-        (InterfaceFlags::UP, LinuxInterfaceFlags::IFF_UP),
-        (
-            InterfaceFlags::BROADCAST,
-            LinuxInterfaceFlags::IFF_BROADCAST,
-        ),
-        (InterfaceFlags::LOOPBACK, LinuxInterfaceFlags::IFF_LOOPBACK),
-        (
-            InterfaceFlags::POINTOPOINT,
-            LinuxInterfaceFlags::IFF_POINTOPOINT,
-        ),
-        (InterfaceFlags::NOARP, LinuxInterfaceFlags::IFF_NOARP),
-        (
-            InterfaceFlags::MULTICAST,
-            LinuxInterfaceFlags::IFF_MULTICAST,
-        ),
-    ] {
-        if flags.contains(flag) {
-            result |= linux_flag as u32;
-        }
-    }
-    result
-}
-
-fn attributes(
-    fs: &Arc<SimpleFs>,
-    interface: &InterfaceInfo,
-    namespace: NetNamespaceView,
-) -> DirSchema {
-    let mut directory = DirSchema::new();
-    for (name, attribute) in [
-        ("ifindex", Attribute::Index),
-        ("iflink", Attribute::Index),
-        ("type", Attribute::HardwareType),
-        ("address", Attribute::Address),
-        ("addr_len", Attribute::AddressLength),
-        ("broadcast", Attribute::Broadcast),
-        ("mtu", Attribute::Mtu),
-        ("flags", Attribute::Flags),
-        ("carrier", Attribute::Carrier),
-        ("operstate", Attribute::Operstate),
-    ] {
-        let id = interface.id;
-        let namespace = namespace.clone();
-        let file = SimpleFile::new_regular(
-            fs.clone(),
-            RwFile::new(move |operation| match operation {
-                SimpleFileOperation::Read => attribute.read(&namespace, id).map(Some),
-                SimpleFileOperation::Write(_) => Err(VfsError::OperationNotSupported),
-            }),
-        );
-        let mode = if matches!(
-            attribute,
-            Attribute::Mtu | Attribute::Flags | Attribute::Carrier
-        ) {
-            0o644
-        } else {
-            0o444
-        };
-        file.set_attrs(
-            NodePermission::from_bits_truncate(mode),
-            0,
-            0,
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::ZERO,
-        );
-        file.set_fixed_size(PAGE_SIZE_4K as u64);
-        directory.add(name, file);
-    }
-    directory.add(
-        "subsystem",
-        SimpleSymlink::new(fs.clone(), || Ok(String::from("../../../../class/net"))),
-    );
-    directory.add(
-        "uevent",
-        UeventFile::new_node(
-            fs.clone(),
-            format!("/devices/virtual/net/{}", interface.name),
-            "net",
-            alloc::vec![
-                format!("INTERFACE={}", interface.name),
-                format!("IFINDEX={}", interface.id.get()),
-            ],
-        ),
-    );
-    directory
 }

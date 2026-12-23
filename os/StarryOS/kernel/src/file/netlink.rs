@@ -32,7 +32,7 @@ use core::{
 };
 
 use ax_lazyinit::LazyLock;
-use ax_net::{InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind, options::UnixCredentials};
+use ax_net::{InterfaceFlags, InterfaceId, InterfaceKind, options::UnixCredentials};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
@@ -43,10 +43,10 @@ use linux_raw_sys::{
     },
 };
 
-use super::{InodeKey, allocate_socket_inode};
+use super::{InodeKey, allocate_socket_inode, link, net};
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{FileLike, IoDst, IoSrc, Socket, StatfsIdentity, net::in_root_net_ns},
+    file::{FileLike, IoDst, IoSrc, Socket, StatfsIdentity},
     namespace::UserNamespaceRef,
     sync::Mutex,
     task::{
@@ -95,19 +95,6 @@ const RTM_F_PREFIX: u32 = 0x800;
 
 const AF_UNSPEC: u8 = 0;
 const AF_INET: u8 = 2;
-
-const ARPHRD_ETHER: u16 = 1;
-const ARPHRD_LOOPBACK: u16 = 772;
-const ARPHRD_NONE: u16 = 0xfffe;
-
-const IFF_UP: u32 = 1;
-const IFF_BROADCAST: u32 = 2;
-const IFF_LOOPBACK: u32 = 8;
-const IFF_POINTOPOINT: u32 = 16;
-const IFF_NOARP: u32 = 128;
-const IFF_RUNNING: u32 = 64;
-const IFF_MULTICAST: u32 = 4096;
-const IFF_LOWER_UP: u32 = 65536;
 
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_BROADCAST: u16 = 2;
@@ -603,16 +590,12 @@ impl NetlinkSocket {
         if message_len < size_of::<NlMsgHdr>() || message_len > request.len() {
             return None;
         }
-        let in_root = in_root_net_ns();
         let mut response = Vec::new();
         match header.ty {
             RTM_GETLINK => {
                 let filter = parse_link_filter(request);
                 let mut matched = false;
                 for link in link_infos() {
-                    if !in_root && link.index != 1 {
-                        continue;
-                    }
                     if !filter.matches(&link) {
                         continue;
                     }
@@ -633,9 +616,6 @@ impl NetlinkSocket {
                 let filter = parse_addr_filter(request);
                 let mut matched = false;
                 for addr in addr_infos() {
-                    if !in_root && addr.index != 1 {
-                        continue;
-                    }
                     if !filter.matches(&addr) {
                         continue;
                     }
@@ -665,6 +645,7 @@ impl NetlinkSocket {
                     }
                 };
                 if matches!(route.family, AF_UNSPEC | AF_INET) && route.flags & RTM_F_PREFIX == 0 {
+                    let in_root = net::in_root_net_ns();
                     for route in ax_net::default_routes() {
                         if !in_root && route.interface_id != InterfaceId::LOOPBACK {
                             continue;
@@ -989,106 +970,54 @@ impl Pollable for NetlinkSocket {
     }
 }
 
-fn link_infos() -> Vec<LinkInfo> {
-    ax_net::interfaces()
-        .into_iter()
-        .map(|info| {
-            let flags = linux_link_flags(&info);
-            let mut address = [0; 6];
-            if let Some(mac) = info.mac {
-                address = mac.0;
-            }
-            LinkInfo {
-                index: info.id.get() as i32,
-                name: info.name,
-                ty: match info.kind {
-                    InterfaceKind::Loopback => ARPHRD_LOOPBACK,
-                    InterfaceKind::Ethernet | InterfaceKind::Tap => ARPHRD_ETHER,
-                    InterfaceKind::Tun => ARPHRD_NONE,
-                },
-                flags,
-                mtu: info.mtu as u32,
-                qlen: 1000,
-                qdisc: match info.kind {
-                    InterfaceKind::Loopback => "noqueue",
-                    InterfaceKind::Ethernet | InterfaceKind::Tun | InterfaceKind::Tap => "mq",
-                },
-                operstate: if info.flags.contains(InterfaceFlags::RUNNING) {
-                    IF_OPER_UP
-                } else {
-                    IF_OPER_UNKNOWN
-                },
-                link_addresses: (info.kind != InterfaceKind::Tun).then(|| {
-                    let broadcast =
-                        if matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap) {
-                            [0xff; 6]
-                        } else {
-                            [0; 6]
-                        };
-                    (address, broadcast)
-                }),
-            }
-        })
-        .collect()
+fn link_infos() -> impl Iterator<Item = LinkInfo> {
+    net::visible_interfaces().map(|info| LinkInfo {
+        index: info.id.get() as i32,
+        name: info.name,
+        ty: link::hardware_type(info.kind),
+        flags: link::device_flags(info.flags),
+        mtu: info.mtu as u32,
+        qlen: 1000,
+        qdisc: match info.kind {
+            InterfaceKind::Loopback => "noqueue",
+            InterfaceKind::Ethernet | InterfaceKind::Tun | InterfaceKind::Tap => "mq",
+        },
+        operstate: if info.flags.contains(InterfaceFlags::RUNNING) {
+            IF_OPER_UP
+        } else {
+            IF_OPER_UNKNOWN
+        },
+        link_addresses: (info.kind != InterfaceKind::Tun).then(|| {
+            let broadcast = if matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap) {
+                [0xff; 6]
+            } else {
+                [0; 6]
+            };
+            (info.mac.map_or([0; 6], |mac| mac.0), broadcast)
+        }),
+    })
 }
 
-fn addr_infos() -> Vec<AddrInfo> {
-    ax_net::interfaces()
-        .into_iter()
-        .filter_map(|info| {
-            let ipv4 = info.ipv4?;
-            let local = ipv4.address.address().octets();
-            let broadcast =
-                matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap).then(|| {
-                    let ip = u32::from_be_bytes(local);
-                    let mask = if ipv4.address.prefix_len() == 0 {
-                        0
-                    } else {
-                        !0u32 << (32 - ipv4.address.prefix_len())
-                    };
-                    (ip | !mask).to_be_bytes()
-                });
-            Some(AddrInfo {
-                index: info.id.get(),
-                label: info.name,
-                prefix_len: ipv4.address.prefix_len(),
-                scope: match info.kind {
-                    InterfaceKind::Loopback => RT_SCOPE_HOST,
-                    InterfaceKind::Ethernet | InterfaceKind::Tun | InterfaceKind::Tap => {
-                        RT_SCOPE_UNIVERSE
-                    }
-                },
-                local,
-                broadcast,
-            })
+fn addr_infos() -> impl Iterator<Item = AddrInfo> {
+    net::visible_interfaces().filter_map(|info| {
+        let ipv4 = info.ipv4?;
+        let local = ipv4.address.address().octets();
+        let broadcast = matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap)
+            .then(|| net::ipv4_broadcast(ipv4));
+        Some(AddrInfo {
+            index: info.id.get(),
+            label: info.name,
+            prefix_len: ipv4.address.prefix_len(),
+            scope: match info.kind {
+                InterfaceKind::Loopback => RT_SCOPE_HOST,
+                InterfaceKind::Ethernet | InterfaceKind::Tun | InterfaceKind::Tap => {
+                    RT_SCOPE_UNIVERSE
+                }
+            },
+            local,
+            broadcast,
         })
-        .collect()
-}
-
-fn linux_link_flags(info: &InterfaceInfo) -> u32 {
-    let mut flags = 0;
-    if info.flags.contains(InterfaceFlags::UP) {
-        flags |= IFF_UP;
-    }
-    if info.flags.contains(InterfaceFlags::BROADCAST) {
-        flags |= IFF_BROADCAST;
-    }
-    if info.flags.contains(InterfaceFlags::LOOPBACK) {
-        flags |= IFF_LOOPBACK;
-    }
-    if info.flags.contains(InterfaceFlags::POINTOPOINT) {
-        flags |= IFF_POINTOPOINT;
-    }
-    if info.flags.contains(InterfaceFlags::NOARP) {
-        flags |= IFF_NOARP;
-    }
-    if info.flags.contains(InterfaceFlags::RUNNING) {
-        flags |= IFF_RUNNING | IFF_LOWER_UP;
-    }
-    if info.flags.contains(InterfaceFlags::MULTICAST) {
-        flags |= IFF_MULTICAST;
-    }
-    flags
+    })
 }
 
 fn push_link_message(out: &mut Vec<u8>, seq: u32, pid: u32, link: &LinkInfo) {

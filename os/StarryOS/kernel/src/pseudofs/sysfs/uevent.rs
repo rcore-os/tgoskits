@@ -1,6 +1,11 @@
 //! Synthetic device events through a sysfs uevent attribute.
 
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use axfs_ng_vfs::{NodePermission, VfsError, VfsResult};
@@ -55,44 +60,74 @@ impl DirectRwFsFileOps for UeventFile {
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        if buf.len() > MAX_ENV_BYTES {
-            return Err(VfsError::InvalidInput);
-        }
-        let input = core::str::from_utf8(buf).map_err(|_| VfsError::InvalidInput)?;
-        let input = input.strip_suffix(['\n', '\0']).unwrap_or(input);
-        let (action, arguments) = input
-            .split_once(' ')
-            .map_or((input, None), |(action, args)| (action, Some(args)));
-        if !matches!(
-            action,
-            "add" | "remove" | "change" | "move" | "online" | "offline" | "bind" | "unbind"
-        ) {
-            return Err(VfsError::InvalidInput);
-        }
-
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        let mut env = format!(
-            "ACTION={action}\0DEVPATH={}\0SUBSYSTEM={}\0SEQNUM={sequence}\0",
-            self.devpath, self.subsystem
-        );
-        append_synthetic_fields(&mut env, arguments)?;
-        for field in &self.properties {
-            if !field.starts_with("SUBSYSTEM=")
-                && !(action == "unbind" && field.starts_with("MODALIAS="))
-            {
-                append_field(&mut env, field)?;
-            }
-        }
-        let mut message = format!("{action}@{}\0", self.devpath);
-        message.push_str(&env);
+        let (action, arguments) = parse_request(buf)?;
+        let message = self.message(action, arguments)?;
         netlink::broadcast(NETLINK_KOBJECT_UEVENT, GROUP_KERNEL, message.as_bytes());
         Ok(buf.len())
     }
 }
 
-fn append_synthetic_fields(env: &mut String, args: Option<&str>) -> VfsResult<()> {
+fn parse_request(buf: &[u8]) -> VfsResult<(&str, Option<&str>)> {
+    if buf.len() > MAX_ENV_BYTES {
+        return Err(VfsError::InvalidInput);
+    }
+    let input = core::str::from_utf8(buf).map_err(|_| VfsError::InvalidInput)?;
+    let input = input.strip_suffix(['\n', '\0']).unwrap_or(input);
+    let (action, arguments) = input
+        .split_once(' ')
+        .map_or((input, None), |(action, args)| (action, Some(args)));
+    if !matches!(
+        action,
+        "add" | "remove" | "change" | "move" | "online" | "offline" | "bind" | "unbind"
+    ) {
+        return Err(VfsError::InvalidInput);
+    }
+
+    Ok((action, arguments))
+}
+
+impl UeventFile {
+    fn message(&self, action: &str, arguments: Option<&str>) -> VfsResult<String> {
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let mut message = format!("{action}@{}\0", self.devpath);
+        // Linux limits only the environment following the action@path header.
+        let env_start = message.len();
+        let mut fields = 0;
+        let mut append = |prefix: &str, value: &str| {
+            if message.len() - env_start + prefix.len() + value.len() + 1 > MAX_ENV_BYTES
+                || fields >= MAX_ENV_FIELDS
+                || value.contains('\0')
+            {
+                return Err(VfsError::InvalidInput);
+            }
+            message.push_str(prefix);
+            message.push_str(value);
+            message.push('\0');
+            fields += 1;
+            Ok(())
+        };
+        append("ACTION=", action)?;
+        append("DEVPATH=", &self.devpath)?;
+        append("SUBSYSTEM=", self.subsystem)?;
+        append("SEQNUM=", &sequence.to_string())?;
+        append_synthetic_fields(arguments, &mut append)?;
+        for field in &self.properties {
+            if !field.starts_with("SUBSYSTEM=")
+                && !(action == "unbind" && field.starts_with("MODALIAS="))
+            {
+                append("", field)?;
+            }
+        }
+        Ok(message)
+    }
+}
+
+fn append_synthetic_fields(
+    args: Option<&str>,
+    mut append: impl FnMut(&str, &str) -> VfsResult<()>,
+) -> VfsResult<()> {
     let Some(args) = args else {
-        return append_field(env, "SYNTH_UUID=0");
+        return append("SYNTH_UUID=", "0");
     };
     let mut parts = args.split(' ');
     let uuid = parts.next().ok_or(VfsError::InvalidInput)?;
@@ -104,7 +139,7 @@ fn append_synthetic_fields(env: &mut String, args: Option<&str>) -> VfsResult<()
     {
         return Err(VfsError::InvalidInput);
     }
-    append_field(env, &format!("SYNTH_UUID={uuid}"))?;
+    append("SYNTH_UUID=", uuid)?;
     for pair in parts {
         let (key, value) = pair.split_once('=').ok_or(VfsError::InvalidInput)?;
         let alphanumeric =
@@ -112,19 +147,7 @@ fn append_synthetic_fields(env: &mut String, args: Option<&str>) -> VfsResult<()
         if !alphanumeric(key) || !alphanumeric(value) {
             return Err(VfsError::InvalidInput);
         }
-        append_field(env, &format!("SYNTH_ARG_{key}={value}"))?;
+        append("SYNTH_ARG_", pair)?;
     }
-    Ok(())
-}
-
-fn append_field(env: &mut String, field: &str) -> VfsResult<()> {
-    if env.len() + field.len() + 1 > MAX_ENV_BYTES
-        || env.bytes().filter(|byte| *byte == 0).count() >= MAX_ENV_FIELDS
-        || field.contains('\0')
-    {
-        return Err(VfsError::InvalidInput);
-    }
-    env.push_str(field);
-    env.push('\0');
     Ok(())
 }

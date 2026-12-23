@@ -11,6 +11,7 @@ pub mod inotify;
 pub mod io_uring;
 #[cfg(feature = "sg2002")]
 pub mod ion;
+pub(crate) mod link;
 pub mod memfd;
 mod mount_table;
 mod net;

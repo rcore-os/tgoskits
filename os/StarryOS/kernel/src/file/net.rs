@@ -28,10 +28,10 @@ use linux_raw_sys::{
         SIOCGIFNETMASK, SIOCGIFSLAVE, SIOCGIFTXQLEN, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFMTU,
         SIOCSIFNETMASK,
     },
-    net::{AF_INET, ifreq},
+    net::{AF_INET, ifreq, net_device_flags::IFF_UP},
 };
 
-use super::{FileLike, InodeKey, Kstat, StatfsIdentity, allocate_socket_inode};
+use super::{FileLike, InodeKey, Kstat, StatfsIdentity, allocate_socket_inode, link};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{IoDst, IoSrc, get_file_like},
@@ -43,16 +43,6 @@ use crate::{
     },
 };
 
-pub(super) const ARPHRD_ETHER: u16 = 1;
-pub(super) const ARPHRD_LOOPBACK: u16 = 772;
-const ARPHRD_NONE: u16 = 0xfffe;
-const IFF_UP: i16 = 0x0001;
-const IFF_BROADCAST: i16 = 0x0002;
-const IFF_LOOPBACK: i16 = 0x0008;
-const IFF_POINTOPOINT: i16 = 0x0010;
-const IFF_NOARP: i16 = 0x0080;
-const IFF_RUNNING: i16 = 0x0040;
-const IFF_MULTICAST: i16 = 0x1000;
 const IFREQ_NAME_LEN: usize = 16;
 const IFREQ_DATA_OFFSET: usize = 16;
 const IFREQ_COMPAT_LEN: usize = 40;
@@ -411,15 +401,15 @@ pub(super) fn device_ioctl(
             }
             SIOCGIFFLAGS => {
                 let info = read_ifreq_interface(current, arg)?;
-                write_ifreq_data(current, arg, &linux_flags(&info).to_ne_bytes())?;
+                write_ifreq_data(current, arg, &link::ifreq_flags(info.flags).to_ne_bytes())?;
             }
             SIOCSIFFLAGS => {
                 let flags = read_ifreq_flags(current, arg)?;
                 require_net_admin(current)?;
                 let info = read_ifreq_interface(current, arg)?;
                 if info.kind.is_tun_tap() {
-                    ax_net::set_interface_up(info.id, flags & IFF_UP != 0)?;
-                } else if flags != linux_flags(&info) {
+                    ax_net::set_interface_up(info.id, flags & IFF_UP as i16 != 0)?;
+                } else if flags != link::ifreq_flags(info.flags) {
                     return Err(StarryError::OperationNotSupported);
                 }
             }
@@ -489,16 +479,13 @@ pub(super) fn device_ioctl(
             }
             SIOCGIFHWADDR => {
                 let info = read_ifreq_interface(current, arg)?;
-                match info.kind {
+                let address: &[u8] = match info.kind {
                     InterfaceKind::Ethernet | InterfaceKind::Tap => {
-                        let mac = info.mac.ok_or(StarryError::NoSuchDevice)?;
-                        write_ifreq_hwaddr(current, arg, ARPHRD_ETHER, &mac.0)?
+                        &info.mac.as_ref().ok_or(StarryError::NoSuchDevice)?.0
                     }
-                    InterfaceKind::Loopback => {
-                        write_ifreq_hwaddr(current, arg, ARPHRD_LOOPBACK, &[])?
-                    }
-                    InterfaceKind::Tun => write_ifreq_hwaddr(current, arg, ARPHRD_NONE, &[])?,
-                }
+                    InterfaceKind::Loopback | InterfaceKind::Tun => &[],
+                };
+                write_ifreq_hwaddr(current, arg, link::hardware_type(info.kind), address)?;
             }
             SIOCGIFMTU => {
                 let mtu = read_ifreq_interface(current, arg)?.mtu as i32;
@@ -697,8 +684,7 @@ fn write_route(current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> Star
     let info = core::str::from_utf8(&name[..len])
         .ok()
         .filter(|name| !name.contains(':'))
-        .and_then(ax_net::interface_by_name)
-        .filter(|info| in_root_net_ns() || info.kind == InterfaceKind::Loopback)
+        .and_then(|name| current_network_view().interface_by_name(name))
         .ok_or(StarryError::NoSuchDevice)?;
 
     require_initial_network_control()?;
@@ -777,36 +763,10 @@ fn ipv4_netmask(prefix_len: u8) -> [u8; 4] {
     (!0u32 << (32 - prefix_len)).to_be_bytes()
 }
 
-fn ipv4_broadcast(config: ax_net::Ipv4InterfaceConfig) -> [u8; 4] {
+pub(super) fn ipv4_broadcast(config: ax_net::Ipv4InterfaceConfig) -> [u8; 4] {
     let ip = u32::from_be_bytes(config.address.address().octets());
     let mask = u32::from_be_bytes(ipv4_netmask(config.address.prefix_len()));
     (ip | !mask).to_be_bytes()
-}
-
-fn linux_flags(info: &InterfaceInfo) -> i16 {
-    let mut flags = 0;
-    if info.flags.contains(InterfaceFlags::UP) {
-        flags |= IFF_UP;
-    }
-    if info.flags.contains(InterfaceFlags::RUNNING) {
-        flags |= IFF_RUNNING;
-    }
-    if info.flags.contains(InterfaceFlags::LOOPBACK) {
-        flags |= IFF_LOOPBACK;
-    }
-    if info.flags.contains(InterfaceFlags::BROADCAST) {
-        flags |= IFF_BROADCAST;
-    }
-    if info.flags.contains(InterfaceFlags::MULTICAST) {
-        flags |= IFF_MULTICAST;
-    }
-    if info.flags.contains(InterfaceFlags::POINTOPOINT) {
-        flags |= IFF_POINTOPOINT;
-    }
-    if info.flags.contains(InterfaceFlags::NOARP) {
-        flags |= IFF_NOARP;
-    }
-    flags
 }
 
 fn write_ifconf(current: &crate::task::UserTaskRef, arg: usize) -> StarryResult<()> {

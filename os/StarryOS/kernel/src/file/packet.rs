@@ -16,7 +16,8 @@ use linux_raw_sys::{
 
 use super::{
     FileLike, InodeKey, Kstat, StatfsIdentity, allocate_socket_inode,
-    net::{ARPHRD_ETHER, first_visible_ethernet, in_root_net_ns, visible_interface_by_id},
+    link::ARPHRD_ETHER,
+    net::{first_visible_ethernet, in_root_net_ns, visible_interface_by_id},
 };
 use crate::{
     Errno, StarryError, StarryResult,
