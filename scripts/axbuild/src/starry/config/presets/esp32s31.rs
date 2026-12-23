@@ -11,9 +11,9 @@ pub(super) static ESP32S31: StarryPreset = StarryPreset {
             // ESP32-S31 只有两个 hart：加载器启动 hart 1，OpenSBI 接管 hart 0。
             max_cpu_num: Some(2),
             runtime: ax_config::RuntimeOptions {
-                // PSRAM 只有 14.5 MiB，内核镜像占 8.7 MiB，默认 256 KiB 内核栈
-                // 会让调度器初始化在 3～5 MiB 堆上直接 OOM。
-                task_stack_size: Some(0x1_0000),
+                // Worker stacks share the limited S31 heap with TCP and page cache.
+                // User trap stacks have a separate 64 KiB budget in starry-kernel.
+                task_stack_size: Some(0x8000),
                 ..CommonDefaults::DEFAULT.runtime
             },
             ..CommonDefaults::DEFAULT

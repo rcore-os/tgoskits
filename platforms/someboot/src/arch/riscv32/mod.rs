@@ -34,8 +34,8 @@ const USER_SPACE_SIZE: usize = 1usize << 30;
 
 /// 内核可管理的 PSRAM。0x50E8_0000 起是固件堆，OpenSBI 装在 0x50F0_0000。
 pub(crate) const BOARD_RAM: Range<usize> = 0x5000_0000..0x50E8_0000;
-/// 部署载荷布局：内核槽固定 9 MiB，ext2 根盘跟在 0x5090_0000。
-pub(crate) const BOARD_INITRAMFS: Range<usize> = 0x5090_0000..0x50B0_0000;
+/// The loader copies a contiguous window. Reserve the 2172 KiB rootfs and its trailing page.
+pub(crate) const BOARD_INITRAMFS: Range<usize> = 0x508e_0000..0x50B0_0000;
 /// 映射设备窗口的虚拟基址：`__io(paddr) = paddr - 0x1000_0000 + 0x6000_0000`。
 const _: () = assert!(addrspace::IO_VADDR_BASE == 0x6000_0000);
 

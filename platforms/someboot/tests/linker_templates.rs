@@ -70,6 +70,7 @@ fn renders_common_symbols_for_all_arches() {
         LinkerArch::Aarch64,
         LinkerArch::Loongarch64,
         LinkerArch::X86_64,
+        LinkerArch::Riscv32,
         LinkerArch::Riscv64,
     ] {
         let script = render_linker_script(arch, CONFIG);
@@ -115,19 +116,29 @@ fn preserves_arch_specific_linker_contracts() {
 
 #[test]
 fn riscv_boot_stack_is_aligned_for_the_cpu_identity_record() {
-    let script = render_linker_script(LinkerArch::Riscv64, CONFIG);
-    let stack_prefix = script
-        .split_once("        __cpu0_stack = .;")
-        .expect("RISC-V linker script must define the primary boot stack")
-        .0
-        .rsplit_once("        /* CPU stacks */")
-        .expect("RISC-V boot stack must remain in the common BSS layout")
-        .1;
+    for arch in [LinkerArch::Riscv32, LinkerArch::Riscv64] {
+        let script = render_linker_script(arch, CONFIG);
+        if arch == LinkerArch::Riscv32 {
+            let stack = script
+                .find("STACK_SIZE = 0x20000;")
+                .expect("RV32 boot stack override");
+            assert!(stack < script.find("PROVIDE(STACK_SIZE").unwrap());
+        } else {
+            assert!(!script.contains("STACK_SIZE = 0x20000;"));
+        }
+        let stack_prefix = script
+            .split_once("        __cpu0_stack = .;")
+            .expect("RISC-V linker script must define the primary boot stack")
+            .0
+            .rsplit_once("        /* CPU stacks */")
+            .expect("RISC-V boot stack must remain in the common BSS layout")
+            .1;
 
-    assert!(
-        stack_prefix.contains(". = ALIGN(PAGE_SIZE);"),
-        "the stack-resident RISC-V CpuBootInfoV1 requires an aligned stack top"
-    );
+        assert!(
+            stack_prefix.contains(". = ALIGN(PAGE_SIZE);"),
+            "the stack-resident RISC-V CpuBootInfoV1 requires an aligned stack top"
+        );
+    }
 }
 
 #[test]
@@ -136,6 +147,7 @@ fn omits_tls_program_header_and_sections_when_kernel_tls_is_disabled() {
         LinkerArch::Aarch64,
         LinkerArch::Loongarch64,
         LinkerArch::X86_64,
+        LinkerArch::Riscv32,
         LinkerArch::Riscv64,
     ] {
         let script = render_linker_script(arch, NO_TLS_CONFIG);
@@ -154,6 +166,7 @@ fn preserves_tls_sections_when_kernel_tls_is_enabled() {
         LinkerArch::Aarch64,
         LinkerArch::Loongarch64,
         LinkerArch::X86_64,
+        LinkerArch::Riscv32,
         LinkerArch::Riscv64,
     ] {
         let script = render_linker_script(arch, CONFIG);

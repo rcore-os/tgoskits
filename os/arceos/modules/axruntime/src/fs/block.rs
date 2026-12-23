@@ -404,12 +404,12 @@ pub(super) fn init(bootargs: Option<&str>) {
     info!("host root selected: {kind:?}");
 }
 
-/// 加载器把 ext2 根盘放在 PSRAM 0x5090_0000（与 someboot 的 BOARD_INITRAMFS 一致）。
+/// The ext2 image starts at the base of someboot BOARD_INITRAMFS.
 /// RV32 直接以物理内存块设备挂载 ext4，不经过 IRQ/DMA 驱动的 rdif-block 运行时。
 #[cfg(target_arch = "riscv32")]
-const ESP32S31_ROOTFS_BASE: usize = 0x5090_0000;
+const ESP32S31_ROOTFS_BASE: usize = 0x508e_0000;
 #[cfg(target_arch = "riscv32")]
-const ESP32S31_ROOTFS_SIZE: usize = 0x1ff_000;
+const ESP32S31_ROOTFS_SIZE: usize = 0x21f_000;
 #[cfg(target_arch = "riscv32")]
 const ESP32S31_ROOTFS_BLOCK_SIZE: usize = 512;
 

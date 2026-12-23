@@ -2202,6 +2202,9 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
         "s31json",
         SimpleFile::new_regular(fs.clone(), || {
             let [rx, rb, tx, tb, irq] = ax_driver::net::esp32s31::counters();
+            let (polls,immediate) = ax_net::protocol_counters();
+            let (_, compressed, page_ins, page_outs) = crate::mm::swap_usage();
+            let [io,wait,net,futex,clock,other,faults,user_irqs,exc] = crate::task::s31_activity::snapshot();
             let up = monotonic_time();
             let allocator = ax_alloc::global_allocator();
             let usage = allocator.usages();
@@ -2209,7 +2212,10 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
                 "{{\"uptime\":{}.{:02},\"free_pages\":{},\"procs\":{},\"ticks\":{},\"instret\":{},\
                  \"mem\":\"RustHeap: {}, VirtMem: {}, PageCache: {}, PageTable: \
                  {}\",\"rx_packets\":{rx},\"rx_bytes\":{rb},\"tx_packets\":{tx},\"tx_bytes\":{tb},\
-                 \"irq\":{irq}}}\n",
+                 \"irq\":{irq},\"swap_bytes\":{compressed},\"page_ins\":{page_ins},\"page_outs\":{page_outs},\
+                 \"polls\":{polls},\"immediate\":{immediate},\
+                 \"io\":{io},\"wait\":{wait},\"net\":{net},\"futex\":{futex},\"clock\":{clock},\
+                 \"other\":{other},\"faults\":{faults},\"user_irqs\":{user_irqs},\"exc\":{exc}}}\n",
                 up.as_secs(),
                 up.subsec_millis() / 10,
                 allocator.available_pages(),

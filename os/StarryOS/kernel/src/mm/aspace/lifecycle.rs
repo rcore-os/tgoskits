@@ -29,6 +29,7 @@ mod lazy_reclaim_axtest;
 mod populate;
 pub(crate) use populate::PopulateAccess;
 
+mod pressure;
 mod retry;
 use retry::LazyReclaimRetry;
 
@@ -1053,13 +1054,13 @@ impl MmPin {
     ) -> FaultResult {
         let plan = {
             let mut aspace = self.0.aspace.lock();
-            if available < ax_runtime::hal::mem::total_ram_size() / 8 {
+            if let Some(scan) = pressure::Budget::current().direct_scan(available) {
                 // Couple reclaim to allocation when the background worker
                 // cannot keep up. Scan only this MM and only one bounded
                 // anonymous batch: user-copy faults may already hold file
                 // locks, so invoking file-cache reclaim here could deadlock.
                 // Take the fault preimage after any swap epoch publication.
-                if let Err(error) = aspace.swap_out_batch(128) {
+                if let Err(error) = aspace.swap_out_batch(scan) {
                     debug!(
                         "direct anonymous swap for MM {} deferred: {error}",
                         self.id().get()
@@ -1657,7 +1658,7 @@ pub fn spawn_reclaimer_task() {
 // The bounded pass and sleep belong to one implementation. Runtime tests use
 // the same worker with a stop condition and fixed affinity for isolation.
 fn run_reclaimer(mut stop: impl FnMut() -> bool) {
-    let total = ax_runtime::hal::mem::total_ram_size();
+    let budget = pressure::Budget::current();
     let mut pressure = false;
     while !stop() {
         let _ = ax_mm::retry_kernel_virtual_quarantines(16);
@@ -1671,16 +1672,13 @@ fn run_reclaimer(mut stop: impl FnMut() -> bool) {
             }
         }
         let available = ax_alloc::global_allocator().available_bytes();
-        if available < total / 4 {
-            pressure = true;
-        } else if available >= total / 3 {
-            pressure = false;
-        }
+        pressure = budget.under_pressure(available, pressure);
         if pressure {
             // Clean cache is cheaper than compressing anonymous working sets.
-            let clean = ax_alloc::try_page_reclaim(256);
+            let clean = ax_alloc::try_page_reclaim(budget.clean_target(available));
+            let scan = budget.swap_scan(clean, ax_alloc::global_allocator().available_bytes());
             let swapped = reclaim_registered_items(
-                128,
+                scan,
                 8,
                 &SWAP_SCAN_CURSOR,
                 next_registered_mm_after,

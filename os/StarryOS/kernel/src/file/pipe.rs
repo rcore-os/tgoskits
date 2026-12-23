@@ -33,7 +33,13 @@ use crate::{
 
 mod named;
 
-const RING_BUFFER_INIT_SIZE: usize = 65536; // 64 KiB
+// At least two slots let writers progress while the reader holds a
+// partially consumed buffer. Preserve PIPE_BUF atomicity and F_SETPIPE_SZ.
+const RING_BUFFER_INIT_SIZE: usize = if cfg!(target_arch = "riscv32") {
+    2 * PIPE_BUF
+} else {
+    16 * PIPE_BUF
+};
 
 const RING_BUFFER_MAX_SIZE: usize = 1024 * 1024; // 1 MiB
 
@@ -678,15 +684,15 @@ impl PipeReadiness {
 }
 
 impl PipeState {
-    fn empty() -> Self {
-        Self {
-            buffer: HeapRb::new(RING_BUFFER_INIT_SIZE),
+    fn try_empty() -> StarryResult<Self> {
+        Ok(Self {
+            buffer: HeapRb::try_new(RING_BUFFER_INIT_SIZE).map_err(|_| StarryError::NoMemory)?,
             buffers: VecDeque::new(),
             readers: 0,
             writers: 0,
             reader_generation: 0,
             writer_generation: 0,
-        }
+        })
     }
 
     fn add_endpoint(&mut self, access: PipeAccess) {
@@ -852,8 +858,14 @@ impl Drop for Pipe {
 }
 
 impl Pipe {
+    #[cfg(all(test, axtest))]
     pub fn new() -> (Pipe, Pipe) {
-        let mut state = PipeState::empty();
+        Self::try_new().expect("failed to allocate pipe buffer")
+    }
+
+    /// Allocate the ring before publishing either endpoint to the file table.
+    pub fn try_new() -> StarryResult<(Pipe, Pipe)> {
+        let mut state = PipeState::try_empty()?;
         state.add_endpoint(PipeAccess::ReadWrite);
         let shared = Arc::new(Shared::new(state));
         let read_end = Pipe {
@@ -868,7 +880,7 @@ impl Pipe {
             non_blocking: AtomicBool::new(false),
             named: None,
         };
-        (read_end, write_end)
+        Ok((read_end, write_end))
     }
 
     /// Opens another file description for the same pipe endpoint.
@@ -1517,7 +1529,7 @@ impl Pipe {
 fn pipe_resize_rounding_and_state_rules_hold_for_test() -> bool {
     let (read_end, _write_end) = Pipe::new();
 
-    // Initial capacity is the default 64 KiB ring buffer.
+    // Initial capacity is the platform's initial ring capacity.
     let initial_capacity = read_end.capacity();
 
     // Newly allocated pipe has one reader and one writer.

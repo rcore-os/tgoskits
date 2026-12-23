@@ -403,16 +403,37 @@ impl FileSlot {
     }
 }
 
+type SlotArray = FlattenObjects<FileSlot, AX_FILE_LIMIT>;
+
+#[cfg(target_arch = "riscv32")]
+type FileEntries = alloc::boxed::Box<SlotArray>;
+#[cfg(not(target_arch = "riscv32"))]
+type FileEntries = SlotArray;
+
+// On RV32 the 1024 descriptors must never be passed by value through the
+// syscall dispatcher or fork. Bound even a non-elided initialization copy
+// to this leaf, keeping reservations allocation-free once the table exists.
+#[cfg(target_arch = "riscv32")]
+#[inline(never)]
+fn empty_file_entries() -> FileEntries {
+    alloc::boxed::Box::new(SlotArray::new())
+}
+
+#[cfg(not(target_arch = "riscv32"))]
+fn empty_file_entries() -> FileEntries {
+    SlotArray::new()
+}
+
 /// Installed descriptors and private reservations in one shared file table.
 pub struct FileTable {
-    entries: FlattenObjects<FileSlot, AX_FILE_LIMIT>,
+    entries: FileEntries,
     generation: Arc<AtomicUsize>,
 }
 
 impl FileTable {
     pub fn new() -> Self {
         Self {
-            entries: FlattenObjects::new(),
+            entries: empty_file_entries(),
             generation: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -534,7 +555,7 @@ impl FileTable {
 
 impl Clone for FileTable {
     fn clone(&self) -> Self {
-        let mut entries = FlattenObjects::new();
+        let mut entries = empty_file_entries();
         // A copied table inherits only installed files, not the slots owned by
         // syscalls that are still preparing in the original shared table.
         for fd in self.ids() {

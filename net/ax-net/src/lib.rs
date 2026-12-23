@@ -736,8 +736,21 @@ pub fn init_vsock(
     device::init_vsock_device(vsock_devs, registrar, owner_cpu, active_cpus.topology_len())
 }
 
+#[cfg(target_arch="riscv32")]
+static PROTOCOL_ROUNDS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(target_arch="riscv32")]
+static IMMEDIATE_ROUNDS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Sample protocol poll count and zero-delay waits on memory-constrained RV32.
+#[cfg(target_arch="riscv32")]
+pub fn protocol_counters() -> (u32,u32) {
+    (PROTOCOL_ROUNDS.load(Ordering::Relaxed),IMMEDIATE_ROUNDS.load(Ordering::Relaxed))
+}
+
 fn poll_protocol_until_idle(budget: &mut ProtocolPollBudget) {
     loop {
+        #[cfg(target_arch="riscv32")]
+        PROTOCOL_ROUNDS.fetch_add(1,Ordering::Relaxed);
         let more = get_service().poll(&mut SOCKET_SET.inner.lock());
         if let Some(reason) = budget.consume(ax_hal::time::monotonic_time_nanos()) {
             // The protocol executor runs on the protocol owner CPU, and the
@@ -1048,6 +1061,10 @@ fn protocol_executor_main() {
     let mut budget = ProtocolPollBudget::new(ax_hal::time::monotonic_time_nanos());
     loop {
         if let Some(delay) = next_poll_delay() {
+            #[cfg(target_arch="riscv32")]
+            if delay.is_zero() {
+                IMMEDIATE_ROUNDS.fetch_add(1,Ordering::Relaxed);
+            }
             let _ = PROTOCOL_POLL.wait_timeout(delay);
         } else {
             PROTOCOL_POLL.wait();

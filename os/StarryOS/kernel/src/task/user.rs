@@ -21,6 +21,35 @@ use crate::{
     syscall::{SyscallRestart, handle_syscall, syscall_allows_signal_restart},
 };
 
+#[cfg(target_arch = "riscv32")]
+/// Board-wide trap counts. No allocation, logging, or locks on user return.
+pub(crate) mod s31_activity {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use super::ReturnReason;
+    static TRAPS: [AtomicU32; 9] = [const { AtomicU32::new(0) }; 9];
+
+    pub(super) fn record(reason: &ReturnReason, number: usize) {
+        let bin = match reason {
+            ReturnReason::Syscall => match number {
+                63..=70 => 0, // file I/O
+                72 | 73 | 413 | 414 | 22 => 1, // multiplexing
+                198..=212 | 242 | 269 => 2, // network
+                98 | 422 => 3, // futex
+                113 | 403 => 4, // clock_gettime
+                _ => 5,
+            },
+            ReturnReason::PageFault(..) => 6,
+            ReturnReason::Interrupt => 7,
+            _ => 8,
+        };
+        TRAPS[bin].fetch_add(1,Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot() -> [u32; 9] {
+        core::array::from_fn(|i| TRAPS[i].load(Ordering::Relaxed))
+    }
+}
+
 fn handle_user_page_fault(
     thread: &Thread,
     address: VirtAddr,
@@ -140,6 +169,8 @@ pub fn new_user_task(
             let saved_a0 = uctx.arg0();
             let saved_sysno = uctx.sysno();
             let continuation_ip = uctx.ip();
+            #[cfg(target_arch="riscv32")]
+            s31_activity::record(&reason, saved_sysno);
             let is_syscall = matches!(reason, ReturnReason::Syscall);
             let mut syscall_restart = SyscallRestart::Allowed;
 
