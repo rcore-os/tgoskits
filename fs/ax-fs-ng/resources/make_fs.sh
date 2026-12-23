@@ -1,17 +1,22 @@
 #!/bin/bash
 
-CUR_DIR=$(dirname "$0")
+CUR_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+SAMPLES="$CUR_DIR/samples.txt"
 
+# Keep directory creation and root entry order identical to the FAT tests.
 write_fs() {
-    for i in $(seq 1 1000); do
-        echo "Rust is cool!" >>long.txt
-    done
-    echo "Rust is cool!" >short.txt
-    mkdir -p a/long/path
-    echo "Rust is cool!" >a/long/path/test.txt
-    mkdir -p very-long-dir-name
-    echo "Rust is cool!" >>very-long-dir-name/very-long-file-name.txt
+    local count path text i
+    while read -r count path text; do
+        if [[ $count == dir ]]; then
+            mkdir -p -- "$path"
+        else
+            for ((i = 0; i < count; i++)); do
+                printf '%s\n' "$text"
+            done > "$path"
+        fi
+    done < "$SAMPLES"
 }
+
 init_fs() {
     local name=$1
     local options=$2
@@ -27,9 +32,6 @@ init_fs() {
     sudo umount mnt
     rm -r mnt
 }
-
-# Keep both image writers in the same root directory order.
-FAT_ENTRIES=(long.txt short.txt a very-long-dir-name)
 
 # Prepare a formatted volume and the shared sample tree in a private directory.
 prepare_fat() (
@@ -54,7 +56,14 @@ create_fat_img() (
     dir=$(mktemp -d)
     trap 'rm -rf -- "$dir"' EXIT
     prepare_fat "$bits" "$dir"
-    (cd "$dir/files" && mcopy -s -i ../disk.img "${FAT_ENTRIES[@]}" ::/)
+    local -a roots=()
+    local count path text
+    while read -r count path text; do
+        if [[ $path != */* ]]; then
+            roots+=("$path")
+        fi
+    done < "$SAMPLES"
+    (cd "$dir/files" && mcopy -s -i ../disk.img "${roots[@]}" ::/)
     mv -- "$dir/disk.img" "$name"
 )
 
@@ -71,7 +80,7 @@ set -e
 if (( $# )); then
     if [[ $# == 3 && $1 == --prepare-fat ]]; then
         prepare_fat "$2" "$3"
-        (cd "$3/files" && find "${FAT_ENTRIES[@]}" -print > ../entries)
+        cut -d ' ' -f 2 "$SAMPLES" > "$3/entries"
     elif [[ $# == 3 && $1 == --fat ]]; then
         create_fat_img "$3" "$2"
     else

@@ -160,7 +160,7 @@ fn volume_metadata_and_free_space() {
                 .arg("-n")
                 .arg(path)
                 .status()
-                .expect("run fsck.vfat");
+                .expect("Linux FAT integration tests require fsck.vfat from dosfstools on PATH");
             assert!(status.success(), "fsck.vfat failed for {kind:?}: {status}");
         }
 

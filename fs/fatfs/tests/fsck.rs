@@ -38,7 +38,7 @@ fn test_fsck_1mb() {
         .arg("-n")
         .arg(volume.path())
         .status()
-        .expect("wait on fsck");
+        .expect("Linux FAT integration tests require fsck.vfat from dosfstools on PATH");
     assert!(
         fsck_status.success(),
         "fsck was not successful ({fsck_status:?})"

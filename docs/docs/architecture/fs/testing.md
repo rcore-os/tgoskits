@@ -49,9 +49,17 @@ cargo test -p axfs-ng-vfs --features host-test
 
 ### 1.3 FAT 格式
 
-`fs/fatfs/tests/` 直接验证 `starry-fatfs`。读写测试调用 `fs/ax-fs-ng/resources/make_fs.sh --prepare-fat`，用 `mkfs.vfat` 在各自的临时目录中格式化 FAT16 和 FAT32 卷。脚本同时生成共用样例和目录项清单。`tests/common/mod.rs` 按清单顺序写入样例并卸载卷，测试重新打开镜像，检查目录项、长文件名和簇分配。
+`fs/fatfs/tests/` 直接验证 `starry-fatfs`。读写测试用 `mkfs.vfat` 在各自的临时目录中格式化 FAT16 和 FAT32 卷。`tests/common/mod.rs` 在编译时读入随包分发的 `samples.txt`，按清单顺序创建目录、写入文件并卸载卷。测试重新打开镜像，检查目录项、长文件名和簇分配。解包后运行这些测试无需 Bash 或其他工作区软件包。
 
-`format.rs` 调用 `format_volume()` 动态创建 FAT12、FAT16 和 FAT32 卷，验证格式化后的文件读写。Linux 上的 `fsck.rs` 和 `read.rs` 用 `fsck.vfat -n` 独立检查写入后的卷。上述宿主测试使用 `dosfstools`，无需挂载或提权。手动使用脚本的 `--fat` 模式直接生成带样例的镜像时，还需要 `mtools` 提供的 `mcopy`。
+`format.rs` 调用 `format_volume()` 动态创建 FAT12、FAT16 和 FAT32 卷，验证格式化后的文件读写。Linux 上的 `fsck.rs` 和 `read.rs` 还用 `fsck.vfat -n` 独立检查写入后的卷。运行完整宿主测试前，请将 `dosfstools` 提供的 `mkfs.vfat` 和 Linux 所需的 `fsck.vfat` 放入 `PATH`。测试无需挂载或提权。
+
+在项目中手动生成镜像时，Bash 脚本 `fs/ax-fs-ng/resources/make_fs.sh` 通过同目录的 `samples.txt` 符号链接读取 `fs/fatfs/tests/common/samples.txt`。各模式都需要 `mkfs.vfat`，其余依赖取决于生成方式。
+
+| 调用方式 | 生成内容 | 额外依赖 |
+| --- | --- | --- |
+| `--prepare-fat 16 DIR` 或 `--prepare-fat 32 DIR` | 在已有空目录中生成空卷、样例树和目录项清单 | 无需 `mcopy` 或挂载 |
+| `--fat 16 OUTPUT` 或 `--fat 32 OUTPUT` | 将样例写入指定的 FAT 镜像 | `mtools` 的 `mcopy` |
+| 不传参数 | 在脚本目录中生成 FAT16、FAT32 和 ext4 镜像 | FAT 镜像需要 `mcopy`，ext4 镜像需要 `mkfs.ext4`、`sudo mount -o loop` 和 `sudo umount` |
 
 `axfs-backends` 的测试覆盖 VFS 挂载和块设备写权限。`axbuild` 的 OTA 镜像测试通过 `create_esp_image()` 创建 FAT32 分区，替换试运行镜像后重新打开分区，检查启动文件和状态文件是否保留。
 
