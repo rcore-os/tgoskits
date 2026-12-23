@@ -17,7 +17,7 @@ use vstd::{
 };
 
 #[cfg(verus_only)]
-use crate::plan::PlannedChunk;
+use crate::plan::{FrameCountError, PlannedChunk, WalkOutcome};
 
 verus! {
 
@@ -121,6 +121,7 @@ pub open spec fn chunk_decision_contract(
 
 pub open spec fn walk_ordered_coverage_contract(
     page_size: int,
+    level_bits: Seq<usize>,
     level: int,
     level_size: int,
     max_block_level: int,
@@ -128,28 +129,47 @@ pub open spec fn walk_ordered_coverage_contract(
     start_vaddr: int,
     start_paddr: int,
     end_vaddr: int,
-    result_is_ok: bool,
+    result: WalkOutcome,
 ) -> bool {
-    result_is_ok ==> exists|log: Seq<PlannedChunk>| (
-        trace_ordered(
-            page_size,
+    match result {
+        WalkOutcome::Complete => exists|log: Seq<PlannedChunk>| (
+            trace_ordered(
+                page_size,
+                level,
+                level_size,
+                max_block_level,
+                allow_huge,
+                start_vaddr,
+                start_paddr,
+                end_vaddr,
+                log,
+            )
+            && trace_end_vaddr(log, start_vaddr) == if level == 1 {
+                align_up_page(end_vaddr, page_size)
+            } else {
+                end_vaddr
+            }
+            && trace_end_paddr(log, start_paddr) - start_paddr
+                == trace_end_vaddr(log, start_vaddr) - start_vaddr
+        ) && leaf_plan_covers(
             level,
-            level_size,
+            page_size,
+            level_bits,
             max_block_level,
             allow_huge,
             start_vaddr,
             start_paddr,
             end_vaddr,
-            log,
-        )
-        && trace_end_vaddr(log, start_vaddr) == if level == 1 {
-            align_up_page(end_vaddr, page_size)
-        } else {
-            end_vaddr
-        }
-        && trace_end_paddr(log, start_paddr) - start_paddr
-            == trace_end_vaddr(log, start_vaddr) - start_vaddr
-    )
+        ),
+        _ => true,
+    }
+}
+
+pub open spec fn walk_outcome_is_callback(result: WalkOutcome) -> bool {
+    match result {
+        WalkOutcome::Callback { .. } => true,
+        _ => false,
+    }
 }
 
 pub open spec fn walk_error_trace_contract(
@@ -161,19 +181,74 @@ pub open spec fn walk_error_trace_contract(
     start_vaddr: int,
     start_paddr: int,
     end_vaddr: int,
-    result_is_err: bool,
+    result: WalkOutcome,
 ) -> bool {
-    result_is_err ==> exists|log: Seq<PlannedChunk>| trace_ordered(
-        page_size,
-        level,
-        level_size,
-        max_block_level,
-        allow_huge,
-        start_vaddr,
-        start_paddr,
-        end_vaddr,
-        log,
-    )
+    match result {
+        WalkOutcome::Complete => true,
+        WalkOutcome::Callback { completed, attempted } => {
+            exists|log: Seq<PlannedChunk>| (
+                trace_ordered(
+                    page_size,
+                    level,
+                    level_size,
+                    max_block_level,
+                    allow_huge,
+                    start_vaddr,
+                    start_paddr,
+                    end_vaddr,
+                    log,
+                )
+                && log.len() == completed as int
+                && planned_chunk_valid(
+                    page_size,
+                    level,
+                    level_size,
+                    max_block_level,
+                    allow_huge,
+                    end_vaddr,
+                    attempted,
+                )
+                && attempted.start_vaddr as int == trace_end_vaddr(log, start_vaddr)
+                && attempted.start_paddr as int == trace_end_paddr(log, start_paddr)
+                && attempted.start_paddr as int - start_paddr
+                    == attempted.start_vaddr as int - start_vaddr
+            )
+        }
+        WalkOutcome::VirtualAddressOverflow { completed, base, advance } => {
+            exists|log: Seq<PlannedChunk>| (
+                trace_ordered(
+                    page_size,
+                    level,
+                    level_size,
+                    max_block_level,
+                    allow_huge,
+                    start_vaddr,
+                    start_paddr,
+                    end_vaddr,
+                    log,
+                )
+                && log.len() == completed as int
+            )
+            && base as int + advance as int > usize::MAX as int
+        }
+        WalkOutcome::PhysicalAddressOverflow { completed, base, advance } => {
+            exists|log: Seq<PlannedChunk>| (
+                trace_ordered(
+                    page_size,
+                    level,
+                    level_size,
+                    max_block_level,
+                    allow_huge,
+                    start_vaddr,
+                    start_paddr,
+                    end_vaddr,
+                    log,
+                )
+                && log.len() == completed as int
+            )
+            && base as int + advance as int > usize::MAX as int
+        }
+    }
 }
 
 pub open spec fn table_frames_counts_contract(
@@ -198,6 +273,23 @@ pub open spec fn table_frames_counts_contract(
         start_paddr,
         end_vaddr,
     )
+}
+
+pub open spec fn table_frames_error_contract(
+    result: Result<usize, FrameCountError>,
+) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(FrameCountError::VirtualAddress { base, advance }) => {
+            base as int + advance as int > usize::MAX as int
+        }
+        Err(FrameCountError::PhysicalAddress { base, advance }) => {
+            base as int + advance as int > usize::MAX as int
+        }
+        Err(FrameCountError::TooManyFrames { frames, additional }) => {
+            frames as int + additional as int > usize::MAX as int
+        }
+    }
 }
 
 pub open spec fn mapping_request_valid(
@@ -270,6 +362,87 @@ pub open spec fn chunk_huge(
     level > 1 && allow_huge && level <= max_block_level
         && chunk_covered(level_size, vaddr, end_vaddr) == level_size
         && paddr % level_size == 0
+}
+
+/// Proof view of the leaf sequence produced by recursively planning one level.
+///
+/// A leaf chunk advances by its full level span; a non-leaf chunk first
+/// descends one level over its entry-bounded child range and then continues at
+/// the same level. The recursion strictly shrinks either the level or the
+/// remaining byte range.
+pub open spec fn leaf_plan_covers(
+    level: int,
+    page_size: int,
+    level_bits: Seq<usize>,
+    max_block_level: int,
+    allow_huge: bool,
+    start_vaddr: int,
+    start_paddr: int,
+    end_vaddr: int,
+) -> bool
+    decreases
+        level,
+        if start_vaddr < end_vaddr { end_vaddr - start_vaddr } else { 0 },
+{
+    if !approved_geometry(page_size, level_bits)
+        || level < 1
+        || level > level_bits.len()
+        || start_vaddr < 0
+    {
+        false
+    } else if start_vaddr >= end_vaddr {
+        true
+    } else if start_vaddr % page_size != 0 {
+        false
+    } else {
+        let level_size = level_span(page_size, level);
+        let covered = chunk_covered(level_size, start_vaddr, end_vaddr);
+        let huge = chunk_huge(
+            level,
+            level_size,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        );
+        if level_size <= 0 || covered <= 0 {
+            false
+        } else if level == 1 || huge {
+            leaf_plan_covers(
+                level,
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                start_vaddr + level_size,
+                start_paddr + level_size,
+                end_vaddr,
+            )
+        } else if covered <= end_vaddr - start_vaddr {
+            leaf_plan_covers(
+                level - 1,
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                start_vaddr,
+                start_paddr,
+                start_vaddr + covered,
+            ) && leaf_plan_covers(
+                level,
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                start_vaddr + covered,
+                start_paddr + covered,
+                end_vaddr,
+            )
+        } else {
+            false
+        }
+    }
 }
 
 pub open spec fn chunk_advance(chunk: PlannedChunk) -> int {
@@ -818,6 +991,158 @@ pub proof fn lemma_level_span_multiple(page_size: int, level_bits: Seq<usize>, l
             assert(level_span(page_size, level) == 68719476736);
         } else {
             assert(level_span(page_size, level) == 140737488355328);
+        }
+    }
+}
+
+pub proof fn lemma_leaf_plan_covers(
+    level: int,
+    page_size: int,
+    level_bits: Seq<usize>,
+    max_block_level: int,
+    allow_huge: bool,
+    start_vaddr: int,
+    start_paddr: int,
+    end_vaddr: int,
+)
+    requires
+        approved_geometry(page_size, level_bits),
+        1 <= level && level <= level_bits.len(),
+        start_vaddr >= 0,
+        start_vaddr % page_size == 0,
+    ensures
+        leaf_plan_covers(
+            level,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        ),
+    decreases
+        level,
+        if start_vaddr < end_vaddr { end_vaddr - start_vaddr } else { 0 },
+{
+    if start_vaddr >= end_vaddr {
+        assert(leaf_plan_covers(
+            level,
+            page_size,
+            level_bits,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        ));
+    } else {
+        let level_size = level_span(page_size, level);
+        lemma_approved_level_span(page_size, level_bits, level);
+        lemma_chunk_covered_props(level_size, start_vaddr, end_vaddr);
+        let covered = chunk_covered(level_size, start_vaddr, end_vaddr);
+        let huge = chunk_huge(
+            level,
+            level_size,
+            max_block_level,
+            allow_huge,
+            start_vaddr,
+            start_paddr,
+            end_vaddr,
+        );
+        if level == 1 || huge {
+            let next_vaddr = start_vaddr + level_size;
+            let next_paddr = start_paddr + level_size;
+            if next_vaddr < end_vaddr {
+                lemma_level_span_multiple(page_size, level_bits, level);
+                lemma_mod_adds(start_vaddr, level_size, page_size);
+                assert(next_vaddr % page_size == 0);
+                lemma_leaf_plan_covers(
+                    level,
+                    page_size,
+                    level_bits,
+                    max_block_level,
+                    allow_huge,
+                    next_vaddr,
+                    next_paddr,
+                    end_vaddr,
+                );
+            } else {
+                assert(leaf_plan_covers(
+                    level,
+                    page_size,
+                    level_bits,
+                    max_block_level,
+                    allow_huge,
+                    next_vaddr,
+                    next_paddr,
+                    end_vaddr,
+                ));
+            }
+            assert(leaf_plan_covers(
+                level,
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                start_vaddr,
+                start_paddr,
+                end_vaddr,
+            ));
+        } else {
+            assert(level > 1);
+            let child_end = start_vaddr + covered;
+            assert(covered > 0);
+            assert(covered <= end_vaddr - start_vaddr);
+            lemma_leaf_plan_covers(
+                level - 1,
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                start_vaddr,
+                start_paddr,
+                child_end,
+            );
+            if child_end < end_vaddr {
+                assert(covered < end_vaddr - start_vaddr);
+                assert(covered == level_size - start_vaddr % level_size);
+                assert(child_end == entry_boundary(start_vaddr, level_size));
+                lemma_level_span_multiple(page_size, level_bits, level);
+                lemma_boundary_page_aligned(start_vaddr, level_size, page_size);
+                assert(child_end % page_size == 0);
+                lemma_leaf_plan_covers(
+                    level,
+                    page_size,
+                    level_bits,
+                    max_block_level,
+                    allow_huge,
+                    child_end,
+                    start_paddr + covered,
+                    end_vaddr,
+                );
+            } else {
+                assert(leaf_plan_covers(
+                    level,
+                    page_size,
+                    level_bits,
+                    max_block_level,
+                    allow_huge,
+                    child_end,
+                    start_paddr + covered,
+                    end_vaddr,
+                ));
+            }
+            assert(leaf_plan_covers(
+                level,
+                page_size,
+                level_bits,
+                max_block_level,
+                allow_huge,
+                start_vaddr,
+                start_paddr,
+                end_vaddr,
+            ));
         }
     }
 }

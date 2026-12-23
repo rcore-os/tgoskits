@@ -18,8 +18,9 @@ use crate::verification::{
     chunk_decision_contract, chunk_huge, chunk_next_paddr, chunk_next_vaddr, entry_boundary,
     geometry_level_span_contract, level_span, mapping_request_acceptance_contract,
     mapping_request_valid, planned_chunk_valid, rounded_page_size, table_count,
-    table_frames_counts_contract, trace_end_paddr, trace_end_vaddr, trace_ordered,
-    walk_error_trace_contract, walk_ordered_coverage_contract,
+    table_frames_counts_contract, table_frames_error_contract, trace_end_paddr, trace_end_vaddr,
+    trace_ordered, walk_error_trace_contract, walk_ordered_coverage_contract,
+    walk_outcome_is_callback,
 };
 #[cfg(verus_only)]
 use crate::verification::{
@@ -81,22 +82,42 @@ pub(crate) struct WalkRange {
     pub end_vaddr: usize,
 }
 
-/// Error returned by the single-level chunk walker.
+/// Block-promotion policy shared by the pure planning steps.
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "verus", verus_verify)]
+pub(crate) struct WalkPolicy {
+    pub max_block_level: usize,
+    pub allow_huge: bool,
+}
+
+/// Outcome returned by the single-level chunk walker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "verus", verus_verify)]
-pub enum WalkError<E> {
-    VirtualAddressOverflow,
-    PhysicalAddressOverflow,
-    Callback(E),
+pub enum WalkOutcome {
+    Complete,
+    Callback {
+        completed: usize,
+        attempted: PlannedChunk,
+    },
+    VirtualAddressOverflow {
+        completed: usize,
+        base: usize,
+        advance: usize,
+    },
+    PhysicalAddressOverflow {
+        completed: usize,
+        base: usize,
+        advance: usize,
+    },
 }
 
 /// Error returned by structural frame counting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "verus", verus_verify)]
 pub enum FrameCountError {
-    VirtualAddress,
-    PhysicalAddress,
-    TooManyFrames,
+    VirtualAddress { base: usize, advance: usize },
+    PhysicalAddress { base: usize, advance: usize },
+    TooManyFrames { frames: usize, additional: usize },
 }
 
 /// Computes the byte span represented by `level` for the supplied geometry.
@@ -275,6 +296,24 @@ pub(crate) fn validate_mapping_request(
                 ret.huge,
                 ret.leaf,
             ),
+            ret.covered as int == chunk_covered(
+                level_size as int,
+                vaddr as int,
+                end_vaddr as int,
+            ),
+            ret.covered > 0,
+            ret.covered <= level_size,
+            ret.huge == chunk_huge(
+                level as int,
+                level_size as int,
+                max_block_level as int,
+                allow_huge,
+                vaddr as int,
+                paddr as int,
+                end_vaddr as int,
+            ),
+            ret.leaf == (level == 1 || ret.huge),
+            ret.huge ==> vaddr % level_size == 0,
     )
 )]
 pub(crate) fn decide_chunk(
@@ -316,47 +355,63 @@ pub(crate) fn decide_chunk(
             range.start_vaddr <= range.end_vaddr,
             range.start_vaddr % page_size == 0,
             forall|chunk: PlannedChunk| call_requires(visit, (chunk,)),
+            (*callback_error) is None,
         ensures
             #[verifier::proof_note("chunk_walk_ordered_coverage")]
             walk_ordered_coverage_contract(
                 page_size as int,
+                level_bits@,
                 level as int,
                 level_span(page_size as int, level as int),
-                max_block_level as int,
-                allow_huge,
+                policy.max_block_level as int,
+                policy.allow_huge,
                 range.start_vaddr as int,
                 range.start_paddr as int,
                 range.end_vaddr as int,
-                ret is Ok,
+                ret,
             ),
             #[verifier::proof_note("chunk_walk_stops_on_error")]
             walk_error_trace_contract(
                 page_size as int,
                 level as int,
                 level_span(page_size as int, level as int),
-                max_block_level as int,
-                allow_huge,
+                policy.max_block_level as int,
+                policy.allow_huge,
                 range.start_vaddr as int,
                 range.start_paddr as int,
                 range.end_vaddr as int,
-                ret is Err,
+                ret,
             ),
+            walk_outcome_is_callback(ret) ==> (*final(callback_error)) is Some,
+            !walk_outcome_is_callback(ret) ==> (*final(callback_error)) is None,
     )
 )]
 pub(crate) fn for_each_planned_chunk<E>(
     level: usize,
     page_size: usize,
     level_bits: &[usize],
-    max_block_level: usize,
-    allow_huge: bool,
+    policy: WalkPolicy,
     range: WalkRange,
+    callback_error: &mut Option<E>,
     mut visit: impl FnMut(PlannedChunk) -> Result<(), E>,
-) -> Result<(), WalkError<E>> {
+) -> WalkOutcome {
     let WalkRange {
         start_vaddr,
         start_paddr,
         end_vaddr,
     } = range;
+    let WalkPolicy {
+        max_block_level,
+        allow_huge,
+    } = policy;
+    #[cfg(verus_only)]
+    proof! {
+        assert(start_vaddr == range.start_vaddr);
+        assert(start_paddr == range.start_paddr);
+        assert(end_vaddr == range.end_vaddr);
+        assert(max_block_level == policy.max_block_level);
+        assert(allow_huge == policy.allow_huge);
+    }
     #[cfg(verus_only)]
     proof_decl! {
         let ghost mut log: Seq<PlannedChunk> = Seq::empty();
@@ -387,6 +442,7 @@ pub(crate) fn for_each_planned_chunk<E>(
     }
     let mut vaddr = start_vaddr;
     let mut paddr = start_paddr;
+    let mut completed = 0usize;
 
     #[cfg_attr(
         feature = "verus",
@@ -395,6 +451,12 @@ pub(crate) fn for_each_planned_chunk<E>(
                 approved_geometry(page_size as int, level_bits@),
                 usize::BITS == 64,
                 1 <= level && level <= level_bits@.len(),
+                start_vaddr == range.start_vaddr,
+                start_paddr == range.start_paddr,
+                end_vaddr == range.end_vaddr,
+                max_block_level == policy.max_block_level,
+                allow_huge == policy.allow_huge,
+                (*callback_error) is None,
                 page_size > 0,
                 level_size > 0,
                 level_size as int == level_span(page_size as int, level as int),
@@ -421,6 +483,8 @@ pub(crate) fn for_each_planned_chunk<E>(
                 vaddr < end_vaddr ==> vaddr % page_size == 0,
                 trace_end_vaddr(log, start_vaddr as int) == vaddr as int,
                 trace_end_paddr(log, start_paddr as int) == paddr as int,
+                completed as int == log.len(),
+                completed as int <= vaddr as int - start_vaddr as int,
             decreases
                 if vaddr < end_vaddr {
                     end_vaddr - vaddr
@@ -464,7 +528,32 @@ pub(crate) fn for_each_planned_chunk<E>(
         } else {
             match vaddr.checked_add(decision.covered) {
                 Some(end) => end,
-                None => return Err(WalkError::VirtualAddressOverflow),
+                None => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(vaddr as int + decision.covered as int
+                            > usize::MAX as int);
+                        assert(exists|trace: Seq<PlannedChunk>| (
+                            trace_ordered(
+                                page_size as int,
+                                level as int,
+                                level_size as int,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                                trace,
+                            )
+                            && trace.len() == completed as int
+                        ));
+                    }
+                    return WalkOutcome::VirtualAddressOverflow {
+                        completed,
+                        base: vaddr,
+                        advance: decision.covered,
+                    };
+                }
             }
         };
         let chunk = PlannedChunk {
@@ -476,10 +565,6 @@ pub(crate) fn for_each_planned_chunk<E>(
             leaf: decision.leaf,
             table_end_vaddr,
         };
-        match visit(chunk) {
-            Ok(()) => {}
-            Err(error) => return Err(WalkError::Callback(error)),
-        }
         #[cfg(verus_only)]
         proof! {
             assert(chunk.start_vaddr as int % page_size as int == 0);
@@ -577,6 +662,78 @@ pub(crate) fn for_each_planned_chunk<E>(
                     assert(old.table_end_vaddr as int % level_size as int == 0);
                 }
             }
+            assert(exists|trace: Seq<PlannedChunk>| (
+                trace_ordered(
+                    page_size as int,
+                    level as int,
+                    level_size as int,
+                    max_block_level as int,
+                    allow_huge,
+                    start_vaddr as int,
+                    start_paddr as int,
+                    end_vaddr as int,
+                    trace,
+                )
+                && trace.len() == completed as int
+                && planned_chunk_valid(
+                    page_size as int,
+                    level as int,
+                    level_size as int,
+                    max_block_level as int,
+                    allow_huge,
+                    end_vaddr as int,
+                    chunk,
+                )
+                && chunk.start_vaddr as int == trace_end_vaddr(trace, start_vaddr as int)
+                && chunk.start_paddr as int == trace_end_paddr(trace, start_paddr as int)
+                && chunk.start_paddr as int - start_paddr as int
+                    == chunk.start_vaddr as int - start_vaddr as int
+            ));
+        }
+        match visit(chunk) {
+            Ok(()) => {}
+            Err(error) => {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(exists|trace: Seq<PlannedChunk>| (
+                        trace_ordered(
+                            page_size as int,
+                            level as int,
+                            level_size as int,
+                            max_block_level as int,
+                            allow_huge,
+                            start_vaddr as int,
+                            start_paddr as int,
+                            end_vaddr as int,
+                            trace,
+                        )
+                        && trace.len() == completed as int
+                        && planned_chunk_valid(
+                            page_size as int,
+                            level as int,
+                            level_size as int,
+                            max_block_level as int,
+                            allow_huge,
+                            end_vaddr as int,
+                            chunk,
+                        )
+                        && chunk.start_vaddr as int
+                            == trace_end_vaddr(trace, start_vaddr as int)
+                        && chunk.start_paddr as int
+                            == trace_end_paddr(trace, start_paddr as int)
+                        && chunk.start_paddr as int - start_paddr as int
+                            == chunk.start_vaddr as int - start_vaddr as int
+                    ));
+                }
+                *callback_error = Some(error);
+                return WalkOutcome::Callback {
+                    completed,
+                    attempted: chunk,
+                };
+            }
+        }
+        #[cfg(verus_only)]
+        proof! {
             log = log.push(chunk);
             assert(trace_ordered(
                 page_size as int,
@@ -589,22 +746,102 @@ pub(crate) fn for_each_planned_chunk<E>(
                 end_vaddr as int,
                 log,
             ));
+            assert(log.len() as int == completed as int + 1);
+            assert(vaddr < usize::MAX);
+            assert(completed < usize::MAX);
+        }
+        completed += 1;
+        #[cfg(verus_only)]
+        proof! {
+            assert(completed as int == log.len());
         }
 
         if decision.leaf {
             match vaddr.checked_add(level_size) {
                 Some(next) => vaddr = next,
-                None => return Err(WalkError::VirtualAddressOverflow),
+                None => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(vaddr as int + level_size as int > usize::MAX as int);
+                        assert(exists|trace: Seq<PlannedChunk>| (
+                            trace_ordered(
+                                page_size as int,
+                                level as int,
+                                level_size as int,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                                trace,
+                            )
+                            && trace.len() == completed as int
+                        ));
+                    }
+                    return WalkOutcome::VirtualAddressOverflow {
+                        completed,
+                        base: vaddr,
+                        advance: level_size,
+                    };
+                }
             }
             match paddr.checked_add(level_size) {
                 Some(next) => paddr = next,
-                None => return Err(WalkError::PhysicalAddressOverflow),
+                None => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(paddr as int + level_size as int > usize::MAX as int);
+                        assert(exists|trace: Seq<PlannedChunk>| (
+                            trace_ordered(
+                                page_size as int,
+                                level as int,
+                                level_size as int,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                                trace,
+                            )
+                            && trace.len() == completed as int
+                        ));
+                    }
+                    return WalkOutcome::PhysicalAddressOverflow {
+                        completed,
+                        base: paddr,
+                        advance: level_size,
+                    };
+                }
             }
         } else {
             vaddr = table_end_vaddr;
             match paddr.checked_add(decision.covered) {
                 Some(next) => paddr = next,
-                None => return Err(WalkError::PhysicalAddressOverflow),
+                None => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(paddr as int + decision.covered as int > usize::MAX as int);
+                        assert(exists|trace: Seq<PlannedChunk>| (
+                            trace_ordered(
+                                page_size as int,
+                                level as int,
+                                level_size as int,
+                                max_block_level as int,
+                                allow_huge,
+                                start_vaddr as int,
+                                start_paddr as int,
+                                end_vaddr as int,
+                                trace,
+                            )
+                            && trace.len() == completed as int
+                        ));
+                    }
+                    return WalkOutcome::PhysicalAddressOverflow {
+                        completed,
+                        base: paddr,
+                        advance: decision.covered,
+                    };
+                }
             }
         }
         #[cfg(verus_only)]
@@ -682,6 +919,8 @@ pub(crate) fn for_each_planned_chunk<E>(
                     assert(vaddr % page_size == 0);
                 }
             }
+            assert(chunk_advance(chunk) >= 1);
+            assert(completed as int <= vaddr as int - start_vaddr as int);
         }
     }
     #[cfg(verus_only)]
@@ -770,8 +1009,18 @@ pub(crate) fn for_each_planned_chunk<E>(
             && trace_end_paddr(trace, start_paddr as int) - start_paddr as int
                 == trace_end_vaddr(trace, start_vaddr as int) - start_vaddr as int
         ));
+        crate::verification::lemma_leaf_plan_covers(
+            level as int,
+            page_size as int,
+            level_bits@,
+            max_block_level as int,
+            allow_huge,
+            start_vaddr as int,
+            start_paddr as int,
+            end_vaddr as int,
+        );
     }
-    Ok(())
+    WalkOutcome::Complete
 }
 
 /// Counts one new child-table frame per descended chunk, including descendants.
@@ -791,14 +1040,15 @@ pub(crate) fn for_each_planned_chunk<E>(
                 level as int,
                 page_size as int,
                 level_bits@,
-                max_block_level as int,
-                allow_huge,
+                policy.max_block_level as int,
+                policy.allow_huge,
                 range.start_vaddr as int,
                 range.start_paddr as int,
                 range.end_vaddr as int,
                 ret is Ok,
                 if ret is Ok { ret->Ok_0 as int } else { 0int },
             ),
+            table_frames_error_contract(ret),
         decreases
             level,
     )
@@ -807,8 +1057,7 @@ pub(crate) fn table_frames(
     level: usize,
     page_size: usize,
     level_bits: &[usize],
-    max_block_level: usize,
-    allow_huge: bool,
+    policy: WalkPolicy,
     range: WalkRange,
 ) -> Result<usize, FrameCountError> {
     let WalkRange {
@@ -816,6 +1065,18 @@ pub(crate) fn table_frames(
         start_paddr,
         end_vaddr,
     } = range;
+    let WalkPolicy {
+        max_block_level,
+        allow_huge,
+    } = policy;
+    #[cfg(verus_only)]
+    proof! {
+        assert(start_vaddr == range.start_vaddr);
+        assert(start_paddr == range.start_paddr);
+        assert(end_vaddr == range.end_vaddr);
+        assert(max_block_level == policy.max_block_level);
+        assert(allow_huge == policy.allow_huge);
+    }
     if level == 1 {
         #[cfg(verus_only)]
         proof! {
@@ -853,6 +1114,11 @@ pub(crate) fn table_frames(
                 approved_geometry(page_size as int, level_bits@),
                 usize::BITS == 64,
                 1 <= level && level <= level_bits@.len(),
+                start_vaddr == range.start_vaddr,
+                start_paddr == range.start_paddr,
+                end_vaddr == range.end_vaddr,
+                max_block_level == policy.max_block_level,
+                allow_huge == policy.allow_huge,
                 page_size > 0,
                 level > 1,
                 level_size > 0,
@@ -995,16 +1261,44 @@ pub(crate) fn table_frames(
         if decision.leaf {
             match vaddr.checked_add(level_size) {
                 Some(next) => vaddr = next,
-                None => return Err(FrameCountError::VirtualAddress),
+                None => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(vaddr as int + level_size as int > usize::MAX as int);
+                    }
+                    return Err(FrameCountError::VirtualAddress {
+                        base: vaddr,
+                        advance: level_size,
+                    });
+                }
             }
             match paddr.checked_add(level_size) {
                 Some(next) => paddr = next,
-                None => return Err(FrameCountError::PhysicalAddress),
+                None => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(paddr as int + level_size as int > usize::MAX as int);
+                    }
+                    return Err(FrameCountError::PhysicalAddress {
+                        base: paddr,
+                        advance: level_size,
+                    });
+                }
             }
         } else {
             let child_end = match vaddr.checked_add(decision.covered) {
                 Some(end) => end,
-                None => return Err(FrameCountError::VirtualAddress),
+                None => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(vaddr as int + decision.covered as int
+                            > usize::MAX as int);
+                    }
+                    return Err(FrameCountError::VirtualAddress {
+                        base: vaddr,
+                        advance: decision.covered,
+                    });
+                }
             };
             #[cfg(verus_only)]
             proof! {
@@ -1019,8 +1313,7 @@ pub(crate) fn table_frames(
                 level - 1,
                 page_size,
                 level_bits,
-                max_block_level,
-                allow_huge,
+                policy,
                 WalkRange {
                     start_vaddr: vaddr,
                     start_paddr: paddr,
@@ -1042,11 +1335,30 @@ pub(crate) fn table_frames(
             }
             frames = match frames.checked_add(1) {
                 Some(frames) => frames,
-                None => return Err(FrameCountError::TooManyFrames),
+                None => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(frames as int + 1 > usize::MAX as int);
+                    }
+                    return Err(FrameCountError::TooManyFrames {
+                        frames,
+                        additional: 1,
+                    });
+                }
             };
             frames = match frames.checked_add(descendants) {
                 Some(frames) => frames,
-                None => return Err(FrameCountError::TooManyFrames),
+                None => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(frames as int + descendants as int
+                            > usize::MAX as int);
+                    }
+                    return Err(FrameCountError::TooManyFrames {
+                        frames,
+                        additional: descendants,
+                    });
+                }
             };
             #[cfg(verus_only)]
             proof! {
@@ -1071,7 +1383,17 @@ pub(crate) fn table_frames(
             vaddr = child_end;
             match paddr.checked_add(decision.covered) {
                 Some(next) => paddr = next,
-                None => return Err(FrameCountError::PhysicalAddress),
+                None => {
+                    #[cfg(verus_only)]
+                    proof! {
+                        assert(paddr as int + decision.covered as int
+                            > usize::MAX as int);
+                    }
+                    return Err(FrameCountError::PhysicalAddress {
+                        base: paddr,
+                        advance: decision.covered,
+                    });
+                }
             }
             #[cfg(verus_only)]
             proof! {

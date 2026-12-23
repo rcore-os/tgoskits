@@ -2,7 +2,7 @@ use crate::{
     FrameAllocator, PageTableEntry, PagingError, PagingResult, PhysAddr, PteConfigOf, TableMeta,
     VirtAddr,
     frame::Frame,
-    plan::{FrameCountError, WalkError, WalkRange},
+    plan::{FrameCountError, WalkOutcome, WalkPolicy, WalkRange},
 };
 
 /// 页表映射配置
@@ -100,17 +100,21 @@ impl<C: Copy> MapRecursiveConfig<C> {
         self,
         mut visit: impl FnMut(MapChunk<C>) -> PagingResult,
     ) -> PagingResult {
-        crate::plan::for_each_planned_chunk(
+        let mut callback_error = None;
+        let outcome = crate::plan::for_each_planned_chunk(
             self.level,
             T::PAGE_SIZE,
             T::LEVEL_BITS,
-            T::MAX_BLOCK_LEVEL,
-            self.allow_huge,
+            WalkPolicy {
+                max_block_level: T::MAX_BLOCK_LEVEL,
+                allow_huge: self.allow_huge,
+            },
             WalkRange {
                 start_vaddr: self.start_vaddr.as_usize(),
                 start_paddr: self.start_paddr.as_usize(),
                 end_vaddr: self.end_vaddr.as_usize(),
             },
+            &mut callback_error,
             |chunk| {
                 if chunk.leaf {
                     visit(MapChunk::Leaf {
@@ -130,16 +134,20 @@ impl<C: Copy> MapRecursiveConfig<C> {
                     }))
                 }
             },
-        )
-        .map_err(|error| match error {
-            WalkError::VirtualAddressOverflow => {
-                PagingError::address_overflow("page-table address advance overflow")
-            }
-            WalkError::PhysicalAddressOverflow => {
-                PagingError::address_overflow("Physical address advance in map")
-            }
-            WalkError::Callback(error) => error,
-        })
+        );
+        match outcome {
+            WalkOutcome::Complete => Ok(()),
+            WalkOutcome::Callback { .. } => match callback_error {
+                Some(error) => Err(error),
+                None => unreachable!("callback failure without error payload"),
+            },
+            WalkOutcome::VirtualAddressOverflow { .. } => Err(PagingError::address_overflow(
+                "page-table address advance overflow",
+            )),
+            WalkOutcome::PhysicalAddressOverflow { .. } => Err(PagingError::address_overflow(
+                "Physical address advance in map",
+            )),
+        }
     }
 
     pub(crate) fn table_frames<T: TableMeta>(self) -> PagingResult<usize> {
@@ -147,22 +155,24 @@ impl<C: Copy> MapRecursiveConfig<C> {
             self.level,
             T::PAGE_SIZE,
             T::LEVEL_BITS,
-            T::MAX_BLOCK_LEVEL,
-            self.allow_huge,
+            WalkPolicy {
+                max_block_level: T::MAX_BLOCK_LEVEL,
+                allow_huge: self.allow_huge,
+            },
             WalkRange {
                 start_vaddr: self.start_vaddr.as_usize(),
                 start_paddr: self.start_paddr.as_usize(),
                 end_vaddr: self.end_vaddr.as_usize(),
             },
         )
-        .map_err(|error| match error {
-            FrameCountError::VirtualAddress => {
+        .map_err(|failure| match failure {
+            FrameCountError::VirtualAddress { .. } => {
                 PagingError::address_overflow("page-table address advance overflow")
             }
-            FrameCountError::PhysicalAddress => {
+            FrameCountError::PhysicalAddress { .. } => {
                 PagingError::address_overflow("Physical address advance in map")
             }
-            FrameCountError::TooManyFrames => {
+            FrameCountError::TooManyFrames { .. } => {
                 PagingError::address_overflow("Page-table frame count")
             }
         })

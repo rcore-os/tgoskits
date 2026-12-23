@@ -108,8 +108,10 @@ PACKAGE = PackageRequirements(
                 "page_table_generic::verification::chunk_next_vaddr",
                 "page_table_generic::verification::chunk_next_paddr",
                 "page_table_generic::verification::align_up_page",
+                "page_table_generic::verification::leaf_plan_covers",
+                "page_table_generic::verification::lemma_leaf_plan_covers",
             ),
-            domain="All request lengths, addresses and valid levels on the approved geometries; successful chunks advance in ordered address order with preserved virtual/physical offset, exact huge eligibility and only final-segment padding.",
+            domain="All request lengths, addresses and valid levels on the approved geometries; successful chunks advance in ordered address order with preserved virtual/physical offset, exact huge eligibility and only final-segment padding, and the recursive leaf proof view composes each non-leaf child range with the same-level remainder to cover the rounded page range without gaps or overlap.",
             assumptions=_APPROVED_GEOMETRIES + " start is page aligned, start <= end, and the observer callback has no preconditions; no request-length unwinding bound is used.",
         ),
         PropertyRequirement(
@@ -118,11 +120,12 @@ PACKAGE = PackageRequirements(
             production_functions=("page_table_generic::plan::for_each_planned_chunk",),
             proof_entries=(
                 "page_table_generic::verification::walk_error_trace_contract",
+                "page_table_generic::verification::walk_outcome_is_callback",
                 "page_table_generic::verification::trace_ordered",
                 "page_table_generic::verification::planned_chunk_valid",
             ),
             domain="Callback failure and checked virtual/physical advance overflow during any approved geometry walk.",
-            assumptions="The callback may return an error on any invocation; the returned error is propagated without a subsequent callback and the completed visits form an ordered prefix.",
+            assumptions="The callback may return an error on any invocation; `callback_error` starts `None`, the callback error is stored there unchanged on the failing visit without a subsequent callback, and the completed visits form an ordered prefix followed by the attempted valid chunk.",
         ),
         PropertyRequirement(
             name="table_frames_counts_child_edges",
@@ -130,13 +133,14 @@ PACKAGE = PackageRequirements(
             production_functions=("page_table_generic::plan::table_frames",),
             proof_entries=(
                 "page_table_generic::verification::table_frames_counts_contract",
+                "page_table_generic::verification::table_frames_error_contract",
                 "page_table_generic::verification::table_count",
                 "page_table_generic::verification::lemma_approved_level_span",
                 "page_table_generic::verification::lemma_table_count_step",
                 "page_table_generic::verification::lemma_table_count_zero",
             ),
             domain="All valid levels and request lengths on the approved geometries; count one new frame per descended child table plus descendants, excluding the existing root.",
-            assumptions=_APPROVED_GEOMETRIES + " virtual start is page aligned and start <= end; reuse is not modeled so the count is an upper bound; checked arithmetic rejects overflow instead of wrapping.",
+            assumptions=_APPROVED_GEOMETRIES + " virtual start is page aligned and start <= end; reuse is not modeled so the count is an upper bound; successful results equal the structural count and error results carry operands whose sum exceeds `usize::MAX`, so checked arithmetic rejects overflow instead of wrapping.",
         ),
     ),
 )
