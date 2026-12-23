@@ -24,8 +24,8 @@ pub unsafe extern "C" fn _head() -> ! {
         ".option pop",
         // text_offset
         ".quad {text_offset}",
-        // image_size
-        ".quad __kernel_load_end - _head",
+        // image_size (covers .bss and the CPU0 boot stack, matching Linux _end - _start)
+        ".quad __kernel_code_end - _head",
         // flags
         ".quad {flags}",
         // version + reserved
