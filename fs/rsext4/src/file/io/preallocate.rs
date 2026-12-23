@@ -35,7 +35,7 @@ pub fn preallocate_inode<B: BlockIo>(
         offset,
         len,
         options,
-        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
+        crate::file::WriteMetadataPolicy::UpdateWriteAccess,
     )
 }
 
@@ -46,7 +46,7 @@ pub(crate) fn preallocate_inode_with_policy<B: BlockIo>(
     offset: u64,
     len: u64,
     options: PreallocationOptions,
-    timestamps: crate::file::WriteTimestampPolicy,
+    policy: crate::file::WriteMetadataPolicy,
 ) -> Ext4Result<()> {
     if len == 0 {
         return Err(Ext4Error::invalid_input().with_operation("fallocate:zero_length"));
@@ -68,24 +68,39 @@ pub(crate) fn preallocate_inode_with_policy<B: BlockIo>(
     if !inode.uses_extents() {
         return Err(Ext4Error::unsupported().with_operation("fallocate:legacy_indirect"));
     }
+    if device.device_is_read_only() {
+        return Err(Ext4Error::read_only().with_operation("fallocate:read_only"));
+    }
+    let transaction_credits = preallocation_transaction_credits(fs)?;
     // Allocation skips blocks that are already mapped and may grow the size
     // over them, so an unfinished shrink must unmap the blocks it left past
     // the current size first.
     finish_pending_truncate(device, fs, inode_num)?;
     let mut inode = fs.get_inode_by_num(device, inode_num)?;
+    // Aligned with Linux `ext4_fallocate` (`file_modified` before dispatch):
+    // apply logical write metadata (mtime/ctime and set-id clearing) once up
+    // front before any visible allocation, size growth, or zeroing so partial
+    // failures never leave modified data with stale privileges or timestamps,
+    // and multi-chunk allocations do not advance the clock repeatedly.
+    if policy == crate::file::WriteMetadataPolicy::UpdateWriteAccess {
+        let current_inode = inode;
+        inode = fs.with_metadata_transaction(device, 1, |fs, device| {
+            let mut updated_inode = current_inode;
+            fs.finalize_inode_update(
+                device,
+                inode_num,
+                &mut updated_inode,
+                Ext4InodeMetadataUpdate::write_access(),
+            )?;
+            fs.inodetable_cache.flush(device, inode_num)?;
+            Ok(updated_inode)
+        })?;
+    }
     let huge_file_feature = fs
         .superblock
         .has_feature_ro_compat(Ext4Superblock::EXT4_FEATURE_RO_COMPAT_HUGE_FILE);
-    let transaction_credits = preallocation_transaction_credits(fs)?;
     let old_size = inode.size();
-    let preserve_timestamps = timestamps == crate::file::WriteTimestampPolicy::Preserve;
-    // Aligned with Linux 7.2.10 `ext4_fallocate` (`file_modified`): every
-    // successful preallocation updates both `mtime` and `ctime` and clears
-    // set-id bits according to `timestamps`, regardless of `keep_size` or
-    // whether `i_size` grows.
-    let metadata_update = timestamps.into_metadata_update();
     let mut logical = start_lbn;
-    let mut allocated_any = false;
     let mut allocation_error = None;
 
     while logical < end_lbn {
@@ -121,7 +136,6 @@ pub(crate) fn preallocate_inode_with_policy<B: BlockIo>(
                     requested,
                     huge_file_feature,
                     counters_before: &counters_before,
-                    metadata_update,
                 },
             )
         });
@@ -129,7 +143,6 @@ pub(crate) fn preallocate_inode_with_policy<B: BlockIo>(
             Ok((updated_inode, allocated)) => {
                 inode = updated_inode;
                 logical += u64::from(allocated);
-                allocated_any = true;
             }
             Err(error) => {
                 allocation_error = Some(error);
@@ -138,32 +151,26 @@ pub(crate) fn preallocate_inode_with_policy<B: BlockIo>(
         }
     }
 
-    let mut size_extended = false;
     if !options.keep_size {
         let allocated_end = core::cmp::min(logical.saturating_mul(block_size), end);
         if allocated_end > old_size {
-            size_extended = true;
             let current_inode = inode;
             let size_result = fs.with_metadata_transaction(device, 1, |fs, device| {
                 let mut updated_inode = current_inode;
                 updated_inode.i_size_lo = allocated_end as u32;
                 updated_inode.i_size_high = (allocated_end >> 32) as u32;
-                fs.finalize_inode_update(device, inode_num, &mut updated_inode, metadata_update)?;
+                fs.finalize_inode_update(
+                    device,
+                    inode_num,
+                    &mut updated_inode,
+                    Ext4InodeMetadataUpdate::preserve_write_metadata(),
+                )?;
                 fs.inodetable_cache.flush(device, inode_num)
             });
             if allocation_error.is_none() {
                 size_result?;
             }
         }
-    }
-
-    if allocation_error.is_none() && !preserve_timestamps && !allocated_any && !size_extended {
-        let current_inode = inode;
-        fs.with_metadata_transaction(device, 1, |fs, device| {
-            let mut updated_inode = current_inode;
-            fs.finalize_inode_update(device, inode_num, &mut updated_inode, metadata_update)?;
-            fs.inodetable_cache.flush(device, inode_num)
-        })?;
     }
 
     allocation_error.map_or(Ok(()), Err)
@@ -176,7 +183,6 @@ struct PreallocationChunk<'a> {
     requested: u32,
     huge_file_feature: bool,
     counters_before: &'a [GroupCounters],
-    metadata_update: Ext4InodeMetadataUpdate,
 }
 
 fn preallocation_transaction_credits(fs: &Ext4FileSystem) -> Ext4Result<usize> {
@@ -222,7 +228,6 @@ fn allocate_unwritten_extent_chunk<B: BlockIo>(
         requested,
         huge_file_feature,
         counters_before,
-        metadata_update,
     } = chunk;
     let block_size = fs.block_size() as u32;
     let mut accounting_check = inode;
@@ -250,7 +255,12 @@ fn allocate_unwritten_extent_chunk<B: BlockIo>(
     let extent = Ext4Extent::new_unwritten(logical, first.raw(), allocated)
         .ok_or_else(|| Ext4Error::corrupted().with_operation("fallocate:extent_length"))?;
     ExtentTree::with_filesystem(&mut inode, fs, inode_num).insert_extent(fs, extent, device)?;
-    fs.finalize_inode_update(device, inode_num, &mut inode, metadata_update)?;
+    fs.finalize_inode_update(
+        device,
+        inode_num,
+        &mut inode,
+        Ext4InodeMetadataUpdate::preserve_write_metadata(),
+    )?;
     fs.inodetable_cache.flush(device, inode_num)?;
     fs.flush_changed_group_metadata(device, counters_before)?;
     fs.sync_superblock(device)?;

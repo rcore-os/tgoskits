@@ -179,11 +179,12 @@ pub struct InodeMetadataUpdate {
     pub mtime: Option<Ext4Timestamp>,
     /// Replacement status-change timestamp.
     ///
-    /// When `None`, standalone callers leave the inode unchanged if all other
-    /// fields are also `None`, and otherwise advance `ctime` to the filesystem
-    /// clock. `Some(Ext4TimeSpec::Omit)` preserves the existing `ctime` (and is
-    /// a no-op when all other fields are `None`); `Some(Ext4TimeSpec::Now)`
-    /// advances `ctime` even when all other fields are `None`.
+    /// When `None`, the inode is left unchanged if all other fields are also
+    /// `None`, and otherwise `ctime` advances to the filesystem clock.
+    /// `Some(Ext4TimeSpec::Omit)` preserves the existing `ctime` (and is a
+    /// no-op when all other fields are `None`); `Some(Ext4TimeSpec::Now)`
+    /// advances `ctime` even when all other fields are `None`;
+    /// `Some(Ext4TimeSpec::Set(ts))` stores `ts` explicitly.
     pub ctime: Option<Ext4TimeSpec>,
     /// Replacement project identifier when supported by the filesystem.
     pub project_id: Option<u32>,

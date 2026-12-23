@@ -74,21 +74,15 @@ pub(crate) use xattr::{get_inode_xattr, list_inode_xattrs, remove_inode_xattr, s
 
 pub(crate) use crate::dir::ParentDirEntry;
 
-/// Controls whether a block-data or range operation mutates logical inode
-/// timestamps and set-id privilege bits.
+/// Controls whether a block-data or range operation applies logical write
+/// metadata (`mtime`/`ctime` advancement and set-id clearing).
+///
+/// `Preserve` is reserved for pre-publication staging (such as unwritten-write
+/// preparation) where no visible data or size change has been published yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WriteTimestampPolicy {
+pub(crate) enum WriteMetadataPolicy {
     UpdateWriteAccess,
     Preserve,
-}
-
-impl WriteTimestampPolicy {
-    pub(crate) fn into_metadata_update(self) -> Ext4InodeMetadataUpdate {
-        match self {
-            Self::UpdateWriteAccess => Ext4InodeMetadataUpdate::write_access(),
-            Self::Preserve => Ext4InodeMetadataUpdate::preserve_timestamps(),
-        }
-    }
 }
 
 /// Returns the directory-entry type Linux derives from a recognized inode mode.

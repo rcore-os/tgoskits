@@ -34,7 +34,7 @@ pub(super) fn prepare_unwritten_write<B: BlockIo>(
         aligned_offset,
         aligned_len,
         PreallocationOptions::KEEP_SIZE,
-        WriteTimestampPolicy::Preserve,
+        WriteMetadataPolicy::Preserve,
     )?;
     let mut inode = fs.get_inode_by_num(device, inode_num)?;
     let mut planned = Vec::new();

@@ -188,7 +188,7 @@ pub fn zero_range_inode<B: BlockIo>(
         PreallocationOptions {
             keep_size: options.keep_size,
         },
-        crate::file::WriteTimestampPolicy::Preserve,
+        crate::file::WriteMetadataPolicy::UpdateWriteAccess,
     )?;
     let block_bytes = fs.block_size() as u64;
     let full_start = offset.div_ceil(block_bytes);
@@ -197,13 +197,7 @@ pub fn zero_range_inode<B: BlockIo>(
     convert_initialized_range_to_unwritten(
         device, fs, inode_num, &mut inode, full_start, full_end,
     )?;
-    zero_partial_mapped_blocks(device, fs, inode_num, &mut inode, offset, end)?;
-    fs.finalize_inode_update(
-        device,
-        inode_num,
-        &mut inode,
-        Ext4InodeMetadataUpdate::write_access(),
-    )
+    zero_partial_mapped_blocks(device, fs, inode_num, &mut inode, offset, end)
 }
 
 pub(super) fn checked_range_end(

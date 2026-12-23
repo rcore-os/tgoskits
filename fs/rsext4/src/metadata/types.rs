@@ -100,7 +100,7 @@ impl Ext4InodeMetadataUpdate {
         }
     }
 
-    pub(crate) fn preserve_timestamps() -> Self {
+    pub(crate) fn preserve_write_metadata() -> Self {
         Self {
             reason: Ext4MetadataReason::Write,
             ..Default::default()
