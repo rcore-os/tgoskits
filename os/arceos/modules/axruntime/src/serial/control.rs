@@ -1,10 +1,11 @@
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::collections::VecDeque;
 
 use rdif_serial::Config;
 
 use crate::{
     RuntimeError, RuntimeResult,
-    task::sync::{Mutex, RawSpinLock, WaitQueue},
+    completion::{self, Completion},
+    task::sync::RawSpinLock,
 };
 
 pub(super) const CONTROL_QUEUE_CAPACITY: usize = 32;
@@ -20,7 +21,7 @@ pub(super) enum ControlOp {
 
 pub(super) struct ControlCommand {
     pub(super) op: ControlOp,
-    completion: Arc<CommandCompletion>,
+    completion: Completion<RuntimeResult>,
 }
 
 impl ControlCommand {
@@ -29,15 +30,7 @@ impl ControlCommand {
     }
 }
 
-pub(super) struct DrainCompletion {
-    completion: Arc<CommandCompletion>,
-}
-
-impl DrainCompletion {
-    pub(super) fn complete(self, result: RuntimeResult) {
-        self.completion.complete(result);
-    }
-}
+pub(super) type DrainCompletion = Completion<RuntimeResult>;
 
 pub(super) enum ControlRequest {
     Command(ControlCommand),
@@ -56,34 +49,32 @@ impl ControlQueue {
     }
 
     pub(super) fn submit(&self, op: ControlOp, notify: impl FnOnce()) -> RuntimeResult {
-        let completion = Arc::new(CommandCompletion::new());
-        {
-            let mut requests = self.requests.lock_irqsave();
-            if requests.len() == CONTROL_QUEUE_CAPACITY {
-                return Err(RuntimeError::SerialControlBusy);
-            }
-            requests.push_back(ControlRequest::Command(ControlCommand {
-                op,
-                completion: completion.clone(),
-            }));
-        }
-        notify();
-        completion.wait()
+        self.enqueue(
+            |completion| ControlRequest::Command(ControlCommand { op, completion }),
+            notify,
+        )
     }
 
     pub(super) fn submit_drain(&self, notify: impl FnOnce()) -> RuntimeResult {
-        let completion = Arc::new(CommandCompletion::new());
+        self.enqueue(ControlRequest::DrainTx, notify)
+    }
+
+    fn enqueue(
+        &self,
+        request: impl FnOnce(Completion<RuntimeResult>) -> ControlRequest,
+        notify: impl FnOnce(),
+    ) -> RuntimeResult {
+        let (completion, waiter) = completion::pair();
+        let request = request(completion);
         {
             let mut requests = self.requests.lock_irqsave();
             if requests.len() == CONTROL_QUEUE_CAPACITY {
                 return Err(RuntimeError::SerialControlBusy);
             }
-            requests.push_back(ControlRequest::DrainTx(DrainCompletion {
-                completion: completion.clone(),
-            }));
+            requests.push_back(request);
         }
         notify();
-        completion.wait()
+        waiter.wait()
     }
 
     pub(super) fn try_pop(&self) -> Option<ControlRequest> {
@@ -92,32 +83,5 @@ impl ControlQueue {
 
     pub(super) fn has_pending(&self) -> bool {
         !self.requests.lock_irqsave().is_empty()
-    }
-}
-
-struct CommandCompletion {
-    result: Mutex<Option<RuntimeResult>>,
-    wait: WaitQueue,
-}
-
-impl CommandCompletion {
-    fn new() -> Self {
-        Self {
-            result: Mutex::new(None),
-            wait: WaitQueue::new(),
-        }
-    }
-
-    fn complete(&self, result: RuntimeResult) {
-        *self.result.lock() = Some(result);
-        self.wait.notify_all();
-    }
-
-    fn wait(&self) -> RuntimeResult {
-        self.wait.wait_until(|| self.result.lock().is_some());
-        self.result
-            .lock()
-            .take()
-            .expect("serial command completion was published without a result")
     }
 }

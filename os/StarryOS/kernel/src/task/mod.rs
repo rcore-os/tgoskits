@@ -1,6 +1,7 @@
 //! User task management.
 
 mod allocation;
+pub(crate) use allocation::{point as thread_allocation_point, try_arc as try_thread_arc};
 mod bounded_stack;
 mod cgroup_exit_invariant;
 mod cred;
@@ -367,6 +368,10 @@ pub(crate) fn new_test_process_data(
     tgid: PidRoleLease<Tgid>,
 ) -> Arc<ProcessData> {
     let parent = TidNumber::from(identity.root_number());
+    // A test thread may install this page table as soon as it is scheduled.
+    let mut aspace = crate::mm::new_user_aspace_empty().expect("allocate test address space");
+    crate::mm::copy_from_kernel(&mut aspace).expect("retain kernel mappings in test address space");
+    let mm = MmHandle::from_arc(Arc::new(Mutex::new(aspace))).expect("register test address space");
     ProcessData::new(
         Process::new_for_axtest(identity.clone()),
         identity,
@@ -377,19 +382,30 @@ pub(crate) fn new_test_process_data(
                 Arc::default(),
                 Arc::default(),
                 Default::default(),
-                Default::default(),
-                Default::default(),
+                "/".into(),
+                "/".into(),
             ),
-            MmHandle::from_arc(Arc::new(Mutex::new(
-                crate::mm::AddrSpace::new_empty(0x10000.into(), 0x10000).unwrap(),
-            )))
-            .unwrap(),
+            mm,
             Arc::default(),
             NsProxy::new_root(),
             None,
             parent,
         ),
     )
+}
+
+/// The caller must keep the PID reservation alive for the lifetime of the test thread.
+#[cfg(axtest)]
+pub(crate) fn new_test_user_thread(scope: scope_local::Scope) -> (PidReservation, Thread) {
+    let reservation = PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader)
+        .expect("reserve test process leader");
+    let identity = reservation.identity();
+    let tid = identity.acquire_role::<Tid>().expect("acquire test TID");
+    let tgid = identity.acquire_role::<Tgid>().expect("acquire test TGID");
+    let process = new_test_process_data(identity.clone(), tgid);
+    let thread = Thread::new(identity, tid, process, None, Default::default(), scope)
+        .expect("create test user thread");
+    (reservation, thread)
 }
 
 /// Axtest-only observation of the context in which `Process::group` acquires

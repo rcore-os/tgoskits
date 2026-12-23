@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, fmt, ops::Range, sync::Mutex, vec::Vec};
 
-use axvm_types::{GuestPhysAddr, HostPortAssignment, MappingFlags};
+use axvm_types::HostPortAssignment;
 
 use crate::{
     AxVmError, AxVmResult, VmKey,
@@ -12,8 +12,7 @@ use crate::{
 
 /// The lease covers all direct host access, including ports without a mapping.
 pub(crate) struct HostAccess {
-    pending: Vec<VmStage2Mapping>,
-    dma_blocker: Option<HostDmaBlocker>,
+    port_blocker: Option<HostDmaBlocker>,
     _lease: Option<HostIoLease>,
 }
 
@@ -24,8 +23,7 @@ impl HostAccess {
         ports: &[HostPortAssignment],
     ) -> AxVmResult<Self> {
         Ok(Self {
-            pending: layout.mappings().to_vec(),
-            dma_blocker: ports.first().map(|port| HostDmaBlocker::Port {
+            port_blocker: ports.first().map(|port| HostDmaBlocker::Port {
                 base: port.base,
                 length: port.length,
             }),
@@ -33,36 +31,8 @@ impl HostAccess {
         })
     }
 
-    pub(crate) fn overlaps_pending(&self, start: GuestPhysAddr, length: usize) -> bool {
-        self.pending
-            .iter()
-            .any(|m| m.gpa < start + length && start < m.gpa + m.size)
-    }
-
-    pub(crate) fn permits_fault(&self, addr: GuestPhysAddr, flags: MappingFlags) -> bool {
-        !flags.is_empty()
-            && (MappingFlags::READ | MappingFlags::WRITE).contains(flags)
-            && self
-                .pending
-                .iter()
-                .any(|m| m.gpa <= addr && addr < m.gpa + m.size && m.flags.contains(flags))
-    }
-
-    /// A partially installed batch can expose hardware too. Record the blocker
-    /// before the first page-table write and never clear it on a mapping error.
-    pub(super) fn activate(&mut self) -> Vec<VmStage2Mapping> {
-        if let Some(mapping) = self.pending.first() {
-            self.dma_blocker = Some(HostDmaBlocker::HostMapping {
-                guest_base: mapping.gpa,
-                host_base: mapping.hpa,
-                length: mapping.size,
-            });
-        }
-        std::mem::take(&mut self.pending)
-    }
-
-    pub(super) const fn dma_blocker(&self) -> Option<HostDmaBlocker> {
-        self.dma_blocker
+    pub(crate) const fn port_blocker(&self) -> Option<HostDmaBlocker> {
+        self.port_blocker
     }
 }
 
@@ -188,8 +158,8 @@ impl fmt::Display for HostDmaBlocker {
                 length,
             } => write!(
                 f,
-                "direct host mapping GPA={:#x} HPA={:#x} length={length:#x} has no DMA retirement \
-                 capability",
+                "cannot confirm DMA retirement for host assignment at GPA={:#x} HPA={:#x} \
+                 length={length:#x}",
                 guest_base.as_usize(),
                 host_base.as_usize(),
             ),
@@ -204,7 +174,7 @@ impl fmt::Display for HostDmaBlocker {
 
 #[cfg(all(test, feature = "host-test"))]
 mod tests {
-    use axvm_types::{AddressSpacePolicy, HostDeviceAssignment};
+    use axdevice::HostPassthroughMapping;
 
     use super::*;
     use crate::layout::build_address_layout;
@@ -212,34 +182,21 @@ mod tests {
     #[test]
     fn implicit_windows_exclude_other_owners_before_the_first_access() {
         let layout = build_address_layout(
-            AddressSpacePolicy::Passthrough,
             0x4000_0000,
             0x2000,
-            &[],
-            &[],
+            [HostPassthroughMapping::new(0x4000_0000, 0x4000_0000, 0x2000).unwrap()],
             &[],
             &[],
         )
         .unwrap();
         let reserve =
             |generation| HostAccess::reserve_mappings(VmKey::new(28, generation), &layout, &[]);
-        let mut owner = reserve(1).unwrap();
-        let page = GuestPhysAddr::from(0x4000_0000);
-        assert!(!owner.permits_fault(page, MappingFlags::EXECUTE));
-        assert!(!owner.permits_fault(page + 0x2000, MappingFlags::READ));
-        assert!(owner.permits_fault(page, MappingFlags::READ));
-        assert!(owner.overlaps_pending(page + 0x1000, 0x2000));
-        assert_eq!(owner.dma_blocker(), None);
+        let owner = reserve(1).unwrap();
+        assert_eq!(owner.port_blocker(), None);
         assert!(matches!(
             reserve(2),
             Err(AxVmError::ResourceConflict { .. })
         ));
-        assert_eq!(owner.activate(), layout.mappings());
-        assert!(matches!(
-            owner.dma_blocker(),
-            Some(HostDmaBlocker::HostMapping { .. })
-        ));
-        assert!(!owner.permits_fault(page, MappingFlags::WRITE));
         drop(owner);
         assert!(reserve(2).is_ok());
     }
@@ -248,11 +205,9 @@ mod tests {
     fn host_ports_and_mmio_are_reserved_together_in_separate_address_spaces() {
         let empty = VmAddressLayout::default();
         let page = build_address_layout(
-            AddressSpacePolicy::Passthrough,
             0xf000,
             0x1000,
-            &[],
-            &[],
+            [HostPassthroughMapping::new(0xf000, 0xf000, 0x1000).unwrap()],
             &[],
             &[],
         )
@@ -287,21 +242,12 @@ mod tests {
             base: 0xffe0,
             length: 8,
         }];
-        let mut other = HostAccess::reserve_mappings(VmKey::new(31, 1), &page, &adjacent).unwrap();
+        let other = HostAccess::reserve_mappings(VmKey::new(31, 1), &page, &adjacent).unwrap();
         assert_eq!(
-            other.dma_blocker(),
+            other.port_blocker(),
             Some(HostDmaBlocker::Port {
                 base: adjacent[0].base,
                 length: adjacent[0].length,
-            })
-        );
-        assert_eq!(other.activate(), page.mappings());
-        assert_eq!(
-            other.dma_blocker(),
-            Some(HostDmaBlocker::HostMapping {
-                guest_base: 0xf000.into(),
-                host_base: 0xf000.into(),
-                length: 0x1000,
             })
         );
         assert!(matches!(
@@ -318,23 +264,11 @@ mod tests {
         let layout = |ranges: &[(usize, usize)]| {
             let devices = ranges
                 .iter()
-                .map(|&(gpa, hpa)| HostDeviceAssignment {
-                    base_gpa: gpa,
-                    base_hpa: hpa,
-                    length: 0x100,
-                    ..Default::default()
+                .map(|&(gpa, hpa)| {
+                    HostPassthroughMapping::new(gpa as u64, hpa as u64, 0x100).unwrap()
                 })
                 .collect::<Vec<_>>();
-            build_address_layout(
-                AddressSpacePolicy::Virtualized,
-                0,
-                0x1_0000,
-                &devices,
-                &[],
-                &[],
-                &[],
-            )
-            .unwrap()
+            build_address_layout(0, 0x1_0000, devices, &[], &[]).unwrap()
         };
         let first = layout(&[(0x1000, 0x1000_0000)]);
         // Different GPAs and disjoint byte ranges still expose the same HPA page.

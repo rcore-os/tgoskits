@@ -9,7 +9,13 @@ sidebar_label: "配置维护"
 
 ## 1. 检查清单
 
-`load_catalog()` 读取传入的清单列表，展开 profile 后执行字段、影响范围、artifact 和 suite 注册校验。主计划使用 `MAIN_PLAN_MANIFESTS`，它在 `MAIN_MANIFESTS` 之外附加 `starry-apps.toml`、`axvisor-nightly.toml` 与共享的 `benchmarks.toml`，以便把 `benchmarks/{axvisor,starry}/**` 和 AxVisor nightly suite 路径的改动路由到对应 check；这些 check 的 phase 与自动 nightly 语义不会让它们进入静态或常规测试矩阵。仅把新的 TOML 文件放进目录，不会自动进入 `MAIN_MANIFESTS`。
+`load_catalog()` 读取传入的清单列表，展开 profile 后执行字段、影响范围、artifact 和 suite 注册校验。主计划使用 `MAIN_PLAN_MANIFESTS`，它在 `MAIN_MANIFESTS` 之外附加 `starry-apps.toml`、`axvisor-nightly.toml` 与共享的 `benchmarks.toml`，以便把 `benchmarks/{axvisor,starry}/**` 和 AxVisor nightly suite 路径的改动路由到对应 check；这些 check 的 phase 与自动 nightly 语义不会让它们进入静态或常规测试矩阵。仅把新的 TOML 文件放进目录，不会自动进入 `MAIN_MANIFESTS`。跨 OS 的 UEFI/AxLoader 启动检查由 `boot.toml` 登记在 Workspace；原生 Starry 板测归 `starry.toml`。有意的跨 OS 机器人对照场景仍保留其联合 suite 注册。
+
+新增用例优先使用已有 suite 注册和发现机制，不新增 CI 行。相同 runner/profile 与影响域的命令可以合并，例如 AxVisor AArch64 的多个 QEMU 组共用一次调用，按 Cargo identity 复用构建，独立准备各运行环境；ArceOS CPU/driver 套件可与相同 runner 的普通套件同一行运行。KVM/LVZ、时序特殊、物理板卡等不同条件不能强行合并。主 CI 规划器拒绝仅由 `apps/` 或 `benchmarks/` 路径/包触发且没有系统目标的独立检查；应用专属检查和 benchmark host 检查归对应工作流，工具本身的回归仍属 Workspace。
+
+新增成员时，说明现有契约与 suite 的缺口、独有失败信号、最小覆盖、资源 owner 和失败后的回滚。保留等价证据时优先复用启动：suite 建立共享 fixture，case 回滚自身资源。命名空间不能替代全局状态回滚；只有被测全局语义无法安全恢复或启动条件确实不兼容时才拆分启动。独立启动也不自动要求独立 CI 行。
+
+用例改名或合并时核对 catalog、路径路由、定向选择器、profile 前缀、超时和实际安装入口；历史迁移记录保留原证据，不当作当前选择器。只改名不计为覆盖或用例数量的减少。
 
 ### 1.1 文件与字段
 

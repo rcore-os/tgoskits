@@ -155,7 +155,7 @@ impl X86PciConfigFrontend {
         context: &mut dyn DeviceContext,
     ) -> DeviceResult {
         if window.data_offset.is_multiple_of(window.size) {
-            return self.binding.write_config_with_context(
+            return self.write_owned_config(
                 window.bdf,
                 window.register,
                 window.width,
@@ -176,7 +176,7 @@ impl X86PciConfigFrontend {
         for index in 0..window.size {
             let lane = ConfigOffset::new(window.register.value() + index as u16)
                 .map_err(pci_access_error)?;
-            self.binding.write_config_with_context(
+            self.write_owned_config(
                 window.bdf,
                 lane,
                 AccessWidth::Byte,
@@ -185,6 +185,35 @@ impl X86PciConfigFrontend {
             )?;
         }
         Ok(())
+    }
+
+    /// Writes one config access this port path cannot defer.
+    ///
+    /// The configuration port has no channel back to the VM control owner, so a
+    /// transition an endpoint handed over fails closed instead of being
+    /// published by the synchronous consumer.
+    fn write_owned_config(
+        &self,
+        bdf: PciBdf,
+        register: ConfigOffset,
+        width: AccessWidth,
+        value: u64,
+        context: &mut dyn DeviceContext,
+    ) -> DeviceResult {
+        match self
+            .binding
+            .write_config_with_context_owned(bdf, register, width, value, context)?
+        {
+            None => Ok(()),
+            Some(pending) => Err(DeviceError::InvalidState {
+                operation: "access x86 PCI configuration",
+                detail: alloc::format!(
+                    "function {} hands this transition to the VM control owner, which the \
+                     configuration port cannot carry",
+                    pending.bdf()
+                ),
+            }),
+        }
     }
 }
 

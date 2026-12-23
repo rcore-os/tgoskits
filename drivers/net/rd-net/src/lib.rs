@@ -150,22 +150,13 @@ impl RxQueue {
         Ok(submitted)
     }
 
-    /// Returns one completed packet and synchronizes its payload for the CPU.
+    /// Returns one CPU-readable packet from the driver.
     pub fn reclaim(&mut self) -> Option<RxCompletion> {
         let completion = self.queue.reclaim()?;
         self.posted = self
             .posted
             .checked_sub(1)
             .expect("RX driver reclaimed more buffers than were posted");
-        // A corrupted descriptor may report a length beyond both the queue
-        // contract and its actual allocation. Synchronize only memory the
-        // token owns, while preserving the raw length for the protocol owner
-        // to reject and recycle deterministically.
-        let sync_len = completion
-            .packet_len
-            .min(self.config.buf_size)
-            .min(completion.buffer.capacity());
-        completion.buffer.complete_for_cpu(sync_len);
         Some(completion)
     }
 
@@ -334,13 +325,17 @@ mod tests {
         alloc::{alloc_zeroed, dealloc},
         collections::VecDeque,
     };
-    use core::{num::NonZeroUsize, ptr::NonNull};
+    use core::{
+        num::NonZeroUsize,
+        ptr::NonNull,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use dma_api::{DmaAllocHandle, DmaConstraints, DmaError, DmaMapHandle};
 
     use super::*;
 
-    struct TestDma;
+    struct TestDma(AtomicUsize);
 
     impl TestDma {
         unsafe fn allocate(layout: Layout) -> Option<DmaAllocHandle> {
@@ -395,6 +390,10 @@ mod tests {
         }
 
         unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+
+        fn sync_alloc_for_cpu(&self, _: &DmaAllocHandle, _: usize, size: usize, _: DmaDirection) {
+            self.0.fetch_add(size, Ordering::Relaxed);
+        }
     }
 
     struct RetryRxQueue;
@@ -447,9 +446,14 @@ mod tests {
         }
     }
 
+    enum Received {
+        Dma(usize),
+        Copied(usize),
+    }
+
     struct ScriptedRxQueue {
         buffers: VecDeque<DmaBuffer>,
-        packet_lengths: VecDeque<usize>,
+        packets: VecDeque<Received>,
     }
 
     impl IRxQueue for ScriptedRxQueue {
@@ -472,15 +476,19 @@ mod tests {
         }
 
         fn reclaim(&mut self) -> Option<RxCompletion> {
-            Some(RxCompletion {
-                buffer: self.buffers.pop_front()?,
-                packet_len: self.packet_lengths.pop_front()?,
+            let mut buffer = self.buffers.pop_front()?;
+            Some(match self.packets.pop_front()? {
+                Received::Dma(length) => RxCompletion::from_dma(buffer, length),
+                Received::Copied(length) => {
+                    buffer.write_with_cpu(|data| data[..length].fill(0x5a));
+                    RxCompletion::from_cpu(buffer, length)
+                }
             })
         }
     }
 
     fn test_device_dma() -> DeviceDma {
-        static DMA: TestDma = TestDma;
+        static DMA: TestDma = TestDma(AtomicUsize::new(0));
         DeviceDma::new(
             dma_api::DmaDeviceInfo::new(
                 dma_api::DmaDomainId::Direct,
@@ -529,25 +537,40 @@ mod tests {
     }
 
     #[test]
-    fn oversized_completion_is_safely_reclaimed_and_preserves_the_raw_length() {
+    fn rx_synchronizes_only_device_writes_and_bounds_the_reported_length() {
         let queue = ScriptedRxQueue {
             buffers: VecDeque::new(),
-            packet_lengths: VecDeque::from([257, 64]),
+            packets: VecDeque::from([Received::Dma(257), Received::Copied(64)]),
         };
         let config = queue.config();
-        let pool = make_pool(&test_device_dma(), config, DmaDirection::FromDevice).unwrap();
+        static DMA: TestDma = TestDma(AtomicUsize::new(0));
+        let device = DeviceDma::new(
+            dma_api::DmaDeviceInfo::new(
+                dma_api::DmaDomainId::Direct,
+                dma_api::DmaCoherency::NonCoherent,
+                DmaConstraints::new(u64::MAX),
+            ),
+            &DMA,
+        );
+        let pool = make_pool(&device, config, DmaDirection::FromDevice).unwrap();
         let mut rx = RxQueue::new(Box::new(queue), pool);
         assert_eq!(rx.initial_refill(2).unwrap(), 2);
 
         let oversized = rx.reclaim().expect("the first descriptor must complete");
         assert_eq!(oversized.packet_len, 257);
         assert_eq!(oversized.buffer.capacity(), 256);
+        assert_eq!(DMA.0.load(Ordering::Relaxed), 256);
         rx.recycle(oversized.buffer).unwrap();
 
         let valid = rx
             .reclaim()
             .expect("the next descriptor must remain visible");
         assert_eq!(valid.packet_len, 64);
+        assert_eq!(
+            DMA.0.load(Ordering::Relaxed),
+            256,
+            "invalidating after a CPU copy can discard the frame"
+        );
         assert_eq!(rx.posted(), 1);
     }
 

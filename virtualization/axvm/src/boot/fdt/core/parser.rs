@@ -21,13 +21,13 @@ use std::{
     vec::Vec,
 };
 
-use axvmconfig::{
-    GuestConfig, GuestType, HostDeviceAssignment, ReservedAddressConfig, VmMemConfig,
-    VmMemMappingType,
-};
-use fdt_edit::{Fdt, Node, NodeType, PciRange, PciSpace};
+use axvmconfig::{GuestConfig, GuestProfile, HostDeviceAssignment, ReservedAddressConfig};
+use fdt_edit::{Fdt, Node, PciRange, PciSpace};
 
-use super::policy::DecodedInterrupt;
+use super::{
+    policy::DecodedInterrupt,
+    registers::{cpu_pci_ranges, cpu_registers},
+};
 use crate::{config::*, *};
 
 const PAGE_SIZE_4K: usize = 0x1000;
@@ -44,6 +44,49 @@ pub fn try_get_host_fdt() -> Option<&'static [u8]> {
     super::tree::host_fdt_bytes_from_ptr(fdt_vaddr.as_ptr()).inspect(|bytes| {
         trace!("Host FDT size: 0x{:x}", bytes.len());
     })
+}
+
+/// Resolve the single-channel SCMI doorbell from host firmware only. The
+/// matching identity-mapped mailbox must be part of this VM's assignments.
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) fn assigned_scmi_smc(host: &Fdt, devices: &[HostDeviceAssignment]) -> Option<u32> {
+    let mut calls = host.iter_node_ids().filter_map(|id| {
+        let node = host.node(id)?;
+        if !super::device::node_enabled(host, id)
+            || !node.compatibles().any(|name| name == "arm,scmi-smc")
+        {
+            return None;
+        }
+        let function = node.get_property("arm,smc-id")?.get_u32()?;
+        let mut channels = node.get_property("shmem")?.get_u32_iter();
+        let mailbox_id = host.get_by_phandle_id(channels.next()?.into())?;
+        let path = host.path_of(mailbox_id);
+        if channels.next().is_some()
+            || !super::device::node_enabled(host, mailbox_id)
+            || !host
+                .node(mailbox_id)?
+                .compatibles()
+                .any(|name| name == "arm,scmi-shmem")
+        {
+            return None;
+        }
+        let registers = cpu_registers(host, mailbox_id).ok()?;
+        let [range] = registers.as_slice() else {
+            return None;
+        };
+        devices
+            .iter()
+            .any(|device| {
+                device.name == path
+                    && device.base_gpa == device.base_hpa
+                    && device.base_hpa as u64 == range.start
+                    && device.length as u64 == range.end - range.start
+                    && device.length != 0
+            })
+            .then_some(function)
+    });
+    let function = calls.next()?;
+    calls.next().is_none().then_some(function)
 }
 
 pub fn setup_guest_fdt_from_vmm(
@@ -81,7 +124,7 @@ pub fn setup_guest_fdt_from_vmm(
         .filter(|name| name.as_str() != "/")
         .cloned()
         .collect::<Vec<_>>();
-    let base_is_root = crate_config.base.guest_type == GuestType::Passthrough
+    let base_is_root = crate_config.base.guest_type == GuestProfile::Passthrough
         && vm_cfg
             .pass_through_devices()
             .iter()
@@ -162,12 +205,6 @@ fn is_reserved_memory_path(node_path: &str) -> bool {
     node_path == "/reserved-memory" || node_path.starts_with("/reserved-memory/")
 }
 
-fn overlaps_memory_region(lhs_gpa: usize, lhs_size: usize, rhs: &VmMemConfig) -> bool {
-    let lhs_end = lhs_gpa.saturating_add(lhs_size);
-    let rhs_end = rhs.gpa.saturating_add(rhs.size);
-    lhs_gpa < rhs_end && rhs.gpa < lhs_end
-}
-
 fn align_down_4k(value: usize) -> usize {
     value & !(PAGE_SIZE_4K - 1)
 }
@@ -191,14 +228,6 @@ fn align_reserved_region_4k(gpa: usize, size: usize) -> Option<(usize, usize)> {
     let aligned_size = aligned_end.saturating_sub(aligned_gpa);
 
     (aligned_size > 0).then_some((aligned_gpa, aligned_size))
-}
-
-fn reserved_memory_regions(crate_cfg: &GuestConfig) -> impl Iterator<Item = &VmMemConfig> {
-    crate_cfg
-        .kernel
-        .memory_regions
-        .iter()
-        .filter(|region| region.map_type == VmMemMappingType::MapReserved)
 }
 
 fn excluded_device_paths(vm_cfg: &AxVMConfig, crate_cfg: &GuestConfig) -> Vec<String> {
@@ -267,19 +296,6 @@ fn push_reserved_address_range(
     ranges.push(merged);
 }
 
-fn node_regs(fdt: &Fdt, node_id: usize) -> Vec<fdt_edit::RegFixed> {
-    fdt.view_typed(node_id)
-        .map(|node| node.regs())
-        .unwrap_or_default()
-}
-
-fn node_pci_ranges(fdt: &Fdt, node_id: usize) -> Vec<PciRange> {
-    match fdt.view_typed(node_id) {
-        Some(NodeType::Pci(pci)) => pci.ranges().unwrap_or_default(),
-        _ => Vec::new(),
-    }
-}
-
 pub fn reserve_excluded_device_ranges(
     vm_cfg: &mut AxVMConfig,
     crate_cfg: &GuestConfig,
@@ -309,15 +325,15 @@ pub fn reserve_excluded_device_ranges(
         }
 
         exclude_node_interrupt_sources(vm_cfg, &fdt, node_id, decode_interrupt);
-        for reg in node_regs(&fdt, node_id) {
+        for reg in cpu_registers(&fdt, node_id)? {
             push_reserved_address_range(
                 &mut reserved_ranges,
                 &node_path,
-                reg.address as usize,
-                reg.size.unwrap_or(0) as usize,
+                reg.start as usize,
+                (reg.end - reg.start) as usize,
             );
         }
-        for range in node_pci_ranges(&fdt, node_id) {
+        for range in cpu_pci_ranges(&fdt, node_id)? {
             push_reserved_address_range(
                 &mut reserved_ranges,
                 &node_path,
@@ -422,47 +438,25 @@ fn is_partition_like_node(node: &Node, node_path: &str) -> bool {
         || node_path.contains("/partitions/")
 }
 
-fn should_skip_passthrough_node(
-    fdt: &Fdt,
-    node_id: usize,
+fn overlaps_guest_memory(
     node: &Node,
-    node_path: &str,
-    reserved_regions: &[VmMemConfig],
+    registers: &[core::ops::Range<u64>],
+    config: &GuestConfig,
 ) -> bool {
-    if !is_memory_like_compatible(node) {
-        return false;
-    }
-
-    for reg in node_regs(fdt, node_id) {
-        let gpa = reg.address as usize;
-        let size = reg.size.unwrap_or(0) as usize;
-        if size == 0 {
-            continue;
-        }
-
-        if let Some(region) = reserved_regions
-            .iter()
-            .find(|region| overlaps_memory_region(gpa, size, region))
-        {
-            debug!(
-                "Skipping passthrough node {} [{:#x}~{:#x}] because memory-like compatible \
-                 overlaps reserved region [{:#x}~{:#x}]",
-                node_path,
-                gpa,
-                gpa + size,
-                region.gpa,
-                region.gpa + region.size
-            );
-            return true;
-        }
-    }
-
-    false
+    is_memory_like_compatible(node)
+        && registers.iter().any(|reg| {
+            config
+                .kernel
+                .memory_regions
+                .iter()
+                .filter_map(|region| region.fixed_range())
+                .any(|(base, end)| reg.start < end && base < reg.end)
+        })
 }
 
-pub fn parse_reserved_memory_regions(crate_cfg: &GuestConfig, dtb: &[u8]) -> AxVmResult {
+pub(super) fn validate_reserved_memory(dtb: &[u8]) -> AxVmResult {
     let tree = super::tree::FdtTree::from_bytes(dtb)?;
-    super::reserved::validate_configured(tree.inner(), crate_cfg)
+    super::reserved::validate(tree.inner())
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -703,7 +697,6 @@ pub fn parse_passthrough_devices_address(
         .into_iter()
         .collect::<BTreeSet<_>>();
     vm_cfg.clear_pass_through_devices();
-    let reserved_regions: Vec<VmMemConfig> = reserved_memory_regions(crate_cfg).cloned().collect();
 
     for node_id in fdt.iter_node_ids() {
         let Some(node) = fdt.node(node_id) else {
@@ -720,39 +713,27 @@ pub fn parse_passthrough_devices_address(
             continue;
         }
 
-        if is_partition_like_node(node, &node_path)
-            || should_skip_passthrough_node(&fdt, node_id, node, &node_path, &reserved_regions)
-        {
+        if is_partition_like_node(node, &node_path) {
             continue;
         }
-
-        let node_name = node.name();
-        if node_name.starts_with("pcie@") || node_name.contains("pci") {
-            for (index, range) in node_pci_ranges(&fdt, node_id).iter().enumerate() {
+        let registers = cpu_registers(&fdt, node_id)?;
+        if overlaps_guest_memory(node, &registers, crate_cfg) {
+            continue;
+        }
+        if node.is_pci() {
+            for (index, range) in cpu_pci_ranges(&fdt, node_id)?.iter().enumerate() {
                 add_pci_ranges_config(vm_cfg, &node_path, range, index);
             }
-
-            for (index, reg) in node_regs(&fdt, node_id).iter().enumerate() {
-                add_device_address_config(
-                    vm_cfg,
-                    &node_path,
-                    reg.address as usize,
-                    reg.size.unwrap_or(0) as usize,
-                    index,
-                    Some("ecam"),
-                );
-            }
-        } else {
-            for (index, reg) in node_regs(&fdt, node_id).iter().enumerate() {
-                add_device_address_config(
-                    vm_cfg,
-                    &node_path,
-                    reg.address as usize,
-                    reg.size.unwrap_or(0) as usize,
-                    index,
-                    None,
-                );
-            }
+        }
+        for (index, reg) in registers.iter().enumerate() {
+            add_device_address_config(
+                vm_cfg,
+                &node_path,
+                reg.start as usize,
+                (reg.end - reg.start) as usize,
+                index,
+                node.is_pci().then_some("ecam"),
+            );
         }
     }
     Ok(())
@@ -838,8 +819,8 @@ pub fn update_provided_fdt(
 mod tests {
     use std::{string::ToString, vec, vec::Vec};
 
-    use axvm_types::{AddressSpacePolicy, HostDeviceAssignment};
-    use axvmconfig::{GuestConfig, GuestDevices, GuestType, PhysicalDeviceRef};
+    use axvm_types::HostDeviceAssignment;
+    use axvmconfig::{GuestConfig, GuestDevices, GuestProfile, PhysicalDeviceRef};
     use fdt_edit::{Fdt, Node};
     use fdt_raw::RegInfo;
 
@@ -851,7 +832,40 @@ mod tests {
     use crate::config::{AxVMConfig, AxVMConfigParams, PhysCpuList};
 
     #[test]
-    fn reserved_memory_outside_guest_ram_keeps_firmware_without_adding_mappings() {
+    fn scmi_doorbell_requires_the_assigned_host_mailbox() {
+        use super::{super::tree::prop_string, assigned_scmi_smc};
+
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        let mailbox = fdt.add_node(root, Node::new("mailbox@4000"));
+        fdt.view_typed_mut(mailbox)
+            .unwrap()
+            .set_regs(&[RegInfo::new(0x4000, Some(0x100))]);
+        let node = fdt.node_mut(mailbox).unwrap();
+        node.set_property(prop_string("compatible", "arm,scmi-shmem"));
+        node.set_property(prop_u32("phandle", 3));
+        let service = fdt.add_node(root, Node::new("scmi"));
+        let node = fdt.node_mut(service).unwrap();
+        node.set_property(prop_string("compatible", "arm,scmi-smc"));
+        node.set_property(prop_u32("arm,smc-id", 0x8200_0042));
+        node.set_property(prop_u32("shmem", 3));
+
+        // Parse the published tree so phandles use the same index as boot.
+        let fdt = Fdt::from_bytes(fdt.encode().as_ref()).unwrap();
+        let mut assignments = [HostDeviceAssignment {
+            name: "/mailbox@4000".into(),
+            base_gpa: 0x4000,
+            base_hpa: 0x4000,
+            length: 0x100,
+        }];
+        assert_eq!(assigned_scmi_smc(&fdt, &[]), None);
+        assert_eq!(assigned_scmi_smc(&fdt, &assignments), Some(0x8200_0042));
+        assignments[0].base_hpa = 0x8000;
+        assert_eq!(assigned_scmi_smc(&fdt, &assignments), None);
+    }
+
+    #[test]
+    fn unbacked_reservations_are_removed_without_adding_mappings() {
         let mut fdt = Fdt::new();
         let root = fdt.root_id();
         let reserved = fdt.add_node(root, Node::new("reserved-memory"));
@@ -865,14 +879,50 @@ mod tests {
         fdt.view_typed_mut(region)
             .unwrap()
             .set_regs(&[RegInfo::new(0x4000, Some(0x1000))]);
+        let dynamic = fdt.add_node(reserved, Node::new("dynamic"));
+        fdt.node_mut(dynamic)
+            .unwrap()
+            .set_property(prop_u32_list("size", &[0, 0x1000]));
+        let shared = fdt.add_node(reserved, Node::new("pool@2000"));
+        fdt.view_typed_mut(shared)
+            .unwrap()
+            .set_regs(&[RegInfo::new(0x2000, Some(0x2000))]);
         let cfg = GuestConfig::default();
         let bytes = super::update_provided_fdt(fdt.encode().as_ref(), None, &cfg).unwrap();
-        super::parse_reserved_memory_regions(&cfg, &bytes).unwrap();
-        let guest = Fdt::from_bytes(&bytes).unwrap();
-        super::super::reserved::validate_allocated(&guest, &[]).unwrap();
-        let retained = guest.get_by_path("/reserved-memory/buffer@4000").unwrap();
-        assert_eq!(retained.regs()[0].address, 0x4000);
-        assert_eq!(retained.regs()[0].size, Some(0x1000));
+        super::validate_reserved_memory(&bytes).unwrap();
+        let mut guest = super::super::tree::FdtTree::from_bytes(&bytes).unwrap();
+        assert!(
+            guest
+                .inner()
+                .get_by_path("/reserved-memory/buffer@4000")
+                .is_some()
+        );
+        let memory = [0x2000usize, 0x3000].map(|base| crate::VMMemoryRegion {
+            access: crate::GuestRamAccess::HostShared,
+            gpa: base.into(),
+            hpa: (base + 0x10000).into(),
+            hva: (base + 0x20000).into(),
+            size: 0x1000,
+        });
+        super::super::reserved::retain_backed(&mut guest, &memory).unwrap();
+        assert!(
+            guest
+                .inner()
+                .get_by_path("/reserved-memory/pool@2000")
+                .is_some()
+        );
+        assert!(
+            guest
+                .inner()
+                .get_by_path("/reserved-memory/dynamic")
+                .is_some()
+        );
+        assert!(
+            guest
+                .inner()
+                .get_by_path("/reserved-memory/buffer@4000")
+                .is_none()
+        );
 
         let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
             pass_through_devices: vec![HostDeviceAssignment {
@@ -885,8 +935,18 @@ mod tests {
         assert!(vm_cfg.pass_through_devices().is_empty());
         fdt.node_mut(region)
             .unwrap()
+            .set_property(prop_u32("phandle", 7));
+        let device = fdt.add_node(root, Node::new("consumer"));
+        fdt.node_mut(device)
+            .unwrap()
+            .set_property(prop_u32("memory-region", 7));
+        let mut referenced =
+            super::super::tree::FdtTree::from_bytes(fdt.encode().as_ref()).unwrap();
+        assert!(super::super::reserved::retain_backed(&mut referenced, &memory).is_err());
+        fdt.node_mut(region)
+            .unwrap()
             .set_property(prop_u32_list("reg", &[u32::MAX, u32::MAX, 0, 1]));
-        assert!(super::parse_reserved_memory_regions(&cfg, fdt.encode().as_ref()).is_err());
+        assert!(super::validate_reserved_memory(fdt.encode().as_ref()).is_err());
     }
 
     #[test]
@@ -941,11 +1001,9 @@ mod tests {
             .unwrap()
             .set_property(prop_u32("clocks", 1));
         let error = super::update_provided_fdt(fdt.encode().as_ref(), None, &cfg).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("disabled provider /interrupt-controller@1000")
-        );
+        let message = error.to_string();
+        assert!(message.contains("/interrupt-controller@1000-other:clocks"));
+        assert!(message.contains("provider /interrupt-controller@1000"));
     }
 
     fn prop_u32(name: &str, value: u32) -> fdt_edit::Property {
@@ -1039,6 +1097,12 @@ mod tests {
             .set_property(prop_u32("phandle", 1));
 
         let soc = fdt.add_node(root, Node::new("soc"));
+        fdt.node_mut(soc)
+            .unwrap()
+            .set_property(prop_u32("#address-cells", 2));
+        fdt.node_mut(soc)
+            .unwrap()
+            .set_property(prop_u32("#size-cells", 2));
         fdt.node_mut(soc)
             .unwrap()
             .set_property(prop_u32_list("ranges", &[]));
@@ -1207,6 +1271,28 @@ mod tests {
                 .unwrap()
                 .set_property(prop_u32_list("ranges", &[]));
         }
+
+        fdt.node_mut(console_bus)
+            .unwrap()
+            .set_property(prop_u32_list("ranges", &[]));
+        fdt.node_mut(peripheral_bus)
+            .unwrap()
+            .set_property(prop_u32_list(
+                "ranges",
+                &[0, 0x1000_0000, 0, 0x2000_0000, 0, 0x10000],
+            ));
+        // A child register without a bus mapping is a local offset.
+        let local = fdt.add_node(peripheral_bus, Node::new("syscon"));
+        fdt.node_mut(local)
+            .unwrap()
+            .set_property(prop_u32("#address-cells", 1));
+        fdt.node_mut(local)
+            .unwrap()
+            .set_property(prop_u32("#size-cells", 1));
+        let phy = fdt.add_node(local, Node::new("phy@4000"));
+        fdt.view_typed_mut(phy)
+            .unwrap()
+            .set_regs(&[RegInfo::new(0x4000, Some(0x10))]);
 
         for (parent, name, base, irq) in [
             (console_bus, "serial@10000000", 0x1000_0000, 10),
@@ -1473,7 +1559,7 @@ mod tests {
         let crate_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             ..Default::default()
@@ -1531,7 +1617,7 @@ mod tests {
             let crate_cfg = GuestConfig {
                 base: axvmconfig::VMBaseConfig {
                     phys_cpu_ids: Some(vec![0]),
-                    guest_type: GuestType::Passthrough,
+                    guest_type: GuestProfile::Passthrough,
                     ..Default::default()
                 },
                 devices: GuestDevices {
@@ -1587,7 +1673,7 @@ mod tests {
         let crate_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             devices: GuestDevices {
@@ -1631,7 +1717,7 @@ mod tests {
         let dtb = fdt_with_pci_hosts_and_endpoint();
         let base = axvmconfig::VMBaseConfig {
             phys_cpu_ids: Some(vec![0]),
-            guest_type: GuestType::Virtualized,
+            guest_type: GuestProfile::Virtualized,
             ..Default::default()
         };
 
@@ -1692,7 +1778,7 @@ mod tests {
         let crate_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             devices: GuestDevices {
@@ -1855,8 +1941,8 @@ mod tests {
         assert_eq!(vm_cfg.pass_through_devices().len(), 1);
         let uart = &vm_cfg.pass_through_devices()[0];
         assert_eq!(uart.name, "/peripherals/serial@10001000");
-        assert_eq!(uart.base_gpa, 0x1000_1000);
-        assert_eq!(uart.base_hpa, 0x1000_1000);
+        assert_eq!(uart.base_gpa, 0x2000_1000);
+        assert_eq!(uart.base_hpa, 0x2000_1000);
         assert_eq!(uart.length, 0x100);
         assert_eq!(
             vm_cfg
@@ -1943,7 +2029,7 @@ mod tests {
                 name: "/ethernet@10001000".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Virtualized,
+            guest_profile: GuestProfile::Virtualized,
             ..Default::default()
         });
         let crate_cfg = GuestConfig {
@@ -1974,11 +2060,11 @@ mod tests {
                 name: "/".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
         let mut crate_cfg = GuestConfig::default();
-        crate_cfg.base.guest_type = GuestType::Passthrough;
+        crate_cfg.base.guest_type = GuestProfile::Passthrough;
 
         reserve_excluded_device_ranges(&mut vm_cfg, &crate_cfg, &dtb).unwrap();
         parse_passthrough_devices_address(&mut vm_cfg, &crate_cfg, &dtb).unwrap();
@@ -2008,11 +2094,11 @@ mod tests {
                 name: "/".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
         let mut crate_cfg = GuestConfig::default();
-        crate_cfg.base.guest_type = GuestType::Passthrough;
+        crate_cfg.base.guest_type = GuestProfile::Passthrough;
 
         reserve_excluded_device_ranges(&mut vm_cfg, &crate_cfg, &dtb).unwrap();
         parse_vm_interrupt(&mut vm_cfg, &crate_cfg, &dtb).unwrap();
@@ -2099,7 +2185,7 @@ mod tests {
                 ..Default::default()
             }],
             excluded_devices: vec![vec!["/virtio_mmio@10001000".to_string()]],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
         let crate_cfg = GuestConfig::default();
@@ -2140,7 +2226,7 @@ mod tests {
         let empty_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             ..Default::default()
@@ -2148,7 +2234,7 @@ mod tests {
         let root_cfg = GuestConfig {
             base: axvmconfig::VMBaseConfig {
                 phys_cpu_ids: Some(vec![0]),
-                guest_type: GuestType::Passthrough,
+                guest_type: GuestProfile::Passthrough,
                 ..Default::default()
             },
             devices: GuestDevices {
@@ -2168,7 +2254,7 @@ mod tests {
                 name: "/".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
         let mut root_vm = AxVMConfig::new(AxVMConfigParams {
@@ -2179,7 +2265,7 @@ mod tests {
                 name: "/".to_string(),
                 ..Default::default()
             }],
-            address_space_policy: AddressSpacePolicy::Passthrough,
+            guest_profile: GuestProfile::Passthrough,
             ..Default::default()
         });
 

@@ -13,6 +13,7 @@ use core::{
     time::Duration,
 };
 
+use dma_api::DeviceDma;
 use rdif_block::{
     BatchSubmitDisposition, BlkError, CompletedRequest, CompletionSink, ControllerEvent,
     HardwareQueue, OwnedRequest, OwnedRequestBatch, QueueInfo, RequestFlags, RequestId, RequestOp,
@@ -28,9 +29,9 @@ use super::{
 use crate::os::{BlockNotification, BlockThread, runtime_ops, sync::RawSpinLock, wall_time};
 
 #[cfg(not(test))]
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
-const REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
 const QUEUE_REGISTER_TRANSITION_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) trait HctxObserver: Send + Sync {
@@ -53,6 +54,7 @@ pub(super) struct Submission {
 pub(super) struct Hctx {
     id: usize,
     cpu: usize,
+    dma: DeviceDma,
     state: Arc<HctxState>,
     thread: RawSpinLock<Option<Box<dyn BlockThread>>>,
 }
@@ -108,6 +110,7 @@ struct HctxState {
     activation: AtomicU8,
     activation_notification: Arc<dyn BlockNotification>,
     prepared_queue: RawSpinLock<Option<Box<dyn HardwareQueue>>>,
+    retained_queue: RawSpinLock<Option<Box<dyn HardwareQueue>>>,
 }
 
 #[cfg(test)]
@@ -132,6 +135,7 @@ impl HctxState {
             activation: AtomicU8::new(HCTX_ACTIVE),
             activation_notification: ops.notification(),
             prepared_queue: RawSpinLock::new(None),
+            retained_queue: RawSpinLock::new(None),
         }
     }
 }
@@ -150,6 +154,9 @@ impl Hctx {
         controller: Arc<dyn ControllerEventPort>,
     ) -> Result<PreparedHctx, HctxStartError> {
         let info = queue.info();
+        // The capability belongs to this exact queue. Payloads are later
+        // narrowed from it, so queue metadata never rebuilds a device scope.
+        let dma = queue.dma().clone();
         if info.limits.max_inflight == 0
             || info.limits.max_submit_batch == 0
             || info.limits.max_submit_batch > info.limits.max_inflight
@@ -187,10 +194,12 @@ impl Hctx {
             activation: AtomicU8::new(HCTX_PREPARED),
             activation_notification,
             prepared_queue: RawSpinLock::new(None),
+            retained_queue: RawSpinLock::new(None),
         });
         let hctx = Arc::new(Self {
             id: info.id,
             cpu,
+            dma,
             state: Arc::clone(&state),
             thread: RawSpinLock::new(None),
         });
@@ -258,6 +267,11 @@ impl Hctx {
 
     pub(super) const fn cpu(&self) -> usize {
         self.cpu
+    }
+
+    /// DMA capability of the queue this context owns.
+    pub(super) fn dma(&self) -> &DeviceDma {
+        &self.dma
     }
 
     pub(super) fn info(&self) -> QueueInfo {
@@ -691,8 +705,14 @@ fn run_hctx(
     } else {
         Err(BlkError::Io)
     };
-    let queue_shutdown_error = shutdown_result.err();
-    let teardown_error = queue_shutdown_error.or(unexpected_completion.then_some(BlkError::Io));
+    // Waking a waiter with a synthetic error below does not recover DMA.
+    // A queue that omitted accepted IDs must stay alive even if it claimed
+    // success, just like a queue that explicitly failed shutdown.
+    let queue_shutdown_error = shutdown_result
+        .err()
+        .or((!pending.is_empty()).then_some(BlkError::Io));
+    let teardown_error = queue_shutdown_error
+        .or((unexpected_completion || !protocol_failed.is_empty()).then_some(BlkError::Io));
     if fatal_error.is_none() {
         fatal_error = teardown_error;
     }
@@ -735,7 +755,7 @@ fn run_hctx(
             "quarantining block queue {} after shutdown failed: {error:?}",
             queue.id(),
         );
-        core::mem::forget(queue);
+        *state.retained_queue.lock_irqsave() = Some(queue);
     } else {
         drop(queue);
     }

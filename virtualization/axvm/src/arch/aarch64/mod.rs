@@ -185,6 +185,17 @@ impl ArchOps for Aarch64Arch {
         // already bound to a different run refuses the new binding, so a stale
         // port can never re-target a fresh runtime.
         runtime.bind_run(&signals)?;
+        // Boot images were copied through a cacheable host alias and their data
+        // side was already cleaned and invalidated to the point of coherency.
+        // Instruction fetches use a separate cache that holds no guest lines
+        // until a PE executes these bytes, so a run reusing the same host pages
+        // can still fetch lines a previous run left valid. Data-side maintenance
+        // and stage-2 attributes do not retire those lines. This is the last
+        // run-level step before any vCPU enters. Invalidation reaches the
+        // host's inner-shareable domain; this relies on the run's eligible
+        // CPUs being in that domain. Each vCPU crosses the context
+        // synchronization event of guest entry afterwards.
+        ax_cpu::cache::flush_icache_all();
         Ok(())
     }
 
@@ -402,18 +413,33 @@ impl ArchOps for Aarch64Arch {
                 }
             }
             Aarch64Exit::MmioWrite { access, step } => {
-                if !crate::architecture::exit::try_handle_mmio_write(services, vcpu_id, access)? {
-                    return Ok(VcpuAction::Control(GuestRequest::NestedFault {
-                        addr: access.addr,
-                        access_flags: MappingFlags::WRITE,
-                    }));
+                match crate::architecture::exit::try_handle_mmio_write(services, vcpu_id, access)? {
+                    axdevice::DeviceWriteOutcome::Unmapped => {
+                        Ok(VcpuAction::Control(GuestRequest::NestedFault {
+                            addr: access.addr,
+                            access_flags: MappingFlags::WRITE,
+                        }))
+                    }
+                    axdevice::DeviceWriteOutcome::Complete => Ok(VcpuAction::Reenter(
+                        Aarch64Completion::RegisterThenAdvance {
+                            register: RegisterCompletion::None,
+                            step,
+                        },
+                    )),
+                    // The endpoint handed this transition to the VM control
+                    // owner, so the store is not guest-visible yet. The PC step
+                    // stays with this vCPU task and is committed only by the
+                    // reply that confirms that exact transition was published.
+                    axdevice::DeviceWriteOutcome::OwnedConfig(pending) => {
+                        Ok(VcpuAction::ControlPending {
+                            request: GuestRequest::OwnedConfigWrite(pending),
+                            completion: Aarch64Completion::RegisterThenAdvance {
+                                register: RegisterCompletion::None,
+                                step,
+                            },
+                        })
+                    }
                 }
-                Ok(VcpuAction::Reenter(
-                    Aarch64Completion::RegisterThenAdvance {
-                        register: RegisterCompletion::None,
-                        step,
-                    },
-                ))
             }
             Aarch64Exit::SysRegRead(exit) => sysreg::handle_read::<Self>(services, vcpu_id, exit),
             Aarch64Exit::SysRegWrite(exit) => sysreg::handle_write::<Self>(services, vcpu_id, exit),
@@ -1019,6 +1045,7 @@ mod tests {
         let config = ArmVcpuCreateConfig {
             mpidr_el1: 0x100,
             dtb_addr: 0x4000_0000,
+            scmi_smc: None,
         };
 
         assert_eq!(

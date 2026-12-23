@@ -33,6 +33,7 @@ pub struct ArmVcpu {
     machine: ax_cpu::virtualization::Vcpu,
     timer: ArmVcpuTimer,
     mpidr: u64,
+    scmi_smc: Option<u32>,
 }
 
 /// A machine exit that must be resolved while the local IRQ mask is held.
@@ -53,6 +54,8 @@ pub struct ArmVcpuCreateConfig {
     pub mpidr_el1: u64,
     /// The address of the device tree blob.
     pub dtb_addr: usize,
+    /// Host SCMI call for the assigned shared-memory channel.
+    pub(crate) scmi_smc: Option<u32>,
 }
 
 /// Fixed EL2 setup policy for a new [`ArmVcpu`].
@@ -98,6 +101,7 @@ impl ArmVcpu {
             machine,
             timer: ArmVcpuTimer::unconfigured(),
             mpidr: config.mpidr_el1,
+            scmi_smc: config.scmi_smc,
         })
     }
 
@@ -288,9 +292,12 @@ impl ArmVcpu {
         );
 
         let result = match exit.kind {
-            TrapKind::Synchronous => {
-                handle_exception_sync(&mut self.machine.context, &mut self.machine.system, &exit)
-            }
+            TrapKind::Synchronous => handle_exception_sync(
+                &mut self.machine.context,
+                &mut self.machine.system,
+                &exit,
+                self.scmi_smc,
+            ),
             _ => panic!("Unhandled exception {:?}", exit.kind),
         };
 

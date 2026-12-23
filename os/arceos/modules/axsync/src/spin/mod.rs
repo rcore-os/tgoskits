@@ -206,6 +206,7 @@ impl<T: ?Sized> RawSpinLock<T> {
 }
 
 impl<T: Default> Default for RawSpinLock<T> {
+    #[track_caller]
     fn default() -> Self {
         Self::new(T::default())
     }
@@ -509,6 +510,7 @@ impl<T: ?Sized> RawSpinRwLock<T> {
 }
 
 impl<T: Default> Default for RawSpinRwLock<T> {
+    #[track_caller]
     fn default() -> Self {
         Self::new(T::default())
     }

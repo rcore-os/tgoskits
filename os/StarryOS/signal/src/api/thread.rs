@@ -141,6 +141,8 @@ impl ThreadSignalManager {
 
     /// Claims OS thread teardown exactly once and excludes normal signal selection.
     pub fn begin_exit(&self) -> bool {
+        let actions = self.proc.actions();
+        let _actions = actions.lock_irqsave();
         self.exit_started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -604,6 +606,16 @@ impl ThreadSignalManager {
     /// normal delivery path owns any subsequent fatal group decision.
     /// `is_traced` distinguishes Linux's protected-init rule from job stopping.
     pub fn force_signal(&self, sig: SignalInfo, is_traced: bool) {
+        self.force_signal_inner(sig, is_traced, false);
+    }
+
+    /// Forces a signal with `SIG_DFL` semantics, even if a handler is installed.
+    /// The disposition change and signal publication share the same locks.
+    pub fn force_signal_with_default_action(&self, sig: SignalInfo, is_traced: bool) {
+        self.force_signal_inner(sig, is_traced, true);
+    }
+
+    fn force_signal_inner(&self, sig: SignalInfo, is_traced: bool, use_default_action: bool) {
         let signo = sig.signo();
         let mut prepared = Some(crate::pending::PreparedSignalInfo::new(sig));
         let actions_owner = self.proc.actions();
@@ -611,7 +623,10 @@ impl ThreadSignalManager {
             let mut actions = actions_owner.lock_irqsave();
             let mut blocked = self.blocked.lock_irqsave();
             let action = &mut actions[signo];
-            if blocked.has(signo) || matches!(action.disposition, SignalDisposition::Ignore) {
+            if use_default_action
+                || blocked.has(signo)
+                || matches!(action.disposition, SignalDisposition::Ignore)
+            {
                 action.disposition = SignalDisposition::Default;
                 blocked.remove(signo);
             }
@@ -639,10 +654,26 @@ impl ThreadSignalManager {
     #[must_use]
     pub fn send_signal(&self, sig: SignalInfo, defer_fatal: bool) -> bool {
         let signo = sig.signo();
+        let result = self.try_send_signal(sig, defer_fatal);
+        if result.is_some() {
+            self.wake_sigwait(signo);
+        }
+        result.unwrap_or(false)
+    }
+
+    /// Publishes a signal unless thread teardown has already claimed the receiver.
+    /// Returns `None` when teardown won the publication race. On `Some`, the
+    /// caller must publish any associated state before waking signal waiters.
+    #[must_use]
+    pub fn try_send_signal(&self, sig: SignalInfo, defer_fatal: bool) -> Option<bool> {
+        let signo = sig.signo();
         let mut prepared = Some(crate::pending::PreparedSignalInfo::new(sig));
         let (deliverable, _targets) = self.proc.publish_with_targets(|actions, targets| {
+            if self.is_exiting() {
+                return None;
+            }
             if self.proc.rejects_kernel_only_signal(signo) {
-                return false;
+                return Some(false);
             }
             let blocked = self.signal_blocked(signo);
             let deliverable = self.wants_signal(signo);
@@ -652,7 +683,7 @@ impl ThreadSignalManager {
                 && (actions[signo].is_ignore(signo)
                     || self.proc.ignores_init_default(&actions[signo]))
             {
-                return false;
+                return Some(false);
             }
             prepared = self.pending.lock_irqsave().put_prepared(
                 prepared
@@ -666,9 +697,8 @@ impl ThreadSignalManager {
                 self.proc
                     .complete_fatal_signal(signo, defer_fatal, &actions[signo], targets);
             }
-            deliverable
+            Some(deliverable)
         });
-        self.wake_sigwait(signo);
         deliverable
     }
 
@@ -759,9 +789,14 @@ impl ThreadSignalManager {
         *depth = depth.saturating_sub(1);
     }
 
-    /// Gets current pending signals.
+    /// Gets signals pending for this thread or shared by its process.
     pub fn pending(&self) -> SignalSet {
         self.pending.lock_irqsave().set | self.proc.pending()
+    }
+
+    /// Gets the thread's private pending signals, excluding the process queue.
+    pub fn private_pending(&self) -> SignalSet {
+        self.pending.lock_irqsave().set
     }
 
     /// Resets the alternate signal stack to the default (disabled, addr=0)
