@@ -1,8 +1,11 @@
 //! Wrapper functions for assembly instructions.
 
-use core::arch::{
-    asm,
-    x86_64::{__cpuid, __cpuid_count},
+use core::{
+    arch::{
+        asm,
+        x86_64::{__cpuid, __cpuid_count},
+    },
+    sync::atomic::{AtomicU8, Ordering},
 };
 
 use ax_memory_addr::{MemoryAddr, PhysAddr, VirtAddr};
@@ -25,12 +28,56 @@ const PCID_CAPACITY: u32 = 1 << 12;
 #[cfg(feature = "uspace")]
 const CR3_NOFLUSH: u64 = 1 << 63;
 
-fn pcid_invpcid_supported() -> bool {
-    __cpuid(1).ecx & (1 << 17) != 0 && invpcid_supported()
+const MMU_CAP_READY: u8 = 1 << 0;
+const MMU_CAP_INVPCID: u8 = 1 << 1;
+const MMU_CAP_PCID_INVPCID: u8 = 1 << 2;
+const MMU_CAP_PGE: u8 = 1 << 3;
+
+static CACHED_MMU_CAPS: AtomicU8 = AtomicU8::new(0);
+
+#[inline]
+fn mmu_caps() -> u8 {
+    let cached = CACHED_MMU_CAPS.load(Ordering::Relaxed);
+    if cached & MMU_CAP_READY != 0 {
+        return cached;
+    }
+    probe_mmu_caps()
 }
 
+#[cold]
+fn probe_mmu_caps() -> u8 {
+    let leaf0 = __cpuid(0);
+    let leaf1 = __cpuid(1);
+    let invpcid = leaf0.eax >= 7 && __cpuid_count(7, 0).ebx & (1 << 10) != 0;
+    let pcid = leaf1.ecx & (1 << 17) != 0;
+    let pge = leaf1.edx & (1 << 13) != 0;
+    let mut bits = MMU_CAP_READY;
+    if invpcid {
+        bits |= MMU_CAP_INVPCID;
+        if pcid {
+            bits |= MMU_CAP_PCID_INVPCID;
+        }
+    }
+    if pge {
+        bits |= MMU_CAP_PGE;
+    }
+    CACHED_MMU_CAPS.store(bits, Ordering::Relaxed);
+    bits
+}
+
+#[inline]
+fn pcid_invpcid_supported() -> bool {
+    mmu_caps() & MMU_CAP_PCID_INVPCID != 0
+}
+
+#[inline]
 fn invpcid_supported() -> bool {
-    __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & (1 << 10) != 0
+    mmu_caps() & MMU_CAP_INVPCID != 0
+}
+
+#[inline]
+fn pge_supported() -> bool {
+    mmu_caps() & MMU_CAP_PGE != 0
 }
 
 #[cfg(feature = "uspace")]
@@ -249,7 +296,7 @@ fn flush_tlb_without_invpcid() {
     // invalidates every possible translation. This follows Linux's global
     // versus local full-flush distinction in arch/x86/mm/tlb.c.
     unsafe {
-        if __cpuid(1).edx & (1 << 13) != 0 {
+        if pge_supported() {
             let cr4 = controlregs::cr4();
             controlregs::cr4_write(cr4 ^ controlregs::Cr4::CR4_ENABLE_GLOBAL_PAGES);
             controlregs::cr4_write(cr4);

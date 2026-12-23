@@ -79,6 +79,27 @@ impl EventFd {
         }
         Ok(())
     }
+
+    /// Atomically drains a non-zero `eventfd` counter from a kernel consumer
+    /// (such as `KVM_IRQFD`) without blocking, waking any waiting writers.
+    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+    pub(crate) fn try_consume_kernel(&self) -> Option<u64> {
+        let prev = self
+            .count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                if count > 0 {
+                    let dec = if self.semaphore { 1 } else { count };
+                    Some(count - dec)
+                } else {
+                    None
+                }
+            })
+            .ok()?;
+        // SAFETY: Invoked in task context after publishing the decremented counter
+        // with AcqRel ordering, holding no locks that `poll_tx` wakers can re-enter.
+        unsafe { self.poll_tx.wake(IoEvents::OUT) };
+        Some(if self.semaphore { 1 } else { prev })
+    }
 }
 
 impl FileLike for EventFd {

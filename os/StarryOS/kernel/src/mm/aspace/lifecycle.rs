@@ -32,6 +32,8 @@ use crate::sync::{Mutex, RawSpinLock};
 mod lazy_reclaim_axtest;
 
 mod populate;
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+pub(crate) use populate::KvmPinnedUserPages;
 pub(crate) use populate::PopulateAccess;
 
 mod retry;
@@ -1017,10 +1019,9 @@ impl MmPin {
         match self.state() {
             MmState::Live => Ok(()),
             MmState::Freed => Err(RmapMmLookupError::Gone),
-            MmState::Retiring
-            | MmState::Retired
-            | MmState::Reclaiming
-            | MmState::NeedsRepair => Err(RmapMmLookupError::Busy),
+            MmState::Retiring | MmState::Retired | MmState::Reclaiming | MmState::NeedsRepair => {
+                Err(RmapMmLookupError::Busy)
+            }
         }
     }
 

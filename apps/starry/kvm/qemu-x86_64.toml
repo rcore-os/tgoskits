@@ -1,0 +1,43 @@
+# Fast environment readiness verification for apps/starry/kvm (does NOT compile kernel on boot).
+args = [
+    "-machine",
+    "q35,accel=kvm:tcg",
+    "-cpu",
+    "max",
+    "-smp",
+    "4",
+    "-nographic",
+    "-m",
+    "8G",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-kvm.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0",
+]
+uefi = true
+to_bin = true
+rootfs_write_policy = "discard"
+fail_regex = [
+    '(?i)\bpanic(?:ked)?\b',
+    '(?i)page fault',
+    '(?i)segmentation fault',
+    '(?i)illegal instruction',
+    '(?i)\bSIGILL\b',
+    'KVM_SELF_TEST_FAIL',
+]
+timeout = 300
+
+[rootfs_preparation]
+mode = "app-owned"
+builder = "build-rootfs.sh"
+target_arch = "x86_64"
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/kvm-env-smoke.sh"
+success_regex = ['(?m)^STARRY_KVM_ENV_READY\s*$']
+timeout = 120

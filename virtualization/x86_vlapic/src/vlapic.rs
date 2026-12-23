@@ -653,12 +653,12 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
                     let last = self.lvt_last.lvt_lint0;
                     if last.is_set(LVT_LINT0::Mask) && val & LVT_LINT0::Mask::SET.mask() == 0 {
                         // mask -> unmask: may from every vlapic in the vm
-                        warn!("vpic wire mode change to LAPIC, unimplemented");
+                        debug!("vpic wire mode change to LAPIC, unimplemented");
                     } else if !last.is_set(LVT_LINT0::Mask)
                         && val & LVT_LINT0::Mask::SET.mask() != 0
                     {
                         // unmask -> mask: only from the vlapic LINT0-ExtINT enabled
-                        warn!("vpic wire mode change to NULL, unimplemented");
+                        debug!("vpic wire mode change to NULL, unimplemented");
                     } else {
                         // APIC_LVT_M unchanged. No action required.
                     }
@@ -770,7 +770,14 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
         let mut value: usize = 0;
         match offset {
             ApicRegOffset::ID => {
-                value = self.regs().ID.get() as _;
+                // Intel SDM Vol. 3A §10.12.1.2: xAPIC MMIO stores the 8-bit APIC ID in
+                // bits 31:24 (`0xfee0_0020`), whereas x2APIC MSR `0x802` exposes the
+                // unshifted 32-bit x2APIC ID in bits 31:0.
+                value = if self.is_x2apic_enabled() {
+                    self.vapic_id as usize
+                } else {
+                    self.regs().ID.get() as _
+                };
             }
             ApicRegOffset::Version => {
                 value = self.regs().VERSION.get() as _;
@@ -1254,5 +1261,26 @@ mod vlapic_tests {
 
         assert_eq!(in_range, 1);
         assert_eq!(out_of_range, 0);
+    }
+
+    #[test]
+    fn x2apic_id_read_returns_unshifted_32bit_apic_id() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let mut vlapic = new_vlapic(1);
+        assert_eq!(
+            vlapic
+                .handle_read(ApicRegOffset::ID, X86AccessWidth::Dword)
+                .unwrap(),
+            1 << 24
+        );
+
+        let base = vlapic.apic_base() | APIC_BASE_X2APIC_ENABLE;
+        vlapic.set_apic_base(base).unwrap();
+        assert_eq!(
+            vlapic
+                .handle_read(ApicRegOffset::ID, X86AccessWidth::Qword)
+                .unwrap(),
+            1
+        );
     }
 }

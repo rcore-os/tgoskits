@@ -169,17 +169,67 @@ fn render_cpu_entry(buf: &mut String, idx: usize) {
 
 #[cfg(target_arch = "x86_64")]
 fn render_cpu_entry(buf: &mut String, idx: usize) {
-    let _ = writeln!(buf, "processor\t: {idx}");
-    let _ = writeln!(buf, "vendor_id\t: GenuineIntel");
-    let _ = writeln!(buf, "cpu family\t: 6");
-    let _ = writeln!(buf, "model\t\t: 85");
-    let _ = writeln!(buf, "model name\t: QEMU Virtual CPU v2.5+");
-    let _ = writeln!(buf, "stepping\t: 0");
-    let _ = writeln!(
-        buf,
-        "flags\t\t: fpu de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush \
-         mmx fxsr sse sse2 ht syscall nx lm constant_tsc"
+    use core::arch::x86_64::__cpuid;
+
+    let leaf0 = __cpuid(0);
+    let mut vendor_bytes = [0u8; 12];
+    vendor_bytes[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+    vendor_bytes[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+    vendor_bytes[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+    let vendor = core::str::from_utf8(&vendor_bytes).unwrap_or("GenuineIntel");
+
+    let (family, model, stepping, leaf1_ecx) = if leaf0.eax >= 1 {
+        let l1 = __cpuid(1);
+        let base_family = ((l1.eax >> 8) & 0xf) as u32;
+        let ext_family = ((l1.eax >> 20) & 0xff) as u32;
+        let family = if base_family == 0xf {
+            base_family + ext_family
+        } else {
+            base_family
+        };
+        let base_model = ((l1.eax >> 4) & 0xf) as u32;
+        let ext_model = ((l1.eax >> 16) & 0xf) as u32;
+        let model = if base_family == 0x6 || base_family == 0xf {
+            (ext_model << 4) | base_model
+        } else {
+            base_model
+        };
+        (family, model, l1.eax & 0xf, l1.ecx)
+    } else {
+        (6, 85, 0, 0)
+    };
+
+    let ext_max = __cpuid(0x8000_0000).eax;
+    let ext1_ecx = if ext_max >= 0x8000_0001 {
+        __cpuid(0x8000_0001).ecx
+    } else {
+        0
+    };
+
+    let mut flags = String::from(
+        "fpu de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse \
+         sse2 ht syscall nx lm constant_tsc",
     );
+    if leaf1_ecx & (1 << 5) != 0 {
+        flags.push_str(" vmx");
+    }
+    if ext1_ecx & (1 << 2) != 0 {
+        flags.push_str(" svm");
+    }
+    if leaf1_ecx & (1 << 26) != 0 {
+        flags.push_str(" xsave");
+    }
+    if leaf1_ecx & (1 << 28) != 0 {
+        flags.push_str(" avx");
+    }
+
+    let _ = writeln!(buf, "processor\t: {idx}");
+    let _ = writeln!(buf, "vendor_id\t: {vendor}");
+    let _ = writeln!(buf, "cpu family\t: {family}");
+    let _ = writeln!(buf, "model\t\t: {model}");
+    let _ = writeln!(buf, "model name\t: QEMU Virtual CPU v2.5+");
+    let _ = writeln!(buf, "stepping\t: {stepping}");
+    let _ = writeln!(buf, "flags\t\t: {flags}");
     let _ = writeln!(buf);
 }
 

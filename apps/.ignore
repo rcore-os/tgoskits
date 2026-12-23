@@ -39,6 +39,7 @@ apps/starry/ffplay
 apps/starry/glibc-dynamic-smoke
 apps/starry/macos-selfbuild
 apps/starry/linux-kexec
+apps/starry/kvm
 apps/starry/nested-qemu
 apps/starry/selfhost
 apps/starry/pip

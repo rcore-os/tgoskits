@@ -4914,6 +4914,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvm-uapi"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "lab"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8318,6 +8325,7 @@ dependencies = [
  "kmod-loader",
  "kmod-tools",
  "kprobe",
+ "kvm-uapi",
  "linux-drm-uapi",
  "linux-raw-sys",
  "lock_api",
@@ -8328,6 +8336,7 @@ dependencies = [
  "media-uvc",
  "num_enum",
  "ouroboros",
+ "page-table-generic",
  "rand 0.10.5",
  "rbpf",
  "rdif-audio",
@@ -8358,6 +8367,7 @@ dependencies = [
  "uluru",
  "usb-serial",
  "x86",
+ "x86_vlapic",
  "xmas-elf",
  "zerocopy",
 ]

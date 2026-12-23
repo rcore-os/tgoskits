@@ -638,7 +638,10 @@ pub fn with_blocked_signals<R>(
     }
 
     let result = f();
-    if matches!(&result, Err(crate::StarryError::Interrupted)) {
+    if matches!(
+        &result,
+        Err(crate::StarryError::Interrupted | crate::StarryError::InterruptedNoRestart)
+    ) {
         // Keep the temporary mask active through the return-to-user signal
         // scan. This also closes the window where a signal arrives after the
         // wait reports interruption but before the syscall restores its mask.

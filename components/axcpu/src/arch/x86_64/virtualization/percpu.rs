@@ -33,8 +33,16 @@ impl Backend {
 }
 
 enum HostState {
-    Vmx { cr0: u64, cr4: u64 },
-    Svm { efer: u64, hsave: u64 },
+    Vmx {
+        xstate: super::xstate::XstateCpuSignature,
+        cr0: u64,
+        cr4: u64,
+    },
+    Svm {
+        xstate: super::xstate::XstateCpuSignature,
+        efer: u64,
+        hsave: u64,
+    },
 }
 
 /// Local VMXON or SVM HSAVE owner, without an allocator or runtime CPU state.
@@ -70,6 +78,15 @@ impl<M: ControlMemory> PerCpu<M> {
     /// Reports whether this owner currently holds an enabled hardware interval.
     pub fn is_enabled(&self) -> bool {
         self.host.is_some()
+    }
+
+    /// Returns the compact extended-state geometry signature captured when this
+    /// CPU interval was enabled.
+    pub(crate) const fn xstate_signature(&self) -> Option<super::xstate::XstateCpuSignature> {
+        match &self.host {
+            Some(HostState::Vmx { xstate, .. } | HostState::Svm { xstate, .. }) => Some(*xstate),
+            None => None,
+        }
     }
 
     /// Enables virtualization using this owner's retained control page.
@@ -113,13 +130,13 @@ impl<M: ControlMemory> PerCpu<M> {
         // SAFETY: all guests have retired and the caller owns the enabling CPU.
         unsafe {
             match *host {
-                HostState::Vmx { cr0, cr4 } => {
+                HostState::Vmx { cr0, cr4, .. } => {
                     x86::bits64::vmx::vmxoff()
                         .map_err(|_| VirtualizationError::InstructionFailed)?;
                     Cr4::write_raw(cr4);
                     Cr0::write_raw(cr0);
                 }
-                HostState::Svm { efer, hsave } => {
+                HostState::Svm { efer, hsave, .. } => {
                     x86::msr::wrmsr(0xc000_0080, efer);
                     x86::msr::wrmsr(0xc001_0117, hsave);
                 }
@@ -200,7 +217,8 @@ unsafe fn enable_vmx<M: ControlMemory>(
             Cr0::write_raw(cr0);
             return Err(VirtualizationError::InstructionFailed);
         }
-        Ok(HostState::Vmx { cr0, cr4 })
+        let xstate = super::XstateLayout::current().signature();
+        Ok(HostState::Vmx { cr0, cr4, xstate })
     }
 }
 
@@ -223,7 +241,12 @@ unsafe fn enable_svm<M: ControlMemory>(
         region.clear();
         x86::msr::wrmsr(0xc001_0117, region.physical_address().as_usize() as u64);
         x86::msr::wrmsr(0xc000_0080, efer | (1 << 12));
-        Ok(HostState::Svm { efer, hsave })
+        let xstate = super::XstateLayout::current().signature();
+        Ok(HostState::Svm {
+            xstate,
+            efer,
+            hsave,
+        })
     }
 }
 

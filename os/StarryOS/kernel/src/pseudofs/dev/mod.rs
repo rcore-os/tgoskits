@@ -22,6 +22,8 @@ mod irq_service;
 mod kmsg;
 #[cfg(feature = "k230-kpu")]
 mod kpu;
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+pub(crate) mod kvm;
 #[cfg(feature = "dev-log")]
 mod log;
 pub(crate) mod r#loop;
@@ -872,6 +874,20 @@ fn builder(
         "input",
         SimpleDir::new_maker(fs.clone(), Arc::new(event::input_devices(fs.clone()))),
     );
+
+    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+    if kvm::is_hardware_supported() {
+        root.add(
+            "kvm",
+            DeviceNode::new(
+                fs.clone(),
+                SpecialNodeKind::CharacterDevice,
+                kvm::KVM_DEVICE_ID,
+                Arc::new(kvm::KvmSystemDevice),
+            )
+            .into_ops(),
+        );
+    }
 
     #[cfg(feature = "sg2002")]
     {

@@ -18,7 +18,10 @@ use super::{
 };
 use crate::sync::RawSpinLock;
 
-const PTY_BUF_SIZE: usize = 4096;
+/// Per-direction PTY ring capacity matching Linux `TTYB_DEFAULT_MEM_LIMIT`
+/// (`drivers/tty/tty_buffer.c`, 64 KiB) so full-screen TUI renders (> 4 KiB)
+/// committed before the peer reader drains do not discard trailing bytes.
+const PTY_BUF_SIZE: usize = 65536;
 
 pub type PtyDriver = Tty<PtyReader, PtyWriter>;
 
@@ -447,6 +450,27 @@ mod tests {
     #[test]
     fn pty_preserves_mouse_escape_reports() {
         assert!(super::pty_preserves_mouse_escape_reports_for_test());
+    }
+
+    #[test]
+    fn pty_ring_preserves_full_screen_tui_bursts() {
+        let buffer = Arc::new(ringbuf::HeapRb::new(super::PTY_BUF_SIZE));
+        let mut producer = ringbuf::Prod::new(buffer.clone());
+        let mut consumer = ringbuf::Cons::new(buffer);
+        let payload: alloc::vec::Vec<u8> = (0..16384usize)
+            .map(|idx| ((idx * 131 + 17) & 0xff) as u8)
+            .collect();
+
+        assert_eq!(
+            super::write_pty_buffer(&mut producer, &payload),
+            payload.len()
+        );
+        let mut out = alloc::vec![0u8; payload.len()];
+        assert_eq!(
+            super::read_pty_buffer(&mut consumer, &mut out),
+            payload.len()
+        );
+        assert_eq!(out, payload);
     }
 
     /// The orders that matter are the ones an open and the master's close can

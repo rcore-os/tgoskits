@@ -275,6 +275,54 @@ static int check_tiocgsid(int master, int slave)
     return failed;
 }
 
+static int check_burst_output(int master, int slave)
+{
+    enum { BURST_BYTES = 16384 };
+    unsigned char tx[BURST_BYTES];
+    unsigned char rx[BURST_BYTES];
+
+    struct termios raw;
+    if (tcgetattr(slave, &raw) != 0) {
+        FAIL("tcgetattr before burst write");
+        return 1;
+    }
+    raw.c_oflag &= ~OPOST;
+    if (tcsetattr(slave, TCSANOW, &raw) != 0 ||
+        fcntl(master, F_SETFL, O_NONBLOCK) != 0) {
+        FAIL("configure raw slave / nonblocking master for burst write");
+        return 1;
+    }
+
+    for (size_t i = 0; i < BURST_BYTES; i++) {
+        tx[i] = (unsigned char)((i * 131U + 17U) & 0xffU);
+    }
+
+    ssize_t written = syscall(SYS_write, slave, tx, sizeof(tx));
+    if (written != (ssize_t)sizeof(tx)) {
+        printf("PTY_FAIL: burst write returned %zd (expected %zu, errno=%d)\n",
+               written, sizeof(tx), errno);
+        return 1;
+    }
+
+    size_t total_read = 0;
+    while (total_read < sizeof(rx)) {
+        ssize_t n = syscall(SYS_read, master, rx + total_read, sizeof(rx) - total_read);
+        if (n > 0) {
+            total_read += (size_t)n;
+            continue;
+        }
+        printf("PTY_FAIL: burst read truncated at %zu/%zu bytes (rc=%zd errno=%d)\n",
+               total_read, sizeof(rx), n, errno);
+        return 1;
+    }
+    if (memcmp(tx, rx, sizeof(tx)) != 0) {
+        printf("PTY_FAIL: burst payload corrupted across slave->master ring\n");
+        return 1;
+    }
+    PASS("16 KiB full-screen TUI burst preserves all bytes without discard");
+    return 0;
+}
+
 int main(void)
 {
     /* 1. Check if /dev/ptmx exists */
@@ -405,9 +453,10 @@ int main(void)
     int settings_failed = check_initial_termios(slave);
     int lock_failed = check_pty_lock_state(master, slave_name, slave);
     int sid_failed = check_tiocgsid(master, slave);
+    int burst_failed = settings_failed ? 0 : check_burst_output(master, slave);
     close(slave);
     close(master);
-    if (settings_failed || lock_failed || sid_failed) return 1;
+    if (settings_failed || lock_failed || sid_failed || burst_failed) return 1;
     printf("PTY_ALL_PASSED\n");
     return 0;
 }

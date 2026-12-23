@@ -1,15 +1,17 @@
 # Interactive StarryOS x86_64 UEFI session for cmux-tui + Claude Code + Codex CLI.
+# Enables host KVM acceleration (-enable-kvm -cpu host -smp 4 -m 8G) for local development.
 # Omits shell_check_steps and timeout so QEMU attaches directly to the host terminal.
 args = [
     "-machine",
     "q35",
+    "-enable-kvm",
     "-cpu",
-    "Haswell",
+    "host",
     "-smp",
-    "2",
+    "4",
     "-nographic",
     "-m",
-    "4G",
+    "8G",
     "-device",
     "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
     "-drive",
@@ -24,4 +26,4 @@ to_bin = true
 fail_regex = ['(?i)\bpanic(?:ked)?\b']
 
 [rootfs_preparation]
-min_free_mib = 512
+min_free_mib = 8192

@@ -243,6 +243,42 @@ impl<M: ControlMemory> Vcpu<M> {
         Ok(())
     }
 
+    /// Binds an inactive vCPU using the current CPU's enabled [`super::PerCpu`]
+    /// witness, avoiding repeated `CPUID` probes on every guest entry window.
+    ///
+    /// # Safety
+    /// `percpu` must be the active [`super::PerCpu`] owner enabled on the
+    /// current physical CPU. All other preconditions of [`Self::bind`] apply:
+    /// IRQs must remain masked across each transition, the caller must retain a
+    /// CPU pin until successful [`Self::unbind`], no other VMCS owner may
+    /// replace the current binding, and host GDT/TSS mappings must remain valid
+    /// through every machine entry.
+    pub unsafe fn bind_on_percpu<P: ControlMemory>(
+        &mut self,
+        percpu: &super::PerCpu<P>,
+    ) -> Result<(), VirtualizationError> {
+        if self.bound {
+            return Err(VirtualizationError::AlreadyEnabled);
+        }
+        let Some(cpu_sig) = percpu.xstate_signature() else {
+            return Err(VirtualizationError::NotEnabled);
+        };
+        if percpu.backend() != self.backend() {
+            return Err(VirtualizationError::Unavailable);
+        }
+        // SAFETY: `percpu` is enabled on the current pinned ring-0 CPU.
+        unsafe { self.xstate.check_matches_enabled_cpu(cpu_sig)? };
+        if let Machine::Vmx { controls, ept, .. } = &mut self.machine {
+            // SAFETY: pinning covers the complete binding on this VMX CPU.
+            let capability = unsafe { super::vmx::EptCapabilities::current()? };
+            // SAFETY: the caller grants exclusive current-VMCS ownership.
+            unsafe { controls.bind()? };
+            *ept = Some(capability);
+        }
+        self.bound = true;
+        Ok(())
+    }
+
     /// Retires the stopped vCPU's host-CPU binding.
     ///
     /// # Safety
@@ -279,6 +315,37 @@ impl<M: ControlMemory> Vcpu<M> {
     /// Guest execution must not access host-owned memory or unvirtualized
     /// machine controls. The host controls interception and mapping permissions.
     pub unsafe fn run(&mut self) -> Result<Exit, RunError> {
+        // SAFETY: `FlushAll` and empty `clean_bits` demand no cross-entry TLB or
+        // VMCB control-cache preservation beyond the caller's `Vcpu::run` contract.
+        unsafe {
+            self.run_with_svm_tlb(
+                super::VmcbTlbControl::FlushAll,
+                super::VmcbCleanBits::empty(),
+            )
+        }
+    }
+
+    /// Executes one guest entry with caller-governed AMD SVM TLB invalidation
+    /// and VMCB clean-bit hints. On Intel VMX backends, `svm_tlb` and `svm_clean`
+    /// are unused and `INVEPT` runs unconditionally as in [`Self::run`].
+    ///
+    /// # Safety
+    /// All preconditions of [`Self::run`] apply. In addition:
+    /// - Passing a `svm_tlb` weaker than [`super::VmcbTlbControl::FlushAll`]
+    ///   (such as [`super::VmcbTlbControl::DoNothing`]) requires that no nested
+    ///   page table entry reachable from `nested_cr3` has been unmapped or had
+    ///   its permissions tightened since this `guest_asid` last flushed on this
+    ///   physical CPU, and no distinct guest address space has used the same
+    ///   `guest_asid` on this physical CPU without an intervening flush.
+    /// - Any bit set in `svm_clean` asserts to hardware (and any outer nested
+    ///   hypervisor) that the corresponding VMCB control group in this exact
+    ///   guest VMCB physical page has not changed since its most recent `VMRUN`
+    ///   on this physical CPU.
+    pub unsafe fn run_with_svm_tlb(
+        &mut self,
+        svm_tlb: super::VmcbTlbControl,
+        svm_clean: super::VmcbCleanBits,
+    ) -> Result<Exit, RunError> {
         if !self.bound {
             return Err(VirtualizationError::NotEnabled.into());
         }
@@ -289,6 +356,7 @@ impl<M: ControlMemory> Vcpu<M> {
                 launched,
                 ept,
             } => {
+                let _ = (svm_tlb, svm_clean);
                 // SAFETY: the caller retains the host tables and pinned CPU.
                 // Recapture also updates HOST_RSP after moving an inactive vCPU.
                 unsafe { controls.capture_host(entry)? };
@@ -312,15 +380,14 @@ impl<M: ControlMemory> Vcpu<M> {
             }
             Machine::Svm { controls, entry } => {
                 controls.image_mut().state.rax.set(entry.guest_regs.rax);
-                // ASID reuse and nested table mutation must not retain any
-                // prior translation. FlushAll requires no flush-by-ASID feature.
+                controls.image_mut().control.tlb_control.set(svm_tlb as u8);
                 controls
                     .image_mut()
                     .control
-                    .tlb_control
-                    .set(super::VmcbTlbControl::FlushAll as u8);
-                controls.image_mut().control.clean_bits.set(0);
-                // SAFETY: the caller owns enabled SVM and the complete mapping
+                    .clean_bits
+                    .set(svm_clean.bits());
+                // SAFETY: the caller owns enabled SVM, satisfies `svm_tlb` and
+                // `svm_clean` invariants, and retains the complete mapping
                 // lifetime. No Rust runs with guest VMLOAD/FP banks installed.
                 unsafe {
                     clear_gif();

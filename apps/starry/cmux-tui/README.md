@@ -48,7 +48,7 @@ sequenceDiagram
 
 ### 1.3 宿主依赖
 
-在 `x86_64` 目标上，由于原生 `linux-x64-musl` 版 Claude Code 依赖 AVX/AVX2 指令集，`qemu-x86_64.toml` 与 `qemu-x86_64-interactive.toml` 将客户机处理器型号设为 `Haswell` 并通过 UEFI 启动；在 `aarch64` 目标上，`qemu-aarch64.toml` 与 `qemu-aarch64-interactive.toml` 采用 `-cpu cortex-a72` 走动态平台裸二进制启动路径。宿主机需具备对应目标内核构建所需的 `x86_64-linux-musl-gcc` 或 `aarch64-linux-musl-gcc`（跨架构暂存 Alpine `aarch64` 软件包时还需 `qemu-aarch64-static` 或 `qemu-aarch64`；若无外部交叉 GCC，`pty-attach-probe` 亦可由宿主 `clang` 与 `ld.lld` 配合基础镜像 sysroot 编译），以及 `curl`、`tar`、`sha256sum`、`readelf`、`fakeroot`、`debugfs`、`e2fsck` 和 `resize2fs`。
+在 `x86_64` 目标上，由于原生 `linux-x64-musl` 版 Claude Code 依赖 AVX/AVX2 指令集，离线门禁配置 `qemu-x86_64.toml` 将客户机处理器型号设为 `Haswell` 以兼容无 KVM 的持续集成环境，本地交互配置 `qemu-x86_64-interactive.toml` 则启用宿主机硬件虚拟化加速（`-enable-kvm -cpu host -smp 4 -m 8G`，运行用户需具备宿主机 `/dev/kvm` 读写权限），两者均通过 UEFI 启动；在 `aarch64` 目标上，`qemu-aarch64.toml` 与 `qemu-aarch64-interactive.toml` 采用 `-cpu cortex-a72` 走动态平台裸二进制启动路径。宿主机需具备对应目标内核构建所需的 `x86_64-linux-musl-gcc` 或 `aarch64-linux-musl-gcc`（跨架构暂存 Alpine `aarch64` 软件包时还需 `qemu-aarch64-static` 或 `qemu-aarch64`；若无外部交叉 GCC，`pty-attach-probe` 亦可由宿主 `clang` 与 `ld.lld` 配合基础镜像 sysroot 编译），以及 `curl`、`tar`、`sha256sum`、`readelf`、`fakeroot`、`debugfs`、`e2fsck` 和 `resize2fs`。
 
 ## 2. 运行与交互
 

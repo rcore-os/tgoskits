@@ -52,6 +52,14 @@ sg2002-cvi-usb-camera = [
     "dep:sg200x-jpu",
 ]
 uvc = ["dep:ax-media", "dep:media-uvc"]
+kvm = [
+    "ax-cpu/virtualization",
+    "dep:kvm-uapi",
+    "dep:page-table-generic",
+    "dep:x86_vlapic",
+    "dep:tock-registers",
+]
+kvm-stats = ["kvm"]
 axtest = ["ax-runtime/fault-injection", "ax-alloc/alloc-audit", "dep:axtest"]
 axtest-coverage = ["ax-alloc/alloc-audit", "dep:axtest", "axtest/coverage"]
 
@@ -213,6 +221,9 @@ runtime = "starry"
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 x86 = "0.52"
+kvm-uapi = { workspace = true, optional = true }
+page-table-generic = { workspace = true, optional = true }
+x86_vlapic = { workspace = true, optional = true }
 
 [target.'cfg(any(target_arch = "riscv32", target_arch = "riscv64"))'.dependencies]
 riscv.workspace = true

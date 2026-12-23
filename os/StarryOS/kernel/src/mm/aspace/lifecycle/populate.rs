@@ -72,6 +72,121 @@ impl MmPin {
         }
         Ok(())
     }
+
+    /// Prefaults, locks, and retains physical frame ownership for a `/dev/kvm`
+    /// user memory region `[range.start, range.end)`.
+    ///
+    /// Retaining each page's [`crate::mm::PageObject`] ensures the underlying
+    /// physical frame cannot be returned to the frame allocator while installed
+    /// in a VM's nested page table, even if userspace later unmaps the VMA.
+    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+    pub(crate) fn pin_user_pages_for_kvm(
+        &self,
+        range: VirtAddrRange,
+        writable: bool,
+        interrupted: impl Fn() -> bool,
+    ) -> StarryResult<KvmPinnedUserPages> {
+        use alloc::{sync::Arc, vec::Vec};
+
+        use ax_memory_addr::MemoryAddr;
+
+        if range.is_empty() || !range.start.is_aligned_4k() || !range.end.is_aligned_4k() {
+            return Err(StarryError::InvalidInput);
+        }
+
+        let subranges = {
+            let aspace = self.0.aspace.lock();
+            let mut cursor = range.start;
+            let mut work = Vec::new();
+            while cursor < range.end {
+                let entry = aspace
+                    .vma_root
+                    .lookup_entry(cursor)
+                    .ok_or(StarryError::BadAddress)?;
+                let rights = entry.reported_rights();
+                let required = if writable {
+                    MappingFlags::READ | MappingFlags::WRITE
+                } else {
+                    MappingFlags::READ
+                };
+                if !rights.contains(required) {
+                    return Err(StarryError::InvalidInput);
+                }
+                let sub_end = entry.end().min(range.end);
+                if !entry.operation().is_linear() {
+                    // Break COW upfront whenever the userspace VMA itself is writable,
+                    // even for `KVM_MEM_READONLY` slots (such as QEMU `pflash` / `rom_reset`
+                    // buffers populated by userspace after `KVM_SET_USER_MEMORY_REGION`).
+                    let access = if rights.contains(MappingFlags::WRITE) {
+                        PopulateAccess::Write
+                    } else {
+                        PopulateAccess::Read
+                    };
+                    work.push((VirtAddrRange::new(cursor, sub_end), access));
+                }
+                cursor = sub_end;
+            }
+            work
+        };
+
+        for &(sub_range, access) in &subranges {
+            self.populate_advised_range(sub_range, access, &interrupted)?;
+        }
+
+        let page_count = range.size() / PAGE_SIZE_4K;
+        let mut frames = Vec::with_capacity(page_count);
+        let mut pages: Vec<Arc<crate::mm::PageObject>> = Vec::with_capacity(page_count);
+
+        let mut aspace = self.0.aspace.lock();
+        if !subranges.is_empty() {
+            let _ = aspace.lock_vma_range(
+                range.start,
+                range.size(),
+                crate::mm::VmaLockMode::Locked,
+                crate::mm::MemlockLimit::for_mlock(0, true),
+            );
+        }
+
+        let mut cursor = range.start;
+        while cursor < range.end {
+            // `PageTable::query` already includes the byte/page offset within
+            // 2 MiB / 1 GiB huge-page leaves (`translate_with_level`).
+            let (paddr, pte_flags, _leaf_size) = aspace
+                .pt
+                .query(cursor)
+                .map_err(|_| StarryError::BadAddress)?;
+            if !pte_flags.contains(MappingFlags::READ)
+                || (writable && !pte_flags.contains(MappingFlags::WRITE))
+            {
+                return Err(StarryError::BadAddress);
+            }
+            frames.push(paddr);
+
+            let page_window = VirtAddrRange::from_start_size(cursor, PAGE_SIZE_4K);
+            if let Some((_, slot)) = aspace.mapping_slots_overlapping(page_window).next() {
+                let should_push = pages
+                    .last()
+                    .is_none_or(|prev| !Arc::ptr_eq(prev, &slot.page));
+                if should_push {
+                    pages.push(slot.page.clone());
+                }
+            }
+            cursor += PAGE_SIZE_4K;
+        }
+
+        Ok(KvmPinnedUserPages {
+            frames,
+            _pages: pages,
+        })
+    }
+}
+
+/// Pinned physical page list and retained [`crate::mm::PageObject`] capabilities
+/// backing one `/dev/kvm` userspace memory slot.
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+pub(crate) struct KvmPinnedUserPages {
+    pub(crate) frames: alloc::vec::Vec<ax_memory_addr::PhysAddr>,
+    pub(crate) _pages: alloc::vec::Vec<alloc::sync::Arc<crate::mm::PageObject>>,
 }
 
 #[cfg(all(test, axtest))]
