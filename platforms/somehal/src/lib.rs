@@ -57,7 +57,7 @@ cfg_select! {
     }
 }
 
-pub use boot_console::{ConsoleDeviceIdError, device_id as console_device_id};
+pub use boot_console::{ConsoleDeviceIdError, ConsoleSelection, device_id as console_device_id};
 pub use host_initramfs::{
     Initramfs, InitramfsReclaim, initramfs_range, reclaimed_initramfs, take_initramfs_range,
 };
