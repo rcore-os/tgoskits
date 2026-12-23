@@ -29,7 +29,7 @@
 //! module. The required order is `SOCKET_SET -> listen-table bucket`; this file
 //! must never acquire the outer service lock.
 
-use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::task::Waker;
 
 use ax_sync::RawSpinLock;
@@ -411,10 +411,11 @@ impl ListenTable {
             // The listening socket remains a userspace-facing object. Each new
             // flow gets a child smoltcp socket so the protocol core can advance
             // the handshake independently before accept() returns it.
-            let mut socket = smoltcp::socket::tcp::Socket::new(
-                SocketBuffer::new(vec![0; TCP_RX_BUF_LEN]),
-                SocketBuffer::new(vec![0; TCP_TX_BUF_LEN]),
-            );
+            let Some(mut socket) = new_child_socket() else {
+                // Do not publish a half-allocated child or abort the executor
+                // when fragmented memory cannot satisfy a new flow.
+                return;
+            };
             if let Err(err) = socket.listen(IpListenEndpoint {
                 addr: None,
                 port: dst.port,
@@ -440,6 +441,19 @@ impl ListenTable {
         // the actual PollSet wake to the protocol executor outer loop.
         crate::defer_poll_wake(wake_poll, IoEvents::IN);
     }
+}
+
+fn new_child_socket() -> Option<tcp::Socket<'static>> {
+    fn buffer(size: usize) -> Option<SocketBuffer<'static>> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).ok()?;
+        bytes.resize(size, 0);
+        Some(SocketBuffer::new(bytes))
+    }
+    Some(tcp::Socket::new(
+        buffer(TCP_RX_BUF_LEN)?,
+        buffer(TCP_TX_BUF_LEN)?,
+    ))
 }
 
 fn is_acceptable(sockets: &SocketSet<'_>, handle: SocketHandle) -> bool {

@@ -18,7 +18,9 @@ pub const STANDARD_MTU: usize = 1500;
 // RV32 S31 has 16 MiB of PSRAM, shared with the kernel and rootfs.
 // Each listening socket and every child allocates both buffers eagerly.
 const TCP_BUFFER_BYTES: usize = if cfg!(target_arch = "riscv32") {
-    32 * 1024
+    // Two pages per direction bound the contiguous allocation while
+    // SSH, HTTP and the PCM process share a fragmented heap.
+    8 * 1024
 } else {
     256 * 1024
 };
