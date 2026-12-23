@@ -821,6 +821,7 @@ impl Mountpoint {
                 .mount_locks
                 .lock()
                 .insert(MountLocks::ATTACHMENT);
+            self.mount_locks.lock().remove(MountLocks::ATTACHMENT);
         }
         *new_root_mp.owner_scope.lock() = self.owner_scope.lock().take();
         let inherited = old_binding.map(|(_, anchor)| anchor);
@@ -2651,10 +2652,13 @@ mod tests {
             .lock()
             .insert(new_root_target_entry.key(), new_root.clone());
 
+        old_root.mount_locks.lock().insert(MountLocks::ATTACHMENT);
         old_root
             .pivot_mount(&new_root, &put_old)
             .expect("pivot mount succeeds");
 
+        assert!(new_root.mount_locks().contains(MountLocks::ATTACHMENT));
+        assert!(!old_root.mount_locks().contains(MountLocks::ATTACHMENT));
         assert!(new_root.is_root());
         assert!(
             old_root
@@ -3222,7 +3226,20 @@ mod tests {
         assert!(child.is_unbindable());
         assert!(grandchild.is_unbindable());
 
+        // MS_SLAVE cannot create a master for an unbindable mount.
         root.set_slave_recursive();
+        for mount in [&root, &child, &grandchild] {
+            assert!(mount.is_unbindable());
+            assert!(!mount.is_slave());
+        }
+
+        root.set_shared_recursive();
+        let peers = root.clone_tree();
+        root.set_slave_recursive();
+        assert_eq!(
+            root.first_master_peer_group_id(),
+            Some(peers.peer_group_id())
+        );
         assert!(root.is_slave());
         assert!(child.is_slave());
         assert!(grandchild.is_slave());
