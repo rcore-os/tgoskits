@@ -5,7 +5,7 @@ sidebar_label: "挂载与命名空间"
 
 # 挂载与命名空间
 
-挂载拓扑由 `axfs-ng-vfs::Mountpoint` 维护，`axfs-ng-vfs::MountNamespace` 持有 namespace root、扩展状态和变更观察者，并提供 clone/walk。挂载树不是文件系统目录树的复制品：每个 mount node 记录自身根 `DirEntry`、父挂载中的弱 attachment 引用和直接 child mounts，长期路径通过 `MountTreeLease` 保留祖先。
+`axfs-ng-vfs::MountNamespace` 持有命名空间的根挂载、扩展状态和变更观察者。`Mountpoint` 记录挂载根目录项、父挂载中的槽位和直接子挂载。多个挂载可以使用相同的文件系统和目录项，各自维护独立的拓扑关系。
 
 ## 1. 挂载拓扑
 
@@ -18,7 +18,7 @@ sidebar_label: "挂载与命名空间"
 | 状态/接口 | 语义 |
 | --- | --- |
 | `root` | 这个挂载实例暴露的根 entry；bind mount 可以不是文件系统根 |
-| `attachment` | `MountAttachment` 保存父位置 `WeakLocation`、弱租约缓存和匿名树根标记；树根没有父位置 |
+| `anchor` / `anonymous_root` | `MountAnchor` 固定挂载槽位和被覆盖的目录项，以弱引用指向父挂载。独立标志标识当前匿名根 |
 | `children` | 以 attachment entry key 索引的直接子挂载 |
 | `device` / `device()` | 从 `FilesystemMountState` 取得并保存在节点上的设备身份；bind clone 保留 |
 | `mount_id` | 每个挂载实例唯一，namespace clone 和传播副本重新分配 |
@@ -33,17 +33,17 @@ sidebar_label: "挂载与命名空间"
 
 `device` 和 `mount_id` 不同：多个 bind mount 可共享设备号，但每个挂载实例必须有独立 mount ID。`walk_tree()` 返回 `(mount_id, parent_id, mountpoint)`，root 的 parent ID 等于自身，符合 mountinfo 的根表示。
 
-`Location` 和 `MountUseGuard` 持有 `MountTreeLease`，租约强引用当前 mount 与父租约；mount 仅弱缓存租约，父链接也使用 `WeakLocation`，从而避免 parent/children 强引用环。`set_location_locked()` 在拓扑事务内同时更新父链接和活跃租约，旧路径与租约由 `TopologyUpdate` 延后到锁外释放。普通 `Arc<Mountpoint>` 保留对象和子树，`Location` 才保留祖先路径。
+`Location` 和 `MountUseGuard` 强引用当前挂载。普通绑定路径不保留父挂载。`Mountpoint::locked_root()` 沿连续带有 `MountLocks::ATTACHMENT` 的边向上查找，遇到未锁定的边就停止。若经过锁定边，`_locked_root` 额外持有这段子树的顶层挂载，由它的 `children` 保持内部连接。
 
-`MountLocks::ATTACHMENT` 限制拆开挂载边界，属性锁则禁止清除已经冻结的限制或改变被冻结的 atime；二者不等于禁止所有挂载操作。`update_mount_options_locked()` 在同一拓扑锁内检查后一次发布选项，保持原值或增加未锁限制可以成功。
+`MountLocks::ATTACHMENT` 限制拆开挂载边界。属性锁禁止清除已冻结的限制或改变被冻结的 atime。`MountNamespace::update_mount_options()` 在拓扑事务内检查归属和限制，再由 `publish_options()` 发布选项。
 
 ### 1.2 路径查找
 
-父 `Mountpoint::children` 使用被覆盖 entry 的 `ReferenceKey` 索引 child，`Location` 则在向下 lookup 和向上 parent traversal 时解释这个索引。两种方向必须使用同一 attachment 事实，才能正确跨越 mount root。
+`Mountpoint::children` 通过 `MountAnchor` 固定的 `ReferenceKey` 索引子挂载。覆盖挂载根时使用独立的根槽位，即使绑定源的目录项并非文件系统根。向下查找和向上遍历都依据同一个挂载槽位。
 
 `Location::lookup_no_follow()` 先在当前目录查出 entry，再进入覆盖它的 child root，并继续解析已有覆盖链，直到最上层 effective mount。具体变更入口分别执行目标 slot 和节点类型的准入检查。
 
-向上遍历的方向相反：在 child root 上调用 parent 时，通过 `Mountpoint::location()` 升级弱父链接，回到父 mount 中 attachment 的父目录。路径租约保证父树在句柄存活期间仍可访问，这样 `/mnt/file` 的 parent 关系不会落到被挂载文件系统内部根 entry 的伪 parent。
+向上遍历时，`Mountpoint::location()` 通过当前的 `MountAnchor` 和仍可升级的父引用还原挂载位置。移动挂载会替换锚点，后续遍历使用新槽位。父挂载已经释放时，普通绑定路径仍可访问自身对象，无法再沿原挂载边回到父树。
 
 ## 2. 拓扑变更
 
@@ -51,7 +51,11 @@ sidebar_label: "挂载与命名空间"
 
 ### 2.1 普通挂载
 
-`Location::mount_with_source()` 创建新 `Mountpoint`，把 child 插入当前 mount 的 `children`，再在父为 shared 时传播新 child。具体文件系统 callback 和可能阻塞的初始化不应在全局 topology guard 内执行。
+`Location::mount_with_source()` 创建新的挂载。传播时，`PropagationSnapshot::resolve()` 在拓扑锁外解析候选目标，发布前再次核对传播图和目标槽位。所有目标就绪后，`publish_sites_locked()` 在同一事务内发布挂载。
+
+目录写入通过 `reserve_namespace_write()` 同时在当前挂载和共享实例上计数。`NamespaceWriteGuard` 覆盖后端操作与目录项发布。在此期间，当前挂载和共享实例都不能新增只读限制，其他别名仍可独立设为只读。
+
+`MountNamespace::reconfigure_mount()` 与同一实例上的目录写入预留互斥。存在活动写入时，重配置在调用后端前返回 `ResourceBusy`。重配置期间，新的目录写入预留也返回 `ResourceBusy`。后端操作不持有拓扑锁，成功后即使目标已经脱离命名空间，保留的挂载和共享实例仍会收到更新。
 
 ### 2.2 绑定挂载
 
@@ -72,13 +76,13 @@ flowchart LR
 
 ### 2.3 移动挂载
 
-`move_to()` 在 topology guard 内验证 source 不是 root、attachment 未锁、旧父不是 shared、target 是空 mount slot 且目录、target 不位于 source subtree，然后从旧父 children 移除并接到新父。namespace 消费者使用 `move_mount_in()`，在同一事务内核对 source 和 target 的实际归属。
+`move_to_scoped()` 核对源挂载不是树根且挂载边未锁定，目标是未被占用的目录且不在源子树内。它捕获新 `MountAnchor`，在同一事务内更新两个父挂载的 `children` 和源挂载的 `anchor`，解锁后释放旧锚点。命名空间调用者通过 `move_mount_in()` 同时核对源和目标的归属。
 
-匿名树通过 `DetachedMount::attach()` 或 `attach_in()` 发布，namespace root 不能充当匿名句柄。句柄的 `attached` 标志检查、父链接发布和标志置位在同一拓扑事务内完成；句柄一旦附加，之后即使 lazy detach 也不能再次作为 fresh anonymous root 使用。`MountAttachment::anonymous_root` 另行记录树当前是否匿名，发布时同步转出匿名状态，供传播筛选使用。
+匿名树通过 `DetachedMount::attach()` 或 `attach_in()` 发布，namespace root 不能充当匿名句柄。句柄的 `attached` 标志检查、父链接发布和标志置位在同一拓扑事务内完成；句柄一旦附加，之后即使 lazy detach 也不能再次作为 fresh anonymous root 使用。`Mountpoint::anonymous_root` 另行记录树当前是否匿名，发布时同步转出匿名状态，供传播筛选使用。
 
 ### 2.4 根切换
 
-`pivot_mount(old_root, new_root, put_old)` 要求 `put_old` 位于 `new_root` 内部或就是其根目录、是目录且没有 mount，且 new root 的 attachment 未锁。namespace 消费者通过 `pivot_mount_in()` 在同一事务内核对相关节点归属，并检查 shared 父关系。事务先把 new root 从 old tree 脱开，再把 old root 接到 `put_old`；旧根的 attachment 锁若存在，会移交新根并从旧根清除，属性锁仍留在各自节点。`FsContext::pivot_root()` 更新当前上下文，再由 `propagate_pivot_root()` 更新其他受影响上下文的 root/cwd。
+`pivot_mount_in()` 要求新根与旧根位于同一命名空间，新根的挂载边未锁定。`put_old` 必须是新根挂载上的目录，位于新根内部或等于其根目录，且没有被其他挂载覆盖。`pivot_mount_scoped()` 核对相关 shared 关系后，将新根移到旧根的位置，再把旧根接到 `put_old`。旧根原有的挂载边界锁移交给新根，属性锁仍留在各自节点。`FsContext::pivot_root()` 更新当前上下文，再由 `propagate_pivot_root()` 更新其他受影响上下文的根目录和工作目录。
 
 ## 3. 命名空间传播
 
@@ -98,7 +102,7 @@ mount namespace clone 与 propagation 都会复制挂载节点，但二者目的
 
 修改关系时清理 dead 和 duplicate edge，身份比较使用弱引用身份，必须升级的对象由 `TopologyUpdate::upgrade_mount()` 保留到锁外。`MS_SHARED` 保留已有 master；退出 shared group 时，下游按剩余 peer 或原 master 重新链接。`MS_PRIVATE` 退出当前 peer/master 关系；`MS_SLAVE` 保留选定上游，没有上游时不制造空的 slave 状态。
 
-新 child 的传播遍历完整下游图，而不只处理直接 peer：`shared A -> shared+slave B -> slave C` 必须让 C 收到事件。遍历用 `mount_id` visited set 阻止 shared peer clique 回环，排除匿名树和本次正在附加的 source subtree。同一 filesystem 还要按 entry/reference 的祖先范围筛选接收 root，file-root 相等也可作为目标，不能一律当成目录 lookup。所有目标通过检查后才发布完整子树副本，副本使用目标专属 mount ID，并按接收 peer group 重建 shared/master 关系。
+传播会沿完整的下游图遍历。例如，A 将事件传给同时为 shared 和 slave 的 B，B 的下游 C 也会接收。遍历按 `mount_id` 去重，跳过匿名树。`PropagationSnapshot::resolve()` 按相对路径在接收挂载中定位目标。路径为空时直接使用接收挂载的根，因而文件根也能作为目标。接收方类型和槽位通过检查后，`publish_sites_locked()` 统一发布副本，每个副本都有独立的挂载 ID。
 
 ### 3.2 命名空间克隆
 
@@ -144,15 +148,15 @@ sequenceDiagram
     Plan->>Topo: detach all targets atomically
 ```
 
-`UnmountKind::Normal` 拒绝任何目标带 child mount；`Detach` 收集完整传播 subtree，选定根的 attachment 必须未锁。lazy detach 按 child-first 顺序处理，但父子都在退休集合中的 locked 内部边保持连接，其余边才拆开。旧路径租约因此仍能看到被锁子挂载的覆盖，而不是露出底层目录。正常卸载在 flush 期间遇到无关 topology 变化时会在 guard 内重新计划，但只有新旧 target set 完全一致才提交；若新增了未 flush 的传播 target，则返回 `ResourceBusy`，不会部分 detach。
+`UnmountKind::Normal` 拒绝任何目标带 child mount；`Detach` 收集完整传播 subtree，选定根的 attachment 必须未锁。lazy detach 按 child-first 顺序处理，但父子都在退休集合中的 locked 内部边保持连接，其余边才拆开。持有锁定子树顶层的旧路径仍能看到内部挂载的覆盖。正常卸载在 flush 期间遇到无关 topology 变化时会在 guard 内重新计划，但只有新旧 target set 完全一致才提交；若新增了未 flush 的传播 target，则返回 `ResourceBusy`，不会部分 detach。
 
-提交同时清理退休节点的 propagation edges。`TopologyUpdate` 保留升级的关系对象、旧路径、租约和 namespace wrapper，先释放拓扑锁，再通知观察者并析构旧 owner；错误早退也遵守同一规则。挂载租约保持到对应对象最终释放，底层共享资源仍由各自 owner 管理，detach 不会立即夺走仍被路径句柄使用的资源。
+提交同时清理退出节点的传播关系。`TopologyUpdate` 暂时保留升级的关系对象、旧锚点和命名空间，先释放拓扑锁和命名空间写锁，再通知观察者并释放旧引用。缓存和后端资源随相应挂载对象最终释放。
 
-`retire_tree_locked()` 还处理最终 owner 关闭：最后一个 namespace wrapper 退出时按 `NamespaceLazy` 保留 locked 内部边；未附加的 `DetachedMount` 关闭时按 `AnonymousConnected` 保留全部内部边。两者都清除传播关系，派生 `Location` 的最后一个租约释放后，弱父链接使整棵退休树能够回收。
+未附加的 `DetachedMount` 关闭时，`DetachedMount::drop()` 遍历匿名树，拆开普通挂载边并清除传播关系，仅保留带有 `ATTACHMENT` 锁的内部边。已经附加的句柄关闭时跳过此清理。最后一个命名空间引用释放后，仍被路径或使用者持有的挂载可以继续存活。锁定子树在最后一个持有者退出后即可回收。
 
 ### 4.2 忙碌判定
 
-normal unmount 的 busy 状态来自 child mount 和真实使用者，不能用单一 `Arc::strong_count()` 或 children 数量近似。`MountUseGuard` 在 `active_uses.users` 中计数，`PinnedLocation`、开放文件和文件映射等消费者保留 guard；普通 `Location` 的路径租约只保证生命周期，不替代 busy admission。
+normal unmount 的 busy 状态来自 child mount 和真实使用者，不能用单一 `Arc::strong_count()` 或 children 数量近似。`MountUseGuard` 在 `active_uses.users` 中计数，`PinnedLocation`、开放文件和文件映射等消费者保留 guard；普通 `Location` 只保证相关对象的生命周期，不替代 busy admission。
 
 mount busy 不只等于“还有 child mount”。StarryOS umount admission 还检查：
 

@@ -25,7 +25,7 @@
 
 `MountNamespaceCloneMode` 区分同 owner 复制和跨 owner 的 slave 复制。跨 owner 时，源 shared 关系转成单向 master 关系，继承现有选项限制；普通 bind/open-tree 复制清除新顶层的 attachment 锁，保留属性锁和递归子挂载边界。`MS_PRIVATE` 可以断开传播关系，不会清除属性锁。
 
-shared 与 slave 是可以同时存在的状态。`render_mountinfo()` 必须独立输出 `shared:` 和 `master:`；传播计划只作用于目标 dentry 位于接收挂载根之下的 peer，匿名树在发布前不接收外部传播。所有接收目标先完成检查，再统一发布，错误不留下部分挂载。
+一个挂载可以同时是 shared 和 slave。`render_mountinfo()` 分别输出 `shared:` 和 `master:`。`PropagationSnapshot` 收集下游挂载，跳过仍处于匿名状态的树，再按相对路径解析目标。所有目标经过核对后才统一发布。
 
 `open_tree(OPEN_TREE_CLONE | AT_EMPTY_PATH)` 从同一次 `FileLike` 快照同时取得路径和 `DetachedMount`。`clone_detached_mount_in()` 在同一拓扑事务内允许当前 namespace 的成员，或该句柄仍然新鲜且 `Location` 自身正是匿名挂载根；随后继续检查 unbindable 与 locked child。普通游离根、匿名树中的非根 entry、旧 namespace 的已附加句柄及曾附加后 lazy detach 的句柄均不能借此取得匿名权限。本轮仅支持原始 fresh 句柄的精确根，不扩展匿名树内任意相对路径或普通重开描述符的来源语义。
 
@@ -44,29 +44,29 @@ shared 与 slave 是可以同时存在的状态。`render_mountinfo()` 必须独
 
 ## 2. 路径与资源释放
 
-路径需要在 lazy detach 后继续访问内部仍连接的挂载，但最后一个路径关闭后又必须能释放整棵树。`Location` 与 `MountUseGuard` 持有路径租约，挂载父链接使用弱引用，避免父子强引用互相保活。
+路径持有当前挂载和目录项。普通绑定挂载的路径不会延长父挂载的寿命。对于继承时锁住的挂载边，子路径还需保留上层挂载，确保整组挂载脱离命名空间后，访问者仍能看到原来的覆盖关系。
 
-### 2.1 树租约
+### 2.1 锁定子树的寿命
 
-`MountTreeLease` 保留当前挂载与动态父租约；已有路径的租约随 move/pivot 更新父关系。`TopologyUpdate` 延迟释放替换的路径、挂载、租约、升级的 namespace 和传播关系临时引用，确保最终 filesystem 回调发生在拓扑锁外。
+`MountAnchor` 固定挂载槽位，以弱引用指向父挂载。`Location` 和 `MountUseGuard` 各自强引用当前挂载，并通过 `Mountpoint::locked_root()` 沿连续带有 `MountLocks::ATTACHMENT` 的边向上查找。只有经过锁定边时，`_locked_root` 才额外持有这段子树的顶层挂载。图中从顶层向下的强引用来自 `children`。
 
 ```mermaid
 flowchart LR
-  Path[Location / MountUseGuard] --> Lease[MountTreeLease]
-  Lease --> Mount[Mountpoint]
-  Lease --> ParentLease[Parent lease]
-  Mount --> Child[Child Mountpoint]
-  Child -. weak parent .-> Mount
-  Mount -. weak canonical lease .-> Lease
+  Path[Location / MountUseGuard] --> Mount[当前挂载]
+  Path -->|仅沿连续锁定边| Root[锁定子树的顶层挂载]
+  Root -->|children| Mount
+  Mount -. MountAnchor.parent 弱引用 .-> Root
+  Root -. 普通挂载边的弱引用 .-> Parent[外层挂载]
+  Parent -->|children| Root
 ```
 
-lazy detach 允许未锁根整体离开活动 namespace，并保留锁定内部边；未附加匿名树关闭采用 connected 清理语义。最后一个 namespace wrapper 退出与最后一个路径退出是不同事件，不能仅靠挂载根的引用计数推断 namespace 仍然有效。
+`MNT_DETACH` 可以整体卸下未锁的根。父子同时退出时，锁定的内部边仍连接。未附加的匿名句柄关闭时，`DetachedMount::drop()` 同样保留锁定边，并拆开普通边、清理传播关系。命名空间最后一个拥有者退出只会释放它对根挂载的引用。最后一个路径或使用者释放后，锁定子树也可以回收。`TopologyUpdate` 在解锁后通知观察者并释放临时保留的挂载、命名空间和旧锚点。
 
 ### 2.2 后备路径
 
-overlay 的 lower/upper/work、file-image 与 loop 不能通过后备文件路径重新持有安装它们的父挂载树。`clone_private_backing()` 与 `FileBackend::into_private_backing()` 固定独立后备路径，同时保留 inode、filesystem、缓存和已打开 I/O 对象。overlay 的 upper/work 共用一个 private mount，以保持重命名的同挂载语义。
+overlay 使用 `Location::clone_private_backing()` 固定 lower 的独立挂载视图。upper 与 work 通过 `clone_private_backing_with()` 共用一个私有挂载，层内重命名仍在同一挂载上完成。
 
-FileImageDevice 在转换前保存显示路径；LoopBinding 在其状态锁外准备后备对象，再按已有事务发布。此转换仅用于内核后备资源，普通用户文件描述符的路径不变。
+loop 直接复用文件数据接口。`LoopDevice::bind()` 在状态锁外通过 `FileDataHandle::from_prepared_backing()` 或 overlay 的 `prepare_file_data()` 捕获实际后备对象，再发布 `FileDataBinding`。挂载映像时，`FileImageDevice` 分开保存显示名称和数据句柄。后续读写及同步使用同一后备对象，原文件描述符关闭后仍保留需要的设备打开引用。只读和撤销状态通过绑定传给已有数据句柄。
 
 ## 3. 实例与视图事务
 
@@ -74,9 +74,9 @@ FileImageDevice 在转换前保存显示路径；LoopBinding 在其状态锁外�
 
 ### 3.1 重配置
 
-`reconfigure_mount()` 先取得实例 mutex，在短拓扑临界区检查归属和属性锁，随后在拓扑锁外执行 backend 操作，成功后提交同一保留挂载的选项和实例只读状态。合法 detach 可以发生在 callback 期间，不能再用 namespace membership 重检把成功操作变成失败。`fsconfig` 的 RECONFIGURE 使用同一实例 mutex。
+`MountNamespace::reconfigure_mount()` 先取得实例互斥锁，再在拓扑锁内核对归属和属性锁。执行后端操作前，它检查共享的 `FilesystemWritePolicy.namespace_writers`。任一别名有目录写入预留时直接返回 `ResourceBusy`。反过来，重配置设置 `reconfiguring` 后，新的 `reserve_namespace_write()` 也会返回 `ResourceBusy`。目录写入持有 `NamespaceWriteGuard` 直到后端操作和目录项发布完成。
 
-这个无失败提交依赖发布后属性锁不增长：匿名句柄的一次性状态检查、挂载发布和状态迁移必须处于同一拓扑事务；旧的原始 attach 旁路已移除。可能阻塞的设备 I/O 不占用全局挂载锁。
+后端操作在拓扑锁和写策略自旋锁外执行。期间允许合法卸载。操作成功后，VFS 在原先保留的挂载上提交选项和实例只读状态，无需重新检查命名空间归属。失败时预留随 `Reconfiguration` 释放。`fsconfig` 的 `FSCONFIG_CMD_RECONFIGURE` 通过 `Filesystem::reconfigure_readonly()` 取得同一实例互斥锁，设置共享只读限制时同样检查活动写入。
 
 ### 3.2 可见范围
 
@@ -86,17 +86,17 @@ sysfs 按捕获的 net namespace 通过弱缓存复用实例，第一次创建�
 
 ## 4. 验证与剩余边界
 
-验证使用 `cargo xtask`，并分别记录精确源码、错误实现、正确实现与运行目标。默认测试配置不新增启动项，增强已有传播、bind 和 sysfs 用例；定向 QEMU 调试逐项执行，包含实际 KVM 参数与根盘 discard 证据。
+系统用例位于 `test-suit/starryos/qemu/standard/system/`。下文列出当前源码入口。历史运行结果按当时的提交和用例名保存在[兼容性验证记录](starry-mount-namespace-validation.md)中。
 
 ### 4.1 回归证明
 
-系统回归复用 `test-mount-propagation`、`test-mount-bind`、`test-sysfs-mount`、`test-vfs-ownership`、`bugfix-mount-setattr` 与 `test-nixpkgs-first-divergence`。增强的三个 C 用例在旧 e768 实现上失败，在宿主 Linux 6.8 的隔离 user/mount/network/PID namespace 与私有根中通过。宿主运行版本与 Linux 7.1 静态对照版本分开记录。
+`fs/test-remount-flags` 集中检查重新挂载、传播、绑定继承和 tmpfs 归属。其中 `src/propagation.c` 检查传播方向，`src/bind_inheritance.c` 检查继承限制，`src/tmpfs_ownership.c` 检查实例管理权限。挂载属性、sysfs 视图和 Nix 流程分别由 `fs/mount-setattr`、`fs/test-sysfs-mount` 和 `compat/test-nixpkgs-first-divergence` 检查。
 
-主机回归从公开挂载和文件映像边界观察结果，分别检查重配置期间 detach 后的提交、后备 I/O 缓存与挂载树释放、失败传播计划的锁外析构，以及 file-root 传播的全部目标校验。错误逻辑临时恢复在独立本地分支，不进入交付分支；单元测试失败会阻止同包集成测试执行，因此文件传播的红证明单独运行。最终提交、命令、退出状态与实际系统用例结果在 [兼容性验证记录](starry-mount-namespace-validation.md) 和 PR 中维护。
+主机测试 `file_bind_anchor_does_not_keep_its_containing_mount_alive` 与 `namespace_copy_enforces_attributes_and_preserves_detached_locked_subtree` 分别检查普通父挂载释放和锁定子树存续。`readonly_publication_respects_active_namespace_writes` 检查只读发布与目录写入的互斥范围。`reconfiguration_commits_to_retained_mount_after_detach` 还覆盖两个别名间的双向互斥和回调期间卸载后的提交。
 
 ### 4.2 性能与回滚
 
-路径租约按需建立并通过弱引用复用；传播计划按实际挂载图遍历并用 mount ID 去重，临时所有者在拓扑解锁后释放。新增分配与遍历的性能影响尚未专项测量。同步依靠实例 mutex、拓扑事务和实际回调完成，不加入固定时间等待。
+普通挂载的 `locked_root()` 在第一条未锁定边停止，锁定子树的查找成本取决于连续锁定边的数量。传播计划按挂载图遍历并用挂载 ID 去重。遍历和临时引用的性能影响尚未专项测量。写入与重配置依靠状态检查和预留互斥，无需固定等待。
 
 本轮改动不迁移持久磁盘格式。公共 VFS 接口及其所有工作区调用者一并迁移；回滚也须一起还原，不能单独回退某个返回值或恢复原始 attach 旁路。高风险设计仍需领域审查认可，本地通过不能替代最终提交的远端 CI。
 
@@ -104,4 +104,4 @@ sysfs 按捕获的 net namespace 通过弱缓存复用实例，第一次创建�
 
 完整递归与 idmapped mount、独立网络数据面以及未覆盖的执行入口仍有独立验收缺口。接口 ioctl 仍有按当前 net namespace 视图分派的路径，并未给全部 socket 类型固定 `sock_net`。这些限制不通过返回成功或调整测试匹配掩盖。
 
-龙芯专项与两个 OrangePi 任务仍有未定位问题；此前出现、随后通过的上传停滞没有经过针对性修复。新内核的桌面启动、Firefox 视频和音频也需要单独复验，历史桌面录像不作为新提交的运行证据。
+此前龙芯专项与两个 OrangePi 任务出现过未定位问题，上传停滞也没有经过针对性修复。当前分支的桌面启动、Firefox 视频与音频需单独验证。历史桌面录像只对应录制时的版本。
