@@ -35,15 +35,15 @@ use core::{
     time::Duration,
 };
 
-use ax_fs_ng::vfs::{FileBackend, FileFlags, OpenOptions};
+use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext, OpenOptions};
 use ax_io::prelude::*;
 use ax_std::os::arceos::task::thread::ThreadState;
 use axfs_ng_vfs::{DeviceId, FilesystemId, Location};
 use axpoll::Pollable;
 use downcast_rs::{DowncastSync, impl_downcast};
 use linux_raw_sys::general::{
-    O_ACCMODE, O_PATH, O_RDONLY, O_RDWR, O_WRONLY, RLIMIT_NOFILE, STATX_ATTR_MOUNT_ROOT,
-    STATX_BASIC_STATS, stat, statx, statx_timestamp,
+    O_ACCMODE, O_PATH, O_RDWR, O_WRONLY, RLIMIT_NOFILE, STATX_ATTR_MOUNT_ROOT, STATX_BASIC_STATS,
+    stat, statx, statx_timestamp,
 };
 
 #[cfg(feature = "qperf-metrics")]
@@ -1181,37 +1181,39 @@ pub fn close_all_fds() {
     retire_file_table_scope(owner);
 }
 
+/// Populate init's unpublished table. Discard the table on installation failure.
 pub fn add_stdio(fd_table: &mut FileTable) -> StarryResult<()> {
     assert_eq!(fd_table.count(), 0);
     let cx = fs_snapshot(linux_raw_sys::general::AT_FDCWD)?;
-    let open = |options: &mut OpenOptions, flags| {
-        StarryResult::Ok(Arc::new(File::open_device(
-            options.open(&cx, "/dev/console")?.into_file()?,
-            flags,
-        )?))
+    let console = match open_init_console(&cx) {
+        Ok(file) => file,
+        Err(err) => {
+            warn!("Failed to open /dev/console: {err:?}, starting init without stdio");
+            return Ok(());
+        }
     };
+    install_stdio(fd_table, console)
+}
 
-    let tty_in = open(OpenOptions::new().read(true).write(false), O_RDONLY as _)?;
-    let tty_out = open(OpenOptions::new().read(false).write(true), O_WRONLY as _)?;
-    fd_table
-        .add(FileDescriptor {
-            inner: tty_in,
-            cloexec: false,
-        })
-        .map_err(|_| StarryError::TooManyOpenFiles)?;
-    fd_table
-        .add(FileDescriptor {
-            inner: tty_out.clone(),
-            cloexec: false,
-        })
-        .map_err(|_| StarryError::TooManyOpenFiles)?;
-    fd_table
-        .add(FileDescriptor {
-            inner: tty_out,
-            cloexec: false,
-        })
-        .map_err(|_| StarryError::TooManyOpenFiles)?;
+fn open_init_console(cx: &FsContext) -> StarryResult<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(cx, "/dev/console")?
+        .into_file()?;
+    Ok(File::open_device(file, O_RDWR)?)
+}
 
+fn install_stdio(fd_table: &mut FileTable, console: File) -> StarryResult<()> {
+    let descriptor = FileDescriptor {
+        inner: Arc::new(console),
+        cloexec: false,
+    };
+    for _ in 0..3 {
+        fd_table
+            .add(descriptor.clone())
+            .map_err(|_| StarryError::TooManyOpenFiles)?;
+    }
     Ok(())
 }
 
