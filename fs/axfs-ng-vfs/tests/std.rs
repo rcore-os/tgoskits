@@ -1813,6 +1813,51 @@ fn detached_file_mount_propagates_only_after_all_targets_are_validated() {
 }
 
 #[test]
+fn shared_subdirectory_bind_receives_only_mounts_below_its_root() {
+    use axfs_ng_vfs::{Mountpoint, VfsDomain};
+
+    let domain = VfsDomain::new();
+    let fs = new_more_fs(&domain, "shared", false, 100, &["user", "other"], &[]);
+    let outer = new_more_fs(&domain, "outer", false, 200, &["bind"], &[]);
+    let inner = new_more_fs(&domain, "inner", false, 300, &[], &[]);
+    let root = Mountpoint::new_root(&fs);
+    let destination = Mountpoint::new_root(&outer);
+    root.set_shared();
+    let source = root.root_location();
+    let user = source.lookup_no_follow("user").unwrap();
+    user.entry()
+        .as_dir()
+        .unwrap()
+        .create(
+            "session",
+            CreateSpec::Directory,
+            CreateAttr::new(axfs_ng_vfs::NodePermission::default(), 0, 0),
+        )
+        .unwrap();
+    let bound = destination
+        .root_location()
+        .lookup_no_follow("bind")
+        .unwrap()
+        .bind_mount(&user, false)
+        .unwrap();
+    let alias = bound.root_location();
+    let outside = source
+        .lookup_no_follow("other")
+        .unwrap()
+        .mount(&inner)
+        .unwrap();
+    assert!(bound.children().is_empty());
+    let target = user.lookup_no_follow("session").unwrap();
+    let mounted = target.mount(&inner).unwrap();
+    let counterpart = alias.lookup_no_follow("session").unwrap();
+    assert!(counterpart.is_root_of_mount());
+    assert_eq!(counterpart.mountpoint().device(), mounted.device());
+    mounted.root_location().unmount().unwrap();
+    assert!(bound.children().is_empty());
+    outside.root_location().unmount().unwrap();
+}
+
+#[test]
 fn axfs_ng_vfs_bind_mount_propagation_and_unbindable_rules_hold() {
     use axfs_ng_vfs::{Mountpoint, VfsError};
 
