@@ -82,6 +82,15 @@ pub async fn execute(root: &Path, args: &[String]) -> Result<i32> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Tell the child that the piped stdio replaced a real terminal (as opposed
+    // to a user-installed pipe such as `| tee`). Interactive serial sessions
+    // use this to re-attach their terminal; see `restore_terminal_stdout`.
+    {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            command.env("TG_EXECUTION_PIPED_FROM_TTY", "1");
+        }
+    }
     if args.iter().any(|s| s == "qemu") && env::var_os("OSTOOL_SERVICE_DIR").is_none() {
         command.env("OSTOOL_SERVICE_DIR", dir.join("service"));
     }

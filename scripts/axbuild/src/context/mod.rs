@@ -306,6 +306,7 @@ impl AppContext {
             .transpose()
             .context("failed to install QEMU output capture")?;
         self.activate_cargo_build_context(cargo)?;
+        crate::support::interactive_terminal::restore_terminal_stdout(&qemu);
         let result = ostool_qemu::run_qemu(
             &mut self.invocation,
             &qemu,
