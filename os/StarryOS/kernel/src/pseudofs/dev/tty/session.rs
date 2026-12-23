@@ -320,13 +320,37 @@ impl FileLike for TtyFile {
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
-        // One-shot pull from the source into a kernel bounce, then the tty
-        // writer takes it. Keeps the session's write path on the same
-        // cursor contract as every other FileLike.
+        // Loop the whole request like Linux n_tty_write (review 6462325214
+        // row write/writev): the old one-shot pull capped a single write(2)
+        // at the 4 KiB bounce buffer. Output-side backpressure (blocking
+        // wait on a full pty ring, EAGAIN short writes) is the PTY
+        // write-backpressure work (#3317); until its `write_user` contract
+        // lands, the writer accepts whole chunks and a short or failed
+        // write ends the submission with the consumed count.
         let mut buf = [0u8; 4096];
-        let want = src.remaining().min(buf.len());
-        let got = src.read(&mut buf[..want])?;
-        self.ops.write_at(&buf[..got])
+        let mut total = 0usize;
+        loop {
+            let want = src.remaining().min(buf.len());
+            if want == 0 {
+                break;
+            }
+            let got = src.read(&mut buf[..want])?;
+            if got == 0 {
+                break;
+            }
+            match self.ops.write_at(&buf[..got]) {
+                Ok(n) => {
+                    total += n;
+                    if n < got {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    return if total > 0 { Ok(total) } else { Err(err) };
+                }
+            }
+        }
+        Ok(total)
     }
 
     fn stat(&self) -> StarryResult<Kstat> {
