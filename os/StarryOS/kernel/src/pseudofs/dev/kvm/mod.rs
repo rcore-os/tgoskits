@@ -4,37 +4,29 @@
 
 mod abi;
 mod irq;
-mod memory;
 mod model;
-mod vmx;
 
 use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 
-use ax_alloc::GlobalPage;
-use ax_hal::mem::virt_to_phys;
 use ax_memory_addr::PhysAddrRange;
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
 
-use self::{
-    abi::{Regs, Sregs},
-    memory::{Memory, PAGE, SLOTS},
-    vmx::{IntelCpu, Stop},
-};
 use crate::{
     Errno, StarryError, StarryResult,
     device::DeviceDriver,
     file::{File as KernelFile, FileLike, Kstat, StatfsIdentity, add_file_like},
-    mm::{AddressSpaceId, OffsetMode, SharedMapping, VmMutPtr, VmPtr},
+    mm::{AddressSpaceId, MmPin, OffsetMode, SharedMapping, VmMutPtr, VmPtr},
     sync::Mutex,
     task::UserTaskRef,
+    virt::{self, Exit, IntelCpu, Machine, PAGE, Pages, Regs, SLOTS, Sregs},
 };
 
 const RUN_SIZE: usize = 2 * PAGE;
 
 pub(super) struct Kvm;
 
-pub(super) use vmx::available;
+pub(super) use crate::virt::available;
 
 fn extension(cap: usize) -> usize {
     match cap {
@@ -55,7 +47,7 @@ fn owner(current: &UserTaskRef) -> StarryResult<AddressSpaceId> {
 impl Kvm {
     fn system_ioctl(task: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
         match cmd {
-            abi::GET_SUPPORTED_CPUID => model::write_cpuid(task, arg, &model::supported()),
+            abi::GET_SUPPORTED_CPUID => model::write_cpuid(task, arg, &virt::supported()),
             abi::GET_MSR_INDEX_LIST => model::msr_list(task, arg),
             abi::GET_API_VERSION if arg == 0 => Ok(12),
             abi::GET_VCPU_MMAP_SIZE if arg == 0 => Ok(RUN_SIZE),
@@ -67,13 +59,12 @@ impl Kvm {
                 {
                     return Err(Errno::EPERM.into());
                 }
+                let pin = thread.proc_data.pin_aspace()?;
                 let vm = Arc::new(Vm {
-                    owner: owner(task)?,
+                    owner: pin.id(),
+                    machine: Machine::new(&pin)?,
                     interrupts: Mutex::new(irq::Interrupts::default()),
-                    state: Mutex::new(State {
-                        memory: Memory::new()?,
-                        created: false,
-                    }),
+                    created: Mutex::new(false),
                 });
                 Ok(add_file_like(Arc::new(Descriptor::Vm(vm)), true)? as usize)
             }
@@ -111,13 +102,9 @@ impl DeviceDriver for Kvm {
 
 struct Vm {
     owner: AddressSpaceId,
+    machine: Machine,
     interrupts: Mutex<irq::Interrupts>,
-    state: Mutex<State>,
-}
-
-struct State {
-    memory: Memory,
-    created: bool,
+    created: Mutex<bool>,
 }
 
 enum Descriptor {
@@ -126,7 +113,7 @@ enum Descriptor {
     Cpu {
         vm: Arc<Vm>,
         cpu: Box<Mutex<Cpu>>,
-        run: Arc<GlobalPage>,
+        run: Arc<Pages>,
     },
 }
 
@@ -149,28 +136,43 @@ impl Vm {
             }
             abi::IRQ_LINE => {
                 let line = (arg as *const [u32; 2]).vm_read(task)?;
-                self.interrupts.lock().line(line)?;
+                let irq = self.interrupts.lock().line(line)?;
+                if let Some(vector) = irq {
+                    self.machine.queue(vector)?;
+                }
                 Ok(0)
             }
             abi::SET_TSS_ADDR => {
-                self.state.lock().memory.reserve_tss(arg)?;
+                self.machine.reserve_tss(arg)?;
                 Ok(0)
             }
             abi::SET_USER_MEMORY_REGION => {
                 let region = (arg as *const abi::Region).vm_read(task)?;
-                self.state.lock().memory.update(region)?;
+                let pin = task.as_thread().proc_data.pin_aspace()?;
+                if region.flags & !2 != 0 {
+                    return Err(StarryError::InvalidInput);
+                }
+                self.machine.update(
+                    &pin,
+                    virt::Region {
+                        slot: region.slot,
+                        read_only: region.flags & 2 != 0,
+                        guest: region.guest,
+                        len: region.len,
+                        user: region.user,
+                    },
+                )?;
                 Ok(0)
             }
             abi::CREATE_VCPU => {
                 if arg != 0 {
                     return Err(StarryError::InvalidInput);
                 }
-                let mut state = self.state.lock();
-                if state.created {
+                let mut created = self.created.lock();
+                if *created {
                     return Err(Errno::EEXIST.into());
                 }
-                let mut pages = GlobalPage::alloc_contiguous(RUN_SIZE / PAGE, PAGE)?;
-                pages.zero();
+                let pages = Pages::new(RUN_SIZE / PAGE)?;
                 let cpu = Cpu {
                     intel: IntelCpu::new()?,
                     pending_input: None,
@@ -183,7 +185,7 @@ impl Vm {
                     }),
                     true,
                 )?;
-                state.created = true;
+                *created = true;
                 Ok(fd as usize)
             }
             _ => Err(StarryError::NotATty),
@@ -243,7 +245,7 @@ impl FileLike for Descriptor {
             return Err(StarryError::InvalidInput);
         }
         Ok(Some(SharedMapping::linear(
-            PhysAddrRange::from_start_size(run.start_paddr(virt_to_phys), RUN_SIZE),
+            PhysAddrRange::from_start_size(run.base(), RUN_SIZE),
             Some(run.clone()),
             OffsetMode::Bytes,
             false,
@@ -259,8 +261,7 @@ impl FileLike for Descriptor {
         vm.check_owner(task)?;
         if cmd == abi::INTERRUPT {
             let vector = (arg as *const u32).vm_read(task)?;
-            vm.interrupts
-                .lock()
+            vm.machine
                 .queue(u8::try_from(vector).map_err(|_| Errno::EINVAL)?)?;
             return Ok(0);
         }
@@ -274,12 +275,10 @@ impl FileLike for Descriptor {
                 if arg != 0 {
                     return Err(StarryError::InvalidInput);
                 }
-                let mut state = vm.state.lock();
-                let result = cpu.run(task, &mut state.memory, &vm.interrupts, RunArea(run));
-                state.memory.flush(task)?;
-                result?;
+                let pin = task.as_thread().proc_data.pin_aspace()?;
+                cpu.run(task, &pin, vm, RunArea(run))?;
             }
-            _ => return cpu.intel.model.ioctl(task, cmd, arg),
+            _ => return model::ioctl(&mut cpu.intel.model, task, cmd, arg),
         }
         Ok(0)
     }
@@ -287,7 +286,7 @@ impl FileLike for Descriptor {
 
 // kvm_run is shared with userspace. Never borrow the contents or trust
 // offsets, sizes or exit reasons read back from the mapping.
-struct RunArea<'a>(&'a GlobalPage);
+struct RunArea<'a>(&'a Pages);
 
 impl RunArea<'_> {
     fn put<const N: usize>(&self, offset: usize, bytes: [u8; N]) {
@@ -323,13 +322,7 @@ struct Cpu {
 }
 
 impl Cpu {
-    fn run(
-        &mut self,
-        task: &UserTaskRef,
-        memory: &mut Memory,
-        interrupts: &Mutex<irq::Interrupts>,
-        run: RunArea<'_>,
-    ) -> StarryResult {
+    fn run(&mut self, task: &UserTaskRef, pin: &MmPin, vm: &Vm, run: RunArea<'_>) -> StarryResult {
         if let Some(size) = self.pending_input.take() {
             let mut bytes = self.intel.regs.rax.to_le_bytes();
             if size == 4 {
@@ -347,55 +340,31 @@ impl Cpu {
             if task.interrupted() || task.as_thread().pending_exit() {
                 return Err(Errno::EINTR.into());
             }
-            let pending = interrupts.lock().pending;
-            let stop = self.intel.enter(memory.root(), pending, run.byte(0) != 0)?;
-            if self.intel.delivered {
-                interrupts.lock().pending = None;
-            }
+            let Some(stop) = vm.machine.step(pin, &mut self.intel, run.byte(0) != 0)? else {
+                continue;
+            };
             match stop {
-                Stop::Window => run.exit(7),
-                Stop::Fault { address, write } => {
-                    memory
-                        .fault(task, address, write)
-                        .inspect_err(|e| warn!("EPT {address:x} write={write}: {e:?}"))?;
-                    continue;
-                }
-                Stop::Interrupt | Stop::Resume => continue,
-                Stop::Cpuid => {
-                    let r = &mut self.intel.regs;
-                    let [a, b, c, d] = self.intel.model.cpuid(r.rax as u32, r.rcx as u32);
-                    r.rax = a.into();
-                    r.rbx = b.into();
-                    r.rcx = c.into();
-                    r.rdx = d.into();
-                    continue;
-                }
-                // Userspace owns the LAPIC and decides when to resume after HLT.
-                Stop::Halt => run.exit(5),
-                Stop::Shutdown => run.exit(8),
-                Stop::Unsupported(reason) => {
+                Exit::Window => run.exit(7),
+                Exit::Halt => run.exit(5),
+                Exit::Shutdown => run.exit(8),
+                Exit::Unsupported(reason) => {
                     run.put(32, u64::from(reason).to_ne_bytes());
                     run.exit(0);
                 }
-                Stop::Io(io) => {
-                    run.put(32, [u8::from(!io.is_in), io.access_size]);
-                    run.put(34, io.port.to_ne_bytes());
+                Exit::Port { input, port, size } => {
+                    run.put(32, [u8::from(!input), size]);
+                    run.put(34, port.to_ne_bytes());
                     run.put(36, 1u32.to_ne_bytes());
                     run.put(40, (PAGE as u64).to_ne_bytes());
-                    if io.is_in {
-                        self.pending_input = Some(io.access_size);
+                    if input {
+                        self.pending_input = Some(size);
                     } else {
                         run.put(PAGE, self.intel.regs.rax.to_le_bytes());
                     }
                     run.exit(2);
                 }
             }
-            run.put(
-                12,
-                [u8::from(
-                    self.intel.ready && interrupts.lock().pending.is_none(),
-                )],
-            );
+            run.put(12, [u8::from(vm.machine.ready(&self.intel))]);
             run.put(13, [((self.intel.regs.rflags >> 9) & 1) as u8]);
             run.put(24, self.intel.sregs.apic_base.to_ne_bytes());
             return Ok(());

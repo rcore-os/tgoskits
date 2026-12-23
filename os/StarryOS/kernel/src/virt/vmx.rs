@@ -1,6 +1,8 @@
 //! VMX execution on the calling CPU. No user copy, allocation or sleeping
 //! operation is permitted between VMXON and VMXOFF.
 
+use alloc::sync::Arc;
+
 use ax_cpu::{
     PhysAddr,
     virtualization::{
@@ -11,12 +13,15 @@ use ax_cpu::{
         VmxIoExitInfo, XstateLayout,
     },
 };
+use axvm_execution::{
+    Backend as ExecutionBackend, Bindings, RetirementFailure, RetirementStep, VcpuRunResult,
+};
 
 use super::{
-    abi::{Regs, Sregs},
     memory::{PAGE, Pages},
+    state::{Regs, Sregs},
 };
-use crate::{Errno, StarryError, StarryResult, sync::PreemptIrqSaveGuard};
+use crate::{Errno, StarryError, StarryResult, mm::SecondaryInterval, sync::PreemptIrqSaveGuard};
 
 pub(crate) fn available() -> bool {
     let _pin = PreemptIrqSaveGuard::new();
@@ -50,9 +55,11 @@ pub(super) enum Stop {
 }
 
 /// Only the stopped state crosses a scheduling or ownership boundary.
-pub(super) struct IntelCpu {
+pub(crate) struct IntelCpu {
     cpu: Vcpu<Pages>,
     local: PerCpu<Pages>,
+    bindings: Arc<Bindings>,
+    pending_invalidation: Option<EptPointer>,
     configured: bool,
     pending_gp: bool,
     pub delivered: bool,
@@ -72,6 +79,59 @@ unsafe impl Send for IntelCpu {}
 fn device_error(e: VirtualizationError) -> StarryError {
     warn!("KVM control: {e:?}");
     Errno::EIO.into()
+}
+
+impl ExecutionBackend for IntelCpu {
+    type Error = VirtualizationError;
+
+    fn enable(&mut self) -> Result<(), Self::Error> {
+        // SAFETY: with_bound pins this CPU at CPL0 with IRQs masked.
+        unsafe { self.local.enable() }
+    }
+
+    fn load(&mut self) -> Result<(), Self::Error> {
+        // SAFETY: this owner holds the enabled CPU and inactive control pages.
+        unsafe { self.cpu.bind() }
+    }
+
+    fn invalidate(&mut self) -> Result<(), Self::Error> {
+        if let Some(root) = self.pending_invalidation {
+            // SAFETY: the MM interval still retains this root. VMX remains
+            // enabled and pinned here, including on the sole permitted retry.
+            unsafe { root.invalidate()? };
+            self.pending_invalidation = None;
+        }
+        Ok(())
+    }
+
+    fn unload(&mut self) -> Result<(), Self::Error> {
+        // SAFETY: the guest stopped on this CPU and INVEPT has completed.
+        unsafe { self.cpu.unbind() }
+    }
+
+    fn disable(&mut self) -> Result<(), Self::Error> {
+        // SAFETY: load failed without binding, or VMCLEAR succeeded. Only
+        // the original CPU owner can now restore the saved host controls.
+        unsafe { self.local.disable() }
+    }
+
+    fn retry_cpu(&self, step: RetirementStep, error: &VirtualizationError) -> Option<usize> {
+        // ax-cpu retains VMCS/VMXON leases on instruction rejection. INVEPT
+        // is repeatable with the exact same live EPTP. Never retry bad state.
+        if *error != VirtualizationError::InstructionFailed
+            || (step == RetirementStep::Invalidate) != self.pending_invalidation.is_some()
+        {
+            return None;
+        }
+        Some(ax_hal::percpu::this_cpu_id())
+    }
+
+    fn retirement_failed(&mut self, failure: RetirementFailure<Self::Error>) -> ! {
+        panic!(
+            "active VMX binding retained: {failure:?}, EPT={:?}",
+            self.pending_invalidation
+        )
+    }
 }
 
 impl IntelCpu {
@@ -98,6 +158,8 @@ impl IntelCpu {
         Ok(Self {
             cpu,
             local: PerCpu::new(Pages::new(1)?).map_err(device_error)?,
+            bindings: Arc::new(Bindings::new()),
+            pending_invalidation: None,
             model: super::model::Model::reset(),
             configured: false,
             pending_gp: false,
@@ -127,13 +189,27 @@ impl IntelCpu {
         Ok(())
     }
 
-    pub fn enter(
+    pub(super) fn enter(
         &mut self,
+        interval: &SecondaryInterval<'_>,
         root: PhysAddr,
         pending: Option<u8>,
         window: bool,
     ) -> StarryResult<Stop> {
-        self.with_bound(|cpu| cpu.run_bound(root, pending, window))
+        self.delivered = false;
+        self.with_bound(|cpu| {
+            // SAFETY: this CPU owns the enabled VMX interval. MM prevents
+            // changes to this root until invalidation and unloading finish.
+            let ept = unsafe { EptPointer::for_current_cpu(root, false) }.map_err(device_error)?;
+            // The binding must retire this exact root even on a cancelled
+            // entry, a backend error or a decoding failure.
+            cpu.pending_invalidation = Some(ept);
+            let result = interval.run(|| cpu.run_bound(ept, pending, window));
+            match result? {
+                VcpuRunResult::VmExit(stop) => Ok(stop),
+                VcpuRunResult::Retry | VcpuRunResult::ExitRequested => Ok(Stop::Interrupt),
+            }
+        })
     }
 
     // The VMCS retains segment and descriptor state across VMCLEAR. Read
@@ -158,34 +234,17 @@ impl IntelCpu {
     }
 
     fn with_bound<T>(&mut self, f: impl FnOnce(&mut Self) -> StarryResult<T>) -> StarryResult<T> {
+        let bindings = Arc::clone(&self.bindings);
         let _pin = PreemptIrqSaveGuard::new();
-        // SAFETY: kernel CPL0, current CPU pinned, IRQs masked. PerCpu
-        // rejects existing VMX owners and unauthorized FEATURE_CONTROL.
-        unsafe { self.local.enable() }.map_err(device_error)?;
-        // SAFETY: the local owner stays enabled, with no other VMCS bound.
-        let result = match unsafe { self.cpu.bind() } {
-            Ok(()) => {
-                let result = f(self);
-                // SAFETY: all guest exits, including entry failure, have
-                // returned to the original host CPU. No guest can re-enter.
-                if unsafe { self.cpu.unbind() }.is_err() {
-                    panic!("cannot retire a live VMCS");
-                }
-                result
-            }
-            Err(error) => Err(device_error(error)),
-        };
-        // SAFETY: there is no current VMCS. Continuing to schedule on an
-        // enabled CPU after a failed VMXOFF would violate exclusive ownership.
-        if unsafe { self.local.disable() }.is_err() {
-            panic!("cannot retire local VMXON region");
-        }
-        result
+        let id = bindings
+            .try_begin(ax_hal::percpu::this_cpu_id())
+            .ok_or(Errno::EBUSY)?;
+        axvm_execution::with_bound(id, self, f).map_err(device_error)?
     }
 
     fn run_bound(
         &mut self,
-        root: PhysAddr,
+        ept: EptPointer,
         pending: Option<u8>,
         window: bool,
     ) -> StarryResult<Stop> {
@@ -194,9 +253,6 @@ impl IntelCpu {
             configure(c, &mut self.sregs)?;
             self.configured = true;
         }
-        // SAFETY: this is a bound VMX CPU. The VM lock holds the four-level
-        // EPT and all guest RAM through the entry and its INVEPT.
-        let ept = unsafe { EptPointer::for_current_cpu(root, false) }.map_err(device_error)?;
         c.write(VmcsControl64::EPTP, ept.bits())
             .map_err(device_error)?;
         c.write(N::RSP, self.regs.rsp as usize)
@@ -258,7 +314,7 @@ impl IntelCpu {
         g.r14 = r.r14;
         g.r15 = r.r15;
         // SAFETY: the bound machine owns its xstate and controls. EPT covers
-        // only private RAM. Port, MSR, debug and external interrupt exits
+        // only MM-authorized RAM. Port, MSR, debug and external interrupt exits
         // are armed; host xstate is restored by ax-cpu before Rust resumes.
         let exit = unsafe { self.cpu.run() }.map_err(|e| {
             warn!("KVM run: {e:?}");

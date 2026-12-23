@@ -1,11 +1,11 @@
 //! Runtime dispatch and shared entry translation for x86 nested page tables.
 
 use ax_memory_addr::{PhysAddr, VirtAddr};
-use axaddrspace::{AddrSpaceResult, NestedPageTableOps, PageSize};
+use axaddrspace::{AddrSpaceResult, EptPageTableMetadata, NestedPageTableOps, PageSize};
 use axvm_types::{GuestPhysAddr, MappingFlags};
 use page_table_generic as ptg;
 
-use super::{ept::EptPageTableMetadata, npt::NptPageTableMetadata};
+use super::npt::NptPageTableMetadata;
 
 // EPT and NPT share the page-table walk geometry, but their entry encodings and
 // permission semantics differ. Keeping distinct aliases prevents selecting an

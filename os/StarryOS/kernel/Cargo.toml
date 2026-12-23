@@ -25,7 +25,7 @@ targets = [
 default = ["dynamic_debug"]
 dev-log = []
 # Opt-in x86 VMX ABI for trusted single-vCPU guests.
-kvm = ["ax-cpu/virtualization"]
+kvm = ["ax-cpu/virtualization", "dep:axaddrspace", "dep:axvm-execution", "dep:page-table-generic"]
 ext4 = ["ax-runtime/ext4fs"]
 fat = ["ax-runtime/fatfs"]
 memtrack = ["ax-alloc/tracking"]
@@ -66,6 +66,9 @@ rdif-audio = { workspace = true, optional = true }
 ax-block = { workspace = true, features = ["cache"] }
 axtest = { workspace = true, optional = true }
 ax-alloc = { workspace = true }
+axaddrspace = { workspace = true, optional = true }
+axvm-execution = { workspace = true, optional = true }
+page-table-generic = { workspace = true, optional = true }
 ax-display.workspace = true
 ax-graphics.workspace = true
 linux-drm-uapi.workspace = true

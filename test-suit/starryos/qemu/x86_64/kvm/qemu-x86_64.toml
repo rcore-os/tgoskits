@@ -1,5 +1,4 @@
-# No nested VMX in the regular CI job. See #3462 and nested/run.sh for
-# hardware coverage. The x86_64 ktest batch also checks the model and slots.
+# Keep kvm enabled in the kernel, but hide VMX in QEMU.
 args = [
     "-machine", "q35,accel=tcg", "-cpu", "max,-vmx,-la57",
     "-nographic", "-m", "1G", "-smp", "1",
@@ -13,5 +12,5 @@ timeout = 120
 
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
-shell_cmd = "/usr/bin/kvm-vmx --no-vmx || printf 'KVM_TEST_%s\\n' FAILED"
+shell_cmd = "/usr/bin/kvm-no-vmx || printf 'KVM_TEST_%s\\n' FAILED"
 success_regex = ['(?m)^KVM_NO_VMX_PASSED\s*$']

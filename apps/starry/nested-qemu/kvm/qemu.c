@@ -1,28 +1,24 @@
-// Measure end-to-end QEMU wall time and check evidence from the guest.
+// Run the same guest and validate its byte stream in both deployment modes.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdint.h>
 #include <string.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+#include "qemu.h"
 
-static int64_t now(void)
-{
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts)) { perror("clock_gettime"); exit(1); }
-    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
-}
-
-static int run(int kvm, unsigned sample)
+int boot_qemu(int kvm)
 {
     int pipefd[2], status;
-    if (pipe(pipefd)) return 1;
-    int64_t start = now();
+    if (pipe(pipefd)) { perror("pipe"); return 1; }
     pid_t child = fork();
-    if (child == -1) return 1;
+    if (child == -1) {
+        perror("fork");
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return 1;
+    }
     if (!child) {
         close(pipefd[0]);
         if (dup2(pipefd[1], STDOUT_FILENO) == -1) _exit(126);
@@ -46,28 +42,23 @@ static int run(int kvm, unsigned sample)
     close(pipefd[1]);
     char out[5] = {0};
     size_t have = 0;
+    int read_error = 0;
     while (have < sizeof(out)-1) {
         ssize_t len = read(pipefd[0], out + have, sizeof(out)-1-have);
         if (len < 0 && errno == EINTR) continue;
-        if (len <= 0) break;
+        if (len < 0) { read_error = errno; break; }
+        if (len == 0) break;
         have += len;
     }
     close(pipefd[0]);
-    while (waitpid(child, &status, 0) < 0) if (errno != EINTR) return 1;
-    int64_t usec = now() - start;
-    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    printf("mode=%s sample=%u guest=%s code=%d us=%lld\n", kvm ? "kvm" : "tcg",
-           sample, out, code, (long long)usec);
-    fflush(stdout);
-    return code != 85 || have != 3 || memcmp(out, "FQK", 3) != 0 || usec <= 0;
-}
-
-int main(void)
-{
-    if (setenv("QEMU_MODULE_DIR", "/q", 1)) return 1;
-    for (unsigned i = 0; i <= 5; i++) {
-        if (run(!(i & 1), i) || run(i & 1, i)) return 1;
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR) { perror("waitpid"); return 1; }
     }
-    puts("QEMU_NESTED_KVM_PASSED");
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (read_error || code != 85 || have != 3 || memcmp(out, "FQK", 3)) {
+        fprintf(stderr, "inner QEMU %s: bytes=%zu guest=%s exit=%d read_error=%d\n",
+                kvm ? "kvm" : "tcg", have, out, code, read_error);
+        return 1;
+    }
     return 0;
 }

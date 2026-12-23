@@ -1,6 +1,6 @@
 args = [
     "-machine", "q35,accel=kvm", "-cpu", "host,+vmx,-la57,enforce",
-    "-nographic", "-m", "2G", "-smp", "1",
+    "-nographic", "-m", "2G", "-smp", "2",
     "-device", "nvme,serial=starry,drive=nvm,max_ioqpairs=64,msix_qsize=65",
     "-drive", "id=nvm,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
 ]
@@ -10,6 +10,10 @@ fail_regex = ['(?i)panicked at', '(?m)^KVM_TEST_FAILED', '(?i)segmentation fault
 timeout = 200
 
 [[shell_check_steps]]
-shell_prefix = "~ #"
-shell_cmd = "cd /q && ./kvm-vmx --msi && ./boot guest.bin && ./measure || printf 'KVM_TEST_%s\\n' FAILED"
-success_regex = ['(?m)^QEMU_NESTED_KVM_PASSED\s*$']
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/kvm-vmx --starry || printf 'KVM_TEST_%s\\n' FAILED"
+success_regex = ['(?m)^KVM_VMX_PASSED\s*$']
+
+# Explicit hardware run only. Do not select this case in the default batch.
+[axbuild]
+standalone = true

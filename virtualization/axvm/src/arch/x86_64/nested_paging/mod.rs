@@ -4,7 +4,6 @@
 //! Nested Page Tables (NPT). The runtime adapter selects the format after the
 //! x86 virtualization backend is initialized.
 
-mod ept;
 mod npt;
 mod runtime;
 

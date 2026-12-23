@@ -4,8 +4,6 @@ use ax_cpu::paging::{EptEntry as Descriptor, EptFlags, EptMemoryType, PageTableE
 use axvm_types::{HostPhysAddr, MappingFlags};
 use page_table_generic as ptg;
 
-use super::runtime::flush_nested_page_table;
-
 /// Translates VM policy into hardware flags without duplicating bit encoding.
 fn descriptor_flags(flags: MappingFlags) -> EptFlags {
     let mut result = EptFlags::empty();
@@ -36,7 +34,7 @@ fn mapping_flags(flags: EptFlags) -> MappingFlags {
 /// Binds the VM's mapping policy to the CPU-owned descriptor encoding.
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
-pub(super) struct EptEntry(Descriptor);
+pub struct EptEntry(Descriptor);
 
 impl PageTableEntry for EptEntry {
     type PteConfig = MappingFlags;
@@ -84,8 +82,11 @@ impl PageTableEntry for EptEntry {
 }
 
 #[derive(Clone, Copy)]
-/// EPT geometry and invalidation callback supplied to the generic walker.
-pub(super) struct EptPageTableMetadata;
+/// Intel EPT geometry for an owner-managed nested translation context.
+///
+/// The owner must quiesce hardware walks and complete INVEPT on all users
+/// before retiring tables or mapped memory. Walker flushes do not do that.
+pub struct EptPageTableMetadata;
 
 impl ptg::TableMeta for EptPageTableMetadata {
     type P = EptEntry;
@@ -95,7 +96,8 @@ impl ptg::TableMeta for EptPageTableMetadata {
     const MAX_BLOCK_LEVEL: usize = 3;
     const STRICT_ADDRESS_WIDTH: bool = true;
 
-    fn flush(vaddr: Option<ptg::VirtAddr>) {
-        flush_nested_page_table(vaddr);
+    fn flush(_vaddr: Option<ptg::VirtAddr>) {
+        // Invalidation requires VMX operation on every CPU that used this root.
+        // The caller owns that retirement barrier, not the generic page walker.
     }
 }

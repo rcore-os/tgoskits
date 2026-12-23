@@ -1,5 +1,4 @@
-//! Single-destination MSI routes. Keep the pending vector separate from
-//! the VM memory lock so a VMM thread can signal a running vCPU.
+//! Translate Linux MSI routes into an interrupt vector for the VM.
 
 use super::abi::Route;
 use crate::{
@@ -13,7 +12,6 @@ pub(super) const LINES: usize = 32;
 #[derive(Default)]
 pub(super) struct Interrupts {
     routes: [Option<u8>; LINES],
-    pub pending: Option<u8>,
 }
 
 impl Interrupts {
@@ -47,24 +45,13 @@ impl Interrupts {
         self.routes = routes;
     }
 
-    pub fn line(&mut self, [line, level]: [u32; 2]) -> StarryResult {
+    pub fn line(&self, [line, level]: [u32; 2]) -> StarryResult<Option<u8>> {
         let vector = self
             .routes
             .get(line as usize)
             .copied()
             .flatten()
             .ok_or(Errno::EINVAL)?;
-        if level != 0 {
-            self.queue(vector)?;
-        }
-        Ok(())
-    }
-
-    pub fn queue(&mut self, vector: u8) -> StarryResult {
-        if self.pending.is_some() {
-            return Err(Errno::EEXIST.into());
-        }
-        self.pending = Some(vector);
-        Ok(())
+        Ok((level != 0).then_some(vector))
     }
 }

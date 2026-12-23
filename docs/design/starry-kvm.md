@@ -1,192 +1,336 @@
-# StarryOS 的 x86_64 KVM 设备
+# StarryOS KVM 前端与 AxVM 的共用机制
 
-Linux 上的 KVM 可以加速外层 StarryOS。要让 StarryOS 里的
-`qemu-system-x86_64 -enable-kvm` 也使用硬件执行客机指令，内层 QEMU 需要在
-StarryOS 打开 `/dev/kvm`，创建虚拟机并取回退出原因。本设计让一个简单的
-用户态虚拟机监控器（VMM）和原版 QEMU 6.2 通过同一设备启动同一份 32 位
-FreeRTOS 内核。
+StarryOS 里的用户态虚拟机监控器（VMM）需要通过 `/dev/kvm` 运行客机，并在本线程接收
+端口访问和停机事件。首版限定为 x86_64 宿主、Intel VMX/EPT、单 vCPU 和用户态设备模型。
+保留实模式和 32 位保护模式验证，不扩展内核中断控制器、SMP 客机、迁移或通用 64 位客机。
 
-方案在 [#3462](https://github.com/rcore-os/tgoskits/issues/3462) 讨论，尚待虚拟化和
-内存管理领域的维护者确认。当前只用于可信实验环境。合入前尤其需要审查 VMX
-绑定期间的 CPU 所有权、客机内存的复制语义和用户态中断控制器的适用范围。
+[#3463 人工审查](https://github.com/rcore-os/tgoskits/pull/3463#pullrequestreview-6435083769)
+后，[ZR233 确认了拆分方向和首版范围](https://github.com/rcore-os/tgoskits/issues/3462#issuecomment-7907511352)。
+[Josen-B 建议从 AxVM 提取执行机制](https://github.com/rcore-os/tgoskits/issues/3462#issuecomment-7942016415)，
+把退出、硬件卸载和回收分开确认。
+[bullhh 给出的内存契约](https://github.com/rcore-os/tgoskits/issues/3462#issuecomment-7975607669)
+要求 MM 提供可撤销引用，安装和撤销遵守同一锁序，等到旧转换失效才能释放页。
 
-## 1. 运行路径
+本版删除了 `f94880ad` 的按页复制和退出写回。第 2 节说明单 vCPU 如何先在原 CPU 上
+完成失效，再允许 MM 修改映射。这个同步方案的代价和待确认项见第 3 节。
+`starry-kernel/kvm` 默认关闭，仅供可信实验环境使用。
 
-外层 Linux 通过嵌套 VMX 向 StarryOS 提供 Intel 虚拟化能力。内层 VMM 装载固件、
-模拟设备，StarryOS 检查调用者、管理内存并进出客机。一次 `KVM_RUN` 可以包含
-多次硬件进入和退出，遇到需要 VMM 处理的事件或错误才返回用户态。
+## 1. 复用边界
 
-### 1.1 复用范围
+Axvisor 通过专门的任务管理客机。StarryOS 则由调用 `KVM_RUN` 的线程同步进出客机，
+QEMU 在用户态模拟设备。两者都要保证 vCPU 独占运行、正确卸载硬件状态并安全更新二级页表。
+这些约束应由同一套机制维护。
 
-已有的 [nested-qemu](../../apps/starry/nested-qemu/README.md) 在 x86_64 上用 TCG
-运行 RISC-V 内核。这里需要验证 x86 硬件执行和
-StarryOS 的 KVM 接口，单独改变外层 QEMU 配置或转发到 Linux 的设备都无法验证这条路径。
+### 1.1 依赖方向
 
-[AxVM 的 VmxVcpu](../../virtualization/axvm/src/arch/x86_64/policy/vmx/vcpu.rs)
-已有中断控制器和设备访问策略，配合 [Axvisor 的执行模型](./axvm-host-application-boundary.md)
-由专门的任务管理虚拟机。内层 QEMU 自己持有设备状态，在发起系统调用的线程上
-等待 I/O 退出。直接接入整套 AxVM 需要协调两处设备状态，还要在执行任务和
-VMM 线程之间传递退出结果、用户地址空间与取消请求。
-
-因此复用 [ax-cpu 的硬件接口](../../components/axcpu/src/arch/x86_64/virtualization/mod.rs)。
-`PerCpu` 管理当前 CPU 的 VMX 启停，`Vcpu` 管理 VMCS 绑定、寄存器切换和
-扩展状态，`EptPointer` 校验二级页表根。Linux ABI、描述符、用户复制和退出处理
-留在 [StarryOS 设备层](../../os/StarryOS/kernel/src/pseudofs/dev/kvm/mod.rs)。
-Axvisor 的启动流程和设备模型保持不变。
-
-### 1.2 设备与描述符
-
-默认构建关闭 `starry-kernel/kvm`。启用后，x86_64 的 `kvm::available()` 检查
-VMX、固件授权、EPT 和 unrestricted guest 支持，满足条件才注册字符设备
-`/dev/kvm`（10, 232）。内核不改写固件的 VMX 授权。创建 vCPU 时会再次探测。
-
-接口采用 [Linux v6.18 KVM API](https://docs.kernel.org/6.18/virt/kvm/api.html)
-的原生 x86_64 布局。`Descriptor::ioctl` 按描述符类型分发请求。
-`KVM_GET_API_VERSION` 返回 12，`KVM_CHECK_EXTENSION` 查询具体能力和上限，
-未知能力返回 0，未知命令返回 `ENOTTY`。
-
-| 描述符 | 创建和使用条件 | 生命周期 |
-| --- | --- | --- |
-| 系统 | `Kvm::open_file` 建立独立会话，保留列表长度探测所需的 `E2BIG` | 关闭后已创建的 VM 仍可运行 |
-| VM | `KVM_CREATE_VM` 只接受类型 0，要求初始用户命名空间的 `CAP_SYS_ADMIN`，权限不足返回 `EPERM` | `Vm` 保存创建者的地址空间标识、内存槽和中断状态，vCPU 持有 `Arc<Vm>` |
-| vCPU | 只允许 ID 0，描述符安装成功后才置 `State::created`，同一 VM 再次创建返回 `EEXIST` | 关闭 VM 描述符不影响 vCPU，关闭 vCPU 后已有运行区映射仍持有页引用 |
-
-VM 和 vCPU 的 ioctl 都先由 `Vm::check_owner` 比较 `AddressSpaceId`。
-例如子进程通过 `fork` 继承描述符后，跨地址空间操作返回 `EIO`。
-这个检查只约束控制操作，VMM 仍须保护共享映射和描述符，避免将其交给不可信进程。
-
-## 2. 内存所有权
-
-运行区和客机 RAM 有不同的可见性。VMM 与内核共享运行区来交换退出原因和端口数据。
-客机 RAM 则在一次 `KVM_RUN` 内按需复制，VMM 应在调用返回后再读写。
-
-### 2.1 运行区
-
-`KVM_GET_VCPU_MMAP_SIZE` 返回两页大小。VMM 从偏移 0 共享映射 vCPU，第一页
-存放 `kvm_run`，第二页传输端口数据。`Descriptor::shared_mapping` 将页引用交给
-`SharedMapping`，最后一个引用释放后才回收内存。`RunArea` 按固定偏移访问字节，
-不信任用户写回的偏移和长度。端口输入大小由内核的 `pending_input` 保存，
-在下次 `KVM_RUN` 开始时把数据合入客机寄存器。
-
-### 2.2 客机内存槽
-
-直接把用户地址翻译成物理地址后交给硬件，需要确保映射变化、写时复制和回收期间
-页面始终有效。这里采用 [Memory](../../os/StarryOS/kernel/src/pseudofs/dev/kvm/memory.rs)
-持有的私有页，EPT 只指向这台 VM 分配的页。代价是每次返回 VMM 都要同步脏页。
-
-`Memory::update` 校验页对齐、地址范围、重叠和容量。每台 VM 最多 32 个槽，
-合计 256 MiB，`KVM_SET_TSS_ADDR` 预留的三页不得与槽重叠。长度为零表示删除。
-改变已有槽的长度、用户地址或标志要先删除再登记。校验通过才清空旧 EPT 和页缓存，
-失败保留原配置。单台上限不限制所有 VM 的总内存占用。下图以一次 `KVM_RUN`
-为例，页的导入和写回都在解除硬件绑定之后进行。
+沿用 [AxVM 能力分层](./axvm-capability-layering.md) 和
+[宿主边界](./axvm-host-application-boundary.md)。图中的箭头表示代码依赖。
 
 ```mermaid
 flowchart TD
-    A["KVM_RUN"] --> B["绑定 vCPU，校验 EPT 并进入客机"]
-    B --> C["VM 退出，解绑 vCPU"]
-    C --> D{"退出原因"}
-    D -->|EPT 访问| E["检查槽和权限，首次访问复制 4 KiB"]
-    E -->|成功| B
-    D -->|内核已处理| B
-    D -->|交回 VMM 或发生错误| F["清除 EPT 叶项并尝试写回脏页"]
-    E -->|失败| F
-    F --> G["返回用户态"]
+    A["Axvisor 管理任务与设备图"] --> B["AxVM"]
+    C["StarryOS KVM 文件与 ioctl"] --> D["StarryOS 调用线程与 VMX 适配"]
+    B --> E["axvm-execution"]
+    D --> E
+    D --> F["StarryOS MM"]
+    B --> G["axaddrspace EPT 与 page-table-generic"]
+    D --> G
+    B --> H["ax-cpu"]
+    D --> H
 ```
 
-`Memory::fault` 在客机停止后通过 `vm_read_slice` 读入整页。首次写入才标脏并
-开放 EPT 写权限。访问槽外地址或写只读槽返回 `EFAULT`，没有通用 MMIO 仿真。
-`ax-cpu` 每次进入前执行 INVEPT。即使运行出错，返回前也会调用 `Memory::flush`
-清除叶项，逐页用 `vm_write_slice` 写回脏页。下一次运行重新导入，能看到 VMM
-在两次调用之间对 RAM 的修改。
+[axvm](../../virtualization/axvm/Cargo.toml) 依赖宿主运行库和设备组件。
+[axvm-execution](../../virtualization/axvm/execution/src/lib.rs) 位于 AxVM 源码树下，
+可以单独构建为 `no_std` 库。它接收已固定 CPU 的后端和宿主提供的检查函数，
+不依赖 Linux ABI、用户指针、任务类型或设备图。
 
-写回失败时已复制的内容保留，未完成的页不会自动重试，写回错误优先返回。
-此时客机寄存器可能已前进，VMM 应停止该实例并从已知初始状态重建。运行期间
-禁止并发修改、撤销或重映射客机 RAM。两个槽即使指向同一用户页，也不保证别名一致性。
+### 1.2 代码归属
 
-## 3. 硬件执行边界
+[AxVM 调用方](../../virtualization/axvm/src/vcpu.rs) 和
+[StarryOS 调用方](../../os/StarryOS/kernel/src/virt/vmx.rs)
+都经过 `with_bound` 和 `GuestEntry::run`。宿主仍负责具体的硬件配置和退出翻译。
 
-创建 vCPU 时分配控制页和扩展状态。每次进入客机时，
-[IntelCpu::with_bound](../../os/StarryOS/kernel/src/pseudofs/dev/kvm/vmx.rs)
-禁止抢占、保存并关闭本地中断，在当前 CPU 上依次执行 VMXON、绑定 VMCS、
-运行、VMCLEAR 和 VMXOFF。恢复宿主调度环境后才允许分配内存、访问用户页
-或等待锁。硬件绑定期间 vCPU 不能迁移。
-
-### 3.1 指令与寄存器
-
-`configure` 设置 VMCS 控制位，`run_bound` 将硬件退出转交给 `Cpu::run`。
-控制位语义见 [Intel SDM 卷 3C，表 25-5 和 25-6](https://cdrdv2-public.intel.com/774497/326019-sdm-vol-3c.pdf#page=16)。
-支持范围限于实模式和 32 位保护模式下的实验负载。
-
-| 对象 | 处理方式 |
+| 边界 | 负责的行为 |
 | --- | --- |
-| MSR | 主控制位 28 可置位时启用 `ax-cpu` 的全 1 位图。该位不可用时，处理器对 `RDMSR` 和 `WRMSR` 无条件退出。两种路径均禁止直通 |
-| CR0、CR3、CR4 | CR0 只开放 PE 位供客机切换模式，其余位及 CR4 由掩码和读影子约束。CR3 属于客机，访问内存还要经过 EPT |
-| CPUID、扩展状态 | 按 VMM 配置的 CPUID 表应答。运行中的扩展状态由 `GuestXstate` 管理，FPU 接口只支持首次运行前的复位值 |
-| 端口 | 无条件截获，普通 1、2、4 字节访问返回 `KVM_EXIT_IO`，串操作和重复操作返回 `EOPNOTSUPP` |
-| 其他退出 | 请求截获调试寄存器访问、RDPMC、NMI 和异常。硬件允许时截获 WBINVD。未处理的退出通过 `KVM_EXIT_UNKNOWN` 和硬件原因交给 VMM |
+| [StarryOS 文件前端](../../os/StarryOS/kernel/src/pseudofs/dev/kvm/mod.rs) | 检查 FD、创建者和权限，读写运行区，处理信号与 Linux 返回值 |
+| [StarryOS 宿主适配](../../os/StarryOS/kernel/src/virt/mod.rs) | `Machine::step` 处理一次入场、CPUID、缺页和中断投递。内部只使用寄存器、内存区域与退出原因，不接触 FD、用户指针或 ioctl 编号 |
+| AxVM 共用执行 | 硬件加载和卸载，发布运行 CPU，检查入场和再入场，区分取消、重试与架构退出 |
+| 二级映射 | 两端用 [同一份 EPT 表项和元数据](../../virtualization/axaddrspace/src/ept.rs)，由 [page-table-generic](../../memory/page-table-generic/) 维护页表，宿主提供分配器 |
+| Axvisor 宿主策略 | 保留管理任务、设备图、中断控制器和启动配置 |
 
-[Model::emulate_msr](../../os/StarryOS/kernel/src/pseudofs/dev/kvm/model.rs)
-只接受 TSC、PAT 和三项 SYSENTER。值和时钟偏移保存在各自的 vCPU 中。
-本实现限制 SYSENTER 的值为 32 位，超过范围的地址不能导入。
-这比 [Linux 处理 SYSENTER 地址的规则](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kvm/x86.c#L1859-L1874) 更窄。
-遇到不支持的索引或值，保留故障指令地址，先于待投递的中断注入 `#GP`。
-用户态批量 `KVM_GET_MSRS` 和 `KVM_SET_MSRS` 返回已完成的项数，VMM
-需要比较返回值和请求项数。部署时还需评估硬件是否支持 WBINVD 截获，以及
-多台 VM 同时运行对宿主内存的影响。
+执行结果交回宿主后才处理设备和用户指针，原 CPU 上的硬件卸载必须先完成。
 
-### 3.2 中断与停机
+### 1.3 适用范围
 
-QEMU 使用 `kernel-irqchip=off`。本地 APIC 和唤醒策略由 VMM 管理。客机执行
-`HLT` 后指令指针前进，`KVM_RUN` 返回 `KVM_EXIT_HLT`，MP 状态保持
-`RUNNABLE`。`KVM_SET_MP_STATE` 只接受 `RUNNABLE`，设置 `HALTED` 返回
-`EINVAL`。这对应 Linux v6.18 的
-[用户态 LAPIC 停机处理](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kvm/x86.c#L11646-L11665)
-和 [MP 状态校验](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kvm/x86.c#L12165-L12187)。
+设备只在打开功能并具备 VMX、固件授权、EPT 和 unrestricted guest 时注册，不修改固件。
+`KVM_CREATE_VM` 要求初始用户命名空间的 `CAP_SYS_ADMIN`。VM 和 vCPU 以创建者的
+`AddressSpaceId` 校验调用，跨地址空间返回 `EIO`。vCPU 持有 VM 引用，已有的两页
+运行区映射在关闭 FD 后仍持有页引用。`RunArea` 使用内核保存的端口输入长度。
 
-[Interrupts](../../os/StarryOS/kernel/src/pseudofs/dev/kvm/irq.rs) 接受直接中断
-和最多 32 条固定投递到 APIC ID 0 的边沿 MSI 路由。路由表整表校验后替换，
-MSI 向量范围为 16 到 255。仅保留一个待投递向量，未消费时重复排队返回
-`EEXIST`。客机可以接收中断时才注入，若投递期间发生 EPT 缺页，保留向量重试。
-路由能力不包含内核 PIC、IOAPIC 或 LAPIC。
+[寄存器模型](../../os/StarryOS/kernel/src/virt/model.rs) 只向客机模拟
+TSC、PAT 和三项 SYSENTER，禁止 MSR 直通。非法访问保留故障指令地址并注入 `#GP`，
+批量读写返回完成项数。端口仅覆盖普通 1、2、4 字节访问。未处理的异常退出仍可能返回
+`KVM_EXIT_UNKNOWN`，不能据此承诺通用异常处理。
 
-### 3.3 并发与取消
+[中断路由](../../os/StarryOS/kernel/src/pseudofs/dev/kvm/irq.rs) 最多接受 32 条固定投递到
+APIC ID 0 的边沿 MSI 路由。直接注入与路由注入共用一个待投递向量，未消费时再入队返回
+`EEXIST`。这些限制由接口回归覆盖。
 
-除 `KVM_INTERRUPT` 外，vCPU 上的 `Descriptor::ioctl` 尝试独占 vCPU，
-竞争时返回 `EBUSY`。运行线程随后持有
-`Vm::state` 直到写回结束，内存槽更新需要等待。中断排队单独使用
-`Vm::interrupts`，锁不跨越硬件执行。其他线程可以排队，下一次进入时才检查，
-没有跨 CPU 立即唤醒保证。
+## 2. 用户内存槽
 
-`immediate_exit` 在调用开始时检查。进入循环后，宿主外部中断通过
-Pin-based 控制位 0 触发退出，即使客机清除了 `RFLAGS.IF` 也有效。解绑后
-`Cpu::run` 再检查信号和任务退出请求，必要时返回 `EINTR`。这里依赖宿主
-定时器等外部中断能够送达，未设置独立的 VMX 抢占定时器，无法保证最长响应时间。
+VMM 通过 `KVM_SET_USER_MEMORY_REGION` 将一段客机物理地址（GPA）关联到自己的用户内存。
+[Linux v6.12 KVM API 第 4.35 节](https://docs.kernel.org/6.12/virt/kvm/api.html#kvm-set-user-memory-region)、
+[本次对照的 v6.18 文档](https://docs.kernel.org/6.18/virt/kvm/api.html#kvm-set-user-memory-region)
+和[内存槽实现](https://github.com/torvalds/linux/blob/v6.18/virt/kvm/kvm_main.c#L1900-L1982)
+区分 GPA 的重叠与用户页的复用。`kvm_run` 的共享映射仅交换退出信息，不能证明客机 RAM 已共享。
 
-VM 进入失败时记录 `KVM run` 或 `KVM bad entry`，先解除绑定，再向调用者返回
-`EIO`。若 VMCLEAR 或 VMXOFF 失败，
-已无法确认硬件是否还在引用控制页，当前处理是触发内核 panic。部署前需评估
-这一失败对整台 StarryOS 的影响，当前没有 CPU 热拔插、在线迁移或故障后续跑能力。
+### 2.1 可观察的差异
 
-## 4. 验证与回退
+原型 `f94880ad` 在首次访问时按 GPA 各复制 4 KiB，返回 VMM 前再写回脏页。
+两个 GPA 对应同一个用户页时，写入一份副本不会更新另一份。
 
-按 [用例说明](../../test-suit/starryos/qemu/x86_64/kvm/README.md) 区分普通
-QEMU 环境和有嵌套 VMX 的机器。`cargo xtask starry test qemu --arch x86_64 -c qemu/x86_64/kvm`
-隐藏 VMX，打开设备应返回 `ENOENT`。
-`cargo xtask ktest qemu -p starry-kernel --arch x86_64 --features kvm` 独立
-验证内存槽和 MSR 模型。这两条路径都无法覆盖真实硬件进入和 EPT 写回。
+用同一个 x86_64 程序把同一用户页登记到两个不重叠的 GPA。客机先读 `0x3000`，
+再向 `0x2000` 写入 `0x5a`，依次读回两处，并通过 `HLT` 退出。读写均在一次
+`KVM_RUN` 内完成，返回后通过寄存器取出读数。两边 `KVM_CAP_USER_MEMORY` 查询值均为 1。
 
-有嵌套 VMX 时运行 [nested/run.sh](../../test-suit/starryos/qemu/x86_64/kvm/nested/run.sh)。
-最小程序检查端口往返、内存写回、中断投递、HLT 后恢复、MSR 访问和异常投递。
-客机关中断循环时，`SIGALRM` 应让 `KVM_RUN` 返回 `EINTR`，之后仍能恢复执行。
-简易 VMM 检查保护模式段状态和
-FreeRTOS 队列测例。内层 QEMU 分别使用 `-enable-kvm` 和 `-accel tcg`，两组
-每次都应输出 `FQK` 并以 85 退出。KVM 初始化失败直接判错。
+| 实测环境 | 写前读第二处 | 写后读第一处 | 写后读第二处 | 退出后 VMM 读用户页 |
+| --- | --- | --- | --- | --- |
+| Linux 6.18.58.1 WSL2 | `0x31` | `0x5a` | `0x5a` | `0x5a` |
+| StarryOS `f94880ad` | `0x31` | `0x5a` | **`0x31`** | `0x5a` |
+| StarryOS 共享映射 | `0x31` | `0x5a` | `0x5a` | `0x5a` |
 
-性能比较固定同一份固件、1 个 vCPU 和 8 MiB RAM，分别用 100 万次和 1000 万次
-队列传递观察短、长负载。每种模式预热一次，交替运行五次，记录从创建进程到
-回收进程的单次耗时和中位数。短负载下，启动、硬件切换与按页复制的成本可能
-抵消计算时间的收益，不能由正确性标记推断加速比。
+只检查退出后的用户页会漏掉这个错误。还需要检查 VMM 修改内存、撤权以及客机重入时读到什么。
 
-回退时停止 VMM，关闭 `starry-kernel/kvm` 后重新构建并启动 StarryOS。该实现
-没有持久化的 VM 状态或磁盘格式变更。依赖设备的用户程序需要显式选择 TCG
-或停止运行。
+### 2.2 页的所有权
+
+[受控页引用](../../os/StarryOS/kernel/src/mm/aspace/secondary.rs) 保存
+`Arc<MappingSlot>`、用户页地址、映射版本、物理地址和授权的写权限。
+[MmPin](../../os/StarryOS/kernel/src/mm/aspace/lifecycle.rs) 只维持地址空间的生命周期。
+MM 在映射锁内核对 VMA、页表实际权限、页大小、页内偏移和驻留槽身份。
+只接受正常缓存的用户 RAM。只读访问先安装只读 EPT 项，写访问要再次取得授权。
+
+[缺页路径](../../os/StarryOS/kernel/src/virt/memory.rs) 在 MM 锁内取得页引用，
+随后持 EPT 锁安装。若需补页或写时复制，先释放锁，交给 MM 完成缺页处理，
+回来再取当前页并复核槽地址和权限。跨越缺页处理期间只保留用户地址，
+旧的页引用不会被带回安装路径。锁序始终为 MM 映射锁在前，EPT 锁在后。
+
+### 2.3 更新与撤销
+
+`KVM_SET_USER_MEMORY_REGION` 先检查范围、对齐、标志、冲突和总容量，
+再分配候选页表，成功后才替换旧表和槽。`memory_size=0` 删除已有槽。
+首版最多 32 槽、单 VM 256 MiB。槽修改失败时，上次成功的配置仍有效。
+
+1. [进入硬件前](../../os/StarryOS/kernel/src/mm/aspace/lifecycle/secondary.rs)，
+   调用者持有 MM 映射锁，核对地址空间身份、存活状态和待完成的 TLB 请求，再取得这台 VM 的运行许可。
+   同一地址空间里的不同 VM 有独立许可，能同时执行。释放映射锁后才进入客机。
+2. 需要访问 MM 的线程发现仍有执行者时，先在映射锁内阻止新的入场，再释放映射锁，
+   逐个通知执行者退出并等待卸载。执行者在原 CPU 上完成 INVEPT，恢复宿主状态后交还许可。
+   等待者重新加锁检查，直到所有旧执行者都已交还许可。回收路径若不能立即加锁就退让。
+3. MM 提交映射变更时遍历所有登记的 VM，按地址空间、用户地址范围和版本撤下命中的每个 GPA。
+   缺少精确范围时检查整表。若摘除失败，保留该页引用并禁止使用这张 EPT，直到成功替换整表。
+4. 已撤下的页暂存到 MM 的待释放链表。链接随安装时的页引用一起分配，撤销时无需另行分配。
+   仍有 TLB 请求或 MM 需要修复时继续保留。最后一次确认完成后，先释放映射锁，再逐个释放旧引用。
+   内存槽整体替换时，旧 EPT 和页引用同样在解锁后释放。
+
+这里选择在修改宿主页表前等旧执行者退出。StarryOS 部分路径在提交变更前已经修改了 PTE，
+仅在提交回调中通知执行者会让客机有机会继续使用旧权限。这种顺序简化了回收判断，
+代价是普通 MM 访问也可能打断同一地址空间内的其他 VM。此取舍仍需维护者确认。
+每台 VM 限一个 vCPU。换出、迁移和多 vCPU 仍需单独验证。未声明 `KVM_CAP_SYNC_MMU`。
+
+## 3. 运行控制
+
+以正在执行的 vCPU 收到内存槽删除请求为例，管理者必须先阻止旧映射再次入场。
+即使此时已经发生 VM Exit，原物理 CPU 仍可能持有 VMCS，设备也可能正在读旧页。
+下文约定哪些步骤由执行者完成，哪些证据由管理者核对。
+
+### 3.1 执行者与运行身份
+
+[OwnedVcpuEngine](../../virtualization/axvm/src/engine.rs) 继续从 Axvisor 管理任务
+取得运行上下文。StarryOS 由 `KVM_RUN` 调用线程驱动，独占 vCPU 的可变状态。
+两端都把一次运行交给共用层，再由宿主解释返回值。以下约束跨越一次硬件进入和退出。
+
+| 持有者 | 取得与归还 | 期间禁止的操作 |
+| --- | --- | --- |
+| VM 管理者 | 在短事务内登记执行者或关闭入场，并记录需要等待的对象 | 持有 VM 状态锁进入客机、等待退出或处理用户缺页 |
+| 当前执行者 | 独占 vCPU 可变状态，跨一次调用中的内部重试持有，安全返回时交还 | 第二个执行者接管，StarryOS 对竞争的 `KVM_RUN` 返回 `EBUSY` |
+| 当前物理 CPU 上的执行者 | 每次加载前固定 CPU，卸载成功并恢复宿主状态后才允许迁移 | 绑定期间睡眠、访问可能缺页的用户地址或调用外部设备 |
+| 映射管理者 | 从取得映射引用到旧访问结束、转换失效确认完成 | 凭最后一次关 FD、退出通知或单个引用计数放行回收 |
+
+StarryOS 分开保护 vCPU、内存槽和中断队列。`KVM_RUN` 只跨整次调用持有 vCPU 执行权，
+另一个线程仍可入队中断或请求修改映射。修改内存槽必须经过 MM 映射锁，
+执行者从申请许可到卸载完毕都使用同一张页表。`Arc<Vm>` 和打开的描述符保留运行实例。
+`KVM_CREATE_VM` 登记对内存对象的弱引用，MM 无需永久持有 VM。
+
+Axvisor 继续使用 [运行身份](../../virtualization/axvm/src/identity.rs) 和
+[操作确认](../../virtualization/axvm/src/control/confirmations.rs)。
+本版 StarryOS 依靠同一次同步调用和原 CPU 上的守卫区分各次绑定，没有跨线程传递卸载确认。
+将来若采用异步回复，必须同时校验运行代次、vCPU 实例、操作、绑定序号及原 CPU，
+防止旧操作的成功被下一次回收复用。
+
+### 3.2 入场与退出请求
+
+沿用 [vCPU 退出协议](./axvm-vcpu-kick.md) 和 [VcpuSignals](../../virtualization/axvm/src/vcpu.rs)。
+`AxVCpu::bind` 和 `unbind` 只改变逻辑状态。真正的加载与卸载在
+`with_backend_bound_current_cpu` 的固定 CPU 区间内完成。
+
+1. 执行者在可调度上下文准备运行状态，取得本次运行许可，读取当前页表根和中断队列。
+   进入固定 CPU 的区间后，`with_bound` 先加载后端，再调用执行函数。
+2. `GuestMode::enter` 发布运行 CPU。`GuestEntry::run` 检查是否需要重试，
+   再检查退出请求。后端内部若允许多次进入，必须在每次重入前再检查。
+   宿主收到 `Retry` 或 `ExitRequested` 时停止本次尝试，已加载的硬件仍须卸载。
+3. 请求方先发布待处理标志，再由 `request_exit` 判断是否需要发跨核通知。
+   发布和入场两侧使用配对的 `SeqCst` 屏障。较早的请求由入场复查发现，
+   较晚的请求会在当前运行 CPU 上留下退出标志。相同请求无需重复通知。
+4. 采集退出结果后离开入场区间，完成本地失效和卸载，再回到可调度上下文。
+   StarryOS 在这里处理缺页、信号和端口退出。下一次进入重新获取运行许可。
+
+`request_exit` 返回 `None` 也可能是本地请求或已有请求在途。
+即使通知发送失败，等待者也必须等到前一次运行交还许可，不能凭通知结果提前释放旧页。
+
+### 3.3 卸载与资源回收
+
+下表以需要撤销旧映射的一次操作为例。普通 VM Exit 不创建撤销请求，也不会自动完成某项
+管理操作。每一项确认只在对应条件成立后发布，等待者醒来后重新核对身份和条件。
+
+| 阶段 | 谁提供证据 | 此时仍需保留的状态 |
+| --- | --- | --- |
+| 已请求退出 | 管理者已关闭旧准入并发布操作，必要时通知目标 CPU | 全部执行权、绑定和映射，通知本身没有完成语义 |
+| 已离开客机 | 执行者已返回宿主或取消入场，销毁 `GuestEntry` 后模式回到 `OUTSIDE` | 独占权、原 CPU 固定约束、硬件控制页和旧映射 |
+| 已完成硬件卸载 | 原 CPU 完成后端卸载并恢复宿主状态，随后才允许迁移 | 尚未结束的访问、旧页表、映射引用、物理页和未完成的失效记录 |
+| 资源可以回收 | 管理者核齐卸载确认，排空软件访问，撤下旧映射并按第 2.3 节核实所有相关 CPU 的失效结果 | 只释放本次撤销的引用，仍由其他有效槽持有的页继续存活 |
+
+StarryOS 在 `GuestEntry` 析构后仍保留 vCPU 独占权、运行许可和 CPU 固定约束。
+`INVEPT` 在原 CPU 上执行，随后 `with_bound` 调用后端卸载。只有这条调用链成功返回，
+等待者才能取得运行许可并修改映射。尚未入场就取消也要走完整的卸载流程。
+
+[TranslationGate](../../virtualization/axvm/src/vm/translation.rs) 的 `quiescent` 只统计入场引用，
+更新守卫析构会重新开放入口。MM 已撤权时必须另有持续生效的准入限制，避免错误返回后
+自动放行。[GuestMemoryPort](../../virtualization/axvm/src/guest_memory.rs) 的 `close` 禁止新访问，
+`retire` 检查端口关闭且访问计数为零。解码视图还能持有独立引用。上述条件均不能单独
+证明 EPT 缓存已经失效。若采用下次入场前刷新，还需证明此前旧上下文无法复用。
+
+### 3.4 卸载失败时保留什么
+
+[共用执行库](../../virtualization/axvm/execution/src/lib.rs) 为每个 vCPU 保留一个
+`Bindings`。`try_begin` 用一次原子操作取得独占权，同时生成只在该实例内有效的序号。
+许可记录原 CPU 和序号，不可跨线程传递。离开客机只更新客机状态。
+许可从启用成功起关闭重入，只有完整卸载成功才能重新开放。序号耗尽时拒绝新绑定。
+
+| 失败位置 | 保留的状态和下一步 |
+| --- | --- |
+| 启用成功，加载失败 | 后端保证没有活动 VMCS，只恢复本次启用的 CPU 状态 |
+| INVEPT | 原 CPU、执行权、VMCS、位图、EPT 根和 MM 运行许可均保留，不执行 VMCLEAR |
+| VMCLEAR | 已完成失效，仍持有 VMCS 和当前 CPU 的 VMXON 区，不提前执行 VMXOFF |
+| VMXOFF | 已清除 VMCS，保留本地 VMXON 区及尚未恢复的宿主状态，不再执行 VMCLEAR |
+
+[StarryOS VMX 适配](../../os/StarryOS/kernel/src/virt/vmx.rs)
+只对 `InstructionFailed` 提供一次重试机会。共用层先核对当前 CPU 与记录的绑定 CPU，
+若不一致就拒绝重试，后续卸载步骤也不会执行。
+[VMCS](../../components/axcpu/src/arch/x86_64/virtualization/vmx/vmcs.rs) 和
+[PerCpu](../../components/axcpu/src/arch/x86_64/virtualization/percpu.rs)
+在指令失败时仍持有原资源。失效重试沿用同一 EPTP，绑定守卫始终在 CPU 固定区间和
+MM 运行许可之内。拒绝无条件重试，AxVM 也不替其他架构假设指令可重试。
+
+遇到不允许重试或重试仍失败的情况，`RetirementFailure` 保存绑定身份、是否加载成功、出错步骤、
+首次错误和重试结果。结果会区分禁止重试、CPU 不符及重试失败。许可保持关闭，调用方拿不到执行结果。AxVM 调用 `abort`，
+StarryOS 触发内核 panic，停止在原 CPU 的固定区间。这个处理不能保证其他 VM 继续工作。
+若要在宿主持续运行时隔离单个故障 VM，仍需能安全保留 CPU 上下文的后端协议。
+
+### 3.5 用户态可见的结果
+
+StarryOS 在安全离开硬件区间后翻译退出结果。以下行为留在前端，Axvisor 可以沿用自己的
+设备和调度策略。
+
+| 事件 | StarryOS 的处理 |
+| --- | --- |
+| 端口输入 | 返回 `KVM_EXIT_IO`，内核保存待完成操作的长度。下次 `KVM_RUN` 只消费一次回复，即使本次调用随后返回 `EINTR` |
+| 停机 | `KVM_EXIT_HLT` 时指令指针已前进，用户态 LAPIC 下 MP 状态仍为 `RUNNABLE`，设置 `HALTED` 返回 `EINVAL` |
+| 取消或信号 | 入场采样 `immediate_exit`，运行中退出依靠请求与通知。取消不得重复提交输入、执行下一条指令或丢失排队的中断 |
+| 管理请求 | 中断入队仅表示已接受。槽更新成功须满足旧映射回收条件并使新版本可见。销毁同样需要等待所有相关引用退出 |
+
+端口输入与取消的顺序见 [Linux KVM API](https://docs.kernel.org/6.18/virt/kvm/api.html#the-kvm-run-structure)
+和 [x86 的 KVM_RUN 入口](https://github.com/torvalds/linux/blob/v6.18/arch/x86/kvm/x86.c#L11213-L11233)。
+本版依赖宿主中断，尚无独立的最长退出时间保证。
+
+## 4. 验收与交付
+
+先在 #3462 确认共用接口的依赖方向、MM 授权与撤销、运行请求和故障边界。
+确认后按共用机制、内存槽与前端、应用与基准分步提交，每一步带对应回归。
+[接口运行说明](../../test-suit/starryos/qemu/x86_64/kvm/README.md) 列出测试前提和已知限制。
+
+### 4.1 执行机制回归
+
+先用 AxVM 的宿主测试分别检查执行、确认和内存引用，再用实际客机检查前端行为。
+下表列出各用例的观测范围，避免从模拟后端推断真实 VMX 指令已经卸载成功。
+
+| 层次与用例 | 判定依据 | 仍需验证 |
+| --- | --- | --- |
+| 执行权 `entry_loop_stays_exclusive_after_guest_exit` | 离开客机后仍拒绝嵌套执行，原执行循环结束后允许下一次取得执行权 | 两个真实调用线程竞争同一 vCPU |
+| 后端绑定 `guest_exit_does_not_complete_a_failed_hardware_unload` | 退出请求命中原 CPU，离开入场区间后仍要卸载。模拟后端报错必须传出，析构不能自行重试 | 真实绑定失败时固定 CPU、拒绝接管、保留控制页 |
+| 入场检查 `cancel_before_entry_and_during_reentry_preserves_host_work` | 重试不能消耗待处理的退出请求，正在运行时的请求会阻止后端内部重入 | 真实设备的通知投递失败 |
+| 失败清理 `failed_entry_retires_the_binding_before_reuse` | 进入失败也须卸载一次，之后才允许重新加载 | 硬件失效指令失败 |
+| 操作确认 `superseded_and_foreign_confirmations_do_not_finish_the_operation` | 换操作清除上次成功，拒绝迟到、重复、其他激活或运行代次的确认 | 同一激活内不同绑定和不同阶段的确认不可互换 |
+| 软件引用 `closing_memory_keeps_backing_until_access_and_decode_leases_retire` | 关闭后拒绝新访问，已有读者阻止撤下映射。撤下后独立解码视图仍可读，最后引用释放后旧页消失 | MM 撤权、真实 EPT 失效和硬件引用 |
+| [用户态 check_guest](../../test-suit/starryos/qemu/x86_64/kvm-vmx/c/src/main.c) | 输入退出后排队中断，连续两次取消并更换回复。只消费首个字节，恢复后只执行一次中断处理程序 | 跨 CPU 撤销、长时间关中断及并发销毁 |
+
+[卸载协议测试](../../virtualization/axvm/execution/src/tests.rs) 对部分加载、每个步骤
+的首次失败、连续失败和禁止重试分别注入错误，检查原序号、执行次序及重入许可。
+另一个用例在加载失败后的清理阶段模拟 CPU 变化，验证不会在错误的 CPU 上重试。
+测试中的 panic 仅用于取回错误记录。真实的 CPU 固定和 VMX 指令行为还须在目标上验证。
+
+[别名与退出测试](../../os/StarryOS/kernel/src/virt/memory.rs) 覆盖两台 VM 引用同一用户页，
+检查降权、解除映射和最后一个进程退出时的撤销范围。
+[延迟释放测试](../../os/StarryOS/kernel/src/mm/aspace/secondary.rs) 人工设置两个 CPU 的待确认请求，
+逐次检查最后一次确认及解锁前后的页引用。
+
+### 4.2 直接接口回归
+
+`test-suit/starryos` 保留最小 C 用例和能定位问题的模块测试。对同一输入比较 Linux
+和 StarryOS 的返回值、寄存器、共享内存及失败后的状态。下表包含已实现的用例和后续验证计划。
+
+| 行为 | 必须观察到的结果 |
+| --- | --- |
+| 基本运行 | 两个独立 VM 分别输出 K 和 V，检查端口往返、寄存器、CPUID、MSR 部分完成、异常投递、HLT 恢复和跨地址空间拒绝 |
+| 共享页 | 两个 GPA 在一次 `KVM_RUN` 中读到相同的新值。另用两个宿主 CPU、一个客机 vCPU，让 VMM 线程和客机通过对齐序号与确认位双向交接，限定等待时间，期间不返回 VMM 重入 |
+| 槽与权限 | 移动、删除、复用、只读别名、越界、重叠、申请失败和写时复制。失败时核对原配置及页内容，撤销后验证旧页不可访问 |
+| 撤销与退出 | 覆盖入场前后撤销、关中断循环、信号、同时运行、I/O 完成前取消、旧代次通知、关闭最后引用。检查有界测试是否超时、是否丢请求或重复 I/O |
+| 资源释放 | 反复建销和失败注入后检查引用与映射是否回到基线。对卸载失败单独验证不提前释放，禁止把超时视为正常完成 |
+
+跨 CPU 测试要求的是外层 StarryOS 可调度两个线程，内部客机仍为单 vCPU。
+采用明确的发布与获取顺序、独立的等待上限和错误标记，避免通过睡眠猜测执行时序。
+
+### 4.3 执行入口
+
+沿用现有 `cargo xtask` 和根文件系统准备机制，不新增常规 CI 工作流。
+必须分别记录负向检查、真实客机执行和 Axvisor 回归，附上提交、用例名、环境及退出码。
+
+- **普通环境**。当前 [标准配置](../../test-suit/starryos/qemu/standard/build-x86_64-unknown-none.toml)
+  没有打开 `kvm`。[专用配置](../../test-suit/starryos/qemu/x86_64/kvm/build-x86_64-unknown-none.toml)
+  打开功能后隐藏 VMX，验证打开设备返回 `ENOENT`。两者编译特性不同，保留独立负向启动。
+- **嵌套 VMX 环境**。[按需运行入口](../../test-suit/starryos/qemu/x86_64/kvm-vmx/run.sh) 通过
+  `cargo xtask starry test qemu --arch x86_64 -c qemu/x86_64/kvm-vmx` 运行最小 C 用例。
+  运行前记录 KVM 设备、权限及嵌套 VMX 条件。明确缺少硬件时标记跳过，不能计入通过。
+  已选择且满足前提后，启动失败、设备缺失、超时、断言失败和缺少成功标记均须使外层命令失败。
+- **Axvisor**。沿用 [现有检查](../../.github/ci/checks/axvisor.toml) 中的 x86_64 VMX
+  `smoke`、`functional` 和 `web-ui`。共用代码变更涉及 SVM 或其他架构时，补跑相应的
+  SVM 检查及受影响架构的 `vcpu_runtime`。缺少硬件的项目单独记录。
+
+现有负向命令为 `cargo xtask starry test qemu --arch x86_64 -c qemu/x86_64/kvm`。
+`cargo xtask ktest qemu -p starry-kernel --arch x86_64 --features kvm`
+覆盖槽移动冲突和 MSR 模型。两者都不能代替在嵌套 VMX 上进入客机。
+
+### 4.4 应用与性能
+
+简易 VMM、FreeRTOS 和原版 QEMU 6.2 的完整启动演示位于
+[nested-qemu](../../apps/starry/nested-qemu/README.md)，复用镜像准备、启动和结果检查。
+保留已有 RISC-V TCG 场景，新增独立选择的 x86 路径。简易 VMM 验证 `FQK` 和退出值 42，
+内层 QEMU 的 `-enable-kvm` 和 `-accel tcg` 均须输出 `FQK` 并返回 85。KVM 失败不得回退。
+
+计时逻辑单独放在 [独立基准](../../benchmarks/starry/qemu/nested-qemu/README.md)，
+复用应用产物。每个负载固定同一份固件、1 个 vCPU 和 8 MiB RAM，分别测 100 万和
+1000 万次队列传递。每种模式预热一次，交替各跑五次，公布包含进程创建、回收和校验的全部样本和
+中位数。按 TCG 中位数除以 KVM 中位数计算加速比，重构后重新测量。
+
+如共用执行或 MM 方案无法满足上述条件，保留独立实验记录，暂停正式能力合入。
+回退时停止 VMM、关闭 `starry-kernel/kvm` 并重新构建启动，现有 Axvisor 和
+`nested-qemu` 的 TCG 用法应保持可用。
