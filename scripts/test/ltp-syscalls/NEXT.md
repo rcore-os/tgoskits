@@ -1,5 +1,41 @@
 # Starry syscall 测试续迁记录
 
+## 剩余 syscall 用例迁移
+
+本轮以 `dev 74f7377351` 开始，逐项对照固定 LTP 20260529 源码与现有原生用例。
+按本轮决定，未被正式 LTP 承接的 syscall 场景退出；每项退出内容和候选验证边界
+见 [`migration.csv`](migration.csv)。设备指令、procfs 内容和系统装配测试保留。
+
+新增共同用例 `creat01`、`futex_cmp_requeue02`、`shutdown01`、
+`timer_delete02`、`timer_gettime01`；`getrlimit03` 仅加入 x86_64、AArch64 和
+RISC-V，LoongArch 的旧入口未通过。上述共同项分别在四架构完成新增的最少
+TPASS 契约，`getrlimit03` 在前三架构各 16 TPASS。单项和架构候选日志位于
+实施机 `/tmp/tgoskits-ltp-continuation-probes/`；最终累计 system 验证另记。
+
+`timer_create01` 虽在上游源码中存在，x86_64 根文件系统内既无对应 runtest 条目
+也无二进制；不能将其算成执行失败或通过。固定 LTP `recvmsg02` 的一处上游
+内容比较失败分支也输出 TPASS，不能据此声称它验证了相应数据内容。
+
+原 `setns-requires-cap-sys-admin` 移除 setns 专项断言后，更名为
+`user-ns-permissions-depth`，保留 uid/gid 映射和用户命名空间深度系统检查；
+x86_64 定向 QEMU 已通过。
+
+变基到 `dev 07e010fd01` 后，使用 `cargo xtask starry test qemu --arch <架构>
+-c qemu/system` 串行完成四架构验证。AArch64 的四个运行配置均通过：普通
+system 411/411、perf 23/23、root-growth 1/1、readonly-mount 1/1。
+
+| 架构 | 完整 system | 正式 LTP 实际通过 |
+| --- | --- | --- |
+| x86_64 | 439/439 | 277/277 |
+| AArch64 | 411/411，另有上述三个配置 | 274/274 |
+| RISC-V | 436/436 | 274/274 |
+| LoongArch | 435/435 | 273/273 |
+
+逐架构日志为 `/tmp/tgoskits-ltp-continuation-probes/final-system-<架构>.log`。
+按共同及架构清单核对通过标记，各架构均无遗漏、额外项或重复项；
+LoongArch 未执行 `getrlimit03`。
+
+
 ## 旧版 pilot 文件接口
 
 以 `dev 472d5f4ced` 为基准，新增 `mknod01`（7 TPASS）、`stat02`（2 TPASS）、`statfs02`（6 TPASS）。固定 LTP 20260529 在四架构达到相同的完成数量。
