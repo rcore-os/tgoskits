@@ -468,10 +468,7 @@ mod tests {
     use super::*;
     use crate::{
         compat::drm::sync::dma_fence::dma_fence_signal,
-        task::{
-            PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Thread, Tid, UserThreadOptions,
-            kernel_thread_builder, prepare_user_thread,
-        },
+        task::{UserThreadOptions, kernel_thread_builder, new_test_user_thread, prepare_user_thread},
     };
 
     fn deadline_at(ns: u64) -> MonotonicDeadline {
@@ -695,23 +692,7 @@ mod tests {
     fn syncobj_signal_cancels_a_pending_submission() {
         let object = create_syncobj(false).unwrap();
         let waiter = object.clone();
-        let reservation =
-            PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
-        let identity = reservation.identity();
-        let process = crate::task::new_test_process_data(
-            identity.clone(),
-            identity.acquire_role::<Tgid>().unwrap(),
-        );
-        crate::mm::copy_from_kernel(&mut process.pin_aspace().unwrap().lock()).unwrap();
-        let thread = Thread::new(
-            identity.clone(),
-            identity.acquire_role::<Tid>().unwrap(),
-            process,
-            None,
-            Default::default(),
-            scope_local::Scope::new(),
-        )
-        .unwrap();
+        let (reservation, thread) = new_test_user_thread(scope_local::Scope::new());
         let task = prepare_user_thread(
             move || {
                 // A caught signal remains deliverable even if the fixture has PID 1.
