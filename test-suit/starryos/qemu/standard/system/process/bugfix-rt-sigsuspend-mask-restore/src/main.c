@@ -546,11 +546,80 @@ static void test_unmaskable_bits_never_blocked(void)
     }
 }
 
+/* -------------------------------------------------------------------------
+ * Case 4: direct rt_sigreturn mask commit (red-green).
+ *
+ * The sigprocmask case above only covers the setter path. Here the SA_SIGINFO
+ * handler rewrites the live signal frame's uc_sigmask to contain SIGKILL,
+ * SIGSTOP and a control bit (SIGUSR2), then returns into rt_sigreturn. The
+ * committed blocked set must keep the control bit (proving the frame mask was
+ * applied) but must never contain the unmaskable bits.
+ *
+ * Red-green: a restore path that writes the raw frame mask commits SIGKILL/
+ * SIGSTOP and fails this check; the sanitized path (matching Linux
+ * `set_current_blocked`) strips them and passes.
+ * ------------------------------------------------------------------------- */
+static volatile sig_atomic_t g_frame_mask_ran = 0;
+
+static void frame_mask_handler(int sig, siginfo_t *info, void *opaque)
+{
+    ucontext_t *uc = opaque;
+    (void)sig;
+    (void)info;
+    sigaddset(&uc->uc_sigmask, SIGKILL);
+    sigaddset(&uc->uc_sigmask, SIGSTOP);
+    sigaddset(&uc->uc_sigmask, SIGUSR2);
+    g_frame_mask_ran = 1;
+}
+
+static void test_sigreturn_frame_mask_strips_unmaskable(void)
+{
+    struct sigaction sa, old_sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = frame_mask_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGUSR1, &sa, &old_sa) != 0) {
+        check(0, "case4_sigreturn_frame_mask", "sigaction(SIGUSR1) failed");
+        return;
+    }
+
+    sigset_t orig_mask, none, got;
+    sigemptyset(&none);
+    if (sigprocmask(SIG_SETMASK, &none, &orig_mask) != 0) {
+        sigaction(SIGUSR1, &old_sa, NULL);
+        check(0, "case4_sigreturn_frame_mask", "sigprocmask setup failed");
+        return;
+    }
+
+    g_frame_mask_ran = 0;
+    int raised = raise(SIGUSR1);
+
+    sigemptyset(&got);
+    sigprocmask(SIG_SETMASK, NULL, &got);
+    int kill_blk = sigismember(&got, SIGKILL);
+    int stop_blk = sigismember(&got, SIGSTOP);
+    int usr2_blk = sigismember(&got, SIGUSR2);
+
+    /* Restore caller state before reporting. */
+    sigprocmask(SIG_SETMASK, &orig_mask, NULL);
+    sigaction(SIGUSR1, &old_sa, NULL);
+
+    char msg[160];
+    snprintf(msg, sizeof(msg),
+             "raised=%d ran=%d kill_blk=%d stop_blk=%d usr2_blk=%d",
+             raised, g_frame_mask_ran, kill_blk, stop_blk, usr2_blk);
+    check(raised == 0 && g_frame_mask_ran == 1 &&
+              !kill_blk && !stop_blk && usr2_blk,
+          "case4_sigreturn_frame_mask", msg);
+}
+
 int main(void) {
     test_pending_sigcont_before_sigsuspend();
     test_queued_sigtstp_and_parked_sigstop_sigsuspend();
     test_jsc_suspend_resume_handshake();
     test_unmaskable_bits_never_blocked();
+    test_sigreturn_frame_mask_strips_unmaskable();
 
     if (failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", failures);

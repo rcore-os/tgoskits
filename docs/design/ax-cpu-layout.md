@@ -255,7 +255,7 @@ components/axcpu/
 
 ### 2.1 Feature
 
-架构由目标条件编译选择，Cargo feature 只启用实际能力。`uspace` 与 `tls` 同时启用时遵循最新 dev 的规则，由 `uspace` 决定寄存器所有权。用户 FP 上下文管理不以内核 `target_feature=neon` 为前提：各层（ax-cpu、ax-hal、ax-runtime、axplat-dyn）的 `uspace` 均蕴含本 crate 的 `fp-simd`，而 `fp-simd` 始终可独立启用，供 RTOS/虚拟化场景使用。
+架构由目标条件编译选择，Cargo feature 只启用实际能力。`uspace` 与 `tls` 同时启用时遵循最新 dev 的规则，由 `uspace` 决定寄存器所有权。用户 FP 上下文管理不以内核 `target_feature=neon` 为前提，且与普通内核指令的 SIMD 策略分离：编译指令选择由真实 target 架构/规格决定，用户现场保存恢复走显式汇编。`uspace` 与 `fp-simd` 保持正交（`uspace` 不隐式启用 `fp-simd`），由实际消费者显式声明——Starry 完整 profile 在 starry-kernel 的 ax-runtime 依赖与 starry-signal 的 ax-cpu 依赖上同时声明两者；`fp-simd` 可独立启用，供 RTOS/虚拟化场景使用。
 
 | Feature | 依赖与作用 |
 | --- | --- |
@@ -263,7 +263,7 @@ components/axcpu/
 | `context` | 机器上下文与切换 |
 | `fp-simd` | `context` 与扩展寄存器保存 |
 | `exception-table` | 独立异常修复 |
-| `uspace` | `context`、`fp-simd`、`exception-table` 与用户访问 |
+| `uspace` | `context`、`exception-table` 与用户访问 |
 | `tls` | `context`；只在未启用 `uspace` 时选择内核 TLS |
 | `virtualization` | `context`、`fp-simd`、`exception-table` 与实际硬件后端 |
 | `pmu` | 独立本核 PMU，不启用用户态或虚拟化 |

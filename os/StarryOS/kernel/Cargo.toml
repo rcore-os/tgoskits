@@ -83,6 +83,7 @@ axklib.workspace = true
 axplat-dyn.workspace = true
 ax-runtime = { workspace = true, features = [
     "uspace",
+    "fp-simd",
     "rtc",
     "ext4fs",
     "net",

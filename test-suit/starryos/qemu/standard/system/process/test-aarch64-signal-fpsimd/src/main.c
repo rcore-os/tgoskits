@@ -137,6 +137,9 @@ static uint64_t fpsr_observed;
 static uint64_t fpcr_observed;
 
 static volatile sig_atomic_t handler_depth;
+/* Stack address captured by signal_handler on entry; used to prove
+ * SA_ONSTACK deliveries actually run on the alternate stack. */
+volatile uintptr_t handler_stack_slot;
 static volatile sig_atomic_t outer_seen;
 static volatile sig_atomic_t inner_seen;
 static volatile sig_atomic_t unexpected_handler;
@@ -223,6 +226,8 @@ static int find_fpsimd_record(uint8_t *reserved, size_t *record_offset, int *ter
 
 static void signal_handler(int signo, siginfo_t *info, void *opaque)
 {
+    int stack_probe_local;
+    handler_stack_slot = (uintptr_t)&stack_probe_local;
     int level = handler_depth + 1;
     int slot;
     uint8_t *reserved;
@@ -661,7 +666,8 @@ __asm__(
 /* External linkage and GOT-indirect addressing: LLVM renames internal-linkage
  * symbols that module-level asm references, and the test may link as a -fPIC
  * shared object. `pattern_b` is loaded by the assembly handler; `handler_ran`
- * is written by it. */
+ * is incremented by it as a delivery counter so every round can prove its
+ * signal actually ran. */
 unsigned char pattern_b[FPBUF_BYTES] __attribute__((aligned(16)));
 volatile sig_atomic_t handler_ran;
 
@@ -677,7 +683,8 @@ __asm__(
     "fp_clobber_handler:\n"
     "adrp x9, :got:handler_ran\n"
     "ldr  x9, [x9, #:got_lo12:handler_ran]\n"
-    "mov  w10, #1\n"
+    "ldr  w10, [x9]\n"
+    "add  w10, w10, #1\n"
     "str  w10, [x9]\n"
     "adrp x0, :got:pattern_b\n"
     "ldr  x0, [x0, #:got_lo12:pattern_b]\n"
@@ -884,17 +891,23 @@ int main(int argc, char **argv)
      * signal stack. */
     {
         stack_t ss;
+        stack_t old_ss;
+        struct sigaction old_action;
         ss.ss_sp = malloc(SIGSTKSZ);
         ss.ss_size = SIGSTKSZ;
         ss.ss_flags = 0;
         CHECK(ss.ss_sp != NULL, "allocate alternate signal stack");
         if (ss.ss_sp != NULL) {
+            CHECK(sigaltstack(NULL, &old_ss) == 0,
+                  "query previous signal stack");
             CHECK(sigaltstack(&ss, NULL) == 0,
                   "alternate signal stack installed");
             memset(&action, 0, sizeof(action));
             action.sa_sigaction = signal_handler;
             action.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
             sigemptyset(&action.sa_mask);
+            CHECK(sigaction(SIGURG, NULL, &old_action) == 0,
+                  "query previous SIGURG action");
             CHECK(sigaction(SIGURG, &action, NULL) == 0,
                   "SA_ONSTACK SIGURG handler installed");
             outer_seen = 0;
@@ -912,7 +925,12 @@ int main(int argc, char **argv)
             run_signal_round(pid, tid);
             CHECK(outer_seen == 1 && inner_seen == 1 &&
                       unexpected_handler == 0 && handler_depth == 0,
-                  "SA_ONSTACK handler ran on the alternate signal stack");
+                  "SA_ONSTACK handler delivered");
+            CHECK(handler_stack_slot >= (uintptr_t)ss.ss_sp &&
+                      handler_stack_slot <
+                          (uintptr_t)ss.ss_sp + SIGSTKSZ,
+                  "SA_ONSTACK handler stack pointer lies inside the "
+                  "alternate stack");
             CHECK(frame_magic_ok[0] && frame_vregs_ok[0] &&
                       frame_control_ok[0],
                   "alt-stack frame mirrors the interrupted FPSIMD state");
@@ -923,6 +941,12 @@ int main(int argc, char **argv)
                       (uint32_t)fpcr_observed == FPCR_HANDLER &&
                       (uint32_t)fpsr_observed == FPSR_HANDLER,
                   "FP state restored for a handler on the alternate stack");
+            /* Restore the previous stack and SIGURG action before freeing so
+             * later deliveries never target the freed alternate stack. */
+            CHECK(sigaltstack(&old_ss, NULL) == 0,
+                  "previous signal stack restored");
+            CHECK(sigaction(SIGURG, &old_action, NULL) == 0,
+                  "previous SIGURG action restored");
             free(ss.ss_sp);
         }
     }
@@ -935,13 +959,16 @@ int main(int argc, char **argv)
     sigemptyset(&action.sa_mask);
     CHECK(sigaction(SIGUSR1, &action, NULL) == 0,
           "stateless assembly SIGUSR1 handler installed");
+    int seq_signal_base = handler_ran;
     CHECK(sequential_roundtrips() == 0,
           "30 sequential roundtrips restore FP state without concurrency");
-    CHECK(handler_ran == 1, "the clobber handler ran during the rounds");
+    CHECK(handler_ran - seq_signal_base == 30,
+          "each sequential round delivered its signal");
     {
         pthread_t threads[4];
         long ids[4];
         int created = 0;
+        int thread_signal_base = handler_ran;
         for (int i = 0; i < 4; i++) {
             ids[i] = i;
             if (pthread_create(&threads[i], NULL, thread_roundtrip,
@@ -959,17 +986,43 @@ int main(int argc, char **argv)
                 bad++;
         }
         CHECK(bad == 0, "all threaded roundtrips restored FP state");
+        CHECK(handler_ran - thread_signal_base == created * 50,
+              "every threaded round delivered its signal");
     }
 
     /* execve resets FP/SIMD to the architecture initial state. */
     {
+        /* Seed a deliberately non-initial live FP image first: the clobber
+         * handler loads V0-V31 from pattern_b (non-zero here), so the child's
+         * zero check can only pass if execve reset the register file. */
+        memset(pattern_b, 0x5A, FPBUF_BYTES);
+        int seed_base = handler_ran;
+        raise(SIGUSR1);
+        CHECK(handler_ran == seed_base + 1,
+              "seed handler delivered before execve");
+        unsigned char seed_live[FPBUF_BYTES];
+        fp_read_all(seed_live);
+        int seed_nonzero = 0;
+        for (size_t i = 0; i < FPBUF_BYTES; i++) {
+            if (seed_live[i] != 0) {
+                seed_nonzero = 1;
+                break;
+            }
+        }
+        CHECK(seed_nonzero,
+              "parent FP state is non-initial before execve");
+
         pid_t child = fork();
         if (child == 0) {
             execl(self_exe(), "t-fp-init", "--fp-init-check", (char *)NULL);
             _exit(91);
         }
         int status = 0;
-        waitpid(child, &status, 0);
+        pid_t reaped = waitpid(child, &status, 0);
+        CHECK(reaped == child, "execve child reaped by waitpid");
+        CHECK(WIFEXITED(status), "execve child exited normally");
+        CHECK(!(WIFEXITED(status) && WEXITSTATUS(status) == 91),
+              "execve child did not fail to exec");
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
               "execve child starts with zeroed FP/SIMD + FPCR/FPSR");
     }

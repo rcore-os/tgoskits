@@ -585,15 +585,12 @@ impl ThreadSignalManager {
             *uctx = restored;
         }
 
-        // Keep unmaskable signals deliverable, matching `set_blocked`.
-        let mut blocked = frame.ucontext.sigmask;
-        blocked.remove(Signo::SIGKILL);
-        blocked.remove(Signo::SIGSTOP);
-        *self.blocked.lock_irqsave() = blocked;
+        // Commit the frame mask through the shared path so unmaskable
+        // signals stay deliverable, matching `set_blocked`.
+        self.set_blocked(frame.ucontext.sigmask);
         if frame.used_sigaltstack != 0 {
             self.leave_stack();
         }
-        self.possibly_has_signal.store(true, Ordering::Release);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         return Ok(restored_fpstate);
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

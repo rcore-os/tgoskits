@@ -28,7 +28,7 @@ paging = [
 tls = ["ax-cpu/tls", "cpu-local/tls", "axplat-dyn/tls"]
 # Enable userspace support without kernel TLS, including when `tls` is enabled.
 # User-space TLS remains available through the userspace context APIs.
-uspace = ["paging", "fp-simd", "ax-cpu/uspace", "cpu-local/uspace", "axplat-dyn/uspace"]
+uspace = ["paging", "ax-cpu/uspace", "cpu-local/uspace", "axplat-dyn/uspace"]
 hv = [
   "paging",
   "fp-simd",
