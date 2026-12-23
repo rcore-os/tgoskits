@@ -234,7 +234,7 @@ cqhci-host = { version = "0.1", path = "drivers/blk/cqhci-host" }
 
 define-simple-traits = { version = "0.3", path = "components/crate_interface/test_crates/define-simple-traits" }
 define-weak-traits = { version = "0.3", path = "components/crate_interface/test_crates/define-weak-traits" }
-fatfs = { package = "starry-fatfs", version = "0.4.1-preview.2", path = "fs/fatfs", default-features = false, features = ["alloc", "lfn", "log_level_trace", "unicode"] }
+fatfs = { package = "starry-fatfs", version = "0.5.0", path = "fs/fatfs", default-features = false, features = ["alloc", "lfn", "log_level_trace", "unicode"] }
 fxmac_rs = { version = "0.7", path = "drivers/net/fxmac_rs" }
 impl-simple-traits = { version = "0.3", path = "components/crate_interface/test_crates/impl-simple-traits" }
 impl-weak-partial = { version = "0.3", path = "components/crate_interface/test_crates/impl-weak-partial" }

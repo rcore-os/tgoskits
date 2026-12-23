@@ -1,6 +1,6 @@
 [package]
 name = "starry-fatfs"
-version = "0.4.1-preview.2"
+version = "0.5.0"
 edition.workspace = true
 repository.workspace = true
 authors.workspace = true
