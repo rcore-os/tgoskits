@@ -485,6 +485,7 @@ dependencies = [
  "ax-mm",
  "ax-runtime",
  "ax-std",
+ "ax-sync",
  "ax-task",
  "axbacktrace",
  "axfs-ng-vfs",
