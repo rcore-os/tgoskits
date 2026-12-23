@@ -12,7 +12,7 @@ export function Console({ id }: { id: string }) {
     const term = new Terminal({
       fontSize: 14,
       cursorBlink: true,
-      allowProposedApi: false,
+      disableStdin: true,
       scrollback: 5000,
       theme: { background: "#101820", foreground: "#e1eaf4" },
     });
@@ -28,16 +28,26 @@ export function Console({ id }: { id: string }) {
     const socket = new WebSocket(url, ["console.v1", sessionStorage.studio]);
     socket.binaryType = "arraybuffer";
     let busy = false;
+    let replay = true;
     socket.onmessage = ({ data }) => {
       if (data === "busy") {
         busy = true;
         setStatus("另一个页面正在使用终端");
+      } else if (replay) {
+        // Terminal queries in the initial history must not inject replies into the guest.
+        replay = false;
+        term.write(new Uint8Array(data), () => {
+          if (socket.readyState === WebSocket.OPEN) {
+            term.options.disableStdin = false;
+            setStatus("");
+          }
+        });
       } else {
-        setStatus("");
         term.write(new Uint8Array(data));
       }
     };
     socket.onclose = () => {
+      term.options.disableStdin = true;
       if (!busy) setStatus("终端连接已断开");
     };
     term.onData((text) => {
