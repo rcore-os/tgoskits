@@ -571,9 +571,9 @@ fn launch_test(ws: &Workspace, r: &Value) -> Result<Value> {
             .unwrap()
             .into(),
     ]);
-    runs::launch(ws, &args, r)
+    runs::launch(ws, &args, r, None)
 }
-pub fn request(ws: &Workspace, r: Value) -> Result<Value> {
+pub fn request(ws: &Workspace, consoles: &crate::console::Consoles, r: Value) -> Result<Value> {
     let get = |k: &str| r[k].as_str().unwrap_or_default();
     let name = get("name");
     let os = get("os");
@@ -598,7 +598,8 @@ pub fn request(ws: &Workspace, r: Value) -> Result<Value> {
                 }
                 options(&mut args, "", get("boardType"))?;
             }
-            runs::launch(ws, &args, &r)
+            let shell = meta["kind"] == "qemu" && get("action") == "run";
+            runs::launch(ws, &args, &r, shell.then_some(consoles))
         }
         "boards" => boards(get("server")),
         "local" => ostool(&["board", "local"]),
@@ -611,7 +612,7 @@ pub fn request(ws: &Workspace, r: Value) -> Result<Value> {
                 matches!(saved["action"].as_str(), Some("run" | "build" | "test")),
                 "无效记录"
             );
-            request(ws, saved)
+            request(ws, consoles, saved)
         }
         "runs" => runs::list(ws),
         "log" => runs::details(ws, id, r["offset"].as_u64()),

@@ -1,6 +1,7 @@
 //! Linux host entry point for project plans, evidence and the local dashboard.
 #![cfg(target_os = "linux")]
 
+mod console;
 mod device;
 mod experiment;
 mod instance;

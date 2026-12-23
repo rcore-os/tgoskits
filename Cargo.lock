@@ -5770,9 +5770,9 @@ dependencies = [
 
 [[package]]
 name = "ostool"
-version = "0.33.1"
+version = "0.33.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a86ccc4470978257dc5113122003628667564f0a1971646a631cc9127cb259f5"
+checksum = "47229b6a3025f6b8e31c00aaca0d3a76614eb1d622050e43c3100f36399a1ad1"
 dependencies = [
  "anyhow",
  "async-trait",
