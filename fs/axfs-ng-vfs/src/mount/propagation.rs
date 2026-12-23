@@ -279,7 +279,7 @@ impl Mountpoint {
 
     /// Returns the upstream peer group for mountinfo under topology exclusion.
     pub fn first_master_peer_group_id(&self) -> Option<u64> {
-        let mut topology = TopologyUpdate::publication(self.domain());
+        let mut topology = TopologyUpdate::new(self.domain());
         let master = self.master_locked(&mut topology)?;
         let group = master.peer_group_id();
         (group != 0).then_some(group)
