@@ -133,6 +133,7 @@ impl<T: ?Sized> LockdepMutexExt<T> for Mutex<T> {
 
 impl MutexBackend {
     /// Creates an unlocked PI mutex.
+    #[track_caller]
     pub const fn new() -> Self {
         Self {
             rt_lock: false,
@@ -143,6 +144,7 @@ impl MutexBackend {
         }
     }
 
+    #[track_caller]
     pub(crate) const fn new_rt_lock() -> Self {
         let mut lock = Self::new();
         lock.rt_lock = true;
