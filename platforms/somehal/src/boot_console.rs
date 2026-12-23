@@ -251,6 +251,7 @@ mod tests {
 
     #[test]
     fn bootargs_console_spec_suppresses_firmware_fallback() {
+        assert!(device_id_from_bootargs_with(Some("console=ttyS0"), |_| None, |_| None, |_| None).is_ok());
         assert_eq!(
             device_id_from_bootargs(Some("root=/dev/vda")),
             Err(ConsoleDeviceIdError::NotSpecified)
