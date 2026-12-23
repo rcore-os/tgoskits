@@ -566,6 +566,9 @@ impl EpollInterest {
     /// still exists. A lease bound to an exited thread can never wake any
     /// waiter, so a legal epoll waiter may replace it even while armed.
     fn registration_owner_thread_is_live(&self) -> bool {
+        if self.signalfd_registration_owner.is_none() {
+            return true;
+        }
         match *self.registration_thread.lock_irqsave() {
             Some(thread) => matches!(thread.upgrade(), Ok(Some(_))),
             // No task-bound lease exists.
@@ -1337,8 +1340,17 @@ impl EpollInner {
             // is an additional case where doing so would steal the parent's
             // registration. Wake the original waiter and let it refresh exactly
             // once in context.
+            //
+            // An edge-triggered signalfd interest still publishes a verification
+            // candidate through the same reserved ready queue and records the
+            // owner recheck request. The owner context revalidates the candidate
+            // and restores the consumed registration, while a foreign context
+            // preserves it. Queue membership merging keeps one edge from being
+            // published twice.
             if interest.requires_owner_repoll() {
-                usize::from(interest.request_owner_repoll())
+                let repoll = interest.request_owner_repoll();
+                let queued = self.try_enqueue_ready(interest) != ReadyEnqueue::AlreadyQueued;
+                usize::from(repoll || queued)
             } else if self.try_enqueue_ready(interest) != ReadyEnqueue::AlreadyQueued {
                 1
             } else {
