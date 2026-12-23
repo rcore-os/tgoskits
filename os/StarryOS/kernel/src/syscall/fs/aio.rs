@@ -463,15 +463,12 @@ fn read_user_region(aspace: &MmPin, start: VirtAddr, len: usize) -> StarryResult
     Ok(data)
 }
 
-// Build a one-segment user buffer descriptor.
-fn user_buffer_from_linear(
-    aspace: &MmPin,
-    ptr: u64,
-    len: usize,
-    flags: MappingFlags,
-) -> StarryResult<UserBuffer> {
+// Build a destination descriptor without touching the mapping: Linux
+// io_submit neither faults in nor validates the read destination at submit
+// (probe A2: a fully PROT_NONE target still submits and completes with
+// -EFAULT), so the completion-time copy owns the whole fault contract.
+fn user_buffer_lazy(ptr: u64, len: usize) -> StarryResult<UserBuffer> {
     let start = VirtAddr::from(usize::try_from(ptr).map_err(|_| StarryError::BadAddress)?);
-    prepare_user_region(aspace, start, len, flags)?;
     Ok(UserBuffer {
         segments: if len == 0 {
             Vec::new()
@@ -506,6 +503,24 @@ fn read_iov(
         }
     }
     Ok(segments)
+}
+
+// Multi-segment destination variant of [`user_buffer_lazy`]: the iovec array
+// itself is imported at submit time, but its segments stay unfaulted.
+fn user_buffer_from_iov_lazy(
+    current: &crate::task::UserTaskRef,
+    iov: *const IoVec,
+    iovcnt: usize,
+) -> crate::StarryResult<UserBuffer> {
+    let segments = read_iov(current, iov, iovcnt)?;
+    let mut total = 0usize;
+    for segment in &segments {
+        total = total
+            .checked_add(segment.len)
+            .filter(|len| *len <= isize::MAX as usize)
+            .ok_or(StarryError::InvalidInput)?;
+    }
+    Ok(UserBuffer { segments, len: total })
 }
 
 // Build a multi-segment user buffer from an iovec array.
@@ -551,16 +566,7 @@ fn read_user_segments(aspace: &MmPin, buf: &UserBuffer) -> StarryResult<Vec<u8>>
 // BadAddress and advances nothing, matching Linux record readers. Stream
 // paths that must commit a delivered prefix call the same cursor with the
 // prefix policy when their session lands (TTY take/commit in #3284).
-fn write_user_segments(aspace: &MmPin, buf: &UserBuffer, data: &[u8]) -> StarryResult<()> {
-    write_user_segments_impl(aspace, buf, data, false).map(|_| ())
-}
-
-fn write_user_segments_impl(
-    aspace: &MmPin,
-    buf: &UserBuffer,
-    data: &[u8],
-    partial: bool,
-) -> StarryResult<usize> {
+fn write_user_segments(aspace: &MmPin, buf: &UserBuffer, data: &[u8]) -> StarryResult<usize> {
     use crate::mm::aspace_target::AspaceCopyTarget;
     use crate::mm::copy_cursor::{CopyCursor, CopySegment};
 
@@ -579,11 +585,7 @@ fn write_user_segments_impl(
             access: MappingFlags::WRITE,
         },
     );
-    if partial {
-        cursor.write_partial(data).map_err(StarryError::from)
-    } else {
-        cursor.write_all(data).map_err(StarryError::from)
-    }
+    cursor.write_partial(data).map_err(StarryError::from)
 }
 
 // Resolve an fd that can be used by asynchronous writes.
@@ -675,12 +677,7 @@ fn prepare_request(
             AioOperation::Read {
                 file: read_file_from_fd(fd)?,
                 offset: u64_to_offset(cb.offset)?,
-                dst: user_buffer_from_linear(
-                    &context.aspace,
-                    cb.buf,
-                    u64_to_usize(cb.nbytes)?,
-                    MappingFlags::WRITE,
-                )?,
+                dst: user_buffer_lazy(cb.buf, u64_to_usize(cb.nbytes)?)?,
             }
         }
         IOCB_CMD_PWRITE => {
@@ -723,12 +720,10 @@ fn prepare_request(
             AioOperation::Read {
                 file: read_file_from_fd(fd)?,
                 offset: u64_to_offset(cb.offset)?,
-                dst: user_buffer_from_iov(
+                dst: user_buffer_from_iov_lazy(
                     current,
-                    &context.aspace,
                     cb.buf as *const IoVec,
                     u64_to_usize(cb.nbytes)?,
-                    MappingFlags::WRITE,
                 )?,
             }
         }
@@ -780,8 +775,12 @@ fn execute_read(
 ) -> StarryResult<isize> {
     let mut data = vec![0; dst.len];
     let read = file.inner().read_at(&mut data[..], offset)?;
-    write_user_segments(&context.aspace, dst, &data[..read])?;
-    Ok(read as isize)
+    // Linux fs/aio.c aio_read reports what read_iter delivered: a torn
+    // destination short-counts with the delivered prefix (probe A1: res=4),
+    // and only zero delivery reports -EFAULT (probe A2). write_partial is
+    // exactly that contract (review 6460686366 row io_submit).
+    let delivered = write_user_segments(&context.aspace, dst, &data[..read])?;
+    Ok(delivered as isize)
 }
 
 // Execute a positioned write to a regular file or memfd.
