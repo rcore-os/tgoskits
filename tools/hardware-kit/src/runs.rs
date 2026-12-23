@@ -109,9 +109,19 @@ pub fn repeat(ws: &Workspace, id: &str) -> Result<Value> {
     );
     load(directory(ws, id)?.join("request.json"))
 }
-pub fn launch(ws: &Workspace, args: &[String], request: &Value) -> Result<Value> {
+pub fn launch(
+    ws: &Workspace,
+    args: &[String],
+    request: &Value,
+    consoles: Option<&crate::console::Consoles>,
+) -> Result<Value> {
     let id = Uuid::new_v4().to_string();
-    let mut child = xtask(ws)?
+    let mut command = xtask(ws)?;
+    command.env_remove("AXBUILD_QEMU_SOCKET");
+    let done = consoles
+        .map(|hub| hub.prepare(id.clone(), &mut command))
+        .transpose()?;
+    let mut child = command
         .args(args)
         .env("TG_RUN_SOURCE", "gui")
         .env("TG_RUN_ID", &id)
@@ -123,6 +133,7 @@ pub fn launch(ws: &Workspace, args: &[String], request: &Value) -> Result<Value>
         .spawn()?;
     std::thread::spawn(move || {
         let _ = child.wait();
+        drop(done);
     });
     // Only replay typed selections. Re-check the catalog and endpoint at each launch.
     let mut selected = json!({});

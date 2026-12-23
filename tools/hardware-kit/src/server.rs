@@ -36,6 +36,7 @@ pub(crate) struct App {
     branch: String,
     mapped: bool,
     actors: Mutex<HashMap<String, Actor>>,
+    consoles: crate::console::Consoles,
     pub devices: Devices,
 }
 type Shared = Arc<App>;
@@ -72,10 +73,25 @@ async fn guard(State(app): State<Shared>, mut req: Request, next: Next) -> Resul
         return Err(Code::CONFLICT);
     }
     if req.uri().path().starts_with("/api/") && req.uri().path() != "/api/pair" {
-        let key = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|h| h.to_str().ok())
-            .ok_or(Code::UNAUTHORIZED)?;
+        let protocol;
+        let key = if req.uri().path().starts_with("/api/console/") {
+            if origin.is_none() {
+                return Err(Code::FORBIDDEN);
+            }
+            let (_, key) = headers
+                .get(header::SEC_WEBSOCKET_PROTOCOL)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split_once(','))
+                .filter(|(protocol, _)| *protocol == "console.v1")
+                .ok_or(Code::UNAUTHORIZED)?;
+            protocol = format!("Bearer {}", key.trim());
+            &protocol[..]
+        } else {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|h| h.to_str().ok())
+                .ok_or(Code::UNAUTHORIZED)?
+        };
         let actor = app
             .actors
             .lock()
@@ -247,6 +263,7 @@ pub(crate) fn router(ws: Workspace, instance: &Instance) -> Result<Router> {
         branch: String::from_utf8(branch.stdout)?.trim().to_owned(),
         mapped: instance.mapped,
         actors: Mutex::default(),
+        consoles: Default::default(),
         devices: Devices::new(ws.id)?,
         ws,
     });
@@ -256,6 +273,7 @@ pub(crate) fn router(ws: Workspace, instance: &Instance) -> Result<Router> {
             post(workbench).layer(DefaultBodyLimit::max(1024 * 1024)),
         )
         .route("/api/pair", post(pair))
+        .route("/api/console/{id}", get(console))
         .route("/api/state", get(state))
         .route("/api/events", get(events))
         .route("/api/evidence/{id}", get(evidence))
@@ -272,14 +290,42 @@ pub(crate) fn router(ws: Workspace, instance: &Instance) -> Result<Router> {
         .with_state(app))
 }
 
+async fn console(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Extension(actor): Extension<Actor>,
+    ws: axum::extract::WebSocketUpgrade,
+) -> Result<Response, Code> {
+    let sender = app.consoles.sender(&id).await.ok_or(Code::NOT_FOUND)?;
+    Ok(ws
+        .protocols(["console.v1"])
+        .max_message_size(256 * 1024)
+        .on_upgrade(move |socket| async move {
+            let lifetime = Duration::from_secs_f64((actor.expires - now()).max(0.0));
+            let client = crate::console::Client {
+                socket,
+                expires: tokio::time::Instant::now() + lifetime,
+            };
+            let _ = sender.try_send(client);
+        }))
+}
+
 async fn workbench(State(app): State<Shared>, body: String) -> Result<Json<Value>, Code> {
-    blocking(move || {
+    let consoles = app.consoles.clone();
+    let mut response = blocking(move || {
         let result = serde_json::from_str(&body)
             .map_err(anyhow::Error::from)
-            .and_then(|request| crate::experiment::request(&app.ws, request));
+            .and_then(|request| crate::experiment::request(&app.ws, &app.consoles, request));
         Ok(Json(
             result.unwrap_or_else(|e| json!({"error":format!("{e:#}")})),
         ))
     })
-    .await
+    .await?;
+    if let Some(id) = response.0["id"].as_str()
+        && response.0.get("log").is_some()
+        && consoles.sender(id).await.is_some()
+    {
+        response.0["console"] = json!(true);
+    }
+    Ok(response)
 }

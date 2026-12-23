@@ -1,7 +1,7 @@
 //! Observe repository executions even when the dashboard is offline.
 use std::{
     env, fs,
-    io::Write,
+    io::{IsTerminal, Write},
     os::unix::fs::DirBuilderExt,
     path::Path,
     process::Stdio,
@@ -86,6 +86,10 @@ pub async fn execute(root: &Path, args: &[String]) -> Result<i32> {
         command.env("OSTOOL_SERVICE_DIR", dir.join("service"));
     }
     let gui = env::var("TG_RUN_SOURCE").as_deref() == Ok("gui");
+    command.env_remove("AXBUILD_QEMU_KEYBOARD");
+    if !gui && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        command.env("AXBUILD_QEMU_KEYBOARD", "1");
+    }
     if gui {
         command.process_group(0);
     }
