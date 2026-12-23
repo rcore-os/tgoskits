@@ -10,7 +10,7 @@ target_include_directories(
     sigkill-sysv-msg-race
     PRIVATE
     src
-    ${AXBUILD_HOST_ASSETS}/include
+    "${AXBUILD_HOST_ASSETS}/include"
 )
 target_compile_options(sigkill-sysv-msg-race PRIVATE -Wall -Wextra -Werror)
 

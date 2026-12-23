@@ -49,7 +49,7 @@ impl Drop for TempEnvVar {
     }
 }
 
-pub(super) fn fake_config() -> CaseAssetConfig {
+pub(in crate::execution) fn fake_config() -> CaseAssetConfig {
     CaseAssetConfig {
         grouped_execution: GroupedCaseExecution::GuestInit(Box::new(GroupedCaseRunnerConfig {
             runner_name: "suite-run-case-tests".to_string(),
@@ -76,7 +76,7 @@ pub(super) fn fake_config() -> CaseAssetConfig {
     }
 }
 
-pub(super) fn fake_case(root: &Path, name: &str) -> TestQemuCase {
+pub(in crate::execution) fn fake_case(root: &Path, name: &str) -> TestQemuCase {
     let case_dir = root.join("test-suite/example/default").join(name);
     fs::create_dir_all(&case_dir).unwrap();
     TestQemuCase {

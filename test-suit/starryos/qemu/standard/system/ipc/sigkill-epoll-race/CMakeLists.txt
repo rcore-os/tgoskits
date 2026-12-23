@@ -10,7 +10,7 @@ target_include_directories(
     sigkill-epoll-race
     PRIVATE
     src
-    ${AXBUILD_HOST_ASSETS}/include
+    "${AXBUILD_HOST_ASSETS}/include"
 )
 target_compile_options(sigkill-epoll-race PRIVATE -Wall -Wextra -Werror)
 

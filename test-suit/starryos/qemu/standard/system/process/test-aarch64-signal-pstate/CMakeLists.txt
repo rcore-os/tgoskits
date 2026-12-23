@@ -13,6 +13,6 @@ starry_arch_filtered_executable(
     src/main.c
 )
 target_include_directories(test-aarch64-signal-pstate PRIVATE
-    ${AXBUILD_HOST_ASSETS}/include)
+    "${AXBUILD_HOST_ASSETS}/include")
 target_compile_options(test-aarch64-signal-pstate PRIVATE -Wall -Wextra -Werror)
 install(TARGETS test-aarch64-signal-pstate RUNTIME DESTINATION usr/bin/starry-test-suit)

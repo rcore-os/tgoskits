@@ -21,7 +21,7 @@ target_include_directories(
     test-aarch64-signal-fpsimd
     PRIVATE
         src
-        ${AXBUILD_HOST_ASSETS}/include
+        "${AXBUILD_HOST_ASSETS}/include"
 )
 target_compile_options(test-aarch64-signal-fpsimd PRIVATE -Wall -Wextra -Werror)
 
