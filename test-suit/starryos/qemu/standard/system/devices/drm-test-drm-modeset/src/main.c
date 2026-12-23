@@ -494,6 +494,31 @@ static int vblank_wait_child(int fd, uint32_t crtc_id, int ready_fd)
     REQUIRE(result == 0, msg); \
 } while (0)
 
+/* GET_SEQUENCE returns the last published edge, which can predate the
+ * ioctl under load. Bracket an actual refresh with CLOCK_MONOTONIC. A
+ * callback already in flight may still publish an older edge first. */
+static int sample_sequence(int fd, struct drm_crtc_get_sequence *seq,
+                           uint64_t *lo_ns, uint64_t *hi_ns)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return -1;
+    *lo_ns = (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec;
+    do {
+        union drm_wait_vblank next = {0};
+        next.req.type = _DRM_VBLANK_RELATIVE;
+        next.req.sequence = 1;
+        if (syscall(SYS_ioctl, fd, DRM_IOCTL_WAIT_VBLANK, &next) != 0 ||
+            ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, seq) != 0 ||
+            clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+            return -1;
+        *hi_ns = (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec;
+        if (seq->sequence_ns >= 0 && (uint64_t)seq->sequence_ns >= *lo_ns)
+            return (uint64_t)seq->sequence_ns <= *hi_ns ? 0 : -1;
+    } while (*hi_ns - *lo_ns < 1000000000ULL);
+    return -1;
+}
+
 static int close_owned(int *fd)
 {
     int owned = *fd;
@@ -859,12 +884,10 @@ int main(void)
     CHECK(wv2.reply.sequence >= seq1, "vblank seq >= flip seq");
 
     /* --- CRTC_GET_SEQUENCE：active 报告 + 序列号推进率 --- */
-    struct timespec t1_lo = {0}, t1_hi = {0};
+    uint64_t t1_lo_ns, t1_hi_ns, t2_lo_ns, t2_hi_ns;
     struct drm_crtc_get_sequence gseq1 = { .crtc_id = crtc_ids[0] };
-    clock_gettime(CLOCK_MONOTONIC, &t1_lo);
-    CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &gseq1), 0,
-              "CRTC_GET_SEQUENCE works");
-    clock_gettime(CLOCK_MONOTONIC, &t1_hi);
+    REQUIRE_ZERO(sample_sequence(fd, &gseq1, &t1_lo_ns, &t1_hi_ns),
+                 "CRTC_GET_SEQUENCE works");
     CHECK(gseq1.active == 1, "GET_SEQUENCE active == 1 after SETCRTC");
     CHECK(gseq1.sequence_ns > 0, "GET_SEQUENCE timestamp positive");
     CHECK(gseq1.sequence >= seq1, "GET_SEQUENCE sequence >= flip seq");
@@ -880,23 +903,50 @@ int main(void)
     CHECK(expected_edge_ns >= flip_edge_ns && expected_edge_ns - flip_edge_ns < 1000,
           "flip timestamp identifies its sequence's vblank edge");
 
-    usleep(120000); /* 至少推进多个 vblank 周期，按实测单调时钟校验速率 */
-    struct timespec t2_lo = {0}, t2_hi = {0};
+    /* Wait for frame progress, then check the rate against an independent clock.
+     * The poll timeout only bounds a stalled display. */
+    const uint64_t frames = 8;
+    struct drm_crtc_queue_sequence qseq = {
+        .crtc_id = crtc_ids[0],
+        .flags = DRM_CRTC_SEQUENCE_RELATIVE,
+        .sequence = frames,
+        .user_data = 0xfeedfacefeedfaceULL,
+    };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &qseq),
+                 "QUEUE_SEQUENCE accepts relative target");
+    CHECK(qseq.sequence >= gseq1.sequence + frames,
+          "relative QUEUE_SEQUENCE returns an absolute target");
+    struct pollfd qpfd = { .fd = fd, .events = POLLIN };
+    pr = poll(&qpfd, 1, 1000);
+    REQUIRE(pr == 1 && (qpfd.revents & POLLIN), "poll wakes for queued sequence event");
+    struct drm_event_crtc_sequence seq_ev = {0};
+    n = read(fd, &seq_ev, sizeof(seq_ev));
+    REQUIRE(n == (ssize_t)sizeof(seq_ev), "read returns drm_event_crtc_sequence");
+    CHECK(seq_ev.base.type == DRM_EVENT_CRTC_SEQUENCE,
+          "event type == CRTC_SEQUENCE");
+    CHECK(seq_ev.base.length == sizeof(seq_ev),
+          "crtc_sequence event length == sizeof(struct)");
+    CHECK((uint64_t)seq_ev.user_data == 0xfeedfacefeedfaceULL,
+          "sequence event user_data round-trips");
+    CHECK(seq_ev.sequence >= qseq.sequence,
+          "sequence event fired at or after target");
+
     struct drm_crtc_get_sequence gseq2 = { .crtc_id = crtc_ids[0] };
-    clock_gettime(CLOCK_MONOTONIC, &t2_lo);
-    CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &gseq2), 0,
-              "CRTC_GET_SEQUENCE second query");
-    clock_gettime(CLOCK_MONOTONIC, &t2_hi);
+    REQUIRE_ZERO(sample_sequence(fd, &gseq2, &t2_lo_ns, &t2_hi_ns),
+                 "CRTC_GET_SEQUENCE second query");
+    CHECK(seq_ev.tv_ns >= gseq1.sequence_ns && seq_ev.tv_ns <= gseq2.sequence_ns,
+          "sequence event timestamp monotonic");
+    REQUIRE(gseq2.sequence >= seq_ev.sequence && gseq2.sequence >= gseq1.sequence,
+            "GET_SEQUENCE covers the delivered event");
     uint64_t seq_delta = gseq2.sequence - gseq1.sequence;
-    uint64_t t1_lo_ns = (uint64_t)t1_lo.tv_sec * 1000000000ULL + (uint64_t)t1_lo.tv_nsec;
-    uint64_t t1_hi_ns = (uint64_t)t1_hi.tv_sec * 1000000000ULL + (uint64_t)t1_hi.tv_nsec;
-    uint64_t t2_lo_ns = (uint64_t)t2_lo.tv_sec * 1000000000ULL + (uint64_t)t2_lo.tv_nsec;
-    uint64_t t2_hi_ns = (uint64_t)t2_hi.tv_sec * 1000000000ULL + (uint64_t)t2_hi.tv_nsec;
     uint64_t min_elapsed_ns = t2_lo_ns > t1_hi_ns ? t2_lo_ns - t1_hi_ns : 0;
     uint64_t max_elapsed_ns = t2_hi_ns > t1_lo_ns ? t2_hi_ns - t1_lo_ns : 0;
     uint64_t min_expected = min_elapsed_ns / period_ns;
     uint64_t max_expected = max_elapsed_ns / period_ns;
-    CHECK(seq_delta >= 2 &&
+    printf("  INFO | measured frames=%llu expected=%llu..%llu period_ns=%llu\n",
+           (unsigned long long)seq_delta, (unsigned long long)min_expected,
+           (unsigned long long)max_expected, (unsigned long long)period_ns);
+    CHECK(seq_delta >= frames &&
               seq_delta + 2 >= min_expected &&
               seq_delta <= max_expected + 2,
           "sequence advances at the advertised mode rate for measured elapsed time");
@@ -913,33 +963,6 @@ int main(void)
     struct drm_crtc_get_sequence gseq_bad = { .crtc_id = 0xdeadbeef };
     CHECK_ERR(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &gseq_bad), ENOENT,
               "GET_SEQUENCE rejects unknown crtc");
-
-    /* --- CRTC_QUEUE_SEQUENCE：相对目标两个周期后投递事件 --- */
-    struct drm_crtc_queue_sequence qseq = {
-        .crtc_id = crtc_ids[0],
-        .flags = DRM_CRTC_SEQUENCE_RELATIVE,
-        .sequence = 2,
-        .user_data = 0xfeedfacefeedfaceULL,
-    };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &qseq), 0,
-              "QUEUE_SEQUENCE accepts relative target");
-    CHECK(qseq.sequence >= gseq2.sequence + 2,
-          "relative QUEUE_SEQUENCE returns an absolute target");
-    struct pollfd qpfd = { .fd = fd, .events = POLLIN };
-    pr = poll(&qpfd, 1, 1000);
-    CHECK(pr == 1, "poll wakes for queued sequence event");
-    struct drm_event_crtc_sequence seq_ev = {0};
-    n = read(fd, &seq_ev, sizeof(seq_ev));
-    CHECK(n == (ssize_t)sizeof(seq_ev), "read returns drm_event_crtc_sequence");
-    CHECK(seq_ev.base.type == DRM_EVENT_CRTC_SEQUENCE,
-          "event type == CRTC_SEQUENCE");
-    CHECK(seq_ev.base.length == sizeof(seq_ev),
-          "crtc_sequence event length == sizeof(struct)");
-    CHECK((uint64_t)seq_ev.user_data == 0xfeedfacefeedfaceULL,
-          "sequence event user_data round-trips");
-    CHECK(seq_ev.sequence >= qseq.sequence,
-          "sequence event fired at or after target");
-    CHECK(seq_ev.tv_ns >= gseq2.sequence_ns, "sequence event timestamp monotonic");
 
     render_seq = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
     REQUIRE(render_seq >= 0, "open render node for sequence permissions");
