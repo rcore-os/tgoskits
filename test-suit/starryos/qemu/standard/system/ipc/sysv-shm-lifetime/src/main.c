@@ -1,5 +1,6 @@
 #include "test_framework.h"
 
+#include <sched.h>
 #include <sys/shm.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -25,6 +26,36 @@ static void check_status(int id, unsigned long count, int removed)
         CHECK(!!(status.shm_perm.mode & SHM_DEST) == removed,
               "SHM_DEST reflects deferred removal");
     }
+}
+
+static void check_namespace_switch(void)
+{
+    long rc = syscall(SYS_unshare, CLONE_NEWIPC);
+    CHECK(rc == 0, "create an isolated IPC namespace");
+    if (rc != 0)
+        return;
+
+    long id = syscall(SYS_shmget, IPC_PRIVATE, 8192, 0600);
+    CHECK(id >= 0, "create a private two-page segment");
+    if (id < 0)
+        return;
+    long address = syscall(SYS_shmat, id, NULL, 0);
+    CHECK(address != -1, "attach before switching namespaces");
+    CHECK_CLEANUP(syscall(SYS_shmctl, id, IPC_RMID, NULL) == 0, "mark private segment");
+    if (address == -1)
+        return;
+
+    struct shm_info usage = {0};
+    struct shmid_ds status;
+    CHECK_RET(syscall(SYS_shmctl, 0, SHM_INFO, &usage), 0, "one segment at index zero");
+    CHECK(usage.used_ids == 1 && usage.shm_tot == 2, "pending segment still counts");
+    CHECK_RET(syscall(SYS_shmctl, 0, SHM_STAT, &status), id, "resolve live segment by index");
+    CHECK_RET(syscall(SYS_unshare, CLONE_NEWIPC), 0, "switch IPC namespace");
+    CHECK_RET(syscall(SYS_shmctl, 0, SHM_INFO, &usage), 0, "empty namespace returns zero");
+    CHECK(usage.used_ids == 0 && usage.shm_tot == 0, "old segment is outside the new namespace");
+    CHECK_ERR(syscall(SYS_shmctl, id, IPC_STAT, &status), EINVAL, "old ID is not visible");
+    CHECK_CLEANUP(syscall(SYS_shmdt, address) == 0, "detach old mapping by address");
+    CHECK_ERR(syscall(SYS_shmdt, address), EINVAL, "mapping is already detached");
 }
 
 int main(void)
@@ -94,5 +125,6 @@ int main(void)
         CHECK_CLEANUP(syscall(SYS_shmctl, replacement, IPC_RMID, NULL) == 0,
                       "remove the replacement");
     }
+    check_namespace_switch();
     TEST_DONE();
 }
