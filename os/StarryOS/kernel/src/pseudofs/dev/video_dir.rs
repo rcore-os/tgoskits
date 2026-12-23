@@ -8,7 +8,10 @@ use axfs_ng_vfs::{DeviceId, DirEntry, Reference, SpecialNodeKind, VfsError, VfsR
 use super::{uvc_camera, video};
 use crate::{
     device::DeviceNode,
-    pseudofs::{SimpleFs, usbfs::UsbDeviceSnapshotInfo},
+    pseudofs::{
+        SimpleFs,
+        usbfs::{UsbDeviceSnapshotInfo, usb_snapshot_is_current},
+    },
 };
 
 struct CameraSlot {
@@ -48,10 +51,11 @@ impl UvcVideoDir {
             }
         }
         for snapshot in snapshots {
-            if slots
-                .iter()
-                .flatten()
-                .any(|slot| same_camera(&snapshot, &slot.snapshot))
+            if !usb_snapshot_is_current(&snapshot)
+                || slots
+                    .iter()
+                    .flatten()
+                    .any(|slot| same_camera(&snapshot, &slot.snapshot))
             {
                 continue;
             }

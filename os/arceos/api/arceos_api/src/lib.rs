@@ -93,14 +93,17 @@ pub mod task {
     define_api_type! {
         pub type AxTaskHandle;
         pub type AxWaitQueueHandle;
+        pub type RtPriority;
+        pub type SchedulePolicy;
         pub type AxCpuMask;
         pub type MutexBackend;
     }
 
     define_api! {
-        /// Current task is going to sleep, it will be woken up at the given monotonic deadline.
+        /// Sleeps to a finite monotonic deadline. Returns whether the first
+        /// sample was strictly earlier. Out-of-range values return InvalidInput.
         #[track_caller]
-        pub fn ax_sleep_until(deadline: crate::time::AxTimeValue);
+        pub fn ax_sleep_until(deadline: crate::time::AxTimeValue) -> crate::ApiResult<bool>;
 
         /// Current task gives up the CPU time voluntarily, and switches to another
         /// ready task.
@@ -121,12 +124,29 @@ pub mod task {
             name: alloc::string::String,
             stack_size: usize
         ) -> AxTaskHandle;
+        /// Sets policy and optional affinity before the new task can run.
+        ///
+        /// Rejects kernel-stop, empty or out-of-topology masks, and invalid
+        /// policy parameters. Admission or creation errors leave no runnable task.
+        pub fn ax_spawn_with_policy(
+            f: impl FnOnce() + Send + 'static,
+            name: alloc::string::String,
+            stack_size: usize,
+            policy: SchedulePolicy,
+            affinity: Option<AxCpuMask>,
+        ) -> crate::ApiResult<AxTaskHandle>;
         /// Waits for the given task to exit, and returns its exit code (the
         /// argument of [`ax_exit`]).
         #[track_caller]
         pub fn ax_wait_for_exit(task: AxTaskHandle) -> i32;
         /// Sets the priority of the current task.
         pub fn ax_set_current_priority(prio: isize) -> crate::ApiResult;
+        /// Sets the scheduling policy and parameters of the current task.
+        ///
+        /// Must be called in task context. The internal kernel-stop policy is
+        /// rejected and validation or admission errors from the scheduler are
+        /// returned to the caller.
+        pub fn ax_set_current_policy(policy: SchedulePolicy) -> crate::ApiResult;
         /// Sets the cpu affinity of the current task.
         #[track_caller]
         pub fn ax_set_current_affinity(cpumask: AxCpuMask) -> crate::ApiResult;

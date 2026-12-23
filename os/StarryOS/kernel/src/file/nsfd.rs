@@ -1,4 +1,4 @@
-use alloc::{borrow::Cow, sync::Arc};
+use alloc::{borrow::Cow, format, sync::Arc};
 
 use axfs_ng_vfs::MountNamespace;
 use axpoll::{IoEvents, Pollable};
@@ -7,7 +7,7 @@ use linux_raw_sys::general::{
     CLONE_NEWUTS,
 };
 
-use super::FileLike;
+use super::{FileLike, StatfsIdentity};
 use crate::{
     StarryResult,
     namespace::{CgroupNamespace, IpcNamespace, NetNamespace, UserNamespace, UtNamespace},
@@ -56,20 +56,25 @@ impl NsFd {
 }
 
 impl FileLike for NsFd {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(linux_raw_sys::general::NSFS_MAGIC))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(crate::StarryError::InvalidInput)
     }
 
     fn path(&self) -> Cow<'_, str> {
-        match self {
-            NsFd::Uts(_) => "anon_inode:[uts_ns]".into(),
-            NsFd::Ipc(_) => "anon_inode:[ipc_ns]".into(),
-            NsFd::Mnt(_) => "anon_inode:[mnt_ns]".into(),
-            NsFd::Pid(_) => "anon_inode:[pid_ns]".into(),
-            NsFd::Net(_) => "anon_inode:[net_ns]".into(),
-            NsFd::User(_) => "anon_inode:[user_ns]".into(),
-            NsFd::Cgroup(_) => "anon_inode:[cgroup_ns]".into(),
-        }
+        let kind = match self {
+            NsFd::Uts(_) => "uts",
+            NsFd::Ipc(_) => "ipc",
+            NsFd::Mnt(_) => "mnt",
+            NsFd::Pid(_) => "pid",
+            NsFd::Net(_) => "net",
+            NsFd::User(_) => "user",
+            NsFd::Cgroup(_) => "cgroup",
+        };
+        format!("{kind}:[{}]", self.inode()).into()
     }
 
     fn stat(&self) -> StarryResult<super::Kstat> {

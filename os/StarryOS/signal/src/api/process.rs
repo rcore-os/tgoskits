@@ -418,11 +418,24 @@ impl ProcessSignalManager {
     ) -> SignalResult<isize> {
         let new_action = if let Some(act) = act.nullable() {
             let act = unsafe { act.vm_read_uninit(vm)?.assume_init() }.into();
-            debug!("sys_rt_sigaction <= signo: {signo:?}, act: {act:?}");
             Some(act)
         } else {
             None
         };
+        self.apply_action(vm, signo, new_action, oldact)
+    }
+
+    /// Applies an already-copied action (if any) and writes the previous one.
+    pub fn apply_action<I: VmIo>(
+        &self,
+        vm: &mut I,
+        signo: Signo,
+        new_action: Option<SignalAction>,
+        oldact: *mut kernel_sigaction,
+    ) -> SignalResult<isize> {
+        if let Some(act) = new_action.as_ref() {
+            debug!("sys_rt_sigaction <= signo: {signo:?}, act: {act:?}");
+        }
 
         let old_action = {
             let actions_arc = self.actions();
@@ -584,6 +597,33 @@ mod tests {
             None
         );
         assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn shared_sigkill_is_not_thread_pending_until_fatal_broadcast() {
+        let actions = Arc::new(RawSpinLock::new(SignalActions::default()));
+        let process = Arc::new(ProcessSignalManager::new(actions, 0, Arc::default()));
+        let kill = SignalInfo::new_kernel(Signo::SIGKILL);
+
+        // With no target yet, the normal process send fills only the shared
+        // queue. A thread registered before the fatal decision sees both views.
+        let _ = process.send_signal(kill, false);
+        let thread =
+            ThreadSignalManager::new(1, Arc::clone(&process)).expect("register signal recipient");
+        assert!(
+            thread.pending().has(Signo::SIGKILL),
+            "missing shared SIGKILL"
+        );
+        assert!(
+            !thread.private_pending().has(Signo::SIGKILL),
+            "a shared pending bit is not a thread pending bit"
+        );
+
+        let _ = process.send_signal(kill, false);
+        assert!(
+            thread.private_pending().has(Signo::SIGKILL),
+            "fatal broadcast must publish private SIGKILL"
+        );
     }
 
     #[test]

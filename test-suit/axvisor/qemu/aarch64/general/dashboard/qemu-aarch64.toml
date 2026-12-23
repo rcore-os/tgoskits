@@ -25,14 +25,20 @@ fail_regex = [
     "(?i)permission denied",
     "(?m)^(?:echo|cat|rm): (?:can't (?:open|remove) |cannot remove |/tmp/axvisor-nvme-rw:)",
     "(?i)unhandled page fault",
-    "ivc publish failed",
-    "ivc subscribe failed",
+    "VM\\[\\d+\\] boot failed",
     "(?i)kernel panic",
 ]
 timeout = 600
 to_bin = true
 uefi = false
 
+
+# The probe starts/recreates only builtin VM 6. Its disk is read-only and
+# the typed commands only print to the console; there are no files to remove.
+[[case_cleanup_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete --force 6"
+success_regex = ["(?m)^(?:✓ VM\\[6\\] deleted completely|✗ VM\\[6\\] not found)\\s*$"]
 
 [host_http_probe]
 probe_script = "../../../common/web-ui/http_probe.py"
@@ -44,4 +50,3 @@ AXVISOR_HTTP_VM_ID = "6"
 
 [axbuild]
 id = "qemu/aarch64/general/dashboard"
-requires = ["../tests/reset-guests.toml"]

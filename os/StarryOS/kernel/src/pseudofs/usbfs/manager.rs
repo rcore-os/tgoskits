@@ -764,11 +764,6 @@ impl UsbFsManager {
             .collect()
     }
 
-    pub(super) fn device_snapshot(&self, bus_num: u8, device_num: u8) -> Option<UsbDeviceSnapshot> {
-        self.device_snapshot_with_generation(bus_num, device_num)
-            .map(|(snapshot, _)| snapshot)
-    }
-
     pub(super) fn device_snapshot_with_generation(
         &self,
         bus_num: u8,
@@ -784,6 +779,17 @@ impl UsbFsManager {
                     && record.snapshot.device_num == device_num)
                     .then(|| (record.snapshot.clone(), record.generation))
             })
+    }
+
+    #[cfg(feature = "uvc")]
+    pub(super) fn snapshot_is_current(&self, snapshot: &super::UsbDeviceSnapshotInfo) -> bool {
+        self.state.lock_irqsave().devices.values().any(|record| {
+            record.present
+                && record.generation == snapshot.generation
+                && record.snapshot.bus_num == snapshot.bus_num
+                && record.snapshot.device_num == snapshot.device_num
+                && record.snapshot.descriptor_blob == snapshot.descriptor_blob
+        })
     }
 
     pub(super) fn kernel_driver_name(

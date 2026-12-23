@@ -3,6 +3,12 @@ use core::{marker::PhantomData, num::NonZeroUsize, ops::Range, ptr::NonNull};
 
 use crate::{DeviceDma, DmaDirection, DmaError, DmaMapHandle, DmaPod};
 
+/// RAII streaming DMA mapping of a caller-owned buffer.
+///
+/// The mapping retains exclusive borrow ownership of the buffer until it is
+/// explicitly unmapped with [`Self::try_unmap`] or dropped. Dropping attempts
+/// to unmap; failures are logged because the backend must quarantine any pages
+/// still reachable by the device.
 pub struct StreamingMap<'a, T: DmaPod> {
     handle: Option<DmaMapHandle>,
     device: DeviceDma,
@@ -54,10 +60,14 @@ impl<'a, T: DmaPod> StreamingMap<'a, T> {
             .expect("live streaming mapping must retain its handle")
     }
 
+    /// Returns the device-visible base address of the mapping.
     pub fn dma_addr(&self) -> crate::DmaAddr {
         self.handle().dma_addr()
     }
 
+    /// Returns the number of `T` elements in the mapping.
+    ///
+    /// Zero-sized element types produce an empty mapping.
     pub fn len(&self) -> usize {
         if core::mem::size_of::<T>() == 0 {
             0
@@ -66,14 +76,17 @@ impl<'a, T: DmaPod> StreamingMap<'a, T> {
         }
     }
 
+    /// Returns `true` when the mapping contains no elements.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Returns the mapped size in bytes.
     pub fn bytes_len(&self) -> usize {
         self.handle().size()
     }
 
+    /// Copies and returns the element at `index`, or `None` when out of bounds.
     pub fn read_cpu(&self, index: usize) -> Option<T> {
         if index >= self.len() {
             return None;
@@ -81,6 +94,11 @@ impl<'a, T: DmaPod> StreamingMap<'a, T> {
         Some(unsafe { self.handle().as_ptr().cast::<T>().add(index).read() })
     }
 
+    /// Replaces the element at `index` from the CPU.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `index` is out of bounds.
     pub fn set_cpu(&mut self, index: usize, value: T) {
         assert!(
             index < self.len(),
@@ -93,6 +111,12 @@ impl<'a, T: DmaPod> StreamingMap<'a, T> {
         }
     }
 
+    /// Copies `src` into the leading elements of the mapped buffer without
+    /// preparing them for the device.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `src` is larger than the mapped buffer.
     pub fn copy_from_slice_cpu(&mut self, src: &[T]) {
         assert!(
             core::mem::size_of_val(src) <= self.handle().size(),
@@ -107,6 +131,11 @@ impl<'a, T: DmaPod> StreamingMap<'a, T> {
         }
     }
 
+    /// Grants mutable CPU access to the first `len` elements.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `len` exceeds the mapped element count.
     pub fn write_with_cpu<R>(&mut self, len: usize, f: impl FnOnce(&mut [T]) -> R) -> R {
         assert!(len <= self.len(), "range out of bounds");
         let data = unsafe {
@@ -115,6 +144,11 @@ impl<'a, T: DmaPod> StreamingMap<'a, T> {
         f(data)
     }
 
+    /// Grants shared CPU access to the first `len` elements.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `len` exceeds the mapped element count.
     pub fn read_with_cpu<R>(&self, len: usize, f: impl FnOnce(&[T]) -> R) -> R {
         assert!(len <= self.len(), "range out of bounds");
         let data = unsafe {
@@ -123,6 +157,7 @@ impl<'a, T: DmaPod> StreamingMap<'a, T> {
         f(data)
     }
 
+    /// Copies all mapped elements into a new CPU-owned `Vec`.
     pub fn to_vec_cpu(&self) -> Vec<T> {
         let mut vec: Vec<T> = Vec::with_capacity(self.len());
         unsafe {
@@ -134,29 +169,56 @@ impl<'a, T: DmaPod> StreamingMap<'a, T> {
         vec
     }
 
+    /// Prepares the byte `range` of the mapping for device access.
+    ///
+    /// The range is expressed in bytes and must lie within `bytes_len()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the range is reversed or exceeds the mapped buffer.
     pub fn prepare_for_device(&self, range: Range<usize>) {
         self.check_range(&range);
         self.device
             .sync_map_for_device(self.handle(), range.start, range.len(), self.direction);
     }
 
+    /// Completes the byte `range` of the mapping for CPU access.
+    ///
+    /// The range is expressed in bytes and must lie within `bytes_len()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the range is reversed or exceeds the mapped buffer.
     pub fn complete_for_cpu(&self, range: Range<usize>) {
         self.check_range(&range);
         self.device
             .sync_map_for_cpu(self.handle(), range.start, range.len(), self.direction);
     }
 
+    /// Updates the first `len` elements from the CPU and prepares those bytes
+    /// for device access.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `len` exceeds the mapped element count.
     pub fn write_for_device<R>(&mut self, len: usize, f: impl FnOnce(&mut [T]) -> R) -> R {
         let ret = self.write_with_cpu(len, f);
         self.prepare_for_device(0..len * core::mem::size_of::<T>());
         ret
     }
 
+    /// Completes the first `len` elements for CPU access before invoking `f`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `len` exceeds the mapped element count.
     pub fn read_from_device<R>(&self, len: usize, f: impl FnOnce(&[T]) -> R) -> R {
         self.complete_for_cpu(0..len * core::mem::size_of::<T>());
         self.read_with_cpu(len, f)
     }
 
+    /// Returns the CPU-visible bounce buffer used by the backend, if the
+    /// mapping does not address the caller's buffer directly.
     pub fn bounce_ptr(&self) -> Option<NonNull<u8>> {
         self.handle().bounce_ptr()
     }

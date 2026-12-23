@@ -18,7 +18,7 @@ sidebar_label: "系统集成"
 | `os/StarryOS/kernel/src/file/packet.rs` | `AF_PACKET`、`sockaddr_ll`、packet socket ioctl 和模拟 ARP reply |
 | `os/StarryOS/kernel/src/file/netlink.rs` | `RTM_GETLINK/GETADDR/GETROUTE` 查询和 IPv4 `RTM_NEWADDR/DELADDR` 更新 |
 | `os/StarryOS/kernel/src/syscall/net/opt.rs` | `getsockopt()`/`setsockopt()`，包括 `SO_BINDTODEVICE` |
-| `os/StarryOS/kernel/src/pseudofs/proc.rs` | `/proc/net/arp`、`/proc/net/dev` 等 procfs 视图 |
+| `os/StarryOS/kernel/src/pseudofs/proc/system.rs` | `/proc/net/arp`、`/proc/net/dev` 等 procfs 视图 |
 | `net/ax-net/src/lib.rs` | `init_network()`、唯一 protocol executor、Wi-Fi transaction、`init_vsock()`、public facade |
 | `net/ax-net/src/config.rs` | `NetworkConfig`、`InterfaceInfo`、`InterfaceId`、`DeviceBinding` 等跨系统数据模型 |
 

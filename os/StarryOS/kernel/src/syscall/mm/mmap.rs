@@ -84,6 +84,10 @@ fn reported_mapping_flags_from_prot(value: MmapProt) -> MappingFlags {
     flags
 }
 
+fn mapping_attributes(flags: MappingFlags) -> MappingFlags {
+    flags & (MappingFlags::DEVICE | MappingFlags::UNCACHED)
+}
+
 /// Derive the immutable permission envelope from the mapping source rather
 /// than from its initial `PROT_*` value.
 ///
@@ -92,8 +96,9 @@ fn reported_mapping_flags_from_prot(value: MmapProt) -> MappingFlags {
 /// initial empty PTE flags as `VM_MAY* == 0` makes that valid transition fail
 /// with `EACCES`.  Anonymous and private COW mappings may acquire any ordinary
 /// user permission later; shared file mappings may acquire write permission
-/// only when the file was opened writable.  Linear device mappings keep their
-/// driver-selected envelope unchanged.
+/// only when the file was opened writable. Unrestricted linear device
+/// mappings keep their driver-selected envelope; data-only device mappings
+/// retain their explicit read/write and no-execute ceiling.
 fn maximum_mapping_flags_for_backend(
     backend: &MappingOperation,
     current: MappingFlags,
@@ -309,75 +314,6 @@ pub fn sys_mmap(
         })?
     };
 
-    // IonBufferFile 特殊处理：直接线性映射物理地址，跳过通用 file_mmap/device_mmap 路径。
-    // 这样可以避免通用路径中 `range.start += offset` 对 Ion buffer 的错误偏移。
-    #[cfg(feature = "sg2002")]
-    if let Some(ref file) = file {
-        use crate::file::ion::IonBufferFile;
-        if let Some(ion_file) = file.downcast_ref::<IonBufferFile>() {
-            let range = ion_file.phys_range();
-            let buffer_len = checked_align_up(range.size(), page_size)?;
-            let map_length = checked_align_up(length, page_size)?;
-            let reported_mapping_flags = reported_mapping_flags_from_prot(permission_flags);
-            info!(
-                "Ion buffer mmap: phys_addr=0x{:x}, buffer_size={}, requested_length={}, \
-                 map_length={}",
-                range.start.as_usize(),
-                range.size(),
-                length,
-                map_length
-            );
-            if map_length == 0 {
-                warn!("Ion buffer mmap: map_length is 0, this should not happen");
-                return Err(StarryError::InvalidInput);
-            }
-            // 不允许越过 buffer 物理边界：否则 MappingOperation::new_linear 会按线性偏移把
-            // `range.start + range.size()` 之后的物理页映射进进程地址空间。
-            if map_length > buffer_len {
-                warn!(
-                    "Ion buffer mmap: requested length {} exceeds buffer size {}",
-                    map_length, buffer_len
-                );
-                return Err(StarryError::InvalidInput);
-            }
-            let mut ion_mapping_flags: MappingFlags = permission_flags.into();
-            ion_mapping_flags |= MappingFlags::UNCACHED;
-            let backend = MappingOperation::new_linear_anchored(
-                start,
-                range.start,
-                true,
-                ion_file.buffer().clone(),
-            );
-            let lock_mode = if map_flags.contains(MmapFlags::LOCKED) {
-                VmaLockMode::Locked
-            } else {
-                VmaLockMode::Unlocked
-            };
-            let populate = map_flags.intersects(MmapFlags::POPULATE | MmapFlags::LOCKED);
-            let replace_existing = map_flags.contains(MmapFlags::FIXED)
-                && !map_flags.contains(MmapFlags::FIXED_NOREPLACE);
-            aspace.map_with_permissions_publication(
-                start,
-                map_length,
-                crate::mm::MappingPermissions {
-                    current: ion_mapping_flags,
-                    reported: reported_mapping_flags,
-                    maximum: ion_mapping_flags,
-                },
-                populate,
-                backend,
-                MappingPublication::mmap(replace_existing, lock_mode, mapping_memlock_limit),
-            )?;
-            drop(aspace);
-            info!(
-                "Ion buffer mmap success: vaddr=0x{:x}, length={}",
-                start.as_usize(),
-                map_length
-            );
-            return Ok(start.as_usize() as _);
-        }
-    }
-
     let mut mapping_flags: MappingFlags = permission_flags.into();
     let reported_mapping_flags = reported_mapping_flags_from_prot(permission_flags);
 
@@ -571,10 +507,15 @@ pub fn sys_mprotect(
         // The VMA's captured maximum rights govern this fragment, including
         // mappings admitted before F_SEAL_FUTURE_WRITE. Later seals do not
         // revoke that envelope or roll back an already committed prefix.
+        let retained_attributes = aspace
+            .find_area_snapshot(fragment_start)
+            .ok_or(StarryError::BadState)?
+            .flags();
+        let fragment_flags = new_flags | mapping_attributes(retained_attributes);
         aspace.protect_with_reported_flags(
             fragment_start,
             fragment_size,
-            new_flags,
+            fragment_flags,
             reported_flags,
         )?;
         cursor = fragment.range.end;
@@ -1177,20 +1118,42 @@ pub fn sys_madvise(
             cursor = fragment_end;
         }
     } else if advice as u32 == MADV_WILLNEED {
-        // Compressed anonymous entries can be prefetched without disk I/O.
-        // An untouched zero-fill page need not be materialized by this hint.
-        let mut aspace = aspace_arc.lock();
+        // Compressed anonymous entries restore under the MM lock without disk
+        // I/O. File-backed readahead drops the VMA publication lock before
+        // entering the page cache so backing I/O and rmap trimming never nest
+        // under it.
         while cursor < end {
-            let Some(fragment) = aspace.next_advice_fragment(cursor, end) else {
-                saw_gap = true;
+            if current
+                .as_thread()
+                .signal()
+                .pending()
+                .has(starry_signal::Signo::SIGKILL)
+            {
                 break;
-            };
-            saw_gap |= fragment.gap_before;
-            if !fragment.is_private_anonymous() {
-                return Err(StarryError::OperationNotSupported);
             }
-            aspace.restore_swapped_range(fragment.range)?;
-            cursor = fragment.range.end;
+            let fragment = {
+                let mut aspace = aspace_arc.lock();
+                let Some(fragment) = aspace.next_advice_fragment(cursor, end) else {
+                    saw_gap = true;
+                    break;
+                };
+                saw_gap |= fragment.gap_before;
+                if fragment.is_private_anonymous() {
+                    aspace.restore_swapped_range(fragment.range)?;
+                    cursor = fragment.range.end;
+                    continue;
+                }
+                fragment
+            };
+            let fragment_end = fragment.range.end;
+            fragment.willneed(|| {
+                current
+                    .as_thread()
+                    .signal()
+                    .pending()
+                    .has(starry_signal::Signo::SIGKILL)
+            })?;
+            cursor = fragment_end;
         }
     } else if matches!(
         advice as u32,
@@ -1472,8 +1435,6 @@ pub fn sys_munlock(
 #[cfg(all(test, not(axtest)))]
 fn mmap_device_map_len_rules_hold_for_test() -> bool {
     use crate::mm::device_map_len;
-    #[cfg(feature = "rknpu")]
-    use crate::mm::page_capped_device_map_len;
     // KPU_CFG_SIZE is 0x800 on the K230. The VMA is page-granular, so the
     // ordinary MMIO contract must retain the containing 4 KiB page.
     let page_size = PAGE_SIZE_4K;
@@ -1483,34 +1444,6 @@ fn mmap_device_map_len_rules_hold_for_test() -> bool {
     );
     assert_eq!(device_map_len(0x800, 0x800, PAGE_SIZE_4K).unwrap(), 0x800);
 
-    #[cfg(feature = "rknpu")]
-    {
-        // Device GEMs expose only fully initialized pages; a partial final
-        // page is not safe to publish because its allocation layout covers
-        // only the requested bytes.
-        assert_eq!(
-            page_capped_device_map_len(1000, 4096, page_size).unwrap(),
-            1000
-        ); // request < available
-        assert_eq!(
-            page_capped_device_map_len(8192, 4096, page_size).unwrap(),
-            4096
-        ); // request > available
-        assert_eq!(page_capped_device_map_len(0, 8192, page_size).unwrap(), 0); // zero request
-        assert_eq!(
-            page_capped_device_map_len(5000, 4096, page_size).unwrap(),
-            4096
-        ); // request > available (aligned)
-        assert_eq!(
-            page_capped_device_map_len(0x2_000, 0x1_001, page_size).unwrap(),
-            0x1_000
-        );
-        assert_eq!(
-            page_capped_device_map_len(0x10_000, 0x9_708, page_size).unwrap(),
-            0x9_000
-        );
-        assert!(page_capped_device_map_len(0x1000, 0x1001, 0).is_err());
-    }
     assert!(checked_align_up(usize::MAX, page_size).is_err());
     true
 }

@@ -3,23 +3,25 @@ use core::{
     mem::{offset_of, size_of},
 };
 
-use ax_fs_ng::vfs::current_fs_context;
+use ax_memory_addr::PAGE_SIZE_4K;
 use axfs_ng_vfs::{AtimePolicy, Location, MountFlags};
 use linux_raw_sys::general::{
     __kernel_fsid_t, AT_EACCESS, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_STATX_SYNC_TYPE,
-    AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, CAP_DAC_READ_SEARCH, R_OK, S_IFBLK, S_IFCHR, S_IFDIR,
-    S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, STATX__RESERVED, W_OK, X_OK, stat, statfs, statx,
+    AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, CAP_DAC_READ_SEARCH, NAME_MAX, R_OK, S_IFBLK, S_IFCHR,
+    S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, STATX__RESERVED, W_OK, X_OK, stat,
+    statfs, statx,
 };
 
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        Directory, File, ResolveAtResult, get_file_like, memfd::Memfd, metadata_to_kstat,
-        resolve_at, resolve_at_checked, resolve_fd,
+        ResolveAtResult, StatfsIdentity, get_file_like, resolve_at, resolve_at_metadata, resolve_fd,
     },
     mm::{UserPtr, VmMutPtr, VmPtr, vm_load_path_string},
 };
 
+// Linux MAX_HANDLE_SZ bounds the caller-supplied capacity.
+const MAX_FILE_HANDLE_BYTES: usize = 128;
 const FILE_HANDLE_BYTES: usize = size_of::<u64>() * 2;
 
 const FILE_HANDLE_TYPE_DEV_INO: i32 = 1;
@@ -31,6 +33,9 @@ const ST_NOSUID: u32 = 1 << 1;
 const ST_NODEV: u32 = 1 << 2;
 
 const ST_NOEXEC: u32 = 1 << 3;
+
+// Linux include/linux/statfs.h: f_flags is populated.
+const ST_VALID: u32 = 0x20;
 
 const ST_NOATIME: u32 = 1 << 10;
 
@@ -106,7 +111,8 @@ pub fn sys_fstatat(
 
     debug!("sys_fstatat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    let loc = resolve_at(dirfd, path.as_deref(), flags)?;
+    let cred = current.as_thread().cred();
+    let loc = resolve_at_metadata(dirfd, path.as_deref(), flags, &cred)?;
     write_stat(current, statbuf, loc.stat()?.into())?;
 
     Ok(0)
@@ -167,7 +173,8 @@ pub fn sys_statx(
         .transpose()?;
     debug!("sys_statx <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    let resolved = resolve_at(dirfd, path.as_deref(), flags)?;
+    let cred = current.as_thread().cred();
+    let resolved = resolve_at_metadata(dirfd, path.as_deref(), flags, &cred)?;
     let mut status: statx = resolved.stat()?.into();
     if let ResolveAtResult::File(location) = &resolved {
         status.stx_mask |= linux_raw_sys::general::STATX_MNT_ID;
@@ -220,10 +227,7 @@ pub fn sys_faccessat2(
     } else {
         current_cred.for_real_id_access()
     };
-    let file = resolve_at_checked(dirfd, path.as_deref(), flags, |directory| {
-        let metadata = metadata_to_kstat(&directory.metadata()?);
-        check_dac_access(&cred, &metadata, X_OK).map_err(axfs_ng_vfs::VfsError::from)
-    })?;
+    let file = resolve_at_metadata(dirfd, path.as_deref(), flags, &cred)?;
     if mode == 0 {
         return Ok(0);
     }
@@ -297,19 +301,40 @@ fn statfs(loc: &Location) -> StarryResult<statfs> {
     result.f_bavail = stat.blocks_available as _;
     result.f_files = stat.file_count as _;
     result.f_ffree = stat.free_file_count as _;
-    // TODO: fsid
-    result.f_fsid = __kernel_fsid_t {
-        val: [0, loc.mountpoint().device() as _],
-    };
+    result.f_fsid = device_fsid(loc.mountpoint().device());
     result.f_namelen = stat.name_length as _;
     result.f_frsize = stat.fragment_size as _;
     result.f_flags = statfs_mount_flags(loc) as _;
     Ok(result)
 }
 
+fn device_fsid(device: u64) -> __kernel_fsid_t {
+    __kernel_fsid_t {
+        val: [0, device as _],
+    }
+}
+
+fn pseudo_statfs(magic: u32, fsid: __kernel_fsid_t) -> statfs {
+    // These filesystems have no storage accounting.
+    statfs {
+        f_type: magic as _,
+        f_bsize: PAGE_SIZE_4K as _,
+        f_blocks: 0,
+        f_bfree: 0,
+        f_bavail: 0,
+        f_files: 0,
+        f_ffree: 0,
+        f_fsid: fsid,
+        f_namelen: NAME_MAX as _,
+        f_frsize: PAGE_SIZE_4K as _,
+        f_flags: ST_VALID as _,
+        f_spare: [0; 4],
+    }
+}
+
 fn statfs_mount_flags(loc: &Location) -> u32 {
     let options = loc.mountpoint().mount_options();
-    let mut statfs_flags = 0;
+    let mut statfs_flags = ST_VALID;
     for (flag, abi_bit) in [
         (MountFlags::NO_SUID, ST_NOSUID),
         (MountFlags::NO_DEV, ST_NODEV),
@@ -338,7 +363,9 @@ pub fn sys_statfs(
     let path = vm_load_path_string(current, path)?;
     debug!("sys_statfs <= path: {path:?}");
 
-    let location = current_fs_context().lock().resolve(path)?;
+    let cred = current.as_thread().cred();
+    let location =
+        crate::file::current_fs_snapshot().resolve_checked(path, |dir| cred.check_search(dir))?;
     write_statfs(
         current,
         buf,
@@ -355,21 +382,23 @@ pub fn sys_fstatfs(
     debug!("sys_fstatfs <= fd: {fd}");
 
     let file_like = get_file_like(fd)?;
-    let location = if let Some(directory) = file_like.downcast_ref::<Directory>() {
-        directory.inner()
-    } else if let Some(file) = file_like.downcast_ref::<File>() {
-        file.inner().location()
-    } else if let Some(file) = file_like
-        .downcast_ref::<crate::file::Pipe>()
-        .and_then(crate::file::Pipe::named_file)
-    {
-        file.inner().location()
-    } else if let Some(memfd) = file_like.downcast_ref::<Memfd>() {
-        memfd.inner().inner().location()
-    } else {
-        return Err(StarryError::InvalidInput);
+    let result = match file_like.statfs_identity() {
+        Some(StatfsIdentity::Mounted(location)) => statfs(location)?,
+        Some(StatfsIdentity::Pseudo(magic)) => {
+            // Device-backed fsids leave the first word zero.
+            pseudo_statfs(
+                magic,
+                __kernel_fsid_t {
+                    val: [magic.cast_signed(), 0],
+                },
+            )
+        }
+        Some(StatfsIdentity::PseudoWithDevice { magic, device }) => {
+            pseudo_statfs(magic, device_fsid(device))
+        }
+        None => return Err(Errno::ENOSYS.into()),
     };
-    write_statfs(current, buf, statfs(location)?)?;
+    write_statfs(current, buf, result)?;
     Ok(0)
 }
 
@@ -577,9 +606,21 @@ pub fn sys_name_to_handle_at(
     } else {
         (flags & AT_EMPTY_PATH) | AT_SYMLINK_NOFOLLOW
     };
-    let loc = resolve_at(dirfd, path.as_deref(), resolve_flags)?
-        .into_file()
-        .ok_or(StarryError::InvalidInput)?;
+    let loc = resolve_at(
+        dirfd,
+        path.as_deref(),
+        resolve_flags,
+        &current.as_thread().cred(),
+    )?
+    .into_file()
+    .ok_or(StarryError::InvalidInput)?;
+    let header_ptr = UserPtr::from(handle);
+    let mut header = header_ptr.read(current)?;
+    let capacity = header.handle_bytes as usize;
+    if capacity > MAX_FILE_HANDLE_BYTES {
+        return Err(StarryError::InvalidInput);
+    }
+
     let mut bytes = [0u8; FILE_HANDLE_BYTES];
     let (handle_type, bytes) =
         if let Some(group) = crate::pseudofs::cgroup::node_from_location(&loc) {
@@ -592,9 +633,11 @@ pub fn sys_name_to_handle_at(
             (FILE_HANDLE_TYPE_DEV_INO, &bytes[..])
         };
 
-    let header_ptr = UserPtr::<FileHandleHeader>::from(handle);
-    let mut header = header_ptr.read(current)?;
-    let capacity = header.handle_bytes as usize;
+    // Linux copies the mount ID before the handle, even on EOVERFLOW.
+    let resolved_mount_id = c_int::try_from(loc.mountpoint().mount_id())
+        .map_err(|_| StarryError::from(Errno::EOVERFLOW))?;
+    mount_id.vm_write(current, resolved_mount_id)?;
+
     header.handle_bytes = bytes.len() as u32;
     if capacity < bytes.len() {
         header_ptr.write(current, header)?;
@@ -607,10 +650,6 @@ pub fn sys_name_to_handle_at(
         .checked_add(size_of::<FileHandleHeader>())
         .ok_or(crate::StarryError::InvalidInput)? as *mut u8;
     UserPtr::<u8>::from(data_ptr).write_slice(current, bytes)?;
-
-    let resolved_mount_id = c_int::try_from(loc.mountpoint().mount_id())
-        .map_err(|_| StarryError::from(Errno::EOVERFLOW))?;
-    (mount_id as *mut c_int).vm_write(current, resolved_mount_id)?;
     Ok(0)
 }
 

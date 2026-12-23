@@ -1,27 +1,28 @@
-use alloc::{format, sync::Arc};
+use alloc::{borrow::Cow, format, string::String, sync::Arc};
 use core::{
     ffi::{c_char, c_int},
     mem::size_of,
-    ops::{ControlFlow, DerefMut},
+    ops::ControlFlow,
 };
 
-use ax_fs_ng::vfs::{OpenOptions, OpenResult};
+use ax_fs_ng::vfs::{OpenOptions, OpenResult, ResolveFlags};
 use ax_memory_addr::PAGE_SIZE_4K;
-use axfs_ng_vfs::{Location, NodeType, VfsError};
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
 
-use super::PosixCredPolicy;
 use crate::{
     StarryError, StarryResult,
     device::{DeviceOpen, DeviceOpenAction, driver_at},
     file::{
-        Directory, FD_TABLE, File, FileDescriptor, FileLike, MountTableFile, MountTableSource,
-        NsFd, Pipe, add_file_like, close_file_like, get_file_like, memfd::Memfd, with_fs_snapshot,
+        AnonymousPipePath, Directory, File, FileDescriptor, FileLike, Kstat, MountTableFile,
+        MountTableSource, NsFd, Pipe, add_file_like, close_file_like, close_installed_range,
+        current_fd_table, dup_at, get_file_like, insert_in_range, memfd::Memfd,
+        prepare_private_file_table, replace_current_file_table, retire_file_table_scope,
+        set_cloexec_range, with_fs_snapshot,
     },
     mm::{VmMutPtr, VmPtr, vm_load, vm_load_path_string},
-    pseudofs::{dev::tty, proc::ProcFdLink},
-    sync::RawSpinRwLock,
+    pseudofs::{ProcTerminal, StarryLinkResolver, cgroup::bind_opened_control, dev::tty},
+    task::Cred,
 };
 
 /// Convert open flags to [`OpenOptions`].
@@ -38,7 +39,9 @@ fn flags_to_options(flags: c_int, mode: __kernel_mode_t, (uid, gid): (u32, u32))
         options.append(true);
     }
     if flags & O_TRUNC != 0 {
-        options.truncate(true);
+        options
+            .truncate(true)
+            .truncate_with(Memfd::truncate_on_open);
     }
     if flags & O_CREAT != 0 {
         options.create(true);
@@ -80,14 +83,11 @@ fn add_to_fd(
     current: &crate::task::UserTaskRef,
     result: OpenResult,
     flags: u32,
+    cred: &Arc<Cred>,
 ) -> StarryResult<i32> {
     let mut controlling_terminal = None;
     let f: Arc<dyn FileLike> = match result {
         OpenResult::File(file) => {
-            let namespace = file.location().user_data().get::<NsFd>();
-            if let Some(namespace) = namespace {
-                return add_file_like(namespace, flags & O_CLOEXEC != 0);
-            }
             if flags & O_PATH != 0 {
                 return add_file_like(Arc::new(File::new(file, flags)?), flags & O_CLOEXEC != 0);
             }
@@ -129,14 +129,14 @@ fn add_to_fd(
                 }
                 Arc::new(File::new_device(file, flags, device)?)
             } else {
-                let file = Arc::new(File::new(file, flags)?);
+                let file = Arc::new(File::new(bind_opened_control(current, file, cred), flags)?);
                 match Memfd::from_open_file(file.clone()) {
                     Some(memfd) => memfd,
                     None => file,
                 }
             }
         }
-        OpenResult::Dir(dir) => Arc::new(Directory::new(dir, flags)?),
+        OpenResult::Dir(dir) => Arc::new(Directory::from_admitted(dir, flags)?),
     };
     let fd = install_open_file(f, flags)?;
     // Linux reserves the descriptor before tty_open() makes the terminal the
@@ -154,64 +154,183 @@ fn install_open_file(file: Arc<dyn FileLike>, flags: u32) -> StarryResult<i32> {
     add_file_like(file, flags & O_CLOEXEC != 0)
 }
 
-enum ProcOpen {
-    Location(Location),
-    Memfd(Arc<Memfd>),
-    Pipe(Arc<dyn FileLike>),
+/// Path-only reference to an anonymous object without a VFS dentry.
+enum OpaquePath {
+    Pipe(AnonymousPipePath),
+    Namespace(Arc<NsFd>),
+    Metadata { path: String, stat: Kstat },
 }
 
-fn proc_fd_target(
+impl OpaquePath {
+    fn open(target: ProcTerminal, flags: u32) -> StarryResult<i32> {
+        let cloexec = flags & O_CLOEXEC != 0;
+        let path = match target {
+            ProcTerminal::Namespace(ns) => Self::Namespace(ns),
+            ProcTerminal::Descriptor(file) => {
+                if file.downcast_ref::<Self>().is_some() {
+                    return add_file_like(file, cloexec);
+                }
+                match file.downcast_arc::<NsFd>() {
+                    Ok(ns) => Self::Namespace(ns),
+                    Err(file) => {
+                        if let Some(pipe) = file.downcast_ref::<Pipe>() {
+                            Self::Pipe(pipe.anonymous_path())
+                        } else {
+                            // Do not keep the source open description alive, for
+                            // example a socket whose peer expects EOF on close.
+                            Self::Metadata {
+                                path: file.path().into_owned(),
+                                stat: file.stat()?,
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        add_file_like(Arc::new(path), cloexec)
+    }
+
+    fn reopen(&self, current: &crate::task::UserTaskRef, flags: u32) -> StarryResult<i32> {
+        match self {
+            Self::Pipe(pipe) => reopen_proc_pipe(current, pipe, flags),
+            Self::Namespace(ns) => open_namespace(ns.clone(), flags),
+            Self::Metadata { stat, .. } => unsupported_opaque_open(*stat),
+        }
+    }
+}
+
+impl axpoll::Pollable for OpaquePath {
+    fn poll(&self) -> axpoll::IoEvents {
+        axpoll::IoEvents::empty()
+    }
+
+    unsafe fn register_shared(
+        &self,
+        _sink: &mut dyn axpoll::SharedRegistrationSink,
+        _events: axpoll::IoEvents,
+    ) {
+    }
+}
+
+impl FileLike for OpaquePath {
+    fn validate_write_access(&self) -> StarryResult {
+        Err(StarryError::BadFileDescriptor)
+    }
+
+    fn read(&self, _dst: &mut crate::file::IoDst) -> StarryResult<usize> {
+        Err(StarryError::BadFileDescriptor)
+    }
+
+    fn write(&self, _src: &mut crate::file::IoSrc) -> StarryResult<usize> {
+        Err(StarryError::BadFileDescriptor)
+    }
+
+    fn path(&self) -> Cow<'_, str> {
+        match self {
+            Self::Pipe(pipe) => pipe.path(),
+            Self::Namespace(ns) => ns.path(),
+            Self::Metadata { path, .. } => Cow::Borrowed(path),
+        }
+    }
+
+    fn stat(&self) -> StarryResult<Kstat> {
+        match self {
+            Self::Pipe(pipe) => Ok(pipe.stat()),
+            Self::Namespace(ns) => ns.stat(),
+            Self::Metadata { stat, .. } => Ok(*stat),
+        }
+    }
+
+    fn open_flags(&self) -> u32 {
+        O_PATH
+    }
+}
+
+fn open_proc_target(
     current: &crate::task::UserTaskRef,
-    location: &Location,
-) -> axfs_ng_vfs::VfsResult<Option<ProcOpen>> {
-    let source = location.user_data().get::<ProcFdLink>();
-    let Some(source) = source else {
-        return Ok(None);
-    };
-    let Some(file) = source.file_in_process(current)? else {
-        return Ok(None);
-    };
-    if let Some(pipe) = file.downcast_ref::<Pipe>() {
-        return Ok(Some(match pipe.named_file() {
-            Some(named) => ProcOpen::Location(named.inner().location().clone()),
-            None => ProcOpen::Pipe(file),
-        }));
+    target: ProcTerminal,
+    flags: u32,
+) -> StarryResult<i32> {
+    if flags & O_PATH != 0 {
+        return OpaquePath::open(target, flags);
     }
-    if let Some(dir) = file.downcast_ref::<Directory>() {
-        return Ok(Some(ProcOpen::Location(dir.inner().clone())));
+    match target {
+        ProcTerminal::Namespace(ns) => open_namespace(ns, flags),
+        ProcTerminal::Descriptor(file) => match file.downcast_arc::<NsFd>() {
+            Ok(ns) => open_namespace(ns, flags),
+            Err(file) => {
+                if let Some(pipe) = file.downcast_ref::<Pipe>() {
+                    let path = pipe.anonymous_path();
+                    drop(file);
+                    reopen_proc_pipe(current, &path, flags)
+                } else if let Some(path) = file.downcast_ref::<OpaquePath>() {
+                    path.reopen(current, flags)
+                } else {
+                    unsupported_opaque_open(file.stat()?)
+                }
+            }
+        },
     }
-    if let Ok(memfd) = file.clone().downcast_arc::<Memfd>() {
-        return Ok(Some(ProcOpen::Memfd(memfd)));
-    }
-    let Ok(file) = file.downcast_arc::<File>() else {
-        return Ok(None);
-    };
-    let location = file.inner().location();
-    if location.node_type() != NodeType::RegularFile {
-        return Ok(None);
-    }
-    // O_PATH describes the inode too; reopening it must retain the same
-    // memfd checks as reopening an I/O description.
-    Ok(Some(match Memfd::from_open_file(file.clone()) {
-        Some(memfd) => ProcOpen::Memfd(memfd),
-        None => ProcOpen::Location(location.clone()),
-    }))
 }
 
-fn reopen_proc_pipe(file: &dyn FileLike, flags: u32) -> StarryResult<i32> {
-    let pipe = file.downcast_ref::<Pipe>().ok_or(StarryError::BadState)?;
-    if flags & O_DIRECTORY != 0 {
-        return Err(StarryError::NotADirectory);
+fn unsupported_opaque_open(stat: Kstat) -> StarryResult<i32> {
+    Err(if stat.mode & S_IFMT == S_IFSOCK {
+        StarryError::NoSuchDeviceOrAddress
+    } else {
+        StarryError::OperationNotSupported
+    })
+}
+
+fn open_namespace(ns: Arc<NsFd>, flags: u32) -> StarryResult<i32> {
+    if flags & O_ACCMODE != O_RDONLY || flags & O_TRUNC != 0 {
+        return Err(StarryError::OperationNotPermitted);
     }
-    if flags & O_PATH != 0 {
-        return Err(StarryError::OperationNotSupported);
+    add_file_like(ns, flags & O_CLOEXEC != 0)
+}
+
+fn check_proc_pipe_reopen_permissions(cred: &Cred, stat: &Kstat, flags: u32) -> StarryResult<()> {
+    use axfs_ng_vfs::NodePermission as Perm;
+
+    let mut required = match flags & O_ACCMODE {
+        O_RDONLY => Perm::OTHER_READ,
+        O_WRONLY => Perm::OTHER_WRITE,
+        // Linux ACC_MODE(x) = "\004\002\006\006"[(x) & O_ACCMODE] checks
+        // read+write DAC for both O_RDWR and invalid mode 3 before open
+        // rejects mode 3 with EINVAL.
+        _ => Perm::OTHER_READ | Perm::OTHER_WRITE,
+    };
+    if flags & O_TRUNC != 0 {
+        required |= Perm::OTHER_WRITE;
     }
-    let expected = if pipe.is_read() { O_RDONLY } else { O_WRONLY };
-    if flags & O_ACCMODE != expected {
-        return Err(StarryError::PermissionDenied);
+    cred.check_inode(
+        stat.uid,
+        stat.gid,
+        Perm::from_bits_truncate(stat.mode as u16),
+        false,
+        required,
+    )?;
+    if flags & O_NOATIME != 0 && cred.fsuid != stat.uid && !cred.has_cap_fowner() {
+        return Err(StarryError::OperationNotPermitted);
     }
-    let opened = Arc::new(pipe.reopen(flags & O_NONBLOCK != 0));
-    add_file_like(opened, flags & O_CLOEXEC != 0)
+    Ok(())
+}
+
+fn reopen_proc_pipe(
+    current: &crate::task::UserTaskRef,
+    pipe: &AnonymousPipePath,
+    flags: u32,
+) -> StarryResult<i32> {
+    let stat = pipe.stat();
+    let cred = current.as_thread().cred();
+    check_proc_pipe_reopen_permissions(&cred, &stat, flags)?;
+    let reservation = crate::file::FileDescriptorReservation::new()?;
+    let opened = Arc::new(pipe.reopen(flags)?);
+    let fd = reservation.fd();
+    reservation.install(FileDescriptor {
+        inner: opened,
+        cloexec: flags & O_CLOEXEC != 0,
+    });
+    Ok(fd)
 }
 
 #[repr(C)]
@@ -310,11 +429,19 @@ pub fn sys_openat(
     // call tp:trace_sys_enter_openat
     trace_sys_enter_openat(dirfd, path as _, flags as _, mode);
 
-    let curr = current;
-    let thread = curr.as_thread();
     let path = vm_load_path_string(current, path)?;
-    debug!("sys_openat <= {dirfd} {path:?} {flags:#o} {mode:#o}");
+    open_path(current, dirfd, &path, flags, mode, ResolveFlags::empty())
+}
 
+fn open_path(
+    current: &crate::task::UserTaskRef,
+    dirfd: c_int,
+    path: &str,
+    flags: i32,
+    mode: __kernel_mode_t,
+    resolve: ResolveFlags,
+) -> StarryResult<isize> {
+    let thread = current.as_thread();
     let uflags = flags as u32;
 
     // Empty pathname → ENOENT. openat() does not accept AT_EMPTY_PATH.
@@ -347,46 +474,34 @@ pub fn sys_openat(
     // so invalid dirfd would EBADF before the abs-path shortcut applies.
     // Same pattern as resolve_at (PR #605) / sys_fchownat (PR #588).
     // Fixes bug-openat-abs-path-honors-invalid-dirfd.
-    let dirfd = if path.starts_with('/') {
-        AT_FDCWD as _
+    if path.starts_with('/') && resolve.contains(ResolveFlags::BENEATH) {
+        return Err(StarryError::CrossesDevices);
+    }
+    let dirfd = if path.starts_with('/') && !resolve.contains(ResolveFlags::IN_ROOT) {
+        AT_FDCWD
     } else {
         dirfd
     };
 
     let mode = mode & !thread.proc_data.umask();
-
     let cred = thread.cred();
-    let mutation_cred = PosixCredPolicy(&cred);
     let options = flags_to_options(flags, mode, (cred.fsuid, cred.fsgid));
-    let should_notify_create = uflags & O_CREAT != 0
-        && uflags & O_PATH == 0
-        && with_fs_snapshot(dirfd, |fs| match fs.resolve_no_follow(&path) {
-            Ok(_) => Ok(false),
-            Err(VfsError::NotFound) => Ok(true),
-            Err(err) => Err(err.into()),
-        })?;
-
     let result = with_fs_snapshot(dirfd, |fs| {
-        Ok(
-            options.open_with_link_resolver(fs, &path, &mutation_cred, |location| {
-                proc_fd_target(current, location)
-            })?,
-        )
+        Ok(options.open_with_options_and_status(
+            fs,
+            path,
+            cred.as_ref(),
+            resolve,
+            &mut StarryLinkResolver,
+        )?)
     })?;
-    let fd = match result {
-        ControlFlow::Continue(opened) => add_to_fd(current, opened, uflags)?,
-        ControlFlow::Break(ProcOpen::Location(location)) => {
-            let opened = options.open_loc_with_credentials(location, &mutation_cred)?;
-            add_to_fd(current, opened, uflags)?
+    let (fd, created) = match result {
+        ControlFlow::Continue((opened, created)) => {
+            (add_to_fd(current, opened, uflags, &cred)?, created)
         }
-        ControlFlow::Break(ProcOpen::Memfd(memfd)) => {
-            let truncate = uflags & (O_TRUNC | O_PATH) == O_TRUNC;
-            let opened = memfd.reopen(&options, &mutation_cred, truncate)?;
-            add_to_fd(current, opened, uflags)?
-        }
-        ControlFlow::Break(ProcOpen::Pipe(pipe)) => reopen_proc_pipe(pipe.as_ref(), uflags)?,
+        ControlFlow::Break(target) => (open_proc_target(current, target, uflags)?, false),
     };
-    if should_notify_create {
+    if created {
         let file = get_file_like(fd)?;
         crate::file::inotify::notify_create_path(file.path().as_ref(), false);
     }
@@ -430,10 +545,17 @@ pub fn sys_openat2(
     if how_value.resolve & !OPENAT2_VALID_RESOLVE != 0 {
         return Err(StarryError::InvalidInput);
     }
-    const NIX_RESTORE_RESOLVE: u64 = (RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) as u64;
-    if how_value.resolve != 0 && how_value.resolve != NIX_RESTORE_RESOLVE {
-        return Err(StarryError::OperationNotSupported);
+    if how_value.resolve & ((RESOLVE_BENEATH | RESOLVE_IN_ROOT) as u64)
+        == (RESOLVE_BENEATH | RESOLVE_IN_ROOT) as u64
+    {
+        return Err(StarryError::InvalidInput);
     }
+    if how_value.resolve & RESOLVE_CACHED as u64 != 0 {
+        // The walker has no cache-only mode; never perform blocking lookup.
+        return Err(StarryError::WouldBlock);
+    }
+    let resolve =
+        ResolveFlags::from_bits(how_value.resolve as u8).ok_or(StarryError::InvalidInput)?;
 
     let flags: i32 = how_value
         .flags
@@ -443,63 +565,8 @@ pub fn sys_openat2(
         .mode
         .try_into()
         .map_err(|_| StarryError::InvalidInput)?;
-    let uflags = flags as u32;
-
-    if uflags & O_CREAT != 0 && uflags & O_DIRECTORY != 0 && uflags & O_PATH == 0 {
-        return Err(StarryError::InvalidInput);
-    }
-    if uflags & O_TMPFILE == O_TMPFILE && uflags & 0b11 == O_RDONLY && uflags & O_PATH == 0 {
-        return Err(StarryError::InvalidInput);
-    }
-
-    if how_value.resolve == 0 {
-        return sys_openat(current, dirfd, path, flags, mode);
-    }
-
     let path = vm_load_path_string(current, path)?;
-    if path.is_empty() {
-        return Err(StarryError::NotFound);
-    }
-    if path.starts_with('/') {
-        return Err(StarryError::CrossesDevices);
-    }
-
-    let curr = current;
-    let thread = curr.as_thread();
-    let mode = mode & !thread.proc_data.umask();
-    let cred = thread.cred();
-    let mutation_cred = PosixCredPolicy(&cred);
-    let mut options = flags_to_options(flags, mode, (cred.fsuid, cred.fsgid));
-    let result = with_fs_snapshot(dirfd, |fs| {
-        let path_ref = axfs_ng_vfs::path::Path::new(&path);
-        let must_be_dir = path_ref.has_trailing_slash();
-        let (parent, name) = fs
-            .resolve_parent_beneath_no_symlinks_checked(path.as_ref(), |directory| {
-                fs.check_search_path(directory, fs.permission_boundary(), &mutation_cred)
-            })?;
-        options.no_follow(true);
-        match parent.lookup_no_follow(name.as_ref()) {
-            Ok(location) => {
-                if uflags & (O_CREAT | O_EXCL | O_PATH) == (O_CREAT | O_EXCL) {
-                    return Err(StarryError::AlreadyExists);
-                }
-                if location.node_type() == NodeType::Symlink
-                    && (must_be_dir || uflags & (O_PATH | O_NOFOLLOW) != (O_PATH | O_NOFOLLOW))
-                {
-                    return Err(StarryError::FilesystemLoop);
-                }
-                if must_be_dir {
-                    location.check_is_dir()?;
-                }
-                return Ok(options.open_loc_with_credentials(location, &mutation_cred)?);
-            }
-            Err(VfsError::NotFound) if !must_be_dir => {}
-            Err(error) => return Err(error.into()),
-        }
-        let fs = fs.with_current_dir(parent)?;
-        Ok(options.open_with_credentials(&fs, name.as_ref(), &mutation_cred)?)
-    })?;
-    add_to_fd(current, result, flags as u32).map(|fd| fd as isize)
+    open_path(current, dirfd, &path, flags, mode, resolve)
 }
 
 /// Open a file by `filename` and insert it into the file descriptor table.
@@ -556,43 +623,45 @@ pub fn sys_close_range(
     }
     let flags = CloseRangeFlags::from_bits(flags).ok_or(StarryError::InvalidInput)?;
     debug!("sys_close_range <= fds: [{first}, {last}], flags: {flags:?}");
-    if flags.contains(CloseRangeFlags::UNSHARE) {
-        let curr = current;
-        let new_files = Arc::new(RawSpinRwLock::new(
-            crate::file::current_fd_table().read().clone(),
-        ));
-        let retired = curr.as_thread().with_current_scope_mut(|scope| {
-            core::mem::replace(
-                FD_TABLE.scope_mut(scope).deref_mut(),
-                crate::file::new_file_table_scope(new_files),
-            )
-        });
-        // Releasing the last reference to the old table can close files.
-        drop(retired);
-    }
-
+    let first = first as usize;
+    let last = last as usize;
     let cloexec = flags.contains(CloseRangeFlags::CLOEXEC);
-    let current_fd_table = crate::file::current_fd_table();
-    let mut fd_table = current_fd_table.write();
-    // Collect closed fds and defer `release_locks_on_close` until after the
-    // table write lock is dropped. `release_locks_on_close()` walks every fd
-    // table through `fd_tables_contain_file()` (which acquires `FD_TABLE`),
-    // so running it under the write guard self-deadlocks on the first closed
-    // fd — every `dup2()`/`dup3()` that replaces an open fd (shell pipeline
-    // setup) hangs. Mirrors the `close_all_fds` / execve CLOEXEC pattern.
-    let mut closing = alloc::vec::Vec::new();
-    if let Some(max_index) = fd_table.last_id() {
-        for fd in first..=last.min(max_index as u32) {
+    if flags.contains(CloseRangeFlags::UNSHARE) {
+        // Only a table that is actually shared needs a private copy. Closing a
+        // range may shrink that copy when the highest installed descriptor is
+        // inside the range; marking CLOEXEC closes nothing, so every installed
+        // descriptor is copied.
+        let exclude = (!cloexec).then_some((first, last));
+        if let Some(replacement) = prepare_private_file_table(exclude)? {
+            // Apply the range to the unpublished private table first, so the
+            // single scope replacement publishes an already-finished table and
+            // the retired owner is released outside the scope mutation guard.
+            let replacement_table = replacement.table();
             if cloexec {
-                let _ = fd_table.set_cloexec(fd as _, true);
-            } else if let Some(f) = fd_table.remove(fd as _) {
-                closing.push(f);
+                set_cloexec_range(&replacement_table, first, last);
+            } else {
+                close_installed_range(&replacement_table, first, last);
             }
+            let retired = replace_current_file_table(current.as_thread(), replacement);
+            if let Some(retired) = retired {
+                // The retired owner goes through the shared retirement entry: it
+                // only releases its own ownership while a sharer remains, and
+                // completes the descriptor lifecycle when it was the last owner
+                // of the table the replacement duplicated.
+                retire_file_table_scope(retired);
+            }
+            return Ok(0);
         }
     }
-    drop(fd_table);
-    for f in closing {
-        crate::file::release_locks_on_close(f);
+
+    // A private table (or a caller without UNSHARE) closes the range in place.
+    // Both operations detach under short table guards and run close callbacks
+    // after unlocking, so no descriptor destructor runs under the raw lock.
+    let current_fd_table = current_fd_table();
+    if cloexec {
+        set_cloexec_range(&current_fd_table, first, last);
+    } else {
+        close_installed_range(&current_fd_table, first, last);
     }
 
     Ok(0)
@@ -614,19 +683,24 @@ fn dup_fd_min(
         return Err(StarryError::InvalidInput);
     }
     let f = get_file_like(old_fd)?;
-    let max_nofile = current.as_thread().proc_data.rlimit_current(RLIMIT_NOFILE) as i32;
-    let current_fd_table = crate::file::current_fd_table();
-    let mut fd_table = current_fd_table.write();
-    for candidate in min_fd..max_nofile {
-        let entry = FileDescriptor {
-            inner: f.clone(),
-            cloexec,
-        };
-        if fd_table.add_at(candidate as _, entry).is_ok() {
-            return Ok(candidate as isize);
-        }
+    let rlimit = current
+        .as_thread()
+        .proc_data
+        .rlimit_current(RLIMIT_NOFILE)
+        .min(crate::task::NR_OPEN as u64);
+    // Linux `f_dupfd()` distinguishes a start at or beyond RLIMIT_NOFILE
+    // (EINVAL) from a full [start, limit) range (EMFILE).
+    if min_fd as u64 >= rlimit {
+        return Err(StarryError::InvalidInput);
     }
-    Err(StarryError::TooManyOpenFiles)
+    let current_fd_table = crate::file::current_fd_table();
+    let fd = insert_in_range(
+        &current_fd_table,
+        min_fd as usize,
+        rlimit as usize,
+        FileDescriptor { inner: f, cloexec },
+    )?;
+    Ok(fd as isize)
 }
 
 pub fn sys_dup(old_fd: c_int) -> StarryResult<isize> {
@@ -658,31 +732,35 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> StarryResult<isiz
         return Err(StarryError::InvalidInput);
     }
 
-    let current_fd_table = crate::file::current_fd_table();
-    let mut fd_table = current_fd_table.write();
-    let mut f = fd_table
-        .get(old_fd as _)
-        .cloned()
-        .ok_or(StarryError::BadFileDescriptor)?;
-    f.cloexec = flags.contains(Dup3Flags::O_CLOEXEC);
-
-    // Linux returns EBUSY when dup2/dup3 races an fd allocation that has
-    // reserved this number but has not installed its file yet.
-    if fd_table.is_reserved(new_fd as _) {
-        return Err(StarryError::ResourceBusy);
+    // Linux `ksys_dup3()` rejects a target at or above the soft
+    // RLIMIT_NOFILE before installing the file, while `dup2(1, 1)` keeps
+    // returning success through the equal-fd branch above.
+    let max_nofile = crate::task::current_user_task()
+        .as_thread()
+        .proc_data
+        .rlimit_current(RLIMIT_NOFILE);
+    if new_fd < 0 || new_fd as u64 >= max_nofile {
+        return Err(StarryError::BadFileDescriptor);
     }
 
-    let prev = fd_table.remove(new_fd as _);
-    fd_table
-        .add_at(new_fd as _, f)
-        .map_err(|_| StarryError::BadFileDescriptor)?;
-    drop(fd_table);
+    // The table-level operation prepares capacity outside the lock and then
+    // validates the source, interprets the growth result and swaps the target
+    // under one guard. A failed replacement leaves the target installation
+    // untouched.
+    let displaced = dup_at(
+        &current_fd_table(),
+        old_fd as usize,
+        new_fd as usize,
+        flags.contains(Dup3Flags::O_CLOEXEC),
+    )?;
     // `release_locks_on_close()` walks all fd tables via
     // `fd_tables_contain_file()` (acquiring `FD_TABLE`), so it must run AFTER
     // the write lock is released — otherwise every dup2()/dup3() that replaces
     // an open fd self-deadlocks (shell pipeline redirection, etc.).
-    if let Some(prev) = prev {
-        crate::file::release_locks_on_close(prev);
+    // The displaced slot also carries its `/proc` installation identity out of
+    // the table lock, so both are released here.
+    if let Some(displaced) = displaced.into_descriptor() {
+        crate::file::release_locks_on_close(displaced);
     }
 
     Ok(new_fd as _)
@@ -852,6 +930,29 @@ fn pipe_size_rounding_and_rejection_rules_hold_for_test() -> bool {
 
 #[cfg(all(test, axtest))]
 mod tests {
+    use linux_raw_sys::general::{
+        CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, O_ACCMODE, O_NOATIME, O_RDONLY, O_TRUNC,
+    };
+    use syscalls::Errno;
+
+    use super::{Pipe, check_proc_pipe_reopen_permissions};
+    use crate::task::Cred;
+
+    fn unprivileged_cred(uid: u32, gid: u32, caps: u64) -> Cred {
+        let mut cred = Cred::root();
+        cred.uid = uid;
+        cred.gid = gid;
+        cred.euid = uid;
+        cred.egid = gid;
+        cred.suid = uid;
+        cred.sgid = gid;
+        cred.fsuid = uid;
+        cred.fsgid = gid;
+        cred.cap_permitted = caps;
+        cred.cap_effective = caps;
+        cred
+    }
+
     #[cfg(axtest)]
     #[axtest::axtest]
     fn fcntl_setpipe_size_returns_capacity() {
@@ -862,5 +963,65 @@ mod tests {
     #[axtest::axtest]
     fn pipe_size_rounding_and_rejection_rules_hold() {
         assert!(super::pipe_size_rounding_and_rejection_rules_hold_for_test());
+    }
+
+    #[cfg(axtest)]
+    #[axtest::axtest]
+    fn proc_pipe_reopen_permission_checks_match_linux() {
+        let (read_end, _write_end) = Pipe::new_owned((1234, 1235));
+        let path = read_end.anonymous_path();
+        let stat = path.stat();
+
+        let owner = unprivileged_cred(1234, 1235, 0);
+        let non_owner = unprivileged_cred(65534, 65534, 0);
+        let read_search_only = unprivileged_cred(65534, 65534, 1u64 << CAP_DAC_READ_SEARCH);
+        let dac_override_only = unprivileged_cred(65534, 65534, 1u64 << CAP_DAC_OVERRIDE);
+        let dac_and_fowner = unprivileged_cred(
+            65534,
+            65534,
+            (1u64 << CAP_DAC_OVERRIDE) | (1u64 << CAP_FOWNER),
+        );
+
+        // O_TRUNC adds MAY_WRITE, so CAP_DAC_READ_SEARCH alone is insufficient.
+        assert!(check_proc_pipe_reopen_permissions(&read_search_only, &stat, O_RDONLY).is_ok());
+        assert_eq!(
+            check_proc_pipe_reopen_permissions(&read_search_only, &stat, O_RDONLY | O_TRUNC)
+                .unwrap_err()
+                .linux_errno(),
+            Errno::EACCES
+        );
+        assert!(check_proc_pipe_reopen_permissions(&owner, &stat, O_RDONLY | O_TRUNC).is_ok());
+
+        // Access mode 3 (O_ACCMODE) checks read+write DAC before open rejects it with EINVAL.
+        assert_eq!(
+            check_proc_pipe_reopen_permissions(&non_owner, &stat, O_ACCMODE)
+                .unwrap_err()
+                .linux_errno(),
+            Errno::EACCES
+        );
+        assert_eq!(
+            check_proc_pipe_reopen_permissions(&read_search_only, &stat, O_ACCMODE)
+                .unwrap_err()
+                .linux_errno(),
+            Errno::EACCES
+        );
+        assert!(check_proc_pipe_reopen_permissions(&owner, &stat, O_ACCMODE).is_ok());
+        assert_eq!(
+            path.reopen(O_ACCMODE).err().map(|e| e.linux_errno()),
+            Some(Errno::EINVAL)
+        );
+
+        // O_NOATIME requires ownership or CAP_FOWNER even when DAC passes.
+        assert_eq!(
+            check_proc_pipe_reopen_permissions(&dac_override_only, &stat, O_RDONLY | O_NOATIME)
+                .unwrap_err()
+                .linux_errno(),
+            Errno::EPERM
+        );
+        assert!(
+            check_proc_pipe_reopen_permissions(&dac_and_fowner, &stat, O_RDONLY | O_NOATIME)
+                .is_ok()
+        );
+        assert!(check_proc_pipe_reopen_permissions(&owner, &stat, O_RDONLY | O_NOATIME).is_ok());
     }
 }

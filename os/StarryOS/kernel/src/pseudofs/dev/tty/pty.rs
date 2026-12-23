@@ -52,6 +52,9 @@ struct PtyLinkState {
     /// installs the master in tty_init_dev() before devpts_pty_new() publishes
     /// the node, so a slave open in that window must not see "master gone".
     master_creating: bool,
+    /// Linux `ptmx_open()` sets `TTY_PTY_LOCK` on creation so slave opens fail
+    /// with `EIO` until the master clears it via `TIOCSPTLCK`.
+    slave_locked: bool,
     slot: Option<(Weak<PtsInstance>, u32)>,
     packet_enabled: bool,
     packet_status: u8,
@@ -61,17 +64,29 @@ impl PtyLinkState {
     fn creating() -> Self {
         Self {
             master_creating: true,
+            slave_locked: true,
             ..Self::default()
         }
     }
 
-    /// Linux pty_open() refuses a slave whose master is gone with `EIO`.
+    fn set_slave_locked(&mut self, locked: bool) {
+        self.slave_locked = locked;
+    }
+
+    fn slave_locked(&self) -> bool {
+        self.slave_locked
+    }
+
+    /// Linux pty_open() refuses a locked slave or one whose master is gone with `EIO`.
     fn open(&mut self, master: bool) -> crate::StarryResult<()> {
         if master {
             self.master_creating = false;
             self.master_opens += 1;
         } else {
-            if self.master_closed || (self.master_opens == 0 && !self.master_creating) {
+            if self.slave_locked
+                || self.master_closed
+                || (self.master_opens == 0 && !self.master_creating)
+            {
                 return Err(crate::StarryError::Io);
             }
             self.slave_opens += 1;
@@ -182,6 +197,14 @@ impl PtyLink {
 
     pub(crate) fn bind(&self, instance: &Arc<PtsInstance>, index: u32) {
         self.state.lock_irqsave().slot = Some((Arc::downgrade(instance), index));
+    }
+
+    fn set_slave_locked(&self, locked: bool) {
+        self.state.lock_irqsave().set_slave_locked(locked);
+    }
+
+    fn slave_locked(&self) -> bool {
+        self.state.lock_irqsave().slave_locked()
     }
 
     /// Linux pty_open() clears TTY_OTHER_CLOSED on the peer, so an end that
@@ -390,6 +413,20 @@ impl TtyWrite for PtyWriter {
             .master()
             .then_some(self.endpoint.link.as_ref())
     }
+    fn set_pty_lock(&self, locked: bool) -> crate::StarryResult<()> {
+        if !self.endpoint.master() {
+            return Err(crate::StarryError::NotATty);
+        }
+        self.endpoint.link.set_slave_locked(locked);
+        Ok(())
+    }
+
+    fn pty_lock(&self) -> crate::StarryResult<bool> {
+        if !self.endpoint.master() {
+            return Err(crate::StarryError::NotATty);
+        }
+        Ok(self.endpoint.link.slave_locked())
+    }
 
     fn update_termios(
         &self,
@@ -554,6 +591,7 @@ mod tests {
     #[test]
     fn a_slave_opened_while_the_master_is_being_created_is_allowed() {
         let mut state = PtyLinkState::creating();
+        state.set_slave_locked(false);
         state.open(false).unwrap();
         state.open(true).unwrap();
         assert_eq!(state.close(true), SlotAction::Hide);
@@ -563,6 +601,7 @@ mod tests {
     #[test]
     fn a_creation_whose_master_never_opens_returns_the_index() {
         let mut state = PtyLinkState::creating();
+        state.set_slave_locked(false);
         assert_eq!(state.abandon_creation(), SlotAction::Release);
         assert!(state.open(false).is_err());
     }
@@ -570,6 +609,7 @@ mod tests {
     #[test]
     fn an_abandoned_creation_keeps_the_index_for_a_slave_that_is_open() {
         let mut state = PtyLinkState::creating();
+        state.set_slave_locked(false);
         state.open(false).unwrap();
         assert_eq!(state.abandon_creation(), SlotAction::Hide);
         assert_eq!(state.close(false), SlotAction::Release);
@@ -595,6 +635,7 @@ mod tests {
     fn a_slave_reopened_while_the_master_stays_open_is_no_longer_hung_up() {
         let link = link();
         link.opening(true).unwrap();
+        link.set_slave_locked(false);
         link.opening(false).unwrap();
         link.closing(false);
         assert!(link.slave_closed.load(Ordering::Acquire));
@@ -606,10 +647,30 @@ mod tests {
     fn the_hangup_follows_the_last_descriptor_of_an_end() {
         let link = link();
         link.opening(true).unwrap();
+        link.set_slave_locked(false);
         link.opening(false).unwrap();
         link.opening(false).unwrap();
         link.closing(false);
         assert!(!link.slave_closed.load(Ordering::Acquire));
+        link.closing(false);
+        assert!(link.slave_closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_newly_created_pty_locks_its_slave_until_unlocked() {
+        let link = link();
+        assert!(link.slave_locked());
+        link.opening(true).unwrap();
+        assert!(matches!(link.opening(false), Err(crate::StarryError::Io)));
+
+        link.set_slave_locked(false);
+        assert!(!link.slave_locked());
+        link.opening(false).unwrap();
+
+        link.set_slave_locked(true);
+        assert!(link.slave_locked());
+        assert!(matches!(link.opening(false), Err(crate::StarryError::Io)));
+
         link.closing(false);
         assert!(link.slave_closed.load(Ordering::Acquire));
     }

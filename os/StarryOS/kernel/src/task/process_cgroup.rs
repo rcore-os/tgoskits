@@ -36,23 +36,20 @@ impl ProcessCgroupState {
     pub(super) fn migrate(
         &self,
         target: Arc<CgroupNode>,
-        authorize: impl FnOnce(&CgroupNode, &CgroupNode) -> crate::StarryResult,
-    ) -> crate::StarryResult {
-        let mut membership = self.membership.lock();
-        authorize(&membership.current(), &target)?;
-        membership.migrate(self.process, target)?;
-        Ok(())
+        scopes: &[&CgroupNode],
+        may_write: impl FnOnce(&CgroupNode) -> bool,
+    ) -> CgroupResult<()> {
+        self.membership
+            .lock()
+            .migrate_authorized(self.process, target, scopes, may_write)
+
     }
 
     pub(super) fn begin_process_at(
-        &self,
-        child: ProcessId,
-        target: Arc<CgroupNode>,
-        authorize: impl FnOnce(&CgroupNode, &CgroupNode) -> crate::StarryResult,
-    ) -> crate::StarryResult<CgroupForkGuard> {
-        let membership = self.membership.lock();
-        authorize(&membership.current(), &target)?;
-        Ok(ax_cgroup::begin_process_at(target, child)?)
+        &self, child: ProcessId, target: Arc<CgroupNode>, scope: Option<&CgroupNode>,
+        may_write: impl Fn(&CgroupNode) -> bool,
+    ) -> CgroupResult<CgroupForkGuard> {
+        self.membership.lock().begin_process_at_authorized(child,target,scope,may_write)
     }
 
     pub(super) fn begin_task(

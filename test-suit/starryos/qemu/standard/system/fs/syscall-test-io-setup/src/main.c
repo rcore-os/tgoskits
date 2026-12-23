@@ -50,11 +50,19 @@ int main(void)
     CHECK_ERR(syscall(SYS_io_setup, 0, &ctx), EINVAL,
               "io_setup rejects nr_events 0");
     CHECK(ctx == 0, "failed io_setup leaves zero context unchanged");
+    if (ctx != 0) {
+        CHECK_RET(syscall(SYS_io_destroy, ctx), 0,
+                  "release context unexpectedly published for nr_events 0");
+    }
 
     ctx = 0x1234;
     CHECK_ERR(syscall(SYS_io_setup, 4, &ctx), EINVAL,
               "io_setup rejects nonzero user context slot");
     CHECK(ctx == 0x1234, "failed io_setup leaves nonzero context unchanged");
+    if (ctx != 0 && ctx != 0x1234) {
+        CHECK_RET(syscall(SYS_io_destroy, ctx), 0,
+                  "release context unexpectedly published for a nonzero input slot");
+    }
 
     ctx = 0;
     aio_context_t ctx2 = 0;

@@ -107,7 +107,7 @@ cargo xtask axvisor test qemu --arch x86_64 \
 
 ## 4. 未运行目标
 
-`ensure_guest_image_bundles()` 的宿主测试覆盖全部五类启动资源的获取、文件检查及缺失拒绝。OrangePi 与 Phytium 的发布资源实际经过 `cargo xtask image pull` 下载、校验和解包；定制 BSP、initrd、AXIVC Linux 与机器人 Zephyr 仍需板卡 runner 提供 `AXVISOR_GUEST_ASSETS`，不能由通用镜像替代。
+`ensure_guest_image_bundles()` 的宿主测试覆盖全部五类启动资源的获取、文件检查及缺失拒绝。OrangePi 与 Phytium 的发布资源实际经过 `cargo xtask image pull` 下载、校验和解包。定制 BSP、initrd 和机器人客户机仍由板卡 runner 通过 `AXVISOR_GUEST_ASSETS` 提供。双客户机通信要求使用能绑定 `ivshmem-pci` 的客户机镜像和应用。
 
 初次本地验收未运行实体板卡 FIT、U-Boot、HTTP Boot 客户机启动、VMX、LoongArch/RISC-V 客户机及三套 OS 的全部架构矩阵。后续 CI 和定向执行记录见第 6 节；迁移、旧提交通过和运行中的任务都不等于当前提交通过。实际 FAT 媒体故障、断电恢复未验证。通用 Clippy 没有 Axvisor 的专用 lint 入口。
 

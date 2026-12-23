@@ -3,16 +3,14 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 
-use axfs_ng_vfs::{
-    MetadataUpdate, NodeFlags, NodeOps, NodePermission, OpenAccess, VfsError, VfsResult,
-};
+use axfs_ng_vfs::{NodeFlags, NodePermission, OpenAccess, VfsError, VfsResult};
 use linux_raw_sys::general::{CAP_SETFCAP, CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
 
-use super::require_proc_task;
+use super::directory::require_proc_task;
 use crate::{
     namespace::{IdMapExtent, UserIdMap, UserNamespace, UserNamespaceRef},
     pseudofs::{DirectRwFsFileOps, NodeOpsMux, SimpleFs, SpecialFsFile},
-    task::{Cred, UserTaskRef, WeakUserTaskRef, current_user_task},
+    task::{Cred, WeakUserTaskRef, current_user_task},
 };
 
 #[derive(Clone, Copy)]
@@ -290,22 +288,18 @@ fn parse_id_map(input: &[u8]) -> VfsResult<Vec<IdMapExtent>> {
 
 pub(super) fn id_map_node(
     fs: Arc<SimpleFs>,
-    task: &UserTaskRef,
+    task: WeakUserTaskRef,
     kind: IdMapKind,
-) -> VfsResult<NodeOpsMux> {
-    let credentials = task.as_thread().cred();
-    let file = SpecialFsFile::new_regular_with_perm(
+    permissions: NodePermission,
+) -> NodeOpsMux {
+    SpecialFsFile::new_regular_with_perm(
         fs,
         IdMapFile {
-            task: task.downgrade(),
+            task,
             kind,
             opened: None,
         },
-        NodePermission::from_bits_truncate(0o644),
-    );
-    file.update_metadata(MetadataUpdate {
-        owner: Some((credentials.euid, credentials.egid)),
-        ..Default::default()
-    })?;
-    Ok(file.into())
+        permissions,
+    )
+    .into()
 }

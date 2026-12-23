@@ -17,8 +17,11 @@ pub const CID_BASE: u32 = CLASS_ID | 0x900;
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deemphasis {
+    /// Disables FM de-emphasis filtering.
     Disabled = 0,
+    /// Applies the 50-microsecond FM de-emphasis time constant.
     Us50     = 1,
+    /// Applies the 75-microsecond FM de-emphasis time constant.
     Us75     = 2,
 }
 
@@ -26,12 +29,20 @@ pub enum Deemphasis {
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FmRxClassCtrl {
+    /// Menu selecting the FM de-emphasis time constant.
     TuneDeemphasis      = CID_BASE + 1,
+    /// Enables Radio Data System reception.
     RdsReception        = CID_BASE + 2,
+    /// Program type code reported by RDS.
     RdsRxPty            = CID_BASE + 3,
+    /// Program-service name decoded from RDS.
     RdsRxPsName         = CID_BASE + 4,
+    /// Radio-text string decoded from RDS.
     RdsRxRadioText      = CID_BASE + 5,
+    /// Reports whether a traffic announcement is active.
     RdsRxTrafficAnnouncement = CID_BASE + 6,
+    /// Reports whether the current program is a traffic program.
     RdsRxTrafficProgram = CID_BASE + 7,
+    /// Reports whether the current program is music or speech.
     RdsRxMusicSpeech    = CID_BASE + 8,
 }

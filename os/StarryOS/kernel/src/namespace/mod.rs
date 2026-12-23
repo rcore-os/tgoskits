@@ -15,6 +15,7 @@ pub(crate) use net::NetNamespaceView;
 pub use net::{NetNamespace, ROOT_NET_NS};
 pub(crate) use user::{IdMapExtent, UserIdMap, UserNamespaceRef, namespace_capable};
 pub use user::{ROOT_USER_NS, UserNamespace};
+pub(crate) use uts::version_banner;
 pub use uts::{ROOT_UTS_NS, UtNamespace, build_utsname};
 
 use crate::sync::RawSpinLock;

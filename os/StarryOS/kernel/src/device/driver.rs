@@ -15,6 +15,12 @@ pub enum DeviceOpenAction {
 
 /// Trait for device operations.
 pub trait DeviceDriver: Send + Sync {
+    /// Captures an already ACTIVE immutable backing, never a future binding.
+    /// The DeviceOpen adapter retains the actual open lease in this snapshot.
+    fn prepare_data(&self) -> VfsResult<ax_fs_ng::file::FileDataHandle> {
+        Err(VfsError::OperationNotSupported)
+    }
+
     /// Returns the addressable byte length, independently of stat's size field.
     fn len(&self) -> VfsResult<u64> {
         Ok(0)

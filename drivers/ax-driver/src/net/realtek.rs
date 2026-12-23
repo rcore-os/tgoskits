@@ -42,7 +42,7 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         endpoint.status()
     );
 
-    let dma = crate::pci::device_dma(probe.info(), RTL8125_DMA_MASK)?;
+    let dma = crate::pci::device_dma(&probe, RTL8125_DMA_MASK)?;
 
     probe.endpoint_mut().update_command(|mut cmd| {
         cmd.insert(CommandRegister::MEMORY_ENABLE | CommandRegister::BUS_MASTER_ENABLE);

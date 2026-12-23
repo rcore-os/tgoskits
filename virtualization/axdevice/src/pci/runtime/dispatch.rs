@@ -1,14 +1,16 @@
-use alloc::{string::ToString, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, string::ToString, sync::Arc, vec::Vec};
+use core::fmt;
 
+use ax_sync::MutexGuard;
 use axdevice_base::{DeviceContext, DeviceError, DeviceId, DeviceResult, RoutedDeviceGrant};
 
 use super::{
-    super::{PciBdf, PciError, ResolvedPciTopology},
+    super::{PciBdf, PciError, ResolvedPciTopology, capability::PARTIAL_EFFECT_ACCESS},
     DeviceManagerResult, EndpointRouteToken, PciBarAccess, PciRootBinding,
     cleanup::PciBindingLease,
     endpoint::{
-        EndpointIrqTransitionPermit, LegacyPciEndpointContext, OwnerPciEndpointContext,
-        PciEndpointContext, PciFunction, RoutedPciEndpointContext,
+        BarAssignment, EndpointIrqTransitionPermit, LegacyPciEndpointContext,
+        OwnerPciEndpointContext, PciEndpointContext, PciFunction, RoutedPciEndpointContext,
     },
     lifecycle::{
         BindingLifecycleState, PendingIrqWithdrawal, retry_pending_irq_withdrawals,
@@ -19,8 +21,17 @@ use super::{
 };
 use crate::{
     AccessWidth, DeviceManagerError, DeviceNodeId,
-    pci::root::{PciConfigReadOutcome, PciConfigWriteOutcome},
+    pci::root::{
+        PciConfigReadOutcome, PciConfigWriteChange, PciConfigWriteOutcome,
+        PciConfigWriteTransaction,
+    },
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigConsumer {
+    Synchronous,
+    Control,
+}
 
 impl PciRootBinding {
     /// Runs one runtime-owned endpoint poll while its current IRQ admission is held.
@@ -79,7 +90,14 @@ impl PciRootBinding {
         Arc::ptr_eq(self.root.topology_arc(), topology)
     }
 
+    /// Resets every route of this root back to power-on state, including
+    /// endpoint-owned state through `PciFunction::reset`.
+    pub fn reset(&self) -> DeviceManagerResult {
+        self.reset_lifecycle()
+    }
+
     pub(crate) fn reset_lifecycle(&self) -> DeviceManagerResult {
+        self.reject_same_thread_config_lifecycle_reentry("reset PCI root binding")?;
         let operation = self.begin_reset_operation()?;
         let result = self.reset_routes();
         if result.is_err() {
@@ -150,6 +168,7 @@ impl PciRootBinding {
     /// finished, so a failed stop leaves the endpoint hardware and its owners
     /// reachable for a later retry instead of a false success.
     pub(crate) fn stop_lifecycle(&self) -> DeviceManagerResult {
+        self.reject_same_thread_config_lifecycle_reentry("stop PCI root binding")?;
         // A dead binding that no longer owns endpoint routes already released
         // its hardware, so repeating the stop is an idempotent success. A dead
         // binding that still owns routes failed earlier and must report that
@@ -165,14 +184,14 @@ impl PciRootBinding {
                 })
             };
         }
-        // Route withdrawal is the first linearization point: no route may stay
-        // reachable while the stop owner closes admissions below.
-        self.root.unbind_all_routes();
         let mut lifecycle = self.begin_stop_operation();
         lifecycle.wait_for_claim()?;
         // Phase one: close route admissions and wait for in-flight claims. The
-        // endpoint owners and their hardware are still held here.
+        // endpoint owners and their hardware are still held here. Route removal
+        // follows the drain so it cannot invalidate a config transaction while
+        // its routed callback/commit scope is still active.
         self.router.close_admissions_and_drain()?;
+        self.root.unbind_all_routes();
         self.drain_pending_binding_withdrawals()?;
         // Phase two: join endpoint workers, then release their owners and
         // withdraw their IRQ sources.
@@ -190,6 +209,20 @@ impl PciRootBinding {
 
     fn is_running(&self) -> bool {
         self.lifecycle.lock().state == BindingLifecycleState::Running
+    }
+
+    fn reject_same_thread_config_lifecycle_reentry(
+        &self,
+        operation: &'static str,
+    ) -> DeviceManagerResult {
+        if self.root.config_write_owned_by_current() {
+            return Err(DeviceManagerError::InvalidState {
+                operation,
+                detail: "a PCI config callback cannot wait on its own delayed config transaction"
+                    .into(),
+            });
+        }
+        Ok(())
     }
 
     fn reset_routes(&self) -> DeviceManagerResult {
@@ -261,6 +294,17 @@ impl PciRootBinding {
             self.rollback_unpublished_endpoint(&token, function);
             return Err(error.into());
         }
+        // Direct-mapped BAR support: hand the resolved BAR table to the
+        // endpoint before the lease is returned; a failing endpoint rolls
+        // the whole bind back.
+        if let Err(error) = function.notify_bar_assignment(&self.bar_assignments(function_id)) {
+            if registered && let Some(grants) = routed_grants {
+                grants.pop();
+            }
+            self.root.unbind_route_for_binding(&token);
+            self.rollback_unpublished_endpoint(&token, function);
+            return Err(DeviceManagerError::Device(error));
+        }
         if let Err(error) = lifecycle.finish_restore() {
             // The route publication itself succeeded. Deferred withdrawals
             // remove their routes before reporting an IRQ cleanup failure, so
@@ -271,6 +315,22 @@ impl PciRootBinding {
             binding: self.clone(),
             token,
         })
+    }
+
+    /// Collects the resolved BAR table of one function for bind-time
+    /// notification.
+    fn bar_assignments(&self, function_id: &DeviceNodeId) -> Vec<BarAssignment> {
+        self.root
+            .topology()
+            .function(function_id)
+            .map(|function| {
+                function
+                    .bars()
+                    .iter()
+                    .map(|bar| BarAssignment::new(bar.index, bar.address, bar.size))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn validate_config_effect_contract(
@@ -441,11 +501,16 @@ impl PciRootBinding {
         offset: crate::ConfigOffset,
         width: AccessWidth,
     ) -> DeviceResult<u64> {
-        match self
-            .root
-            .prepare_read_config(bdf, offset, width)
-            .map_err(pci_config_error)?
-        {
+        let prepared = match self.root.prepare_read_config(bdf, offset, width) {
+            Ok(prepared) => prepared,
+            Err(error) if split_config_effect_read(&error, width) => {
+                return read_config_halfwords(offset, |half| {
+                    self.read_config(bdf, half, AccessWidth::Word)
+                });
+            }
+            Err(error) => return Err(pci_config_error(error)),
+        };
+        match prepared {
             PciConfigReadOutcome::Value(value) => Ok(value),
             PciConfigReadOutcome::DynamicStatus {
                 token,
@@ -487,6 +552,15 @@ impl PciRootBinding {
     }
 
     /// Dispatches one complete config-space write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeviceError::InvalidState`] when the accessed function hands
+    /// its delayed config commits to the VM control owner. That handoff needs
+    /// the control plane's own scoped endpoint lease, access and DMA drain, and
+    /// joint publication proof, so this synchronous consumer refuses it before
+    /// the endpoint is notified and drops the reservation instead of
+    /// publishing.
     pub fn write_config(
         &self,
         bdf: PciBdf,
@@ -494,11 +568,12 @@ impl PciRootBinding {
         width: AccessWidth,
         value: u64,
     ) -> DeviceResult {
-        match self
-            .root
-            .prepare_write_config(bdf, offset, width, value)
-            .map_err(pci_config_error)?
-        {
+        let mut config_write = self.acquire_config_write_lock(bdf)?;
+        let prepared = self.prepare_config_write(bdf, offset, width, value)?;
+        if !config_write_delays_publication(&prepared) {
+            drop(config_write.take());
+        }
+        match prepared {
             PciConfigWriteOutcome::Complete => Ok(()),
             PciConfigWriteOutcome::Effect {
                 token,
@@ -508,13 +583,22 @@ impl PciRootBinding {
                 endpoint.write_config_effect(*effect, context)
             }),
             PciConfigWriteOutcome::CommandChanged { token, command } => {
-                let Some(token) = token else {
-                    return Ok(());
-                };
                 self.dispatch_legacy(&token, command.bus_master_enable(), |endpoint, context| {
                     endpoint.command_changed(command, context)
                 })
             }
+            PciConfigWriteOutcome::BarRelocated {
+                token,
+                bar,
+                gpa,
+                revision,
+            } => self.dispatch_legacy(&token, false, |endpoint, _context| {
+                endpoint.notify_bar_relocated(bar, gpa, revision)
+            }),
+            PciConfigWriteOutcome::Delayed(intent) => self
+                .publish_delayed_config_write(intent, |route, dma_enabled, notify| {
+                    self.dispatch_legacy(route, dma_enabled, notify)
+                }),
         }
     }
 
@@ -527,11 +611,19 @@ impl PciRootBinding {
         width: AccessWidth,
         context: &mut dyn DeviceContext,
     ) -> DeviceResult<u64> {
-        match self
-            .root
-            .prepare_read_config(bdf, offset, width)
-            .map_err(pci_config_error)?
-        {
+        let prepared = match self.root.prepare_read_config(bdf, offset, width) {
+            Ok(prepared) => prepared,
+            // PCI capability headers and their first register share a dword.
+            // Read both halfwords through the endpoint route to preserve the
+            // live value of endpoint-owned fields during enumeration.
+            Err(error) if split_config_effect_read(&error, width) => {
+                return read_config_halfwords(offset, |half| {
+                    self.read_config_with_context(bdf, half, AccessWidth::Word, context)
+                });
+            }
+            Err(error) => return Err(pci_config_error(error)),
+        };
+        match prepared {
             PciConfigReadOutcome::Value(value) => Ok(value),
             PciConfigReadOutcome::DynamicStatus {
                 token,
@@ -566,6 +658,13 @@ impl PciRootBinding {
 
     /// Dispatches a config write effect through an authenticated runtime
     /// context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeviceError::InvalidState`] under the same control-owned
+    /// handoff condition as [`Self::write_config`]: presenting an authenticated
+    /// `DeviceContext` does not substitute for the VM control plane's scoped
+    /// lease, drain, and joint publication.
     pub fn write_config_with_context(
         &self,
         bdf: PciBdf,
@@ -574,33 +673,353 @@ impl PciRootBinding {
         value: u64,
         context: &mut dyn DeviceContext,
     ) -> DeviceResult {
-        match self
-            .root
-            .prepare_write_config(bdf, offset, width, value)
-            .map_err(pci_config_error)?
-        {
-            PciConfigWriteOutcome::Complete => Ok(()),
+        self.dispatch_config_write(
+            bdf,
+            offset,
+            width,
+            value,
+            context,
+            ConfigConsumer::Synchronous,
+        )
+        .map(|_| ())
+    }
+
+    /// Returns the exact unpublished reservation to the VM owner. An immediate
+    /// write has already notified its endpoint and returns no reservation.
+    pub(crate) fn write_config_with_context_owned(
+        &self,
+        bdf: PciBdf,
+        offset: crate::ConfigOffset,
+        width: AccessWidth,
+        value: u64,
+        context: &mut dyn DeviceContext,
+    ) -> DeviceResult<Option<PciOwnedConfigWrite>> {
+        self.dispatch_config_write(bdf, offset, width, value, context, ConfigConsumer::Control)
+    }
+
+    fn dispatch_config_write(
+        &self,
+        bdf: PciBdf,
+        offset: crate::ConfigOffset,
+        width: AccessWidth,
+        value: u64,
+        context: &mut dyn DeviceContext,
+        consumer: ConfigConsumer,
+    ) -> DeviceResult<Option<PciOwnedConfigWrite>> {
+        let mut config_write = self.acquire_config_write_lock(bdf)?;
+        let prepared = self.prepare_config_write(bdf, offset, width, value)?;
+        if !config_write_delays_publication(&prepared) {
+            drop(config_write.take());
+        }
+        match prepared {
+            PciConfigWriteOutcome::Complete => Ok(None),
             PciConfigWriteOutcome::Effect {
                 token,
                 command,
                 effect,
-            } => self.dispatch_with_context(
-                &token,
-                command.bus_master_enable(),
-                context,
-                |endpoint, context| endpoint.write_config_effect(*effect, context),
-            ),
+            } => {
+                self.dispatch_with_context(
+                    &token,
+                    command.bus_master_enable(),
+                    context,
+                    |endpoint, context| endpoint.write_config_effect(*effect, context),
+                )?;
+                Ok(None)
+            }
             PciConfigWriteOutcome::CommandChanged { token, command } => {
-                let Some(token) = token else {
-                    return Ok(());
-                };
                 self.dispatch_with_context(
                     &token,
                     command.bus_master_enable(),
                     context,
                     |endpoint, context| endpoint.command_changed(command, context),
-                )
+                )?;
+                Ok(None)
+            }
+            PciConfigWriteOutcome::BarRelocated {
+                token,
+                bar,
+                gpa,
+                revision,
+            } => {
+                self.dispatch_with_context(&token, false, context, |endpoint, _context| {
+                    endpoint.notify_bar_relocated(bar, gpa, revision)
+                })?;
+                Ok(None)
+            }
+            PciConfigWriteOutcome::Delayed(intent) => {
+                if consumer == ConfigConsumer::Synchronous
+                    || !intent.route().defers_commit_to_control()
+                {
+                    self.publish_delayed_config_write(intent, |route, dma_enabled, notify| {
+                        self.dispatch_with_context(route, dma_enabled, context, notify)
+                    })?;
+                    return Ok(None);
+                }
+                self.authenticate_owned_config_route(&intent, context)?;
+                drop(config_write.take());
+                Ok(Some(PciOwnedConfigWrite::new(self.host.clone(), intent)))
             }
         }
     }
+
+    /// Proves that one prepared transition may leave this call for the
+    /// caller's control owner.
+    ///
+    /// The synchronous dispatcher reaches an endpoint through
+    /// [`Self::dispatch_with_context`], which leases the recorded route and
+    /// runs the callback inside the caller's routed context. A handoff has no
+    /// callback to run, so it repeats exactly those two validation steps for the
+    /// exact route the root prepared the transition for: it leases that route
+    /// and requires the caller's own [`DeviceContext`] to enter the route's
+    /// grant. Nothing is notified, no root state changes, and no context is
+    /// invented on behalf of a caller that cannot enter the grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns the route's own admission error when the recorded route is no
+    /// longer current, the context's error when it refuses the grant, and
+    /// [`DeviceError::InvalidState`] when it returns without entering it.
+    fn authenticate_owned_config_route(
+        &self,
+        intent: &PciConfigWriteTransaction,
+        context: &mut dyn DeviceContext,
+    ) -> DeviceResult {
+        let dma_enabled = match intent.change() {
+            PciConfigWriteChange::Command { candidate, .. } => candidate.bus_master_enable(),
+            PciConfigWriteChange::Bar { .. } => false,
+        };
+        let lease = self.router.lease(intent.route(), dma_enabled)?;
+        let grant = lease.grant.clone();
+        let mut entered = false;
+        let mut enter = |_nested: &mut dyn DeviceContext| {
+            entered = true;
+            Ok(())
+        };
+        context.with_routed_device(&grant, &mut enter)?;
+        if entered {
+            Ok(())
+        } else {
+            Err(DeviceError::InvalidState {
+                operation: "hand a PCI config transition to its VM control owner",
+                detail: alloc::format!(
+                    "function {} was prepared on an endpoint route its context did not enter",
+                    intent.bdf()
+                ),
+            })
+        }
+    }
+
+    /// Reserve the change under the root lock. The reservation can outlive
+    /// the per-function writer guard without publishing any endpoint state.
+    pub(crate) fn prepare_config_write(
+        &self,
+        bdf: PciBdf,
+        offset: crate::ConfigOffset,
+        width: AccessWidth,
+        value: u64,
+    ) -> DeviceResult<PciConfigWriteOutcome> {
+        self.root
+            .prepare_write_config(bdf, offset, width, value)
+            .map_err(pci_config_error)
+    }
+
+    /// Synchronous endpoints accept their candidate before the root commits
+    /// it. Control-owned routes must leave through the vCPU reply channel.
+    fn publish_delayed_config_write(
+        &self,
+        intent: PciConfigWriteTransaction,
+        dispatch: impl FnOnce(
+            &EndpointRouteToken,
+            bool,
+            &mut dyn FnMut(&Arc<dyn PciFunction>, &mut dyn PciEndpointContext) -> DeviceResult,
+        ) -> DeviceResult,
+    ) -> DeviceResult {
+        if intent.route().defers_commit_to_control() {
+            return Err(DeviceError::InvalidState {
+                operation: "publish PCI config transition",
+                detail: alloc::format!(
+                    "function {} hands its delayed config commits to the VM control owner",
+                    intent.bdf()
+                ),
+            });
+        }
+        // Advisory refusal before an endpoint sees the transition. Commit
+        // repeats every check under the root state lock that publishes it.
+        intent.recheck().map_err(pci_config_error)?;
+        let route = intent.route().clone();
+        let change = intent.change();
+        let mut intent = Some(intent);
+        match change {
+            PciConfigWriteChange::Command { candidate, .. } => {
+                let mut notify =
+                    |endpoint: &Arc<dyn PciFunction>, context: &mut dyn PciEndpointContext| {
+                        let result = endpoint.command_changed(candidate, context);
+                        self.finish_config_write(intent.take(), result)
+                    };
+                dispatch(&route, candidate.bus_master_enable(), &mut notify)
+            }
+            PciConfigWriteChange::Bar {
+                bar,
+                candidate,
+                revision,
+                ..
+            } => {
+                let mut notify =
+                    |endpoint: &Arc<dyn PciFunction>, _context: &mut dyn PciEndpointContext| {
+                        let result = endpoint.notify_bar_relocated(bar, candidate, revision);
+                        self.finish_config_write(intent.take(), result)
+                    };
+                dispatch(&route, false, &mut notify)
+            }
+        }
+    }
+
+    /// Serializes config preparation for one BDF.
+    ///
+    /// The lock order is BDF writer lock, root state lock, router admission,
+    /// then the authenticated routed context. The caller releases the lock
+    /// after preparation unless the result owns a delayed transaction; those
+    /// transactions keep it through callback completion and commit/cancel.
+    /// DeviceRuntime MMIO dispatch itself is lock-free and its memory context
+    /// is stack-scoped, so there is no reverse path that can acquire this lock.
+    fn acquire_config_write_lock(&self, bdf: PciBdf) -> DeviceResult<Option<MutexGuard<'_, ()>>> {
+        let Some(lock) = self.root.config_write_lock(bdf) else {
+            return Ok(None);
+        };
+        if self.root.config_write_owned_by_current() {
+            return Err(DeviceError::InvalidState {
+                operation: "serialize PCI configuration write",
+                detail: "a PCI config callback cannot acquire another BDF writer".into(),
+            });
+        }
+        Ok(Some(lock.lock()))
+    }
+
+    fn finish_config_write(
+        &self,
+        transaction: Option<PciConfigWriteTransaction>,
+        result: DeviceResult,
+    ) -> DeviceResult {
+        match result {
+            Ok(()) => {
+                #[cfg(test)]
+                if transaction.is_some() {
+                    self.notify_config_commit_hook();
+                }
+                transaction.map_or(Ok(()), |transaction| {
+                    transaction.commit().map_err(pci_config_error)
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// One endpoint-owned PCI config transition prepared by a guest write.
+///
+/// The value is the complete record of that transition: it owns the root
+/// reservation, the exact endpoint route identity and the committed and
+/// candidate description, and it is what the vCPU exit hands to the VM control
+/// owner instead of publishing it. Nothing is guest-visible when it is created
+/// and nothing becomes visible while it is merely held: config reads, the
+/// decode route and every stage-2 effect still describe the previous state, and
+/// the endpoint has not been notified.
+///
+/// Dropping an unpublished value cancels its reservation.
+pub struct PciOwnedConfigWrite {
+    host: DeviceNodeId,
+    transaction: Box<PciConfigWriteTransaction>,
+}
+
+/// A direct BAR candidate and the infallible endpoint publication step.
+pub struct PciDirectChange {
+    /// Device that owns this mapping.
+    pub owner: DeviceNodeId,
+    /// Complete mapping after the transition, absent when decoding is off.
+    pub plan: Option<Arc<crate::IvshmemDirectPlan>>,
+    /// Updates the endpoint after the previous translations are retired.
+    pub publish: Box<dyn FnOnce() + Send>,
+}
+
+/// A reserved PCI change authenticated against a suspended endpoint.
+pub struct PausedPciWrite {
+    transaction: Box<PciConfigWriteTransaction>,
+    change: PciDirectChange,
+}
+
+impl PausedPciWrite {
+    /// Mapping to include in the candidate translation root.
+    pub fn mapping(&self) -> (&DeviceNodeId, Option<&Arc<crate::IvshmemDirectPlan>>) {
+        (&self.change.owner, self.change.plan.as_ref())
+    }
+
+    /// Publishes the root and endpoint state while the VM remains suspended.
+    pub fn commit(self) -> DeviceResult {
+        self.transaction.commit_paused().map_err(pci_config_error)?;
+        (self.change.publish)();
+        Ok(())
+    }
+}
+
+impl PciOwnedConfigWrite {
+    fn new(host: DeviceNodeId, transaction: PciConfigWriteTransaction) -> Self {
+        Self {
+            host,
+            transaction: Box::new(transaction),
+        }
+    }
+
+    pub(crate) fn prepare(
+        self,
+        roots: &alloc::collections::BTreeMap<DeviceNodeId, Arc<PciRootBinding>>,
+    ) -> DeviceResult<PausedPciWrite> {
+        let binding = roots.get(&self.host).ok_or(DeviceError::NotFound)?;
+        let route = self.transaction.route();
+        if !route.is_drained() || !binding.is_running() {
+            return Err(DeviceError::InvalidState {
+                operation: "prepare PCI transition",
+                detail: "endpoint must be suspended and drained".into(),
+            });
+        }
+        self.transaction.recheck().map_err(pci_config_error)?;
+        let endpoint = binding.router.endpoint(route)?;
+        let change = endpoint.prepare_direct_change(self.transaction.change())?;
+        Ok(PausedPciWrite {
+            transaction: self.transaction,
+            change,
+        })
+    }
+
+    /// Returns the function whose config transition is still unpublished.
+    pub fn bdf(&self) -> PciBdf {
+        self.transaction.bdf()
+    }
+}
+
+impl fmt::Debug for PciOwnedConfigWrite {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PciOwnedConfigWrite")
+            .field("function", &self.transaction.bdf().to_string())
+            .finish()
+    }
+}
+
+fn config_write_delays_publication(outcome: &PciConfigWriteOutcome) -> bool {
+    matches!(outcome, PciConfigWriteOutcome::Delayed(_))
+}
+
+fn split_config_effect_read(error: &PciError, width: AccessWidth) -> bool {
+    width == AccessWidth::Dword
+        && matches!(error, PciError::InvalidConfigAccess { detail, .. } if *detail == PARTIAL_EFFECT_ACCESS)
+}
+
+fn read_config_halfwords(
+    offset: crate::ConfigOffset,
+    mut read_word: impl FnMut(crate::ConfigOffset) -> DeviceResult<u64>,
+) -> DeviceResult<u64> {
+    let low = read_word(offset)?;
+    let high_offset = crate::ConfigOffset::new(offset.value() + 2).map_err(pci_config_error)?;
+    let high = read_word(high_offset)?;
+    Ok(low | (high << 16))
 }

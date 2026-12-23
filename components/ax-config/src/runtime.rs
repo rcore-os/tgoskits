@@ -1,6 +1,6 @@
 use std::{alloc::Layout, env, num::ParseIntError};
 
-use crate::{ConfigError, NoHzFullCpus, RuntimeOptions};
+use crate::{ConfigError, LogicalCpuList, RuntimeOptions};
 
 /// Default fixed CPU capacity, independent of discovered online CPU count.
 pub const DEFAULT_CPU_CAPACITY: usize = 16;
@@ -15,10 +15,18 @@ const PAGE_SIZE: usize = 4096;
 /// Raw environment snapshot for one build request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeEnv {
+    /// Raw `SMP` environment value, if present.
     pub smp: Option<String>,
+    /// Raw `AX_TASK_STACK_SIZE` environment value, if present.
     pub task_stack_size: Option<String>,
+    /// Raw `AX_SCHEDULER_TICK_MS` environment value, if present.
     pub scheduler_tick_ms: Option<String>,
+    /// Raw `AX_NOHZ_FULL` environment value, if present.
     pub nohz_full: Option<String>,
+    /// Raw `AX_EXCLUSIVE_CPU_POOL` environment value, if present.
+    pub exclusive_cpu_pool: Option<String>,
+    /// Raw `AX_HOUSEKEEPING_CPUS` environment value, if present.
+    pub housekeeping_cpus: Option<String>,
 }
 
 /// Effective runtime values returned by [`resolve_runtime`].
@@ -27,10 +35,18 @@ pub struct RuntimeEnv {
 /// nonzero, stack-layout and finite-clock-domain constraints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeValues {
+    /// Effective nonzero logical CPU capacity.
     pub cpu_capacity: usize,
+    /// Validated task stack size in bytes.
     pub task_stack_size: usize,
+    /// Validated scheduler tick interval in milliseconds.
     pub scheduler_tick_ms: u64,
-    pub nohz_full: NoHzFullCpus,
+    /// Logical CPUs selected for adaptive scheduler ticks.
+    pub nohz_full: LogicalCpuList,
+    /// Logical CPUs reserved for host-wide exclusive leases.
+    pub exclusive_cpu_pool: LogicalCpuList,
+    /// Shared logical CPUs available for ordinary host IRQ and worker placement.
+    pub housekeeping_cpus: LogicalCpuList,
 }
 
 impl RuntimeEnv {
@@ -44,6 +60,8 @@ impl RuntimeEnv {
             task_stack_size: capture("AX_TASK_STACK_SIZE")?,
             scheduler_tick_ms: capture("AX_SCHEDULER_TICK_MS")?,
             nohz_full: capture("AX_NOHZ_FULL")?,
+            exclusive_cpu_pool: capture("AX_EXCLUSIVE_CPU_POOL")?,
+            housekeeping_cpus: capture("AX_HOUSEKEEPING_CPUS")?,
         })
     }
 }
@@ -97,18 +115,29 @@ pub fn resolve_runtime(
         parse_u64,
     )?;
     checked_tick_interval_nanos(scheduler_tick_ms)?;
-    let nohz_full = match (options.nohz_full, env.nohz_full.as_deref()) {
-        (Some(cpus), _) => cpus,
-        (None, Some(cpus)) => cpus
-            .parse::<NoHzFullCpus>()
-            .map_err(|expected| ConfigError::invalid("AX_NOHZ_FULL", cpus, expected))?,
-        (None, None) => NoHzFullCpus::default(),
-    };
-    if !nohz_full.fits(cpu_capacity) {
+    let nohz_full = resolve_cpu_list(
+        options.nohz_full,
+        env.nohz_full.as_deref(),
+        "runtime.nohz_full",
+        cpu_capacity,
+    )?;
+    let exclusive_cpu_pool = resolve_cpu_list(
+        options.exclusive_cpu_pool,
+        env.exclusive_cpu_pool.as_deref(),
+        "runtime.exclusive_cpu_pool",
+        cpu_capacity,
+    )?;
+    let housekeeping_cpus = resolve_cpu_list(
+        options.housekeeping_cpus,
+        env.housekeeping_cpus.as_deref(),
+        "runtime.housekeeping_cpus",
+        cpu_capacity,
+    )?;
+    if exclusive_cpu_pool.mask() & housekeeping_cpus.mask() != 0 {
         return Err(ConfigError::invalid(
-            "runtime.nohz_full",
-            nohz_full,
-            "logical CPUs below the configured CPU capacity",
+            "runtime.housekeeping_cpus",
+            housekeeping_cpus,
+            "logical CPUs outside the exclusive CPU pool",
         ));
     }
     Ok(RuntimeValues {
@@ -116,6 +145,8 @@ pub fn resolve_runtime(
         task_stack_size,
         scheduler_tick_ms,
         nohz_full,
+        exclusive_cpu_pool,
+        housekeeping_cpus,
     })
 }
 
@@ -126,10 +157,35 @@ pub fn load_build_env() -> Result<RuntimeValues, ConfigError> {
         "AX_TASK_STACK_SIZE",
         "AX_SCHEDULER_TICK_MS",
         "AX_NOHZ_FULL",
+        "AX_EXCLUSIVE_CPU_POOL",
+        "AX_HOUSEKEEPING_CPUS",
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
     resolve_runtime(None, RuntimeOptions::default(), &RuntimeEnv::capture()?)
+}
+
+fn resolve_cpu_list(
+    typed: Option<LogicalCpuList>,
+    raw: Option<&str>,
+    field: &'static str,
+    cpu_capacity: usize,
+) -> Result<LogicalCpuList, ConfigError> {
+    let cpus = match (typed, raw) {
+        (Some(cpus), _) => cpus,
+        (None, Some(cpus)) => cpus
+            .parse::<LogicalCpuList>()
+            .map_err(|expected| ConfigError::invalid(field, cpus, expected))?,
+        (None, None) => LogicalCpuList::default(),
+    };
+    if !cpus.fits(cpu_capacity) {
+        return Err(ConfigError::invalid(
+            field,
+            cpus,
+            "logical CPUs below the configured CPU capacity",
+        ));
+    }
+    Ok(cpus)
 }
 
 fn capture(field: &'static str) -> Result<Option<String>, ConfigError> {

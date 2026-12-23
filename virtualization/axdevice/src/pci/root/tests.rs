@@ -108,6 +108,16 @@ fn absent_functions_read_all_ones_and_ignore_writes() {
 }
 
 #[test]
+fn delayed_config_transaction_is_owned_and_send() {
+    fn assert_send_static<T: Send + 'static>() {}
+
+    // The delayed-config token is resolved by whichever executor commits or
+    // cancels it, so it must neither borrow the root nor retain the root state
+    // lock, an admission lease, or a BDF writer guard.
+    assert_send_static::<PciConfigWriteTransaction>();
+}
+
+#[test]
 fn binding_reservation_releases_command_gate_when_dropped() {
     let (root, endpoint_bdf, _) = root_with_bar();
     let function_id = node("endpoint");
@@ -383,6 +393,57 @@ fn bar_probe_reports_size_without_changing_the_runtime_route() {
         0xffff_0000
     );
     assert!(root.resolve_bar(bar_base, AccessWidth::Byte).is_some());
+}
+
+#[test]
+fn fixed_prefetchable_bar_keeps_its_decode_and_attributes() {
+    let bar2 = PciBarIndex::new(2).unwrap();
+    let endpoint = function("fixed")
+        .with_bar(
+            PciMemoryBar::new(bar2, BAR_SIZE)
+                .unwrap()
+                .prefetchable()
+                .with_decode_policy(PciBarDecodePolicy::Fixed)
+                .with_address(ResourceRequest::Fixed(APERTURE_START)),
+        )
+        .unwrap();
+    let mut builder = PciTopologyBuilder::new();
+    builder.add_function(endpoint).unwrap();
+    let topology = Arc::new(builder.resolve(APERTURE_START..APERTURE_END).unwrap());
+    let resolved = topology.function(&node("fixed")).unwrap();
+    assert!(resolved.bar(bar2).unwrap().prefetchable());
+    let bdf = resolved.bdf();
+    let root = PciRootState::new(topology);
+    root.write_config(bdf, offset(4), AccessWidth::Word, 2)
+        .unwrap();
+
+    let relocated = APERTURE_START + BAR_SIZE;
+    root.write_config(bdf, offset(0x18), AccessWidth::Dword, relocated)
+        .unwrap();
+    assert_eq!(
+        root.read_config(bdf, offset(0x18), AccessWidth::Dword)
+            .unwrap(),
+        APERTURE_START | 0x8
+    );
+    assert!(
+        root.resolve_bar(APERTURE_START, AccessWidth::Byte)
+            .is_some()
+    );
+    assert!(root.resolve_bar(relocated, AccessWidth::Byte).is_none());
+
+    root.write_config(bdf, offset(0x18), AccessWidth::Dword, u64::from(u32::MAX))
+        .unwrap();
+    assert_eq!(
+        root.read_config(bdf, offset(0x18), AccessWidth::Dword)
+            .unwrap(),
+        (!(BAR_SIZE - 1) & 0xffff_fff0) | 0x8
+    );
+    root.reset().unwrap();
+    assert_eq!(
+        root.read_config(bdf, offset(0x18), AccessWidth::Dword)
+            .unwrap(),
+        APERTURE_START | 0x8
+    );
 }
 
 #[test]

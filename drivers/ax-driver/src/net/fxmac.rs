@@ -22,6 +22,7 @@ use rdrive::{DriverGeneric, probe::fdt::ResourcePrepareConfig};
 
 use crate::{binding_info_from_fdt, net::PlatformDeviceNet};
 
+/// Stable name used for FXMAC registrations and diagnostics.
 pub const DEVICE_NAME: &str = "fxmac";
 
 const DRIVER_NAME: &str = "cdns,phytium-gem-1.0";
@@ -420,10 +421,7 @@ impl IRxQueue for FxmacRxQueue {
         let mut buffer = rx_state.rx_buffers.pop_front()?;
         let len = cmp::min(packet.len(), buffer.capacity());
         buffer.write_with_cpu(|target| target[..len].copy_from_slice(&packet[..len]));
-        Some(RxCompletion {
-            buffer,
-            packet_len: len,
-        })
+        Some(RxCompletion::from_cpu(buffer, len))
     }
 }
 

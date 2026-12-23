@@ -22,14 +22,27 @@ const ZSTD_MAGIC: &[u8] = b"\x28\xb5\x2f\xfd";
 const MAX_ZSTD_WINDOW_SIZE: usize = 32 * 1024 * 1024;
 const MAX_INFLATED_SIZE: usize = 1024 * 1024 * 1024;
 
+/// Errors produced while parsing or unpacking an initramfs archive.
 #[derive(Debug)]
 pub enum InitramfsError {
-    Corrupt(&'static str),
+    /// The archive structure, padding, checksum, or header is malformed.
+    Corrupt(
+        /// Description of the violated archive invariant.
+        &'static str,
+    ),
+    /// The input is neither a supported cpio stream nor gzip-compressed cpio.
     UnsupportedCompression,
+    /// An archive member path is absolute, traverses `..`, or otherwise invalid.
     InvalidPath,
+    /// A filename or symbolic-link target is not valid UTF-8.
     InvalidText,
+    /// Archive offsets or inflated data exceed the supported size limit.
     TooLarge,
-    Filesystem(VfsError),
+    /// A VFS operation failed while applying an archive entry.
+    Filesystem(
+        /// Underlying virtual filesystem error.
+        VfsError,
+    ),
 }
 
 impl From<VfsError> for InitramfsError {
@@ -38,9 +51,12 @@ impl From<VfsError> for InitramfsError {
     }
 }
 
+/// Counts of archives and entries applied by [`unpack_sources`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct UnpackReport {
+    /// Number of cpio archives processed, including archives inside gzip streams.
     pub archives: usize,
+    /// Number of non-trailer entries successfully applied to the root filesystem.
     pub entries: usize,
 }
 

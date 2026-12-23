@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     build::CommonConfig,
     context::{AppContext, WorkspaceContext},
-    support::ovmf::OvmfFirmware,
+    support::{ovmf::OvmfFirmware, process::output_tail},
 };
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(75);
@@ -41,8 +41,8 @@ impl QemuChild {
         let stderr = fs::read_to_string(root.join("qemu-stderr.log")).unwrap_or_default();
         bail!(
             "QEMU exited before the test completed: {status}; serial tail:\n{}\nstderr tail:\n{}",
-            tail(&serial, 4096),
-            tail(&stderr, 4096),
+            output_tail(&serial, 4096),
+            output_tail(&stderr, 4096),
         )
     }
 }
@@ -54,16 +54,6 @@ impl Drop for QemuChild {
             let _ = child.wait();
         }
     }
-}
-
-fn tail(text: &str, limit: usize) -> String {
-    text.chars()
-        .rev()
-        .take(limit)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -261,7 +251,7 @@ async fn status(
     let log = fs::read_to_string(root.join("ota-qemu.log")).unwrap_or_default();
     bail!(
         "OTA status timed out: {last}; QEMU serial tail:\n{}",
-        tail(&log, 2048)
+        output_tail(&log, 2048)
     )
 }
 
@@ -374,7 +364,7 @@ async fn build_boot_kernels(
     Ok(BootKernels { cmdline, initramfs })
 }
 
-pub(super) async fn test_direct_ota(
+pub(crate) async fn test_direct_ota(
     workspace: &WorkspaceContext,
     target: &str,
     server_only: bool,
@@ -764,7 +754,7 @@ fn create_esp_image(profile: QemuProfile, root: &Path, disk_path: &Path) -> anyh
     disk.set_len(ESP_SIZE)?;
     disk.seek(SeekFrom::Start(0))?;
     format_volume(
-        &mut disk,
+        &mut fatfs::StdIoWrapper::new(&mut disk),
         FormatVolumeOptions::new()
             .fat_type(FatType::Fat32)
             .volume_label(*b"OSTOOLBOOT "),
@@ -778,13 +768,13 @@ fn create_esp_image(profile: QemuProfile, root: &Path, disk_path: &Path) -> anyh
         root_dir.create_dir("EFI/BOOT")?;
         root_dir.create_dir("EFI/AXLOADER")?;
         copy_into_fat(
-            &root_dir,
+            &fs,
             &format!("EFI/BOOT/{}", profile.boot_filename),
             &fs::read(root.join(profile.boot_filename))?,
         )?;
         for name in ["A.EFI", "B.EFI", "STATE0.BIN", "STATE1.BIN"] {
             copy_into_fat(
-                &root_dir,
+                &fs,
                 &format!("EFI/AXLOADER/{name}"),
                 &fs::read(root.join(name))?,
             )?;
@@ -794,12 +784,12 @@ fn create_esp_image(profile: QemuProfile, root: &Path, disk_path: &Path) -> anyh
     disk.sync_all().context("failed to sync ESP image")
 }
 
-fn copy_into_fat<T: fatfs::ReadWriteSeek>(
-    root: &fatfs::Dir<'_, T>,
+fn copy_into_fat(
+    fs: &FileSystem<fatfs::StdIoWrapper<&mut fs::File>>,
     path: &str,
     bytes: &[u8],
 ) -> anyhow::Result<()> {
-    let mut file = root.create_file(path)?;
+    let mut file = fs.root_dir().create_file(path)?;
     file.truncate()?;
     file.write_all(bytes)?;
     file.flush()?;
@@ -809,10 +799,7 @@ fn copy_into_fat<T: fatfs::ReadWriteSeek>(
 fn write_esp_file(disk_path: &Path, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
     let mut disk = OpenOptions::new().read(true).write(true).open(disk_path)?;
     let fs = FileSystem::new(&mut disk, FsOptions::new()).context("failed to open ESP image")?;
-    {
-        let root = fs.root_dir();
-        copy_into_fat(&root, path, bytes)?;
-    }
+    copy_into_fat(&fs, path, bytes)?;
     fs.unmount().context("failed to unmount ESP image")?;
     disk.sync_all().context("failed to sync ESP image")
 }
@@ -1987,4 +1974,39 @@ async fn boot_smoke(
         scenario.name,
         fs::read_to_string(root.join("ota-qemu.log")).unwrap_or_default()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn esp_preserves_boot_files_when_replacing_a_trial_image() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let profile = QemuProfile::for_target(super::super::DEFAULT_UEFI_TARGET)?;
+        for name in [
+            profile.boot_filename,
+            "A.EFI",
+            "B.EFI",
+            "STATE0.BIN",
+            "STATE1.BIN",
+        ] {
+            fs::write(root.join(name), name)?;
+        }
+        let disk = root.join("esp.img");
+        create_esp_image(profile, root, &disk)?;
+        write_esp_file(&disk, "EFI/AXLOADER/B.EFI", b"new")?;
+        assert_eq!(read_esp_file(&disk, "EFI/AXLOADER/B.EFI")?, b"new");
+        let boot = format!("EFI/BOOT/{}", profile.boot_filename);
+        assert_eq!(
+            read_esp_file(&disk, &boot)?,
+            profile.boot_filename.as_bytes()
+        );
+        assert_eq!(
+            read_esp_file(&disk, "EFI/AXLOADER/STATE0.BIN")?,
+            b"STATE0.BIN"
+        );
+        Ok(())
+    }
 }

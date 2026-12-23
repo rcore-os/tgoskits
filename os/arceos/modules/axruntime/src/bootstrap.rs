@@ -45,6 +45,19 @@ pub(super) fn initialize_scheduler_before_platform<E>(
 fn initialize_primary_platform(cpu_id: usize, arg: usize) {
     info!("Initialize platform devices...");
     ax_hal::init_later(cpu_id, arg);
+    #[cfg(feature = "paging")]
+    if ax_hal::boot::initial_wb_root_retired() {
+        ax_mm::install_non_cacheable_allocation_provider(|request| {
+            // SAFETY: the wide boot root is retired and secondary CPUs use
+            // the same final root. User and guest mappings retain their actual
+            // allocations until CPU and device retirement. AxVM excludes
+            // allocator RAM from direct MMIO and firmware ranges. Thus fresh
+            // pages have only the kernel alias, whose complete leaves ax-mm
+            // verifies and invalidates before publishing the new owner.
+            unsafe { ax_mm::NonCacheableAllocation::allocate(request) }
+        })
+        .expect("failed to install the non-cacheable page provider");
+    }
     if rdrive::is_initialized() {
         crate::registers::append_linker_registers();
         ax_hal::irq::init_boot_irqs(cpu_id)
@@ -218,7 +231,13 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
         crate::console::ConsoleActivation::Active {
             runtime_index,
             tty_number,
-        } => info!("runtime console active: serial{runtime_index}, ttyS{tty_number}"),
+        } => {
+            info!("runtime console active: serial{runtime_index}, ttyS{tty_number}");
+            #[cfg(not(any(test, feature = "host-test")))]
+            if let Some(failure) = ax_hal::boot::deferred_boot_console_failure() {
+                warn!("{failure}");
+            }
+        }
         crate::console::ConsoleActivation::RawHal(reason) => {
             info!("no runtime console selected; keeping the HAL console: {reason:?}")
         }

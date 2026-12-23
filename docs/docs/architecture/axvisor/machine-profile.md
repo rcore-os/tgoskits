@@ -22,7 +22,7 @@ Machine 事实、设备计划、地址布局和固件 composer 分处不同模�
 | `virtualization/axvm/src/vm/prepare/device_plan/mod.rs` | `VmDevicePlan`、`ArchitectureVmPlan`、`SimpleVmPlan` | 合成架构、用户和 host 节点，一次性 resolve；架构 plan 持有不可变图 |
 | `virtualization/axvm/src/arch/aarch64/vm_plan.rs` | `Aarch64VmPlan`、`Aarch64FirmwarePlan` | 同时冻结 VGIC、设备图和 AArch64 FDT 输入 |
 | `virtualization/axvm/src/arch/*/resource_pools.rs` | `ResourcePools` 构造函数 | 声明各架构自动 MMIO/PIO/wired/MSI 池；x86、AArch64、RISC-V 另预留已分配的物理 IRQ |
-| `virtualization/axvm/src/layout.rs` | `GuestRegionPlanner`、`VmAddressLayout`、`build_address_layout()` | 将 owned region、模拟 MMIO 和 passthrough 归一化成最终 stage-2 布局 |
+| `virtualization/axvm/src/layout.rs` | `GuestLayoutPlanner`、`GuestLayout` | 校验租约、模拟 MMIO 与 GPA 保留区，生成最终布局 |
 | `virtualization/axvm/src/vm/prepare/address_space.rs` | `prepare_guest_address_space()` | 收集 RAM、boot description、Reserved 和 resolved graph 资源并安装映射 |
 | `virtualization/axvm/src/boot/fdt/core/create.rs` | `GuestFdtRuntimePatch`、`patch_guest_fdt_for_runtime()` | AArch64/RISC-V FDT composer：重建内存、控制器、普通配置设备、timer 和 serial 节点 |
 | `virtualization/axvm/src/arch/x86_64/boot/acpi/*` | `X86FirmwarePlan`、direct/fw_cfg ACPI builders | 从 resolved graph 生成 x86 ACPI 的直接启动镜像和 fw_cfg blobs |
@@ -30,7 +30,7 @@ Machine 事实、设备计划、地址布局和固件 composer 分处不同模�
 
 ### 1.1 MachineProfile 拥有什么
 
-`MachineProfile` 的字段是 `serial`、`serial_fdt_interrupt`、可选 `timer`、`gic`、`plic` 和 `default_passthrough_device_path`。它没有 IVC 字段，也不拥有通用设备 model 的 `DeviceFirmwareSpec` 或 `DeviceRuntime`。
+`MachineProfile` 的字段是 `serial`、`serial_fdt_interrupt`、可选 `timer`、`gic`、`plic` 和 `default_passthrough_device_path`。普通配置设备由各自的 model 声明 `DeviceFirmwareSpec`，构建结果装入 VM 的 `DeviceRuntime`。
 
 设备图则保存每个节点的 kind、依赖、firmware binding 和已解析资源。`VmDevicePlan::build()` 先声明节点和固定需求，再加入 host passthrough，最后一次性 resolve；固件 composer 与 runtime 都读取 `VmDevicePlan::graph()`，不会各自再做一次资源选择。`DeviceFirmwareSpec` 如何用 slot 把 model 元数据绑定到 resolved 资源，以及 `DeviceRuntime` 如何消费 claim，见[模拟设备框架](./emulated-devices.md)。
 
@@ -141,38 +141,22 @@ machine replacement snapshot 进入 config 前必须形成能实现的客户机�
 
 ## 4. 地址空间规划
 
-`GuestRegionPlanner` 处理的是最终 stage-2 可见性，不是设备访问分派。`AddressSpacePolicy::Virtualized` 从空映射开始，只加入显式 passthrough；`Passthrough` 从整个可用 GPA 恒等窗口开始，再逐个打孔。这些步骤的顺序就是 `GuestRegionPlanner` 的收集顺序：先声明的区间先占用地址空间，后续与之冲突的固定资源会让 prepare 失败，而不是被自动挪动。
+`GuestLayoutPlanner` 用所有目标 CPU 能力的交集检查 GPA 宽度。`GuestProfile` 决定发现与配置基线，不提供任何映射权限：两种 profile 都从空布局开始。RAM、真实 MMIO 和共享 BAR 由其 owner 签发 grant；启动描述、GPA 保留及模拟设备 trap 只声明规划约束。固定资源冲突时 prepare 失败，只有声明为 `Auto` 的 slot 可以改从池中选择位置。
 
-1. 计算 guest address-space 上限。GPA 能力来自 VM 的所有目标物理 CPU：`minimum_recorded_target_cpu_capability()` 对 `virtualization/axvm/src/percpu.rs` 发布的 `CPU_MAX_GPT_LEVELS` / `CPU_GPA_BITS` 取最小值；缺少任一目标 CPU snapshot 直接报 unsupported。x86/LoongArch 3/4 级换算为 39/48 位，RISC-V 3/4 级为 41/50 位，AArch64 由 stage-2 levels 得到 39/48 位。最终 size 是架构 `VM_ASPACE_SIZE` 与 `1 << gpa_bits` 的较小值。
-2. 收集 guest RAM，标为 `Memory` owned region。
-3. 收集 `boot_description.occupied_ranges()`，包括 DTB、ACPI、MP table 等已注册启动描述，标为 `BootDescription`。
-4. 收集用户/host parser 写入的 configured `Reserved` 范围。
-5. 加入架构拥有范围。目前只有 x86 local APIC `0xfee0_0000..0xfee0_1000`；SVM 保持 hole 供 nested page fault 模拟，VMX 可在 `map_arch_address_space()` 中安装 APIC-access backing page。
-6. 从 resolved graph 收集 `Virtual` 节点的 MMIO，保留为 `EmulatedDevice`。
-7. 同样收集 `HostReplacement` 的 MMIO。它们在地址布局中也是 emulated hole，但语义上保留 host firmware identity，例如 VGIC、vPLIC、PCH-PIC 或兼容的 host console replacement。
-8. 加入 resolved `HostPassthroughMapping`。virtualized policy 创建显式 GPA→HPA 映射；passthrough policy 已有的同址映射不重新插入，但前述 owned region 仍保持 hole。
-9. `devices.disabled`、未分配给客户机的 host-owned 节点以及 parser 排除的 provider range 不映射。FDT parser 将其 `reg`/PCI ranges 4K 对齐后写入 reserved ranges，因此在 passthrough policy 下同样打孔。
-10. `finish()` 按 GPA 排序，合并相邻且 flags/kind/线性偏移一致的映射，并拒绝任何残余重叠；随后 `map_linear()` 安装最终 stage-2 mappings。未出现在 mappings 中的 owned、disabled、host-owned 或超出 GPA 能力的区间就是 stage-2 hole。
+`disabled` 从候选中排除资源，`HostReplacement` 保留所需固件身份但使用模拟实现；局部 mediation 只从已授权的资源切分，不授予相邻页。PCI bridge 的默认排除与显式申请规则不变，选中 endpoint 不授予其他 endpoint。Stage-2 与 DTB、ACPI、PCI 资源视图消费同一份最终 graph 和布局。见 [Stage-2 资源授权与退休](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/axvisor-stage2-ownership.md)。
 
-下图按输入来源归并了上述步骤：RAM、启动描述、保留区和架构范围先汇入 owned regions，resolved graph 分成 emulated 与 passthrough 两路，最终统一交给 `GuestRegionPlanner` 排序、合并并安装。
+### 4.1 客户机内存的访问方式
 
-```mermaid
-flowchart TB
-    CAP["所有目标 CPU capability\n取最小 GPA 能力"] --> WIN["Virtualized 空窗口\n或 Passthrough 恒等窗口"]
-    RAM["guest RAM"] --> OWN["owned regions"]
-    BOOT["boot description"] --> OWN
-    RES["configured Reserved\ndisabled / host-owned"] --> OWN
-    ARCH["architecture-owned\nx86 local APIC"] --> OWN
-    GRAPH["ResolvedDeviceGraph"] --> EMU["Virtual + HostReplacement MMIO"]
-    GRAPH --> PASS["HostPassthrough mappings"]
-    WIN --> PLAN["GuestRegionPlanner"]
-    OWN -->|"reserve / punch_hole"| PLAN
-    EMU -->|"reserve / punch_hole"| PLAN
-    PASS -->|"add_passthrough_mapping"| PLAN
-    PLAN --> FINAL["sorted VmAddressLayout"] --> MAP["map_linear 或保留 stage-2 hole"]
-```
+每条 `kernel.memory_regions` 记录通过 `access` 选择运行期间的 CPU 访问方式。物理放置由 `placement` 和 `physical_range` 决定。同一客户机可以为不同内存区域分别选择访问方式。
 
-固定资源不会因冲突而被静默挪动。fixed MMIO/PIO 必须落在 allowlist 内，并且先于 auto request resolve；它与 RAM、另一个 fixed 节点或 passthrough 冲突时，VM prepare 失败。只有声明为 `Auto` 的 slot 才会改从池中寻找下一个可用位置。
+| `access` | 适用条件 | 宿主可用的访问方式 |
+| --- | --- | --- |
+| `host-shared`（默认） | 可信客户机和宿主遵守同一写回缓存约定 | `GuestMemoryPort` 可以按授权读写，软件设备可以访问已授权的队列 |
+| `guest-exclusive` | AArch64 客户机需要自行管理缓存属性，分配范围覆盖完整的宿主直映页表项 | 装载镜像后撤销宿主映射，运行时的内存端口和指令解码器都看不到这段内存 |
+
+`Owner::prepare_run` 在启动 vCPU 前检查软件设备的 DMA 授权和虚拟 ITS。它们可能读取任意客户机内存，因此当前不能和独占区域共用一个客户机。Orange Pi 5 Plus 的 Starry 配置禁用了全部 PCIe 控制器及两个 ITS。保留依赖这些 ITS 的设备时，不能直接照用这份配置。
+
+`LoanablePages` 在移交前清理宿主缓存，撤销整段直映并等待地址转换失效。对于没有物理设备映射的客户机，`Owner::stop_run` 等待 vCPU 和软件设备退出，在相关 CPU 上使旧页表失效，然后恢复直映并同步缓存。存在直通映射时，当前没有通用的硬件 DMA 停止证明。此时停止操作会返回错误，宿主继续保留这些页，不能重新加载镜像或释放内存。
 
 ## 5. 平台固件
 
@@ -200,18 +184,18 @@ MADT 发布 vCPU APIC IDs、local APIC 和 IOAPIC；FADT/DSDT 发布 PM timer、
 
 UEFI FDT 在 `0x0010_0000` 发布 memory、CPU、CPUIC/EIOINTC/PCH-PIC/PCH-MSI、PCI、RTC、flash、GED、fw_cfg、serial 和普通配置设备；fw_cfg ACPI composer 生成 FACS、DSDT、FADT、MADT、SRAT、SPCR、MCFG、RSDT、RSDP 及普通配置设备 AML。
 
-SPCR 与 DSDT 使用 resolved `console0` 的 MMIO、IRQ 和 clock；PIO console 在这里明确 unsupported。PCH-PIC 的 runtime 节点与固件 platform topology 必须匹配。LoongArch 的启动协议会同时构造 FDT 和 ACPI，因此 graph 中每个 `Interfaces` 设备必须同时提供两侧 contribution；例如 FDT-only 的 IVC 在这里会明确失败，而不会只发布一半平台描述。
+SPCR 与 DSDT 使用 resolved `console0` 的 MMIO、IRQ 和 clock；PIO console 在这里明确 unsupported。PCH-PIC 的 runtime 节点与固件 platform topology 必须匹配。LoongArch 的启动协议会同时构造 FDT 和 ACPI，因此 graph 中每个 `Interfaces` 设备必须同时提供两侧 contribution。
 
 ## 6. 普通配置设备的固件边界
 
-IVC、virtio 及后续普通配置设备都遵守同一边界：
+virtio 等普通配置设备都遵守同一边界：
 
 1. `MachineProfile` 不包含某一种普通设备，也不预创建其地址或 IRQ。
 2. AxVM catalog 把用户 request 变成持有 `Arc<dyn DeviceModel>` 的 graph node，并由 model 的 `requirements()` 统一解析 MMIO/PIO/IRQ。
 3. node 创建时对强制实现的 `firmware()` 求值一次并冻结。它只引用命名 slot，不复制任何已分配数字。
 4. `boot/fdt/device.rs` 与 `boot/acpi/device.rs` 按平台选择解析 frozen contribution；composer 匹配 typed category，不匹配 model、ID 或固定地址。
 5. `DeviceFirmwareSpec::None` 表示设备无需固件节点；`Interfaces` 缺少平台选中的一侧则 VM prepare 失败，不自动回退或静默忽略。
-6. IVC aperture allocator、virtio DMA/backend 和其他运行期能力属于设备自己的 model/runtime 模块；Machine 层只保证平台描述与 runtime 使用同一份 resolved graph。
+6. virtio DMA/backend 和其他运行期能力属于设备自己的 model/runtime 模块；Machine 层只保证平台描述与 runtime 使用同一份 resolved graph。
 
 ## 7. 故障定位与验证
 
@@ -238,4 +222,4 @@ cargo test -p virtualization-tests --test configured_device_graph
 cargo xtask axvisor test qemu --list --arch aarch64
 ```
 
-涉及实际启动时，还应按受影响架构运行 `test-suit/axvisor/qemu/` 下相应启动组：AArch64 的 `general/shell-and-block`、RISC-V/LoongArch 的 `smoke/shell-and-block`、x86 的 `vmx/smoke` 或 `svm/smoke`；timer 变更再覆盖 `apps/axvisor/normal/qemu-timer-stress`，IVC 变更再覆盖 `qemu/aarch64/general/ivc`；`qemu/aarch64/ivc` 的混合 Linux/ArceOS 场景仍须按其独立环境要求验收。多成员组通过本目录 `boot-group.toml` 引用完整运行文件；公开组/成员选择名称保持。这里列出的是建议的 smoke 范围，不代表本文档修改已执行物理板或 QEMU 启动测试。
+涉及实际启动时，还应按受影响架构运行 `test-suit/axvisor/qemu/` 下相应启动组：AArch64 的 `general/shell-and-block`、RISC-V/LoongArch 的 `smoke/shell-and-block`、x86 的 `vmx/smoke` 或 `svm/smoke`；timer 变更再覆盖 `apps/axvisor/normal/qemu-timer-stress`。ivshmem 端点变更覆盖 `qemu/aarch64/ivshmem-mesh`，并在 `qemu-aarch64` 镜像包含配套 Linux、StarryOS 与 Zephyr 产物时运行 `qemu/aarch64/ivshmem-mix`。多成员组通过本目录 `boot-group.toml` 引用完整运行文件；公开组/成员选择名称保持。这里列出的是建议的 smoke 范围，不代表本文档修改已执行物理板或 QEMU 启动测试。

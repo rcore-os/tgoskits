@@ -7,6 +7,8 @@
 // 公共寄存器定义
 mod registers;
 
+use core::num::NonZeroU32;
+
 use bitflags::Flags;
 use rdif_serial::{
     Config, ConfigError, DataBits, IRQ_RX_BATCH_CAPACITY, IrqRxBatch, Parity, RxErrorFlags, RxFlag,
@@ -30,15 +32,25 @@ pub use mmio::*;
 pub use pio::*;
 pub use rockchip_fiq::*;
 
+/// Register-access backend for an NS16550/16450-compatible UART.
 pub trait Kind: Clone + Send + Sync + 'static {
     /// Whether LSR.THRE grants a whole empty FIFO. Backends synthesizing THRE
     /// from a not-full bit must instead recheck readiness after every byte.
     const TX_READY_IS_FIFO_EMPTY: bool = true;
 
+    /// Reads the raw 8-bit register at offset `reg`.
     fn read_reg(&self, reg: u8) -> u8;
+    /// Writes `val` to the raw 8-bit register at offset `reg`.
     fn write_reg(&self, reg: u8, val: u8);
+    /// Returns the base address of this UART register bank.
     fn get_base(&self) -> usize;
 
+    /// Restores the exact interrupt-enable register image on startup failure.
+    fn restore_ier(&self, value: u8) {
+        self.write_reg(UART_IER, value);
+    }
+
+    /// Clears a backend-specific busy-detect status, if supported.
     fn ack_busy_detect(&self) {}
 
     /// Programs the divisor after validating all fallible parameters.
@@ -64,10 +76,17 @@ pub trait Kind: Clone + Send + Sync + 'static {
         Ok(())
     }
 
+    /// Reads the live divisor. The caller must own the UART registers exclusively.
     fn baudrate(&self, clock_freq: u32) -> u32 {
         let lcr: LineControlFlags = self.read_flags(UART_LCR);
         self.write_flags(UART_LCR, lcr | LineControlFlags::DIVISOR_LATCH_ACCESS);
 
+        if !self
+            .read_flags::<LineControlFlags>(UART_LCR)
+            .contains(LineControlFlags::DIVISOR_LATCH_ACCESS)
+        {
+            return 0;
+        }
         let dll = self.read_reg(UART_DLL) as u16;
         let dlh = self.read_reg(UART_DLH) as u16;
 
@@ -82,7 +101,10 @@ pub trait Kind: Clone + Send + Sync + 'static {
         clock_freq / (16 * divisor as u32)
     }
 
+    /// Selects data registers, masks interrupts, enables and clears the FIFOs,
+    /// and asserts DTR/RTS/OUT2.
     fn init(&self) {
+        select_data_registers(self);
         self.write_flags(UART_IER, InterruptEnableFlags::empty());
         self.write_flags(
             UART_FCR,
@@ -102,15 +124,27 @@ pub trait Kind: Clone + Send + Sync + 'static {
     }
 
     // 类型安全的 bitflags 寄存器访问
+    /// Reads `reg` and retains all bits as typed flags `F`.
     fn read_flags<F: Flags<Bits = u8>>(&self, reg: u8) -> F {
         F::from_bits_retain(self.read_reg(reg))
     }
 
+    /// Writes the raw bit pattern of typed flags `F` to `reg`.
     fn write_flags<F: Flags<Bits = u8>>(&self, reg: u8, val: F) {
         self.write_reg(reg, val.bits());
     }
 }
 
+// Firmware may leave offset 1 selecting the high divisor byte instead of IER.
+fn select_data_registers(port: &impl Kind) -> LineControlFlags {
+    let lcr: LineControlFlags = port.read_flags(UART_LCR);
+    if lcr.contains(LineControlFlags::DIVISOR_LATCH_ACCESS) {
+        port.write_flags(UART_LCR, lcr - LineControlFlags::DIVISOR_LATCH_ACCESS);
+    }
+    lcr
+}
+
+/// NS16550/16450-compatible UART controller over backend `T`.
 pub struct Ns16550<T: Kind> {
     pub(crate) base: T,
     pub(crate) clock_freq: u32,
@@ -265,14 +299,47 @@ impl<T: Kind> UartIrq for Ns16550Irq<T> {
 }
 
 impl<T: Kind> UartPort for Ns16550<T> {
+    fn adopt_firmware_console(&mut self) -> Result<(), ConfigError> {
+        let dlab = LineControlFlags::DIVISOR_LATCH_ACCESS;
+        if select_data_registers(&self.base).contains(dlab)
+            && self.read_flags::<LineControlFlags>(UART_LCR).contains(dlab)
+        {
+            // Some backends can reject an LCR write while the UART is busy.
+            // Leave the divisor intact if the data/interrupt bank is unavailable.
+            return Err(ConfigError::RegisterError);
+        }
+
+        self.mask_all();
+        self.refresh_tx_load_size();
+        Ok(())
+    }
+
+    fn read_baudrate(&mut self) -> Result<Option<NonZeroU32>, ConfigError> {
+        if self.clock_freq == 0 {
+            return Ok(None);
+        }
+        let baudrate = self.base.baudrate(self.clock_freq);
+        if self
+            .read_flags::<LineControlFlags>(UART_LCR)
+            .contains(LineControlFlags::DIVISOR_LATCH_ACCESS)
+        {
+            return Err(ConfigError::RegisterError);
+        }
+        Ok(NonZeroU32::new(baudrate))
+    }
+
     fn startup(&mut self, config: &Config) -> Result<(), ConfigError> {
+        let original_lcr = select_data_registers(&self.base);
         let original_ier: InterruptEnableFlags = self.read_flags(UART_IER);
         self.write_flags(UART_IER, InterruptEnableFlags::empty());
         if let Err(error) = self.set_config(config) {
             // Every current `Kind::set_baudrate` validates before its first
             // register write, while the remaining typed settings are
-            // infallible. Restore the only register changed before config.
-            self.write_flags(UART_IER, original_ier);
+            // infallible. Restore the interrupt mask before the original bank.
+            self.base.restore_ier(original_ier.bits());
+            if original_lcr.contains(LineControlFlags::DIVISOR_LATCH_ACCESS) {
+                self.write_flags(UART_LCR, original_lcr);
+            }
             return Err(error);
         }
         self.enable_fifo(true);
@@ -408,13 +475,11 @@ impl<T: Kind> SplitUart for Ns16550<T> {
         UartInfo {
             name: "NS16550 UART",
             register_base: self.base.get_base(),
-            initial_baudrate: self.base.baudrate(self.clock_freq),
+            initial_baudrate: 0,
         }
     }
 
-    fn split(mut self) -> SerialParts<Self::Control, Self::Irq, Self::EmergencyTx> {
-        // Capture firmware FIFO mode before IIR reads belong to the IRQ owner.
-        self.refresh_tx_load_size();
+    fn split(self) -> SerialParts<Self::Control, Self::Irq, Self::EmergencyTx> {
         let irq = Ns16550Irq {
             base: self.base.clone(),
             saved_lsr: LineStatusFlags::empty(),
@@ -450,6 +515,7 @@ impl<T: Kind> Ns16550<T> {
         self.base.write_reg(reg, val.bits());
     }
 
+    /// Returns whether the selected direction can make progress.
     pub fn pending(&mut self, direction: SerialDirection) -> bool {
         let lsr = self.read_lsr_preserving();
         match direction {
@@ -458,10 +524,16 @@ impl<T: Kind> Ns16550<T> {
         }
     }
 
+    /// Snapshots line readiness and latched receive errors from the LSR.
     pub fn poll_status(&mut self) -> SerialEvent {
         serial_event_from_lsr(self.read_lsr_preserving())
     }
 
+    /// Writes bytes while the transmitter is ready, without blocking.
+    ///
+    /// At most one observed FIFO burst is loaded, and backends whose THRE bit
+    /// does not mean FIFO-empty recheck readiness between bytes. Returns the
+    /// number of bytes accepted.
     pub fn try_write(&mut self, bytes: &[u8]) -> usize {
         if bytes.is_empty() || !self.poll_status().tx_ready() {
             return 0;
@@ -482,6 +554,11 @@ impl<T: Kind> Ns16550<T> {
         written
     }
 
+    /// Drains available receive bytes into `bytes` without blocking.
+    ///
+    /// Returns the number of bytes placed in the buffer. If any byte reports an
+    /// error, returns the first [`TransBytesError`] together with the total
+    /// number of bytes copied while draining.
     pub fn try_read(&mut self, bytes: &mut [u8]) -> Result<usize, TransBytesError> {
         let mut read_count = 0;
         let mut first_error = None;
@@ -517,10 +594,12 @@ impl<T: Kind> Ns16550<T> {
         }
     }
 
+    /// Writes one byte directly to the transmit holding register.
     pub fn write_byte(&mut self, byte: u8) {
         self.base.write_reg(UART_THR, byte);
     }
 
+    /// Reads one receive sample and clears its latched line-error bits.
     pub fn read_rx(&mut self) -> Option<RxSample> {
         read_rx_sample(&self.base, &mut self.saved_lsr)
     }
@@ -532,6 +611,10 @@ impl<T: Kind> Ns16550<T> {
         lsr | self.saved_lsr
     }
 
+    /// Consumes one byte or latched receive error described by `status`.
+    ///
+    /// Error precedence is overrun, parity, framing, then break; `None` means
+    /// the status had no data or error to consume.
     pub fn read_byte(&mut self, status: SerialEvent) -> Option<Result<u8, TransferError>> {
         if !status.rx_ready() && !status.rx_error() {
             return None;
@@ -562,10 +645,12 @@ impl<T: Kind> Ns16550<T> {
         None
     }
 
+    /// Enables the UART baseline state and refreshes the FIFO-safe TX burst size.
     pub fn open(&mut self) {
         self.init_core();
     }
 
+    /// Masks interrupts and deasserts DTR and RTS.
     pub fn close(&mut self) {
         self.write_flags(UART_IER, InterruptEnableFlags::empty());
 
@@ -574,10 +659,12 @@ impl<T: Kind> Ns16550<T> {
         self.write_flags(UART_MCR, mcr);
     }
 
+    /// Programs the interrupt-enable register from `events`.
     pub fn set_irq_mask(&mut self, events: SerialEventSet) {
         self.write_flags(UART_IER, interrupt_enable_for_events(events));
     }
 
+    /// Decodes the interrupt-enable register into serial event categories.
     pub fn get_irq_mask(&self) -> SerialEventSet {
         let ier: InterruptEnableFlags = self.read_flags(UART_IER);
         let mut events = SerialEventSet::empty();
@@ -731,12 +818,7 @@ impl<T: Kind> Ns16550<T> {
 
     /// 检查 FIFO 是否启用
     pub fn is_fifo_enabled(&self) -> bool {
-        if !self.is_16550_plus() {
-            return false;
-        }
-        // 通过检查 IIR 的 FIFO 位来判断
-        let iir: InterruptIdentificationFlags = self.read_flags(UART_IIR);
-        iir.contains(InterruptIdentificationFlags::FIFO_ENABLE_MASK)
+        self.is_16550_plus()
     }
 }
 
@@ -835,6 +917,9 @@ mod tests {
     static DLH_REG: AtomicU8 = AtomicU8::new(0);
     static THR_WRITES: AtomicUsize = AtomicUsize::new(0);
     static THR_WRITE_IER: AtomicU8 = AtomicU8::new(u8::MAX);
+    static REGISTER_READS: AtomicUsize = AtomicUsize::new(0);
+    static REGISTER_WRITES: AtomicUsize = AtomicUsize::new(0);
+    static IIR_READS: AtomicUsize = AtomicUsize::new(0);
     static RBR_READS: AtomicUsize = AtomicUsize::new(0);
     static LSR_READS: AtomicUsize = AtomicUsize::new(0);
     static LAST_FCR_WRITE: AtomicU8 = AtomicU8::new(0);
@@ -854,6 +939,10 @@ mod tests {
         const TX_READY_IS_FIFO_EMPTY: bool = EMPTY;
 
         fn read_reg(&self, reg: u8) -> u8 {
+            REGISTER_READS.fetch_add(1, Ordering::SeqCst);
+            if reg == UART_IIR {
+                IIR_READS.fetch_add(1, Ordering::SeqCst);
+            }
             let dlab = REGS[UART_LCR as usize].load(Ordering::SeqCst)
                 & LineControlFlags::DIVISOR_LATCH_ACCESS.bits()
                 != 0;
@@ -883,6 +972,7 @@ mod tests {
         }
 
         fn write_reg(&self, reg: u8, val: u8) {
+            REGISTER_WRITES.fetch_add(1, Ordering::SeqCst);
             let dlab = REGS[UART_LCR as usize].load(Ordering::SeqCst)
                 & LineControlFlags::DIVISOR_LATCH_ACCESS.bits()
                 != 0;
@@ -999,6 +1089,9 @@ mod tests {
         DLH_REG.store(0, Ordering::SeqCst);
         THR_WRITES.store(0, Ordering::SeqCst);
         THR_WRITE_IER.store(u8::MAX, Ordering::SeqCst);
+        REGISTER_READS.store(0, Ordering::SeqCst);
+        REGISTER_WRITES.store(0, Ordering::SeqCst);
+        IIR_READS.store(0, Ordering::SeqCst);
         RBR_READS.store(0, Ordering::SeqCst);
         LSR_READS.store(0, Ordering::SeqCst);
         LAST_FCR_WRITE.store(0, Ordering::SeqCst);
@@ -1027,25 +1120,16 @@ mod tests {
     }
 
     #[test]
-    fn baudrate_reads_divisor_latch_without_consuming_rx_register() {
+    fn runtime_metadata_and_split_do_not_access_registers() {
         let (_guard, uart) = serial();
-        let original_lcr = LineControlFlags::WORD_LENGTH_8 | LineControlFlags::STOP_BITS;
-        REGS[UART_LCR as usize].store(original_lcr.bits(), Ordering::SeqCst);
-        REGS[UART_LSR as usize].store(LineStatusFlags::DATA_READY.bits(), Ordering::SeqCst);
-        REGS[UART_RBR as usize].store(0, Ordering::SeqCst);
-        REGS[UART_IER as usize].store(0, Ordering::SeqCst);
         DLL_REG.store(1, Ordering::SeqCst);
-        DLH_REG.store(0, Ordering::SeqCst);
 
-        assert_eq!(uart.runtime_info().initial_baudrate, 115_200);
-        assert_eq!(
-            REGS[UART_LCR as usize].load(Ordering::SeqCst),
-            original_lcr.bits()
-        );
-        assert!(
-            LineStatusFlags::from_bits_retain(REGS[UART_LSR as usize].load(Ordering::SeqCst))
-                .contains(LineStatusFlags::DATA_READY)
-        );
+        let info = uart.runtime_info();
+        let _parts = uart.split();
+
+        assert_eq!(REGISTER_READS.load(Ordering::SeqCst), 0);
+        assert_eq!(REGISTER_WRITES.load(Ordering::SeqCst), 0);
+        assert_eq!(info.initial_baudrate, 0);
     }
 
     #[test]
@@ -1095,17 +1179,48 @@ mod tests {
     }
 
     #[test]
-    fn split_adopts_firmware_fifo_before_irq_ownership() {
-        let (_guard, uart) = serial();
+    fn firmware_adoption_uses_the_live_fifo_without_resetting_the_port() {
+        let (_guard, mut uart) = serial();
+        uart.clock_freq = 0;
+        let line = LineControlFlags::WORD_LENGTH_8 | LineControlFlags::STOP_BITS;
+        let modem = ModemControlFlags::REQUEST_TO_SEND;
+        REGS[UART_LCR as usize].store(
+            (line | LineControlFlags::DIVISOR_LATCH_ACCESS).bits(),
+            Ordering::SeqCst,
+        );
+        REGS[UART_MCR as usize].store(modem.bits(), Ordering::SeqCst);
+        REGS[UART_IER as usize].store(UART_IER_RDI | UART_IER_THRI, Ordering::SeqCst);
+        DLL_REG.store(0x34, Ordering::SeqCst);
+        DLH_REG.store(0x12, Ordering::SeqCst);
         REGS[UART_IIR as usize].store(
             InterruptIdentificationFlags::FIFO_ENABLE_MASK.bits(),
             Ordering::SeqCst,
         );
-        let mut parts = uart.split();
+        REGS[UART_RBR as usize].store(b'a', Ordering::SeqCst);
         REGS[UART_LSR as usize].store(
-            LineStatusFlags::TRANSMITTER_HOLDING_EMPTY.bits(),
+            (LineStatusFlags::TRANSMITTER_HOLDING_EMPTY | LineStatusFlags::DATA_READY).bits(),
             Ordering::SeqCst,
         );
+        let mut parts = uart.split();
+        let gate = UartRegisterGate::new(parts.emergency_tx);
+        let _access = gate.try_enter().unwrap();
+
+        parts.control.adopt_firmware_console().unwrap();
+        assert_eq!(parts.control.read_baudrate().unwrap(), None);
+        parts.control.clock_freq = 24_000_000;
+        assert_eq!(
+            parts.control.read_baudrate().unwrap(),
+            NonZeroU32::new(24_000_000 / (16 * 0x1234))
+        );
+
+        assert_eq!(IIR_READS.load(Ordering::SeqCst), 1);
+        assert_eq!(REGS[UART_LCR as usize].load(Ordering::SeqCst), line.bits());
+        assert_eq!(REGS[UART_MCR as usize].load(Ordering::SeqCst), modem.bits());
+        assert_eq!(REGS[UART_IER as usize].load(Ordering::SeqCst), 0);
+        assert_eq!(DLL_REG.load(Ordering::SeqCst), 0x34);
+        assert_eq!(DLH_REG.load(Ordering::SeqCst), 0x12);
+        assert_eq!(parts.control.read_rx().unwrap().byte, Some(b'a'));
+        assert_eq!(THR_WRITES.load(Ordering::SeqCst), 0);
         assert_eq!(parts.control.write_tx(&[b'x'; 17]), 16);
         assert_eq!(THR_WRITES.load(Ordering::SeqCst), 16);
         assert_eq!(parts.control.write_tx(b"x"), 0);
@@ -1180,6 +1295,7 @@ mod tests {
             REGS[UART_IIR as usize].load(Ordering::SeqCst),
         );
         assert!(iir.contains(InterruptIdentificationFlags::FIFO_ENABLE_MASK));
+        assert_eq!(IIR_READS.load(Ordering::SeqCst), 1);
         assert_eq!(THR_WRITES.load(Ordering::SeqCst), 0);
     }
 

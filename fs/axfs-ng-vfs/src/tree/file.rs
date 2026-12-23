@@ -57,6 +57,7 @@ where
     }
 }
 
+/// Converts a static file value into bytes for [`SimpleFileOps`] closures.
 pub trait SimpleFileContent {
     /// Converts the content into bytes.
     fn into_content(self) -> Cow<'static, [u8]>;
@@ -104,6 +105,7 @@ pub struct SimpleSymlink {
 }
 
 impl SimpleSymlink {
+    /// Creates a symbolic link whose UTF-8 target is produced by `target`.
     pub fn new(fs: Arc<SimpleFs>, target: impl SimpleFileOps) -> Arc<Self> {
         Self::new_with_inode_data(fs, target, None)
     }
@@ -310,9 +312,13 @@ impl RegularFileOps for SimpleFile {
 /// It is used for files in procfs and debugfs that need to reflect real-time data.
 pub struct SpecialFsFile<T: DirectRwFsFileOps> {
     node: Arc<SimpleFsNode>,
-    ops: Arc<T>,
+    ops: T,
 }
 
+/// Direct, uncached positioned I/O for a pseudo-filesystem file.
+///
+/// The operations are invoked on every read or write so the file can expose
+/// live kernel state without storing a cached content buffer.
 pub trait DirectRwFsFileOps: Send + Sync + 'static {
     /// Returns the I/O semantics of these operations, including record boundaries.
     fn flags(&self) -> NodeFlags {
@@ -344,10 +350,7 @@ impl<T: DirectRwFsFileOps> SpecialFsFile<T> {
         perm: NodePermission,
     ) -> Arc<Self> {
         let node = Arc::new(SimpleFsNode::new(fs, ty, perm));
-        Arc::new(Self {
-            node,
-            ops: Arc::new(obj),
-        })
+        Arc::new(Self { node, ops: obj })
     }
 
     /// Creates a regular file from given file operations object and specified permissions.
@@ -383,14 +386,13 @@ impl<T: DirectRwFsFileOps> NodeOps for SpecialFsFile<T> {
 
 impl<T: DirectRwFsFileOps> RegularFileOps for SpecialFsFile<T> {
     fn open(&self, access: OpenAccess) -> VfsResult<Option<FileNode>> {
-        self.ops.open(access).map(|opened| {
-            opened.map(|ops| {
-                FileNode::new(Arc::new(Self {
-                    node: self.node.clone(),
-                    ops: Arc::new(ops),
-                }))
-            })
-        })
+        let Some(ops) = self.ops.open(access)? else {
+            return Ok(None);
+        };
+        Ok(Some(FileNode::new(Arc::new(Self {
+            node: self.node.clone(),
+            ops,
+        }))))
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {

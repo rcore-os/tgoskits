@@ -17,7 +17,7 @@ use crate::{
     AxVmError, AxVmResult, ax_err,
     config::*,
     vm::{
-        prepare::{device_plan::*, devices::*, vcpus::*, *},
+        prepare::{address_space::HostMappingInstall, device_plan::*, devices::*, vcpus::*, *},
         *,
     },
 };
@@ -38,11 +38,14 @@ impl LoongArch64Arch {
     pub(crate) fn create_vm_resources(
         config: &mut AxVMConfig,
         fw_cfg_payload: Arc<axdevice::FwCfgPayloadSlot>,
+        vcpu_mappings: &[(usize, Option<usize>, usize)],
     ) -> AxVmResult<AxVMResources> {
+        // Firmware flash sizing and ACPI passthrough occupancy need a
+        // configured GPA, so reject an identity placement before the plan.
+        crate::vm::memory::require_fixed_ram(config.memory_regions(), "LoongArch")?;
         super::boot::probe::apply_host_serial(config)?;
         let device_plan = plan_devices(config, fw_cfg_payload)?;
-        let placements = config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();
-        let levels = guest_page_table_levels(&placements)?;
+        let levels = guest_page_table_levels(vcpu_mappings)?;
         let page_table = npt::NestedPageTable::new(levels)?;
         AxVMResources::from_page_table(page_table, device_plan, |root_paddr| {
             let gpa_bits = match levels {
@@ -60,10 +63,11 @@ impl LoongArch64Arch {
     }
 
     pub(crate) fn init_vm(vm: &mut AxVM) -> AxVmResult {
-        let vm_id = vm.id();
+        let key = vm.key();
+        let vm_id = key.vm_id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
-            let placements = resources.vcpu_placements(config);
+            let placements = &resources.vcpu_placements;
             let state_ids: std::vec::Vec<_> =
                 placements.iter().map(|placement| placement.id).collect();
             let iocsr_state = loongarch_result(super::policy::LoongArchIocsrState::new(&state_ids))
@@ -71,7 +75,7 @@ impl LoongArch64Arch {
             let dtb_addr = config.image_config().dtb_load_gpa.unwrap_or_default();
             let firmware_boot = uses_firmware_boot(config);
             let boot_args = direct_boot_args(firmware_boot);
-            let mut vcpus = PreparedVcpus::create(vm_id, &placements, |placement| {
+            let mut vcpus = PreparedVcpus::create(vm_id, placements, |placement| {
                 Ok(LoongArchVCpuCreateConfig {
                     cpu_id: placement.id,
                     dtb_addr: dtb_addr.as_usize(),
@@ -85,7 +89,13 @@ impl LoongArch64Arch {
             let interrupt_controller = devices
                 .devices()
                 .interrupt_controller(axdevice_base::InterruptControllerId::new(0))?;
-            resources.prepare_guest_address_space(vm_id, config, &[])?;
+            resources.prepare_guest_address_space(
+                key,
+                config,
+                &[],
+                devices.devices(),
+                HostMappingInstall::Immediate,
+            )?;
             vcpus.setup(resources, config, build_vcpu_setup_config)?;
 
             Ok(PreparedVm::new(vcpus, devices, interrupt_controller))
@@ -132,6 +142,7 @@ fn plan_devices(
         &controller_id,
         axdevice_base::InterruptControllerId::new(0),
         Some(super::pci_config::host_key()),
+        None,
     )?;
     let pch_pic_range = PCH_PIC_BASE as u64..(PCH_PIC_BASE + PCH_PIC_SIZE) as u64;
     let devices = VmDevicePlan::with_pci_host_for_vm(

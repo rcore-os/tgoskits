@@ -53,6 +53,10 @@ impl TakeRegistered for PlatformAudioDevice {
 
 /// Registers portable audio with the platform bindings for its IRQ endpoints.
 pub trait PlatformDeviceAudio {
+    /// Registers `device` on this platform device with its interrupt bindings.
+    ///
+    /// The capability is published as a one-shot resource: a later runtime can
+    /// take it from rdrive, but it is never returned twice.
     fn register_audio(self, device: impl AudioDevice, binding: BindingInfo);
 }
 

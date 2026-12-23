@@ -235,8 +235,11 @@ static void test_replacement_and_permission_prefix(void) {
     CHECK_RET(syscall(SYS_munmap, p + page, page), 0, "remove final replacement view");
     close(a); close(b);
 }
+int test_reopen(void);
+
 int main(void) {
     TEST_START("memfd-write-busy");
+    CHECK_RET(test_reopen(), 0, "reopen");
     test_write_eligibility();
     test_readonly_description();
     test_future_write_and_relocation();

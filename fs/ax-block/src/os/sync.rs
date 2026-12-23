@@ -13,6 +13,7 @@ pub use ax_sync::{Mutex, MutexGuard, RawSpinLock, RawSpinLockIrqSaveGuard};
 pub use tests::{Mutex, MutexGuard, RawSpinLock, RawSpinLockIrqSaveGuard};
 
 #[cfg(any(test, feature = "host-test"))]
+/// Returns whether the current thread holds a test IRQ-safe spin lock.
 pub fn current_thread_holds_irq_mutex() -> bool {
     tests::current_thread_holds_irq_mutex()
 }

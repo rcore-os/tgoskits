@@ -23,6 +23,7 @@ use crate::{
     execution::qemu as qemu_test,
     image::{config::ImageConfig, spec::ImageSpecRef, storage::Storage},
     rootfs::inject,
+    support::download::{PathLock, acquire_path_lock, is_download_error},
 };
 
 #[derive(Args)]
@@ -184,6 +185,26 @@ pub(crate) async fn ensure_rootfs_with_config(
     target: &str,
     config: &ImageConfig,
 ) -> anyhow::Result<PathBuf> {
+    let (rootfs, image_lock) = pull_locked_rootfs(workspace_root, arch, target, config).await?;
+    let workspace_root = workspace_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        // Retain the lock in the blocking task even if its async caller is cancelled.
+        let _lock = image_lock;
+        prepare_managed_rootfs_image(&workspace_root, &rootfs)?;
+        Ok(rootfs)
+    })
+    .await
+    .context("OpenRC rootfs preparation task failed")?
+}
+
+/// Acquire the managed image without applying per-run settings. Hold the lock
+/// until the caller has either configured the shared image or copied it.
+pub(crate) async fn pull_locked_rootfs(
+    workspace_root: &Path,
+    arch: &str,
+    target: &str,
+    config: &ImageConfig,
+) -> anyhow::Result<(PathBuf, PathLock)> {
     let expected_target = starry_target_for_arch_checked(arch)?;
     if target != expected_target {
         bail!("Starry arch `{arch}` maps to target `{expected_target}`, but got `{target}`");
@@ -199,17 +220,26 @@ pub(crate) async fn ensure_rootfs_with_config(
             super::openrc::prepare_in_place(&workspace, image)
         })
         .await?;
-    let image_lock = crate::support::download::acquire_path_lock(&rootfs).await?;
-    let workspace_root = workspace_root.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        // Retain the lock in the blocking task even if its async caller is cancelled.
-        let _lock = image_lock;
-        sync_qemu_slirp_resolver_in_rootfs(&rootfs)?;
-        super::openrc::prepare(&workspace_root, &rootfs)?;
-        Ok(rootfs)
-    })
-    .await
-    .context("OpenRC rootfs preparation task failed")?
+    let image_lock = acquire_path_lock(&rootfs).await?;
+    Ok((rootfs, image_lock))
+}
+
+/// A cached base may predate the current OpenRC assets. The app owns this
+/// unpublished copy, so refreshing it does not need another full image copy.
+pub(crate) fn prepare_app_rootfs_image(workspace_root: &Path, image: &Path) -> anyhow::Result<()> {
+    super::openrc::prepare_in_place(workspace_root, image)?;
+    ensure_apk_region_in_rootfs(image)
+}
+
+/// Applies every idempotent in-image preparation step of a managed rootfs.
+///
+/// The caller holds the managed image lock. Freshly pulled and cached images
+/// both go through this, so a cached image can never keep an APK mirror that
+/// disagrees with the current `STARRY_APK_REGION` / `STARRY_APK_MIRROR`.
+fn prepare_managed_rootfs_image(workspace_root: &Path, rootfs_img: &Path) -> anyhow::Result<()> {
+    sync_qemu_slirp_resolver_in_rootfs(rootfs_img)?;
+    super::openrc::prepare(workspace_root, rootfs_img)?;
+    ensure_apk_region_in_rootfs(rootfs_img)
 }
 
 /// Prepares the default Alpine image; explicit images are only checked for existence.
@@ -221,7 +251,19 @@ pub(crate) async fn ensure_qemu_rootfs_ready(
 ) -> anyhow::Result<()> {
     if explicit_rootfs.is_none() {
         ensure_rootfs_in_tmp_dir(workspace_root, target_dir, &request.arch, &request.target)
-            .await?;
+            .await
+            .map_err(|err| {
+                if is_download_error(&err)
+                    && let Some(image) = crate::image::storage::default_rootfs_image(&request.arch)
+                {
+                    return err.context(format!(
+                        "Could not download the StarryOS rootfs. To boot offline, place the \
+                         extracted {image} in the workspace root and run `cargo xtask starry qemu \
+                         --rootfs ./{image} --rootfs-write-policy discard`"
+                    ));
+                }
+                err
+            })?;
         return Ok(());
     }
     let rootfs_path = qemu_rootfs_path(request, workspace_root, target_dir, explicit_rootfs)?;
@@ -417,6 +459,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unavailable_registry_points_to_an_offline_qemu_image() {
+        use crate::support::download::test_support::{
+            MockRangeMode, register_download_with_failures,
+        };
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let registry = register_download_with_failures(
+            "registry.toml",
+            Vec::new(),
+            MockRangeMode::Ignore,
+            vec![reqwest::StatusCode::FORBIDDEN],
+        );
+        let mut config = ImageConfig::new_default(&target_dir(root));
+        config.registry = registry.url().to_owned();
+        config.download_dir = root.join("downloads");
+        ImageConfig::write_config(root, &config).unwrap();
+        let request = crate::starry::test_request(
+            &root.join("build.toml"),
+            "riscv64",
+            "riscv64gc-unknown-none-elf",
+        );
+        let error = ensure_qemu_rootfs_ready(&request, root, &target_dir(root), None)
+            .await
+            .unwrap_err();
+        assert!(error.root_cause().to_string().contains("HTTP 403"));
+        assert!(
+            error
+                .to_string()
+                .contains("--rootfs ./rootfs-riscv64-alpine.img")
+        );
+
+        let local = root.join("rootfs-riscv64-alpine.img");
+        fs::write(&local, []).unwrap();
+        ensure_qemu_rootfs_ready(&request, root, &target_dir(root), Some(&local))
+            .await
+            .unwrap();
+        assert_eq!(registry.request_count(), 1);
+    }
+
+    #[tokio::test]
     async fn patch_qemu_rootfs_includes_rootfs_and_network_defaults() {
         let root = tempdir().unwrap();
         write_test_image_config(root.path());
@@ -452,5 +535,196 @@ mod tests {
         );
         assert!(qemu.args.iter().any(|arg| arg == "-netdev"));
         assert!(qemu.args.iter().any(|arg| arg == "user,id=net0"));
+    }
+
+    #[cfg(unix)]
+    mod managed_rootfs_image {
+        use std::{env, path::Path, process::Command};
+
+        use sha2::{Digest, Sha256};
+        use tempfile::tempdir;
+
+        use super::*;
+        use crate::{
+            app::starry::{StarryAppCase, StarryAppKind, prepare_qemu_app_case},
+            support::download::test_support,
+        };
+
+        const CHILD_ROOT: &str = "AXBUILD_TEST_MANAGED_ROOTFS_DIR";
+
+        // Only child processes get the test environment. In particular, never
+        // change STARRY_APK_* while another test may be preparing an image.
+        fn run_with_apk_env(root: &Path, mirror: Option<&str>) {
+            let thread = std::thread::current();
+            let mut child = Command::new(env::current_exe().unwrap());
+            child
+                .args(["--exact", thread.name().unwrap(), "--nocapture"])
+                .env(CHILD_ROOT, root)
+                .env(apk::STARRY_APK_REGION_VAR, "us")
+                .env_remove(apk::STARRY_APK_MIRROR_VAR)
+                .env_remove("TGOS_IMAGE_DOWNLOAD_DIR")
+                .env_remove("TGOS_IMAGE_EXTRACT_DIR");
+            if let Some(mirror) = mirror {
+                child.env(apk::STARRY_APK_MIRROR_VAR, mirror);
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        const MIRRORED_REPOSITORIES: &str = "https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.23/main\nhttps://mirrors.tuna.tsinghua.edu.cn/alpine/v3.23/community\n";
+        const US_REPOSITORIES: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main\nhttps://dl-cdn.alpinelinux.org/alpine/v3.23/community\n";
+
+        /// Minimal package database accepted by the OpenRC overlay
+        /// preparation.
+        const INSTALLED_DATABASE: &str = "P:busybox\nV:1.37.0-r30\n\nP:openrc\nV:0.63-r1\n\nP:\
+                                          openrc-user\nV:0.63-r1\n\nP:bridge\nV:1.5-r5\n\nP:\
+                                          ifupdown-ng\nV:0.12.1-r7\n\nP:libcap2\nV:2.78-r0\n";
+
+        fn seed_managed_rootfs_image(image: &Path) {
+            let truncate = Command::new("truncate")
+                .args(["-s", "16M"])
+                .arg(image)
+                .status()
+                .unwrap();
+            assert!(truncate.success());
+            let mkfs = Command::new("mkfs.ext4")
+                .args(["-q", "-F"])
+                .arg(image)
+                .status()
+                .unwrap();
+            assert!(mkfs.success());
+
+            let overlay = image.with_file_name("seed-overlay");
+            fs::create_dir_all(overlay.join("root")).unwrap();
+            fs::create_dir_all(overlay.join("etc/apk")).unwrap();
+            fs::create_dir_all(overlay.join("lib/apk/db")).unwrap();
+            fs::write(overlay.join("etc/apk/repositories"), MIRRORED_REPOSITORIES).unwrap();
+            fs::write(overlay.join("lib/apk/db/installed"), INSTALLED_DATABASE).unwrap();
+            inject::inject_overlay(image, &overlay).unwrap();
+        }
+
+        #[tokio::test]
+        async fn default_app_rootfs_applies_apk_mirror_to_every_run_copy() {
+            const IMAGE: &str = "rootfs-x86_64-alpine.img";
+            const CUSTOM: &str = "https://mirror.example/cache";
+            let Some(root) = env::var_os(CHILD_ROOT) else {
+                let workspace = tempdir().unwrap();
+                let root = workspace.path();
+                fs::create_dir_all(root.join("os/StarryOS/starryos/rootfs")).unwrap();
+                let image = root.join(IMAGE);
+                seed_managed_rootfs_image(&image);
+                let original = Sha256::digest(fs::read(&image).unwrap());
+                // A custom URL without /alpine/ must not affect the next US run.
+                for mirror in [Some(CUSTOM), None] {
+                    run_with_apk_env(root, mirror);
+                    assert_eq!(Sha256::digest(fs::read(&image).unwrap()), original);
+                }
+                return;
+            };
+            let root = Path::new(&root);
+            // A matching local archive digest exercises Storage's cache-hit path.
+            let archive = b"cached archive";
+            fs::write(root.join("fixture.tar.gz"), archive).unwrap();
+            let registry = test_support::register_text(
+                "registry.toml",
+                format!(
+                    r#"
+[[images]]
+name = "{IMAGE}"
+version = "0.0.1"
+arch = "x86_64"
+description = "test image"
+sha256 = "{:x}"
+url = "https://example.invalid/fixture.tar.gz"
+"#,
+                    Sha256::digest(archive)
+                )
+                .into_bytes(),
+            );
+            ImageConfig::write_config(
+                root,
+                &ImageConfig {
+                    registry: registry.url().to_string(),
+                    download_dir: root.to_owned(),
+                    extract_dir: root.to_owned(),
+                },
+            )
+            .unwrap();
+            let prebuild = root.join("prebuild.sh");
+            fs::write(
+                &prebuild,
+                r#"debugfs -R 'cat /etc/apk/repositories' "$STARRY_ROOTFS" > "$STARRY_OVERLAY_DIR/seen""#,
+            )
+            .unwrap();
+            let expected = if env::var_os(apk::STARRY_APK_MIRROR_VAR).is_none() {
+                US_REPOSITORIES.to_string()
+            } else {
+                format!("{CUSTOM}/v3.23/main\n{CUSTOM}/v3.23/community\n")
+            };
+            for prebuild_path in [None, Some(prebuild)] {
+                let app = StarryAppCase {
+                    name: "fixture".to_string(),
+                    kind: StarryAppKind::Qemu,
+                    case_dir: root.to_owned(),
+                    prebuild_path,
+                    requires: Vec::new(),
+                    benchmark: false,
+                };
+                let case =
+                    prepare_qemu_app_case(root, &root.join("target"), &app, Some("x86_64"), None)
+                        .await
+                        .unwrap();
+                assert_ne!(case.rootfs_path, root.join(IMAGE));
+                assert_eq!(
+                    inject::read_text_file(&case.rootfs_path, APK_REPOSITORIES_PATH)
+                        .unwrap()
+                        .as_deref(),
+                    Some(expected.as_str())
+                );
+                assert_eq!(
+                    inject::read_text_file(&root.join(IMAGE), APK_REPOSITORIES_PATH)
+                        .unwrap()
+                        .as_deref(),
+                    Some(MIRRORED_REPOSITORIES)
+                );
+                assert_eq!(
+                    inject::read_text_file(&case.rootfs_path, "/seen")
+                        .unwrap()
+                        .as_deref(),
+                    app.prebuild_path.as_ref().map(|_| expected.as_str())
+                );
+            }
+        }
+
+        /// A cached image that still carries a foreign mirror must be
+        /// republished for the configured region, and preparing it again must
+        /// leave the image untouched.
+        #[test]
+        fn managed_rootfs_preparation_publishes_the_configured_apk_region() {
+            if env::var_os(CHILD_ROOT).is_none() {
+                return run_with_apk_env(tempdir().unwrap().path(), None);
+            }
+
+            let root = tempdir().unwrap();
+            let workspace = root.path().join("workspace");
+            fs::create_dir_all(workspace.join("os/StarryOS/starryos/rootfs")).unwrap();
+            let image = root.path().join("rootfs.img");
+            seed_managed_rootfs_image(&image);
+
+            prepare_managed_rootfs_image(&workspace, &image).unwrap();
+            assert_eq!(
+                inject::read_text_file(&image, APK_REPOSITORIES_PATH).unwrap(),
+                Some(US_REPOSITORIES.to_string())
+            );
+
+            let prepared = fs::read(&image).unwrap();
+            prepare_managed_rootfs_image(&workspace, &image).unwrap();
+            assert_eq!(fs::read(&image).unwrap(), prepared);
+        }
     }
 }

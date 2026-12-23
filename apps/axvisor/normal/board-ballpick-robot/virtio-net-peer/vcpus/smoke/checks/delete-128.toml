@@ -1,0 +1,76 @@
+description = "Remove all 128 ArceOS guests and verify that the original addresses no longer reply"
+requires = ["start-128.toml"]
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 1-128"
+success_regex = ['VM\[128\] stopped successfully']
+timeout = 600
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 1-128"
+success_regex = ['VM\[128\] removed from VM list']
+timeout = 600
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm list"
+success_regex = ['(?m)^129[ \t]+linux-net-observer[ \t]+running\b']
+fail_regex = ['(?m)^\d+[ \t]+arceos-net-vm\d+\b']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 129\n:"
+success_regex = ['Attached VM\[129\] console']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "root@linux-observer:~#"
+shell_cmd = '''
+if sh -s <<'SCALE_PING_REMOVED'
+set -eu
+ip addr replace 10.0.2.2/24 dev eth0
+test "$(cat /sys/class/net/eth0/carrier)" = 1
+n=1
+while [ "$n" -le 128 ]; do
+    address=10.0.2.$((14 + n))
+    rc=0
+    ping -n -I 10.0.2.2 -c 1 -W 1 "$address" >/dev/null || rc=$?
+    printf 'VM%s %s ping_exit=%s\n' "$n" "$address" "$rc"
+    test "$rc" -eq 1
+    n=$((n + 1))
+done
+test "$(cat /sys/class/net/eth0/carrier)" = 1
+sync
+SCALE_PING_REMOVED
+then printf '\nSCALE_DELETE_%s unreachable=128/128\n' PASS
+else printf '\nSCALE_DELETE_%s\n' FAILED
+fi
+'''
+success_regex = ['(?m)^SCALE_DELETE_PASS unreachable=128/128\r?$']
+timeout = 600
+
+[[shell_check_steps]]
+shell_prefix = "root@linux-observer:~#"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 129"
+success_regex = ['VM\[129\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 129"
+success_regex = ['VM\[129\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm list"
+success_regex = ['No virtual machines found\.']
+timeout = 180

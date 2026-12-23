@@ -18,6 +18,10 @@ impl Pl011 {
         Self::new(base, clock_freq)
     }
 
+    /// Creates a PL011 endpoint over a mapped register window.
+    ///
+    /// `base` must point to a live PL011 register block that remains mapped for
+    /// the endpoint's lifetime. No registers are accessed during construction.
     pub fn new(base: NonNull<u8>, clock_freq: u32) -> Self {
         let base = Reg(base.cast());
 
@@ -28,19 +32,47 @@ impl Pl011 {
         }
     }
 
+    /// Number of bytes occupied by the registers used by this driver.
+    pub const REGISTER_LEN: usize = core::mem::size_of::<Pl011Registers>();
+
+    /// Validates the integer bounds and alignment of a PL011 register window.
+    pub fn validate_window(address: usize, mapped_len: usize) -> Result<(), ConfigError> {
+        if address == 0
+            || !address.is_multiple_of(core::mem::align_of::<Pl011Registers>())
+            || mapped_len < Self::REGISTER_LEN
+            || address.checked_add(Self::REGISTER_LEN).is_none()
+        {
+            return Err(ConfigError::RegisterError);
+        }
+        Ok(())
+    }
+
+    /// Changes the register address without accessing hardware or resetting the UART.
+    ///
+    /// # Safety
+    /// The window must map the same physical UART with device attributes and
+    /// remain valid for subsequent accesses. The caller owns the UART
+    /// exclusively and no split or emergency endpoint may use the old window.
+    pub unsafe fn rebind_mmio(
+        &mut self,
+        base: NonNull<u8>,
+        mapped_len: usize,
+    ) -> Result<(), ConfigError> {
+        Self::validate_window(base.as_ptr() as usize, mapped_len)?;
+        self.base = Reg(base.cast());
+        Ok(())
+    }
+
     pub(super) fn registers(&self) -> &Pl011Registers {
         unsafe { &*self.base.0.as_ptr() }
     }
 
-    pub(super) fn current_baudrate(&self) -> u32 {
+    pub(super) fn current_baudrate(&self) -> Option<core::num::NonZeroU32> {
         let ibrd = self.registers().uartibrd.read(UARTIBRD::BAUD_DIVINT);
         let fbrd = self.registers().uartfbrd.read(UARTFBRD::BAUD_DIVFRAC);
-        let divisor = ibrd * 64 + fbrd;
-        if divisor == 0 {
-            0
-        } else {
-            self.clock_freq * 64 / (16 * divisor)
-        }
+        let divisor = u64::from(ibrd * 64 + fbrd) * 16;
+        let baudrate = (u64::from(self.clock_freq) * 64).checked_div(divisor)?;
+        core::num::NonZeroU32::new(u32::try_from(baudrate).ok()?)
     }
 
     /// 自动检测或确定合理的时钟频率
@@ -193,16 +225,6 @@ impl Pl011 {
         // 启用 FIFO
         self.registers().uartlcr_h.modify(UARTLCR_H::FEN::SET);
 
-        // 调试信息：输出 FIFO 配置
-        #[cfg(debug_assertions)]
-        {
-            let ifls = self.registers().uartifls.get();
-            let lcr_h = self.registers().uartlcr_h.get();
-            log::debug!("UART IFLS: 0x{:02x}, LCR_H: 0x{:02x}", ifls, lcr_h);
-            log::debug!("  FIFO enabled: {}", lcr_h & (1 << 4) != 0);
-            log::debug!("  RX trigger level: 1/8");
-            log::debug!("  TX trigger level: 1/2");
-        }
         self.registers().uartimsc.set(0); // 禁用所有中断
         // 启用 UART
         self.registers()
@@ -211,10 +233,12 @@ impl Pl011 {
         Ok(())
     }
 
+    /// Programs the PL011 interrupt mask from `events`.
     pub fn set_irq_mask(&mut self, events: SerialEventSet) {
         self.registers().uartimsc.set(imsc_for_events(events));
     }
 
+    /// Decodes the PL011 interrupt mask into serial event categories.
     pub fn get_irq_mask(&self) -> SerialEventSet {
         let imsc = self.registers().uartimsc.extract();
         let mut events = SerialEventSet::empty();
@@ -235,6 +259,7 @@ impl Pl011 {
         events
     }
 
+    /// Returns whether input data or transmit FIFO space is available.
     pub fn pending(&mut self, direction: SerialDirection) -> bool {
         match direction {
             SerialDirection::Input => !self.registers().uartfr.is_set(UARTFR::RXFE),
@@ -242,6 +267,7 @@ impl Pl011 {
         }
     }
 
+    /// Snapshots FIFO readiness and latched receive error flags.
     pub fn poll_status(&mut self) -> SerialEvent {
         let mut event = SerialEvent::empty();
         let fr = self.registers().uartfr.extract();
@@ -265,6 +291,9 @@ impl Pl011 {
         event
     }
 
+    /// Writes as many bytes as the transmit FIFO accepts without blocking.
+    ///
+    /// Returns the number of bytes accepted.
     pub fn try_write(&mut self, bytes: &[u8]) -> usize {
         let mut written = 0;
         for &byte in bytes {
@@ -278,6 +307,11 @@ impl Pl011 {
         written
     }
 
+    /// Reads available receive bytes without blocking.
+    ///
+    /// Returns the number of bytes placed in `bytes`, or a
+    /// [`TransBytesError`] containing the number already transferred when a
+    /// receive error is encountered.
     pub fn try_read(&mut self, bytes: &mut [u8]) -> Result<usize, TransBytesError> {
         let mut count = 0;
         for byte in bytes.iter_mut() {
@@ -310,10 +344,19 @@ impl Pl011 {
         Ok(count)
     }
 
+    /// Writes one byte directly to the UART data register.
+    ///
+    /// The caller must first verify that [`Self::poll_status`] reports
+    /// `TX_READY`.
     pub fn write_byte(&mut self, byte: u8) {
         self.registers().uartdr.set(byte as _);
     }
 
+    /// Consumes one receive sample if `status` reports data or an error.
+    ///
+    /// Overrun reports carry the byte read from the data register; parity,
+    /// framing, and break errors return their corresponding error without
+    /// returning the damaged byte.
     pub fn read_byte(&mut self, status: SerialEvent) -> Option<Result<u8, TransferError>> {
         if !status.rx_ready() && !status.rx_error() {
             return None;
@@ -331,6 +374,9 @@ impl Pl011 {
         }
     }
 
+    /// Reads one receive sample and clears its latched error flags.
+    ///
+    /// Returns `None` when neither receive data nor a latched error is pending.
     pub fn read_rx(&mut self) -> Option<RxSample> {
         let base = self.base;
         // SAFETY: `base` is the mapped PL011 register block owned by this

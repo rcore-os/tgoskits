@@ -12,11 +12,41 @@ use std::{
 
 use anyhow::{Context, bail, ensure};
 use flate2::Compression;
+use ostool::build::config::Cargo;
 
 use crate::{axvisor::rootfs, context::ResolvedAxvisorRequest, rootfs::inject::read_binary_file};
 
 const OUTPUT_ENV: &str = "AXVISOR_TEST_BUSYBOX_INITRAMFS";
 const OVMF_OUTPUT_ENV: &str = "AXVISOR_TEST_X86_OVMF_OUTPUT";
+const ROOTFS_IMAGE_ENV: &str = "AXVISOR_TEST_ROOTFS_IMAGE";
+
+pub(super) fn configured_rootfs_image_path(
+    cargo: &Cargo,
+    workspace_root: &Path,
+    target_dir: &Path,
+    arch: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    cargo
+        .env
+        .get(ROOTFS_IMAGE_ENV)
+        .map(|image| {
+            ensure!(
+                Path::new(image).components().count() == 1
+                    && Path::new(image)
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_))),
+                "{ROOTFS_IMAGE_ENV} must name one managed rootfs image"
+            );
+            crate::image::storage::resolve_rootfs_path(
+                workspace_root,
+                target_dir,
+                arch,
+                PathBuf::from(image),
+            )
+        })
+        .transpose()
+}
+
 const BUSYBOX_PATH: &str = "/bin/busybox";
 // These bounds are the fixed Q35 guest aperture used by the x86 AxVM provider;
 // the end bound is exclusive.
@@ -25,7 +55,7 @@ const X86_PCI_MEMORY_APERTURE_START: &str = "0xc0000000";
 const X86_PCI_MEMORY_APERTURE_END: &str = "0xd0000000";
 // Keep the ECAM resource assertion synchronized with the fixed Q35 window in
 // virtualization/axvm/src/arch/x86_64/pci_config.rs.
-const X86_PCI_ECAM_IOMEM_ENTRY: &str = "b0000000-bfffffff : PCI ECAM 0000 [bus 00-ff]";
+const X86_PCI_ECAM_IOMEM_ENTRY: &str = "e0000000-efffffff : PCI ECAM 0000 [bus 00-ff]";
 const INIT_SCRIPT_TEMPLATE: &str = r#"#!/bin/busybox sh
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 /bin/busybox mount -t proc proc /proc 2>/dev/null || true
@@ -686,16 +716,23 @@ fn init_script() -> Vec<u8> {
 pub(crate) async fn prepare_configured_busybox_initramfs(
     request: &ResolvedAxvisorRequest,
     inputs: &crate::axvisor::bundle::ResourceInputs,
+    cargo: &Cargo,
     workspace_root: &Path,
     target_dir: &Path,
 ) -> anyhow::Result<()> {
     if let Some(configured_output) = inputs.busybox_initramfs.as_deref() {
         let output_path = resolve_output_path(workspace_root, configured_output, OUTPUT_ENV)?;
-        // Diskless AxVisor cases still derive their guest initramfs from the
-        // managed rootfs. Prepare it here as well as in the host-root path so
-        // a fresh runner cannot silently read a stale or missing image.
-        rootfs::ensure_qemu_assets_ready(request, workspace_root, target_dir, None).await?;
-        let rootfs_path = rootfs::qemu_rootfs_path(request, workspace_root, target_dir, None)?;
+        let rootfs_path =
+            match configured_rootfs_image_path(cargo, workspace_root, target_dir, &request.arch)? {
+                Some(path) => path,
+                None => {
+                    // Diskless AxVisor cases still derive their guest initramfs
+                    // from the managed rootfs.
+                    rootfs::ensure_qemu_assets_ready(request, workspace_root, target_dir, None)
+                        .await?;
+                    rootfs::qemu_rootfs_path(request, workspace_root, target_dir, None)?
+                }
+            };
         if let Err(first_error) =
             prepare_busybox_initramfs(&rootfs_path, &output_path, &request.arch)
         {

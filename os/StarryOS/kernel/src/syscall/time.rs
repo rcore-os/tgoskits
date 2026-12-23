@@ -1,17 +1,21 @@
+use alloc::sync::Arc;
 use core::mem::{offset_of, size_of};
 
 use ax_runtime::hal::time::{NANOS_PER_SEC, TimeValue, monotonic_time, set_wall_time, wall_time};
 use linux_raw_sys::general::{
     __kernel_clockid_t, __kernel_itimerspec, __kernel_timer_t, __kernel_timespec, CLOCK_BOOTTIME,
     CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID,
-    CLOCK_REALTIME, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID, SIGEV_SIGNAL, itimerval,
-    sigevent, timespec, timeval,
+    CLOCK_REALTIME, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID, SIGEV_SIGNAL, SIGEV_THREAD_ID,
+    itimerval, sigevent, timespec, timeval,
 };
 
 use crate::{
     StarryError,
     mm::{UserPtr, VmMutPtr, VmPtr},
-    task::{ITimerType, posix_timer::TimerSpec},
+    task::{
+        ITimerType, PidView, TidNumber,
+        posix_timer::{TimerEvent, TimerSpec, validate_timer_clock},
+    },
     time::TimeValueLike,
 };
 
@@ -359,21 +363,50 @@ pub fn sys_timer_create(
     let thr = curr.as_thread();
 
     // Parse sigevent
-    let (notify, signo, sival) = if let Some(sevp) = sevp.nullable() {
+    let (notify, signo, sival, tid) = if let Some(sevp) = sevp.nullable() {
+        // SAFETY: the ABI struct consists of integer fields and unions with
+        // integer-array members, so all copied bit patterns are valid. The
+        // user-memory API pins the current address space during the copy.
         let sev = unsafe { sevp.vm_read_uninit(current)?.assume_init() };
         // sigev_value is a union sigval { sival_int: i32, sival_ptr: *mut void }
         // On Linux, the kernel stores it as a pointer-sized field.
-        let val = unsafe { sev.sigev_value.sival_ptr as i64 };
-        (sev.sigev_notify as u32, sev.sigev_signo, val)
+        // SAFETY: these union members are pointer-sized or integer ABI values.
+        // Neither pointer is dereferenced and the TID is validated below.
+        let (val, tid) = unsafe { (sev.sigev_value.sival_ptr as i64, sev._sigev_un._tid) };
+        (sev.sigev_notify as u32, sev.sigev_signo, val, tid)
     } else {
         // NULL sevp defaults to SIGEV_SIGNAL with SIGALRM
-        (SIGEV_SIGNAL, 14, 0i64) // SIGALRM = 14
+        (SIGEV_SIGNAL, 14, 0i64, 0) // SIGALRM = 14
     };
 
-    let id = thr
-        .proc_data
-        .posix_timers()
-        .create(clock_id, notify, signo, sival)?;
+    validate_timer_clock(clock_id)?;
+    let thread_target = if notify == SIGEV_THREAD_ID {
+        let invalid_target = || StarryError::InvalidInput;
+        let tid = TidNumber::try_from(tid as u32).map_err(|_| invalid_target())?;
+        let identity = PidView::new(thr.active_pid_namespace())
+            .resolve_thread(tid)
+            .map_err(|_| invalid_target())?;
+        let task = identity.live_task().ok_or_else(invalid_target)?;
+        if !Arc::ptr_eq(
+            &task.as_thread().proc_data.identity(),
+            &thr.proc_data.identity(),
+        ) {
+            return Err(invalid_target());
+        }
+        Some(identity)
+    } else {
+        None
+    };
+
+    let id = thr.proc_data.posix_timers().create(
+        clock_id,
+        TimerEvent {
+            notify,
+            signo,
+            value: sival,
+            thread_target,
+        },
+    )?;
 
     if let Err(e) = timerid.vm_write(current, id) {
         thr.proc_data.posix_timers().delete(id);

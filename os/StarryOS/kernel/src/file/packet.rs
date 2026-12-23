@@ -10,12 +10,12 @@ use ax_net::{InterfaceId, InterfaceInfo, InterfaceKind};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
-    general::{O_RDWR, S_IFSOCK},
+    general::{O_RDWR, S_IFSOCK, SOCKFS_MAGIC},
     net::{AF_PACKET, sockaddr},
 };
 
 use super::{
-    FileLike, InodeKey, Kstat, allocate_socket_inode,
+    FileLike, InodeKey, Kstat, StatfsIdentity, allocate_socket_inode,
     net::{ARPHRD_ETHER, first_visible_ethernet, in_root_net_ns, visible_interface_by_id},
 };
 use crate::{
@@ -108,6 +108,7 @@ impl SockAddrLl {
 struct PacketSocketState {
     bound: SockAddrLl,
     pending: Option<(Vec<u8>, SockAddrLl)>,
+    broadcast: bool,
 }
 
 pub struct PacketSocket {
@@ -128,6 +129,7 @@ impl PacketSocket {
             state: Mutex::new(PacketSocketState {
                 bound: SockAddrLl::from_interface(&info, protocol)?,
                 pending: None,
+                broadcast: false,
             }),
             non_blocking: AtomicBool::new(false),
             poll_rx: PollSet::new(),
@@ -153,6 +155,16 @@ impl PacketSocket {
 
     pub fn local_addr(&self) -> SockAddrLl {
         self.state.lock().bound
+    }
+
+    /// Returns the generic socket policy; raw link-layer sends do not use it.
+    pub fn broadcast(&self) -> bool {
+        self.state.lock().broadcast
+    }
+
+    /// Stores SO_BROADCAST without changing packet socket transmission rules.
+    pub fn set_broadcast(&self, enabled: bool) {
+        self.state.lock().broadcast = enabled;
     }
 
     pub fn send_packet(&self, src: &mut IoSrc) -> StarryResult<usize> {
@@ -250,6 +262,10 @@ fn read_user_bytes<const N: usize>(
 }
 
 impl FileLike for PacketSocket {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(SOCKFS_MAGIC))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::InvalidInput)
     }

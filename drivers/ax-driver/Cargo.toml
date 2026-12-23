@@ -12,11 +12,13 @@ name = "ax_driver"
 
 [features]
 default = []
-host-test = ["ax-sync?/host-test"]
+host-test = ["ax-sync?/host-test", "dep:ax-crate-interface"]
 
 pci = ["dep:ax-sync", "dep:pcie", "dep:rdif-msi", "dep:rdif-pcie"]
-arm-smmu-v3 = ["pci", "dep:arm-smmu-v3", "dep:rdif-iommu", "dep:ax-memory-addr"]
+ivshmem-pci = ["pci"]
+arm-smmu-v3 = ["pci", "dep:arm-smmu-v3", "dep:rdif-iommu", "dep:ax-memory-addr", "dep:ax-alloc"]
 iommu-dma-test = ["arm-smmu-v3"]
+pci-direct-dma-test = []
 
 block = ["dep:ax-sync", "dep:rdif-block"]
 net = ["dep:ax-sync", "dep:rd-net"]
@@ -24,7 +26,9 @@ audio = ["dep:rdif-audio"]
 intel-hda = ["audio", "pci", "dep:intel-hda", "intel-hda/rdif"]
 sg200x-audio = ["audio", "dep:sg200x-audio"]
 virtio-snd = ["audio", "pci", "virtio", "dep:virtio-snd"]
-display = ["dep:rdif-display", "dep:rdif-gpu"]
+# Use a weak feature edge to select the managed types without enabling the
+# same-named local feature that registers VirtIO GPU probes.
+display = ["dep:rdif-display", "dep:virtio-gpu", "virtio-gpu?/render"]
 gpu = ["display"]
 input = ["dep:rdif-input"]
 vsock = ["dep:rdif-vsock"]
@@ -33,9 +37,9 @@ pinctrl = ["dep:rdif-pinctrl", "rdif-pinctrl/fdt"]
 
 virtio-core = ["dep:ax-alloc", "dep:virtio-drivers", "virtio-drivers/alloc"]
 virtio = ["virtio-core"]
-virtio-blk = ["block", "virtio", "dep:bitflags"]
-virtio-net = ["net", "virtio", "pci", "dep:ax-sync", "dep:zerocopy"]
-virtio-gpu = ["gpu", "virtio", "pci", "dep:virtio-gpu", "virtio-gpu/rdif", "dep:ax-sync", "dep:zerocopy"]
+virtio-blk = ["block", "virtio", "dep:bitflags", "dep:ax-virtio-queue"]
+virtio-net = ["net", "virtio", "pci", "dep:ax-sync", "dep:zerocopy", "dep:ax-virtio-queue"]
+virtio-gpu = ["gpu", "virtio", "pci", "dep:ax-sync", "dep:zerocopy"]
 virtio-input = ["input", "virtio", "pci"]
 virtio-socket = ["vsock", "virtio", "pci", "dep:bitflags", "dep:zerocopy"]
 
@@ -69,7 +73,6 @@ serial = ["dep:rdif-serial", "dep:some-serial"]
 rknpu = ["rockchip-pm", "rockchip-soc", "dep:rockchip-npu"]
 rga = ["rockchip-pm", "rockchip-soc", "dep:rockchip-rga"]
 jpeg = ["rockchip-pm", "rockchip-soc", "dep:rockchip-jpeg"]
-jpu-selftest = ["jpeg"]
 rockchip-sdhci = [
     "block",
     "rockchip-pm",
@@ -147,13 +150,7 @@ rockchip-soc = [
     "dep:rockchip-soc",
 ]
 # RK3588 CPU DVFS hardware driver and shared RDIF registration.
-rk3588-cpufreq = [
-    "rockchip-soc",
-    "dep:arm-scmi-rs",
-    "dep:ax-lazyinit",
-    "dep:rdif-cpufreq",
-    "dep:smccc",
-]
+rk3588-cpufreq = ["rockchip-soc", "dep:arm-scmi-rs", "dep:rdif-cpufreq", "dep:smccc"]
 # Test-only additive thermal constraints; real TSADC faults and limits still win.
 rk3588-cpufreq-thermal-test = ["rk3588-cpufreq"]
 rockchip-pm = ["rockchip-soc", "dep:rdif-power", "dep:rockchip-pm"]
@@ -169,8 +166,9 @@ aic8800 = { workspace = true, optional = true }
 ahci-driver = { workspace = true, optional = true }
 arm-scmi-rs = { workspace = true, optional = true }
 smccc = { version = "0.2", optional = true }
-ax-lazyinit = { workspace = true, optional = true }
+ax-lazyinit.workspace = true
 ax-alloc = { workspace = true, optional = true }
+ax-crate-interface = { workspace = true, optional = true }
 ax-sync = { workspace = true, optional = true }
 axklib.workspace = true
 bitflags = { workspace = true, optional = true }
@@ -185,6 +183,7 @@ fxmac_rs = { workspace = true, optional = true }
 heapless.workspace = true
 irq-framework.workspace = true
 log.workspace = true
+ax-virtio-queue = { workspace = true, optional = true }
 mmio-api.workspace = true
 nvme-driver = { workspace = true, optional = true }
 pcie = { workspace = true, optional = true }
@@ -195,7 +194,6 @@ rdif-block = { workspace = true, optional = true }
 rdif-clk = { workspace = true, optional = true }
 rdif-cpufreq = { workspace = true, optional = true }
 rdif-display = { workspace = true, optional = true }
-rdif-gpu = { workspace = true, optional = true }
 rdif-input = { workspace = true, optional = true }
 rdif-serial = { workspace = true, optional = true }
 rdif-intc.workspace = true
@@ -236,8 +234,12 @@ virtio-snd = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true }
 
 [dev-dependencies]
+ax-virtio-queue = { workspace = true, features = ["test-support"] }
 ax-crate-interface.workspace = true
 ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
+# The VirtIO transport trait states its configuration-space bounds in terms of
+# these traits, so a host-side transport double has to name them.
+zerocopy.workspace = true
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 riscv_goldfish = "0.1"

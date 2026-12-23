@@ -93,7 +93,6 @@ pub struct Tty<R, W> {
     terminal: Arc<Terminal>,
     ldisc: Mutex<LineDiscipline<R, W>>,
     writer: W,
-    termios_update: Mutex<()>,
     is_ptm: bool,
     origin: TtyOrigin,
     open_count: AtomicUsize,
@@ -110,7 +109,6 @@ impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
             terminal,
             ldisc,
             writer,
-            termios_update: Mutex::new(()),
             is_ptm,
             origin,
             open_count: AtomicUsize::new(0),
@@ -189,6 +187,33 @@ impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
             &current_user_task().as_thread().proc_data.proc,
             Some(location),
         )
+    }
+
+    /// Implements Linux `tiocgsid()`: slave/hardware TTYs must be the caller's
+    /// controlling terminal, whereas PTY masters query the slave's owning
+    /// session directly and format the result in the caller's PID namespace.
+    fn query_session_id(&self, current: &crate::task::UserTaskRef) -> StarryResult<u32> {
+        if !self.is_ptm {
+            let binding = current
+                .as_thread()
+                .proc_data
+                .controlling_terminal()
+                .ok_or(StarryError::NotATty)?;
+            let Some(bound) = binding.downcast_ref::<BoundTty<R, W>>() else {
+                return Err(StarryError::NotATty);
+            };
+            if !Arc::ptr_eq(&bound.tty.terminal, &self.terminal) {
+                return Err(StarryError::NotATty);
+            }
+        }
+        let session = self
+            .terminal
+            .job_control
+            .session()
+            .ok_or(StarryError::NotATty)?;
+        Ok(caller_view(current)
+            .visible_session_number(&session.identity())
+            .map_or(0, |sid| sid.get()))
     }
 }
 
@@ -299,9 +324,9 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     // Note: vm_read() must complete before acquiring the terminal lock.
                     // Faultable user memory access inside an atomic context (preemption
                     // disabled) will call might_sleep() in handle_page_fault and panic.
-                    let termios =
-                        Arc::new(Termios2::new((arg as *const Termios).vm_read(current)?));
-                    let _update = self.termios_update.lock();
+                    let legacy = (arg as *const Termios).vm_read(current)?;
+                    let _update = self.terminal.termios_update.lock();
+                    let termios = Arc::new(self.terminal.load_termios().with_legacy(legacy));
                     apply_termios_update(
                         &self.writer,
                         &self.terminal,
@@ -316,7 +341,7 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                 }
                 TCSETS2 | TCSETSF2 | TCSETSW2 => {
                     let termios = Arc::new((arg as *const Termios2).vm_read(current)?);
-                    let _update = self.termios_update.lock();
+                    let _update = self.terminal.termios_update.lock();
                     apply_termios_update(
                         &self.writer,
                         &self.terminal,
@@ -401,9 +426,29 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     let packet = self.writer.packet_mode().ok_or(StarryError::NotATty)?;
                     (arg as *mut i32).vm_write(current, i32::from(packet.enabled()))?;
                 }
-                TIOCSPTLCK => {}
+                TIOCSPTLCK => {
+                    if !self.is_ptm {
+                        return Err(StarryError::NotATty);
+                    }
+                    let locked: i32 = (arg as *const i32).vm_read(current)?;
+                    self.writer.set_pty_lock(locked != 0)?;
+                }
+                TIOCGPTLCK => {
+                    if !self.is_ptm {
+                        return Err(StarryError::NotATty);
+                    }
+                    let locked = i32::from(self.writer.pty_lock()?);
+                    (arg as *mut i32).vm_write(current, locked)?;
+                }
                 TIOCGPTN => {
+                    if !self.is_ptm {
+                        return Err(StarryError::NotATty);
+                    }
                     (arg as *mut u32).vm_write(current, self.pty_number())?;
+                }
+                TIOCGSID => {
+                    let sid = self.query_session_id(current)?;
+                    (arg as *mut u32).vm_write(current, sid)?;
                 }
                 TIOCSCTTY => {
                     self.this
@@ -559,7 +604,7 @@ impl DeviceDriver for CurrentTty {
         let location = match target {
             TerminalDevice::Location(location) => location,
             TerminalDevice::Path(path) => {
-                ax_fs_ng::vfs::current_fs_context().lock().resolve(&path)?
+                crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)?.resolve(&path)?
             }
         };
         Ok(crate::device::DeviceOpenAction::Redirect(

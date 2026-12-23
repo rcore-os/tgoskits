@@ -58,9 +58,12 @@ const FW_CFG_DMA_CTL_WRITE: u32 = 0x10;
 const FW_CFG_DMA_DESC_SIZE: usize = 16;
 const FW_CFG_DMA_SCRATCH_SIZE: usize = 4096;
 
+/// One guest RAM region described to the guest through fw_cfg.
 #[derive(Clone, Copy, Debug)]
 pub struct FwCfgRamRegion {
+    /// Guest physical base address of the region, in bytes.
     pub base: u64,
+    /// Length of the region, in bytes.
     pub size: u64,
 }
 
@@ -70,15 +73,22 @@ pub struct FwCfgRamRegion {
 /// contents of ACPI/AML or other firmware tables and passes them in here.
 #[derive(Clone, Debug, Default)]
 pub struct FwCfgAcpiBlobs {
+    /// Concatenated ACPI/firmware tables exposed as `etc/acpi/tables`.
     pub tables: Vec<u8>,
+    /// ACPI RSDP bytes exposed as `etc/acpi/rsdp`.
     pub rsdp: Vec<u8>,
+    /// ACPI table-loader commands exposed as `etc/table-loader`.
     pub loader: Vec<u8>,
 }
 
+/// Platform memory layout and firmware inputs for one fw_cfg boot device.
 #[derive(Clone, Debug)]
 pub struct FwCfgPlatformConfig {
+    /// Guest RAM regions exposed through `etc/memmap` and summed for RAM size.
     pub ram_regions: Arc<[FwCfgRamRegion]>,
+    /// Guest RAM regions used as memory-affinity entries when composing SRAT.
     pub srat_regions: Arc<[FwCfgRamRegion]>,
+    /// Prebuilt ACPI firmware blobs copied into fw_cfg file selectors.
     pub acpi: FwCfgAcpiBlobs,
 }
 

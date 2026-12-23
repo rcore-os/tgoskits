@@ -18,7 +18,13 @@ flowchart LR
 
 ## 1. 环境
 
-QEMU 构建和启动需要 Linux 宿主、仓库锁定的 Rust 工具链、基础构建工具及足够的产物存储空间。
+首次上手建议使用预构建容器。三种方式都使用同一份 TGOSKits 源码，差别在于谁准备宿主工具链。
+
+| 方式 | 适用场景 | 成本 |
+| --- | --- | --- |
+| 预构建容器 | 第一次启动系统，或希望使用与容器 CI 同类的工具链 | 需要 Docker 和访问镜像仓库，下载后即可检查环境 |
+| 本地构建容器 | 需要修改 `container/Dockerfile`，或按当前源码中的版本构建镜像 | 初次构建需要下载依赖和编译 QEMU 等工具，占用较多时间和空间 |
+| 手动安装 | 已有 Linux 工具链，或需要在宿主直接调试 | 自行维护 QEMU、Rust 和额外构建依赖 |
 
 ### 1.1 最低要求
 
@@ -27,13 +33,23 @@ QEMU 构建和启动需要 Linux 宿主、仓库锁定的 Rust 工具链、基�
 | 项目 | 要求 |
 |------|------|
 | 操作系统 | Linux x86_64（推荐 Ubuntu 22.04+ / Debian 12+） |
+| 源码和网络 | Git，可访问 GitHub 和所选方式需要的镜像、软件包或源码仓库 |
 | Rust 工具链 | 由仓库 `rust-toolchain.toml` 管理 |
 | QEMU | 推荐 11.1.1，与仓库容器镜像和 CI 环境一致 |
 | 磁盘空间 | 建议至少 20 GB（工具链、QEMU、构建产物、rootfs、Guest 镜像） |
 
+在宿主机克隆仓库，并从仓库根目录执行后续命令。已有检出时，直接进入该检出目录。根目录包含 `Cargo.toml`、`rust-toolchain.toml` 和 `.cargo/config.toml`。
+
+```bash
+git clone https://github.com/rcore-os/tgoskits.git
+cd tgoskits
+```
+
 ### 1.2 容器环境
 
-仓库提供预构建的容器镜像，已包含完整的开发环境（QEMU、Rust toolchain、交叉编译工具链等），与 CI 环境完全一致：
+先按发行版安装 Docker Engine，并在宿主机运行 `docker run --rm hello-world`。出现 `Hello from Docker!` 表示 Docker 能启动容器。若命令无法连接 Docker daemon，检查服务是否运行以及当前账户是否有访问权限。[Docker Engine 安装说明](https://docs.docker.com/engine/install/)
+
+标准镜像由 `container/Dockerfile` 构建，已包含 QEMU、Rust 和交叉工具链。拉取后从仓库根目录启动容器，将源码挂载到容器的 `/workspace`。
 
 ```bash
 # 拉取预构建镜像
@@ -46,13 +62,23 @@ docker run -it --rm \
   ghcr.io/rcore-os/tgoskits-container:latest
 ```
 
-进入容器后即可直接运行 `cargo xtask` 命令，无需安装任何依赖。
+进入容器后，先确认 `/workspace` 挂载的是仓库根目录，再检查运行示例所需的命令。
 
-镜像详情见 [CI 与容器镜像](/docs/build/ci)。
+```bash
+pwd
+ls Cargo.toml rust-toolchain.toml .cargo/config.toml
+rustc --version
+cargo --version
+qemu-system-riscv64 --version
+```
+
+预期 `pwd` 输出 `/workspace`，`ls` 找到三个文件，Rust 和 Cargo 输出仓库锁定的 nightly 工具链版本，QEMU 输出 `QEMU emulator version 11.1.1`。找不到配置文件时，回到宿主机的仓库根目录重跑 `docker run`。工具存在后可继续验证[命令入口](#3-命令入口)。第一次执行项目命令仍可能下载源码依赖。
+
+若 `docker pull` 失败，检查宿主机能否访问 `ghcr.io`。容器工具版本与当前检出不一致时，可以使用下一节按当前源码构建。完整工具清单与镜像发布规则见[容器发布说明](../ci/publishing/containers)。
 
 ### 1.3 本地构建容器
 
-如果需要自定义容器内容，也可以从 Dockerfile 本地构建：
+在仓库根目录运行 `docker build`，使用当前检出中的 Dockerfile 和工具链版本。镜像构建完成后会标记为 `tgoskits-env`，启动后同样使用上一节的检查命令验证 `/workspace`。
 
 ```bash
 docker build -t tgoskits-env -f container/Dockerfile .
@@ -61,15 +87,16 @@ docker run -it --rm -v "$(pwd)":/workspace -w /workspace tgoskits-env
 
 ### 1.4 手动安装
 
-不使用容器时，需要在宿主机安装 Rust、基础构建工具和各架构的 QEMU。QEMU 版本应与容器和 CI 使用的 11.1.1 保持一致：
+在 Ubuntu 或 Debian 宿主机上安装 Rust 和基础工具，并通过发行版软件包取得 QEMU。以下软件包覆盖快速上手所需的常用工具，额外的 C 用例、固件和客户机资产依各系统文档准备。
 
 ```bash
 # 1. 安装 Rust（会按仓库 toolchain 自动切换）
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+. "$HOME/.cargo/env"
 
 # 2. 安装基础构建工具（Ubuntu / Debian）
 sudo apt update
-sudo apt install -y cmake make ninja-build pkg-config
+sudo apt install -y build-essential cmake ninja-build pkg-config dosfstools python3
 
 # 3. 安装发行版提供的 QEMU
 sudo apt install -y qemu-system-arm qemu-system-misc qemu-system-x86
@@ -78,7 +105,7 @@ sudo apt install -y qemu-system-arm qemu-system-misc qemu-system-x86
 cargo install cargo-binutils
 ```
 
-这些命令不包含板级烧录、Guest 制作或厂商工具链。发行版提供的 QEMU 版本或架构集合不一致时，应使用仓库容器复现 CI 环境。
+安装后在仓库根目录执行 `rustup show active-toolchain`，应显示 `rust-toolchain.toml` 指定的 nightly。随后按下一节检查 QEMU。如果发行版没有所需的 `qemu-system-*` 或要复现容器中的 QEMU 版本，使用预构建容器。
 
 ## 2. QEMU 支持
 
@@ -106,7 +133,7 @@ qemu-system-x86_64 --version
 qemu-system-loongarch64 --version
 ```
 
-版本命令只能确认模拟器可执行文件存在；实际启动仍会继续验证机器类型、固件和镜像依赖。若某个架构的 QEMU 未安装，优先使用容器环境，而不是在宿主机单独拼装不同来源的工具。
+每个已安装的模拟器都会输出以 `QEMU emulator version` 开头的一行。出现 `command not found` 时，检查目标架构的 QEMU 是否已安装且位于 `PATH`。机器类型、固件和镜像是否可用，要用后续的系统启动命令验证。
 
 ### 2.3 Axvisor LoongArch64 LVZ
 
@@ -124,14 +151,16 @@ docker run --rm -it \
 
 ## 3. 命令入口
 
-TGOSKits 通过 `cargo xtask` 调度各系统命令，并在 `.cargo/config.toml` 中提供 `cargo arceos`、`cargo starry`、`cargo axvisor` 快捷别名。各系统使用 `config ls` 查询板卡配置，以 `defconfig BOARD_NAME` 选择默认配置，再执行 `build`、`qemu`、`uboot`、`board` 或测试命令。
+在 TGOSKits 仓库根目录执行以下命令。根目录的 `.cargo/config.toml` 将 `cargo xtask`、`cargo arceos`、`cargo starry` 和 `cargo axvisor` 映射到仓库内的 `tg-xtask` 软件包。即使只传 `--help`，Cargo 首次运行时也要先编译这个宿主工具。
 
 ```bash
 cargo xtask --help
 cargo starry --help
 ```
 
-常见入口如下：
+两个命令都应显示 `Usage:` 和子命令列表。若 Cargo 报 `no such command: xtask` 或 `no such command: starry`，用 `pwd` 和 `ls .cargo/config.toml` 确认当前目录。若停在依赖下载阶段，检查网络和依赖仓库访问权限。
+
+各系统使用 `config ls` 查询预设，`defconfig` 选择默认构建配置。首次启动的命令和成功标志见对应指南。
 
 | 目标 | 文档 | 常用命令 |
 |------|------|----------|

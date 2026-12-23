@@ -3,10 +3,18 @@
 pub enum Error {
     /// A registered driver failed to initialize.
     #[error("driver init failed: {0}")]
-    Driver(#[from] rdrive::error::DriverError),
+    Driver(
+        /// Driver initialization error reported by rdrive.
+        #[from]
+        rdrive::error::DriverError,
+    ),
     /// Platform device probing failed.
     #[error("driver probe failed: {0}")]
-    Probe(#[from] rdrive::ProbeError),
+    Probe(
+        /// Probe error reported by rdrive.
+        #[from]
+        rdrive::ProbeError,
+    ),
     /// A registered device could not be locked for ownership transfer.
     #[error("registered driver device is busy")]
     DeviceBusy,

@@ -88,7 +88,12 @@ pub(crate) fn discover_qemu_cases_in_dir_allow_empty(
 }
 
 fn load_rust_qemu_case(case: qemu_test::DiscoveredQemuCase) -> anyhow::Result<ArceosQemuCase> {
-    let package = read_manifest_package_name(&case.case_dir.join("Cargo.toml"))?;
+    let manifest_path = case.case_dir.join("Cargo.toml");
+    let package = if manifest_path.is_file() {
+        read_manifest_package_name(&manifest_path)?
+    } else {
+        read_build_config_package_name(&case.build_config_path)?
+    };
     let host_http_server = qemu_test::load_qemu_case_host_http_server(&case.qemu_config_path)?;
     Ok(ArceosQemuCase {
         case: TestQemuCase {
@@ -109,6 +114,34 @@ fn load_rust_qemu_case(case: qemu_test::DiscoveredQemuCase) -> anyhow::Result<Ar
         feature: None,
         features: Vec::new(),
     })
+}
+
+fn read_build_config_package_name(build_config_path: &Path) -> anyhow::Result<String> {
+    #[derive(serde::Deserialize)]
+    struct BuildPackage {
+        package: Option<String>,
+    }
+    let contents = std::fs::read_to_string(build_config_path).map_err(|error| {
+        anyhow::anyhow!(
+            "failed to read build config {}: {error}",
+            build_config_path.display()
+        )
+    })?;
+    let parsed: BuildPackage = toml::from_str(&contents).map_err(|error| {
+        anyhow::anyhow!(
+            "failed to parse build config {}: {error}",
+            build_config_path.display()
+        )
+    })?;
+    parsed
+        .package
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "ArceOS test case without Cargo.toml must declare `package` in {}",
+                build_config_path.display()
+            )
+        })
 }
 
 pub(crate) fn load_arceos_test_suit_qemu_case(
@@ -241,6 +274,7 @@ mod tests {
             test_case: None,
             list: false,
             plan: false,
+            host_cpu_affinity: Vec::new(),
             package,
             only_rust,
             only_c,

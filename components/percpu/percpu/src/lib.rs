@@ -1,3 +1,5 @@
+//! Dynamic per-CPU layout, initialization, and typed access.
+
 #![cfg_attr(not(feature = "host-test"), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![doc = include_str!("../README.md")]
@@ -9,7 +11,6 @@ mod alignment;
 mod area;
 mod descriptor;
 mod error;
-mod ffi;
 #[cfg(feature = "host-test")]
 pub mod host_test;
 mod initialization;

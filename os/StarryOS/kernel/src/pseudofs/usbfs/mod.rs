@@ -33,7 +33,7 @@ pub(super) use tree::DevNamespace;
 use self::{irq::manager, manager::UsbFsManager};
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{File as KernelFile, FileLike, IoDst, IoSrc, Kstat},
+    file::{File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity},
     mm::{VmMutPtr, VmPtr, vm_load, vm_write_slice},
     pseudofs::{DirMaker, SimpleFs},
     sync::{Mutex, RawSpinLock},
@@ -107,7 +107,31 @@ pub(super) fn sysfs_directory(fs: Arc<SimpleFs>) -> Option<DirMaker> {
     Some(sysfs::usb_directory(fs, manager))
 }
 
+/// One USB connection, including the generation of a reused bus address.
+struct UsbBinding {
+    bus: u8,
+    device: u8,
+    generation: u64,
+}
+
+impl UsbBinding {
+    fn new(snapshot: &descriptor::UsbDeviceSnapshot, generation: u64) -> Self {
+        Self {
+            bus: snapshot.bus_num,
+            device: snapshot.device_num,
+            generation,
+        }
+    }
+
+    fn current(&self, manager: &manager::UsbFsManager) -> Option<descriptor::UsbDeviceSnapshot> {
+        let (snapshot, generation) =
+            manager.device_snapshot_with_generation(self.bus, self.device)?;
+        (generation == self.generation).then_some(snapshot)
+    }
+}
+
 #[derive(Clone)]
+#[cfg_attr(feature = "uvc", derive(PartialEq, Eq))]
 pub(crate) struct UsbDeviceSnapshotInfo {
     pub(crate) bus_num: u8,
     pub(crate) device_num: u8,
@@ -184,6 +208,12 @@ pub(crate) fn usb_device_snapshots() -> Vec<UsbDeviceSnapshotInfo> {
         }
     }
     snapshots
+}
+
+/// Checks a published USB snapshot without opening a device or copying descriptors.
+#[cfg(feature = "uvc")]
+pub(crate) fn usb_snapshot_is_current(snapshot: &UsbDeviceSnapshotInfo) -> bool {
+    manager().is_some_and(|manager| manager.snapshot_is_current(snapshot))
 }
 
 pub(crate) fn acquire_usb_device(bus_num: u8, device_num: u8) -> StarryResult<UsbDeviceHandle> {
@@ -1336,7 +1366,14 @@ impl UsbDeviceFile {
     fn discard_urb(&self, arg: usize) -> StarryResult<usize> {
         let _lifecycle_guard = self.lifecycle_lock.lock();
         let mut submitted = self.drain_submitted_urb_by_ptr(arg)?;
-        submitted.cancel()?;
+        match submitted.cancel() {
+            Ok(()) | Err(StarryError::Unsupported) => {}
+            Err(err) => {
+                self.submitted_urbs.lock().push_back(submitted);
+                self.ensure_urb_worker();
+                return Err(err);
+            }
+        }
         submitted.discarded = true;
 
         complete_urb(
@@ -1356,6 +1393,10 @@ impl UsbDeviceFile {
 }
 
 impl FileLike for UsbDeviceFile {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.base.statfs_identity()
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         self.base.validate_write_access()
     }
@@ -2150,13 +2191,9 @@ mod reap_tests {
 
     use super::*;
     use crate::{
-        file::{FD_TABLE, FileTable, add_file_like, new_file_table_scope},
-        sync::RawSpinRwLock,
+        file::{FD_TABLE, FileTableScope, add_file_like},
         syscall::{sys_close, sys_ioctl, sys_mmap, sys_munmap},
-        task::{
-            self, PidReservation, PidReservationKind, Process, ProcessData, ProcessDataInit,
-            ProcessImage, Tgid, Thread, Tid, TidNumber, UserThreadOptions,
-        },
+        task::{self, UserThreadOptions},
     };
 
     // Only the controller result is synthetic. The file, fd table, user MM,
@@ -2356,42 +2393,9 @@ mod reap_tests {
 
     #[axtest::axtest]
     fn iso_reap_writes_packet_results_to_user_memory_once() {
-        let reservation =
-            PidReservation::reserve(&task::ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
-        let identity = reservation.identity();
-        let tid = identity.acquire_role::<Tid>().unwrap();
-        let tgid = identity.acquire_role::<Tgid>().unwrap();
-        let mut aspace = crate::mm::new_user_aspace_empty().unwrap();
-        // This thread actually installs its MM, unlike metadata-only host tests.
-        crate::mm::copy_from_kernel(&mut aspace).unwrap();
-        let mm = crate::mm::MmHandle::from_arc(Arc::new(Mutex::new(aspace))).unwrap();
-        let process = ProcessData::new(
-            Process::new_for_axtest(identity.clone()),
-            identity.clone(),
-            tgid,
-            ProcessDataInit::new(
-                ProcessImage::new(
-                    Default::default(),
-                    Arc::default(),
-                    Arc::default(),
-                    Default::default(),
-                    Default::default(),
-                    Default::default(),
-                ),
-                mm,
-                Arc::default(),
-                crate::namespace::NsProxy::new_root(),
-                None,
-                TidNumber::from(identity.root_number()),
-            ),
-        );
         let mut scope = scope_local::Scope::new();
-        FD_TABLE
-            .scope_mut(&mut scope)
-            .clone_from(&new_file_table_scope(Arc::new(RawSpinRwLock::new(
-                FileTable::new(),
-            ))));
-        let thread = Thread::new(identity, tid, process, None, Default::default(), scope).unwrap();
+        *FD_TABLE.scope_mut(&mut scope) = Some(FileTableScope::try_new().unwrap());
+        let (reservation, thread) = task::new_test_user_thread(scope);
         let prepared = task::prepare_user_thread(
             check_reap_writeback,
             thread,

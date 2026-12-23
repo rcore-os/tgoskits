@@ -10,7 +10,7 @@ use ostool::{build::config::Cargo, run::qemu::QemuConfig};
 use super::{
     ArgsTestQemu, PreparedStarryQemuCase, StarryQemuCase, StarryQemuCaseOutcome,
     StarryQemuCaseReport, StarryQemuCaseRequirements, StarryQemuRunReport,
-    discover_all_qemu_cases_with_archs, discover_qemu_cases, finalize_qemu_case_run,
+    discover_all_qemu_cases_with_archs, discover_qemu_cases_with_options, finalize_qemu_case_run,
     parse_test_target, rootfs_scope::TestRootfsScope, starry_case_asset_config,
     start_qemu_case_host_http_server,
 };
@@ -45,11 +45,12 @@ impl Starry {
 
         let (arch, target) =
             parse_test_target(self.app.workspace_root(), &args.arch, &args.target)?;
-        let cases = discover_qemu_cases(
+        let cases = discover_qemu_cases_with_options(
             self.app.workspace_root(),
             &arch,
             &target,
             args.test_case.as_deref(),
+            args.list,
         )?;
         if args.list {
             let case_names = cases.iter().map(|case| case.case.display_name.as_str());
@@ -124,13 +125,14 @@ impl Starry {
                 .build_artifact(&build_group.request, build_group.cargo.clone())
                 .await;
             timing_stage.finish();
-            build_result.with_context(|| {
+            let build_output = build_result.with_context(|| {
                 format!(
                     "failed to build Starry qemu test artifact for build group `{}` ({})",
                     build_group.group.build_group,
                     build_group.group.build_config_path.display()
                 )
             })?;
+            let built_elf = build_output.elf_path().to_path_buf();
 
             let rootfs_scope = TestRootfsScope::new(&image_config, self.app.target_dir())?;
             let group_default_rootfs = rootfs_scope.image_path(&default_rootfs_path)?;
@@ -163,6 +165,7 @@ impl Starry {
             for case in &cases {
                 completed += 1;
                 let case_name = &case.case.name;
+                crate::progress::report(case_name, "running", total);
                 println!("[{completed}/{total}] starry qemu {case_name}");
 
                 let case_started = Instant::now();
@@ -174,6 +177,7 @@ impl Starry {
                     .run_qemu_case(
                         &case_request,
                         &build_group.cargo,
+                        &built_elf,
                         case,
                         &asset_config,
                         &rootfs_scope.config().extract_dir,
@@ -182,6 +186,7 @@ impl Starry {
                     .with_context(|| format!("starry qemu test failed for case `{case_name}`"))
                 {
                     Ok(()) => {
+                        crate::progress::report(case_name, "passed", total);
                         println!("ok: {case_name}");
                         reports.push(StarryQemuCaseReport {
                             name: case_name.clone(),
@@ -190,6 +195,7 @@ impl Starry {
                         });
                     }
                     Err(err) => {
+                        crate::progress::report(case_name, "failed", total);
                         eprintln!("failed: {case_name}: {err:#}");
                         reports.push(StarryQemuCaseReport {
                             name: case_name.clone(),
@@ -249,8 +255,8 @@ impl Starry {
                 &request.arch,
                 &mut qemu,
             )?;
-            let diskless_host_initramfs =
-                host_initramfs && qemu_test::host_initramfs_without_rootfs_drive(&qemu);
+            let diskless_host_initramfs = starry_case.external_kernel.is_some()
+                || (host_initramfs && qemu_test::host_initramfs_without_rootfs_drive(&qemu));
             let timing_stage = timing::TimingStage::new(
                 "starry-qemu",
                 [
@@ -288,6 +294,7 @@ impl Starry {
                 rootfs_path,
                 requirements,
                 diskless_host_initramfs,
+                external_kernel: starry_case.external_kernel.clone(),
             });
         }
 
@@ -451,10 +458,75 @@ impl Starry {
         &mut self,
         request: &ResolvedStarryRequest,
         cargo: &Cargo,
+        built_elf: &Path,
         prepared_case: &PreparedStarryQemuCase,
         asset_config: &case::CaseAssetConfig,
         asset_target_dir: &Path,
     ) -> anyhow::Result<()> {
+        let prepared_starry_elf =
+            if prepared_case.external_kernel.is_some() && prepared_case.qemu.to_bin {
+                let path = built_elf.with_file_name(format!(
+                    "{}.external.input",
+                    built_elf.file_stem().unwrap_or_default().to_string_lossy()
+                ));
+                std::fs::copy(built_elf, &path).context("stage ELF for asset preparation")?;
+                path
+            } else {
+                built_elf.to_path_buf()
+            };
+        if prepared_case.external_kernel.is_some() && prepared_case.qemu.to_bin {
+            self.app
+                .prepare_elf_artifact(prepared_starry_elf.clone(), true)
+                .await?;
+        }
+        crate::axvisor::guest_build::prepare_with_env(
+            &mut self.app,
+            &prepared_case.case.qemu_config_path,
+            &[
+                ("AXBUILD_ARCH", request.arch.clone()),
+                (
+                    "AXBUILD_STARRY_ELF",
+                    prepared_starry_elf.display().to_string(),
+                ),
+            ],
+        )
+        .await?;
+        if let Some(external_kernel) = &prepared_case.external_kernel {
+            let mut qemu = prepared_case.qemu.clone();
+            let workspace_root = self.app.workspace_root().to_path_buf();
+            let target_dir = self.app.target_dir().to_path_buf();
+            let expand = |raw: &str| {
+                let raw = crate::axvisor::build::expand_env_default_placeholders(raw);
+                raw.replace("${workspace}", &workspace_root.to_string_lossy())
+                    .replace("${target_dir}", &target_dir.to_string_lossy())
+            };
+            let kernel_path = PathBuf::from(expand(external_kernel));
+            anyhow::ensure!(
+                kernel_path.is_file(),
+                "external kernel image missing: {}",
+                kernel_path.display()
+            );
+            qemu.args
+                .extend(["-kernel".to_string(), kernel_path.display().to_string()]);
+            if let Some(initramfs) = qemu.boot.initramfs.take() {
+                let initramfs_path = PathBuf::from(expand(&initramfs));
+                anyhow::ensure!(
+                    initramfs_path.is_file(),
+                    "external kernel initramfs missing: {}",
+                    initramfs_path.display()
+                );
+                qemu.args
+                    .extend(["-initrd".to_string(), initramfs_path.display().to_string()]);
+            }
+            if let Some(cmdline) = qemu.boot.cmdline.take() {
+                qemu.args.extend(["-append".to_string(), cmdline]);
+            }
+            qemu_test::apply_timeout_scale(&mut qemu);
+            return self
+                .app
+                .run_qemu_external_kernel(cargo, &request.arch, qemu)
+                .await;
+        }
         let mut case = prepared_case.case.clone();
         let growth =
             super::root_growth::RootGrowthFixture::prepare(&mut case, &prepared_case.rootfs_path)?;
@@ -462,12 +534,15 @@ impl Starry {
         let mut qemu = prepared_case.qemu.clone();
         case::apply_grouped_qemu_config(&mut qemu, case, &asset_config.grouped_execution);
 
-        qemu_test::append_target_backtrace_map(
+        let symbol_initramfs = qemu_test::prepare_target_initramfs_with_symbols(
             self.app.target_dir(),
             &request.target,
             request.debug,
-            &mut qemu,
+            &qemu,
         )?;
+        if let Some(archive) = &symbol_initramfs {
+            qemu.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+        }
 
         qemu_test::apply_smp_qemu_arg(&mut qemu, Some(prepared_case.requirements.smp));
         qemu_test::apply_timeout_scale(&mut qemu);

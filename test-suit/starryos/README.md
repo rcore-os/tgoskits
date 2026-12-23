@@ -13,6 +13,7 @@
 | `qemu/standard/openrc/` | 同一次启动检查TTY脚本、OpenRC服务、终端重拉起及关机停止；ARM还承接GICv2启动 |
 | `qemu/x86_64/` | AHCI-only、单核抢占、E1000专用环境 |
 | `board/<板型>/` | 构建、部署与运行配置；部分项目含C程序或脚本 |
+| [nixos/](nixos/README.md) | 通过 `cargo xtask starry test nixos` 手动运行的 NixOS 集成用例 |
 | `common/{runner,cmake,include,network}/` | 真正共享的执行器、构建函数、头文件及网络辅助 |
 
 每个C项目保留`CMakeLists.txt`与`src`，一个项目可以生成多个用户态程序。`system/CMakeLists.txt`递归收集功能分类下的项目，按原项目ID排序，一次configure/build/install；ID必须唯一。runner按原程序名执行，native先于LTP，每个程序独立PID/mount namespace并回收后代。

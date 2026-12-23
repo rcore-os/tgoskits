@@ -1,7 +1,7 @@
-//! Validated boot descriptions, application metadata, and EFI transactions.
+//! Validated boot descriptions, application metadata and the EFI wire format.
 //!
-//! Consumers are part of ordinary EFI boot. Only transaction production needs
-//! `efi-handoff`; no loader or OTA policy is encoded in this module.
+//! Consumers are part of ordinary EFI boot. Publication is available to
+//! loaders with `efi-handoff`.
 use crate::boot_resources::{PhysicalRange, ResourceError};
 
 pub(crate) mod cmdline;
@@ -9,17 +9,39 @@ pub(crate) mod memory;
 pub mod protocol;
 #[cfg(all(efi, not(target_os = "uefi")))]
 pub(crate) mod received;
+#[cfg(any(test, all(feature = "efi-handoff", target_os = "uefi")))]
+mod rollback;
+#[cfg(all(
+    not(target_os = "uefi"),
+    any(efi, test),
+    any(
+        target_arch = "aarch64",
+        target_arch = "loongarch64",
+        target_arch = "riscv64",
+        target_arch = "x86_64"
+    )
+))]
+pub(crate) mod source;
 
+/// Maximum command-line length in bytes accepted by the handoff protocol.
 pub const MAX_CMDLINE: usize = 4095;
+/// Maximum application metadata payload length in bytes.
 pub const MAX_METADATA: usize = 512;
 
 #[derive(Clone, Copy, Debug)]
+/// Application identity and opaque data carried across an EFI handoff.
 pub struct ApplicationMetadata<'a> {
+    /// Nonzero 16-byte application identifier.
     pub id: [u8; 16],
+    /// Nonzero application metadata format version.
     pub version: u32,
+    /// Opaque payload no longer than [`MAX_METADATA`] bytes.
     pub bytes: &'a [u8],
 }
 impl ApplicationMetadata<'_> {
+    /// Validates the identifier, version, and payload length.
+    ///
+    /// Returns [`HandoffError::InvalidMetadata`] on failure.
     pub fn validate(self) -> Result<(), HandoffError> {
         if self.id == [0; 16] || self.version == 0 || self.bytes.len() > MAX_METADATA {
             return Err(HandoffError::InvalidMetadata);
@@ -29,15 +51,26 @@ impl ApplicationMetadata<'_> {
 }
 
 #[derive(Clone, Copy, Debug)]
+/// Description of the next image and data to pass during EFI handoff.
 pub struct HandoffSpec<'a> {
+    /// Page-aligned physical range occupied by the target image.
     pub image: PhysicalRange,
+    /// Optional kernel command line for the target.
     pub cmdline: Option<&'a str>,
+    /// Optional raw initramfs archive bytes to publish for the target.
     pub initramfs: Option<&'a [u8]>,
+    /// Optional application metadata for the target.
     pub metadata: Option<ApplicationMetadata<'a>>,
     /// Additional owned allocations which must survive beyond target takeover.
     pub preserve: &'a [PhysicalRange],
 }
 impl HandoffSpec<'_> {
+    /// Validates the image range, preserved allocations, command line, and
+    /// metadata.
+    ///
+    /// Returns [`HandoffError::InvalidTarget`],
+    /// [`HandoffError::InvalidCommandLine`], or
+    /// [`HandoffError::InvalidMetadata`] when a component is invalid.
     pub fn validate(&self) -> Result<(), HandoffError> {
         if !self.image.valid()
             || !self.image.start.is_multiple_of(4096)
@@ -62,37 +95,80 @@ impl HandoffSpec<'_> {
 pub(crate) use cmdline::validate as validate_cmdline;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+/// Errors produced while preparing, validating, or publishing an EFI handoff.
 pub enum HandoffError {
+    /// The target image, execution range, or preserved allocation list is invalid.
     #[error("invalid target image range")]
     InvalidTarget,
+    /// The command line exceeds its bound or contains unsupported bytes.
     #[error("invalid command line")]
     InvalidCommandLine,
+    /// Application metadata has an invalid identifier, version, or length.
     #[error("invalid application metadata")]
     InvalidMetadata,
+    /// The handoff record layout or one of its fields is malformed.
     #[error("invalid EFI handoff record")]
     InvalidProtocol,
+    /// The record uses a handoff protocol version other than version 4.
     #[error("unsupported EFI handoff version")]
     UnsupportedVersion,
+    /// No EFI handoff slot or required firmware capability is available.
     #[error("EFI handoff capability is unavailable")]
     Unavailable,
+    /// Another handoff transaction currently owns the publication slot.
     #[error("another EFI handoff transaction is active")]
     Busy,
+    /// A boot resource operation failed.
     #[error("boot resource error: {0}")]
-    Resource(#[from] ResourceError),
+    Resource(
+        /// Underlying boot resource error.
+        #[from]
+        ResourceError,
+    ),
+    /// An EFI firmware operation failed with the given status code.
     #[error("EFI handoff failed (EFI status {0:#x})")]
-    Firmware(usize),
+    Firmware(
+        /// Raw EFI status code returned by firmware.
+        usize,
+    ),
+    /// Restoring the previous firmware state failed; a platform reset is required.
+    #[error("EFI handoff rollback failed (EFI status {0:#x}); reset is required")]
+    RollbackFailed(
+        /// Raw EFI status code returned by the failed rollback operation.
+        usize,
+    ),
+}
+
+/// The caller's exclusive publication guard, retained through rollback.
+#[cfg(all(
+    feature = "efi-handoff",
+    any(target_os = "uefi", all(efi, target_arch = "loongarch64"))
+))]
+pub struct HandoffGuard<G> {
+    _guard: G,
+}
+
+#[cfg(all(
+    feature = "efi-handoff",
+    any(target_os = "uefi", all(efi, target_arch = "loongarch64"))
+))]
+impl<G> HandoffGuard<G> {
+    /// Wraps ownership supplied by the loader.
+    ///
+    /// # Safety
+    /// `guard` must exclude all competing publishers and mutations of the
+    /// firmware state being handed off until it is dropped. Leaking the guard
+    /// must retain that exclusion, since the published state can also be leaked.
+    pub unsafe fn new(guard: G) -> Self {
+        Self { _guard: guard }
+    }
 }
 
 cfg_select! {
     all(feature = "efi-handoff", target_os = "uefi") => {
-        mod uefi_protocol;
+        mod load_options;
         mod firmware;
-        pub(crate) mod transaction;
         pub use firmware::PreparedHandoff;
-    }
-    all(feature = "efi-handoff", efi, target_arch = "loongarch64") => {
-        pub(crate) mod transaction;
-        pub use crate::efi_stub::loongarch64::handoff::{PreparedHandoff, SealedHandoff};
     }
     all(
         test,
@@ -100,7 +176,7 @@ cfg_select! {
         not(target_os = "uefi"),
         feature = "boot-resources"
     ) => {
-        mod uefi_protocol;
+        mod load_options;
     }
     _ => {}
 }
@@ -118,7 +194,9 @@ pub fn inherited_metadata() -> Option<ApplicationMetadata<'static>> {
     target_arch = "loongarch64",
     not(target_os = "uefi")
 ))]
-pub use crate::efi_stub::loongarch64::handoff::{current_image, flush_instruction_cache};
+pub use crate::arch::efi::handoff::{
+    SealedHandoff, current_image, flush_instruction_cache, physical_address,
+};
 
 /// Physical backing still reachable by the stopped caller's execution context.
 /// Construction and insertion do not allocate. Adjacent ranges are coalesced.
@@ -132,12 +210,18 @@ impl Default for ExecutionSnapshot {
     }
 }
 impl ExecutionSnapshot {
+    /// Creates an empty snapshot of the caller's retained physical backing.
     pub const fn new() -> Self {
         Self {
             ranges: [PhysicalRange::new(0, 0); protocol::MAX_REGIONS],
             len: 0,
         }
     }
+    /// Adds a physical range that remains live until target takeover.
+    ///
+    /// The range is expanded to complete 4 KiB pages and coalesced with
+    /// existing entries. Returns [`HandoffError::InvalidProtocol`] if the range
+    /// is invalid, overflows, or exceeds the snapshot's region capacity.
     pub fn protect(&mut self, range: PhysicalRange) -> Result<(), HandoffError> {
         let start = range.start & !4095;
         let end = range
@@ -169,6 +253,7 @@ impl ExecutionSnapshot {
         self.len += 1;
         Ok(())
     }
+    /// Returns the coalesced physical ranges retained by this snapshot.
     pub fn ranges(&self) -> &[PhysicalRange] {
         &self.ranges[..self.len]
     }
@@ -178,7 +263,9 @@ impl ExecutionSnapshot {
 /// The ranges do not grant ownership or permission to access their contents.
 #[derive(Clone, Copy, Debug)]
 pub struct ReclaimedMemory {
+    /// Physical pages that were returned to the general allocator.
     pub range: PhysicalRange,
+    /// Portion of `range` that belonged to accounted boot resource pools.
     pub resource_bytes: u64,
 }
 #[cfg(all(efi, target_arch = "loongarch64", not(target_os = "uefi")))]
@@ -202,12 +289,6 @@ pub fn takeover_completed() -> bool {
         _ => false,
     }
 }
-/// A consumed archive's completed transfer into the general allocator, if any.
-#[cfg(all(efi, target_arch = "loongarch64", not(target_os = "uefi")))]
-pub fn reclaimed_initramfs() -> Option<PhysicalRange> {
-    crate::boot_payload::returned_pages()
-}
-
 /// Physical image of the immediately preceding stage; accounting only.
 #[cfg(all(efi, target_arch = "loongarch64", not(target_os = "uefi")))]
 pub fn previous_image() -> Option<PhysicalRange> {

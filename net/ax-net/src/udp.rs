@@ -8,9 +8,9 @@
 //!
 //! Public binds are checked through `SocketSetWrapper` so wildcard and specific
 //! address conflicts match Linux expectations. When a socket is connected or
-//! sends to a destination, the control plane selects the source address and
-//! device binding from the route table unless the socket was explicitly bound
-//! to a concrete local address/interface.
+//! sends to a new destination, the socket checks broadcast permission on the
+//! selected route. An explicit local address overrides the route's source
+//! without bypassing that check.
 //!
 //! # Datagram Semantics
 //!
@@ -176,6 +176,7 @@ impl UdpSocket {
                 destination,
                 self.general.device_binding(),
                 packet_info,
+                self.general.broadcast(),
             )?;
             Ok((source.into(), Some(interface)))
         } else {
@@ -217,20 +218,14 @@ impl UdpSocket {
         }
     }
 
-    /// Selects the source address used to reach `remote`.
-    fn source_for_remote(&self, remote: &IpAddress) -> NetResult<IpAddress> {
-        Ok(get_control()
-            .select_route_with_binding(remote, self.general.device_binding())?
-            .source)
-    }
-
     fn send_source_for_remote(&self, remote: &IpAddress) -> NetResult<IpAddress> {
+        let source = self.general.select_datagram_source(remote)?;
         if let Some(local_ep) = *self.local_addr.lock()
             && !local_ep.addr.is_unspecified()
         {
             Ok(local_ep.addr)
         } else {
-            self.source_for_remote(remote)
+            Ok(source)
         }
     }
 

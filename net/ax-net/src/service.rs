@@ -293,6 +293,7 @@ impl NetControl {
         destination: Ipv4Addr,
         binding: DeviceBinding,
         packet_info: Ipv4SendPacketInfo,
+        broadcast: bool,
     ) -> NetResult<(Ipv4Addr, InterfaceId)> {
         let state = self.state.read();
         let source = packet_info.source.filter(|source| !source.is_unspecified());
@@ -331,6 +332,7 @@ impl NetControl {
                     interface.id == id && interface.flags.contains(InterfaceFlags::UP)
                 })
         });
+        let on_link = route.as_ref().is_none_or(|route| route.next_hop == IpAddress::Ipv4(destination));
         let (source, output) = if let Some(route) = route
             && let IpAddress::Ipv4(preferred) = route.source
         {
@@ -354,7 +356,26 @@ impl NetControl {
         {
             return Err(NetError::InvalidInput);
         }
+        let egress = state.interfaces.iter().find(|interface| interface.id == output);
+        if !broadcast && Self::ipv4_is_broadcast(destination, on_link, egress) {
+            return Err(NetError::PermissionDenied);
+        }
         Ok((source, output))
+    }
+
+    /// Classifies broadcast destinations on the selected egress interface.
+    pub fn is_broadcast_destination(&self, destination: &IpAddress, route: &RouteDecision) -> bool {
+        let IpAddress::Ipv4(address) = destination else {
+            return false;
+        };
+        let state = self.state.read();
+        let egress = state.interfaces.iter().find(|interface| interface.id == route.interface_id);
+        Self::ipv4_is_broadcast(*address, route.next_hop == *destination, egress)
+    }
+
+    fn ipv4_is_broadcast(address: Ipv4Addr, on_link: bool, egress: Option<&NetInterface>) -> bool {
+        address.is_broadcast() || (on_link && egress.and_then(|interface| interface.ipv4)
+            .is_some_and(|ipv4| ipv4.broadcast() == Some(address)))
     }
 
     fn commit_interface_update(

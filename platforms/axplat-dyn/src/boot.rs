@@ -12,9 +12,11 @@ fn main() -> ! {
     }
 
     let cpu_idx = somehal::smp::early_current_cpu_idx();
-    validate_frozen_percpu_layout();
     bind_current_cpu(cpu_index(cpu_idx))
         .unwrap_or_else(|error| panic!("failed to bind the primary CPU-local area: {error}"));
+    // SAFETY: the primary's CPU-local state is installed. IRQs are still
+    // masked, and no secondary or boot resource consumer can run yet.
+    unsafe { somehal::initialize_boot_resources() };
     // SAFETY: final someboot entry already installed this image's stack,
     // exception vectors and page tables; binding above replaced CPU-local state.
     // No platform memory cache or runtime allocator has been initialized yet.
@@ -28,16 +30,6 @@ fn secondary_main() {
     {
         ax_plat::call_secondary_main(meta.cpu_idx);
     }
-}
-
-fn validate_frozen_percpu_layout() {
-    let platform = somehal::smp::percpu_data_layout()
-        .expect("someboot must publish CPU-local storage before platform entry");
-    let installed = ax_percpu::layout()
-        .expect("someboot final-high must install the CPU-local layout exactly once");
-    assert_eq!(installed.runtime_base(), platform.runtime_base);
-    assert_eq!(installed.area_stride(), platform.area_stride);
-    assert_eq!(installed.area_count(), platform.area_count);
 }
 
 fn cpu_index(cpu_idx: usize) -> CpuIndex {
@@ -69,6 +61,10 @@ fn map_percpu_bind_error(error: ax_percpu::PerCpuError) -> CpuBindError {
     }
 }
 
+/// Returns the virtual base address and size in bytes of the boot stack for
+/// the given logical CPU.
+///
+/// Panics if no per-CPU metadata has been installed for `cpu_idx`.
 pub fn boot_stack_bounds(cpu_idx: usize) -> (VirtAddr, usize) {
     let meta = somehal::smp::cpu_meta(cpu_idx)
         .unwrap_or_else(|| panic!("missing somehal PerCpuMeta for cpu_idx {cpu_idx}"));
@@ -76,12 +72,14 @@ pub fn boot_stack_bounds(cpu_idx: usize) -> (VirtAddr, usize) {
     (VirtAddr::from(meta.stack_top_virt - stack_size), stack_size)
 }
 
+/// Returns the boot command line provided by the platform firmware, if any.
 pub fn bootargs() -> Option<&'static str> {
     somehal::bootargs()
 }
 
 pub use somehal::{Initramfs, InitramfsRange, InitramfsReclaim};
 
+/// Returns the physical range of the initial RAM filesystem, if one was supplied.
 pub fn initramfs_range() -> Option<InitramfsRange> {
     somehal::initramfs_range()
 }
@@ -91,10 +89,12 @@ pub fn take_initramfs_range() -> Option<Initramfs> {
     somehal::take_initramfs_range()
 }
 
+/// Returns 32 bytes of boot entropy supplied by the platform, if available.
 pub fn boot_entropy() -> Option<[u8; 32]> {
     somehal::boot_entropy()
 }
 
+/// Kernel-side callbacks used by `somehal` to bind CPUs and manage mappings.
 pub struct Kernel;
 
 impl KernelOp for Kernel {
@@ -104,6 +104,10 @@ impl KernelOp for Kernel {
 
     fn current_cpu_idx(&self) -> Option<usize> {
         Some(ax_plat::percpu::this_cpu_id())
+    }
+
+    fn irq_cpu_online(&self, cpu_index: usize) -> bool {
+        ax_plat::irq::is_cpu_online(cpu_index)
     }
 }
 

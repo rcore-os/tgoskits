@@ -37,6 +37,11 @@ fail_regex = [
 ]
 timeout = 180
 
+# The framework sizes the image for the overlay tree itself; keep room for
+# guest-side logs and temporary files after injection.
+[rootfs_preparation]
+min_free_mib = 256
+
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
 shell_cmd = "/usr/bin/test_doom.sh"

@@ -1,32 +1,30 @@
-//! Filesystem images served through an owned file backend.
+//! Filesystem images served through one prepared data handle.
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 
 use axfs_ng_vfs::{VfsError, VfsResult};
 
 use super::FsBlockDevice;
-use crate::{BlockError, BlockResult, file::FileBackend};
+use crate::{BlockError, BlockResult, file::FileDataHandle};
 
 const SECTOR_SIZE: usize = 512;
 
 pub(crate) struct FileImageDevice {
-    // An opened backend retains the source binding even after a lazy detach.
-    backend: FileBackend,
+    // The handle retains the exact backing and actual opened-device leases.
+    data: FileDataHandle,
     name: String,
     num_blocks: u64,
     read_only: bool,
 }
 
 impl FileImageDevice {
-    pub(crate) fn new(backend: FileBackend, read_only: bool) -> VfsResult<Self> {
-        let num_blocks = backend.len()? / SECTOR_SIZE as u64;
+    pub(crate) fn new(data: FileDataHandle, name: String, read_only: bool) -> VfsResult<Self> {
+        let num_blocks = data.len()? / SECTOR_SIZE as u64;
         if num_blocks == 0 {
             return Err(VfsError::InvalidInput);
         }
-        let name = backend.location().absolute_path()?.to_string();
-        let backend = backend.into_private_backing()?;
         Ok(Self {
-            backend,
+            data,
             name,
             num_blocks,
             read_only,
@@ -70,10 +68,7 @@ impl FsBlockDevice for FileImageDevice {
     fn read_block(&mut self, block: u64, buf: &mut [u8]) -> BlockResult {
         let offset = self.byte_offset(block, buf.len())?;
         let len = buf.len();
-        let read = self
-            .backend
-            .read_at(buf, offset)
-            .map_err(|_| BlockError::Io)?;
+        let read = self.data.read_at(buf, offset).map_err(|_| BlockError::Io)?;
         if read != len {
             return Err(BlockError::Io);
         }
@@ -86,7 +81,7 @@ impl FsBlockDevice for FileImageDevice {
         }
         let offset = self.byte_offset(block, buf.len())?;
         let written = self
-            .backend
+            .data
             .write_at(buf, offset)
             .map_err(|_| BlockError::Io)?;
         if written != buf.len() {
@@ -96,67 +91,68 @@ impl FsBlockDevice for FileImageDevice {
     }
 
     fn flush(&mut self) -> BlockResult {
-        self.backend.sync(false).map_err(|_| BlockError::Io)
+        self.data.sync(false).map_err(|_| BlockError::Io)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-resident", not(target_os = "none")))]
 mod tests {
-    use alloc::sync::Arc;
-
-    use axfs_ng_vfs::{CreateAttr, CreateSpec, Mountpoint, NodePermission};
+    use axfs_ng_vfs::{CreateAttr, CreateSpec, NodePermission};
+    use axfs_ramfs::MemoryKind;
 
     use super::*;
-    use crate::{file::CachedFile, os::memory::test_support::with_test_page_provider};
+    use crate::{
+        file::{File, FileBackend, FileDataBinding, FileFlags},
+        test_memory::with_resident_root,
+    };
 
     #[test]
-    fn image_io_preserves_cache_while_releasing_its_source_mount_tree() {
-        with_test_page_provider(true, |_| {
-            let filesystem = crate::test_memory::tmpfs();
-            let filesystem_owner = filesystem.downgrade();
-            let source_mount = Mountpoint::new_root(&filesystem);
-            let source_tree = Arc::downgrade(&source_mount);
-            let root = source_mount.root_location();
-            let directory = root
+    fn prepared_image_keeps_exact_io_permissions_and_revokes_old_snapshots() {
+        with_resident_root(MemoryKind::Ramfs, |root| {
+            let file = root
                 .create(
-                    "images",
-                    CreateSpec::Directory,
-                    CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
-                )
-                .unwrap();
-            let location = directory
-                .create(
-                    "disk",
+                    "image",
                     CreateSpec::Regular,
                     CreateAttr::new(NodePermission::from_bits_truncate(0o600), 0, 0),
                 )
                 .unwrap();
-            let cached = CachedFile::get_or_create(location).unwrap();
-            cached.write_at(&[0x31; SECTOR_SIZE][..], 0).unwrap();
-            let peer = cached.clone();
-            let mut image = FileImageDevice::new(FileBackend::Cached(cached), false).unwrap();
-            assert_eq!(image.name(), "/images/disk");
+            let backend = FileBackend::new_cached(file).unwrap();
+            backend.set_len(4096).unwrap();
+            let opened = File::new(backend.clone(), FileFlags::READ | FileFlags::WRITE);
+            let data = FileDataHandle::from_prepared_backing(&opened).unwrap();
+            let binding = FileDataBinding::new(data, false).unwrap();
+            let mut device =
+                FileImageDevice::new(binding.data_handle(), "image".into(), false).unwrap();
+            assert!(matches!(device.fork_io(), Err(BlockError::Unsupported)));
+            let bytes = [0x5a; 512];
+            device.write_block(0, &bytes).unwrap();
+            let mut read = [0; 512];
+            device.read_block(0, &mut read).unwrap();
+            assert_eq!(read, bytes);
+            backend.read_at(&mut read[..], 0).unwrap();
+            assert_eq!(read, bytes);
+            assert!(matches!(
+                device.read_block(8, &mut read),
+                Err(BlockError::InvalidRequest)
+            ));
+            device.flush().unwrap();
 
-            peer.write_at(&b"shared"[..], 7).unwrap();
-            let mut bytes = [0; SECTOR_SIZE];
-            image.read_block(0, &mut bytes).unwrap();
-            assert_eq!(&bytes[7..13], b"shared");
-            image.write_block(0, &[0x52; SECTOR_SIZE]).unwrap();
-            peer.read_at(&mut bytes[..], 0).unwrap();
-            assert_eq!(bytes, [0x52; SECTOR_SIZE]);
-
-            drop(peer);
-            drop(directory);
-            drop(root);
-            drop(source_mount);
-            drop(filesystem);
-            assert!(source_tree.upgrade().is_none());
-            assert!(filesystem_owner.is_alive());
-
-            image.read_block(0, &mut bytes).unwrap();
-            assert_eq!(bytes, [0x52; SECTOR_SIZE]);
-            drop(image);
-            assert!(!filesystem_owner.is_alive());
+            let mut readonly =
+                FileImageDevice::new(binding.data_handle(), "image".into(), true).unwrap();
+            assert!(matches!(
+                readonly.write_block(0, &bytes),
+                Err(BlockError::Unsupported)
+            ));
+            binding.publish_state(true, false);
+            assert!(matches!(device.write_block(0, &bytes), Err(BlockError::Io)));
+            device.read_block(0, &mut read).unwrap();
+            assert_eq!(read, bytes);
+            binding.publish_state(false, true);
+            assert!(matches!(
+                device.read_block(0, &mut read),
+                Err(BlockError::Io)
+            ));
+            assert!(matches!(device.flush(), Err(BlockError::Io)));
         });
     }
 }

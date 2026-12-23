@@ -4,64 +4,96 @@ mod context;
 
 pub use context::{ErrorContext, FeatureSet};
 
+/// Broad category of an ext4 filesystem operation failure.
+///
+/// The kind is independent of host operating-system error codes and can be
+/// translated by the embedding filesystem server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Ext4ErrorKind {
+    /// The backing block device or storage provider failed an I/O operation.
     #[error("I/O failure")]
     Io,
+    /// On-disk filesystem metadata failed structural or consistency checks.
     #[error("filesystem metadata is corrupted")]
     Corrupted,
+    /// A metadata checksum did not match its stored value.
     #[error("metadata checksum mismatch")]
     ChecksumMismatch,
+    /// The filesystem uses an incompatible feature unsupported by this crate.
     #[error("unsupported filesystem feature")]
     UnsupportedFeature,
+    /// The embedding runtime did not provide a capability required by the call.
     #[error("required runtime capability is unavailable")]
     UnsupportedCapability,
+    /// The operation is not supported for the target object or configuration.
     #[error("operation is unsupported")]
     Unsupported,
+    /// The operation requires write access to a read-only filesystem.
     #[error("filesystem is read-only")]
     ReadOnly,
+    /// The filesystem has insufficient free blocks or inodes.
     #[error("no space is available")]
     NoSpace,
+    /// A required memory allocation failed.
     #[error("memory allocation failed")]
     NoMemory,
+    /// The operation would exceed a configured quota limit.
     #[error("quota limit exceeded")]
     QuotaExceeded,
+    /// The inode cannot accept another hard link.
     #[error("link count limit exceeded")]
     TooManyLinks,
+    /// Journal processing failed and the journal was marked aborted.
     #[error("journal is aborted")]
     JournalAborted,
+    /// A permission or ownership precondition was not met.
     #[error("permission precondition was not satisfied")]
     PermissionDenied,
+    /// The requested directory entry or inode does not exist.
     #[error("entry was not found")]
     NotFound,
+    /// An entry with the requested name already exists.
     #[error("entry already exists")]
     AlreadyExists,
+    /// A path component or target was expected to be a directory but was not.
     #[error("not a directory")]
     NotDirectory,
+    /// The operation cannot be applied to a directory inode.
     #[error("is a directory")]
     IsDirectory,
+    /// The directory still contains entries that prevent removal.
     #[error("directory is not empty")]
     NotEmpty,
+    /// The target filesystem or resource is currently busy.
     #[error("resource is busy")]
     Busy,
+    /// The referenced file descriptor or inode handle is invalid.
     #[error("bad file descriptor")]
     BadFileDescriptor,
+    /// The caller supplied an invalid argument or inconsistent geometry.
     #[error("invalid input")]
     InvalidInput,
+    /// A directory name or symbolic-link target exceeds the format limit.
     #[error("name or symbolic link target is too long")]
     NameTooLong,
+    /// An arithmetic conversion or range calculation overflowed.
     #[error("integer overflow")]
     Overflow,
+    /// The resulting file size exceeds the format or implementation limit.
     #[error("file is too large")]
     FileTooLarge,
+    /// The operation did not complete within the required time bound.
     #[error("operation timed out")]
     Timeout,
+    /// The superblock geometry or required fields are inconsistent.
     #[error("superblock geometry is invalid")]
     BadSuperblock,
+    /// The superblock does not contain the ext4 magic value.
     #[error("superblock magic is invalid")]
     InvalidMagic,
 }
 
+/// Error value carrying an [`Ext4ErrorKind`] and optional structured context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("{kind}: {context:?}")]
 pub struct Ext4Error {
@@ -69,9 +101,11 @@ pub struct Ext4Error {
     context: Option<ErrorContext>,
 }
 
+/// Convenience result type used by ext4 operations.
 pub type Ext4Result<T> = Result<T, Ext4Error>;
 
 impl Ext4Error {
+    /// Creates an error with the given kind and no contextual details.
     pub const fn new(kind: Ext4ErrorKind) -> Self {
         Self {
             kind,
@@ -79,14 +113,17 @@ impl Ext4Error {
         }
     }
 
+    /// Returns the broad error category.
     pub const fn kind(self) -> Ext4ErrorKind {
         self.kind
     }
 
+    /// Returns the structured context attached to this error, if any.
     pub const fn context(self) -> Option<ErrorContext> {
         self.context
     }
 
+    /// Returns whether this error indicates corrupted or checksum-invalid data.
     pub const fn is_corruption(self) -> bool {
         matches!(
             self.kind,
@@ -94,47 +131,58 @@ impl Ext4Error {
         )
     }
 
+    /// Attaches structured context, replacing any previously stored context.
     pub const fn with_context(mut self, context: ErrorContext) -> Self {
         self.context = Some(context);
         self
     }
 
+    /// Attaches an operation name to identify where the failure originated.
     pub const fn with_operation(self, op: &'static str) -> Self {
         self.with_context(ErrorContext::Operation { op })
     }
 
+    /// Creates an invalid-input error.
     pub const fn invalid_input() -> Self {
         Self::new(Ext4ErrorKind::InvalidInput)
     }
 
+    /// Creates a name-too-long error.
     pub const fn name_too_long() -> Self {
         Self::new(Ext4ErrorKind::NameTooLong)
     }
 
+    /// Creates a not-found error.
     pub const fn not_found() -> Self {
         Self::new(Ext4ErrorKind::NotFound)
     }
 
+    /// Creates an already-exists error.
     pub const fn already_exists() -> Self {
         Self::new(Ext4ErrorKind::AlreadyExists)
     }
 
+    /// Creates a not-a-directory error.
     pub const fn not_dir() -> Self {
         Self::new(Ext4ErrorKind::NotDirectory)
     }
 
+    /// Creates an is-a-directory error.
     pub const fn is_dir() -> Self {
         Self::new(Ext4ErrorKind::IsDirectory)
     }
 
+    /// Creates an I/O error without a lower-level provider code.
     pub const fn io() -> Self {
         Self::new(Ext4ErrorKind::Io)
     }
 
+    /// Creates a bad-file-descriptor error.
     pub const fn badf() -> Self {
         Self::new(Ext4ErrorKind::BadFileDescriptor)
     }
 
+    /// Creates a resource-busy error.
     pub const fn busy() -> Self {
         Self::new(Ext4ErrorKind::Busy)
     }
@@ -150,80 +198,99 @@ impl Ext4Error {
         matches!(self.context, Some(ErrorContext::JournalProgress))
     }
 
+    /// Creates a directory-not-empty error.
     pub const fn not_empty() -> Self {
         Self::new(Ext4ErrorKind::NotEmpty)
     }
 
+    /// Creates a no-space error.
     pub const fn no_space() -> Self {
         Self::new(Ext4ErrorKind::NoSpace)
     }
 
+    /// Creates a memory-allocation-failure error.
     pub const fn no_memory() -> Self {
         Self::new(Ext4ErrorKind::NoMemory)
     }
 
+    /// Creates a link-count-limit error.
     pub const fn too_many_links() -> Self {
         Self::new(Ext4ErrorKind::TooManyLinks)
     }
 
+    /// Creates a read-only-filesystem error.
     pub const fn read_only() -> Self {
         Self::new(Ext4ErrorKind::ReadOnly)
     }
 
+    /// Creates a permission-denied error.
     pub const fn permission_denied() -> Self {
         Self::new(Ext4ErrorKind::PermissionDenied)
     }
 
+    /// Creates an unsupported-operation error.
     pub const fn unsupported() -> Self {
         Self::new(Ext4ErrorKind::Unsupported)
     }
 
+    /// Creates an unsupported-feature error carrying the feature set and bits.
     pub const fn unsupported_feature(set: FeatureSet, bits: u32) -> Self {
         Self::new(Ext4ErrorKind::UnsupportedFeature)
             .with_context(ErrorContext::Feature { set, bits })
     }
 
+    /// Creates a missing-capability error naming the required runtime service.
     pub const fn unsupported_capability(name: &'static str) -> Self {
         Self::new(Ext4ErrorKind::UnsupportedCapability)
             .with_context(ErrorContext::Capability { name })
     }
 
+    /// Creates a timeout error.
     pub const fn timeout() -> Self {
         Self::new(Ext4ErrorKind::Timeout)
     }
 
+    /// Creates a corrupted-metadata error.
     pub const fn corrupted() -> Self {
         Self::new(Ext4ErrorKind::Corrupted)
     }
 
+    /// Creates a metadata-checksum-mismatch error.
     pub const fn checksum() -> Self {
         Self::new(Ext4ErrorKind::ChecksumMismatch)
     }
 
+    /// Creates an invalid-superblock-geometry error.
     pub const fn bad_superblock() -> Self {
         Self::new(Ext4ErrorKind::BadSuperblock)
     }
 
+    /// Creates an invalid-superblock-magic error.
     pub const fn invalid_magic() -> Self {
         Self::new(Ext4ErrorKind::InvalidMagic)
     }
 
+    /// Creates the busy error used when a filesystem is already mounted.
     pub const fn already_mounted() -> Self {
         Self::new(Ext4ErrorKind::Busy)
     }
 
+    /// Creates an arithmetic-overflow error.
     pub const fn overflow() -> Self {
         Self::new(Ext4ErrorKind::Overflow)
     }
 
+    /// Creates a file-too-large error.
     pub const fn file_too_large() -> Self {
         Self::new(Ext4ErrorKind::FileTooLarge)
     }
 
+    /// Creates a journal-aborted error.
     pub const fn journal_aborted() -> Self {
         Self::new(Ext4ErrorKind::JournalAborted)
     }
 
+    /// Creates an invalid-input error describing an out-of-range block index.
     pub const fn block_out_of_range(block_id: u32, max_blocks: u64) -> Self {
         Self::invalid_input().with_context(ErrorContext::BlockRange {
             block_id,
@@ -231,14 +298,17 @@ impl Ext4Error {
         })
     }
 
+    /// Creates an invalid-input error for a block size other than `expected`.
     pub const fn invalid_block_size(size: usize, expected: usize) -> Self {
         Self::invalid_input().with_context(ErrorContext::BlockSize { size, expected })
     }
 
+    /// Creates an invalid-input error when a buffer is smaller than required.
     pub const fn buffer_too_small(provided: usize, required: usize) -> Self {
         Self::invalid_input().with_context(ErrorContext::BufferSize { provided, required })
     }
 
+    /// Creates an invalid-input error for an unaligned offset.
     pub const fn alignment(offset: u64, alignment: u32) -> Self {
         Self::invalid_input().with_context(ErrorContext::Alignment { offset, alignment })
     }

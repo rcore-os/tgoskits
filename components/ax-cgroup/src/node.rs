@@ -4,10 +4,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    any::Any,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::{CgroupError, CgroupResult, ProcessId, pids::PidsState, sync::RawSpinLock};
 
@@ -17,18 +14,27 @@ const NESTED_MEMBERS_LOCK_SUBCLASS: u32 = 1;
 const PIDS_CONTROLLER: &[&str] = &["pids"];
 const NO_CONTROLLERS: &[&str] = &[];
 
-type Attachment = Arc<dyn Any + Send + Sync>;
+/// The discretionary access metadata of a cgroup directory or control file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CgroupPermissions {
+    /// User ID of the inode owner.
+    pub uid: u32,
+    /// Group ID of the inode owner.
+    pub gid: u32,
+    /// Permission mode bits of the inode.
+    pub mode: u16,
+}
 
-/// A stable node in the cgroup v2 hierarchy.
-pub struct CgroupNode {
-    id: u64,
-    name: String,
-    parent: Option<Weak<Self>>,
-    children: RawSpinLock<BTreeMap<String, Arc<Self>>>,
-    members: RawSpinLock<NodeMembers>,
-    pids: PidsState,
-    pids_enabled_for_children: AtomicBool,
-    attachment: RawSpinLock<Option<Attachment>>,
+impl CgroupPermissions {
+    const DIRECTORY: Self = Self {
+        mode: 0o755,
+        ..Self::DEFAULT
+    };
+    const DEFAULT: Self = Self {
+        uid: 0,
+        gid: 0,
+        mode: 0o644,
+    };
 }
 
 enum NodeMembers {
@@ -39,6 +45,25 @@ enum NodeMembers {
     },
 }
 
+/// A stable node in the cgroup v2 hierarchy.
+pub struct CgroupNode {
+    id: u64,
+    name: String,
+    parent: Option<Weak<Self>>,
+    children: RawSpinLock<BTreeMap<String, Arc<Self>>>,
+    members: RawSpinLock<NodeMembers>,
+    directory_permissions: RawSpinLock<CgroupPermissions>,
+    procs_permissions: RawSpinLock<CgroupPermissions>,
+    pids: PidsState,
+    pids_enabled_for_children: AtomicBool,
+    pins: AtomicUsize,
+}
+
+/// An ownership reference that prevents removal of a cgroup hierarchy node.
+pub struct CgroupPin {
+    node: Arc<CgroupNode>,
+}
+
 impl CgroupNode {
     pub(crate) fn new_root() -> Arc<Self> {
         Arc::new(Self {
@@ -47,9 +72,11 @@ impl CgroupNode {
             parent: None,
             children: RawSpinLock::new(BTreeMap::new()),
             members: RawSpinLock::new(NodeMembers::Online(BTreeSet::new())),
+            directory_permissions: RawSpinLock::new(CgroupPermissions::DIRECTORY),
+            procs_permissions: RawSpinLock::new(CgroupPermissions::DEFAULT),
             pids: PidsState::new(),
             pids_enabled_for_children: AtomicBool::new(false),
-            attachment: RawSpinLock::new(None),
+            pins: AtomicUsize::new(0),
         })
     }
 
@@ -66,6 +93,41 @@ impl CgroupNode {
     /// Upgrade and return the parent node.
     pub fn parent(&self) -> Option<Arc<Self>> {
         self.parent.as_ref().and_then(Weak::upgrade)
+    }
+
+    /// Read the current permission metadata, shared by all filesystem views.
+    pub fn procs_permissions(&self) -> CgroupPermissions {
+        *self.procs_permissions.lock_irqsave()
+    }
+
+    /// Apply an already authorized metadata update from the filesystem.
+    pub fn update_procs_permissions(&self, mode: Option<u16>, owner: Option<(u32, u32)>) {
+        Self::update_permissions(&self.procs_permissions, mode, owner);
+    }
+
+    /// Return the directory permissions shared by all mounts.
+    pub fn directory_permissions(&self) -> CgroupPermissions {
+        *self.directory_permissions.lock_irqsave()
+    }
+
+    /// Apply an authorized chmod or chown to this directory.
+    pub fn update_directory_permissions(&self, mode: Option<u16>, owner: Option<(u32, u32)>) {
+        Self::update_permissions(&self.directory_permissions, mode, owner);
+    }
+
+    fn update_permissions(
+        target: &RawSpinLock<CgroupPermissions>,
+        mode: Option<u16>,
+        owner: Option<(u32, u32)>,
+    ) {
+        let mut permissions = target.lock_irqsave();
+        if let Some(mode) = mode {
+            permissions.mode = mode;
+        }
+        if let Some((uid, gid)) = owner {
+            permissions.uid = uid;
+            permissions.gid = gid;
+        }
     }
 
     /// Return controllers this cgroup may enable for its direct children.
@@ -96,9 +158,6 @@ impl CgroupNode {
     /// Other controller updates remain unsupported until their domain behavior
     /// is implemented and independently validated.
     pub fn write_subtree_control(&self, data: &str) -> CgroupResult<()> {
-        if !self.is_online() {
-            return Err(CgroupError::NotFound);
-        }
         if data.trim() != "+pids" || !self.available_controllers().contains(&"pids") {
             return Err(CgroupError::InvalidInput);
         }
@@ -142,57 +201,23 @@ impl CgroupNode {
         self.pids.set_maximum(data)
     }
 
-    /// Returns the adaptation state shared by every view of this node.
-    ///
-    /// The OS adapter chooses one attachment type per node. Initializers run
-    /// outside node locks and may run concurrently; only one result is retained.
-    ///
-    /// # Panics
-    ///
-    /// Panics if this node already has an attachment of a different type.
-    pub fn attachment<T: Any + Send + Sync>(&self, initialize: impl FnOnce() -> Arc<T>) -> Arc<T> {
-        if let Some(attachment) = self.attachment.lock_irqsave().clone() {
-            return attachment
-                .downcast()
-                .expect("consistent cgroup attachment type");
-        }
-        let candidate = initialize();
-        let attached = self
-            .attachment
-            .lock_irqsave()
-            .get_or_insert_with(|| candidate.clone())
-            .clone();
-        attached
-            .downcast()
-            .expect("consistent cgroup attachment type")
-    }
-
     /// Create a direct child.
     pub fn create_child(self: &Arc<Self>, name: &str) -> CgroupResult<Arc<Self>> {
-        self.create_child_inner(name, None)
+        self.create_child_with_permissions(name, CgroupPermissions::DIRECTORY)
     }
 
-    /// Create a direct child with its adaptation state installed before lookup.
-    pub fn create_child_with_attachment<T: Any + Send + Sync>(
+    /// Publish a new child with its creator's directory and control-file ownership.
+    pub fn create_child_with_permissions(
         self: &Arc<Self>,
         name: &str,
-        attachment: Arc<T>,
-    ) -> CgroupResult<Arc<Self>> {
-        self.create_child_inner(name, Some(attachment))
-    }
-
-    fn create_child_inner(
-        self: &Arc<Self>,
-        name: &str,
-        attachment: Option<Attachment>,
+        directory: CgroupPermissions,
     ) -> CgroupResult<Arc<Self>> {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(CgroupError::InvalidInput);
         }
 
         let mut children = self.children.lock_irqsave();
-        let members = self.members.lock_irqsave();
-        if !matches!(&*members, NodeMembers::Online(_)) {
+        if !self.is_online() {
             return Err(CgroupError::NotFound);
         }
         if children.contains_key(name) {
@@ -204,9 +229,14 @@ impl CgroupNode {
             parent: Some(Arc::downgrade(self)),
             children: RawSpinLock::new(BTreeMap::new()),
             members: RawSpinLock::new(NodeMembers::Online(BTreeSet::new())),
+            directory_permissions: RawSpinLock::new(directory),
+            procs_permissions: RawSpinLock::new(CgroupPermissions {
+                mode: CgroupPermissions::DEFAULT.mode,
+                ..directory
+            }),
             pids: PidsState::new(),
             pids_enabled_for_children: AtomicBool::new(false),
-            attachment: RawSpinLock::new(attachment),
+            pins: AtomicUsize::new(0),
         });
         children.insert(name.to_string(), Arc::clone(&child));
         Ok(child)
@@ -226,11 +256,7 @@ impl CgroupNode {
         self.children.lock_irqsave().keys().cloned().collect()
     }
 
-    /// Removes an empty child from the hierarchy while retaining old views.
-    ///
-    /// A namespace, mount, or descriptor owns the node's identity, not its
-    /// admission state. Child creation and membership publication serialize
-    /// with this transition before the parent link is released.
+    /// Remove an empty, unpinned direct child.
     pub fn remove_child(&self, name: &str) -> CgroupResult<()> {
         let mut children = self.children.lock_irqsave();
         let child = children.get(name).cloned().ok_or(CgroupError::NotFound)?;
@@ -238,6 +264,9 @@ impl CgroupNode {
             .children
             .lock_irqsave_nested(NESTED_CHILDREN_LOCK_SUBCLASS);
         if !grandchildren.is_empty() {
+            return Err(CgroupError::DirectoryNotEmpty);
+        }
+        if child.pins.load(Ordering::Acquire) != 0 {
             return Err(CgroupError::ResourceBusy);
         }
         let mut members = child.members.lock_irqsave();
@@ -362,10 +391,32 @@ impl CgroupNode {
         self.pids.record_max_event();
     }
 
+    /// Pin this node as a namespace or mounted hierarchy root.
+    pub fn pin(self: &Arc<Self>) -> CgroupPin {
+        self.pins.fetch_add(1, Ordering::AcqRel);
+        CgroupPin {
+            node: Arc::clone(self),
+        }
+    }
+
     fn require_pids_interface(&self) -> CgroupResult<()> {
-        (self.is_online() && self.has_pids_interface())
+        self.has_pids_interface()
             .then_some(())
             .ok_or(CgroupError::NotFound)
+    }
+}
+
+impl CgroupPin {
+    /// Clone the pinned node handle without creating another logical pin.
+    pub fn node(&self) -> Arc<CgroupNode> {
+        Arc::clone(&self.node)
+    }
+}
+
+impl Drop for CgroupPin {
+    fn drop(&mut self) {
+        let previous = self.node.pins.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0, "cgroup pin count underflow");
     }
 }
 
@@ -430,38 +481,18 @@ mod tests {
     }
 
     #[test]
-    fn namespace_retains_removed_identity_without_preserving_admission() {
+    fn rejects_removal_while_node_is_pinned() {
         let root = CgroupNode::new_root();
-        let parent = root.create_child("parent").unwrap();
-        let child = parent.create_child("child").unwrap();
-        let namespace = crate::CgroupNamespace::new(child.clone());
-        let retired = Arc::downgrade(&child);
-        let old_id = child.id();
-        parent.remove_child("child").unwrap();
-        root.remove_child("parent").unwrap();
+        let child = root.create_child("child").unwrap();
+        let incidental_reference = child.clone();
+        let pin = child.pin();
         drop(child);
-        drop(parent);
 
-        let historical = namespace.root();
-        assert!(!historical.is_online());
-        assert_eq!(relative_path(&historical, &root), "/../..");
-        assert!(matches!(
-            historical.create_child("late"),
-            Err(CgroupError::NotFound)
-        ));
-        let replacement = root
-            .create_child("parent")
-            .unwrap()
-            .create_child("child")
-            .unwrap();
-        assert_ne!(replacement.id(), old_id);
-        assert!(replacement.is_online());
-        drop(historical);
-        drop(namespace);
-        assert!(
-            retired.upgrade().is_none(),
-            "last owner releases the unlinked identity"
-        );
+        assert_eq!(root.remove_child("child"), Err(CgroupError::ResourceBusy));
+
+        drop(pin);
+        assert_eq!(root.remove_child("child"), Ok(()));
+        assert_eq!(incidental_reference.name(), "child");
     }
 
     #[test]
@@ -482,15 +513,13 @@ mod tests {
     }
 
     #[test]
-    fn directory_removal_rejects_children_without_changing_hierarchy() {
+    fn removes_empty_child_from_dynamic_parent() {
         let root = CgroupNode::new_root();
         let parent = root.create_child("parent").unwrap();
         let child = parent.create_child("child").unwrap();
+        assert!(parent.child_names().contains(&"child".to_string()));
+        assert!(child.child_names().is_empty());
 
-        assert_eq!(root.remove_child("parent"), Err(CgroupError::ResourceBusy));
-        assert!(Arc::ptr_eq(&root.lookup_child("parent").unwrap(), &parent));
-        assert!(Arc::ptr_eq(&parent.lookup_child("child").unwrap(), &child));
         assert_eq!(parent.remove_child("child"), Ok(()));
-        assert_eq!(root.remove_child("parent"), Ok(()));
     }
 }

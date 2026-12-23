@@ -15,7 +15,9 @@ pub const CID_BASE: u32 = CLASS_ID | 0x900;
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DvTxMode {
+    /// Transmit DVI-D without HDMI-only signaling.
     DviD = 0,
+    /// Transmit HDMI signaling.
     Hdmi = 1,
 }
 
@@ -23,8 +25,11 @@ pub enum DvTxMode {
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DvRgbRange {
+    /// Let the driver select the RGB quantization range automatically.
     Auto    = 0,
+    /// Use limited (16-235) RGB quantization.
     Limited = 1,
+    /// Use full (0-255) RGB quantization.
     Full    = 2,
 }
 
@@ -32,10 +37,15 @@ pub enum DvRgbRange {
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DvItContentType {
+    /// Computer graphics content.
     Graphics = 0,
+    /// Still-photography content.
     Photo    = 1,
+    /// Cinema or film content.
     Cinema   = 2,
+    /// Video-game content.
     Game     = 3,
+    /// No IT content type applies.
     NoItc    = 4,
 }
 
@@ -43,13 +53,22 @@ pub enum DvItContentType {
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DvClassCtrl {
+    /// Reports whether the transmitter hotplug signal is asserted.
     TxHotplug       = CID_BASE + 1,
+    /// Reports whether a receiver is sensed on the transmitter output.
     TxRxsense       = CID_BASE + 2,
+    /// Reports whether the transmitter detects an EDID.
     TxEdidPresent   = CID_BASE + 3,
+    /// Menu selecting the HDMI or DVI-D transmit mode.
     TxMode          = CID_BASE + 4,
+    /// Selects the transmitter's RGB quantization range.
     TxRgbRange      = CID_BASE + 5,
+    /// Selects the IT content type signaled by the transmitter.
     TxItContentType = CID_BASE + 6,
+    /// Reports whether power is present at the receiver input.
     RxPowerPresent  = CID_BASE + 100,
+    /// Selects the receiver's RGB quantization range.
     RxRgbRange      = CID_BASE + 101,
+    /// Selects the IT content type signaled to the receiver.
     RxItContentType = CID_BASE + 102,
 }

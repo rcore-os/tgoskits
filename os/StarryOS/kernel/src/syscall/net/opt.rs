@@ -1,4 +1,4 @@
-use alloc::vec;
+use alloc::{sync::Arc, vec};
 use core::num::NonZeroU8;
 
 use ax_net::{
@@ -10,14 +10,14 @@ use ax_net::{
 };
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::net::{
-    AF_INET6, IP_RECVTTL, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_V6ONLY,
+    AF_INET, AF_INET6, IP_RECVTTL, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_V6ONLY,
     TCP_CONGESTION, TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN, TCPI_OPT_SACK, TCPI_OPT_SYN_DATA,
     TCPI_OPT_TIMESTAMPS, TCPI_OPT_WSCALE, socklen_t, tcp_info,
 };
 
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{FileLike, Socket, netlink::NetlinkSocket},
+    file::{PacketSocket, Socket, get_file_like, netlink::NetlinkSocket},
     mm::{UserConstPtr, UserPtr, vm_write_slice},
 };
 
@@ -30,6 +30,60 @@ const IFNAMSIZ: usize = 16;
 
 // Linux stores congestion-control names in a fixed 16-byte field.
 const TCP_CA_NAME_MAX: usize = 16;
+
+/// Pins the socket object before importing any option arguments from userspace.
+enum SockOptSocket {
+    Network(Arc<Socket>),
+    Netlink(Arc<NetlinkSocket>),
+    Packet(Arc<PacketSocket>),
+}
+
+impl SockOptSocket {
+    fn from_fd(fd: i32) -> StarryResult<Self> {
+        let file = get_file_like(fd)?;
+        let file = match file.downcast_arc::<Socket>() {
+            Ok(socket) => return Ok(Self::Network(socket)),
+            Err(file) => file,
+        };
+        let file = match file.downcast_arc::<NetlinkSocket>() {
+            Ok(socket) => return Ok(Self::Netlink(socket)),
+            Err(file) => file,
+        };
+        file.downcast_arc::<PacketSocket>()
+            .map(Self::Packet)
+            .map_err(|_| StarryError::NotASocket)
+    }
+
+    fn broadcast(&self) -> StarryResult<bool> {
+        match self {
+            Self::Network(socket) => {
+                let mut enabled = false;
+                socket.get_option(GetSocketOption::Broadcast(&mut enabled))?;
+                Ok(enabled)
+            }
+            Self::Netlink(socket) => Ok(socket.broadcast()),
+            Self::Packet(socket) => Ok(socket.broadcast()),
+        }
+    }
+
+    fn set_broadcast(&self, enabled: bool) -> StarryResult<()> {
+        match self {
+            Self::Network(socket) => {
+                socket.set_option(SetSocketOption::Broadcast(&enabled))?;
+            }
+            Self::Netlink(socket) => socket.set_broadcast(enabled),
+            Self::Packet(socket) => socket.set_broadcast(enabled),
+        }
+        Ok(())
+    }
+
+    fn into_network(self) -> StarryResult<Arc<Socket>> {
+        match self {
+            Self::Network(socket) => Ok(socket),
+            _ => Err(StarryError::NotASocket),
+        }
+    }
+}
 
 fn read_int_sockopt(
     current: &crate::task::UserTaskRef,
@@ -533,8 +587,9 @@ pub fn sys_getsockopt(
     optval: UserPtr<u8>,
     optlen: UserPtr<socklen_t>,
 ) -> crate::StarryResult<isize> {
+    let socket_file = SockOptSocket::from_fd(fd)?;
     if level == PROTO_IP && optname == IP_TTL {
-        let socket = Socket::from_fd(fd)?;
+        let socket = socket_file.into_network()?;
         write_ip_ttl(current, &socket, optval, optlen)?;
         return Ok(0);
     }
@@ -564,7 +619,25 @@ pub fn sys_getsockopt(
         len_ptr.write(current, size_of::<T>() as socklen_t)
     }
 
-    if let Ok(socket) = NetlinkSocket::from_fd(fd) {
+    if (level, optname)
+        == (
+            linux_raw_sys::net::SOL_SOCKET,
+            linux_raw_sys::net::SO_BROADCAST,
+        )
+    {
+        if (optlen as i32) < 0 {
+            return Err(StarryError::InvalidInput);
+        }
+        let value = i32::from(socket_file.broadcast()?).to_ne_bytes();
+        let write_len = (optlen as usize).min(value.len());
+        if write_len != 0 {
+            optval.write_slice(current, &value[..write_len])?;
+        }
+        optlen_ptr.write(current, write_len as socklen_t)?;
+        return Ok(0);
+    }
+
+    if let SockOptSocket::Netlink(ref socket) = socket_file {
         use linux_raw_sys::{
             net::{
                 AF_NETLINK, SO_DOMAIN, SO_PASSCRED, SO_PROTOCOL, SO_REUSEADDR, SO_TYPE,
@@ -608,7 +681,7 @@ pub fn sys_getsockopt(
             return Ok(0);
         }
     }
-    let socket = Socket::from_fd(fd)?;
+    let socket = socket_file.into_network()?;
 
     if level == PROTO_IP && optname == IP_RECVTTL {
         let mut enabled = false;
@@ -717,10 +790,17 @@ pub fn sys_getsockopt(
         return Ok(0);
     }
 
-    if level == PROTO_TCP && optname == TCP_INFO {
-        write_tcp_info(current, &socket, optval, &mut optlen)?;
-        optlen_ptr.write(current, optlen)?;
-        return Ok(0);
+    {
+        use ax_net::Socket as SocketInner;
+        if level == PROTO_TCP && optname == TCP_INFO {
+            if socket.ip_domain() == AF_INET && matches!(&**socket, SocketInner::Udp(_)) {
+                return Err(StarryError::from(Errno::EOPNOTSUPP));
+            } else {
+                write_tcp_info(current, &socket, optval, &mut optlen)?;
+                optlen_ptr.write(current, optlen)?;
+                return Ok(0);
+            }
+        }
     }
 
     if level == PROTO_TCP && optname == TCP_CONGESTION {
@@ -760,6 +840,7 @@ pub fn sys_setsockopt(
     optval: UserConstPtr<u8>,
     optlen: socklen_t,
 ) -> StarryResult<isize> {
+    let socket_file = SockOptSocket::from_fd(fd)?;
     debug!(
         "sys_setsockopt <= fd: {}, level: {}, optname: {}, optval: {:?}, optlen: {}",
         fd,
@@ -769,7 +850,21 @@ pub fn sys_setsockopt(
         optlen
     );
 
-    if let Ok(socket) = NetlinkSocket::from_fd(fd) {
+    if (level, optname)
+        == (
+            linux_raw_sys::net::SOL_SOCKET,
+            linux_raw_sys::net::SO_BROADCAST,
+        )
+    {
+        if (optlen as i32) < 0 {
+            return Err(StarryError::InvalidInput);
+        }
+        let enabled = read_int_sockopt(current, optval, optlen)? != 0;
+        socket_file.set_broadcast(enabled)?;
+        return Ok(0);
+    }
+
+    if let SockOptSocket::Netlink(ref socket) = socket_file {
         use linux_raw_sys::{
             net::{
                 SO_ATTACH_FILTER, SO_LOCK_FILTER, SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE,
@@ -822,16 +917,12 @@ pub fn sys_setsockopt(
         }
     }
 
+    let socket = socket_file.into_network()?;
     {
-        use linux_raw_sys::net::{SO_BINDTODEVICE, SO_BROADCAST, SOL_SOCKET};
-
-        if (level, optname) == (SOL_SOCKET, SO_BROADCAST) {
-            let _ = read_int_sockopt(current, optval, optlen)?;
-            return Ok(0);
-        }
+        use linux_raw_sys::net::{SO_BINDTODEVICE, SOL_SOCKET};
         if (level, optname) == (SOL_SOCKET, SO_BINDTODEVICE) {
             let binding = read_bind_to_device(current, optval, optlen)?;
-            Socket::from_fd(fd)?.set_option(SetSocketOption::BindToDevice(&binding))?;
+            socket.set_option(SetSocketOption::BindToDevice(&binding))?;
             return Ok(0);
         }
     }
@@ -864,7 +955,6 @@ pub fn sys_setsockopt(
         unsafe { val.cast().read_abi(current) }
     }
 
-    let socket = Socket::from_fd(fd)?;
     if level == PROTO_IP && optname == IP_TTL {
         let ttl = read_ip_ttl(current, optval, optlen)?;
         socket.set_option(SetSocketOption::Ttl(&ttl))?;

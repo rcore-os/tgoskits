@@ -25,16 +25,17 @@
 use alloc::{borrow::Cow, collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use ax_fs_ng::vfs::{FileFlags, OpenOptions, OpenResult};
-use ax_io::{IoBuf, SeekFrom, prelude::*};
-use ax_memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange};
-use ax_runtime::hal::paging::MappingFlags;
-use axfs_ng_vfs::{
-    AccessPolicy, FileRangeOperation, Location, NodePermission, VfsError, VfsResult,
+use ax_fs_ng::{
+    file::FileCursor,
+    vfs::{FileBackend, FileFlags},
 };
+use ax_io::IoBuf;
+use ax_memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange, align_down_4k};
+use ax_runtime::hal::paging::MappingFlags;
+use axfs_ng_vfs::{FileRangeOperation, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
 
-use super::{File, FileLike, IoDst, IoSrc, Kstat, get_file_like};
+use super::{File, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity, get_file_like};
 use crate::{
     StarryError, StarryResult,
     mm::{
@@ -247,6 +248,52 @@ impl Memfd {
         Arc::new(Self { inner, inode })
     }
 
+    /// Shared seal checks for ordinary writes and a transfer's locked output.
+    pub(crate) fn write_with_cursor(
+        &self,
+        src: &mut IoSrc,
+        writer: &mut FileCursor<'_>,
+    ) -> StarryResult<usize> {
+        // Hold `truncate_mtx` across the seal read and the write so a
+        // concurrent `add_seals(F_SEAL_GROW)` cannot publish in between
+        // and let an unsealed write grow the file after the seal was
+        // supposed to land. `add_seals` also takes this lock when
+        // publishing.
+        let _guard = self.inode.truncate_mtx.lock();
+        let seals = self.get_seals();
+        if seals & F_SEAL_ANY_WRITE != 0 {
+            return Err(StarryError::OperationNotPermitted);
+        }
+        if seals & F_SEAL_GROW == 0 {
+            return self.inner.write_with_cursor(src, Some(writer));
+        }
+        // A nonempty append would grow the file. Otherwise the bounded
+        // write_at below uses the cursor regardless of later flag changes.
+        if self.append() {
+            return Err(StarryError::OperationNotPermitted);
+        }
+        // Linux shmem_write_begin rejects the first page write that would
+        // extend the inode. Earlier pages remain committed. A request fitting
+        // entirely within the last partial page is still valid.
+        let len = self.inner.inner().backend()?.location().len()? as usize;
+        let pos = writer.position() as usize;
+        let want = if src.remaining() <= len.saturating_sub(pos) {
+            src.remaining()
+        } else {
+            align_down_4k(len).saturating_sub(pos)
+        };
+        if want == 0 {
+            return Err(StarryError::OperationNotPermitted);
+        }
+        self.inner.inner().access(FileFlags::WRITE)?;
+        let mut buf = alloc::vec![0u8; want];
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        Ok(writer.write_at_current(&buf[..n])?)
+    }
+
     /// Wraps a fresh open description without copying inode state.
     pub(crate) fn from_open_file(inner: Arc<File>) -> Option<Arc<Self>> {
         let inode = inner
@@ -282,25 +329,20 @@ impl Memfd {
         self.inode.add_seals(add)
     }
 
-    /// Reopens the pinned inode. The VFS still owns access/type checks and the
-    /// write lease. A truncating open holds the same transaction lock as seal
-    /// publication until the VFS has completed the truncation.
-    pub(crate) fn reopen(
-        &self,
-        options: &OpenOptions,
-        policy: &dyn AccessPolicy,
-        truncate: bool,
-    ) -> StarryResult<OpenResult> {
-        let location = self.inner.inner().location().clone();
-        if !truncate {
-            return Ok(options.open_loc_with_credentials(location, policy)?);
-        }
-        let _guard = self.inode.truncate_mtx.lock();
-        let policy = TruncatingMemfdAccess {
-            policy,
-            inode: &self.inode,
+    /// Called after the VFS has admitted the resolved inode and writer lease.
+    /// Procfs magic links and direct opens use the same truncation transaction.
+    pub(crate) fn truncate_on_open(backend: &FileBackend) -> VfsResult<()> {
+        let inode = backend
+            .location()
+            .user_data()
+            .get::<MemfdRef>()
+            .map(|s| s.0.clone());
+        let Some(inode) = inode else {
+            return backend.set_len(0);
         };
-        Ok(options.open_loc_with_credentials(location, &policy)?)
+        let _guard = inode.truncate_mtx.lock();
+        inode.check_truncate(backend.location().len()?, 0)?;
+        backend.set_len(0)
     }
 
     /// Seal-aware `ftruncate`. Holds `truncate_mtx` across the length
@@ -368,25 +410,6 @@ impl Memfd {
             return Err(StarryError::OperationNotPermitted);
         }
         Ok(f.write_at(&data[..writable], offset)?)
-    }
-}
-
-/// Adds the inode truncation check at the VFS's existing final access gate.
-/// Search, type, mount flags and DAC keep their normal VFS ordering.
-struct TruncatingMemfdAccess<'a> {
-    policy: &'a dyn AccessPolicy,
-    inode: &'a MemfdInode,
-}
-impl AccessPolicy for TruncatingMemfdAccess<'_> {
-    fn check_access(&self, node: &Location, required: NodePermission) -> VfsResult<()> {
-        self.policy.check_access(node, required)?;
-        self.inode.check_truncate(node.len()?, 0)
-    }
-    fn check_sticky_delete(&self, parent: &Location, node: &Location) -> VfsResult<()> {
-        self.policy.check_sticky_delete(parent, node)
-    }
-    fn check_hard_link(&self, node: &Location) -> VfsResult<()> {
-        self.policy.check_hard_link(node)
     }
 }
 
@@ -650,6 +673,10 @@ pub(crate) fn prepare_aspace_replace_deltas(
 }
 
 impl FileLike for Memfd {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.inner.statfs_identity()
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         self.inner.validate_write_access()
     }
@@ -670,60 +697,14 @@ impl FileLike for Memfd {
         if src.remaining() == 0 {
             return Ok(0);
         }
-        // Hold `truncate_mtx` across the seal read and the write so a
-        // concurrent `add_seals(F_SEAL_GROW)` cannot publish in between
-        // and let an unsealed write grow the file after the seal was
-        // supposed to land. `add_seals` also takes this lock when
-        // publishing.
-        let _guard = self.inode.truncate_mtx.lock();
-        let seals = self.get_seals();
-        if seals & F_SEAL_ANY_WRITE != 0 {
-            return Err(StarryError::OperationNotPermitted);
-        }
-        if seals & F_SEAL_GROW == 0 {
-            return self.inner.write(src);
-        }
-        // A nonempty append would grow the file. Otherwise the bounded
-        // write_at below uses the cursor regardless of later flag changes.
-        if self.append() {
-            return Err(StarryError::OperationNotPermitted);
-        }
-        // F_SEAL_GROW Linux semantics, verified against
-        // memfd_create + F_ADD_SEALS(F_SEAL_GROW) on a stock host:
-        //   - cross-EOF write/writev short-writes the bytes that fit
-        //     before EOF and reports that partial count.
-        //   - write starting at or past EOF returns -1 EPERM and
-        //     leaves the file untouched.
-        // The previous "write-then-rollback" approach modified in-EOF
-        // bytes before reporting failure and lost the partial-write
-        // semantics. Drain only the in-range bytes into a buffer and
-        // route them through `write_at` at the current cursor; then
-        // advance the inner cursor manually so the next sequential
-        // write picks up correctly.
-        let cur_len = self.inner.inner().backend()?.location().len()?;
-        let cursor = self.inner.inner().seek(SeekFrom::Current(0))?;
-        if cursor >= cur_len {
-            return Err(StarryError::OperationNotPermitted);
-        }
-        let max_writable = (cur_len - cursor) as usize;
-        let want = src.remaining().min(max_writable);
-        if want == 0 {
-            return Ok(0);
-        }
-        let f = self.inner.inner().access(FileFlags::WRITE)?;
-        let mut buf = alloc::vec![0u8; want];
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            return Ok(0);
-        }
-        let written = f.write_at(&buf[..n], cursor)?;
-        if written > 0 {
-            // Advance the inner cursor to match the sequential
-            // semantics expected by the caller (write(2) leaves the
-            // cursor positioned after the last byte written).
-            let _ = self.inner.inner().seek(SeekFrom::Current(written as i64));
-        }
-        Ok(written)
+        // Position(s) always precede truncate_mtx. Neither sealing nor
+        // truncation may take the cursor in the reverse order.
+        let mut writer = self
+            .inner
+            .inner()
+            .lock_cursor()
+            .ok_or(StarryError::InvalidInput)?;
+        self.write_with_cursor(src, &mut writer)
     }
 
     fn stat(&self) -> StarryResult<Kstat> {
@@ -773,6 +754,14 @@ impl FileLike for Memfd {
 
     fn set_nonblocking(&self, non_blocking: bool) -> StarryResult {
         self.inner.set_nonblocking(non_blocking)
+    }
+
+    fn owner(&self) -> StarryResult<i32> {
+        self.inner.owner()
+    }
+
+    fn set_owner(&self, owner: i32) -> StarryResult {
+        self.inner.set_owner(owner)
     }
 
     fn from_fd(fd: core::ffi::c_int) -> StarryResult<Arc<Self>>

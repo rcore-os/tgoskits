@@ -7,13 +7,15 @@ mod dyn_debug;
 pub(crate) mod mount_types;
 mod mqueue;
 pub(crate) mod proc;
+pub(crate) use proc::{ProcTerminal, StarryLinkResolver, starry_link_resolver};
 pub(crate) mod proc_mountinfo;
+mod static_dir;
 mod sysfs;
 pub(crate) mod usbfs;
 
 use alloc::sync::Arc;
 
-use ax_fs_ng::vfs::{FsContext, current_fs_context};
+use ax_fs_ng::vfs::FsContext;
 pub use axfs_ng_vfs::tree::{
     DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, RwFile, SeqObject, SimpleDir, SimpleDirOps,
     SimpleFile, SimpleFileOperation, SimpleFileOps, SimpleFs, SimpleFsNode, SimpleSymlink,
@@ -21,6 +23,7 @@ pub use axfs_ng_vfs::tree::{
 };
 use axfs_ng_vfs::{AllowAllPolicy, DirEntry, Filesystem, MetadataUpdate, NodePermission};
 
+pub(crate) use self::mount_types::mqueue_device;
 use crate::StarryResult;
 
 pub(crate) fn poll_source(entry: &DirEntry) -> Option<Arc<dyn axpoll::Pollable + Send + Sync>> {
@@ -60,8 +63,7 @@ fn shared_tmpfs() -> StarryResult<Filesystem> {
 pub fn mount_all() -> StarryResult<()> {
     info!("Initialize pseudofs...");
 
-    let fs_context = current_fs_context();
-    let fs = fs_context.lock();
+    let fs = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)?;
     usbfs::init();
     let root_mount_device = fs.root_dir().mountpoint().device();
     let devtmpfs = dev::new_devfs(root_mount_device)?;

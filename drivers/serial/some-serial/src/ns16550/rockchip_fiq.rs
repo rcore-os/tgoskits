@@ -16,7 +16,9 @@ use super::{
 };
 use crate::{PollingUart, SerialEvent, TransferError};
 
+/// Default RK3588 UART source clock in hertz for FIQ debugger configurations.
 pub const ROCKCHIP_FIQ_RK3588_UART_CLOCK: u32 = 24_000_000;
+/// Default FIQ debugger baud rate (1.5 Mbaud).
 pub const ROCKCHIP_FIQ_DEFAULT_BAUDRATE: u32 = 1_500_000;
 
 const REG_SHIFT: usize = 2;
@@ -26,15 +28,23 @@ const UART_USR: u8 = 0x1f;
 const UART_SRR: u8 = 0x22;
 const UART_USR_TX_FIFO_NOT_FULL: u32 = 0x02;
 
+/// Fixed-capacity command-line string used by the FIQ debugger.
 pub type CommandString = String<DEBUG_MAX>;
 
+/// Configuration for one Rockchip FIQ debugger UART instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RockchipFiqConfig {
+    /// RK3588 UART controller index associated with this debug port.
     pub serial_id: u32,
+    /// Requested baud rate, normalized to 115200 or 1.5 Mbaud.
     pub baudrate: u32,
+    /// Source clock frequency in hertz; zero selects the RK3588 default.
     pub clock_hz: u32,
+    /// Whether the port is configured for IRQ-driven operation.
     pub irq_mode_enabled: bool,
+    /// Whether command-line debug mode is initially enabled.
     pub debug_enable: bool,
+    /// Whether input is initially passed through to the OS console.
     pub console_enable: bool,
 }
 
@@ -52,6 +62,7 @@ impl Default for RockchipFiqConfig {
 }
 
 impl RockchipFiqConfig {
+    /// Returns a copy with supported baud and clock values applied.
     pub fn normalised(mut self) -> Self {
         self.baudrate = normalise_baudrate(self.baudrate);
         if self.clock_hz == 0 {
@@ -61,31 +72,57 @@ impl RockchipFiqConfig {
     }
 }
 
+/// Parsed command entered at the FIQ debugger prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FiqCommand {
+    /// Print the interrupted program counter.
     Pc,
+    /// Print the general-purpose register set.
     Regs,
+    /// Print all CPU registers.
     AllRegs,
+    /// Print a stack backtrace.
     Bt,
+    /// Print CPU status registers.
     Pcsr,
+    /// Print interrupt state.
     Irqs,
+    /// Dump the kernel log buffer.
     Kmsg,
+    /// Print debugger and kernel version information.
     Version,
+    /// List processes.
     Ps,
-    SysRq(Option<u8>),
-    Reboot(Option<CommandString>),
-    Reset(Option<CommandString>),
+    /// Trigger a SysRq action, optionally with a single key byte.
+    SysRq(#[doc = "Optional SysRq key byte."] Option<u8>),
+    /// Select an optional reboot target; `None` means the default target.
+    Reboot(#[doc = "Optional reboot target argument."] Option<CommandString>),
+    /// Select an optional reset target; `None` means the default reset.
+    Reset(#[doc = "Optional reset target argument."] Option<CommandString>),
+    /// Enter KGDB.
     Kgdb,
+    /// Display CPU information.
     Cpu,
-    CpuSwitch(u32),
+    /// Switch the active CPU context to the given CPU index.
+    CpuSwitch(#[doc = "Zero-based CPU index to select."] u32),
+    /// Allow the interrupted system to sleep.
     Sleep,
+    /// Prevent the interrupted system from sleeping.
     NoSleep,
+    /// Exit debugger mode and restore console passthrough.
     Console,
+    /// Print debugger command help.
     Help,
-    Unknown(CommandString),
+    /// Unrecognized or malformed command text.
+    Unknown(#[doc = "Command text truncated to the fixed command buffer."] CommandString),
 }
 
 impl FiqCommand {
+    /// Parses a trimmed command line without returning an error.
+    ///
+    /// Recognizes the fixed debugger commands and prefix forms for `sysrq`,
+    /// `reboot`, `reset`, and `cpu`; unrecognized text becomes
+    /// [`FiqCommand::Unknown`].
     pub fn parse(cmd: &str) -> Self {
         let cmd = cmd.trim();
         match cmd {
@@ -117,6 +154,7 @@ impl FiqCommand {
         }
     }
 
+    /// Returns whether the command requires a deferred IRQ/helper context.
     pub fn needs_irq_helper(&self) -> bool {
         matches!(
             self,
@@ -125,16 +163,24 @@ impl FiqCommand {
     }
 }
 
+/// Event emitted while the FIQ debugger processes an input byte.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FiqDebuggerEvent {
-    ConsoleByte(u8),
-    OutputByte(u8),
+    /// Pass one received byte through to the normal console.
+    ConsoleByte(#[doc = "Received byte forwarded to the console."] u8),
+    /// Transmit one byte to the debugger UART.
+    OutputByte(#[doc = "Byte to transmit on the UART."] u8),
+    /// The `fiq` break sequence switched input into debugger mode.
     EnterDebugger,
+    /// The debugger returned input to console passthrough mode.
     ExitToConsole,
-    Command(FiqCommand),
+    /// A complete command line was submitted.
+    Command(#[doc = "Parsed command submitted by the user."] FiqCommand),
+    /// Deferred IRQ/helper work should be scheduled by the caller.
     NeedIrqHelper,
 }
 
+/// Stateful FIQ debugger line editor and mode switch.
 pub struct FiqDebugger {
     debug_enable: bool,
     console_enable: bool,
@@ -150,6 +196,7 @@ pub struct FiqDebugger {
 }
 
 impl FiqDebugger {
+    /// Creates a debugger using the initial mode bits from `config`.
     pub fn new(config: RockchipFiqConfig) -> Self {
         Self {
             debug_enable: config.debug_enable,
@@ -166,22 +213,32 @@ impl FiqDebugger {
         }
     }
 
+    /// Returns whether debugger command mode is enabled.
     pub fn debug_enabled(&self) -> bool {
         self.debug_enable
     }
 
+    /// Returns whether received bytes are passed through to the console.
     pub fn console_enabled(&self) -> bool {
         self.console_enable
     }
 
+    /// Returns whether sleep suppression was enabled by `nosleep`.
     pub fn no_sleep(&self) -> bool {
         self.no_sleep
     }
 
+    /// Returns the current command-line buffer.
     pub fn current_line(&self) -> &str {
         self.line.as_str()
     }
 
+    /// Processes one received byte and emits zero or more debugger events.
+    ///
+    /// Detects an unprefixed `fiq` break sequence, forwards console bytes in
+    /// console mode, and otherwise performs line editing, history recall, tab
+    /// completion, and command dispatch. May emit multiple bytes per input and
+    /// request deferred IRQ work through [`FiqDebuggerEvent::NeedIrqHelper`].
     pub fn handle_byte(&mut self, byte: u8, emit: &mut impl FnMut(FiqDebuggerEvent)) {
         let is_break = self.update_break_detector(byte);
 
@@ -421,16 +478,22 @@ impl FiqDebugger {
     }
 }
 
+/// Memory-mapped Rockchip FIQ UART register backend with 32-bit register stride.
 #[derive(Clone, Copy, Debug)]
 pub struct RockchipFiqPort {
     base: usize,
 }
 
 impl RockchipFiqPort {
+    /// Creates a port view over the mapped register base address.
+    ///
+    /// The caller must keep the UART register window mapped and exclusively
+    /// owned for the lifetime of this port and any clones of it.
     pub const fn new(base: usize) -> Self {
         Self { base }
     }
 
+    /// Returns the mapped UART register base address.
     pub fn base_addr(&self) -> usize {
         self.base
     }
@@ -447,7 +510,7 @@ impl RockchipFiqPort {
         unsafe { (self.reg_addr(reg) as *mut u32).write_volatile(value) }
     }
 
-    fn init_debug_port(&self, baudrate: u32) {
+    fn init_debug_port(&self, baudrate: u32, interrupt_enable: u8) {
         if self.read_reg(UART_LSR) & UART_LSR_DR != 0 {
             let _ = self.read_reg(UART_RBR);
         }
@@ -466,7 +529,7 @@ impl RockchipFiqPort {
         self.write_reg(UART_DLL, dll);
         self.write_reg(UART_DLH, 0);
         self.write_reg(UART_LCR, UART_LCR_WLEN8);
-        self.write_reg(UART_IER, UART_IER_RDI);
+        self.write_reg(UART_IER, interrupt_enable);
         self.write_reg(UART_FCR, 0x01);
         self.write_reg(UART_MCR, 0);
     }
@@ -495,13 +558,18 @@ impl Kind for RockchipFiqPort {
         if !matches!(baudrate, 115_200 | 1_500_000) {
             return Err(ConfigError::InvalidBaudrate);
         }
-        self.init_debug_port(baudrate);
+        super::select_data_registers(self);
+        let interrupt_enable = self.read_reg(UART_IER);
+        self.init_debug_port(baudrate, interrupt_enable);
         Ok(())
     }
 
     fn baudrate(&self, _clock_freq: u32) -> u32 {
         let lcr = self.read_reg(UART_LCR);
         self.write_reg(UART_LCR, lcr | UART_LCR_DLAB);
+        if self.read_reg(UART_LCR) & UART_LCR_DLAB == 0 {
+            return 0;
+        }
         let dll = self.read_reg(UART_DLL);
         let dlh = self.read_reg(UART_DLH);
         self.write_reg(UART_LCR, lcr);
@@ -515,6 +583,10 @@ impl Kind for RockchipFiqPort {
 }
 
 impl Ns16550<RockchipFiqPort> {
+    /// Wraps a raw MMIO pointer and source clock without accessing registers.
+    ///
+    /// The caller must keep the register window mapped and exclusively owned
+    /// for the returned UART's lifetime.
     pub fn new_rockchip_fiq(base: NonNull<u8>, clock_freq: u32) -> Self {
         let base = RockchipFiqPort::new(base.as_ptr() as usize);
         Self {
@@ -526,6 +598,7 @@ impl Ns16550<RockchipFiqPort> {
     }
 }
 
+/// Rockchip FIQ debug UART combining NS16550 access with the FIQ debugger.
 pub struct RockchipFiqSerial {
     serial: Ns16550<RockchipFiqPort>,
     debugger: FiqDebugger,
@@ -533,10 +606,18 @@ pub struct RockchipFiqSerial {
 }
 
 impl RockchipFiqSerial {
+    /// Creates an initialized FIQ UART for an exclusive hardware owner.
     pub fn new(base: NonNull<u8>, config: RockchipFiqConfig) -> Self {
+        let uart = Self::new_raw(base, config);
+        uart.serial
+            .base
+            .init_debug_port(uart.config.baudrate, UART_IER_RDI);
+        uart
+    }
+
+    /// Creates a FIQ runtime candidate without accessing UART registers.
+    pub fn new_raw(base: NonNull<u8>, config: RockchipFiqConfig) -> Self {
         let config = config.normalised();
-        let port = RockchipFiqPort::new(base.as_ptr() as usize);
-        port.init_debug_port(config.baudrate);
         let serial = Ns16550::new_rockchip_fiq(base, config.clock_hz);
         Self {
             serial,
@@ -545,26 +626,45 @@ impl RockchipFiqSerial {
         }
     }
 
+    /// Returns the normalized configuration applied at construction.
     pub fn config(&self) -> RockchipFiqConfig {
         self.config
     }
 
+    /// Feeds one received UART byte to the FIQ debugger state machine.
     pub fn handle_fiq_byte(&mut self, byte: u8, emit: &mut impl FnMut(FiqDebuggerEvent)) {
         self.debugger.handle_byte(byte, emit);
     }
 
+    /// Returns shared access to the embedded FIQ debugger state.
     pub fn debugger(&self) -> &FiqDebugger {
         &self.debugger
     }
 
+    /// Returns mutable access to the embedded FIQ debugger state.
     pub fn debugger_mut(&mut self) -> &mut FiqDebugger {
         &mut self.debugger
     }
 }
 
 impl UartPort for RockchipFiqSerial {
+    fn adopt_firmware_console(&mut self) -> Result<(), ConfigError> {
+        self.serial.adopt_firmware_console()?;
+        // Clear a firmware-latched busy-detect interrupt before IRQ delivery.
+        // Reading USR preserves the inherited line settings and FIFO contents.
+        let _ = self.serial.base.read_u32(UART_USR);
+        Ok(())
+    }
+
+    fn read_baudrate(&mut self) -> Result<Option<core::num::NonZeroU32>, ConfigError> {
+        self.serial.read_baudrate()
+    }
+
     fn startup(&mut self, config: &Config) -> Result<(), ConfigError> {
-        self.serial.startup(config)
+        let config = config
+            .clone()
+            .baudrate(config.baudrate.unwrap_or(self.config.baudrate));
+        self.serial.startup(&config)
     }
 
     fn shutdown(&mut self) {
@@ -621,8 +721,7 @@ impl SplitUart for RockchipFiqSerial {
         }
     }
 
-    fn split(mut self) -> SerialParts<Self::Control, Self::Irq, Self::EmergencyTx> {
-        self.serial.refresh_tx_load_size();
+    fn split(self) -> SerialParts<Self::Control, Self::Irq, Self::EmergencyTx> {
         let irq = Ns16550Irq {
             base: self.serial.base,
             saved_lsr: LineStatusFlags::empty(),
@@ -677,7 +776,30 @@ fn normalise_baudrate(baudrate: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use core::cell::UnsafeCell;
+
     use super::*;
+
+    #[test]
+    fn fiq_runtime_candidate_defers_initialization_until_startup() {
+        let registers = UnsafeCell::new([0u32; UART_SRR as usize + 1]);
+        let base = NonNull::new(registers.get().cast()).unwrap();
+        let uart = RockchipFiqSerial::new_raw(base, RockchipFiqConfig::default());
+        let info = uart.runtime_info();
+        let mut parts = uart.split();
+
+        // SAFETY: the register window is live, aligned and accessed only by this thread.
+        assert_eq!(unsafe { *registers.get() }, [0; UART_SRR as usize + 1]);
+        assert_eq!(info.initial_baudrate, ROCKCHIP_FIQ_DEFAULT_BAUDRATE);
+
+        parts.control.startup(&Config::new()).unwrap();
+
+        // SAFETY: the register window remains live and exclusive to this thread.
+        let registers = unsafe { *registers.get() };
+        assert_eq!(registers[UART_SRR as usize], 0x07);
+        assert_eq!(registers[UART_LCR as usize], u32::from(UART_LCR_WLEN8));
+        assert_eq!(registers[UART_IER as usize], 0);
+    }
 
     fn feed(debugger: &mut FiqDebugger, bytes: &[u8]) -> heapless::Vec<FiqDebuggerEvent, 64> {
         let mut out = heapless::Vec::new();

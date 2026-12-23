@@ -10,19 +10,20 @@ default = []
 # Every kernel test reaches ax-std through this feature, so it owns the ArceOS
 # baseline instead of relying on axbuild to add it for the selected test case.
 ax-std = ["dep:ax-cpu", "dep:ax-driver", "dep:ax-hal", "dep:ax-std", "ax-std/arceos"]
+efi = ["ax-std", "ax-std/efi"]
 memtest = ["ax-std", "ax-std/alloc"]
 mem-stage1-transition = ["task-runtime", "ax-std/alloc", "ax-std/ipi", "ax-std/paging"]
 task-runtime = ["ax-std"]
 cpu-capacity = ["task-runtime"]
-serial-rx = ["task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection"]
+serial-rx = ["task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-runtime/lockdep"]
 task-yield = ["task-runtime", "ax-std/fp-simd"]
 task-affinity = ["task-runtime"]
 # Kept outside the general batch: device workers have no CPU hotplug park contract.
 task-cpu-lifecycle = ["dep:ax-task", "task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-std/paging", "dep:ax-mm"]
 task-fair-idle-pull = ["task-runtime", "ax-std/alloc"]
 task-fair-wake-idle-sibling = ["task-runtime"]
-task-wait-queue = ["task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-std/tls"]
-task-wait-queue-remote-wake = ["task-runtime", "ax-std/ipi"]
+task-wait-queue = ["dep:ax-task", "task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-std/tls"]
+task-wait-queue-remote-wake = ["dep:ax-task", "ax-task/fault-injection", "task-runtime", "ax-std/ipi"]
 task-ipi = ["task-runtime", "ax-std/alloc", "ax-std/ipi", "dep:ax-ipi", "ax-ipi/fault-injection"]
 task-irq = ["task-runtime"]
 task-kernel-timer = ["task-runtime"]
@@ -43,6 +44,20 @@ net-http = ["ax-std", "ax-driver/virtio-net", "ax-std/net", "dep:libc"]
 net-unix-path = ["task-runtime", "ax-driver/virtio-net", "ax-std/net"]
 # Owns raw block controllers; must run outside the filesystem-enabled general kernel.
 virtio-block-lifecycle = [
+    "dep:ax-runtime",
+    "ax-std",
+    "ax-driver/virtio-blk",
+    "ax-std/alloc",
+    "dep:ax-alloc",
+    "dep:axklib",
+    "dep:dma-api",
+    "dep:rdif-block",
+    "dep:rdrive",
+    "dep:virtio-drivers",
+    "dep:zerocopy",
+]
+# Same block ownership, launched against a legacy virtio-mmio transport.
+virtio-block-lifecycle-legacy = [
     "dep:ax-runtime",
     "ax-std",
     "ax-driver/virtio-blk",
@@ -77,12 +92,22 @@ iommu-dma = [
     "dep:rdrive",
     "dep:rdif-iommu",
 ]
+nvme-direct-dma = [
+    "ax-std",
+    "ax-driver/nvme",
+    "ax-driver/pci-direct-dma-test",
+    "ax-std/alloc",
+    "ax-std/fatfs",
+    "dep:ax-fs-ng",
+    "dep:ax-block",
+    "dep:rdrive",
+]
 debug-backtrace = ["ax-std", "dep:axbacktrace", "ax-std/backtrace", "ax-std/fs"]
 debug-panic-path = ["ax-std", "dep:axbacktrace", "ax-std/backtrace", "ax-std/fs"]
-display-basic = ["ax-std", "ax-driver/virtio-gpu", "ax-std/display"]
+display-basic = ["ax-std", "dep:ax-graphics", "ax-driver/virtio-gpu", "ax-std/display"]
 eventfd-epoll = ["ax-std", "ax-std/fd", "dep:libc"]
 exception-breakpoint = ["ax-std"]
-lockdep-baseline = ["ax-std", "dep:axfs-ng-vfs", "ax-std/alloc"]
+lockdep-baseline = ["ax-std", "dep:axfs-ramfs", "dep:axfs-ng-vfs", "ax-std/alloc"]
 lockdep-detect = [
     "ax-std",
     "dep:axfs-ng-vfs",
@@ -104,6 +129,7 @@ ax-runtime = { workspace = true, optional = true }
 ax-task = { workspace = true, optional = true }
 ax-cpu = { workspace = true, optional = true }
 ax-driver = { workspace = true, optional = true }
+ax-graphics = { workspace = true, optional = true }
 ax-fs-ng = { workspace = true, optional = true }
 ax-block = { workspace = true, optional = true, features = ["cache"] }
 ax-hal = { workspace = true, optional = true }
@@ -111,6 +137,7 @@ ax-ipi = { workspace = true, optional = true }
 ax-memory-addr.workspace = true
 ax-std = { workspace = true, optional = true, features = ["default"] }
 axbacktrace = { workspace = true, optional = true }
+axfs-ramfs = { workspace = true, optional = true }
 axfs-ng-vfs = { workspace = true, optional = true }
 intel-itco-watchdog = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }

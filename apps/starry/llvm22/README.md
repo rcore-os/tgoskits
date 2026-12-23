@@ -52,6 +52,28 @@ cargo xtask starry app qemu -t llvm22 --arch riscv64
 cargo xtask starry app qemu -t llvm22 --arch loongarch64
 ```
 
+### Linux 对照
+
+地毯里的断言只依赖工具自身的输出，因此在 Linux 上跑同一份脚本应当得到逐字相同的结果。要拿到这个参照，
+在与 prebuild 同源的 Alpine 环境里装同一批包并直接执行脚本即可（无需 StarryOS、无需 qemu）：
+
+```
+docker run --rm -it --platform linux/amd64 \
+    -v "$PWD/apps/starry/llvm22:/src:ro" alpine:3.23 sh -c '
+  echo "https://dl-cdn.alpinelinux.org/alpine/edge/main" > /etc/apk/repositories &&
+  echo "https://dl-cdn.alpinelinux.org/alpine/edge/community" >> /etc/apk/repositories &&
+  apk add --no-cache llvm22 llvm22-dev llvm22-test-utils clang22 lld22 \
+      gcc g++ musl-dev binutils bash &&
+  mkdir -p /root/llvm22/src && cp /src/src/* /root/llvm22/src/ &&
+  bash /src/programs/run-llvm22.sh'
+```
+
+`run-llvm22.sh` 与测例源码随仓库提供（`programs/run-llvm22.sh`、`src/`），挂载进容器后按同一路径约定运行：
+`LLVMBIN=/usr/lib/llvm22/bin` 必须在 `PATH` 最前，测例源码位于 `/root/llvm22/src`。Linux 侧同样要求
+`LLVM22_OK=<total>/<total>` 与 `TEST PASSED` 两个锚点；两侧断言数一致才算对照成立。差异清单按
+「内核问题 / 工具链问题 / 环境问题」分类记录，只有内核问题才进入 StarryOS 修复流程。
+
+
 `prebuild.sh` 通过 qemu-user-static 把 base Alpine rootfs 解到 staging 树后，将其 apk 仓库指向
 Alpine **edge**（`llvm22` 22.1.x 只在 edge/main 分支，且四个架构齐全），`apk add`
 `llvm22 llvm22-dev llvm22-test-utils clang22 lld22 gcc g++ musl-dev binutils`, 由 apk 为目标架构解析
@@ -66,8 +88,10 @@ LLVM 闭包体积很大（安装后约 760 MiB），prebuild 在 harness 注入 
 扩容（truncate + e2fsck + resize2fs），以免 debugfs 注入时静默截断大型 `.so` 文件。
 
 Alpine 的 `llvm22` 包把未加版本后缀的工具（`lli`/`llc`/`opt`/`llvm-config`/`FileCheck`/`llvm-*`）装到
-`/usr/lib/llvm22/bin`，`clang`/`clang++` 与 lld 链接器落在 `/usr/bin`；`run-llvm22.sh` 因此把
-`/usr/lib/llvm22/bin` 加入 `PATH`。测例源码位于 `src/`，注入到 `/root/llvm22/src`。
+`/usr/lib/llvm22/bin`，只有 lld 链接器落到 `/usr/bin`；未加版本后缀的 `/usr/bin/clang`、`/usr/bin/clang++`
+属于 Alpine 当前的默认 LLVM 主版本（edge 为 clang23），本应用既不安装也不依赖它们，prebuild 与地毯都用
+`/usr/lib/llvm22/bin` 下的带版本落点（`run-llvm22.sh` 因此把 `/usr/lib/llvm22/bin` 加入 `PATH`）。
+测例源码位于 `src/`，注入到 `/root/llvm22/src`。
 
 ## 架构说明
 

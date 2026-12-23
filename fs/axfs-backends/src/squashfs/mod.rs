@@ -16,9 +16,9 @@ use ax_fs_ng::{
 use axfs_ng_vfs::{
     CacheHost, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, Filesystem,
     FilesystemCapabilities, FilesystemId, FilesystemMountLease, FilesystemOps, Metadata,
-    MetadataUpdate, NodeFlags, NodeOps, NodeType, RawSpinLock, Reference, RegularFileOps, StatFs,
-    SymlinkOps, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
-    path::ValidatedName,
+    MetadataUpdate, NameKey, NamespaceAccess, NodeFlags, NodeOps, NodeType, RawSpinLock, Reference,
+    RegularFileOps, StatFs, SymlinkOps, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps,
+    XattrSetMode,
 };
 
 use self::{
@@ -71,6 +71,7 @@ pub fn register_squashfs() -> VfsResult<()> {
 const READ_ONLY: VfsError = VfsError::ReadOnlyFilesystem;
 
 struct SquashFs {
+    domain: Arc<VfsDomain>,
     self_ref: Weak<Self>,
     image: Image,
     root_inode: Inode,
@@ -94,6 +95,7 @@ fn open(
     }
     Filesystem::try_new_with(domain, |id| {
         Ok(Arc::new_cyclic(|this| SquashFs {
+            domain: domain.clone(),
             self_ref: this.clone(),
             image,
             root_inode,
@@ -133,6 +135,10 @@ impl Drop for SquashFsMountLease {
 }
 
 impl FilesystemOps for SquashFs {
+    fn domain(&self) -> &Arc<VfsDomain> {
+        &self.domain
+    }
+
     fn name(&self) -> &str {
         "squashfs"
     }
@@ -298,7 +304,8 @@ impl DirNodeOps for SquashNode {
         Ok(DirectoryCursor::new(count))
     }
 
-    fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry> {
+    fn lookup_in(&self, access: NamespaceAccess<'_>, name: &NameKey) -> VfsResult<DirEntry> {
+        access.check_domain(&self.fs.domain)?;
         let name = name.as_str();
         let mut found = None;
         self.fs.image.directory(&self.inode, |child| {
@@ -344,7 +351,7 @@ impl DirNodeOps for SquashNode {
         })
     }
 
-    fn mut_ops(&self) -> VfsResult<&dyn axfs_ng_vfs::DirMutOps> {
+    fn namespace_mut_ops(&self) -> VfsResult<&dyn axfs_ng_vfs::NamespaceDirMutOps> {
         Err(READ_ONLY)
     }
 }

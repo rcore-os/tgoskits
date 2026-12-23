@@ -6,19 +6,15 @@ use clap::Args;
 
 use crate::support::{git::IncrementalPackageSelection, process::run_cargo_output};
 
-mod shard;
-
-use shard::StdTestShard;
-
 const STD_CRATES_CSV: &str = "scripts/test/std_crates.csv";
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StdTestArgs {
     /// Run std tests only for workspace packages affected since the git ref
     #[arg(long, value_name = "REF")]
     pub(crate) since: Option<String>,
-    /// Run one 1-based partition of the selected packages, keeping all profiles together
-    #[arg(long, value_name = "INDEX/TOTAL")]
-    pub(crate) shard: Option<StdTestShard>,
+    /// Fall back to the full std test whitelist when `--since` is empty or unavailable
+    #[arg(long)]
+    pub(crate) fallback_full: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36,9 +32,9 @@ const AX_HAL_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeatureProfil
 
 const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
     PackageFeatureProfile {
-        name: "host-test+rtc+starfive-jh7110-dwmmc",
+        name: "host-test+rtc+serial+starfive-jh7110-dwmmc",
         no_default_features: false,
-        features: &["host-test", "rtc", "starfive-jh7110-dwmmc"],
+        features: &["host-test", "rtc", "serial", "starfive-jh7110-dwmmc"],
     },
     PackageFeatureProfile {
         name: "pci-fdt-irq-capability",
@@ -55,13 +51,26 @@ const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
         no_default_features: false,
         features: &["host-test", "rockchip-sdhci"],
     },
+    // Exercises the instance-DMA VirtIO block queue and its protocol tests.
+    PackageFeatureProfile {
+        name: "host-test+virtio-blk",
+        no_default_features: false,
+        features: &["host-test", "virtio-blk"],
+    },
+    // Exercises the VirtIO network consumer and its protocol
+    // tests.
+    PackageFeatureProfile {
+        name: "host-test+virtio-net",
+        no_default_features: false,
+        features: &["host-test", "virtio-net"],
+    },
 ];
 
-// Exercise the rdif implementation under its real feature profile.
+// Exercise the managed VirtIO GPU implementation under its real feature profile.
 const VIRTIO_GPU_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeatureProfile {
-    name: "rdif",
+    name: "render",
     no_default_features: false,
-    features: &["rdif"],
+    features: &["render"],
 }];
 
 const ACPICA_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeatureProfile {
@@ -249,16 +258,23 @@ pub(crate) fn run_std_test_command(args: &StdTestArgs) -> anyhow::Result<()> {
     let packages = match args.since.as_deref() {
         None => all_packages,
         Some(since) => {
-            let workspace_packages = workspace_packages(&metadata);
-            let selection = crate::support::git::select_incremental_packages(
-                &workspace_root,
-                &metadata,
-                &workspace_packages,
-                since,
-            )
-            .unwrap_or_else(|error| IncrementalPackageSelection::Full {
-                reason: format!("incremental std test selection failed: {error:#}"),
-            });
+            let since = since.trim();
+            let selection = if since.is_empty() && args.fallback_full {
+                IncrementalPackageSelection::Full {
+                    reason: "incremental base ref is empty".to_string(),
+                }
+            } else {
+                let workspace_packages = workspace_packages(&metadata);
+                crate::support::git::select_incremental_packages(
+                    &workspace_root,
+                    &metadata,
+                    &workspace_packages,
+                    since,
+                )
+                .unwrap_or_else(|error| IncrementalPackageSelection::Full {
+                    reason: format!("incremental std test selection failed: {error:#}"),
+                })
+            };
             match &selection {
                 IncrementalPackageSelection::Packages { changed, affected } => println!(
                     "incremental std tests since {since}: changed [{}], affected [{}]",
@@ -273,24 +289,13 @@ pub(crate) fn run_std_test_command(args: &StdTestArgs) -> anyhow::Result<()> {
         }
     };
 
-    let packages = if let Some(shard) = args.shard {
-        println!("selecting std test shard {shard} after package selection");
-        shard.select(packages)
-    } else {
-        packages
-    };
-
     println!(
         "running std tests for {} package(s) from {}",
         packages.len(),
         csv_path.display()
     );
     if packages.is_empty() {
-        if args.shard.is_some() {
-            println!("no std test packages selected for this shard");
-        } else {
-            println!("no affected std test packages selected");
-        }
+        println!("no affected std test packages selected");
         return Ok(());
     }
 
@@ -437,18 +442,18 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "axfs-ng-vfs"
         | "scope-local"
         | "ax-sync"
-        | "ax-display"
-        | "ax-drm"
         | "ax-input"
         | "ax-ipi"
         | "ax-log"
+        | "ax-task"
         | "ax-runtime"
         | "ax-api"
         | "ax-posix-api"
         | "rdrive"
         | "ax-net"
         | "dma-api"
-        | "buddy-slab-allocator" => Some(HOST_TEST_FEATURE_PROFILES),
+        | "buddy-slab-allocator"
+        | "ax-graphics" => Some(HOST_TEST_FEATURE_PROFILES),
         "axvm" => Some(AXVM_FEATURE_PROFILES),
         "rsext4" => Some(RSEXT4_FEATURE_PROFILES),
         "ax-fs-ng" => Some(AX_FS_NG_FEATURE_PROFILES),
@@ -530,7 +535,7 @@ impl CargoRunner for ProcessCargoRunner {
     }
 }
 
-fn count_test_cases(output: &[u8]) -> usize {
+pub(crate) fn count_test_cases(output: &[u8]) -> usize {
     String::from_utf8_lossy(output)
         .lines()
         .filter_map(|line| {
@@ -608,46 +613,16 @@ mod tests {
     }
 
     #[test]
-    fn incremental_shards_preserve_profiles_and_collect_failures() {
-        let root = PathBuf::from("/tmp/workspace");
-        let packages = ["alpha", "ax-driver", "beta", "gamma"]
-            .map(str::to_string)
-            .to_vec();
+    fn incremental_selection_keeps_affected_whitelist_order() {
+        let packages = ["ax-api", "ax-hal", "ax-task"].map(str::to_string).to_vec();
         let selection = IncrementalPackageSelection::Packages {
-            changed: vec!["gamma".to_string()],
-            affected: ["gamma", "alpha", "ax-driver"].map(str::to_string).to_vec(),
+            changed: vec!["ax-task".to_string()],
+            affected: vec!["ax-task".to_string(), "ax-api".to_string()],
         };
+
         let selected = select_std_packages(packages, &selection);
-        assert_eq!(selected, ["alpha", "ax-driver", "gamma"]);
-        let failing_runner = || {
-            FakeCargoRunner::succeeding()
-                .with_status(CargoTestInvocation::default_for("alpha"), false)
-                .with_status(CargoTestInvocation::default_for("gamma"), false)
-        };
-        let mut unsharded = failing_runner();
-        let failed = run_std_tests(&mut unsharded, &root, &selected).unwrap();
-        assert_eq!(failed, ["alpha", "gamma"]);
-        let expected = unsharded.invocations.into_iter().collect::<HashSet<_>>();
-        for total in [2, 5] {
-            let mut executed = HashSet::new();
-            let mut failed_shards = Vec::new();
-            for index in 1..=total {
-                let shard = format!("{index}/{total}").parse::<StdTestShard>().unwrap();
-                let mut runner = failing_runner();
-                failed_shards.extend(
-                    run_std_tests(&mut runner, &root, &shard.select(selected.clone())).unwrap(),
-                );
-                for invocation in runner.invocations {
-                    assert!(
-                        executed.insert(invocation),
-                        "profiles must run in one shard only"
-                    );
-                }
-            }
-            assert_eq!(executed, expected);
-            failed_shards.sort();
-            assert_eq!(failed_shards, failed);
-        }
+
+        assert_eq!(selected, vec!["ax-api".to_string(), "ax-task".to_string()]);
     }
 
     #[test]
@@ -677,9 +652,9 @@ mod tests {
     #[test]
     fn profile_invocation_contains_only_real_feature_selection() {
         let profile = PackageFeatureProfile {
-            name: "rdif",
+            name: "render",
             no_default_features: true,
-            features: &["rdif"],
+            features: &["render"],
         };
 
         assert_eq!(
@@ -690,7 +665,7 @@ mod tests {
                 "alpha",
                 "--no-default-features",
                 "--features",
-                "rdif"
+                "render"
             ]
         );
     }

@@ -1,5 +1,15 @@
 use super::*;
 
+// Serialize backend changes with the admission of namespace writers without
+// holding a spinlock or the topology lock over backend I/O.
+struct Reconfiguration<'a>(&'a FilesystemMountState);
+
+impl Drop for Reconfiguration<'_> {
+    fn drop(&mut self) {
+        self.0.write_policy.lock().reconfiguring = false;
+    }
+}
+
 impl MountNamespace {
     /// Reconfigures one admitted mount and its shared filesystem instance.
     ///
@@ -25,18 +35,30 @@ impl MountNamespace {
             mountpoint.check_mount_options_locked(options)?;
         }
 
+        let reservation = {
+            let mut policy = mountpoint.filesystem_state.write_policy.lock();
+            if policy.namespace_writers != 0 {
+                return Err(VfsError::ResourceBusy);
+            }
+            policy.reconfiguring = true;
+            Reconfiguration(&mountpoint.filesystem_state)
+        };
         let readonly = configure()?;
 
-        let mut topology = TopologyUpdate::new(root.domain());
+        let mut topology = TopologyUpdate::publication(root.domain());
         // Attribute locks are immutable after publication. Only fresh clones
         // and never-attached anonymous roots acquire new attribute locks.
         // Membership may change during I/O, so it is intentionally not tested
         // again after a successful backend operation.
-        mountpoint.initialize_mount_options(options);
-        mountpoint.filesystem_state.set_readonly(readonly);
+        mountpoint.publish_options(
+            &mut mountpoint.filesystem_state.write_policy.lock(),
+            options,
+            Some(readonly),
+        )?;
         topology.changed_at(mountpoint);
         // Observer callbacks run when topology drops; do not invoke them while
         // holding the per-instance reconfiguration mutex.
+        drop(reservation);
         drop(configuration);
         drop(topology);
         Ok(())
@@ -76,8 +98,20 @@ mod tests {
             flags: MountFlags::NO_DEV,
             ..Default::default()
         };
+        assert_eq!(target.device(), alias.device());
+        let writer = alias.reserve_namespace_write().unwrap();
+        assert_eq!(
+            namespace
+                .reconfigure_mount(&target, options, || panic!("backend entered with a writer")),
+            Err(VfsError::ResourceBusy)
+        );
+        drop(writer);
         namespace
             .reconfigure_mount(&target, options, || {
+                assert!(matches!(
+                    alias.reserve_namespace_write(),
+                    Err(VfsError::ResourceBusy)
+                ));
                 // Model the actual legal interleaving at the callback boundary.
                 // This also proves backend work does not hold the topology lock.
                 target.detach_in(&namespace)?;

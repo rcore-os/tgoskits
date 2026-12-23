@@ -36,7 +36,7 @@ use ax_net::{InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind, options:
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
-    general::{CAP_NET_ADMIN, O_RDWR, S_IFSOCK},
+    general::{CAP_NET_ADMIN, O_RDWR, S_IFSOCK, SOCKFS_MAGIC},
     net::AF_NETLINK,
     netlink::{
         NETLINK_GENERIC, NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, rtnetlink_groups, sockaddr_nl,
@@ -46,7 +46,7 @@ use linux_raw_sys::{
 use super::{InodeKey, allocate_socket_inode};
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{FileLike, IoDst, IoSrc, Socket, net::in_root_net_ns},
+    file::{FileLike, IoDst, IoSrc, Socket, StatfsIdentity, net::in_root_net_ns},
     namespace::UserNamespaceRef,
     sync::Mutex,
     task::{
@@ -281,6 +281,7 @@ struct NetlinkState {
     passcred: bool,
     pktinfo: bool,
     reuse_address: bool,
+    broadcast: bool,
 }
 
 pub struct NetlinkSocket {
@@ -471,6 +472,16 @@ impl NetlinkSocket {
     }
     pub fn set_reuse_address(&self, enabled: bool) {
         self.state.lock().reuse_address = enabled;
+    }
+
+    /// Returns the generic SO_BROADCAST policy stored on this socket.
+    pub fn broadcast(&self) -> bool {
+        self.state.lock().broadcast
+    }
+
+    /// Updates socket policy without changing netlink multicast membership.
+    pub fn set_broadcast(&self, enabled: bool) {
+        self.state.lock().broadcast = enabled;
     }
     pub fn protocol(&self) -> u32 {
         self.protocol
@@ -867,6 +878,10 @@ impl NetlinkSocket {
 }
 
 impl FileLike for NetlinkSocket {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(SOCKFS_MAGIC))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Ok(())
     }

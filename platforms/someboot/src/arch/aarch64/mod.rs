@@ -11,11 +11,14 @@ mod elx;
 mod elx;
 
 mod addrspace;
+#[cfg(efi)]
+mod efi;
 mod entry;
 mod head;
 pub(crate) mod irq;
 pub mod paging;
 mod power;
+pub(crate) use power::prepare as prepare_power;
 pub mod relocate;
 mod systimer;
 mod trap;
@@ -23,9 +26,10 @@ mod trap;
 use aarch64_cpu::registers::*;
 use elx::*;
 pub(crate) use entry::_secondary_entry;
-pub use paging::Entry;
 #[cfg(efi)]
-pub(crate) use relocate::apply as relocate;
+pub(crate) use entry::primary_info;
+pub use paging::Entry;
+pub(crate) use paging::visit_boot_mappings;
 
 use crate::{
     ArchTrait, SystimerArch,
@@ -35,6 +39,9 @@ use crate::{
     smp::cpu_area_virtual_region,
     timer::{self, ArchTimerMode},
 };
+
+#[cfg(efi)]
+pub(crate) const SUPPORTS_UNCACHED_RAM: bool = true;
 
 pub struct Arch;
 
@@ -50,22 +57,12 @@ impl ArchTrait for Arch {
         (paddr + PAGE_OFFSET + 0xFF00_0000_0000) as *mut u8
     }
 
-    fn post_allocator() {
-        power::init();
-    }
-
-    fn per_cpu_trap_init(is_primary: bool) {
+    fn per_cpu_trap_init(_is_primary: bool) {
+        // The empty lower root installed by the EL1 high entry stays in
+        // `TTBR0_EL1` until the runtime installs a user address space. This
+        // hook used to rewrite it with physical address zero, which would put
+        // firmware memory back behind every unmapped low address.
         trap::setup();
-        if is_primary {
-            println!("Disable user page table");
-        }
-        #[cfg(uspace)]
-        elx::set_user_table(PageTableInfo { asid: 0, addr: 0 });
-        elx::flush_tlb(None);
-    }
-
-    fn systimer_freq() -> usize {
-        ax_cpu::timer::counter_frequency() as _
     }
 
     fn systimer_tick() -> usize {
@@ -75,12 +72,6 @@ impl ArchTrait for Arch {
                 ax_cpu::timer::physical_counter() as _
             }
         }
-    }
-
-    fn systimer_stability() -> crate::timer::CounterStability {
-        // The Arm generic timer exposes the system counter shared by all PEs;
-        // a virtual counter uses the platform-provided VM-wide offset.
-        crate::timer::CounterStability::Stable
     }
 
     fn shutdown() -> ! {
@@ -93,6 +84,14 @@ impl ArchTrait for Arch {
 
     fn secondary_entry_fn_address() -> *const () {
         _secondary_entry as *const ()
+    }
+
+    fn secondary_kernel_entry_fn_address() -> *const () {
+        entry::secondary_kernel_entry as *const ()
+    }
+
+    fn secondary_boot_table_paddr(boot_table: usize, final_table: usize) -> Option<usize> {
+        paging::secondary::secondary_boot_root(boot_table, final_table)
     }
 
     fn kernel_page_table() -> PageTableInfo {
@@ -166,10 +165,11 @@ impl ArchTrait for Arch {
         elx::is_mmu_enabled()
     }
 
-    fn kick_secondary_cpu(
+    unsafe fn kick_secondary_cpu(
         hartid: usize,
         entry: usize,
         arg: usize,
+        _clock: (),
     ) -> Result<(), crate::power::CpuOnError> {
         power::cpu_on(hartid as _, entry as _, arg as _).map_err(|e| match e {
             smccc::psci::error::Error::NotSupported => crate::power::CpuOnError::NotSupported,
@@ -189,25 +189,12 @@ impl ArchTrait for Arch {
         unsafe { ax_cpu::cache::maintain_dcache_to_poc(op.into(), range) };
     }
 
-    fn dma_coherent_before_map_uncached(addr: usize, size: usize) {
-        Self::dcache_range(crate::DCacheOp::CleanInvalidate, addr, size);
-        ax_cpu::barrier::data_sync_system();
-    }
-
-    fn dma_coherent_before_unmap_uncached(_addr: usize, _size: usize) {
-        ax_cpu::barrier::data_sync_system();
-    }
-
-    fn dma_coherent_after_mapping_update() {
-        ax_cpu::barrier::data_sync_system();
-        ax_cpu::barrier::instruction_sync();
-    }
-
     // Safety: the EFI stub guarantees the same contract as the trait docs.
     unsafe fn efi_enter_kernel(system_table: *const ::core::ffi::c_void) -> bool {
         #[cfg(efi)]
         {
-            crate::efi_stub::setup_service(system_table);
+            let _ = system_table;
+            ax_cpu::interrupt::disable_irqs();
             unsafe { crate::arch::entry::enter_with_boot_state() }
         }
         #[cfg(not(efi))]
@@ -219,6 +206,16 @@ impl ArchTrait for Arch {
 }
 
 impl SystimerArch for Arch {
+    fn systimer_freq() -> usize {
+        ax_cpu::timer::counter_frequency() as _
+    }
+
+    fn systimer_stability() -> crate::timer::CounterStability {
+        // The Arm generic timer exposes the system counter shared by all PEs;
+        // a virtual counter uses the platform-provided VM-wide offset.
+        crate::timer::CounterStability::Stable
+    }
+
     fn systimer_irq_id() -> crate::irq::IrqId {
         // Arm architectural timer INTIDs (GIC PPI range): 30 = EL1 physical,
         // 27 = EL1 virtual, 26 = EL2 hypervisor physical.

@@ -30,7 +30,7 @@ use ax_sync::{Mutex, RawSpinLock};
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
 use enum_dispatch::enum_dispatch;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, hash_map::Entry};
 
 pub use self::{
     dgram::DgramTransport,
@@ -50,9 +50,15 @@ pub enum UnixSocketAddr {
     #[default]
     Unnamed,
     /// Abstract namespace address.
-    Abstract(Arc<[u8]>),
+    Abstract(
+        /// Raw abstract-name bytes, which are not NUL-terminated.
+        Arc<[u8]>,
+    ),
     /// Filesystem path address.
-    Path(Arc<str>),
+    Path(
+        /// Filesystem path bound as the socket's namespace entry.
+        Arc<str>,
+    ),
 }
 
 /// Abstract transport trait for Unix sockets.
@@ -101,11 +107,25 @@ pub trait TransportOps: Configurable + Pollable + Send + Sync {
 #[enum_dispatch(Configurable, TransportOps)]
 pub enum Transport {
     /// Stream-oriented transport.
-    Stream(StreamTransport),
+    Stream(
+        /// Byte-stream transport state.
+        StreamTransport,
+    ),
     /// Datagram-oriented transport.
-    Dgram(DgramTransport),
+    Dgram(
+        /// Message-boundary-preserving datagram transport state.
+        DgramTransport,
+    ),
 }
 impl Transport {
+    fn abstract_socket_kind(&self) -> AbstractSocketKind {
+        match self {
+            Self::Stream(_) => AbstractSocketKind::Stream,
+            Self::Dgram(dgram) if dgram.is_seqpacket() => AbstractSocketKind::SeqPacket,
+            Self::Dgram(_) => AbstractSocketKind::Datagram,
+        }
+    }
+
     fn finish_connect(&self, accept_poll: Option<Arc<PollSet>>) {
         if let Some(poll) = accept_poll {
             // The connection request and both endpoint states are visible, and
@@ -158,23 +178,37 @@ pub struct BindSlot {
     seqpacket: RawSpinLock<Option<dgram::SeqBind>>,
 }
 
-static ABSTRACT_BINDS: LazyLock<RawSpinLock<HashMap<Arc<[u8]>, BindSlot>>> =
-    LazyLock::new(|| RawSpinLock::new(HashMap::new()));
+#[derive(Clone, Copy)]
+enum AbstractSocketKind {
+    Stream,
+    Datagram,
+    SeqPacket,
+}
+
+impl AbstractSocketKind {
+    const COUNT: usize = Self::SeqPacket as usize + 1;
+}
+
+type AbstractBindMap = HashMap<Arc<[u8]>, BindSlot>;
+
+// Unlike filesystem paths, each abstract name can be bound once per socket kind.
+static ABSTRACT_BINDS: LazyLock<RawSpinLock<[AbstractBindMap; AbstractSocketKind::COUNT]>> =
+    LazyLock::new(|| RawSpinLock::new(Default::default()));
 
 /// Resolves an existing bind slot and runs `f` with it.
-pub(crate) fn with_slot<R>(
+fn with_slot<R>(
     addr: &UnixSocketAddr,
+    kind: AbstractSocketKind,
     f: impl FnOnce(&BindSlot) -> NetResult<R>,
 ) -> NetResult<R> {
     match addr {
         UnixSocketAddr::Unnamed => Err(NetError::InvalidInput),
         UnixSocketAddr::Abstract(name) => {
             let binds = ABSTRACT_BINDS.lock();
-            if let Some(slot) = binds.get(name) {
-                f(slot)
-            } else {
-                Err(NetError::NotFound)
-            }
+            let slot = binds[kind as usize]
+                .get(name)
+                .ok_or(NetError::ConnectionRefused)?;
+            f(slot)
         }
         UnixSocketAddr::Path(path) => namespace::with_namespace(|ns| {
             let slot = ns.resolve(path.as_ref())?;
@@ -182,16 +216,24 @@ pub(crate) fn with_slot<R>(
         }),
     }
 }
-/// Resolves or creates a bind slot and runs `f` with it.
-fn with_slot_or_insert<R>(
+
+/// Publishes the abstract slot only after the transport has bound successfully.
+fn bind_with_slot(
     addr: &UnixSocketAddr,
-    f: impl FnOnce(&BindSlot) -> NetResult<R>,
-) -> NetResult<R> {
+    kind: AbstractSocketKind,
+    f: impl FnOnce(&BindSlot) -> NetResult,
+) -> NetResult {
     match addr {
         UnixSocketAddr::Unnamed => Err(NetError::InvalidInput),
         UnixSocketAddr::Abstract(name) => {
             let mut binds = ABSTRACT_BINDS.lock();
-            f(binds.entry(name.clone()).or_default())
+            let Entry::Vacant(entry) = binds[kind as usize].entry(name.clone()) else {
+                return Err(NetError::AddrInUse);
+            };
+            let slot = BindSlot::default();
+            f(&slot)?;
+            entry.insert(slot);
+            Ok(())
         }
         UnixSocketAddr::Path(path) => namespace::with_namespace(|ns| {
             let slot = ns.bind(path.as_ref())?;
@@ -258,7 +300,9 @@ impl SocketOps for UnixSocket {
         let local_addr = local_addr.into_unix()?;
         let mut guard = self.local_addr.lock();
         if matches!(&*guard, UnixSocketAddr::Unnamed) {
-            with_slot_or_insert(&local_addr, |slot| self.transport.bind(slot, &local_addr))?;
+            bind_with_slot(&local_addr, self.transport.abstract_socket_kind(), |slot| {
+                self.transport.bind(slot, &local_addr)
+            })?;
             *guard = local_addr;
             self.owns_bind.store(true, Ordering::Release);
         } else {
@@ -275,9 +319,11 @@ impl SocketOps for UnixSocket {
             if guard.is_some() {
                 return Err(NetError::InvalidInput);
             }
-            let accept_poll = with_slot(&remote_addr, |slot| {
-                self.transport.connect(slot, &local_addr)
-            })?;
+            let accept_poll = with_slot(
+                &remote_addr,
+                self.transport.abstract_socket_kind(),
+                |slot| self.transport.connect(slot, &local_addr),
+            )?;
             *guard = Some(remote_addr);
             accept_poll
         };
@@ -370,7 +416,8 @@ impl Drop for UnixSocket {
             // an explicit filesystem unlink, matching Linux.
             return;
         };
-        let removed = ABSTRACT_BINDS.lock().remove(name);
+        let kind = self.transport.abstract_socket_kind();
+        let removed = ABSTRACT_BINDS.lock()[kind as usize].remove(name);
         drop(removed);
     }
 }

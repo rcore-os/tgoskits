@@ -1,6 +1,6 @@
 use ax_plat::console::{
-    ConsoleDeviceIdError, ConsoleDeviceIdResult, ConsoleHandoffError, ConsoleHandoffResult,
-    ConsoleIf, ConsoleIrqEvent,
+    ConsoleDeviceIdResult, ConsoleHandoffError, ConsoleHandoffResult, ConsoleIf, ConsoleIrqEvent,
+    SerialAddress,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -51,7 +51,11 @@ impl ConsoleIf for ConsoleIfImpl {
     }
 
     fn device_id() -> ConsoleDeviceIdResult {
-        somehal::console_device_id().map_err(console_device_error)
+        somehal::console_device_id()
+    }
+
+    fn early_serial_address() -> Option<SerialAddress> {
+        somehal::console::early_serial_address()
     }
 
     fn begin_runtime_handoff() -> ConsoleHandoffResult {
@@ -104,20 +108,5 @@ mod tests {
         let raw = rdrive::probe::acpi::PCI_INTX_VECTOR_BASE + 4;
 
         assert!(super::console_irq(raw).is_none());
-    }
-}
-
-/// Resolves a serial name using the runtime owner's established numbering.
-pub fn console_device_id_with_serial_index(
-    serial_device_id: impl Fn(usize) -> Option<ax_plat::console::ConsoleDeviceId>,
-) -> ConsoleDeviceIdResult {
-    somehal::console_device_id_with_serial_index(serial_device_id).map_err(console_device_error)
-}
-
-fn console_device_error(error: somehal::ConsoleDeviceIdError) -> ConsoleDeviceIdError {
-    match error {
-        somehal::ConsoleDeviceIdError::NotSpecified => ConsoleDeviceIdError::NotSpecified,
-        somehal::ConsoleDeviceIdError::NoHardwareDevice => ConsoleDeviceIdError::NoHardwareDevice,
-        somehal::ConsoleDeviceIdError::DeviceNotFound => ConsoleDeviceIdError::DeviceNotFound,
     }
 }

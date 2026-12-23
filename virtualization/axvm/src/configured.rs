@@ -4,7 +4,9 @@ use core::fmt;
 use std::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 
 use axdevice::*;
-use axdevice_base::{ControllerInputId, InterruptControllerId, InterruptSharing, InterruptTrigger};
+use axdevice_base::{
+    ControllerInputId, InterruptControllerId, InterruptSharing, InterruptTrigger, ItsId,
+};
 use axvmconfig::VirtualDeviceRequest;
 
 use crate::{machine::GuestSerialFirmwareIdentity, *};
@@ -40,7 +42,9 @@ pub type ConfiguredModelConstructor = for<'a> fn(
 /// catalog assembly site, not a framework-wide device enum.
 #[derive(Clone, Copy)]
 pub struct ConfiguredModelRegistration {
+    /// Canonical model name matched against the device request.
     pub model: &'static str,
+    /// Constructor that creates one device-graph node from a device request.
     pub create: ConfiguredModelConstructor,
 }
 
@@ -50,11 +54,16 @@ struct RegisteredModel {
     registration: ConfiguredModelRegistration,
 }
 
+/// Fixed wired interrupt route assigned to one device resource slot.
 #[derive(Clone, Debug)]
 pub struct FixedWiredBinding {
+    /// Interrupt controller that owns the input.
     pub controller: InterruptControllerId,
+    /// Controller-local interrupt input identifier.
     pub input: ControllerInputId,
+    /// Electrical trigger mode for the wired input.
     pub trigger: InterruptTrigger,
+    /// Whether other sources may share the input.
     pub sharing: InterruptSharing,
 }
 
@@ -68,57 +77,78 @@ pub struct FixedDeviceBindings {
 }
 
 impl FixedDeviceBindings {
+    /// Registers a fixed MMIO base and byte size for `slot`.
+    ///
+    /// Replaces any existing MMIO binding for the same slot.
     pub fn with_mmio(mut self, slot: ResourceSlot, base: u64, size: u64) -> Self {
         self.mmio.insert(slot, (base, size));
         self
     }
 
+    /// Registers a fixed I/O-port base and port count for `slot`.
+    ///
+    /// Replaces any existing PIO binding for the same slot.
     pub fn with_pio(mut self, slot: ResourceSlot, base: u16, size: u16) -> Self {
         self.pio.insert(slot, (base, size));
         self
     }
 
+    /// Registers a fixed wired interrupt route for `slot`.
+    ///
+    /// Replaces any existing wired binding for the same slot.
     pub fn with_wired(mut self, slot: ResourceSlot, binding: FixedWiredBinding) -> Self {
         self.wired.insert(slot, binding);
         self
     }
 
+    /// Returns the fixed `(base, size)` MMIO range for `slot`, if present.
     pub fn mmio(&self, slot: &ResourceSlot) -> Option<(u64, u64)> {
         self.mmio.get(slot).copied()
     }
 
+    /// Returns the fixed `(base, size)` I/O-port range for `slot`, if present.
     pub fn pio(&self, slot: &ResourceSlot) -> Option<(u16, u16)> {
         self.pio.get(slot).copied()
     }
 
+    /// Returns the fixed wired interrupt binding for `slot`, if present.
     pub fn wired(&self, slot: &ResourceSlot) -> Option<&FixedWiredBinding> {
         self.wired.get(slot)
     }
 }
 
+/// VM-scoped inputs supplied to configured-device constructors during graph planning.
 #[derive(Clone)]
 pub struct DeviceInstantiationContext {
     vm_id: Option<usize>,
     default_wired_controller: Option<(DeviceNodeId, InterruptControllerId)>,
     default_pci_host_key: Option<PciHostKey>,
+    default_message_controller: Option<(DeviceNodeId, InterruptControllerId, ItsId)>,
     fixed: FixedDeviceBindings,
     firmware_binding: DeviceFirmwareBinding,
     serial_profile: Option<crate::machine::GuestSerialProfile>,
     serial_backend_factory: Arc<dyn SerialBackendFactory>,
     host_console_by_default: bool,
+    ivshmem_registry: Option<Arc<IvshmemLinkRegistry>>,
 }
 
 impl DeviceInstantiationContext {
+    /// Creates an empty context with no VM identity or default controllers.
+    ///
+    /// Fixed bindings are empty, the firmware binding is `None`, and no
+    /// ivshmem registry is installed.
     pub fn new() -> Self {
         Self {
             vm_id: None,
             default_wired_controller: None,
             default_pci_host_key: None,
+            default_message_controller: None,
             fixed: FixedDeviceBindings::default(),
             firmware_binding: DeviceFirmwareBinding::None,
             serial_profile: None,
             serial_backend_factory: Arc::new(NullSerialBackendFactory),
             host_console_by_default: false,
+            ivshmem_registry: None,
         }
     }
 
@@ -127,10 +157,12 @@ impl DeviceInstantiationContext {
         self
     }
 
+    /// Returns the VM identifier bound to this context, if any.
     pub fn vm_id(&self) -> Option<usize> {
         self.vm_id
     }
 
+    /// Selects the graph node and controller for the default wired interrupt domain.
     pub fn with_default_wired_controller(
         mut self,
         node: DeviceNodeId,
@@ -140,6 +172,7 @@ impl DeviceInstantiationContext {
         self
     }
 
+    /// Returns the default wired interrupt controller, if one was injected.
     pub fn default_wired_controller(&self) -> Option<InterruptControllerId> {
         self.default_wired_controller
             .as_ref()
@@ -162,10 +195,48 @@ impl DeviceInstantiationContext {
         self.default_wired_controller.as_ref().map(|(node, _)| node)
     }
 
+    /// Injects the VM's default message-signaled interrupt domain.
+    pub fn with_default_message_controller(
+        mut self,
+        node: DeviceNodeId,
+        controller: InterruptControllerId,
+        its: ItsId,
+    ) -> Self {
+        self.default_message_controller = Some((node, controller, its));
+        self
+    }
+
+    /// Returns the controller and ITS identities of the default MSI domain.
+    pub fn default_message_controller(&self) -> Option<(InterruptControllerId, ItsId)> {
+        self.default_message_controller
+            .as_ref()
+            .map(|(_, controller, its)| (*controller, *its))
+    }
+
+    /// Returns the graph node that must precede users of the default MSI domain.
+    pub fn default_message_controller_node(&self) -> Option<&DeviceNodeId> {
+        self.default_message_controller
+            .as_ref()
+            .map(|(node, ..)| node)
+    }
+
+    /// Injects the process-level ivshmem link registry for this VM.
+    pub fn with_ivshmem_registry(mut self, registry: Option<Arc<IvshmemLinkRegistry>>) -> Self {
+        self.ivshmem_registry = registry;
+        self
+    }
+
+    /// Returns the injected ivshmem link registry, if any.
+    pub fn ivshmem_registry(&self) -> Option<Arc<IvshmemLinkRegistry>> {
+        self.ivshmem_registry.clone()
+    }
+
+    /// Returns machine-derived resources fixed for the device being built.
     pub fn fixed_bindings(&self) -> &FixedDeviceBindings {
         &self.fixed
     }
 
+    /// Returns the host firmware identity replaced by this virtual device, if any.
     pub fn firmware_binding(&self) -> &DeviceFirmwareBinding {
         &self.firmware_binding
     }
@@ -205,6 +276,7 @@ impl Default for DeviceInstantiationContext {
     }
 }
 
+/// Catalog of virtual-device models available during VM graph construction.
 pub struct ConfiguredDeviceCatalog {
     registrations: BTreeMap<String, RegisteredModel>,
 }
@@ -255,6 +327,16 @@ impl ConfiguredDeviceCatalog {
         Ok(())
     }
 
+    /// Builds one graph node for `request` with the matching registered model.
+    ///
+    /// Validates `request.id` as a `DeviceNodeId`, resolves `request.model`,
+    /// and invokes the constructor with the node identity, request, and context.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidDeviceId` for an invalid request ID,
+    /// `UnknownVirtualDeviceModel` when the model is not registered, or any
+    /// error returned by the model constructor.
     pub fn instantiate_node(
         &self,
         request: &VirtualDeviceRequest,
@@ -290,35 +372,62 @@ impl fmt::Debug for ConfiguredDeviceCatalog {
     }
 }
 
+/// Failure while validating, registering, or instantiating a configured device model.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ConfiguredDeviceError {
+    /// The catalog has no constructor registered for the requested model.
     #[error("unknown virtual device model '{model}'")]
-    UnknownVirtualDeviceModel { model: String },
+    UnknownVirtualDeviceModel {
+        /// Model name requested by the device configuration.
+        model: String,
+    },
+    /// Two owners attempted to register the same model name.
     #[error(
         "virtual device model '{model}' from '{duplicate_owner}' is already registered by \
          '{first_owner}'"
     )]
     DuplicateModel {
+        /// Model name registered more than once.
         model: String,
+        /// Owner that first registered the model.
         first_owner: String,
+        /// Owner that attempted the duplicate registration.
         duplicate_owner: String,
     },
+    /// A model name is empty or uses unsupported characters.
     #[error("invalid virtual device model name '{model}'")]
-    InvalidModelName { model: String },
+    InvalidModelName {
+        /// The rejected model name.
+        model: String,
+    },
+    /// The request's `options` table is invalid for the selected model.
     #[error("invalid options for virtual device '{device}' ({model}): {detail}")]
     InvalidOptions {
+        /// Identifier of the virtual device with invalid options.
         device: String,
+        /// Model name used to interpret the options.
         model: String,
+        /// Diagnostic explaining the invalid option.
         detail: String,
     },
+    /// The registered model constructor could not create the device node.
     #[error("failed to instantiate virtual device '{device}' ({model}): {detail}")]
     Instantiation {
+        /// Identifier of the virtual device being instantiated.
         device: String,
+        /// Model name whose constructor failed.
         model: String,
+        /// Diagnostic from the model constructor.
         detail: String,
     },
+    /// The request ID cannot be converted into a device-node identifier.
     #[error("invalid virtual device id '{device}': {detail}")]
-    InvalidDeviceId { device: String, detail: String },
+    InvalidDeviceId {
+        /// Raw identifier from the device request.
+        device: String,
+        /// Diagnostic from device-node identifier validation.
+        detail: String,
+    },
 }
 
 fn validate_model_name(name: &str) -> Result<(), ConfiguredDeviceError> {

@@ -1,6 +1,6 @@
 use alloc::{boxed::Box, sync::Arc};
 
-use ax_cgroup::CgroupNode;
+use ax_cgroup::CgroupPin;
 use ax_lazyinit::LazyInit;
 use axfs_backends::overlay::OverlayMount;
 use axfs_ng_vfs::{
@@ -14,7 +14,7 @@ use super::{
     proc::new_procfs,
 };
 use crate::{
-    namespace::ROOT_USER_NS,
+    namespace::{ROOT_CGROUP_NS, ROOT_USER_NS},
     task::{PidNamespaceRef, current_user_task},
 };
 
@@ -119,8 +119,13 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
         create_context: || {
             let task = current_user_task();
             let snapshot = task.as_thread().proc_data.namespace_snapshot();
-            let root = snapshot.cgroup_ns.lock_irqsave().root();
-            Ok(Box::new(NamespaceMount::Cgroup(root)))
+            let root = snapshot.cgroup_ns.lock_irqsave().pin_root();
+            Ok(Box::new(NamespaceMount::Cgroup {
+                root,
+                initial_namespaces: task.as_thread().cred().in_initial_user_namespace()
+                    && Arc::ptr_eq(&snapshot.cgroup_ns, &ROOT_CGROUP_NS),
+                options: CgroupMountOptions::default(),
+            }))
         },
     },
     PseudoFilesystemType {
@@ -128,7 +133,7 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
         create_context: || {
             Ok(Box::new(OverlayMount::new(
                 ax_fs_ng::filesystem_domain().clone(),
-                |path| ax_fs_ng::vfs::current_fs_context().lock().resolve(path),
+                resolve_mount_path,
             )))
         },
     },
@@ -145,6 +150,11 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
 static DEVTMPFS: LazyInit<Filesystem> = LazyInit::new();
 static MQUEUE: LazyInit<Filesystem> = LazyInit::new();
 static DEBUGFS: LazyInit<Filesystem> = LazyInit::new();
+
+fn resolve_mount_path(path: &str) -> VfsResult<axfs_ng_vfs::Location> {
+    let cred = current_user_task().as_thread().cred();
+    crate::file::current_fs_snapshot().resolve_checked(path, |dir| cred.check_search(dir))
+}
 
 pub(super) fn register(
     devtmpfs: Filesystem,
@@ -163,6 +173,10 @@ pub(super) fn register(
         registry.register(filesystem)?;
     }
     Ok(())
+}
+
+pub(crate) fn mqueue_device() -> Option<u64> {
+    MQUEUE.get().map(Filesystem::anonymous_device)
 }
 
 struct BlockMountType {
@@ -211,7 +225,7 @@ impl MountConfigContext for BlockMount {
             .source
             .filter(|path| !path.is_empty())
             .ok_or(VfsError::InvalidInput)?;
-        let source = ax_fs_ng::vfs::current_fs_context().lock().resolve(path)?;
+        let source = resolve_mount_path(path)?;
         let metadata = source.metadata()?;
         if metadata.node_type != NodeType::BlockDevice {
             return Err(VfsError::NotABlockDevice);
@@ -230,20 +244,65 @@ impl MountConfigContext for BlockMount {
 
 enum NamespaceMount {
     Proc(PidNamespaceRef),
-    Cgroup(Arc<CgroupNode>),
+    Cgroup {
+        root: CgroupPin,
+        initial_namespaces: bool,
+        options: CgroupMountOptions,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct CgroupMountOptions {
+    pub(crate) nsdelegate: bool,
+}
+
+impl CgroupMountOptions {
+    fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()> {
+        match parameter {
+            MountParameter::Flag("nsdelegate") => self.nsdelegate = true,
+            // Stage-2 systemd compatibility only: no memory controller.
+            MountParameter::Flag("memory_recursiveprot") => {}
+            _ => return Err(VfsError::InvalidInput),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_legacy_remount(parameters: &str) -> VfsResult<Self> {
+        // Like Linux cgroup_reconfigure, replace the cgroup-specific option
+        // set, including when mount(2) supplies no data.
+        let mut options = Self::default();
+        for parameter in parameters
+            .split(',')
+            .filter(|parameter| !parameter.is_empty())
+        {
+            options.configure(MountParameter::from_legacy(parameter))?;
+        }
+        Ok(options)
+    }
 }
 
 impl MountConfigContext for NamespaceMount {
-    fn configure(&mut self, _parameter: MountParameter<'_>) -> VfsResult<()> {
-        Err(VfsError::InvalidInput)
+    fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()> {
+        match self {
+            Self::Cgroup { options, .. } => options.configure(parameter),
+            Self::Proc(_) => Err(VfsError::InvalidInput),
+        }
     }
 
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let filesystem = match *self {
             Self::Proc(namespace) => new_procfs(namespace),
-            Self::Cgroup(root) => new_cgroup2fs(root)?,
+            Self::Cgroup {
+                root,
+                initial_namespaces,
+                options,
+            } => {
+                // The successfully completing caller is also checked at
+                // activation, since an fsopen fd can cross namespaces.
+                new_cgroup2fs(root, initial_namespaces.then_some(options.nsdelegate))
+            }
         };
-        filesystem.set_readonly(request.readonly);
+        filesystem.set_readonly(request.readonly)?;
         Ok(filesystem)
     }
 }
@@ -303,7 +362,7 @@ impl MountConfigContext for DevPtsMount {
 
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let filesystem = new_devptsfs(self.0);
-        filesystem.set_readonly(request.readonly);
+        filesystem.set_readonly(request.readonly)?;
         Ok(filesystem)
     }
 }

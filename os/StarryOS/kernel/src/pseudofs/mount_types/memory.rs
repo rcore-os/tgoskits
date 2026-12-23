@@ -103,7 +103,7 @@ impl MountConfigContext for MemoryMount {
                 filesystem
             }
         };
-        filesystem.set_readonly(request.readonly);
+        filesystem.set_readonly(request.readonly)?;
         Ok(filesystem)
     }
 }

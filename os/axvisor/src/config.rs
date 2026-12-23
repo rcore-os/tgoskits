@@ -19,7 +19,7 @@ use alloc::sync::Arc;
 use anyhow::{Context, Result, bail};
 use axvm::{AxVmError, AxVmResult};
 use axvm::{boot::*, config::*, *};
-use axvmconfig::{GuestConfig, GuestType, HostDeviceAssignment};
+use axvmconfig::{GuestConfig, GuestProfile, HostDeviceAssignment};
 
 pub fn load_builtin_catalog() -> Result<axvisor::builtin::BuiltinCatalog> {
     init_guest_boot_resources();
@@ -35,6 +35,7 @@ pub(crate) struct PreparedGuestVm {
 pub(crate) fn prepare_guest_vm(
     raw_cfg: &str,
     backend: Arc<dyn axvm::GuestCpuFreqBackend>,
+    ivshmem_registry: &Arc<axvm::IvshmemLinkRegistry>,
 ) -> Result<PreparedGuestVm> {
     let image_provider = AxvisorBootImageProvider;
     let mut vm_create_config =
@@ -53,7 +54,7 @@ pub(crate) fn prepare_guest_vm(
         );
     }
 
-    let mut vm_config = build_axvm_config(&vm_create_config)?;
+    let mut vm_config = build_axvm_config(&vm_create_config, ivshmem_registry)?;
     validate_guest_cpufreq_placement(&vm_config, backend.as_ref())?;
     let release_host_filesystem = vm_config_needs_host_filesystem_release(&vm_create_config);
     let prepared_boot = prepare_guest_boot(&mut vm_config, vm_create_config, &image_provider)
@@ -141,11 +142,14 @@ fn validate_guest_cpufreq_placement(
     Ok(())
 }
 
-pub(crate) fn build_axvm_config(cfg: &GuestConfig) -> Result<AxVMConfig> {
+pub(crate) fn build_axvm_config(
+    cfg: &GuestConfig,
+    ivshmem_registry: &alloc::sync::Arc<axvm::IvshmemLinkRegistry>,
+) -> Result<AxVMConfig> {
     let machine = axvm::machine::current_machine_profile(cfg.base.cpu_num);
     let serial_profile = machine.serial;
     let mut passthrough_devices = cfg.devices.unresolved_host_devices();
-    if cfg.base.guest_type == GuestType::Passthrough
+    if cfg.base.guest_type == GuestProfile::Passthrough
         && passthrough_devices.is_empty()
         && let Some(path) = machine.default_passthrough_device_path
     {
@@ -167,7 +171,8 @@ pub(crate) fn build_axvm_config(cfg: &GuestConfig) -> Result<AxVMConfig> {
             cfg.base.cpu_num,
             cfg.base.phys_cpu_ids.clone(),
             cfg.base.phys_cpu_sets.clone(),
-        ),
+        )
+        .with_exclusive_vcpus(cfg.base.exclusive_vcpus.clone()),
         cpu_config: AxVCpuConfig {
             bsp_entry: GuestPhysAddr::from(cfg.kernel.entry_point),
             ap_entry: GuestPhysAddr::from(cfg.kernel.entry_point),
@@ -187,13 +192,14 @@ pub(crate) fn build_axvm_config(cfg: &GuestConfig) -> Result<AxVMConfig> {
         pass_through_addresses: Vec::new(),
         reserved_address_ranges: Vec::new(),
         pass_through_ports: Vec::new(),
-        address_space_policy: cfg.base.guest_type.address_space_policy(),
+        guest_profile: cfg.base.guest_type,
         memory_regions: cfg.kernel.memory_regions.clone(),
         boot_policy: GuestBootPolicy::KeepConfigured,
         serial_profile: Some(serial_profile),
         serial_backend_factory: Some(crate::guest_console::serial_backend_factory(cfg.base.id)),
         virtual_device_requests: cfg.devices.virtual_device_requests().to_vec(),
         virtual_device_catalog: alloc::sync::Arc::new(virtual_device_catalog),
+        ivshmem_link_registry: Some(alloc::sync::Arc::clone(ivshmem_registry)),
     }))
 }
 
@@ -209,7 +215,7 @@ fn vm_config_needs_host_filesystem_release(config: &GuestConfig) -> bool {
     ))]
     {
         return (ax_fs_ng::root::root_kind() == Some(ax_fs_ng::root::RootKind::Block)
-            && config.base.guest_type == GuestType::Passthrough)
+            && config.base.guest_type == GuestProfile::Passthrough)
             || !config.devices.passthrough.is_empty();
     }
     #[cfg(not(any(
@@ -271,40 +277,31 @@ fn boot_file_error(operation: &'static str, file_name: &str, error: anyhow::Erro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axvmconfig::{VmMemConfig, VmMemMappingType};
-
-    fn memory_region(gpa: usize, size: usize, map_type: VmMemMappingType) -> VmMemConfig {
-        VmMemConfig {
-            gpa,
-            size,
-            flags: 0x7,
-            map_type,
-        }
-    }
-
     #[test]
-    fn sync_axvm_config_keeps_fdt_reserved_memory_regions() {
+    fn sync_axvm_config_preserves_all_ram_requests() {
         let mut crate_config = GuestConfig::default();
-        crate_config.kernel.memory_regions.push(memory_region(
-            0x8000_0000,
-            0x200000,
-            VmMemMappingType::MapIdentical,
-        ));
-        let mut vm_config = build_axvm_config(&crate_config).unwrap();
+        crate_config
+            .kernel
+            .memory_regions
+            .push(GuestRamRequest::fixed(0x8000_0000, 0x200000).unwrap());
+        let mut vm_config = build_axvm_config(
+            &crate_config,
+            &alloc::sync::Arc::new(axvm::IvshmemLinkRegistry::new(
+                axvm::host::shared_backing::platform_shared_memory_provider(),
+            )),
+        )
+        .unwrap();
 
-        crate_config.kernel.memory_regions.push(memory_region(
-            0x110000,
-            0x10000,
-            VmMemMappingType::MapReserved,
-        ));
+        crate_config
+            .kernel
+            .memory_regions
+            .push(GuestRamRequest::fixed(0x110000, 0x10000).unwrap());
         assert_eq!(vm_config.memory_regions().len(), 1);
 
         sync_axvm_config_from_crate_config(&mut vm_config, &crate_config);
 
         let regions = vm_config.memory_regions();
         assert_eq!(regions.len(), 2);
-        assert_eq!(regions[1].gpa, 0x110000);
-        assert_eq!(regions[1].size, 0x10000);
-        assert_eq!(regions[1].map_type, VmMemMappingType::MapReserved);
+        assert_eq!(regions, crate_config.kernel.memory_regions);
     }
 }
