@@ -10,7 +10,7 @@ use core::{
     any::Any,
     iter,
     ops::Deref,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -155,8 +155,24 @@ pub enum MountPropagation {
 struct MountUseState {
     users: usize,
     normally_unmounted: bool,
-    // Updated only while also holding the filesystem write policy lock.
-    namespace_writers: usize,
+}
+
+// Private backing paths share the source's live restrictions without owning
+// its topology. User binds and namespace copies start with independent policy.
+#[derive(Debug)]
+struct MountAccess {
+    options: AtomicU8,
+    // Only accessed while holding the shared filesystem write policy lock.
+    namespace_writers: AtomicUsize,
+}
+
+impl MountAccess {
+    fn new(options: MountOptions) -> Arc<Self> {
+        Arc::new(Self {
+            options: AtomicU8::new(options.encode()),
+            namespace_writers: AtomicUsize::new(0),
+        })
+    }
 }
 
 /// Owns one counted mount use, released automatically on drop.
@@ -358,7 +374,7 @@ pub struct Mountpoint {
     active_uses: RawSpinLock<MountUseState>,
     attach_intents: RawSpinLock<HashSet<ReferenceKey>>,
     /// Per-mount restrictions and access time policy published together.
-    mount_options: AtomicU8,
+    access: Arc<MountAccess>,
     mount_locks: RawSpinLock<MountLocks>,
     owner_scope: RawSpinLock<Option<MountOwnerScope>>,
     _cache_lease: Option<crate::fs::MountedCacheLease>,
@@ -456,7 +472,7 @@ impl Mountpoint {
             "none".into(),
             state,
             lease,
-            MountOptions::default(),
+            MountAccess::new(MountOptions::default()),
         )
     }
 
@@ -467,7 +483,7 @@ impl Mountpoint {
         source: String,
         filesystem_state: Arc<FilesystemMountState>,
         filesystem_lease: Option<Arc<dyn FilesystemMountLease>>,
-        options: MountOptions,
+        access: Arc<MountAccess>,
     ) -> Arc<Self> {
         let device = filesystem_state.device(device);
         // Backing-resource ownership alone does not retire VFS caches. Only
@@ -501,7 +517,7 @@ impl Mountpoint {
             filesystem_state,
             active_uses: RawSpinLock::new(MountUseState::default()),
             attach_intents: RawSpinLock::default(),
-            mount_options: AtomicU8::new(options.encode()),
+            access,
             expired: AtomicBool::new(false),
             propagation: RawSpinLock::new(MountPropagation::Private),
             peers: RawSpinLock::default(),
@@ -533,7 +549,7 @@ impl Mountpoint {
             source.to_owned(),
             fs.mount_state.clone(),
             lease,
-            options,
+            MountAccess::new(options),
         )
     }
 
@@ -568,7 +584,7 @@ impl Mountpoint {
             source.mountpoint.source.clone(),
             source.mountpoint.filesystem_state.clone(),
             source.mountpoint._filesystem_lease.clone(),
-            source.mountpoint.mount_options(),
+            MountAccess::new(source.mountpoint.mount_options()),
         );
         *result.mount_locks.lock() = source.mountpoint().mount_locks() - MountLocks::ATTACHMENT;
         if recursive {
@@ -620,7 +636,7 @@ impl Mountpoint {
             source.source.clone(),
             source.filesystem_state.clone(),
             source._filesystem_lease.clone(),
-            source.mount_options(),
+            MountAccess::new(source.mount_options()),
         );
         *result.mount_locks.lock() = source.mount_locks();
         result
@@ -934,10 +950,6 @@ impl Mountpoint {
         self.check_mount_options_locked(requested)
     }
 
-    fn initialize_mount_options(&self, options: MountOptions) {
-        self.mount_options
-            .store(options.encode(), Ordering::Release);
-    }
     fn check_mount_options_locked(&self, requested: MountOptions) -> VfsResult<()> {
         let locks = self.mount_locks();
         if locks.bits() & MountFlags::all().bits() & !requested.flags.bits() != 0
@@ -1118,9 +1130,6 @@ impl Location {
 }
 
 impl Location {
-    /// Creates a location from a mountpoint and a directory entry in that mount.
-    ///
-    /// Callers are responsible for resolving `entry` under `mountpoint`.
     /// Retains a backing path independently of its original mount namespace.
     /// This internal binding omits parent, child and propagation relations.
     /// The original mount root is retained so related backing paths can share
@@ -1153,7 +1162,7 @@ impl Location {
             source.source.clone(),
             source.filesystem_state.clone(),
             source._filesystem_lease.clone(),
-            source.mount_options(),
+            source.access.clone(),
         );
         let mut topology = TopologyUpdate::new(source.domain());
         if source.is_unbindable() {
@@ -1163,10 +1172,13 @@ impl Location {
         for sibling in siblings {
             Mountpoint::validate_bind_copy_locked(sibling, false, &mut topology)?;
         }
-        private.initialize_mount_options(source.mount_options());
         *private.mount_locks.lock() = source.mount_locks() - MountLocks::ATTACHMENT;
         Ok(private)
     }
+
+    /// Creates a location from a mountpoint and a directory entry in that mount.
+    ///
+    /// Callers are responsible for resolving `entry` under `mountpoint`.
     pub fn new(mountpoint: Arc<Mountpoint>, entry: DirEntry) -> Self {
         Self {
             _locked_root: mountpoint.locked_root(),

@@ -64,7 +64,7 @@ flowchart LR
 
 ### 2.2 后备路径
 
-overlay 使用 `Location::clone_private_backing()` 固定 lower 的独立挂载视图。upper 与 work 通过 `clone_private_backing_with()` 共用一个私有挂载，层内重命名仍在同一挂载上完成。
+overlay 使用 `Location::clone_private_backing()` 固定 lower 的独立挂载视图。upper 与 work 通过 `clone_private_backing_with()` 共用一个私有挂载，层内重命名仍在同一挂载上完成。后备视图通过 `MountAccess` 与来源挂载共享选项和目录写入计数，因此后续只读切换对已打开的后备文件也生效。普通绑定和命名空间副本各自持有独立的挂载选项。
 
 loop 直接复用文件数据接口。`LoopDevice::bind()` 在状态锁外通过 `FileDataHandle::from_prepared_backing()` 或 overlay 的 `prepare_file_data()` 捕获实际后备对象，再发布 `FileDataBinding`。挂载映像时，`FileImageDevice` 分开保存显示名称和数据句柄。后续读写及同步使用同一后备对象，原文件描述符关闭后仍保留需要的设备打开引用。只读和撤销状态通过绑定传给已有数据句柄。
 

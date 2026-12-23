@@ -12,9 +12,11 @@ pub(crate) struct NamespaceWriteGuard<'a>(&'a Mountpoint);
 impl Drop for NamespaceWriteGuard<'_> {
     fn drop(&mut self) {
         let mut policy = self.0.filesystem_state.write_policy.lock();
-        let mut mount = self.0.active_uses.lock();
         policy.namespace_writers -= 1;
-        mount.namespace_writers -= 1;
+        self.0
+            .access
+            .namespace_writers
+            .fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -27,9 +29,10 @@ impl Mountpoint {
         if policy.readonly || self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
-        let mut mount = self.active_uses.lock();
         policy.namespace_writers += 1;
-        mount.namespace_writers += 1;
+        self.access
+            .namespace_writers
+            .fetch_add(1, Ordering::Relaxed);
         Ok(NamespaceWriteGuard(self))
     }
 
@@ -65,7 +68,7 @@ impl Mountpoint {
 
     /// Reads one consistent snapshot of this mount's options.
     pub fn mount_options(&self) -> MountOptions {
-        MountOptions::decode(self.mount_options.load(Ordering::Acquire))
+        MountOptions::decode(self.access.options.load(Ordering::Acquire))
     }
 
     /// Replaces this mount's options, without changing the superblock.
@@ -142,14 +145,15 @@ impl Mountpoint {
         self.check_mount_options_locked(options)?;
         if options.flags.contains(MountFlags::READ_ONLY)
             && !self.is_readonly()
-            && self.active_uses.lock().namespace_writers != 0
+            && self.access.namespace_writers.load(Ordering::Relaxed) != 0
         {
             return Err(VfsError::ResourceBusy);
         }
         if let Some(readonly) = filesystem_readonly {
             policy.set_readonly(readonly)?;
         }
-        self.mount_options
+        self.access
+            .options
             .store(options.encode(), Ordering::Release);
         Ok(())
     }
