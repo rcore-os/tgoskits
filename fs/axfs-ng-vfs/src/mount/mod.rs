@@ -2968,10 +2968,12 @@ mod tests {
         let cloned_slave = slave.clone_tree();
 
         assert!(cloned_slave.is_slave());
+        let epoch = master.domain().stable_epoch();
         assert_eq!(
             cloned_slave.first_master_peer_group_id(),
             Some(master.peer_group_id())
         );
+        assert!(master.domain().confirms_epoch(epoch), "mountinfo is a read");
         assert!(
             master
                 .slaves
