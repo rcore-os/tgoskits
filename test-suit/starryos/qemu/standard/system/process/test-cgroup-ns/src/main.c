@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 
-#include "../../../../../../common/include/test_framework.h"
+#include "test_framework.h"
 
 #include <dirent.h>
 #include <errno.h>
