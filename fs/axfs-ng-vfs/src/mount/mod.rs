@@ -143,11 +143,17 @@ impl DirNodeOps for SyntheticMountDir {
     }
 }
 
+/// A requested change to how a mount propagates child mounts and unmounts.
+/// A shared mount can also receive events from an upstream master.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MountPropagation {
+    /// Disconnect the mount from its peers and upstream master.
     Private,
+    /// Share events with a peer group while retaining any upstream master.
     Shared,
+    /// Leave the peer group and receive events from a remaining peer or existing master, if any.
     Slave,
+    /// Make the mount private and exclude it from bind copies.
     Unbindable,
 }
 

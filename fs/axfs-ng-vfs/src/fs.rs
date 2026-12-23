@@ -21,6 +21,7 @@ impl FilesystemTypeIdentity {
 /// Admission required before making another filesystem root visible.
 #[derive(Clone, Debug, Default)]
 pub enum MountVisibility {
+    /// Allow publication without an existing root of the same filesystem type.
     #[default]
     Unrestricted,
     /// A complete root of this factory must already be visible in the target
@@ -34,6 +35,7 @@ pub struct FilesystemMountPolicy {
     /// Intrinsic `NO_EXEC` and `NO_DEV` checks, separate from reported mount flags.
     /// Read-only instance state is managed by filesystem reconfiguration.
     pub intrinsic_restrictions: MountFlags,
+    /// Visibility check applied when publishing a root in a restricted namespace.
     pub visibility: MountVisibility,
 }
 
