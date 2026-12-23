@@ -24,7 +24,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_only)']
 ax-memory-addr.workspace = true
 heapless = "0.9"
 log.workspace = true
-num-align.workspace = true
 thiserror.workspace = true
 vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features = ["alloc"], optional = true }
 
