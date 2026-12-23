@@ -541,11 +541,11 @@ int main(void)
     int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC | O_NONBLOCK);
     REQUIRE(fd >= 0, "open /dev/dri/card0");
 
-    struct drm_set_client_cap client_cap = {
+    const struct drm_set_client_cap universal_cap = {
         .capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES,
         .value = 1,
     };
-    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap),
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &universal_cap),
                  "SET_CLIENT_CAP UNIVERSAL_PLANES before plane enumeration");
     /* Universal planes expose the cursor before atomic clients opt in to
      * hotspot handling. Compare both views so a missing opt-in cannot skip
@@ -553,22 +553,25 @@ int main(void)
     struct drm_mode_get_plane_res universal = {0};
     REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &universal),
               "probe universal planes before atomic mode");
-    client_cap.capability = DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT;
-    CHECK_ERR(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap),
+    struct drm_set_client_cap hotspot_cap = {
+        .capability = DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, .value = 1,
+    };
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &hotspot_cap),
               universal.count_planes == 2 ? EINVAL : EOPNOTSUPP,
               "cursor hotspots require an atomic client and a capable device");
-    client_cap.capability = DRM_CLIENT_CAP_ATOMIC;
-    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap),
+    const struct drm_set_client_cap atomic_cap = {
+        .capability = DRM_CLIENT_CAP_ATOMIC, .value = 1,
+    };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &atomic_cap),
                  "SET_CLIENT_CAP ATOMIC before atomic KMS use");
 
-    client_cap.capability = DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT;
     if (universal.count_planes == 2) {
-        client_cap.value = 2;
-        CHECK_ERR(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap), EINVAL,
+        hotspot_cap.value = 2;
+        CHECK_ERR(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &hotspot_cap), EINVAL,
                   "hotspot opt-in accepts only boolean values");
-        client_cap.value = 1;
+        hotspot_cap.value = 1;
     }
-    int hotspot = ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap);
+    int hotspot = ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &hotspot_cap);
     if (universal.count_planes == 2) {
         CHECK_RET(hotspot, 0, "enable virtual cursor hotspots");
     } else {
@@ -1468,7 +1471,7 @@ cleanup:
                 struct drm_mode_crtc reset = { .crtc_id = initial.crtc_id };
                 CHECK_CLEANUP(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, &reset) == 0,
                               "restore initially disabled CRTC after lastclose test");
-                CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap) == 0,
+                CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &atomic_cap) == 0,
                               "re-enable ATOMIC on reopened card0 for scanout cleanup");
             }
             struct drm_mode_atomic restore = {
