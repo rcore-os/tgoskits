@@ -58,6 +58,8 @@ $h='dev-box';$c='/home/user/tgoskits';$p=55900;$j=(ssh -T -o BatchMode=yes $h "c
 
 从真实终端直接运行 `cargo xtask starry qemu --arch x86_64` 时，键盘由本地终端接管。退出后再从网页运行会启动新的客户机。两种入口都将输出保存在运行目录下的 `output.log`。
 
+![刷新页面后，Web Shell 仍能读取 StarryOS 中设置的变量，运行输出也记录了命令结果](web-shell.png)
+
 运行记录中的 `run.json` 保存实际命令、来源、时间、目标和退出状态。页面引用使用 `tgos://workspace/<workspace-uuid>/run/<run-id>` 或计划节点引用，必须先通过 `cargo xtask hardware context` 在当前工作区核对。
 
 ## 计划与证据契约
