@@ -1,7 +1,7 @@
 //! Receive bursts through the runtime-owned interrupt console, including a
 //! second transaction after the first subscription has been drained.
 
-use ax_std::os::arceos::modules::ax_runtime::{console, serial};
+use ax_std::os::arceos::modules::ax_runtime::{RuntimeError, console, serial};
 
 pub fn run() -> crate::TestResult {
     let runtime = serial::runtimes()
@@ -45,6 +45,17 @@ pub fn run() -> crate::TestResult {
         );
         println!("SERIAL_RX_COMPLETE_{phase}");
     }
+    // The output transaction must still exclude writers when the drain
+    // completes, until the new settings have been published.
+    let output = runtime.task_output();
+    let writer = output.clone();
+    output
+        .reconfigure(None, true, || {
+            let attempt = std::thread::spawn(move || writer.try_write(b"x"));
+            assert_eq!(attempt.join().unwrap(), Err(RuntimeError::WouldBlock));
+        })
+        .expect("drain with a concurrent writer");
+    assert_eq!(output.try_write(b"\r\n"), Ok(2));
     deferred_diagnostic_without_serial_event(runtime);
     Ok(())
 }

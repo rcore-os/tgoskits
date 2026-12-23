@@ -9,7 +9,10 @@ use rdif_block::{
 
 #[cfg(feature = "cache")]
 use super::super::dma::prepare_write;
-use super::{super::dma::prepare_read, DeviceRef, block_io_error, request_cannot_block};
+use super::{
+    super::dma::prepare_read, DeviceRef, block_io_error, device::SelectedQueue,
+    request_cannot_block,
+};
 use crate::{BlockError, BlockResult, access::AccessOwner};
 
 const MAX_RUNTIME_TRANSFER_BYTES: usize = 4 * 1024 * 1024;
@@ -36,7 +39,8 @@ pub(super) fn read_blocks(
         return Ok(());
     }
     ensure_sleepable()?;
-    let info = device.inner.selected_queue_info().ok_or(BlockError::Io)?;
+    let queue = device.inner.selected_queue().ok_or(BlockError::Io)?;
+    let info = queue.info();
     let mut plan = transfer_plan(info, block_id, buffer.len(), RequestOp::Read)?.peekable();
     let window_limit = submission_window_limit(info);
     let mut pending = VecDeque::with_capacity(SOFTWARE_PIPELINE_WINDOWS);
@@ -48,7 +52,7 @@ pub(super) fn read_blocks(
             && plan.peek().is_some()
         {
             let result = take_window(&mut plan, window_limit)
-                .and_then(|chunks| submit_read_window(device, info, chunks, &owner));
+                .and_then(|chunks| submit_read_window(device, &queue, chunks, &owner));
             match result {
                 Ok(window) => pending.push_back(window),
                 Err(error) => first_error = Some(error),
@@ -96,7 +100,8 @@ fn write_blocks_with_flags(
         return Ok(());
     }
     ensure_sleepable()?;
-    let info = device.inner.selected_queue_info().ok_or(BlockError::Io)?;
+    let queue = device.inner.selected_queue().ok_or(BlockError::Io)?;
+    let info = queue.info();
     let mut plan = transfer_plan(info, block_id, buffer.len(), RequestOp::Write)?.peekable();
     let window_limit = submission_window_limit(info);
     let mut pending = VecDeque::with_capacity(SOFTWARE_PIPELINE_WINDOWS);
@@ -108,7 +113,7 @@ fn write_blocks_with_flags(
             && plan.peek().is_some()
         {
             let window = take_window(&mut plan, window_limit).and_then(|chunks| {
-                submit_write_window(device, info, chunks, buffer, flags, &owner)
+                submit_write_window(device, &queue, chunks, buffer, flags, &owner)
             });
             match window {
                 Ok(window) => pending.push_back(window),
@@ -130,12 +135,12 @@ fn write_blocks_with_flags(
 
 fn submit_read_window(
     device: &DeviceRef,
-    info: QueueInfo,
+    queue: &SelectedQueue,
     chunks: Vec<TransferChunk>,
     owner: &Arc<AccessOwner>,
 ) -> Result<ReadWindow, BlockError> {
     let first_lba = chunks[0].lba;
-    let requests = prepare_read_requests(info, &chunks)?;
+    let requests = prepare_read_requests(queue, &chunks)?;
     let completions = device
         .submit_batch_owned_retained(requests, Some(owner.clone()))
         .map_err(|error| {
@@ -150,14 +155,14 @@ fn submit_read_window(
 #[cfg(feature = "cache")]
 fn submit_write_window(
     device: &DeviceRef,
-    info: QueueInfo,
+    queue: &SelectedQueue,
     chunks: Vec<TransferChunk>,
     buffer: &[u8],
     flags: RequestFlags,
     owner: &Arc<AccessOwner>,
 ) -> Result<WriteWindow, BlockError> {
     let first_lba = chunks[0].lba;
-    let requests = prepare_write_requests(info, &chunks, buffer, flags)?;
+    let requests = prepare_write_requests(queue, &chunks, buffer, flags)?;
     let completions = device
         .submit_batch_owned_retained(requests, Some(owner.clone()))
         .map_err(|error| {
@@ -223,12 +228,12 @@ pub(super) fn take_window(
 }
 
 fn prepare_read_requests(
-    info: QueueInfo,
+    queue: &SelectedQueue,
     chunks: &[TransferChunk],
 ) -> Result<OwnedRequestBatch, BlockError> {
     let mut requests = OwnedRequestBatch::with_capacity(chunks.len());
     for chunk in chunks {
-        let data = prepare_read(info.limits, chunk.byte_len)
+        let data = prepare_read(queue.dma(), queue.info().limits, chunk.byte_len)
             .map_err(|error| block_io_error("prepare DMA", RequestOp::Read, chunk.lba, error))?;
         requests.push_back(OwnedRequest {
             op: RequestOp::Read,
@@ -243,7 +248,7 @@ fn prepare_read_requests(
 
 #[cfg(feature = "cache")]
 fn prepare_write_requests(
-    info: QueueInfo,
+    queue: &SelectedQueue,
     chunks: &[TransferChunk],
     buffer: &[u8],
     flags: RequestFlags,
@@ -251,7 +256,7 @@ fn prepare_write_requests(
     let mut requests = OwnedRequestBatch::with_capacity(chunks.len());
     for chunk in chunks {
         let range = chunk.byte_offset..chunk.byte_offset + chunk.byte_len;
-        let data = prepare_write(info.limits, &buffer[range])
+        let data = prepare_write(queue.dma(), queue.info().limits, &buffer[range])
             .map_err(|error| block_io_error("prepare DMA", RequestOp::Write, chunk.lba, error))?;
         requests.push_back(OwnedRequest {
             op: RequestOp::Write,

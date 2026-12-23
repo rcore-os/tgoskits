@@ -6,7 +6,7 @@ pub(super) struct NvmeBlockQueue {
     id: usize,
     name: &'static str,
     namespace: Namespace,
-    dma: dma_api::DmaDeviceInfo,
+    dma: dma_api::DeviceDma,
     page_size: usize,
     max_transfer_bytes: Option<usize>,
     depth: usize,
@@ -19,7 +19,8 @@ pub(super) struct NvmeBlockQueueConfig {
     pub depth: usize,
     pub name: &'static str,
     pub namespace: Namespace,
-    pub dma: dma_api::DmaDeviceInfo,
+    /// Clone of the controller capability that covers this IO queue.
+    pub dma: dma_api::DeviceDma,
     pub page_size: usize,
     pub max_transfer_bytes: Option<usize>,
 }
@@ -87,7 +88,7 @@ impl NvmeBlockQueue {
             id: self.id,
             device: device_info(self.name, self.namespace),
             limits: limits(
-                self.dma,
+                self.dma.info(),
                 self.page_size,
                 self.max_transfer_bytes,
                 self.namespace,
@@ -100,7 +101,7 @@ impl NvmeBlockQueue {
         let Some(mut request) = requests.pop_front() else {
             return Err(BlkError::InvalidRequest);
         };
-        if let Err(error) = validate_owned_request(self.queue_info(), &request) {
+        if let Err(error) = validate_owned_request(self.queue_info(), &self.dma, &request) {
             requests.push_front(request);
             return Err(error);
         }
@@ -275,6 +276,10 @@ impl HardwareQueue for NvmeBlockQueue {
 
     fn info(&self) -> QueueInfo {
         self.queue_info()
+    }
+
+    fn dma(&self) -> &dma_api::DeviceDma {
+        &self.dma
     }
 
     fn submit_batch_owned(

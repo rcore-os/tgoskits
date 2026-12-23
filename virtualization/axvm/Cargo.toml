@@ -19,7 +19,7 @@ targets = [
 
 [package.metadata.axtest]
 runtime = "axvisor"
-target_triples = ["aarch64-unknown-none-softfloat"]
+target_triples = ["aarch64-unknown-none-softfloat", "riscv64gc-unknown-none-elf"]
 
 [package.metadata.axtest.targets.vcpu_perf]
 board_only = true
@@ -30,7 +30,7 @@ board_only = true
 [[test]]
 name = "vcpu_runtime"
 harness = false
-required-features = ["axtest", "tls"]
+required-features = ["axtest", "tls", "fault-injection"]
 
 [[test]]
 name = "vcpu_perf"
@@ -50,8 +50,13 @@ host-test = [
     "axdevice/host-test",
 ]
 axtest = ["ax-std/std-compat", "dep:axtest"]
+# Exposes the run's live RAM port and revision to the opt-in aperture probe used
+# by the Axvisor AArch64 QEMU suite. It is not part of any default build.
+ram-aperture-test = []
 # Selects the shorter guest workload expected by the board test.
 task-switch-latency = ["axtest"]
+# Private real-kernel regressions, selected by vcpu_runtime.
+fault-injection = ["dep:axtest"]
 sstc = ["ax-cpu/riscv-sstc"]
 tls = ["ax-std/tls", "cpu-local/tls"]
 
@@ -82,7 +87,7 @@ ax-std = { workspace = true, default-features = false, features = [
     "fs",
 ] }
 irq-framework = { workspace = true }
-ax-api = { workspace = true, features = ["fs"] }
+ax-api = { workspace = true, features = ["fs", "paging", "alloc"] }
 rsext4.workspace = true
 # System dependent modules provided by ArceOS-Hypervisor.
 axaddrspace = { workspace = true }

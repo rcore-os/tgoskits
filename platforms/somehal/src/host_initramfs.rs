@@ -46,6 +46,8 @@ pub(crate) unsafe fn initialize() {
     *slot = unsafe { someboot::take_boot_initramfs() };
 }
 
+/// Returns the physical range of the retained host initramfs archive, if one
+/// was supplied at boot and has not yet been transferred.
 pub fn initramfs_range() -> Option<someboot::InitramfsRange> {
     ARCHIVE
         .lock_irqsave()
@@ -53,10 +55,15 @@ pub fn initramfs_range() -> Option<someboot::InitramfsRange> {
         .map(someboot::Initramfs::range)
 }
 
+/// Transfers unique ownership of the retained host initramfs archive.
+///
+/// Returns `None` if no archive was supplied or ownership was already taken.
 pub fn take_initramfs_range() -> Option<Initramfs> {
     ARCHIVE.lock_irqsave().take().map(Initramfs)
 }
 
+/// Returns the physical range of initramfs pages already transferred to the
+/// general allocator, if the transfer has been confirmed.
 pub fn reclaimed_initramfs() -> Option<PhysicalRange> {
     let disposition = *TERMINAL.lock_irqsave();
     match disposition {
@@ -68,13 +75,20 @@ pub fn reclaimed_initramfs() -> Option<PhysicalRange> {
 }
 
 #[derive(Debug)]
+/// Unique owner of the boot-provided host initramfs archive bytes.
 pub struct Initramfs(someboot::Initramfs);
 
 impl Initramfs {
+    /// Borrows the immutable archive bytes through the direct physical map.
     pub fn bytes(&self) -> &[u8] {
         self.0.bytes()
     }
 
+    /// Consumes the archive owner and returns the page-aligned range that can
+    /// be transferred to the general allocator.
+    ///
+    /// Returns `None` when the archive is not reclaimable or contains no
+    /// complete reclaimable pages.
     pub fn finish(self) -> Option<InitramfsReclaim> {
         InitramfsReclaim::from_pages(self.0.finish()?)
     }
@@ -131,6 +145,7 @@ impl InitramfsReclaim {
         })
     }
 
+    /// Returns the page-aligned physical range eligible for allocator reuse.
     pub fn range(&self) -> PhysicalRange {
         self.pages.range
     }

@@ -9,7 +9,7 @@ use ax_net::{
 };
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::net::{
-    AF_INET6, IP_RECVTTL, IP_TOS, IPPROTO_IPV6, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_V6ONLY,
+    AF_INET, AF_INET6, IP_RECVTTL, IP_TOS, IPPROTO_IPV6, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_V6ONLY,
     TCP_CONGESTION, TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN, TCPI_OPT_SACK, TCPI_OPT_SYN_DATA,
     TCPI_OPT_TIMESTAMPS, TCPI_OPT_WSCALE, socklen_t, tcp_info,
 };
@@ -682,10 +682,17 @@ pub fn sys_getsockopt(
         return Ok(0);
     }
 
-    if level == PROTO_TCP && optname == TCP_INFO {
-        write_tcp_info(current, &socket, optval, &mut optlen)?;
-        optlen_ptr.write(current, optlen)?;
-        return Ok(0);
+    {
+        use ax_net::Socket as SocketInner;
+        if level == PROTO_TCP && optname == TCP_INFO {
+            if socket.ip_domain() == AF_INET && matches!(&**socket, SocketInner::Udp(_)) {
+                return Err(StarryError::from(Errno::EOPNOTSUPP));
+            } else {
+                write_tcp_info(current, &socket, optval, &mut optlen)?;
+                optlen_ptr.write(current, optlen)?;
+                return Ok(0);
+            }
+        }
     }
 
     if level == PROTO_TCP && optname == TCP_CONGESTION {

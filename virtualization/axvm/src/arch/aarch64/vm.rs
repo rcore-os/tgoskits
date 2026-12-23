@@ -15,6 +15,7 @@ use crate::{
         AxVM, AxVMResources,
         prepare::{
             PreparedVm,
+            address_space::HostMappingInstall,
             devices::PreparedDevices,
             vcpus::{PreparedVcpus, VcpuPlacement},
         },
@@ -36,7 +37,8 @@ impl Aarch64Arch {
     }
 
     pub(crate) fn init_vm(vm: &mut AxVM) -> AxVmResult {
-        let vm_id = vm.id();
+        let key = vm.key();
+        let vm_id = key.vm_id();
         let ports = vm.device_access_ports();
         vm.prepare_resources_with(|resources, config| {
             let placements = &resources.vcpu_placements;
@@ -48,10 +50,19 @@ impl Aarch64Arch {
             let host_irq_config = super::gic::host_irq_config()
                 .map_err(|error| AxVmError::interrupt("discover host IRQ CPU interface", error))?;
             let dtb_addr = config.image_config().dtb_load_gpa.unwrap_or_default();
+            let scmi_smc = if config.pass_through_devices().is_empty() {
+                None
+            } else {
+                use crate::boot::fdt::core::{assigned_scmi_smc, try_get_host_fdt};
+                try_get_host_fdt()
+                    .and_then(|bytes| fdt_edit::Fdt::from_bytes(bytes).ok())
+                    .and_then(|host| assigned_scmi_smc(&host, config.pass_through_devices()))
+            };
             let mut vcpus = PreparedVcpus::create(vm_id, placements, |placement| {
                 Ok(ArmVcpuCreateConfig {
                     mpidr_el1: placement.phys_cpu_id as _,
                     dtb_addr: dtb_addr.as_usize(),
+                    scmi_smc,
                 })
             })?;
             let devices = PreparedDevices::build_planned(resources, ports)?;
@@ -72,15 +83,11 @@ impl Aarch64Arch {
             }
 
             resources.prepare_guest_address_space(
-                vm_id,
+                key,
                 config,
                 &[],
-                &devices
-                    .devices()
-                    .direct_mappings()
-                    .iter()
-                    .map(|(_, mapping)| *mapping)
-                    .collect::<std::vec::Vec<_>>(),
+                devices.devices(),
+                HostMappingInstall::Immediate,
             )?;
             vcpus.setup(resources, config, move |_config, _memory_regions| {
                 Ok(ArmVcpuSetupConfig::new(timer_config, host_irq_config))

@@ -22,6 +22,7 @@ from ci_impact import (
     analyze_pull_request,
     load_workspace_package_roots,
     render_summary,
+    test_suite_os,
 )
 from ci_runner_profiles import (
     GLOBAL_DEFAULT_RUNNER,
@@ -45,6 +46,7 @@ CHECKS_ROOT = WORKSPACE_ROOT / ".github" / "ci" / "checks"
 MAIN_MANIFESTS = (
     CHECKS_ROOT / "static.toml",
     CHECKS_ROOT / "workspace.toml",
+    CHECKS_ROOT / "boot.toml",
     CHECKS_ROOT / "arceos.toml",
     CHECKS_ROOT / "axvisor.toml",
     CHECKS_ROOT / "starry.toml",
@@ -58,6 +60,7 @@ RUNNER_PROFILES_MANIFEST = CHECKS_ROOT.parent / "runner-profiles.toml"
 # owns their execution; each check's `group` selects the result matrix and
 # report artifact prefix.
 BENCHMARK_MANIFEST = CHECKS_ROOT / "benchmarks.toml"
+BENCHMARK_PREPARE_MANIFEST = CHECKS_ROOT / "benchmark-prepare.toml"
 AXVISOR_BENCHMARK_GROUP = "AxVisor"
 STARRY_APPS_BENCHMARK_GROUP = "Starry Apps"
 BENCHMARK_GROUPS = {AXVISOR_BENCHMARK_GROUP, STARRY_APPS_BENCHMARK_GROUP}
@@ -78,7 +81,6 @@ MAIN_PLAN_MANIFESTS = (
 )
 
 SUPPORTED_PHASES = {"static", "test", "starry_apps", "benchmark", "nightly"}
-SUPPORTED_PREFLIGHTS = {"none", "qemu-user", "full"}
 TEST_GROUP_OUTPUT_PREFIXES = {
     "Workspace": "workspace",
     "ArceOS": "arceos",
@@ -96,6 +98,7 @@ TOP_LEVEL_FIELDS = {
     "phase",
     "group",
     "default_runner",
+    "defaults",
     "check",
 }
 CHECK_FIELDS = {
@@ -116,22 +119,21 @@ CHECK_FIELDS = {
     "upload_xtask_bin_artifact",
     "download_xtask_bin_artifact",
     "xtask_bin_artifact_name",
-    "container_preflight",
     "node_version",
-    "requires_mkimage",
     "events",
     "enable_boolean_input",
     "impact_targets",
     "impact_packages",
+    "impact_paths",
     "pull_request_command",
     "suite",
 }
 REQUIRED_CHECK_FIELDS = {"id", "name", "command"}
+DEFAULTABLE_CHECK_FIELDS = CHECK_FIELDS - REQUIRED_CHECK_FIELDS - {"suite"}
 BOOLEAN_CHECK_FIELDS = {
     "upload_xtask_bin_artifact",
     "download_xtask_bin_artifact",
     "wifi_secrets",
-    "requires_mkimage",
 }
 
 
@@ -189,10 +191,22 @@ def load_catalog(
             raise PlanError(
                 f"{manifest} references unknown default_runner '{default_runner}'"
             )
+        manifest_defaults = document.get("defaults", {})
+        if not isinstance(manifest_defaults, dict):
+            raise PlanError(f"{manifest} defaults must be a table")
+        unknown_default_fields = set(manifest_defaults) - DEFAULTABLE_CHECK_FIELDS
+        if unknown_default_fields:
+            raise PlanError(
+                f"{manifest} defaults has unsupported fields: "
+                f"{sorted(unknown_default_fields)}"
+            )
         for index, raw_check in enumerate(document["check"], start=1):
             location = f"{manifest}:{index}"
+            if not isinstance(raw_check, dict):
+                raise PlanError(f"{location} must be a table")
+            merged_raw = {**manifest_defaults, **raw_check}
             check = _validate_check(
-                raw_check,
+                merged_raw,
                 location,
                 runner_profiles,
                 default_runner,
@@ -241,7 +255,7 @@ def _build_main_plan(
     )
     if suite_only:
         test_rows = _plan_suite_rows(checks, context)
-        static_rows = _plan_artifact_producers(checks, test_rows, context)
+        static_rows = []
     else:
         static_rows = _plan_phase(checks, "static", context)
         impact_rows = _plan_phase(checks, "test", context)
@@ -261,39 +275,6 @@ def _build_main_plan(
     }
     outputs.update(_build_test_group_outputs(test_rows))
     return outputs
-
-
-def _plan_artifact_producers(
-    checks: list[dict[str, Any]],
-    test_rows: list[dict[str, Any]],
-    context: PlanContext,
-) -> list[dict[str, Any]]:
-    """Add only the static producers required by selected whole-check rows."""
-    artifact_names = {
-        row.get("xtask_bin_artifact_name", "tg-xtask-bin")
-        for row in test_rows
-        if row.get("download_xtask_bin_artifact", False)
-    }
-    if not artifact_names:
-        return []
-    producers = [
-        check
-        for check in checks
-        if check["phase"] == "static"
-        and check.get("upload_xtask_bin_artifact", False)
-        and check.get("xtask_bin_artifact_name", "tg-xtask-bin") in artifact_names
-    ]
-    rows = _plan_phase(producers, "static", context)
-    produced = {
-        row.get("xtask_bin_artifact_name", "tg-xtask-bin") for row in rows
-    }
-    missing = sorted(artifact_names - produced)
-    if missing:
-        raise PlanError(
-            "selected suite requires unavailable xtask artifact: "
-            + ", ".join(missing)
-        )
-    return rows
 
 
 def _build_test_group_outputs(
@@ -439,20 +420,20 @@ def build_benchmarks_plan(context: PlanContext) -> dict[str, Any]:
             "and Starry board matrices"
         )
 
-    # Starry benchmark rows consume the standalone xtask artifact instead of
-    # rebuilding it in every matrix entry.
-    main_checks = load_catalog(MAIN_MANIFESTS)
+    # Keep host-only checks in the existing preparation job, not in a board
+    # runner or performance-report row. The preparation manifest is separate
+    # from MAIN_PLAN_MANIFESTS and has its own single artifact producer.
+    preparation = load_catalog((BENCHMARK_PREPARE_MANIFEST,))
     producer = next(
-        check
-        for check in main_checks
-        if check.get("upload_xtask_bin_artifact")
+        check for check in preparation if check.get("upload_xtask_bin_artifact")
     )
     prepare = _normalize_check(producer, context)
-    prepare.update(
-        id="benchmarks-build-xtask",
-        name="Build tg-xtask",
-        command="cargo build -p tg-xtask",
-    )
+    if any(
+        row["xtask_bin_artifact_name"] != prepare["xtask_bin_artifact_name"]
+        for row in rows
+        if row["download_xtask_bin_artifact"]
+    ):
+        raise PlanError("benchmark check consumes an unknown preparation artifact")
     return {
         "prepare_matrix": {"include": [prepare]},
         "axvisor_performance_matrix": {"include": axvisor_rows},
@@ -562,10 +543,6 @@ def _validate_check(
             f"{location} fetch_depth must be 'full', 'incremental', or a non-negative integer"
         )
 
-    preflight = check.get("container_preflight")
-    if preflight is not None and preflight not in SUPPORTED_PREFLIGHTS:
-        raise PlanError(f"{location} has an unsupported container_preflight")
-
     events = check.get("events")
     if events is not None and (
         not isinstance(events, list)
@@ -626,6 +603,16 @@ def _validate_check(
     if impact_packages is not None:
         _validate_string_array(impact_packages, "impact_packages", location)
 
+    impact_paths = check.get("impact_paths")
+    if impact_paths is not None:
+        _validate_string_array(impact_paths, "impact_paths", location)
+        for raw_path in impact_paths:
+            path = Path(raw_path)
+            if path.is_absolute() or ".." in path.parts:
+                raise PlanError(
+                    f"{location} impact_paths must use relative repository paths: {raw_path}"
+                )
+
     pull_request_command = check.get("pull_request_command")
     if pull_request_command is not None and (
         not isinstance(pull_request_command, str) or not pull_request_command.strip()
@@ -679,10 +666,9 @@ def _validate_suite_registrations(suite: Any, location: str) -> None:
             raise PlanError(f"{suite_location} qemu registration cannot declare board")
         if not is_qemu and arch is not None:
             raise PlanError(f"{suite_location} board registration cannot declare arch")
-        for field in ("cases", "paths"):
-            value = registration.get(field)
-            if value is not None:
-                _validate_string_array(value, field, suite_location)
+        cases = registration.get("cases")
+        if cases is not None:
+            _validate_string_array(cases, "cases", suite_location)
 
 
 def _validate_string_array(value: Any, field: str, location: str) -> None:
@@ -732,6 +718,19 @@ def _validate_impact_contract(
                 raise PlanError(
                     f"{check['source']}: check '{check['id']}' has unknown workspace "
                     f"packages in impact_packages: {', '.join(sorted(unknown_packages))}"
+                )
+        if check["phase"] in {"static", "test"} and not check.get("impact_targets"):
+            scope = [Path(path) for path in check.get("impact_paths", ())]
+            if impact_packages:
+                assert workspace_packages is not None
+                scope.extend(workspace_packages[package] for package in impact_packages)
+            if scope and all(
+                path.is_relative_to("apps") or path.is_relative_to("benchmarks")
+                for path in scope
+            ):
+                raise PlanError(
+                    f"check '{check['id']}' has application/benchmark-only impact; "
+                    "use the corresponding scheduled workflow"
                 )
         if check["phase"] != "test" or check["group"] == "Workspace":
             continue
@@ -802,7 +801,7 @@ def _plan_suite_rows(
     suite_paths = tuple(
         path
         for path in impact.test_suite_paths
-        if _suite_path_os(path) not in impact.affected_oses
+        if test_suite_os(Path(path)) not in impact.affected_oses
     )
     if not suite_paths:
         return []
@@ -818,10 +817,9 @@ def _plan_suite_rows(
         template = checks_by_id[selection.template_id]
         # A package-triggered run already covers its suite. A precise OS
         # input alone can still require a separate case command.
-        if selection.template_id in selected and (
-            selection.whole_check
-            or set(template.get("impact_packages", ())).intersection(impact.affected_packages)
-        ):
+        if selection.template_id in selected and set(
+            template.get("impact_packages", ())
+        ).intersection(impact.affected_packages):
             continue
         if template.get("nightly_only", False) and not context.include_nightly:
             continue
@@ -842,8 +840,6 @@ def _normalize_suite_selection(
     context: PlanContext,
 ) -> dict[str, Any]:
     row = _normalize_check(template, context)
-    if selection.whole_check:
-        return row
     # Change verification runs the check's complete
     # `pull_request_command` instead of the exact suite command. Both commands
     # already contain their own prerequisites, so the normalized command is kept
@@ -945,7 +941,14 @@ def _matches_impact(check: dict[str, Any], context: PlanContext) -> bool:
 
     impact_targets = set(check.get("impact_targets", ()))
     impact_packages = set(check.get("impact_packages", ()))
-    if not impact_targets and not impact_packages:
+    impact_paths = tuple(Path(path) for path in check.get("impact_paths", ()))
+    if not impact_targets and not impact_packages and not impact_paths:
+        return True
+    if impact_paths and any(
+        Path(changed) == prefix or prefix in Path(changed).parents
+        for changed in impact.changed_paths
+        for prefix in impact_paths
+    ):
         return True
 
     if any(
@@ -969,22 +972,6 @@ def _matches_impact(check: dict[str, Any], context: PlanContext) -> bool:
         impact_targets.intersection(impact.targets)
         or impact_packages.intersection(impact.affected_packages)
     )
-
-
-def _suite_path_os(path: str) -> str | None:
-    normalized = Path(path)
-    prefixes = {
-        Path("test-suit/arceos"): "arceos",
-        Path("test-suit/starryos"): "starry",
-        Path("test-suit/axvisor"): "axvisor",
-        Path("apps/axvisor"): "axvisor",
-        Path("benchmarks/axvisor"): "axvisor",
-        Path("benchmarks/starry"): "starry",
-    }
-    for prefix, os_name in prefixes.items():
-        if normalized == prefix or prefix in normalized.parents:
-            return os_name
-    return None
 
 
 def _incremental_command_override(
@@ -1027,9 +1014,6 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
             raise PlanError("CI_INCREMENTAL_FETCH_DEPTH must be a positive integer")
 
     container_image = _container_image(environment, context.repository)
-    preflight = check.get("container_preflight")
-    if preflight is None:
-        preflight = "full" if container_image else "none"
 
     download_xtask = check.get("download_xtask_bin_artifact", False)
     if fallback and check["phase"] == "test":
@@ -1047,8 +1031,6 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
         "runs_on": runs_on,
         "allow_fork_pull_request": check.get("allow_fork_pull_request", False),
         "container_image": container_image,
-        "container_preflight": preflight,
-        "requires_mkimage": check.get("requires_mkimage", False),
         "command": command.strip(),
         "cache_key": check.get("cache_key", ""),
         "node_version": check.get("node_version", ""),
@@ -1100,6 +1082,7 @@ def render_runner_summary(
     lines = [
         "### Runner allocation",
         "",
+        f"- Event: `{context.event_name}` (`{context.repository}`, head `{context.head_repository or context.repository}`)",
         f"- Self-hosted checks selected: {len(self_hosted_rows)}",
         f"- GitHub-hosted checks selected: {len(rows) - len(self_hosted_rows)}",
     ]

@@ -88,11 +88,11 @@ Starry 的四个架构 QEMU 套件使用托管 base 环境，并在普通 QEMU �
 RGA 与 kernel-TLS 配置，不会退回默认无 RGA 的 kernel 构建。不能因为它们运行内核就推断
 必须申请自托管 runner。
 
-Benchmarks 清单中的六个 Starry QEMU 性能 check 显式选择 `qcs`，直接使用自托管 host 环境，不设置 `container_preflight`；Starry 板卡性能 check 继续使用 `board` profile。
+Benchmarks 清单中的六个 Starry QEMU 性能 check 显式选择 `qcs`，直接使用自托管 host 环境；Starry 板卡性能 check 继续使用 `board` profile。
 
 ### 2.3 KVM 任务
 
-Intel 和 AMD 使用不同标签，测试命令也分别选择 VMX 或 SVM 场景。`axvisor.toml` 中的实际检查分配如下。
+Intel 和 AMD 使用不同标签，测试命令也分别选择 VMX 或 SVM 场景。`axvisor.toml` 与跨 OS 的 `boot.toml` 中的实际检查分配如下。
 
 | Profile | Check ID | 主要内容 |
 | --- | --- | --- |
@@ -131,9 +131,14 @@ FT232 传输通道由 board TOML 固定：原生 Starry 与 AxVisor + Starry 显
 都只消费人工同版部署到固定目录的包，CI 不自动打包或部署。
 
 五个真机用例使用已注册的 `OrangePi-5-Plus-Robot-UART6` 板型，普通 CI 和 nightly 共用
-`orangepi-5-plus-robot-uart6` 资源组。普通 CI 单独调度 AxVisor + StarryOS 单客户机，
-两个双客户机用例按同一入口依次运行。AxVisor + Linux 单客户机和原生 StarryOS 由
-AxVisor Nightly 调度。
+`orangepi-5-plus-robot-uart6` 资源组。matrix job 的 GitHub concurrency group 按
+`run_id + matrix.id` 隔离，各 job 可以并行编译准备；单块 UART6 物理夹具的独占由
+板卡服务的 lease 保证。axbuild 构造板卡运行请求时，默认由板卡服务等待资源 30 分钟，
+超过等待时间返回 `wait_timeout`；交互式板卡连接仍使用 ostool 原有等待行为。
+等待时间计入 job timeout，等待中的 job 仍占用 runner。
+普通 CI 单独调度 AxVisor + StarryOS 单客户机，两个双客户机用例按同一入口依次运行，
+分别申请板卡会话。DualGuest job 的总超时为 90 分钟，为两次独立的资源等待、编译准备及板测
+保留时间。AxVisor + Linux 单客户机和原生 StarryOS 由 AxVisor Nightly 调度。
 
 单客户机在 `/home/orangepi/robot-ci/0.3.0/single` 执行
 `./run_single_pick_ci.sh --pick-park 28.0`，由当前系统直接访问 UART6（`/dev/ttyS6`）。
@@ -160,16 +165,10 @@ profile 只描述调度条件，实际任务还依赖工具链、模拟器、存
 
 | 环境或开关 | 执行器明确检查 | 仍需按任务核实 |
 | --- | --- | --- |
-| 自托管 | `rustc`、`cargo` 存在并输出版本 | 固定工具链、目标、系统 QEMU、链接器、磁盘与网络 |
 | `require_kvm=true` | `/dev/kvm` 可读写 | VMX/SVM、嵌套能力及具体 guest 启动条件 |
-| `container_preflight=qemu-user` | Git、工作目录及四架构用户态 QEMU | 系统模拟器和任务自身的其他依赖 |
-| `container_preflight=full` | 上述检查，加四架构 musl 编译器 | 任务需要的固件、rootfs、特殊模拟器和资产 |
-| `container_preflight=none` | 不执行容器预检步骤 | 由该任务的命令负责准备或校验 |
-| `requires_mkimage=true` | `mkimage` 与 `dtc` 存在，或在 Debian/Ubuntu 宿主安装 `u-boot-tools` 和 `device-tree-compiler` | 工具版本、uImage 在板卡侧的加载条件 |
+| 容器镜像行（`container_image != ''`） | `TGOSKITS_PREBUILT_CONTAINER=1` 及持久化工作区 `safe.directory`（静态工具由 `container/check-env.sh` 在构建镜像时校验） | 任务需要的固件、rootfs、特殊模拟器和资产 |
 
 自托管行禁止非空 `cache_key`。不能为了套用托管缓存策略而开启 `rust-cache`，也不能把容器或缺少 fork secrets 当作保护宿主机器的充分隔离措施。缓存、artifact 和凭据传递详见[矩阵执行](execution.md)。
-
-构建带 companion `.its` 的目标（如 `aka-00-sg2002` 的 RISC-V uImage）需要 `mkimage` 和 `dtc`，否则 Starry 构建在 FIT/uImage 打包阶段直接报错，而不会跳过打包。声明 `requires_mkimage=true` 的 check 由此预检负责这两个依赖：已提供工具的宿主直接复用，否则只在可确认的 Debian 或 Ubuntu 宿主上安装 `u-boot-tools` 和 `device-tree-compiler`，其他宿主在预检阶段明确失败。
 
 ### 3.2 调度上限
 

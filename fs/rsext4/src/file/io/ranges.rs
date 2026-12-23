@@ -21,17 +21,26 @@ pub struct ZeroRangeOptions {
 }
 
 impl ZeroRangeOptions {
+    /// Extends the visible file size when the zeroed range lies past it.
     pub const EXTEND_SIZE: Self = Self { keep_size: false };
+    /// Preserves the visible file size while zeroing the range.
     pub const KEEP_SIZE: Self = Self { keep_size: true };
 }
 
 /// One Linux-compatible allocation or mapping operation on a file range.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RangeOperation {
+    /// Reserves unwritten extents for the range.
     Allocate(PreallocationOptions),
+    /// Releases complete blocks inside the range without changing file size.
     PunchHole,
+    /// Zeroes the range using unwritten extents for complete blocks and
+    /// explicit zeroing for partial boundary blocks.
     Zero(ZeroRangeOptions),
+    /// Removes a cluster-aligned byte range and shifts following data left.
     Collapse,
+    /// Inserts zero-filled space at a cluster-aligned offset and shifts
+    /// following data right.
     Insert,
 }
 

@@ -56,6 +56,7 @@ pub fn handle_exception_sync(
     ctx: &mut TrapFrame,
     system: &mut GuestSystemRegisters,
     exit: &Exit,
+    scmi_smc: Option<u32>,
 ) -> ArmVcpuResult<ArmVmExit> {
     match exception_class(exit) {
         Some(ESR_EL2::EC::Value::TrappedWFIorWFE) => {
@@ -92,7 +93,7 @@ pub fn handle_exception_sync(
             let elr = ctx.exception_pc();
             let val = elr + exception_next_instruction_step(exit);
             ctx.set_exception_pc(val);
-            handle_smc64_exception(ctx)
+            handle_smc64_exception(ctx, scmi_smc)
         }
         _ => {
             panic!(
@@ -262,30 +263,29 @@ fn handle_psci_call(ctx: &TrapFrame) -> Option<ArmVcpuResult<ArmVmExit>> {
     }))
 }
 
-/// Handles SMC (Secure Monitor Call) exceptions.
-///
-/// This function will judge if the SMC call is a PSCI call, if so, it will handle it as a PSCI call.
-/// Otherwise, it will forward the SMC call to the ATF directly.
-fn handle_smc64_exception(ctx: &mut TrapFrame) -> ArmVcpuResult<ArmVmExit> {
+/// Virtualize PSCI lifecycle calls and expose only version queries and
+/// the assigned SCMI channel. Other services may return host addresses.
+fn handle_smc64_exception(ctx: &mut TrapFrame, scmi_smc: Option<u32>) -> ArmVcpuResult<ArmVmExit> {
     const PSCI_VERSION_32: u64 = 0x8400_0000;
-
-    // Is this a psci call?
-    // Keep virtual CPU lifecycle calls inside AxVisor, but expose the physical
-    // firmware's PSCI version to SMC guests. Linux uses that version to decide
-    // whether it may query the SMCCC version needed by SCMI.
-    if ctx.gpr[0] != PSCI_VERSION_32
+    const SMCCC_VERSION: u64 = 0x8000_0000;
+    let function = ctx.gpr[0];
+    if function != PSCI_VERSION_32
         && let Some(result) = handle_psci_call(ctx)
     {
         return result;
     }
 
-    // SCMI remains available for guest-owned peripheral clocks and regulators.
-    // CPU clock and OPP bindings are removed from the derived guest FDT, so a
-    // normal guest cpufreq driver has no host CPU control surface while device
-    // drivers can still use the shared firmware service they require.
-    // The args are from lower EL, so it is safe to call the ATF.
+    if !matches!(function, PSCI_VERSION_32 | SMCCC_VERSION)
+        && scmi_smc.map(u64::from) != Some(function)
+    {
+        ctx.gpr[0] = u64::MAX; // SMCCC_RET_NOT_SUPPORTED
+        return Ok(ArmVmExit::Nothing);
+    }
+    // SAFETY: these no-argument firmware queries and the static SCMI
+    // doorbell take no guest pointers. The doorbell ID comes from the
+    // host and its mailbox was matched to this VM during setup.
     (ctx.gpr[0], ctx.gpr[1], ctx.gpr[2], ctx.gpr[3]) =
-        unsafe { super::smc::smc_call(ctx.gpr[0], ctx.gpr[1], ctx.gpr[2], ctx.gpr[3]) };
+        unsafe { super::smc::smc_call(function, 0, 0, 0) };
     Ok(ArmVmExit::Nothing)
 }
 

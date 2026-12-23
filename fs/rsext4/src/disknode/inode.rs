@@ -9,48 +9,83 @@ use crate::error::{Ext4Error, Ext4Result};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Ext4Inode {
     // 0x00: core POSIX metadata and 32-bit time fields.
-    pub i_mode: u16,        // File type and permission bits.
-    pub i_uid: u16,         // Low 16 bits of the owner UID.
-    pub i_size_lo: u32,     // Low 32 bits of file size in bytes.
-    pub i_atime: u32,       // Access time in seconds.
-    pub i_ctime: u32,       // Status change time in seconds.
-    pub i_mtime: u32,       // Modification time in seconds.
-    pub i_dtime: u32,       // Deletion time in seconds.
-    pub i_gid: u16,         // Low 16 bits of the owner GID.
-    pub i_links_count: u16, // Hard-link count.
-    pub i_blocks_lo: u32,   // Low 32 bits of the block count.
-    pub i_flags: u32,       // ext4 inode flag bitset.
+    /// File type and permission bits, including set-ID and sticky bits.
+    pub i_mode: u16,
+    /// Low 16 bits of the owner UID.
+    pub i_uid: u16,
+    /// Low 32 bits of the file size in bytes.
+    pub i_size_lo: u32,
+    /// Access time, lower 32 bits of seconds since the Unix epoch.
+    pub i_atime: u32,
+    /// Inode status-change time, lower 32 bits of seconds since the epoch.
+    pub i_ctime: u32,
+    /// Modification time, lower 32 bits of seconds since the Unix epoch.
+    pub i_mtime: u32,
+    /// Deletion time in seconds since the epoch, or zero when not deleted.
+    pub i_dtime: u32,
+    /// Low 16 bits of the owner GID.
+    pub i_gid: u16,
+    /// Number of hard links referencing this inode.
+    pub i_links_count: u16,
+    /// Low 32 bits of the allocated block count, in 512-byte sectors unless
+    /// huge-file accounting is enabled.
+    pub i_blocks_lo: u32,
+    /// Bitset of `EXT4_*_FL` inode flags.
+    pub i_flags: u32,
 
     // 0x20: Linux-specific versioning state.
-    pub l_i_version: u32, // Linux inode version, used by NFS-style consumers.
+    /// Low 32 bits of the Linux inode version used by NFS-style consumers.
+    pub l_i_version: u32,
 
     // 0x24: 60-byte block map area, reused as an extent tree root when enabled.
-    pub i_block: [u32; 15], // Direct block words or embedded extent root.
+    /// Fifteen 32-bit words holding block pointers, an extent root, or device
+    /// numbers depending on the inode type and flags.
+    pub i_block: [u32; 15],
 
     // 0x64: size/version/xattr continuation fields.
-    pub i_generation: u32,  // Inode generation, commonly used by NFS.
-    pub i_file_acl_lo: u32, // Low 32 bits of the xattr block pointer.
-    pub i_size_high: u32,   // High 32 bits of file size or directory ACL.
-    pub i_obso_faddr: u32,  // Obsolete fragment address field.
+    /// Generation number used to detect reused inode numbers.
+    pub i_generation: u32,
+    /// Low 32 bits of the extended-attribute block pointer.
+    pub i_file_acl_lo: u32,
+    /// High 32 bits of the file size or a directory ACL block number.
+    pub i_size_high: u32,
+    /// Obsolete fragment-address field retained for on-disk compatibility.
+    pub i_obso_faddr: u32,
 
     // 0x74: Linux-specific high halves and checksum storage.
-    pub l_i_blocks_high: u16,   // High 16 bits of the block count.
-    pub l_i_file_acl_high: u16, // High 16 bits of the xattr block pointer.
-    pub l_i_uid_high: u16,      // High 16 bits of the owner UID.
-    pub l_i_gid_high: u16,      // High 16 bits of the owner GID.
-    pub l_i_checksum_lo: u16,   // Low 16 bits of the inode checksum.
-    pub l_i_reserved: u16,      // Reserved Linux field.
+    /// High 16 bits of the allocated block count, using the same accounting
+    /// units as `i_blocks_lo`.
+    pub l_i_blocks_high: u16,
+    /// High 16 bits of the extended-attribute block pointer.
+    pub l_i_file_acl_high: u16,
+    /// High 16 bits of the owner UID.
+    pub l_i_uid_high: u16,
+    /// High 16 bits of the owner GID.
+    pub l_i_gid_high: u16,
+    /// Low 16 bits of the inode checksum.
+    pub l_i_checksum_lo: u16,
+    /// Reserved Linux field that must remain zero.
+    pub l_i_reserved: u16,
 
     // 0x80: extra inode area present in large inodes.
-    pub i_extra_isize: u16, // Size of the extra inode payload beyond 128 bytes.
-    pub i_checksum_hi: u16, // High 16 bits of the inode checksum.
-    pub i_ctime_extra: u32, // ctime nanoseconds plus upper epoch bits.
-    pub i_mtime_extra: u32, // mtime nanoseconds plus upper epoch bits.
-    pub i_atime_extra: u32, // atime nanoseconds plus upper epoch bits.
-    pub i_crtime: u32,      // Creation time in seconds.
-    pub i_crtime_extra: u32, // crtime nanoseconds plus upper epoch bits.
-    pub i_version_hi: u32,  // High 32 bits of the inode version.
-    pub i_projid: u32,      // Project ID.
+    /// Number of bytes in the extra inode area beyond the legacy 128 bytes.
+    pub i_extra_isize: u16,
+    /// High 16 bits of the inode checksum.
+    pub i_checksum_hi: u16,
+    /// Extra ctime bits: two epoch bits and thirty nanosecond bits.
+    pub i_ctime_extra: u32,
+    /// Extra mtime bits: two epoch bits and thirty nanosecond bits.
+    pub i_mtime_extra: u32,
+    /// Extra atime bits: two epoch bits and thirty nanosecond bits.
+    pub i_atime_extra: u32,
+    /// Creation time, lower 32 bits of seconds since the Unix epoch.
+    pub i_crtime: u32,
+    /// Extra creation-time bits, using the same epoch/nanosecond layout as ctime.
+    pub i_crtime_extra: u32,
+    /// High 32 bits of the inode version.
+    pub i_version_hi: u32,
+    /// Project identifier used for project-quota accounting and inheritance.
+    pub i_projid: u32,
 }
 
 impl Ext4Inode {
@@ -247,11 +282,13 @@ impl Ext4Inode {
         (self.l_i_gid_high as u32) << 16 | self.i_gid as u32
     }
 
+    /// Stores `uid` in the split low and high 16-bit owner fields.
     pub fn set_uid(&mut self, uid: u32) {
         self.i_uid = (uid & 0xFFFF) as u16;
         self.l_i_uid_high = ((uid >> 16) & 0xFFFF) as u16;
     }
 
+    /// Stores `gid` in the split low and high 16-bit group fields.
     pub fn set_gid(&mut self, gid: u32) {
         self.i_gid = (gid & 0xFFFF) as u16;
         self.l_i_gid_high = ((gid >> 16) & 0xFFFF) as u16;
@@ -335,22 +372,31 @@ impl Ext4Inode {
         Ok(())
     }
 
+    /// Returns the permission, set-ID, and sticky bits without the file-type
+    /// mask.
     pub fn permissions(&self) -> u16 {
         self.i_mode & !Self::S_IFMT
     }
 
+    /// Replaces the non-file-type bits of `i_mode` with those from `mode`.
     pub fn set_mode_preserve_type(&mut self, mode: u16) {
         self.i_mode = (self.i_mode & Self::S_IFMT) | (mode & !Self::S_IFMT);
     }
 
+    /// Replaces the complete `i_mode` field, including its file-type bits.
     pub fn set_mode_full(&mut self, mode: u16) {
         self.i_mode = mode;
     }
 
+    /// Returns whether any owner, group, or other execute bit is set.
     pub fn is_executable(&self) -> bool {
         self.i_mode & (Self::S_IXUSR | Self::S_IXGRP | Self::S_IXOTH) != 0
     }
 
+    /// Clears set-ID bits after file content changes.
+    ///
+    /// The set-user-ID bit is always cleared; the set-group-ID bit is cleared
+    /// only when the inode has at least one execute bit set.
     pub fn clear_setid_bits_for_content_change(&mut self) {
         self.i_mode &= !Self::S_ISUID;
         if self.is_executable() {
@@ -358,6 +404,7 @@ impl Ext4Inode {
         }
     }
 
+    /// Clears both set-user-ID and set-group-ID bits after a UID or GID change.
     pub fn clear_setid_bits_for_chown(&mut self) {
         self.i_mode &= !(Self::S_ISUID | Self::S_ISGID);
     }
@@ -376,24 +423,38 @@ impl Ext4Inode {
     }
 
     // some metadata change support
+    /// Sets the raw modification-time seconds field without changing extra bits.
     pub fn set_mtime(&mut self, mtime: u32) {
         self.i_mtime = mtime;
     }
+    /// Sets the raw status-change-time seconds field without changing extra bits.
     pub fn set_ctime(&mut self, ctime: u32) {
         self.i_ctime = ctime;
     }
+    /// Sets the raw access-time seconds field without changing extra bits.
     pub fn set_atime(&mut self, atime: u32) {
         self.i_atime = atime;
     }
 
+    /// Returns the maximum extra-inode bytes available for `inode_size`.
+    ///
+    /// The result saturates at zero for inode sizes at or below 128 bytes.
     pub fn max_extra_isize(inode_size: u16) -> u16 {
         inode_size.saturating_sub(Self::GOOD_OLD_INODE_SIZE)
     }
 
+    /// Returns the minimum `i_extra_isize` needed to access through `field_end`.
+    ///
+    /// `field_end` is an absolute byte offset within the inode. The subtraction
+    /// saturates at zero for fields in the legacy 128-byte area.
     pub fn required_extra_isize(field_end: u16) -> u16 {
         field_end.saturating_sub(Self::GOOD_OLD_INODE_SIZE)
     }
 
+    /// Returns whether a field ending at `field_end` is present in this inode.
+    ///
+    /// The field must fit both within `inode_size` and within the initialized
+    /// extra area represented by `i_extra_isize`.
     pub fn field_fits(&self, inode_size: u16, field_end: u16) -> bool {
         field_end <= inode_size && field_end <= Self::GOOD_OLD_INODE_SIZE + self.i_extra_isize
     }
@@ -470,6 +531,8 @@ impl Ext4Inode {
         }
     }
 
+    /// Writes an access timestamp, using epoch and nanosecond bits when the
+    /// inode has room for `i_atime_extra`.
     pub fn set_atime_ts(&mut self, inode_size: u16, ts: Ext4Timestamp) {
         let fits_extra = self.field_fits(inode_size, Self::FIELD_END_I_ATIME_EXTRA);
         let (base, extra) = Self::encode_time(ts, fits_extra);
@@ -477,6 +540,8 @@ impl Ext4Inode {
         self.i_atime_extra = extra;
     }
 
+    /// Writes a modification timestamp, using epoch and nanosecond bits when
+    /// the inode has room for `i_mtime_extra`.
     pub fn set_mtime_ts(&mut self, inode_size: u16, ts: Ext4Timestamp) {
         let fits_extra = self.field_fits(inode_size, Self::FIELD_END_I_MTIME_EXTRA);
         let (base, extra) = Self::encode_time(ts, fits_extra);
@@ -484,6 +549,8 @@ impl Ext4Inode {
         self.i_mtime_extra = extra;
     }
 
+    /// Writes a status-change timestamp, using epoch and nanosecond bits when
+    /// the inode has room for `i_ctime_extra`.
     pub fn set_ctime_ts(&mut self, inode_size: u16, ts: Ext4Timestamp) {
         let fits_extra = self.field_fits(inode_size, Self::FIELD_END_I_CTIME_EXTRA);
         let (base, extra) = Self::encode_time(ts, fits_extra);
@@ -491,6 +558,10 @@ impl Ext4Inode {
         self.i_ctime_extra = extra;
     }
 
+    /// Writes a creation timestamp when the inode has a `crtime` field.
+    ///
+    /// If `inode_size` or `i_extra_isize` cannot hold `i_crtime`, both creation
+    /// time fields are cleared to zero.
     pub fn set_crtime_ts(&mut self, inode_size: u16, ts: Ext4Timestamp) {
         if !self.field_fits(inode_size, Self::FIELD_END_I_CRTIME) {
             self.i_crtime = 0;
@@ -503,6 +574,7 @@ impl Ext4Inode {
         self.i_crtime_extra = extra;
     }
 
+    /// Decodes the access timestamp, including extra bits when present.
     pub fn atime_ts(&self, inode_size: u16) -> Ext4Timestamp {
         self.get_raw_xtime(
             inode_size,
@@ -512,6 +584,7 @@ impl Ext4Inode {
         )
     }
 
+    /// Decodes the modification timestamp, including extra bits when present.
     pub fn mtime_ts(&self, inode_size: u16) -> Ext4Timestamp {
         self.get_raw_xtime(
             inode_size,
@@ -521,6 +594,7 @@ impl Ext4Inode {
         )
     }
 
+    /// Decodes the status-change timestamp, including extra bits when present.
     pub fn ctime_ts(&self, inode_size: u16) -> Ext4Timestamp {
         self.get_raw_xtime(
             inode_size,
@@ -530,6 +604,8 @@ impl Ext4Inode {
         )
     }
 
+    /// Decodes the creation timestamp, or returns `None` when `i_crtime` is not
+    /// available in the inode's initialized area.
     pub fn crtime_ts(&self, inode_size: u16) -> Option<Ext4Timestamp> {
         if !self.field_fits(inode_size, Self::FIELD_END_I_CRTIME) {
             return None;
@@ -544,6 +620,7 @@ impl Ext4Inode {
         )
     }
 
+    /// Creates a zeroed inode with the requested initialized extra-area size.
     pub fn empty_for_reuse(default_extra_isize: u16) -> Self {
         Self {
             i_extra_isize: default_extra_isize,

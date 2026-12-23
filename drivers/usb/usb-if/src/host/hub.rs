@@ -1,17 +1,24 @@
 /// 寄存器宽度
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegWidth {
+    /// Eight-bit register access.
     U8,
+    /// Sixteen-bit register access.
     U16,
+    /// Thirty-two-bit register access.
     U32,
+    /// Sixty-four-bit register access.
     U64,
 }
 
 /// 内存屏障类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryBarrierType {
+    /// Orders preceding loads before subsequent loads.
     Read,
+    /// Orders preceding stores before subsequent stores.
     Write,
+    /// Orders preceding loads and stores before subsequent memory accesses.
     Full,
 }
 
@@ -20,13 +27,21 @@ pub enum MemoryBarrierType {
 /// 参照 USB 2.0 规范表 11-15。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HubRequest {
+    /// Retrieves the hub class descriptor.
     GetHubDescriptor,
+    /// Reads the hub's local power and over-current status.
     GetHubStatus,
+    /// Sets a feature on the hub as a whole.
     SetHubFeature,
+    /// Clears a feature on the hub as a whole.
     ClearHubFeature,
+    /// Reads status and change bits for the port selected by `wIndex`.
     GetPortStatus,
+    /// Sets a feature on the selected downstream port.
     SetPortFeature,
+    /// Clears a feature on the selected downstream port.
     ClearPortFeature,
+    /// Retrieves a hub descriptor using the USB 3.x 16-bit tail layout.
     GetHubDescriptor16, // USB 3.0+
 }
 
@@ -35,37 +50,57 @@ pub enum HubRequest {
 /// 参照 USB 2.0 规范表 11-17。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortFeature {
+    /// Port connection status selector.
     Connection   = 0,
+    /// Port enable state selector.
     Enable       = 1,
+    /// Port suspend state selector.
     Suspend      = 2,
+    /// Port over-current state selector.
     OverCurrent  = 3,
+    /// Port reset control selector.
     Reset        = 4,
+    /// Port power control selector.
     Power        = 8,
+    /// Port low-speed signaling selector.
     LowSpeed     = 9,
+    /// Clears the port connection-change status bit.
     CConnection  = 16, // 清除连接变化
+    /// Clears the port enable-change status bit.
     CEnable      = 17, // 清除使能变化
+    /// Clears the port suspend-change status bit.
     CSuspend     = 18, // 清除挂起变化
+    /// Clears the port over-current-change status bit.
     COverCurrent = 19, // 清除过流变化
+    /// Clears the port reset-complete change bit.
     CReset       = 20, // 清除复位完成
 }
 
 const USB_MAXCHILDREN: usize = 8;
 const DEVICE_BITMAP_BYTES: usize = (USB_MAXCHILDREN + 1 + 7).div_ceil(8);
 
+/// Packed USB hub class descriptor with common fields followed by the speed-specific tail.
 #[derive(Clone, Copy)]
 #[allow(non_snake_case)]
 #[repr(C, packed)]
 pub struct HubDescriptor {
+    /// Total descriptor length in bytes (`bDescLength`).
     pub bDescLength: u8,
+    /// Descriptor type code, which is `0x29` for a hub descriptor (`bDescriptorType`).
     pub bDescriptorType: u8,
+    /// Number of downstream ports supported by the hub (`bNbrPorts`).
     pub bNbrPorts: u8,
     wHubCharacteristics: u16,
+    /// Delay from power-on to power-good, in units of 2 milliseconds.
     pub bPwrOn2PwrGood: u8,
+    /// Maximum current drawn by the hub controller, in milliamperes.
     pub bHubContrCurrent: u8,
+    /// Speed-dependent tail containing HS or SS port bitmaps.
     pub u: HubDescriptorVariant,
 }
 
 impl HubDescriptor {
+    /// Returns `wHubCharacteristics` decoded from the packed little-endian field.
     pub fn hub_characteristics(&self) -> u16 {
         u16::from_le(self.wHubCharacteristics)
     }
@@ -93,33 +128,50 @@ impl HubDescriptor {
     }
 }
 
+/// Speed-specific tail of a USB hub descriptor.
+///
+/// Only the member matching the hub's negotiated speed is valid. Callers must
+/// verify the descriptor length and hub speed before reading a field from this
+/// packed union.
 #[derive(Clone, Copy)]
 #[repr(C, packed)]
 pub union HubDescriptorVariant {
+    /// Tail fields defined for USB 2.0 high-speed and full-speed hubs.
     pub hs: HighSpeedHubDescriptorTail,
+    /// Tail fields defined for USB 3.x SuperSpeed hubs.
     pub ss: SuperSpeedHubDescriptorTail,
 }
 
+/// USB 2.0 hub descriptor tail containing per-port removable and power-control bitmaps.
 #[derive(Debug, Clone, Copy)]
 #[repr(C, packed)]
 pub struct HighSpeedHubDescriptorTail {
+    /// Per-port `DeviceRemovable` bitmap; bit 0 is reserved and bit N covers port N.
     pub device_removable: [u8; DEVICE_BITMAP_BYTES],
+    /// Per-port `PortPwrCtrlMask` bitmap used when power switching is not individual.
     pub port_pwr_ctrl_mask: [u8; DEVICE_BITMAP_BYTES],
 }
 
+/// USB 3.x SuperSpeed hub descriptor tail.
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Copy)]
 #[repr(C, packed)]
 pub struct SuperSpeedHubDescriptorTail {
+    /// Hub header decode latency in nanoseconds.
     pub bHubHdrDecLat: u8,
     wHubDelay: u16,
     device_removable: u16,
 }
 
 impl SuperSpeedHubDescriptorTail {
+    /// Returns the little-endian hub delay in nanoseconds (`wHubDelay`).
     pub fn hub_delay(&self) -> u16 {
         u16::from_le(self.wHubDelay)
     }
+
+    /// Returns the little-endian per-port `DeviceRemovable` bitmap.
+    ///
+    /// Bit 0 is reserved and bit N corresponds to downstream port N.
     pub fn device_removable(&self) -> u16 {
         u16::from_le(self.device_removable)
     }
@@ -240,12 +292,18 @@ pub struct PortStatusChange {
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Speed {
+    /// USB Low Speed (1.5 Mbit/s).
     Low            = 0,
+    /// USB Full Speed (12 Mbit/s).
     #[default]
     Full           = 1,
+    /// USB High Speed (480 Mbit/s).
     High           = 2,
+    /// Wireless USB link speed.
     Wireless       = 3,
+    /// USB 3.x SuperSpeed (5 Gbit/s).
     SuperSpeed     = 4,
+    /// USB 3.1 or later SuperSpeedPlus (10 Gbit/s and above).
     SuperSpeedPlus = 5,
 }
 

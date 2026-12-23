@@ -19,7 +19,7 @@
 # fails early when the script, the build config and the board test config
 # disagree about the number of VMs.
 #
-# The guest identity follows apps/arceos/virtio-net-peer/run.sh: the tag is the
+# The guest identity follows test-suit/axvisor/qemu/aarch64/virtio-net-peer-vcpus/guest-builds.toml: the tag is the
 # upper-case VM name, and the address is the first address of the chain plus the
 # VM index, so vm1..vm24 use 10.0.2.15 .. 10.0.2.38. Each peer connects to its
 # own address plus one, which is why the guests form a chain of sessions.
@@ -67,7 +67,7 @@ vm_count=24
 host_cpu_count=8
 vms_per_cpu=$(( vm_count / host_cpu_count ))
 # 24 x 128 MiB = 3 GiB of the 8 GiB board.
-guest_memory_region="[0x8000_0000, 0x0800_0000, 0x7, 0]"
+guest_memory_region="{ gpa = 0x8000_0000, size = 0x0800_0000 }"
 guest_memory_mib=128
 board_memory_mib=8192
 # Guest N owns 10.0.2.<first_local_octet + N - 1> and talks to its own address

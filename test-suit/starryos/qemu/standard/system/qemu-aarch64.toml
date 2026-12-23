@@ -47,7 +47,7 @@ config = "perf-aarch64.toml"
 
 [[grouped_qemu_profiles]]
 name = "root-growth"
-subcase_prefix = "bugfix-fstatvfs-directory"
+subcase_prefix = "fstatvfs-directory"
 config = "root-growth-aarch64.toml"
 
 [[grouped_qemu_profiles]]

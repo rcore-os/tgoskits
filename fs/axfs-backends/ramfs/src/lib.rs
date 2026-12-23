@@ -80,14 +80,32 @@ impl Borrow<str> for FileName {
 
 /// Bytes and range operations owned by one regular inode.
 pub trait FileStorage: Any + Send + Sync {
+    /// Returns the current byte length of the file.
     fn len(&self) -> u64;
+    /// Returns whether the current byte length is zero.
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// Reads up to `dst.len()` bytes starting at byte `offset`.
+    ///
+    /// Returns the number of bytes read. `file` identifies the open inode
+    /// context used by the storage implementation.
     fn read(&self, file: FileNode, dst: &mut [u8], offset: u64) -> VfsResult<usize>;
+    /// Writes up to `src.len()` bytes starting at byte `offset`.
+    ///
+    /// Returns the number of bytes written. Extending the file must update the
+    /// associated quota and may fail with [`VfsError::StorageFull`].
     fn write(&self, file: FileNode, src: &[u8], offset: u64) -> VfsResult<usize>;
+    /// Appends `src` at the current end of file.
+    ///
+    /// Returns the number of bytes written and the resulting file length.
     fn append(&self, file: FileNode, src: &[u8]) -> VfsResult<(usize, u64)>;
+    /// Truncates or extends the file to `len` bytes.
+    ///
+    /// The storage implementation must keep quota usage synchronized and may
+    /// fail with [`VfsError::StorageFull`] when growth exceeds the limit.
     fn resize(&self, file: FileNode, len: u64) -> VfsResult<()>;
+    /// Applies a storage or mapping operation to the byte range at `offset`.
     fn operate_range(
         &self,
         file: FileNode,
@@ -101,6 +119,11 @@ pub trait FileStorage: Any + Send + Sync {
 pub struct QuotaCharge(Weak<MemoryFs>);
 
 impl QuotaCharge {
+    /// Changes this inode's charged byte usage from `old_len` to `new_len`.
+    ///
+    /// Returns [`VfsError::StorageFull`] when growth would exceed the mounted
+    /// filesystem's byte limit, or [`VfsError::BadState`] after the filesystem
+    /// instance has been released.
     pub fn resize(&self, old_len: u64, new_len: u64) -> VfsResult<()> {
         self.0
             .upgrade()
@@ -114,9 +137,13 @@ pub type StorageFactory = fn(QuotaCharge, &mut TypeMap) -> Box<dyn FileStorage>;
 
 /// The supported RAM filesystem configurations.
 pub enum MemoryKind {
+    /// An in-memory filesystem with no byte or inode limits.
     Ramfs,
+    /// A tmpfs instance with optional byte and inode limits.
     Tmpfs {
+        /// Maximum total stored bytes; `None` disables the hard byte limit.
         bytes: Option<u64>,
+        /// Maximum number of inodes; `None` disables the inode limit.
         inodes: Option<NonZeroU64>,
     },
 }
@@ -125,6 +152,7 @@ pub enum MemoryKind {
 pub struct MemoryFs {
     domain: Arc<VfsDomain>,
     storage: StorageFactory,
+    wall_time: Option<fn() -> Duration>,
     self_ref: Weak<Self>,
     name: &'static str,
     fs_type: u32,
@@ -187,7 +215,7 @@ impl Drop for MemoryFs {
 }
 
 impl MemoryFs {
-    /// Creates a filesystem whose namespace uses the supplied domain.
+    /// Creates a filesystem without automatic inode timestamps.
     ///
     /// The storage factory and its storage must not re-enter VFS namespace
     /// operations on construction or retirement.
@@ -195,6 +223,19 @@ impl MemoryFs {
         domain: &Arc<VfsDomain>,
         kind: MemoryKind,
         storage: StorageFactory,
+    ) -> (Filesystem, Arc<Self>) {
+        Self::create_with_clock(domain, kind, storage, None)
+    }
+
+    /// Creates a filesystem with an optional wall clock for inode timestamps.
+    ///
+    /// The clock returns time since the Unix epoch and must not block or
+    /// re-enter the VFS. It may run while inode metadata is locked.
+    pub fn create_with_clock(
+        domain: &Arc<VfsDomain>,
+        kind: MemoryKind,
+        storage: StorageFactory,
+        wall_time: Option<fn() -> Duration>,
     ) -> (Filesystem, Arc<Self>) {
         let (name, fs_type, size_limit, inode_limit) = match kind {
             MemoryKind::Ramfs => ("ramfs", RAMFS_MAGIC, None, None),
@@ -204,6 +245,7 @@ impl MemoryFs {
             domain: domain.clone(),
             self_ref: this.clone(),
             storage,
+            wall_time,
             name,
             fs_type,
             size_limit,
@@ -232,6 +274,12 @@ impl MemoryFs {
 
     fn get(&self, ino: u64) -> Arc<Inode> {
         self.inodes.lock_irqsave()[ino as usize - 1].clone()
+    }
+
+    fn record_inode_change(&self, metadata: &mut Metadata) {
+        if let Some(clock) = self.wall_time {
+            metadata.ctime = clock();
+        }
     }
 
     fn reserve_inode(&self) -> VfsResult<()> {
@@ -377,8 +425,11 @@ impl FilesystemOps for MemoryFs {
 fn release_inode(fs: &MemoryFs, inode: &Arc<Inode>, nlink: u64) {
     let mut inodes = fs.inodes.lock_irqsave();
     let mut metadata = inode.metadata.lock_irqsave();
-    if nlink != 0 && metadata.node_type != NodeType::Directory && metadata.nlink > 1 {
-        fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
+    if nlink != 0 && metadata.node_type != NodeType::Directory {
+        if metadata.nlink > 1 {
+            fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
+        }
+        fs.record_inode_change(&mut metadata);
     }
     metadata.nlink -= nlink;
     if metadata.nlink == 0 && Arc::strong_count(inode) == 2 {
@@ -467,6 +518,7 @@ impl Inode {
             }
             _ => NodeContent::Special,
         };
+        let now = fs.wall_time.map_or(Duration::ZERO, |clock| clock());
         let mut inodes = fs.inodes.lock_irqsave();
         let entry = inodes.vacant_entry();
         let ino = entry.key() as u64 + 1;
@@ -485,9 +537,9 @@ impl Inode {
             block_size: 4096,
             blocks: 0,
             rdev: spec.device().unwrap_or_default(),
-            atime: Duration::default(),
-            mtime: Duration::default(),
-            ctime: Duration::default(),
+            atime: now,
+            mtime: now,
+            ctime: now,
         };
         let result = Arc::new(Self {
             fs: Arc::downgrade(fs),
@@ -617,6 +669,7 @@ impl InodeRef {
         }
         fs.reserve_inode()?;
         metadata.nlink += 1;
+        fs.record_inode_change(&mut metadata);
         Ok(Self {
             fs,
             ino: inode.ino,
@@ -775,6 +828,10 @@ impl NodeOps for MemoryNode {
         }
         if let Some(mtime) = update.mtime {
             metadata.mtime = mtime;
+        }
+        // Time-only updates may be implicit atime writeback after a read.
+        if update.mode.is_some() || update.owner.is_some() {
+            self.fs.record_inode_change(&mut metadata);
         }
         Ok(())
     }

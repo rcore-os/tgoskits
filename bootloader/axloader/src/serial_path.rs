@@ -1,3 +1,5 @@
+//! UEFI device-path matching for selecting the serial console.
+
 use alloc::vec::Vec;
 
 // UEFI 2.10, device path type/subtype assignments used for UART matching.

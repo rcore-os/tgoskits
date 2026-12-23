@@ -12,8 +12,19 @@ use crate::{
 
 static SYSTEM: OnceLock<System> = OnceLock::new();
 
+/// Callback invoked for a driver registered with the static probe backend.
+///
+/// The callback receives a synthetic [`PlatformDevice`] carrying the driver's
+/// registration name.
 pub type FnOnProbe = fn(plat_dev: PlatformDevice) -> Result<(), OnProbeError>;
 
+/// Initializes the static probe backend.
+///
+/// Initialization is idempotent; later calls keep the first initialized state.
+///
+/// # Errors
+///
+/// Returns [`DriverError`] if backend initialization fails.
 pub fn init() -> Result<(), DriverError> {
     SYSTEM.call_once(System::new);
     Ok(())

@@ -4,6 +4,7 @@ use std::vec::Vec;
 
 use fdt_edit::Fdt;
 
+use super::tree::{cpu_node_ids, cpu_nodes};
 use crate::{AxVmResult, ax_err_type};
 
 pub(crate) fn project_cpus(
@@ -22,31 +23,30 @@ pub(crate) fn project_cpus(
 
     // Project CPU execution identity only. Host DVFS, supplies, idle states
     // and cache providers are not guest resource assignments.
+    let selected = cpu_nodes(host_fdt)
+        .filter(|(_, address)| usize::try_from(*address).is_ok_and(|id| phys_cpu_ids.contains(&id)))
+        .map(|(id, _)| id)
+        .collect::<std::collections::BTreeSet<_>>();
     let mut source = super::tree::FdtTree::clone_filtered(host_fdt, |id, path, _| {
-        path == "/cpus"
-            || (path
-                .strip_prefix("/cpus/cpu@")
-                .is_some_and(|suffix| !suffix.contains('/'))
-                && super::create::need_cpu_node(phys_cpu_ids, host_fdt, id, path))
+        path == "/cpus" || selected.contains(&id)
     })?;
     let guest_cpu_execution_property =
         super::selected_guest_fdt_policy().guest_cpu_execution_property;
-    let paths = source.node_paths();
-    for (id, path) in paths {
-        if path == "/cpus" || path.starts_with("/cpus/cpu@") {
-            let node = source.inner_mut().node_mut(id).unwrap();
-            let removed = node
-                .properties()
-                .iter()
-                .filter(|property| !guest_cpu_execution_property(property.name()))
-                .map(|property| std::string::String::from(property.name()))
-                .collect::<Vec<_>>();
-            for name in removed {
-                node.remove_property(&name);
-            }
+    let mut nodes = cpu_node_ids(source.inner()).collect::<Vec<_>>();
+    nodes.extend(source.inner().get_by_path_id("/cpus"));
+    for id in nodes {
+        let node = source.inner_mut().node_mut(id).unwrap();
+        let removed = node
+            .properties()
+            .iter()
+            .filter(|property| !guest_cpu_execution_property(property.name()))
+            .map(|property| std::string::String::from(property.name()))
+            .collect::<Vec<_>>();
+        for name in removed {
+            node.remove_property(&name);
         }
     }
-    let source_cpus = cpu_nodes(source.inner());
+    let source_cpus = cpu_nodes(source.inner()).collect::<Vec<_>>();
     if let Some(cpus) = source.inner().get_by_path_id("/cpus") {
         for name in ["phandle", "linux,phandle"] {
             source
@@ -56,7 +56,7 @@ pub(crate) fn project_cpus(
                 .remove_property(name);
         }
     }
-    let guest_cpus = cpu_nodes(fdt);
+    let guest_cpus = cpu_nodes(fdt).collect::<Vec<_>>();
     let mut used = super::references::phandle_index(fdt)?
         .into_keys()
         .collect::<std::collections::BTreeSet<_>>();
@@ -115,20 +115,6 @@ pub(crate) fn project_cpus(
     super::create::prune_cpu_references(fdt, &mut tree)?;
 
     Ok(tree.finish())
-}
-
-fn cpu_nodes(fdt: &Fdt) -> Vec<(fdt_edit::NodeId, u64)> {
-    fdt.iter_node_ids()
-        .filter_map(|id| {
-            let path = fdt.path_of(id);
-            let suffix = path.strip_prefix("/cpus/cpu@")?;
-            if suffix.contains('/') {
-                return None;
-            }
-            let address = fdt.view_typed(id)?.regs().first()?.address;
-            Some((id, address))
-        })
-        .collect()
 }
 
 #[cfg(test)]

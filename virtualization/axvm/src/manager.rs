@@ -145,10 +145,10 @@ use crate::{
     ThreadHandle, VmKey, VmOperation, VmStatus,
     boot::{BootImageProvider, PreparedGuestBoot},
     config::{
-        AddressSpacePolicy, AxVMConfig, HostAddressAssignment, HostDeviceAssignment,
+        AxVMConfig, GuestProfile, HostAddressAssignment, HostDeviceAssignment,
         PassthroughInterrupt, VMImageConfig,
     },
-    guest_memory::{GuestMemoryPort, MemoryRevision, MemoryUpdate},
+    guest_memory::{GuestMemoryPort, MemoryRevision, OwnedRamUpdate},
     host::{
         HostPlatform, default_host,
         task::{SchedulePolicy, SwitchReason, ThreadExtension, ThreadExtensionOps, ThreadId},
@@ -156,7 +156,7 @@ use crate::{
     identity::VcpuInstance,
     operation::OperationCompletion,
     runtime::{
-        hvc::GuestRequest,
+        hvc::{GuestReply, GuestRequest},
         vcpus::{VcpuEvent, VcpuProgress},
     },
     services::{RunServices, VcpuInterruptPort},
@@ -195,8 +195,8 @@ pub struct VmConfigSnapshot {
     pub ap_entry: GuestPhysAddr,
     /// Guest image load configuration.
     pub image: VMImageConfig,
-    /// Guest physical address-space population policy.
-    pub address_space_policy: AddressSpacePolicy,
+    /// Default machine and device selection for the guest.
+    pub guest_profile: GuestProfile,
     /// Requested base policy applied to each vCPU host task, including CPU_ON and reset.
     pub vcpu_schedule_policy: crate::SchedulePolicy,
     /// Per-vCPU physical-placement tuples `(vcpu_id, affinity_mask, phys_id)`.
@@ -232,6 +232,8 @@ pub struct VmSnapshot {
     pub last_failure: Option<AxVmError>,
     /// Reason recorded by the owner for the most recent stop.
     pub last_stop_reason: Option<StopReason>,
+    /// Retirement result of the last run, if teardown reached that boundary.
+    pub run_retirement: Option<crate::RunRetirement>,
     /// CPU observation.
     pub cpu: CpuObservation,
     /// Memory observation.
@@ -444,6 +446,22 @@ impl VmHandle {
         Ok(self.bound_services(expected_run)?.memory())
     }
 
+    /// Returns the run's live RAM port and the revision it currently serves.
+    ///
+    /// The port is cloned out of the run's installed services, so the returned
+    /// value keeps that run's backing alive without holding any publication or
+    /// services mutex. The revision is the one the same cloned port serves, so a
+    /// caller can bind a follow-up update to what it just read.
+    #[cfg(feature = "ram-aperture-test")]
+    pub fn guest_memory_revision(
+        &self,
+        expected_run: RunId,
+    ) -> AxVmResult<(GuestMemoryPort, MemoryRevision)> {
+        let port = self.bound_services(expected_run)?.memory();
+        let revision = port.revision();
+        Ok((port, revision))
+    }
+
     /// Binds a virtual edge source without publishing a mutable vCPU backend.
     pub fn interrupt_port(
         &self,
@@ -466,21 +484,17 @@ impl VmHandle {
         }
     }
 
-    /// Applies one guest-memory translation update to an exact run.
+    /// Applies one sealed owned-RAM request to the run revision it replays from.
     ///
-    /// The owner validates that the current run matches `expected_run`; a stale
-    /// request is rejected by the owner, not by the dispatch path.
-    pub fn update_memory(
+    /// The request is consumed by this call, so it can neither be replayed
+    /// against another VM nor re-submitted after a rejection.
+    pub fn update_owned_ram(
         &self,
-        expected_run: RunId,
-        update: MemoryUpdate,
+        update: OwnedRamUpdate,
     ) -> AxVmResult<VmOperation<MemoryRevision>> {
         let (operation, completion) = self.shared.new_operation()?;
-        self.shared.dispatch_command(Command::UpdateMemory {
-            expected_run,
-            update,
-            completion,
-        })?;
+        self.shared
+            .dispatch_command(Command::UpdateOwnedRam { update, completion })?;
         Ok(operation)
     }
 
@@ -597,7 +611,8 @@ impl VmManager {
     /// # Errors
     ///
     /// Returns an error when the host lacks hardware virtualization support or
-    /// host virtualization cannot be enabled on every CPU.
+    /// virtualization discovery fails or fails to complete. Secondary CPUs
+    /// without virtualization support remain excluded from vCPU placement.
     pub fn new() -> AxVmResult<Self> {
         let host = default_host();
         if !host.has_hardware_support() {
@@ -870,8 +885,8 @@ pub(crate) enum ControlMessage {
         instance: VcpuInstance,
         /// The owned guest request to service.
         request: GuestRequest,
-        /// Completes with the reply value.
-        completion: OperationCompletion<usize>,
+        /// Completes with the effect this request produces.
+        completion: OperationCompletion<GuestReply>,
     },
 }
 
@@ -892,16 +907,14 @@ pub(crate) enum Command {
     /// A guest reset remains valid only for the run that requested it.
     GuestReset {
         run: RunId,
-        completion: OperationCompletion<usize>,
+        completion: OperationCompletion<GuestReply>,
     },
     /// Destroy the instance and unregister it.
     Destroy(OperationCompletion<()>),
-    /// Apply one guest-memory translation update to an exact run.
-    UpdateMemory {
-        /// The run the update is expected to observe.
-        expected_run: RunId,
-        /// The prepared mapping update.
-        update: MemoryUpdate,
+    /// Apply one sealed owned-RAM request to the run revision it replays from.
+    UpdateOwnedRam {
+        /// The move-only request, bound to the revision it was minted for.
+        update: OwnedRamUpdate,
         /// Completes with the newly published revision.
         completion: OperationCompletion<MemoryRevision>,
     },
@@ -918,7 +931,7 @@ impl Command {
             Command::Reset(completion) => completion.id(),
             Command::GuestReset { completion, .. } => completion.id(),
             Command::Destroy(completion) => completion.id(),
-            Command::UpdateMemory { completion, .. } => completion.id(),
+            Command::UpdateOwnedRam { completion, .. } => completion.id(),
         }
     }
 
@@ -935,7 +948,7 @@ impl Command {
             Command::Reset(completion) => completion.reject(error),
             Command::GuestReset { completion, .. } => completion.reject(error),
             Command::Destroy(completion) => completion.reject(error),
-            Command::UpdateMemory { completion, .. } => completion.reject(error),
+            Command::UpdateOwnedRam { completion, .. } => completion.reject(error),
         }
     }
 }
@@ -1240,8 +1253,8 @@ impl ControlShared {
         &self,
         instance: VcpuInstance,
         request: GuestRequest,
-    ) -> AxVmResult<VmOperation<usize>> {
-        let (operation, completion) = self.new_operation::<usize>()?;
+    ) -> AxVmResult<VmOperation<GuestReply>> {
+        let (operation, completion) = self.new_operation::<GuestReply>()?;
         let mut mailbox = self.mailbox.lock_unpoisoned();
         if mailbox.closed {
             drop(mailbox);
@@ -1534,6 +1547,7 @@ mod tests {
             current_operation: None,
             last_failure: None,
             last_stop_reason: None,
+            run_retirement: None,
             cpu: CpuObservation {
                 vcpu_num: 0,
                 running_vcpu_count: 0,
@@ -1549,7 +1563,7 @@ mod tests {
                 bsp_entry: GuestPhysAddr::from(0),
                 ap_entry: GuestPhysAddr::from(0),
                 image: VMImageConfig::default(),
-                address_space_policy: AddressSpacePolicy::default(),
+                guest_profile: GuestProfile::default(),
                 vcpu_schedule_policy: crate::SchedulePolicy::default(),
                 vcpu_affinities: vec![],
                 passthrough_devices: vec![],

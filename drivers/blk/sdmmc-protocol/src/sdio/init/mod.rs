@@ -153,6 +153,10 @@ pub struct SdMmcInitScratch {
 }
 
 impl SdMmcInitScratch {
+    /// Allocates 512-byte EXT_CSD and 64-byte switch-status DMA scratch buffers.
+    ///
+    /// Both buffers are zeroed, four-byte aligned, and mapped from device to
+    /// CPU. Returns a DMA mapping or layout error if allocation fails.
     pub fn new(device: &DeviceDma) -> Result<Self, Error> {
         Ok(Self {
             ext_csd: CpuDmaBuffer::new_zero(
@@ -175,8 +179,12 @@ impl SdMmcInitScratch {
 
 fn map_init_dma_error(error: DmaError) -> Error {
     match error {
-        DmaError::AlignMismatch { .. } | DmaError::BoundaryCross { .. } => Error::Misaligned,
-        DmaError::ZeroSizedBuffer | DmaError::LayoutError(_) => Error::InvalidArgument,
+        DmaError::AlignMismatch { .. }
+        | DmaError::DirectAlignUnsupported { .. }
+        | DmaError::BoundaryCross { .. } => Error::Misaligned,
+        DmaError::ZeroSizedBuffer
+        | DmaError::LayoutError(_)
+        | DmaError::DirectLengthTooLarge { .. } => Error::InvalidArgument,
         DmaError::NoMemory
         | DmaError::NoIova
         | DmaError::MappingFailed
@@ -185,6 +193,11 @@ fn map_init_dma_error(error: DmaError) -> Error {
         | DmaError::CoherentReleaseFailed
         | DmaError::DmaMaskNotMatch { .. }
         | DmaError::SegmentTooLarge { .. }
+        | DmaError::NoDirectWindows
+        | DmaError::DirectPhysWindowOverflow { .. }
+        | DmaError::DirectDmaWindowOverflow { .. }
+        | DmaError::DirectWindowOverlap { .. }
+        | DmaError::DirectWindowNotCovered { .. }
         | DmaError::NullPointer => Error::BusError(ErrorContext::new(Phase::Init)),
     }
 }
