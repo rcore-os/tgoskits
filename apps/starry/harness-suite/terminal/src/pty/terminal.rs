@@ -120,6 +120,14 @@ impl QueryResponder {
         self.answered_kinds_mask |= matched.kinds_mask;
     }
 
+    /// Simulates successful delivery of generated replies for unit tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let (replies, matched) = self.scan(chunk);
+        self.record_answered(matched);
+        replies
+    }
+
     pub fn summary(&self) -> QuerySummary {
         QuerySummary {
             answered: self.queries_answered,
@@ -316,14 +324,6 @@ pub fn has_exact_rule_width(text: &str, cols: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    impl QueryResponder {
-        pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
-            let (replies, matched) = self.scan(chunk);
-            self.record_answered(matched);
-            replies
-        }
-    }
 
     #[test]
     fn query_responder_handles_split_escape_sequences() {

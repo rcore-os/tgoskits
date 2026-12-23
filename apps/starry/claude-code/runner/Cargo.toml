@@ -6,3 +6,7 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+starry-harness-terminal = { path = "../../harness-suite/terminal" }
+
+[dev-dependencies]
+starry-harness-terminal = { path = "../../harness-suite/terminal", features = ["test-support"] }
