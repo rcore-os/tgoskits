@@ -379,11 +379,18 @@ fn create_runtime_context_parts(
     let stack = unsafe { &*ptr::with_exposed_provenance::<RuntimeStack>(stack_handle.into_raw()) };
     let tls_pointer = runtime_tls_pointer(tls_handle);
     let mut context = ax_hal::context::TaskContext::new();
-    context.init(
-        entry as usize,
-        ax_memory_addr::VirtAddr::from(stack.usable_top),
-        ax_hal::context::KernelTlsBase::new(tls_pointer),
-    );
+    // SAFETY: the unpublished task exclusively owns this stack until context
+    // teardown. Heap stacks reserve the initial frame and align both ends to
+    // 16 bytes. Virtual stacks have at least one writable, page-aligned page
+    // above any guard, including when reused from the cache. The runtime
+    // relies on the requested stack size to cover entry and its callees.
+    unsafe {
+        context.init(
+            entry as usize,
+            ax_memory_addr::VirtAddr::from(stack.usable_top),
+            ax_hal::context::KernelTlsBase::new(tls_pointer),
+        );
+    }
     match RuntimeContext::allocate(context, stack_handle, InitialPreemptionState::Enabled) {
         Ok(context) => RuntimeHandleResult::success(context.expose_provenance()),
         Err(status) => RuntimeHandleResult::failure(status),
