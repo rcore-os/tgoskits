@@ -126,6 +126,18 @@ cases = [
     "component-bench/call-build.toml",
 ]
 
+[[check]]
+id = "arceos-performance-runtime-memory-aarch64"
+group = "ArceOS"
+name = "AArch64 QEMU · ArceOS vs Linux runtime memory"
+timeout_minutes = 90
+command = "bash benchmarks/arceos/runtime-memory/benchmark.sh"
+
+[[check.suite]]
+kind = "arceos-benchmark-qemu"
+arch = "aarch64"
+cases = ["runtime-memory"]
+
 # ---------------------------------------------------------------------------
 # Starry Apps performance checks (group = "Starry Apps")
 # ---------------------------------------------------------------------------

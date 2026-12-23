@@ -233,6 +233,41 @@ test('inconsistent units and simulated loads cannot seed an RR baseline', () => 
   assert.equal(compareSeries(load, 3).status, 'new');
 });
 
+test('memory charts compare PSS and its reduction in opposite directions', () => {
+  const [source] = normalizeHistory({
+    arceos: [
+      {
+        date: '2026-10-26',
+        metrics: [
+          {name: 'runtime-memory/pss/linux', unit: 'MiB', value: 100},
+          {name: 'runtime-memory/pss/arceos', unit: 'MiB', value: 80},
+          {name: 'runtime-memory/reduction', unit: '%', value: 20},
+        ],
+      },
+      {
+        date: '2026-10-27',
+        metrics: [
+          {name: 'runtime-memory/pss/linux', unit: 'MiB', value: 120},
+          {name: 'runtime-memory/pss/arceos', unit: 'MiB', value: 72},
+          {name: 'runtime-memory/reduction', unit: '%', value: 40},
+        ],
+      },
+    ],
+  });
+  assert.equal(source.title, 'ArceOS');
+  const [memory] = source.cases;
+  assert.deepEqual(memory.groups.map(({title, unit}) => [title, unit]), [
+    ['稳态 PSS · Linux', 'MiB'],
+    ['稳态 PSS · ArceOS', 'MiB'],
+    ['ArceOS 相对 Linux 的 PSS 降幅', '%'],
+  ]);
+  const comparisons = source.series.map((series) => compareSeries(series, 1));
+  assert.deepEqual(comparisons.map(({current, status}) => [current, status]), [
+    [120, 'regressed'],
+    [72, 'improved'],
+    [40, 'improved'],
+  ]);
+});
 
 test('same-day baselines and the default build follow numeric run order, not revision order', () => {
   const date = '2026-10-27';

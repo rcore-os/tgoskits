@@ -31,6 +31,7 @@ export const CATEGORIES = {
   virtualization: '虚拟化',
   scheduling: '调度与延迟',
   cpu: 'CPU',
+  memory: '内存',
   storage: '文件系统与块设备',
   network: '网络',
   media: '多媒体与 AI',
@@ -201,6 +202,16 @@ export const CASES = {
     // is fixed, so the case is hidden instead of shown with stale numbers.
     disabled: true,
   },
+  'runtime-memory': {
+    title: '运行时内存占用',
+    origin: 'custom',
+    description:
+      '在相同工作负载下，比较 Linux 和 ArceOS 对应的 QEMU 宿主进程稳态 PSS，以及 ArceOS 相对 Linux 的 PSS 降幅。',
+    category: 'memory',
+    suite: {kind: 'arceos-benchmark-qemu', arch: 'aarch64', cases: ['runtime-memory']},
+    source: 'benchmarks/arceos/runtime-memory',
+    groups: {pss: '稳态 PSS', '': 'ArceOS 相对 Linux 的 PSS 降幅'},
+  },
 };
 
 /**
@@ -247,9 +258,10 @@ const HIGHER_IS_BETTER = new Set([
   'frames/s',
   'inferences/s',
   'x1000',
+  '%',
 ]);
 
-const LOWER_IS_BETTER = new Set(['ns', 'us', 'μs', 'ms', 's', 'cycles']);
+const LOWER_IS_BETTER = new Set(['ns', 'us', 'μs', 'ms', 's', 'cycles', 'MiB']);
 
 /**
  * Units the page shows instead of the published one, with the factor that
@@ -413,6 +425,9 @@ const SERIES_LABELS = {
   ax_cpumask_dynamic_load_median_us: 'ax-cpumask · ELF 装载',
   ax_cpumask_dynamic_init_median_us: 'ax-cpumask · 初始化与验证',
   ax_cpumask_dynamic_load_to_ready_median_us: 'ax-cpumask · 加载至就绪',
+  linux: 'Linux',
+  arceos: 'ArceOS',
+  reduction: 'PSS 降幅',
   blocks_per_second: '整数运算吞吐',
   write_mib_s: '写入',
   read_mib_s: '读取',
@@ -556,9 +571,9 @@ function detailLabels(segment) {
  */
 export function groupTitleParts(caseId, subPath) {
   const definition = definitionOf(caseId);
-  if (!subPath) return {title: caseTitle(caseId), details: []};
   const direct = definition?.groups?.[subPath];
   if (direct) return {title: direct, details: []};
+  if (!subPath) return {title: caseTitle(caseId), details: []};
   const parts = definition?.groupParts;
   const names = [];
   const details = [];

@@ -74,7 +74,7 @@ BENCHMARK_GROUPS = {
 # CI matrix from treating every `axvisor.toml` check as nightly coverage.
 AXVISOR_NIGHTLY_MANIFEST = CHECKS_ROOT / "axvisor-nightly.toml"
 BENCHMARK_MANIFEST_NAME = "benchmarks.toml"
-# The main plan must resolve `benchmarks/{axvisor,starry}` and AxVisor nightly
+# The main plan must resolve `benchmarks/**` and AxVisor nightly
 # changes to the checks that own those suite paths. Their `benchmark`/`nightly`
 # phases and automatic nightly-only semantics keep them out of the default
 # static/test matrices, so including the manifests only adds suite routing.
@@ -221,9 +221,7 @@ def load_catalog(
                 raise PlanError(f"duplicate check id '{check_id}' at {location}")
             seen_ids.add(check_id)
             check["phase"] = phase
-            # A check may override the manifest-level group. This lets one
-            # `benchmarks.toml` hold the AxVisor and Starry Apps performance
-            # checks while each workflow plan selects only its own group.
+            # A shared manifest can route checks to different matrix groups.
             check["group"] = check.get("group", group)
             check["source"] = str(manifest.relative_to(WORKSPACE_ROOT))
             if is_benchmark_manifest:
@@ -422,12 +420,7 @@ def build_benchmarks_plan(context: PlanContext) -> dict[str, Any]:
     starry_board_rows = [
         row for row in starry_rows if "board" in row["runs_on"]
     ]
-    if (
-        not arceos_rows
-        or not axvisor_rows
-        or not starry_qemu_rows
-        or not starry_board_rows
-    ):
+    if not all((arceos_rows, axvisor_rows, starry_qemu_rows, starry_board_rows)):
         raise PlanError(
             "Benchmarks must resolve to non-empty ArceOS, AxVisor, Starry QEMU "
             "and Starry board matrices"
