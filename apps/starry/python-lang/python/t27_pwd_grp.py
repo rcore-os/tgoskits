@@ -44,8 +44,12 @@ def check_pwd_records():
     ok(by_name.pw_uid == me.pw_uid,
        "getpwnam(getpwuid(x).name) roundtrips")
 
+    # Pick a uid that provably does not exist in this environment's account
+    # table instead of hardcoding a magic number that may collide.
+    used = {u.pw_uid for u in pwd.getpwall()}
+    unknown = (max(used) + 1000) if used else 65534
     try:
-        pwd.getpwuid(65534 - 1 + 2)  # a very unlikely uid
+        pwd.getpwuid(unknown)
         ok(False, "unknown uid raises KeyError")
     except KeyError:
         ok(True, "unknown uid raises KeyError")

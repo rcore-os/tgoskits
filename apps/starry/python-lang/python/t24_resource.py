@@ -9,6 +9,7 @@ on the Linux host and inside StarryOS.
 Exit code: 0 iff every check passed.
 """
 
+import errno
 import os
 import resource
 import sys
@@ -50,39 +51,50 @@ def check_setrlimit_roundtrip():
         print("  FAIL getrlimit unavailable here (%s) (capability missing)" % e)
         FAILS.append("getrlimit unavailable here (%s) (capability missing)" % e)
         return
-    if soft <= 16 or hard <= 16:
-        print("  FAIL NOFILE limits too tight to lower safely (capability missing)")
-        FAILS.append("NOFILE limits too tight to lower safely (capability missing)")
+    # RLIM_INFINITY may surface as -1; never treat it as a tiny finite
+    # bound when deciding whether the probe can run.
+    if hard != resource.RLIM_INFINITY and hard < 24:
+        print("  FAIL NOFILE hard limit too tight to probe safely (capability missing)")
+        FAILS.append("NOFILE hard limit too tight to probe safely (capability missing)")
         return
-    target = max(16, soft - 16)
+    if soft < 24:
+        print("  FAIL NOFILE soft limit too tight to probe safely (capability missing)")
+        FAILS.append("NOFILE soft limit too tight to probe safely (capability missing)")
+        return
+    # Bounded small limit: at most32, and never above the current soft.
+    target = 32 if soft > 32 else soft // 2
+    kept = []
     try:
         resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
         new_soft, new_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         ok(new_soft == target and new_hard == hard,
            "setrlimit lowered only the soft limit")
-        # Prove the lowered limit is live: opening many fds must stop at it.
-        kept = []
+        # Open until the kernel refuses: EMFILE with soft == target is the
+        # only accepted evidence that the lowered limit is actually live.
+        emfile = False
         try:
             while True:
                 kept.append(os.open("/dev/null", os.O_RDONLY))
-                if len(kept) > (target + 64):
-                    break
-        except OSError:
-            pass
-        ok(len(kept) <= target + 64,
-           "kernel enforces the lowered NOFILE limit")
-        for fd in kept:
-            os.close(fd)
-        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
-        ok(resource.getrlimit(resource.RLIMIT_NOFILE)[0] == soft,
-           "soft limit restored to the original value")
+        except OSError as exc:
+            emfile = exc.errno == errno.EMFILE
+        ok(emfile, "opening past the lowered limit fails with EMFILE")
+        ok(0 < len(kept) <= target,
+           "fd count stays within the bounded lowered limit")
     except OSError as e:
         print("  FAIL setrlimit rejected here (%s) (capability missing)" % e)
         FAILS.append("setrlimit rejected here (%s) (capability missing)" % e)
+    finally:
+        for fd in kept:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
         except OSError:
             pass
+        ok(resource.getrlimit(resource.RLIMIT_NOFILE)[0] == soft,
+           "soft limit restored to the original value")
 
 
 def check_getrusage():
