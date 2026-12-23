@@ -205,8 +205,9 @@ pub fn sys_shmctl(
         };
         let ptr = buf.as_ptr() as *mut ShmInfo;
         ptr.vm_write(current, info)?;
-        let max_idx = used_ids.saturating_sub(1) as isize;
-        return Ok(max_idx);
+        // shmctl_shm_info returns zero when there is no highest index.
+        // The ABI's signed used_ids would otherwise turn zero into -1.
+        return Ok((used_ids - 1).max(0) as isize);
     }
 
     // SHM_STAT: return the shmid_ds for the shmid at the given index,
