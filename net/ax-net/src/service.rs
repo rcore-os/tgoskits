@@ -332,7 +332,9 @@ impl NetControl {
                     interface.id == id && interface.flags.contains(InterfaceFlags::UP)
                 })
         });
-        let on_link = route.as_ref().is_none_or(|route| route.next_hop == IpAddress::Ipv4(destination));
+        let on_link = route
+            .as_ref()
+            .is_none_or(|route| route.next_hop == IpAddress::Ipv4(destination));
         let (source, output) = if let Some(route) = route
             && let IpAddress::Ipv4(preferred) = route.source
         {
@@ -356,7 +358,10 @@ impl NetControl {
         {
             return Err(NetError::InvalidInput);
         }
-        let egress = state.interfaces.iter().find(|interface| interface.id == output);
+        let egress = state
+            .interfaces
+            .iter()
+            .find(|interface| interface.id == output);
         if !broadcast && Self::ipv4_is_broadcast(destination, on_link, egress) {
             return Err(NetError::PermissionDenied);
         }
@@ -369,13 +374,19 @@ impl NetControl {
             return false;
         };
         let state = self.state.read();
-        let egress = state.interfaces.iter().find(|interface| interface.id == route.interface_id);
+        let egress = state
+            .interfaces
+            .iter()
+            .find(|interface| interface.id == route.interface_id);
         Self::ipv4_is_broadcast(*address, route.next_hop == *destination, egress)
     }
 
     fn ipv4_is_broadcast(address: Ipv4Addr, on_link: bool, egress: Option<&NetInterface>) -> bool {
-        address.is_broadcast() || (on_link && egress.and_then(|interface| interface.ipv4)
-            .is_some_and(|ipv4| ipv4.broadcast() == Some(address)))
+        address.is_broadcast()
+            || (on_link
+                && egress
+                    .and_then(|interface| interface.ipv4)
+                    .is_some_and(|ipv4| ipv4.broadcast() == Some(address)))
     }
 
     fn commit_interface_update(

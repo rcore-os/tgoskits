@@ -44,7 +44,7 @@ static void *private_thread_files(void *argument)
 
 int test_kcmp(void)
 {
-    puts("kcmp: open description identity in the caller's thread group");
+    TEST_START("kcmp: open description identity in the caller's thread group");
     char path[] = "/tmp/kcmp-files-XXXXXX";
     int file = mkstemp(path);
     CHECK(file >= 0, "create comparison file");

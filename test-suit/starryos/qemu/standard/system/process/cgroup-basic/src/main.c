@@ -2,7 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
-#include "../../../../../../common/include/test_framework.h"
+#include "test_framework.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -491,6 +491,46 @@ static int write_control(const char *procs, const char *value)
     return n == (ssize_t)len ? 0 : -1;
 }
 
+/* Observe the final path both before and after removing its ancestry.
+ * WNOWAIT keeps the procfs entry live without relying on a time delay. */
+static void test_zombie_membership(const char *name)
+{
+    if (expect_mkdir_ok(GROUP("/zombie"), "create zombie parent") != 0)
+        return;
+    if (expect_mkdir_ok(GROUP("/zombie/subgroup"), "create final cgroup") != 0) {
+        remove_owned_group(GROUP("/zombie"));
+        return;
+    }
+
+    pid_t child = fork();
+    if (child == 0)
+        _exit(write_control(GROUP("/zombie/subgroup/cgroup.procs"), "0") == 0 ? 0 : 1);
+
+    siginfo_t info = {0};
+    int exited = child > 0 && waitid(P_PID, child, &info, WEXITED | WNOWAIT) == 0 &&
+                 info.si_pid == child && info.si_code == CLD_EXITED && info.si_status == 0;
+    CHECK(exited, "wait for cgroup member to exit without reaping");
+    char path[64], expected[512], actual[512];
+    snprintf(path, sizeof(path), "/proc/%d/cgroup", child);
+    if (exited) {
+        snprintf(expected, sizeof(expected), "0::/%s/zombie/subgroup\n", name);
+        CHECK(read_text_file(path, actual, sizeof(actual)) > 0 && !strcmp(expected, actual),
+              "procfs retains the final cgroup of an unreaped child");
+        expect_empty_file(GROUP("/zombie/subgroup/cgroup.procs"), "exited member left the group");
+    }
+    remove_owned_group(GROUP("/zombie/subgroup"));
+    remove_owned_group(GROUP("/zombie"));
+    if (exited) {
+        snprintf(expected, sizeof(expected), "0::/%s/zombie/subgroup (deleted)\n", name);
+        CHECK(read_text_file(path, actual, sizeof(actual)) > 0 && !strcmp(expected, actual),
+              "removed cgroup ancestry remains visible until the zombie is reaped");
+    }
+    if (child > 0) {
+        CHECK_CLEANUP(waitpid(child, NULL, 0) == child, "reap cgroup member");
+        CHECK(access(path, F_OK) == -1 && errno == ENOENT, "reaping retires the procfs entry");
+    }
+}
+
 static void test_delegation(void)
 {
     const char *group = "delegated";
@@ -768,6 +808,7 @@ int main(void)
     CHECK_CLEANUP(access(GROUP("/a"), F_OK) == -1 && errno == ENOENT,
                   "read back that the removed child cgroup is missing");
 
+    test_zombie_membership(name);
     test_delegation();
     into = expect_mkdir_ok(GROUP("/into"), "mkdir clone3 target cgroup succeeds") == 0;
     if (!into)

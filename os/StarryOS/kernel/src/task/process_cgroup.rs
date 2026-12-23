@@ -42,14 +42,18 @@ impl ProcessCgroupState {
         self.membership
             .lock()
             .migrate_authorized(self.process, target, scopes, may_write)
-
     }
 
     pub(super) fn begin_process_at(
-        &self, child: ProcessId, target: Arc<CgroupNode>, scope: Option<&CgroupNode>,
+        &self,
+        child: ProcessId,
+        target: Arc<CgroupNode>,
+        scope: Option<&CgroupNode>,
         may_write: impl Fn(&CgroupNode) -> bool,
     ) -> CgroupResult<CgroupForkGuard> {
-        self.membership.lock().begin_process_at_authorized(child,target,scope,may_write)
+        self.membership
+            .lock()
+            .begin_process_at_authorized(child, target, scope, may_write)
     }
 
     pub(super) fn begin_task(

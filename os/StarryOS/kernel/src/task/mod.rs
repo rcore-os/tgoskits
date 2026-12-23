@@ -290,15 +290,18 @@ impl ProcessData {
         may_write: impl FnOnce(&ax_cgroup::CgroupNode) -> bool,
     ) -> ax_cgroup::CgroupResult<()> {
         self.cgroup.migrate(target, scopes, may_write)
-
     }
 
     /// Authorize and reserve a process in an explicitly selected target.
     pub(crate) fn begin_cgroup_process_at(
-        &self, child: ax_cgroup::ProcessId, target: Arc<ax_cgroup::CgroupNode>,
-        scope: Option<&ax_cgroup::CgroupNode>, may_write: impl Fn(&ax_cgroup::CgroupNode) -> bool,
+        &self,
+        child: ax_cgroup::ProcessId,
+        target: Arc<ax_cgroup::CgroupNode>,
+        scope: Option<&ax_cgroup::CgroupNode>,
+        may_write: impl Fn(&ax_cgroup::CgroupNode) -> bool,
     ) -> ax_cgroup::CgroupResult<ax_cgroup::CgroupForkGuard> {
-        self.cgroup.begin_process_at(child,target,scope,may_write)
+        self.cgroup
+            .begin_process_at(child, target, scope, may_write)
     }
 
     /// Reserve one child task charge under this process transaction.

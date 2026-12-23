@@ -86,12 +86,21 @@ pub fn begin_process_at(
     let thread = current.as_thread();
     let cred = thread.cred();
     let scope = crate::pseudofs::cgroup::clone_scope(current);
-    Ok(thread.proc_data.begin_cgroup_process_at(process_id(child),target,scope.as_deref(), |node| may_write_procs(&cred,node))?)
+    Ok(thread.proc_data.begin_cgroup_process_at(
+        process_id(child),
+        target,
+        scope.as_deref(),
+        |node| may_write_procs(&cred, node),
+    )?)
 }
 
 fn may_write_procs(cred: &Cred, node: &CgroupNode) -> bool {
     let permissions = node.procs_permissions();
-    cred.can_write_regular(permissions.uid,permissions.gid,NodePermission::from_bits_truncate(permissions.mode))
+    cred.can_write_regular(
+        permissions.uid,
+        permissions.gid,
+        NodePermission::from_bits_truncate(permissions.mode),
+    )
 }
 
 /// Rename one exact task generation after execve de-threading.
@@ -167,7 +176,9 @@ pub(crate) fn write_procs(
     identity
         .live_data()
         .ok_or(StarryError::NoSuchProcess)?
-        .migrate_cgroup(node, scopes, |ancestor| may_write_procs(opener_cred,ancestor))
+        .migrate_cgroup(node, scopes, |ancestor| {
+            may_write_procs(opener_cred, ancestor)
+        })
         .map_err(StarryError::from)
 }
 
