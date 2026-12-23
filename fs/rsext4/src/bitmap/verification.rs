@@ -343,7 +343,10 @@ fn block_bitmap_batch_updates_commit_or_leave_bytes() {
     }
 
     kani::cover!(
-        free_result == Err(BitmapError::AlreadyFree) && end > readable,
+        free_result == Err(BitmapError::AlreadyFree)
+            && end > readable
+            && expected_allocated(&original, storage_len, blocks_per_group, start_idx)
+                == Some(true),
         "conflict_before_out_of_range"
     );
 }
