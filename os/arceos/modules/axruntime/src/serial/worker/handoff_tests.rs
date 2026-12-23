@@ -242,6 +242,36 @@ fn console_event_wait_rejects_stopped_and_foreign_subscriptions() {
 }
 
 #[test]
+fn drain_reports_transmission_or_shutdown_to_the_submitter() {
+    for stop in [false, true] {
+        let (runtime, mut worker, wire) = fixture();
+        let sender = SerialTxSender {
+            shared: runtime.shared.clone(),
+        };
+        assert_eq!(sender.try_write(b"queued"), Ok(6));
+        let result = runtime.shared.control.submit_drain(|| {
+            worker.process_control_commands();
+            worker.progress_tx_drain();
+            assert!(worker.pending_drain.is_some());
+            if stop {
+                worker.shutdown_port();
+            } else {
+                wire.room.store(6, Ordering::Relaxed);
+                worker.service_tx();
+            }
+            worker.progress_tx_drain();
+        });
+        if stop {
+            assert_eq!(result, Err(RuntimeError::SerialNotStarted));
+            assert!(wire.bytes.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(result, Ok(()));
+            assert_eq!(*wire.bytes.lock().unwrap(), b"queued");
+        }
+    }
+}
+
+#[test]
 fn shutdown_only_accesses_a_started_uart() {
     let (runtime, mut worker, wire) = fixture();
     runtime.shared.set_started(false);
