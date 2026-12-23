@@ -40,7 +40,7 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 
 ### 2.1 矩阵分组
 
-`build_benchmarks_plan()` 在启用检查后按 `group` 和 `runs_on` 拆分矩阵。ArceOS 性能 check 进入单一 `arceos_performance_matrix`；AxVisor 性能 check 进入 `axvisor_performance_matrix`；Starry Apps 中不含 `board` 的行进入 `starry_performance_matrix`，含 `board` 的行进入 `starry_board_performance_matrix`。当前清单因此规划为 1 个 ArceOS 板卡、3 个 AxVisor、6 个 Starry QEMU 和 4 个 Starry 板卡 check。
+`build_benchmarks_plan()` 在启用检查后按 `group` 和 `runs_on` 拆分矩阵。ArceOS 性能 check 进入单一 `arceos_performance_matrix`；AxVisor 性能 check 进入 `axvisor_performance_matrix`；Starry Apps 中不含 `board` 的行进入 `starry_performance_matrix`，含 `board` 的行进入 `starry_board_performance_matrix`。当前清单因此规划为 2 个 ArceOS 板卡、3 个 AxVisor、6 个 Starry QEMU 和 4 个 Starry 板卡 check。
 
 | `group` | 矩阵 | 运行环境 | 报告前缀 |
 | --- | --- | --- | --- |
@@ -49,7 +49,16 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 | `Starry Apps` | `starry_performance_matrix` | QCS 自托管 profile | `starry-apps-nightly-performance` |
 | `Starry Apps` | `starry_board_performance_matrix` | 板卡 profile | `starry-apps-nightly-performance` |
 
-ArceOS 矩阵只包含 OrangePi 5 Plus 单核板卡检查，使用 `board` profile 并声明 `resource_group = "orangepi-5-plus"`，报告使用 `arceos-nightly-performance` 前缀。该行调用 `apps/arceos/component-bench/run.sh board`，以 `--smp 1` 运行板卡构建配置。
+ArceOS 矩阵中的两个 check 各自构建并运行一次 OrangePi 5 Plus 单核基准（`--smp 1`）。两者都使用 `board` profile、`resource_group = "orangepi-5-plus"` 和 `arceos-nightly-performance` 报告前缀。CI 显式传入 `--raw`，让 `reusable-command.log` 保留 `cargo xtask arceos board` 的板端原始协议行。
+
+| Check ID | 命令 | 构建配置 / 板卡配置 |
+| --- | --- | --- |
+| `arceos-performance-component-load-orangepi-5-plus` | `apps/arceos/component-bench/run.sh board load --raw` | `build-aarch64-unknown-none-softfloat.toml` / `board-orangepi-5-plus.toml` |
+| `arceos-performance-component-call-orangepi-5-plus` | `apps/arceos/component-bench/run.sh board call --raw` | `call-build.toml` / `call-board.toml` |
+
+两套配置都在 `apps/arceos/component-bench/` 下，两条 check 以 `arceos-app-board` 注册各自的 `cases`；套件路由按最深路径匹配，各配置只对应所属 check，共享的 `run.sh` 对应两者。`call` 启用 `call-only` feature，不构建动态模块。它对同一 `u64` 操作比较内联、直接调用和组件接口调用，预热后执行 31 轮，每条路径每轮 100,000 次；对每轮批耗时配对求差、折算到单次调用，再取中位数。
+
+动态加载基准使用 `ax-sched-rr`、`ax-timer-list`、`ax-memory-set`、`ax-io` 和 `ax-cpumask` 五个独立编译的 AArch64 ELF。每轮各加载一次，第 r 轮从第 `(r-1) mod 5` 个模块开始（第一轮按上述顺序，第二轮从 `ax-timer-list` 开始，第三轮从 `ax-memory-set` 开始，第四轮从 `ax-io` 开始，第五轮从 `ax-cpumask` 开始，此后循环），共 31 轮、155 条样本。每次从读取内存中的 ELF 开始，先完成段装载、重定位、页权限设置和指令缓存同步，再执行初始化和首次功能验证。每次测量后卸载；固件传输、系统启动、物理磁盘 I/O 和卸载均不计时。
 
 Starry 板卡矩阵不设置额外的 `max_parallel` 限制，每个矩阵项使用独立的 concurrency group。`resource_group` 继续记录板卡资源类型，但不把同组矩阵项合并到同一个 GitHub 锁中；拥有多个相同标签的空闲板卡时，runner 池可以同时分发同组任务。板卡会话服务负责每个会话的资源分配和隔离。QEMU 矩阵保持并行；ArceOS 性能矩阵与 AxVisor 性能矩阵保持 `fail_fast: false`，一个场景失败不会取消其他性能用例。
 
@@ -89,7 +98,34 @@ ArceOS 性能矩阵的每个 check 独立生成并上传 Markdown/JSON artifact�
 
 `reusable-check-matrix.yml` 仍负责单个 check 的报告渲染和 artifact 上传：`matrix.performance_report` 为真时，它调用 `scripts/test/ci_perf_report.py` 生成 Markdown 与 JSON，并把 artifact 命名为 `${performance_artifact_prefix}-${check_id}`。前缀由 `_normalize_check()` 根据解析后的 `group` 推导，因此各性能组的报告 artifact 前缀互不混用。
 
-对于 ArceOS 组件间调用基准，`ci_perf_report.py` 保留三个有符号 ns 指标原值，并在 Markdown 中同时展示三个指标与 `COMPONENT_BENCH_OK` 成功标志。
+对于 ArceOS，`ci_perf_report.py` 根据 check ID 只校验对应模式，混有另一模式记录的日志无效。每个 check 的 Markdown 只含本模式的指标表，JSON 仍在 `component-bench/` 下保留原指标名、数值和独立单位字段。
+
+**调用开销（`call`）**：`component_bench` 头后是三个有符号的每次调用净耗时（单位 `ns`），最后是 `COMPONENT_BENCH_OK`。`Call overhead (median, ns/call)` 表将 `component_minus_inline_median_ns_per_call`、`direct_minus_inline_median_ns_per_call`、`extra_abstraction_median_ns_per_call` 依次显示为 `Component - inline`、`Direct - inline` 和 `Component - direct`。
+
+**动态加载（`load`）**：按固定顺序输出五个 `component_dynamic_load` 头（`format=elf64-aarch64`、正字节数、`rounds=31`）、按轮换顺序输出 155 条样本，再按固定模块顺序各输出三项中位数，最后仅一次 `COMPONENT_DYNAMIC_LOAD_OK`。样本示例：
+
+```text
+component_dynamic_sample module=ax-sched-rr round=1 load_us=123.456 init_us=0.001 us=123.457 unit=μs base=0x1000 entry=0x1abc relocations=3 ready=1
+```
+
+每条样本的基址和入口地址须非零，入口不得低于基址，重定位数须为正且 `ready=1`。耗时固定三位小数，`μ` 为 U+03BC。装载耗时与总耗时须为正，初始化允许为零。报告按整数纳秒逐条校验 `load_us + init_us = us`，并对以下三列**分别**取第 16 个顺序统计量（排序后的中位数），不将两个分段中位数相加来推算总耗时。
+
+| 样本字段 | 中位数指标后缀 | 计时范围 |
+| --- | --- | --- |
+| `load_us` | `_dynamic_load_median_us` | 读取 ELF 到装载完成 |
+| `init_us` | `_dynamic_init_median_us` | 初始化和首次功能验证 |
+| `us` | `_dynamic_load_to_ready_median_us` | 从开始装载到就绪 |
+
+依次使用 `ax_sched_rr`、`ax_timer_list`、`ax_memory_set`、`ax_io`、`ax_cpumask` 作为指标前缀，共 15 项，例如 `ax_sched_rr_dynamic_load_to_ready_median_us=196.583 μs`。`Dynamic loading (median, μs)` 表每个组件一行，列出 `ELF load`、`Init + check` 和加粗的总耗时 `To ready`。缺项（包括旧的四个模块日志）、重复、模块名错配（例如 `ax-net`）、顺序错误、分段和不符、单位混用、中位数不符、旧单模块日志或模拟镜像加载结果均不能生成有效报告。
+
+**本地复核**：从仓库根目录运行 `apps/arceos/component-bench/run.sh board load` 或 `apps/arceos/component-bench/run.sh board call`。每次只能选一项；缺少模式或模式未知时只提示用法并以非零状态退出。省略 `--raw` 时，脚本用 `mktemp` 新建唯一日志 `target/arceos-component-bench/board.<模式>.XXXXXXXX.log`，实时显示构建、板卡分配、U-Boot、内核、ArceOS 启动和诊断，只在终端隐藏基准机器记录、成功标记和样本。结束后脚本校验原始日志并打印本模式的摘要与路径。也可直接复核之前保存的日志（替换示例文件名）：
+
+```bash
+python3 scripts/test/ci_perf_report.py --summary --mode load --log target/arceos-component-bench/board.load.4Fh2xQ9a.log
+python3 scripts/test/ci_perf_report.py --summary --mode call --log target/arceos-component-bench/board.call.F5q7Na2p.log
+```
+
+校验通过后才打印 `PASS`，数值固定三位小数。若 xtask、`tee`、终端过滤或日志校验失败，脚本输出失败原因、日志末尾 10 行和本次日志路径，保持非零退出码（优先保留 `cargo` 的退出码）。CI 使用 `--raw`，不走本地过滤与摘要路径。
 
 ### 3.1 汇总结果
 
@@ -116,6 +152,8 @@ ArceOS 性能矩阵的每个 check 独立生成并上传 Markdown/JSON artifact�
 拆图规则：一个指标一张图。同一路径与单位下只要有不止一条折线，就每条折线单独成一张图，标题为「原分组标题 · 折线标题」，分组 id 为「指标路径 + 单位 + 折线标签」，便于以后把同一参数的不同系统放进同一张图；只有一条折线的分组保持原有 id 与标题。唯一的例外是同一负载的重复采样轮次，它们聚合成一条均值线加最小–最大带，由 `docs/src/lib/benchmark/catalog.js` 用例定义里的 `aggregate` 标记，目前只有 task-switch（index-0..29 共 30 轮重复采样）。组件不硬编码用例 id。用例定义里标记 `disabled` 的用例（目前是 tennis-yolo，CI check 已停用）不进入归一化后的数据，源页面、总览看板和 CSV 导出都不显示它。
 
 单位换算：页面统一用标准单位显示，图表、表格、告警与 CSV 导出都用换算后的单位；换算表在 `catalog.js` 的 `UNIT_CONVERSIONS`。目前有三项：发布的速率 `MB/s` 换算成 `Gbps`（1 Gbps = 125 MB/s）；加速比 `x1000`（比值 ×1000）换算成比值本身 `×`；vCPU 负载的 `blocks/s` 换算成 `ops/s`（1 块 = 256 轮 × 3 次异或移位 = 768 次基本运算）。
+
+若历史文件包含组件基准数据，页面分别绘制三项调用延迟（ns）和十五项动态加载耗时（μs，越低越好，包括 `ax-cpumask` 的三项）。仅将旧的 `component-bench/ax_sched_rr_dynamic_load_to_ready_median_ns`（单位 `ns`）在读取时除以 1000，并入 `component-bench/ax_sched_rr_dynamic_load_to_ready_median_us`。同一构建优先使用新记录；其余十四项不从旧数据推算，不展示模拟加载结果，也不换算调用延迟或其他纳秒指标。这不改变历史发布范围。
 
 跨系统对比：其他系统对同一参数的测量结果画成图里的一条横向实线（紫色，带数值标签和图例项），数值与来源写在 `catalog.js` 的 `COMPARISONS` 里。目前只有 rust-shyper：任务调度的 10 组最大切换开销平均值 256 cycles，以及共享内存读写在 256KiB / 512KiB / 1MiB / 10MiB 四档下的平均速率（写对应 `send`、读对应 `receive`）。要新增系统或参数，在 `COMPARISONS` 里加一条即可。
 

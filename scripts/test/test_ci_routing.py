@@ -405,6 +405,8 @@ class RegistrationOnlyBenchmarkTests(unittest.TestCase):
                     f"needs.{job_id}.result",
                     benchmark_updates_condition,
                 )
+                # Registration-only reports stay out of the published history.
+                self.assertNotIn(artifact_prefix, benchmark_updates)
 
 
 class CommandEnvironmentRoutingTests(unittest.TestCase):

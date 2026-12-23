@@ -228,6 +228,21 @@ command = "cargo xtask clippy --all"
         self.assertTrue(starry_qemu_rows)
         self.assertTrue(starry_board_rows)
 
+        self.assertEqual(
+            {
+                row["id"]: (row["command"], row["resource_group"])
+                for row in arceos_rows
+                if row["id"].startswith("arceos-performance-component-")
+            },
+            {
+                f"arceos-performance-component-{mode}-orangepi-5-plus": (
+                    f"apps/arceos/component-bench/run.sh board {mode} --raw",
+                    "orangepi-5-plus",
+                )
+                for mode in ("load", "call")
+            },
+        )
+
         rows = arceos_rows + axvisor_rows + starry_qemu_rows + starry_board_rows
         self.assertEqual(len(rows), len(expected_ids))
         self.assertEqual({row["id"] for row in rows}, expected_ids)
@@ -304,35 +319,58 @@ command = "cargo xtask clippy --all"
         with self.assertRaises(ci_plan.PlanError):
             ci_plan.build_axvisor_nightly_plan(self.upstream)
 
-    def test_benchmark_arceos_app_cases_select_the_owning_check(self) -> None:
+    def test_component_benchmark_suite_paths_select_the_matching_modes(self) -> None:
         checks = ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS)
-        arceos_checks = [
-            check
-            for check in checks
-            if check["phase"] == "benchmark"
-            and check["group"] == ci_plan.ARCEOS_BENCHMARK_GROUP
-        ]
-        self.assertTrue(arceos_checks)
-
-        for check in arceos_checks:
+        for check in checks:
+            if (
+                check["phase"] != "benchmark"
+                or check["group"] != ci_plan.ARCEOS_BENCHMARK_GROUP
+            ):
+                continue
             suite, = check["suite"]
             self.assertEqual(suite["kind"], "arceos-app-board")
             self.assertTrue(suite["cases"])
             for case in suite["cases"]:
-                path = f"apps/arceos/{case}"
-                with self.subTest(check_id=check["id"], path=path):
+                with self.subTest(check_id=check["id"], case=case):
                     selections = ci_plan.resolve_suite_selections(
                         ci_plan.WORKSPACE_ROOT,
                         checks,
-                        [path],
+                        [f"apps/arceos/{case}"],
                     )
-                    self.assertEqual(
-                        [
-                            (selection.template_id, selection.command)
-                            for selection in selections
-                        ],
-                        [(check["id"], check["command"].strip())],
+                    self.assertIn(
+                        check["id"],
+                        [selection.template_id for selection in selections],
                     )
+
+        # The shared application directory selects both modes, while each mode's
+        # own board and build configuration selects only that check.
+        for filename, modes in (
+            (None, ("load", "call")),
+            ("run.sh", ("load", "call")),
+            ("board-orangepi-5-plus.toml", ("load",)),
+            ("build-aarch64-unknown-none-softfloat.toml", ("load",)),
+            ("module/src/rr.rs", ("load",)),
+            ("src/dynamic.rs", ("load",)),
+            ("call-board.toml", ("call",)),
+            ("call-build.toml", ("call",)),
+            ("src/call.rs", ("call",)),
+        ):
+            path = "apps/arceos/component-bench" + (
+                f"/{filename}" if filename else ""
+            )
+            with self.subTest(path=path):
+                selections = ci_plan.resolve_suite_selections(
+                    ci_plan.WORKSPACE_ROOT,
+                    checks,
+                    [path],
+                )
+                self.assertCountEqual(
+                    [selection.template_id for selection in selections],
+                    [
+                        f"arceos-performance-component-{mode}-orangepi-5-plus"
+                        for mode in modes
+                    ],
+                )
 
     def test_axvisor_nightly_preserves_runner_owner_restrictions(self):
         context = ci_plan.PlanContext(

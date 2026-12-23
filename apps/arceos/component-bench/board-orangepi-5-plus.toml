@@ -8,4 +8,4 @@ fail_regex = [
 timeout = 300
 
 [[shell_check_steps]]
-success_regex = ["(?m)^COMPONENT_BENCH_OK\\s*$"]
+success_regex = ["(?m)^COMPONENT_DYNAMIC_LOAD_OK\\s*$"]
