@@ -672,16 +672,16 @@
             "category": "cover"
           },
           {
-            "id": 1,
-            "function": "core::option::Option::<usize>::expect",
+            "id": 9,
+            "function": "verification::dyn_page_iter_construction_and_one_step",
             "status": "Success",
-            "description": "unreachable code",
+            "description": "assertion failed: constructed.is_some() == aligned",
             "location": {
-              "file": "/home/runner/.rustup/toolchains/nightly-2026-08-21-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/option.rs",
-              "line": "967",
-              "column": "15"
+              "file": "memory/memory_addr/src/verification.rs",
+              "line": "210",
+              "column": "5"
             },
-            "category": "unreachable"
+            "category": "assertion"
           }
         ]
       },
@@ -691,16 +691,16 @@
         "duration_ms": 62,
         "checks": [
           {
-            "id": 1,
-            "function": "core::option::Option::<iter::PageIter<4097, usize>>::is_some",
+            "id": 5,
+            "function": "verification::page_iter_rejects_invalid_page_sizes",
             "status": "Success",
-            "description": "unreachable code",
+            "description": "assertion failed: PageIter::<0, usize>::new(start, end).is_none()",
             "location": {
-              "file": "/home/runner/.rustup/toolchains/nightly-2026-08-21-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/option.rs",
-              "line": "633",
+              "file": "memory/memory_addr/src/verification.rs",
+              "line": "197",
               "column": "5"
             },
-            "category": "unreachable"
+            "category": "assertion"
           }
         ]
       },
@@ -746,16 +746,16 @@
             "category": "cover"
           },
           {
-            "id": 1,
-            "function": "core::num::<impl usize>::checked_add",
+            "id": 12,
+            "function": "verification::check_fixed_page_iter::<1073741824>",
             "status": "Success",
-            "description": "attempt to compute `unchecked_add` which would overflow",
+            "description": "assertion failed: constructed.is_some() == aligned",
             "location": {
-              "file": "/home/runner/.rustup/toolchains/nightly-2026-08-21-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/num/uint_macros.rs",
-              "line": "942",
-              "column": "31"
+              "file": "memory/memory_addr/src/verification.rs",
+              "line": "152",
+              "column": "5"
             },
-            "category": "arithmetic_overflow"
+            "category": "assertion"
           }
         ]
       },
@@ -801,13 +801,13 @@
             "category": "cover"
           },
           {
-            "id": 1,
-            "function": "core::option::expect_failed",
+            "id": 12,
+            "function": "verification::check_fixed_page_iter::<2097152>",
             "status": "Success",
-            "description": "This is a placeholder message; Kani doesn't support message formatted at runtime",
+            "description": "assertion failed: constructed.is_some() == aligned",
             "location": {
-              "file": "/home/runner/.rustup/toolchains/nightly-2026-08-21-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/option.rs",
-              "line": "2257",
+              "file": "memory/memory_addr/src/verification.rs",
+              "line": "152",
               "column": "5"
             },
             "category": "assertion"
@@ -856,13 +856,13 @@
             "category": "cover"
           },
           {
-            "id": 1,
+            "id": 11,
             "function": "verification::check_fixed_page_iter::<4096>",
             "status": "Success",
-            "description": "assertion failed: PAGE_SIZE.is_power_of_two()",
+            "description": "assertion failed: constructed.is_some() == aligned",
             "location": {
               "file": "memory/memory_addr/src/verification.rs",
-              "line": "147",
+              "line": "152",
               "column": "5"
             },
             "category": "assertion"
@@ -911,13 +911,13 @@
             "category": "cover"
           },
           {
-            "id": 1,
-            "function": "core::option::unwrap_failed",
+            "id": 3,
+            "function": "verification::addr_range_membership_and_overlap_match_set_semantics",
             "status": "Success",
-            "description": "called `Option::unwrap()` on a `None` value",
+            "description": "assertion failed: a.contains(address) == a_start <= address && address < a_end",
             "location": {
-              "file": "/home/runner/.rustup/toolchains/nightly-2026-08-21-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/option.rs",
-              "line": "2248",
+              "file": "memory/memory_addr/src/verification.rs",
+              "line": "128",
               "column": "5"
             },
             "category": "assertion"
@@ -966,16 +966,16 @@
             "category": "cover"
           },
           {
-            "id": 1,
-            "function": "core::option::Option::<usize>::map::<usize, fn(usize) -> usize {<usize as core::convert::From<usize>>::from}>",
+            "id": 5,
+            "function": "verification::addr_range_try_from_start_size_checks_overflow",
             "status": "Success",
-            "description": "unreachable code",
+            "description": "assertion failed: range.start == start",
             "location": {
-              "file": "/home/runner/.rustup/toolchains/nightly-2026-08-21-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/option.rs",
-              "line": "1162",
-              "column": "15"
+              "file": "memory/memory_addr/src/verification.rs",
+              "line": "97",
+              "column": "13"
             },
-            "category": "unreachable"
+            "category": "assertion"
           }
         ]
       },
@@ -1021,16 +1021,16 @@
             "category": "cover"
           },
           {
-            "id": 1,
+            "id": 2,
             "function": "verification::addr_range_try_new_matches_endpoint_order",
             "status": "Success",
-            "description": "unreachable code",
+            "description": "assertion failed: start <= end",
             "location": {
               "file": "memory/memory_addr/src/verification.rs",
-              "line": "71",
-              "column": "11"
+              "line": "73",
+              "column": "13"
             },
-            "category": "unreachable"
+            "category": "assertion"
           }
         ]
       },
@@ -1040,14 +1040,14 @@
         "duration_ms": 73,
         "checks": [
           {
-            "id": 1,
+            "id": 2,
             "function": "verification::align_up_highest_aligned_address_is_unchanged",
             "status": "Success",
-            "description": "attempt to subtract with overflow",
+            "description": "assertion failed: align_up(address, align) == address",
             "location": {
               "file": "memory/memory_addr/src/verification.rs",
-              "line": "61",
-              "column": "33"
+              "line": "63",
+              "column": "5"
             },
             "category": "assertion"
           }
@@ -1083,14 +1083,14 @@
             "category": "cover"
           },
           {
-            "id": 1,
-            "function": "align_offset",
+            "id": 8,
+            "function": "verification::align_up_matches_ceiling_when_representable",
             "status": "Success",
-            "description": "attempt to subtract with overflow",
+            "description": "assertion failed: result as u128 == ceiling",
             "location": {
-              "file": "memory/memory_addr/src/lib.rs",
-              "line": "64",
-              "column": "12"
+              "file": "memory/memory_addr/src/verification.rs",
+              "line": "46",
+              "column": "5"
             },
             "category": "assertion"
           }
@@ -1126,14 +1126,14 @@
             "category": "cover"
           },
           {
-            "id": 1,
+            "id": 4,
             "function": "verification::alignment_helpers_match_u128_quotient_and_remainder",
             "status": "Success",
-            "description": "attempt to calculate the remainder with a divisor of zero",
+            "description": "assertion failed: align_offset(addr_usize, align_usize) as u128 == remainder",
             "location": {
               "file": "memory/memory_addr/src/verification.rs",
-              "line": "14",
-              "column": "21"
+              "line": "18",
+              "column": "5"
             },
             "category": "assertion"
           }
