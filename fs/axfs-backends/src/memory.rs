@@ -314,6 +314,17 @@ mod tests {
         let anonymous = handle
             .create_anonymous_file("anonymous", attr.permission, attr.uid, attr.gid)
             .unwrap();
+        {
+            let location = axfs_ng_vfs::Location::new(root.mountpoint().clone(), anonymous.clone());
+            let read = root.mountpoint().domain().read_namespace();
+            location
+                .validate_namespace_object_in(read.access())
+                .unwrap();
+            assert_eq!(
+                location.validate_namespace_origin_in(read.access()),
+                Err(VfsError::NotFound)
+            );
+        }
         let file = anonymous.as_file().unwrap();
         file.write_at(b"private", 0).unwrap();
         assert!(matches!(
