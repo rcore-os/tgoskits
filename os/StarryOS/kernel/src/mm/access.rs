@@ -251,12 +251,13 @@ impl UserAccess<Faultable> {
         }
     }
 
-    /// Copies  into user memory, stopping at the first unresolvable fault.
+    /// Copies `src` into user memory, stopping at the first unresolvable
+    /// fault.
     ///
     /// Returns the number of bytes that reached user memory. A fault after a
     /// non-empty prefix is not an error: the prefix is already visible and its
     /// count must be reported so callers can finish with a short transfer.
-    /// Only a fault before the first byte reports [].
+    /// Only a fault before the first byte reports `BadAddress`.
     fn copy_to_user_partial(self, task: &UserTaskRef, src: &[u8]) -> VmResult<usize> {
         debug_assert_eq!(self.intent, UserAccessIntent::Write);
         debug_assert_eq!(self.range.len(), src.len());
@@ -437,7 +438,7 @@ pub fn vm_write_slice<T: NoUninit>(task: &UserTaskRef, ptr: *mut T, buf: &[T]) -
 /// unresolvable fault.
 ///
 /// Returns how many elements landed. A fault before the first element is
-/// []; a later fault reports the copied prefix. This is
+/// `BadAddress`; a later fault reports the copied prefix. This is
 /// the one partial-copy primitive the destination cursors build on.
 pub fn vm_write_slice_partial<T: NoUninit>(
     task: &UserTaskRef,
