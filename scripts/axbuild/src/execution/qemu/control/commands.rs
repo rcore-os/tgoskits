@@ -49,7 +49,7 @@ mod unix {
     use super::*;
 
     const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
-    const READ_POLL: Duration = Duration::from_millis(50);
+    const IO_POLL: Duration = Duration::from_millis(50);
 
     struct Connection<'a> {
         reader: BufReader<UnixStream>,
@@ -57,15 +57,96 @@ mod unix {
         cancelled: &'a AtomicBool,
     }
 
-    impl Connection<'_> {
-        fn remaining(&self) -> Result<Duration> {
+    pub(super) fn execute(
+        socket: &Path,
+        commands: &[QmpCommand],
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        ensure!(!cancelled.load(Ordering::Acquire), "QMP command cancelled");
+        ensure!(Instant::now() < deadline, "QMP command deadline expired");
+        let stream = UnixStream::connect(socket).context("connect QMP interaction socket")?;
+        let mut connection = Connection::negotiate(stream, deadline, cancelled)?;
+        for (index, command) in commands.iter().enumerate() {
+            connection.command(index + 1, &command.execute, &command.arguments)?;
+        }
+        Ok(())
+    }
+
+    /// Quit can close the socket before a reply. Leave exit observation to the caller.
+    pub(crate) fn begin_quit(stream: UnixStream) -> Result<BufReader<UnixStream>> {
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_millis(800);
+        let mut connection = Connection::negotiate(stream, deadline, &cancelled)?;
+        connection.send(1, "quit", &empty_arguments())?;
+        Ok(connection.reader)
+    }
+
+    impl<'a> Connection<'a> {
+        fn negotiate(
+            stream: UnixStream,
+            deadline: Instant,
+            cancelled: &'a AtomicBool,
+        ) -> Result<Self> {
+            let mut connection = Connection {
+                reader: BufReader::new(stream),
+                deadline,
+                cancelled,
+            };
             ensure!(
-                !self.cancelled.load(Ordering::Acquire),
-                "QMP command cancelled"
+                connection.receive()?.get("QMP").is_some(),
+                "invalid QMP greeting"
             );
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
-            ensure!(!remaining.is_zero(), "QMP command deadline expired");
-            Ok(remaining)
+            connection.command(0, "qmp_capabilities", &empty_arguments())?;
+            Ok(connection)
+        }
+
+        fn command(&mut self, id: usize, execute: &str, arguments: &Value) -> Result<()> {
+            self.send(id, execute, arguments)?;
+            loop {
+                let reply = self.receive()?;
+                if reply.get("id").and_then(Value::as_u64) != Some(id as u64) {
+                    continue;
+                }
+                ensure!(
+                    reply.get("error").is_none(),
+                    "QMP {execute}: {}",
+                    reply["error"]
+                );
+                ensure!(reply.get("return").is_some(), "QMP reply has no result");
+                return Ok(());
+            }
+        }
+
+        fn send(&mut self, id: usize, execute: &str, arguments: &Value) -> Result<()> {
+            let mut request = serde_json::to_vec(&serde_json::json!({
+                "execute": execute, "arguments": arguments, "id": id,
+            }))?;
+            ensure!(
+                request.len() < MAX_MESSAGE_BYTES,
+                "QMP command exceeds size limit"
+            );
+            request.push(b'\n');
+            let mut sent = 0;
+            while sent < request.len() {
+                let remaining = self.remaining()?;
+                self.reader
+                    .get_ref()
+                    .set_write_timeout(Some(remaining.min(IO_POLL)))?;
+                match self.reader.get_mut().write(&request[sent..]) {
+                    Ok(count) => {
+                        ensure!(count != 0, "QMP closed while sending a command");
+                        sent += count;
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                        ) => {}
+                    Err(error) => return Err(error).context("send QMP command"),
+                }
+            }
+            Ok(())
         }
 
         fn receive(&mut self) -> Result<Value> {
@@ -74,7 +155,7 @@ mod unix {
                 let remaining = self.remaining()?;
                 self.reader
                     .get_ref()
-                    .set_read_timeout(Some(remaining.min(READ_POLL)))?;
+                    .set_read_timeout(Some(remaining.min(IO_POLL)))?;
                 let bytes = match self.reader.fill_buf() {
                     Ok(bytes) => bytes,
                     Err(error)
@@ -102,79 +183,20 @@ mod unix {
             }
         }
 
-        fn command(&mut self, id: usize, execute: &str, arguments: &Value) -> Result<()> {
+        fn remaining(&self) -> Result<Duration> {
             ensure!(
-                !execute.is_empty() && arguments.is_object(),
-                "invalid QMP command"
+                !self.cancelled.load(Ordering::Acquire),
+                "QMP command cancelled"
             );
-            let mut request = serde_json::to_vec(&serde_json::json!({
-                "execute": execute, "arguments": arguments, "id": id,
-            }))?;
-            ensure!(
-                request.len() < MAX_MESSAGE_BYTES,
-                "QMP command exceeds size limit"
-            );
-            request.push(b'\n');
-            let mut sent = 0;
-            while sent < request.len() {
-                let remaining = self.remaining()?;
-                self.reader
-                    .get_ref()
-                    .set_write_timeout(Some(remaining.min(READ_POLL)))?;
-                match self.reader.get_mut().write(&request[sent..]) {
-                    Ok(count) => {
-                        ensure!(count != 0, "QMP closed while sending a command");
-                        sent += count;
-                    }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
-                        ) => {}
-                    Err(error) => return Err(error).context("send QMP command"),
-                }
-            }
-            loop {
-                let reply = self.receive()?;
-                if reply.get("id").and_then(Value::as_u64) != Some(id as u64) {
-                    continue;
-                }
-                ensure!(
-                    reply.get("error").is_none(),
-                    "QMP {execute}: {}",
-                    reply["error"]
-                );
-                ensure!(reply.get("return").is_some(), "QMP reply has no result");
-                return Ok(());
-            }
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            ensure!(!remaining.is_zero(), "QMP command deadline expired");
+            Ok(remaining)
         }
-    }
-
-    pub(super) fn execute(
-        socket: &Path,
-        commands: &[QmpCommand],
-        deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> Result<()> {
-        ensure!(!cancelled.load(Ordering::Acquire), "QMP command cancelled");
-        ensure!(Instant::now() < deadline, "QMP command deadline expired");
-        let stream = UnixStream::connect(socket).context("connect QMP interaction socket")?;
-        let mut connection = Connection {
-            reader: BufReader::new(stream),
-            deadline,
-            cancelled,
-        };
-        ensure!(
-            connection.receive()?.get("QMP").is_some(),
-            "invalid QMP greeting"
-        );
-        connection.command(0, "qmp_capabilities", &empty_arguments())?;
-        for (index, command) in commands.iter().enumerate() {
-            connection.command(index + 1, &command.execute, &command.arguments)?;
-        }
-        Ok(())
     }
 }
+
+#[cfg(unix)]
+pub(crate) use unix::begin_quit;
 
 #[cfg(all(test, unix))]
 mod tests {

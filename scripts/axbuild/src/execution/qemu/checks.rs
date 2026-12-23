@@ -17,6 +17,38 @@ use crate::execution::{
     serial_checks::{SerialChecks, SerialMonitor},
 };
 
+/// Guest-driven QMP actions or serial member budgets within one QEMU lifetime.
+pub(crate) fn prepare_configured_checks(
+    qemu: &mut QemuConfig,
+    case: &TestQemuCase,
+) -> Result<Option<QemuChecks>> {
+    let Groups {
+        shell_check_groups,
+        qmp_steps,
+    } = toml::from_str(&std::fs::read_to_string(&case.qemu_config_path)?)?;
+    let interactions = selected_qmp_steps(qmp_steps, case)?;
+    match (shell_check_groups.as_slice(), interactions.as_slice()) {
+        ([], []) => Ok(None),
+        ([], _) => start_interactions(qemu, interactions).map(Some),
+        (_, []) => start_serial_groups(qemu, shell_check_groups, &case.qemu_config_path).map(Some),
+        _ => anyhow::bail!("QMP interactions cannot share explicit serial member budgets"),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SerialGroup {
+    name: String,
+    step_count: usize,
+    timeout: u64,
+}
+#[derive(serde::Deserialize)]
+struct Groups {
+    #[serde(default)]
+    shell_check_groups: Vec<SerialGroup>,
+    #[serde(default)]
+    qmp_steps: Vec<QmpStep>,
+}
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QmpStep {
@@ -56,6 +88,69 @@ fn selected_qmp_steps(steps: Vec<QmpStep>, case: &TestQemuCase) -> Result<Vec<Qm
             })
         })
         .collect())
+}
+
+fn start_interactions(qemu: &mut QemuConfig, interactions: Vec<QmpStep>) -> Result<QemuChecks> {
+    anyhow::ensure!(
+        qemu.shell_check_steps
+            .iter()
+            .all(|step| step.shell_cmd.is_none() && step.timeout.is_none()),
+        "QMP interactions require passive checks with the shared case deadline"
+    );
+    let steps = qemu.shell_check_steps.clone();
+    QemuChecks::start(qemu, 0, move |serial, deadline, stop, qmp| {
+        for step in interactions {
+            let ready = ostool::run::ShellCheckStep {
+                success_regex: Some(vec![step.ready_regex]),
+                ..Default::default()
+            };
+            serial.run_until(&[ready], deadline)?;
+            super::control::execute_commands(qmp, &step.commands, deadline, &stop)?;
+        }
+        serial.run_until(&steps, deadline)?;
+        Ok(Vec::new())
+    })
+}
+
+fn start_serial_groups(
+    qemu: &mut QemuConfig,
+    groups: Vec<SerialGroup>,
+    path: &std::path::Path,
+) -> Result<QemuChecks> {
+    let mut steps = qemu.shell_check_steps.iter();
+    let mut members = Vec::new();
+    for group in groups {
+        anyhow::ensure!(
+            group.step_count > 0 && group.timeout > 0 && !group.name.trim().is_empty(),
+            "invalid serial check group in {}",
+            path.display()
+        );
+        let member: Vec<_> = steps.by_ref().take(group.step_count).cloned().collect();
+        anyhow::ensure!(
+            member.len() == group.step_count,
+            "serial group {} exceeds declared steps",
+            group.name
+        );
+        members.push((group.name, Duration::from_secs(group.timeout), member));
+    }
+    anyhow::ensure!(
+        steps.next().is_none(),
+        "serial groups must cover every step in {}",
+        path.display()
+    );
+    QemuChecks::start(qemu, 0, move |serial, group_deadline, _stop, _qmp| {
+        for (index, (name, budget, steps)) in members.into_iter().enumerate() {
+            let start = if index == 0 {
+                serial.connected_at()?
+            } else {
+                Instant::now()
+            };
+            serial
+                .run_until(&steps, member_deadline(start, budget, group_deadline)?)
+                .with_context(|| format!("serial member {name}"))?;
+        }
+        Ok(Vec::new())
+    })
 }
 
 /// A member deadline also bounds readiness, sends and result observation.
@@ -199,100 +294,6 @@ impl Drop for QemuChecks {
             let _ = worker.join();
         }
     }
-}
-
-/// Guest-driven QMP actions or serial member budgets within one QEMU lifetime.
-pub(crate) fn prepare_configured_checks(
-    qemu: &mut QemuConfig,
-    case: &TestQemuCase,
-) -> Result<Option<QemuChecks>> {
-    let path = &case.qemu_config_path;
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Group {
-        name: String,
-        step_count: usize,
-        timeout: u64,
-    }
-    #[derive(serde::Deserialize)]
-    struct Groups {
-        #[serde(default)]
-        shell_check_groups: Vec<Group>,
-        #[serde(default)]
-        qmp_steps: Vec<QmpStep>,
-    }
-    let mut groups: Groups = toml::from_str(&std::fs::read_to_string(path)?)?;
-    groups.qmp_steps = selected_qmp_steps(groups.qmp_steps, case)?;
-    if groups.shell_check_groups.is_empty() && groups.qmp_steps.is_empty() {
-        return Ok(None);
-    }
-    anyhow::ensure!(
-        groups.shell_check_groups.is_empty() || groups.qmp_steps.is_empty(),
-        "QMP interactions cannot share explicit serial member budgets"
-    );
-    if !groups.qmp_steps.is_empty() {
-        anyhow::ensure!(
-            qemu.shell_check_steps
-                .iter()
-                .all(|step| step.shell_cmd.is_none() && step.timeout.is_none()),
-            "QMP interactions require passive checks with the shared case deadline"
-        );
-        let steps = qemu.shell_check_steps.clone();
-        return Ok(Some(QemuChecks::start(
-            qemu,
-            0,
-            move |serial, deadline, stop, qmp| {
-                for step in groups.qmp_steps {
-                    let ready = ostool::run::ShellCheckStep {
-                        success_regex: Some(vec![step.ready_regex]),
-                        ..Default::default()
-                    };
-                    serial.run_until(&[ready], deadline)?;
-                    super::control::execute_commands(qmp, &step.commands, deadline, &stop)?;
-                }
-                serial.run_until(&steps, deadline)?;
-                Ok(Vec::new())
-            },
-        )?));
-    }
-    let mut steps = qemu.shell_check_steps.iter();
-    let mut members = Vec::new();
-    for group in groups.shell_check_groups {
-        anyhow::ensure!(
-            group.step_count > 0 && group.timeout > 0 && !group.name.trim().is_empty(),
-            "invalid serial check group in {}",
-            path.display()
-        );
-        let member: Vec<_> = steps.by_ref().take(group.step_count).cloned().collect();
-        anyhow::ensure!(
-            member.len() == group.step_count,
-            "serial group {} exceeds declared steps",
-            group.name
-        );
-        members.push((group.name, Duration::from_secs(group.timeout), member));
-    }
-    anyhow::ensure!(
-        steps.next().is_none(),
-        "serial groups must cover every step in {}",
-        path.display()
-    );
-    Ok(Some(QemuChecks::start(
-        qemu,
-        0,
-        move |serial, group_deadline, _stop, _qmp| {
-            for (index, (name, budget, steps)) in members.into_iter().enumerate() {
-                let start = if index == 0 {
-                    serial.connected_at()?
-                } else {
-                    Instant::now()
-                };
-                serial
-                    .run_until(&steps, member_deadline(start, budget, group_deadline)?)
-                    .with_context(|| format!("serial member {name}"))?;
-            }
-            Ok(Vec::new())
-        },
-    )?))
 }
 
 #[cfg(test)]
