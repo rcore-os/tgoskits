@@ -60,6 +60,7 @@ static void group_outside_the_namespace_reads_as_zero(int slave)
         }
         if (inner == 0) {
             CHECK_RET(tcgetpgrp(slave), 0, "a foreground group this namespace cannot name reads as 0");
+            CHECK_RET(tcgetsid(slave), 0, "a session this namespace cannot name reads as 0");
             fflush(stdout);
             _exit(__cleanup_failure ? STARRY_TEST_STATUS_CLEANUP_FAILED : __fail > failed_before);
         }
@@ -96,6 +97,7 @@ static void session_with_the_terminal(void)
     CHECK(acquired, "make it the controlling terminal");
     if (!acquired)
         goto close_slave;
+    CHECK_RET(tcgetsid(slave), getsid(0), "tcgetsid reports the session in the caller's PID namespace");
     CHECK_RET(tcgetpgrp(slave), getpgrp(), "the session leader's group is in the foreground");
     CHECK_RET(tcsetpgrp(slave, getpgrp()), 0, "set the foreground group to this one");
     CHECK_RET(tcgetpgrp(slave), getpgrp(), "reading it back gives the same number");
