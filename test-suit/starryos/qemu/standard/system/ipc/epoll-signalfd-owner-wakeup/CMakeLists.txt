@@ -10,7 +10,7 @@ target_include_directories(
     epoll-signalfd-owner-wakeup
     PRIVATE
     src
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../common/include
+    "${AXBUILD_HOST_ASSETS}/include"
 )
 target_compile_options(epoll-signalfd-owner-wakeup PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(epoll-signalfd-owner-wakeup PRIVATE pthread)

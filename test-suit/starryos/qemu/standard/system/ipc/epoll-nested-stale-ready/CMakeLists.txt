@@ -10,7 +10,7 @@ target_include_directories(
     epoll-nested-stale-ready
     PRIVATE
     src
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../common/include
+    "${AXBUILD_HOST_ASSETS}/include"
 )
 target_compile_options(epoll-nested-stale-ready PRIVATE -Wall -Wextra -Werror)
 install(TARGETS epoll-nested-stale-ready RUNTIME DESTINATION usr/bin/starry-test-suit)
