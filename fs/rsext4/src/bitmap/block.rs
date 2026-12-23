@@ -141,25 +141,63 @@ impl<'a> BlockBitmap<'a> {
         Ok(())
     }
 
+    /// Returns the number of declared block bits stored in `data`.
+    fn readable_bits(&self) -> u64 {
+        u64::from(self.blocks_per_group).min((self.data.len() as u64).saturating_mul(8))
+    }
+
     /// Marks a contiguous block range as allocated.
+    ///
+    /// A zero-length request succeeds without changing the bitmap. Any other
+    /// request either marks every requested bit and returns `Ok(())`, or returns
+    /// the first error in block-index order without changing any byte. A conflict
+    /// before an unreadable index takes precedence over `IndexOutOfRange`.
     pub fn allocate_range(&mut self, start_idx: u32, count: u32) -> Result<(), BitmapError> {
-        for i in 0..count {
-            if self.is_allocated(start_idx + i) == Some(true) {
+        if count == 0 {
+            return Ok(());
+        }
+
+        let end = u64::from(start_idx) + u64::from(count);
+        let readable = self.readable_bits();
+        for block_idx in u64::from(start_idx)..end.min(readable) {
+            if self.is_allocated(block_idx as u32) == Some(true) {
                 return Err(BitmapError::AlreadyAllocated);
             }
         }
-
-        for i in 0..count {
-            self.allocate(start_idx + i)?;
+        if end > readable {
+            return Err(BitmapError::IndexOutOfRange);
         }
 
+        for block_idx in start_idx..start_idx + count {
+            self.allocate(block_idx)?;
+        }
         Ok(())
     }
 
     /// Marks a contiguous block range as free.
+    ///
+    /// A zero-length request succeeds without changing the bitmap. Any other
+    /// request either clears every requested bit and returns `Ok(())`, or returns
+    /// the first error in block-index order without changing any byte. A conflict
+    /// before an unreadable index takes precedence over `IndexOutOfRange`.
     pub fn free_range(&mut self, start_idx: u32, count: u32) -> Result<(), BitmapError> {
-        for i in 0..count {
-            self.free(start_idx + i)?;
+        if count == 0 {
+            return Ok(());
+        }
+
+        let end = u64::from(start_idx) + u64::from(count);
+        let readable = self.readable_bits();
+        for block_idx in u64::from(start_idx)..end.min(readable) {
+            if self.is_allocated(block_idx as u32) == Some(false) {
+                return Err(BitmapError::AlreadyFree);
+            }
+        }
+        if end > readable {
+            return Err(BitmapError::IndexOutOfRange);
+        }
+
+        for block_idx in start_idx..start_idx + count {
+            self.free(block_idx)?;
         }
         Ok(())
     }

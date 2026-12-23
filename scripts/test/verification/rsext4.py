@@ -1,4 +1,4 @@
-"""Reviewed Kani obligations for the rsext4 on-disk formats and software CRC32C."""
+"""Reviewed Kani obligations for the rsext4 on-disk formats, block bitmaps and software CRC32C."""
 
 from _verification_manifest import HarnessRequirement, PackageRequirements
 
@@ -60,6 +60,47 @@ PACKAGE = PackageRequirements(
             domain="Eight software slicing tables: one arbitrary byte at position 0..7 in an 8-byte word.",
             assumptions="Zero seed and seven zero bytes; reflected polynomial 0x82F63B78. Not an arbitrary full round.",
             unwind=9,
+        ),
+        HarnessRequirement(
+            "bitmap::verification::block_bitmap_queries_match_readable_view",
+            domain="Arbitrary 0..=2 byte bitmaps and declared capacities 0..=17 blocks; every u32 block index and contiguous count for queries, counts and lowest free search.",
+            assumptions="Slice length at most 2 bytes; blocks per group at most 17; no restriction on stored bits, index or count.",
+            unwind=19,
+            covers=("no_contiguous_solution",),
+        ),
+        HarnessRequirement(
+            "bitmap::verification::block_bitmap_single_updates_commit_or_leave_bytes",
+            domain="Arbitrary 0..=2 byte bitmaps, declared capacity 0..=17 blocks and every u32 block index; allocate and free plus their inverse.",
+            assumptions="Slice length at most 2 bytes; blocks per group at most 17; no restriction on stored bits or index.",
+            unwind=2,
+        ),
+        HarnessRequirement(
+            "bitmap::verification::block_bitmap_batch_updates_commit_or_leave_bytes",
+            domain="Arbitrary 0..=2 byte bitmaps, declared capacity 0..=17 blocks and every u32 start and count; allocate_range and free_range plus their inverse and failure bytes.",
+            assumptions="Slice length at most 2 bytes; blocks per group at most 17; no restriction on stored bits, start or count.",
+            unwind=19,
+            covers=(
+                "cross_byte_success",
+                "out_of_range_after_prefix",
+                "conflict_before_out_of_range",
+            ),
+        ),
+        HarnessRequirement(
+            "bitmap::verification::block_bitmap_u32_max_boundary_requests",
+            domain="Arbitrary 0..=2 byte bitmaps and declared capacities 0..=17 blocks; count 0 and count 2 requests at start u32::MAX for allocate_range and free_range.",
+            assumptions="Slice length at most 2 bytes; blocks per group at most 17; no restriction on stored bits.",
+            unwind=2,
+        ),
+        HarnessRequirement(
+            "bitmap::verification::block_allocator_scans_and_updates_bitmap",
+            domain="Arbitrary 0..=2 byte bitmaps, declared capacity 0..=17 blocks, all u32 counts and start indices, and descriptor reported-free 0 or 1; alloc_block_in_group, alloc_contiguous_blocks, free_block and free_blocks on group 0 with first data block 0.",
+            assumptions="Slice length at most 2 bytes; blocks per group at most 17; all stored bits arbitrary; descriptor reports 0 or 1 free blocks; group 0 starts at block 0.",
+            unwind=19,
+            covers=(
+                "allocator_cross_byte_allocation",
+                "allocator_no_solution",
+                "allocator_zero_count_rejected",
+            ),
         ),
     ),
 )
