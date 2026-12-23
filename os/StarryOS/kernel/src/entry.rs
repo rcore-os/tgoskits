@@ -6,11 +6,11 @@ use alloc::{
 use ax_runtime::hal::cpu::user::UserContext;
 
 use crate::{
-    file::{FD_TABLE, FileTable, new_file_table_scope},
+    file::{FD_TABLE, FileTable, FileTableScope, PreparedFileTable},
     mm::{MmHandle, load_user_app, new_user_image_builder},
     namespace::NsProxy,
     pseudofs::{self, dev::tty},
-    sync::{Mutex, RawSpinRwLock},
+    sync::Mutex,
     task::{
         PidReservation, PidReservationKind, Process, ProcessData, ProcessDataInit, ProcessImage,
         ROOT_PID_NS, Tgid, Thread, Tid, TidNumber, UserThreadOptions, new_user_task,
@@ -167,9 +167,11 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
         .expect("Failed to attach init process to cgroup root");
 
     let mut scope = scope_local::Scope::new();
-    let mut fd_table = FileTable::new();
+    let mut fd_table = FileTable::try_new().expect("init file table allocation failed");
     crate::file::add_stdio(&mut fd_table).expect("Failed to add stdio");
-    *FD_TABLE.scope_mut(&mut scope) = new_file_table_scope(Arc::new(RawSpinRwLock::new(fd_table)));
+    let prepared_files =
+        PreparedFileTable::from_table(fd_table).expect("init file table scope allocation failed");
+    *FD_TABLE.scope_mut(&mut scope) = Some(FileTableScope::install(prepared_files));
 
     let thr = Thread::new(
         identity.clone(),
