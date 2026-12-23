@@ -78,7 +78,7 @@ impl Mountpoint {
     /// Updates only this mount's options. The closure runs outside VFS locks
     /// and may be retried. A conflicting new restriction returns `ResourceBusy`.
     pub fn update_mount_options(&self, update: impl Fn(&mut MountOptions)) -> VfsResult<()> {
-        self.update_options(None, update)
+        self.update_options(None, update, || true)
     }
 
     /// Remounts the filesystem and this mount with the same read-only setting.
@@ -95,22 +95,30 @@ impl Mountpoint {
         if !readonly {
             self.root.filesystem().remount_read_write()?;
         }
-        self.update_options(Some(readonly), |options| {
-            update(options);
-            options.flags.set(MountFlags::READ_ONLY, readonly);
-        })
+        self.update_options(
+            Some(readonly),
+            |options| {
+                update(options);
+                options.flags.set(MountFlags::READ_ONLY, readonly);
+            },
+            || true,
+        )
     }
 
-    fn update_options(
+    pub(super) fn update_options(
         &self,
         filesystem_readonly: Option<bool>,
         update: impl Fn(&mut MountOptions),
+        admitted: impl Fn() -> bool,
     ) -> VfsResult<()> {
         loop {
             let observed = self.mount_options();
             let mut options = observed;
             update(&mut options);
             let mut topology = TopologyUpdate::publication(self.domain());
+            if !admitted() {
+                return Err(VfsError::InvalidInput);
+            }
             {
                 let mut policy = self.filesystem_state.write_policy.lock();
                 if observed != self.mount_options() {

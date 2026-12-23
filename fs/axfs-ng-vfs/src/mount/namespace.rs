@@ -385,17 +385,10 @@ impl MountNamespace {
     ) -> VfsResult<()> {
         let root = self.root_mount();
         root.check_domain(mountpoint)?;
-        let mut topology = TopologyUpdate::publication(root.domain());
-        if !self.contains_mountpoint_locked(mountpoint)
-            && !detached.is_some_and(|handle| handle.is_anonymous_root_locked(mountpoint))
-        {
-            return Err(VfsError::InvalidInput);
-        }
-        let mut options = mountpoint.mount_options();
-        update(&mut options);
-        mountpoint.set_mount_options(options)?;
-        topology.changed_at(mountpoint);
-        Ok(())
+        mountpoint.update_options(None, update, || {
+            self.contains_mountpoint_locked(mountpoint)
+                || detached.is_some_and(|handle| handle.is_anonymous_root_locked(mountpoint))
+        })
     }
 
     /// Changes propagation without treating an inherited attachment lock as an
