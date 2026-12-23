@@ -69,7 +69,7 @@ case "$inner_arch" in
         kernel="$esp/BOOTX64.EFI"
         initramfs="$esp/initramfs.cpio"
         objcopy -O binary "$NESTED_KERNEL" "$kernel"
-        printf 'console=uart8250,io,0x3f8 rdinit=/init -- %s\n' "$id" > "$esp/cmdline.txt"
+        printf 'console=ttyS0 rdinit=/init -- %s\n' "$id" > "$esp/cmdline.txt"
 
         firmware=$(cargo xtask ovmf --arch x86_64)
         code=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["code"])' <<<"$firmware")

@@ -28,7 +28,7 @@ bash apps/starry/nested-qemu/run.sh --inner-arch x86_64
 
 [目标构建配置](inner-x86_64.toml)通过 `qemu-x86_64` preset 构建一份单核 EFI 内核，产物放在独立的 `target/nested-qemu-inner/`，避免与外层的同名 x86_64 内核共用输出路径。脚本从 ELF 取出 EFI 映像，写入同一 ESP 的 `EFI/BOOT/BOOTX64.EFI`、`cmdline.txt` 与 `initramfs.cpio`。已有目标时，`NESTED_KERNEL` 接受按上述 preset 生成的 x86_64 ELF。内层使用 q35、单核 TCG 和 512 MiB 内存。OVMF VARS 与可写 FAT 启动盘都使用逐轮副本。
 
-本场景用 `console=uart8250,io,0x3f8` 按 q35 的 COM1 I/O 地址指定控制台，使内核能为 PID 1 打开 `/dev/console`。此内层目标使用直接运行模式。
+本场景用 `console=ttyS0` 选择 q35 上按运行时编号注册的串口。TGOSKits 中的编号选择与 PID 1 控制台初始化分别由 #3517 和 #3521 更新。内层启动时可在串口核对 `/dev/console` 绑定到 `ttyS0`，随后由 PID 1 输出测例标记。此内层目标使用直接运行模式。
 
 ### 1.3 通过 Codex 运行 RISC-V 内层客机
 
