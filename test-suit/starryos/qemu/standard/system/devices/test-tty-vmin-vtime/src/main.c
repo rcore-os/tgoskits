@@ -267,6 +267,36 @@ static void report(const char *name, int ok, ssize_t ret, int interrupted,
     check(name, ok, detail);
 }
 
+// Drainer for the big-write regression: collects what reaches the master
+// while the writer thread submits a >4 KiB buffer, then idles out after 500ms
+// of silence. The pty ring is 4 KiB and its backpressure arrives with #3317,
+// so "everything delivered" is not asserted here — only the submission count
+// and the integrity of the delivered prefix.
+struct big_write_drain {
+    int fd;
+    char *buf;
+    size_t cap;
+    size_t got;
+};
+
+static void *big_write_drainer(void *arg)
+{
+    struct big_write_drain *d = arg;
+    for (;;) {
+        struct pollfd pfd = {.fd = d->fd, .events = POLLIN, .revents = 0};
+        int pr = poll(&pfd, 1, 500);
+        if (pr <= 0)
+            break;
+        ssize_t r = read(d->fd, d->buf + d->got, d->cap - d->got);
+        if (r <= 0)
+            break;
+        d->got += (size_t)r;
+        if (d->got >= d->cap)
+            break;
+    }
+    return NULL;
+}
+
 // Minimal io_uring ABI for the positioned-read regression.  Linux dispatches
 // IORING_OP_READ/READV through the file's read_iter with no FMODE_PREAD gate
 // (fs/io_uring/rw.c), unlike the synchronous pread64/preadv syscalls.
@@ -1947,6 +1977,71 @@ int main(void)
                       detail);
             }
         }
+    }
+
+    // 26c. write(2)/writev(2) requests larger than the 4 KiB session bounce
+    //      buffer must submit the whole user buffer — Linux n_tty_write loops
+    //      over it. The old one-shot pull returned at most 4096 for an 8192
+    //      byte request (review 6462325214 row write/writev).
+    if (drain(), set_cc(1, 0) != 0) {
+        check("write_8192_submits_whole_buffer", 0, "tcsetattr failed");
+        check("writev_8192_submits_whole_buffer", 0, "tcsetattr failed");
+    } else {
+        enum { TOTAL = 8192 };
+        char *sent = malloc(TOTAL);
+        char *back = malloc(TOTAL);
+        if (!sent || !back) {
+            check("write_8192_submits_whole_buffer", 0, "malloc failed");
+            check("writev_8192_submits_whole_buffer", 0, "malloc failed");
+        } else {
+            pthread_t th;
+            struct big_write_drain d = {master_fd, back, TOTAL, 0};
+            ssize_t ret;
+            memset(sent, 'W', TOTAL);
+            memset(back, 0, TOTAL);
+            if (pthread_create(&th, NULL, big_write_drainer, &d) != 0) {
+                check("write_8192_submits_whole_buffer", 0,
+                      "pthread_create failed");
+            } else {
+                ret = write(slave_fd, sent, TOTAL);
+                pthread_join(th, NULL);
+                char detail[160];
+                snprintf(detail, sizeof detail,
+                         "ret=%zd delivered=%zu (want ret=%d, delivered>=4096 "
+                         "as sent prefix)",
+                         ret, d.got, TOTAL);
+                check("write_8192_submits_whole_buffer",
+                      ret == TOTAL && d.got >= 4096 &&
+                          memcmp(back, sent, d.got) == 0,
+                      detail);
+            }
+
+            // writev twin: the same whole-buffer submission through the
+            // iovec cursor.
+            d.got = 0;
+            memset(back, 0, TOTAL);
+            {
+                struct iovec iov[2] = {{sent, 4096}, {sent + 4096, 4096}};
+                if (pthread_create(&th, NULL, big_write_drainer, &d) != 0) {
+                    check("writev_8192_submits_whole_buffer", 0,
+                          "pthread_create failed");
+                } else {
+                    ret = writev(slave_fd, iov, 2);
+                    pthread_join(th, NULL);
+                    char detail[160];
+                    snprintf(detail, sizeof detail,
+                             "ret=%zd delivered=%zu (want ret=%d, "
+                             "delivered>=4096 as sent prefix)",
+                             ret, d.got, TOTAL);
+                    check("writev_8192_submits_whole_buffer",
+                          ret == TOTAL && d.got >= 4096 &&
+                              memcmp(back, sent, d.got) == 0,
+                          detail);
+                }
+            }
+        }
+        free(sent);
+        free(back);
     }
 
     // 27. Once the last slave fd closes, a PTY master AIO read completes
