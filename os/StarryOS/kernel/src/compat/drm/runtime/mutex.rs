@@ -6,11 +6,14 @@
 use core::mem;
 
 #[cfg(any(not(test), axtest))]
-use ax_task::sync::{InterruptibleMutexExt, Mutex as PiMutex, PiWaitError};
+use ax_task::sync::{InterruptibleMutexExt, PiWaitError};
 #[cfg(any(not(test), axtest))]
 use lock_api::RawMutex;
 
-use crate::compat::drm::runtime::{signal, types::Mutex};
+use crate::compat::drm::runtime::{
+    signal,
+    types::{Mutex, PiMutex},
+};
 #[cfg(all(test, not(axtest)))]
 use crate::compat::drm::test_support::{host_wait_timeout_until, host_wake_all};
 
@@ -21,10 +24,7 @@ impl Mutex {
     /// Creates an unlocked mutex for the active runtime.
     pub const fn new() -> Self {
         Self {
-            #[cfg(any(not(test), axtest))]
             inner: PiMutex::new(()),
-            #[cfg(all(test, not(axtest)))]
-            inner: spin::Mutex::new(()),
         }
     }
 

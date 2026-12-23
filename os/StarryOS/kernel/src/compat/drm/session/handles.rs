@@ -4,10 +4,13 @@
 use alloc::vec::Vec;
 use core::mem;
 
-use crate::compat::drm::runtime::config::{EBUSY, ENOMEM};
+use crate::compat::drm::runtime::{
+    config::{EBUSY, ENOMEM},
+    types::PiMutex,
+};
 
 /// Per-client, one-based handles with lowest-free-number reuse.
-pub struct Handles<T>(spin::Mutex<Slots<T>>);
+pub struct Handles<T>(PiMutex<Slots<T>>);
 
 struct Slots<T> {
     entries: Vec<Option<T>>,
@@ -22,7 +25,7 @@ impl<T> Default for Handles<T> {
 
 impl<T> Handles<T> {
     pub(crate) const fn new() -> Self {
-        Self(spin::Mutex::new(Slots {
+        Self(PiMutex::new(Slots {
             entries: Vec::new(),
             first_free: 0,
         }))

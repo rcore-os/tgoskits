@@ -311,6 +311,10 @@ unsafe extern "C" fn release_final(refcount: *mut Kref) {
 
 /// Push an absolute monotonic deadline to the fence's driver hook.
 ///
+/// The hook borrows the fence and may run under an unrelated raw guard.
+/// It must not block or synchronously dispose of a displaced final reference.
+/// Composite hooks forward the same deadline outside their own slot locks.
+///
 /// # Safety
 /// `fence` must be null or point to a live fence held by the caller. Its ops
 /// table, deadline callback, and callback-owned state must remain valid for the

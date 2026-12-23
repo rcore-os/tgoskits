@@ -32,8 +32,11 @@ use crate::{
             gem_types::DrmGemObject,
         },
         device::{private_for_open, private_from_device, private_from_file},
-        runtime::config::{
-            CONFIG_HZ, EBUSY, EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE,
+        runtime::{
+            config::{
+                CONFIG_HZ, EBUSY, EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ETIME, PAGE_SIZE,
+            },
+            types::PiMutex,
         },
         session::{
             descriptor::reserve_fd, device_types::DrmDevice, file::OpenFile, file_types::DrmFile,
@@ -58,7 +61,7 @@ const DMA_RESV_USAGE_READ: u32 = 2;
 static NEXT_CONTEXT: AtomicU64 = AtomicU64::new(1);
 
 struct FilePrivate {
-    state: spin::Mutex<FileState>,
+    state: PiMutex<FileState>,
 }
 
 struct FileState {
@@ -112,7 +115,7 @@ pub(crate) unsafe extern "C" fn open(_dev: *mut DrmDevice, file: *mut DrmFile) -
         return NEG_EINVAL;
     }
     let Ok(private) = Box::try_new(FilePrivate {
-        state: spin::Mutex::new(FileState {
+        state: PiMutex::new(FileState {
             context: None,
             context_init: 0,
             num_rings: 1,

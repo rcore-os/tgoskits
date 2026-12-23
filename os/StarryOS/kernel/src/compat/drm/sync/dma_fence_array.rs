@@ -31,8 +31,6 @@ use crate::compat::drm::{
 struct DmaFenceArrayCallback {
     callback: DmaFenceCb,
     array: *mut DmaFenceArray,
-    member: *mut DmaFence,
-    cleanup_work: WorkItem,
 }
 
 /// Composite fence header. Its member callback nodes are stored inline after
@@ -47,7 +45,6 @@ pub struct DmaFenceArray {
     first_error: AtomicI32,
     fences: *mut *mut DmaFence,
     work: WorkItem,
-    final_member: *mut DmaFence,
     callbacks: [MaybeUninit<DmaFenceArrayCallback>; 0],
 }
 
@@ -179,8 +176,6 @@ pub unsafe extern "C" fn dma_fence_array_create(
                     func: None,
                 },
                 array,
-                member: *fences.add(index),
-                cleanup_work: WorkItem::new(array_member_cleanup),
             });
         }
         dma_fence_init(
@@ -263,8 +258,7 @@ pub unsafe fn dma_fence_array_create_owned(
 /// reported in.
 ///
 /// # Safety
-/// `work` must be the `work` field of a live array scheduled by
-/// `array_member_signaled`.
+/// The unique last slot transferred the shared array reference to `work`.
 unsafe fn array_deferred_work(work: *mut WorkItem) {
     // SAFETY: `work` is embedded in a live array, so the offset subtraction
     // recovers the enclosing header.
@@ -273,33 +267,19 @@ unsafe fn array_deferred_work(work: *mut WorkItem) {
             .cast::<u8>()
             .sub(offset_of!(DmaFenceArray, work))
             .cast::<DmaFenceArray>();
-        // The callback's array reference pins every member, including the
-        // producer's lock, until that producer has fully exited its guard.
-        dma_fence_synchronize_callbacks((*array).final_member);
+        // Zero pending means every callback has counted down, but producers
+        // may still be leaving their raw guards. Pin the entire immutable
+        // member set until each has crossed its own lock, one lock at a time.
+        for index in 0..(*array).num_fences {
+            dma_fence_synchronize_callbacks(*(*array).fences.add(index as usize));
+        }
         dma_fence_signal(ptr::addr_of_mut!((*array).base));
         dma_fence_put(ptr::addr_of_mut!((*array).base));
     }
 }
 
-/// # Safety
-/// A non-final member callback transferred its array reference to this item.
-unsafe fn array_member_cleanup(work: *mut WorkItem) {
-    // SAFETY: The inline item remains live through its owned array reference.
-    unsafe {
-        let node = work
-            .byte_sub(offset_of!(DmaFenceArrayCallback, cleanup_work))
-            .cast::<DmaFenceArrayCallback>();
-        let array = (*node).array;
-        let member = (*node).member;
-        dma_fence_synchronize_callbacks(member);
-        dma_fence_put(ptr::addr_of_mut!((*array).base));
-        // The put can free this inline node; no access follows it.
-    }
-}
-
-/// Member callback: records the member's error and counts it off. The last
-/// member schedules deferred completion; every other slot defers disposal of
-/// its parent reference until it has left the producing member's raw guard.
+/// The last slot transfers the shared reference to the sole work item.
+/// No callback may touch the array after retiring its slot.
 ///
 /// # Safety
 /// `callback` must be the callback field of a live `DmaFenceArrayCallback`, and
@@ -312,13 +292,7 @@ unsafe extern "C" fn array_member_signaled(member: *mut DmaFence, callback: *mut
         let array = (*node).array;
         record_member_error(array, (*member).error);
         if atomic_sub_and_test(1, &(*array).num_pending) {
-            // Only the final member transfers its reference to the worker.
-            (*array).final_member = member;
             assert!(queue_work(&raw mut (*array).work));
-        } else {
-            // A different worker may already have consumed the final member's
-            // reference. This callback can therefore own the last array ref.
-            assert!(queue_work(ptr::addr_of_mut!((*node).cleanup_work)));
         }
     }
 }
@@ -335,12 +309,14 @@ unsafe extern "C" fn array_enable_signaling(fence: *mut DmaFence) -> bool {
     // callback slot is within the allocation sized in `dma_fence_array_create`.
     unsafe {
         let array = fence.cast::<DmaFenceArray>();
+        // One reference covers all slots, including those not registered yet.
+        // The claimant independently pins the array throughout this loop.
+        dma_fence_get(fence);
+        let mut published = false;
         for index in 0..(*array).num_fences {
             let slot = ptr::addr_of_mut!((*array).callbacks)
                 .cast::<DmaFenceArrayCallback>()
                 .add(index as usize);
-            // Each armed callback keeps the array alive until it fires.
-            dma_fence_get(ptr::addr_of_mut!((*array).base));
             let member = *(*array).fences.add(index as usize);
             let result = dma_fence_add_callback(
                 member,
@@ -348,17 +324,22 @@ unsafe extern "C" fn array_enable_signaling(fence: *mut DmaFence) -> bool {
                 array_member_signaled,
             );
             if result == 0 {
-                // Ownership transferred. The callback/worker may already have
-                // run; never access this slot after the successful add.
+                // The callback may already have run. Never revisit its slot.
+                published = true;
                 continue;
             }
             assert_eq!(result, -crate::compat::drm::runtime::config::ENOENT);
-            // No callback was published for this slot. The claimant holds a
-            // separate parent reference, so returning this provisional one
-            // cannot destroy the parent or its immutable members.
             record_member_error(array, dma_fence_get_status(member));
-            atomic_sub_and_test(1, &(*array).num_pending);
-            dma_fence_put(ptr::addr_of_mut!((*array).base));
+            if atomic_sub_and_test(1, &(*array).num_pending) {
+                if published {
+                    // A prior callback may still be inside its signal guard.
+                    assert!(queue_work(&raw mut (*array).work));
+                } else {
+                    // All members were already complete. Only the claimant
+                    // used the extra reference, so this cannot be a final put.
+                    dma_fence_put(fence);
+                }
+            }
         }
         (*array).num_pending.counter.load(Ordering::Acquire) != 0
     }
@@ -469,4 +450,4 @@ unsafe extern "C" fn array_set_deadline(fence: *mut DmaFence, deadline: i64) {
     }
 }
 
-const _: [(); 56] = [(); core::mem::size_of::<DmaFenceArrayCallback>()];
+const _: [(); 32] = [(); core::mem::size_of::<DmaFenceArrayCallback>()];

@@ -5,7 +5,6 @@
 use alloc::{boxed::Box, string::String};
 use core::{
     ffi::{c_char, c_void},
-    marker::PhantomData,
     mem::{offset_of, size_of},
     ptr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -31,7 +30,7 @@ use crate::compat::drm::{
     runtime::{
         config::GFP_KERNEL,
         memory::{kfree, kmalloc},
-        types::{DmaFence, DmaFenceOps, RawLock},
+        types::{DmaFence, DmaFenceOps, RawLock, RtSpinLock},
         worker,
         workqueue::{WorkItem, queue_work},
     },
@@ -64,52 +63,66 @@ struct PendingFence<Owner> {
     event: *mut DrmPendingVblankEvent,
 }
 
-struct PendingList<Owner> {
-    head: usize,
-    tail: usize,
-    owner: PhantomData<Owner>,
+/// An intrusive FIFO. Each queue owns its nodes until a polling pass
+/// detaches them. A pass may append the unconfirmed suffix in one splice.
+struct PendingList<T> {
+    head: *mut T,
+    tail: *mut T,
 }
 
-impl<Owner> Default for PendingList<Owner> {
+trait PendingNode: Sized {
+    fn next(&mut self) -> &mut *mut Self;
+}
+
+impl<Owner> PendingNode for PendingFence<Owner> {
+    fn next(&mut self) -> &mut *mut Self {
+        &mut self.next
+    }
+}
+
+impl PendingNode for PendingNative {
+    fn next(&mut self) -> &mut *mut Self {
+        &mut self.next
+    }
+}
+
+impl<T> Default for PendingList<T> {
     fn default() -> Self {
         Self {
-            head: 0,
-            tail: 0,
-            owner: PhantomData,
+            head: ptr::null_mut(),
+            tail: ptr::null_mut(),
         }
     }
 }
 
-/// Queue of native display obligations. Each node owes a terminal result, an
-/// event delivery, the release of the replaced image view and the read
-/// boundary of the replaced scanout.
-#[derive(Default)]
-struct NativeList {
-    head: usize,
-    tail: usize,
-}
+impl<T: PendingNode> PendingList<T> {
+    /// # Safety
+    /// Transfer exclusive ownership of one initialized, detached node.
+    unsafe fn push(&mut self, node: *mut T) {
+        // SAFETY: The incoming node is exclusively owned and initialized.
+        unsafe { *(*node).next() = ptr::null_mut() };
+        self.append(Self {
+            head: node,
+            tail: node,
+        });
+    }
 
-impl NativeList {
-    fn push(&mut self, node: *mut PendingNative) {
-        debug_assert!(!node.is_null());
-        // SAFETY: 'node' is non-null, aligned and points to a newly allocated
-        // PendingNative whose ownership transfers to this list.
-        unsafe { (*node).next = ptr::null_mut() };
-        let tail = self.tail as *mut PendingNative;
-        if tail.is_null() {
-            self.head = node as usize;
+    fn append(&mut self, other: Self) {
+        if other.head.is_null() {
+            return;
+        }
+        if self.tail.is_null() {
+            *self = other;
         } else {
-            // SAFETY: 'tail' was stored from a live node of this list.
-            unsafe { (*tail).next = node };
+            // SAFETY: The lists own disjoint live nodes. Only the exclusive
+            // list owner can mutate the current tail or transfer it.
+            unsafe { *(*self.tail).next() = other.head };
+            self.tail = other.tail;
         }
-        self.tail = node as usize;
     }
 
-    fn take(&mut self) -> *mut PendingNative {
-        let head = self.head as *mut PendingNative;
-        self.head = 0;
-        self.tail = 0;
-        head
+    fn take(&mut self) -> *mut T {
+        core::mem::take(self).head
     }
 }
 
@@ -131,50 +144,30 @@ struct PendingNative {
     release: Option<DisplayOperation<()>>,
 }
 
-impl<Owner> PendingList<Owner> {
-    fn push(&mut self, node: *mut PendingFence<Owner>) {
-        debug_assert!(!node.is_null());
-        // SAFETY: 'node' is guaranteed non-null, aligned, and pointing to a newly allocated PendingFence node.
-        unsafe { (*node).next = ptr::null_mut() };
-        let tail = self.tail as *mut PendingFence<Owner>;
-        if tail.is_null() {
-            self.head = node as usize;
-        } else {
-            // SAFETY: 'tail' is non-null and was previously stored from a valid allocated PendingFence node.
-            unsafe { (*tail).next = node };
-        }
-        self.tail = node as usize;
-    }
-
-    fn take(&mut self) -> *mut PendingFence<Owner> {
-        let head = self.head as *mut PendingFence<Owner>;
-        self.head = 0;
-        self.tail = 0;
-        head
-    }
-}
-
+// IRQ notification only requests work. Submission, display publication,
+// worker and pump manipulate the lists in task context. Detach before polling.
 struct CompletionQueue {
     work: core::cell::UnsafeCell<WorkItem>,
-    pending: spin::Mutex<PendingList<RenderSession>>,
-    native: spin::Mutex<NativeList>,
+    pending: RtSpinLock<PendingList<PendingFence<RenderSession>>>,
+    native: RtSpinLock<PendingList<PendingNative>>,
     requested: AtomicBool,
 }
 
 // SAFETY: `work` is initialized once before publication and is only queued via
-// workqueue; `pending` serializes all token ownership and `requested` only
+// workqueue; each RT lock serializes its list and `requested` only
 // merges wakeups.
 unsafe impl Sync for CompletionQueue {}
 // SAFETY: the work item has stable storage and is only accessed through the
-// workqueue API; the pending list is protected by its spin lock.
+// workqueue API. Each list transfers its owned device session and retained
+// references to exactly one polling task under the corresponding RT lock.
 unsafe impl Send for CompletionQueue {}
 
 impl CompletionQueue {
     fn new(worker: unsafe fn(*mut WorkItem)) -> Self {
         Self {
             work: core::cell::UnsafeCell::new(WorkItem::new(worker)),
-            pending: spin::Mutex::new(PendingList::default()),
-            native: spin::Mutex::new(NativeList::default()),
+            pending: RtSpinLock::new(PendingList::default()),
+            native: RtSpinLock::new(PendingList::default()),
             requested: AtomicBool::new(false),
         }
     }
@@ -312,8 +305,8 @@ impl PreparedRenderFence {
                     event_crtc: ptr::null_mut(),
                     event: ptr::null_mut(),
                 });
+                queue.pending.lock().push(node);
             }
-            queue.pending.lock().push(node);
             schedule_completion_worker();
         }
         self.fence.clone()
@@ -458,8 +451,8 @@ impl NativeReservation {
                     release: None,
                 },
             );
+            queue.native.lock().push(self.node);
         }
-        queue.native.lock().push(self.node);
         schedule_completion_worker();
     }
 }
@@ -599,20 +592,11 @@ fn poll_pending_completions() -> usize {
         return 0;
     };
     let native = poll_native_completions(queue);
-    let mut pending = PendingList::default();
-    pending.head = queue.pending.lock().take() as usize;
+    let mut pending = core::mem::take(&mut *queue.pending.lock());
     let confirmed = poll_completions(&mut pending, RenderSession::completion_status);
     // Keep every unconfirmed owner pinned, without blocking unrelated
     // contexts/rings behind it. IRQ service and the pump schedule later passes.
-    let mut node = pending.take();
-    let mut shared = queue.pending.lock();
-    while !node.is_null() {
-        // SAFETY: The detached list exclusively owns these live nodes.
-        let next = unsafe { (*node).next };
-        shared.push(node);
-        node = next;
-    }
-    drop(shared);
+    queue.pending.lock().append(pending);
     native + confirmed
 }
 
@@ -620,12 +604,9 @@ fn poll_pending_completions() -> usize {
 /// soon as its terminal result, event delivery and replaced-use release are
 /// all published; the rest return to the shared queue.
 fn poll_native_completions(queue: &CompletionQueue) -> usize {
-    let mut detached = NativeList {
-        head: queue.native.lock().take() as usize,
-        ..NativeList::default()
-    };
+    let mut detached = core::mem::take(&mut *queue.native.lock());
     let mut node = detached.take();
-    let mut keep = NativeList::default();
+    let mut keep = PendingList::default();
     let mut confirmed = 0;
     while !node.is_null() {
         // SAFETY: The detached list exclusively owns every node in it.
@@ -634,18 +615,12 @@ fn poll_native_completions(queue: &CompletionQueue) -> usize {
         if unsafe { poll_native_node(node) } {
             confirmed += 1;
         } else {
-            keep.push(node);
+            // SAFETY: The detached pass retains exclusive ownership of this live node.
+            unsafe { keep.push(node) };
         }
         node = next;
     }
-    let mut shared = queue.native.lock();
-    let mut node = keep.take();
-    while !node.is_null() {
-        // SAFETY: The keeper list exclusively owns these live nodes.
-        let next = unsafe { (*node).next };
-        shared.push(node);
-        node = next;
-    }
+    queue.native.lock().append(keep);
     confirmed
 }
 
@@ -759,8 +734,8 @@ unsafe fn finish_native_node(node: *mut PendingNative) -> bool {
 /// passes, when the shared queue owns every node.
 fn completions_pending() -> bool {
     COMPLETIONS.get().is_some_and(|queue| {
-        let native = queue.native.lock().head != 0;
-        native || queue.pending.lock().head != 0
+        let native = !queue.native.lock().head.is_null();
+        native || !queue.pending.lock().head.is_null()
     })
 }
 
@@ -815,7 +790,7 @@ unsafe fn completion_worker(_work: *mut WorkItem) {
 /// stopping device loss authorizes dropping the queue's resource owners.
 /// Returns how many tokens the pass confirmed terminal.
 fn poll_completions<Owner>(
-    pending: &mut PendingList<Owner>,
+    pending: &mut PendingList<PendingFence<Owner>>,
     mut status: impl FnMut(&Owner, Completion) -> Result<CompletionStatus, GpuError>,
 ) -> usize {
     let mut confirmed = 0;
@@ -849,7 +824,8 @@ fn poll_completions<Owner>(
                 dma_fence_put(fence);
             }
         } else {
-            pending.push(node);
+            // SAFETY: The detached pass retains exclusive ownership of this live node.
+            unsafe { pending.push(node) };
         }
         node = next;
     }
@@ -913,8 +889,9 @@ pub(in crate::compat::drm) mod tests {
         // SAFETY: Stack GEM shells retain their original references throughout
         // the test; the production queue takes and releases only extra pins.
         unsafe {
-            let mut objects: [DrmGemObject; 3] = core::array::from_fn(|_| DrmGemObject::default());
-            let mut fences = [ptr::null_mut(); 3];
+            let mut arrivals = PendingList::default();
+            let mut objects: [DrmGemObject; 4] = core::array::from_fn(|_| DrmGemObject::default());
+            let mut fences = [ptr::null_mut(); 4];
             for (index, object) in objects.iter_mut().enumerate() {
                 crate::compat::drm::runtime::memory::kref_init(ptr::addr_of_mut!(object.refcount));
                 drm_gem_object_get(object);
@@ -934,7 +911,11 @@ pub(in crate::compat::drm) mod tests {
                     event_crtc: ptr::null_mut(),
                     event: ptr::null_mut(),
                 });
-                pending.push(node);
+                if index == 3 {
+                    arrivals.push(node);
+                } else {
+                    pending.push(node);
+                }
             }
             assert_ne!(
                 (*fences[0]).context,
@@ -949,16 +930,25 @@ pub(in crate::compat::drm) mod tests {
             assert!(!dma_fence_is_signaled(fences[0]));
             assert!(dma_fence_is_signaled(fences[1]));
             assert!(!dma_fence_is_signaled(fences[2]));
-            for (object, expected) in objects.iter().zip([2, 1, 2]) {
+            for (object, expected) in objects.iter().zip([2, 1, 2, 2]) {
                 assert_eq!(
                     crate::compat::drm::runtime::memory::kref_read(&object.refcount),
                     expected
                 );
             }
+            // A submission arrived while polling. Requeue both survivors
+            // behind it, preserving FIFO order and all three pins.
+            arrivals.append(pending);
+            let mut pending = arrivals;
+            let mut order = [3, 0, 2].into_iter();
             // A transient query failure did not authorize freeing backing.
             // DeviceLost is the RDIF guarantee that all DMA has stopped.
-            poll_completions(&mut pending, |_, _| Err(GpuError::DeviceLost));
-            assert_eq!(pending.head, 0);
+            poll_completions(&mut pending, |owner, _| {
+                assert_eq!(Some(*owner), order.next());
+                Err(GpuError::DeviceLost)
+            });
+            assert_eq!(order.next(), None);
+            assert!(pending.head.is_null());
             for (index, fence) in fences.into_iter().enumerate() {
                 assert!(dma_fence_is_signaled(fence));
                 assert_eq!((*fence).error, if index == 1 { 0 } else { NEG_EIO });

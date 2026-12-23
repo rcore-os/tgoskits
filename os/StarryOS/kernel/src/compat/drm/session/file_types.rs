@@ -15,7 +15,7 @@ use linux_drm_uapi::uapi_drm_types::DrmEvent;
 
 use crate::compat::drm::{
     buffer::prime_cache::PrimeCache,
-    runtime::types::{DmaFence, ListHead, Mutex, TaskSpinLock},
+    runtime::types::{DmaFence, ListHead, Mutex, PiMutex, TaskSpinLock},
     session::{auth_types::DrmMaster, device_types::DrmDevice},
     sync::completion::Completion,
 };
@@ -128,7 +128,7 @@ pub struct DrmFile {
 
 /// A file owns its bounded, printable client label. Zero bytes represent
 /// the empty suffix, including the initial all-zero file state.
-pub struct ClientName(spin::Mutex<[u8; Self::CAPACITY]>);
+pub struct ClientName(PiMutex<[u8; Self::CAPACITY]>);
 
 impl Drop for DrmFile {
     fn drop(&mut self) {
@@ -140,7 +140,7 @@ impl Drop for DrmFile {
 
 impl Default for ClientName {
     fn default() -> Self {
-        Self(spin::Mutex::new([0; Self::CAPACITY]))
+        Self(PiMutex::new([0; Self::CAPACITY]))
     }
 }
 

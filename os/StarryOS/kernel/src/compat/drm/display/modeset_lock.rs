@@ -8,9 +8,6 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-#[cfg(any(not(test), axtest))]
-use ax_task::sync::PreemptGuard;
-
 #[cfg(all(test, not(axtest)))]
 use crate::compat::drm::test_support::{host_wait_timeout_until, host_wake_all};
 use crate::compat::drm::{
@@ -92,8 +89,6 @@ impl Contention {
 /// The caller retains the initialized lock. No blocking or callbacks are
 /// permitted while accessing contention metadata.
 unsafe fn inspect<T>(lock: *mut DrmModesetLock, f: impl FnOnce(&mut Contention) -> T) -> T {
-    #[cfg(any(not(test), axtest))]
-    let _guard = PreemptGuard::new();
     // SAFETY: The modeset object stays live during the operation.
     let mut state = unsafe { (*lock).state.lock() };
     f(&mut state)

@@ -40,11 +40,10 @@ unsafe fn is_chain(fence: *const DmaFence) -> bool {
 /// # Safety
 /// `chain` must point to a live chain link.
 unsafe fn load_prev_ref(chain: *mut DmaFenceChain) -> *mut DmaFence {
-    let _irq = ax_task::sync::PreemptIrqSaveGuard::new();
     // SAFETY: A retained chain owns the reference in its slot. Pruning
     // takes the same lock and drops the displaced reference after unlock.
     unsafe {
-        let slot = (*chain).prev.lock();
+        let slot = (*chain).prev.lock_irqsave();
         dma_fence_get(*slot)
     }
 }
@@ -83,7 +82,7 @@ pub unsafe extern "C" fn dma_fence_chain_init(
         (&raw mut (*chain).work).write(WorkItem::new(chain_deferred_work));
         (&raw mut (*chain).callback_fence)
             .write(core::sync::atomic::AtomicPtr::new(ptr::null_mut()));
-        (&raw mut (*chain).prev).write(spin::Mutex::new(prev));
+        (&raw mut (*chain).prev).write(ax_task::sync::RawSpinLock::new(prev));
         (&raw mut (*chain).callback).write(DmaFenceCb {
             node: ListHead {
                 next: ptr::null_mut(),
@@ -274,7 +273,7 @@ unsafe extern "C" fn chain_release(fence: *mut DmaFence) {
     // except through predecessor slots we are about to take apart.
     unsafe {
         let chain = fence.cast::<DmaFenceChain>();
-        let mut prev = *(*chain).prev.get_mut();
+        let mut prev = core::mem::take((*chain).prev.get_mut());
         while is_chain(prev)
             && (*prev)
                 .refcount
@@ -311,7 +310,7 @@ unsafe extern "C" fn chain_set_deadline(fence: *mut DmaFence, deadline: i64) {
             if !member.is_null() {
                 dma_fence_set_deadline(member, deadline);
             }
-            cursor = dma_fence_chain_walk(cursor);
+            cursor = walk_releasing(cursor, dma_fence_put_deferred);
         }
     }
 }
@@ -322,7 +321,8 @@ unsafe extern "C" fn chain_set_deadline(fence: *mut DmaFence, deadline: i64) {
 ///
 /// # Safety
 /// `fence` must be null or a live owned fence reference that the caller may
-/// relinquish to this function.
+/// relinquish to this function. Requires task context because the last put
+/// may run a destructor inline.
 pub unsafe extern "C" fn dma_fence_chain_walk(fence: *mut DmaFence) -> *mut DmaFence {
     // SAFETY: The public task-context walker transfers its owned reference.
     unsafe { walk_releasing(fence, dma_fence_put) }
@@ -381,8 +381,7 @@ unsafe fn prune_signaled_prefix(
 
             // Never call a driver or drop a reference under the slot lock.
             let swapped = {
-                let _irq = ax_task::sync::PreemptIrqSaveGuard::new();
-                let mut slot = (*chain).prev.lock();
+                let mut slot = (*chain).prev.lock_irqsave();
                 if *slot == candidate {
                     *slot = replacement;
                     true
@@ -452,7 +451,7 @@ pub unsafe fn dma_fence_chain_find_seqno_walk(fence: *mut *mut DmaFence, seqno: 
             if (*cursor).context != timeline || (*link).prev_seqno < seqno {
                 break;
             }
-            cursor = dma_fence_chain_walk(cursor);
+            cursor = walk_releasing(cursor, dma_fence_put_deferred);
         }
         *fence = cursor;
         dma_fence_put(start);

@@ -28,7 +28,7 @@ pub(crate) struct Contention {
 #[repr(C)]
 pub struct DrmModesetLock {
     pub(crate) mutex: Mutex,
-    pub(crate) state: spin::Mutex<Contention>,
+    pub(crate) state: ax_task::sync::RawSpinLock<Contention>,
     pub(crate) head: ListHead,
     #[cfg(any(not(test), axtest))]
     pub(crate) waiters: WaitQueue,
@@ -38,7 +38,7 @@ impl Default for DrmModesetLock {
     fn default() -> Self {
         Self {
             mutex: Mutex::new(),
-            state: spin::Mutex::new(Contention::default()),
+            state: ax_task::sync::RawSpinLock::new(Contention::default()),
             head: ListHead::default(),
             #[cfg(any(not(test), axtest))]
             waiters: WaitQueue::new(),

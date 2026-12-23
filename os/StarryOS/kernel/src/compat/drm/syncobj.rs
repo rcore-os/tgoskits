@@ -17,6 +17,7 @@ use crate::compat::drm::{
     runtime::{
         config::{EINVAL, ENOENT, ENOMEM, ERESTARTSYS, ETIME},
         signal::signal_pending_current,
+        types::PiMutex,
     },
     session::{descriptor::reserve_fd, handles::Handles},
     sync::fence::{
@@ -128,7 +129,7 @@ impl SyncobjState {
 
 /// Each published handle and driver lookup owns an independent reference.
 pub(super) struct DrmSyncobj {
-    state: spin::Mutex<SyncobjState>,
+    state: PiMutex<SyncobjState>,
     /// Direct task waits for one object.
     waiters: WaitQueue,
 }
@@ -136,7 +137,7 @@ pub(super) struct DrmSyncobj {
 impl DrmSyncobj {
     fn new() -> Result<Arc<Self>, i32> {
         Arc::try_new(Self {
-            state: spin::Mutex::new(SyncobjState {
+            state: PiMutex::new(SyncobjState {
                 fence: None,
                 pending_eventfds: FenceEvents::default(),
                 subscriptions: None,
@@ -468,7 +469,9 @@ mod tests {
     use super::*;
     use crate::{
         compat::drm::sync::dma_fence::dma_fence_signal,
-        task::{UserThreadOptions, kernel_thread_builder, new_test_user_thread, prepare_user_thread},
+        task::{
+            UserThreadOptions, kernel_thread_builder, new_test_user_thread, prepare_user_thread,
+        },
     };
 
     fn deadline_at(ns: u64) -> MonotonicDeadline {

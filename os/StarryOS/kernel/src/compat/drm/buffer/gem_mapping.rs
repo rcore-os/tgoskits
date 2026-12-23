@@ -12,6 +12,7 @@ use crate::compat::drm::{
     runtime::{
         config::{EACCES, EINVAL, ENODEV, ENOMEM, ENOSPC, PAGE_SIZE},
         memory::kref_get_unless_zero,
+        types::PiMutex,
     },
     session::{file::OpenFile, file_types::DrmFile},
 };
@@ -27,7 +28,7 @@ struct Entry {
 }
 
 #[derive(Default)]
-pub(crate) struct Offsets(spin::Mutex<Vec<Entry>>);
+pub(crate) struct Offsets(PiMutex<Vec<Entry>>);
 
 /// Prefer extending the last range. Once the tail fills, reuse interior gaps.
 fn vacant(entries: &[Entry], pages: u64) -> Result<(usize, u64), i32> {

@@ -204,6 +204,7 @@ mod tests {
         pause: AtomicBool,
         complete_in_arm: AtomicBool,
         deadline: AtomicI64,
+        prune_head: core::sync::atomic::AtomicPtr<DmaFence>,
         armed: WaitQueue,
     }
 
@@ -223,10 +224,22 @@ mod tests {
     }
 
     unsafe extern "C" fn deadline_leaf(fence: *mut DmaFence, deadline: i64) {
-        assert_eq!(validate_blocking_context(), Ok(()));
-        unsafe { &*fence.cast::<FenceOwner>() }
-            .deadline
-            .store(deadline, Ordering::Release);
+        // SAFETY: The caller pins this fixture for the entire hook.
+        let owner = unsafe { &*fence.cast::<FenceOwner>() };
+        owner.deadline.store(deadline, Ordering::Release);
+        let head = owner.prune_head.load(Ordering::Acquire);
+        if head.is_null() {
+            assert_eq!(validate_blocking_context(), Ok(()));
+        } else {
+            assert_eq!(deadline, 43210);
+            assert!(validate_blocking_context().is_err());
+            // SAFETY: The outer array retains head. Model a second traversal
+            // unlinking this cursor before the deadline walk resumes.
+            unsafe {
+                dma_fence_signal(fence);
+                assert_eq!(dma_fence_get_status(head), 1);
+            }
+        }
     }
 
     unsafe extern "C" fn release_fence(fence: *mut DmaFence) {
@@ -260,6 +273,7 @@ mod tests {
             pause: AtomicBool::new(false),
             complete_in_arm: AtomicBool::new(false),
             deadline: AtomicI64::new(0),
+            prune_head: Default::default(),
             armed: WaitQueue::new(),
         });
         let owner = Box::into_raw(owner);
@@ -620,6 +634,50 @@ mod tests {
         for owner in completed {
             owner.wait(0);
         }
+
+        // axtest has no runtime skip result. Keep the portable assertions
+        // above on UP and report the two-CPU subcase independently.
+        let cpus = ax_task::sched::cpu_topology_len().unwrap();
+        if cpus >= 2 {
+            composite_claim_does_not_delay_other_registrants_or_cancellation(cpus);
+            axtest::axtest_println!("DRM composite concurrent claim: PASS");
+        } else {
+            axtest::axtest_println!("DRM composite concurrent claim: SKIP (requires two CPUs)");
+        }
+    }
+
+    #[axtest::axtest]
+    fn composite_deadline_retires_pruned_cursor_outside_raw_guard() {
+        crate::compat::drm::runtime::init().unwrap();
+        let first = Arc::new(Released::default());
+        let outer = ax_task::sync::RawSpinLock::new(());
+        // SAFETY: The array takes the head and both links own their leaves.
+        // Only the deadline cursor retains the predecessor after pruning.
+        unsafe {
+            let one = fence(&first);
+            let two = crate::compat::drm::sync::dma_fence::dma_fence_allocate_private_stub(0);
+            assert!(!two.is_null());
+            let prev = dma_fence_chain_alloc();
+            let head = dma_fence_chain_alloc();
+            assert!(!prev.is_null() && !head.is_null());
+            dma_fence_chain_init(prev, ptr::null_mut(), one, 1);
+            dma_fence_chain_init(head, prev.cast(), two, 2);
+            (*one.cast::<FenceOwner>())
+                .prune_head
+                .store(head.cast(), Ordering::Release);
+            let parent = dma_fence_array_create_owned(
+                alloc::vec![head.cast()],
+                dma_fence_context_alloc(1),
+                1,
+            );
+            assert!(!parent.is_null());
+            {
+                let _guard = outer.lock_irqsave();
+                dma_fence_set_deadline(parent.cast(), 43210);
+            }
+            first.wait(0);
+            dma_fence_put(parent.cast());
+        }
     }
 
     #[axtest::axtest]
@@ -680,13 +738,11 @@ mod tests {
         }
     }
 
-    #[axtest::axtest]
-    fn composite_claim_does_not_delay_other_registrants_or_cancellation() {
+    fn composite_claim_does_not_delay_other_registrants_or_cancellation(cpu_count: usize) {
         use ax_task::{
-            sched::{CpuId, CpuSet, cpu_topology_len},
+            sched::{CpuId, CpuSet},
             thread::ThreadBuilder,
         };
-        let cpu_count = cpu_topology_len().unwrap();
         assert!(cpu_count >= 2, "this native protocol test requires SMP");
         let affinity = |cpu| {
             let mut set = CpuSet::empty(cpu_count);

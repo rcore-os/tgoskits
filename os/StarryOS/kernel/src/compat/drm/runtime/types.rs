@@ -12,15 +12,17 @@ use core::{
 };
 
 use ax_task::sync::WaitQueue;
+// Host fixtures have no scheduler. Kernel tests exercise the production locks.
+#[cfg(any(not(test), axtest))]
+pub(crate) use ax_task::sync::{Mutex as PiMutex, RtSpinLock};
+#[cfg(all(test, not(axtest)))]
+pub(crate) use spin::{Mutex as PiMutex, Mutex as RtSpinLock};
 
 /// Internal DRM mutex storage, not a userspace ABI. The kernel and axtest
 /// use scheduler PI; host tests only model mutual exclusion.
 #[repr(transparent)]
 pub struct Mutex {
-    #[cfg(any(not(test), axtest))]
-    pub(crate) inner: ax_task::sync::Mutex<()>,
-    #[cfg(all(test, not(axtest)))]
-    pub(crate) inner: spin::Mutex<()>,
+    pub(crate) inner: PiMutex<()>,
 }
 
 #[repr(C)]
@@ -218,7 +220,8 @@ pub struct DmaFenceCb {
 #[repr(C)]
 pub struct DmaFenceChain {
     pub base: DmaFence,
-    pub(crate) prev: spin::Mutex<*mut DmaFence>,
+    // A live link owns one reference to its non-null predecessor.
+    pub(crate) prev: ax_task::sync::RawSpinLock<*mut DmaFence>,
     pub prev_seqno: u64,
     pub fence: *mut DmaFence,
     // A completing child can schedule work before the previous dispatch retires.

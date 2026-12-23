@@ -18,7 +18,7 @@ use crate::compat::drm::{
         list::init_list_head,
         memory::{kfree, kmalloc, kref_init, kref_put},
         mutex::{mutex_init, mutex_lock, mutex_unlock},
-        types::Kref,
+        types::{Kref, PiMutex},
     },
     session::{
         device_types::DrmDevice,
@@ -45,7 +45,7 @@ enum Slot {
 // under the same lock that excludes removal during final release.
 unsafe impl Send for Slot {}
 
-static MINORS: spin::Mutex<[Slot; 64]> = spin::Mutex::new([const { Slot::Free }; 64]);
+static MINORS: PiMutex<[Slot; 64]> = PiMutex::new([const { Slot::Free }; 64]);
 
 /// # Safety
 /// The device must be exclusively owned and have no minors yet.

@@ -67,11 +67,8 @@ static AX_FRAMEBUFFER_FUNCS: DrmFramebufferFuncs = DrmFramebufferFuncs {
 #[repr(C)]
 struct GemAllocation {
     base: DrmGemObject,
-    private: ObjectPrivate,
-}
-
-struct ObjectPrivate {
-    state: spin::Mutex<ObjectState>,
+    // Frozen before publication and retained by the GEM reference.
+    private: ObjectState,
 }
 
 struct OwnedResource {
@@ -142,7 +139,7 @@ impl Drop for ObjectState {
 
 /// # Safety
 /// The caller pins the object throughout the borrow.
-unsafe fn private_from_object<'a>(obj: *mut DrmGemObject) -> Option<&'a ObjectPrivate> {
+unsafe fn private_from_object<'a>(obj: *mut DrmGemObject) -> Option<&'a ObjectState> {
     // SAFETY: Only allocate_gem_object installs this table. The private
     // field is initialized before publication and lives until the last put.
     unsafe {
@@ -162,9 +159,7 @@ unsafe fn allocate_gem_object(
 ) -> Result<*mut DrmGemObject, i32> {
     let mut allocation = Box::try_new(GemAllocation {
         base: DrmGemObject::default(),
-        private: ObjectPrivate {
-            state: spin::Mutex::new(state),
-        },
+        private: state,
     })
     .map_err(|_| NEG_ENOMEM)?;
     // SAFETY: This allocation is exclusive and unpublished. The caller
@@ -333,12 +328,11 @@ pub(crate) unsafe fn create_framebuffer(
         true
     } else {
         // SAFETY: successful ax_gem_fb_init pins this driver's GEM object.
-        let Some(private) = (unsafe { private_from_object(obj) }) else {
+        let Some(state) = (unsafe { private_from_object(obj) }) else {
             // SAFETY: this initialized framebuffer owns all GEM references.
             unsafe { drm_framebuffer_put(base) };
             return err_ptr::<DrmFramebuffer>(NEG_EINVAL);
         };
-        let state = private.state.lock();
         // SAFETY: base is fully initialized above and retained in this call.
         let fb = unsafe { &*base };
         state.resource.is_some()
@@ -378,12 +372,7 @@ pub(crate) fn framebuffer_handle(framebuffer: *const DrmFramebuffer) -> Option<B
     let object = unsafe { (*framebuffer.cast::<AxFramebuffer>()).base.object(0) };
     // SAFETY: the framebuffer retains the GEM object through this lookup.
     let private = unsafe { private_from_object(object) }?;
-    private
-        .state
-        .lock()
-        .resource
-        .as_ref()
-        .map(|owned| owned.handle)
+    private.resource.as_ref().map(|owned| owned.handle)
 }
 
 /// Validate host 3D images against resource geometry because their shadow
@@ -475,7 +464,7 @@ fn create_framebuffer_scanout_resource(
     let object = fb.object(0);
     // SAFETY: `object` is the GEM object of plane 0 held by the live framebuffer.
     let private = unsafe { private_from_object(object) }.ok_or(NEG_EINVAL)?;
-    let backing = private.state.lock().backing.clone().ok_or(NEG_EOPNOTSUPP)?;
+    let backing = private.backing.clone().ok_or(NEG_EOPNOTSUPP)?;
     let descriptor = BufferDescriptor::Image2d {
         width: fb.width,
         height: fb.height,
@@ -483,7 +472,7 @@ fn create_framebuffer_scanout_resource(
         format: pixel_format,
     };
     let required = descriptor.required_len().ok_or(NEG_EINVAL)?;
-    if required > private.state.lock().size {
+    if required > private.size {
         return Err(NEG_EINVAL);
     }
     match render.with_device(|gpu| gpu.create_buffer(descriptor, backing)) {
@@ -610,8 +599,7 @@ pub(crate) fn virgl_resource_info(
     u32,
 )> {
     // SAFETY: Caller holds an active reference to `obj` from handle lookup.
-    let private = unsafe { private_from_object(obj) }?;
-    let state = private.state.lock();
+    let state = unsafe { private_from_object(obj) }?;
     Some((
         state.resource.as_ref()?.handle,
         state.context,
@@ -664,7 +652,7 @@ unsafe fn gem_map_dma(
 ) -> Result<DmaMapping, i32> {
     // SAFETY: The attachment retains the exported object and its backing.
     let private = unsafe { private_from_object(obj) }.ok_or(NEG_EINVAL)?;
-    let mapping = private.state.lock().mapping.clone().ok_or(NEG_EOPNOTSUPP)?;
+    let mapping = private.mapping.clone().ok_or(NEG_EOPNOTSUPP)?;
     mapping.attach(dma, direction).map_err(attachment_errno)
 }
 
@@ -713,10 +701,9 @@ pub(crate) fn framebuffer_storage_valid(
     height: u32,
 ) -> bool {
     // SAFETY: Caller holds a live GEM reference.
-    let Some(private) = (unsafe { private_from_object(obj) }) else {
+    let Some(state) = (unsafe { private_from_object(obj) }) else {
         return false;
     };
-    let state = private.state.lock();
     framebuffer_storage_valid_for(state.size, state.resource_3d, required, width, height)
 }
 
@@ -768,8 +755,7 @@ pub(crate) struct CpuMapping {
 
 pub(crate) fn cpu_mapping(obj: *mut DrmGemObject) -> Option<CpuMapping> {
     // SAFETY: The caller holds a live GEM reference throughout mapping lookup.
-    let private = unsafe { private_from_object(obj) }?;
-    let state = private.state.lock();
+    let state = unsafe { private_from_object(obj) }?;
     if let Some(host) = &state.host_mapping {
         Some(CpuMapping {
             physical: host.physical,

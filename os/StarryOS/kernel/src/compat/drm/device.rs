@@ -33,7 +33,7 @@ use crate::compat::drm::{
         modeset_helper_vtables_types::{DrmConnectorHelperFuncs, DrmModeConfigHelperFuncs},
         vblank::drm_vblank_init,
     },
-    runtime::config::ENODEV,
+    runtime::{config::ENODEV, types::RtSpinLock},
     session::{
         device_types::DrmDevice,
         drv::{drm_dev_alloc, drm_dev_put, drm_dev_register, drm_dev_unregister},
@@ -102,7 +102,7 @@ pub(super) struct KmsPrivate {
     /// through it; there is no second display interface on this owner.
     pub(crate) session: DisplaySession,
     pub(crate) cursor: Option<kms::CursorPlane>,
-    pub(crate) scanout: spin::Mutex<[kms::Binding; 2]>,
+    pub(crate) scanout: RtSpinLock<[kms::Binding; 2]>,
     pub(crate) pipe: UnsafeCell<OutputObjects>,
     pub(crate) connector: UnsafeCell<DrmConnector>,
 }
@@ -377,7 +377,7 @@ fn open_kms(render: &RenderSession) -> Option<(KmsPrivate, Vec<u32>)> {
         output,
         cursor: kms::CursorPlane::discover(&session, output),
         session,
-        scanout: spin::Mutex::new([kms::Binding::default(); 2]),
+        scanout: RtSpinLock::new([kms::Binding::default(); 2]),
         pipe: UnsafeCell::new(OutputObjects::new()),
         // SAFETY: The connector follows the C zero-init contract before drm_connector_init.
         connector: UnsafeCell::new(unsafe { core::mem::zeroed() }),
