@@ -1,0 +1,1372 @@
+// SPDX-License-Identifier: MIT
+// Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
+//! Port of Linux `drivers/gpu/drm/drm_atomic.c`.
+
+use linux_drm_uapi::uapi_drm_consts::*;
+
+use crate::compat::drm::{
+    display::{
+        atomic_types::{DrmAtomicCommit, DrmCrtcCommit},
+        connector::{
+            drm_connector_list_iter_begin, drm_connector_list_iter_end,
+            drm_connector_list_iter_next,
+        },
+        connector_types::{
+            DRM_LINK_STATUS_GOOD, DrmConnector, DrmConnectorListIter, DrmConnectorState,
+        },
+        crtc_types::{DrmCrtc, DrmCrtcState, DrmModeSet},
+        mode_object::{DRIVER_ATOMIC, drm_core_check_feature},
+        modeset_lock::drm_modeset_lock,
+        plane_types::{DrmPlane, DrmPlaneState},
+    },
+    runtime::{
+        config::{EINVAL, ENOMEM, ENOSPC, EOPNOTSUPP, ERANGE, ETIMEDOUT, HZ, is_err, ptr_err},
+        memory::kfree,
+        types::Kref,
+    },
+};
+
+// upstream: include/drm/drm_atomic.h drm_atomic_crtc_needs_modeset()
+/// Checks whether the CRTC state requires a full modeset.
+///
+/// # Safety
+///
+/// `state` must point to a valid, initialized `DrmCrtcState` whose memory remains
+/// allocated, aligned, and unmodified by concurrent writers for the duration of this call.
+#[inline]
+pub unsafe fn drm_atomic_crtc_needs_modeset(state: *const DrmCrtcState) -> bool {
+    (unsafe {
+        // SAFETY: `state` points to a valid, aligned `DrmCrtcState` per caller preconditions;
+        // reading mode_changed flag does not mutate state.
+        (*state).mode_changed()
+    }) || (unsafe {
+        // SAFETY: `state` points to a valid, aligned `DrmCrtcState` per caller preconditions;
+        // reading active_changed flag does not mutate state.
+        (*state).active_changed()
+    }) || (unsafe {
+        // SAFETY: `state` points to a valid, aligned `DrmCrtcState` per caller preconditions;
+        // reading connectors_changed flag does not mutate state.
+        (*state).connectors_changed()
+    })
+}
+
+/// Returns the index of the given CRTC.
+///
+/// # Safety
+///
+/// `crtc` must be a valid, aligned pointer to an initialized `DrmCrtc`
+/// whose `index` field is immutable and readable during this call.
+#[inline]
+unsafe fn drm_crtc_index(crtc: *const DrmCrtc) -> usize {
+    unsafe {
+        // SAFETY: `crtc` points to an initialized `DrmCrtc` per caller preconditions;
+        // the index field is immutable once registered.
+        (*crtc).index as usize
+    }
+}
+
+/// Returns the index of the given plane.
+///
+/// # Safety
+///
+/// `plane` must be a valid, aligned pointer to an initialized `DrmPlane`
+/// whose `index` field is immutable and readable during this call.
+#[inline]
+unsafe fn drm_plane_index(plane: *const DrmPlane) -> usize {
+    unsafe {
+        // SAFETY: `plane` points to an initialized `DrmPlane` per caller preconditions;
+        // the index field is immutable once registered.
+        (*plane).index as usize
+    }
+}
+
+/// Returns the index of the given connector.
+///
+/// # Safety
+///
+/// `connector` must be a valid, aligned pointer to an initialized `DrmConnector`
+/// whose `index` field is immutable and readable during this call.
+#[inline]
+unsafe fn drm_connector_index(connector: *const DrmConnector) -> usize {
+    unsafe {
+        // SAFETY: `connector` points to an initialized `DrmConnector` per caller preconditions;
+        // the index field is immutable once registered.
+        (*connector).index as usize
+    }
+}
+
+/// Returns a bitmask representing the given CRTC.
+///
+/// # Safety
+///
+/// `crtc` must be a valid, aligned pointer to an initialized `DrmCrtc`
+/// whose `index` is less than 32 to avoid bitshift overflow.
+#[inline]
+unsafe fn drm_crtc_mask(crtc: *const DrmCrtc) -> u32 {
+    // SAFETY: `crtc` is a valid, aligned pointer per the `# Safety` contract, so reading its `index` is in bounds.
+    1u32 << unsafe { (*crtc).index }
+}
+
+/// Returns a bitmask representing the given connector.
+///
+/// # Safety
+///
+/// `connector` must be a valid, aligned pointer to an initialized `DrmConnector`
+/// whose `index` is less than 32 to avoid bitshift overflow.
+#[inline]
+unsafe fn drm_connector_mask(connector: *const DrmConnector) -> u32 {
+    // SAFETY: `connector` is a valid, aligned pointer per the `# Safety` contract, so reading its `index` is in bounds.
+    1u32 << unsafe { (*connector).index }
+}
+
+/// Acquires a reference to the connector's embedded base mode object if non-null.
+///
+/// # Safety
+///
+/// If non-null, `connector` must point to an initialized `DrmConnector` whose embedded
+/// `base` mode object has an active refcount.
+#[inline]
+unsafe fn drm_connector_get(connector: *mut DrmConnector) {
+    if !connector.is_null() {
+        unsafe {
+            // SAFETY: `connector` is verified non-null above, pointing to an initialized `DrmConnector`.
+            // Taking the address of embedded `(*connector).base` produces a valid `*mut DrmModeObject`.
+            crate::compat::drm::display::mode_object::drm_mode_object_get(core::ptr::addr_of_mut!(
+                (*connector).base
+            ))
+        };
+    }
+}
+
+/// Drops a reference to the connector's embedded base mode object if non-null.
+///
+/// # Safety
+///
+/// If non-null, `connector` must point to an initialized `DrmConnector` whose embedded
+/// `base` mode object has an active reference to drop.
+#[inline]
+unsafe fn drm_connector_put(connector: *mut DrmConnector) {
+    if !connector.is_null() {
+        unsafe {
+            // SAFETY: `connector` is verified non-null above, pointing to an initialized `DrmConnector`.
+            // Taking the address of embedded `(*connector).base` produces a valid `*mut DrmModeObject`.
+            crate::compat::drm::display::mode_object::drm_mode_object_put(core::ptr::addr_of_mut!(
+                (*connector).base
+            ))
+        };
+    }
+}
+
+/// Drops a reference to the given CRTC commit if non-null.
+///
+/// # Safety
+///
+/// If non-null, `commit` must point to an initialized `DrmCrtcCommit` whose embedded
+/// `r#ref` `Kref` was initialized and currently holds an active reference.
+#[inline]
+unsafe fn drm_crtc_commit_put(commit: *mut DrmCrtcCommit) {
+    if !commit.is_null() {
+        unsafe {
+            // SAFETY: `commit` was verified non-null above; its embedded `r#ref` is a valid
+            // initialized `Kref`, and `__drm_crtc_commit_free` will deallocate the container at 0.
+            crate::compat::drm::runtime::memory::kref_put(
+                core::ptr::addr_of_mut!((*commit).r#ref),
+                __drm_crtc_commit_free,
+            )
+        };
+    }
+}
+
+/// Returns the old CRTC state for `crtc` in `state`, or null if not found or invalid.
+///
+/// # Safety
+///
+/// - If non-null, `state` must point to an initialized `DrmAtomicCommit` whose `crtcs` array
+///   (if allocated) remains valid for the duration of this call.
+/// - If non-null, `crtc` must point to an initialized `DrmCrtc` associated with the same device
+///   as `state`, and `crtc.index` must be strictly less than the number of allocated CRTC entries.
+/// - The caller must ensure no concurrent reallocation or mutation of `(*state).crtcs` occurs.
+#[inline]
+pub unsafe fn drm_atomic_get_old_crtc_state(
+    state: *const DrmAtomicCommit,
+    crtc: *mut DrmCrtc,
+) -> *mut DrmCrtcState {
+    if state.is_null() || crtc.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: Both pointers are live for this lookup. An absent slot
+    // means the object has not been included in the commit.
+    let (slots, index) = unsafe { (&(*state).crtcs, drm_crtc_index(crtc)) };
+    slots
+        .get(index)
+        .map_or(core::ptr::null_mut(), |slot| slot.old_state)
+}
+
+/// Returns the new CRTC state for `crtc` in `state`, or null if not found or invalid.
+///
+/// # Safety
+///
+/// - If non-null, `state` must point to an initialized `DrmAtomicCommit` whose `crtcs` array
+///   (if allocated) remains valid for the duration of this call.
+/// - If non-null, `crtc` must point to an initialized `DrmCrtc` associated with the same device
+///   as `state`, and `crtc.index` must be strictly less than the number of allocated CRTC entries.
+/// - The caller must ensure no concurrent reallocation or mutation of `(*state).crtcs` occurs.
+#[inline]
+pub unsafe fn drm_atomic_get_new_crtc_state(
+    state: *const DrmAtomicCommit,
+    crtc: *mut DrmCrtc,
+) -> *mut DrmCrtcState {
+    if state.is_null() || crtc.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: Both pointers are live for this lookup. An absent slot
+    // means the object has not been included in the commit.
+    let (slots, index) = unsafe { (&(*state).crtcs, drm_crtc_index(crtc)) };
+    slots
+        .get(index)
+        .map_or(core::ptr::null_mut(), |slot| slot.new_state)
+}
+
+/// Returns the old plane state for `plane` in `state`, or null if not found or invalid.
+///
+/// # Safety
+///
+/// - If non-null, `state` must point to an initialized `DrmAtomicCommit` whose `planes` array
+///   (if allocated) remains valid for the duration of this call.
+/// - If non-null, `plane` must point to an initialized `DrmPlane` associated with the same device
+///   as `state`, and `plane.index` must be strictly less than the number of allocated plane entries.
+/// - The caller must ensure no concurrent reallocation or mutation of `(*state).planes` occurs.
+#[inline]
+pub unsafe fn drm_atomic_get_old_plane_state(
+    state: *const DrmAtomicCommit,
+    plane: *mut DrmPlane,
+) -> *mut DrmPlaneState {
+    if state.is_null() || plane.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: Both pointers are live for this lookup. An absent slot
+    // means the object has not been included in the commit.
+    let (slots, index) = unsafe { (&(*state).planes, drm_plane_index(plane)) };
+    slots
+        .get(index)
+        .map_or(core::ptr::null_mut(), |slot| slot.old_state)
+}
+
+/// Returns the new plane state for `plane` in `state`, or null if not found or invalid.
+///
+/// # Safety
+///
+/// - If non-null, `state` must point to an initialized `DrmAtomicCommit` whose `planes` array
+///   (if allocated) remains valid for the duration of this call.
+/// - If non-null, `plane` must point to an initialized `DrmPlane` associated with the same device
+///   as `state`, and `plane.index` must be strictly less than the number of allocated plane entries.
+/// - The caller must ensure no concurrent reallocation or mutation of `(*state).planes` occurs.
+#[inline]
+pub unsafe fn drm_atomic_get_new_plane_state(
+    state: *const DrmAtomicCommit,
+    plane: *mut DrmPlane,
+) -> *mut DrmPlaneState {
+    if state.is_null() || plane.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: Both pointers are live for this lookup. An absent slot
+    // means the object has not been included in the commit.
+    let (slots, index) = unsafe { (&(*state).planes, drm_plane_index(plane)) };
+    slots
+        .get(index)
+        .map_or(core::ptr::null_mut(), |slot| slot.new_state)
+}
+
+/// Returns the new connector state for `connector` in `state`, or null if not found or invalid.
+///
+/// # Safety
+///
+/// - If non-null, `state` must point to an initialized `DrmAtomicCommit`.
+/// - If non-null, `connector` must point to an initialized `DrmConnector`.
+/// - The caller must ensure no concurrent reallocation or mutation of `(*state).connectors` occurs.
+#[inline]
+pub unsafe fn drm_atomic_get_new_connector_state(
+    state: *const DrmAtomicCommit,
+    connector: *mut DrmConnector,
+) -> *mut DrmConnectorState {
+    if state.is_null() || connector.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: Both pointers are live for this lookup. An absent slot
+    // means the object has not been included in the commit.
+    let (slots, index) = unsafe { (&(*state).connectors, drm_connector_index(connector)) };
+    slots
+        .get(index)
+        .map_or(core::ptr::null_mut(), |slot| slot.new_state)
+}
+
+#[inline]
+fn drm_rotation_90_or_270(rotation: u32) -> bool {
+    (rotation & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270)) != 0
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c __drm_crtc_commit_free()
+/// Destructor callback invoked when a CRTC commit reference count reaches 0.
+///
+/// # Safety
+///
+/// `kref` must point to the embedded `r#ref` field of a heap-allocated `DrmCrtcCommit`
+/// originally allocated via `kzalloc`.
+pub unsafe extern "C" fn __drm_crtc_commit_free(kref: *mut Kref) {
+    if kref.is_null() {
+        return;
+    }
+    let commit = unsafe {
+        // SAFETY: `kref` was verified non-null above and per caller preconditions points to
+        // the embedded `r#ref` member of a heap-allocated `DrmCrtcCommit`.
+        // Subtracting member offset yields the container pointer.
+        (kref as *mut u8).sub(core::mem::offset_of!(DrmCrtcCommit, r#ref))
+    } as *mut DrmCrtcCommit;
+    unsafe {
+        // SAFETY: `commit` was reconstructed from `kref` at final release; freeing it via `kfree`
+        // releases the heap memory allocated by `kzalloc`.
+        kfree(commit)
+    };
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c drm_crtc_commit_wait()
+/// Waits for the hardware commit and flip completion on a CRTC commit with a 10s timeout.
+///
+/// # Safety
+///
+/// If non-null, `commit` must point to an initialized, live `DrmCrtcCommit` whose completion
+/// primitives (`hw_done`, `flip_done`) remain valid and are not deallocated during the wait.
+pub unsafe extern "C" fn drm_crtc_commit_wait(commit: *mut DrmCrtcCommit) -> i32 {
+    let timeout = 10 * HZ as i64;
+    if commit.is_null() {
+        return 0;
+    }
+
+    // SAFETY: `commit` was checked non-null above and points to an initialized `DrmCrtcCommit`
+    // with valid `hw_done` completion primitive.
+    let ret = unsafe { (*commit).hw_done.wait_timeout(timeout) };
+    if ret == 0 {
+        return -ETIMEDOUT;
+    }
+
+    // SAFETY: `commit` was checked non-null above and points to an initialized `DrmCrtcCommit`
+    // with valid `flip_done` completion primitive.
+    let ret = unsafe { (*commit).flip_done.wait_timeout(timeout) };
+    if ret == 0 {
+        return -ETIMEDOUT;
+    }
+
+    0
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_commit_clear()
+/// Clears all tracked object states and destroys duplicated states in an atomic commit.
+///
+/// # Safety
+///
+/// `state` must point to an initialized `DrmAtomicCommit` with valid `dev` and state arrays.
+/// The caller must ensure no concurrent readers or writers access `state` during clearing.
+pub unsafe extern "C" fn drm_atomic_commit_clear(state: *mut DrmAtomicCommit) {
+    if state.is_null() {
+        return;
+    }
+    // SAFETY: `state` is verified non-null above and points to an initialized `DrmAtomicCommit`.
+    // SAFETY: Clear has exclusive access to the commit. Each populated
+    // slot owns one state and any references taken when it was acquired.
+    unsafe {
+        (*state).requested_planes = None;
+        for slot in &mut (*state).connectors {
+            let entry = core::mem::take(slot);
+            let connector = entry.ptr;
+            if connector.is_null() {
+                continue;
+            }
+            let funcs = (*connector).funcs;
+            if !funcs.is_null()
+                && let Some(destroy) = (*funcs).atomic_destroy_state
+            {
+                destroy(connector, entry.state_to_destroy);
+            }
+            drm_connector_put(connector);
+        }
+        for slot in &mut (*state).crtcs {
+            let entry = core::mem::take(slot);
+            let crtc = entry.ptr;
+            if crtc.is_null() {
+                continue;
+            }
+            let funcs = (*crtc).funcs;
+            if !funcs.is_null()
+                && let Some(destroy) = (*funcs).atomic_destroy_state
+            {
+                destroy(crtc, entry.state_to_destroy);
+            }
+            if !entry.commit.is_null() {
+                drm_crtc_commit_put(entry.commit);
+            }
+        }
+        for slot in &mut (*state).planes {
+            let entry = core::mem::take(slot);
+            let plane = entry.ptr;
+            if plane.is_null() {
+                continue;
+            }
+            let funcs = (*plane).funcs;
+            if !funcs.is_null()
+                && let Some(destroy) = (*funcs).atomic_destroy_state
+            {
+                destroy(plane, entry.state_to_destroy);
+            }
+        }
+        if !(*state).fake_commit.is_null() {
+            drm_crtc_commit_put((*state).fake_commit);
+            (*state).fake_commit = core::ptr::null_mut();
+        }
+    }
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_get_crtc_state()
+/// Retrieves or duplicates the CRTC state for `crtc` in `state`, acquiring necessary modeset locks.
+///
+/// # Safety
+///
+/// - `state` must point to an initialized `DrmAtomicCommit` with valid `acquire_ctx` and `crtcs` array.
+/// - `crtc` must point to a live `DrmCrtc` with initialized `mutex` and `funcs`.
+/// - `crtc.index` must be within the bounds of `state.crtcs` (allocated to `dev.mode_config.num_crtc`).
+pub unsafe extern "C" fn drm_atomic_get_crtc_state(
+    state: *mut DrmAtomicCommit,
+    crtc: *mut DrmCrtc,
+) -> *mut DrmCrtcState {
+    if state.is_null() || crtc.is_null() {
+        return crate::compat::drm::runtime::config::err_ptr(-EINVAL);
+    }
+
+    // SAFETY: `crtc` is verified non-null above and points to a valid `DrmCrtc`.
+    let index = unsafe { drm_crtc_index(crtc) };
+    // SAFETY: `state` and `crtc` are non-null and valid per caller preconditions.
+    let crtc_state = unsafe { drm_atomic_get_new_crtc_state(state, crtc) };
+    if !crtc_state.is_null() {
+        return crtc_state;
+    }
+
+    // SAFETY: `crtc.mutex` is initialized and `state.acquire_ctx` is a valid acquire context.
+    let ret =
+        unsafe { drm_modeset_lock(core::ptr::addr_of_mut!((*crtc).mutex), (*state).acquire_ctx) };
+    if ret != 0 {
+        return crate::compat::drm::runtime::config::err_ptr(ret);
+    }
+
+    // SAFETY: `crtc` is valid and its `funcs` pointer is accessible.
+    let funcs = unsafe { (*crtc).funcs };
+    // SAFETY: `funcs` was checked non-null.
+    if funcs.is_null() || unsafe { (*funcs).atomic_duplicate_state.is_none() } {
+        return crate::compat::drm::runtime::config::err_ptr(-EINVAL);
+    }
+
+    // SAFETY: `atomic_duplicate_state` is non-null and `crtc` is a valid `DrmCrtc` pointer.
+    let crtc_state = unsafe { ((*funcs).atomic_duplicate_state.unwrap())(crtc) };
+    if crtc_state.is_null() {
+        return crate::compat::drm::runtime::config::err_ptr(-ENOMEM);
+    }
+
+    unsafe {
+        // SAFETY: `index` is within bounds of `(*state).crtcs`, and `crtc_state` was just
+        // successfully duplicated. The modeset lock is held to protect state updates.
+        let entry = (*state).crtcs.as_mut_ptr().add(index);
+        (*entry).state_to_destroy = crtc_state;
+        (*entry).old_state = (*crtc).state;
+        (*entry).new_state = crtc_state;
+        (*entry).ptr = crtc;
+        (*crtc_state).state = state;
+    }
+
+    crtc_state
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_crtc_check()
+/// Validates sanity of CRTC state transitions.
+///
+/// # Safety
+///
+/// Both `old_crtc_state` and `new_crtc_state` must point to valid, initialized `DrmCrtcState`
+/// structures that remain readable during the check. `new_crtc_state.crtc` must point to a live `DrmCrtc`.
+unsafe fn drm_atomic_crtc_check(
+    old_crtc_state: *const DrmCrtcState,
+    new_crtc_state: *const DrmCrtcState,
+) -> i32 {
+    // SAFETY: `new_crtc_state` is guaranteed valid and readable per caller preconditions.
+    let crtc = unsafe { (*new_crtc_state).crtc };
+    // SAFETY: `crtc` is guaranteed valid per caller preconditions.
+    let dev = unsafe { (*crtc).dev };
+
+    // SAFETY: `new_crtc_state` is valid and readable per caller preconditions.
+    if unsafe { (*new_crtc_state).active && !(*new_crtc_state).enable } {
+        return -EINVAL;
+    }
+
+    // SAFETY: `dev` is a valid `DrmDevice` pointer per caller preconditions.
+    if unsafe { drm_core_check_feature(dev, DRIVER_ATOMIC) } {
+        // SAFETY: `new_crtc_state` is valid and readable per caller preconditions.
+        if unsafe { (*new_crtc_state).enable && (*new_crtc_state).mode_blob.is_null() } {
+            return -EINVAL;
+        }
+        // SAFETY: `new_crtc_state` is valid and readable per caller preconditions.
+        if unsafe { !(*new_crtc_state).enable && !(*new_crtc_state).mode_blob.is_null() } {
+            return -EINVAL;
+        }
+    }
+
+    if unsafe {
+        // SAFETY: `new_crtc_state` and `old_crtc_state` are valid and readable per caller preconditions.
+        !(*new_crtc_state).event.is_null() && !(*new_crtc_state).active && !(*old_crtc_state).active
+    } {
+        return -EINVAL;
+    }
+
+    0
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_connector_check()
+/// Checks validity of connector state updates (e.g. bpc boundaries, writeback limits).
+///
+/// # Safety
+///
+/// `connector` must point to a valid `DrmConnector` and `state` to a valid `DrmConnectorState`.
+unsafe fn drm_atomic_connector_check(
+    connector: *mut DrmConnector,
+    state: *mut DrmConnectorState,
+) -> i32 {
+    // SAFETY: `connector` points to an initialized `DrmConnector` per caller preconditions.
+    let info = unsafe { core::ptr::addr_of!((*connector).display_info) };
+    // SAFETY: `info` is a valid pointer to embedded `display_info`.
+    let bpc = unsafe { (*info).bpc };
+    // SAFETY: `state` points to an initialized `DrmConnectorState` writable by caller.
+    unsafe { (*state).max_bpc = if bpc != 0 { bpc as u8 } else { 8 } };
+
+    // SAFETY: `connector` points to an initialized `DrmConnector`.
+    if !unsafe { (*connector).max_bpc_property.is_null() } {
+        unsafe {
+            // SAFETY: `state` points to an initialized `DrmConnectorState` writable by caller.
+            (*state).max_bpc = core::cmp::min((*state).max_bpc, (*state).max_requested_bpc);
+        }
+    }
+
+    // SAFETY: `connector` points to an initialized `DrmConnector`.
+    if unsafe { (*connector).connector_type == DRM_MODE_CONNECTOR_WRITEBACK as i32 }
+        // SAFETY: `state` points to an initialized `DrmConnectorState`.
+        || !unsafe { (*state).writeback_job.is_null() }
+    {
+        return -EOPNOTSUPP;
+    }
+
+    0
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_get_plane_state()
+/// Retrieves or duplicates the plane state for `plane` in `state`, acquiring necessary modeset locks.
+///
+/// # Safety
+///
+/// - `state` must point to an initialized `DrmAtomicCommit` with valid `acquire_ctx` and `planes` array.
+/// - `plane` must point to a live `DrmPlane` with initialized `mutex` and `funcs`.
+/// - `plane.index` must be strictly less than the number of allocated planes (`dev.mode_config.num_total_plane`).
+pub unsafe extern "C" fn drm_atomic_get_plane_state(
+    state: *mut DrmAtomicCommit,
+    plane: *mut DrmPlane,
+) -> *mut DrmPlaneState {
+    if state.is_null() || plane.is_null() {
+        return crate::compat::drm::runtime::config::err_ptr(-EINVAL);
+    }
+
+    // SAFETY: `plane` was verified non-null above and points to a valid `DrmPlane`.
+    let index = unsafe { drm_plane_index(plane) };
+    // SAFETY: `state` and `plane` are non-null and valid per caller preconditions.
+    let plane_state = unsafe { drm_atomic_get_new_plane_state(state, plane) };
+    if !plane_state.is_null() {
+        return plane_state;
+    }
+
+    let ret = unsafe {
+        // SAFETY: `plane.mutex` is initialized and `state.acquire_ctx` is a valid acquire context.
+        drm_modeset_lock(
+            core::ptr::addr_of_mut!((*plane).mutex),
+            (*state).acquire_ctx,
+        )
+    };
+    if ret != 0 {
+        return crate::compat::drm::runtime::config::err_ptr(ret);
+    }
+
+    // SAFETY: `plane` is valid and its `funcs` pointer is accessible.
+    let funcs = unsafe { (*plane).funcs };
+    // SAFETY: `funcs` was checked non-null.
+    if funcs.is_null() || unsafe { (*funcs).atomic_duplicate_state.is_none() } {
+        return crate::compat::drm::runtime::config::err_ptr(-EINVAL);
+    }
+
+    // SAFETY: `atomic_duplicate_state` is non-null and `plane` is a valid `DrmPlane` pointer.
+    let plane_state = unsafe { ((*funcs).atomic_duplicate_state.unwrap())(plane) };
+    if plane_state.is_null() {
+        return crate::compat::drm::runtime::config::err_ptr(-ENOMEM);
+    }
+
+    unsafe {
+        // SAFETY: `index` is within bounds of `(*state).planes`, and `plane_state` was just
+        // successfully duplicated. The modeset lock is held to protect state updates.
+        let entry = (*state).planes.as_mut_ptr().add(index);
+        (*entry).state_to_destroy = plane_state;
+        (*entry).ptr = plane;
+        (*entry).old_state = (*plane).state;
+        (*entry).new_state = plane_state;
+        (*plane_state).state = state;
+
+        if !(*plane_state).crtc.is_null() {
+            let crtc_state = drm_atomic_get_crtc_state(state, (*plane_state).crtc);
+            if is_err(crtc_state) {
+                return crtc_state.cast();
+            }
+        }
+    }
+
+    plane_state
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c plane_switching_crtc()
+/// Checks whether a plane is transitioning between two different non-null CRTCs.
+///
+/// # Safety
+///
+/// Both `old_plane_state` and `new_plane_state` must point to valid, initialized `DrmPlaneState`
+/// structures readable for the duration of this call.
+unsafe fn plane_switching_crtc(
+    old_plane_state: *const DrmPlaneState,
+    new_plane_state: *const DrmPlaneState,
+) -> bool {
+    // SAFETY: Both plane states are valid and readable per caller preconditions.
+    if unsafe { (*old_plane_state).crtc.is_null() || (*new_plane_state).crtc.is_null() } {
+        return false;
+    }
+    // SAFETY: Both plane states are valid and readable per caller preconditions.
+    unsafe { (*old_plane_state).crtc != (*new_plane_state).crtc }
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_plane_check()
+/// Validates plane state parameters (CRTC association, format/modifier support, coordinates, clipping).
+///
+/// # Safety
+///
+/// Both `old_plane_state` and `new_plane_state` must point to valid, initialized `DrmPlaneState`
+/// structures that remain readable during the check.
+unsafe fn drm_atomic_plane_check(
+    old_plane_state: *const DrmPlaneState,
+    new_plane_state: *const DrmPlaneState,
+) -> i32 {
+    let plane = unsafe {
+        // SAFETY: `new_plane_state` points to a valid, initialized `DrmPlaneState` per caller preconditions.
+        (*new_plane_state).plane
+    };
+    let crtc = unsafe {
+        // SAFETY: `new_plane_state` points to a valid, initialized `DrmPlaneState` per caller preconditions.
+        (*new_plane_state).crtc
+    };
+    let fb = unsafe {
+        // SAFETY: `new_plane_state` points to a valid, initialized `DrmPlaneState` per caller preconditions.
+        (*new_plane_state).fb
+    };
+
+    if crtc.is_null() != fb.is_null() {
+        return -EINVAL;
+    }
+
+    if crtc.is_null() {
+        return 0;
+    }
+
+    if (unsafe {
+        // SAFETY: `plane` was retrieved from valid `new_plane_state` and points to an initialized `DrmPlane`.
+        (*plane).possible_crtcs
+    } & unsafe {
+        // SAFETY: `crtc` is non-null and points to an initialized `DrmCrtc`.
+        drm_crtc_mask(crtc)
+    }) == 0
+    {
+        return -EINVAL;
+    }
+
+    let format = unsafe {
+        // SAFETY: `fb` is verified non-null and points to an initialized `DrmFramebuffer` with valid `format`.
+        (*(*fb).format).format
+    };
+    let modifier = unsafe {
+        // SAFETY: `fb` is verified non-null and points to an initialized `DrmFramebuffer`.
+        (*fb).modifier
+    };
+    if !unsafe {
+        // SAFETY: `plane` is a valid `DrmPlane` pointer, and format/modifier are valid parameters.
+        crate::compat::drm::display::plane::drm_plane_has_format(plane, format, modifier)
+    } {
+        return -EINVAL;
+    }
+
+    let crtc_w = unsafe {
+        // SAFETY: `new_plane_state` points to an initialized `DrmPlaneState`.
+        (*new_plane_state).crtc_w
+    };
+    let crtc_h = unsafe {
+        // SAFETY: `new_plane_state` points to an initialized `DrmPlaneState`.
+        (*new_plane_state).crtc_h
+    };
+    let crtc_x = unsafe {
+        // SAFETY: `new_plane_state` points to an initialized `DrmPlaneState`.
+        (*new_plane_state).crtc_x
+    };
+    let crtc_y = unsafe {
+        // SAFETY: `new_plane_state` points to an initialized `DrmPlaneState`.
+        (*new_plane_state).crtc_y
+    };
+
+    if crtc_w > i32::MAX as u32
+        || crtc_x > i32::MAX - crtc_w as i32
+        || crtc_h > i32::MAX as u32
+        || crtc_y > i32::MAX - crtc_h as i32
+    {
+        return -ERANGE;
+    }
+
+    let fb_width = unsafe {
+        // SAFETY: `fb` is verified non-null and points to an initialized `DrmFramebuffer`.
+        (*fb).width
+    } << 16;
+    let fb_height = unsafe {
+        // SAFETY: `fb` is verified non-null and points to an initialized `DrmFramebuffer`.
+        (*fb).height
+    } << 16;
+    let src_w = unsafe {
+        // SAFETY: `new_plane_state` points to an initialized `DrmPlaneState`.
+        (*new_plane_state).src_w
+    };
+    let src_h = unsafe {
+        // SAFETY: `new_plane_state` points to an initialized `DrmPlaneState`.
+        (*new_plane_state).src_h
+    };
+    let src_x = unsafe {
+        // SAFETY: `new_plane_state` points to an initialized `DrmPlaneState`.
+        (*new_plane_state).src_x
+    };
+    let src_y = unsafe {
+        // SAFETY: `new_plane_state` points to an initialized `DrmPlaneState`.
+        (*new_plane_state).src_y
+    };
+
+    if src_w > fb_width
+        || src_x > fb_width - src_w
+        || src_h > fb_height
+        || src_y > fb_height - src_h
+    {
+        return -ENOSPC;
+    }
+
+    let mut clips = unsafe {
+        // SAFETY: `new_plane_state` points to an initialized `DrmPlaneState`.
+        crate::compat::drm::display::plane::__drm_plane_get_damage_clips(new_plane_state)
+    };
+    let mut num_clips = unsafe {
+        // SAFETY: `new_plane_state` points to an initialized `DrmPlaneState`.
+        crate::compat::drm::display::plane::drm_plane_get_damage_clips_count(new_plane_state)
+    };
+
+    while num_clips > 0 {
+        if unsafe {
+            // SAFETY: `clips` points to a valid `DrmRect` within the clip array of length `num_clips`.
+            (*clips).x1
+        } >= unsafe {
+            // SAFETY: `clips` points to a valid `DrmRect`.
+            (*clips).x2
+        } || unsafe {
+            // SAFETY: `clips` points to a valid `DrmRect`.
+            (*clips).y1
+        } >= unsafe {
+            // SAFETY: `clips` points to a valid `DrmRect`.
+            (*clips).y2
+        } || unsafe {
+            // SAFETY: `clips` points to a valid `DrmRect`.
+            (*clips).x1
+        } < 0
+            || unsafe {
+                // SAFETY: `clips` points to a valid `DrmRect`.
+                (*clips).y1
+            } < 0
+            || unsafe {
+                // SAFETY: `clips` points to a valid `DrmRect`.
+                (*clips).x2
+            } > fb_width as i32
+            || unsafe {
+                // SAFETY: `clips` points to a valid `DrmRect`.
+                (*clips).y2
+            } > fb_height as i32
+        {
+            return -EINVAL;
+        }
+        clips = unsafe {
+            // SAFETY: `clips` advances to the next `DrmRect` within the allocated array bounds.
+            clips.add(1)
+        };
+
+        num_clips -= 1;
+    }
+
+    if unsafe {
+        // SAFETY: Both plane states are valid per caller preconditions.
+        plane_switching_crtc(old_plane_state, new_plane_state)
+    } {
+        return -EINVAL;
+    }
+
+    0
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_get_connector_state()
+/// Retrieves or duplicates the connector state in `state`, locking `connection_mutex` and reallocating array if needed.
+///
+/// # Safety
+///
+/// - `state` must point to an initialized `DrmAtomicCommit`.
+/// - `connector` must point to a live `DrmConnector` with initialized `dev` and `funcs`.
+pub unsafe extern "C" fn drm_atomic_get_connector_state(
+    state: *mut DrmAtomicCommit,
+    connector: *mut DrmConnector,
+) -> *mut DrmConnectorState {
+    if state.is_null() || connector.is_null() {
+        return crate::compat::drm::runtime::config::err_ptr(-EINVAL);
+    }
+
+    // SAFETY: `connector` was verified non-null above, pointing to a valid `DrmConnector`.
+    let dev = unsafe { (*connector).dev };
+    // SAFETY: `dev` points to an initialized `DrmDevice`.
+    let config = unsafe { core::ptr::addr_of_mut!((*dev).mode_config) };
+
+    let ret = unsafe {
+        // SAFETY: `config.connection_mutex` is an initialized modeset lock and `state.acquire_ctx` is valid.
+        drm_modeset_lock(
+            core::ptr::addr_of_mut!((*config).connection_mutex),
+            (*state).acquire_ctx,
+        )
+    };
+    if ret != 0 {
+        return crate::compat::drm::runtime::config::err_ptr(ret);
+    }
+
+    // SAFETY: `connector` is non-null and valid.
+    let index = unsafe { drm_connector_index(connector) };
+    // SAFETY: `state` is non-null and valid.
+    if index >= unsafe { (*state).connectors.len() } {
+        // SAFETY: `config` is a valid pointer to `mode_config`.
+        let alloc = core::cmp::max(index + 1, unsafe { (*config).num_connector as usize });
+        // SAFETY: The connection lock serializes changes to the connector set.
+        // No slot reference survives a lookup that can grow this vector.
+        let slots = unsafe { &mut (*state).connectors };
+        if slots.try_reserve_exact(alloc - slots.len()).is_err() {
+            return crate::compat::drm::runtime::config::err_ptr(-ENOMEM);
+        }
+        slots.resize_with(alloc, Default::default);
+    }
+
+    let connector_state = unsafe { drm_atomic_get_new_connector_state(state, connector) };
+    if !connector_state.is_null() {
+        return connector_state;
+    }
+
+    // SAFETY: `connector` is valid and its `funcs` pointer is accessible.
+    let funcs = unsafe { (*connector).funcs };
+    // SAFETY: `funcs` was checked non-null.
+    if funcs.is_null() || unsafe { (*funcs).atomic_duplicate_state.is_none() } {
+        return crate::compat::drm::runtime::config::err_ptr(-EINVAL);
+    }
+
+    // SAFETY: `atomic_duplicate_state` hook is non-null and `connector` is valid.
+    let connector_state = unsafe { ((*funcs).atomic_duplicate_state.unwrap())(connector) };
+    if connector_state.is_null() {
+        return crate::compat::drm::runtime::config::err_ptr(-ENOMEM);
+    }
+
+    unsafe {
+        // SAFETY: `connector` is a live connector whose refcount is bumped by `drm_connector_get`.
+        drm_connector_get(connector);
+        // SAFETY: `index` was verified < `num_connector` (reallocated if needed above).
+        let entry = (*state).connectors.as_mut_ptr().add(index);
+        (*entry).state_to_destroy = connector_state;
+        (*entry).old_state = (*connector).state;
+        (*entry).new_state = connector_state;
+        (*entry).ptr = connector;
+        (*connector_state).state = state;
+
+        if !(*connector_state).crtc.is_null() {
+            let crtc_state = drm_atomic_get_crtc_state(state, (*connector_state).crtc);
+            if is_err(crtc_state) {
+                return crtc_state.cast();
+            }
+        }
+    }
+
+    connector_state
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_add_affected_connectors()
+/// Adds all connectors routed to `crtc` to the atomic commit.
+///
+/// # Safety
+///
+/// - `state` must point to an initialized `DrmAtomicCommit`.
+/// - `crtc` must point to a live `DrmCrtc` belonging to the same device as `state`.
+pub unsafe extern "C" fn drm_atomic_add_affected_connectors(
+    state: *mut DrmAtomicCommit,
+    crtc: *mut DrmCrtc,
+) -> i32 {
+    if state.is_null() || crtc.is_null() {
+        return -EINVAL;
+    }
+
+    // SAFETY: `state` and `crtc` are non-null and valid per caller preconditions.
+    let crtc_state = unsafe { drm_atomic_get_crtc_state(state, crtc) };
+    if is_err(crtc_state) {
+        return ptr_err(crtc_state);
+    }
+
+    // SAFETY: `state` points to an initialized `DrmAtomicCommit`.
+    let dev = unsafe { (*state).dev };
+    // SAFETY: `dev` points to an initialized `DrmDevice`.
+    let config = unsafe { core::ptr::addr_of_mut!((*dev).mode_config) };
+    let ret = unsafe {
+        // SAFETY: `config.connection_mutex` is an initialized modeset lock and `state.acquire_ctx` is valid.
+        drm_modeset_lock(
+            core::ptr::addr_of_mut!((*config).connection_mutex),
+            (*state).acquire_ctx,
+        )
+    };
+    if ret != 0 {
+        return ret;
+    }
+
+    let mut conn_iter = core::mem::MaybeUninit::<DrmConnectorListIter>::uninit();
+    unsafe {
+        // SAFETY: `dev` is valid, and `conn_iter` memory is uninitialized storage for the iterator.
+        drm_connector_list_iter_begin(dev, conn_iter.as_mut_ptr());
+        let iter = conn_iter.as_mut_ptr();
+        loop {
+            let connector = drm_connector_list_iter_next(iter);
+            if connector.is_null() {
+                break;
+            }
+            if ((*crtc_state).connector_mask & drm_connector_mask(connector)) == 0 {
+                continue;
+            }
+
+            let conn_state = drm_atomic_get_connector_state(state, connector);
+            if is_err(conn_state) {
+                drm_connector_list_iter_end(iter);
+                return ptr_err(conn_state);
+            }
+        }
+        drm_connector_list_iter_end(iter);
+    }
+
+    0
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_add_affected_planes()
+/// Adds all planes previously associated with `crtc` to the atomic commit.
+///
+/// # Safety
+///
+/// - `state` must point to an initialized `DrmAtomicCommit`.
+/// - `crtc` must point to a live `DrmCrtc` belonging to the same device as `state`.
+pub unsafe extern "C" fn drm_atomic_add_affected_planes(
+    state: *mut DrmAtomicCommit,
+    crtc: *mut DrmCrtc,
+) -> i32 {
+    if state.is_null() || crtc.is_null() {
+        return -EINVAL;
+    }
+
+    // SAFETY: `state` and `crtc` are non-null and valid per caller preconditions.
+    let old_crtc_state = unsafe { drm_atomic_get_old_crtc_state(state, crtc) };
+    if old_crtc_state.is_null() {
+        return 0;
+    }
+
+    // SAFETY: `state` points to an initialized `DrmAtomicCommit`.
+    let dev = unsafe { (*state).dev };
+    // SAFETY: `old_crtc_state` was checked non-null above.
+    let plane_mask = unsafe { (*old_crtc_state).plane_mask };
+    // SAFETY: `dev` points to an initialized `DrmDevice`.
+    let head = unsafe { core::ptr::addr_of_mut!((*dev).mode_config.plane_list) };
+    // SAFETY: `head` is a valid list head in `dev.mode_config`.
+    let mut link = unsafe { (*head).next };
+
+    while link != head {
+        let plane = unsafe {
+            // SAFETY: `link` is an embedded `head` member of a live `DrmPlane` in `plane_list`.
+            (link as *mut u8).sub(core::mem::offset_of!(DrmPlane, head)) as *mut DrmPlane
+        };
+        // SAFETY: `link` points to a valid list node.
+        link = unsafe { (*link).next };
+
+        // SAFETY: `plane` is a valid `DrmPlane` pointer.
+        if (plane_mask & (1u32 << unsafe { (*plane).index })) == 0 {
+            continue;
+        }
+
+        // SAFETY: `state` and `plane` are valid pointers.
+        let plane_state = unsafe { drm_atomic_get_plane_state(state, plane) };
+        if is_err(plane_state) {
+            return ptr_err(plane_state);
+        }
+    }
+
+    0
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c drm_atomic_check_only()
+/// Validates an atomic commit without applying it (check-only mode).
+///
+/// # Safety
+///
+/// `state` must point to an initialized `DrmAtomicCommit` with valid `dev` and populated state arrays.
+pub unsafe extern "C" fn drm_atomic_check_only(state: *mut DrmAtomicCommit) -> i32 {
+    if state.is_null() {
+        return -EINVAL;
+    }
+    // SAFETY: `state` was verified non-null above.
+    let dev = unsafe { (*state).dev };
+    if dev.is_null() {
+        return -EINVAL;
+    }
+    // SAFETY: `dev` was verified non-null above.
+    let config = unsafe { core::ptr::addr_of_mut!((*dev).mode_config) };
+
+    unsafe {
+        // SAFETY: `config` is valid; iterating over plane entries within allocated bounds.
+        let mut requested = 0u32;
+        for (i, entry) in (*state).planes.iter().enumerate() {
+            if entry.ptr.is_null() {
+                continue;
+            }
+            requested |= 1 << i;
+            let ret = drm_atomic_plane_check(entry.old_state, entry.new_state);
+            if ret != 0 {
+                return ret;
+            }
+        }
+
+        for entry in &(*state).crtcs {
+            if entry.ptr.is_null() {
+                continue;
+            }
+            let ret = drm_atomic_crtc_check(entry.old_state, entry.new_state);
+            if ret != 0 {
+                return ret;
+            }
+        }
+
+        for entry in &(*state).connectors {
+            if entry.ptr.is_null() {
+                continue;
+            }
+            let ret = drm_atomic_connector_check(entry.ptr, entry.new_state);
+            if ret != 0 {
+                return ret;
+            }
+        }
+
+        // Helpers add unchanged planes to satisfy modeset dependencies. A
+        // second check must preserve the first request until the commit clears.
+        (*state).requested_planes.get_or_insert(requested);
+        let funcs = (*config).funcs;
+        if !funcs.is_null()
+            && let Some(check_fn) = (*funcs).atomic_check
+        {
+            let ret = check_fn(dev, state);
+            if ret != 0 {
+                return ret;
+            }
+        }
+
+        if !(*state).allow_modeset {
+            for entry in &(*state).crtcs {
+                if entry.ptr.is_null() {
+                    continue;
+                }
+                let new_state = entry.new_state;
+                if drm_atomic_crtc_needs_modeset(new_state) {
+                    return -EINVAL;
+                }
+            }
+        }
+    }
+
+    0
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c __drm_atomic_helper_disable_plane()
+/// Helper to clear plane coordinates, CRTC, and framebuffer in a plane state to disable it.
+///
+/// # Safety
+///
+/// `plane_state` must point to a valid, mutable `DrmPlaneState`.
+pub unsafe extern "C" fn __drm_atomic_helper_disable_plane(
+    _plane: *mut DrmPlane,
+    plane_state: *mut DrmPlaneState,
+) -> i32 {
+    if plane_state.is_null() {
+        return -EINVAL;
+    }
+
+    let ret = unsafe {
+        // SAFETY: `plane_state` was verified non-null above and points to a mutable `DrmPlaneState`.
+        crate::compat::drm::display::atomic_uapi::drm_atomic_set_crtc_for_plane(
+            plane_state,
+            core::ptr::null_mut(),
+        )
+    };
+    if ret != 0 {
+        return ret;
+    }
+
+    unsafe {
+        // SAFETY: `plane_state` is non-null and mutable.
+        crate::compat::drm::display::atomic_uapi::drm_atomic_set_fb_for_plane(
+            plane_state,
+            core::ptr::null_mut(),
+        );
+        (*plane_state).crtc_x = 0;
+        (*plane_state).crtc_y = 0;
+        (*plane_state).crtc_w = 0;
+        (*plane_state).crtc_h = 0;
+        (*plane_state).src_x = 0;
+        (*plane_state).src_y = 0;
+        (*plane_state).src_w = 0;
+        (*plane_state).src_h = 0;
+    }
+
+    0
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c update_output_state()
+/// Internal helper to synchronize connector and CRTC states with a legacy modeset configuration.
+///
+/// # Safety
+///
+/// - `state` must point to an initialized `DrmAtomicCommit`.
+/// - `set` must point to a valid `DrmModeSet` with an initialized `crtc`.
+unsafe fn update_output_state(state: *mut DrmAtomicCommit, set: *mut DrmModeSet) -> i32 {
+    // SAFETY: `set` and `set.crtc` are valid pointers per caller preconditions.
+    let dev = unsafe { (*(*set).crtc).dev };
+    let ret = unsafe {
+        // SAFETY: `dev.mode_config.connection_mutex` is an initialized modeset lock and `state.acquire_ctx` is valid.
+        drm_modeset_lock(
+            core::ptr::addr_of_mut!((*dev).mode_config.connection_mutex),
+            (*state).acquire_ctx,
+        )
+    };
+    if ret != 0 {
+        return ret;
+    }
+
+    // SAFETY: `state` and `set.crtc` are valid pointers.
+    let ret = unsafe { drm_atomic_add_affected_connectors(state, (*set).crtc) };
+    if ret != 0 {
+        return ret;
+    }
+
+    unsafe {
+        // SAFETY: `state` points to an initialized `DrmAtomicCommit`.
+        let num_conns = (*state).connectors.len();
+        for i in 0..num_conns {
+            let entry = (*state).connectors.as_mut_ptr().add(i);
+            if (*entry).ptr.is_null() {
+                continue;
+            }
+            let new_conn_state = (*entry).new_state;
+            if (*new_conn_state).crtc == (*set).crtc {
+                let ret =
+                    crate::compat::drm::display::atomic_uapi::drm_atomic_set_crtc_for_connector(
+                        new_conn_state,
+                        core::ptr::null_mut(),
+                    );
+                if ret != 0 {
+                    return ret;
+                }
+                (*new_conn_state).link_status = DRM_LINK_STATUS_GOOD;
+            }
+        }
+
+        let num_set_conns = (*set).num_connectors;
+        for i in 0..num_set_conns {
+            let conn = *(*set).connectors.add(i);
+            let new_conn_state = drm_atomic_get_connector_state(state, conn);
+            if is_err(new_conn_state) {
+                return ptr_err(new_conn_state);
+            }
+            let ret = crate::compat::drm::display::atomic_uapi::drm_atomic_set_crtc_for_connector(
+                new_conn_state,
+                (*set).crtc,
+            );
+            if ret != 0 {
+                return ret;
+            }
+        }
+
+        let num_crtcs = (*dev).mode_config.num_crtc as usize;
+        for i in 0..num_crtcs {
+            let entry = (*state).crtcs.as_mut_ptr().add(i);
+            let crtc = (*entry).ptr;
+            if crtc.is_null() || crtc == (*set).crtc {
+                continue;
+            }
+            let new_crtc_state = (*entry).new_state;
+            if (*new_crtc_state).connector_mask == 0 {
+                let ret =
+                    crate::compat::drm::display::atomic_uapi::drm_atomic_set_mode_prop_for_crtc(
+                        new_crtc_state,
+                        core::ptr::null_mut(),
+                    );
+                if ret < 0 {
+                    return ret;
+                }
+                (*new_crtc_state).active = false;
+            }
+        }
+    }
+
+    0
+}
+
+// upstream: drivers/gpu/drm/drm_atomic.c __drm_atomic_helper_set_config()
+/// Translates a legacy `drm_mode_set_config` request into atomic state updates.
+///
+/// # Safety
+///
+/// - `set` must point to an initialized `DrmModeSet` with a valid `crtc`.
+/// - `state` must point to an initialized `DrmAtomicCommit`.
+pub unsafe extern "C" fn __drm_atomic_helper_set_config(
+    set: *mut DrmModeSet,
+    state: *mut DrmAtomicCommit,
+) -> i32 {
+    if set.is_null() || state.is_null() {
+        return -EINVAL;
+    }
+    // SAFETY: `set` was verified non-null above.
+    let crtc = unsafe { (*set).crtc };
+    if crtc.is_null() {
+        return -EINVAL;
+    }
+
+    // SAFETY: `state` and `crtc` are valid pointers.
+    let crtc_state = unsafe { drm_atomic_get_crtc_state(state, crtc) };
+    if is_err(crtc_state) {
+        return ptr_err(crtc_state);
+    }
+
+    // SAFETY: `crtc` is valid and points to an initialized `DrmCrtc`.
+    let primary = unsafe { (*crtc).primary };
+    // SAFETY: `state` and `primary` are valid pointers.
+    let primary_state = unsafe { drm_atomic_get_plane_state(state, primary) };
+    if is_err(primary_state) {
+        return ptr_err(primary_state);
+    }
+
+    // SAFETY: `set` is a valid `DrmModeSet` pointer.
+    if unsafe { (*set).mode.is_null() } {
+        let ret = unsafe {
+            // SAFETY: `crtc_state` is a valid pointer returned from `drm_atomic_get_crtc_state`.
+            crate::compat::drm::display::atomic_uapi::drm_atomic_set_mode_for_crtc(
+                crtc_state,
+                core::ptr::null(),
+            )
+        };
+        if ret != 0 {
+            return ret;
+        }
+        unsafe {
+            // SAFETY: `crtc_state` is a valid mutable pointer.
+            (*crtc_state).active = false;
+        }
+
+        let ret = unsafe {
+            // SAFETY: `primary_state` is a valid mutable pointer.
+            crate::compat::drm::display::atomic_uapi::drm_atomic_set_crtc_for_plane(
+                primary_state,
+                core::ptr::null_mut(),
+            )
+        };
+        if ret != 0 {
+            return ret;
+        }
+
+        unsafe {
+            // SAFETY: `primary_state` is a valid mutable pointer.
+            crate::compat::drm::display::atomic_uapi::drm_atomic_set_fb_for_plane(
+                primary_state,
+                core::ptr::null_mut(),
+            );
+        }
+
+        // SAFETY: `state` and `set` are valid pointers.
+        return unsafe { update_output_state(state, set) };
+    }
+
+    let ret = unsafe {
+        // SAFETY: `crtc_state` is valid and `(*set).mode` is non-null.
+        crate::compat::drm::display::atomic_uapi::drm_atomic_set_mode_for_crtc(
+            crtc_state,
+            (*set).mode,
+        )
+    };
+    if ret != 0 {
+        return ret;
+    }
+    unsafe {
+        // SAFETY: `crtc_state` is a valid mutable pointer.
+        (*crtc_state).active = true;
+    }
+
+    let ret = unsafe {
+        // SAFETY: `primary_state` and `crtc` are valid pointers.
+        crate::compat::drm::display::atomic_uapi::drm_atomic_set_crtc_for_plane(primary_state, crtc)
+    };
+    if ret != 0 {
+        return ret;
+    }
+
+    let mut hdisplay: i32 = 0;
+    let mut vdisplay: i32 = 0;
+    unsafe {
+        // SAFETY: `(*set).mode` is non-null and valid; timings are written to local variables.
+        crate::compat::drm::display::modes::drm_mode_get_hv_timing(
+            (*set).mode,
+            &mut hdisplay,
+            &mut vdisplay,
+        );
+        crate::compat::drm::display::atomic_uapi::drm_atomic_set_fb_for_plane(
+            primary_state,
+            (*set).fb,
+        );
+        (*primary_state).crtc_x = 0;
+        (*primary_state).crtc_y = 0;
+        (*primary_state).crtc_w = hdisplay as u32;
+        (*primary_state).crtc_h = vdisplay as u32;
+        (*primary_state).src_x = (*set).x << 16;
+        (*primary_state).src_y = (*set).y << 16;
+
+        if drm_rotation_90_or_270((*primary_state).rotation) {
+            (*primary_state).src_w = (vdisplay as u32) << 16;
+            (*primary_state).src_h = (hdisplay as u32) << 16;
+        } else {
+            (*primary_state).src_w = (hdisplay as u32) << 16;
+            (*primary_state).src_h = (vdisplay as u32) << 16;
+        }
+    }
+
+    // SAFETY: `state` and `set` are valid pointers.
+    unsafe { update_output_state(state, set) }
+}

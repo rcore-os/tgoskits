@@ -32,11 +32,14 @@ static void child_exit_without_io_destroy(void)
     if (child == 0) {
         aio_context_t child_ctx = 0;
         if (syscall(SYS_io_setup, 4, &child_ctx) != 0 || child_ctx == 0) {
+            if (child_ctx != 0)
+                syscall(SYS_io_destroy, child_ctx);
             _exit(10);
         }
 
         int child_pipe[2] = {-1, -1};
         if (pipe(child_pipe) != 0) {
+            syscall(SYS_io_destroy, child_ctx);
             _exit(11);
         }
 
@@ -48,6 +51,9 @@ static void child_exit_without_io_destroy(void)
         cb.aio_buf = POLLIN;
         struct iocb *list[1] = {&cb};
         if (syscall(SYS_io_submit, child_ctx, 1, list) != 1) {
+            syscall(SYS_io_destroy, child_ctx);
+            close(child_pipe[0]);
+            close(child_pipe[1]);
             _exit(12);
         }
 
@@ -96,6 +102,9 @@ int main(void)
                   "io_destroy drains in-flight blocking request");
         CHECK_ERR(syscall(SYS_io_destroy, ctx), EINVAL,
                   "destroyed in-flight context is removed");
+    } else if (ctx != 0) {
+        CHECK_RET(syscall(SYS_io_destroy, ctx), 0,
+                  "destroy context after poll pipe setup failed");
     }
     if (pipefd[0] >= 0) {
         CHECK_RET(close(pipefd[0]), 0, "close poll pipe read end");

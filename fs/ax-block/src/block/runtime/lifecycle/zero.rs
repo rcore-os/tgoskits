@@ -11,6 +11,7 @@ use rdif_block::{
 use super::{
     super::{CompletionGroup, dma::prepare_zero},
     DeviceRef, block_io_error,
+    device::SelectedQueue,
     io::{
         SOFTWARE_PIPELINE_WINDOWS, ensure_sleepable, submission_window_limit, take_window,
         transfer_planner,
@@ -42,7 +43,8 @@ pub(super) fn write_zeroes(
     ranges: &[BlockRegion],
     owner: Arc<AccessOwner>,
 ) -> BlockResult {
-    let info = device.inner.selected_queue_info().ok_or(BlockError::Io)?;
+    let queue = device.inner.selected_queue().ok_or(BlockError::Io)?;
+    let info = queue.info();
     if zero_range_bounds(ranges, info.device.num_blocks)?.is_none() {
         return Ok(());
     }
@@ -58,7 +60,7 @@ pub(super) fn write_zeroes(
         device.name(),
         ranges.len()
     );
-    write_zeroes_dma(device, info, ranges, owner)
+    write_zeroes_dma(device, &queue, ranges, owner)
 }
 
 /// Sends exact, payload-free ranges, independent of all DMA transfer limits.
@@ -129,10 +131,11 @@ fn write_native_zeroes(
 /// native read-zero semantics. Accepted requests retain exclusive DMA backing.
 fn write_zeroes_dma(
     device: &DeviceRef,
-    info: QueueInfo,
+    queue: &SelectedQueue,
     ranges: &[BlockRegion],
     owner: Arc<AccessOwner>,
 ) -> BlockResult {
+    let info = queue.info();
     let planner = transfer_planner(info, MAX_ZERO_TRANSFER_BYTES).map_err(|error| {
         block_io_error(
             "create zero plan",
@@ -173,7 +176,7 @@ fn write_zeroes_dma(
             && chunks.peek().is_some()
         {
             let result = take_window(&mut chunks, window_limit)
-                .and_then(|window| submit_window(device, info, window, &mut reusable, &owner));
+                .and_then(|window| submit_window(device, queue, window, &mut reusable, &owner));
             match result {
                 Ok(window) => pending.push_back(window),
                 Err(error) => first_error = Some(error),
@@ -199,7 +202,7 @@ fn write_zeroes_dma(
 /// requests. Dropping a wrong-sized idle buffer before replacement keeps the
 /// total allocation count within the two-window memory budget.
 fn zero_payload(
-    info: QueueInfo,
+    queue: &SelectedQueue,
     len: usize,
     reusable: &mut Vec<CpuDmaBuffer>,
 ) -> Result<PreparedDma, BlkError> {
@@ -207,21 +210,21 @@ fn zero_payload(
         return Ok(reusable.swap_remove(index).prepare_for_device());
     }
     drop(reusable.pop());
-    prepare_zero(info.limits, len)
+    prepare_zero(queue.dma(), queue.info().limits, len)
 }
 
 /// Transfers a complete window to the runtime, preserving DMA ownership on
 /// admission failure; no request in a rejected batch has been accepted.
 fn submit_window(
     device: &DeviceRef,
-    info: QueueInfo,
+    queue: &SelectedQueue,
     chunks: Vec<TransferChunk>,
     reusable: &mut Vec<CpuDmaBuffer>,
     owner: &Arc<AccessOwner>,
 ) -> Result<ZeroWindow, BlockError> {
     let mut requests = OwnedRequestBatch::with_capacity(chunks.len());
     for chunk in &chunks {
-        let payload = zero_payload(info, chunk.byte_len, reusable).map_err(|error| {
+        let payload = zero_payload(queue, chunk.byte_len, reusable).map_err(|error| {
             block_io_error("prepare zero DMA", RequestOp::Write, chunk.lba, error)
         })?;
         requests.push_back(OwnedRequest {

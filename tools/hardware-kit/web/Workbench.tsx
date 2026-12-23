@@ -1,3 +1,4 @@
+import { Console } from "./Console";
 import { useState, useEffect, useMemo, useRef } from "react";
 import { Play, Copy, Plus, ChevronRight, Square, Save } from "lucide-react";
 import { JsonForms } from "@jsonforms/react";
@@ -184,6 +185,7 @@ function Runs({ page, go, notify }: Props) {
           ))}
         </div>
       </section>
+      {page === 7 && log?.console && log.id === selected?.id && <Console id={log.id} />}
       {page === 7 && log && (
         <section>
           <Line>

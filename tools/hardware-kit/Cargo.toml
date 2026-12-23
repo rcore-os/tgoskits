@@ -7,7 +7,7 @@ publish = false
 
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 jsonschema = { version = "0.37", default-features = false }

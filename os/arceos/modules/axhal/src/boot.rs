@@ -15,6 +15,26 @@ pub fn bootargs() -> Option<&'static str> {
     crate::dtb::get_chosen_bootargs()
 }
 
+/// Reports whether the boot CPU retired the initial wide boot page table as the
+/// root for later CPU startup.
+///
+/// AArch64 replaces every reachable secondary boot root with a minimal
+/// transition root. A single-hart T-Head MAE build has no secondary startup
+/// and checks that the primary switched roots. Host builds return false.
+///
+/// The value proves that no later CPU startup loads the wide boot root. It says
+/// nothing about TLB invalidation on CPUs that already run.
+#[cfg(not(any(test, feature = "host-test")))]
+pub fn initial_wb_root_retired() -> bool {
+    axplat_dyn::initial_wb_root_retired()
+}
+
+/// Returns false in test and host-test builds, which have no boot CPU startup.
+#[cfg(any(test, feature = "host-test"))]
+pub fn initial_wb_root_retired() -> bool {
+    false
+}
+
 /// The validated, reserved physical range of the host archive, if provided.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InitramfsRange {

@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT
+//! Anonymous payloads held by the host's descriptor table for DMA-BUF,
+//! sync files and sync objects. Each descriptor or temporary lookup owns one
+//! reference. Only the final owner dispatches the release callback.
+
+use alloc::alloc::{alloc, dealloc};
+use core::{
+    alloc::Layout,
+    ffi::{c_int, c_long, c_void},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use crate::compat::drm::runtime::config::{ENOMEM, err_ptr, is_err};
+
+pub struct File {
+    pub ops: &'static FileOperations,
+    pub _private_data: *mut c_void,
+    pub f_flags: u32,
+    refs: AtomicUsize,
+}
+
+/// The payload owns the readiness source through the last file reference.
+pub struct PollOps {
+    pub events: unsafe fn(&File) -> &crate::compat::drm::runtime::events::EventSource,
+    pub readiness: unsafe fn(*mut File) -> u32,
+}
+
+pub struct FileOperations {
+    /// Name reported by `/proc/<pid>/fd` for this file type.
+    pub path: &'static str,
+    pub poll: Option<PollOps>,
+    pub unlocked_ioctl: Option<unsafe extern "C" fn(*mut File, u32, usize) -> c_long>,
+    pub release: Option<unsafe extern "C" fn(*mut File) -> c_int>,
+}
+
+impl FileOperations {
+    pub const fn new(path: &'static str) -> Self {
+        Self {
+            path,
+            poll: None,
+            unlocked_ioctl: None,
+            release: None,
+        }
+    }
+}
+
+/// Allocate a single reference or return an error pointer without taking the payload.
+///
+/// # Safety
+/// The caller must keep `data` valid for its callbacks, including final release.
+pub unsafe fn new_file(ops: &'static FileOperations, data: *mut c_void, flags: c_int) -> *mut File {
+    // SAFETY: File has nonzero size and a fixed layout shared with fput_file.
+    let raw = unsafe { alloc(Layout::new::<File>()) }.cast::<File>();
+    if raw.is_null() {
+        return err_ptr(-ENOMEM);
+    }
+    // SAFETY: The allocation is exclusive and unpublished.
+    unsafe {
+        raw.write(File {
+            ops,
+            _private_data: data,
+            f_flags: flags as u32,
+            refs: AtomicUsize::new(1),
+        })
+    };
+    raw
+}
+
+/// Acquire a reference for a descriptor or temporary lookup.
+///
+/// # Safety
+/// A non-null, non-error pointer must be retained by the caller throughout this call.
+pub unsafe fn get_file_file(file: *mut File) -> *mut File {
+    if !file.is_null() && !is_err(file) {
+        // SAFETY: The caller holds a reference preventing final release.
+        let refs = unsafe { &(*file).refs };
+        refs.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("anonymous file reference overflow");
+    }
+    file
+}
+
+/// Release a descriptor or temporary lookup reference.
+///
+/// # Safety
+/// A non-null, non-error pointer must transfer one live reference. The release
+/// callback owns only the payload and cannot free or resurrect the file.
+pub unsafe fn fput_file(file: *mut File) {
+    if file.is_null() || is_err(file) {
+        return;
+    }
+    // SAFETY: The transferred reference keeps this allocation live.
+    if unsafe { (*file).refs.fetch_sub(1, Ordering::AcqRel) } != 1 {
+        return;
+    }
+    // SAFETY: The last owner invokes the immutable operations table exactly
+    // once. File has no drop glue and was allocated with this layout.
+    unsafe {
+        if let Some(release) = (*file).ops.release {
+            release(file);
+        }
+        dealloc(file.cast(), Layout::new::<File>());
+    }
+}

@@ -30,6 +30,7 @@ pub(crate) mod pci;
 mod policy;
 mod print;
 mod references;
+mod registers;
 mod reserved;
 pub(crate) mod serial;
 pub(crate) mod timer;
@@ -69,6 +70,18 @@ pub fn prepare_dtb_guest(
     let baseline_plic = vm_config.plic_profile().cloned();
     if !uefi {
         select_guest_machine_resources(vm_config, provided_dtb.as_deref())?;
+    }
+    // An optional ITS consumes guest command queues. Suppress its runtime
+    // binding together with its firmware node, after selecting the final DTB.
+    if !uefi && let Some(mut gic) = vm_config.gic_profile().cloned() {
+        gic.its.retain(|its| {
+            !vm_create_config
+                .devices
+                .disabled
+                .iter()
+                .any(|device| device::selector_includes_path(&device.path, &its.node_path))
+        });
+        vm_config.replace_machine_gic(gic)?;
     }
     resolve_console_profile(
         vm_config,
@@ -373,11 +386,8 @@ fn select_guest_machine_resources(
     provided_dtb: Option<&[u8]>,
 ) -> AxVmResult {
     if let Some(current) = vm_config.gic_profile() {
-        let gic = interrupt::select_guest_gic(
-            current,
-            provided_dtb,
-            vm_config.uses_passthrough_address_space(),
-        )?;
+        let gic =
+            interrupt::select_guest_gic(current, provided_dtb, vm_config.uses_host_profile())?;
         vm_config.replace_machine_gic(gic)?;
     }
     Ok(())
@@ -400,7 +410,7 @@ fn enrich_guest_config(
         return Ok(());
     };
 
-    parse_reserved_memory_regions(vm_create_config, dtb)?;
+    validate_reserved_memory(dtb)?;
     // Interrupt discovery needs the original FDT selectors. Address resolution
     // replaces them with MMIO mappings whose names need not be node paths.
     parse_vm_interrupt(vm_config, vm_create_config, dtb)?;
@@ -454,7 +464,7 @@ mod tests {
         resolve_machine_resources_from_host,
     };
     use crate::{
-        config::{AddressSpacePolicy, AxVMConfig, AxVMConfigParams},
+        config::{AxVMConfig, AxVMConfigParams, GuestProfile},
         machine::{
             GuestGicCpuRegion, GuestGicProfile, GuestGicRedistributorProfile, GuestMmioRegion,
         },
@@ -483,7 +493,7 @@ mod tests {
     #[test]
     fn virtualized_guest_without_host_debug_uart_keeps_machine_profile() {
         let mut config = AxVMConfig::new(AxVMConfigParams {
-            address_space_policy: AddressSpacePolicy::Virtualized,
+            guest_profile: GuestProfile::Virtualized,
             ..Default::default()
         });
         let original = config.serial_profile();
@@ -593,7 +603,7 @@ mod tests {
         };
         let config_with = |requests: Vec<VirtualDeviceRequest>| {
             AxVMConfig::new(AxVMConfigParams {
-                address_space_policy: AddressSpacePolicy::Virtualized,
+                guest_profile: GuestProfile::Virtualized,
                 virtual_device_requests: requests,
                 ..Default::default()
             })

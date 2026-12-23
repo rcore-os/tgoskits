@@ -17,7 +17,7 @@ use axfs_ng_vfs::{
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::{
     general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND, O_EXCL},
-    ioctl::TIOCSCTTY,
+    ioctl::{FIONREAD, TIOCSCTTY},
 };
 
 use super::{FileLike, InodeKey, Kstat, StatfsIdentity, get_file_like};
@@ -25,7 +25,7 @@ use crate::{
     StarryError, StarryResult,
     device::{DeviceOpen, driver_at},
     file::{IoDst, IoSrc},
-    mm::{SharedMapping, VmPtr},
+    mm::{SharedMapping, VmMutPtr, VmPtr},
     pseudofs::StarryLinkResolver,
     sync::Mutex,
     task::{
@@ -461,6 +461,15 @@ impl FileLike for File {
         match cmd {
             DFS_IOCTL_ATOMIC_WRITE_SET => {
                 let _enabled: u32 = (arg as *const u32).vm_read(current)?;
+                Ok(0)
+            }
+            FIONREAD if !self.inner.is_path() && loc.node_type() == NodeType::RegularFile => {
+                // Linux do_vfs_ioctl reports inode size minus the open file position as a
+                // signed 32-bit int, keeping the difference through truncation.
+                let position = self.inner.position().ok_or(StarryError::NotATty)?;
+                let size = loc.len()?;
+                let available = (size as i128).wrapping_sub(position as i128) as i32;
+                (arg as *mut i32).vm_write(current, available)?;
                 Ok(0)
             }
             _ => {

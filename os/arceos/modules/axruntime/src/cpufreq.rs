@@ -4,7 +4,7 @@
 //! owns the only policy worker: it samples scheduler load, refreshes hardware
 //! limits, and serializes all driver access from kernel callers.
 
-use alloc::{collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 use core::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -12,7 +12,10 @@ use core::{
 
 pub use rdif_cpufreq::{DomainId, DomainInfo, FrequencyError, FrequencyLimits, OperatingPoint};
 
-use crate::task::sync::{Mutex, WaitQueue};
+use crate::{
+    completion,
+    task::sync::{Mutex, WaitQueue},
+};
 
 const POLL_PERIOD: Duration = Duration::from_millis(100);
 const UP_THRESHOLD_PCT: u64 = 80;
@@ -55,42 +58,17 @@ pub struct DomainSnapshot {
     pub limits: FrequencyLimits,
 }
 
-struct Completion<T> {
-    result: Mutex<Option<Result<T, FrequencyError>>>,
-    wait: WaitQueue,
-}
-
-impl<T> Completion<T> {
-    fn new() -> Self {
-        Self {
-            result: Mutex::new(None),
-            wait: WaitQueue::new(),
-        }
-    }
-
-    fn finish(&self, result: Result<T, FrequencyError>) {
-        *self.result.lock() = Some(result);
-        self.wait.notify_all();
-    }
-
-    fn wait(&self) -> Result<T, FrequencyError> {
-        self.wait.wait_until(|| self.result.lock().is_some());
-        self.result
-            .lock()
-            .take()
-            .expect("cpufreq completion disappeared")
-    }
-}
+type Completion<T> = completion::Completion<Result<T, FrequencyError>>;
 
 enum Request {
-    Domains(Arc<Completion<Vec<DomainInfo>>>),
-    Snapshot(DomainId, Arc<Completion<DomainSnapshot>>),
-    AvailableOpps(DomainId, Arc<Completion<Vec<OperatingPoint>>>),
-    AllOpps(DomainId, Arc<Completion<Vec<OperatingPoint>>>),
-    CurrentOpp(DomainId, Arc<Completion<OperatingPoint>>),
-    Limits(DomainId, Arc<Completion<FrequencyLimits>>),
-    SetGovernor(Governor, Arc<Completion<()>>),
-    SetFixed(DomainId, u64, Arc<Completion<()>>),
+    Domains(Completion<Vec<DomainInfo>>),
+    Snapshot(DomainId, Completion<DomainSnapshot>),
+    AvailableOpps(DomainId, Completion<Vec<OperatingPoint>>),
+    AllOpps(DomainId, Completion<Vec<OperatingPoint>>),
+    CurrentOpp(DomainId, Completion<OperatingPoint>),
+    Limits(DomainId, Completion<FrequencyLimits>),
+    SetGovernor(Governor, Completion<()>),
+    SetFixed(DomainId, u64, Completion<()>),
 }
 
 struct DomainState {
@@ -282,19 +260,17 @@ fn with_device<T>(
     operation(&mut driver)
 }
 
-fn submit<T>(
-    make_request: impl FnOnce(Arc<Completion<T>>) -> Request,
-) -> Result<T, FrequencyError> {
+fn submit<T>(make_request: impl FnOnce(Completion<T>) -> Request) -> Result<T, FrequencyError> {
     if !STARTED.load(Ordering::Acquire) {
         if !rdrive::is_initialized() || rdrive::get_one::<rdif_cpufreq::CpuFreq>().is_none() {
             return Err(FrequencyError::NotSupported);
         }
         return Err(FrequencyError::NotReady);
     }
-    let completion = Arc::new(Completion::new());
-    REQUESTS.lock().push_back(make_request(completion.clone()));
+    let (completion, waiter) = completion::pair();
+    REQUESTS.lock().push_back(make_request(completion));
     WAKE.notify_one();
-    completion.wait()
+    waiter.wait()
 }
 
 /// Enumerates the domains registered by the active platform driver.
@@ -497,23 +473,23 @@ fn handle_request(
     refresh: Result<(), FrequencyError>,
 ) {
     match request {
-        Request::Domains(done) => done.finish(with_device(device, |driver| driver.domains())),
+        Request::Domains(done) => done.complete(with_device(device, |driver| driver.domains())),
         Request::Snapshot(domain, done) => {
-            done.finish(with_device(device, |driver| {
+            done.complete(with_device(device, |driver| {
                 domain_snapshot(driver, domain)
             }));
         }
         Request::AvailableOpps(domain, done) => {
-            done.finish(with_device(device, |driver| driver.available_opps(domain)));
+            done.complete(with_device(device, |driver| driver.available_opps(domain)));
         }
         Request::AllOpps(domain, done) => {
-            done.finish(with_device(device, |driver| driver.all_opps(domain)));
+            done.complete(with_device(device, |driver| driver.all_opps(domain)));
         }
         Request::CurrentOpp(domain, done) => {
-            done.finish(with_device(device, |driver| driver.current_opp(domain)));
+            done.complete(with_device(device, |driver| driver.current_opp(domain)));
         }
         Request::Limits(domain, done) => {
-            done.finish(with_device(device, |driver| driver.limits(domain)));
+            done.complete(with_device(device, |driver| driver.limits(domain)));
         }
         Request::SetGovernor(governor, done) => {
             let result = refresh.and_then(|()| {
@@ -527,7 +503,7 @@ fn handle_request(
                     Ok(())
                 }
             });
-            done.finish(result);
+            done.complete(result);
         }
         Request::SetFixed(domain, hz, done) => {
             let result = refresh.and_then(|()| {
@@ -540,7 +516,7 @@ fn handle_request(
                 state.last_fixed_adjustment = None;
                 Ok(())
             });
-            done.finish(result);
+            done.complete(result);
         }
     }
 }

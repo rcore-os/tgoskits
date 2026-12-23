@@ -7,7 +7,7 @@
 
 use alloc::sync::Arc;
 
-#[cfg(any(feature = "rga", feature = "rknpu"))]
+#[cfg(any(feature = "rknpu", all(test, not(axtest), feature = "rga")))]
 use linux_raw_sys::general::CAP_SYS_RAWIO;
 use linux_raw_sys::general::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_IPC_LOCK, CAP_KILL,
@@ -275,7 +275,7 @@ impl Cred {
     /// capability Linux requires for `/dev/mem`-class access). Gates handing a
     /// raw physical address to a DMA engine, which can otherwise reach arbitrary
     /// system memory.
-    #[cfg(any(feature = "rga", feature = "rknpu"))]
+    #[cfg(any(feature = "rknpu", all(test, not(axtest), feature = "rga")))]
     pub fn has_cap_sys_rawio(&self) -> bool {
         self.has_cap(CAP_SYS_RAWIO)
     }

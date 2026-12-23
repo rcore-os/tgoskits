@@ -112,6 +112,16 @@ pub trait TtyWrite: Send + Sync + 'static {
         Err(StarryError::Unsupported)
     }
 
+    /// Updates the PTY slave lock flag (`TIOCSPTLCK`).
+    fn set_pty_lock(&self, _locked: bool) -> StarryResult<()> {
+        Err(StarryError::NotATty)
+    }
+
+    /// Returns the PTY slave lock flag (`TIOCGPTLCK`).
+    fn pty_lock(&self) -> StarryResult<bool> {
+        Err(StarryError::NotATty)
+    }
+
     fn termios_changed(&self, _old: &Termios2, _new: &Termios2) -> StarryResult<()> {
         Ok(())
     }

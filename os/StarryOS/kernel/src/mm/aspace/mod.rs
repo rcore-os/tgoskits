@@ -2577,7 +2577,7 @@ impl AddrSpace {
     /// Returns the physical 4 KiB page base and effective flags for a
     /// materialized mapping at vaddr.
     ///
-    /// This narrow query is used by the LinuxKPI current-mm adapter. It does
+    /// This narrow query is used by the DRM current-mm adapter. It does
     /// not fault the address in and does not expose the page-table owner.
     pub fn query_mapping(&self, vaddr: VirtAddr) -> Option<(usize, MappingFlags)> {
         let (physical, flags, _) = self.pt.query(vaddr).ok()?;

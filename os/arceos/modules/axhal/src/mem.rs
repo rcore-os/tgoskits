@@ -6,9 +6,8 @@ pub use ax_memory_addr::{
 pub use ax_plat::mem::{
     CpuSharedMemoryModel, DCacheOp, IomapAttrs, IomapDecision, IomapError, MemRegionFlags,
     PhysMemRegion, VirtualAddressSpaceError, VirtualAddressSpaceLayout, cpu_shared_memory_model,
-    dcache_range, dma_coherent_after_mapping_update, dma_coherent_before_map_uncached,
-    dma_coherent_before_unmap_uncached, phys_ram_ranges, phys_to_virt, prepare_iomap,
-    total_ram_size, user_aspace_needs_kernel_mappings, virt_to_phys, virtual_address_space,
+    dcache_range, phys_ram_ranges, phys_to_virt, prepare_iomap, total_ram_size,
+    user_aspace_needs_kernel_mappings, virt_to_phys, virtual_address_space,
 };
 
 /// Returns an iterator over the platform's physical memory inventory.
@@ -29,6 +28,29 @@ pub fn boot_stack_bounds(cpu_id: usize) -> (VirtAddr, usize) {
 
     #[cfg(not(any(test, feature = "host-test")))]
     crate::platform::boot_stack_bounds(cpu_id)
+}
+
+/// Reports whether the selected platform backend executes data-cache
+/// maintenance for [`dcache_range`] requests instead of a barrier alone.
+///
+/// The answer is forwarded from the dynamic platform selected for the build.
+/// Host and unit-test builds have no running platform backend and report
+/// `false` instead of claiming a capability nothing can execute.
+///
+/// The answer covers the maintenance backend only. It does not prove that a
+/// device attached to the range is cache-incoherent, that the caller's address
+/// is reachable by the issued instruction, that the caller owns every
+/// intersected cache line, or that a virtual range maps to physically
+/// contiguous memory; callers remain responsible for those transfer
+/// preconditions.
+pub fn has_dma_cache_maintenance() -> bool {
+    #[cfg(any(test, feature = "host-test"))]
+    {
+        false
+    }
+
+    #[cfg(not(any(test, feature = "host-test")))]
+    crate::platform::has_dma_cache_maintenance()
 }
 
 /// Fills the `.bss` section with zeros.
