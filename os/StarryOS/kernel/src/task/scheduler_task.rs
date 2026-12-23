@@ -994,25 +994,9 @@ fn unpublished_extension_allocation_releases_process() {
         thread::{TaskError, ThreadAllocationProbe},
     };
 
-    use crate::task::{PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Tid};
-
     for failure in 0..4 {
-        let reservation =
-            PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
-        let identity = reservation.identity();
-        let tid = identity.acquire_role::<Tid>().unwrap();
-        let tgid = identity.acquire_role::<Tgid>().unwrap();
-        let process = crate::task::new_test_process_data(identity.clone(), tgid);
-        let retired_process = Arc::downgrade(&process);
-        let thread = Thread::new(
-            identity,
-            tid,
-            process,
-            None,
-            Default::default(),
-            scope_local::Scope::new(),
-        )
-        .unwrap();
+        let (reservation, thread) = crate::task::new_test_user_thread(scope_local::Scope::new());
+        let retired_process = Arc::downgrade(&thread.proc_data);
         let mm =
             ax_runtime::thread::TaskAddressSpace::new(ax_cpu::mmu::read_kernel_page_table(), ())
                 .unwrap();
