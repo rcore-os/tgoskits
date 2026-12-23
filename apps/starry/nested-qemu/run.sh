@@ -85,5 +85,20 @@ sha256sum "$kernel" "$initramfs"
 if [[ ${NESTED_CODEX:-} == 1 ]]; then
     python3 -B "$app/codex.py"
 else
-    cargo xtask starry app qemu -t nested-qemu --arch x86_64
+    qemu_config="$(realpath "$NESTED_ASSETS")/qemu-x86_64.toml"
+    # The expected identity comes from this run, independent of the deployed files.
+    python3 - "$app/qemu-x86_64.toml" "$qemu_config" "$inner_arch" "$id" <<'PY'
+from pathlib import Path
+import sys
+
+source, destination, arch, boot_id = sys.argv[1:]
+config = Path(source).read_text()
+original = r"success_regex = ['(?m)^NESTED_BOOT_PASSED\s*$']"
+if config.count(original) != 1:
+    sys.exit("expected exactly one nested QEMU success expression")
+# Match the line ending as well, so a partial read cannot accept a longer marker.
+success = rf"success_regex = ['(?m)^NESTED_BOOT_PASSED arch={arch} boot={boot_id}\r?\n']"
+Path(destination).write_text(config.replace(original, success))
+PY
+    cargo xtask starry app qemu -t nested-qemu --arch x86_64 --qemu-config "$qemu_config"
 fi

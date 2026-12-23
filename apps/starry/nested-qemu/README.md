@@ -26,9 +26,9 @@ bash apps/starry/nested-qemu/run.sh --inner-arch riscv64
 bash apps/starry/nested-qemu/run.sh --inner-arch x86_64
 ```
 
-[目标构建配置](inner-x86_64.toml)通过 `qemu-x86_64` preset 构建一份单核 EFI 内核，产物放在独立的 `target/nested-qemu-inner/`，避免与外层的同名 x86_64 内核共用输出路径。脚本从 ELF 取出 EFI 映像，写入同一 ESP 的 `EFI/BOOT/BOOTX64.EFI`、`cmdline.txt` 与 `initramfs.cpio`。已有目标时，`NESTED_KERNEL` 接受按上述 preset 和 `log = "Info"` 生成的 x86_64 ELF。内层使用 q35、单核 TCG 和 512 MiB 内存。OVMF VARS 与可写 FAT 启动盘都使用逐轮副本。
+[目标构建配置](inner-x86_64.toml)通过 `qemu-x86_64` preset 构建一份单核 EFI 内核，产物放在独立的 `target/nested-qemu-inner/`，避免与外层的同名 x86_64 内核共用输出路径。脚本从 ELF 取出 EFI 映像，写入同一 ESP 的 `EFI/BOOT/BOOTX64.EFI`、`cmdline.txt` 与 `initramfs.cpio`。已有目标时，`NESTED_KERNEL` 接受按上述 preset 生成的 x86_64 ELF。内层使用 q35、单核 TCG 和 512 MiB 内存。OVMF VARS 与可写 FAT 启动盘都使用逐轮副本。
 
-本场景用 `console=uart8250,io,0x3f8` 按 q35 的 COM1 I/O 地址指定控制台，使内核能为 PID 1 打开 `/dev/console`。串口中先出现外层内核的 `log_level = warn`，再出现内层内核的 `log_level = info` 和 `NESTED_INIT_OK arch=x86_64`。此内层目标使用直接运行模式。
+本场景用 `console=uart8250,io,0x3f8` 按 q35 的 COM1 I/O 地址指定控制台，使内核能为 PID 1 打开 `/dev/console`。此内层目标使用直接运行模式。
 
 ### 1.3 通过 Codex 运行 RISC-V 内层客机
 
@@ -44,6 +44,8 @@ bash apps/starry/nested-qemu/run.sh --codex
 
 每次运行生成一个由 32 个十六进制字符组成的启动标识。内核参数、归档、用户态测例和外层返回值都要与本次运行一致。内层超时为 300 秒。即使 QEMU 返回 0，成功标记缺失、重复或标识不匹配也会让宿主命令失败。
 
+直接模式下，宿主从外层配置模板生成本轮临时配置，用宿主生成的架构与启动标识匹配整行完成记录。外层在测例通过后读取实际部署的架构与标识，输出 `NESTED_BOOT_PASSED arch=<arch> boot=<id>`。即使一套旧资产的参数和归档相互匹配，宿主也会因为标识不同而拒绝验收。Codex 模式沿用独立的结果检查和固定完成行。
+
 ### 2.1 内层测例
 
 [init.c](init.c) 的 `check_boot` 检查所选目标架构、PID 1 和启动标识。子进程独占创建临时文件，写入标识后以 42 退出。父进程调用 `waitpid` 核对退出码，读回并删除文件，然后输出结果并关机。
@@ -52,9 +54,9 @@ bash apps/starry/nested-qemu/run.sh --codex
 
 [boot.sh](boot.sh) 先检查 QEMU 退出值，再核对内层标记。出现 `NESTED_INIT_FAILED` 时，步骤 1、2 对应身份和启动标识，步骤 3 至 5 对应创建子进程、等待和文件回读。
 
-串口判定读取内层 QEMU 的输出。x86_64 内层须在 `NESTED_INIT_STARTED` 之前打印一次 `log_level = info`。此检查依赖内层内核的 Info 日志配置和启动横幅格式。外层内核的启动横幅在内层日志开始采集之前打印。
+串口判定读取内层 QEMU 的输出。x86_64 要求唯一的 `NESTED_INIT_STARTED` 先于唯一且完整匹配的 `NESTED_INIT_OK`，并持续扫描到输出结束。成功行之后如有失败标记，本轮仍判定失败。验收确认匹配启动参数和归档标识的 PID 1 完成了测例。内核日志等级与横幅供排障时参考，镜像摘要由 `run.sh` 在启动前记录。
 
-串口判定失败时，`NESTED_JUDGE` 输出架构以及 Info 横幅、测例开始行和成功行的计数，分别为 `info`、`started` 和 `count`。`bad=1` 表示检测到标记顺序错误、成功行内容不匹配或失败标记。
+串口判定失败时，`NESTED_JUDGE` 输出架构及测例开始行和成功行的计数，分别为 `started` 和 `count`。`bad=1` 表示检测到标记顺序错误、成功行内容不匹配或失败标记。
 
 | 标记 | 含义 |
 | --- | --- |
