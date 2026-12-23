@@ -1,4 +1,6 @@
 mod binding;
+#[cfg(target_arch = "riscv32")]
+pub mod esp32s31;
 
 #[cfg(feature = "aic8800-wifi")]
 pub mod aic8800;

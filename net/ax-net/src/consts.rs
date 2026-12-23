@@ -15,8 +15,15 @@
 
 pub const STANDARD_MTU: usize = 1500;
 
-pub const TCP_RX_BUF_LEN: usize = 256 * 1024;
-pub const TCP_TX_BUF_LEN: usize = 256 * 1024;
+// RV32 S31 has 16 MiB of PSRAM, shared with the kernel and rootfs.
+// Each listening socket and every child allocates both buffers eagerly.
+const TCP_BUFFER_BYTES: usize = if cfg!(target_arch = "riscv32") {
+    32 * 1024
+} else {
+    256 * 1024
+};
+pub const TCP_RX_BUF_LEN: usize = TCP_BUFFER_BYTES;
+pub const TCP_TX_BUF_LEN: usize = TCP_BUFFER_BYTES;
 pub const UDP_RX_BUF_LEN: usize = 64 * 1024;
 pub const UDP_TX_BUF_LEN: usize = 64 * 1024;
 pub const RAW_RX_BUF_LEN: usize = 64 * 1024;

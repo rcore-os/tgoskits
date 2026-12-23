@@ -92,6 +92,25 @@ pub(crate) fn init_net() {
         panic!("network initialization requires the platform device registry");
     }
     let devices = collect_net_devices();
+    #[cfg(target_arch = "riscv32")]
+    let config = {
+        let mut config = config;
+        if devices.iter().any(|d| d.name == "esp32s31-gmac") {
+            config.interfaces.push(ax_net::InterfaceConfig {
+                name: "eth0".into(),
+                match_by: ax_net::InterfaceMatcher::ByDriverName("esp32s31-gmac".into()),
+                static_ip: Some(ax_net::StaticIpConfig {
+                    ip: [192, 168, 1, 51].into(),
+                    prefix_len: 24,
+                    gateway: [192, 168, 1, 50].into(),
+                }),
+                dhcp: false,
+                metric: 100,
+                dns_servers: alloc::vec![],
+            });
+        }
+        config
+    };
     let active_cpus = crate::task::sched::active_cpu_set()
         .expect("network initialization requires an online scheduler CPU");
     let (runtime, ports) =

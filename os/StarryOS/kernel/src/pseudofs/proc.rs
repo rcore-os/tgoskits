@@ -2197,6 +2197,32 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
             Ok(format!("0.00 0.00 0.00 {running}/{total} 1\n"))
         }),
     );
+    #[cfg(target_arch = "riscv32")]
+    root.add(
+        "s31json",
+        SimpleFile::new_regular(fs.clone(), || {
+            let [rx, rb, tx, tb, irq] = ax_driver::net::esp32s31::counters();
+            let up = monotonic_time();
+            let allocator = ax_alloc::global_allocator();
+            let usage = allocator.usages();
+            Ok(format!(
+                "{{\"uptime\":{}.{:02},\"free_pages\":{},\"procs\":{},\"ticks\":{},\"instret\":{},\
+                 \"mem\":\"RustHeap: {}, VirtMem: {}, PageCache: {}, PageTable: \
+                 {}\",\"rx_packets\":{rx},\"rx_bytes\":{rb},\"tx_packets\":{tx},\"tx_bytes\":{tb},\
+                 \"irq\":{irq}}}\n",
+                up.as_secs(),
+                up.subsec_millis() / 10,
+                allocator.available_pages(),
+                tasks().len(),
+                ax_runtime::diagnostics::timer_irq_count(),
+                riscv::register::instret::read64(),
+                usage.get(ax_alloc::UsageKind::RustHeap),
+                usage.get(ax_alloc::UsageKind::VirtMem),
+                usage.get(ax_alloc::UsageKind::PageCache),
+                usage.get(ax_alloc::UsageKind::PageTable),
+            ))
+        }),
+    );
     root.add(
         "meminfo2",
         SimpleFile::new_regular(fs.clone(), || {
