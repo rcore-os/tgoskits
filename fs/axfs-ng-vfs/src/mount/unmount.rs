@@ -336,8 +336,10 @@ impl Mountpoint {
             return Ok(());
         }
         let source_path = Self::anchor_path(&source_parent, &anchor)?;
+        let covered = anchor.location(source_parent);
         for parent in receiving_parents {
-            if let Some(corresponding) = Self::corresponding_child(&parent, &source_path)?
+            if let Some(path) = parent.receiver_path(&covered, &source_path)
+                && let Some(corresponding) = Self::corresponding_child(&parent, &path)?
                 && visited.insert(corresponding.mount_id())
             {
                 targets.push(corresponding);

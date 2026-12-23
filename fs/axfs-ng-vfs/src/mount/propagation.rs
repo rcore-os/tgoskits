@@ -129,8 +129,11 @@ impl PropagationSnapshot {
         let pin = PinnedLocation::new(source.clone())?;
         let mut destinations = Vec::with_capacity(self.parents.len());
         for parent in &self.parents {
+            let Some(path) = parent.receiver_path(source, &self.path_components) else {
+                continue;
+            };
             let mut entry = parent.root.clone();
-            for component in &self.path_components {
+            for component in path.iter() {
                 entry = entry.as_dir()?.lookup(component)?;
             }
             if entry.is_dir() != child_is_dir {
@@ -159,6 +162,31 @@ impl Mountpoint {
         }
         components.reverse();
         Ok(components)
+    }
+
+    // Shared binds can expose different subtrees of one filesystem. A peer
+    // outside the covered entry's ancestry receives no event. Both attach and
+    // detach must use the same path relative to the receiving root.
+    pub(super) fn receiver_path<'a>(
+        &self,
+        source: &Location,
+        path: &'a [String],
+    ) -> Option<Cow<'a, [String]>> {
+        let origin = source.mountpoint();
+        if !Arc::ptr_eq(&self.filesystem_state, &origin.filesystem_state)
+            || self.root.key() == origin.root.key()
+        {
+            return Some(Cow::Borrowed(path));
+        }
+        let root = self.root.key();
+        let mut suffix = Vec::new();
+        let mut entry = source.entry().clone();
+        while entry.key() != root {
+            suffix.push(entry.name().as_ref().to_owned());
+            entry = entry.parent()?;
+        }
+        suffix.reverse();
+        Some(Cow::Owned(suffix))
     }
 
     pub(super) fn anchor_path(parent: &Arc<Self>, anchor: &MountAnchor) -> VfsResult<Vec<String>> {

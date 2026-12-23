@@ -25,7 +25,7 @@
 
 `MountNamespaceCloneMode` 区分同 owner 复制和跨 owner 的 slave 复制。跨 owner 时，源 shared 关系转成单向 master 关系，继承现有选项限制；普通 bind/open-tree 复制清除新顶层的 attachment 锁，保留属性锁和递归子挂载边界。`MS_PRIVATE` 可以断开传播关系，不会清除属性锁。
 
-一个挂载可以同时是 shared 和 slave。`render_mountinfo()` 分别输出 `shared:` 和 `master:`。`PropagationSnapshot` 收集下游挂载，跳过仍处于匿名状态的树，再按相对路径解析目标。所有目标经过核对后才统一发布。
+一个挂载可以同时是 shared 和 slave。`render_mountinfo()` 分别输出 `shared:` 和 `master:`。`PropagationSnapshot` 收集下游挂载，跳过仍处于匿名状态的树。对于同一文件系统中的子目录绑定，挂载和卸载都按接收方的根目录计算相对路径。例如把 `/run/user` 绑定到另一个目录后，接收方看到的是 `120`，而非 `user/120`。位于 `/run/user` 之外的挂载不会传播到这个绑定目录。所有目标经过核对后才统一发布。
 
 `open_tree(OPEN_TREE_CLONE | AT_EMPTY_PATH)` 从同一次 `FileLike` 快照同时取得路径和 `DetachedMount`。`clone_detached_mount_in()` 在同一拓扑事务内允许当前 namespace 的成员，或该句柄仍然新鲜且 `Location` 自身正是匿名挂载根；随后继续检查 unbindable 与 locked child。普通游离根、匿名树中的非根 entry、旧 namespace 的已附加句柄及曾附加后 lazy detach 的句柄均不能借此取得匿名权限。本轮仅支持原始 fresh 句柄的精确根，不扩展匿名树内任意相对路径或普通重开描述符的来源语义。
 
