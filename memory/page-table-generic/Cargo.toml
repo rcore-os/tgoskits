@@ -12,6 +12,13 @@ version = "0.9.1"
 [features]
 default = []
 copy-from = []
+verus = ["dep:vstd"]
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_only)'] }
 
 [dependencies]
 ax-memory-addr.workspace = true
@@ -19,6 +26,7 @@ heapless = "0.9"
 log.workspace = true
 num-align.workspace = true
 thiserror.workspace = true
+vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 bitflags.workspace = true

@@ -1,6 +1,8 @@
 use crate::{
     FrameAllocator, PageTableEntry, PagingError, PagingResult, PhysAddr, PteConfigOf, TableMeta,
-    VirtAddr, frame::Frame,
+    VirtAddr,
+    frame::Frame,
+    plan::{FrameCountError, WalkError, WalkRange},
 };
 
 /// 页表映射配置
@@ -83,7 +85,7 @@ impl<C> core::fmt::Debug for MapConfig<C> {
     }
 }
 
-enum MapChunk<C> {
+pub(crate) enum MapChunk<C> {
     Leaf {
         vaddr: VirtAddr,
         paddr: PhysAddr,
@@ -94,70 +96,76 @@ enum MapChunk<C> {
 
 impl<C: Copy> MapRecursiveConfig<C> {
     /// Visits each entry touched at this level in address order.
-    fn for_each_chunk<T: TableMeta, A: FrameAllocator>(
+    pub(crate) fn for_each_chunk<T: TableMeta>(
         self,
         mut visit: impl FnMut(MapChunk<C>) -> PagingResult,
     ) -> PagingResult {
-        let level_size = Frame::<T, A>::level_size(self.level);
-        let mut vaddr = self.start_vaddr;
-        let mut paddr = self.start_paddr;
-
-        while vaddr < self.end_vaddr {
-            let remaining = self.end_vaddr - vaddr;
-            // Work from the offset to avoid overflowing at the final
-            // sign-extended page-table entry.
-            let entry_remaining = level_size - vaddr.as_usize() % level_size;
-            let covered = remaining.min(entry_remaining);
-            let huge = self.level > 1
-                && self.allow_huge
-                && self.level <= T::MAX_BLOCK_LEVEL
-                && covered == level_size
-                && paddr.as_usize().is_multiple_of(level_size);
-
-            let size = if self.level == 1 || huge {
-                visit(MapChunk::Leaf { vaddr, paddr, huge })?;
-                level_size
-            } else {
-                visit(MapChunk::Table(Self {
-                    start_vaddr: vaddr,
-                    start_paddr: paddr,
-                    end_vaddr: checked_advance(vaddr, covered)?,
-                    level: self.level - 1,
-                    ..self
-                }))?;
-                covered
-            };
-
-            vaddr = checked_advance(vaddr, size)?;
-            paddr = paddr
-                .as_usize()
-                .checked_add(size)
-                .map(PhysAddr::from_usize)
-                .ok_or_else(|| PagingError::address_overflow("Physical address advance in map"))?;
-        }
-
-        Ok(())
+        crate::plan::for_each_planned_chunk(
+            self.level,
+            T::PAGE_SIZE,
+            T::LEVEL_BITS,
+            T::MAX_BLOCK_LEVEL,
+            self.allow_huge,
+            WalkRange {
+                start_vaddr: self.start_vaddr.as_usize(),
+                start_paddr: self.start_paddr.as_usize(),
+                end_vaddr: self.end_vaddr.as_usize(),
+            },
+            |chunk| {
+                if chunk.leaf {
+                    visit(MapChunk::Leaf {
+                        vaddr: VirtAddr::from_usize(chunk.start_vaddr),
+                        paddr: PhysAddr::from_usize(chunk.start_paddr),
+                        huge: chunk.huge,
+                    })
+                } else {
+                    visit(MapChunk::Table(Self {
+                        start_vaddr: VirtAddr::from_usize(chunk.start_vaddr),
+                        start_paddr: PhysAddr::from_usize(chunk.start_paddr),
+                        end_vaddr: VirtAddr::from_usize(chunk.table_end_vaddr),
+                        level: self.level - 1,
+                        allow_huge: self.allow_huge,
+                        flush: self.flush,
+                        pte_template: self.pte_template,
+                    }))
+                }
+            },
+        )
+        .map_err(|error| match error {
+            WalkError::VirtualAddressOverflow => {
+                PagingError::address_overflow("page-table address advance overflow")
+            }
+            WalkError::PhysicalAddressOverflow => {
+                PagingError::address_overflow("Physical address advance in map")
+            }
+            WalkError::Callback(error) => error,
+        })
     }
 
-    pub(crate) fn table_frames<T: TableMeta, A: FrameAllocator>(self) -> PagingResult<usize> {
-        if self.level == 1 {
-            return Ok(0);
-        }
-
-        let mut frames = 0usize;
-        self.for_each_chunk::<T, A>(|chunk| {
-            if let MapChunk::Table(child) = chunk {
-                // One frame is enough for each child entry. The live mapper
-                // can reuse an existing child and consume fewer frames.
-                let descendants = child.table_frames::<T, A>()?;
-                frames = frames
-                    .checked_add(1)
-                    .and_then(|frames| frames.checked_add(descendants))
-                    .ok_or_else(|| PagingError::address_overflow("Page-table frame count"))?;
+    pub(crate) fn table_frames<T: TableMeta>(self) -> PagingResult<usize> {
+        crate::plan::table_frames(
+            self.level,
+            T::PAGE_SIZE,
+            T::LEVEL_BITS,
+            T::MAX_BLOCK_LEVEL,
+            self.allow_huge,
+            WalkRange {
+                start_vaddr: self.start_vaddr.as_usize(),
+                start_paddr: self.start_paddr.as_usize(),
+                end_vaddr: self.end_vaddr.as_usize(),
+            },
+        )
+        .map_err(|error| match error {
+            FrameCountError::VirtualAddress => {
+                PagingError::address_overflow("page-table address advance overflow")
             }
-            Ok(())
-        })?;
-        Ok(frames)
+            FrameCountError::PhysicalAddress => {
+                PagingError::address_overflow("Physical address advance in map")
+            }
+            FrameCountError::TooManyFrames => {
+                PagingError::address_overflow("Page-table frame count")
+            }
+        })
     }
 }
 
@@ -171,7 +179,7 @@ where
         &mut self,
         config: MapRecursiveConfig<PteConfigOf<T>>,
     ) -> PagingResult<()> {
-        config.for_each_chunk::<T, A>(|chunk| match chunk {
+        config.for_each_chunk::<T>(|chunk| match chunk {
             MapChunk::Leaf { vaddr, paddr, huge } => {
                 let index = Self::virt_to_index(vaddr, config.level);
                 let entry = &mut self.as_slice_mut()[index];
