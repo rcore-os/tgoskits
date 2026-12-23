@@ -23,7 +23,7 @@ colored = { version = "3" }
 env_logger = { workspace = true }
 futures-util = "0.3"
 fdt-edit.workspace = true
-fatfs = "0.3.6"
+fatfs = { workspace = true, features = ["std", "chrono"] }
 flate2 = { version = "1.0" }
 getrandom.workspace = true
 httpboot-protocol = { workspace = true, default-features = false, features = ["alloc"] }
