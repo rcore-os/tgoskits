@@ -95,6 +95,12 @@ struct Line {
     len: usize,
 }
 
+enum ReadOutcome {
+    Line(Line),
+    Eof,
+    Error(std::io::Error),
+}
+
 impl Line {
     fn as_slice(&self) -> &[u8] {
         &self.bytes[..self.len]
@@ -111,12 +117,14 @@ impl CommandReader {
     }
 
     /// Wait for one newline-terminated command line.
-    fn next_line(&mut self) -> Line {
+    fn next_line(&mut self) -> ReadOutcome {
         loop {
             let mut byte = [0u8; 1];
             match self.input.read(&mut byte) {
-                Ok(1) => {}
-                _ => continue,
+                Ok(0) => return ReadOutcome::Eof,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return ReadOutcome::Error(error),
             }
             match byte[0] {
                 b'\n' => {
@@ -124,7 +132,7 @@ impl CommandReader {
                     bytes[..self.len].copy_from_slice(&self.buffer[..self.len]);
                     let len = self.len;
                     self.len = 0;
-                    return Line { bytes, len };
+                    return ReadOutcome::Line(Line { bytes, len });
                 }
                 b'\r' => {}
                 value if self.len < MAX_LINE_LEN => {
@@ -140,6 +148,13 @@ impl CommandReader {
 fn write_line(output: &mut impl Write, args: std::fmt::Arguments<'_>) {
     let _ = output.write_fmt(args);
     let _ = output.flush();
+}
+
+/// Keep the guest resident until the host terminates QEMU without busy-waiting.
+fn wait_for_host_cleanup() -> ! {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
 }
 
 fn main() {
@@ -158,13 +173,21 @@ fn main() {
     let request_prefix: &[u8] = b"REQ ";
     let quit_command: &[u8] = b"QUIT";
     loop {
-        let line = reader.next_line();
+        let line = match reader.next_line() {
+            ReadOutcome::Line(line) => line,
+            ReadOutcome::Eof => {
+                write_line(&mut output, format_args!("RMEM INPUT_EOF\n"));
+                wait_for_host_cleanup();
+            }
+            ReadOutcome::Error(error) => {
+                write_line(&mut output, format_args!("RMEM INPUT_ERROR {}\n", error));
+                wait_for_host_cleanup();
+            }
+        };
         let command = line.as_slice();
         if command == quit_command {
             write_line(&mut output, format_args!("RMEM BYE {}\n", completed));
-            loop {
-                let _ = reader.next_line();
-            }
+            wait_for_host_cleanup();
         }
         if let Some(rest) = command.strip_prefix(request_prefix)
             && let Some(seq) = parse_ascii_u64(rest)

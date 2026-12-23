@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import json
 import os
 import sys
 import tempfile
@@ -9,7 +10,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -57,11 +58,13 @@ class ProgressTests(unittest.TestCase):
         progress.host("构建提示")
         progress.serial("linux", 1, "RMEM ACK 1 2 3")
         progress.error("第 1/1 轮 · Linux · 失败：boot timeout")
+        progress.warning("QEMU 版本未验证")
         progress.close()
         text = stream.getvalue()
         self.assertNotIn("构建提示", text)
         self.assertNotIn("RMEM ACK", text)
         self.assertIn("[宿主][错误] 第 1/1 轮 · Linux · 失败：boot timeout", text)
+        self.assertIn("[宿主][警告] QEMU 版本未验证", text)
 
     def test_bounded_queue_drops_without_blocking_producer(self):
         stream = BlockingStream()
@@ -129,20 +132,21 @@ class GateTests(unittest.TestCase):
         self.assertFalse(gate["formal"])
         self.assertEqual(gate["verdict"], "smoke-self-check")
 
-    def test_qemu_checks_the_actual_version_token(self):
+    def test_qemu_accepts_reference_and_other_parseable_versions(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, PATH=directory):
             qemu = Path(directory) / "qemu-system-aarch64"
-            for version, supported in (
+            for version, accepted in (
+                ("8.2.1", True),
                 ("8.2.2", True),
                 ("11.1.1 (distribution build)", True),
-                ("8.2.20", False),
-                ("11.1.10 (based on 8.2.2)", False),
+                ("12.0.0 (based on 8.2.2)", True),
+                ("development (based on 8.2.2)", False),
             ):
                 line = f"QEMU emulator version {version}"
                 qemu.write_text(f"#!/bin/sh\necho '{line}'\n", encoding="utf-8")
                 qemu.chmod(0o755)
                 with self.subTest(version=version):
-                    if supported:
+                    if accepted:
                         self.assertEqual(run.resolve_qemu(), (str(qemu), line))
                     else:
                         with self.assertRaises(run.HarnessError):
@@ -312,15 +316,18 @@ class ValidationTests(unittest.TestCase):
             boot_timeout=1.0,
             ack_timeout=0.5,
             quit_timeout=0.5,
+            smoke=True,
         )
 
-    def make_result(self, *, work_bytes=32, passes=1):
+    def make_result(
+        self, *, side="linux", work_bytes=run.WORK_BYTES, passes=run.PASSES
+    ):
         samples = []
         for phase, count in (("idle", 2), ("warmup", 2), ("steady", 4)):
             for index in range(count):
                 samples.append(
                     {
-                        "side": "linux",
+                        "side": side,
                         "round": 1,
                         "pid": 4242,
                         "phase": phase,
@@ -343,7 +350,7 @@ class ValidationTests(unittest.TestCase):
                 sum_a, sum_b = run.expected_sums(seq, work_bytes, passes)
                 tasks.append(
                     {
-                        "side": "linux",
+                        "side": side,
                         "round": 1,
                         "phase": phase,
                         "seq": seq,
@@ -356,7 +363,7 @@ class ValidationTests(unittest.TestCase):
                 )
                 seq += 1
         return run.RoundResult(
-            side="linux",
+            side=side,
             round_index=1,
             ok=True,
             error=None,
@@ -372,31 +379,31 @@ class ValidationTests(unittest.TestCase):
 
     def test_valid_round_has_no_errors(self):
         result = self.make_result()
-        self.assertEqual(run.validate_round_result(result, self.cfg, work_bytes=32), [])
+        self.assertEqual(run.validate_round_result(result, self.cfg), [])
 
     def test_bad_samples_fail(self):
         result = self.make_result()
         result.samples[3]["swap_kb"] = 8
-        errors = run.validate_round_result(result, self.cfg, work_bytes=32)
+        errors = run.validate_round_result(result, self.cfg)
         self.assertTrue(any("swap in use" in error for error in errors))
         result = self.make_result()
         result.samples[3]["ok"] = False
         result.samples[3]["pss_kb"] = 0
-        errors = run.validate_round_result(result, self.cfg, work_bytes=32)
+        errors = run.validate_round_result(result, self.cfg)
         self.assertTrue(any("invalid" in error or "non-positive" in error for error in errors))
 
     def test_workload_and_result_mismatches_fail(self):
         result = self.make_result()
         result.tasks[0]["sum"] += 1
-        errors = run.validate_round_result(result, self.cfg, work_bytes=32)
+        errors = run.validate_round_result(result, self.cfg)
         self.assertTrue(any("checksum" in error for error in errors))
         result = self.make_result()
         result.bye_count = len(result.tasks) - 1
-        errors = run.validate_round_result(result, self.cfg, work_bytes=32)
+        errors = run.validate_round_result(result, self.cfg)
         self.assertTrue(any("BYE count" in error for error in errors))
         result = self.make_result()
         result.tasks.pop()
-        errors = run.validate_round_result(result, self.cfg, work_bytes=32)
+        errors = run.validate_round_result(result, self.cfg)
         self.assertTrue(any("task count" in error for error in errors))
 
     def test_output_directory_is_not_overwritten(self):
@@ -407,6 +414,149 @@ class ValidationTests(unittest.TestCase):
                 run.run_benchmark(
                     Path(temp_dir) / "kernel", existing, None, smoke=True, high_load=False
                 )
+
+    @staticmethod
+    def add_sampling_gap(result):
+        steady = [sample for sample in result.samples if sample["phase"] == "steady"]
+        for sample, t_rel in zip(steady, (0.0, 0.05, 0.36, 0.38)):
+            sample["t_rel_s"] = t_rel
+
+    def make_attempt_result(self, side, argv, serial_path):
+        result = self.make_result(side=side)
+        result.argv = list(argv)
+        result.serial_path = str(serial_path)
+        return result
+
+    def invoke_benchmark(
+        self,
+        root: Path,
+        result_factory,
+        qemu_version: str = "QEMU emulator version 11.1.1",
+    ):
+        kernel = root / "kernel"
+        kernel.write_bytes(b"kernel")
+        output = root / "results"
+        calls = []
+
+        def guest(side, round_index, argv, serial_path, _cfg, **_kwargs):
+            calls.append((side, list(argv), Path(serial_path)))
+            return result_factory(side, round_index, argv, serial_path)
+
+        resolve_qemu = Mock(
+            return_value=(str(root / "qemu-system-aarch64"), qemu_version)
+        )
+        stream = io.StringIO()
+        with patch.multiple(
+            run,
+            smoke_config=Mock(return_value=self.cfg),
+            resolve_qemu=resolve_qemu,
+            build_arceos_guest=Mock(return_value=(root / "arceos.bin", [])),
+            build_linux_init=Mock(return_value=(root / "linux-init", [])),
+            build_initramfs=Mock(),
+            sha256_file=Mock(return_value="0" * 64),
+            run_guest_instance=Mock(side_effect=guest),
+            platform=Mock(platform=Mock(return_value="test")),
+        ):
+            with patch("builtins.print"), run.Progress(stream) as progress:
+                exit_code = run._run_benchmark(
+                    kernel,
+                    output,
+                    None,
+                    True,
+                    False,
+                    progress=progress,
+                )
+        summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+        return exit_code, calls, summary, stream.getvalue(), resolve_qemu.call_count
+
+    def test_newer_qemu_warns_records_and_resolves_once(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+
+            def result_factory(side, round_index, argv, serial_path):
+                return self.make_attempt_result(side, argv, serial_path)
+
+            code, calls, summary, prompt, resolve_count = self.invoke_benchmark(
+                root,
+                result_factory,
+                "QEMU emulator version 12.0.0 (based on 8.2.2)",
+            )
+        qemu_path = str(root / "qemu-system-aarch64")
+        self.assertEqual(code, 0)
+        self.assertEqual(resolve_count, 1)
+        self.assertEqual([call[0] for call in calls], ["linux", "arceos"])
+        self.assertTrue(all(call[1][0] == qemu_path for call in calls))
+        self.assertEqual(summary["linux_argv"][0], qemu_path)
+        self.assertEqual(summary["arceos_argv"][0], qemu_path)
+        self.assertIn("12.0.0", summary["qemu_version_warning"])
+        self.assertIn("[宿主][警告]", prompt)
+
+    def test_sampling_gap_retry_preserves_first_failure_without_double_counting(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            attempts = {}
+
+            def result_factory(side, round_index, argv, serial_path):
+                attempts[side] = attempts.get(side, 0) + 1
+                result = self.make_attempt_result(side, argv, serial_path)
+                if side == "linux" and attempts[side] == 1:
+                    self.add_sampling_gap(result)
+                return result
+
+            code, calls, summary, _prompt, _resolve_count = self.invoke_benchmark(
+                root,
+                result_factory,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual([call[0] for call in calls], ["linux", "linux", "arceos"])
+        self.assertNotEqual(calls[0][2], calls[1][2])
+        self.assertEqual(len(summary["results"]), 2)
+        linux_entry = next(
+            entry for entry in summary["results"] if entry["side"] == "linux"
+        )
+        self.assertTrue(linux_entry["ok"])
+        self.assertEqual(linux_entry["retry_count"], 1)
+        self.assertIn("sampling gap", linux_entry["retry_reason"])
+        self.assertEqual(len(summary["sampling_retries"]), 1)
+        first_failure = summary["sampling_retries"][0]
+        self.assertIn("sampling gap", first_failure["error"])
+        self.assertEqual(first_failure["serial_path"], str(calls[0][2]))
+        self.assertNotEqual(first_failure["serial_path"], linux_entry["serial_path"])
+        self.assertEqual(len(summary["sides"]["linux"]["rounds"]), 1)
+
+    def test_sampling_retry_only_for_pure_gap(self):
+        cases = (
+            ("persistent-gap", "persistent", 2, 1),
+            ("mixed-bad-sample", "mixed", 1, 0),
+            ("checksum-failure", "checksum", 1, 0),
+        )
+        for name, mode, expected_calls, retry_count in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+
+                def result_factory(side, round_index, argv, serial_path, mode=mode):
+                    result = self.make_attempt_result(side, argv, serial_path)
+                    if mode in ("persistent", "mixed"):
+                        self.add_sampling_gap(result)
+                    if mode == "mixed":
+                        result.samples[2]["ok"] = False
+                        result.samples[2]["error"] = "simulated read failure"
+                    if mode == "checksum":
+                        result.tasks[0]["sum"] += 1
+                    return result
+
+                code, calls, summary, _prompt, _resolve_count = self.invoke_benchmark(
+                    root,
+                    result_factory,
+                )
+                self.assertEqual(code, 1)
+                self.assertEqual(len(calls), expected_calls)
+                entry = summary["results"][0]
+                self.assertFalse(entry["ok"])
+                self.assertEqual(entry["retry_count"], retry_count)
+                self.assertEqual(len(summary["sampling_retries"]), retry_count)
+                if mode == "persistent":
+                    self.assertIn("sampling gap", entry["error"])
 
 
 class HarnessTests(unittest.TestCase):

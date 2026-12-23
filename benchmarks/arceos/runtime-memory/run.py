@@ -41,7 +41,8 @@ ARCEOS_TARGET = "aarch64-unknown-none-softfloat"
 LINUX_TARGET = "aarch64-unknown-linux-musl"
 LINUX_LINKER = "aarch64-linux-musl-gcc"
 QEMU_BINARY = "qemu-system-aarch64"
-QEMU_SUPPORTED_VERSIONS = ("8.2.2", "11.1.1")
+# Reference versions only control the difference warning; any parseable version is accepted.
+QEMU_REFERENCE_VERSIONS = ("8.2.2", "11.1.1")
 
 PROTOCOL_VERSION = 1
 WORK_BYTES = 2 * 1024 * 1024
@@ -145,6 +146,10 @@ class Progress:
     def error(self, text: str) -> None:
         # Errors remain visible with --quiet.
         self._enqueue(f"[宿主][错误] {text}\n", force=True)
+
+    def warning(self, text: str) -> None:
+        # Warnings remain visible with --quiet.
+        self._enqueue(f"[宿主][警告] {text}\n", force=True)
 
     def _enqueue(self, line: str, *, force: bool) -> None:
         if self._fd is None and self._stream is None:
@@ -288,6 +293,8 @@ class RoundResult:
     argv: list[str]
     serial_path: str
     cleanup_status: str
+    retry_count: int = 0
+    retry_reason: str | None = None
 
 
 def formal_config(high_load: bool = False) -> RunConfig:
@@ -1110,6 +1117,67 @@ def validate_round_result(
     return errors
 
 
+def is_pure_sampling_gap(errors: list[str]) -> bool:
+    """Return whether validation failed only because sample gaps were too large."""
+    return bool(errors) and all(
+        re.match(r"^(idle|warmup|steady) sampling gap ", error) is not None
+        for error in errors
+    )
+
+
+def run_round_with_sampling_retry(
+    side: str,
+    round_index: int,
+    output: Path,
+    cfg: RunConfig,
+    run_attempt: Callable[[Path], RoundResult],
+    *,
+    work_bytes: int = WORK_BYTES,
+    passes: int = PASSES,
+    progress: Progress | None = None,
+) -> tuple[RoundResult, list[dict]]:
+    """Run one side/round, retrying once only for a pure sampling-gap failure."""
+
+    def run_validated(serial_path: Path) -> tuple[RoundResult, list[str]]:
+        result = run_attempt(serial_path)
+        errors = validate_round_result(
+            result,
+            cfg,
+            work_bytes=work_bytes,
+            passes=passes,
+        )
+        if errors:
+            result.ok = False
+            result.error = "; ".join(dict.fromkeys(errors))
+        return result, errors
+
+    serial_path = output / "serial" / f"{side}-round{round_index}.log"
+    first, errors = run_validated(serial_path)
+    if first.ok or not is_pure_sampling_gap(errors):
+        return first, []
+
+    retry_path = output / "serial" / f"{side}-round{round_index}-retry1.log"
+    first_failure = {
+        "side": first.side,
+        "round": first.round_index,
+        "attempt": 1,
+        "error": first.error,
+        "serial_path": first.serial_path,
+        "sample_count": len(first.samples),
+        "task_count": len(first.tasks),
+    }
+    if progress is not None:
+        progress.warning(
+            f"第 {round_index}/{cfg.rounds} 轮 · {display_side(side)} · "
+            f"仅采样间隔超限，保留首次失败记录（{serial_path.name}）并重试一次："
+            f"{first.error}"
+        )
+    retry, _errors = run_validated(retry_path)
+    retry.retry_count = 1
+    retry.retry_reason = first.error
+    return retry, [first_failure]
+
+
 def percentile_nearest_rank(sorted_values: list[int], percentile: float) -> int:
     if not sorted_values:
         raise ValueError("no samples for percentile")
@@ -1426,6 +1494,27 @@ def build_linux_init(
     return init_path, [command]
 
 
+def parse_qemu_version(version_line: str) -> tuple[int, int, int] | None:
+    match = re.match(
+        r"QEMU emulator version (\d+)\.(\d+)\.(\d+)(?:\s|$)",
+        version_line,
+    )
+    if match is None:
+        return None
+    return (int(match[1]), int(match[2]), int(match[3]))
+
+
+def qemu_version_warning(version_line: str) -> str | None:
+    parsed = parse_qemu_version(version_line)
+    if parsed is None:
+        return None
+    version = ".".join(str(part) for part in parsed)
+    if version in QEMU_REFERENCE_VERSIONS:
+        return None
+    references = "、".join(QEMU_REFERENCE_VERSIONS)
+    return f"QEMU {version} 与参考版本（{references}）不同；将继续运行"
+
+
 def resolve_qemu() -> tuple[str, str]:
     path = shutil.which(QEMU_BINARY)
     if not path:
@@ -1438,10 +1527,10 @@ def resolve_qemu() -> tuple[str, str]:
         raise HarnessError(f"cannot run {path} --version: {exc}") from exc
     text = (completed.stdout or completed.stderr).strip()
     version_line = text.splitlines()[0] if text else ""
-    match = re.match(r"QEMU emulator version (\S+)", version_line)
-    if completed.returncode or not match or match[1] not in QEMU_SUPPORTED_VERSIONS:
+    parsed = parse_qemu_version(version_line)
+    if completed.returncode or parsed is None:
         raise HarnessError(
-            f"required QEMU {' or '.join(QEMU_SUPPORTED_VERSIONS)} from PATH, got {path}: "
+            f"parseable {QEMU_BINARY} version from PATH required, got {path}: "
             f"{version_line or 'unknown version'}"
         )
     return path, version_line
@@ -1631,6 +1720,8 @@ def build_report(
     lines.append(f"- 模式：{mode}")
     lines.append(f"- 生成时间：{daemon_info.get('finished_at', '')}")
     lines.append(f"- QEMU：`{daemon_info.get('qemu_path', '')}`（{daemon_info.get('qemu_version', '')}）")
+    if daemon_info.get("qemu_version_warning"):
+        lines.append(f"- QEMU 版本提示：{daemon_info['qemu_version_warning']}")
     lines.append(f"- Linux 内核：`{daemon_info.get('linux_kernel', '')}`")
     lines.append(f"- ArceOS 镜像：`{daemon_info.get('arceos_image', '')}`")
     lines.append(f"- 工作集：{WORK_BYTES} 字节，{PASSES} 轮批处理；请求间隔 {cfg.request_interval}s")
@@ -1770,6 +1861,7 @@ def _run_benchmark(
     if not linux_kernel.is_file():
         raise HarnessError(f"Linux kernel image not found: {linux_kernel}")
     qemu_path, qemu_version = resolve_qemu()
+    qemu_warning = qemu_version_warning(qemu_version)
     smem_path: Path | None = None
     if smem_arg is not None:
         smem_path = smem_arg.expanduser()
@@ -1782,6 +1874,8 @@ def _run_benchmark(
     (output / "logs").mkdir()
     progress.host(f"输出目录：{output}")
     progress.host(f"QEMU：{qemu_path}（{qemu_version}）")
+    if qemu_warning:
+        progress.warning(qemu_warning)
 
     arceos_image, arceos_commands = build_arceos_guest(output, progress)
     linux_init, linux_commands = build_linux_init(output, progress)
@@ -1857,6 +1951,7 @@ def _run_benchmark(
         "threshold_percent": THRESHOLD_PERCENT,
         "qemu_path": qemu_path,
         "qemu_version": qemu_version,
+        "qemu_version_warning": qemu_warning,
         "qemu_base_args": base_args,
         "linux_argv": linux_argv,
         "arceos_argv": arceos_argv,
@@ -1873,30 +1968,37 @@ def _run_benchmark(
     )
 
     results: list[RoundResult] = []
+    sampling_retries: list[dict] = []
     for round_index in range(1, cfg.rounds + 1):
         order = ("linux", "arceos") if round_index % 2 == 1 else ("arceos", "linux")
         stop_rounds = False
         for side in order:
             argv = linux_argv if side == "linux" else arceos_argv
-            serial_path = output / "serial" / f"{side}-round{round_index}.log"
             progress.host(
                 f"第 {round_index}/{cfg.rounds} 轮 · {display_side(side)} · 开始"
             )
-            result = run_guest_instance(
+
+            def run_attempt(serial_path: Path) -> RoundResult:
+                return run_guest_instance(
+                    side,
+                    round_index,
+                    argv,
+                    serial_path,
+                    cfg,
+                    smem_path=smem_path,
+                    smem_available=smem_available,
+                    progress=progress,
+                )
+
+            result, retries = run_round_with_sampling_retry(
                 side,
                 round_index,
-                argv,
-                serial_path,
+                output,
                 cfg,
-                smem_path=smem_path,
-                smem_available=smem_available,
+                run_attempt,
                 progress=progress,
             )
-            errors = validate_round_result(result, cfg)
-            if errors:
-                result.ok = False
-                unique = list(dict.fromkeys(errors))
-                result.error = "; ".join(unique)
+            sampling_retries.extend(retries)
             results.append(result)
             if result.ok:
                 boot_text = (
@@ -2003,6 +2105,7 @@ def _run_benchmark(
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "qemu_path": qemu_path,
         "qemu_version": qemu_version,
+        "qemu_version_warning": qemu_warning,
         "linux_kernel": str(linux_kernel),
         "arceos_image": str(arceos_image),
         "all_rounds_ok": all_rounds_ok,
@@ -2021,6 +2124,7 @@ def _run_benchmark(
         "config": dataclasses.asdict(cfg),
         "gate": gate,
         "sides": side_summary,
+        "sampling_retries": sampling_retries,
         "results": [
             {
                 "side": result.side,
@@ -2034,6 +2138,8 @@ def _run_benchmark(
                 "sample_count": len(result.samples),
                 "task_count": len(result.tasks),
                 "smem_checks": result.smem_checks,
+                "retry_count": result.retry_count,
+                "retry_reason": result.retry_reason,
             }
             for result in results
         ],
@@ -2041,6 +2147,7 @@ def _run_benchmark(
         "hashes": hashes,
         "qemu_path": qemu_path,
         "qemu_version": qemu_version,
+        "qemu_version_warning": qemu_warning,
         "linux_argv": linux_argv,
         "arceos_argv": arceos_argv,
         "finished_at": daemon_info["finished_at"],

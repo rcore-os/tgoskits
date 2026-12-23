@@ -19,6 +19,9 @@ ArceOS 与 Linux 常驻同一份 Rust 合成工作负载时的宿主进程内存
   旧常量响应或漏掉异或都会校验失败）；
   通过 `stdin` 接收 `REQ <seq>` / `QUIT`，通过 `stdout` 输出
   `RMEM READY`、`RMEM ACK <seq> <sum> <sum2>`、`RMEM BYE <count>`。
+  输入到达 EOF 或读取出错时分别输出 `RMEM INPUT_EOF` / `RMEM INPUT_ERROR <detail>`
+  并等待宿主清理；收到 `QUIT` 后会刷新 `RMEM BYE <count>` 再驻留等待，避免 Linux
+  PID 1 提前退出，也不会在标准输入关闭后忙等。
 - `guest/Cargo.toml`：ArceOS 构建包（工作区成员，包名
   `arceos-runtime-memory-bench`），使用 `ax-std` 提供标准库接口。
 - `arceos-build.toml`：ArceOS 构建配置，固定
@@ -35,8 +38,12 @@ ArceOS 与 Linux 常驻同一份 Rust 合成工作负载时的宿主进程内存
 - `python3`（标准库即可）。
 - 仓库固定的 Rust 工具链另需 `rustup target add aarch64-unknown-linux-musl`，
   `aarch64-linux-musl-gcc` 在 `PATH` 中；脚本在仓库根目录调用 `cargo` 和 `rustc`。
-- `qemu-system-aarch64` 取 `PATH` 中的版本，必须是 8.2.2 或 11.1.1。
-  两端共用同一可执行文件，比较不同批次时请核对 `summary.json` 的 `qemu_version`。
+- `qemu-system-aarch64` 取 `PATH` 中的版本，需能解析出 `major.minor.patch`；
+  8.2.2 与 11.1.1 作为参考版本（11.1.1 仅来自容器配置、未实测），其他可解析版本
+  （如 8.2.1）同样接受。与参考版本不同时仅提示差异，并在过程输出、`config.json`、
+  `summary.json` 与 `report.md` 中记录 `qemu_version_warning`；同一批只解析一次
+  该路径，Linux 与 ArceOS 两端共用同一可执行文件和路径，比较不同批次时请核对
+  `summary.json` 的 `qemu_version`。
 - 默认使用 `cargo xtask image pull qemu-aarch64`，仅对该命令设置
   `TGOS_IMAGE_EXTRACT_DIR` 为 `${CARGO_TARGET_DIR:-target}/axbuild/images`，
   从其中的 `qemu-aarch64/linux/linux-qemu` 读取内核。显式指定 `--linux-kernel` 可跳过拉取。
@@ -118,12 +125,14 @@ python3 benchmarks/arceos/runtime-memory/run.py \
   版本、当前轮次与系统（如 `第 1/5 轮 · Linux · 开始`）、QEMU 启动命令行与真实
   PID、`空闲`/`预热`/`稳态`阶段标记、启动等待 READY 与就绪耗时、每秒复用的
   采样进度和 `PSS`（不额外读取 `/proc`）、每轮通过统计或失败错误，以及最终报告路径。
+- 与参考版本不同但可解析的 QEMU 版本，以及仅因采样间隔超限触发的首次重试，会以
+  `[宿主][警告]` 提示并保留对应记录。
 - 真实 QEMU 串口以 `[串口 <系统> 第<N>轮]` 开头逐行转发，包含 Linux 与 ArceOS
   的启动日志和 `RMEM READY`/`ACK`/`BYE` 协议行，与宿主消息前缀不同。
 - 过程输出由独立的有界异步写入线程发送，串口读取与采样线程只做非阻塞入队，
   终端较慢时丢弃溢出的过程行而不会卡住串口或采样；有限超时清理，写入失败或
   断管会被静默忽略，不改变原始串口日志与基准结果。
-- `--quiet` 只关闭过程输出，轮次失败、构建/参数错误等错误仍会显示在 `stderr`。
+- `--quiet` 只关闭普通过程输出，警告、轮次失败、构建/参数错误等仍会显示在 `stderr`。
 
 脚本内部执行的 ArceOS 构建命令为：
 
@@ -157,10 +166,13 @@ Linux 侧使用同源 `main.rs` 以
 3. 稳定阶段每秒读取 `/proc/<qemu-pid>/smaps_rollup` 的
    `Pss/Rss/USS/Swap`（`USS = Private_Clean + Private_Dirty`），同时按固定
    节奏向串口发送请求并校验序号、校验和与任务数量。
-4. 任一轮出现以下情况即失败：坏样本（字段缺失、非正 PSS/Rss、采样间隔异常）、
-   进程提前退出、发生交换（Swap 非零）、请求或应答超时、校验和错误、
-   任务数量不一致、`BYE` 计数不一致。
-5. 每轮稳定阶段计算 PSS 均值、P95（最近秩）、峰值和整数 PSS 总和；各端取
+4. 仅当相邻样本间隔超过 `3 × sample_interval` 且没有其他校验异常时，允许该端该轮
+   重试一次。首次失败记录保留在 `summary.json` 的 `sampling_retries`，首次与重试
+   串口日志分别保存，有效轮次只统计最终尝试，避免覆盖日志或重复计数；持续超限或
+   同时存在坏样本、校验和错误等其他异常时仍判定失败。
+5. 其他失败条件包括：坏样本（字段缺失、非正 PSS/Rss、Swap 非零）、进程提前退出、
+   请求或应答超时、校验和错误、任务数量不一致、`BYE` 计数不一致。
+6. 每轮稳定阶段计算 PSS 均值、P95（最近秩）、峰值和整数 PSS 总和；各端取
    5 轮整数总和的中位数，用精确整数判定 `20 × ArceOS ≤ 17 × Linux`
    （等价于 15% 未舍入提升），浮点比例只用于展示。
 
@@ -168,14 +180,17 @@ Linux 侧使用同源 `main.rs` 以
 
 输出目录包含：
 
-- `config.json`：完整配置、QEMU 命令行、工具版本、镜像哈希。
+- `config.json`：完整配置、QEMU 命令行、工具版本、版本提示、镜像哈希。
 - `commands.txt`：构建与 QEMU 启动命令。
 - `image-hashes.txt`：内核、init、initramfs、ArceOS 镜像和 guest 源码的 SHA256。
-- `raw_samples.csv`、`raw_tasks.csv`：逐样本和逐任务原始记录，均带真实 QEMU PID。
+- `raw_samples.csv`、`raw_tasks.csv`：最终尝试的逐样本和逐任务记录，均带真实 QEMU PID。
 - `smem_checks.jsonl`：smem 抽查记录（不可用时显式标记）。
-- `serial/<端>-round<N>.log`：完整串口日志。
+- `serial/<端>-round<N>.log`、`serial/<端>-round<N>-retry<N>.log`：首次尝试与纯采样
+  间隔重试的完整串口日志，互不覆盖。
 - `build-arceos.log`、`build-linux-init.log`：构建日志。
-- `summary.json`、`report.md`、`trend.svg`：机器可读汇总、中文报告和趋势图。
+- `summary.json`：机器可读汇总，包含 `qemu_version_warning`、各轮最终结果的
+  `retry_count` / `retry_reason`，以及首次纯采样间隔失败的 `sampling_retries` 记录。
+- `report.md`、`trend.svg`：中文报告和趋势图。
 
 ## 7. 宿主判定测试
 
@@ -187,11 +202,12 @@ python3 -m unittest discover -s scripts/test -p test_ci_perf_report.py -v
 ```
 
 测试覆盖 15% 精确整数边界与 ±1 KiB、中位数与轮次不足、短跑不产生正式结论、
-QEMU argv 装配、smem 混淆行与缺失 PID、空闲阶段无任务、真实 PID 列、旧常量/
-漏异或校验拒绝、坏样本、交换、校验和错误、进程提前退出、启动/应答超时、
-任务数量不一致、initramfs 设备节点打包、输出目录不可覆盖，以及实时过程输出的
-宿主/串口前缀区分、阶段与 PSS 行、`--quiet` 仅隐藏过程但保留错误、有界队列
-丢弃不阻塞和断管容错等行为。
+QEMU 版本接受与同批唯一路径、参考版本差异提示与记录、QEMU argv 装配、smem 混淆行
+与缺失 PID、空闲阶段无任务、真实 PID 列、旧常量/漏异或校验拒绝、坏样本、交换、
+校验和错误、进程提前退出、启动/应答超时、任务数量不一致、纯采样间隔单次重试及
+首次失败保留/不重复计入有效轮次、initramfs 设备节点打包、输出目录不可覆盖，以及
+实时过程输出的宿主/串口前缀区分、阶段与 PSS 行、`--quiet` 仅隐藏普通过程但保留
+警告和错误、有界队列丢弃不阻塞和断管容错等行为。
 
 ## 8. 限制
 
