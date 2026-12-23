@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/uio.h>
 
 
 #ifndef PATH_MAX
@@ -294,6 +295,30 @@ static void check_device_family(const struct device_list *list, const char *path
           "registered family resolves the real node device major");
 }
 
+static void check_proc_sequence_writes(const char *path)
+{
+    int writer = syscall(SYS_openat, AT_FDCWD, path, O_WRONLY, 0);
+    if (writer < 0) {
+        CHECK(errno == EACCES || errno == EPERM, "proc sequence denies unprivileged open");
+        return;
+    }
+
+    char data[] = "invalid";
+    struct iovec iov = { .iov_base = data, .iov_len = sizeof(data) - 1 };
+    CHECK_ERR(syscall(SYS_write, writer, data, iov.iov_len), EIO,
+              "proc sequence rejects write without a write callback");
+    CHECK_ERR(syscall(SYS_writev, writer, &iov, 1), EIO,
+              "proc sequence rejects vectored writes");
+    CHECK_ERR(syscall(SYS_pwrite64, writer, data, iov.iov_len, 1L), EIO,
+              "proc sequence rejects positioned writes");
+    CHECK_ERR(syscall(SYS_pwritev, writer, &iov, 1, 1L, 0L), EIO,
+              "proc sequence rejects positioned vectored writes");
+    CHECK_ERR(syscall(SYS_pwritev2, writer, &iov, 1, 1L, 0L, 0), EIO,
+              "proc sequence rejects positioned vectored writes with zero flags");
+    CHECK(lseek(writer, 0, SEEK_CUR) == 0, "rejected writes preserve file position");
+    CHECK_CLEANUP(close(writer) == 0, "close proc sequence writer");
+}
+
 static void check_proc_device_families(void)
 {
     struct device_list before, after;
@@ -301,16 +326,8 @@ static void check_proc_device_families(void)
     struct stat st;
     CHECK(stat("/proc/devices", &st) == 0 && (st.st_mode & 0777) == 0444,
           "/proc/devices is a read-only kernel view");
-    errno = 0;
-    int writer = syscall(SYS_openat, AT_FDCWD, "/proc/devices", O_WRONLY, 0);
-    if (writer >= 0) {
-        CHECK_ERR(syscall(SYS_write, writer, "invalid", 7), EIO,
-                  "device-family view rejects a privileged write with Linux EIO");
-        close(writer);
-    } else {
-        CHECK(errno == EACCES || errno == EPERM,
-              "device-family view rejects opening an unprivileged writer");
-    }
+    check_proc_sequence_writes("/proc/devices");
+    check_proc_sequence_writes("/proc/kallsyms");
     if (read_devices(&after) == 0)
         CHECK(!strcmp(before.text, after.text), "rejected write leaves registrations unchanged");
     check_device_family(&before, "/dev/null", "mem");

@@ -13,8 +13,7 @@ use ax_lazyinit::LazyInit;
 use ax_runtime::hal::time::monotonic_time;
 use ax_std::os::arceos::task::thread::ThreadState;
 use axfs_ng_vfs::{
-    DirEntry, Filesystem, MetadataUpdate, NamespaceAccess, NodeOps, NodePermission, Reference,
-    VfsError, VfsResult,
+    DirEntry, Filesystem, MetadataUpdate, NamespaceAccess, NodeOps, Reference, VfsError, VfsResult,
 };
 use directory::{ProcBinding, ProcDirOps, ProcDirectory, ProcPidRole, parse_number};
 use inode::ProcInodes;
@@ -33,8 +32,8 @@ use crate::pseudofs::{RwFile, SimpleFileOperation};
 use crate::{
     file::{MountTableFormat, MountTableSource},
     pseudofs::{
-        DirMaker, DirSchema, SeqObject, SimpleDir, SimpleDirOps, SimpleFile, SimpleFileOps,
-        SimpleFs, SimpleSymlink, SpecialFsFile,
+        DirMaker, DirSchema, DirectRwFsFileOps, SeqObject, SimpleDir, SimpleDirOps, SimpleFile,
+        SimpleFileOps, SimpleFs, SimpleSymlink, SpecialFsFile,
         static_dir::{FIRST_CHILD, make_entry, mode},
     },
     task::{
@@ -98,25 +97,6 @@ fn mount_table_node(
 fn procfs_visible_pid(view: &PidView, proc: &Process) -> Option<u32> {
     view.visible_number(&proc.identity()).map(PidNumber::get)
 }
-fn device_families_proc_file(fs: Arc<SimpleFs>) -> Arc<SimpleFile> {
-    proc_file(fs, 0o444, || {
-        let families = crate::device::registered_families();
-        let mut output = String::from("Character devices:\n");
-        for family in &families {
-            if family.kind == crate::device::DeviceFamilyKind::Character {
-                let _ = writeln!(output, "{:3} {}", family.major, family.name);
-            }
-        }
-        output.push_str("\nBlock devices:\n");
-        for family in &families {
-            if family.kind == crate::device::DeviceFamilyKind::Block {
-                let _ = writeln!(output, "{:3} {}", family.major, family.name);
-            }
-        }
-        Ok(output)
-    })
-}
-
 pub fn new_procfs(observer: PidNamespaceRef) -> Filesystem {
     let owner = observer.user_namespace().clone();
     let filesystem = SimpleFs::new_with(
@@ -271,7 +251,7 @@ fn dump_starry_test_coverage() {
 fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
     let view = PidView::new(observer.clone());
     let mut root = DirSchema::new();
-    root.add("devices", device_families_proc_file(fs.clone()));
+    root.add("devices", proc_sequence(fs.clone(), render_devices));
     let self_view = view.clone();
     root.add(
         "self",
@@ -482,12 +462,7 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
 
     root.add("kallsyms", {
         ALL_SYMS.get_or_init(|| KALLSYMS.dump_all_symbols());
-        let seq_obj = SeqObject::new(|| Ok(ALL_SYMS.as_str()));
-        SpecialFsFile::new_regular_with_perm(
-            fs.clone(),
-            seq_obj,
-            NodePermission::from_bits_truncate(0o444),
-        )
+        proc_sequence(fs.clone(), || Ok(ALL_SYMS.as_str()))
     });
 
     ProcDirectory::maker(
@@ -500,4 +475,41 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
             view,
         },
     )
+}
+
+fn proc_sequence(
+    fs: Arc<SimpleFs>,
+    source: impl SimpleFileOps,
+) -> Arc<SpecialFsFile<ProcSequence>> {
+    SpecialFsFile::new_regular_with_perm(fs, ProcSequence(SeqObject::new(source)), mode(0o444))
+}
+
+struct ProcSequence(SeqObject);
+
+impl DirectRwFsFileOps for ProcSequence {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.0.read_at(buf, offset)
+    }
+
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        // Linux pde_write returns EIO for an open writer without a proc_write callback.
+        Err(VfsError::Io)
+    }
+}
+
+fn render_devices() -> VfsResult<String> {
+    use crate::device::DeviceFamilyKind;
+
+    let families = crate::device::registered_families();
+    let mut output = String::new();
+    for (kind, heading) in [
+        (DeviceFamilyKind::Character, "Character devices:"),
+        (DeviceFamilyKind::Block, "\nBlock devices:"),
+    ] {
+        writeln!(output, "{heading}").map_err(|_| VfsError::Io)?;
+        for family in families.iter().filter(|family| family.kind == kind) {
+            writeln!(output, "{:3} {}", family.major, family.name).map_err(|_| VfsError::Io)?;
+        }
+    }
+    Ok(output)
 }
