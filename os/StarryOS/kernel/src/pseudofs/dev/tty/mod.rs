@@ -17,7 +17,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use axfs_ng_vfs::{DeviceId, Location, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, Location, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
 use starry_signal::{SignalInfo, Signo};
 
@@ -262,6 +262,14 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
             return Err(error.into());
         }
         Ok(())
+    }
+
+    fn flags(&self) -> NodeFlags {
+        // Non-cacheable stream node: no seekable position, and the VFS must
+        // not keep positional state for it (review 6462325214; this override
+        // was briefly dropped during the session refactor). READ_ONCE is
+        // preserved from dev's Linux-alignment change (#3166).
+        NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::READ_ONCE
     }
 
     fn close(&self, _exclusive: bool) {
@@ -651,7 +659,7 @@ impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
             if flush_input {
                 ldisc.drain_input()?;
             }
-            *self.terminal.termios.lock_irqsave() = new;
+            *self.terminal.termios.lock_irqsave() = new.clone();
             ldisc.on_termios_updated();
         }
         self.writer.termios_published(old.as_ref(), new.as_ref());
@@ -765,7 +773,8 @@ mod tests {
     use axpoll_set::PollSet;
 
     use super::{
-        ProcessMode, Terminal, Termios2, Tty, TtyConfig, TtyOrigin, TtyRead, TtyWrite,
+        DeviceDriver, NodeFlags, ProcessMode, Terminal, Termios2, Tty, TtyConfig, TtyOrigin,
+        TtyRead, TtyWrite,
     };
     use crate::{StarryResult, sync::RawSpinLock};
 
@@ -909,6 +918,18 @@ mod tests {
         assert!(
             events.iter().all(|(phase, ..)| *phase != "published"),
             "a failed configuration must not publish"
+        );
+    }
+
+    /// The VFS node contract (review 6462325214): a tty is a non-cacheable
+    /// stream node — no seekable position, no positional state in the VFS.
+    #[axtest::axtest]
+    fn tty_node_flags_mark_non_cacheable_stream() {
+        let (tty, _observed) = probe_tty(false);
+        assert!(
+            DeviceDriver::flags(tty.as_ref()).bits()
+                == (NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::READ_ONCE).bits(),
+            "Tty must report NON_CACHEABLE | STREAM | READ_ONCE to the VFS"
         );
     }
 }
