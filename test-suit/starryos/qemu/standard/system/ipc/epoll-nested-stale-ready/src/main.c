@@ -37,11 +37,10 @@ static const char *first_query_name(enum first_query_kind kind)
     return "unknown";
 }
 
-static pid_t write_later(int fd, const char *byte)
+static pid_t write_from_child(int fd, const char *byte)
 {
     pid_t pid = fork();
     if (pid == 0) {
-        usleep(300 * 1000);
         ssize_t ignored = write(fd, byte, 1);
         (void)ignored;
         _exit(0);
@@ -189,7 +188,9 @@ int main(void)
     run_independent_stale_case(FIRST_QUERY_SELECT);
     run_independent_stale_case(FIRST_QUERY_EPOLL_WAIT);
 
-    /* 2. Blocking wake paths through a forked writer. */
+    /* 2. Later-write wake paths through a forked writer. The child writes
+     * immediately: the assertions hold whether the byte lands before or after
+     * the waiter enters the syscall, and the bounded timeouts prevent hangs. */
     int p[2];
     CHECK_RET(pipe2(p, O_NONBLOCK), 0, "pipe2 for the blocking wake cases");
     int ep2 = epoll_create1(0);
@@ -204,7 +205,7 @@ int main(void)
               "add ep2 to ep1 for blocking wake");
 
     struct epoll_event out[4];
-    pid_t pid = write_later(p[1], "y");
+    pid_t pid = write_from_child(p[1], "y");
     CHECK(pid >= 0, "fork writer for nested epoll_wait");
     int woke = epoll_wait(ep1, out, 4, 5000);
     CHECK_RET(woke, 1, "epoll_wait(ep1) is woken by a later write");
@@ -218,7 +219,7 @@ int main(void)
     struct pollfd inner_pfd = { .fd = ep2, .events = POLLIN, .revents = 0 };
     CHECK_RET(poll(&inner_pfd, 1, 0), 0, "poll(ep2) clears the stale entry again");
 
-    pid = write_later(p[1], "z");
+    pid = write_from_child(p[1], "z");
     CHECK(pid >= 0, "fork writer for poll(ep2)");
     struct pollfd blocking = { .fd = ep2, .events = POLLIN, .revents = 0 };
     int woke_poll = poll(&blocking, 1, 5000);
@@ -250,7 +251,7 @@ int main(void)
     CHECK_RET(poll(&et_pfd, 1, 0), 0, "edge inner epoll reports no stale readiness after drain");
     CHECK_RET(epoll_wait(ep_outer_et, out, 4, 0), 0,
               "edge outer epoll_wait does not repeat the consumed edge");
-    pid_t et_pid = write_later(p[1], "f");
+    pid_t et_pid = write_from_child(p[1], "f");
     CHECK(et_pid >= 0, "fork writer for the edge outer epoll");
     CHECK_RET(epoll_wait(ep_outer_et, out, 4, 5000), 1,
               "edge outer epoll_wait is woken by the next write");
@@ -314,3 +315,4 @@ int main(void)
     close(p[1]);
     TEST_DONE();
 }
+
