@@ -120,8 +120,7 @@ impl<T: ?Sized> RawSpinLock<T> {
     /// # Safety
     ///
     /// The caller must prevent same-CPU re-entry and all concurrent access
-    /// which could violate exclusive access, including on single-core builds
-    /// where the atomic lock word is compiled out.
+    /// which could violate exclusive access, including on single-core builds.
     #[inline(always)]
     #[track_caller]
     pub unsafe fn lock_raw(&self) -> RawSpinLockUnpinnedGuard<'_, T> {

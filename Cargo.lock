@@ -1391,7 +1391,6 @@ version = "0.8.4"
 dependencies = [
  "ax-sched",
  "axpanic",
- "cfg-if",
  "intrusive-collections",
  "lock_api",
  "loom",
