@@ -110,7 +110,7 @@ exception-breakpoint = ["ax-std"]
 lockdep-baseline = ["ax-std", "dep:axfs-ramfs", "dep:axfs-ng-vfs", "ax-std/alloc"]
 lockdep-detect = [
     "ax-std",
-    "dep:axfs-ng-vfs",
+    "dep:ax-sync",
     "ax-std/alloc",
     "ax-std/lockdep",
 ]
@@ -126,6 +126,7 @@ virtio-drivers = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true }
 ax-mm = { workspace = true, optional = true }
 ax-runtime = { workspace = true, optional = true }
+ax-sync = { workspace = true, optional = true }
 ax-task = { workspace = true, optional = true }
 ax-cpu = { workspace = true, optional = true }
 ax-driver = { workspace = true, optional = true }
