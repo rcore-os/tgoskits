@@ -404,7 +404,7 @@ jobs:
     uses: ./.github/workflows/reusable-check-matrix.yml
     with:
       matrix_json: ${{ needs.plan_ci.outputs.workspace_matrix }}
-      fail_fast: true
+      fail_fast: false
       save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
 
@@ -423,7 +423,7 @@ jobs:
     uses: ./.github/workflows/reusable-check-matrix.yml
     with:
       matrix_json: ${{ needs.plan_ci.outputs.arceos_matrix }}
-      fail_fast: true
+      fail_fast: false
       save_cache: ${{ needs.plan_ci.outputs.save_cache == 'true' }}
       since_ref: ${{ needs.plan_ci.outputs.since_ref }}
 

@@ -100,7 +100,7 @@ qemu/standard/system/<功能分类>/<subcase>/
 `/usr/bin/starry-run-system-tests`。该 runner 稳定排序并扫描
 `/usr/bin/starry-test-suit/*`，为每个 binary 建立独立 PID 和 mount namespace，并重挂载
 绑定该 PID namespace 的 procfs。最小 namespace-init supervisor 等待 binary 主进程并保留
-其退出结果，随后以该结果退出；每个子测例最多运行 120 秒，超时后 outer runner 会杀死
+其退出结果，随后以该结果退出；每个子测例默认最多运行 120 秒，超时后 outer runner 会杀死
 namespace init，内核通过 PID namespace shutdown 路径清理并回收全部 descendants。后代即使
 调用 `setpgid()` 或 `setsid()` 也不能逃出这个所有权边界。所有子测例
 通过后打印：
@@ -117,6 +117,33 @@ system runner 会为每个 binary 单独创建 PID namespace 和 mount namespace
 普通测试进程；这样测试不会受到 PID 1 特殊信号语义影响。测试进程结束或超时后，退出
 namespace init 会统一终止并回收该 namespace 中的全部后代，包括调用 `setsid()` 逃离
 原进程组的进程。不得把跨 binary 的清理建立在 process group 或 session 上。
+
+runner 同时为每个 binary 创建独占的 `STARRY_TEST_TMPDIR`，它是共享根文件系统中的
+普通目录，不会改变 `TMPDIR` 或覆盖 `/tmp` 挂载。新 C 用例使用
+`test_workspace_path(buf, sizeof(buf), "resource")`（来自 `common/include/test_framework.h`）
+获得独占子路径；参考 `system/devices/test-tty-foreground-read` 的 devpts 生命周期。
+case 负责删除自己创建的所有子项、卸载挂载、恢复全局状态，但不删除 runner 拥有的根目录。
+namespace 回收后 runner 用 `rmdir` 检查它为空；失败时记录
+`STARRY_SYSTEM_TEST_CLEANUP_FAILED`（包含 case、路径和原退出状态），返回 `125`。
+不能通过递归删除残留或在下一测试 setup 中补偿清理。旧测试不使用该目录的资源仍需显式清理。
+
+PID/mount namespace 不等于全局隔离。采用 **suite-owned fixture** 与
+**case-owned rollback**：选中 `cgroup-basic`、`cgroup-pids` 或 `test-cgroup-ns` 时，
+suite 在首个 case 前建立 cgroup2 根 `+pids`、`nsdelegate=false` 基线并撤下准备挂载。
+根 `+pids` 在本次启动内不可逆，由 suite 而非单个 case 拥有；case 仍须回收自己创建的
+进程、子树、挂载等资源。`cgroup-pids` 若临时切换 `nsdelegate`，应恢复 suite 建立的
+`false` 基线，通过 delegated root 的写入权限验证恢复，不声称还原任意外部原值。
+需要验证不可恢复的全局变更时使用独立启动，不把它夹在共享批次中。
+
+成功或失败都要执行回滚并核验恢复后的状态。C 用例用 `CHECK_CLEANUP` 检查清理和回读；
+`TEST_DONE()` 对普通断言失败返回 `1`，清理失败优先返回 `125`。runner 基础设施失败也
+返回 `125`；逐程序超时即使已回收 namespace，仍不能证明 case 自身回滚，返回 `124`。
+任何非零状态都 fail-stop：保留失败诊断，打印 `STARRY_SYSTEM_TEST_ABORTED` 的
+`not_run`（未执行数），不再运行本次启动的后续 case，也不输出整批成功标记。
+
+`test-case-task-isolation` 是有意跨 binary 的顺序场景：第一个程序发布锁以及自己的
+workspace 路径，第二个检查后代已释放锁、前一个 workspace 已不存在且当前路径不同，
+并删除共享 marker。独立普通用例不应采用这种跨程序状态共享方式。
 
 日志为每个 binary 保留一条开始标记和一条带耗时的完成结果，失败结果还包含退出码；
 suite 结束时只打印一条总数、成功数、失败数和总耗时汇总，不再重复输出一份逐项
@@ -142,6 +169,25 @@ STARRY_SYSTEM_TEST_SUMMARY: total=1 passed=1 failed=0 elapsed_s=0.012
 [`NEXT.md`](../../scripts/test/ltp-syscalls/NEXT.md)。2026-09-14 全量续迁从
 85 个共同 LTP 用例、2 个 x86_64 旧入口用例的基线开始；该数量是迁移前累计集合，
 不是本轮成功数量。两个 native 隔离回归单独计数，本轮结果见该文档第 5 节。
+
+账本的 `source`、`program`、原处置和验证记录描述迁移时的事实，不是当前选择器。
+以 `qemu/standard/system/<功能分类>/<叶目录>/CMakeLists.txt` 核对当前 target 和安装名，
+定向执行用 `-c qemu/system/<叶目录>`。按契约重命名不减少测例数量；LTP 未覆盖的独立
+失败边界和架构配置仍保留在相应 native 用例。新增测试先说明已有契约及 suite 的缺口、
+独有失败信号、最小覆盖和失败回滚所有权；应用自身验证归应用，默认只增加 suite 成员。
+
+原 `memory/bugfix-bug-mempolicy-validation` 不再有独立入口，断言归当前的三个
+`qemu/system/` 子项；它们仍各自安装到 `/usr/bin/starry-test-suit/`：
+
+| 叶目录选择器 | 安装 binary | 原验证与各自的额外判定 |
+| --- | --- | --- |
+| `syscall-test-get-mempolicy` | `test-get-mempolicy` | 默认策略及 node 0 掩码、拒绝无 `MPOL_F_ADDR` 的 `MPOL_F_NODE` 和混用 `MPOL_F_MEMS_ALLOWED`；另验地址所属节点、允许节点掩码及无效输出指针。 |
+| `syscall-test-set-mempolicy` | `test-set-mempolicy` | 接受 node 0 的 `MPOL_BIND`，拒绝未知模式（`EINVAL`）及坏 nodemask（`EFAULT`）；另验其他单节点模式与 `MPOL_F_STATIC_NODES`。 |
+| `syscall-test-mbind` | `test-mbind` | 接受对齐页绑定 node 0，未对齐地址为 `EINVAL`、坏 nodemask 为 `EFAULT`；另验零长度及未知模式、flags。 |
+
+保留各 syscall 的编号分支：缺少 libc 定义时，x86_64 使用 get/set/mbind
+`239/238/237`，AArch64、RISC-V、LoongArch 使用 `236/237/235`。其他目标若仍无定义，
+只跳过该 syscall 的用例；不把跳过当作功能已验证。
 
 `qemu/system/ltp-syscalls` 使用 rootfs 中固定的 Linux Test Project
 `20260529`（上游 commit `3a64d78f58bdceba93ed321e91215fb969a047ed`）。
@@ -175,6 +221,12 @@ system runner 即使使用 `--capture-failures`，也会回放 LTP 阶段成功�
 捕获文件的写入权阻止测试将 `/tmp` 重新挂载为只读。`run_isolated_case` 在创建
 命名空间前清空输出并回绕偏移，防止启动失败时混入前一程序的日志；创建、重置或
 回放失败均使运行器返回错误。
+
+默认 runner 只扫描 `/usr/bin/starry-test-suit/`。`test-io-pgetevents`、
+`test-io-getevents` 和 `test-io-submit` 都是默认成员：前两者在
+`min_nr`/`nr` 与有界完成等待对齐后，已在 x86_64 与 aarch64 客机上全量通过并迁回
+分组；安装到 `/usr/bin/starry-known-fail/` 的探针不计入默认 guest 执行，编译成功
+或旧失败记录都不等于当前提交已实跑。
 
 system runner 固定分成两个顺序阶段：先按名称执行剩余的原生 C binary，再执行所有
 `ltp-syscalls-*` wrapper。两个阶段仍对每个 binary 分配独立 PID/mount namespace，日志用

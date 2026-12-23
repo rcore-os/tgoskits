@@ -161,6 +161,7 @@ static uint64_t query_point(int fd, uint32_t handle) {
     return point;
 }
 
+/* Only file-owned sync objects, fences and eventfds are changed; no KMS state. */
 int main(void) {
     int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
     CHECK(fd >= 0, "open card0");

@@ -8,8 +8,8 @@ use axtest::{AxTestResult, ax_assert, ax_assert_eq};
 
 use super::job::JobControl;
 use crate::task::{
-    PidReservation, PidReservationKind, Process, ROOT_PID_NS, Tgid, Thread, Tid, UserTaskRef,
-    UserThreadOptions, prepare_user_thread, process_group_probe, yield_now,
+    PidReservation, Process, Thread, UserTaskRef, UserThreadOptions, new_test_user_thread,
+    prepare_user_thread, process_group_probe, yield_now,
 };
 
 /// Phase handshake between the test thread and the reader thread.
@@ -28,25 +28,8 @@ struct ObservedCheck {
 /// it with the reservation and the process, whose group lock the test can
 /// contend. The thread is not schedulable until spawned below.
 fn prepare_foreground_reader() -> (Thread, PidReservation, Arc<Process>) {
-    let reservation =
-        PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader).unwrap();
-    let identity = reservation.identity();
-    let tid = identity.acquire_role::<Tid>().unwrap();
-    let process_data = crate::task::new_test_process_data(
-        identity.clone(),
-        identity.acquire_role::<Tgid>().unwrap(),
-    );
-    let process = process_data.proc.clone();
-    crate::mm::copy_from_kernel(&mut process_data.pin_aspace().unwrap().lock()).unwrap();
-    let thread = Thread::new(
-        identity,
-        tid,
-        process_data,
-        None,
-        Default::default(),
-        scope_local::Scope::new(),
-    )
-    .unwrap();
+    let (reservation, thread) = new_test_user_thread(scope_local::Scope::new());
+    let process = thread.proc_data.proc.clone();
     (thread, reservation, process)
 }
 
