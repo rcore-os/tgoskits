@@ -22,7 +22,7 @@ use linux_raw_sys::{
 
 use super::{FileLike, InodeKey, Kstat, StatfsIdentity, get_file_like};
 use crate::{
-    StarryError, StarryResult,
+    Errno, StarryError, StarryResult,
     device::{DeviceOpen, driver_at},
     file::{IoDst, IoSrc},
     mm::{SharedMapping, VmMutPtr, VmPtr},
@@ -417,9 +417,14 @@ impl File {
     /// terminal input (fs/open.c:1560-1563, fs/read_write.c:753-766). The
     /// check runs before any user-buffer import because Linux tests the
     /// capability before the iovec: an unreadable iovec still reports `ESPIPE`.
+    /// Stream nodes (`NodeFlags::STREAM`) are the non-seekable class: a plain
+    /// `File` over one must report `ESPIPE` rather than silently ignore the
+    /// offset (review 6462325214; TTY fds install a session and never reach
+    /// this wrapper, so this guards the Direct-open stream devices).
     pub fn check_positional_read(&self) -> StarryResult<()> {
-        // TTY fds install a session (TtyFile::seek reports the error). A
-        // plain File is seekable unless its backend says otherwise.
+        if self.node_flags().contains(NodeFlags::STREAM) {
+            return Err(StarryError::from(Errno::ESPIPE));
+        }
         Ok(())
     }
 
