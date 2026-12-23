@@ -402,6 +402,26 @@ pub(crate) fn build_manifest(input: PlatformManifestInput<'_>) -> NativePowerRes
         );
     }
 
+    let mut voltage_domains = Vec::new();
+    if let Some((phandle, path)) = discover_sd_vccio_domain(fdt, &mut providers) {
+        voltage_domains.push(NativeVoltageDomainResource {
+            domain_id: 0,
+            name: String::from("vccio_sd_s0"),
+            provider_phandle: phandle,
+            provider_path: path,
+            levels_uv: vec![1_800_000, 3_300_000],
+        });
+    } else if fdt.iter_node_ids().any(|id| {
+        fdt.node(id).is_some_and(|node| {
+            node.get_property("regulator-name")
+                .and_then(|property| property.as_str())
+                == Some("vccio_sd_s0")
+        })
+    }) {
+        unsupported_reasons
+            .push("RK806 SD IO regulator vccio_sd_s0 is not a supported two-level provider".into());
+    }
+
     NativePowerResources {
         domains,
         cpus: cpu_resources,
@@ -421,6 +441,7 @@ pub(crate) fn build_manifest(input: PlatformManifestInput<'_>) -> NativePowerRes
             firmware_channels
         },
         read_only_refs,
+        voltage_domains,
         thermal_refs,
         unsupported: if unsupported_reasons.is_empty() {
             None
@@ -428,6 +449,66 @@ pub(crate) fn build_manifest(input: PlatformManifestInput<'_>) -> NativePowerRes
             Some(unsupported_reasons.join("; "))
         },
     }
+}
+
+/// Finds the RK806 SD IO regulator (`vccio_sd_s0`) and registers its protected
+/// provider identity. The platform adapter knows the RK806 hardware; AxVM only
+/// consumes the generic `NativeVoltageDomainResource`.
+fn discover_sd_vccio_domain(
+    fdt: &Fdt,
+    providers: &mut Vec<NativeProviderResource>,
+) -> Option<(u32, String)> {
+    let node_id = fdt.iter_node_ids().find(|&id| {
+        let Some(node) = fdt.node(id) else {
+            return false;
+        };
+        if node
+            .get_property("regulator-name")
+            .and_then(|property| property.as_str())
+            != Some("vccio_sd_s0")
+        {
+            return false;
+        }
+        let min_uv = node
+            .get_property("regulator-min-microvolt")
+            .and_then(|property| property.get_u32());
+        let max_uv = node
+            .get_property("regulator-max-microvolt")
+            .and_then(|property| property.get_u32());
+        if min_uv.is_none_or(|value| value > 1_800_000)
+            || max_uv.is_none_or(|value| value < 3_300_000)
+        {
+            return false;
+        }
+        nearest_compatible_ancestor(fdt, id, "rockchip,rk806")
+    })?;
+    let node = fdt.node(node_id)?;
+    let phandle = node.get_property("phandle")?.get_u32()?;
+    let path = fdt.path_of(node_id);
+    add_provider(
+        providers,
+        phandle,
+        &path,
+        false,
+        Vec::new(),
+        None,
+        Vec::new(),
+    );
+    Some((phandle, path))
+}
+
+fn nearest_compatible_ancestor(fdt: &Fdt, start: NodeId, compatible: &str) -> bool {
+    let mut current = fdt.parent_of(start);
+    while let Some(id) = current {
+        if fdt
+            .node(id)
+            .is_some_and(|node| node.compatibles().any(|value| value == compatible))
+        {
+            return true;
+        }
+        current = fdt.parent_of(id);
+    }
+    false
 }
 
 fn fdt_cpu_count(fdt: &Fdt) -> usize {
@@ -606,6 +687,21 @@ mod tests {
                 .providers
                 .iter()
                 .any(|provider| provider.path == "/syscon@fd590000" && provider.mutable)
+        );
+        assert_eq!(manifest.voltage_domains.len(), 1);
+        let domain = &manifest.voltage_domains[0];
+        assert_eq!(domain.domain_id, 0);
+        assert_eq!(domain.name, "vccio_sd_s0");
+        assert_eq!(domain.levels_uv, vec![1_800_000, 3_300_000]);
+        assert_eq!(
+            domain.provider_path,
+            "/spi@feb20000/rk806single@0/regulators/PLDO_REG5"
+        );
+        assert!(
+            manifest
+                .providers
+                .iter()
+                .any(|provider| provider.phandle == domain.provider_phandle)
         );
     }
 }

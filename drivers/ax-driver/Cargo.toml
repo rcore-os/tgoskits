@@ -109,6 +109,7 @@ rockchip-scmi = [
     "rockchip-soc",
     "dep:arm-scmi-rs",
     "dep:rdif-cpufreq",
+    "rdif-cpufreq/native-power-protection",
 ]
 rockchip-dwmmc = [
     "block",

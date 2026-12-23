@@ -531,8 +531,10 @@ fn reject_overlap_with_manifest(
         }
     }
     for region in vm_config.memory_regions() {
-        let start = region.gpa as u64;
-        let length = region.size as u64;
+        let Some((start, end)) = region.fixed_range() else {
+            continue;
+        };
+        let length = end - start;
         if let Some(range) = all_owned
             .iter()
             .copied()
@@ -800,13 +802,11 @@ mod tests {
 
     #[test]
     fn explicit_memory_and_address_overlap_with_host_power_is_rejected() {
-        use axvm_types::{HostAddressAssignment, HostDeviceAssignment, VmMemConfig};
+        use axvm_types::{GuestRamRequest, HostAddressAssignment, HostDeviceAssignment};
         use rdif_cpufreq::native::{
             NativeDomainResource, NativeFirmwareChannel, NativeMmioRange, NativePowerResources,
             NativeProviderResource,
         };
-
-        use crate::config::VmMemMappingType;
 
         let manifest = NativePowerResources {
             domains: std::vec![NativeDomainResource {
@@ -836,6 +836,7 @@ mod tests {
                 shmem: NativeMmioRange::new(0x10f000, 0x100),
             }],
             read_only_refs: std::vec![],
+            voltage_domains: std::vec![],
             thermal_refs: std::vec![],
             unsupported: None,
         };
@@ -860,12 +861,9 @@ mod tests {
         assert!(error.to_string().contains("explicit passthrough address"));
 
         let mut config = AxVMConfig::default_for_test(1, "overlap");
-        config.set_memory_regions(std::vec![VmMemConfig {
-            gpa: 0xfd59_0000,
-            size: 0x1000,
-            flags: 0x7,
-            map_type: VmMemMappingType::MapIdentical,
-        }]);
+        config.set_memory_regions(std::vec![
+            GuestRamRequest::fixed(0xfd59_0000, 0x1000).unwrap()
+        ]);
         let error = super::reject_overlap_with_manifest(&config, &manifest, true).unwrap_err();
         assert!(error.to_string().contains("guest memory region"));
     }

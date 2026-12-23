@@ -1888,6 +1888,7 @@ mod tests {
                 shmem: NativeMmioRange::new(0x1000, 0x100),
             }],
             read_only_refs: vec![],
+            voltage_domains: vec![],
             thermal_refs: vec![],
             unsupported: None,
         }
@@ -1899,7 +1900,7 @@ mod tests {
             id,
             phys_cpu_ls: PhysCpuList::new(1, Some(vec![0]), Some(vec![1]))
                 .with_exclusive_vcpus(vec![0]),
-            address_space_policy: crate::config::AddressSpacePolicy::Passthrough,
+            guest_profile: crate::config::GuestProfile::Passthrough,
             ..Default::default()
         })
     }
@@ -1907,7 +1908,7 @@ mod tests {
     fn native_guest(id: usize) -> axvmconfig::GuestConfig {
         let mut guest = axvmconfig::GuestConfig::default();
         guest.base.id = id;
-        guest.base.guest_type = axvmconfig::GuestType::Passthrough;
+        guest.base.guest_type = axvmconfig::GuestProfile::Passthrough;
         guest.base.cpu_num = 1;
         guest.base.phys_cpu_ids = Some(vec![0]);
         guest

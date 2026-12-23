@@ -30,7 +30,7 @@ ITS 允许多实例。`its::install_registers()` 先按 profile 路径绑定；�
 
 宿主 CPU 的硬件身份以 `reg` 为准，节点名称只用于定位。`tree::cpu_reg_address()` 为默认亲和解析、`need_cpu_node()` 过滤及 `ensure_guest_cpu_nodes()` 补齐提供同一解释，避免把固件的 `cpu@10` 标签误当成硬件编号 `0x10`，或者为已有的硬件线程重复生成 CPU 节点。若补齐的虚拟 CPU 与已保留的 CPU 节点路径同名，生成器会拒绝该配置并报告冲突路径。配置仍使用硬件线程标识，再由运行时拓扑转换为宿主逻辑 CPU；显式 `phys_cpu_sets` 的客户机身份与宿主亲和分离规则保持不变。
 
-AxVisor 不再转发原始 SCMI mailbox 或未经授权的 SMC。PSCI 生命周期保持虚拟实现；Host 模式的 SCMI SMC doorbell 由 runtime 经 `FirmwareCallPort` 路由到每 VM 私有 shmem 的有界协议代理，native owner 仅按精确通道 function ID、当前 live generation 与严格 SMC 参数转发门铃。未经路由或未授权的 SMC 返回规范的 `NOT_SUPPORTED`/`DENIED` 及正确寄存器/PC。
+在启用 `native-power-protection` 能力的构建中，AxVisor 不再转发原始 SCMI mailbox 或未经授权的 SMC。PSCI 生命周期保持虚拟实现；Host 模式的 SCMI SMC doorbell 由 runtime 经 `FirmwareCallPort` 路由到每 VM 私有 shmem 的有界协议代理，native owner 仅按精确通道 function ID、当前 live generation 与严格 SMC 参数转发门铃。未经路由或未授权的 SMC 返回规范的 `NOT_SUPPORTED`/`DENIED` 及正确寄存器/PC。未编译该能力的既有平台构建保留由编译期 capability 门控的兼容 SMC 行为，以避免破坏未启用受保护 SCMI 路径的板卡。
 
 #### 客户机原生 CPU DVFS
 
@@ -38,7 +38,7 @@ AxVisor 不再转发原始 SCMI mailbox 或未经授权的 SMC。PSCI 生命周�
 
 native grant 要求 passthrough 地址空间、宿主派生固件、`phys_cpu_ids` 与实际 vCPU/pCPU 一一对应、客户机 CPU `reg` 与物理 CPU 身份一致、覆盖所暴露物理频域全部 CPU，并取得现有 `exclusive_vcpus` / `VcpuPlacement` 独占 CPU 租约；显式 selector 必须覆盖全部 provider 依赖，缺失时报告缺少的依赖，不能隐式扩大直通。`project_cpu_power_dependencies()` 不再接收布尔值，而按已校验 grant 与实际物理域保留授权 CPU 的 OPP、clock、supply、PVTM、NVMEM、thermal 引用，校验全部 phandle/specifier 与传递依赖；非授权 CPU 节点一律剥离物理调频绑定，CPU idle-state 与 cache 引用始终移除。
 
-**宿主派生 DTB 与用户提供 DTB 使用同一最终资源校验和访问控制契约。** 显式 `dtb_path` 无法在 native 模式核对物理 provider 对应关系，申请 native grant 时明确拒绝。非 native 显式 DTB 的 CPU 电源属性按与宿主派生固件相同的规则剥离，宿主专用 provider 的访问属性从描述节点移除，真实 SCMI shmem 和 mutable provider 区间由设备图固定 claim 与 stage-2 打洞保护；显式 passthrough/memory 与受保护区间重叠返回 `InvalidConfig`，不能通过自带设备树获得物理控制权。生成器输出的 DTB/ACPI 资源引用与 `ResolvedDeviceGraph`、stage-2 映射和设备访问路由一致。
+**宿主派生 DTB 与用户提供 DTB 使用同一最终资源校验和访问控制契约。** 显式 `dtb_path` 无法在 native 模式核对物理 provider 对应关系，申请 native grant 时明确拒绝。非 native 显式 DTB 的 CPU 电源属性按与宿主派生固件相同的规则剥离，宿主专用 provider 的访问属性从描述节点移除，指向这些 provider 的客户机 `*-supply` 引用被移除，MMC 控制器的 `vqmmc-supply` 若指向 manifest 声明的受保护两级电压域，则投影为标准 `regulator-gpio` 代理节点和配套的虚拟 `wd,mbl-gpio` 控制页，保留客户机原有 UHS/1.8 V 能力属性；客户机对虚拟 GPIO 的每次档位写入都由 AxVM 按域和允许电压校验后调用宿主 `VoltageDomainProxy` 执行，VM 退出/复位恢复默认电压，没有受控电压域时 fail-closed 报错而不是删除能力属性；真实 SCMI shmem 和 mutable provider 区间由设备图固定 claim 与 stage-2 打洞保护；显式 passthrough/memory 与受保护区间重叠返回 `InvalidConfig`，不能通过自带设备树获得物理控制权。生成器输出的 DTB/ACPI 资源引用与 `ResolvedDeviceGraph`、stage-2 映射和设备访问路由一致。
 
 宿主级唯一 owner/generation lease 跨所有 `VmManager` 生效；provisional reservation 贯穿准备、设备装配和创建，安装成功后提升为当前 generation lease，准备/创建/设备失败时随失败实例清理完成后再释放。停止/重置保留所有权；销毁时先停 vCPU、排空调用、撤销 generation、解除映射并释放，之后仅允许原授权 builtin 以新 generation 重建。直接映射物理设备且无法证明 DMA 停止的 passthrough VM 仍遵守现有 #3427 保留契约，管理 stop/reset/delete 被拒绝并需要宿主复位，native lease 不绕过该保护。complete 资源事实由平台不可变 `NativePowerResources` 清单描述，通用 AxVM 不含平台常量；缺少或无法验证清单、平台无法安全交接时 fail-closed 为 `Unsupported`，显式委托启动在 AxVisor 初始化时明确失败，不会半禁用后继续。详见[客户机配置中的 CPU 调频](../docs/docs/architecture/axvisor/guest-configuration.md#cpu-调频)。
 

@@ -315,7 +315,7 @@ pub fn plan_for_vm(
             "native CPU DVFS and virtual-cpufreq are mutually exclusive",
         ));
     }
-    if guest_config.base.guest_type != axvmconfig::GuestType::Passthrough
+    if guest_config.base.guest_type != axvmconfig::GuestProfile::Passthrough
         || !vm_config.uses_passthrough_address_space()
     {
         return Err(AxVmError::invalid_config(
@@ -549,7 +549,7 @@ mod tests {
             id,
             phys_cpu_ls: PhysCpuList::new(1, Some(vec![0]), Some(vec![1]))
                 .with_exclusive_vcpus(vec![0]),
-            address_space_policy: crate::config::AddressSpacePolicy::Passthrough,
+            guest_profile: crate::config::GuestProfile::Passthrough,
             ..Default::default()
         })
     }
@@ -557,7 +557,7 @@ mod tests {
     fn guest() -> GuestConfig {
         let mut guest = GuestConfig::default();
         guest.base.id = 1;
-        guest.base.guest_type = axvmconfig::GuestType::Passthrough;
+        guest.base.guest_type = axvmconfig::GuestProfile::Passthrough;
         guest.base.cpu_num = 1;
         guest.base.phys_cpu_ids = Some(vec![0]);
         guest
@@ -712,7 +712,7 @@ mod tests {
         let _guard = test_serial_guard();
         install_delegated_and_manifest();
         let mut non_passthrough = guest();
-        non_passthrough.base.guest_type = axvmconfig::GuestType::Virtualized;
+        non_passthrough.base.guest_type = axvmconfig::GuestProfile::Virtualized;
         assert!(matches!(
             plan_for_vm(true, &config(1), &non_passthrough),
             Err(AxVmError::InvalidConfig { .. })
@@ -726,7 +726,7 @@ mod tests {
         let plain = crate::config::AxVMConfig::new(crate::config::AxVMConfigParams {
             id: 1,
             phys_cpu_ls: crate::config::PhysCpuList::new(1, Some(vec![0]), Some(vec![1])),
-            address_space_policy: crate::config::AddressSpacePolicy::Passthrough,
+            guest_profile: crate::config::GuestProfile::Passthrough,
             ..Default::default()
         });
         assert!(matches!(
@@ -737,7 +737,7 @@ mod tests {
             id: 1,
             phys_cpu_ls: crate::config::PhysCpuList::new(1, Some(vec![1]), Some(vec![1]))
                 .with_exclusive_vcpus(vec![0]),
-            address_space_policy: crate::config::AddressSpacePolicy::Passthrough,
+            guest_profile: crate::config::GuestProfile::Passthrough,
             ..Default::default()
         });
         assert!(matches!(

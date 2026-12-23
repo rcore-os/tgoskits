@@ -118,6 +118,7 @@ pub struct AxVMConfig {
     virtual_device_catalog: Arc<crate::ConfiguredDeviceCatalog>,
     ivshmem_link_registry: Option<Arc<crate::IvshmemLinkRegistry>>,
     scmi_allowed_clock_ids: Vec<u32>,
+    mediated_voltage_domains: Vec<rdif_cpufreq::native::NativeVoltageDomainResource>,
 }
 
 /// Parameters used to build an [`AxVMConfig`].
@@ -163,6 +164,9 @@ pub struct AxVMConfigParams {
     pub ivshmem_link_registry: Option<Arc<crate::IvshmemLinkRegistry>>,
     /// Clock resource identifiers referenced by this guest's assigned devices.
     pub scmi_allowed_clock_ids: Vec<u32>,
+    /// Host voltage domains projected to this guest through mediated GPIO
+    /// regulator controls.
+    pub mediated_voltage_domains: Vec<rdif_cpufreq::native::NativeVoltageDomainResource>,
 }
 
 impl AxVMConfig {
@@ -204,6 +208,7 @@ impl AxVMConfig {
             virtual_device_catalog: params.virtual_device_catalog,
             ivshmem_link_registry: params.ivshmem_link_registry,
             scmi_allowed_clock_ids: params.scmi_allowed_clock_ids,
+            mediated_voltage_domains: params.mediated_voltage_domains,
         }
     }
 
@@ -412,6 +417,20 @@ impl AxVMConfig {
     /// Stores the host-derived SCMI clock whitelist for this guest.
     pub fn set_scmi_allowed_clock_ids(&mut self, clock_ids: Vec<u32>) {
         self.scmi_allowed_clock_ids = clock_ids;
+    }
+
+    /// Returns host voltage domains mediated to this guest through projected
+    /// GPIO-controlled regulators.
+    pub fn mediated_voltage_domains(&self) -> &[rdif_cpufreq::native::NativeVoltageDomainResource] {
+        &self.mediated_voltage_domains
+    }
+
+    /// Stores the host voltage domains projected to this guest.
+    pub fn set_mediated_voltage_domains(
+        &mut self,
+        domains: Vec<rdif_cpufreq::native::NativeVoltageDomainResource>,
+    ) {
+        self.mediated_voltage_domains = domains;
     }
 
     /// Returns the validated native CPU DVFS grant, if this VM is the

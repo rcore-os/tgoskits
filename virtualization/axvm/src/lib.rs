@@ -40,6 +40,8 @@ pub mod layout;
 pub mod lifecycle;
 pub mod machine;
 mod manager;
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+mod mediated_regulator;
 pub mod native_power;
 mod npt;
 mod operation;

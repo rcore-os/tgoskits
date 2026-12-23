@@ -225,9 +225,11 @@ fn protected_clock_ids(fdt: &fdt_edit::Fdt, protocol_phandle: u32) -> Vec<u32> {
             }
         }
     }
-    // Protect every SCMI clock consumed by host console/storage/network or
-    // platform-management controllers; a guest proxy must not be able to
-    // gate, rate-change or reconfigure hardware the host still owns.
+    // Only platform-owned resources that no guest may control are guarded
+    // globally. Other host devices that are passed through to a VM (an MMC
+    // root controller, GPU/NPU, USB, etc.) must remain usable by that VM; their
+    // SCMI clocks are bounded by the per-VM assigned-device whitelist built
+    // from the final guest firmware.
     for node_id in fdt.iter_node_ids() {
         let Some(node) = fdt.node(node_id) else {
             continue;
@@ -236,46 +238,12 @@ fn protected_clock_ids(fdt: &fdt_edit::Fdt, protocol_phandle: u32) -> Vec<u32> {
         if path.starts_with("/firmware/scmi") {
             continue;
         }
-        let critical_compatible = node.compatibles().any(|compatible| {
-            [
-                "mmc",
-                "sdhci",
-                "mshc",
-                "nvme",
-                "ahci",
-                "ethernet",
-                "dwmac",
-                "stmmac",
-                "gmac",
-                "usb",
-                "pcie",
-                "serial",
-                "uart",
-                "16550",
-                "i2c",
-                "spi",
-                "dma",
-                "watchdog",
-                "rtc",
-                "tsadc",
-                "thermal",
-                "rockchip,rk3588-dmc",
-                "crypto",
-                "trng",
-            ]
-            .iter()
-            .any(|keyword| compatible.contains(keyword))
-        });
-        let critical_path = path.starts_with("/mmc@")
-            || path.starts_with("/ethernet@")
-            || path.starts_with("/serial@")
-            || path.starts_with("/pcie@")
-            || path.starts_with("/usb@")
-            || path.starts_with("/spi@")
-            || path.starts_with("/i2c@")
-            || path.starts_with("/tsadc@")
-            || path.starts_with("/watchdog@");
-        if critical_compatible || critical_path {
+        let memory_controller = path == "/dmc"
+            || path.starts_with("/dmc@")
+            || node.compatibles().any(|compatible| {
+                compatible.contains("rk3588-dmc") || compatible.contains("memory-controller")
+            });
+        if memory_controller {
             collect(node_id);
         }
     }
@@ -291,6 +259,7 @@ fn protected_clock_ids(fdt: &fdt_edit::Fdt, protocol_phandle: u32) -> Vec<u32> {
         }
     }
     ids.sort_unstable();
+    ids.dedup();
     ids
 }
 
@@ -544,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_clock_ids_cover_host_storage_and_cpu_consumers() {
+    fn protected_clock_ids_guard_cpu_memory_and_console_consumers() {
         let bytes = include_bytes!("../../../../os/axvisor/configs/board/orangepi-5-plus.dtb");
         let fdt = fdt_edit::Fdt::from_bytes(bytes).unwrap();
         let protocol_phandle = fdt
@@ -554,12 +523,45 @@ mod tests {
             .and_then(|property| property.get_u32())
             .unwrap();
         let protected = protected_clock_ids(&fdt, protocol_phandle);
-        for id in [0, 2, 3, 4, 0x09, 0x17] {
+        for id in [0, 2, 3, 4] {
             assert!(
                 protected.contains(&id),
                 "clock id {id:#x} not protected: {protected:x?}"
             );
         }
+        // The guest-assigned dwmmc root controller owns clock ids 0x09/0x17.
+        // Those are checked against the per-VM assigned-device whitelist, not
+        // rejected by the platform-wide CPU/memory guard.
+        let dwmmc = fdt.get_by_path_id("/mmc@fe2c0000").unwrap();
+        let dwmmc_clocks = fdt.view_typed(dwmmc).unwrap().clocks();
+        for id in [0x09, 0x17] {
+            assert!(
+                dwmmc_clocks.iter().any(|clock| {
+                    clock.phandle.raw() == protocol_phandle && clock.specifier.first() == Some(&id)
+                }),
+                "fixture no longer references dwmmc clock {id:#x}"
+            );
+            assert!(
+                !protected.contains(&id),
+                "guest-assigned dwmmc clock {id:#x} must not be globally protected"
+            );
+        }
+
+        let mut synthetic = fdt_edit::Fdt::new();
+        let root = synthetic.root_id();
+        let chosen = synthetic.add_node(root, fdt_edit::Node::new("chosen"));
+        let mut stdout = fdt_edit::Property::new("stdout-path", alloc::vec![]);
+        stdout.set_string("/serial@1000:115200");
+        synthetic.node_mut(chosen).unwrap().set_property(stdout);
+        let serial = synthetic.add_node(root, fdt_edit::Node::new("serial@1000"));
+        let mut clocks = fdt_edit::Property::new("clocks", alloc::vec![]);
+        clocks.set_u32_ls(&[protocol_phandle, 7]);
+        synthetic.node_mut(serial).unwrap().set_property(clocks);
+        let synthetic = fdt_edit::Fdt::from_bytes(synthetic.encode().as_ref()).unwrap();
+        assert!(
+            protected_clock_ids(&synthetic, protocol_phandle).contains(&7),
+            "host console clock must stay platform-protected"
+        );
     }
 
     #[test]

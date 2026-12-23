@@ -557,6 +557,27 @@ mod tests {
     }
 
     #[test]
+    fn scmi_guest_proxy_allows_guest_assigned_storage_clock() {
+        let _guard = test_serial_guard();
+        rdif_cpufreq::native::reset_host_state_for_test();
+        let proxy = FakeProxy::status_only();
+        let state = ScmiGuestState::new(1, channel(), proxy.clone(), std::vec![0x09, 0x17]);
+        let request_run = run(1, 1, 1);
+        state.write(0x4, 4, 0).unwrap();
+        write_request(&state, 0x14, 7, &[0x17, 1]);
+        assert_eq!(
+            state.call(request_run, 0, FUNCTION_ID, [FUNCTION_ID; 8]),
+            FirmwareCallOutcome::Return([0, 0, 0, 0])
+        );
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state.read(0x18, 4).unwrap(),
+            u64::from(message_header(0x14, 7))
+        );
+        assert_eq!(state.read(0x1c, 4).unwrap(), 0);
+    }
+
+    #[test]
     fn scmi_guest_proxy_filters_discovery_and_rejects_agent_probe() {
         let _guard = test_serial_guard();
         rdif_cpufreq::native::reset_host_state_for_test();

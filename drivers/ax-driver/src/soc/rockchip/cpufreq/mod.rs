@@ -48,7 +48,6 @@ use crate::{probe::OnProbeError, register::ProbeFdt, soc::scmi};
 mod board;
 mod margin;
 mod pmic_i2c;
-mod pmic_spi;
 mod pvtm;
 mod rdif;
 mod selection;
@@ -59,6 +58,8 @@ use margin::{GrfResource, ReadMargin};
 use selection::configure_pvtpll_low_temp;
 pub use selection::initialize_post_boot;
 use transition::{align_rail_voltages_to_opp, apply_opp, read_mhz, set_and_verify};
+
+use super::pmic_spi;
 
 /// SCMI clock id of the A55 (little) cluster — cpu0..3.
 const A55_CLK_ID: u32 = 0;

@@ -218,6 +218,7 @@ pub(crate) fn build_axvm_config(
         virtual_device_catalog: alloc::sync::Arc::new(virtual_device_catalog),
         ivshmem_link_registry: Some(alloc::sync::Arc::clone(ivshmem_registry)),
         scmi_allowed_clock_ids: Vec::new(),
+        mediated_voltage_domains: Vec::new(),
     }))
 }
 

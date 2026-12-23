@@ -7,7 +7,11 @@ use axdevice::{DeviceNodeId, DeviceNodeSpec};
 use axdevice_base::{Device, DeviceAccess, DeviceContext, DeviceError, Resource};
 
 use super::firmware_call::{NativeFirmwarePortModel, ScmiGuestModel};
-use crate::{AxVmError, AxVmResult, config::AxVMConfig};
+use crate::{
+    AxVmError, AxVmResult,
+    config::AxVMConfig,
+    mediated_regulator::{MediatedGpioRegulatorModel, mediated_regulator_gpio_base},
+};
 
 pub(super) struct ScmiGuestBootstrap {
     nodes: Vec<DeviceNodeSpec>,
@@ -67,6 +71,35 @@ impl ScmiGuestBootstrap {
                 ));
                 replacement_ranges.push(range);
                 mediated_shmem = Some(channel.shmem);
+            }
+        }
+
+        if !config.mediated_voltage_domains().is_empty() {
+            if !config.uses_passthrough_address_space() {
+                return Err(AxVmError::unsupported(
+                    "mediate guest vqmmc supply",
+                    "mediated voltage domains require a passthrough guest address space",
+                ));
+            }
+            let proxy = rdif_cpufreq::native::voltage_domain_proxy().ok_or_else(|| {
+                AxVmError::unsupported(
+                    "mediate guest vqmmc supply",
+                    "host voltage-domain proxy is unavailable",
+                )
+            })?;
+            for (index, domain) in config.mediated_voltage_domains().iter().enumerate() {
+                let id = DeviceNodeId::new(std::format!(
+                    "mediated-voltage-domain-{}",
+                    domain.domain_id
+                ))?;
+                nodes.push(DeviceNodeSpec::virtual_device(
+                    id,
+                    Arc::new(MediatedGpioRegulatorModel::new(
+                        domain.clone(),
+                        proxy.clone(),
+                        mediated_regulator_gpio_base(index),
+                    )),
+                ));
             }
         }
 
@@ -274,7 +307,7 @@ mod tests {
         .unwrap();
         let mut config = AxVMConfig::new(crate::config::AxVMConfigParams {
             id: 2,
-            address_space_policy: crate::config::AddressSpacePolicy::Passthrough,
+            guest_profile: crate::config::GuestProfile::Passthrough,
             ..Default::default()
         });
         config.set_native_power_grant(None);

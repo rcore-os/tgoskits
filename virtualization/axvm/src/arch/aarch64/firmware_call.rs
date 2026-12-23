@@ -43,6 +43,18 @@ pub(crate) fn handle(
     if let Some(values) = smccc_query(function_id, exit.args) {
         return Ok(values);
     }
+    if !rdif_cpufreq::native::native_power_protection_compiled() {
+        // Builds that do not compile the protected SCMI mediation path retain
+        // the legacy guest firmware passthrough required by existing boards
+        // (for example RK3568 and Phytium Pi SCMI clock consumers). Every build
+        // that compiles native power protection always uses the owned route
+        // below and never forwards a guest SMC directly to EL3.
+        // SAFETY: the guest runs on this CPU, the call is a non-PSCI SMC from
+        // lower EL, and this compatibility path is compiled only when no native
+        // power protection capability exists in the image.
+        let result = unsafe { smc_call(function_id, exit.args[1], exit.args[2], exit.args[3]) };
+        return Ok([result.0, result.1, result.2, result.3]);
+    }
 
     let Ok(port) = services
         .devices()

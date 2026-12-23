@@ -138,6 +138,26 @@ pub struct NativeFirmwareChannel {
     pub shmem: NativeMmioRange,
 }
 
+/// One host-owned voltage domain that can be mediated to a guest as a
+/// constrained two-level regulator.
+///
+/// The physical provider remains protected from raw guest access. The guest
+/// only observes a projected `regulator-gpio` control whose state changes are
+/// validated by AxVM and applied by the host regulator driver.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeVoltageDomainResource {
+    /// Host-domain identifier passed to the registered voltage-domain proxy.
+    pub domain_id: u32,
+    /// Stable regulator name exposed to the guest firmware.
+    pub name: String,
+    /// Protected physical provider phandle.
+    pub provider_phandle: u32,
+    /// Protected physical provider firmware path.
+    pub provider_path: String,
+    /// Exact supported voltages in microvolts, strictly ascending.
+    pub levels_uv: Vec<u32>,
+}
+
 /// One hardware CPU in the native control group.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeCpuResource {
@@ -177,6 +197,9 @@ pub struct NativePowerResources {
     pub firmware_channels: Vec<NativeFirmwareChannel>,
     /// Read-only provider references that must remain accessible.
     pub read_only_refs: Vec<NativeProviderRef>,
+    /// Host-owned voltage domains that may be exposed through a mediated
+    /// regulator projection when a guest owns the corresponding consumer.
+    pub voltage_domains: Vec<NativeVoltageDomainResource>,
     /// Thermal dependencies that must be validated before delegation.
     pub thermal_refs: Vec<NativeProviderRef>,
     /// Nonempty when the platform cannot prove a safe native handoff.
@@ -426,6 +449,55 @@ impl NativePowerResources {
                 ));
             }
         }
+        let mut domain_ids = Vec::new();
+        let mut domain_names: Vec<String> = Vec::new();
+        for domain in &self.voltage_domains {
+            if domain_ids.contains(&domain.domain_id) {
+                return Err(format!(
+                    "duplicate mediated voltage domain id {}",
+                    domain.domain_id
+                ));
+            }
+            domain_ids.push(domain.domain_id);
+            if domain.name.is_empty() || domain.provider_path.is_empty() {
+                return Err(format!(
+                    "mediated voltage domain {} has no name or provider path",
+                    domain.domain_id
+                ));
+            }
+            if domain_names.iter().any(|name| name == &domain.name) {
+                return Err(format!(
+                    "duplicate mediated voltage domain name `{}`",
+                    domain.name
+                ));
+            }
+            domain_names.push(domain.name.clone());
+            if domain.levels_uv.len() != 2
+                || domain.levels_uv[0] == 0
+                || domain.levels_uv[0] >= domain.levels_uv[1]
+            {
+                return Err(format!(
+                    "mediated voltage domain {} must describe exactly two ascending voltage levels",
+                    domain.domain_id
+                ));
+            }
+            let Some(provider) = self
+                .providers
+                .iter()
+                .find(|provider| provider.phandle == domain.provider_phandle)
+            else {
+                return Err(format!(
+                    "mediated voltage domain {} references unknown provider {:#x}",
+                    domain.domain_id, domain.provider_phandle
+                ));
+            };
+            if provider.path != domain.provider_path {
+                return Err(format!(
+                    "mediated voltage domain {} provider {:#x} resolves to {}, expected {}",
+                    domain.domain_id, domain.provider_phandle, provider.path, domain.provider_path
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -626,6 +698,21 @@ pub trait ScmiProxy: Send + Sync {
     fn transact(&self, message: &ScmiMessage) -> Result<ScmiResponse, ScmiProxyError>;
 }
 
+/// Host capability for validated voltage changes on one mediated voltage
+/// domain. The implementation owns all physical provider access; AxVM only
+/// supplies a bounded domain identifier and an exact requested microvolt.
+pub trait VoltageDomainProxy: Send + Sync {
+    /// Reads the confirmed current voltage of `domain_id`.
+    fn voltage(&self, domain_id: u32) -> Result<u32, ScmiProxyError>;
+
+    /// Sets `domain_id` to an exact supported voltage and returns the
+    /// read-back-confirmed value.
+    fn set_voltage(&self, domain_id: u32, microvolt: u32) -> Result<u32, ScmiProxyError>;
+
+    /// Restores the platform-safe default voltage for `domain_id`.
+    fn restore_default(&self, domain_id: u32) -> Result<(), ScmiProxyError>;
+}
+
 /// Errors from the host SCMI proxy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ScmiProxyError {
@@ -802,6 +889,7 @@ struct HostNativeState {
     resources: Option<NativePowerResources>,
     policy_locked: bool,
     scmi_proxy: Option<Arc<dyn ScmiProxy>>,
+    voltage_domain_proxy: Option<Arc<dyn VoltageDomainProxy>>,
     reservations: Vec<DriverResourceReservation>,
 }
 
@@ -812,6 +900,7 @@ impl HostNativeState {
             resources: None,
             policy_locked: false,
             scmi_proxy: None,
+            voltage_domain_proxy: None,
             reservations: Vec::new(),
         }
     }
@@ -851,6 +940,13 @@ pub fn host_policy() -> NativePowerOwner {
 /// Returns whether native power ownership is delegated by host policy.
 pub fn is_delegated() -> bool {
     host_policy().is_delegated()
+}
+
+/// Returns whether this build includes a platform native power protection /
+/// SCMI mediation path. Builds without this capability preserve their legacy
+/// unmediated guest firmware behavior instead of requiring a manifest.
+pub const fn native_power_protection_compiled() -> bool {
+    cfg!(feature = "native-power-protection")
 }
 
 /// Adds a generic typed resource reservation for host driver initialization.
@@ -940,6 +1036,21 @@ pub fn scmi_proxy() -> Option<Arc<dyn ScmiProxy>> {
     HOST_STATE.lock().scmi_proxy.clone()
 }
 
+/// Installs the host-mode mediated voltage-domain capability.
+pub fn install_voltage_domain_proxy(proxy: Arc<dyn VoltageDomainProxy>) -> Result<(), String> {
+    let mut state = HOST_STATE.lock();
+    if state.voltage_domain_proxy.is_some() {
+        return Err("host voltage-domain proxy is already installed".into());
+    }
+    state.voltage_domain_proxy = Some(proxy);
+    Ok(())
+}
+
+/// Returns the installed host mediated voltage-domain proxy.
+pub fn voltage_domain_proxy() -> Option<Arc<dyn VoltageDomainProxy>> {
+    HOST_STATE.lock().voltage_domain_proxy.clone()
+}
+
 /// Resets host state for deterministic host tests.
 #[doc(hidden)]
 pub fn reset_host_state_for_test() {
@@ -983,6 +1094,7 @@ mod tests {
             }],
             firmware_channels: vec![channel],
             read_only_refs: vec![],
+            voltage_domains: vec![],
             thermal_refs: vec![],
             unsupported: None,
         }

@@ -31,6 +31,9 @@ use crate::arch::aarch64::policy::{
     ArmAccessWidth, ArmSysRegAddr, ArmVcpuError, ArmVcpuResult, ArmVmExit,
 };
 
+const PSCI_VERSION_32: u64 = 0x8400_0000;
+const PSCI_VERSION_1_0: usize = 0x0001_0000;
+
 /// Handles synchronous exceptions that occur during the execution of a guest VM.
 ///
 /// This function examines the exception class (EC) to determine the cause of the exception
@@ -56,7 +59,7 @@ pub fn handle_exception_sync(
     ctx: &mut TrapFrame,
     system: &mut GuestSystemRegisters,
     exit: &Exit,
-    scmi_smc: Option<u32>,
+    _scmi_smc: Option<u32>,
 ) -> ArmVcpuResult<ArmVmExit> {
     match exception_class(exit) {
         Some(ESR_EL2::EC::Value::TrappedWFIorWFE) => {
@@ -93,7 +96,7 @@ pub fn handle_exception_sync(
             let elr = ctx.exception_pc();
             let val = elr + exception_next_instruction_step(exit);
             ctx.set_exception_pc(val);
-            handle_smc64_exception(ctx, scmi_smc)
+            handle_smc64_exception(ctx)
         }
         _ => {
             panic!(
@@ -114,9 +117,6 @@ pub fn handle_exception_sync(
 }
 
 fn handle_hvc_psci_version(ctx: &mut TrapFrame) -> Option<ArmVcpuResult<ArmVmExit>> {
-    const PSCI_VERSION_32: u64 = 0x8400_0000;
-    const PSCI_VERSION_1_0: usize = 0x0001_0000;
-
     if ctx.gpr[0] != PSCI_VERSION_32 {
         return None;
     }
@@ -270,9 +270,6 @@ fn handle_psci_call(ctx: &TrapFrame) -> Option<ArmVcpuResult<ArmVmExit>> {
 /// runtime decides whether a validated firmware route owns the exact function
 /// identifier. This layer never forwards a guest SMC directly to EL3.
 fn handle_smc64_exception(ctx: &mut TrapFrame) -> ArmVcpuResult<ArmVmExit> {
-    const PSCI_VERSION_32: u64 = 0x8400_0000;
-    const PSCI_VERSION_1_0: usize = 0x0001_0000;
-
     let function_id = ctx.gpr[0];
     if function_id == PSCI_VERSION_32 {
         ctx.set_gpr(0, PSCI_VERSION_1_0);
@@ -301,7 +298,6 @@ fn handle_smc64_exception(ctx: &mut TrapFrame) -> ArmVcpuResult<ArmVmExit> {
 mod tests {
     use super::*;
 
-    const PSCI_VERSION_32: u64 = 0x8400_0000;
     const GENERIC_HVC_NR: u64 = 0x1234_5678;
     const TEST_PC: usize = 0x8020_0000;
 
@@ -316,7 +312,7 @@ mod tests {
             .expect("PSCI version HVC should be handled");
 
         assert_eq!(ctx.exception_pc(), TEST_PC);
-        assert_eq!(ctx.gpr[0], PSCI_VERSION_1_0);
+        assert_eq!(ctx.gpr(0), PSCI_VERSION_1_0);
         assert!(matches!(exit, ArmVmExit::Nothing));
     }
 
@@ -326,7 +322,7 @@ mod tests {
         ctx.set_exception_pc(TEST_PC);
         ctx.set_gpr(0, PSCI_VERSION_32 as usize);
         let exit = handle_smc64_exception(&mut ctx).expect("PSCI version SMC");
-        assert_eq!(ctx.gpr[0], PSCI_VERSION_1_0);
+        assert_eq!(ctx.gpr(0), PSCI_VERSION_1_0);
         assert_eq!(ctx.exception_pc(), TEST_PC);
         assert!(matches!(exit, ArmVmExit::Nothing));
     }

@@ -18,6 +18,7 @@ use axdevice_base::InterruptTrigger;
 use axvmconfig::GuestConfig;
 use fdt_edit::{Fdt, Node, NodeId, Property};
 use fdt_raw::RegInfo;
+use rdif_cpufreq::native::NativeVoltageDomainResource;
 
 use super::{
     serial::interrupt_controller_phandle,
@@ -30,8 +31,18 @@ pub(crate) use crate::boot::fdt::device::{
 use crate::{AxVM, GuestPhysAddr};
 use crate::{
     AxVmError, AxVmResult, VMMemoryRegion, ax_err_type,
-    machine::GuestSerialFdtInterrupt as FdtInterruptEncoding, native_power::NativePowerGrant,
+    machine::GuestSerialFdtInterrupt as FdtInterruptEncoding,
+    mediated_regulator::{MEDIATED_REGULATOR_GPIO_SIZE, mediated_regulator_gpio_base},
+    native_power::NativePowerGrant,
 };
+
+/// Protected-provider and mediated-voltage projection inputs for one guest
+/// firmware tree.
+pub(crate) struct ProtectedPowerProjection<'a> {
+    pub(crate) protected_paths: &'a [String],
+    pub(crate) mediated_voltage_domains: Option<&'a [NativeVoltageDomainResource]>,
+    pub(crate) assigned_voltage_domains: &'a mut Vec<NativeVoltageDomainResource>,
+}
 
 #[cfg(test)]
 pub(crate) fn create_guest_fdt(
@@ -41,13 +52,18 @@ pub(crate) fn create_guest_fdt(
     excluded_device_paths: &[String],
     native_power_grant: Option<&NativePowerGrant>,
 ) -> AxVmResult<Vec<u8>> {
+    let mut assigned = Vec::new();
     create_guest_fdt_with_protected_providers(
         fdt,
         passthrough_device_names,
         crate_config,
         excluded_device_paths,
         native_power_grant,
-        &[],
+        ProtectedPowerProjection {
+            protected_paths: &[],
+            mediated_voltage_domains: None,
+            assigned_voltage_domains: &mut assigned,
+        },
     )
 }
 
@@ -57,7 +73,7 @@ pub(crate) fn create_guest_fdt_with_protected_providers(
     crate_config: &GuestConfig,
     excluded_device_paths: &[String],
     native_power_grant: Option<&NativePowerGrant>,
-    protected_power_providers: &[String],
+    projection: ProtectedPowerProjection<'_>,
 ) -> AxVmResult<Vec<u8>> {
     let phys_cpu_ids = crate_config
         .base
@@ -109,10 +125,15 @@ pub(crate) fn create_guest_fdt_with_protected_providers(
     let mut guest_tree = FdtTree::clone_filtered(fdt, |node_id, path, node| {
         policy.should_keep(node_id, path, node)
     })?;
-    project_protected_power_providers(&mut guest_tree, protected_power_providers);
     project_cpu_power_dependencies(&mut guest_tree, native_power_grant)?;
     prune_cpu_references(fdt, &mut guest_tree)?;
     super::disabled::apply(&mut guest_tree, crate_config)?;
+    let assigned = project_protected_power_providers(
+        &mut guest_tree,
+        projection.protected_paths,
+        projection.mediated_voltage_domains,
+    )?;
+    *projection.assigned_voltage_domains = assigned;
     // With vCPU over-subscription (more guest vCPUs than host physical CPUs)
     // the host FDT does not carry a CPU node for every guest virtual CPU id,
     // so clone the missing ones to keep the guest SMP bootstrap functional.
@@ -127,7 +148,22 @@ pub(crate) fn create_guest_fdt_with_protected_providers(
 /// descriptive descendants in non-owner guest firmware. The nodes remain in
 /// the tree so consumer references stay valid, but stage-2 and the device
 /// graph never map their physical control windows to the guest.
-fn project_protected_power_providers(guest: &mut FdtTree, protected_paths: &[String]) {
+///
+/// Consumer supply links into those providers are removed because a non-owner
+/// guest cannot drive a host-owned regulator or PMIC bus. An MMC controller
+/// still needs a resolvable, dynamic `vqmmc-supply` for UHS voltage switching:
+/// when the guest owns such a consumer and the manifest declares a mediated
+/// voltage domain for its protected provider, the consumer is projected onto a
+/// standard `regulator-gpio` provider backed by a small memory-mapped GPIO
+/// control register. Writes to that register are validated by AxVM and
+/// executed by the host regulator driver; the original MMC capabilities remain
+/// intact. A protected `vqmmc-supply` without a mediated domain fails closed
+/// instead of silently downgrading the guest hardware description.
+fn project_protected_power_providers(
+    guest: &mut FdtTree,
+    protected_paths: &[String],
+    mediated_voltage_domains: Option<&[NativeVoltageDomainResource]>,
+) -> AxVmResult<Vec<NativeVoltageDomainResource>> {
     const STRIPPED_PROPERTIES: &[&str] = &[
         "arm,smc-id",
         "assigned-clock-rates",
@@ -144,6 +180,7 @@ fn project_protected_power_providers(guest: &mut FdtTree, protected_paths: &[Str
         "reg",
         "shmem",
     ];
+    let mut protected_phandles = Vec::new();
     for path in protected_paths {
         let Some(root) = guest.inner().get_by_path_id(path) else {
             continue;
@@ -156,6 +193,16 @@ fn project_protected_power_providers(guest: &mut FdtTree, protected_paths: &[Str
                 .map(|node| node.children().to_vec())
                 .unwrap_or_default();
             pending.extend(children);
+            let Some(node) = guest.inner().node(node_id) else {
+                continue;
+            };
+            if let Some(phandle) = node
+                .get_property("phandle")
+                .or_else(|| node.get_property("linux,phandle"))
+                .and_then(|property| property.get_u32())
+            {
+                protected_phandles.push(phandle);
+            }
             let Some(node) = guest.inner_mut().node_mut(node_id) else {
                 continue;
             };
@@ -164,6 +211,140 @@ fn project_protected_power_providers(guest: &mut FdtTree, protected_paths: &[Str
             }
         }
     }
+    protected_phandles.sort_unstable();
+    protected_phandles.dedup();
+    if protected_phandles.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut removals = Vec::new();
+    let mut vqmmc_consumers = Vec::new();
+    for node_id in guest.inner().iter_node_ids() {
+        let enabled = super::device::node_enabled(guest.inner(), node_id);
+        let Some(node) = guest.inner().node(node_id) else {
+            continue;
+        };
+        for property in node.properties() {
+            if !property.name().ends_with("-supply") {
+                continue;
+            }
+            let Some(phandle) = property.get_u32() else {
+                continue;
+            };
+            if protected_phandles.binary_search(&phandle).is_err() {
+                continue;
+            }
+            if property.name() == "vqmmc-supply" && enabled {
+                let matches = mediated_voltage_domains
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|domain| domain.provider_phandle == phandle)
+                    .collect::<Vec<_>>();
+                match matches.as_slice() {
+                    [domain] => vqmmc_consumers.push((node_id, (*domain).clone())),
+                    [] => {
+                        return Err(AxVmError::unsupported(
+                            "mediate host-owned vqmmc supply",
+                            std::format!(
+                                "{}: vqmmc-supply references protected provider {phandle:#x} \
+                                 without a mediated voltage domain",
+                                guest.inner().path_of(node_id)
+                            ),
+                        ));
+                    }
+                    _ => {
+                        return Err(AxVmError::invalid_config(std::format!(
+                            "{}: vqmmc-supply references provider {phandle:#x} described by \
+                             multiple mediated voltage domains",
+                            guest.inner().path_of(node_id)
+                        )));
+                    }
+                }
+            } else {
+                removals.push((node_id, String::from(property.name())));
+            }
+        }
+    }
+    for (node_id, name) in removals {
+        if let Some(node) = guest.inner_mut().node_mut(node_id) {
+            node.remove_property(&name);
+        }
+    }
+    if vqmmc_consumers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut assigned = Vec::new();
+    for (_, domain) in &vqmmc_consumers {
+        if !assigned
+            .iter()
+            .any(|item: &NativeVoltageDomainResource| item.domain_id == domain.domain_id)
+        {
+            assigned.push(domain.clone());
+        }
+    }
+    assigned.sort_by_key(|domain| domain.domain_id);
+    let mut regulators = Vec::new();
+    for (index, domain) in assigned.iter().enumerate() {
+        let gpio_phandle = guest.allocate_phandle()?;
+        let base = mediated_regulator_gpio_base(index);
+        let gpio_path = std::format!("/host-mediated-gpio@{base:x}");
+        let gpio = guest.ensure_path(&gpio_path)?;
+        guest.set_property(gpio, prop_string("compatible", "wd,mbl-gpio"))?;
+        guest.set_property(gpio, prop_string("reg-names", "dat"))?;
+        guest
+            .inner_mut()
+            .view_typed_mut(gpio)
+            .ok_or_else(|| ax_err_type!(InvalidData, "mediated GPIO node has no typed view"))?
+            .set_regs(&[RegInfo::new(base, Some(MEDIATED_REGULATOR_GPIO_SIZE))]);
+        guest.set_property(gpio, Property::new("gpio-controller", Vec::new()))?;
+        guest.set_property(gpio, u32_property("#gpio-cells", 2))?;
+        guest.set_property(gpio, u32_property("phandle", gpio_phandle))?;
+
+        let regulator_phandle = guest.allocate_phandle()?;
+        let regulator_path = std::format!("/host-mediated-vqmmc-{}", domain.domain_id);
+        let regulator = guest.ensure_path(&regulator_path)?;
+        guest.set_property(regulator, prop_string("compatible", "regulator-gpio"))?;
+        guest.set_property(regulator, prop_string("regulator-name", &domain.name))?;
+        guest.set_property(
+            regulator,
+            u32_property("regulator-min-microvolt", domain.levels_uv[0]),
+        )?;
+        guest.set_property(
+            regulator,
+            u32_property("regulator-max-microvolt", domain.levels_uv[1]),
+        )?;
+        let mut gpios = Property::new("gpios", Vec::new());
+        gpios.set_u32_ls(&[gpio_phandle, 0, 0]);
+        guest.set_property(regulator, gpios)?;
+        guest.set_property(regulator, u32_property("gpios-states", 1))?;
+        let mut states = Property::new("states", Vec::new());
+        states.set_u32_ls(&[domain.levels_uv[0], 0, domain.levels_uv[1], 1]);
+        guest.set_property(regulator, states)?;
+        guest.set_property(regulator, u32_property("phandle", regulator_phandle))?;
+        regulators.push((domain.provider_phandle, regulator_phandle));
+    }
+    for (consumer, domain) in vqmmc_consumers {
+        let phandle = regulators
+            .iter()
+            .find_map(|(provider, regulator)| {
+                (*provider == domain.provider_phandle).then_some(*regulator)
+            })
+            .ok_or_else(|| {
+                ax_err_type!(
+                    InvalidData,
+                    "mediated vqmmc regulator disappeared during protected supply projection"
+                )
+            })?;
+        let node = guest.inner_mut().node_mut(consumer).ok_or_else(|| {
+            ax_err_type!(
+                InvalidData,
+                "MMC consumer node disappeared during protected supply projection"
+            )
+        })?;
+        let mut supply = Property::new("vqmmc-supply", Vec::new());
+        supply.set_u32_ls(&[phandle]);
+        node.set_property(supply);
+    }
+    Ok(assigned)
 }
 
 const CPU_POWER_PROPERTIES: &[&str] = &[
@@ -375,7 +556,7 @@ fn is_cpu_power_node(fdt: &Fdt, node_id: NodeId) -> bool {
 /// power bindings never grant authority from an untrusted firmware image.
 pub(crate) fn sanitize_provided_guest_fdt(
     bytes: &[u8],
-    vm_cfg: &crate::config::AxVMConfig,
+    vm_cfg: &mut crate::config::AxVMConfig,
 ) -> AxVmResult<Vec<u8>> {
     if vm_cfg.native_power_grant().is_some() {
         return Err(AxVmError::invalid_config(
@@ -395,6 +576,7 @@ pub(crate) fn sanitize_provided_guest_fdt(
             }
         }
     }
+    let mut assigned_voltage_domains = Vec::new();
     if let Some(manifest) = rdif_cpufreq::native::native_power_resources() {
         manifest
             .validate_structure()
@@ -416,8 +598,21 @@ pub(crate) fn sanitize_provided_guest_fdt(
                 }
             }
         }
-        project_protected_power_providers(&mut tree, &paths);
+        let mediated_voltage_domains = if vm_cfg.uses_passthrough_address_space()
+            && rdif_cpufreq::native::voltage_domain_proxy().is_some()
+            && !manifest.voltage_domains.is_empty()
+        {
+            Some(manifest.voltage_domains)
+        } else {
+            None
+        };
+        assigned_voltage_domains = project_protected_power_providers(
+            &mut tree,
+            &paths,
+            mediated_voltage_domains.as_deref(),
+        )?;
     }
+    vm_cfg.set_mediated_voltage_domains(assigned_voltage_domains);
     Ok(tree.finish())
 }
 
@@ -1864,7 +2059,7 @@ mod tests {
         }
         let _guard = crate::native_power::test_serial_guard();
         rdif_cpufreq::native::reset_host_state_for_test();
-        let config = AxVMConfig::default_for_test(1, "provided");
+        let mut config = AxVMConfig::default_for_test(1, "provided");
         let mut fdt = Fdt::new();
         let root = fdt.root_id();
         let cpu = fdt.add_node(root, Node::new("cpu@0"));
@@ -1876,7 +2071,7 @@ mod tests {
         compatible.set_string("arm,scmi-smc");
         fdt.node_mut(scmi).unwrap().set_property(compatible);
         validate_provided_native_power(&fdt, &config).unwrap();
-        let sanitized = sanitize_provided_guest_fdt(fdt.encode().as_ref(), &config).unwrap();
+        let sanitized = sanitize_provided_guest_fdt(fdt.encode().as_ref(), &mut config).unwrap();
         let sanitized_fdt = Fdt::from_bytes(&sanitized).unwrap();
         let cpu = sanitized_fdt.get_by_path("/cpu@0").unwrap().as_node();
         assert!(cpu.get_property("cpu-supply").is_none());
@@ -1890,7 +2085,129 @@ mod tests {
         ));
         let error = validate_provided_native_power(&fdt, &native_config).unwrap_err();
         assert!(error.to_string().contains("supplied DTB"), "{error}");
-        assert!(sanitize_provided_guest_fdt(fdt.encode().as_ref(), &native_config).is_err());
+        assert!(sanitize_provided_guest_fdt(fdt.encode().as_ref(), &mut native_config).is_err());
+    }
+
+    #[test]
+    fn mediated_vqmmc_projects_regulator_gpio_and_preserves_uhs() {
+        use rdif_cpufreq::native::NativeVoltageDomainResource;
+
+        let mut tree = FdtTree::new();
+        let root = tree.inner().root_id();
+        let pmic = tree.add_node(root, Node::new("pmic"));
+        tree.set_property(pmic, prop_u32("phandle", 0x10)).unwrap();
+        let mmc = tree.add_node(root, Node::new("mmc"));
+        tree.set_property(mmc, prop_u32("vqmmc-supply", 0x10))
+            .unwrap();
+        for name in ["sd-uhs-sdr104", "mmc-hs200-1_8v", "cap-sd-highspeed"] {
+            tree.set_property(mmc, Property::new(name, std::vec![]))
+                .unwrap();
+        }
+        let domain = NativeVoltageDomainResource {
+            domain_id: 0,
+            name: "vccio_sd_s0".into(),
+            provider_phandle: 0x10,
+            provider_path: "/pmic".into(),
+            levels_uv: std::vec![1_800_000, 3_300_000],
+        };
+
+        let assigned = super::project_protected_power_providers(
+            &mut tree,
+            &[String::from("/pmic")],
+            Some(std::slice::from_ref(&domain)),
+        )
+        .unwrap();
+        assert_eq!(assigned, std::vec![domain]);
+
+        let mmc = tree.inner().get_by_path("/mmc").unwrap().as_node();
+        for name in ["sd-uhs-sdr104", "mmc-hs200-1_8v", "cap-sd-highspeed"] {
+            assert!(
+                mmc.get_property(name).is_some(),
+                "mediated vqmmc projection dropped guest capability {name}"
+            );
+        }
+        let vqmmc = mmc
+            .get_property("vqmmc-supply")
+            .and_then(Property::get_u32)
+            .unwrap();
+        assert_ne!(vqmmc, 0x10);
+        let regulator_id = tree
+            .inner()
+            .iter_node_ids()
+            .find(|&node_id| {
+                tree.inner()
+                    .node(node_id)
+                    .and_then(|node| node.get_property("phandle"))
+                    .and_then(Property::get_u32)
+                    == Some(vqmmc)
+            })
+            .expect("mediated regulator phandle resolves to a guest node");
+        assert_eq!(tree.inner().path_of(regulator_id), "/host-mediated-vqmmc-0");
+        let regulator = tree
+            .inner()
+            .get_by_path("/host-mediated-vqmmc-0")
+            .unwrap()
+            .as_node();
+        assert_eq!(
+            regulator
+                .get_property("compatible")
+                .and_then(Property::as_str),
+            Some("regulator-gpio")
+        );
+        assert_eq!(
+            regulator
+                .get_property("regulator-min-microvolt")
+                .and_then(Property::get_u32),
+            Some(1_800_000)
+        );
+        assert_eq!(
+            regulator
+                .get_property("regulator-max-microvolt")
+                .and_then(Property::get_u32),
+            Some(3_300_000)
+        );
+        let states = regulator
+            .get_property("states")
+            .map(|property| property.get_u32_iter().collect::<Vec<_>>());
+        assert_eq!(states, Some(std::vec![1_800_000, 0, 3_300_000, 1]));
+        let gpios = regulator
+            .get_property("gpios")
+            .map(|property| property.get_u32_iter().collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(gpios.len(), 3);
+        assert_eq!(gpios[1..], [0, 0]);
+        let gpio = tree
+            .inner()
+            .get_by_path("/host-mediated-gpio@b000000")
+            .unwrap()
+            .as_node();
+        assert_eq!(
+            gpio.get_property("compatible").and_then(Property::as_str),
+            Some("wd,mbl-gpio")
+        );
+        assert_eq!(
+            gpio.get_property("phandle").and_then(Property::get_u32),
+            Some(gpios[0])
+        );
+        assert_eq!(
+            gpio.get_property("reg-names").and_then(Property::as_str),
+            Some("dat")
+        );
+    }
+
+    #[test]
+    fn protected_vqmmc_without_mediation_fails_closed() {
+        let mut tree = FdtTree::new();
+        let root = tree.inner().root_id();
+        let pmic = tree.add_node(root, Node::new("pmic"));
+        tree.set_property(pmic, prop_u32("phandle", 0x10)).unwrap();
+        let mmc = tree.add_node(root, Node::new("mmc"));
+        tree.set_property(mmc, prop_u32("vqmmc-supply", 0x10))
+            .unwrap();
+        let error =
+            super::project_protected_power_providers(&mut tree, &[String::from("/pmic")], None)
+                .unwrap_err();
+        assert!(error.to_string().contains("vqmmc"), "{error}");
     }
 
     #[test]
@@ -1919,15 +2236,28 @@ mod tests {
             "/cluster1-opp-table".into(),
             "/cluster2-opp-table".into(),
         ];
+        let domain = rdif_cpufreq::native::NativeVoltageDomainResource {
+            domain_id: 0,
+            name: "vccio_sd_s0".into(),
+            provider_phandle: 0x11b,
+            provider_path: "/spi@feb20000/rk806single@0/regulators/PLDO_REG5".into(),
+            levels_uv: std::vec![1_800_000, 3_300_000],
+        };
+        let mut assigned = Vec::new();
         let dtb = super::create_guest_fdt_with_protected_providers(
             &host,
             &selected,
             &cfg,
             &[],
             None,
-            &protected,
+            super::ProtectedPowerProjection {
+                protected_paths: &protected,
+                mediated_voltage_domains: Some(std::slice::from_ref(&domain)),
+                assigned_voltage_domains: &mut assigned,
+            },
         )
         .unwrap();
+        assert_eq!(assigned, std::vec![domain]);
         FdtTree::from_bytes(&dtb)
             .unwrap()
             .validate_phandles()
@@ -1954,17 +2284,75 @@ mod tests {
             }
         }
         let dmc = guest.get_by_path_id("/dmc").unwrap();
-        let supply = guest
-            .node(dmc)
-            .unwrap()
-            .get_property("center-supply")
-            .and_then(Property::get_u32)
-            .expect("dmc supply reference remains resolvable");
         assert!(
             guest
-                .get_by_phandle(supply.into())
+                .node(dmc)
+                .unwrap()
+                .get_property("center-supply")
+                .is_none()
+        );
+        assert!(
+            guest
+                .get_by_phandle(0x44.into())
                 .is_some_and(|node| node.path().contains("/spi@feb20000/")),
             "descriptive PMIC regulator kept its phandle identity"
+        );
+        let mmc = guest.get_by_path_id("/mmc@fe2c0000").unwrap();
+        let vqmmc = guest
+            .node(mmc)
+            .unwrap()
+            .get_property("vqmmc-supply")
+            .and_then(Property::get_u32)
+            .expect("MMC keeps a resolvable vqmmc supply");
+        let regulator_id = guest
+            .get_by_phandle_id(vqmmc.into())
+            .expect("vqmmc proxy node exists");
+        assert_eq!(guest.path_of(regulator_id), "/host-mediated-vqmmc-0");
+        let regulator = guest.node(regulator_id).unwrap();
+        assert_eq!(
+            regulator
+                .get_property("compatible")
+                .and_then(Property::as_str),
+            Some("regulator-gpio")
+        );
+        assert_eq!(
+            regulator
+                .get_property("regulator-min-microvolt")
+                .and_then(Property::get_u32),
+            Some(1_800_000)
+        );
+        assert_eq!(
+            regulator
+                .get_property("regulator-max-microvolt")
+                .and_then(Property::get_u32),
+            Some(3_300_000)
+        );
+        assert!(
+            guest
+                .get_by_path_id("/host-mediated-gpio@b000000")
+                .is_some()
+        );
+        assert!(
+            guest
+                .node(mmc)
+                .unwrap()
+                .get_property("vmmc-supply")
+                .is_some()
+        );
+        assert!(
+            guest
+                .node(mmc)
+                .unwrap()
+                .get_property("sd-uhs-sdr104")
+                .is_some(),
+            "mediated vqmmc must preserve the guest UHS capability"
+        );
+        assert!(
+            guest
+                .node(mmc)
+                .unwrap()
+                .get_property("cap-sd-highspeed")
+                .is_some()
         );
         let cpu = guest.get_by_path_id("/cpus/cpu@0").unwrap();
         for property in ["clocks", "cpu-supply", "mem-supply", "operating-points-v2"] {
