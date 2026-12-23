@@ -478,6 +478,7 @@ dependencies = [
  "ax-cpu",
  "ax-driver",
  "ax-fs-ng",
+ "ax-graphics",
  "ax-hal",
  "ax-ipi",
  "ax-memory-addr",
@@ -798,7 +799,6 @@ dependencies = [
  "buddy-slab-allocator",
  "cfg-if",
  "log",
- "rlsf",
  "strum 0.28.0",
  "thiserror 2.0.21",
 ]
@@ -927,7 +927,7 @@ dependencies = [
 name = "ax-display"
 version = "0.7.0"
 dependencies = [
- "ax-gpu",
+ "ax-graphics",
 ]
 
 [[package]]
@@ -944,6 +944,7 @@ dependencies = [
  "ax-lazyinit",
  "ax-memory-addr",
  "ax-sync",
+ "ax-virtio-queue",
  "axklib",
  "bitflags 2.13.2",
  "cqhci-host",
@@ -971,7 +972,6 @@ dependencies = [
  "rdif-clk",
  "rdif-cpufreq",
  "rdif-display",
- "rdif-gpu",
  "rdif-input",
  "rdif-intc",
  "rdif-iommu",
@@ -1014,25 +1014,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ax-drm"
-version = "0.1.0"
-dependencies = [
- "ax-gpu",
- "ax-hal",
- "ax-lazyinit",
- "ax-memory-addr",
- "ax-mm",
- "ax-percpu",
- "ax-task",
- "drm-kapi",
- "kdrm-core",
- "log",
- "rdif-display",
- "rdif-gpu",
- "spin",
-]
-
-[[package]]
 name = "ax-errno"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1056,7 +1037,6 @@ dependencies = [
  "axfs-ramfs",
  "axpoll",
  "bitflags 2.13.2",
- "dma-api",
  "heapless",
  "irq-framework",
  "log",
@@ -1067,18 +1047,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "ax-gpu"
+name = "ax-graphics"
 version = "0.1.0"
 dependencies = [
+ "ax-driver",
  "ax-hal",
  "ax-lazyinit",
  "ax-memory-addr",
+ "ax-mm",
  "ax-task",
+ "axklib",
  "dma-api",
  "irq-framework",
  "log",
  "rdif-display",
- "rdif-gpu",
+ "rdif-image",
+ "thiserror 2.0.21",
+ "virtio-gpu",
 ]
 
 [[package]]
@@ -1203,6 +1188,7 @@ dependencies = [
  "ax-memory-addr",
  "ax-memory-set",
  "ax-sync",
+ "dma-api",
  "log",
  "page-table-generic",
  "thiserror 2.0.21",
@@ -1328,7 +1314,7 @@ dependencies = [
  "ax-ctor-bare",
  "ax-driver",
  "ax-fs-ng",
- "ax-gpu",
+ "ax-graphics",
  "ax-hal",
  "ax-input",
  "ax-ipi",
@@ -1427,6 +1413,15 @@ dependencies = [
  "paste",
  "thiserror 2.0.21",
  "tp-lexer",
+]
+
+[[package]]
+name = "ax-virtio-queue"
+version = "0.1.0"
+dependencies = [
+ "dma-api",
+ "mbarrier",
+ "virtio-drivers",
 ]
 
 [[package]]
@@ -1645,6 +1640,7 @@ dependencies = [
  "cpu-local",
  "heapless",
  "log",
+ "mmio-api",
  "rdrive",
  "someboot",
  "somehal",
@@ -1910,7 +1906,6 @@ dependencies = [
  "log",
  "schemars",
  "serde",
- "serde_repr",
  "thiserror 2.0.21",
  "toml",
 ]
@@ -2180,6 +2175,7 @@ name = "buddy-slab-allocator"
 version = "0.6.1"
 dependencies = [
  "ax-crate-interface",
+ "ax-memory-addr",
  "ax-sync",
  "divan",
  "log",
@@ -2526,12 +2522,6 @@ dependencies = [
  "unicode-width",
  "windows-link 0.101.0",
 ]
-
-[[package]]
-name = "const-default"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b396d1f76d455557e1218ec8066ae14bba60b4b36ecd55577ba979f5db7ecaa"
 
 [[package]]
 name = "const-oid"
@@ -3153,6 +3143,7 @@ name = "dma-api"
 version = "0.10.2"
 dependencies = [
  "aarch64-cpu-ext",
+ "ax-crate-interface",
  "ax-sync",
  "cfg-if",
  "derive_more",
@@ -3194,15 +3185,6 @@ dependencies = [
  "rdrive",
  "rockchip-soc",
  "some-serial",
-]
-
-[[package]]
-name = "drm-kapi"
-version = "0.1.0"
-dependencies = [
- "log",
- "printf-compat",
- "spin",
 ]
 
 [[package]]
@@ -4807,14 +4789,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kdrm-core"
-version = "0.1.0"
-dependencies = [
- "drm-kapi",
- "spin",
-]
-
-[[package]]
 name = "kernel-elf-parser"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5040,6 +5014,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e752191d037c44ad111a8caa762921926658402f01cc1253f7bef2020ece4f5e"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "linux-drm-uapi"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
 ]
 
 [[package]]
@@ -6801,6 +6782,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rdif-blit"
+version = "0.1.0"
+dependencies = [
+ "rdif-base",
+ "rdif-image",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rdif-block"
 version = "0.13.2"
 dependencies = [
@@ -6836,7 +6826,7 @@ name = "rdif-display"
 version = "0.5.0"
 dependencies = [
  "rdif-base",
- "rdif-gpu",
+ "rdif-image",
  "thiserror 2.0.21",
 ]
 
@@ -6852,11 +6842,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "rdif-gpu"
+name = "rdif-image"
 version = "0.1.0"
 dependencies = [
  "dma-api",
- "rdif-base",
  "thiserror 2.0.21",
 ]
 
@@ -7242,18 +7231,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rlsf"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07393724337be2ee43a9d86164df4505746874a3fa65913374bc6d6a92314362"
-dependencies = [
- "cfg-if",
- "const-default",
- "libc",
- "rustversion",
-]
-
-[[package]]
 name = "rockchip-jpeg"
 version = "0.2.0"
 dependencies = [
@@ -7301,9 +7278,11 @@ dependencies = [
 name = "rockchip-rga"
 version = "0.3.0"
 dependencies = [
- "bytemuck",
  "dma-api",
+ "log",
  "rdif-base",
+ "rdif-blit",
+ "rdif-image",
  "thiserror 2.0.21",
 ]
 
@@ -8269,7 +8248,7 @@ dependencies = [
 
 [[package]]
 name = "starry-fatfs"
-version = "0.4.1-preview.2"
+version = "0.5.0"
 dependencies = [
  "bitflags 2.13.2",
  "chrono",
@@ -8290,9 +8269,8 @@ dependencies = [
  "ax-cpu",
  "ax-display",
  "ax-driver",
- "ax-drm",
  "ax-fs-ng",
- "ax-gpu",
+ "ax-graphics",
  "ax-hal",
  "ax-input",
  "ax-io",
@@ -8307,6 +8285,7 @@ dependencies = [
  "ax-runtime",
  "ax-std",
  "ax-sync",
+ "ax-task",
  "ax-tracepoint",
  "axbacktrace",
  "axfs-backends",
@@ -8327,7 +8306,6 @@ dependencies = [
  "ddebug",
  "dma-api",
  "downcast-rs",
- "drm-kapi",
  "event-listener",
  "flatten_objects",
  "hashbrown 0.17.2",
@@ -8336,13 +8314,14 @@ dependencies = [
  "inherit-methods-macro",
  "k230-kpu",
  "kbpf-basic",
- "kdrm-core",
  "kernel-elf-parser",
  "kmod-loader",
  "kmod-tools",
  "kprobe",
+ "linux-drm-uapi",
  "linux-raw-sys",
  "lock_api",
+ "log",
  "loom",
  "lwprintf-rs",
  "lz4_flex",
@@ -8352,8 +8331,9 @@ dependencies = [
  "rand 0.10.5",
  "rbpf",
  "rdif-audio",
+ "rdif-blit",
  "rdif-block",
- "rdif-gpu",
+ "rdif-image",
  "rdif-pinctrl",
  "rdif-pwm",
  "rdrive",
@@ -8367,6 +8347,7 @@ dependencies = [
  "slab",
  "some-serial",
  "somehal",
+ "spin",
  "starry-signal",
  "starry-vm",
  "static-keys",
@@ -9799,10 +9780,13 @@ dependencies = [
 name = "virtio-gpu"
 version = "0.1.0"
 dependencies = [
+ "ax-virtio-queue",
  "bitflags 2.13.2",
+ "dma-api",
  "log",
+ "rdif-base",
  "rdif-display",
- "rdif-gpu",
+ "rdif-image",
  "thiserror 2.0.21",
  "virtio-drivers",
  "zerocopy",

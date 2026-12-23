@@ -89,7 +89,7 @@ impl Owner {
         let entry = ExecutionEntry::<CurrentArch> {
             root: self.vm.resources.nested_paging,
             exclusive_cpu: lease.map(|lease| lease.cpu().as_usize()),
-            revision: run.revision,
+            revision: run.committed.revision(),
             decode: run.decode.clone(),
             architecture: run.architecture.clone(),
             signals: run.signals.clone(),

@@ -10,6 +10,7 @@ use crate::*;
 pub struct DeviceRuntimeBuilder {
     runtime: DeviceRuntime,
     stage2_remap: Option<Arc<dyn Stage2Remap>>,
+    stage2_port_requests: usize,
 }
 
 impl DeviceRuntimeBuilder {
@@ -20,13 +21,22 @@ impl DeviceRuntimeBuilder {
         Self {
             runtime,
             stage2_remap: None,
+            stage2_port_requests: 0,
         }
     }
 
-    /// Attaches the VM-wide stage-2 update port for direct-mapping devices.
+    /// Attaches the VM-wide stage-2 diagnosis port for direct-mapping devices.
     pub fn with_stage2_remap(mut self, remap: Arc<dyn Stage2Remap>) -> Self {
         self.stage2_remap = Some(remap);
         self
+    }
+
+    /// Returns how many device builds asked for the VM-wide stage-2 diagnosis port.
+    ///
+    /// An assembly that withheld the port must observe zero requests: a request
+    /// records that some model needed the port this run never issued.
+    pub fn stage2_port_requests(&self) -> usize {
+        self.stage2_port_requests
     }
 
     /// Atomically registers an architecture-created bundle.
@@ -55,8 +65,9 @@ impl DeviceRuntimeBuilder {
                 node.id().clone(),
             )
             .with_work_port(work_port, device_id);
-            let bundle = model.build(&mut context)?;
-            context.finish(bundle)?
+            let built = model.build(&mut context);
+            self.stage2_port_requests += context.stage2_requests();
+            context.finish(built?)?
         };
         self.runtime.register_graph_bundle(node, bundle)
     }

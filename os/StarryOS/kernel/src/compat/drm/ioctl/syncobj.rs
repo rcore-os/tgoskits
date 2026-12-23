@@ -1,0 +1,244 @@
+//! Sync object ABI for one open DRM session.
+
+mod file;
+use alloc::{sync::Arc, vec::Vec};
+
+use linux_drm_uapi::{
+    uapi_drm_consts::{
+        DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD,
+        DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_QUERY,
+        DRM_IOCTL_SYNCOBJ_RESET, DRM_IOCTL_SYNCOBJ_SIGNAL, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL,
+        DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_IOCTL_SYNCOBJ_WAIT,
+        DRM_SYNCOBJ_CREATE_SIGNALED, DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED,
+        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+    },
+    uapi_drm_types::{
+        DrmSyncobjArray, DrmSyncobjCreate, DrmSyncobjDestroy, DrmSyncobjEventfd,
+        DrmSyncobjTimelineArray, DrmSyncobjTimelineWait, DrmSyncobjTransfer, DrmSyncobjWait,
+    },
+};
+
+use super::{
+    super::{
+        Client, DRIVER_SYNCOBJ, DRIVER_SYNCOBJ_TIMELINE,
+        syncobj::{DrmSyncobj, SyncobjHandles, set_binary_state, signal_points, wait_syncobjs},
+    },
+    record, user_memory,
+};
+use crate::{
+    compat::drm::{
+        runtime::config::{EFAULT, EINVAL, ENOMEM, EOPNOTSUPP},
+        sync::fence::EventSignal,
+    },
+    file::{event::EventFd, get_file_like},
+    task::UserTaskRef,
+};
+
+const MAX_SYNCOBJ_COUNT: usize = 1 << 16;
+
+impl EventSignal for EventFd {
+    fn signal(&self) {
+        self.signal_kernel_saturating(1);
+    }
+}
+
+/// The ioctl retains the open file for the entire dispatch. No user memory
+/// guard or handle-table lock is held across a fence wait.
+struct Session<'a> {
+    current: &'a UserTaskRef,
+    handles: &'a SyncobjHandles,
+}
+
+impl Session<'_> {
+    fn array<T: bytemuck::Pod + Default>(&self, address: u64, count: u32) -> Result<Vec<T>, i32> {
+        let count = count as usize;
+        if count == 0 || count > MAX_SYNCOBJ_COUNT {
+            return Err(-EINVAL);
+        }
+        let mut values = Vec::new();
+        values.try_reserve_exact(count).map_err(|_| -ENOMEM)?;
+        values.resize(count, T::default());
+        // A null points array selects the binary point for every handle.
+        if address != 0 {
+            let mm = self
+                .current
+                .as_thread()
+                .proc_data
+                .pin_aspace()
+                .map_err(|_| -EFAULT)?;
+            if !user_memory::read(&mm, address as usize, bytemuck::cast_slice_mut(&mut values)) {
+                return Err(-EFAULT);
+            }
+        }
+        Ok(values)
+    }
+
+    fn objects(&self, address: u64, count: u32) -> Result<Vec<Arc<DrmSyncobj>>, i32> {
+        if count != 0 && address == 0 {
+            return Err(-EFAULT);
+        }
+        let handles = self.array::<u32>(address, count)?;
+        let mut objects = Vec::new();
+        objects
+            .try_reserve_exact(handles.len())
+            .map_err(|_| -ENOMEM)?;
+        for handle in handles {
+            objects.push(self.handles.lookup(handle)?);
+        }
+        Ok(objects)
+    }
+
+    fn wait(&self, args: Wait<'_>) -> Result<(), i32> {
+        let mut allowed = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL
+            | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT
+            | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE;
+        if args.points.is_some() {
+            allowed |= DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
+        }
+        if args.flags & !allowed != 0 || args.pad != 0 {
+            return Err(-EINVAL);
+        }
+        if args.count == 0 {
+            return Ok(());
+        }
+        let objects = self.objects(args.handles, args.count)?;
+        let points = self.array(args.points.unwrap_or(0), args.count)?;
+        *args.first = wait_syncobjs(&objects, &points, args.flags, args.timeout, args.deadline)?;
+        Ok(())
+    }
+
+    fn query(&self, args: &DrmSyncobjTimelineArray) -> Result<(), i32> {
+        if args.flags & !DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED != 0 {
+            return Err(-EINVAL);
+        }
+        let objects = self.objects(args.handles, args.count_handles)?;
+        if args.points == 0 {
+            return Err(-EFAULT);
+        }
+        let mut output = user_memory::Output::new(self.current, args.points)?;
+        for object in objects {
+            output.push(&object.query_point(args.flags != 0))?;
+        }
+        Ok(())
+    }
+
+    fn eventfd(&self, args: &DrmSyncobjEventfd) -> Result<(), i32> {
+        if args.flags & !DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0 || args.pad != 0 {
+            return Err(-EINVAL);
+        }
+        let object = self.handles.lookup(args.handle)?;
+        let file = get_file_like(args.fd).map_err(|_| -crate::Errno::EBADF.into_raw())?;
+        let target = file.downcast_arc::<EventFd>().map_err(|_| -EINVAL)?;
+        object.register_eventfd(target, args.point, args.flags != 0)
+    }
+}
+
+struct Wait<'a> {
+    handles: u64,
+    points: Option<u64>,
+    count: u32,
+    timeout: i64,
+    deadline: u64,
+    flags: u32,
+    pad: u32,
+    first: &'a mut u32,
+}
+
+pub(super) fn handle(
+    current: &UserTaskRef,
+    file: &Client,
+    cmd: u32,
+    payload: &mut [u8],
+) -> Result<(), i32> {
+    let features = file.core.driver_features();
+    let required = match cmd {
+        DRM_IOCTL_SYNCOBJ_CREATE
+        | DRM_IOCTL_SYNCOBJ_DESTROY
+        | DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD
+        | DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE
+        | DRM_IOCTL_SYNCOBJ_WAIT
+        | DRM_IOCTL_SYNCOBJ_RESET
+        | DRM_IOCTL_SYNCOBJ_SIGNAL => DRIVER_SYNCOBJ,
+        _ => DRIVER_SYNCOBJ_TIMELINE,
+    };
+    if features & required == 0 {
+        return Err(-EOPNOTSUPP);
+    }
+    let handles = &file.syncobjs;
+    let session = Session { current, handles };
+    match cmd {
+        DRM_IOCTL_SYNCOBJ_CREATE => {
+            let args = record::<DrmSyncobjCreate>(payload)?;
+            if args.flags & !DRM_SYNCOBJ_CREATE_SIGNALED != 0 {
+                return Err(-EINVAL);
+            }
+            args.handle = handles.create(args.flags != 0)?;
+            Ok(())
+        }
+        DRM_IOCTL_SYNCOBJ_DESTROY => {
+            let args = record::<DrmSyncobjDestroy>(payload)?;
+            if args.pad != 0 {
+                return Err(-EINVAL);
+            }
+            handles.destroy(args.handle)
+        }
+        DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD => session.export(record(payload)?),
+        DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE => session.import(record(payload)?),
+        DRM_IOCTL_SYNCOBJ_EVENTFD => session.eventfd(record(payload)?),
+        DRM_IOCTL_SYNCOBJ_QUERY => session.query(record(payload)?),
+        DRM_IOCTL_SYNCOBJ_RESET | DRM_IOCTL_SYNCOBJ_SIGNAL => {
+            let args = record::<DrmSyncobjArray>(payload)?;
+            if args.pad != 0 {
+                return Err(-EINVAL);
+            }
+            let objects = session.objects(args.handles, args.count_handles)?;
+            set_binary_state(&objects, cmd == DRM_IOCTL_SYNCOBJ_SIGNAL)
+        }
+        DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL => {
+            let args = record::<DrmSyncobjTimelineArray>(payload)?;
+            if args.flags != 0 {
+                return Err(-EINVAL);
+            }
+            let objects = session.objects(args.handles, args.count_handles)?;
+            let points = session.array(args.points, args.count_handles)?;
+            signal_points(&objects, &points)
+        }
+        DRM_IOCTL_SYNCOBJ_TRANSFER => {
+            let args = record::<DrmSyncobjTransfer>(payload)?;
+            if args.pad != 0 || args.flags & !DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT != 0 {
+                return Err(-EINVAL);
+            }
+            let dst = handles.lookup(args.dst_handle)?;
+            let src = handles.lookup(args.src_handle)?;
+            dst.transfer_from(&src, args.src_point, args.dst_point, args.flags != 0)
+        }
+        DRM_IOCTL_SYNCOBJ_WAIT => {
+            let args = record::<DrmSyncobjWait>(payload)?;
+            session.wait(Wait {
+                handles: args.handles,
+                points: None,
+                count: args.count_handles,
+                timeout: args.timeout_nsec,
+                deadline: args.deadline_nsec,
+                flags: args.flags,
+                pad: args.pad,
+                first: &mut args.first_signaled,
+            })
+        }
+        DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT => {
+            let args = record::<DrmSyncobjTimelineWait>(payload)?;
+            session.wait(Wait {
+                handles: args.handles,
+                points: Some(args.points),
+                count: args.count_handles,
+                timeout: args.timeout_nsec,
+                deadline: args.deadline_nsec,
+                flags: args.flags,
+                pad: args.pad,
+                first: &mut args.first_signaled,
+            })
+        }
+        _ => Err(-EINVAL),
+    }
+}

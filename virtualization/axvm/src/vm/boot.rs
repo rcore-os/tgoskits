@@ -88,11 +88,13 @@ impl BootImagePlan {
         let primary = config.memory_regions().first().ok_or_else(|| {
             AxVmError::invalid_config("initramfs relocation requires the configured primary RAM")
         })?;
-        let old_end = primary.gpa.checked_add(primary.size).ok_or_else(|| {
+        let primary_size = primary.size_bytes();
+        let old_base = primary.fixed_gpa().map_or(0, |gpa| gpa.as_usize());
+        let old_end = old_base.checked_add(primary_size).ok_or_else(|| {
             AxVmError::invalid_config("configured primary RAM exceeds the guest address width")
         })?;
         // A fixed region does not move with the primary identical allocation.
-        if !(primary.gpa..old_end).contains(&old_ramdisk) {
+        if !(old_base..old_end).contains(&old_ramdisk) {
             return Ok(None);
         }
 
@@ -107,7 +109,7 @@ impl BootImagePlan {
             AxVmError::invalid_config("initramfs relocation exceeds guest address width")
         })?;
         let base = self.main_memory_gpa.as_usize();
-        let end = base.checked_add(primary.size).ok_or_else(|| {
+        let end = base.checked_add(primary_size).ok_or_else(|| {
             AxVmError::invalid_config("relocated primary RAM exceeds the guest address width")
         })?;
         let placement = RamdiskPlacement {
@@ -172,7 +174,7 @@ mod tests {
 
     #[test]
     fn boot_policy_moves_multiboot_kernel_after_reserved_bios_space() {
-        use crate::config::{RamdiskInfo, VmMemConfig, VmMemMappingType};
+        use crate::config::RamdiskInfo;
 
         for (old, base, expected) in [
             (0x180000, 0x4000_0000, Some(0x4028_0000)),
@@ -183,18 +185,16 @@ mod tests {
         ] {
             let mut config = config_for_boot_policy(VMBootProtocol::Multiboot, Some(0x8000));
             config.set_memory_regions(std::vec![
-                VmMemConfig {
-                    gpa: 0,
-                    size: 0x300000,
-                    flags: 7,
-                    map_type: VmMemMappingType::MapIdentical
-                },
-                VmMemConfig {
-                    gpa: 0x8000_0000,
-                    size: 0x100000,
-                    flags: 7,
-                    map_type: VmMemMappingType::MapReserved
-                },
+                axvm_types::GuestRamRequest::try_new(
+                    core::num::NonZeroUsize::new(0x300000).unwrap(),
+                    axvm_types::RamSource::Allocate {
+                        constraints: axvm_types::PageConstraints::new(0x1000, None),
+                    },
+                    axvm_types::GuestPlacement::Identity,
+                    axvm_types::GuestPermissions::default(),
+                )
+                .unwrap(),
+                axvm_types::GuestRamRequest::fixed(0x8000_0000, 0x100000).unwrap(),
             ]);
             config.image_config.ramdisk = Some(RamdiskInfo {
                 load_gpa: GuestPhysAddr::from(old),

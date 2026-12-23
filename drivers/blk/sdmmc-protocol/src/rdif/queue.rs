@@ -1,6 +1,7 @@
 use alloc::{boxed::Box, sync::Arc};
 use core::time::Duration;
 
+use dma_api::DeviceDma;
 use log::{info, warn};
 use rdif_block::{
     BatchSubmitDisposition, BatchSubmitResult, BlkError, CompletedRequest, CompletionSink,
@@ -56,6 +57,7 @@ where
     card: SdMmcCard<H>,
     config: super::config::BlockConfig,
     legacy_limits: rdif_block::QueueLimits,
+    dma: DeviceDma,
     id: usize,
     slot: ProtocolBlockSlot,
     pending: Option<ProtocolBlockRequest<H>>,
@@ -89,15 +91,24 @@ where
         card: SdMmcCard<H>,
         mut config: super::config::BlockConfig,
         id: usize,
-    ) -> Self {
+    ) -> Result<Self, BlkError> {
         let supports_flush = queue_supports_flush(card.kind(), None);
+        // The queue admits request backing under the capability of the physical
+        // host that programs it. It is taken once from that host and never
+        // rebuilt from the queue metadata in `config`.
+        let dma = card
+            .host()
+            .device_dma()
+            .map_err(map_dev_err_to_blk_err)?
+            .clone();
         // Only a successfully activated accelerator can publish native TRIM.
         config.limits.max_write_zeroes_blocks = 0;
         let legacy_limits = config.limits;
-        Self {
+        Ok(Self {
             card,
             config,
             legacy_limits,
+            dma,
             id,
             slot: ProtocolBlockSlot::default(),
             pending: None,
@@ -115,7 +126,7 @@ where
             trim_support: None,
             trim: None,
             closed: false,
-        }
+        })
     }
 
     pub(super) fn new_initializing_with_accelerator(
@@ -126,7 +137,7 @@ where
         init_status: Arc<BlockInitStatus>,
         accelerator: Option<Box<dyn CommandQueueAccelerator>>,
     ) -> Result<Self, BlkError> {
-        let mut queue = Self::new(card, config, id);
+        let mut queue = Self::new(card, config, id)?;
         if let Some(accelerator) = accelerator {
             let provisioned_depth = accelerator.provisioned_depth();
             if provisioned_depth == 0 {
@@ -484,7 +495,7 @@ where
         if self.initialization_pending() {
             return Err(SubmitError::new(BlkError::Retry, request));
         }
-        if let Err(error) = validate_owned_request(self.queue_info(), &request) {
+        if let Err(error) = validate_owned_request(self.queue_info(), &self.dma, &request) {
             return Err(SubmitError::new(error, request));
         }
         if self.pending.is_some() || self.flush.is_some() {
@@ -603,7 +614,7 @@ where
     }
 
     fn submit_trim(&mut self, request: &OwnedRequest) -> Result<RequestId, BlkError> {
-        validate_owned_request(self.queue_info(), request)?;
+        validate_owned_request(self.queue_info(), &self.dma, request)?;
         let support = self.trim_support.ok_or(BlkError::NotSupported)?;
         let trim = support.request(request.lba, request.block_count, self.card.rca())?;
         let engine = self.accelerator.as_mut().ok_or(BlkError::NotSupported)?;
@@ -710,6 +721,10 @@ where
 
     fn info(&self) -> QueueInfo {
         self.queue_info()
+    }
+
+    fn dma(&self) -> &DeviceDma {
+        &self.dma
     }
 
     fn submit_batch_owned(

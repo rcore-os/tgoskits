@@ -21,6 +21,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/socket.h>
@@ -136,6 +138,15 @@ struct sync_file_info {
 #define DRM_CLIENT_CAP_ATOMIC       3
 #define DRM_FORMAT_XRGB8888         0x34325258
 #define DRM_EVENT_FLIP_COMPLETE     0x02
+
+static void check_fd_link(int fd, const char *expected)
+{
+    char path[48], target[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(path, target, sizeof(target));
+    CHECK(n == (ssize_t)strlen(expected) && memcmp(target, expected, n) == 0,
+          expected);
+}
 
 /* 在对象上按名字找属性 id。找不到返回 0。 */
 static uint32_t find_prop(int fd, uint32_t obj_id, uint32_t obj_type,
@@ -429,6 +440,7 @@ int main(void)
         REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph), "PRIME_HANDLE_TO_FD");
         export_fd = ph.fd;
         REQUIRE(export_fd >= 0, "PRIME export returns an fd");
+        check_fd_link(export_fd, "/dmabuf:");
         off_t sz = syscall(SYS_lseek, ph.fd, 0, SEEK_END);
         CHECK(sz == (off_t)cd.size, "dmabuf lseek SEEK_END == buffer size");
         CHECK_RET(syscall(SYS_lseek, ph.fd, 0, SEEK_SET), 0, "dmabuf SEEK_SET(0)");
@@ -448,6 +460,9 @@ int main(void)
         .data = (uint64_t)(uintptr_t)&modes[0],
         .length = sizeof(modes[0]),
     };
+    struct drm_mode_create_blob fault = { .length = cb.length };
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &fault), EFAULT,
+              "inaccessible blob input");
     REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &cb), "CREATEPROPBLOB");
     blob = cb.blob_id;
     REQUIRE(blob != 0, "blob id nonzero");
@@ -459,6 +474,20 @@ int main(void)
         .length = sizeof(modes_back),
         .data = (uint64_t)(uintptr_t)&modes_back,
     };
+    struct drm_mode_get_blob query = { .blob_id = cb.blob_id, .length = 1 };
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &query), 0,
+              "mismatched length only queries size");
+    CHECK(query.length == cb.length, "query returns the full blob length");
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &query), EFAULT,
+              "matching length requires writable storage");
+    int peer = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    CHECK(peer >= 0, "open an independent DRM file");
+    if (peer >= 0) {
+        struct drm_mode_destroy_blob foreign = { .blob_id = cb.blob_id };
+        CHECK_ERR(ioctl(peer, DRM_IOCTL_MODE_DESTROYPROPBLOB, &foreign), EPERM,
+                  "only the creating file owns the blob");
+        CHECK_CLEANUP(close_owned(&peer) == 0, "close independent DRM file");
+    }
     REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &gb), "GETPROPBLOB");
     CHECK(gb.length == sizeof(modes[0]), "blob length round-trips");
     CHECK(memcmp(&modes_back, &modes[0], sizeof(modes[0])) == 0,
@@ -707,6 +736,7 @@ int main(void)
     };
     REQUIRE_ZERO(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ATOMIC, &flip), "NONBLOCK atomic flip exports an out-fence");
     REQUIRE(out_fd >= 0, "OUT_FENCE_PTR installs a real descriptor");
+    check_fd_link(out_fd, "anon_inode:sync_file");
     struct pollfd fence_poll = {.fd = out_fd, .events = POLLIN};
     REQUIRE(poll(&fence_poll, 1, 2000) == 1 && (fence_poll.revents & POLLIN),
             "display out-fence becomes readable");

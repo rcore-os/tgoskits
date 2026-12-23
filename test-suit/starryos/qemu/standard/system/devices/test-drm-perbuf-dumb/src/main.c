@@ -111,6 +111,9 @@ struct dma_heap_allocation_data {
 };
 
 #define DMA_HEAP_IOCTL_ALLOC            _IOWR('H', 0, struct dma_heap_allocation_data)
+#define DMA_BUF_IOCTL_SYNC              _IOW('b', 0, uint64_t)
+#define DMA_BUF_SYNC_RW                 3u
+#define DMA_BUF_SYNC_END                4u
 #define DRM_IOCTL_MODE_GETRESOURCES      _IOWR('d', 0xA0, struct drm_mode_card_res)
 #define DRM_IOCTL_MODE_GETPLANERESOURCES _IOWR('d', 0xB5, struct drm_mode_get_plane_res)
 #define DRM_IOCTL_MODE_GETPLANE          _IOWR('d', 0xB6, struct drm_mode_get_plane)
@@ -511,8 +514,17 @@ int main(void) {
     REQUIRE(heap_handle != 0, "dma-heap import has its own GEM handle");
     heap_map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dma_fd, 0);
     REQUIRE(heap_map != MAP_FAILED, "mmap external dma-heap fd");
+    uint64_t sync = DMA_BUF_SYNC_RW;
+    REQUIRE_ZERO(ioctl(dma_fd, DMA_BUF_IOCTL_SYNC, &sync),
+                 "begin CPU access to PRIME-imported dma-buf");
     heap_map[0] = 0x5a;
     CHECK(heap_map[0] == 0x5a, "external dma-heap mapping is writable");
+    sync |= DMA_BUF_SYNC_END;
+    REQUIRE_ZERO(ioctl(dma_fd, DMA_BUF_IOCTL_SYNC, &sync),
+                 "end CPU access to PRIME-imported dma-buf");
+    sync = 0;
+    CHECK_ERR(ioctl(dma_fd, DMA_BUF_IOCTL_SYNC, &sync), EINVAL,
+              "DMA_BUF_IOCTL_SYNC requires an access direction");
     struct drm_mode_map_dumb mapped = { .handle = heap_handle };
     CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mapped), EINVAL,
               "MAP_DUMB rejects imported GEM object with EINVAL");
