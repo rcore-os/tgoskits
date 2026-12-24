@@ -11,6 +11,7 @@ pub mod inotify;
 pub mod io_uring;
 #[cfg(feature = "sg2002")]
 pub mod ion;
+pub(crate) mod link;
 pub mod memfd;
 mod mount_table;
 mod net;
@@ -20,8 +21,8 @@ mod packet;
 mod pidfd;
 mod pipe;
 pub mod signalfd;
-pub mod timerfd;
 mod table;
+pub mod timerfd;
 mod wext;
 
 use alloc::{
@@ -31,23 +32,25 @@ use alloc::{
 use core::{
     cell::UnsafeCell,
     ffi::c_int,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
-use ax_fs_ng::vfs::{FileBackend, FileFlags, OpenOptions};
+use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext, OpenOptions};
 use ax_io::prelude::*;
 use ax_std::os::arceos::task::thread::ThreadState;
 use axfs_ng_vfs::{DeviceId, FilesystemId, Location};
 use axpoll::Pollable;
 use downcast_rs::{DowncastSync, impl_downcast};
 use linux_raw_sys::general::{
-    O_ACCMODE, O_PATH, O_RDONLY, O_RDWR, O_WRONLY, RLIMIT_NOFILE, STATX_ATTR_MOUNT_ROOT,
-    STATX_BASIC_STATS, stat, statx, statx_timestamp,
+    O_ACCMODE, O_PATH, O_RDWR, O_WRONLY, RLIMIT_NOFILE, STATX_ATTR_MOUNT_ROOT, STATX_BASIC_STATS,
+    stat, statx, statx_timestamp,
 };
 
 #[cfg(feature = "qperf-metrics")]
 pub(crate) use self::pipe::qperf_metrics_snapshot as pipe_qperf_metrics_snapshot;
+#[cfg(all(test, axtest))]
+pub(crate) use self::table::ensure_fd_capacity;
 pub use self::{
     fs::{Directory, File, ResolveAtResult, resolve_fd},
     io_uring::IoUring,
@@ -59,39 +62,54 @@ pub use self::{
     table::FileTable,
 };
 pub(crate) use self::{
-    fs::{current_fs_snapshot, fs_snapshot, resolve_at, resolve_at_metadata, with_fs_snapshot},
+    fs::{
+        current_fs_snapshot, fs_snapshot, resolve_at, resolve_at_metadata, resolve_open_file,
+        with_fs_snapshot,
+    },
     mount_table::{MountTableFile, MountTableFormat, MountTableSource},
     pipe::AnonymousPipePath,
-    table::{clone_file_table, clone_file_table_excluding, dup_at, insert_in_range, set_cloexec_range},
+    table::{
+        clone_file_table, clone_file_table_excluding, dup_at, insert_in_range, set_cloexec_range,
+    },
 };
 #[cfg(all(test, axtest))]
-pub(crate) use self::table::ensure_fd_capacity;
+use crate::task::AX_FILE_LIMIT;
 use crate::{
     StarryError, StarryResult,
     mm::SharedMapping,
     sync::RawSpinRwLock,
     task::{PidIdentityId, Thread, current_user_task, tasks, try_thread_arc},
 };
-#[cfg(all(test, axtest))]
-use crate::task::AX_FILE_LIMIT;
 
 /// Mount-independent identity for inode-scoped state.
 ///
 /// File descriptions pin the backing inode and filesystem. Mount-local device
 /// numbers remain metadata only and must not split locks or FIFO channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct InodeKey {
-    filesystem: FilesystemId,
-    inode: u64,
+pub enum InodeKey {
+    Filesystem {
+        filesystem: FilesystemId,
+        inode: u64,
+    },
+    Socket(u64),
 }
 
 impl InodeKey {
     fn for_location(location: &Location) -> Self {
-        Self {
+        Self::Filesystem {
             filesystem: location.mountpoint().filesystem_id(),
             inode: location.entry().inode(),
         }
     }
+}
+
+fn allocate_socket_inode() -> u64 {
+    static NEXT_INODE: AtomicU64 = AtomicU64::new(1);
+    NEXT_INODE
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+        })
+        .expect("socket inode space exhausted")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -348,7 +366,7 @@ pub trait FileLike: Pollable + DowncastSync {
 
     /// Mount-independent inode identity for advisory file locks and cleanup.
     ///
-    /// Filesystem-backed descriptions, including named FIFOs, override this.
+    /// Filesystem-backed descriptions and sockets override this.
     /// `None` means this description does not expose an advisory-lock identity.
     fn inode_key(&self) -> Option<InodeKey> {
         None
@@ -738,9 +756,8 @@ pub(crate) fn pin_proc_descriptor(
 
 pub(crate) fn prepare_child_file_table(share: bool) -> StarryResult<PreparedFileTable> {
     if share {
-        return FD_TABLE.with(|scope| {
-            Ok(scope.as_ref().expect("live task has no fd table").share())
-        });
+        return FD_TABLE
+            .with(|scope| Ok(scope.as_ref().expect("live task has no fd table").share()));
     }
     let source = current_fd_table();
     PreparedFileTable::from_table(clone_file_table(&source)?)
@@ -876,6 +893,26 @@ pub fn current_fd_table() -> Arc<RawSpinRwLock<FileTable>> {
             .expect("file descriptor table already released")
             .table()
     })
+}
+
+/// Pins one open description from the named thread's actual file table.
+///
+/// Scope access ends before taking the table lock. Remote inspection must not
+/// use the active task's lookup cache, especially after `unshare(CLONE_FILES)`.
+pub(crate) fn task_file_description(
+    task: &crate::task::UserTaskRef,
+    fd: u32,
+) -> StarryResult<Arc<dyn FileLike>> {
+    let table = task
+        .as_thread()
+        .fd_table()
+        .ok_or(StarryError::BadFileDescriptor)?;
+    let description = table
+        .read()
+        .get(fd as usize)
+        .map(|descriptor| Arc::clone(&descriptor.inner))
+        .ok_or(StarryError::BadFileDescriptor)?;
+    Ok(description)
 }
 
 #[cfg(all(test, axtest))]
@@ -1051,7 +1088,12 @@ pub(crate) fn prepare_file_pair(
 
 /// Get a file-like object by `fd`.
 pub fn get_file_like(fd: c_int) -> StarryResult<Arc<dyn FileLike>> {
-    FD_TABLE.with(|fd_table| fd_table.as_ref().expect("file descriptor table already released").lookup(fd))
+    FD_TABLE.with(|fd_table| {
+        fd_table
+            .as_ref()
+            .expect("file descriptor table already released")
+            .lookup(fd)
+    })
 }
 
 /// Returns true iff `fd` was opened with `O_PATH`.
@@ -1181,37 +1223,39 @@ pub fn close_all_fds() {
     retire_file_table_scope(owner);
 }
 
+/// Populate init's unpublished table. Discard the table on installation failure.
 pub fn add_stdio(fd_table: &mut FileTable) -> StarryResult<()> {
     assert_eq!(fd_table.count(), 0);
     let cx = fs_snapshot(linux_raw_sys::general::AT_FDCWD)?;
-    let open = |options: &mut OpenOptions, flags| {
-        StarryResult::Ok(Arc::new(File::open_device(
-            options.open(&cx, "/dev/console")?.into_file()?,
-            flags,
-        )?))
+    let console = match open_init_console(&cx) {
+        Ok(file) => file,
+        Err(err) => {
+            warn!("Failed to open /dev/console: {err:?}, starting init without stdio");
+            return Ok(());
+        }
     };
+    install_stdio(fd_table, console)
+}
 
-    let tty_in = open(OpenOptions::new().read(true).write(false), O_RDONLY as _)?;
-    let tty_out = open(OpenOptions::new().read(false).write(true), O_WRONLY as _)?;
-    fd_table
-        .add(FileDescriptor {
-            inner: tty_in,
-            cloexec: false,
-        })
-        .map_err(|_| StarryError::TooManyOpenFiles)?;
-    fd_table
-        .add(FileDescriptor {
-            inner: tty_out.clone(),
-            cloexec: false,
-        })
-        .map_err(|_| StarryError::TooManyOpenFiles)?;
-    fd_table
-        .add(FileDescriptor {
-            inner: tty_out,
-            cloexec: false,
-        })
-        .map_err(|_| StarryError::TooManyOpenFiles)?;
+fn open_init_console(cx: &FsContext) -> StarryResult<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(cx, "/dev/console")?
+        .into_file()?;
+    Ok(File::open_device(file, O_RDWR)?)
+}
 
+fn install_stdio(fd_table: &mut FileTable, console: File) -> StarryResult<()> {
+    let descriptor = FileDescriptor {
+        inner: Arc::new(console),
+        cloexec: false,
+    };
+    for _ in 0..3 {
+        fd_table
+            .add(descriptor.clone())
+            .map_err(|_| StarryError::TooManyOpenFiles)?;
+    }
     Ok(())
 }
 
@@ -1225,7 +1269,9 @@ fn prepared_descriptor_stays_hidden_until_install_for_test() -> bool {
         }
     }
 
-    let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().expect("file table allocation failed")));
+    let table = Arc::new(RawSpinRwLock::new(
+        FileTable::try_new().expect("file table allocation failed"),
+    ));
     let prepared =
         PreparedFileDescriptor::prepare_in(table.clone(), || Ok(descriptor()), AX_FILE_LIMIT)
             .unwrap();
@@ -1249,7 +1295,9 @@ fn prepared_descriptor_stays_hidden_until_install_for_test() -> bool {
     };
     let rollback_released_number = reused_fd == reserved_fd;
 
-    let install_table = Arc::new(RawSpinRwLock::new(FileTable::try_new().expect("file table allocation failed")));
+    let install_table = Arc::new(RawSpinRwLock::new(
+        FileTable::try_new().expect("file table allocation failed"),
+    ));
     let prepared = PreparedFileDescriptor::prepare_in(
         install_table.clone(),
         || Ok(descriptor()),
@@ -1374,7 +1422,8 @@ fn cloned_table_scope_invalidates_after_fd_reuse_for_test() -> bool {
             .is_ok()
     );
 
-    let child = clone_file_table_scope(&parent.table()).expect("cloned table scope allocation failed");
+    let child =
+        clone_file_table_scope(&parent.table()).expect("cloned table scope allocation failed");
     let first = child.lookup(0).ok();
     let removed = child.table().write().remove(0);
     assert!(removed.descriptor().is_some());
@@ -1404,8 +1453,8 @@ mod tests {
 
     use super::*;
     use crate::task::{
-        PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Tid, UserThreadOptions,
-        new_test_process_data, prepare_user_thread,
+        PidReservation, PidReservationKind, ROOT_PID_NS, UserThreadOptions, new_test_user_thread,
+        prepare_user_thread,
     };
 
     #[axtest::axtest]
@@ -1418,7 +1467,12 @@ mod tests {
             inner: Arc::new(read_end),
             cloexec: false,
         };
-        let fd = original.table().write().add(descriptor.clone()).ok().unwrap();
+        let fd = original
+            .table()
+            .write()
+            .add(descriptor.clone())
+            .ok()
+            .unwrap();
         let duplicate = original.table().write().add(descriptor).ok().unwrap();
         let (file, token) = original.proc_descriptor(fd).unwrap();
         let (_, duplicate_token) = original.proc_descriptor(duplicate).unwrap();
@@ -1434,7 +1488,8 @@ mod tests {
         let pinned = pin_proc_descriptor(&shared_table, fd, &Arc::downgrade(&token)).unwrap();
         assert!(Arc::ptr_eq(&file, &pinned));
 
-        let copied = clone_file_table_scope(&original.table()).expect("cloned table scope allocation failed");
+        let copied = clone_file_table_scope(&original.table())
+            .expect("cloned table scope allocation failed");
         let (copied_file, copied_token) = copied.proc_descriptor(fd).unwrap();
         assert!(Arc::ptr_eq(&file, &copied_file));
         assert!(!Arc::ptr_eq(&token, &copied_token));
@@ -1449,7 +1504,9 @@ mod tests {
     #[axtest::axtest]
     fn descriptor_reservation_precedes_fallible_file_creation() {
         use super::*;
-        let table = Arc::new(RawSpinRwLock::new(FileTable::try_new().expect("file table allocation failed")));
+        let table = Arc::new(RawSpinRwLock::new(
+            FileTable::try_new().expect("file table allocation failed"),
+        ));
         let result = PreparedFileDescriptor::prepare_in(
             table.clone(),
             || {
@@ -1571,17 +1628,10 @@ mod tests {
 
     /// Runs `body` in a real task that owns a fresh private file table.
     fn run_with_file_table(name: &str, body: impl FnOnce() + Send + 'static) {
-        let reservation = PidReservation::reserve(&ROOT_PID_NS, PidReservationKind::ProcessLeader)
-            .expect("reserve PID for file-table test task");
-        let identity = reservation.identity();
-        let tid = identity.acquire_role::<Tid>().expect("acquire test TID");
-        let tgid = identity.acquire_role::<Tgid>().expect("acquire test TGID");
-        let process = new_test_process_data(identity.clone(), tgid);
         let mut scope = scope_local::Scope::new();
         *FD_TABLE.scope_mut(&mut scope) =
             Some(FileTableScope::try_new().expect("allocate fd table for test task"));
-        let thread = Thread::new(identity, tid, process, None, Default::default(), scope)
-            .expect("build file-table test thread");
+        let (reservation, thread) = new_test_user_thread(scope);
         let options = UserThreadOptions::new(name).expect("prepare file-table test task name");
         let task = prepare_user_thread(body, thread, options)
             .expect("prepare file-table test task")
@@ -1703,9 +1753,8 @@ mod tests {
 
             // A second installed owner: retiring one of two owners only gives
             // up that ownership, so the shared descriptor stays open.
-            let sharer = FileTableScope::install(
-                FD_TABLE.with(|scope| scope.as_ref().unwrap().share()),
-            );
+            let sharer =
+                FileTableScope::install(FD_TABLE.with(|scope| scope.as_ref().unwrap().share()));
             assert!(current_file_table_is_shared());
             retire_file_table_scope(sharer);
             assert!(!current_file_table_is_shared());
@@ -1725,9 +1774,8 @@ mod tests {
             // A private replacement duplicates the descriptors, but the old
             // installed owner still completes its lifecycle through the same
             // retirement entry.
-            let sharer = FileTableScope::install(
-                FD_TABLE.with(|scope| scope.as_ref().unwrap().share()),
-            );
+            let sharer =
+                FileTableScope::install(FD_TABLE.with(|scope| scope.as_ref().unwrap().share()));
             let prepared = prepare_private_file_table(None)
                 .unwrap()
                 .expect("a shared table must be copied");
@@ -1810,7 +1858,10 @@ mod tests {
                 .unwrap()
                 .expect("a shared table must prepare a private copy");
             let private = prepared.table();
-            assert_eq!(private.read().ids().collect::<Vec<_>>(), alloc::vec![0, 2, 1500]);
+            assert_eq!(
+                private.read().ids().collect::<Vec<_>>(),
+                alloc::vec![0, 2, 1500]
+            );
             close_installed_range(&private, 2, 2);
             let retired = replace_current_file_table(thread, prepared)
                 .expect("the shared owner must be replaced");
@@ -1847,12 +1898,7 @@ mod tests {
         run_with_file_table("prepared-fd-rollback", || {
             let shared_table = current_fd_table();
             let file = CloseCounter::new();
-            assert!(
-                shared_table
-                    .write()
-                    .add(descriptor(&file, false))
-                    .is_ok()
-            );
+            assert!(shared_table.write().add(descriptor(&file, false)).is_ok());
             let sibling_owner = FD_TABLE.with(|scope| scope.as_ref().unwrap().share());
 
             // A copy that is never published only rolls its references back.
@@ -1931,7 +1977,10 @@ mod tests {
             assert_eq!(table.read().count(), 2);
             let (_, kept) = table.read().proc_descriptor_snapshot(5).unwrap();
             assert!(Arc::ptr_eq(&kept.unwrap(), &identity));
-            assert!(Arc::ptr_eq(&table.read().get(5).unwrap().inner, &target_dyn));
+            assert!(Arc::ptr_eq(
+                &table.read().get(5).unwrap().inner,
+                &target_dyn
+            ));
 
             // Linux still reports EBADF if the source is invalid when the
             // locked operation interprets the failed growth result.
@@ -1940,7 +1989,10 @@ mod tests {
             let invalid_source = dup_at(&table, 99, 1600, true);
             assert_eq!(probe.attempts(), 1, "growth must actually report ENOMEM");
             drop(probe);
-            assert!(matches!(invalid_source, Err(StarryError::BadFileDescriptor)));
+            assert!(matches!(
+                invalid_source,
+                Err(StarryError::BadFileDescriptor)
+            ));
             assert_eq!(table.read().count(), 2);
             assert_eq!(table.read().capacity(), capacity);
             assert_eq!(
@@ -1988,7 +2040,12 @@ mod tests {
             // The grown table still reports an allocation failure for the next
             // growth boundary and keeps the target slot untouched.
             let grown_identity = Arc::new(());
-            assert!(table.write().install_proc_identity(1500, &grown_identity).is_some());
+            assert!(
+                table
+                    .write()
+                    .install_proc_identity(1500, &grown_identity)
+                    .is_some()
+            );
             let probe =
                 ax_std::os::arceos::task::thread::ThreadAllocationProbe::fail_at(0).unwrap();
             let growth_failure = dup_at(&table, 0, 4000, false);
@@ -2296,7 +2353,10 @@ mod tests {
                 let installed = shared_guard
                     .get(fd)
                     .unwrap_or_else(|| panic!("the sharer must keep fd {fd}"));
-                assert!(!installed.cloexec, "the sharer's fd {fd} must stay untouched");
+                assert!(
+                    !installed.cloexec,
+                    "the sharer's fd {fd} must stay untouched"
+                );
             }
             drop(shared_guard);
             assert_eq!(file.closes(), 0);

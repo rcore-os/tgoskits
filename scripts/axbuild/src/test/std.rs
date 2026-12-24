@@ -51,13 +51,26 @@ const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
         no_default_features: false,
         features: &["host-test", "rockchip-sdhci"],
     },
+    // Exercises the instance-DMA VirtIO block queue and its protocol tests.
+    PackageFeatureProfile {
+        name: "host-test+virtio-blk",
+        no_default_features: false,
+        features: &["host-test", "virtio-blk"],
+    },
+    // Exercises the VirtIO network consumer and its protocol
+    // tests.
+    PackageFeatureProfile {
+        name: "host-test+virtio-net",
+        no_default_features: false,
+        features: &["host-test", "virtio-net"],
+    },
 ];
 
-// Exercise the rdif implementation under its real feature profile.
+// Exercise the managed VirtIO GPU implementation under its real feature profile.
 const VIRTIO_GPU_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeatureProfile {
-    name: "rdif",
+    name: "render",
     no_default_features: false,
-    features: &["rdif"],
+    features: &["render"],
 }];
 
 const ACPICA_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeatureProfile {
@@ -429,8 +442,6 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "axfs-ng-vfs"
         | "scope-local"
         | "ax-sync"
-        | "ax-display"
-        | "ax-drm"
         | "ax-input"
         | "ax-ipi"
         | "ax-log"
@@ -441,7 +452,8 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "rdrive"
         | "ax-net"
         | "dma-api"
-        | "buddy-slab-allocator" => Some(HOST_TEST_FEATURE_PROFILES),
+        | "buddy-slab-allocator"
+        | "ax-graphics" => Some(HOST_TEST_FEATURE_PROFILES),
         "axvm" => Some(AXVM_FEATURE_PROFILES),
         "rsext4" => Some(RSEXT4_FEATURE_PROFILES),
         "ax-fs-ng" => Some(AX_FS_NG_FEATURE_PROFILES),
@@ -640,9 +652,9 @@ mod tests {
     #[test]
     fn profile_invocation_contains_only_real_feature_selection() {
         let profile = PackageFeatureProfile {
-            name: "rdif",
+            name: "render",
             no_default_features: true,
-            features: &["rdif"],
+            features: &["render"],
         };
 
         assert_eq!(
@@ -653,7 +665,7 @@ mod tests {
                 "alpha",
                 "--no-default-features",
                 "--features",
-                "rdif"
+                "render"
             ]
         );
     }

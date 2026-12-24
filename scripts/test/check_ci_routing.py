@@ -81,11 +81,12 @@ def main() -> int:
             "reusable-check-matrix container credentials must omit password for public GHCR images"
         )
 
-    # 4. benchmarks.yml updates job depends on every performance producer
+    # 4. benchmarks.yml updates job depends on every performance producer.
     updates_job = mapping_block(benchmarks_text, "benchmark-updates", 2)
     updates_needs = set(list_items_in_order(updates_job, "needs", 4))
     for required_producer in (
         "plan",
+        "arceos_performance",
         "axvisor_performance",
         "starry_performance",
         "starry_board_performance",

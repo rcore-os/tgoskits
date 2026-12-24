@@ -12,7 +12,7 @@ kernel_load_addr = 0x4000_0000
 dtb_load_addr = 0x4700_0000
 dtb_path = "${workspace}/target/axbuild/images/qemu-aarch64/ivshmem-mix/zephyr/zephyr-runtime.dtb"
 memory_regions = [
-  [0x4000_0000, 0x0800_0000, 0x7, 0],
+  { gpa = 0x4000_0000, size = 0x0800_0000 },
 ]
 
 [devices]

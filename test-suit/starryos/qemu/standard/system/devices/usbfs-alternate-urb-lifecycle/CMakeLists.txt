@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(usbfs-alternate-urb-lifecycle C)
-include(${CMAKE_CURRENT_LIST_DIR}/../../../../../common/cmake/starry_arch_filter.cmake)
+include("${AXBUILD_HOST_ASSETS}/cmake/starry_arch_filter.cmake")
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -23,7 +23,7 @@ else()
     )
 endif()
 
-target_include_directories(usbfs-alternate-urb-lifecycle PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../../../../common/include")
+target_include_directories(usbfs-alternate-urb-lifecycle PRIVATE "${AXBUILD_HOST_ASSETS}/include")
 target_compile_options(usbfs-alternate-urb-lifecycle PRIVATE -Wall -Wextra -Werror)
 if(CMAKE_C_COMPILER_TARGET MATCHES "riscv64")
     target_compile_options(usbfs-alternate-urb-lifecycle PRIVATE -march=rv64gc -mabi=lp64d)
