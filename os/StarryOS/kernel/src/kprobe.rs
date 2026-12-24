@@ -49,7 +49,8 @@ use kprobe::{
 
 use crate::{
     StarryError, StarryResult,
-    sync::{Mutex, RawSpinLock, RawSpinLockIrqSaveBackend},
+    compat::probe_locks::KprobeLock,
+    sync::{Mutex, RawSpinLock},
     task::PidIdentity,
 };
 
@@ -131,14 +132,10 @@ pub struct KernelKprobeOps;
 impl KprobeAuxiliaryOps for KernelKprobeOps {
     fn copy_memory(src: *const u8, dst: *mut u8, len: usize, user_pid: Option<i32>) {
         if let Some(pid) = user_pid {
-            // Uprobe arm/disarm reads the target process' original text bytes
-            // while the per-process kprobe manager spin-lock is held (IRQs
-            // disabled), so the faultable user-access path (`vm_read_slice`,
-            // which asserts IRQs enabled) cannot be used. Read through the
-            // *kernel* direct-map alias of the target page's physical frame
-            // instead — the same aliasing `set_writeable_for_address` uses to
-            // write. The text page is already resident (the loader executes the
-            // probed function before arming).
+            // Arm/disarm serializes probe-point edits with the task-side
+            // mutex. The IRQ-save manager lock is only held for table updates.
+            // Read resident text via the direct-map alias of the target page
+            // while the address space is stable, just as for the text write.
             let task = uprobe_target_task(pid);
             let Ok(aspace) = task.as_thread().proc_data.pin_aspace() else {
                 warn!("kprobe copy_memory: target address space is retiring");
@@ -301,21 +298,21 @@ impl KprobeAuxiliaryOps for KernelKprobeOps {
 /// Manager for the kernel's global kprobes.
 ///
 /// The `kprobe` crate parameterizes `ProbeManager`, `Kprobe` and `Kretprobe` on
-/// a raw-mutex backend. Starry uses [`RawSpinLockIrqSaveBackend`], which
+/// a raw-mutex backend. Starry uses [`KprobeLock`], which
 /// disables kernel preemption and local IRQs across the critical section (the
 /// same `PreemptIrqSaveGuard` semantics as the rest of the kernel's spin
 /// locks). This matters because the lock is taken on trap / kprobe-callback
 /// paths: a plain atomic spin lock that left preemption and IRQs enabled could
 /// be re-entered on the same CPU and would then deadlock spinning on a lock it
 /// already holds.
-pub(crate) type KprobeManager = kprobe::ProbeManager<RawSpinLockIrqSaveBackend, KernelKprobeOps>;
+pub(crate) type KprobeManager = kprobe::ProbeManager<KprobeLock, KernelKprobeOps>;
 pub(crate) type KprobePointList = ProbePointList<KernelKprobeOps>;
 
 /// Concrete `kprobe::Kprobe` parameterized on the kernel's `RawMutex` and
 /// auxiliary ops, named to match what the perf module expects.
-pub type KernelKprobe = kprobe::Kprobe<RawSpinLockIrqSaveBackend, KernelKprobeOps>;
+pub type KernelKprobe = kprobe::Kprobe<KprobeLock, KernelKprobeOps>;
 /// Concrete `kprobe::Kretprobe`.
-pub type KernelKretprobe = kprobe::Kretprobe<RawSpinLockIrqSaveBackend, KernelKprobeOps>;
+pub type KernelKretprobe = kprobe::Kretprobe<KprobeLock, KernelKprobeOps>;
 /// The `KprobeAuxiliaryOps` impl, aliased under the name the perf module uses.
 pub type KprobeAuxiliary = KernelKprobeOps;
 
@@ -389,8 +386,7 @@ fn wait_for_trap_handlers() {
 #[inline(never)]
 fn wait_for_trap_handler_exit(count: &TrapHandlerCount) {
     let exits = count.exits.load(Ordering::Acquire);
-    while count.depth.load(Ordering::Acquire) != 0 && count.exits.load(Ordering::Acquire) == exits
-    {
+    while count.depth.load(Ordering::Acquire) != 0 && count.exits.load(Ordering::Acquire) == exits {
         crate::task::yield_now();
     }
 }
@@ -431,9 +427,7 @@ where
 /// that cannot host a breakpoint is one they chose, not a capability this
 /// kernel lacks.
 #[inline(never)]
-pub fn register_kprobe(
-    builder: ProbeBuilder<KernelKprobeOps>,
-) -> StarryResult<Arc<KernelKprobe>> {
+pub fn register_kprobe(builder: ProbeBuilder<KernelKprobeOps>) -> StarryResult<Arc<KernelKprobe>> {
     with_manager_and_list(|mgr, list| {
         kprobe_crate_register_kprobe(mgr, list, builder).map_err(|error| {
             warn!("kprobe registration rejected: {error:?}");
@@ -460,7 +454,7 @@ pub fn unregister_kprobe(kprobe: Arc<KernelKprobe>) {
 /// [`register_kprobe`].
 #[inline(never)]
 pub fn register_kretprobe(
-    builder: KretprobeBuilder<RawSpinLockIrqSaveBackend>,
+    builder: KretprobeBuilder<KprobeLock>,
 ) -> StarryResult<Arc<KernelKretprobe>> {
     INSTANCE.get_or_init(|| RawSpinLock::new(Vec::with_capacity(KERNEL_KRETPROBE_STACK_CAPACITY)));
     with_manager_and_list(|mgr, list| {
@@ -717,7 +711,8 @@ pub(crate) fn ptregs_write_back(pt: &kprobe::PtRegs, tf: &mut UserRegisters) {
 pub fn handle_breakpoint(tf: &mut KernelTrapFrame<'_>) -> bool {
     let mut updated = tf.snapshot();
     let mut pt_regs = trapframe_to_ptregs(&updated);
-    let handled = with_trap_handler(|manager| kprobe::kprobe_handler_from_break(manager, &mut pt_regs));
+    let handled =
+        with_trap_handler(|manager| kprobe::kprobe_handler_from_break(manager, &mut pt_regs));
     if handled.is_some() {
         ptregs_write_back(&pt_regs, &mut updated);
         tf.apply_registers(&updated);

@@ -498,9 +498,9 @@ mod tests {
 
         use core::sync::atomic::AtomicPtr;
 
-        use spin::Once;
+        use ax_lazyinit::OnceLock;
 
-        static CALLBACK: Once<unsafe fn(*mut WorkItem)> = Once::new();
+        static CALLBACK: OnceLock<unsafe fn(*mut WorkItem)> = OnceLock::new();
         static NEXT: AtomicPtr<DmaFence> = AtomicPtr::new(ptr::null_mut());
         static RUNS: AtomicUsize = AtomicUsize::new(0);
 
