@@ -1,6 +1,6 @@
 //! Kernel integration for the reusable cgroup domain model.
 
-use alloc::{string::String, sync::Arc};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 
 use ax_cgroup::{CgroupChildKind, CgroupError, CgroupForkGuard, CgroupNode, ProcessId};
@@ -21,6 +21,38 @@ const INTERFACE_FILES: [&str; 7] = [
     "pids.peak",
     "pids.events",
 ];
+
+/// Retains the final cgroup and its path without pinning removable directories.
+#[derive(Clone)]
+pub(crate) struct MembershipSnapshot {
+    lineage: Arc<[Arc<CgroupNode>]>,
+}
+
+impl MembershipSnapshot {
+    pub(crate) fn new(node: Arc<CgroupNode>) -> Self {
+        let mut lineage = Vec::new();
+        let mut next = Some(node);
+        while let Some(node) = next {
+            next = node.parent();
+            lineage.push(node);
+        }
+        Self {
+            lineage: lineage.into(),
+        }
+    }
+
+    pub(crate) fn proc_line(&self, root: &Arc<CgroupNode>) -> String {
+        let group = &self.lineage[0];
+        let path = relative_path(root, group);
+        let removed = self.lineage.get(1).is_some_and(|parent| {
+            !parent
+                .lookup_child(group.name())
+                .is_ok_and(|entry| Arc::ptr_eq(&entry, group))
+        });
+        let suffix = if removed { " (deleted)" } else { "" };
+        alloc::format!("0::{path}{suffix}\n")
+    }
+}
 
 fn process_id(identity: &PidIdentity) -> ProcessId {
     ProcessId::new(identity.id().get()).expect("PID identity generation must be non-zero")
@@ -47,10 +79,28 @@ pub fn begin_task(
 
 /// Reserve a process task directly in an explicit target cgroup.
 pub fn begin_process_at(
+    current: &UserTaskRef,
     target: Arc<CgroupNode>,
     child: &Arc<PidIdentity>,
-) -> Result<CgroupForkGuard, CgroupError> {
-    ax_cgroup::begin_process_at(target, process_id(child))
+) -> crate::StarryResult<CgroupForkGuard> {
+    let thread = current.as_thread();
+    let cred = thread.cred();
+    let scope = crate::pseudofs::cgroup::clone_scope(current);
+    Ok(thread.proc_data.begin_cgroup_process_at(
+        process_id(child),
+        target,
+        scope.as_deref(),
+        |node| may_write_procs(&cred, node),
+    )?)
+}
+
+fn may_write_procs(cred: &Cred, node: &CgroupNode) -> bool {
+    let permissions = node.procs_permissions();
+    cred.can_write_regular(
+        permissions.uid,
+        permissions.gid,
+        NodePermission::from_bits_truncate(permissions.mode),
+    )
 }
 
 /// Rename one exact task generation after execve de-threading.
@@ -127,12 +177,7 @@ pub(crate) fn write_procs(
         .live_data()
         .ok_or(StarryError::NoSuchProcess)?
         .migrate_cgroup(node, scopes, |ancestor| {
-            let permissions = ancestor.procs_permissions();
-            opener_cred.can_write_regular(
-                permissions.uid,
-                permissions.gid,
-                NodePermission::from_bits_truncate(permissions.mode),
-            )
+            may_write_procs(opener_cred, ancestor)
         })
         .map_err(StarryError::from)
 }

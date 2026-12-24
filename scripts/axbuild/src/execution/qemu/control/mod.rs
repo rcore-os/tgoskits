@@ -5,6 +5,11 @@ use std::{
 };
 
 use anyhow::bail;
+
+mod commands;
+#[cfg(unix)]
+pub(crate) use commands::begin_quit;
+pub(crate) use commands::{QmpCommand, execute_commands};
 const QMP_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const QMP_CONNECT_RETRIES: usize = 10;
 const QMP_EXIT_WAIT: Duration = Duration::from_secs(4);
@@ -35,66 +40,18 @@ const QMP_QUIT_RETRIES: usize = 4;
 #[cfg(unix)]
 pub(crate) fn request_qmp_quit(socket: &Path) -> anyhow::Result<()> {
     use std::{
-        io::{ErrorKind, Read, Write},
+        io::{ErrorKind, Read},
         os::unix::net::UnixStream,
     };
 
-    /// Connect with retries, reporting the last error if QEMU never bound the
-    /// socket.
-    fn connect_with_retries(socket: &Path) -> anyhow::Result<UnixStream> {
-        let mut last_err = None;
-        for _ in 0..QMP_CONNECT_RETRIES {
-            match UnixStream::connect(socket) {
-                Ok(stream) => return Ok(stream),
-                Err(err) => {
-                    last_err = Some(err);
-                    thread::sleep(QMP_CONNECT_RETRY_INTERVAL);
-                }
-            }
-        }
-        bail!(
-            "failed to connect QMP socket {}: {}",
-            socket.display(),
-            last_err.as_ref().expect("at least one connect attempted")
-        )
-    }
-
-    /// Do the QMP handshake (greeting, capabilities) and write `quit`, leaving
-    /// the connection open.
-    fn qmp_handshake_quit(stream: &mut UnixStream) -> std::io::Result<()> {
-        stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .ok();
-        stream
-            .set_write_timeout(Some(Duration::from_millis(200)))
-            .ok();
-        let mut buf = [0_u8; 512];
-        let _ = stream.read(&mut buf); // QMP greeting
-        stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\r\n")?;
-        buf.fill(0);
-        let _ = stream.read(&mut buf); // capabilities response
-        stream.write_all(b"{\"execute\":\"quit\"}\r\n")?;
-        stream.flush()
-    }
-
-    /// Whether the socket path still accepts connections. A refused or missing
-    /// socket means QEMU closed its listener (exiting or exited).
-    fn socket_connectable(socket: &Path) -> bool {
-        UnixStream::connect(socket).is_ok()
-    }
-
     for _ in 0..QMP_QUIT_RETRIES {
-        let mut stream = connect_with_retries(socket)?;
-        if let Err(err) = qmp_handshake_quit(&mut stream) {
-            // A failed handshake usually means QEMU was already closing its
-            // listener (it began exiting from an earlier `quit`), so the run
-            // can end. Surface the error only when QEMU is demonstrably still
-            // listening.
-            if socket_connectable(socket) {
-                bail!("failed to send QMP quit: {err}");
-            }
-            return Ok(());
-        }
+        let stream = connect_with_retries(socket)?;
+        let mut stream = match begin_quit(stream) {
+            Ok(stream) => stream,
+            // An earlier quit may have closed the listener during negotiation.
+            Err(_) if UnixStream::connect(socket).is_err() => return Ok(()),
+            Err(error) => return Err(error.context("failed to send QMP quit")),
+        };
 
         // Keep the connection open and wait for QEMU to exit. EOF on the held
         // stream, or the listener refusing connects, means QEMU is shutting
@@ -110,7 +67,7 @@ pub(crate) fn request_qmp_quit(socket: &Path) -> anyhow::Result<()> {
             match stream.read(&mut buf) {
                 Ok(0) => return Ok(()), // EOF: QEMU closed the connection
                 Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    if !socket_connectable(socket) {
+                    if UnixStream::connect(socket).is_err() {
                         return Ok(()); // listener gone: QEMU exiting/exited
                     }
                 }
@@ -123,7 +80,70 @@ pub(crate) fn request_qmp_quit(socket: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+/// Connect with retries, reporting the last error if QEMU never bound the
+/// socket.
+fn connect_with_retries(socket: &Path) -> anyhow::Result<std::os::unix::net::UnixStream> {
+    use std::os::unix::net::UnixStream;
+    let mut last_err = None;
+    for _ in 0..QMP_CONNECT_RETRIES {
+        match UnixStream::connect(socket) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => {
+                last_err = Some(err);
+                thread::sleep(QMP_CONNECT_RETRY_INTERVAL);
+            }
+        }
+    }
+    bail!(
+        "failed to connect QMP socket {}: {}",
+        socket.display(),
+        last_err.as_ref().expect("at least one connect attempted")
+    )
+}
+
 #[cfg(not(unix))]
 pub(crate) fn request_qmp_quit(_socket: &Path) -> anyhow::Result<()> {
     bail!("QMP unix sockets are not supported on this host")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
+    };
+
+    use super::*;
+
+    #[test]
+    fn shutdown_stops_if_capabilities_are_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("qmp.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        thread::scope(|scope| {
+            let client = scope.spawn(|| request_qmp_quit(&socket));
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut peer = BufReader::new(stream);
+            peer.get_mut().write_all(b"{\"QMP\":{}}\n").unwrap();
+            let mut request = String::new();
+            peer.read_line(&mut request).unwrap();
+            let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(request["execute"], "qmp_capabilities");
+            writeln!(
+                peer.get_mut(),
+                r#"{{"error":{{"desc":"rejected"}},"id":{}}}"#,
+                request["id"]
+            )
+            .unwrap();
+            let mut next = String::new();
+            peer.read_line(&mut next).unwrap();
+            drop(peer);
+            assert!(next.is_empty(), "unexpected command {next}");
+            assert!(format!("{:#}", client.join().unwrap().unwrap_err()).contains("rejected"));
+        });
+    }
 }

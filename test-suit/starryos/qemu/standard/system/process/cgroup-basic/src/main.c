@@ -491,6 +491,170 @@ static int write_control(const char *procs, const char *value)
     return n == (ssize_t)len ? 0 : -1;
 }
 
+/* Observe the final path both before and after removing its ancestry.
+ * WNOWAIT keeps the procfs entry live without relying on a time delay. */
+static void test_zombie_membership(const char *name)
+{
+    if (expect_mkdir_ok(GROUP("/zombie"), "create zombie parent") != 0)
+        return;
+    if (expect_mkdir_ok(GROUP("/zombie/subgroup"), "create final cgroup") != 0) {
+        remove_owned_group(GROUP("/zombie"));
+        return;
+    }
+
+    pid_t child = fork();
+    if (child == 0)
+        _exit(write_control(GROUP("/zombie/subgroup/cgroup.procs"), "0") == 0 ? 0 : 1);
+
+    siginfo_t info = {0};
+    int exited = child > 0 && waitid(P_PID, child, &info, WEXITED | WNOWAIT) == 0 &&
+                 info.si_pid == child && info.si_code == CLD_EXITED && info.si_status == 0;
+    CHECK(exited, "wait for cgroup member to exit without reaping");
+    char path[64], expected[512], actual[512];
+    snprintf(path, sizeof(path), "/proc/%d/cgroup", child);
+    if (exited) {
+        snprintf(expected, sizeof(expected), "0::/%s/zombie/subgroup\n", name);
+        CHECK(read_text_file(path, actual, sizeof(actual)) > 0 && !strcmp(expected, actual),
+              "procfs retains the final cgroup of an unreaped child");
+        expect_empty_file(GROUP("/zombie/subgroup/cgroup.procs"), "exited member left the group");
+    }
+    remove_owned_group(GROUP("/zombie/subgroup"));
+    remove_owned_group(GROUP("/zombie"));
+    if (exited) {
+        snprintf(expected, sizeof(expected), "0::/%s/zombie/subgroup (deleted)\n", name);
+        CHECK(read_text_file(path, actual, sizeof(actual)) > 0 && !strcmp(expected, actual),
+              "removed cgroup ancestry remains visible until the zombie is reaped");
+    }
+    if (child > 0) {
+        CHECK_CLEANUP(waitpid(child, NULL, 0) == child, "reap cgroup member");
+        CHECK(access(path, F_OK) == -1 && errno == ENOENT, "reaping retires the procfs entry");
+    }
+}
+
+static void test_delegation(void)
+{
+    const char *group = "delegated";
+    const char *procs = "delegated/cgroup.procs";
+    const char *child = "delegated/child";
+    const char *child_procs = "delegated/child/cgroup.procs";
+    const char *sibling_procs = "delegated-sibling/cgroup.procs";
+    const char *blocked = "delegated/blocked-target";
+    const uid_t uid = 120;
+    const gid_t gid = 127;
+    struct stat attributes = {0};
+
+    /* The runner owns a mode-0700 workspace. Enter the subtree before
+     * changing credentials so this probes cgroup permissions alone. */
+    int cwd = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (cwd < 0 || chdir(owned_group) != 0) {
+        CHECK(0, "enter owned subtree for delegation");
+        if (cwd >= 0)
+            close(cwd);
+        return;
+    }
+    if (expect_mkdir_ok(group, "create delegated group") != 0)
+        goto restore;
+    if (expect_mkdir_ok("delegated-sibling", "create sibling") != 0)
+        goto remove_group;
+    if (expect_mkdir_ok(blocked, "create blocked target") != 0)
+        goto remove_sibling;
+    CHECK(chown(group, uid, gid) == 0 && chown(procs, uid, gid) == 0 &&
+              chown(sibling_procs, uid, gid) == 0,
+          "delegate ownership of the cgroup and its processes file");
+    CHECK(stat(group, &attributes) == 0 && attributes.st_uid == uid && attributes.st_gid == gid,
+          "delegated cgroup ownership persists across a fresh lookup");
+    CHECK(stat(procs, &attributes) == 0 && attributes.st_uid == uid && attributes.st_gid == gid,
+          "delegated control-file ownership persists across a fresh lookup");
+
+    CHECK(chmod(group, 0751) == 0 && stat(group, &attributes) == 0 &&
+              (attributes.st_mode & 0777) == 0751,
+          "cgroup directory chmod persists across a fresh lookup");
+    int procs_mode_fd = open(procs, O_WRONLY);
+    CHECK(procs_mode_fd >= 0 && fchmod(procs_mode_fd, 0600) == 0 &&
+              stat(procs, &attributes) == 0 && (attributes.st_mode & 0777) == 0600,
+          "control file fchmod persists across a fresh lookup");
+    if (procs_mode_fd >= 0)
+        close(procs_mode_fd);
+    int opened_as_root = open(sibling_procs, O_WRONLY);
+    CHECK(opened_as_root >= 0, "open the migration descriptor before changing credentials");
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (write_control(procs, "0") != 0 || setgid(gid) != 0 || setuid(uid) != 0)
+            _exit(1);
+        if (mkdir(child, 0750) != 0 || stat(child, &attributes) != 0 ||
+            attributes.st_uid != uid || attributes.st_gid != gid ||
+            (attributes.st_mode & 0777) != 0750)
+            _exit(2);
+        if (write_control(child_procs, "0") != 0)
+            _exit(3);
+        if (write_control(sibling_procs, "0") != -1 || errno != EACCES)
+            _exit(4);
+        const struct {
+            const char *path;
+            const char *procs;
+        } clone_targets[] = {
+            {group, procs},
+            {"delegated-sibling", NULL},
+            {blocked, NULL},
+        };
+        for (size_t i = 0; i < sizeof(clone_targets) / sizeof(clone_targets[0]); i++) {
+            int target = open(clone_targets[i].path, O_RDONLY | O_DIRECTORY);
+            if (target < 0)
+                _exit(5 + (int)i * 10);
+            struct clone_args args = {
+                .flags = CLONE_INTO_CGROUP,
+                .exit_signal = SIGCHLD,
+                .cgroup = (unsigned long long)target,
+            };
+            pid_t child_pid = (pid_t)syscall(SYS_clone3, &args, sizeof(args));
+            if (child_pid == 0) {
+                if (clone_targets[i].procs == NULL)
+                    _exit(99);
+                char buf[128];
+                ssize_t nread = read_text_file(clone_targets[i].procs, buf, sizeof(buf));
+                _exit(nread >= 0 && buffer_contains_pid(buf, getpid()) ? 0 : 98);
+            }
+            int clone_errno = errno;
+            close(target);
+            int clone_status = 0;
+            if (clone_targets[i].procs != NULL) {
+                int waited = child_pid > 0 ? waitpid(child_pid, &clone_status, 0) : -1;
+                if (child_pid <= 0 || waited != child_pid || !WIFEXITED(clone_status) ||
+                    WEXITSTATUS(clone_status) != 0)
+                    _exit(12);
+            } else {
+                if (child_pid != -1 || clone_errno != EACCES)
+                    _exit(6 + ((int)i - 1) * 10);
+                if (waitpid(-1, &clone_status, WNOHANG) != -1 || errno != ECHILD)
+                    _exit(7 + ((int)i - 1) * 10);
+            }
+        }
+        if (opened_as_root < 0 || write(opened_as_root, "0", 1) != 1)
+            _exit(8);
+        close(opened_as_root);
+        _exit(0);
+    }
+    int status = 0;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "delegation checks fresh opens and clone3 while inherited migration uses opener credentials");
+    if (WIFEXITED(status) && WEXITSTATUS(status) != 0)
+        printf("  OBSERVE | delegation child exit=%d\n", WEXITSTATUS(status));
+    if (opened_as_root >= 0)
+        close(opened_as_root);
+
+    CHECK_CLEANUP(rmdir(child) == 0 || errno == ENOENT, "remove delegated child");
+    remove_owned_group(blocked);
+remove_sibling:
+    remove_owned_group("delegated-sibling");
+remove_group:
+    remove_owned_group(group);
+restore:
+    CHECK_CLEANUP(fchdir(cwd) == 0, "restore cwd after delegation");
+    CHECK_CLEANUP(close(cwd) == 0, "close original cwd");
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -627,8 +791,8 @@ int main(void)
     b = expect_mkdir_ok(GROUP("/a/b"), "mkdir nested child cgroup succeeds") == 0;
     if (!b)
         goto restore_membership;
-    expect_rmdir_errno(GROUP("/a"), ENOTEMPTY,
-                       "rmdir cgroup with child fails with ENOTEMPTY");
+    expect_rmdir_errno(GROUP("/a"), EBUSY,
+                       "rmdir cgroup with child fails with EBUSY");
     expect_path_exists(GROUP("/a"), "parent cgroup remains after failed rmdir");
     expect_path_exists(GROUP("/a/b"), "child cgroup remains after failed parent rmdir");
     if (remove_owned_group(GROUP("/a/b")) != 0)
@@ -644,6 +808,8 @@ int main(void)
     CHECK_CLEANUP(access(GROUP("/a"), F_OK) == -1 && errno == ENOENT,
                   "read back that the removed child cgroup is missing");
 
+    test_zombie_membership(name);
+    test_delegation();
     into = expect_mkdir_ok(GROUP("/into"), "mkdir clone3 target cgroup succeeds") == 0;
     if (!into)
         goto restore_membership;

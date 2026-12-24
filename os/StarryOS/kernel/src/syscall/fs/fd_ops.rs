@@ -39,7 +39,9 @@ fn flags_to_options(flags: c_int, mode: __kernel_mode_t, (uid, gid): (u32, u32))
         options.append(true);
     }
     if flags & O_TRUNC != 0 {
-        options.truncate(true);
+        options
+            .truncate(true)
+            .truncate_with(Memfd::truncate_on_open);
     }
     if flags & O_CREAT != 0 {
         options.create(true);
@@ -127,7 +129,11 @@ fn add_to_fd(
                 }
                 Arc::new(File::new_device(file, flags, device)?)
             } else {
-                Arc::new(File::new(bind_opened_control(current, file, cred), flags)?)
+                let file = Arc::new(File::new(bind_opened_control(current, file, cred), flags)?);
+                match Memfd::from_open_file(file.clone()) {
+                    Some(memfd) => memfd,
+                    None => file,
+                }
             }
         }
         OpenResult::Dir(dir) => Arc::new(Directory::from_admitted(dir, flags)?),
@@ -282,11 +288,7 @@ fn open_namespace(ns: Arc<NsFd>, flags: u32) -> StarryResult<i32> {
     add_file_like(ns, flags & O_CLOEXEC != 0)
 }
 
-fn check_proc_pipe_reopen_permissions(
-    cred: &Cred,
-    stat: &Kstat,
-    flags: u32,
-) -> StarryResult<()> {
+fn check_proc_pipe_reopen_permissions(cred: &Cred, stat: &Kstat, flags: u32) -> StarryResult<()> {
     use axfs_ng_vfs::NodePermission as Perm;
 
     let mut required = match flags & O_ACCMODE {

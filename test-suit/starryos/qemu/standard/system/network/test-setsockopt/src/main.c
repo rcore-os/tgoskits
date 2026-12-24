@@ -283,9 +283,15 @@ static void test_icmp_broadcast(int type)
     close(fd);
 }
 
+int test_socket_names(void);
+
+int test_tcp_ipv4_ttl(void);
+
 int main(void)
 {
     TEST_START("setsockopt");
+    CHECK_RET(test_tcp_ipv4_ttl(), 0, "tcp ttl");
+    CHECK_RET(test_socket_names(), 0, "socket names");
 
     /* ================================================================
      * 1. SO_REUSEADDR — set then verify via getsockopt
