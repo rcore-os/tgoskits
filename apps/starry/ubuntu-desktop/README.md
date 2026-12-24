@@ -14,11 +14,18 @@
 
 使用已完成用户和桌面配置的 Ubuntu ext4 系统盘。当前验收资产是 Ubuntu 24.04.5 LTS、GPT 第二分区为 ext4，预装桌面和媒体依赖并配置了 DNS。启动配置通过 `RootSelector` 的 `/dev/nvme0n1p2` 选择该分区；使用其他分区布局时，应按实际布局修改 `cmdline` 的 `root=`。原始、无分区的 ext4 镜像对应 `/dev/nvme0n1`。
 
-ISO 可用于事先安装发行版、准备系统盘；Starry 的本入口读取准备好的文件系统盘。镜像、测试账号密码和 Firefox 二进制均由运行者保存在仓库外。
+已有符合上述布局的系统盘可直接进入第 2 节。从零安装时可以使用以下流程，安装和更新操作都在准备阶段完成。
+
+1. 从 [Ubuntu 24.04 发布目录](https://releases.ubuntu.com/24.04/) 下载 Desktop amd64 ISO，按同目录的 SHA256SUMS 校验。为安装虚拟机创建一个新的空白 raw 盘，例如在不存在同名文件的目录运行 `qemu-img create -f raw ubuntu-desktop.raw 40G`。40 GiB 是为桌面、浏览器和更新预留的示例容量。实测使用已有的 30 GiB 盘。
+2. 在支持 UEFI 的 x86_64 虚拟机中只连接这个空白盘和 ISO。用 Ubuntu 安装器手动创建 GPT，第一分区为 1 GiB FAT32 EFI 系统分区，挂载到 `/boot/efi`，其余容量作为第二分区，格式化为 ext4 并挂载到 `/`。使用普通桌面安装，保留 GDM 和 Wayland，创建带密码的测试账号，关闭自动登录和磁盘加密。
+3. 卸载 ISO，用 Ubuntu 自带内核启动一次。确认 `lsblk -f` 所示的根分区位置、账号登录和锁屏恢复正常。网卡采用 DHCP 和自动 DNS，用 `getent hosts www.mozilla.org` 检查解析。如果使用在线媒体，在此阶段准备相应媒体依赖。
+4. 从 [Mozilla](https://www.mozilla.org/firefox/all/) 取得 Linux x86_64 发行包，解压到测试用户可读写的目录，运行 `"$FIREFOX_DIR/firefox" --version` 确认路径。完整关机后再把 raw 盘交给 StarryOS，避免两个虚拟机同时写盘。
+
+镜像、测试账号密码和 Firefox 二进制均由运行者保存在仓库外。本应用需要外部磁盘、KVM 和人工交互，已从 `starry app qemu --all` 排除。
 
 ## 2. 启动与验收
 
-`build-x86_64-unknown-none.toml` 开启 UEFI、NVMe、VirtIO 网络、图形和输入。显式传入 `--rootfs-write-policy discard`，避免交互测试更改保留到原始系统盘。
+`build-x86_64-unknown-none.toml` 开启 UEFI、NVMe、VirtIO 网络、图形和输入。启动工具会追加一个含 StarryOS 的 EFI 系统分区，QEMU 将它连接为 `ide0-hd0`。`ide-hd.bootindex=0` 让固件优先加载该分区，随后由 StarryOS 挂载 NVMe 上的 Ubuntu 根分区。显式传入 `--rootfs-write-policy discard`，避免交互测试更改保留到原始系统盘。
 
 当前 VirtIO 驱动尚未实现硬件光标队列。此软件图形配置通过 `systemd.setenv=MUTTER_DEBUG_DISABLE_HW_CURSORS=1` 选择 Mutter 46.2 已有的软件光标路径，使图像提交不依赖硬件光标操作；内核仍保留不支持该操作时的错误返回。该变量需要在 greeter 和用户 GNOME Shell 启动前传入，运行时应核对实际环境。它是 Mutter 的版本相关选项，更换发行版或 Mutter 版本后需要重新验证，源码依据为 [Mutter 46.2](https://github.com/GNOME/mutter/blob/46.2/src/backends/native/meta-cursor-renderer-native.c#L1266)。
 
@@ -41,7 +48,7 @@ cargo xtask starry qemu --arch x86_64 \
 
 通过 GDM 正常登录，确认 `loginctl` 的图形会话类型是 `wayland`；首次欢迎页可以正常关闭，再打开终端执行 `echo OK`，同时检查输出和新的命令提示符。Firefox 使用 Mozilla 官方原始发行文件，按其解压位置设置 `FIREFOX_DIR`，通过 `MOZ_ENABLE_WAYLAND=1 "$FIREFOX_DIR/firefox"` 启动。
 
-访问 Bilibili 后，需要实际开始播放并观察画面变化。播放证据记录 `requestVideoFrameCallback`、媒体时间和 `getVideoPlaybackQuality()` 的原始值；`totalVideoFrames` 包含丢弃帧，不能当作成功解码或显示的帧数。等待以页面、画面、服务状态或进程退出为条件；测试预算是故障截止时间，不作为固定启动延时。
+播放带时间码的本地静音 WebM 测试视频，观察图案与时间码是否同步变化。可用 QEMU 用户网络从客户机访问宿主回环 HTTP 服务，例如 `http://10.0.2.2:18736/`。首次启动需先完成欢迎页，确认播放器可见后再采样。Bilibili 等在线站点需单独验证。播放证据记录 `requestVideoFrameCallback`、媒体时间和 `getVideoPlaybackQuality()` 的原始值；`totalVideoFrames` 包含丢弃帧，不能当作成功解码或显示的帧数。等待以页面、画面、服务状态或进程退出为条件；测试预算是故障截止时间，不作为固定启动延时。
 
 ### 2.3 锁屏与恢复
 
