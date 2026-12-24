@@ -8,7 +8,6 @@
 
 use std::sync::Arc;
 
-use ax_memory_addr::VirtAddr;
 use axvm_types::{VmBackendError as BackendError, VmBackendResult as BackendResult, *};
 use rustsbi::SbiRet;
 
@@ -18,7 +17,6 @@ use crate::{
     AxVM, AxVmResult, StopReason,
     architecture::ops::CpuOn,
     engine::{VcpuAction, WaitReason},
-    host::*,
     irq::model::{PendingVcpuInterrupt, VcpuLocalInterrupts, VcpuLocalTimer},
     runtime::{
         QueuedVcpuInterrupt,
@@ -30,6 +28,7 @@ use crate::{
 
 mod capabilities;
 mod console;
+pub(crate) use console::ConsoleBuffers;
 pub(crate) mod fdt;
 mod hsm;
 mod ipi;
@@ -456,7 +455,9 @@ impl ArchOps for Riscv64Arch {
             RiscvExit::CpuOff => Ok(VcpuAction::Control(GuestRequest::CpuOff {
                 abi: HyperCallAbi::native(),
             })),
-            RiscvExit::SbiCall(call) => Ok(VcpuAction::Reenter(console::handle(call, services))),
+            RiscvExit::SbiCall(call) => Ok(VcpuAction::Reenter(console::handle(
+                call, vcpu_id, services,
+            ))),
             RiscvExit::RemoteFence(_) => Err(AxVmError::invalid_state(
                 "handle RISC-V exit",
                 "remote fence was not completed by the vCPU owner",
@@ -581,20 +582,8 @@ fn vplic_runtime(vm: &AxVM) -> AxVmResult<Arc<irq::RiscvPlicRuntime>> {
         .map_err(Into::into)
 }
 
-struct AxvmRiscvHostOps;
-
-impl RiscvHostOps for AxvmRiscvHostOps {
-    fn virt_to_phys(vaddr: RiscvHostVirtAddr) -> RiscvHostPhysAddr {
-        RiscvHostPhysAddr::from_usize(
-            default_host()
-                .virt_to_phys(VirtAddr::from(vaddr.as_usize()))
-                .as_usize(),
-        )
-    }
-}
-
 pub(crate) struct AxvmRiscvVcpu {
-    backend: RiscvVcpu<AxvmRiscvHostOps>,
+    backend: RiscvVcpu,
 }
 
 impl AxvmRiscvVcpu {

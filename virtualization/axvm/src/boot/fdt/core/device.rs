@@ -30,7 +30,11 @@ pub(crate) fn selector_includes_path(selector: &str, node_path: &str) -> bool {
 }
 
 /// Returns assigned device paths and their descriptive firmware dependencies.
-pub fn find_all_passthrough_devices(vm_cfg: &AxVMConfig, fdt: &Fdt) -> AxVmResult<Vec<String>> {
+pub fn find_all_passthrough_devices(
+    vm_cfg: &AxVMConfig,
+    fdt: &Fdt,
+    gpio_phandles: &[u32],
+) -> AxVmResult<Vec<String>> {
     let selected = vm_cfg
         .pass_through_devices()
         .iter()
@@ -42,7 +46,7 @@ pub fn find_all_passthrough_devices(vm_cfg: &AxVMConfig, fdt: &Fdt) -> AxVmResul
         .flatten()
         .cloned()
         .collect::<Vec<_>>();
-    find_all_passthrough_devices_from_paths(&selected, &excluded, fdt)
+    resolve_device_paths(&selected, &excluded, fdt, gpio_phandles)
 }
 
 /// Resolves references without granting unselected providers MMIO or IRQ access.
@@ -51,14 +55,37 @@ pub(crate) fn find_all_passthrough_devices_from_paths(
     excluded: &[String],
     fdt: &Fdt,
 ) -> AxVmResult<Vec<String>> {
+    resolve_device_paths(selectors, excluded, fdt, &[])
+}
+
+fn resolve_device_paths(
+    selectors: &[String],
+    excluded: &[String],
+    fdt: &Fdt,
+    gpio_phandles: &[u32],
+) -> AxVmResult<Vec<String>> {
     let handles = phandle_index(fdt)?;
+    // Node IDs are local to a decoded tree. Only skip GPIOs actually projected for it.
+    let guest_only = gpio_phandles
+        .iter()
+        .map(|handle| {
+            handles.get(handle).copied().ok_or_else(|| {
+                crate::AxVmError::invalid_config(std::format!(
+                    "projected GPIO phandle {handle:#x} is missing"
+                ))
+            })
+        })
+        .collect::<AxVmResult<Vec<_>>>()?;
     let excluded_path = |path: &str| excluded.iter().any(|p| selector_includes_path(p, path));
     let assigned = |path: &str| selectors.iter().any(|p| selector_includes_path(p, path));
     let mut pending = fdt
         .iter_node_ids()
         .filter(|&id| {
             let path = fdt.path_of(id);
-            assigned(&path) && !excluded_path(&path) && node_enabled(fdt, id)
+            !guest_only.contains(&id)
+                && assigned(&path)
+                && !excluded_path(&path)
+                && node_enabled(fdt, id)
         })
         .collect::<Vec<_>>();
     let mut selected = pending.iter().copied().collect::<BTreeSet<_>>();
@@ -76,13 +103,16 @@ pub(crate) fn find_all_passthrough_devices_from_paths(
             for offset in offsets {
                 let provider = handles[&cells[offset]];
                 for dependency in provider_nodes(fdt, provider, property.name()) {
+                    if guest_only.contains(&dependency) {
+                        continue;
+                    }
                     let path = fdt.path_of(dependency);
                     // Explicit exclusions can omit optional descriptive children.
                     if dependency != provider && excluded_path(&path) {
                         continue;
                     }
-                    // Machine interrupt providers are installed by their device models.
-                    if super::interrupt::is_machine_interrupt_provider(
+                    // A dependency on host interrupt routing never grants its MMIO.
+                    if super::interrupt::is_host_owned_interrupt_provider(
                         fdt.node(dependency).unwrap(),
                     ) {
                         continue;
@@ -177,7 +207,7 @@ fn provider_nodes(fdt: &Fdt, provider: NodeId, reference: &str) -> Vec<NodeId> {
     nodes
 }
 
-fn owns_device_resources(node: &fdt_edit::Node) -> bool {
+pub(super) fn owns_device_resources(node: &fdt_edit::Node) -> bool {
     ["reg", "ranges", "interrupts", "interrupts-extended"]
         .iter()
         .any(|name| node.get_property(name).is_some_and(|p| !p.data.is_empty()))

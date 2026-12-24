@@ -34,6 +34,8 @@ AArch64 客户机请求固件服务时，PSCI 生命周期由虚拟机处理。�
 
 `/reserved-memory` 只描述客户机内存，不能据 DTB 自动追加宿主身份映射。预检只检查格式，最终输出时以实际分配的 GPA 区间并集为准。静态节点的任意一段未被完整覆盖就移除整个节点，仍有启用设备引用时拒绝启动。动态保留区由客户机自行分配。格式错误和地址溢出继续报错。引用导入、依赖发现和禁用检查共用 `references::reference_offsets()`；specifier 参数不参与设备匹配，有 MMIO 的依赖需要显式选择。`devices.disabled` 同时约束提供与派生 DTB、物理资源和最终输出，启用消费者引用显式禁用 provider 或设备模型重建禁用路径时应失败。固件已有的 inactive graph endpoint 可保留身份，但不分配其 MMIO/IRQ。 机器中断 provider 由 `interrupt::is_machine_interrupt_provider()` 按受支持的完整 compatible 判断，不能按节点名前缀或子串扩大机器豁免。依赖闭包按绑定保留 regulator 状态和 OPP 条目，并解析 `required-opps`；不能盲目保留所有后代，描述性子节点涉及 MMIO/IRQ 时仍需显式授权。
 
+RISC-V 直通由 `GuestFdtPolicy` 要求宿主设备树确认物理资源。`resolve_passthrough()` 使用相同的设备选择结果核对中断源、寄存器和 PCI 窗口，拒绝部分重叠的总线翻译。APLIC 的触发方式来自宿主，客户机 PLIC 只声明来源号。先用 `cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/aplic-passthrough,qemu/riscv64/plic-passthrough` 核对磁盘读写、中断计数和关机后的资源保留，再按 [K3 板测说明](../../../test-suit/axvisor/board/bananapi-k3/README.md) 核对 GMAC、UFS 和跨 VM 占用冲突。客户机停止不能证明设备 DMA 已停稳，缺少回收证明时必须保留内存和设备租约。
+
 ## 对称多处理前的运行时控制台
 
 派生客户机设备树过滤 CPU 依赖节点时，同时移除失效的 `cpu-idle-states` 与 `next-level-cache` 引用。客户机已有有效 `stdout-path` 时，不根据 runtime 自动分配的 ttyS 编号硬编码 `console=ttyS<n>`；显式 ttyS 编号必须匹配运行时注册表，解析失败不应由操作系统侧单串口兜底掩盖。

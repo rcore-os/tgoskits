@@ -79,23 +79,6 @@ riscv_addr_type! {
     RiscvHostPhysAddr
 }
 
-riscv_addr_type! {
-    /// Host virtual address.
-    RiscvHostVirtAddr
-}
-
-impl<T> From<*const T> for RiscvHostVirtAddr {
-    fn from(ptr: *const T) -> Self {
-        Self::from_usize(ptr as usize)
-    }
-}
-
-impl<T> From<*mut T> for RiscvHostVirtAddr {
-    fn from(ptr: *mut T) -> Self {
-        Self::from_usize(ptr as usize)
-    }
-}
-
 /// The width of a guest memory access.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RiscvAccessWidth {
