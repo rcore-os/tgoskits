@@ -43,6 +43,7 @@ impl NodeOps for Inode {
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         let _inode = self.content_access().write()?;
+        let _operation = self.fs().admit_operation()?;
         let metadata = InodeMetadataUpdate {
             permissions: update
                 .mode
@@ -83,7 +84,25 @@ impl NodeOps for Inode {
     }
 
     fn writeback_policy(&self) -> VfsResult<WritebackPolicy> {
-        let flags = self.lifetime.metadata().map_err(into_vfs_err)?.flags;
+        let inode = self.lifetime.metadata().map_err(into_vfs_err)?;
+        Ok(Self::policy(inode.flags))
+    }
+
+    fn xattr_ops(&self) -> Option<&dyn XattrOps> {
+        Some(self)
+    }
+}
+
+impl Inode {
+    pub(super) fn admitted_policy(&self) -> VfsResult<WritebackPolicy> {
+        let inode = self
+            .fs()
+            .read_admitted_live_inode_info(self.number())
+            .map_err(into_vfs_err)?;
+        Ok(Self::policy(inode.flags))
+    }
+
+    fn policy(flags: InodeFlags) -> WritebackPolicy {
         let mut policy = WritebackPolicy::empty();
         policy.set(
             WritebackPolicy::SYNCHRONOUS,
@@ -93,15 +112,9 @@ impl NodeOps for Inode {
             WritebackPolicy::DIRECTORY_SYNC,
             flags.contains(InodeFlags::DIRECTORY_SYNC),
         );
-        Ok(policy)
+        policy
     }
 
-    fn xattr_ops(&self) -> Option<&dyn XattrOps> {
-        Some(self)
-    }
-}
-
-impl Inode {
     fn timestamp(value: core::time::Duration) -> VfsResult<Ext4Timestamp> {
         let seconds = i64::try_from(value.as_secs())
             .map_err(|_| into_vfs_err(rsext4::Ext4Error::overflow()))?;

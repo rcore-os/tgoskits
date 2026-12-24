@@ -15,6 +15,8 @@ use alloc::vec::Vec;
 use rdif_base::def_driver;
 pub use rdif_base::{DriverGeneric, custom_type};
 
+pub mod native;
+
 custom_type!(
     #[doc = "Identifier of a hardware frequency domain within one driver."],
     DomainId, u32, "{}"
@@ -72,6 +74,9 @@ pub enum FrequencyError {
     /// The hardware transition or its confirmation failed.
     #[error("CPU frequency hardware operation or confirmation failed")]
     HardwareFailure,
+    /// A native guest owns the CPU frequency control group.
+    #[error("CPU frequency ownership is delegated to a native guest")]
+    OwnershipConflict,
 }
 
 /// Hardware operations for one or more CPU frequency domains.

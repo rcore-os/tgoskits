@@ -398,6 +398,7 @@ fn create_plan(id: usize, cpus: usize, mmio_page: Option<usize>) -> VmCreatePlan
         images,
         vcpu_schedule_policy: crate::SchedulePolicy::default(),
         cpu_freq_backend: None,
+        native_power_reservation: None,
     }
 }
 

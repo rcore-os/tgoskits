@@ -4,10 +4,7 @@ use alloc::{
 };
 
 use super::{Process, ProcessGroup};
-use crate::{
-    sync::{LockdepMutexExt, Mutex},
-    task::PidNumber,
-};
+use crate::{sync::Mutex, task::PidNumber};
 
 type Pid = PidNumber;
 

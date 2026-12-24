@@ -7,7 +7,7 @@ use core::{
     sync::atomic::{AtomicU16, Ordering},
 };
 
-use rdif_audio::Error;
+use rdif_audio::{Error, locking::AudioLocks};
 use virtio_drivers::{BufferDirection, Hal, PhysAddr};
 
 use crate::{Shared, transport::QueueIndex};
@@ -102,9 +102,9 @@ pub(crate) struct Used {
     pub len: usize,
 }
 
-pub(crate) struct Queue<H: Hal> {
+pub(crate) struct Queue<H: Hal, L: AudioLocks> {
     dma: ManuallyDrop<Dma<H>>,
-    shared: Arc<Shared>,
+    shared: Arc<Shared<L>>,
     index: QueueIndex,
     slots: usize,
     avail: u16,
@@ -112,9 +112,9 @@ pub(crate) struct Queue<H: Hal> {
     pending: u16,
 }
 
-impl<H: Hal> Queue<H> {
+impl<H: Hal, L: AudioLocks> Queue<H, L> {
     pub(crate) fn new(
-        shared: &Arc<Shared>,
+        shared: &Arc<Shared<L>>,
         index: QueueIndex,
         slots: usize,
     ) -> Result<Self, Error> {
@@ -281,7 +281,7 @@ impl<H: Hal> Queue<H> {
     }
 }
 
-impl<H: Hal> Drop for Queue<H> {
+impl<H: Hal, L: AudioLocks> Drop for Queue<H, L> {
     fn drop(&mut self) {
         if self.shared.reset().is_ok() {
             // SAFETY: Device-wide reset has been read back as zero. DMA has stopped and

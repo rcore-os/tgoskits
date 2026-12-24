@@ -76,13 +76,13 @@ impl Architecture {
 /// Decoding preserves the source's own failures separately from format errors.
 #[derive(Debug, thiserror::Error)]
 pub enum ImageError<E> {
-    /// The image source could not provide the requested bytes.
+    /// Source reader failed while reading the kernel image.
     #[error("kernel image read failed: {0}")]
     Read(E),
-    /// Memory for image metadata could not be allocated.
+    /// Failed to allocate metadata buffers while decoding the image.
     #[error("cannot allocate kernel image metadata")]
     NoMemory,
-    /// The image does not satisfy the structural requirements.
+    /// The image failed ELF, hot-entry, relocation, or placement validation.
     #[error(transparent)]
     Invalid(#[from] InvalidImage),
 }
@@ -90,31 +90,31 @@ pub enum ImageError<E> {
 /// Structural rejection during probing, finalization or placement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidImage {
-    /// The input ends before a required structure or range.
+    /// The image or one of its referenced tables ended before its declared length.
     #[error("truncated image")]
     Truncated,
-    /// The ELF header or program header table is unsupported or invalid.
+    /// The ELF header or program header table is unsupported or malformed.
     #[error("unsupported ELF header or program header table")]
     Header,
-    /// The loadable segments do not form a valid image layout.
+    /// One or more `PT_LOAD` segments have an invalid layout, alignment, or range.
     #[error("invalid kernel segment layout")]
     Segment,
-    /// The hot-entry note is missing, duplicated or malformed.
+    /// The hot-entry ELF note is missing, duplicated, or malformed.
     #[error("missing, duplicate or malformed hot-entry note")]
     Note,
-    /// The hot-entry address or instruction is invalid.
+    /// The hot-entry address, alignment, or first instruction is invalid.
     #[error("invalid hot-entry instruction or address")]
     Entry,
-    /// The dynamic relocation table is invalid.
+    /// The dynamic section or its RELA table metadata is invalid.
     #[error("invalid dynamic relocation table")]
     Dynamic,
-    /// Required relocation symbols are missing, ambiguous or inconsistent.
+    /// Relocation symbols are missing, ambiguous, or inconsistent with the RELA range.
     #[error("missing, ambiguous or inconsistent relocation symbols")]
     Symbols,
-    /// A relocation has an invalid type, symbol or destination range.
+    /// A relocation entry has an unsupported type, invalid symbol, or out-of-range target.
     #[error("invalid relocation type, symbol or write range")]
     Relocation,
-    /// The physical placement range or alignment is invalid.
+    /// The target physical placement range or alignment is invalid.
     #[error("invalid physical image range or alignment")]
     Placement,
 }

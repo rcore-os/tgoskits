@@ -7,8 +7,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#if !defined(__riscv) || __riscv_xlen != 64
-#error "The nested init must run on RISC-V64"
+#if defined(__riscv) && __riscv_xlen == 64
+#define INNER_MACHINE "riscv64"
+#elif defined(__x86_64__)
+#define INNER_MACHINE "x86_64"
+#else
+#error "The nested init requires RISC-V64 or x86_64"
 #endif
 
 static int check_boot(int argc, char **argv)
@@ -16,7 +20,7 @@ static int check_boot(int argc, char **argv)
     char data[64];
     struct utsname uts;
     if (getpid() != 1 || argc != 2 || uname(&uts) ||
-        strcmp(uts.machine, "riscv64") || strlen(argv[1]) != 32)
+        strcmp(uts.machine, INNER_MACHINE) || strlen(argv[1]) != 32)
         return 1;
 
     int fd = open("/boot-id", O_RDONLY);
@@ -52,7 +56,7 @@ int main(int argc, char **argv)
     if (rc)
         printf("NESTED_INIT_FAILED step=%d\n", rc);
     else
-        printf("NESTED_INIT_OK arch=riscv64 pid=1 child=42 boot=%s\n", argv[1]);
+        printf("NESTED_INIT_OK arch=%s pid=1 child=42 boot=%s\n", INNER_MACHINE, argv[1]);
     fflush(stdout);
     reboot(RB_POWER_OFF);
     perror("NESTED_INIT_FAILED poweroff");

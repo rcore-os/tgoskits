@@ -79,7 +79,7 @@ impl NodeOps for FatDirNode {
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
-        let fs = self.fs.lock();
+        let fs = self.fs.lock_live()?;
         let dir = self.inner.borrow(&fs)?;
         if let Some(file) = dir.as_file() {
             return Ok(file_metadata(&fs, file, NodeType::Directory, self.inode));
@@ -106,8 +106,8 @@ impl NodeOps for FatDirNode {
     }
 
     fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
-        // TODO: update metadata on directory
-        Ok(())
+        // FAT directories currently have no mutable VFS attributes.
+        self.fs.lock_live().map(drop)
     }
 
     fn filesystem(&self) -> &dyn FilesystemOps {
@@ -115,7 +115,7 @@ impl NodeOps for FatDirNode {
     }
 
     fn sync(&self, _data_only: bool) -> VfsResult<()> {
-        Ok(())
+        self.fs.lock_live().map(drop)
     }
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
@@ -130,7 +130,7 @@ impl NodeOps for FatDirNode {
 impl NativeNameResolver for FatDirNode {
     fn name_key(&self, access: NamespaceAccess<'_>, name: ValidatedName<'_>) -> VfsResult<NameKey> {
         self.check_access(access)?;
-        let fs = self.fs.lock();
+        let fs = self.fs.lock_live()?;
         fs.check_namespace()?;
         let dir = self.inner.borrow(&fs)?;
         let Some(entry) = find_unique_entry(&dir, name.as_str())? else {
@@ -157,7 +157,7 @@ impl DirNodeOps for FatDirNode {
     fn lookup_in(&self, access: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
         self.check_access(access)?;
         let parent = self.this.upgrade().ok_or(VfsError::BadState)?;
-        let mut fs = self.fs.lock();
+        let mut fs = self.fs.lock_live()?;
         fs.check_namespace()?;
         let dir = self.inner.borrow(&fs)?;
         let entry = find_unique_entry(&dir, key.as_str())?.ok_or(VfsError::NotFound)?;
@@ -176,7 +176,7 @@ impl DirNodeOps for FatDirNode {
     fn has_children(&self) -> VfsResult<bool> {
         // VFS can ask this while selecting a rename target under a writer.
         // Do not run readdir's standalone lookup path inside that writer.
-        let fs = self.fs.lock();
+        let fs = self.fs.lock_live()?;
         fs.check_namespace()?;
         for entry in self.inner.borrow(&fs)?.iter() {
             let name = entry.map_err(into_vfs_err)?.file_name();
@@ -202,7 +202,7 @@ impl DirNodeOps for FatDirNode {
                     .and_then(|offset| usize::try_from(offset).ok())
                     .ok_or(VfsError::ValueOverflow)?;
                 let names = {
-                    let fs = self.fs.lock();
+                    let fs = self.fs.lock_live()?;
                     fs.check_namespace()?;
                     let dir = self.inner.borrow(&fs)?;
                     let mut entries = dir.iter();
@@ -274,7 +274,10 @@ impl NamespaceDirMutOps for FatDirNode {
             return NamespaceOutcome::rejected(InstallEffect::Unchanged, error);
         }
 
-        let mut fs = self.fs.lock();
+        let mut fs = match self.fs.lock_live() {
+            Ok(fs) => fs,
+            Err(error) => return NamespaceOutcome::rejected(InstallEffect::Unchanged, error),
+        };
         let name = slot.key().as_str();
         let dir = match self.inner.borrow(&fs) {
             Ok(dir) => dir,
@@ -369,7 +372,10 @@ impl NamespaceDirMutOps for FatDirNode {
                 Err(error) => return NamespaceOutcome::rejected(RemoveEffect::Unchanged, error),
             }
         }
-        let mut fs = self.fs.lock();
+        let mut fs = match self.fs.lock_live() {
+            Ok(fs) => fs,
+            Err(error) => return NamespaceOutcome::rejected(RemoveEffect::Unchanged, error),
+        };
         let mut effect = RemoveEffect::Unchanged;
         let status = (|| {
             self.check_access(txn.access())?;
@@ -398,7 +404,6 @@ impl NamespaceDirMutOps for FatDirNode {
         target: &CanonicalSlot<'_>,
         options: RenameOptions,
     ) -> NamespaceOutcome<RenameEffect> {
-        let mut fs = self.fs.lock();
         let mut effect = RenameEffect {
             source: SlotAfter::Source,
             target: if target.entry().is_some() {
@@ -406,6 +411,10 @@ impl NamespaceDirMutOps for FatDirNode {
             } else {
                 SlotAfter::Absent
             },
+        };
+        let mut fs = match self.fs.lock_live() {
+            Ok(fs) => fs,
+            Err(error) => return NamespaceOutcome::rejected(effect, error),
         };
         let status = (|| {
             self.check_access(txn.access())?;
