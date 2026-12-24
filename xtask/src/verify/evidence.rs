@@ -286,6 +286,21 @@ fn collect_tokens(
     }
 }
 
+fn token_attribute_has_path(tokens: TokenStream) -> bool {
+    let mut idents = Vec::new();
+    fn collect(tokens: TokenStream, idents: &mut Vec<String>) {
+        for token in tokens {
+            match token {
+                TokenTree::Ident(ident) => idents.push(ident.to_string()),
+                TokenTree::Group(group) => collect(group.stream(), idents),
+                TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+            }
+        }
+    }
+    collect(tokens, &mut idents);
+    idents.iter().any(|ident| ident == "path")
+}
+
 fn token_attribute_trust(tokens: TokenStream) -> Option<&'static str> {
     let mut idents = Vec::new();
     fn collect(tokens: TokenStream, idents: &mut Vec<String>) {
@@ -512,19 +527,25 @@ impl WalkContext<'_> {
             let Some((kind, is_exclusion)) = attribute_trust_kind(attr) else {
                 continue;
             };
-            let target = self.target_path(function);
             if is_exclusion {
-                let site = format!("{}: {} -> {target}", self.relative.display(), kind);
-                if self.allowed_exclusions.contains(&target) {
+                let target = function.map(|name| self.target_path(Some(name)));
+                let site = match &target {
+                    Some(target) => format!("{}: {} -> {target}", self.relative.display(), kind),
+                    None => format!("{}: {} -> <unknown>", self.relative.display(), kind),
+                };
+                if let Some(target) = target
+                    && self.allowed_exclusions.contains(&target)
+                {
                     self.audit.exclusions.push(target);
-                } else {
-                    self.audit.exclusions.push(site.clone());
-                    self.audit.findings.push(Finding::new(
-                        "trust",
-                        format!("unauthorized or unresolved Verus exclusion: {site}"),
-                    ));
+                    continue;
                 }
+                self.audit.exclusions.push(site.clone());
+                self.audit.findings.push(Finding::new(
+                    "trust",
+                    format!("unauthorized or unresolved Verus exclusion: {site}"),
+                ));
             } else {
+                let target = self.target_path(function);
                 record_trust_attribute(
                     kind,
                     Some(&target),
@@ -563,9 +584,20 @@ impl WalkContext<'_> {
                                 self.check_attrs(&function.attrs, Some(&name));
                                 self.walk_block_items(&function.block);
                             }
-                            ImplItem::Const(item) => self.check_attrs(&item.attrs, None),
-                            ImplItem::Type(item) => self.check_attrs(&item.attrs, None),
-                            ImplItem::Macro(item) => self.check_attrs(&item.attrs, None),
+                            ImplItem::Const(item) => {
+                                self.check_attrs(&item.attrs, None);
+                                let mut visitor = NestedItemVisitor { context: self };
+                                visitor.visit_expr(&item.expr);
+                            }
+                            ImplItem::Type(item) => {
+                                self.check_attrs(&item.attrs, None);
+                                let mut visitor = NestedItemVisitor { context: self };
+                                visitor.visit_type(&item.ty);
+                            }
+                            ImplItem::Macro(item) => {
+                                self.check_attrs(&item.attrs, None);
+                                self.scan_macro_tokens(item.mac.tokens.clone());
+                            }
                             _ => {}
                         }
                     }
@@ -583,20 +615,67 @@ impl WalkContext<'_> {
                                     self.walk_block_items(block);
                                 }
                             }
-                            TraitItem::Const(item) => self.check_attrs(&item.attrs, None),
-                            TraitItem::Type(item) => self.check_attrs(&item.attrs, None),
-                            TraitItem::Macro(item) => self.check_attrs(&item.attrs, None),
+                            TraitItem::Const(item) => {
+                                self.check_attrs(&item.attrs, None);
+                                if let Some((_, expr)) = &item.default {
+                                    let mut visitor = NestedItemVisitor { context: self };
+                                    visitor.visit_expr(expr);
+                                }
+                            }
+                            TraitItem::Type(item) => {
+                                self.check_attrs(&item.attrs, None);
+                            }
+                            TraitItem::Macro(item) => {
+                                self.check_attrs(&item.attrs, None);
+                                self.scan_macro_tokens(item.mac.tokens.clone());
+                            }
                             _ => {}
                         }
                     }
                     self.impl_stack.pop();
                 }
-                Item::Const(item) => self.check_attrs(&item.attrs, None),
-                Item::Static(item) => self.check_attrs(&item.attrs, None),
-                Item::Type(item) => self.check_attrs(&item.attrs, None),
-                Item::Struct(item) => self.check_attrs(&item.attrs, None),
-                Item::Enum(item) => self.check_attrs(&item.attrs, None),
-                Item::Union(item) => self.check_attrs(&item.attrs, None),
+                Item::Const(item) => {
+                    self.check_attrs(&item.attrs, None);
+                    let mut visitor = NestedItemVisitor { context: self };
+                    visitor.visit_expr(&item.expr);
+                }
+                Item::Static(item) => {
+                    self.check_attrs(&item.attrs, None);
+                    let mut visitor = NestedItemVisitor { context: self };
+                    visitor.visit_expr(&item.expr);
+                }
+                Item::Type(item) => {
+                    self.check_attrs(&item.attrs, None);
+                    let mut visitor = NestedItemVisitor { context: self };
+                    visitor.visit_type(&item.ty);
+                }
+                Item::Struct(item) => {
+                    self.check_attrs(&item.attrs, None);
+                    for field in &item.fields {
+                        let mut visitor = NestedItemVisitor { context: self };
+                        visitor.visit_type(&field.ty);
+                    }
+                }
+                Item::Enum(item) => {
+                    self.check_attrs(&item.attrs, None);
+                    for variant in &item.variants {
+                        for field in &variant.fields {
+                            let mut visitor = NestedItemVisitor { context: self };
+                            visitor.visit_type(&field.ty);
+                        }
+                        if let Some((_, expr)) = &variant.discriminant {
+                            let mut visitor = NestedItemVisitor { context: self };
+                            visitor.visit_expr(expr);
+                        }
+                    }
+                }
+                Item::Union(item) => {
+                    self.check_attrs(&item.attrs, None);
+                    for field in &item.fields.named {
+                        let mut visitor = NestedItemVisitor { context: self };
+                        visitor.visit_type(&field.ty);
+                    }
+                }
                 Item::ForeignMod(item) => self.check_attrs(&item.attrs, None),
                 Item::Macro(item) => {
                     self.check_attrs(&item.attrs, None);
@@ -621,6 +700,17 @@ impl WalkContext<'_> {
                         next += 1;
                     }
                     if let Some(TokenTree::Group(group)) = tokens.get(next) {
+                        if group.delimiter() == Delimiter::Bracket
+                            && token_attribute_has_path(group.stream())
+                        {
+                            self.audit.findings.push(Finding::new(
+                                "incomplete",
+                                format!(
+                                    "cannot resolve #[path] in macro tokens in {}",
+                                    self.relative.display()
+                                ),
+                            ));
+                        }
                         if group.delimiter() == Delimiter::Bracket
                             && let Some(kind) = token_attribute_trust(group.stream())
                         {
@@ -1611,6 +1701,59 @@ mod tests {
                 .findings
                 .iter()
                 .any(|finding| finding.category == "trust" && finding.message.contains("external")),
+            "{:?}",
+            audit.findings
+        );
+    }
+
+    #[test]
+    fn source_audit_rejects_non_function_exclusion_and_macro_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src/gaps")).unwrap();
+        std::fs::write(
+            temp.path().join("src/gaps/mod.rs"),
+            "#[verifier::external]\nimpl Gap {}\n",
+        )
+        .unwrap();
+        let mut pkg = package(&["pkg::f"], &["pkg::proof"], &[]);
+        pkg.manifest_dir = temp.path().to_path_buf();
+        pkg.exclusions = vec!["pkg::gaps".to_string()];
+        let audit = audit_source(&pkg);
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|finding| finding.category == "trust"),
+            "{:?}",
+            audit.findings
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("src/lib.rs"),
+            "macro_rules! hide_path { () => { #[path = \"../outside.rs\"] mod hidden; } }\nconst \
+             X: usize = { macro_rules! hide_trust { () => { #[verifier::trusted] fn f() {} }; } 0 \
+             };\n",
+        )
+        .unwrap();
+        let mut package = package(&["pkg::f"], &["pkg::proof"], &[]);
+        package.manifest_dir = temp.path().to_path_buf();
+        let audit = audit_source(&package);
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|finding| finding.category == "incomplete"
+                    && finding.message.contains("#[path]")),
+            "{:?}",
+            audit.findings
+        );
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|finding| finding.category == "trust"),
             "{:?}",
             audit.findings
         );
